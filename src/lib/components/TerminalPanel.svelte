@@ -1936,10 +1936,19 @@
         title: capacityTitleFor(type.kind),
       })),
   );
-  /** Agents here that want the reader: the dot on the header's Agents button. */
+  const isErrorAttention = (row: DockAgentRow): boolean =>
+    Boolean(row.attention && /fail|error/i.test(row.attention));
+  /** Agents here that want the reader: the badge on the header's Agents button. */
   const agentAttention = $derived(
     agentRowsHere.filter((row) => row.attention || row.unread).length +
       agentRowsElsewhere.filter((row) => row.attention).length,
+  );
+  const agentErrorCount = $derived(
+    agentRowsHere.filter(isErrorAttention).length +
+      agentRowsElsewhere.filter(isErrorAttention).length,
+  );
+  const agentAttentionTone = $derived<"danger" | "warn" | null>(
+    agentErrorCount > 0 ? "danger" : agentAttention > 0 ? "warn" : null,
   );
   const agentsRunning = $derived(
     agentRowsHere.filter((row) => row.running).length +
@@ -5243,6 +5252,8 @@
     explorerDisabled={!repoPath}
     os={$hostPlatform.os}
     {agentAttention}
+    {agentAttentionTone}
+    {agentErrorCount}
     {agentsRunning}
     {activeSessionListed}
     repoName={repoPath?.split(/[\\/]/).pop() ?? null}

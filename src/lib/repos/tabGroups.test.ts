@@ -425,3 +425,122 @@ describe("pinned tabs and collapsed groups", () => {
     expect(layout.visibleItems.map((item) => item.id)).toEqual(["group:devtools", "t4"]);
   });
 });
+
+describe("group agent attention aggregation and collapse visibility", () => {
+  const pill = (
+    state: "attention" | "active" | "none",
+    tone: "danger" | "warn" | "info" | null = null,
+  ) => ({
+    state,
+    live: state === "none" ? 0 : 1,
+    reason: state === "attention" ? (tone === "danger" ? ("error" as const) : ("needs-you" as const)) : null,
+    tone,
+    phrase: state === "attention" ? (tone === "danger" ? "Error" : "Needs you") : "",
+    why: "",
+  });
+
+  it("aggregates alert counts and highest severity tone (danger > warn > info) onto group headers", () => {
+    const tabs = [
+      makeTab({ id: "t1", path: "/code/devtools/repo1", group: "devtools" }),
+      makeTab({ id: "t2", path: "/code/devtools/repo2", group: "devtools" }),
+      makeTab({ id: "t3", path: "/code/devtools/repo3", group: "devtools" }),
+      makeTab({ id: "t4", path: "/code/web/app1", group: "web" }),
+      makeTab({ id: "t5", path: "/code/web/app2", group: "web" }),
+      makeTab({ id: "t6", path: "/code/ops/svc1", group: "ops" }),
+    ];
+    const agentStates = new Map([
+      ["/code/devtools/repo1", pill("attention", "info")],
+      ["/code/devtools/repo2", pill("attention", "warn")],
+      ["/code/devtools/repo3", pill("attention", "danger")],
+      ["/code/web/app1", pill("attention", "info")],
+      ["/code/web/app2", pill("attention", "warn")],
+      ["/code/ops/svc1", pill("active", null)],
+    ]);
+
+    const layout = computeTabLayout(tabs, ["devtools", "web", "ops"], undefined, [], { enabled: false }, {}, agentStates);
+    const byGroup = new Map(layout.groups.map((g) => [g.group, g]));
+
+    expect(byGroup.get("devtools")).toMatchObject({
+      isCollapsed: true,
+      agentAttentionCount: 3,
+      agentAttentionTone: "danger",
+    });
+    expect(byGroup.get("web")).toMatchObject({
+      isCollapsed: true,
+      agentAttentionCount: 2,
+      agentAttentionTone: "warn",
+    });
+    expect(byGroup.get("ops")).toMatchObject({
+      isCollapsed: true,
+      agentAttentionCount: 0,
+      agentAttentionTone: null,
+    });
+    // Manual full group collapse still hides all member tabs.
+    expect(layout.visibleTabs).toHaveLength(0);
+  });
+
+  it("keeps background tabs with urgent agent requests visible under inactive-tab collapse", () => {
+    const tabs = [
+      makeTab({ id: "t1", path: "/code/devtools/repo1", group: "devtools", isActive: true }),
+      makeTab({ id: "t2", path: "/code/devtools/repo2", group: "devtools" }),
+      makeTab({ id: "t3", path: "/code/devtools/repo3", group: "devtools" }),
+      makeTab({ id: "t4", path: "/code/web/app1", group: "web" }),
+      makeTab({ id: "t5", path: "/code/web/app2", group: "web" }),
+    ];
+    const agentStates = new Map([
+      ["/code/devtools/repo2", pill("attention", "warn")],
+      ["/code/web/app2", pill("attention", "danger")],
+    ]);
+
+    const layout = computeTabLayout(
+      tabs,
+      [],
+      undefined,
+      [],
+      { enabled: false },
+      { collapseInactive: true },
+      agentStates,
+    );
+
+    // t1 (active), t2 (warn attention), and t5 (danger attention) remain visible; t3 and t4 collapse.
+    expect(layout.visibleTabs.map((t) => t.id)).toEqual(["t1", "t2", "t5"]);
+    const byGroup = new Map(layout.groups.map((g) => [g.group, g]));
+    expect(byGroup.get("devtools")).toMatchObject({
+      isCollapsed: false,
+      collapsedInactiveCount: 1,
+      agentAttentionCount: 1,
+      agentAttentionTone: "warn",
+    });
+    expect(byGroup.get("web")).toMatchObject({
+      isCollapsed: false,
+      collapsedInactiveCount: 1,
+      agentAttentionCount: 1,
+      agentAttentionTone: "danger",
+    });
+  });
+
+  it("still hides member tabs when a group is manually collapsed even if an agent needs attention", () => {
+    const tabs = [
+      makeTab({ id: "t1", path: "/code/devtools/repo1", group: "devtools" }),
+      makeTab({ id: "t2", path: "/code/devtools/repo2", group: "devtools" }),
+    ];
+    const agentStates = new Map([["/code/devtools/repo2", pill("attention", "danger")]]);
+
+    const layout = computeTabLayout(
+      tabs,
+      ["devtools"],
+      undefined,
+      [],
+      { enabled: false },
+      { collapseInactive: true },
+      agentStates,
+    );
+
+    expect(layout.visibleTabs).toHaveLength(0);
+    expect(layout.groups[0]).toMatchObject({
+      isCollapsed: true,
+      agentAttentionCount: 1,
+      agentAttentionTone: "danger",
+    });
+  });
+});

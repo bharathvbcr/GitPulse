@@ -159,6 +159,26 @@
   );
 
   /**
+   * What each repository's agents ask of the reader: the same derivation as
+   * the view bar's Agents pill (agents/repoAttention.ts), so a repository you
+   * are not looking at still reaches you (E1). Unknown stays unknown: a tab
+   * draws a mark only for a request, never for "not read".
+   */
+  const agentStates = $derived(
+    new Map(
+      $openTabsStore.map((tab) => [
+        tab.path,
+        repoAgentPill({
+          plane: $headerAgentPlane.plane,
+          probes: $headerAgentPlane.probes,
+          repoPath: tab.path,
+          paths: pathOpts,
+        }),
+      ] as const),
+    ),
+  );
+
+  /**
    * The strip as drawn. Every move, drop and shortcut reads this one value,
    * so what the reader sees and what an action does cannot disagree.
    */
@@ -180,6 +200,7 @@
         expandedGroups: $explicitlyExpandedGroups,
         keepActiveShells: !$interfaceStore.collapseInactiveIncludeShells,
       },
+      agentStates,
     ),
   );
 
@@ -256,8 +277,12 @@
       : info.collapsedInactiveCount > 0
         ? `, ${info.collapsedInactiveCount} inactive collapsed`
         : "";
+    const alerts =
+      info.agentAttentionCount > 0
+        ? `, ${info.agentAttentionCount} agent ${info.agentAttentionCount === 1 ? "alert" : "alerts"}`
+        : "";
     const color = info.color ? `, ${TAB_COLOR_LABEL[info.color]}` : "";
-    return `Group ${info.label}, ${count}${collapsed}${pinnedShownNote(info, ", ")}${color}`;
+    return `Group ${info.label}, ${count}${collapsed}${alerts}${pinnedShownNote(info, ", ")}${color}`;
   }
 
   /**
@@ -274,12 +299,16 @@
       info.collapsedInactiveCount > 0
         ? ` (${info.collapsedInactiveCount} inactive collapsed)`
         : "";
+    const alertsNote =
+      info.agentAttentionCount > 0
+        ? ` · ${info.agentAttentionCount} agent alert${info.agentAttentionCount === 1 ? "" : "s"}`
+        : "";
     const shellsNote =
       info.terminalCount > 0
         ? ` · ${info.terminalCount} active shell${info.terminalCount === 1 ? "" : "s"}`
         : "";
     const action = info.isCollapsed || info.collapsedInactiveCount > 0 ? "expand" : "collapse";
-    return `Group: ${info.label} (${info.tabCount} ${info.tabCount === 1 ? 'repository' : 'repositories'}${inactiveNote}${shellsNote}${pinnedShownNote(info, " · ")})\nClick to ${action} · Right-click for options · F2 to rename · Delete to close`;
+    return `Group: ${info.label} (${info.tabCount} ${info.tabCount === 1 ? 'repository' : 'repositories'}${inactiveNote}${alertsNote}${shellsNote}${pinnedShownNote(info, " · ")})\nClick to ${action} · Right-click for options · F2 to rename · Delete to close`;
   }
 
   function onGroupHeadClick(info: GroupHeaderItem) {
@@ -320,26 +349,6 @@
   // the chip and the plane's "live terminals" are one number.
   const liveAgents = $derived(liveAgentCount($terminalSessions, $agentDirectories));
   const viewingRepo = $derived($interfaceStore.globalSurface === "repository");
-
-  /**
-   * What each repository's agents ask of the reader: the same derivation as
-   * the view bar's Agents pill (agents/repoAttention.ts), so a repository you
-   * are not looking at still reaches you (E1). Unknown stays unknown: a tab
-   * draws a mark only for a request, never for "not read".
-   */
-  const agentStates = $derived(
-    new Map(
-      $openTabsStore.map((tab) => [
-        tab.path,
-        repoAgentPill({
-          plane: $headerAgentPlane.plane,
-          probes: $headerAgentPlane.probes,
-          repoPath: tab.path,
-          paths: pathOpts,
-        }),
-      ] as const),
-    ),
-  );
 
   function agentRequest(path: string): RepoAgentPill | null {
     const state = agentStates.get(path);
@@ -1421,6 +1430,19 @@
         {/if}
         {#if info.conflictedCount > 0}
           <span class="text-warn text-micro font-mono shrink-0" title="{info.conflictedCount} conflicted files in {info.label}">{info.conflictedCount}</span>
+        {/if}
+        {#if info.agentAttentionCount > 0}
+          <span
+            class="shrink-0 inline-flex items-center gap-0.5 {info.agentAttentionTone === 'danger' ? 'text-danger' : info.agentAttentionTone === 'info' ? 'text-info' : 'text-warn'}"
+            data-group-agent-attention={info.agentAttentionTone ?? "warn"}
+            title={`${info.agentAttentionCount} agent alert${info.agentAttentionCount === 1 ? '' : 's'} in ${info.label}`}
+            in:markEnter
+            out:markExit
+          >
+            <BellRing size={10} aria-hidden="true" />
+            <span class="text-micro font-medium tabular-nums" aria-hidden="true">{info.agentAttentionCount}</span>
+            <span class="sr-only">, {info.agentAttentionCount} agent {info.agentAttentionCount === 1 ? 'alert' : 'alerts'}</span>
+          </span>
         {/if}
         {#if info.terminalCount > 0}
           <span

@@ -142,7 +142,10 @@ describe("terminal pill copy", () => {
       repoPath: "/repo/app",
       identity,
     });
-    expect(urgentView.summary).toBe("Deploy check · Needs input");
+    expect(urgentView.summary).toBe("Deploy check");
+    expect(urgentView.attentionLabel).toBe("Needs input");
+    expect(urgentView.attentionTone).toBe("warn");
+    expect(urgentView.attentionCount).toBe(1);
     expect(urgentView.detail).toBe("2 sessions · Deploy check · Needs input");
 
     // Non-PTY open tabs (Browser/File) when alive === 0
@@ -404,5 +407,51 @@ describe("terminal pill copy", () => {
     expect(unread.sessions[0].phrase).toBeNull();
     const other = terminalPillView([shell({ sessionId: "term-z" })], { open: true, repoPath: "/repo/app", identity, buildQueue: queue });
     expect(other.sessions[0].phrase).toBeNull();
+  });
+
+  it("separates attentionLabel from summary and prioritizes danger over warn across sessions", () => {
+    const waiting = shell({
+      key: "w1",
+      repoPath: "/repo/app",
+      label: "Claude",
+      launcher: "claude",
+      title: "Very long session title that truncates in pill",
+      attention: "Needs input",
+    });
+    const failed = shell({
+      key: "f1",
+      repoPath: "/repo/other",
+      label: "Mavi",
+      launcher: "manvi",
+      status: "error",
+      title: "Release pipeline check",
+      attention: "Failed",
+      attentionTone: "danger",
+    });
+
+    const singleWarn = terminalPillView([waiting], { open: false, repoPath: "/repo/app", identity });
+    expect(singleWarn.summary).toBe("Very long session title tha…");
+    expect(singleWarn.summary).not.toContain("Needs input");
+    expect(singleWarn.attentionLabel).toBe("Needs input");
+    expect(singleWarn.attentionTone).toBe("warn");
+    expect(singleWarn.attentionCount).toBe(1);
+    expect(singleWarn.detail).toContain("Needs input");
+
+    const mixed = terminalPillView([waiting, failed], { open: false, repoPath: "/repo/app", identity });
+    expect(mixed.summary).toBe("Release pipeline check");
+    expect(mixed.attentionLabel).toBe("Failed");
+    expect(mixed.attentionTone).toBe("danger");
+    expect(mixed.attentionCount).toBe(2);
+    expect(mixed.highlightedLauncher).toBe("manvi");
+    expect(mixed.detail).toBe("2 sessions · Release pipeline check · Failed");
+
+    const inferredDanger = terminalPillView(
+      [shell({ key: "e1", label: "Codex", title: "Migration", attention: "Error" })],
+      { open: false, repoPath: "/repo/app", identity },
+    );
+    expect(inferredDanger.summary).toBe("Migration");
+    expect(inferredDanger.attentionLabel).toBe("Error");
+    expect(inferredDanger.attentionTone).toBe("danger");
+    expect(inferredDanger.attentionCount).toBe(1);
   });
 });

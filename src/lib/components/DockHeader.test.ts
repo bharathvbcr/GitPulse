@@ -103,27 +103,53 @@ describe("DockHeader section switcher", () => {
     expect(source).toContain("onclick={() => onSection(entry.id)}");
   });
 
-  it("shows the attention dot and a spoken count only when an agent needs the reader", () => {
+  it("shows a severity-toned attention count badge and spoken count only when an agent needs the reader", () => {
     expect(html()).not.toContain("dock-agents-attention");
     const one = html({ agentAttention: 1 });
-    expect(one).toContain("dock-agents-attention");
+    expect(one).toContain('data-testid="dock-agents-attention"');
+    expect(one).toContain('data-tone="warn"');
+    expect(one).toContain("bg-warn/20 text-warn");
+    expect(one).toContain(">1<");
     expect(one).toContain("1 agent needs you");
-    expect(html({ agentAttention: 3 })).toContain("3 agents need you");
+
+    const three = html({ agentAttention: 3, agentAttentionTone: "warn" });
+    expect(three).toContain(">3<");
+    expect(three).toContain("3 agents need you");
+
+    const failed = html({ agentAttention: 2, agentAttentionTone: "danger", agentErrorCount: 1 });
+    expect(failed).toContain('data-tone="danger"');
+    expect(failed).toContain("bg-danger/20 text-danger");
+    expect(failed).toContain(">2<");
+    expect(failed).toContain("1 agent failed, 1 waiting");
+    expect(tagOf(failed, 'data-testid="dock-section-agents"')).toContain("1 failed, 1 waiting");
   });
 
-  it("shows a running spinner on Agents when agents are running and none need attention", () => {
+  it("shows the running spinner alongside the attention badge when both are active", () => {
     expect(html({ agentsRunning: 0 })).not.toContain("dock-agents-running");
     const running = html({ agentsRunning: 2, agentAttention: 0 });
     expect(running).toContain("dock-agents-running");
     expect(running).toContain('data-testid="dock-agents-running-count">2<');
     expect(running).toContain("2 agents running");
     expect(tagOf(running, 'data-testid="dock-section-agents"')).toContain("2 running");
-    // Attention dot takes precedence over the running indicator.
-    const both = html({ agentsRunning: 2, agentAttention: 1 });
-    expect(both).toContain("dock-agents-attention");
-    expect(both).not.toContain("dock-agents-running");
-    expect(both).toContain("1 agent needs you, 2 running");
-    expect(tagOf(both, 'data-testid="dock-section-agents"')).toContain("1 needs you, 2 running");
+
+    // Attention count badge and running spinner/count render side by side.
+    const bothWarn = html({ agentsRunning: 2, agentAttention: 1, agentAttentionTone: "warn" });
+    expect(bothWarn).toContain('data-testid="dock-agents-attention"');
+    expect(bothWarn).toContain('data-tone="warn"');
+    expect(bothWarn).toContain("dock-agents-running");
+    expect(bothWarn).toContain('data-testid="dock-agents-running-count">2<');
+    expect(bothWarn).toContain("1 agent needs you");
+    expect(bothWarn).toContain("2 agents running");
+    expect(tagOf(bothWarn, 'data-testid="dock-section-agents"')).toContain("1 needs you, 2 running");
+
+    const bothDanger = html({ agentsRunning: 3, agentAttention: 2, agentAttentionTone: "danger", agentErrorCount: 2 });
+    expect(bothDanger).toContain('data-tone="danger"');
+    expect(bothDanger).toContain("bg-danger/20 text-danger");
+    expect(bothDanger).toContain("dock-agents-running");
+    expect(bothDanger).toContain('data-testid="dock-agents-running-count">3<');
+    expect(bothDanger).toContain("2 agents failed");
+    expect(bothDanger).toContain("3 agents running");
+    expect(tagOf(bothDanger, 'data-testid="dock-section-agents"')).toContain("2 failed, 3 running");
   });
 });
 

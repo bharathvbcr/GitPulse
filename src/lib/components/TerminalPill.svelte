@@ -1,15 +1,17 @@
 <script lang="ts">
   import { repoStore } from "../stores/repoStore";
   import { hostPlatform } from "../stores/platformStore";
+  import { maviStore } from "../mavi/store.svelte";
+  import { STATUS_LABEL, STATUS_PRIORITY } from "../mavi/threads";
   import { shortcutTextLabel } from "../ui/platformCopy";
   import { PanelBottom } from "@lucide/svelte";
   import { onDestroy, untrack } from "svelte";
   import type { LeaseWaiter } from "../stores/hostLoadStore";
   import type { TerminalContext } from "../terminal/sessionContext";
   import { panelTabCounts } from "../terminal/panelTabCounts";
-  import { activityAttentionLabel, sessionActivity } from "../terminal/sessionActivity";
+  import { activityAttentionLabel, classifyAttentionUrgency, sessionActivity } from "../terminal/sessionActivity";
   import { terminalSessions } from "../terminal/sessionRegistry";
-  import { terminalPillView } from "../terminal/statusPill";
+  import { terminalPillView, type PillAttentionTone, type PillSession } from "../terminal/statusPill";
   import { isGenericLauncherTitle } from "../terminal/tabs";
   import { diagnostics } from "../diagnostics/diagnostics";
   import LauncherIcon from "./LauncherIcon.svelte";
@@ -49,8 +51,30 @@
     );
   }
 
-  let pillSessions = $derived(
-    $terminalSessions.map((session) => {
+  let maviUrgentSessions = $derived(
+    maviStore.records
+      .filter((record) => {
+        const phase = maviStore.summaryOf(record)?.phase;
+        return !!phase && phase !== "ended";
+      })
+      .map((record) => ({ record, status: maviStore.status(record) }))
+      .filter((entry) => entry.status === "needs_you" || entry.status === "failed")
+      .sort((a, b) => STATUS_PRIORITY.indexOf(a.status) - STATUS_PRIORITY.indexOf(b.status))
+      .map(({ record, status }): PillSession => ({
+        key: `mavi:${record.key}`,
+        repoPath: record.target.kind === "local" ? record.target.root : record.target.dir,
+        label: "Mavi",
+        launcher: "manvi",
+        status: status === "failed" ? "error" : "running",
+        title: record.title,
+        canReveal: true,
+        attention: STATUS_LABEL[status],
+        attentionTone: status === "failed" ? "danger" : "warn",
+      })),
+  );
+
+  let pillSessions = $derived<PillSession[]>([
+    ...$terminalSessions.map((session): PillSession => {
       const launcher = session.launcher ?? "shell";
       const liveAct = session.sessionId ? $sessionActivity.get(session.sessionId) : undefined;
       const registryTitle =
@@ -61,6 +85,13 @@
         liveAct?.title && !isGenericLauncherTitle(liveAct.title, launcher)
           ? liveAct.title
           : undefined;
+      const attention = session.attention ?? activityAttentionLabel(liveAct);
+      const liveUrgency = classifyAttentionUrgency(liveAct?.attention);
+      const attentionTone: PillAttentionTone | null = attention
+        ? session.status === "error" || liveUrgency === "error" || /fail|error/i.test(attention)
+          ? "danger"
+          : "warn"
+        : null;
       return {
         key: session.key,
         repoPath: session.repoPath,
@@ -73,12 +104,14 @@
         canReveal: typeof session.reveal === "function",
         isActive: session.isActive,
         splitSlot: session.splitSlot,
-        attention: session.attention ?? activityAttentionLabel(liveAct),
+        attention,
+        attentionTone,
         parentSessionId: session.parentSessionId ?? null,
         childAlias: session.childAlias ?? null,
       };
     }),
-  );
+    ...maviUrgentSessions,
+  ]);
   let openDockTabs = $derived(panelTabCounts.countFor($panelTabCounts, $repoStore.currentPath));
   let terminalPill = $derived(
     terminalPillView(pillSessions, {
@@ -91,8 +124,23 @@
     }),
   );
   let pillLabel = $derived.by(() => {
-    const count = terminalPill.alive > 1 ? `, ${terminalPill.alive} sessions` : "";
-    return terminalPill.summary ? `Dock, ${terminalPill.summary}${count}` : `Dock${count}`;
+    const parts = ["Dock"];
+    if (terminalPill.summary) parts.push(terminalPill.summary);
+    if (terminalPill.attentionLabel) parts.push(terminalPill.attentionLabel);
+    if (terminalPill.alive > 1) parts.push(`${terminalPill.alive} sessions`);
+    return parts.join(", ");
+  });
+  let pillChrome = $derived.by(() => {
+    if (terminalPill.attentionTone === "danger") {
+      return "border-danger/65 bg-danger/15 text-danger hover:border-danger hover:bg-danger/20";
+    }
+    if (terminalPill.attentionTone === "warn") {
+      return "border-warn/65 bg-warn/15 text-warn hover:border-warn hover:bg-warn/20";
+    }
+    if ($repoStore.terminalOpen) {
+      return "border-accent bg-accent/10 text-accent";
+    }
+    return "border-edge bg-surfaceHover text-textPrimary hover:border-edgeStrong hover:bg-accent/10";
   });
 
   /**
@@ -208,10 +256,9 @@
       aria-label={pillLabel}
       onclick={toggleDock}
       onkeydown={onPillKeydown}
+      data-attention-tone={terminalPill.attentionTone ?? undefined}
       title="Toggle the dock ({shortcutTextLabel('⌃`', $hostPlatform.os)})"
-      class="inline-flex h-6 max-w-[16rem] shrink-0 items-center gap-1 whitespace-nowrap rounded-full border px-2 text-meta font-medium leading-none transition-colors {$repoStore.terminalOpen
-        ? 'border-accent bg-accent/10 text-accent'
-        : 'border-edge bg-surfaceHover text-textPrimary hover:border-edgeStrong hover:bg-accent/10'}"
+      class="inline-flex h-6 max-w-[16rem] shrink-0 items-center gap-1 whitespace-nowrap rounded-full border px-2 text-meta font-medium leading-none transition-colors {pillChrome}"
     >
       <PanelBottom size={12} class="shrink-0" />
       <span>Dock</span>
@@ -221,9 +268,22 @@
         {/if}
         <span class="min-w-0 max-w-[8rem] truncate font-mono opacity-80" data-testid="terminal-pill-summary">{terminalPill.summary}</span>
       {/if}
+      {#if terminalPill.attentionLabel}
+        <span
+          class="inline-flex h-4 shrink-0 items-center rounded-full px-1.5 text-micro font-medium leading-none {terminalPill.attentionTone === 'danger'
+            ? 'bg-danger/20 text-danger'
+            : 'bg-warn/20 text-warn'}"
+          data-testid="terminal-pill-attention"
+          data-tone={terminalPill.attentionTone ?? "warn"}
+        >{terminalPill.attentionLabel}</span>
+      {/if}
       {#if terminalPill.alive > 0}
         <span
-          class="inline-flex h-3.5 min-w-3.5 items-center justify-center rounded-full bg-accent/25 px-1 font-mono leading-none text-accent"
+          class="inline-flex h-3.5 min-w-3.5 shrink-0 items-center justify-center rounded-full px-1 font-mono leading-none {terminalPill.attentionTone === 'danger'
+            ? 'bg-danger/25 text-danger'
+            : terminalPill.attentionTone === 'warn'
+              ? 'bg-warn/25 text-warn'
+              : 'bg-accent/25 text-accent'}"
           data-testid="terminal-pill-count"
         >{terminalPill.alive}</span>
       {/if}
