@@ -8,6 +8,7 @@ export type ForgeKind = "git_hub" | "git_lab" | "bitbucket";
 export interface ForgeRepoRef {
   kind: ForgeKind;
   host: string;
+  port?: number;
   owner: string;
   name: string;
   full_path: string;

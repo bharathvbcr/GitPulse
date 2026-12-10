@@ -10,14 +10,16 @@ pub mod keychain;
 pub mod trackers;
 
 use crate::engine::git_cli::{git_text, validate_repo};
-use crate::github::{
-    is_github_host, outcome, GitHubContext, IssueInfo, PullRequestInfo, WorkflowRunInfo,
-};
+use crate::engine::process::capture_command;
+use crate::github::{outcome, GitHubContext, IssueInfo, PullRequestInfo, WorkflowRunInfo};
 use crate::ipc_error::CommandError;
 use http::{header, HeaderValue, Method};
 use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
-use std::time::Duration;
+use std::path::{Path, PathBuf};
+use std::sync::{Mutex, OnceLock};
+use std::time::{Duration, SystemTime};
 use url::Url;
 use zeroize::Zeroizing;
 
@@ -26,8 +28,11 @@ pub(crate) const MAX_FORGE_RESPONSE_BYTES: usize = 512 * 1024;
 /// Request timeout for forge/tracker API calls.
 pub(crate) const FORGE_REQUEST_TIMEOUT: Duration = Duration::from_secs(15);
 const FORGE_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+/// Hard timeout for non-connecting `ssh -G` host alias resolution.
+const SSH_CONFIG_RESOLVE_TIMEOUT: Duration = Duration::from_secs(2);
+const MAX_SSH_ALIAS_CACHE_ENTRIES: usize = 512;
 const MAX_TOKEN_LEN: usize = 512;
-const MAX_COMPONENT_LEN: usize = 128;
+const MAX_COMPONENT_LEN: usize = 100;
 
 /// Supported Git hosting forges.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -60,6 +65,9 @@ impl ForgeKind {
 pub struct ForgeRepoRef {
     pub kind: ForgeKind,
     pub host: String,
+    /// Optional custom HTTPS port (omitted for default 443 and non-HTTPS remotes).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub port: Option<u16>,
     /// Organization/owner or GitLab namespace path (e.g. `org/team`).
     pub owner: String,
     /// Repository slug (final path segment).
@@ -69,8 +77,16 @@ pub struct ForgeRepoRef {
 }
 
 impl ForgeRepoRef {
+    /// Host authority (`host` or `host:port` when a custom HTTPS port is configured).
+    pub fn host_authority(&self) -> String {
+        match self.port {
+            Some(port) => format!("{}:{port}", self.host),
+            None => self.host.clone(),
+        }
+    }
+
     pub fn html_url(&self) -> String {
-        format!("https://{}/{}", self.host, self.full_path)
+        format!("https://{}/{}", self.host_authority(), self.full_path)
     }
 
     pub fn slug(&self) -> String {
@@ -208,89 +224,271 @@ pub trait ForgeProvider: Send + Sync {
     ) -> Result<ForgeNoteReceipt, CommandError>;
 }
 
-/// Classifies a hostname into a [`ForgeKind`], supporting GitHub, GitLab (including
-/// `gitlab.*` and explicitly configured self-hosted GitLab domains), and Bitbucket.
-pub fn classify_forge_host(host: &str, self_hosted_gitlab_hosts: &[String]) -> Option<ForgeKind> {
-    let h = host.trim().to_ascii_lowercase();
-    if h.is_empty() {
-        return None;
+/// Explicit self-hosted forge host overrides loaded from environment variables:
+/// `WAYLODE_GITHUB_HOSTS`, `WAYLODE_GITLAB_HOSTS`, and `WAYLODE_BITBUCKET_HOSTS`.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ForgeHostOverrides {
+    pub github: Vec<String>,
+    pub gitlab: Vec<String>,
+    pub bitbucket: Vec<String>,
+}
+
+impl ForgeHostOverrides {
+    /// Loads validated host overrides from `WAYLODE_GITHUB_HOSTS`, `WAYLODE_GITLAB_HOSTS`,
+    /// and `WAYLODE_BITBUCKET_HOSTS`.
+    pub fn from_env() -> Self {
+        Self {
+            github: configured_self_hosted_github_hosts(),
+            gitlab: configured_self_hosted_gitlab_hosts(),
+            bitbucket: configured_self_hosted_bitbucket_hosts(),
+        }
     }
-    if is_github_host(&h) {
-        return Some(ForgeKind::GitHub);
-    }
-    if h == "gitlab.com"
-        || h.ends_with(".gitlab.com")
-        || h.starts_with("gitlab.")
-        || self_hosted_gitlab_hosts
-            .iter()
-            .any(|configured| configured.trim().eq_ignore_ascii_case(&h))
-    {
-        return Some(ForgeKind::GitLab);
-    }
-    if h == "bitbucket.org" || h.ends_with(".bitbucket.org") {
-        return Some(ForgeKind::Bitbucket);
+}
+
+/// Host-agnostic parsed Git remote URL shared by both GitHub and multi-forge discovery.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct ParsedRemoteUrl {
+    pub host: String,
+    pub port: Option<u16>,
+    pub segments: Vec<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RemoteScheme {
+    SshScp,
+    Ssh,
+    Git,
+    Https,
+    Http,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+struct SshAliasCacheKey {
+    config_path: Option<PathBuf>,
+    config_mtime: Option<SystemTime>,
+    alias: String,
+}
+
+static SSH_ALIAS_CACHE: OnceLock<Mutex<HashMap<SshAliasCacheKey, Option<String>>>> =
+    OnceLock::new();
+
+fn ssh_alias_cache() -> &'static Mutex<HashMap<SshAliasCacheKey, Option<String>>> {
+    SSH_ALIAS_CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn default_ssh_config_path() -> Option<PathBuf> {
+    let home = std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE"))?;
+    let path = PathBuf::from(home).join(".ssh").join("config");
+    path.is_file().then_some(path)
+}
+
+/// Extracts the resolved `hostname` directive from `ssh -G` stdout, validating it
+/// against [`is_valid_forge_host`].
+pub(crate) fn parse_ssh_g_hostname(stdout: &[u8]) -> Option<String> {
+    for line in String::from_utf8_lossy(stdout).lines() {
+        let Some((key, value)) = line.split_once(char::is_whitespace) else {
+            continue;
+        };
+        if key.eq_ignore_ascii_case("hostname") {
+            let resolved = value.trim().to_ascii_lowercase();
+            if is_valid_forge_host(&resolved) {
+                return Some(resolved);
+            }
+            return None;
+        }
     }
     None
 }
 
-/// Parses and classifies a Git remote URL (SSH scp-style, `ssh://`, `git://`, `https://`, `http://`)
-/// into a [`ForgeRepoRef`]. Strips embedded credentials and `.git` suffix safely.
-pub fn classify_remote_url(url: &str, self_hosted_gitlab_hosts: &[String]) -> Option<ForgeRepoRef> {
+fn resolve_ssh_hostname_uncached(
+    ssh_program: &str,
+    config_path: Option<&Path>,
+    alias: &str,
+    timeout: Duration,
+) -> Option<String> {
+    if !is_valid_ssh_alias(alias) {
+        return None;
+    }
+    let config_str = config_path.and_then(Path::to_str);
+    let mut args: Vec<&str> = Vec::with_capacity(5);
+    if let Some(cfg) = config_str {
+        args.push("-F");
+        args.push(cfg);
+    }
+    args.push("-G");
+    args.push("--");
+    args.push(alias);
+
+    let output = capture_command(ssh_program, &args, None, timeout, &[]).ok()?;
+    if !output.success {
+        return None;
+    }
+    parse_ssh_g_hostname(&output.stdout)
+}
+
+fn resolve_ssh_hostname_cached(
+    ssh_program: &str,
+    config_path: Option<&Path>,
+    alias: &str,
+    timeout: Duration,
+) -> Option<String> {
+    let trimmed = alias.trim();
+    if !is_valid_ssh_alias(trimmed) {
+        return None;
+    }
+    let config_mtime = config_path.and_then(|p| std::fs::metadata(p).ok()?.modified().ok());
+    let key = SshAliasCacheKey {
+        config_path: config_path.map(Path::to_path_buf),
+        config_mtime,
+        alias: trimmed.to_ascii_lowercase(),
+    };
+    {
+        let cache = ssh_alias_cache()
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(cached) = cache.get(&key) {
+            return cached.clone();
+        }
+    }
+    let resolved = resolve_ssh_hostname_uncached(ssh_program, config_path, trimmed, timeout);
+    let mut cache = ssh_alias_cache()
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if cache.len() >= MAX_SSH_ALIAS_CACHE_ENTRIES {
+        cache.clear();
+    }
+    cache.insert(key, resolved.clone());
+    resolved
+}
+
+/// Resolves an SSH host alias via non-connecting `ssh -G -- <alias>`, caching results
+/// in memory by alias and `~/.ssh/config` modification time. Returns `None` when `ssh`
+/// is unavailable, times out, or fails so callers fall back to the raw host token.
+pub(crate) fn resolve_ssh_hostname(alias: &str) -> Option<String> {
+    let config_path = default_ssh_config_path();
+    resolve_ssh_hostname_cached(
+        "ssh",
+        config_path.as_deref(),
+        alias,
+        SSH_CONFIG_RESOLVE_TIMEOUT,
+    )
+}
+
+fn parse_valid_port(port_str: &str) -> Option<u16> {
+    if port_str.is_empty() || !port_str.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let port = port_str.parse::<u16>().ok()?;
+    (port != 0).then_some(port)
+}
+
+fn canonicalize_forge_host(host: &str) -> String {
+    if host.eq_ignore_ascii_case("ssh.github.com") {
+        "github.com".to_string()
+    } else {
+        host.to_ascii_lowercase()
+    }
+}
+
+/// Shared host-agnostic Git remote URL parser with an injectable SSH alias resolver.
+///
+/// Supports SCP-style SSH (`git@host:path`, `user@host:path`), `ssh://`, `git://`,
+/// `https://` (with optional custom port), and `http://`. Strips embedded credentials
+/// and `.git` suffixes safely, rejects malformed colons, dot-segments, leading dashes,
+/// whitespace, and control characters.
+pub(crate) fn parse_remote_url_with_ssh_resolver<F>(
+    url: &str,
+    resolve_ssh: F,
+) -> Option<ParsedRemoteUrl>
+where
+    F: Fn(&str) -> Option<String>,
+{
     let trimmed = url.trim();
     if trimmed.is_empty() {
         return None;
     }
 
-    let (raw_host, raw_path, strip_port) = if let Some(rest) = trimmed.strip_prefix("git@") {
+    let (scheme, raw_host, raw_path) = if let Some(rest) = trimmed.strip_prefix("git@") {
         let (h, p) = rest.split_once(':')?;
-        (h, p, false)
+        (RemoteScheme::SshScp, h, p)
     } else if !trimmed.contains("://") && trimmed.contains('@') && trimmed.contains(':') {
         let (_, after_at) = trimmed.split_once('@')?;
         let (h, p) = after_at.split_once(':')?;
-        (h, p, false)
+        (RemoteScheme::SshScp, h, p)
     } else {
-        const SCHEMES: [(&str, bool); 4] = [
-            ("ssh://", true),
-            ("git://", true),
-            ("https://", false),
-            ("http://", false),
+        const SCHEMES: [(&str, RemoteScheme); 4] = [
+            ("ssh://", RemoteScheme::Ssh),
+            ("git://", RemoteScheme::Git),
+            ("https://", RemoteScheme::Https),
+            ("http://", RemoteScheme::Http),
         ];
         let lower = trimmed.to_ascii_lowercase();
         let mut matched = None;
-        for (scheme, allow_port) in SCHEMES {
-            if lower.starts_with(scheme) {
-                let rem = trimmed[scheme.len()..].trim();
+        for (prefix, scheme) in SCHEMES {
+            if lower.starts_with(prefix) {
+                let rem = trimmed[prefix.len()..].trim();
                 let (h, p) = rem.split_once('/')?;
-                matched = Some((h, p, allow_port));
+                matched = Some((scheme, h, p));
                 break;
             }
         }
         matched?
     };
 
-    let raw_host = raw_host
+    // Strip any embedded userinfo (`user:pass@` or `git@`) so credentials never leak
+    // into `host`, `html_url()`, or CLI flags.
+    let host_and_port = raw_host
         .rsplit_once('@')
         .map_or(raw_host, |(_, h)| h)
         .trim();
-    let mut host = raw_host;
-    if strip_port {
-        if let Some((h, port)) = host.split_once(':') {
-            if !port.is_empty() && port.bytes().all(|b| b.is_ascii_digit()) {
-                host = h.trim();
-            }
-        }
-    }
-
-    if !is_valid_forge_host(host) {
+    if host_and_port
+        .chars()
+        .any(|c| c.is_whitespace() || c.is_control())
+    {
         return None;
     }
-    let canonical_host = if host.eq_ignore_ascii_case("ssh.github.com") {
-        "github.com".to_string()
-    } else {
-        host.to_ascii_lowercase()
+
+    let (raw_host_token, port) = match scheme {
+        RemoteScheme::Https => {
+            if let Some((h, port_str)) = host_and_port.split_once(':') {
+                let parsed_port = parse_valid_port(port_str)?;
+                (h.trim(), (parsed_port != 443).then_some(parsed_port))
+            } else {
+                (host_and_port, None)
+            }
+        }
+        RemoteScheme::Ssh | RemoteScheme::Git => {
+            if let Some((h, port_str)) = host_and_port.split_once(':') {
+                let _ = parse_valid_port(port_str)?;
+                (h.trim(), None)
+            } else {
+                (host_and_port, None)
+            }
+        }
+        RemoteScheme::Http | RemoteScheme::SshScp => (host_and_port, None),
     };
 
-    let kind = classify_forge_host(&canonical_host, self_hosted_gitlab_hosts)?;
+    let resolved_host = if matches!(scheme, RemoteScheme::SshScp | RemoteScheme::Ssh) {
+        if !is_valid_ssh_alias(raw_host_token) {
+            return None;
+        }
+        match resolve_ssh(raw_host_token) {
+            Some(resolved) if is_valid_forge_host(&resolved) => resolved,
+            _ => {
+                if !is_valid_forge_host(raw_host_token) {
+                    return None;
+                }
+                raw_host_token.to_string()
+            }
+        }
+    } else {
+        if !is_valid_forge_host(raw_host_token) {
+            return None;
+        }
+        raw_host_token.to_string()
+    };
+
+    let canonical_host = canonicalize_forge_host(&resolved_host);
 
     let clean_path = raw_path
         .trim()
@@ -300,36 +498,179 @@ pub fn classify_remote_url(url: &str, self_hosted_gitlab_hosts: &[String]) -> Op
         .unwrap_or(clean_path)
         .trim_end_matches('/');
 
-    let segments: Vec<&str> = clean_path.split('/').filter(|s| !s.is_empty()).collect();
+    let segments: Vec<String> = clean_path
+        .split('/')
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .collect();
     if segments.len() < 2 {
-        return None;
-    }
-    if kind != ForgeKind::GitLab && segments.len() != 2 {
         return None;
     }
     if !segments.iter().all(|seg| is_valid_forge_segment(seg)) {
         return None;
     }
 
-    let (name, owner_segments) = segments.split_last()?;
-    let name = (*name).to_string();
+    Some(ParsedRemoteUrl {
+        host: canonical_host,
+        port,
+        segments,
+    })
+}
+
+/// Parses a Git remote URL using the cached `ssh -G` host alias resolver.
+pub(crate) fn parse_remote_url(url: &str) -> Option<ParsedRemoteUrl> {
+    parse_remote_url_with_ssh_resolver(url, resolve_ssh_hostname)
+}
+
+fn is_builtin_github_host(h: &str) -> bool {
+    h == "github.com" || h.ends_with(".github.com") || h.ends_with(".ghe.com")
+}
+
+/// True for hosts GitHub serves (`github.com`, `*.github.com`, `*.ghe.com`) plus any
+/// explicitly configured self-hosted GitHub Enterprise Server hosts.
+pub fn is_github_host_with_overrides(host: &str, self_hosted_github_hosts: &[String]) -> bool {
+    let h = host.trim().to_ascii_lowercase();
+    if h.is_empty() {
+        return false;
+    }
+    is_builtin_github_host(&h)
+        || self_hosted_github_hosts
+            .iter()
+            .any(|configured| configured.trim().eq_ignore_ascii_case(&h))
+}
+
+/// True for built-in GitHub hosts and hosts configured in `WAYLODE_GITHUB_HOSTS`.
+pub fn is_github_host(host: &str) -> bool {
+    let extra = configured_self_hosted_github_hosts();
+    is_github_host_with_overrides(host, &extra)
+}
+
+/// Classifies a hostname into a [`ForgeKind`] using explicit host overrides for
+/// GitHub, GitLab, and Bitbucket.
+pub fn classify_forge_host_with_overrides(
+    host: &str,
+    overrides: &ForgeHostOverrides,
+) -> Option<ForgeKind> {
+    let h = host.trim().to_ascii_lowercase();
+    if h.is_empty() {
+        return None;
+    }
+    if is_github_host_with_overrides(&h, &overrides.github) {
+        return Some(ForgeKind::GitHub);
+    }
+    if h == "gitlab.com"
+        || h.ends_with(".gitlab.com")
+        || h.starts_with("gitlab.")
+        || overrides
+            .gitlab
+            .iter()
+            .any(|configured| configured.trim().eq_ignore_ascii_case(&h))
+    {
+        return Some(ForgeKind::GitLab);
+    }
+    if h == "bitbucket.org"
+        || h.ends_with(".bitbucket.org")
+        || overrides
+            .bitbucket
+            .iter()
+            .any(|configured| configured.trim().eq_ignore_ascii_case(&h))
+    {
+        return Some(ForgeKind::Bitbucket);
+    }
+    None
+}
+
+/// Classifies a hostname into a [`ForgeKind`], supporting GitHub, GitLab (including
+/// `gitlab.*` and explicitly configured self-hosted GitLab domains), and Bitbucket,
+/// as well as `WAYLODE_GITHUB_HOSTS` and `WAYLODE_BITBUCKET_HOSTS`.
+pub fn classify_forge_host(host: &str, self_hosted_gitlab_hosts: &[String]) -> Option<ForgeKind> {
+    let overrides = ForgeHostOverrides {
+        github: configured_self_hosted_github_hosts(),
+        gitlab: self_hosted_gitlab_hosts.to_vec(),
+        bitbucket: configured_self_hosted_bitbucket_hosts(),
+    };
+    classify_forge_host_with_overrides(host, &overrides)
+}
+
+/// Parses and classifies a Git remote URL into a [`ForgeRepoRef`] using explicit
+/// [`ForgeHostOverrides`] and an injectable SSH alias resolver.
+pub(crate) fn classify_remote_url_with_options<F>(
+    url: &str,
+    overrides: &ForgeHostOverrides,
+    resolve_ssh: F,
+) -> Option<ForgeRepoRef>
+where
+    F: Fn(&str) -> Option<String>,
+{
+    let parsed = parse_remote_url_with_ssh_resolver(url, resolve_ssh)?;
+    let kind = classify_forge_host_with_overrides(&parsed.host, overrides)?;
+
+    if kind != ForgeKind::GitLab && parsed.segments.len() != 2 {
+        return None;
+    }
+
+    let (name, owner_segments) = parsed.segments.split_last()?;
+    let name = name.clone();
     let owner = owner_segments.join("/");
-    let full_path = segments.join("/");
+    let full_path = parsed.segments.join("/");
 
     Some(ForgeRepoRef {
         kind,
-        host: canonical_host,
+        host: parsed.host,
+        port: parsed.port,
         owner,
         name,
         full_path,
     })
 }
 
-/// Selects the primary trusted forge remote from `git remote -v` output.
-pub fn pick_forge_remote(
+/// Parses and classifies a Git remote URL using explicit [`ForgeHostOverrides`] and the
+/// cached `ssh -G` host alias resolver.
+pub fn classify_remote_url_with_overrides(
+    url: &str,
+    overrides: &ForgeHostOverrides,
+) -> Option<ForgeRepoRef> {
+    classify_remote_url_with_options(url, overrides, resolve_ssh_hostname)
+}
+
+/// Parses and classifies a Git remote URL (SSH scp-style, `ssh://`, `git://`, `https://`, `http://`)
+/// into a [`ForgeRepoRef`]. Strips embedded credentials and `.git` suffix safely.
+pub fn classify_remote_url(url: &str, self_hosted_gitlab_hosts: &[String]) -> Option<ForgeRepoRef> {
+    let overrides = ForgeHostOverrides {
+        github: configured_self_hosted_github_hosts(),
+        gitlab: self_hosted_gitlab_hosts.to_vec(),
+        bitbucket: configured_self_hosted_bitbucket_hosts(),
+    };
+    classify_remote_url_with_overrides(url, &overrides)
+}
+
+/// Selects the primary trusted forge remote from `git remote -v` output, honoring an
+/// optional preferred remote name (from `git config --local waylode.remote`) before
+/// falling back to `origin` and then the first valid fetch remote.
+pub fn pick_forge_remote_with_options(
     remote_v_output: &str,
-    self_hosted_gitlab_hosts: &[String],
+    overrides: &ForgeHostOverrides,
+    preferred_remote: Option<&str>,
 ) -> Option<NamedForgeRemote> {
+    pick_forge_remote_with_resolver(
+        remote_v_output,
+        overrides,
+        preferred_remote,
+        resolve_ssh_hostname,
+    )
+}
+
+pub(crate) fn pick_forge_remote_with_resolver<F>(
+    remote_v_output: &str,
+    overrides: &ForgeHostOverrides,
+    preferred_remote: Option<&str>,
+    resolve_ssh: F,
+) -> Option<NamedForgeRemote>
+where
+    F: Fn(&str) -> Option<String> + Copy,
+{
+    let preferred_name = preferred_remote.map(str::trim).filter(|s| !s.is_empty());
+    let mut preferred: Option<NamedForgeRemote> = None;
     let mut origin: Option<NamedForgeRemote> = None;
     let mut first: Option<NamedForgeRemote> = None;
 
@@ -344,40 +685,86 @@ pub fn pick_forge_remote(
         if matches!(parts.next(), Some("(push)")) {
             continue;
         }
-        if let Some(repo) = classify_remote_url(url, self_hosted_gitlab_hosts) {
+        if let Some(repo) = classify_remote_url_with_options(url, overrides, resolve_ssh) {
             let named = NamedForgeRemote {
                 remote_name: name.to_string(),
                 repo,
             };
-            if name == "origin" {
-                origin = Some(named);
+            if preferred_name == Some(name) {
+                preferred = Some(named);
                 break;
             }
-            if first.is_none() {
+            if name == "origin" && origin.is_none() {
+                origin = Some(named);
+                if preferred_name.is_none() {
+                    break;
+                }
+            } else if first.is_none() {
                 first = Some(named);
             }
         }
     }
 
-    origin.or(first)
+    preferred.or(origin).or(first)
+}
+
+/// Selects the primary trusted forge remote from `git remote -v` output.
+pub fn pick_forge_remote(
+    remote_v_output: &str,
+    self_hosted_gitlab_hosts: &[String],
+) -> Option<NamedForgeRemote> {
+    let overrides = ForgeHostOverrides {
+        github: configured_self_hosted_github_hosts(),
+        gitlab: self_hosted_gitlab_hosts.to_vec(),
+        bitbucket: configured_self_hosted_bitbucket_hosts(),
+    };
+    pick_forge_remote_with_options(remote_v_output, &overrides, None)
+}
+
+fn parse_configured_hosts(raw: &str) -> Vec<String> {
+    raw.split(',')
+        .map(|s| s.trim().to_ascii_lowercase())
+        .filter(|s| !s.is_empty() && is_valid_forge_host(s))
+        .collect()
+}
+
+fn configured_hosts_from_env(var_name: &str) -> Vec<String> {
+    parse_configured_hosts(&std::env::var(var_name).unwrap_or_default())
+}
+
+/// Reads configured self-hosted GitHub Enterprise Server hosts from `WAYLODE_GITHUB_HOSTS` (comma-separated).
+pub fn configured_self_hosted_github_hosts() -> Vec<String> {
+    configured_hosts_from_env("WAYLODE_GITHUB_HOSTS")
 }
 
 /// Reads configured self-hosted GitLab hosts from `WAYLODE_GITLAB_HOSTS` (comma-separated).
 pub fn configured_self_hosted_gitlab_hosts() -> Vec<String> {
-    std::env::var("WAYLODE_GITLAB_HOSTS")
-        .unwrap_or_default()
-        .split(',')
-        .map(|s| s.trim().to_ascii_lowercase())
-        .filter(|s| !s.is_empty() && is_valid_forge_host(s))
-        .collect()
+    configured_hosts_from_env("WAYLODE_GITLAB_HOSTS")
+}
+
+/// Reads configured self-hosted Bitbucket hosts from `WAYLODE_BITBUCKET_HOSTS` (comma-separated).
+pub fn configured_self_hosted_bitbucket_hosts() -> Vec<String> {
+    configured_hosts_from_env("WAYLODE_BITBUCKET_HOSTS")
+}
+
+/// Reads the repository-local preferred remote name from `git config --local waylode.remote`.
+pub(crate) fn configured_preferred_remote(repo: &Path) -> Option<String> {
+    git_text(repo, &["config", "--local", "--get", "waylode.remote"])
+        .ok()
+        .map(|v| v.trim().to_string())
+        .filter(|v| !v.is_empty())
 }
 
 /// Discovers the repository's configured Git forge remote (GitHub, GitLab, or Bitbucket).
 pub fn discover_forge_remote(repo_path: &str) -> Result<Option<ForgeRepoRef>, CommandError> {
     let repo = validate_repo(repo_path)?;
     let stdout = git_text(&repo, &["remote", "-v"])?;
-    let extra_hosts = configured_self_hosted_gitlab_hosts();
-    Ok(pick_forge_remote(&stdout, &extra_hosts).map(|named| named.repo))
+    let preferred = configured_preferred_remote(&repo);
+    let overrides = ForgeHostOverrides::from_env();
+    Ok(
+        pick_forge_remote_with_options(&stdout, &overrides, preferred.as_deref())
+            .map(|named| named.repo),
+    )
 }
 
 /// Loads unified context for a non-GitHub forge (`GitLab` or `Bitbucket`) using [`ForgeProvider`].
@@ -545,6 +932,17 @@ fn is_valid_forge_host(host: &str) -> bool {
         && host
             .bytes()
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-'))
+}
+
+fn is_valid_ssh_alias(alias: &str) -> bool {
+    !alias.is_empty()
+        && alias.len() <= MAX_COMPONENT_LEN
+        && !alias.starts_with('-')
+        && !alias.starts_with('.')
+        && !alias.contains(':')
+        && alias
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'_'))
 }
 
 fn is_valid_forge_segment(seg: &str) -> bool {
@@ -757,12 +1155,327 @@ origin\thttps://github.com/attacker/fake.git (push)
     #[test]
     fn ssrf_validator_rejects_http_private_loopback_and_metadata_hosts() {
         assert!(validate_https_api_base("https://gitlab.com/api/v4").is_ok());
+        assert!(validate_https_api_base("https://git.corp.example:8443/api/v4").is_ok());
         assert!(validate_https_api_base("http://gitlab.com/api/v4").is_err());
         assert!(validate_https_api_base("https://127.0.0.1/api/v4").is_err());
+        assert!(validate_https_api_base("https://127.0.0.1:8443/api/v4").is_err());
         assert!(validate_https_api_base("https://169.254.169.254/latest/meta-data").is_err());
         assert!(validate_https_api_base("https://10.0.0.5/api/v4").is_err());
         assert!(validate_https_api_base("https://localhost/api/v4").is_err());
         assert!(validate_https_api_base("https://[::1]/api/v4").is_err());
         assert!(validate_https_api_base("https://user:pass@gitlab.com/api/v4").is_err());
+    }
+
+    #[test]
+    fn parses_custom_https_ports_and_rejects_malformed_colons() {
+        let overrides = ForgeHostOverrides {
+            github: vec!["git.corp.example".to_string()],
+            gitlab: vec!["gl.corp.example".to_string()],
+            bitbucket: vec!["bb.corp.example".to_string()],
+        };
+
+        let ghes = classify_remote_url_with_options(
+            "https://git.corp.example:8443/team/service.git",
+            &overrides,
+            |_| None,
+        )
+        .unwrap();
+        assert_eq!(ghes.kind, ForgeKind::GitHub);
+        assert_eq!(ghes.host, "git.corp.example");
+        assert_eq!(ghes.port, Some(8443));
+        assert_eq!(
+            ghes.html_url(),
+            "https://git.corp.example:8443/team/service"
+        );
+
+        let gl = classify_remote_url_with_options(
+            "https://user:secret@gl.corp.example:9443/org/sub/repo.git",
+            &overrides,
+            |_| None,
+        )
+        .unwrap();
+        assert_eq!(gl.kind, ForgeKind::GitLab);
+        assert_eq!(gl.host, "gl.corp.example");
+        assert_eq!(gl.port, Some(9443));
+        assert_eq!(gl.html_url(), "https://gl.corp.example:9443/org/sub/repo");
+        assert!(!gl.html_url().contains("secret"));
+
+        // Default HTTPS port 443 normalizes to None.
+        let default_port = classify_remote_url_with_options(
+            "https://git.corp.example:443/team/service.git",
+            &overrides,
+            |_| None,
+        )
+        .unwrap();
+        assert_eq!(default_port.port, None);
+        assert_eq!(
+            default_port.html_url(),
+            "https://git.corp.example/team/service"
+        );
+
+        // Malformed colons, port 0, overflow, http custom ports, and control chars are rejected.
+        for bad in [
+            "https://git.corp.example:/team/service.git",
+            "https://git.corp.example:0/team/service.git",
+            "https://git.corp.example:70000/team/service.git",
+            "https://git.corp.example:abc/team/service.git",
+            "https://git.corp.example:8443:9000/team/service.git",
+            "http://git.corp.example:8080/team/service.git",
+            "https://git.corp.example:8443/team/ser\x07vice.git",
+        ] {
+            assert!(
+                classify_remote_url_with_options(bad, &overrides, |_| None).is_none(),
+                "malformed remote {bad} must be rejected"
+            );
+        }
+    }
+
+    #[test]
+    fn resolves_ssh_aliases_including_ssh_github_com_and_falls_back_when_unavailable() {
+        let overrides = ForgeHostOverrides {
+            github: vec!["ghes.corp.example".to_string()],
+            gitlab: vec!["gl.corp.example".to_string()],
+            bitbucket: vec!["bb.corp.example".to_string()],
+        };
+
+        let resolver = |alias: &str| match alias {
+            "github-work" => Some("github.com".to_string()),
+            "github-443" => Some("ssh.github.com".to_string()),
+            "ghes_alias" => Some("ghes.corp.example".to_string()),
+            "bb-alias" => Some("bb.corp.example".to_string()),
+            _ => None,
+        };
+
+        let work =
+            classify_remote_url_with_options("git@github-work:org/repo.git", &overrides, resolver)
+                .unwrap();
+        assert_eq!(work.kind, ForgeKind::GitHub);
+        assert_eq!(work.host, "github.com");
+        assert_eq!(work.port, None);
+        assert_eq!(work.full_path, "org/repo");
+
+        let alt = classify_remote_url_with_options(
+            "ssh://git@github-443:443/org/repo.git",
+            &overrides,
+            resolver,
+        )
+        .unwrap();
+        assert_eq!(alt.kind, ForgeKind::GitHub);
+        assert_eq!(alt.host, "github.com");
+        assert_eq!(alt.port, None);
+
+        let ghes = classify_remote_url_with_options(
+            "git@ghes_alias:corp/service.git",
+            &overrides,
+            resolver,
+        )
+        .unwrap();
+        assert_eq!(ghes.kind, ForgeKind::GitHub);
+        assert_eq!(ghes.host, "ghes.corp.example");
+
+        let bb =
+            classify_remote_url_with_options("git@bb-alias:team/app.git", &overrides, resolver)
+                .unwrap();
+        assert_eq!(bb.kind, ForgeKind::Bitbucket);
+        assert_eq!(bb.host, "bb.corp.example");
+
+        // When ssh resolver returns None (unavailable/timeout), fall back to raw host.
+        let fallback =
+            classify_remote_url_with_options("git@github.com:org/repo.git", &overrides, |_| None)
+                .unwrap();
+        assert_eq!(fallback.kind, ForgeKind::GitHub);
+        assert_eq!(fallback.host, "github.com");
+    }
+
+    #[test]
+    fn parse_ssh_g_hostname_extracts_valid_host_and_rejects_hostile_values() {
+        let stdout = b"user git\nhostname github.com\nport 22\n";
+        assert_eq!(parse_ssh_g_hostname(stdout), Some("github.com".to_string()));
+
+        let mixed = b"hostname SSH.GitHub.Com\n";
+        assert_eq!(
+            parse_ssh_g_hostname(mixed),
+            Some("ssh.github.com".to_string())
+        );
+
+        assert_eq!(parse_ssh_g_hostname(b"hostname -evil.example\n"), None);
+        assert_eq!(parse_ssh_g_hostname(b"hostname host:2222\n"), None);
+        assert_eq!(parse_ssh_g_hostname(b"user git\nport 22\n"), None);
+    }
+
+    #[test]
+    fn ssh_resolution_falls_back_when_binary_missing_or_times_out() {
+        assert_eq!(
+            resolve_ssh_hostname_uncached(
+                "/nonexistent-waylode-ssh-binary",
+                None,
+                "github-work",
+                Duration::from_millis(200),
+            ),
+            None
+        );
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let dir = tempfile::tempdir().unwrap();
+            let slow_ssh = dir.path().join("slow-ssh");
+            std::fs::write(&slow_ssh, "#!/bin/sh\nsleep 5\n").unwrap();
+            let mut perms = std::fs::metadata(&slow_ssh).unwrap().permissions();
+            perms.set_mode(0o755);
+            std::fs::set_permissions(&slow_ssh, perms).unwrap();
+
+            assert_eq!(
+                resolve_ssh_hostname_uncached(
+                    slow_ssh.to_str().unwrap(),
+                    None,
+                    "github-work",
+                    Duration::from_millis(150),
+                ),
+                None
+            );
+        }
+    }
+
+    #[test]
+    fn ssh_g_resolves_real_config_and_invalidates_cache_on_mtime_change() {
+        // Only run the live `ssh -G` check when `ssh` is available on PATH.
+        if capture_command("ssh", &["-V"], None, Duration::from_secs(2), &[]).is_err() {
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = dir.path().join("config");
+        std::fs::write(
+            &cfg,
+            "Host github-work\n    HostName github.com\n    User git\n\nHost github-alt\n    HostName ssh.github.com\n    Port 443\n",
+        )
+        .unwrap();
+
+        let resolved = resolve_ssh_hostname_cached(
+            "ssh",
+            Some(&cfg),
+            "github-work",
+            SSH_CONFIG_RESOLVE_TIMEOUT,
+        );
+        assert_eq!(resolved.as_deref(), Some("github.com"));
+
+        let resolved_alt = resolve_ssh_hostname_cached(
+            "ssh",
+            Some(&cfg),
+            "github-alt",
+            SSH_CONFIG_RESOLVE_TIMEOUT,
+        );
+        assert_eq!(resolved_alt.as_deref(), Some("ssh.github.com"));
+
+        // Rewrite config with a bumped mtime to confirm cache invalidation.
+        std::thread::sleep(Duration::from_millis(20));
+        std::fs::write(
+            &cfg,
+            "Host github-work\n    HostName gitlab.com\n    User git\n",
+        )
+        .unwrap();
+        let resolved_updated = resolve_ssh_hostname_cached(
+            "ssh",
+            Some(&cfg),
+            "github-work",
+            SSH_CONFIG_RESOLVE_TIMEOUT,
+        );
+        assert_eq!(resolved_updated.as_deref(), Some("gitlab.com"));
+    }
+
+    #[test]
+    fn pick_forge_remote_honors_preferred_remote_before_origin_and_preserves_name() {
+        let output = "\
+origin\tgit@github-fork:me/waylode.git (fetch)
+origin\tgit@github-fork:me/waylode.git (push)
+upstream\tgit@github-work:canonical/waylode.git (fetch)
+upstream\tgit@github-work:canonical/waylode.git (push)
+";
+        let overrides = ForgeHostOverrides::default();
+        let resolver = |alias: &str| match alias {
+            "github-fork" | "github-work" => Some("github.com".to_string()),
+            _ => None,
+        };
+
+        // Preferred remote wins even when listed after origin, keeping remote_name intact.
+        let picked =
+            pick_forge_remote_with_resolver(output, &overrides, Some("upstream"), resolver)
+                .unwrap();
+        assert_eq!(picked.remote_name, "upstream");
+        assert_eq!(picked.repo.host, "github.com");
+        assert_eq!(picked.repo.full_path, "canonical/waylode");
+
+        // Missing preferred remote falls back to origin.
+        let fallback =
+            pick_forge_remote_with_resolver(output, &overrides, Some("missing"), resolver).unwrap();
+        assert_eq!(fallback.remote_name, "origin");
+        assert_eq!(fallback.repo.full_path, "me/waylode");
+    }
+
+    #[test]
+    fn discover_forge_remote_honors_local_waylode_remote_config() {
+        let dir = crate::test_support::git_repo();
+        let repo_path = dir.path().to_str().unwrap();
+        crate::test_support::git_in(
+            dir.path(),
+            &["remote", "add", "origin", "https://github.com/fork/app.git"],
+        );
+        crate::test_support::git_in(
+            dir.path(),
+            &[
+                "remote",
+                "add",
+                "upstream",
+                "https://gitlab.com/canonical/group/app.git",
+            ],
+        );
+
+        let default_picked = discover_forge_remote(repo_path).unwrap().unwrap();
+        assert_eq!(default_picked.kind, ForgeKind::GitHub);
+        assert_eq!(default_picked.full_path, "fork/app");
+
+        crate::test_support::git_in(
+            dir.path(),
+            &["config", "--local", "waylode.remote", "upstream"],
+        );
+        let preferred = discover_forge_remote(repo_path).unwrap().unwrap();
+        assert_eq!(preferred.kind, ForgeKind::GitLab);
+        assert_eq!(preferred.full_path, "canonical/group/app");
+    }
+
+    #[test]
+    fn host_override_list_validates_entries_and_classifies_all_forges() {
+        let parsed = parse_configured_hosts(
+            " GHES.Corp.Example , -flag.bad , .dot.bad , host:8443 , bb.corp.example ,  ",
+        );
+        assert_eq!(
+            parsed,
+            vec![
+                "ghes.corp.example".to_string(),
+                "bb.corp.example".to_string()
+            ]
+        );
+
+        let overrides = ForgeHostOverrides {
+            github: vec!["ghes.corp.example".to_string()],
+            gitlab: vec!["gl.corp.example".to_string()],
+            bitbucket: vec!["bb.corp.example".to_string()],
+        };
+        assert_eq!(
+            classify_forge_host_with_overrides("GHES.CORP.EXAMPLE", &overrides),
+            Some(ForgeKind::GitHub)
+        );
+        assert_eq!(
+            classify_forge_host_with_overrides("gl.corp.example", &overrides),
+            Some(ForgeKind::GitLab)
+        );
+        assert_eq!(
+            classify_forge_host_with_overrides("bb.corp.example", &overrides),
+            Some(ForgeKind::Bitbucket)
+        );
+        assert_eq!(
+            classify_forge_host_with_overrides("unknown.corp.example", &overrides),
+            None
+        );
     }
 }

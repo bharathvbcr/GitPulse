@@ -44,7 +44,10 @@ impl GitLabProvider {
     /// Builds an SSRF-validated GitLab REST v4 URL for a project endpoint.
     pub fn project_endpoint(repo: &ForgeRepoRef, suffix: &str) -> Result<Url, CommandError> {
         let encoded = Self::encode_project_path(&repo.full_path);
-        let raw = format!("https://{}/api/v4/projects/{encoded}/{suffix}", repo.host);
+        let raw = format!(
+            "https://{}/api/v4/projects/{encoded}/{suffix}",
+            repo.host_authority()
+        );
         validate_https_api_base(&raw)
     }
 
@@ -313,6 +316,7 @@ mod tests {
         let repo = ForgeRepoRef {
             kind: ForgeKind::GitLab,
             host: "gitlab.com".to_string(),
+            port: None,
             owner: "acme/team".to_string(),
             name: "app".to_string(),
             full_path: "acme/team/app".to_string(),
@@ -323,8 +327,21 @@ mod tests {
             "https://gitlab.com/api/v4/projects/acme%2Fteam%2Fapp/merge_requests"
         );
 
+        let custom_port_repo = ForgeRepoRef {
+            host: "git.corp.example".to_string(),
+            port: Some(8443),
+            ..repo.clone()
+        };
+        let custom_url =
+            GitLabProvider::project_endpoint(&custom_port_repo, "merge_requests").unwrap();
+        assert_eq!(
+            custom_url.as_str(),
+            "https://git.corp.example:8443/api/v4/projects/acme%2Fteam%2Fapp/merge_requests"
+        );
+
         let ssrf_repo = ForgeRepoRef {
             host: "127.0.0.1".to_string(),
+            port: None,
             ..repo
         };
         assert!(GitLabProvider::project_endpoint(&ssrf_repo, "merge_requests").is_err());
