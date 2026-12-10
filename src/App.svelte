@@ -1,5 +1,10 @@
 <script lang="ts">
-  import type { RepoChange, RepoChangedPayload, RepoGonePayload } from "./lib/repos/events";
+  import type {
+    RepoChange,
+    RepoChangedPayload,
+    RepoGonePayload,
+    WatchEndedPayload,
+  } from "./lib/repos/events";
   import { readRepoChange, routeRepoChange } from "./lib/repos/changeScope";
   import type { LedgerAppended } from "./lib/ledger/types";
   import { onDestroy, onMount, tick, untrack } from "svelte";
@@ -1437,6 +1442,17 @@
       (err) => diagnostics.warn("boot:repo-gone", err),
     );
 
+    // A watched repository's native loop exited unexpectedly (stream closed or
+    // thread panicked). Repair admitted watches on demand instead of 60 s
+    // polling.
+    const watchEndedListenReady = listen<WatchEndedPayload>("watch-ended", (event) => {
+      const path = event.payload?.path;
+      if (path) void repoStore.handleWatchEnded(path);
+    }).then(
+      (unlisten) => track(unlisten),
+      (err) => diagnostics.warn("boot:watch-ended", err),
+    );
+
     // The action journal follows the durable ledger rather than accumulating
     // in memory. Every guarded mutation announces its cursor; the store pages
     // from where it left off, so a missed notification costs nothing.
@@ -1471,6 +1487,7 @@
         incidentsListenReady,
         devmapListenReady,
         repoGoneListenReady,
+        watchEndedListenReady,
         ledgerListenReady,
         awakeOpenSettingsListenReady,
         tick(),

@@ -31,7 +31,7 @@
 use super::{start_watch_observed, unwatch, WatcherState};
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
-use std::sync::mpsc::{sync_channel, RecvTimeoutError, SyncSender};
+use std::sync::mpsc::{sync_channel, Receiver, RecvTimeoutError, SyncSender};
 use std::sync::{Mutex, OnceLock, PoisonError};
 use std::time::{Duration, Instant};
 
@@ -39,8 +39,6 @@ use std::time::{Duration, Instant};
 pub(crate) const SCAN_WATCH_CAP: usize = 32;
 /// A scan watch nobody asked for in this long is retired.
 pub(crate) const SCAN_WATCH_IDLE: Duration = Duration::from_secs(10 * 60);
-/// How often idle scan watches are looked for when no request arrives.
-const REAP_TICK: Duration = Duration::from_secs(60);
 /// Requests waiting for the registration thread. A full queue drops the ask:
 /// the next scan asks again.
 const QUEUE: usize = 64;
@@ -82,14 +80,11 @@ pub fn install(tabs: &WatcherState) {
         let Some(scan) = installed().get() else {
             return;
         };
-        loop {
-            let asked = match rx.recv_timeout(REAP_TICK) {
-                Ok(key) => Some(key),
-                Err(RecvTimeoutError::Timeout) => None,
-                Err(RecvTimeoutError::Disconnected) => return,
-            };
-            scan.step(asked, Instant::now());
-        }
+        run_scan_watch_loop(
+            &rx,
+            |now| scan.next_wait(now),
+            |asked, now| scan.step(asked, now),
+        );
     });
     if let Err(error) = started {
         log::warn!(target: "watcher", "scan watches not started: {error}");
@@ -113,6 +108,15 @@ pub(crate) fn want(dir: &Path) {
 }
 
 impl ScanWatches {
+    fn next_wait(&self, now: Instant) -> Option<Duration> {
+        let watched: HashSet<String> = self.state.watched_roots().into_iter().collect();
+        if watched.is_empty() {
+            return None;
+        }
+        let wanted = self.wanted.lock().unwrap_or_else(PoisonError::into_inner);
+        next_reap_wait(&wanted, &watched, now)
+    }
+
     fn step(&self, asked: Option<String>, now: Instant) {
         let watched: HashSet<String> = self.state.watched_roots().into_iter().collect();
         let wanted = self
@@ -147,6 +151,50 @@ impl ScanWatches {
                 );
             }
         }
+    }
+}
+
+/// Computes how long the scan-watch loop should sleep before the earliest
+/// active scan watch reaches [`SCAN_WATCH_IDLE`]. Returns `None` when no scan
+/// watches are active so the thread blocks on `rx.recv()` with no timeout.
+fn next_reap_wait(
+    wanted: &HashMap<String, Instant>,
+    watched: &HashSet<String>,
+    now: Instant,
+) -> Option<Duration> {
+    if watched.is_empty() {
+        return None;
+    }
+    watched
+        .iter()
+        .map(|key| match wanted.get(key) {
+            Some(&at) => (at + SCAN_WATCH_IDLE).saturating_duration_since(now),
+            None => Duration::ZERO,
+        })
+        .min()
+}
+
+/// Drives the scan-watch thread using dynamic deadline sleeping: blocks
+/// indefinitely via `rx.recv()` when `next_wait` returns `None`, and sleeps
+/// only until the earliest `SCAN_WATCH_IDLE` expiration when watches exist.
+fn run_scan_watch_loop(
+    rx: &Receiver<String>,
+    mut next_wait: impl FnMut(Instant) -> Option<Duration>,
+    mut on_step: impl FnMut(Option<String>, Instant),
+) {
+    loop {
+        let asked = match next_wait(Instant::now()) {
+            Some(duration) => match rx.recv_timeout(duration) {
+                Ok(key) => Some(key),
+                Err(RecvTimeoutError::Timeout) => None,
+                Err(RecvTimeoutError::Disconnected) => return,
+            },
+            None => match rx.recv() {
+                Ok(key) => Some(key),
+                Err(_) => return,
+            },
+        };
+        on_step(asked, Instant::now());
     }
 }
 
@@ -310,5 +358,81 @@ mod tests {
         // The unit-test process never runs the app's setup.
         want(Path::new("/definitely/not/installed"));
         assert!(installed().get().is_none());
+    }
+
+    #[test]
+    fn next_reap_wait_is_none_when_empty_and_earliest_deadline_when_populated() {
+        let now = Instant::now();
+        let empty: HashSet<String> = HashSet::new();
+        let wanted = HashMap::from([("/a".to_string(), now)]);
+        assert_eq!(next_reap_wait(&wanted, &empty, now), None);
+
+        let older = now - Duration::from_secs(120);
+        let newer = now - Duration::from_secs(30);
+        let wanted = HashMap::from([("/older".to_string(), older), ("/newer".to_string(), newer)]);
+        let watched = set(&["/older", "/newer"]);
+        assert_eq!(
+            next_reap_wait(&wanted, &watched, now),
+            Some(SCAN_WATCH_IDLE - Duration::from_secs(120))
+        );
+
+        // An active watch without a wanted entry is due for immediate reap.
+        let watched_unknown = set(&["/older", "/unwanted"]);
+        assert_eq!(
+            next_reap_wait(&wanted, &watched_unknown, now),
+            Some(Duration::ZERO)
+        );
+    }
+
+    #[test]
+    fn scan_watch_loop_blocks_without_waking_when_empty_and_wakes_at_deadline() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::Arc;
+
+        // 1. Empty: loop blocks via rx.recv() with zero timeout wakeups until a request or disconnect.
+        let (tx, rx) = sync_channel::<String>(4);
+        let steps = Arc::new(AtomicUsize::new(0));
+        let steps_clone = Arc::clone(&steps);
+        let handle = std::thread::spawn(move || {
+            run_scan_watch_loop(
+                &rx,
+                |_| None,
+                |asked, _| {
+                    assert!(asked.is_some(), "empty loop must never wake on timeout");
+                    steps_clone.fetch_add(1, Ordering::Relaxed);
+                },
+            );
+        });
+        std::thread::sleep(Duration::from_millis(80));
+        assert_eq!(steps.load(Ordering::Relaxed), 0);
+        tx.send("/a".to_string()).unwrap();
+        drop(tx);
+        handle.join().unwrap();
+        assert_eq!(steps.load(Ordering::Relaxed), 1);
+
+        // 2. Populated: wakes at the deadline returned by next_wait.
+        let (tx, rx) = sync_channel::<String>(4);
+        let timeout_wakes = Arc::new(AtomicUsize::new(0));
+        let wakes_clone = Arc::clone(&timeout_wakes);
+        let deadline = Duration::from_millis(40);
+        let started = Instant::now();
+        let handle = std::thread::spawn(move || {
+            let active = std::cell::Cell::new(true);
+            run_scan_watch_loop(
+                &rx,
+                |_| active.get().then_some(deadline),
+                |asked, _| {
+                    if asked.is_none() {
+                        wakes_clone.fetch_add(1, Ordering::Relaxed);
+                        active.set(false);
+                    }
+                },
+            );
+        });
+        std::thread::sleep(Duration::from_millis(120));
+        assert_eq!(timeout_wakes.load(Ordering::Relaxed), 1);
+        assert!(started.elapsed() >= deadline);
+        drop(tx);
+        handle.join().unwrap();
     }
 }

@@ -206,23 +206,23 @@ describe("the status poll rests in proportion to what it costs", () => {
     expect(counters.statusStarts.length).toBeGreaterThan(0);
   });
 
-  it("a watched repository unchanged for 20 polls is still polled about every 6 s when status is cheap", async () => {
-    // The worktree watch is non-recursive (watcher/debouncer.rs), so the poll
-    // is what sees an ordinary nested edit: a quiet stretch must not slow it.
+  it("backs off an unchanged watched repository to at most every 30 s when status is cheap", async () => {
     vi.useFakeTimers();
     const { store, counters } = harness();
     await store.openRepo("/r/idle");
     expect(get(store).watch.status).toBe("watching");
-    await vi.advanceTimersByTimeAsync(30 * 6_500);
-    expect(counters.statusStarts.length).toBeGreaterThanOrEqual(21);
+    // Let backoff settle (6 s -> 12 s -> 24 s -> 30 s).
+    await vi.advanceTimersByTimeAsync(90_000);
     counters.statusStarts.length = 0;
 
     await vi.advanceTimersByTimeAsync(5 * 60_000);
 
-    // 300 s at a 6 s rest is ~50 polls; a quiet tier would give 5.
-    expect(counters.statusStarts.length).toBeGreaterThanOrEqual(40);
+    // 300 s at a 30 s cap is ~10 polls (down from ~50 at fixed 6 s).
+    expect(counters.statusStarts.length).toBeGreaterThanOrEqual(8);
+    expect(counters.statusStarts.length).toBeLessThanOrEqual(12);
     for (let i = 1; i < counters.statusStarts.length; i += 1) {
-      expect(counters.statusStarts[i] - counters.statusStarts[i - 1]).toBeLessThanOrEqual(7_000);
+      expect(counters.statusStarts[i] - counters.statusStarts[i - 1]).toBeGreaterThanOrEqual(29_000);
+      expect(counters.statusStarts[i] - counters.statusStarts[i - 1]).toBeLessThanOrEqual(31_000);
     }
   });
 });

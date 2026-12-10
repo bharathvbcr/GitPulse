@@ -559,6 +559,11 @@ pub fn run() {
                 // its insights and collision answers read, may vouch that a
                 // worktree is unchanged so its status is not read again.
                 watcher::scan_watch::install(app.state::<watcher::WatcherState>().inner());
+                // Single shared low-frequency liveness sweeper (5-minute cadence
+                // while visible, blocked with no timer while hidden).
+                watcher::install_liveness_sweeper(
+                    app.state::<watcher::WatcherState>().inner().clone(),
+                );
             }
             // Off the setup path: making the links runs the hook beside this
             // executable to ask whether it is a lease wrapper, bounded at two
