@@ -27,7 +27,10 @@
 //! `WRITER_VERSION` and every row already in it are untouched.
 
 use std::collections::{HashMap, HashSet};
+use std::sync::{Arc, Mutex, OnceLock};
+use std::time::{Duration, Instant};
 
+use super::host_index::{self, DeliveryWatermark, FileIndexUpdate, HostIndex, IndexedFile};
 use super::lines::LineReader;
 use super::source::{self, TranscriptSource};
 use super::{transcript, CatchUp, Walk};
@@ -49,7 +52,17 @@ const ADVANCE_BATCH: usize = 512;
 #[cfg(test)]
 thread_local! {
     pub(super) static BYTES_READ: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    pub(super) static HOST_SCANS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
 }
+
+// Process-wide atomic counters for multi-threaded / coalesced catch-up tests
+// (flight::Gate runs passes on worker threads).
+#[cfg(test)]
+pub(super) static GLOBAL_HOST_SCANS: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
+#[cfg(test)]
+pub(super) static GLOBAL_BYTES_PARSED: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
 
 // A budget for resume replays that stands in for `RESUME_PASS_BYTES` on this
 // thread, so a test can run one out without a quarter-gigabyte rollout.
@@ -295,20 +308,41 @@ pub(super) fn ingest_family_until(
     ingest_family(ledger_repo, trigger, siblings, true, expired)
 }
 
-/// [`ingest_family_until`] for a directory that is not a Git checkout, whose
-/// family is the trigger alone. No removed worktree is recognised: there is no
-/// worktree layout to read one from. A Git checkout whose family cannot be
-/// resolved never comes here; its pass is skipped (see `catch_up_with`), since
-/// calls recorded for the trigger alone would be recorded again once the
-/// family can be seen. The result says so (`family_unresolved`).
-pub(super) fn ingest_unresolved_family_until(
+/// Re-anchors delivery watermarks in the host transcript index after
+/// `ledger::settle_identity` takes over a moved/renamed repository.
+pub(super) fn reanchor_host_watermarks(
+    old_roots: &[String],
+    new_repo_root: &str,
+) -> Result<usize, String> {
+    if old_roots.is_empty() {
+        return Ok(0);
+    }
+    let Some(mut index) = HostIndex::open_default()? else {
+        return Ok(0);
+    };
+    index.reanchor_repo(old_roots, new_repo_root)
+}
+
+/// Runs one pass for `trigger` and `siblings` using a pre-scanned [`HostScan`]
+/// when supplied (e.g. from a `wayloded` multi-repo cycle or a desktop
+/// coalesced host scan). When `host` is `None`, performs a fresh host-level
+/// scan via the shared host transcript index, falling back to the legacy
+/// per-repository pass only if the profile config directory is unavailable.
+pub(super) fn ingest_family_with_host(
     ledger_repo: &str,
     trigger: &str,
+    siblings: &[String],
+    resolved: bool,
+    host: Option<&HostScan>,
     expired: &mut dyn FnMut(&CatchUp) -> bool,
 ) -> CatchUp {
-    let mut out = ingest_family(ledger_repo, trigger, &[], false, expired);
-    out.family_unresolved = true;
-    out
+    if let Some(scan) = host {
+        return dispatch_repo_from_host(ledger_repo, trigger, siblings, resolved, scan, expired);
+    }
+    if let Some(scan) = scan_host_corpus(expired) {
+        return dispatch_repo_from_host(ledger_repo, trigger, siblings, resolved, &scan, expired);
+    }
+    ingest_family(ledger_repo, trigger, siblings, resolved, expired)
 }
 
 /// `resolved` is whether `siblings` is the whole family; only then can a path
@@ -1475,5 +1509,1171 @@ fn commit(
             out.add_error(format!("transcript events could not be recorded: {e}"));
             false
         }
+    }
+}
+
+// --- host-level transcript scan and cross-repo dispatcher -----------------
+
+/// How long a completed host scan is reused across sequential desktop
+/// `cmd_catch_up` calls for different repositories in the same process.
+const HOST_SCAN_COALESCE_WINDOW: Duration = Duration::from_secs(5);
+
+/// A single parsed tool call with its line origin from the host scan.
+#[derive(Debug, Clone)]
+pub(super) struct ParsedCall {
+    pub call: transcript::ToolCall,
+    pub origin: transcript::LineOrigin,
+}
+
+/// Newly parsed calls for one transcript file during a host scan window.
+#[derive(Debug, Clone)]
+pub(super) struct ParsedBatch {
+    pub source_actor: &'static str,
+    pub legacy_floor: bool,
+    pub canonical_key: String,
+    pub start_offset: u64,
+    pub end_offset: u64,
+    pub rotated: bool,
+    pub calls: Vec<ParsedCall>,
+}
+
+/// Result of a single host-level scan over all global Claude and Codex roots.
+pub(super) struct HostScan {
+    pub index_path: std::path::PathBuf,
+    pub roots_signature: String,
+    pub scanned_at: Instant,
+    pub any_root: bool,
+    pub active_empty: bool,
+    pub transcripts_listed: i64,
+    pub transcripts_unlisted: i64,
+    pub unlisted_depth: i64,
+    pub unlisted_cap: i64,
+    pub unlisted_lower_bound: bool,
+    pub refused_outside_corpus: i64,
+    pub walk_complete: Option<bool>,
+    pub truncated: bool,
+    pub skipped_lines: i64,
+    pub io_errors: i64,
+    pub error: String,
+    pub gaps: Vec<String>,
+    pub listed_keys: HashSet<String>,
+    pub can_forget: bool,
+    pub stale_host_entries: usize,
+    pub parsed_batches: HashMap<String, ParsedBatch>,
+}
+
+fn host_scan_cache() -> &'static Mutex<Option<Arc<HostScan>>> {
+    static CACHE: OnceLock<Mutex<Option<Arc<HostScan>>>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(None))
+}
+
+/// Clears the process-wide coalesced host scan cache.
+#[cfg(test)]
+pub(super) fn invalidate_host_scan_cache() {
+    if let Ok(mut guard) = host_scan_cache().lock() {
+        *guard = None;
+    }
+}
+
+/// Computes a cheap signature of the currently configured global transcript
+/// roots (without walking the filesystem) so the coalesced cache never serves
+/// results from a different root override or profile index path.
+fn current_roots_signature() -> String {
+    let mut parts = Vec::new();
+    for source in source::sources() {
+        let found = source.roots();
+        parts.push(source.actor_id().to_string());
+        for root in found.list {
+            parts.push(root.path.to_string_lossy().into_owned());
+        }
+    }
+    parts.join("\n")
+}
+
+/// Returns a recent in-process [`HostScan`] if one completed within
+/// [`HOST_SCAN_COALESCE_WINDOW`] for the same roots and host index path;
+/// otherwise performs a single host-level scan and caches it.
+pub(super) fn coalesced_host_scan(
+    expired: &mut dyn FnMut(&CatchUp) -> bool,
+) -> Option<Arc<HostScan>> {
+    let index_path = host_index::default_db_path()?;
+    let roots_sig = current_roots_signature();
+    {
+        let guard = host_scan_cache()
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(cached) = guard.as_ref() {
+            if !cached.truncated
+                && cached.index_path == index_path
+                && cached.roots_signature == roots_sig
+                && cached.scanned_at.elapsed() < HOST_SCAN_COALESCE_WINDOW
+                && cached.index_path.exists()
+            {
+                return Some(Arc::clone(cached));
+            }
+        }
+    }
+    let scan = Arc::new(scan_host_corpus(expired)?);
+    if let Ok(mut guard) = host_scan_cache().lock() {
+        *guard = Some(Arc::clone(&scan));
+    }
+    Some(scan)
+}
+
+/// Walks global Claude (`MAX_CLAUDE_ROOTS`) and Codex roots once, parses only
+/// newly appended bytes using saved `parser_state`, updates the profile-scoped
+/// host index atomically, and prunes stale host index entries on complete walks.
+pub(super) fn scan_host_corpus(expired: &mut dyn FnMut(&CatchUp) -> bool) -> Option<HostScan> {
+    let mut index = match HostIndex::open_default() {
+        Ok(Some(index)) => index,
+        Ok(None) => return None,
+        Err(e) => {
+            log::warn!("host transcript index unavailable, falling back to per-repo scan: {e}");
+            return None;
+        }
+    };
+    #[cfg(test)]
+    {
+        HOST_SCANS.with(|c| c.set(c.get() + 1));
+        GLOBAL_HOST_SCANS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    let index_path = index.path().to_path_buf();
+    let roots_signature = current_roots_signature();
+    let mut scan_out = CatchUp::default();
+
+    let mut active: Vec<(&'static dyn TranscriptSource, std::path::PathBuf)> = Vec::new();
+    let mut gaps: Vec<String> = Vec::new();
+    let mut explicit_roots: HashSet<std::path::PathBuf> = HashSet::new();
+    let mut missing_root = false;
+    let mut blocks_forget = false;
+    let mut any_root = false;
+    let mut located: Vec<(&'static dyn TranscriptSource, source::SourceRoot)> = Vec::new();
+    for source in source::sources() {
+        let found = source.roots();
+        if let Some(gap) = found.gap {
+            any_root = true;
+            missing_root = true;
+            blocks_forget |= !source.optional();
+            gaps.push(gap);
+        }
+        located.extend(found.list.into_iter().map(|root| (source, root)));
+    }
+    for (source, root) in located {
+        any_root = true;
+        let name = source.name();
+        let shown = root.path.display();
+        let note = source.reports_unwalkable_root();
+        if (note || !root.explicit) && !root.path.is_absolute() {
+            missing_root = true;
+            blocks_forget |= !source.optional();
+            gaps.push(format!(
+                "the {name} transcript root {shown} is not an absolute path, so its transcripts were not read"
+            ));
+            continue;
+        }
+        match std::fs::metadata(&root.path) {
+            Ok(meta) if meta.is_dir() => {
+                if root.explicit {
+                    explicit_roots.insert(root.path.clone());
+                }
+                active.push((source, root.path));
+            }
+            Ok(_) => {
+                missing_root = true;
+                blocks_forget |= !source.optional();
+                if note || !root.explicit {
+                    gaps.push(format!(
+                        "the {name} transcript root {shown} is not a directory, so its transcripts were not read"
+                    ));
+                }
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound && !below_a_file(&root.path) => {
+                if root.explicit || !source.optional() {
+                    missing_root = true;
+                    blocks_forget |= !source.optional();
+                    if root.explicit && note {
+                        gaps.push(format!(
+                            "the {name} transcript root {shown} does not exist, so its transcripts were not read"
+                        ));
+                    } else if !root.explicit && is_dangling_link(&root.path) {
+                        gaps.push(format!(
+                            "the {name} transcript root {shown} is a link to a path that does not exist, so its transcripts were not read"
+                        ));
+                    }
+                }
+            }
+            Err(e) => {
+                missing_root = true;
+                blocks_forget |= !source.optional();
+                if note || !root.explicit {
+                    gaps.push(format!(
+                        "the {name} transcript root {shown} could not be read ({}), so its transcripts were not read",
+                        e.kind()
+                    ));
+                }
+            }
+        }
+    }
+
+    if !any_root || active.is_empty() {
+        return Some(HostScan {
+            index_path,
+            roots_signature,
+            scanned_at: Instant::now(),
+            any_root,
+            active_empty: active.is_empty(),
+            transcripts_listed: 0,
+            transcripts_unlisted: 0,
+            unlisted_depth: 0,
+            unlisted_cap: 0,
+            unlisted_lower_bound: false,
+            refused_outside_corpus: 0,
+            walk_complete: if !gaps.is_empty() { Some(false) } else { None },
+            truncated: false,
+            skipped_lines: 0,
+            io_errors: 0,
+            error: String::new(),
+            gaps,
+            listed_keys: HashSet::new(),
+            can_forget: false,
+            stale_host_entries: 0,
+            parsed_batches: HashMap::new(),
+        });
+    }
+
+    let mut files: Vec<(&'static dyn TranscriptSource, std::path::PathBuf)> = Vec::new();
+    let mut read_roots: Vec<(&'static dyn TranscriptSource, &std::path::Path, usize)> = Vec::new();
+    let mut walk = Walk::none();
+    for (source, root) in &active {
+        let mut listed_here = Vec::new();
+        let walked =
+            super::collect_jsonl_until(root, &mut listed_here, 0, &mut || expired(&scan_out));
+        let counted_unlisted =
+            walked.unlisted_depth > 0 || walked.unlisted_cap > 0 || walked.unlisted_lower_bound;
+        if (source.reports_unwalkable_root() || !explicit_roots.contains(root))
+            && !walked.complete
+            && !walked.cut
+            && !counted_unlisted
+        {
+            gaps.push(format!(
+                "the {} transcript root {} could not be read in full",
+                source.name(),
+                root.display()
+            ));
+        }
+        walk.absorb(&walked);
+        read_roots.push((*source, root.as_path(), listed_here.len()));
+        files.extend(listed_here.into_iter().map(|path| (*source, path)));
+    }
+
+    let meta_updates = track_roots_host(
+        &index,
+        &active,
+        &read_roots,
+        &mut gaps,
+        &mut missing_root,
+        &mut blocks_forget,
+    );
+
+    let walks_complete = walk.complete;
+    walk.complete &= !missing_root;
+    if active.len() > 1 {
+        files = single_owner(files, &active);
+    }
+    if walk.cut {
+        scan_out.truncated = true;
+    }
+    scan_out.transcripts_listed = i64::try_from(files.len()).unwrap_or(i64::MAX);
+    scan_out.unlisted_depth = walk.unlisted_depth;
+    scan_out.unlisted_cap = walk.unlisted_cap;
+    scan_out.transcripts_unlisted = walk.unlisted_depth.saturating_add(walk.unlisted_cap);
+    scan_out.unlisted_lower_bound = walk.unlisted_lower_bound;
+    scan_out.refused_outside_corpus = walk.refused_outside_corpus;
+    scan_out.walk_complete = Some(walk.complete);
+
+    let indexed_files = match index.load_files() {
+        Ok(files) => files,
+        Err(e) => {
+            scan_out.add_error(format!("host transcript index could not be read: {e}"));
+            HashMap::new()
+        }
+    };
+
+    let mut listed_keys: HashSet<String> = source::sources()
+        .iter()
+        .filter(|source| source.optional())
+        .map(|source| seen_key(*source))
+        .collect();
+    let mut resume_budget = resume_pass_budget();
+    let mut deferred_resumes = 0i64;
+    let mut index_updates: Vec<FileIndexUpdate> = Vec::new();
+    let mut parsed_batches: HashMap<String, ParsedBatch> = HashMap::new();
+
+    for (source, path) in files {
+        if expired(&scan_out) {
+            scan_out.truncated = true;
+            break;
+        }
+        let file_key = ledger::transcript_key(&path);
+        listed_keys.insert(file_key.clone());
+        let meta = match std::fs::metadata(&path) {
+            Ok(meta) => meta,
+            Err(e) => {
+                scan_out.note_io_failure(&path, "stat", &e);
+                continue;
+            }
+        };
+        let len = meta.len();
+        let modified_ms = super::modified_ms(&meta);
+        let stat = file_stat(&meta);
+
+        let existing = indexed_files.get(&file_key);
+        let standing = match existing {
+            Some(entry) if entry.byte_offset <= len => match entry.fingerprint.as_deref() {
+                Some(fp) => standing_of(&path, stat, entry.byte_offset, fp),
+                None => Standing::Holds,
+            },
+            Some(_) => Standing::Rotated,
+            None => Standing::Holds,
+        };
+
+        // Unchanged file: zero opens, zero reads, zero parsing.
+        if let Some(entry) = existing {
+            if standing == Standing::Holds && entry.byte_offset == len {
+                continue;
+            }
+        }
+
+        let (start, rotated, saved_state) = match existing {
+            Some(entry) if standing == Standing::Holds && entry.byte_offset < len => {
+                (entry.byte_offset, false, entry.parser_state_json.as_deref())
+            }
+            Some(_) => match standing {
+                Standing::Rebased(resume) => (resume, true, None),
+                _ => (0, true, None),
+            },
+            None => (0, false, None),
+        };
+
+        scan_out.transcripts += 1;
+        let file = match std::fs::File::open(&path) {
+            Ok(file) => file,
+            Err(e) => {
+                scan_out.note_io_failure(&path, "open", &e);
+                continue;
+            }
+        };
+        let mut reader = match LineReader::seek(file, start, len) {
+            Ok(reader) => reader,
+            Err(e) => {
+                scan_out.note_io_failure(&path, "seek", &e);
+                continue;
+            }
+        };
+        let Some(mut parser) =
+            source.open_with_state(&path, start, saved_state, &mut resume_budget)
+        else {
+            scan_out.skipped_lines += 1;
+            deferred_resumes += 1;
+            continue;
+        };
+
+        let mut calls: Vec<ParsedCall> = Vec::new();
+        let mut observed_roots: HashSet<String> = HashSet::new();
+        let mut consumed = 0u64;
+        let mut finished = false;
+        loop {
+            if expired(&scan_out) {
+                scan_out.truncated = true;
+                break;
+            }
+            let (parsed, line_offset, digest) = match reader.next_line() {
+                Ok(Some(line)) => {
+                    consumed += line.len;
+                    let Some(body) = line.body else {
+                        scan_out.skipped_lines += 1;
+                        continue;
+                    };
+                    let Ok(text) = std::str::from_utf8(body) else {
+                        scan_out.skipped_lines += 1;
+                        continue;
+                    };
+                    let text = text.trim_end_matches('\r');
+                    if text.trim().is_empty() {
+                        continue;
+                    }
+                    let digest = ledger::ids::fnv1a64(body);
+                    parser.locate(line.offset, digest);
+                    (parser.parse(text), line.offset, digest)
+                }
+                Ok(None) if !finished => {
+                    finished = true;
+                    let still = modified_ms.is_none_or(|at| {
+                        ledger::ids::now_millis().saturating_sub(at)
+                            > transcript::PENDING_MAX_AGE_MS
+                    });
+                    (parser.finish(still), start + consumed, 0)
+                }
+                Ok(None) => break,
+                Err(e) => {
+                    scan_out.note_io_failure(&path, "read", &e);
+                    break;
+                }
+            };
+            scan_out.skipped_lines += parsed.skipped;
+            for (ordinal, call) in parsed.calls.into_iter().enumerate() {
+                host_index::collect_observed_roots(&call, &mut observed_roots);
+                let origin = call.origin.unwrap_or(transcript::LineOrigin {
+                    offset: line_offset,
+                    ordinal,
+                    digest,
+                });
+                calls.push(ParsedCall { call, origin });
+            }
+        }
+        if let Some(cwd) = parser.observed_cwd() {
+            host_index::record_observed_dir(cwd, &mut observed_roots);
+        }
+        #[cfg(test)]
+        {
+            let read_now = reader.bytes_read();
+            BYTES_READ.with(|read| read.set(read.get() + read_now));
+            GLOBAL_BYTES_PARSED.fetch_add(read_now, std::sync::atomic::Ordering::Relaxed);
+        }
+
+        let end = parser
+            .held_from()
+            .map_or(start + consumed, |held| held.clamp(start, start + consumed));
+        let fingerprint = fingerprint_at(&path, end, stat);
+        let parser_state_json = parser.save_state();
+        let canonical_key = canonical_file_key(&path);
+
+        if !(existing.is_none() && end == 0 && calls.is_empty()) {
+            index_updates.push(FileIndexUpdate {
+                file_key: file_key.clone(),
+                source_actor: source.actor_id().to_string(),
+                file_path: path.to_string_lossy().into_owned(),
+                canonical_key: canonical_key.clone(),
+                byte_offset: end,
+                file_len: len,
+                modified_ms,
+                fingerprint,
+                parser_state_json,
+                observed_roots: observed_roots.into_iter().collect(),
+                rotated,
+            });
+        }
+        if !calls.is_empty() {
+            parsed_batches.insert(
+                file_key,
+                ParsedBatch {
+                    source_actor: source.actor_id(),
+                    legacy_floor: source.legacy_floor(),
+                    canonical_key,
+                    start_offset: start,
+                    end_offset: end,
+                    rotated,
+                    calls,
+                },
+            );
+        }
+        if scan_out.truncated {
+            break;
+        }
+    }
+
+    if deferred_resumes > 0 {
+        scan_out.truncated = true;
+        scan_out.add_error(format!(
+            "catch-up truncated: {deferred_resumes} transcript(s) deferred to the next pass, \
+             their resume replay is past this pass's byte budget"
+        ));
+    }
+
+    if let Err(e) =
+        index.commit_scan_updates(&index_updates, &meta_updates, ledger::ids::now_millis())
+    {
+        scan_out.add_error(format!("host transcript index could not be updated: {e}"));
+    }
+
+    let can_forget = walks_complete && !blocks_forget && !scan_out.truncated;
+    let mut stale_host_entries = 0usize;
+    if can_forget {
+        if let Err(e) = index.prune_vanished(&listed_keys) {
+            scan_out.add_error(format!(
+                "vanished host index entries could not be pruned: {e}"
+            ));
+        }
+    } else {
+        stale_host_entries = indexed_files
+            .keys()
+            .filter(|k| !listed_keys.contains(*k))
+            .count();
+    }
+
+    if scan_out.transcripts_unlisted > 0 || scan_out.unlisted_lower_bound {
+        scan_out.truncated = true;
+        let at_least = if scan_out.unlisted_lower_bound {
+            "at least "
+        } else {
+            ""
+        };
+        let note = format!(
+            "{} {at_least}{} file(s) unlisted and unread \
+             ({} below the depth bound, {} past the file cap), {} listed",
+            super::UNLISTED_TRUNCATION_PREFIX,
+            scan_out.transcripts_unlisted,
+            scan_out.unlisted_depth,
+            scan_out.unlisted_cap,
+            scan_out.transcripts_listed
+        );
+        scan_out.add_error(note);
+    }
+
+    Some(HostScan {
+        index_path,
+        roots_signature,
+        scanned_at: Instant::now(),
+        any_root,
+        active_empty: false,
+        transcripts_listed: scan_out.transcripts_listed,
+        transcripts_unlisted: scan_out.transcripts_unlisted,
+        unlisted_depth: scan_out.unlisted_depth,
+        unlisted_cap: scan_out.unlisted_cap,
+        unlisted_lower_bound: scan_out.unlisted_lower_bound,
+        refused_outside_corpus: scan_out.refused_outside_corpus,
+        walk_complete: scan_out.walk_complete,
+        truncated: scan_out.truncated,
+        skipped_lines: scan_out.skipped_lines,
+        io_errors: scan_out.io_errors,
+        error: scan_out.error,
+        gaps,
+        listed_keys,
+        can_forget,
+        stale_host_entries,
+        parsed_batches,
+    })
+}
+
+/// Host-level equivalent of [`track_roots`]: remembers optional source roots
+/// (e.g. Codex) in `host_meta` and holds back forgetting when a root that held
+/// transcripts is temporarily absent.
+fn track_roots_host(
+    index: &HostIndex,
+    active: &[(&'static dyn TranscriptSource, std::path::PathBuf)],
+    read_roots: &[(&'static dyn TranscriptSource, &std::path::Path, usize)],
+    gaps: &mut Vec<String>,
+    missing_root: &mut bool,
+    blocks_forget: &mut bool,
+) -> Vec<(String, String)> {
+    let mut updates = Vec::new();
+    for source in source::sources().iter().filter(|s| s.optional()) {
+        let meta_key = format!("optional_roots:{}", source.actor_id());
+        let before = index.get_meta(&meta_key).ok().flatten().unwrap_or_default();
+        let recorded = marker_roots(std::iter::once(before.as_str()));
+        let mut roots: Vec<(String, u32)> = Vec::new();
+        let mut unread = 0usize;
+        for (root, count) in &recorded {
+            let read_now = active.iter().any(|(s, path)| {
+                s.actor_id() == source.actor_id() && path.to_string_lossy() == root.as_str()
+            });
+            if read_now {
+                roots.push((root.clone(), 0));
+                continue;
+            }
+            let absent_for = if root_is_absent(root) {
+                count.saturating_add(1)
+            } else {
+                0
+            };
+            if absent_for >= RETIRE_ROOT_AFTER_ABSENT_PASSES {
+                log::info!(
+                    "the {} transcript root {root} was absent for {absent_for} passes and is retired",
+                    source.name()
+                );
+                continue;
+            }
+            roots.push((root.clone(), absent_for));
+            *missing_root = true;
+            *blocks_forget = true;
+            unread += 1;
+            if unread <= MAX_NAMED_ROOTS && !gaps.iter().any(|gap| gap.contains(root.as_str())) {
+                gaps.push(format!(
+                    "the {} transcript root {root} held transcripts earlier and is not readable now, so no saved offset was forgotten",
+                    source.name()
+                ));
+            }
+        }
+        if unread > MAX_NAMED_ROOTS {
+            gaps.push(format!(
+                "and {} more {} transcript roots that held transcripts earlier are not readable now",
+                unread - MAX_NAMED_ROOTS,
+                source.name()
+            ));
+        }
+        for (read, path, files) in read_roots {
+            let shown = path.to_string_lossy();
+            if read.actor_id() == source.actor_id()
+                && *files > 0
+                && !roots.iter().any(|(known, _)| known == shown.as_ref())
+            {
+                roots.push((shown.into_owned(), 0));
+            }
+        }
+        let text = marker_text(&roots);
+        if text != marker_text(&recorded) {
+            updates.push((meta_key, text));
+        }
+    }
+    updates
+}
+
+fn source_for_actor(actor_id: &str) -> Option<&'static dyn TranscriptSource> {
+    source::sources()
+        .into_iter()
+        .find(|source| source.actor_id() == actor_id)
+}
+
+/// Replays a single matched transcript file from `start` to `end_limit` for
+/// historical delivery (e.g. a newly onboarded repository or one whose ledger
+/// was previously locked), without rescanning unrelated files.
+fn replay_matched_file(
+    indexed: &IndexedFile,
+    start: u64,
+    out: &mut CatchUp,
+    expired: &mut dyn FnMut(&CatchUp) -> bool,
+) -> Option<Vec<ParsedCall>> {
+    let source = source_for_actor(&indexed.source_actor)?;
+    let meta = match std::fs::metadata(&indexed.file_path) {
+        Ok(meta) => meta,
+        Err(e) => {
+            out.note_io_failure(&indexed.file_path, "stat", &e);
+            return None;
+        }
+    };
+    let len = meta.len().min(indexed.file_len.max(indexed.byte_offset));
+    if start >= len {
+        return Some(Vec::new());
+    }
+    let file = match std::fs::File::open(&indexed.file_path) {
+        Ok(file) => file,
+        Err(e) => {
+            out.note_io_failure(&indexed.file_path, "open", &e);
+            return None;
+        }
+    };
+    let mut reader = match LineReader::seek(file, start, len) {
+        Ok(reader) => reader,
+        Err(e) => {
+            out.note_io_failure(&indexed.file_path, "seek", &e);
+            return None;
+        }
+    };
+    let mut budget = resume_pass_budget();
+    let mut parser = source.open(&indexed.file_path, start, &mut budget)?;
+    let mut calls = Vec::new();
+    let mut consumed = 0u64;
+    let mut finished = false;
+    loop {
+        if expired(out) {
+            out.truncated = true;
+            break;
+        }
+        let (parsed, line_offset, digest) = match reader.next_line() {
+            Ok(Some(line)) => {
+                consumed += line.len;
+                let Some(body) = line.body else {
+                    continue;
+                };
+                let Ok(text) = std::str::from_utf8(body) else {
+                    continue;
+                };
+                let text = text.trim_end_matches('\r');
+                if text.trim().is_empty() {
+                    continue;
+                }
+                let digest = ledger::ids::fnv1a64(body);
+                parser.locate(line.offset, digest);
+                (parser.parse(text), line.offset, digest)
+            }
+            Ok(None) if !finished => {
+                finished = true;
+                let still = indexed.modified_ms.is_none_or(|at| {
+                    ledger::ids::now_millis().saturating_sub(at) > transcript::PENDING_MAX_AGE_MS
+                });
+                (parser.finish(still), start + consumed, 0)
+            }
+            Ok(None) => break,
+            Err(e) => {
+                out.note_io_failure(&indexed.file_path, "read", &e);
+                break;
+            }
+        };
+        for (ordinal, call) in parsed.calls.into_iter().enumerate() {
+            let origin = call.origin.unwrap_or(transcript::LineOrigin {
+                offset: line_offset,
+                ordinal,
+                digest,
+            });
+            calls.push(ParsedCall { call, origin });
+        }
+    }
+    #[cfg(test)]
+    {
+        let read_now = reader.bytes_read();
+        BYTES_READ.with(|read| read.set(read.get() + read_now));
+        GLOBAL_BYTES_PARSED.fetch_add(read_now, std::sync::atomic::Ordering::Relaxed);
+    }
+    Some(calls)
+}
+
+/// Dispatches only matching transcript calls from `host_scan` (and historical
+/// indexed files owed by this repository) into `ledger_repo`'s
+/// `.devcouncil/ledger.sqlite`, leaving unrelated repository ledgers untouched.
+fn dispatch_repo_from_host(
+    ledger_repo: &str,
+    trigger: &str,
+    siblings: &[String],
+    resolved: bool,
+    host_scan: &HostScan,
+    expired: &mut dyn FnMut(&CatchUp) -> bool,
+) -> CatchUp {
+    let mut out = CatchUp::default();
+    match ledger::settle_identity(ledger_repo) {
+        Ok(reanchored) => out.reanchored_from = reanchored.unwrap_or_default(),
+        Err(e) => {
+            out.add_error(format!(
+                "the ledger's repository could not be confirmed: {e}"
+            ));
+            return out;
+        }
+    }
+    if !host_scan.any_root {
+        out.error = super::NO_TRANSCRIPT_ROOT.into();
+        return out;
+    }
+    if host_scan.active_empty {
+        if !host_scan.gaps.is_empty() {
+            out.walk_complete = Some(false);
+            out.error = host_scan.gaps.join("; ");
+        }
+        return out;
+    }
+
+    out.transcripts_listed = host_scan.transcripts_listed;
+    out.unlisted_depth = host_scan.unlisted_depth;
+    out.unlisted_cap = host_scan.unlisted_cap;
+    out.transcripts_unlisted = host_scan.transcripts_unlisted;
+    out.unlisted_lower_bound = host_scan.unlisted_lower_bound;
+    out.refused_outside_corpus = host_scan.refused_outside_corpus;
+    out.walk_complete = host_scan.walk_complete;
+    out.truncated = host_scan.truncated;
+    out.skipped_lines = host_scan.skipped_lines;
+    out.io_errors = host_scan.io_errors;
+    if !host_scan.error.is_empty() {
+        out.add_error(host_scan.error.clone());
+    }
+
+    let mut index = match HostIndex::open_at(host_scan.index_path.clone()) {
+        Ok(index) => index,
+        Err(e) => {
+            out.add_error(format!("host transcript index could not be opened: {e}"));
+            append_gaps(&mut out, &host_scan.gaps);
+            return out;
+        }
+    };
+
+    if !out.reanchored_from.is_empty() {
+        if let Err(e) = index.reanchor_repo(&out.reanchored_from, ledger_repo) {
+            out.add_error(format!(
+                "host transcript watermarks could not be re-anchored: {e}"
+            ));
+        }
+    }
+
+    let mut roots: Vec<&str> = vec![trigger];
+    let mut seen: HashSet<&str> = HashSet::from([trigger]);
+    for sibling in siblings {
+        if seen.insert(sibling.as_str()) {
+            roots.push(sibling);
+        }
+    }
+    let paths = &roots[..roots.len().min(MAX_PARTICIPANTS)];
+    let root_set = transcript::RootSet::new(&roots);
+    let path_set = root_set.first(paths.len());
+
+    let matched_files = match index.matching_files_for_roots(&roots) {
+        Ok(files) => files,
+        Err(e) => {
+            out.add_error(format!("host transcript index query failed: {e}"));
+            append_gaps(&mut out, &host_scan.gaps);
+            return out;
+        }
+    };
+    let watermarks = match index.delivery_watermarks(ledger_repo, paths) {
+        Ok(wm) => wm,
+        Err(e) => {
+            out.add_error(format!("host transcript watermarks could not be read: {e}"));
+            append_gaps(&mut out, &host_scan.gaps);
+            return out;
+        }
+    };
+
+    let pending_files: Vec<&IndexedFile> = matched_files
+        .iter()
+        .filter(|file| needs_delivery(file, watermarks.get(&file.file_key)))
+        .collect();
+
+    // Fast path for repositories with no matching pending files: perform ZERO
+    // SQLite writes to `.devcouncil/ledger.sqlite`.
+    if pending_files.is_empty() {
+        if ledger::ledger_path(ledger_repo).exists() {
+            handle_idle_repo_maintenance(ledger_repo, paths, &matched_files, host_scan, &mut out);
+        } else {
+            out.stale_cursors = i64::try_from(host_scan.stale_host_entries).unwrap_or(i64::MAX);
+        }
+        append_gaps(&mut out, &host_scan.gaps);
+        return out;
+    }
+
+    let mut participants = match participants(ledger_repo, paths, &mut out, expired) {
+        Some(participants) => participants,
+        None => {
+            append_gaps(&mut out, &host_scan.gaps);
+            return out;
+        }
+    };
+    let by_path: HashMap<&str, usize> = paths
+        .iter()
+        .enumerate()
+        .map(|(index, path)| (*path, index))
+        .collect();
+    let mut owners = Owners::default();
+    let mut watermark_updates: Vec<(String, u64, Option<String>)> = Vec::new();
+
+    for indexed in pending_files {
+        if expired(&out) {
+            out.truncated = true;
+            break;
+        }
+        let wm = watermarks.get(&indexed.file_key);
+        let delivery_start = match wm {
+            Some(wm)
+                if wm.delivered_offset <= indexed.byte_offset
+                    && (wm.delivered_fingerprint.is_none()
+                        || wm.delivered_fingerprint == indexed.fingerprint
+                        || host_scan
+                            .parsed_batches
+                            .get(&indexed.file_key)
+                            .is_some_and(|b| !b.rotated)) =>
+            {
+                wm.delivered_offset
+            }
+            _ => 0,
+        };
+
+        let (calls_owned, source_actor, legacy_floor, canonical_key) = if let Some(batch) =
+            host_scan
+                .parsed_batches
+                .get(&indexed.file_key)
+                .filter(|b| b.start_offset <= delivery_start && b.end_offset == indexed.byte_offset)
+        {
+            (
+                std::borrow::Cow::Borrowed(batch.calls.as_slice()),
+                batch.source_actor,
+                batch.legacy_floor,
+                batch.canonical_key.clone(),
+            )
+        } else {
+            let Some(source) = source_for_actor(&indexed.source_actor) else {
+                continue;
+            };
+            let Some(replayed) = replay_matched_file(indexed, delivery_start, &mut out, expired)
+            else {
+                continue;
+            };
+            (
+                std::borrow::Cow::Owned(replayed),
+                source.actor_id(),
+                source.legacy_floor(),
+                indexed.canonical_key.clone(),
+            )
+        };
+
+        out.transcripts += 1;
+        let stat = std::fs::metadata(&indexed.file_path)
+            .ok()
+            .and_then(|m| file_stat(&m));
+        let mut probe = Probe {
+            path: &indexed.file_path,
+            now: stat,
+            answers: HashMap::new(),
+        };
+        let owed = owed_on(
+            &participants,
+            &indexed.file_key,
+            indexed.file_len.max(indexed.byte_offset),
+            indexed.modified_ms,
+            legacy_floor,
+            &mut probe,
+        );
+        let mut drafts: Vec<Vec<ledger::Draft>> = owed.iter().map(|_| Vec::new()).collect();
+        let mut touched: HashSet<usize> = HashSet::new();
+
+        for parsed_call in calls_owned.iter() {
+            let call = &parsed_call.call;
+            let origin = parsed_call.origin;
+            if origin.offset < delivery_start {
+                continue;
+            }
+            let departed = if resolved {
+                transcript::departed_root(call, &root_set)
+            } else {
+                None
+            };
+            let (hosted_owner_root, live_host) = match &departed {
+                Some(departed) => (Some((departed.root, false)), departed.host),
+                None => match transcript::attribution_root(call, &root_set) {
+                    Some(root) if by_path.contains_key(root) => (None, root),
+                    Some(root) => (Some((root, true)), root),
+                    None => continue,
+                },
+            };
+            let (index, rehosted) = match by_path.get(live_host) {
+                Some(&index) => (index, false),
+                None => {
+                    let owner = hosted_owner_root.map_or(live_host, |(root, _)| root);
+                    match transcript::deepest_root(owner, &path_set)
+                        .and_then(|root| by_path.get(root))
+                    {
+                        Some(&index) => (index, true),
+                        None => continue,
+                    }
+                }
+            };
+            let Some(slot) = owed.iter().position(|o| o.participant == index) else {
+                continue;
+            };
+            let owes = &owed[slot];
+            if origin.offset < owes.start {
+                continue;
+            }
+            let participant = &participants[index];
+            if owes.floored
+                && participant.baseline_ms > 0
+                && ledger::ids::parse_event_time(&call.ts_utc)
+                    .is_some_and(|at| at <= participant.baseline_ms)
+            {
+                continue;
+            }
+            let (worktree, history) = match hosted_owner_root {
+                Some((root, live)) => {
+                    match hosted_owner(ledger_repo, root, live, &mut owners, &mut out) {
+                        Some(owner) => {
+                            if consumed_by(
+                                &owners.hosted[owner],
+                                &indexed.file_key,
+                                origin.offset,
+                                indexed.file_len.max(indexed.byte_offset),
+                                &mut probe,
+                            ) {
+                                continue;
+                            }
+                            touched.insert(owner);
+                            (root, &owners.hosted[owner].history)
+                        }
+                        None => {
+                            out.departed_overflow += 1;
+                            (root, &NO_HISTORY)
+                        }
+                    }
+                }
+                None => (participant.path.as_str(), &participant.history),
+            };
+            drafts[slot].push(super::transcript_draft(
+                call,
+                source_actor,
+                ledger_repo,
+                worktree,
+                history,
+                ledger::TranscriptRow {
+                    file_key: canonical_key.clone(),
+                    offset: origin.offset,
+                    ordinal: origin.ordinal,
+                    digest: origin.digest,
+                },
+            ));
+            out.rehosted_calls += i64::from(rehosted);
+        }
+
+        // Only write to `.devcouncil/ledger.sqlite` when this repository
+        // actually has matching tool call drafts for this file.
+        for (owes, file_drafts) in owed.iter().zip(drafts) {
+            if file_drafts.is_empty() {
+                continue;
+            }
+            participants[owes.participant]
+                .pending
+                .push(ledger::TranscriptAdvance {
+                    file_key: indexed.file_key.clone(),
+                    from: owes.from,
+                    to: indexed.byte_offset,
+                    fingerprint: indexed.fingerprint.clone(),
+                    drafts: file_drafts,
+                });
+        }
+        for owner in touched {
+            let owner = &mut owners.hosted[owner];
+            let current = owner.offsets.get(&indexed.file_key).copied();
+            let rotated = probe.standing(owner, &indexed.file_key) != Standing::Holds;
+            if rotated
+                || current.is_none_or(|current| {
+                    current < indexed.byte_offset || current > indexed.file_len
+                })
+            {
+                owner.pending.push(ledger::TranscriptAdvance {
+                    file_key: indexed.file_key.clone(),
+                    from: current,
+                    to: indexed.byte_offset,
+                    fingerprint: indexed.fingerprint.clone(),
+                    drafts: Vec::new(),
+                });
+                owner
+                    .offsets
+                    .insert(indexed.file_key.clone(), indexed.byte_offset);
+                match &indexed.fingerprint {
+                    Some(fp) => {
+                        owner
+                            .fingerprints
+                            .insert(indexed.file_key.clone(), fp.clone());
+                    }
+                    None => {
+                        owner.fingerprints.remove(&indexed.file_key);
+                    }
+                }
+            }
+        }
+        watermark_updates.push((
+            indexed.file_key.clone(),
+            indexed.byte_offset,
+            indexed.fingerprint.clone(),
+        ));
+    }
+
+    // Commit matching events to `.devcouncil/ledger.sqlite`; only advance
+    // delivery watermarks in the host index if the ledger commit succeeded.
+    if !commit(ledger_repo, &mut participants, &mut owners.hosted, &mut out) {
+        append_gaps(&mut out, &host_scan.gaps);
+        return out;
+    }
+    if let Err(e) = index.advance_delivery_watermarks(ledger_repo, paths, &watermark_updates) {
+        out.add_error(format!(
+            "host transcript watermarks could not be advanced: {e}"
+        ));
+    }
+
+    let mut stale = host_scan.stale_host_entries;
+    if host_scan.can_forget {
+        for participant in participants.into_iter().chain(owners.hosted) {
+            let gone: Vec<String> = participant
+                .offsets
+                .into_keys()
+                .filter(|key| !host_scan.listed_keys.contains(key))
+                .collect();
+            if !gone.is_empty() {
+                if let Err(e) = ledger::forget_transcripts(ledger_repo, &participant.path, &gone) {
+                    out.add_error(format!("vanished transcripts could not be forgotten: {e}"));
+                    stale += gone.len();
+                }
+            }
+        }
+    } else {
+        stale += participants
+            .iter()
+            .chain(&owners.hosted)
+            .flat_map(|participant| participant.offsets.keys())
+            .filter(|key| !host_scan.listed_keys.contains(*key))
+            .count();
+    }
+    out.stale_cursors = i64::try_from(stale).unwrap_or(i64::MAX);
+    append_gaps(&mut out, &host_scan.gaps);
+    out
+}
+
+fn needs_delivery(file: &IndexedFile, wm: Option<&DeliveryWatermark>) -> bool {
+    match wm {
+        None => file.byte_offset > 0,
+        Some(wm) => {
+            wm.delivered_offset < file.byte_offset
+                || wm.delivered_offset > file.file_len
+                || wm.delivered_fingerprint != file.fingerprint
+        }
+    }
+}
+
+/// Handles maintenance for a repository with no pending files from the host
+/// scan: forgets vanished per-repo cursors on a complete walk (only when
+/// `gone` is non-empty) and honors legacy stat-less cursor fingerprints if any
+/// exist in `.devcouncil/ledger.sqlite`. Writes zero rows to unrelated repos.
+fn handle_idle_repo_maintenance(
+    ledger_repo: &str,
+    paths: &[&str],
+    matched_files: &[IndexedFile],
+    host_scan: &HostScan,
+    out: &mut CatchUp,
+) {
+    let Ok(progress_list) = ledger::transcript_progress_many(ledger_repo, paths) else {
+        return;
+    };
+    let mut stale = host_scan.stale_host_entries;
+    let by_key: HashMap<&str, &IndexedFile> = matched_files
+        .iter()
+        .map(|f| (f.file_key.as_str(), f))
+        .collect();
+    for (path, progress) in paths.iter().zip(progress_list) {
+        // Re-hash any legacy (stat-less) per-repo cursor fingerprint on
+        // matched files, preserving legacy fingerprint verification behavior.
+        for (file_key, fp) in &progress.fingerprints {
+            if let Some(parts) = ledger::parse_cursor_fingerprint(fp) {
+                if parts.stat.is_none() {
+                    if let (Some(&offset), Some(indexed)) = (
+                        progress.offsets.get(file_key),
+                        by_key.get(file_key.as_str()),
+                    ) {
+                        let stat = std::fs::metadata(&indexed.file_path)
+                            .ok()
+                            .and_then(|m| file_stat(&m));
+                        let _ = standing_of(&indexed.file_path, stat, offset, fp);
+                    }
+                }
+            }
+        }
+        if host_scan.can_forget {
+            let gone: Vec<String> = progress
+                .offsets
+                .into_keys()
+                .filter(|key| !host_scan.listed_keys.contains(key))
+                .collect();
+            if !gone.is_empty() {
+                if let Err(e) = ledger::forget_transcripts(ledger_repo, path, &gone) {
+                    out.add_error(format!("vanished transcripts could not be forgotten: {e}"));
+                    stale += gone.len();
+                }
+            }
+        } else {
+            stale += progress
+                .offsets
+                .keys()
+                .filter(|key| !host_scan.listed_keys.contains(*key))
+                .count();
+        }
+    }
+    out.stale_cursors = i64::try_from(stale).unwrap_or(i64::MAX);
+}
+
+fn append_gaps(out: &mut CatchUp, gaps: &[String]) {
+    for gap in gaps {
+        out.add_error(gap.clone());
     }
 }

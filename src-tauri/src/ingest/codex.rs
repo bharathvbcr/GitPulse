@@ -45,7 +45,7 @@
 use std::borrow::Cow;
 use std::path::{Path, PathBuf};
 
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 
 use super::source::{Parsed, RecordParser, SourceRoot, SourceRoots, TranscriptSource};
 use super::transcript::ToolCall;
@@ -124,6 +124,28 @@ impl TranscriptSource for CodexSource {
         Some(Box::new(parser))
     }
 
+    fn open_with_state(
+        &self,
+        path: &Path,
+        start: u64,
+        saved_state: Option<&str>,
+        budget: &mut u64,
+    ) -> Option<Box<dyn RecordParser>> {
+        if start > 0 {
+            if let Some(raw) = saved_state {
+                if let Ok(state) = serde_json::from_str::<CodexParserState>(raw) {
+                    return Some(Box::new(CodexParser {
+                        thread: state.thread,
+                        cwd: state.cwd,
+                        version: state.version,
+                        lost: state.lost,
+                    }));
+                }
+            }
+        }
+        self.open(path, start, budget)
+    }
+
     fn recognises(&self, path: &Path) -> bool {
         first_line_is_session_meta(path)
     }
@@ -152,6 +174,22 @@ fn first_line_is_session_meta(path: &Path) -> bool {
     };
     serde_json::from_str::<Head<'_>>(text)
         .is_ok_and(|head| head.kind.as_deref() == Some("session_meta") && head.payload.is_some())
+}
+
+#[cfg(test)]
+thread_local! {
+    pub(super) static CODEX_RECOVER_CALLS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+/// Non-secret parser context serialized into the host transcript index so
+/// incremental Codex resumes restore state in constant time without replaying
+/// bytes `0..start`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+struct CodexParserState {
+    thread: String,
+    cwd: String,
+    version: String,
+    lost: bool,
 }
 
 /// What a rollout's earlier lines said about the ones after them.
@@ -226,6 +264,20 @@ impl RecordParser for CodexParser {
             _ => Parsed::skipped(),
         }
     }
+
+    fn save_state(&self) -> Option<String> {
+        let state = CodexParserState {
+            thread: self.thread.clone(),
+            cwd: self.cwd.clone(),
+            version: self.version.clone(),
+            lost: self.lost,
+        };
+        serde_json::to_string(&state).ok()
+    }
+
+    fn observed_cwd(&self) -> Option<&str> {
+        (!self.cwd.is_empty()).then_some(self.cwd.as_str())
+    }
 }
 
 fn parse_value(line: &str) -> Option<serde_json::Value> {
@@ -242,6 +294,8 @@ impl CodexParser {
     /// is a context line: then the context is `lost`, as it is when the file
     /// cannot be read up to `start`.
     fn recover(&mut self, path: &Path, start: u64) {
+        #[cfg(test)]
+        CODEX_RECOVER_CALLS.with(|c| c.set(c.get() + 1));
         use std::io::{BufRead, Read};
         let Ok(file) = std::fs::File::open(path) else {
             self.lost = true;
