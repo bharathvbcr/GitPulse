@@ -5903,6 +5903,7 @@ fn start_session_with<O: SessionObserver + ?Sized + 'static>(
                     command: vec!["sleep".to_owned(), "infinity".to_owned()],
                     extra_ro_mounts: Vec::new(),
                     use_linux_named_caches: true,
+                    reject_degraded_isolation: spec.reject_degraded_isolation,
                 })
             {
                 if let Some(tx) = proxy_shutdown {
@@ -10367,6 +10368,7 @@ mod tests {
             provider: None,
             egress_proxy_addr: None,
             degraded_reason: None,
+            reject_degraded_isolation: false,
         }
     }
 
@@ -16594,6 +16596,7 @@ mod tests {
                 provider: Some("grok".into()),
                 egress_proxy_addr: (mode == EgressMode::Allowlist).then(|| "127.0.0.1:4555".into()),
                 degraded_reason: None,
+                reject_degraded_isolation: false,
             };
 
             let proxy_override =
@@ -16713,6 +16716,7 @@ mod tests {
             provider: Some("grok".into()),
             egress_proxy_addr: Some("127.0.0.1:4555".into()),
             degraded_reason: None,
+            reject_degraded_isolation: false,
         };
         let cmd = super::prepare_os_sandbox_pty_command(
             "/bin/sh",
@@ -17151,6 +17155,7 @@ mod tests {
             provider: Some("claude".into()),
             egress_proxy_addr: None,
             degraded_reason: None,
+            reject_degraded_isolation: false,
         };
         let decision = crate::sysload::ContainerBudgetDecision {
             limits: crate::isolation::policy::ResourceLimits {

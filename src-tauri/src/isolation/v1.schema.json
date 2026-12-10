@@ -193,6 +193,19 @@
         },
         "allow_break_glass_devcontainer": {
           "type": "boolean"
+        },
+        "require_strict_hooks": {
+          "type": "boolean",
+          "default": false
+        },
+        "reject_degraded_isolation": {
+          "type": "boolean",
+          "default": false
+        },
+        "gated_tool_patterns": {
+          "type": "array",
+          "items": { "type": "string" },
+          "default": []
         }
       }
     },

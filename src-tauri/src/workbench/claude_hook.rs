@@ -191,6 +191,33 @@ pub(crate) fn decide(binary: Result<PathBuf, String>) -> HookInjection {
     }
 }
 
+/// Validates a [`HookInjection`] decision against the enterprise floor's
+/// `require_strict_hooks` setting. When `require_strict_hooks` is true, a
+/// missing `waylode-hook` binary fails closed instead of launching Claude Code
+/// ungated.
+pub(crate) fn enforce_for_launch(
+    decision: HookInjection,
+    require_strict_hooks: bool,
+) -> Result<HookInjection, String> {
+    if require_strict_hooks {
+        if let HookInjection::BinaryMissing(reason) = decision {
+            return Err(format!(
+                "refusing Claude Code launch: enterprise policy requires strict hooks \
+                 (require_strict_hooks=true) but {HOOK_NAME} is unavailable: {reason}"
+            ));
+        }
+    }
+    Ok(decision)
+}
+
+/// [`for_launch`] with enterprise `require_strict_hooks` enforcement.
+pub(crate) fn for_launch_strict(
+    provider: &str,
+    require_strict_hooks: bool,
+) -> Result<HookInjection, String> {
+    enforce_for_launch(for_launch(provider), require_strict_hooks)
+}
+
 /// What `provider`'s launch does about the hook. Claude Code and Codex take
 /// launch-time `PreToolUse` hooks (`claude` via `--settings`, `codex` via
 /// `-c` config overrides).
@@ -282,20 +309,51 @@ fn active_claude_config_dir() -> Option<PathBuf> {
 /// injected events with the hook invoked by absolute path, adding Unix
 /// `WorktreeCreate`/`WorktreeRemove` hooks when the `waylode@waylode` plugin
 /// is not enabled in the active Claude profile.
+#[cfg(test)]
 pub(crate) fn settings_hooks(binary: &Path) -> Result<Value, String> {
+    settings_hooks_with_policy(binary, false, &[])
+}
+
+/// [`settings_hooks`] parameterized over enterprise strict-hook enforcement and
+/// custom `gated_tool_patterns`.
+pub(crate) fn settings_hooks_with_policy(
+    binary: &Path,
+    strict_hooks: bool,
+    gated_tool_patterns: &[String],
+) -> Result<Value, String> {
     let plugin_enabled =
         active_claude_config_dir().is_some_and(|dir| waylode_plugin_enabled_in(&dir));
-    settings_hooks_for_launch(binary, cfg!(windows), plugin_enabled)
+    settings_hooks_for_launch_with_policy(
+        binary,
+        cfg!(windows),
+        plugin_enabled,
+        strict_hooks,
+        gated_tool_patterns,
+    )
 }
 
 /// [`settings_hooks`] parameterized over platform (`windows`) and whether the
 /// `waylode@waylode` plugin is already enabled in the target Claude profile.
+#[cfg(test)]
 pub(crate) fn settings_hooks_for_launch(
     binary: &Path,
     windows: bool,
     plugin_enabled: bool,
 ) -> Result<Value, String> {
-    let mut hooks = settings_hooks_for(binary, windows)?;
+    settings_hooks_for_launch_with_policy(binary, windows, plugin_enabled, false, &[])
+}
+
+/// [`settings_hooks_for_launch`] with enterprise strict-hook enforcement and
+/// custom `gated_tool_patterns`.
+pub(crate) fn settings_hooks_for_launch_with_policy(
+    binary: &Path,
+    windows: bool,
+    plugin_enabled: bool,
+    strict_hooks: bool,
+    gated_tool_patterns: &[String],
+) -> Result<Value, String> {
+    let mut hooks =
+        settings_hooks_for_with_policy(binary, windows, strict_hooks, gated_tool_patterns)?;
     if windows || plugin_enabled {
         return Ok(hooks);
     }
@@ -346,6 +404,29 @@ pub(crate) fn settings_hooks_for_launch(
     Ok(hooks)
 }
 
+/// Builds the anchored `PreToolUse` matcher for `command-gate` when
+/// `strict_hooks` or custom `gated_tool_patterns` is configured.
+fn build_command_gate_matcher(gated_tool_patterns: &[String]) -> String {
+    let mut parts: Vec<String> = vec!["Bash".to_owned()];
+    for default_pat in crate::isolation::policy::DEFAULT_STRICT_GATED_TOOL_PATTERNS {
+        if !parts.iter().any(|p| p == default_pat) {
+            parts.push((*default_pat).to_owned());
+        }
+    }
+    for raw in gated_tool_patterns {
+        let trimmed = raw.trim();
+        let inner = trimmed
+            .strip_prefix('^')
+            .unwrap_or(trimmed)
+            .strip_suffix('$')
+            .unwrap_or(trimmed.strip_prefix('^').unwrap_or(trimmed));
+        if !inner.is_empty() && !parts.iter().any(|p| p == inner) {
+            parts.push(inner.to_owned());
+        }
+    }
+    format!("^({})$", parts.join("|"))
+}
+
 /// Core injected events (`INJECTED_EVENTS`) for the platform `windows` names,
 /// with handler-for-handler parity between Unix and Windows.
 ///
@@ -357,6 +438,19 @@ pub(crate) fn settings_hooks_for_launch(
 /// (`notify`, `deliver`, `peer-inbox`), whose loss costs a report, never a
 /// verdict. Unix keeps the POSIX-quoted shell form.
 pub(crate) fn settings_hooks_for(binary: &Path, windows: bool) -> Result<Value, String> {
+    settings_hooks_for_with_policy(binary, windows, false, &[])
+}
+
+/// [`settings_hooks_for`] with enterprise strict-hook enforcement (`--strict`
+/// passed to deciding `PreToolUse` hooks) and expanded `PreToolUse` tool
+/// matchers for `WebFetch`, `WebSearch`, `mcp__.*`, and any configured
+/// `gated_tool_patterns`.
+pub(crate) fn settings_hooks_for_with_policy(
+    binary: &Path,
+    windows: bool,
+    strict_hooks: bool,
+    gated_tool_patterns: &[String],
+) -> Result<Value, String> {
     let manifest: Value = serde_json::from_str(PLUGIN_HOOKS)
         .map_err(|e| format!("the plugin hook manifest is not JSON: {e}"))?;
     let events = manifest
@@ -366,6 +460,8 @@ pub(crate) fn settings_hooks_for(binary: &Path, windows: bool) -> Result<Value, 
     let binary = binary.to_string_lossy();
     let quoted = shell_quote(&binary);
     let prefix = format!("{HOOK_NAME} ");
+    let expand_matcher = strict_hooks || !gated_tool_patterns.is_empty();
+    let expanded_matcher = expand_matcher.then(|| build_command_gate_matcher(gated_tool_patterns));
     let mut out = Map::new();
     for event in INJECTED_EVENTS {
         let mut groups = events
@@ -374,6 +470,7 @@ pub(crate) fn settings_hooks_for(binary: &Path, windows: bool) -> Result<Value, 
             .ok_or_else(|| format!("the plugin hook manifest has no {event} hooks"))?;
         let mut rewritten = 0;
         for group in groups.as_array_mut().into_iter().flatten() {
+            let mut is_command_gate_group = false;
             if let Some(hook_list) = group.get_mut("hooks").and_then(Value::as_array_mut) {
                 // On SessionStart, inject only `peer-inbox`; `session-brief` stays
                 // with the plugin / Settings copy so brief notices are never duplicated.
@@ -392,16 +489,32 @@ pub(crate) fn settings_hooks_for(binary: &Path, windows: bool) -> Result<Value, 
                         .unwrap_or("")
                         .to_owned();
                     if let Some(rest) = command.strip_prefix(&prefix) {
-                        if windows {
-                            crate::insights::windows_hook_handler(hook, &binary, rest)?;
+                        if rest == "command-gate" {
+                            is_command_gate_group = true;
+                        }
+                        let effective_rest = if strict_hooks
+                            && event == "PreToolUse"
+                            && matches!(rest, "collision-guard" | "command-gate")
+                        {
+                            format!("{rest} --strict")
                         } else {
-                            hook["command"] = json!(format!("{quoted} {rest}"));
+                            rest.to_owned()
+                        };
+                        if windows {
+                            crate::insights::windows_hook_handler(hook, &binary, &effective_rest)?;
+                        } else {
+                            hook["command"] = json!(format!("{quoted} {effective_rest}"));
                         }
                         if event == "SessionEnd" {
                             hook["timeout"] = json!(SESSION_END_TIMEOUT_SECS);
                         }
                         rewritten += 1;
                     }
+                }
+            }
+            if event == "PreToolUse" && is_command_gate_group {
+                if let Some(ref matcher) = expanded_matcher {
+                    group["matcher"] = json!(matcher);
                 }
             }
         }
@@ -1734,5 +1847,87 @@ mod tests {
             .collect();
         assert_eq!(siblings, vec!["settings.json"]);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn enforce_for_launch_blocks_binary_missing_only_under_strict_hooks() {
+        let missing = HookInjection::BinaryMissing("waylode-hook not found".to_owned());
+        assert_eq!(enforce_for_launch(missing.clone(), false).unwrap(), missing);
+        let err = enforce_for_launch(missing, true).unwrap_err();
+        assert!(
+            err.contains("require_strict_hooks"),
+            "expected require_strict_hooks in error, got: {err}"
+        );
+        assert_eq!(
+            enforce_for_launch(HookInjection::NotApplicable, true).unwrap(),
+            HookInjection::NotApplicable
+        );
+    }
+
+    #[test]
+    fn settings_hooks_with_policy_adds_strict_flag_and_expands_gated_matchers() {
+        let binary = Path::new("/opt/waylode/waylode-hook");
+        let custom = vec!["CustomNet.*".to_owned()];
+
+        for windows in [false, true] {
+            let strict_hooks = settings_hooks_for_with_policy(binary, windows, true, &custom)
+                .expect("strict hooks json");
+            let pre = strict_hooks["PreToolUse"].as_array().unwrap();
+            // collision-guard, command-gate, spend-gate (manifest order).
+            assert_eq!(pre.len(), 3);
+
+            // Both deciding PreToolUse hooks (collision-guard, command-gate)
+            // receive `--strict`; spend-gate keeps its own fail-closed rules.
+            for entry in &pre[..2] {
+                let hook = &entry["hooks"][0];
+                if windows {
+                    let args = hook["args"].as_array().unwrap();
+                    assert_eq!(
+                        args.last().and_then(Value::as_str),
+                        Some("--strict"),
+                        "windows PreToolUse hook must pass --strict: {hook}"
+                    );
+                } else {
+                    let cmd = hook["command"].as_str().unwrap();
+                    assert!(
+                        cmd.ends_with(" --strict"),
+                        "unix PreToolUse hook must pass --strict: {cmd}"
+                    );
+                }
+            }
+
+            // Expanded command-gate matcher matches Bash, WebFetch, WebSearch, mcp__.*, and custom patterns.
+            let matcher_str = pre[1]["matcher"].as_str().unwrap();
+            let re = regex::Regex::new(matcher_str).expect("valid matcher regex");
+            for tool in [
+                "Bash",
+                "WebFetch",
+                "WebSearch",
+                "mcp__github__create_issue",
+                "CustomNetFetch",
+            ] {
+                assert!(
+                    re.is_match(tool),
+                    "expected matcher {matcher_str} to match {tool}"
+                );
+            }
+            assert!(!re.is_match("Read"));
+
+            // Non-strict with no custom patterns keeps manifest matcher without --strict.
+            let local_hooks = settings_hooks_for_with_policy(binary, windows, false, &[])
+                .expect("local hooks json");
+            let local_pre = local_hooks["PreToolUse"].as_array().unwrap();
+            assert_eq!(
+                local_pre[1]["matcher"].as_str(),
+                Some("^(Bash|WebFetch|WebSearch|mcp__.*)$")
+            );
+            if windows {
+                let args = local_pre[1]["hooks"][0]["args"].as_array().unwrap();
+                assert!(!args.iter().any(|a| a.as_str() == Some("--strict")));
+            } else {
+                let cmd = local_pre[1]["hooks"][0]["command"].as_str().unwrap();
+                assert!(!cmd.contains("--strict"));
+            }
+        }
     }
 }

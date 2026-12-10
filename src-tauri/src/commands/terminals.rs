@@ -51,13 +51,28 @@ pub async fn cmd_terminal_spawn(
         // On the blocking pool with the spawn, not before it: the settings
         // file is read and the hook binary is looked for on disk, and an
         // `async fn` doing either parks a Tauri async-runtime worker.
+        let enforced_isolation =
+            crate::isolation::effective::effective_isolation_policy_with_floor()
+                .map_err(CommandError::plain)?;
+        let strict_hooks = enforced_isolation
+            .floor
+            .as_ref()
+            .is_some_and(|f| f.require_strict_hooks);
+        let gated_tool_patterns: &[String] = enforced_isolation
+            .floor
+            .as_ref()
+            .map(|f| f.gated_tool_patterns.as_slice())
+            .unwrap_or(&[]);
         let defaults = crate::tool_config::agent_defaults();
         let sources = defaults.claude_setting_sources_arg();
         // Inject launch-time PreToolUse guard hooks for supported hosts
         // (Claude Code via `--settings`, Codex via `-c` config overrides) even
         // when the user's profile has not enabled the Waylode plugin manually.
         let hook = match program.as_deref() {
-            Some(provider) => crate::workbench::claude_hook::for_launch(provider.trim()),
+            Some(provider) => {
+                crate::workbench::claude_hook::for_launch_strict(provider.trim(), strict_hooks)
+                    .map_err(CommandError::plain)?
+            }
             None => crate::workbench::claude_hook::HookInjection::NotApplicable,
         };
         let checkout_for_resume = {
@@ -83,6 +98,8 @@ pub async fn cmd_terminal_spawn(
                     .as_deref()
                     .and_then(|launcher| defaults.model_for_launch(launcher, purpose)),
                 hook: hook.binary(),
+                strict_hooks,
+                gated_tool_patterns,
             },
             &checkout_for_resume,
             resume.as_ref().map(|r| r.session_id.as_str()),
@@ -104,16 +121,16 @@ pub async fn cmd_terminal_spawn(
                 return Err(CommandError::plain(message));
             }
         };
-        let isolation_policy =
-            crate::commands::effective_isolation_policy().map_err(CommandError::plain)?;
-        let (args, isolation) = crate::workbench::terminal_command::apply_isolation_posture(
-            program.as_deref(),
-            permission_mode.as_deref(),
-            &checkout_for_resume,
-            &isolation_policy,
-            args,
-        )
-        .map_err(CommandError::plain)?;
+        let (args, isolation) =
+            crate::workbench::terminal_command::apply_isolation_posture_with_floor(
+                program.as_deref(),
+                permission_mode.as_deref(),
+                &checkout_for_resume,
+                &enforced_isolation.policy,
+                enforced_isolation.floor.as_ref(),
+                args,
+            )
+            .map_err(CommandError::plain)?;
         let native_id = if is_fork {
             session_id
         } else {

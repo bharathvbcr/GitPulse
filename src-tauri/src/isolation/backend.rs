@@ -210,6 +210,9 @@ pub struct ContainerLaunchConfig {
     pub command: Vec<String>,
     pub extra_ro_mounts: Vec<String>,
     pub use_linux_named_caches: bool,
+    /// When true (from an enterprise posture floor), refuse starting the
+    /// container if egress enforcement is degraded.
+    pub reject_degraded_isolation: bool,
 }
 
 /// Deterministic container name for a lane (`waylode-lane-<sanitized_id>`).

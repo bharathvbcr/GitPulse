@@ -12,7 +12,7 @@
         ]
       },
       {
-        "matcher": "^Bash$",
+        "matcher": "^(Bash|WebFetch|WebSearch|mcp__.*)$",
         "hooks": [
           {
             "type": "command",

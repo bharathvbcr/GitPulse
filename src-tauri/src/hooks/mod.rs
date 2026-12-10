@@ -1768,6 +1768,13 @@ pub fn run_spend_gate(input: &HookInput) -> HookOutput {
 /// timeout, so two checks each given the full budget could add up to a silent
 /// skip.
 pub fn run_collision_guard(input: &HookInput) -> HookOutput {
+    run_collision_guard_with_policy(input, &StrictHookPolicy::default())
+}
+
+/// [`run_collision_guard`] with an explicit verified [`StrictHookPolicy`]:
+/// the same spend-gate refusal first, then the collision guard evaluated
+/// under the policy (strict mode keeps a deny under `bypassPermissions`).
+pub fn run_collision_guard_with_policy(input: &HookInput, policy: &StrictHookPolicy) -> HookOutput {
     if !input.file_path.trim().is_empty() {
         if let Some(reason) = crate::insights::spend::hook_refusal_for_target(
             &input.cwd,
@@ -1777,7 +1784,13 @@ pub fn run_collision_guard(input: &HookInput) -> HookOutput {
             return spend_gate_deny(reason);
         }
     }
-    collision_guard_with(input, BUDGET, |job| within_budget(BUDGET, job))
+    collision_guard_with_mode_and_policy(
+        input,
+        BUDGET,
+        crate::tool_config::shared_checkout_guard(),
+        policy,
+        |job| within_budget(BUDGET, job),
+    )
 }
 
 /// The `permission_mode` Claude Code sends while the person has told it to stop
@@ -1812,7 +1825,105 @@ pub const BYPASS_PERMISSIONS: &str = "bypassPermissions";
 /// (`https://code.claude.com/docs/en/agent-sdk/permissions`, fetched 2026-11-15).
 /// That is the documentation only; it has not been exercised against a live
 /// bypass session.
+/// Enterprise strict-hook policy evaluated by `waylode-hook` on every
+/// `PreToolUse` invocation.
+///
+/// Local workspaces with `FloorTrustLevel::None` use [`StrictHookPolicy::default`]
+/// (`strict = false`, empty `gated_tool_patterns`) and preserve existing
+/// advisory/non-blocking behavior.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct StrictHookPolicy {
+    pub strict: bool,
+    pub gated_tool_patterns: Vec<String>,
+}
+
+impl StrictHookPolicy {
+    /// Loads the verified enterprise floor using the existing Ed25519
+    /// `SignedEnterpriseFloorBundle` verifier. Fails closed (`strict = true`)
+    /// if an enterprise floor bundle is present but invalid, tampered, or
+    /// expired; returns non-strict default when `FloorTrustLevel::None`.
+    pub fn from_verified_floor() -> Self {
+        match crate::isolation::effective::effective_isolation_policy_with_floor() {
+            Ok(enforced) => match enforced.floor {
+                Some(floor) => Self {
+                    strict: floor.require_strict_hooks,
+                    gated_tool_patterns: floor.gated_tool_patterns,
+                },
+                None => Self::default(),
+            },
+            Err(err) => {
+                log::error!(
+                    target: "hooks",
+                    "enterprise isolation floor verification failed; failing closed with strict hooks: {err}"
+                );
+                Self {
+                    strict: true,
+                    gated_tool_patterns: Vec::new(),
+                }
+            }
+        }
+    }
+
+    /// Returns whether a non-Bash `tool_name` is intercepted and denied under
+    /// this policy (`WebFetch`, `WebSearch`, `mcp__.*` when `strict` is true,
+    /// plus any pattern in `gated_tool_patterns`).
+    pub fn gates_tool(&self, tool_name: &str) -> bool {
+        let name = tool_name.trim();
+        if name.is_empty() || name == "Bash" {
+            return false;
+        }
+        let matches_pattern = |pat: &str| -> bool {
+            let trimmed = pat.trim();
+            if trimmed.is_empty() {
+                return false;
+            }
+            let anchored = if trimmed.starts_with('^') || trimmed.ends_with('$') {
+                trimmed.to_owned()
+            } else {
+                format!("^(?:{trimmed})$")
+            };
+            match regex::Regex::new(&anchored) {
+                Ok(re) => re.is_match(name),
+                Err(err) => {
+                    log::warn!(
+                        target: "hooks",
+                        "invalid gated_tool_patterns regex {trimmed:?}: {err}; failing closed={}",
+                        self.strict
+                    );
+                    self.strict || name == trimmed
+                }
+            }
+        };
+        if self.strict
+            && crate::isolation::policy::DEFAULT_STRICT_GATED_TOOL_PATTERNS
+                .iter()
+                .any(|pat| matches_pattern(pat))
+        {
+            return true;
+        }
+        self.gated_tool_patterns
+            .iter()
+            .any(|pat| matches_pattern(pat))
+    }
+}
+
+/// Builds a fail-closed `PreToolUse` `PermissionDecision::Deny` response.
+pub fn strict_deny(reason: String) -> HookOutput {
+    HookOutput {
+        hook_specific_output: Some(decision(PRE_TOOL_USE, PermissionDecision::Deny, reason)),
+        system_message: None,
+    }
+}
+
+#[cfg(test)]
 fn under_bypass(input: &HookInput, output: HookOutput) -> HookOutput {
+    under_bypass_with_policy(input, output, false)
+}
+
+/// [`under_bypass`] parameterized by enterprise strict-hook mode. When `strict`
+/// is true, `PermissionDecision::Deny` is preserved even under
+/// `bypassPermissions`.
+fn under_bypass_with_policy(input: &HookInput, output: HookOutput, strict: bool) -> HookOutput {
     if input.permission_mode != BYPASS_PERMISSIONS {
         return output;
     }
@@ -1823,6 +1934,9 @@ fn under_bypass(input: &HookInput, output: HookOutput) -> HookOutput {
     else {
         return output;
     };
+    if strict && decision == PermissionDecision::Deny {
+        return output;
+    }
     let HookOutput {
         hook_specific_output,
         system_message,
@@ -2185,6 +2299,7 @@ fn record_let_through(
 /// The collision guard with its wait bounded by `budget`: [`BUDGET`] in the
 /// hook, longer only for tests that judge what the scan finds rather than how
 /// long it may take.
+#[cfg(test)]
 fn collision_guard_with(
     input: &HookInput,
     budget: Duration,
@@ -2200,14 +2315,32 @@ fn collision_guard_with(
 
 /// [`collision_guard_with`] with an explicit [`SharedCheckoutGuardMode`]
 /// (tests inject `Off`/`Ask`/`Enforce` directly or via `WAYLODE_TOOL_CONFIG`).
+#[cfg(test)]
 fn collision_guard_with_mode(
     input: &HookInput,
     budget: Duration,
     shared_mode: crate::tool_config::SharedCheckoutGuardMode,
     run: impl FnOnce(WriteJob) -> Option<harness::FileScopeCheck>,
 ) -> HookOutput {
-    let (waivable, enforced, pending) = collision_guard_evaluated(input, budget, shared_mode, run);
-    let after_bypass = under_bypass(input, waivable);
+    collision_guard_with_mode_and_policy(
+        input,
+        budget,
+        shared_mode,
+        &StrictHookPolicy::default(),
+        run,
+    )
+}
+
+fn collision_guard_with_mode_and_policy(
+    input: &HookInput,
+    budget: Duration,
+    shared_mode: crate::tool_config::SharedCheckoutGuardMode,
+    policy: &StrictHookPolicy,
+    run: impl FnOnce(WriteJob) -> Option<harness::FileScopeCheck>,
+) -> HookOutput {
+    let (waivable, enforced, pending) =
+        collision_guard_evaluated_with_policy(input, budget, shared_mode, policy, run);
+    let after_bypass = under_bypass_with_policy(input, waivable, policy.strict);
     let final_output = match enforced {
         Some(deny) => merge_outputs(after_bypass, deny),
         None => after_bypass,
@@ -2220,10 +2353,11 @@ fn collision_guard_with_mode(
 /// The pending claim is `Some` only when this call has a repo-relative path
 /// and did not refuse the write on scope. The caller records it after bypass,
 /// and only if the final answer still lets the write through.
-fn collision_guard_evaluated(
+fn collision_guard_evaluated_with_policy(
     input: &HookInput,
     budget: Duration,
     shared_mode: crate::tool_config::SharedCheckoutGuardMode,
+    policy: &StrictHookPolicy,
     run: impl FnOnce(WriteJob) -> Option<harness::FileScopeCheck>,
 ) -> (HookOutput, Option<HookOutput>, Option<PendingClaim>) {
     let started = std::time::Instant::now();
@@ -2346,7 +2480,18 @@ fn collision_guard_evaluated(
     })) else {
         // The scope could not be read in time, so neither check ran: refusing
         // would be a guess, and silence would read as a clean pass. The write
-        // still happens, so the claim is recorded.
+        // still happens, so the claim is recorded (unless strict mode denies).
+        if policy.strict {
+            return (
+                with_note(strict_deny(format!(
+                    "GitPulse could not check this write against the task scope within {}s. \
+                     Denied under enterprise strict hook policy.",
+                    budget.as_secs()
+                ))),
+                None,
+                None,
+            );
+        }
         return (
             with_note(HookOutput::notice(format!(
                 "GitPulse could not check this write against the task scope within {}s, and \
@@ -2359,7 +2504,7 @@ fn collision_guard_evaluated(
     };
     let (scoped, unscoped) = match &scope {
         harness::FileScopeCheck::Judged(judged) => {
-            let output = write_scope_decision(judged);
+            let output = write_scope_decision_with_policy(judged, policy.strict);
             if output
                 .hook_specific_output
                 .as_ref()
@@ -2594,8 +2739,8 @@ pub const FILE_WRITE_TOOLS: [&str; 4] = ["Edit", "MultiEdit", "NotebookEdit", "W
 /// The same contract as the command gate's: a write outside the plan is
 /// refused, and every way of not being judged is said rather than rendered as
 /// an approval.
-fn write_scope_decision(judged: &ScopedVerdict) -> HookOutput {
-    gate_decision(judged, Judged::Write)
+fn write_scope_decision_with_policy(judged: &ScopedVerdict, strict: bool) -> HookOutput {
+    gate_decision_with_policy(judged, Judged::Write, strict)
 }
 
 /// One answer from two checks: a decision is kept (the scope half returns
@@ -2636,8 +2781,9 @@ fn unchecked(target: &str, why: &str) -> HookOutput {
 /// the user chose, while "the harness is installed and could not answer" is
 /// transient and self-inflicted — because they read very differently to
 /// somebody deciding whether to trust the next command.
+#[cfg(test)]
 pub(crate) fn command_gate_decision(judged: &ScopedVerdict) -> HookOutput {
-    gate_decision(judged, Judged::Command)
+    gate_decision_with_policy(judged, Judged::Command, false)
 }
 
 /// What a gate verdict was about, for the words the hook answers in.
@@ -2660,22 +2806,26 @@ impl Judged {
 
 /// The gate contract both PreToolUse hooks share, over a verdict the harness
 /// already returned. [`command_gate_decision`] is its Bash reading; the
-/// file-tool reading is [`write_scope_decision`].
+/// file-tool reading is [`write_scope_decision_with_policy`].
 ///
 /// A verdict reached without a scope that might exist (see
 /// [`ScopedVerdict::unscoped`]) says so in a refusal. On an allow it is left
 /// to the caller, which knows whether this session has been told already.
-fn gate_decision(judged: &ScopedVerdict, what: Judged) -> HookOutput {
+fn gate_decision_with_policy(judged: &ScopedVerdict, what: Judged, strict: bool) -> HookOutput {
     let verdict = &judged.verdict;
     let noun = what.noun();
     // Ahead of the refusal: a block that only says "I could not read this line"
     // is not judgement, and in an unbound checkout it is not this hook's to
-    // enforce. It is not rendered as an approval either — no decision is taken,
-    // so the host's own permission rules run, and the note says the gate did
-    // not judge it. `ask` was considered and refused: in a `claude -p` run,
-    // which is how GitPulse launches agents, the host turns `ask` into a deny,
-    // so it would have softened nothing where it matters most.
+    // enforce. In enterprise strict mode, unreadable constructs fail closed
+    // with `PermissionDecision::Deny`.
     if !judged.bound && verdict.is_unreadable_construct() {
+        if strict {
+            return strict_deny(format!(
+                "GitPulse could not judge this {noun} [{}]: {}. Denied under enterprise strict hook policy.",
+                verdict.rule,
+                clause(&verdict.reason)
+            ));
+        }
         let note = format!(
             "GitPulse could not judge this command [{}]: {}. It was left to your own \
              permission rules.",
@@ -2728,6 +2878,12 @@ fn gate_decision(judged: &ScopedVerdict, what: Judged) -> HookOutput {
                 system_message: None,
             };
         }
+        if strict {
+            return strict_deny(format!(
+                "{}\nDenied under enterprise strict hook policy: {noun} cannot run ungated.",
+                verdict.gate_failure()
+            ));
+        }
         return HookOutput::notice(format!(
             "{}\nThis {noun} ran UNGATED.",
             verdict.gate_failure()
@@ -2757,6 +2913,11 @@ fn gate_decision(judged: &ScopedVerdict, what: Judged) -> HookOutput {
                     )),
                     system_message: None,
                 }
+            } else if strict {
+                strict_deny(format!(
+                    "No MANVI harness is installed, so GitPulse could not judge this {noun}. \
+                     Denied under enterprise strict hook policy."
+                ))
             } else {
                 HookOutput::notice(format!(
                     "No MANVI harness is installed, so GitPulse could not judge this {noun}. \
@@ -2822,6 +2983,11 @@ fn gate_decision(judged: &ScopedVerdict, what: Judged) -> HookOutput {
 /// answer. Bypass mode waives both, and says what each found
 /// ([`under_bypass`]).
 pub fn run_command_gate(input: &HookInput) -> HookOutput {
+    run_command_gate_with_policy(input, &StrictHookPolicy::default())
+}
+
+/// [`run_command_gate`] with an explicit [`StrictHookPolicy`].
+pub fn run_command_gate_with_policy(input: &HookInput, policy: &StrictHookPolicy) -> HookOutput {
     if !input.command.trim().is_empty() {
         if let Some(reason) = crate::insights::spend::hook_refusal_for_target(
             &input.cwd,
@@ -2831,7 +2997,7 @@ pub fn run_command_gate(input: &HookInput) -> HookOutput {
             return spend_gate_deny(reason);
         }
     }
-    command_gate_call(input, |job| within_budget(BUDGET, job))
+    command_gate_call_with_policy(input, policy, |job| within_budget(BUDGET, job))
 }
 
 /// Judges a command an orchestrated child terminal is about to run (`spawn`
@@ -3232,12 +3398,22 @@ mod worktree_command_guard {
 
 /// [`run_command_gate`] with the harness's runner injected, for the same reason
 /// [`command_gate_with`] takes one.
+#[cfg(test)]
 fn command_gate_call(
     input: &HookInput,
     run: impl FnOnce(CommandJob) -> Option<ScopedVerdict>,
 ) -> HookOutput {
-    command_gate_call_with_steward(
+    command_gate_call_with_policy(input, &StrictHookPolicy::default(), run)
+}
+
+fn command_gate_call_with_policy(
+    input: &HookInput,
+    policy: &StrictHookPolicy,
+    run: impl FnOnce(CommandJob) -> Option<ScopedVerdict>,
+) -> HookOutput {
+    command_gate_call_with_steward_and_policy(
         input,
+        policy,
         run,
         || load_gate::gather_live(&input.cwd),
         || load_gate::live_steward_throttle(&input.cwd),
@@ -3259,21 +3435,28 @@ fn command_gate_call_with(
     run: impl FnOnce(CommandJob) -> Option<ScopedVerdict>,
     gather: impl FnOnce() -> load_gate::Gathered,
 ) -> HookOutput {
-    command_gate_call_with_steward(input, run, gather, || None)
+    command_gate_call_with_steward_and_policy(
+        input,
+        &StrictHookPolicy::default(),
+        run,
+        gather,
+        || None,
+    )
 }
 
-fn command_gate_call_with_steward(
+fn command_gate_call_with_steward_and_policy(
     input: &HookInput,
+    policy: &StrictHookPolicy,
     run: impl FnOnce(CommandJob) -> Option<ScopedVerdict>,
     gather: impl FnOnce() -> load_gate::Gathered,
     unclassified_steward: impl FnOnce() -> Option<crate::harness::steward::ActiveThrottleRecord>,
 ) -> HookOutput {
-    let guard = under_bypass(input, signal_guard::run(input));
+    let guard = under_bypass_with_policy(input, signal_guard::run(input), policy.strict);
     if signal_guard::refuses(&guard) {
         return guard;
     }
     let load = load_gate::judge_with_steward(input, gather, unclassified_steward);
-    let gate = command_gate_with(input, run);
+    let gate = command_gate_with_policy(input, policy, run);
     load_gate::fold(signal_guard::combine(guard, gate), load)
 }
 
@@ -5458,8 +5641,17 @@ mod secret_gate {
 /// job on their own thread, because the sidecar's test serial guard is
 /// reentrant only on the thread that holds it — the budget's worker thread
 /// would wait on it until the budget expired.
+#[cfg(test)]
 fn command_gate_with(
     input: &HookInput,
+    run: impl FnOnce(CommandJob) -> Option<ScopedVerdict>,
+) -> HookOutput {
+    command_gate_with_policy(input, &StrictHookPolicy::default(), run)
+}
+
+fn command_gate_with_policy(
+    input: &HookInput,
+    policy: &StrictHookPolicy,
     run: impl FnOnce(CommandJob) -> Option<ScopedVerdict>,
 ) -> HookOutput {
     if let Some(reason) = ref_guard::check_bash_command(&input.command, 0) {
@@ -5474,7 +5666,11 @@ fn command_gate_with(
             system_message: None,
         };
     }
-    let output = under_bypass(input, command_gate_decided(input, run));
+    let output = under_bypass_with_policy(
+        input,
+        command_gate_decided_with_policy(input, policy, run),
+        policy.strict,
+    );
     maybe_record_git_op(input, output)
 }
 
@@ -5787,12 +5983,36 @@ fn attach_op_notice(mut output: HookOutput, note: String) -> HookOutput {
     output
 }
 
-/// [`command_gate_with`] before the permission mode is applied.
-fn command_gate_decided(
+/// [`command_gate_with_policy`] before the permission mode is applied.
+fn command_gate_decided_with_policy(
     input: &HookInput,
+    policy: &StrictHookPolicy,
     run: impl FnOnce(CommandJob) -> Option<ScopedVerdict>,
 ) -> HookOutput {
+    // Non-Bash tools matched by the expanded PreToolUse registration
+    // (WebFetch, WebSearch, mcp__.*, or custom `gated_tool_patterns`).
+    // In local non-strict workspaces without configured patterns, let them
+    // through silently; under strict hooks or configured patterns, deny.
+    if !input.tool_name.is_empty() && input.tool_name != "Bash" {
+        if policy.gates_tool(&input.tool_name) {
+            return strict_deny(format!(
+                "Enterprise strict hook policy denied tool '{}': non-Bash tool is gated by \
+                 enterprise PreToolUse policy.",
+                input.tool_name
+            ));
+        }
+        if input.command.is_empty() {
+            return HookOutput::silent();
+        }
+    }
     if input.command.is_empty() {
+        if policy.strict {
+            return strict_deny(
+                "GitPulse could not gate this call: the tool input carried no command. \
+                 Denied under enterprise strict hook policy."
+                    .to_owned(),
+            );
+        }
         return HookOutput::notice(
             "GitPulse did not gate this call: the tool input carried no command.",
         );
@@ -5801,6 +6021,13 @@ fn command_gate_decided(
         if ref_guard::is_non_dry_run_git_push(&input.command, 0) {
             return fail_closed_remote_push_denial(
                 "the hook payload carried no cwd, so GitPulse could not verify a grant for this remote push.",
+            );
+        }
+        if policy.strict {
+            return strict_deny(
+                "GitPulse could not gate this command: the hook payload carried no cwd. \
+                 Denied under enterprise strict hook policy."
+                    .to_owned(),
             );
         }
         return HookOutput::notice(
@@ -5854,13 +6081,20 @@ fn command_gate_decided(
                 BUDGET.as_secs()
             ));
         }
+        if policy.strict {
+            return strict_deny(format!(
+                "The MANVI harness did not answer within {}s, so GitPulse could not judge \
+                 this command. Denied under enterprise strict hook policy.",
+                BUDGET.as_secs()
+            ));
+        }
         return HookOutput::notice(format!(
             "The MANVI harness did not answer within {}s, so GitPulse could not judge \
              this command. It ran UNGATED.",
             BUDGET.as_secs()
         ));
     };
-    let output = command_gate_decision(&judged);
+    let output = gate_decision_with_policy(&judged, Judged::Command, policy.strict);
     let output = if output
         .hook_specific_output
         .as_ref()
@@ -7102,9 +7336,19 @@ pub fn dispatch(
     argument: Option<&str>,
     input: &HookInput,
 ) -> Result<HookOutput, HookError> {
+    dispatch_with_policy(subcommand, argument, input, &StrictHookPolicy::default())
+}
+
+/// [`dispatch`] with an explicit verified [`StrictHookPolicy`].
+pub fn dispatch_with_policy(
+    subcommand: &str,
+    argument: Option<&str>,
+    input: &HookInput,
+    policy: &StrictHookPolicy,
+) -> Result<HookOutput, HookError> {
     match subcommand {
-        "collision-guard" => Ok(run_collision_guard(input)),
-        "command-gate" => Ok(run_command_gate(input)),
+        "collision-guard" => Ok(run_collision_guard_with_policy(input, policy)),
+        "command-gate" => Ok(run_command_gate_with_policy(input, policy)),
         "spend-gate" => Ok(run_spend_gate(input)),
         "session-brief" => Ok(run_session_brief(input)),
         "notify" => run_notify_direct(argument, input),
@@ -18928,7 +19172,7 @@ mod remote_push_gate_tests {
     fn gate_decision_blocks_remote_push_when_denied_unchecked_or_degraded_and_allows_granted_or_dry_run(
     ) {
         // 1. Manvi running and denies with command.remote_push -> Deny.
-        let denied = gate_decision(
+        let denied = gate_decision_with_policy(
             &verdict_with(
                 PolicyStatus::Blocked,
                 "git push origin feat/ok",
@@ -18937,6 +19181,7 @@ mod remote_push_gate_tests {
                 "",
             ),
             Judged::Command,
+            false,
         );
         let denied_specific = denied.hook_specific_output.expect("deny output");
         assert_eq!(
@@ -18950,7 +19195,7 @@ mod remote_push_gate_tests {
             .contains("command.remote_push"));
 
         // 2. Manvi absent (Unchecked / not_installed) -> fail-closed Deny.
-        let unchecked = gate_decision(
+        let unchecked = gate_decision_with_policy(
             &verdict_with(
                 PolicyStatus::Unchecked,
                 "git push origin feat/ok",
@@ -18959,6 +19204,7 @@ mod remote_push_gate_tests {
                 "not_installed",
             ),
             Judged::Command,
+            false,
         );
         let unchecked_specific = unchecked.hook_specific_output.expect("fail-closed deny");
         assert_eq!(
@@ -18972,9 +19218,10 @@ mod remote_push_gate_tests {
             .contains("command.remote_push"));
 
         // 3. Manvi degraded -> fail-closed Deny.
-        let degraded = gate_decision(
+        let degraded = gate_decision_with_policy(
             &verdict_with(PolicyStatus::Degraded, "git push origin main", "", "", ""),
             Judged::Command,
+            false,
         );
         assert_eq!(
             degraded
@@ -18984,7 +19231,7 @@ mod remote_push_gate_tests {
         );
 
         // 4. Valid grant for command.remote_push -> allowed (not denied).
-        let granted = gate_decision(
+        let granted = gate_decision_with_policy(
             &verdict_with(
                 PolicyStatus::Granted,
                 "git push origin feat/ok",
@@ -18993,6 +19240,7 @@ mod remote_push_gate_tests {
                 "",
             ),
             Judged::Command,
+            false,
         );
         assert_eq!(
             granted
@@ -19002,7 +19250,7 @@ mod remote_push_gate_tests {
         );
 
         // 5. Dry-run push when Manvi is absent -> NOT blocked by fail-closed push guard.
-        let dry_run = gate_decision(
+        let dry_run = gate_decision_with_policy(
             &verdict_with(
                 PolicyStatus::Unchecked,
                 "git push --dry-run origin feat/ok",
@@ -19011,6 +19259,7 @@ mod remote_push_gate_tests {
                 "not_installed",
             ),
             Judged::Command,
+            false,
         );
         assert_eq!(
             dry_run
@@ -19494,5 +19743,257 @@ mod spend_gate_tests {
                 .and_then(|s| s.permission_decision),
             Some(PermissionDecision::Deny)
         );
+    }
+}
+
+#[cfg(test)]
+mod strict_hook_policy_tests {
+    use super::*;
+    use crate::harness::policy::{
+        PolicyStatus, PolicyVerdict, UNREADABLE_CONSTRUCT_RULES, UNREADABLE_ONLY_MARKER,
+    };
+
+    fn is_denied(out: &HookOutput) -> bool {
+        out.hook_specific_output
+            .as_ref()
+            .and_then(|s| s.permission_decision.as_ref())
+            .is_some_and(|d| matches!(d, PermissionDecision::Deny))
+    }
+
+    fn base_verdict(
+        status: PolicyStatus,
+        checked: bool,
+        rule: &str,
+        reason: &str,
+    ) -> PolicyVerdict {
+        PolicyVerdict {
+            status,
+            checked,
+            target: "echo hi".to_owned(),
+            rule: rule.to_owned(),
+            severity: String::new(),
+            reason: reason.to_owned(),
+            demoted: String::new(),
+            grant_id: String::new(),
+            granted_by: String::new(),
+            widened: String::new(),
+            degraded: Vec::new(),
+            task_id: String::new(),
+            detail: String::new(),
+            detail_code: String::new(),
+        }
+    }
+
+    fn bypass_input(tool_name: &str, command: &str) -> HookInput {
+        HookInput {
+            host: HostKind::Claude,
+            hook_event_name: PRE_TOOL_USE.to_owned(),
+            session_id: "strict-session".to_owned(),
+            cwd: "/tmp".to_owned(),
+            tool_name: tool_name.to_owned(),
+            command: command.to_owned(),
+            permission_mode: "bypassPermissions".to_owned(),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn under_bypass_preserves_deny_in_strict_mode_and_downgrades_in_local_mode() {
+        let input = bypass_input("Bash", "rm -rf /tmp/foo");
+        let deny = strict_deny("blocked by policy".to_owned());
+
+        let strict_out = under_bypass_with_policy(&input, deny.clone(), true);
+        assert!(
+            is_denied(&strict_out),
+            "strict mode must preserve Deny under bypassPermissions: {strict_out:?}"
+        );
+
+        let local_out = under_bypass_with_policy(&input, deny, false);
+        assert!(
+            !is_denied(&local_out),
+            "local non-strict mode downgrades Deny to advisory under bypassPermissions"
+        );
+        assert!(local_out
+            .hook_specific_output
+            .as_ref()
+            .and_then(|s| s.additional_context.as_deref())
+            .is_some_and(|c| c.contains("bypass permissions mode")));
+    }
+
+    #[test]
+    fn strict_mode_preserves_signal_guard_deny_under_bypass_permissions() {
+        let input = bypass_input("Bash", "kill -9 -1");
+        let strict = StrictHookPolicy {
+            strict: true,
+            gated_tool_patterns: vec![],
+        };
+        let out = command_gate_call_with_steward_and_policy(
+            &input,
+            &strict,
+            |_| panic!("signal_guard should deny before command_gate runs"),
+            || load_gate::gather_live("/tmp"),
+            || None,
+        );
+        assert!(
+            is_denied(&out),
+            "strict mode must preserve signal_guard Deny under bypassPermissions: {out:?}"
+        );
+    }
+
+    #[test]
+    fn strict_gate_decision_denies_unreadable_construct_harness_failure_and_unchecked() {
+        // 1. Unbound unreadable construct
+        let mut unreadable_verdict = base_verdict(
+            PolicyStatus::Blocked,
+            true,
+            UNREADABLE_CONSTRUCT_RULES[0],
+            "could not parse shell construct",
+        );
+        unreadable_verdict.severity = "hard".to_owned();
+        unreadable_verdict.degraded = vec![UNREADABLE_ONLY_MARKER.to_owned()];
+        let unreadable = ScopedVerdict {
+            verdict: unreadable_verdict,
+            bound: false,
+            unscoped: None,
+        };
+        assert!(unreadable.verdict.is_unreadable_construct());
+        assert!(is_denied(&gate_decision_with_policy(
+            &unreadable,
+            Judged::Command,
+            true
+        )));
+        assert!(!is_denied(&gate_decision_with_policy(
+            &unreadable,
+            Judged::Command,
+            false
+        )));
+
+        // 2. Harness failure (`PolicyStatus::Unchecked` with detail_code != "not_installed")
+        let mut failed_verdict = base_verdict(
+            PolicyStatus::Unchecked,
+            false,
+            "policy.io_error",
+            "harness failed",
+        );
+        failed_verdict.detail_code = "io_error".to_owned();
+        failed_verdict.detail = "harness exited with status 2".to_owned();
+        let failed = ScopedVerdict {
+            verdict: failed_verdict,
+            bound: true,
+            unscoped: None,
+        };
+        assert!(failed.verdict.gate_failed());
+        assert!(is_denied(&gate_decision_with_policy(
+            &failed,
+            Judged::Command,
+            true
+        )));
+        assert!(!is_denied(&gate_decision_with_policy(
+            &failed,
+            Judged::Command,
+            false
+        )));
+
+        // 3. PolicyStatus::Unchecked with missing MANVI harness (`detail_code == "not_installed"`)
+        let mut unchecked_verdict = base_verdict(
+            PolicyStatus::Unchecked,
+            false,
+            "",
+            "policy could not be loaded",
+        );
+        unchecked_verdict.detail_code = "not_installed".to_owned();
+        let unchecked = ScopedVerdict {
+            verdict: unchecked_verdict,
+            bound: true,
+            unscoped: None,
+        };
+        assert!(!unchecked.verdict.gate_failed());
+        assert!(is_denied(&gate_decision_with_policy(
+            &unchecked,
+            Judged::Command,
+            true
+        )));
+        assert!(!is_denied(&gate_decision_with_policy(
+            &unchecked,
+            Judged::Command,
+            false
+        )));
+    }
+
+    #[test]
+    fn strict_command_gate_denies_on_budget_timeout_and_preserves_under_bypass() {
+        let input = bypass_input("Bash", "echo hi");
+        let strict = StrictHookPolicy {
+            strict: true,
+            gated_tool_patterns: vec![],
+        };
+        let local = StrictHookPolicy::default();
+
+        // Simulate 5s BUDGET timeout (`run` returns `None`).
+        let strict_out = command_gate_call_with_steward_and_policy(
+            &input,
+            &strict,
+            |_| None,
+            || load_gate::gather_live("/tmp"),
+            || None,
+        );
+        assert!(
+            is_denied(&strict_out),
+            "strict mode must deny on BUDGET timeout even under bypassPermissions: {strict_out:?}"
+        );
+
+        let local_out = command_gate_decided_with_policy(&input, &local, |_| None);
+        assert!(
+            !is_denied(&local_out),
+            "local non-strict mode remains advisory on BUDGET timeout"
+        );
+    }
+
+    #[test]
+    fn strict_command_gate_gates_webfetch_websearch_mcp_and_custom_patterns() {
+        let strict = StrictHookPolicy {
+            strict: true,
+            gated_tool_patterns: vec![],
+        };
+        let local = StrictHookPolicy::default();
+
+        for tool in ["WebFetch", "WebSearch", "mcp__github__create_issue"] {
+            let input = bypass_input(tool, "");
+            let strict_out = command_gate_call_with_steward_and_policy(
+                &input,
+                &strict,
+                |_| panic!("non-Bash gated tool should be denied without shell evaluation"),
+                || load_gate::gather_live("/tmp"),
+                || None,
+            );
+            assert!(
+                is_denied(&strict_out),
+                "strict mode must deny {tool} even under bypassPermissions: {strict_out:?}"
+            );
+
+            let local_out = command_gate_decided_with_policy(&input, &local, |_| {
+                panic!("non-Bash tool should be silent in local non-strict mode")
+            });
+            assert!(!is_denied(&local_out));
+            assert!(local_out.hook_specific_output.is_none());
+        }
+
+        // Custom gated_tool_patterns work even when strict is false.
+        let custom = StrictHookPolicy {
+            strict: false,
+            gated_tool_patterns: vec!["CustomNet.*".to_owned()],
+        };
+        let custom_input = HookInput {
+            host: HostKind::Claude,
+            hook_event_name: PRE_TOOL_USE.to_owned(),
+            session_id: "s".to_owned(),
+            cwd: "/tmp".to_owned(),
+            tool_name: "CustomNetFetch".to_owned(),
+            ..Default::default()
+        };
+        let out = command_gate_decided_with_policy(&custom_input, &custom, |_| {
+            panic!("custom gated tool should be denied directly")
+        });
+        assert!(is_denied(&out));
     }
 }
