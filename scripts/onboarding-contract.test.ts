@@ -68,4 +68,10 @@ describe("onboarding integration and native permission purposes", () => {
       /function replayWalkthrough\(\) \{\s*onClose\?\.\(\);\s*productTour\.open\(\);\s*\}/,
     );
   });
+
+  it("gates the first-run setup card behind the command palette coach mark", () => {
+    const app = read("src/App.svelte");
+    expect(app).toContain('id="coach-palette"');
+    expect(app).toContain('{#if $showFirstRunCard && $interfaceStore.seenCoachMarks?.["coach-palette"]}');
+  });
 });

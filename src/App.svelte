@@ -2021,7 +2021,7 @@
       class="bottom-10 right-6"
     />
 
-    {#if $showFirstRunCard}
+    {#if $showFirstRunCard && $interfaceStore.seenCoachMarks?.["coach-palette"]}
       <div
         style:z-index={LAYERS.TOUR} class="gp-pop gp-card fixed bottom-10 left-6 max-w-sm rounded-2xl border border-accent/35 bg-surface p-3 shadow-float"
         role="status"
