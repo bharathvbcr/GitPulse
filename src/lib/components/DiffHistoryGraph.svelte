@@ -444,9 +444,17 @@
   });
 
   const accent = $derived($interfaceStore.accent);
+  const customAccent = $derived($interfaceStore.customAccent);
+  const customTheme = $derived($interfaceStore.customTheme);
+  const customThemeByAppearance = $derived($interfaceStore.customThemeByAppearance);
+  const fontUi = $derived($interfaceStore.fontUi);
   $effect(() => {
     $themeStore;
     accent;
+    customAccent;
+    customTheme;
+    customThemeByAppearance;
+    fontUi;
     cachedTheme = null;
     graphCache.invalidate();
     schedulePaint();
