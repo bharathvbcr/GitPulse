@@ -378,17 +378,21 @@ describe("Health components fill the pane and share one link affordance", () => 
 describe("HealthPanel — verdict first, identifiers truncated", () => {
   const panel = readFileSync(join(here, "..", "HealthPanel.svelte"), "utf8");
 
-  it("puts the verdict ahead of the GitHub freshness line once a report is loaded", () => {
-    // The freshness disclosure used to open the scroll in every state. With a
-    // report it now follows the verdict card; before one exists it still leads.
-    // The branches are gated on `shownReport` (the report of the repository
-    // open now), not on `report`; see its comment in HealthPanel.svelte.
-    const lead = panel.indexOf("{#if !shownReport}\n      {@render githubFreshness()}");
+  it("puts the verdict ahead of the GitHub freshness strip, which leads the GitHub alerts sections", () => {
+    // With a report loaded, the GitHub freshness strip and Check GitHub alerts
+    // button live inside `githubSections()` directly above Dependabot, after
+    // the verdict card; before a report or error exists, the strip still leads.
+    const githubStart = panel.indexOf("{#snippet githubSections()}");
+    const dependabotStart = panel.indexOf('<GithubAlertsSection\n      id="dependabot"', githubStart);
+    const inGithub = panel.indexOf("{@render githubFreshness()}", githubStart);
+    const lead = panel.indexOf("{#if !shownReport && !errorMsg}\n      {@render githubFreshness()}");
     const verdict = panel.indexOf("<HealthSummaryCard");
-    const after = panel.indexOf("{@render githubFreshness()}", verdict);
+    const renderedGithub = panel.indexOf("{@render githubSections()}", verdict);
+    expect(inGithub).toBeGreaterThan(githubStart);
+    expect(inGithub).toBeLessThan(dependabotStart);
     expect(lead).toBeGreaterThan(-1);
     expect(verdict).toBeGreaterThan(lead);
-    expect(after).toBeGreaterThan(verdict);
+    expect(renderedGithub).toBeGreaterThan(verdict);
     expect(panel.match(/\{@render githubFreshness\(\)\}/g)).toHaveLength(2);
   });
 

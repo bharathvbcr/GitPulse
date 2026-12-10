@@ -157,10 +157,12 @@ describe("HealthPanel missing-code-map notice", () => {
     expect(source).toContain("onBuilt={() => void scan()}");
   });
 
-  it("collapses the inline coding-agent prompt bar behind a single header toggle and includes the Insights tools menu", () => {
-    expect(source).toContain('data-testid="health-agent-toggle"');
-    expect(source).toContain("let agentBarOpen = $state(false);");
-    expect(source).toContain("{#if $repoStore.currentPath && agentBarOpen}");
+  it("keeps the coding-agent prompt behind the Fix popover trigger and includes the Insights tools menu", () => {
+    // #751 replaced #424's header Agent toggle with the anchored Fix popover:
+    // the agent controls still render only after an explicit click.
+    expect(source).toContain("data-health-fix-trigger");
+    expect(source).toContain("let fixMenuOpen = $state(false);");
+    expect(source).toContain("{#if fixMenuOpen && $repoStore.currentPath}");
     expect(source).toContain("<InsightsToolsMenu />");
   });
 });
