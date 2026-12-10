@@ -24,8 +24,15 @@ import {
 } from "../protocol/types";
 import { registerApprovalNotificationPresentation, type ApprovalNotificationsModule } from "../notifications/approvalPresentation";
 import {
-  ACTION_DENY_AND_INTERRUPT_ID,
-  ACTION_DENY_ID,
+  createApprovalNotificationResponseHandler,
+  DEFAULT_NOTIFICATION_ACTION_IDENTIFIER,
+  type NotificationResponseLike,
+} from "../notifications/notificationResponseHandler";
+import {
+  startPushRegistration,
+  type PushNotificationsModule,
+} from "../notifications/pushRegistration";
+import {
   assertNoLockScreenApproveActions,
   NOTIFICATION_CATEGORIES,
 } from "../../plugins/with-nse";
@@ -128,6 +135,57 @@ export function ControlPlaneProvider({
     };
   }, []);
 
+  // Pin paired desktop host Ed25519 public key into shared native storage (iOS App Group Keychain
+  // / Android gitpulse_pinned_hosts) so NSE and FCM services can authenticate & decrypt previews.
+  useEffect(() => {
+    if (!pairedHost?.hostId || !pairedHost.remoteCertJson) {
+      return;
+    }
+    try {
+      const parsed = JSON.parse(pairedHost.remoteCertJson) as {
+        ed25519_pub_b64?: unknown;
+        ed25519_pub?: unknown;
+      };
+      const ed25519PubB64 =
+        typeof parsed.ed25519_pub_b64 === "string"
+          ? parsed.ed25519_pub_b64
+          : typeof parsed.ed25519_pub === "string"
+            ? parsed.ed25519_pub
+            : "";
+      if (ed25519PubB64.trim().length > 0) {
+        void WaylodeCrypto.pinHostKey(pairedHost.hostId, ed25519PubB64).catch(() => {
+          // Native module unavailable outside native dev-client runtime
+        });
+      }
+    } catch {
+      // Ignore malformed certificate JSON until pairing completes
+    }
+  }, [pairedHost?.hostId, pairedHost?.remoteCertJson]);
+
+  // Register native APNs / FCM push token with the relay after device key init and pairing.
+  useEffect(() => {
+    if (!deviceKeys?.device_id || !pairedHost || !relayTransport.fetchJson) {
+      return;
+    }
+    let controller: ReturnType<typeof startPushRegistration> | undefined;
+    try {
+      // eslint-disable-next-line @typescript-eslint/no-require-imports
+      const Notifications = require("expo-notifications") as PushNotificationsModule;
+      controller = startPushRegistration({
+        notifications: Notifications,
+        fetchJson: relayTransport.fetchJson,
+        deviceId: deviceKeys.device_id,
+        defaultPlatform:
+          deviceKeys.key_storage_backend === "ios_secure_enclave" ? "apns" : "fcm",
+      });
+    } catch {
+      // expo-notifications unavailable outside native mobile runtime
+    }
+    return () => {
+      controller?.stop();
+    };
+  }, [deviceKeys?.device_id, deviceKeys?.key_storage_backend, pairedHost, relayTransport]);
+
   // Register lock-screen notification categories (Opus M1: Deny & Deny+Stop ONLY — NEVER Approve)
   // expo-notifications 58 presents a foreground notification (banner, list, sound) with no
   // handler at all, so an approval is not dropped on iOS. The handler installed below
@@ -136,52 +194,62 @@ export function ControlPlaneProvider({
   useEffect(() => {
     assertNoLockScreenApproveActions(NOTIFICATION_CATEGORIES);
     let subRemove: (() => void) | undefined;
+    let active = true;
 
     try {
       // eslint-disable-next-line @typescript-eslint/no-require-imports
       const Notifications = require("expo-notifications") as ApprovalNotificationsModule & {
+        DEFAULT_ACTION_IDENTIFIER?: string;
         addNotificationResponseReceivedListener?: (
-          cb: (response: {
-            actionIdentifier: string;
-            notification: { request: { content: { data?: Record<string, unknown> } } };
-          }) => void,
+          cb: (response: NotificationResponseLike) => void,
         ) => { remove: () => void };
+        getLastNotificationResponseAsync?: () => Promise<NotificationResponseLike | null>;
       };
 
       void registerApprovalNotificationPresentation(Notifications, NOTIFICATION_CATEGORIES);
 
-      const subscription = Notifications.addNotificationResponseReceivedListener?.((response) => {
-        const actionId = response.actionIdentifier;
-        if (actionId !== ACTION_DENY_ID && actionId !== ACTION_DENY_AND_INTERRUPT_ID) {
-          return;
-        }
-        const data = response.notification.request.content.data ?? {};
-        const ticketId = typeof data.ticket_id === "string" ? data.ticket_id : "";
-        const hostId = typeof data.host_id === "string" ? data.host_id : "";
-        const inputSha256 = typeof data.input_sha256 === "string" ? data.input_sha256 : "";
-        const expiresAt =
-          typeof data.expires_at === "number"
-            ? data.expires_at
-            : Math.floor(Date.now() / 1000) + 300;
-        if (!ticketId || !hostId || !inputSha256) return;
+      const handleNotificationResponse = createApprovalNotificationResponseHandler({
+        defaultActionIdentifier:
+          Notifications.DEFAULT_ACTION_IDENTIFIER ?? DEFAULT_NOTIFICATION_ACTION_IDENTIFIER,
+        navigateToApproval: (ticketId) => {
+          try {
+            // eslint-disable-next-line @typescript-eslint/no-require-imports
+            const expoRouter = require("expo-router") as {
+              router?: { push: (href: string) => void };
+            };
+            expoRouter.router?.push(`/approvals/${encodeURIComponent(ticketId)}`);
+          } catch {
+            // expo-router unavailable outside mobile runtime
+          }
+        },
+        signDenyWithoutApprove: (req) => WaylodeCrypto.signDenyWithoutApprove(req),
+        submitApprovalDecision: (signed) => client.submitApprovalDecision(signed),
+      });
 
-        const decision = actionId === ACTION_DENY_AND_INTERRUPT_ID ? "deny_and_interrupt" : "deny";
-        void WaylodeCrypto.signDenyWithoutApprove({
-          host_id: hostId,
-          ticket_id: ticketId,
-          input_sha256: inputSha256,
-          decision,
-          expires_at: expiresAt,
-        }).then((signed) => {
-          client.submitApprovalDecision(signed);
-        });
+      const subscription = Notifications.addNotificationResponseReceivedListener?.((response) => {
+        if (active) {
+          void handleNotificationResponse(response);
+        }
       });
       subRemove = () => subscription?.remove();
+
+      // Recover cold-start notification taps and quick actions that launched the app.
+      void Notifications.getLastNotificationResponseAsync?.()
+        .then((lastResponse) => {
+          if (active && lastResponse) {
+            return handleNotificationResponse(lastResponse);
+          }
+          return false;
+        })
+        .catch(() => {
+          // Ignore cold-start lookup errors outside native notification runtime
+        });
     } catch {
       // expo-notifications unavailable outside native mobile runtime
     }
 
     return () => {
+      active = false;
       subRemove?.();
     };
   }, [client]);

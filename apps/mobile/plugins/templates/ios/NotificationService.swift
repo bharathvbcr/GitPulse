@@ -61,6 +61,14 @@ final class NotificationService: UNNotificationServiceExtension {
             mutableContent.body = preview.body
             mutableContent.sound = .default
             mutableContent.interruptionLevel = .timeSensitive
+            mutableContent.userInfo["host_id"] = preview.hostId ?? hostDevice
+            if let inputSha256 = preview.inputSha256 ?? (mutableContent.userInfo["input_sha256"] as? String),
+               !inputSha256.isEmpty {
+                mutableContent.userInfo["input_sha256"] = inputSha256
+            }
+            if let expiresAt = preview.expiresAt ?? (mutableContent.userInfo["expires_at"] as? NSNumber)?.int64Value {
+                mutableContent.userInfo["expires_at"] = expiresAt
+            }
             if let ticketId = preview.ticketId {
                 mutableContent.userInfo["ticket_id"] = ticketId
                 mutableContent.userInfo["deep_link"] = "gitpulse://approvals/\(ticketId)"
@@ -89,12 +97,18 @@ final class NotificationService: UNNotificationServiceExtension {
 
     private struct DecryptedPreview: Decodable {
         let ticketId: String?
+        let hostId: String?
+        let inputSha256: String?
+        let expiresAt: Int64?
         let title: String
         let subtitle: String
         let body: String
 
         enum CodingKeys: String, CodingKey {
             case ticketId = "ticket_id"
+            case hostId = "host_id"
+            case inputSha256 = "input_sha256"
+            case expiresAt = "expires_at"
             case title
             case subtitle
             case body

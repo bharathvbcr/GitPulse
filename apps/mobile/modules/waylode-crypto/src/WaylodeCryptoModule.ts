@@ -61,6 +61,23 @@ export const WaylodeCrypto = {
     return result;
   },
 
+  /**
+   * Pins a paired desktop host's 32-byte Ed25519 public key into the shared native store
+   * (iOS App Group Keychain `gitpulse.host.<hostId>.ed25519_pub`, Android `gitpulse_pinned_hosts`
+   * key `ed25519_pub_<hostId>`) so NSE / FCM services can verify and decrypt push previews.
+   */
+  async pinHostKey(hostId: string, ed25519PubB64: string): Promise<void> {
+    const trimmedHostId = hostId.trim();
+    const trimmedPub = ed25519PubB64.trim();
+    if (!trimmedHostId) {
+      throw new Error("pinHostKey requires a non-empty hostId.");
+    }
+    if (!trimmedPub) {
+      throw new Error("pinHostKey requires a non-empty ed25519PubB64.");
+    }
+    await resolveNativeBinding().pinHostKey(trimmedHostId, trimmedPub);
+  },
+
   async hashCanonical(toolName: string, toolInputJson: string, cwd: string): Promise<string> {
     return resolveNativeBinding().hashCanonical(toolName, toolInputJson, cwd);
   },

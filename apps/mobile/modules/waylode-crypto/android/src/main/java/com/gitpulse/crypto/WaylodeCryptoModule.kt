@@ -32,6 +32,7 @@ class WaylodeCryptoModule : Module() {
         private const val ANDROID_KEYSTORE = "AndroidKeyStore"
         private const val APPROVAL_P256_ALIAS = "com.gitpulse.mobile.approval.p256.v1"
         private const val META_PREFS = "gitpulse_device_meta"
+        private const val PINNED_HOSTS_PREFS = "gitpulse_pinned_hosts"
         private const val KEY_DEVICE_ID = "device_id"
         private const val KEY_STRONGBOX_BACKED = "strongbox_backed"
     }
@@ -44,6 +45,10 @@ class WaylodeCryptoModule : Module() {
 
         AsyncFunction("ensureDeviceKeys") {
             ensureOrCreateDeviceKeys()
+        }
+
+        AsyncFunction("pinHostKey") { hostId: String, ed25519PubB64: String ->
+            storePinnedHostEd25519Pub(hostId, ed25519PubB64)
         }
 
         AsyncFunction("hashCanonical") { toolName: String, toolInputJson: String, cwd: String ->
@@ -417,6 +422,22 @@ class WaylodeCryptoModule : Module() {
         return Signature.getInstance("SHA256withECDSA").apply {
             initSign(privateKey)
         }
+    }
+
+    private fun storePinnedHostEd25519Pub(hostId: String, ed25519PubB64: String) {
+        val trimmedHostId = hostId.trim()
+        require(trimmedHostId.isNotEmpty()) { "pinHostKey requires a non-empty hostId" }
+        val decoded = try {
+            Base64.decode(ed25519PubB64.trim(), Base64.DEFAULT)
+        } catch (e: IllegalArgumentException) {
+            throw IllegalArgumentException("pinHostKey requires valid base64 Ed25519 public key", e)
+        }
+        require(decoded.size == 32) {
+            "pinHostKey requires a 32-byte Ed25519 public key (got ${decoded.size} bytes)"
+        }
+        val canonicalB64 = Base64.encodeToString(decoded, Base64.NO_WRAP)
+        val prefs = reactContext.getSharedPreferences(PINNED_HOSTS_PREFS, Context.MODE_PRIVATE)
+        prefs.edit().putString("ed25519_pub_$trimmedHostId", canonicalB64).apply()
     }
 
     private fun ensureDeviceId(): String {
