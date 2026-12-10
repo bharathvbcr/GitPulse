@@ -53,6 +53,11 @@ import { setUserTransparencyReduced } from "../transparencyPreference";
 import { DEFAULT_MONO_STACK, DEFAULT_UI_STACK, fontStack, normalizeFamily } from "./fonts";
 import { derivedPalette, measureFloor } from "./materialModel";
 import { ANSI_COLOR_KEYS, RADIUS_SCALE_RANGE, THEME_SYNTAX_KEYS, validateTheme, type AnsiColorKey, type GitPulseTheme } from "./themeSchema";
+import {
+  TERMINAL_ANSI_PRESET_DEFAULT,
+  isTerminalAnsiPreset,
+  type TerminalAnsiPreset,
+} from "../../terminal/viewControls";
 import { backdropCssValue, builtinBackdropUrl, isBackdropId, isBuiltinBackdrop, type BackdropId } from "./backdrops";
 import {
   DEFAULT_BRAND_LOGO_PALETTE,
@@ -119,6 +124,8 @@ export interface AppearancePrefs {
   readonly logoStyle: BrandLogoStyle;
   /** Brand mark palette and `--brand-gradient` selection. */
   readonly logoPalette: BrandLogoPalette;
+  /** Optional terminal ANSI palette override ("theme" preserves active theme/preset ANSI). */
+  readonly terminalAnsiPreset?: TerminalAnsiPreset;
 }
 
 export const FLOAT_BLUR_SHIPPED = 34;
@@ -147,6 +154,7 @@ export const APPEARANCE_DEFAULTS: AppearancePrefs = {
   savedThemes: [],
   logoStyle: DEFAULT_BRAND_LOGO_STYLE,
   logoPalette: DEFAULT_BRAND_LOGO_PALETTE,
+  terminalAnsiPreset: TERMINAL_ANSI_PRESET_DEFAULT,
 };
 
 /** Level -> fraction of the theme's shipped field gain. Never above shipped (§11). */
@@ -259,6 +267,9 @@ export function sanitizeAppearance(raw: Readonly<Record<string, unknown>>): Appe
     logoPalette: isBrandLogoPalette(raw.logoPalette)
       ? raw.logoPalette
       : APPEARANCE_DEFAULTS.logoPalette,
+    terminalAnsiPreset: isTerminalAnsiPreset(raw.terminalAnsiPreset)
+      ? raw.terminalAnsiPreset
+      : TERMINAL_ANSI_PRESET_DEFAULT,
   };
 }
 
@@ -386,6 +397,92 @@ export interface AppearanceContext {
 function ansiVarName(key: AnsiColorKey): string {
   return `--gp-ansi-${key.replace(/[A-Z]/g, (m) => `-${m.toLowerCase()}`)}`;
 }
+
+/**
+ * Curated 16-color ANSI override palettes selectable from Terminal Settings.
+ * `"theme"` is absent because it preserves the active preset/theme's own table
+ * (or the base `app.css` tokens when no custom theme is active).
+ */
+export const TERMINAL_ANSI_OVERRIDES: Readonly<
+  Record<Exclude<TerminalAnsiPreset, "theme">, Readonly<Record<Appearance, Readonly<Record<AnsiColorKey, string>>>>>
+> = {
+  "high-contrast": {
+    dark: {
+      black: "#0b0f19",
+      red: "#ff6b6b",
+      green: "#4ade80",
+      yellow: "#fde047",
+      blue: "#60a5fa",
+      magenta: "#e879f9",
+      cyan: "#22d3ee",
+      white: "#f1f5f9",
+      brightBlack: "#94a3b8",
+      brightRed: "#ff9e9e",
+      brightGreen: "#86efac",
+      brightYellow: "#fef08a",
+      brightBlue: "#93c5fd",
+      brightMagenta: "#f5d0fe",
+      brightCyan: "#67e8f9",
+      brightWhite: "#ffffff",
+    },
+    light: {
+      black: "#000000",
+      red: "#990000",
+      green: "#005a1f",
+      yellow: "#6b4300",
+      blue: "#003d99",
+      magenta: "#660080",
+      cyan: "#005566",
+      white: "#3b4252",
+      brightBlack: "#4c566a",
+      brightRed: "#c40000",
+      brightGreen: "#007328",
+      brightYellow: "#855200",
+      brightBlue: "#0052cc",
+      brightMagenta: "#8a00ad",
+      brightCyan: "#006e85",
+      brightWhite: "#1f2430",
+    },
+  },
+  classic: {
+    dark: {
+      black: "#1c1c1c",
+      red: "#cd3131",
+      green: "#0dbc79",
+      yellow: "#e5e510",
+      blue: "#2472c8",
+      magenta: "#bc3fbc",
+      cyan: "#11a8cd",
+      white: "#e5e5e5",
+      brightBlack: "#767676",
+      brightRed: "#f14c4c",
+      brightGreen: "#23d18b",
+      brightYellow: "#f5f543",
+      brightBlue: "#3b8eea",
+      brightMagenta: "#d670d6",
+      brightCyan: "#29b8db",
+      brightWhite: "#ffffff",
+    },
+    light: {
+      black: "#1c1c1c",
+      red: "#a31515",
+      green: "#00703c",
+      yellow: "#795e00",
+      blue: "#0451a5",
+      magenta: "#881798",
+      cyan: "#05668d",
+      white: "#595959",
+      brightBlack: "#666666",
+      brightRed: "#cd3131",
+      brightGreen: "#0b8749",
+      brightYellow: "#946f00",
+      brightBlue: "#1a6ad4",
+      brightMagenta: "#a824bd",
+      brightCyan: "#0a81b0",
+      brightWhite: "#333333",
+    },
+  },
+};
 
 /** Every inline property this module may set, so a plan can clear what it no longer sets. */
 export const MANAGED_VARS: readonly string[] = [
@@ -540,6 +637,15 @@ export function planAppearance(prefs: AppearancePrefs, context: AppearanceContex
         tone: "warn",
         text: `${outcome.requested} can't reach readable contrast in this theme. Using ${accentFor(outcome.preset).label} instead.`,
       });
+    }
+  }
+
+  // Optional terminal ANSI palette override ("theme" preserves customTheme.ansi or app.css defaults).
+  const ansiPreset = prefs.terminalAnsiPreset;
+  if (ansiPreset && ansiPreset !== "theme") {
+    const override = TERMINAL_ANSI_OVERRIDES[ansiPreset][theme];
+    for (const key of ANSI_COLOR_KEYS) {
+      vars[ansiVarName(key)] = override[key];
     }
   }
 

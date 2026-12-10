@@ -1474,6 +1474,11 @@
                       <LazyMount load={loadTerminalSection} name="Terminal settings" props={{ part: "dock" }} />
                     {/if}
                   </div>
+                  <div data-setting="terminal-display" hidden={!shown("terminal-display")}>
+                    {#if isOpen && activeSection === "terminal"}
+                      <LazyMount load={loadTerminalSection} name="Terminal settings" props={{ part: "display" }} />
+                    {/if}
+                  </div>
                   <div data-setting="terminal-type" hidden={!shown("terminal-type")}>
                     {#if isOpen && activeSection === "terminal"}
                       <LazyMount load={loadTerminalSection} name="Terminal settings" props={{ part: "type" }} />

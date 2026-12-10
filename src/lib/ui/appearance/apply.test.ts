@@ -631,3 +631,56 @@ describe("brand logo style & palette appearance tokens", () => {
     expect(gildedDark.vars["--brand-gradient"]).toContain("#fef08a");
   });
 });
+
+describe("terminal ANSI palette override", () => {
+  it("sanitizes unknown terminalAnsiPreset values back to theme", () => {
+    expect(sanitizeAppearance({ terminalAnsiPreset: "bogus" }).terminalAnsiPreset).toBe("theme");
+    expect(sanitizeAppearance({ terminalAnsiPreset: "high-contrast" }).terminalAnsiPreset).toBe("high-contrast");
+    expect(sanitizeAppearance({ terminalAnsiPreset: "classic" }).terminalAnsiPreset).toBe("classic");
+  });
+
+  it("preserves customTheme.ansi when terminalAnsiPreset is theme and overrides it for high-contrast/classic", () => {
+    const customAnsi = {
+      black: "#101010",
+      red: "#e11d48",
+      green: "#10b981",
+      yellow: "#f59e0b",
+      blue: "#3b82f6",
+      magenta: "#a855f7",
+      cyan: "#06b6d4",
+      white: "#e2e8f0",
+      brightBlack: "#64748b",
+      brightRed: "#fb7185",
+      brightGreen: "#34d399",
+      brightYellow: "#fcd34d",
+      brightBlue: "#60a5fa",
+      brightMagenta: "#c084fc",
+      brightCyan: "#22d3ee",
+      brightWhite: "#ffffff",
+    } as const;
+    const customTheme = {
+      schema: "waylode-theme/1" as const,
+      name: "Custom ANSI",
+      appearance: "dark" as const,
+      colors: { base: "#060a14", accent: "#38bdf8", contrast: 0.55 },
+      ansi: customAnsi,
+    };
+
+    const matchPlan = planAppearance(prefs({ customTheme, terminalAnsiPreset: "theme" }), mac);
+    expect(matchPlan.vars["--gp-ansi-red"]).toBe("#e11d48");
+    expect(matchPlan.vars["--gp-ansi-bright-red"]).toBe("#fb7185");
+
+    const hcPlan = planAppearance(prefs({ customTheme, terminalAnsiPreset: "high-contrast" }), mac);
+    expect(hcPlan.vars["--gp-ansi-red"]).not.toBe("#e11d48");
+    expect(hcPlan.vars["--gp-ansi-bright-red"]).not.toBe(hcPlan.vars["--gp-ansi-red"]);
+
+    const classicDark = planAppearance(prefs({ terminalAnsiPreset: "classic" }), mac);
+    const classicLight = planAppearance(prefs({ terminalAnsiPreset: "classic" }), macLight);
+    expect(classicDark.vars["--gp-ansi-blue"]).toBeDefined();
+    expect(classicLight.vars["--gp-ansi-blue"]).toBeDefined();
+    expect(classicDark.vars["--gp-ansi-blue"]).not.toBe(classicLight.vars["--gp-ansi-blue"]);
+
+    const defaultPlan = planAppearance(prefs({ terminalAnsiPreset: "theme" }), mac);
+    expect(defaultPlan.vars["--gp-ansi-red"]).toBeUndefined();
+  });
+});
