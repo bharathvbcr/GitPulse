@@ -155,6 +155,7 @@
     describeEndState,
     dismissSessionLedgerRow,
     filterOffersForRepo,
+    isCodexLatestOffer,
     reopenAllSessionLedgerOffers,
     reopenBannerHeading,
     reopenSessionLedgerOffer,
@@ -7540,6 +7541,16 @@
                     <span class="gp-chip" data-tone={offer.end_state === "unreadable" ? "danger" : "neutral"}>
                       {describeEndState(offer.end_state, offer.signal)}
                     </span>
+                    {#if offer.resumable && isCodexLatestOffer(offer)}
+                      <span
+                        class="gp-chip"
+                        data-tone="warn"
+                        data-testid="terminal-ledger-latest-in-folder"
+                        title="Resumes the most recent Codex thread saved in this folder"
+                      >
+                        Latest in folder
+                      </span>
+                    {/if}
                     {#if offer.launcher === "shell"}
                       <span class="text-textMuted" data-testid="terminal-ledger-not-restorable">not restorable</span>
                     {:else if offer.end_state === "unreadable"}

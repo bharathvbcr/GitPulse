@@ -16,6 +16,7 @@
   import {
     hasUndismissedInterrupted,
     interruptedNoticeText,
+    isCodexLatestOffer,
     LEDGER_UNRECONCILED_TEXT,
     reopenAllSessionLedgerOffers,
     sessionLedgerStore,
@@ -34,6 +35,7 @@
   const REOPEN_PACE_MS = 600;
 
   const summary = $derived(summarizeInterrupted($sessionLedgerStore.offers));
+  const hasCodexLatest = $derived(summary.resumable.some((offer) => isCodexLatestOffer(offer)));
   /** Row ids the user closed the notice for; in memory, so a restart asks again. */
   let dismissed = $state<ReadonlySet<string>>(new Set());
   let reopening = $state(false);
@@ -115,6 +117,11 @@
             <span class="text-danger"> {failedCount} failed to reopen.</span>
           {/if}
         </span>
+        {#if hasCodexLatest}
+          <span class="text-textMuted text-micro" data-testid="interrupted-agents-codex-hint">
+            Codex sessions reopen the latest thread in each folder.
+          </span>
+        {/if}
       {/if}
       {#if managedRuns.length > 0}
         <span class="font-medium text-textPrimary" data-testid="interrupted-managed-text">

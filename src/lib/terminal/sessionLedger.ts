@@ -16,6 +16,7 @@ import { isTauri } from "../platform";
 import { isCaseInsensitiveFs, sameRepo, type PathIdentityOptions } from "../repos/paths";
 import { formatError } from "../ui/formatError";
 import { isPermissionMode, type PermissionMode } from "./agentDefaults";
+import { CODEX_LAST_SENTINEL } from "./hostedAgent";
 import { repoStoreFocus, type RepoFocusActions } from "./sessionFocus";
 import { launcherLabel } from "./tabs";
 import { enqueueTaskTerminal, type TaskTerminalRequest } from "./taskLaunches";
@@ -249,6 +250,11 @@ export function reopenableOffers(offers: readonly SessionLedgerOffer[]): Session
   return offers.filter((offer) => offer.resumable && Boolean(offer.native_id));
 }
 
+/** True when a ledger offer uses Codex's directory-scoped latest-thread sentinel. */
+export function isCodexLatestOffer(offer: Pick<SessionLedgerOffer, "launcher" | "native_id">): boolean {
+  return offer.launcher === "codex" && offer.native_id === CODEX_LAST_SENTINEL;
+}
+
 /** The offered ancestor a row hangs under, or null when it is itself top-level. */
 function offeredRoot(offer: SessionLedgerOffer, byId: ReadonlyMap<string, SessionLedgerOffer>): SessionLedgerOffer | null {
   const seen = new Set<string>([offer.row_id]);
@@ -360,13 +366,13 @@ export async function reopenSessionLedgerOffer(
     const error = latest.last_error ?? latest.reason ?? "Session cannot be reopened.";
     return { reopened: false, offer: latest, error };
   }
-  if (latest.launcher !== "claude" && latest.launcher !== "agy") {
+  if (latest.launcher !== "claude" && latest.launcher !== "agy" && latest.launcher !== "codex") {
     const error = latest.reason ?? "not restorable";
     const updated = recordOfferError(latest.row_id, error) ?? { ...latest, last_error: error };
     return { reopened: false, offer: updated, error };
   }
 
-  const provider: "claude" | "agy" = latest.launcher;
+  const provider: "claude" | "agy" | "codex" = latest.launcher;
   const mode: PermissionMode | null = isPermissionMode(latest.mode) ? latest.mode : null;
   const repo = deps.repo ?? repoStoreFocus;
   const enqueue = deps.enqueue ?? enqueueTaskTerminal;

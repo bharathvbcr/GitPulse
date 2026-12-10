@@ -880,6 +880,7 @@ impl SessionLedger {
             row.withdrawn = false;
             row.ended_at = Some(now);
             ensure_agy_fallback(row);
+            ensure_codex_fallback(row);
             changed = true;
             if row.resume_unconfirmed {
                 confirmed = Some(row.row_id.clone());
@@ -933,6 +934,7 @@ impl SessionLedger {
             row.end_state = SessionEndState::AppQuit;
             row.ended_at = Some(now);
             ensure_agy_fallback(row);
+            ensure_codex_fallback(row);
             count += 1;
         }
         if count > 0 || settled {
@@ -1005,6 +1007,7 @@ impl SessionLedger {
                 row.last_error = Some(REPAIRED_UNOBSERVED_EXIT.to_owned());
                 row.ended_at.get_or_insert_with(now_ms);
                 ensure_agy_fallback(row);
+                ensure_codex_fallback(row);
                 repaired += 1;
             }
         }
@@ -1085,6 +1088,7 @@ impl SessionLedger {
                 row.end_state = SessionEndState::Lost;
                 row.last_error = Some(error.unwrap_or(UNOBSERVED_EXIT).to_owned());
                 ensure_agy_fallback(row);
+                ensure_codex_fallback(row);
             } else if facts.ended_by_gitpulse || !observed {
                 row.end_state = SessionEndState::ExitedClean;
                 row.withdrawn = true;
@@ -1092,6 +1096,7 @@ impl SessionLedger {
                 row.end_state = SessionEndState::ExitedSignal;
                 row.signal = Some(sig.to_owned());
                 ensure_agy_fallback(row);
+                ensure_codex_fallback(row);
             } else {
                 row.end_state = SessionEndState::ExitedClean;
             }
@@ -1184,6 +1189,7 @@ impl SessionLedger {
             row.end_state = SessionEndState::Lost;
             row.ended_at = Some(now);
             ensure_agy_fallback(row);
+            ensure_codex_fallback(row);
             count += 1;
         }
         if settle_reopens(&mut guard.entries, now) {
@@ -1280,24 +1286,54 @@ impl SessionLedger {
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let mut found: Option<SessionLedgerOffer> = None;
         let mut dirty = false;
-        for entry in &mut guard.entries {
-            match entry {
+        let target_idx = guard.entries.iter().position(|entry| match entry {
+            Entry::Corrupt { row_id: id, .. } | Entry::UnsupportedVersion { row_id: id, .. } => {
+                id == row_id
+            }
+            Entry::Valid(row) => row.row_id == row_id && !row.withdrawn,
+        });
+        if let Some(idx) = target_idx {
+            let codex_collides = match &guard.entries[idx] {
+                Entry::Valid(row)
+                    if is_codex_sentinel_row(row) && !normalize_codex_cwd(&row.cwd).is_empty() =>
+                {
+                    let norm_cwd = normalize_codex_cwd(&row.cwd);
+                    guard.entries[idx + 1..].iter().any(|later| match later {
+                        Entry::Valid(newer) => {
+                            !newer.withdrawn
+                                && !is_failed_reopen(newer)
+                                && is_offer_end_state(newer.end_state)
+                                && is_codex_sentinel_row(newer)
+                                && normalize_codex_cwd(&newer.cwd) == norm_cwd
+                        }
+                        _ => false,
+                    })
+                }
+                _ => false,
+            };
+            match &mut guard.entries[idx] {
                 Entry::Corrupt {
                     row_id: id, detail, ..
                 }
                 | Entry::UnsupportedVersion {
                     row_id: id, detail, ..
-                } if id == row_id => {
+                } => {
                     found = Some(project_corrupt_row(id, detail));
-                    break;
                 }
-                Entry::Valid(row) if row.row_id == row_id && !row.withdrawn => {
-                    let check = conversation::check_session_resumability_with(
-                        &row.launcher,
-                        row.native_id.as_deref(),
-                        Path::new(&row.cwd),
-                        |prov, sid| probe(prov, sid),
-                    );
+                Entry::Valid(row) => {
+                    let check = if codex_collides {
+                        conversation::ProviderResumability {
+                            resumable: false,
+                            reason: Some(CODEX_CWD_COLLISION_REASON.to_owned()),
+                        }
+                    } else {
+                        conversation::check_session_resumability_with(
+                            &row.launcher,
+                            row.native_id.as_deref(),
+                            Path::new(&row.cwd),
+                            |prov, sid| probe(prov, sid),
+                        )
+                    };
                     if !check.resumable {
                         if row.last_error != check.reason {
                             row.last_error = check.reason.clone();
@@ -1307,9 +1343,7 @@ impl SessionLedger {
                         dirty = true;
                     }
                     found = Some(project_valid_row_with_status(row, check));
-                    break;
                 }
-                _ => {}
             }
         }
         if dirty {
@@ -1325,8 +1359,9 @@ impl SessionLedger {
     pub fn check_reopen(&self, row_id: &str) -> Result<SessionReopenCheck, String> {
         let configs = conversation::claude_config_dirs();
         let agy_homes = conversation::antigravity_homes();
+        let codex_homes = conversation::codex_homes();
         self.check_reopen_with(row_id, |provider, sid| {
-            probe_with_dirs(&configs, &agy_homes, provider, sid)
+            probe_with_dirs(&configs, &agy_homes, &codex_homes, provider, sid)
         })
     }
 
@@ -1381,6 +1416,9 @@ impl SessionLedger {
                 _ => None,
             })
             .collect();
+        // At most one sentinel-backed Codex row per working directory may be
+        // marked resumable so concurrent tabs never collide on `codex resume --last`.
+        let mut claimed_codex_cwds: HashSet<String> = HashSet::new();
         for entry in guard.entries.iter().rev() {
             match entry {
                 Entry::Corrupt { row_id, detail, .. }
@@ -1415,6 +1453,40 @@ impl SessionLedger {
                         || row.withdrawn
                         || !is_offer_end_state(row.end_state)
                     {
+                        continue;
+                    }
+                    if is_codex_sentinel_row(row) {
+                        let norm_cwd = normalize_codex_cwd(&row.cwd);
+                        if !norm_cwd.is_empty() && claimed_codex_cwds.contains(&norm_cwd) {
+                            offers.push(project_valid_row_with_status(
+                                row,
+                                conversation::ProviderResumability {
+                                    resumable: false,
+                                    reason: Some(CODEX_CWD_COLLISION_REASON.to_owned()),
+                                },
+                            ));
+                            continue;
+                        }
+                        let offer = project_valid_row(row, |prov, sid| {
+                            conversation::check_session_resumability_with(
+                                prov,
+                                Some(sid),
+                                Path::new(&row.cwd),
+                                |p, s| {
+                                    let key = (p.to_owned(), s.to_owned());
+                                    if let Some(hit) = cache.get(&key) {
+                                        return clone_transcript(hit);
+                                    }
+                                    let fresh = probe(p, s);
+                                    cache.insert(key, clone_transcript(&fresh));
+                                    fresh
+                                },
+                            )
+                        });
+                        if offer.resumable && !norm_cwd.is_empty() {
+                            claimed_codex_cwds.insert(norm_cwd);
+                        }
+                        offers.push(offer);
                         continue;
                     }
                     let offer = project_valid_row(row, |prov, sid| {
@@ -1454,7 +1526,10 @@ impl SessionLedger {
     pub fn view(&self) -> SessionLedgerView {
         let configs = conversation::claude_config_dirs();
         let agy_homes = conversation::antigravity_homes();
-        self.view_with(|provider, sid| probe_with_dirs(&configs, &agy_homes, provider, sid))
+        let codex_homes = conversation::codex_homes();
+        self.view_with(|provider, sid| {
+            probe_with_dirs(&configs, &agy_homes, &codex_homes, provider, sid)
+        })
     }
 
     /// Emits `SESSION_LEDGER_EVENT` to all webview listeners with the current view.
@@ -1511,11 +1586,14 @@ fn clone_transcript(t: &conversation::Transcript) -> conversation::Transcript {
 fn probe_with_dirs(
     configs: &conversation::ClaudeConfigDirs,
     agy_homes: &[PathBuf],
+    codex_homes: &[PathBuf],
     provider: &str,
     sid: &str,
 ) -> conversation::Transcript {
     if provider == "agy" || provider == "antigravity" {
         conversation::search_antigravity_homes(agy_homes, sid)
+    } else if provider == "codex" {
+        conversation::search_codex_homes(codex_homes)
     } else {
         conversation::search_claude_configs(configs, sid)
     }
@@ -1623,11 +1701,43 @@ fn is_offer_end_state(state: SessionEndState) -> bool {
     )
 }
 
+/// Reason attached to an older sentinel-backed Codex row when a newer
+/// interrupted Codex session shares the same working directory.
+const CODEX_CWD_COLLISION_REASON: &str =
+    "Another newer Codex session shares this folder; only the latest thread can be resumed with --last.";
+
+fn is_codex_sentinel_row(row: &StoredRow) -> bool {
+    row.launcher == "codex"
+        && row.native_id.as_deref() == Some(terminal_command::CODEX_LAST_SENTINEL)
+}
+
+fn normalize_codex_cwd(cwd: &str) -> String {
+    let trimmed = cwd.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    let resolved = std::fs::canonicalize(trimmed).unwrap_or_else(|_| PathBuf::from(trimmed));
+    let mut text = resolved.to_string_lossy().into_owned();
+    if cfg!(target_os = "windows") {
+        text = text.replace('\\', "/");
+    }
+    while text.len() > 1 && text.ends_with('/') {
+        text.pop();
+    }
+    if cfg!(any(target_os = "macos", target_os = "windows")) {
+        text.make_ascii_lowercase();
+    }
+    text
+}
+
 /// The conversation a row belongs to: its launcher and native id. The agy
-/// "continue" sentinel names no conversation, so it has no key.
+/// "continue" sentinel and codex "last" sentinel name no specific conversation,
+/// so they have no key.
 fn conversation_key(row: &StoredRow) -> Option<(String, String)> {
     let native = row.native_id.as_deref()?;
-    if native == terminal_command::AGY_CONTINUE_SENTINEL {
+    if native == terminal_command::AGY_CONTINUE_SENTINEL
+        || native == terminal_command::CODEX_LAST_SENTINEL
+    {
         return None;
     }
     Some((row.launcher.clone(), native.to_owned()))
@@ -1636,6 +1746,12 @@ fn conversation_key(row: &StoredRow) -> Option<(String, String)> {
 fn ensure_agy_fallback(row: &mut StoredRow) {
     if row.launcher == "agy" && row.native_id.is_none() {
         row.native_id = Some(terminal_command::AGY_CONTINUE_SENTINEL.to_owned());
+    }
+}
+
+fn ensure_codex_fallback(row: &mut StoredRow) {
+    if row.launcher == "codex" && row.native_id.is_none() {
+        row.native_id = Some(terminal_command::CODEX_LAST_SENTINEL.to_owned());
     }
 }
 
@@ -1654,7 +1770,9 @@ fn normalize_launcher(raw: &str) -> String {
 
 fn sanitize_native_id(launcher: &str, native_id: Option<&str>) -> Option<String> {
     let sid = native_id.map(str::trim).filter(|s| !s.is_empty())?;
-    if launcher == "agy" && sid == terminal_command::AGY_CONTINUE_SENTINEL {
+    if (launcher == "agy" && sid == terminal_command::AGY_CONTINUE_SENTINEL)
+        || (launcher == "codex" && sid == terminal_command::CODEX_LAST_SENTINEL)
+    {
         return Some(sid.to_owned());
     }
     if terminal_command::is_canonical_uuid(sid) {
@@ -3566,5 +3684,142 @@ mod tests {
             serde_json::from_str(line).expect("preserved v2 row must remain valid JSON");
         assert_eq!(reparsed["v"], 2);
         assert_eq!(reparsed["payload"], padding);
+    }
+
+    #[test]
+    fn codex_sentinel_assigned_only_on_interrupted_end_states() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo_a = dir.path().join("repo-a");
+        let repo_b = dir.path().join("repo-b");
+        let repo_c = dir.path().join("repo-c");
+        let repo_d = dir.path().join("repo-d");
+        let repo_e = dir.path().join("repo-e");
+        for p in [&repo_a, &repo_b, &repo_c, &repo_d, &repo_e] {
+            fs::create_dir_all(p).unwrap();
+        }
+        let ledger = SessionLedger::open(dir.path().join(SESSION_LEDGER_FILE));
+
+        let quit_row = ledger.record_spawn(spawn_spec("term-quit", "codex", None, &repo_a, None));
+        let lost_row = ledger.record_spawn(spawn_spec("term-lost", "codex", None, &repo_b, None));
+        let sig_row = ledger.record_spawn(spawn_spec("term-sig", "codex", None, &repo_c, None));
+        let clean_row = ledger.record_spawn(spawn_spec("term-clean", "codex", None, &repo_d, None));
+        let closed_row =
+            ledger.record_spawn(spawn_spec("term-closed", "codex", None, &repo_e, None));
+
+        // Clean exit and user-closed must NOT receive the sentinel or be offered.
+        assert!(ledger.record_exit(
+            "term-clean",
+            ExitFacts {
+                ended_by_gitpulse: false,
+                exit_code: Some(0),
+                signal: None,
+                error: None,
+                reaped: true,
+            },
+        ));
+        assert!(ledger.mark_user_closed("term-closed"));
+        assert!(ledger.record_exit(
+            "term-sig",
+            ExitFacts {
+                ended_by_gitpulse: false,
+                exit_code: None,
+                signal: Some("SIGTERM"),
+                error: None,
+                reaped: true,
+            },
+        ));
+
+        // Mark quit_row as AppQuit via mark_parked, and lost_row as Lost via reconcile_startup.
+        assert!(ledger.mark_parked("term-quit"));
+        let live = HashSet::new();
+        assert_eq!(ledger.reconcile_startup(&live), 1);
+
+        let view = ledger.view_with(|prov, sid| {
+            assert_eq!(prov, "codex");
+            assert_eq!(sid, terminal_command::CODEX_LAST_SENTINEL);
+            conversation::Transcript::Found
+        });
+        assert_eq!(view.reopenable_count, 3);
+        let ids: HashSet<&str> = view.offers.iter().map(|o| o.row_id.as_str()).collect();
+        assert!(ids.contains(quit_row.as_str()));
+        assert!(ids.contains(lost_row.as_str()));
+        assert!(ids.contains(sig_row.as_str()));
+        assert!(!ids.contains(clean_row.as_str()));
+        assert!(!ids.contains(closed_row.as_str()));
+        for offer in &view.offers {
+            assert_eq!(
+                offer.native_id.as_deref(),
+                Some(terminal_command::CODEX_LAST_SENTINEL)
+            );
+            assert!(offer.resumable);
+        }
+    }
+
+    #[test]
+    fn codex_sentinel_deduplicates_per_directory_and_explains_collision() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo_shared = dir.path().join("shared-repo");
+        let repo_other = dir.path().join("other-repo");
+        fs::create_dir_all(&repo_shared).unwrap();
+        fs::create_dir_all(&repo_other).unwrap();
+        let ledger = SessionLedger::open(dir.path().join(SESSION_LEDGER_FILE));
+
+        let older = ledger.record_spawn(spawn_spec(
+            "term-codex-1",
+            "codex",
+            None,
+            &repo_shared,
+            None,
+        ));
+        let newer = ledger.record_spawn(spawn_spec(
+            "term-codex-2",
+            "codex",
+            None,
+            &repo_shared,
+            None,
+        ));
+        let distinct =
+            ledger.record_spawn(spawn_spec("term-codex-3", "codex", None, &repo_other, None));
+
+        assert_eq!(ledger.mark_app_quit(), 3);
+
+        let view = ledger.view_with(|_, _| conversation::Transcript::Found);
+        assert_eq!(view.offers.len(), 3);
+        assert_eq!(view.reopenable_count, 2);
+
+        let newer_offer = view.offers.iter().find(|o| o.row_id == newer).unwrap();
+        let older_offer = view.offers.iter().find(|o| o.row_id == older).unwrap();
+        let distinct_offer = view.offers.iter().find(|o| o.row_id == distinct).unwrap();
+
+        assert!(newer_offer.resumable);
+        assert_eq!(newer_offer.reason, None);
+        assert!(distinct_offer.resumable);
+        assert_eq!(distinct_offer.reason, None);
+
+        assert!(!older_offer.resumable);
+        assert!(
+            older_offer
+                .reason
+                .as_deref()
+                .is_some_and(|r| r.contains("Another newer Codex session shares this folder")),
+            "expected collision note on older row, got {:?}",
+            older_offer.reason
+        );
+
+        // check_reopen_with also refuses the older colliding row.
+        let older_check = ledger
+            .check_reopen_with(&older, |_, _| conversation::Transcript::Found)
+            .unwrap();
+        assert!(!older_check.offer.resumable);
+        assert!(older_check
+            .offer
+            .reason
+            .as_deref()
+            .is_some_and(|r| r.contains("Another newer Codex session shares this folder")));
+
+        let newer_check = ledger
+            .check_reopen_with(&newer, |_, _| conversation::Transcript::Found)
+            .unwrap();
+        assert!(newer_check.offer.resumable);
     }
 }

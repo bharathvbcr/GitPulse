@@ -358,7 +358,7 @@
   import { ptyBus } from "../terminal/ptyBus.tauri";
   import { createTitleCoalescer, launcherLabel, type LauncherKind, type ResumeLaunch } from "../terminal/tabs";
   import { agentPromptArgs, resumeArgs } from "../terminal/launchRequests";
-  import { AGY_CONTINUE_SENTINEL, conversationForStart, hostedClaude, resolveTranscriptAnswer, resumers, settleConversation, unindexedExitOffer, type ExitFacts, type ResumeOutcome } from "../terminal/hostedAgent";
+  import { AGY_CONTINUE_SENTINEL, CODEX_LAST_SENTINEL, conversationForStart, hostedClaude, resolveTranscriptAnswer, resumers, settleConversation, unindexedExitOffer, type ExitFacts, type ResumeOutcome } from "../terminal/hostedAgent";
   import type { TerminalResume } from "../terminal/sessionLedger";
   import { agentEvents } from "../terminal/agentEvents";
   import { checkTranscripts } from "../terminal/transcripts";
@@ -1883,7 +1883,11 @@
     // passes through here, gets the same ones.
     const prompt = takeResumePrompt();
     const args = resume
-      ? resumeArgs(resume.sessionId, prompt, kind === "agy" ? "agy" : "claude")
+      ? resumeArgs(
+          resume.sessionId,
+          prompt,
+          kind === "agy" ? "agy" : kind === "codex" ? "codex" : "claude",
+        )
       : agentPromptArgs(kind, initialPrompt) ?? [];
     return kind === "shell" ? {} : { program: kind, args };
   }
@@ -2079,8 +2083,8 @@
           // takeover keeps whatever is on record for its PTY and records
           // nothing (`conversationForStart`). A task attempt's run id is its
           // session id, assigned by the backend.
-          if ((launcher === "claude" || launcher === "agy") && !taskRunId) {
-            const provider = launcher === "agy" ? "agy" : "claude";
+          if ((launcher === "claude" || launcher === "agy" || launcher === "codex") && !taskRunId) {
+            const provider = launcher === "agy" ? "agy" : launcher === "codex" ? "codex" : "claude";
             const decided = conversationForStart(hostedClaude, {
               attach: attachTo, resumeId, args: cfg.args,
               fork,
@@ -3691,7 +3695,7 @@
         }),
   );
   const effectiveProviderSessionId = $derived(
-    liveActivity?.providerSessionId ?? (hostedId && hostedId !== AGY_CONTINUE_SENTINEL ? hostedId : null),
+    liveActivity?.providerSessionId ?? (hostedId && hostedId !== AGY_CONTINUE_SENTINEL && hostedId !== CODEX_LAST_SENTINEL ? hostedId : null),
   );
 
   /** Raises the pill for `wake` and re-arms the single-shot auto-wake. */

@@ -6,6 +6,7 @@ import { INCIDENT_EVENT, parseIncident, type TerminalIncident } from "../termina
 export {
   describeEndState,
   dismissSessionLedgerRow,
+  isCodexLatestOffer,
   reopenAllSessionLedgerOffers,
   reopenBannerHeading,
   reopenSessionLedgerOffer,

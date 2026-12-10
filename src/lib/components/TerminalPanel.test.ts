@@ -919,3 +919,12 @@ describe("gate posture on the tab strip (spec 004 T-05)", () => {
     expect(source).toContain("const { [id]: _isolation, ...isolations } = tabIsolation;");
   });
 });
+
+describe("TerminalPanel session ledger Codex latest-in-folder chip", () => {
+  it("renders a Latest in folder chip for resumable sentinel-backed Codex offers", () => {
+    expect(source).toContain("isCodexLatestOffer");
+    expect(source).toContain('data-testid="terminal-ledger-latest-in-folder"');
+    expect(source).toContain("Latest in folder");
+  });
+});
+
