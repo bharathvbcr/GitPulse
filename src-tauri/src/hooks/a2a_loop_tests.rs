@@ -41,16 +41,30 @@ fn agent_pid(sid: &str) -> Option<u32> {
 }
 
 fn register(repo: &str, provider: &str, sid: &str) {
-    let args = json!({
-        "repo_path": repo,
-        "provider": provider,
-        "surface": "terminal",
-        "provider_session_id": sid,
-        "pid": agent_pid(sid).expect("every peer has a stand-in process"),
-    });
-    crate::mcp::parse::<crate::mcp::AgentRegisterArgs>("waylode_agent_register", &args)
-        .and_then(crate::mcp::a2a::handle_agent_register)
-        .expect("register peer");
+    let pid = agent_pid(sid).expect("every peer has a stand-in process");
+    let start_ns = crate::workbench::process_birth::started_unix_nanos(pid);
+    crate::engine::agent_bus::upsert_peer_as(
+        repo,
+        crate::engine::agent_bus::PeerUpsert {
+            peer_id: Some(format!("{provider}:{sid}")),
+            provider: provider.to_string(),
+            surface: "terminal".to_string(),
+            provider_session_id: Some(sid.to_string()),
+            terminal_session_id: None,
+            run_id: None,
+            worktree_path: repo.to_string(),
+            branch: Some("main".to_string()),
+            role: None,
+            turn_state: Some("running".to_string()),
+            auto_wake: None,
+            pid: Some(pid),
+            proc_start_ns: start_ns,
+            proc_identity: None,
+            transcript_path: None,
+        },
+        crate::engine::agent_bus::PeerWriter::Person,
+    )
+    .expect("register peer");
 }
 
 fn send(repo: &str, extra: serde_json::Value) -> serde_json::Value {

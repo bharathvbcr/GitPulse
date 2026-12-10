@@ -626,15 +626,60 @@ pub(super) fn follow_up_with(
     follow_up_answer(call(OP_CONTINUE, continue_params(id, request_id, message)))
 }
 
+/// Resolves the canonical git common directory for a repository or linked worktree path.
+fn canonical_repo_common_dir(path: &str) -> Option<std::path::PathBuf> {
+    let trimmed = path.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let common =
+        crate::engine::git_cli::resolve_git_common_dir(std::path::Path::new(trimmed)).ok()?;
+    crate::engine::process::canonicalize_plain(&common).ok()
+}
+
+/// Resolves the canonical git common directory for a saved managed run item.
+fn saved_run_common_dir(item: &Value) -> Option<std::path::PathBuf> {
+    if let Some(common) = item["git_common_dir"]
+        .as_str()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        if let Ok(canon) = crate::engine::process::canonicalize_plain(std::path::Path::new(common))
+        {
+            return Some(canon);
+        }
+    }
+    item["cwd"].as_str().and_then(canonical_repo_common_dir)
+}
+
 /// Delivers an A2A peer message to a live managed run when it is parked between
 /// turns — or queues it for the end of the current turn via `queue_if_busy: true`
 /// when a turn is in flight (`Request::AgentDeliver`).
 #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 pub(crate) fn deliver_peer_follow_up(
     state: &WorkbenchState,
+    requesting_repo: &str,
     id: &str,
     request_id: &str,
     message: &str,
+) -> Result<Value, WorkbenchError> {
+    deliver_peer_follow_up_with(
+        state,
+        requesting_repo,
+        id,
+        request_id,
+        message,
+        |op, params| state.worker_call_current(op, params),
+    )
+}
+
+fn deliver_peer_follow_up_with(
+    state: &WorkbenchState,
+    requesting_repo: &str,
+    id: &str,
+    request_id: &str,
+    message: &str,
+    call: impl FnOnce(&str, Value) -> Result<Value, WorkbenchError>,
 ) -> Result<Value, WorkbenchError> {
     if !valid_id(id) {
         return Err(WorkbenchError::new(
@@ -651,6 +696,14 @@ pub(crate) fn deliver_peer_follow_up(
     crate::agent_mailbox::validate_message(message)
         .map_err(|e| WorkbenchError::new("invalid_input", e.to_string()))?;
     let row = saved(state, id)?;
+    let req_common = canonical_repo_common_dir(requesting_repo);
+    let run_common = saved_run_common_dir(&row["item"]);
+    if req_common.is_none() || req_common != run_common {
+        return Err(WorkbenchError::new(
+            "forbidden",
+            "This managed attempt belongs to a different repository.",
+        ));
+    }
     if row["item"]["provider_thread_id"]
         .as_str()
         .is_some_and(|s| !s.is_empty())
@@ -666,9 +719,10 @@ pub(crate) fn deliver_peer_follow_up(
             "This managed attempt has no running process to send a follow-up to.",
         ));
     }
-    follow_up_answer(
-        state.worker_call_current(OP_CONTINUE, continue_params_queued(id, request_id, message)),
-    )
+    follow_up_answer(call(
+        OP_CONTINUE,
+        continue_params_queued(id, request_id, message),
+    ))
 }
 
 #[cfg(test)]
@@ -1516,6 +1570,106 @@ mod tests {
         })
         .unwrap_err();
         assert_eq!(error.code, "run_kind_mismatch");
+    }
+
+    #[test]
+    fn peer_follow_up_rejects_cross_repository_delivery_and_allows_linked_worktrees() {
+        let dir = tempfile::tempdir().unwrap();
+        let (state, root) = prepared_attempt(dir.path(), "claude");
+        // Claim the managed run so it is in `starting`/`running` state.
+        state
+            .with_store(|store| {
+                query(
+                    store,
+                    "runs.claim",
+                    &json!({
+                        "id": "run",
+                        "request_id": "claim",
+                        "expected_revision": 1,
+                        "kind": "managed",
+                        "owner_id": "owner",
+                        "session_id": "session"
+                    })
+                    .to_string(),
+                )
+            })
+            .unwrap();
+
+        // Create an unrelated repository and verify cross-repo delivery is rejected before Manvi.
+        let other_repo = dir.path().join("other-repo");
+        git_global(&["init", other_repo.to_str().unwrap()]).unwrap();
+        let err = deliver_peer_follow_up_with(
+            &state,
+            other_repo.to_str().unwrap(),
+            "run",
+            "req-cross",
+            "cross repo message",
+            |_, _| panic!("cross-repository follow-up must never reach Manvi"),
+        )
+        .unwrap_err();
+        assert_eq!(err.code, "forbidden", "{err:?}");
+
+        // Delivery from the same repository succeeds.
+        let mut delivered_params = None;
+        let same = deliver_peer_follow_up_with(
+            &state,
+            root.to_str().unwrap(),
+            "run",
+            "req-same",
+            "same repo message",
+            |op, params| {
+                assert_eq!(op, OP_CONTINUE);
+                delivered_params = Some(params);
+                Ok(json!({"state": "queued", "request_id": "req-same", "turn": 2, "max_turns": 3}))
+            },
+        )
+        .expect("same-repo follow-up should succeed");
+        assert_eq!(same["state"], "queued");
+        assert!(delivered_params.is_some());
+
+        // Delivery from a linked worktree of the same repository also succeeds.
+        git_global(&[
+            "-C",
+            root.to_str().unwrap(),
+            "config",
+            "user.email",
+            "test@example.com",
+        ])
+        .unwrap();
+        git_global(&["-C", root.to_str().unwrap(), "config", "user.name", "Test"]).unwrap();
+        git_global(&[
+            "-C",
+            root.to_str().unwrap(),
+            "commit",
+            "--allow-empty",
+            "-m",
+            "init",
+        ])
+        .unwrap();
+        let linked_wt = dir.path().join("linked-wt");
+        git_global(&[
+            "-C",
+            root.to_str().unwrap(),
+            "worktree",
+            "add",
+            "-b",
+            "wt-branch",
+            linked_wt.to_str().unwrap(),
+        ])
+        .unwrap();
+        let wt_ans = deliver_peer_follow_up_with(
+            &state,
+            linked_wt.to_str().unwrap(),
+            "run",
+            "req-wt",
+            "linked worktree message",
+            |op, _params| {
+                assert_eq!(op, OP_CONTINUE);
+                Ok(json!({"state": "delivered", "request_id": "req-wt", "turn": 2, "max_turns": 3}))
+            },
+        )
+        .expect("linked worktree follow-up should succeed");
+        assert_eq!(wt_ans["state"], "delivered");
     }
 
     #[test]

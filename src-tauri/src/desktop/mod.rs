@@ -866,12 +866,16 @@ pub fn serve_agent_deliver<R: tauri::Runtime>(
                 .collect();
             let (tx, rx) = std::sync::mpsc::sync_channel(1);
             let run_id_clone = run_id.clone();
+            let canonical_repo = crate::engine::process::canonicalize_plain(Path::new(repo))
+                .map(|p| p.to_string_lossy().into_owned())
+                .unwrap_or_else(|_| repo.to_string());
             let _ = crate::supervisor::spawn_one_of_many(
                 "agent-deliver-managed",
                 "agent-deliver",
                 move || {
                     let res = crate::workbench::managed_run::deliver_peer_follow_up(
                         &wb,
+                        &canonical_repo,
                         &run_id_clone,
                         &req_id,
                         &formatted,
@@ -1130,6 +1134,10 @@ fn serve_kickoff_spawn<R: tauri::Runtime>(
                 .filter(|s| !s.is_empty())
                 .unwrap_or(repo)
                 .to_string();
+            let kickoff_repo =
+                crate::engine::process::canonicalize_plain(Path::new(&effective_cwd))
+                    .map(|p| p.to_string_lossy().into_owned())
+                    .unwrap_or_else(|_| effective_cwd.clone());
             let launch_id = run_id.clone();
             let kickoff_prompt = prompt
                 .map(str::trim)
@@ -1159,7 +1167,11 @@ fn serve_kickoff_spawn<R: tauri::Runtime>(
                     if let Some(note) = kickoff_prompt {
                         let req_id = format!("kickoff_ctx_{launch_id}");
                         let _ = crate::workbench::managed_run::deliver_peer_follow_up(
-                            &wb, &launch_id, &req_id, &note,
+                            &wb,
+                            &kickoff_repo,
+                            &launch_id,
+                            &req_id,
+                            &note,
                         );
                     }
                 },
