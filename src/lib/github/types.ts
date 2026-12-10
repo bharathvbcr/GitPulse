@@ -204,6 +204,32 @@ export interface PullRequestInfo {
   head_owner?: string;
 }
 
+/** Mirrors `PullRequestCheck` in src-tauri/src/github/mod.rs. */
+export interface PullRequestCheck {
+  name: string;
+  status: string;
+  conclusion: string;
+  details_url: string;
+  workflow_name: string;
+}
+
+/** Mirrors `PullRequestReview` in src-tauri/src/github/mod.rs. */
+export interface PullRequestReview {
+  author: string;
+  state: string;
+  body: string;
+  submitted_at: string;
+  url: string;
+}
+
+/** Mirrors `PullRequestComment` in src-tauri/src/github/mod.rs. */
+export interface PullRequestComment {
+  author: string;
+  body: string;
+  created_at: string;
+  url: string;
+}
+
 /** Mirrors `PullRequestDetail` in src-tauri/src/github/mod.rs (`gh pr view`). */
 export interface PullRequestDetail {
   number: number;
@@ -225,6 +251,47 @@ export interface PullRequestDetail {
   merge_state: string;
   review_decision: string;
   ci_status: string;
+  checks: PullRequestCheck[];
+  reviews: PullRequestReview[];
+  latest_reviews: PullRequestReview[];
+  comments: PullRequestComment[];
+}
+
+/** Mirrors `WorkflowRunJobStep` in src-tauri/src/github/actions.rs. */
+export interface WorkflowRunJobStep {
+  name: string;
+  status: string;
+  conclusion: string;
+  number: number;
+}
+
+/** Mirrors `WorkflowRunJob` in src-tauri/src/github/actions.rs. */
+export interface WorkflowRunJob {
+  database_id: number;
+  name: string;
+  status: string;
+  conclusion: string;
+  url: string;
+  started_at: string;
+  completed_at: string;
+  steps: WorkflowRunJobStep[];
+}
+
+/** Mirrors `WorkflowRunJobsReport` in src-tauri/src/github/actions.rs. */
+export interface WorkflowRunJobsReport {
+  run_id: number;
+  jobs: WorkflowRunJob[];
+}
+
+/** Mirrors `WorkflowRunFailedLog` in src-tauri/src/github/actions.rs. */
+export interface WorkflowRunFailedLog {
+  run_id: number;
+  framed_text: string;
+  stripped_bidi_and_control: number;
+  redacted_secrets: number;
+  truncated: boolean;
+  kept_lines: number;
+  empty: boolean;
 }
 
 /** Mirrors `PullRequestDiff` in src-tauri/src/github/mod.rs (`gh pr diff`). */

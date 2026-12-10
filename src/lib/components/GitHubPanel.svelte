@@ -20,7 +20,7 @@
 
 <script lang="ts">
   import { keyedList } from "../ui/eachKeys";
-  import { SvelteSet } from "svelte/reactivity";
+  import { SvelteMap, SvelteSet } from "svelte/reactivity";
   import { untrack } from "svelte";
   import { currentRepoPath, repoStore } from "../stores/repoStore";
   import { graphStore } from "../stores/graphStore";
@@ -46,6 +46,7 @@
     Search,
     X,
     ChevronDown,
+    MessageSquare,
   } from "@lucide/svelte";
   import { openExternal as openExternalUrl } from "../desktop/openExternal";
   import PullRequestDetail from "./github/PullRequestDetail.svelte";
@@ -64,12 +65,17 @@
     WorkflowInfo,
     WorkflowRunInfo,
     CiLocalReport,
+    PullRequestDetail as PullRequestDetailData,
+    PullRequestInfo,
+    WorkflowRunFailedLog,
+    WorkflowRunJobsReport,
   } from "../github/types";
   import {
     canCancelRun,
     canRerunRun,
     ciLocalVerdict,
     ciStepClass,
+    isFailedRun,
     isWorkflowDispatchable,
     RUN_PREVIEW_COUNT,
     WORKFLOW_PREVIEW_COUNT,
@@ -77,6 +83,18 @@
     useCompactRows,
     workflowStateLabel,
   } from "../github/runActions";
+  import {
+    classifyRunLogError,
+    dispatchPromptToAgent,
+    formatFailedRunForAgent,
+    formatPrFeedbackForAgent,
+    isHighlightedLogLine,
+    selectDefaultPrFeedback,
+  } from "../github/agentHandoff";
+  import { reviewCommentsStore } from "../diff/reviewComments";
+  import { sendToAgentFromPage } from "../terminal/sendFromPage";
+  import { composeMaviThread } from "../mavi/navigate";
+  import { toastStore } from "../stores/toastStore";
   import ListPreviewToggle from "./ListPreviewToggle.svelte";
   import { formatReleaseDate } from "../ops/model";
   import { pullRequestCreateUrl } from "../github/compareUrl";
@@ -716,6 +734,157 @@
     return run.conclusion || run.status || "unknown";
   }
 
+  interface RunFailureDrawerState {
+    loading: boolean;
+    jobs: WorkflowRunJobsReport | null;
+    failedLog: WorkflowRunFailedLog | null;
+    jobsError: string | null;
+    logError: string | null;
+    sending: boolean;
+  }
+
+  let handoffPrBusy = $state<number | null>(null);
+  let expandedRunId = $state<number | null>(null);
+  const runFailureDrawers = new SvelteMap<number, RunFailureDrawerState>();
+
+  $effect(() => {
+    void $currentRepoPath;
+    expandedRunId = null;
+    handoffPrBusy = null;
+    runFailureDrawers.clear();
+  });
+
+  async function handoffPrRow(pr: PullRequestInfo, target: "terminal" | "mavi") {
+    const repo = $repoStore.currentPath;
+    if (!repo || handoffPrBusy !== null) return;
+    handoffPrBusy = pr.number;
+    actionError = null;
+    try {
+      const detail = await invoke<PullRequestDetailData>("cmd_github_pr_view", {
+        repoPath: repo,
+        number: pr.number,
+      });
+      if ($repoStore.currentPath !== repo) return;
+      const scopeKey = `pr:${repo}:${pr.number}:${detail.head_oid}`;
+      const localComments = reviewCommentsStore.forScope(scopeKey);
+      const selection = selectDefaultPrFeedback(detail);
+      const prompt = formatPrFeedbackForAgent({
+        ...selection,
+        localComments,
+      });
+      const res = await dispatchPromptToAgent(
+        prompt,
+        { target, checkout: repo },
+        {
+          sendToTerminal: (text, checkout) => sendToAgentFromPage(text, checkout),
+          sendToMavi: (text) => composeMaviThread(text),
+        },
+      );
+      if (res.sent) {
+        toastStore.success(
+          target === "mavi"
+            ? `Opened Mavi composer with PR #${pr.number} feedback.`
+            : `Sent PR #${pr.number} feedback to agent.`,
+        );
+      }
+    } catch (err: unknown) {
+      if ($repoStore.currentPath === repo) {
+        actionError = failure("load", `PR #${pr.number} feedback`, err);
+      }
+    } finally {
+      if (handoffPrBusy === pr.number) handoffPrBusy = null;
+    }
+  }
+
+  async function loadFailedRunDetails(run: WorkflowRunInfo, force = false) {
+    const repo = $repoStore.currentPath;
+    if (!repo) return;
+    const existing = runFailureDrawers.get(run.id);
+    if (!force && existing && (existing.loading || existing.jobs !== null || existing.failedLog !== null)) {
+      return;
+    }
+    runFailureDrawers.set(run.id, {
+      loading: true,
+      jobs: existing?.jobs ?? null,
+      failedLog: existing?.failedLog ?? null,
+      jobsError: null,
+      logError: null,
+      sending: existing?.sending ?? false,
+    });
+
+    const [jobsResult, logResult] = await Promise.allSettled([
+      invoke<WorkflowRunJobsReport>("cmd_github_run_jobs", { repoPath: repo, runId: run.id }),
+      invoke<WorkflowRunFailedLog>("cmd_github_run_failed_log", { repoPath: repo, runId: run.id }),
+    ]);
+
+    if ($repoStore.currentPath !== repo) return;
+    const prev = runFailureDrawers.get(run.id);
+    runFailureDrawers.set(run.id, {
+      loading: false,
+      jobs: jobsResult.status === "fulfilled" ? jobsResult.value : null,
+      failedLog: logResult.status === "fulfilled" ? logResult.value : null,
+      jobsError: jobsResult.status === "rejected" ? classifyRunLogError(jobsResult.reason) : null,
+      logError: logResult.status === "rejected" ? classifyRunLogError(logResult.reason) : null,
+      sending: prev?.sending ?? false,
+    });
+  }
+
+  function toggleFailedRunDrawer(run: WorkflowRunInfo) {
+    if (expandedRunId === run.id) {
+      expandedRunId = null;
+      return;
+    }
+    expandedRunId = run.id;
+    void loadFailedRunDetails(run);
+  }
+
+  async function sendFailedRunToAgent(run: WorkflowRunInfo, target: "terminal" | "mavi") {
+    const repo = $repoStore.currentPath;
+    if (!repo) return;
+    const state = runFailureDrawers.get(run.id);
+    if (state?.sending) return;
+    if (state) {
+      runFailureDrawers.set(run.id, { ...state, sending: true });
+    }
+    actionError = null;
+    try {
+      const current = runFailureDrawers.get(run.id);
+      if (current?.logError && !current.failedLog && (!current.jobs || current.jobs.jobs.length === 0)) {
+        actionError = current.logError;
+        return;
+      }
+      const prompt = formatFailedRunForAgent({
+        run,
+        jobs: current?.jobs?.jobs ?? [],
+        failedLog: current?.failedLog ?? null,
+      });
+      const res = await dispatchPromptToAgent(
+        prompt,
+        { target, checkout: repo },
+        {
+          sendToTerminal: (text, checkout) => sendToAgentFromPage(text, checkout),
+          sendToMavi: (text) => composeMaviThread(text),
+        },
+      );
+      if (res.sent) {
+        toastStore.success(
+          target === "mavi"
+            ? `Opened Mavi composer with failed logs for ${run.title || run.name}.`
+            : `Sent failed logs for ${run.title || run.name} to agent.`,
+        );
+      }
+    } catch (err: unknown) {
+      if ($repoStore.currentPath === repo) {
+        actionError = classifyRunLogError(err);
+      }
+    } finally {
+      const latest = runFailureDrawers.get(run.id);
+      if (latest) {
+        runFailureDrawers.set(run.id, { ...latest, sending: false });
+      }
+    }
+  }
+
   /**
    * Opens advisory/GitHub URLs through the canonical OS opener. The shared
    * opener throws on failure (no window.open fallback: it could navigate the
@@ -1316,6 +1485,28 @@
                       </button>
                       <button
                         type="button"
+                        onclick={() => void handoffPrRow(pr, "terminal")}
+                        disabled={handoffPrBusy !== null}
+                        class="gp-icon-btn hover:text-accent disabled:opacity-40 disabled:cursor-not-allowed"
+                        title={handoffPrBusy === pr.number ? "Loading PR feedback…" : "Send PR feedback to agent"}
+                        aria-label={`Send pull request #${pr.number} feedback to agent`}
+                        data-testid={`pr-row-send-agent-${pr.number}`}
+                      >
+                        <Terminal size={14} />
+                      </button>
+                      <button
+                        type="button"
+                        onclick={() => void handoffPrRow(pr, "mavi")}
+                        disabled={handoffPrBusy !== null}
+                        class="gp-icon-btn hover:text-accent disabled:opacity-40 disabled:cursor-not-allowed"
+                        title={handoffPrBusy === pr.number ? "Loading PR feedback…" : "Send PR feedback to Mavi"}
+                        aria-label={`Send pull request #${pr.number} feedback to Mavi`}
+                        data-testid={`pr-row-send-mavi-${pr.number}`}
+                      >
+                        <MessageSquare size={14} />
+                      </button>
+                      <button
+                        type="button"
                         onclick={() => void openPrWorktree(pr.number)}
                         disabled={prActionsLocked}
                         class="gp-icon-btn hover:text-accent disabled:opacity-40 disabled:cursor-not-allowed"
@@ -1616,57 +1807,184 @@
           {:else}
             <div class={compactRunRows ? "space-y-1" : "space-y-2"}>
               {#each previewedRuns as run (run.id)}
-                <div class="{compactRunRows ? 'px-2.5 py-1.5 rounded-xl' : 'p-3 rounded-2xl'} bg-surface border border-edge shadow-card flex items-start justify-between gap-3 transition-colors hover:border-accent/35">
-                  <div class="min-w-0">
-                    <div class="flex items-center gap-2 text-textPrimary font-medium {compactRunRows ? 'text-sm leading-tight' : ''}">
-                      <Play size={14} class="text-accent shrink-0" />
-                      <span class="truncate">{run.title || run.name}</span>
+                {@const failedRun = isFailedRun(run)}
+                {@const drawer = runFailureDrawers.get(run.id)}
+                <div class="{compactRunRows ? 'px-2.5 py-1.5 rounded-xl' : 'p-3 rounded-2xl'} bg-surface border border-edge shadow-card transition-colors hover:border-accent/35">
+                  <div class="flex items-start justify-between gap-3">
+                    <div class="min-w-0">
+                      <div class="flex items-center gap-2 text-textPrimary font-medium {compactRunRows ? 'text-sm leading-tight' : ''}">
+                        <Play size={14} class="text-accent shrink-0" />
+                        <span class="truncate">{run.title || run.name}</span>
+                      </div>
+                      <div class="{compactRunRows ? 'mt-0 leading-tight' : 'mt-1'} text-meta text-textMuted font-mono">
+                        {run.name}
+                        {#if run.head_branch}
+                          · {run.head_branch}
+                        {/if}
+                        {#if relativeAge(run.created_at, clockTick)}
+                          · {relativeAge(run.created_at, clockTick)}
+                        {/if}
+                        <span class="{ciClass(runLabel(run))} ml-2">{runLabel(run)}</span>
+                      </div>
                     </div>
-                    <div class="{compactRunRows ? 'mt-0 leading-tight' : 'mt-1'} text-meta text-textMuted font-mono">
-                      {run.name}
-                      {#if run.head_branch}
-                        · {run.head_branch}
+                    <div class="flex items-center gap-1 shrink-0">
+                      {#if failedRun}
+                        <button
+                          type="button"
+                          onclick={() => toggleFailedRunDrawer(run)}
+                          class="gp-icon-btn hover:text-accent"
+                          aria-expanded={expandedRunId === run.id}
+                          title={expandedRunId === run.id ? "Hide failure logs" : "Inspect failed jobs and logs"}
+                          aria-label={`${expandedRunId === run.id ? "Hide" : "Show"} failure logs for ${run.title || run.name}`}
+                          data-testid={`expand-failed-run-${run.id}`}
+                        >
+                          {#if expandedRunId === run.id}<ChevronDown size={14} />{:else}<ChevronRight size={14} />{/if}
+                        </button>
                       {/if}
-                      {#if relativeAge(run.created_at, clockTick)}
-                        · {relativeAge(run.created_at, clockTick)}
+                      {#if canCancelRun(run)}
+                        <button
+                          type="button"
+                          onclick={() => void cancelRun(run)}
+                          disabled={busyRunAction !== null || triggering}
+                          class="gp-icon-btn" data-tone="danger"
+                          title={busyRunAction === `cancel:${run.id}` ? "Canceling…" : "Cancel run"}
+                          aria-label={busyRunAction === `cancel:${run.id}` ? `Canceling run ${run.title || run.name}` : `Cancel run ${run.title || run.name}`}
+                        >
+                          <Square size={13} />
+                        </button>
+                      {:else if canRerunRun(run)}
+                        <button
+                          type="button"
+                          onclick={() => void rerunRun(run)}
+                          disabled={busyRunAction !== null || triggering}
+                          class="gp-icon-btn hover:text-accent disabled:opacity-40 disabled:cursor-not-allowed"
+                          title={busyRunAction === `rerun:${run.id}` ? "Re-running…" : "Re-run workflow"}
+                          aria-label={busyRunAction === `rerun:${run.id}` ? `Re-running run ${run.title || run.name}` : `Re-run workflow ${run.title || run.name}`}
+                        >
+                          <RotateCcw size={13} />
+                        </button>
                       {/if}
-                      <span class="{ciClass(runLabel(run))} ml-2">{runLabel(run)}</span>
+                      <button
+                        type="button"
+                        onclick={() => openExternal(run.url)}
+                        class="gp-icon-btn"
+                        title="Open workflow run"
+                        aria-label={`Open workflow run ${run.title || run.name}`}
+                      >
+                        <ExternalLink size={14} />
+                      </button>
                     </div>
                   </div>
-                  <div class="flex items-center gap-1 shrink-0">
-                    {#if canCancelRun(run)}
-                      <button
-                        type="button"
-                        onclick={() => void cancelRun(run)}
-                        disabled={busyRunAction !== null || triggering}
-                        class="gp-icon-btn" data-tone="danger"
-                        title={busyRunAction === `cancel:${run.id}` ? "Canceling…" : "Cancel run"}
-                        aria-label={busyRunAction === `cancel:${run.id}` ? `Canceling run ${run.title || run.name}` : `Cancel run ${run.title || run.name}`}
-                      >
-                        <Square size={13} />
-                      </button>
-                    {:else if canRerunRun(run)}
-                      <button
-                        type="button"
-                        onclick={() => void rerunRun(run)}
-                        disabled={busyRunAction !== null || triggering}
-                        class="gp-icon-btn hover:text-accent disabled:opacity-40 disabled:cursor-not-allowed"
-                        title={busyRunAction === `rerun:${run.id}` ? "Re-running…" : "Re-run workflow"}
-                        aria-label={busyRunAction === `rerun:${run.id}` ? `Re-running run ${run.title || run.name}` : `Re-run workflow ${run.title || run.name}`}
-                      >
-                        <RotateCcw size={13} />
-                      </button>
-                    {/if}
-                    <button
-                      type="button"
-                      onclick={() => openExternal(run.url)}
-                      class="gp-icon-btn"
-                      title="Open workflow run"
-                      aria-label={`Open workflow run ${run.title || run.name}`}
+
+                  {#if failedRun && expandedRunId === run.id}
+                    <div
+                      class="mt-2.5 p-2.5 rounded-xl border border-edge bg-background/60 space-y-2.5 text-xs"
+                      data-testid={`failed-run-drawer-${run.id}`}
                     >
-                      <ExternalLink size={14} />
-                    </button>
-                  </div>
+                      {#if !drawer || drawer.loading}
+                        <Skeleton variant="text" count={3} />
+                      {:else}
+                        <div class="flex flex-wrap items-center gap-2">
+                          <button
+                            type="button"
+                            class="gp-btn"
+                            data-variant="primary"
+                            data-size="sm"
+                            disabled={drawer.sending || (Boolean(drawer.logError) && !drawer.failedLog && (!drawer.jobs || drawer.jobs.jobs.length === 0))}
+                            data-testid={`failed-run-send-agent-${run.id}`}
+                            onclick={() => void sendFailedRunToAgent(run, "terminal")}
+                          >
+                            Send to agent
+                          </button>
+                          <button
+                            type="button"
+                            class="gp-btn"
+                            data-size="sm"
+                            disabled={drawer.sending || (Boolean(drawer.logError) && !drawer.failedLog && (!drawer.jobs || drawer.jobs.jobs.length === 0))}
+                            data-testid={`failed-run-send-mavi-${run.id}`}
+                            onclick={() => void sendFailedRunToAgent(run, "mavi")}
+                          >
+                            Send to Mavi
+                          </button>
+                          <button
+                            type="button"
+                            class="gp-btn ml-auto"
+                            data-variant="ghost"
+                            data-size="sm"
+                            onclick={() => void loadFailedRunDetails(run, true)}
+                          >
+                            Refresh logs
+                          </button>
+                        </div>
+
+                        {#if drawer.jobsError}
+                          <div class="gp-notice" data-tone="danger" role="alert">
+                            <span class="min-w-0 flex-1">Couldn't load workflow jobs: {drawer.jobsError}</span>
+                            <button type="button" class="gp-btn shrink-0" data-size="sm" onclick={() => void loadFailedRunDetails(run, true)}>Try again</button>
+                          </div>
+                        {:else if drawer.jobs && drawer.jobs.jobs.length > 0}
+                          <div class="space-y-1" data-testid={`failed-run-jobs-${run.id}`}>
+                            <div class="gp-label">Jobs ({drawer.jobs.jobs.length})</div>
+                            {#each drawer.jobs.jobs as job, idx (`${job.database_id}:${idx}`)}
+                              {@const failedSteps = job.steps.filter((s) => s.conclusion.toLowerCase() === "failure")}
+                              <div class="flex items-center justify-between gap-2 rounded-lg border border-edge bg-background/60 px-2.5 py-1.5">
+                                <div class="min-w-0">
+                                  <div class="font-mono text-meta text-textPrimary truncate">{job.name}</div>
+                                  {#if failedSteps.length > 0}
+                                    <div class="text-micro text-danger truncate">
+                                      Failed step: {failedSteps.map((s) => s.name).join(", ")}
+                                    </div>
+                                  {/if}
+                                </div>
+                                <div class="flex items-center gap-1.5 shrink-0">
+                                  <span class="font-mono text-micro {ciClass(job.conclusion || job.status)}">
+                                    {(job.conclusion || job.status || "unknown").toLowerCase()}
+                                  </span>
+                                  {#if job.url}
+                                    <button
+                                      type="button"
+                                      class="gp-icon-btn"
+                                      title="Open job on GitHub"
+                                      aria-label={`Open job ${job.name} on GitHub`}
+                                      onclick={() => void openExternal(job.url)}
+                                    >
+                                      <ExternalLink size={12} />
+                                    </button>
+                                  {/if}
+                                </div>
+                              </div>
+                            {/each}
+                          </div>
+                        {/if}
+
+                        {#if drawer.logError}
+                          <div class="gp-notice" data-tone="danger" role="alert" data-testid={`failed-run-log-error-${run.id}`}>
+                            <span class="min-w-0 flex-1">{drawer.logError}</span>
+                            <button type="button" class="gp-btn shrink-0" data-size="sm" onclick={() => void loadFailedRunDetails(run, true)}>Try again</button>
+                          </div>
+                        {:else if drawer.failedLog}
+                          {#if drawer.failedLog.empty}
+                            <div class="text-meta text-textMuted italic">No failed log lines were returned for this run.</div>
+                          {:else}
+                            <div class="space-y-1" data-testid={`failed-run-log-snippet-${run.id}`}>
+                              <div class="flex flex-wrap items-center gap-2 text-micro text-textMuted">
+                                <span class="gp-label">Failed log snippet</span>
+                                {#if drawer.failedLog.truncated}
+                                  <span class="gp-chip" data-tone="neutral">truncated</span>
+                                {/if}
+                                {#if drawer.failedLog.redacted_secrets > 0}
+                                  <span class="gp-chip" data-tone="accent">
+                                    {drawer.failedLog.redacted_secrets} secret{drawer.failedLog.redacted_secrets === 1 ? "" : "s"} redacted
+                                  </span>
+                                {/if}
+                              </div>
+                              <pre class="max-h-60 overflow-auto rounded-lg border border-edge bg-background/60 p-2.5 font-mono text-micro leading-relaxed">{#each drawer.failedLog.framed_text.split("\n") as line, lineIdx (lineIdx)}<span class="block {isHighlightedLogLine(line) ? 'text-danger font-medium' : 'text-textPrimary/90'}">{line}</span>{/each}</pre>
+                            </div>
+                          {/if}
+                        {/if}
+                      {/if}
+                    </div>
+                  {/if}
                 </div>
               {/each}
             </div>

@@ -324,10 +324,35 @@ fn pattern_matches(pattern: &str, value: &str) -> bool {
     true
 }
 
-/// Sanitizes an inline label (strips hidden/bidi chars and control chars).
-fn sanitize_inline_label(raw: &str) -> String {
+/// Sanitizes an inline label (strips hidden/bidi chars, ANSI escapes, and control chars,
+/// and scrubs secrets via `dc_redact`).
+pub(crate) fn sanitize_inline_label(raw: &str) -> String {
     let (cleaned, _) = strip_bidi_and_control(raw, false);
-    dc_redact::redact_secrets(cleaned.trim())
+    let report = dc_redact::redact_secrets_report(cleaned.trim());
+    crate::ledger::redact::text(&report.text)
+        .replace(UNTRUSTED_CI_LOG_BEGIN, "[UNTRUSTED_DELIMITER_STRIPPED]")
+        .replace(UNTRUSTED_CI_LOG_END, "[UNTRUSTED_DELIMITER_STRIPPED]")
+}
+
+/// Sanitizes untrusted multi-line remote feedback (PR comments, review bodies)
+/// by stripping ANSI escapes, bidi overrides, and control characters (keeping
+/// `\n` and `\t`), scrubbing secrets via `dc_redact` and ledger redaction,
+/// neutralizing untrusted-log delimiters, and capping on a UTF-8 char boundary.
+pub fn sanitize_remote_feedback(raw: &str, max_bytes: usize) -> (String, bool) {
+    let (clean, _) = strip_bidi_and_control(raw, true);
+    let report = dc_redact::redact_secrets_report(&clean);
+    let contextual = crate::ledger::redact::text(&report.text);
+    let neutralized = contextual
+        .replace(UNTRUSTED_CI_LOG_BEGIN, "[UNTRUSTED_DELIMITER_STRIPPED]")
+        .replace(UNTRUSTED_CI_LOG_END, "[UNTRUSTED_DELIMITER_STRIPPED]");
+    if neutralized.len() <= max_bytes {
+        return (neutralized, false);
+    }
+    let mut cut = max_bytes;
+    while cut > 0 && !neutralized.is_char_boundary(cut) {
+        cut -= 1;
+    }
+    (neutralized[..cut].to_string(), true)
 }
 
 /// Strips bidi overrides/isolates (`Cf`/`Co`), ANSI CSI escapes, and unsafe

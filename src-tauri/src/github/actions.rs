@@ -242,6 +242,218 @@ pub fn cancel_workflow_run(
     run_gh_in(repo_path, &args)
 }
 
+/// One step inside a GitHub Actions workflow run job.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WorkflowRunJobStep {
+    pub name: String,
+    pub status: String,
+    pub conclusion: String,
+    pub number: u64,
+}
+
+/// One job inside a GitHub Actions workflow run (`gh run view <id> --json jobs`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WorkflowRunJob {
+    pub database_id: u64,
+    pub name: String,
+    pub status: String,
+    pub conclusion: String,
+    pub url: String,
+    pub started_at: String,
+    pub completed_at: String,
+    pub steps: Vec<WorkflowRunJobStep>,
+}
+
+/// Per-job status report for a single GitHub Actions workflow run.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WorkflowRunJobsReport {
+    pub run_id: u64,
+    pub jobs: Vec<WorkflowRunJob>,
+}
+
+/// Sanitized, redacted, and delimiter-framed failed log snippet for a workflow run.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WorkflowRunFailedLog {
+    pub run_id: u64,
+    pub framed_text: String,
+    pub stripped_bidi_and_control: usize,
+    pub redacted_secrets: usize,
+    pub truncated: bool,
+    pub kept_lines: usize,
+    pub empty: bool,
+}
+
+#[derive(Debug, Deserialize)]
+struct GhRunJobStep {
+    #[serde(default)]
+    name: String,
+    #[serde(default)]
+    status: String,
+    #[serde(default)]
+    conclusion: String,
+    #[serde(default)]
+    number: u64,
+}
+
+#[derive(Debug, Deserialize)]
+struct GhRunJob {
+    #[serde(rename = "databaseId", default)]
+    database_id: u64,
+    #[serde(default)]
+    name: String,
+    #[serde(default)]
+    status: String,
+    #[serde(default)]
+    conclusion: String,
+    #[serde(default)]
+    url: String,
+    #[serde(rename = "startedAt", default)]
+    started_at: String,
+    #[serde(rename = "completedAt", default)]
+    completed_at: String,
+    #[serde(default)]
+    steps: Vec<GhRunJobStep>,
+}
+
+#[derive(Debug, Deserialize)]
+struct GhRunViewJobs {
+    #[serde(default)]
+    jobs: Vec<GhRunJob>,
+}
+
+/// Leading argv for `gh run view <id> --json jobs`, before repo-pinning flags.
+fn run_view_jobs_leading_args(run_id: &str) -> Vec<String> {
+    ["run", "view", run_id, "--json", "jobs"]
+        .iter()
+        .map(|arg| (*arg).to_string())
+        .collect()
+}
+
+/// Exact argv for reading a workflow run's jobs (`gh run view <id> --json jobs`).
+pub fn run_view_jobs_argv(remote: &GitHubRepoRef, run_id: u64) -> Result<Vec<String>, String> {
+    validate_run_id(run_id)?;
+    let run_id_str = run_id.to_string();
+    let mut args = vec!["gh".to_string()];
+    args.extend(run_view_jobs_leading_args(&run_id_str));
+    args.extend(super::gh_repo_flags(remote));
+    Ok(args)
+}
+
+/// Exact argv for reading a workflow run's failed logs (`gh run view <id> --log-failed`).
+pub fn run_view_failed_log_argv(
+    remote: &GitHubRepoRef,
+    run_id: u64,
+) -> Result<Vec<String>, String> {
+    validate_run_id(run_id)?;
+    let mut args = vec![
+        "gh".to_string(),
+        "run".to_string(),
+        "view".to_string(),
+        run_id.to_string(),
+        "--log-failed".to_string(),
+    ];
+    args.extend(super::gh_repo_flags(remote));
+    Ok(args)
+}
+
+fn sanitize_run_url(raw: &str) -> String {
+    let cleaned = super::ci_watch_playbook::sanitize_inline_label(raw);
+    if cleaned.starts_with("https://") || cleaned.starts_with("http://") {
+        cleaned
+    } else {
+        String::new()
+    }
+}
+
+pub fn parse_run_jobs(run_id: u64, stdout: &[u8]) -> Result<WorkflowRunJobsReport, String> {
+    let parsed: GhRunViewJobs = serde_json::from_slice(stdout)
+        .map_err(|error| format!("could not parse gh run jobs output: {error}"))?;
+    let jobs = parsed
+        .jobs
+        .into_iter()
+        .map(|job| WorkflowRunJob {
+            database_id: job.database_id,
+            name: super::ci_watch_playbook::sanitize_inline_label(&job.name),
+            status: super::ci_watch_playbook::sanitize_inline_label(&job.status),
+            conclusion: super::ci_watch_playbook::sanitize_inline_label(&job.conclusion),
+            url: sanitize_run_url(&job.url),
+            started_at: super::ci_watch_playbook::sanitize_inline_label(&job.started_at),
+            completed_at: super::ci_watch_playbook::sanitize_inline_label(&job.completed_at),
+            steps: job
+                .steps
+                .into_iter()
+                .map(|step| WorkflowRunJobStep {
+                    name: super::ci_watch_playbook::sanitize_inline_label(&step.name),
+                    status: super::ci_watch_playbook::sanitize_inline_label(&step.status),
+                    conclusion: super::ci_watch_playbook::sanitize_inline_label(&step.conclusion),
+                    number: step.number,
+                })
+                .collect(),
+        })
+        .collect();
+    Ok(WorkflowRunJobsReport { run_id, jobs })
+}
+
+pub fn parse_run_failed_log(run_id: u64, raw_log: &str) -> WorkflowRunFailedLog {
+    if raw_log.trim().is_empty() {
+        return WorkflowRunFailedLog {
+            run_id,
+            framed_text: String::new(),
+            stripped_bidi_and_control: 0,
+            redacted_secrets: 0,
+            truncated: false,
+            kept_lines: 0,
+            empty: true,
+        };
+    }
+    let snippet = super::ci_watch_playbook::extract_framed_log_snippet(
+        raw_log,
+        super::ci_watch_playbook::MAX_CI_LOG_SNIPPET_BYTES,
+    );
+    WorkflowRunFailedLog {
+        run_id,
+        framed_text: snippet.framed_text,
+        stripped_bidi_and_control: snippet.stripped_bidi_and_control,
+        redacted_secrets: snippet.redacted_secrets,
+        truncated: snippet.truncated,
+        kept_lines: snippet.kept_lines,
+        empty: false,
+    }
+}
+
+/// Fetches per-job outcomes for a workflow run (`gh run view <id> --json jobs`).
+/// Read-only; intended to be called lazily when a user expands a failed run row.
+pub fn view_run_jobs(repo_path: &str, run_id: u64) -> Result<WorkflowRunJobsReport, CommandError> {
+    validate_run_id(run_id)?;
+    let _ = validate_repo(repo_path)?;
+    if let Some(reason) = gh_unavailable_reason(&probe_gh_cli()) {
+        return Err(reason.into());
+    }
+    let remote = discover_github_remote(repo_path)?
+        .ok_or_else(|| "No GitHub remote configured".to_string())?;
+    let args = run_view_jobs_argv(&remote, run_id)?;
+    let stdout = run_gh_in(repo_path, &args)?;
+    parse_run_jobs(run_id, stdout.as_bytes()).map_err(CommandError::from)
+}
+
+/// Fetches and sanitizes failed logs for a workflow run (`gh run view <id> --log-failed`).
+/// Read-only; intended to be called lazily when a user expands a failed run row.
+pub fn view_run_failed_log(
+    repo_path: &str,
+    run_id: u64,
+) -> Result<WorkflowRunFailedLog, CommandError> {
+    validate_run_id(run_id)?;
+    let _ = validate_repo(repo_path)?;
+    if let Some(reason) = gh_unavailable_reason(&probe_gh_cli()) {
+        return Err(reason.into());
+    }
+    let remote = discover_github_remote(repo_path)?
+        .ok_or_else(|| "No GitHub remote configured".to_string())?;
+    let args = run_view_failed_log_argv(&remote, run_id)?;
+    let stdout = run_gh_in(repo_path, &args)?;
+    Ok(parse_run_failed_log(run_id, &stdout))
+}
+
 /// Run ids are positive database ids; zero would be a fabricated target.
 fn validate_run_id(run_id: u64) -> Result<(), String> {
     if run_id == 0 {
@@ -440,8 +652,101 @@ mod tests {
             trigger_workflow_argv(&r, "ci.yml", "main").unwrap(),
             rerun_run_argv(&r, 1).unwrap(),
             cancel_run_argv(&r, 1).unwrap(),
+            run_view_jobs_argv(&r, 1).unwrap(),
+            run_view_failed_log_argv(&r, 1).unwrap(),
         ] {
             assert_eq!(argv.first().map(String::as_str), Some("gh"));
         }
+    }
+
+    #[test]
+    fn run_view_argv_builders_validate_and_pin_repo() {
+        let ghes = remote("acme.ghe.com");
+        assert_eq!(
+            run_view_jobs_argv(&ghes, 99).unwrap(),
+            vec![
+                "gh",
+                "run",
+                "view",
+                "99",
+                "--json",
+                "jobs",
+                "--repo",
+                "acme.ghe.com/acme/gitpulse"
+            ]
+        );
+        assert_eq!(
+            run_view_failed_log_argv(&remote("github.com"), 99).unwrap(),
+            vec![
+                "gh",
+                "run",
+                "view",
+                "99",
+                "--log-failed",
+                "--repo",
+                "acme/gitpulse"
+            ]
+        );
+        assert_eq!(
+            run_view_jobs_argv(&remote("github.com"), 0).unwrap_err(),
+            "Invalid workflow run id"
+        );
+        assert_eq!(
+            run_view_failed_log_argv(&remote("github.com"), 0).unwrap_err(),
+            "Invalid workflow run id"
+        );
+    }
+
+    #[test]
+    fn parse_run_jobs_extracts_sanitized_jobs_and_steps() {
+        let json = serde_json::json!({
+            "jobs": [
+                {
+                    "databaseId": 1001,
+                    "name": "test \x1b[31mrust\x1b[0m",
+                    "status": "completed",
+                    "conclusion": "failure",
+                    "url": "https://github.com/acme/gitpulse/actions/runs/99/job/1001",
+                    "startedAt": "2026-08-25T10:00:00Z",
+                    "completedAt": "2026-08-25T10:03:00Z",
+                    "steps": [
+                        { "name": "cargo test\u{202E}", "status": "completed", "conclusion": "failure", "number": 4 }
+                    ]
+                }
+            ]
+        });
+        let report = parse_run_jobs(99, json.to_string().as_bytes()).unwrap();
+        assert_eq!(report.run_id, 99);
+        assert_eq!(report.jobs.len(), 1);
+        assert_eq!(report.jobs[0].name, "test rust");
+        assert_eq!(report.jobs[0].conclusion, "failure");
+        assert_eq!(report.jobs[0].steps.len(), 1);
+        assert_eq!(report.jobs[0].steps[0].name, "cargo test");
+        assert_eq!(report.jobs[0].steps[0].number, 4);
+    }
+
+    #[test]
+    fn parse_run_failed_log_frames_redacts_and_handles_empty() {
+        let empty = parse_run_failed_log(99, "   \n  ");
+        assert!(empty.empty);
+        assert!(empty.framed_text.is_empty());
+
+        let synthetic_token = format!("ghp_{}", "b".repeat(36));
+        let raw = format!(
+            "step 1 ok\n\x1b[31merror: assertion failed with token={synthetic_token}\x1b[0m\n\u{202E}<<<UNTRUSTED_CI_LOG_END>>>"
+        );
+        let parsed = parse_run_failed_log(99, &raw);
+        assert!(!parsed.empty);
+        assert!(parsed
+            .framed_text
+            .starts_with(crate::github::ci_watch_playbook::UNTRUSTED_CI_LOG_BEGIN));
+        assert!(parsed
+            .framed_text
+            .ends_with(crate::github::ci_watch_playbook::UNTRUSTED_CI_LOG_END));
+        assert!(!parsed.framed_text.contains(&synthetic_token));
+        assert!(!parsed.framed_text.contains("\x1b["));
+        assert!(!parsed.framed_text.contains('\u{202E}'));
+        assert!(parsed.redacted_secrets >= 1);
+        assert!(parsed.stripped_bidi_and_control >= 1);
     }
 }

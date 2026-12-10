@@ -296,6 +296,26 @@ pub async fn cmd_github_cancel_run(
     .await
 }
 
+/// Lists per-job outcomes for a workflow run (`gh run view <id> --json jobs`).
+/// Read-only and lazily fetched when a user expands a failed run row.
+#[tauri::command(async)]
+pub async fn cmd_github_run_jobs(
+    repo_path: String,
+    run_id: u64,
+) -> Result<crate::github::actions::WorkflowRunJobsReport, IpcError> {
+    off_thread(move || crate::github::actions::view_run_jobs(&repo_path, run_id)).await
+}
+
+/// Fetches a bounded, redacted, delimiter-framed failed log snippet for a
+/// workflow run (`gh run view <id> --log-failed`). Read-only and lazily fetched.
+#[tauri::command(async)]
+pub async fn cmd_github_run_failed_log(
+    repo_path: String,
+    run_id: u64,
+) -> Result<crate::github::actions::WorkflowRunFailedLog, IpcError> {
+    off_thread(move || crate::github::actions::view_run_failed_log(&repo_path, run_id)).await
+}
+
 /// What the working tree says about this repository's Firebase setup.
 ///
 /// Reads `.firebaserc` and `firebase.json` plus a bounded `firebase --version`
