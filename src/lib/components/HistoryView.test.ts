@@ -108,6 +108,20 @@ describe("HistoryView", () => {
     expect(app).not.toMatch(/loadSuspects(=\{|:\s*)\(\)\s*=>/);
   });
 
+  it("hosts the bisect workspace on the same lazy contract above CommitDetails", () => {
+    expect(history).toContain("loadBisect: ViewLoader");
+    expect(history).not.toContain("import BisectWorkspace");
+    expect(app).toContain("const loadBisectWorkspace = () =>");
+    expect(app).toContain("loadBisect: loadBisectWorkspace");
+    expect(app).not.toMatch(/loadBisect(=\{|:\s*)\(\)\s*=>/);
+    const graphPane = history.slice(history.indexOf('{#if list === "moves"'));
+    const bisectBranch = graphPane.indexOf('{:else if list === "bisect"}');
+    expect(bisectBranch).toBeGreaterThan(-1);
+    expect(graphPane.indexOf("<LazyView load={loadBisect}")).toBeGreaterThan(bisectBranch);
+    expect(graphPane.indexOf("<CommitDetails />")).toBeGreaterThan(bisectBranch);
+    expect(historyList).toMatch(/value: "bisect", *\n? *label: "Bisect"/);
+  });
+
   it("swaps sections with {#if}, never {#key}", () => {
     // Keying would rebuild the pane on every switch, replay the entrance fade
     // and make CommitTable re-hydrate its virtual window from scratch.

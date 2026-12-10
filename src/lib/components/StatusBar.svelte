@@ -1,5 +1,6 @@
 <script lang="ts">
   import { openConflicts } from "../ui/workConflicts";
+  import { openBisect } from "../bisect/bisectStore";
   import { currentRepoPath, repoStore } from "../stores/repoStore";
   import { hostPlatform } from "../stores/platformStore";
   import { shortcutTextLabel } from "../ui/platformCopy";
@@ -238,7 +239,13 @@
         type="button"
         data-waylode-protected="true"
         data-tone={operationState.probeFailed ? "warn" : "accent"}
-        onclick={openConflicts}
+        onclick={() => {
+          if (operationState.operation?.kind === "Bisect") {
+            openBisect();
+          } else {
+            openConflicts();
+          }
+        }}
         class="inline-flex min-h-6 min-w-6 shrink-0 items-center gap-1 whitespace-nowrap px-1.5 rounded border font-medium transition-colors {operationState.probeFailed
           ? 'border-warn/65 bg-warn/10 text-warn hover:bg-warn/20'
           : 'border-accent/35 bg-accent/10 text-accent hover:bg-accent/20'}"

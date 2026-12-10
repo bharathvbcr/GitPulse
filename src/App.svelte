@@ -179,6 +179,7 @@
   const loadReflogViewer = () => import("./lib/components/ReflogViewer.svelte");
   const loadSuspectsList = () => import("./lib/components/SuspectsList.svelte");
   const loadInvestigationWorkbench = () => import("./lib/components/InvestigationWorkbench.svelte");
+  const loadBisectWorkspace = () => import("./lib/components/BisectWorkspace.svelte");
   const loadRepoMapPanel = () => import("./lib/components/RepoMapPanel.svelte");
   const loadConflictEditor = () => import("./lib/components/ConflictEditor.svelte");
   const loadPulseView = () => import("./lib/components/pulse/PulseView.svelte");
@@ -2228,6 +2229,7 @@
                       loadReflog: loadReflogViewer,
                       loadSuspects: loadSuspectsList,
                       loadInvestigation: loadInvestigationWorkbench,
+                      loadBisect: loadBisectWorkspace,
                     }}
                   />
                 </div>

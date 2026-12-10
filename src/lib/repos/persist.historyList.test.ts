@@ -111,6 +111,16 @@ describe("restoring a session left on regression suspects", () => {
     expect(load({ viewTab: "history", historyList: "suspects" }).historyList).toBe("suspects");
     expect(load({ viewTab: "history", historyList: "ops" }).historyList).toBe("ops");
   });
+
+  it("round-trips the Bisect list", () => {
+    const first = openTab(emptyWorkspace(), "/r/a", opts);
+    if (!first.ok) throw new Error("open");
+    const persisted = workspaceToPersisted(first.workspace, {
+      [first.id]: { activeTab: "history", historyList: "bisect" },
+    });
+    expect(persisted.tabs[0].historyList).toBe("bisect");
+    expect(load({ viewTab: "history", historyList: "bisect" }).historyList).toBe("bisect");
+  });
 });
 
 describe("historyList helpers", () => {
@@ -123,6 +133,8 @@ describe("historyList helpers", () => {
     expect(sanitizeHistoryList("reflog")).toBe("commits");
     expect(sanitizeHistoryList("suspects")).toBe("suspects");
     expect(sanitizeHistoryList("SUSPECTS")).toBe("commits");
+    expect(sanitizeHistoryList("bisect")).toBe("bisect");
+    expect(sanitizeHistoryList("BISECT")).toBe("commits");
   });
 
   it("does not read a hostile section map as the reflog", () => {
