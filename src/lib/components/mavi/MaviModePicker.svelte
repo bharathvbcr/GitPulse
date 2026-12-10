@@ -18,6 +18,7 @@
     ShieldQuestion,
     Sparkles,
   } from "@lucide/svelte";
+  import { reportPanelError } from "../../diagnostics/report";
   import { MAVI_MODES, MAVI_SSH_MODE_NOTE, maviModesFor, type MaviModeId } from "../../mavi/client";
   import { portal } from "../../dom/portal";
   import { LAYERS } from "../../ui/layers";
@@ -142,7 +143,7 @@
       close();
       restoreFocusTo(triggerEl);
     } catch (e) {
-      localError = e instanceof Error ? e.message : String(e);
+      localError = reportPanelError("mavi", e);
     } finally {
       submitting = false;
     }

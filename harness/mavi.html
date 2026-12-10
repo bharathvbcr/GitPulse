@@ -215,6 +215,7 @@
       case "cmd_devmap_maybe_refresh":
         return { decision: "skip_unavailable", facts: { available: false, is_fresh: false, schema_ok: false, already_building: false }, reason: null };
       case "cmd_mavi_list":
+        if (scenario === "recovery") throw new TypeError("Cannot read properties of undefined (reading 'invoke')");
         return scenario === "empty" ? [] : [sessionSummary(MAIN_SESSION), sessionSummary(DONE_SESSION)];
       case "cmd_mavi_events": {
         if (args.id === MAIN_SESSION && scenario === "history") {
@@ -264,6 +265,7 @@
         return { kind: "ok", message: "Ready.", root: "/home/me/ingest", millis: 182 };
       case "cmd_mavi_file_diff":
         calls.diffs.push(args.path); show();
+        if (scenario === "recovery") throw new Error("Unable to read git diff against HEAD.");
         return { patch: SNAPSHOT_PATCH, truncated: false };
       case "cmd_mavi_answer":
         calls.answers.push([args.requestId, args.decision]); show();
@@ -379,7 +381,13 @@
   }
 
   mount(MaviView, { target: document.getElementById("app") });
-  if (scenario !== "empty" && scenario !== "new") {
+  if (scenario === "recovery") {
+    const { maviStore } = await import("../src/lib/mavi/store.svelte.ts");
+    setTimeout(async () => {
+      await maviStore.open("k-main");
+      setTimeout(() => document.querySelector(`[data-path="${params.get("file") ?? "src/__snapshots__/charge.test.ts.snap"}"]`)?.click(), 120);
+    }, 100);
+  } else if (scenario !== "empty" && scenario !== "new") {
     const { maviStore } = await import("../src/lib/mavi/store.svelte.ts");
     await maviStore.init();
     await maviStore.open("k-main");

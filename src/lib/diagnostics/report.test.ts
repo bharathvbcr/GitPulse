@@ -65,6 +65,17 @@ describe("createReporter", () => {
     ]);
   });
 
+  it("tags mavi and settings panel errors with their structured PanelSource", () => {
+    const sink = makeSink();
+    const report = createReporter(sink);
+    expect(report("mavi", new Error("host unreachable"))).toBe("host unreachable");
+    expect(report("settings", new Error("invalid profile"))).toBe("invalid profile");
+    expect(sink.recorded).toEqual([
+      { severity: "warning", source: "mavi", message: "host unreachable" },
+      { severity: "warning", source: "settings", message: "invalid profile" },
+    ]);
+  });
+
   it("keeps IPC strings and objects on the formatError contract", () => {
     const sink = makeSink();
     const report = createReporter(sink);

@@ -7,13 +7,19 @@
    * because LazyView keys its cache on the loader's identity.
    */
   const loadBranchNameSuggestion: ViewLoader = () => import("./BranchNameSuggestion.svelte");
+  /**
+   * RecoveryBanner only mounts when a worktree scan or hooks read is retrying
+   * or has failed; loading it lazily keeps `main` under the 640 KB budget.
+   */
+  const loadRecoveryBanner: ViewLoader = () => import("./RecoveryBanner.svelte");
 </script>
 
 <script lang="ts">
-  import { untrack } from "svelte";
+  import { onDestroy, untrack } from "svelte";
   import { describeError } from "../ui/copy/describeFailure";
   import Checkbox from "./Checkbox.svelte";
   import Skeleton from "./Skeleton.svelte";
+  import { createRecoverableAction } from "../ui/recoverableAction.svelte";
   import { worktreeSetupNotices, type WorktreeHooksPreview, type WorktreeInfo, type WorktreeRouteInfo } from "../branches/types";
   import { toastStore } from "../stores/toastStore";
   import type { TaskScope, TaskView } from "../tasks/types";
@@ -112,6 +118,30 @@
   let hooksError = $state<string | null>(null);
   let hooksBusy = $state(false);
 
+  const hooksPreviewAction = createRecoverableAction(
+    (repo: string) => invoke<WorktreeHooksPreview | null>("cmd_preview_worktree_hooks", { repoPath: repo }),
+    {
+      source: "worktrees",
+      retry: { maxRetries: 2, delaysMs: [500, 1500] },
+    },
+  );
+
+  const worktreesListAction = createRecoverableAction(
+    // The rows render diff stats, divergence from the default branch and dev-server
+    // routes, which only the full scan measures; a listing that does not
+    // ask is the cheap one.
+    (repo: string) => invoke<WorktreeInfo[]>("cmd_list_worktrees", { repoPath: repo, depth: "full" }),
+    {
+      source: "worktrees",
+      retry: { maxRetries: 2, delaysMs: [500, 1500] },
+    },
+  );
+
+  onDestroy(() => {
+    hooksPreviewAction.dispose();
+    worktreesListAction.dispose();
+  });
+
   async function readHooksPreview() {
     const repo = $repoStore.currentPath;
     // A tab switch ends this read's claim on the consent state: its finally
@@ -119,13 +149,16 @@
     const epoch = tabScope.epoch;
     hooksPreview = null;
     hooksError = null;
-    if (!repo || !runHooks) return;
+    if (!repo || !runHooks) {
+      hooksPreviewAction.clear();
+      return;
+    }
     hooksBusy = true;
     try {
-      const preview = await invoke<WorktreeHooksPreview | null>("cmd_preview_worktree_hooks", { repoPath: repo });
-      if ($repoStore.currentPath === repo) hooksPreview = preview;
-    } catch (err: unknown) {
-      if ($repoStore.currentPath === repo) hooksError = reportPanelError("worktrees", err);
+      const result = await hooksPreviewAction.run(repo);
+      if (result.cancelled || $repoStore.currentPath !== repo) return;
+      if (result.ok) hooksPreview = result.value;
+      else hooksError = result.error;
     } finally {
       if (tabScope.isCurrent(epoch)) hooksBusy = false;
     }
@@ -240,6 +273,8 @@
     () => $currentRepoPath,
     (path) => {
       inflight?.cancel();
+      worktreesListAction.clear();
+      hooksPreviewAction.clear();
       worktrees = [];
       taskView = null;
       bindings = {};
@@ -288,11 +323,13 @@
     isLoading = true;
     error = null;
     try {
-      // The rows render diff stats, divergence from the default branch and dev-server
-      // routes, which only the full scan measures; a listing that does not
-      // ask is the cheap one.
-      const next = await invoke<WorktreeInfo[]>("cmd_list_worktrees", { repoPath: repo, depth: "full" });
+      const result = await worktreesListAction.run(repo);
       if (!guard.isLive()) return;
+      if (!result.ok) {
+        if (!result.cancelled) error = result.error;
+        return;
+      }
+      const next = result.value;
       worktrees = next;
       await Promise.all([loadTaskState(repo, next, guard), loadLaneRuns(next, guard)]);
     } catch (err: unknown) {
@@ -1070,8 +1107,26 @@
       />
       {#if runHooks}
         <div class="rounded-xl bg-surface p-1.5 text-micro text-textMuted" data-testid="worktree-hooks-consent">
-          {#if hooksError}
-            <p class="text-danger">{hooksError}</p>
+          {#if hooksPreviewAction.retrying || hooksError}
+            <LazyView
+              load={loadRecoveryBanner}
+              name="Recovery banner"
+              props={{
+                compact: true,
+                title: "Couldn't read hooks file",
+                message: hooksError,
+                status: hooksPreviewAction.retrying ? "retrying" : "error",
+                retryingLabel: "Retrying hooks preview…",
+                retriesDone: hooksPreviewAction.retriesDone,
+                maxRetries: hooksPreviewAction.maxRetries,
+                onRetry: () => void readHooksPreview(),
+                onDismiss: () => {
+                  hooksError = null;
+                  hooksPreviewAction.dismiss();
+                },
+                testId: "worktree-hooks-recovery",
+              }}
+            />
           {:else if hooksBusy && !hooksPreview}
             <p>Reading the hooks file…</p>
           {:else if !hooksPreview}
@@ -1101,8 +1156,28 @@
     </form>
   {/if}
 
-  {#if error}
-    <div class="gp-notice mx-1 mb-1" data-tone="danger" title={error}>{error}</div>
+  {#if worktreesListAction.retrying || error}
+    <div class="mx-1 mb-1">
+      <LazyView
+        load={loadRecoveryBanner}
+        name="Recovery banner"
+        props={{
+          compact: true,
+          title: "Couldn't load worktrees",
+          message: error,
+          status: worktreesListAction.retrying ? "retrying" : "error",
+          retryingLabel: "Retrying worktree scan…",
+          retriesDone: worktreesListAction.retriesDone,
+          maxRetries: worktreesListAction.maxRetries,
+          onRetry: () => void load(),
+          onDismiss: () => {
+            error = null;
+            worktreesListAction.dismiss();
+          },
+          testId: "worktrees-list-recovery",
+        }}
+      />
+    </div>
   {/if}
 
   {#if dirtyQueue.length > 0 || eligibleLand.length > 0}

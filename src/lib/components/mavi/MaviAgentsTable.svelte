@@ -6,6 +6,7 @@
    * plane's projection is about those (see `mavi/agentsRows.ts`).
    */
   import { MessagesSquare, Square, ArrowUpRight, Loader2, Plus, AlertCircle, ShieldAlert, CheckCircle2 } from "@lucide/svelte";
+  import { reportPanelError } from "../../diagnostics/report";
   import type { MaviAgentRow } from "../../mavi/agentsRows";
   import { maviStore } from "../../mavi/store.svelte";
   import { composeMaviThread, showMaviThread } from "../../mavi/navigate";
@@ -33,7 +34,7 @@
     try {
       await maviStore.stop(row.key);
     } catch (error) {
-      toastStore.warning(`Couldn't end “${row.title}”: ${error instanceof Error ? error.message : String(error)}`);
+      toastStore.warning(`Couldn't end “${row.title}”: ${reportPanelError("mavi", error)}`);
     }
   }
 </script>
