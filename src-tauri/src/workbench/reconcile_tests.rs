@@ -1578,3 +1578,153 @@ fn a_panicking_lost_runs_pass_does_not_stop_the_next_one() {
     }
     worker.shutdown();
 }
+
+#[test]
+fn reclaim_finished_lanes_skips_held_respects_try_enter_and_records_keep_reasons() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("repo");
+    repo(&root);
+    let state = WorkbenchState(Arc::new(Inner {
+        path: Some(dir.path().join("profile.sqlite")),
+        open_files: Some(|_| Ok(())),
+        ..Inner::default()
+    }));
+    seed(&state, &root);
+
+    let prep_wt = |id: &str| {
+        let res = state
+            .request(
+                "runs.prepare_terminal",
+                &json!({
+                    "id": id,
+                    "request_id": format!("prep-{id}"),
+                    "task_id": "task",
+                    "source_revision": 1,
+                    "repository_id": "repo",
+                    "repository_revision": 1,
+                    "provider": "claude",
+                    "permission_mode": "ask",
+                    "repo_path": root,
+                    "worktree": true,
+                })
+                .to_string(),
+            )
+            .unwrap();
+        res["item"]["cwd"].as_str().unwrap().to_owned()
+    };
+
+    let claim_and_finish = |id: &str, outcome: &str| {
+        let owner = format!("native-9999-1000-{id}");
+        let session = format!("session-{id}");
+        state
+            .with_store(|store| {
+                query(
+                    store,
+                    "runs.claim",
+                    &json!({
+                        "id": id,
+                        "request_id": format!("claim-{id}"),
+                        "expected_revision": 1,
+                        "owner_id": owner,
+                        "session_id": session,
+                    })
+                    .to_string(),
+                )
+            })
+            .unwrap();
+        if outcome != "starting" {
+            state
+                .with_store(|store| {
+                    query(
+                        store,
+                        "runs.started",
+                        &json!({
+                            "id": id,
+                            "request_id": format!("started-{id}"),
+                            "expected_revision": 2,
+                            "owner_id": owner,
+                            "session_id": session,
+                            "process_id": 9999u32,
+                            "process_start": "1000",
+                        })
+                        .to_string(),
+                    )
+                })
+                .unwrap();
+            state
+                .with_store(|store| {
+                    query(
+                        store,
+                        "runs.finish",
+                        &json!({
+                            "id": id,
+                            "request_id": format!("finish-{id}"),
+                            "expected_revision": 3,
+                            "owner_id": owner,
+                            "session_id": session,
+                            "outcome": outcome,
+                            "reason": "done",
+                            "exit_code": 0,
+                        })
+                        .to_string(),
+                    )
+                })
+                .unwrap();
+        }
+    };
+
+    // 1. HELD run (starting): must be skipped completely.
+    let held_cwd = prep_wt("held0001-a");
+    claim_and_finish("held0001-a", "starting");
+
+    // 2. Finished run whose preparation slot is busy: must be skipped via try_enter.
+    let busy_cwd = prep_wt("busy0002-b");
+    claim_and_finish("busy0002-b", "exited");
+    let _held_place = state.0.preparations.try_enter("busy0002-b").unwrap();
+
+    // 3. Finished run with dirty working tree: must be kept with reason.
+    let dirty_cwd = prep_wt("d1r70003-c");
+    claim_and_finish("d1r70003-c", "exited");
+    std::fs::write(Path::new(&dirty_cwd).join("wip.txt"), "dirty\n").unwrap();
+
+    // 4. Finished clean integrated run: must be reclaimed once idle >= 1 day.
+    let clean_cwd = prep_wt("c1ea0004-d");
+    claim_and_finish("c1ea0004-d", "exited");
+
+    let no_procs: crate::storage::stale_worktrees::ProcessesIn<'_> = &|_| Ok(vec![]);
+    let two_days_later = crate::storage::hygiene::global::current_time() + 2 * 86_400;
+    let outcome = super::reclaim_finished_lanes_with(
+        &state,
+        no_procs,
+        two_days_later,
+        std::time::Duration::from_secs(30),
+    );
+
+    assert_eq!(outcome.removed, 1, "kept={:?}", outcome.kept);
+    assert!(Path::new(&held_cwd).is_dir(), "HELD run lane must stay");
+    assert!(
+        Path::new(&busy_cwd).is_dir(),
+        "try_enter-guarded lane must stay"
+    );
+    assert!(Path::new(&dirty_cwd).is_dir(), "dirty lane must stay");
+    assert!(
+        !Path::new(&clean_cwd).exists(),
+        "clean idle lane must be reclaimed"
+    );
+    assert!(
+        outcome
+            .kept
+            .iter()
+            .any(|(id, why)| id == "busy0002-b" && why.contains("busy")),
+        "expected busy keep reason: {:?}",
+        outcome.kept
+    );
+    assert!(
+        outcome
+            .kept
+            .iter()
+            .any(|(id, why)| id == "d1r70003-c" && why.contains("uncommitted")),
+        "expected dirty keep reason: {:?}",
+        outcome.kept
+    );
+}

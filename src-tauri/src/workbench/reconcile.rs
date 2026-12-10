@@ -34,7 +34,7 @@ use serde::Deserialize;
 use serde_json::{json, Value};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 /// The states the store counts as holding a checkout, apart from `prepared`
 /// (which expires on its own and is ended with `cancel`).
@@ -53,6 +53,10 @@ pub(crate) const MANAGED_ACTIVATION_GRACE_SECS: u64 = 10 * 60;
 /// Bounds one sweep: three states, at most this many pages of 200 each.
 const MAX_PAGES: usize = 8;
 const PAGE: u64 = 200;
+/// Bounded pages per terminal state examined when reclaiming finished lanes.
+const CLAIMED_RECLAIM_MAX_PAGES: usize = 4;
+/// Fixed per-sweep time budget for reclaiming finished claimed-run lanes.
+const CLAIMED_RECLAIM_BUDGET: Duration = Duration::from_secs(15);
 
 /// What reconciliation decided about one run.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -740,6 +744,101 @@ pub(super) fn reclaim_expired(state: &WorkbenchState) -> usize {
         }
     }
     removed
+}
+
+/// Summary of one [`reclaim_finished_lanes_with`] pass.
+#[cfg(test)]
+pub(super) struct ReclaimFinishedOutcome {
+    pub removed: usize,
+    pub kept: Vec<(String, String)>,
+}
+
+/// Reclaims `.gitpulse/worktrees/` lanes belonging to claimed runs that have
+/// reached a terminal state (`exited`, `failed`, `cancelled`) and passed every
+/// fail-closed safety and idle-age check in `agent_worktree::reclaim_claimed`.
+///
+/// Runs strictly under [`Admission::Background`] with bounded pages and a fixed
+/// per-sweep time budget so background reconciliation yields under host memory
+/// pressure and never stalls.
+pub(super) fn reclaim_finished_lanes(state: &WorkbenchState) -> usize {
+    let (removed, _) = reclaim_finished_lanes_inner(
+        state,
+        &super::agent_worktree::reclaim_claimed,
+        CLAIMED_RECLAIM_BUDGET,
+    );
+    removed
+}
+
+#[cfg(test)]
+pub(super) fn reclaim_finished_lanes_with(
+    state: &WorkbenchState,
+    processes_in: crate::storage::stale_worktrees::ProcessesIn<'_>,
+    now: u64,
+    budget: Duration,
+) -> ReclaimFinishedOutcome {
+    let (removed, kept) = reclaim_finished_lanes_inner(
+        state,
+        &|run, open_files| {
+            super::agent_worktree::reclaim_claimed_with(run, open_files, processes_in, now)
+        },
+        budget,
+    );
+    ReclaimFinishedOutcome { removed, kept }
+}
+
+type OpenFilesCheck<'a> =
+    &'a dyn Fn(&std::path::Path) -> Result<(), crate::ipc_error::CommandError>;
+type ClaimedReclaimer<'a> =
+    &'a dyn Fn(&Value, OpenFilesCheck<'_>) -> Option<super::agent_worktree::Reclaimed>;
+
+fn reclaim_finished_lanes_inner(
+    state: &WorkbenchState,
+    reclaim_one: ClaimedReclaimer<'_>,
+    budget: Duration,
+) -> (usize, Vec<(String, String)>) {
+    crate::engine::process::with_admission(crate::engine::process::Admission::Background, || {
+        let deadline = Instant::now() + budget;
+        let mut candidates = Vec::new();
+        for terminal in TERMINAL {
+            if Instant::now() >= deadline {
+                break;
+            }
+            let walked = walk_pages(state, terminal, false, CLAIMED_RECLAIM_MAX_PAGES, |run| {
+                if !run["owner_id"].is_null() {
+                    candidates.push(run.clone());
+                }
+                Instant::now() < deadline
+            });
+            if let Err(error) = walked {
+                log::warn!(target: "workbench", "finished {terminal} runs could not be listed for lane reclamation: {}: {}", error.code, error.message);
+            }
+        }
+        let mut removed = 0;
+        let mut kept = Vec::new();
+        for run in candidates {
+            if Instant::now() >= deadline {
+                log::info!(target: "workbench", "finished-lane reclamation reached its time budget; remaining lanes will be checked next pass");
+                break;
+            }
+            let id = run["id"].as_str().unwrap_or_default();
+            let Ok(_place) = state.0.preparations.try_enter(id) else {
+                log::info!(target: "workbench", "finished attempt {id}: skipped because its preparation slot is busy");
+                kept.push((id.to_owned(), "preparation slot is busy".into()));
+                continue;
+            };
+            let open_files = |path: &std::path::Path| state.open_files(path);
+            if let Some(outcome) = reclaim_one(&run, &open_files) {
+                let description = outcome.describe();
+                log::info!(target: "workbench", "finished attempt {id}: {description}");
+                if outcome.removed() {
+                    removed += 1;
+                } else if let Some(why) = outcome.kept_because() {
+                    kept.push((id.to_owned(), why.to_owned()));
+                }
+            }
+        }
+        (removed, kept)
+    })
 }
 
 /// The held run whose checkout is `target` or inside it and which the

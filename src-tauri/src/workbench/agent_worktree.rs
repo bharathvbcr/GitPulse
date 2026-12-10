@@ -41,11 +41,13 @@
 //!   preparation in flight holds its attempt's place for the whole setup, so
 //!   a retry never meets a tree another call is still building.)
 //!
-//! A worktree whose attempt was claimed is never removed here. The agent's
-//! work lives in it; ending the run does not end the need for it. A worktree
-//! whose attempt ended *unclaimed* — cancelled, or expired — is given back by
-//! [`reclaim`], without force: Git keeps a tree with changes, `branch -d`
-//! keeps a branch with commits, and a tree something still has open is kept.
+//! A worktree whose attempt ended *unclaimed* — cancelled, or expired — is
+//! given back by [`reclaim`], without force: Git keeps a tree with changes,
+//! `branch -d` keeps a branch with commits, and a tree something still has
+//! open is kept. A worktree whose attempt was *claimed* is never removed by
+//! [`reclaim_unshed`]; instead, once its run reaches a terminal state and
+//! passes every fail-closed safety and idle-age check, background
+//! reconciliation reclaims it through [`reclaim_claimed`].
 
 use super::WorkbenchError;
 use crate::engine::git_cli::{git_text, resolve_git_common_dir, resolve_git_dir};
@@ -57,6 +59,14 @@ use std::path::{Path, PathBuf};
 const EXCLUDE_MARKER: &str =
     "# GitPulse: task agent worktrees (machine-generated, never committed)";
 const MAX_SLUG: usize = 40;
+/// Minimum idle age (in whole days) before a claimed, integrated lane may be
+/// reclaimed by background reconciliation.
+const CLAIMED_INTEGRATED_IDLE_DAYS: u64 = 1;
+/// Minimum idle age (in whole days) before a claimed, unmerged lane may be
+/// reclaimed by background reconciliation (its branch is always kept).
+const CLAIMED_UNMERGED_IDLE_DAYS: u64 = 7;
+/// Terminal run states eligible for claimed-lane reclamation.
+const TERMINAL_STATES: [&str; 3] = ["exited", "failed", "cancelled"];
 /// Written into the worktree's private Git directory (never its files, where
 /// `git status` would show it) once the `post_create` hook has succeeded.
 /// `git worktree remove` takes it with the rest of that directory.
@@ -553,6 +563,10 @@ impl Reclaimed {
         self.removed
     }
 
+    pub(super) fn kept_because(&self) -> Option<&str> {
+        self.kept_because.as_deref()
+    }
+
     pub(super) fn describe(&self) -> String {
         match (&self.kept_because, self.removed) {
             (None, _) => format!("removed {} and its branch {}", self.path, self.branch),
@@ -669,6 +683,307 @@ fn reclaim_unshed(
             .err()
             .map(|why| format!("its branch {branch} was kept: {}", why.message())),
         branch_deleted: deleted.is_ok(),
+        path,
+        branch,
+        removed: true,
+        cleanup_error,
+    })
+}
+
+/// Gives back the worktree made for a *claimed* attempt whose run has reached
+/// a terminal state (`exited`, `failed`, `cancelled`), once every fail-closed
+/// safety check from `storage::stale_worktrees` holds.
+///
+/// Runs under [`Admission::Background`] so background reconciliation yields
+/// under host memory pressure. Never forced, never touches paths outside
+/// `.gitpulse/worktrees/`, and deletes the lane branch with `-d` only when
+/// integrated (never `-D`).
+pub(super) fn reclaim_claimed(
+    run: &Value,
+    open_files: &dyn Fn(&Path) -> Result<(), CommandError>,
+) -> Option<Reclaimed> {
+    crate::engine::process::with_admission(crate::engine::process::Admission::Background, || {
+        reclaim_claimed_inner(
+            run,
+            open_files,
+            &crate::sysload::procscan::processes_using,
+            crate::storage::hygiene::global::current_time(),
+        )
+    })
+}
+
+/// [`reclaim_claimed`] with the process scan and clock injected for tests.
+#[cfg(test)]
+pub(super) fn reclaim_claimed_with(
+    run: &Value,
+    open_files: &dyn Fn(&Path) -> Result<(), CommandError>,
+    processes_in: crate::storage::stale_worktrees::ProcessesIn<'_>,
+    now: u64,
+) -> Option<Reclaimed> {
+    crate::engine::process::with_admission(crate::engine::process::Admission::Background, || {
+        reclaim_claimed_inner(run, open_files, processes_in, now)
+    })
+}
+
+fn reclaim_claimed_inner(
+    run: &Value,
+    open_files: &dyn Fn(&Path) -> Result<(), CommandError>,
+    processes_in: crate::storage::stale_worktrees::ProcessesIn<'_>,
+    now: u64,
+) -> Option<Reclaimed> {
+    if run["owner_id"].is_null() {
+        return None;
+    }
+    let state = run["state"].as_str()?;
+    if !TERMINAL_STATES.contains(&state) {
+        return None;
+    }
+    let (main, path, branch) = made_for(run)?;
+    let wt_path = Path::new(&path);
+    if !wt_path.exists() {
+        return None;
+    }
+    let container = gitpulse_lane_container(&main);
+    let canon_container = match container.canonicalize() {
+        Ok(c) => c,
+        Err(e) => {
+            return Some(Reclaimed::kept(
+                &path,
+                &branch,
+                format!("its lane container could not be confirmed: {e}"),
+            ));
+        }
+    };
+    let canon_wt = match wt_path.canonicalize() {
+        Ok(c) => c,
+        Err(e) => {
+            return Some(Reclaimed::kept(
+                &path,
+                &branch,
+                format!("its worktree path could not be confirmed: {e}"),
+            ));
+        }
+    };
+    if !canon_wt.starts_with(&canon_container) {
+        return Some(Reclaimed::kept(
+            &path,
+            &branch,
+            "its path is outside .gitpulse/worktrees/".into(),
+        ));
+    }
+    let source = main.to_str()?.to_owned();
+    let infos = match crate::engine::worktree::list_worktrees_lite(&source) {
+        Ok(infos) => infos,
+        Err(error) => {
+            return Some(Reclaimed::kept(
+                &path,
+                &branch,
+                format!(
+                    "its worktree state could not be confirmed: {}",
+                    error.message()
+                ),
+            ));
+        }
+    };
+    let main_branch = infos
+        .iter()
+        .find(|i| i.is_main)
+        .and_then(|i| i.branch.clone());
+    let Some(entry) = infos.iter().find(|i| {
+        !i.is_main
+            && !i.is_bare
+            && Path::new(&i.path)
+                .canonicalize()
+                .ok()
+                .is_some_and(|p| p == canon_wt)
+    }) else {
+        return Some(Reclaimed::kept(
+            &path,
+            &branch,
+            "it is no longer a registered linked worktree".into(),
+        ));
+    };
+    if entry.is_locked {
+        return Some(Reclaimed::kept(&path, &branch, "locked".into()));
+    }
+    if entry.is_prunable || !wt_path.is_dir() {
+        return Some(Reclaimed::kept(
+            &path,
+            &branch,
+            "prunable: its directory is missing or corrupt".into(),
+        ));
+    }
+    if let Err(why) = open_files(wt_path) {
+        return Some(Reclaimed::kept(
+            &path,
+            &branch,
+            format!(
+                "something may still be using it ({why})",
+                why = why.message()
+            ),
+        ));
+    }
+    match processes_in(wt_path) {
+        Ok(pids) if pids.is_empty() => {}
+        Ok(pids) => {
+            return Some(Reclaimed::kept(
+                &path,
+                &branch,
+                format!("{} process(es) use it", pids.len()),
+            ));
+        }
+        Err(e) => {
+            return Some(Reclaimed::kept(
+                &path,
+                &branch,
+                format!("the process table could not be read: {e}"),
+            ));
+        }
+    }
+    match crate::engine::git_cli::git_with_stdin(
+        wt_path,
+        &[
+            "-c",
+            "core.fsmonitor=false",
+            "status",
+            "--porcelain=v1",
+            "-z",
+            "--untracked-files=normal",
+        ],
+        &[],
+    ) {
+        Ok(out) if out.is_empty() => {}
+        Ok(_) => {
+            return Some(Reclaimed::kept(
+                &path,
+                &branch,
+                "it has uncommitted work".into(),
+            ));
+        }
+        Err(e) => {
+            return Some(Reclaimed::kept(
+                &path,
+                &branch,
+                format!("its status could not be read: {}", e.message()),
+            ));
+        }
+    }
+    let main_tasks = crate::tasks::leases_view(&source);
+    if !main_tasks.error.is_empty() {
+        return Some(Reclaimed::kept(
+            &path,
+            &branch,
+            format!("task leases could not be read: {}", main_tasks.error),
+        ));
+    }
+    if main_tasks
+        .leases
+        .iter()
+        .any(|lease| lease.branch.is_none() || lease.branch.as_deref() == entry.branch.as_deref())
+    {
+        return Some(Reclaimed::kept(
+            &path,
+            &branch,
+            "an active task lease may name its branch".into(),
+        ));
+    }
+    let own_tasks = crate::tasks::leases_view(&path);
+    if !own_tasks.error.is_empty() {
+        return Some(Reclaimed::kept(
+            &path,
+            &branch,
+            format!("its own task store could not be read: {}", own_tasks.error),
+        ));
+    }
+    if !own_tasks.leases.is_empty() {
+        return Some(Reclaimed::kept(
+            &path,
+            &branch,
+            "its own task store holds an active lease".into(),
+        ));
+    }
+    let integrated = match &main_branch {
+        Some(main_br) => {
+            let range = format!("refs/heads/{main_br}..HEAD");
+            match git_text(wt_path, &["rev-list", "--count", &range, "--"]) {
+                Ok(count) => Some(count.trim() == "0"),
+                Err(e) => {
+                    return Some(Reclaimed::kept(
+                        &path,
+                        &branch,
+                        format!(
+                            "whether it is integrated could not be read: {}",
+                            e.message()
+                        ),
+                    ));
+                }
+            }
+        }
+        None => None,
+    };
+    if entry.branch.is_none() && integrated != Some(true) {
+        return Some(Reclaimed::kept(
+            &path,
+            &branch,
+            "it is detached and not integrated, so removing it would leave its commits on no branch"
+                .into(),
+        ));
+    }
+    let idle_days = match crate::storage::stale_worktrees::last_activity(wt_path) {
+        Ok(at) => now.saturating_sub(at) / 86_400,
+        Err(e) => {
+            return Some(Reclaimed::kept(
+                &path,
+                &branch,
+                format!("its last activity could not be read: {e}"),
+            ));
+        }
+    };
+    let eligible = (integrated == Some(true) && idle_days >= CLAIMED_INTEGRATED_IDLE_DAYS)
+        || idle_days >= CLAIMED_UNMERGED_IDLE_DAYS;
+    if !eligible {
+        let why = if integrated == Some(true) {
+            format!("it was active within the last {CLAIMED_INTEGRATED_IDLE_DAYS} day(s)")
+        } else {
+            format!(
+                "its branch is not integrated and it was active within the last {CLAIMED_UNMERGED_IDLE_DAYS} day(s)"
+            )
+        };
+        return Some(Reclaimed::kept(&path, &branch, why));
+    }
+    let remove = crate::engine::worktree::remove_worktree_argv(&path, false);
+    let refs: Vec<&str> = remove.iter().map(String::as_str).collect();
+    let removal = match crate::harness::guard_command(&source, &refs)
+        .map_err(CommandError::from)
+        .and_then(|_| crate::engine::worktree::remove_worktree(&source, &path, false))
+    {
+        Ok(removal) => removal,
+        Err(why) => return Some(Reclaimed::kept(&path, &branch, why.into_message())),
+    };
+    let cleanup_error = removal_notice(&path, &removal);
+    if integrated == Some(true) && entry.branch.as_deref() == Some(branch.as_str()) {
+        let delete = ["git", "branch", "-d", branch.as_str()];
+        let deleted = crate::harness::guard_command(&source, &delete)
+            .map_err(CommandError::from)
+            .and_then(|_| {
+                crate::engine::git_writer::GitWriter::delete_branch(&source, &branch, false)
+                    .map(|_| ())
+            });
+        return Some(Reclaimed {
+            kept_because: deleted
+                .as_ref()
+                .err()
+                .map(|why| format!("its branch {branch} was kept: {}", why.message())),
+            branch_deleted: deleted.is_ok(),
+            path,
+            branch,
+            removed: true,
+            cleanup_error,
+        });
+    }
+    Some(Reclaimed {
+        kept_because: Some(format!("its unmerged branch {branch} was kept")),
+        branch_deleted: false,
         path,
         branch,
         removed: true,
@@ -1567,6 +1882,220 @@ mod tests {
         assert!(
             planned_branch.contains("alpha-fork-"),
             "fallback branch must derive from fallback lane: {planned_branch}"
+        );
+    }
+
+    // ---- claimed-run worktree reclamation tests ----
+
+    fn claimed_run(
+        root: &Path,
+        title: &str,
+        run_id: &str,
+        lane: &Path,
+        state: &str,
+    ) -> serde_json::Value {
+        let mut run = unclaimed_run(root, title, run_id, lane);
+        run["owner_id"] = serde_json::json!("native-4242-1000-1");
+        run["state"] = serde_json::json!(state);
+        run
+    }
+
+    fn later_days(days: u64) -> u64 {
+        crate::storage::hygiene::global::current_time() + days * 86_400
+    }
+
+    #[test]
+    fn reclaim_claimed_removes_clean_unlocked_idle_integrated_lane() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = repo_with_cache(dir.path());
+        let made = provision_with(
+            root.to_str().unwrap(),
+            "c1a10001-ok",
+            "Claimed clean lane",
+            false,
+            &with_reader(plenty),
+        )
+        .unwrap();
+        let lane = Path::new(&made.path);
+        let run = claimed_run(&root, "Claimed clean lane", "c1a10001-ok", lane, "exited");
+        let no_procs: crate::storage::stale_worktrees::ProcessesIn<'_> = &|_| Ok(vec![]);
+
+        // reclaim_unshed still ignores claimed runs.
+        assert!(super::reclaim_unshed(&run, &|_| Ok(())).is_none());
+
+        // Recently created (< 1 day) is kept even though clean and integrated.
+        let young = super::reclaim_claimed_with(
+            &run,
+            &|_| Ok(()),
+            no_procs,
+            crate::storage::hygiene::global::current_time(),
+        )
+        .expect("young lane evaluated");
+        assert!(!young.removed, "{}", young.describe());
+        assert!(
+            young.describe().contains("active within"),
+            "{}",
+            young.describe()
+        );
+        assert!(lane.is_dir());
+
+        // Idle >= 1 day is removed along with its integrated branch.
+        let outcome = super::reclaim_claimed_with(&run, &|_| Ok(()), no_procs, later_days(2))
+            .expect("idle integrated lane evaluated");
+        assert!(outcome.removed, "{}", outcome.describe());
+        assert!(outcome.branch_deleted, "{}", outcome.describe());
+        assert!(!lane.exists(), "reclaimed worktree must be removed");
+        let branches = git_text(&root, &["branch", "--list", &made.branch]).unwrap();
+        assert!(
+            branches.trim().is_empty(),
+            "integrated branch left behind: {branches}"
+        );
+    }
+
+    #[test]
+    fn reclaim_claimed_keeps_dirty_active_locked_and_held_lanes() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = repo_with_cache(dir.path());
+        let made = provision_with(
+            root.to_str().unwrap(),
+            "c1a10002-guard",
+            "Guarded lane",
+            false,
+            &with_reader(plenty),
+        )
+        .unwrap();
+        let lane = Path::new(&made.path);
+        let no_procs: crate::storage::stale_worktrees::ProcessesIn<'_> = &|_| Ok(vec![]);
+
+        // HELD states are never reclaimed.
+        for held in ["starting", "running", "unresolved"] {
+            let run = claimed_run(&root, "Guarded lane", "c1a10002-guard", lane, held);
+            assert!(
+                super::reclaim_claimed_with(&run, &|_| Ok(()), no_procs, later_days(10)).is_none(),
+                "HELD state {held} must be skipped"
+            );
+        }
+
+        let run = claimed_run(&root, "Guarded lane", "c1a10002-guard", lane, "exited");
+
+        // Active process via open_files keeps the lane.
+        let open_busy = super::reclaim_claimed_with(
+            &run,
+            &|_| Err(crate::ipc_error::CommandError::plain("lsof busy")),
+            no_procs,
+            later_days(2),
+        )
+        .unwrap();
+        assert!(!open_busy.removed);
+        assert!(
+            open_busy.describe().contains("using it"),
+            "{}",
+            open_busy.describe()
+        );
+
+        // Active process via processes_using or unreadable process table keeps the lane.
+        let busy_procs: crate::storage::stale_worktrees::ProcessesIn<'_> = &|_| Ok(vec![9999]);
+        let proc_busy =
+            super::reclaim_claimed_with(&run, &|_| Ok(()), busy_procs, later_days(2)).unwrap();
+        assert!(!proc_busy.removed);
+        assert!(
+            proc_busy.describe().contains("process(es)"),
+            "{}",
+            proc_busy.describe()
+        );
+
+        let err_procs: crate::storage::stale_worktrees::ProcessesIn<'_> =
+            &|_| Err("procfs unavailable".into());
+        let proc_err =
+            super::reclaim_claimed_with(&run, &|_| Ok(()), err_procs, later_days(2)).unwrap();
+        assert!(!proc_err.removed);
+        assert!(
+            proc_err.describe().contains("process table"),
+            "{}",
+            proc_err.describe()
+        );
+
+        // Locked worktree is kept.
+        git_text(&root, &["worktree", "lock", lane.to_str().unwrap()]).unwrap();
+        let locked =
+            super::reclaim_claimed_with(&run, &|_| Ok(()), no_procs, later_days(2)).unwrap();
+        assert!(!locked.removed);
+        assert!(
+            locked.describe().contains("locked"),
+            "{}",
+            locked.describe()
+        );
+        git_text(&root, &["worktree", "unlock", lane.to_str().unwrap()]).unwrap();
+
+        // Dirty worktree is kept.
+        std::fs::write(lane.join("uncommitted.txt"), "wip\n").unwrap();
+        let dirty =
+            super::reclaim_claimed_with(&run, &|_| Ok(()), no_procs, later_days(2)).unwrap();
+        assert!(!dirty.removed);
+        assert!(
+            dirty.describe().contains("uncommitted"),
+            "{}",
+            dirty.describe()
+        );
+        std::fs::remove_file(lane.join("uncommitted.txt")).unwrap();
+        assert!(lane.is_dir());
+    }
+
+    #[test]
+    fn reclaim_claimed_respects_unmerged_retention_and_keeps_unmerged_branch() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = repo_with_cache(dir.path());
+        let made = provision_with(
+            root.to_str().unwrap(),
+            "c1a10003-unmerged",
+            "Unmerged lane",
+            false,
+            &with_reader(plenty),
+        )
+        .unwrap();
+        let lane = Path::new(&made.path);
+        std::fs::write(lane.join("feature.txt"), "work\n").unwrap();
+        git_text(lane, &["add", "feature.txt"]).unwrap();
+        git_text(
+            lane,
+            &[
+                "-c",
+                "user.name=Workbench Test",
+                "-c",
+                "user.email=workbench@example.invalid",
+                "-c",
+                "commit.gpgsign=false",
+                "commit",
+                "-m",
+                "unmerged work",
+            ],
+        )
+        .unwrap();
+        let run = claimed_run(&root, "Unmerged lane", "c1a10003-unmerged", lane, "failed");
+        let no_procs: crate::storage::stale_worktrees::ProcessesIn<'_> = &|_| Ok(vec![]);
+
+        // At 2 days, unmerged lane is kept (needs 7 days).
+        let kept = super::reclaim_claimed_with(&run, &|_| Ok(()), no_procs, later_days(2)).unwrap();
+        assert!(!kept.removed, "{}", kept.describe());
+        assert!(
+            kept.describe().contains("not integrated"),
+            "{}",
+            kept.describe()
+        );
+
+        // At 8 days, worktree is reclaimed but unmerged branch is preserved.
+        let removed =
+            super::reclaim_claimed_with(&run, &|_| Ok(()), no_procs, later_days(8)).unwrap();
+        assert!(removed.removed, "{}", removed.describe());
+        assert!(
+            !removed.branch_deleted,
+            "unmerged branch must never be deleted"
+        );
+        assert!(!lane.exists());
+        let branches = git_text(&root, &["branch", "--list", &made.branch]).unwrap();
+        assert!(
+            branches.contains(&made.branch),
+            "unmerged branch must remain in git: {branches}"
         );
     }
 }
