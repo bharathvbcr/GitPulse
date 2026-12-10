@@ -17,6 +17,9 @@ fn main() {
     // The constructor removed the display CI started for this test (Xvfb or a
     // headless Weston); put it back before GTK, and before any thread exists.
     hermetic_env::hermetic::restore_desktop_session();
+    // Apply the production software-first Linux WebKitGTK baseline while
+    // single-threaded, before GTK initializes.
+    let _ = waylode_lib::linux_renderer::apply_linux_webkit_defaults(&[]);
     use gtk::glib::variant::ToVariant;
     use gtk::prelude::GtkWindowExt;
     use std::sync::{
@@ -57,8 +60,19 @@ fn main() {
     gtk::init().expect("GTK runtime test requires a display (use xvfb-run)");
     let evaluated = Arc::new(AtomicBool::new(false));
     let observed = evaluated.clone();
+    let terminated = Arc::new(AtomicBool::new(false));
+    let terminated_cb = terminated.clone();
+    let crash_triggered = Arc::new(AtomicBool::new(false));
     let app = tauri::Builder::default()
         .manage(DesktopState::default())
+        .on_web_content_process_terminate(move |webview| {
+            println!(
+                "gtk_runtime: web content process terminated for {:?}",
+                webview.label()
+            );
+            terminated_cb.store(true, Ordering::SeqCst);
+            waylode_lib::desktop::webcrash::on_terminated(webview);
+        })
         .register_uri_scheme_protocol("gtk-migration", |_, _| {
             tauri::http::Response::builder()
                 .header("Content-Type", "text/html; charset=utf-8")
@@ -82,8 +96,27 @@ fn main() {
             .on_document_title_changed(move |window, title| {
                 println!("gtk_runtime: title {title:?}");
                 if title == "GTK migration: λ / 日本語" {
-                    observed.store(true, Ordering::SeqCst);
-                    window.close().expect("close the WebKit window");
+                    if !crash_triggered.swap(true, Ordering::SeqCst) {
+                        println!("gtk_runtime: terminating WebKitGTK web process to verify webcrash recovery");
+                        window
+                            .with_webview(|wv| {
+                                use gtk::glib::object::ObjectType;
+                                extern "C" {
+                                    fn webkit_web_view_terminate_web_process(
+                                        web_view: *mut std::ffi::c_void,
+                                    );
+                                }
+                                let inner = wv.inner();
+                                let ptr = inner.as_ptr() as *mut std::ffi::c_void;
+                                unsafe {
+                                    webkit_web_view_terminate_web_process(ptr);
+                                }
+                            })
+                            .expect("terminate real WebKitGTK web process");
+                    } else {
+                        observed.store(true, Ordering::SeqCst);
+                        window.close().expect("close the WebKit window");
+                    }
                 }
             })
             .build()?;
@@ -138,14 +171,18 @@ fn main() {
     assert_eq!(code, 0, "native event loop exited successfully");
     notified.expect("watchdog still waiting");
     assert!(
+        terminated.load(Ordering::SeqCst),
+        "WebKitGTK web-process-terminated triggered desktop::webcrash::on_terminated"
+    );
+    assert!(
         evaluated.load(Ordering::SeqCst),
-        "WebKit executed JavaScript"
+        "WebKit executed JavaScript after webcrash reload"
     );
     assert!(
         destroyed.load(Ordering::SeqCst),
         "native window was destroyed"
     );
-    println!("gtk_runtime: GLib iterators, WebKit JavaScript, menus, transient window and lifecycle passed");
+    println!("gtk_runtime: GLib iterators, WebKit JavaScript, webcrash recovery, menus, transient window and lifecycle passed");
 }
 
 #[cfg(not(target_os = "linux"))]

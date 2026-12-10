@@ -14,6 +14,7 @@
 //! will not come back is worse than one that comes back slowly.
 
 use std::collections::{HashMap, VecDeque};
+#[cfg(target_os = "macos")]
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
@@ -170,9 +171,11 @@ pub fn on_terminated<R: Runtime>(webview: &Webview<R>) {
 
 /// How far before the termination a Jetsam report may be dated and still be
 /// counted as written for it.
+#[cfg(target_os = "macos")]
 const JETSAM_SLACK_MS: u64 = 15_000;
 
 /// One attribution at a time: a crash storm queues no `log show` processes.
+#[cfg(target_os = "macos")]
 static ATTRIBUTING: AtomicBool = AtomicBool::new(false);
 
 fn wall_ms() -> u64 {
@@ -222,6 +225,7 @@ fn context_json(
 
 /// The attribution record: what the unified log and the diagnostics directory
 /// said, and the footprint samples narrowed to the pid the log named.
+#[cfg(any(target_os = "macos", test))]
 fn evidence_json(
     attribution: &crate::terminal::incident::WebAttribution,
     jetsam: &crate::terminal::incident::JetsamProbe,
@@ -236,6 +240,7 @@ fn evidence_json(
 }
 
 /// The one app-log line for a termination's evidence.
+#[cfg(any(target_os = "macos", test))]
 fn evidence_line(
     label: &str,
     attribution: &crate::terminal::incident::WebAttribution,
@@ -275,9 +280,41 @@ fn evidence_line(
     )
 }
 
+/// Linux termination attribution record carrying WebKitGTK renderer-mode metadata.
+#[cfg(any(target_os = "linux", test))]
+fn linux_evidence_json(
+    renderer: &serde_json::Value,
+    ring: &crate::sysload::webcontent::Dump,
+) -> serde_json::Value {
+    serde_json::json!({
+        "platform": "linux",
+        "renderer": renderer,
+        "webcontent_samples": { "note": ring.note, "lines": ring.lines },
+    })
+}
+
+/// The one app-log line for a Linux WebKitGTK termination.
+#[cfg(any(target_os = "linux", test))]
+fn linux_evidence_line(
+    label: &str,
+    renderer_summary: &str,
+    ring: &crate::sysload::webcontent::Dump,
+) -> String {
+    let samples = if ring.lines.is_empty() {
+        ring.note.clone()
+    } else {
+        format!("{} | {}", ring.note, ring.lines.join(" ; "))
+    };
+    format!(
+        "web content process of '{label}' terminated: {renderer_summary}; footprints: {samples}"
+    )
+}
+
 /// Clears [`ATTRIBUTING`] however the attribution thread ends.
+#[cfg(target_os = "macos")]
 struct Attributing;
 
+#[cfg(target_os = "macos")]
 impl Drop for Attributing {
     fn drop(&mut self) {
         ATTRIBUTING.store(false, Ordering::Release);
@@ -287,6 +324,7 @@ impl Drop for Attributing {
 /// Asks the unified log and the diagnostics directory what killed the content
 /// process, on a supervised thread: `log show` takes seconds and must never
 /// hold the page's reload or the main thread.
+#[cfg(target_os = "macos")]
 fn start_attribution(
     label: String,
     at: Instant,
@@ -341,8 +379,49 @@ fn start_attribution(
     }
 }
 
+/// Emits Linux WebKitGTK renderer-mode metadata on web-process termination
+/// without running macOS-only Jetsam or unified-log queries.
+#[cfg(target_os = "linux")]
+fn start_attribution(
+    label: String,
+    at: Instant,
+    _at_ms: u64,
+    ring: crate::sysload::webcontent::Ring,
+    sessions: Option<crate::terminal::TerminalSessions>,
+) {
+    let dump = ring.dump(at, None);
+    let summary = crate::linux_renderer::renderer_summary();
+    let metadata = crate::linux_renderer::renderer_metadata();
+    log::error!(
+        target: "desktop",
+        "{}",
+        linux_evidence_line(&label, &summary, &dump)
+    );
+    if let Some(sessions) = sessions {
+        let payload = linux_evidence_json(&metadata, &dump);
+        if let Err(error) = crate::supervisor::spawn_once(
+            "webview-crash-attribution",
+            "webview crash attribution",
+            move || {
+                crate::terminal::record_webview_evidence(
+                    &sessions,
+                    "webview_terminated_attribution",
+                    &label,
+                    payload,
+                );
+            },
+        ) {
+            log::warn!(
+                target: "desktop",
+                "linux webview crash metadata was not recorded in the session lifecycle log: {error}"
+            );
+        }
+    }
+}
+
 /// An attribution that never ran is recorded as unavailable, with why, in the
 /// app log and the lifecycle log: never silence, which would read as "no cause".
+#[cfg(target_os = "macos")]
 fn record_unavailable(
     label: &str,
     sessions: Option<&crate::terminal::TerminalSessions>,
@@ -362,6 +441,7 @@ fn record_unavailable(
     }
 }
 
+#[cfg(any(target_os = "macos", test))]
 fn unavailable_json(reason: &str) -> serde_json::Value {
     serde_json::json!({
         "attribution": {
@@ -568,5 +648,26 @@ mod tests {
             .hibernation
             .set_lifecycle(super::super::hibernate::MainWindowLifecycle::Visible);
         assert!(!should_suppress_termination("main", Some(&state)));
+    }
+
+    #[test]
+    fn linux_evidence_carries_renderer_mode_metadata_and_footprints() {
+        let (ring, now) = ring_with(4242);
+        let dump = ring.dump(now, None);
+        let renderer = serde_json::json!({
+            "mode": "software_default",
+            "display_backend": "wayland",
+        });
+        let json = linux_evidence_json(&renderer, &dump);
+        assert_eq!(json["platform"], "linux");
+        assert_eq!(json["renderer"]["mode"], "software_default");
+        assert_eq!(json["renderer"]["display_backend"], "wayland");
+        assert_eq!(
+            json["webcontent_samples"]["lines"][0],
+            "pid 4242, footprint 812.0 MB, cpu 45.0 s at T-4s"
+        );
+        let line = linux_evidence_line("main", "linux renderer=software_default", &dump);
+        assert!(line.contains("linux renderer=software_default"), "{line}");
+        assert!(line.contains("pid 4242"), "{line}");
     }
 }

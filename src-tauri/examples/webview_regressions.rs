@@ -290,6 +290,9 @@ fn main() {
             );
             process::exit(3);
         }
+        // Apply the same software-first WebKitGTK baseline as the desktop binary
+        // while single-threaded, before EventLoop/GTK initializes.
+        let _ = waylode_lib::linux_renderer::apply_linux_webkit_defaults(&[]);
     }
 
     let owned_profile: Option<tempfile::TempDir>;

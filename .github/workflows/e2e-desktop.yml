@@ -155,8 +155,6 @@ jobs:
           unset WAYLAND_DISPLAY
           export GDK_BACKEND=x11
           export NO_AT_BRIDGE=1
-          export WEBKIT_DISABLE_DMABUF_RENDERER=1
-          export LIBGL_ALWAYS_SOFTWARE=1
           xvfb-run -a -s "-screen 0 1440x960x24" dbus-run-session -- \
             cargo test --manifest-path src-tauri/Cargo.toml --locked --features tauri/custom-protocol --test gtk_runtime -- --nocapture
 
@@ -172,8 +170,6 @@ jobs:
           export WAYLAND_DISPLAY="wayland-gitpulse-gtk"
           export GDK_BACKEND=wayland
           export NO_AT_BRIDGE=1
-          export WEBKIT_DISABLE_DMABUF_RENDERER=1
-          export LIBGL_ALWAYS_SOFTWARE=1
           unset DISPLAY
           weston --backend=headless-backend.so --socket="$WAYLAND_DISPLAY" --width=1440 --height=960 --idle-time=0 >"$XDG_RUNTIME_DIR/weston.log" 2>&1 &
           wpid=$!
@@ -221,14 +217,6 @@ jobs:
           unset WAYLAND_DISPLAY
           export GDK_BACKEND=x11
           export NO_AT_BRIDGE=1
-          # WebKitGTK 2.50.4 (Ubuntu 22.04) SIGSEGVs inside AcceleratedBackingStore
-          # on complex harnesses when WEBKIT_DISABLE_DMABUF_RENDERER=1, while setting
-          # =0 alone without a hardware DRM node causes GBM/Skia stalls. Pairing =0
-          # with FORCE_SHM=1, SKIA CPU rendering, and software Mesa GL avoids both.
-          export WEBKIT_DISABLE_DMABUF_RENDERER=0
-          export WEBKIT_DMABUF_RENDERER_FORCE_SHM=1
-          export WEBKIT_SKIA_ENABLE_CPU_RENDERING=1
-          export LIBGL_ALWAYS_SOFTWARE=1
           if [ "$HARNESS_SCOPE" = "all" ]; then
             xvfb-run -a -s "-screen 0 1440x960x24" dbus-run-session -- \
               node scripts/browser-regressions.mjs --native --all
@@ -249,13 +237,6 @@ jobs:
           export WAYLAND_DISPLAY="wayland-gitpulse-ui"
           export GDK_BACKEND=wayland
           export NO_AT_BRIDGE=1
-          # Pair DMABUF=0 with FORCE_SHM=1, Skia CPU rendering, and software Mesa GL
-          # to avoid both the AcceleratedBackingStore SIGSEGV (=1) and headless
-          # GBM/Skia stalls (=0 without DRM node) on WebKitGTK 2.50.4.
-          export WEBKIT_DISABLE_DMABUF_RENDERER=0
-          export WEBKIT_DMABUF_RENDERER_FORCE_SHM=1
-          export WEBKIT_SKIA_ENABLE_CPU_RENDERING=1
-          export LIBGL_ALWAYS_SOFTWARE=1
           unset DISPLAY
           weston --backend=headless-backend.so --socket="$WAYLAND_DISPLAY" --width=1440 --height=960 --idle-time=0 >"$XDG_RUNTIME_DIR/weston.log" 2>&1 &
           wpid=$!
@@ -298,8 +279,6 @@ jobs:
           set -euo pipefail
           unset WAYLAND_DISPLAY
           export NO_AT_BRIDGE=1
-          export WEBKIT_DISABLE_DMABUF_RENDERER=1
-          export LIBGL_ALWAYS_SOFTWARE=1
           export GDK_BACKEND=x11
           xvfb-run -a -s "-screen 0 1440x960x24" dbus-run-session -- \
             node scripts/e2e-driver-smoke.mjs --artifacts .gitpulse/scratch/e2e-linux-x11
@@ -316,8 +295,6 @@ jobs:
           export WAYLAND_DISPLAY="wayland-gitpulse-e2e"
           export GDK_BACKEND=wayland
           export NO_AT_BRIDGE=1
-          export WEBKIT_DISABLE_DMABUF_RENDERER=1
-          export LIBGL_ALWAYS_SOFTWARE=1
           unset DISPLAY
           weston --backend=headless-backend.so --socket="$WAYLAND_DISPLAY" --width=1440 --height=960 --idle-time=0 >"$XDG_RUNTIME_DIR/weston.log" 2>&1 &
           wpid=$!

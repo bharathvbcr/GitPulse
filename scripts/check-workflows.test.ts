@@ -427,13 +427,10 @@ describe("check:workflows", () => {
     expect(linux).toContain("Publish Linux E2E Summary");
     expect(linux).toContain("if-no-files-found: warn");
     expect(linux).toContain("retention-days: 14");
-    // Both Native WebKitGTK UI regression steps pair WEBKIT_DISABLE_DMABUF_RENDERER=0 with FORCE_SHM=1 + Skia CPU rendering
-    // to avoid both the WebKitGTK 2.50.4 AcceleratedBackingStore SIGSEGV and headless GBM/Skia stalls.
-    const linuxUi = linux.slice(linux.indexOf("- name: Native WebKitGTK UI Regressions (X11)"), linux.indexOf("- name: Real-Binary tauri-driver E2E Smoke (X11)"));
-    expect(linuxUi.match(/^\s*export WEBKIT_DISABLE_DMABUF_RENDERER=0\b/gm)).toHaveLength(2);
-    expect(linuxUi.match(/^\s*export WEBKIT_DMABUF_RENDERER_FORCE_SHM=1\b/gm)).toHaveLength(2);
-    expect(linuxUi.match(/^\s*export WEBKIT_SKIA_ENABLE_CPU_RENDERING=1\b/gm)).toHaveLength(2);
-    expect(linuxUi).not.toMatch(/^\s*(?:export\s+)?WEBKIT_DISABLE_DMABUF_RENDERER=1\b/m);
+    // Linux E2E steps rely on the binary's built-in software-first WebKitGTK baseline
+    // rather than injecting external WEBKIT_* or LIBGL_ALWAYS_SOFTWARE overrides.
+    expect(linux).not.toMatch(/^\s*(?:export\s+)?WEBKIT_/m);
+    expect(linux).not.toMatch(/^\s*(?:export\s+)?LIBGL_ALWAYS_SOFTWARE\b/m);
     // Windows multiline cargo build with backslash continuations must run under bash, never pwsh.
     const winBuild = windows.slice(windows.indexOf("- name: Build Desktop App"), windows.indexOf("- name: Native Windows WebView2 Runtime Smoke"));
     expect(winBuild).toContain("shell: bash");

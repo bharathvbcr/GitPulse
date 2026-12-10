@@ -115,6 +115,11 @@ fn main() {
     if let Some(reason) = waylode_lib::mods::safe_mode_requested_in_env_or_args(&args) {
         waylode_lib::mods::set_safe_mode(true, Some(reason));
     }
+    // Single-threaded process startup before `pools::install_async_runtime()`
+    // or GTK initializes: apply the validated Linux WebKitGTK SHM+CPU baseline
+    // unless the caller opted into GPU rendering (and not in safe mode).
+    #[cfg(target_os = "linux")]
+    let _ = waylode_lib::linux_renderer::apply_linux_webkit_defaults(&args);
     waylode_lib::run();
     // The window closing is a normal return, but a `kill` or a logout is not:
     // exiting through `procguard` is what stops that return from overtaking a
