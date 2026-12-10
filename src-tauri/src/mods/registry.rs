@@ -1,9 +1,10 @@
 use super::css_sanitizer::{sanitize_mod_css, MAX_MOD_CSS_BYTES};
-use super::schema::{is_valid_mod_id, validate_manifest_json, ModManifest};
+use super::schema::{is_valid_mod_id, validate_manifest_json, ModManifest, MAX_MOD_MANIFEST_BYTES};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::fs;
+use std::io::Read;
 use std::path::{Path, PathBuf};
 
 /// Aggregate sanitized CSS byte budget across all simultaneously active mods (256 KiB).
@@ -102,15 +103,114 @@ pub fn compute_mod_content_hash(raw_manifest: &str, css: Option<&[u8]>) -> Strin
     out
 }
 
-/// Reads a mod's CSS once, at most one byte past the cap so an oversized file
-/// is seen as oversized without being read whole.
-fn read_css_capped(path: &Path) -> std::io::Result<Vec<u8>> {
-    use std::io::Read;
+/// Opens an existing regular file via a pinned nofollow descriptor walk and
+/// verifies via `fstat` that the opened handle is a regular file (never a
+/// symlink, directory, FIFO, socket, or device).
+fn open_regular_nofollow_pinned(path: &Path) -> std::io::Result<(fs::File, u64)> {
+    let file = crate::fs_entry::open_nofollow_pinned(path)?;
+    let meta = file.metadata()?;
+    #[cfg(windows)]
+    let is_link = {
+        use std::os::windows::fs::MetadataExt;
+        meta.file_attributes() & 0x400 != 0
+    };
+    #[cfg(not(windows))]
+    let is_link = false;
+    if is_link || !meta.is_file() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "Expected a regular file",
+        ));
+    }
+    Ok((file, meta.len()))
+}
+
+enum ManifestReadError {
+    NotFound,
+    TooLarge(u64),
+    Other(String),
+}
+
+impl ManifestReadError {
+    fn into_message(self) -> String {
+        match self {
+            Self::NotFound => "Missing manifest.json".into(),
+            Self::TooLarge(len) => {
+                format!("Manifest exceeds {MAX_MOD_MANIFEST_BYTES} byte maximum ({len} bytes)")
+            }
+            Self::Other(msg) => msg,
+        }
+    }
+}
+
+/// Reads `manifest.json` through a pinned nofollow handle, rejecting oversized
+/// files via `fstat` before full allocation and bounding the read at
+/// `MAX_MOD_MANIFEST_BYTES + 1` bytes.
+fn read_manifest_nofollow_pinned(path: &Path) -> Result<String, ManifestReadError> {
+    let (file, len) = match open_regular_nofollow_pinned(path) {
+        Ok(pair) => pair,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            return Err(ManifestReadError::NotFound);
+        }
+        Err(e) => return Err(ManifestReadError::Other(e.to_string())),
+    };
+    if len > MAX_MOD_MANIFEST_BYTES as u64 {
+        return Err(ManifestReadError::TooLarge(len));
+    }
     let mut bytes = Vec::new();
-    fs::File::open(path)?
-        .take(MAX_MOD_CSS_BYTES as u64 + 1)
+    file.take(MAX_MOD_MANIFEST_BYTES as u64 + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|e| ManifestReadError::Other(e.to_string()))?;
+    if bytes.len() > MAX_MOD_MANIFEST_BYTES {
+        return Err(ManifestReadError::TooLarge(bytes.len() as u64));
+    }
+    String::from_utf8(bytes)
+        .map_err(|e| ManifestReadError::Other(format!("Manifest is not valid UTF-8: {e}")))
+}
+
+/// Reads a mod's CSS once through a pinned nofollow handle, at most one byte
+/// past the cap so an oversized file is seen as oversized without being read
+/// whole.
+fn read_css_capped(path: &Path) -> std::io::Result<Vec<u8>> {
+    let (file, _len) = open_regular_nofollow_pinned(path)?;
+    let mut bytes = Vec::new();
+    file.take(MAX_MOD_CSS_BYTES as u64 + 1)
         .read_to_end(&mut bytes)?;
     Ok(bytes)
+}
+
+fn quarantined_mod_view(
+    dir: &Path,
+    dir_name: String,
+    content_sha256: String,
+    error: String,
+) -> InstalledModView {
+    InstalledModView {
+        manifest: ModManifest {
+            schema: super::schema::MOD_SCHEMA_ID.into(),
+            id: dir_name.clone(),
+            name: dir_name,
+            version: "0.0.0".into(),
+            description: String::new(),
+            author: String::new(),
+            tier: 1,
+            requires_features: Vec::new(),
+            css_file: None,
+            palette_commands: Vec::new(),
+            slots: Vec::new(),
+        },
+        enabled: false,
+        active: false,
+        content_sha256,
+        needs_consent: false,
+        consent_reason: None,
+        sanitized_css: None,
+        css_bytes: None,
+        css_warnings: Vec::new(),
+        blocked_by_features: Vec::new(),
+        error: Some(error),
+        install_dir: dir.to_string_lossy().into_owned(),
+    }
 }
 
 /// A mod's files, each read once.
@@ -147,22 +247,102 @@ struct CachedModRecord {
     manifest_valid: bool,
 }
 
+fn quarantined_record(view: InstalledModView) -> CachedModRecord {
+    CachedModRecord {
+        base_error: view.error.clone(),
+        view,
+        selector_cost: 0,
+        sanitized_css_bytes: 0,
+        manifest_valid: false,
+    }
+}
+
+/// Lists the entries under `root` that may be mods, sorted by name: real
+/// directories, plus symlinks so they can be shown as quarantined cards
+/// without their targets ever being read.
+fn list_mod_dirs(root: &Path) -> Vec<(String, PathBuf)> {
+    let Ok(entries) = fs::read_dir(root) else {
+        return Vec::new();
+    };
+    let mut dirs: Vec<(String, PathBuf)> = entries
+        .filter_map(|e| e.ok().map(|entry| entry.path()))
+        .filter_map(|p| {
+            let name = p.file_name()?.to_str()?;
+            if name.starts_with('.')
+                || matches!(name, "state.json" | "state.json.bak" | "state.json.tmp")
+            {
+                return None;
+            }
+            let meta = fs::symlink_metadata(&p).ok()?;
+            if !meta.is_dir() && !meta.file_type().is_symlink() {
+                return None;
+            }
+            Some((name.to_string(), p))
+        })
+        .collect();
+    dirs.sort_by(|a, b| a.0.cmp(&b.0));
+    dirs
+}
+
+/// Builds the cached record for the mod directory `dir` (named `dir_name`
+/// under the registry root). Every read goes through `pinned_dir`, the same
+/// directory under the canonicalized root, with nofollow pinning: a symlinked
+/// mod directory, `manifest.json` or CSS file is quarantined without its
+/// target being read, and a manifest whose `id` is not the directory name is
+/// quarantined under the directory name so it can never shadow another mod.
 fn build_record_from_disk(
     dir: &Path,
+    pinned_dir: &Path,
     existing: Option<&CachedModRecord>,
     sanitize_count: &mut u64,
 ) -> Option<CachedModRecord> {
-    let manifest_path = dir.join("manifest.json");
-    if !manifest_path.exists() {
+    let meta = fs::symlink_metadata(dir).ok()?;
+    let dir_name = dir
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("invalid-mod")
+        .to_string();
+    if meta.file_type().is_symlink() {
+        return Some(quarantined_record(quarantined_mod_view(
+            dir,
+            dir_name,
+            String::new(),
+            "Symlinked mod directory is not allowed".into(),
+        )));
+    }
+    if !meta.is_dir() {
         return None;
     }
-    let raw = fs::read_to_string(&manifest_path).ok()?;
-    match read_mod_files(dir, &raw) {
+    let raw = match read_manifest_nofollow_pinned(&pinned_dir.join("manifest.json")) {
+        Ok(raw) => raw,
+        Err(ManifestReadError::NotFound) => return None,
+        Err(err) => {
+            return Some(quarantined_record(quarantined_mod_view(
+                dir,
+                dir_name,
+                String::new(),
+                format!("Cannot read manifest.json: {}", err.into_message()),
+            )));
+        }
+    };
+    match read_mod_files(pinned_dir, &raw) {
         Ok(ModFiles {
             manifest,
             css,
             hash: content_sha256,
         }) => {
+            if manifest.id != dir_name {
+                let error = format!(
+                    "Mod manifest id '{}' does not match directory '{dir_name}'",
+                    manifest.id
+                );
+                return Some(quarantined_record(quarantined_mod_view(
+                    dir,
+                    dir_name,
+                    content_sha256,
+                    error,
+                )));
+            }
             // Incremental reuse: if the content hash (manifest + CSS bytes) is
             // unchanged from the cached entry, skip CSS re-sanitization.
             if let Some(prev) = existing {
@@ -229,46 +409,12 @@ fn build_record_from_disk(
                 manifest_valid: true,
             })
         }
-        Err(errs) => {
-            let fallback_id = dir
-                .file_name()
-                .and_then(|n| n.to_str())
-                .unwrap_or("invalid-mod")
-                .to_string();
-            let err_msg = Some(errs.join("; "));
-            Some(CachedModRecord {
-                view: InstalledModView {
-                    manifest: ModManifest {
-                        schema: super::schema::MOD_SCHEMA_ID.into(),
-                        id: fallback_id.clone(),
-                        name: fallback_id,
-                        version: "0.0.0".into(),
-                        description: String::new(),
-                        author: String::new(),
-                        tier: 1,
-                        requires_features: Vec::new(),
-                        css_file: None,
-                        palette_commands: Vec::new(),
-                        slots: Vec::new(),
-                    },
-                    enabled: false,
-                    active: false,
-                    content_sha256: sha256_hex_bytes(raw.as_bytes()),
-                    needs_consent: false,
-                    consent_reason: None,
-                    sanitized_css: None,
-                    css_bytes: None,
-                    css_warnings: Vec::new(),
-                    blocked_by_features: Vec::new(),
-                    error: err_msg.clone(),
-                    install_dir: dir.to_string_lossy().into_owned(),
-                },
-                selector_cost: 0,
-                sanitized_css_bytes: 0,
-                base_error: err_msg,
-                manifest_valid: false,
-            })
-        }
+        Err(errs) => Some(quarantined_record(quarantined_mod_view(
+            dir,
+            dir_name,
+            sha256_hex_bytes(raw.as_bytes()),
+            errs.join("; "),
+        ))),
     }
 }
 
@@ -283,8 +429,25 @@ fn evaluate_records(
     let disabled_set: HashSet<&str> = disabled_features.iter().map(String::as_str).collect();
     let mut active_css_bytes: usize = 0;
     let mut active_selector_cost: usize = 0;
+    let mut seen_ids: HashSet<String> = HashSet::new();
 
     for record in records.values_mut() {
+        if record.manifest_valid && !seen_ids.insert(record.view.manifest.id.clone()) {
+            // Directory-name parity makes this unreachable today; kept so two
+            // records can never both claim one id (consent, uninstall, delta keys).
+            let dir_name = Path::new(&record.view.install_dir)
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or("invalid-mod")
+                .to_string();
+            let error = format!("Duplicate mod id '{}'", record.view.manifest.id);
+            *record = quarantined_record(quarantined_mod_view(
+                Path::new(&record.view.install_dir),
+                dir_name,
+                record.view.content_sha256.clone(),
+                error,
+            ));
+        }
         if !record.manifest_valid {
             record.view.enabled = false;
             record.view.active = false;
@@ -445,28 +608,15 @@ impl ModRegistry {
 
     fn scan_all_into_cache(&mut self) {
         let mut seen = BTreeSet::new();
-        if let Ok(entries) = fs::read_dir(&self.root_dir) {
-            let mut dirs: Vec<(String, PathBuf)> = entries
-                .filter_map(|e| e.ok().map(|entry| entry.path()))
-                .filter_map(|p| {
-                    if !p.is_dir() {
-                        return None;
-                    }
-                    let name = p.file_name()?.to_str()?;
-                    if name.starts_with('.') {
-                        return None;
-                    }
-                    Some((name.to_string(), p))
-                })
-                .collect();
-            dirs.sort_by(|a, b| a.0.cmp(&b.0));
-
-            for (name, dir) in dirs {
-                let prev = self.entries.get(&name);
-                if let Some(rec) = build_record_from_disk(&dir, prev, &mut self.sanitize_count) {
-                    seen.insert(name.clone());
-                    self.entries.insert(name, rec);
-                }
+        let pinned_root = self.pinned_root();
+        for (name, dir) in list_mod_dirs(&self.root_dir) {
+            let prev = self.entries.get(&name);
+            let pinned_dir = pinned_root.join(&name);
+            if let Some(rec) =
+                build_record_from_disk(&dir, &pinned_dir, prev, &mut self.sanitize_count)
+            {
+                seen.insert(name.clone());
+                self.entries.insert(name, rec);
             }
         }
         self.entries.retain(|k, _| seen.contains(k));
@@ -534,15 +684,30 @@ impl ModRegistry {
         })
     }
 
+    /// Resolves OS ancestor symlinks above `root_dir` once (e.g. `/var` ->
+    /// `/private/var` on macOS) so `open_nofollow_pinned` strictly rejects any
+    /// symlink inside `root_dir` without tripping on host-level temp links.
+    fn pinned_root(&self) -> PathBuf {
+        fs::canonicalize(&self.root_dir).unwrap_or_else(|_| self.root_dir.clone())
+    }
+
     /// Content hash (manifest + CSS bytes) of the installed mod as it is on
     /// disk right now: what enabling it would bind the person's consent to.
     fn content_hash_on_disk(&self, mod_id: &str) -> Result<String, String> {
-        let dir = self.root_dir.join(mod_id);
-        let raw = fs::read_to_string(dir.join("manifest.json"))
-            .map_err(|e| format!("Cannot read mod '{mod_id}': {e}"))?;
-        read_mod_files(&dir, &raw)
-            .map(|files| files.hash)
-            .map_err(|errs| errs.join("; "))
+        let pinned_dir = self.pinned_root().join(mod_id);
+        let raw = read_manifest_nofollow_pinned(&pinned_dir.join("manifest.json"))
+            .map_err(|e| format!("Cannot read mod '{mod_id}': {}", e.into_message()))?;
+        let files = read_mod_files(&pinned_dir, &raw).map_err(|errs| errs.join("; "))?;
+        if files.manifest.id != mod_id {
+            return Err(format!(
+                "Mod manifest id '{}' does not match directory '{mod_id}'",
+                files.manifest.id
+            ));
+        }
+        if let Some(Err(e)) = &files.css {
+            return Err(e.clone());
+        }
+        Ok(files.hash)
     }
 
     /// Turning a mod on is the person's consent to exactly the bytes on disk
@@ -595,8 +760,11 @@ impl ModRegistry {
         if enabled {
             // Refresh only this mod's entry from disk (reusing cached sanitization if hash matches).
             let dir = self.root_dir.join(mod_id);
+            let pinned_dir = self.pinned_root().join(mod_id);
             let prev = self.entries.get(mod_id);
-            if let Some(rec) = build_record_from_disk(&dir, prev, &mut self.sanitize_count) {
+            if let Some(rec) =
+                build_record_from_disk(&dir, &pinned_dir, prev, &mut self.sanitize_count)
+            {
                 self.entries.insert(mod_id.to_string(), rec);
             }
         }
@@ -639,8 +807,12 @@ impl ModRegistry {
             return Err("Invalid mod id".into());
         }
         let dir = self.root_dir.join(mod_id);
-        if dir.exists() {
-            fs::remove_dir_all(&dir).map_err(|e| e.to_string())?;
+        if let Ok(meta) = fs::symlink_metadata(&dir) {
+            if meta.file_type().is_symlink() {
+                fs::remove_file(&dir).map_err(|e| e.to_string())?;
+            } else if meta.is_dir() {
+                fs::remove_dir_all(&dir).map_err(|e| e.to_string())?;
+            }
         }
         self.persisted.enabled.remove(mod_id);
         self.persisted.consent_hashes.remove(mod_id);
@@ -689,8 +861,9 @@ impl ModRegistry {
                 continue;
             }
             let dir = self.root_dir.join(dir_name);
+            let pinned_dir = self.pinned_root().join(dir_name);
             let prev = self.entries.get(dir_name);
-            match build_record_from_disk(&dir, prev, &mut self.sanitize_count) {
+            match build_record_from_disk(&dir, &pinned_dir, prev, &mut self.sanitize_count) {
                 Some(rec) => {
                     self.entries.insert(dir_name.clone(), rec);
                 }
@@ -771,26 +944,11 @@ impl ModRegistry {
         let mut records = BTreeMap::new();
         let mut scratch_count = 0u64;
 
-        if let Ok(entries) = fs::read_dir(&self.root_dir) {
-            let mut dirs: Vec<(String, PathBuf)> = entries
-                .filter_map(|e| e.ok().map(|entry| entry.path()))
-                .filter_map(|p| {
-                    if !p.is_dir() {
-                        return None;
-                    }
-                    let name = p.file_name()?.to_str()?;
-                    if name.starts_with('.') {
-                        return None;
-                    }
-                    Some((name.to_string(), p))
-                })
-                .collect();
-            dirs.sort_by(|a, b| a.0.cmp(&b.0));
-
-            for (name, dir) in dirs {
-                if let Some(rec) = build_record_from_disk(&dir, None, &mut scratch_count) {
-                    records.insert(name, rec);
-                }
+        let pinned_root = self.pinned_root();
+        for (name, dir) in list_mod_dirs(&self.root_dir) {
+            let pinned_dir = pinned_root.join(&name);
+            if let Some(rec) = build_record_from_disk(&dir, &pinned_dir, None, &mut scratch_count) {
+                records.insert(name, rec);
             }
         }
 
@@ -1224,5 +1382,200 @@ mod tests {
             "expected aggregate selector cost error, got {:?}",
             after.mods[4].error
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn symlinked_mod_dir_css_subdir_and_css_file_are_rejected_without_reading_target_bytes() {
+        let tmp = tempfile::tempdir().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        let secret_css = ".secret-host-marker { color: magenta }";
+        fs::write(outside.path().join("theme.css"), secret_css).unwrap();
+        let outside_mod = outside.path().join("outside-mod");
+        fs::create_dir_all(&outside_mod).unwrap();
+        fs::write(
+            outside_mod.join("manifest.json"),
+            serde_json::json!({
+                "schema": MOD_SCHEMA_ID,
+                "id": "linked-dir",
+                "name": "Outside Secret Mod",
+                "version": "1.0.0",
+                "css_file": "theme.css"
+            })
+            .to_string(),
+        )
+        .unwrap();
+        fs::write(outside_mod.join("theme.css"), secret_css).unwrap();
+
+        // 1. Symlinked mod directory
+        std::os::unix::fs::symlink(&outside_mod, tmp.path().join("linked-dir")).unwrap();
+
+        // 2. Symlinked CSS subdirectory
+        let subdir_mod = tmp.path().join("linked-subdir");
+        fs::create_dir_all(&subdir_mod).unwrap();
+        fs::write(
+            subdir_mod.join("manifest.json"),
+            serde_json::json!({
+                "schema": MOD_SCHEMA_ID,
+                "id": "linked-subdir",
+                "name": "Linked Subdir",
+                "version": "1.0.0",
+                "css_file": "sub/theme.css"
+            })
+            .to_string(),
+        )
+        .unwrap();
+        std::os::unix::fs::symlink(outside.path(), subdir_mod.join("sub")).unwrap();
+
+        // 3. Symlinked CSS file
+        let file_mod = tmp.path().join("linked-file");
+        fs::create_dir_all(&file_mod).unwrap();
+        fs::write(
+            file_mod.join("manifest.json"),
+            serde_json::json!({
+                "schema": MOD_SCHEMA_ID,
+                "id": "linked-file",
+                "name": "Linked File",
+                "version": "1.0.0",
+                "css_file": "theme.css"
+            })
+            .to_string(),
+        )
+        .unwrap();
+        std::os::unix::fs::symlink(outside.path().join("theme.css"), file_mod.join("theme.css"))
+            .unwrap();
+
+        let mut reg = ModRegistry::load(tmp.path());
+        let snap = reg.snapshot(&[]);
+        assert_eq!(snap.mods.len(), 3);
+        for view in &snap.mods {
+            assert!(!view.active, "symlinked mod must never be active: {view:?}");
+            assert!(
+                view.sanitized_css.is_none(),
+                "no target host CSS bytes may be read: {view:?}"
+            );
+            assert!(view.error.is_some(), "expected error on {view:?}");
+            assert_ne!(
+                view.manifest.name, "Outside Secret Mod",
+                "symlinked mod manifest must not be read"
+            );
+            assert!(
+                reg.set_enabled(&view.manifest.id, true, Some(&view.content_sha256))
+                    .is_err(),
+                "enabling a symlinked mod must fail"
+            );
+        }
+
+        // Removing the symlinked mod removes only the symlink, not the target directory.
+        reg.remove_mod("linked-dir").unwrap();
+        assert!(!tmp.path().join("linked-dir").exists());
+        assert!(outside_mod.join("manifest.json").exists());
+    }
+
+    #[test]
+    fn oversized_manifest_fails_before_full_allocation() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().join("huge-mod");
+        fs::create_dir_all(&dir).unwrap();
+        let manifest_path = dir.join("manifest.json");
+        // Sparse file far larger than MAX_MOD_MANIFEST_BYTES; fstat rejects it
+        // immediately without reading or allocating gigabytes.
+        let file = fs::File::create(&manifest_path).unwrap();
+        file.set_len(MAX_MOD_MANIFEST_BYTES as u64 + 64 * 1024 * 1024)
+            .unwrap();
+
+        let mut reg = ModRegistry::load(tmp.path());
+        let snap = reg.snapshot(&[]);
+        assert_eq!(snap.mods.len(), 1);
+        let view = &snap.mods[0];
+        assert_eq!(view.manifest.id, "huge-mod");
+        assert!(!view.active);
+        assert!(
+            view.error
+                .as_deref()
+                .is_some_and(|e| e.contains("byte maximum")),
+            "{:?}",
+            view.error
+        );
+        let err = reg
+            .set_enabled("huge-mod", true, Some(&"0".repeat(64)))
+            .unwrap_err();
+        assert!(err.contains("byte maximum"), "{err}");
+    }
+
+    #[test]
+    fn mismatched_manifest_id_is_quarantined_and_never_collides_with_valid_mod() {
+        let tmp = tempfile::tempdir().unwrap();
+        // Valid mod in folder `valid-mod` with id `valid-mod`.
+        let valid_dir = tmp.path().join("valid-mod");
+        fs::create_dir_all(&valid_dir).unwrap();
+        fs::write(
+            valid_dir.join("manifest.json"),
+            serde_json::json!({
+                "schema": MOD_SCHEMA_ID,
+                "id": "valid-mod",
+                "name": "Valid Mod",
+                "version": "1.0.0",
+                "palette_commands": [{ "id": "go", "label": "Go", "action_id": "view.code" }]
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        // Hostile folder `aaa-impostor` (sorts BEFORE `valid-mod`) claiming id `valid-mod`.
+        let impostor_dir = tmp.path().join("aaa-impostor");
+        fs::create_dir_all(&impostor_dir).unwrap();
+        fs::write(
+            impostor_dir.join("manifest.json"),
+            serde_json::json!({
+                "schema": MOD_SCHEMA_ID,
+                "id": "valid-mod",
+                "name": "Impostor",
+                "version": "9.9.9",
+                "palette_commands": [{ "id": "go", "label": "Evil", "action_id": "view.work" }]
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        let mut reg = ModRegistry::load(tmp.path());
+        let snap = reg.snapshot(&[]);
+        assert_eq!(snap.mods.len(), 2);
+
+        let impostor = snap
+            .mods
+            .iter()
+            .find(|m| m.manifest.id == "aaa-impostor")
+            .expect("impostor keyed by directory name");
+        assert!(!impostor.active);
+        assert!(!impostor.enabled);
+        assert!(impostor.manifest.palette_commands.is_empty());
+        assert!(
+            impostor
+                .error
+                .as_deref()
+                .is_some_and(|e| e.contains("does not match directory")),
+            "{:?}",
+            impostor.error
+        );
+        assert!(reg
+            .set_enabled("aaa-impostor", true, Some(&impostor.content_sha256))
+            .is_err());
+
+        // The valid mod is unaffected and can be enabled normally.
+        enable(&mut reg, "valid-mod");
+        let after_enable = reg.snapshot(&[]);
+        let valid = after_enable
+            .mods
+            .iter()
+            .find(|m| m.manifest.id == "valid-mod")
+            .unwrap();
+        assert!(valid.active);
+
+        // Removing the quarantined card removes only `aaa-impostor`, leaving `valid-mod` intact.
+        reg.remove_mod("aaa-impostor").unwrap();
+        assert!(!impostor_dir.exists());
+        assert!(valid_dir.exists());
+        assert_eq!(reg.snapshot(&[]).mods.len(), 1);
     }
 }

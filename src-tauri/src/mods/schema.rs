@@ -273,6 +273,15 @@ pub fn validate_manifest_value(val: &Value) -> Result<ModManifest, Vec<String>> 
     if manifest.palette_commands.len() > MAX_PALETTE_COMMANDS {
         errors.push("Too many palette_commands".into());
     }
+    let mut seen_cmd_ids = std::collections::HashSet::new();
+    for cmd in &manifest.palette_commands {
+        let trimmed = cmd.id.trim();
+        if trimmed.is_empty() {
+            errors.push("Palette command id must not be empty".into());
+        } else if !seen_cmd_ids.insert(trimmed) {
+            errors.push(format!("Duplicate palette_commands id '{}'", cmd.id));
+        }
+    }
     if manifest.slots.len() > MAX_SLOTS {
         errors.push("Too many slot contributions".into());
     }
@@ -598,5 +607,30 @@ mod tests {
         assert!(joined.contains("bad-prog-neg"), "{joined}");
         assert!(joined.contains("bad-prog-max"), "{joined}");
         assert!(joined.contains("bad-prog-over"), "{joined}");
+    }
+
+    #[test]
+    fn rejects_empty_and_duplicate_palette_command_ids() {
+        let dup_cmds = serde_json::json!({
+            "schema": MOD_SCHEMA_ID,
+            "id": "dup-cmds",
+            "name": "Dup Commands",
+            "version": "1.0.0",
+            "palette_commands": [
+                { "id": "go", "label": "Go 1", "action_id": "view.code" },
+                { "id": "go", "label": "Go 2", "action_id": "view.work" },
+                { "id": "   ", "label": "Blank", "action_id": "view.history" }
+            ]
+        });
+        let errs = validate_manifest_value(&dup_cmds).unwrap_err();
+        let joined = errs.join("\n");
+        assert!(
+            joined.contains("Duplicate palette_commands id 'go'"),
+            "{joined}"
+        );
+        assert!(
+            joined.contains("Palette command id must not be empty"),
+            "{joined}"
+        );
     }
 }

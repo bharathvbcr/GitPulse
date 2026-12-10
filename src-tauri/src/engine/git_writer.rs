@@ -437,6 +437,10 @@ pub struct CloneOptions {
     /// files stay as pointer files. For a clone whose content is untrusted and
     /// only read, such as a mod.
     pub skip_lfs_smudge: bool,
+    /// Disable symlink materialization during clone (`-c core.symlinks=false`).
+    pub disable_symlinks: bool,
+    /// Fetch objects without checking out a working tree (`--no-checkout`).
+    pub no_checkout: bool,
 }
 
 /// Deepest history a shallow clone may ask for; deeper is a full clone.
@@ -475,6 +479,12 @@ impl CloneOptions {
         }
         if self.recurse_submodules {
             argv.push("--recurse-submodules".to_string());
+        }
+        if self.disable_symlinks {
+            argv.extend(["-c".to_string(), "core.symlinks=false".to_string()]);
+        }
+        if self.no_checkout {
+            argv.push("--no-checkout".to_string());
         }
         argv.push("--".to_string());
         argv
@@ -12986,6 +12996,35 @@ mod tests {
         assert_eq!(options.child_env(), vec![("GIT_LFS_SKIP_SMUDGE", "1")]);
         // The option is not part of git's argv: it travels as environment.
         assert_eq!(options.argv(), CloneOptions::default().argv());
+    }
+
+    #[test]
+    fn clone_options_emits_disable_symlinks_and_no_checkout_when_requested() {
+        assert_eq!(
+            CloneOptions::default().argv(),
+            ["clone", "--progress", "--"]
+        );
+        let options = CloneOptions {
+            depth: Some(1),
+            disable_symlinks: true,
+            no_checkout: true,
+            skip_lfs_smudge: true,
+            ..CloneOptions::default()
+        };
+        assert_eq!(
+            options.argv(),
+            [
+                "clone",
+                "--progress",
+                "--depth",
+                "1",
+                "-c",
+                "core.symlinks=false",
+                "--no-checkout",
+                "--",
+            ]
+        );
+        assert_eq!(options.child_env(), vec![("GIT_LFS_SKIP_SMUDGE", "1")]);
     }
 
     #[test]
