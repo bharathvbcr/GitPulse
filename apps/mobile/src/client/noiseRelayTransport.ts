@@ -2,8 +2,16 @@ import {
   WaylodeCrypto,
   assertNoRawKeyMaterial,
 } from "@waylode/crypto";
-import type { OuterFrame, SignedRevocationList } from "../protocol/types";
 import type {
+  OuterFrame,
+  SignedRevocationList,
+  SteeringConfirmReq,
+  SteeringConfirmResp,
+  SteeringPreviewReq,
+  SteeringPreviewResp,
+} from "../protocol/types";
+import type {
+  ConnectionState,
   ControlPlaneTransport,
   EncryptedTunnelSocket,
 } from "./ControlPlaneClient";
@@ -54,6 +62,18 @@ export interface NoiseRelayTransportOptions {
   readonly fetchImpl?: RelayFetchImpl;
   readonly crypto?: NoiseRelayCryptoFacade;
   readonly now?: () => number;
+  readonly requestTimeoutMs?: number;
+}
+
+export class TunnelDisconnectedError extends Error {
+  public readonly code = "TUNNEL_DISCONNECTED" as const;
+  public readonly connectionState: ConnectionState;
+
+  constructor(message: string, connectionState: ConnectionState = "disconnected") {
+    super(message);
+    this.name = "TunnelDisconnectedError";
+    this.connectionState = connectionState;
+  }
 }
 
 export class RelayHttpError extends Error {
@@ -268,8 +288,78 @@ export function createNoiseRelayTransport(
   const crypto = (options.crypto ?? WaylodeCrypto) as NoiseRelayCryptoFacade;
   const createRawSocket = options.createRawSocket ?? defaultCreateRawSocket;
   const now = options.now ?? (() => Date.now());
+  const requestTimeoutMs = options.requestTimeoutMs ?? 15_000;
   const httpBase = toHttpBaseUrl(options.relayBaseUrl);
   const wsOrigin = toWsOrigin(options.relayBaseUrl);
+
+  let activeTunnel: {
+    sendEncryptedEvent(payload: Record<string, unknown>): void;
+    isReady(): boolean;
+  } | null = null;
+
+  const pendingPreviews = new Map<
+    string,
+    {
+      resolve: (resp: SteeringPreviewResp) => void;
+      reject: (err: Error) => void;
+      timer: ReturnType<typeof setTimeout>;
+    }
+  >();
+
+  const pendingConfirms = new Map<
+    string,
+    {
+      resolve: (resp: SteeringConfirmResp) => void;
+      reject: (err: Error) => void;
+      timer: ReturnType<typeof setTimeout>;
+    }
+  >();
+
+  function rejectAllPendingTunnelRequests(reason: string): void {
+    const err = new TunnelDisconnectedError(reason, "disconnected");
+    for (const [reqId, pending] of pendingPreviews.entries()) {
+      clearTimeout(pending.timer);
+      pendingPreviews.delete(reqId);
+      pending.reject(err);
+    }
+    for (const [reqId, pending] of pendingConfirms.entries()) {
+      clearTimeout(pending.timer);
+      pendingConfirms.delete(reqId);
+      pending.reject(err);
+    }
+  }
+
+  function settlePendingFromInbound(decodedJson: string): void {
+    let parsed: unknown;
+    try {
+      parsed = JSON.parse(decodedJson);
+    } catch {
+      return;
+    }
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return;
+    const rec = parsed as Record<string, unknown>;
+    if (rec.type === "steering_preview_resp") {
+      const resp = (rec.payload ?? rec.resp) as SteeringPreviewResp | undefined;
+      if (resp?.request_id) {
+        const pending = pendingPreviews.get(resp.request_id);
+        if (pending) {
+          clearTimeout(pending.timer);
+          pendingPreviews.delete(resp.request_id);
+          pending.resolve(resp);
+        }
+      }
+    } else if (rec.type === "steering_confirm_resp") {
+      const resp = (rec.payload ?? rec.resp) as SteeringConfirmResp | undefined;
+      if (resp?.request_id) {
+        const pending = pendingConfirms.get(resp.request_id);
+        if (pending) {
+          clearTimeout(pending.timer);
+          pendingConfirms.delete(resp.request_id);
+          pending.resolve(resp);
+        }
+      }
+    }
+  }
 
   async function fetchJson<TResponse>(
     method: "GET" | "POST" | "PUT" | "DELETE",
@@ -320,12 +410,86 @@ export function createNoiseRelayTransport(
         code,
       );
     }
+    if (resp.status === 204) {
+      return undefined as TResponse;
+    }
     return (await resp.json()) as TResponse;
+  }
+
+  async function previewSteering(req: SteeringPreviewReq): Promise<SteeringPreviewResp> {
+    if (!activeTunnel || !activeTunnel.isReady()) {
+      throw new TunnelDisconnectedError(
+        "Cannot preview steering route while Noise IK tunnel is disconnected.",
+        "disconnected",
+      );
+    }
+    return new Promise<SteeringPreviewResp>((resolve, reject) => {
+      const timer = setTimeout(() => {
+        pendingPreviews.delete(req.request_id);
+        reject(
+          new Error(
+            `Timed out waiting for host steering_preview_resp (${req.request_id}).`,
+          ),
+        );
+      }, requestTimeoutMs);
+      pendingPreviews.set(req.request_id, { resolve, reject, timer });
+      try {
+        activeTunnel!.sendEncryptedEvent({
+          type: "steering_preview_req",
+          ...req,
+        });
+      } catch (err) {
+        clearTimeout(timer);
+        pendingPreviews.delete(req.request_id);
+        reject(err instanceof Error ? err : new Error(String(err)));
+      }
+    });
+  }
+
+  async function confirmSteering(req: SteeringConfirmReq): Promise<SteeringConfirmResp> {
+    if (!activeTunnel || !activeTunnel.isReady()) {
+      throw new TunnelDisconnectedError(
+        "Cannot send steering confirmation while Noise IK tunnel is disconnected.",
+        "disconnected",
+      );
+    }
+    return new Promise<SteeringConfirmResp>((resolve, reject) => {
+      const timer = setTimeout(() => {
+        pendingConfirms.delete(req.request_id);
+        reject(
+          new Error(
+            `Timed out waiting for host steering_confirm_resp (${req.request_id}).`,
+          ),
+        );
+      }, requestTimeoutMs);
+      pendingConfirms.set(req.request_id, { resolve, reject, timer });
+      try {
+        activeTunnel!.sendEncryptedEvent({
+          type: "steering_confirm_req",
+          ...req,
+        });
+      } catch (err) {
+        clearTimeout(timer);
+        pendingConfirms.delete(req.request_id);
+        reject(err instanceof Error ? err : new Error(String(err)));
+      }
+    });
+  }
+
+  async function revokeDevice(deviceId: string): Promise<void> {
+    const trimmed = deviceId.trim();
+    if (!trimmed) {
+      throw new Error("Device revocation requires a non-empty device_id.");
+    }
+    await fetchJson<void>("DELETE", `/v1/devices/${encodeURIComponent(trimmed)}`);
   }
 
   return {
     protocol: "noise_ik_gptf_v1",
     fetchJson,
+    previewSteering,
+    confirmSteering,
+    revokeDevice,
 
     connectEncrypted(urlOrUri: string, extraHeaders?: Record<string, string>): EncryptedTunnelSocket {
       let openHandler: (() => void) | null = null;
@@ -349,11 +513,15 @@ export function createNoiseRelayTransport(
         }
         if (closed) return;
         closed = true;
-        const activeTunnel = tunnelSessionId;
+        const activeTunnelId = tunnelSessionId;
         tunnelSessionId = null;
         tunnelReady = false;
-        if (activeTunnel) {
-          void crypto.tunnelClose(activeTunnel).catch(() => {});
+        if (activeTunnel === tunnelHandle) {
+          activeTunnel = null;
+          rejectAllPendingTunnelRequests(`Tunnel closed (${code}: ${reason}).`);
+        }
+        if (activeTunnelId) {
+          void crypto.tunnelClose(activeTunnelId).catch(() => {});
         }
         rawWs?.close(code, reason);
         rawWs = null;
@@ -548,6 +716,7 @@ export function createNoiseRelayTransport(
                 assertNoRawKeyMaterial(res, "tunnelHandshakeComplete");
                 if (closed) return;
                 tunnelReady = true;
+                activeTunnel = tunnelHandle;
                 openHandler?.();
                 await flushOutbound();
               })
@@ -585,7 +754,9 @@ export function createNoiseRelayTransport(
               .tunnelDecrypt(tunnelSessionId, frame.ciphertext_b64)
               .then((ptB64) => {
                 if (!closed) {
-                  messageHandler?.({ data: base64ToUtf8(ptB64) });
+                  const decoded = base64ToUtf8(ptB64);
+                  settlePendingFromInbound(decoded);
+                  messageHandler?.({ data: decoded });
                 }
               })
               .catch((err) => {
@@ -613,11 +784,17 @@ export function createNoiseRelayTransport(
         };
 
         socket.onclose = (ev) => {
-          const activeTunnel = tunnelSessionId;
+          const activeTunnelId = tunnelSessionId;
           tunnelSessionId = null;
           tunnelReady = false;
-          if (activeTunnel) {
-            void crypto.tunnelClose(activeTunnel).catch(() => {});
+          if (activeTunnel === tunnelHandle) {
+            activeTunnel = null;
+            rejectAllPendingTunnelRequests(
+              `Tunnel closed (${ev.code}: ${ev.reason ?? ""}).`,
+            );
+          }
+          if (activeTunnelId) {
+            void crypto.tunnelClose(activeTunnelId).catch(() => {});
           }
           if (!closed) {
             closed = true;
@@ -632,21 +809,39 @@ export function createNoiseRelayTransport(
         }
       });
 
-      return {
+      const tunnelHandle = {
         sendEncryptedEvent(payload: Record<string, unknown>) {
-          if (closed) return;
+          if (closed) {
+            throw new TunnelDisconnectedError(
+              "Cannot send encrypted event on a closed Noise IK tunnel.",
+              "disconnected",
+            );
+          }
           pendingOutbound.push(JSON.stringify(payload));
           if (rawWs && tunnelReady && tunnelSessionId) {
             void flushOutbound().catch((err) => errorHandler?.(err));
           }
         },
+        isReady() {
+          return !closed && tunnelReady && Boolean(tunnelSessionId) && Boolean(rawWs);
+        },
+      };
+
+      return {
+        sendEncryptedEvent(payload: Record<string, unknown>) {
+          tunnelHandle.sendEncryptedEvent(payload);
+        },
         close(code?: number, reason?: string) {
           closed = true;
-          const activeTunnel = tunnelSessionId;
+          const activeTunnelId = tunnelSessionId;
           tunnelSessionId = null;
           tunnelReady = false;
-          if (activeTunnel) {
-            void crypto.tunnelClose(activeTunnel).catch(() => {});
+          if (activeTunnel === tunnelHandle) {
+            activeTunnel = null;
+            rejectAllPendingTunnelRequests(`Tunnel closed by client (${code ?? 1000}).`);
+          }
+          if (activeTunnelId) {
+            void crypto.tunnelClose(activeTunnelId).catch(() => {});
           }
           rawWs?.close(code, reason);
           rawWs = null;
