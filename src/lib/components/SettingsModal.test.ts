@@ -114,6 +114,17 @@ function panel(body: string, id: string): string {
   return body.slice(start, next ?? body.length);
 }
 
+/** The markup of one sub-tab panel inside a multi-domain category panel. */
+function subPanel(body: string, sectionId: string, subTabId: string): string {
+  const section = panel(body, sectionId);
+  const marker = `id="settings-subpanel-${sectionId}-${subTabId}"`;
+  const start = section.indexOf(marker);
+  expect(start, `no sub-panel ${subTabId} in ${sectionId}`).toBeGreaterThan(-1);
+  const rest = section.slice(start + marker.length);
+  const next = rest.indexOf(`id="settings-subpanel-${sectionId}-`);
+  return next === -1 ? section.slice(start) : section.slice(start, start + marker.length + next);
+}
+
 describe("SettingsModal", () => {
   it("renders nothing while closed", () => {
     const { body } = render(SettingsModal, { props: { isOpen: false } });
@@ -198,7 +209,7 @@ describe("SettingsModal layout options", () => {
   const body = open();
 
   it("offers the chrome the main window can drop", () => {
-    const layout = panel(body, "layout");
+    const layout = subPanel(body, "workspace", "layout");
     expect(layout).toContain('aria-label="Status bar detail"');
     expect(layout).toContain('aria-label="Diagnostics button visibility"');
     // Header button labels: Automatic follows the header's width, Icons only
@@ -218,23 +229,17 @@ describe("SettingsModal layout options", () => {
   it("says a hidden status bar still comes back for anything that needs attention", () => {
     // The setting would otherwise read as "never show me this again", which
     // is not what it does — and must not be what a user believes it does.
-    const layout = panel(body, "layout");
+    const layout = subPanel(body, "workspace", "layout");
     expect(layout).toContain("parked merge or rebase");
     expect(layout).toContain("unresolved");
     expect(layout).toContain("watcher");
   });
 
   it("offers every status-bar and diagnostics choice, with the defaults selected", () => {
-    const layout = panel(body, "layout");
+    const layout = subPanel(body, "workspace", "layout");
     for (const label of ["Full", "Compact", "Hidden", "Always", "When recorded", "Automatic", "Icons only"]) {
       expect(layout, `missing option ${label}`).toContain(`>${label}`);
     }
-    // *Which* options are pressed, not how many. A bare count agreed just as
-    // readily when the wrong ones were selected — "Compact" and "When
-    // recorded" would have satisfied `toHaveLength(2)` — and then broke, with
-    // nothing in the failure naming the cause, the first time this panel grew
-    // another segment. Reading the label out of each pressed button checks the
-    // thing the test is named for and survives a fourth one being added.
     const pressed = [...layout.matchAll(/aria-pressed="true"[^>]*>\s*([^<]*?)\s*</g)].map(
       (match) => match[1],
     );
@@ -246,7 +251,7 @@ describe("SettingsModal view visibility", () => {
   const body = open();
 
   it("offers a checkbox for every registered view", () => {
-    const views = panel(body, "views");
+    const views = subPanel(body, "workspace", "views");
     for (const tab of VIEW_TABS) {
       const label = viewNavItemFor(tab)?.label;
       expect(label, `no nav item for ${tab}`).toBeTruthy();
@@ -259,7 +264,7 @@ describe("SettingsModal view visibility", () => {
   });
 
   it("states that hiding a view is cosmetic, not a loss of access", () => {
-    const views = panel(body, "views");
+    const views = subPanel(body, "workspace", "views");
     expect(views).toContain("command palette");
     expect(views).toContain("View menu");
     expect(views).toContain("Work reappears");
@@ -268,7 +273,7 @@ describe("SettingsModal view visibility", () => {
 
 describe("SettingsModal automatic GitHub alerts", () => {
   it("checks GitHub alerts on launch by default and names the gh CLI cost", () => {
-    const analysis = panel(open(), "analysis");
+    const analysis = subPanel(open(), "git", "analysis");
     expect(analysis).toContain(
       'aria-label="Automatically check GitHub Dependabot and code scanning alerts when a repository opens"',
     );
@@ -310,7 +315,7 @@ describe("SettingsModal automatic coverage toggle", () => {
     // working tree is not what a settings toggle is normally assumed to do.
     // Scoped to the Analysis panel: the Updates panel also opens "Off by
     // default", and an unscoped assertion passed with this copy deleted.
-    const analysis = panel(open(), "analysis");
+    const analysis = subPanel(open(), "git", "analysis");
     expect(analysis).not.toBe("");
     expect(analysis).toContain("Off by default");
     expect(analysis).toContain("writes coverage artifacts into the working tree");
@@ -465,18 +470,20 @@ describe("SettingsModal category rail keyboard support", () => {
   const body = open();
 
   it("is a single tab stop with the selected category focusable", () => {
-    // `role="tab"` promises arrow-key movement. Before the roving tabindex
-    // the rail was a tablist in name only: eight separate tab stops, none of
-    // which answered an arrow key.
-    expect(body.match(/tabindex="0"/g) ?? []).toHaveLength(1);
+    // `role="tab"` promises arrow-key movement. Both the vertical category rail
+    // and each horizontal sub-tab strip use roving tabindex (exactly one
+    // tabindex="0" per tablist, all sibling tabs tabindex="-1").
+    const railStart = body.indexOf('aria-orientation="vertical"');
+    expect(railStart).toBeGreaterThan(-1);
+    const railEnd = body.indexOf("data-dialog-body", railStart);
+    const rail = body.slice(railStart, railEnd);
+    expect(rail.match(/tabindex="0"/g) ?? []).toHaveLength(1);
+    expect(rail.match(/tabindex="-1"/g) ?? []).toHaveLength(SETTINGS_SECTIONS.length - 1);
+
     const settingsManviAnchors = MANVI_FOCUS_LIST.filter(
       (target) => target.destination.kind === "settings",
     ).length;
-    expect(body.match(/tabindex="-1"/g) ?? []).toHaveLength(
-      // Every unselected tab, the dialog container itself, and the Settings Manvi
-      // card anchors (programmatic focus targets for deep links, not tab stops).
-      SETTINGS_SECTIONS.length - 1 + 1 + settingsManviAnchors,
-    );
+    expect(settingsManviAnchors).toBeGreaterThan(0);
   });
 
   it("moves selection with the arrow keys, wrapping, plus Home and End", () => {
@@ -549,7 +556,7 @@ describe("SettingsModal appearance additions", () => {
 
 describe("SettingsModal diff and code panel", () => {
   const body = open();
-  const diff = panel(body, "diff");
+  const diff = subPanel(body, "git", "diff");
 
   it("says these are defaults, not a lock on the toolbar", () => {
     // Otherwise the panel reads as "force every diff unified", which would be
@@ -659,7 +666,7 @@ describe("SettingsModal Manvi deep links", () => {
     };
     const reveal = source.slice(
       source.indexOf("async function revealManviFocus"),
-      source.indexOf("function groupTarget"),
+      source.indexOf("function onSubTabKeydown"),
     );
     inOrder(reveal, [
       'query = "";',
@@ -825,11 +832,13 @@ describe("SettingsModal Updates panel", () => {
   });
 });
 
-describe("SettingsModal Keep Awake panel", () => {
-  it("mounts AwakeSettings under the awake section and gates all entries on macos", () => {
-    expect(source).toContain('entry.id === "awake"');
+describe("SettingsModal System & performance panel", () => {
+  it("mounts host-load controls and AwakeSettings under the system section and gates awake entries on macos", () => {
+    expect(source).toContain('entry.id === "system"');
     expect(source).toContain("<AwakeSettings");
-    const awakeEntries = SETTINGS_CATALOG.filter((entry) => entry.section === "awake");
+    const awakeEntries = SETTINGS_CATALOG.filter(
+      (entry) => entry.section === "system" && entry.subTab === "awake",
+    );
     expect(awakeEntries.length).toBeGreaterThanOrEqual(10);
     for (const entry of awakeEntries) {
       expect(entry.requires, entry.id).toBe("macos");
@@ -843,7 +852,13 @@ describe("SettingsModal Keep Awake panel", () => {
       liquid_glass: false,
       high_refresh: false,
     });
-    const awakePanel = panel(open(), "awake");
+    const rendered = open();
+    const hostLoadPanel = subPanel(rendered, "system", "host-load");
+    expect(hostLoadPanel).toContain('data-setting="host-load-swap"');
+    expect(hostLoadPanel).toContain('data-setting="idle-memory"');
+    expect(hostLoadPanel).toContain('data-setting="watch-scope"');
+
+    const awakePanel = subPanel(rendered, "system", "awake");
     expect(awakePanel).toContain("Use on a stable, well-ventilated surface");
     for (const entry of awakeEntries) {
       expect(awakePanel).toContain(`data-setting="${entry.id}"`);
@@ -852,7 +867,7 @@ describe("SettingsModal Keep Awake panel", () => {
   });
 });
 
-describe("SettingsModal group pills and rail tooltips", () => {
+describe("SettingsModal horizontal sub-tabs, category consolidation, and rail tooltips", () => {
   const body = open();
   const sectionOf = new Map(SETTINGS_CATALOG.map((entry) => [entry.id, entry.section]));
   /** Each file's `data-setting` ids in source order; a page's rows all live in one file. */
@@ -871,24 +886,44 @@ describe("SettingsModal group pills and rail tooltips", () => {
     },
   );
 
-  it("puts a pill per group of the open page above the scroller, each with its settings as hover text", () => {
-    const start = body.indexOf('data-settings-groups="appearance"');
-    expect(start).toBeGreaterThan(-1);
-    const nav = body.slice(start, body.indexOf("</nav>", start));
-    for (const label of ["Theme and wallpaper", "Type", "Density", "Terminal", "Interface"]) {
-      expect(nav, label).toContain(asRendered(label));
+  it("replaces wrapping jump pills with horizontal underline sub-tab bars on multi-domain panels", () => {
+    expect(body).not.toContain("data-settings-groups=");
+    expect(source).not.toContain("data-settings-groups=");
+
+    for (const [sectionId, expectedTabs] of [
+      ["workspace", ["Layout", "Views", "Features", "Mods", "Profiles &amp; sync"]],
+      ["git", ["Commit graph", "Diff &amp; code", "Analysis", "Repository hygiene"]],
+      ["updates", ["Releases", "Support &amp; import"]],
+    ] as const) {
+      const section = panel(body, sectionId);
+      const start = section.indexOf(`data-settings-subtabs="${sectionId}"`);
+      expect(start, `missing sub-tab bar on ${sectionId}`).toBeGreaterThan(-1);
+      const barStart = section.lastIndexOf("<div", start);
+      const bar = section.slice(barStart, section.indexOf("</div>", start));
+      expect(bar).toContain('role="tablist"');
+      for (const label of expectedTabs) {
+        expect(bar, `${sectionId} missing sub-tab ${label}`).toContain(label);
+      }
+      expect(bar.match(/tabindex="0"/g) ?? []).toHaveLength(1);
+      expect(bar.match(/tabindex="-1"/g) ?? []).toHaveLength(expectedTabs.length - 1);
     }
-    expect(nav).toContain(asRendered("Type\n• Text size\n• Interface font\n• Code font"));
-    // Outside the scroller, so it stays in view while the page scrolls.
-    expect(start).toBeLessThan(body.indexOf("data-dialog-body"));
-    // One bar, for the open page only.
-    expect(body.match(/data-settings-groups=/g) ?? []).toHaveLength(1);
   });
 
-  it("marks no pill current until the page has been measured", () => {
-    // The server render cannot measure; the browser harness checks the marking.
-    expect(body).not.toContain('aria-current="true"');
-    expect(source).toContain('aria-current={current ? "true" : undefined}');
+  it("removes duplicated terminal controls from Appearance and keeps Support in Updates & support", () => {
+    const appearance = panel(body, "appearance");
+    expect(appearance).not.toContain('data-setting="terminal-');
+    expect(appearanceSource).not.toContain('data-group="terminal"');
+
+    const agents = panel(body, "agents");
+    expect(agents).not.toContain('data-setting="host-load-swap"');
+    expect(agents).not.toContain('data-setting="workspace-importer"');
+    expect(agents).not.toContain('data-setting="diagnostics-bundle"');
+    expect(agents).not.toContain('data-setting="crash-reports"');
+
+    const support = subPanel(body, "updates", "support");
+    expect(support).toContain('data-setting="workspace-importer"');
+    expect(support).toContain('data-setting="diagnostics-bundle"');
+    expect(support).toContain('data-setting="crash-reports"');
   });
 
   it("splits Terminal and Profiles into a row per card, each still lazily loaded", () => {
@@ -903,24 +938,24 @@ describe("SettingsModal group pills and rail tooltips", () => {
       expect(row.slice(0, row.indexOf("</div>")), id).toContain(`props={{ part: "${part}" }}`);
     }
     expect(SETTINGS_GROUPS.filter((group) => group.section === "terminal")).toHaveLength(3);
-    expect(SETTINGS_GROUPS.filter((group) => group.section === "profiles")).toHaveLength(2);
+    expect(
+      SETTINGS_GROUPS.filter((group) => group.section === "workspace" && group.subTab === "profiles"),
+    ).toHaveLength(2);
   });
 
   it("lists a page's groups and settings in its rail tab's tooltip", () => {
-    const tab = body.slice(body.indexOf('id="settings-tab-graph"'));
+    const tab = body.slice(body.indexOf('id="settings-tab-git"'));
     const tag = tab.slice(0, tab.indexOf(">"));
     expect(tag).toContain(
-      asRendered("Commit graph\nGraph: Graph width, Refs drawn\nAuthors: Author avatars, GitHub profile pictures"),
+      asRendered("Git & code\nGraph: Graph width, Refs drawn\nAuthors: Author avatars, GitHub profile pictures"),
     );
   });
 
-  it("jumps through the shared reveal path, without an attribute selector that would read as a row", () => {
-    const fn = source.slice(source.indexOf("function groupTarget"), source.indexOf("// --- where the reader is"));
-    expect(fn).toContain("revealCard(target)");
-    expect(fn).toContain("el.dataset.setting === first");
-    // The dialog is itself a gp-card: the card search must stop at the panel.
-    expect(fn).toContain("panelEl.contains(card)");
-    const manvi = source.slice(source.indexOf("async function revealManviFocus"), source.indexOf("function groupTarget"));
+  it("reveals Manvi deep-link cards through the shared revealCard helper", () => {
+    const manvi = source.slice(
+      source.indexOf("async function revealManviFocus"),
+      source.indexOf("function onSubTabKeydown"),
+    );
     expect(manvi).toContain("revealCard(card)");
   });
 });

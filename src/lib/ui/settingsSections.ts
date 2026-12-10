@@ -10,24 +10,22 @@ import { KEEP_AWAKE_SUMMARY, PRIVACY_PERMISSIONS_SUMMARY } from "./platformCopy"
  */
 export const SETTINGS_SECTION_IDS = [
   "appearance",
-  "layout",
-  "views",
-  "features",
-  "mods",
+  "workspace",
+  "git",
   "terminal",
-  "profiles",
-  "graph",
-  "diff",
-  "analysis",
   "keybindings",
   "agents",
+  "system",
   "permissions",
-  "hygiene",
-  "awake",
   "updates",
 ] as const;
 
 export type SettingsSectionId = (typeof SETTINGS_SECTION_IDS)[number];
+
+export interface SettingsSubTab {
+  readonly id: string;
+  readonly label: string;
+}
 
 export interface SettingsSection {
   readonly id: SettingsSectionId;
@@ -35,6 +33,8 @@ export interface SettingsSection {
   readonly label: string;
   /** One line under the panel heading saying what the category covers. */
   readonly summary: string;
+  /** Horizontal sub-tabs for multi-domain categories. */
+  readonly subTabs?: readonly SettingsSubTab[];
 }
 
 export const SETTINGS_SECTIONS: readonly SettingsSection[] = [
@@ -44,49 +44,32 @@ export const SETTINGS_SECTIONS: readonly SettingsSection[] = [
     summary: "Theme, colors, type, shape, material, motion and density.",
   },
   {
-    id: "layout",
-    label: "Layout",
-    summary: "Which parts of the window frame stay on screen.",
+    id: "workspace",
+    label: "Workspace",
+    summary: "Window frame, visible views, features, mods, and portable profiles.",
+    subTabs: [
+      { id: "layout", label: "Layout" },
+      { id: "views", label: "Views" },
+      { id: "features", label: "Features" },
+      { id: "mods", label: "Mods" },
+      { id: "profiles", label: "Profiles & sync" },
+    ],
   },
   {
-    id: "views",
-    label: "Views",
-    summary: "Which views the header lists. Hidden ones stay in the command palette.",
-  },
-  {
-    id: "features",
-    label: "Features",
-    summary: "Turn views, sections and background work off. Unlike Views, this closes every door.",
-  },
-  {
-    id: "mods",
-    label: "Mods",
-    summary: "Install declarative mods: scoped CSS, palette commands and status-bar slots. A mod stays off until you enable it.",
+    id: "git",
+    label: "Git & code",
+    summary: "Commit graph, diff display, repository analysis, and build hygiene.",
+    subTabs: [
+      { id: "graph", label: "Commit graph" },
+      { id: "diff", label: "Diff & code" },
+      { id: "analysis", label: "Analysis" },
+      { id: "hygiene", label: "Repository hygiene" },
+    ],
   },
   {
     id: "terminal",
     label: "Terminal",
     summary: "Dock placement, fonts, scrollback buffers, input, and WebGL rendering.",
-  },
-  {
-    id: "profiles",
-    label: "Profiles & Sync",
-    summary: "Switch workspace presets or export and import portable settings.",
-  },
-  {
-    id: "graph",
-    label: "Commit graph",
-    summary: "Graph width, which refs are drawn and the author gutter.",
-  },
-  {
-    id: "diff",
-    label: "Diff & code",
-    summary: "How a diff opens, and how code is drawn everywhere.",
-  },
-  {
-    id: "analysis",
-    label: "Analysis",
-    summary: "Work Waylode may run against the repository itself.",
   },
   {
     id: "keybindings",
@@ -97,34 +80,73 @@ export const SETTINGS_SECTIONS: readonly SettingsSection[] = [
     id: "agents",
     label: "Agents",
     summary:
-      "MCP for agents, the Manvi policy connection, local model servers, and installing the DevMap and Manvi CLIs.",
+      "Agent defaults, sessions, models, launchers, Manvi policy connection, local model servers, and installing the DevMap and Manvi CLIs.",
+  },
+  {
+    id: "system",
+    label: "System & performance",
+    summary: `Host load thresholds, idle memory efficiency, file watching, and Keep Awake. ${KEEP_AWAKE_SUMMARY}`,
+    subTabs: [
+      { id: "host-load", label: "Host load" },
+      { id: "awake", label: "Keep awake" },
+    ],
   },
   {
     id: "permissions",
-    label: "Privacy & Permissions",
+    label: "Privacy & permissions",
     summary: PRIVACY_PERMISSIONS_SUMMARY,
   },
   {
-    id: "hygiene",
-    label: "Repository hygiene",
-    summary:
-      "Defaults every repository inherits, and the scheduled cleaner's own roots, limits and history.",
-  },
-  {
-    id: "awake",
-    label: "Keep Awake",
-    summary: KEEP_AWAKE_SUMMARY,
-  },
-  {
     id: "updates",
-    label: "Updates",
-    summary: "Whether Waylode checks its own repository for releases.",
+    label: "Updates & support",
+    summary: "Release checks, workspace import, redacted diagnostics, and crash reports.",
+    subTabs: [
+      { id: "releases", label: "Releases" },
+      { id: "support", label: "Support & import" },
+    ],
   },
 ];
+
+export interface SettingsDestination {
+  readonly section: SettingsSectionId;
+  readonly subTab?: string;
+}
+
+/**
+ * Maps retired top-level section IDs to their merged category and sub-tab so
+ * deep-links, tray events, and command palette entries keep landing cleanly.
+ */
+export const LEGACY_SECTION_ALIASES: Readonly<Record<string, SettingsDestination>> = {
+  layout: { section: "workspace", subTab: "layout" },
+  views: { section: "workspace", subTab: "views" },
+  features: { section: "workspace", subTab: "features" },
+  mods: { section: "workspace", subTab: "mods" },
+  profiles: { section: "workspace", subTab: "profiles" },
+  graph: { section: "git", subTab: "graph" },
+  diff: { section: "git", subTab: "diff" },
+  analysis: { section: "git", subTab: "analysis" },
+  hygiene: { section: "git", subTab: "hygiene" },
+  awake: { section: "system", subTab: "awake" },
+};
 
 export function isSettingsSectionId(value: unknown): value is SettingsSectionId {
   return (
     typeof value === "string" &&
     (SETTINGS_SECTION_IDS as readonly string[]).includes(value)
   );
+}
+
+/**
+ * Resolves either a current `SettingsSectionId` or a legacy section alias into
+ * its target merged category and sub-tab.
+ */
+export function resolveSettingsSection(value: unknown): SettingsDestination | null {
+  if (typeof value !== "string") return null;
+  if (isSettingsSectionId(value)) {
+    const def = SETTINGS_SECTIONS.find((entry) => entry.id === value);
+    return def?.subTabs?.length
+      ? { section: value, subTab: def.subTabs[0].id }
+      : { section: value };
+  }
+  return LEGACY_SECTION_ALIASES[value] ?? null;
 }

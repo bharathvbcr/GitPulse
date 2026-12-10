@@ -1,11 +1,17 @@
 import { describe, expect, it } from "vitest";
 import {
   SETTINGS_CATALOG,
+  SECTION_RESET_FIELDS,
+  SUBTAB_RESET_FIELDS,
+  isSectionModified,
   matchSettings,
+  resetFieldsFor,
   unsupportedSettingIds,
   type SettingRequirement,
 } from "./settingsCatalog";
+import { get } from "svelte/store";
 import { SETTINGS_SECTION_IDS, SETTINGS_SECTIONS } from "./settingsSections";
+import { interfaceStore } from "../stores/interfaceStore";
 
 describe("the settings catalog", () => {
   it("gives every entry a unique id, a label and a real section", () => {
@@ -71,13 +77,25 @@ describe("matchSettings", () => {
     expect(two.settings).toContain("diff-whitespace");
   });
 
-  it("keeps a whole category when the category's own name matches", () => {
-    // Searching "graph" should hand back the Graph panel intact, not just the
-    // rows that happen to repeat the word.
-    const graph = SETTINGS_CATALOG.filter((entry) => entry.section === "graph");
-    expect(matchSettings("graph").settings).toEqual(
-      expect.arrayContaining(graph.map((entry) => entry.id)),
+  it("keeps a whole sub-tab when the sub-tab's own name matches", () => {
+    // Searching "graph" should hand back the Commit graph sub-tab intact, not
+    // just the rows that happen to repeat the word.
+    const graph = SETTINGS_CATALOG.filter(
+      (entry) => entry.section === "git" && entry.subTab === "graph",
     );
+    const result = matchSettings("graph");
+    expect(result.settings).toEqual(expect.arrayContaining(graph.map((entry) => entry.id)));
+    expect(result.subTabsBySection.git).toContain("graph");
+  });
+
+  it("keeps no duplicated terminal controls in appearance and finds terminal keywords in terminal", () => {
+    const appearanceTerminal = SETTINGS_CATALOG.filter(
+      (entry) => entry.section === "appearance" && entry.id.startsWith("terminal-"),
+    );
+    expect(appearanceTerminal).toEqual([]);
+    const scrollback = matchSettings("scrollback");
+    expect(scrollback.sections).toContain("terminal");
+    expect(scrollback.settings).toContain("terminal-type");
   });
 
   it("returns nothing, and no sections, when nothing matches", () => {
@@ -238,11 +256,12 @@ describe("search on a host missing a capability", () => {
       }),
     );
     expect(result.settings).toContain("hide-dock");
-    expect(result.sections).toContain("layout");
+    expect(result.sections).toContain("workspace");
+    expect(result.subTabsBySection.workspace).toContain("layout");
   });
 
-  it("keeps a whole-section match free of unsupported controls", () => {
-    // "layout" matches the section by name, which keeps all of its controls —
+  it("keeps a whole-sub-tab match free of unsupported controls", () => {
+    // "layout" matches the sub-tab by name, which keeps all of its controls —
     // that shortcut must still not resurrect a gated one.
     const result = matchSettings("layout", WITHOUT_DOCK);
     expect(result.settings).not.toContain("hide-dock");
@@ -252,5 +271,24 @@ describe("search on a host missing a capability", () => {
     expect(matchSettings("dock accessory").settings).toContain("hide-dock");
     expect(matchSettings("logo mark").settings).toContain("appearance.logoStyle");
     expect(matchSettings("cobalt lodestar oxblood gilded").settings).toContain("appearance.logoPalette");
+  });
+});
+
+describe("scoped section and sub-tab resets", () => {
+  it("scopes reset fields cleanly to the active merged category or sub-tab", () => {
+    expect(SECTION_RESET_FIELDS.appearance).not.toContain("terminalFontSize");
+    expect(SECTION_RESET_FIELDS.terminal).toContain("terminalFontSize");
+    expect(SECTION_RESET_FIELDS.terminal).toContain("terminalDockPosition");
+    expect(resetFieldsFor("git", "graph")).toEqual(SUBTAB_RESET_FIELDS["git:graph"]);
+    expect(resetFieldsFor("git", "diff")).toEqual(SUBTAB_RESET_FIELDS["git:diff"]);
+    expect(resetFieldsFor("workspace", "layout")).toEqual(SUBTAB_RESET_FIELDS["workspace:layout"]);
+  });
+
+  it("detects modifications scoped to a sub-tab without bleeding into sibling sub-tabs", () => {
+    const defaults = get(interfaceStore);
+    const modifiedDiff = { ...defaults, diffWordWrap: !defaults.diffWordWrap };
+    expect(isSectionModified("git", modifiedDiff)).toBe(true);
+    expect(isSectionModified("git", modifiedDiff, "diff")).toBe(true);
+    expect(isSectionModified("git", modifiedDiff, "graph")).toBe(false);
   });
 });

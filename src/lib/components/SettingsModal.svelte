@@ -18,16 +18,14 @@
   import { LAYERS } from "../ui/layers";
   import {
     Settings,
-    ShieldCheck,
     Palette,
     PanelsTopLeft,
     Eye,
-    ToggleRight,
     GitBranch,
-    FileCode,
-    FlaskConical,
     RefreshCw,
     Plug,
+    Bot,
+    Cpu,
     Lock,
     Copy,
     Check,
@@ -36,13 +34,10 @@
     Search,
     Keyboard,
     X,
-    Puzzle,
     SquareTerminal,
-    Sliders,
     ArrowUp,
     ArrowDown,
     EyeOff,
-    Moon,
   } from "@lucide/svelte";
 
   const loadModsSection = () => import("./settings/ModsSettingsSection.svelte");
@@ -71,20 +66,19 @@
   import { productTour } from "../tools/productTour";
   import {
     SETTINGS_SECTIONS,
-    isSettingsSectionId,
+    resolveSettingsSection,
     type SettingsSectionId,
+    type SettingsSubTab,
   } from "../ui/settingsSections";
   import {
     matchSettings,
     unsupportedSettingIds,
-    SECTION_RESET_FIELDS,
+    resetFieldsFor,
     isSectionModified,
   } from "../ui/settingsCatalog";
   import {
-    groupTooltip,
     sectionTooltip,
     visibleGroups,
-    type VisibleGroup,
   } from "../ui/settingsGroups";
   import { hostPlatform } from "../stores/platformStore";
   import { escapeClearsSearch, isDialogEscape } from "../keyboard/dialogEscape";
@@ -171,7 +165,7 @@
     onClose,
   }: {
     isOpen?: boolean;
-    requestedSection?: SettingsSectionId | null;
+    requestedSection?: string | null;
     onClose?: () => void;
   } = $props();
 
@@ -196,23 +190,37 @@
   const CLI_NAMES = { codeMap: "devmap", policy: "manvi" } as const;
 
   let activeSection = $state<SettingsSectionId>("appearance");
+  let activeSubTabs = $state<Partial<Record<SettingsSectionId, string>>>({});
+
+  function setSubTab(section: SettingsSectionId, subTab: string) {
+    activeSubTabs = { ...activeSubTabs, [section]: subTab };
+  }
+
+  function applyDestination(sectionInput: unknown, explicitSubTab?: unknown) {
+    const resolved = resolveSettingsSection(sectionInput);
+    if (!resolved) return;
+    query = "";
+    activeSection = resolved.section;
+    const subTab =
+      typeof explicitSubTab === "string" && explicitSubTab.length > 0
+        ? explicitSubTab
+        : resolved.subTab;
+    if (subTab) setSubTab(resolved.section, subTab);
+  }
 
   $effect(() => {
     const onOpenSettings = (event: Event) => {
-      const section = (event as CustomEvent<{ section?: unknown }>).detail?.section;
-      if (!isSettingsSectionId(section)) return;
-      query = "";
-      activeSection = section;
+      const detail = (event as CustomEvent<{ section?: unknown; subTab?: unknown }>).detail;
+      applyDestination(detail?.section, detail?.subTab);
     };
     window.addEventListener("waylode:open-settings", onOpenSettings);
     return () => window.removeEventListener("waylode:open-settings", onOpenSettings);
   });
 
   $effect(() => {
-    if (isOpen && requestedSection && isSettingsSectionId(requestedSection)) {
+    if (isOpen && requestedSection) {
       untrack(() => {
-        query = "";
-        activeSection = requestedSection;
+        applyDestination(requestedSection);
       });
     }
   });
@@ -384,21 +392,59 @@
 
   /**
    * What each page holds, by group, after the filter and host support: the
-   * pills across the top of a page and the lines of its rail tooltip. A long
-   * page told the reader what was on it only by being scrolled through.
+   * lines of its rail tooltip.
    */
   const groupsBySection = $derived(
     new Map(SETTINGS_SECTIONS.map((entry) => [entry.id, visibleGroups(entry.id, shown)])),
   );
-  /** The open page's groups, for the pill bar; none while nothing matches. */
-  const activeGroups = $derived(noMatches ? [] : (groupsBySection.get(activeSection) ?? []));
+
+  /** Visible sub-tabs for a multi-domain section after search & host-capability filtering. */
+  function visibleSubTabsFor(section: SettingsSectionId): readonly SettingsSubTab[] {
+    const def = SETTINGS_SECTIONS.find((entry) => entry.id === section);
+    if (!def?.subTabs?.length) return [];
+    const matched = filter.subTabsBySection[section];
+    if (!matched?.length) return [];
+    const allowed = new Set(matched);
+    return def.subTabs.filter((tab) => allowed.has(tab.id));
+  }
+
+  /** Active sub-tab for a multi-domain section, falling back to the first visible sub-tab. */
+  function activeSubTabFor(section: SettingsSectionId): string | undefined {
+    const visible = visibleSubTabsFor(section);
+    if (visible.length === 0) return undefined;
+    const current = activeSubTabs[section];
+    if (current && visible.some((tab) => tab.id === current)) return current;
+    return visible[0].id;
+  }
+
+  function selectSection(section: SettingsSectionId) {
+    activeSection = section;
+    const visible = visibleSubTabsFor(section);
+    if (visible.length > 0) {
+      const current = activeSubTabs[section];
+      if (!current || !visible.some((tab) => tab.id === current)) {
+        setSubTab(section, visible[0].id);
+      }
+    }
+  }
 
   // A filter that leaves the open panel behind would show an empty pane and
   // read as "no results" while results sit one category away.
   $effect(() => {
     if (railSections.length === 0) return;
     if (!railSections.some((entry) => entry.id === activeSection)) {
-      untrack(() => { activeSection = railSections[0].id; });
+      untrack(() => { selectSection(railSections[0].id); });
+    }
+  });
+
+  // When search narrows a multi-domain section, automatically select the first
+  // matching sub-tab so the reader never lands on an empty sub-view.
+  $effect(() => {
+    const visible = visibleSubTabsFor(activeSection);
+    if (visible.length === 0) return;
+    const current = untrack(() => activeSubTabs[activeSection]);
+    if (!current || !visible.some((tab) => tab.id === current)) {
+      untrack(() => { setSubTab(activeSection, visible[0].id); });
     }
   });
 
@@ -473,105 +519,35 @@
     if (card) revealCard(card);
   }
 
-  /**
-   * The card holding a group's first visible setting: what its pill jumps to,
-   * and what the scroll position is measured against.
-   *
-   * The card rather than the row, so the group's heading is in view too. The
-   * row is looked up by its dataset rather than by an attribute selector, and
-   * the card search stops at the panel: the dialog itself is a `gp-card`.
-   */
-  function groupTarget(section: SettingsSectionId, group: VisibleGroup): HTMLElement | null {
-    const panelEl = document.getElementById(`settings-panel-${section}`);
-    const first = group.settings[0]?.id;
-    if (!panelEl || !first) return null;
-    const row = Array.from(panelEl.querySelectorAll<HTMLElement>("[data-setting]")).find(
-      (el) => el.dataset.setting === first,
-    );
-    if (!row) return null;
-    const card = row.closest<HTMLElement>(".gp-card");
-    return card && card !== panelEl && panelEl.contains(card) ? card : row;
+  /** Horizontal arrow-key navigation for a multi-domain category's sub-tab bar. */
+  function onSubTabKeydown(section: SettingsSectionId, event: KeyboardEvent) {
+    const keys = ["ArrowRight", "ArrowLeft", "Home", "End"];
+    if (!keys.includes(event.key)) return;
+    const tabs = visibleSubTabsFor(section);
+    if (tabs.length < 2) return;
+    const currentId = activeSubTabFor(section);
+    const index = tabs.findIndex((tab) => tab.id === currentId);
+    if (index < 0) return;
+    const last = tabs.length - 1;
+    const next =
+      event.key === "ArrowRight"
+        ? index === last
+          ? 0
+          : index + 1
+        : event.key === "ArrowLeft"
+          ? index === 0
+            ? last
+            : index - 1
+          : event.key === "Home"
+            ? 0
+            : last;
+    event.preventDefault();
+    const target = tabs[next];
+    setSubTab(section, target.id);
+    document.getElementById(`settings-subtab-${section}-${target.id}`)?.focus();
   }
 
-  /** A group pill: bring its card to the top, and mark the pill current. */
-  function jumpToGroup(section: SettingsSectionId, group: VisibleGroup) {
-    const target = groupTarget(section, group);
-    if (!target) return;
-    // A programmatic focus target only, never a tab stop.
-    if (!target.hasAttribute("tabindex")) target.tabIndex = -1;
-    // The reader picked this group: it stays current until they scroll by
-    // hand, even where the page cannot scroll it all the way to the top.
-    currentGroup = group.label;
-    spyHeld = true;
-    revealCard(target);
-  }
-
-  // --- where the reader is -------------------------------------------------
   let bodyEl = $state<HTMLElement>();
-  /** Label of the group under the top of the view; its pill reads as current. */
-  let currentGroup = $state<string | null>(null);
-  /** Set by a pill click, cleared by the reader's own scroll gesture. */
-  let spyHeld = false;
-  /** How far below the scroller's top edge a card may start and still be "here". */
-  const SPY_OFFSET_PX = 48;
-  const SPY_RELEASE_EVENTS = ["wheel", "touchstart", "keydown", "pointerdown"] as const;
-
-  /**
-   * Marks the last group whose card starts at or above the top of the view,
-   * or the last group of all once the page is scrolled to its end (a short
-   * final card can never reach the top).
-   */
-  function syncCurrentGroup() {
-    if (spyHeld) return;
-    const body = bodyEl;
-    const groups = activeGroups;
-    if (!body || groups.length < 2) {
-      currentGroup = null;
-      return;
-    }
-    const top = body.getBoundingClientRect().top + SPY_OFFSET_PX;
-    const atEnd = body.scrollTop > 0 && body.scrollTop + body.clientHeight >= body.scrollHeight - 2;
-    let next = groups[0].label;
-    for (const group of groups) {
-      const target = groupTarget(activeSection, group);
-      if (!target) continue;
-      if (atEnd || target.getBoundingClientRect().top <= top) next = group.label;
-    }
-    currentGroup = next;
-  }
-
-  $effect(() => {
-    const body = bodyEl;
-    if (!body) return;
-    let frame = 0;
-    const onScroll = () => {
-      if (frame) return;
-      frame = requestAnimationFrame(() => {
-        frame = 0;
-        syncCurrentGroup();
-      });
-    };
-    const release = () => {
-      spyHeld = false;
-    };
-    body.addEventListener("scroll", onScroll, { passive: true });
-    for (const event of SPY_RELEASE_EVENTS) body.addEventListener(event, release, { passive: true });
-    return () => {
-      cancelAnimationFrame(frame);
-      body.removeEventListener("scroll", onScroll);
-      for (const event of SPY_RELEASE_EVENTS) body.removeEventListener(event, release);
-    };
-  });
-
-  // A new page, or a search that changes the page's groups, re-reads the
-  // position once the panel has rendered.
-  $effect(() => {
-    void activeSection;
-    void activeGroups;
-    if (!isOpen) return;
-    spyHeld = false;
-    void tick().then(syncCurrentGroup);
-  });
 
   $effect(() => {
     // Reading the store is what re-runs this for a request that arrives later.
@@ -648,7 +624,7 @@
             ? 0
             : last;
     event.preventDefault();
-    activeSection = railSections[next].id;
+    selectSection(railSections[next].id);
     // Selection follows focus, so the focused tab has to move with it or the
     // next arrow press would jump back to where the DOM focus was left.
     railEl?.querySelector<HTMLElement>(`#settings-tab-${railSections[next].id}`)?.focus();
@@ -797,20 +773,13 @@
 
   const SECTION_ICONS: Record<SettingsSectionId, typeof Settings> = {
     appearance: Palette,
-    layout: PanelsTopLeft,
-    views: Eye,
-    features: ToggleRight,
-    mods: Puzzle,
+    workspace: PanelsTopLeft,
+    git: GitBranch,
     terminal: SquareTerminal,
-    profiles: Sliders,
-    graph: GitBranch,
-    diff: FileCode,
-    analysis: FlaskConical,
     keybindings: Keyboard,
-    agents: Plug,
+    agents: Bot,
+    system: Cpu,
     permissions: Lock,
-    hygiene: ShieldCheck,
-    awake: Moon,
     updates: RefreshCw,
   };
 
@@ -1056,7 +1025,7 @@
               aria-selected={active}
               aria-controls="settings-panel-{entry.id}"
               tabindex={active ? 0 : -1}
-              onclick={() => (activeSection = entry.id)}
+              onclick={() => selectSection(entry.id)}
               onkeydown={onRailKeydown}
               title={sectionTooltip(entry.label, groupsBySection.get(entry.id) ?? [])}
               class="w-full flex items-center gap-2.5 rounded-lg px-3 py-2 text-left text-xs transition-colors {active
@@ -1078,32 +1047,6 @@
         </div>
 
         <div class="flex min-h-0 min-w-0 flex-1 flex-col">
-        <!-- What the open page holds, outside the scroller so it stays in view
-             (a sticky bar would sit under the scroller's edge fade). The pill
-             for the group under the top of the view is marked current. One
-             group alone is the whole page, so it gets no bar. -->
-        {#if activeGroups.length > 1}
-          <nav
-            aria-label="On this page"
-            class="shrink-0 px-8 pt-4 pb-1 flex flex-wrap items-center gap-1.5"
-            data-settings-groups={activeSection}
-          >
-            {#each activeGroups as group (group.label)}
-              {@const current = currentGroup === group.label}
-              <button
-                type="button"
-                class="gp-chip cursor-pointer {current ? '' : 'text-textMuted hover:bg-surfaceHover hover:text-textPrimary'}"
-                data-kind="label"
-                data-tone={current ? "accent" : undefined}
-                aria-current={current ? "true" : undefined}
-                title={groupTooltip(group)}
-                onclick={() => jumpToGroup(activeSection, group)}
-              >
-                <span class="truncate">{group.label}</span>
-              </button>
-            {/each}
-          </nav>
-        {/if}
         <div bind:this={bodyEl} class="min-h-0 flex-1 overflow-y-auto min-w-0 px-8 pt-6 pb-8 scroll-py-8" data-dialog-body use:scrollEdgeFade>
           {#if noMatches}
             <p class="text-textMuted text-meta" role="status">
@@ -1112,29 +1055,61 @@
             </p>
           {/if}
           {#each SETTINGS_SECTIONS as entry (entry.id)}
+            {@const subTabs = visibleSubTabsFor(entry.id)}
+            {@const currentSubTab = activeSubTabFor(entry.id)}
+            {@const resetFields = resetFieldsFor(entry.id, currentSubTab)}
             <div
               id="settings-panel-{entry.id}"
               role="tabpanel"
               aria-labelledby="settings-tab-{entry.id}"
               hidden={noMatches || activeSection !== entry.id}
             >
-              <div class="flex items-start justify-between gap-4 mb-6">
+              <div class="flex items-start justify-between gap-4 {subTabs.length > 0 ? 'mb-5' : 'mb-6'}">
                 <div>
                   <h2 class="gp-surface-title">{entry.label}</h2>
                   <p class="text-textMuted text-xs mt-1">{entry.summary}</p>
                 </div>
-                {#if SECTION_RESET_FIELDS[entry.id] && isSectionModified(entry.id, $interfaceStore)}
+                {#if resetFields && isSectionModified(entry.id, $interfaceStore, currentSubTab)}
                   <button
                     type="button"
                     class="gp-btn shrink-0"
                     data-size="sm"
-                    onclick={() => interfaceStore.resetSection(SECTION_RESET_FIELDS[entry.id]!)}
+                    onclick={() => interfaceStore.resetSection(resetFields)}
                   >
                     <RotateCcw size={11} />
                     <span>Reset section</span>
                   </button>
                 {/if}
               </div>
+
+              {#if subTabs.length > 1 || (!filter.all && subTabs.length > 0)}
+                <div
+                  role="tablist"
+                  aria-label="{entry.label} sections"
+                  aria-orientation="horizontal"
+                  data-settings-subtabs={entry.id}
+                  class="settings-subtabs mb-5 flex items-center gap-6 overflow-x-auto"
+                >
+                  {#each subTabs as sub (sub.id)}
+                    {@const subActive = currentSubTab === sub.id}
+                    <button
+                      type="button"
+                      role="tab"
+                      id="settings-subtab-{entry.id}-{sub.id}"
+                      aria-selected={subActive}
+                      aria-controls="settings-subpanel-{entry.id}-{sub.id}"
+                      tabindex={subActive ? 0 : -1}
+                      onclick={() => setSubTab(entry.id, sub.id)}
+                      onkeydown={(e) => onSubTabKeydown(entry.id, e)}
+                      class="settings-subtab pb-2.5 text-xs font-medium whitespace-nowrap transition-colors cursor-pointer {subActive
+                        ? 'text-accent'
+                        : 'text-textMuted hover:text-textPrimary'}"
+                    >
+                      {sub.label}
+                    </button>
+                  {/each}
+                </div>
+              {/if}
 
               {#if entry.id === "appearance"}
                 <AppearanceSettings
@@ -1146,8 +1121,14 @@
                   onResetTips={resetTips}
                   onReplayTour={replayWalkthrough}
                 />
-              {:else if entry.id === "layout"}
-                <div class="flex flex-col gap-4">
+              {:else if entry.id === "workspace"}
+                <div
+                  id="settings-subpanel-workspace-layout"
+                  role="tabpanel"
+                  aria-labelledby="settings-subtab-workspace-layout"
+                  hidden={currentSubTab !== "layout"}
+                  class="flex flex-col gap-4"
+                >
                   <section
                     class="gp-card p-4 flex flex-col gap-1"
                     hidden={!any(["status-icon", "hide-dock", "status-icon-counts", "launch-at-login"])}
@@ -1375,8 +1356,13 @@
                     </div>
                   </section>
                 </div>
-              {:else if entry.id === "views"}
-                <div class="flex flex-col gap-4">
+                <div
+                  id="settings-subpanel-workspace-views"
+                  role="tabpanel"
+                  aria-labelledby="settings-subtab-workspace-views"
+                  hidden={currentSubTab !== "views"}
+                  class="flex flex-col gap-4"
+                >
                 <div class="gp-card p-4 flex flex-col gap-4" data-setting="view-visibility" hidden={!shown("view-visibility")}>
                   <p class="text-textMuted text-micro leading-relaxed">
                     Unchecking a view removes it from the header only. It stays reachable from
@@ -1472,8 +1458,13 @@
                   </div>
                 </div>
                 </div>
-              {:else if entry.id === "features"}
-                <div class="flex flex-col gap-4">
+                <div
+                  id="settings-subpanel-workspace-features"
+                  role="tabpanel"
+                  aria-labelledby="settings-subtab-workspace-features"
+                  hidden={currentSubTab !== "features"}
+                  class="flex flex-col gap-4"
+                >
                   <div class="gp-card p-4 flex flex-col gap-4" data-setting="features-views" hidden={!shown("features-views")}>
                     <FeatureSettings group="views" />
                   </div>
@@ -1490,47 +1481,44 @@
                     <FeatureSettings group="background" />
                   </div>
                 </div>
-              {:else if entry.id === "mods"}
-                <div data-setting="mods-manager" hidden={!shown("mods-manager")}>
-                  {#if isOpen && activeSection === "mods"}
-                    <LazyMount load={loadModsSection} name="Mods manager" />
-                  {/if}
-                </div>
-              {:else if entry.id === "terminal"}
-                <!-- One row per card, all from one lazily loaded chunk, so a
-                     search and a pill each land on the card they name. -->
-                <div class="flex flex-col gap-4">
-                  <div data-setting="terminal-dock" hidden={!shown("terminal-dock")}>
-                    {#if isOpen && activeSection === "terminal"}
-                      <LazyMount load={loadTerminalSection} name="Terminal settings" props={{ part: "dock" }} />
-                    {/if}
-                  </div>
-                  <div data-setting="terminal-type" hidden={!shown("terminal-type")}>
-                    {#if isOpen && activeSection === "terminal"}
-                      <LazyMount load={loadTerminalSection} name="Terminal settings" props={{ part: "type" }} />
-                    {/if}
-                  </div>
-                  <div data-setting="terminal-input" hidden={!shown("terminal-input")}>
-                    {#if isOpen && activeSection === "terminal"}
-                      <LazyMount load={loadTerminalSection} name="Terminal settings" props={{ part: "input" }} />
+                <div
+                  id="settings-subpanel-workspace-mods"
+                  role="tabpanel"
+                  aria-labelledby="settings-subtab-workspace-mods"
+                  hidden={currentSubTab !== "mods"}
+                >
+                  <div data-setting="mods-manager" hidden={!shown("mods-manager")}>
+                    {#if isOpen && activeSection === "workspace" && currentSubTab === "mods"}
+                      <LazyMount load={loadModsSection} name="Mods manager" />
                     {/if}
                   </div>
                 </div>
-              {:else if entry.id === "profiles"}
-                <div class="flex flex-col gap-4">
+                <div
+                  id="settings-subpanel-workspace-profiles"
+                  role="tabpanel"
+                  aria-labelledby="settings-subtab-workspace-profiles"
+                  hidden={currentSubTab !== "profiles"}
+                  class="flex flex-col gap-4"
+                >
                   <div data-setting="profiles-presets" hidden={!shown("profiles-presets")}>
-                    {#if isOpen && activeSection === "profiles"}
+                    {#if isOpen && activeSection === "workspace" && currentSubTab === "profiles"}
                       <LazyMount load={loadProfilesSection} name="Profiles & sync" props={{ part: "presets" }} />
                     {/if}
                   </div>
                   <div data-setting="profiles-portable" hidden={!shown("profiles-portable")}>
-                    {#if isOpen && activeSection === "profiles"}
+                    {#if isOpen && activeSection === "workspace" && currentSubTab === "profiles"}
                       <LazyMount load={loadProfilesSection} name="Profiles & sync" props={{ part: "portable" }} />
                     {/if}
                   </div>
                 </div>
-              {:else if entry.id === "graph"}
-                <div class="flex flex-col gap-4">
+              {:else if entry.id === "git"}
+                <div
+                  id="settings-subpanel-git-graph"
+                  role="tabpanel"
+                  aria-labelledby="settings-subtab-git-graph"
+                  hidden={currentSubTab !== "graph"}
+                  class="flex flex-col gap-4"
+                >
                   <section class="gp-card p-4 flex flex-col gap-4" hidden={!any(["graph-width", "ref-scope"])}>
                     <h3 class="gp-label">Graph</h3>
                   <div data-setting="graph-width" hidden={!shown("graph-width")}>
@@ -1581,8 +1569,13 @@
                   </div>
                   </section>
                 </div>
-              {:else if entry.id === "diff"}
-                <div class="flex flex-col gap-4">
+                <div
+                  id="settings-subpanel-git-diff"
+                  role="tabpanel"
+                  aria-labelledby="settings-subtab-git-diff"
+                  hidden={currentSubTab !== "diff"}
+                  class="flex flex-col gap-4"
+                >
                   <section
                     class="gp-card p-4 flex flex-col gap-3"
                     hidden={!any(["diff-layout", "diff-wrap", "diff-syntax", "diff-whitespace"])}
@@ -1691,31 +1684,69 @@
                   </div>
                   </section>
                 </div>
-              {:else if entry.id === "analysis"}
-                <section
-                  class="gp-card p-4 flex flex-col gap-1"
-                  hidden={!any(["auto-github-alerts", "auto-coverage"])}
+                <div
+                  id="settings-subpanel-git-analysis"
+                  role="tabpanel"
+                  aria-labelledby="settings-subtab-git-analysis"
+                  hidden={currentSubTab !== "analysis"}
                 >
-                  <h3 class="gp-label mb-1">When a repository opens</h3>
-                  <div data-setting="auto-github-alerts" hidden={!shown("auto-github-alerts")}>
-                    <SettingToggle
-                      label="Check GitHub alerts on launch"
-                      description="On by default. When a repository opens, Waylode uses the GitHub CLI, its credentials, and the network to fetch Dependabot and code scanning alerts. Critical and high findings raise a warning. A check that did not run is listed in Health, never toasted as an all-clear."
-                      ariaLabel="Automatically check GitHub Dependabot and code scanning alerts when a repository opens"
-                      checked={$interfaceStore.autoScanGithubAlerts}
-                      onchange={(next) => interfaceStore.setAutoScanGithubAlerts(next)}
-                    />
+                  <section
+                    class="gp-card p-4 flex flex-col gap-1"
+                    hidden={!any(["auto-github-alerts", "auto-coverage"])}
+                  >
+                    <h3 class="gp-label mb-1">When a repository opens</h3>
+                    <div data-setting="auto-github-alerts" hidden={!shown("auto-github-alerts")}>
+                      <SettingToggle
+                        label="Check GitHub alerts on launch"
+                        description="On by default. When a repository opens, Waylode uses the GitHub CLI, its credentials, and the network to fetch Dependabot and code scanning alerts. Critical and high findings raise a warning. A check that did not run is listed in Health, never toasted as an all-clear."
+                        ariaLabel="Automatically check GitHub Dependabot and code scanning alerts when a repository opens"
+                        checked={$interfaceStore.autoScanGithubAlerts}
+                        onchange={(next) => interfaceStore.setAutoScanGithubAlerts(next)}
+                      />
+                    </div>
+                    <div data-setting="auto-coverage" hidden={!shown("auto-coverage")}>
+                      <SettingToggle
+                        label="Generate coverage automatically"
+                        description="Off by default. When on, opening a repository with missing coverage runs its test suites once per session — minutes of CPU on a large repository — and writes coverage artifacts into the working tree. A run that only completes because files were excluded is always labelled, never reported as a clean result."
+                        ariaLabel="Automatically generate coverage for repositories that have none"
+                        checked={$interfaceStore.autoRunCoverage}
+                        onchange={(next) => interfaceStore.setAutoRunCoverage(next)}
+                      />
+                    </div>
+                  </section>
+                </div>
+                <div
+                  id="settings-subpanel-git-hygiene"
+                  role="tabpanel"
+                  aria-labelledby="settings-subtab-git-hygiene"
+                  hidden={currentSubTab !== "hygiene"}
+                  class="flex flex-col gap-4"
+                >
+                  <div class="gp-card p-4" data-setting="hygiene-defaults" hidden={!shown("hygiene-defaults")}>
+                    {#if isOpen && activeSection === "git" && currentSubTab === "hygiene"}<HygieneDefaultsPanel />{/if}
                   </div>
-                  <div data-setting="auto-coverage" hidden={!shown("auto-coverage")}>
-                    <SettingToggle
-                      label="Generate coverage automatically"
-                      description="Off by default. When on, opening a repository with missing coverage runs its test suites once per session — minutes of CPU on a large repository — and writes coverage artifacts into the working tree. A run that only completes because files were excluded is always labelled, never reported as a clean result."
-                      ariaLabel="Automatically generate coverage for repositories that have none"
-                      checked={$interfaceStore.autoRunCoverage}
-                      onchange={(next) => interfaceStore.setAutoRunCoverage(next)}
-                    />
+                  <div class="gp-card p-4" data-setting="global-cleaner" hidden={!shown("global-cleaner")}><GlobalCleaner active={isOpen && activeSection === "git" && currentSubTab === "hygiene"} /></div>
+                </div>
+              {:else if entry.id === "terminal"}
+                <!-- One row per card, all from one lazily loaded chunk, so a
+                     search lands on the card it names. -->
+                <div class="flex flex-col gap-4">
+                  <div data-setting="terminal-dock" hidden={!shown("terminal-dock")}>
+                    {#if isOpen && activeSection === "terminal"}
+                      <LazyMount load={loadTerminalSection} name="Terminal settings" props={{ part: "dock" }} />
+                    {/if}
                   </div>
-                </section>
+                  <div data-setting="terminal-type" hidden={!shown("terminal-type")}>
+                    {#if isOpen && activeSection === "terminal"}
+                      <LazyMount load={loadTerminalSection} name="Terminal settings" props={{ part: "type" }} />
+                    {/if}
+                  </div>
+                  <div data-setting="terminal-input" hidden={!shown("terminal-input")}>
+                    {#if isOpen && activeSection === "terminal"}
+                      <LazyMount load={loadTerminalSection} name="Terminal settings" props={{ part: "input" }} />
+                    {/if}
+                  </div>
+                </div>
               {:else if entry.id === "keybindings"}
                 <div class="flex flex-col gap-4">
                   <section class="gp-card p-4 flex flex-col gap-3" hidden={!any(["keybindings-editor"])}>
@@ -1811,37 +1842,6 @@
                     <CustomLaunchersEditor active={isOpen && activeSection === "agents"} />
                   </div>
                 </section>
-                <section class="gp-card p-4 flex flex-col gap-3" hidden={!any(["workspace-importer", "diagnostics-bundle", "crash-reports"])}>
-                  <div data-setting="workspace-importer" hidden={!shown("workspace-importer")} class="flex items-center justify-between gap-3 flex-wrap">
-                    <div>
-                      <h4 class="gp-label">Workspace &amp; MCP Importer</h4>
-                      <p class="text-micro text-textMuted">
-                        Preview and import repositories and MCP servers from Cursor, VS Code, GitKraken, Claude Code, or Codex.
-                      </p>
-                    </div>
-                    <button
-                      type="button"
-                      class="gp-btn"
-                      data-size="sm"
-                      onclick={() => (workspaceImporterOpen = true)}
-                      data-testid="open-workspace-importer-btn"
-                    >
-                      Import from Cursor / VS Code / GitKraken…
-                    </button>
-                  </div>
-                  <div data-setting="diagnostics-bundle" hidden={!shown("diagnostics-bundle")}>
-                    <DiagnosticsBundleCard />
-                  </div>
-                  <div data-setting="crash-reports" hidden={!shown("crash-reports")}>
-                    <SettingToggle
-                      label="Offer to report crashes"
-                      description="On by default. After a crash, the next launch shows what Waylode recorded, for you to edit. Nothing is sent unless you press a send button."
-                      ariaLabel="Offer to report crashes after Waylode quits unexpectedly"
-                      checked={$interfaceStore.offerCrashReports}
-                      onchange={(next) => interfaceStore.setOfferCrashReports(next)}
-                    />
-                  </div>
-                </section>
                 <div data-setting="manvi-policy" hidden={!shown("manvi-policy")}>
                   <ManviConnection onNavigate={() => onClose?.()} />
                 </div>
@@ -1886,48 +1886,6 @@
                 <section class="gp-card p-4 flex flex-col gap-3" hidden={!any(["lappi"])}>
                   <div data-setting="lappi" hidden={!shown("lappi")}>
                     <LappiSettings active={isOpen && activeSection === "agents"} />
-                  </div>
-                </section>
-                <section class="gp-card p-4 flex flex-col gap-3" hidden={!any(["host-load"])}>
-                  <div data-setting="host-load" hidden={!shown("host-load")}>
-                    <HostLoadSetting active={isOpen && activeSection === "agents"} />
-                  </div>
-                </section>
-                <section class="gp-card p-4 flex flex-col gap-3" hidden={!any(["idle-memory"])}>
-                  <div data-setting="idle-memory" hidden={!shown("idle-memory")}>
-                    <IdleMemorySetting active={isOpen && activeSection === "agents"} />
-                  </div>
-                </section>
-                <section class="gp-card p-4 flex flex-col gap-4" hidden={!any(HOST_LOAD_INPUT_ROWS)}>
-                  <h3 class="gp-label">Host load inputs</h3>
-                  <div data-setting="host-load-swap" hidden={!shown("host-load-swap")}>
-                    <HostLoadInputSetting input="swap" active={isOpen && activeSection === "agents"} />
-                  </div>
-                  <div data-setting="host-load-compressor" hidden={!shown("host-load-compressor")}>
-                    <HostLoadInputSetting input={COMPRESSOR_INPUT} active={isOpen && activeSection === "agents"} />
-                  </div>
-                  <div data-setting="host-load-cpu" hidden={!shown("host-load-cpu")}>
-                    <HostLoadInputSetting input="load" active={isOpen && activeSection === "agents"} />
-                  </div>
-                  <div data-setting="host-load-thermal" hidden={!shown("host-load-thermal")}>
-                    <HostLoadInputSetting input="thermal" active={isOpen && activeSection === "agents"} />
-                  </div>
-                  <div data-setting="host-load-battery" hidden={!shown("host-load-battery")}>
-                    <HostLoadInputSetting input="battery" active={isOpen && activeSection === "agents"} />
-                  </div>
-                  <div data-setting="host-load-disk" hidden={!shown("host-load-disk")}>
-                    <HostLoadInputSetting input="disk" active={isOpen && activeSection === "agents"} />
-                  </div>
-                  <div data-setting="host-load-disk-fill" hidden={!shown("host-load-disk-fill")}>
-                    <HostLoadDiskGuardSetting guard="fill" active={isOpen && activeSection === "agents"} />
-                  </div>
-                  <div data-setting="host-load-disk-coverage" hidden={!shown("host-load-disk-coverage")}>
-                    <HostLoadDiskGuardSetting guard="coverage" active={isOpen && activeSection === "agents"} />
-                  </div>
-                </section>
-                <section class="gp-card p-4 flex flex-col gap-3" hidden={!any(["watch-scope"])}>
-                  <div data-setting="watch-scope" hidden={!shown("watch-scope")}>
-                    <WatchScopeSetting />
                   </div>
                 </section>
                 <section class="gp-card p-4 flex flex-col gap-3" hidden={!any(["trusted-folders"])}>
@@ -2124,30 +2082,86 @@
                   </div>
                 </section>
                 </div>
+              {:else if entry.id === "system"}
+                <div
+                  id="settings-subpanel-system-host-load"
+                  role="tabpanel"
+                  aria-labelledby="settings-subtab-system-host-load"
+                  hidden={currentSubTab !== "host-load"}
+                  class="flex flex-col gap-4"
+                >
+                  <section class="gp-card p-4 flex flex-col gap-3" hidden={!any(["host-load"])}>
+                    <div data-setting="host-load" hidden={!shown("host-load")}>
+                      <HostLoadSetting active={isOpen && activeSection === "system" && currentSubTab === "host-load"} />
+                    </div>
+                  </section>
+                  <section class="gp-card p-4 flex flex-col gap-3" hidden={!any(["idle-memory"])}>
+                    <div data-setting="idle-memory" hidden={!shown("idle-memory")}>
+                      <IdleMemorySetting active={isOpen && activeSection === "system" && currentSubTab === "host-load"} />
+                    </div>
+                  </section>
+                  <section class="gp-card p-4 flex flex-col gap-4" hidden={!any(HOST_LOAD_INPUT_ROWS)}>
+                    <h3 class="gp-label">Host load inputs</h3>
+                    <div data-setting="host-load-swap" hidden={!shown("host-load-swap")}>
+                      <HostLoadInputSetting input="swap" active={isOpen && activeSection === "system" && currentSubTab === "host-load"} />
+                    </div>
+                    <div data-setting="host-load-compressor" hidden={!shown("host-load-compressor")}>
+                      <HostLoadInputSetting input={COMPRESSOR_INPUT} active={isOpen && activeSection === "system" && currentSubTab === "host-load"} />
+                    </div>
+                    <div data-setting="host-load-cpu" hidden={!shown("host-load-cpu")}>
+                      <HostLoadInputSetting input="load" active={isOpen && activeSection === "system" && currentSubTab === "host-load"} />
+                    </div>
+                    <div data-setting="host-load-thermal" hidden={!shown("host-load-thermal")}>
+                      <HostLoadInputSetting input="thermal" active={isOpen && activeSection === "system" && currentSubTab === "host-load"} />
+                    </div>
+                    <div data-setting="host-load-battery" hidden={!shown("host-load-battery")}>
+                      <HostLoadInputSetting input="battery" active={isOpen && activeSection === "system" && currentSubTab === "host-load"} />
+                    </div>
+                    <div data-setting="host-load-disk" hidden={!shown("host-load-disk")}>
+                      <HostLoadInputSetting input="disk" active={isOpen && activeSection === "system" && currentSubTab === "host-load"} />
+                    </div>
+                    <div data-setting="host-load-disk-fill" hidden={!shown("host-load-disk-fill")}>
+                      <HostLoadDiskGuardSetting guard="fill" active={isOpen && activeSection === "system" && currentSubTab === "host-load"} />
+                    </div>
+                    <div data-setting="host-load-disk-coverage" hidden={!shown("host-load-disk-coverage")}>
+                      <HostLoadDiskGuardSetting guard="coverage" active={isOpen && activeSection === "system" && currentSubTab === "host-load"} />
+                    </div>
+                  </section>
+                  <section class="gp-card p-4 flex flex-col gap-3" hidden={!any(["watch-scope"])}>
+                    <div data-setting="watch-scope" hidden={!shown("watch-scope")}>
+                      <WatchScopeSetting />
+                    </div>
+                  </section>
+                </div>
+                <div
+                  id="settings-subpanel-system-awake"
+                  role="tabpanel"
+                  aria-labelledby="settings-subtab-system-awake"
+                  hidden={currentSubTab !== "awake"}
+                >
+                  <AwakeSettings
+                    {shown}
+                    filtering={!filter.all}
+                    active={isOpen && activeSection === "system" && currentSubTab === "awake"}
+                  />
+                </div>
               {:else if entry.id === "permissions"}
                 <PermissionsSettings
                   active={isOpen && activeSection === "permissions"}
                   {shown}
                   filtering={!filter.all}
                 />
-              {:else if entry.id === "hygiene"}
-                <div class="flex flex-col gap-4">
-                  <div class="gp-card p-4" data-setting="hygiene-defaults" hidden={!shown("hygiene-defaults")}>
-                    {#if isOpen && activeSection === "hygiene"}<HygieneDefaultsPanel />{/if}
-                  </div>
-                  <div class="gp-card p-4" data-setting="global-cleaner" hidden={!shown("global-cleaner")}><GlobalCleaner active={isOpen && activeSection === "hygiene"} /></div>
-                </div>
-              {:else if entry.id === "awake"}
-                <AwakeSettings
-                  {shown}
-                  filtering={!filter.all}
-                  active={isOpen && activeSection === "awake"}
-                />
               {:else if entry.id === "updates"}
-                <section
-                  class="gp-card p-4 flex flex-col gap-2"
-                  hidden={!any(["update-check", "update-betas", "update-now"])}
+                <div
+                  id="settings-subpanel-updates-releases"
+                  role="tabpanel"
+                  aria-labelledby="settings-subtab-updates-releases"
+                  hidden={currentSubTab !== "releases"}
                 >
+                  <section
+                    class="gp-card p-4 flex flex-col gap-2"
+                    hidden={!any(["update-check", "update-betas", "update-now"])}
+                  >
                   <div class="flex flex-wrap items-center justify-between gap-2">
                     <h3 class="gp-label">Releases</h3>
                     <div class="flex items-center gap-2 text-micro text-textMuted">
@@ -2283,7 +2297,46 @@
                       {/if}
                     </div>
                   {/if}
-                </section>
+                  </section>
+                </div>
+                <div
+                  id="settings-subpanel-updates-support"
+                  role="tabpanel"
+                  aria-labelledby="settings-subtab-updates-support"
+                  hidden={currentSubTab !== "support"}
+                >
+                  <section class="gp-card p-4 flex flex-col gap-3" hidden={!any(["workspace-importer", "diagnostics-bundle", "crash-reports"])}>
+                    <div data-setting="workspace-importer" hidden={!shown("workspace-importer")} class="flex items-center justify-between gap-3 flex-wrap">
+                      <div>
+                        <h4 class="gp-label">Workspace &amp; MCP Importer</h4>
+                        <p class="text-micro text-textMuted">
+                          Preview and import repositories and MCP servers from Cursor, VS Code, GitKraken, Claude Code, or Codex.
+                        </p>
+                      </div>
+                      <button
+                        type="button"
+                        class="gp-btn"
+                        data-size="sm"
+                        onclick={() => (workspaceImporterOpen = true)}
+                        data-testid="open-workspace-importer-btn"
+                      >
+                        Import from Cursor / VS Code / GitKraken…
+                      </button>
+                    </div>
+                    <div data-setting="diagnostics-bundle" hidden={!shown("diagnostics-bundle")}>
+                      <DiagnosticsBundleCard />
+                    </div>
+                    <div data-setting="crash-reports" hidden={!shown("crash-reports")}>
+                      <SettingToggle
+                        label="Offer to report crashes"
+                        description="On by default. After a crash, the next launch shows what Waylode recorded, for you to edit. Nothing is sent unless you press a send button."
+                        ariaLabel="Offer to report crashes after Waylode quits unexpectedly"
+                        checked={$interfaceStore.offerCrashReports}
+                        onchange={(next) => interfaceStore.setOfferCrashReports(next)}
+                      />
+                    </div>
+                  </section>
+                </div>
               {/if}
             </div>
           {/each}
@@ -2315,3 +2368,13 @@
     />
   {/if}
 {/if}
+
+<style>
+  .settings-subtabs {
+    box-shadow: inset 0 -1px 0 var(--color-edge);
+  }
+
+  .settings-subtab[aria-selected="true"] {
+    box-shadow: inset 0 -2px 0 var(--color-accent);
+  }
+</style>
