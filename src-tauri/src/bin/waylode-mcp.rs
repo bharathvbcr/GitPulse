@@ -107,13 +107,24 @@ const SLOT_POLL: Duration = Duration::from_millis(2);
 
 /// How often an idle server checks whether its binary on disk was replaced or
 /// its parent process died so stale `waylode-mcp` PIDs do not accumulate.
+/// Starts at `DEFAULT_IDLE_POLL` right after activity and backs off
+/// exponentially up to `WATCHDOG_IDLE_RECHECK` while idle unless overridden.
 const DEFAULT_IDLE_POLL: Duration = Duration::from_secs(2);
 const IDLE_POLL_ENV: &str = "WAYLODE_MCP_IDLE_POLL_MS";
+const LEGACY_IDLE_POLL_ENV: &str = "GITPULSE_MCP_IDLE_POLL_MS";
 
-fn idle_poll_interval() -> Duration {
-    millis_from_env(IDLE_POLL_ENV, "GITPULSE_MCP_IDLE_POLL_MS")
-        .map(|d| d.max(Duration::from_millis(50)))
-        .unwrap_or(DEFAULT_IDLE_POLL)
+fn idle_poll_bounds() -> (Duration, Duration) {
+    match millis_from_env(IDLE_POLL_ENV, LEGACY_IDLE_POLL_ENV) {
+        Some(d) => {
+            let poll = d.max(Duration::from_millis(50));
+            (poll, poll)
+        }
+        None => (DEFAULT_IDLE_POLL, WATCHDOG_IDLE_RECHECK),
+    }
+}
+
+fn next_idle_poll_interval(current: Duration, max: Duration) -> Duration {
+    current.saturating_mul(2).min(max)
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -716,11 +727,21 @@ struct LifecycleGuard {
     at_frame_boundary: Arc<AtomicBool>,
     retire_reason: Arc<std::sync::atomic::AtomicU8>,
     poll_interval: Duration,
+    max_poll_interval: Duration,
 }
 
 impl LifecycleGuard {
+    #[cfg(test)]
     fn with_check(
         poll_interval: Duration,
+        retire_check: impl Fn() -> Option<Stop> + Send + Sync + 'static,
+    ) -> Self {
+        Self::with_backoff(poll_interval, poll_interval, retire_check)
+    }
+
+    fn with_backoff(
+        poll_interval: Duration,
+        max_poll_interval: Duration,
         retire_check: impl Fn() -> Option<Stop> + Send + Sync + 'static,
     ) -> Self {
         Self {
@@ -728,13 +749,15 @@ impl LifecycleGuard {
             at_frame_boundary: Arc::new(AtomicBool::new(true)),
             retire_reason: Arc::new(std::sync::atomic::AtomicU8::new(RETIRE_NONE)),
             poll_interval,
+            max_poll_interval: max_poll_interval.max(poll_interval),
         }
     }
 
     fn live() -> Self {
         let bin = BinaryIdentity::current();
         let parent = ParentWatcher::current();
-        Self::with_check(idle_poll_interval(), move || {
+        let (poll_interval, max_poll_interval) = idle_poll_bounds();
+        Self::with_backoff(poll_interval, max_poll_interval, move || {
             if parent.parent_died() {
                 return Some(Stop::ParentGone);
             }
@@ -776,6 +799,7 @@ struct HostInput {
     buffered: io::Cursor<Vec<u8>>,
     wire: Arc<Wire>,
     lifecycle: LifecycleGuard,
+    current_poll_interval: Duration,
 }
 
 impl HostInput {
@@ -826,11 +850,13 @@ impl HostInput {
                 }
             }
         })?;
+        let current_poll_interval = lifecycle.poll_interval;
         Ok(Self {
             receiver,
             buffered: io::Cursor::new(Vec::new()),
             wire,
             lifecycle,
+            current_poll_interval,
         })
     }
 }
@@ -854,11 +880,15 @@ impl Read for HostInput {
                     .store(false, Ordering::Release);
                 return Ok(count);
             }
-            // Wait up to `poll_interval` so idle sessions still notice parent
-            // death or an on-disk binary upgrade without tight polling.
-            match self.receiver.recv_timeout(self.lifecycle.poll_interval) {
+            // Wait up to `current_poll_interval` so idle sessions still notice
+            // parent death or an on-disk binary upgrade while backing off to
+            // `max_poll_interval` when idle.
+            match self.receiver.recv_timeout(self.current_poll_interval) {
                 Ok(Ok(chunk)) if chunk.is_empty() => return Ok(0),
-                Ok(Ok(chunk)) => self.buffered = io::Cursor::new(chunk),
+                Ok(Ok(chunk)) => {
+                    self.current_poll_interval = self.lifecycle.poll_interval;
+                    self.buffered = io::Cursor::new(chunk);
+                }
                 Ok(Err(error)) => return Err(error),
                 Err(mpsc::RecvTimeoutError::Timeout) => {
                     if self.lifecycle.at_frame_boundary.load(Ordering::Acquire) {
@@ -870,6 +900,10 @@ impl Read for HostInput {
                             ));
                         }
                     }
+                    self.current_poll_interval = next_idle_poll_interval(
+                        self.current_poll_interval,
+                        self.lifecycle.max_poll_interval,
+                    );
                 }
                 Err(mpsc::RecvTimeoutError::Disconnected) => {
                     return Err(io::Error::new(
@@ -3588,6 +3622,7 @@ mod cli_tests {
             receiver,
             buffered: io::Cursor::new(Vec::new()),
             wire: Arc::clone(&wire),
+            current_poll_interval: lifecycle.poll_interval,
             lifecycle: lifecycle.clone(),
         };
         let mut buf = [0u8; 64];
@@ -3602,9 +3637,152 @@ mod cli_tests {
             receiver: eof_rx,
             buffered: io::Cursor::new(Vec::new()),
             wire,
+            current_poll_interval: lifecycle.poll_interval,
             lifecycle,
         };
         assert_eq!(eof_input.read(&mut buf).unwrap(), 0);
         drop(sender);
+    }
+
+    #[test]
+    fn host_input_backs_off_idle_poll_up_to_cap_and_resets_on_data() {
+        // Verify doubling and saturating cap behavior directly, including
+        // near-Duration::MAX values that must not overflow.
+        let cap = Duration::from_millis(35);
+        let d1 = next_idle_poll_interval(Duration::from_millis(10), cap);
+        let d2 = next_idle_poll_interval(d1, cap);
+        let d3 = next_idle_poll_interval(d2, cap);
+        assert_eq!(d1, Duration::from_millis(20));
+        assert_eq!(d2, Duration::from_millis(35));
+        assert_eq!(d3, Duration::from_millis(35));
+        assert_eq!(
+            next_idle_poll_interval(Duration::MAX, Duration::from_secs(30)),
+            Duration::from_secs(30)
+        );
+        assert_eq!(
+            next_idle_poll_interval(Duration::MAX, Duration::MAX),
+            Duration::MAX
+        );
+
+        // After 1 clean timeout (10ms -> 20ms), the second check retires with
+        // current_poll_interval == 20ms.
+        let captured = CaptureBuf::default();
+        let wire = Arc::new(Wire::to(captured));
+        let (sender_a, receiver_a) = mpsc::sync_channel(2);
+        let checks_a = Arc::new(AtomicUsize::new(0));
+        let checks_a_ref = Arc::clone(&checks_a);
+        let lifecycle_a = LifecycleGuard::with_backoff(
+            Duration::from_millis(10),
+            Duration::from_millis(35),
+            move || {
+                if checks_a_ref.fetch_add(1, Ordering::AcqRel) >= 1 {
+                    Some(Stop::ParentGone)
+                } else {
+                    None
+                }
+            },
+        );
+        let mut input_a = HostInput {
+            receiver: receiver_a,
+            buffered: io::Cursor::new(Vec::new()),
+            wire: Arc::clone(&wire),
+            current_poll_interval: lifecycle_a.poll_interval,
+            lifecycle: lifecycle_a,
+        };
+        let mut buf = [0u8; 64];
+        let err = input_a.read(&mut buf).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::ConnectionAborted);
+        assert_eq!(checks_a.load(Ordering::Acquire), 2);
+        assert_eq!(input_a.current_poll_interval, Duration::from_millis(20));
+        drop(sender_a);
+
+        // After 3 clean timeouts (10ms -> 20ms -> 35ms -> 35ms), incoming data
+        // arrives and resets current_poll_interval back to poll_interval (10ms).
+        let (sender_b, receiver_b) = mpsc::sync_channel(2);
+        let sender_for_check = sender_b.clone();
+        let checks_b = Arc::new(AtomicUsize::new(0));
+        let checks_b_ref = Arc::clone(&checks_b);
+        let lifecycle_b = LifecycleGuard::with_backoff(
+            Duration::from_millis(10),
+            Duration::from_millis(35),
+            move || {
+                let n = checks_b_ref.fetch_add(1, Ordering::AcqRel);
+                if n == 2 {
+                    sender_for_check.send(Ok(b"ping".to_vec())).unwrap();
+                }
+                None
+            },
+        );
+        let mut input_b = HostInput {
+            receiver: receiver_b,
+            buffered: io::Cursor::new(Vec::new()),
+            wire,
+            current_poll_interval: lifecycle_b.poll_interval,
+            lifecycle: lifecycle_b,
+        };
+        let started = Instant::now();
+        let count = input_b.read(&mut buf).unwrap();
+        let elapsed = started.elapsed();
+        assert_eq!(&buf[..count], b"ping");
+        assert_eq!(checks_b.load(Ordering::Acquire), 3);
+        assert_eq!(input_b.current_poll_interval, Duration::from_millis(10));
+        // Total idle waits were 10ms + 20ms + 35ms = 65ms (well above fixed 30ms).
+        assert!(
+            elapsed >= Duration::from_millis(50),
+            "expected backed-off idle waits (>=50ms), got {elapsed:?}"
+        );
+        drop(sender_b);
+    }
+
+    #[test]
+    fn idle_poll_bounds_uses_backoff_by_default_and_fixed_interval_on_env_override() {
+        let serial = crate::test_env::env_serial();
+
+        {
+            let _binding = crate::test_env::bind_env(&serial)
+                .remove(IDLE_POLL_ENV)
+                .remove(LEGACY_IDLE_POLL_ENV);
+            assert_eq!(
+                idle_poll_bounds(),
+                (DEFAULT_IDLE_POLL, WATCHDOG_IDLE_RECHECK)
+            );
+            let guard = LifecycleGuard::live();
+            assert_eq!(guard.poll_interval, DEFAULT_IDLE_POLL);
+            assert_eq!(guard.max_poll_interval, WATCHDOG_IDLE_RECHECK);
+        }
+
+        {
+            let _binding = crate::test_env::bind_env(&serial)
+                .remove(LEGACY_IDLE_POLL_ENV)
+                .set(IDLE_POLL_ENV, "500");
+            assert_eq!(
+                idle_poll_bounds(),
+                (Duration::from_millis(500), Duration::from_millis(500))
+            );
+            let guard = LifecycleGuard::live();
+            assert_eq!(guard.poll_interval, Duration::from_millis(500));
+            assert_eq!(guard.max_poll_interval, Duration::from_millis(500));
+        }
+
+        {
+            let _binding = crate::test_env::bind_env(&serial)
+                .remove(IDLE_POLL_ENV)
+                .set(LEGACY_IDLE_POLL_ENV, "750");
+            assert_eq!(
+                idle_poll_bounds(),
+                (Duration::from_millis(750), Duration::from_millis(750))
+            );
+        }
+
+        {
+            // Sub-50ms overrides clamp to 50ms and remain fixed.
+            let _binding = crate::test_env::bind_env(&serial)
+                .remove(LEGACY_IDLE_POLL_ENV)
+                .set(IDLE_POLL_ENV, "10");
+            assert_eq!(
+                idle_poll_bounds(),
+                (Duration::from_millis(50), Duration::from_millis(50))
+            );
+        }
     }
 }
