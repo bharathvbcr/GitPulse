@@ -265,4 +265,31 @@ describe("CommitComposer", () => {
     }
     expect(effects[1]).toContain("getImpactLayeredMany(repo");
   });
+
+  it("guards commit triggers and renders busy feedback while committing", () => {
+    expect(source).toContain("const mutationActivity = repoStore.mutationActivity;");
+    expect(source).toContain('($mutationActivity[$currentRepoPath] ?? []).includes("commit")');
+    expect(source).toContain("let commitBusy = $derived(isCommitting || commitActivityBusy);");
+    expect(source).toContain("commitBusy || !commitMessage.trim() || conflictedCount > 0 || nothingToCommit");
+
+    const handleCommitFn = source.slice(
+      source.indexOf("async function handleCommit("),
+      source.indexOf("async function focusMessage()"),
+    );
+    expect(handleCommitFn).toContain("if (commitBusy) return;");
+
+    const keydownFn = source.slice(
+      source.indexOf("function onMessageKeydown("),
+      source.indexOf("function duration("),
+    );
+    expect(keydownFn).toContain("if (commitBusy) return;");
+    expect(keydownFn.indexOf("if (commitBusy) return;")).toBeLessThan(
+      keydownFn.indexOf("includeUnstaged = true;"),
+    );
+
+    expect(source).toContain("{#if commitBusy}\n    <HookRunNotice />");
+    expect(source).toContain("aria-busy={commitBusy}");
+    expect(source).toContain('<LoaderCircle size={12} class="animate-spin" aria-hidden="true" />');
+    expect(source).toContain("<span>Committing…</span>");
+  });
 });

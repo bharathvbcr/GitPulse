@@ -75,10 +75,44 @@ describe("DiffViewer source contracts", () => {
     expect(source).toContain("let stagingBlocked = $derived(truncatedSource || whitespaceView);");
     // Every staging control reads the one flag; none re-derives it from truncation alone.
     expect(source).not.toContain("disabled={truncatedSource}");
-    expect(source.split("disabled={stagingBlocked}").length - 1).toBe(4); // two hunk buttons, two selection buttons
+    expect(source.split("disabled={stagingBlocked || isPatchStaging}").length - 1).toBe(4); // two hunk buttons, two selection buttons
     // The functions refuse too, so no path but the buttons can send a -w patch.
     expect(source).toContain("if (stagingBlocked || !$repoStore.selectedFilePath) return;");
     expect(source).toContain("if (whitespaceView || !lineSelectable(index)) return;");
+  });
+
+  it("tracks patch staging activity, guards re-entry, and surfaces failures via reportFailure", () => {
+    expect(source).toContain("const mutationActivity = repoStore.mutationActivity;");
+    expect(source).toContain('activePatchMutations.includes("stage-patch")');
+    expect(source).toContain('activePatchMutations.includes("unstage-patch")');
+    expect(source).toContain("let isPatchStaging = $derived(isStagingPatch || isUnstagingPatch);");
+    expect(source.split("aria-busy={isPatchStaging}").length - 1).toBe(4);
+    expect(source).toContain('"Staging…"');
+    expect(source).toContain('"Unstaging…"');
+
+    const stageHunkFn = source.slice(
+      source.indexOf("async function stageHunk("),
+      source.indexOf("async function copySelectedLines("),
+    );
+    expect(stageHunkFn).toContain("if (isPatchStaging) return;");
+    expect(stageHunkFn).toContain("reportFailure(");
+    expect(stageHunkFn).toContain('"Couldn\'t unstage the hunk"');
+    expect(stageHunkFn).toContain('"Couldn\'t stage the hunk"');
+
+    const stageSelectedFn = source.slice(
+      source.indexOf("async function stageSelected("),
+      source.indexOf("async function copyPatch("),
+    );
+    expect(stageSelectedFn).toContain("if (stagingBlocked || isPatchStaging || !$repoStore.selectedFilePath || selectedLines.size === 0) return;");
+    expect(stageSelectedFn).toContain("reportFailure(");
+    expect(stageSelectedFn).toContain('"Couldn\'t stage the selected lines"');
+    expect(stageSelectedFn).toContain('"Couldn\'t unstage the selected lines"');
+
+    // Keyboard shortcuts s/u refuse while a patch is applying.
+    expect(source).toContain("if (!isWorkingTreeFile || isStaged || stagingBlocked || isPatchStaging) return false;");
+    expect(source).toContain("if (!isWorkingTreeFile || !isStaged || stagingBlocked || isPatchStaging) return false;");
+    expect(source).toContain('if (lower === "s" && isWorkingTreeFile && !isStaged && !stagingBlocked && !isPatchStaging)');
+    expect(source).toContain('if (lower === "u" && isWorkingTreeFile && isStaged && !stagingBlocked && !isPatchStaging)');
   });
 
   it("words a failed read through describeFailure and offers Try again, not a spinner or a raw message", () => {
