@@ -89,6 +89,26 @@ export interface MaviConversationCheck {
   readonly root: string | null;
 }
 
+/** `MaviHistoryStatus` in src-tauri/src/mavi/mod.rs (`cmd_mavi_history`). */
+export type MaviHistoryStatus = "found" | "elsewhere" | "absent" | "unavailable";
+
+/** `HistoryRequest` in src-tauri/src/mavi/mod.rs (`cmd_mavi_history`). */
+export interface MaviHistoryRequest {
+  readonly conversationId: string;
+  readonly repoPath?: string;
+  readonly host?: string;
+  readonly dir?: string;
+}
+
+/** `MaviHistory` in src-tauri/src/mavi/mod.rs (`cmd_mavi_history`). */
+export interface MaviHistory {
+  readonly status: MaviHistoryStatus;
+  readonly lines: string[];
+  readonly turns: number;
+  readonly truncated: boolean;
+  readonly reason: string | null;
+}
+
 /** The `mavi-event` payload: a batch of one thread's lines. */
 export interface MaviEventPayload {
   readonly id: string;

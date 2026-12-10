@@ -6,6 +6,8 @@ import type { MaviWorkSummary, SummarizeRequest } from "./types";
 const host = vi.hoisted(() => ({
   summarizeCalls: [] as SummarizeRequest[],
   summarizeImpl: null as null | ((req: SummarizeRequest) => Promise<MaviWorkSummary>),
+  historyCalls: [] as unknown[],
+  historyImpl: null as null | ((req: unknown) => Promise<{ status: string; lines: string[]; turns: number; truncated: boolean; reason: string | null }>),
 }));
 
 vi.mock("./client", () => ({
@@ -33,6 +35,11 @@ vi.mock("./client", () => ({
       last_turn: null,
     })),
     events: vi.fn(async () => ({ entries: [], next_seq: 1, summary: null })),
+    history: vi.fn(async (request: unknown) => {
+      host.historyCalls.push(request);
+      if (host.historyImpl) return host.historyImpl(request);
+      return { status: "absent", lines: [], turns: 0, truncated: false, reason: null };
+    }),
     send: vi.fn(async () => 1),
     answer: vi.fn(async () => {}),
     interrupt: vi.fn(async () => {}),
@@ -177,6 +184,40 @@ describe("buildClientTranscript", () => {
     expect(out).not.toContain("huge output");
     expect(out).not.toContain("The agent ended.");
   });
+
+  it("uses tail-first budgeting past 24,000 chars, preserving opening prompt and newest turns in chronological order", async () => {
+    const { buildClientTranscript } = await import("./store.svelte");
+    const timeline = emptyThread();
+    timeline.items.push({ kind: "user", id: "u0", turn: 1, text: "Original goal: migrate database schema", at: 1 });
+    for (let i = 1; i <= 40; i++) {
+      timeline.items.push(
+        { kind: "user", id: `u${i}`, turn: i + 1, text: `Turn ${i} prompt ${"p".repeat(350)}`, at: i + 1 },
+        { kind: "assistant", id: `a${i}`, turn: i + 1, messageId: `m${i}`, text: `Turn ${i} reply ${"r".repeat(350)}`, streaming: false, final: true },
+      );
+    }
+    timeline.items.push({
+      kind: "assistant",
+      id: "a-final",
+      turn: 42,
+      messageId: "m-final",
+      text: "Final conclusion: migration verified and green.",
+      streaming: false,
+      final: true,
+    });
+
+    const out = buildClientTranscript(timeline);
+    expect(out.length).toBeLessThanOrEqual(24_000);
+    expect(out.startsWith("User: Original goal: migrate database schema\n[earlier turns omitted]\n")).toBe(true);
+    expect(out).toContain("Final conclusion: migration verified and green.");
+    // Early middle turns were dropped while newest turns remain in chronological order.
+    expect(out).not.toContain("Turn 1 prompt");
+    const idx39 = out.indexOf("Turn 39 reply");
+    const idx40 = out.indexOf("Turn 40 reply");
+    const idxFinal = out.indexOf("Final conclusion: migration verified and green.");
+    expect(idx39).toBeGreaterThan(0);
+    expect(idx40).toBeGreaterThan(idx39);
+    expect(idxFinal).toBeGreaterThan(idx40);
+  });
 });
 
 describe("maviStore.summarize", () => {
@@ -187,6 +228,8 @@ describe("maviStore.summarize", () => {
     vi.stubGlobal("localStorage", storage);
     host.summarizeCalls.length = 0;
     host.summarizeImpl = null;
+    host.historyCalls.length = 0;
+    host.historyImpl = null;
   });
 
   afterEach(() => {
@@ -245,5 +288,35 @@ describe("maviStore.summarize", () => {
     maviStore.forget(key);
     expect(maviStore.summaryErrors[key]).toBeUndefined();
     expect(maviStore.summarizing[key]).toBeUndefined();
+  });
+
+  it("hydrates a stopped thread's saved transcript before summarizing", async () => {
+    const convId = "0d235a3d-03cf-44a9-ad04-effb59321456";
+    storage.setItem(
+      THREADS_STORAGE_KEY,
+      JSON.stringify([makeRecord("stopped-1", { sessionId: null, conversationId: convId })]),
+    );
+    host.historyImpl = async () => ({
+      status: "found",
+      turns: 1,
+      truncated: false,
+      reason: null,
+      lines: [
+        JSON.stringify({ type: "mavi_user", text: "Audit cache invalidation", turn: 1 }),
+        JSON.stringify({ type: "assistant", message: { id: "a1", content: [{ type: "text", text: "Fixed stale key eviction." }] } }),
+      ],
+    });
+
+    vi.resetModules();
+    const { maviStore } = await import("./store.svelte");
+    await maviStore.init();
+    expect(maviStore.timelines["stopped-1"]).toBeUndefined();
+
+    const saved = await maviStore.summarize("stopped-1", { engine: "claude", model: "haiku" });
+    expect(saved).not.toBeNull();
+    expect(host.historyCalls).toEqual([{ conversationId: convId, repoPath: "/repo" }]);
+    expect(host.summarizeCalls).toHaveLength(1);
+    expect(host.summarizeCalls[0]!.transcript).toContain("User: Audit cache invalidation");
+    expect(host.summarizeCalls[0]!.transcript).toContain("Assistant: Fixed stale key eviction.");
   });
 });

@@ -649,6 +649,9 @@ fn earlier_turns(
             Ok(history::RemoteLoad::Elsewhere) => Err(CommandError::plain(
                 "Claude Code saved this conversation for another directory on the host; it can only continue there.",
             )),
+            Ok(history::RemoteLoad::Absent) => Ok(history::unavailable(
+                "Claude Code saved no conversation with this id on the host.",
+            )),
             Err(reason) => Ok(history::unavailable(&reason)),
         },
     }
@@ -889,6 +892,162 @@ pub async fn cmd_mavi_file_diff(
 /// turn's fingerprint) as a path relative to the worktree root.
 fn relative_to(root: &Path, path: &str) -> String {
     worktree::relative_text(&root.to_string_lossy(), path).unwrap_or_else(|| path.to_owned())
+}
+
+/// Request to read a saved Claude Code transcript without starting an agent.
+#[derive(Clone, Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+pub struct HistoryRequest {
+    pub conversation_id: String,
+    #[serde(default)]
+    pub repo_path: Option<String>,
+    #[serde(default)]
+    pub host: Option<String>,
+    #[serde(default)]
+    pub dir: Option<String>,
+}
+
+/// Availability of a thread's saved transcript for read-only viewing.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MaviHistoryStatus {
+    Found,
+    Elsewhere,
+    Absent,
+    Unavailable,
+}
+
+/// Prepared timeline lines and metadata returned by [`cmd_mavi_history`].
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MaviHistory {
+    pub status: MaviHistoryStatus,
+    pub lines: Vec<String>,
+    pub turns: u32,
+    pub truncated: bool,
+    pub reason: Option<String>,
+}
+
+fn history_lines_readonly(mut lines: Vec<String>) -> Vec<String> {
+    // `history::convert` closes with a `mavi_history_end` marker ("Continues in
+    // Mavi from here.") meant for live resumes; read-only viewing drops it.
+    if lines
+        .last()
+        .is_some_and(|l| l.contains("\"type\":\"mavi_history_end\""))
+    {
+        lines.pop();
+    }
+    lines
+}
+
+fn load_history(request: HistoryRequest) -> Result<MaviHistory, CommandError> {
+    let raw_id = request.conversation_id.trim();
+    if !ssh::is_uuid(raw_id) {
+        return Err(CommandError::plain("A conversation id is a UUID."));
+    }
+    let id = raw_id.to_ascii_lowercase();
+    match (&request.repo_path, &request.host) {
+        (Some(repo_path), None) => {
+            let root = worktree_root(repo_path)?;
+            let found = history::check(&root, &id);
+            match found.state {
+                history::MaviTranscriptState::Found => match history::load(&root, &id) {
+                    Ok(hist) => Ok(MaviHistory {
+                        status: MaviHistoryStatus::Found,
+                        lines: history_lines_readonly(hist.lines),
+                        turns: hist.turns,
+                        truncated: hist.truncated,
+                        reason: None,
+                    }),
+                    Err(reason) => Ok(MaviHistory {
+                        status: MaviHistoryStatus::Unavailable,
+                        lines: Vec::new(),
+                        turns: 0,
+                        truncated: false,
+                        reason: Some(reason),
+                    }),
+                },
+                history::MaviTranscriptState::Elsewhere => Ok(MaviHistory {
+                    status: MaviHistoryStatus::Elsewhere,
+                    lines: Vec::new(),
+                    turns: 0,
+                    truncated: false,
+                    reason: found.reason,
+                }),
+                history::MaviTranscriptState::Absent => Ok(MaviHistory {
+                    status: MaviHistoryStatus::Absent,
+                    lines: Vec::new(),
+                    turns: 0,
+                    truncated: false,
+                    reason: found.reason,
+                }),
+                history::MaviTranscriptState::Unknown => Ok(MaviHistory {
+                    status: MaviHistoryStatus::Unavailable,
+                    lines: Vec::new(),
+                    turns: 0,
+                    truncated: false,
+                    reason: found.reason,
+                }),
+            }
+        }
+        (None, Some(host)) => {
+            let dir = request.dir.as_deref().unwrap_or("~").trim().to_owned();
+            if !ssh::valid_host(host) {
+                return Err(CommandError::plain(
+                    "That is not a host name ssh accepts here.",
+                ));
+            }
+            if !ssh::valid_remote_dir(&dir) {
+                return Err(CommandError::plain(
+                    "Give the remote directory as an absolute or ~/ path.",
+                ));
+            }
+            match history::load_remote(host, &dir, &id) {
+                Ok(history::RemoteLoad::Loaded(hist)) => Ok(MaviHistory {
+                    status: MaviHistoryStatus::Found,
+                    lines: history_lines_readonly(hist.lines),
+                    turns: hist.turns,
+                    truncated: hist.truncated,
+                    reason: None,
+                }),
+                Ok(history::RemoteLoad::Elsewhere) => Ok(MaviHistory {
+                    status: MaviHistoryStatus::Elsewhere,
+                    lines: Vec::new(),
+                    turns: 0,
+                    truncated: false,
+                    reason: Some(
+                        "Claude Code saved this conversation for another directory on the host; it can only continue there."
+                            .into(),
+                    ),
+                }),
+                Ok(history::RemoteLoad::Absent) => Ok(MaviHistory {
+                    status: MaviHistoryStatus::Absent,
+                    lines: Vec::new(),
+                    turns: 0,
+                    truncated: false,
+                    reason: Some(
+                        "Claude Code saved no conversation with this id on the host.".into(),
+                    ),
+                }),
+                Err(reason) => Ok(MaviHistory {
+                    status: MaviHistoryStatus::Unavailable,
+                    lines: Vec::new(),
+                    turns: 0,
+                    truncated: false,
+                    reason: Some(reason),
+                }),
+            }
+        }
+        _ => Err(CommandError::plain(
+            "Give a local repository path or an SSH host.",
+        )),
+    }
+}
+
+/// Reads a stopped thread's saved Claude Code transcript without starting an agent.
+#[tauri::command(async)]
+pub async fn cmd_mavi_history(request: HistoryRequest) -> Result<MaviHistory, IpcError> {
+    off_thread(move || load_history(request)).await
 }
 
 /// Whether a conversation can be resumed in `repo_path`: its transcript is
@@ -1233,5 +1392,81 @@ mod tests {
         assert_eq!(infos[0].size_bytes, Some(5));
         assert_eq!(infos[1].kind, "directory");
         assert_eq!(infos[1].name, "nested");
+    }
+
+    #[test]
+    fn history_request_validates_uuid_and_target() {
+        let parsed: HistoryRequest = serde_json::from_value(serde_json::json!({
+            "conversationId": "0d235a3d-03cf-44a9-ad04-effb59321456",
+            "repoPath": "/repo"
+        }))
+        .expect("camelCase HistoryRequest parses");
+        assert_eq!(parsed.repo_path.as_deref(), Some("/repo"));
+
+        // Rejects non-UUID conversation ids before touching disk or SSH.
+        let bad_id = load_history(HistoryRequest {
+            conversation_id: "../etc/passwd".into(),
+            repo_path: Some("/repo".into()),
+            host: None,
+            dir: None,
+        });
+        assert!(bad_id.is_err());
+
+        // Rejects missing or ambiguous targets.
+        let no_target = load_history(HistoryRequest {
+            conversation_id: "0d235a3d-03cf-44a9-ad04-effb59321456".into(),
+            repo_path: None,
+            host: None,
+            dir: None,
+        });
+        assert!(no_target.is_err());
+
+        let both_targets = load_history(HistoryRequest {
+            conversation_id: "0d235a3d-03cf-44a9-ad04-effb59321456".into(),
+            repo_path: Some("/repo".into()),
+            host: Some("devbox".into()),
+            dir: Some("~/repo".into()),
+        });
+        assert!(both_targets.is_err());
+
+        // Rejects invalid SSH host or dir.
+        let bad_host = load_history(HistoryRequest {
+            conversation_id: "0d235a3d-03cf-44a9-ad04-effb59321456".into(),
+            repo_path: None,
+            host: Some("-oProxyCommand=evil".into()),
+            dir: Some("~/repo".into()),
+        });
+        assert!(bad_host.is_err());
+    }
+
+    #[test]
+    fn load_history_reports_absent_for_missing_local_transcript_and_drops_resume_end_marker() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir(dir.path().join(".git")).unwrap();
+        let res = load_history(HistoryRequest {
+            conversation_id: "0d235a3d-03cf-44a9-ad04-effb59321456".into(),
+            repo_path: Some(dir.path().to_string_lossy().into_owned()),
+            host: None,
+            dir: None,
+        })
+        .expect("valid git repo returns typed absent status");
+        assert_eq!(res.status, MaviHistoryStatus::Absent);
+        assert!(res.lines.is_empty());
+        assert_eq!(res.turns, 0);
+        assert!(!res.truncated);
+
+        // `history_lines_readonly` drops the trailing `mavi_history_end` marker.
+        let hist = history::convert(
+            &serde_json::json!({"type":"user","message":{"role":"user","content":"hi"}})
+                .to_string(),
+            false,
+        );
+        let readonly = history_lines_readonly(hist.lines);
+        assert!(!readonly
+            .iter()
+            .any(|l| l.contains("\"type\":\"mavi_history_end\"")));
+        assert!(readonly
+            .iter()
+            .any(|l| l.contains("\"type\":\"mavi_user\"")));
     }
 }

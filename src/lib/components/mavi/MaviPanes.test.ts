@@ -109,4 +109,25 @@ describe("MaviView split panes", () => {
     expect(html).toContain("Tokenizer is the hot spot.");
     expect(render(MaviSharedContextBar, { props: { threadKey: "a" } }).body).not.toContain("Goes with your next message");
   });
+
+  it("renders a read-only availability notice for stopped threads without a transcript and a find button", () => {
+    maviStore.records = [
+      {
+        ...record("stopped", "Old thread"),
+        sessionId: null,
+        conversationId: "0d235a3d-03cf-44a9-ad04-effb59321456",
+      },
+    ];
+    maviStore.summaries = {};
+    maviStore.timelines = { stopped: emptyThread() };
+    maviStore.historyStatus = { stopped: { status: "absent", reason: "Claude Code saved no conversation with this id." } };
+    maviStore.panes = [{ id: "p1", key: "stopped" }];
+    maviStore.focusedPaneId = "p1";
+
+    const html = render(MaviView).body;
+    expect(html).toContain('data-testid="mavi-empty-readonly"');
+    expect(html).toContain("Claude Code saved no conversation with this id.");
+    expect(html).not.toContain("The conversation starts with your first message.");
+    expect(html).toContain('data-testid="mavi-find-btn"');
+  });
 });
