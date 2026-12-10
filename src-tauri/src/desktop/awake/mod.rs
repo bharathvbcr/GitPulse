@@ -57,7 +57,8 @@ use self::sleep_guard::{MacAssertionBackend, PmsetSleepGuard};
 #[cfg(not(target_os = "macos"))]
 use self::sleep_guard::{NoopAssertionBackend, NoopSleepGuard};
 use self::store::{
-    awake_dir, clear_state, load_state, quarantine_unreadable_session, save_state, StoreError,
+    awake_dir, clear_state, load_state, quarantine_unreadable_session, save_state, session_path,
+    StoreError,
 };
 
 use crate::sysload::{OsSensor, Sensor};
@@ -309,10 +310,26 @@ impl AwakeManager {
         }
     }
 
-    /// Reconciles leftover `session.json` state from a crash/reboot and probes foreign sleep overrides.
+    /// Reconciles leftover `session.json` state from a crash/reboot.
+    ///
+    /// Short-circuits without acquiring the recovery lock or probing `pmset`
+    /// when `session.json` does not exist; foreign `SleepDisabled` detection is
+    /// deferred to the background monitor loop.
     pub fn reconcile_on_startup(&self) {
+        let sleep_guard = platform_sleep_guard();
+        self.reconcile_on_startup_with(&sleep_guard);
+    }
+
+    fn reconcile_on_startup_with(&self, sleep_guard: &dyn SleepGuarding) {
         let config_dir = { self.lock_inner().config_dir.clone() };
         let dir = awake_dir(&config_dir);
+        if matches!(
+            std::fs::symlink_metadata(session_path(&dir)),
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound
+        ) {
+            SESSION_ACTIVE.store(false, Ordering::Release);
+            return;
+        }
         let lock = match RecoveryLockHandle::acquire_blocking(&config_dir) {
             Ok(lock) => lock,
             Err(err) => {
@@ -323,22 +340,11 @@ impl AwakeManager {
         };
 
         let current_boot = current_boot_session();
-        let sleep_guard = platform_sleep_guard();
 
         match load_state(&dir) {
             Ok(None) => {
-                let foreign = sleep_guard
-                    .probe_status()
-                    .ok()
-                    .is_some_and(|live| is_foreign_sleep_disabled(live, None));
                 drop(lock);
                 SESSION_ACTIVE.store(false, Ordering::Release);
-                if foreign {
-                    self.push_warning(
-                        "SleepDisabled is already set to 1 outside Waylode; Waylode will not overwrite foreign sleep configuration."
-                            .to_string(),
-                    );
-                }
             }
             Ok(Some(mut sess)) => {
                 let mut warnings = Vec::new();
@@ -354,7 +360,7 @@ impl AwakeManager {
                     let outcome = Self::restore_session_hardware(
                         &mut sess,
                         &current_boot,
-                        &sleep_guard,
+                        sleep_guard,
                         &lock,
                         &mut warnings,
                         &mut disconnected_audio,
@@ -1232,7 +1238,24 @@ impl AwakeManager {
         }
     }
 
+    fn probe_foreign_sleep_disabled_if_idle(&self, sleep_guard: &dyn SleepGuarding) {
+        if self.lock_inner().session.is_some() {
+            return;
+        }
+        let foreign = sleep_guard
+            .probe_status()
+            .ok()
+            .is_some_and(|live| is_foreign_sleep_disabled(live, None));
+        if foreign {
+            self.push_warning(
+                "SleepDisabled is already set to 1 outside Waylode; Waylode will not overwrite foreign sleep configuration."
+                    .to_string(),
+            );
+        }
+    }
+
     fn monitor_loop(self: Arc<Self>) {
+        self.probe_foreign_sleep_disabled_if_idle(&platform_sleep_guard());
         let config_dir = { self.lock_inner().config_dir.clone() };
         let mut sensor = OsSensor::new(&config_dir);
         while !self.shutdown_flag.load(Ordering::Acquire) {
@@ -2659,5 +2682,83 @@ mod tests {
                 Some(EndOutcome::Restored)
             );
         }
+    }
+
+    struct CountingSleepGuard {
+        probe_calls: std::sync::atomic::AtomicUsize,
+        live_status: sleep_guard::PmsetLiveStatus,
+    }
+
+    impl CountingSleepGuard {
+        fn new(sleep_disabled: Option<bool>) -> Self {
+            Self {
+                probe_calls: std::sync::atomic::AtomicUsize::new(0),
+                live_status: sleep_guard::PmsetLiveStatus {
+                    sleep_disabled,
+                    low_power_mode: None,
+                },
+            }
+        }
+    }
+
+    impl SleepGuarding for CountingSleepGuard {
+        fn probe_status(&self) -> Result<sleep_guard::PmsetLiveStatus, SleepGuardError> {
+            self.probe_calls.fetch_add(1, Ordering::SeqCst);
+            Ok(self.live_status)
+        }
+
+        fn run_command(
+            &self,
+            _cmd: PmsetCommand,
+            _lock: &RecoveryLockHandle,
+        ) -> Result<(), SleepGuardError> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn reconcile_on_startup_short_circuits_without_lock_or_probe_when_idle() {
+        let dir = tempfile::tempdir().unwrap();
+        let mgr = AwakeManager::new(dir.path().to_path_buf());
+        let guard = CountingSleepGuard::new(Some(true));
+
+        mgr.reconcile_on_startup_with(&guard);
+
+        assert_eq!(
+            guard.probe_calls.load(Ordering::SeqCst),
+            0,
+            "idle startup reconcile must not probe pmset"
+        );
+        assert!(
+            !lock::recovery_lock_path(dir.path()).exists(),
+            "idle startup reconcile must not create or acquire the recovery lock"
+        );
+
+        // Even when another holder owns the recovery lock, idle startup reconcile
+        // must return immediately without blocking on flock.
+        #[cfg(unix)]
+        {
+            let _held = RecoveryLockHandle::try_acquire(dir.path()).unwrap();
+            mgr.reconcile_on_startup_with(&guard);
+            assert_eq!(guard.probe_calls.load(Ordering::SeqCst), 0);
+        }
+    }
+
+    #[test]
+    fn deferred_foreign_sleep_probe_warns_when_idle() {
+        let dir = tempfile::tempdir().unwrap();
+        let mgr = AwakeManager::new(dir.path().to_path_buf());
+        let guard = CountingSleepGuard::new(Some(true));
+
+        mgr.probe_foreign_sleep_disabled_if_idle(&guard);
+
+        assert_eq!(guard.probe_calls.load(Ordering::SeqCst), 1);
+        let warnings = mgr.lock_inner().warnings.clone();
+        assert!(
+            warnings
+                .iter()
+                .any(|w| w.contains("SleepDisabled is already set to 1 outside Waylode")),
+            "expected foreign SleepDisabled warning, got {warnings:?}"
+        );
     }
 }
