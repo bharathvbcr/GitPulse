@@ -14,7 +14,7 @@
 
 use serde::Serialize;
 use std::collections::VecDeque;
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 /// Most wakes held at once. The mailbox holds at most 7 pending messages per
@@ -48,33 +48,43 @@ impl PeerWake {
 }
 
 struct Held {
+    seq: u64,
     wake: PeerWake,
     queued_at: Instant,
 }
 
+#[derive(Default)]
+struct QueueState {
+    next_seq: u64,
+    held: VecDeque<Held>,
+}
+
 /// Bounded, `msg_id`-keyed store of pending wakes. Lives in `DesktopState`, so
 /// it survives the main window's hibernation.
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub struct PeerWakeQueue {
-    held: Mutex<VecDeque<Held>>,
+    held: Arc<Mutex<QueueState>>,
 }
 
 impl PeerWakeQueue {
     /// Records `wake`. A second wake for the same `msg_id` replaces the first
     /// rather than stacking. Returns whether the queue did not already hold it.
     pub fn push(&self, wake: PeerWake) -> bool {
-        let Ok(mut held) = self.held.lock() else {
+        let Ok(mut state) = self.held.lock() else {
             return false;
         };
-        let known = held.iter().position(|h| h.wake.msg_id == wake.msg_id);
+        let known = state.held.iter().position(|h| h.wake.msg_id == wake.msg_id);
         let fresh = known.is_none();
         if let Some(index) = known {
-            held.remove(index);
+            state.held.remove(index);
         }
-        while held.len() >= MAX_PENDING_WAKES {
-            held.pop_front();
+        while state.held.len() >= MAX_PENDING_WAKES {
+            state.held.pop_front();
         }
-        held.push_back(Held {
+        let seq = state.next_seq;
+        state.next_seq = state.next_seq.wrapping_add(1);
+        state.held.push_back(Held {
+            seq,
             wake,
             queued_at: Instant::now(),
         });
@@ -83,17 +93,39 @@ impl PeerWakeQueue {
 
     /// Drops every wake `still_pending` rejects or that outlived [`WAKE_TTL`],
     /// then returns, oldest first, the ones aimed at this session.
+    ///
+    /// Releases the internal mutex before calling `still_pending` so mailbox
+    /// disk scans do not block concurrent `push` calls. Pruned entries are
+    /// matched by their monotonic `seq` so a concurrent `push` with the same
+    /// `msg_id` is never dropped by a stale probe.
     pub fn pending_for(
         &self,
         session_id: &str,
         provider_session_id: Option<&str>,
         still_pending: impl Fn(&PeerWake) -> bool,
     ) -> Vec<PeerWake> {
-        let Ok(mut held) = self.held.lock() else {
+        let snapshot: Vec<(u64, PeerWake)> = {
+            let Ok(mut state) = self.held.lock() else {
+                return Vec::new();
+            };
+            state.held.retain(|h| h.queued_at.elapsed() < WAKE_TTL);
+            state.held.iter().map(|h| (h.seq, h.wake.clone())).collect()
+        };
+
+        let rejected_seqs: Vec<u64> = snapshot
+            .iter()
+            .filter_map(|(seq, wake)| (!still_pending(wake)).then_some(*seq))
+            .collect();
+
+        let Ok(mut state) = self.held.lock() else {
             return Vec::new();
         };
-        held.retain(|h| h.queued_at.elapsed() < WAKE_TTL && still_pending(&h.wake));
-        held.iter()
+        state
+            .held
+            .retain(|h| h.queued_at.elapsed() < WAKE_TTL && !rejected_seqs.contains(&h.seq));
+        state
+            .held
+            .iter()
             .filter(|h| h.wake.targets(session_id, provider_session_id))
             .map(|h| h.wake.clone())
             .collect()
@@ -101,7 +133,7 @@ impl PeerWakeQueue {
 
     #[cfg(test)]
     pub(crate) fn len(&self) -> usize {
-        self.held.lock().map_or(0, |held| held.len())
+        self.held.lock().map_or(0, |state| state.held.len())
     }
 }
 
@@ -169,14 +201,24 @@ pub struct PeerInboxPending {
     pub auto_wake: Option<bool>,
 }
 
+fn is_agy_for_tab(record: &crate::engine::agent_bus::PeerRecord, session_id: &str) -> bool {
+    record.provider == "agy" && record.terminal_session_id.as_deref() == Some(session_id)
+}
+
 fn peer_for_tab(repo: &str, session_id: &str) -> Option<crate::engine::agent_bus::PeerRecord> {
+    if let Ok(stored) = crate::engine::agent_bus::list_stored_peers(repo) {
+        if let Some(record) = stored
+            .into_iter()
+            .find(|record| is_agy_for_tab(record, session_id))
+        {
+            return Some(record);
+        }
+    }
     crate::engine::agent_bus::list_reconciled_peers(repo)
         .ok()?
         .into_iter()
         .map(|peer| peer.record)
-        .find(|record| {
-            record.provider == "agy" && record.terminal_session_id.as_deref() == Some(session_id)
-        })
+        .find(|record| is_agy_for_tab(record, session_id))
 }
 
 /// The wakes waiting for a tab, pruned against the mailbox, plus its stored
@@ -419,5 +461,206 @@ mod tests {
             peers.is_empty(),
             "a refused write must not register a peer: {peers:?}"
         );
+    }
+
+    #[test]
+    fn push_completes_while_pending_for_is_probing_mailbox() {
+        let queue = PeerWakeQueue::default();
+        queue.push(wake("m1", "t1"));
+
+        let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        let q_probe = queue.clone();
+
+        let probe_thread = std::thread::spawn(move || {
+            q_probe.pending_for("t1", None, move |w| {
+                if w.msg_id == "m1" {
+                    entered_tx.send(()).unwrap();
+                    release_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+                }
+                true
+            })
+        });
+
+        entered_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("pending_for should enter still_pending callback");
+
+        // Must complete without waiting for pending_for to finish probing.
+        assert!(queue.push(wake("m2", "t1")));
+
+        release_tx.send(()).unwrap();
+        let pending = probe_thread.join().unwrap();
+        assert_eq!(
+            pending
+                .iter()
+                .map(|w| w.msg_id.as_str())
+                .collect::<Vec<_>>(),
+            ["m1", "m2"]
+        );
+        assert_eq!(queue.len(), 2);
+    }
+
+    #[test]
+    fn pending_for_does_not_prune_a_re_pushed_wake_with_the_same_msg_id() {
+        let queue = PeerWakeQueue::default();
+        let mut first = wake("m-aba", "t1");
+        first.from_peer = Some("claude:first".into());
+        queue.push(first);
+
+        let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        let q_probe = queue.clone();
+
+        let probe_thread = std::thread::spawn(move || {
+            q_probe.pending_for("t1", None, move |w| {
+                if w.msg_id == "m-aba" {
+                    entered_tx.send(()).unwrap();
+                    release_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+                    return false;
+                }
+                true
+            })
+        });
+
+        entered_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("pending_for should enter still_pending callback");
+
+        let mut replacement = wake("m-aba", "t1");
+        replacement.from_peer = Some("claude:replacement".into());
+        assert!(!queue.push(replacement));
+
+        release_tx.send(()).unwrap();
+        let pending = probe_thread.join().unwrap();
+        assert_eq!(
+            pending.len(),
+            1,
+            "re-pushed wake must survive stale pruning"
+        );
+        assert_eq!(pending[0].msg_id, "m-aba");
+        assert_eq!(
+            pending[0].from_peer.as_deref(),
+            Some("claude:replacement"),
+            "the newer wake instance must be preserved"
+        );
+        assert_eq!(queue.len(), 1);
+    }
+
+    #[test]
+    fn stored_agy_peer_skips_worktree_reconciliation_while_missing_peer_falls_back() {
+        let repo_dir = crate::codeintel::tests::repo_with_one_generation();
+        let repo = repo_dir.path().to_str().unwrap();
+        crate::test_support::trust_repo(repo_dir.path());
+        registered_agy(repo, false);
+
+        let queue = PeerWakeQueue::default();
+        let before = crate::engine::agent_bus::peer_listings_started();
+
+        assert_eq!(
+            inbox_pending(&queue, "term-pill", None, Some(repo)).auto_wake,
+            Some(false)
+        );
+        assert_eq!(
+            crate::engine::agent_bus::peer_listings_started(),
+            before,
+            "inbox_pending must resolve stored agy peers without git worktree list"
+        );
+
+        assert_eq!(set_auto_wake(repo, "term-pill", true), Ok(true));
+        assert_eq!(
+            crate::engine::agent_bus::peer_listings_started(),
+            before,
+            "set_auto_wake must resolve stored agy peers without git worktree list"
+        );
+
+        assert_eq!(
+            inbox_pending(&queue, "term-unregistered", None, Some(repo)).auto_wake,
+            None
+        );
+        assert!(
+            crate::engine::agent_bus::peer_listings_started() > before,
+            "missing stored peer must still fall back to list_reconciled_peers"
+        );
+    }
+
+    #[test]
+    fn peer_inbox_commands_do_not_block_current_thread_tokio_runtime() {
+        use tauri::Manager;
+
+        let repo_dir = crate::codeintel::tests::repo_with_one_generation();
+        let repo = repo_dir.path().to_str().unwrap().to_string();
+        crate::test_support::trust_repo(repo_dir.path());
+        registered_agy(&repo, false);
+
+        let app = tauri::test::mock_builder()
+            .manage(crate::desktop::DesktopState::default())
+            .build(crate::context())
+            .unwrap();
+
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+
+        // Hold the PeerWakeQueue lock on a helper thread and release it only from a concurrent
+        // async timer task on the single-threaded runtime. If cmd_peer_inbox_pending ran on the
+        // Tokio worker thread instead of spawn_blocking, acquiring the mutex would deadlock the
+        // runtime and prevent the timer task from ever firing.
+        rt.block_on(async {
+            let held_arc = Arc::clone(&app.state::<crate::desktop::DesktopState>().peer_wakes.held);
+            let (locked_tx, locked_rx) = std::sync::mpsc::channel();
+            let (release_tx, release_rx) = std::sync::mpsc::channel();
+            let holder = std::thread::spawn(move || {
+                let _guard = held_arc.lock().unwrap();
+                locked_tx.send(()).unwrap();
+                let _ = release_rx.recv_timeout(Duration::from_secs(5));
+            });
+            locked_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+
+            let releaser = tokio::spawn(async move {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+                let _ = release_tx.send(());
+            });
+
+            let pending = tokio::time::timeout(
+                Duration::from_secs(5),
+                crate::cmd_peer_inbox_pending(
+                    app.state::<crate::desktop::DesktopState>(),
+                    "term-pill".into(),
+                    None,
+                    Some(repo.clone()),
+                ),
+            )
+            .await
+            .expect("cmd_peer_inbox_pending must not block the current_thread Tokio runtime")
+            .expect("cmd_peer_inbox_pending should succeed");
+            releaser.await.unwrap();
+            holder.join().unwrap();
+            assert_eq!(pending.auto_wake, Some(false));
+        });
+
+        // Verify cmd_peer_set_auto_wake also runs off the current_thread Tokio worker so a
+        // concurrent async timer task can run while set_auto_wake executes (including fallback
+        // reconciliation on an unregistered tab).
+        rt.block_on(async {
+            let (timer_done_tx, timer_done_rx) = tokio::sync::oneshot::channel();
+            let timer = tokio::spawn(async move {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+                let _ = timer_done_tx.send(Instant::now());
+            });
+
+            let set_res = crate::cmd_peer_set_auto_wake(repo.clone(), "term-pill".into(), true)
+                .await
+                .expect("cmd_peer_set_auto_wake should persist true");
+            assert!(set_res);
+
+            let unregistered =
+                crate::cmd_peer_set_auto_wake(repo.clone(), "term-unregistered".into(), true).await;
+            assert!(unregistered.is_err());
+
+            timer.await.unwrap();
+            assert!(timer_done_rx.await.is_ok());
+        });
     }
 }
