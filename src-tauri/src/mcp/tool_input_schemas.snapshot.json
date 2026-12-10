@@ -3,19 +3,22 @@
     "additionalProperties": false,
     "properties": {
       "budget": {
+        "default": 2000,
         "description": "Maximum tokens of results",
-        "maximum": 200000,
+        "maximum": 100000,
         "minimum": 1,
         "type": "integer"
       },
       "depth": {
+        "default": 3,
         "description": "Maximum traversal depth (default 3). A walk stopped by this cap sets walk_incomplete.",
         "maximum": 64,
         "minimum": 1,
         "type": "integer"
       },
       "min_confidence": {
-        "description": "Minimum edge confidence in [0,1] (default 0.0)",
+        "default": 0.0,
+        "description": "Minimum edge confidence in [0,1]",
         "maximum": 1.0,
         "minimum": 0.0,
         "type": "number"
@@ -48,8 +51,9 @@
     "additionalProperties": false,
     "properties": {
       "budget": {
+        "default": 2000,
         "description": "Maximum tokens of results",
-        "maximum": 200000,
+        "maximum": 100000,
         "minimum": 1,
         "type": "integer"
       },
@@ -63,7 +67,8 @@
         "type": "array"
       },
       "min_confidence": {
-        "description": "Minimum edge confidence in [0,1] (default 0.0)",
+        "default": 1.0,
+        "description": "Minimum edge confidence in [0,1]",
         "maximum": 1.0,
         "minimum": 0.0,
         "type": "number"
@@ -100,10 +105,32 @@
     "additionalProperties": false,
     "properties": {
       "budget": {
+        "default": 2000,
         "description": "Maximum tokens of results",
-        "maximum": 200000,
+        "maximum": 100000,
         "minimum": 1,
         "type": "integer"
+      },
+      "kind": {
+        "description": "Restrict to one clone kind. Omit for both.",
+        "enum": [
+          "exact",
+          "structural"
+        ],
+        "maxLength": 32,
+        "type": "string"
+      },
+      "min_nodes": {
+        "description": "Ignore groups whose members are smaller than this AST node count.",
+        "maximum": 4294967295,
+        "minimum": 1,
+        "type": "integer"
+      },
+      "path": {
+        "description": "Repository-relative file or directory: only groups holding a symbol from it. (at most 4096 characters)",
+        "maxLength": 4096,
+        "minLength": 1,
+        "type": "string"
       },
       "repo_path": {
         "description": "Absolute path to a git repository (at most 4096 characters)",
@@ -121,8 +148,9 @@
     "additionalProperties": false,
     "properties": {
       "budget": {
+        "default": 2000,
         "description": "Maximum tokens of results",
-        "maximum": 200000,
+        "maximum": 100000,
         "minimum": 1,
         "type": "integer"
       },
@@ -142,21 +170,27 @@
     "additionalProperties": false,
     "properties": {
       "budget": {
+        "default": 2000,
         "description": "Maximum tokens of results",
-        "maximum": 200000,
+        "maximum": 100000,
         "minimum": 1,
         "type": "integer"
       },
       "min_confidence": {
-        "description": "Minimum edge confidence in [0,1] (default 0.0)",
+        "default": 0.0,
+        "description": "Minimum edge confidence in [0,1]",
         "maximum": 1.0,
         "minimum": 0.0,
         "type": "number"
       },
       "min_rung": {
-        "description": "Optional minimum resolution rung (at most 4096 characters)",
-        "maxLength": 4096,
-        "minLength": 1,
+        "description": "Optional minimum resolution rung",
+        "enum": [
+          "deterministic",
+          "high",
+          "speculative"
+        ],
+        "maxLength": 32,
         "type": "string"
       },
       "repo_path": {
@@ -182,12 +216,14 @@
     "additionalProperties": false,
     "properties": {
       "budget": {
+        "default": 8000,
         "description": "Maximum tokens of results",
-        "maximum": 200000,
+        "maximum": 100000,
         "minimum": 1,
         "type": "integer"
       },
       "depth": {
+        "default": 3,
         "description": "Maximum traversal depth (default 3). A walk stopped by this cap sets walk_incomplete.",
         "maximum": 64,
         "minimum": 1,
@@ -224,13 +260,15 @@
         "type": "array"
       },
       "limit": {
+        "default": 20,
         "description": "Maximum definitions to return (default 20)",
         "maximum": 100,
         "minimum": 1,
         "type": "integer"
       },
       "min_confidence": {
-        "description": "Minimum edge confidence in [0,1] (default 0.0)",
+        "default": 0.0,
+        "description": "Minimum edge confidence in [0,1]",
         "maximum": 1.0,
         "minimum": 0.0,
         "type": "number"
@@ -273,27 +311,32 @@
     "additionalProperties": false,
     "properties": {
       "budget": {
+        "default": 2000,
         "description": "Maximum tokens of results",
-        "maximum": 200000,
+        "maximum": 100000,
         "minimum": 1,
         "type": "integer"
       },
       "depth": {
+        "default": 3,
         "description": "Maximum traversal depth (default 3). A walk stopped by this cap sets walk_incomplete.",
         "maximum": 64,
         "minimum": 1,
         "type": "integer"
       },
-      "min_confidence": {
-        "description": "Minimum edge confidence in [0,1] (default 0.0)",
-        "maximum": 1.0,
-        "minimum": 0.0,
-        "type": "number"
+      "layers": {
+        "default": false,
+        "description": "Also band the reached symbols by hop distance (`blast_radius.layers`).",
+        "type": "boolean"
       },
       "min_rung": {
-        "description": "Optional minimum resolution rung (at most 4096 characters)",
-        "maxLength": 4096,
-        "minLength": 1,
+        "description": "Optional minimum resolution rung",
+        "enum": [
+          "deterministic",
+          "high",
+          "speculative"
+        ],
+        "maxLength": 32,
         "type": "string"
       },
       "repo_path": {
@@ -319,22 +362,35 @@
     "additionalProperties": false,
     "properties": {
       "budget": {
+        "default": 2000,
         "description": "Maximum tokens of results",
-        "maximum": 200000,
+        "maximum": 100000,
         "minimum": 1,
         "type": "integer"
       },
       "depth": {
+        "default": 3,
         "description": "Maximum traversal depth (default 3). A walk stopped by this cap sets walk_incomplete.",
         "maximum": 64,
         "minimum": 1,
         "type": "integer"
       },
       "min_confidence": {
-        "description": "Minimum edge confidence in [0,1] (default 0.0)",
+        "default": 0.0,
+        "description": "Minimum edge confidence in [0,1]",
         "maximum": 1.0,
         "minimum": 0.0,
         "type": "number"
+      },
+      "min_rung": {
+        "description": "Optional minimum resolution rung",
+        "enum": [
+          "deterministic",
+          "high",
+          "speculative"
+        ],
+        "maxLength": 32,
+        "type": "string"
       },
       "repo_path": {
         "description": "Absolute path to a git repository (at most 4096 characters)",
@@ -364,8 +420,9 @@
     "additionalProperties": false,
     "properties": {
       "budget": {
+        "default": 2000,
         "description": "Maximum tokens of results",
-        "maximum": 200000,
+        "maximum": 100000,
         "minimum": 1,
         "type": "integer"
       },
@@ -379,6 +436,13 @@
         "maxLength": 4096,
         "minLength": 1,
         "type": "string"
+      },
+      "min_confidence": {
+        "default": 0.5,
+        "description": "Minimum edge confidence in [0,1]",
+        "maximum": 1.0,
+        "minimum": 0.0,
+        "type": "number"
       },
       "repo_path": {
         "description": "Absolute path to a git repository (at most 4096 characters)",
@@ -398,8 +462,9 @@
     "additionalProperties": false,
     "properties": {
       "budget": {
+        "default": 2000,
         "description": "Maximum tokens of results",
-        "maximum": 200000,
+        "maximum": 100000,
         "minimum": 1,
         "type": "integer"
       },
@@ -459,6 +524,11 @@
         "maxLength": 4096,
         "minLength": 1,
         "type": "string"
+      },
+      "semantic": {
+        "default": false,
+        "description": "Rank by name similarity instead of FTS prefix matching.",
+        "type": "boolean"
       }
     },
     "required": [
@@ -486,12 +556,14 @@
     "additionalProperties": false,
     "properties": {
       "budget": {
+        "default": 2000,
         "description": "Maximum tokens of results",
-        "maximum": 200000,
+        "maximum": 100000,
         "minimum": 1,
         "type": "integer"
       },
       "depth": {
+        "default": 3,
         "description": "Maximum traversal depth (default 3). A walk stopped by this cap sets walk_incomplete.",
         "maximum": 64,
         "minimum": 1,
@@ -503,16 +575,14 @@
         "minLength": 1,
         "type": "string"
       },
-      "min_confidence": {
-        "description": "Minimum edge confidence in [0,1] (default 0.0)",
-        "maximum": 1.0,
-        "minimum": 0.0,
-        "type": "number"
-      },
       "min_rung": {
-        "description": "Optional minimum resolution rung (at most 4096 characters)",
-        "maxLength": 4096,
-        "minLength": 1,
+        "description": "Optional minimum resolution rung",
+        "enum": [
+          "deterministic",
+          "high",
+          "speculative"
+        ],
+        "maxLength": 32,
         "type": "string"
       },
       "repo_path": {
@@ -522,7 +592,7 @@
         "type": "string"
       },
       "to": {
-        "description": "Destination symbol or file (at most 4096 characters)",
+        "description": "Optional destination; when set, returns paths between the two (at most 4096 characters)",
         "maxLength": 4096,
         "minLength": 1,
         "type": "string"
@@ -530,8 +600,7 @@
     },
     "required": [
       "repo_path",
-      "from",
-      "to"
+      "from"
     ],
     "type": "object"
   },
