@@ -19,8 +19,8 @@
   import { agentModelCatalogs, loadAgentModels } from "../../terminal/agentModelCatalog";
   import { terminalDropZones } from "../../terminal/dropZoneRegistry";
   import { extractClipboardImageFiles } from "../../mavi/attachments";
-  import type { MaviModeId } from "../../mavi/client";
-  import type { MaviAttachmentDraft } from "../../mavi/types";
+  import type { MaviModeId, SessionConfigPatch } from "../../mavi/client";
+  import type { MaviAttachmentDraft, MaviCapabilities } from "../../mavi/types";
   import {
     applyTriggerReplacement,
     buildAgentModelOptions,
@@ -33,7 +33,7 @@
     type TriggerKind,
   } from "../../mavi/composerTriggers";
   import MaviAttachmentBar from "./MaviAttachmentBar.svelte";
-  import MaviModePicker from "./MaviModePicker.svelte";
+  import MaviSessionConfigPicker from "./MaviSessionConfigPicker.svelte";
   import MaviTriggerMenu from "./MaviTriggerMenu.svelte";
 
   let {
@@ -51,8 +51,11 @@
     onDropPaths,
     onDropFiles,
     mode = "ask",
+    model = null,
+    effort = null,
+    capabilities = null,
     remote = false,
-    onChangeMode,
+    onUpdateConfig,
     placeholder = "Ask for a change… / commands · @ files · & agents",
     sendKey = "enter",
     textSize = "md",
@@ -83,9 +86,12 @@
     onDropPaths?: (paths: readonly string[]) => Promise<void>;
     onDropFiles?: (files: FileList | readonly File[]) => Promise<void>;
     mode?: MaviModeId;
+    model?: string | null;
+    effort?: string | null;
+    capabilities?: MaviCapabilities | null;
     /** The thread runs over ssh, so the mode pill offers only the remote modes. */
     remote?: boolean;
-    onChangeMode?: (mode: MaviModeId, acknowledged: boolean) => Promise<void>;
+    onUpdateConfig?: (patch: SessionConfigPatch) => Promise<void>;
     placeholder?: string;
     sendKey?: "enter" | "mod_enter";
     textSize?: "sm" | "md" | "lg";
@@ -441,15 +447,15 @@
     }
   }
 
-  async function handleChangeMode(next: MaviModeId, acknowledged: boolean) {
-    if (!onChangeMode || changingMode) return;
+  async function handleUpdateConfig(patch: SessionConfigPatch) {
+    if (!onUpdateConfig || changingMode) return;
     changingMode = true;
     error = null;
     try {
-      await onChangeMode(next, acknowledged);
+      await onUpdateConfig(patch);
     } catch (e) {
-      if (acknowledged) throw e;
       error = e instanceof Error ? e.message : String(e);
+      throw e;
     } finally {
       changingMode = false;
     }
@@ -641,16 +647,19 @@
           }}
         ></textarea>
         <div class="flex items-center gap-1.5 pt-1">
-          {#if onChangeMode}
-            <MaviModePicker
+          {#if onUpdateConfig}
+            <MaviSessionConfigPicker
               {mode}
+              {model}
+              {effort}
+              {capabilities}
               place="above"
               requireBypassAck={true}
               {remote}
               {disabled}
               busy={changingMode}
               testId="mavi-composer-mode-pill"
-              onSelect={handleChangeMode}
+              onUpdate={handleUpdateConfig}
             />
           {/if}
           <div class="flex items-center gap-0.5 shrink-0">

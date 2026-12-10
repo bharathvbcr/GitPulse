@@ -25,7 +25,7 @@ beforeEach(() => {
 
 describe("maviClient", () => {
   it("sends every command under its cmd_mavi_ name with the host's argument names", async () => {
-    const request = { repoPath: "/r", mode: "ask" as const };
+    const request = { repoPath: "/r", mode: "ask" as const, effort: "high" };
     const attachment = { path: "/r/a.png", name: "a.png", kind: "image" as const, mimeType: "image/png", sizeBytes: 42 };
     await maviClient.start(request);
     await maviClient.send("s", "hi");
@@ -35,8 +35,8 @@ describe("maviClient", () => {
     await maviClient.inspectAttachments(["/r/a.png", "/r/dir"]);
     await maviClient.answer("s", "r1", "allow");
     await maviClient.answer("s", "r2", "deny", "no");
-    await maviClient.setMode("s", "edit");
-    await maviClient.setMode("s", "bypass", true);
+    await maviClient.updateConfig("s", { mode: "edit", acknowledged: false });
+    await maviClient.updateConfig("s", { mode: "bypass", model: "opus", effort: "high", acknowledged: true });
     await maviClient.interrupt("s");
     await maviClient.stop("s");
     await maviClient.list();
@@ -55,8 +55,8 @@ describe("maviClient", () => {
       // The host reads an absent message as null, never as undefined.
       ["cmd_mavi_answer", { id: "s", requestId: "r1", decision: "allow", message: null }],
       ["cmd_mavi_answer", { id: "s", requestId: "r2", decision: "deny", message: "no" }],
-      ["cmd_mavi_set_mode", { id: "s", mode: "edit", acknowledged: false }],
-      ["cmd_mavi_set_mode", { id: "s", mode: "bypass", acknowledged: true }],
+      ["cmd_mavi_update_config", { id: "s", patch: { mode: "edit", acknowledged: false } }],
+      ["cmd_mavi_update_config", { id: "s", patch: { mode: "bypass", model: "opus", effort: "high", acknowledged: true } }],
       ["cmd_mavi_interrupt", { id: "s" }],
       ["cmd_mavi_stop", { id: "s" }],
       ["cmd_mavi_list", undefined],

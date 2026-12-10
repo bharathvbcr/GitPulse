@@ -392,6 +392,17 @@ pub(crate) fn validate_model_id(what: &str, id: &str) -> Result<(), String> {
 ///
 /// A field the CLI does not take is refused rather than dropped: a model the
 /// user picked that a launch silently left out would look applied and not be.
+/// Validates one reasoning-effort level against [`EFFORT_LEVELS`].
+pub(crate) fn validate_effort(effort: &str) -> Result<(), String> {
+    if !EFFORT_LEVELS.contains(&effort) {
+        return Err(format!(
+            "{effort:?} is not an effort level ({}).",
+            EFFORT_LEVELS.join(", ")
+        ));
+    }
+    Ok(())
+}
+
 pub(crate) fn validate_model_choice(provider: &str, choice: &ModelChoice) -> Result<(), String> {
     if !is_terminal_provider(provider) {
         return Err(format!("{provider} does not take a model setting."));
@@ -410,12 +421,7 @@ pub(crate) fn validate_model_choice(provider: &str, choice: &ModelChoice) -> Res
         validate_model_id("model", model)?;
     }
     if let Some(effort) = &choice.effort {
-        if !EFFORT_LEVELS.contains(&effort.as_str()) {
-            return Err(format!(
-                "{effort:?} is not an effort level ({}).",
-                EFFORT_LEVELS.join(", ")
-            ));
-        }
+        validate_effort(effort)?;
     }
     if let Some(fallback) = &choice.fallback {
         if fallback.is_empty() || fallback.len() > MAX_FALLBACK_MODELS {

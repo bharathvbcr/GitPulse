@@ -63,7 +63,7 @@
   import MaviChildTabs from "./MaviChildTabs.svelte";
   import MaviProgress from "./MaviProgress.svelte";
   import MaviNewThread from "./MaviNewThread.svelte";
-  import MaviModePicker from "./MaviModePicker.svelte";
+  import MaviSessionConfigPicker from "./MaviSessionConfigPicker.svelte";
   import MaviShareContext from "./MaviShareContext.svelte";
   import MaviSharedContextBar from "./MaviSharedContextBar.svelte";
   import Checkbox from "../Checkbox.svelte";
@@ -282,6 +282,17 @@
   }
 
   function handlePickAgentModel(nextAgent: "claude" | "agy", nextModel: string | null) {
+    if (nextAgent === "claude" && record && running && summary?.capabilities?.live_model !== false) {
+      void maviStore
+        .updateConfig(record.key, { model: nextModel ?? "" })
+        .then(() => {
+          toastStore.info(nextModel ? `Switched model to ${nextModel}.` : "Reset model to default.");
+        })
+        .catch((e) => {
+          toastStore.error(e instanceof Error ? e.message : String(e));
+        });
+      return;
+    }
     pendingHandoff = { agent: nextAgent, model: nextModel };
   }
 
@@ -791,8 +802,11 @@
             onDropPaths={(paths) => attachPathsToThread(record.key, paths)}
             onDropFiles={(files) => attachBrowserFilesToThread(record.key, files)}
             mode={record.mode as MaviModeId}
+            model={summary?.model ?? record.model}
+            effort={summary?.effort ?? record.effort ?? null}
+            capabilities={summary?.capabilities ?? null}
             remote={record.target.kind === "ssh"}
-            onChangeMode={(next, ack) => maviStore.setMode(record.key, next, ack)}
+            onUpdateConfig={(patch) => maviStore.updateConfig(record.key, patch)}
             sendKey={maviPrefs.sendKey}
             textSize={maviPrefs.textSize}
             repoPath={root ?? $currentRepoPath}
@@ -814,18 +828,21 @@
             <div class="mavi-lane">
               <div class="mavi-resume gp-card flex flex-wrap items-center gap-3 justify-center text-xs text-textMuted">
                 <span>This conversation continues in a terminal tab.</span>
-                <MaviModePicker
+                <MaviSessionConfigPicker
                   mode={record.mode as MaviModeId}
+                  model={record.model}
+                  effort={record.effort ?? null}
                   place="above"
                   requireBypassAck={false}
                   remote={record.target.kind === "ssh"}
                   disabled={moving || resuming}
                   testId="mavi-moved-mode-pill"
-                  onSelect={(next) => {
-                    resumeAck = false;
+                  onUpdate={(patch) => {
+                    if (patch.mode !== undefined) resumeAck = false;
                     resumeError = null;
-                    return maviStore.setMode(record.key, next, false).catch((e) => {
+                    return maviStore.updateConfig(record.key, { ...patch, acknowledged: false }).catch((e) => {
                       resumeError = e instanceof Error ? e.message : String(e);
+                      throw e;
                     });
                   }}
                 />
@@ -847,18 +864,21 @@
             <div class="mavi-lane">
               <div class="mavi-resume gp-card flex flex-wrap items-center gap-3 justify-center text-xs text-textMuted">
                 <span>{record.conversationId ? "This thread's agent is not running." : "This thread's agent ended before it saved a conversation."}</span>
-                <MaviModePicker
+                <MaviSessionConfigPicker
                   mode={record.mode as MaviModeId}
+                  model={record.model}
+                  effort={record.effort ?? null}
                   place="above"
                   requireBypassAck={false}
                   remote={record.target.kind === "ssh"}
                   disabled={moving || resuming}
                   testId="mavi-resume-mode-pill"
-                  onSelect={(next) => {
-                    resumeAck = false;
+                  onUpdate={(patch) => {
+                    if (patch.mode !== undefined) resumeAck = false;
                     resumeError = null;
-                    return maviStore.setMode(record.key, next, false).catch((e) => {
+                    return maviStore.updateConfig(record.key, { ...patch, acknowledged: false }).catch((e) => {
                       resumeError = e instanceof Error ? e.message : String(e);
+                      throw e;
                     });
                   }}
                 />

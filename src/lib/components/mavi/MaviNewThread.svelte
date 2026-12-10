@@ -68,7 +68,7 @@
   import Checkbox from "../Checkbox.svelte";
   import LauncherIcon from "../LauncherIcon.svelte";
   import MaviAttachmentBar from "./MaviAttachmentBar.svelte";
-  import MaviModePicker from "./MaviModePicker.svelte";
+  import MaviSessionConfigPicker from "./MaviSessionConfigPicker.svelte";
   import MaviTriggerMenu from "./MaviTriggerMenu.svelte";
 
   let {
@@ -116,6 +116,13 @@
       return "";
     }
   }
+  function seededEffortFor(kind: "claude" | "agy"): string {
+    try {
+      return modelChoiceOf(agentDefaults().defaults, kind).effort ?? "";
+    } catch {
+      return "";
+    }
+  }
 
   let defaultClaudeModel = $derived(modelChoiceOf($agentDefaultsStore.defaults, "claude").model ?? "");
   let defaultAgyModel = $derived(modelChoiceOf($agentDefaultsStore.defaults, "agy").model ?? "");
@@ -152,6 +159,9 @@
   }
   let model = $state(
     untrack(() => initialModel ?? seededModelFor(initialAgent ?? maviPrefs.defaultAgent)),
+  );
+  let effort = $state(
+    untrack(() => seededEffortFor(initialAgent ?? maviPrefs.defaultAgent)),
   );
   let applyAgyModelAsDefault = $state(true);
   let message = $state(untrack(() => prefill));
@@ -661,6 +671,7 @@
         mode,
         acknowledged: mode === "bypass" ? acknowledged : false,
         model: model.trim() || undefined,
+        effort: effort.trim() || undefined,
         firstMessage: finalMessage,
         attachments: attachments.length > 0 ? [...attachments] : undefined,
       });
@@ -1060,18 +1071,24 @@
           {/if}
         </div>
 
-        <!-- Mode pill (Claude Code native threads) -->
+        <!-- Session settings pill (Claude Code native threads) -->
         {#if agent === "claude"}
-          <MaviModePicker
+          <MaviSessionConfigPicker
             {mode}
+            model={model || null}
+            effort={effort || null}
             place="below"
             requireBypassAck={false}
             remote={where === "ssh"}
             testId="mavi-start-mode-pill"
-            onSelect={(next) => {
+            onUpdate={(patch) => {
               openPopover = null;
-              if (next !== mode) acknowledged = false;
-              mode = next;
+              if (patch.mode !== undefined) {
+                if (patch.mode !== mode) acknowledged = false;
+                mode = patch.mode;
+              }
+              if (patch.model !== undefined) model = patch.model.trim();
+              if (patch.effort !== undefined) effort = patch.effort.trim();
             }}
           />
         {/if}

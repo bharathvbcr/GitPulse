@@ -179,14 +179,19 @@ mod tests {
         exit_ok: bool,
         background_tasks: usize,
     ) -> MaviSummary {
+        let target = MaviTarget::Local {
+            root: "/Users/x/Code/GitPulse/.claude/worktrees/docs".into(),
+        };
+        let backend = Default::default();
+        let capabilities = crate::mavi::session::capabilities_for(backend, &target, false, None);
         MaviSummary {
             id: "mavi-1795890000000-3".into(),
-            backend: Default::default(),
-            target: MaviTarget::Local {
-                root: "/Users/x/Code/GitPulse/.claude/worktrees/docs".into(),
-            },
+            backend,
+            target,
             mode: "bypass".into(),
             model: None,
+            effort: None,
+            capabilities,
             phase,
             conversation_id: Some("b8617512-2b9a-48b7-9c4f-ec65e24e71fe".into()),
             pending,

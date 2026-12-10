@@ -171,6 +171,16 @@
   const sessionSummary = (id) => {
     const state = sessionStates.get(id) ?? { phase: "idle", extra: {} };
     return summary(id, state.phase, {
+      effort: null,
+      capabilities: {
+        live_mode: true,
+        live_model: true,
+        live_effort: true,
+        allowed_modes: ["inspect", "ask", "edit", "auto_review", "preapproved", "bypass"],
+        mode_note: null,
+        model_note: null,
+        effort_note: null,
+      },
       ...(id === MAIN_SESSION && isLong ? { turns: 7, cost_usd: 1.84 } : {}),
       ...state.extra,
     });
@@ -268,40 +278,51 @@
       case "cmd_mavi_answer":
         calls.answers.push([args.requestId, args.decision]); show();
         return null;
-      case "cmd_mavi_set_mode": {
+      case "cmd_mavi_update_config": {
         const id = args?.id;
-        const mode = typeof args?.mode === "string" ? args.mode.trim() : "";
-        const acknowledged = Boolean(args?.acknowledged);
+        const patch = args?.patch ?? {};
+        const mode = typeof patch.mode === "string" ? patch.mode.trim() : null;
+        const model = typeof patch.model === "string" ? patch.model.trim() : undefined;
+        const effort = typeof patch.effort === "string" ? patch.effort.trim() : undefined;
+        const acknowledged = Boolean(patch.acknowledged);
         const allowedModes = new Set(["inspect", "ask", "edit", "auto_review", "preapproved", "bypass"]);
-        if (!allowedModes.has(mode)) {
-          throw new Error("Unsupported provider permission mode.");
-        }
-        if ((mode === "bypass") !== acknowledged) {
-          throw new Error(acknowledged ? "Only bypass takes an acknowledgment." : "Bypass requires acknowledgment for this attempt.");
+        if (mode !== null) {
+          if (!allowedModes.has(mode)) {
+            throw new Error("Unsupported provider permission mode.");
+          }
+          if ((mode === "bypass") !== acknowledged) {
+            throw new Error(acknowledged ? "Only bypass takes an acknowledgment." : "Bypass requires acknowledgment for this attempt.");
+          }
         }
         const prev = sessionStates.get(id);
         if (!prev) {
           throw new Error("That thread's agent is not running.");
         }
         if (prev.phase === "ended") {
-          throw new Error("The agent has ended. Choose the mode and resume.");
+          throw new Error("The agent has ended. Choose the settings and resume.");
         }
-        const currentMode = prev.extra?.mode ?? "ask";
-        if (currentMode === mode) {
-          return sessionSummary(id);
-        }
-        calls.setModes.push({ id, mode, acknowledged });
+        calls.setModes.push({ id, patch });
         show();
         const now = Date.now();
-        sessionStates.set(id, {
-          phase: prev.phase,
-          extra: { ...prev.extra, mode, last_activity_ms: now },
-        });
+        const nextExtra = { ...prev.extra, last_activity_ms: now };
+        const emitted = [];
+        if (mode !== null && mode !== (prev.extra?.mode ?? "ask")) {
+          nextExtra.mode = mode;
+          emitted.push({ seq: ++liveSeq, line: JSON.stringify({ type: "mavi_mode", mode, at: now }) });
+        }
+        if (model !== undefined) {
+          nextExtra.model = model || null;
+          emitted.push({ seq: ++liveSeq, line: JSON.stringify({ type: "mavi_config", field: "model", value: model, at: now }) });
+        }
+        if (effort !== undefined) {
+          nextExtra.effort = effort || null;
+          emitted.push({ seq: ++liveSeq, line: JSON.stringify({ type: "mavi_config", field: "effort", value: effort, at: now }) });
+        }
+        sessionStates.set(id, { phase: prev.phase, extra: nextExtra });
         const updated = sessionSummary(id);
-        await emit("mavi-event", {
-          id,
-          entries: [{ seq: ++liveSeq, line: JSON.stringify({ type: "mavi_mode", mode, at: now }) }],
-        });
+        if (emitted.length > 0) {
+          await emit("mavi-event", { id, entries: emitted });
+        }
         await emit("mavi-status", updated);
         return updated;
       }

@@ -677,7 +677,7 @@ pub fn run() {
             mavi::cmd_mavi_inspect_attachments,
             mavi::cmd_mavi_answer,
             mavi::cmd_mavi_interrupt,
-            mavi::cmd_mavi_set_mode,
+            mavi::cmd_mavi_update_config,
             mavi::cmd_mavi_stop,
             mavi::cmd_mavi_list,
             mavi::cmd_mavi_events,

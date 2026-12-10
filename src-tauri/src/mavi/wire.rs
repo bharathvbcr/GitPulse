@@ -80,13 +80,20 @@ pub(crate) enum Signal {
         request_id: String,
         ok: bool,
         mode: Option<String>,
+        model: Option<String>,
+        effort: Option<String>,
         error: Option<String>,
         error_code: Option<String>,
     },
     /// The agent's `system/status`, carrying an updated `permissionMode`.
     StatusPermissionMode(String),
-    /// The agent's `system/init`, carrying its conversation id.
-    Init { session_id: String },
+    /// The agent's `system/init`, carrying its conversation id and advertised
+    /// session capabilities.
+    Init {
+        session_id: String,
+        model: Option<String>,
+        per_turn_effort_active: Option<bool>,
+    },
     /// Nothing for the host to do.
     None,
 }
@@ -138,6 +145,22 @@ pub(crate) fn classify(line: &str) -> (Signal, Option<Value>) {
                         .and_then(|r| r.pointer("/response/mode"))
                         .and_then(Value::as_str)
                         .map(str::to_owned);
+                    let model = resp
+                        .and_then(|r| r.pointer("/response/model"))
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_owned);
+                    let effort = resp
+                        .and_then(|r| {
+                            r.pointer("/response/effortLevel")
+                                .or_else(|| r.pointer("/response/settings/effortLevel"))
+                                .or_else(|| r.pointer("/response/effort"))
+                        })
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_owned);
                     let error_code = resp
                         .and_then(|r| r.get("error_code"))
                         .and_then(Value::as_str)
@@ -168,6 +191,8 @@ pub(crate) fn classify(line: &str) -> (Signal, Option<Value>) {
                         request_id: id.to_owned(),
                         ok,
                         mode,
+                        model,
+                        effort,
                         error,
                         error_code,
                     }
@@ -180,9 +205,19 @@ pub(crate) fn classify(line: &str) -> (Signal, Option<Value>) {
                 value.get("backend").and_then(Value::as_str),
                 Some("codex" | "acp")
             );
+            let model = value
+                .get("model")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned);
+            let per_turn_effort_active =
+                value.get("per_turn_effort_active").and_then(Value::as_bool);
             match value.get("session_id").and_then(Value::as_str) {
                 Some(id) if super::ssh::is_uuid(id) => Signal::Init {
                     session_id: id.to_ascii_lowercase(),
+                    model,
+                    per_turn_effort_active,
                 },
                 Some(id)
                     if is_structured_backend
@@ -194,6 +229,8 @@ pub(crate) fn classify(line: &str) -> (Signal, Option<Value>) {
                 {
                     Signal::Init {
                         session_id: id.to_owned(),
+                        model,
+                        per_turn_effort_active,
                     }
                 }
                 _ => Signal::None,
@@ -921,6 +958,28 @@ pub(crate) fn set_permission_mode(request_id: &str, mode: &str) -> String {
     .to_string()
 }
 
+/// A live model update sent over the control channel. Passing `None` clears the
+/// model override back to the agent's default.
+pub(crate) fn set_model(request_id: &str, model: Option<&str>) -> String {
+    json!({
+        "type": "control_request",
+        "request_id": request_id,
+        "request": { "subtype": "set_model", "model": model }
+    })
+    .to_string()
+}
+
+/// A live flag-settings update sent over the control channel (e.g.
+/// `{"effortLevel": "high"}`).
+pub(crate) fn apply_flag_settings(request_id: &str, settings: Value) -> String {
+    json!({
+        "type": "control_request",
+        "request_id": request_id,
+        "request": { "subtype": "apply_flag_settings", "settings": settings }
+    })
+    .to_string()
+}
+
 /// How the person answered a permission request.
 ///
 /// There is no "allow for the rest of the session": the rules Claude Code
@@ -1420,7 +1479,11 @@ mod tests {
         );
         assert_eq!(
             classify(r#"{"type":"system","subtype":"init","session_id":"0D235A3D-03CF-44A9-AD04-EFFB59321456"}"#).0,
-            Signal::Init { session_id: "0d235a3d-03cf-44a9-ad04-effb59321456".into() }
+            Signal::Init {
+                session_id: "0d235a3d-03cf-44a9-ad04-effb59321456".into(),
+                model: None,
+                per_turn_effort_active: None,
+            }
         );
         assert_eq!(
             classify(r#"{"type":"system","subtype":"init","session_id":"../x"}"#).0,
@@ -1910,6 +1973,8 @@ mod tests {
                 request_id: "mavi-mode-1".into(),
                 ok: true,
                 mode: Some("acceptEdits".into()),
+                model: None,
+                effort: None,
                 error: None,
                 error_code: None,
             }
@@ -1922,6 +1987,8 @@ mod tests {
                 request_id: "mavi-mode-2".into(),
                 ok: false,
                 mode: None,
+                model: None,
+                effort: None,
                 error: Some(
                     "This session was started before live Bypass switching was enabled. Stop and resume the thread in Bypass mode."
                         .into()
@@ -1937,6 +2004,8 @@ mod tests {
                 request_id: "mavi-mode-3".into(),
                 ok: false,
                 mode: None,
+                model: None,
+                effort: None,
                 error: Some("Bypass mode is disabled by your Claude Code settings.".into()),
                 error_code: Some("bypass_disabled".into()),
             }
@@ -1949,6 +2018,8 @@ mod tests {
                 request_id: "mavi-mode-4".into(),
                 ok: false,
                 mode: None,
+                model: None,
+                effort: None,
                 error: Some("Mode change rejected by hook".into()),
                 error_code: None,
             }
@@ -1995,6 +2066,68 @@ mod tests {
         assert_eq!(
             classify(r#"{"type":"control_response","response":{"subtype":"success"}}"#).0,
             Signal::None
+        );
+    }
+
+    #[test]
+    fn set_model_and_apply_flag_settings_builders_and_init_capabilities() {
+        let model_req: Value =
+            serde_json::from_str(&set_model("mavi-ctrl-1", Some("opus"))).unwrap();
+        assert_eq!(model_req["type"], "control_request");
+        assert_eq!(model_req["request_id"], "mavi-ctrl-1");
+        assert_eq!(model_req["request"]["subtype"], "set_model");
+        assert_eq!(model_req["request"]["model"], "opus");
+
+        let reset_req: Value = serde_json::from_str(&set_model("mavi-ctrl-2", None)).unwrap();
+        assert_eq!(reset_req["request"]["subtype"], "set_model");
+        assert!(reset_req["request"]["model"].is_null());
+
+        let flag_req: Value = serde_json::from_str(&apply_flag_settings(
+            "mavi-ctrl-3",
+            json!({"effortLevel": "high"}),
+        ))
+        .unwrap();
+        assert_eq!(flag_req["type"], "control_request");
+        assert_eq!(flag_req["request_id"], "mavi-ctrl-3");
+        assert_eq!(flag_req["request"]["subtype"], "apply_flag_settings");
+        assert_eq!(flag_req["request"]["settings"]["effortLevel"], "high");
+
+        let init_line = r#"{"type":"system","subtype":"init","session_id":"0d235a3d-03cf-44a9-ad04-effb59321456","model":"claude-opus-5-5","per_turn_effort_active":true}"#;
+        assert_eq!(
+            classify(init_line).0,
+            Signal::Init {
+                session_id: "0d235a3d-03cf-44a9-ad04-effb59321456".into(),
+                model: Some("claude-opus-5-5".into()),
+                per_turn_effort_active: Some(true),
+            }
+        );
+
+        let model_resp = r#"{"type":"control_response","response":{"subtype":"success","request_id":"mavi-ctrl-1","response":{"model":"claude-opus-5-5"}}}"#;
+        assert_eq!(
+            classify(model_resp).0,
+            Signal::ControlResponse {
+                request_id: "mavi-ctrl-1".into(),
+                ok: true,
+                mode: None,
+                model: Some("claude-opus-5-5".into()),
+                effort: None,
+                error: None,
+                error_code: None,
+            }
+        );
+
+        let effort_resp = r#"{"type":"control_response","response":{"subtype":"success","request_id":"mavi-ctrl-3","response":{"settings":{"effortLevel":"high"}}}}"#;
+        assert_eq!(
+            classify(effort_resp).0,
+            Signal::ControlResponse {
+                request_id: "mavi-ctrl-3".into(),
+                ok: true,
+                mode: None,
+                model: None,
+                effort: Some("high".into()),
+                error: None,
+                error_code: None,
+            }
         );
     }
 }

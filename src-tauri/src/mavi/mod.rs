@@ -157,6 +157,9 @@ pub struct StartRequest {
     acknowledged: bool,
     #[serde(default)]
     model: Option<String>,
+    /// Reasoning effort level (`low`, `medium`, `high`, `xhigh`, `max`).
+    #[serde(default)]
+    effort: Option<String>,
     /// A conversation to continue.
     #[serde(default)]
     resume: Option<String>,
@@ -214,22 +217,26 @@ fn check_mode_for(target: &MaviTarget, mode: &str) -> Result<(), String> {
     }
 }
 
-/// The agent's arguments for re-establishing a dropped ssh thread. The mode is
-/// the one the thread is in now, not the one it started in: a live
-/// `set_mode` may have tightened it (edit to inspect, say), and a transport
-/// drop is not the person choosing the looser start mode again. The remote
-/// refusal runs again here, so a reconnect can never carry a mode an ssh
-/// thread may not use.
+/// The agent's arguments for re-establishing a dropped ssh thread. The mode,
+/// model, and effort are the ones the thread is in now, not the ones it started
+/// in: a live `update_config` may have tightened mode (edit to inspect, say) or
+/// changed model/effort, and a transport drop is not the person choosing the
+/// looser start settings again. The remote refusal runs again here, so a
+/// reconnect can never carry a mode an ssh thread may not use.
 fn reconnect_args(
     base: &StartRequest,
     observed_conv_id: Option<&str>,
     current_mode: &str,
+    current_model: Option<&str>,
+    current_effort: Option<&str>,
 ) -> Result<Vec<String>, String> {
     let mut req = base.clone();
     if let Some(id) = observed_conv_id {
         req.resume = Some(id.to_owned());
     }
     req.mode = current_mode.to_owned();
+    req.model = current_model.map(str::to_owned);
+    req.effort = current_effort.map(str::to_owned);
     refuse_unattended_remote(&req.mode)?;
     claude_args(&req)
 }
@@ -277,6 +284,16 @@ fn claude_args(request: &StartRequest) -> Result<Vec<String>, String> {
         crate::workbench::terminal_command::validate_model_id("model", model)?;
         args.push("--model".into());
         args.push(model.to_owned());
+    }
+    if let Some(effort) = request
+        .effort
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        crate::workbench::terminal_command::validate_effort(effort)?;
+        args.push("--effort".into());
+        args.push(effort.to_owned());
     }
     let expanded = crate::workbench::terminal_command::apply_permission_mode(
         Some("claude"),
@@ -505,9 +522,23 @@ fn start(
         state.counter.fetch_add(1, Ordering::Relaxed)
     );
     let mode = request.mode.trim().to_owned();
-    let model = request.model.clone().filter(|m| !m.trim().is_empty());
+    let model = request
+        .model
+        .as_deref()
+        .map(str::trim)
+        .filter(|m| !m.is_empty())
+        .map(str::to_owned);
     if let Some(m) = model.as_deref() {
         crate::workbench::terminal_command::validate_model_id("model", m)?;
+    }
+    let effort = request
+        .effort
+        .as_deref()
+        .map(str::trim)
+        .filter(|e| !e.is_empty())
+        .map(str::to_owned);
+    if let Some(e) = effort.as_deref() {
+        crate::workbench::terminal_command::validate_effort(e)?;
     }
 
     let session = match request.backend {
@@ -523,10 +554,15 @@ fn start(
                     let dir = dir.clone();
                     let base_request = request.clone();
                     let _ = args;
-                    let factory: session::ReconnectFactory =
-                        Arc::new(move |observed_conv_id, current_mode| {
-                            let args =
-                                reconnect_args(&base_request, observed_conv_id, current_mode)?;
+                    let factory: session::ReconnectFactory = Arc::new(
+                        move |observed_conv_id, current_mode, current_model, current_effort| {
+                            let args = reconnect_args(
+                                &base_request,
+                                observed_conv_id,
+                                current_mode,
+                                current_model,
+                                current_effort,
+                            )?;
                             let (program, path) = resolve("ssh")?;
                             let mut command = ssh_command(&program, path);
                             command.args(ssh::ssh_args(
@@ -534,7 +570,8 @@ fn start(
                                 &ssh::remote_command(&dir, "claude", &args),
                             ));
                             Ok(command)
-                        });
+                        },
+                    );
                     Some(session::ReconnectPolicy {
                         delays: ssh::SSH_RECONNECT_DELAYS.to_vec(),
                         factory,
@@ -546,6 +583,7 @@ fn start(
                 target,
                 mode,
                 model,
+                effort,
                 command,
                 emit,
                 history,
@@ -564,7 +602,16 @@ fn start(
             cfg.program = PathBuf::from(program);
             cfg.approval_policy = approval_policy;
             cfg.sandbox_mode = sandbox_mode;
-            Session::spawn_codex(id.clone(), target, mode, model, cfg, emit, resume_id)?
+            Session::spawn_codex(
+                id.clone(),
+                target,
+                mode,
+                model,
+                effort,
+                cfg,
+                emit,
+                resume_id,
+            )?
         }
         MaviBackend::Acp => {
             let launcher_id = request
@@ -590,7 +637,7 @@ fn start(
             let mut cfg = crate::acp::AcpLaunchConfig::new(profile.binary, &cwd);
             cfg.args = profile.args;
             cfg.env = profile.env;
-            Session::spawn_acp(id.clone(), target, mode, model, cfg, cwd, emit)?
+            Session::spawn_acp(id.clone(), target, mode, model, effort, cfg, cwd, emit)?
         }
     };
     let summary = session.summary();
@@ -759,24 +806,87 @@ pub async fn cmd_mavi_interrupt(
     off_thread(move || Ok(state.get(&id)?.interrupt()?)).await
 }
 
-/// Changes a running thread's permission mode live over the control stream.
+/// Strict live session configuration patch accepted by `cmd_mavi_update_config`.
+///
+/// Leaving a field `None` keeps its current value. Passing an empty string for
+/// `model` or `effort` clears that override back to the agent default.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+pub struct SessionConfigPatch {
+    #[serde(default)]
+    pub mode: Option<String>,
+    #[serde(default)]
+    pub model: Option<String>,
+    #[serde(default)]
+    pub effort: Option<String>,
+    #[serde(default)]
+    pub acknowledged: Option<bool>,
+}
+
+fn resolve_config_patch(
+    target: &MaviTarget,
+    patch: SessionConfigPatch,
+) -> Result<session::ResolvedConfigPatch, String> {
+    let ack = patch.acknowledged.unwrap_or(false);
+    let mode = match patch.mode {
+        Some(raw) => {
+            let trimmed = raw.trim().to_owned();
+            check_mode_for(target, &trimmed)?;
+            let wire_mode =
+                crate::workbench::terminal_command::claude_control_permission_mode(&trimmed, ack)?;
+            Some((trimmed, wire_mode))
+        }
+        None => {
+            if ack {
+                return Err("Only bypass mode takes an acknowledgement.".into());
+            }
+            None
+        }
+    };
+    let model = match patch.model {
+        Some(raw) => {
+            let trimmed = raw.trim();
+            if trimmed.is_empty() {
+                Some(None)
+            } else {
+                crate::workbench::terminal_command::validate_model_id("model", trimmed)?;
+                Some(Some(trimmed.to_owned()))
+            }
+        }
+        None => None,
+    };
+    let effort = match patch.effort {
+        Some(raw) => {
+            let trimmed = raw.trim();
+            if trimmed.is_empty() {
+                Some(None)
+            } else {
+                crate::workbench::terminal_command::validate_effort(trimmed)?;
+                Some(Some(trimmed.to_owned()))
+            }
+        }
+        None => None,
+    };
+    Ok(session::ResolvedConfigPatch {
+        mode,
+        model,
+        effort,
+    })
+}
+
+/// Updates a running thread's live configuration (`mode`, `model`, `effort`)
+/// over the unified control plane.
 #[tauri::command(async)]
-pub async fn cmd_mavi_set_mode(
+pub async fn cmd_mavi_update_config(
     state: tauri::State<'_, MaviState>,
     id: String,
-    mode: String,
-    acknowledged: Option<bool>,
+    patch: SessionConfigPatch,
 ) -> Result<MaviSummary, IpcError> {
     let state = state.inner().clone();
     off_thread(move || {
-        let trimmed = mode.trim().to_owned();
         let session = state.get(&id)?;
-        check_mode_for(&session.target, &trimmed)?;
-        let wire_mode = crate::workbench::terminal_command::claude_control_permission_mode(
-            &trimmed,
-            acknowledged.unwrap_or(false),
-        )?;
-        Ok(session.set_mode(trimmed, wire_mode)?)
+        let resolved = resolve_config_patch(&session.target, patch)?;
+        Ok(session.update_config(resolved)?)
     })
     .await
 }
@@ -948,6 +1058,7 @@ mod tests {
             mode: mode.into(),
             acknowledged,
             model: None,
+            effort: None,
             resume: None,
             thread_key: None,
             backend: MaviBackend::Claude,
@@ -1048,13 +1159,16 @@ mod tests {
         // The person moved the thread from edit to inspect; the ssh link then
         // dropped. The relaunched agent runs in inspect, not edit.
         assert_eq!(
-            reconnect_args(&start, None, "inspect").unwrap(),
+            reconnect_args(&start, None, "inspect", None, None).unwrap(),
             inspect_args
         );
-        // The observed conversation is resumed in the current mode.
+        // The observed conversation is resumed in the current mode, model, and effort.
         let conv = "0d235a3d-03cf-44a9-ad04-effb59321456";
-        let resumed = reconnect_args(&start, Some(conv), "inspect").unwrap();
+        let resumed =
+            reconnect_args(&start, Some(conv), "inspect", Some("opus"), Some("high")).unwrap();
         assert!(resumed.iter().any(|a| a == conv), "{resumed:?}");
+        assert!(resumed.windows(2).any(|w| w == ["--model", "opus"]));
+        assert!(resumed.windows(2).any(|w| w == ["--effort", "high"]));
         let flag = |args: &[String]| {
             let at = args.iter().position(|a| a == "--permission-mode").unwrap();
             args[at + 1].clone()
@@ -1063,11 +1177,89 @@ mod tests {
         // A mode an ssh thread may not use is refused on reconnect too.
         for mode in ["bypass", "auto_review", "preapproved"] {
             assert_eq!(
-                reconnect_args(&start, None, mode).unwrap_err(),
+                reconnect_args(&start, None, mode, None, None).unwrap_err(),
                 SSH_UNGATED_REFUSAL,
                 "{mode}"
             );
         }
+    }
+
+    #[test]
+    fn claude_args_validates_and_emits_effort_flag() {
+        let mut req = request("ask", false);
+        req.model = Some("opus".into());
+        req.effort = Some("high".into());
+        let args = claude_args(&req).unwrap();
+        assert!(args.windows(2).any(|w| w == ["--model", "opus"]));
+        assert!(args.windows(2).any(|w| w == ["--effort", "high"]));
+
+        let mut blank = request("ask", false);
+        blank.effort = Some("   ".into());
+        let blank_args = claude_args(&blank).unwrap();
+        assert!(!blank_args.iter().any(|a| a == "--effort"));
+
+        let mut bad = request("ask", false);
+        bad.effort = Some("ludicrous".into());
+        let err = claude_args(&bad).unwrap_err();
+        assert!(err.contains("effort level"), "{err}");
+    }
+
+    #[test]
+    fn session_config_patch_rejects_unknown_fields_and_enforces_ssh_and_bypass() {
+        let bad: Result<SessionConfigPatch, _> =
+            serde_json::from_value(serde_json::json!({ "mode": "edit", "extra": 1 }));
+        assert!(bad.is_err(), "deny_unknown_fields must reject extra keys");
+
+        let local = MaviTarget::Local {
+            root: "/repo".into(),
+        };
+        let ssh = MaviTarget::Ssh {
+            host: "devbox".into(),
+            dir: "/srv/app".into(),
+        };
+
+        // Combined patch resolves cleanly on local.
+        let patch: SessionConfigPatch = serde_json::from_value(serde_json::json!({
+            "mode": "edit",
+            "model": "opus",
+            "effort": "xhigh"
+        }))
+        .unwrap();
+        let resolved = resolve_config_patch(&local, patch).unwrap();
+        assert_eq!(resolved.mode, Some(("edit".into(), "acceptEdits")));
+        assert_eq!(resolved.model, Some(Some("opus".into())));
+        assert_eq!(resolved.effort, Some(Some("xhigh".into())));
+
+        // Empty model/effort resets to default (Some(None)).
+        let clear: SessionConfigPatch =
+            serde_json::from_value(serde_json::json!({ "model": "", "effort": "  " })).unwrap();
+        let resolved_clear = resolve_config_patch(&local, clear).unwrap();
+        assert_eq!(resolved_clear.model, Some(None));
+        assert_eq!(resolved_clear.effort, Some(None));
+
+        // Bypass requires acknowledgement; non-bypass rejects acknowledgement.
+        let unacked: SessionConfigPatch =
+            serde_json::from_value(serde_json::json!({ "mode": "bypass" })).unwrap();
+        assert!(resolve_config_patch(&local, unacked).is_err());
+
+        let acked_non_bypass: SessionConfigPatch =
+            serde_json::from_value(serde_json::json!({ "model": "opus", "acknowledged": true }))
+                .unwrap();
+        assert!(resolve_config_patch(&local, acked_non_bypass).is_err());
+
+        // SSH refuses unattended modes even with acknowledged: true.
+        let ssh_bypass: SessionConfigPatch =
+            serde_json::from_value(serde_json::json!({ "mode": "bypass", "acknowledged": true }))
+                .unwrap();
+        assert_eq!(
+            resolve_config_patch(&ssh, ssh_bypass).unwrap_err(),
+            SSH_UNGATED_REFUSAL
+        );
+
+        // Invalid effort is rejected.
+        let bad_effort: SessionConfigPatch =
+            serde_json::from_value(serde_json::json!({ "effort": "turbo" })).unwrap();
+        assert!(resolve_config_patch(&local, bad_effort).is_err());
     }
 
     #[test]
