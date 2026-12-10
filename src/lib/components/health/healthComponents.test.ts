@@ -268,11 +268,27 @@ describe("Health components fill the pane and share one link affordance", () => 
     );
     const known = new Set(HEALTH_SECTIONS.map((s) => s.id));
     for (const id of used) {
-      if (!/^(summary|plan|vulnerabilities|dependabot|code-scanning|issues|outdated|packages|code-graph|dead-code)$/.test(id)) {
+      if (!/^(summary|plan|vulnerabilities|dependabot|code-scanning|issues|outdated|packages|code-graph|dead-code|host-load)$/.test(id)) {
         continue;
       }
       expect(known, `HealthPanel renders section "${id}" with no catalog entry`).toContain(id);
     }
+  });
+
+  it("partitions HEALTH_SECTIONS cleanly into 11 repository sections and 2 host sections", () => {
+    expect(sections.REPOSITORY_HEALTH_SECTIONS).toHaveLength(11);
+    expect(sections.HOST_HEALTH_SECTIONS).toHaveLength(2);
+    expect(sections.REPOSITORY_HEALTH_SECTIONS.every((s) => s.scope === "repository")).toBe(true);
+    expect(sections.HOST_HEALTH_SECTIONS.every((s) => s.scope === "host")).toBe(true);
+    expect(sections.HOST_HEALTH_SECTIONS.map((s) => s.id)).toEqual([
+      "host-load",
+      "terminal-incidents",
+    ]);
+    expect(sections.healthSectionsForScope("repository")).toBe(sections.REPOSITORY_HEALTH_SECTIONS);
+    expect(sections.healthSectionsForScope("host")).toBe(sections.HOST_HEALTH_SECTIONS);
+    expect(
+      sections.REPOSITORY_HEALTH_SECTIONS.length + sections.HOST_HEALTH_SECTIONS.length,
+    ).toBe(HEALTH_SECTIONS.length);
   });
 });
 

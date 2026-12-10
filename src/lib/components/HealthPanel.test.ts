@@ -1,27 +1,65 @@
 import { readFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
-import { describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it } from "vitest";
 import { render } from "svelte/server";
 import HealthPanel, { dependabotFreshness } from "./HealthPanel.svelte";
-import { HEALTH_SECTIONS } from "../health/sections";
+import {
+  HEALTH_SECTIONS,
+  HOST_HEALTH_SECTIONS,
+  REPOSITORY_HEALTH_SECTIONS,
+} from "../health/sections";
+import { requestHealthSubtab, takeHealthSubtab } from "../health/subtab";
 
 const source = readFileSync(
   join(dirname(fileURLToPath(import.meta.url)), "HealthPanel.svelte"),
   "utf8",
 );
 
+afterEach(() => {
+  takeHealthSubtab();
+});
+
 describe("HealthPanel rendering", () => {
   it("renders the Health header and initial scan state", () => {
     const { body } = render(HealthPanel);
     expect(body).toContain("Health");
     expect(body).toContain("Scan");
+    expect(body).toContain('data-testid="health-subtab-repository"');
+    expect(body).toContain('data-testid="health-subtab-host"');
     expect(body).toContain("GitHub alerts are checked when Waylode starts");
     // With no repository open there is nothing to have checked, so the
     // Dependabot state chip stays out of the header entirely.
     expect(body).not.toContain("Dependabot not checked");
     expect(body).not.toContain("Code scanning not checked");
     expect(body).toContain("Open a repository to scan dependency health");
+    // Default Repository subtab omits machine-wide host sections.
+    expect(body).not.toContain('data-health-section="host-load"');
+    expect(body).not.toContain('data-health-section="terminal-incidents"');
+  });
+
+  it("renders the Host subtab ungated with no repository open and hides repository-only controls", () => {
+    requestHealthSubtab("host");
+    const { body } = render(HealthPanel);
+    expect(body).toContain('data-testid="health-subtab-host"');
+    expect(body).toContain('data-health-section="host-load"');
+    expect(body).toContain('data-health-section="terminal-incidents"');
+    // Host load appears ahead of Terminal incidents so memory protection is
+    // visible immediately without scrolling.
+    expect(body.indexOf('data-health-section="host-load"')).toBeLessThan(
+      body.indexOf('data-health-section="terminal-incidents"'),
+    );
+    // Repository-only header actions and empty-repo gate stay hidden on Host.
+    expect(body).not.toContain("Check GitHub alerts");
+    expect(body).not.toContain("Copy report");
+    expect(body).not.toContain("Fix with Manvi");
+    expect(body).not.toContain("Scan local");
+    expect(body).not.toContain("Open a repository to scan dependency health");
+    expect(body).not.toContain('aria-label="Send a health task to a coding agent"');
+    // The one-shot deep-link was consumed so a later plain render defaults back to Repository.
+    const next = render(HealthPanel).body;
+    expect(next).toContain("Open a repository to scan dependency health");
+    expect(next).not.toContain('data-health-section="host-load"');
   });
 
   it("gives a Dependabot result an unambiguous machine timestamp and a local label", () => {
@@ -55,6 +93,43 @@ describe("HealthPanel rendering", () => {
     expect(HEALTH_SECTIONS.find((s) => s.id === "outdated")?.heading).toBe(
       "Outdated npm packages",
     );
+  });
+
+  it("renders repository sections and host sections in catalog order, with host sections outside shownReport", () => {
+    const repoBranchStart = source.indexOf('{:else if shownReport}');
+    const hostBranchStart = source.indexOf('{:else}\n  <!-- Machine-wide');
+    expect(repoBranchStart).toBeGreaterThan(-1);
+    expect(hostBranchStart).toBeGreaterThan(repoBranchStart);
+
+    const repoBranch = source.slice(repoBranchStart, hostBranchStart);
+    const hostBranch = source.slice(hostBranchStart);
+
+    // Every repository section appears in REPOSITORY_HEALTH_SECTIONS order inside shownReport.
+    const repoOrder = REPOSITORY_HEALTH_SECTIONS.map((s) => {
+      if (s.id === "dependabot" || s.id === "code-scanning") {
+        return repoBranch.indexOf("{@render githubSections()}");
+      }
+      if (s.id === "secrets") {
+        return repoBranch.indexOf("{@render secretsSection()}");
+      }
+      return repoBranch.indexOf(`id="${s.id}"`);
+    });
+    expect(repoOrder.every((pos) => pos > -1)).toBe(true);
+    for (let i = 1; i < repoOrder.length; i++) {
+      expect(repoOrder[i]).toBeGreaterThanOrEqual(repoOrder[i - 1]);
+    }
+    expect(repoBranch).not.toContain("<HostLoadSection");
+    expect(repoBranch).not.toContain("<HostReliefSection");
+    expect(repoBranch).not.toContain("<TerminalIncidentsSection");
+
+    // Host sections live in the ungated Host subtab branch in HOST_HEALTH_SECTIONS order.
+    expect(HOST_HEALTH_SECTIONS.map((s) => s.id)).toEqual(["host-load", "terminal-incidents"]);
+    const hostLoadPos = hostBranch.indexOf('<HealthSection id="host-load">');
+    const hostReliefPos = hostBranch.indexOf("<HostReliefSection />");
+    const terminalPos = hostBranch.indexOf("<TerminalIncidentsSection />");
+    expect(hostLoadPos).toBeGreaterThan(-1);
+    expect(hostReliefPos).toBeGreaterThan(hostLoadPos);
+    expect(terminalPos).toBeGreaterThan(hostReliefPos);
   });
 });
 

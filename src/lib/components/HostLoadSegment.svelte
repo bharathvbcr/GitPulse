@@ -22,6 +22,7 @@
   } from "../health/hostLoadMetrics";
   import { pollHostLoad } from "../health/hostLoadPoll";
   import { hostRelief, reliefChipInput } from "../health/hostRelief";
+  import { requestHealthSubtab } from "../health/subtab";
   import {
     hostLoadHistory,
     hostLoadPulse,
@@ -69,6 +70,7 @@
   }
 
   function openHealthView(): void {
+    requestHealthSubtab("host");
     repoStore.setActiveTab("insights", "health");
     closePanel(false);
   }
@@ -311,7 +313,7 @@
           data-size="sm"
           data-testid="host-load-open-health"
         >
-          Open Health
+          Open Host
         </button>
       </div>
 

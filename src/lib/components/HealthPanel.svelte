@@ -107,6 +107,8 @@
   import EmptyState from "./EmptyState.svelte";
   import PageHeader from "./PageHeader.svelte";
   import { summarizeHealth, type HealthSummary, type HealthTone } from "../health/summary";
+  import { REPOSITORY_HEALTH_SECTIONS } from "../health/sections";
+  import { healthSubtabRequest, takeHealthSubtab, type HealthSubtab } from "../health/subtab";
   import PageBody from "./PageBody.svelte";
   import { LIST_PREVIEW_ROWS, previewSlice } from "../ui/previewList";
   import type { SecretsReport } from "../secrets/types";
@@ -139,6 +141,14 @@
   /** Headlines of the two failures whose reason is the scanner's or the model's own text. */
   const SCAN_FAILED = describeFailure({ verb: "scan", object: "this repository" }, "").headline;
   const PLAN_FAILED = describeFailure({ verb: "plan", object: "the fix with Manvi" }, "").headline;
+
+  let activeSubtab = $state<HealthSubtab>(takeHealthSubtab() ?? "repository");
+  $effect(() => {
+    if ($healthSubtabRequest) {
+      const requested = takeHealthSubtab();
+      if (requested) activeSubtab = requested;
+    }
+  });
 
   let report = $state<DepsHealthReport | null>(null);
   /**
@@ -411,18 +421,9 @@
     if (!report) return ids;
     ids.add("summary");
     if (plan || fixing) ids.add("plan");
-    for (const id of [
-      "vulnerabilities",
-      "dependabot",
-      "code-scanning",
-      "secrets",
-      "issues",
-      "outdated",
-      "packages",
-      "code-graph",
-      "dead-code",
-    ]) {
-      ids.add(id);
+    for (const section of REPOSITORY_HEALTH_SECTIONS) {
+      if (section.id === "summary" || section.id === "plan") continue;
+      ids.add(section.id);
     }
     return ids;
   });
@@ -1284,90 +1285,116 @@
 
   <PageHeader title="Health">
     {#snippet meta()}
-      <!-- One verdict, from one owner, instead of the five `truncate` spans
-           this row used to carry. Those rendered as "58 outd… · Dependabot 0
-           … · Code scanning unav…" — the summary was unreadable at exactly
-           the moment it mattered, and three of the five were saying "nothing
-           to report" at full price. The states that are not findings now live
-           in the summary card below, which wraps instead of clipping. -->
-      <!-- The tone word, not the whole headline. The summary card repeats the
-           headline verbatim about 130px below this, so printing it twice cost
-           header width to say nothing new — and it was the long string that
-           needed truncating. The card scrolls away and this does not, which is
-           what the header badge is for; the full sentence stays on the title. -->
-      {#if summary}
-        <span
-          class="gp-chip shrink-0 first-letter:uppercase"
-          data-kind="label"
-          data-tone={roleTone(summary.tone)}
-          title={summary.headline}
-        >{toneLabel(summary.tone)}</span>
-      {/if}
-      <!-- Open GitHub alerts keep a header badge of their own: it is the one
-           state worth spending header room on, and its tint carries the worst
-           open severity. -->
-      {#if openDependabotCount > 0}
-        <span class={`shrink-0 ${dependabotBadgeClass}`}>
-          · Dependabot {openDependabotCount}{dependabot?.truncated ? "+" : ""}
-        </span>
-      {/if}
-      {#if openCodeScanningCount > 0}
-        <span class={`shrink-0 ${codeScanningBadgeClass}`}>
-          · Code scanning {openCodeScanningCount}{codeScanning?.truncated ? "+" : ""}
-        </span>
+      {#if activeSubtab === "repository"}
+        <!-- One verdict, from one owner, instead of the five `truncate` spans
+             this row used to carry. Those rendered as "58 outd… · Dependabot 0
+             … · Code scanning unav…" — the summary was unreadable at exactly
+             the moment it mattered, and three of the five were saying "nothing
+             to report" at full price. The states that are not findings now live
+             in the summary card below, which wraps instead of clipping. -->
+        <!-- The tone word, not the whole headline. The summary card repeats the
+             headline verbatim about 130px below this, so printing it twice cost
+             header width to say nothing new — and it was the long string that
+             needed truncating. The card scrolls away and this does not, which is
+             what the header badge is for; the full sentence stays on the title. -->
+        {#if summary}
+          <span
+            class="gp-chip shrink-0 first-letter:uppercase"
+            data-kind="label"
+            data-tone={roleTone(summary.tone)}
+            title={summary.headline}
+          >{toneLabel(summary.tone)}</span>
+        {/if}
+        <!-- Open GitHub alerts keep a header badge of their own: it is the one
+             state worth spending header room on, and its tint carries the worst
+             open severity. -->
+        {#if openDependabotCount > 0}
+          <span class={`shrink-0 ${dependabotBadgeClass}`}>
+            · Dependabot {openDependabotCount}{dependabot?.truncated ? "+" : ""}
+          </span>
+        {/if}
+        {#if openCodeScanningCount > 0}
+          <span class={`shrink-0 ${codeScanningBadgeClass}`}>
+            · Code scanning {openCodeScanningCount}{codeScanning?.truncated ? "+" : ""}
+          </span>
+        {/if}
       {/if}
     {/snippet}
     {#snippet actions()}
-      <button
-        type="button"
-        aria-describedby="dependabot-permission-note"
-        onclick={() => scanDependabot(undefined, { force: true })}
-        disabled={checkingGithub}
-        class="gp-btn" data-size="md"
-        title="Use the GitHub CLI, its credentials, and the network to check Dependabot and code scanning alerts"
-      >
-        <ShieldAlert size={13} class={checkingGithub ? "animate-pulse" : ""} />
-        {checkingGithub ? "Checking GitHub…" : "Check GitHub alerts"}
-      </button>
-      {#if report}
+      <div class="gp-segmented" role="group" aria-label="Health scope">
         <button
           type="button"
-          onclick={copyReport}
-          class="gp-btn"
-          title="Copy the full health report as text"
+          class="gp-seg-btn"
+          aria-pressed={activeSubtab === "repository"}
+          data-active={activeSubtab === "repository" ? "true" : "false"}
+          data-testid="health-subtab-repository"
+          onclick={() => (activeSubtab = "repository")}
         >
-          <Clipboard size={13} />
-          {copied ? "Copied" : "Copy report"}
+          Repository
         </button>
         <button
           type="button"
-          onclick={fixWithManvi}
-          disabled={fixing}
-          class="gp-btn"
-          data-variant="primary"
-          title={aiReady
-            ? `Ask ${aiTarget} for a remediation plan`
-            : $aiReadiness.target === "cloud" ? $aiReadiness.reason : "Needs a local model server. See Settings → Agents → Local model servers. The exact error is reported if none is running."}
+          class="gp-seg-btn"
+          aria-pressed={activeSubtab === "host"}
+          data-active={activeSubtab === "host" ? "true" : "false"}
+          data-testid="health-subtab-host"
+          onclick={() => (activeSubtab = "host")}
         >
-          {#if fixing}
-            <LoaderCircle size={13} class="animate-spin" />
-            Planning…
-          {:else}
-            <Sparkles size={13} />
-            Fix with Manvi
-          {/if}
+          Host
+        </button>
+      </div>
+      {#if activeSubtab === "repository"}
+        <button
+          type="button"
+          aria-describedby="dependabot-permission-note"
+          onclick={() => scanDependabot(undefined, { force: true })}
+          disabled={checkingGithub}
+          class="gp-btn" data-size="md"
+          title="Use the GitHub CLI, its credentials, and the network to check Dependabot and code scanning alerts"
+        >
+          <ShieldAlert size={13} class={checkingGithub ? "animate-pulse" : ""} />
+          {checkingGithub ? "Checking GitHub…" : "Check GitHub alerts"}
+        </button>
+        {#if report}
+          <button
+            type="button"
+            onclick={copyReport}
+            class="gp-btn"
+            title="Copy the full health report as text"
+          >
+            <Clipboard size={13} />
+            {copied ? "Copied" : "Copy report"}
+          </button>
+          <button
+            type="button"
+            onclick={fixWithManvi}
+            disabled={fixing}
+            class="gp-btn"
+            data-variant="primary"
+            title={aiReady
+              ? `Ask ${aiTarget} for a remediation plan`
+              : $aiReadiness.target === "cloud" ? $aiReadiness.reason : "Needs a local model server. See Settings → Agents → Local model servers. The exact error is reported if none is running."}
+          >
+            {#if fixing}
+              <LoaderCircle size={13} class="animate-spin" />
+              Planning…
+            {:else}
+              <Sparkles size={13} />
+              Fix with Manvi
+            {/if}
+          </button>
+        {/if}
+        <button
+          type="button"
+          onclick={() => scan()}
+          disabled={loading}
+          class="gp-btn" data-size="md"
+          title="Rescan local vulnerabilities, updates, and code health"
+        >
+          <RefreshCw size={13} class={loading ? "animate-spin" : ""} />
+          Scan local
         </button>
       {/if}
-      <button
-        type="button"
-        onclick={() => scan()}
-        disabled={loading}
-        class="gp-btn" data-size="md"
-        title="Rescan local vulnerabilities, updates, and code health"
-      >
-        <RefreshCw size={13} class={loading ? "animate-spin" : ""} />
-        Scan local
-      </button>
     {/snippet}
   </PageHeader>
 
@@ -1375,7 +1402,7 @@
        clipping at 1280px and has no room for two selects and three buttons.
        No `<details>` and no `overflow-auto` here — the health harness finds
        the permission disclosure and the scroller by position. -->
-  {#if $repoStore.currentPath}
+  {#if activeSubtab === "repository" && $repoStore.currentPath}
     <div
       role="group"
       aria-label="Send a health task to a coding agent"
@@ -1495,6 +1522,7 @@
     </details>
   {/snippet}
 
+  {#if activeSubtab === "repository"}
   <PageBody>
     {#if !shownReport}
       {@render githubFreshness()}
@@ -2036,18 +2064,22 @@
           </div>
         {/if}
       </HealthSection>
-
-      <TerminalIncidentsSection />
-
-      <!-- Machine-wide, not this repository's: the same readings under every
-           repository's Health. Last, because it is context for the findings
-           above rather than one of them. -->
-      <HealthSection id="host-load">
-        <HostLoadSection />
-        <HostReliefSection />
-      </HealthSection>
     {:else}
       <EmptyState icon={FolderOpen} title="Open a repository to scan dependency health" />
     {/if}
   </PageBody>
+  {:else}
+  <!-- Machine-wide, not gated on any repository scan: renders while loading,
+       after scan failures, and when no repository is open. Mounted only on the
+       Host subtab so HostLoadSection polling and TerminalIncidentsSection
+       listeners stay stopped while viewing Repository audits. -->
+  <PageBody>
+    <HealthSection id="host-load">
+      <HostLoadSection />
+      <HostReliefSection />
+    </HealthSection>
+
+    <TerminalIncidentsSection />
+  </PageBody>
+  {/if}
 </div>
