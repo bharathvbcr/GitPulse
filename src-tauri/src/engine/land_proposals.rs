@@ -26,11 +26,12 @@
 
 use crate::engine::git_cli::{
     git_captured, git_captured_with_stdin, git_spawn_quarantined_streaming, git_text,
-    resolve_git_common_dir, without_lazy_fetch,
+    read_objects_batch, resolve_git_common_dir, without_lazy_fetch, BatchObject,
 };
 use crate::engine::git_writer::{
     absent_oid_for_len, is_full_oid, validate_ref_name, SNAPSHOT_IDENTITY_ARGS,
 };
+use crate::engine::gix_proposals::{self, GixOutcome};
 use crate::engine::object_quarantine::ObjectQuarantine;
 use crate::engine::process::{DEFAULT_TIMEOUT, MAX_OUTPUT_BYTES};
 use crate::ipc_error::CommandError;
@@ -754,7 +755,7 @@ fn run_quarantined_with_stdin(
 
 // ── Path & Tree Building ─────────────────────────────────────────────────────
 
-fn validate_proposed_path(path: &str) -> Result<Vec<&str>, CommandError> {
+pub(crate) fn validate_proposed_path(path: &str) -> Result<Vec<&str>, CommandError> {
     if path.is_empty() || path.contains('\0') || path.starts_with('/') || path.ends_with('/') {
         return Err(format!("Invalid proposed file path: {path:?}").into());
     }
@@ -1099,13 +1100,12 @@ pub fn create_proposal(
     })
 }
 
-fn parse_proposal_commit(
-    repo: &Path,
+pub(crate) fn parse_proposal_commit_raw(
     ref_name: &str,
     proposal_commit_oid: &str,
     committer_unix: i64,
+    raw: &str,
 ) -> Result<ProposalSummary, CommandError> {
-    let raw = git_text(repo, &["cat-file", "commit", proposal_commit_oid])?;
     let (header, body) = raw
         .split_once("\n\n")
         .ok_or_else(|| format!("Proposal commit {proposal_commit_oid} has no message body"))?;
@@ -1168,6 +1168,16 @@ fn parse_proposal_commit(
     })
 }
 
+fn parse_proposal_commit(
+    repo: &Path,
+    ref_name: &str,
+    proposal_commit_oid: &str,
+    committer_unix: i64,
+) -> Result<ProposalSummary, CommandError> {
+    let raw = git_text(repo, &["cat-file", "commit", proposal_commit_oid])?;
+    parse_proposal_commit_raw(ref_name, proposal_commit_oid, committer_unix, &raw)
+}
+
 /// Reads a proposal package by `(branch, source_commit_oid)`.
 /// Returns `Ok(None)` when the proposal ref does not exist.
 pub fn read_proposal(
@@ -1184,13 +1194,23 @@ pub fn read_proposal_by_ref(
     repo: &Path,
     ref_name: &str,
 ) -> Result<Option<ProposalPackage>, CommandError> {
+    if let GixOutcome::Ok(pkg) = gix_proposals::read_proposal_by_ref(repo, ref_name)? {
+        return Ok(pkg);
+    }
+    read_proposal_by_ref_batched_git(repo, ref_name)
+}
+
+fn read_proposal_by_ref_batched_git(
+    repo: &Path,
+    ref_name: &str,
+) -> Result<Option<ProposalPackage>, CommandError> {
     let Some((proposal_commit_oid, committer_unix)) = read_exact_proposal_ref(repo, ref_name)?
     else {
         return Ok(None);
     };
     let summary = parse_proposal_commit(repo, ref_name, &proposal_commit_oid, committer_unix)?;
 
-    let ls_run = git_captured(repo, &["ls-tree", "-r", "-z", &summary.tree_oid])?
+    let ls_run = git_captured(repo, &["ls-tree", "-r", "-l", "-z", &summary.tree_oid])?
         .require_complete("git ls-tree")?;
     if !ls_run.success {
         return Err(format!(
@@ -1201,9 +1221,16 @@ pub fn read_proposal_by_ref(
         .into());
     }
 
-    let mut files = Vec::new();
+    struct TreeEntryMeta {
+        path: String,
+        mode: String,
+        blob_oid: String,
+        size: usize,
+    }
+
+    let mut entries = Vec::new();
     for record in ls_run.stdout.split(|&b| b == 0).filter(|r| !r.is_empty()) {
-        if files.len() >= MAX_PROPOSAL_FILES {
+        if entries.len() >= MAX_PROPOSAL_FILES {
             return Err(format!(
                 "Proposal tree {} exceeds maximum file count ({MAX_PROPOSAL_FILES})",
                 summary.tree_oid
@@ -1221,6 +1248,7 @@ pub fn read_proposal_by_ref(
         let mode = fields.next().unwrap_or_default();
         let obj_type = fields.next().unwrap_or_default();
         let blob_oid = fields.next().unwrap_or_default();
+        let size_str = fields.next().unwrap_or_default();
         if obj_type != "blob" || !is_full_lowercase_oid(blob_oid) {
             return Err(format!(
                 "Invalid proposal tree entry for {path:?}: type={obj_type:?}, oid={blob_oid:?}"
@@ -1228,9 +1256,7 @@ pub fn read_proposal_by_ref(
             .into());
         }
         validate_proposed_path(path)?;
-        let size_text = git_text(repo, &["cat-file", "-s", blob_oid])?;
-        let size: usize = size_text
-            .trim()
+        let size: usize = size_str
             .parse()
             .map_err(|_| format!("Invalid blob size for {blob_oid}"))?;
         if size > MAX_PROPOSAL_FILE_BYTES {
@@ -1239,11 +1265,74 @@ pub fn read_proposal_by_ref(
             )
             .into());
         }
-        let bytes = crate::engine::git_cli::git(repo, &["cat-file", "blob", blob_oid])?;
-        files.push(ProposedFileEntry {
+        entries.push(TreeEntryMeta {
             path: path.to_string(),
             mode: mode.to_string(),
             blob_oid: blob_oid.to_string(),
+            size,
+        });
+    }
+
+    // Batch blob payload reads via `cat-file --batch`, chunking only if the
+    // combined payload exceeds `MAX_OUTPUT_BYTES` headroom.
+    const BLOB_OBJ: BatchObject = BatchObject {
+        kind: "blob",
+        noun: "proposal blob",
+    };
+    let batch_limit = MAX_OUTPUT_BYTES.saturating_sub(64 * 1024);
+    let mut blobs_by_oid: HashMap<String, Vec<u8>> = HashMap::with_capacity(entries.len());
+    let mut chunk_oids: Vec<String> = Vec::new();
+    let mut chunk_bytes = 0usize;
+    let mut seen_oids: HashSet<String> = HashSet::with_capacity(entries.len());
+
+    let flush_chunk = |oids: &mut Vec<String>,
+                       out: &mut HashMap<String, Vec<u8>>|
+     -> Result<(), CommandError> {
+        if oids.is_empty() {
+            return Ok(());
+        }
+        let answers = read_objects_batch(repo, oids, BLOB_OBJ, MAX_OUTPUT_BYTES, &<[u8]>::to_vec);
+        for oid in oids.drain(..) {
+            let bytes = answers
+                .get(&oid)
+                .cloned()
+                .unwrap_or_else(|| Err(format!("Missing proposal blob {oid}").into()))?;
+            out.insert(oid, bytes);
+        }
+        Ok(())
+    };
+
+    for entry in &entries {
+        if !seen_oids.insert(entry.blob_oid.clone()) {
+            continue;
+        }
+        let est = entry.size.saturating_add(128);
+        if !chunk_oids.is_empty() && chunk_bytes.saturating_add(est) > batch_limit {
+            flush_chunk(&mut chunk_oids, &mut blobs_by_oid)?;
+            chunk_bytes = 0;
+        }
+        chunk_oids.push(entry.blob_oid.clone());
+        chunk_bytes = chunk_bytes.saturating_add(est);
+    }
+    flush_chunk(&mut chunk_oids, &mut blobs_by_oid)?;
+
+    let mut files = Vec::with_capacity(entries.len());
+    for entry in entries {
+        let bytes = blobs_by_oid
+            .get(&entry.blob_oid)
+            .cloned()
+            .ok_or_else(|| format!("Missing proposal blob {}", entry.blob_oid))?;
+        if bytes.len() > MAX_PROPOSAL_FILE_BYTES {
+            return Err(format!(
+                "Proposal blob {} ({}) exceeds {MAX_PROPOSAL_FILE_BYTES} bytes",
+                entry.blob_oid, entry.path
+            )
+            .into());
+        }
+        files.push(ProposedFileEntry {
+            path: entry.path,
+            mode: entry.mode,
+            blob_oid: entry.blob_oid,
             bytes,
         });
     }
@@ -1255,6 +1344,16 @@ pub fn read_proposal_by_ref(
 /// when `Some`), sorted newest first. Skips symbolic refs or non-commit targets
 /// cleanly and counts them in `skipped`.
 pub fn list_proposals_report(
+    repo: &Path,
+    branch: Option<&str>,
+) -> Result<ProposalListReport, CommandError> {
+    if let GixOutcome::Ok(report) = gix_proposals::list_proposals_report(repo, branch)? {
+        return Ok(report);
+    }
+    list_proposals_report_batched_git(repo, branch)
+}
+
+fn list_proposals_report_batched_git(
     repo: &Path,
     branch: Option<&str>,
 ) -> Result<ProposalListReport, CommandError> {
@@ -1271,7 +1370,7 @@ pub fn list_proposals_report(
         ],
     )?;
 
-    let mut proposals = Vec::new();
+    let mut candidates: Vec<(String, String, i64)> = Vec::new();
     let mut skipped = 0usize;
     for line in raw.lines() {
         if line.is_empty() {
@@ -1296,9 +1395,28 @@ pub fn list_proposals_report(
             skipped += 1;
             continue;
         };
-        match parse_proposal_commit(repo, ref_name, oid, committer_unix) {
-            Ok(summary) => proposals.push(summary),
-            Err(_) => skipped += 1,
+        candidates.push((ref_name.to_string(), oid.to_string(), committer_unix));
+    }
+
+    let mut proposals = Vec::with_capacity(candidates.len());
+    if !candidates.is_empty() {
+        const COMMIT_OBJ: BatchObject = BatchObject {
+            kind: "commit",
+            noun: "proposal commit",
+        };
+        let oids: Vec<String> = candidates.iter().map(|(_, oid, _)| oid.clone()).collect();
+        let commits = read_objects_batch(repo, &oids, COMMIT_OBJ, MAX_OUTPUT_BYTES, &|bytes| {
+            String::from_utf8(bytes.to_vec()).ok()
+        });
+        for (ref_name, oid, committer_unix) in candidates {
+            let Some(Ok(Some(raw_commit))) = commits.get(&oid) else {
+                skipped += 1;
+                continue;
+            };
+            match parse_proposal_commit_raw(&ref_name, &oid, committer_unix, raw_commit) {
+                Ok(summary) => proposals.push(summary),
+                Err(_) => skipped += 1,
+            }
         }
     }
 
@@ -1742,8 +1860,27 @@ pub(crate) fn inspect_merge_conflicts_quarantined(
             });
     }
 
+    let ordered_paths: Vec<String> = per_path.keys().cloned().collect();
+    let blob_results = match gix_proposals::read_quarantined_tree_blobs(
+        repo,
+        quarantine.path(),
+        &merged_tree_oid,
+        &ordered_paths,
+    )? {
+        GixOutcome::Ok(blobs) => blobs,
+        GixOutcome::Fallback(_) => read_blobs_from_quarantined_tree_batched(
+            repo,
+            &quarantine,
+            &alternates,
+            &merged_tree_oid,
+            &ordered_paths,
+        )?,
+    };
+
     let mut conflicts = Vec::with_capacity(per_path.len());
-    for (path, mut stages) in per_path {
+    for ((path, mut stages), (conflict_blob_mode, conflict_blob_bytes)) in
+        per_path.into_iter().zip(blob_results)
+    {
         stages.sort_by_key(|s| s.stage);
         let find_stage = |num: u8| -> (&str, &str) {
             stages
@@ -1756,7 +1893,7 @@ pub(crate) fn inspect_merge_conflicts_quarantined(
         let (ours_oid, ours_mode) = find_stage(2);
         let (theirs_oid, theirs_mode) = find_stage(3);
         let key = ConflictFileKey::new(
-            path.clone(),
+            path,
             base_oid,
             ours_oid,
             theirs_oid,
@@ -1764,14 +1901,6 @@ pub(crate) fn inspect_merge_conflicts_quarantined(
             ours_mode,
             theirs_mode,
         );
-
-        let (conflict_blob_mode, conflict_blob_bytes) = read_blob_from_quarantined_tree(
-            repo,
-            &quarantine,
-            &alternates,
-            &merged_tree_oid,
-            &path,
-        )?;
 
         conflicts.push(ExtractedConflictFile {
             key,
@@ -1788,55 +1917,173 @@ pub(crate) fn inspect_merge_conflicts_quarantined(
     })
 }
 
-fn read_blob_from_quarantined_tree(
+fn read_blobs_from_quarantined_tree_batched(
     repo: &Path,
     quarantine: &ObjectQuarantine,
     alternates: &OsStr,
     tree_oid: &str,
-    rel_path: &str,
-) -> Result<(Option<String>, Option<Vec<u8>>), CommandError> {
+    paths: &[String],
+) -> Result<Vec<gix_proposals::QuarantinedTreeBlob>, CommandError> {
+    if paths.is_empty() {
+        return Ok(Vec::new());
+    }
     let deadline = Instant::now() + DEFAULT_TIMEOUT;
-    let literal = format!(":(literal){rel_path}");
+    let literals: Vec<String> = paths.iter().map(|p| format!(":(literal){p}")).collect();
+    let mut ls_args: Vec<&str> = Vec::with_capacity(literals.len() + 5);
+    ls_args.extend(["ls-tree", "-l", "-z", tree_oid, "--"]);
+    for lit in &literals {
+        ls_args.push(lit.as_str());
+    }
     let ls = quarantine
-        .run(repo, &["ls-tree", "-z", tree_oid, "--", &literal], deadline)
+        .run(repo, &ls_args, deadline)
         .map_err(|e| CommandError::plain(e.to_string()))?;
     if !ls.success {
         return Err(format!(
-            "Failed reading merged tree entry for {rel_path}: {}",
+            "Failed reading merged tree entries: {}",
             String::from_utf8_lossy(&ls.stderr).trim()
         )
         .into());
     }
-    let Some(record) = ls.stdout.split(|&b| b == 0).find(|r| !r.is_empty()) else {
-        return Ok((None, None));
-    };
-    let Some(tab) = record.iter().position(|&b| b == b'\t') else {
-        return Err("Malformed ls-tree output for merged tree".into());
-    };
-    let meta = std::str::from_utf8(&record[..tab])
-        .map_err(|e| format!("Invalid UTF-8 in ls-tree header: {e}"))?;
-    let mut parts = meta.split_whitespace();
-    let mode = parts.next().unwrap_or_default().to_string();
-    let obj_type = parts.next().unwrap_or_default();
-    let oid = parts.next().unwrap_or_default();
-    if obj_type != "blob" || !is_full_lowercase_oid(oid) {
-        return Ok((Some(mode), None));
+
+    // Map rel_path -> (mode, Option<(blob_oid, size)>)
+    let mut entry_by_path: HashMap<String, (String, Option<(String, usize)>)> =
+        HashMap::with_capacity(paths.len());
+    for record in ls.stdout.split(|&b| b == 0).filter(|r| !r.is_empty()) {
+        let Some(tab) = record.iter().position(|&b| b == b'\t') else {
+            return Err("Malformed ls-tree output for merged tree".into());
+        };
+        let meta = std::str::from_utf8(&record[..tab])
+            .map_err(|e| format!("Invalid UTF-8 in ls-tree header: {e}"))?;
+        let rel_path = std::str::from_utf8(&record[tab + 1..])
+            .map_err(|e| format!("Invalid UTF-8 in ls-tree path: {e}"))?;
+        let mut parts = meta.split_whitespace();
+        let mode = parts.next().unwrap_or_default().to_string();
+        let obj_type = parts.next().unwrap_or_default();
+        let oid = parts.next().unwrap_or_default();
+        let size_str = parts.next().unwrap_or_default();
+        if obj_type != "blob" || !is_full_lowercase_oid(oid) {
+            entry_by_path.insert(rel_path.to_string(), (mode, None));
+            continue;
+        }
+        let size: usize = size_str
+            .parse()
+            .map_err(|_| format!("Invalid blob size for {rel_path}"))?;
+        if size > MAX_PROPOSAL_FILE_BYTES {
+            return Err(format!(
+                "Merged conflict blob for {rel_path} exceeds {MAX_PROPOSAL_FILE_BYTES} bytes"
+            )
+            .into());
+        }
+        entry_by_path.insert(rel_path.to_string(), (mode, Some((oid.to_string(), size))));
     }
-    let bytes = run_quarantined_with_stdin(
-        repo,
-        quarantine,
-        alternates,
-        &["cat-file", "blob", oid],
-        b"",
-        DEFAULT_TIMEOUT,
-    )?;
-    if bytes.len() > MAX_PROPOSAL_FILE_BYTES {
-        return Err(format!(
-            "Merged conflict blob for {rel_path} exceeds {MAX_PROPOSAL_FILE_BYTES} bytes"
-        )
-        .into());
+
+    // Fetch all needed blob OIDs in batched quarantined `cat-file --batch`.
+    let batch_limit = MAX_OUTPUT_BYTES.saturating_sub(64 * 1024);
+    let mut blobs_by_oid: HashMap<String, Vec<u8>> = HashMap::new();
+    let mut seen_oids: HashSet<String> = HashSet::new();
+    let mut chunk: Vec<String> = Vec::new();
+    let mut chunk_bytes = 0usize;
+
+    let flush_quarantined =
+        |oids: &mut Vec<String>, out: &mut HashMap<String, Vec<u8>>| -> Result<(), CommandError> {
+            if oids.is_empty() {
+                return Ok(());
+            }
+            let mut stdin_buf = String::with_capacity(oids.len() * 42);
+            for oid in oids.iter() {
+                stdin_buf.push_str(oid);
+                stdin_buf.push('\n');
+            }
+            let stdout = run_quarantined_with_stdin(
+                repo,
+                quarantine,
+                alternates,
+                &["cat-file", "--batch"],
+                stdin_buf.as_bytes(),
+                DEFAULT_TIMEOUT,
+            )?;
+            parse_cat_file_batch_blobs(&stdout, oids, out)?;
+            oids.clear();
+            Ok(())
+        };
+
+    for path in paths {
+        if let Some((_, Some((oid, size)))) = entry_by_path.get(path) {
+            if !seen_oids.insert(oid.clone()) {
+                continue;
+            }
+            let est = size.saturating_add(128);
+            if !chunk.is_empty() && chunk_bytes.saturating_add(est) > batch_limit {
+                flush_quarantined(&mut chunk, &mut blobs_by_oid)?;
+                chunk_bytes = 0;
+            }
+            chunk.push(oid.clone());
+            chunk_bytes = chunk_bytes.saturating_add(est);
+        }
     }
-    Ok((Some(mode), Some(bytes)))
+    flush_quarantined(&mut chunk, &mut blobs_by_oid)?;
+
+    let mut results = Vec::with_capacity(paths.len());
+    for path in paths {
+        match entry_by_path.get(path) {
+            None => results.push((None, None)),
+            Some((mode, None)) => results.push((Some(mode.clone()), None)),
+            Some((mode, Some((oid, _)))) => {
+                let bytes = blobs_by_oid
+                    .get(oid)
+                    .cloned()
+                    .ok_or_else(|| format!("Missing merged conflict blob for {path}"))?;
+                if bytes.len() > MAX_PROPOSAL_FILE_BYTES {
+                    return Err(format!(
+                        "Merged conflict blob for {path} exceeds {MAX_PROPOSAL_FILE_BYTES} bytes"
+                    )
+                    .into());
+                }
+                results.push((Some(mode.clone()), Some(bytes)));
+            }
+        }
+    }
+    Ok(results)
+}
+
+fn parse_cat_file_batch_blobs(
+    stdout: &[u8],
+    expected_oids: &[String],
+    out: &mut HashMap<String, Vec<u8>>,
+) -> Result<(), CommandError> {
+    let mut pos = 0usize;
+    for expected in expected_oids {
+        let Some(nl_rel) = stdout[pos..].iter().position(|&b| b == b'\n') else {
+            return Err(format!("Truncated cat-file --batch stream before {expected}").into());
+        };
+        let header = std::str::from_utf8(&stdout[pos..pos + nl_rel])
+            .map_err(|e| format!("Invalid UTF-8 in cat-file --batch header: {e}"))?;
+        pos += nl_rel + 1;
+
+        let mut parts = header.split_whitespace();
+        let oid = parts.next().unwrap_or_default();
+        let kind = parts.next().unwrap_or_default();
+        let size_str = parts.next().unwrap_or_default();
+        if oid != expected || kind != "blob" {
+            return Err(
+                format!("Unexpected cat-file --batch header for {expected}: {header:?}").into(),
+            );
+        }
+        let size: usize = size_str
+            .parse()
+            .map_err(|_| format!("Invalid size in cat-file --batch header: {header:?}"))?;
+        let end = pos
+            .checked_add(size)
+            .ok_or_else(|| CommandError::from("Blob size overflow in cat-file --batch"))?;
+        if stdout.get(end) != Some(&b'\n') {
+            return Err(
+                format!("Truncated blob payload for {expected} in cat-file --batch").into(),
+            );
+        }
+        out.insert(oid.to_string(), stdout[pos..end].to_vec());
+        pos = end + 1;
+    }
+    Ok(())
 }
 
 /// Extracts [`ConflictFileKey`] entries for `(ours_commit, theirs_commit)` in a
