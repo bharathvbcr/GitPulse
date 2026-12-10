@@ -261,6 +261,38 @@ fn has_git_admin_segment(source: &str) -> bool {
         .any(|segment| segment.trim() == ".git")
 }
 
+fn split_colon_mount_source(s: &str) -> Option<&str> {
+    let bytes = s.as_bytes();
+    let mut i = 0;
+    let mut brace_depth: usize = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'$' && i + 1 < bytes.len() && bytes[i + 1] == b'{' {
+            brace_depth += 1;
+            i += 2;
+            continue;
+        }
+        if bytes[i] == b'}' && brace_depth > 0 {
+            brace_depth -= 1;
+            i += 1;
+            continue;
+        }
+        if bytes[i] == b':' && brace_depth == 0 {
+            // Skip Windows drive letter prefix like `C:\...` or `C:/...`.
+            if i == 1
+                && bytes[0].is_ascii_alphabetic()
+                && i + 1 < bytes.len()
+                && (bytes[i + 1] == b'\\' || bytes[i + 1] == b'/')
+            {
+                i += 1;
+                continue;
+            }
+            return Some(s[..i].trim());
+        }
+        i += 1;
+    }
+    None
+}
+
 fn extract_mount_source(mount: &MountSpec) -> Option<(String, Option<String>)> {
     match mount {
         MountSpec::Str(s) => {
@@ -277,9 +309,9 @@ fn extract_mount_source(mount: &MountSpec) -> Option<(String, Option<String>)> {
                     }
                 }
             }
-            if source.is_none() && s.contains(':') {
-                if let Some((src, _)) = s.split_once(':') {
-                    source = Some(src.trim().to_owned());
+            if source.is_none() {
+                if let Some(src) = split_colon_mount_source(s) {
+                    source = Some(src.to_owned());
                 }
             }
             source.filter(|src| !src.is_empty()).map(|src| (src, mtype))
@@ -300,31 +332,95 @@ fn extract_mount_source(mount: &MountSpec) -> Option<(String, Option<String>)> {
     }
 }
 
+/// Normalizes a mount source path for policy matching: trims whitespace, lowercases ASCII,
+/// converts backslashes to `/`, collapses repeated `/` characters, and strips trailing `/`
+/// characters except for the root `/`.
+fn normalize_mount_source_path(source: &str) -> String {
+    let mut normalized = String::with_capacity(source.len());
+    let mut prev_slash = false;
+    for ch in source.trim().chars() {
+        let c = if ch == '\\' {
+            '/'
+        } else {
+            ch.to_ascii_lowercase()
+        };
+        if c == '/' {
+            if !prev_slash {
+                normalized.push('/');
+                prev_slash = true;
+            }
+        } else {
+            normalized.push(c);
+            prev_slash = false;
+        }
+    }
+    while normalized.len() > 1 && normalized.ends_with('/') {
+        normalized.pop();
+    }
+    normalized
+}
+
+fn is_same_or_subpath(path: &str, root: &str) -> bool {
+    path.strip_prefix(root)
+        .is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
+}
+
+fn is_full_home_directory_mount(normalized: &str) -> bool {
+    if matches!(
+        normalized,
+        "~" | "${localenv:home}" | "${localenv:userprofile}" | "/root" | "/users" | "/home"
+    ) {
+        return true;
+    }
+    // Strip an optional Windows drive prefix (e.g. `c:/users/alice` -> `/users/alice`).
+    let bytes = normalized.as_bytes();
+    let path = if bytes.len() >= 3
+        && bytes[0].is_ascii_alphabetic()
+        && bytes[1] == b':'
+        && bytes[2] == b'/'
+    {
+        &normalized[2..]
+    } else {
+        normalized
+    };
+    if matches!(path, "/users" | "/home") {
+        return true;
+    }
+    if let Some(rest) = path
+        .strip_prefix("/users/")
+        .or_else(|| path.strip_prefix("/home/"))
+    {
+        return !rest.is_empty() && !rest.contains('/');
+    }
+    false
+}
+
 /// Checks a mount source for hard-blocked escapes (runtime sockets, protected credential
 /// paths, `..` traversal including `${localWorkspaceFolder}/../...`, host system dirs,
-/// `.git` admin dirs) and strict-mode out-of-workspace host bind mounts.
+/// full home directories, `.git` admin dirs) and strict-mode out-of-workspace host bind mounts.
 fn classify_mount_source(
     source: &str,
     mount_type: Option<&str>,
     strict: bool,
 ) -> Option<(FindingSeverity, &'static str)> {
-    let lower = source.trim().to_ascii_lowercase();
-    if lower.contains("docker.sock")
-        || lower.contains("podman.sock")
-        || lower.contains("containerd.sock")
+    // Check `..` traversal on the raw source before normalization.
+    if has_path_traversal(source) {
+        return Some((
+            FindingSeverity::Block,
+            "path traversal ('..') in mount source is hard-blocked",
+        ));
+    }
+    let normalized = normalize_mount_source_path(source);
+    if normalized.contains("docker.sock")
+        || normalized.contains("podman.sock")
+        || normalized.contains("containerd.sock")
     {
         return Some((
             FindingSeverity::Block,
             "container runtime socket mount enables host escape",
         ));
     }
-    if has_path_traversal(&lower) {
-        return Some((
-            FindingSeverity::Block,
-            "path traversal ('..') in mount source is hard-blocked",
-        ));
-    }
-    if has_git_admin_segment(&lower) {
+    if has_git_admin_segment(&normalized) {
         return Some((
             FindingSeverity::Block,
             "mount exposes .git administrative directory",
@@ -332,10 +428,10 @@ fn classify_mount_source(
     }
     for rel in default_protected_home_rel_paths() {
         let rel_l = rel.to_ascii_lowercase();
-        if lower.contains(&format!("/{rel_l}"))
-            || lower.contains(&format!("~/{rel_l}"))
-            || lower.contains(&format!("}}{rel_l}"))
-            || lower.ends_with(&rel_l)
+        if normalized.contains(&format!("/{rel_l}"))
+            || normalized.contains(&format!("~/{rel_l}"))
+            || normalized.contains(&format!("}}{rel_l}"))
+            || normalized.ends_with(&rel_l)
         {
             return Some((
                 FindingSeverity::Block,
@@ -343,36 +439,36 @@ fn classify_mount_source(
             ));
         }
     }
-    if lower == "/"
-        || lower == "/etc"
-        || lower.starts_with("/etc/")
-        || lower == "/private/etc"
-        || lower.starts_with("/private/etc/")
-        || lower == "/var/run"
-        || lower.starts_with("/var/run/")
-        || lower == "/private/var/run"
-        || lower.starts_with("/private/var/run/")
-        || lower == "/run"
-        || lower.starts_with("/run/")
-        || lower == "/proc"
-        || lower.starts_with("/proc/")
-        || lower == "/sys"
-        || lower.starts_with("/sys/")
-        || lower == "/dev"
-        || lower.starts_with("/dev/")
+    // Strip macOS `/private` prefix when checking sensitive system roots so `/private/etc`
+    // and `/private/var/run` follow the same rules as `/etc` and `/var/run`.
+    let sys_path = normalized
+        .strip_prefix("/private")
+        .filter(|rest| rest.starts_with('/'))
+        .unwrap_or(normalized.as_str());
+    const SENSITIVE_SYSTEM_ROOTS: [&str; 6] = ["/etc", "/var/run", "/run", "/proc", "/sys", "/dev"];
+    if sys_path == "/"
+        || SENSITIVE_SYSTEM_ROOTS
+            .iter()
+            .any(|root| is_same_or_subpath(sys_path, root))
     {
         return Some((
             FindingSeverity::Block,
             "mount exposes sensitive host root or runtime directory",
         ));
     }
+    if is_full_home_directory_mount(&normalized) {
+        return Some((
+            FindingSeverity::Block,
+            "mount exposes full host user home directory",
+        ));
+    }
     if mount_type == Some("volume") {
         return None;
     }
-    let is_workspace_var = lower == "${localworkspacefolder}"
-        || lower.starts_with("${localworkspacefolder}/")
-        || lower == "${containerworkspacefolder}"
-        || lower.starts_with("${containerworkspacefolder}/");
+    let is_workspace_var = normalized == "${localworkspacefolder}"
+        || normalized.starts_with("${localworkspacefolder}/")
+        || normalized == "${containerworkspacefolder}"
+        || normalized.starts_with("${containerworkspacefolder}/");
     if !is_workspace_var {
         let sev = if strict {
             FindingSeverity::Block
@@ -1047,5 +1143,139 @@ mod tests {
                 "case {idx} (strict={strict}) should be rejected: {json}"
             );
         }
+    }
+
+    #[test]
+    fn hard_blocks_normalized_system_subpaths_and_home_roots_even_in_break_glass_mode() {
+        let blocked_sources = [
+            "${localEnv:HOME}",
+            "${localEnv:HOME}/",
+            "${localEnv:USERPROFILE}",
+            "/Users/alice",
+            "/Users/alice/",
+            "/Users",
+            "/home/alice",
+            "/home/alice/",
+            "/home",
+            "/root",
+            "~",
+            "~/",
+            "/private/etc",
+            "/private/etc/hosts",
+            "/private/var/run/dbus",
+            "//etc/hosts",
+            r"\\etc\hosts",
+            "/proc/1",
+            "/sys/fs",
+            "/dev/disk0",
+            "/run/user/1000",
+        ];
+
+        for source in blocked_sources {
+            let escaped = serde_json::to_string(source).unwrap();
+            let raw_source = &escaped[1..escaped.len() - 1];
+            let mount_entry = format!("source={raw_source},target=/host,type=bind");
+            let fixtures = [
+                format!(r#"{{"image":"ubuntu:24.04","mounts":["{mount_entry}"]}}"#),
+                format!(r#"{{"image":"ubuntu:24.04","workspaceMount":"{mount_entry}"}}"#),
+                format!(r#"{{"image":"ubuntu:24.04","runArgs":["-v","{raw_source}:/host"]}}"#),
+            ];
+
+            for fixture in &fixtures {
+                let spec = parse_devcontainer_jsonc(fixture).unwrap();
+                let audit = evaluate_devcontainer(&spec, false);
+                assert!(
+                    !audit.admitted,
+                    "break-glass mode must still reject {source} in fixture: {fixture}"
+                );
+                assert!(
+                    audit
+                        .findings
+                        .iter()
+                        .any(|f| f.severity == FindingSeverity::Block),
+                    "expected Block finding for {source} in fixture: {fixture}, got {:?}",
+                    audit.findings
+                );
+            }
+
+            let temp = tempfile::tempdir().unwrap();
+            let devcontainer_dir = temp.path().join(".devcontainer");
+            std::fs::create_dir_all(&devcontainer_dir).unwrap();
+            std::fs::write(devcontainer_dir.join("devcontainer.json"), &fixtures[0]).unwrap();
+            let repo_audit = audit_devcontainer_in_repo(temp.path(), false).unwrap();
+            assert!(repo_audit.found);
+            assert!(
+                !repo_audit.admitted,
+                "audit_devcontainer_in_repo(false) must reject {source}"
+            );
+            assert!(
+                repo_audit
+                    .findings
+                    .iter()
+                    .any(|f| f.severity == FindingSeverity::Block),
+                "expected Block finding from audit_devcontainer_in_repo for {source}"
+            );
+        }
+    }
+
+    #[test]
+    fn preserves_safe_mounts_and_non_strict_project_subdirs_while_blocking_traversal() {
+        // Safe workspace mounts and named volumes remain admitted even in strict mode.
+        let safe_fixtures = [
+            r#"{"image":"ubuntu:24.04","workspaceMount":"source=${localWorkspaceFolder},target=/workspace,type=bind"}"#,
+            r#"{"image":"ubuntu:24.04","mounts":["source=${localWorkspaceFolder}/subdir,target=/sub,type=bind"]}"#,
+            r#"{"image":"ubuntu:24.04","mounts":["source=${containerWorkspaceFolder}/cache,target=/cache,type=bind"]}"#,
+            r#"{"image":"ubuntu:24.04","mounts":["source=cargo-cache,target=/usr/local/cargo,type=volume"]}"#,
+        ];
+        for fixture in safe_fixtures {
+            let spec = parse_devcontainer_jsonc(fixture).unwrap();
+            let audit = evaluate_devcontainer(&spec, true);
+            assert!(
+                audit.admitted,
+                "safe fixture should be admitted in strict mode: {fixture}, findings: {:?}",
+                audit.findings
+            );
+        }
+
+        // Arbitrary project subdirectories under user home warn (admitted) in break-glass mode,
+        // and block in strict mode.
+        let project_subdirs = [
+            r#"{"image":"ubuntu:24.04","mounts":["source=/Users/alice/projects/repo,target=/repo,type=bind"]}"#,
+            r#"{"image":"ubuntu:24.04","mounts":["source=/home/alice/work/repo,target=/repo,type=bind"]}"#,
+        ];
+        for fixture in project_subdirs {
+            let spec = parse_devcontainer_jsonc(fixture).unwrap();
+            let break_glass = evaluate_devcontainer(&spec, false);
+            assert!(
+                break_glass.admitted,
+                "project subdir should be admitted in break-glass mode: {fixture}, findings: {:?}",
+                break_glass.findings
+            );
+            assert!(
+                break_glass
+                    .findings
+                    .iter()
+                    .any(|f| f.severity == FindingSeverity::Warn),
+                "project subdir should emit Warn in break-glass mode: {fixture}"
+            );
+
+            let strict = evaluate_devcontainer(&spec, true);
+            assert!(
+                !strict.admitted,
+                "project subdir should be blocked in strict mode: {fixture}"
+            );
+        }
+
+        // Traversal remains hard-blocked even in break-glass mode.
+        let traversal = parse_devcontainer_jsonc(
+            r#"{"image":"ubuntu:24.04","mounts":["source=${localWorkspaceFolder}/../secrets,target=/secrets,type=bind"]}"#,
+        )
+        .unwrap();
+        let traversal_audit = evaluate_devcontainer(&traversal, false);
+        assert!(!traversal_audit.admitted);
+        assert!(traversal_audit
+            .findings
+            .iter()
+            .any(|f| f.severity == FindingSeverity::Block));
     }
 }
