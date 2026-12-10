@@ -1,4 +1,10 @@
 import { writable } from "svelte/store";
+import {
+  notifyInterfaceOverrideChanged,
+  notifyInterfaceOverridesReplaced,
+  notifyInterfaceOverridesReset,
+  registerInterfaceBridgeSink,
+} from "../keyboard/keymapBridge";
 import { createDeferredWrite, flushOnPageHide } from "../async/deferredWrite";
 import {
   clampTerminalFontSize,
@@ -1451,7 +1457,7 @@ function createInterfaceStore() {
       patch((prefs) => ({
         statusBarWidgets: { ...prefs.statusBarWidgets, [id]: shown },
       })),
-    setKeymapOverride: (actionId: string, chord: string | null) =>
+    setKeymapOverride: (actionId: string, chord: string | null) => {
       patch((prefs) => {
         const next = { ...prefs.keymapOverrides };
         if (chord === null || chord === "") {
@@ -1460,8 +1466,13 @@ function createInterfaceStore() {
           next[actionId] = chord;
         }
         return { keymapOverrides: next };
-      }),
-    resetKeymapOverrides: () => patch({ keymapOverrides: {} }),
+      });
+      notifyInterfaceOverrideChanged(actionId, chord);
+    },
+    resetKeymapOverrides: () => {
+      patch({ keymapOverrides: {} });
+      notifyInterfaceOverridesReset();
+    },
     setActiveProfile: (activeProfileId: string | null) => patch({ activeProfileId }),
     saveProfile: (profile: SavedInterfaceProfile) =>
       patch((prefs) => {
@@ -1476,9 +1487,14 @@ function createInterfaceStore() {
         savedProfiles: prefs.savedProfiles.filter((entry) => entry.id !== id),
         activeProfileId: prefs.activeProfileId === id ? null : prefs.activeProfileId,
       })),
-    applySettingsPatch: (partial: Partial<InterfacePrefs>) => patch(partial),
+    applySettingsPatch: (partial: Partial<InterfacePrefs>) => {
+      patch(partial);
+      if ("keymapOverrides" in partial && partial.keymapOverrides) {
+        notifyInterfaceOverridesReplaced(current.keymapOverrides);
+      }
+    },
     /** Resets only the keys belonging to a Settings section without touching user libraries. */
-    resetSection: (fields: ReadonlyArray<keyof InterfacePrefs>) =>
+    resetSection: (fields: ReadonlyArray<keyof InterfacePrefs>) => {
       patch(() => {
         const defaults = freshDefaults();
         const next: Partial<InterfacePrefs> = {};
@@ -1486,7 +1502,11 @@ function createInterfaceStore() {
           (next as Record<string, unknown>)[field as string] = defaults[field];
         }
         return next;
-      }),
+      });
+      if (fields.includes("keymapOverrides")) {
+        notifyInterfaceOverridesReset();
+      }
+    },
     /** User-facing "Restore defaults" in Settings: preserves saved themes, task boards, and profiles. */
     restoreUserDefaults: () => {
       const defaults = freshDefaults();
@@ -1496,16 +1516,44 @@ function createInterfaceStore() {
         taskBoards: { ...current.taskBoards },
         savedProfiles: [...current.savedProfiles],
       });
+      notifyInterfaceOverridesReset();
     },
     reset: () => {
       preservedUnknownKeys = {};
       preservedSchemaVersion = INTERFACE_PREFS_SCHEMA_VERSION;
       commit(freshDefaults());
+      notifyInterfaceOverridesReset();
     },
   };
 }
 
 export const interfaceStore = createInterfaceStore();
+
+registerInterfaceBridgeSink({
+  applyOverlappingOverrides: (updates) => {
+    let changed = false;
+    let next: Record<string, string> | null = null;
+    const unsubscribe = interfaceStore.subscribe((prefs) => {
+      const copy = { ...prefs.keymapOverrides };
+      for (const [id, chord] of Object.entries(updates)) {
+        if (chord === null || chord === "") {
+          if (id in copy) {
+            delete copy[id];
+            changed = true;
+          }
+        } else if (copy[id] !== chord) {
+          copy[id] = chord;
+          changed = true;
+        }
+      }
+      next = copy;
+    });
+    unsubscribe();
+    if (changed && next) {
+      interfaceStore.applySettingsPatch({ keymapOverrides: next });
+    }
+  },
+});
 
 // The document follows the preferences from here on, whichever window or test
 // harness imported the store first; there is one subscription and it lives as

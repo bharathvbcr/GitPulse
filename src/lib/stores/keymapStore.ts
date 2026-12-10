@@ -1,5 +1,14 @@
 import { get, writable } from "svelte/store";
 import { isMacOS, type HostOS } from "../platform";
+import {
+  OVERLAPPING_KEYMAP_ACTIONS,
+  isOverlappingKeymapAction,
+  notifyKeymapKeysReplaced,
+  notifyKeymapRebind,
+  notifyKeymapReset,
+  notifyKeymapUnbind,
+  registerKeymapBridgeSink,
+} from "../keyboard/keymapBridge";
 
 export type OptionAsAlt = "auto" | "left" | "right";
 export type KeyScope = "global" | "terminal" | "tasks" | "diff" | `view:${string}`;
@@ -209,6 +218,8 @@ const ALIAS_MAP: Readonly<Record<string, string>> = {
   "dock.toggle": "terminal.dock",
   "terminal-dock": "terminal.dock",
   "terminal.toggle": "terminal.dock",
+  "surface.agents": "agents.open",
+  "surface.fleet": "fleet.open",
   "agents.next": "agent.next",
   "agent-next": "agent.next",
   "agents.prev": "agent.prev",
@@ -638,36 +649,119 @@ function createKeymapStore() {
     return null;
   }
 
+  function defaultGlobalChordFor(actionId: string): string | null {
+    const canonical = canonicalAction(actionId);
+    for (const [chord, rawAction] of Object.entries(DEFAULT_KEYS.global)) {
+      if (canonicalAction(rawAction) === canonical) return chord;
+    }
+    return null;
+  }
+
+  function recordsEqual(a: Record<string, string>, b: Record<string, string>): boolean {
+    const aKeys = Object.keys(a);
+    const bKeys = Object.keys(b);
+    if (aKeys.length !== bKeys.length) return false;
+    for (const k of aKeys) {
+      if (a[k] !== b[k]) return false;
+    }
+    return true;
+  }
+
+  function applyGlobalRebindFromBridge(actionId: string, newChord: string): void {
+    const canonical = canonicalAction(actionId);
+    const trimmed = newChord.trim();
+    if (!trimmed) return;
+    const next = cloneKeysConfig(state.keys);
+    const bucket = next.global;
+    for (const [chord, act] of Object.entries(bucket)) {
+      if (canonicalAction(act) === canonical) {
+        delete bucket[chord];
+      }
+    }
+    const defaultChord = defaultGlobalChordFor(canonical);
+    if (defaultChord && bucket[defaultChord] === UNBIND_VALUE) {
+      delete bucket[defaultChord];
+    }
+    bucket[trimmed] = canonical;
+    if (recordsEqual(state.keys.global, bucket)) return;
+    publish({ ...state, keys: next, revision: state.revision + 1 }, true);
+  }
+
+  function restoreOverlappingDefaultsFromBridge(keymapIds?: readonly string[]): void {
+    const targets = new Set(
+      (keymapIds ?? OVERLAPPING_KEYMAP_ACTIONS.map((entry) => entry.keymapId)).map((id) =>
+        canonicalAction(id),
+      ),
+    );
+    const next = cloneKeysConfig(state.keys);
+    const bucket = next.global;
+    for (const [chord, act] of Object.entries(bucket)) {
+      if (targets.has(canonicalAction(act))) {
+        delete bucket[chord];
+      }
+    }
+    for (const target of targets) {
+      const defaultChord = defaultGlobalChordFor(target);
+      if (defaultChord) {
+        if (bucket[defaultChord] === UNBIND_VALUE || !(defaultChord in bucket)) {
+          bucket[defaultChord] = target;
+        }
+      }
+    }
+    if (recordsEqual(state.keys.global, bucket)) return;
+    publish({ ...state, keys: next, revision: state.revision + 1 }, true);
+  }
+
   function rebindAction(
     scope: "global" | "diff" | "terminal" | "tasks" | "leader",
     actionId: string,
     newChord: string,
   ): void {
+    const canonical = canonicalAction(actionId);
     const next = cloneKeysConfig(state.keys);
     const bucket = next[scope];
     for (const [chord, act] of Object.entries(bucket)) {
-      if (canonicalAction(act) === canonicalAction(actionId)) {
+      if (canonicalAction(act) === canonical) {
         delete bucket[chord];
       }
     }
+    if (scope === "global" && isOverlappingKeymapAction(canonical)) {
+      const defaultChord = defaultGlobalChordFor(canonical);
+      if (defaultChord && bucket[defaultChord] === UNBIND_VALUE) {
+        delete bucket[defaultChord];
+      }
+    }
     if (newChord.trim()) {
-      bucket[newChord.trim()] = canonicalAction(actionId);
+      bucket[newChord.trim()] = canonical;
     }
     publish({ ...state, keys: next, revision: state.revision + 1 }, true);
+    if (scope === "global") {
+      notifyKeymapRebind(canonical, newChord);
+    }
   }
 
   function unbindAction(
     scope: "global" | "diff" | "terminal" | "tasks" | "leader",
     actionId: string,
   ): void {
+    const canonical = canonicalAction(actionId);
     const next = cloneKeysConfig(state.keys);
     const bucket = next[scope];
     for (const [chord, act] of Object.entries(bucket)) {
-      if (canonicalAction(act) === canonicalAction(actionId)) {
+      if (canonicalAction(act) === canonical) {
         bucket[chord] = UNBIND_VALUE;
       }
     }
+    if (scope === "global" && isOverlappingKeymapAction(canonical)) {
+      const defaultChord = defaultGlobalChordFor(canonical);
+      if (defaultChord && !(defaultChord in bucket)) {
+        bucket[defaultChord] = UNBIND_VALUE;
+      }
+    }
     publish({ ...state, keys: next, revision: state.revision + 1 }, true);
+    if (scope === "global") {
+      notifyKeymapUnbind(canonical);
+    }
   }
 
   function applyPreset(preset: KeymapPresetId): void {
@@ -685,7 +779,13 @@ function createKeymapStore() {
       },
       true,
     );
+    notifyKeymapKeysReplaced(keys.global, canonicalAction);
   }
+
+  registerKeymapBridgeSink({
+    rebindOverlapping: applyGlobalRebindFromBridge,
+    restoreOverlappingDefaults: restoreOverlappingDefaultsFromBridge,
+  });
 
   return {
     subscribe,
@@ -699,19 +799,23 @@ function createKeymapStore() {
       );
     },
     applySnapshot: (snap: UserConfigSnapshot) => {
+      const nextKeys = snap.keys ?? cloneDefaultKeys(state.preset);
       publish(
         {
           ...state,
-          keys: snap.keys ?? cloneDefaultKeys(state.preset),
+          keys: nextKeys,
           leaderKey: (snap.ui?.leader_key ?? state.leaderKey).trim(),
           errors: snap.errors ?? [],
           revision: snap.revision ?? state.revision + 1,
         },
         true,
       );
+      notifyKeymapKeysReplaced(nextKeys.global, canonicalAction);
     },
     applyKeys: (keys: UserKeysConfig) => {
-      publish({ ...state, keys: cloneKeysConfig(keys), revision: state.revision + 1 }, true);
+      const nextKeys = cloneKeysConfig(keys);
+      publish({ ...state, keys: nextKeys, revision: state.revision + 1 }, true);
+      notifyKeymapKeysReplaced(nextKeys.global, canonicalAction);
     },
     rebindAction,
     unbindAction,
@@ -730,6 +834,7 @@ function createKeymapStore() {
         },
         true,
       );
+      notifyKeymapReset();
     },
     enterLeader,
     exitLeader,

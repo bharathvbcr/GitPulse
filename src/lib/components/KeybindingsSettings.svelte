@@ -9,7 +9,7 @@
     Upload,
   } from "@lucide/svelte";
   import { hostPlatform } from "../stores/platformStore";
-  import { isMacOS } from "../platform";
+  import { interfaceStore } from "../stores/interfaceStore";
   import {
     KEY_ACTION_CATALOG,
     canonicalAction,
@@ -18,6 +18,11 @@
     keymapStore,
     type KeymapPresetId,
   } from "../stores/keymapStore";
+  import { toInterfaceActionId } from "../keyboard/keymapBridge";
+  import {
+    findCombinedKeybindingConflicts,
+    validateKeybinding,
+  } from "../keyboard/keymapEditing";
   import {
     exportWaylodeConfig,
     importWaylodeConfig,
@@ -36,6 +41,7 @@
   type EditableScope = "global" | "diff" | "terminal" | "tasks" | "leader";
   let activeScope = $state<EditableScope>("global");
   let recordingAction = $state<string | null>(null);
+  let recordError = $state<string | null>(null);
 
   let exportCopied = $state(false);
   let importJsonText = $state("");
@@ -55,7 +61,13 @@
     { value: "leader", label: "Leader" },
   ];
 
-  const conflicts = $derived(keymapStore.conflicts(isMacOS()));
+  const conflicts = $derived(
+    findCombinedKeybindingConflicts(
+      $keymapStore.keys,
+      $interfaceStore.keymapOverrides,
+      $hostPlatform.os,
+    ),
+  );
 
   const scopedActions = $derived.by(() => {
     const scopeMap = $keymapStore.keys[activeScope] ?? {};
@@ -83,17 +95,36 @@
     event.stopPropagation();
     if (event.key === "Escape" && !event.metaKey && !event.ctrlKey && !event.altKey && !event.shiftKey) {
       recordingAction = null;
+      recordError = null;
       return;
     }
     if (scope === "leader") {
       if (event.key.length === 1 && !event.metaKey && !event.ctrlKey && !event.altKey) {
+        recordError = null;
         keymapStore.rebindAction("leader", actionId, event.key);
         recordingAction = null;
       }
       return;
     }
-    const chord = eventToConfigChord(event, isMacOS());
+    const os = $hostPlatform.os;
+    const chord = eventToConfigChord(event, os === "macos");
     if (!chord) return;
+    if (scope === "global") {
+      const interfaceId = toInterfaceActionId(canonicalAction(actionId));
+      if (interfaceId) {
+        const verdict = validateKeybinding(
+          interfaceId,
+          chord,
+          $interfaceStore.keymapOverrides,
+          os,
+        );
+        if (!verdict.ok) {
+          recordError = `${chord} was not applied: ${verdict.reason}.`;
+          return;
+        }
+      }
+    }
+    recordError = null;
     keymapStore.rebindAction(scope, actionId, chord);
     recordingAction = null;
   }
@@ -187,12 +218,19 @@
         </label>
       </div>
 
+      {#if recordError}
+        <div class="gp-notice" data-tone="warn" role="alert" data-testid="keybindings-record-error">
+          <AlertTriangle size={13} class="shrink-0" />
+          <div class="text-micro">{recordError}</div>
+        </div>
+      {/if}
+
       {#if conflicts.length > 0}
         <div class="gp-notice" data-tone="warn" role="alert" data-testid="keybindings-conflicts">
           <AlertTriangle size={13} class="shrink-0" />
           <div class="text-micro">
             <strong>{conflicts.length} keybinding conflict{conflicts.length === 1 ? "" : "s"}:</strong>
-            {#each conflicts as c (`${c.scope}:${c.chord}`)}
+            {#each conflicts as c (`${c.scope}:${c.canonicalChord}`)}
               <span class="ml-1.5 font-mono">[{c.scope}] {c.chord} → {c.actions.join(" / ")}</span>
             {/each}
           </div>
@@ -210,6 +248,7 @@
             onclick={() => {
               activeScope = sc.value;
               recordingAction = null;
+              recordError = null;
             }}
           >
             {sc.label}
@@ -243,7 +282,10 @@
                   class="gp-btn font-mono"
                   data-size="sm"
                   data-testid="keybindings-rebind-{entry.id}"
-                  onclick={() => (recordingAction = entry.id)}
+                  onclick={() => {
+                    recordError = null;
+                    recordingAction = entry.id;
+                  }}
                 >
                   {#if tokens.length > 0}
                     <span class="inline-flex items-center gap-0.5">

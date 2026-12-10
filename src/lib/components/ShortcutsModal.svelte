@@ -4,12 +4,14 @@
   import { featureStore } from "../features/featureStore";
   import { elementHidden, featureReason, surfaceDisabled } from "../features/clamp";
   import { resolveKeymap, type KeybindingActionId } from "../keyboard/keymap";
+  import { chordToDisplayTokens, toKeymapActionId } from "../keyboard/keymapBridge";
   import {
-    findKeybindingConflicts,
+    findCombinedKeybindingConflicts,
     formatKeyboardEventAsChord,
     validateKeybinding,
   } from "../keyboard/keymapEditing";
   import { interfaceStore } from "../stores/interfaceStore";
+  import { UNBIND_VALUE, canonicalAction, keymapStore } from "../stores/keymapStore";
   import { fade, scale } from "svelte/transition";
   import { backdropFade, backdropFadeOut, cardScale, cardScaleOut } from "../ui/transitions";
   import { trapFocus } from "../ui/focusTrap";
@@ -37,16 +39,26 @@
   let recordingAction = $state<KeybindingActionId | null>(null);
   let recordError = $state<string | null>(null);
 
+  const resolvedBindings = $derived(
+    resolveKeymap($interfaceStore.keymapOverrides, $hostPlatform.os),
+  );
+  const resolvedById = $derived(
+    new Map(resolvedBindings.map((b) => [b.id, b])),
+  );
   const customizableBindings = $derived(
-    resolveKeymap($interfaceStore.keymapOverrides, $hostPlatform.os).filter(
+    resolvedBindings.filter(
       (b) => !b.feature || featureReason(b.feature, $featureStore.disabled) === undefined,
     ),
   );
   const keyConflicts = $derived(
-    findKeybindingConflicts($interfaceStore.keymapOverrides, $hostPlatform.os),
+    findCombinedKeybindingConflicts(
+      $keymapStore.keys,
+      $interfaceStore.keymapOverrides,
+      $hostPlatform.os,
+    ),
   );
   const conflictedActions = $derived(
-    new Set(keyConflicts.flatMap((c) => c.actionIds)),
+    new Set(keyConflicts.flatMap((c) => c.interfaceActionIds)),
   );
 
   function captureChord(event: KeyboardEvent, actionId: KeybindingActionId) {
@@ -80,10 +92,51 @@
     shortcuts: ShortcutItem[];
   }
 
+  function isUnboundInKeymap(interfaceId: KeybindingActionId): boolean {
+    const keymapId = toKeymapActionId(interfaceId);
+    if (!keymapId) return false;
+    const globalMap = $keymapStore.keys.global ?? {};
+    const hasBound = Object.values(globalMap).some((act) => canonicalAction(act) === keymapId);
+    if (hasBound) return false;
+    return Object.values(globalMap).some((act) => canonicalAction(act) === UNBIND_VALUE);
+  }
+
+  function liveKeysFor(actionId: KeybindingActionId, os: HostOS): string[] {
+    if (isUnboundInKeymap(actionId)) return ["Unbound"];
+    const binding = resolvedById.get(actionId);
+    if (!binding) return [];
+    return chordToDisplayTokens(binding.chord, os);
+  }
+
+  function liveViewShortcutRows(os: HostOS): ShortcutItem[] {
+    const viewIdByDescription = new Map<string, KeybindingActionId>([
+      ["Open Work", "view.work"],
+      ["Open Code", "view.code"],
+      ["Open History", "view.history"],
+      ["Open Insights", "view.insights"],
+      ["Open Mavi", "view.mavi"],
+    ]);
+    return viewShortcutRows(os, $featureStore.disabled).map((row) => {
+      const actionId = viewIdByDescription.get(row.description);
+      const binding = actionId ? resolvedById.get(actionId) : undefined;
+      if (!binding || !binding.overridden) return row;
+      return {
+        ...row,
+        keys: chordToDisplayTokens(binding.chord, os),
+      };
+    });
+  }
+
   // A function of the host because the view chord is not the same words on
-  // every host (see viewShortcuts.ts); everything else is authored in macOS
-  // notation and mapped below.
+  // every host (see viewShortcuts.ts); customizable actions resolve live chords
+  // from `resolveKeymap` and `keymapStore`, while fixed rows are authored in
+  // macOS notation and mapped below.
   function shortcutCategories(os: HostOS): ShortcutCategory[] {
+    const shortcutsOpenBinding = resolvedById.get("shortcuts.open");
+    const shortcutsOpenKeys =
+      shortcutsOpenBinding?.overridden || isUnboundInKeymap("shortcuts.open")
+        ? liveKeysFor("shortcuts.open", os)
+        : ["?"];
     return [
     {
       title: "Workspace & Tabs",
@@ -94,7 +147,7 @@
         { keys: ["⌘", "⇧", "O"], description: "Clone repository…" },
         { keys: ["⌘", "⇧", "W"], description: "Close active repository tab" },
         { keys: ["⌘", "⇧", "Y"], description: "Reopen closed repository tab" },
-        { keys: ["⌘", ","], description: "Open Settings" },
+        { keys: liveKeysFor("settings.open", os), description: "Open Settings" },
         { keys: ["Ctrl", "Tab"], description: "Cycle to next repository tab" },
         { keys: ["Ctrl", "⇧", "Tab"], description: "Cycle to previous repository tab" },
         { keys: ["⌘", "1–9"], description: "Jump to a repository tab; 9 is the last one" },
@@ -105,29 +158,29 @@
       title: "Navigation & Command Palette",
       icon: Search,
       shortcuts: [
-        { keys: ["⌘", "K"], description: "Open Command Palette" },
+        { keys: liveKeysFor("palette.open", os), description: "Open Command Palette" },
         // Derived, never restated. The hand-written line here promised nine
         // views ("Files, Graph, Diff, Resolve, Blame, Stack, GitHub, Coverage,
         // Health") for months after the app consolidated to four — from the
         // one screen whose entire job is to be right about this.
-        ...viewShortcutRows(os, $featureStore.disabled),
+        ...liveViewShortcutRows(os),
         ...sectionShortcutRows($featureStore.disabled),
         ...(surfaceDisabled("fleet", $featureStore.disabled)
           ? []
-          : [{ keys: ["⌘", "⇧", "F"], description: "Open the Fleet dashboard" }]),
+          : [{ keys: liveKeysFor("surface.fleet", os), description: "Open the Fleet dashboard" }]),
         ...(surfaceDisabled("agents", $featureStore.disabled)
           ? []
-          : [{ keys: ["⌘", "⇧", "A"], description: "Open the Agents plane" }]),
+          : [{ keys: liveKeysFor("surface.agents", os), description: "Open the Agents plane" }]),
         ...(elementHidden("terminal", $featureStore.disabled)
           ? []
-          : [{ keys: ["Ctrl", "`"], description: "Toggle the dock" }]),
-        { keys: ["⌥", "⇧", "Z"], description: "Toggle Zen mode" },
-        { keys: ["⌘", "F"], description: "Search commits (switches to History). In Code it searches the open file; in History → Diff, the diff." },
-        { keys: ["?"], description: "Show keyboard shortcuts cheat sheet" },
+          : [{ keys: liveKeysFor("dock.toggle", os), description: "Toggle the dock" }]),
+        { keys: liveKeysFor("zen.toggle", os), description: "Toggle Zen mode" },
+        { keys: liveKeysFor("search.find", os), description: "Search commits (switches to History). In Code it searches the open file; in History → Diff, the diff." },
+        { keys: shortcutsOpenKeys, description: "Show keyboard shortcuts cheat sheet" },
         { keys: ["⌘", "⇧", "T"], description: "Toggle dark / light appearance" },
-        { keys: ["⌘", "+"], description: "Zoom in — scales the whole interface" },
-        { keys: ["⌘", "-"], description: "Zoom out — scales the whole interface" },
-        { keys: ["⌘", "0"], description: "Reset the interface scale to 100%" },
+        { keys: liveKeysFor("zoom.in", os), description: "Zoom in — scales the whole interface" },
+        { keys: liveKeysFor("zoom.out", os), description: "Zoom out — scales the whole interface" },
+        { keys: liveKeysFor("zoom.reset", os), description: "Reset the interface scale to 100%" },
       ],
     },
     {
@@ -148,7 +201,7 @@
       title: "Diff",
       icon: FileDiff,
       shortcuts: [
-        { keys: ["⌘", "F"], description: "Find in this diff" },
+        { keys: liveKeysFor("search.find", os), description: "Find in this diff" },
         { keys: ["F3"], description: "Next match (⇧F3 for previous)" },
         { keys: ["Esc"], description: "Close the find bar" },
         { keys: ["Alt", "↑ / ↓"], description: "Previous / next file in this change" },
@@ -380,8 +433,11 @@
             </div>
           {/if}
           {#if keyConflicts.length > 0}
-            <div class="mb-2 rounded-lg border border-warn bg-warn/10 px-2.5 py-1.5 text-micro text-warn">
-              {keyConflicts.length} keybinding conflict{keyConflicts.length === 1 ? "" : "s"} detected — duplicate chords are highlighted.
+            <div class="mb-2 rounded-lg border border-warn bg-warn/10 px-2.5 py-1.5 text-micro text-warn" role="alert" data-testid="shortcuts-conflicts">
+              {keyConflicts.length} keybinding conflict{keyConflicts.length === 1 ? "" : "s"} detected —
+              {#each keyConflicts as c (`${c.scope}:${c.canonicalChord}`)}
+                <span class="ml-1 font-mono">{c.chord} ({c.actions.join(" / ")})</span>
+              {/each}
             </div>
           {/if}
           <div class="grid grid-cols-1 sm:grid-cols-2 gap-1.5">

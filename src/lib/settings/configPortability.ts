@@ -1,7 +1,10 @@
 import { get } from "svelte/store";
 import { normalizeEditorChoice, type EditorChoice } from "../desktop/editorChoice";
+import { acceptedKeymapOverrides } from "../keyboard/keymap";
+import { isOverlappingKeymapAction } from "../keyboard/keymapBridge";
 import { notificationRoutingStore, type NotificationRoutingPrefs } from "../notifications/routing";
 import { interfaceStore } from "../stores/interfaceStore";
+import { hostPlatformNow } from "../stores/platformStore";
 import {
   keymapStore,
   sanitizeUserKeysConfig,
@@ -27,6 +30,7 @@ export interface PortableWaylodeConfig {
     preset: KeymapPresetId;
     leaderKey: string;
     keys: UserKeysConfig;
+    keymapOverrides?: Record<string, string>;
   };
   editor: {
     preferredEditor: EditorChoice;
@@ -56,6 +60,7 @@ export function exportWaylodeConfig(): PortableWaylodeConfig {
       preset: keymap.preset,
       leaderKey: keymap.leaderKey,
       keys: keymap.keys,
+      keymapOverrides: { ...iface.keymapOverrides },
     },
     editor: {
       preferredEditor: iface.preferredEditor,
@@ -107,6 +112,19 @@ export function parseWaylodeConfig(input: string | unknown): PortableWaylodeConf
   const leaderKey =
     typeof kbRaw.leaderKey === "string" ? kbRaw.leaderKey.trim() : keymapStore.getState().leaderKey;
   const keys = kbRaw.keys ? sanitizeUserKeysConfig(kbRaw.keys) : keymapStore.getState().keys;
+  let keymapOverrides: Record<string, string> | undefined;
+  if (
+    kbRaw.keymapOverrides &&
+    typeof kbRaw.keymapOverrides === "object" &&
+    !Array.isArray(kbRaw.keymapOverrides)
+  ) {
+    keymapOverrides = {};
+    for (const [k, v] of Object.entries(kbRaw.keymapOverrides as Record<string, unknown>)) {
+      if (typeof k === "string" && typeof v === "string" && v.trim().length > 0) {
+        keymapOverrides[k] = v.trim();
+      }
+    }
+  }
 
   const editorRaw =
     obj.editor && typeof obj.editor === "object" && !Array.isArray(obj.editor)
@@ -144,7 +162,10 @@ export function parseWaylodeConfig(input: string | unknown): PortableWaylodeConf
   return {
     version: typeof obj.version === "number" ? obj.version : WAYLODE_CONFIG_VERSION,
     exportedAt: typeof obj.exportedAt === "string" ? obj.exportedAt : new Date().toISOString(),
-    keybindings: { preset, leaderKey, keys },
+    keybindings:
+      keymapOverrides !== undefined
+        ? { preset, leaderKey, keys, keymapOverrides }
+        : { preset, leaderKey, keys },
     editor: { preferredEditor },
     notifications: { routing },
     terminalRecipes,
@@ -165,6 +186,24 @@ export function importWaylodeConfig(input: string | unknown): ConfigImportSummar
     keymapStore.applyPreset(parsed.keybindings.preset);
     keymapStore.setLeaderKey(parsed.keybindings.leaderKey);
     keymapStore.applyKeys(parsed.keybindings.keys);
+    if (parsed.keybindings.keymapOverrides !== undefined) {
+      const os = hostPlatformNow().os;
+      const { accepted } = acceptedKeymapOverrides(parsed.keybindings.keymapOverrides, os);
+      const currentOverrides = get(interfaceStore).keymapOverrides;
+      // Start from overlapping overrides synced by applyKeys, drop stale
+      // non-overlapping overrides not present in the imported map, then apply
+      // every accepted override from the imported config.
+      const nextOverrides: Record<string, string> = {};
+      for (const [id, chord] of Object.entries(currentOverrides)) {
+        if (isOverlappingKeymapAction(id)) {
+          nextOverrides[id] = chord;
+        }
+      }
+      for (const [id, chord] of Object.entries(accepted)) {
+        nextOverrides[id] = chord;
+      }
+      interfaceStore.applySettingsPatch({ keymapOverrides: nextOverrides });
+    }
   }
   if (hasEditor) {
     interfaceStore.setPreferredEditor(parsed.editor.preferredEditor);
