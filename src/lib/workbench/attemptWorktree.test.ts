@@ -39,7 +39,7 @@ vi.mock("../stores/interfaceStore", () => ({ interfaceStore: { setGlobalSurface:
 const { MergeTeardownFailure } = await import("../branches/mergeTeardown");
 const { toastStore } = await import("../stores/toastStore");
 const { get } = await import("svelte/store");
-const { attemptDirtyFiles, attemptWorktreeOffer, discardAttemptWorktree, mainCheckoutOf, mergeAttemptWorktree, mergeTargetLabel, openAttemptDiff, reviewAttemptChanges, reviewAttemptUncommitted } = await import("./attemptWorktree");
+const { attemptDirtyFiles, attemptWorktreeOffer, confirmCloseManagedWorktree, discardAttemptWorktree, discardDockWorktree, dockWorktreeOffer, mainCheckoutOf, mergeAttemptWorktree, mergeDockWorktree, mergeTargetLabel, openAttemptDiff, readWorktreeSummary, reviewAttemptChanges, reviewAttemptUncommitted } = await import("./attemptWorktree");
 
 const NOW = 1_800_000_000_000;
 const WT = "/work/repo/.gitpulse/worktrees/fix-e42-wt0attem";
@@ -448,6 +448,75 @@ describe("reviewing what an attempt committed", () => {
     expect(await attemptDirtyFiles(run())).toBe(4);
     invoke.mockImplementation(async (cmd: string) => (cmd === "cmd_resolve_repo" ? { path: WT, name: "fix", is_bare: false, common_dir: "/work/repo/.git" } : listing(null)));
     expect(await attemptDirtyFiles(run())).toBeNull();
+  });
+});
+
+describe("managed Dock worktree helpers", () => {
+  const DOCK_WT = "/work/repo/.gitpulse/worktrees/dock-claude-1234";
+  const dockListing = (dirty: number | null, branch = "gitpulse/dock-claude-1234") => [
+    { path: "/work/repo", name: "repo", head: "a", branch: "main", is_bare: false, is_detached: false, is_main: true, is_locked: false, is_prunable: false, dirty_files: 0, diff_stat: null, main_divergence: null, active_routes: [] },
+    { path: DOCK_WT, name: "dock-claude-1234", head: "b", branch, is_bare: false, is_detached: false, is_main: false, is_locked: false, is_prunable: false, dirty_files: dirty, diff_stat: null, main_divergence: null, active_routes: [] },
+  ];
+
+  it("offers lifecycle actions only for managed Dock worktree paths", () => {
+    expect(dockWorktreeOffer({ id: "dock-1", cwd: DOCK_WT, managedWorktree: true })).toEqual({ review: true, ownWorktree: true });
+    expect(dockWorktreeOffer({ id: "shell-1", cwd: "/work/repo", managedWorktree: false })).toEqual({ review: false, ownWorktree: false });
+  });
+
+  it("reads branch, base branch, and dirty file summary for a Dock worktree", async () => {
+    invoke.mockImplementation(async (cmd: string) => {
+      if (cmd === "cmd_resolve_repo") return { path: DOCK_WT, name: "dock-claude-1234", is_bare: false, common_dir: "/work/repo/.git" };
+      if (cmd === "cmd_list_worktrees") return dockListing(3);
+      throw new Error(`unexpected ${cmd}`);
+    });
+    const summary = await readWorktreeSummary(DOCK_WT);
+    expect(summary).toEqual({
+      branch: "gitpulse/dock-claude-1234",
+      baseBranch: "main",
+      dirtyFiles: 3,
+      head: "b",
+    });
+  });
+
+  it("merges and discards a managed Dock worktree reusing the shared teardown pipeline", async () => {
+    invoke.mockImplementation(async (cmd: string) => {
+      if (cmd === "cmd_resolve_repo") return { path: DOCK_WT, name: "dock-claude-1234", is_bare: false, common_dir: "/work/repo/.git" };
+      if (cmd === "cmd_list_worktrees") return dockListing(0);
+      if (cmd === "cmd_worktree_merge_teardown") return { policy: null, output: teardown({ merged_branch: "gitpulse/dock-claude-1234" }) };
+      if (cmd === "cmd_remove_worktree") return { policy: null, output: {} };
+      if (cmd === "cmd_delete_branch") return { policy: null, output: {} };
+      throw new Error(`unexpected ${cmd}`);
+    });
+
+    askChoice.mockResolvedValueOnce("confirm");
+    const merged = await mergeDockWorktree({ cwd: DOCK_WT });
+    expect(merged?.worktreeRemoved).toBe(true);
+    expect(invoke).toHaveBeenCalledWith("cmd_worktree_merge_teardown", expect.objectContaining({ worktreePath: DOCK_WT }));
+
+    askConfirm.mockResolvedValueOnce(true);
+    const discarded = await discardDockWorktree({ cwd: DOCK_WT });
+    expect(discarded?.worktreeRemoved).toBe(true);
+    expect(invoke).toHaveBeenCalledWith("cmd_remove_worktree", expect.objectContaining({ targetPath: DOCK_WT }));
+  });
+
+  it("prompts Keep / Merge / Discard when closing a managed Dock worktree tab", async () => {
+    invoke.mockImplementation(async (cmd: string) => {
+      if (cmd === "cmd_resolve_repo") return { path: DOCK_WT, name: "dock-claude-1234", is_bare: false, common_dir: "/work/repo/.git" };
+      if (cmd === "cmd_list_worktrees") return dockListing(2);
+      throw new Error(`unexpected ${cmd}`);
+    });
+
+    askChoice.mockResolvedValueOnce("confirm");
+    expect(await confirmCloseManagedWorktree({ cwd: DOCK_WT, branch: "gitpulse/dock-claude-1234", baseBranch: "main" })).toBe("keep");
+
+    askChoice.mockResolvedValueOnce("alternate").mockResolvedValueOnce("confirm");
+    expect(await confirmCloseManagedWorktree({ cwd: DOCK_WT, branch: "gitpulse/dock-claude-1234", baseBranch: "main" })).toBe("merge");
+
+    askChoice.mockResolvedValueOnce("alternate").mockResolvedValueOnce("alternate");
+    expect(await confirmCloseManagedWorktree({ cwd: DOCK_WT, branch: "gitpulse/dock-claude-1234", baseBranch: "main" })).toBe("discard");
+
+    askChoice.mockResolvedValueOnce(null);
+    expect(await confirmCloseManagedWorktree({ cwd: DOCK_WT, branch: "gitpulse/dock-claude-1234", baseBranch: "main" })).toBe("cancel");
   });
 });
 

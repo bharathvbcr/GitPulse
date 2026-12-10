@@ -11,11 +11,13 @@
     reconcileContainerLanes,
     saveIsolationPolicy,
     setContainerRuntime,
+    setWorktreeIsolation,
   } from "../stores/isolationStore";
   import type {
     ContainerRuntimeKind,
     EgressMode,
     IsolationPosture,
+    WorktreeIsolationPolicy,
   } from "../isolation/types";
 
   let {
@@ -51,6 +53,28 @@
       value: "container",
       label: "Container",
       title: "Ephemeral OCI container or Apple microVM with Option A git boundary and egress proxy",
+    },
+  ];
+
+  const WORKTREE_ISOLATION_OPTIONS: readonly {
+    value: WorktreeIsolationPolicy;
+    label: string;
+    title: string;
+  }[] = [
+    {
+      value: "always_isolate",
+      label: "Always isolate agents",
+      title: "Always provision a fresh managed Git worktree for every new Dock and task agent",
+    },
+    {
+      value: "isolate_when_busy",
+      label: "Isolate when busy",
+      title: "Use the main checkout when free and automatically provision a managed worktree when another agent holds it",
+    },
+    {
+      value: "main_checkout",
+      label: "Main checkout",
+      title: "Launch Dock agents directly in the main repository checkout unless isolated explicitly",
     },
   ];
 
@@ -193,6 +217,28 @@
       value={view.policy.posture}
       disabled={view.saving}
       onselect={(next) => void selectPosture(next)}
+    />
+  </div>
+
+  <div class="flex flex-wrap items-center justify-between gap-2 pt-1" data-testid="worktree-isolation-setting">
+    <div class="flex flex-col">
+      <span class="text-xs text-textMain">Worktree isolation</span>
+      <span class="text-meta text-textMuted">
+        Default Git worktree isolation for new Terminal Dock and agent launches
+      </span>
+      {#if view.savedWorktreeIsolation !== view.worktreeIsolation}
+        <span class="text-meta text-warn" data-testid="worktree-isolation-clamped">
+          Saved preference: {view.savedWorktreeIsolation} (clamped to {view.worktreeIsolation} by floor)
+        </span>
+      {/if}
+    </div>
+    <SettingSegment
+      ariaLabel="Worktree isolation"
+      size="sm"
+      options={WORKTREE_ISOLATION_OPTIONS}
+      value={view.worktreeIsolation}
+      disabled={view.saving}
+      onselect={(next) => setWorktreeIsolation(next)}
     />
   </div>
 

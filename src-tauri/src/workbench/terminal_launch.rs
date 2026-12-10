@@ -4,7 +4,9 @@
 
 use super::{query, WorkbenchError, WorkbenchState};
 use crate::engine::git_cli::{git_captured, resolve_git_common_dir, resolve_git_dir, resolve_repo};
-use serde::Deserialize;
+use crate::isolation::effective::effective_isolation_policy_with_floor;
+use crate::isolation::policy::IsolationPosture;
+use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::path::Path;
 
@@ -239,6 +241,424 @@ pub(super) fn checkout_identity(input: &str) -> Result<Value, WorkbenchError> {
         "git_dir": observed.git_dir,
         "git_common_dir": observed.git_common_dir,
     }))
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub(super) enum DockWorktreePolicy {
+    AlwaysIsolate,
+    IsolateWhenBusy,
+    MainCheckout,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub(super) struct DockSessionRecord {
+    pub(super) id: String,
+    pub(super) provider: String,
+    pub(super) cwd: String,
+    pub(super) git_dir: String,
+    pub(super) git_common_dir: String,
+    pub(super) branch: Option<String>,
+    pub(super) base_branch: Option<String>,
+    pub(super) managed_worktree: bool,
+    pub(super) created_at: u64,
+}
+
+fn unix_now_secs() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(1)
+}
+
+fn is_dock_agent_provider(provider: &str) -> bool {
+    super::terminal_command::is_terminal_provider(provider) || provider == "manvi"
+}
+
+fn effective_dock_worktree_policy(requested: DockWorktreePolicy) -> DockWorktreePolicy {
+    let min_posture = effective_isolation_policy_with_floor()
+        .ok()
+        .and_then(|enforced| enforced.floor.map(|f| f.min_posture));
+    match min_posture {
+        Some(IsolationPosture::Container) => DockWorktreePolicy::AlwaysIsolate,
+        Some(IsolationPosture::Contained) if requested == DockWorktreePolicy::MainCheckout => {
+            DockWorktreePolicy::IsolateWhenBusy
+        }
+        _ => requested,
+    }
+}
+
+fn branch_short_name(head_ref: Option<&str>) -> Option<String> {
+    head_ref.map(|r| r.strip_prefix("refs/heads/").unwrap_or(r).to_owned())
+}
+
+pub(super) fn dock_session_holding_git_dir(
+    state: &WorkbenchState,
+    git_dir: &str,
+) -> Option<DockSessionRecord> {
+    let sessions = state
+        .0
+        .dock_sessions
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    sessions
+        .values()
+        .find(|session| session.git_dir == git_dir)
+        .cloned()
+}
+
+pub(super) fn dock_session_working_in(
+    state: &WorkbenchState,
+    target: &Path,
+) -> Option<DockSessionRecord> {
+    let sessions = state
+        .0
+        .dock_sessions
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    sessions
+        .values()
+        .find(|session| {
+            let cwd = Path::new(&session.cwd);
+            let canonical = cwd.canonicalize().unwrap_or_else(|_| cwd.to_path_buf());
+            canonical == target || canonical.starts_with(target)
+        })
+        .cloned()
+}
+
+fn store_has_holding_run_in_git_dir(state: &WorkbenchState, git_dir: &str) -> bool {
+    let Ok(profile) = state.profile_path() else {
+        return false;
+    };
+    if !profile.exists() {
+        return false;
+    }
+    let now = unix_now_secs();
+    for run_state in ["prepared", "starting", "running", "unresolved"] {
+        let req = json!({ "state": run_state, "limit": 100, "newest": true }).to_string();
+        let Ok(page) = state.with_store(|store| query(store, "runs.list", &req)) else {
+            continue;
+        };
+        if let Some(items) = page["items"].as_array() {
+            for item in items {
+                if item["git_dir"].as_str() != Some(git_dir) {
+                    continue;
+                }
+                if run_state == "prepared"
+                    && item["expires_at"]
+                        .as_u64()
+                        .is_none_or(|expires| expires <= now)
+                {
+                    continue;
+                }
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// `runs.prepare_dock_session`: lightweight managed Dock session preparation
+/// that reuses `agent_worktree::provision` without requiring a task record, and
+/// registers the active checkout holder in `WorkbenchState` so task handoffs
+/// and Dock launches mutually detect occupied checkouts.
+pub(super) fn prepare_dock_session(
+    state: &WorkbenchState,
+    input: &str,
+) -> Result<Value, WorkbenchError> {
+    #[derive(Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct DockPreparation {
+        id: String,
+        provider: String,
+        repo_path: String,
+        #[serde(default)]
+        worktree: bool,
+        #[serde(default)]
+        worktree_policy: Option<DockWorktreePolicy>,
+        #[serde(default)]
+        slug: Option<String>,
+    }
+
+    if input.len() > 8_192 || !input.trim_start().starts_with('{') {
+        return Err(WorkbenchError::new(
+            "invalid_input",
+            "Dock session preparation must be a JSON object of at most 8 KiB.",
+        ));
+    }
+    let req: DockPreparation = serde_json::from_str(input)
+        .map_err(|e| WorkbenchError::new("invalid_input", e.to_string()))?;
+    if !super::is_record_id(&req.id)
+        || !is_dock_agent_provider(&req.provider)
+        || !valid_path(&req.repo_path)
+    {
+        return Err(WorkbenchError::new(
+            "invalid_input",
+            "Dock session preparation requires a valid id, agent provider, and absolute checkout path.",
+        ));
+    }
+
+    admit_launch(crate::sysload::Site::CheckoutProbe, &req.repo_path)?;
+    let source_checkout = checkout(&req.repo_path)?;
+    let base_branch = branch_short_name(source_checkout.head_ref.as_deref());
+
+    let requested_policy = req.worktree_policy.unwrap_or(if req.worktree {
+        DockWorktreePolicy::AlwaysIsolate
+    } else {
+        DockWorktreePolicy::IsolateWhenBusy
+    });
+    let effective_policy = effective_dock_worktree_policy(requested_policy);
+    let checkout_busy = dock_session_holding_git_dir(state, &source_checkout.git_dir).is_some()
+        || store_has_holding_run_in_git_dir(state, &source_checkout.git_dir);
+
+    let should_isolate = req.worktree
+        || effective_policy == DockWorktreePolicy::AlwaysIsolate
+        || (effective_policy == DockWorktreePolicy::IsolateWhenBusy && checkout_busy);
+
+    let record = if should_isolate {
+        let _place = state
+            .0
+            .preparations
+            .try_enter(&req.id)
+            .map_err(|_| setting_up())?;
+        let (_, root, inside) =
+            crate::terminal::checkout_root(&req.repo_path).map_err(unavailable)?;
+        let title = req
+            .slug
+            .as_deref()
+            .filter(|s| !s.trim().is_empty())
+            .map(|s| format!("dock-{s}"))
+            .unwrap_or_else(|| format!("dock-{}", req.provider));
+        let provisioned =
+            super::agent_worktree::provision(&native_path(&root)?, &req.id, &title, false)?;
+        let cwd = match &inside {
+            Some(inside) => native_path(&Path::new(&provisioned.path).join(inside))?,
+            None => provisioned.path.clone(),
+        };
+        let target_checkout = match checkout(&cwd) {
+            Ok(observed) => observed,
+            Err(err) => {
+                let _ = super::agent_worktree::discard(&provisioned);
+                return Err(err);
+            }
+        };
+        DockSessionRecord {
+            id: req.id,
+            provider: req.provider,
+            cwd: target_checkout.cwd,
+            git_dir: target_checkout.git_dir,
+            git_common_dir: target_checkout.git_common_dir,
+            branch: Some(provisioned.branch),
+            base_branch,
+            managed_worktree: true,
+            created_at: unix_now_secs(),
+        }
+    } else {
+        DockSessionRecord {
+            id: req.id,
+            provider: req.provider,
+            cwd: source_checkout.cwd,
+            git_dir: source_checkout.git_dir,
+            git_common_dir: source_checkout.git_common_dir,
+            branch: base_branch.clone(),
+            base_branch,
+            managed_worktree: false,
+            created_at: unix_now_secs(),
+        }
+    };
+
+    {
+        let mut sessions = state
+            .0
+            .dock_sessions
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        sessions.insert(record.id.clone(), record.clone());
+    }
+
+    Ok(json!({
+        "ok": true,
+        "item": record,
+    }))
+}
+
+pub(super) fn release_dock_session(
+    state: &WorkbenchState,
+    input: &str,
+) -> Result<Value, WorkbenchError> {
+    #[derive(Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct Release {
+        #[serde(default)]
+        id: Option<String>,
+        #[serde(default)]
+        cwd: Option<String>,
+    }
+    if input.len() > 8_192 || !input.trim_start().starts_with('{') {
+        return Err(WorkbenchError::new(
+            "invalid_input",
+            "Dock session release must be a JSON object of at most 8 KiB.",
+        ));
+    }
+    let req: Release = serde_json::from_str(input)
+        .map_err(|e| WorkbenchError::new("invalid_input", e.to_string()))?;
+    let mut sessions = state
+        .0
+        .dock_sessions
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let released = if let Some(id) = req.id.as_deref() {
+        sessions.remove(id).is_some()
+    } else if let Some(cwd) = req.cwd.as_deref() {
+        let before = sessions.len();
+        sessions.retain(|_, session| session.cwd != cwd);
+        sessions.len() < before
+    } else {
+        return Err(WorkbenchError::new(
+            "invalid_input",
+            "Dock session release requires either id or cwd.",
+        ));
+    };
+    Ok(json!({ "ok": true, "released": released }))
+}
+
+pub(super) fn list_dock_sessions(
+    state: &WorkbenchState,
+    input: &str,
+) -> Result<Value, WorkbenchError> {
+    #[derive(Deserialize, Default)]
+    #[serde(deny_unknown_fields)]
+    struct Filter {
+        #[serde(default)]
+        repo_path: Option<String>,
+        #[serde(default)]
+        git_common_dir: Option<String>,
+    }
+    let filter: Filter = if input.trim().is_empty() {
+        Filter::default()
+    } else {
+        serde_json::from_str(input)
+            .map_err(|e| WorkbenchError::new("invalid_input", e.to_string()))?
+    };
+    let target_common_dir = if let Some(common) = filter.git_common_dir {
+        Some(common)
+    } else if let Some(repo_path) = filter.repo_path {
+        checkout(&repo_path).ok().map(|c| c.git_common_dir)
+    } else {
+        None
+    };
+    let sessions = state
+        .0
+        .dock_sessions
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let items: Vec<DockSessionRecord> = sessions
+        .values()
+        .filter(|s| {
+            target_common_dir
+                .as_deref()
+                .is_none_or(|common| s.git_common_dir == common)
+        })
+        .cloned()
+        .collect();
+    Ok(json!({ "ok": true, "items": items }))
+}
+
+/// Merges active Dock agent sessions into `runs.list` responses when the caller
+/// asks for `state == "running"` without a `task_id` filter (the exact query
+/// `TaskHandoffForm.svelte`'s `listHoldingRuns` sends), so task handoffs
+/// automatically detect checkouts held by Dock agents.
+pub(super) fn merge_dock_sessions_into_runs_list(
+    state: &WorkbenchState,
+    input: &str,
+    payload: &mut Value,
+) {
+    let Ok(req) = serde_json::from_str::<Value>(input) else {
+        return;
+    };
+    if req["state"].as_str() != Some("running") || req.get("task_id").is_some() {
+        return;
+    }
+    let requested_repo_id = req["repository_id"].as_str().map(str::to_owned);
+    let expected_common_dir = if let Some(ref repo_id) = requested_repo_id {
+        state
+            .with_store(|store| {
+                query(
+                    store,
+                    "repositories.get",
+                    &json!({ "id": repo_id }).to_string(),
+                )
+            })
+            .ok()
+            .and_then(|resp| {
+                resp["item"]["identity_key"]
+                    .as_str()
+                    .and_then(|k| k.strip_prefix("local:"))
+                    .map(str::to_owned)
+            })
+    } else {
+        None
+    };
+    let sessions: Vec<DockSessionRecord> = {
+        let guard = state
+            .0
+            .dock_sessions
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard.values().cloned().collect()
+    };
+    if sessions.is_empty() {
+        return;
+    }
+    let Some(items) = payload["items"].as_array_mut() else {
+        return;
+    };
+    let mut added = 0u64;
+    for session in sessions {
+        if let Some(ref common) = expected_common_dir {
+            if &session.git_common_dir != common {
+                continue;
+            }
+        }
+        let provider = match session.provider.as_str() {
+            "claude" | "codex" | "grok" | "agy" => session.provider.as_str(),
+            _ => "claude",
+        };
+        let repo_id = requested_repo_id
+            .as_deref()
+            .unwrap_or("dock-repository");
+        items.push(json!({
+            "id": session.id,
+            "revision": 1,
+            "updated_at": session.created_at.max(1),
+            "kind": "external_terminal",
+            "task_id": "dock-session",
+            "source_revision": 1,
+            "task_title": format!("Terminal Dock ({provider})"),
+            "repository_id": repo_id,
+            "provider": provider,
+            "permission_mode": "ask",
+            "state": "running",
+            "cwd": session.cwd,
+            "created_at": session.created_at.max(1),
+            "expires_at": session.created_at.saturating_add(86_400),
+            "session_id": null,
+            "exit_code": null,
+            "reason": "",
+            "outcome_uncertain": false,
+            "git_dir": session.git_dir,
+            "git_common_dir": session.git_common_dir,
+        }));
+        added += 1;
+    }
+    if added > 0 {
+        if let Some(total) = payload["total"].as_u64() {
+            payload["total"] = json!(total.saturating_add(added));
+        }
+        if let Some(shown) = payload["shown"].as_u64() {
+            payload["shown"] = json!(shown.saturating_add(added));
+        }
+    }
 }
 
 pub(super) fn prepare(state: &WorkbenchState, input: &str) -> Result<Value, WorkbenchError> {
@@ -670,6 +1090,15 @@ fn prepare_in(
     // a machine at its limit is the thing the governor exists to stop.
     admit_launch(crate::sysload::Site::CheckoutProbe, repo_path)?;
     let checkout = checkout(repo_path)?;
+    if let Some(holder) = dock_session_holding_git_dir(state, &checkout.git_dir) {
+        return Err(WorkbenchError::new(
+            "checkout_busy",
+            format!(
+                "Terminal Dock agent {} ({}) already holds this checkout ({}). Use an isolated worktree or close that Dock session first.",
+                holder.provider, holder.id, holder.cwd
+            ),
+        ));
+    }
     let body = json!({
         "model_choice": model_choice,
         "id":input.id, "request_id":input.request_id, "expected_revision":0,

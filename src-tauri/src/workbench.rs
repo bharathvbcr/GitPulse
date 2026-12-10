@@ -157,6 +157,10 @@ struct Inner {
     /// The PTY registry, attached at startup. Run reconciliation reads it to
     /// leave alone any run whose terminal this process still holds.
     terminals: OnceLock<crate::terminal::TerminalSessions>,
+    /// Active Terminal Dock agent sessions holding a checkout or managed
+    /// worktree, shared with task handoffs so neither collides in the same
+    /// checkout.
+    dock_sessions: Mutex<std::collections::HashMap<String, terminal_launch::DockSessionRecord>>,
 }
 
 #[derive(Clone, Default)]
@@ -247,6 +251,16 @@ impl WorkbenchState {
     /// would keep: a held run that is not provably over. A profile that does
     /// not exist yet has no runs, and is not created by asking.
     pub(crate) fn refuse_if_run_working_in(&self, worktree_path: &str) -> Result<(), String> {
+        let target = std::path::Path::new(worktree_path);
+        let target = target
+            .canonicalize()
+            .unwrap_or_else(|_| target.to_path_buf());
+        if let Some(session) = terminal_launch::dock_session_working_in(self, &target) {
+            return Err(format!(
+                "Terminal Dock agent {} ({}) is still working in this worktree. Close that tab before removing the worktree.",
+                session.provider, session.id
+            ));
+        }
         let exists = self
             .profile_path()
             .map_err(|e| {
@@ -259,10 +273,6 @@ impl WorkbenchState {
         if !exists {
             return Ok(());
         }
-        let target = std::path::Path::new(worktree_path);
-        let target = target
-            .canonicalize()
-            .unwrap_or_else(|_| target.to_path_buf());
         match reconcile::working_in(self, &target) {
             Ok(None) => Ok(()),
             Ok(Some((run, why))) => Err(format!(
@@ -757,6 +767,15 @@ impl WorkbenchState {
         if method == "runs.checkout_identity" {
             return terminal_launch::checkout_identity(input);
         }
+        if method == "runs.prepare_dock_session" {
+            return terminal_launch::prepare_dock_session(self, input);
+        }
+        if method == "runs.release_dock_session" {
+            return terminal_launch::release_dock_session(self, input);
+        }
+        if method == "runs.list_dock_sessions" {
+            return terminal_launch::list_dock_sessions(self, input);
+        }
         if method == "runs.conversation" {
             return conversation::find(self, input);
         }
@@ -912,11 +931,11 @@ impl WorkbenchState {
             // here is genuinely destined for the sidecar.
             return self.worker_call(&format!("work.{method}"), params, selection);
         }
-        let result = self.with_store(|store| query(store, method, input));
+        let mut result = self.with_store(|store| query(store, method, input));
         // When `runs.get` or `runs.list` observes a managed run that Manvi has
         // moved to `ready` with a `provider_thread_id`, refresh `peers.json` so
         // A2A callers learn its real `provider_session_id` without waiting.
-        if let Ok(ref payload) = result {
+        if let Ok(ref mut payload) = result {
             if method == "runs.get" {
                 let item = &payload["item"];
                 if item["kind"] == "managed"
@@ -928,6 +947,7 @@ impl WorkbenchState {
                     let _ = managed_run::sync_peer_from_run_item(item, None, None);
                 }
             } else if method == "runs.list" {
+                terminal_launch::merge_dock_sessions_into_runs_list(self, input, payload);
                 if let Some(items) = payload["items"].as_array() {
                     for item in items {
                         if item["kind"] == "managed"
