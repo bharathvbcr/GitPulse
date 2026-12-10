@@ -79,6 +79,13 @@ export const CHECKED_STRUCTS = Object.freeze([
   "FileCoverage",
   "CoverageLanguageSplit",
   "CoverageScanLimit",
+  "CoveragePolicyRule",
+  "CoverageFamilyGate",
+  "CoverageFileGate",
+  "CoverageGateEvaluation",
+  "DiffLineRange",
+  "DiffFileCoverage",
+  "DiffCoverageReport",
   "CoverageReport",
 ]);
 
@@ -110,6 +117,7 @@ const ts = (...parts) => path.join(REPO_ROOT, "src", "lib", ...parts);
 
 export const CONTRACTS = Object.freeze([
   { label: "global-hygiene", rustPath: rust("storage", "hygiene", "global.rs"), tsPath: ts("storage", "hygiene", "globalTypes.ts"), structs: ["ReclaimScopes", "CloneBudget", "CleanerConfig", "CleanerCandidate", "CleanerInventory", "CleanerItem", "CleanerRun", "CleanerState"] },
+  { label: "sqlite-stores", rustPath: rust("storage", "hygiene", "sqlite_stores.rs"), tsPath: ts("storage", "hygiene", "globalTypes.ts"), structs: ["SqliteStoreInfo"] },
   { label: "agent-scratch", rustPath: rust("storage", "hygiene", "agent.rs"), tsPath: ts("storage", "hygiene", "globalTypes.ts"), structs: ["KeptItem", "LeakedTemp"] },
   { label: "stale-worktrees", rustPath: rust("storage", "stale_worktrees.rs"), tsPath: ts("storage", "staleWorktreeTypes.ts"), structs: ["StaleWorktree", "StaleWorktreeReport"] },
   { label: "hygiene", rustPath: rust("storage", "hygiene", "mod.rs"), tsPath: ts("storage", "hygiene", "types.ts"), structs: ["CacheEntry", "CacheInventory", "HygienePlan", "HygieneOutcome"] },
@@ -117,7 +125,7 @@ export const CONTRACTS = Object.freeze([
   // Installed mods (`cmd_mods_*`): the Mods pane and the consent card read the
   // content hash, size and preview, and a renamed field would make a mod look
   // approved when it is not.
-  { label: "mods", rustPath: rust("mods", "registry.rs"), tsPath: ts("mods", "types.ts"), structs: ["ModsSnapshot", "InstalledModView"] },
+  { label: "mods", rustPath: rust("mods", "registry.rs"), tsPath: ts("mods", "types.ts"), structs: ["ModsSnapshot", "InstalledModView", "SafeModeChange", "ModsDeltaEvent"] },
   { label: "attempt-review", rustPath: rust("workbench", "review.rs"), tsPath: ts("workbench", "attemptReview.ts"), structs: ["AttemptReview"] },
   { label: "verify-status", rustPath: rust("workbench", "verify_status.rs"), tsPath: ts("workbench", "verifyStatus.ts"), structs: ["PostedVerifyStatus"] },
   { label: "coverage", rustPath: DEFAULT_RUST_SOURCE, tsPath: DEFAULT_TS_SOURCE, structs: CHECKED_STRUCTS },
@@ -162,7 +170,7 @@ export const CONTRACTS = Object.freeze([
   { label: "ingest", rustPath: rust("ingest", "mod.rs"), tsPath: ts("ingest", "types.ts"), structs: ["CatchUp"] },
   { label: "grants", rustPath: rust("grants", "mod.rs"), tsPath: ts("grants", "types.ts"), structs: ["Grant", "Grantor", "GrantScope", "GrantView"] },
   { label: "local-scan", rustPath: rust("harness", "protocol.rs"), tsPath: ts("ai", "scan.ts"), structs: ["ScanModel", "ScanServer", "ScanResult"] },
-  { label: "tasks", rustPath: rust("tasks", "mod.rs"), tsPath: ts("tasks", "types.ts"), structs: ["TaskScope", "TaskLease", "TaskEvidence", "TaskGap", "DevCouncilRun", "TaskView"] },
+  { label: "tasks", rustPath: rust("tasks", "mod.rs"), tsPath: ts("tasks", "types.ts"), structs: ["TaskScope", "TaskLease", "TaskEvidence", "TaskGap", "DevCouncilRun", "TaskLeasesView", "TaskView"] },
   { label: "ops", rustPath: rust("ops.rs"), tsPath: ts("ops", "model.ts"), structs: ["BranchCleanupCandidate", "BranchCleanupPlan", "CommitReviewReport", "TagCleanupPlan", "TagCleanupEntry"] },
   { label: "release", rustPath: rust("commands", "refs.rs"), tsPath: ts("ops", "model.ts"), structs: ["ReleasePublishResult"] },
   { label: "op-log", rustPath: rust("engine", "git_writer.rs"), tsPath: ts("ops", "model.ts"), structs: ["OpRefEntry", "OpSnapshotSummary", "OpSnapshotList", "OpUndoExpectation", "OpUndoPlan", "OpUndoOutcome"] },
@@ -258,6 +266,9 @@ export const CONTRACTS = Object.freeze([
   // a partial or lossy scan from rendering as clean; a rename on either side
   // would read as `undefined`, which the parser maps to "unverified" / 0.
   { label: "secrets", rustPath: rust("secrets", "parse.rs"), tsPath: ts("secrets", "types.ts"), structs: ["SecretsReport", "SecretFinding", "SecretSkip"] },
+  // Environment parity and on-demand .env drawer payloads. Keeping these pinned
+  // guarantees scan payloads never silently drift or leak unexpected fields.
+  { label: "env-parity", rustPath: rust("env_parity", "mod.rs"), tsPath: ts("secrets", "envParityTypes.ts"), structs: ["EnvParityReport", "EnvFileParity", "EnvKeyEntry", "EnvRevealedValue", "EnvMutationResult"] },
   { label: "word-diff", rustPath: rust("diff", "word_diff.rs"), tsPath: path.join(REPO_ROOT, "packages", "waylode-core", "src", "diff", "wordDiff.ts"), structs: ["IntraLineDiff"] },
   { label: "conflict", rustPath: rust("diff", "conflict.rs"), tsPath: ts("diff", "conflict.ts"), structs: ["ConflictDocument", "ConflictChunk"] },
   { label: "conflict-session", rustPath: rust("diff", "conflict_session.rs"), tsPath: ts("diff", "conflictSession.ts"), structs: ["ConflictSnapshot", "ConflictStage", "ConflictSaveRequest", "ConflictSaveOutcome"] },
@@ -421,9 +432,9 @@ export const CONTRACTS = Object.freeze([
   // sessions and budgets from these, and a renamed field would read as a runner
   // that is not ready, an approval that is gone, or a budget of nothing.
   // ApprovalView is not here; see UNCHECKED in scripts/ipc-type-coverage-contract.test.ts.
-  { label: "runners", rustPath: rust("runner", "types.rs"), tsPath: ts("runners", "client.ts"), structs: ["ApprovalList", "ProvisionBudgetView", "RunnerProbe", "RunnerSession", "RunnerStatus", "RunnerView", "StopOutcome", "TeardownOutcome"] },
+  { label: "runners", rustPath: rust("runner", "types.rs"), tsPath: ts("runners", "client.ts"), structs: ["ApprovalList", "CloudPreflight", "CloudPreflightCheck", "ProvisionBudgetView", "RunnerProbe", "RunnerSession", "RunnerStatus", "RunnerView", "StopOutcome", "TeardownOutcome"] },
   { label: "runner-cloud-vms", rustPath: rust("runner", "provision.rs"), tsPath: ts("runners", "client.ts"), structs: ["CloudVmsConfigView"] },
-  { label: "runner-bring-back", rustPath: rust("runner", "bundle.rs"), tsPath: ts("runners", "client.ts"), structs: ["SnapshotReview"] },
+  { label: "runner-bring-back", rustPath: rust("runner", "bundle.rs"), tsPath: ts("runners", "client.ts"), structs: ["SnapshotReview", "RunnerSecretFinding", "RunnerQuarantineEntry", "RunnerQuarantineAcceptOutcome"] },
   // Campaign DAGs and best-of-N races: the matrix panel renders node and
   // candidate state from these.
   { label: "campaigns", rustPath: rust("campaigns", "commands.rs"), tsPath: ts("campaigns", "client.ts"), structs: ["CampaignDagView", "ReplayBundleExport"] },

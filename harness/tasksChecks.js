@@ -118,6 +118,8 @@ const verdicts = new Map(), verdictReads = [];
 // tasks' status, as the host's one read over `work_item_links` does.
 const parentOf = new Map(), lineageReads = [];
 let failLineage = false;
+const readinessReads = [];
+let failReadiness = false, truncateReadiness = false;
 let verifyOptIn = false;
 const verifyPosts = [];
 const verifySaveCalls = [];
@@ -329,6 +331,8 @@ mockIPC(async (cmd, args) => {
     // open_subtasks are its live, unfinished children. The task sheet's Relations
     // section reads one (TaskRelations, e531cd2d6); a wave reads a batch.
     case "items.readiness": {
+      if (Array.isArray(input.ids)) readinessReads.push([...input.ids]);
+      if (failReadiness) throw {code:"store_error", message:"Fixture readiness is unavailable"};
       const live = id => tasks.some(task => task.id === id) && !deleted.has(id);
       const ref = id => { const task = tasks.find(item => item.id === id); return {id, title: task.title, status: task.status}; };
       const open = id => live(id) && ref(id).status !== "done";
@@ -347,6 +351,7 @@ mockIPC(async (cmd, args) => {
         if (!live(input.id)) throw {code:"not_found", message:`no live task ${input.id}`};
         return JSON.stringify({ok: true, item: readiness(input.id)});
       }
+      if (truncateReadiness) return JSON.stringify({ok: true, items: [], truncated: true});
       return JSON.stringify({ok: true, items: [...new Set(input.ids)].filter(live).map(readiness), truncated: false});
     }
     case "enhancements.configuration": {
@@ -798,7 +803,7 @@ if (params.has("check")) {
         const refusals = churn();
         const tops = [columnsTop()], cue = [];
         const sampler = setInterval(() => { tops.push(columnsTop()); cue.push(root.querySelector('[data-testid="task-board-paused"]')?.dataset.held); }, 80);
-        const rounds = [["verifications.board", "items.lineage"], null, ["items.list"], null, ["verifications.board", "items.lineage"], null];
+        const rounds = [["verifications.board", "items.lineage", "items.readiness"], null, ["items.list"], null, ["verifications.board", "items.lineage", "items.readiness"], null];
         // Each round waits for the read it is about: a refusing round until the store has refused every method it
         // names, a quiet round until a read has landed and the cue is down. Rounds of a fixed length let the reads
         // drift across them: a refusal that fell into the next round climbed the backoff to 6 s and beyond, and a streak
@@ -808,7 +813,7 @@ if (params.has("check")) {
         let parkedAnswers = 0, cueInFlight;
         for (const [index, methods] of rounds.entries()) {
           const since = Date.now(), last = index === rounds.length - 1;
-          busyFault.methods = new Set(methods ?? ["verifications.board", "items.lineage", "items.list"]);
+          busyFault.methods = new Set(methods ?? ["verifications.board", "items.lineage", "items.readiness", "items.list"]);
           busyFault.failing = methods !== null;
           if (last) listHold.left = 6;
           await emit("workbench-changed", { sequence: null, source: "external" });
@@ -1149,6 +1154,22 @@ if (params.has("check")) {
       failLineage = false;
       await click("Manvi fixture"); await settle(400); await click("Global fixture"); await settle(400);
       check("the next lineage read that works clears the error and restores the marks", !root.querySelector('[data-testid="board-lineage-error"]') && card("task-1")?.querySelector('[data-testid="card-subtasks"]')?.textContent.trim() === "1 of 3 subtasks done");
+      // A readiness failure or truncated batch clears stale blocker badges and surfaces a board read note.
+      const blockerTask = tasks.find(task => task.id === "task-10");
+      const prevLinks = blockerTask?.links ?? [];
+      if (blockerTask) blockerTask.links = [...prevLinks, { kind: "blocks", item_id: "task-1" }];
+      await click("Manvi fixture"); await settle(400); await click("Global fixture"); await settle(400);
+      check("a blocked card shows its blocker badge when readiness succeeds", Boolean(card("task-1")?.querySelector('[data-testid="card-blocked"]')) && !root.querySelector('[data-testid="board-readiness-error"]'));
+      failReadiness = true;
+      await click("Manvi fixture"); await settle(400); await click("Global fixture"); await settle(400);
+      check("a failed readiness read says so in board-read-notes and clears blocker badges", Boolean(root.querySelector('[data-testid="board-read-notes"] [data-testid="board-readiness-error"]')) && root.querySelectorAll('[data-testid="card-blocked"]').length === 0);
+      failReadiness = false; truncateReadiness = true;
+      await click("Manvi fixture"); await settle(400); await click("Global fixture"); await settle(400);
+      check("a truncated readiness batch says so in board-read-notes and clears blocker badges", Boolean(root.querySelector('[data-testid="board-read-notes"] [data-testid="board-readiness-error"]')?.textContent.includes("truncated")) && root.querySelectorAll('[data-testid="card-blocked"]').length === 0);
+      truncateReadiness = false;
+      await click("Manvi fixture"); await settle(400); await click("Global fixture"); await settle(400);
+      check("the next healthy readiness read clears the error and restores blocker badges", !root.querySelector('[data-testid="board-readiness-error"]') && Boolean(card("task-1")?.querySelector('[data-testid="card-blocked"]')));
+      if (blockerTask) blockerTask.links = prevLinks;
     }
     card("task-1").click(); await wait(editor);
     await wait(() => editor().querySelector('[data-testid="verification-chip"]'));
@@ -1197,6 +1218,7 @@ if (params.has("check")) {
     const title = field("Title"); await change(title, "Unsaved task title");
     confirmations = 0;
     confirmAnswer = false;
+    if (!button("New workspace")) { root.querySelector('[data-testid="task-nav-toggle"]').click(); await wait(() => button("New workspace")); }
     await click("New workspace");
     check("opening a workspace cannot silently discard a task draft", Boolean(editor()) && field("Title")?.value === "Unsaved task title" && confirmations === 1);
     confirmAnswer = true;
@@ -1207,8 +1229,8 @@ if (params.has("check")) {
     holdSave = true; await change(field("Title"), "Saved task title");
     await click("Save task");
     check("task close is disabled while its save is in flight", button("Close task details").disabled);
-    holdSave = false; releaseSave(); await wait(() => !button("Save task")?.disabled);
-    await click("Close task details");
+    holdSave = false; releaseSave(); await wait(() => button("Save task") && !button("Save task").disabled);
+    await click("Close task details"); await wait(() => !editor());
     const ready = root.querySelector('[data-task-column="ready"]');
     await wait(() => ready.querySelectorAll("[data-task-card]").length === 32);
     check("the board reads a column past its first page on its own, keeping the cards it had",
@@ -1647,6 +1669,28 @@ if (params.has("check")) {
     check("the Bugs quick filter writes is:bug into the search", search.value === "is:bug" && button("Bugs").getAttribute("aria-pressed") === "true" && root.textContent.includes("No tasks match"));
     await click("Bugs"); await settle(400);
     check("pressing a quick filter again takes it out", search.value === "" && Boolean(card("task-1")));
+    {
+      // Search mode loads verdict, subtask, and blocker badges in both board and list views.
+      verdicts.set("task-1", { ok: true, state: "passed", stale: false, record: null });
+      parentOf.set("task-10", "task-1");
+      const blockerTask = tasks.find(task => task.id === "task-10");
+      const prevLinks = blockerTask?.links ?? [];
+      if (blockerTask) blockerTask.links = [...prevLinks, { kind: "blocks", item_id: "task-1" }];
+      const readsBefore = readinessReads.length;
+      await change(search, "Keep repository"); await settle(450);
+      const hasBadges = () => Boolean(
+        card("task-1")?.querySelector('[data-testid="card-verdict"]') &&
+        card("task-1")?.querySelector('[data-testid="card-subtasks"]') &&
+        card("task-1")?.querySelector('[data-testid="card-blocked"]'),
+      );
+      check("searching loads verdict, subtask, and blocker badges on matching cards", readinessReads.length > readsBefore && hasBadges());
+      await click("List"); await settle(200);
+      check("searching keeps verdict, subtask, and blocker badges in list view", hasBadges());
+      await click("Board"); await settle(200);
+      await change(search, ""); await settle(350);
+      verdicts.delete("task-1"); parentOf.delete("task-10");
+      if (blockerTask) blockerTask.links = prevLinks;
+    }
     const repoFilter = root.querySelector('[data-testid="task-filter-repository"]');
     await change(repoFilter, "repo-1", "change"); await settle(300);
     check("the repository filter narrows the global board", Boolean(card("task-3")) && Boolean(card("task-2")) && !card("task-1"));
@@ -3499,13 +3543,13 @@ if (params.has("check")) {
         ["the sheet's close button", () => button("Close task details").click()],
         ["Escape in the sheet", () => revisedTitle().dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true, cancelable: true }))],
         ["New task", () => button("New task").click()],
-        ["New workspace", () => button("New workspace").click()],
+        ["New workspace", async () => { if (!button("New workspace")) { root.querySelector('[data-testid="task-nav-toggle"]').click(); await wait(() => button("New workspace")); } button("New workspace").click(); }],
         ["a terminal's back link to another task", () => requestTaskOpen("task-1")],
       ];
       confirmAnswer = false;
       for (const [name, go] of routes) {
         confirmations = 0;
-        go(); await settle(200);
+        await go(); await settle(200);
         check(`${name} asks before dropping unsaved suggestion edits, and Keep editing keeps them`, confirmations === 1 && stillEditing());
       }
       guardStep = "discard";
@@ -4836,8 +4880,54 @@ if (params.has("check")) {
         button("All", scopesNav()).click(); await wait(() => !scopesNav());
         appBox.style.width = ""; await wait(() => scopesNav());
         check("widening the window docks the rail again", Boolean(scopesNav()) && !scopesNav().classList.contains("is-overlay"));
+
+        step = "editor dock rail collapse and toolbar overflow";
+        appBox.style.width = "1280px";
+        await wait(() => Boolean(scopesNav()) && !scopesNav().classList.contains("is-overlay") && Boolean(root.querySelector('[data-page-header-toolbar] [data-testid="task-organize-toggle"]')));
+        const moreTrigger = () => root.querySelector('[data-testid="task-manvi-menu-trigger"]');
+        const moreMenu = () => document.querySelector('[data-testid="task-manvi-menu"]');
+        const boardMain = () => root.querySelector(".board-main");
+        card("task-1").dispatchEvent(new MouseEvent("click", { bubbles: true }));
+        await wait(() => Boolean(editor()) && !scopesNav() && Boolean(moreTrigger()));
+        const toolbarGroups = [...root.querySelectorAll('[data-page-header-toolbar] > .tool-group')];
+        const groupTops = toolbarGroups.map(el => Math.round(el.getBoundingClientRect().top));
+        const dockRectW = root.querySelector(".editor-dock")?.getBoundingClientRect().width ?? 0;
+        check("opening TaskEditor at 1280px collapses the scope rail, widens board-main, and folds Manvi tools onto one row",
+          !scopesNav() && dockRectW > 0 && boardMain().getBoundingClientRect().width >= Math.floor(1280 - dockRectW) - 2
+          && groupTops.length === 2 && Math.abs(groupTops[0] - groupTops[1]) <= 8
+          && Boolean(moreTrigger()));
+        moreTrigger().click();
+        await wait(() => Boolean(moreMenu()));
+        const menuRect = moreMenu().getBoundingClientRect();
+        check("clicking the More trigger opens a popover with all five Manvi controls inside the viewport",
+          menuRect.left >= 0 && menuRect.right <= window.innerWidth && menuRect.top >= 0 && menuRect.bottom <= window.innerHeight
+          && Boolean(moreMenu().querySelector('[data-testid="task-import-issues-btn"]'))
+          && Boolean(moreMenu().querySelector('[data-testid="task-campaigns-toggle"]'))
+          && Boolean(moreMenu().querySelector('[data-testid="task-suggest-toggle"]'))
+          && Boolean(moreMenu().querySelector('[data-testid="task-organize-toggle"]'))
+          && Boolean(moreMenu().querySelector(".automation")));
+        press(document.activeElement ?? moreMenu(), "Escape");
+        await untilGone(moreMenu);
+        check("Escape closes the Manvi overflow menu and returns focus to its trigger",
+          !moreMenu() && moreTrigger()?.getAttribute("aria-expanded") === "false"
+          && (await settled(() => document.activeElement === moreTrigger())));
+        moreTrigger().click();
+        await wait(() => Boolean(moreMenu()));
+        moreMenu().querySelector('[data-testid="task-campaigns-toggle"]').click();
+        await wait(() => !moreMenu() && Boolean(root.querySelector('[data-testid="task-manvi-menu-active-dot"]')));
+        check("activating a folded Manvi tool displays an active indicator on the More trigger",
+          Boolean(root.querySelector('[data-testid="task-manvi-menu-active-dot"]')));
+        moreTrigger().click();
+        await wait(() => Boolean(moreMenu()));
+        moreMenu().querySelector('[data-testid="task-campaigns-toggle"]').click();
+        await wait(() => !moreMenu() && !root.querySelector('[data-testid="task-manvi-menu-active-dot"]'));
+        await click("Close task details");
+        await wait(() => !editor() && Boolean(scopesNav()) && !moreTrigger() && Boolean(root.querySelector('[data-page-header-toolbar] [data-testid="task-organize-toggle"]')));
+        check("closing TaskEditor at 1280px restores the docked scope rail and inline Manvi buttons",
+          Boolean(scopesNav()) && !scopesNav().classList.contains("is-overlay") && !moreTrigger()
+          && Boolean(root.querySelector('[data-page-header-toolbar] [data-testid="task-organize-toggle"]')));
       } catch (error) { check(`the navigator rail checks ran to the end (${error.message} at ${step})`, false); }
-      finally { appBox.style.width = ""; interfaceStore.setTaskNavigatorCollapsed(false); await settle(200); }
+      finally { if (editor()) { await click("Close task details").catch(() => {}); } appBox.style.width = ""; interfaceStore.setTaskNavigatorCollapsed(false); await settle(200); }
 
       try {
         step = "sheet controls";

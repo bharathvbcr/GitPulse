@@ -153,6 +153,7 @@ struct FakeTokens {
     named: Mutex<std::collections::BTreeMap<String, String>>,
     loads: std::sync::atomic::AtomicUsize,
     loaded: Mutex<Vec<Option<String>>>,
+    fail: AtomicBool,
 }
 
 impl FakeTokens {
@@ -174,6 +175,9 @@ impl super::mac_signin::TokenSource for FakeTokens {
             .lock()
             .unwrap()
             .push(account.map(str::to_string));
+        if self.fail.load(Ordering::SeqCst) {
+            return Err(CommandError::from("keychain locked"));
+        }
         match self.held(account) {
             Some(raw) => super::mac_signin::Token::new(&raw).map(Some),
             None => Ok(None),
@@ -254,6 +258,7 @@ impl World {
             named: Mutex::new(std::collections::BTreeMap::new()),
             loads: std::sync::atomic::AtomicUsize::new(0),
             loaded: Mutex::new(Vec::new()),
+            fail: AtomicBool::new(false),
         });
         let tokens_in: Arc<dyn super::mac_signin::TokenSource> = tokens.clone();
         let service = RunnerService::new(Deps {
@@ -655,15 +660,38 @@ fn move_work_start_bring_back_lands_in_quarantine() {
     );
     assert_eq!(review.lane, format!("runners/mini/{sid}"));
     assert_eq!(review.manifest.base_oid, lgit(r, &["rev-parse", "HEAD"]));
+    assert!(
+        super::bundle::valid_id(&review.id),
+        "quarantine id must be persistent hex-hex, got {}",
+        review.id
+    );
+    assert!(!review.diverged);
+    assert!(
+        review.diff.contains("agent-committed.txt"),
+        "review diff should include committed file: {}",
+        review.diff
+    );
     let refs = lgit(
         r,
         &[
             "for-each-ref",
             "--format=%(refname)",
-            "refs/gitpulse/quarantine",
+            "refs/gitpulse/quarantine-runner",
         ],
     );
     assert!(refs.contains(&format!("runners/mini/{sid}")), "{refs}");
+    let snapshot_refs = lgit(
+        r,
+        &[
+            "for-each-ref",
+            "--format=%(refname)",
+            "refs/gitpulse/quarantine/",
+        ],
+    );
+    assert!(
+        snapshot_refs.is_empty(),
+        "runner quarantine must not collide with snapshot quarantine: {snapshot_refs}"
+    );
     assert_eq!(
         branch_refs(r),
         before.1,
@@ -795,7 +823,7 @@ fn a_secret_in_the_working_tree_refuses_and_sends_nothing() {
 fn try_snapshot(
     repo: &Path,
 ) -> Result<Option<super::bundle::Built>, super::bundle::LocalBundleError> {
-    super::bundle::build_snapshot_into(repo, "refs/gitpulse/runner/test/env-names", 1, false)
+    super::bundle::build_snapshot_into(repo, "refs/gitpulse/runner/test/env-names", false)
 }
 
 /// The paths a built snapshot commit holds.
@@ -2553,15 +2581,20 @@ fn a_bundle_over_the_limit_is_refused_before_any_connection_in_plain_words() {
 
 #[test]
 fn the_bundle_limit_is_one_the_transfer_can_honour() {
-    // The bounded process runner feeds a child at most this much stdin. A larger
-    // limit would pass the early check and fail late, after the mirror push,
-    // under the wrong code.
+    // Bundles up to 256 MiB are streamed in chunks; each chunk must stay well
+    // below ssh::run's bounded stdin ceiling, and service/bundle agree on the
+    // 256 MiB ceiling.
     assert!(
-        super::service::MAX_BUNDLE_BYTES <= crate::engine::process::MAX_OUTPUT_BYTES as u64,
+        super::service::BUNDLE_CHUNK_BYTES <= crate::engine::process::MAX_OUTPUT_BYTES,
         "{} > {}",
-        super::service::MAX_BUNDLE_BYTES,
+        super::service::BUNDLE_CHUNK_BYTES,
         crate::engine::process::MAX_OUTPUT_BYTES
     );
+    assert_eq!(
+        super::service::MAX_BUNDLE_BYTES,
+        super::bundle::MAX_BUNDLE_BYTES
+    );
+    assert_eq!(super::service::MAX_BUNDLE_BYTES, 256 * 1024 * 1024);
 }
 
 #[cfg(unix)]
@@ -4589,7 +4622,7 @@ fn no_token_in_the_keychain_is_a_refusal_not_an_empty_token() {
     let before = w.log().len();
     let refused = w.start(repo.path(), &runner, &RunningTabs::new());
     let error = refused.expect_err("refused");
-    assert_eq!(error.code(), Some(Code::RunnerNotReady));
+    assert_eq!(error.code(), Some(Code::MacSigninUnavailable));
     assert!(
         error.message().contains("no Claude sign-in token"),
         "{}",
@@ -4968,7 +5001,7 @@ fn approvals_that_disagree_on_the_account_are_not_guessed_between() {
     let error = w
         .start(repo.path(), &runner, &RunningTabs::new())
         .expect_err("ambiguous");
-    assert_eq!(error.code(), Some(Code::RunnerNotReady));
+    assert_eq!(error.code(), Some(Code::MacSigninUnavailable));
     assert!(
         error
             .message()
@@ -5015,7 +5048,7 @@ fn an_account_picked_where_the_approval_does_not_hold_is_refused() {
             Some("work"),
         )
         .expect_err("expired");
-    assert_eq!(error.code(), Some(Code::RunnerNotReady));
+    assert_eq!(error.code(), Some(Code::MacSigninUnavailable));
     assert!(
         error.message().contains("the 'work' account"),
         "{}",
@@ -5043,7 +5076,7 @@ fn an_account_picked_where_the_approval_does_not_hold_is_refused() {
             Some("work"),
         )
         .expect_err("unreadable");
-    assert_eq!(error.code(), Some(Code::RunnerNotReady));
+    assert_eq!(error.code(), Some(Code::MacSigninUnavailable));
     assert_eq!(w.tokens.loads.load(Ordering::SeqCst), 0);
 }
 
@@ -5070,7 +5103,7 @@ fn picking_an_account_on_a_host_that_is_not_opted_in_is_refused() {
             Some("work"),
         )
         .expect_err("refused");
-    assert_eq!(error.code(), Some(Code::RunnerNotReady));
+    assert_eq!(error.code(), Some(Code::MacSigninUnavailable));
     assert!(
         error.message().contains("the 'work' account"),
         "{}",
@@ -5142,7 +5175,7 @@ fn a_named_account_without_a_token_is_refused_by_name() {
     let error = w
         .start(repo.path(), &runner, &RunningTabs::new())
         .expect_err("refused");
-    assert_eq!(error.code(), Some(Code::RunnerNotReady));
+    assert_eq!(error.code(), Some(Code::MacSigninUnavailable));
     assert!(
         error.message().contains("the 'work' account"),
         "{}",
@@ -5417,4 +5450,902 @@ fn runner_service_auth_sock_broker_defaults_disabled_and_refuses_untrusted_repo(
         .resolve_auth_sock("r-1", repo.path(), true, &[], None, &link_dir)
         .unwrap_err();
     assert_eq!(err.code, Code::InvalidConfig);
+}
+
+#[cfg(unix)]
+#[test]
+fn duplicate_fingerprint_across_aliases_is_refused_citing_existing_runner() {
+    let w = World::new();
+    w.machine("mini.local", FAKE_DF);
+    w.machine("mini.ts.net", FAKE_DF);
+
+    let first = w
+        .service
+        .add("mini.local", Some("Mac Mini LAN"), Some(HOST_KEY))
+        .expect("first alias adds cleanly");
+    assert_eq!(first.alias, "mini.local");
+    assert_eq!(first.label, "Mac Mini LAN");
+
+    // Second alias pointing to a host with the exact same verified host key is refused.
+    let err = w
+        .service
+        .add("mini.ts.net", Some("Mac Mini Tailscale"), Some(HOST_KEY))
+        .expect_err("duplicate host key must be refused");
+    assert_eq!(err.code(), Some(Code::AlreadyAdded));
+    assert!(
+        err.message().contains("Mac Mini LAN") && err.message().contains("mini.local"),
+        "conflict message should cite existing runner label and alias: {}",
+        err.message()
+    );
+    // Registry remains unchanged with only the first runner.
+    assert_eq!(w.registry().runners.len(), 1);
+}
+
+#[cfg(unix)]
+#[test]
+fn existing_alias_with_different_fingerprint_is_refused_as_host_key_changed() {
+    let w = World::new();
+    w.machine("mini.local", FAKE_DF);
+
+    w.service
+        .add("mini.local", Some("Mac Mini LAN"), Some(HOST_KEY))
+        .expect("first alias adds cleanly");
+
+    let err = w
+        .service
+        .add("mini.local", Some("Mac Mini LAN"), Some(OTHER_HOST_KEY))
+        .expect_err("different key for same alias must be refused");
+    assert_eq!(err.code(), Some(Code::HostKeyChanged));
+    assert_eq!(w.registry().runners.len(), 1);
+}
+
+#[cfg(unix)]
+#[test]
+fn discover_hosts_reads_ssh_includes_and_tailscale_peers_with_registered_flags() {
+    let w = World::new();
+    let cfg_dir = w.root().join("ssh_cfg");
+    let conf_d = cfg_dir.join("config.d");
+    std::fs::create_dir_all(&conf_d).unwrap();
+    let root_cfg = cfg_dir.join("config");
+    std::fs::write(
+        &root_cfg,
+        "Include config.d/*.conf\nHost mini\n  HostName mini.test\n  User dev\n",
+    )
+    .unwrap();
+    std::fs::write(
+        conf_d.join("10-gpu.conf"),
+        "Host gpu-box\n  HostName 10.0.0.42\n  Port 2222\n",
+    )
+    .unwrap();
+
+    // Register `mini` so it shows up as already registered.
+    let added = w
+        .service
+        .add("mini", Some("Primary Mini"), Some(HOST_KEY))
+        .expect("mini adds cleanly");
+
+    let svc = RunnerService::new(Deps {
+        state_path: Some(w.root().join(registry::FILE_NAME)),
+        ssh: SshEnv {
+            ssh: w.root().join("ssh"),
+            config_file: Some(root_cfg),
+            known_hosts_file: None,
+            control_dir: None,
+        },
+        multiplexing_note: None,
+        confirm: Arc::new(|_, _| true),
+        clock: Arc::new(|| NOW_MS),
+        max_bundle_bytes: super::service::MAX_BUNDLE_BYTES,
+        provisioner: None,
+        tokens: Arc::new(super::mac_signin::NoTokens),
+    });
+
+    let ts = super::transport::tailscale::TailscaleStatus {
+        available: true,
+        note: None,
+        peers: vec![
+            super::transport::tailscale::TailscalePeer {
+                alias: "mini.tail123.ts.net".into(),
+                hostname: "mini".into(),
+                dns_name: Some("mini.tail123.ts.net".into()),
+                tailscale_ips: vec!["100.64.0.2".into()],
+                os: Some("macOS".into()),
+                online: true,
+            },
+            super::transport::tailscale::TailscalePeer {
+                alias: "build.tail123.ts.net".into(),
+                hostname: "build".into(),
+                dns_name: Some("build.tail123.ts.net".into()),
+                tailscale_ips: vec!["100.64.0.9".into()],
+                os: Some("linux".into()),
+                online: true,
+            },
+        ],
+    };
+
+    let discovered = svc.discover_hosts_with_tailscale(ts).unwrap();
+    assert!(!discovered.ssh_truncated);
+    assert_eq!(discovered.ssh_hosts.len(), 2);
+    let gpu = discovered
+        .ssh_hosts
+        .iter()
+        .find(|h| h.alias == "gpu-box")
+        .expect("included host discovered");
+    assert!(!gpu.registered);
+    assert_eq!(gpu.port, Some(2222));
+
+    let mini_ssh = discovered
+        .ssh_hosts
+        .iter()
+        .find(|h| h.alias == "mini")
+        .expect("root config host discovered");
+    assert!(mini_ssh.registered);
+    assert_eq!(
+        mini_ssh.registered_runner_id.as_deref(),
+        Some(added.id.as_str())
+    );
+    assert_eq!(
+        mini_ssh.registered_runner_label.as_deref(),
+        Some("Primary Mini")
+    );
+
+    assert!(discovered.tailscale_available);
+    assert_eq!(discovered.tailscale_peers.len(), 2);
+    let mini_ts = discovered
+        .tailscale_peers
+        .iter()
+        .find(|p| p.hostname == "mini")
+        .unwrap();
+    assert!(mini_ts.registered);
+    let build_ts = discovered
+        .tailscale_peers
+        .iter()
+        .find(|p| p.hostname == "build")
+        .unwrap();
+    assert!(!build_ts.registered);
+
+    // Fallback when Tailscale is unavailable still returns SSH config hosts cleanly.
+    let fallback = svc
+        .discover_hosts_with_tailscale(super::transport::tailscale::TailscaleStatus {
+            available: false,
+            note: Some("Tailscale CLI not found".into()),
+            peers: Vec::new(),
+        })
+        .unwrap();
+    assert!(!fallback.tailscale_available);
+    assert!(fallback.tailscale_peers.is_empty());
+    assert_eq!(fallback.ssh_hosts.len(), 2);
+}
+
+#[cfg(unix)]
+#[test]
+fn preflight_alias_resolves_direct_and_proxy_hosts_without_connecting() {
+    let w = World::new();
+    w.machine("direct-box", FAKE_DF);
+    w.machine("known-box", FAKE_DF);
+    w.machine("bastion-box", FAKE_DF);
+
+    // Configure bastion-box with ProxyJump.
+    std::fs::write(w.root().join("runners/bastion-box/proxy"), "jump.internal").unwrap();
+
+    // Configure known-box with a local known_hosts file and fake ssh-keygen next to fake ssh.
+    let kh = w.root().join("user_known_hosts");
+    std::fs::write(
+        &kh,
+        "known-box.test ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIHbDeR2z+y4DUQtPIqFQw7KpScT6ldoCgPKLYqRmpXJt\n",
+    )
+    .unwrap();
+    std::fs::write(
+        w.root().join("runners/known-box/known_hosts_path"),
+        kh.to_string_lossy().as_bytes(),
+    )
+    .unwrap();
+    write_exec(
+        &w.root().join("ssh-keygen"),
+        "#!/bin/sh\nentry=$2\nfile=$4\ngrep -F \"$entry \" \"$file\"\n",
+    );
+
+    let direct = w.service.preflight_alias("direct-box").unwrap();
+    assert_eq!(direct.host, "direct-box.test");
+    assert_eq!(direct.port, "22");
+    assert!(!direct.known_hosts_present);
+    assert!(direct.scan_blocked_reason.is_none());
+
+    let known = w.service.preflight_alias("known-box").unwrap();
+    assert_eq!(known.host, "known-box.test");
+    assert_eq!(known.port, "22");
+    assert!(known.known_hosts_present);
+    assert!(known.scan_blocked_reason.is_none());
+
+    let proxied = w.service.preflight_alias("bastion-box").unwrap();
+    assert_eq!(proxied.host, "bastion-box.test");
+    assert_eq!(proxied.port, "22");
+    assert!(!proxied.known_hosts_present);
+    let reason = proxied
+        .scan_blocked_reason
+        .expect("ProxyJump host reports scan_blocked_reason");
+    assert!(reason.contains("proxyjump"), "{reason}");
+
+    // Strictly local and read-only: zero SSH connections and zero native confirmations.
+    assert_eq!(w.connections(), 0);
+    assert!(w.asked.lock().unwrap().is_empty());
+
+    // Invalid alias is refused locally.
+    let invalid = w
+        .service
+        .preflight_alias("-oProxyCommand=sh")
+        .expect_err("option-like alias must be refused");
+    assert_eq!(invalid.code(), Some(Code::RunnerNotReady));
+}
+
+#[cfg(unix)]
+#[test]
+fn bootstrap_helper_requires_user_consent_and_refuses_background_reconnect_keeping_tmux_fallback() {
+    use super::service::BootstrapRequest;
+    use super::transport::remote_ops::{BootstrapTool, BootstrapTrigger};
+    use sha2::{Digest as _, Sha256};
+
+    let w = World::new();
+    let runner = w.add();
+
+    let bin_dir = tempfile::tempdir().unwrap();
+    let local_bin = bin_dir.path().join("waylode-ptyd-static");
+    let payload = b"#!/bin/sh\necho waylode-ptyd 0.9.0\n";
+    std::fs::write(&local_bin, payload).unwrap();
+    let mut hasher = Sha256::new();
+    hasher.update(payload);
+    let expected_sha: String = hasher
+        .finalize()
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect();
+
+    // 1. BackgroundReconnect is ALWAYS refused with Code::Declined without prompting.
+    let prompts_before = w.asked.lock().unwrap().len();
+    let bg_err = w
+        .service
+        .bootstrap_helper(BootstrapRequest {
+            runner_id: &runner.id,
+            tool: BootstrapTool::WaylodePtyd,
+            version: "0.9.0",
+            expected_sha256: &expected_sha,
+            binary_path: &local_bin,
+            install_dir: None,
+            trigger: BootstrapTrigger::BackgroundReconnect,
+        })
+        .expect_err("background reconnect must be refused");
+    assert_eq!(bg_err.code(), Some(Code::Declined));
+    assert_eq!(
+        w.asked.lock().unwrap().len(),
+        prompts_before,
+        "BackgroundReconnect must never show a prompt"
+    );
+
+    // 2. SHA-256 mismatch is refused before prompting or touching the runner.
+    let bad_sha = "0".repeat(64);
+    let sha_err = w
+        .service
+        .bootstrap_helper(BootstrapRequest {
+            runner_id: &runner.id,
+            tool: BootstrapTool::WaylodePtyd,
+            version: "0.9.0",
+            expected_sha256: &bad_sha,
+            binary_path: &local_bin,
+            install_dir: None,
+            trigger: BootstrapTrigger::UserConsented,
+        })
+        .expect_err("SHA-256 mismatch must be refused");
+    assert_eq!(sha_err.code(), Some(Code::RemoteFailed));
+    assert_eq!(w.asked.lock().unwrap().len(), prompts_before);
+
+    // 3. Explicit user decline returns Code::Declined and preserves tmux fallback.
+    w.yes.store(false, Ordering::SeqCst);
+    let declined = w
+        .service
+        .bootstrap_helper(BootstrapRequest {
+            runner_id: &runner.id,
+            tool: BootstrapTool::WaylodePtyd,
+            version: "0.9.0",
+            expected_sha256: &expected_sha,
+            binary_path: &local_bin,
+            install_dir: None,
+            trigger: BootstrapTrigger::UserConsented,
+        })
+        .expect_err("declined consent must refuse");
+    assert_eq!(declined.code(), Some(Code::Declined));
+    assert!(
+        !w.home("mini").join(".waylode/bin/waylode-ptyd").exists(),
+        "declined bootstrap must not install anything"
+    );
+
+    // 4. Explicit user consent installs the SHA-256 verified binary atomically.
+    w.yes.store(true, Ordering::SeqCst);
+    let outcome = w
+        .service
+        .bootstrap_helper(BootstrapRequest {
+            runner_id: &runner.id,
+            tool: BootstrapTool::WaylodePtyd,
+            version: "0.9.0",
+            expected_sha256: &expected_sha,
+            binary_path: &local_bin,
+            install_dir: None,
+            trigger: BootstrapTrigger::UserConsented,
+        })
+        .expect("consented bootstrap should succeed");
+    assert_eq!(outcome.tool, BootstrapTool::WaylodePtyd);
+    assert_eq!(outcome.expected_sha256, expected_sha);
+    assert!(matches!(
+        outcome.fallback,
+        super::transport::remote_ops::BootstrapFallback::Tmux { ref tmux_path } if !tmux_path.is_empty()
+    ));
+
+    let installed = w.home("mini").join(".waylode/bin/waylode-ptyd");
+    assert_eq!(std::fs::read(&installed).unwrap(), payload);
+
+    // Registry records the bootstrapped helper path while keeping tmux intact.
+    let reg = registry::load(Some(&w.root().join(registry::FILE_NAME))).unwrap();
+    let tools = reg.runners[0].tools.as_ref().unwrap();
+    assert_eq!(
+        tools.waylode_ptyd.as_deref(),
+        Some(outcome.remote_binary_path.as_str())
+    );
+    assert!(!tools.tmux.is_empty());
+}
+
+#[cfg(unix)]
+#[test]
+fn streaming_chunked_bundle_upload_verifies_sha256_and_handles_multi_chunk_payload() {
+    let w = World::new();
+    let repo = laptop();
+    let r = repo.path();
+
+    // Generate an incompressible ~5 MiB payload (> BUNDLE_CHUNK_BYTES = 4 MiB)
+    // so put_session_bundle_streaming exercises multi-chunk streaming + SHA-256.
+    let mut big = Vec::with_capacity(5 * 1024 * 1024);
+    let mut x: u64 = 0x9e37_79b9_7f4a_7c15;
+    for _ in 0..(5 * 1024 * 1024 / 8) {
+        x ^= x << 13;
+        x ^= x >> 7;
+        x ^= x << 17;
+        big.extend_from_slice(&x.to_le_bytes());
+    }
+    std::fs::write(r.join("large.bin"), &big).unwrap();
+
+    let runner = w.add();
+    let tabs = Recorder::new();
+    let sid = w
+        .start(r, &runner, &tabs)
+        .expect("multi-chunk streaming bundle upload should succeed");
+
+    let worktree = w.runner_dir("mini").join("worktrees").join(&sid);
+    let remote_bytes = std::fs::read(worktree.join("large.bin")).unwrap();
+    assert_eq!(remote_bytes.len(), big.len());
+    assert_eq!(remote_bytes, big);
+}
+
+#[cfg(unix)]
+#[test]
+fn check_for_secrets_streams_past_40mib_total_and_still_catches_secrets() {
+    let repo = git_repo();
+    let r = repo.path();
+    write(r, "README.md", "base\n");
+    git_in(r, &["add", "README.md"]);
+    git_in(r, &["commit", "-m", "initial"]);
+
+    // Create 11 distinct 4 MiB blobs (44 MiB total, > old 40 MiB MAX_SCAN_TOTAL_BYTES,
+    // each <= 8 MiB MAX_SCAN_BLOB_BYTES). Use non-repetitive ASCII so each blob is unique.
+    for i in 0..11u32 {
+        let mut content = String::with_capacity(4 * 1024 * 1024);
+        let line =
+            format!("clean-record-{i:02}-0123456789abcdef0123456789abcdef0123456789abcdef\n");
+        while content.len() < 4 * 1024 * 1024 {
+            content.push_str(&line);
+        }
+        std::fs::write(r.join(format!("blob_{i:02}.txt")), content.as_bytes()).unwrap();
+    }
+
+    let built =
+        super::bundle::build_snapshot_into(r, "refs/waylode/in/s-stream-ok", NOW_MS as u64, false)
+            .expect("streaming scan >40 MiB total must succeed when clean");
+    assert!(built.is_some());
+
+    // Now add a secret token and verify fail-closed refusal still triggers.
+    write(r, "leaked.txt", &format!("token = {TOKEN}\n"));
+    let err = match super::bundle::build_snapshot_into(
+        r,
+        "refs/waylode/in/s-stream-sec",
+        NOW_MS as u64,
+        false,
+    ) {
+        Err(e) => e,
+        Ok(_) => panic!("secret must still be refused"),
+    };
+    assert!(
+        err.message().to_ascii_lowercase().contains("secret")
+            || err.message().to_ascii_lowercase().contains("credential")
+            || err.message().to_ascii_lowercase().contains("token")
+            || err.message().to_ascii_lowercase().contains("redacted"),
+        "{}",
+        err.message()
+    );
+
+    // Replace secret with .env file and verify refuse_env_files still triggers.
+    std::fs::remove_file(r.join("leaked.txt")).unwrap();
+    write(r, ".env", "API_KEY=plain\n");
+    let env_err = match super::bundle::build_snapshot_into(
+        r,
+        "refs/waylode/in/s-stream-env",
+        NOW_MS as u64,
+        false,
+    ) {
+        Err(e) => e,
+        Ok(_) => panic!(".env must still be refused"),
+    };
+    assert!(env_err.message().contains(".env"), "{}", env_err.message());
+}
+
+#[cfg(unix)]
+#[test]
+fn sync_incremental_peeks_and_fetches_checkpoint_mid_session() {
+    let w = World::new();
+    let repo = laptop();
+    let r = repo.path();
+    git_in(r, &["add", "-A"]);
+    git_in(r, &["commit", "-m", "clean base"]);
+
+    let runner = w.add();
+    let tabs = Recorder::new();
+    let sid = w.start(r, &runner, &tabs).unwrap();
+
+    // 1. Untouched remote worktree -> peek reports no changes.
+    let idle = w.service.sync_incremental(&sid, false).unwrap();
+    assert!(!idle.changed);
+    assert!(idle.review.is_none());
+
+    // 2. Agent writes a live change while session is still active.
+    let worktree = w.runner_dir("mini").join("worktrees").join(&sid);
+    write(&worktree, "mid_session.txt", "checkpoint work\n");
+
+    // Peek-only reports changed=true without importing.
+    let peeked = w.service.sync_incremental(&sid, false).unwrap();
+    assert!(peeked.changed);
+    assert!(peeked.review.is_none());
+
+    // 3. Pull checkpoint fetches incrementally into quarantine while session stays active.
+    let pulled = w.service.sync_incremental(&sid, true).unwrap();
+    assert!(pulled.changed);
+    let review = pulled.review.expect("checkpoint review returned");
+    assert!(review
+        .quarantine_ref
+        .starts_with("refs/gitpulse/quarantine-runner/"));
+    assert!(
+        review.files.iter().any(|f| f.path == "mid_session.txt"),
+        "expected mid_session.txt in {:?}",
+        review.files
+    );
+    assert!(!review.diverged);
+}
+
+#[cfg(unix)]
+#[test]
+fn submodule_gitlink_round_trips_without_running_hooks() {
+    let w = World::new();
+    let sub_origin = git_repo();
+    write(sub_origin.path(), "sub.txt", "v1\n");
+    git_in(sub_origin.path(), &["add", "sub.txt"]);
+    git_in(sub_origin.path(), &["commit", "-m", "sub v1"]);
+    let sub_c1 = lgit(sub_origin.path(), &["rev-parse", "HEAD"]);
+    write(sub_origin.path(), "sub.txt", "v2\n");
+    git_in(sub_origin.path(), &["add", "sub.txt"]);
+    git_in(sub_origin.path(), &["commit", "-m", "sub v2"]);
+    let sub_c2 = lgit(sub_origin.path(), &["rev-parse", "HEAD"]);
+    assert_ne!(sub_c1, sub_c2);
+
+    let repo = git_repo();
+    let r = repo.path();
+    write(r, "README.md", "super\n");
+    git_in(r, &["add", "README.md"]);
+    git_in(r, &["commit", "-m", "init super"]);
+    // Register submodule at c1.
+    let sub_url = format!("file://{}", sub_origin.path().display());
+    git_in(
+        r,
+        &[
+            "-c",
+            "protocol.file.allow=always",
+            "submodule",
+            "add",
+            &sub_url,
+            "deps/sub",
+        ],
+    );
+    git_in(r.join("deps/sub").as_path(), &["checkout", "-q", &sub_c1]);
+    git_in(r, &["add", ".gitmodules", "deps/sub"]);
+    git_in(r, &["commit", "-m", "add submodule at c1"]);
+
+    // Advance submodule checkout to c2 locally without committing in superproject.
+    git_in(r.join("deps/sub").as_path(), &["checkout", "-q", &sub_c2]);
+
+    // Plant a sentinel hook that must NEVER run during snapshot/prepare/collect/bring-back.
+    let hook_marker = w.root().join("hook-ran.marker");
+    write_exec(
+        &r.join(".git/hooks/post-checkout"),
+        &format!("#!/bin/sh\necho ran > '{}'\n", hook_marker.display()),
+    );
+
+    let runner = w.add();
+    let tabs = Recorder::new();
+    let sid = w.start(r, &runner, &tabs).unwrap();
+
+    let worktree = w.runner_dir("mini").join("worktrees").join(&sid);
+    // Remote worktree index must hold the 160000 gitlink pointing to sub_c2.
+    let remote_ls = rgit(&worktree, &["ls-files", "--stage", "deps/sub"]);
+    assert!(
+        remote_ls.starts_with(&format!("160000 {sub_c2}")),
+        "expected remote gitlink 160000 {sub_c2}, got: {remote_ls}"
+    );
+
+    // Simulate remote agent moving the submodule pointer back to sub_c1 (and adding a file).
+    rgit(
+        &worktree,
+        &[
+            "update-index",
+            "--cacheinfo",
+            &format!("160000,{sub_c1},deps/sub"),
+        ],
+    );
+    write(&worktree, "touched.txt", "from remote\n");
+
+    let review = w.service.bring_back(&sid).unwrap();
+    assert!(review
+        .quarantine_ref
+        .starts_with("refs/gitpulse/quarantine-runner/"));
+    let q_ls = lgit(r, &["ls-tree", &review.quarantine_ref, "deps/sub"]);
+    assert!(
+        q_ls.starts_with(&format!("160000 commit {sub_c1}")),
+        "expected quarantine gitlink 160000 commit {sub_c1}, got: {q_ls}"
+    );
+    assert!(!hook_marker.exists(), "git hooks must never run");
+}
+
+#[cfg(unix)]
+#[test]
+fn bring_back_succeeds_after_remote_rebase_and_marks_review_diverged() {
+    let w = World::new();
+    let repo = git_repo();
+    let r = repo.path();
+    write(r, "README.md", "commit 1\n");
+    git_in(r, &["add", "README.md"]);
+    git_in(r, &["commit", "-m", "commit 1"]);
+    let c1 = lgit(r, &["rev-parse", "HEAD"]);
+    write(r, "local.txt", "commit 2\n");
+    git_in(r, &["add", "local.txt"]);
+    git_in(r, &["commit", "-m", "commit 2"]);
+    let c2 = lgit(r, &["rev-parse", "HEAD"]);
+    assert_ne!(c1, c2);
+
+    let runner = w.add();
+    let tabs = Recorder::new();
+    let sid = w.start(r, &runner, &tabs).unwrap();
+
+    // Simulate a remote rebase/reset that drops c2 from history and creates c3 on top of c1.
+    let worktree = w.runner_dir("mini").join("worktrees").join(&sid);
+    rgit(&worktree, &["reset", "--hard", &c1]);
+    write(&worktree, "rebased.txt", "new history after rebase\n");
+    rgit(&worktree, &["add", "rebased.txt"]);
+    rgit(&worktree, &["commit", "-m", "rebased commit c3"]);
+
+    let review = w
+        .service
+        .bring_back(&sid)
+        .expect("bring_back must succeed after remote rebase");
+    assert!(review
+        .quarantine_ref
+        .starts_with("refs/gitpulse/quarantine-runner/"));
+    assert!(review.diverged, "rebased review must be marked diverged");
+    assert_eq!(
+        review.merge_base, c1,
+        "merge_base must be actual merge-base c1"
+    );
+    assert!(
+        review
+            .divergence_note
+            .as_deref()
+            .is_some_and(|n| n.to_ascii_lowercase().contains("diverg")
+                || n.to_ascii_lowercase().contains("rebas")),
+        "expected divergence_note, got {:?}",
+        review.divergence_note
+    );
+    assert!(
+        review.files.iter().any(|f| f.path == "rebased.txt"),
+        "expected rebased.txt in {:?}",
+        review.files
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn review_files_page_paginates_past_500_files_with_accurate_totals() {
+    let w = World::new();
+    let repo = laptop();
+    let r = repo.path();
+    git_in(r, &["add", "-A"]);
+    git_in(r, &["commit", "-m", "base"]);
+
+    let runner = w.add();
+    let tabs = Recorder::new();
+    let sid = w.start(r, &runner, &tabs).unwrap();
+
+    let worktree = w.runner_dir("mini").join("worktrees").join(&sid);
+    let batch_dir = worktree.join("many");
+    std::fs::create_dir_all(&batch_dir).unwrap();
+    for i in 0..520 {
+        std::fs::write(batch_dir.join(format!("f_{i:04}.txt")), format!("v{i}\n")).unwrap();
+    }
+
+    let review = w.service.bring_back(&sid).unwrap();
+    assert_eq!(review.files_total, 520);
+    assert_eq!(review.files.len(), 500);
+    assert!(review.files_truncated);
+
+    let p1 = w
+        .service
+        .review_files_page(
+            r.to_str().unwrap(),
+            &review.quarantine_ref,
+            &review.merge_base,
+            0,
+            250,
+        )
+        .unwrap();
+    let p2 = w
+        .service
+        .review_files_page(
+            r.to_str().unwrap(),
+            &review.quarantine_ref,
+            &review.merge_base,
+            250,
+            250,
+        )
+        .unwrap();
+    let p3 = w
+        .service
+        .review_files_page(
+            r.to_str().unwrap(),
+            &review.quarantine_ref,
+            &review.merge_base,
+            500,
+            250,
+        )
+        .unwrap();
+
+    assert_eq!(p1.files_total, 520);
+    assert_eq!(p1.files.len(), 250);
+    assert!(p1.has_more);
+
+    assert_eq!(p2.files_total, 520);
+    assert_eq!(p2.files.len(), 250);
+    assert!(p2.has_more);
+
+    assert_eq!(p3.files_total, 520);
+    assert_eq!(p3.files.len(), 20);
+    assert!(!p3.has_more);
+
+    let mut seen = std::collections::BTreeSet::new();
+    for f in p1
+        .files
+        .iter()
+        .chain(p2.files.iter())
+        .chain(p3.files.iter())
+    {
+        assert!(seen.insert(f.path.clone()), "duplicate path {}", f.path);
+    }
+    assert_eq!(seen.len(), 520);
+}
+
+#[cfg(unix)]
+#[test]
+fn keychain_read_error_returns_mac_signin_unavailable() {
+    let (w, runner, approval) = signed_in_world();
+    w.service
+        .approval_set_mac_signin(&approval, true, None)
+        .unwrap();
+    w.tokens.fail.store(true, Ordering::SeqCst);
+    let repo = laptop();
+    let error = w
+        .start(repo.path(), &runner, &RunningTabs::new())
+        .expect_err("keychain read error");
+    assert_eq!(error.code(), Some(Code::MacSigninUnavailable));
+    assert!(
+        error
+            .message()
+            .contains("could not be read from the Keychain"),
+        "{}",
+        error.message()
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn bring_back_recovers_amended_remote_history_via_merge_base_and_scans_secrets() {
+    let w = World::new();
+    let repo = laptop();
+    let r = repo.path();
+    // Create an extra commit on the laptop so HEAD has a parent we can amend against.
+    std::fs::write(r.join("base-extra.txt"), "before amend\n").unwrap();
+    git_in(r, &["add", "-A"]);
+    git_in(r, &["commit", "-m", "second commit"]);
+    let parent_oid = lgit(r, &["rev-parse", "HEAD~1"]);
+
+    let runner = w.add();
+    let sid = w.start(r, &runner, &Recorder::new()).unwrap();
+
+    // On the runner, amend HEAD (rewriting history) and introduce a fake credential token.
+    let checkout = w.runner_dir("mini").join("worktrees").join(&sid);
+    let fake_token = format!("ghp_{}", "A1b2C3d4E5f6G7h8I9j0K1l2M3n4O5p6Q7r8");
+    std::fs::write(
+        checkout.join("amended.txt"),
+        format!("amended work\ntoken={fake_token}\n"),
+    )
+    .unwrap();
+    git_in(&checkout, &["add", "amended.txt"]);
+    git_in(&checkout, &["commit", "--amend", "-m", "amended on runner"]);
+
+    let review = w
+        .service
+        .bring_back(&sid)
+        .expect("amended remote history should recover via merge-base");
+    assert!(review.diverged, "amended history must be marked diverged");
+    assert_eq!(review.merge_base, parent_oid);
+    assert_eq!(review.manifest.base_oid, parent_oid);
+    assert!(
+        review.diff.contains("amended.txt"),
+        "diff must include amended file: {}",
+        review.diff
+    );
+    assert!(
+        review
+            .secrets
+            .iter()
+            .any(|f| f.path == "amended.txt" && f.line == Some(2)),
+        "dc_redact inbound scan must detect credential in amended.txt: {:?}",
+        review.secrets
+    );
+
+    // Listing and re-reading the quarantine entry must return the persisted review.
+    let entries = w.service.quarantine_list(repo_text(&repo)).unwrap();
+    assert_eq!(entries.len(), 1);
+    assert_eq!(entries[0].id, review.id);
+    let reloaded = w
+        .service
+        .quarantine_review(repo_text(&repo), &review.id)
+        .unwrap();
+    assert_eq!(reloaded.id, review.id);
+    assert!(reloaded.diverged);
+    assert_eq!(reloaded.secrets, review.secrets);
+}
+
+#[cfg(unix)]
+#[test]
+fn runner_quarantine_accept_and_reject_enforce_safety_and_clean_all_three_refs() {
+    let w = World::new();
+    let repo = laptop();
+    let r = repo.path();
+    git_in(r, &["add", "-A"]);
+    git_in(r, &["commit", "-m", "clean start"]);
+    let start_head = lgit(r, &["rev-parse", "HEAD"]);
+    let runner = w.add();
+    let sid = w.start(r, &runner, &Recorder::new()).unwrap();
+
+    let checkout = w.runner_dir("mini").join("worktrees").join(&sid);
+    std::fs::write(checkout.join("feature.txt"), "hello from runner\n").unwrap();
+    git_in(&checkout, &["add", "feature.txt"]);
+    git_in(&checkout, &["commit", "-m", "runner feature"]);
+
+    let review = w.service.bring_back(&sid).expect("bring back succeeds");
+    let id = review.id.clone();
+
+    // All three quarantine refs exist.
+    let all_three = |repo_dir: &std::path::Path, qid: &str| {
+        let lane = lgit(
+            repo_dir,
+            &[
+                "for-each-ref",
+                "--format=%(refname)",
+                &format!("refs/gitpulse/quarantine-runner/{qid}"),
+            ],
+        );
+        let base = lgit(
+            repo_dir,
+            &[
+                "for-each-ref",
+                "--format=%(refname)",
+                &format!("refs/gitpulse/quarantine-runner-base/{qid}"),
+            ],
+        );
+        let meta = lgit(
+            repo_dir,
+            &[
+                "for-each-ref",
+                "--format=%(refname)",
+                &format!("refs/gitpulse/quarantine-runner-meta/{qid}"),
+            ],
+        );
+        (!lane.is_empty(), !base.is_empty(), !meta.is_empty())
+    };
+    assert_eq!(all_three(r, &id), (true, true, true));
+
+    // Refuses checked-out branch (`main` is checked out in the worktree).
+    let err = w
+        .service
+        .quarantine_accept(repo_text(&repo), &id, "main")
+        .unwrap_err();
+    assert_eq!(err.code(), Some(Code::SnapshotRefused));
+    assert!(err.message().contains("checked out"), "{}", err.message());
+
+    // Refuses a branch whose tip does not match the reviewed base commit.
+    git_in(r, &["branch", "other-tip", "HEAD~1"]);
+    let err = w
+        .service
+        .quarantine_accept(repo_text(&repo), &id, "other-tip")
+        .unwrap_err();
+    assert_eq!(err.code(), Some(Code::SnapshotRefused));
+    assert!(
+        err.message()
+            .contains("the commit this review was based on"),
+        "{}",
+        err.message()
+    );
+
+    // Refuses when native confirmation is declined.
+    w.yes.store(false, Ordering::SeqCst);
+    let err = w
+        .service
+        .quarantine_accept(repo_text(&repo), &id, "runner/accepted")
+        .unwrap_err();
+    assert_eq!(err.code(), Some(Code::Declined));
+    w.yes.store(true, Ordering::SeqCst);
+
+    // Accepting onto a fresh branch succeeds, does not touch working tree, and removes all 3 refs.
+    let before_status = status_without_ledger(r);
+    let outcome = w
+        .service
+        .quarantine_accept(repo_text(&repo), &id, "runner/accepted")
+        .expect("accept onto fresh branch");
+    assert!(outcome.created);
+    assert_eq!(outcome.before_oid, None);
+    assert_eq!(outcome.after_oid, review.manifest.tip_oid);
+    assert_eq!(
+        lgit(r, &["rev-parse", "refs/heads/runner/accepted"]),
+        review.manifest.tip_oid
+    );
+    assert_eq!(lgit(r, &["rev-parse", "HEAD"]), start_head);
+    assert_eq!(status_without_ledger(r), before_status);
+    assert_eq!(all_three(r, &id), (false, false, false));
+
+    // Bring back again and test discard (reject).
+    std::fs::write(checkout.join("feature2.txt"), "second change\n").unwrap();
+    git_in(&checkout, &["add", "feature2.txt"]);
+    git_in(&checkout, &["commit", "-m", "second change"]);
+    let review2 = w.service.bring_back(&sid).expect("second bring back");
+    assert_eq!(all_three(r, &review2.id), (true, true, true));
+
+    let branch_refs_now = || {
+        lgit(
+            r,
+            &[
+                "for-each-ref",
+                "--format=%(refname) %(objectname)",
+                "refs/heads",
+                "refs/remotes",
+            ],
+        )
+    };
+    let before_branches = branch_refs_now();
+    w.service
+        .quarantine_reject(repo_text(&repo), &review2.id)
+        .expect("reject removes refs");
+    assert_eq!(all_three(r, &review2.id), (false, false, false));
+    assert_eq!(branch_refs_now(), before_branches);
+    assert_eq!(status_without_ledger(r), before_status);
 }

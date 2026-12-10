@@ -1,14 +1,25 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
 
 const refresh = vi.fn(() => Promise.resolve());
+const applyDelta = vi.fn((_delta?: unknown) => Promise.resolve());
 const followFeatures = vi.fn(() => () => undefined);
 const setSafeMode = vi.fn();
 const listen = vi.fn();
 
 vi.mock("@tauri-apps/api/event", () => ({ listen: (...args: unknown[]) => listen(...args) }));
 vi.mock("./modStore", () => ({
+  isModsDeltaEvent: (p: unknown) =>
+    Boolean(
+      p &&
+        typeof p === "object" &&
+        typeof (p as Record<string, unknown>).sequence === "number" &&
+        Array.isArray((p as Record<string, unknown>).added) &&
+        Array.isArray((p as Record<string, unknown>).updated) &&
+        Array.isArray((p as Record<string, unknown>).removed),
+    ),
   modStore: {
     refresh: () => refresh(),
+    applyDelta: (delta: unknown) => applyDelta(delta),
     followFeatures: () => followFeatures(),
     setSafeMode: (...args: unknown[]) => setSafeMode(...args),
   },
@@ -28,8 +39,29 @@ describe("modsFailureMessage", () => {
 describe("mods boot", () => {
   beforeEach(() => {
     refresh.mockClear();
+    applyDelta.mockClear();
     setSafeMode.mockReset();
     listen.mockReset();
+  });
+
+  it("applies typed delta payloads without triggering a full refresh", async () => {
+    let handler: ((event: { payload: unknown }) => void) | null = null;
+    listen.mockImplementation(async (_name: string, cb: (event: { payload: unknown }) => void) => {
+      handler = cb;
+      return vi.fn();
+    });
+    startMods(vi.fn(), vi.fn());
+    await vi.waitFor(() => expect(handler).not.toBeNull());
+    refresh.mockClear();
+
+    const delta = { sequence: 1, added: [], updated: [], removed: ["old-mod"], safeModeChanged: null };
+    handler!({ payload: delta });
+    expect(applyDelta).toHaveBeenCalledWith(delta);
+    expect(refresh).not.toHaveBeenCalled();
+
+    // Non-delta payload falls back to full refresh.
+    handler!({ payload: null });
+    expect(refresh).toHaveBeenCalledTimes(1);
   });
 
   it("reports a failed listen instead of staying silent", async () => {

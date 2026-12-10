@@ -122,6 +122,15 @@ export const BRANCH_ROW_HEIGHT_THREE_LINE: Record<SidebarDensity, number> = {
 };
 
 /**
+ * Height in px of a `section-pager` footer row at the end of a paginated
+ * remote section (`Showing X of Y` + `Load next N` / `Load all Y` actions).
+ */
+export const SECTION_PAGER_ROW_HEIGHT: Record<SidebarDensity, number> = {
+  spacious: 54,
+  compact: 46,
+};
+
+/**
  * Kinds of row the sidebar's one shared scroller has to place.
  *
  * Derived from `FlatRow` rather than spelled out again so a new row kind
@@ -148,6 +157,9 @@ export function sidebarRowHeight(
   density: SidebarDensity,
   layout: BranchRowLayout
 ): number {
+  if (kind === "section-pager") {
+    return SECTION_PAGER_ROW_HEIGHT[density] ?? SECTION_PAGER_ROW_HEIGHT.spacious;
+  }
   const lines = branchRowLines(layout);
   if (kind !== "branch" || lines === 1) {
     return branchRowHeight(density);

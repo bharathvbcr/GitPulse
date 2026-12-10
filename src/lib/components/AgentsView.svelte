@@ -19,6 +19,7 @@
   import { get } from "svelte/store";
   import { extendVisibleLabel } from "../ui/accessibleLabel";
   import {
+    ArrowUpRight,
     Bell,
     Bot,
     Check,
@@ -35,11 +36,15 @@
     LayoutList,
     ListChecks,
     LoaderCircle,
+    MessagesSquare,
     Play,
+    Plus,
     RefreshCw,
     Rows3,
     Search,
+    Server,
     ShieldAlert,
+    Square,
     SquareTerminal,
     X,
   } from "@lucide/svelte";
@@ -81,8 +86,9 @@
   import { inboxFocusRequest, takeInboxFocus } from "../agents/inboxFocus";
   import { displayName, sameRepo } from "../repos/paths";
   import { maviStore } from "../mavi/store.svelte";
-  import { maviAgentRows, maviHeadline } from "../mavi/agentsRows";
-  import MaviAgentsTable from "./mavi/MaviAgentsTable.svelte";
+  import { matchesMaviFilter, maviAgentRows, maviHeadline, type MaviAgentRow } from "../mavi/agentsRows";
+  import { composeMaviThread, showMaviThread } from "../mavi/navigate";
+  import { STATUS_LABEL, statusTone, type ThreadStatus } from "../mavi/threads";
   import { openSetupWizard } from "../tools/onboardingStore";
   import OptionalToolsSetupBanner from "./onboarding/OptionalToolsSetupBanner.svelte";
   import { createRegisteredRepositories, repositoryPaths, taskProbeFromBoard } from "../agents/tasks";
@@ -108,9 +114,11 @@
     attentionTrayHeading,
     collectAttentionAndDoneRows,
     countAgentFilters,
+    excludeAgentRootsById,
     groupAgentTreeByRepo,
     isRowActivelyRunning,
     isRowDone,
+    maviRowId,
     searchAgentTree,
     searchMaviRows,
     type AgentRepoGroup,
@@ -132,22 +140,32 @@
   let inboxFocusSeq = $state(0);
   const activeRepoPath = $derived($agentsRepositoryScope || $repoStore.currentPath || "");
   let peerBusCounts = $state<{ peers: number; handoffs: number }>({ peers: 0, handoffs: 0 });
+  let peerBusError = $state<string>("");
+  let peerBusRefreshSeq = $state(0);
 
   $effect(() => {
     const repo = activeRepoPath;
+    void peerBusRefreshSeq;
     if (!showing || !repo) {
       peerBusCounts = { peers: 0, handoffs: 0 };
+      peerBusError = "";
       return;
     }
     let cancelled = false;
     void fetchAgentPeers(repo)
       .then((snap) => {
         if (!cancelled) {
+          peerBusError = "";
           // Only peers that can take a turn now: the registry also holds resumable and exited sessions.
           peerBusCounts = { peers: partitionPeersByLiveness(snap.peers).live.length, handoffs: snap.handoffs.length };
         }
       })
-      .catch(() => {});
+      .catch((err: unknown) => {
+        if (!cancelled) {
+          peerBusCounts = { peers: 0, handoffs: 0 };
+          peerBusError = describeFailureText({ verb: "load", object: "agent peers" }, err);
+        }
+      });
     return () => {
       cancelled = true;
     };
@@ -202,23 +220,25 @@
   let trayCollapsed = $state(false);
 
   const scoped = $derived(scopeToRepository(plane.roots, $agentsRepositoryScope, pathOpts));
-  const filterCounts = $derived(countAgentFilters(scoped));
-  const filtered = $derived(applyAgentTree(scoped, filter));
-  const visible = $derived(searchAgentTree(filtered, searchQuery));
-  const scopedRowCount = $derived(countAgentRows(scoped));
-  const visibleRowCount = $derived(countAgentRows(visible));
-  const entries = $derived(flattenAgentTree(visible, collapsed));
-  const scopeLabel = $derived($agentsRepositoryScope ? displayName($agentsRepositoryScope) : "");
-  // Mavi threads are agents too: listed under the plane's rows, in its
-  // columns, under the same filter and scope, and counted in the headline.
-  const rawMaviRows = $derived(
+  // Mavi threads are agents too: unified into filter counts, search totals,
+  // attention tray, repository groups, and the single treegrid.
+  const allMaviCount = $derived(maviStore.records.length);
+  const scopedMavi = $derived(
     maviAgentRows(maviStore.records, (record) => maviStore.summaryOf(record), (record) => maviStore.status(record), {
-      filter,
+      filter: "all",
       scope: $agentsRepositoryScope || null,
       sameRepo: (a, b) => sameRepo(a, b, pathOpts),
     }),
   );
-  const maviRows = $derived(searchMaviRows(rawMaviRows, searchQuery));
+  const filteredMavi = $derived(scopedMavi.filter((row) => matchesMaviFilter(row, filter)));
+  const maviRows = $derived(searchMaviRows(filteredMavi, searchQuery));
+  const filterCounts = $derived(countAgentFilters(scoped, scopedMavi));
+  const filtered = $derived(applyAgentTree(scoped, filter));
+  const visible = $derived(searchAgentTree(filtered, searchQuery));
+  const scopedRowCount = $derived(countAgentRows(scoped) + scopedMavi.length);
+  const visibleRowCount = $derived(countAgentRows(visible) + maviRows.length);
+  const entries = $derived(flattenAgentTree(visible, collapsed));
+  const scopeLabel = $derived($agentsRepositoryScope ? displayName($agentsRepositoryScope) : "");
   const groupMode = $derived($interfaceStore.agentsGroupByRepo);
   const effectiveGrouped = $derived(
     filter !== "attention" &&
@@ -226,44 +246,85 @@
       !$agentsRepositoryScope &&
       (groupMode === "repo" || groupMode === "auto"),
   );
-  const attentionTrayRows = $derived(collectAttentionAndDoneRows(visible));
+  const attentionTrayRows = $derived(collectAttentionAndDoneRows(visible, maviRows));
   const showAttentionTray = $derived(effectiveGrouped && attentionTrayRows.length > 0);
   const trayHeading = $derived(attentionTrayHeading(attentionTrayRows));
   const trayCounts = $derived.by(() => {
     let blocking = 0;
     let error = 0;
     let done = 0;
-    for (const row of attentionTrayRows) {
-      if (row.attentionUrgency === "error" || row.attention.includes("error")) {
-        blocking += 1;
-        error += 1;
-      } else if (
-        row.attentionUrgency === "blocking" ||
-        row.attention.some((reason) => BLOCKING_REASONS.has(reason))
-      ) {
-        blocking += 1;
+    for (const item of attentionTrayRows) {
+      if (item.kind === "plane") {
+        const row = item.row;
+        if (row.attentionUrgency === "error" || row.attention.includes("error")) {
+          blocking += 1;
+          error += 1;
+        } else if (
+          row.attentionUrgency === "blocking" ||
+          row.attention.some((reason) => BLOCKING_REASONS.has(reason))
+        ) {
+          blocking += 1;
+        } else {
+          done += 1;
+        }
       } else {
-        done += 1;
+        const row = item.row;
+        if (row.status === "failed") {
+          blocking += 1;
+          error += 1;
+        } else if (row.needsAction) {
+          blocking += 1;
+        } else {
+          done += 1;
+        }
       }
     }
     return { blocking, error, done };
   });
-  const trayInformationalRows = $derived(attentionTrayRows.filter((row) => isInformationalRow(row)));
-  const repoGroups = $derived(effectiveGrouped ? groupAgentTreeByRepo(visible, pathOpts) : []);
+  const trayInformationalRows = $derived(
+    attentionTrayRows.filter((item) => item.kind === "plane" && isInformationalRow(item.row)),
+  );
+  // Rows already surfaced in an expanded Needs attention tray are left out of
+  // the repository-grouped table below so they are not shown twice.
+  const attentionTrayIds = $derived(new Set(attentionTrayRows.map((item) => item.id)));
+  const trayExpanded = $derived(showAttentionTray && !trayCollapsed);
+  const tableVisibleRoots = $derived(
+    trayExpanded ? excludeAgentRootsById(visible, attentionTrayIds) : visible,
+  );
+  const tableMaviRows = $derived(
+    trayExpanded ? maviRows.filter((row) => !attentionTrayIds.has(maviRowId(row.key))) : maviRows,
+  );
+  const repoGroups = $derived(
+    effectiveGrouped ? groupAgentTreeByRepo(tableVisibleRoots, pathOpts, tableMaviRows) : [],
+  );
 
   type NavItem =
     | { kind: "group"; id: string; group: AgentRepoGroup; expanded: boolean; posInSet: number; setSize: number }
-    | { kind: "row"; id: string; entry: AgentTreeEntry; level: number; groupKey: string | null };
+    | { kind: "row"; id: string; entry: AgentTreeEntry; level: number; groupKey: string | null }
+    | { kind: "mavi"; id: string; row: MaviAgentRow; level: number; posInSet: number; setSize: number; groupKey: string | null };
 
   const navItems = $derived.by((): NavItem[] => {
     if (!effectiveGrouped) {
-      return entries.map((entry) => ({
+      const items: NavItem[] = entries.map((entry) => ({
         kind: "row",
         id: entry.row.id,
         entry,
         level: entry.level,
         groupKey: null,
       }));
+      const topLevelSize = visible.length + maviRows.length;
+      maviRows.forEach((row, index) => {
+        items.push({
+          kind: "mavi",
+          id: maviRowId(row.key),
+          row,
+          level: 1,
+          posInSet: visible.length + index + 1,
+          setSize: topLevelSize,
+          groupKey: null,
+        });
+      });
+      return items;
     }
     const items: NavItem[] = [];
     repoGroups.forEach((group, groupIndex) => {
@@ -286,19 +347,33 @@
             groupKey: group.key,
           });
         }
+        const directSize = group.roots.length + group.maviRows.length;
+        group.maviRows.forEach((row, maviIndex) => {
+          items.push({
+            kind: "mavi",
+            id: maviRowId(row.key),
+            row,
+            level: 2,
+            posInSet: group.roots.length + maviIndex + 1,
+            setSize: directSize,
+            groupKey: group.key,
+          });
+        });
       }
     });
     return items;
   });
 
-  /** Every drawn row by id, so a child process's actions can name its parent. */
-  const rowsById = $derived(
-    new Map(
-      navItems
-        .filter((item): item is Extract<NavItem, { kind: "row" }> => item.kind === "row")
-        .map((item) => [item.id, item.entry.row]),
-    ),
-  );
+  /** Every visible row by id, so tray and child process actions can name their parent. */
+  const rowsById = $derived.by(() => {
+    const map = new Map<string, AgentRow>();
+    const walk = (row: AgentRow): void => {
+      map.set(row.id, row);
+      row.children.forEach(walk);
+    };
+    visible.forEach(walk);
+    return map;
+  });
   const maviClause = $derived(maviHeadline(maviRows));
   const headline = $derived(
     maviClause ? `${planeHeadline(plane, countAgentRows(visible))} · ${maviClause}` : planeHeadline(plane, countAgentRows(visible)),
@@ -309,7 +384,7 @@
     navItems.some((item) => item.id === focusedId) ? focusedId : (navItems[0]?.id ?? null),
   );
   const visibleColumnCount = $derived(
-    1 +
+    2 +
       (columnVisible("checkout") ? 1 : 0) +
       (columnVisible("presence") ? 1 : 0) +
       (columnVisible("attention") ? 1 : 0) +
@@ -387,6 +462,22 @@
     return "neutral";
   }
 
+  function maviAttentionTone(status: ThreadStatus): ChipTone {
+    if (status === "failed") return "danger";
+    if (status === "needs_you") return "warn";
+    if (status === "review") return "ok";
+    if (status === "done") return "info";
+    return "neutral";
+  }
+
+  async function endMaviThread(row: MaviAgentRow) {
+    try {
+      await maviStore.stop(row.key);
+    } catch (error) {
+      toastStore.warning(`Couldn't end “${row.title}”: ${error instanceof Error ? error.message : String(error)}`);
+    }
+  }
+
   function isInformationalRow(row: AgentRow): boolean {
     if (!row.sessionId) return false;
     if (row.attentionUrgency === "blocking" || row.attentionUrgency === "error") return false;
@@ -406,7 +497,8 @@
   function attentionTimestamp(row: AgentRow): number | null {
     if (row.attentionAt !== null && row.attentionAt > 0) return row.attentionAt;
     if (!row.sessionId) return null;
-    const outputAt = $sessionActivity.get(row.sessionId)?.lastOutputAt ?? null;
+    void now;
+    const outputAt = sessionActivity.getLastOutputAt(row.sessionId);
     return outputAt !== null && outputAt > 0 ? outputAt : null;
   }
 
@@ -461,6 +553,7 @@
   function refresh() {
     agentDirectories.refresh();
     registered.refresh();
+    peerBusRefreshSeq += 1;
     void agentPlaneStore.refresh(targets());
   }
 
@@ -650,7 +743,7 @@
         break;
       case "ArrowRight":
         if (!item.expanded) setRepoExpanded(item.group.key, true);
-        else if (navItems[index + 1]?.kind === "row") void focusNav(index + 1);
+        else if (navItems[index + 1]?.kind === "row" || navItems[index + 1]?.kind === "mavi") void focusNav(index + 1);
         break;
       case "ArrowLeft":
         if (item.expanded) setRepoExpanded(item.group.key, false);
@@ -668,12 +761,11 @@
   /**
    * The treegrid keys. Up and Down move between drawn rows; Right opens a
    * closed row and then steps into it; Left closes an open row and then steps
-   * out to its parent; Enter runs the primary action. Keys that land on a
-   * button inside the row are the button's own.
+   * out to its parent; Enter runs the primary action (or opens a Mavi thread).
+   * Keys that land on a button inside the row are the button's own.
    */
-  function onRowKey(event: KeyboardEvent, item: Extract<NavItem, { kind: "row" }>, index: number) {
+  function onRowKey(event: KeyboardEvent, item: Extract<NavItem, { kind: "row" | "mavi" }>, index: number) {
     if (event.target !== event.currentTarget || event.altKey || event.ctrlKey || event.metaKey) return;
-    const entry = item.entry;
     switch (event.key) {
       case "ArrowDown":
         void focusNav(index + 1);
@@ -688,27 +780,47 @@
         void focusNav(navItems.length - 1);
         break;
       case "ArrowRight":
-        if (entry.expandable && !entry.expanded) setExpanded(entry.row.id, true);
-        else if (entry.expandable) void focusNav(index + 1);
+        if (item.kind === "row") {
+          const entry = item.entry;
+          if (entry.expandable && !entry.expanded) setExpanded(entry.row.id, true);
+          else if (entry.expandable) void focusNav(index + 1);
+        }
         break;
       case "ArrowLeft":
-        if (entry.expanded) setExpanded(entry.row.id, false);
-        else if (entry.level > 1) {
-          let up = index - 1;
-          while (up > 0) {
-            const prev = navItems[up];
-            if (prev.kind !== "row" || prev.entry.level < entry.level) break;
-            up -= 1;
+        if (item.kind === "mavi") {
+          if (item.groupKey) {
+            const groupIdx = navItems.findIndex(
+              (candidate) => candidate.kind === "group" && candidate.group.key === item.groupKey,
+            );
+            if (groupIdx >= 0) void focusNav(groupIdx);
           }
-          void focusNav(up);
-        } else if (item.groupKey) {
-          const groupIdx = navItems.findIndex(
-            (candidate) => candidate.kind === "group" && candidate.group.key === item.groupKey,
-          );
-          if (groupIdx >= 0) void focusNav(groupIdx);
+          break;
+        }
+        {
+          const entry = item.entry;
+          if (entry.expanded) setExpanded(entry.row.id, false);
+          else if (entry.level > 1) {
+            let up = index - 1;
+            while (up > 0) {
+              const prev = navItems[up];
+              if (prev.kind !== "row" || prev.entry.level < entry.level) break;
+              up -= 1;
+            }
+            void focusNav(up);
+          } else if (item.groupKey) {
+            const groupIdx = navItems.findIndex(
+              (candidate) => candidate.kind === "group" && candidate.group.key === item.groupKey,
+            );
+            if (groupIdx >= 0) void focusNav(groupIdx);
+          }
         }
         break;
       case "Enter": {
+        if (item.kind === "mavi") {
+          void showMaviThread(item.row.key);
+          break;
+        }
+        const entry = item.entry;
         const parent = entry.row.parentId ? rowsById.get(entry.row.parentId) ?? null : null;
         const primary = agentRowActions(entry.row, parent, $interfaceStore.terminalLauncher)[0];
         if (primary) runAction(primary);
@@ -799,13 +911,37 @@
         >
           <Inbox size={12} />
           <span>Inbox</span>
-          {#if peerBusCounts.peers + peerBusCounts.handoffs > 0}
+          {#if peerBusError}
+            <span
+              class="gp-chip"
+              data-kind="count"
+              data-size="inline"
+              data-tone="warn"
+              data-testid="agents-peer-bus-error"
+              title={peerBusError}
+              aria-label={peerBusError}
+            >
+              <CircleAlert size={10} aria-hidden="true" />
+              <span>!</span>
+            </span>
+          {:else if peerBusCounts.peers + peerBusCounts.handoffs > 0}
             <span class="gp-chip" data-kind="count" data-size="inline" data-tone="neutral">
               {peerBusCounts.peers}/{peerBusCounts.handoffs}
             </span>
           {/if}
         </button>
       </div>
+        <button
+          type="button"
+          class="gp-btn"
+          data-size="sm"
+          data-testid="agents-new-mavi-thread"
+          title="Start a new Mavi thread"
+          onclick={() => composeMaviThread()}
+        >
+          <Plus size={11} aria-hidden="true" />
+          <span>New Mavi thread</span>
+        </button>
         <button
           type="button"
           class="gp-btn" data-size="sm"
@@ -1139,89 +1275,157 @@
         </div>
         {#if !trayCollapsed}
           <ul role="list" class="mt-2 flex flex-col gap-1 max-h-56 overflow-y-auto">
-            {#each attentionTrayRows as row (row.id)}
-              {@const tone = attentionTone(row)}
-              {@const attTs = attentionTimestamp(row)}
-              {@const primaryAction = agentRowActions(row, row.parentId ? rowsById.get(row.parentId) ?? null : null, $interfaceStore.terminalLauncher)[0]}
-              <li
-                class="flex flex-wrap items-center gap-2 rounded-md px-2 py-1.5 hover:bg-surfaceHover/60"
-                data-testid="agents-attention-item"
-                data-row-id={row.id}
-              >
-                {#if tone === "danger"}
-                  <CircleAlert size={12} class="text-danger shrink-0" aria-hidden="true" />
-                {:else if tone === "warn"}
-                  <ShieldAlert size={12} class="text-warn shrink-0" aria-hidden="true" />
-                {:else if isRowDone(row) && row.attention.includes("finished")}
-                  <CircleCheck size={12} class="text-ok shrink-0" aria-hidden="true" />
-                {:else}
-                  <Bell size={12} class="text-info shrink-0" aria-hidden="true" />
-                {/if}
-                {#if row.repoPath}
-                  <RepoLogo path={row.repoPath} name={row.repoLabel} size={16} />
-                {/if}
-                <LauncherIcon kind={launcherKindFor(row.launcher || row.kind)} size={13} class="shrink-0" />
-                <div class="min-w-0 flex-1">
-                  <div class="flex flex-wrap items-center gap-1.5 min-w-0">
-                    <span class="font-medium text-textPrimary truncate">{row.session}</span>
-                    <span class="text-meta text-textMuted truncate">
-                      {row.repoLabel}{row.checkout ? ` · ${row.checkout}` : ""}
-                    </span>
-                    <span
-                      class="gp-chip font-medium"
-                      data-tone={tone}
-                      data-urgency={row.attentionUrgency ?? undefined}
-                    >
-                      <span>{row.attentionLabel || "—"}</span>
-                    </span>
-                    {#if attTs !== null}
-                      <time class="text-micro text-textMuted tabular-nums shrink-0" datetime={safeIsoDatetime(attTs)}>
-                        {formatAge(attTs, now)}
-                      </time>
+            {#each attentionTrayRows as item (item.id)}
+              {#if item.kind === "plane"}
+                {@const row = item.row}
+                {@const tone = attentionTone(row)}
+                {@const attTs = attentionTimestamp(row)}
+                {@const primaryAction = agentRowActions(row, row.parentId ? rowsById.get(row.parentId) ?? null : null, $interfaceStore.terminalLauncher)[0]}
+                <li
+                  class="flex flex-wrap items-center gap-2 rounded-md px-2 py-1.5 hover:bg-surfaceHover/60"
+                  data-testid="agents-attention-item"
+                  data-row-id={row.id}
+                >
+                  {#if tone === "danger"}
+                    <CircleAlert size={12} class="text-danger shrink-0" aria-hidden="true" />
+                  {:else if tone === "warn"}
+                    <ShieldAlert size={12} class="text-warn shrink-0" aria-hidden="true" />
+                  {:else if isRowDone(row) && row.attention.includes("finished")}
+                    <CircleCheck size={12} class="text-ok shrink-0" aria-hidden="true" />
+                  {:else}
+                    <Bell size={12} class="text-info shrink-0" aria-hidden="true" />
+                  {/if}
+                  {#if row.repoPath}
+                    <RepoLogo path={row.repoPath} name={row.repoLabel} size={16} />
+                  {/if}
+                  <LauncherIcon kind={launcherKindFor(row.launcher || row.kind)} size={13} class="shrink-0" />
+                  <div class="min-w-0 flex-1">
+                    <div class="flex flex-wrap items-center gap-1.5 min-w-0">
+                      <span class="font-medium text-textPrimary truncate">{row.session}</span>
+                      <span class="text-meta text-textMuted truncate">
+                        {row.repoLabel}{row.checkout ? ` · ${row.checkout}` : ""}
+                      </span>
+                      <span
+                        class="gp-chip font-medium"
+                        data-tone={tone}
+                        data-urgency={row.attentionUrgency ?? undefined}
+                      >
+                        <span>{row.attentionLabel || "—"}</span>
+                      </span>
+                      {#if attTs !== null}
+                        <time class="text-micro text-textMuted tabular-nums shrink-0" datetime={safeIsoDatetime(attTs)}>
+                          {formatAge(attTs, now)}
+                        </time>
+                      {/if}
+                    </div>
+                    {#if row.attentionDetail}
+                      <p class="m-0 mt-0.5 truncate text-meta text-textMuted" title={row.attentionDetail}>
+                        {row.attentionDetail}
+                      </p>
                     {/if}
                   </div>
-                  {#if row.attentionDetail}
-                    <p class="m-0 mt-0.5 truncate text-meta text-textMuted" title={row.attentionDetail}>
-                      {row.attentionDetail}
-                    </p>
+                  <div class="flex items-center gap-1 shrink-0 ml-auto">
+                    {#if primaryAction}
+                      <button
+                        type="button"
+                        class="gp-btn"
+                        data-size="sm"
+                        data-action={primaryAction.kind}
+                        aria-label={primaryAction.ariaLabel}
+                        title={primaryAction.title}
+                        disabled={primaryAction.kind === "start" && starting !== null}
+                        onclick={() => runAction(primaryAction)}
+                      >
+                        {#if primaryAction.kind === "terminal"}<SquareTerminal size={11} />
+                        {:else if primaryAction.kind === "task"}<ListChecks size={11} />
+                        {:else if primaryAction.kind === "start"}<Play size={11} />
+                        {:else if primaryAction.kind === "review"}<FileDiff size={11} />
+                        {:else}<FolderOpen size={11} />{/if}
+                        <span>{primaryAction.kind === "start" && starting === primaryAction.target.id ? "Starting…" : primaryAction.label}</span>
+                      </button>
+                    {/if}
+                    {#if isInformationalRow(row)}
+                      <button
+                        type="button"
+                        class="gp-btn"
+                        data-size="sm"
+                        data-action="dismiss"
+                        aria-label="Dismiss notification for {row.session}"
+                        title="Dismiss this notification without stopping the terminal"
+                        onclick={() => dismissNotice(row)}
+                      >
+                        <Check size={11} />
+                        <span>Dismiss</span>
+                      </button>
+                    {/if}
+                  </div>
+                </li>
+              {:else}
+                {@const row = item.row}
+                {@const tone = maviAttentionTone(row.status)}
+                <li
+                  class="flex flex-wrap items-center gap-2 rounded-md px-2 py-1.5 hover:bg-surfaceHover/60"
+                  data-testid="agents-attention-item"
+                  data-row-id={item.id}
+                  data-thread={row.key}
+                >
+                  {#if tone === "danger"}
+                    <CircleAlert size={12} class="text-danger shrink-0" aria-hidden="true" />
+                  {:else if tone === "warn"}
+                    <ShieldAlert size={12} class="text-warn shrink-0" aria-hidden="true" />
+                  {:else}
+                    <CircleCheck size={12} class="text-ok shrink-0" aria-hidden="true" />
                   {/if}
-                </div>
-                <div class="flex items-center gap-1 shrink-0 ml-auto">
-                  {#if primaryAction}
+                  {#if row.root}
+                    <RepoLogo path={row.root} name={row.where} size={16} />
+                  {/if}
+                  <MessagesSquare size={13} class="text-textMuted shrink-0" aria-hidden="true" />
+                  <div class="min-w-0 flex-1">
+                    <div class="flex flex-wrap items-center gap-1.5 min-w-0">
+                      <span class="font-medium text-textPrimary truncate">{row.title}</span>
+                      <span class="text-meta text-textMuted truncate">
+                        {row.where}{row.ssh ? " · SSH host" : ""}
+                      </span>
+                      <span class="gp-chip font-medium" data-tone={tone}>
+                        <span>{row.attention || STATUS_LABEL[row.status]}</span>
+                      </span>
+                      {#if row.lastActivityAt > 0}
+                        <time class="text-micro text-textMuted tabular-nums shrink-0" datetime={safeIsoDatetime(row.lastActivityAt)}>
+                          {formatAge(row.lastActivityAt, now)}
+                        </time>
+                      {/if}
+                    </div>
+                  </div>
+                  <div class="flex items-center gap-1 shrink-0 ml-auto">
                     <button
                       type="button"
                       class="gp-btn"
                       data-size="sm"
-                      data-action={primaryAction.kind}
-                      aria-label={primaryAction.ariaLabel}
-                      title={primaryAction.title}
-                      disabled={primaryAction.kind === "start" && starting !== null}
-                      onclick={() => runAction(primaryAction)}
+                      data-action="open-mavi"
+                      aria-label="Open Mavi thread {row.title}"
+                      title="Open this conversation in Mavi"
+                      onclick={() => void showMaviThread(row.key)}
                     >
-                      {#if primaryAction.kind === "terminal"}<SquareTerminal size={11} />
-                      {:else if primaryAction.kind === "task"}<ListChecks size={11} />
-                      {:else if primaryAction.kind === "start"}<Play size={11} />
-                      {:else if primaryAction.kind === "review"}<FileDiff size={11} />
-                      {:else}<FolderOpen size={11} />{/if}
-                      <span>{primaryAction.kind === "start" && starting === primaryAction.target.id ? "Starting…" : primaryAction.label}</span>
+                      <ArrowUpRight size={11} aria-hidden="true" />
+                      <span>Open</span>
                     </button>
-                  {/if}
-                  {#if isInformationalRow(row)}
-                    <button
-                      type="button"
-                      class="gp-btn"
-                      data-size="sm"
-                      data-action="dismiss"
-                      aria-label="Dismiss notification for {row.session}"
-                      title="Dismiss this notification without stopping the terminal"
-                      onclick={() => dismissNotice(row)}
-                    >
-                      <Check size={11} />
-                      <span>Dismiss</span>
-                    </button>
-                  {/if}
-                </div>
-              </li>
+                    {#if row.live}
+                      <button
+                        type="button"
+                        class="gp-btn"
+                        data-size="sm"
+                        data-action="end-mavi"
+                        aria-label="End Mavi thread {row.title}"
+                        title="End this thread's agent; the conversation can be resumed"
+                        onclick={() => void endMaviThread(row)}
+                      >
+                        <Square size={11} aria-hidden="true" />
+                        <span>End</span>
+                      </button>
+                    {/if}
+                  </div>
+                </li>
+              {/if}
             {/each}
           </ul>
         {/if}
@@ -1229,15 +1433,7 @@
     {/if}
 
   <div class="gp-page">
-    {#if visible.length === 0 && maviRows.length > 0}
-      <!-- Mavi threads below are agent work, so no "nothing here" state; an
-           unread or failed plane still says so rather than looking quiet. -->
-      {#if plane.gaps.some((gap) => gap.kind === "failed" || gap.kind === "skipped")}
-        <div class="gp-page-body"><div class="gp-notice" data-tone="unknown" role="status">Sessions couldn't be read. The notes above are the reason, not an empty workspace.</div></div>
-      {:else if plane.gaps.length > 0 || scanning}
-        <div class="gp-page-body"><div class="gp-notice" data-tone="unknown" role="status">Still reading. A note above says what has not come back, and an empty list is not a quiet workspace.</div></div>
-      {/if}
-    {:else if visible.length === 0}
+    {#if visible.length === 0 && maviRows.length === 0}
       <div class="gp-page-body" data-testid="agents-empty">
         {#if searchQuery.trim() !== ""}
           <EmptyState
@@ -1267,24 +1463,24 @@
               </button>
             </div>
           {/if}
-        {:else if scopeLabel && plane.rows.length > 0 && scoped.length === 0}
+        {:else if scopeLabel && (plane.rows.length > 0 || allMaviCount > 0) && scopedRowCount === 0}
           <EmptyState
             compact
             icon={Bot}
             title="No agent work in {scopeLabel}"
-            hint="No agent checkouts, terminals or task runs here. Other repositories have {plural(plane.rows.length, "row", "rows")}; clear the scope to see them."
+            hint="No agent checkouts, terminals, task runs or Mavi threads here. Other repositories have {plural(plane.rows.length + allMaviCount, "row", "rows")}; clear the scope to see them."
             action={{
               label: "Show all repositories",
               onClick: () => setAgentsRepositoryScope(null),
               icon: X,
             }}
           />
-        {:else if plane.rows.length > 0}
+        {:else if plane.rows.length > 0 || scopedMavi.length > 0}
           <EmptyState
             compact
             icon={Bot}
             title="Nothing matches this filter"
-            hint="The headline still counts the {plural(plane.rows.length, "row", "rows")} it hid."
+            hint="The headline still counts the {plural(plane.rows.length + scopedMavi.length, "row", "rows")} it hid."
             action={{
               label: "Show all",
               onClick: () => interfaceStore.setAgentsFilter("all"),
@@ -1317,7 +1513,17 @@
           </div>
         {/if}
       </div>
-    {:else if visible.length > 0}
+    {:else}
+      {#if visible.length === 0 && maviRows.length > 0}
+        <!-- Mavi threads below are agent work, so no "nothing here" state; an
+             unread or failed plane still says so rather than looking quiet. -->
+        {#if plane.gaps.some((gap) => gap.kind === "failed" || gap.kind === "skipped")}
+          <div class="gp-page-body"><div class="gp-notice" data-tone="unknown" role="status">Sessions couldn't be read. The notes above are the reason, not an empty workspace.</div></div>
+        {:else if plane.gaps.length > 0 || scanning}
+          <div class="gp-page-body"><div class="gp-notice" data-tone="unknown" role="status">Still reading. A note above says what has not come back, and an empty list is not a quiet workspace.</div></div>
+        {/if}
+      {/if}
+      {#if navItems.length > 0}
       <!-- A table whose rows nest is a treegrid (ARIA authoring practices); the
            rows carry their level and open state, and the arrow keys move through
            them (harness/agents.html drives them). -->
@@ -1326,10 +1532,10 @@
       <table
         bind:this={treegrid}
         role="treegrid"
-        aria-label="Agent checkouts, terminals, task runs and the child sessions under them"
+        aria-label="Agent checkouts, terminals, task runs, Mavi threads and the child sessions under them"
         class="w-full text-left border-collapse {compact ? 'text-meta' : 'text-xs'}"
       >
-        <caption class="sr-only">Agent checkouts, terminals and task runs across open repositories</caption>
+        <caption class="sr-only">Agent checkouts, terminals, task runs and Mavi threads across open repositories</caption>
         <thead class="sticky top-0 bg-background text-textMuted">
           <tr>
             <th scope="col" class="px-4 py-2 font-medium">Agent</th>
@@ -1338,6 +1544,7 @@
             {#if columnVisible("attention")}<th scope="col" class="px-3 py-2 font-medium">Attention</th>{/if}
             {#if columnVisible("parallel")}<th scope="col" class="px-3 py-2 font-medium">Parallel</th>{/if}
             {#if columnVisible("changes")}<th scope="col" class="px-3 py-2 font-medium">Changes</th>{/if}
+            <th scope="col" class="px-4 py-2 font-medium text-right">Actions</th>
           </tr>
         </thead>
         <tbody>
@@ -1379,6 +1586,8 @@
                     </button>
                     {#if group.repoPath}
                       <RepoLogo path={group.repoPath} name={group.repoLabel} size={16} />
+                    {:else if group.ssh}
+                      <Server size={16} class="shrink-0 text-textMuted" aria-hidden="true" />
                     {:else}
                       <Bot size={16} class="shrink-0 text-textMuted" aria-hidden="true" />
                     {/if}
@@ -1419,6 +1628,125 @@
                     {/if}
                   </div>
                 </td>
+              </tr>
+            {:else if item.kind === "mavi"}
+              {@const row = item.row}
+              {@const tone = statusTone(row.status)}
+              <tr
+                class="hover:bg-surfaceHover/60 focus-visible:outline-2 focus-visible:outline-accent"
+                data-testid="agents-mavi-row"
+                data-thread={row.key}
+                data-row-id={item.id}
+                data-level={item.level}
+                aria-level={item.level}
+                aria-posinset={item.posInSet}
+                aria-setsize={item.setSize}
+                tabindex={item.id === activeId ? 0 : -1}
+                onfocus={(event) => {
+                  if (event.target === event.currentTarget) focusedId = item.id;
+                }}
+                onkeydown={(event) => onRowKey(event, item, index)}
+              >
+                <th scope="row" class="py-2 pr-4 font-normal text-left align-top" style:padding-left="{16 + (item.level - 1) * 20}px">
+                  <span class="flex items-start gap-1.5 min-w-0">
+                    <span
+                      class="mavi-status-dot mt-1.5 shrink-0"
+                      class:animate-pulse={tone === "accent"}
+                      data-tone={tone}
+                      aria-hidden="true"
+                    ></span>
+                    <span class="min-w-0">
+                      <span class="flex items-center gap-1.5 font-medium text-textPrimary min-w-0">
+                        <span class="truncate">{row.title}</span>
+                      </span>
+                      <span class="mt-0.5 flex items-center gap-1.5 text-textMuted min-w-0">
+                        {#if !effectiveGrouped && !$agentsRepositoryScope && row.root}
+                          <RepoLogo path={row.root} name={row.where} size={14} />
+                        {/if}
+                        <span class="truncate">Mavi thread{row.ssh ? " · SSH host" : ""}{!columnVisible("checkout") && row.where ? ` · ${row.where}` : (!effectiveGrouped && !$agentsRepositoryScope && row.where ? ` · ${row.where}` : "")}</span>
+                      </span>
+                    </span>
+                  </span>
+                </th>
+                {#if columnVisible("checkout")}
+                  <td class="px-3 py-2 align-top text-textSecondary">{row.where}</td>
+                {/if}
+                {#if columnVisible("presence")}
+                  <td class="px-3 py-2 align-top">
+                    {#if row.presence === "Working" || row.status === "working"}
+                      <span class="inline-flex items-center gap-1.5 text-accent font-medium" data-testid="mavi-running-indicator">
+                        <LoaderCircle size={11} class="gp-agent-spinner animate-spin shrink-0" aria-hidden="true" />
+                        <span>{row.presence}</span>
+                      </span>
+                    {:else}
+                      <span class="text-textSecondary">{row.presence}</span>
+                    {/if}
+                  </td>
+                {/if}
+                {#if columnVisible("attention")}
+                  <td class="px-3 py-2 align-top min-w-0">
+                    {#if row.attention}
+                      {@const attTone = maviAttentionTone(row.status)}
+                      <div class="flex flex-wrap items-center gap-1.5 min-w-0">
+                        <span class="gp-chip font-medium" data-tone={attTone}>
+                          {#if attTone === "danger"}
+                            <CircleAlert size={11} aria-hidden="true" />
+                          {:else if attTone === "warn"}
+                            <ShieldAlert size={11} aria-hidden="true" />
+                          {:else}
+                            <CircleCheck size={11} class="text-ok shrink-0" aria-hidden="true" />
+                          {/if}
+                          <span>{row.attention}</span>
+                        </span>
+                        {#if row.lastActivityAt > 0}
+                          <time class="text-micro text-textMuted tabular-nums shrink-0" datetime={safeIsoDatetime(row.lastActivityAt)}>
+                            {formatAge(row.lastActivityAt, now)}
+                          </time>
+                        {/if}
+                      </div>
+                    {:else}
+                      <span class="text-textMuted">—</span>
+                    {/if}
+                  </td>
+                {/if}
+                {#if columnVisible("parallel")}
+                  <td class="px-3 py-2 align-top text-textMuted" title="Mavi runs one thread per worktree, so a thread never shares its checkout">—</td>
+                {/if}
+                {#if columnVisible("changes")}
+                  <td class="px-3 py-2 align-top tabular-nums {row.edited === null ? 'text-textMuted' : 'text-textSecondary'}" title="Files the agent edited with its own tools">
+                    {row.edited === null ? "Not read" : `${row.edited} edited`}
+                  </td>
+                {/if}
+              <td class="px-4 py-2 align-middle text-right whitespace-nowrap">
+                <span class="inline-flex items-center justify-end gap-1.5 flex-nowrap" data-testid="agents-row-actions">
+                  <button
+                    type="button"
+                    class="gp-btn"
+                    data-size="sm"
+                    data-action="open-mavi"
+                    aria-label="Open Mavi thread {row.title}"
+                    title="Open this conversation in Mavi"
+                    onclick={() => void showMaviThread(row.key)}
+                  >
+                    <ArrowUpRight size={11} aria-hidden="true" />
+                    <span>Open</span>
+                  </button>
+                  {#if row.live}
+                    <button
+                      type="button"
+                      class="gp-btn"
+                      data-size="sm"
+                      data-action="end-mavi"
+                      aria-label="End Mavi thread {row.title}"
+                      title="End this thread's agent; the conversation can be resumed"
+                      onclick={() => void endMaviThread(row)}
+                    >
+                      <Square size={11} aria-hidden="true" />
+                      <span>End</span>
+                    </button>
+                  {/if}
+                </span>
+              </td>
               </tr>
             {:else}
             {@const entry = item.entry}
@@ -1476,27 +1804,6 @@
                     {/if}
                     <span class="truncate">{row.repoLabel}</span>
                   {/if}
-                </span>
-                <span class="mt-1 flex flex-wrap gap-1" data-testid="agents-row-actions">
-                  {#each agentRowActions(row, row.parentId ? rowsById.get(row.parentId) ?? null : null, $interfaceStore.terminalLauncher) as action (action.kind)}
-                    {@const isStarting = action.kind === "start" && starting === action.target.id}
-                    <button
-                      type="button"
-                      class="gp-btn" data-size="sm"
-                      data-action={action.kind}
-                      aria-label={isStarting ? extendVisibleLabel("Starting…", action.target.session) : action.ariaLabel}
-                      title={action.title}
-                      disabled={action.kind === "start" && starting !== null}
-                      onclick={() => runAction(action)}
-                    >
-                      {#if action.kind === "terminal"}<SquareTerminal size={11} />
-                      {:else if action.kind === "task"}<ListChecks size={11} />
-                      {:else if action.kind === "start"}<Play size={11} />
-                      {:else if action.kind === "review"}<FileDiff size={11} />
-                      {:else}<FolderOpen size={11} />{/if}
-                      <span>{isStarting ? "Starting…" : action.label}</span>
-                    </button>
-                  {/each}
                 </span>
                   </span>
                 </span>
@@ -1630,14 +1937,35 @@
                   {row.dirtyKnown ? row.dirtyFiles : "Not read"}
                 </td>
               {/if}
+              <td class="px-4 py-2 align-middle text-right whitespace-nowrap">
+                <span class="inline-flex items-center justify-end gap-1.5 flex-nowrap" data-testid="agents-row-actions">
+                  {#each agentRowActions(row, row.parentId ? rowsById.get(row.parentId) ?? null : null, $interfaceStore.terminalLauncher) as action (action.kind)}
+                    {@const isStarting = action.kind === "start" && starting === action.target.id}
+                    <button
+                      type="button"
+                      class="gp-btn" data-size="sm"
+                      data-action={action.kind}
+                      aria-label={isStarting ? extendVisibleLabel("Starting…", action.target.session) : action.ariaLabel}
+                      title={action.title}
+                      disabled={action.kind === "start" && starting !== null}
+                      onclick={() => runAction(action)}
+                    >
+                      {#if action.kind === "terminal"}<SquareTerminal size={11} />
+                      {:else if action.kind === "task"}<ListChecks size={11} />
+                      {:else if action.kind === "start"}<Play size={11} />
+                      {:else if action.kind === "review"}<FileDiff size={11} />
+                      {:else}<FolderOpen size={11} />{/if}
+                      <span>{isStarting ? "Starting…" : action.label}</span>
+                    </button>
+                  {/each}
+                </span>
+              </td>
             </tr>
             {/if}
           {/each}
         </tbody>
       </table>
-    {/if}
-    {#if maviRows.length > 0}
-      <MaviAgentsTable rows={maviRows} {compact} {columnVisible} />
+      {/if}
     {/if}
   </div>
   {/if}
@@ -1652,6 +1980,25 @@
     background-color: rgb(var(--c-ok));
     flex-shrink: 0;
   }
+  .mavi-status-dot {
+    width: 7px;
+    height: 7px;
+    border-radius: var(--gp-r-full);
+    background: rgb(var(--c-text-faint));
+  }
+  .mavi-status-dot[data-tone="warn"] {
+    background: rgb(var(--c-warn));
+    box-shadow: 0 0 0 3px rgb(var(--c-warn) / 0.2);
+  }
+  .mavi-status-dot[data-tone="accent"] {
+    background: rgb(var(--c-accent));
+  }
+  .mavi-status-dot[data-tone="danger"] {
+    background: rgb(var(--c-danger));
+  }
+  .mavi-status-dot[data-tone="ok"] {
+    background: rgb(var(--c-ok));
+  }
   @media (prefers-reduced-motion: no-preference) {
     .gp-live-dot {
       animation: gp-live-pulse calc(var(--gp-dur-emphasis) * 3) var(--gp-ease-effect) infinite;
@@ -1659,12 +2006,14 @@
   }
   @media (prefers-reduced-motion: reduce) {
     :global(.gp-agent-spinner),
-    .gp-live-dot {
+    .gp-live-dot,
+    .mavi-status-dot {
       animation: none;
     }
   }
   :global(html[data-motion="reduced"]) :global(.gp-agent-spinner),
-  :global(html[data-motion="reduced"]) .gp-live-dot {
+  :global(html[data-motion="reduced"]) .gp-live-dot,
+  :global(html[data-motion="reduced"]) .mavi-status-dot {
     animation: none;
   }
   @keyframes gp-live-pulse {

@@ -107,6 +107,8 @@ export interface TaskRun extends RecordVersion {
   git_dir?: string; git_common_dir?: string;
   /** The model fields this attempt was launched with; null when it used the launcher's own default. */
   model_choice?: RecordedModelChoice | null;
+  /** Optional worktree & Mavi thread metadata recorded on Mavi task runs. */
+  start_point?: string; branch_name?: string; worktree_path?: string; mavi_thread_key?: string;
 }
 /**
  * A run's model fields as the store records them, e.g. `{ model: "opus", effort: "high" }`:
@@ -122,6 +124,8 @@ export interface RunPreparation {
   worktree?: boolean;
   /** This launch's model fields, each overriding the saved default's; the result is recorded on the attempt. */
   model_choice?: LaunchModelChoice;
+  /** Optional worktree & Mavi thread parameters persisted on the run. */
+  start_point?: string; branch_name?: string; worktree_path?: string; mavi_thread_key?: string;
 }
 /** What a write sends: everything but the store's own stamps. */
 export type TaskDraft = Omit<Task, keyof RecordVersion | "completed_at" | "parent_item_id" | "children">;
@@ -133,7 +137,7 @@ export type Scope = { kind: "global" } | { kind: "workspace" | "repository"; id:
  * it is the host watcher's alone: `WorkbenchState::request` refuses it from here with `host_only`, because a CI
  * result is the host's observation of GitHub or of a local run and a renderer must not be able to write one.
  */
-export type WorkbenchMethod ="decisions.get" | "decisions.list" | "decisions.decide" | "notifications.settings.get" | "notifications.settings.put" | "notifications.delivery.get" | "notifications.ack" | "notifications.native.pending" | "notifications.native.status" | "notifications.native.authorize" | "attention.list" | "attention.get" | "attention.update" | "signals.record" | EnhancementMutation | "runs.prepare_managed" | "runs.launch_managed" | "runs.stop_managed" | "runs.prepare_terminal" | "runs.bind_thread" | "runs.bind_terminal_thread" | "runs.get" | "runs.list" | "runs.live_snapshot" | "runs.cancel" | "runs.release" | "runs.conversation" | "runs.send_to_agent" | "runs.checkout_identity" | "workspaces.list" | "workspaces.get" | "workspaces.put" | "workspaces.delete" | "repositories.list" | "repositories.get" | "repositories.put" | "items.list" | "items.get" | "items.brief.get" | "items.put" | "items.delete" | "items.restore" | "items.merge" | "items.lineage" | "items.history" | "events.list" | "enhancements.complete" | "verifications.status" | "verifications.run" | "verifications.board" | "enhancements.get" | "enhancements.list" | "enhancements.configuration" | "enhancements.wake" | "enhancements.worker" | "automation.get" | "automation.put" | "automation.list" | "tasks.suggest" | "tasks.organize";
+export type WorkbenchMethod ="decisions.get" | "decisions.list" | "decisions.decide" | "notifications.settings.get" | "notifications.settings.put" | "notifications.delivery.get" | "notifications.ack" | "notifications.native.pending" | "notifications.native.status" | "notifications.native.authorize" | "attention.list" | "attention.get" | "attention.update" | "signals.record" | EnhancementMutation | "runs.prepare_managed" | "runs.prepare_mavi" | "runs.launch_managed" | "runs.stop_managed" | "runs.prepare_terminal" | "runs.bind_thread" | "runs.bind_terminal_thread" | "runs.bind_mavi_thread" | "runs.get" | "runs.list" | "runs.live_snapshot" | "runs.cancel" | "runs.release" | "runs.conversation" | "runs.send_to_agent" | "runs.checkout_identity" | "workspaces.list" | "workspaces.get" | "workspaces.put" | "workspaces.delete" | "repositories.list" | "repositories.get" | "repositories.put" | "items.list" | "items.get" | "items.brief.get" | "items.put" | "items.delete" | "items.restore" | "items.merge" | "items.lineage" | "items.history" | "events.list" | "enhancements.complete" | "verifications.status" | "verifications.run" | "verifications.board" | "enhancements.get" | "enhancements.list" | "enhancements.configuration" | "enhancements.wake" | "enhancements.worker" | "automation.get" | "automation.put" | "automation.list" | "tasks.suggest" | "tasks.organize";
 
 export interface WorkbenchError {
   readonly code: string;
@@ -606,7 +610,7 @@ export function taskRun(value: unknown): TaskRun {
   const permission = PERMISSION_MODES.find((mode) => mode === raw.permission_mode);
   const provider = raw.provider;
   const kind = raw.kind;
-  if (kind !== "external_terminal" && kind !== "managed") return invalid();
+  if (kind !== "external_terminal" && kind !== "managed" && kind !== "mavi") return invalid();
   const providerState = PROVIDER_STATES.find((value) => value === raw.provider_state);
   if (raw.provider_state !== undefined && (!providerState || kind !== "managed")) return invalid();
   const thread = raw.provider_thread_id === undefined ? undefined : text(raw.provider_thread_id);
@@ -640,7 +644,11 @@ export function taskRun(value: unknown): TaskRun {
     ...(raw.started_at == null ? {} : { started_at: integer(raw.started_at) }),
     ...(raw.finished_at === undefined ? {} : { finished_at: raw.finished_at === null ? null : integer(raw.finished_at) }),
     ...(raw.git_dir === undefined ? {} : { git_dir: text(raw.git_dir) }),
-    ...(raw.git_common_dir === undefined ? {} : { git_common_dir: text(raw.git_common_dir) }) };
+    ...(raw.git_common_dir === undefined ? {} : { git_common_dir: text(raw.git_common_dir) }),
+    ...(raw.start_point === undefined ? {} : { start_point: text(raw.start_point) }),
+    ...(raw.branch_name === undefined ? {} : { branch_name: text(raw.branch_name) }),
+    ...(raw.worktree_path === undefined ? {} : { worktree_path: text(raw.worktree_path) }),
+    ...(raw.mavi_thread_key === undefined ? {} : { mavi_thread_key: text(raw.mavi_thread_key) }) };
 }
 /** A run's recorded model fields. Absent on attempts stored before schema 11. */
 function modelChoice(value: unknown): RecordedModelChoice | null {
@@ -655,8 +663,19 @@ export async function getRepository(id: string): Promise<Repository> {
 }
 export async function prepareTaskRun(input: RunPreparation): Promise<TaskRun> {
   const { kind = "external_terminal", ...body } = input;
-  const run = record(await request(kind === "managed" ? "runs.prepare_managed" : "runs.prepare_terminal", body), taskRun);
+  const method: WorkbenchMethod =
+    kind === "managed"
+      ? "runs.prepare_managed"
+      : kind === "mavi"
+        ? "runs.prepare_mavi"
+        : "runs.prepare_terminal";
+  const run = record(await request(method, body), taskRun);
   if (run.kind !== kind || run.id !== input.id || run.task_id !== input.task_id || run.source_revision !== input.source_revision || run.repository_id !== input.repository_id || run.provider !== input.provider || run.permission_mode !== input.permission_mode || run.state !== "prepared") return invalid();
+  return run;
+}
+export async function bindMaviRunThread(id: string, maviThreadKey: string): Promise<TaskRun> {
+  const run = record(await request("runs.bind_mavi_thread", { id, mavi_thread_key: maviThreadKey }), taskRun);
+  if (run.id !== id || run.kind !== "mavi" || run.mavi_thread_key !== maviThreadKey.trim()) return invalid();
   return run;
 }
 export const MAX_MANAGED_CONTINUATIONS = 8;

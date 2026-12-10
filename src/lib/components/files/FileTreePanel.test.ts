@@ -230,7 +230,8 @@ describe("FileTreePanel source contracts", () => {
     expect(source).toContain('data-testid="explorer-browse-back"');
     expect(source).toContain("exitBrowseFolder");
     expect(source).toContain("clearExplorerBrowseFolder()");
-    expect(source).toContain("isOverrideRepo || isBrowseFolder ? EMPTY_STATUSES");
+    expect(source).toContain("isBrowseFolder ? EMPTY_STATUSES : isOverrideRepo ? overrideStatuses : statuses");
+    expect(source).toContain('invoke<FileStatus[]>("cmd_get_status", { repoPath: repo })');
     expect(source).toContain("disabled={isBrowseFolder}");
     // Open in editor requires repository_trust::require (Git repos only), so it stays inside !isBrowseFolder.
     const browseGateStart = source.indexOf("{#if !isBrowseFolder}\n        <button type=\"button\" role=\"menuitem\" class=\"gp-menu-item\" onclick={() => openInExternalEditor(row.path)}>");
@@ -253,15 +254,69 @@ describe("FileTreePanel source contracts", () => {
     expect(pin).toContain("requestPin(effectiveRepoPath, path)");
   });
 
-  it("stabilizes listedPaths via statusMembership and splits flattenedRows/baseFileRows from statusMap sorts", () => {
-    // Status-only paths come from the statusMembership key and are overlaid on
-    // the listing's base tree (PR #256) rather than merged into a new listing.
-    expect(source).toContain("extraPathsFromMembership(statusMembership, listedFileSet)");
-    expect(source).toContain("overlayPathsOnTree(baseTree, extraFilterResult.paths)");
+  it("reads its rows a window at a time from the workspace index instead of rebuilding a client tree on status polls", () => {
+    // The tree is built in Rust (`workspaceTreeClient`) and fetched by window,
+    // so a status poll re-keys `statusMembership` without re-listing or
+    // re-flattening anything in the webview. The client-side overlay and
+    // status sorts (PR #256) stay in `files/fileTree.ts` for the other trees.
+    expect(source).toContain("const statusMembership = $derived(");
+    expect(source).toContain("fetchTreeWindow(");
+    expect(source).toContain("onWindowChange={handleWindowChange}");
+    expect(source).not.toContain("buildFileTree(");
     expect(source).not.toMatch(/mergeListedAndStatusPaths\(\s*files,\s*effectiveStatuses\.map/);
-    expect(source).toContain("let flattenedRows = $derived.by");
-    expect(source).toContain("let baseFileRows = $derived.by");
-    expect(source).toContain("sortFileRowsByStatus(baseFileRows, statusMap)");
-    expect(source).toContain("sortFileRowsByChurn(baseFileRows, statusMap)");
+    const tree = readFileSync(join(dirname(fileURLToPath(import.meta.url)), "..", "..", "files", "fileTree.ts"), "utf8");
+    expect(tree).toContain("export function overlayPathsOnTree(");
+  });
+
+  it("routes create, folder, move, and delete mutations to effectiveRepoPath without .gitkeep and wires sync callbacks", () => {
+    const store = readFileSync(join(dirname(fileURLToPath(import.meta.url)), "..", "..", "stores", "repoStore.ts"), "utf8");
+    const rail = readFileSync(new URL("./ExplorerRail.svelte", import.meta.url), "utf8");
+    expect(store).toContain('"cmd_create_dir"');
+    expect(source).not.toContain(".gitkeep");
+    expect(source).toContain("repoStore.createDir(path, target)");
+    expect(source).toContain("repoStore.createDir(path, null, repo)");
+    expect(source).toContain("repoStore.createFile(path, null, repo)");
+    expect(source).toContain("repoStore.movePath(row.path, to, null, repo)");
+    expect(source).toContain("repoStore.deletePath(row.path, null, repo)");
+
+    for (const fnName of ["createNewFile", "createNewFolder", "movePath", "deletePath"]) {
+      const body = functionBody(source, fnName);
+      expect(body).toContain("effectiveRepoPath");
+      expect(body).not.toContain("const repo = $repoStore.currentPath");
+    }
+
+    const del = functionBody(source, "deletePath");
+    expect(del).toContain("effectiveStatuses.filter(");
+    expect(del).toContain("evictDocuments(repo, row.path)");
+    expect(del).toContain("onPathDeleted?.(row.path, row.kind)");
+    expect(del).not.toContain('typeof onSelectFile !== "function"');
+
+    const move = functionBody(source, "moveRowTo");
+    expect(move).toContain("remapDocuments(repo, row.path, to)");
+    expect(move).toContain("onPathMoved?.(row.path, to, row.kind)");
+
+    expect(rail).toContain("onPathMoved");
+    expect(rail).toContain("onPathDeleted");
+  });
+
+  it("supports drag-and-drop reparenting while rejecting self/descendant drops and keeping terminalDropZones drags intact", () => {
+    expect(source).toContain("terminalDropZones.beginInAppDrag");
+    expect(source).toContain("terminalDropZones.endInAppDrag");
+    expect(source).toContain("ondragover=");
+    expect(source).toContain("ondragleave=");
+    expect(source).toContain("ondrop=");
+    const canDrop = functionBody(source, "canDropInto");
+    expect(canDrop).toContain("isAtOrUnder(targetDir, source.path)");
+    expect(canDrop).toContain("isBrowseFolder");
+  });
+
+  it("binds F2 and Delete shortcuts in handleKeydown while ignoring text inputs and browse-folder mode", () => {
+    const keydown = functionBody(source, "handleKeydown");
+    expect(keydown).toContain("HTMLTextAreaElement");
+    expect(keydown).toContain("isContentEditable");
+    expect(keydown).toContain('e.key === "F2"');
+    expect(keydown).toContain("void movePath(activeRow)");
+    expect(keydown).toContain('e.key === "Delete"');
+    expect(keydown).toContain("void deletePath(activeRow)");
   });
 });

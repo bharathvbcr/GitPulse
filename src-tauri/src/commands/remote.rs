@@ -302,10 +302,19 @@ pub(crate) fn last_fetch_at_ms(repo: &std::path::Path) -> Result<Option<i64>, Co
 
 /// The user switched to this repository's tab: credit the hydrate that follows
 /// like the user action it is, so it is not deferred behind background
-/// refreshes. Trust-checked like any read; runs no Git.
+/// refreshes, and probe the repository's watch liveness on demand.
+/// Trust-checked like any read; runs no Git.
 #[tauri::command(async)]
-pub async fn cmd_note_tab_activated(repo_path: String) -> Result<(), IpcError> {
-    off_thread(move || crate::engine::git_cli::note_tab_activated(&repo_path)).await
+pub async fn cmd_note_tab_activated(
+    state: State<'_, WatcherState>,
+    repo_path: String,
+) -> Result<(), IpcError> {
+    let watcher_state = state.inner().clone();
+    off_thread(move || {
+        watcher_state.check_liveness(&repo_path);
+        crate::engine::git_cli::note_tab_activated(&repo_path)
+    })
+    .await
 }
 
 #[tauri::command(async)]

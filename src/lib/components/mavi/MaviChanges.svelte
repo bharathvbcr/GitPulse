@@ -12,21 +12,53 @@
    * shell or editor change was the agent's.
    */
   import { untrack, type Snippet } from "svelte";
-  import { FileCodeCorner, FilePlusCorner, FileMinusCorner, ShieldQuestionMark, Ban, TriangleAlert, LoaderCircle, ExternalLink, GitCompareArrows, Pencil, PanelRightClose } from "@lucide/svelte";
-  import { changedTurns, collectChanges, describeCode, parsePatch, type ChangeScope, type FileChange } from "../../mavi/changes";
+  import {
+    FileCodeCorner,
+    FilePlusCorner,
+    FileMinusCorner,
+    ShieldQuestionMark,
+    Ban,
+    TriangleAlert,
+    LoaderCircle,
+    ExternalLink,
+    GitCompareArrows,
+    Pencil,
+    PanelRightClose,
+    RotateCcw,
+    Undo2,
+    Plus,
+    Minus,
+    Trash,
+    Check,
+  } from "@lucide/svelte";
+  import { changedTurns, collectChanges, describeCode, hunksToUnifiedDiff, parsePatch, type ChangeScope, type FileChange } from "../../mavi/changes";
   import { maviClient } from "../../mavi/client";
   import { formatMaviError, type MaviError } from "../../mavi/errors";
-  import type { MaviHunk, ThreadState } from "../../mavi/types";
+  import { setDiffMaviOrigin } from "../../mavi/navigate";
+  import type { MaviFileDiffSource, MaviHunk, ThreadState } from "../../mavi/types";
   import MaviErrorNotice from "./MaviErrorNotice.svelte";
-  import MaviHunks from "./MaviHunks.svelte";
+  import EmbeddedDiffViewer from "../EmbeddedDiffViewer.svelte";
   import { currentRepoPath, repoStore } from "../../stores/repoStore";
+  import { toastStore } from "../../stores/toastStore";
+  import { invoke } from "../../ipc/invoke";
+  import { formatError } from "../../ui/formatError";
+  import type { FileStatus } from "../../repos/storeTypes";
+  import type { Guarded } from "../../stores/harnessStore";
+  import type { OpSnapshotList, OpUndoOutcome, OpUndoPlan } from "../../ops/model";
+  import {
+    listTurnCheckpoints,
+    restoreTurnCheckpoint,
+    type TurnCheckpointSummary,
+  } from "../../diff/turnCheckpoints";
   import { requestReveal } from "../../files/revealRequests";
   import { openInPreferredEditor, reportEditorFailure } from "../../desktop/openInEditor";
 
   let {
     thread,
     root,
+    threadKey = null,
     sessionId,
+    remote = false,
     focus = $bindable(null),
     turn = $bindable(null),
     onHide,
@@ -34,7 +66,10 @@
   }: {
     thread: ThreadState;
     root: string | null;
+    threadKey?: string | null;
     sessionId: string | null;
+    /** True for SSH remote threads, which stay on read-only HEAD diff fallback. */
+    remote?: boolean;
     /** The file expanded; set from a chip in the timeline. */
     focus?: string | null;
     /** The turn shown; null follows the newest turn that changed anything. */
@@ -56,10 +91,125 @@
   let liveTurn = $derived(!wholeThread && shownTurn === thread.turn && !thread.items.some((i) => i.kind === "turn_end" && i.turn === thread.turn));
 
   /**
-   * Patches of unattributed files, read on demand. Keyed by session, path and
-   * the last turn that moved the file, so a later turn reads it again.
+   * Patches of unattributed files, read on demand. Keyed by session, path,
+   * turn scope, and live/done status so switching turns or finishing a turn
+   * reads that turn's exact ODB tree diff.
    */
-  let fetched = $state<Record<string, { hunks: MaviHunk[]; binary: boolean; truncated: boolean } | { error: MaviError } | "loading">>({});
+  let fetched = $state<
+    Record<
+      string,
+      | { rawPatch: string; hunks: MaviHunk[]; binary: boolean; truncated: boolean; source?: MaviFileDiffSource }
+      | { error: MaviError }
+      | "loading"
+    >
+  >({});
+
+  /** Working-tree status for `root`, read directly without opening extra repo tabs. */
+  let statusLoaded = $state(false);
+  let statusEntries = $state<FileStatus[]>([]);
+  let busyPaths = $state<Record<string, boolean>>({});
+  let confirmingDiscardPath = $state<string | null>(null);
+  let commitMessage = $state("");
+  let committing = $state(false);
+  let actionError = $state<string | null>(null);
+
+  /** Local turn checkpoints fetched from `refs/gitpulse/turns/` for fallback lookup. */
+  let checkpointEntries = $state<TurnCheckpointSummary[]>([]);
+  let restoringTurn = $state(false);
+  let confirmForceRestore = $state<{ turn: number; refName: string } | null>(null);
+  let lastRestore = $state<{ turn: number; opSnapshotSeq: number; opSnapshotRef: string } | null>(null);
+  let undoingRestore = $state(false);
+
+  let statusByPath = $derived.by(() => {
+    const map = new Map<string, { staged: boolean; unstaged: boolean; conflicted: boolean }>();
+    for (const entry of statusEntries) {
+      const prev = map.get(entry.path) ?? { staged: false, unstaged: false, conflicted: false };
+      if (entry.is_staged) prev.staged = true;
+      else prev.unstaged = true;
+      if (entry.is_conflicted) prev.conflicted = true;
+      map.set(entry.path, prev);
+    }
+    return map;
+  });
+
+  let stagedCount = $derived.by(() => {
+    let count = 0;
+    for (const info of statusByPath.values()) {
+      if (info.staged) count += 1;
+    }
+    return count;
+  });
+
+  function normalizePath(path: string | null | undefined): string {
+    return (path ?? "").replace(/[\\/]+$/, "");
+  }
+
+  async function refreshLocalState(): Promise<void> {
+    if (!root) return;
+    const targetRoot = root;
+    try {
+      const next = await invoke<FileStatus[]>("cmd_get_status", { repoPath: targetRoot });
+      if (root === targetRoot) {
+        statusEntries = Array.isArray(next) ? next : [];
+        statusLoaded = true;
+      }
+    } catch {
+      // Leave statusLoaded as-is if the repo is temporarily unavailable.
+    }
+    try {
+      const list = await listTurnCheckpoints(targetRoot, 50);
+      if (root === targetRoot) {
+        checkpointEntries = list?.entries ?? [];
+      }
+    } catch {
+      // Checkpoints are best-effort; inline timeline refs still work.
+    }
+  }
+
+  function syncCurrentRepoIfMatching(): void {
+    if (!root) return;
+    if (normalizePath(root) === normalizePath($currentRepoPath)) {
+      void repoStore.refresh(root);
+    }
+  }
+
+  $effect(() => {
+    const targetRoot = root;
+    const seq = thread.lastSeq;
+    const turnCount = Object.keys(thread.turnFiles).length;
+    void seq;
+    void turnCount;
+    if (!targetRoot) {
+      statusEntries = [];
+      statusLoaded = false;
+      checkpointEntries = [];
+      return;
+    }
+    untrack(() => {
+      void refreshLocalState();
+    });
+  });
+
+  /** Resolves the checkpoint ref to roll back `shownTurn` (preferring pre-turn `turn_start`). */
+  let shownTurnCheckpointRef = $derived.by(() => {
+    if (wholeThread || !root || shownTurn <= 0) return null;
+    const fromTimeline = thread.turnCheckpoints?.[shownTurn];
+    if (fromTimeline?.startRef) return fromTimeline.startRef;
+    const startNeedle = `mavi turn ${shownTurn} start`;
+    const endNeedle = `mavi turn ${shownTurn} end`;
+    const matchingSession = checkpointEntries.filter(
+      (entry) => !sessionId || !entry.session_id || entry.session_id === sessionId,
+    );
+    const startHit = matchingSession.find(
+      (entry) => entry.event === "turn_start" && entry.label.toLowerCase().includes(startNeedle),
+    );
+    if (startHit) return startHit.ref_name;
+    if (fromTimeline?.endRef) return fromTimeline.endRef;
+    const endHit = matchingSession.find(
+      (entry) => entry.event === "turn_end" && entry.label.toLowerCase().includes(endNeedle),
+    );
+    return endHit?.ref_name ?? null;
+  });
 
   $effect(() => {
     // A new focus from the timeline opens that file and the turn it is in.
@@ -71,8 +221,13 @@
     });
   });
 
+  function turnForPatch(): number | null {
+    return wholeThread ? null : shownTurn;
+  }
+
   function patchKey(change: FileChange): string {
-    return `${sessionId ?? ""}:${change.path}:${change.turns[change.turns.length - 1] ?? 0}`;
+    const scopeKey = wholeThread ? `thread:${change.turns[change.turns.length - 1] ?? 0}` : `turn:${shownTurn}:${liveTurn ? "live" : "done"}`;
+    return `${sessionId ?? ""}:${change.path}:${scopeKey}`;
   }
 
   async function loadPatch(change: FileChange, force = false) {
@@ -83,14 +238,20 @@
     if (!force && current !== undefined) return;
     fetched[key] = "loading";
     try {
-      const diff = await maviClient.fileDiff(sessionId, change.path);
+      const diff = await maviClient.fileDiff(sessionId, change.path, turnForPatch());
       const parsed = parsePatch(diff.patch);
-      fetched[key] = { ...parsed, truncated: diff.truncated };
+      fetched[key] = { ...parsed, rawPatch: diff.patch, truncated: diff.truncated, source: diff.source };
     } catch (e) {
       fetched[key] = {
         error: formatMaviError("diff", { verb: "read", object: "the diff" }, e, { retryable: true }),
       };
     }
+  }
+
+  function createTurnContentLoader(turnNumber: number | null): ((filePath: string) => Promise<string | null>) | null {
+    if (remote || !sessionId) return null;
+    const sid = sessionId;
+    return (filePath: string) => maviClient.turnFileContent(sid, filePath, turnNumber);
   }
 
   function toggle(change: FileChange) {
@@ -143,6 +304,9 @@
 
   async function openInDiff(change: FileChange) {
     if (!(await ensureChangeRepoOpen())) return;
+    if (threadKey && root) {
+      setDiffMaviOrigin(threadKey, root);
+    }
     await repoStore.selectFileDiff(change.path, false);
     repoStore.setActiveTab("history", "diff");
   }
@@ -154,6 +318,136 @@
       await openInPreferredEditor(root, change.path, { line });
     } catch (err) {
       reportEditorFailure(err);
+    }
+  }
+
+  async function runFileGitAction(
+    path: string,
+    action: "stage" | "unstage" | "discard",
+    successLabel: string,
+  ): Promise<void> {
+    if (!root || busyPaths[path]) return;
+    busyPaths = { ...busyPaths, [path]: true };
+    actionError = null;
+    try {
+      if (action === "stage") {
+        await invoke<Guarded<void>>("cmd_stage_file", { repoPath: root, filePath: path });
+      } else if (action === "unstage") {
+        await invoke<Guarded<void>>("cmd_unstage_file", { repoPath: root, filePath: path });
+      } else {
+        await invoke<Guarded<void>>("cmd_discard_changes", { repoPath: root, filePath: path });
+        confirmingDiscardPath = null;
+        fetched = {};
+      }
+      toastStore.success(successLabel);
+      await refreshLocalState();
+      syncCurrentRepoIfMatching();
+    } catch (err) {
+      const msg = formatError(err);
+      actionError = msg;
+      toastStore.error(msg);
+    } finally {
+      const next = { ...busyPaths };
+      delete next[path];
+      busyPaths = next;
+    }
+  }
+
+  async function handleCommit(): Promise<void> {
+    const message = commitMessage.trim();
+    if (!root || !message || stagedCount === 0 || committing) return;
+    committing = true;
+    actionError = null;
+    try {
+      await invoke<Guarded<string>>("cmd_commit", {
+        repoPath: root,
+        message,
+        amend: false,
+        allowSecrets: false,
+      });
+      commitMessage = "";
+      fetched = {};
+      toastStore.success("Committed staged changes.");
+      await refreshLocalState();
+      syncCurrentRepoIfMatching();
+    } catch (err) {
+      const msg = formatError(err);
+      actionError = msg;
+      toastStore.error(msg);
+    } finally {
+      committing = false;
+    }
+  }
+
+  async function handleRestoreTurn(refName: string, targetTurn: number, force = false): Promise<void> {
+    if (!root || restoringTurn) return;
+    restoringTurn = true;
+    actionError = null;
+    try {
+      const restored = await restoreTurnCheckpoint(root, refName, {
+        worktreePath: root,
+        force,
+      });
+      confirmForceRestore = null;
+      lastRestore = {
+        turn: targetTurn,
+        opSnapshotSeq: restored.op_snapshot_seq,
+        opSnapshotRef: restored.op_snapshot_ref,
+      };
+      fetched = {};
+      toastStore.success(`Restored worktree to Turn ${targetTurn} checkpoint.`);
+      await refreshLocalState();
+      syncCurrentRepoIfMatching();
+    } catch (err) {
+      const msg = formatError(err);
+      if (!force && /uncommitted changes|force=true/i.test(msg)) {
+        confirmForceRestore = { turn: targetTurn, refName };
+      } else {
+        actionError = msg;
+        toastStore.error(msg);
+      }
+    } finally {
+      restoringTurn = false;
+    }
+  }
+
+  async function handleUndoRestore(): Promise<void> {
+    if (!root || !lastRestore || undoingRestore) return;
+    undoingRestore = true;
+    actionError = null;
+    const seq = lastRestore.opSnapshotSeq;
+    try {
+      const list = await invoke<OpSnapshotList>("cmd_list_op_snapshots", {
+        repoPath: root,
+        limit: 50,
+      });
+      const snap = list.snapshots.find((s) => s.seq === seq);
+      if (!snap) {
+        throw new Error(`Pre-restore snapshot #${seq} is no longer available.`);
+      }
+      const plan: OpUndoPlan = {
+        seq: snap.seq,
+        expected_refs: snap.refs.map((r) => ({
+          refname: r.refname,
+          expected_oid: r.current_oid,
+        })),
+        confirm_dirty: true,
+      };
+      await invoke<Guarded<OpUndoOutcome>>("cmd_undo_op_snapshot", {
+        repoPath: root,
+        plan,
+      });
+      lastRestore = null;
+      fetched = {};
+      toastStore.success(`Undid restore (snapshot #${seq}).`);
+      await refreshLocalState();
+      syncCurrentRepoIfMatching();
+    } catch (err) {
+      const msg = formatError(err);
+      actionError = msg;
+      toastStore.error(msg);
+    } finally {
+      undoingRestore = false;
     }
   }
 
@@ -179,8 +473,8 @@
     {/if}
     <span class="ml-auto"></span>
     <div class="gp-segmented" role="group" aria-label="Scope">
-      <button class="gp-seg-btn" data-active={!wholeThread} onclick={() => (wholeThread = false)}>Turn</button>
-      <button class="gp-seg-btn" data-active={wholeThread} onclick={() => (wholeThread = true)}>Thread</button>
+      <button type="button" class="gp-seg-btn" data-active={!wholeThread} aria-pressed={!wholeThread} onclick={() => (wholeThread = false)}>Turn</button>
+      <button type="button" class="gp-seg-btn" data-active={wholeThread} aria-pressed={wholeThread} onclick={() => (wholeThread = true)}>Thread</button>
     </div>
     {#if headerActions}
       {@render headerActions()}
@@ -190,15 +484,91 @@
     </button>
   </header>
 
-  {#if !wholeThread && turns.length > 1}
-    <div class="mavi-turns flex gap-1.5 overflow-x-auto" role="group" aria-label="Turn">
-      {#each [...turns].reverse() as t (t)}
-        <button class="gp-chip shrink-0" data-tone={t === shownTurn ? "accent" : "neutral"} onclick={() => (turn = t)}>Turn {t}</button>
-      {/each}
+  {#if !wholeThread && (turns.length > 1 || shownTurnCheckpointRef)}
+    <div class="mavi-turns flex items-center gap-1.5 overflow-x-auto" role="group" aria-label="Turn">
+      {#if turns.length > 1}
+        {#each [...turns].reverse() as t (t)}
+          <button type="button" class="gp-chip shrink-0" data-tone={t === shownTurn ? "accent" : "neutral"} aria-pressed={t === shownTurn} onclick={() => { turn = t; confirmForceRestore = null; }}>Turn {t}</button>
+        {/each}
+      {:else}
+        <span class="text-micro text-textMuted shrink-0">Turn {shownTurn}</span>
+      {/if}
+      {#if shownTurnCheckpointRef && !liveTurn}
+        <button
+          type="button"
+          class="gp-btn ml-auto shrink-0"
+          data-variant="ghost"
+          data-size="sm"
+          data-testid="mavi-restore-turn"
+          disabled={restoringTurn}
+          title={`Restore worktree to before Turn ${shownTurn}`}
+          onclick={() => void handleRestoreTurn(shownTurnCheckpointRef, shownTurn, false)}
+        >
+          <RotateCcw size={11} aria-hidden="true" />
+          <span>{restoringTurn ? "Restoring…" : "Restore turn"}</span>
+        </button>
+      {/if}
     </div>
   {/if}
 
+  {#if confirmForceRestore}
+    <div class="mavi-banner mx-3 mt-2 rounded border border-edge bg-surface px-2.5 py-2 text-meta" data-testid="mavi-restore-confirm">
+      <p class="text-textPrimary">
+        Worktree has uncommitted changes. Overwrite them to restore Turn {confirmForceRestore.turn}? A pre-restore undo snapshot will be saved.
+      </p>
+      <div class="mt-2 flex items-center gap-1.5">
+        <button
+          type="button"
+          class="gp-btn"
+          data-variant="primary"
+          data-size="sm"
+          data-testid="mavi-restore-confirm-force"
+          disabled={restoringTurn}
+          onclick={() => confirmForceRestore && void handleRestoreTurn(confirmForceRestore.refName, confirmForceRestore.turn, true)}
+        >
+          Overwrite &amp; restore
+        </button>
+        <button
+          type="button"
+          class="gp-btn"
+          data-variant="ghost"
+          data-size="sm"
+          onclick={() => (confirmForceRestore = null)}
+        >
+          Cancel
+        </button>
+      </div>
+    </div>
+  {/if}
+
+  {#if lastRestore}
+    <div class="mavi-banner mx-3 mt-2 flex items-center justify-between gap-2 rounded border border-edge bg-surface px-2.5 py-1.5 text-meta" data-testid="mavi-undo-restore-banner">
+      <span class="text-textPrimary truncate">Restored Turn {lastRestore.turn} checkpoint.</span>
+      <button
+        type="button"
+        class="gp-btn shrink-0"
+        data-variant="ghost"
+        data-size="sm"
+        data-testid="mavi-undo-restore"
+        disabled={undoingRestore}
+        onclick={() => void handleUndoRestore()}
+      >
+        <Undo2 size={11} aria-hidden="true" />
+        <span>{undoingRestore ? "Undoing…" : "Undo restore"}</span>
+      </button>
+    </div>
+  {/if}
+
+  {#if actionError}
+    <p class="gp-notice text-meta mx-3 mt-2" data-tone="danger" role="alert">{actionError}</p>
+  {/if}
+
   <div class="flex-1 min-h-0 overflow-y-auto mavi-changes-body">
+    {#if remote}
+      <p class="gp-notice text-micro mx-3 mt-2" data-tone="unknown" data-testid="mavi-ssh-head-fallback-indicator">
+        Remote SSH thread · unattributed diffs use read-only HEAD fallback (per-turn Git trees are local-only).
+      </p>
+    {/if}
     {#if liveTurn && changes.length}
       <p class="text-micro text-textMuted px-3 pt-2.5 pb-1" aria-live="polite">Live: edits appear as the agent makes them; other changes are listed when the turn ends.</p>
     {/if}
@@ -220,37 +590,122 @@
       {#each changes as change (change.path)}
         {@const parts = split(change.path)}
         {@const open = focus === change.path}
+        {@const fileStatus = statusByPath.get(change.path)}
+        {@const isBusy = Boolean(busyPaths[change.path])}
+        {@const showStage = canOpen && (!statusLoaded || Boolean(fileStatus?.unstaged))}
+        {@const showUnstage = canOpen && Boolean(fileStatus?.staged)}
+        {@const showDiscard = canOpen && (!statusLoaded || Boolean(fileStatus?.unstaged))}
         <li class="mavi-file" class:mavi-file-open={open}>
-          <button class="mavi-file-row flex items-center gap-2 w-full text-left" data-path={change.path} aria-expanded={open} onclick={() => toggle(change)}>
-            {#if change.latestState === "proposed"}
-              <ShieldQuestionMark size={13} class="text-warn shrink-0" aria-hidden="true" />
-            {:else if change.latestState === "applying"}
-              <LoaderCircle size={13} class="text-accent shrink-0 animate-spin" aria-hidden="true" />
-            {:else if change.latestState === "denied" || change.latestState === "not_applied"}
-              <Ban size={13} class="text-textMuted shrink-0" aria-hidden="true" />
-            {:else if change.latestState === "failed"}
-              <TriangleAlert size={13} class="text-danger shrink-0" aria-hidden="true" />
-            {:else if change.code?.includes("?") || change.edits.some((e) => e.toolName === "Write" && e.hunks[0]?.oldLines === 0)}
-              <FilePlusCorner size={13} class="text-ok shrink-0" aria-hidden="true" />
-            {:else if change.code?.includes("D")}
-              <FileMinusCorner size={13} class="text-danger shrink-0" aria-hidden="true" />
-            {:else}
-              <FileCodeCorner size={13} class="text-textMuted shrink-0" aria-hidden="true" />
-            {/if}
-            <span class="min-w-0 flex-1 truncate text-xs">
-              <span class="text-textMuted">{parts.dir}</span><span class="text-textPrimary font-medium">{parts.name}</span>
-            </span>
-            {#if STATE_LABEL[change.latestState]}
-              <span class="text-micro shrink-0" class:text-warn={change.latestState === "proposed"} class:text-textMuted={change.latestState !== "proposed"}>{STATE_LABEL[change.latestState]}</span>
-            {/if}
-            {#if change.attributed}
-              {#if change.added || change.removed}
-                <span class="text-meta tabular-nums shrink-0">{#if change.added}<span class="text-ok">+{change.added}</span>{/if} {#if change.removed}<span class="text-danger">−{change.removed}</span>{/if}</span>
+          <div class="mavi-file-row flex items-center gap-1.5">
+            <button
+              type="button"
+              class="flex min-w-0 flex-1 items-center gap-2 text-left"
+              data-path={change.path}
+              aria-expanded={open}
+              onclick={() => toggle(change)}
+            >
+              {#if change.latestState === "proposed"}
+                <ShieldQuestionMark size={13} class="text-warn shrink-0" aria-hidden="true" />
+              {:else if change.latestState === "applying"}
+                <LoaderCircle size={13} class="text-accent shrink-0 animate-spin" aria-hidden="true" />
+              {:else if change.latestState === "denied" || change.latestState === "not_applied"}
+                <Ban size={13} class="text-textMuted shrink-0" aria-hidden="true" />
+              {:else if change.latestState === "failed"}
+                <TriangleAlert size={13} class="text-danger shrink-0" aria-hidden="true" />
+              {:else if change.code?.includes("?") || change.edits.some((e) => e.toolName === "Write" && e.hunks[0]?.oldLines === 0)}
+                <FilePlusCorner size={13} class="text-ok shrink-0" aria-hidden="true" />
+              {:else if change.code?.includes("D")}
+                <FileMinusCorner size={13} class="text-danger shrink-0" aria-hidden="true" />
+              {:else}
+                <FileCodeCorner size={13} class="text-textMuted shrink-0" aria-hidden="true" />
               {/if}
-            {:else}
-              <span class="gp-chip shrink-0" data-tone="unknown" title="Changed during this turn, but no agent edit names it">Other · {describeCode(change.code)}</span>
+              <span class="min-w-0 flex-1 truncate text-xs">
+                <span class="text-textMuted">{parts.dir}</span><span class="text-textPrimary font-medium">{parts.name}</span>
+              </span>
+              {#if STATE_LABEL[change.latestState]}
+                <span class="text-micro shrink-0" class:text-warn={change.latestState === "proposed"} class:text-textMuted={change.latestState !== "proposed"}>{STATE_LABEL[change.latestState]}</span>
+              {/if}
+              {#if fileStatus?.staged}
+                <span class="gp-chip shrink-0" data-kind="label" data-tone="ok">Staged</span>
+              {/if}
+              {#if change.attributed}
+                {#if change.added || change.removed}
+                  <span class="text-meta tabular-nums shrink-0">{#if change.added}<span class="text-ok">+{change.added}</span>{/if} {#if change.removed}<span class="text-danger">−{change.removed}</span>{/if}</span>
+                {/if}
+              {:else}
+                <span class="gp-chip shrink-0" data-tone="unknown" title="Changed during this turn, but no agent edit names it">Other · {describeCode(change.code)}</span>
+              {/if}
+            </button>
+            {#if canOpen}
+              <div class="flex shrink-0 items-center gap-0.5">
+                {#if showStage}
+                  <button
+                    type="button"
+                    class="gp-icon-btn"
+                    data-size="sm"
+                    data-testid="mavi-change-stage"
+                    disabled={isBusy}
+                    title={`Stage ${change.path}`}
+                    aria-label={`Stage ${change.path}`}
+                    onclick={() => void runFileGitAction(change.path, "stage", `Staged ${parts.name}`)}
+                  >
+                    <Plus size={12} aria-hidden="true" />
+                  </button>
+                {/if}
+                {#if showUnstage}
+                  <button
+                    type="button"
+                    class="gp-icon-btn"
+                    data-size="sm"
+                    data-testid="mavi-change-unstage"
+                    disabled={isBusy}
+                    title={`Unstage ${change.path}`}
+                    aria-label={`Unstage ${change.path}`}
+                    onclick={() => void runFileGitAction(change.path, "unstage", `Unstaged ${parts.name}`)}
+                  >
+                    <Minus size={12} aria-hidden="true" />
+                  </button>
+                {/if}
+                {#if showDiscard}
+                  {#if confirmingDiscardPath === change.path}
+                    <button
+                      type="button"
+                      class="gp-btn text-danger"
+                      data-variant="ghost"
+                      data-size="sm"
+                      data-testid="mavi-change-discard-confirm"
+                      disabled={isBusy}
+                      onclick={() => void runFileGitAction(change.path, "discard", `Discarded ${parts.name}`)}
+                    >
+                      Discard
+                    </button>
+                    <button
+                      type="button"
+                      class="gp-btn"
+                      data-variant="ghost"
+                      data-size="sm"
+                      onclick={() => (confirmingDiscardPath = null)}
+                    >
+                      Cancel
+                    </button>
+                  {:else}
+                    <button
+                      type="button"
+                      class="gp-icon-btn"
+                      data-size="sm"
+                      data-testid="mavi-change-discard"
+                      disabled={isBusy}
+                      title={`Discard changes in ${change.path}`}
+                      aria-label={`Discard ${change.path}`}
+                      onclick={() => (confirmingDiscardPath = change.path)}
+                    >
+                      <Trash size={12} aria-hidden="true" />
+                    </button>
+                  {/if}
+                {/if}
+              </div>
             {/if}
-          </button>
+          </div>
           {#if open}
             <div class="mavi-file-body">
               {#if change.attributed}
@@ -261,14 +716,28 @@
                     <span>· {edit.state === "proposed" ? "proposed, waiting for you" : edit.state === "applying" ? "being applied" : edit.state === "not_applied" ? "not applied" : edit.state}</span>
                   </div>
                   {#if edit.hunks.length}
-                    <MaviHunks hunks={edit.hunks} numbered={!edit.fromInput} maxLines={400} />
+                    <EmbeddedDiffViewer
+                      diffText={hunksToUnifiedDiff(change.path, edit.hunks, { numbered: !edit.fromInput })}
+                      filePath={change.path}
+                      numbered={!edit.fromInput}
+                      loadFileContent={edit.fromInput ? null : createTurnContentLoader(edit.turn)}
+                      readOnly
+                    />
                   {:else}
                     <p class="text-meta text-textMuted">No line changes were reported for this call.</p>
                   {/if}
                 {/each}
               {:else}
                 {@const patch = fetched[patchKey(change)]}
-                <p class="text-micro text-textMuted mt-2 mb-1.5">Changed during this turn outside the agent's edit tools: a command it ran, a formatter, or another program. Shown against HEAD.</p>
+                {#if patch && typeof patch === "object" && "source" in patch && patch.source === "turn_tree"}
+                  <p class="text-micro text-textMuted mt-2 mb-1.5">Changed during turn {shownTurn} outside the agent's edit tools (exact turn snapshot).</p>
+                {:else if patch && typeof patch === "object" && "source" in patch && patch.source === "live_tree"}
+                  <p class="text-micro text-textMuted mt-2 mb-1.5">Changed during this live turn outside the agent's edit tools (against turn start).</p>
+                {:else if remote || (patch && typeof patch === "object" && "source" in patch && patch.source === "remote_head")}
+                  <p class="text-micro text-textMuted mt-2 mb-1.5" data-testid="mavi-ssh-patch-fallback-note">Remote SSH thread: read-only diff shown against HEAD.</p>
+                {:else}
+                  <p class="text-micro text-textMuted mt-2 mb-1.5">Changed during this turn outside the agent's edit tools: a command it ran, a formatter, or another program. Shown against HEAD.</p>
+                {/if}
                 {#if patch === "loading" || patch === undefined}
                   <p class="text-meta text-textMuted">Reading the change…</p>
                 {:else if "error" in patch}
@@ -280,9 +749,15 @@
                 {:else if patch.binary}
                   <p class="text-meta text-textMuted">A binary file changed.</p>
                 {:else if patch.hunks.length === 0}
-                  <p class="text-meta text-textMuted">{change.code?.trim() ? "No textual difference against HEAD." : "The file matches HEAD again."}</p>
+                  <p class="text-meta text-textMuted">{change.code?.trim() ? "No textual difference in this snapshot." : "The file matches its baseline again."}</p>
                 {:else}
-                  <MaviHunks hunks={patch.hunks} maxLines={400} />
+                  <EmbeddedDiffViewer
+                    diffText={patch.rawPatch}
+                    filePath={change.path}
+                    truncated={patch.truncated}
+                    loadFileContent={patch.source === "remote_head" ? null : createTurnContentLoader(turnForPatch())}
+                    readOnly
+                  />
                   {#if patch.truncated}<p class="text-micro text-textMuted mt-1.5">The patch was cut at 256 KiB.</p>{/if}
                 {/if}
               {/if}
@@ -326,6 +801,42 @@
       {/each}
     </ul>
   </div>
+
+  {#if canOpen}
+    <footer class="mavi-changes-foot shrink-0" data-testid="mavi-changes-commit-footer">
+      <div class="flex items-center justify-between text-micro text-textMuted mb-1.5">
+        <span>{stagedCount > 0 ? `${stagedCount} staged file${stagedCount === 1 ? "" : "s"}` : "Stage files to commit"}</span>
+      </div>
+      <form
+        class="flex items-center gap-1.5"
+        onsubmit={(e) => {
+          e.preventDefault();
+          void handleCommit();
+        }}
+      >
+        <input
+          type="text"
+          class="min-w-0 flex-1 rounded border border-edge bg-background px-2 py-1 text-xs text-textPrimary placeholder:text-textMuted focus:border-accent focus:outline-none"
+          data-testid="mavi-commit-input"
+          placeholder="Commit message…"
+          aria-label="Commit message"
+          bind:value={commitMessage}
+          disabled={committing}
+        />
+        <button
+          type="submit"
+          class="gp-btn shrink-0"
+          data-variant="primary"
+          data-size="sm"
+          data-testid="mavi-commit-submit"
+          disabled={committing || stagedCount === 0 || !commitMessage.trim()}
+        >
+          <Check size={12} aria-hidden="true" />
+          <span>{committing ? "Committing…" : "Commit"}</span>
+        </button>
+      </form>
+    </footer>
+  {/if}
 </aside>
 
 <style>
@@ -344,8 +855,13 @@
   .mavi-changes-body {
     padding-bottom: 12px;
   }
+  .mavi-changes-foot {
+    padding: 8px 12px 10px;
+    border-top: 1px solid var(--gp-edge-soft);
+    background: rgb(var(--c-surface) / 0.7);
+  }
   .mavi-file-row {
-    padding: 7px 12px;
+    padding: 7px 10px 7px 12px;
     transition: background-color var(--gp-dur-instant) var(--gp-ease-effect);
   }
   .mavi-file-row:hover {

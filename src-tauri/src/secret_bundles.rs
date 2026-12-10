@@ -8,7 +8,7 @@
 //!
 //! # Security Invariants
 //! 1. **Fail-closed crypto-audit gate**: All bundle creation, decryption, and
-//!    re-key operations call [`crate::remote::config::evaluate_crypto_audit_gate`]
+//!    re-key operations call [`crate::remote::config::evaluate_secret_bundle_crypto_audit_gate`]
 //!    and fail closed by default until external audit sign-off closes `[T-11]`.
 //! 2. **Zero plaintext keys or `.env` files written to disk**: Device X25519 and
 //!    Ed25519 private keys live strictly in the native OS keychain; decrypted
@@ -21,7 +21,7 @@
 //! 4. **Zero secret leakage**: [`ResolvedSecretEnv`] redacts all values in
 //!    `Debug` output, and errors never include secret values or private keys.
 
-use crate::remote::config::{evaluate_crypto_audit_gate, CryptoAuditGateError};
+use crate::remote::config::{evaluate_secret_bundle_crypto_audit_gate, CryptoAuditGateError};
 use crate::secitem::GenericPasswords;
 use ed25519_dalek::SigningKey as EdSigningKey;
 use serde::{Deserialize, Serialize};
@@ -461,7 +461,7 @@ pub(crate) fn encrypt_dotenv_bundle(
     trust_store: &LocalRecipientTrustStore,
     allow_unreviewed_crypto: bool,
 ) -> Result<PathBuf, SecretBundleError> {
-    evaluate_crypto_audit_gate(allow_unreviewed_crypto)?;
+    evaluate_secret_bundle_crypto_audit_gate(allow_unreviewed_crypto)?;
     let manifest = load_recipients_manifest(repo_root)?;
     if manifest.recipients.is_empty() {
         return Err(SecretBundleError::Protocol(
@@ -508,7 +508,7 @@ pub(crate) fn decrypt_bundle_for_session(
     trust_store: &LocalRecipientTrustStore,
     allow_unreviewed_crypto: bool,
 ) -> Result<ResolvedSecretEnv, SecretBundleError> {
-    evaluate_crypto_audit_gate(allow_unreviewed_crypto)?;
+    evaluate_secret_bundle_crypto_audit_gate(allow_unreviewed_crypto)?;
     let manifest = load_recipients_manifest(repo_root)?;
     let path = bundle_path(repo_root, bundle_name)?;
     let bytes = read_bounded_regular_file(&path)?;
@@ -550,7 +550,7 @@ pub(crate) fn rekey_bundle(
     trust_store: &LocalRecipientTrustStore,
     allow_unreviewed_crypto: bool,
 ) -> Result<PathBuf, SecretBundleError> {
-    evaluate_crypto_audit_gate(allow_unreviewed_crypto)?;
+    evaluate_secret_bundle_crypto_audit_gate(allow_unreviewed_crypto)?;
     let manifest = load_recipients_manifest(repo_root)?;
     if manifest.recipients.is_empty() {
         return Err(SecretBundleError::Protocol(
@@ -607,7 +607,7 @@ pub(crate) fn rekey_all_bundles(
     trust_store: &LocalRecipientTrustStore,
     allow_unreviewed_crypto: bool,
 ) -> Result<Vec<PathBuf>, SecretBundleError> {
-    evaluate_crypto_audit_gate(allow_unreviewed_crypto)?;
+    evaluate_secret_bundle_crypto_audit_gate(allow_unreviewed_crypto)?;
     let secrets_dir = repo_root.join(SECRETS_DIR_REL_PATH);
     let entries = match std::fs::read_dir(&secrets_dir) {
         Ok(rd) => rd,

@@ -1,5 +1,6 @@
 import { describe, expect, it } from "vitest";
 import {
+  coverageCommandMode,
   coverageCommandsAreCumulative,
   coverageFamilyRunLabel,
   coverageFamilyViews,
@@ -52,9 +53,14 @@ describe("suggestedCoverageCommands", () => {
       "go -C backend/go_orchestrator test ./... -coverprofile=coverage.out",
       "npm run test:coverage",
       "./gradlew test jacocoTestReport",
+      ".\\gradlew test jacocoTestReport",
       "mvn verify",
+      ".\\mvnw verify",
       "swift test --enable-code-coverage",
+      "llvm-cov export -format=lcov -instr-profile=.build/debug/codecov/default.profdata .build/debug/AppPackageTests.xctest",
       "dart test --coverage=coverage",
+      "dart run coverage:format_coverage --lcov --in=coverage --out=coverage/lcov.info --packages=.dart_tool/package_config.json --report-on=lib",
+      'dotnet test --collect:"XPlat Code Coverage" --results-directory TestResults',
     ];
     for (const command of commands) {
       const tokenized = tokenizeCommand(command);
@@ -403,13 +409,91 @@ describe("coverageFamilyViews (one decision point)", () => {
     expect(ready.commands).toEqual([".venv/bin/python -m pytest --cov --cov-report=xml"]);
   });
 
-  it("offers nothing for a family that already has a report", () => {
-    const [view] = coverageFamilyViews([
-      family({ family: "go", found: true, tool_ready: true, suggested_commands: ["go test ./..."] }),
-    ]);
+  it("retains the regeneration pipeline for a found family while keeping it out of missingCoveragePipelines and commandChips", () => {
+    const status = family({
+      family: "go",
+      found: true,
+      tool_ready: true,
+      command_mode: "all",
+      suggested_commands: ["go test ./..."],
+    });
+    const [view] = coverageFamilyViews([status]);
     expect(view.found).toBe(true);
-    expect(view.pipeline).toBeNull();
+    expect(view.pipeline).not.toBeNull();
+    expect(view.pipeline?.mode).toBe("all");
+    expect(view.pipeline?.steps).toEqual([
+      { family: "go", kind: "generate", command: "go test ./..." },
+    ]);
     expect(view.commands).toEqual([]);
+    expect(missingCoveragePipelines([status])).toEqual([]);
+  });
+
+  it("honors explicit command_mode and hides standalone command chips for multi-step sequential pipelines", () => {
+    const [nativeView] = coverageFamilyViews([
+      family({
+        family: "native",
+        found: false,
+        tool_ready: true,
+        command_mode: "all",
+        suggested_commands: [
+          "cmake -S . -B build-gitpulse-coverage -DCMAKE_BUILD_TYPE=Debug",
+          "cmake --build build-gitpulse-coverage",
+          "ctest --test-dir build-gitpulse-coverage --output-on-failure",
+          "gcovr -r . build-gitpulse-coverage --lcov build-gitpulse-coverage/lcov.info",
+        ],
+      }),
+    ]);
+    expect(nativeView.pipeline?.mode).toBe("all");
+    expect(nativeView.commands).toEqual([]);
+
+    const [swiftView] = coverageFamilyViews([
+      family({
+        family: "swift",
+        found: false,
+        tool_ready: true,
+        command_mode: "all",
+        suggested_commands: [
+          "swift test --enable-code-coverage",
+          "llvm-cov export -format=lcov -instr-profile=.build/debug/codecov/default.profdata .build/debug/AppPackageTests.xctest",
+        ],
+      }),
+    ]);
+    expect(swiftView.pipeline?.mode).toBe("all");
+    expect(swiftView.commands).toEqual([]);
+
+    const [dartView] = coverageFamilyViews([
+      family({
+        family: "dart",
+        found: false,
+        tool_ready: true,
+        command_mode: "all",
+        suggested_commands: [
+          "dart test --coverage=coverage",
+          "dart run coverage:format_coverage --lcov --in=coverage --out=coverage/lcov.info --packages=.dart_tool/package_config.json --report-on=lib",
+        ],
+      }),
+    ]);
+    expect(dartView.pipeline?.mode).toBe("all");
+    expect(dartView.commands).toEqual([]);
+    expect(coverageCommandMode(dartView.status)).toBe("all");
+
+    const [jsView] = coverageFamilyViews([
+      family({
+        family: "javascript",
+        found: false,
+        tool_ready: true,
+        command_mode: "first_success",
+        suggested_commands: [
+          "npx --no-install vitest run --coverage",
+          "npx --no-install jest --coverage",
+        ],
+      }),
+    ]);
+    expect(jsView.pipeline?.mode).toBe("first_success");
+    expect(jsView.commands).toEqual([
+      "npx --no-install vitest run --coverage",
+      "npx --no-install jest --coverage",
+    ]);
   });
 
   it("survives hostile family payloads without inventing an offer", () => {

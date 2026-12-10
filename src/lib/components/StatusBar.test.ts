@@ -81,12 +81,16 @@ describe("StatusBar", () => {
     for (const surface of ["fleet", "agents", "tasks"] as const) {
       interfaceStore.setGlobalSurface(surface);
       try {
-        expect(bar(), surface).not.toContain("data-manvi-chip");
+        const rendered = bar();
+        expect(rendered, surface).not.toContain("data-manvi-chip");
+        expect(rendered, surface).not.toContain('data-testid="statusbar-spend-hud"');
       } finally {
         interfaceStore.setGlobalSurface("repository");
       }
     }
-    expect(bar()).toContain("data-manvi-chip");
+    const repoRendered = bar();
+    expect(repoRendered).toContain("data-manvi-chip");
+    expect(repoRendered).toContain('data-testid="statusbar-spend-hud"');
   });
 
   it("drops the pill with the bar when it is hidden", () => {

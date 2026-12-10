@@ -7,6 +7,7 @@ import { familyFromCommonDir } from "./repoFamily";
 import { hasUnstagedChanges } from "../files/fileStatus";
 import { WATCH_UNKNOWN } from "./watchState";
 import { IDLE_OPERATION } from "./operation";
+import type { RemoteBranchPagination } from "../branches/types";
 import type { FileStatus, OpenRepoTab, RepoSession, RepoState, InternalState } from "./storeTypes";
 
 /**
@@ -31,6 +32,8 @@ export function emptyProjected(): RepoState {
     groupColors: [],
     currentPath: null,
     branches: [],
+    branchCounts: null,
+    remoteBranchPagination: {},
     tags: [],
     currentBranch: null,
     defaultBranch: null,
@@ -68,6 +71,8 @@ export function emptyProjected(): RepoState {
     stashFailed: false,
     stashTruncated: false,
     tagsTruncated: false,
+    tagsTotalCount: 0,
+    tagsLoadingMore: false,
     tagsFailed: false,
     watch: WATCH_UNKNOWN,
     fetchedAt: null,
@@ -86,6 +91,8 @@ export function createSession(
     commonDir: extras.commonDir ?? null,
     pinned: tab.pinned,
     branches: extras.branches ?? [],
+    branchCounts: extras.branchCounts ?? null,
+    remoteBranchPagination: extras.remoteBranchPagination ?? {},
     tags: extras.tags ?? [],
     currentBranch: extras.currentBranch ?? null,
     defaultBranch: extras.defaultBranch ?? null,
@@ -130,6 +137,8 @@ export function createSession(
     stashFailed: extras.stashFailed ?? false,
     stashTruncated: extras.stashTruncated ?? false,
     tagsTruncated: extras.tagsTruncated ?? false,
+    tagsTotalCount: extras.tagsTotalCount ?? (extras.tags?.length ?? 0),
+    tagsLoadingMore: extras.tagsLoadingMore ?? false,
     tagsFailed: extras.tagsFailed ?? false,
     watch: extras.watch ?? WATCH_UNKNOWN,
     fetchedAt: extras.fetchedAt ?? null,
@@ -289,6 +298,7 @@ function projectTab(
 const NONE: never[] = [];
 Object.freeze(NONE);
 const NO_SECTIONS: Record<string, string> = Object.freeze({});
+const NO_REMOTE_PAGINATION: Record<string, RemoteBranchPagination> = Object.freeze({});
 
 function projectRest(
   internal: InternalState,
@@ -308,6 +318,8 @@ function projectRest(
     groupColors: internal.workspace.groupColors ?? NONE,
     currentPath: active?.path ?? null,
     branches: active?.branches ?? NONE,
+    branchCounts: active?.branchCounts ?? null,
+    remoteBranchPagination: active?.remoteBranchPagination ?? NO_REMOTE_PAGINATION,
     tags: active?.tags ?? NONE,
     currentBranch: active?.currentBranch ?? null,
     defaultBranch: active?.defaultBranch ?? null,
@@ -345,6 +357,8 @@ function projectRest(
     stashFailed: active?.stashFailed ?? false,
     stashTruncated: active?.stashTruncated ?? false,
     tagsTruncated: active?.tagsTruncated ?? false,
+    tagsTotalCount: active?.tagsTotalCount ?? 0,
+    tagsLoadingMore: active?.tagsLoadingMore ?? false,
     tagsFailed: active?.tagsFailed ?? false,
     watch: active?.watch ?? WATCH_UNKNOWN,
     fetchedAt: active?.fetchedAt ?? null,

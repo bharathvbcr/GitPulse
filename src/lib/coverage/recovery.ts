@@ -36,7 +36,8 @@ export interface CoverageRecovery {
    * percentage over part of the repository.
    */
   mode: "all" | "first_success";
-  limitation: CoverageLimitation;
+  /** What was narrowed by recovery, or null when the full suite still ran. */
+  limitation: CoverageLimitation | null;
   /** One sentence stating what was retried and what it cost. */
   note: string;
 }
@@ -87,6 +88,11 @@ export interface RecoveryContext {
   goModules?: readonly string[];
   /** Whether the scan's module search was cut short by a bound. */
   goModulesPartial?: boolean;
+  /**
+   * Whether the Python `coverage` tool is available for a non-mutating
+   * `coverage run -m pytest` fallback when `pytest-cov` is missing.
+   */
+  pythonCoverageAvailable?: boolean;
 }
 
 /** Strips a trailing `:<line>` from a `path:line` locator. */
@@ -96,6 +102,35 @@ function withoutLineNumber(locator: string): string {
 
 function runsPytest(argv: readonly string[]): boolean {
   return argv.some((arg) => arg === "pytest" || arg.endsWith("/pytest"));
+}
+
+function runsCoverage(argv: readonly string[]): boolean {
+  const first = argv[0] ?? "";
+  if (first === "coverage" || first.endsWith("/coverage")) return true;
+  return argv[1] === "-m" && argv[2] === "coverage";
+}
+
+function stripPytestCovFlags(args: readonly string[]): string[] {
+  const cleaned: string[] = [];
+  for (let i = 0; i < args.length; i += 1) {
+    const arg = args[i];
+    if (
+      arg === "--cov-report" ||
+      arg === "--cov-config" ||
+      arg === "--cov-fail-under"
+    ) {
+      const next = args[i + 1];
+      if (next !== undefined && !next.startsWith("-")) {
+        i += 1;
+      }
+      continue;
+    }
+    if (arg === "--cov" || arg.startsWith("--cov=") || arg.startsWith("--cov-")) {
+      continue;
+    }
+    cleaned.push(arg);
+  }
+  return cleaned;
 }
 
 function runsGo(argv: readonly string[]): boolean {
@@ -171,6 +206,35 @@ export function planCoverageRecovery(
       mode: "all",
       limitation: { kind: "scoped_to_modules", modules, partial },
       note: `Retried per Go module (${modules.join(", ")}): the repository root is not a module, so \`go test ./...\` couldn't run there. This coverage covers only those modules.${capped}`,
+    };
+  }
+
+  if (cause.kind === "pytest_cov_missing") {
+    if (!context.pythonCoverageAvailable || !runsPytest(argv) || runsCoverage(argv)) {
+      return null;
+    }
+    let runArgv: string[];
+    let xmlArgv: string[];
+    if (argv[1] === "-m" && argv[2] === "pytest") {
+      const python = argv[0];
+      const rest = stripPytestCovFlags(argv.slice(3));
+      runArgv = [python, "-m", "coverage", "run", "-m", "pytest", ...rest];
+      xmlArgv = [python, "-m", "coverage", "xml"];
+    } else if (argv[0] === "pytest" || argv[0].endsWith("/pytest")) {
+      const rest = stripPytestCovFlags(argv.slice(1));
+      runArgv = ["coverage", "run", "-m", "pytest", ...rest];
+      xmlArgv = ["coverage", "xml"];
+    } else {
+      return null;
+    }
+    return {
+      steps: [
+        { argv: runArgv, command: formatArgv(runArgv) },
+        { argv: xmlArgv, command: formatArgv(xmlArgv) },
+      ],
+      mode: "all",
+      limitation: null,
+      note: "Retried with `coverage run -m pytest` and `coverage xml`: `pytest-cov` is not installed in this environment, so `--cov` was not recognized.",
     };
   }
 

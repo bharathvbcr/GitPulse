@@ -26,7 +26,7 @@ export function maviQuitRisks(
   return records
     .filter((record) => {
       const phase = summaryOf(record)?.phase;
-      return phase === "working" || phase === "approval";
+      return phase === "working" || phase === "approval" || phase === "rate_limited";
     })
     .map((record) => {
       const queued = queuedOf(record);

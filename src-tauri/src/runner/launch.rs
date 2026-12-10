@@ -119,8 +119,8 @@ pub fn agent_flags(
 }
 
 /// How long `start.sh` waits for the Mac's sign-in before it gives up. Longer
-/// than the Mac's own delivery bound (20 s), so a delivery in progress wins.
-pub const MAC_SIGNIN_WAIT_SECS: u32 = 30;
+/// than the Mac's own delivery bound (90 s), so a delivery in progress wins.
+pub const MAC_SIGNIN_WAIT_SECS: u32 = 120;
 
 /// The variable that makes Claude Code strip credentials from the subprocesses
 /// it starts (Bash commands, hooks, stdio MCP servers). Set with the Mac's
@@ -338,6 +338,8 @@ mod tests {
             login_path: "/usr/local/bin:/usr/bin".into(),
             claude_version: None,
             claude_signed_in: None,
+            waylode_ptyd: None,
+            devmap: None,
         }
     }
 
@@ -1085,5 +1087,14 @@ mod tests {
             .expect("unset first");
         assert!(unset < mac.find("exec 3<>").unwrap() && unset < mac.find("IFS= read").unwrap());
         assert!(mac.find("WL_PROMPT=").unwrap() < unset);
+    }
+
+    #[test]
+    fn mac_signin_wait_secs_is_120_and_embedded_in_start_script() {
+        assert_eq!(MAC_SIGNIN_WAIT_SECS, 120);
+        let mac =
+            start_script(&scrub_tools(), SID, "claude", &[], false, SignIn::MacToken).unwrap();
+        assert!(mac.contains("sleep 120;"), "{mac}");
+        assert!(mac.contains("after 120 seconds."), "{mac}");
     }
 }

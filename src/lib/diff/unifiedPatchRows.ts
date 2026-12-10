@@ -6,7 +6,12 @@
  * arbitrarily large multi-file patches in linear time.
  */
 
-import type { ExpandedUnifiedDiffHunk, UnifiedDiffLine, UnifiedPatchFile } from "./unifiedPatch";
+import type {
+  ExpandedUnifiedDiffHunk,
+  UnifiedDiffLine,
+  UnifiedLinePosition,
+  UnifiedPatchFile,
+} from "./unifiedPatch";
 import type { ReviewComment, ReviewCommentSide } from "./reviewComments";
 import type { PullRequestReviewThread } from "../github/types";
 
@@ -14,16 +19,24 @@ export const SOFT_LINE_LIMIT = 400;
 export const LINE_CHUNK_SIZE = 400;
 
 export interface DraftCommentAnchor {
+  fileKey: string;
   filePath: string;
-  lineNumber: number;
+  startLine: number;
+  endLine: number;
   side: ReviewCommentSide;
   snippet: string;
+  /** First and last selected rows (hunk/line indexes) of a Shift-click range. */
+  startPos: UnifiedLinePosition;
+  endPos: UnifiedLinePosition;
+  /** Row the composer renders under: the last line of the range. */
   rowKey: string;
 }
 
 export interface CommentIndexes {
-  /** Comments keyed by `${filePath}:${side}:${lineNumber}` for O(1) lookup. */
+  /** Comments covering `${filePath}:${side}:${lineNumber}` (every line of a range) for O(1) lookup. */
   byLine: Map<string, ReviewComment[]>;
+  /** Comments keyed by their range's last line: each renders once, under that line. */
+  anchoredAt: Map<string, ReviewComment[]>;
   /** Total comment count keyed by `filePath` for O(1) header badge lookup. */
   byFile: Map<string, number>;
 }
@@ -35,6 +48,7 @@ export function lineCommentKey(filePath: string, side: ReviewCommentSide, lineNu
 /** Builds O(1) per-line and per-file comment lookup maps in a single pass. */
 export function buildCommentIndexes(comments: readonly ReviewComment[]): CommentIndexes {
   const byLine = new Map<string, ReviewComment[]>();
+  const anchoredAt = new Map<string, ReviewComment[]>();
   const byFile = new Map<string, number>();
 
   for (const comment of comments) {
@@ -43,6 +57,13 @@ export function buildCommentIndexes(comments: readonly ReviewComment[]): Comment
     const end = Math.max(start, Math.floor(comment.endLine));
     // Guard against pathological multi-million-line ranges while covering all normal selections.
     const cappedEnd = Math.min(end, start + 1_000);
+    const anchorKey = lineCommentKey(comment.filePath, comment.side, end);
+    const anchored = anchoredAt.get(anchorKey);
+    if (anchored) {
+      anchored.push(comment);
+    } else {
+      anchoredAt.set(anchorKey, [comment]);
+    }
     for (let line = start; line <= cappedEnd; line += 1) {
       const k = lineCommentKey(comment.filePath, comment.side, line);
       const bucket = byLine.get(k);
@@ -54,7 +75,7 @@ export function buildCommentIndexes(comments: readonly ReviewComment[]): Comment
     }
   }
 
-  return { byLine, byFile };
+  return { byLine, anchoredAt, byFile };
 }
 
 export type PatchDisplayRow =
@@ -324,7 +345,7 @@ export function flattenPatchDisplayRows(options: FlattenPatchRowsOptions): Patch
         }
 
         if (lineNum > 0) {
-          const lineComments = commentIndexes.byLine.get(
+          const lineComments = commentIndexes.anchoredAt.get(
             lineCommentKey(file.path, side, lineNum),
           );
           if (lineComments) {

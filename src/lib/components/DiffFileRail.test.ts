@@ -432,6 +432,97 @@ describe("DiffHistoryGraph", () => {
     expect(scoped).toContain('id="sidebar-graph-a1b2c3d4e5f6"');
     expect(scoped).not.toContain('id="diff-history-');
   });
+
+  it("renders four mutually exclusive zero-row states outside the hidden scroller", () => {
+    const loadingBody = render(DiffHistoryGraph, {
+      props: historyProps({ rows: [], isLoading: true }),
+    }).body;
+    expect(loadingBody).toContain("data-diff-history-loading");
+    expect(loadingBody).toContain('aria-busy="true"');
+    expect(loadingBody).not.toContain("No commits loaded yet.");
+    expect(loadingBody).not.toContain("No commits yet");
+
+    const errorBody = render(DiffHistoryGraph, {
+      props: historyProps({ rows: [], error: "git log failed", onRetry: () => {} }),
+    }).body;
+    expect(errorBody).toContain("data-diff-history-error");
+    expect(errorBody).toContain('role="alert"');
+    expect(errorBody).toContain("git log failed");
+    expect(errorBody).toContain("Try again");
+    expect(errorBody).not.toContain("data-diff-history-loading");
+    expect(errorBody).not.toContain("No commits match the filters");
+
+    const filteredBody = render(DiffHistoryGraph, {
+      props: historyProps({ rows: [], hasActiveFilter: true, onClearFilter: () => {} }),
+    }).body;
+    expect(filteredBody).toContain("data-diff-history-filtered-empty");
+    expect(filteredBody).toContain("No commits match the filters");
+    expect(filteredBody).toContain("Clear filters");
+    expect(filteredBody).not.toContain("data-diff-history-error");
+
+    const emptyBody = render(DiffHistoryGraph, {
+      props: historyProps({ rows: [] }),
+    }).body;
+    expect(emptyBody).toContain("data-diff-history-empty");
+    expect(emptyBody).toContain("No commits yet");
+    expect(emptyBody).not.toContain("Clear filters");
+    expect(emptyBody).not.toContain("No commits loaded yet.");
+  });
+
+  it("renders non-zero-row store errors outside the scroller footer without duplicating loadError", () => {
+    const body = render(DiffHistoryGraph, {
+      props: historyProps({ error: "refresh failed", loadError: "refresh failed", onRetry: () => {} }),
+    }).body;
+    expect(body).toContain("data-diff-history-stale-error");
+    expect(body).toContain('role="alert"');
+    expect(body).toContain("Couldn't load commits. refresh failed");
+    expect(body).toContain("Try again");
+    expect(body.indexOf("data-diff-history-stale-error")).toBeLessThan(body.indexOf('role="listbox"'));
+    expect(body).not.toContain("Couldn't load older history.");
+  });
+
+  it("renders loading skeleton, error alert with Try again, filtered-empty with Clear filters, and true-empty via HistoryPaneStatus", () => {
+    const loading = render(DiffHistoryGraph, {
+      props: historyProps({ rows: [], isLoading: true }),
+    }).body;
+    expect(loading).toContain('role="status"');
+    expect(loading).toContain("data-skeleton-shown");
+    expect(loading).not.toContain("No commits loaded yet.");
+
+    const failed = render(DiffHistoryGraph, {
+      props: historyProps({ rows: [], error: "git rev-list failed", onRetry: () => {} }),
+    }).body;
+    expect(failed).toContain('role="alert"');
+    expect(failed).toContain("Couldn't load commits.");
+    expect(failed).toContain("git rev-list failed");
+    expect(failed).toContain("Try again");
+
+    const filteredEmpty = render(DiffHistoryGraph, {
+      props: historyProps({ rows: [], hasActiveFilter: true, onClearFilter: () => {} }),
+    }).body;
+    expect(filteredEmpty).toContain("No commits match the filters");
+    expect(filteredEmpty).toContain("Clear filters");
+
+    const trueEmpty = render(DiffHistoryGraph, {
+      props: historyProps({ rows: [], hasActiveFilter: false }),
+    }).body;
+    expect(trueEmpty).toContain("No commits yet");
+    expect(trueEmpty).not.toContain("Clear filters");
+  });
+});
+
+describe("CommitGraphRail state propagation", () => {
+  const railSource = readFileSync(new URL("./CommitGraphRail.svelte", import.meta.url), "utf8");
+
+  it("forwards graphStore loading/error (retry replays errorRequest) and filterStore active state with retry and clear callbacks", () => {
+    expect(railSource).toContain("$graphStore.isLoading");
+    expect(railSource).toContain("$graphStore.error");
+    expect(railSource).toContain('$filterStore.searchQuery.trim() !== "" || Boolean($filterStore.selectedBranch)');
+    expect(railSource).toContain("graphStore.retry(");
+    expect(railSource).toContain("filterStore.clear()");
+    expect(railSource).toContain("onRetry={retryLoad}");
+    expect(railSource).toContain("onClearFilter={clearFilter}");
+  });
 });
 
 describe("DiffFileRail resize handle", () => {

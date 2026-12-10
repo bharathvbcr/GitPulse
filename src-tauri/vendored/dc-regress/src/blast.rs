@@ -44,7 +44,7 @@ use crate::change::{
     WHOLE_FILE_END_LINE,
 };
 use crate::history;
-use crate::{BlobIdentity, CodeGraph, ConeEntry, GraphSymbol, Unavailable};
+use crate::{BlobIdentity, CodeGraph, ConeEntry, GraphSymbol, Unavailable, WalkCompleteness};
 
 /// How far the inbound walk goes by default.
 ///
@@ -603,15 +603,16 @@ fn blast_change_inner<G: CodeGraph>(
     // with an empty `files` list, reporting that a change which demonstrably
     // touched a file had touched none. The roll-up is below every branch now,
     // so there is no second path for it to be forgotten on.
-    let (reached, walk_incomplete) = if seed_names.is_empty() {
-        (Vec::new(), false)
+    let (reached, walk_completeness) = if seed_names.is_empty() {
+        (Vec::new(), WalkCompleteness::Complete)
     } else {
         graph.impacted(&seed_names, depth)
     };
-    if walk_incomplete {
+    if let WalkCompleteness::Incomplete { reason } = walk_completeness {
         unavailable.push(Unavailable::ImpactIncomplete {
             depth,
             reached: reached.len(),
+            reason,
         });
     }
 
@@ -619,13 +620,17 @@ fn blast_change_inner<G: CodeGraph>(
     let files = roll_up_files(&impacted, &ordered, &changed_paths);
     let mut modules = roll_up_modules(&files);
 
-    let (tests, tests_incomplete) = if seed_names.is_empty() {
-        (Vec::new(), false)
+    let (tests, tests_completeness) = if seed_names.is_empty() {
+        (Vec::new(), WalkCompleteness::Complete)
     } else {
         graph.affected_tests(&seed_names, depth)
     };
-    if tests_incomplete {
-        unavailable.push(Unavailable::AffectedTestsIncomplete { found: tests.len() });
+    let tests_incomplete = tests_completeness.is_incomplete();
+    if let WalkCompleteness::Incomplete { reason } = tests_completeness {
+        unavailable.push(Unavailable::AffectedTestsIncomplete {
+            found: tests.len(),
+            reason,
+        });
     }
 
     annotate_test_signals(

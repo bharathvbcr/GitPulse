@@ -45,6 +45,7 @@ mod queue_driver;
 pub(crate) mod rate_governor;
 mod receipts;
 mod reconcile;
+mod refine;
 pub(crate) mod retention;
 pub mod review;
 mod send_to_agent;
@@ -764,6 +765,9 @@ impl WorkbenchState {
         if method == "runs.prepare_managed" {
             return terminal_launch::prepare_managed(self, input);
         }
+        if method == "runs.prepare_mavi" {
+            return terminal_launch::prepare_mavi(self, input);
+        }
         if method == "runs.launch_managed" {
             return managed_run::launch(self, input);
         }
@@ -775,6 +779,9 @@ impl WorkbenchState {
         }
         if method == "runs.bind_terminal_thread" {
             return terminal_launch::bind_terminal_thread(self, input);
+        }
+        if method == "runs.bind_mavi_thread" {
+            return terminal_launch::bind_mavi_thread(self, input);
         }
         if method == "runs.cancel" {
             return terminal_launch::cancel(self, input);
@@ -904,29 +911,20 @@ impl WorkbenchState {
         if method == "proposals.apply" {
             return self.with_store(|store| intake::apply_refinement(store, input));
         }
-        // Refinement is grounded in the repository's code index, so Manvi is
-        // told which root: the host's resolution of the open repository, never
-        // the sidecar's working directory.
+        // Refinement runs natively in Waylode over in-process dc_store, native
+        // Rust DevMap (crate::codeintel), and Manvi's work.assist.complete.
         if method == "enhancements.refine" {
-            let (root, rest) = intake::refine_split(input)?;
-            let HostControl {
-                mut params,
-                selection,
-            } = generation_input(method, &rest)?;
-            params["repo_root"] = json!(root);
-            return self.worker_call("work.enhancements.refine", params, selection);
+            return refine::run(self, input);
         }
-        // Which tasks to start next is Manvi's ranking of the open board; this
-        // only names the ask. It reads and never writes the board.
+        // Which tasks to start next is ranked natively over batched dc_store
+        // queries; pure read-only and never writes the board.
         if method == "tasks.suggest" {
-            let params = suggest::params(input)?;
-            return self.worker_call_current("work.tasks.suggest", params);
+            return self.with_store(|store| suggest::run(store, input));
         }
-        // A reviewable priority proposal. Manvi reads the board and returns
-        // the diff; this does not write. Accepted rows go through items.put.
+        // A reviewable priority proposal computed natively over batched
+        // dc_store queries; proposal-only. Accepted rows go through items.put.
         if method == "tasks.organize" {
-            let params = organize::params(input)?;
-            return self.worker_call_current("work.tasks.organize", params);
+            return self.with_store(|store| organize::run(store, input));
         }
         if matches!(
             method,

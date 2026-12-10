@@ -78,13 +78,38 @@ describe("parseTagList", () => {
     expect(parseTagList({ tags: [{ name: 1, commit_id: "x" }], truncated: false }).failed).toBe(true);
   });
 
-  it("carries the truncated flag through", () => {
+  it("carries the truncated flag and total_count through", () => {
     const parsed = parseTagList({
       tags: [{ name: "v9", commit_id: "def" }],
       truncated: true,
+      total_count: 512,
     });
     expect(parsed.failed).toBe(false);
     expect(parsed.truncated).toBe(true);
+    expect(parsed.total_count).toBe(512);
     expect(parsed.tags[0].message).toBeNull();
+  });
+
+  it("defaults absent total_count to the slice length and fails closed when invalid", () => {
+    const legacy = parseTagList({
+      tags: [{ name: "v1", commit_id: "abc" }],
+      truncated: false,
+    });
+    expect(legacy.failed).toBe(false);
+    expect(legacy.total_count).toBe(1);
+
+    expect(parseTagList({ tags: [], truncated: false, total_count: -1 }).failed).toBe(true);
+    expect(parseTagList({ tags: [], truncated: false, total_count: 1.5 }).failed).toBe(true);
+    expect(parseTagList({ tags: [], truncated: false, total_count: "10" }).failed).toBe(true);
+    expect(
+      parseTagList({
+        tags: [
+          { name: "v1", commit_id: "a" },
+          { name: "v2", commit_id: "b" },
+        ],
+        truncated: false,
+        total_count: 1,
+      }).failed,
+    ).toBe(true);
   });
 });

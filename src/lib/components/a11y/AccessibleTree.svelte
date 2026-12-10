@@ -22,6 +22,7 @@
     windowFromOffsets,
   } from "../../sidebar/rowWindow";
   import VirtualList from "../VirtualList.svelte";
+  import type { VirtualWindow } from "../../dom/virtualWindow";
 
   export interface TreeItemMeta {
     id: string;
@@ -33,8 +34,20 @@
   }
 
   interface Props {
-    /** Flattened tree items to virtualize. */
-    items: readonly T[];
+    /** Flattened tree items to virtualize. Omit when the rows are windowed (`itemCount` + `itemAt`). */
+    items?: readonly T[];
+    /**
+     * Total row count for a windowed tree whose rows are fetched a window at a
+     * time. With it, `itemAt` resolves each index and an index not yet fetched
+     * renders `placeholder` (still outside any `role="treeitem"`).
+     */
+    itemCount?: number;
+    /** Resolves a row by index for a windowed tree. */
+    itemAt?: (index: number) => T | undefined;
+    /** Called with the visible window, so a windowed tree can fetch the rows it needs. */
+    onWindowChange?: (win: VirtualWindow, viewportHeight: number) => void;
+    /** Rendered for a windowed index whose row has not landed yet. */
+    placeholder?: Snippet;
     /** Accessible name for the `role="tree"` viewport. */
     ariaLabel: string;
     /** Active descendant `id` for `aria-activedescendant` on `role="tree"`. */
@@ -96,7 +109,11 @@
   }
 
   let {
-    items,
+    items = [],
+    itemCount,
+    itemAt,
+    onWindowChange,
+    placeholder,
     ariaLabel,
     activeItemId,
     key,
@@ -156,7 +173,7 @@
       ? loading
       : isError && error
         ? error
-        : items.length === 0 && empty
+        : (itemCount ?? items.length) === 0 && empty
           ? empty
           : null,
   );
@@ -173,7 +190,9 @@
     </div>
   {:else}
     <VirtualList
-      {items}
+      items={itemCount === undefined ? items : undefined}
+      {itemCount}
+      {onWindowChange}
       {rowHeight}
       {customWindow}
       {overscan}
@@ -192,8 +211,11 @@
       onScrollerFocus={onfocus}
     >
       {#snippet row(item, index)}
-        {#if item !== undefined}
-          {@render renderRow(item, index, treeAttrs(item, index))}
+        {@const resolved = item !== undefined ? item : itemAt?.(index)}
+        {#if resolved !== undefined}
+          {@render renderRow(resolved, index, treeAttrs(resolved, index))}
+        {:else if placeholder}
+          {@render placeholder()}
         {/if}
       {/snippet}
     </VirtualList>

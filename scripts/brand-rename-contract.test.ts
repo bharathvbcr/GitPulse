@@ -35,7 +35,10 @@ describe("scripts/brand-rename.mjs contract", () => {
       ["src-tauri/src/tool_config.rs", 'PathBuf::from(base).join("GitPulse")'],
       ["src-tauri/src/logging.rs", 'PathBuf::from(home).join("Library").join("Logs").join("GitPulse")'],
       ["src-tauri/src/alerts/stress.rs", 'place: Some("GitPulse".into())'],
-      ["src/lib/ui/copy/sentenceCase.ts", 'export const PROPER_NOUNS = ["GitPulse"];'],
+      [
+        "src-tauri/src/workbench/verification_driver_measure.rs",
+        'real_home().join("Application Support").join("GitPulse")',
+      ],
     ] as const) {
       const scan = readerRanges(snippet, kindOf(path), path);
       expect(scan.ranges, path).toEqual([]);

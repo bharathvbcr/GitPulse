@@ -293,6 +293,70 @@ impl CollisionMemo {
         }
     }
 
+    /// Repo-wide collision scan for `repo_path`, reusing the shared worktree
+    /// listing memo and status cells while younger than `self.ttl`, bounded by
+    /// `deadline`.
+    ///
+    /// Positive overlapping worktrees (and dirty shared worktrees) are re-read
+    /// fresh before being returned so stale memory never reports a false
+    /// positive. File claims are attached via [`super::attach_file_claims`].
+    pub(crate) fn risk_repo_wide(
+        &self,
+        repo_path: &str,
+        observation: &live_sessions::Observation,
+        deadline: Option<&worktree::ScanDeadline>,
+    ) -> MemoizedCollision {
+        let key = memo_key(repo_path);
+        let oldest = AtomicU64::new(0);
+        let (mut risk, list_age) =
+            self.assemble_repo_wide(&key, repo_path, observation, deadline, &oldest, &[]);
+
+        // A failure beside a listing served from memory may be the listing
+        // itself being out of date (unless the scan deadline already expired).
+        if !risk.ok
+            && list_age > Duration::ZERO
+            && !deadline.is_some_and(worktree::ScanDeadline::expired)
+        {
+            self.lists.forget(&key);
+            risk = self
+                .assemble_repo_wide(&key, repo_path, observation, deadline, &oldest, &[])
+                .0;
+        }
+
+        // Fail-closed collision honesty: never serve a positive file overlap
+        // (or dirty shared worktree) from memory without re-reading every
+        // named worktree fresh. Loop in case a fresh read reveals a newly
+        // contending party that was previously read from memory.
+        const MAX_REFRESH_ROUNDS: usize = 4;
+        let mut refreshed: Vec<String> = Vec::new();
+        for _ in 0..MAX_REFRESH_ROUNDS {
+            let mut next = contended_worktrees(&risk);
+            next.retain(|path| !refreshed.contains(path));
+            if next.is_empty() {
+                break;
+            }
+            refreshed.extend(next);
+            refreshed.sort_unstable();
+            refreshed.dedup();
+            risk = self
+                .assemble_repo_wide(&key, repo_path, observation, deadline, &oldest, &refreshed)
+                .0;
+        }
+        let unrefreshed = contended_worktrees(&risk)
+            .into_iter()
+            .any(|path| !refreshed.contains(&path));
+        if unrefreshed {
+            risk = empty_collisions("collision refresh did not settle across changing worktrees");
+        }
+
+        super::attach_file_claims(&mut risk, repo_path, None);
+
+        MemoizedCollision {
+            risk,
+            age_ms: oldest.load(Ordering::Relaxed),
+        }
+    }
+
     /// The worktree listing of `repo_path` (`key` is its canonical path) and
     /// its age: from memory while younger than the TTL, else read now. The
     /// one owner of the listing memo, for the collision scan and the insights
@@ -376,6 +440,51 @@ impl CollisionMemo {
             list_age,
         )
     }
+
+    fn assemble_repo_wide(
+        &self,
+        key: &str,
+        repo_path: &str,
+        observation: &live_sessions::Observation,
+        deadline: Option<&worktree::ScanDeadline>,
+        oldest: &AtomicU64,
+        refresh: &[String],
+    ) -> (CollisionRisk, Duration) {
+        let ttl = self.ttl;
+        let (listed, list_age) = self.listing(key, repo_path);
+        oldest.fetch_max(list_age.as_millis() as u64, Ordering::Relaxed);
+        let list = match listed {
+            Ok(list) => list,
+            Err(error) => return (empty_collisions(error.into_message()), list_age),
+        };
+        let read = |path: &str, read_deadline: Option<&worktree::ScanDeadline>| -> PathsRead {
+            let now = Instant::now();
+            let read = if refresh.iter().any(|named| named == path) {
+                read_cancel::without_reuse(|| changed_paths_since(path, read_deadline, now))?
+            } else {
+                let not_before = now.checked_sub(ttl).unwrap_or(now);
+                read_cancel::with_reuse_unchanged(|| {
+                    changed_paths_since(path, read_deadline, not_before)
+                })?
+            };
+            oldest.fetch_max(read.age.as_millis() as u64, Ordering::Relaxed);
+            Ok((read.paths, read.truncated))
+        };
+        let live = live_in(observation, &list);
+        (
+            collision_from_list_reading(
+                &list,
+                &live,
+                deadline,
+                &read,
+                CollisionScope {
+                    focus: None,
+                    involving: None,
+                },
+            ),
+            list_age,
+        )
+    }
 }
 
 /// The key a repository's memory is kept under: its common git directory when
@@ -403,7 +512,51 @@ pub(super) fn shared() -> &'static CollisionMemo {
 /// is young enough. Only the running app calls this: a hook process has no
 /// memory between calls, so for it this would be the unmemoized scan.
 pub fn collision_for_path_memoized(repo_path: &str, path: &str) -> MemoizedCollision {
-    shared().risk_for_path(repo_path, path, &live_sessions::observe())
+    let (observation, obs_age) = live_sessions::observe_cached(TTL);
+    let mut memoized = shared().risk_for_path(repo_path, path, &observation);
+    memoized.age_ms = memoized.age_ms.max(obs_age.as_millis() as u64);
+    memoized
+}
+
+/// [`super::collision_risk`], answered from the app's memory where it is young
+/// enough and bounded by [`super::SNAPSHOT_DEADLINE`].
+///
+/// Validates repository trust before consulting any memoized listing or status
+/// cells. Reuses the shared live-session observation cache, worktree listing
+/// memo, and status cells within [`TTL`]. Any positive overlap is re-read fresh
+/// from the named worktrees before being returned, and file claims are attached.
+pub fn collision_risk_memoized(repo_path: &str) -> MemoizedCollision {
+    let canonical = match crate::engine::git_cli::validate_repo_git_safe(repo_path) {
+        Ok(path) => path.to_string_lossy().into_owned(),
+        Err(err) => {
+            return MemoizedCollision {
+                risk: empty_collisions(err.into_message()),
+                age_ms: 0,
+            };
+        }
+    };
+    let (observation, obs_age) = live_sessions::observe_cached(TTL);
+    let clock = worktree::ScanDeadline::after(Instant::now(), super::SNAPSHOT_DEADLINE);
+    let mut memoized = shared().risk_repo_wide(&canonical, &observation, Some(&clock));
+    memoized.age_ms = memoized.age_ms.max(obs_age.as_millis() as u64);
+    memoized
+}
+
+fn contended_worktrees(risk: &CollisionRisk) -> Vec<String> {
+    let mut contended: Vec<String> = risk
+        .items
+        .iter()
+        .flat_map(|item| item.worktrees.iter().map(|party| party.path.clone()))
+        .chain(
+            risk.shared_worktrees
+                .iter()
+                .filter(|shared| shared.scanned && !shared.files.is_empty())
+                .map(|shared| shared.path.clone()),
+        )
+        .collect();
+    contended.sort_unstable();
+    contended.dedup();
+    contended
 }
 
 #[cfg(test)]
@@ -552,5 +705,132 @@ mod tests {
             assert_eq!(worker.join().unwrap(), Ok(1));
         }
         assert_eq!(fills.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn repo_wide_memoized_scan_reuses_warm_cache_respects_deadline_and_rereads_positives() {
+        use crate::engine::process::spawn_log::spawns_in;
+        use crate::engine::worktree::status_reads::{self, StatusBackend};
+        use crate::test_support::{git_in, git_repo};
+
+        let repo_dir = git_repo();
+        let repo = repo_dir.path().canonicalize().expect("canonical repo");
+        std::fs::write(repo.join("seed.txt"), "seed").expect("seed");
+        git_in(&repo, &["add", "seed.txt"]);
+        git_in(&repo, &["commit", "-m", "seed"]);
+
+        let linked = tempfile::tempdir().expect("linked worktrees");
+        let root = linked.path().canonicalize().expect("canonical root");
+        let wt1 = root.join("wt-1");
+        let wt2 = root.join("wt-2");
+        git_in(
+            &repo,
+            &["worktree", "add", "-b", "b1", &wt1.to_string_lossy()],
+        );
+        git_in(
+            &repo,
+            &["worktree", "add", "-b", "b2", &wt2.to_string_lossy()],
+        );
+        std::fs::write(wt1.join("own1.txt"), "one").expect("dirty wt1");
+        std::fs::write(wt2.join("own2.txt"), "two").expect("dirty wt2");
+
+        let dirs = [repo.clone(), wt1.clone(), wt2.clone()];
+        let repo_str = repo.to_string_lossy().into_owned();
+        let memo = CollisionMemo::new(Duration::from_secs(30));
+        let observation = Vec::new();
+        let generous = worktree::ScanDeadline::after(Instant::now(), Duration::from_secs(30));
+
+        // 1. Warm the listing and status cells on a clean (non-overlapping) repo.
+        let first = memo.risk_repo_wide(&repo_str, &observation, Some(&generous));
+        assert!(first.risk.ok, "{:?}", first.risk.error);
+        assert_eq!(first.risk.scanned_worktrees, 3);
+        assert_eq!(first.risk.overlapping_files, 0);
+
+        // 2. A repeat scan within TTL reuses both the listing and status cells (0 reads).
+        let marks: Vec<(usize, usize)> = dirs
+            .iter()
+            .map(|dir| (spawns_in(dir).len(), status_reads::in_dir(dir).len()))
+            .collect();
+        let warm = memo.risk_repo_wide(&repo_str, &observation, Some(&generous));
+        assert!(warm.risk.ok, "{:?}", warm.risk.error);
+        assert_eq!(warm.risk.overlapping_files, 0);
+        let worktree_spawns: usize = dirs
+            .iter()
+            .zip(&marks)
+            .flat_map(|(dir, (spawn_mark, _))| spawns_in(dir)[*spawn_mark..].to_vec())
+            .filter(|argv| argv.iter().any(|arg| arg == "worktree"))
+            .count();
+        let status_spawns: usize = dirs
+            .iter()
+            .zip(&marks)
+            .map(|(dir, (spawn_mark, read_mark))| {
+                let cli = spawns_in(dir)[*spawn_mark..]
+                    .iter()
+                    .filter(|argv| argv.iter().any(|arg| arg == "status"))
+                    .count();
+                let gix = status_reads::in_dir(dir)[*read_mark..]
+                    .iter()
+                    .filter(|(backend, _)| *backend == StatusBackend::Gix)
+                    .count();
+                cli + gix
+            })
+            .sum();
+        assert_eq!(
+            (worktree_spawns, status_spawns),
+            (0, 0),
+            "warm repo-wide scan must reuse listing and status cells"
+        );
+
+        // 3. An expired ScanDeadline cuts off unscanned worktrees and reports !ok.
+        let expired = worktree::ScanDeadline::after(Instant::now(), Duration::ZERO);
+        let cut = memo.risk_repo_wide(&repo_str, &observation, Some(&expired));
+        assert!(!cut.risk.ok, "expired deadline must not report ok");
+        assert_eq!(cut.risk.scanned_worktrees, 0);
+        assert_eq!(cut.risk.unscanned_worktrees, 3);
+
+        // 4. Positive overlap: introduce overlap on seed.txt, warm it, then verify
+        // a repeat call re-reads the contended worktrees rather than trusting memory.
+        std::fs::write(wt1.join("seed.txt"), "edit 1").expect("contend wt1");
+        std::fs::write(wt2.join("seed.txt"), "edit 2").expect("contend wt2");
+        let fresh_memo = CollisionMemo::new(Duration::from_secs(30));
+        // Force fresh status reads to populate cells with the overlap.
+        let _ = worktree::changed_paths_since(&wt1.to_string_lossy(), None, Instant::now());
+        let _ = worktree::changed_paths_since(&wt2.to_string_lossy(), None, Instant::now());
+        let overlap = fresh_memo.risk_repo_wide(&repo_str, &observation, Some(&generous));
+        assert!(overlap.risk.ok, "{:?}", overlap.risk.error);
+        assert_eq!(overlap.risk.overlapping_files, 1);
+
+        // Now clear the overlap on disk in wt2 while cells are still warm:
+        // the positive re-read must detect the clean state and report 0 overlaps.
+        git_in(&wt2, &["checkout", "--", "seed.txt"]);
+        let marks_pos: Vec<(usize, usize)> = dirs
+            .iter()
+            .map(|dir| (spawns_in(dir).len(), status_reads::in_dir(dir).len()))
+            .collect();
+        let rechecked = fresh_memo.risk_repo_wide(&repo_str, &observation, Some(&generous));
+        assert!(rechecked.risk.ok, "{:?}", rechecked.risk.error);
+        assert_eq!(
+            rechecked.risk.overlapping_files, 0,
+            "positive hit must re-read contended worktrees before reporting overlap"
+        );
+        let reread_statuses: usize = dirs
+            .iter()
+            .zip(&marks_pos)
+            .map(|(dir, (spawn_mark, read_mark))| {
+                let cli = spawns_in(dir)[*spawn_mark..]
+                    .iter()
+                    .filter(|argv| argv.iter().any(|arg| arg == "status"))
+                    .count();
+                let gix = status_reads::in_dir(dir)[*read_mark..]
+                    .iter()
+                    .filter(|(backend, _)| *backend == StatusBackend::Gix)
+                    .count();
+                cli + gix
+            })
+            .sum();
+        assert!(
+            reread_statuses >= 2,
+            "contended worktrees must be freshly re-read (got {reread_statuses})"
+        );
     }
 }

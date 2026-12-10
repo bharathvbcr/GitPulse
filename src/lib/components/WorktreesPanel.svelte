@@ -18,7 +18,7 @@
   import Skeleton from "./Skeleton.svelte";
   import { worktreeSetupNotices, type WorktreeHooksPreview, type WorktreeInfo, type WorktreeRouteInfo } from "../branches/types";
   import { toastStore } from "../stores/toastStore";
-  import type { TaskScope, TaskView } from "../tasks/types";
+  import type { TaskLeasesView, TaskScope } from "../tasks/types";
   import { loadWorktreeTasks } from "../tasks/bindings";
   import { loadTaskScopes } from "../tasks/scopes";
   import { invoke } from "../ipc/invoke";
@@ -78,7 +78,7 @@
    * bound: every mutation inside it is then judged against that task's planned
    * files rather than against no plan at all.
    */
-  let taskView = $state<TaskView | null>(null);
+  let taskView = $state<TaskLeasesView | null>(null);
   let bindings = $state<Record<string, string | null>>({});
   /**
    * Why a worktree's binding could not be read, keyed by path. A row listed
@@ -93,6 +93,7 @@
   let isLoading = $state(false);
   let error = $state<string | null>(null);
   let isCreating = $state(false);
+  let removeConfirmPath = $state<string | null>(null);
   let removingPath = $state<string | null>(null);
   let showAddForm = $state(false);
   let newPath = $state("");
@@ -173,10 +174,10 @@
   let forkConfirmPath = $state<string | null>(null);
   let forkingPath = $state<string | null>(null);
   let forkTarget: MutationTarget | null = null;
-  let forkTimer: ReturnType<typeof setTimeout> | null = null;
-  /** Rows with a lock or unlock in flight: a second click waits for the first, whose answer decides which one it is. */
-  const locking = new Set<string>();
-  let mergeTimer: ReturnType<typeof setTimeout> | null = null;
+  /** Rows with a lock or unlock in flight: reactive so the lock button disables while IPC runs. */
+  let lockingPaths = $state<Set<string>>(new Set());
+  let isPruning = $state(false);
+  let syncingPaths = $state<Set<string>>(new Set());
   let aiSummaries = $state<Record<string, string>>({});
   let loadingSummaries = $state<Record<string, boolean>>({});
   let batchSelected = $state<Set<string>>(new Set());
@@ -189,7 +190,9 @@
 
   const dirtyQueue = $derived(dirtyReviewQueue(worktrees));
   const dirtyQueueIndex = $derived(
-    dirtyQueue.findIndex((wt) => wt.path === $currentRepoPath),
+    dirtyQueue.findIndex(
+      (wt) => $currentRepoPath !== null && sameRepo(wt.path, $currentRepoPath, { caseInsensitive: isCaseInsensitiveFs() }),
+    ),
   );
   const eligibleLand = $derived(eligibleLandWorktrees(worktrees));
   /**
@@ -199,7 +202,15 @@
    * poll: the panel reloads on the same triggers it always did.
    */
   let liveRuns = $state<TaskRun[]>([]);
-  let confirmTimer: ReturnType<typeof setTimeout> | null = null;
+
+  function clearArmedConfirms() {
+    removeConfirmPath = null;
+    removeTarget = null;
+    mergeConfirmPath = null;
+    mergeTarget = null;
+    forkConfirmPath = null;
+    forkTarget = null;
+  }
 
   // Load trigger keyed on the real dependencies: the active repository and
   // its hydration epoch, both compared by value, so the store's other
@@ -220,20 +231,10 @@
       // A load that outlives its repo/generation must not apply: the next
       // effect run (or unmount) cancels it here, and load() re-checks below.
       inflight?.cancel();
-      // Disarm any pending removal confirm; it must not leak across repos.
-      if (confirmTimer !== null) clearTimeout(confirmTimer);
-      confirmTimer = null;
+      // Disarm any pending confirmations; they must not leak across repos.
+      clearArmedConfirms();
       removingPath = null;
-      removeTarget = null;
-      mergeTarget = null;
-      if (mergeTimer !== null) clearTimeout(mergeTimer);
-      mergeTimer = null;
-      mergeConfirmPath = null;
       mergingPath = null;
-      forkTarget = null;
-      if (forkTimer !== null) clearTimeout(forkTimer);
-      forkTimer = null;
-      forkConfirmPath = null;
       forkingPath = null;
     };
   });
@@ -279,11 +280,13 @@
       hooksPreview = null;
       hooksError = null;
       hooksBusy = false;
-      forkTarget = null;
-      if (forkTimer !== null) clearTimeout(forkTimer);
-      forkTimer = null;
-      forkConfirmPath = null;
+      clearArmedConfirms();
+      removingPath = null;
+      mergingPath = null;
       forkingPath = null;
+      lockingPaths = new Set();
+      syncingPaths = new Set();
+      isPruning = false;
       batchSelected = new Set();
       batchConfirm = false;
       batchBusy = false;
@@ -327,7 +330,7 @@
    */
   async function loadTaskState(repo: string, list: WorktreeInfo[], guard: AsyncGuard) {
     try {
-      const view = await invoke<TaskView>("cmd_task_view", { repoPath: repo });
+      const view = await invoke<TaskLeasesView>("cmd_task_view", { repoPath: repo });
       if (!guard.isLive()) return;
       taskView = view;
       taskStateError = null;
@@ -449,11 +452,18 @@
     else toastStore.error(`${what}: ${message}`);
   }
 
+  function withPath(set: Set<string>, path: string, present: boolean): Set<string> {
+    const next = new Set(set);
+    if (present) next.add(path);
+    else next.delete(path);
+    return next;
+  }
+
   async function toggleLock(wt: WorktreeInfo) {
     const target = repoStore.captureTarget();
-    if (!target || locking.has(wt.path)) return;
+    if (!target || lockingPaths.has(wt.path)) return;
     const epoch = tabScope.epoch;
-    locking.add(wt.path);
+    lockingPaths = withPath(lockingPaths, wt.path, true);
     try {
       const outcome = wt.is_locked
         ? await repoStore.unlockWorktree(wt.path, target, true)
@@ -464,21 +474,27 @@
       if (!tabScope.isCurrent(epoch)) return;
       await load();
     } finally {
-      locking.delete(wt.path);
+      if (tabScope.isCurrent(epoch)) lockingPaths = withPath(lockingPaths, wt.path, false);
     }
   }
 
   async function prune() {
     // The repository the click was made in, held across the queue.
     const target = repoStore.captureTarget();
-    if (!target) return;
+    if (!target || isPruning) return;
     const epoch = tabScope.epoch;
-    const outcome = await repoStore.pruneWorktrees(target);
-    if (!reportFailure(outcome, "Couldn't prune worktrees")) return;
-    // `load()` reads the ACTIVE repository; after a switch that is not the
-    // one this prune was for.
-    if (!tabScope.isCurrent(epoch)) return;
-    await load();
+    isPruning = true;
+    try {
+      const outcome = await repoStore.pruneWorktrees(target);
+      if (!reportFailure(outcome, "Couldn't prune worktrees")) return;
+      toastStore.success("Pruned stale worktree metadata.");
+      // `load()` reads the ACTIVE repository; after a switch that is not the
+      // one this prune was for.
+      if (!tabScope.isCurrent(epoch)) return;
+      await load();
+    } finally {
+      if (tabScope.isCurrent(epoch)) isPruning = false;
+    }
   }
 
   async function create() {
@@ -528,98 +544,98 @@
     }
   }
 
-  /** Armed-confirm label; names the discard cost when changes would be lost. */
-  function removeArmTitle(wt: WorktreeInfo): string {
-    if (removingPath !== wt.path) return "Remove this worktree";
-    if (wt.dirty_files === null || wt.dirty_files === undefined) {
-      return "Not scanned for changes — click again to try a clean remove";
+  function armRemove(wt: WorktreeInfo) {
+    if (removingPath !== null) return;
+    if (removeConfirmPath === wt.path) {
+      cancelRemove();
+      return;
     }
-    return wt.dirty_files > 0
-      ? `Discard ${wt.dirty_files} changed files? Click again to remove`
-      : "Click again to remove";
+    const armed = repoStore.captureTarget();
+    if (!armed) return;
+    clearArmedConfirms();
+    removeTarget = armed;
+    removeConfirmPath = wt.path;
+  }
+
+  function cancelRemove() {
+    if (removingPath !== null) return;
+    removeConfirmPath = null;
+    removeTarget = null;
   }
 
   async function remove(wt: WorktreeInfo) {
+    if (removingPath !== null || removeConfirmPath !== wt.path) return;
     const targetPath = wt.path;
-    // Two-step confirm: the first click arms, the second removes. No native
-    // dialog, so the flow stays keyboard-reachable and testable. The arming
-    // timer is tracked so destroy (effect cleanup above) can clear it.
-    if (removingPath !== wt.path) {
-      const armed = repoStore.captureTarget();
-      if (!armed) return;
-      removeTarget = armed;
-      removingPath = wt.path;
-      if (confirmTimer !== null) clearTimeout(confirmTimer);
-      confirmTimer = setTimeout(() => {
-        confirmTimer = null;
-        if (removingPath === wt.path) removingPath = null;
-      }, 4000);
-      return;
-    }
-    removingPath = null;
     const target = removeTarget;
     removeTarget = null;
     if (!target) return;
     const epoch = tabScope.epoch;
+    removingPath = targetPath;
     // --force destroys uncommitted work. An unscanned worktree (null) is
     // not a verified-clean one: never force-remove it. A scanned dirty
     // tree is force-removed only after the armed confirm named the cost.
     const force = typeof wt.dirty_files === "number" && wt.dirty_files > 0;
-    // The trust check can itself fail (the path is no longer a repository): said, not thrown away.
-    let trusted: string | null;
     try {
-      trusted = await repoStore.trustRepo(targetPath);
-    } catch (cause) {
-      return showFailure({ ok: false, cause, error: describeError(cause, "worktrees") }, "Couldn't remove the worktree", epoch);
+      // The trust check can itself fail (the path is no longer a repository): said, not thrown away.
+      let trusted: string | null;
+      try {
+        trusted = await repoStore.trustRepo(targetPath);
+      } catch (cause) {
+        return showFailure({ ok: false, cause, error: describeError(cause, "worktrees") }, "Couldn't remove the worktree", epoch);
+      }
+      if (!trusted) return;
+      // The trust prompt can sit open while the reader goes elsewhere: the
+      // removal runs only in the repository whose row was confirmed, and says so
+      // when that is no longer in front.
+      if (!repoStore.targetIsActive(target)) {
+        toastStore.error("Couldn't remove the worktree. The repository changed while it was waiting; nothing was run.");
+        return;
+      }
+      const outcome = await repoStore.removeWorktree(targetPath, force, target, true);
+      if (!outcome.ok) return showFailure(outcome, "Couldn't remove the worktree", epoch);
+      // The worktree is gone; files that could not be deleted after it are a notice, not a failure.
+      for (const notice of worktreeSetupNotices(outcome.output ?? {}, "remove")) toastStore.warning(notice);
+      // T-F09: a tab on the removed directory is stranded on a deleted path,
+      // active or not. Only the active one used to close; a background tab
+      // stayed open, held a tab slot, and was re-reported by every workspace
+      // sync. Closing the active one activates a surviving neighbor.
+      const stranded = $repoStore.openTabs.find((tab) => tab.path === targetPath);
+      if (stranded) await repoStore.closeTab(stranded.id);
+      if (!repoStore.targetIsActive(target)) return;
+      await load();
+    } finally {
+      if (tabScope.isCurrent(epoch)) {
+        removingPath = null;
+        if (removeConfirmPath === targetPath) removeConfirmPath = null;
+      }
     }
-    if (!trusted) return;
-    // The trust prompt can sit open while the reader goes elsewhere: the
-    // removal runs only in the repository whose row was confirmed, and says so
-    // when that is no longer in front.
-    if (!repoStore.targetIsActive(target)) {
-      toastStore.error("Couldn't remove the worktree. The repository changed while it was waiting; nothing was run.");
-      return;
-    }
-    const outcome = await repoStore.removeWorktree(targetPath, force, target, true);
-    if (!outcome.ok) return showFailure(outcome, "Couldn't remove the worktree", epoch);
-    // The worktree is gone; files that could not be deleted after it are a notice, not a failure.
-    for (const notice of worktreeSetupNotices(outcome.output ?? {}, "remove")) toastStore.warning(notice);
-    // T-F09: a tab on the removed directory is stranded on a deleted path,
-    // active or not. Only the active one used to close; a background tab
-    // stayed open, held a tab slot, and was re-reported by every workspace
-    // sync. Closing the active one activates a surviving neighbor.
-    const stranded = $repoStore.openTabs.find((tab) => tab.path === targetPath);
-    if (stranded) await repoStore.closeTab(stranded.id);
-    if (!repoStore.targetIsActive(target)) return;
-    await load();
   }
 
   function open(wt: WorktreeInfo) {
     void repoStore.openRepo(wt.path);
   }
 
-  async function forkLane(wt: WorktreeInfo) {
-    if (forkingPath === wt.path) return;
-    if (forkConfirmPath !== wt.path) {
-      const armed = repoStore.captureTarget();
-      if (!armed) return;
-      forkTarget = armed;
-      forkConfirmPath = wt.path;
-      if (forkTimer !== null) clearTimeout(forkTimer);
-      forkTimer = setTimeout(() => {
-        forkTimer = null;
-        if (forkConfirmPath === wt.path) {
-          forkConfirmPath = null;
-          forkTarget = null;
-        }
-      }, 4000);
+  function armFork(wt: WorktreeInfo) {
+    if (forkingPath !== null) return;
+    if (forkConfirmPath === wt.path) {
+      cancelFork();
       return;
     }
+    const armed = repoStore.captureTarget();
+    if (!armed) return;
+    clearArmedConfirms();
+    forkTarget = armed;
+    forkConfirmPath = wt.path;
+  }
+
+  function cancelFork() {
+    if (forkingPath !== null) return;
     forkConfirmPath = null;
-    if (forkTimer !== null) {
-      clearTimeout(forkTimer);
-      forkTimer = null;
-    }
+    forkTarget = null;
+  }
+
+  async function forkLane(wt: WorktreeInfo) {
+    if (forkingPath !== null || forkConfirmPath !== wt.path) return;
     const target = forkTarget;
     forkTarget = null;
     if (!target) return;
@@ -710,9 +726,17 @@
         toastStore.warning(`Forked worktree opened, but Claude session fork didn't launch: ${describeError(launchCause, "terminal")}`);
       }
     } finally {
-      if (tabScope.isCurrent(epoch)) forkingPath = null;
+      if (tabScope.isCurrent(epoch)) {
+        forkingPath = null;
+        if (forkConfirmPath === wt.path) forkConfirmPath = null;
+      }
     }
   }
+
+  /** Whether this worktree is the currently active repository checkout. */
+  const isActiveWorktree = $derived((wt: WorktreeInfo) =>
+    $currentRepoPath !== null && sameRepo($currentRepoPath, wt.path, { caseInsensitive: isCaseInsensitiveFs() }),
+  );
 
   /**
    * Whether a tab is already open on this worktree. `openRepo` focuses that
@@ -728,27 +752,28 @@
     !isLoading && !error && worktrees.length > 0 && worktrees.every((wt) => wt.is_main),
   );
 
-  /** Keeps the armed merge confirm open for another few seconds; the squash choice counts as attention. */
-  function holdMergeConfirm(path: string) {
-    if (mergeTimer !== null) clearTimeout(mergeTimer);
-    mergeTimer = setTimeout(() => {
-      mergeTimer = null;
-      if (mergeConfirmPath === path) mergeConfirmPath = null;
-    }, 4000);
+  function armMerge(wt: WorktreeInfo) {
+    if (mergingPath !== null) return;
+    if (mergeConfirmPath === wt.path) {
+      cancelMerge();
+      return;
+    }
+    const armed = repoStore.captureTarget();
+    if (!armed) return;
+    clearArmedConfirms();
+    mergeTarget = armed;
+    mergeConfirmPath = wt.path;
+    mergeSquash = squashesByDefault(wt.branch);
+  }
+
+  function cancelMerge() {
+    if (mergingPath !== null) return;
+    mergeConfirmPath = null;
+    mergeTarget = null;
   }
 
   async function mergeTeardown(wt: WorktreeInfo) {
-    if (mergingPath === wt.path) return;
-    if (mergeConfirmPath !== wt.path) {
-      const armed = repoStore.captureTarget();
-      if (!armed) return;
-      mergeTarget = armed;
-      mergeConfirmPath = wt.path;
-      mergeSquash = squashesByDefault(wt.branch);
-      holdMergeConfirm(wt.path);
-      return;
-    }
-    mergeConfirmPath = null;
+    if (mergingPath !== null || mergeConfirmPath !== wt.path) return;
     const target = mergeTarget;
     mergeTarget = null;
     // The choice the confirmed row was showing. `mergeSquash` belongs to
@@ -804,7 +829,10 @@
       if (!repoStore.targetIsActive(target)) return;
       await load();
     } finally {
-      mergingPath = null;
+      if (tabScope.isCurrent(epoch)) {
+        mergingPath = null;
+        if (mergeConfirmPath === wt.path) mergeConfirmPath = null;
+      }
     }
   }
 
@@ -831,12 +859,18 @@
 
   async function syncCowCaches(wt: WorktreeInfo) {
     const target = repoStore.captureTarget();
-    if (!target) return;
+    if (!target || syncingPaths.has(wt.path)) return;
     const epoch = tabScope.epoch;
-    const outcome = await repoStore.worktreeCowSync(wt.path, target);
-    if (!reportFailure(outcome, "Couldn't sync the build cache")) return;
-    if (!tabScope.isCurrent(epoch)) return;
-    await load();
+    syncingPaths = withPath(syncingPaths, wt.path, true);
+    try {
+      const outcome = await repoStore.worktreeCowSync(wt.path, target);
+      if (!reportFailure(outcome, "Couldn't sync the build cache")) return;
+      toastStore.success(`Synced build cache for ${wt.name}.`);
+      if (!tabScope.isCurrent(epoch)) return;
+      await load();
+    } finally {
+      if (tabScope.isCurrent(epoch)) syncingPaths = withPath(syncingPaths, wt.path, false);
+    }
   }
 
   async function refreshRoutes(wt: WorktreeInfo) {
@@ -945,6 +979,17 @@
 
   function onWorktreeWindowKeydown(event: KeyboardEvent) {
     if (event.defaultPrevented || event.metaKey || event.ctrlKey || event.altKey) return;
+    if (
+      event.key === "Escape" &&
+      (removeConfirmPath !== null || mergeConfirmPath !== null || forkConfirmPath !== null) &&
+      removingPath === null &&
+      mergingPath === null &&
+      forkingPath === null
+    ) {
+      event.preventDefault();
+      clearArmedConfirms();
+      return;
+    }
     if (keymapStore.getState().leaderActive || keymapStore.isLeaderTrigger(event)) return;
     if (!isSurfaceShortcutEligible(panelRoot, event.target)) return;
     if (wtBracketPrefix) {
@@ -1001,6 +1046,65 @@
 
 <svelte:window onkeydown={onWorktreeWindowKeydown} />
 
+{#snippet confirmBar(
+  tone: "danger" | "warn" | "accent",
+  testId: string,
+  message: string,
+  confirmLabel: string,
+  confirmVariant: "danger" | "primary",
+  busy: boolean,
+  onConfirm: () => void,
+  onCancel: () => void,
+  showSquash?: boolean,
+)}
+  <div
+    class="mt-1 rounded-xl bg-surface/80 border px-2 py-1.5 space-y-1.5 {tone === 'danger'
+      ? 'border-danger/35'
+      : tone === 'warn'
+        ? 'border-warn/35'
+        : 'border-accent/35'}"
+    role="status"
+    data-testid={testId}
+  >
+    <div class="text-micro font-semibold {tone === 'danger' ? 'text-danger' : tone === 'warn' ? 'text-warn' : 'text-accent'}">
+      {message}
+    </div>
+    {#if showSquash}
+      <Checkbox
+        label="Squash into one commit"
+        description={MERGE_MODES.find((mode) => mode.mode === "squash")?.detail ?? ""}
+        checked={mergeSquash}
+        onchange={(next) => {
+          mergeSquash = next;
+        }}
+      />
+    {/if}
+    <div class="flex items-center gap-1.5">
+      <button
+        type="button"
+        class="gp-btn"
+        data-size="sm"
+        data-variant={confirmVariant}
+        data-testid="{testId}-btn"
+        disabled={busy}
+        onclick={onConfirm}
+      >
+        {confirmLabel}
+      </button>
+      <button
+        type="button"
+        class="gp-btn"
+        data-size="sm"
+        data-testid="{testId}-cancel"
+        disabled={busy}
+        onclick={onCancel}
+      >
+        Cancel
+      </button>
+    </div>
+  </div>
+{/snippet}
+
 <div bind:this={panelRoot}>
   <div class="gp-label flex items-center justify-between px-2 mb-1">
     <span class="flex items-center gap-1.5">
@@ -1010,12 +1114,23 @@
     <div class="flex items-center gap-1">
       <button
         type="button"
-        onclick={prune}
-        title="Prune stale worktree metadata"
-        aria-label="Prune stale worktree metadata"
-        class="min-w-6 min-h-6 inline-flex items-center justify-center rounded-full hover:bg-surfaceHover hover:text-accent transition-colors"
+        onclick={() => void load()}
+        disabled={isLoading}
+        title={isLoading ? "Refreshing worktrees…" : "Refresh worktrees"}
+        aria-label="Refresh worktrees"
+        class="min-w-6 min-h-6 inline-flex items-center justify-center rounded-full transition-colors {isLoading ? 'opacity-50 cursor-not-allowed' : 'hover:bg-surfaceHover hover:text-accent'}"
       >
-        <Eraser size={11} />
+        <RefreshCw size={11} class={isLoading ? "animate-spin" : ""} />
+      </button>
+      <button
+        type="button"
+        onclick={prune}
+        disabled={isPruning}
+        title={isPruning ? "Pruning stale worktree metadata…" : "Prune stale worktree metadata"}
+        aria-label="Prune stale worktree metadata"
+        class="min-w-6 min-h-6 inline-flex items-center justify-center rounded-full transition-colors {isPruning ? 'opacity-50 cursor-not-allowed' : 'hover:bg-surfaceHover hover:text-accent'}"
+      >
+        <Eraser size={11} class={isPruning ? "animate-pulse" : ""} />
       </button>
       <button
         type="button"
@@ -1147,6 +1262,8 @@
       <ErrorNotice
         message={error}
         retrying={isLoading}
+        retryLabel="Try again"
+        retryTestId="worktrees-retry-btn"
         onRetry={() => void load()}
         onDismiss={() => (error = null)}
         testId="worktrees-panel-error"
@@ -1272,9 +1389,27 @@
     {/if}
     <div class="space-y-0.5">
       {#each worktrees as wt (wt.path)}
+        {@const active = isActiveWorktree(wt)}
+        {@const openTab = hasOpenTab(wt)}
+        {@const isLocking = lockingPaths.has(wt.path)}
+        {@const isSyncing = syncingPaths.has(wt.path)}
+        {@const rowArmedOrBusy =
+          removeConfirmPath === wt.path ||
+          removingPath === wt.path ||
+          mergeConfirmPath === wt.path ||
+          mergingPath === wt.path ||
+          forkConfirmPath === wt.path ||
+          forkingPath === wt.path ||
+          isLocking ||
+          isSyncing}
         <div
-          class="px-2 py-1 rounded-2xl flex flex-col hover:bg-surfaceHover group transition-colors
-            {wt.is_main ? '' : 'ring-1 ring-inset ring-accent/25'}"
+          data-active={active ? "true" : undefined}
+          class="px-2 py-1 rounded-2xl flex flex-col group transition-colors
+            {active
+              ? 'bg-accent/12 ring-1 ring-inset ring-accent/50 hover:bg-accent/16'
+              : wt.is_main
+                ? 'hover:bg-surfaceHover'
+                : 'ring-1 ring-inset ring-accent/25 hover:bg-surfaceHover'}"
         >
          <!--
            Line one is the name's alone; line two carries everything that used
@@ -1303,7 +1438,7 @@
             onclick={() => open(wt)}
             title="{wt.path}\n{wt.branch ?? 'detached'} · {wt.dirty_files === null ? (wt.scan_note ?? 'not scanned') : wt.dirty_files + ' change(s)'}{wt.dirty_files !== null && wt.scan_note ? '\n' + wt.scan_note : ''}"
           >
-            <span class="truncate text-meta font-medium text-textPrimary">{wt.name}</span>
+            <span class="truncate text-meta {active ? 'font-semibold text-accent' : 'font-medium text-textPrimary'}">{wt.name}</span>
             <!-- Glyphs only, never text: the two marks small enough to share
                  line one without taking back what the name just gained. -->
             <span class="ml-auto flex items-center gap-1 shrink-0">
@@ -1320,9 +1455,15 @@
                it up: the same truncation the two-line row was built to end.
                It covers the name's tail only while it is shown, and takes no
                clicks while hidden; Tab still reaches it, which is what shows
-               it to a keyboard. -->
-          <div class="absolute right-0 top-1/2 -translate-y-1/2 flex items-center gap-0.5 rounded-full bg-surfaceHover pl-1 opacity-0 pointer-events-none group-hover:opacity-100 group-hover:pointer-events-auto group-focus-within:opacity-100 group-focus-within:pointer-events-auto">
+               it to a keyboard. When a row is armed or busy, the rail stays
+               visible even after pointer leave. -->
+          <div
+            class="absolute right-0 top-1/2 -translate-y-1/2 flex items-center gap-0.5 rounded-full bg-surfaceHover pl-1 {rowArmedOrBusy
+              ? 'opacity-100 pointer-events-auto'
+              : 'opacity-0 pointer-events-none group-hover:opacity-100 group-hover:pointer-events-auto group-focus-within:opacity-100 group-focus-within:pointer-events-auto'}"
+          >
             <button
+              type="button"
               onclick={() => open(wt)}
               title={hasOpenTab(wt) ? "Show tab" : "Open"}
               aria-label={hasOpenTab(wt) ? `Show the open tab for ${wt.name}` : `Open ${wt.name}`}
@@ -1331,9 +1472,10 @@
               <ExternalLink size={11} />
             </button>
             <button
-              onclick={() => void forkLane(wt)}
+              type="button"
+              onclick={() => armFork(wt)}
               disabled={forkingPath === wt.path}
-              title={forkingPath === wt.path ? "Forking…" : forkConfirmPath === wt.path ? "Click Fork once more to create forked worktree" : "Fork this worktree and its Claude session"}
+              title={forkingPath === wt.path ? "Forking…" : "Fork this worktree and its Claude session"}
               aria-label="Fork {wt.name}"
               data-testid="worktree-fork"
               class="p-0.5 rounded-full {forkingPath === wt.path ? 'opacity-50 cursor-not-allowed' : forkConfirmPath === wt.path ? 'text-accent' : 'hover:bg-surfaceHover hover:text-accent'}"
@@ -1344,7 +1486,8 @@
               <!-- The armed confirm is said once, inline under the row; the
                    button keeps one stable name so it is not described twice. -->
               <button
-                onclick={() => void mergeTeardown(wt)}
+                type="button"
+                onclick={() => armMerge(wt)}
                 disabled={mergingPath === wt.path}
                 title={mergingPath === wt.path ? "Merging…" : "Merge into the default branch and remove this worktree"}
                 aria-label="Merge {wt.name} into the default branch and remove it"
@@ -1353,35 +1496,42 @@
                 <GitMerge size={11} class={mergingPath === wt.path ? "animate-spin" : ""} />
               </button>
               <button
+                type="button"
                 onclick={() => void syncCowCaches(wt)}
-                title="Sync build cache via CoW reflink"
+                disabled={isSyncing}
+                title={isSyncing ? "Syncing build cache…" : "Sync build cache via CoW reflink"}
                 aria-label="Sync build cache"
-                class="p-0.5 rounded-full hover:bg-surfaceHover hover:text-accent"
+                class="p-0.5 rounded-full {isSyncing ? 'opacity-50 cursor-not-allowed' : 'hover:bg-surfaceHover hover:text-accent'}"
               >
-                <RefreshCw size={10} />
+                <RefreshCw size={10} class={isSyncing ? "animate-spin" : ""} />
               </button>
               <button
+                type="button"
                 onclick={() => void toggleLock(wt)}
-                title={wt.is_locked ? "Unlock this worktree" : "Lock this worktree"}
-                aria-label={wt.is_locked ? `Unlock ${wt.name}` : `Lock ${wt.name}`}
-                class="p-0.5 rounded-full hover:bg-surfaceHover hover:text-accent"
+                disabled={isLocking}
+                title={isLocking ? (wt.is_locked ? "Unlocking…" : "Locking…") : wt.is_locked ? "LockOpen this worktree" : "Lock this worktree"}
+                aria-label={wt.is_locked ? `LockOpen ${wt.name}` : `Lock ${wt.name}`}
+                class="p-0.5 rounded-full {isLocking ? 'opacity-50 cursor-not-allowed' : 'hover:bg-surfaceHover hover:text-accent'}"
               >
                 {#if wt.is_locked}
-                  <LockOpen size={11} />
+                  <LockOpen size={11} class={isLocking ? "animate-pulse" : ""} />
                 {:else}
-                  <Lock size={11} />
+                  <Lock size={11} class={isLocking ? "animate-pulse" : ""} />
                 {/if}
               </button>
               <button
-                onclick={() => void remove(wt)}
-                title={removeArmTitle(wt)}
-                aria-label={removeArmTitle(wt)}
-                class="p-0.5 rounded-full {removingPath === wt.path ? 'text-danger' : 'hover:text-danger'}"
+                type="button"
+                onclick={() => armRemove(wt)}
+                disabled={removingPath === wt.path}
+                title={removingPath === wt.path ? "Removing…" : "Remove this worktree"}
+                aria-label="Remove this worktree"
+                class="p-0.5 rounded-full {removingPath === wt.path ? 'opacity-50 cursor-not-allowed text-danger' : removeConfirmPath === wt.path ? 'text-danger' : 'hover:text-danger'}"
               >
-                <Trash size={11} />
+                <Trash size={11} class={removingPath === wt.path ? "animate-pulse" : ""} />
               </button>
             {/if}
             <button
+              type="button"
               onclick={() => void fetchAiSummary(wt)}
               title="Show high-density status & AI summary"
               aria-label="AI summary for {wt.name}"
@@ -1393,7 +1543,7 @@
          </div>
 
          <!--
-           Line two: the branch, the session chips, and the change count.
+           Line two: the active/open state, branch, session chips, and change count.
 
            `overflow-hidden` plus the right-edge fade is load-bearing rather
            than tidiness. The chips are shrink-0, so on a sidebar dragged to
@@ -1408,6 +1558,11 @@
             class="flex-1 min-w-0 flex items-center gap-1 overflow-hidden"
             style="mask-image: linear-gradient(to right, rgb(var(--c-text)) calc(100% - 14px), transparent); -webkit-mask-image: linear-gradient(to right, rgb(var(--c-text)) calc(100% - 14px), transparent);"
           >
+            {#if active}
+              <span class="gp-chip shrink-0" data-tone="accent" data-kind="count" data-testid="worktree-active-badge">active</span>
+            {:else if openTab}
+              <span class="gp-chip shrink-0" data-tone="neutral" data-kind="count" data-testid="worktree-open-badge">open</span>
+            {/if}
             {#if isAgentWorktree(wt.path)}
               {@const kind = agentKind(wt.path)}
               {@const slug = agentSessionSlug(wt.path)}
@@ -1440,29 +1595,7 @@
               class="truncate text-micro font-mono text-textMuted"
             >{wt.branch ?? (wt.is_detached ? wt.head.slice(0, 7) : "")}</span>
           </span>
-          {#if removingPath === wt.path}
-            <!--
-              The armed confirm reads here, under the trash button that armed
-              it, rather than inside the action cluster on line one. There it
-              was a 119px sentence spliced into the same flex line as the
-              name, taking that width from the only item on the line that
-              could give — at the exact moment the reader needs to know which
-              worktree is about to lose work.
-
-              It does not move the button it asks to click again, and did not
-              before either: the cluster is right-anchored and the trash
-              button is its last child, so the button stays pinned to the
-              row's edge. `harness/branches.html` measures that, because line
-              two must not be what finally breaks it.
-            -->
-            <span class="shrink-0 text-micro font-semibold text-danger whitespace-nowrap">
-              {typeof wt.dirty_files === "number" && wt.dirty_files > 0
-              ? `Discard ${wt.dirty_files} changed files?`
-              : wt.dirty_files === null
-                ? "Not scanned — clean remove?"
-                : "Remove?"}
-            </span>
-          {:else if (wt.dirty_files ?? 0) > 0}
+          {#if (wt.dirty_files ?? 0) > 0}
             <button type="button" class="shrink-0 min-h-6 min-w-6 inline-flex items-center justify-center rounded-full px-1.5 py-0.5 text-micro text-warn hover:bg-warn/15"
               title="Preview {wt.dirty_files} uncommitted changes in {wt.path}"
               onclick={() => void repoStore.previewUncommitted(wt.path)}>{wt.dirty_files} changed</button>
@@ -1507,25 +1640,48 @@
             </div>
           {/if}
 
+          {#if removeConfirmPath === wt.path}
+            {@render confirmBar(
+              "danger",
+              "worktree-remove-confirm",
+              typeof wt.dirty_files === "number" && wt.dirty_files > 0
+                ? `Discard ${wt.dirty_files} changed files and remove ${wt.name}?`
+                : wt.dirty_files === null
+                  ? `Not scanned for changes — try a clean remove of ${wt.name}?`
+                  : `Remove ${wt.name} and its directory?`,
+              removingPath === wt.path ? "Removing…" : "Confirm remove",
+              "danger",
+              removingPath !== null,
+              () => void remove(wt),
+              cancelRemove,
+            )}
+          {/if}
+
           {#if mergeConfirmPath === wt.path}
-            <div class="text-micro font-semibold text-warn pt-0.5" role="status">
-              Merge {wt.branch ?? wt.name} into the default branch and remove this worktree? Press merge again to confirm.
-            </div>
-            <Checkbox
-              label="Squash into one commit"
-              description={MERGE_MODES.find((mode) => mode.mode === "squash")?.detail ?? ""}
-              checked={mergeSquash}
-              onchange={(next) => {
-                mergeSquash = next;
-                holdMergeConfirm(wt.path);
-              }}
-            />
+            {@render confirmBar(
+              "warn",
+              "worktree-merge-confirm",
+              `Merge ${wt.branch ?? wt.name} into the default branch and remove this worktree?`,
+              mergingPath === wt.path ? "Merging…" : "Confirm merge",
+              "danger",
+              mergingPath !== null,
+              () => void mergeTeardown(wt),
+              cancelMerge,
+              true,
+            )}
           {/if}
 
           {#if forkConfirmPath === wt.path}
-            <div class="text-micro font-semibold text-accent pt-0.5" role="status" data-testid="worktree-fork-confirm">
-              Fork {wt.branch ?? wt.name} (HEAD, uncommitted changes, and saved Claude conversation) into a new worktree? Click Fork once more to run.
-            </div>
+            {@render confirmBar(
+              "accent",
+              "worktree-fork-confirm",
+              `Fork ${wt.branch ?? wt.name} (HEAD, uncommitted changes, and saved Claude conversation) into a new worktree?`,
+              forkingPath === wt.path ? "Forking…" : "Confirm fork",
+              "primary",
+              forkingPath !== null,
+              () => void forkLane(wt),
+              cancelFork,
+            )}
           {/if}
 
           {#if aiSummaries[wt.path]}
@@ -1588,7 +1744,7 @@
                 <button
                   onclick={() => void unbindTask(wt)}
                   title="Clear this worktree's task binding"
-                  class="gp-btn ml-auto shrink-0 opacity-0 group-hover:opacity-100"
+                  class="gp-btn ml-auto shrink-0 opacity-0 group-hover:opacity-100 group-focus-within:opacity-100"
                   data-variant="ghost"
                   data-size="sm"
                 >unbind</button>

@@ -52,6 +52,7 @@ mockIPC((cmd, args) => {
     case "cmd_stage_file": case "cmd_unstage_file": indexCalls.push({ cmd, ...args }); return guarded;
     case "cmd_discard_changes": discards.push(args); return guarded;
     case "cmd_create_file": writes.push(args); if (holding.has(cmd)) return park(cmd).then(() => guarded); if (args.filePath === "hidden-on-disk.ts") throw { code: "already_exists", message: "'hidden-on-disk.ts' already exists", path: args.filePath }; return guarded;
+    case "cmd_create_dir": writes.push(args); if (holding.has(cmd)) return park(cmd).then(() => guarded); if (args.dirPath === "hidden-dir") throw { code: "already_exists", message: "'hidden-dir' already exists", path: args.dirPath }; return guarded;
     case "cmd_move_path": moves.push(args); if (holding.has(cmd)) return park(cmd).then(() => guarded); if (moveFails) throw new Error("move refused by fixture"); return guarded;
     case "cmd_list_branches": return [{ name: "main", is_current: true, tip_commit_id: "a".repeat(40), is_remote: false, upstream: null, ahead: 0, behind: 0 }];
     case "cmd_list_remotes": case "cmd_list_submodules": return [];
@@ -257,7 +258,7 @@ const press = async (target, key, init = {}) => { target.dispatchEvent(new Keybo
   check("New folder from a folder's menu asks for a folder inside it", () => get(promptState).options.title === "New folder" && get(promptState).options.message === "Create folder in docs/");
   completePrompt("assets");
   await until(() => writes.length === 2, "folder written");
-  check("and creates it by writing a .gitkeep inside it", () => writes[1].filePath === "docs/assets/.gitkeep");
+  check("and creates the real directory without writing .gitkeep", () => writes[1].dirPath === "docs/assets");
   host.querySelector('[aria-label="Actions for docs"]').click(); await tick(); await wait(120);
   menuItem("New file in folder…").click();
   await until(() => get(promptState), "new file in folder prompt"); completePrompt("intro.md");

@@ -397,7 +397,7 @@ pub async fn cmd_collision_risk(
     flights
         .collision_risk
         .run(repo_path.clone(), move || async move {
-            off_thread(move || Ok(crate::insights::collision_risk(&repo_path))).await
+            off_thread(move || Ok(crate::insights::collision_risk_memoized(&repo_path).risk)).await
         })
         .await
 }

@@ -136,6 +136,11 @@ const FACETS: &[Facet] = &[
         title: "Cached forge snapshot",
         description: "Locally cached, secret-redacted pull requests, issues, CI runs, and releases persisted by the Waylode desktop app, with explicit as_of/stale freshness metadata and section-level error flags. Never makes network calls or spawns gh.",
     },
+    Facet {
+        name: "refs",
+        title: "Repository refs",
+        description: "Local branches, remote-tracking branches, tags, configured remotes, and exact ref counts for this repository (bounded first page; use waylode_list_refs to filter or paginate).",
+    },
 ];
 
 /// Server documents that need no repository. These are the whole of
@@ -866,6 +871,7 @@ pub(super) fn repo_facet(facet: &str, repo: &str) -> Result<Value, ReadError> {
             repo, None, None, None
         ))),
         "forge" => forge_snapshot_document(repo, None).map_err(ReadError::Internal),
+        "refs" => super::refs_document(repo).map_err(ReadError::Internal),
         other => Err(ReadError::NotFound(format!(
             "no facet named {other:?}; known: [{}]",
             facet_names().join(", ")
@@ -1130,6 +1136,7 @@ mod tests {
                 "waylode_worktree_switch",
                 "waylode_worktree_isolate",
                 "waylode_worktree_prune",
+                "waylode_worktree_cache_prune",
                 "waylode_worktree_merge",
                 "waylode_worktree_claim",
                 "waylode_worktree_release",
@@ -1650,5 +1657,81 @@ mod tests {
             tool_resp["snapshot"]["pull_requests"][0]["number"], 17,
             "{tool_resp}"
         );
+    }
+
+    #[test]
+    fn refs_resource_template_returns_exact_counts_and_bounded_first_page() {
+        use crate::procguard::LockedSpawn;
+        use std::io::Write;
+        use std::process::{Command, Stdio};
+
+        assert!(
+            templates()
+                .iter()
+                .any(|t| t["uriTemplate"] == format!("{}refs{{+repo_path}}", uri::SCHEME)),
+            "waylode://refs{{+repo_path}} template missing"
+        );
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let repo = dir.path();
+        let repo_path = repo.to_str().unwrap();
+        let run = |args: &[&str]| {
+            let out = Command::new("git")
+                .current_dir(repo)
+                .args(args)
+                .output_locked()
+                .expect("git");
+            assert!(out.status.success(), "git {args:?}");
+            String::from_utf8_lossy(&out.stdout).trim().to_string()
+        };
+
+        run(&["init", "-q", "-b", "main"]);
+        run(&["config", "user.name", "Tester"]);
+        run(&["config", "user.email", "tester@example.com"]);
+        run(&["commit", "-q", "--allow-empty", "-m", "initial"]);
+        let oid = run(&["rev-parse", "HEAD"]);
+        run(&["remote", "add", "origin", "https://example.com/origin.git"]);
+
+        let resource_uri = format!("{}refs{}", uri::SCHEME, repo_path);
+        let small = read(&resource_uri).expect("read small refs resource");
+        assert_eq!(small[0]["mimeType"], "application/json");
+        let small_doc: Value = serde_json::from_str(small[0]["text"].as_str().unwrap()).unwrap();
+        assert_eq!(small_doc["ok"], true);
+        assert_eq!(small_doc["local_branch_count"], 1);
+        assert_eq!(small_doc["remote_branch_count"], 0);
+        assert_eq!(small_doc["tag_count"], 0);
+        assert_eq!(small_doc["truncated"], false);
+        assert!(small_doc["next_cursor"].is_null());
+
+        // Seed 115 remote branches and 15 tags so the first page is bounded at 100.
+        let mut child = Command::new("git")
+            .current_dir(repo)
+            .args(["update-ref", "--stdin"])
+            .stdin(Stdio::piped())
+            .spawn_locked()
+            .expect("update-ref");
+        {
+            let stdin = child.stdin.as_mut().unwrap();
+            for i in 0..115 {
+                writeln!(stdin, "create refs/remotes/origin/r-{i:03} {oid}").unwrap();
+            }
+            for i in 0..15 {
+                writeln!(stdin, "create refs/tags/v-{i:03} {oid}").unwrap();
+            }
+        }
+        assert!(child.wait().unwrap().success());
+
+        let bounded = read(&resource_uri).expect("read bounded refs resource");
+        assert_eq!(bounded[0]["mimeType"], "application/json");
+        let doc: Value = serde_json::from_str(bounded[0]["text"].as_str().unwrap()).unwrap();
+        assert_eq!(doc["ok"], true);
+        assert_eq!(doc["local_branch_count"], 1);
+        assert_eq!(doc["remote_branch_count"], 115);
+        assert_eq!(doc["tag_count"], 15);
+        assert_eq!(doc["configured_remotes"], json!(["origin"]));
+        assert_eq!(doc["total_matching"], 131);
+        assert_eq!(doc["returned"], 100);
+        assert_eq!(doc["truncated"], true);
+        assert!(doc["next_cursor"].as_str().is_some_and(|c| !c.is_empty()));
     }
 }

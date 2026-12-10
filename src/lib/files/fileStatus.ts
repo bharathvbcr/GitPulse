@@ -10,7 +10,38 @@ import type { FileStatusScope } from "./fileQuery";
 import type { StatusLike } from "../repos/statusPoll";
 export type { StatusLike };
 
-export type FileChangeKind = "clean" | "staged" | "unstaged" | "untracked" | "conflict";
+export type FileChangeKind = "clean" | "staged" | "partial" | "unstaged" | "untracked" | "conflict";
+
+export type DirtyFolderTone = "danger" | "warn" | "ok" | "info";
+
+export interface DirtyAncestorSummary {
+  count: number;
+  tone: DirtyFolderTone;
+}
+
+const TONE_SEVERITY: Record<DirtyFolderTone, number> = {
+  info: 1,
+  ok: 2,
+  warn: 3,
+  danger: 4,
+};
+
+/** Maps a file's change kind to the collapsed-folder chip severity tone. */
+export function changeKindTone(kind: FileChangeKind): DirtyFolderTone {
+  switch (kind) {
+    case "conflict":
+      return "danger";
+    case "unstaged":
+    case "partial":
+      return "warn";
+    case "staged":
+      return "ok";
+    case "untracked":
+      return "info";
+    default:
+      return "warn";
+  }
+}
 
 export interface StatusDashboard {
   staged: number;
@@ -62,7 +93,9 @@ export function classifyFileChange(status: StatusLike | null | undefined): FileC
   if (!status) return "clean";
   if (status.is_conflicted) return "conflict";
   if (isUntrackedStatusCode(status.status_code)) return "untracked";
-  if (status.is_staged) return "staged";
+  if (status.is_staged) {
+    return hasUnstagedChanges(status) ? "partial" : "staged";
+  }
   return "unstaged";
 }
 
@@ -72,7 +105,7 @@ export function statusMatchesScope(status: StatusLike | undefined, scope: FileSt
   const kind = classifyFileChange(status);
   switch (scope) {
     case "staged":
-      return kind === "staged";
+      return kind === "staged" || kind === "partial";
     case "unstaged":
       return kind !== "conflict" && kind !== "untracked" && hasUnstagedChanges(status);
     case "untracked":
@@ -131,16 +164,30 @@ export function statusPathKey(statuses: readonly Pick<StatusLike, "path">[]): st
 }
 
 /**
- * How many dirty descendants each directory holds. Walking the ancestors is
- * the same pass the membership set needed, so counting is free and lets a
- * collapsed directory say how much it is hiding instead of only that it hides
- * something.
+ * How many dirty descendants each directory holds and the highest severity
+ * tone among them (`danger` > `warn` > `ok` > `info`). Walking the ancestors
+ * is the same pass the membership set needed, so counting and severity
+ * aggregation are free and let a collapsed directory show both how much it
+ * hides and whether conflicts or unstaged edits sit inside.
  */
-export function dirtyAncestorCounts(statusPaths: readonly string[]): Map<string, number> {
-  const counts = new Map<string, number>();
-  for (const path of statusPaths) {
+export function dirtyAncestorCounts(
+  statuses: readonly (string | StatusLike)[],
+): Map<string, DirtyAncestorSummary> {
+  const counts = new Map<string, DirtyAncestorSummary>();
+  for (const item of statuses) {
+    const path = typeof item === "string" ? item : item.path;
+    const tone: DirtyFolderTone =
+      typeof item === "string" ? "warn" : changeKindTone(classifyFileChange(item));
     for (const ancestor of ancestorsOf(path)) {
-      counts.set(ancestor, (counts.get(ancestor) ?? 0) + 1);
+      const prev = counts.get(ancestor);
+      if (!prev) {
+        counts.set(ancestor, { count: 1, tone });
+      } else {
+        prev.count += 1;
+        if (TONE_SEVERITY[tone] > TONE_SEVERITY[prev.tone]) {
+          prev.tone = tone;
+        }
+      }
     }
   }
   return counts;
@@ -380,6 +427,8 @@ export function statusBadgeClass(kind: FileChangeKind): string {
       return "bg-danger/15 text-danger";
     case "staged":
       return "bg-ok/15 text-ok";
+    case "partial":
+      return "bg-warn/15 text-warn";
     case "untracked":
       return "bg-info/15 text-info";
     case "unstaged":
@@ -399,6 +448,8 @@ export function statusBadgeLabel(kind: FileChangeKind, full = false): string {
         return "Conflict";
       case "staged":
         return "Staged";
+      case "partial":
+        return "Staged · Modified";
       case "untracked":
         return "Untracked";
       case "unstaged":
@@ -412,6 +463,8 @@ export function statusBadgeLabel(kind: FileChangeKind, full = false): string {
       return "!C";
     case "staged":
       return "S";
+    case "partial":
+      return "S·M";
     case "untracked":
       return "U";
     case "unstaged":

@@ -97,6 +97,18 @@ pub struct RunnerView {
     pub sessions: usize,
 }
 
+/// Advisory local preflight of an `~/.ssh/config` host alias (`cmd_runner_preflight_alias`).
+///
+/// Computed strictly from local `ssh -G` and `ssh-keygen -F` calls — never opens
+/// a network connection, runs `ssh-keyscan`, or writes to `known_hosts`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct RunnerAliasPreflight {
+    pub host: String,
+    pub port: String,
+    pub known_hosts_present: bool,
+    pub scan_blocked_reason: Option<String>,
+}
+
 /// One tracked session on a runner.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct RunnerSession {
@@ -148,6 +160,24 @@ pub struct CloudVmView {
     pub ungated: bool,
 }
 
+/// One check in the optional Cloud VMs preflight readiness report.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct CloudPreflightCheck {
+    pub id: String,
+    pub label: String,
+    pub passed: bool,
+    pub detail: String,
+    pub hint: Option<String>,
+}
+
+/// Structured preflight readiness report for optional BYOK AWS Cloud VMs.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct CloudPreflight {
+    pub ready: bool,
+    pub helper_path: Option<String>,
+    pub checks: Vec<CloudPreflightCheck>,
+}
+
 /// Explicit monthly budget status and provisioned Cloud VMs (`cmd_provision_status` / `cmd_provision_budget_set`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct ProvisionBudgetView {
@@ -156,6 +186,7 @@ pub struct ProvisionBudgetView {
     pub current_spend_cents: u64,
     pub remaining_cents: u64,
     pub vms: Vec<CloudVmView>,
+    pub preflight: CloudPreflight,
 }
 
 /// Outcome of `cmd_provision_teardown`.
@@ -177,6 +208,28 @@ pub struct TickReport {
 
 /// Result of bringing remote runner work back into a local quarantine ref.
 pub type RunnerBringBackReview = SnapshotReview;
+
+/// Outcome of a consent-gated remote Linux helper bootstrap (`waylode-ptyd` or `devmap`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct BootstrapOutcome {
+    pub tool: super::transport::remote_ops::BootstrapTool,
+    pub target_triple: String,
+    pub remote_binary_path: String,
+    pub expected_sha256: String,
+    pub fallback: super::transport::remote_ops::BootstrapFallback,
+}
+
+/// Outcome of a mid-session incremental sync (`collect.v1.sh peek` and optional
+/// incremental delta fetch into `refs/gitpulse/quarantine/`).
+#[derive(Debug, Clone, Serialize)]
+pub struct IncrementalSyncResult {
+    pub session_id: String,
+    pub head: String,
+    pub tree: String,
+    pub changed: bool,
+    pub checkpoint_ref: Option<String>,
+    pub review: Option<SnapshotReview>,
+}
 
 /// One approval of a host or folder, as the list shows it (`cmd_runner_approval_*`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -242,4 +295,41 @@ pub struct ApprovalList {
     /// The named sign-in accounts; `None` when their list could not be read,
     /// which is not the same as there being none.
     pub signin_accounts: Option<Vec<SigninAccountView>>,
+}
+
+/// One `~/.ssh/config` host entry returned by `cmd_runner_discover_hosts`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct DiscoveredSshHost {
+    pub alias: String,
+    pub hostname: Option<String>,
+    pub user: Option<String>,
+    pub port: Option<u16>,
+    pub proxy_jump: Option<String>,
+    pub registered: bool,
+    pub registered_runner_id: Option<String>,
+    pub registered_runner_label: Option<String>,
+}
+
+/// One Tailscale peer returned by `cmd_runner_discover_hosts`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct DiscoveredTailscalePeer {
+    pub alias: String,
+    pub hostname: String,
+    pub dns_name: Option<String>,
+    pub tailscale_ips: Vec<String>,
+    pub os: Option<String>,
+    pub online: bool,
+    pub registered: bool,
+    pub registered_runner_id: Option<String>,
+    pub registered_runner_label: Option<String>,
+}
+
+/// `cmd_runner_discover_hosts`: Include-aware SSH config hosts and read-only Tailscale peers.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct DiscoveredHosts {
+    pub ssh_hosts: Vec<DiscoveredSshHost>,
+    pub ssh_truncated: bool,
+    pub tailscale_available: bool,
+    pub tailscale_note: Option<String>,
+    pub tailscale_peers: Vec<DiscoveredTailscalePeer>,
 }

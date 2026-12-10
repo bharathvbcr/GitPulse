@@ -7,8 +7,8 @@ use crate::diff::conflict_session::{
 };
 use crate::diff::{ConflictDocument, ConflictResolver, FilePatch, PatchBuilder};
 use crate::engine::git_cli::{
-    git_text, sandbox_create, sandbox_overwrite_edited_text, sandbox_save_edited_text,
-    validate_repo, FileWriteError, ResolvedRepo, SavedFile,
+    git_text, sandbox_create, sandbox_create_dir, sandbox_overwrite_edited_text,
+    sandbox_save_edited_text, validate_repo, FileWriteError, ResolvedRepo, SavedFile,
 };
 use crate::engine::git_reader::{
     BlameLine, CommitBody, CommitDetails, CommitFileChange, CommitNote, CompareFiles, DiffPayload,
@@ -22,9 +22,9 @@ use crate::engine::git_writer::{
 };
 use crate::engine::process::read_cancel::ReadScope;
 use crate::engine::{
-    BranchInfo, BranchStatsReport, FileStatus, GitReader, GitWriter, OperationAction, RemoteChange,
-    RemoteList, RepoOperation, ResetMode, StashAction, SubmoduleChange, SubmoduleList,
-    WorktreeInfo,
+    BranchCounts, BranchInfo, BranchListQuery, BranchListScope, BranchPage, BranchStatsReport,
+    FileStatus, GitReader, GitWriter, OperationAction, RemoteChange, RemoteList, RepoOperation,
+    ResetMode, StashAction, SubmoduleChange, SubmoduleList, WorktreeInfo,
 };
 use crate::github::avatars::{load_author_avatars, AuthorAvatarQuery, AuthorAvatarReport};
 use crate::github::{

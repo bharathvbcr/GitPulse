@@ -1,12 +1,16 @@
 <script lang="ts">
-  import { onDestroy, untrack } from "svelte";
-  import { createAdaptiveTimer } from "../runtime/adaptiveTimer";
-  import { harnessStore, verdictLabel } from "../stores/harnessStore";
+  import { untrack } from "svelte";
+  import { validateCapabilityGrantForm } from "../mavi/approvalGuard";
+  import {
+    deriveGovernanceSummary,
+    harnessStore,
+    verdictLabel,
+  } from "../stores/harnessStore";
+  import { harnessPosturePresentation } from "../harness/availability";
   import { currentRepoPath } from "../stores/repoStore";
   import { copyText } from "../desktop/clipboard";
   import { invoke } from "../ipc/invoke";
-  import type { GrantView } from "../grants/types";
-  import { activeGrants as selectActiveGrants, grantLifecycle } from "../grants/model";
+  import { grantLifecycle } from "../grants/model";
   import { formatError } from "../ui/formatError";
   import { describeFailureText } from "../ui/copy/describeFailure";
   import { redactDiagnosticText } from "../diagnostics/diagnostics";
@@ -14,13 +18,11 @@
   import Dialog from "./Dialog.svelte";
   import Skeleton from "./Skeleton.svelte";
   import { manviSectionId } from "../ui/manviFocus";
-  import { beginGeneration } from "../async/guard";
   import {
     ADOPT_LEDGER_LABEL,
     NOTICE_TONE,
     activityHistoryPresentations,
     adoptionOffered,
-    createRepositoryRefreshTimer,
   } from "../harness/policyPresentation";
   import { ChevronRight, Clipboard, RotateCcwClock, Play, Plus, Shield, ShieldAlert, ShieldCheck, Trash } from "@lucide/svelte";
   import {
@@ -44,8 +46,9 @@
    *
    * The component stays mounted while collapsed and only its body is
    * conditional, so the journal and a deep link's anchor are always there.
-   * Grants are read, and refreshed on a timer, only while the disclosure is
-   * open: a collapsed card has no list to keep current.
+   * Grant polling lives in `harnessStore.ts` (one visibility-aware timer per
+   * active repository), so the collapsed header and global chrome always share
+   * the same active-grant count and refused-ledger status.
    */
   let { open = $bindable(false) }: { open?: boolean } = $props();
 
@@ -82,92 +85,30 @@
   }
 
   /**
-   * The harness's grant ledger.
-   *
-   * A verdict whose status is `granted` says a rule fired and someone waived
-   * it. Until the ledger was shown, there was no way to see who, why, or
-   * until when — so a granted allow was indistinguishable from a clean one to
-   * anyone reading the journal.
+   * The harness's grant ledger, projected from `harnessStore.ts` so the app
+   * runs a single visibility-aware grant poll per active repository.
    */
-  let grants = $state<GrantView | null>(null);
-  /** The repository `grants` was read for, so a reopen does not show A's ledger under B. */
-  let grantsRepo = $state<string | null>(null);
-  let grantsLoading = $state(false);
-  let grantsLoadError = $state<string | null>(null);
-  let grantClock = $state(Date.now());
-  const grantRequests = beginGeneration();
-  const grantRefreshTimer = createRepositoryRefreshTimer(
-    10_000,
-    (repo) => {
-      grantClock = Date.now();
-      if ($currentRepoPath === repo) void refreshGrants(repo, false);
-    },
-    {
-      // Visibility-aware for the same reason the status poll is: this timer
-      // re-reads grants every ten seconds, and a hidden window has no grants
-      // display to keep current. `createAdaptiveTimer` starts, stops and
-      // catches up on its own, so the scheduler seam stays a plain
-      // setInterval/clearInterval pair for tests.
-      setInterval: (callback, delayMs) => createAdaptiveTimer(callback, delayMs),
-      clearInterval: (handle) => (handle as () => void)(),
-    },
-  );
-  onDestroy(() => grantRefreshTimer.dispose());
+  let grants = $derived($harnessStore.grants);
+  let grantsLoading = $derived($harnessStore.grantsLoading);
+  let grantsLoadError = $derived($harnessStore.grantsLoadError);
+  let grantClock = $derived($harnessStore.grantClock);
+  let governance = $derived(deriveGovernanceSummary($harnessStore));
+  let posture = $derived(harnessPosturePresentation($harnessStore.harness?.posture));
 
-  async function refreshGrants(repo: string, showLoading: boolean) {
-    const generation = grantRequests.next();
-    if (showLoading) {
-      // Never show A's authority state under B while B's ledger is loading.
-      grants = null;
-      grantsLoadError = null;
-      grantsLoading = true;
-    }
-    try {
-      const view = await invoke<GrantView>("cmd_grants_view", { repoPath: repo });
-      if (!grantRequests.isCurrent(generation) || $currentRepoPath !== repo) return;
-      grants = view;
-      grantsRepo = repo;
-      grantsLoadError = null;
-      grantClock = Date.now();
-    } catch (error: unknown) {
-      if (!grantRequests.isCurrent(generation) || $currentRepoPath !== repo) return;
-      grantsLoadError = describeFailureText({ verb: "refresh", object: "grant history" }, redactDiagnosticText(formatError(error)));
-      if (showLoading) grants = null;
-    } finally {
-      if (grantRequests.isCurrent(generation) && $currentRepoPath === repo) grantsLoading = false;
-    }
-  }
-
-  // Keyed on the repository and on whether the body is showing, so the ~6s
-  // status poll does not reload. Closing stops the timer; reopening reads the
-  // ledger again, with the loading state only when it is another repository's.
+  // Refresh on demand when the disclosure expands so newly issued grants
+  // appear immediately without running a second polling loop.
   $effect(() => {
     const repo = $currentRepoPath;
     const showing = open;
+    if (!repo || !showing) return;
     untrack(() => {
-      if (!repo || !showing) {
-        grantRefreshTimer.update(null);
-        if (!repo) {
-          grantRequests.next();
-          grants = null;
-          grantsRepo = null;
-          grantsLoadError = null;
-          grantsLoading = false;
-        }
-        return;
-      }
-      void refreshGrants(repo, grantsRepo !== repo);
-      // Grant consumption and expiry can change while the disclosure stays
-      // open. Key the timer by repository rather than this effect's execution:
-      // repoStore can publish unrelated same-path status changes more often
-      // than the interval, and resetting on each one would starve the refresh.
-      grantRefreshTimer.update(repo);
+      void harnessStore.refreshGrants(repo, false);
     });
   });
 
   /** MANVI persists oldest first; retain spent grants as reviewable history. */
   let orderedGrants = $derived((grants?.grants ?? []).slice().reverse());
-  let activeGrantCount = $derived(selectActiveGrants(grants?.grants ?? [], grantClock).length);
+  let activeGrantCount = $derived(governance.activeGrantCount);
 
   // Wave-2 Policy Dry-Run Simulator & Scoped Capability Grant modal state.
   let simCommand = $state("");
@@ -233,8 +174,12 @@
     }
   }
 
+  let grantReasonTouched = $state(false);
+  let grantReasonValid = $derived(grantReason.trim().length > 0);
+
   function openGrantModal(prefillCommand?: string) {
     grantError = null;
+    grantReasonTouched = false;
     if (prefillCommand?.trim()) {
       const tokens = prefillCommand.trim().split(/\s+/);
       grantArgvPrefixes = tokens.slice(0, 2).join(" ");
@@ -248,13 +193,19 @@
     event.preventDefault();
     const repo = $currentRepoPath;
     if (!repo || grantSubmitting) return;
-    const reason = grantReason.trim() || "Scoped operator grant";
+    grantReasonTouched = true;
     const pathGlobs = parseScopeList(grantPathGlobs);
     const argvPrefixes = parseScopeList(grantArgvPrefixes);
-    if (argvPrefixes.length === 0 && pathGlobs.length === 0) {
-      grantError = "Provide at least one path glob or argv prefix.";
+    const validation = validateCapabilityGrantForm({
+      reason: grantReason,
+      pathGlobs,
+      argvPrefixes,
+    });
+    if (!validation.ok) {
+      grantError = validation.error;
       return;
     }
+    const reason = validation.reason;
     grantSubmitting = true;
     grantError = null;
     try {
@@ -355,7 +306,24 @@
     aria-controls={open ? "policy-activity-body" : undefined}
   >
     <ChevronRight size={13} class="shrink-0 transition-transform {open ? 'rotate-90' : ''}" />
-    Policy activity
+    <span>Policy activity</span>
+    <span class="ml-auto flex items-center gap-1.5 shrink-0" data-testid="policy-activity-summary">
+      {#if posture}
+        <span class="gp-chip font-mono" data-kind="label" data-tone={posture.tone} title={posture.description}>
+          {posture.badge}
+        </span>
+      {/if}
+      {#if activeGrantCount > 0}
+        <span class="gp-chip font-mono" data-kind="label" data-tone="warn" data-testid="policy-activity-grant-count">
+          {activeGrantCount} active {activeGrantCount === 1 ? "grant" : "grants"}
+        </span>
+      {/if}
+      {#if governance.refusedLedgerError}
+        <span class="gp-chip font-mono" data-kind="label" data-tone="warn" data-testid="policy-activity-refused-ledger">
+          Refused ledger
+        </span>
+      {/if}
+    </span>
   </button>
 
   {#if open}
@@ -868,14 +836,26 @@
     </label>
 
     <label class="flex flex-col gap-1 text-micro text-textMuted">
-      <span>Reason</span>
+      <span>Reason (required)</span>
       <input
         type="text"
         class="gp-field text-xs"
         bind:value={grantReason}
+        required
+        aria-invalid={grantReasonTouched && !grantReasonValid ? "true" : undefined}
+        oninput={() => {
+          grantReasonTouched = true;
+          if (grantReason.trim() && grantError?.includes("reason")) grantError = null;
+        }}
+        onblur={() => (grantReasonTouched = true)}
         placeholder="Why this scoped capability is granted"
         data-testid="policy-grant-reason"
       />
+      {#if grantReasonTouched && !grantReasonValid}
+        <span class="text-micro text-danger" role="alert" data-testid="policy-grant-reason-error">
+          Provide a non-empty reason for this capability grant.
+        </span>
+      {/if}
     </label>
 
     {#if grantError}
@@ -893,7 +873,7 @@
       class="gp-btn"
       data-variant="primary"
       data-size="sm"
-      disabled={grantSubmitting}
+      disabled={grantSubmitting || !grantReasonValid}
       data-testid="policy-grant-submit"
     >
       {grantSubmitting ? "Granting…" : "Grant capability"}

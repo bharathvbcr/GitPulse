@@ -120,8 +120,8 @@ describe("ErrorNotice and formatError wiring across Mavi, Settings, and Worktree
 
   it("catches modStore.uninstall and renders settings errors via ErrorNotice with role=alert", () => {
     const mods = read("settings/ModsSettingsSection.svelte");
-    expect(mods).toContain("async function uninstall(modId: string)");
-    expect(mods).toContain("await modStore.uninstall(modId);");
+    expect(mods).toContain("async function uninstallMod(mod: InstalledModView)");
+    expect(mods).toContain("await modStore.uninstall(mod.manifest.id);");
     expect(mods).toContain('errorMsg = formatError(e, "settings:mods");');
     expect(mods).toContain('testId="mods-settings-error"');
     expect(mods).toContain('role="alert">{mod.error}</div>');

@@ -3,13 +3,18 @@ import { describe, expect, it } from "vitest";
 import type { AgentRow } from "./plane";
 import type { MaviAgentRow } from "../mavi/agentsRows";
 import {
+  SSH_HOSTS_GROUP_KEY,
   attentionTrayHeading,
   collectAttentionAndDoneRows,
   countAgentFilters,
+  excludeAgentRootsById,
   groupAgentTreeByRepo,
   isAgentGroupMode,
+  isMaviRowActivelyRunning,
+  isMaviRowDone,
   isRowActivelyRunning,
   isRowDone,
+  maviRowId,
   searchAgentTree,
   searchMaviRows,
 } from "./viewModel";
@@ -73,6 +78,7 @@ function makeMavi(over: Partial<MaviAgentRow> = {}): MaviAgentRow {
     attention: "",
     needsAction: false,
     edited: 2,
+    costUsd: null,
     lastActivityAt: 100,
     ...over,
   };
@@ -260,5 +266,198 @@ describe("collectAttentionAndDoneRows and attentionTrayHeading", () => {
     expect(attentionTrayHeading(collected)).toBe("Needs attention & finished");
     expect(attentionTrayHeading([rootErr, childBlocked])).toBe("Needs attention");
     expect(attentionTrayHeading([rootDoneNewer, rootDoneOlder])).toBe("Finished");
+  });
+
+  it("unifies plane and Mavi rows in the attention tray sorted by urgency tier and recency", () => {
+    const planeErr = makeRow({
+      id: "plane-err",
+      attention: ["error"],
+      attentionUrgency: "error",
+      attentionAt: 100,
+    });
+    const planeBlocked = makeRow({
+      id: "plane-blocked",
+      attention: ["needs-you"],
+      attentionUrgency: "blocking",
+      attentionAt: 150,
+    });
+    const planeDone = makeRow({
+      id: "plane-done",
+      attention: ["finished"],
+      attentionAt: 200,
+    });
+    const maviFailed = makeMavi({
+      key: "m-failed",
+      title: "Build failed",
+      status: "failed",
+      attention: "Failed",
+      needsAction: true,
+      live: false,
+      lastActivityAt: 300,
+    });
+    const maviNeedsYou = makeMavi({
+      key: "m-ask",
+      title: "Approve migration",
+      status: "needs_you",
+      attention: "Needs you",
+      needsAction: true,
+      live: true,
+      lastActivityAt: 400,
+    });
+    const maviReview = makeMavi({
+      key: "m-review",
+      title: "Ready PR",
+      status: "review",
+      attention: "Ready for review",
+      needsAction: true,
+      live: true,
+      lastActivityAt: 120,
+    });
+    const maviDone = makeMavi({
+      key: "m-done",
+      title: "Finished summary",
+      status: "done",
+      attention: "Done",
+      needsAction: false,
+      live: true,
+      lastActivityAt: 500,
+    });
+    const maviWorking = makeMavi({
+      key: "m-work",
+      title: "Still running",
+      status: "working",
+      attention: "",
+      needsAction: false,
+      live: true,
+      lastActivityAt: 900,
+    });
+
+    const collected = collectAttentionAndDoneRows(
+      [planeDone, planeBlocked, planeErr],
+      [maviWorking, maviDone, maviReview, maviNeedsYou, maviFailed],
+    );
+    expect(collected.map((item) => item.id)).toEqual([
+      maviRowId("m-failed"),
+      "plane-err",
+      maviRowId("m-ask"),
+      "plane-blocked",
+      maviRowId("m-review"),
+      maviRowId("m-done"),
+      "plane-done",
+    ]);
+    expect(collected[0]).toMatchObject({ kind: "mavi", id: "mavi:m-failed" });
+    expect(collected[1]).toMatchObject({ kind: "plane", id: "plane-err" });
+    expect(attentionTrayHeading(collected)).toBe("Needs attention & finished");
+    expect(attentionTrayHeading(collectAttentionAndDoneRows([], [maviDone]))).toBe("Finished");
+    expect(attentionTrayHeading(collectAttentionAndDoneRows([], [maviNeedsYou]))).toBe("Needs attention");
+  });
+});
+
+describe("unified Mavi helpers in groupAgentTreeByRepo and countAgentFilters", () => {
+  it("groups local Mavi threads into matching repos by normalized path and puts SSH threads in SSH hosts", () => {
+    const roots = [
+      makeRow({ id: "a1", repoPath: "/code/Alpha/", repoLabel: "Alpha", presence: "live" }),
+    ];
+    const mavi = [
+      makeMavi({ key: "m-alpha-ask", root: "/code/alpha", where: "alpha", status: "needs_you", attention: "Needs you", needsAction: true, live: true }),
+      makeMavi({ key: "m-alpha-done", root: "/code/Alpha", where: "Alpha", status: "done", attention: "Done", needsAction: false, live: true }),
+      makeMavi({ key: "m-solo", root: "/code/Solo", where: "Solo", status: "working", attention: "", needsAction: false, live: true }),
+      makeMavi({ key: "m-ssh", root: null, ssh: true, where: "gpu:~/ingest", status: "working", attention: "", needsAction: false, live: true }),
+    ];
+
+    expect(isMaviRowActivelyRunning(mavi[2]!)).toBe(true);
+    expect(isMaviRowActivelyRunning(mavi[0]!)).toBe(false);
+    expect(isMaviRowDone(mavi[1]!)).toBe(true);
+
+    const groups = groupAgentTreeByRepo(roots, { caseInsensitive: true }, mavi);
+    expect(groups.map((g) => ({ key: g.key, label: g.repoLabel, ssh: g.ssh }))).toEqual([
+      { key: "/code/alpha", label: "Alpha", ssh: false },
+      { key: "/code/solo", label: "Solo", ssh: false },
+      { key: SSH_HOSTS_GROUP_KEY, label: "SSH hosts", ssh: true },
+    ]);
+    expect(groups[0]).toMatchObject({ total: 3, running: 1, attention: 1, done: 1 });
+    expect(groups[0]!.maviRows.map((r) => r.key)).toEqual(["m-alpha-ask", "m-alpha-done"]);
+    expect(groups[1]).toMatchObject({ total: 1, running: 1, attention: 0, done: 0 });
+    expect(groups[2]).toMatchObject({ total: 1, running: 1, attention: 0, done: 0, repoPath: "" });
+    expect(groups[2]!.maviRows.map((r) => r.key)).toEqual(["m-ssh"]);
+  });
+
+  it("sums plane and Mavi rows across all six filters in countAgentFilters", () => {
+    const scoped = [
+      makeRow({ id: "r1", presence: "live", attention: ["needs-you"], parallelCount: 2 }),
+      makeRow({ id: "r2", presence: "live", attention: ["finished"], parallelCount: 2 }),
+      makeRow({ id: "r3", presence: "on-disk", attention: ["unmeasured"], parallelCount: 1 }),
+    ];
+    const scopedMavi = [
+      makeMavi({ key: "m1", status: "needs_you", needsAction: true, live: true }),
+      makeMavi({ key: "m2", status: "done", needsAction: false, live: true }),
+      makeMavi({ key: "m3", status: "failed", needsAction: true, live: false }),
+      makeMavi({ key: "m4", status: "working", needsAction: false, live: true }),
+    ];
+
+    expect(countAgentFilters(scoped, scopedMavi)).toEqual({
+      all: 7,
+      attention: 4,
+      notifications: 2,
+      gaps: 1,
+      live: 5,
+      parallel: 2,
+    });
+  });
+});
+
+describe("excludeAgentRootsById", () => {
+  it("excludes root rows already shown in an expanded attention tray while keeping non-excluded roots", () => {
+    const childBlocked = makeRow({
+      id: "child-blocked",
+      parentId: "root-quiet",
+      attention: ["needs-you"],
+      attentionUrgency: "blocking",
+    });
+    const rootQuiet = makeRow({
+      id: "root-quiet",
+      repoPath: "/code/Alpha",
+      repoLabel: "Alpha",
+      children: [childBlocked],
+    });
+    const rootUrgent = makeRow({
+      id: "root-urgent",
+      repoPath: "/code/Alpha",
+      repoLabel: "Alpha",
+      attention: ["needs-you"],
+      attentionUrgency: "blocking",
+    });
+    const rootOnlyUrgentRepo = makeRow({
+      id: "root-beta-urgent",
+      repoPath: "/code/Beta",
+      repoLabel: "Beta",
+      attention: ["error"],
+      attentionUrgency: "error",
+    });
+
+    const roots = [rootQuiet, rootUrgent, rootOnlyUrgentRepo];
+    expect(excludeAgentRootsById(roots, new Set())).toEqual(roots);
+
+    const trayIds = new Set(collectAttentionAndDoneRows(roots).map((r) => r.id));
+    expect(trayIds.has("root-urgent")).toBe(true);
+    expect(trayIds.has("root-beta-urgent")).toBe(true);
+    expect(trayIds.has("child-blocked")).toBe(true);
+    expect(trayIds.has("root-quiet")).toBe(false);
+
+    const remaining = excludeAgentRootsById(roots, trayIds);
+    expect(remaining.map((r) => r.id)).toEqual(["root-quiet"]);
+
+    // Grouping remaining roots omits Beta completely rather than creating an empty repo group.
+    const groups = groupAgentTreeByRepo(remaining, { caseInsensitive: true });
+    expect(groups.map((g) => g.repoLabel)).toEqual(["Alpha"]);
+    expect(groups[0].roots.map((r) => r.id)).toEqual(["root-quiet"]);
+  });
+
+  it("returns an empty array when every root row is excluded", () => {
+    const r1 = makeRow({ id: "r1", attention: ["needs-you"], attentionUrgency: "blocking" });
+    const r2 = makeRow({ id: "r2", attention: ["finished"] });
+    const remaining = excludeAgentRootsById([r1, r2], new Set(["r1", "r2"]));
+    expect(remaining).toEqual([]);
+    expect(groupAgentTreeByRepo(remaining, { caseInsensitive: true })).toEqual([]);
   });
 });

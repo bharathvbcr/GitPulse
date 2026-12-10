@@ -29,13 +29,13 @@ import {
   setAccentOverride,
   type AccentId,
 } from "../accents";
+import * as colorDerive from "../color/derive";
 import {
   ANSI_KEYS,
   SHIPPED_BASE_HEX,
   SHIPPED_CONTRAST,
   SYNTAX_KEYS,
   TOKEN_KEYS,
-  deriveTokens,
   type Appearance,
   type DeriveInputs,
   type GuardReportEntry,
@@ -60,7 +60,13 @@ import {
   type ContrastPreference,
 } from "../contrastPreference";
 import { DEFAULT_MONO_STACK, DEFAULT_UI_STACK, fontStack, normalizeFamily } from "./fonts";
-import { derivedPalette, measureFloor } from "./materialModel";
+import * as materialModel from "./materialModel";
+import {
+  HOST_HEADROOM_IDLE,
+  hostPressureSummary,
+  type HostHeadroomState,
+  type HostPressureReason,
+} from "./hostHeadroom";
 import { ANSI_COLOR_KEYS, RADIUS_SCALE_RANGE, validateTheme, type AnsiColorKey, type WaylodeTheme } from "./themeSchema";
 import {
   TERMINAL_ANSI_PRESET_DEFAULT,
@@ -198,8 +204,8 @@ export const SHIPPED_FIELD: Readonly<
 
 /** Lowest material intensity each appearance may draw at, measured by `materialModel.ts`. */
 export const MATERIAL_FLOOR: Readonly<Record<Appearance, number>> = {
-  dark: measureFloor("dark").floor,
-  light: measureFloor("light").floor,
+  dark: materialModel.measureFloor("dark").floor,
+  light: materialModel.measureFloor("light").floor,
 };
 
 export const CORNER_STYLES = [
@@ -340,7 +346,7 @@ export function resolveAccent(
   const requested = parseHex(prefs.customAccent);
   if (!requested) return { status: "preset", resolved: presetHex(prefs.accent, appearance) };
   const hex = formatHex(requested);
-  const derivedPalette = deriveTokens({ base, accent: hex, contrast }, appearance);
+  const derivedPalette = colorDerive.deriveTokens({ base, accent: hex, contrast }, appearance);
   if (derivedPalette.ok) {
     const entry = accentEntry(derivedPalette.report);
     const resolvedTriplet = derivedPalette.tokens["--c-accent"];
@@ -405,10 +411,69 @@ export interface AppearanceContext {
   readonly nativeMaterial: boolean;
   /** The reader's own wallpaper; only read while `backdrop` is `custom`. */
   readonly customBackdrop?: CustomBackdrop;
-  /** Ordered theme layers from enabled Tier 1+ Mods (lowest to highest priority). */
+  /**
+   * Reserved for a future mod manifest version. `waylode-mod/1` intentionally
+   * rejects `"themes"` in `UNSUPPORTED_MANIFEST_KEYS` (`src-tauri/src/mods/schema.rs`),
+   * so `installAppearance` does not wire mod themes yet.
+   */
   readonly modThemes?: readonly WaylodeTheme[];
   /** Whether OS `(prefers-contrast: more)` currently matches. */
   readonly systemContrastMore?: boolean;
+  /** Shared host-headroom state from `hostLoadPulse`; gates expensive float blur under pressure. */
+  readonly hostHeadroom?: Pick<HostHeadroomState, "constrained" | "pressureReason" | "load"> | null;
+}
+
+/** Human-readable notice when float blur is temporarily paused under host load. */
+export function floatBlurGateNoteText(reason: HostPressureReason, load: number | null = null): string {
+  return `Float blur is paused while ${hostPressureSummary(reason, load)}. Your saved setting will resume automatically when headroom returns.`;
+}
+
+const MEMO_LIMIT = 32;
+const deriveMemo = new Map<string, ReturnType<typeof colorDerive.deriveTokens>>();
+const floorMemo = new Map<string, number>();
+
+function memoPut<V>(cache: Map<string, V>, key: string, value: V): V {
+  if (cache.size >= MEMO_LIMIT) {
+    const oldest = cache.keys().next().value;
+    if (oldest !== undefined) cache.delete(oldest);
+  }
+  cache.set(key, value);
+  return value;
+}
+
+function deriveCacheKey(theme: Appearance, customTheme: WaylodeTheme, accent: string): string {
+  const c = customTheme.colors;
+  return [
+    theme,
+    accent,
+    c.base,
+    c.contrast ?? SHIPPED_CONTRAST,
+    c.ok ?? "",
+    c.warn ?? "",
+    c.danger ?? "",
+    c.info ?? "",
+    c.text ?? "",
+    c.textMuted ?? "",
+  ].join("|");
+}
+
+function floorCacheKey(
+  theme: Appearance,
+  customTheme: WaylodeTheme,
+  accent: string,
+  fieldLevel: FieldLevel,
+  fieldHue: number,
+): string {
+  const fieldKey = customTheme.field
+    ? `f:${customTheme.field.gain}:${customTheme.field.hues.join(",")}`
+    : `l:${fieldLevel}`;
+  return `${deriveCacheKey(theme, customTheme, accent)}|${fieldKey}|${fieldHue}`;
+}
+
+/** Clears the memoized `deriveTokens` and `measureFloor` caches. Exported for tests. */
+export function clearAppearanceMemoCache(): void {
+  deriveMemo.clear();
+  floorMemo.clear();
 }
 
 function ansiVarName(key: AnsiColorKey): string {
@@ -591,8 +656,13 @@ export function planAppearance(prefs: AppearancePrefs, context: AppearanceContex
         : null;
   let themeApplied = false;
   let appliedTokens: Readonly<Record<(typeof TOKEN_KEYS)[number], string>> | null = null;
-  if (themeActive && customTheme !== null) {
-    const result = deriveTokens(themeInputs(customTheme, requestedAccent ?? customTheme.colors.accent), theme);
+  const effectiveThemeAccent = customTheme !== null ? (requestedAccent ?? customTheme.colors.accent) : null;
+  if (themeActive && customTheme !== null && effectiveThemeAccent !== null) {
+    const dKey = deriveCacheKey(theme, customTheme, effectiveThemeAccent);
+    const cachedDerive = deriveMemo.get(dKey);
+    const result =
+      cachedDerive ??
+      memoPut(deriveMemo, dKey, colorDerive.deriveTokens(themeInputs(customTheme, effectiveThemeAccent), theme));
     if (result.ok) {
       themeApplied = true;
       appliedTokens = result.tokens;
@@ -688,18 +758,31 @@ export function planAppearance(prefs: AppearancePrefs, context: AppearanceContex
   const share = fieldTheme ? fieldTheme.gain : FIELD_GAIN[prefs.fieldLevel];
   // The shipped palette's floor is measured once at load. An applied theme
   // changes the veil, the surfaces and the inks, so its floor is measured over
-  // its own derived ladder: a theme is never held to a floor computed for a
-  // palette it does not draw.
-  const materialFloor =
-    appliedTokens === null
-      ? MATERIAL_FLOOR[theme]
-      : measureFloor(
+  // its own derived ladder and memoized by theme, custom/mod theme, accent,
+  // field level, and field hue so slider drags on floatBlur or
+  // materialIntensity reuse the cached proof without resweeping contrast.
+  let materialFloor: number;
+  if (appliedTokens === null || customTheme === null || effectiveThemeAccent === null) {
+    materialFloor = MATERIAL_FLOOR[theme];
+  } else {
+    const fKey = floorCacheKey(theme, customTheme, effectiveThemeAccent, prefs.fieldLevel, prefs.fieldHue);
+    const cachedFloor = floorMemo.get(fKey);
+    if (cachedFloor !== undefined) {
+      materialFloor = cachedFloor;
+    } else {
+      materialFloor = memoPut(
+        floorMemo,
+        fKey,
+        materialModel.measureFloor(
           theme,
-          derivedPalette(theme, appliedTokens, {
+          materialModel.derivedPalette(theme, appliedTokens, {
             blobs: hues.map((hue) => rotateHue(hue as Rgb, prefs.fieldHue)),
             gain: shipped.gain * share,
           }),
-        ).floor;
+        ).floor,
+      );
+    }
+  }
 
   // Material, float blur, background field: the `html.macos` tokens.
   attributes["data-float-blur"] = null;
@@ -719,8 +802,19 @@ export function planAppearance(prefs: AppearancePrefs, context: AppearanceContex
     }
 
     const blur = Math.round(clamp(prefs.floatBlur, 0, FLOAT_BLUR_MAX));
-    if (blur === 0) attributes["data-float-blur"] = "off";
-    else if (blur !== FLOAT_BLUR_SHIPPED) vars["--gp-float-blur"] = `${blur}px`;
+    const headroom = context.hostHeadroom;
+    if (blur === 0) {
+      attributes["data-float-blur"] = "off";
+    } else if (headroom?.constrained && headroom.pressureReason !== null) {
+      attributes["data-float-blur"] = "off";
+      notes.push({
+        id: "float-blur-load-gated",
+        tone: "info",
+        text: floatBlurGateNoteText(headroom.pressureReason, headroom.load),
+      });
+    } else if (blur !== FLOAT_BLUR_SHIPPED) {
+      vars["--gp-float-blur"] = `${blur}px`;
+    }
 
     if (share !== 1) vars["--mac-hue-gain"] = String(Number((shipped.gain * share).toFixed(3)));
     if (fieldTheme || prefs.fieldHue !== 0) {
@@ -812,16 +906,26 @@ export interface AppearanceTarget {
   removeAttribute(name: string): void;
 }
 
-/** Writes `plan` and clears every managed property it no longer sets. */
-export function writeAppearance(plan: AppearancePlan, target: AppearanceTarget): void {
+/**
+ * Writes `plan` and clears every managed property it no longer sets.
+ * When `previous` is provided, unchanged variables and attributes are skipped
+ * so slider drags mutate only the changed DOM entries.
+ */
+export function writeAppearance(
+  plan: AppearancePlan,
+  target: AppearanceTarget,
+  previous?: AppearancePlan | null,
+): void {
   for (const name of MANAGED_VARS) {
     const value = plan.vars[name];
+    if (previous && previous.vars[name] === value) continue;
     if (value === undefined) target.style.removeProperty(name);
     else target.style.setProperty(name, value);
   }
   for (const name of MANAGED_ATTRIBUTES) {
-    const value = plan.attributes[name];
-    if (value === undefined || value === null) target.removeAttribute(name);
+    const value = plan.attributes[name] ?? null;
+    if (previous && (previous.attributes[name] ?? null) === value) continue;
+    if (value === null) target.removeAttribute(name);
     else target.setAttribute(name, value);
   }
 }
@@ -835,6 +939,15 @@ const floorStore = writable<number>(0);
 export const appearanceMaterialFloor: Readable<number> = { subscribe: floorStore.subscribe };
 
 const NO_CUSTOM_BACKDROP: Readable<CustomBackdrop> = { subscribe: (run) => (run({ status: "none" }), () => {}) };
+const NO_HOST_HEADROOM: Readable<HostHeadroomState> = { subscribe: (run) => (run(HOST_HEADROOM_IDLE), () => {}) };
+
+function sameNotes(a: readonly AppearanceNote[], b: readonly AppearanceNote[]): boolean {
+  if (a.length !== b.length) return false;
+  for (let i = 0; i < a.length; i += 1) {
+    if (a[i].id !== b[i].id || a[i].tone !== b[i].tone || a[i].text !== b[i].text) return false;
+  }
+  return true;
+}
 
 export interface AppearanceSources {
   readonly prefs: Readable<AppearancePrefs>;
@@ -842,43 +955,134 @@ export interface AppearanceSources {
   readonly platform: Readable<{ readonly native_material: boolean }>;
   /** The reader's own wallpaper image; omitted where there is none to read. */
   readonly customBackdrop?: Readable<CustomBackdrop>;
+  /** Shared host-headroom store; omitted when load gating is not active. */
+  readonly headroom?: Readable<HostHeadroomState>;
   readonly target?: AppearanceTarget | null;
+  /** Optional frame scheduler for coalescing rapid updates (defaults to requestAnimationFrame when present). */
+  readonly scheduleFrame?: ((callback: () => void) => number) | null;
+  readonly cancelFrame?: ((handle: number) => void) | null;
+  /** Optional planner hook (defaults to `planAppearance`); exported for unit tests. */
+  readonly plan?: typeof planAppearance;
 }
 
 /**
  * Keeps the document in step with the stores. Returns the unsubscribe. Outside a
  * document (SSR, a unit test with no DOM) it does nothing and says so by
  * returning a no-op.
+ *
+ * The first emission applies synchronously so boot has no unstyled flash.
+ * Subsequent rapid updates (such as slider drags) coalesce to at most one DOM
+ * write per animation frame when `requestAnimationFrame` is available, and fall
+ * back to synchronous application when it is not (SSR / Node tests).
  */
 export function installAppearance(sources: AppearanceSources): () => void {
   const target = sources.target ?? (typeof document === "undefined" ? null : document.documentElement);
   if (!target) return () => {};
   const systemContrast = writable<boolean>(systemPrefersMoreContrast());
   const stopContrastWatch = watchSystemContrast((more) => systemContrast.set(more));
+  const planFn = sources.plan ?? planAppearance;
+  const scheduleFrame =
+    sources.scheduleFrame !== undefined
+      ? sources.scheduleFrame
+      : typeof requestAnimationFrame === "function"
+        ? (cb: () => void) => requestAnimationFrame(cb)
+        : null;
+  const cancelFrame =
+    sources.cancelFrame !== undefined
+      ? sources.cancelFrame
+      : typeof cancelAnimationFrame === "function"
+        ? (id: number) => cancelAnimationFrame(id)
+        : null;
+
+  type CombinedState = {
+    prefs: AppearancePrefs;
+    theme: Appearance;
+    nativeMaterial: boolean;
+    customBackdrop: CustomBackdrop;
+    hostHeadroom: HostHeadroomState;
+    systemContrastMore: boolean;
+  };
   const combined = derived(
-    [sources.prefs, sources.theme, sources.platform, sources.customBackdrop ?? NO_CUSTOM_BACKDROP, systemContrast],
-    ([prefs, theme, platform, customBackdrop, systemContrastMore]) => ({
+    [
+      sources.prefs,
+      sources.theme,
+      sources.platform,
+      sources.customBackdrop ?? NO_CUSTOM_BACKDROP,
+      sources.headroom ?? NO_HOST_HEADROOM,
+      systemContrast,
+    ],
+    ([prefs, theme, platform, customBackdrop, hostHeadroom, systemContrastMore]): CombinedState => ({
       prefs,
       theme,
       nativeMaterial: platform.native_material,
       customBackdrop,
+      hostHeadroom,
       systemContrastMore,
     }),
   );
-  const unsubscribe = combined.subscribe(({ prefs, theme, nativeMaterial, customBackdrop, systemContrastMore }) => {
-    const plan = planAppearance(prefs, { theme, nativeMaterial, customBackdrop, systemContrastMore });
-    floorStore.set(plan.materialFloor);
+
+  let initialized = false;
+  let lastPlan: AppearancePlan | null = null;
+  let lastAccent: AccentId | null = null;
+  let lastTheme: Appearance | null = null;
+  let pendingState: CombinedState | null = null;
+  let pendingFrame: number | null = null;
+
+  const applyState = ({ prefs, theme, nativeMaterial, customBackdrop, hostHeadroom, systemContrastMore }: CombinedState) => {
+    const plan = planFn(prefs, { theme, nativeMaterial, customBackdrop, hostHeadroom, systemContrastMore });
+    if (lastPlan === null || lastPlan.materialFloor !== plan.materialFloor) {
+      floorStore.set(plan.materialFloor);
+    }
+    const accentChanged =
+      lastPlan === null ||
+      lastAccent !== prefs.accent ||
+      lastTheme !== theme ||
+      lastPlan.accentOverride !== plan.accentOverride;
     // Order matters: the override first, so the `applyAccent` below (and the one
     // App.svelte runs on every accent change) writes the same value.
-    setAccentOverride(plan.accentOverride);
-    writeAppearance(plan, target);
-    applyAccent(prefs.accent, theme, target);
-    setUserTransparencyReduced(plan.transparencyReduced);
-    noteStore.set(plan.notes);
+    if (accentChanged) {
+      setAccentOverride(plan.accentOverride);
+    }
+    writeAppearance(plan, target, lastPlan);
+    if (accentChanged) {
+      applyAccent(prefs.accent, theme, target);
+      lastAccent = prefs.accent;
+      lastTheme = theme;
+    }
+    if (lastPlan === null || lastPlan.transparencyReduced !== plan.transparencyReduced) {
+      setUserTransparencyReduced(plan.transparencyReduced);
+    }
+    if (lastPlan === null || !sameNotes(lastPlan.notes, plan.notes)) {
+      noteStore.set(plan.notes);
+    }
+    lastPlan = plan;
+  };
+
+  const unsubscribe = combined.subscribe((state) => {
+    if (!initialized || scheduleFrame === null) {
+      initialized = true;
+      applyState(state);
+      return;
+    }
+    pendingState = state;
+    if (pendingFrame === null) {
+      pendingFrame = scheduleFrame(() => {
+        pendingFrame = null;
+        const next = pendingState;
+        pendingState = null;
+        if (next !== null) applyState(next);
+      });
+    }
   });
+
   return () => {
     stopContrastWatch();
     unsubscribe();
+    if (pendingFrame !== null) {
+      cancelFrame?.(pendingFrame);
+      pendingFrame = null;
+    }
+    pendingState = null;
   };
 }
 

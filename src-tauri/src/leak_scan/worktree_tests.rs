@@ -251,3 +251,78 @@ fn a_listing_keeps_an_untracked_path_distinct_from_a_tracked_one() {
         .collect();
     assert_eq!(paths, vec![("a.txt", true), ("b.txt", false)]);
 }
+
+#[test]
+fn include_ignored_scans_env_files_and_skips_bulk_ignored_dirs() {
+    let dir = repo();
+    write(
+        dir.path(),
+        ".gitignore",
+        ".env\nsecrets/\nnode_modules/\ntarget/\ntmp/\n",
+    );
+    write(dir.path(), ".env", &format!("API_KEY={}\n", github_pat()));
+    write(
+        dir.path(),
+        "secrets/local.env",
+        &format!("TOKEN={}\n", github_pat()),
+    );
+    write(
+        dir.path(),
+        "node_modules/pkg/index.js",
+        &format!("const k = '{}';\n", github_pat()),
+    );
+    write(
+        dir.path(),
+        "target/debug/out.txt",
+        &format!("{}\n", github_pat()),
+    );
+    write(
+        dir.path(),
+        "tmp/scratch.txt",
+        &format!("{}\n", github_pat()),
+    );
+
+    // Default scan still ignores all of them.
+    let default_scan = scan_worktree(dir.path(), limits()).expect("default scan runs");
+    assert_eq!(default_scan.tally.hits_total, 0, "{:?}", default_scan.tally);
+    assert!(default_scan.ignored.is_empty());
+
+    // Opt-in ignored scan reads `.env` and `secrets/local.env`, skipping bulk dirs.
+    let scan = scan_worktree(
+        dir.path(),
+        WorktreeLimits {
+            include_ignored: true,
+            ..limits()
+        },
+    )
+    .expect("ignored scan runs");
+    assert_eq!(scan.tally.hits_total, 2, "{:?}", scan.tally);
+    let mut hit_paths: Vec<&str> = scan.tally.hits.iter().map(|h| h.path.as_str()).collect();
+    hit_paths.sort();
+    assert_eq!(hit_paths, vec![".env", "secrets/local.env"]);
+    assert!(scan.ignored.contains(".env"));
+    assert!(scan.ignored.contains("secrets/local.env"));
+    assert!(!scan.untracked.contains(".env"));
+    assert!(!scan.untracked.contains("secrets/local.env"));
+}
+
+#[cfg(unix)]
+#[test]
+fn include_ignored_never_follows_symlinks() {
+    let dir = repo();
+    let outside = TempDir::new().unwrap();
+    let outside_secret = outside.path().join("outside.env");
+    std::fs::write(&outside_secret, format!("TOKEN={}\n", github_pat())).unwrap();
+    write(dir.path(), ".gitignore", ".env\n");
+    std::os::unix::fs::symlink(&outside_secret, dir.path().join(".env")).unwrap();
+
+    let scan = scan_worktree(
+        dir.path(),
+        WorktreeLimits {
+            include_ignored: true,
+            ..limits()
+        },
+    )
+    .expect("ignored scan runs");
+    assert_eq!(scan.tally.hits_total, 0, "{:?}", scan.tally);
+}

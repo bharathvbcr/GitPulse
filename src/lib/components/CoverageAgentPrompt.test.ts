@@ -10,4 +10,19 @@ describe("CoverageAgentPrompt", () => {
     expect(source).toContain("sameRepo(session.repoPath, repoPath, pathOptions)");
     expect(source).not.toMatch(/session\.repoPath === repoPath/);
   });
+
+  it("auto-rescans once when the current repository session enters exited using module-level deduplication", () => {
+    expect(source).toContain('session.status !== "exited"');
+    expect(source).toContain("coverageSessionVerification.markHandled(session.id)");
+    expect(source).toContain("untrack(() => onRescan())");
+  });
+
+  it("renders live verification copy instead of static manual rescan instructions", () => {
+    expect(source).toContain("describeAgentVerification(recentSession.status, scanning, delta)");
+    expect(source).not.toContain("Session status does not verify coverage. Rescan after the report is written.");
+  });
+
+  it("forwards unsuccessfulScripts and scanError into formatCoverageAgentPrompt", () => {
+    expect(source).toContain("{ unsuccessfulScripts, scanError }");
+  });
 });

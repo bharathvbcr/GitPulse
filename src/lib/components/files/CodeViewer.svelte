@@ -68,15 +68,27 @@
     sliceTokensWithMatches,
     stepMatch,
     type LineMatchRange,
+    type SearchResult,
   } from "../../text/lineSearch";
   import { extractSelectionSeed } from "../../files/fileSearchTarget";
   import { debounce } from "../../async/debounce";
   import { SEARCH_DEBOUNCE_MS } from "../../files/searchLimits";
+  import {
+    closeDocumentBuffer,
+    getDocumentLines,
+    openDocumentBuffer,
+    searchDocumentBuffer,
+    type ViewportDocumentInfo,
+  } from "../../files/documentBufferClient";
+  import { MAX_VIRTUAL_SCROLL_HEIGHT, rowIndexToScrollTop, type VirtualWindow } from "../../dom/virtualWindow";
   import type { LineEnding } from "../../files/types";
 
   let {
     filePath,
     content,
+    repoPath = null,
+    folderMode = false,
+    viewportDocument = null,
     eol = null,
     invalidUtf8Bytes = 0,
     diskBase = null,
@@ -92,6 +104,11 @@
   }: {
     filePath: string;
     content: string;
+    /** Repository or folder root for opening oversized files via DocumentBufferService. */
+    repoPath?: string | null;
+    folderMode?: boolean;
+    /** Rust DocumentBufferService handle when an oversized file (>8 MiB) bypassed full-blob transfer. */
+    viewportDocument?: ViewportDocumentInfo | null;
     /** The file's line endings as read from disk; null when unknown. */
     eol?: LineEnding | null;
     /** Bytes `content` shows as U+FFFD because the file is not valid UTF-8. */
@@ -126,6 +143,22 @@
   let statusBar: HTMLDivElement | undefined = $state();
   const OVERSCAN = 20;
   const MAX_RENDER_LINES = 80_000;
+  const MAX_INLINE_EDIT_BYTES = 8 * 1024 * 1024;
+  const DOC_WINDOW_PREFETCH = 120;
+
+  let ownedDocHandle = $state<ViewportDocumentInfo | null>(null);
+  let activeViewportDoc = $derived(viewportDocument ?? ownedDocHandle);
+  let viewportActive = $derived(activeViewportDoc !== null);
+  let docWindowStart = $state(0);
+  let docWindowLines = $state.raw<readonly string[]>([]);
+  let docViewportHeight = 0;
+  let docWindowSeq = 0;
+  let backendSearchResult = $state.raw<SearchResult>({
+    matches: [],
+    truncated: false,
+    invalid: false,
+  });
+  let backendSearchSeq = 0;
 
   let isEditing = $state(false);
   let editDraft = $state("");
@@ -232,6 +265,31 @@
 
   let language = $derived<SupportedLanguage>(detectLanguageFromPath(filePath));
   let backendLanguage = $derived(detectBackendLanguageFromPath(filePath));
+  // One split, not two. Decoupled from `editDraft`: typing in edit mode never
+  // re-splits the whole file string or recomputes read-only line derivations.
+  let splitFile = $derived.by(() => {
+    if (viewportDocument) {
+      return { lines: [] as string[], truncated: false };
+    }
+    const text = content;
+    const lines = text.split("\n");
+    const truncated = lines.length > MAX_RENDER_LINES;
+    return { lines: truncated ? lines.slice(0, MAX_RENDER_LINES) : lines, truncated };
+  });
+  let rawLines = $derived(splitFile.lines);
+  let linesTruncated = $derived(splitFile.truncated);
+  let totalLineCount = $derived(activeViewportDoc ? activeViewportDoc.line_count : rawLines.length);
+  let byteSize = $derived(activeViewportDoc ? activeViewportDoc.byte_size : content.length);
+  let displayTruncated = $derived(linesTruncated && !viewportActive);
+
+  function lineTextAt(lineIdx: number): string {
+    if (viewportActive) {
+      if (lineIdx < docWindowStart || lineIdx >= docWindowStart + docWindowLines.length) return "";
+      return docWindowLines[lineIdx - docWindowStart] ?? "";
+    }
+    return rawLines[lineIdx] ?? "";
+  }
+
   /**
    * Why this file must not be edited here, or null. The textarea cannot hold
    * the bytes a lossy decode replaced, nor keep mixed line endings per line,
@@ -239,11 +297,15 @@
    * the same writes; this keeps the editor from offering them at all.
    */
   let editBlockedReason = $derived(
-    invalidUtf8Bytes > 0
-      ? `${invalidUtf8Bytes} byte${invalidUtf8Bytes === 1 ? "" : "s"} in this file ${invalidUtf8Bytes === 1 ? "is" : "are"} not valid UTF-8 and show as \u{FFFD}. Editing is off because saving would replace them permanently.`
-      : eol === "mixed"
-        ? "This file mixes line endings. Editing is off because saving would rewrite every one of them."
-        : null,
+    activeViewportDoc?.edit_blocked_reason
+      ? activeViewportDoc.edit_blocked_reason
+      : byteSize > MAX_INLINE_EDIT_BYTES
+        ? "This file exceeds the 8 MiB inline editing limit. Open it in an external editor to modify it."
+        : invalidUtf8Bytes > 0
+          ? `${invalidUtf8Bytes} byte${invalidUtf8Bytes === 1 ? "" : "s"} in this file ${invalidUtf8Bytes === 1 ? "is" : "are"} not valid UTF-8 and show as \u{FFFD}. Editing is off because saving would replace them permanently.`
+          : eol === "mixed"
+            ? "This file mixes line endings. Editing is off because saving would rewrite every one of them."
+            : null,
   );
   /**
    * The text as the textarea will hand it back: its value turns CRLF into LF.
@@ -254,18 +316,89 @@
   let eolLabel = $derived(eol === "mixed" ? "Mixed EOL" : eol ? eol.toUpperCase() : null);
   let hasUnsavedChanges = $derived(dirty || (isEditing && editDraft !== editBaseline));
 
-  // One split, not two. `linesTruncated` used to re-split the whole file just
-  // to compare a length and then throw the array away — a second full pass and
-  // a second full allocation, on a string that can be 80,000 lines long, every
-  // time either input changed.
-  let splitFile = $derived.by(() => {
-    const text = isEditing ? editDraft : content;
-    const lines = text.split("\n");
-    const truncated = lines.length > MAX_RENDER_LINES;
-    return { lines: truncated ? lines.slice(0, MAX_RENDER_LINES) : lines, truncated };
+  // When an inline blob exceeded MAX_RENDER_LINES (80,000 lines) and a repo root
+  // is available, promote the viewer to a Rust DocumentBufferService handle so
+  // all lines remain viewable and searchable without truncation.
+  $effect(() => {
+    const repo = repoPath ?? $currentRepoPath;
+    const path = filePath;
+    const shouldPromote = !viewportDocument && linesTruncated && Boolean(repo) && Boolean(path);
+    if (!shouldPromote || !repo) {
+      untrack(() => {
+        if (ownedDocHandle) {
+          const toClose = ownedDocHandle.handle_id;
+          ownedDocHandle = null;
+          void closeDocumentBuffer(toClose).catch(() => {});
+        }
+      });
+      return;
+    }
+    const guard = createAsyncGuard();
+    void openDocumentBuffer(repo, path, folderMode)
+      .then((opened) => {
+        if (!guard.isLive() || opened.is_binary) {
+          void closeDocumentBuffer(opened.handle_id).catch(() => {});
+          return;
+        }
+        ownedDocHandle = {
+          handle_id: opened.handle_id,
+          line_count: opened.line_count,
+          byte_size: opened.byte_size,
+          editable: opened.editable,
+          edit_blocked_reason: opened.edit_blocked_reason,
+        };
+      })
+      .catch(() => {});
+    return () => {
+      guard.cancel();
+      untrack(() => {
+        if (ownedDocHandle) {
+          const toClose = ownedDocHandle.handle_id;
+          ownedDocHandle = null;
+          void closeDocumentBuffer(toClose).catch(() => {});
+        }
+      });
+    };
   });
-  let rawLines = $derived(splitFile.lines);
-  let linesTruncated = $derived(splitFile.truncated);
+
+  async function fetchDocumentWindow(handleId: number, startLine: number, count: number) {
+    const seq = ++docWindowSeq;
+    try {
+      const res = await getDocumentLines(handleId, Math.max(0, startLine), Math.max(80, count));
+      if (seq !== docWindowSeq || activeViewportDoc?.handle_id !== handleId) return;
+      docWindowStart = res.start_line;
+      docWindowLines = res.lines;
+    } catch {
+      /* keep existing window lines */
+    }
+  }
+
+  $effect(() => {
+    const handleId = activeViewportDoc?.handle_id ?? null;
+    if (handleId === null) {
+      untrack(() => {
+        docWindowStart = 0;
+        docWindowLines = [];
+      });
+      return;
+    }
+    untrack(() => {
+      docWindowStart = 0;
+      docWindowLines = [];
+      void fetchDocumentWindow(handleId, 0, 240);
+    });
+  });
+
+  function handleDocWindowChange(win: VirtualWindow, vh: number) {
+    docViewportHeight = vh;
+    const handleId = activeViewportDoc?.handle_id ?? null;
+    if (handleId === null || totalLineCount === 0) return;
+    if (win.start < docWindowStart || win.end > docWindowStart + docWindowLines.length) {
+      const nextStart = Math.max(0, win.start - DOC_WINDOW_PREFETCH);
+      const nextCount = Math.max(240, win.end - win.start + DOC_WINDOW_PREFETCH * 2);
+      void fetchDocumentWindow(handleId, nextStart, nextCount);
+    }
+  }
 
   /**
    * Where each line starts: inside a block comment, a template literal, or
@@ -276,8 +409,9 @@
    * own text alone, because the construct that governs it may have opened
    * thousands of lines earlier.
    */
-  let carryAt = $derived.by(() => createCarryIndex(splitFile.lines, language));
-  let byteSize = $derived(content.length);
+  let carryAt = $derived.by(() =>
+    viewportActive ? (() => undefined) : createCarryIndex(splitFile.lines, language),
+  );
 
   /**
    * Whole-file tree-sitter tokens when MarkDev has a grammar for this
@@ -292,13 +426,14 @@
 
   $effect(() => {
     const lang = backendLanguage;
-    const text = isEditing ? editDraft : content;
+    const text = content;
     treeSitterGuard?.cancel();
     treeSitterLines = null;
     // A file past the render cap is drawn only up to the cap, so a
     // whole-document pass would tokenize lines nobody can scroll to.
     // `highlightDocument` itself refuses anything over the backend's 1 MiB.
     if (!usesBackendHighlight(lang) || isEditing || linesTruncated) return;
+    if (viewportActive) return;
     const guard = createAsyncGuard();
     treeSitterGuard = guard;
     void highlightDocument(lang, text).then((lines) => {
@@ -331,6 +466,43 @@
     applySearchQuery(next);
   });
 
+  // Backend full-file search when DocumentBufferService viewport mode is active.
+  $effect(() => {
+    const handleId = activeViewportDoc?.handle_id ?? null;
+    const q = debouncedQuery;
+    const cs = isCaseSensitive;
+    const rx = isRegex;
+    if (handleId === null || !q.trim()) {
+      untrack(() => {
+        backendSearchResult = { matches: [], truncated: false, invalid: false };
+      });
+      return;
+    }
+    const seq = ++backendSearchSeq;
+    void searchDocumentBuffer(handleId, q, {
+      caseSensitive: cs,
+      regex: rx,
+      cancelToken: `code-viewer-search:${handleId}`,
+    })
+      .then((res) => {
+        if (seq !== backendSearchSeq) return;
+        backendSearchResult = {
+          matches: res.matches.map((m) => ({
+            lineIndex: m.line_index,
+            colStart: m.col_start,
+            length: m.length,
+          })),
+          truncated: res.truncated,
+          invalid: res.invalid,
+          reason: res.reason ?? undefined,
+        };
+      })
+      .catch(() => {
+        if (seq !== backendSearchSeq) return;
+        backendSearchResult = { matches: [], truncated: false, invalid: false };
+      });
+  });
+
   // Search matches across lines. The loop this replaced never advanced past a
   // zero-length match, so a pattern like `a*` or `\b` — anything a user can
   // type into a regex box — spun forever. `text/lineSearch` owns it now, and
@@ -338,7 +510,9 @@
   // whose nesting can backtrack catastrophically, bounds the scan with a
   // deadline, and caps the match list while reporting the cap honestly.
   let searchResult = $derived(
-    findMatches(rawLines, debouncedQuery, { caseSensitive: isCaseSensitive, regex: isRegex }),
+    viewportActive
+      ? backendSearchResult
+      : findMatches(rawLines, debouncedQuery, { caseSensitive: isCaseSensitive, regex: isRegex }),
   );
   let searchMatches = $derived(searchResult.matches);
 
@@ -401,7 +575,7 @@
 
   let matchTicks = $derived(
     isSearchOpen && !isEditing && searchMatches.length > 0
-      ? buildMatchTicks(searchMatches, rawLines.length, currentMatchIdx)
+      ? buildMatchTicks(searchMatches, totalLineCount, currentMatchIdx)
       : [],
   );
 
@@ -409,18 +583,26 @@
     if (column === null || column === undefined || !Number.isInteger(column) || column < 1) {
       return 1;
     }
-    const lineLen = rawLines[lineNum - 1]?.length ?? 0;
-    return Math.min(column, lineLen + 1);
+    const lineLen = lineTextAt(lineNum - 1).length;
+    return viewportActive && lineLen === 0 ? column : Math.min(column, lineLen + 1);
   }
 
   function focusEditorAt(lineNum: number, column: number, length = 0, shouldFocus = false) {
     if (!isEditing || !editorTextareaEl) return;
-    let offset = Math.max(0, column - 1);
-    for (let i = 0; i < lineNum - 1; i += 1) {
-      offset += (rawLines[i]?.length ?? 0) + 1;
+    let lineStart = 0;
+    let currentLine = 1;
+    while (currentLine < lineNum && lineStart < editDraft.length) {
+      const nl = editDraft.indexOf("\n", lineStart);
+      if (nl < 0) {
+        lineStart = editDraft.length;
+        break;
+      }
+      lineStart = nl + 1;
+      currentLine += 1;
     }
+    const offset = Math.min(editDraft.length, lineStart + Math.max(0, column - 1));
     if (shouldFocus) editorTextareaEl.focus();
-    editorTextareaEl.setSelectionRange(offset, offset + Math.max(0, length));
+    editorTextareaEl.setSelectionRange(offset, Math.min(editDraft.length, offset + Math.max(0, length)));
     editorTextareaEl.scrollTop = Math.max(0, (lineNum - 1) * Math.max(1, rowPx) - 80);
   }
 
@@ -438,11 +620,14 @@
   }
 
   function scrollToLine(lineIdx: number) {
-    scrollTop = Math.max(0, lineIdx * rowPx - 80);
+    const isScaled = totalLineCount * rowPx > MAX_VIRTUAL_SCROLL_HEIGHT;
+    scrollTop = rowIndexToScrollTop(lineIdx, totalLineCount, rowPx, docViewportHeight, isScaled ? 0 : 80);
   }
 
   function handleGoToLine(targetInput: unknown, column?: number | null) {
-    const num = goToLineTarget(targetInput, rawLines.length);
+    const num = viewportActive
+      ? goToLineTarget(targetInput, totalLineCount)
+      : goToLineTarget(targetInput, rawLines.length);
     if (num === null) return;
     const col = clampColumnForLine(num, column);
     selectedLine = num;
@@ -882,10 +1067,10 @@
    */
   $effect(() => {
     const path = filePath;
-    const lineCount = rawLines.length;
     // Read through the store so a request made while this file is already
     // open (a hit in the palette or Search for the shown file) re-runs the
     // effect; `consumeReveal` alone reads the slot untracked.
+    const lineCount = rawLines.length || (viewportActive ? totalLineCount : 0);
     const pending = $revealRequest;
     if (!path || lineCount === 0 || !pending || pending.path !== path) return;
     const target = consumeReveal(path);
@@ -909,7 +1094,7 @@
   let appliedRevealSeq = 0;
   $effect(() => {
     const target = revealTarget;
-    const lineCount = rawLines.length;
+    const lineCount = totalLineCount;
     if (!target || lineCount === 0 || target.seq === appliedRevealSeq) return;
     appliedRevealSeq = target.seq;
     if (!target.line || target.line <= 0) return;
@@ -932,7 +1117,8 @@
     let twoSpaces = 0;
     let fourSpaces = 0;
     let tabs = 0;
-    for (const l of rawLines.slice(0, 50)) {
+    const sampleLines = viewportActive ? docWindowLines.slice(0, 50) : rawLines.slice(0, 50);
+    for (const l of sampleLines) {
       if (l.startsWith("\t")) tabs++;
       else if (l.startsWith("    ")) fourSpaces++;
       else if (l.startsWith("  ")) twoSpaces++;
@@ -966,7 +1152,7 @@
     <div bind:this={actionBar} class="gp-header-scroll">
       <div class="flex items-center justify-between gap-2 px-3 py-1.5 min-w-max w-full">
     <div class="flex items-center gap-2 shrink-0">
-      <span class="text-meta font-mono text-textMuted">{rawLines.length}{linesTruncated ? "+" : ""} lines</span>
+      <span class="text-meta font-mono text-textMuted">{totalLineCount}{displayTruncated ? "+" : ""} lines</span>
       <span class="text-faint">•</span>
       <span class="text-meta font-mono text-textMuted">{(byteSize / 1024).toFixed(1)} KB</span>
       <span class="text-faint">•</span>
@@ -1005,8 +1191,8 @@
           placeholder="Find in file…"
           shortcut={shortcutTextLabel("⌘F", $hostPlatform.os)}
           goToShortcut={shortcutTextLabel("⌘G", $hostPlatform.os)}
-          lineCount={rawLines.length}
-          status={matchLabel(linesTruncated ? { ...searchResult, truncated: true } : searchResult, currentMatchIdx)}
+          lineCount={totalLineCount}
+          status={matchLabel(displayTruncated ? { ...searchResult, truncated: true } : searchResult, currentMatchIdx)}
           invalid={searchResult.invalid}
           hasMatches={matchCount > 0}
           onstep={(delta) => (delta === 1 ? nextMatch() : prevMatch())}
@@ -1199,7 +1385,7 @@
 
   <!-- Main Code Surface -->
   <div class="flex-1 min-h-0 relative overflow-hidden bg-background flex flex-col">
-    {#if linesTruncated && !isEditing}
+    {#if displayTruncated && !isEditing}
       <div class="shrink-0 px-3 py-1.5 text-meta text-warn bg-warn/10">
         Showing the first {MAX_RENDER_LINES.toLocaleString()} lines. Open the file externally to view the rest.
       </div>
@@ -1225,11 +1411,13 @@
           style="font-size: {0.75 * (zoomPercent / 100)}rem;"
         >
           <VirtualList
-            items={rawLines}
+            items={viewportActive ? undefined : rawLines}
+            itemCount={totalLineCount}
             rowHeight={rowPx}
             overscan={OVERSCAN}
             contentWidth
             bind:scrollTop
+            onWindowChange={handleDocWindowChange}
             class="h-full"
           >
             {#snippet row(line, lineIdx)}
@@ -1238,7 +1426,7 @@
                 (selectedLineEnd === null
                   ? selectedLine === lineNum
                   : lineNum >= Math.min(selectedLine, selectedLineEnd) && lineNum <= Math.max(selectedLine, selectedLineEnd))}
-              {@const lineText = line ?? ""}
+              {@const lineText = viewportActive ? lineTextAt(lineIdx) : (line ?? "")}
               {@const tokens = tokensForLine(lineText, lineIdx)}
               {@const lineMatches = matchesByLine.get(lineIdx) ?? []}
               {@const spans = lineMatches.length > 0
@@ -1398,7 +1586,7 @@
       <button
         type="button"
         onclick={() => void findFieldRef?.openLine()}
-        disabled={rawLines.length === 0}
+        disabled={totalLineCount === 0}
         class="hover:text-textPrimary transition-colors cursor-pointer disabled:cursor-default disabled:hover:text-textMuted"
         title="Go to line ({shortcutTextLabel('⌘G', $hostPlatform.os)})"
         data-status-goto-line
@@ -1412,7 +1600,7 @@
       {/if}
     </div>
     <div class="flex items-center gap-3 shrink-0">
-      <span>{rawLines.length} lines</span>
+      <span>{totalLineCount} lines</span>
       <span>•</span>
       <span class="text-accent font-semibold">{language.toUpperCase()}</span>
     </div>

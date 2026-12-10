@@ -17,6 +17,7 @@
     compact = false,
     title,
     testId,
+    retryTestId,
   }: {
     message: string;
     onRetry?: () => void;
@@ -27,6 +28,8 @@
     compact?: boolean;
     title?: string;
     testId?: string;
+    /** Optional `data-testid` for the retry button. */
+    retryTestId?: string;
   } = $props();
 </script>
 
@@ -55,6 +58,7 @@
           data-size="sm"
           disabled={retrying}
           aria-busy={retrying ? "true" : undefined}
+          data-testid={retryTestId}
           onclick={onRetry}
         >
           {#if !compact || retrying}

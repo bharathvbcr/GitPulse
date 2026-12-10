@@ -3645,7 +3645,7 @@ mod ref_guard {
     /// Splits a shell string into top-level command segments (`;`, `\n`, `|`,
     /// `||`, `&&`, `&`), respecting `'...'`, `"..."`, and `\` escapes, and also
     /// collects any `$(...)` / `` `...` `` sub-expressions for recursive checks.
-    fn split_segments_and_substitutions(command: &str) -> (Vec<String>, Vec<String>) {
+    pub(super) fn split_segments_and_substitutions(command: &str) -> (Vec<String>, Vec<String>) {
         let mut segments = Vec::new();
         let mut substitutions = Vec::new();
         let mut current = String::new();
@@ -3795,7 +3795,7 @@ mod ref_guard {
         (segments, substitutions)
     }
 
-    fn tokenize_segment(segment: &str) -> Vec<String> {
+    pub(super) fn tokenize_segment(segment: &str) -> Vec<String> {
         let mut tokens = Vec::new();
         let mut current = String::new();
         let mut in_token = false;
@@ -3873,7 +3873,7 @@ mod ref_guard {
             && chars.all(|c| c.is_ascii_alphanumeric() || c == '_')
     }
 
-    fn is_git_exe(token: &str) -> bool {
+    pub(super) fn is_git_exe(token: &str) -> bool {
         let clean = token.trim_matches(|c| matches!(c, '(' | ')'));
         clean == "git"
             || clean == "git.exe"
@@ -3891,7 +3891,7 @@ mod ref_guard {
         matches!(base, "sh" | "bash" | "zsh" | "dash" | "ksh")
     }
 
-    fn unwrap_prefixes(tokens: &[String]) -> usize {
+    pub(super) fn unwrap_prefixes(tokens: &[String]) -> usize {
         let mut idx = 0;
         while idx < tokens.len() {
             let tok = tokens[idx].as_str();
@@ -3964,7 +3964,7 @@ mod ref_guard {
             .map(|sub| (sub.as_str(), &tokens[idx + 1..]))
     }
 
-    fn extract_shell_c_script(tokens: &[String]) -> Option<&str> {
+    pub(super) fn extract_shell_c_script(tokens: &[String]) -> Option<&str> {
         let idx = unwrap_prefixes(tokens);
         let exe = tokens.get(idx)?.as_str();
         if !is_shell_exe(exe) {
@@ -4582,6 +4582,487 @@ fn fail_closed_remote_push_denial(detail: &str) -> HookOutput {
     }
 }
 
+// secret_gate:start
+/// Non-bypassable `PreToolUse` secret scan gate for raw `git commit` and
+/// `git push` Bash commands. Reuses [`ref_guard`]'s shell segment and
+/// substitution tokenizer so wrapped commands (`sh -c`, `bash -c`, `git -C`,
+/// `$(...)`, compound chains) cannot bypass `dc-redact` scanning.
+mod secret_gate {
+    use super::{clamp_to_total, find_git_root, ref_guard, BUDGET, STARTED};
+    use crate::leak_scan::range::{guard_push_within, PushRefs, RangeLimits};
+    use crate::leak_scan::staged::{guard_commit, refusal, Gate, Policy, ScanFailure};
+    use std::path::{Path, PathBuf};
+    use std::time::{Duration, Instant};
+
+    const COMPOUND_COMMIT_REFUSAL: &str = "Commit blocked by the secret scan. Nothing was committed.\n\
+        Do not combine staging (such as `git add ... && git commit` or `git commit -a`) with `git commit` in a single command.\n\
+        Stage your changes first with `git add`, then run `git commit` as a separate command so the secret scan can inspect the staged index.";
+
+    struct GitInvocation<'a> {
+        subcommand: &'a str,
+        rest: &'a [String],
+        c_paths: Vec<&'a str>,
+        git_dir: Option<&'a str>,
+        work_tree: Option<&'a str>,
+    }
+
+    fn extract_git_invocation(tokens: &[String]) -> Option<GitInvocation<'_>> {
+        let mut idx = ref_guard::unwrap_prefixes(tokens);
+        let exe = tokens.get(idx)?.as_str();
+        if !ref_guard::is_git_exe(exe) {
+            return None;
+        }
+        idx += 1;
+        let mut c_paths = Vec::new();
+        let mut git_dir = None;
+        let mut work_tree = None;
+        while idx < tokens.len() {
+            let arg = tokens[idx].as_str();
+            if arg == "--" {
+                idx += 1;
+                break;
+            }
+            if matches!(arg, "--version" | "--help") {
+                return Some(GitInvocation {
+                    subcommand: arg,
+                    rest: &tokens[idx + 1..],
+                    c_paths,
+                    git_dir,
+                    work_tree,
+                });
+            }
+            if arg == "-C" {
+                if let Some(p) = tokens.get(idx + 1) {
+                    c_paths.push(p.as_str());
+                    idx += 2;
+                } else {
+                    idx += 1;
+                }
+                continue;
+            }
+            if let Some(p) = arg.strip_prefix("-C").filter(|v| !v.is_empty()) {
+                c_paths.push(p);
+                idx += 1;
+                continue;
+            }
+            if arg == "--git-dir" {
+                if let Some(p) = tokens.get(idx + 1) {
+                    git_dir = Some(p.as_str());
+                    idx += 2;
+                } else {
+                    idx += 1;
+                }
+                continue;
+            }
+            if let Some(p) = arg.strip_prefix("--git-dir=") {
+                git_dir = Some(p);
+                idx += 1;
+                continue;
+            }
+            if arg == "--work-tree" {
+                if let Some(p) = tokens.get(idx + 1) {
+                    work_tree = Some(p.as_str());
+                    idx += 2;
+                } else {
+                    idx += 1;
+                }
+                continue;
+            }
+            if let Some(p) = arg.strip_prefix("--work-tree=") {
+                work_tree = Some(p);
+                idx += 1;
+                continue;
+            }
+            if matches!(
+                arg,
+                "-c" | "--namespace"
+                    | "--super-prefix"
+                    | "--config-env"
+                    | "--exec-path"
+                    | "--attr-source"
+            ) {
+                idx += if idx + 1 < tokens.len() { 2 } else { 1 };
+                continue;
+            }
+            if arg.starts_with('-') {
+                idx += 1;
+                continue;
+            }
+            return Some(GitInvocation {
+                subcommand: arg,
+                rest: &tokens[idx + 1..],
+                c_paths,
+                git_dir,
+                work_tree,
+            });
+        }
+        tokens.get(idx).map(|sub| GitInvocation {
+            subcommand: sub.as_str(),
+            rest: &tokens[idx + 1..],
+            c_paths,
+            git_dir,
+            work_tree,
+        })
+    }
+
+    fn apply_cd(tokens: &[String], cwd: &mut PathBuf) {
+        let idx = ref_guard::unwrap_prefixes(tokens);
+        if tokens.get(idx).map(String::as_str) != Some("cd") {
+            return;
+        }
+        let mut i = idx + 1;
+        while i < tokens.len() {
+            let arg = tokens[i].as_str();
+            if arg == "--" {
+                i += 1;
+                break;
+            }
+            if arg.starts_with('-') && arg != "-" {
+                i += 1;
+                continue;
+            }
+            break;
+        }
+        if let Some(target) = tokens.get(i).map(String::as_str) {
+            if !target.is_empty()
+                && target != "-"
+                && !target.starts_with('$')
+                && !target.starts_with('~')
+            {
+                *cwd = cwd.join(target);
+            }
+        }
+    }
+
+    fn resolve_repo_root(effective_cwd: &Path, inv: &GitInvocation<'_>) -> Option<PathBuf> {
+        let mut dir = effective_cwd.to_path_buf();
+        for c in &inv.c_paths {
+            dir = dir.join(c);
+        }
+        if let Some(wt) = inv.work_tree {
+            dir = dir.join(wt);
+        }
+        if !dir.as_os_str().is_empty() {
+            if let Some(root) = find_git_root(&dir) {
+                return Some(root);
+            }
+        }
+        if let Some(gd) = inv.git_dir {
+            let gd_path = effective_cwd.join(gd);
+            if gd_path.exists() {
+                return Some(gd_path);
+            }
+        }
+        None
+    }
+
+    fn check_commit(
+        inv: &GitInvocation<'_>,
+        effective_cwd: &Path,
+        staged_in_command: bool,
+        deadline: Instant,
+    ) -> Option<String> {
+        if inv.rest.iter().any(|a| a == "-h" || a == "--help") {
+            return None;
+        }
+        let mut auto_stages = false;
+        let mut pathspecs: Vec<String> = Vec::new();
+        let mut i = 0;
+        while i < inv.rest.len() {
+            let arg = inv.rest[i].as_str();
+            if arg == "--" {
+                pathspecs.extend(inv.rest[i + 1..].iter().cloned());
+                break;
+            }
+            if matches!(arg, "--all" | "--interactive" | "--patch") {
+                auto_stages = true;
+            } else if matches!(
+                arg,
+                "--message"
+                    | "--file"
+                    | "--reuse-message"
+                    | "--reedit-message"
+                    | "--template"
+                    | "--author"
+                    | "--date"
+                    | "--cleanup"
+                    | "--fixup"
+                    | "--squash"
+                    | "--trailer"
+                    | "--pathspec-from-file"
+            ) {
+                i += 2;
+                continue;
+            } else if arg.starts_with("--") {
+                // Other long flags (`--no-verify`, `--amend`, `--message=...`, etc.).
+            } else if arg.starts_with('-') && arg.len() > 1 {
+                let mut chars = arg[1..].chars().peekable();
+                let mut consumes_next = false;
+                while let Some(ch) = chars.next() {
+                    match ch {
+                        'a' | 'p' => auto_stages = true,
+                        'm' | 'F' | 'C' | 'c' | 't' => {
+                            if chars.peek().is_none() {
+                                consumes_next = true;
+                            }
+                            break;
+                        }
+                        'u' | 'S' => {
+                            // Optional attached argument only; stop parsing cluster.
+                            break;
+                        }
+                        _ => {}
+                    }
+                }
+                if consumes_next {
+                    i += 2;
+                    continue;
+                }
+            } else {
+                pathspecs.push(arg.to_string());
+            }
+            i += 1;
+        }
+
+        if staged_in_command || auto_stages {
+            return Some(COMPOUND_COMMIT_REFUSAL.to_string());
+        }
+
+        let repo_root = resolve_repo_root(effective_cwd, inv)?;
+        if deadline.saturating_duration_since(Instant::now()).is_zero() {
+            return Some(
+                refusal(
+                    Gate::Commit,
+                    None,
+                    Some(&ScanFailure(
+                        "hook deadline exceeded before the staged changes could be scanned".into(),
+                    )),
+                )
+                .into_message(),
+            );
+        }
+        match guard_commit(&repo_root, &pathspecs, Policy::Enforce) {
+            Ok(()) => None,
+            Err(err) => Some(err.into_message()),
+        }
+    }
+
+    fn check_push(
+        inv: &GitInvocation<'_>,
+        effective_cwd: &Path,
+        deadline: Instant,
+    ) -> Option<String> {
+        if inv.rest.iter().any(|a| a == "-h" || a == "--help") {
+            return None;
+        }
+        let mut is_delete = false;
+        let mut push_all = false;
+        let mut push_tags = false;
+        let mut push_mirror = false;
+        let mut follow_tags = false;
+        let mut explicit_repo: Option<&str> = None;
+        let mut positionals: Vec<&str> = Vec::new();
+        let mut i = 0;
+        while i < inv.rest.len() {
+            let arg = inv.rest[i].as_str();
+            if arg == "--" {
+                positionals.extend(inv.rest[i + 1..].iter().map(String::as_str));
+                break;
+            }
+            if matches!(arg, "-d" | "--delete") {
+                is_delete = true;
+            } else if matches!(arg, "--all" | "--branches") {
+                push_all = true;
+            } else if arg == "--tags" {
+                push_tags = true;
+            } else if arg == "--mirror" {
+                push_mirror = true;
+            } else if arg == "--follow-tags" {
+                follow_tags = true;
+            } else if arg == "--repo" {
+                if let Some(r) = inv.rest.get(i + 1) {
+                    explicit_repo = Some(r.as_str());
+                }
+                i += 2;
+                continue;
+            } else if let Some(r) = arg.strip_prefix("--repo=") {
+                explicit_repo = Some(r);
+            } else if matches!(
+                arg,
+                "--receive-pack" | "--exec" | "-o" | "--push-option" | "--recurse-submodules"
+            ) {
+                i += 2;
+                continue;
+            } else if arg.starts_with("--") {
+                // Other long flags (`--force`, `--no-verify`, `--set-upstream`, etc.).
+            } else if arg.starts_with('-') && arg.len() > 1 {
+                if arg[1..].contains('d') {
+                    is_delete = true;
+                }
+                if arg[1..].ends_with('o') {
+                    i += 2;
+                    continue;
+                }
+            } else {
+                positionals.push(arg);
+            }
+            i += 1;
+        }
+
+        if is_delete && !push_all && !push_tags && !push_mirror {
+            return None;
+        }
+
+        let (remote, refspecs): (Option<&str>, &[&str]) = if explicit_repo.is_some() {
+            (explicit_repo, &positionals)
+        } else {
+            (
+                positionals.first().copied(),
+                positionals.get(1..).unwrap_or(&[]),
+            )
+        };
+
+        let mut targets: Vec<PushRefs<'_>> = Vec::new();
+        if push_mirror {
+            targets.push(PushRefs::Mirror);
+        } else if push_all {
+            targets.push(PushRefs::All);
+        } else if push_tags && refspecs.is_empty() {
+            targets.push(PushRefs::Tags);
+        } else if refspecs.is_empty() {
+            targets.push(PushRefs::Branch(None));
+        } else {
+            for raw_spec in refspecs {
+                let spec = raw_spec.strip_prefix('+').unwrap_or(raw_spec);
+                if spec.starts_with('^') {
+                    continue;
+                }
+                if spec == ":" {
+                    targets.push(PushRefs::All);
+                    targets.push(PushRefs::Tags);
+                } else if let Some((src, _dst)) = spec.split_once(':') {
+                    if !src.is_empty() {
+                        targets.push(PushRefs::Branch(Some(src)));
+                    }
+                } else {
+                    targets.push(PushRefs::Branch(Some(spec)));
+                }
+            }
+        }
+        if (push_tags || follow_tags) && !push_mirror && !targets.contains(&PushRefs::Tags) {
+            targets.push(PushRefs::Tags);
+        }
+        if targets.is_empty() {
+            return None;
+        }
+
+        let repo_root = resolve_repo_root(effective_cwd, inv)?;
+        for target in targets {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                return Some(
+                    refusal(
+                        Gate::Push,
+                        None,
+                        Some(&ScanFailure(
+                            "hook deadline exceeded before the push could be scanned".into(),
+                        )),
+                    )
+                    .into_message(),
+                );
+            }
+            let limits = RangeLimits {
+                time: remaining,
+                ..RangeLimits::DEFAULT
+            };
+            if let Err(err) = guard_push_within(&repo_root, remote, target, Policy::Enforce, limits)
+            {
+                return Some(err.into_message());
+            }
+        }
+        None
+    }
+
+    fn check_bash_command_inner(
+        command: &str,
+        cwd: &Path,
+        depth: usize,
+        staged_in_command: &mut bool,
+        deadline: Instant,
+    ) -> Option<String> {
+        if command.trim().is_empty() || depth > 8 {
+            return None;
+        }
+        let (segments, substitutions) = ref_guard::split_segments_and_substitutions(command);
+        let mut effective_cwd = cwd.to_path_buf();
+        for segment in segments {
+            let tokens = ref_guard::tokenize_segment(&segment);
+            if tokens.is_empty() {
+                continue;
+            }
+            apply_cd(&tokens, &mut effective_cwd);
+            if let Some(inv) = extract_git_invocation(&tokens) {
+                match inv.subcommand {
+                    "add" | "stage" | "update-index" => {
+                        *staged_in_command = true;
+                    }
+                    "commit" => {
+                        if let Some(reason) =
+                            check_commit(&inv, &effective_cwd, *staged_in_command, deadline)
+                        {
+                            return Some(reason);
+                        }
+                    }
+                    "push" => {
+                        if let Some(reason) = check_push(&inv, &effective_cwd, deadline) {
+                            return Some(reason);
+                        }
+                    }
+                    _ => {}
+                }
+            } else if let Some(script) = ref_guard::extract_shell_c_script(&tokens) {
+                if let Some(reason) = check_bash_command_inner(
+                    script,
+                    &effective_cwd,
+                    depth + 1,
+                    staged_in_command,
+                    deadline,
+                ) {
+                    return Some(reason);
+                }
+            }
+        }
+        for sub in substitutions {
+            if let Some(reason) = check_bash_command_inner(
+                &sub,
+                &effective_cwd,
+                depth + 1,
+                staged_in_command,
+                deadline,
+            ) {
+                return Some(reason);
+            }
+        }
+        None
+    }
+
+    pub(super) fn check_bash_command_with_budget(
+        command: &str,
+        cwd: &str,
+        budget: Duration,
+    ) -> Option<String> {
+        let mut staged_in_command = false;
+        let deadline = Instant::now() + budget;
+        check_bash_command_inner(command, Path::new(cwd), 0, &mut staged_in_command, deadline)
+    }
+
+    pub(super) fn check_bash_command(command: &str, cwd: &str) -> Option<String> {
+        let budget = clamp_to_total(BUDGET, STARTED.get().copied());
+        check_bash_command_with_budget(command, cwd, budget)
+    }
+}
+// secret_gate:end
+
 /// [`run_command_gate`] with the budgeted runner injected. The tests run the
 /// job on their own thread, because the sidecar's test serial guard is
 /// reentrant only on the thread that holds it — the budget's worker thread
@@ -4591,6 +5072,12 @@ fn command_gate_with(
     run: impl FnOnce(CommandJob) -> Option<ScopedVerdict>,
 ) -> HookOutput {
     if let Some(reason) = ref_guard::check_bash_command(&input.command, 0) {
+        return HookOutput {
+            hook_specific_output: Some(decision(PRE_TOOL_USE, PermissionDecision::Deny, reason)),
+            system_message: None,
+        };
+    }
+    if let Some(reason) = secret_gate::check_bash_command(&input.command, &input.cwd) {
         return HookOutput {
             hook_specific_output: Some(decision(PRE_TOOL_USE, PermissionDecision::Deny, reason)),
             system_message: None,
@@ -5116,7 +5603,10 @@ fn shared_dirt_clause(snapshot: &InsightsSnapshot, shared: &insights::SharedWork
     } else {
         ""
     };
+    const MAX_NAMED: usize = 4;
+    let mut seen = std::collections::HashSet::new();
     let mut named = Vec::new();
+    let mut extra = 0usize;
     for claim in &snapshot.collisions.file_claims {
         if !shared.files.iter().any(|file| file == &claim.path) {
             continue;
@@ -5132,12 +5622,13 @@ fn shared_dirt_clause(snapshot: &InsightsSnapshot, shared: &insights::SharedWork
                 .map(|id| format!("{} claimed by run {id}", claim.path)),
         };
         if let Some(who) = who {
-            if !named.contains(&who) {
-                named.push(who);
+            if seen.insert(who.clone()) {
+                if named.len() < MAX_NAMED {
+                    named.push(who);
+                } else {
+                    extra += 1;
+                }
             }
-        }
-        if named.len() == 4 {
-            break;
         }
     }
     if named.is_empty() {
@@ -5146,12 +5637,162 @@ fn shared_dirt_clause(snapshot: &InsightsSnapshot, shared: &insights::SharedWork
             shared.files.len()
         )
     } else {
+        let more = if extra > 0 {
+            format!(" (+{extra} more)")
+        } else {
+            String::new()
+        };
         format!(
-            "{} dirty file(s); {}{trunc}",
+            "{} dirty file(s); {}{more}{trunc}",
             shared.files.len(),
             named.join(", ")
         )
     }
+}
+
+/// Concise worktree label for a file claim row in the session brief.
+fn claim_worktree_label(
+    snapshot: &InsightsSnapshot,
+    claim: &insights::claims::FileClaim,
+) -> String {
+    let raw = if !claim.worktree.trim().is_empty() {
+        claim.worktree.trim()
+    } else {
+        claim.cwd.as_deref().map(str::trim).unwrap_or("")
+    };
+    if raw.is_empty() {
+        return "unknown worktree".to_string();
+    }
+    if let Some(wt) = snapshot
+        .worktrees
+        .items
+        .iter()
+        .find(|w| same_path(&w.path, raw))
+    {
+        if !wt.name.trim().is_empty() {
+            return wt.name.trim().to_string();
+        }
+    }
+    Path::new(raw)
+        .file_name()
+        .map(|name| name.to_string_lossy().into_owned())
+        .filter(|name| !name.trim().is_empty())
+        .unwrap_or_else(|| raw.to_string())
+}
+
+/// Compact `file claims:` summary block for [`session_brief_with`].
+///
+/// Surfaces active `Declared` (including clean pre-edit) and `Observed` claims
+/// across worktrees, deduplicates identical `(path, holder, worktree)` rows,
+/// caps rendered rows with `(+N more)`, and reports `claims_truncated` /
+/// `claims_total` and degraded `claims_error` warnings without crowding later
+/// brief sections past [`BRIEF_LIMIT`].
+fn file_claims_lines(snapshot: &InsightsSnapshot) -> String {
+    const MAX_BRIEF_CLAIMS: usize = 5;
+    const MAX_CLAIM_LINE: usize = 96;
+    const MAX_CLAIM_WARNING: usize = 120;
+
+    let collisions = &snapshot.collisions;
+    let has_error = !collisions.claims_error.is_empty();
+    if collisions.file_claims.is_empty() && !collisions.claims_truncated {
+        if has_error {
+            return format!(
+                "file claims: UNAVAILABLE ({})\n",
+                or_unknown(&collisions.claims_error)
+            );
+        }
+        return String::new();
+    }
+
+    let mut seen = std::collections::HashSet::new();
+    let mut rendered = Vec::new();
+    let mut total_unique = 0usize;
+
+    for claim in &collisions.file_claims {
+        let wt_label = claim_worktree_label(snapshot, claim);
+        let wt_key = if !claim.worktree.trim().is_empty() {
+            claim.worktree.trim().trim_end_matches(['/', '\\'])
+        } else {
+            claim
+                .cwd
+                .as_deref()
+                .map(|c| c.trim().trim_end_matches(['/', '\\']))
+                .unwrap_or("")
+        };
+        let run_id = claim
+            .run_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|id| !id.is_empty());
+        let session_id = claim
+            .session_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|id| !id.is_empty());
+        let (kind, holder) = match claim.source {
+            insights::claims::ClaimSource::Declared => (
+                "declared",
+                run_id
+                    .map(|id| format!("run {id}"))
+                    .or_else(|| session_id.map(|id| format!("session {id}"))),
+            ),
+            insights::claims::ClaimSource::Observed => (
+                "observed",
+                session_id
+                    .map(|id| format!("session {id}"))
+                    .or_else(|| run_id.map(|id| format!("run {id}"))),
+            ),
+        };
+        let holder_key = holder.as_deref().unwrap_or(wt_label.as_str());
+        let dedup_key = (
+            claim.path.as_str().to_string(),
+            holder_key.to_string(),
+            wt_key.to_string(),
+        );
+        if !seen.insert(dedup_key) {
+            continue;
+        }
+        total_unique += 1;
+        if rendered.len() < MAX_BRIEF_CLAIMS {
+            let line = match holder {
+                Some(who) => format!("{} ({kind} by {who} in {wt_label})", claim.path),
+                None => format!("{} ({kind} in {wt_label})", claim.path),
+            };
+            rendered.push(one_bounded_line(&line, MAX_CLAIM_LINE));
+        }
+    }
+
+    let mut notes = Vec::new();
+    if collisions.claims_truncated {
+        if collisions.claims_total > 0 {
+            notes.push(format!("truncated from {} total", collisions.claims_total));
+        } else {
+            notes.push("truncated".to_string());
+        }
+    }
+    if has_error {
+        notes.push(format!(
+            "warning: {}",
+            one_bounded_line(&or_unknown(&collisions.claims_error), MAX_CLAIM_WARNING)
+        ));
+    }
+
+    let mut out = if notes.is_empty() {
+        format!("file claims: {total_unique} active\n")
+    } else {
+        format!(
+            "file claims: {total_unique} active ({})\n",
+            notes.join("; ")
+        )
+    };
+    for line in &rendered {
+        out.push_str(&format!("  - {line}\n"));
+    }
+    let omitted = total_unique.saturating_sub(rendered.len());
+    if omitted > 0 {
+        out.push_str(&format!("  - (+{omitted} more)\n"));
+    }
+    out
 }
 
 /// The SessionStart brief, over a snapshot someone else gathered.
@@ -5344,12 +5985,7 @@ fn session_brief_with(
         ));
     }
     out.push_str(&live_sessions_lines(&snapshot.agents.live, here));
-    if !snapshot.collisions.claims_error.is_empty() {
-        out.push_str(&format!(
-            "file claims: UNAVAILABLE ({})\n",
-            or_unknown(&snapshot.collisions.claims_error)
-        ));
-    }
+    out.push_str(&file_claims_lines(snapshot));
     for shared in &snapshot.collisions.shared_worktrees {
         out.push_str(&format!(
             "  ! {} live sessions share {}: {}\n",
@@ -8078,7 +8714,7 @@ mod tests {
                 available: true,
                 is_fresh: Some(true),
                 freshness_reason: None,
-                source_freshness: Some(true),
+                source_freshness: devmap_query::SourceFreshness::verified(true, 7),
                 analyzer_freshness: Some(true),
                 pending_count: Some(0),
                 db_path: "/repo/.devcouncil/codeintel/devmap.sqlite".to_string(),
@@ -8087,6 +8723,13 @@ mod tests {
                 total_symbols: Some(11294),
                 total_edges: Some(29940),
                 reason: None,
+                query_ready: true,
+                rebuild_required: false,
+                schema_outdated: false,
+                degraded_reason: None,
+                coverage_gaps: None,
+                quarantined_count: None,
+                resolution_rate: None,
             },
             deadline_expired: false,
             duration_ms: 12,
@@ -12007,6 +12650,220 @@ done
             !brief.contains("uncommitted here: 0 file(s)"),
             "a facet that did not run must never be briefed as a zero"
         );
+    }
+
+    #[test]
+    fn the_brief_renders_isolated_worktree_declared_observed_and_clean_pre_edit_claims() {
+        use crate::insights::claims::{ClaimSource, FileClaim};
+
+        let mut snapshot = snapshot_fixture();
+        assert!(snapshot.collisions.shared_worktrees.is_empty());
+        snapshot.collisions.file_claims = vec![
+            FileClaim {
+                source: ClaimSource::Declared,
+                session_id: None,
+                run_id: Some("lane:worker-a".into()),
+                path: "src/clean_planned.rs".into(),
+                worktree: "/repo/.claude/worktrees/feature".into(),
+                ts_ms: 100,
+                cwd: None,
+            },
+            // Duplicate of the same (path, holder, worktree) should be collapsed.
+            FileClaim {
+                source: ClaimSource::Declared,
+                session_id: None,
+                run_id: Some("lane:worker-a".into()),
+                path: "src/clean_planned.rs".into(),
+                worktree: "/repo/.claude/worktrees/feature".into(),
+                ts_ms: 200,
+                cwd: None,
+            },
+            FileClaim {
+                source: ClaimSource::Observed,
+                session_id: Some("sess-42".into()),
+                run_id: None,
+                path: "src/other.rs".into(),
+                worktree: "/repo/.claude/worktrees/other-lane".into(),
+                ts_ms: 300,
+                cwd: None,
+            },
+            // Neither session_id nor run_id: falls back to worktree label instead of dropping path.
+            FileClaim {
+                source: ClaimSource::Declared,
+                session_id: None,
+                run_id: None,
+                path: "src/anon_claim.rs".into(),
+                worktree: "/repo/.claude/worktrees/feature".into(),
+                ts_ms: 400,
+                cwd: None,
+            },
+        ];
+
+        let brief = session_brief(&snapshot, "/repo", "startup");
+        assert!(brief.contains("file claims: 3 active\n"), "{brief}");
+        assert!(
+            brief.contains("  - src/clean_planned.rs (declared by run lane:worker-a in feature)\n"),
+            "{brief}"
+        );
+        assert!(
+            brief.contains("  - src/other.rs (observed by session sess-42 in other-lane)\n"),
+            "{brief}"
+        );
+        assert!(
+            brief.contains("  - src/anon_claim.rs (declared in feature)\n"),
+            "{brief}"
+        );
+        assert_eq!(
+            brief.matches("src/clean_planned.rs").count(),
+            1,
+            "duplicate claim rows should be deduplicated:\n{brief}"
+        );
+        assert!(brief.contains("ledger: readable"), "{brief}");
+        assert!(brief.contains("code graph:"), "{brief}");
+    }
+
+    #[test]
+    fn the_brief_reports_claims_truncation_total_and_degraded_warnings_with_surviving_claims() {
+        use crate::insights::claims::{ClaimSource, FileClaim};
+
+        let mut snapshot = snapshot_fixture();
+        snapshot.collisions.claims_truncated = true;
+        snapshot.collisions.claims_total = 312;
+        snapshot.collisions.claims_error = "2 unreadable claim lines skipped".into();
+        snapshot.collisions.file_claims = (0..7)
+            .map(|i| FileClaim {
+                source: ClaimSource::Declared,
+                session_id: None,
+                run_id: Some(format!("run-{i}")),
+                path: format!("src/file_{i}.rs"),
+                worktree: "/repo/.claude/worktrees/feature".into(),
+                ts_ms: 100 + i as u64,
+                cwd: None,
+            })
+            .collect();
+
+        let brief = session_brief(&snapshot, "/repo", "startup");
+        assert!(
+            brief.contains(
+                "file claims: 7 active (truncated from 312 total; warning: 2 unreadable claim lines skipped)\n"
+            ),
+            "{brief}"
+        );
+        assert!(brief.contains("  - src/file_0.rs"), "{brief}");
+        assert!(brief.contains("  - src/file_4.rs"), "{brief}");
+        assert!(!brief.contains("src/file_5.rs"), "{brief}");
+        assert!(brief.contains("  - (+2 more)\n"), "{brief}");
+
+        // Empty claims with an error still renders UNAVAILABLE.
+        let mut unavailable = snapshot_fixture();
+        unavailable.collisions.claims_error = "repository is not trusted".into();
+        let unavail_brief = session_brief(&unavailable, "/repo", "startup");
+        assert!(
+            unavail_brief.contains("file claims: UNAVAILABLE (repository is not trusted)\n"),
+            "{unavail_brief}"
+        );
+    }
+
+    #[test]
+    fn shared_dirt_clause_reports_omitted_matching_holders_beyond_four() {
+        use crate::insights::claims::{ClaimSource, FileClaim};
+        use crate::insights::SharedWorktree;
+
+        let mut snapshot = snapshot_fixture();
+        let files: Vec<String> = (0..6).map(|i| format!("src/dirty_{i}.rs")).collect();
+        let shared = SharedWorktree {
+            path: "/repo".into(),
+            branch: Some("main".into()),
+            sessions: Vec::new(),
+            files: files.clone(),
+            scanned: true,
+            truncated: false,
+        };
+        snapshot.collisions.file_claims = (0..6)
+            .map(|i| FileClaim {
+                source: if i % 2 == 0 {
+                    ClaimSource::Observed
+                } else {
+                    ClaimSource::Declared
+                },
+                session_id: Some(format!("sess-{i}")),
+                run_id: Some(format!("run-{i}")),
+                path: files[i].clone(),
+                worktree: "/repo".into(),
+                ts_ms: 10 + i as u64,
+                cwd: None,
+            })
+            .collect();
+        // Add a duplicate of entry 0 and an unrelated clean file claim: neither should inflate (+N more).
+        snapshot.collisions.file_claims.push(FileClaim {
+            source: ClaimSource::Observed,
+            session_id: Some("sess-0".into()),
+            run_id: None,
+            path: "src/dirty_0.rs".into(),
+            worktree: "/repo".into(),
+            ts_ms: 99,
+            cwd: None,
+        });
+        snapshot.collisions.file_claims.push(FileClaim {
+            source: ClaimSource::Declared,
+            session_id: None,
+            run_id: Some("run-clean".into()),
+            path: "src/not_dirty.rs".into(),
+            worktree: "/repo".into(),
+            ts_ms: 100,
+            cwd: None,
+        });
+
+        let clause = shared_dirt_clause(&snapshot, &shared);
+        assert!(
+            clause.contains(
+                "6 dirty file(s); src/dirty_0.rs holder: session sess-0, src/dirty_1.rs claimed by run run-1, src/dirty_2.rs holder: session sess-2, src/dirty_3.rs claimed by run run-3 (+2 more)"
+            ),
+            "{clause}"
+        );
+        assert!(!clause.contains("src/dirty_4.rs"), "{clause}");
+        assert!(!clause.contains("src/not_dirty.rs"), "{clause}");
+    }
+
+    #[test]
+    fn large_file_claims_list_stays_within_brief_limit_and_preserves_later_sections() {
+        use crate::insights::claims::{ClaimSource, FileClaim};
+
+        let mut snapshot = snapshot_fixture();
+        snapshot.collisions.claims_truncated = true;
+        snapshot.collisions.claims_total = 400;
+        snapshot.collisions.file_claims = (0..256)
+            .map(|i| FileClaim {
+                source: ClaimSource::Declared,
+                session_id: None,
+                run_id: Some(format!("lane:long-worker-identifier-{i}")),
+                path: format!(
+                    "src/deeply/nested/module/path/component/with_a_very_long_filename_{i}.rs"
+                ),
+                worktree: "/repo/.claude/worktrees/feature".into(),
+                ts_ms: i as u64,
+                cwd: None,
+            })
+            .collect();
+
+        let brief = session_brief(&snapshot, "/repo", "startup");
+        assert!(
+            brief.len() <= BRIEF_LIMIT,
+            "brief exceeded BRIEF_LIMIT ({} > {}):\n{brief}",
+            brief.len(),
+            BRIEF_LIMIT
+        );
+        assert!(
+            !brief.ends_with("… truncated"),
+            "capped file claims block should not push later sections past BRIEF_LIMIT:\n{brief}"
+        );
+        assert!(
+            brief.contains("file claims: 256 active (truncated from 400 total)\n"),
+            "{brief}"
+        );
+        assert!(brief.contains("  - (+251 more)\n"), "{brief}");
+        assert!(brief.contains("ledger: readable"), "{brief}");
+        assert!(brief.contains("code graph:"), "{brief}");
     }
 
     #[test]
@@ -17711,5 +18568,293 @@ mod remote_push_gate_tests {
                 .and_then(|s| s.permission_decision),
             None
         );
+    }
+}
+
+#[cfg(test)]
+mod secret_gate_tests {
+    use super::*;
+    use crate::leak_scan::tests::{aws_key_id, github_pat};
+    use crate::test_support::{git_in, git_repo, write};
+
+    fn make_repo_with_origin() -> (tempfile::TempDir, tempfile::TempDir) {
+        let origin = tempfile::TempDir::new().expect("temp origin");
+        git_in(origin.path(), &["init", "-q", "--bare", "-b", "main"]);
+        let work = git_repo();
+        for (k, v) in [
+            ("user.name", "Secret Gate Test"),
+            ("user.email", "secret-gate@example.com"),
+            ("commit.gpgsign", "false"),
+        ] {
+            git_in(work.path(), &["config", k, v]);
+        }
+        git_in(
+            work.path(),
+            &["remote", "add", "origin", origin.path().to_str().unwrap()],
+        );
+        write(work.path(), "README.md", "hello\n");
+        git_in(work.path(), &["add", "README.md"]);
+        git_in(work.path(), &["commit", "-q", "-m", "initial"]);
+        git_in(work.path(), &["push", "-q", "-u", "origin", "HEAD:main"]);
+        (work, origin)
+    }
+
+    fn bash_input(cwd: &Path, command: &str, bypass: bool) -> HookInput {
+        HookInput {
+            hook_event_name: PRE_TOOL_USE.to_string(),
+            cwd: cwd.to_string_lossy().into_owned(),
+            tool_name: "Bash".to_string(),
+            command: command.to_string(),
+            permission_mode: if bypass {
+                "bypassPermissions".to_string()
+            } else {
+                String::new()
+            },
+            ..Default::default()
+        }
+    }
+
+    fn allow_all(_job: CommandJob) -> Option<ScopedVerdict> {
+        Some(ScopedVerdict {
+            bound: false,
+            unscoped: None,
+            verdict: harness::PolicyVerdict {
+                status: PolicyStatus::Allowed,
+                checked: true,
+                target: String::new(),
+                rule: String::new(),
+                severity: String::new(),
+                reason: String::new(),
+                demoted: String::new(),
+                grant_id: String::new(),
+                granted_by: String::new(),
+                widened: String::new(),
+                degraded: Vec::new(),
+                task_id: String::new(),
+                detail: String::new(),
+                detail_code: String::new(),
+            },
+        })
+    }
+
+    #[test]
+    fn staged_secret_blocks_git_commit_and_no_verify_and_never_leaks_value() {
+        let (work, _origin) = make_repo_with_origin();
+        let token = github_pat();
+        write(work.path(), "config.env", &format!("GH_TOKEN={token}\n"));
+        git_in(work.path(), &["add", "config.env"]);
+
+        for cmd in [
+            "git commit -m \"add config\"",
+            "git commit --no-verify -m \"add config\"",
+            "sh -c 'git commit -m \"wrapped\"'",
+        ] {
+            let input = bash_input(work.path(), cmd, false);
+            let out = command_gate_with(&input, allow_all);
+            let specific = out.hook_specific_output.expect("must deny");
+            assert_eq!(
+                specific.permission_decision,
+                Some(PermissionDecision::Deny),
+                "expected Deny for `{cmd}`"
+            );
+            let reason = specific.permission_decision_reason.unwrap_or_default();
+            assert!(
+                reason.contains("Commit blocked by the secret scan"),
+                "unexpected reason for `{cmd}`: {reason}"
+            );
+            assert!(
+                reason.contains("config.env:1"),
+                "expected file:line in reason for `{cmd}`: {reason}"
+            );
+            assert!(
+                !reason.contains(&token),
+                "refusal must never leak raw secret for `{cmd}`: {reason}"
+            );
+        }
+
+        // Wrapped with `git -C <path>` from an outside directory.
+        let outside = tempfile::TempDir::new().expect("outside dir");
+        let cmd = format!(
+            "git -C '{}' commit -m \"from outside\"",
+            work.path().display()
+        );
+        let input = bash_input(outside.path(), &cmd, false);
+        let out = command_gate_with(&input, allow_all);
+        let specific = out.hook_specific_output.expect("must deny git -C");
+        assert_eq!(specific.permission_decision, Some(PermissionDecision::Deny));
+        assert!(!specific
+            .permission_decision_reason
+            .unwrap_or_default()
+            .contains(&token));
+    }
+
+    #[test]
+    fn clean_staged_commit_is_allowed_by_secret_gate() {
+        let (work, _origin) = make_repo_with_origin();
+        write(work.path(), "notes.txt", "nothing sensitive here\n");
+        git_in(work.path(), &["add", "notes.txt"]);
+
+        let input = bash_input(work.path(), "git commit -m \"add notes\"", false);
+        let out = command_gate_with(&input, allow_all);
+        assert!(
+            out.hook_specific_output
+                .and_then(|s| s.permission_decision)
+                .is_none(),
+            "clean staged commit should not be denied"
+        );
+    }
+
+    #[test]
+    fn compound_stage_and_commit_commands_are_refused() {
+        let (work, _origin) = make_repo_with_origin();
+        for cmd in [
+            "git add secret.txt && git commit -m \"x\"",
+            "git commit -am \"x\"",
+            "git commit -a -m \"x\"",
+            "git commit --all -m \"x\"",
+            "bash -c 'git add . && git commit -m x'",
+        ] {
+            let input = bash_input(work.path(), cmd, false);
+            let out = command_gate_with(&input, allow_all);
+            let specific = out.hook_specific_output.expect("must deny compound");
+            assert_eq!(
+                specific.permission_decision,
+                Some(PermissionDecision::Deny),
+                "expected Deny for `{cmd}`"
+            );
+            let reason = specific.permission_decision_reason.unwrap_or_default();
+            assert!(
+                reason.contains("Stage your changes first"),
+                "expected stage-first guidance for `{cmd}`, got: {reason}"
+            );
+        }
+
+        // `-ma` means `-m "a"`, not `-a` — with a clean staged change it must NOT be refused as compound.
+        write(work.path(), "ok.txt", "clean\n");
+        git_in(work.path(), &["add", "ok.txt"]);
+        let input = bash_input(work.path(), "git commit -ma", false);
+        let out = command_gate_with(&input, allow_all);
+        assert!(
+            out.hook_specific_output
+                .and_then(|s| s.permission_decision)
+                .is_none(),
+            "`git commit -ma` must not be misclassified as `-a`"
+        );
+    }
+
+    #[test]
+    fn unpushed_secret_commit_blocks_git_push() {
+        let (work, _origin) = make_repo_with_origin();
+        let aws = aws_key_id();
+        write(
+            work.path(),
+            "creds.txt",
+            &format!("AWS_ACCESS_KEY_ID={aws}\n"),
+        );
+        git_in(work.path(), &["add", "creds.txt"]);
+        git_in(work.path(), &["commit", "-q", "-m", "oops"]);
+
+        for cmd in [
+            "git push",
+            "git push origin main",
+            "git push --no-verify origin HEAD:main",
+        ] {
+            let input = bash_input(work.path(), cmd, false);
+            let out = command_gate_with(&input, allow_all);
+            let specific = out.hook_specific_output.expect("must deny push");
+            assert_eq!(
+                specific.permission_decision,
+                Some(PermissionDecision::Deny),
+                "expected Deny for `{cmd}`"
+            );
+            let reason = specific.permission_decision_reason.unwrap_or_default();
+            assert!(
+                reason.contains("Push blocked by the secret scan"),
+                "unexpected reason for `{cmd}`: {reason}"
+            );
+            assert!(
+                !reason.contains(&aws),
+                "refusal must never leak raw secret for `{cmd}`: {reason}"
+            );
+        }
+    }
+
+    #[test]
+    fn secret_gate_is_never_waived_by_bypass_permissions() {
+        let (work, _origin) = make_repo_with_origin();
+        let token = github_pat();
+        write(work.path(), "leak.env", &format!("TOKEN={token}\n"));
+        git_in(work.path(), &["add", "leak.env"]);
+
+        // Staged commit under bypassPermissions must still Deny.
+        let commit_input = bash_input(work.path(), "git commit -m \"bypass\"", true);
+        let commit_out = command_gate_with(&commit_input, allow_all);
+        assert_eq!(
+            commit_out
+                .hook_specific_output
+                .and_then(|s| s.permission_decision),
+            Some(PermissionDecision::Deny),
+            "bypassPermissions must never waive secret_gate on git commit"
+        );
+
+        // Commit it directly with git, then test git push under bypassPermissions.
+        git_in(work.path(), &["commit", "-q", "-m", "raw"]);
+        let push_input = bash_input(work.path(), "git push origin main", true);
+        let push_out = command_gate_with(&push_input, allow_all);
+        assert_eq!(
+            push_out
+                .hook_specific_output
+                .and_then(|s| s.permission_decision),
+            Some(PermissionDecision::Deny),
+            "bypassPermissions must never waive secret_gate on git push"
+        );
+    }
+
+    #[test]
+    fn secret_gate_fails_closed_when_deadline_is_exhausted() {
+        let (work, _origin) = make_repo_with_origin();
+        write(work.path(), "clean.txt", "hello\n");
+        git_in(work.path(), &["add", "clean.txt"]);
+
+        let cwd = work.path().to_string_lossy().into_owned();
+        let commit_err = secret_gate::check_bash_command_with_budget(
+            "git commit -m \"clean\"",
+            &cwd,
+            Duration::ZERO,
+        )
+        .expect("zero budget must fail closed on commit");
+        assert!(
+            commit_err.contains("Commit blocked by the secret scan"),
+            "{commit_err}"
+        );
+        assert!(commit_err.contains("deadline"), "{commit_err}");
+
+        git_in(work.path(), &["commit", "-q", "-m", "clean"]);
+        let push_err = secret_gate::check_bash_command_with_budget(
+            "git push origin main",
+            &cwd,
+            Duration::ZERO,
+        )
+        .expect("zero budget must fail closed on push");
+        assert!(
+            push_err.contains("Push blocked by the secret scan"),
+            "{push_err}"
+        );
+        assert!(push_err.contains("deadline"), "{push_err}");
+    }
+
+    #[test]
+    fn gate_child_command_rejects_staged_secret_with_redacted_message() {
+        let (work, _origin) = make_repo_with_origin();
+        let token = github_pat();
+        write(work.path(), "secret.txt", &format!("GH={token}\n"));
+        git_in(work.path(), &["add", "secret.txt"]);
+
+        let cwd = work.path().to_string_lossy().into_owned();
+        let err = gate_child_command(&cwd, "git commit -m \"from child\"")
+            .expect_err("gate_child_command must refuse staged secret");
+        assert!(err.contains("Commit blocked by the secret scan"), "{err}");
+        assert!(err.contains("secret.txt:1"), "{err}");
+        assert!(!err.contains(&token), "must not leak raw secret: {err}");
     }
 }

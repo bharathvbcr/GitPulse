@@ -33,25 +33,95 @@ export function harnessPermissionSummary(status: HarnessStatus | null): string {
   }
 }
 
+export type PostureTone = "ok" | "warn" | "danger" | "unknown";
+
+export interface PosturePresentation {
+  /** Normalized raw posture key (trimmed, lowercased). */
+  readonly raw: string;
+  /** Short badge label for status bars, chips, and compact strips. */
+  readonly badge: string;
+  /** Severity tone: ok for strict/devcouncil, warn for host/dev, danger for yolo, unknown otherwise. */
+  readonly tone: PostureTone;
+  /** True when this posture relaxes or disables policy enforcement. */
+  readonly relaxed: boolean;
+  /** Plain-language description of what this posture enforces. */
+  readonly description: string;
+  /** Human-readable non-strict reason for StrictSummary (empty when strict). */
+  readonly nonStrictReason: string;
+}
+
+const KNOWN_POSTURES: Readonly<Record<string, Omit<PosturePresentation, "raw">>> = {
+  strict: {
+    badge: "Strict",
+    tone: "ok",
+    relaxed: false,
+    description: "All rules enforced",
+    nonStrictReason: "",
+  },
+  devcouncil: {
+    badge: "Strict",
+    tone: "ok",
+    relaxed: false,
+    description: "Task required",
+    nonStrictReason: "",
+  },
+  host: {
+    badge: "Host",
+    tone: "warn",
+    relaxed: true,
+    description: "No task required (hard rules still apply)",
+    nonStrictReason: "host checks (no task required)",
+  },
+  dev: {
+    badge: "Dev",
+    tone: "warn",
+    relaxed: true,
+    description: "Soft rules advisory (hard rules still apply)",
+    nonStrictReason: "dev checks (soft rules advisory)",
+  },
+  yolo: {
+    badge: "YOLO",
+    tone: "danger",
+    relaxed: true,
+    description: "Policy gates disabled",
+    nonStrictReason: "yolo checks (policy gates disabled)",
+  },
+};
+
 /**
- * What Manvi reports as its `posture`, said as what it means for the user.
- * `host` and `devcouncil` are the two values `manvi serve --posture` takes
- * (Manvi's serve.go and serve/policy.go define them): under `host` hard rules
- * are enforced and a denial that only says no task authorizes the action is
- * demoted to an allow that records why; under `devcouncil` a task is required
- * and its absence is a denial. Any other value is shown as Manvi sent it, with
- * underscores and hyphens as spaces, rather than guessed at; an empty one says
- * nothing.
+ * Shared presentation metadata for Manvi's active policy posture.
+ *
+ * Maps `strict`, `devcouncil`, `host`, `dev`, and `yolo` to consistent short
+ * badges, severity tones, and plain-language descriptions across global chrome,
+ * Settings, Overview, and Mavi panes. Unrecognized non-empty values are shown
+ * verbatim (with underscores/hyphens as spaces) with `tone: "unknown"` rather
+ * than guessed at; an empty posture returns null.
  */
-export function harnessPostureLabel(posture: string | null | undefined): string | null {
+export function harnessPosturePresentation(
+  posture: string | null | undefined,
+): PosturePresentation | null {
   const value = (posture ?? "").trim();
   if (!value) return null;
-  switch (value.toLowerCase()) {
-    case "host":
-      return "No task required (hard rules still apply)";
-    case "devcouncil":
-      return "Task required";
-    default:
-      return value.replace(/[_-]+/g, " ").toLowerCase();
+  const key = value.toLowerCase();
+  const known = KNOWN_POSTURES[key];
+  if (known) {
+    return { raw: key, ...known };
   }
+  const normalized = value.replace(/[_-]+/g, " ").toLowerCase();
+  return {
+    raw: key,
+    badge: normalized,
+    tone: "unknown",
+    relaxed: false,
+    description: normalized,
+    nonStrictReason: "",
+  };
+}
+
+/**
+ * What Manvi reports as its `posture`, said as what it means for the user.
+ * Delegates to [`harnessPosturePresentation`] so every surface shares one truth.
+ */
+export function harnessPostureLabel(posture: string | null | undefined): string | null {
+  return harnessPosturePresentation(posture)?.description ?? null;
 }

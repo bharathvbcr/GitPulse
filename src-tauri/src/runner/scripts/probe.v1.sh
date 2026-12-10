@@ -127,6 +127,8 @@ main() {
   }
   waylode_tool waylode-hook waylode_hook_path waylode_hook_version
   waylode_tool waylode-mcp waylode_mcp_path waylode_mcp_version
+  waylode_tool waylode-ptyd waylode_ptyd_path waylode_ptyd_version
+  waylode_tool devmap devmap_path devmap_version
 
   # Free space under $HOME, in KiB (POSIX df).
   free_kib=$(df -Pk "$HOME" 2>/dev/null | awk 'NR==2 { print $4 }' | one_line)

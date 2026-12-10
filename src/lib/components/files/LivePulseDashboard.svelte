@@ -114,8 +114,14 @@
   );
   let dash = $derived(summarizeStatuses(statuses));
 
-  let stagedFiles = $derived(statuses.filter((s) => classifyFileChange(s) === "staged"));
-  let unstagedFiles = $derived(statuses.filter((s) => classifyFileChange(s) === "unstaged"));
+  let stagedFiles = $derived(statuses.filter((s) => {
+    const kind = classifyFileChange(s);
+    return kind === "staged" || kind === "partial";
+  }));
+  let unstagedFiles = $derived(statuses.filter((s) => {
+    const kind = classifyFileChange(s);
+    return kind === "unstaged" || kind === "partial";
+  }));
   let untrackedFiles = $derived(statuses.filter((s) => classifyFileChange(s) === "untracked"));
   let conflictedFiles = $derived(statuses.filter((s) => classifyFileChange(s) === "conflict"));
 
@@ -496,14 +502,8 @@
             <span class="text-micro text-textMuted font-mono truncate max-w-[200px]" title={selectedFile}>{selectedFile}</span>
             {#if activeFileStatus}
               {@const kind = classifyFileChange(activeFileStatus)}
-              <span class="px-1.5 py-0.5 text-micro font-semibold rounded {kind === 'conflict'
-                ? 'bg-danger/15 text-danger'
-                : kind === 'staged'
-                  ? 'bg-ok/15 text-ok'
-                  : kind === 'untracked'
-                    ? 'bg-info/15 text-info'
-                    : 'bg-warn/15 text-warn'}">
-                {kind === "conflict" ? "Conflict" : kind === "staged" ? "Staged" : kind === "untracked" ? "Untracked" : "Modified"}
+              <span class="px-1.5 py-0.5 text-micro font-semibold rounded {statusBadgeClass(kind)}">
+                {statusBadgeLabel(kind, true)}
               </span>
             {:else}
               <span class="px-1.5 py-0.5 text-micro font-semibold rounded bg-ok/15 text-ok">

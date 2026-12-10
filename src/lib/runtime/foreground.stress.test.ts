@@ -116,4 +116,72 @@ describe("foreground predicate", () => {
     expect(frame.adds).toBe(2_000);
     expect(frame.removes).toBe(2_000);
   });
+
+  it("shares one DOM listener per (target, type) across concurrent subscribers and detaches on last unbind", () => {
+    const doc = new CountTarget();
+    const frame = new CountTarget();
+    const counts = [0, 0, 0];
+    const unbinds = counts.map((_, idx) =>
+      bindForegroundChanges(doc, frame, () => {
+        counts[idx] += 1;
+      }),
+    );
+    expect(doc.adds).toBe(1);
+    expect(frame.adds).toBe(2);
+    expect(doc.removes).toBe(0);
+    expect(frame.removes).toBe(0);
+
+    frame.dispatchEvent(new Event("blur"));
+    expect(counts).toEqual([1, 1, 1]);
+    frame.dispatchEvent(new Event("focus"));
+    expect(counts).toEqual([2, 2, 2]);
+    doc.dispatchEvent(new Event("visibilitychange"));
+    expect(counts).toEqual([3, 3, 3]);
+
+    unbinds[0]();
+    unbinds[1]();
+    expect(doc.removes).toBe(0);
+    expect(frame.removes).toBe(0);
+
+    frame.dispatchEvent(new Event("focus"));
+    expect(counts).toEqual([3, 3, 4]);
+
+    unbinds[2]();
+    expect(doc.removes).toBe(1);
+    expect(frame.removes).toBe(2);
+
+    frame.dispatchEvent(new Event("focus"));
+    expect(counts).toEqual([3, 3, 4]);
+  });
+
+  it("isolates throwing and self-unsubscribing listeners during dispatch", () => {
+    const doc = new CountTarget();
+    const frame = new CountTarget();
+    let unbindSelf = () => {};
+    let selfCalls = 0;
+    let siblingCalls = 0;
+    const unbindThrow = bindForegroundChanges(doc, frame, () => {
+      throw new Error("boom");
+    });
+    unbindSelf = bindForegroundChanges(doc, frame, () => {
+      selfCalls += 1;
+      unbindSelf();
+    });
+    const unbindSibling = bindForegroundChanges(doc, frame, () => {
+      siblingCalls += 1;
+    });
+
+    expect(() => frame.dispatchEvent(new Event("focus"))).not.toThrow();
+    expect(selfCalls).toBe(1);
+    expect(siblingCalls).toBe(1);
+
+    frame.dispatchEvent(new Event("focus"));
+    expect(selfCalls).toBe(1);
+    expect(siblingCalls).toBe(2);
+
+    unbindThrow();
+    unbindSibling();
+    expect(doc.removes).toBe(1);
+    expect(frame.removes).toBe(2);
+  });
 });

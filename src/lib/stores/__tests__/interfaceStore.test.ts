@@ -534,6 +534,27 @@ describe("interfaceStore", () => {
     expect(get(interfaceStore).autoRunCoverage).toBe(false);
   });
 
+  it("clamps workspace fallback coverage thresholds and keeps warn <= pass", () => {
+    expect(get(interfaceStore).coveragePassThreshold).toBe(80);
+    expect(get(interfaceStore).coverageWarnThreshold).toBe(50);
+
+    interfaceStore.setCoveragePassThreshold(90);
+    interfaceStore.setCoverageWarnThreshold(65);
+    expect(get(interfaceStore).coveragePassThreshold).toBe(90);
+    expect(get(interfaceStore).coverageWarnThreshold).toBe(65);
+
+    // Lowering pass below warn clamps warn down to pass.
+    interfaceStore.setCoveragePassThreshold(60);
+    expect(get(interfaceStore).coveragePassThreshold).toBe(60);
+    expect(get(interfaceStore).coverageWarnThreshold).toBe(60);
+
+    // Out-of-range values clamp cleanly.
+    interfaceStore.setCoveragePassThreshold(150);
+    expect(get(interfaceStore).coveragePassThreshold).toBe(100);
+    interfaceStore.setCoverageWarnThreshold(-10);
+    expect(get(interfaceStore).coverageWarnThreshold).toBe(0);
+  });
+
   it("refuses to opt a user in from a corrupt stored value", async () => {
     // Anything other than an explicit `true` leaves it off: a partially
     // written blob must not start test suites on the next launch. Prefs are

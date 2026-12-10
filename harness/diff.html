@@ -76,6 +76,7 @@ const fixtures={
  cmd_remote_context:()=>({available:false,cli_present:false,owner:"",repo:"",pull_requests:[],workflow_runs:[],issues:[],releases:[],warnings:[],error:null}),
  cmd_collision_risk:()=>({ok:true,error:"",overlapping_files:0,worktrees_involved:0,scanned_worktrees:2,unscanned_worktrees:0,failed_worktrees:0,truncated:false,items:[],shared_worktree_files:0,shared_worktrees:[],sessions_ok:true,sessions_error:""}),
  cmd_fleet_snapshot:()=>({repos:[],requested:2,scanned:0,anchor_epoch:0,truncated:true,duration_ms:0}),
+ cmd_scan_coverage:()=>({families:[],languages:[],artifacts:[],files:[],overall:{lines_found:0,lines_hit:0,percentage:0},truncated:false,diff_coverage:null}),
 };
 // What the diff read answers, per check. `answer` replaces the default reply.
 const FILE="src/app.ts";

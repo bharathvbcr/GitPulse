@@ -797,6 +797,46 @@ pub fn sandbox_create(repo_path: &str, file_path: &str) -> Result<(), FileWriteE
         .map_err(|failure| FileWriteError::from_failure(failure, file_path, None))
 }
 
+/// Creates a directory that must not exist yet, making any missing parent
+/// folders. Anything already at the path (file, directory, or symlink —
+/// dangling or not) is refused with [`FileWriteError::AlreadyExists`] and left
+/// untouched.
+pub fn sandbox_create_dir(repo_path: &str, dir_path: &str) -> Result<(), FileWriteError> {
+    let repo = validate_repo(repo_path)?;
+    let dest = sandbox_join_write_entry(&repo, dir_path)?;
+    match std::fs::symlink_metadata(&dest) {
+        Ok(_) => {
+            return Err(FileWriteError::AlreadyExists {
+                message: format!("'{dir_path}' already exists"),
+                path: dir_path.to_string(),
+            });
+        }
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+        Err(err) => {
+            return Err(FileWriteError::Refused {
+                message: format!("Could not inspect '{dir_path}': {err}"),
+            });
+        }
+    }
+    if let Some(parent) = dest.parent() {
+        std::fs::create_dir_all(parent).map_err(|err| FileWriteError::Refused {
+            message: format!("Could not create parent directory for '{dir_path}': {err}"),
+        })?;
+    }
+    std::fs::create_dir(&dest).map_err(|err| {
+        if err.kind() == std::io::ErrorKind::AlreadyExists {
+            FileWriteError::AlreadyExists {
+                message: format!("'{dir_path}' already exists"),
+                path: dir_path.to_string(),
+            }
+        } else {
+            FileWriteError::Refused {
+                message: format!("Could not create directory '{dir_path}': {err}"),
+            }
+        }
+    })
+}
+
 /// Saves text that came out of the file editor. Unlike [`sandbox_write`],
 /// which writes bytes it was given verbatim, this restores the file's CRLF
 /// line endings the editor's textarea dropped, and refuses to overwrite a file
@@ -964,7 +1004,7 @@ pub(crate) fn with_test_git_path<T>(path: &std::ffi::OsStr, f: impl FnOnce() -> 
 /// [`git_command_with_env`], mirroring the [`capture_command`] /
 /// [`capture_command_with_env`] split so the environment stays injectable for
 /// tests instead of being read from under them.
-fn git_command(repo: Option<&Path>, args: &[&str]) -> Command {
+pub(crate) fn git_command(repo: Option<&Path>, args: &[&str]) -> Command {
     #[cfg(test)]
     let path_var = TEST_GIT_PATH
         .with(|slot| slot.borrow().clone())
@@ -1505,6 +1545,49 @@ pub fn git_with_stdin(
         hooks::default_timeout_for(subcommand(args)),
         Some(stdin_bytes),
     )
+}
+
+/// Returns the subset of `paths` matched by Git's standard ignore rules.
+///
+/// `git check-ignore` exits with code 1 when none of the candidate paths are
+/// ignored, which is a normal non-error answer rather than a command failure.
+pub(crate) fn git_check_ignored(
+    repo: &Path,
+    paths: &[String],
+) -> Result<std::collections::HashSet<String>, CommandError> {
+    if paths.is_empty() {
+        return Ok(std::collections::HashSet::new());
+    }
+    crate::repository_trust::require_git_safe(repo)?;
+    let mut stdin_bytes = Vec::new();
+    for path in paths {
+        stdin_bytes.extend_from_slice(path.as_bytes());
+        stdin_bytes.push(0);
+    }
+    let command = git_command(
+        Some(repo),
+        &["-c", "core.quotepath=off", "check-ignore", "-z", "--stdin"],
+    );
+    let output = run_bounded(
+        command,
+        "git check-ignore",
+        DEFAULT_TIMEOUT,
+        Some(&stdin_bytes),
+    )?;
+    if !output.success && output.status_code != 1 {
+        return Err(format!(
+            "git check-ignore failed: {}",
+            String::from_utf8_lossy(&output.stderr[..output.stderr.len().min(2000)])
+        )
+        .into());
+    }
+    let text = String::from_utf8_lossy(&output.stdout);
+    let ignored = text
+        .split('\0')
+        .filter(|entry| !entry.is_empty())
+        .map(|entry| entry.trim_end_matches('/').to_string())
+        .collect();
+    Ok(ignored)
 }
 
 /// A caller-owned index transaction. The override is applied only after the

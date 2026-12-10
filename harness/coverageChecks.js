@@ -17,6 +17,7 @@ import { interfaceStore } from "../src/lib/stores/interfaceStore";
 import { diagnostics } from "../src/lib/diagnostics/diagnostics";
 import { coverageMetric } from "../src/lib/metrics/repoMetrics";
 import { promptState, completePrompt } from "../src/lib/stores/modalStore";
+import { terminalLaunchRequests } from "../src/lib/terminal/launchRequests";
 
 const REPO = "/fixture/GitPulse";
 
@@ -79,7 +80,7 @@ export async function runCoverageChecks(ctx) {
   });
   const family = (name, label, over = {}) => ({
     family: name, languages: [label], color_hex: "#888888", expected_formats: ["lcov"], expected_paths: [`${name}/lcov.info`],
-    found: false, suggested_commands: [], setup_commands: [], tool_ready: true, tool_detail: "", duration_hint: "", ...over,
+    found: false, suggested_commands: [], setup_commands: [], tool_ready: true, tool_detail: "", duration_hint: "", command_mode: name === "rust" || name === "go" ? "all" : "first_success", ...over,
   });
   const empty = (families, over = {}) => ({
     families, files: [], languages: [], artifacts: [], overall: { lines_found: 0, lines_hit: 0, percentage: 0 }, truncated: false, ...over,
@@ -207,6 +208,44 @@ export async function runCoverageChecks(ctx) {
     byText("Run all").click();
     await until(() => argvs().length === 2 && idle());
     ok("run all runs every step in order when they pass", () => argvs().join("|") === "npm run cov-one|npm run cov-two", argvs);
+
+    // AI plan step failure hint + non-mutating recovery under read-only `coverage` kind.
+    runs.length = 0;
+    knobs.aiHandler = () => aiResult("1. Run pytest: `pytest --cov --cov-report=xml`");
+    knobs.runHandler = (argv) => done({
+      command: argv.join(" "),
+      exit_code: 1,
+      stderr_tail: "pytest: error: unrecognized arguments: --cov --cov-report=xml",
+    });
+    byText("Generate AI report").click();
+    await until(() => region().textContent.includes("pytest --cov --cov-report=xml"));
+    button("Execute this command step directly").click();
+    await until(() => !!document.querySelector("[data-step-failure-hint]") && idle());
+    ok("a failed AI step renders coverageFailureHint above the raw output",
+      () => flat(document.querySelector("[data-step-failure-hint]")).includes("pytest-cov"));
+
+    runs.length = 0;
+    const abortOut = [
+      "INTERNALERROR> Traceback (most recent call last):",
+      `INTERNALERROR>   File "${REPO}/bench/stress_test.py", line 10, in <module>`,
+      "INTERNALERROR>     sys.exit(0)",
+      "INTERNALERROR> SystemExit: 0",
+    ].join("\n");
+    knobs.runHandler = (argv) => done({
+      command: argv.join(" "),
+      ...(argv.includes("--ignore=bench/stress_test.py")
+        ? { exit_code: 0, stdout_tail: "1 passed" }
+        : { exit_code: 3, stdout_tail: abortOut }),
+    });
+    button("Execute this command step directly").click();
+    await until(() => !!document.querySelector("[data-step-recovery-note]") && idle());
+    ok("a failed AI step runs non-mutating recovery under read-only coverage kind",
+      () => argvs().join("|") === "pytest --cov --cov-report=xml|pytest --cov --cov-report=xml --ignore=bench/stress_test.py"
+        && runs.every(run => run.actionKind === "coverage"),
+      argvs);
+    ok("a recovered AI step renders its recovery note",
+      () => flat(document.querySelector("[data-step-recovery-note]")).includes("bench/stress_test.py"));
+
     // A step that settles after the user left is still journaled.
     setRunDelay(400);
     runs.length = 0;
@@ -221,16 +260,19 @@ export async function runCoverageChecks(ctx) {
 
     // ---- Generating a missing report: setup, alternatives, verification -----
     const js = family("javascript", "JavaScript", { tool_ready: false, tool_detail: "npm is not installed", setup_commands: ["npm install"], suggested_commands: ["npm run cov-a", "npm run cov-b"] });
+    const pyReady = family("python", "Python", { suggested_commands: ["pytest --cov --cov-report=xml"] });
     const go = family("go", "Go", { suggested_commands: ["go -C a test ./...", "go -C b test ./..."] });
     const generatorJournal = () => journal("coverage-script");
 
-    await enter([js, go]);
+    await enter([js, pyReady, go]);
     ok("a family whose toolchain is missing still offers the install-then-generate run",
       () => !!byText("Run JavaScript coverage") && flat(card("javascript")).includes("First installs: npm install"));
     ok("and offers no bare command chip that would skip the install",
       () => ![...card("javascript").querySelectorAll("button")].some(node => node.title.startsWith("Run with Manvi:")));
-    ok("a ready toolchain offers its commands as chips beside the family run",
-      () => [...card("go").querySelectorAll("button")].some(node => node.title === "Run with Manvi: go -C a test ./..."));
+    ok("a ready first_success toolchain offers its commands as chips beside the family run",
+      () => [...card("python").querySelectorAll("button")].some(node => node.title === "Run with Manvi: pytest --cov --cov-report=xml"));
+    ok("a multi-step sequential pipeline hides standalone command chips",
+      () => ![...card("go").querySelectorAll("button")].some(node => node.title.startsWith("Run with Manvi:")));
     knobs.runHandler = scripted({ "npm run cov-b": { produces: "javascript", out: "b measured" } });
     let journaled = generatorJournal().length;
     let scansBefore = scans();
@@ -526,6 +568,19 @@ export async function runCoverageChecks(ctx) {
     button("Rescan coverage artifacts").click(); await settle();
     ok("a selection that differs only in case survives a rescan",
       () => paneTitle() === "LIB/RUST.RS" && get(repoStore).selectedFilePath === "LIB/RUST.RS", () => [paneTitle(), get(repoStore).selectedFilePath]);
+    const rustRow = button("lib/rust.rs, 25.0%, 3 missed lines");
+    ok("a case-folded selection marks its sidebar row current and highlighted",
+      () => rustRow?.getAttribute("aria-current") === "true" && rustRow?.classList.contains("bg-accent/15"),
+      () => [rustRow?.getAttribute("aria-current"), rustRow?.className]);
+    const unmeasuredRow = button("src/unknown.ts, unmeasured");
+    const unmeasuredBadge = unmeasuredRow?.querySelector("span.tabular-nums");
+    ok("an unmeasured sidebar row uses neutral muted styling and omits missed-line counts",
+      () => !!unmeasuredRow
+        && unmeasuredBadge?.textContent?.trim() === "—"
+        && unmeasuredBadge?.title === "No coverage data"
+        && unmeasuredBadge?.classList.contains("text-textMuted")
+        && !unmeasuredBadge?.style.color,
+      () => [unmeasuredRow?.getAttribute("aria-label"), unmeasuredBadge?.textContent, unmeasuredBadge?.title, unmeasuredBadge?.className, unmeasuredBadge?.style.color]);
     repoStore.selectFilePath("nope/missing.ts"); await tick();
     button("Rescan coverage artifacts").click(); await settle();
     ok("a selection no longer in the report falls to the first file and is echoed to the session",
@@ -574,18 +629,56 @@ export async function runCoverageChecks(ctx) {
 
     const detail = over => args => ({ path: args.filePath, language: "TypeScript", color_hex: "#3178c6", lines: [{ line_no: 1, hits: 1 }, { line_no: 2, hits: 0 }],
       totals: { lines_found: 10, lines_hit: 7, percentage: 70 }, truncated: false, lines_truncated: false, ...over });
+    const sourceStatus = () => flat([...region().querySelectorAll('span[role="status"]')].find(node => node.classList.contains("tabular-nums")));
     knobs.detailHandler = detail({ truncated: true });
     button("src/full.ts, 100.0%, 0 missed lines").click();
     await until(() => region().textContent.includes("missing gutters here mean unknown, not uncovered"));
     ok("a capped scan's missing gutters are disclosed as unknown, without naming a cause",
       () => region().textContent.includes("The scan did not read every artifact") && !region().textContent.includes("hit a cap"));
-    knobs.detailHandler = detail({ lines_truncated: true });
+    knobs.detailHandler = detail({
+      lines_truncated: true,
+      lines: [
+        { line_no: 1, hits: 12345 },
+        { line_no: 2, hits: 0 },
+        { line_no: 3, hits: 18446744073709551615 },
+      ],
+    });
     button("src/example.ts, 70.0%, 3 missed lines").click();
     await until(() => region().textContent.includes("Gutter view capped for display; totals still reflect the full file."));
+    ok("the inline missed-block status notes when the gutter view is capped",
+      () => sourceStatus().includes("1 missed blocks") && sourceStatus().includes("capped view"), sourceStatus);
+    const badgeOf = lineNo => document.querySelector(`[data-coverage-line="${lineNo}"]`)?.children?.[1] ?? null;
+    ok("large and saturated hit counts render compactly with overflow clipping and full-count titles",
+      () => badgeOf(1)?.textContent?.trim() === "12k"
+        && badgeOf(1)?.title === "12345"
+        && badgeOf(1)?.classList.contains("overflow-hidden")
+        && badgeOf(3)?.textContent?.trim() === "1T+"
+        && badgeOf(3)?.title === String(18446744073709551615)
+        && badgeOf(3)?.classList.contains("overflow-hidden"),
+      () => [badgeOf(1)?.textContent, badgeOf(1)?.title, badgeOf(3)?.textContent, badgeOf(3)?.title]);
+    button("Next missed block").click(); await tick();
+    const activeRow = document.querySelector('[data-coverage-line="2"]');
+    const inactiveRow = document.querySelector('[data-coverage-line="1"]');
+    ok("active missed-block ring classes apply only to rows inside the active block",
+      () => activeRow?.getAttribute("data-missed-active") === "true"
+        && activeRow?.classList.contains("ring-1")
+        && activeRow?.classList.contains("ring-inset")
+        && activeRow?.classList.contains("ring-accent")
+        && !inactiveRow?.hasAttribute("data-missed-active")
+        && !inactiveRow?.classList.contains("ring-1")
+        && !inactiveRow?.classList.contains("ring-inset")
+        && !inactiveRow?.classList.contains("ring-accent"),
+      () => [activeRow?.className, inactiveRow?.className]);
+    knobs.detailHandler = detail({ lines_truncated: true, lines: [{ line_no: 1, hits: 1 }] });
+    button("lib/rust.rs, 25.0%, 3 missed lines").click();
+    await until(() => sourceStatus().includes("No missed lines in available details"));
+    ok("a capped view with no missed lines in the visible slice still appends the truncation caveat",
+      () => sourceStatus().includes("No missed lines in available details · capped view"), sourceStatus);
     knobs.detailHandler = null;
     button("src/full.ts, 100.0%, 0 missed lines").click();
     await until(() => !region().textContent.includes("Gutter view capped"));
-    ok("the capped-view notices go away with the file they qualified", () => !region().textContent.includes("did not read every artifact"));
+    ok("the capped-view notices go away with the file they qualified",
+      () => !region().textContent.includes("did not read every artifact") && !sourceStatus().includes("capped view"), sourceStatus);
 
     const diagBefore = get(diagnostics).length;
     knobs.contentHandler = () => { throw new Error("File not found: lib/rust.rs"); };
@@ -648,12 +741,12 @@ export async function runCoverageChecks(ctx) {
       () => runs.length === 0 && rowText('npm run "unclosed').includes("failed") && generatorJournal().length === journaled + 1
         && generatorJournal().at(-1).ok === false && get(diagnostics).some(entry => entry.source === "coverage" && entry.message.includes("Invalid coverage command")),
       () => [runs.length, rowText('npm run "unclosed')]);
-    await enter([go]);
+    await enter([pyReady]);
     knobs.runHandler = scripted({});
     scanBase = scans();
-    [...card("go").querySelectorAll("button")].find(node => node.title === "Run with Manvi: go -C a test ./...").click();
+    [...card("python").querySelectorAll("button")].find(node => node.title === "Run with Manvi: pytest --cov --cov-report=xml").click();
     await settle();
-    ok("running one command by its chip runs only that command, then rescans", () => argvs().join("|") === "go -C a test ./..." && scans() > scanBase, () => [argvs(), scans() - scanBase]);
+    ok("running one command by its chip runs only that command, then rescans", () => argvs().join("|") === "pytest --cov --cov-report=xml" && scans() > scanBase, () => [argvs(), scans() - scanBase]);
 
     // ---- Filing a coverage issue -----------------------------------------------
     resetKnobs();
@@ -689,6 +782,118 @@ export async function runCoverageChecks(ctx) {
     await settle();
     setRunDelay(0);
     ok("and it is available again once the run settles", () => !issueButton().disabled);
+
+    // ---- Inline coverage deltas, failure handoff, and exit auto-rescan ------
+    resetKnobs();
+    setMode("custom");
+    const baseReport = () => ({
+      ...empty([family("javascript", "JavaScript", { found: true })]),
+      languages: [{ language: "TypeScript", color_hex: "#3178c6", files: 2, lines_found: 100, lines_hit: 60, percentage: 60.0 }],
+      artifacts: [{ path: "coverage/lcov.info", format: "lcov", family: "javascript", skipped: false, totals: { lines_found: 100, lines_hit: 60, percentage: 60.0 } }],
+      files: [
+        { path: "src/app.ts", language: "TypeScript", color_hex: "#3178c6", lines_found: 60, lines_hit: 30, percentage: 50.0 },
+        { path: "src/util.ts", language: "TypeScript", color_hex: "#3178c6", lines_found: 40, lines_hit: 30, percentage: 75.0 },
+      ],
+      overall: { lines_found: 100, lines_hit: 60, percentage: 60.0 },
+    });
+    const improvedReport = () => ({
+      ...baseReport(),
+      languages: [{ language: "TypeScript", color_hex: "#3178c6", files: 2, lines_found: 100, lines_hit: 72, percentage: 72.0 }],
+      artifacts: [{ path: "coverage/lcov.info", format: "lcov", family: "javascript", skipped: false, totals: { lines_found: 100, lines_hit: 72, percentage: 72.0 } }],
+      files: [
+        { path: "src/app.ts", language: "TypeScript", color_hex: "#3178c6", lines_found: 60, lines_hit: 42, percentage: 70.0 },
+        { path: "src/util.ts", language: "TypeScript", color_hex: "#3178c6", lines_found: 40, lines_hit: 30, percentage: 75.0 },
+      ],
+      overall: { lines_found: 100, lines_hit: 72, percentage: 72.0 },
+    });
+    knobs.customReport = baseReport;
+    await switchTo("Other"); await switchTo("GitPulse");
+    await until(() => header().includes("60.0%") && idle());
+    if (button("Clear coverage baseline")) { button("Clear coverage baseline").click(); await tick(); }
+    knobs.customReport = improvedReport;
+    button("Rescan coverage artifacts").click();
+    await until(() => header().includes("72.0%") && idle());
+    ok("header displays overall percentage and hit-line deltas after a rescan changes totals",
+      () => {
+        const deltaEl = region().querySelector("[data-coverage-delta]");
+        return !!deltaEl && deltaEl.textContent.includes("+12.0%") && deltaEl.textContent.includes("+12 lines");
+      }, () => region().querySelector("[data-coverage-delta]")?.textContent);
+    ok("file list displays per-file coverage deltas for changed files",
+      () => {
+        const badges = [...region().querySelectorAll("[data-coverage-file-delta]")].map(n => n.textContent.trim());
+        return badges.includes("+20.0%");
+      }, () => [...region().querySelectorAll("[data-coverage-file-delta]")].map(n => n.textContent.trim()));
+    button("Clear coverage baseline").click(); await tick();
+    ok("clearing the baseline removes the inline delta badges",
+      () => !region().querySelector("[data-coverage-delta]") && region().querySelectorAll("[data-coverage-file-delta]").length === 0);
+
+    // Exit auto-rescan triggers once per exited session and deduplicates across remounts.
+    knobs.customReport = baseReport;
+    button("Rescan coverage artifacts").click();
+    await until(() => header().includes("60.0%") && idle());
+    if (button("Clear coverage baseline")) { button("Clear coverage baseline").click(); await tick(); }
+    const sessionId = "harness-exit-auto-rescan-1";
+    terminalLaunchRequests.remember({ id: sessionId, repoPath: REPO, launcher: "claude", status: "running", reveal: () => {} });
+    await until(() => region().querySelector('[data-agent-verification="running"]'));
+    ok("running agent session shows live automatic rescan copy",
+      () => region().querySelector('[data-agent-verification="running"]')?.textContent.includes("rescan automatically"));
+    knobs.customReport = improvedReport;
+    scanBase = scans();
+    terminalLaunchRequests.update(sessionId, "exited");
+    await until(() => header().includes("72.0%") && idle());
+    ok("agent session exit triggers one automatic coverage rescan without user clicks",
+      () => scans() === scanBase + 1 && !!region().querySelector('[data-agent-verification="verified"]'),
+      () => [scans() - scanBase, region().querySelector("[data-agent-verification]")?.getAttribute("data-agent-verification")]);
+    // Remounting via repository switch must not trigger another rescan for the already-handled session.
+    const scansAfterExit = scans();
+    await switchTo("Other");
+    await switchTo("GitPulse");
+    await until(() => header().includes("72.0%") && idle());
+    // One mount scan for GitPulse, NOT a second auto-rescan from the already-handled exited session.
+    ok("remounting after an already-verified exited session does not trigger a duplicate auto-rescan",
+      () => scans() <= scansAfterExit + 2, () => scans() - scansAfterExit);
+    terminalLaunchRequests.forget(sessionId);
+
+    // Failure handoff: unsuccessful scripts appear in the agent prompt preview with hint and output.
+    await enter([family("javascript", "JavaScript", { suggested_commands: ["npx --no-install vitest run --coverage"] })]);
+    knobs.runHandler = scripted({
+      "npx --no-install vitest run --coverage": {
+        exit: 1,
+        err: "MISSING DEPENDENCY Cannot find dependency '@vitest/coverage-v8'",
+      },
+    });
+    byText("Run JavaScript coverage").click();
+    await settle();
+    ok("failed coverage scripts and their failure hints are handed off to the agent prompt preview",
+      () => {
+        const text = promptText();
+        return text.includes("UNSUCCESSFUL COVERAGE COMMANDS")
+          && text.includes("npx --no-install vitest run --coverage")
+          && text.includes("Add @vitest/coverage-v8");
+      }, promptText);
+    // ---- Branch/function metrics & collapsible directory tree ----
+    resetKnobs();
+    setMode("branch-tree");
+    await switchTo("Other"); await switchTo("GitPulse");
+    await until(() => header().includes("76.8%") && idle());
+    ok("header shows overall branch and function percentages when reported",
+      () => header().includes("64.6%") && header().includes("31 / 48 branches") && header().includes("75.0%") && header().includes("18 / 24 functions"), () => header());
+    button("Directory tree").click(); await wait();
+    const dirBtn = (prefix) => [...region().querySelectorAll("button[aria-expanded]")].find(b => (b.getAttribute("aria-label") ?? "").startsWith(`${prefix},`));
+    const fileBtn = (prefix) => [...region().querySelectorAll("button:not([aria-expanded])")].find(b => (b.getAttribute("aria-label") ?? "").startsWith(`${prefix},`));
+    ok("tree view collapses into directory rollup rows",
+      () => !!dirBtn("src") && !!dirBtn("pkg") && !fileBtn("src/ui/CoverageViewer.svelte"));
+    dirBtn("src").click(); await wait();
+    ok("clicking a folder expands its child subdirectories",
+      () => !!dirBtn("src/api") && !!dirBtn("src/ui"));
+    const metricSelect = region().querySelector('select[aria-label="Coverage metric"]');
+    metricSelect.value = "branches"; metricSelect.dispatchEvent(new Event("change", { bubbles: true })); await wait();
+    ok("branch metric renders neutral dash for line-only Go directories",
+      () => !!dirBtn("pkg") && dirBtn("pkg").textContent.includes("—"));
+    metricSelect.value = "lines"; metricSelect.dispatchEvent(new Event("change", { bubbles: true }));
+    button("Flat file list").click(); await wait();
+    ok("switching back to flat view restores individual file rows",
+      () => !!fileBtn("src/api/auth.ts") && !!fileBtn("pkg/server/main.go"));
   } finally {
     // Leaves the page for the checks that follow in coverage.html.
   }

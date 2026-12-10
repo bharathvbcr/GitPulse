@@ -32,7 +32,7 @@ export type ChangeDependency = (change: RepoChange) => boolean;
 
 /** Every kind this build understands; checked against `ChangeKind` in Rust. */
 export const CHANGE_KINDS: readonly ChangeKind[] = [
-  "refs", "index", "config", "ignore", "objects", "git_state", "worktree", "documents", "unknown",
+  "refs", "index", "config", "ignore", "objects", "git_state", "worktree", "documents", "coverage", "unknown",
 ];
 
 const KINDS: ReadonlySet<string> = new Set(CHANGE_KINDS);
@@ -49,8 +49,16 @@ function dependsOn(...kinds: ChangeKind[]): ChangeDependency {
   return (change) => change.kinds.some((kind) => kind === "unknown" || kinds.includes(kind));
 }
 
-/** Derived from the checkout's files: line counts, coverage, the code index. */
+/** Derived from the checkout's files: line counts, the code index. */
 export const dependsOnWorktreeContent = dependsOn("worktree", "index", "ignore");
+
+/**
+ * Coverage depends on both worktree edits and direct coverage artifact writes
+ * (`coverage`), which are selectively admitted even when gitignored so
+ * `coverageMetric` refreshes without waking `locMetric`, `storageMetric`,
+ * code-index rebuilds, or the document vault.
+ */
+export const dependsOnCoverage = dependsOn("coverage", "worktree", "index", "ignore");
 
 /**
  * The document vault: tracked Markdown. The watcher marks an entry that is,
@@ -76,8 +84,8 @@ export function readRepoChange(value: unknown): RepoChange | null {
 }
 
 export interface RepoChangeTargets {
-  /** Repository state: every event. No path means the current repository. */
-  repoState(path: string | undefined): void;
+  /** Repository state: every event. No path means the current repository; `change` scopes the refresh facet (null: all). */
+  repoState(path: string | undefined, change: RepoChange | null): void;
   /** Each metric applies its own dependency to `change` (null: all). */
   metrics(path: string, change: RepoChange | null): void;
   codeIndex(path: string): void;
@@ -94,7 +102,7 @@ export function routeRepoChange(
   blocked: boolean,
   targets: RepoChangeTargets,
 ): void {
-  targets.repoState(path);
+  targets.repoState(path, change);
   if (!path || blocked) return;
   targets.metrics(path, change);
   if (!change || dependsOnWorktreeContent(change)) targets.codeIndex(path);

@@ -31,6 +31,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fs::{self, File};
 use std::io::Read;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -38,8 +39,9 @@ use anyhow::{bail, Context, Result};
 use devmap_extract::model::{Extraction, WiringKind};
 use devmap_extract::paths::{
     code_graph_path, compact_code_graph_path, csr_path_for_store, find_legacy_base_store_ref,
-    main_checkout_of, registered_common_git_dir, repo_map_path, repo_root_from_store,
-    same_registered_repo, stack_delta_path, stack_lease_path, state_dir, store_path,
+    main_checkout_of, registered_common_git_dir, registered_worktrees_of_common_dir, repo_map_path,
+    repo_root_from_store, same_registered_repo, stack_delta_path, stack_lease_path, state_dir,
+    store_path,
 };
 use devmap_extract::safe_fs::{Access, Creation, PinnedDir};
 use devmap_resolve::model::{
@@ -284,10 +286,82 @@ fn parse_lease(raw: &[u8], path: &Path) -> Result<StackLease> {
     }
     serde_json::from_value(value).map_err(invalid)
 }
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+/// Default total disk budget for `<common_git_dir>/devmap/bases/` (1 GiB).
+///
+/// Sealed base snapshots are ~289–308 MB on medium-to-large repositories; a
+/// 1 GiB cap keeps up to ~3 snapshots warm across active donors while bounding
+/// disk growth automatically.
+pub const DEFAULT_BASES_MAX_BYTES: u64 = 1024 * 1024 * 1024;
+
+/// Default maximum age for retained base snapshots under
+/// `<common_git_dir>/devmap/bases/` (7 days).
+pub const DEFAULT_BASES_MAX_AGE: Duration = Duration::from_secs(7 * 24 * 60 * 60);
+
+/// Default grace window before a `.stage-*` directory left by a crashed
+/// publish is considered stale and eligible for reclamation (15 minutes).
+pub const DEFAULT_STAGE_GRACE_WINDOW: Duration = Duration::from_secs(15 * 60);
+
+/// Short lock wait used by best-effort background and teardown GC sweeps so
+/// concurrent publishers never stall waiting on cleanup.
+pub const BACKGROUND_GC_LOCK_WAIT: Duration = Duration::from_millis(250);
+
+/// Policy controlling bounded garbage collection of
+/// `<common_git_dir>/devmap/bases/`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GcBasesPolicy {
+    /// Maximum total bytes to retain across published snapshots under `bases/`.
+    /// `None` disables byte-cap eviction (still evicts orphaned donors and
+    /// superseded generations per active donor).
+    pub max_bytes: Option<u64>,
+    /// Maximum snapshot age based on `manifest.created_at_unix_ms` (falling
+    /// back to directory mtime if the manifest is unreadable). `None` disables
+    /// age-based eviction.
+    pub max_age: Option<Duration>,
+    /// Optional snapshot key protected from eviction during this pass (such as
+    /// the snapshot just published by the current provisioning call).
+    pub protected_key: Option<BaseKey>,
+    /// Grace window before stale `.stage-*` directories are reclaimed. `None`
+    /// disables stale staging directory reclamation.
+    pub stage_grace_window: Option<Duration>,
+    /// Maximum duration to wait for `<common_git_dir>/devmap/bases/.lock`.
+    pub lock_wait: Duration,
+}
+
+impl Default for GcBasesPolicy {
+    fn default() -> Self {
+        Self {
+            max_bytes: Some(DEFAULT_BASES_MAX_BYTES),
+            max_age: Some(DEFAULT_BASES_MAX_AGE),
+            protected_key: None,
+            stage_grace_window: Some(DEFAULT_STAGE_GRACE_WINDOW),
+            lock_wait: BASES_LOCK_WAIT,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct GcBasesReport {
     pub retained_generations: Vec<u32>,
     pub removed_generations: Vec<u32>,
+    /// Total bytes reclaimed across evicted base snapshots and stale staging
+    /// directories during this collection pass.
+    #[serde(default)]
+    pub reclaimed_bytes: u64,
+    /// Number of evicted base snapshots whose `source_repo_root` was no longer
+    /// a registered Git worktree of the repository.
+    #[serde(default)]
+    pub removed_orphaned_donors: usize,
+    /// Number of stale `.stage-*` directories reclaimed after exceeding the
+    /// configured grace window.
+    #[serde(default)]
+    pub removed_stale_stages: usize,
+    /// Total bytes remaining across retained published snapshots under `bases/`.
+    #[serde(default)]
+    pub retained_bytes: u64,
+    /// True when a best-effort pass yielded because another process held
+    /// `<common_git_dir>/devmap/bases/.lock` past `policy.lock_wait`.
+    #[serde(default)]
+    pub skipped_due_to_lock: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -1394,6 +1468,23 @@ fn assert_donor_is_head_tree(source: &Path, store: &Store, generation_head: &str
 /// descriptors, and only then write the lease. Re-provisioning replaces the
 /// lane's previous lease and base; a lane that has its own store is refused.
 pub fn provision_stacked_worktree(source_root: &Path, worktree_root: &Path) -> Result<StackLease> {
+    provision_stacked_worktree_with_gc(source_root, worktree_root, None).map(|(lease, _)| lease)
+}
+
+/// [`provision_stacked_worktree`] with optional policy-bounded garbage
+/// collection of `<common_git_dir>/devmap/bases/`.
+///
+/// When `gc_policy` is `Some`, evicted snapshot directories and stale
+/// `.stage-*` directories are renamed aside while `_bases_lock` is already
+/// held (never evicting the snapshot just published by this call), then
+/// deleted asynchronously on a background worker thread after `_bases_lock`
+/// and `_delta_lock` are released so provisioning never blocks on recursive
+/// file deletion.
+pub fn provision_stacked_worktree_with_gc(
+    source_root: &Path,
+    worktree_root: &Path,
+    gc_policy: Option<&GcBasesPolicy>,
+) -> Result<(StackLease, Option<GcBasesReport>)> {
     let source_canon = source_root
         .canonicalize()
         .with_context(|| format!("cannot canonicalize {}", source_root.display()))?;
@@ -1430,7 +1521,7 @@ pub fn provision_stacked_worktree(source_root: &Path, worktree_root: &Path) -> R
     } else {
         None
     };
-    let _bases_lock = lock_bases(&common_git_dir, BASES_LOCK_WAIT)?;
+    let bases_lock = lock_bases(&common_git_dir, BASES_LOCK_WAIT)?;
     let (published, manifest) = publish_base_snapshot(&source_canon)?;
     let key = BaseKey::of_manifest(&manifest)?;
 
@@ -1501,7 +1592,30 @@ pub fn provision_stacked_worktree(source_root: &Path, worktree_root: &Path) -> R
         let _ = fs::remove_dir_all(&stage);
         return Err(err.context(restack_hint(&lease_path)));
     }
-    Ok(lease)
+
+    // Best-effort bounded GC: rename evicted snapshots aside while we already
+    // hold `_bases_lock`, then release both locks before spawning background
+    // recursive deletion so neither the caller nor concurrent publishers stall.
+    let (gc_report, trash_paths) = if let Some(policy) = gc_policy {
+        let mut effective = policy.clone();
+        effective.protected_key = Some(key);
+        let bases_dir = bases_root_dir(&common_git_dir);
+        match plan_and_stage_gc_locked(&common_git_dir, &bases_dir, &effective) {
+            Ok((report, trash)) => (Some(report), trash),
+            Err(_) => (None, Vec::new()),
+        }
+    } else {
+        (None, Vec::new())
+    };
+
+    drop(bases_lock);
+    drop(_delta_lock);
+
+    if !trash_paths.is_empty() {
+        spawn_trash_deletion(trash_paths);
+    }
+
+    Ok((lease, gc_report))
 }
 
 /// Clone warm derived artifacts (`repo_map.json`, `code_graph.json`,
@@ -1535,9 +1649,12 @@ pub fn seed_derived_artifacts_and_reuse_caches(
     Ok(())
 }
 
-/// Garbage-collect superseded `gen-<old>` entries under
-/// `<common_git_dir>/devmap/bases/`: the newest generation of each donor stays
-/// published, every other entry is deleted.
+static GC_TRASH_SEQ: AtomicU64 = AtomicU64::new(0);
+
+const GC_TRASH_PREFIX: &str = ".gc-trash-";
+
+/// Garbage-collect superseded, orphaned-donor, expired, and over-budget
+/// entries under `<common_git_dir>/devmap/bases/` using [`GcBasesPolicy::default`].
 ///
 /// No lease is read. A lane serves its own private clone, so no entry here is
 /// ever "in use" and GC of a lane's source entry cannot affect the lane.
@@ -1551,57 +1668,406 @@ pub fn gc_unused_bases_waiting(
     common_git_dir: &Path,
     wait: std::time::Duration,
 ) -> Result<GcBasesReport> {
+    let policy = GcBasesPolicy {
+        lock_wait: wait,
+        ..GcBasesPolicy::default()
+    };
+    gc_bases_with_policy(common_git_dir, &policy)
+}
+
+/// Policy-driven garbage collection of `<common_git_dir>/devmap/bases/`.
+///
+/// Acquires `<common_git_dir>/devmap/bases/.lock` only while scanning and
+/// renaming evicted directories aside, releases the lock, and then deletes
+/// the moved-aside directories outside the lock so concurrent publishers never
+/// wait on slow recursive file deletions.
+pub fn gc_bases_with_policy(
+    common_git_dir: &Path,
+    policy: &GcBasesPolicy,
+) -> Result<GcBasesReport> {
     let common_canon = common_git_dir
         .canonicalize()
         .with_context(|| format!("cannot canonicalize {}", common_git_dir.display()))?;
     let bases_dir = bases_root_dir(&common_canon);
     if !bases_dir.is_dir() {
-        return Ok(GcBasesReport {
-            retained_generations: Vec::new(),
-            removed_generations: Vec::new(),
-        });
+        return Ok(GcBasesReport::default());
     }
 
-    let _bases_lock = lock_bases(&common_canon, wait)?;
+    let bases_lock = lock_bases(&common_canon, policy.lock_wait)?;
+    let (report, trash_paths) = plan_and_stage_gc_locked(&common_canon, &bases_dir, policy)?;
+    drop(bases_lock);
 
-    // Only `gen-<G>-<head12>-<src8>` directories are ours to judge; legacy
-    // `gen-<G>` directories and anything else are left alone.
-    let mut discovered: Vec<(u32, String, String, PathBuf)> = Vec::new();
-    for entry in fs::read_dir(&bases_dir)? {
+    delete_trash_paths(&trash_paths);
+    Ok(report)
+}
+
+/// Best-effort policy-driven GC for background and teardown callers.
+///
+/// When another process holds `<common_git_dir>/devmap/bases/.lock` past
+/// `policy.lock_wait`, yields immediately with `skipped_due_to_lock = true`
+/// instead of returning an error.
+pub fn gc_bases_best_effort(
+    common_git_dir: &Path,
+    policy: &GcBasesPolicy,
+) -> Result<GcBasesReport> {
+    let common_canon = common_git_dir
+        .canonicalize()
+        .with_context(|| format!("cannot canonicalize {}", common_git_dir.display()))?;
+    let bases_dir = bases_root_dir(&common_canon);
+    if !bases_dir.is_dir() {
+        return Ok(GcBasesReport::default());
+    }
+
+    let bases_lock = match lock_bases(&common_canon, policy.lock_wait) {
+        Ok(lock) => lock,
+        Err(err) if is_lock_contention_error(&err) => {
+            return Ok(GcBasesReport {
+                skipped_due_to_lock: true,
+                ..GcBasesReport::default()
+            });
+        }
+        Err(err) => return Err(err),
+    };
+    let (report, trash_paths) = plan_and_stage_gc_locked(&common_canon, &bases_dir, policy)?;
+    drop(bases_lock);
+
+    delete_trash_paths(&trash_paths);
+    Ok(report)
+}
+
+fn is_lock_contention_error(err: &anyhow::Error) -> bool {
+    err.to_string().contains("another devmap writer")
+}
+
+struct DiscoveredBase {
+    gen_id: u32,
+    src8: String,
+    dir_name: String,
+    dir_path: PathBuf,
+    size_bytes: u64,
+    created_at_unix_ms: u64,
+    orphaned_donor: bool,
+    protected: bool,
+}
+
+/// Under the caller's held `_bases_lock`, decide which base snapshots and
+/// stale `.stage-*` directories to evict and rename them aside into sibling
+/// `.gc-trash-*` paths so the caller can drop `_bases_lock` before deleting.
+fn plan_and_stage_gc_locked(
+    common_canon: &Path,
+    bases_dir: &Path,
+    policy: &GcBasesPolicy,
+) -> Result<(GcBasesReport, Vec<PathBuf>)> {
+    if !bases_dir.is_dir() {
+        return Ok((GcBasesReport::default(), Vec::new()));
+    }
+
+    let registered_worktrees: HashSet<PathBuf> = registered_worktrees_of_common_dir(common_canon)
+        .into_iter()
+        .collect();
+    let protected_dir_name = policy.protected_key.as_ref().map(BaseKey::dir_name);
+    let now_sys = SystemTime::now();
+    let now_ms = now_unix_ms();
+
+    // Only `gen-<G>-<head12>-<src8>` directories, stale `.stage-*` staging
+    // directories, and abandoned `.gc-trash-*` directories are ours to judge;
+    // legacy `gen-<G>` directories and anything else are left alone.
+    let mut discovered: Vec<DiscoveredBase> = Vec::new();
+    let mut stale_stages: Vec<(PathBuf, u64)> = Vec::new();
+    let mut abandoned_trash: Vec<PathBuf> = Vec::new();
+
+    for entry in fs::read_dir(bases_dir)? {
         let entry = entry?;
         let name = entry.file_name();
         let Some(name_str) = name.to_str() else {
             continue;
         };
+        let path = entry.path();
+        let Ok(meta) = fs::symlink_metadata(&path) else {
+            continue;
+        };
+        if meta.file_type().is_symlink() || !meta.is_dir() {
+            continue;
+        }
+
         if let Some((gen_id, src8)) = parse_base_dir_name(name_str) {
-            discovered.push((gen_id, src8, name_str.to_string(), entry.path()));
+            let size_bytes = dir_size_bytes(&path);
+            let mtime_ms = meta
+                .modified()
+                .ok()
+                .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+                .map(|d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX))
+                .unwrap_or(0);
+            let (created_at_unix_ms, orphaned_donor) = match read_base_manifest(&path) {
+                Ok(manifest) => {
+                    let donor_active = Path::new(&manifest.source_repo_root)
+                        .canonicalize()
+                        .ok()
+                        .is_some_and(|canon| registered_worktrees.contains(&canon));
+                    (manifest.created_at_unix_ms, !donor_active)
+                }
+                Err(_) => (mtime_ms, false),
+            };
+            let protected = protected_dir_name.as_deref() == Some(name_str);
+            discovered.push(DiscoveredBase {
+                gen_id,
+                src8,
+                dir_name: name_str.to_string(),
+                dir_path: path,
+                size_bytes,
+                created_at_unix_ms,
+                orphaned_donor,
+                protected,
+            });
+        } else if name_str.starts_with(".stage-") {
+            if let Some(grace) = policy.stage_grace_window {
+                let is_stale = meta
+                    .modified()
+                    .ok()
+                    .and_then(|mtime| now_sys.duration_since(mtime).ok())
+                    .is_some_and(|age| age >= grace);
+                if is_stale {
+                    let stage_bytes = dir_size_bytes(&path);
+                    stale_stages.push((path, stage_bytes));
+                }
+            }
+        } else if name_str.starts_with(GC_TRASH_PREFIX) {
+            // Reclaim any `.gc-trash-*` directory whose background worker
+            // crashed before finishing deletion, respecting the grace window
+            // so we never race an active background deletion thread.
+            if let Some(grace) = policy.stage_grace_window {
+                let is_stale = meta
+                    .modified()
+                    .ok()
+                    .and_then(|mtime| now_sys.duration_since(mtime).ok())
+                    .is_some_and(|age| age >= grace);
+                if is_stale {
+                    abandoned_trash.push(path);
+                }
+            }
         }
     }
-    discovered.sort_by(|a, b| (a.0, &a.2).cmp(&(b.0, &b.2)));
-    // The newest generation of each donor stays published.
-    let mut newest_per_source: std::collections::BTreeMap<String, u32> =
-        std::collections::BTreeMap::new();
-    for (gen_id, src8, _, _) in &discovered {
-        let slot = newest_per_source.entry(src8.clone()).or_insert(*gen_id);
-        *slot = (*slot).max(*gen_id);
+
+    discovered.sort_by(|a, b| (a.gen_id, &a.dir_name).cmp(&(b.gen_id, &b.dir_name)));
+
+    // Phase 1 & 2: Identify orphaned donors (immediate removal) and the single
+    // newest generation per active donor (`src8`).
+    let mut newest_per_source: BTreeMap<String, (u32, u64, String)> = BTreeMap::new();
+    for item in &discovered {
+        if item.orphaned_donor && !item.protected {
+            continue;
+        }
+        let rank = (item.gen_id, item.created_at_unix_ms, item.dir_name.clone());
+        newest_per_source
+            .entry(item.src8.clone())
+            .and_modify(|best| {
+                if rank > *best {
+                    *best = rank.clone();
+                }
+            })
+            .or_insert(rank);
     }
 
-    let mut retained_generations = Vec::new();
-    let mut removed_generations = Vec::new();
-    for (gen_id, src8, _, dir_path) in discovered {
-        if newest_per_source.get(&src8) == Some(&gen_id) {
-            retained_generations.push(gen_id);
-        } else {
-            remove_readonly_tree(&dir_path)
-                .with_context(|| format!("cannot remove superseded base {}", dir_path.display()))?;
-            removed_generations.push(gen_id);
+    let max_age_ms = policy
+        .max_age
+        .map(|d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX));
+
+    let mut to_evict: Vec<DiscoveredBase> = Vec::new();
+    let mut survivors: Vec<DiscoveredBase> = Vec::new();
+    let mut removed_orphaned_donors: usize = 0;
+
+    for item in discovered {
+        if item.protected {
+            survivors.push(item);
+            continue;
+        }
+        if item.orphaned_donor {
+            removed_orphaned_donors += 1;
+            to_evict.push(item);
+            continue;
+        }
+        let is_newest = newest_per_source
+            .get(&item.src8)
+            .is_some_and(|best| best.2 == item.dir_name);
+        if !is_newest {
+            to_evict.push(item);
+            continue;
+        }
+        if let Some(limit_ms) = max_age_ms {
+            if now_ms.saturating_sub(item.created_at_unix_ms) > limit_ms {
+                to_evict.push(item);
+                continue;
+            }
+        }
+        survivors.push(item);
+    }
+
+    // Phase 4: Enforce byte cap by evicting the oldest non-protected remaining
+    // entries by `created_at_unix_ms` until total retained bytes <= max_bytes.
+    if let Some(max_bytes) = policy.max_bytes {
+        let mut total_bytes: u64 = survivors
+            .iter()
+            .fold(0u64, |acc, s| acc.saturating_add(s.size_bytes));
+        if total_bytes > max_bytes {
+            let mut protected_survivors = Vec::new();
+            let mut evictable_survivors = Vec::new();
+            for item in survivors {
+                if item.protected {
+                    protected_survivors.push(item);
+                } else {
+                    evictable_survivors.push(item);
+                }
+            }
+            // Oldest first by `created_at_unix_ms`, tie-breaking deterministically.
+            evictable_survivors.sort_by(|a, b| {
+                (a.created_at_unix_ms, a.gen_id, &a.dir_name).cmp(&(
+                    b.created_at_unix_ms,
+                    b.gen_id,
+                    &b.dir_name,
+                ))
+            });
+            let mut kept = protected_survivors;
+            for item in evictable_survivors {
+                if total_bytes > max_bytes {
+                    total_bytes = total_bytes.saturating_sub(item.size_bytes);
+                    to_evict.push(item);
+                } else {
+                    kept.push(item);
+                }
+            }
+            survivors = kept;
         }
     }
 
-    Ok(GcBasesReport {
-        retained_generations,
-        removed_generations,
-    })
+    survivors.sort_by(|a, b| (a.gen_id, &a.dir_name).cmp(&(b.gen_id, &b.dir_name)));
+    to_evict.sort_by(|a, b| (a.gen_id, &a.dir_name).cmp(&(b.gen_id, &b.dir_name)));
+
+    let retained_generations: Vec<u32> = survivors.iter().map(|s| s.gen_id).collect();
+    let retained_bytes: u64 = survivors
+        .iter()
+        .fold(0u64, |acc, s| acc.saturating_add(s.size_bytes));
+
+    let mut removed_generations: Vec<u32> = Vec::with_capacity(to_evict.len());
+    let mut reclaimed_bytes: u64 = 0;
+    let mut trash_paths: Vec<PathBuf> = Vec::new();
+
+    for item in to_evict {
+        let trash = move_aside_for_deletion(bases_dir, &item.dir_path).with_context(|| {
+            format!(
+                "cannot move aside evicted base {}",
+                item.dir_path.display()
+            )
+        })?;
+        if let Some(trash_path) = trash {
+            trash_paths.push(trash_path);
+        }
+        removed_generations.push(item.gen_id);
+        reclaimed_bytes = reclaimed_bytes.saturating_add(item.size_bytes);
+    }
+
+    let mut removed_stale_stages: usize = 0;
+    for (stage_path, stage_bytes) in stale_stages {
+        if let Ok(trash) = move_aside_for_deletion(bases_dir, &stage_path) {
+            if let Some(trash_path) = trash {
+                trash_paths.push(trash_path);
+            }
+            removed_stale_stages += 1;
+            reclaimed_bytes = reclaimed_bytes.saturating_add(stage_bytes);
+        }
+    }
+
+    trash_paths.extend(abandoned_trash);
+
+    Ok((
+        GcBasesReport {
+            retained_generations,
+            removed_generations,
+            reclaimed_bytes,
+            removed_orphaned_donors,
+            removed_stale_stages,
+            retained_bytes,
+            skipped_due_to_lock: false,
+        },
+        trash_paths,
+    ))
+}
+
+/// Rename `dir_path` to a unique `.gc-trash-*` sibling inside `bases_dir` so
+/// `_bases_lock` can be released before slow recursive deletion.
+///
+/// Returns `Ok(Some(trash_path))` when renamed aside, or `Ok(None)` if the
+/// directory was already gone or had to be removed inline as a fallback.
+fn move_aside_for_deletion(bases_dir: &Path, dir_path: &Path) -> Result<Option<PathBuf>> {
+    if fs::symlink_metadata(dir_path).is_err() {
+        return Ok(None);
+    }
+    let seq = GC_TRASH_SEQ.fetch_add(1, Ordering::Relaxed);
+    let trash_path = bases_dir.join(format!(
+        "{GC_TRASH_PREFIX}{}-{}-{seq}",
+        std::process::id(),
+        now_unix_ms()
+    ));
+    match fs::rename(dir_path, &trash_path) {
+        Ok(()) => Ok(Some(trash_path)),
+        Err(_) => {
+            // Some filesystems/platforms refuse renaming a read-only directory;
+            // restore directory write mode and retry once before falling back.
+            let _ = set_dir_mode(dir_path, 0o755);
+            match fs::rename(dir_path, &trash_path) {
+                Ok(()) => Ok(Some(trash_path)),
+                Err(_) => {
+                    remove_readonly_tree(dir_path)?;
+                    Ok(None)
+                }
+            }
+        }
+    }
+}
+
+fn delete_trash_paths(trash_paths: &[PathBuf]) {
+    for path in trash_paths {
+        let _ = remove_readonly_tree(path);
+    }
+}
+
+fn spawn_trash_deletion(trash_paths: Vec<PathBuf>) {
+    let spawned = std::thread::Builder::new()
+        .name("devmap-bases-gc".to_string())
+        .spawn(move || {
+            delete_trash_paths(&trash_paths);
+        });
+    if let Err(err) = spawned {
+        // Thread spawn failed (e.g., OS thread limit): any uncollected
+        // `.gc-trash-*` entries will be reclaimed by the next GC sweep after
+        // the grace window.
+        let _ = err;
+    }
+}
+
+/// Recursive regular-file byte total under `root` without following symlinks.
+fn dir_size_bytes(root: &Path) -> u64 {
+    let mut total = 0u64;
+    let mut stack = vec![root.to_path_buf()];
+    while let Some(dir) = stack.pop() {
+        let Ok(entries) = fs::read_dir(&dir) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            let Ok(meta) = fs::symlink_metadata(&path) else {
+                continue;
+            };
+            if meta.file_type().is_symlink() {
+                continue;
+            }
+            if meta.is_dir() {
+                stack.push(path);
+            } else if meta.is_file() {
+                total = total.saturating_add(meta.len());
+            }
+        }
+    }
+    total
 }
 
 fn remove_readonly_tree(dir: &Path) -> Result<()> {
@@ -10858,6 +11324,207 @@ mod tests {
                 .is_empty(),
             "ENOTDIR-removed base file must be tombstoned"
         );
+
+        let _ = remove_readonly_tree(&root);
+    }
+
+    #[cfg(feature = "parse")]
+    #[test]
+    fn provision_with_gc_across_five_commits_stays_within_budget_and_keeps_newest() {
+        let root = temp_repo_dir("gc-five-commits");
+        let anchor = root.join("anchor");
+        seed_indexed_git_repo(&anchor);
+        let common = registered_common_git_dir(&anchor.canonicalize().unwrap()).unwrap();
+        let bases_dir = bases_root_dir(&common);
+
+        let mut files = vec![
+            "src/svc.go".to_string(),
+            "src/routes.ts".to_string(),
+            "src/limits.rs".to_string(),
+        ];
+        let mut last_lease = None;
+        for step in 1..=5 {
+            if step > 1 {
+                let rel = format!("src/step_{step}.rs");
+                fs::write(
+                    anchor.join(&rel),
+                    format!("pub fn step_{step}() -> usize {{ {step} }}\n"),
+                )
+                .unwrap();
+                run_git_ok(&anchor, &["add", &rel]);
+                run_git_ok(&anchor, &["commit", "-m", &format!("commit-{step}")]);
+                files.push(rel);
+                let refs: Vec<&str> = files.iter().map(String::as_str).collect();
+                index_tree(&anchor, &refs);
+            }
+            let lane = add_lane(&anchor, &root, &format!("lane-{step}"));
+            let policy = GcBasesPolicy {
+                max_bytes: Some(64 * 1024 * 1024),
+                ..GcBasesPolicy::default()
+            };
+            let (lease, report) =
+                provision_stacked_worktree_with_gc(&anchor, &lane, Some(&policy)).unwrap();
+            let report = report.expect("gc report must be returned when policy is supplied");
+            assert_eq!(report.retained_generations, vec![lease.generation_id]);
+            if step > 1 {
+                assert_eq!(report.removed_generations, vec![lease.generation_id - 1]);
+                assert!(report.reclaimed_bytes > 0);
+            }
+            last_lease = Some((lane, lease));
+        }
+
+        // Wait briefly for the detached background trash deletion worker to finish.
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < deadline {
+            let trash_left = fs::read_dir(&bases_dir)
+                .unwrap()
+                .flatten()
+                .any(|e| e.file_name().to_string_lossy().starts_with(GC_TRASH_PREFIX));
+            if !trash_left {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+
+        let gen_dirs: Vec<String> = fs::read_dir(&bases_dir)
+            .unwrap()
+            .flatten()
+            .filter_map(|e| {
+                let name = e.file_name().to_string_lossy().into_owned();
+                parse_base_dir_name(&name).map(|_| name)
+            })
+            .collect();
+        assert_eq!(
+            gen_dirs.len(),
+            1,
+            "only newest generation should remain: {gen_dirs:?}"
+        );
+        assert!(dir_size_bytes(&bases_dir) <= 64 * 1024 * 1024);
+
+        let (last_lane, _) = last_lease.unwrap();
+        let opened = StackedStore::open(&last_lane).unwrap();
+        assert!(!symbol_names(&opened, "src/svc.go").is_empty());
+
+        let _ = remove_readonly_tree(&root);
+    }
+
+    #[cfg(feature = "parse")]
+    #[test]
+    fn gc_policy_evicts_orphaned_donors_and_enforces_byte_cap_without_breaking_lanes() {
+        let root = temp_repo_dir("gc-orphan-and-cap");
+        let anchor = root.join("anchor");
+        seed_indexed_git_repo(&anchor);
+
+        let donor_wt = add_lane(&anchor, &root, "donor-wt");
+        index_tree(&donor_wt, &["src/svc.go", "src/routes.ts", "src/limits.rs"]);
+
+        let lane_from_anchor = add_lane(&anchor, &root, "lane-anchor");
+        let lane_from_donor = add_lane(&anchor, &root, "lane-donor");
+
+        let lease_anchor = provision_stacked_worktree(&anchor, &lane_from_anchor).unwrap();
+        std::thread::sleep(Duration::from_millis(10));
+        let lease_donor = provision_stacked_worktree(&donor_wt, &lane_from_donor).unwrap();
+
+        let common = registered_common_git_dir(&anchor.canonicalize().unwrap()).unwrap();
+        let anchor_dir = published_dir(&anchor, &lease_anchor);
+        let donor_dir = published_dir(&donor_wt, &lease_donor);
+        assert!(anchor_dir.is_dir());
+        assert!(donor_dir.is_dir());
+
+        // Byte-cap eviction: cap smaller than both snapshots together, protecting donor_wt's key.
+        let donor_manifest = read_base_manifest(&donor_dir).unwrap();
+        let donor_key = BaseKey::of_manifest(&donor_manifest).unwrap();
+        let cap_policy = GcBasesPolicy {
+            max_bytes: Some(dir_size_bytes(&donor_dir)),
+            max_age: None,
+            protected_key: Some(donor_key),
+            stage_grace_window: None,
+            lock_wait: BASES_LOCK_WAIT,
+        };
+        let cap_report = gc_bases_with_policy(&common, &cap_policy).unwrap();
+        assert_eq!(cap_report.removed_generations, vec![lease_anchor.generation_id]);
+        assert_eq!(cap_report.retained_generations, vec![lease_donor.generation_id]);
+        assert!(cap_report.reclaimed_bytes > 0);
+        assert!(!anchor_dir.exists());
+        assert!(donor_dir.is_dir());
+
+        // Remove donor worktree, then run GC: orphaned donor snapshot must be evicted immediately.
+        run_git_ok(
+            &anchor,
+            &["worktree", "remove", "--force", donor_wt.to_str().unwrap()],
+        );
+        let orphan_report = gc_bases_with_policy(&common, &GcBasesPolicy::default()).unwrap();
+        assert_eq!(orphan_report.removed_orphaned_donors, 1);
+        assert_eq!(
+            orphan_report.removed_generations,
+            vec![lease_donor.generation_id]
+        );
+        assert!(orphan_report.retained_generations.is_empty());
+        assert!(orphan_report.reclaimed_bytes > 0);
+        assert!(!donor_dir.exists());
+
+        // Both lanes still open and query their private base clones with zero shared snapshots left.
+        let s1 = StackedStore::open(&lane_from_anchor)
+            .expect("lane-anchor must still open after all shared bases are pruned");
+        let s2 = StackedStore::open(&lane_from_donor)
+            .expect("lane-donor must still open after all shared bases are pruned");
+        assert!(!symbol_names(&s1, "src/svc.go").is_empty());
+        assert!(!symbol_names(&s2, "src/svc.go").is_empty());
+
+        let _ = remove_readonly_tree(&root);
+    }
+
+    #[test]
+    fn gc_policy_reclaims_stale_stage_dirs_and_respects_lock_contention() {
+        let root = temp_repo_dir("gc-stage-and-lock");
+        let anchor = root.join("anchor");
+        fs::create_dir_all(&anchor).unwrap();
+        run_git_ok(&anchor, &["init", "-b", "main"]);
+        let common = registered_common_git_dir(&anchor.canonicalize().unwrap()).unwrap();
+        let bases_dir = bases_root_dir(&common);
+        fs::create_dir_all(&bases_dir).unwrap();
+
+        let stale_stage = bases_dir.join(".stage-gen-1-000000000000-00000000-999-1");
+        let fresh_stage = bases_dir.join(".stage-gen-2-000000000000-00000000-999-2");
+        fs::create_dir_all(&stale_stage).unwrap();
+        fs::write(stale_stage.join("partial.sqlite"), vec![0u8; 4096]).unwrap();
+
+        // Wait briefly so stale_stage is older than a tiny grace window, then create fresh_stage.
+        std::thread::sleep(Duration::from_millis(80));
+        fs::create_dir_all(&fresh_stage).unwrap();
+        fs::write(fresh_stage.join("partial.sqlite"), vec![0u8; 2048]).unwrap();
+
+        let policy = GcBasesPolicy {
+            stage_grace_window: Some(Duration::from_millis(50)),
+            lock_wait: BACKGROUND_GC_LOCK_WAIT,
+            ..GcBasesPolicy::default()
+        };
+        let report = gc_bases_with_policy(&common, &policy).unwrap();
+        assert_eq!(report.removed_stale_stages, 1);
+        assert!(report.reclaimed_bytes >= 4096);
+        assert!(!stale_stage.exists(), "stale stage dir must be reclaimed");
+        assert!(
+            fresh_stage.is_dir(),
+            "in-flight stage dir younger than grace window must remain untouched"
+        );
+
+        // Concurrent lock contention: best-effort GC yields cleanly within its short timeout.
+        let held = Store::lock_file_at(&bases_dir.join(".lock"), Duration::from_secs(5)).unwrap();
+        let started = Instant::now();
+        let best_effort = gc_bases_best_effort(
+            &common,
+            &GcBasesPolicy {
+                lock_wait: Duration::from_millis(120),
+                ..GcBasesPolicy::default()
+            },
+        )
+        .expect("best-effort GC must yield cleanly on lock contention");
+        assert!(best_effort.skipped_due_to_lock);
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "best-effort GC must yield promptly when bases lock is held"
+        );
+        drop(held);
 
         let _ = remove_readonly_tree(&root);
     }

@@ -114,6 +114,7 @@
       // What cmd_inbox_read and cmd_agent_peers report as the default peer listing.
       const NO_HIDDEN_PEERS = { exited: 0, dormant: 0, stale_resumable: 0 };
       let peerListing = { peers: [], hidden: NO_HIDDEN_PEERS, hiddenPeers: [] };
+      let failPeerFetch = false;
       const fixtures = {
         cmd_resolve_repo: (args) => ({
           path: args.repoPath,
@@ -194,9 +195,12 @@
         cmd_inbox_answer: (args) => t5InboxHandler ? t5InboxHandler.answer(args) : null,
         // A terminal kickoff asks whether the checkout is approved before it launches (taskTerminal).
         cmd_repository_trust: (args) => ({ path: args.repoPath, git_dir: `${args.repoPath}/.git`, common_dir: `${args.repoPath}/.git`, identity: "fixture", scope: "repository", worktrees: 1 }),
-        cmd_agent_peers: (args) => (args.includeHidden
-          ? { ok: true, repo_path: args.repoPath, peers: [...peerListing.peers, ...peerListing.hiddenPeers], peers_hidden: NO_HIDDEN_PEERS, handoffs: [] }
-          : { ok: true, repo_path: args.repoPath, peers: peerListing.peers, peers_hidden: peerListing.hidden, handoffs: [] }),
+        cmd_agent_peers: (args) => {
+          if (failPeerFetch) throw new Error("peer registry unavailable");
+          return (args.includeHidden
+            ? { ok: true, repo_path: args.repoPath, peers: [...peerListing.peers, ...peerListing.hiddenPeers], peers_hidden: NO_HIDDEN_PEERS, handoffs: [] }
+            : { ok: true, repo_path: args.repoPath, peers: peerListing.peers, peers_hidden: peerListing.hidden, handoffs: [] });
+        },
         cmd_inbox_decompose_task: (args) => t5InboxHandler ? t5InboxHandler.decompose(args) : null,
         cmd_terminal_context: (args) => (
           args.sessionId === "pty-alpha"
@@ -247,6 +251,7 @@
       });
       const row = (name) => [...root().querySelectorAll("[data-testid=agents-row]")].find((node) => node.textContent.includes(name));
       const rows = () => [...root().querySelectorAll("[data-testid=agents-row]")];
+      const trayItem = (name) => [...root().querySelectorAll("[data-testid=agents-attention-item]")].find((node) => node.textContent.includes(name));
       const wait = (ms = 40) => new Promise((resolve) => setTimeout(resolve, ms));
       const settle = async () => { await tick(); await wait(); await tick(); };
       const until = async (test, label) => {
@@ -283,7 +288,30 @@
 
         holding = false;
         releaseHold();
-        await until(() => row("alpha") && row("Fix the gate"), "sessions did not arrive");
+        await until(() => row("alpha") && trayItem("Fix the gate"), "sessions did not arrive");
+
+        check("expanded attention tray deduplicates urgent rows from the repository table", () =>
+          !!trayItem("Fix the gate")
+          && trayItem("Fix the gate").textContent.includes("GitPulse")
+          && !!trayItem("gamma")
+          && !row("Fix the gate")
+          && !row("gamma")
+          && rows().length === 3);
+        check("row actions live in a right-aligned non-wrapping Actions column", () => {
+          const actionsHeader = [...root().querySelectorAll("thead th")].at(-1);
+          const firstRow = row("alpha");
+          const actionsSpan = firstRow?.querySelector("[data-testid=agents-row-actions]");
+          return actionsHeader?.textContent.trim() === "Actions"
+            && actionsHeader.classList.contains("text-right")
+            && actionsSpan?.closest("td") !== null
+            && actionsSpan?.closest("th") === null;
+        });
+
+        // Collapse the attention tray so all 5 rows appear in the table for the treegrid checks below.
+        root().querySelector("[data-testid=agents-attention-tray-toggle]").click();
+        await until(() => rows().length === 5 && row("Fix the gate") && row("gamma"), "collapsing tray did not restore rows to table");
+        check("collapsing the attention tray restores urgent rows to the table", () =>
+          rows().length === 5 && !!row("Fix the gate") && !!row("gamma"));
 
         const presence = (name) => row(name).querySelectorAll("td")[1];
         check("a checkout on disk is not called a running process", () =>
@@ -305,7 +333,7 @@
           && !text().includes("session") && !text().includes("at least"));
         check("an attempt is placed in the repository its id names, not the directory it runs in", () =>
           !!root().querySelector("[data-testid=agents-repo-group]")?.textContent.includes("GitPulse")
-          && !!root().querySelector("[data-testid=agents-attention-tray]")?.textContent.includes("GitPulse")
+          && !!root().querySelector("[data-testid=agents-attention-tray]")
           && row("Fix the gate").querySelectorAll("td")[3].textContent.trim() === "5");
         check("parallel counts agree across the repository's rows", () =>
           ["alpha", "beta", "gamma", "bad name"].every((name) => row(name).querySelectorAll("td")[3].textContent.trim() === "5"));
@@ -587,6 +615,27 @@
         button("Refresh").click();
         await until(() => row("beta") && !row("beta").textContent.includes("Collisions not fully read"), "ready refresh did not clear unscanned");
 
+        // Peer fetch errors surface a warning indicator on the Inbox switch and clear on recovery.
+        failPeerFetch = true;
+        button("Refresh").click();
+        await until(() => root().querySelector("[data-testid=agents-peer-bus-error]"), "peer fetch error did not surface warning chip");
+        check("peer fetch failure surfaces a warning chip on the Inbox switch", () => {
+          const chip = root().querySelector("[data-testid=agents-peer-bus-error]");
+          return !!chip && chip.getAttribute("data-tone") === "warn" && (chip.getAttribute("title") ?? "").includes("agent peers");
+        });
+        failPeerFetch = false;
+        peerListing = {
+          peers: [{ peer_id: "claude:live-peer-1", provider: "claude", surface: "cli", worktree_path: MAIN, turn_state: "idle", auto_wake: false, updated_at_ms: Date.now(), liveness: "live" }],
+          hidden: NO_HIDDEN_PEERS,
+          hiddenPeers: [],
+        };
+        button("Refresh").click();
+        await until(() => !root().querySelector("[data-testid=agents-peer-bus-error]") && root().querySelector("[data-testid=agents-view-mode-inbox]")?.textContent.includes("1/0"), "peer fetch recovery did not clear warning chip");
+        check("peer fetch recovery clears warning chip and restores peers/handoffs count", () =>
+          !root().querySelector("[data-testid=agents-peer-bus-error]")
+          && root().querySelector("[data-testid=agents-view-mode-inbox]").textContent.includes("1/0"));
+        peerListing = { peers: [], hidden: NO_HIDDEN_PEERS, hiddenPeers: [] };
+
         const runBetaSlot = terminalSessions.reserve({
           key: "live-run-beta", repoPath: MAIN, label: "Antigravity", launcher: "agy", title: "beta", status: "running",
           sessionId: "pty-agy-beta", close: async () => {},
@@ -863,10 +912,24 @@
           && !root().querySelector("[data-testid=confirm-decision-btn]")
           && !button("Withdraw ask")
           && sendCalls.every((c) => c.repoPath !== REPO_ERR));
+        check("AgentInbox read failure exposes an inline Try again error card and hides EmptyState", () =>
+          !!root().querySelector("[data-testid=inbox-error-state] button")
+          && !root().querySelector("[data-testid=empty-threads]"));
+        failRepoErr = false;
+        repoThreads.set(REPO_ERR, [makeAskThread("ask-Err", "Recovered Repo Err", "decide")]);
+        root().querySelector("[data-testid=inbox-error-state] button").click();
+        await until(() => text().includes("Recovered Repo Err") && !text().includes("DB offline"), "Try again did not reload inbox");
+        check("clicking Try again in AgentInbox reloads threads and clears the error card", () =>
+          text().includes("Recovered Repo Err") && !root().querySelector("[data-testid=inbox-error-state]"));
+        failRepoErr = true;
+        repoThreads.delete(REPO_ERR);
 
         // G2-01 out-of-order slow response cannot overwrite active repo:
         requestInboxFocus("ask-SlowA", REPO_SLOW);
         await until(() => slowReadIssued, "SlowA read was not issued");
+        check("AgentInbox renders card skeleton and hides EmptyState while initial fetch is in flight", () =>
+          !!root().querySelector("[data-testid=inbox-loading-skeleton]")
+          && !root().querySelector("[data-testid=empty-threads]"));
         requestInboxFocus("ask-B", REPO_B);
         await until(() => text().includes("Deploy Repo B"), "Repo B did not render while SlowA was in flight");
         resolveSlowRead?.();
@@ -1540,6 +1603,175 @@
           t5InboxHandler = null;
           await unmount(koHost);
           kickoffHostContainer.remove();
+        }
+
+        // AgentInbox explicit loadState machine, inline retry, and Clear filters
+        const lsContainer = document.createElement("div");
+        stage.append(lsContainer);
+        const LS_REPO_A = "/tmp/gitpulse-ls-a";
+        const LS_REPO_B = "/tmp/gitpulse-ls-b";
+        const LS_REPO_EMPTY = "/tmp/gitpulse-ls-empty";
+        let lsPending = null;
+        let lsReadPlan = new Map();
+        const makeDeferred = () => {
+          let resolveFn, rejectFn;
+          const promise = new Promise((resolve, reject) => {
+            resolveFn = resolve;
+            rejectFn = reject;
+          });
+          return { promise, resolve: resolveFn, reject: rejectFn };
+        };
+        const snapFor = (rp, list) => ({
+          ok: true,
+          repo_path: rp,
+          threads: list,
+          lanes: [],
+          peers: [],
+          total: list.length,
+        });
+        const lsThreadA = makeAskThread("ls-ask-a", "Review Load State Machine", "decide");
+        const lsThreadB = makeAskThread("ls-ask-b", "Verify Repo B Handoff", "answer");
+
+        t5InboxHandler = {
+          read: async (args) => {
+            const rp = args.repoPath;
+            const queue = lsReadPlan.get(rp);
+            if (queue && queue.length > 0) {
+              const step = queue.shift();
+              return await step();
+            }
+            return snapFor(rp, []);
+          },
+          send: async () => {
+            throw new Error("send rejected");
+          },
+        };
+
+        const initDeferred = makeDeferred();
+        lsReadPlan.set(LS_REPO_A, [() => initDeferred.promise]);
+        const lsHost = mount(AgentInboxHost, {
+          target: lsContainer,
+          props: { initialRepoPath: LS_REPO_A },
+        });
+        try {
+          const lsRoot = () => lsContainer.querySelector("[data-testid=agent-inbox]");
+
+          // 1. Initial load pending: renders Skeleton instead of "No threads found"
+          await until(() => !!lsRoot()?.querySelector("[data-testid=inbox-loading-skeleton]"), "Initial load did not render Skeleton");
+          const initialHasSkeleton = !!lsRoot().querySelector("[data-testid=inbox-loading-skeleton] [role=status]");
+          const initialNoFalseEmpty = !(lsRoot().textContent ?? "").includes("No threads found");
+
+          // 2. Reject initial load: renders EmptyState error card with headline, reason, and Try again
+          initDeferred.reject(new Error("disk read timed out"));
+          await until(() => !!lsRoot()?.querySelector("[data-testid=inbox-error-state]"), "Rejected initial read did not render error card");
+          const errorCardText = lsRoot().querySelector("[data-testid=inbox-error-state]")?.textContent ?? "";
+          const errorCardBtn = lsRoot().querySelector("[data-testid=inbox-error-state] button");
+          const noDuplicateTopAlert = !lsRoot().querySelector("[role=alert]");
+
+          check("AgentInbox: initial pending read renders Skeleton and rejected initial read renders inline error card without 'No threads found'", () =>
+            initialHasSkeleton
+            && initialNoFalseEmpty
+            && errorCardText.includes("Couldn't load inbox threads.")
+            && errorCardText.includes("disk read timed out")
+            && errorCardBtn?.textContent?.trim() === "Try again"
+            && !(lsRoot().textContent ?? "").includes("No threads found")
+            && noDuplicateTopAlert);
+
+          // 3. Click Try again: disables button while read runs, then displays threads on success
+          const retryDeferred = makeDeferred();
+          lsReadPlan.set(LS_REPO_A, [() => retryDeferred.promise]);
+          errorCardBtn.click();
+          await until(() => lsRoot().querySelector("[data-testid=inbox-error-state] button")?.disabled === true, "Try again button did not disable while retrying");
+          const retryBtnDisabledWhilePending = lsRoot().querySelector("[data-testid=inbox-error-state] button")?.disabled === true
+            && lsRoot().querySelector("[data-testid=inbox-error-state] button")?.getAttribute("aria-busy") === "true";
+          retryDeferred.resolve(snapFor(LS_REPO_A, [lsThreadA]));
+          await until(() => (lsRoot()?.textContent ?? "").includes("Review Load State Machine"), "Retried read did not render loaded threads");
+
+          check("AgentInbox: clicking Try again disables the button while running and displays threads on recovery", () =>
+            retryBtnDisabledWhilePending
+            && !lsRoot().querySelector("[data-testid=inbox-error-state]")
+            && (lsRoot().textContent ?? "").includes("Review Load State Machine"));
+
+          // 4. Reject manual refresh with existing threads visible: keeps threads + shows Try again in top banner
+          lsReadPlan.set(LS_REPO_A, [() => Promise.reject(new Error("transient IPC fault"))]);
+          lsRoot().querySelector("[aria-label='Refresh inbox']").click();
+          await until(() => !!lsRoot()?.querySelector("[data-testid=inbox-error-retry-btn]"), "Failed manual refresh did not render Try again in top alert banner");
+          const threadsKeptOnRefreshError = (lsRoot().textContent ?? "").includes("Review Load State Machine");
+          const bannerHasDismiss = !!lsRoot().querySelector("[aria-label='Dismiss error']");
+          const bannerRetryDeferred = makeDeferred();
+          lsReadPlan.set(LS_REPO_A, [() => bannerRetryDeferred.promise]);
+          lsRoot().querySelector("[data-testid=inbox-error-retry-btn]").click();
+          await until(() => lsRoot().querySelector("[data-testid=inbox-error-retry-btn]")?.disabled === true, "Banner Try again button did not disable while retrying");
+          const bannerRetryDisabled = lsRoot().querySelector("[data-testid=inbox-error-retry-btn]")?.disabled === true;
+          bannerRetryDeferred.resolve(snapFor(LS_REPO_A, [lsThreadA]));
+          await until(() => !lsRoot().querySelector("[role=alert]"), "Banner did not clear after successful retry");
+
+          check("AgentInbox: failed manual refresh keeps threads visible and recovers via banner Try again button", () =>
+            threadsKeptOnRefreshError
+            && bannerHasDismiss
+            && bannerRetryDisabled
+            && (lsRoot().textContent ?? "").includes("Review Load State Machine"));
+
+          // 5. Active filter matching no threads shows Clear filters and restores threads on click
+          const answeredTab = Array.from(lsRoot().querySelectorAll("[role=tab]")).find((el) => el.textContent?.trim() === "Answered");
+          answeredTab.click();
+          await until(() => !!lsRoot()?.querySelector("[data-testid=empty-filtered-threads]"), "Active filter with 0 matches did not render filtered empty state");
+          const filteredText = lsRoot().querySelector("[data-testid=empty-filtered-threads]")?.textContent ?? "";
+          const clearFiltersBtn = lsRoot().querySelector("[data-testid=empty-filtered-threads] button");
+          clearFiltersBtn.click();
+          await until(() => (lsRoot()?.textContent ?? "").includes("Review Load State Machine") && !lsRoot().querySelector("[data-testid=empty-filtered-threads]"), "Clear filters did not restore threads");
+
+          check("AgentInbox: active filter matching no threads offers Clear filters and restores loaded threads", () =>
+            filteredText.includes("Active filters matched no threads")
+            && clearFiltersBtn?.textContent?.trim() === "Clear filters");
+
+          // 6. Mutation error does not replace loaded threads or show read-retry button
+          lsRoot().querySelector("[data-testid=new-ask-btn]").click();
+          await settle();
+          lsRoot().querySelector("[data-testid=submit-new-ask-btn]").click();
+          await until(() => !!lsRoot()?.querySelector("[role=alert]"), "Validation mutation error did not show alert banner");
+          const mutationBannerNoRetry = !lsRoot().querySelector("[data-testid=inbox-error-retry-btn]");
+          const mutationKeptThreads = (lsRoot().textContent ?? "").includes("Review Load State Machine")
+            && !lsRoot().querySelector("[data-testid=inbox-error-state]");
+          lsRoot().querySelector("[aria-label='Dismiss error']").click();
+          lsRoot().querySelector("[data-testid=new-ask-btn]").click();
+          await settle();
+
+          check("AgentInbox: mutation error keeps loaded threads and does not show inbox-read Try again button", () =>
+            mutationBannerNoRetry && mutationKeptThreads);
+
+          // 7. Repo switch shows Skeleton (not "No threads found"), and stale rejected read from previous repo cannot overwrite active repo
+          const staleRepoBDeferred = makeDeferred();
+          const freshEmptyDeferred = makeDeferred();
+          lsReadPlan.set(LS_REPO_B, [() => staleRepoBDeferred.promise]);
+          lsReadPlan.set(LS_REPO_EMPTY, [() => freshEmptyDeferred.promise]);
+
+          lsHost.setRepoPath(LS_REPO_B);
+          await until(() => !!lsRoot()?.querySelector("[data-testid=inbox-loading-skeleton]"), "Repo switch did not render Skeleton");
+          const switchNoFalseEmpty = !(lsRoot().textContent ?? "").includes("No threads found");
+
+          lsHost.setRepoPath(LS_REPO_EMPTY);
+          await until(() => !!lsRoot()?.querySelector("[data-testid=inbox-loading-skeleton]"), "Second repo switch did not keep Skeleton");
+
+          // Reject stale Repo B read while Repo Empty is loading
+          staleRepoBDeferred.reject(new Error("stale repo B failure"));
+          await settle();
+          await wait(30);
+          const staleRejectIgnored = !lsRoot().querySelector("[data-testid=inbox-error-state]")
+            && !lsRoot().querySelector("[role=alert]")
+            && !!lsRoot().querySelector("[data-testid=inbox-loading-skeleton]");
+
+          freshEmptyDeferred.resolve(snapFor(LS_REPO_EMPTY, []));
+          await until(() => !!lsRoot()?.querySelector("[data-testid=empty-threads]"), "True empty repo did not settle to No threads found");
+
+          check("AgentInbox: repo switch renders Skeleton, ignores stale rejected read, and renders 'No threads found' only when ready and empty", () =>
+            switchNoFalseEmpty
+            && staleRejectIgnored
+            && (lsRoot().querySelector("[data-testid=empty-threads]")?.textContent ?? "").includes("No threads found"));
+        } finally {
+          t5InboxHandler = null;
+          await unmount(lsHost);
+          lsContainer.remove();
         }
 
         check("the run made no unexpected native calls", () => unexpected.length === 0 && errors.length === 0);

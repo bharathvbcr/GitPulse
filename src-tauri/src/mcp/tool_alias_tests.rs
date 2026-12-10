@@ -4,8 +4,8 @@
 //! their `devmap_*` replacements. These tests hold every alias to the same
 //! path as the canonical tool: same schema, same refusals, same answer,
 //! nothing legacy listed by default, opt-in `WAYLODE_MCP_EXPOSE_LEGACY=1`
-//! listing all 73 `gitpulse_*` aliases and 5 `waylode_codeintel_*` aliases
-//! alongside the 85 canonical tools, and `WAYLODE_MCP_NO_DEVMAP=1` suppressing
+//! listing all 75 `gitpulse_*` aliases and 5 `waylode_codeintel_*` aliases
+//! alongside the 87 canonical tools, and `WAYLODE_MCP_NO_DEVMAP=1` suppressing
 //! both the 12 embedded `devmap_*` tools and the 5 overlapping
 //! `waylode_codeintel_*` aliases.
 
@@ -97,18 +97,18 @@ fn every_listed_tool_has_its_alias_and_none_is_listed_by_default() {
         .remove(LEGACY_NO_DEVMAP_ENV);
 
     let names = listed();
-    let expected_canonical = 73 + devmap_parity::TOOL_NAMES.len();
+    let expected_canonical = 75 + devmap_parity::TOOL_NAMES.len();
     assert_eq!(
         names.len(),
         expected_canonical,
-        "expected 73 waylode_* + {} devmap_*",
+        "expected 75 waylode_* + {} devmap_*",
         devmap_parity::TOOL_NAMES.len()
     );
     let own: Vec<&String> = names
         .iter()
         .filter(|n| n.starts_with(TOOL_PREFIX))
         .collect();
-    assert_eq!(own.len(), 73, "expected 73 waylode_* tools");
+    assert_eq!(own.len(), 75, "expected 75 waylode_* tools");
     assert!(names.contains(&"waylode_codeintel_suspects".to_string()));
     assert!(names.contains(&"waylode_codeintel_blast".to_string()));
     for &(legacy, devmap) in &LEGACY_CODEINTEL_DEVMAP_ALIASES {
@@ -134,7 +134,7 @@ fn every_listed_tool_has_its_alias_and_none_is_listed_by_default() {
 }
 
 #[test]
-fn expose_legacy_lists_deprecated_aliases_beside_canonical_85() {
+fn expose_legacy_lists_deprecated_aliases_beside_canonical_87() {
     let serial = crate::test_support::env::env_serial();
     let guard = crate::test_support::env::bind_env(&serial)
         .remove(NO_DEVMAP_ENV)
@@ -146,11 +146,11 @@ fn expose_legacy_lists_deprecated_aliases_beside_canonical_85() {
         .iter()
         .filter_map(|t| t["name"].as_str().map(str::to_owned))
         .collect();
-    let expected_canonical = 73 + devmap_parity::TOOL_NAMES.len();
+    let expected_canonical = 75 + devmap_parity::TOOL_NAMES.len();
     assert_eq!(
         names.len(),
-        expected_canonical + 73 + LEGACY_CODEINTEL_DEVMAP_ALIASES.len(),
-        "expected {expected_canonical} canonical + 73 gitpulse_* + 5 legacy codeintel tools"
+        expected_canonical + 75 + LEGACY_CODEINTEL_DEVMAP_ALIASES.len(),
+        "expected {expected_canonical} canonical + 75 gitpulse_* + 5 legacy codeintel tools"
     );
     assert!(names.contains(&"waylode_insights".to_string()));
     assert!(names.contains(&"gitpulse_insights".to_string()));
@@ -190,8 +190,8 @@ fn no_devmap_env_suppresses_embedded_devmap_tools() {
     let names = listed();
     assert_eq!(
         names.len(),
-        73,
-        "expected 73 waylode_* tools with NO_DEVMAP=1"
+        75,
+        "expected 75 waylode_* tools with NO_DEVMAP=1"
     );
     assert!(names.iter().all(|n| !n.starts_with("devmap_")));
     for &(legacy, _) in &LEGACY_CODEINTEL_DEVMAP_ALIASES {
@@ -207,7 +207,7 @@ fn no_devmap_env_suppresses_embedded_devmap_tools() {
 }
 
 #[test]
-fn no_devmap_and_expose_legacy_combined_lists_146_tools() {
+fn no_devmap_and_expose_legacy_combined_lists_150_tools() {
     let serial = crate::test_support::env::env_serial();
     let _guard = crate::test_support::env::bind_env(&serial)
         .set(NO_DEVMAP_ENV, "1")
@@ -216,8 +216,8 @@ fn no_devmap_and_expose_legacy_combined_lists_146_tools() {
     let names = listed();
     assert_eq!(
         names.len(),
-        146,
-        "expected 73 canonical waylode_* + 73 legacy gitpulse_* tools"
+        150,
+        "expected 75 canonical waylode_* + 75 legacy gitpulse_* tools"
     );
     assert!(names.iter().all(|n| !n.starts_with("devmap_")));
     for &(legacy, _) in &LEGACY_CODEINTEL_DEVMAP_ALIASES {
@@ -452,7 +452,7 @@ fn discover_instructions_state_85_canonical_tools_and_devmap_split() {
         .as_str()
         .expect("instructions string");
     assert!(
-        instructions.contains("85 canonical tools by default: 73 waylode_* + 12 devmap_*"),
+        instructions.contains("87 canonical tools by default: 75 waylode_* + 12 devmap_*"),
         "{instructions}"
     );
     assert!(
@@ -476,6 +476,10 @@ fn an_aliased_call_meets_the_same_schema_refusal_as_the_listed_name() {
     for (listed, alias) in [
         ("waylode_insights", "gitpulse_insights"),
         ("waylode_worktree_prune", "gitpulse_worktree_prune"),
+        (
+            "waylode_worktree_cache_prune",
+            "gitpulse_worktree_cache_prune",
+        ),
         ("waylode_add_task", "gitpulse_add_task"),
         ("waylode_delete_task", "gitpulse_delete_task"),
     ] {

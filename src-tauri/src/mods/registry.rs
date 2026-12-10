@@ -2,9 +2,14 @@ use super::css_sanitizer::{sanitize_mod_css, MAX_MOD_CSS_BYTES};
 use super::schema::{is_valid_mod_id, validate_manifest_json, ModManifest};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
+
+/// Aggregate sanitized CSS byte budget across all simultaneously active mods (256 KiB).
+pub const MAX_AGGREGATE_MOD_CSS_BYTES: usize = 256 * 1024;
+/// Aggregate AST selector cost budget across all simultaneously active mods.
+pub const MAX_AGGREGATE_SELECTOR_COST: usize = 4096;
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 #[serde(rename_all = "snake_case")]
@@ -16,7 +21,7 @@ struct PersistedModState {
     consent_hashes: BTreeMap<String, String>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
 pub struct InstalledModView {
     pub manifest: ModManifest,
@@ -35,9 +40,28 @@ pub struct InstalledModView {
     pub install_dir: String,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct SafeModeChange {
+    pub safe_mode: bool,
+    pub safe_mode_reason: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct ModsDeltaEvent {
+    pub sequence: u64,
+    pub added: Vec<InstalledModView>,
+    pub updated: Vec<InstalledModView>,
+    pub removed: Vec<String>,
+    pub safe_mode_changed: Option<SafeModeChange>,
+    pub state_error: Option<String>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ModsSnapshot {
+    pub sequence: u64,
     pub safe_mode: bool,
     pub safe_mode_reason: Option<String>,
     pub mods_dir: String,
@@ -114,11 +138,238 @@ fn read_mod_files(dir: &Path, raw: &str) -> Result<ModFiles, Vec<String>> {
     })
 }
 
+#[derive(Debug, Clone)]
+struct CachedModRecord {
+    view: InstalledModView,
+    selector_cost: usize,
+    sanitized_css_bytes: usize,
+    base_error: Option<String>,
+    manifest_valid: bool,
+}
+
+fn build_record_from_disk(
+    dir: &Path,
+    existing: Option<&CachedModRecord>,
+    sanitize_count: &mut u64,
+) -> Option<CachedModRecord> {
+    let manifest_path = dir.join("manifest.json");
+    if !manifest_path.exists() {
+        return None;
+    }
+    let raw = fs::read_to_string(&manifest_path).ok()?;
+    match read_mod_files(dir, &raw) {
+        Ok(ModFiles {
+            manifest,
+            css,
+            hash: content_sha256,
+        }) => {
+            // Incremental reuse: if the content hash (manifest + CSS bytes) is
+            // unchanged from the cached entry, skip CSS re-sanitization.
+            if let Some(prev) = existing {
+                if prev.manifest_valid && prev.view.content_sha256 == content_sha256 {
+                    let mut reused = prev.clone();
+                    reused.view.manifest = manifest;
+                    reused.view.install_dir = dir.to_string_lossy().into_owned();
+                    return Some(reused);
+                }
+            }
+
+            let mut sanitized_css = None;
+            let mut css_warnings = Vec::new();
+            let mut css_bytes = None;
+            let mut base_error = None;
+            let mut selector_cost = 0usize;
+            let mut sanitized_css_bytes = 0usize;
+
+            // The buffer that was hashed is the buffer that is sanitised.
+            match css {
+                None => {}
+                Some(Err(e)) => base_error = Some(e),
+                Some(Ok(bytes)) if bytes.len() > MAX_MOD_CSS_BYTES => {
+                    css_bytes = Some(bytes.len());
+                    base_error = Some("Mod CSS file exceeds 64 KiB limit".into());
+                }
+                Some(Ok(bytes)) => {
+                    css_bytes = Some(bytes.len());
+                    let css_str = String::from_utf8_lossy(&bytes).into_owned();
+                    *sanitize_count += 1;
+                    // A sanitiser fault must cost this mod its CSS, never the app.
+                    let outcome = std::panic::catch_unwind(|| sanitize_mod_css(&css_str))
+                        .unwrap_or_else(|_| Err("the CSS sanitiser failed on this file".into()));
+                    match outcome {
+                        Ok(res) => {
+                            sanitized_css_bytes = res.css.len();
+                            selector_cost = res.total_selector_cost;
+                            sanitized_css = Some(res.css);
+                            css_warnings = res.warnings;
+                        }
+                        Err(e) => base_error = Some(format!("CSS rejected: {e}")),
+                    }
+                }
+            }
+
+            Some(CachedModRecord {
+                view: InstalledModView {
+                    manifest,
+                    enabled: false,
+                    active: false,
+                    content_sha256,
+                    needs_consent: false,
+                    consent_reason: None,
+                    sanitized_css,
+                    css_bytes,
+                    css_warnings,
+                    blocked_by_features: Vec::new(),
+                    error: base_error.clone(),
+                    install_dir: dir.to_string_lossy().into_owned(),
+                },
+                selector_cost,
+                sanitized_css_bytes,
+                base_error,
+                manifest_valid: true,
+            })
+        }
+        Err(errs) => {
+            let fallback_id = dir
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or("invalid-mod")
+                .to_string();
+            let err_msg = Some(errs.join("; "));
+            Some(CachedModRecord {
+                view: InstalledModView {
+                    manifest: ModManifest {
+                        schema: super::schema::MOD_SCHEMA_ID.into(),
+                        id: fallback_id.clone(),
+                        name: fallback_id,
+                        version: "0.0.0".into(),
+                        description: String::new(),
+                        author: String::new(),
+                        tier: 1,
+                        requires_features: Vec::new(),
+                        css_file: None,
+                        palette_commands: Vec::new(),
+                        slots: Vec::new(),
+                    },
+                    enabled: false,
+                    active: false,
+                    content_sha256: sha256_hex_bytes(raw.as_bytes()),
+                    needs_consent: false,
+                    consent_reason: None,
+                    sanitized_css: None,
+                    css_bytes: None,
+                    css_warnings: Vec::new(),
+                    blocked_by_features: Vec::new(),
+                    error: err_msg.clone(),
+                    install_dir: dir.to_string_lossy().into_owned(),
+                },
+                selector_cost: 0,
+                sanitized_css_bytes: 0,
+                base_error: err_msg,
+                manifest_valid: false,
+            })
+        }
+    }
+}
+
+/// Evaluates consent, disabled features, Safe Mode, and aggregate active-mod
+/// CSS byte (256 KiB) and selector cost budgets across `records` in sorted order.
+fn evaluate_records(
+    records: &mut BTreeMap<String, CachedModRecord>,
+    persisted: &PersistedModState,
+    disabled_features: &[String],
+    safe_mode: bool,
+) {
+    let disabled_set: HashSet<&str> = disabled_features.iter().map(String::as_str).collect();
+    let mut active_css_bytes: usize = 0;
+    let mut active_selector_cost: usize = 0;
+
+    for record in records.values_mut() {
+        if !record.manifest_valid {
+            record.view.enabled = false;
+            record.view.active = false;
+            record.view.needs_consent = false;
+            record.view.consent_reason = None;
+            record.view.blocked_by_features.clear();
+            record.view.error = record.base_error.clone();
+            continue;
+        }
+
+        let mod_id = &record.view.manifest.id;
+        let approved = persisted.consent_hashes.get(mod_id).map(String::as_str)
+            == Some(record.view.content_sha256.as_str());
+        let user_enabled = persisted.enabled.get(mod_id).copied().unwrap_or(false);
+        let changed_since_enabled = user_enabled && !approved;
+        let consent_reason =
+            changed_since_enabled.then(|| "Changed since you enabled it".to_string());
+        let needs_consent = consent_reason.is_some();
+
+        let blocked_by_features: Vec<String> = record
+            .view
+            .manifest
+            .requires_features
+            .iter()
+            .filter(|f| disabled_set.contains(f.as_str()))
+            .cloned()
+            .collect();
+
+        let enabled = user_enabled && approved;
+        let mut error = record.base_error.clone();
+        let eligible = !safe_mode
+            && enabled
+            && !needs_consent
+            && blocked_by_features.is_empty()
+            && error.is_none();
+
+        let active = if eligible {
+            if active_css_bytes.saturating_add(record.sanitized_css_bytes)
+                > MAX_AGGREGATE_MOD_CSS_BYTES
+            {
+                error = Some(format!(
+                    "Aggregate active mod CSS budget ({} KiB) exceeded",
+                    MAX_AGGREGATE_MOD_CSS_BYTES / 1024
+                ));
+                false
+            } else if active_selector_cost.saturating_add(record.selector_cost)
+                > MAX_AGGREGATE_SELECTOR_COST
+            {
+                error = Some(format!(
+                    "Aggregate active mod selector cost budget ({MAX_AGGREGATE_SELECTOR_COST}) exceeded"
+                ));
+                false
+            } else {
+                active_css_bytes += record.sanitized_css_bytes;
+                active_selector_cost += record.selector_cost;
+                true
+            }
+        } else {
+            false
+        };
+
+        record.view.enabled = enabled;
+        record.view.active = active;
+        record.view.needs_consent = needs_consent;
+        record.view.consent_reason = consent_reason;
+        record.view.blocked_by_features = blocked_by_features;
+        record.view.error = error;
+    }
+}
+
 pub struct ModRegistry {
     pub root_dir: PathBuf,
     persisted: PersistedModState,
     /// Why `state.json` could not be used, until the next successful save.
     state_error: Option<String>,
+    /// Incremental per-mod cache keyed by directory name.
+    entries: BTreeMap<String, CachedModRecord>,
+    /// Whether `entries` has been hydrated from disk at least once.
+    initialized: bool,
+    /// Last `disabled_features` list provided by the frontend.
+    disabled_features: Vec<String>,
+    /// Monotonic sequence number for delta IPC events.
+    sequence: u64,
+    /// Number of CSS sanitization runs performed (used to verify incremental caching).
+    sanitize_count: u64,
 }
 
 impl ModRegistry {
@@ -148,6 +399,30 @@ impl ModRegistry {
             root_dir: root_dir.to_path_buf(),
             persisted,
             state_error,
+            entries: BTreeMap::new(),
+            initialized: false,
+            disabled_features: Vec::new(),
+            sequence: 0,
+            sanitize_count: 0,
+        }
+    }
+
+    pub fn sequence(&self) -> u64 {
+        self.sequence
+    }
+
+    pub fn sanitize_count(&self) -> u64 {
+        self.sanitize_count
+    }
+
+    pub fn noop_delta(&self) -> ModsDeltaEvent {
+        ModsDeltaEvent {
+            sequence: self.sequence,
+            added: Vec::new(),
+            updated: Vec::new(),
+            removed: Vec::new(),
+            safe_mode_changed: None,
+            state_error: self.state_error.clone(),
         }
     }
 
@@ -166,6 +441,97 @@ impl ModRegistry {
         fs::rename(&tmp_path, &state_path).map_err(|e| e.to_string())?;
         self.state_error = None;
         Ok(())
+    }
+
+    fn scan_all_into_cache(&mut self) {
+        let mut seen = BTreeSet::new();
+        if let Ok(entries) = fs::read_dir(&self.root_dir) {
+            let mut dirs: Vec<(String, PathBuf)> = entries
+                .filter_map(|e| e.ok().map(|entry| entry.path()))
+                .filter_map(|p| {
+                    if !p.is_dir() {
+                        return None;
+                    }
+                    let name = p.file_name()?.to_str()?;
+                    if name.starts_with('.') {
+                        return None;
+                    }
+                    Some((name.to_string(), p))
+                })
+                .collect();
+            dirs.sort_by(|a, b| a.0.cmp(&b.0));
+
+            for (name, dir) in dirs {
+                let prev = self.entries.get(&name);
+                if let Some(rec) = build_record_from_disk(&dir, prev, &mut self.sanitize_count) {
+                    seen.insert(name.clone());
+                    self.entries.insert(name, rec);
+                }
+            }
+        }
+        self.entries.retain(|k, _| seen.contains(k));
+        self.initialized = true;
+    }
+
+    fn ensure_initialized(&mut self) {
+        if !self.initialized {
+            self.scan_all_into_cache();
+            evaluate_records(
+                &mut self.entries,
+                &self.persisted,
+                &self.disabled_features,
+                super::is_safe_mode(),
+            );
+        }
+    }
+
+    fn current_views_by_id(&self) -> BTreeMap<String, InstalledModView> {
+        self.entries
+            .values()
+            .map(|rec| (rec.view.manifest.id.clone(), rec.view.clone()))
+            .collect()
+    }
+
+    fn diff_and_bump_sequence(
+        &mut self,
+        before: &BTreeMap<String, InstalledModView>,
+        safe_mode_changed: Option<SafeModeChange>,
+    ) -> Option<ModsDeltaEvent> {
+        let after = self.current_views_by_id();
+        let mut added = Vec::new();
+        let mut updated = Vec::new();
+        let mut removed = Vec::new();
+
+        for id in before.keys() {
+            if !after.contains_key(id) {
+                removed.push(id.clone());
+            }
+        }
+        for (id, view) in &after {
+            match before.get(id) {
+                None => added.push(view.clone()),
+                Some(prev) if prev != view => updated.push(view.clone()),
+                Some(_) => {}
+            }
+        }
+
+        if added.is_empty()
+            && updated.is_empty()
+            && removed.is_empty()
+            && safe_mode_changed.is_none()
+        {
+            return None;
+        }
+
+        self.sequence += 1;
+        Some(ModsDeltaEvent {
+            sequence: self.sequence,
+            added,
+            updated,
+            removed,
+            safe_mode_changed,
+            state_error: self.state_error.clone(),
+        })
     }
 
     /// Content hash (manifest + CSS bytes) of the installed mod as it is on
@@ -211,6 +577,41 @@ impl ModRegistry {
         self.save_state()
     }
 
+    /// Incrementally enables or disables `mod_id` without rescanning unrelated
+    /// mods on disk, returning a typed `ModsDeltaEvent` carrying only changed entries.
+    pub fn set_enabled_delta(
+        &mut self,
+        mod_id: &str,
+        enabled: bool,
+        expected_hash: Option<&str>,
+        disabled_features: &[String],
+    ) -> Result<ModsDeltaEvent, String> {
+        self.disabled_features = disabled_features.to_vec();
+        self.ensure_initialized();
+        let before = self.current_views_by_id();
+
+        self.set_enabled(mod_id, enabled, expected_hash)?;
+
+        if enabled {
+            // Refresh only this mod's entry from disk (reusing cached sanitization if hash matches).
+            let dir = self.root_dir.join(mod_id);
+            let prev = self.entries.get(mod_id);
+            if let Some(rec) = build_record_from_disk(&dir, prev, &mut self.sanitize_count) {
+                self.entries.insert(mod_id.to_string(), rec);
+            }
+        }
+
+        evaluate_records(
+            &mut self.entries,
+            &self.persisted,
+            &self.disabled_features,
+            super::is_safe_mode(),
+        );
+        Ok(self
+            .diff_and_bump_sequence(&before, None)
+            .unwrap_or_else(|| self.noop_delta()))
+    }
+
     /// Enables the mod for the content the person was shown (`sha256`). A hash
     /// that is no longer the content on disk is refused, so an approval of old
     /// bytes can never enable new ones.
@@ -219,6 +620,18 @@ impl ModRegistry {
             return Err("Invalid mod consent approval parameters".into());
         }
         self.set_enabled(mod_id, true, Some(sha256))
+    }
+
+    pub fn approve_consent_delta(
+        &mut self,
+        mod_id: &str,
+        sha256: &str,
+        disabled_features: &[String],
+    ) -> Result<ModsDeltaEvent, String> {
+        if !is_valid_mod_id(mod_id) || sha256.len() != 64 {
+            return Err("Invalid mod consent approval parameters".into());
+        }
+        self.set_enabled_delta(mod_id, true, Some(sha256), disabled_features)
     }
 
     pub fn remove_mod(&mut self, mod_id: &str) -> Result<(), String> {
@@ -231,159 +644,161 @@ impl ModRegistry {
         }
         self.persisted.enabled.remove(mod_id);
         self.persisted.consent_hashes.remove(mod_id);
+        self.entries.remove(mod_id);
         self.save_state()
     }
 
-    pub fn snapshot(&self, disabled_features: &[String]) -> ModsSnapshot {
-        let safe_mode = super::is_safe_mode();
-        let safe_mode_reason = super::safe_mode_reason();
-        let disabled_set: HashSet<&str> = disabled_features.iter().map(String::as_str).collect();
-        let mut mods = Vec::new();
+    pub fn remove_mod_delta(
+        &mut self,
+        mod_id: &str,
+        disabled_features: &[String],
+    ) -> Result<ModsDeltaEvent, String> {
+        self.disabled_features = disabled_features.to_vec();
+        self.ensure_initialized();
+        let before = self.current_views_by_id();
 
-        if let Ok(entries) = fs::read_dir(&self.root_dir) {
-            let mut dirs: Vec<PathBuf> = entries
-                .filter_map(|e| e.ok().map(|entry| entry.path()))
-                .filter(|p| {
-                    p.is_dir()
-                        && p.file_name()
-                            .and_then(|n| n.to_str())
-                            .is_some_and(|n| !n.starts_with('.'))
-                })
-                .collect();
-            dirs.sort();
+        self.remove_mod(mod_id)?;
 
-            for dir in dirs {
-                let manifest_path = dir.join("manifest.json");
-                if !manifest_path.exists() {
-                    continue;
+        evaluate_records(
+            &mut self.entries,
+            &self.persisted,
+            &self.disabled_features,
+            super::is_safe_mode(),
+        );
+        Ok(self
+            .diff_and_bump_sequence(&before, None)
+            .unwrap_or_else(|| self.noop_delta()))
+    }
+
+    /// Re-reads and re-sanitizes only the specified `mod_ids` from disk (leaving
+    /// all other cached mods untouched), re-evaluates aggregate budgets, and
+    /// returns `Some(ModsDeltaEvent)` if any mod was added, updated, or removed.
+    pub fn sync_mod_ids(
+        &mut self,
+        mod_ids: &[String],
+        disabled_features: Option<&[String]>,
+    ) -> Option<ModsDeltaEvent> {
+        if let Some(df) = disabled_features {
+            self.disabled_features = df.to_vec();
+        }
+        self.ensure_initialized();
+        let before = self.current_views_by_id();
+
+        for dir_name in mod_ids {
+            if dir_name.starts_with('.') {
+                continue;
+            }
+            let dir = self.root_dir.join(dir_name);
+            let prev = self.entries.get(dir_name);
+            match build_record_from_disk(&dir, prev, &mut self.sanitize_count) {
+                Some(rec) => {
+                    self.entries.insert(dir_name.clone(), rec);
                 }
-                let Ok(raw) = fs::read_to_string(&manifest_path) else {
-                    continue;
-                };
-                match read_mod_files(&dir, &raw) {
-                    Ok(ModFiles {
-                        manifest,
-                        css,
-                        hash: content_sha256,
-                    }) => {
-                        let approved = self
-                            .persisted
-                            .consent_hashes
-                            .get(&manifest.id)
-                            .map(String::as_str)
-                            == Some(content_sha256.as_str());
-                        let user_enabled = self
-                            .persisted
-                            .enabled
-                            .get(&manifest.id)
-                            .copied()
-                            .unwrap_or(false);
-                        // Off until the person turns it on, and off again when
-                        // its content stops being what they turned on.
-                        let changed_since_enabled = user_enabled && !approved;
-                        let consent_reason = changed_since_enabled
-                            .then(|| "Changed since you enabled it".to_string());
-                        let needs_consent = consent_reason.is_some();
-
-                        let mut sanitized_css = None;
-                        let mut css_warnings = Vec::new();
-                        let mut css_bytes = None;
-                        let mut error = None;
-
-                        // The buffer that was hashed is the buffer that is sanitised.
-                        match css {
-                            None => {}
-                            Some(Err(e)) => error = Some(e),
-                            Some(Ok(bytes)) if bytes.len() > MAX_MOD_CSS_BYTES => {
-                                css_bytes = Some(bytes.len());
-                                error = Some("Mod CSS file exceeds 64 KiB limit".into());
-                            }
-                            Some(Ok(bytes)) => {
-                                css_bytes = Some(bytes.len());
-                                let css_str = String::from_utf8_lossy(&bytes).into_owned();
-                                // A sanitiser fault must cost this mod its CSS, never the app.
-                                let outcome =
-                                    std::panic::catch_unwind(|| sanitize_mod_css(&css_str))
-                                        .unwrap_or_else(|_| {
-                                            Err("the CSS sanitiser failed on this file".into())
-                                        });
-                                match outcome {
-                                    Ok(res) => {
-                                        sanitized_css = Some(res.css);
-                                        css_warnings = res.warnings;
-                                    }
-                                    Err(e) => error = Some(format!("CSS rejected: {e}")),
-                                }
-                            }
-                        }
-
-                        let blocked_by_features: Vec<String> = manifest
-                            .requires_features
-                            .iter()
-                            .filter(|f| disabled_set.contains(f.as_str()))
-                            .cloned()
-                            .collect();
-
-                        let enabled = user_enabled && approved;
-                        let active = !safe_mode
-                            && enabled
-                            && !needs_consent
-                            && blocked_by_features.is_empty()
-                            && error.is_none();
-
-                        mods.push(InstalledModView {
-                            manifest,
-                            enabled,
-                            active,
-                            content_sha256,
-                            needs_consent,
-                            consent_reason,
-                            sanitized_css,
-                            css_bytes,
-                            css_warnings,
-                            blocked_by_features,
-                            error,
-                            install_dir: dir.to_string_lossy().into_owned(),
-                        });
-                    }
-                    Err(errs) => {
-                        let fallback_id = dir
-                            .file_name()
-                            .and_then(|n| n.to_str())
-                            .unwrap_or("invalid-mod")
-                            .to_string();
-                        mods.push(InstalledModView {
-                            manifest: ModManifest {
-                                schema: super::schema::MOD_SCHEMA_ID.into(),
-                                id: fallback_id.clone(),
-                                name: fallback_id,
-                                version: "0.0.0".into(),
-                                description: String::new(),
-                                author: String::new(),
-                                tier: 1,
-                                requires_features: Vec::new(),
-                                css_file: None,
-                                palette_commands: Vec::new(),
-                                slots: Vec::new(),
-                            },
-                            enabled: false,
-                            active: false,
-                            content_sha256: sha256_hex_bytes(raw.as_bytes()),
-                            needs_consent: false,
-                            consent_reason: None,
-                            sanitized_css: None,
-                            css_bytes: None,
-                            css_warnings: Vec::new(),
-                            blocked_by_features: Vec::new(),
-                            error: Some(errs.join("; ")),
-                            install_dir: dir.to_string_lossy().into_owned(),
-                        });
-                    }
+                None => {
+                    self.entries.remove(dir_name);
                 }
             }
         }
 
+        evaluate_records(
+            &mut self.entries,
+            &self.persisted,
+            &self.disabled_features,
+            super::is_safe_mode(),
+        );
+        self.diff_and_bump_sequence(&before, None)
+    }
+
+    pub fn apply_safe_mode_delta(
+        &mut self,
+        enabled: Option<bool>,
+        reason: Option<String>,
+        disabled_features: &[String],
+    ) -> (ModsDeltaEvent, bool) {
+        self.disabled_features = disabled_features.to_vec();
+        self.ensure_initialized();
+        let Some(on) = enabled else {
+            return (self.noop_delta(), false);
+        };
+        let before = self.current_views_by_id();
+        super::set_safe_mode(on, reason);
+        evaluate_records(
+            &mut self.entries,
+            &self.persisted,
+            &self.disabled_features,
+            super::is_safe_mode(),
+        );
+        let safe_mode_change = SafeModeChange {
+            safe_mode: super::is_safe_mode(),
+            safe_mode_reason: super::safe_mode_reason(),
+        };
+        let delta = self
+            .diff_and_bump_sequence(&before, Some(safe_mode_change))
+            .unwrap_or_else(|| self.noop_delta());
+        (delta, true)
+    }
+
+    /// Full hydration snapshot used by `cmd_mods_list` on boot and after delta
+    /// sequence gaps. Reuses cached sanitization for mods whose `content_sha256`
+    /// has not changed.
+    pub fn refresh_snapshot(&mut self, disabled_features: &[String]) -> ModsSnapshot {
+        self.disabled_features = disabled_features.to_vec();
+        self.scan_all_into_cache();
+        let safe_mode = super::is_safe_mode();
+        let safe_mode_reason = super::safe_mode_reason();
+        evaluate_records(
+            &mut self.entries,
+            &self.persisted,
+            disabled_features,
+            safe_mode,
+        );
+        let mods = self.entries.values().map(|rec| rec.view.clone()).collect();
         ModsSnapshot {
+            sequence: self.sequence,
+            state_error: self.state_error.clone(),
+            safe_mode,
+            safe_mode_reason,
+            mods_dir: self.root_dir.to_string_lossy().into_owned(),
+            mods,
+        }
+    }
+
+    /// Read-only snapshot (scans disk without mutating the cache) enforcing
+    /// consent, feature gates, and aggregate active-mod CSS budgets.
+    pub fn snapshot(&self, disabled_features: &[String]) -> ModsSnapshot {
+        let safe_mode = super::is_safe_mode();
+        let safe_mode_reason = super::safe_mode_reason();
+        let mut records = BTreeMap::new();
+        let mut scratch_count = 0u64;
+
+        if let Ok(entries) = fs::read_dir(&self.root_dir) {
+            let mut dirs: Vec<(String, PathBuf)> = entries
+                .filter_map(|e| e.ok().map(|entry| entry.path()))
+                .filter_map(|p| {
+                    if !p.is_dir() {
+                        return None;
+                    }
+                    let name = p.file_name()?.to_str()?;
+                    if name.starts_with('.') {
+                        return None;
+                    }
+                    Some((name.to_string(), p))
+                })
+                .collect();
+            dirs.sort_by(|a, b| a.0.cmp(&b.0));
+
+            for (name, dir) in dirs {
+                if let Some(rec) = build_record_from_disk(&dir, None, &mut scratch_count) {
+                    records.insert(name, rec);
+                }
+            }
+        }
+
+        evaluate_records(&mut records, &self.persisted, disabled_features, safe_mode);
+        let mods = records.into_values().map(|rec| rec.view).collect();
+
+        ModsSnapshot {
+            sequence: self.sequence,
             state_error: self.state_error.clone(),
             safe_mode,
             safe_mode_reason,
@@ -651,5 +1066,163 @@ mod tests {
                 view.error.is_some() || view.sanitized_css.as_deref().is_some_and(|c| c.is_empty())
             );
         }
+    }
+
+    fn write_named_css_mod(root: &Path, id: &str, css: &str) -> PathBuf {
+        let dir = root.join(id);
+        fs::create_dir_all(&dir).unwrap();
+        let manifest = serde_json::json!({
+            "schema": MOD_SCHEMA_ID,
+            "id": id,
+            "name": id,
+            "version": "1.0.0",
+            "css_file": "theme.css"
+        });
+        fs::write(dir.join("manifest.json"), manifest.to_string()).unwrap();
+        fs::write(dir.join("theme.css"), css).unwrap();
+        dir
+    }
+
+    #[test]
+    fn incremental_single_mod_resanitization_skips_unchanged_mods() {
+        let tmp = tempfile::tempdir().unwrap();
+        write_named_css_mod(tmp.path(), "alpha", ".a { color: red }");
+        let beta_dir = write_named_css_mod(tmp.path(), "beta", ".b { color: blue }");
+
+        let mut reg = ModRegistry::load(tmp.path());
+        let snap = reg.refresh_snapshot(&[]);
+        assert_eq!(snap.sequence, 0);
+        assert_eq!(snap.mods.len(), 2);
+        assert_eq!(reg.sanitize_count(), 2);
+
+        // Enabling alpha reuses cached sanitization because content_sha256 did not change.
+        let alpha_sha = snap.mods[0].content_sha256.clone();
+        let delta1 = reg
+            .set_enabled_delta("alpha", true, Some(&alpha_sha), &[])
+            .unwrap();
+        assert_eq!(delta1.sequence, 1);
+        assert_eq!(delta1.updated.len(), 1);
+        assert_eq!(delta1.updated[0].manifest.id, "alpha");
+        assert!(delta1.updated[0].active);
+        assert_eq!(
+            reg.sanitize_count(),
+            2,
+            "toggling an unchanged mod must not re-sanitize any CSS"
+        );
+
+        // Editing beta re-sanitizes ONLY beta and emits a delta containing only beta.
+        fs::write(beta_dir.join("theme.css"), ".b { color: green }").unwrap();
+        let delta2 = reg
+            .sync_mod_ids(&["beta".to_string()], None)
+            .expect("editing beta emits a delta");
+        assert_eq!(delta2.sequence, 2);
+        assert!(delta2.added.is_empty());
+        assert!(delta2.removed.is_empty());
+        assert_eq!(delta2.updated.len(), 1);
+        assert_eq!(delta2.updated[0].manifest.id, "beta");
+        assert_eq!(
+            reg.sanitize_count(),
+            3,
+            "only the edited mod should be re-sanitized"
+        );
+    }
+
+    #[test]
+    fn enforces_aggregate_css_byte_budget_and_recovers_when_mod_disabled() {
+        let tmp = tempfile::tempdir().unwrap();
+        // Each rule `.a,.b,.c,.d,.e,.f,.g,.h { color: red }\n` expands to ~770 bytes
+        // after scoping + guard. 72 rules -> ~55.5 KiB sanitized CSS per mod (< 64 KiB).
+        // 4 mods = ~222 KiB <= 256 KiB; 5 mods = ~277 KiB > 256 KiB.
+        let rule = ".a,.b,.c,.d,.e,.f,.g,.h { color: red }\n";
+        let css = rule.repeat(72);
+
+        for i in 1..=5 {
+            write_named_css_mod(tmp.path(), &format!("mod-{i}"), &css);
+        }
+
+        let mut reg = ModRegistry::load(tmp.path());
+        let snap = reg.refresh_snapshot(&[]);
+        assert_eq!(snap.mods.len(), 5);
+        for m in &snap.mods {
+            let sz = m.sanitized_css.as_ref().unwrap().len();
+            assert!(
+                sz > 52 * 1024 && sz <= 64 * 1024,
+                "expected ~55 KiB per mod, got {sz}"
+            );
+        }
+
+        for m in &snap.mods {
+            reg.set_enabled_delta(&m.manifest.id, true, Some(&m.content_sha256), &[])
+                .unwrap();
+        }
+
+        let after = reg.refresh_snapshot(&[]);
+        for i in 0..4 {
+            assert!(
+                after.mods[i].active,
+                "mod {} should fit in 256 KiB aggregate budget",
+                after.mods[i].manifest.id
+            );
+        }
+        assert!(
+            !after.mods[4].active,
+            "5th mod must be blocked by 256 KiB aggregate budget"
+        );
+        assert!(
+            after.mods[4]
+                .error
+                .as_deref()
+                .is_some_and(|e| e.contains("256 KiB")),
+            "expected aggregate CSS budget error, got {:?}",
+            after.mods[4].error
+        );
+
+        // Disabling mod-1 frees aggregate budget and activates mod-5 in the same delta.
+        let delta = reg.set_enabled_delta("mod-1", false, None, &[]).unwrap();
+        let mod1 = delta
+            .updated
+            .iter()
+            .find(|m| m.manifest.id == "mod-1")
+            .unwrap();
+        let mod5 = delta
+            .updated
+            .iter()
+            .find(|m| m.manifest.id == "mod-5")
+            .unwrap();
+        assert!(!mod1.active);
+        assert!(mod5.active);
+        assert!(mod5.error.is_none());
+    }
+
+    #[test]
+    fn enforces_aggregate_selector_cost_budget() {
+        let tmp = tempfile::tempdir().unwrap();
+        // `.a[data-x=a] .b[data-y=b]` has selector cost 13.
+        // 70 rules -> cost 910 per mod (<= 1024 per-mod cap).
+        // 4 mods = 3640 <= 4096; 5 mods = 4550 > 4096.
+        let css = ".a[data-x=a] .b[data-y=b] { color: red }\n".repeat(70);
+        for i in 1..=5 {
+            write_named_css_mod(tmp.path(), &format!("cost-{i}"), &css);
+        }
+
+        let mut reg = ModRegistry::load(tmp.path());
+        let snap = reg.refresh_snapshot(&[]);
+        for m in &snap.mods {
+            reg.set_enabled_delta(&m.manifest.id, true, Some(&m.content_sha256), &[])
+                .unwrap();
+        }
+        let after = reg.refresh_snapshot(&[]);
+        for i in 0..4 {
+            assert!(after.mods[i].active);
+        }
+        assert!(!after.mods[4].active);
+        assert!(
+            after.mods[4]
+                .error
+                .as_deref()
+                .is_some_and(|e| e.contains("selector cost budget")),
+            "expected aggregate selector cost error, got {:?}",
+            after.mods[4].error
+        );
     }
 }

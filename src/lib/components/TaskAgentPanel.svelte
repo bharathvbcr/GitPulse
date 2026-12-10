@@ -19,7 +19,8 @@
    * the only thing this pane is for, and the form is open.
    */
   import { onDestroy, untrack } from "svelte";
-  import { ChevronDown, ChevronRight, RotateCw, SquareTerminal } from "@lucide/svelte";
+  import { ChevronDown, ChevronRight, MessageSquare, RotateCw, SquareTerminal } from "@lucide/svelte";
+  import { composeMaviThread, showMaviThread } from "../mavi/navigate";
   import AttemptReview from "./AttemptReview.svelte";
   import Skeleton from "./Skeleton.svelte";
   import { describeFailureText } from "../ui/copy/describeFailure";
@@ -69,6 +70,7 @@
   import { liveRunsStore } from "../workbench/liveRuns";
   import { mergeLoadedPage } from "../workbench/pageMerge";
   import { canAct, slotHeldNote } from "../workbench/attemptActions";
+  import { createAdaptiveTimer } from "../runtime/adaptiveTimer";
   import { bindForegroundChanges, readBackgroundDocument } from "../runtime/foreground";
   import type { OpenTabRef } from "../workbench/openMembership";
 
@@ -214,7 +216,12 @@
     records: $terminalSessions,
     requests: $taskTerminalRequests,
     capacityFull,
-    activity: (sessionId) => $sessionActivity.get(sessionId),
+    activity: (sessionId) => {
+      const entry = $sessionActivity.get(sessionId);
+      const lastOutputAt = sessionActivity.getLastOutputAt(sessionId);
+      if (!entry) return lastOutputAt === null ? undefined : { lastOutputAt, title: null, attention: null };
+      return entry.lastOutputAt === lastOutputAt ? entry : { ...entry, lastOutputAt };
+    },
     pending: (runId) => pending.get(runId),
     now,
     clock,
@@ -269,16 +276,12 @@
   $effect(() => {
     // Ticks only while there is a working attempt to describe and the Agents
     // tab is visible in a foreground window; a hidden tab or background window costs nothing.
-    // Reads `anyLive`, never `live`: `start()` writes `now`, `now` rebuilds `live`, and an effect
+    // Reads `anyLive`, never `live`: setting `now` rebuilds `live`, and an effect
     // that depended on `live` would run again for every tick it wrote, for as long as the clock
     // moved between two runs (always, on a slow host) until Svelte gave up with effect_update_depth_exceeded.
     if (!tabActive || !anyLive) return;
-    let interval: ReturnType<typeof setInterval> | null = null;
-    const start = () => { if (!interval && !readBackgroundDocument()) { now = Date.now(); interval = setInterval(() => { now = Date.now(); }, 1000); } };
-    const stop = () => { if (interval) clearInterval(interval); interval = null; };
-    start();
-    const unbind = bindForegroundChanges(document, typeof window === "undefined" ? null : window, () => { if (readBackgroundDocument()) stop(); else start(); });
-    return () => { unbind(); stop(); };
+    now = Date.now();
+    return createAdaptiveTimer(() => { now = Date.now(); }, 1_000);
   });
 
   async function refresh(more = false) {
@@ -543,6 +546,14 @@
   function permissionLabel(run: TaskRun): string {
     return PERMISSION_LABELS[run.permission_mode]?.label ?? run.permission_mode;
   }
+  function openMaviRun(run: TaskRun) {
+    if (!run.mavi_thread_key) return;
+    void showMaviThread(run.mavi_thread_key);
+  }
+  function composeInMavi() {
+    const body = [task.title, task.description].filter((part) => Boolean(part?.trim())).join("\n\n");
+    composeMaviThread(body);
+  }
 </script>
 
 {#snippet runCard(run: TaskRun)}
@@ -565,7 +576,7 @@
   <article class="run" class:is-live={holding} data-tone={holding ? row.tone : null} data-testid="agent-run" data-run-id={run.id} data-run-state={run.state}>
     <div class="run-head">
       <strong>{PROVIDER_LABELS[run.provider] ?? run.provider}</strong>
-      <span class="kind">{run.kind === "managed" ? "Managed" : "Terminal"}</span>
+      <span class="kind">{run.kind === "managed" ? "Managed" : run.kind === "mavi" ? "Mavi" : "Terminal"}</span>
       <!-- One ladder for every attempt (taskSessions.ts::attemptStage). Polite,
            so a transition is announced without interrupting; fixed in the
            head row, so a longer label wraps the row rather than moving it. -->
@@ -644,6 +655,9 @@
     {:else if slotNote && hasMutating}<span class="meta" data-testid="agent-slot-held">{slotNote}</span>{/if}
 
     <div class="actions">
+      {#if run.kind === "mavi" && run.mavi_thread_key}
+        <button class="gp-btn" data-variant="primary" data-size="sm" type="button" onclick={() => openMaviRun(run)} disabled={!free} data-testid="agent-open-mavi"><MessageSquare size={12} /> Open in Mavi</button>
+      {/if}
       {#if run.kind === "external_terminal" && OPENABLE.includes(run.state) && !expired}
         <button class="gp-btn" data-variant="primary" data-size="sm" type="button" onclick={() => showTerminal(run)} disabled={!free}><SquareTerminal size={12} /> Show terminal</button>
       {/if}
@@ -718,7 +732,7 @@
         <article class="run is-live" data-testid="agent-run-pending" data-run-id={pendingRow.id}>
           <div class="run-head">
             <strong>{PROVIDER_LABELS[pendingRow.provider] ?? pendingRow.provider}</strong>
-            <span class="kind">{pendingRow.kind === "managed" ? "Managed" : "Terminal"}</span>
+            <span class="kind">{pendingRow.kind === "managed" ? "Managed" : pendingRow.kind === "mavi" ? "Mavi" : "Terminal"}</span>
             <span class="state gp-chip" role="status" aria-live="polite" data-tone="accent" data-stage="preparing" data-testid="agent-stage">{pendingRow.worktree ? "Preparing worktree" : "Preparing"}</span>
           </div>
           <small class="facts">{pendingRow.worktree ? "Creating its worktree and running the repository's setup, then the agent starts." : "Checking the task and the checkout, then the agent starts."}</small>
@@ -768,7 +782,17 @@
     />
     <div class="launch-row">
       <button class="gp-btn" data-variant="primary" data-size="md" type="button" onclick={() => void form?.launch()} disabled={!gate.ok}>
-        {launching ? "Preparing…" : waiting ? "Waiting…" : preparePending ? "Try preparing again" : settings.kind === "managed" ? `Start managed ${PROVIDER_LABELS[settings.provider]}` : `Run in ${PROVIDER_LABELS[settings.provider]}`}
+        {launching ? "Preparing…" : waiting ? "Waiting…" : preparePending ? "Try preparing again" : settings.kind === "mavi" ? "Start in Mavi" : settings.kind === "managed" ? `Start managed ${PROVIDER_LABELS[settings.provider]}` : `Run in ${PROVIDER_LABELS[settings.provider]}`}
+      </button>
+      <button
+        class="gp-btn"
+        data-size="md"
+        type="button"
+        data-testid="task-compose-mavi"
+        title="Open Mavi composer prefilled with this task so you can edit the prompt before launch"
+        onclick={composeInMavi}
+      >
+        <MessageSquare size={12} /> Compose in Mavi
       </button>
       {#if waiting}<span class="meta gate">Waiting for host load to clear…</span>{:else if !gate.ok && gate.reason}<span class="meta gate">{gate.reason}</span>{/if}
     </div>

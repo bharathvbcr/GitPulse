@@ -19,13 +19,9 @@
 //!   shell ([`quote`]). Nothing the page sends is pasted into a command line
 //!   unquoted.
 
-use std::io::Read;
 use std::path::Path;
 use std::time::{Duration, Instant};
 
-/// The most hosts read from `~/.ssh/config`.
-const MAX_HOSTS: usize = 200;
-const MAX_CONFIG_BYTES: u64 = 512 * 1024;
 const PROBE_DEADLINE: Duration = Duration::from_secs(20);
 const MAX_PROBE_OUTPUT: usize = 64 * 1024;
 
@@ -99,6 +95,11 @@ pub(crate) fn evaluate_mavi_ssh_disconnect(
     let cause = classify_mavi_ssh_disconnect(exit_code, stderr_tail)?;
     Some(supervisor.on_disconnect(cause, now_ms))
 }
+
+/// Minimum time a reconnected SSH child must stay alive before consecutive
+/// reconnect attempts reset to zero. Kept well above `ConnectTimeout=10` so
+/// failed connection attempts and rapid crash loops still exhaust retries.
+pub(crate) const SSH_RECONNECT_STABLE_AFTER: Duration = Duration::from_secs(30);
 
 /// Returns `true` when an SSH process exit looks like a transient transport,
 /// network, or VPN drop rather than a remote agent exit or permanent auth/host-key
@@ -301,7 +302,7 @@ pub(crate) fn run_remote(
     }
     let program = crate::engine::process::find_external_tool("ssh")
         .ok_or_else(|| "ssh is not installed on this computer.".to_string())?;
-    let args = ssh_args(host, remote);
+    let args = ssh_args(host, remote, true);
     let refs: Vec<&str> = args.iter().map(String::as_str).collect();
     super::worktree::run_capped_with(&program, &refs, None, deadline, max, confine_env)
 }
@@ -459,63 +460,54 @@ pub(crate) fn parse_remote_fingerprint_answer(
 }
 
 /// The full ssh argument list for running `remote` on `host`.
-pub(crate) fn ssh_args(host: &str, remote: &str) -> Vec<String> {
+///
+/// When `shared` is `true` and a verified private control directory is
+/// available, connection-sharing options (`ControlMaster=auto`,
+/// `ControlPath=<dir>/%C`, `ControlPersist=10`) are appended before `--` so
+/// bursts of Mavi batch calls reuse a warm connection. Long-lived streaming
+/// agent sessions pass `shared = false` so they never become or hold open a
+/// master.
+pub(crate) fn ssh_args(host: &str, remote: &str, shared: bool) -> Vec<String> {
+    let control_dir = shared
+        .then(|| crate::runner::ssh::system_control_dir().ok())
+        .flatten();
+    ssh_args_with_control_dir(host, remote, control_dir.as_deref())
+}
+
+/// Pure variant of [`ssh_args`] accepting an explicit verified `control_dir`,
+/// used for deterministic testing without touching the host filesystem.
+pub(crate) fn ssh_args_with_control_dir(
+    host: &str,
+    remote: &str,
+    control_dir: Option<&Path>,
+) -> Vec<String> {
     let mut args: Vec<String> = SSH_OPTIONS.iter().map(|s| (*s).to_owned()).collect();
+    if let Some(dir) = control_dir {
+        let persist = crate::runner::transport::DEFAULT_CONTROL_PERSIST_SECS;
+        for option in [
+            "ControlMaster=auto".to_string(),
+            format!("ControlPath={}/%C", dir.display()),
+            format!("ControlPersist={persist}"),
+        ] {
+            args.push("-o".into());
+            args.push(option);
+        }
+    }
     args.push("--".into());
     args.push(host.to_owned());
     args.push(remote.to_owned());
     args
 }
 
-/// The concrete `Host` aliases in an ssh config text. Patterns (`*`, `?`,
-/// `!`) are skipped because they name no machine. `Include` is not followed.
-pub(crate) fn config_hosts(text: &str) -> Vec<String> {
-    let mut hosts: Vec<String> = Vec::new();
-    for line in text.lines() {
-        let line = line.trim();
-        let mut words = line
-            .split(|c: char| c.is_whitespace() || c == '=')
-            .filter(|w| !w.is_empty());
-        let Some(key) = words.next() else { continue };
-        if !key.eq_ignore_ascii_case("host") {
-            continue;
-        }
-        for alias in words {
-            if alias.starts_with('#') {
-                break;
-            }
-            if alias.contains(['*', '?', '!']) || !valid_host(alias) {
-                continue;
-            }
-            if !hosts.iter().any(|h| h == alias) {
-                hosts.push(alias.to_owned());
-            }
-            if hosts.len() >= MAX_HOSTS {
-                return hosts;
-            }
-        }
-    }
-    hosts
+/// The hosts in the person's `~/.ssh/config` (including `Include` directives),
+/// or none when it is absent.
+pub(crate) fn list_hosts() -> Vec<String> {
+    crate::runner::transport::config_parse::list_user_ssh_hosts(None)
 }
 
-/// The hosts in the person's `~/.ssh/config`, or none when it is absent.
-pub(crate) fn list_hosts() -> Vec<String> {
-    let Some(home) = std::env::var_os("HOME") else {
-        return Vec::new();
-    };
-    let path = Path::new(&home).join(".ssh").join("config");
-    let Ok(file) = std::fs::File::open(&path) else {
-        return Vec::new();
-    };
-    let mut text = String::new();
-    if file
-        .take(MAX_CONFIG_BYTES)
-        .read_to_string(&mut text)
-        .is_err()
-    {
-        return Vec::new();
-    }
-    config_hosts(&text)
+#[cfg(test)]
+fn list_hosts_in(home: &Path) -> Vec<String> {
+    crate::runner::transport::config_parse::list_user_ssh_hosts(Some(home))
 }
 
 /// What a probe of a host and directory found.
@@ -548,12 +540,13 @@ const PROBE_SCRIPT_MARK_DIR: &str = "MAVI_NO_DIR";
 const PROBE_SCRIPT_MARK_AGENT: &str = "MAVI_AGENT_OK";
 const PROBE_SCRIPT_MARK_REPO: &str = "MAVI_NOT_REPO";
 
-fn probe_script(dir: &str) -> String {
+pub(crate) fn probe_script_for(dir: &str, binary: &str) -> String {
     in_sh(&format!(
         "cd {} 2>/dev/null || {{ echo {PROBE_SCRIPT_MARK_DIR}; exit 0; }}; {REMOTE_PATH_PREFIX}; \
-         command -v claude >/dev/null 2>&1 && echo {PROBE_SCRIPT_MARK_AGENT}; \
+         command -v {} >/dev/null 2>&1 && echo {PROBE_SCRIPT_MARK_AGENT}; \
          git rev-parse --show-toplevel 2>/dev/null || echo {PROBE_SCRIPT_MARK_REPO}",
-        quoted_dir(dir)
+        quoted_dir(dir),
+        quote(binary),
     ))
 }
 
@@ -562,6 +555,19 @@ pub(crate) fn classify_probe(
     exit: Option<i32>,
     stdout: &str,
     stderr: &str,
+) -> (MaviProbeKind, String, Option<String>) {
+    classify_probe_for(exit, stdout, stderr, "claude", "Claude Code", None)
+}
+
+/// Backend-aware variant of [`classify_probe`] reporting the target binary and
+/// display label in ready / agent-missing messages.
+pub(crate) fn classify_probe_for(
+    exit: Option<i32>,
+    stdout: &str,
+    stderr: &str,
+    binary: &str,
+    label: &str,
+    host: Option<&str>,
 ) -> (MaviProbeKind, String, Option<String>) {
     let err = stderr.to_ascii_lowercase();
     if exit == Some(255) || exit.is_none() && !err.is_empty() {
@@ -616,11 +622,12 @@ pub(crate) fn classify_probe(
         );
     }
     if !stdout.contains(PROBE_SCRIPT_MARK_AGENT) {
-        return (
-            MaviProbeKind::AgentMissing,
-            "Claude Code is not installed on the host, or not on its PATH.".into(),
-            None,
-        );
+        let missing_msg = if binary == "claude" && label == "Claude Code" {
+            "Claude Code is not installed on the host, or not on its PATH.".into()
+        } else {
+            format!("{label} ({binary}) is not installed on the host, or not on its PATH.")
+        };
+        return (MaviProbeKind::AgentMissing, missing_msg, None);
     }
     if stdout.contains(PROBE_SCRIPT_MARK_REPO) {
         return (
@@ -634,11 +641,21 @@ pub(crate) fn classify_probe(
         .map(str::trim)
         .find(|l| l.starts_with('/'))
         .map(str::to_owned);
-    (MaviProbeKind::Ok, "Ready.".into(), root)
+    let ready_msg = match host {
+        Some(h) if !h.trim().is_empty() => format!("{label} ready on {h}"),
+        _ => "Ready.".into(),
+    };
+    (MaviProbeKind::Ok, ready_msg, root)
 }
 
-/// Asks the host whether Mavi can run in `dir`, within [`PROBE_DEADLINE`].
+/// Asks the host whether Mavi can run `claude` in `dir`, within [`PROBE_DEADLINE`].
+#[allow(dead_code)]
 pub(crate) fn probe(host: &str, dir: &str) -> MaviProbe {
+    probe_for(host, dir, "claude", "Claude Code")
+}
+
+/// Asks the host whether Mavi can run `binary` (`label`) in `dir`, within [`PROBE_DEADLINE`].
+pub(crate) fn probe_for(host: &str, dir: &str, binary: &str, label: &str) -> MaviProbe {
     let started = Instant::now();
     let done = |kind, message: String, root| MaviProbe {
         kind,
@@ -660,6 +677,14 @@ pub(crate) fn probe(host: &str, dir: &str) -> MaviProbe {
             None,
         );
     }
+    let binary = binary.trim();
+    if binary.is_empty() || binary.bytes().any(|b| b == 0 || b == b'\n' || b == b'\r') {
+        return done(
+            MaviProbeKind::Failed,
+            "Invalid agent binary name.".into(),
+            None,
+        );
+    }
     use crate::engine::process::{self, Incomplete};
     let Some(program) = process::find_external_tool("ssh") else {
         return done(
@@ -670,7 +695,7 @@ pub(crate) fn probe(host: &str, dir: &str) -> MaviProbe {
     };
     // Through the process seam: its deadline stops ssh (and anything it
     // started), and both streams are capped.
-    let args = ssh_args(host, &probe_script(dir));
+    let args = ssh_args(host, &probe_script_for(dir, binary), true);
     let refs: Vec<&str> = args.iter().map(String::as_str).collect();
     let path_var = std::env::var_os("PATH");
     let home = std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE"));
@@ -704,7 +729,8 @@ pub(crate) fn probe(host: &str, dir: &str) -> MaviProbe {
     let stdout = String::from_utf8_lossy(&run.stdout).into_owned();
     let stderr = String::from_utf8_lossy(&run.stderr).into_owned();
     let code = (run.signal.is_none() && run.status_code >= 0).then_some(run.status_code);
-    let (kind, message, root) = classify_probe(code, &stdout, &stderr);
+    let (kind, message, root) =
+        classify_probe_for(code, &stdout, &stderr, binary, label, Some(host));
     done(kind, message, root)
 }
 
@@ -913,7 +939,7 @@ mod tests {
 
     #[test]
     fn the_destination_follows_a_double_dash() {
-        let args = ssh_args("devbox", "true");
+        let args = ssh_args("devbox", "true", false);
         let at = args.iter().position(|a| a == "--").unwrap();
         assert_eq!(args[at + 1], "devbox");
         assert!(args.contains(&"BatchMode=yes".to_string()));
@@ -921,9 +947,39 @@ mod tests {
     }
 
     #[test]
-    fn config_hosts_lists_concrete_aliases_once() {
+    fn list_hosts_lists_concrete_aliases_once() {
+        let home = tempfile::tempdir().unwrap();
+        let ssh_dir = home.path().join(".ssh");
+        std::fs::create_dir_all(&ssh_dir).unwrap();
         let text = "Host *\n  User me\nHost devbox gpu-1 *.lan !bad\nhost=devbox\n  HostName 1.2.3.4\nHost build # comment\nMatch host x\nHost -evil\n";
-        assert_eq!(config_hosts(text), vec!["devbox", "gpu-1", "build"]);
+        std::fs::write(ssh_dir.join("config"), text).unwrap();
+        assert_eq!(list_hosts_in(home.path()), vec!["devbox", "gpu-1", "build"]);
+    }
+
+    #[test]
+    fn list_hosts_follows_include_directives() {
+        let home = tempfile::tempdir().unwrap();
+        let ssh_dir = home.path().join(".ssh");
+        let conf_d = ssh_dir.join("config.d");
+        std::fs::create_dir_all(&conf_d).unwrap();
+
+        std::fs::write(
+            ssh_dir.join("config"),
+            "Include config.d/*.conf\nInclude ~/.ssh/extra.conf\nHost primary\n",
+        )
+        .unwrap();
+        std::fs::write(
+            conf_d.join("01-work.conf"),
+            "Host build-box gpu-1 *.wildcard !negated\n",
+        )
+        .unwrap();
+        std::fs::write(conf_d.join("02-tail.conf"), "Host ts-mini\n").unwrap();
+        std::fs::write(ssh_dir.join("extra.conf"), "Host extra-host\nHost -evil\n").unwrap();
+
+        assert_eq!(
+            list_hosts_in(home.path()),
+            vec!["build-box", "gpu-1", "ts-mini", "extra-host", "primary"]
+        );
     }
 
     #[test]
@@ -1037,16 +1093,50 @@ mod tests {
 
     #[test]
     fn every_call_refuses_agent_x11_and_local_command_forwarding() {
-        let args = ssh_args("devbox", "true");
-        for option in [
-            "ForwardAgent=no",
-            "ForwardX11=no",
-            "PermitLocalCommand=no",
-            "ClearAllForwardings=yes",
+        for args in [
+            ssh_args("devbox", "true", false),
+            ssh_args_with_control_dir("devbox", "true", Some(Path::new("/tmp/wl-1000"))),
         ] {
-            let at = args.iter().position(|a| a == option).expect(option);
-            assert_eq!(args[at - 1], "-o", "{option}");
-            assert!(at < args.iter().position(|a| a == "--").unwrap());
+            for option in [
+                "ForwardAgent=no",
+                "ForwardX11=no",
+                "PermitLocalCommand=no",
+                "ClearAllForwardings=yes",
+            ] {
+                let at = args.iter().position(|a| a == option).expect(option);
+                assert_eq!(args[at - 1], "-o", "{option}");
+                assert!(at < args.iter().position(|a| a == "--").unwrap());
+            }
+        }
+    }
+
+    #[test]
+    fn batch_ssh_args_enable_multiplexing_while_streaming_omits_control_options() {
+        let batch = ssh_args_with_control_dir("devbox", "true", Some(Path::new("/tmp/wl-1000")));
+        let dashes = batch.iter().position(|a| a == "--").unwrap();
+        for expected in [
+            "ControlMaster=auto",
+            "ControlPath=/tmp/wl-1000/%C",
+            "ControlPersist=10",
+        ] {
+            let at = batch
+                .iter()
+                .position(|a| a == expected)
+                .unwrap_or_else(|| panic!("{expected} missing in {batch:?}"));
+            assert_eq!(batch[at - 1], "-o", "{expected}");
+            assert!(at < dashes, "{expected} must precede -- in {batch:?}");
+        }
+
+        for streaming in [
+            ssh_args("devbox", "true", false),
+            ssh_args_with_control_dir("devbox", "true", None),
+        ] {
+            for forbidden in ["ControlMaster", "ControlPath", "ControlPersist"] {
+                assert!(
+                    !streaming.iter().any(|a| a.contains(forbidden)),
+                    "{forbidden} must not appear in streaming args: {streaming:?}"
+                );
+            }
         }
     }
 
@@ -1698,5 +1788,30 @@ exec /usr/bin/stat -f "$fmt" -- "$@""#,
         assert!(patch.contains("line2"), "patch={patch}");
 
         cp.shutdown_all();
+    }
+
+    #[test]
+    fn probe_script_and_classification_support_non_claude_backends() {
+        let script = probe_script_for("~/repo", "codex");
+        assert!(
+            script.contains("codex"),
+            "script should look for codex binary"
+        );
+        let (kind, msg, root) =
+            classify_probe_for(Some(0), "NO_AGENT\n", "", "codex", "Codex", Some("devbox"));
+        assert_eq!(kind, MaviProbeKind::AgentMissing);
+        assert!(msg.contains("Codex"));
+        assert!(root.is_none());
+        let ok_stdout = format!("{PROBE_SCRIPT_MARK_AGENT}\n/home/dev/repo\n");
+        let (ok_kind, _, ok_root) = classify_probe_for(
+            Some(0),
+            &ok_stdout,
+            "",
+            "opencode",
+            "OpenCode",
+            Some("devbox"),
+        );
+        assert_eq!(ok_kind, MaviProbeKind::Ok);
+        assert_eq!(ok_root.as_deref(), Some("/home/dev/repo"));
     }
 }

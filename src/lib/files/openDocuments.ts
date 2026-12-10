@@ -25,9 +25,19 @@ import { formatError } from "../ui/formatError";
 import type { Guarded } from "../stores/harnessStore";
 import { recordEditorDrafts } from "./editorDraftRegistry";
 import { getFolderFileBlob, isExplorerBrowseFolder } from "./explorerFolder";
+import { isAtOrUnder, remapPath } from "./fileOps";
 import { readFileWriteError, saveBase, UnbasedDraft } from "./fileWrite";
 import { editorFileSaveQueue, fileSaveKey } from "./serialSave";
+import {
+  closeDocumentBuffer,
+  openDocumentBuffer,
+  type ViewportDocumentInfo,
+} from "./documentBufferClient";
 import type { FileBlob, SavedFile } from "./types";
+
+export type LoadedFileBlob = FileBlob & {
+  viewport_document?: ViewportDocumentInfo | null;
+};
 
 /** Unsaved editor content for one document. */
 export interface DocumentDraft {
@@ -58,7 +68,7 @@ export interface OpenDocument {
   /** Normalized (see `normalizeDocumentPath`). */
   readonly path: string;
   /** What was last read from, or written to, disk. Null until a read lands, and after a failed one. */
-  readonly blob: FileBlob | null;
+  readonly blob: LoadedFileBlob | null;
   readonly loading: boolean;
   readonly error: string | null;
   readonly draft: DocumentDraft | null;
@@ -69,7 +79,7 @@ export interface OpenDocument {
 }
 
 export type DocumentLoad =
-  | { status: "loaded"; blob: FileBlob }
+  | { status: "loaded"; blob: LoadedFileBlob }
   | { status: "failed"; error: string }
   /** A newer read, or the document's unloading, took over before this one landed. */
   | { status: "superseded" };
@@ -120,7 +130,7 @@ export function documentKey(repo: string, path: string): string {
 const state = writable<ReadonlyMap<string, OpenDocument>>(new Map());
 let documents: ReadonlyMap<string, OpenDocument> = new Map();
 const holders = new Map<string, Set<string>>();
-const claims = new Map<string, { claimant: string; keys: Set<string> }>();
+const claims = new Map<string, { claimant: string; repo: string; paths: Set<string>; keys: Set<string> }>();
 /** The read whose answer a document will take; an older one is stale. */
 const latestRead = new Map<string, number>();
 const inflight = new Map<string, Promise<DocumentLoad>>();
@@ -194,6 +204,10 @@ function settle(repo: string, path: string): void {
   const key = documentKey(repo, path);
   const doc = documents.get(key);
   if (!doc || doc.draft || (holders.get(key)?.size ?? 0) > 0) return;
+  const handleId = doc.blob?.viewport_document?.handle_id;
+  if (typeof handleId === "number") {
+    void closeDocumentBuffer(handleId).catch(() => {});
+  }
   const next = new Map(documents);
   next.delete(key);
   latestRead.delete(key);
@@ -231,8 +245,137 @@ export function holdDocument(repo: string, path: string, holder: string): () => 
  */
 export function claimDocuments(repo: string, claimant: string, paths: readonly string[]): void {
   const id = `${claimant}\0${repo}`;
-  if (paths.length === 0) claims.delete(id);
-  else claims.set(id, { claimant, keys: new Set(paths.map((path) => documentKey(repo, path))) });
+  if (paths.length === 0) {
+    claims.delete(id);
+    return;
+  }
+  const normalized = new Set(paths.map(normalizeDocumentPath));
+  claims.set(id, {
+    claimant,
+    repo,
+    paths: normalized,
+    keys: new Set([...normalized].map((path) => documentKey(repo, path))),
+  });
+}
+
+/**
+ * Moves loaded blobs, unsaved drafts, holders, and claims under `(repo, from)`
+ * to `(repo, to)` after a rename or move on disk. In-flight reads targeting old
+ * paths are invalidated so stale reads cannot overwrite the moved document.
+ */
+export function remapDocuments(repo: string, from: string, to: string): void {
+  const fromNorm = normalizeDocumentPath(from);
+  const toNorm = normalizeDocumentPath(to);
+  if (!repo || !fromNorm || !toNorm || fromNorm === toNorm) return;
+
+  let changed = false;
+  let draftTouched = false;
+  const next = new Map(documents);
+  const moved: Array<{ oldKey: string; newKey: string; doc: OpenDocument }> = [];
+
+  for (const [oldKey, doc] of documents) {
+    if (doc.repo !== repo || !isAtOrUnder(doc.path, fromNorm)) continue;
+    const nextPath = remapPath(doc.path, fromNorm, toNorm);
+    const newKey = documentKey(repo, nextPath);
+    const remappedDoc: OpenDocument = {
+      ...doc,
+      path: nextPath,
+      blob: doc.blob ? { ...doc.blob, path: nextPath } : null,
+    };
+    moved.push({ oldKey, newKey, doc: remappedDoc });
+    if (doc.draft) draftTouched = true;
+  }
+
+  for (const { oldKey } of moved) {
+    next.delete(oldKey);
+    latestRead.delete(oldKey);
+    inflight.delete(oldKey);
+  }
+  for (const { oldKey, newKey, doc } of moved) {
+    next.set(newKey, doc);
+    const oldHolders = holders.get(oldKey);
+    if (oldHolders) {
+      holders.delete(oldKey);
+      const targetHolders = holders.get(newKey) ?? new Set<string>();
+      for (const h of oldHolders) targetHolders.add(h);
+      holders.set(newKey, targetHolders);
+    }
+    changed = true;
+  }
+
+  for (const claim of claims.values()) {
+    if (claim.repo !== repo) continue;
+    let claimChanged = false;
+    const nextPaths = new Set<string>();
+    for (const p of claim.paths) {
+      if (isAtOrUnder(p, fromNorm)) {
+        nextPaths.add(remapPath(p, fromNorm, toNorm));
+        claimChanged = true;
+      } else {
+        nextPaths.add(p);
+      }
+    }
+    if (claimChanged) {
+      claim.paths = nextPaths;
+      claim.keys = new Set([...nextPaths].map((p) => documentKey(repo, p)));
+    }
+  }
+
+  if (changed) {
+    commit(next);
+    if (draftTouched) publishDrafts(repo);
+  }
+}
+
+/**
+ * Drops loaded blobs, unsaved drafts, holders, claims, and in-flight reads for
+ * `(repo, path)` and any descendants under `path/` after a confirmed delete.
+ * Republishes the repo's remaining drafts so the app-close guard never retains
+ * orphaned dirty paths.
+ */
+export function evictDocuments(repo: string, path: string): void {
+  const target = normalizeDocumentPath(path);
+  if (!repo || !target) return;
+
+  let changed = false;
+  let draftRemoved = false;
+  const next = new Map(documents);
+
+  for (const [key, doc] of documents) {
+    if (doc.repo !== repo || !isAtOrUnder(doc.path, target)) continue;
+    next.delete(key);
+    holders.delete(key);
+    latestRead.delete(key);
+    inflight.delete(key);
+    if (doc.draft) draftRemoved = true;
+    changed = true;
+  }
+
+  for (const [id, claim] of claims) {
+    if (claim.repo !== repo) continue;
+    let claimChanged = false;
+    const nextPaths = new Set<string>();
+    for (const p of claim.paths) {
+      if (isAtOrUnder(p, target)) {
+        claimChanged = true;
+      } else {
+        nextPaths.add(p);
+      }
+    }
+    if (claimChanged) {
+      if (nextPaths.size === 0) {
+        claims.delete(id);
+      } else {
+        claim.paths = nextPaths;
+        claim.keys = new Set([...nextPaths].map((p) => documentKey(repo, p)));
+      }
+    }
+  }
+
+  if (changed) {
+    commit(next);
+    if (draftRemoved) publishDrafts(repo);
+  }
 }
 
 /** True when a host other than `holder` shows this document, or has it open. */
@@ -300,6 +443,48 @@ export function loadDocument(
     } catch (err: unknown) {
       if (latestRead.get(key) !== token) return { status: "superseded" };
       const error = formatError(err);
+      const isOversizedError =
+        /too large|exceeds.*(?:8\s*m|limit)|maximum.*size/i.test(error);
+      if (isOversizedError) {
+        try {
+          const opened = await openDocumentBuffer(repo, target, useFolderMode);
+          if (latestRead.get(key) !== token) {
+            void closeDocumentBuffer(opened.handle_id).catch(() => {});
+            return { status: "superseded" };
+          }
+          if (!opened.is_binary) {
+            const blob: LoadedFileBlob = {
+              path: opened.path,
+              is_binary: false,
+              is_image: false,
+              mime: "text/plain",
+              text: "",
+              base64: null,
+              invalid_utf8_bytes: opened.invalid_utf8_bytes,
+              eol: opened.eol,
+              disk_base: opened.disk_base,
+              viewport_document: {
+                handle_id: opened.handle_id,
+                line_count: opened.line_count,
+                byte_size: opened.byte_size,
+                editable: opened.editable,
+                edit_blocked_reason: opened.edit_blocked_reason,
+              },
+            };
+            patch(repo, target, (doc) => ({
+              ...doc,
+              blob,
+              loading: false,
+              error: null,
+              readOnly: useFolderMode,
+            }));
+            return { status: "loaded", blob };
+          }
+          void closeDocumentBuffer(opened.handle_id).catch(() => {});
+        } catch {
+          // Fall through to surface the original load error.
+        }
+      }
       patch(repo, target, (doc) => ({
         ...doc,
         blob: null,

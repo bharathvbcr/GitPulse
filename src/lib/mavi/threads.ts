@@ -9,7 +9,8 @@
  * transcript. A resumed thread says so instead of pretending to remember.
  */
 import { isPermissionMode } from "../terminal/agentDefaults";
-import type { MaviPhase, MaviSummary, MaviTarget, ThreadState, ThreadWorkSummary, TimelineItem } from "./types";
+import { resolveThreadHarnessMeta } from "./harnesses";
+import type { MaviBackend, MaviPhase, MaviSummary, MaviTarget, ThreadState, ThreadWorkSummary, TimelineItem } from "./types";
 
 export const THREADS_STORAGE_KEY = "gitpulse.mavi.threads.v1";
 export const MAX_THREAD_RECORDS = 60;
@@ -20,8 +21,16 @@ export interface ThreadRecord {
   sessionId: string | null;
   title: string;
   readonly target: MaviTarget;
+  /** Backend runtime that owns this thread (`"claude"` when absent in legacy records). */
+  backend?: MaviBackend;
+  /** Custom BYO ACP launcher profile id when `backend === "acp"`. */
+  launcherId?: string | null;
+  /** Human label for the ACP launcher (cached for the rail when the profile is off-host). */
+  launcherLabel?: string | null;
   mode: string;
   model: string | null;
+  /** Registry harness id (`claude`, `codex`, `agy`, or `acp:<id>`). */
+  harnessId?: string;
   conversationId: string | null;
   readonly createdAt: number;
   lastActivityAt: number;
@@ -34,6 +43,14 @@ export interface ThreadRecord {
    */
   movedToTerminalAt: number | null;
   workSummary?: ThreadWorkSummary | null;
+  /** Last known cumulative USD spend so stopped threads retain their cost. */
+  costUsd?: number;
+}
+
+function isValidConversationId(value: unknown, backend: MaviBackend): value is string {
+  if (typeof value !== "string") return false;
+  if (backend === "claude") return /^[0-9a-f-]{36}$/i.test(value);
+  return /^[a-zA-Z0-9._:-]{1,128}$/.test(value);
 }
 
 function parseWorkSummary(value: unknown): ThreadWorkSummary | undefined {
@@ -81,6 +98,19 @@ export function readThreadRecords(storage: StorageLike | null): ThreadRecord[] {
       const r = item as Record<string, unknown>;
       if (typeof r.key !== "string" || !isTarget(r.target)) continue;
       const workSummary = parseWorkSummary(r.workSummary);
+      // Legacy records without `harnessId` or `backend` resolve to Claude Code.
+      const harness = resolveThreadHarnessMeta({
+        harnessId: r.harnessId,
+        backend: r.backend,
+        launcherId: r.launcherId,
+      });
+      const backend = harness.backend;
+      const launcherId = backend === "acp" && harness.launcherId ? harness.launcherId.slice(0, 120) : null;
+      const launcherLabel =
+        backend === "acp" && typeof r.launcherLabel === "string" && r.launcherLabel.trim().length > 0
+          ? r.launcherLabel.trim().slice(0, 120)
+          : null;
+      const costUsd = typeof r.costUsd === "number" && Number.isFinite(r.costUsd) && r.costUsd > 0 ? r.costUsd : undefined;
       out.push({
         key: r.key,
         // Kept so a reloaded page reattaches to an agent that is still running;
@@ -89,14 +119,19 @@ export function readThreadRecords(storage: StorageLike | null): ThreadRecord[] {
         sessionId: typeof r.sessionId === "string" && r.sessionId.startsWith("mavi-") ? r.sessionId : null,
         title: typeof r.title === "string" ? r.title.slice(0, 200) : "Untitled thread",
         target: r.target,
+        backend,
+        ...(launcherId ? { launcherId } : {}),
+        ...(launcherLabel ? { launcherLabel } : {}),
         mode: typeof r.mode === "string" && isPermissionMode(r.mode) ? r.mode : "ask",
         model: typeof r.model === "string" ? r.model : null,
-        conversationId: typeof r.conversationId === "string" && /^[0-9a-f-]{36}$/i.test(r.conversationId) ? r.conversationId : null,
+        harnessId: harness.harnessId,
+        conversationId: isValidConversationId(r.conversationId, backend) ? r.conversationId : null,
         createdAt: typeof r.createdAt === "number" ? r.createdAt : 0,
         lastActivityAt: typeof r.lastActivityAt === "number" ? r.lastActivityAt : 0,
         seenAt: typeof r.seenAt === "number" ? r.seenAt : 0,
         movedToTerminalAt: typeof r.movedToTerminalAt === "number" ? r.movedToTerminalAt : null,
         ...(workSummary ? { workSummary } : {}),
+        ...(costUsd !== undefined ? { costUsd } : {}),
       });
       if (out.length >= MAX_THREAD_RECORDS) break;
     }
@@ -129,6 +164,78 @@ export function targetLabel(target: MaviTarget): string {
   return parts[parts.length - 1] ?? target.root;
 }
 
+/** Short backend label shown in thread rail badges and search. */
+export function backendLabel(record: Pick<ThreadRecord, "backend" | "launcherId" | "launcherLabel">): string {
+  if (record.backend === "codex") return "Codex";
+  if (record.backend === "acp") {
+    return record.launcherLabel?.trim() || record.launcherId?.trim() || "ACP";
+  }
+  return "Claude";
+}
+
+/** Normalizes a local worktree root path for canonical grouping (trims trailing separators). */
+export function canonicalLocalRoot(root: string): string {
+  const trimmed = root.replace(/[\\/]+$/, "");
+  return trimmed || root;
+}
+
+/** Stable grouping key for MaviRail so distinct local roots with identical basenames never merge. */
+export function targetGroupKey(target: MaviTarget): string {
+  if (target.kind === "ssh") return `ssh:${target.host}:${target.dir}`;
+  return `local:${canonicalLocalRoot(target.root)}`;
+}
+
+/**
+ * Computes display labels for a set of targets, disambiguating colliding local
+ * directory basenames with the shortest distinguishing parent path suffix.
+ */
+export function disambiguatedTargetLabels(targets: readonly MaviTarget[]): Map<string, string> {
+  const labels = new Map<string, string>();
+  const byBasename = new Map<string, { key: string; parts: string[]; fallback: string }[]>();
+
+  for (const target of targets) {
+    const key = targetGroupKey(target);
+    if (labels.has(key)) continue;
+    if (target.kind === "ssh") {
+      labels.set(key, `${target.host}:${target.dir}`);
+      continue;
+    }
+    const canon = canonicalLocalRoot(target.root);
+    const parts = canon.split(/[\\/]/).filter(Boolean);
+    const base = parts[parts.length - 1] ?? canon;
+    const list = byBasename.get(base) ?? [];
+    if (!list.some((item) => item.key === key)) {
+      list.push({ key, parts, fallback: canon });
+      byBasename.set(base, list);
+    }
+  }
+
+  for (const [base, entries] of byBasename) {
+    if (entries.length === 1) {
+      labels.set(entries[0]!.key, base);
+      continue;
+    }
+    for (const entry of entries) {
+      let depth = 2;
+      let chosen = entry.fallback;
+      while (depth <= entry.parts.length) {
+        const candidate = entry.parts.slice(-depth).join("/");
+        const collides = entries.some(
+          (other) => other.key !== entry.key && other.parts.slice(-depth).join("/") === candidate,
+        );
+        if (!collides) {
+          chosen = candidate;
+          break;
+        }
+        depth += 1;
+      }
+      labels.set(entry.key, chosen);
+    }
+  }
+
+  return labels;
+}
+
 /**
  * What the rail shows for a thread, most urgent first. One status per thread;
  * the order is the order a person should attend to them.
@@ -136,6 +243,7 @@ export function targetLabel(target: MaviTarget): string {
 export type ThreadStatus =
   | "needs_you"
   | "working"
+  | "rate_limited"
   | "failed"
   | "review"
   | "done"
@@ -146,6 +254,7 @@ export type ThreadStatus =
 export const STATUS_PRIORITY: readonly ThreadStatus[] = [
   "needs_you",
   "working",
+  "rate_limited",
   "failed",
   "review",
   "done",
@@ -157,6 +266,7 @@ export const STATUS_PRIORITY: readonly ThreadStatus[] = [
 export const STATUS_LABEL: Record<ThreadStatus, string> = {
   needs_you: "Needs you",
   working: "Working",
+  rate_limited: "Rate limited",
   failed: "Failed",
   review: "Ready for review",
   done: "Done",
@@ -171,11 +281,14 @@ export function threadStatus(
     Partial<Pick<MaviSummary, "last_turn">> | null,
   state: Pick<ThreadState, "items"> | null,
   open: boolean,
+  waitingChildren = 0,
 ): ThreadStatus {
+  if (waitingChildren > 0) return "needs_you";
   if (!summary) return "not_running";
   const phase: MaviPhase = summary.phase;
   if (phase === "approval") return "needs_you";
   if (phase === "working") return "working";
+  if (phase === "rate_limited") return "rate_limited";
   const unseen = !open && summary.last_activity_ms > record.seenAt;
   if (phase === "ended") {
     return !summary.exit_ok && unseen ? "failed" : "not_running";
@@ -206,6 +319,7 @@ export function threadStatus(
 export function statusTone(status: ThreadStatus): "warn" | "accent" | "danger" | "ok" | "muted" {
   switch (status) {
     case "needs_you":
+    case "rate_limited":
       return "warn";
     case "working":
     case "background":

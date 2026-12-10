@@ -84,7 +84,9 @@ describe("CommitTable keyboard parity for graph context", () => {
     // A second filter implementation on the client drifted from the
     // backend's and dropped rows AFTER lanes were solved, leaving every
     // survivor's edges as stubs. The payload is the view.
-    expect(source).toContain("let filteredRows = $derived($graphStore.rows);");
+    expect(source).toContain("const graphRowsStore = graphStore.rows;");
+    expect(source).toContain("let filteredRows = $derived($graphRowsStore);");
+    expect(source).not.toContain("$graphStore.rows");
     expect(source).not.toMatch(/filter\/(queryMemo|parseQuery)/);
     expect(source).not.toContain("createRowFilterMemo");
   });
@@ -132,7 +134,11 @@ describe("tag standing on graph chips", () => {
     // The graph reloads on every repo switch; a second command here would be a
     // per-load cost for a chip. repoStore.tags already carries the comparison.
     // How the standing attaches is graph/graphDecorations' (tested there).
-    expect(source).toContain("buildRefsByCommit($graphStore.refs, $repoStore.tags)");
+    expect(source).toContain("const graphRefsStore = graphStore.refs;");
+    expect(source).toContain("const repoTagsStore = repoStore.tags;");
+    expect(source).toContain("buildRefsByCommit($graphRefsStore, $repoTagsStore)");
+    expect(source).not.toContain("$graphStore.refs");
+    expect(source).not.toContain("$repoStore.tags");
     expect(source).not.toContain("cmd_tag_cleanup_plan");
     expect(source).not.toContain("cmd_list_tags");
   });
@@ -167,9 +173,10 @@ describe("CommitTable failed and loading reloads", () => {
     expect(source).toContain("aria-busy={$graphStore.isLoading}");
   });
 
-  it("retries the failed request at its own page size", () => {
-    expect(source).toContain("$graphStore.errorRequest?.limit");
-    expect(source).toContain("{ forceLimit: limit }");
+  it("retries the failed request through graphStore.retry", () => {
+    expect(source).toContain("graphStore.retry(path, $filterStore.searchQuery, $filterStore.selectedBranch)");
+    expect(source).toContain("<HistoryPaneStatus");
+    expect(source).not.toContain("inset-0 flex items-center justify-center pointer-events-none");
   });
 
   it("dims the previous filter's rows and says so when a refining reload failed", () => {
@@ -220,8 +227,10 @@ describe("CommitTable single current commit", () => {
     const history = readFileSync(new URL("./HistoryView.svelte", import.meta.url), "utf8");
     expect(source).not.toContain("planCommitReconcile(");
     expect(history).toContain("<CommitReconciler />");
-    expect(history.indexOf("<CommitReconciler />")).toBeGreaterThan(history.indexOf('{#if list === "moves"}'));
-    expect(history.indexOf("<CommitReconciler />")).toBeGreaterThan(history.indexOf("{/if}", history.indexOf('{#if list === "moves"}')));
+    const reflogBranch = history.indexOf('{#if list === "moves" || list === "ops"}');
+    expect(reflogBranch).toBeGreaterThan(-1);
+    expect(history.indexOf("<CommitReconciler />")).toBeGreaterThan(reflogBranch);
+    expect(history.indexOf("<CommitReconciler />")).toBeGreaterThan(history.indexOf("{/if}", reflogBranch));
     const start = reconciler.indexOf("let reconcileSeen");
     expect(start).toBeGreaterThan(-1);
     const effect = reconciler.slice(start, reconciler.indexOf("</script>"));
@@ -231,5 +240,19 @@ describe("CommitTable single current commit", () => {
     expect(effect).toContain("graphStore.selectCommit(row)");
     expect(effect).toContain("repoStore.selectCommitDiff(plan.loadDiffId)");
     expect(effect).not.toContain("$repoStore");
+  });
+});
+
+describe("CommitTable filtered empty state", () => {
+  it("enables pointer events on the filtered empty card and offers Clear filters", () => {
+    const start = source.indexOf('{#if paneState.kind !== "ready"}');
+    expect(start).toBeGreaterThan(-1);
+    const emptyBlock = source.slice(start, source.indexOf("{#if $graphStore.hasMore}"));
+    expect(emptyBlock).toContain("No commits match the filters");
+    // The overlay no longer swallows clicks, so HistoryPaneStatus's
+    // "Clear filters" action (its default clearLabel) is reachable.
+    expect(emptyBlock).not.toContain("pointer-events-none");
+    expect(emptyBlock).toContain("<HistoryPaneStatus");
+    expect(emptyBlock).toContain("onClearFilter={() => filterStore.clear()}");
   });
 });

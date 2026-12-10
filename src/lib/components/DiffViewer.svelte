@@ -64,229 +64,15 @@
     return spans;
   }
 
-  export const CONTEXT_EXPAND_STEP = 20;
-
-  export interface HunkExpansionMeta {
-    key: string;
-    filePath: string;
-    canExpandAbove: number;
-    canExpandBelow: boolean;
-    canExpandBelowCount: number | null;
-  }
-
-  /**
-   * Splices requested extra context lines from `fileLinesByPath` around `@@`
-   * hunks and computes per-hunk expansion bounds without mutating `baseLines`.
-   */
-  export function expandDiffLinesWithContext(
-    baseLines: readonly AnnotatedDiffLine[],
-    fallbackFilePath: string | null,
-    fileLinesByPath: ReadonlyMap<string, readonly string[]>,
-    expandedAbove: ReadonlyMap<string, number>,
-    expandedBelow: ReadonlyMap<string, number>,
-  ): {
-    lines: AnnotatedDiffLine[];
-    hunkMetaByHeaderLine: Map<AnnotatedDiffLine, HunkExpansionMeta>;
-  } {
-    const hunkMetaByHeaderLine = new Map<AnnotatedDiffLine, HunkExpansionMeta>();
-    const hasExpansions = expandedAbove.size > 0 || expandedBelow.size > 0;
-    const out: AnnotatedDiffLine[] = [];
-
-    let activePath = fallbackFilePath ?? "";
-    let isDeletedFile = false;
-    let hunkIdxInFile = 0;
-    let prevHunkEndNew = 0;
-
-    let i = 0;
-    while (i < baseLines.length) {
-      const line = baseLines[i];
-      if (line.type === "meta" && line.content.startsWith("diff --git ")) {
-        isDeletedFile = false;
-        hunkIdxInFile = 0;
-        prevHunkEndNew = 0;
-        const sides = gitHeaderSides(line.content);
-        if (sides) activePath = sides[1];
-        if (hasExpansions) out.push(line);
-        i += 1;
-        continue;
-      }
-      if (line.type === "meta" && line.content.startsWith("+++ ")) {
-        const parsed = parseHeaderPath(line.content);
-        if (parsed === "/dev/null") {
-          isDeletedFile = true;
-        } else if (parsed) {
-          activePath = stripSidePrefix(parsed, "b");
-        }
-        if (hasExpansions) out.push(line);
-        i += 1;
-        continue;
-      }
-      if (line.type === "hdr" && line.content.startsWith("@@")) {
-        let hunkEnd = i + 1;
-        let hasNextHunkInFile = false;
-        while (hunkEnd < baseLines.length) {
-          const next = baseLines[hunkEnd];
-          if (next.type === "meta" && next.content.startsWith("diff --git ")) break;
-          if (next.type === "hdr" && next.content.startsWith("@@")) {
-            hasNextHunkInFile = true;
-            break;
-          }
-          hunkEnd += 1;
-        }
-
-        const body = baseLines.slice(i + 1, hunkEnd);
-        const nums = parseHunkHeaderNumbers(line.content);
-        const firstBody = body.find((b) => b.type !== "meta");
-        let lastBody: AnnotatedDiffLine | undefined;
-        for (let b = body.length - 1; b >= 0; b -= 1) {
-          if (body[b].type !== "meta") {
-            lastBody = body[b];
-            break;
-          }
-        }
-        const firstNew = firstBody?.newNo ?? nums.new_start;
-        const firstOld = firstBody?.oldNo ?? nums.old_start;
-        const lastNew = lastBody?.newNo ?? (nums.new_start + Math.max(0, nums.new_lines - 1));
-        const lastOld = lastBody?.oldNo ?? (nums.old_start + Math.max(0, nums.old_lines - 1));
-
-        const key = `${activePath}\u0000${hunkIdxInFile}`;
-        const minNewAbove = Math.max(1, prevHunkEndNew + 1);
-        const gapAbove = firstNew > 0 ? Math.max(0, firstNew - minNewAbove) : 0;
-        const fileLines = activePath && !isDeletedFile ? fileLinesByPath.get(activePath) : undefined;
-
-        const gapOld = firstOld > 0 ? firstOld - 1 : 0;
-        const reqAbove = expandedAbove.get(key) ?? 0;
-        const actualAbove = fileLines ? Math.min(reqAbove, gapAbove, gapOld) : 0;
-        const remainingAbove = isDeletedFile || !activePath || firstOld <= 1 ? 0 : Math.max(0, gapAbove - actualAbove);
-
-        let gapToNext = 0;
-        let nextFirstOld = 0;
-        if (hasNextHunkInFile) {
-          const nextNums = parseHunkHeaderNumbers(baseLines[hunkEnd].content);
-          let nextFirstBody: AnnotatedDiffLine | undefined;
-          for (let j = hunkEnd + 1; j < baseLines.length; j += 1) {
-            const candidate = baseLines[j];
-            if (
-              (candidate.type === "meta" && candidate.content.startsWith("diff --git ")) ||
-              (candidate.type === "hdr" && candidate.content.startsWith("@@"))
-            ) {
-              break;
-            }
-            if (candidate.type !== "meta") {
-              nextFirstBody = candidate;
-              break;
-            }
-          }
-          const nextFirstNew = nextFirstBody?.newNo ?? nextNums.new_start;
-          nextFirstOld = nextFirstBody?.oldNo ?? nextNums.old_start;
-          gapToNext = lastNew > 0 && nextFirstNew > 0 ? Math.max(0, nextFirstNew - lastNew - 1) : 0;
-        }
-
-        const reqBelow = expandedBelow.get(key) ?? 0;
-        const maxBelow = hasNextHunkInFile
-          ? (fileLines && lastNew > 0
-              ? Math.min(gapToNext, Math.max(0, fileLines.length - lastNew))
-              : gapToNext)
-          : (fileLines && lastNew > 0 ? Math.max(0, fileLines.length - lastNew) : 0);
-        const actualBelow = fileLines && lastNew > 0 ? Math.min(reqBelow, maxBelow) : 0;
-        const nextKey = `${activePath}\u0000${hunkIdxInFile + 1}`;
-        const nextReqAbove = hasNextHunkInFile ? (expandedAbove.get(nextKey) ?? 0) : 0;
-        const nextGapOld = nextFirstOld > 0 ? nextFirstOld - 1 : 0;
-        const nextActualAbove =
-          hasNextHunkInFile && fileLines
-            ? Math.min(nextReqAbove, Math.max(0, gapToNext - actualBelow), nextGapOld)
-            : 0;
-        const canExpandBelowCount = hasNextHunkInFile
-          ? (lastNew > 0 ? Math.max(0, maxBelow - actualBelow - nextActualAbove) : 0)
-          : (fileLines ? Math.max(0, maxBelow - actualBelow) : null);
-        const canExpandBelow =
-          !isDeletedFile &&
-          activePath.length > 0 &&
-          lastNew > 0 &&
-          (canExpandBelowCount === null || canExpandBelowCount > 0);
-
-        const aboveRows: AnnotatedDiffLine[] = [];
-        if (hasExpansions && fileLines && actualAbove > 0) {
-          for (let offset = actualAbove; offset >= 1; offset -= 1) {
-            const newNo = firstNew - offset;
-            const oldNo = firstOld - offset;
-            if (newNo >= 1 && newNo - 1 < fileLines.length) {
-              aboveRows.push({
-                type: "ctx",
-                content: ` ${fileLines[newNo - 1]}`,
-                oldNo: oldNo >= 1 ? oldNo : undefined,
-                newNo,
-              });
-            }
-          }
-        }
-        const belowRows: AnnotatedDiffLine[] = [];
-        if (hasExpansions && fileLines && actualBelow > 0) {
-          for (let offset = 1; offset <= actualBelow; offset += 1) {
-            const newNo = lastNew + offset;
-            const oldNo = lastOld + offset;
-            if (newNo >= 1 && newNo - 1 < fileLines.length) {
-              belowRows.push({
-                type: "ctx",
-                content: ` ${fileLines[newNo - 1]}`,
-                oldNo: oldNo >= 1 ? oldNo : undefined,
-                newNo,
-              });
-            }
-          }
-        }
-
-        const addedAbove = aboveRows.length;
-        const addedBelow = belowRows.length;
-        let emittedHeader = line;
-        if (hasExpansions && (addedAbove > 0 || addedBelow > 0)) {
-          const suffixMatch = /^@@\s+-\d+(?:,\d+)?\s+\+\d+(?:,\d+)?\s+@@(.*)$/.exec(line.content);
-          const suffix = suffixMatch ? suffixMatch[1] : "";
-          const nextOldStart = Math.max(1, nums.old_start - addedAbove);
-          const nextOldLines = nums.old_lines + addedAbove + addedBelow;
-          const nextNewStart = Math.max(1, nums.new_start - addedAbove);
-          const nextNewLines = nums.new_lines + addedAbove + addedBelow;
-          emittedHeader = {
-            ...line,
-            content: `@@ -${nextOldStart},${nextOldLines} +${nextNewStart},${nextNewLines} @@${suffix}`,
-          };
-        }
-
-        hunkMetaByHeaderLine.set(emittedHeader, {
-          key,
-          filePath: activePath,
-          canExpandAbove: remainingAbove,
-          canExpandBelow,
-          canExpandBelowCount,
-        });
-
-        if (hasExpansions) {
-          out.push(emittedHeader);
-          for (const row of aboveRows) out.push(row);
-          for (const b of body) out.push(b);
-          for (const row of belowRows) out.push(row);
-        }
-
-        prevHunkEndNew = Math.max(prevHunkEndNew, lastNew + addedBelow);
-        hunkIdxInFile += 1;
-        i = hunkEnd;
-        continue;
-      }
-
-      if (hasExpansions) out.push(line);
-      i += 1;
-    }
-
-    return {
-      lines: hasExpansions ? out : (baseLines as AnnotatedDiffLine[]),
-      hunkMetaByHeaderLine,
-    };
-  }
+  export {
+    CONTEXT_EXPAND_STEP,
+    expandDiffLinesWithContext,
+    type HunkExpansionMeta,
+  } from "../diff/contextExpand";
 </script>
 
 <script lang="ts">
   import { onMount, tick, untrack } from "svelte";
-  import MarkdownBody from "./MarkdownBody.svelte";
   import type { FileBlob } from "../files/types";
   import { currentRepoPath, repoStore } from "../stores/repoStore";
   import { themeStore } from "../stores/themeStore";
@@ -309,8 +95,13 @@
   import CommitGraphRail from "./CommitGraphRail.svelte";
   import { formatError } from "../ui/formatError";
   import { invoke } from "../ipc/invoke";
+  import { coverageMetric, scanCoverageForBase } from "../metrics/repoMetrics";
+  import { buildHitMap, hitBadgeClass } from "../coverage/fileCoverage";
+  import { formatCoveragePercent } from "../coverage/format";
+  import type { CoverageReport, DiffCoverageReport, DiffFileCoverage } from "../coverage/types";
   import {
     ArrowDownWideNarrow,
+    ArrowLeft,
     ArrowUpWideNarrow,
     Check,
     ChevronDown,
@@ -332,6 +123,7 @@
     ShieldCheck,
     Trash,
     TextWrap,
+    X,
   } from "@lucide/svelte";
   import { harnessStore } from "../stores/harnessStore";
   import PreReviewRail from "./PreReviewRail.svelte";
@@ -463,12 +255,21 @@
   import { copyText } from "../desktop/clipboard";
   import { openInPreferredEditor, reportEditorFailure } from "../desktop/openInEditor";
   import { sendToAgentFromPage } from "../terminal/sendFromPage";
-  import { composeMaviThread } from "../mavi/navigate";
+  import {
+    clearDiffMaviOrigin,
+    composeMaviThread,
+    sendToMaviThread,
+    showMaviThread,
+  } from "../mavi/navigate";
+  import { maviStore } from "../mavi/store.svelte";
   import { stepUnviewedFile, viewedFilesStore } from "../diff/viewedFiles";
+  import ReviewCommentsDrawer from "./ReviewCommentsDrawer.svelte";
   import {
     dispatchReviewCommentsToAgent,
+    partitionReviewCommentsForAgent,
     reviewCommentsStore,
     type AddReviewCommentInput,
+    type ReviewComment,
     type ReviewCommentSide,
   } from "../diff/reviewComments";
   import { toastStore } from "../stores/toastStore";
@@ -668,6 +469,120 @@
   /** The comparison's base while one is on screen; a primitive, so effects re-run only when it moves. */
   const compareBase = $derived(
     $repoStore.selectionKind === "compare" ? $repoStore.selectedCompareBase : null,
+  );
+
+  // Backend diff-coverage state: working-tree diffs reuse the shared
+  // coverageMetric cache; branch comparisons fetch a base-scoped report.
+  let workingCoverageReport = $state<CoverageReport | null>(null);
+  let branchCoverageReport = $state<CoverageReport | null>(null);
+  let branchCoverageGuard: AsyncGuard | null = null;
+
+  $effect(() => {
+    const repoPath = $currentRepoPath;
+    const base = compareBase;
+    const commitId = currentCommitId;
+    void $currentHeadTip;
+    branchCoverageGuard?.cancel();
+    branchCoverageGuard = null;
+    if (!repoPath) {
+      workingCoverageReport = null;
+      branchCoverageReport = null;
+      return;
+    }
+    if (base) {
+      workingCoverageReport = null;
+      const guard = createAsyncGuard();
+      branchCoverageGuard = guard;
+      void scanCoverageForBase(repoPath, base)
+        .then((report) => {
+          if (!guard.isLive()) return;
+          branchCoverageReport = report;
+        })
+        .catch(() => {
+          if (!guard.isLive()) return;
+          branchCoverageReport = null;
+        });
+      return () => guard.cancel();
+    }
+    branchCoverageReport = null;
+    if (commitId === null) {
+      workingCoverageReport = coverageMetric.snapshot(repoPath).value;
+      const unsubscribe = coverageMetric.subscribe(repoPath, (snap) => {
+        workingCoverageReport = snap.value;
+      });
+      return () => unsubscribe();
+    }
+    workingCoverageReport = null;
+  });
+
+  const activeDiffCoverage = $derived<DiffCoverageReport | null>(
+    compareBase !== null
+      ? (branchCoverageReport?.diff_coverage ?? null)
+      : currentCommitId === null
+        ? (workingCoverageReport?.diff_coverage ?? null)
+        : null,
+  );
+
+  const diffCoverageIndex = $derived.by(() => {
+    const exact = new Map<string, DiffFileCoverage>();
+    const lower = new Map<string, DiffFileCoverage>();
+    const hitsByPath = new Map<string, Map<number, number>>();
+    if (!activeDiffCoverage) return { exact, lower, hitsByPath };
+    for (const file of activeDiffCoverage.files) {
+      exact.set(file.path, file);
+      lower.set(file.path.toLowerCase(), file);
+      if (file.changed_lines && file.changed_lines.length > 0) {
+        hitsByPath.set(file.path, buildHitMap(file.changed_lines));
+      }
+    }
+    return { exact, lower, hitsByPath };
+  });
+
+  function diffFileForPath(filePath: string | null | undefined): DiffFileCoverage | null {
+    if (!filePath) return null;
+    const normalized = filePath.replace(/\\/g, "/").replace(/^\.\//, "");
+    return (
+      diffCoverageIndex.exact.get(normalized) ??
+      diffCoverageIndex.lower.get(normalized.toLowerCase()) ??
+      null
+    );
+  }
+
+  function diffLineHits(
+    filePath: string | null | undefined,
+    lineNo: number | null | undefined,
+  ): number | undefined {
+    if (!filePath || lineNo == null) return undefined;
+    const file = diffFileForPath(filePath);
+    if (!file) return undefined;
+    return diffCoverageIndex.hitsByPath.get(file.path)?.get(lineNo);
+  }
+
+  function diffCoverageTone(file: DiffFileCoverage): "ok" | "warn" | "danger" | "neutral" {
+    if (!file.instrumented || file.changed_lines_found === 0) return "neutral";
+    if (file.percentage >= 80) return "ok";
+    if (file.percentage >= 50) return "warn";
+    return "danger";
+  }
+
+  function diffCoverageBadgeText(file: DiffFileCoverage): string {
+    if (!file.instrumented || file.changed_lines_found === 0) return "Unmeasured";
+    return `${formatCoveragePercent(file.percentage)} (${file.changed_lines_hit}/${file.changed_lines_found})`;
+  }
+
+  function diffCoverageBadgeTitle(file: DiffFileCoverage): string {
+    if (!file.instrumented || file.changed_lines_found === 0) {
+      return "No instrumented coverage lines matched the changed lines in this file";
+    }
+    return `Changed-line coverage: ${formatCoveragePercent(file.percentage)} (${file.changed_lines_hit}/${file.changed_lines_found} changed lines hit)`;
+  }
+
+  const showDiffCoverageColumn = $derived(
+    activeDiffCoverage !== null &&
+      activeDiffCoverage.files.some((file) => (file.changed_lines?.length ?? 0) > 0),
+  );
+  const currentFileDiffCoverage = $derived(
+    diffFileForPath(currentFilePath ?? singleSection?.path ?? null),
   );
 
   /**
@@ -1306,6 +1221,61 @@
   let commentDraftNote = $state("");
   let commentsDrawerOpen = $state(false);
   let sendingReviewComments = $state(false);
+  let activeReviewBatchIndex = $state(0);
+  let pendingJumpComment = $state<ReviewComment | null>(null);
+
+  const reviewCommentBatches = $derived(
+    partitionReviewCommentsForAgent(reviewComments, { label: changeLabel }),
+  );
+
+  $effect(() => {
+    if (reviewCommentBatches.length === 0) {
+      activeReviewBatchIndex = 0;
+    } else if (activeReviewBatchIndex >= reviewCommentBatches.length) {
+      activeReviewBatchIndex = reviewCommentBatches.length - 1;
+    }
+  });
+
+  function findLineIndexForComment(comment: ReviewComment): number | null {
+    let fallback: number | null = null;
+    for (let i = 0; i < lines.length; i += 1) {
+      const info = lineAnchorInfo(i);
+      if (!info || info.filePath !== comment.filePath) continue;
+      if (info.lineNumber === comment.startLine) {
+        if (info.side === comment.side) return i;
+        if (fallback === null) fallback = i;
+      }
+    }
+    if (fallback !== null) return fallback;
+    const section = outline.files.find((f) => f.path === comment.filePath);
+    return section ? section.index : null;
+  }
+
+  function jumpToReviewComment(comment: ReviewComment): void {
+    const lineIdx = findLineIndexForComment(comment);
+    if (lineIdx !== null) {
+      scrollToLine(lineIdx);
+      return;
+    }
+    const entry = rail.entries.find((e) => e.path === comment.filePath);
+    if (!entry) return;
+    pendingJumpComment = comment;
+    openRailEntry(entry);
+  }
+
+  $effect(() => {
+    const target = pendingJumpComment;
+    if (!target) return;
+    void lines;
+    const lineIdx = findLineIndexForComment(target);
+    if (lineIdx !== null) {
+      scrollToLine(lineIdx);
+      pendingJumpComment = null;
+    } else if (activeViewedPath === target.filePath && lines.length > 0) {
+      scrollToLine(0);
+      pendingJumpComment = null;
+    }
+  });
 
   function lineAnchorInfo(index: number): {
     filePath: string;
@@ -1384,9 +1354,35 @@
     ).length;
   }
 
-  async function sendReviewComments(target: "terminal" | "mavi"): Promise<void> {
+  function normalizeRepoPath(path: string | null | undefined): string {
+    return (path ?? "").replace(/[\\/]+$/, "");
+  }
+
+  let originMaviThread = $derived.by(() => {
+    const origin = maviStore.diffOrigin;
+    const repo = normalizeRepoPath($currentRepoPath);
+    if (!origin || !repo) return null;
+    if (normalizeRepoPath(origin.repoPath) !== repo) return null;
+    return maviStore.record(origin.threadKey) ?? null;
+  });
+
+  let targetMaviThread = $derived.by(() => {
+    if (originMaviThread) return originMaviThread;
+    const repo = $currentRepoPath;
+    if (!repo) return null;
+    return maviStore.findActiveThreadForRepo(repo);
+  });
+
+  async function sendReviewComments(
+    target: "terminal" | "mavi",
+    batchIndex = activeReviewBatchIndex,
+  ): Promise<void> {
     if (reviewComments.length === 0 || sendingReviewComments) return;
     sendingReviewComments = true;
+    const activeThread = targetMaviThread;
+    let maviDelivery: { mode: "sent" | "draft" | "compose"; queued?: boolean; title?: string } = {
+      mode: "compose",
+    };
     try {
       const res = await dispatchReviewCommentsToAgent(
         reviewComments,
@@ -1394,18 +1390,60 @@
           target,
           checkout: $currentRepoPath ?? undefined,
           label: changeLabel,
+          batchIndex,
         },
         {
           sendToTerminal: (text, checkout) => sendToAgentFromPage(text, checkout),
-          sendToMavi: (text) => composeMaviThread(text),
+          sendToMavi: async (text) => {
+            if (activeThread) {
+              const delivered = await sendToMaviThread(activeThread.key, text);
+              if (delivered.ok) {
+                maviDelivery = {
+                  mode: delivered.mode,
+                  queued: delivered.mode === "sent" ? delivered.queued : undefined,
+                  title: activeThread.title,
+                };
+                return true;
+              }
+            }
+            composeMaviThread(text);
+            maviDelivery = { mode: "compose" };
+            return true;
+          },
         },
       );
       if (res.sent) {
-        toastStore.success(
-          target === "mavi"
-            ? `Opened Mavi composer with ${reviewComments.length} review comment${reviewComments.length === 1 ? "" : "s"}.`
-            : `Sent ${reviewComments.length} review comment${reviewComments.length === 1 ? "" : "s"} to agent.`,
-        );
+        const countLabel = `${res.includedCount} review comment${res.includedCount === 1 ? "" : "s"}`;
+        // Where the Mavi copy went: straight into the targeted thread (sent or
+        // queued), prefilled into its composer, or a fresh composer.
+        const maviMessage = (what: string): string => {
+          if (maviDelivery.mode === "sent") {
+            const verb = maviDelivery.queued ? "Queued" : "Sent";
+            return `${verb} ${what} to "${maviDelivery.title}".`;
+          }
+          if (maviDelivery.mode === "draft") {
+            return `Prefilled "${maviDelivery.title}" composer with ${what}.`;
+          }
+          return `Opened Mavi composer with ${what}.`;
+        };
+        if (res.omittedCount > 0) {
+          const remainingBatches = res.batchCount - 1;
+          const remainingLabel = `${res.omittedCount} comment${res.omittedCount === 1 ? "" : "s"} remaining in ${remainingBatches} other batch${remainingBatches === 1 ? "" : "es"}.`;
+          toastStore.warning(
+            target === "mavi"
+              ? `${maviMessage(`batch ${res.batchIndex + 1} of ${res.batchCount} (${countLabel})`)} ${remainingLabel}`
+              : `Sent batch ${res.batchIndex + 1} of ${res.batchCount} (${countLabel}) to agent. ${remainingLabel}`,
+          );
+          if (res.batchIndex + 1 < res.batchCount) {
+            activeReviewBatchIndex = res.batchIndex + 1;
+          }
+        } else {
+          toastStore.success(
+            target === "mavi"
+              ? maviMessage(countLabel)
+              : `Sent ${countLabel} to agent.`,
+          );
+        }
       }
     } finally {
       sendingReviewComments = false;
@@ -2932,6 +2970,39 @@
 <svelte:window onkeydown={onWindowKeydown} />
 
 <div bind:this={rootEl} class="flex h-full flex-1 flex-col overflow-hidden bg-background text-xs">
+  {#if originMaviThread}
+    <div
+      class="flex shrink-0 items-center gap-2 bg-surface/85 px-3 py-1.5 font-sans text-xs"
+      data-testid="diff-mavi-origin-banner"
+    >
+      <MessageSquare size={13} class="shrink-0 text-accent" aria-hidden="true" />
+      <span class="min-w-0 flex-1 truncate text-textMuted">
+        Reviewing changes from Mavi thread
+        <span class="font-medium text-textPrimary">{originMaviThread.title}</span>
+      </span>
+      <button
+        type="button"
+        class="gp-btn shrink-0"
+        data-variant="primary"
+        data-size="sm"
+        data-testid="diff-return-to-mavi-thread"
+        onclick={() => void showMaviThread(originMaviThread.key)}
+      >
+        <ArrowLeft size={12} aria-hidden="true" />
+        <span>Return to thread</span>
+      </button>
+      <button
+        type="button"
+        class="gp-icon-btn shrink-0"
+        data-size="sm"
+        aria-label="Dismiss Mavi thread banner"
+        title="Dismiss"
+        onclick={() => clearDiffMaviOrigin()}
+      >
+        <X size={12} aria-hidden="true" />
+      </button>
+    </div>
+  {/if}
   <!-- Identity: what is on screen, taken from the diff itself.
 
        `flex-wrap` is the narrow-pane behaviour, not the normal one. Every
@@ -2979,6 +3050,17 @@
     {#if isWorkingTreeFile}
       <span class="gp-chip shrink-0" data-kind="label" data-tone={isStaged ? "ok" : "neutral"}>
         {isStaged ? "Staged" : "Unstaged"}
+      </span>
+    {/if}
+    {#if currentFileDiffCoverage}
+      <span
+        class="gp-chip shrink-0 font-mono tabular-nums"
+        data-kind="label"
+        data-tone={diffCoverageTone(currentFileDiffCoverage)}
+        data-testid="diff-file-coverage-badge"
+        title={diffCoverageBadgeTitle(currentFileDiffCoverage)}
+      >
+        Cov {diffCoverageBadgeText(currentFileDiffCoverage)}
       </span>
     {/if}
     {#if currentFilePath && impactSettled && !impactAvailable}
@@ -3280,7 +3362,13 @@
             title="Format anchored review comments and send to the active agent"
           >
             <Send size={13} />
-            <span>Send {reviewComments.length} review comment{reviewComments.length === 1 ? "" : "s"} to agent</span>
+            <span>
+              {#if reviewCommentBatches.length > 1}
+                Send batch {activeReviewBatchIndex + 1} of {reviewCommentBatches.length} to agent
+              {:else}
+                Send {reviewComments.length} review comment{reviewComments.length === 1 ? "" : "s"} to agent
+              {/if}
+            </span>
           </button>
         {/if}
 
@@ -3463,7 +3551,7 @@
       data-testid="diff-secret-warning-banner"
       role="alert"
     >
-      <AlertTriangle size={13} class="shrink-0" style="color: var(--gp-notice-ink)" />
+      <TriangleAlert size={13} class="shrink-0" style="color: var(--gp-notice-ink)" />
       <span>
         Secret scan flagged {secretFindingsTotal} {secretFindingsTotal === 1 ? "line" : "lines"}{secretRulesSummary ? ` (${secretRulesSummary})` : ""}. Remove credentials before committing or sending to AI.{secretFindingsTotal > secretFindings.length ? ` Showing first ${secretFindings.length} line badges.` : ""}
       </span>
@@ -3831,70 +3919,28 @@
 
   <!-- Review comments drawer across files -->
   {#if commentsDrawerOpen && reviewComments.length > 0}
-    <div
-      class="shrink-0 max-h-52 overflow-y-auto bg-surface/85 px-3 py-2 font-sans text-xs space-y-1.5"
-      data-testid="diff-review-comments-drawer"
-    >
-      <div class="flex flex-wrap items-center justify-between gap-2">
-        <span class="font-semibold text-textPrimary">
-          Anchored review comments ({reviewComments.length})
-        </span>
-        <div class="flex items-center gap-1.5">
-          <button
-            type="button"
-            class="gp-btn"
-            data-variant="primary"
-            data-size="sm"
-            disabled={sendingReviewComments}
-            onclick={() => void sendReviewComments("terminal")}
-          >
-            <Send size={12} />
-            <span>Send {reviewComments.length} review comment{reviewComments.length === 1 ? "" : "s"} to agent</span>
-          </button>
-          <button
-            type="button"
-            class="gp-btn"
-            data-size="sm"
-            disabled={sendingReviewComments}
-            data-testid="diff-send-review-comments-mavi"
-            onclick={() => void sendReviewComments("mavi")}
-          >
-            Send to Mavi
-          </button>
-          <button
-            type="button"
-            class="gp-btn"
-            data-variant="ghost"
-            data-size="sm"
-            onclick={() => {
-              reviewCommentsStore.clearScope(reviewScopeKey);
-              commentsDrawerOpen = false;
-            }}
-          >
-            Clear all
-          </button>
-        </div>
-      </div>
-      {#each reviewComments as comment (comment.id)}
-        <div class="flex items-start justify-between gap-2 rounded-lg border border-edge bg-background px-2.5 py-1.5">
-          <div class="min-w-0 flex-1">
-            <div class="font-mono text-micro text-accent">
-              {comment.filePath}:{comment.startLine}{comment.endLine > comment.startLine ? `-${comment.endLine}` : ""}
-            </div>
-            <MarkdownBody source={comment.note} density="dense" class="mt-0.5 text-meta text-textPrimary select-text" />
-          </div>
-          <button
-            type="button"
-            class="gp-icon-btn text-textMuted hover:text-danger shrink-0"
-            data-size="sm"
-            aria-label={`Remove comment on ${comment.filePath}:${comment.startLine}`}
-            onclick={() => reviewCommentsStore.remove(reviewScopeKey, comment.id)}
-          >
-            <Trash size={11} />
-          </button>
-        </div>
-      {/each}
-    </div>
+    <ReviewCommentsDrawer
+      comments={reviewComments}
+      label={changeLabel}
+      sending={sendingReviewComments}
+      activeBatchIndex={activeReviewBatchIndex}
+      onSelectBatch={(idx) => (activeReviewBatchIndex = idx)}
+      onSend={(target, batchIndex) => void sendReviewComments(target, batchIndex)}
+      onUpdate={(id, note) => reviewCommentsStore.update(reviewScopeKey, id, note)}
+      onRemove={(id) => reviewCommentsStore.remove(reviewScopeKey, id)}
+      onClear={() => {
+        reviewCommentsStore.clearScope(reviewScopeKey);
+        commentsDrawerOpen = false;
+      }}
+      onJump={jumpToReviewComment}
+      drawerTestId="diff-review-comments-drawer"
+      sendTestId="diff-drawer-send-review-comments"
+      maviTestId="diff-send-review-comments-mavi"
+      maviLabel={targetMaviThread ? "Send to active thread" : "Send to Mavi"}
+      maviTitle={targetMaviThread
+        ? `Send review comments to "${targetMaviThread.title}"`
+        : "Open Mavi composer with review comments"}
+    />
   {/if}
 
   <!-- Selection bar: only the action that applies to this side of the index. -->
@@ -4112,6 +4158,21 @@
           class="shrink-0 text-right text-micro tabular-nums text-textMuted"
           style="width: {gutterDigits}ch">{line.newNo ?? ""}</span
         >
+        {#if showDiffCoverageColumn}
+          {@const covPath = languagePathForLine(outline, index, currentFilePath)}
+          {@const covHits = line.type === "add" ? diffLineHits(covPath, line.newNo) : undefined}
+          <span
+            class={hitBadgeClass(covHits)}
+            data-testid={covHits !== undefined ? "diff-line-coverage-badge" : undefined}
+            title={covHits === undefined
+              ? undefined
+              : covHits > 0
+                ? `Covered changed line (${covHits} hits)`
+                : "Uncovered changed line (0 hits)"}
+          >
+            {covHits === undefined ? "" : covHits > 0 ? `${covHits}×` : "0"}
+          </span>
+        {/if}
         <span
           class="w-2 shrink-0 text-center font-semibold {line.type === 'add'
             ? 'text-ok'
@@ -4126,7 +4187,7 @@
             data-testid="diff-secret-badge"
             title={`Secret detected: ${secretRule}`}
           >
-            <AlertTriangle size={10} class="shrink-0" />
+            <TriangleAlert size={10} class="shrink-0" />
             <span>{secretRule}</span>
           </span>
         {/if}
@@ -4201,6 +4262,7 @@
       {@const section = sectionAt(outline, index)}
       <span class="flex min-w-0 flex-1 items-center gap-2 pr-3 font-sans text-meta">
         {#if section?.path}
+          {@const sectionDiffCov = diffFileForPath(section.path)}
           <LanguageLogo filePath={section.path} size={12} class="shrink-0" />
           <span class="truncate font-semibold text-textPrimary">{section.path}</span>
           {#if section.oldPath}
@@ -4218,6 +4280,17 @@
             <span class="font-mono text-micro tabular-nums text-textMuted">
               {churnSummary(section.additions, section.deletions)}
             </span>
+            {#if sectionDiffCov}
+              <span
+                class="gp-chip shrink-0 font-mono tabular-nums"
+                data-kind="label"
+                data-tone={diffCoverageTone(sectionDiffCov)}
+                data-testid="diff-section-coverage-badge"
+                title={diffCoverageBadgeTitle(sectionDiffCov)}
+              >
+                {diffCoverageBadgeText(sectionDiffCov)}
+              </span>
+            {/if}
           </span>
         {:else}
           <span class="truncate font-mono text-textMuted">{line.content}</span>
@@ -4311,6 +4384,21 @@
         style="width: {gutterDigits}ch"
         >{(side === "old" ? line?.oldNo : line?.newNo) ?? ""}</span
       >
+      {#if side === "new" && showDiffCoverageColumn}
+        {@const covPath = index >= 0 ? languagePathForLine(outline, index, currentFilePath) : currentFilePath}
+        {@const covHits = line?.type === "add" ? diffLineHits(covPath, line.newNo) : undefined}
+        <span
+          class={hitBadgeClass(covHits)}
+          data-testid={covHits !== undefined ? "diff-line-coverage-badge" : undefined}
+          title={covHits === undefined
+            ? undefined
+            : covHits > 0
+              ? `Covered changed line (${covHits} hits)`
+              : "Uncovered changed line (0 hits)"}
+        >
+          {covHits === undefined ? "" : covHits > 0 ? `${covHits}×` : "0"}
+        </span>
+      {/if}
       <span
         class="w-2 shrink-0 text-center font-semibold {line?.type === 'add'
           ? 'text-ok'
@@ -4325,7 +4413,7 @@
           data-testid="diff-secret-badge"
           title={`Secret detected: ${secretRule}`}
         >
-          <AlertTriangle size={10} class="shrink-0" />
+          <TriangleAlert size={10} class="shrink-0" />
           <span>{secretRule}</span>
         </span>
       {/if}
@@ -4356,6 +4444,7 @@
       {#if row.line.type === "meta" && row.line.content.startsWith("diff --git ")}
         {@const section = sectionAt(outline, row.index)}
         {#if section?.path}
+          {@const sectionDiffCov = diffFileForPath(section.path)}
           <LanguageLogo filePath={section.path} size={12} class="shrink-0" />
           <span class="truncate font-sans text-meta font-semibold text-textPrimary">{section.path}</span>
           <span class="ml-auto flex shrink-0 items-center gap-2">
@@ -4370,6 +4459,17 @@
             <span class="font-mono text-micro tabular-nums text-textMuted">
               {churnSummary(section.additions, section.deletions)}
             </span>
+            {#if sectionDiffCov}
+              <span
+                class="gp-chip shrink-0 font-mono tabular-nums"
+                data-kind="label"
+                data-tone={diffCoverageTone(sectionDiffCov)}
+                data-testid="diff-section-coverage-badge"
+                title={diffCoverageBadgeTitle(sectionDiffCov)}
+              >
+                {diffCoverageBadgeText(sectionDiffCov)}
+              </span>
+            {/if}
           </span>
         {:else}
           <span class="truncate text-meta text-textMuted">{row.line.content}</span>

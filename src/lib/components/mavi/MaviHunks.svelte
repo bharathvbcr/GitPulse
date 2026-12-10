@@ -54,32 +54,61 @@
   });
 </script>
 
-<div class="mavi-hunks font-mono text-meta select-text" role="table" aria-label="Changes">
-  {#each blocks.out as block, b (b)}
-    <div class="mavi-hunk-head px-2.5 py-1 text-micro text-textMuted" role="row">{block.header}</div>
-    {#each block.lines as line, i (i)}
-      <div
-        class="mavi-line flex"
-        class:bg-ok-tint={line.sign === "+"}
-        class:bg-danger-tint={line.sign === "-"}
-        role="row"
-      >
+<div class="mavi-hunks font-mono text-meta select-text">
+  {#if blocks.out.length > 0}
+    <table class="w-full border-collapse table-fixed" aria-label="Changes">
+      <colgroup>
         {#if numbered}
-          <span class="mavi-num text-faint tabular-nums" aria-hidden="true">{line.old ?? ""}</span>
-          <span class="mavi-num text-faint tabular-nums" aria-hidden="true">{line.new ?? ""}</span>
+          <col class="mavi-col-num" />
+          <col class="mavi-col-num" />
         {/if}
-        <span
-          class="mavi-sign"
-          class:text-ok={line.sign === "+"}
-          class:text-danger={line.sign === "-"}
-          aria-label={line.sign === "+" ? "added" : line.sign === "-" ? "removed" : "context"}
-        >{line.sign}</span>
-        <span class="whitespace-pre-wrap break-all min-w-0 flex-1 text-textPrimary">{line.text || " "}</span>
-      </div>
-    {/each}
-  {/each}
+        <col class="mavi-col-sign" />
+        <col />
+      </colgroup>
+      <thead class="sr-only">
+        <tr>
+          {#if numbered}
+            <th scope="col">Old line</th>
+            <th scope="col">New line</th>
+          {/if}
+          <th scope="col">Change</th>
+          <th scope="col">Code</th>
+        </tr>
+      </thead>
+      {#each blocks.out as block, b (b)}
+        <tbody>
+          <tr class="mavi-hunk-head">
+            <th
+              scope="colgroup"
+              colspan={numbered ? 4 : 2}
+              class="px-2.5 py-1 text-micro text-textMuted font-normal text-left"
+            >{block.header}</th>
+          </tr>
+          {#each block.lines as line, i (i)}
+            {@const signLabel = line.sign === "+" ? "added" : line.sign === "-" ? "removed" : "context"}
+            <tr
+              class="mavi-line"
+              class:bg-ok-tint={line.sign === "+"}
+              class:bg-danger-tint={line.sign === "-"}
+            >
+              {#if numbered}
+                <td class="mavi-num text-faint tabular-nums">{line.old ?? ""}</td>
+                <td class="mavi-num text-faint tabular-nums">{line.new ?? ""}</td>
+              {/if}
+              <td
+                class="mavi-sign"
+                class:text-ok={line.sign === "+"}
+                class:text-danger={line.sign === "-"}
+              ><span aria-hidden="true">{line.sign}</span><span class="sr-only">{signLabel}</span></td>
+              <td class="mavi-code whitespace-pre-wrap break-all text-textPrimary">{line.text || " "}</td>
+            </tr>
+          {/each}
+        </tbody>
+      {/each}
+    </table>
+  {/if}
   {#if blocks.hidden > 0}
-    <div class="px-2.5 py-1.5 text-micro text-textMuted">{blocks.hidden} more lines not shown</div>
+    <p class="px-2.5 py-1.5 text-micro text-textMuted">{blocks.hidden} more lines not shown</p>
   {/if}
 </div>
 
@@ -89,26 +118,39 @@
     overflow: hidden;
     border: 1px solid var(--gp-edge);
   }
+  .mavi-col-num {
+    width: 3.25em;
+  }
+  .mavi-col-sign {
+    width: 1.35em;
+  }
   .mavi-hunk-head {
     background: rgb(var(--c-surface-hover) / 0.65);
     border-bottom: 1px solid var(--gp-edge-soft);
   }
   .mavi-line {
     line-height: 1.55;
-    padding-right: 8px;
+  }
+  .mavi-num,
+  .mavi-sign,
+  .mavi-code {
+    padding: 0;
+    vertical-align: top;
   }
   .mavi-num {
-    flex: 0 0 auto;
     width: 3.25em;
     padding-right: 0.5em;
     text-align: right;
     user-select: none;
   }
   .mavi-sign {
-    flex: 0 0 auto;
+    position: relative;
     width: 1.35em;
     text-align: center;
     user-select: none;
+  }
+  .mavi-code {
+    padding-right: 8px;
   }
   .bg-ok-tint {
     background-color: rgb(var(--c-ok) / 0.1);

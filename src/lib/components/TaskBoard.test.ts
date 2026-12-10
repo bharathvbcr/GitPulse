@@ -125,4 +125,21 @@ describe("TaskBoard source contracts", () => {
     expect(source).toContain("Current repository");
     expect(source).toContain("All workspaces");
   });
+
+  it("tracks readiness errors and busyGrace alongside verdicts and lineage", () => {
+    // Readiness is read by the shared card status controller (one busyGrace per channel),
+    // which the board follows for its held state and read notes.
+    const controller = readFileSync(new URL("../workbench/cardStatusController.ts", import.meta.url), "utf8");
+    expect(controller).toContain("readiness: { grace: createBusyGrace(deps.clock)");
+    expect(controller).toContain("sameReadiness");
+    expect(source).toContain("$cardStatus.held.readiness");
+    expect(source).toContain("$cardStatus.readinessError");
+    expect(source).toContain('data-testid="board-readiness-error"');
+  });
+
+  it("folds secondary Manvi toolbar controls into a popover with an active indicator when narrow", () => {
+    expect(source).toContain('data-testid="task-manvi-menu-trigger"');
+    expect(source).toContain('data-testid="task-manvi-menu"');
+    expect(source).toContain('data-testid="task-manvi-menu-active-dot"');
+  });
 });

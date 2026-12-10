@@ -1020,3 +1020,67 @@ fn partial_app_facets_reuse_healthy_facets_and_scan_only_missing() {
     assert!(!expired.changes.ok, "{:?}", expired.changes);
     assert!(expired.deadline_expired);
 }
+
+#[test]
+fn warm_clean_cache_hit_returns_before_spawning_worker_or_observing_sessions() {
+    let farm = farm(2, false);
+
+    // Cold call populates the clean facets cache via the worker thread.
+    let first = serve(&farm.repo).expect("cold serve succeeds");
+    assert!(
+        last_serve_spawned_worker(),
+        "cold serve must spawn a worker"
+    );
+    assert!(first.not_scanned.is_empty(), "{:?}", first.not_scanned);
+
+    // Warm call within APP_TTL must return directly from cached_clean_facets
+    // without spawning a worker thread, invoking live_sessions::observe*, or
+    // touching git.
+    let mark = marks(&farm);
+    let obs_calls_before = super::super::live_sessions::observe_cached_calls();
+    let warm = serve(&farm.repo).expect("warm serve succeeds");
+    assert!(
+        !last_serve_spawned_worker(),
+        "warm clean cache hit must return before spawning a worker or observing sessions"
+    );
+    assert_eq!(
+        super::super::live_sessions::observe_cached_calls(),
+        obs_calls_before,
+        "warm clean cache hit must not invoke live_sessions::observe_cached"
+    );
+    assert_eq!(
+        spawned(&farm, &mark),
+        (0, 0),
+        "warm clean cache hit must not run git commands"
+    );
+    assert_eq!(warm.repo, first.repo);
+    assert!(warm.age_ms >= first.age_ms);
+
+    // Trust validation must still run before consulting cached_clean_facets.
+    crate::repository_trust::revoke(&farm.repo).expect("revoke trust");
+    assert!(
+        serve(&farm.repo).is_err(),
+        "revoking trust must fail closed even when cached_clean_facets is warm"
+    );
+}
+
+#[test]
+fn serve_with_observation_age_folds_observation_age_into_app_facets_age_ms() {
+    let farm = farm(1, false);
+    let memo = CollisionMemo::new(MEMO_TTL);
+    let obs_age = Duration::from_millis(650);
+    let facets = serve_with_observation_age(
+        &farm.repo,
+        &Vec::new(),
+        obs_age,
+        &memo,
+        APP_TTL,
+        APP_BUDGET,
+        APP_BUDGET,
+    );
+    assert!(
+        facets.age_ms >= 650,
+        "AppFacets.age_ms ({}) must include observation age (>= 650 ms)",
+        facets.age_ms
+    );
+}

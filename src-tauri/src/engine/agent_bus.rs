@@ -19,7 +19,8 @@
 //!    merge conflicts across worktree `HEAD`s in an isolated scratch object store.
 
 use crate::codeintel::worktree_overlay::{
-    compute_worktree_dirty_nodes_readonly, open_worktree_or_anchor_csr, DirtyNodeScan,
+    compute_worktree_dirty_nodes_readonly_with_context, open_worktree_or_anchor_csr, DirtyNodeScan,
+    RadarCsrContext,
 };
 use crate::engine::git_cli::{resolve_git_common_dir, validate_repo, validate_repo_git_safe};
 use crate::engine::git_reader::GitReader;
@@ -7332,6 +7333,10 @@ pub fn scan_parallel_agent_radar(
             error,
         });
     }
+    let mut csr_ctx = RadarCsrContext::new();
+    if let Some((reader, gen, _)) = csr_opt {
+        csr_ctx.seed_anchor(&anchor_path, reader, gen);
+    }
 
     let OverlayScan {
         scanned: worktrees_scanned,
@@ -7340,13 +7345,17 @@ pub fn scan_parallel_agent_radar(
         errors: overlay_errors,
         overlays,
     } = scan_worktree_overlays_within(&non_bare, Some(overlay_deadline), |wt| {
-        compute_worktree_dirty_nodes_readonly(&wt.path, Some(&anchor_path))
+        compute_worktree_dirty_nodes_readonly_with_context(
+            &wt.path,
+            Some(&anchor_path),
+            &mut csr_ctx,
+        )
     });
     scan_errors.extend(overlay_errors);
     truncated |= overlays_truncated;
 
-    let mut semantic_conflicts = match csr_opt.as_ref() {
-        Some((csr, _, _)) => compute_semantic_conflicts(&overlays, csr),
+    let mut semantic_conflicts = match csr_ctx.anchor_reader() {
+        Some(csr) => compute_semantic_conflicts(&overlays, csr),
         None => Vec::new(),
     };
     if semantic_conflicts.len() > MAX_RADAR_CONFLICTS_PER_LAYER {
@@ -7883,6 +7892,243 @@ mod tests {
                 .any(|c| c.relation == "caller_callee_1hop" && c.caller_callee_linked_nodes >= 1),
             "expected in-memory 1-hop caller/callee collision without delta.sqlite on disk, got: {radar:?}"
         );
+    }
+
+    #[test]
+    fn radar_skips_csr_lookup_when_all_worktrees_are_clean_and_reuses_one_lookup_across_dirty_and_stacked_worktrees(
+    ) {
+        let anchor_dir = seed_clean_indexed_anchor_with_csr();
+        let anchor = anchor_dir.path();
+
+        let wt_parent = tempfile::tempdir().unwrap();
+        let wt_clean = wt_parent.path().join("wt-clean");
+        let wt_dirty_unprov = wt_parent.path().join("wt-dirty-unprov");
+        let wt_stacked_a = wt_parent.path().join("wt-stacked-a");
+        let wt_stacked_b = wt_parent.path().join("wt-stacked-b");
+        for (wt, branch) in [
+            (&wt_clean, "lane/clean"),
+            (&wt_dirty_unprov, "lane/dirty-unprov"),
+            (&wt_stacked_a, "lane/stacked-a"),
+            (&wt_stacked_b, "lane/stacked-b"),
+        ] {
+            git(
+                anchor,
+                &["worktree", "add", "-b", branch, wt.to_str().unwrap()],
+            );
+            crate::test_support::trust_repo(wt);
+        }
+
+        // Provision stacked worktrees from the same anchor generation.
+        provision_worktree_devmap_zero_copy(anchor, &wt_stacked_a).unwrap();
+        provision_worktree_devmap_zero_copy(anchor, &wt_stacked_b).unwrap();
+
+        // 1. All worktrees clean and no stacked deltas -> ZERO CsrDigestLookup builds.
+        crate::codeintel::worktree_overlay::reset_csr_digest_lookup_build_count();
+        let clean_report = scan_parallel_agent_radar(anchor.to_str().unwrap()).unwrap();
+        assert_eq!(clean_report.worktrees_scanned, 5);
+        assert_eq!(clean_report.worktrees_unscanned, 0);
+        assert!(!clean_report.truncated);
+        assert!(clean_report.csr_graph_available);
+        assert_eq!(
+            crate::codeintel::worktree_overlay::csr_digest_lookup_build_count(),
+            0,
+            "clean radar scan must not build CsrDigestLookup"
+        );
+
+        // 2. Dirty unprovisioned worktree + two dirty stacked worktrees (one with a
+        //    materialized `delta.sqlite` so `stacked.delta_present()` + `enrich_stacked_overlay_with_csr`
+        //    is exercised alongside live worktree deltas), all sharing anchor's generation 1
+        //    -> AT MOST ONE CsrDigestLookup build across all 5 worktrees.
+        fs::write(
+            wt_dirty_unprov.join("src/callee.rs"),
+            "pub fn probe_callee(v: i32) { let _ = v; }\n",
+        )
+        .unwrap();
+        fs::write(
+            wt_stacked_a.join("src/caller.rs"),
+            "pub fn probe_caller() { probe_callee(1); }\n",
+        )
+        .unwrap();
+        let delta_a_path = devmap_extract::paths::stack_delta_path(&wt_stacked_a);
+        let delta_a = devmap_store::DeltaStore::open(&delta_a_path).unwrap();
+        delta_a
+            .tombstone_file("src/caller.rs", "test-delta", 1)
+            .unwrap();
+        drop(delta_a);
+        fs::write(
+            wt_stacked_b.join("src/caller.rs"),
+            "pub fn probe_caller() { probe_callee(2); }\n",
+        )
+        .unwrap();
+
+        crate::codeintel::worktree_overlay::reset_csr_digest_lookup_build_count();
+        let dirty_report = scan_parallel_agent_radar(anchor.to_str().unwrap()).unwrap();
+        assert_eq!(dirty_report.worktrees_scanned, 5);
+        assert_eq!(dirty_report.worktrees_unscanned, 0);
+        assert!(!dirty_report.truncated);
+        assert_eq!(
+            crate::codeintel::worktree_overlay::csr_digest_lookup_build_count(),
+            1,
+            "radar scan sharing one CSR generation across clean, dirty, and stacked worktrees must build CsrDigestLookup exactly once"
+        );
+        assert!(
+            dirty_report
+                .semantic_conflicts
+                .iter()
+                .any(|c| c.relation == "caller_callee_1hop" && c.caller_callee_linked_nodes >= 1),
+            "expected 1-hop caller/callee semantic conflict, got: {dirty_report:?}"
+        );
+
+        // 3. Give `wt_dirty_unprov` its own distinct local `.devmap` store at generation 2
+        //    (different store path & generation) -> builds one additional lookup (total = 2)
+        //    and still returns exact dirty nodes & semantic conflicts.
+        let prov =
+            crate::codeintel::worktree_overlay::provision_worktree_devmap(anchor, &wt_dirty_unprov)
+                .unwrap();
+        assert!(prov.seeded, "expected local store provision: {prov:?}");
+        let wt_local_db = devmap_query::paths::store_path(&wt_dirty_unprov);
+        {
+            let conn = rusqlite::Connection::open(&wt_local_db).unwrap();
+            conn.execute("UPDATE generations SET id = 2 WHERE id = 1", [])
+                .unwrap();
+            conn.execute(
+                "UPDATE file_rows SET valid_from = 2 WHERE valid_from = 1",
+                [],
+            )
+            .unwrap();
+            conn.execute(
+                "UPDATE edge_rows SET valid_from = 2 WHERE valid_from = 1",
+                [],
+            )
+            .unwrap();
+        }
+        let local_store = devmap_store::Store::open(&wt_local_db).unwrap();
+        let (_, local_edges) = local_store.generation_edges_with_id().unwrap().unwrap();
+        let local_csr_path = devmap_store::Store::csr_sidecar_path(&wt_local_db);
+        local_edges
+            .to_csr_writer()
+            .write_to_file(&local_csr_path)
+            .unwrap();
+        drop(local_store);
+
+        crate::codeintel::worktree_overlay::reset_csr_digest_lookup_build_count();
+        let multi_gen_report = scan_parallel_agent_radar(anchor.to_str().unwrap()).unwrap();
+        assert_eq!(multi_gen_report.worktrees_scanned, 5);
+        assert_eq!(multi_gen_report.worktrees_unscanned, 0);
+        assert!(!multi_gen_report.truncated);
+        assert_eq!(
+            crate::codeintel::worktree_overlay::csr_digest_lookup_build_count(),
+            2,
+            "distinct local store/generation should build exactly one additional CsrDigestLookup"
+        );
+        assert!(
+            multi_gen_report
+                .semantic_conflicts
+                .iter()
+                .any(|c| c.relation == "caller_callee_1hop" && c.caller_callee_linked_nodes >= 1),
+            "expected 1-hop semantic conflict with distinct local store, got: {multi_gen_report:?}"
+        );
+    }
+
+    #[test]
+    #[ignore = "repeatable before/after benchmark: run with --ignored --nocapture"]
+    fn bench_radar_multi_worktree_populated_csr_graph() {
+        let anchor_dir = seed_clean_indexed_anchor_with_csr();
+        let anchor = anchor_dir.path();
+        let canon_anchor = crate::engine::process::canonicalize_plain(anchor).unwrap();
+        let db = devmap_query::paths::store_path(&canon_anchor);
+        let csr_path = devmap_store::Store::csr_sidecar_path(&db);
+
+        // Rebuild the anchor CSR sidecar with V = 50_000 nodes while preserving
+        // the real caller -> callee 1-hop edge at nodes 0 -> 1.
+        let mut writer = devmap_store::CsrGraphWriter::new(1);
+        let caller_id = writer.add_node(devmap_store::CsrNodeRecord {
+            node_id: 0,
+            name_hash: devmap_store::IncrementalDigestEngine::hash_bytes(b"probe_caller"),
+            file_path_hash: devmap_store::IncrementalDigestEngine::hash_bytes(b"src/caller.rs"),
+            ..Default::default()
+        });
+        let callee_id = writer.add_node(devmap_store::CsrNodeRecord {
+            node_id: 1,
+            name_hash: devmap_store::IncrementalDigestEngine::hash_bytes(b"probe_callee"),
+            file_path_hash: devmap_store::IncrementalDigestEngine::hash_bytes(b"src/callee.rs"),
+            ..Default::default()
+        });
+        writer.add_edge(caller_id, callee_id, 1);
+        let synthetic_nodes: u64 = 50_000;
+        for i in 2..synthetic_nodes {
+            writer.add_node(devmap_store::CsrNodeRecord {
+                node_id: i as u32,
+                name_hash: i.wrapping_mul(0x9E37_79B9_7F4A_7C15).max(1),
+                file_path_hash: (i / 10).wrapping_mul(0xBF58_476D_1CE4_E5B9).max(1),
+                ..Default::default()
+            });
+        }
+        writer.write_to_file(&csr_path).unwrap();
+
+        // Create 12 linked worktrees: 6 clean, 3 dirty unprovisioned, 3 dirty stacked.
+        let wt_parent = tempfile::tempdir().unwrap();
+        let mut worktrees = Vec::new();
+        for i in 0..12 {
+            let wt = wt_parent.path().join(format!("bench-wt-{i:02}"));
+            let branch = format!("bench/wt-{i:02}");
+            git(
+                anchor,
+                &["worktree", "add", "-b", &branch, wt.to_str().unwrap()],
+            );
+            crate::test_support::trust_repo(&wt);
+            if i >= 9 {
+                provision_worktree_devmap_zero_copy(anchor, &wt).unwrap();
+            }
+            if i == 6 {
+                fs::write(
+                    wt.join("src/caller.rs"),
+                    "pub fn probe_caller() { probe_callee(1); }\n",
+                )
+                .unwrap();
+            } else if i == 7 || i == 8 {
+                fs::write(
+                    wt.join("src/callee.rs"),
+                    format!("pub fn probe_callee(x: i32) {{ let _ = {i}; }}\n"),
+                )
+                .unwrap();
+            } else if i >= 9 {
+                fs::write(
+                    wt.join("src/caller.rs"),
+                    format!("pub fn probe_caller() {{ probe_callee({i}); }}\n"),
+                )
+                .unwrap();
+            }
+            worktrees.push(wt);
+        }
+
+        // Measure 3 consecutive radar scans.
+        let mut durations_ms = Vec::new();
+        let mut counts = Vec::new();
+        for run in 0..3 {
+            crate::codeintel::worktree_overlay::reset_csr_digest_lookup_build_count();
+            let t0 = std::time::Instant::now();
+            let report = scan_parallel_agent_radar(anchor.to_str().unwrap()).unwrap();
+            let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
+            let builds = crate::codeintel::worktree_overlay::csr_digest_lookup_build_count();
+            assert_eq!(report.worktrees_scanned, 13, "anchor + 12 worktrees");
+            assert_eq!(report.worktrees_unscanned, 0);
+            assert!(!report.truncated);
+            assert!(
+                report
+                    .semantic_conflicts
+                    .iter()
+                    .any(|c| c.relation == "caller_callee_1hop"),
+                "expected 1-hop semantic conflict in benchmark"
+            );
+            println!(
+                "BENCH run={run} worktrees=13 nodes={synthetic_nodes} elapsed_ms={elapsed_ms:.2} csr_lookup_builds={builds}"
+            );
+            durations_ms.push(elapsed_ms);
+            counts.push(builds);
+        }
+        let avg_ms = durations_ms.iter().sum::<f64>() / durations_ms.len() as f64;
+        println!("BENCH_SUMMARY avg_ms={avg_ms:.2} builds={counts:?}");
     }
 
     #[test]

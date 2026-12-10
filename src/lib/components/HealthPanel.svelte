@@ -125,6 +125,7 @@
   import PageBody from "./PageBody.svelte";
   import { LIST_PREVIEW_ROWS, previewSlice } from "../ui/previewList";
   import type { SecretsReport } from "../secrets/types";
+  import type { EnvParityReport } from "../secrets/envParityTypes";
   import { vulnerabilityEmptyMessage, type SectionCount } from "../health/counts";
   import { withoutTrailingPeriod } from "../format";
   import { keyedList } from "../ui/eachKeys";
@@ -221,6 +222,7 @@
    * prompt. The section owns the scan; Health only reads what it shows.
    */
   let secretsReport = $state<SecretsReport | null>(null);
+  let envParityReport = $state<EnvParityReport | null>(null);
 
   /**
    * Which long lists the reader expanded. Every list opens on its first
@@ -1161,6 +1163,7 @@
       repoPath,
       agentAction === "deps" ? renderedReport() : null,
       agentAction === "secrets" ? secretsReport : null,
+      agentAction === "secrets" ? envParityReport : null,
     );
   });
 
@@ -1289,6 +1292,7 @@
         agentNotice = null;
         scanned.path = "";
         secretsReport = null;
+        envParityReport = null;
         report = null;
         reportPath = null;
         dependabot = null;
@@ -1579,6 +1583,7 @@
     {#if sectionVisible("secrets")}
       <SecretsSection
         bind:report={secretsReport}
+        bind:envParityReport={envParityReport}
         tone={facetTone("secrets")}
         summaryPresent={hasSummary}
         onagent={sendSecretsToAgent}

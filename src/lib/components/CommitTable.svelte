@@ -77,12 +77,31 @@
   import { LAYERS } from "../ui/layers";
   import { GitCommitHorizontal, Loader } from "@lucide/svelte";
   import CommitRow from "./CommitRow.svelte";
-  import EmptyState from "./EmptyState.svelte";
   import GraphNodeTooltip from "./GraphNodeTooltip.svelte";
+  import HistoryPaneStatus from "./HistoryPaneStatus.svelte";
   import ScrollCue from "./ScrollCue.svelte";
   import GraphClipNotice from "./GraphClipNotice.svelte";
+  import { resolveHistoryPaneState } from "../history/paneState";
 
   let isLoadingMore = $state(false);
+
+  let hasActiveFilter = $derived(
+    $filterStore.searchQuery.trim() !== "" || Boolean($filterStore.selectedBranch),
+  );
+  let paneState = $derived(
+    resolveHistoryPaneState({
+      isLoading: $graphStore.isLoading,
+      error: $graphStore.error,
+      rowCount: totalCommits,
+      hasActiveFilter,
+    }),
+  );
+
+  function retryGraph() {
+    const path = $repoStore.currentPath;
+    if (!path) return;
+    void graphStore.retry(path, $filterStore.searchQuery, $filterStore.selectedBranch);
+  }
 
   let loadMoreLabel = $derived.by(() => {
     const next = nextLoadLimit($graphStore.maxCommits);
@@ -170,7 +189,11 @@
   // here after lanes were solved. The store keeps the array identity across
   // identical reloads (signature check), which is what keeps the strip cache
   // alive between watcher refreshes.
-  let filteredRows = $derived($graphStore.rows);
+  const graphRowsStore = graphStore.rows;
+  const graphRefsStore = graphStore.refs;
+  const repoTagsStore = repoStore.tags;
+
+  let filteredRows = $derived($graphRowsStore);
   // Commits Graph's Suspects list ranked, chipped on their rows here.
   let suspectByCommit = $derived(suspectMarks($suspectsQuery, $currentRepoPath));
 
@@ -330,7 +353,7 @@
     schedulePaint();
   }
 
-  let refsByCommit = $derived(buildRefsByCommit($graphStore.refs, $repoStore.tags));
+  let refsByCommit = $derived(buildRefsByCommit($graphRefsStore, $repoTagsStore));
 
   let totalCommits = $derived(filteredRows.length);
 
@@ -455,7 +478,7 @@
   const repoSelectedId = $derived($repoStore.selectedCommitId);
   const graphSelectedId = $derived($graphStore.selectedCommit?.id ?? null);
   let currentId = $derived(
-    resolveCurrentCommitId(repoSelectedId, graphSelectedId, $graphStore.rows),
+    resolveCurrentCommitId(repoSelectedId, graphSelectedId, $graphRowsStore),
   );
 
   function selectedId(): string | null {
@@ -792,7 +815,7 @@
   let landedSignature = "";
   let wasLoading = false;
   $effect(() => {
-    const rows = $graphStore.rows;
+    const rows = $graphRowsStore;
     const loading = $graphStore.isLoading;
     const path = $currentRepoPath;
     const signature = listFilterSignature;
@@ -837,9 +860,17 @@
   // object for every preference write, and `$interfaceStore.accent` here would
   // throw away every cached graph tile on a dock resize or a surface switch.
   const graphAccent = $derived($interfaceStore.accent);
+  const graphCustomAccent = $derived($interfaceStore.customAccent);
+  const graphCustomTheme = $derived($interfaceStore.customTheme);
+  const graphCustomThemeByAppearance = $derived($interfaceStore.customThemeByAppearance);
+  const graphFontUi = $derived($interfaceStore.fontUi);
   $effect(() => {
     $themeStore;
     graphAccent;
+    graphCustomAccent;
+    graphCustomTheme;
+    graphCustomThemeByAppearance;
+    graphFontUi;
     cachedTheme = null;
     gutterRect = null;
     rootRect = null;
@@ -947,40 +978,31 @@
     </div>
   {/if}
   {#if $graphStore.error && !$graphStore.isLoading}
-    <div
-      class="gp-notice absolute top-1 left-1/2 max-w-[90%] -translate-x-1/2 flex-col gap-0.5 text-meta shadow-pop"
-      data-tone="danger"
-      style="z-index: {LAYERS.STICKY};"
-      role="alert"
-    >
-      <div class="flex w-full min-w-0 items-center gap-2">
-        <span class="truncate" title={$graphStore.error}>Couldn't load commits. {$graphStore.error}</span>
-        <button
-          class="gp-btn shrink-0"
-          data-size="sm"
-          onclick={() => {
-            const path = $repoStore.currentPath;
-            if (!path) return;
-            // Repeat the request that failed, page size included: a bare
-            // reload would ask for the old, smaller page.
-            const limit = $graphStore.errorRequest?.limit;
-            void graphStore.loadGraph(
-              path,
-              $filterStore.searchQuery,
-              $filterStore.selectedBranch,
-              limit === undefined ? {} : { forceLimit: limit },
-            );
-          }}
-        >
-          Try again
-        </button>
+    {#if totalCommits > 0}
+      <div
+        class="gp-notice absolute top-1 left-1/2 max-w-[90%] -translate-x-1/2 flex-col gap-0.5 text-meta shadow-pop"
+        data-tone="danger"
+        style="z-index: {LAYERS.STICKY};"
+        role="alert"
+      >
+        <div class="flex w-full min-w-0 items-center gap-2">
+          <span class="truncate" title={$graphStore.error}>Couldn't load commits. {$graphStore.error}</span>
+          <button
+            type="button"
+            class="gp-btn shrink-0"
+            data-size="sm"
+            onclick={retryGraph}
+          >
+            Try again
+          </button>
+        </div>
+        {#if previousFilterShown}
+          <span class="text-textMuted">
+            Showing the previous filter's results — the new filter failed to load.
+          </span>
+        {/if}
       </div>
-      {#if previousFilterShown}
-        <span class="text-textMuted">
-          Showing the previous filter's results — the new filter failed to load.
-        </span>
-      {/if}
-    </div>
+    {/if}
   {/if}
 
   <div
@@ -1039,13 +1061,21 @@
         {/each}
       </div>
     </div>
-    {#if totalCommits === 0 && !$graphStore.isLoading && !$graphStore.error}
-      <div class="absolute inset-0 flex items-center justify-center pointer-events-none">
-        {#if $filterStore.searchQuery.trim() === "" && !$filterStore.selectedBranch}
-          <EmptyState icon={GitCommitHorizontal} title="No commits yet" hint="This repository has no commits. Make one and it shows up here." compact />
-        {:else}
-          <EmptyState icon={GitCommitHorizontal} title="No commits match the filters" hint="Clear the search or the branch filter to see the full history." compact />
-        {/if}
+    {#if paneState.kind !== "ready"}
+      <div class="absolute inset-0 flex items-center justify-center">
+        <HistoryPaneStatus
+          state={paneState}
+          compact
+          icon={GitCommitHorizontal}
+          skeletonVariant="graph-rows"
+          errorPrefix="Couldn't load commits."
+          emptyTitle="No commits yet"
+          emptyHint="This repository has no commits. Make one and it shows up here."
+          filteredTitle="No commits match the filters"
+          filteredHint="Clear the search or the branch filter to see the full history."
+          onRetry={retryGraph}
+          onClearFilter={() => filterStore.clear()}
+        />
       </div>
     {/if}
     {#if $graphStore.hasMore}

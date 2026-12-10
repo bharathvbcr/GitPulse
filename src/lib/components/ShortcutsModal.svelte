@@ -134,7 +134,7 @@
         { keys: ["⌘", "R"], description: "Refresh repository status" },
         { keys: ["⌘", "⇧", "K"], description: "Fetch remotes" },
         { keys: ["⌘", "⇧", "P"], description: "Pull from remote" },
-        { keys: ["⌘", "⇧", "U"], description: "Push to remote" },
+        { keys: ["⌘", "⇧", "G"], description: "Push to remote" },
         { keys: ["⌘", "Enter"], description: "Quick commit in composer" },
         { keys: ["Esc"], description: "Close modal / dismiss overlay" },
         { keys: ["↑", "↓"], description: "Navigate commits or branches in list" },

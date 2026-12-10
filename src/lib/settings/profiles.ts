@@ -6,8 +6,20 @@ import { acceptedKeymapOverrides } from "../keyboard/keymap";
 import type { HostOS } from "../platform";
 import { hostPlatform } from "../stores/platformStore";
 import { isAccentId } from "../ui/accents";
-import { formatHex, parseHex } from "../ui/color/oklch";
+import { formatHex, normalizeHue, parseHex } from "../ui/color/oklch";
+import type { Appearance } from "../ui/color/derive";
+import { FLOAT_BLUR_MAX, WALLPAPER_INTENSITY_RANGE, isFieldLevel } from "../ui/appearance/apply";
+import { isBuiltinBackdrop } from "../ui/appearance/backdrops";
+import { isBrandLogoPalette, isBrandLogoStyle } from "../ui/appearance/brandLogo";
 import { normalizeFamily } from "../ui/appearance/fonts";
+import { readSavedThemes } from "../ui/appearance/savedThemes";
+import { RADIUS_SCALE_RANGE, validateTheme, type GitPulseTheme } from "../ui/appearance/themeSchema";
+import { clampTerminalDockHeight } from "../terminal/dockMetrics";
+import { COMMIT_PANE_BOUNDS, clampPaneHeight } from "../ui/paneHeight";
+import { clampSidebarWidth } from "../sidebar/metrics";
+import type { SidebarLayout } from "../sidebar/layoutStore";
+import type { ThemePreference } from "../stores/themeStore";
+import { isPanelMode, type PanelModes } from "../ui/panelMode";
 import { sanitizeHiddenSections, sanitizeHiddenViews } from "../views/viewVisibility";
 import { sanitizeViewOrder } from "../views/viewNav";
 import { DEFAULT_PANEL_MODES, isPanelMode, sanitizePanelModes } from "../ui/panelModeConfig";
@@ -149,8 +161,22 @@ export const WORKSPACE_PRESETS: readonly WorkspacePresetSpec[] = [
 export const PROFILE_ALLOWLIST_KEYS = [
   "accent",
   "customAccent",
+  "customTheme",
+  "customThemeByAppearance",
   "density",
   "radiusScale",
+  "materialIntensity",
+  "floatBlur",
+  "fieldLevel",
+  "fieldHue",
+  "backdrop",
+  "wallpaperIntensity",
+  "wallpaperMotion",
+  "savedThemes",
+  "logoStyle",
+  "logoPalette",
+  "nativeGlass",
+  "highRefresh",
   "fontUi",
   "fontMono",
   "uiFontScale",
@@ -162,6 +188,8 @@ export const PROFILE_ALLOWLIST_KEYS = [
   "sidebarSide",
   "terminalDockPosition",
   "panelModes",
+  "terminalDockHeight",
+  "commitPaneHeight",
   "zenMode",
   "hiddenViews",
   "hiddenSections",
@@ -183,8 +211,26 @@ export const PROFILE_ALLOWLIST_KEYS = [
  */
 export const PROFILE_FEATURES_KEY = "disabledFeatures";
 
-const ALLOWLIST_SET: ReadonlySet<string> = new Set([...PROFILE_ALLOWLIST_KEYS, PROFILE_FEATURES_KEY]);
+/** Cross-store snapshot keys carried inside `waylode-profile/1` settings. */
+export const PROFILE_EXTERNAL_KEYS = [
+  "themePreference",
+  "sidebarLayout",
+  "panelModes",
+] as const;
+
+const ALLOWLIST_SET: ReadonlySet<string> = new Set([
+  ...PROFILE_ALLOWLIST_KEYS,
+  PROFILE_FEATURES_KEY,
+  ...PROFILE_EXTERNAL_KEYS,
+]);
 const SURFACE_IDS: ReadonlySet<string> = new Set(["fleet", "tasks", "agents"]);
+
+/** Optional cross-store state bundled into a portable `waylode-profile/1` snapshot. */
+export interface CrossStoreProfileSnapshot {
+  readonly themePreference?: ThemePreference;
+  readonly sidebarLayout?: SidebarLayout;
+  readonly panelModes?: PanelModes;
+}
 
 export interface ProfileDocument {
   readonly schema: typeof PROFILE_SCHEMA_ID;
@@ -197,12 +243,35 @@ export function exportProfileDocument(
   prefs: InterfacePrefs,
   name: string,
   disabledFeatures: readonly string[] = [],
+  snapshot?: CrossStoreProfileSnapshot,
 ): ProfileDocument {
   const settings: Record<string, unknown> = {};
   for (const key of PROFILE_ALLOWLIST_KEYS) {
-    settings[key] = prefs[key];
+    if (key === "backdrop") {
+      // Custom raster wallpapers live in IndexedDB and are local to this machine.
+      settings[key] = prefs.backdrop === "custom" ? "none" : prefs.backdrop;
+    } else if (key === "customThemeByAppearance") {
+      settings[key] = prefs.customThemeByAppearance ?? { dark: null, light: null };
+    } else {
+      settings[key] = prefs[key];
+    }
   }
   settings[PROFILE_FEATURES_KEY] = [...disabledFeatures];
+  if (snapshot?.themePreference !== undefined) {
+    settings.themePreference = snapshot.themePreference;
+  }
+  if (snapshot?.sidebarLayout !== undefined) {
+    settings.sidebarLayout = {
+      width: clampSidebarWidth(snapshot.sidebarLayout.width),
+      collapsed: Boolean(snapshot.sidebarLayout.collapsed),
+    };
+  }
+  if (snapshot?.panelModes !== undefined) {
+    settings.panelModes = {
+      sidebar: snapshot.panelModes.sidebar,
+      dock: snapshot.panelModes.dock,
+    };
+  }
   return {
     schema: PROFILE_SCHEMA_ID,
     name: name.trim() || "Waylode Profile",
@@ -221,6 +290,12 @@ export interface ProfileImportValidation {
    * applies it through the feature store.
    */
   readonly disabledFeatures: readonly string[] | null;
+  /** Validated appearance mode preference for `themeStore`, or null when absent/invalid. */
+  readonly themePreference: ThemePreference | null;
+  /** Validated sidebar width and/or collapsed state for `layoutStore`, or null when absent/invalid. */
+  readonly sidebarLayout: Partial<SidebarLayout> | null;
+  /** Validated sidebar/dock overlay modes for `panelModes`, or null when absent/invalid. */
+  readonly panelModes: Partial<PanelModes> | null;
   readonly skippedFields: readonly string[];
   readonly errors: readonly string[];
 }
@@ -236,7 +311,17 @@ export function validateProfileImport(
   os: HostOS = get(hostPlatform).os,
 ): ProfileImportValidation {
   if (!raw || typeof raw !== "object" || Array.isArray(raw)) {
-    return { ok: false, name: "", patch: {}, disabledFeatures: null, skippedFields: [], errors: ["Profile must be a JSON object."] };
+    return {
+      ok: false,
+      name: "",
+      patch: {},
+      disabledFeatures: null,
+      themePreference: null,
+      sidebarLayout: null,
+      panelModes: null,
+      skippedFields: [],
+      errors: ["Profile must be a JSON object."],
+    };
   }
   const obj = raw as Record<string, unknown>;
   if (obj.schema !== PROFILE_SCHEMA_ID) {
@@ -245,19 +330,35 @@ export function validateProfileImport(
       name: "",
       patch: {},
       disabledFeatures: null,
+      themePreference: null,
+      sidebarLayout: null,
+      panelModes: null,
       skippedFields: [],
       errors: [`Unsupported or missing schema; expected "${PROFILE_SCHEMA_ID}".`],
     };
   }
   const rawSettings = obj.settings;
   if (!rawSettings || typeof rawSettings !== "object" || Array.isArray(rawSettings)) {
-    return { ok: false, name: "", patch: {}, disabledFeatures: null, skippedFields: [], errors: ["Profile settings must be an object."] };
+    return {
+      ok: false,
+      name: "",
+      patch: {},
+      disabledFeatures: null,
+      themePreference: null,
+      sidebarLayout: null,
+      panelModes: null,
+      skippedFields: [],
+      errors: ["Profile settings must be an object."],
+    };
   }
 
   const name = typeof obj.name === "string" && obj.name.trim() ? obj.name.trim().slice(0, 80) : "Imported Profile";
   const patch: { -readonly [K in keyof InterfacePrefs]?: InterfacePrefs[K] } = {};
   const skippedFields: string[] = [];
   let disabledFeatures: string[] | null = null;
+  let themePreference: ThemePreference | null = null;
+  let sidebarLayout: Partial<SidebarLayout> | null = null;
+  let panelModes: Partial<PanelModes> | null = null;
 
   for (const [key, val] of Object.entries(rawSettings as Record<string, unknown>)) {
     if (!ALLOWLIST_SET.has(key)) {
@@ -343,6 +444,9 @@ export function validateProfileImport(
       case "showGraphAvatars":
       case "diffWordWrap":
       case "diffSyntaxHighlight":
+      case "wallpaperMotion":
+      case "nativeGlass":
+      case "highRefresh":
         if (typeof val === "boolean") (patch as Record<string, unknown>)[key] = val;
         else skippedFields.push(key);
         break;
@@ -352,10 +456,189 @@ export function validateProfileImport(
         } else skippedFields.push(key);
         break;
       case "radiusScale":
-        if (typeof val === "number" && Number.isFinite(val) && val >= 0 && val <= 2) {
+        if (
+          typeof val === "number" &&
+          Number.isFinite(val) &&
+          val >= RADIUS_SCALE_RANGE.min &&
+          val <= RADIUS_SCALE_RANGE.max
+        ) {
           patch.radiusScale = val;
         } else skippedFields.push(key);
         break;
+      case "customTheme": {
+        if (val === null) {
+          patch.customTheme = null;
+        } else {
+          const checked = validateTheme(val);
+          if (checked.ok) patch.customTheme = checked.theme;
+          else skippedFields.push(key);
+        }
+        break;
+      }
+      case "customThemeByAppearance": {
+        if (!val || typeof val !== "object" || Array.isArray(val)) {
+          skippedFields.push(key);
+          break;
+        }
+        const rec = val as Record<string, unknown>;
+        const next: Record<Appearance, GitPulseTheme | null> = { dark: null, light: null };
+        let anyValidSlot = false;
+        for (const slot of ["dark", "light"] as const) {
+          if (!(slot in rec)) continue;
+          const rawSlot = rec[slot];
+          if (rawSlot === null) {
+            next[slot] = null;
+            anyValidSlot = true;
+          } else {
+            const checked = validateTheme(rawSlot);
+            if (checked.ok && checked.theme.appearance === slot) {
+              next[slot] = checked.theme;
+              anyValidSlot = true;
+            } else {
+              skippedFields.push(`${key}.${slot}`);
+            }
+          }
+        }
+        if (anyValidSlot) patch.customThemeByAppearance = next;
+        else if (!("dark" in rec) && !("light" in rec)) skippedFields.push(key);
+        break;
+      }
+      case "materialIntensity": {
+        if (!val || typeof val !== "object" || Array.isArray(val)) {
+          skippedFields.push(key);
+          break;
+        }
+        const rec = val as Record<string, unknown>;
+        const lightValid =
+          typeof rec.light === "number" && Number.isFinite(rec.light) && rec.light >= 0 && rec.light <= 1;
+        const darkValid =
+          typeof rec.dark === "number" && Number.isFinite(rec.dark) && rec.dark >= 0 && rec.dark <= 1;
+        if (lightValid && darkValid) {
+          patch.materialIntensity = { light: rec.light as number, dark: rec.dark as number };
+        } else {
+          skippedFields.push(key);
+        }
+        break;
+      }
+      case "floatBlur":
+        if (typeof val === "number" && Number.isFinite(val) && val >= 0 && val <= FLOAT_BLUR_MAX) {
+          patch.floatBlur = Math.round(val);
+        } else skippedFields.push(key);
+        break;
+      case "fieldLevel":
+        if (isFieldLevel(val)) patch.fieldLevel = val;
+        else skippedFields.push(key);
+        break;
+      case "fieldHue":
+        if (typeof val === "number" && Number.isFinite(val)) {
+          patch.fieldHue = normalizeHue(val);
+        } else skippedFields.push(key);
+        break;
+      case "backdrop":
+        if (val === "none" || isBuiltinBackdrop(val)) {
+          patch.backdrop = val;
+        } else if (val === "custom") {
+          skippedFields.push("backdrop (custom wallpaper is not portable)");
+        } else {
+          skippedFields.push(key);
+        }
+        break;
+      case "wallpaperIntensity":
+        if (
+          typeof val === "number" &&
+          Number.isFinite(val) &&
+          val >= WALLPAPER_INTENSITY_RANGE.min &&
+          val <= WALLPAPER_INTENSITY_RANGE.max
+        ) {
+          patch.wallpaperIntensity = val;
+        } else skippedFields.push(key);
+        break;
+      case "savedThemes": {
+        if (!Array.isArray(val)) {
+          skippedFields.push(key);
+          break;
+        }
+        for (let i = 0; i < val.length; i++) {
+          if (!validateTheme(val[i]).ok) {
+            skippedFields.push(`${key}[${i}]`);
+          }
+        }
+        patch.savedThemes = readSavedThemes(val);
+        break;
+      }
+      case "logoStyle":
+        if (isBrandLogoStyle(val)) patch.logoStyle = val;
+        else skippedFields.push(key);
+        break;
+      case "logoPalette":
+        if (isBrandLogoPalette(val)) patch.logoPalette = val;
+        else skippedFields.push(key);
+        break;
+      case "terminalDockHeight":
+        if (typeof val === "number" && Number.isFinite(val)) {
+          patch.terminalDockHeight = clampTerminalDockHeight(val);
+        } else skippedFields.push(key);
+        break;
+      case "commitPaneHeight":
+        if (typeof val === "number" && Number.isFinite(val)) {
+          patch.commitPaneHeight = clampPaneHeight(val, COMMIT_PANE_BOUNDS);
+        } else skippedFields.push(key);
+        break;
+      case "themePreference":
+        if (val === "system" || val === "dark" || val === "light") {
+          themePreference = val;
+        } else skippedFields.push(key);
+        break;
+      case "sidebarLayout": {
+        if (!val || typeof val !== "object" || Array.isArray(val)) {
+          skippedFields.push(key);
+          break;
+        }
+        const rec = val as Record<string, unknown>;
+        const next: Partial<SidebarLayout> = {};
+        if ("width" in rec) {
+          if (typeof rec.width === "number" && Number.isFinite(rec.width)) {
+            next.width = clampSidebarWidth(rec.width);
+          } else {
+            skippedFields.push("sidebarLayout.width");
+          }
+        }
+        if ("collapsed" in rec) {
+          if (typeof rec.collapsed === "boolean") {
+            next.collapsed = rec.collapsed;
+          } else {
+            skippedFields.push("sidebarLayout.collapsed");
+          }
+        }
+        if (next.width !== undefined || next.collapsed !== undefined) {
+          sidebarLayout = next;
+        } else if (!("width" in rec) && !("collapsed" in rec)) {
+          skippedFields.push(key);
+        }
+        break;
+      }
+      case "panelModes": {
+        if (!val || typeof val !== "object" || Array.isArray(val)) {
+          skippedFields.push(key);
+          break;
+        }
+        const rec = val as Record<string, unknown>;
+        const next: Partial<PanelModes> = {};
+        if ("sidebar" in rec) {
+          if (isPanelMode(rec.sidebar)) next.sidebar = rec.sidebar;
+          else skippedFields.push("panelModes.sidebar");
+        }
+        if ("dock" in rec) {
+          if (isPanelMode(rec.dock)) next.dock = rec.dock;
+          else skippedFields.push("panelModes.dock");
+        }
+        if (next.sidebar !== undefined || next.dock !== undefined) {
+          panelModes = next;
+        } else if (!("sidebar" in rec) && !("dock" in rec)) {
+          skippedFields.push(key);
+        }
+        break;
+      }
       case "statusBarMode":
         if (val === "full" || val === "minimal" || val === "hidden") patch.statusBarMode = val;
         else skippedFields.push(key);
@@ -448,7 +731,17 @@ export function validateProfileImport(
       patch.hiddenSections = patch.hiddenSections.filter((key) => !off.has(`section:${key}`));
     }
   }
-  return { ok: true, name, patch, disabledFeatures, skippedFields, errors: [] };
+  return {
+    ok: true,
+    name,
+    patch,
+    disabledFeatures,
+    themePreference,
+    sidebarLayout,
+    panelModes,
+    skippedFields,
+    errors: [],
+  };
 }
 
 export function buildSavedProfile(
@@ -456,13 +749,14 @@ export function buildSavedProfile(
   id: string,
   name: string,
   disabledFeatures: readonly string[] = [],
+  snapshot?: CrossStoreProfileSnapshot,
 ): SavedInterfaceProfile {
   return {
     id,
     name: name.trim() || "Custom Profile",
     schema: PROFILE_SCHEMA_ID,
     createdAt: Date.now(),
-    payload: exportProfileDocument(prefs, name, disabledFeatures).settings,
+    payload: exportProfileDocument(prefs, name, disabledFeatures, snapshot).settings,
   };
 }
 

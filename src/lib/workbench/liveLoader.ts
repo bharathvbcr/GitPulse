@@ -12,6 +12,8 @@ export interface LiveLoaderOptions<Mode> {
   read(mode: Mode | undefined, isCurrent: () => boolean): Promise<void | "failed">;
   /** A read that rejected while still current. */
   onError(cause: unknown): void;
+  /** Optional observer notified whenever the loader's active read state changes. */
+  onLoadingChange?: (loading: boolean) => void;
   /** How long a change burst is coalesced before one re-read. */
   delayMs?: number;
   /**
@@ -77,6 +79,7 @@ export function createLiveLoader<Mode = never>(options: LiveLoaderOptions<Mode>)
   let generation = 0;
   let disposed = false;
   let loading = false;
+  let reportedLoading = false;
   let again = false;
   let timer: ReturnType<typeof setTimeout> | undefined;
   /** When the last read started or, once it has, ended; the gap for change-driven reads counts from it. */
@@ -88,15 +91,23 @@ export function createLiveLoader<Mode = never>(options: LiveLoaderOptions<Mode>)
   /** How long the next change-driven read waits for the failures so far; 0 when the last one landed. */
   const backoffMs = () => (options.retry && failures > 0 ? Math.min(options.retry.maxMs, options.retry.baseMs * 2 ** (failures - 1)) : 0);
 
+  function setLoading(next: boolean): void {
+    if (reportedLoading === next) return;
+    reportedLoading = next;
+    options.onLoadingChange?.(next);
+  }
+
   async function load(mode?: Mode): Promise<void> {
     if (!options.canRun() || disposed) return;
     if (loading) {
       again = true;
+      setLoading(true);
       return;
     }
     const epoch = generation;
     const isCurrent = () => epoch === generation && !disposed;
     loading = true;
+    setLoading(true);
     lastReadAt = Date.now();
     let failed = false;
     try {
@@ -113,9 +124,13 @@ export function createLiveLoader<Mode = never>(options: LiveLoaderOptions<Mode>)
         again = false;
         owed = false;
         void load();
-      } else if (owed || (failed && options.retry && isCurrent())) {
-        owed = false;
-        schedule();
+        if (!loading) setLoading(false);
+      } else {
+        setLoading(false);
+        if (owed || (failed && options.retry && isCurrent())) {
+          owed = false;
+          schedule();
+        }
       }
     }
   }
@@ -153,6 +168,7 @@ export function createLiveLoader<Mode = never>(options: LiveLoaderOptions<Mode>)
       generation += 1;
       failures = 0;
       cancelScheduled();
+      setLoading(false);
     },
     /** For callbacks guarded by "still mounted". */
     isDisposed: () => disposed,
@@ -160,6 +176,7 @@ export function createLiveLoader<Mode = never>(options: LiveLoaderOptions<Mode>)
       disposed = true;
       generation += 1;
       cancelScheduled();
+      setLoading(false);
     },
     /**
      * Subscribes to workbench changes and to the window's hide, show, focus

@@ -9,6 +9,7 @@
   import { bindHorizontalWheel } from "../dom/overflowHint";
   import { isTauri } from "../platform";
   import { isImeComposition } from "../keyboard/imeGuard";
+  import { shellOwnsKey } from "../keyboard/terminalFocus";
   import { classifyShortcut, shouldSkipWebviewShortcut } from "../ui/webviewShortcuts";
   import { LAYERS } from "../ui/layers";
   import { popover, popoverExit } from "../ui/popover";
@@ -794,7 +795,9 @@
       closeMenu({ restoreFocus: true });
       return;
     }
+    if (e.defaultPrevented) return;
     if (shouldSkipWebviewShortcut(e, isTauri())) return;
+    if (shellOwnsKey(e)) return;
     // A confirm or name prompt belongs to the tab it was raised on. Switching,
     // closing and opening tabs wait until it is answered (the native menu
     // accelerators are held by the same rule in App's canDispatch).

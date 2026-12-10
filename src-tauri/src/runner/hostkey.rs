@@ -133,7 +133,7 @@ fn argument_safe(text: &str) -> bool {
 /// `ssh-keyscan` dials the address itself and reads no ssh config, so a jump
 /// host or a proxy command would have it ask a different machine than ssh
 /// does; that key would then be pinned for a host it does not belong to.
-fn scan_refusal(config_stdout: &[u8]) -> Option<String> {
+pub fn scan_refusal(config_stdout: &[u8]) -> Option<String> {
     for line in String::from_utf8_lossy(config_stdout).lines() {
         let Some((key, value)) = line.split_once(' ') else {
             continue;
@@ -267,17 +267,9 @@ enum UserRecord {
     NotChecked,
 }
 
-/// Asks `ssh-keygen -F` about each user `known_hosts` file the alias names.
-/// `Err` is a disagreeing key; the files may hash their host fields, which is
-/// why this asks the tool rather than reading lines.
-fn check_user_files(
-    env: &SshEnv,
-    config_stdout: &[u8],
-    host: &str,
-    port: &str,
-    key: &ScannedKey,
-) -> Result<UserRecord, RunnerRefusal> {
-    let keygen = sibling(env, "ssh-keygen");
+/// Readable `known_hosts` files named by `ssh -G` (`userknownhostsfile`) plus
+/// any explicit `env.known_hosts_file` override. Deduplicated and local-only.
+fn user_known_hosts_files(env: &SshEnv, config_stdout: &[u8]) -> Vec<PathBuf> {
     let mut files: Vec<PathBuf> = Vec::new();
     for line in String::from_utf8_lossy(config_stdout).lines() {
         if let Some(("userknownhostsfile", rest)) = line.split_once(' ') {
@@ -289,12 +281,75 @@ fn check_user_files(
                     },
                     None => PathBuf::from(token),
                 };
-                if path.is_absolute() && path.is_file() {
+                if path.is_absolute() && path.is_file() && !files.contains(&path) {
                     files.push(path);
                 }
             }
         }
     }
+    if let Some(extra) = env.known_hosts_file.as_ref() {
+        if extra.is_absolute() && extra.is_file() && !files.contains(extra) {
+            files.push(extra.clone());
+        }
+    }
+    files
+}
+
+/// Checks locally via `ssh-keygen -F` whether any readable `known_hosts` file
+/// already contains an entry for `host:port`. Strictly local and read-only:
+/// never connects to a host, runs `ssh-keyscan`, or writes to disk.
+pub fn known_hosts_has_entry(env: &SshEnv, config_stdout: &[u8], host: &str, port: &str) -> bool {
+    if !argument_safe(host) || !argument_safe(port) || port.parse::<u16>().is_err() {
+        return false;
+    }
+    let files = user_known_hosts_files(env, config_stdout);
+    if files.is_empty() {
+        return false;
+    }
+    let keygen = sibling(env, "ssh-keygen");
+    if !keygen.is_file() {
+        return false;
+    }
+    let mut tool_env = env.clone();
+    tool_env.ssh = keygen;
+    let entry = host_entry(host, port);
+    for file in files {
+        let argv = vec![
+            "-F".to_string(),
+            entry.clone(),
+            "-f".to_string(),
+            file.to_string_lossy().into_owned(),
+        ];
+        let Ok(out) = run(&tool_env, &argv, None, TOOL_TIMEOUT, MAX_SCAN_OUTPUT) else {
+            continue;
+        };
+        if out.status != 0 {
+            continue;
+        }
+        let text = String::from_utf8_lossy(&out.stdout);
+        let found = text.lines().any(|line| {
+            let trimmed = line.trim();
+            !trimmed.is_empty() && !trimmed.starts_with('#') && !trimmed.starts_with("@revoked")
+        });
+        if found {
+            return true;
+        }
+    }
+    false
+}
+
+/// Asks `ssh-keygen -F` about each user `known_hosts` file the alias names.
+/// `Err` is a disagreeing key; the files may hash their host fields, which is
+/// why this asks the tool rather than reading lines.
+fn check_user_files(
+    env: &SshEnv,
+    config_stdout: &[u8],
+    host: &str,
+    port: &str,
+    key: &ScannedKey,
+) -> Result<UserRecord, RunnerRefusal> {
+    let keygen = sibling(env, "ssh-keygen");
+    let files = user_known_hosts_files(env, config_stdout);
     if files.is_empty() {
         return Ok(UserRecord::Clear);
     }
@@ -781,6 +836,68 @@ mod tests {
     fn a_scan_refusal_tells_the_person_to_paste_the_key() {
         let why = scan_refusal(b"user u\nproxyjump bastion\n").unwrap();
         assert!(why.contains("Paste its public key"), "{why}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn known_hosts_has_entry_uses_local_ssh_keygen_without_revoked_false_positives() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::TempDir::new().unwrap();
+        let fake_ssh = dir.path().join("ssh");
+        std::fs::write(&fake_ssh, "#!/bin/sh\nexit 1\n").unwrap();
+        std::fs::set_permissions(&fake_ssh, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let fake_keygen = dir.path().join("ssh-keygen");
+        std::fs::write(
+            &fake_keygen,
+            "#!/bin/sh\n# Minimal fake ssh-keygen -F <entry> -f <file>\nentry=$2\nfile=$4\ngrep -F \"$entry \" \"$file\"\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(&fake_keygen, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let kh = dir.path().join("known_hosts");
+        std::fs::write(
+            &kh,
+            format!(
+                "present.example ssh-ed25519 {KEY}\n\
+                 @revoked revoked.example ssh-ed25519 {OTHER}\n"
+            ),
+        )
+        .unwrap();
+
+        let env = SshEnv {
+            ssh: fake_ssh,
+            config_file: None,
+            known_hosts_file: None,
+            control_dir: None,
+        };
+        let config = format!("userknownhostsfile {}\n", kh.display());
+
+        assert!(known_hosts_has_entry(
+            &env,
+            config.as_bytes(),
+            "present.example",
+            "22"
+        ));
+        assert!(!known_hosts_has_entry(
+            &env,
+            config.as_bytes(),
+            "missing.example",
+            "22"
+        ));
+        assert!(!known_hosts_has_entry(
+            &env,
+            config.as_bytes(),
+            "revoked.example",
+            "22"
+        ));
+        assert!(!known_hosts_has_entry(
+            &env,
+            config.as_bytes(),
+            "-oProxyCommand=x",
+            "22"
+        ));
     }
 }
 

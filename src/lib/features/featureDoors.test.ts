@@ -193,6 +193,7 @@ describe("reconcileDisabled", () => {
 describe("hand-added palette doors follow their view", () => {
   it.each([
     ["history:head-moves", "view:history"],
+    ["history:agent-ops", "view:history"],
     ["history:suspects", "view:history"],
     ["code:search", "view:code"],
     ["code:blame", "view:code"],

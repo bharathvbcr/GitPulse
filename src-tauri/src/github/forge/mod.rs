@@ -22,9 +22,10 @@ use crate::github::{
 use crate::ipc_error::CommandError;
 use http::{header, HeaderValue, Method};
 use serde::{Deserialize, Serialize};
-use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
+use std::sync::{Arc, OnceLock};
 use std::time::Duration;
-use url::Url;
+use url::{Host, Url};
 use zeroize::Zeroizing;
 
 /// Hard response cap for forge and tracker JSON API calls (512 KiB).
@@ -1424,11 +1425,15 @@ pub fn load_non_github_forge_context(repo: &ForgeRepoRef) -> GitHubContext {
 }
 
 /// Validates an API base URL against SSRF, requiring `https://`, no embedded credentials,
-/// and forbidding loopback, private RFC1918/ULA, link-local, and cloud metadata hosts.
+/// and forbidding loopback, private RFC1918/ULA, link-local, transition, and cloud metadata hosts.
 pub fn validate_https_api_base(raw_url: &str) -> Result<Url, CommandError> {
     let parsed = Url::parse(raw_url.trim())
         .map_err(|e| CommandError::from(format!("Invalid API URL: {e}")))?;
+    validate_parsed_https_url(&parsed)?;
+    Ok(parsed)
+}
 
+fn validate_parsed_https_url(parsed: &Url) -> Result<(), CommandError> {
     if parsed.scheme() != "https" {
         return Err(CommandError::from(
             "Forge and tracker API endpoints must use https://",
@@ -1439,63 +1444,139 @@ pub fn validate_https_api_base(raw_url: &str) -> Result<Url, CommandError> {
             "API URL must not embed credentials in userinfo",
         ));
     }
-    let Some(host) = parsed.host_str() else {
-        return Err(CommandError::from("API URL must include a host"));
-    };
-    if is_disallowed_ssrf_host(host) {
-        return Err(CommandError::from(format!(
-            "Refusing private, loopback, or metadata API host '{host}'"
-        )));
+    match parsed.host() {
+        Some(Host::Domain(domain)) => {
+            if is_disallowed_ssrf_host(domain) {
+                return Err(CommandError::from(
+                    "Refusing private, loopback, or metadata API host",
+                ));
+            }
+        }
+        Some(Host::Ipv4(v4)) => {
+            if is_disallowed_ipv4(v4) {
+                return Err(CommandError::from(
+                    "Refusing private, loopback, or metadata API host",
+                ));
+            }
+        }
+        Some(Host::Ipv6(v6)) => {
+            if is_disallowed_ipv6(v6) {
+                return Err(CommandError::from(
+                    "Refusing private, loopback, or metadata API host",
+                ));
+            }
+        }
+        None => {
+            return Err(CommandError::from("API URL must include a host"));
+        }
     }
-    Ok(parsed)
+    Ok(())
 }
 
-fn is_disallowed_ssrf_host(host: &str) -> bool {
-    let lower = host.trim_matches(['[', ']']).to_ascii_lowercase();
-    if lower == "localhost"
+/// Returns `true` when `host` is lexically a loopback, local, internal/metadata domain,
+/// empty after stripping trailing dots, or a disallowed IP literal.
+pub(crate) fn is_disallowed_ssrf_host(host: &str) -> bool {
+    let lower = host
+        .trim_matches(['[', ']'])
+        .trim_end_matches('.')
+        .to_ascii_lowercase();
+    if lower.is_empty()
+        || lower == "localhost"
         || lower.ends_with(".localhost")
         || lower.ends_with(".local")
-        || (lower.ends_with(".internal") && lower.contains("metadata"))
-        || lower == "metadata.google.internal"
+        || lower.ends_with(".internal")
     {
         return true;
     }
     if let Ok(ip) = lower.parse::<IpAddr>() {
-        return match ip {
-            IpAddr::V4(v4) => is_disallowed_ipv4(v4),
-            IpAddr::V6(v6) => is_disallowed_ipv6(v6),
-        };
+        return is_disallowed_ip(ip);
     }
     false
 }
 
-fn is_disallowed_ipv4(ip: Ipv4Addr) -> bool {
+/// Returns `true` when `ip` falls in any loopback, private, link-local, metadata,
+/// reserved, or IPv6 transition range that outbound forge/tracker requests must never reach.
+pub(crate) fn is_disallowed_ip(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(v4) => is_disallowed_ipv4(v4),
+        IpAddr::V6(v6) => is_disallowed_ipv6(v6),
+    }
+}
+
+pub(crate) fn is_disallowed_ipv4(ip: Ipv4Addr) -> bool {
+    let octets = ip.octets();
     ip.is_loopback()
         || ip.is_private()
         || ip.is_link_local()
         || ip.is_broadcast()
         || ip.is_unspecified()
         || ip.is_multicast()
-        || (ip.octets()[0] == 100 && (ip.octets()[1] & 0b1100_0000) == 0b0100_0000)
+        || octets[0] == 0
+        || (octets[0] == 100 && (octets[1] & 0b1100_0000) == 0b0100_0000)
+        || (octets[0] == 192 && octets[1] == 0 && octets[2] == 0)
+        || (octets[0] == 192 && octets[1] == 0 && octets[2] == 2)
+        || (octets[0] == 198 && (octets[1] & 0xfe) == 18)
+        || (octets[0] == 198 && octets[1] == 51 && octets[2] == 100)
+        || (octets[0] == 203 && octets[1] == 0 && octets[2] == 113)
+        || octets[0] >= 240
 }
 
-fn is_disallowed_ipv6(ip: Ipv6Addr) -> bool {
+pub(crate) fn is_disallowed_ipv6(ip: Ipv6Addr) -> bool {
     if let Some(v4) = ip.to_ipv4_mapped() {
         return is_disallowed_ipv4(v4);
     }
-    let seg0 = ip.segments()[0];
+    let segs = ip.segments();
+    // Deprecated IPv4-compatible `::/96` (also covers `::` and `::1`).
+    if segs[0] == 0 && segs[1] == 0 && segs[2] == 0 && segs[3] == 0 && segs[4] == 0 && segs[5] == 0
+    {
+        return true;
+    }
+    // SIIT IPv4-translated `::ffff:0:0/96`.
+    if segs[0] == 0
+        && segs[1] == 0
+        && segs[2] == 0
+        && segs[3] == 0
+        && segs[4] == 0xffff
+        && segs[5] == 0
+    {
+        return true;
+    }
+    // 6to4 `2002::/16`.
+    if segs[0] == 0x2002 {
+        return true;
+    }
+    // Teredo `2001::/32`.
+    if segs[0] == 0x2001 && segs[1] == 0x0000 {
+        return true;
+    }
+    // NAT64 well-known `64:ff9b::/96` (covered by `/64`) and local-use `64:ff9b:1::/48`.
+    if (segs[0] == 0x0064 && segs[1] == 0xff9b && segs[2] == 0 && segs[3] == 0)
+        || (segs[0] == 0x0064 && segs[1] == 0xff9b && segs[2] == 1)
+    {
+        return true;
+    }
+    // Documentation `2001:db8::/32` and discard-only `100::/64`.
+    if (segs[0] == 0x2001 && segs[1] == 0x0db8)
+        || (segs[0] == 0x0100 && segs[1] == 0 && segs[2] == 0 && segs[3] == 0)
+    {
+        return true;
+    }
     ip.is_loopback()
         || ip.is_unspecified()
         || ip.is_multicast()
-        || (seg0 & 0xfe00) == 0xfc00
-        || (seg0 & 0xffc0) == 0xfe80
+        || (segs[0] & 0xfe00) == 0xfc00
+        || (segs[0] & 0xffc0) == 0xfe80
+        || (segs[0] & 0xffc0) == 0xfec0
 }
 
-fn is_valid_forge_host(host: &str) -> bool {
+pub(super) fn is_valid_forge_host(host: &str) -> bool {
     !host.is_empty()
         && host.len() <= MAX_COMPONENT_LEN
         && !host.starts_with('-')
+        && !host.ends_with('-')
         && !host.starts_with('.')
+        && !host.ends_with('.')
+        && !host.contains("..")
         && !host.contains(':')
         && host
             .bytes()
@@ -1581,6 +1662,7 @@ pub(crate) fn forge_http_request_with_accept(
     headers: &[(&str, &str, bool)],
     json_body: Option<&serde_json::Value>,
 ) -> Result<ForgeHttpResponse, CommandError> {
+    validate_parsed_https_url(&url)?;
     let client = forge_http_client()?;
 
     let mut req = client.request(method, url).header(header::ACCEPT, accept);
@@ -1643,14 +1725,74 @@ pub(crate) fn forge_http_request_with_accept(
     }
 }
 
-/// The forge HTTP client: no redirects, no proxy, bounded timeouts, and the relay's rustls
-/// config. A TLS config reqwest cannot use is an error here, not a silent fallback.
+/// DNS resolver for outbound forge and tracker requests that rejects any lookup whose
+/// hostname is lexically disallowed or whose resolved addresses contain any disallowed IP.
+#[derive(Debug, Default, Clone, Copy)]
+struct SsrfSafeResolver;
+
+fn validate_resolved_addrs(
+    addrs: &[SocketAddr],
+) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+    if addrs.is_empty() {
+        return Err(Box::new(std::io::Error::new(
+            std::io::ErrorKind::AddrNotAvailable,
+            "DNS lookup failed",
+        )));
+    }
+    if addrs.iter().any(|addr| is_disallowed_ip(addr.ip())) {
+        return Err(Box::new(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            "Blocked destination address",
+        )));
+    }
+    Ok(())
+}
+
+impl reqwest::dns::Resolve for SsrfSafeResolver {
+    fn resolve(&self, name: reqwest::dns::Name) -> reqwest::dns::Resolving {
+        let host = name.as_str().to_string();
+        Box::pin(async move {
+            if is_disallowed_ssrf_host(&host) {
+                return Err(Box::new(std::io::Error::new(
+                    std::io::ErrorKind::PermissionDenied,
+                    "Blocked destination host",
+                ))
+                    as Box<dyn std::error::Error + Send + Sync>);
+            }
+            let resolved: Vec<SocketAddr> = tokio::net::lookup_host((host.as_str(), 0))
+                .await
+                .map_err(|_| {
+                    Box::new(std::io::Error::other("DNS lookup failed"))
+                        as Box<dyn std::error::Error + Send + Sync>
+                })?
+                .collect();
+            validate_resolved_addrs(&resolved)?;
+            let addrs: reqwest::dns::Addrs = Box::new(resolved.into_iter());
+            Ok(addrs)
+        })
+    }
+}
+
+static FORGE_HTTP_CLIENT: OnceLock<reqwest::Client> = OnceLock::new();
+
+/// The pooled forge HTTP client: SSRF-safe DNS resolver, no redirects, no proxy, bounded
+/// timeouts, and the relay's rustls config. Cached in a `OnceLock` so repeated forge and
+/// tracker calls share connection pooling and TLS sessions.
 fn forge_http_client() -> Result<reqwest::Client, CommandError> {
     crate::offline::ensure_online("contact remote forge")?;
+    if let Some(client) = FORGE_HTTP_CLIENT.get() {
+        return Ok(client.clone());
+    }
+    let client = build_forge_http_client()?;
+    Ok(FORGE_HTTP_CLIENT.get_or_init(|| client).clone())
+}
+
+fn build_forge_http_client() -> Result<reqwest::Client, CommandError> {
     let tls = crate::remote::tunnel::relay_tls_client_config()
         .map_err(|e| CommandError::from(format!("Cannot set up TLS for forge requests: {e}")))?;
     reqwest::Client::builder()
         .use_preconfigured_tls(rustls::ClientConfig::clone(&tls))
+        .dns_resolver(Arc::new(SsrfSafeResolver))
         .https_only(true)
         .redirect(reqwest::redirect::Policy::none())
         .no_proxy()
@@ -1828,12 +1970,22 @@ origin\thttps://github.com/attacker/fake.git (push)
     #[test]
     fn ssrf_validator_rejects_http_private_loopback_and_metadata_hosts() {
         assert!(validate_https_api_base("https://gitlab.com/api/v4").is_ok());
+        assert!(validate_https_api_base("https://[2606:4700:4700::1111]/api/v4").is_ok());
+        assert!(validate_https_api_base("https://[2001:4860:4860::8888]/api/v4").is_ok());
         assert!(validate_https_api_base("http://gitlab.com/api/v4").is_err());
         assert!(validate_https_api_base("https://127.0.0.1/api/v4").is_err());
         assert!(validate_https_api_base("https://169.254.169.254/latest/meta-data").is_err());
         assert!(validate_https_api_base("https://10.0.0.5/api/v4").is_err());
         assert!(validate_https_api_base("https://localhost/api/v4").is_err());
+        assert!(validate_https_api_base("https://localhost.:443/api/v4").is_err());
+        assert!(validate_https_api_base("https://metadata.google.internal./latest").is_err());
         assert!(validate_https_api_base("https://[::1]/api/v4").is_err());
+        assert!(validate_https_api_base("https://[::ffff:127.0.0.1]/api/v4").is_err());
+        assert!(validate_https_api_base("https://[64:ff9b::127.0.0.1]/api/v4").is_err());
+        assert!(validate_https_api_base("https://[64:ff9b:1::1]/api/v4").is_err());
+        assert!(validate_https_api_base("https://[::ffff:0:127.0.0.1]/api/v4").is_err());
+        assert!(validate_https_api_base("https://[2002:7f00:1::]/api/v4").is_err());
+        assert!(validate_https_api_base("https://[2001::1]/api/v4").is_err());
         assert!(validate_https_api_base("https://user:pass@gitlab.com/api/v4").is_err());
     }
 
@@ -1981,5 +2133,107 @@ origin\thttps://github.com/attacker/fake.git (push)
                 "acme/web",
             ]
         );
+    }
+
+    #[test]
+    fn validate_resolved_addrs_rejects_dual_record_or_empty_answers() {
+        let public_v4: SocketAddr = "93.184.216.34:443".parse().unwrap();
+        let public_v6: SocketAddr = "[2606:4700:4700::1111]:443".parse().unwrap();
+        let loopback_v4: SocketAddr = "127.0.0.1:443".parse().unwrap();
+        let loopback_v6: SocketAddr = "[::1]:443".parse().unwrap();
+        let metadata_v4: SocketAddr = "169.254.169.254:443".parse().unwrap();
+        let nat64_v6: SocketAddr = "[64:ff9b::127.0.0.1]:443".parse().unwrap();
+
+        assert!(validate_resolved_addrs(&[public_v4, public_v6]).is_ok());
+        assert!(validate_resolved_addrs(&[]).is_err());
+        assert!(validate_resolved_addrs(&[public_v4, loopback_v4]).is_err());
+        assert!(validate_resolved_addrs(&[public_v4, loopback_v6]).is_err());
+        assert!(validate_resolved_addrs(&[public_v4, metadata_v4]).is_err());
+        assert!(validate_resolved_addrs(&[public_v6, nat64_v6]).is_err());
+    }
+
+    #[test]
+    fn ssrf_safe_resolver_rejects_loopback_lookups() {
+        use reqwest::dns::{Name, Resolve};
+        use std::str::FromStr;
+
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("build tokio runtime");
+        let resolver = SsrfSafeResolver;
+
+        rt.block_on(async {
+            for host in [
+                "localhost",
+                "localhost.",
+                "127.0.0.1",
+                "metadata.google.internal.",
+            ] {
+                let name = Name::from_str(host).expect("valid dns name");
+                assert!(
+                    resolver.resolve(name).await.is_err(),
+                    "SsrfSafeResolver must reject {host}"
+                );
+            }
+        });
+    }
+
+    #[test]
+    fn jira_and_gitlab_ssrf_attempts_trigger_zero_loopback_connections() {
+        let v4_listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind v4 loopback");
+        v4_listener.set_nonblocking(true).expect("v4 nonblocking");
+        let v4_port = v4_listener.local_addr().unwrap().port();
+
+        let v6_listener = std::net::TcpListener::bind(format!("[::1]:{v4_port}")).ok();
+        if let Some(ref l) = v6_listener {
+            l.set_nonblocking(true).expect("v6 nonblocking");
+        }
+
+        // Jira SSRF attempts with trailing dot, IPv4 loopback, and IPv6 transition ranges.
+        for bad_base in [
+            format!("https://localhost.:{v4_port}"),
+            format!("https://127.0.0.1:{v4_port}"),
+            format!("https://[::1]:{v4_port}"),
+            format!("https://[64:ff9b::127.0.0.1]:{v4_port}"),
+            format!("https://[::ffff:0:127.0.0.1]:{v4_port}"),
+        ] {
+            assert!(
+                trackers::fetch_jira_issues(&bad_base, "project = TEST", None, 10).is_err(),
+                "fetch_jira_issues must reject {bad_base}"
+            );
+        }
+
+        // GitLab SSRF attempts with unvalidated repo.host values (port, trailing dot, loopback).
+        let provider = gitlab::GitLabProvider::new();
+        for bad_host in [
+            format!("localhost.:{v4_port}"),
+            "localhost.".to_string(),
+            format!("127.0.0.1:{v4_port}"),
+            format!("[::1]:{v4_port}"),
+        ] {
+            let repo = ForgeRepoRef {
+                kind: ForgeKind::GitLab,
+                host: bad_host.clone(),
+                owner: "acme".to_string(),
+                name: "app".to_string(),
+                full_path: "acme/app".to_string(),
+            };
+            assert!(
+                provider.list_pull_requests(&repo).is_err(),
+                "GitLabProvider::list_pull_requests must reject host {bad_host}"
+            );
+        }
+
+        assert!(
+            matches!(v4_listener.accept(), Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock),
+            "IPv4 loopback listener must accept 0 connections"
+        );
+        if let Some(ref l) = v6_listener {
+            assert!(
+                matches!(l.accept(), Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock),
+                "IPv6 loopback listener must accept 0 connections"
+            );
+        }
     }
 }

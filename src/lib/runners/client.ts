@@ -53,6 +53,45 @@ export interface RunnerView {
   sessions: number;
 }
 
+export interface DiscoveredSshHost {
+  alias: string;
+  hostname: string | null;
+  user: string | null;
+  port: number | null;
+  proxy_jump: string | null;
+  registered: boolean;
+  registered_runner_id: string | null;
+  registered_runner_label: string | null;
+}
+
+export interface DiscoveredTailscalePeer {
+  alias: string;
+  hostname: string;
+  dns_name: string | null;
+  tailscale_ips: string[];
+  os: string | null;
+  online: boolean;
+  registered: boolean;
+  registered_runner_id: string | null;
+  registered_runner_label: string | null;
+}
+
+export interface DiscoveredHosts {
+  ssh_hosts: DiscoveredSshHost[];
+  ssh_truncated: boolean;
+  tailscale_available: boolean;
+  tailscale_note: string | null;
+  tailscale_peers: DiscoveredTailscalePeer[];
+}
+
+/** Advisory local SSH config preflight for an `~/.ssh/config` host alias. */
+export interface RunnerAliasPreflight {
+  host: string;
+  port: string;
+  known_hosts_present: boolean;
+  scan_blocked_reason: string | null;
+}
+
 export interface RunnerSession {
   id: string;
   runner_id: string;
@@ -102,6 +141,26 @@ export interface ReviewedFile {
   new_mode: string;
 }
 
+export interface RunnerSecretFinding {
+  path: string;
+  line: number | null;
+  reason: string;
+}
+
+export interface RunnerQuarantineEntry {
+  id: string;
+  lane: string;
+  quarantine_ref: string;
+  tip_oid: string;
+}
+
+export interface RunnerQuarantineAcceptOutcome {
+  branch: string;
+  before_oid: string | null;
+  after_oid: string;
+  created: boolean;
+}
+
 export interface SnapshotReview {
   id: string;
   lane: string;
@@ -111,6 +170,44 @@ export interface SnapshotReview {
   files: ReviewedFile[];
   files_total: number;
   files_truncated: boolean;
+  diff: string;
+  diff_truncated: boolean;
+  secrets: RunnerSecretFinding[];
+  secrets_scan_incomplete: string | null;
+  diverged: boolean;
+  divergence_note?: string | null;
+}
+
+export interface SnapshotFilePage {
+  quarantine_ref: string;
+  merge_base: string;
+  offset: number;
+  limit: number;
+  files: ReviewedFile[];
+  files_total: number;
+  has_more: boolean;
+}
+
+export type BootstrapTool = "waylode_ptyd" | "devmap";
+export type BootstrapTrigger = "user_consented" | "background_reconnect";
+
+export type BootstrapFallback = { kind: "tmux"; tmux_path: string };
+
+export interface BootstrapOutcome {
+  tool: BootstrapTool;
+  target_triple: string;
+  remote_binary_path: string;
+  expected_sha256: string;
+  fallback: BootstrapFallback;
+}
+
+export interface IncrementalSyncResult {
+  session_id: string;
+  head: string;
+  tree: string;
+  changed: boolean;
+  checkpoint_ref: string | null;
+  review: SnapshotReview | null;
 }
 
 export interface CloudVmView {
@@ -129,12 +226,27 @@ export interface CloudVmView {
   ungated: boolean;
 }
 
+export interface CloudPreflightCheck {
+  id: string;
+  label: string;
+  passed: boolean;
+  detail: string;
+  hint: string | null;
+}
+
+export interface CloudPreflight {
+  ready: boolean;
+  helper_path: string | null;
+  checks: CloudPreflightCheck[];
+}
+
 export interface ProvisionBudgetView {
   cap_set: boolean;
   monthly_cap_cents: number;
   current_spend_cents: number;
   remaining_cents: number;
   vms: CloudVmView[];
+  preflight: CloudPreflight;
 }
 
 export interface TeardownOutcome {
@@ -160,6 +272,7 @@ export interface CloudVmsConfigInput {
   profile: string;
   owner_tag: string;
   monthly_budget_cap_cents: number;
+  helper_path?: string | null;
   identity_file?: string | null;
   user?: string | null;
   arch?: string | null;
@@ -177,6 +290,7 @@ export interface CloudVmsConfigView {
   profile: string;
   owner_tag: string;
   monthly_budget_cap_cents: number;
+  helper_path?: string;
   identity_file?: string;
   user?: string;
   arch?: string;
@@ -187,15 +301,146 @@ export interface CloudVmsConfigView {
   max_lifetime_s?: number;
 }
 
-/** Validates an out-of-band pinned SSH host key (`<type> <base64>`), rejecting empty/control input. */
+/** Verification modes supported by the Add Runner form (all zero-TOFU). */
+export const HOST_KEY_MODES = ["auto", "key", "ca"] as const;
+export type HostKeyMode = (typeof HOST_KEY_MODES)[number];
+
+/** Plain public-key types accepted by `parse_host_ca` in `src-tauri/src/runner/hostkey.rs`. */
+const HOST_CA_KEY_TYPES = new Set([
+  "ssh-ed25519",
+  "ecdsa-sha2-nistp256",
+  "ecdsa-sha2-nistp384",
+  "ecdsa-sha2-nistp521",
+  "ssh-rsa",
+]);
+
+function isPlainHostKeyType(token: string | undefined): token is string {
+  return Boolean(
+    token && (token.startsWith("ssh-") || token.startsWith("ecdsa-")) && !token.includes("-cert-"),
+  );
+}
+
+function isBase64Token(token: string | undefined): boolean {
+  return Boolean(token && /^[A-Za-z0-9+/=]+$/.test(token));
+}
+
+/**
+ * Validates an out-of-band pinned SSH host public key line before sending it
+ * to `cmd_runner_add`. Accepts both `<type> <base64> [comment]` and the
+ * three-token `<host> <type> <base64> [comment]` form from `ssh-keyscan` or
+ * `known_hosts`, while rejecting `-cert-` types, `@` markers and control
+ * characters, mirroring `parse_pasted_key` in `src-tauri/src/runner/hostkey.rs`.
+ */
 export function isValidHostPublicKeyFormat(raw: string): boolean {
   const key = raw.trim();
-  if (!key || key.length > 4096 || /[\u0000-\u001f\u007f]/.test(key)) return false;
+  if (!key || key.length > 4096 || /[\u0000-\u001f\u007f-\u009f]/.test(key)) return false;
   const parts = key.split(/\s+/);
   if (parts.length < 2) return false;
-  const [kind, b64] = parts;
-  if (!kind || (!kind.startsWith("ssh-") && !kind.startsWith("ecdsa-"))) return false;
+  if (isPlainHostKeyType(parts[0])) {
+    return isBase64Token(parts[1]);
+  }
+  if (parts.length >= 3 && !parts[0]!.startsWith("@") && isPlainHostKeyType(parts[1])) {
+    return isBase64Token(parts[2]);
+  }
+  return false;
+}
+
+/**
+ * Validates a literal-host `@cert-authority <host> <type> <base64> [comment]`
+ * line before sending it to `cmd_runner_add`. Rejects wildcards, lists,
+ * negations, hashed hosts, `-cert-` types, and control characters, mirroring
+ * `parse_host_ca` in `src-tauri/src/runner/hostkey.rs`.
+ */
+export function isValidHostCaLineFormat(raw: string): boolean {
+  const line = raw.trim();
+  if (!line || line.length > 2048 || /[\u0000-\u001f\u007f-\u009f]/.test(line)) return false;
+  const parts = line.split(/\s+/);
+  if (parts.length < 4) return false;
+  const [marker, pattern, keyType, b64] = parts;
+  if (marker !== "@cert-authority") return false;
+  if (!pattern || /[,!*?|]/.test(pattern)) return false;
+  if (!keyType || !HOST_CA_KEY_TYPES.has(keyType)) return false;
   return Boolean(b64 && /^[A-Za-z0-9+/=]+$/.test(b64));
+}
+
+/**
+ * Splits the Runners panel host-key field into the `hostPublicKey` and
+ * `hostCaLine` arguments expected by `addRunner`: blank input passes `null`
+ * for both (triggering `ssh-keyscan` + native SHA-256 fingerprint confirmation),
+ * `@cert-authority ...` routes to `hostCaLine`, and plain or host-prefixed keys
+ * route to `hostPublicKey`.
+ */
+export function routeAddRunnerHostKey(raw: string): {
+  hostPublicKey: string | null;
+  hostCaLine: string | null;
+} {
+  const trimmed = raw.trim();
+  if (!trimmed) return { hostPublicKey: null, hostCaLine: null };
+  if (trimmed.split(/\s+/)[0] === "@cert-authority") {
+    return { hostPublicKey: null, hostCaLine: trimmed };
+  }
+  return { hostPublicKey: trimmed, hostCaLine: null };
+}
+
+/**
+ * Detects a backend `hostkey::scan_refusal` error for `ProxyJump` or
+ * `ProxyCommand` hosts so the Add Runner form can offer a one-click switch to
+ * Paste host key mode.
+ */
+export function isProxyScanRefusal(message: string | null | undefined): boolean {
+  if (!message) return false;
+  return /\bproxy(?:jump|command)\b/i.test(message) && /key scan|cannot fetch|paste its public key/i.test(message);
+}
+
+export interface AddRunnerInput {
+  alias: string;
+  label: string;
+  mode: HostKeyMode;
+  hostKey: string;
+  hostCaLine: string;
+}
+
+export type AddRunnerPrepared =
+  | {
+      ok: true;
+      alias: string;
+      label: string | null;
+      hostPublicKey: string | null;
+      hostCaLine: string | null;
+    }
+  | { ok: false; error: string };
+
+/**
+ * Validates Add Runner form inputs and enforces mutual exclusion between
+ * `hostPublicKey` and `hostCaLine` so switching modes never sends both pins
+ * to `cmd_runner_add`.
+ */
+export function prepareAddRunnerInput(input: AddRunnerInput): AddRunnerPrepared {
+  if (!input.alias.trim()) {
+    return { ok: false, error: "Enter an ~/.ssh/config Host alias." };
+  }
+  const label = input.label || null;
+  if (input.mode === "auto") {
+    return { ok: true, alias: input.alias, label, hostPublicKey: null, hostCaLine: null };
+  }
+  if (input.mode === "key") {
+    if (!isValidHostPublicKeyFormat(input.hostKey)) {
+      return {
+        ok: false,
+        error:
+          "Enter a valid SSH host public key (<type> <base64> or <host> <type> <base64>) — Waylode never trusts on first connection (no TOFU).",
+      };
+    }
+    return { ok: true, alias: input.alias, label, hostPublicKey: input.hostKey, hostCaLine: null };
+  }
+  if (!isValidHostCaLineFormat(input.hostCaLine)) {
+    return {
+      ok: false,
+      error:
+        "Enter a literal-host @cert-authority line (@cert-authority <host> <type> <base64>, no wildcards or lists) — Waylode never trusts on first connection (no TOFU).",
+    };
+  }
+  return { ok: true, alias: input.alias, label, hostPublicKey: null, hostCaLine: input.hostCaLine };
 }
 
 export function formatCentsUsd(cents: number): string {
@@ -217,6 +462,17 @@ export function getRunnerStatus(): Promise<RunnerStatus> {
 
 export function listRunners(): Promise<RunnerView[]> {
   return invoke<RunnerView[]>("cmd_runner_list");
+}
+
+export function discoverRunnerHosts(): Promise<DiscoveredHosts> {
+  return invoke<DiscoveredHosts>("cmd_runner_discover_hosts");
+}
+
+/** Inspects `~/.ssh/config` and `known_hosts` locally without connecting or scanning. */
+export function preflightRunnerAlias(alias: string): Promise<RunnerAliasPreflight> {
+  return invoke<RunnerAliasPreflight>("cmd_runner_preflight_alias", {
+    alias: alias.trim(),
+  });
 }
 
 export function addRunner(
@@ -497,6 +753,76 @@ export function stopRunnerSession(sessionId: string): Promise<StopOutcome> {
 
 export function bringBackRunnerSession(sessionId: string): Promise<SnapshotReview> {
   return invoke<SnapshotReview>("cmd_runner_bring_back", { sessionId });
+}
+
+export function syncRunnerSessionIncremental(
+  sessionId: string,
+  pullCheckpoint = false,
+): Promise<IncrementalSyncResult> {
+  return invoke<IncrementalSyncResult>("cmd_runner_sync_incremental", {
+    sessionId,
+    pullCheckpoint,
+  });
+}
+
+export function listQuarantineReviewFilesPage(params: {
+  repoPath: string;
+  mergeBase: string;
+  quarantineRef: string;
+  offset: number;
+  limit: number;
+}): Promise<SnapshotFilePage> {
+  return invoke<SnapshotFilePage>("cmd_runner_review_files_page", {
+    repoPath: params.repoPath,
+    mergeBase: params.mergeBase,
+    quarantineRef: params.quarantineRef,
+    offset: params.offset,
+    limit: params.limit,
+  });
+}
+
+export function bootstrapRunnerHelper(params: {
+  runnerId: string;
+  tool: BootstrapTool;
+  version: string;
+  expectedSha256: string;
+  binaryPath: string;
+  installDir?: string | null;
+  trigger: BootstrapTrigger;
+}): Promise<BootstrapOutcome> {
+  return invoke<BootstrapOutcome>("cmd_runner_bootstrap_helper", {
+    runnerId: params.runnerId,
+    tool: params.tool,
+    version: params.version,
+    expectedSha256: params.expectedSha256,
+    binaryPath: params.binaryPath,
+    installDir: params.installDir ?? null,
+    trigger: params.trigger,
+  });
+}
+
+export function listRunnerQuarantine(repoPath: string): Promise<RunnerQuarantineEntry[]> {
+  return invoke<RunnerQuarantineEntry[]>("cmd_runner_quarantine_list", { repoPath });
+}
+
+export function reviewRunnerQuarantine(repoPath: string, id: string): Promise<SnapshotReview> {
+  return invoke<SnapshotReview>("cmd_runner_quarantine_review", { repoPath, id });
+}
+
+export function acceptRunnerQuarantine(
+  repoPath: string,
+  id: string,
+  branch: string,
+): Promise<RunnerQuarantineAcceptOutcome> {
+  return invoke<RunnerQuarantineAcceptOutcome>("cmd_runner_quarantine_accept", {
+    repoPath,
+    id,
+    branch,
+  });
+}
+
+export function rejectRunnerQuarantine(repoPath: string, id: string): Promise<void> {
+  return invoke<void>("cmd_runner_quarantine_reject", { repoPath, id });
 }
 
 export function cleanupRunnerSession(sessionId: string): Promise<void> {

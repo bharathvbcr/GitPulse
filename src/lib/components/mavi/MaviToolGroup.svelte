@@ -21,6 +21,10 @@
     root,
     activity = null,
     defaultExpanded = false,
+    expanded: controlledExpanded,
+    onToggleExpanded,
+    openCall: controlledOpenCall,
+    onToggleCall,
     onOpenFile,
   }: {
     tools: readonly ToolItem[];
@@ -31,12 +35,20 @@
     root: string | null;
     activity?: string | null;
     defaultExpanded?: boolean;
+    /** Controlled expansion state (lifted into MaviTimeline to survive virtual unmounts). */
+    expanded?: boolean;
+    onToggleExpanded?: (next: boolean) => void;
+    /** Controlled expanded tool call ID (lifted into MaviTimeline to survive virtual unmounts). */
+    openCall?: string | null;
+    onToggleCall?: (callId: string | null) => void;
     onOpenFile: (path: string) => void;
   } = $props();
 
   let userToggled = false;
-  let expanded = $state(untrack(() => defaultExpanded));
-  let openCall = $state<string | null>(null);
+  let localExpanded = $state(untrack(() => defaultExpanded));
+  let localOpenCall = $state<string | null>(null);
+  let expanded = $derived(controlledExpanded !== undefined ? controlledExpanded : localExpanded);
+  let openCall = $derived(controlledOpenCall !== undefined ? controlledOpenCall : localOpenCall);
   let copiedCallId = $state<string | null>(null);
   let copyTimer: ReturnType<typeof setTimeout> | undefined;
 
@@ -46,12 +58,26 @@
 
   $effect(() => {
     const next = defaultExpanded;
-    if (!userToggled) expanded = next;
+    if (controlledExpanded === undefined && !userToggled) localExpanded = next;
   });
 
   function toggleGroup() {
-    userToggled = true;
-    expanded = !expanded;
+    const next = !expanded;
+    if (onToggleExpanded) {
+      onToggleExpanded(next);
+    } else {
+      userToggled = true;
+      localExpanded = next;
+    }
+  }
+
+  function toggleCall(callId: string) {
+    const next = openCall === callId ? null : callId;
+    if (onToggleCall) {
+      onToggleCall(next);
+    } else {
+      localOpenCall = next;
+    }
   }
 
   async function copyOutput(callId: string, text: string) {
@@ -121,7 +147,7 @@
           <button
             class="mavi-call-row rounded flex items-center gap-2 w-full text-left text-meta"
             aria-expanded={openCall === tool.id}
-            onclick={() => (openCall = openCall === tool.id ? null : tool.id)}
+            onclick={() => toggleCall(tool.id)}
           >
             <ChevronRight size={11} class="mavi-chevron shrink-0 text-faint {openCall === tool.id ? 'mavi-chevron-open' : ''}" aria-hidden="true" />
             <span class="mavi-tool-name font-medium text-textPrimary shrink-0">{tool.name}</span>

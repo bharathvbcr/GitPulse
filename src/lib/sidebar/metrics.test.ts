@@ -2,6 +2,7 @@ import { describe, expect, it } from "vitest";
 import {
   BRANCH_OVERSCAN,
   BRANCH_ROW_HEIGHT,
+  SECTION_PAGER_ROW_HEIGHT,
   SIDEBAR_COLLAPSED_WIDTH,
   SIDEBAR_DEFAULT_WIDTH,
   SIDEBAR_MAX_WIDTH,
@@ -9,6 +10,7 @@ import {
   SIDEBAR_RESIZE_STEP,
   branchRowHeight,
   clampSidebarWidth,
+  sidebarRowHeight,
 } from "./metrics";
 
 describe("branchRowHeight", () => {
@@ -25,6 +27,14 @@ describe("branchRowHeight", () => {
     expect(branchRowHeight(undefined as unknown as "spacious")).toBe(
       BRANCH_ROW_HEIGHT.spacious,
     );
+  });
+});
+
+describe("sidebarRowHeight section-pager", () => {
+  it("returns dedicated pager row heights per density", () => {
+    expect(sidebarRowHeight("section-pager", "spacious")).toBe(SECTION_PAGER_ROW_HEIGHT.spacious);
+    expect(sidebarRowHeight("section-pager", "compact")).toBe(SECTION_PAGER_ROW_HEIGHT.compact);
+    expect(SECTION_PAGER_ROW_HEIGHT.spacious).toBeGreaterThan(SECTION_PAGER_ROW_HEIGHT.compact);
   });
 });
 

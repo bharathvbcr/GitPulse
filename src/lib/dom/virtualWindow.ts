@@ -259,3 +259,248 @@ export class VariableHeightIndex {
     return ensureNonEmptyWindow({ start, end }, this.count, this.defaultRowHeight, viewportHeight);
   }
 }
+
+/**
+ * Maximum CSS spacer height in pixels. Browsers clamp element heights around
+ * 16M–33M px; capping at 10M px keeps million-row trees and 500k-line files
+ * smoothly scrollable without overflowing layout coordinates.
+ */
+export const MAX_VIRTUAL_SCROLL_HEIGHT = 10_000_000;
+
+export interface ScaledScrollGeometry {
+  /** Actual DOM spacer height in px (<= MAX_VIRTUAL_SCROLL_HEIGHT). */
+  spacerHeight: number;
+  /** Logical scroll offset in px corresponding to `domScrollTop`. */
+  logicalScrollTop: number;
+  /** True when logical height exceeded MAX_VIRTUAL_SCROLL_HEIGHT and scaling is active. */
+  scaled: boolean;
+}
+
+/**
+ * Maps a DOM `scrollTop` into logical scroll coordinates when
+ * `totalRows * rowHeight` exceeds `MAX_VIRTUAL_SCROLL_HEIGHT`.
+ */
+export function computeScaledScroll(
+  domScrollTop: number,
+  viewportHeight: number,
+  totalRows: number,
+  rowHeight: number,
+  maxScrollHeight: number = MAX_VIRTUAL_SCROLL_HEIGHT,
+): ScaledScrollGeometry {
+  if (!Number.isFinite(totalRows) || totalRows <= 0 || !Number.isFinite(rowHeight) || rowHeight <= 0) {
+    return { spacerHeight: 0, logicalScrollTop: 0, scaled: false };
+  }
+  const logicalHeight = totalRows * rowHeight;
+  if (!Number.isFinite(logicalHeight) || logicalHeight <= maxScrollHeight) {
+    const safeViewport = Number.isFinite(viewportHeight) && viewportHeight >= 0 ? viewportHeight : 0;
+    const clamped = clampScrollTop(domScrollTop, totalRows, rowHeight, safeViewport);
+    return { spacerHeight: logicalHeight, logicalScrollTop: clamped, scaled: false };
+  }
+  const safeViewport = Number.isFinite(viewportHeight) && viewportHeight > 0 ? viewportHeight : 0;
+  const maxDomScroll = Math.max(1, maxScrollHeight - safeViewport);
+  const safeDomScroll = Number.isFinite(domScrollTop) ? Math.max(0, Math.min(domScrollTop, maxDomScroll)) : 0;
+  const maxLogicalScroll = Math.max(0, logicalHeight - safeViewport);
+  const ratio = safeDomScroll / maxDomScroll;
+  return {
+    spacerHeight: maxScrollHeight,
+    logicalScrollTop: ratio * maxLogicalScroll,
+    scaled: true,
+  };
+}
+
+/**
+ * Computes the CSS `translate3d` Y offset for `win.start` inside a (possibly
+ * scaled) spacer so rendered rows sit at the exact visible pixel position.
+ */
+export function windowTranslateY(
+  winStart: number,
+  rowHeight: number,
+  domScrollTop: number,
+  geometry: ScaledScrollGeometry,
+): number {
+  if (!geometry.scaled) return winStart * rowHeight;
+  const safeDom = Number.isFinite(domScrollTop) ? Math.max(0, domScrollTop) : 0;
+  return Math.max(0, safeDom - (geometry.logicalScrollTop - winStart * rowHeight));
+}
+
+/**
+ * Converts a target row index into the DOM `scrollTop` that places it at
+ * `leadPx` below the top of the viewport, accounting for scroll scaling.
+ */
+export function rowIndexToScrollTop(
+  rowIndex: number,
+  totalRows: number,
+  rowHeight: number,
+  viewportHeight: number,
+  leadPx = 0,
+  maxScrollHeight: number = MAX_VIRTUAL_SCROLL_HEIGHT,
+): number {
+  if (!Number.isFinite(rowIndex) || totalRows <= 0 || rowHeight <= 0) return 0;
+  const logicalHeight = totalRows * rowHeight;
+  const targetLogical = Math.max(0, rowIndex * rowHeight - leadPx);
+  if (logicalHeight <= maxScrollHeight) {
+    return clampScrollTop(targetLogical, totalRows, rowHeight, Math.max(0, viewportHeight));
+  }
+  const safeViewport = Math.max(0, viewportHeight);
+  const maxLogicalScroll = Math.max(1, logicalHeight - safeViewport);
+  const maxDomScroll = Math.max(0, maxScrollHeight - safeViewport);
+  const ratio = Math.max(0, Math.min(1, targetLogical / maxLogicalScroll));
+  return ratio * maxDomScroll;
+}
+
+/**
+ * Builds a prefix-sum offset table of length `heights.length + 1` where
+ * `offsets[0] === 0`, `offsets[i]` is the top offset of row `i`, and
+ * `offsets[heights.length]` is the total content height. Non-finite or
+ * negative heights clamp to 0 so offsets stay monotonically non-decreasing.
+ */
+export function buildOffsets(heights: ArrayLike<number>): Float64Array {
+  const n = heights.length;
+  const offsets = new Float64Array(n + 1);
+  let sum = 0;
+  for (let i = 0; i < n; i++) {
+    const h = heights[i]!;
+    if (Number.isFinite(h) && h > 0) sum += h;
+    offsets[i + 1] = sum;
+  }
+  return offsets;
+}
+
+/**
+ * Clamps a scroll position to `[0, max(0, totalHeight - viewportHeight)]` for
+ * variable-height lists, failing closed to 0 on degenerate geometry.
+ */
+export function clampVariableScrollTop(
+  scrollTop: number,
+  totalHeight: number,
+  viewportHeight: number
+): number {
+  if (!Number.isFinite(scrollTop)) return 0;
+  const safeScrollTop = Math.max(0, scrollTop);
+  if (!Number.isFinite(totalHeight) || totalHeight <= 0) return 0;
+  if (!Number.isFinite(viewportHeight) || viewportHeight < 0) return 0;
+  const maxScroll = Math.max(0, totalHeight - viewportHeight);
+  return Math.min(safeScrollTop, maxScroll);
+}
+
+/**
+ * Binary-searches a prefix-sum offset table for the first row whose bottom
+ * (`offsets[i + 1]`) exceeds `offset`. Returns `totalRows` when `offset` is
+ * at or past the end of the list.
+ */
+export function findRowAtOffset(offsets: ArrayLike<number>, offset: number): number {
+  const totalRows = Math.max(0, offsets.length - 1);
+  if (totalRows <= 0 || !Number.isFinite(offset) || offset <= 0) return 0;
+  let lo = 0;
+  let hi = totalRows;
+  while (lo < hi) {
+    const mid = (lo + hi) >>> 1;
+    if (offsets[mid + 1]! <= offset) {
+      lo = mid + 1;
+    } else {
+      hi = mid;
+    }
+  }
+  return lo;
+}
+
+/**
+ * Pure windowing math for variable-row-height virtual lists using a prefix-sum
+ * offset table from `buildOffsets`. Mirrors `computeWindow`'s overscan and
+ * fail-closed semantics.
+ */
+export function computeVariableWindow(
+  offsets: ArrayLike<number>,
+  scrollTop: number,
+  viewportHeight: number,
+  overscan: number
+): VirtualWindow {
+  const totalRows = Math.max(0, offsets.length - 1);
+  if (totalRows <= 0 || !Number.isFinite(scrollTop)) {
+    return { start: 0, end: 0 };
+  }
+  const safeScrollTop = Math.max(0, scrollTop);
+  const scan =
+    overscan === Number.POSITIVE_INFINITY
+      ? totalRows
+      : Number.isFinite(overscan)
+        ? Math.max(0, Math.floor(overscan))
+        : 0;
+  const firstVisible = findRowAtOffset(offsets, safeScrollTop);
+  const start = Math.max(0, Math.min(firstVisible - scan, totalRows));
+  let lastVisibleExclusive = firstVisible;
+  if (Number.isFinite(viewportHeight) && viewportHeight > 0) {
+    const bottomOffset = safeScrollTop + viewportHeight;
+    let lo = firstVisible;
+    let hi = totalRows;
+    while (lo < hi) {
+      const mid = (lo + hi) >>> 1;
+      if (offsets[mid]! < bottomOffset) {
+        lo = mid + 1;
+      } else {
+        hi = mid;
+      }
+    }
+    lastVisibleExclusive = lo;
+  }
+  const end = Math.max(start, Math.min(totalRows, lastVisibleExclusive + scan));
+  return { start, end };
+}
+
+/**
+ * Variable-height counterpart to `ensureNonEmptyWindow`: when renderable
+ * content exists (positive total rows, total height, and viewport) but the
+ * computed window collapsed to empty, paint one real row instead of a blank pane.
+ */
+export function ensureNonEmptyVariableWindow(
+  win: VirtualWindow,
+  totalRows: number,
+  totalHeight: number,
+  viewportHeight: number
+): VirtualWindow {
+  if (
+    win.end > win.start ||
+    !Number.isFinite(totalRows) ||
+    totalRows <= 0 ||
+    totalRows > Number.MAX_SAFE_INTEGER ||
+    !Number.isFinite(totalHeight) ||
+    totalHeight <= 0 ||
+    !Number.isFinite(viewportHeight) ||
+    viewportHeight <= 0
+  ) {
+    return win;
+  }
+  const start = Math.max(0, Math.min(win.start, totalRows - 1));
+  const end = Math.min(totalRows, start + 1);
+  return end > start ? { start, end } : win;
+}
+
+export interface RowHeightChange {
+  readonly index: number;
+  readonly oldHeight: number;
+  readonly newHeight: number;
+}
+
+/**
+ * Computes the `scrollTop` adjustment needed to keep visible content anchored
+ * when mounted rows above the current viewport (`prevOffsets[index] < scrollTop`)
+ * change height while the reader is unpinned.
+ */
+export function computeAnchorDelta(
+  prevOffsets: ArrayLike<number>,
+  changes: readonly RowHeightChange[],
+  scrollTop: number
+): number {
+  if (!Number.isFinite(scrollTop) || scrollTop <= 0 || changes.length === 0) return 0;
+  const totalRows = Math.max(0, prevOffsets.length - 1);
+  let delta = 0;
+  for (const change of changes) {
+    if (change.index < 0 || change.index >= totalRows) continue;
+    if (!Number.isFinite(change.oldHeight) || !Number.isFinite(change.newHeight)) continue;
+    const rowTop = prevOffsets[change.index]!;
+    if (rowTop < scrollTop) {
+      delta += change.newHeight - change.oldHeight;
+    }
+  }
+  return delta;
+}

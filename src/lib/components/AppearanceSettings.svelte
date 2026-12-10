@@ -3,7 +3,12 @@
   import { themeStore, type ThemePreference } from "../stores/themeStore";
   import { interfaceStore } from "../stores/interfaceStore";
   import { hostPlatform } from "../stores/platformStore";
-  import { nativeRenderingBoot, nativeRenderingStatus, type FlagStatus } from "../desktop/nativeRendering";
+  import {
+    highRefreshLoadGateReason,
+    nativeRenderingBoot,
+    nativeRenderingStatus,
+    type FlagStatus,
+  } from "../desktop/nativeRendering";
   import { ACCENTS, accentSwatch } from "../ui/accents";
   import { parseHex } from "../ui/color/oklch";
   import {
@@ -240,6 +245,9 @@
   const floor = $derived($appearanceMaterialFloor);
   const intensity = $derived(Math.max(prefs.materialIntensity[theme], floor));
   const transparencyChoice = $derived(prefs.reduceTransparency ? "reduced" : "auto");
+  const floatBlurGateNote = $derived(
+    $appearanceNotes.find((note) => note.id === "float-blur-load-gated") ?? null,
+  );
 </script>
 
 <!--
@@ -624,6 +632,11 @@
         Blur behind menus, popovers and dialogs only. Larger radii cost graphics time; Off draws them without any
         blur.
       </p>
+      {#if floatBlurGateNote !== null}
+        <div class="gp-notice" data-tone="info" role="status" data-float-blur-gate>
+          <div class="min-w-0 flex-1">{floatBlurGateNote.text}</div>
+        </div>
+      {/if}
     </div>
 
     <div data-setting="background-field" hidden={!shown("background-field")} class="flex flex-col gap-2">
@@ -700,7 +713,19 @@
         checked={prefs.highRefresh}
         onchange={(next) => interfaceStore.setHighRefresh(next)}
       />
-      {@render outcome(prefs.highRefresh, refreshAnswer, "high-refresh", refreshRestart)}
+      {#if prefs.highRefresh && $highRefreshLoadGateReason !== null}
+        <div
+          class="gp-notice"
+          data-tone="info"
+          role="status"
+          data-native-outcome="load-gated"
+          data-native-for="high-refresh"
+        >
+          <div class="min-w-0 flex-1">{$highRefreshLoadGateReason}</div>
+        </div>
+      {:else}
+        {@render outcome(prefs.highRefresh, refreshAnswer, "high-refresh", refreshRestart)}
+      {/if}
     </div>
   </section>
 

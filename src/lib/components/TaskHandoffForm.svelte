@@ -21,6 +21,8 @@
   import Checkbox from "./Checkbox.svelte";
   import TaskHandoffQueuedCard from "./TaskHandoffQueuedCard.svelte";
   import { isCaseInsensitiveFs } from "../repos/paths";
+  import { createDispatchController, type DispatchMode } from "../mavi/dispatchController.svelte";
+  import { toastStore } from "../stores/toastStore";
   import { PERMISSION_LABELS } from "../terminal/agentDefaults";
   import {
     admitAnyway,
@@ -214,7 +216,17 @@
   const waiting = $derived(waitEntry !== null);
   const waitCause = $derived(formatWaitCause($hostLoadPulse));
   const locked = $derived(busy || disabled || pending !== null || waiting);
-  const gate = $derived(handoffGate({ checkout, settings, acknowledgedBypass: acknowledged, dirty, busy: busy || disabled || waiting, model: modelOverride }));
+  const dispatch = createDispatchController({
+    initialRepoPath: untrack(() => checkout || null),
+  });
+  const baseGate = $derived(handoffGate({ checkout, settings, acknowledgedBypass: acknowledged, dirty, busy: busy || disabled || waiting, model: modelOverride }));
+  const gate = $derived.by<HandoffGate>(() => {
+    if (!baseGate.ok) return baseGate;
+    if (settings.kind === "mavi" && dispatch.blockReason) {
+      return { ok: false, reason: dispatch.blockReason };
+    }
+    return baseGate;
+  });
   const overrideFields = $derived(settings.kind === "managed" ? [] : modelOverrideFields(settings.provider));
   const repositoryName = $derived(repositories.find((repo) => repo.id === selected)?.name ?? selected);
   /**
@@ -278,6 +290,7 @@
       cancelLaunchWait(waitEntry.id);
       waitEntry = null;
     }
+    dispatch.destroy();
   });
 
   $effect(() => {
@@ -304,6 +317,24 @@
         cancelWait();
       }
     });
+  });
+
+  // Sync the chosen checkout into the shared dispatch controller when Mavi is selected.
+  $effect(() => {
+    const path = normalizeCheckout(checkout);
+    const isMavi = settings.kind === "mavi";
+    untrack(() => {
+      if (path && dispatch.selectedRepoPath !== path) {
+        dispatch.selectRepo(path);
+      } else if (isMavi && path) {
+        void dispatch.refresh(path);
+      }
+    });
+  });
+  $effect(() => {
+    if (settings.kind === "mavi" && dispatch.currentOccupancy.busy && dispatch.mode === "current") {
+      dispatch.setMode("new");
+    }
   });
 
   // A model typed for one agent names nothing for another, and a managed
@@ -521,9 +552,37 @@
         if (disposed) return;
         const model = launchModelOverride(settings, modelOverride);
         if (!model.ok) throw new Error(model.reason);
-        // The host makes the worktree, inside the same step that prepares the
-        // attempt, and removes it again if the attempt is refused.
-        if (useWorktree) note = "Creating a worktree and running this repository's setup. A dependency install can take several minutes; the run appears here when it is ready.";
+
+        let targetPath = path;
+        let runWorktree = useWorktree;
+        let maviStartPoint: string | undefined;
+        let maviBranchName: string | undefined;
+        let maviWorktreePath: string | undefined;
+
+        if (settings.kind === "mavi") {
+          runWorktree = false;
+          if (dispatch.mode === "new") {
+            note = "Creating worktree for Mavi run…";
+            const created = await dispatch.provisionNewWorktree(latest.title);
+            if (disposed) return;
+            if (!created.ok) throw new Error(created.error);
+            for (const notice of created.notices) toastStore.warning(notice);
+            targetPath = created.path;
+            maviWorktreePath = created.path;
+            maviBranchName = created.branch;
+            if (created.startPoint) maviStartPoint = created.startPoint;
+          } else if (dispatch.mode === "existing") {
+            if (!dispatch.selectedWorktreePath) {
+              throw new Error("Select an idle worktree before launching.");
+            }
+            targetPath = dispatch.selectedWorktreePath;
+            maviWorktreePath = dispatch.selectedWorktreePath;
+          }
+        } else if (useWorktree) {
+          // The host makes the worktree, inside the same step that prepares the
+          // attempt, and removes it again if the attempt is refused.
+          note = "Creating a worktree and running this repository's setup. A dependency install can take several minutes; the run appears here when it is ready.";
+        }
         const prepared: RunPreparation = {
           kind: settings.kind,
           id: newID(),
@@ -532,12 +591,15 @@
           source_revision: latest.revision,
           repository_id: repo.id,
           repository_revision: repo.revision,
-          repo_path: path,
-          ...(useWorktree ? { worktree: true } : {}),
+          repo_path: targetPath,
+          ...(runWorktree ? { worktree: true } : {}),
           provider: settings.provider,
           permission_mode: settings.permission,
           acknowledge_bypass: acknowledged,
           ...(model.choice ? { model_choice: model.choice } : {}),
+          ...(maviStartPoint ? { start_point: maviStartPoint } : {}),
+          ...(maviBranchName ? { branch_name: maviBranchName } : {}),
+          ...(maviWorktreePath ? { worktree_path: maviWorktreePath } : {}),
         };
         // Held before it becomes state: `$state` deep-proxies the object, and
         // a proxy cannot be structuredClone'd into the hold.
@@ -644,6 +706,15 @@
         title={supportsManaged(settings.provider) ? "Waylode supervises the run and shows its requests here." : `${PROVIDER_LABELS[settings.provider]} supports terminal handoffs only.`}
         onclick={() => choose({ kind: "managed" })}
       >Managed</button>
+      <button
+        type="button"
+        class="gp-seg-btn"
+        data-active={settings.kind === "mavi"}
+        aria-pressed={settings.kind === "mavi"}
+        disabled={locked}
+        title="Launch a tracked local Mavi thread with base branch, custom branch, and idle worktree selection."
+        onclick={() => choose({ kind: "mavi" })}
+      >Mavi</button>
     </div>
   </div>
 
@@ -694,21 +765,101 @@
     <p class="meta">Suggested from this repository's git directory. Open the repository in Waylode to confirm it.</p>
   {/if}
 
-  <label class="ack">
-    <Checkbox
-      ariaLabel="Run in a new worktree"
-      checked={useWorktree}
-      disabled={locked || holder.kind !== "free"}
-      onchange={(next) => { provisionWorktree = next; }}
-    />
-    Run in a new worktree, so other tasks can run at the same time
-  </label>
-  {#if occupant}
-    <p class="meta" data-testid="checkout-occupied">An agent is already working in this checkout ({occupant.task_title || "another task"}, {occupant.state}). This run gets its own worktree and branch beside it.</p>
-  {:else if holder.kind === "unknown"}
-    <p class="meta" role="status" data-testid="checkout-holder-unknown">Couldn't tell whether an agent already works in this checkout ({holder.reason}), so this run uses its own worktree. Running in the checkout itself is disabled until that is known.</p>
-  {:else if useWorktree}
-    <p class="meta">Waylode creates <code>.gitpulse/worktrees/…</code> on a new <code>gitpulse/…</code> branch from this checkout, keeps it out of <code>git status</code>, and removes it again if the run is refused.</p>
+  {#if settings.kind === "mavi"}
+    <fieldset class="model" data-testid="handoff-mavi-dispatch">
+      <legend>Worktree &amp; branch</legend>
+      <div class="gp-segmented" role="group" aria-label="Worktree mode">
+        {#each [
+          { id: "current" as DispatchMode, label: "Current checkout" },
+          { id: "existing" as DispatchMode, label: "Existing worktree" },
+          { id: "new" as DispatchMode, label: "New worktree" },
+        ] as opt (opt.id)}
+          <button
+            type="button"
+            class="gp-seg-btn"
+            data-active={dispatch.mode === opt.id}
+            aria-pressed={dispatch.mode === opt.id}
+            disabled={locked || (opt.id === "current" && dispatch.currentOccupancy.busy)}
+            title={opt.id === "current" && dispatch.currentOccupancy.busy ? dispatch.currentOccupancy.reason ?? "Checkout is occupied" : undefined}
+            onclick={() => dispatch.setMode(opt.id)}
+          >{opt.label}</button>
+        {/each}
+      </div>
+      {#if dispatch.mode === "existing"}
+        {#if dispatch.existingWorktrees.length > 0}
+          <label>Idle worktree
+            <select
+              class="gp-select"
+              aria-label="Idle worktree"
+              disabled={locked}
+              value={dispatch.selectedWorktreePath}
+              onchange={(e) => dispatch.setWorktreePath(e.currentTarget.value)}
+            >
+              {#if dispatch.idleWorktrees.length === 0}
+                <option value="">No idle worktrees available</option>
+              {/if}
+              {#each dispatch.existingWorktrees as wt (wt.info.path)}
+                <option value={wt.info.path} disabled={locked || !wt.idle}>
+                  {wt.info.branch ?? wt.info.name}{wt.idle ? "" : " (busy)"}
+                </option>
+              {/each}
+            </select>
+          </label>
+        {:else}
+          <p class="meta">No linked worktrees found for this repository.</p>
+        {/if}
+      {:else if dispatch.mode === "new"}
+        <div class="pair">
+          <label style="flex: 1 1 10rem">Base branch
+            <select
+              class="gp-select"
+              aria-label="Base branch"
+              disabled={locked}
+              value={dispatch.startPoint ?? ""}
+              onchange={(e) => dispatch.setStartPoint(e.currentTarget.value || null)}
+            >
+              <option value="">Current HEAD</option>
+              {#each dispatch.localBranches as branch (branch.name)}
+                <option value={branch.name}>{branch.name}{branch.is_default ? " (default)" : ""}</option>
+              {/each}
+            </select>
+          </label>
+          <label style="flex: 1 1 12rem">Custom branch name
+            <input
+              type="text"
+              class="gp-field"
+              aria-label="Custom branch name"
+              disabled={locked}
+              placeholder={dispatch.worktreePlan?.branch ?? "mavi/<slug>"}
+              value={dispatch.customBranch}
+              oninput={(e) => dispatch.setCustomBranch(e.currentTarget.value)}
+            />
+          </label>
+        </div>
+        {#if dispatch.worktreePlan}
+          <p class="meta">Creates <code>{dispatch.worktreePlan.branch}</code> at <code>{dispatch.worktreePlan.path}</code> via Waylode's worktree manager.</p>
+        {/if}
+      {:else if dispatch.currentOccupancy.busy}
+        <p class="meta" data-testid="checkout-occupied">{dispatch.currentOccupancy.reason}</p>
+      {/if}
+    </fieldset>
+  {:else}
+    <label class="ack">
+      <Checkbox
+        ariaLabel="Run in a new worktree"
+        checked={useWorktree}
+        disabled={locked || holder.kind !== "free"}
+        onchange={(next) => { provisionWorktree = next; }}
+      />
+      Run in a new worktree, so other tasks can run at the same time
+    </label>
+    {#if occupant}
+      <p class="meta" data-testid="checkout-occupied">An agent is already working in this checkout ({occupant.task_title || "another task"}, {occupant.state}). This run gets its own worktree and branch beside it.</p>
+    {:else if holder.kind === "unknown"}
+      <p class="meta" role="status" data-testid="checkout-holder-unknown">Couldn't tell whether an agent already works in this checkout ({holder.reason}), so this run uses its own worktree. Running in the checkout itself is disabled until that is known.</p>
+    {:else if useWorktree}
+      <p class="meta">Waylode creates <code>.gitpulse/worktrees/…</code> on a new <code>gitpulse/…</code> branch from this checkout, keeps it out of <code>git status</code>, and removes it again if the run is refused.</p>
+    {/if}
   {/if}
 
   <label>Permission mode

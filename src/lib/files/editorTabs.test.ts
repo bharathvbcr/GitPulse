@@ -2,12 +2,14 @@ import { describe, expect, it } from "vitest";
 import {
   activateEditorTab,
   closeEditorTabs,
+  closeEditorTabsUnder,
   closeEditorTab,
   dirtyEditorTabPaths,
   emptyEditorTabs,
   openPinned,
   openPreview,
   pinEditorTab,
+  remapEditorTabs,
 } from "./editorTabs";
 
 // Drafts are the open-file store's (`openDocuments.test.ts`); the tabs are
@@ -119,5 +121,47 @@ describe("editorTabs", () => {
       { path: "opened-during-wait.ts", preview: false },
     ]);
     expect(closed.active).toBe("opened-during-wait.ts");
+  });
+
+  it("remaps exact and descendant tabs on file or directory move and merges collisions", () => {
+    let state = openPinned(emptyEditorTabs(), "src/old/a.ts");
+    state = openPreview(state, "src/old/nested/b.ts");
+    state = openPinned(state, "README.md");
+    state = activateEditorTab(state, "src/old/nested/b.ts");
+
+    const movedDir = remapEditorTabs(state, "src/old", "src/new");
+    expect(movedDir.tabs).toEqual([
+      { path: "src/new/a.ts", name: "a.ts", preview: false },
+      { path: "src/new/nested/b.ts", name: "b.ts", preview: true },
+      { path: "README.md", name: "README.md", preview: false },
+    ]);
+    expect(movedDir.active).toBe("src/new/nested/b.ts");
+
+    // Merging onto an existing tab path preserves pinned status and avoids duplicates.
+    const merged = remapEditorTabs(movedDir, "src/new/nested/b.ts", "src/new/a.ts");
+    expect(merged.tabs).toEqual([
+      { path: "src/new/a.ts", name: "a.ts", preview: false },
+      { path: "README.md", name: "README.md", preview: false },
+    ]);
+    expect(merged.active).toBe("src/new/a.ts");
+
+    // No-op when nothing matches preserves referential equality.
+    expect(remapEditorTabs(merged, "unrelated", "other")).toBe(merged);
+  });
+
+  it("closes exact and descendant tabs on delete and activates a surviving neighbor", () => {
+    let state = openPinned(emptyEditorTabs(), "src/dir/a.ts");
+    state = openPinned(state, "src/dir/sub/b.ts");
+    state = openPinned(state, "keep.ts");
+    state = activateEditorTab(state, "src/dir/sub/b.ts");
+
+    const afterDirDelete = closeEditorTabsUnder(state, "src/dir");
+    expect(afterDirDelete.tabs.map((t) => t.path)).toEqual(["keep.ts"]);
+    expect(afterDirDelete.active).toBe("keep.ts");
+
+    const afterLastDelete = closeEditorTabsUnder(afterDirDelete, "keep.ts");
+    expect(afterLastDelete.tabs).toEqual([]);
+    expect(afterLastDelete.active).toBeNull();
+    expect(closeEditorTabsUnder(afterLastDelete, "missing.ts")).toBe(afterLastDelete);
   });
 });

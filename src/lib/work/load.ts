@@ -11,7 +11,7 @@ import type { GrantView } from "../grants/types";
 import type { LedgerEvent } from "../ledger/types";
 import { loadWorktreeTasks } from "../tasks/bindings";
 import { loadTaskScopes } from "../tasks/scopes";
-import type { TaskView } from "../tasks/types";
+import type { TaskLeasesView } from "../tasks/types";
 import type { WorktreeInfo } from "../branches/types";
 import type { RepoOperation } from "../repos/operation";
 import { projectWork, type WorkInputs, type WorkProjection, type WorkSources } from "./projection";
@@ -123,7 +123,7 @@ export async function loadWork(
   // Fetched together: they do not depend on each other, and the view is not
   // worth five sequential round trips.
   const [tasks, worktrees, github, ledger, grants] = await Promise.all([
-    call<TaskView>("cmd_task_view", { repoPath }).then(
+    call<TaskLeasesView>("cmd_task_view", { repoPath }).then(
       (v) => ({ ok: true as const, v }),
       (e) => ({ ok: false as const, e }),
     ),

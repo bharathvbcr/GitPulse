@@ -1,6 +1,9 @@
 <script lang="ts">
-  import { BookmarkPlus, Check, Download, Play, Trash2, Upload } from "@lucide/svelte";
+  import { BookmarkPlus, Check, Download, Play, Trash, Upload } from "@lucide/svelte";
   import { interfaceStore, type SavedInterfaceProfile } from "../../stores/interfaceStore";
+  import { themeStore } from "../../stores/themeStore";
+  import { layoutStore } from "../../sidebar/layoutStore";
+  import { panelModes } from "../../ui/panelMode";
   import { featureStore } from "../../features/featureStore";
   import {
     PROFILE_SCHEMA_ID,
@@ -26,6 +29,7 @@
   let profileName = $state("My Workspace");
   let exportedJson = $state("");
   let importJson = $state("");
+  let busy = $state(false);
   let statusMsg = $state<string | null>(null);
   let errorMsg = $state<string | null>(null);
 
@@ -35,21 +39,29 @@
   }
 
   async function applyPreset(id: string) {
+    if (busy) return;
+    busy = true;
     statusMsg = null;
     errorMsg = null;
-    const res = await applyWorkspacePreset(id);
-    if (!res.ok) {
-      errorMsg = res.error ?? "Preset could not be applied.";
-      return;
+    try {
+      const res = await applyWorkspacePreset(id);
+      if (!res.ok) {
+        errorMsg = res.error ?? "Preset could not be applied.";
+        return;
+      }
+      statusMsg = `Applied "${res.name}" preset.`;
+    } catch (e) {
+      errorMsg = formatError(e, "settings:profiles");
+    } finally {
+      busy = false;
     }
-    statusMsg = `Applied "${res.name}" preset.`;
   }
 
   function saveCurrentProfile() {
     errorMsg = null;
     const trimmed = profileName.trim() || "Custom Profile";
     const id = `profile-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
-    const saved = buildSavedProfile($interfaceStore, id, trimmed, $featureStore.disabled);
+    const saved = buildSavedProfile($interfaceStore, id, trimmed, $featureStore.disabled, currentCrossStoreSnapshot());
     interfaceStore.saveProfile(saved);
     statusMsg = `Saved "${saved.name}" to your Saved Profiles shelf.`;
   }
@@ -86,8 +98,21 @@
     errorMsg = null;
   }
 
+  function currentCrossStoreSnapshot() {
+    return {
+      themePreference: themeStore.preference(),
+      sidebarLayout: $layoutStore,
+      panelModes: $panelModes,
+    };
+  }
+
   function exportProfile() {
-    const doc = exportProfileDocument($interfaceStore, profileName, $featureStore.disabled);
+    const doc = exportProfileDocument(
+      $interfaceStore,
+      profileName,
+      $featureStore.disabled,
+      currentCrossStoreSnapshot(),
+    );
     exportedJson = JSON.stringify(doc, null, 2);
     statusMsg = "Exported allow-listed waylode-profile/1 JSON below.";
     errorMsg = null;
@@ -105,14 +130,16 @@
   }
 
   async function importProfile() {
+    if (busy) return;
+    busy = true;
     errorMsg = null;
     statusMsg = null;
-    const parsed = parseImportJson();
-    if (!parsed.ok) {
-      errorMsg = parsed.error;
-      return;
-    }
     try {
+      const parsed = parseImportJson();
+      if (!parsed.ok) {
+        errorMsg = parsed.error;
+        return;
+      }
       const res = validateProfileImport(parsed.value);
       if (!res.ok) {
         errorMsg = res.errors.join("; ");
@@ -123,8 +150,33 @@
         return;
       }
       interfaceStore.applySettingsPatch(res.patch);
+      if (res.themePreference !== null) {
+        themeStore.setPreference(res.themePreference);
+      }
+      if (res.sidebarLayout !== null) {
+        if (res.sidebarLayout.width !== undefined) {
+          layoutStore.setWidth(res.sidebarLayout.width);
+        }
+        if (res.sidebarLayout.collapsed !== undefined) {
+          layoutStore.setCollapsed(res.sidebarLayout.collapsed);
+        }
+      }
+      if (res.panelModes !== null) {
+        if (res.panelModes.sidebar !== undefined) {
+          panelModes.set("sidebar", res.panelModes.sidebar);
+        }
+        if (res.panelModes.dock !== undefined) {
+          panelModes.set("dock", res.panelModes.dock);
+        }
+      }
       interfaceStore.saveProfile(
-        buildSavedProfile($interfaceStore, `import-${Date.now()}`, res.name, $featureStore.disabled),
+        buildSavedProfile(
+          $interfaceStore,
+          `import-${Date.now()}`,
+          res.name,
+          $featureStore.disabled,
+          currentCrossStoreSnapshot(),
+        ),
       );
       statusMsg =
         res.skippedFields.length > 0
@@ -132,11 +184,16 @@
           : `Imported "${res.name}".`;
     } catch (e) {
       errorMsg = formatError(e, "settings:profiles");
+    } finally {
+      busy = false;
     }
   }
 
   async function handleExportTools() {
+    if (busy) return;
+    busy = true;
     errorMsg = null;
+    statusMsg = null;
     try {
       const doc = await exportToolsConfig();
       exportedJson = JSON.stringify(doc, null, 2);
@@ -144,27 +201,34 @@
         "Exported portable tools.json settings. Secrets and protection modes are not included.";
     } catch (e) {
       errorMsg = formatError(e, "settings:profiles");
+    } finally {
+      busy = false;
     }
   }
 
   async function handleImportTools() {
+    if (busy) return;
+    busy = true;
     errorMsg = null;
-    const parsed = parseImportJson();
-    if (!parsed.ok) {
-      errorMsg = parsed.error;
-      return;
-    }
+    statusMsg = null;
     try {
+      const parsed = parseImportJson();
+      if (!parsed.ok) {
+        errorMsg = parsed.error;
+        return;
+      }
       await importToolsConfig(parsed.value as Record<string, unknown>);
       statusMsg = "Imported portable tools.json settings. Protection modes are never imported.";
     } catch (e) {
       errorMsg = formatError(e, "settings:profiles");
+    } finally {
+      busy = false;
     }
   }
 </script>
 
 {#snippet feedback()}
-  {#if statusMsg}<div class="text-micro text-ok">{statusMsg}</div>{/if}
+  {#if statusMsg}<div class="text-micro text-ok" role="status">{statusMsg}</div>{/if}
   {#if errorMsg}
     <ErrorNotice message={errorMsg} compact onDismiss={() => (errorMsg = null)} testId="profiles-settings-error" />
   {/if}
@@ -180,9 +244,10 @@
         <button
           type="button"
           data-testid="preset-card-{preset.id}"
-          class="text-left p-3 rounded-xl border transition-colors cursor-pointer flex flex-col justify-between gap-2 {active
+          class="text-left p-3 rounded-xl border transition-colors cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed flex flex-col justify-between gap-2 {active
             ? 'border-accent bg-accent/10'
             : 'border-edge bg-background/40 hover:border-border'}"
+          disabled={busy}
           onclick={() => void applyPreset(preset.id)}
         >
           <div>
@@ -292,7 +357,7 @@
                     aria-label="Delete {profile.name}"
                     onclick={() => deleteSavedProfile(profile)}
                   >
-                    <Trash2 size={11} />
+                    <Trash size={11} />
                     <span>Delete</span>
                   </button>
                 </div>
@@ -315,11 +380,11 @@
     <div class="pt-1 flex flex-col gap-3">
       <h3 class="gp-label">Portable Profile Export &amp; Import</h3>
       <div class="flex flex-wrap items-center gap-2">
-        <button type="button" class="gp-btn" data-size="sm" onclick={exportProfile}>
+        <button type="button" class="gp-btn" data-size="sm" disabled={busy} onclick={exportProfile}>
           <Download size={12} />
           <span>Export UI Profile</span>
         </button>
-        <button type="button" class="gp-btn" data-size="sm" onclick={() => void handleExportTools()}>
+        <button type="button" class="gp-btn" data-size="sm" disabled={busy} onclick={() => void handleExportTools()}>
           <Download size={12} />
           <span>Export tools.json</span>
         </button>
@@ -355,7 +420,7 @@
           type="button"
           class="gp-btn"
           data-size="sm"
-          disabled={!importJson.trim()}
+          disabled={busy || !importJson.trim()}
           onclick={() => void importProfile()}
         >
           <Upload size={12} />
@@ -365,7 +430,7 @@
           type="button"
           class="gp-btn"
           data-size="sm"
-          disabled={!importJson.trim()}
+          disabled={busy || !importJson.trim()}
           onclick={() => void handleImportTools()}
         >
           <Upload size={12} />

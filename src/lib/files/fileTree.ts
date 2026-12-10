@@ -290,6 +290,14 @@ export function fileTreeBuildCount(): number {
 }
 
 /**
+ * Records tree builds executed off the main thread (e.g. in the file-tree Web
+ * Worker) so harness probes reading `fileTreeBuildCount()` stay accurate.
+ */
+export function recordFileTreeBuild(count = 1): void {
+  if (count > 0) buildCount += count;
+}
+
+/**
  * Builds the tree in O(total segments). Nested maps keyed by segment; null
  * marks "this is a file". Duplicate-heavy storms reuse existing nodes, so
  * 100k duplicates cost one 100-path build.
@@ -306,6 +314,22 @@ export function buildFileTree(paths: readonly string[]): FileTree {
 
   for (let p = 0; p < paths.length; p += 1) {
     const raw = paths[p];
+    if (typeof raw !== "string") continue;
+    const tail = raw.length > 1 ? raw.charCodeAt(raw.length - 1) : 0;
+    if (tail === 47 || tail === 92) {
+      // A trailing separator marks an explicit (possibly empty) directory.
+      // A doubled one ("a//") is not a marker and is rejected like any
+      // empty segment.
+      const beforeTail = raw.charCodeAt(raw.length - 2);
+      if (beforeTail === 47 || beforeTail === 92) continue;
+      const candidate = raw.slice(0, -1);
+      if (scanValidRelativePath(candidate) === -2) continue;
+      let dirCursor: Node = root;
+      for (const segment of candidate.replaceAll("\\", "/").split("/")) {
+        dirCursor = ensureDir(dirCursor, segment);
+      }
+      continue;
+    }
     const lastSep = scanValidRelativePath(raw);
     if (lastSep === -2) continue;
 

@@ -258,7 +258,7 @@ CARGO_INCREMENTAL=0 RUSTC_WRAPPER=waylode-rustc cargo check --workspace
 
 ### MCP Tools (`waylode-mcp`)
 
-All 11 worktree tools also accept legacy `gitpulse_worktree_*` names (`WAYLODE_MCP_EXPOSE_LEGACY=1` advertises them in `tools/list`).
+All 12 worktree tools also accept legacy `gitpulse_worktree_*` names (`WAYLODE_MCP_EXPOSE_LEGACY=1` advertises them in `tools/list`).
 
 | Tool | Role | Safety & Gate Contract |
 | --- | --- | --- |
@@ -273,6 +273,7 @@ All 11 worktree tools also accept legacy `gitpulse_worktree_*` names (`WAYLODE_M
 | `waylode_worktree_radar` | Run 3-layer collision radar (claims + 1-hop CSR call-graph + ODB merge-tree) | Read-only (`readOnlyHint: true`), capped within 64 KiB MCP wire budget |
 | `waylode_worktree_merge` | ODB-quarantined squash or merge-commit integration + worktree teardown | Repository trust + harness gate (`destructiveHint: true`) |
 | `waylode_worktree_prune` | Prune 6-point-integrated worktrees; skips (with a reason) any with a live process inside unless `reap_processes: true` opts in to reaping; per-worktree `outcomes` | Repository trust + harness gate (`destructiveHint: true`) |
+| `waylode_worktree_cache_prune` | Inspect (`prune: false`, default) or lock-safely prune (`prune: true`) `<git-common-dir>/gitpulse/build-cache/` down to 80% of `max_bytes` (default 4 GiB), accounting for `blobs/`, `direct/` manifests, and stale `.gp-tmp-*` staging files; skips without error if `waylode-rustc` holds a shared lock | Repository trust + harness gate (`destructiveHint: true`) |
 
 ---
 

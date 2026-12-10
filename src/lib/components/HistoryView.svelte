@@ -25,6 +25,15 @@
   // reflog and "Suspects" the regression ranking, each once its own section;
   // their titles keep those words findable.
   import { HISTORY_LISTS } from "../views/historyList";
+  import { hostPlatform } from "../stores/platformStore";
+  import { agentOpsTabTitle } from "../ui/platformCopy";
+  const agentOpHooksSupported = $derived($hostPlatform.agent_op_hooks);
+  /** The Agent ops tab says why it may stay empty on a host without op hooks. */
+  const historyListOptions = $derived(
+    HISTORY_LISTS.map((option) =>
+      option.value === "ops" ? { ...option, title: agentOpsTabTitle(agentOpHooksSupported) } : option,
+    ),
+  );
 
   /**
    * History: everything that answers "what happened to this repository".
@@ -106,7 +115,7 @@
     <ViewContextBar label="Graph list">
       <SettingSegment
         ariaLabel="Graph list"
-        options={HISTORY_LISTS}
+        options={historyListOptions}
         value={list}
         onselect={(next) => repoStore.setHistoryList(next)}
       />
@@ -125,10 +134,14 @@
              A repository fact, not a fault: faults go to diagnostics, and
              filing these there too is what turned a crash log into a list of
              true sentences. See `GraphNotes` in src-tauri/src/commands. -->
-        {#if list === "moves"}
+        {#if list === "moves" || list === "ops"}
           <!-- Lazy: the reflog's chunk stays out of the entry bundle until
                someone opens it. -->
-          <LazyView load={loadReflog} name="the reflog" />
+          <LazyView
+            load={loadReflog}
+            name="the reflog"
+            props={{ mode: list === "ops" ? "ops" : "reflog" }}
+          />
         {:else if list === "suspects"}
           <!-- The list that reads the history backwards: from a symptom to
                the commits that could have caused it. Lazy like the reflog. -->

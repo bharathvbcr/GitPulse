@@ -29,7 +29,6 @@ import { formatUsage, wantsHelp } from "./usage.mjs";
 
 const REPO_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const MANIFEST = path.join(REPO_ROOT, "src-tauri", "Cargo.toml");
-const DIST = path.join(REPO_ROOT, "dist");
 
 /** A cold release build is minutes; bounded so a wedged toolchain reads as "could not run". */
 export const BUILD_TIMEOUT_MS = 60 * 60 * 1000;
@@ -176,14 +175,10 @@ export function main(argv = process.argv.slice(2)) {
 
   const binaryPath = parsed.binary ?? defaultBinaryPath();
   if (!parsed.binary) {
-    if (!existsSync(DIST)) {
-      console.error("check-ptyd-release: could not run: dist/ is missing; `bun run build` first (the release build embeds it)");
-      return 2;
-    }
-    // The bundle's own cargo invocation (scripts/tauri.mjs -> tauri build), narrowed to this binary.
+    // Build waylode-ptyd headless (--no-default-features) matching release.yml.
     const build = spawnSync(
       "cargo",
-      ["build", "--manifest-path", MANIFEST, "--release", "--locked", "--features", "tauri/custom-protocol", "--bin", "waylode-ptyd"],
+      ["build", "--manifest-path", MANIFEST, "--release", "--locked", "--no-default-features", "--bin", "waylode-ptyd"],
       { stdio: ["ignore", "inherit", "pipe"], encoding: "utf8", timeout: BUILD_TIMEOUT_MS, maxBuffer: 256 * 1024 * 1024 },
     );
     if (build.error) {

@@ -1,7 +1,7 @@
 /**
  * Narrow typed transport over `cmd_workbench_request` for host-coordinated
- * workbench methods (DAG readiness, cross-repository queue, GitHub issue sync,
- * and durable outbox) without modifying `client.ts` or adding Tauri commands.
+ * workbench methods (DAG readiness, GitHub issue sync, and durable outbox)
+ * without modifying `client.ts` or adding Tauri commands.
  */
 
 import { invoke } from "../ipc/invoke";
@@ -11,14 +11,6 @@ const MAX_RESPONSE_BYTES = 2 * 1024 * 1024;
 
 export type HostWorkbenchMethod =
   | "items.readiness"
-  | "queue.enqueue_host"
-  | "queue.acquire"
-  | "queue.get"
-  | "queue.list"
-  | "queue.member.update"
-  | "queue.verify_combined"
-  | "queue.sweep"
-  | "queue.cancel"
   | "github_sync.link"
   | "github_sync.get"
   | "github_sync.list"

@@ -20,6 +20,7 @@
   import Skeleton from "../Skeleton.svelte";
   import { describeFailure } from "../../ui/copy/describeFailure";
   import type { CoverageReport } from "../../coverage/types";
+  import { formatCoveragePercent } from "../../coverage/format";
   import type { LanguageStatsReport } from "../../language/barStats";
   import { computeCommitWindow, computeHygiene } from "../../pulse/metrics";
   import { coverageMetric, locMetric, totalCodeLines } from "../../metrics/repoMetrics";
@@ -115,11 +116,17 @@
     }));
   });
 
-  // One shared coverage measurement. This view and CoverageViewer used to
-  // invoke `cmd_scan_coverage` separately and could disagree about the result.
+  // One shared coverage measurement. This view, CoverageViewer, and DiffViewer
+  // subscribe to the same coverageMetric so repository and diff coverage stay
+  // consistent across surfaces.
   $effect(() => {
     const path = $currentRepoPath;
-    if (!path || activeTab !== "hotspots") return;
+    if (!path) {
+      coverageReport = null;
+      coverageFailed = false;
+      coverageRequested = false;
+      return;
+    }
     coverageRequested = true;
     return untrack(() =>
       coverageMetric.subscribe(path, (snap) => {
@@ -266,6 +273,36 @@
           {#if report}
             <span class="gp-chip font-mono" data-kind="label" data-tone="neutral">
               {report.total_commits_scanned.toLocaleString()} commits
+            </span>
+          {/if}
+          {#if coverageReport && coverageReport.overall.lines_found > 0}
+            <span
+              class="gp-chip font-mono tabular-nums"
+              data-kind="label"
+              data-tone={coverageReport.overall.percentage >= 80 ? "ok" : coverageReport.overall.percentage >= 50 ? "warn" : "danger"}
+              data-testid="pulse-repo-coverage"
+              title={`Repository coverage: ${coverageReport.overall.lines_hit.toLocaleString()} / ${coverageReport.overall.lines_found.toLocaleString()} lines`}
+            >
+              Cov {formatCoveragePercent(coverageReport.overall.percentage)}
+            </span>
+          {/if}
+          {#if coverageReport?.diff_coverage && coverageReport.diff_coverage.files.length > 0}
+            {@const diffCov = coverageReport.diff_coverage}
+            {@const diffTone = diffCov.totals.lines_found === 0 ? "warn" : diffCov.totals.percentage >= 80 ? "ok" : diffCov.totals.percentage >= 50 ? "warn" : "danger"}
+            <span
+              class="gp-chip font-mono tabular-nums"
+              data-kind="label"
+              data-tone={diffTone}
+              data-testid="pulse-diff-coverage"
+              title={diffCov.totals.lines_found > 0
+                ? `Diff coverage (${diffCov.mode === "branch" && diffCov.base_ref ? `vs ${diffCov.base_ref}` : "working tree"}): ${diffCov.totals.lines_hit}/${diffCov.totals.lines_found} executable changed lines across ${diffCov.files.length} files${diffCov.uninstrumented_files.length > 0 ? ` · ${diffCov.uninstrumented_files.length} uninstrumented` : ""}`
+                : `${diffCov.total_changed_lines} changed lines across ${diffCov.files.length} files (unmeasured)`}
+            >
+              {#if diffCov.totals.lines_found > 0}
+                Diff {formatCoveragePercent(diffCov.totals.percentage)}
+              {:else}
+                Diff unmeasured ({diffCov.uninstrumented_files.length || diffCov.files.length})
+              {/if}
             </span>
           {/if}
           {#if report?.has_mailmap}

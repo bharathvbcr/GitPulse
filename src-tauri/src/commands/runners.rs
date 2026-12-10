@@ -1,12 +1,17 @@
 //! Remote runner & Cloud VM commands (100% Primary, zero sign-in/paywall).
 
 use super::*;
-use crate::runner::bundle::SnapshotReview;
+use crate::runner::bundle::{
+    RunnerQuarantineAcceptOutcome, RunnerQuarantineEntry, SnapshotFilePage, SnapshotReview,
+};
 use crate::runner::provision::ProvisionRequest;
-use crate::runner::service::RunnerService;
+use crate::runner::service::{BootstrapRequest, RunnerService};
+use crate::runner::transport::remote_ops::{BootstrapTool, BootstrapTrigger};
 use crate::runner::types::{
-    ApprovalList, ApprovalView, ProvisionBudgetView, RunnerProbe, RunnerSession, RunnerStarted,
-    RunnerStatus, RunnerView, StopOutcome, TeardownOutcome,
+    ApprovalList, ApprovalView, BootstrapOutcome, DiscoveredHosts, IncrementalSyncResult,
+    ProvisionBudgetView, RunnerAliasPreflight,
+    RunnerProbe, RunnerSession, RunnerStarted, RunnerStatus, RunnerView, StopOutcome,
+    TeardownOutcome,
 };
 use crate::terminal::{OutputChannel, TerminalSessions, TerminalSpawned};
 
@@ -62,6 +67,28 @@ pub async fn cmd_runner_status() -> Result<RunnerStatus, IpcError> {
 #[tauri::command(async)]
 pub async fn cmd_runner_list() -> Result<Vec<RunnerView>, IpcError> {
     off_thread(|| RunnerService::global().list().map_err(CommandError::from)).await
+}
+
+/// Discovers Include-aware `~/.ssh/config` hosts and read-only Tailscale peers.
+#[tauri::command(async)]
+pub async fn cmd_runner_discover_hosts() -> Result<DiscoveredHosts, IpcError> {
+    off_thread(|| {
+        RunnerService::global()
+            .discover_hosts()
+            .map_err(CommandError::from)
+    })
+    .await
+}
+
+/// Local, read-only preflight of an `~/.ssh/config` host alias before adding a runner.
+#[tauri::command(async)]
+pub async fn cmd_runner_preflight_alias(alias: String) -> Result<RunnerAliasPreflight, IpcError> {
+    off_thread(move || {
+        RunnerService::global()
+            .preflight_alias(&alias)
+            .map_err(CommandError::from)
+    })
+    .await
 }
 
 /// Registers an `~/.ssh/config` host alias as a runner with strict known_hosts pinning (no TOFU).
@@ -296,6 +323,121 @@ pub async fn cmd_runner_bring_back(session_id: String) -> Result<SnapshotReview,
     .await
 }
 
+/// Peeks at live remote changes mid-session and optionally fetches an incremental
+/// checkpoint into local quarantine without stopping or mutating the remote session.
+#[tauri::command(async)]
+pub async fn cmd_runner_sync_incremental(
+    session_id: String,
+    pull_checkpoint: Option<bool>,
+) -> Result<IncrementalSyncResult, IpcError> {
+    off_thread(move || {
+        RunnerService::global()
+            .sync_incremental(&session_id, pull_checkpoint.unwrap_or(false))
+            .map_err(CommandError::from)
+    })
+    .await
+}
+
+/// Lists a page of changed files for an imported quarantine ref without truncation.
+#[tauri::command(async)]
+pub async fn cmd_runner_review_files_page(
+    repo_path: String,
+    merge_base: String,
+    quarantine_ref: String,
+    offset: usize,
+    limit: usize,
+) -> Result<SnapshotFilePage, IpcError> {
+    off_thread(move || {
+        RunnerService::global()
+            .review_files_page(&repo_path, &quarantine_ref, &merge_base, offset, limit)
+            .map_err(CommandError::from)
+    })
+    .await
+}
+
+/// Consent-gated installation of a static Linux helper (`waylode-ptyd` or `devmap`)
+/// with SHA-256 verification and `tmux` fallback preserved on decline.
+#[allow(clippy::too_many_arguments)]
+#[tauri::command(async)]
+pub async fn cmd_runner_bootstrap_helper(
+    runner_id: String,
+    tool: BootstrapTool,
+    version: String,
+    expected_sha256: String,
+    binary_path: String,
+    install_dir: Option<String>,
+    trigger: BootstrapTrigger,
+) -> Result<BootstrapOutcome, IpcError> {
+    off_thread(move || {
+        let bin = std::path::PathBuf::from(&binary_path);
+        RunnerService::global()
+            .bootstrap_helper(BootstrapRequest {
+                runner_id: &runner_id,
+                tool,
+                version: &version,
+                expected_sha256: &expected_sha256,
+                binary_path: &bin,
+                install_dir: install_dir.as_deref(),
+                trigger,
+            })
+            .map_err(CommandError::from)
+    })
+    .await
+}
+
+/// Lists persisted runner quarantine entries for a local repository.
+#[tauri::command(async)]
+pub async fn cmd_runner_quarantine_list(
+    repo_path: String,
+) -> Result<Vec<RunnerQuarantineEntry>, IpcError> {
+    off_thread(move || {
+        RunnerService::global()
+            .quarantine_list(&repo_path)
+            .map_err(CommandError::from)
+    })
+    .await
+}
+
+/// Loads the diff, secret scan findings, and metadata for a runner quarantine entry.
+#[tauri::command(async)]
+pub async fn cmd_runner_quarantine_review(
+    repo_path: String,
+    id: String,
+) -> Result<SnapshotReview, IpcError> {
+    off_thread(move || {
+        RunnerService::global()
+            .quarantine_review(&repo_path, &id)
+            .map_err(CommandError::from)
+    })
+    .await
+}
+
+/// Accepts a runner quarantine entry onto a local branch after native confirmation.
+#[tauri::command(async)]
+pub async fn cmd_runner_quarantine_accept(
+    repo_path: String,
+    id: String,
+    branch: String,
+) -> Result<RunnerQuarantineAcceptOutcome, IpcError> {
+    off_thread(move || {
+        RunnerService::global()
+            .quarantine_accept(&repo_path, &id, &branch)
+            .map_err(CommandError::from)
+    })
+    .await
+}
+
+/// Discards a runner quarantine entry and deletes its quarantine refs.
+#[tauri::command(async)]
+pub async fn cmd_runner_quarantine_reject(repo_path: String, id: String) -> Result<(), IpcError> {
+    off_thread(move || {
+        RunnerService::global()
+            .quarantine_reject(&repo_path, &id)
+            .map_err(CommandError::from)
+    })
+    .await
+}
+
 /// Removes a session's files from its runner.
 #[tauri::command(async)]
 pub async fn cmd_runner_cleanup(session_id: String) -> Result<(), IpcError> {
@@ -426,6 +568,10 @@ mod runner_command_tests {
         assert!(status.problem.is_none());
 
         assert!(run(cmd_runner_list()).unwrap().is_empty());
+        assert!(run(cmd_runner_discover_hosts())
+            .unwrap()
+            .ssh_hosts
+            .is_empty());
         assert!(run(cmd_runner_sessions(None)).unwrap().is_empty());
         assert!(run(cmd_runner_machine_statuses()).unwrap().is_empty());
 
@@ -492,6 +638,13 @@ mod runner_command_tests {
             refused.message.contains("[platform_unsupported]"),
             "{}",
             refused.message
+        );
+        let preflight_refused = run(cmd_runner_preflight_alias("mini".into()))
+            .expect_err("a preflight off platform is refused");
+        assert!(
+            preflight_refused.message.contains("[platform_unsupported]"),
+            "{}",
+            preflight_refused.message
         );
     }
 }

@@ -364,6 +364,43 @@ describe("graph smoothing", () => {
     }
   });
 
+  it("detects light mode from document.documentElement when passed a canvas element", () => {
+    const styles = { getPropertyValue: () => "#ffffff" };
+    const docRoot = {
+      classList: { contains: (cls: string) => cls === "light" },
+    };
+    const canvas = {
+      classList: { contains: () => false },
+      ownerDocument: { documentElement: docRoot },
+    } as unknown as Element;
+    vi.stubGlobal("window", {});
+    vi.stubGlobal("document", { documentElement: docRoot });
+    vi.stubGlobal("getComputedStyle", () => styles);
+    try {
+      expect(themeFromCss(canvas).appearance).toBe("light");
+
+      const detachedCanvas = {
+        classList: { contains: () => false },
+      } as unknown as Element;
+      expect(themeFromCss(detachedCanvas).appearance).toBe("light");
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
+
+  it("stays safe when document is undefined in Node/SSR environments", () => {
+    const styles = { getPropertyValue: () => "#0d1117" };
+    vi.stubGlobal("window", {});
+    vi.stubGlobal("document", undefined);
+    vi.stubGlobal("getComputedStyle", () => styles);
+    try {
+      expect(themeFromCss(null)).toEqual(DEFAULT_THEME);
+      expect(themeFromCss({} as Element).appearance).toBe("dark");
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
+
   it("erases the node cutout instead of painting it when there is no background", () => {
     // A colour-matched disc is a hole only on an opaque surface. Over glass
     // the same disc is a dark blob, so the cutout has to erase.

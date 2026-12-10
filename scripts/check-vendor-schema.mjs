@@ -16,16 +16,11 @@ import { existsSync, readFileSync } from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { formatUsage, wantsHelp } from "./usage.mjs";
+import { SCHEMAS, rustConstant } from "./check-schema-parity.mjs";
 
 const REPO = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
-const SCHEMA_RS = path.join(
-  REPO,
-  "src-tauri",
-  "vendored",
-  "devmap-store",
-  "src",
-  "schema.rs",
-);
+const VENDORED_DIR = path.join(REPO, "src-tauri", "vendored");
+const SCHEMA_RS = path.join(VENDORED_DIR, "devmap-store", "src", "schema.rs");
 
 function usage() {
   return formatUsage({
@@ -45,12 +40,35 @@ export function readVendoredSchema() {
   if (!existsSync(SCHEMA_RS)) {
     throw new Error(`missing ${SCHEMA_RS}; run bun run vendor`);
   }
-  const text = readFileSync(SCHEMA_RS, "utf8");
-  const match = /pub const CURRENT_SCHEMA_VERSION:\s*i32\s*=\s*(\d+)/.exec(text);
-  if (!match) {
-    throw new Error(`CURRENT_SCHEMA_VERSION not found in ${SCHEMA_RS}`);
+  const value = rustConstant(readFileSync(SCHEMA_RS, "utf8"), SCHEMAS.store.constant);
+  if (value === null) {
+    throw new Error(`${SCHEMAS.store.constant} not found in ${SCHEMA_RS}`);
   }
-  return Number(match[1]);
+  return value;
+}
+
+/**
+ * Reads the vendored `store`, `extract`, and `lease` schema constants using
+ * the shared extractor and manifest mapping from `check-schema-parity.mjs`.
+ *
+ * @returns {{ store: number, extract: number, lease: number }}
+ */
+export function readVendoredSchemas() {
+  /** @type {Record<string, number>} */
+  const out = {};
+  for (const key of /** @type {const} */ (["store", "extract", "lease"])) {
+    const spec = SCHEMAS[key];
+    const full = path.join(VENDORED_DIR, spec.file);
+    if (!existsSync(full)) {
+      throw new Error(`missing ${full}; run bun run vendor`);
+    }
+    const value = rustConstant(readFileSync(full, "utf8"), spec.constant);
+    if (value === null) {
+      throw new Error(`${spec.constant} not found in ${full}`);
+    }
+    out[key] = value;
+  }
+  return /** @type {{ store: number, extract: number, lease: number }} */ (out);
 }
 
 /**
@@ -175,20 +193,25 @@ export function main(argv = process.argv.slice(2)) {
     }
   }
 
-  let vendored;
+  let vendoredSchemas;
   try {
-    vendored = readVendoredSchema();
+    vendoredSchemas = readVendoredSchemas();
   } catch (e) {
     const msg = e instanceof Error ? e.message : String(e);
     if (asJson) console.log(JSON.stringify({ ok: false, error: msg }));
     else console.error(`FAIL: ${msg}`);
     return 2;
   }
+  const vendored = vendoredSchemas.store;
 
   const cli = readCliSchema(binPath);
+  /** @type {string[]} */
+  const mismatches = [];
   const result = {
     ok: false,
     vendored,
+    vendoredSchemas,
+    mismatches,
     cli,
   };
 
@@ -204,15 +227,23 @@ export function main(argv = process.argv.slice(2)) {
     return result.ok ? 0 : 1;
   }
 
-  result.ok = cli.expected === vendored;
+  if (cli.expected !== vendoredSchemas.store) {
+    mismatches.push(`store: vendored ${vendoredSchemas.store} != CLI ${cli.expected}`);
+  }
+  if (cli.extract != null && cli.extract !== vendoredSchemas.extract) {
+    mismatches.push(`extract: vendored ${vendoredSchemas.extract} != CLI ${cli.extract}`);
+  }
+  if (cli.lease != null && cli.lease !== vendoredSchemas.lease) {
+    mismatches.push(`lease: vendored ${vendoredSchemas.lease} != CLI ${cli.lease}`);
+  }
+
+  result.ok = mismatches.length === 0;
   if (asJson) {
     console.log(JSON.stringify(result));
   } else if (result.ok) {
-    console.log(`OK: vendored schema ${vendored} matches CLI (${cli.versionLine})`);
+    console.log(`OK: vendored schema ${vendored} (extract ${vendoredSchemas.extract}, lease ${vendoredSchemas.lease}) matches CLI (${cli.versionLine})`);
   } else {
-    console.error(
-      `FAIL: vendored schema ${vendored} != CLI expected ${cli.expected} (${cli.versionLine})`,
-    );
+    console.error(`FAIL: ${mismatches.join("; ")} (${cli.versionLine})`);
     console.error("Re-vendor from DevCouncil: GITPULSE_DEVCOUNCIL_ROOT=… bun run vendor");
   }
   return result.ok ? 0 : 1;

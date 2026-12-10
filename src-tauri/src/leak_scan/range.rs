@@ -45,11 +45,13 @@
 //! scan, plus [`super::staged`]'s blob budgets. Each bound reached is a
 //! counted skip, and a skip refuses the push like a finding does.
 //!
-//! **Not covered.** Commit messages and tag messages; a push GitPulse does
-//! not run (a shell or an agent's `git push`, the console's argv); and a ref
-//! that moves between this scan and the push, which sends what the ref then
-//! holds. Missing objects are not fetched from a promisor remote: a commit
-//! whose objects are not all here fails the scan.
+//! **Not covered.** Commit messages and tag messages; raw pushes from
+//! non-hook shells or agents without `waylode-hook command-gate` (hook-enabled
+//! sessions are gated in `PreToolUse` and worktree branches are gated during
+//! ODB landing in `land_queue` / `merge_tree`); and a ref that moves between
+//! this scan and the push, which sends what the ref then holds. Missing
+//! objects are not fetched from a promisor remote: a commit whose objects are
+//! not all here fails the scan.
 
 use super::staged::{refusal, scan_blobs, Gate, Policy, ScanFailure};
 use super::{
@@ -103,6 +105,12 @@ pub enum PushRefs<'a> {
     Branch(Option<&'a str>),
     /// One tag, `refs/tags/<name>`.
     Tag(&'a str),
+    /// `git push --all` / `--branches`: every local branch under `refs/heads/`.
+    All,
+    /// `git push --tags`: every local tag under `refs/tags/`.
+    Tags,
+    /// `git push --mirror`: every ref under `refs/`.
+    Mirror,
 }
 
 /// What a push would send, by object id: the commits reachable from
@@ -131,7 +139,7 @@ fn text(bytes: &[u8]) -> String {
 }
 
 /// A git read whose non-zero exit is an answer ("not set"), not a failure.
-fn optional(repo: &Path, args: &[&str]) -> Result<Option<String>, ScanFailure> {
+pub(super) fn optional(repo: &Path, args: &[&str]) -> Result<Option<String>, ScanFailure> {
     let run = git_captured(repo, args)
         .map_err(|_| ScanFailure("git could not read which refs the push sends".into()))?;
     if run.incomplete.is_some() {
@@ -152,7 +160,7 @@ fn optional(repo: &Path, args: &[&str]) -> Result<Option<String>, ScanFailure> {
 
 /// Commit ids the refs matching `patterns` point at, peeled through tags;
 /// refs that do not end at a commit go to `non_commits`.
-fn ref_commits(
+pub(super) fn ref_commits(
     repo: &Path,
     patterns: &[&str],
     include: &mut Vec<String>,
@@ -278,6 +286,15 @@ pub fn resolve_push(
             let pattern = format!("refs/tags/{tag}");
             ref_commits(repo, &[&pattern], &mut include, &mut non_commits)?;
         }
+        PushRefs::All => {
+            ref_commits(repo, &["refs/heads/"], &mut include, &mut non_commits)?;
+        }
+        PushRefs::Tags => {
+            ref_commits(repo, &["refs/tags/"], &mut include, &mut non_commits)?;
+        }
+        PushRefs::Mirror => {
+            ref_commits(repo, &["refs/"], &mut include, &mut non_commits)?;
+        }
         PushRefs::Branch(Some(branch)) => {
             named_commit(repo, branch, &mut include, &mut non_commits)?;
         }
@@ -385,6 +402,9 @@ fn commits_in(
     range: &PushRange,
     limit: usize,
 ) -> Result<(Vec<Commit>, u64), ScanFailure> {
+    if range.include.is_empty() {
+        return Ok((Vec::new(), 0));
+    }
     let mut request = Vec::new();
     for oid in &range.include {
         request.extend_from_slice(oid.as_bytes());
@@ -746,6 +766,40 @@ pub fn guard_push_within(
         }
         Ok(scan) => Err(refusal(Gate::Push, Some(&scan.tally), None)),
         Err(failure) => Err(refusal(Gate::Push, None, Some(&failure))),
+    }
+}
+
+/// The landing gate for pure-ODB worktree integration (`land_queue` and
+/// `merge_tree`). Scans every commit reachable from `source_oid` that is not
+/// reachable from `exclude_oids`, failing closed on any credential hit, skip,
+/// or scan error.
+pub fn guard_land(
+    repo: &Path,
+    target_branch: &str,
+    source_oid: &str,
+    exclude_oids: &[String],
+) -> Result<(), CommandError> {
+    let range = PushRange {
+        remote: target_branch.to_string(),
+        include: vec![source_oid.to_string()],
+        exclude: exclude_oids.to_vec(),
+        non_commits: Vec::new(),
+    };
+    match scan_range(repo, &range, RangeLimits::DEFAULT) {
+        Ok(scan) if scan.tally.is_clean() => {
+            log::info!(
+                target: "leak_scan",
+                "land scanned clean by {ENGINE}: {} commits, {} inputs, {} lines, {} bytes in {} ms",
+                scan.commits_scanned,
+                scan.tally.inputs_scanned,
+                scan.tally.lines_scanned,
+                scan.tally.bytes_scanned,
+                scan.duration_ms
+            );
+            Ok(())
+        }
+        Ok(scan) => Err(refusal(Gate::Land, Some(&scan.tally), None)),
+        Err(failure) => Err(refusal(Gate::Land, None, Some(&failure))),
     }
 }
 

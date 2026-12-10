@@ -2,6 +2,7 @@ import { formatCoverageAgentPrompt } from "../coverage/report";
 import { formatSecretsAgentPrompt } from "../secrets/agentPrompt";
 import { formatStorageAgentPrompt } from "../storage/agentPrompt";
 import type { SecretsReport } from "../secrets/types";
+import type { EnvParityReport } from "../secrets/envParityTypes";
 import { AGENT_CONTEXT_CLIP_NOTE, boundAgentPrompt, safeBlock, safeText } from "../terminal/agentPromptText";
 
 export type HealthAgentAction = "deps" | "coverage" | "secrets" | "storage";
@@ -54,11 +55,12 @@ export function healthAgentPrompt(
   repoPath: string,
   report: string | null,
   secrets: SecretsReport | null = null,
+  envParity: EnvParityReport | null = null,
 ): string {
   switch (action) {
     case "deps": return formatDependencyAgentPrompt(report, repoPath);
     case "coverage": return formatCoverageAgentPrompt(null, repoPath);
-    case "secrets": return formatSecretsAgentPrompt(repoPath, secrets);
+    case "secrets": return formatSecretsAgentPrompt(repoPath, secrets, envParity);
     case "storage": return formatStorageAgentPrompt(repoPath);
   }
 }

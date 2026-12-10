@@ -89,6 +89,7 @@ describe("findChordTarget", () => {
   it("sends it to the view bar's field everywhere else, Graph's other lists and Diff included", () => {
     expect(findChordTarget({ tab: "history", section: "graph", historyList: "commits" })).toBe("page-search");
     expect(findChordTarget({ tab: "history", section: "graph", historyList: "moves" })).toBe("page-search");
+    expect(findChordTarget({ tab: "history", section: "graph", historyList: "ops" })).toBe("page-search");
     // The list is remembered while Diff is showing; Diff's field is the diff's find.
     expect(findChordTarget({ tab: "history", section: "diff", historyList: "suspects" })).toBe("page-search");
     expect(findChordTarget({ tab: "code", section: "explorer", historyList: "suspects" })).toBe("page-search");

@@ -63,6 +63,7 @@
   import LazyMount from "./LazyMount.svelte";
   import { loadGettingStartedChecklist } from "./lazyLoaders";
   import { gettingStartedStore } from "../tools/gettingStartedStore";
+  import { loadSlotHost } from "./lazyLoaders";
   import SidebarViewSwitch from "./SidebarViewSwitch.svelte";
   import PaneResizeMenu from "./PaneResizeMenu.svelte";
   import { panelId, tabId } from "../dom/tablist";
@@ -1096,6 +1097,10 @@
         <LazyMount load={loadGettingStartedChecklist} name="the getting started checklist" />
       {/if}
     {/if}
+    <div
+      class="shrink-0 flex flex-wrap items-center gap-1.5 px-2.5 py-1.5 min-w-0 overflow-hidden empty:hidden"
+      data-waylode-slot="sidebar:footer"
+    ><LazyMount load={loadSlotHost} name="Sidebar footer slots" props={{ slot: "sidebar:footer" }} /></div>
 {/snippet}
 
 {#snippet rail()}

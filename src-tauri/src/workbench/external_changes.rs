@@ -152,6 +152,7 @@ pub(crate) fn note_main_window_on_screen(on_screen: bool) {
     if on_screen {
         super::notifications::wake_installed();
     }
+    crate::watcher::note_window_visible(on_screen);
 }
 
 /// Wakes the loop so it sees that the host closed.

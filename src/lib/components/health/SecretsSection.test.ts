@@ -63,7 +63,7 @@ describe("SecretsSection", () => {
     // scan() itself outside the join of a scan already running.
     expect(source).toContain("scheduleAutoScan({");
     expect(source).toContain("stillNeeded:");
-    expect(source).toContain("onclick={() => scan(undefined, true)}");
+    expect(source).toContain("onclick={() => scan(undefined, true, includeHistory, includeIgnored)}");
     const effect = source.slice(source.indexOf("$effect(() => {"), source.indexOf("function recordFailure"));
     expect(effect.match(/scan\(path\)/g)).toHaveLength(2);
     expect(effect.indexOf("inflightScans.has(path)")).toBeLessThan(effect.indexOf("void scan(path)"));
@@ -78,22 +78,26 @@ describe("SecretsSection", () => {
     expect(source).toContain("total: report.findings_total");
   });
 
-  it("names the engines and asks Kingfisher for a second opinion only on a click", () => {
-    // An automatic scan sends no `secondOpinion` argument; the Rescan click
-    // sends it, and there is no second button for the same thing.
-    expect(source).toContain(
-      'invoke<unknown>("cmd_scan_secrets", secondOpinion ? { repoPath, secondOpinion: true } : { repoPath })',
-    );
-    expect(source).toContain("onclick={() => scan(undefined, true)}");
+  it("names the engines, isolates scan scopes, and asks Kingfisher or history/ignored scans only on a click", () => {
+    // An automatic scan sends only `{ repoPath }`; the Rescan click passes
+    // `secondOpinion: true` plus any opt-in history or ignored-file flags.
+    expect(source).toContain('invoke<unknown>("cmd_scan_secrets", args)');
+    expect(source).toContain("if (secondOpinion) args.secondOpinion = true;");
+    expect(source).toContain("if (includeHistory) args.includeHistory = true;");
+    expect(source).toContain("if (includeIgnored) args.includeIgnored = true;");
+    expect(source).toContain("onclick={() => scan(undefined, true, includeHistory, includeIgnored)}");
     expect(source).not.toContain("Deep scan with Kingfisher");
     expect(source).not.toContain("offersDeepScan");
     expect(source).toContain('data-testid="secrets-engine"');
     expect(source).toContain("{engineLabel(report)}");
-    // A click never attaches itself to an automatic scan already running,
-    // which never starts Kingfisher.
-    expect(source).toContain("secondOpinion ? repoPath + SECOND_OPINION_KEY : repoPath");
-    // The automatic scan is still the primary one.
+    // Scans with different scopes get distinct in-flight keys; automatic scan
+    // stays keyed by `repoPath`.
+    expect(source).toContain("if (!secondOpinion && !includeHistory && !includeIgnored) return repoPath;");
+    expect(source).toContain("scanKey(repoPath, secondOpinion, includeHistory, includeIgnored)");
+    // The automatic scan is still the fast working-tree-only one.
     expect(source).toContain("run: () => void scan(path)");
+    // History findings carry `<short-oid>:<path>` and must not offer Reveal in file manager.
+    expect(source).toContain('finding.location !== "outside" && finding.location !== "history"');
   });
 
   it("is a Health section, between the GitHub alerts and the issues", () => {
@@ -109,10 +113,12 @@ describe("SecretsSection", () => {
     expect(panel).toContain("onagent={sendSecretsToAgent}");
   });
 
-  it("renders without a repository, and offers no agent with no agent bar", () => {
+  it("renders without a repository, offers opt-in controls, and offers no agent with no agent bar", () => {
     const { body } = render(SecretsSection);
     expect(body).toContain("Working-tree secrets");
     expect(body).toContain("No repository open");
+    expect(body).toContain('data-testid="secrets-opt-history"');
+    expect(body).toContain('data-testid="secrets-opt-ignored"');
     expect(body).not.toContain("Fix with agent");
   });
 

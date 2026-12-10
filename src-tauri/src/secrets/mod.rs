@@ -14,7 +14,7 @@
 
 mod parse;
 mod primary;
-mod report;
+pub(crate) mod report;
 mod run;
 
 pub use parse::{

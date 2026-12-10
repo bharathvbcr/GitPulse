@@ -53,13 +53,34 @@
   } = $props();
 
   // Nothing here costs IPC: the graph store already holds every row it drew.
-  const rows = $derived($graphStore.rows);
-  const refsByCommit = $derived(buildRefsByCommit($graphStore.refs, $repoStore.tags));
+  // Field stores keep rows and refsByCommit isolated from unrelated store publishes.
+  const graphRowsStore = graphStore.rows;
+  const graphRefsStore = graphStore.refs;
+  const repoTagsStore = repoStore.tags;
+  const rows = $derived($graphRowsStore);
+  const loading = $derived($graphStore.isLoading);
+  const error = $derived($graphStore.error);
+  const hasActiveFilter = $derived(
+    $filterStore.searchQuery.trim() !== "" || Boolean($filterStore.selectedBranch),
+  );
+  const refsByCommit = $derived(buildRefsByCommit($graphRefsStore, $repoTagsStore));
   const closeTargets = $derived(buildCloseTargets(rows));
   const authorCounts = $derived(countCommitsByAuthor(rows));
   const hasMore = $derived($graphStore.hasMore && nextLoadLimit($graphStore.maxCommits) !== null);
   let loadingMore = $state(false);
   let loadError = $state<string | null>(null);
+
+  function retryLoad(): void {
+    const path = $repoStore.currentPath;
+    if (!path) return;
+    loadError = null;
+    // The store replays the failed request's limit (`errorRequest`) itself.
+    void graphStore.retry(path, $filterStore.searchQuery, $filterStore.selectedBranch);
+  }
+
+  function clearFilter(): void {
+    filterStore.clear();
+  }
 
   async function loadOlderHistory(): Promise<void> {
     const path = $repoStore.currentPath;
@@ -135,6 +156,9 @@
   {idPrefix}
   headId={$graphStore.headId}
   mainlineName={$graphStore.mainlineName}
+  isLoading={loading}
+  {error}
+  {hasActiveFilter}
   {hasMore}
   {loadingMore}
   {loadError}
@@ -147,6 +171,8 @@
   onHover={hoverCommit}
   onVisible={visible}
   onLoadMore={() => void loadOlderHistory()}
+  onRetry={retryLoad}
+  onClearFilter={clearFilter}
   {onOpenCommit}
   {onCompare}
   {onExitCompare}

@@ -281,6 +281,67 @@ describe("parseCodeintelStatus", () => {
         .freshness_reason,
     ).toBeNull();
   });
+
+  it("preserves coverage_gaps, quarantined_count, and resolution_rate when present and defaults safely when omitted", () => {
+    const emptySample = () => ({ total: 0, shown: 0, truncated: false, paths: [] });
+    const parsed = parseCodeintelStatus({
+      available: true,
+      db_path: "/x",
+      quarantined_count: 2,
+      resolution_rate: { resolved_sites: 10, unresolved_sites: 1, net_permille: 909 },
+      coverage_gaps: {
+        discovery_refused: emptySample(),
+        parse_failed: {
+          total: 1,
+          shown: 1,
+          truncated: false,
+          paths: [{ path: "src/broken.rs", reason: "invalid UTF-8" }],
+        },
+        pattern_recovered: emptySample(),
+        call_blind: emptySample(),
+        import_blind: emptySample(),
+        not_parsed: emptySample(),
+        partial_parse: emptySample(),
+        resolution_budget: emptySample(),
+        over_limit: {
+          total: 1,
+          shown: 1,
+          truncated: false,
+          paths: [{ path: "big.js", reason: "too big", bytes: 2048, limit: 1024 }],
+        },
+        excluded_by_policy: emptySample(),
+      },
+    });
+    expect(parsed.quarantined_count).toBe(2);
+    expect(parsed.resolution_rate).toEqual({
+      resolved_sites: 10,
+      unresolved_sites: 1,
+      net_permille: 909,
+    });
+    expect(parsed.coverage_gaps?.parse_failed.total).toBe(1);
+    expect(parsed.coverage_gaps?.parse_failed.paths).toEqual([
+      { path: "src/broken.rs", reason: "invalid UTF-8" },
+    ]);
+    expect(parsed.coverage_gaps?.over_limit.paths).toEqual([
+      { path: "big.js", reason: "too big", bytes: 2048, limit: 1024 },
+    ]);
+
+    const omitted = parseCodeintelStatus({ available: true, db_path: "/x" });
+    expect(omitted.coverage_gaps).toBeUndefined();
+    expect(omitted.quarantined_count).toBeUndefined();
+    expect(omitted.resolution_rate).toBeUndefined();
+
+    const nulled = parseCodeintelStatus({
+      available: true,
+      db_path: "/x",
+      coverage_gaps: null,
+      quarantined_count: null,
+      resolution_rate: null,
+    });
+    expect(nulled.coverage_gaps).toBeNull();
+    expect(nulled.quarantined_count).toBeNull();
+    expect(nulled.resolution_rate).toBeNull();
+  });
 });
 
 describe("buildFailureReason", () => {

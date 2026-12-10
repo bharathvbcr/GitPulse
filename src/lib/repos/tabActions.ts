@@ -142,6 +142,9 @@ export interface TabActionsDeps {
   askConfirm?: typeof defaultAskConfirm;
   requestRepositoryTrust?: typeof defaultRequestTrust;
   forgetRepository?: (path: string) => void;
+  touchSession?: (id: string) => void;
+  trimSessions?: () => void;
+  reloadSelectedDiff?: () => Promise<void>;
 }
 
 /**
@@ -296,8 +299,29 @@ export function createTabActions(deps: TabActionsDeps) {
     }
     const revealed = deps.activeSession();
     if (revealed) {
-      deps.putSession(deps.bumped(revealed));
+      deps.touchSession?.(revealed.id);
+      const next = deps.bumped(revealed);
+      const needsHydrate = !revealed.hasHydrated && !revealed.trustRequired && !revealed.error;
+      deps.putSession({
+        ...next,
+        ...(needsHydrate ? { isLoading: true } : {}),
+      });
       statusPoller.ensure();
+      if (needsHydrate) {
+        void hydration.hydrate(revealed.id, revealed.path, next.generation).then(() => {
+          const live = deps.getInternal().sessions[revealed.id];
+          if (
+            live &&
+            deps.getInternal().workspace.activeId === revealed.id &&
+            live.generation === next.generation &&
+            !live.error &&
+            !live.trustRequired &&
+            live.selectedDiff === null
+          ) {
+            void deps.reloadSelectedDiff?.();
+          }
+        });
+      }
     }
     deps.syncFilterFromSession(deps.activeSession());
     deps.publish();
@@ -522,6 +546,8 @@ export function createTabActions(deps: TabActionsDeps) {
     deps.putSession(session);
     const shouldPresent = activate && deps.getInternal().workspace.activeId === opened.id;
     if (shouldPresent) {
+      deps.touchSession?.(opened.id);
+      deps.trimSessions?.();
       deps.syncFilterFromSession(session);
       graph.showRepo(session.path);
     }
@@ -763,6 +789,8 @@ export function createTabActions(deps: TabActionsDeps) {
       deps.publish();
       return;
     }
+    deps.touchSession?.(id);
+    deps.trimSessions?.();
     deps.syncFilterFromSession(session);
     const activation = deps.bumped(session);
     deps.putSession({ ...activation, isLoading: !session.hasHydrated, error: null });
@@ -828,6 +856,7 @@ export function createTabActions(deps: TabActionsDeps) {
     if (
       extras.force ||
       refreshOwed ||
+      !targetSession.hasHydrated ||
       !hydration.snapshotIsFresh(targetId, liveBeforeHydrate.generation)
     ) {
       await hydration.hydrate(
@@ -835,6 +864,17 @@ export function createTabActions(deps: TabActionsDeps) {
         liveBeforeHydrate.path,
         liveBeforeHydrate.generation,
       );
+    }
+    const live = deps.getInternal().sessions[id];
+    if (
+      live &&
+      deps.getInternal().workspace.activeId === id &&
+      live.generation === activation.generation &&
+      !live.error &&
+      !live.trustRequired &&
+      live.selectedDiff === null
+    ) {
+      void deps.reloadSelectedDiff?.();
     }
     statusPoller.ensure();
     deps.flushPersist();

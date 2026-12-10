@@ -44,7 +44,7 @@ import type { StorageReport } from "../storage/types";
 import { formatDisplayFailure, reportPanelError } from "../diagnostics/report";
 import { INTERNAL_ERROR_COPY } from "../ui/formatError";
 import { createMetric, createMetricRegistry, type Metric } from "./freshness";
-import { dependsOnStorage, dependsOnWorktreeContent } from "../repos/changeScope";
+import { dependsOnCoverage, dependsOnStorage, dependsOnWorktreeContent } from "../repos/changeScope";
 
 /**
  * Shared failure wiring for every metric.
@@ -118,6 +118,14 @@ export const locMetric: Metric<LanguageStatsReport> = createMetric<LanguageStats
 });
 
 /**
+ * Short debounce for direct coverage artifact writes (`ChangeKind::Coverage`).
+ * Coalesces back-to-back writes (e.g. truncate + write) without waiting for
+ * `minIntervalMs` or `COST_FLOOR`, which remain in force for general worktree
+ * edits.
+ */
+const COVERAGE_ARTIFACT_DEBOUNCE_MS = 350;
+
+/**
  * The coverage report, measured once for every panel that wants it.
  *
  * `PulseView` and `CoverageViewer` each used to invoke `cmd_scan_coverage`
@@ -133,9 +141,25 @@ export const coverageMetric: Metric<CoverageReport> = createMetric<CoverageRepor
   costFloor: COST_FLOOR,
   isPartial: (report) => report?.truncated === true,
   maxRepos: MAX_TRACKED_REPOS,
-  dependsOn: dependsOnWorktreeContent,
+  dependsOn: dependsOnCoverage,
+  fastDebounceMs: (change) => (change.kinds.includes("coverage") ? COVERAGE_ARTIFACT_DEBOUNCE_MS : null),
   ...failureWiring("coverage"),
 });
+
+/**
+ * Scans coverage with an explicit Git diff baseline (e.g. `"main"` or a
+ * commit SHA for branch/PR comparison). Working-tree scans use `coverageMetric`
+ * directly so every panel shares one cached measurement.
+ */
+export function scanCoverageForBase(
+  repoPath: string,
+  diffBase: string | null,
+): Promise<CoverageReport> {
+  return invoke<CoverageReport>(
+    "cmd_scan_coverage",
+    diffBase ? { repoPath, diffBase } : { repoPath },
+  );
+}
 
 /** Disk usage, the most expensive scan in the app. */
 export const storageMetric: Metric<StorageReport> = createMetric<StorageReport>({

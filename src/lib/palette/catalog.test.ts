@@ -61,6 +61,13 @@ describe("command catalog and context", () => {
     // must be switched after it.
     expect(calls).toEqual(["tab:history:graph", "list:moves"]);
     expect(buildCommands(ready(), () => {}).some(item => item.id === "history:reflog")).toBe(false);
+
+    calls.length = 0;
+    const opsCommand = buildCommands(ready(), () => {}).find(item => item.id === "history:agent-ops");
+    expect(opsCommand?.label).toContain("Agent ops");
+    expect(opsCommand?.disabledReason).toBeUndefined();
+    await opsCommand?.action();
+    expect(calls).toEqual(["tab:history:graph", "list:ops"]);
   });
   it("keeps a door to Search and Blame, which are toggles inside Explorer rather than sections", async () => {
     // They were sections of Code, and the registry generated their commands.

@@ -1,5 +1,14 @@
 import { describe, expect, it } from "vitest";
-import { allTurnTotals, changedTurns, collectChanges, describeCode, hasAnyChange, parsePatch } from "./changes";
+import {
+  allTurnTotals,
+  changedTurns,
+  collectChanges,
+  describeCode,
+  hasAnyChange,
+  hunksFromInput,
+  hunksToUnifiedDiff,
+  parsePatch,
+} from "./changes";
 import { applyLine, emptyThread } from "./reduce";
 
 describe("parsePatch", () => {
@@ -25,6 +34,28 @@ describe("parsePatch", () => {
       { oldStart: 10, oldLines: 1, newStart: 11, newLines: 1, lines: ["-x", "+y"] },
     ]);
     expect(parsePatch("Binary files a/x.png and b/x.png differ")).toEqual({ hunks: [], binary: true });
+  });
+
+  it("resets hunk collection across diff --git file boundaries", () => {
+    const patch = [
+      "diff --git a/a.ts b/a.ts",
+      "--- a/a.ts",
+      "+++ b/a.ts",
+      "@@ -1,1 +1,1 @@",
+      "-oldA",
+      "+newA",
+      "diff --git a/b.ts b/b.ts",
+      "--- a/b.ts",
+      "+++ b/b.ts",
+      "@@ -5,1 +5,1 @@",
+      "-oldB",
+      "+newB",
+    ].join("\n");
+    const { hunks } = parsePatch(patch);
+    expect(hunks).toEqual([
+      { oldStart: 1, oldLines: 1, newStart: 1, newLines: 1, lines: ["-oldA", "+newA"] },
+      { oldStart: 5, oldLines: 1, newStart: 5, newLines: 1, lines: ["-oldB", "+newB"] },
+    ]);
   });
 });
 
@@ -80,5 +111,111 @@ describe("collectChanges on an SSH thread", () => {
     expect(state.items.filter((i) => i.kind === "notice")).toEqual([]);
     applyLine(state, JSON.stringify({ type: "mavi_user", text: "b", turn: 2, baseline: "unavailable" }));
     expect(state.items.filter((i) => i.kind === "notice")).toHaveLength(1);
+  });
+});
+
+describe("allTurnTotals incremental caching", () => {
+  it("memoizes finalized turns without rescanning settled prefix items on tail appends", () => {
+    const state = emptyThread();
+    applyLine(state, JSON.stringify({ type: "mavi_user", text: "t1", turn: 1 }));
+    applyLine(
+      state,
+      JSON.stringify({
+        type: "assistant",
+        message: {
+          id: "m1",
+          content: [{ type: "tool_use", id: "e1", name: "Edit", input: { file_path: "/r/a.ts", old_string: "a", new_string: "b\nc" } }],
+        },
+      }),
+    );
+    applyLine(
+      state,
+      JSON.stringify({
+        type: "user",
+        message: { content: [{ type: "tool_result", tool_use_id: "e1", content: "ok" }] },
+      }),
+    );
+    applyLine(state, JSON.stringify({ type: "result", subtype: "success" }));
+
+    const settledTool = state.items.find((i) => i.kind === "tool")!;
+    let kindReads = 0;
+    Object.defineProperty(settledTool, "kind", {
+      enumerable: true,
+      configurable: true,
+      get() {
+        kindReads += 1;
+        return "tool";
+      },
+    });
+
+    const first = allTurnTotals(state, "/r");
+    expect(first.get(1)).toEqual({ files: 1, added: 2, removed: 1 });
+
+    // Appending turn 2 and streaming assistant text does not rescan settled turn 1.
+    applyLine(state, JSON.stringify({ type: "mavi_user", text: "t2", turn: 2 }));
+    applyLine(
+      state,
+      JSON.stringify({
+        type: "assistant",
+        message: {
+          id: "m2",
+          content: [{ type: "tool_use", id: "e2", name: "Edit", input: { file_path: "/r/b.ts", old_string: "x", new_string: "y" } }],
+        },
+      }),
+    );
+    const readsBeforeSecond = kindReads;
+    const second = allTurnTotals(state, "/r");
+    expect(second.get(1)).toEqual({ files: 1, added: 2, removed: 1 });
+    expect(second.get(2)).toEqual({ files: 1, added: 1, removed: 1 });
+    expect(kindReads).toBe(readsBeforeSecond);
+
+    // Late turnFiles on turn 1 still merges accurately without rescanning turn 1 items.
+    applyLine(state, JSON.stringify({ type: "mavi_turn_files", turn: 1, available: true, moved: [{ path: "extra.ts", code: " M" }] }));
+    const readsBeforeThird = kindReads;
+    const third = allTurnTotals(state, "/r");
+    expect(third.get(1)).toEqual({ files: 2, added: 2, removed: 1 });
+    expect(kindReads).toBe(readsBeforeThird);
+
+    // Front splice invalidates the cache cleanly.
+    state.items.splice(0, 2);
+    const afterTrim = allTurnTotals(state, "/r");
+    expect(afterTrim.get(1)).toEqual({ files: 1, added: 0, removed: 0 });
+    expect(afterTrim.get(2)).toEqual({ files: 1, added: 1, removed: 1 });
+  });
+});
+
+describe("hunksFromInput and hunksToUnifiedDiff", () => {
+  it("preserves proposed edits exceeding 400 lines without truncation", () => {
+    const content = Array.from({ length: 650 }, (_, i) => `export const line${i + 1} = ${i + 1};`).join("\n");
+    const hunks = hunksFromInput({ name: "Write", input: { content } });
+    expect(hunks).toHaveLength(1);
+    expect(hunks[0]!.newLines).toBe(650);
+    expect(hunks[0]!.lines).toHaveLength(650);
+    expect(hunks[0]!.lines[0]).toBe("+export const line1 = 1;");
+    expect(hunks[0]!.lines[649]).toBe("+export const line650 = 650;");
+  });
+
+  it("converts MaviHunk[] into unified diff text for attributed and proposed edits", () => {
+    const numbered = hunksToUnifiedDiff("src/app.ts", [
+      { oldStart: 5, oldLines: 1, newStart: 5, newLines: 2, lines: ["-old", "+new1", "+new2"] },
+    ]);
+    expect(numbered).toBe(
+      [
+        "diff --git a/src/app.ts b/src/app.ts",
+        "--- a/src/app.ts",
+        "+++ b/src/app.ts",
+        "@@ -5,1 +5,2 @@",
+        "-old",
+        "+new1",
+        "+new2",
+      ].join("\n"),
+    );
+
+    const proposed = hunksToUnifiedDiff(
+      "src/app.ts",
+      [{ oldStart: 0, oldLines: 1, newStart: 0, newLines: 1, lines: ["-a", "+b"] }],
+      { numbered: false },
+    );
+    expect(proposed).toContain("@@ -0,1 +0,1 @@ Proposed");
   });
 });

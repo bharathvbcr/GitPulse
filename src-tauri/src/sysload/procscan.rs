@@ -654,24 +654,9 @@ fn work_repos_of(
     ranked.into_iter().map(|(path, _, _)| path).collect()
 }
 
-/// The primary repository the work descendants of `pid` name, or `None` when
-/// no descendant yields repository evidence.
-#[allow(dead_code)]
-fn work_repo_of(
-    pid: i32,
-    children: &HashMap<i32, Vec<i32>>,
-    stop_pids: &std::collections::HashSet<i32>,
-    cwd_of: &dyn Fn(i32) -> Option<PathBuf>,
-    argv_of: &mut dyn FnMut(i32) -> Option<Vec<String>>,
-) -> Option<PathBuf> {
-    work_repos_of(pid, children, stop_pids, cwd_of, argv_of)
-        .into_iter()
-        .next()
-}
-
 /// The working directory and all discovered repository roots of each row, read
 /// once. The working directory is the OS's, except for an IDE-hosted session
-/// whose own directory is in no repository, which takes [`work_repo_of`] (and
+/// whose own directory is in no repository, which takes [`work_repos_of`] (and
 /// records every workspace root in `workspace_roots`). Reads arguments only,
 /// spawns nothing.
 fn session_cwds_and_roots(
@@ -4153,13 +4138,22 @@ mod os {
         }
     }
 
-    // Deprecated in `libc` in favour of the `mach2` crate, which this build
-    // does not depend on; the call and its layout are stable.
-    #[allow(deprecated)]
-    fn timebase() -> (u32, u32) {
-        let mut tb = libc::mach_timebase_info { numer: 0, denom: 0 };
-        // SAFETY: a live mach_timebase_info.
-        if unsafe { libc::mach_timebase_info(&mut tb) } != 0 || tb.denom == 0 {
+    #[repr(C)]
+    struct MachTimebaseInfo {
+        numer: u32,
+        denom: u32,
+    }
+
+    extern "C" {
+        fn mach_timebase_info(info: *mut MachTimebaseInfo) -> libc::kern_return_t;
+    }
+
+    /// Reads the Mach absolute-time numerator and denominator directly from
+    /// `libSystem` so tick counts can be converted to nanoseconds.
+    pub(super) fn timebase() -> (u32, u32) {
+        let mut tb = MachTimebaseInfo { numer: 0, denom: 0 };
+        // SAFETY: `tb` is a live `mach_timebase_info_data_t` buffer.
+        if unsafe { mach_timebase_info(&mut tb) } != 0 || tb.denom == 0 {
             return (1, 1);
         }
         (tb.numer, tb.denom)
@@ -9448,6 +9442,20 @@ pub(crate) mod tests {
             "described {} of {} listed",
             view.processes,
             listed.len()
+        );
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn macos_timebase_returns_nonzero_ratio() {
+        let (numer, denom) = os::timebase();
+        assert!(
+            numer > 0,
+            "expected non-zero Mach timebase numerator, got {numer}"
+        );
+        assert!(
+            denom > 0,
+            "expected non-zero Mach timebase denominator, got {denom}"
         );
     }
 

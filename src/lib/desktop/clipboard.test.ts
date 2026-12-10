@@ -1,5 +1,13 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { copyImageBlob, copyText, createCopyFlash, readClipboardText, type WebClipboard } from "./clipboard";
+import {
+  copyImageBlob,
+  copyText,
+  createCopyFlash,
+  readClipboardContent,
+  readClipboardText,
+  type ClipboardReadItem,
+  type WebClipboard,
+} from "./clipboard";
 
 function fakeDocument(execResult: boolean) {
   const removed: string[] = [];
@@ -66,6 +74,120 @@ describe("readClipboardText", () => {
     expect(await readClipboardText({ clipboard: {} })).toEqual({ ok: false, reason: "unavailable" });
     const refused = { readText: () => Promise.reject(new Error("NotAllowedError")) };
     expect(await readClipboardText({ clipboard: refused })).toEqual({ ok: false, reason: "failed" });
+  });
+});
+
+function fakeReadItem(entries: Record<string, Blob>): ClipboardReadItem {
+  return {
+    types: Object.keys(entries),
+    getType: async (type: string) => {
+      const blob = entries[type];
+      if (!blob) throw new Error(`Missing type ${type}`);
+      return blob;
+    },
+  };
+}
+
+describe("readClipboardContent", () => {
+  it("returns plain text from clipboard.read()", async () => {
+    const item = fakeReadItem({
+      "text/plain": new Blob(["hello\nworld"], { type: "text/plain" }),
+    });
+    expect(await readClipboardContent({ clipboard: { read: async () => [item] } })).toEqual({
+      ok: true,
+      kind: "text",
+      text: "hello\nworld",
+    });
+  });
+
+  it("prefers non-empty plain text over an accompanying image preview", async () => {
+    const imageBlob = new Blob(["png-bytes"], { type: "image/png" });
+    const item = fakeReadItem({
+      "image/png": imageBlob,
+      "text/plain": new Blob(["copied code"], { type: "text/plain" }),
+    });
+    expect(await readClipboardContent({ clipboard: { read: async () => [item] } })).toEqual({
+      ok: true,
+      kind: "text",
+      text: "copied code",
+    });
+  });
+
+  it("returns an image blob when there is no non-empty plain text", async () => {
+    const imageBlob = new Blob(["png-bytes"], { type: "image/png" });
+    const imageOnly = fakeReadItem({ "image/png": imageBlob });
+    expect(await readClipboardContent({ clipboard: { read: async () => [imageOnly] } })).toEqual({
+      ok: true,
+      kind: "image",
+      blob: imageBlob,
+    });
+
+    const emptyTextPlusImage = fakeReadItem({
+      "text/plain": new Blob([""], { type: "text/plain" }),
+      "image/png": imageBlob,
+    });
+    expect(await readClipboardContent({ clipboard: { read: async () => [emptyTextPlusImage] } })).toEqual({
+      ok: true,
+      kind: "image",
+      blob: imageBlob,
+    });
+  });
+
+  it("returns empty when clipboard.read() yields no non-empty text or image", async () => {
+    expect(await readClipboardContent({ clipboard: { read: async () => [] } })).toEqual({
+      ok: true,
+      kind: "empty",
+    });
+    const emptyBlobItem = fakeReadItem({
+      "text/plain": new Blob([""], { type: "text/plain" }),
+      "image/png": new Blob([], { type: "image/png" }),
+    });
+    expect(await readClipboardContent({ clipboard: { read: async () => [emptyBlobItem] } })).toEqual({
+      ok: true,
+      kind: "empty",
+    });
+  });
+
+  it("falls back to readText when clipboard.read is missing or rejects", async () => {
+    expect(await readClipboardContent({ clipboard: { readText: async () => "fallback text" } })).toEqual({
+      ok: true,
+      kind: "text",
+      text: "fallback text",
+    });
+    expect(await readClipboardContent({ clipboard: { readText: async () => "" } })).toEqual({
+      ok: true,
+      kind: "empty",
+    });
+    expect(
+      await readClipboardContent({
+        clipboard: {
+          read: () => Promise.reject(new Error("NotAllowedError")),
+          readText: async () => "recovered",
+        },
+      }),
+    ).toEqual({
+      ok: true,
+      kind: "text",
+      text: "recovered",
+    });
+  });
+
+  it("reports unavailable when no read API exists and failed when reads reject", async () => {
+    expect(await readClipboardContent({ clipboard: null })).toEqual({ ok: false, reason: "unavailable" });
+    expect(await readClipboardContent({ clipboard: {} })).toEqual({ ok: false, reason: "unavailable" });
+    expect(
+      await readClipboardContent({
+        clipboard: { read: () => Promise.reject(new Error("NotAllowedError")) },
+      }),
+    ).toEqual({ ok: false, reason: "failed" });
+    expect(
+      await readClipboardContent({
+        clipboard: {
+          read: () => Promise.reject(new Error("NotAllowedError")),
+          readText: () => Promise.reject(new Error("NotAllowedError")),
+        },
+      }),
+    ).toEqual({ ok: false, reason: "failed" });
   });
 });
 

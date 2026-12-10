@@ -63,7 +63,7 @@ describe("BranchList header", () => {
     // The section label is the sentence-case gp-label (design-lint rules 1 and
     // 2 refuse the uppercase + tracking + text-[10px] spelling).
     const titleRow = header.match(
-      /<div class="[^"]*\bgp-label\b[^"]*">\s*Branches \(\{\$repoStore\.branches\.length\}\)\s*<\/div>/
+      /<div class="[^"]*\bgp-label\b[^"]*">\s*Branches \(\{totalBranchCount\}\)\s*<\/div>/
     );
     expect(header).not.toContain("uppercase");
     expect(titleRow).not.toBeNull();
@@ -591,16 +591,16 @@ describe("BranchList density-aware rows", () => {
   });
 
   it("drives every row's height and content-visibility hint from the metrics module", () => {
-    // Branch, tag, folder-header and section-header rows all carry both.
+    // Branch, tag, folder-header, section-header, and section-pager rows all carry both.
     // A row kind added without them is a hole in the windowing, so the count
     // is a deliberate tripwire rather than a derived number.
     const declared = [...source.matchAll(/height: \{([A-Z_]+)\}px/g)].map((m) => m[1]);
-    expect(declared).toHaveLength(4);
-    // Only the two metrics-derived heights exist, and each row's
+    expect(declared).toHaveLength(5);
+    // Only the metrics-derived heights exist, and each row's
     // contain-intrinsic-size hint names the SAME variable as its height —
     // a mismatched pair is exactly the drift this module was created to stop.
     for (const name of declared) {
-      expect(["HEADER_HEIGHT", "BRANCH_HEIGHT"]).toContain(name);
+      expect(["HEADER_HEIGHT", "BRANCH_HEIGHT", "PAGER_HEIGHT"]).toContain(name);
     }
     for (const name of new Set(declared)) {
       const heights = (source.match(new RegExp(`height: \\{${name}\\}px`, "g")) ?? []).length;
@@ -609,10 +609,12 @@ describe("BranchList density-aware rows", () => {
       ).length;
       expect(hints).toBe(heights);
     }
-    // Branch rows are the only kind that grows; the other three stay headers.
+    // Branch rows and section-pager rows have dedicated heights; headers stay compact.
     expect((source.match(/height: \{BRANCH_HEIGHT\}px/g) ?? []).length).toBe(1);
+    expect((source.match(/height: \{PAGER_HEIGHT\}px/g) ?? []).length).toBe(1);
     expect((source.match(/height: \{HEADER_HEIGHT\}px/g) ?? []).length).toBe(3);
     expect(source).toContain('sidebarRowHeight("branch", $densityStore, rowLayout)');
+    expect(source).toContain('sidebarRowHeight("section-pager", $densityStore, rowLayout)');
     expect(source).toContain("branchRowHeight($densityStore)");
   });
 
@@ -659,7 +661,13 @@ describe("BranchList freshness badges", () => {
     expect(repo).not.toContain("$repoStore");
     expect(repo).toContain("freshnessStore.forRepo($currentRepoPath);");
     expect(source).toContain('const freshness = freshnessStore.consumer("branches");');
-    expect(source).toContain("const branchInfos = $derived($repoStore.branches);");
+    expect(source).toContain("const branchesStore = repoStore.branches;");
+    expect(source).toContain("const tagsStore = repoStore.tags;");
+    expect(source).toContain("const statusesStore = repoStore.statuses;");
+    expect(source).toContain("const branchInfos = $derived($branchesStore);");
+    expect(source).not.toMatch(/\$repoStore\.branches\b/);
+    expect(source).not.toMatch(/\$repoStore\.tags\b/);
+    expect(source).not.toMatch(/\$repoStore\.statuses\b/);
   });
 
   it("never resets the shared store unconditionally", () => {
@@ -704,5 +712,50 @@ describe("BranchList keyboard reveal", () => {
     expect(body).toContain("containerEl.scrollTop");
     expect(body).toContain("containerEl.clientHeight");
     expect(body).not.toContain("viewportHeight");
+  });
+});
+
+describe("BranchList worktree badge", () => {
+  it("renders a compact wt chip with owning worktree path tooltip on linked-worktree branches", () => {
+    expect(source).toContain("{#if !branch.is_remote && branch.worktree_path && !branch.is_current}");
+    expect(source).toContain('data-testid="branch-worktree-chip"');
+    expect(source).toContain('title="Checked out in worktree: {branch.worktree_path}"');
+  });
+});
+
+describe("BranchList paginated remote branches", () => {
+  it("displays true branchCounts totals while keeping remote sections bounded with a pager footer", () => {
+    expect(source).toContain("$repoStore.branchCounts");
+    expect(source).toContain("$repoStore.remoteBranchPagination");
+    expect(source).toContain("sectionDisplayCount(");
+    expect(source).toContain("flattenRows(filteredSections, isCollapsed, remotePagination, hidePagers)");
+    expect(source).toContain('row.kind === "section-pager"');
+    expect(source).toContain("Showing {row.loadedCount} of {row.totalCount}");
+    expect(source).toContain("Load all {row.totalCount}");
+  });
+
+  it("indicates unloaded remote branches on Active and Stale filter chips", () => {
+    expect(source).toContain("hasUnloadedRemotes");
+    expect(source).toContain('Active ({activeCount}{hasUnloadedRemotes ? "+" : ""})');
+    expect(source).toContain('Stale ({staleCount}{hasUnloadedRemotes ? "+" : ""})');
+  });
+
+  it("preserves scroll position and focused row when appending remote branch pages", () => {
+    const loadMoreBody = functionBody(source, "handleLoadMore");
+    expect(loadMoreBody).toContain("const prevScrollTop = containerEl?.scrollTop ?? 0;");
+    expect(loadMoreBody).toContain("repoStore.loadMoreRemoteBranches(remote, REMOTE_BRANCH_PAGE_SIZE)");
+    expect(loadMoreBody).toContain("containerEl.scrollTop = prevScrollTop;");
+    expect(loadMoreBody).toContain("treeEl?.focus({ preventScroll: true })");
+    const loadAllBody = functionBody(source, "handleLoadAll");
+    expect(loadAllBody).toContain("const prevScrollTop = containerEl?.scrollTop ?? 0;");
+    expect(loadAllBody).toContain("repoStore.loadAllRemoteBranches(remote)");
+    expect(loadAllBody).toContain("containerEl.scrollTop = prevScrollTop;");
+    expect(loadAllBody).toContain("treeEl?.focus({ preventScroll: true })");
+  });
+
+  it("routes debounced text search to the backend when remote pages remain unloaded", () => {
+    expect(source).toContain(".searchBranches(");
+    expect(source).toContain("remoteSearchBranches");
+    expect(source).toContain("mergeBranchesByIdentity(");
   });
 });

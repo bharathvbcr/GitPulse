@@ -1,9 +1,10 @@
 import { describe, expect, it, vi } from "vitest";
-import { get } from "svelte/store";
+import { get, writable } from "svelte/store";
 import {
   NATIVE_RENDERING_SOURCE,
   applyNativeRendering,
   failureStatus,
+  highRefreshLoadGateReason,
   installNativeRendering,
   nativeRenderingBoot,
   setNativeRenderingBoot,
@@ -15,6 +16,8 @@ import {
 } from "./nativeRendering";
 import { interfaceStore } from "../stores/interfaceStore";
 import { resetHostPlatformForTests } from "../stores/platformStore";
+import type { HostLoadPulse } from "../stores/hostLoadStore";
+import { BUSY_LOAD, createHostHeadroomStore, evaluatePulsePressure } from "../ui/appearance/hostHeadroom";
 
 const OFF = { requested: false, active: false, reason: null };
 const on = { requested: true, active: true, reason: null };
@@ -233,5 +236,76 @@ describe("installNativeRendering", () => {
     await settle();
     stop();
     expect(calls).toEqual([false, true, false]);
+  });
+
+  const quietPulse: HostLoadPulse = {
+    state: "fresh",
+    pressure: "normal",
+    level: "normal",
+    age_ms: 500,
+    enabled: true,
+    compressor_thrash: false,
+    role: "writer",
+    governor: {
+      admit: true,
+      shed_background: false,
+      shed_reactive: false,
+      binding: null,
+      refusing_for_s: null,
+      notice: false,
+      overridden: false,
+      largest_foreign: null,
+    },
+    power: "ac",
+    thermal: "nominal",
+    load_per_core: 0.2,
+  };
+
+  it.each([
+    ["battery power", { power: "battery" as const }],
+    ["serious thermal state", { thermal: "serious" as const }],
+    ["critical thermal state", { thermal: "critical" as const }],
+    ["memory pressure", { pressure: "warn" as const }],
+    ["compressor thrash", { compressor_thrash: true }],
+    ["load above BUSY_LOAD", { load_per_core: BUSY_LOAD + 0.1 }],
+  ])("withholds highRefresh in requestFor on %s and restores once headroom returns", (_label, patch) => {
+    const constrained = evaluatePulsePressure({ ...quietPulse, ...patch });
+    expect(
+      requestFor({ nativeGlass: true, highRefresh: true }, { liquid_glass: true, high_refresh: true }, constrained),
+    ).toEqual({ liquidGlass: true, highRefresh: false });
+
+    const recovered = evaluatePulsePressure(quietPulse);
+    expect(
+      requestFor({ nativeGlass: true, highRefresh: true }, { liquid_glass: true, high_refresh: true }, recovered),
+    ).toEqual({ liquidGlass: true, highRefresh: true });
+  });
+
+  it("gates 120 Hz in installNativeRendering without mutating interfaceStore and restores on recovery", async () => {
+    reset({ nativeGlass: false, highRefresh: true });
+    const pulse = writable<HostLoadPulse | null>(quietPulse);
+    const headroom = createHostHeadroomStore(pulse);
+    const apply = vi.fn(async (req: { liquidGlass: boolean; highRefresh: boolean }) => ({
+      liquid_glass: OFF,
+      high_refresh: req.highRefresh ? on : OFF,
+    }));
+    const stop = installNativeRendering({ ...deps(apply), headroom });
+    await settle();
+    expect(apply).toHaveBeenLastCalledWith({ liquidGlass: false, highRefresh: true });
+    expect(get(highRefreshLoadGateReason)).toBeNull();
+
+    // Battery pressure withholds highRefresh and surfaces a reason without altering saved prefs.
+    pulse.set({ ...quietPulse, power: "battery" });
+    await settle();
+    expect(apply).toHaveBeenLastCalledWith({ liquidGlass: false, highRefresh: false });
+    expect(get(highRefreshLoadGateReason)).toContain("battery");
+    expect(get(interfaceStore).highRefresh).toBe(true);
+
+    // Headroom returns: 120 Hz reconciles back on and notice clears.
+    pulse.set(quietPulse);
+    await settle();
+    expect(apply).toHaveBeenLastCalledWith({ liquidGlass: false, highRefresh: true });
+    expect(get(highRefreshLoadGateReason)).toBeNull();
+
+    stop();
   });
 });

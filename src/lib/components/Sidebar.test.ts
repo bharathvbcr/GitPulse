@@ -1,9 +1,14 @@
 import { readFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
-import { describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it } from "vitest";
 import { render } from "svelte/server";
 import Sidebar, { workingTreeSegments } from "./Sidebar.svelte";
+import { preloadMountForTests } from "./LazyMount.svelte";
+import { loadSlotHost } from "./lazyLoaders";
+import { layoutStore } from "../sidebar/layoutStore";
+import { panelModes } from "../ui/panelMode";
+import { slotRegistry } from "../ui/slotRegistry";
 import { summarizeStatuses, type StatusLike } from "../files/fileStatus";
 
 const source = readFileSync(
@@ -489,5 +494,61 @@ describe("Sidebar change lists", () => {
     expect(explorerPaneSource).toContain('data-testid="sidebar-explorer-open-page"');
     expect(explorerPaneSource).toContain('aria-label="Open the Explorer page"');
     expect(explorerPaneSource).toContain("onclick={openExplorerPage}");
+  });
+});
+
+describe("Sidebar footer mod slot", () => {
+  afterEach(() => {
+    slotRegistry.clear();
+    layoutStore.reset();
+    panelModes.set("sidebar", "docked");
+  });
+
+  it("mounts sidebar:footer lazily via LazyMount and loadSlotHost in docked and overlay expanded modes, never in the collapsed rail", async () => {
+    expect(source).toContain('import LazyMount from "./LazyMount.svelte"');
+    expect(source).toContain('import { loadSlotHost } from "./lazyLoaders"');
+    expect(source).toContain('props={{ slot: "sidebar:footer" }}');
+
+    const rail = source.slice(source.indexOf("{#snippet rail()}"), source.indexOf("{#snippet resizer()}"));
+    expect(rail).not.toContain("sidebar:footer");
+    expect(rail).not.toContain("loadSlotHost");
+
+    await preloadMountForTests(loadSlotHost);
+    slotRegistry.replaceAll([
+      {
+        id: "demo:footer-btn",
+        modId: "demo",
+        slot: "sidebar:footer",
+        node: { kind: "button", label: "Quick Sync", actionId: "repo.fetch", tone: "accent" },
+      },
+    ]);
+
+    // Docked expanded mode renders sidebar:footer.
+    panelModes.set("sidebar", "docked");
+    layoutStore.reset();
+    const dockedExpanded = render(Sidebar).body;
+    expect(dockedExpanded).toContain('data-waylode-slot="sidebar:footer"');
+    expect(dockedExpanded).toContain('data-waylode-slot-host="sidebar:footer"');
+    expect(dockedExpanded).toContain("Quick Sync");
+
+    // Overlay expanded mode renders sidebar:footer inside the floating panel, not the rail.
+    panelModes.set("sidebar", "overlay");
+    layoutStore.reset();
+    const overlayExpanded = render(Sidebar).body;
+    expect(overlayExpanded).toContain('data-sidebar-panel');
+    expect(overlayExpanded).toContain('data-waylode-slot="sidebar:footer"');
+    expect(overlayExpanded).toContain('data-waylode-slot-host="sidebar:footer"');
+    expect(overlayExpanded).toContain("Quick Sync");
+
+    // Collapsed rail hides sidebar:footer in both docked and overlay modes.
+    layoutStore.toggleCollapsed();
+    const overlayCollapsed = render(Sidebar).body;
+    expect(overlayCollapsed).not.toContain('data-waylode-slot="sidebar:footer"');
+    expect(overlayCollapsed).not.toContain("Quick Sync");
+
+    panelModes.set("sidebar", "docked");
+    const dockedCollapsed = render(Sidebar).body;
+    expect(dockedCollapsed).not.toContain('data-waylode-slot="sidebar:footer"');
+    expect(dockedCollapsed).not.toContain("Quick Sync");
   });
 });

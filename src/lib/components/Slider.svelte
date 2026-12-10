@@ -34,6 +34,53 @@
     if (key === "PageDown") return -PAGE_STEPS;
     return 0;
   }
+
+  export interface FrameCoalescer<T> {
+    schedule(value: T): void;
+    cancel(): void;
+  }
+
+  /**
+   * Coalesces rapid `oninput` bursts to at most one callback per animation frame
+   * when `requestAnimationFrame` is available, falling back to synchronous
+   * delivery in SSR or unit-test runtimes without it.
+   */
+  export function createFrameCoalescer<T>(
+    flush: (value: T) => void,
+    scheduleFrame: ((callback: () => void) => number) | null =
+      typeof requestAnimationFrame === "function" ? (cb) => requestAnimationFrame(cb) : null,
+    cancelFrame: ((handle: number) => void) | null =
+      typeof cancelAnimationFrame === "function" ? (id) => cancelAnimationFrame(id) : null,
+  ): FrameCoalescer<T> {
+    let pending = false;
+    let latest: T;
+    let handle: number | null = null;
+    return {
+      schedule(value: T) {
+        if (scheduleFrame === null) {
+          flush(value);
+          return;
+        }
+        latest = value;
+        pending = true;
+        if (handle === null) {
+          handle = scheduleFrame(() => {
+            handle = null;
+            if (!pending) return;
+            pending = false;
+            flush(latest);
+          });
+        }
+      },
+      cancel() {
+        if (handle !== null) {
+          cancelFrame?.(handle);
+          handle = null;
+        }
+        pending = false;
+      },
+    };
+  }
 </script>
 
 <script lang="ts">
@@ -82,10 +129,16 @@
   const inputId = $derived(id ?? generatedId);
   const valueText = $derived(format(value));
 
+  const inputCoalescer = createFrameCoalescer<number>((next) => {
+    oninput?.(next);
+  });
+
+  $effect(() => () => inputCoalescer.cancel());
+
   function commit(next: number) {
     if (next === value) return;
     value = next;
-    oninput?.(next);
+    inputCoalescer.schedule(next);
   }
 
   function onInput(event: Event & { currentTarget: HTMLInputElement }) {

@@ -1073,10 +1073,26 @@ export class ControlPlaneClient {
         const filtered = this.state.openTickets.filter(
           (t) => t.ticket_id !== event.ticket.ticket_id,
         );
+        const ticketId = event.ticket.ticket_id;
+        const ticketSessionId = event.ticket.session_id;
+        const nextSessions = this.state.sessions.map((session) => {
+          const matchesSession =
+            session.session_key === ticketSessionId ||
+            (session.provider_session_id !== undefined &&
+              session.provider_session_id === ticketSessionId);
+          if (!matchesSession || session.pending_approval_ids.includes(ticketId)) {
+            return session;
+          }
+          return {
+            ...session,
+            pending_approval_ids: [...session.pending_approval_ids, ticketId],
+          };
+        });
         this.setState({
           ...this.advanceCursor(event.host_epoch, event.seq),
           lastSyncedAtMs: this.now(),
           openTickets: [event.ticket, ...filtered],
+          sessions: nextSessions,
         });
         break;
       }
@@ -1090,6 +1106,17 @@ export class ControlPlaneClient {
           break;
         }
         const remaining = this.state.openTickets.filter((t) => t.ticket_id !== resolved.ticket_id);
+        const nextSessions = this.state.sessions.map((session) => {
+          if (!session.pending_approval_ids.includes(resolved.ticket_id)) {
+            return session;
+          }
+          return {
+            ...session,
+            pending_approval_ids: session.pending_approval_ids.filter(
+              (id) => id !== resolved.ticket_id,
+            ),
+          };
+        });
         const nextResolvedTickets = this.recordResolvedTicket(resolved);
         const mutationId = `approval:${resolved.ticket_id}`;
         this.clearMutationTimer(mutationId);
@@ -1108,13 +1135,13 @@ export class ControlPlaneClient {
             },
           };
         }
-
         this.setState({
           ...this.advanceCursor(event.host_epoch, event.seq),
           lastSyncedAtMs: this.now(),
           openTickets: remaining,
           resolvedTickets: nextResolvedTickets,
           pendingMutations: nextMutations,
+          sessions: nextSessions,
         });
         if (resolved.outcome === "not_applied") {
           this.pushBanner({

@@ -5,6 +5,7 @@ import {
   harnessPermissionMode,
   harnessPermissionSummary,
   harnessPostureLabel,
+  harnessPosturePresentation,
 } from "./availability";
 
 function status(
@@ -78,5 +79,58 @@ describe("harness permission availability", () => {
     }
     expect(components.join("\n")).not.toContain("GitPulse still works");
     expect(components.join("\n")).not.toContain("unchecked mode");
+  });
+
+  it("maps devcouncil, host, strict, dev, and yolo to consistent posture presentations across all surfaces", () => {
+    expect(harnessPosturePresentation("strict")).toMatchObject({
+      badge: "Strict",
+      tone: "ok",
+      relaxed: false,
+      description: "All rules enforced",
+      nonStrictReason: "",
+    });
+    expect(harnessPosturePresentation("devcouncil")).toMatchObject({
+      badge: "Strict",
+      tone: "ok",
+      relaxed: false,
+      description: "Task required",
+      nonStrictReason: "",
+    });
+    expect(harnessPosturePresentation("host")).toMatchObject({
+      badge: "Host",
+      tone: "warn",
+      relaxed: true,
+      description: "No task required (hard rules still apply)",
+    });
+    expect(harnessPosturePresentation("dev")).toMatchObject({
+      badge: "Dev",
+      tone: "warn",
+      relaxed: true,
+      description: "Soft rules advisory (hard rules still apply)",
+    });
+    expect(harnessPosturePresentation("YOLO")).toMatchObject({
+      badge: "YOLO",
+      tone: "danger",
+      relaxed: true,
+      description: "Policy gates disabled",
+    });
+    expect(harnessPosturePresentation("custom_mode")).toMatchObject({
+      badge: "custom mode",
+      tone: "unknown",
+      relaxed: false,
+      description: "custom mode",
+    });
+    expect(harnessPosturePresentation("")).toBeNull();
+    expect(harnessPosturePresentation(null)).toBeNull();
+
+    for (const path of [
+      "../components/HarnessBadge.svelte",
+      "../components/ManviConnection.svelte",
+      "../components/PolicyActivity.svelte",
+      "../components/mavi/MaviModePicker.svelte",
+    ]) {
+      const src = readFileSync(new URL(path, import.meta.url), "utf8");
+      expect(src, path).toContain("harnessPosturePresentation");
+    }
   });
 });

@@ -43,7 +43,8 @@ const fileCommits = [
   { id: "e".repeat(40), author_name: "Ada", timestamp: Math.floor(Date.now() / 1000) - 3600, summary: "second change to app" },
   { id: "d".repeat(40), author_name: "Bob", timestamp: Math.floor(Date.now() / 1000) - 86400, summary: "first change to app" },
 ];
-const graphReads = [], fileDiffReads = [];
+const graphReads = [], fileDiffReads = [], workingDiffReads = [], stagedPatches = [], unstagedPatches = [];
+let drawerDiffStaged = false;
 let historyFails = false;
 const splitBlob = () => ({ path: splitFile, is_binary: false, is_image: false, mime: "application/octet-stream", text: splitDisk.text, base64: null, invalid_utf8_bytes: 0, eol: "lf", disk_base: splitDisk.base });
 const blob = () => ({ path: file, is_binary: false, is_image: false, mime: "application/octet-stream", text: disk.text, base64: null, invalid_utf8_bytes: 0, eol: "lf", disk_base: disk.base });
@@ -88,6 +89,20 @@ mockIPC((cmd, args) => {
     case "cmd_get_commit_file_diff":
       fileDiffReads.push(args);
       return { text: `diff --git a/${args.filePath} b/${args.filePath}\n--- a/${args.filePath}\n+++ b/${args.filePath}\n@@ -1 +1 @@\n-one\n+two\n`, truncated: false, truncation_reason: null };
+    case "cmd_get_file_diff": {
+      workingDiffReads.push(args);
+      const samplePatch = `diff --git a/${args.filePath} b/${args.filePath}\n--- a/${args.filePath}\n+++ b/${args.filePath}\n@@ -1,2 +1,2 @@\n one\n-two\n+two-updated\n`;
+      const showHere = Boolean(args.isStaged) === drawerDiffStaged;
+      return { text: showHere ? samplePatch : "", truncated: false, truncation_reason: null };
+    }
+    case "cmd_stage_selective_patch":
+      stagedPatches.push(args);
+      drawerDiffStaged = true;
+      return null;
+    case "cmd_unstage_selective_patch":
+      unstagedPatches.push(args);
+      drawerDiffStaged = false;
+      return null;
     // Explorer's other two readings: content search in its rail, blame as the editor's lens.
     case "cmd_search_content": searches.push(args); return { matches: [{ path: file, line: 2, column: 1, text: "two", text_clipped: false }], files: 1, truncated: false, truncated_reason: null, revision: null };
     case "cmd_codeintel_cancel": return true;
@@ -461,38 +476,72 @@ const type = async value => { const area = textarea(); area.value = value; area.
   check("a search request that was never shown leaves focus where it was", () => document.activeElement === focusHome);
   check("and switching back to names cancels the pending search focus", () => get(lens.explorerLens).searchFocusPending === false);
 
-  // --- Blame as the editor's lens -------------------------------------------
+  // --- Blame as a persistent docked split beside the mounted editor ----------
   const blameToggle = () => host.querySelector("[data-blame-lens]");
+  const blamePane = () => host.querySelector('[data-docked-inspector="blame"]');
   check("the open file offers Blame as a toggle", () => blameToggle()?.getAttribute("aria-pressed") === "false");
   blameToggle().click(); await tick();
-  await until(() => host.querySelector("[data-blame-line]"), "blame rows render in the editor pane");
-  check("Blame reads the open file in place of the editor", () =>
-    blameReads.at(-1)?.filePath === file && !editorShown() && blameToggle().getAttribute("aria-pressed") === "true");
+  await until(() => blamePane()?.querySelector("[data-blame-line]"), "blame rows render in the docked split pane");
+  check("Blame opens in a docked split beside the mounted editor without unmounting it", () =>
+    blameReads.at(-1)?.filePath === file && editorShown() && Boolean(blamePane()) && blameToggle().getAttribute("aria-pressed") === "true");
   check("beside Explorer's tree, with no second tree of its own", () => host.querySelectorAll('[role="tree"]').length === 1);
   check("Blame's toolbar offers inline Find and Go to line pills in the same slot", () => {
-    const findBtn = host.querySelector("[data-find-trigger]");
-    const lineBtn = host.querySelector("[data-goto-line-trigger]");
+    const findBtn = blamePane()?.querySelector("[data-find-trigger]");
+    const lineBtn = blamePane()?.querySelector("[data-goto-line-trigger]");
     return Boolean(findBtn && lineBtn && findBtn.parentElement === lineBtn.parentElement);
   });
-  host.querySelector("[data-goto-line-trigger]").click();
-  await until(() => Boolean(host.querySelector("[data-goto-line-input]")), "Blame go-to-line opens");
+  blamePane().querySelector("[data-goto-line-trigger]").click();
+  await until(() => Boolean(blamePane()?.querySelector("[data-goto-line-input]")), "Blame go-to-line opens");
   {
-    const blameLineInput = host.querySelector("[data-goto-line-input]");
+    const blameLineInput = blamePane().querySelector("[data-goto-line-input]");
     blameLineInput.value = "2";
     blameLineInput.dispatchEvent(new Event("input", { bubbles: true }));
     await tick();
     blameLineInput.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", bubbles: true, cancelable: true }));
-    await until(() => Boolean(host.querySelector('[data-blame-line="2"][data-blame-target-line="true"]')), "Blame highlights jumped target line");
+    await until(() => Boolean(blamePane()?.querySelector('[data-blame-line="2"][data-blame-target-line="true"]')), "Blame highlights jumped target line");
     check("Blame Go to line highlights the jumped row and folds the inline pill", () =>
-      Boolean(host.querySelector('[data-blame-line="2"][data-blame-target-line="true"]')) &&
-      !host.querySelector("[data-find-field]"));
+      Boolean(blamePane()?.querySelector('[data-blame-line="2"][data-blame-target-line="true"]')) &&
+      !blamePane()?.querySelector("[data-find-field]"));
   }
   blameToggle().click(); await tick();
-  await until(() => editorShown(), "the editor returns");
-  check("toggling Blame off returns to the editor", () => !host.querySelector("[data-blame-line]") && editorShown());
+  await until(() => !blamePane(), "Blame split closes");
+  check("toggling Blame off closes the split while keeping the editor mounted", () => !host.querySelector("[data-blame-line]") && editorShown());
   check("and an unsaved draft survives the round trip through Blame", () =>
     draftBefore === null || textarea()?.value === draftBefore);
   lens.resetExplorerLens();
+
+  // --- Docked in-place Changes drawer (Diff toggle + hunk staging) ----------
+  {
+    const diffToggle = () => host.querySelector("[data-diff-drawer-toggle]");
+    const diffDrawer = () => host.querySelector("[data-file-diff-drawer]");
+    check("the open file offers Diff as an in-place drawer toggle", () => diffToggle()?.getAttribute("aria-pressed") === "false");
+    diffToggle().click(); await tick();
+    await until(() => diffDrawer()?.querySelector('[data-diff-hunk="unstaged"]'), "docked Changes drawer loads unstaged hunk");
+    check("clicking Diff opens the docked Changes drawer beside the mounted editor without switching tabs", () =>
+      Boolean(diffDrawer()) && editorShown() && get(repoStore).activeTab !== "history" && diffToggle().getAttribute("aria-pressed") === "true");
+    check("the Changes drawer keeps Open in History Diff as a secondary link", () =>
+      Boolean(diffDrawer()?.querySelector("[data-open-history-diff]")));
+
+    // Clicking the hunk header jumps CodeViewer to the matching line.
+    diffDrawer().querySelector("[data-hunk-jump]").click();
+    await until(() => host.textContent.includes("Ln 2, Col 1"), "clicking hunk header scrolls editor to line 2");
+    check("clicking a hunk header reveals that line in the editor", () => host.textContent.includes("Ln 2, Col 1"));
+
+    // Staging a hunk invokes cmd_stage_selective_patch and refreshes into Staged.
+    diffDrawer().querySelector('[data-hunk-action="stage"]').click();
+    await until(() => diffDrawer()?.querySelector('[data-diff-hunk="staged"]'), "staged hunk appears after Stage hunk");
+    check("Stage hunk invokes cmd_stage_selective_patch and refreshes the drawer", () =>
+      stagedPatches.length === 1 && Boolean(diffDrawer()?.querySelector('[data-diff-hunk="staged"]')));
+
+    // Unstaging a hunk invokes cmd_unstage_selective_patch and refreshes back to Unstaged.
+    diffDrawer().querySelector('[data-hunk-action="unstage"]').click();
+    await until(() => diffDrawer()?.querySelector('[data-diff-hunk="unstaged"]'), "unstaged hunk returns after Unstage hunk");
+    check("Unstage hunk invokes cmd_unstage_selective_patch and refreshes the drawer", () =>
+      unstagedPatches.length === 1 && Boolean(diffDrawer()?.querySelector('[data-diff-hunk="unstaged"]')));
+
+    diffToggle().click(); await tick();
+    await until(() => !diffDrawer(), "Changes drawer closes");
+  }
 
   // --- the palette asks for Search before Explorer is on screen ---------------
   // The usual case: "Open Search" from another view sets the request, then

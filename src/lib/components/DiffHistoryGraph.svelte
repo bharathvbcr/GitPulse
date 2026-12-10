@@ -18,7 +18,7 @@
    * GitPulse provenance from the shared freshness table.
    */
   import { onMount } from "svelte";
-  import { GitCompareArrows, Pencil, X } from "@lucide/svelte";
+  import { CircleAlert, GitCompareArrows, Pencil, X } from "@lucide/svelte";
   import Skeleton from "./Skeleton.svelte";
   import {
     GraphRenderer,
@@ -59,7 +59,9 @@
   } from "../diff/historyRail";
   import GraphNodeTooltip from "./GraphNodeTooltip.svelte";
   import FreshnessBadge from "./FreshnessBadge.svelte";
+  import HistoryPaneStatus from "./HistoryPaneStatus.svelte";
   import MarkdownBody from "./MarkdownBody.svelte";
+  import { resolveHistoryPaneState } from "../history/paneState";
 
   let {
     rows,
@@ -69,6 +71,9 @@
     idPrefix = "diff-history",
     headId = null,
     mainlineName = null,
+    isLoading = false,
+    error = null,
+    hasActiveFilter = false,
     hasMore = false,
     loadingMore = false,
     loadError = null,
@@ -81,6 +86,8 @@
     onHover,
     onVisible,
     onLoadMore,
+    onRetry,
+    onClearFilter,
     onOpenCommit,
     onCompare,
     onExitCompare,
@@ -95,6 +102,12 @@
     idPrefix?: string;
     headId?: string | null;
     mainlineName?: string | null;
+    /** True while the graph store is loading rows. */
+    isLoading?: boolean;
+    /** Why the last graph load failed, when it did. */
+    error?: string | null;
+    /** True when a commit search query or branch filter is active. */
+    hasActiveFilter?: boolean;
     /** Older history exists past the loaded rows. */
     hasMore?: boolean;
     loadingMore?: boolean;
@@ -117,11 +130,22 @@
     /** The commits now in view, so their provenance can be read in one batch. */
     onVisible: (commitIds: string[]) => void;
     onLoadMore: () => void;
+    onRetry?: () => void;
+    onClearFilter?: () => void;
     onOpenCommit: (commitId: string) => void;
     onCompare: (base: string, target: string) => void;
     onExitCompare: () => void;
     onPickWorkingTree: () => void;
   } = $props();
+
+  const paneState = $derived(
+    resolveHistoryPaneState({
+      isLoading,
+      error,
+      rowCount: rows.length,
+      hasActiveFilter,
+    }),
+  );
 
   const ROW = HISTORY_ROW_HEIGHT;
   const OVERSCAN = 8;
@@ -220,7 +244,7 @@
         total: rows.length,
         rowHeight: ROW,
         hasMore,
-        loading: loadingMore || loadError !== null,
+        loading: isLoading || loadingMore || loadError !== null || error !== null,
       })
     ) {
       onLoadMore();
@@ -420,9 +444,17 @@
   });
 
   const accent = $derived($interfaceStore.accent);
+  const customAccent = $derived($interfaceStore.customAccent);
+  const customTheme = $derived($interfaceStore.customTheme);
+  const customThemeByAppearance = $derived($interfaceStore.customThemeByAppearance);
+  const fontUi = $derived($interfaceStore.fontUi);
   $effect(() => {
     $themeStore;
     accent;
+    customAccent;
+    customTheme;
+    customThemeByAppearance;
+    fontUi;
     cachedTheme = null;
     graphCache.invalidate();
     schedulePaint();
@@ -526,8 +558,42 @@
     </p>
   {/if}
 
-  {#if rows.length === 0}
-    <p class="px-2.5 py-3 text-meta text-textMuted">No commits loaded yet.</p>
+  {#if paneState.kind !== "ready"}
+    <!-- One shared state resolver and presenter (history/paneState.ts), with a
+         per-state hook so the harnesses and tests can tell the states apart. -->
+    <div
+      class="flex min-h-0 flex-1 flex-col overflow-y-auto {paneState.kind === 'loading' || paneState.kind === 'error' ? '' : 'justify-center'}"
+      data-diff-history-loading={paneState.kind === "loading" ? "" : undefined}
+      data-diff-history-error={paneState.kind === "error" ? "" : undefined}
+      data-diff-history-filtered-empty={paneState.kind === "filtered-empty" ? "" : undefined}
+      data-diff-history-empty={paneState.kind === "empty" ? "" : undefined}
+    >
+      <HistoryPaneStatus
+        state={paneState}
+        compact
+        errorPrefix="Couldn't load commits."
+        emptyTitle="No commits yet"
+        emptyHint="This repository has no commits. Make one and it shows up here."
+        filteredTitle="No commits match the filters"
+        filteredHint="Clear the search or the branch filter to see the full history."
+        {onRetry}
+        {onClearFilter}
+      />
+    </div>
+  {:else if error && !isLoading}
+    <div class="shrink-0 px-2 py-1.5" data-diff-history-stale-error>
+      <div class="gp-notice flex-col items-stretch gap-1.5 text-meta" data-tone="danger" role="alert">
+        <div class="flex min-w-0 items-start gap-1.5">
+          <CircleAlert size={14} class="mt-0.5 shrink-0" style="color: var(--gp-notice-ink)" />
+          <span class="min-w-0 flex-1 break-words" title={error}>Couldn't load commits. {error}</span>
+        </div>
+        {#if onRetry}
+          <div class="flex justify-end">
+            <button type="button" class="gp-btn shrink-0" data-size="sm" onclick={onRetry}>Try again</button>
+          </div>
+        {/if}
+      </div>
+    </div>
   {/if}
 
   <div class="relative min-h-0 flex-1" class:hidden={rows.length === 0}>
@@ -623,7 +689,7 @@
         </div>
       </div>
 
-      {#if loadError}
+      {#if loadError && loadError !== error}
         <div class="flex items-center gap-2 px-2.5 py-1.5 text-meta text-warn" role="status">
           <span class="min-w-0 flex-1 truncate" title={loadError}>Couldn't load older history. {loadError}</span>
           <button type="button" class="gp-btn shrink-0" data-size="sm" onclick={onLoadMore}>Try again</button>

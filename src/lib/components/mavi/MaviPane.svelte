@@ -30,14 +30,20 @@
     PanelRightOpen,
     Paperclip,
     Play,
+    Puzzle,
     RotateCcw,
     Server,
+    ShieldAlert,
     Sparkles,
     Square,
     SquareTerminal,
     X,
   } from "@lucide/svelte";
+  import { deriveGovernanceSummary, harnessStore } from "../../stores/harnessStore";
+  import { manviFocusHint } from "../../ui/manviFocus";
+  import { openManviFocus } from "../../ui/openManviFocus";
   import { bringBackToMavi, canContinueInTerminal, continueInTerminal, openShellHere, terminalHolding } from "../../mavi/handoff";
+  import { formatContextHeader, isHighContext, isRateLimited, isRateLimitWarning } from "../../mavi/telemetry";
   import { focusTerminalSession } from "../../terminal/sessionFocus";
   import { terminalDropZones } from "../../terminal/dropZoneRegistry";
   import { askConfirm } from "../../stores/modalStore";
@@ -47,6 +53,7 @@
   import MaviErrorNotice from "./MaviErrorNotice.svelte";
   import { MAX_MAVI_PANES, maviStore } from "../../mavi/store.svelte";
   import { maviClient, type MaviModeId } from "../../mavi/client";
+  import { harnessIconKind } from "../../mavi/harnesses";
   import {
     MAX_MAVI_ATTACHMENTS,
     attachmentDraftFromInfo,
@@ -56,9 +63,15 @@
   } from "../../mavi/attachments";
   import type { MaviAttachmentDraft } from "../../mavi/types";
   import { openApprovals } from "../../mavi/reduce";
+  import {
+    REQUEST_CARD_SELECTOR,
+    dispatchPaneKeymapAction,
+  } from "../../mavi/approvalGuard";
+  import { KEYMAP_ACTION_EVENT } from "../../stores/keymapStore";
   import { collectChanges, hasAnyChange } from "../../mavi/changes";
-  import { STATUS_LABEL, statusTone, targetLabel } from "../../mavi/threads";
-  import { maviPrefs } from "../../mavi/prefs.svelte";
+  import { STATUS_LABEL, backendLabel, statusTone, targetLabel } from "../../mavi/threads";
+  import { maviPrefs, type MaviDefaultAgent } from "../../mavi/prefs.svelte";
+  import { formatUsd } from "../../insights/spendHud";
   import { LAYERS } from "../../ui/layers";
   import MaviTimeline from "./MaviTimeline.svelte";
   import MaviComposer from "./MaviComposer.svelte";
@@ -68,7 +81,9 @@
   import MaviModePicker from "./MaviModePicker.svelte";
   import MaviShareContext from "./MaviShareContext.svelte";
   import MaviSharedContextBar from "./MaviSharedContextBar.svelte";
+  import MaviRateLimitBar from "./MaviRateLimitBar.svelte";
   import Checkbox from "../Checkbox.svelte";
+  import LauncherIcon from "../LauncherIcon.svelte";
 
   let {
     paneId,
@@ -118,7 +133,13 @@
   let resumeAck = $state(false);
   let resumeError = $state<string | null>(null);
   let resuming = $state(false);
-  let pendingHandoff = $state<{ agent: "claude" | "agy"; model: string | null } | null>(null);
+  let pendingHandoff = $state<{ agent: MaviDefaultAgent; model: string | null } | null>(null);
+  let governance = $derived(deriveGovernanceSummary($harnessStore));
+  let governanceTitle = $derived(
+    `Manvi policy: ${governance.summary}\n${
+      $currentRepoPath ? manviFocusHint("activity") : "Open a repository to see its policy activity."
+    }`,
+  );
 
   let paneEl: HTMLElement | undefined = $state();
   let newThreadRef: ReturnType<typeof MaviNewThread> | undefined = $state();
@@ -146,7 +167,7 @@
   // thread from the rail, or a hand-off to another agent.
   let prefill = $state("");
   let preferWorktree = $state(false);
-  let initialAgent = $state<"claude" | "agy" | undefined>(undefined);
+  let initialAgent = $state<MaviDefaultAgent | undefined>(undefined);
   let initialModel = $state<string | undefined>(undefined);
   let handoffAttachments = $state<readonly MaviAttachmentDraft[] | undefined>(undefined);
   let composeId = $state(0);
@@ -283,7 +304,7 @@
     }
   }
 
-  function handlePickAgentModel(nextAgent: "claude" | "agy", nextModel: string | null) {
+  function handlePickAgentModel(nextAgent: MaviDefaultAgent, nextModel: string | null) {
     pendingHandoff = { agent: nextAgent, model: nextModel };
   }
 
@@ -446,12 +467,23 @@
   }
 
   let record = $derived(threadKey ? maviStore.record(threadKey) : undefined);
+  let activeHarness = $derived(record ? maviStore.harnessOf(record) : null);
+  let activeHarnessIcon = $derived(activeHarness ? harnessIconKind(activeHarness.id) : null);
+  let liveModeSwitchDisabledReason = $derived(
+    activeHarness && !activeHarness.capabilities.supportsLiveModeSwitch
+      ? `${activeHarness.label} does not support live permission mode switching`
+      : null,
+  );
   let summary = $derived(record ? maviStore.summaryOf(record) : null);
   let thread = $derived(record ? maviStore.timelines[record.key] : undefined);
+  let telemetry = $derived(summary?.context_telemetry ?? thread?.contextTelemetry ?? null);
+  let contextHeader = $derived(formatContextHeader(telemetry));
   let root = $derived(record?.target.kind === "local" ? record.target.root : null);
   let moved = $derived(!!record?.movedToTerminalAt);
   let movable = $derived(record ? canContinueInTerminal(record) : { ok: false as const, reason: "" });
   let working = $derived(summary?.phase === "working" || summary?.phase === "approval");
+  let rateLimited = $derived(summary?.phase === "rate_limited");
+  let rateLimit = $derived(rateLimited ? (summary?.rate_limit ?? null) : null);
   let running = $derived(!!summary && summary.phase !== "ended");
   let approvals = $derived(thread ? openApprovals(thread) : []);
   let status = $derived(record ? maviStore.status(record) : null);
@@ -491,7 +523,7 @@
         }
         onScreen = new Set(seen);
       });
-      for (const el of paneEl.querySelectorAll<HTMLElement>(".mavi-approval[data-request]")) observer.observe(el);
+      for (const el of paneEl.querySelectorAll<HTMLElement>(REQUEST_CARD_SELECTOR)) observer.observe(el);
     });
     return () => {
       cancelled = true;
@@ -500,6 +532,24 @@
     };
   });
   let offScreenApprovals = $derived(approvals.filter((a) => !onScreen.has(a.approval?.requestId ?? "")).length);
+
+  // Pane-scoped dispatch for global `mavi.approve` / `mavi.deny` shortcuts:
+  // ignores unfocused panes, hidden panes, panes inside an `[inert]` ancestor
+  // (e.g. behind the terminal dock), and off-screen request cards.
+  $effect(() => {
+    if (typeof window === "undefined") return;
+    const onKeymapAction = (rawEvent: Event) => {
+      dispatchPaneKeymapAction(
+        paneEl,
+        focused,
+        onScreen,
+        rawEvent,
+        typeof document !== "undefined" ? document.activeElement : null,
+      );
+    };
+    window.addEventListener(KEYMAP_ACTION_EVENT, onKeymapAction);
+    return () => window.removeEventListener(KEYMAP_ACTION_EVENT, onKeymapAction);
+  });
 
   async function open(key: string) {
     resetView();
@@ -528,12 +578,21 @@
     onShowTurn(turn);
   }
 
+  let timelineRef = $state<{ scrollToApproval: (requestId: string) => Promise<boolean> } | undefined>(undefined);
+
   /** Brings the first request off screen into view. Focus lands on the card, which answers nothing by itself. */
-  function reviewApproval() {
+  async function reviewApproval() {
+    const nextApproval =
+      approvals.find((a) => !onScreen.has(a.approval?.requestId ?? "")) ??
+      approvals[0];
+    const requestId = nextApproval?.approval?.requestId;
+    if (requestId && timelineRef) {
+      const scrolled = await timelineRef.scrollToApproval(requestId);
+      if (scrolled) return;
+    }
     if (!paneEl) return;
-    const target =
-      [...paneEl.querySelectorAll<HTMLElement>(".mavi-approval[data-request]")].find((el) => !onScreen.has(el.dataset.request ?? "")) ??
-      paneEl.querySelector<HTMLElement>(".mavi-approval");
+    const cards = [...paneEl.querySelectorAll<HTMLElement>(REQUEST_CARD_SELECTOR)];
+    const target = cards.find((el) => !onScreen.has(el.dataset.request ?? "")) ?? cards[0];
     target?.scrollIntoView({ block: "center", behavior: "smooth" });
     target?.focus({ preventScroll: true });
   }
@@ -544,7 +603,7 @@
     resumeError = null;
     try {
       const ack = record.mode === "bypass" ? resumeAck : false;
-      if (record.conversationId) {
+      if (record.backend === "claude" && record.conversationId) {
         // Refuses while a terminal tab still runs this conversation.
         const result = await bringBackToMavi(record.key, ack);
         if (!result.ok) resumeError = result.reason;
@@ -606,6 +665,7 @@
         </button>
       {/if}
       {#if record && !showNew}
+        {@const displayCost = summary && summary.cost_usd > 0 ? summary.cost_usd : (record.costUsd ?? 0)}
         <div class="min-w-0 flex-1">
           <div class="flex items-center gap-2 min-w-0">
             <span class="text-xs font-medium text-textPrimary truncate">{record.title}</span>
@@ -617,10 +677,39 @@
             {/if}
           </div>
           <div class="mavi-meta flex items-center gap-1.5 text-micro text-textMuted min-w-0 whitespace-nowrap overflow-hidden">
+            {#if activeHarness}
+              <span class="inline-flex items-center gap-1 text-textPrimary/85 shrink-0" data-testid="mavi-pane-harness">
+                {#if activeHarnessIcon}
+                  <LauncherIcon kind={activeHarnessIcon} size={11} />
+                {:else}
+                  <Puzzle size={11} class="text-textMuted shrink-0" aria-hidden="true" />
+                {/if}
+                <span>{activeHarness.label}</span>
+              </span>
+              <span aria-hidden="true">·</span>
+            {:else}
+              <span class="shrink-0 font-medium text-textSecondary">{backendLabel(record)}</span>
+              <span>·</span>
+            {/if}
             {#if record.target.kind === "ssh"}<Server size={10} aria-hidden="true" />{:else}<Laptop size={10} aria-hidden="true" />{/if}
             <span class="truncate font-mono min-w-0" title={record.target.kind === "ssh" ? `${record.target.host}:${record.target.dir}` : record.target.root}>{targetLabel(record.target)}</span>
             {#if thread?.model}<span>· {thread.model}</span>{/if}
-            {#if summary && summary.cost_usd > 0}<span>· ${summary.cost_usd.toFixed(2)}</span>{/if}
+            {#if displayCost > 0}<span>· {formatUsd(displayCost)}</span>{/if}
+            {#if contextHeader}
+              <span class:text-warn={isHighContext(telemetry)} data-testid="mavi-pane-context" title="Context window usage">
+                · {contextHeader}
+              </span>
+            {/if}
+            {#if isRateLimited(telemetry)}
+              <span
+                class="gp-chip shrink-0"
+                data-tone={isRateLimitWarning(telemetry) ? "warn" : "danger"}
+                data-testid="mavi-pane-rate-limit"
+                title={`Rate limit status: ${telemetry?.rate_limit_status ?? ""}`}
+              >
+                {isRateLimitWarning(telemetry) ? "Limit warn" : "Rate limited"}
+              </span>
+            {/if}
           </div>
         </div>
         <div class="flex items-center gap-1.5 shrink-0">
@@ -628,7 +717,7 @@
             <button class="gp-icon-btn" aria-label="Open a terminal here" title="Open a shell in this thread's worktree, in the terminal dock" onclick={shellHere}>
               <SquareTerminal size={14} aria-hidden="true" />
             </button>
-            {#if !moved}
+            {#if !moved && record.backend === "claude"}
               <button
                 class="gp-btn"
                 data-variant="ghost"
@@ -659,6 +748,32 @@
         <div class="flex-1 text-xs font-medium text-textPrimary">Mavi</div>
       {/if}
       <div class="flex items-center gap-1.5 shrink-0">
+        {#if governance.hasWarning}
+          <button
+            type="button"
+            class="gp-chip shrink-0 gap-1 enabled:cursor-pointer disabled:cursor-default"
+            data-tone={governance.tone === "danger" ? "danger" : "warn"}
+            data-testid="mavi-governance-indicator"
+            disabled={!$currentRepoPath}
+            title={governanceTitle}
+            aria-label={`Manvi policy warning: ${governance.summary}`}
+            onclick={() => { if ($currentRepoPath) openManviFocus("activity"); }}
+          >
+            <ShieldAlert size={11} class="shrink-0" aria-hidden="true" />
+            {#if governance.postureBadge}
+              <span class="font-mono text-micro font-semibold">{governance.postureBadge}</span>
+            {/if}
+            {#if governance.activeGrantCount > 0}
+              <span class="font-mono text-micro">{governance.activeGrantCount} {governance.activeGrantCount === 1 ? "grant" : "grants"}</span>
+            {/if}
+            {#if governance.degradedChecks.length > 0}
+              <span class="font-mono text-micro">{governance.degradedChecks.length} degraded</span>
+            {/if}
+            {#if governance.refusedLedgerError}
+              <span class="font-mono text-micro">Refused ledger</span>
+            {/if}
+          </button>
+        {/if}
         {#if focused && !changesOpen && record && !showNew}
           {#if changedFileCount > 0}
             <button
@@ -717,7 +832,7 @@
               </div>
               <h1 class="text-base font-semibold text-textPrimary">Work with an agent in a conversation</h1>
               <p class="text-xs text-textMuted mt-1.5 leading-relaxed">
-                Start with Claude Code or Antigravity as a live timeline — file reads, commands, edits, and inline permission requests alongside every changed file.
+                Start with Claude Code, Codex, Antigravity, or a custom ACP agent as a live timeline — file reads, commands, edits, and inline permission requests alongside every changed file.
               </p>
             </div>
           {:else}
@@ -758,9 +873,11 @@
     {:else if record && thread}
       {#key record.key}
         <MaviTimeline
+          bind:this={timelineRef}
           {thread}
           {root}
           {working}
+          paneFocused={focused}
           autoScroll={maviPrefs.autoScroll}
           showThinking={maviPrefs.showThinking}
           expandTools={maviPrefs.expandTools}
@@ -798,11 +915,20 @@
       {/if}
       <MaviChildTabs threadKey={record.key} onAsk={(text) => maviStore.send(record.key, text)} />
       {#if running}
+        {#if rateLimit}
+          <MaviRateLimitBar
+            {rateLimit}
+            onResumeNow={() => maviStore.resumeRateLimit(record.key)}
+            onCancel={() => maviStore.cancelRateLimit(record.key)}
+            onToggleAutoResume={(enabled) => maviStore.setAutoResume(record.key, enabled)}
+          />
+        {/if}
         <MaviSharedContextBar threadKey={record.key} />
         {#key record.key}
           <MaviComposer
             bind:this={composerRef}
             {working}
+            {rateLimited}
             queue={maviStore.queues[record.key] ?? []}
             queuedAttachments={maviStore.queuedAttachments[record.key] ?? []}
             pendingApprovals={offScreenApprovals}
@@ -816,6 +942,8 @@
             onDropFiles={(files) => attachBrowserFilesToThread(record.key, files)}
             mode={record.mode as MaviModeId}
             remote={record.target.kind === "ssh"}
+            supportsAttachments={maviStore.capabilitiesFor(record.backend, record.launcherId)?.supports_attachments ?? true}
+            modeSwitchDisabledReason={liveModeSwitchDisabledReason}
             onChangeMode={(next, ack) => maviStore.setMode(record.key, next, ack)}
             sendKey={maviPrefs.sendKey}
             textSize={maviPrefs.textSize}
@@ -829,6 +957,9 @@
             onSend={(text, attachments) => maviStore.send(record.key, text, attachments)}
             onStop={() => maviStore.interrupt(record.key)}
             onUnqueue={(i) => maviStore.unqueue(record.key, i)}
+            onUpdateQueue={(i, text) => maviStore.updateQueued(record.key, i, text)}
+            onMoveQueue={(from, to) => maviStore.moveQueued(record.key, from, to)}
+            onSteerQueue={(i) => maviStore.steerQueued(record.key, i)}
             onReviewApproval={reviewApproval}
           />
         {/key}

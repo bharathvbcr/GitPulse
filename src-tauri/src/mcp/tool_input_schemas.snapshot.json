@@ -2630,6 +2630,56 @@
     ],
     "type": "object"
   },
+  "waylode_list_refs": {
+    "additionalProperties": false,
+    "properties": {
+      "cursor": {
+        "description": "Opaque next_cursor token from a previous page (at most 180 characters)",
+        "maxLength": 180,
+        "minLength": 1,
+        "type": "string"
+      },
+      "kind": {
+        "description": "Which ref kinds to return ('all', 'local', 'remote', or 'tag'; default 'all')",
+        "enum": [
+          "all",
+          "local",
+          "remote",
+          "tag"
+        ],
+        "maxLength": 32,
+        "type": "string"
+      },
+      "limit": {
+        "description": "Maximum refs to return per page (default 100, max 500)",
+        "maximum": 500,
+        "minimum": 1,
+        "type": "integer"
+      },
+      "prefix": {
+        "description": "Optional ref name prefix filter (e.g. 'feature/' or 'v1.') (at most 256 bytes, UTF-8)",
+        "maxLength": 256,
+        "minLength": 1,
+        "type": "string"
+      },
+      "remote": {
+        "description": "Optional remote name filter for remote-tracking branches (e.g. 'origin') (at most 256 bytes, UTF-8)",
+        "maxLength": 256,
+        "minLength": 1,
+        "type": "string"
+      },
+      "repo_path": {
+        "description": "Absolute path to a git repository (at most 4096 characters)",
+        "maxLength": 4096,
+        "minLength": 1,
+        "type": "string"
+      }
+    },
+    "required": [
+      "repo_path"
+    ],
+    "type": "object"
+  },
   "waylode_list_tasks": {
     "additionalProperties": false,
     "properties": {
@@ -3572,6 +3622,31 @@
         "maximum": 50,
         "minimum": 1,
         "type": "integer"
+      },
+      "repo_path": {
+        "description": "Absolute path to a git repository (at most 4096 characters)",
+        "maxLength": 4096,
+        "minLength": 1,
+        "type": "string"
+      }
+    },
+    "required": [
+      "repo_path"
+    ],
+    "type": "object"
+  },
+  "waylode_worktree_cache_prune": {
+    "additionalProperties": false,
+    "properties": {
+      "max_bytes": {
+        "description": "Maximum cache size in bytes when pruning (defaults to 4 GiB)",
+        "maximum": 1099511627776,
+        "minimum": 1,
+        "type": "integer"
+      },
+      "prune": {
+        "description": "Evict stale temporary files and oldest cache entries down to 80% of max_bytes when total size exceeds the cap. Default false (read-only stats)",
+        "type": "boolean"
       },
       "repo_path": {
         "description": "Absolute path to a git repository (at most 4096 characters)",

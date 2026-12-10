@@ -45,6 +45,7 @@ const churn = name => {
     files_changed: 1 + (h % 17)};
 };
 const branch = (name, remote = false) => ({name, is_current: name === current && !remote, is_remote: remote, remote_name: remote ? name.split("/")[0] : null, tip_commit_id: "abc123456789", is_default: name === "main", is_gone: false, last_commit_timestamp: Date.now()/1000 - (name.startsWith("release/") ? STALE_AGE : 0), last_author: "Alex", last_summary: "Refine branch interactions",
+  worktree_path: !remote && name === "feature/keyboard-navigation" ? `${REPO}/.claude/worktrees/${LONG_WORKTREE}` : !remote && name === current ? REPO : null,
   ...(name === "main" && !remote
     ? {ahead_count: 0, behind_count: 0, commits_ahead_of_base: 0, commits_behind_base: 0, additions: 0, deletions: 0, files_changed: 0}
     : churn(name))});
@@ -557,35 +558,43 @@ if(params.has("check")) {
       return [...row.querySelectorAll("span,button")]
         .every(el => el.getBoundingClientRect().right <= edge);
     }));
-    // The confirm asks for a second click on the button that armed it, so
-    // that button must not move. It does not today and did not before —
-    // the action cluster is right-anchored and the trash button is its last
-    // child — and this pins it, because moving the confirm to line two is
-    // exactly the kind of change that could have cost it.
-    // Looked up BEFORE the click, so it is the un-armed label; arming swaps
-    // it for the cost sentence that `removeArmTitle` builds.
+    // Linked-worktree branches show a compact wt chip with the owning worktree path tooltip.
+    const wtChips = [...document.querySelectorAll('[data-testid="branch-worktree-chip"]')];
+    check("linked-worktree branch shows a wt chip with the worktree path tooltip",
+      wtChips.length === 1 && wtChips[0].textContent.trim() === "wt" && (wtChips[0].getAttribute("title") ?? "").includes(LONG_WORKTREE));
+    // Active worktree row is highlighted and displays an active badge.
+    const activeWtRow = wtRows.find(r => r.dataset.active === "true");
+    check("active worktree row is highlighted with an active badge",
+      !!activeWtRow && activeWtRow.textContent.includes("GitPulse") && !!activeWtRow.querySelector('[data-testid="worktree-active-badge"]'));
+    // Clicking Remove opens a persistent inline confirm bar with explicit Confirm and Cancel buttons.
     const trash = [...(longRow?.querySelectorAll("button") ?? [])]
       .find(b => b.getAttribute("aria-label")==="Remove this worktree");
     const armedFrom = trash?.getBoundingClientRect().left;
     trash?.click();await settle();
-    check("arming the remove confirm does not move the button it asks to click again",
+    check("arming the remove confirm does not move the trash button",
       !!trash && Math.abs(trash.getBoundingClientRect().left - armedFrom) < 0.5);
-    check("the armed confirm names the cost, inside the row",
-      !!longRow && longRow.textContent.includes("Discard 12 changed files?")
+    const removeBar = () => wtHost.querySelector('[data-testid="worktree-remove-confirm"]');
+    const confirmRemoveBtn = () => wtHost.querySelector('[data-testid="worktree-remove-confirm-btn"]');
+    const cancelRemoveBtn = () => wtHost.querySelector('[data-testid="worktree-remove-confirm-cancel"]');
+    check("the armed confirm bar names the cost and shows Confirm and Cancel inside the row",
+      !!removeBar() && removeBar().textContent.includes("Discard 12 changed files")
+      && !!confirmRemoveBtn() && !!cancelRemoveBtn()
       && longRow.scrollWidth <= Math.ceil(longRow.getBoundingClientRect().width) + 1);
-    // Arming wrote nothing; the second click on the same button removes, and
-    // force is passed only for a scanned dirty tree whose cost was named.
     check("arming the remove confirm removes nothing",wtRemovals.length===0);
-    const armed=()=>[...wtHost.querySelectorAll("button")].find(b=>(b.getAttribute("aria-label")??"").startsWith("Discard 12 changed files?")||(b.getAttribute("aria-label")??"").startsWith("Not scanned for changes"));
+    // Escape cancels the armed confirmation bar.
+    window.dispatchEvent(new KeyboardEvent("keydown",{key:"Escape",bubbles:true,cancelable:true}));await settle();
+    check("pressing Escape cancels the armed confirm bar", !removeBar());
+    trash?.click();await settle();
     wtDirty=null;
-    armed()?.click();await waitFor(()=>wtRemovals.length===1);
-    check("the second click force-removes a scanned dirty worktree after naming its cost",
+    confirmRemoveBtn()?.click();await waitFor(()=>wtRemovals.length===1);
+    check("Confirm remove force-removes a scanned dirty worktree after naming its cost",
       wtRemovals[0].force===true&&wtRemovals[0].targetPath===`${REPO}/.claude/worktrees/${LONG_WORKTREE}`);
     // The removal reloads the list, now unscanned (null): never forced.
-    await waitFor(()=>[...wtHost.querySelectorAll("button")].some(b=>b.getAttribute("aria-label")==="Remove this worktree"));
+    await waitFor(()=>!removeBar()&&[...wtHost.querySelectorAll("button")].some(b=>b.getAttribute("aria-label")==="Remove this worktree"));
     [...wtHost.querySelectorAll("button")].find(b=>b.getAttribute("aria-label")==="Remove this worktree").click();await settle();
-    check("an unscanned worktree's armed confirm says it was not scanned",armed()?.getAttribute("aria-label")==="Not scanned for changes — click again to try a clean remove");
-    armed()?.click();await waitFor(()=>wtRemovals.length===2);
+    check("an unscanned worktree's armed confirm bar says it was not scanned",
+      !!removeBar() && removeBar().textContent.includes("Not scanned for changes"));
+    confirmRemoveBtn()?.click();await waitFor(()=>wtRemovals.length===2);
     check("an unscanned worktree is never force-removed",wtRemovals[1].force===false);
     wtDirty=12;
     // Repository hooks run shell commands from a file the working tree

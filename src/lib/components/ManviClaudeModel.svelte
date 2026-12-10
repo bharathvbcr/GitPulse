@@ -236,7 +236,7 @@
     </form>
     {/if}
     {#if error}
-      <p class="text-danger">{error}</p>
+      <p class="text-danger" role="alert">{error}</p>
     {/if}
   </div>
 </section>

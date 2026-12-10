@@ -14,10 +14,16 @@
   import { LAYERS } from "../ui/layers";
   import { repoStore } from "../stores/repoStore";
   import { interfaceStore } from "../stores/interfaceStore";
-  import { harnessStore, verdictDetail, verdictLabel } from "../stores/harnessStore";
+  import {
+    deriveGovernanceSummary,
+    harnessStore,
+    verdictDetail,
+    verdictLabel,
+  } from "../stores/harnessStore";
   import {
     harnessPermissionMode,
     harnessPermissionSummary,
+    harnessPosturePresentation,
   } from "../harness/availability";
   import { MANVI_FOCUS_TARGETS, manviFocusHint, type ManviFocusId } from "../ui/manviFocus";
   import { accessibleName } from "../ui/accessibleName";
@@ -64,6 +70,8 @@
     open = false;
     openManviFocus(target);
   }
+
+  const openPolicyActivity = () => openManvi("activity");
 
   /**
    * What Manvi itself is set to run on (`manvi use`, read by the backend into
@@ -208,12 +216,23 @@
   );
   let verdict = $derived($harnessStore.lastVerdict);
   let permissionMode = $derived(harnessPermissionMode(harness));
-  /** Not probed yet is unknown, never a neutral that reads as "fine". */
+  let posture = $derived(harnessPosturePresentation(harness?.posture));
+  let governance = $derived(deriveGovernanceSummary($harnessStore));
+  /**
+   * Not probed yet is unknown, never a neutral that reads as "fine".
+   * A non-strict posture, degraded/demoted verdict, active override grant, or
+   * refused grant ledger elevates a connected chip to warn (or danger for yolo)
+   * so relaxed or overridden runs never render as strictly clean.
+   */
   let harnessTone = $derived(
-    permissionMode === "connected" ? "ok"
-      : permissionMode === "blocked" ? "danger"
-        : permissionMode === "unguarded" ? "warn"
-          : "unknown",
+    permissionMode === "blocked" ? "danger"
+      : permissionMode === "unguarded" ? "warn"
+        : permissionMode === "connected"
+          ? governance.tone === "danger" ? "danger"
+            : governance.hasWarning ? "warn"
+              : "ok"
+          : governance.hasWarning ? (governance.tone === "danger" ? "danger" : "warn")
+            : "unknown",
   );
   let modelTone = $derived(
     $harnessStore.error && !$harnessStore.isProbing ? "text-danger" : modelReady ? "text-accent" : "text-textMuted",
@@ -228,14 +247,41 @@
         : permissionMode === "unguarded" ? "not installed"
           : "not checked",
   );
-  let chipLabel = $derived(accessibleName(["Manvi", closedFace], harnessStateWord));
+  let chipLabel = $derived(
+    accessibleName(
+      ["Manvi", closedFace],
+      governance.hasWarning ? `${harnessStateWord} — ${governance.summary}` : harnessStateWord,
+    ),
+  );
   /** A fired rule or an unchecked action never hides behind the menu. */
   let verdictInline = $derived(verdict?.status === "blocked" || verdict?.status === "unchecked");
+  let showGovernanceMenuSection = $derived(
+    Boolean(posture) ||
+      governance.hasWarning ||
+      governance.activeGrantCount > 0 ||
+      Boolean(governance.refusedLedgerError) ||
+      Boolean(governance.grantsLoadError),
+  );
+  let showGovernanceActivityLink = $derived(
+    governance.hasWarning ||
+      governance.activeGrantCount > 0 ||
+      Boolean(governance.refusedLedgerError) ||
+      Boolean(governance.grantsLoadError),
+  );
 
   let chipTitle = $derived(
-    `${harnessPermissionSummary(harness)}${harness?.binary ? `\n${harness.binary}` : ""}\n${manviModelStatus}`,
+    `${harnessPermissionSummary(harness)}${
+      posture ? `\nPosture: ${posture.badge} — ${posture.description}` : ""
+    }${
+      governance.hasWarning ? `\nNon-strict: ${governance.summary}` : ""
+    }${harness?.binary ? `\n${harness.binary}` : ""}\n${manviModelStatus}`,
   );
   let openManviTitle = $derived(reachableFor("harness") ? manviFocusHint("harness") : unreachableHint);
+  let governanceActivityTitle = $derived(
+    `${governance.summary ? `${governance.summary}\n` : ""}${
+      reachableFor("activity") ? manviFocusHint("activity") : unreachableHint
+    }`,
+  );
 
   let modelTitle = $derived(
     `${modelStatus}${
@@ -271,7 +317,7 @@
   {#if verdict}
     <button
       type="button"
-      onclick={() => openManvi("activity")}
+      onclick={openPolicyActivity}
       disabled={!reachableFor("activity")}
       title={verdictTitle}
       role={inline ? undefined : "menuitem"}
@@ -289,12 +335,12 @@
 
 {#if $interfaceStore.showHarnessBadges}
 <div class="flex items-center gap-1.5" data-testid="manvi-status" data-variant={variant}>
-  <!-- One chip for Manvi: its tone is the permission mode, so connected,
-       unavailable, "a rule fired" and "not probed yet" stay distinct states.
-       In the full variant the model face joins it on wide windows (1440px and
-       up) and below 1100px only the shield stays; the compact variant is always
-       the shield, and the accessible name keeps "Manvi" and the
-       state. A failed model check keeps its alert icon on the chip. -->
+  <!-- One chip for Manvi: its tone combines permission mode and governance
+       strictness, so connected-strict, relaxed/overridden/degraded, unavailable,
+       and not-probed stay distinct states. Posture (rank 0) and active grant
+       count / refused-ledger alerts (rank 1) stay pinned in both full and
+       compact variants while secondary model labels drop first at narrow
+       widths, matching Manvi TUI statusbar priority. -->
   <button
     bind:this={chipEl}
     type="button"
@@ -308,14 +354,32 @@
     class="gp-chip {variant === "full" ? "min-h-5" : "min-h-6"} shrink-0 cursor-pointer gap-1.5"
     data-tone={harnessTone}
   >
-    {#if permissionMode === "connected"}
+    {#if permissionMode === "connected" && !governance.hasWarning}
       <ShieldCheck size={12} />
-    {:else if permissionMode === "not-probed"}
+    {:else if permissionMode === "not-probed" && !governance.hasWarning}
       <ShieldQuestionMark size={12} />
     {:else}
       <ShieldAlert size={12} />
     {/if}
     <span class={variant === "full" ? "font-medium max-[1099px]:sr-only" : "sr-only"}>Manvi</span>
+    {#if posture}
+      <span
+        class="font-mono text-micro leading-none shrink-0 {posture.relaxed ? "font-semibold" : "opacity-85"}"
+        data-manvi-posture={posture.raw}
+      >{posture.badge}</span>
+    {/if}
+    {#if governance.activeGrantCount > 0}
+      <span
+        class="font-mono text-micro leading-none font-semibold shrink-0"
+        data-manvi-grants={governance.activeGrantCount}
+      >{governance.activeGrantCount} {governance.activeGrantCount === 1 ? "grant" : "grants"}</span>
+    {/if}
+    {#if governance.refusedLedgerError}
+      <span
+        class="font-mono text-micro leading-none font-semibold shrink-0"
+        data-manvi-refused-ledger
+      >Refused</span>
+    {/if}
     {#if modelAttention}
       <CircleAlert size={12} class="shrink-0 text-danger" aria-hidden="true" />
     {/if}
@@ -437,6 +501,42 @@
           </button>
         </div>
         <span class="gp-menu-sep" role="separator"></span>
+        {/if}
+        {#if showGovernanceMenuSection}
+          <div role="none" class="flex flex-col gap-1 px-1" data-manvi-governance>
+            <div role="none" class="flex items-center justify-between gap-2">
+              <p class="gp-label">Policy governance</p>
+              {#if posture}
+                <span class="gp-chip font-mono" data-kind="label" data-tone={posture.tone}>{posture.badge}</span>
+              {/if}
+            </div>
+            {#if posture}
+              <p class="text-micro text-textMuted leading-snug">{posture.description}</p>
+            {/if}
+            {#if governance.hasWarning}
+              <div class="gp-notice mx-0 py-1.5 px-2 text-micro" data-tone={governance.tone === "danger" ? "danger" : "warn"} role="status">
+                <div role="none" class="min-w-0 flex-1 space-y-0.5">
+                  <div class="font-medium">Non-strict run</div>
+                  <div class="text-textMuted leading-snug">{governance.summary}</div>
+                </div>
+              </div>
+            {/if}
+            {#if showGovernanceActivityLink}
+              <button
+                type="button"
+                role="menuitem"
+                onclick={openPolicyActivity}
+                disabled={!reachableFor("activity")}
+                title={governanceActivityTitle}
+                data-testid="manvi-open-policy-activity"
+                class="gp-menu-item disabled:cursor-default disabled:opacity-50 disabled:hover:bg-transparent"
+              >
+                <ShieldAlert size={12} class="text-textMuted" />
+                <span>Review grants &amp; policy activity</span>
+              </button>
+            {/if}
+          </div>
+          <span class="gp-menu-sep" role="separator"></span>
         {/if}
         {#if verdict && !verdictInline}
           {@render verdictButton(false)}

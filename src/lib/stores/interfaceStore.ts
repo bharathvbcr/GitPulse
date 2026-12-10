@@ -1,4 +1,4 @@
-import { writable } from "svelte/store";
+import { derived, writable, type Readable } from "svelte/store";
 import { APP_VERSION } from "../diagnostics/diagnostics";
 import { isBetaVersion } from "../updates/version";
 import { createDeferredWrite, flushOnPageHide } from "../async/deferredWrite";
@@ -69,6 +69,7 @@ import type { BrandLogoPalette, BrandLogoStyle } from "../ui/appearance/brandLog
 import { syncBrandLogoStore } from "../ui/appearance/brandLogoStore";
 import { withSavedTheme, withoutSavedTheme, type SaveOutcome } from "../ui/appearance/savedThemes";
 import { customWallpaper } from "../ui/appearance/wallpaperStore";
+import { hostHeadroom } from "../ui/appearance/hostHeadroom";
 import { installWallpaperMotion } from "../ui/appearance/wallpaperMotion";
 import { hostLoadPulse, startHostLoad } from "./hostLoadStore";
 import { themeStore } from "./themeStore";
@@ -513,6 +514,18 @@ export interface InterfacePrefs extends AppearancePrefs {
    */
   autoRunCoverage: boolean;
   /**
+   * Workspace fallback coverage pass/gate threshold (0–100%). Used only when a
+   * repository defines no `.waylode/coverage-policy.json` and no statically
+   * discovered test config (`vitest.config.*`, `jest.config.*`, `pyproject.toml`,
+   * `scripts/check-coverage-floor.mjs`).
+   */
+  coveragePassThreshold: number;
+  /**
+   * Workspace fallback coverage warning cutoff (0–100%, clamped <= pass
+   * threshold). Used only when no repository policy or config exists.
+   */
+  coverageWarnThreshold: number;
+  /**
    * Automatic GitHub Dependabot and code scanning fetch when a repository
    * opens. Off by default (opt-in): uses the `gh` CLI path the Health panel
    * uses when enabled.
@@ -862,6 +875,8 @@ const DEFAULTS: InterfacePrefs = {
   dismissedUpdateVersion: "",
   includeBetaUpdates: isBetaVersion(APP_VERSION),
   autoRunCoverage: false,
+  coveragePassThreshold: 80,
+  coverageWarnThreshold: 50,
   autoScanGithubAlerts: false,
   autoScanGithubAlertsRev: AUTO_SCAN_GITHUB_ALERTS_REV,
   offlineMode: false,
@@ -882,6 +897,11 @@ const DEFAULTS: InterfacePrefs = {
   activeProfileId: null,
   savedProfiles: [],
 };
+
+function clampCoverageThreshold(value: unknown, fallback: number): number {
+  if (typeof value !== "number" || !Number.isFinite(value)) return fallback;
+  return Math.min(100, Math.max(0, Math.round(value * 10) / 10));
+}
 
 const KNOWN_PREF_KEYS = new Set<string>(Object.keys(DEFAULTS));
 /** Retired or migrated keys that must never be resurrected in storage. */
@@ -1215,6 +1235,20 @@ function readPrefs(): InterfacePrefs {
       // Same rule, and it matters more here: this one runs the repository's
       // test suites and writes files into the working tree.
       autoRunCoverage: parsed.autoRunCoverage === true,
+      coveragePassThreshold: clampCoverageThreshold(
+        parsed.coveragePassThreshold,
+        DEFAULTS.coveragePassThreshold,
+      ),
+      coverageWarnThreshold: Math.min(
+        clampCoverageThreshold(
+          parsed.coveragePassThreshold,
+          DEFAULTS.coveragePassThreshold,
+        ),
+        clampCoverageThreshold(
+          parsed.coverageWarnThreshold,
+          DEFAULTS.coverageWarnThreshold,
+        ),
+      ),
       // Reconciled once against the opt-in default: pre-revision `true` resets
       // to `false` once; deliberate opt-ins written at the current revision persist.
       autoScanGithubAlerts: migrateAutoScanGithubAlerts(
@@ -1469,6 +1503,21 @@ function createInterfaceStore() {
     zoomOut: () => patch((prefs) => ({ uiFontScale: clampScale(prefs.uiFontScale - 0.05) })),
     resetZoom: () => patch({ uiFontScale: DEFAULTS.uiFontScale }),
     setAutoRunCoverage: (enabled: boolean) => patch({ autoRunCoverage: enabled }),
+    setCoveragePassThreshold: (threshold: number) =>
+      patch((prefs) => {
+        const nextPass = clampCoverageThreshold(threshold, DEFAULTS.coveragePassThreshold);
+        return {
+          coveragePassThreshold: nextPass,
+          coverageWarnThreshold: Math.min(prefs.coverageWarnThreshold, nextPass),
+        };
+      }),
+    setCoverageWarnThreshold: (threshold: number) =>
+      patch((prefs) => {
+        const nextWarn = clampCoverageThreshold(threshold, DEFAULTS.coverageWarnThreshold);
+        return {
+          coverageWarnThreshold: Math.min(nextWarn, prefs.coveragePassThreshold),
+        };
+      }),
     setAutoScanGithubAlerts: (enabled: boolean) =>
       patch({ autoScanGithubAlerts: enabled }),
     setOfflineMode: (enabled: boolean) => patch({ offlineMode: enabled }),
@@ -1749,14 +1798,82 @@ function createInterfaceStore() {
 
 export const interfaceStore = createInterfaceStore();
 
+function pickAppearancePrefs(prefs: InterfacePrefs): AppearancePrefs {
+  return {
+    accent: prefs.accent,
+    customAccent: prefs.customAccent,
+    customTheme: prefs.customTheme,
+    customThemeByAppearance: prefs.customThemeByAppearance,
+    fontUi: prefs.fontUi,
+    fontMono: prefs.fontMono,
+    density: prefs.density,
+    radiusScale: prefs.radiusScale,
+    materialIntensity: prefs.materialIntensity,
+    floatBlur: prefs.floatBlur,
+    fieldLevel: prefs.fieldLevel,
+    fieldHue: prefs.fieldHue,
+    reduceTransparency: prefs.reduceTransparency,
+    backdrop: prefs.backdrop,
+    wallpaperIntensity: prefs.wallpaperIntensity,
+    wallpaperMotion: prefs.wallpaperMotion,
+    savedThemes: prefs.savedThemes,
+    logoStyle: prefs.logoStyle,
+    logoPalette: prefs.logoPalette,
+  };
+}
+
+function sameAppearancePrefs(a: AppearancePrefs, b: AppearancePrefs): boolean {
+  return (
+    Object.is(a.accent, b.accent) &&
+    Object.is(a.customAccent, b.customAccent) &&
+    Object.is(a.customTheme, b.customTheme) &&
+    Object.is(a.customThemeByAppearance?.dark ?? null, b.customThemeByAppearance?.dark ?? null) &&
+    Object.is(a.customThemeByAppearance?.light ?? null, b.customThemeByAppearance?.light ?? null) &&
+    Object.is(a.fontUi, b.fontUi) &&
+    Object.is(a.fontMono, b.fontMono) &&
+    Object.is(a.density, b.density) &&
+    Object.is(a.radiusScale, b.radiusScale) &&
+    Object.is(a.materialIntensity.dark, b.materialIntensity.dark) &&
+    Object.is(a.materialIntensity.light, b.materialIntensity.light) &&
+    Object.is(a.floatBlur, b.floatBlur) &&
+    Object.is(a.fieldLevel, b.fieldLevel) &&
+    Object.is(a.fieldHue, b.fieldHue) &&
+    Object.is(a.reduceTransparency, b.reduceTransparency) &&
+    Object.is(a.backdrop, b.backdrop) &&
+    Object.is(a.wallpaperIntensity, b.wallpaperIntensity) &&
+    Object.is(a.wallpaperMotion, b.wallpaperMotion) &&
+    Object.is(a.savedThemes, b.savedThemes) &&
+    Object.is(a.logoStyle, b.logoStyle) &&
+    Object.is(a.logoPalette, b.logoPalette)
+  );
+}
+
+/**
+ * Projects `store` down to the keys `planAppearance` reads and suppresses
+ * emissions whenever an unrelated preference changes.
+ */
+export function selectAppearancePrefs(store: Readable<InterfacePrefs>): Readable<AppearancePrefs> {
+  let last: AppearancePrefs | null = null;
+  return derived<Readable<InterfacePrefs>, AppearancePrefs>(store, (value, set) => {
+    const next = pickAppearancePrefs(value);
+    if (last === null || !sameAppearancePrefs(last, next)) {
+      last = next;
+      set(next);
+    }
+  });
+}
+
+export const appearancePrefs: Readable<AppearancePrefs> = selectAppearancePrefs(interfaceStore);
+
 // The document follows the preferences from here on, whichever window or test
 // harness imported the store first; there is one subscription and it lives as
 // long as the page. It is a no-op without a document.
 installAppearance({
-  prefs: interfaceStore,
+  prefs: appearancePrefs,
   theme: themeStore,
   platform: hostPlatform,
   customBackdrop: customWallpaper,
+  headroom: hostHeadroom,
 });
 // The moving wallpaper, beside the still: it decides on its own inputs (the
 // host's power and load among them) and owns the one layer that moves.

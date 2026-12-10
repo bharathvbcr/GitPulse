@@ -185,6 +185,118 @@ export function createViewNavigation(deps: ViewNavigationDeps) {
     });
   }
 
+  /**
+   * Asynchronously refetches the active session's selected diff when its
+   * payload was cleared (by LRU trimming or deep idle shedding) while keeping
+   * the session's current `activeTab` and `viewSections` untouched.
+   */
+  function reloadSelectedDiff(): Promise<void> {
+    const session = deps.activeSession();
+    if (
+      !session ||
+      session.selectedDiff !== null ||
+      session.selectedDiffPending ||
+      session.trustRequired ||
+      session.missing ||
+      session.error
+    ) {
+      return Promise.resolve();
+    }
+    const off = disabledNow();
+    if (viewDisabled("history", off) || sectionOff("history", "diff", off)) {
+      return Promise.resolve();
+    }
+    switch (session.selectionKind) {
+      case "file": {
+        const filePath = session.selectedFilePath;
+        if (!filePath) return Promise.resolve();
+        const isStaged = session.selectedIsStaged;
+        return diffSelection.select({
+          read: (invoke, repoPath, ignoreWhitespace) =>
+            invoke<DiffPayload>("cmd_get_file_diff", {
+              repoPath,
+              filePath,
+              isStaged,
+              ignoreWhitespace,
+            }),
+          filePath,
+          commitId: null,
+          isStaged,
+          kind: "file",
+          history: "never",
+          worktree: true,
+        });
+      }
+      case "commit": {
+        const commitId = session.selectedCommitId;
+        if (!commitId) return Promise.resolve();
+        const filePath = session.selectedFilePath;
+        if (filePath) {
+          return diffSelection.select({
+            read: (invoke, repoPath) =>
+              invoke<DiffPayload>("cmd_get_commit_file_diff", {
+                repoPath,
+                commitId,
+                filePath,
+              }),
+            filePath,
+            commitId,
+            isStaged: false,
+            kind: "commit",
+            history: "never",
+          });
+        }
+        return diffSelection.select({
+          read: (invoke, repoPath) =>
+            invoke<DiffPayload>("cmd_get_commit_diff", { repoPath, commitId }),
+          filePath: null,
+          commitId,
+          isStaged: false,
+          kind: "commit",
+          history: "never",
+        });
+      }
+      case "range": {
+        const range = session.selectedFilePath;
+        if (!range) return Promise.resolve();
+        const sep = range.indexOf("...");
+        if (sep <= 0 || sep + 3 >= range.length) return Promise.resolve();
+        const from = range.slice(0, sep);
+        const to = range.slice(sep + 3);
+        return diffSelection.select({
+          read: (invoke, repoPath) =>
+            invoke<DiffPayload>("cmd_get_range_diff", { repoPath, from, to }),
+          filePath: range,
+          commitId: null,
+          isStaged: false,
+          kind: "range",
+          history: "never",
+        });
+      }
+      case "compare": {
+        const base = session.selectedCompareBase;
+        const target = session.selectedCommitId;
+        if (!base || !target) return Promise.resolve();
+        const filePath = session.selectedFilePath;
+        return diffSelection.select({
+          read: (invoke, repoPath) =>
+            invoke<DiffPayload>("cmd_get_compare_diff", {
+              repoPath,
+              from: base,
+              to: target,
+              filePath,
+            }),
+          filePath,
+          commitId: target,
+          compareBase: base,
+          isStaged: false,
+          kind: "compare",
+          history: "never",
+        });
+      }
+    }
+  }
+
   async function previewUncommitted(
     repoPath?: string,
     isStaged?: boolean,
@@ -242,6 +354,10 @@ export function createViewNavigation(deps: ViewNavigationDeps) {
 
   return {
     previewUncommitted,
+    reloadSelectedDiff,
+    supersedeDiffSelection: () => {
+      diffSelection.supersede();
+    },
     selectFileDiff,
     selectFilePath: (filePath: string | null) => {
       const session = deps.activeSession();

@@ -41,12 +41,14 @@ export interface TagCleanupEntry {
  * see, since a commit held by a tag alone is on no branch.
  *
  * `retained`/`candidates` are capped samples; the `*_count` fields beside them
- * are whole. `uncompared_tags` is neither deletable nor retained work: it is
- * the number of tags the comparison could not be made for.
+ * are whole over the `scanned_tags` examined (which is less than `total_tags`
+ * when `truncated` is true). `uncompared_tags` is neither deletable nor
+ * retained work: it is the number of tags the comparison could not be made for.
  */
 export interface TagCleanupPlan {
   compared_to: string | null;
   total_tags: number;
+  scanned_tags: number;
   uncompared_tags: number;
   retained_count: number;
   deletable_count: number;

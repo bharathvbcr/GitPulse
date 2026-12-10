@@ -3,7 +3,8 @@
   import { get } from "svelte/store";
   import { fade, scale } from "svelte/transition";
   import { FileCode, FolderGit2, GitBranch, GitCommitHorizontal, Search, X, ArrowRight, LoaderCircle, Info } from "@lucide/svelte";
-  import { currentRepoPath, repoStore } from "../stores/repoStore";
+  import { currentRepoPath, repoStore, type BranchInfo } from "../stores/repoStore";
+  import { mergeBranchesByIdentity } from "../branches/types";
   import { graphStore } from "../stores/graphStore";
   import { interfaceStore } from "../stores/interfaceStore";
   import { focusModeStore } from "../stores/focusModeStore";
@@ -106,6 +107,36 @@
   let isRemoteSearch = $derived(mode === "files" || mode === "symbols" || mode === "workspace");
   let symbolSearchNote = $derived(mode === "symbols" ? searchResult.note : null);
   let workspaceSearchNote = $derived(mode === "workspace" ? searchResult.note : null);
+  let hasUnloadedRemotes = $derived(
+    Object.values($repoStore.remoteBranchPagination ?? {}).some((p) => p.hasMore)
+  );
+  let remoteBranchHits = $state<BranchInfo[]>([]);
+
+  $effect(() => {
+    const open = isOpen;
+    const searchMode = mode;
+    const path = repoPath;
+    const q = effectiveSearchText.trim();
+    if (!open || searchMode !== "branches" || !path || !q || !hasUnloadedRemotes) {
+      remoteBranchHits = [];
+      return;
+    }
+    let cancelled = false;
+    const timer = setTimeout(() => {
+      void repoStore
+        .searchBranches(q, { repoPath: path, scope: "all", limit: 100 })
+        .then((page) => {
+          if (!cancelled) remoteBranchHits = page.branches;
+        })
+        .catch(() => {
+          if (!cancelled) remoteBranchHits = [];
+        });
+    }, 150);
+    return () => {
+      cancelled = true;
+      clearTimeout(timer);
+    };
+  });
 
   // Query text does not reload the file list; filtering operates on the current
   // snapshot. The opening epoch, repository generation and Retry refresh it.
@@ -173,7 +204,12 @@
       const root = workspaceRoot(hit.repo, searchResult.repos);
       return { id: `ws:${hit.repo}:${hit.file_path}:${hit.symbol_name}:${hit.span_start_line}`, label: hit.symbol_name, description: `${hit.repo} · ${hit.kind} · ${hit.file_path}:${hit.span_start_line}`, filePath: hit.file_path, category: "Cross-repo symbols", icon: FileCode, disabledReason: root ? undefined : `The workspace registry cannot uniquely resolve ${hit.repo}. Open Map to repair its registration.`, action: () => { if (root) return openWorkspaceHit(root, hit.file_path); } };
     });
-    if (mode === "branches") return $repoStore.branches.map(branch => ({ id: `branch:${repoPath}:${branch.name}`, label: branch.name, description: branch.is_current ? "Current branch" : `${branch.last_author} · ${branch.last_summary}`, category: branch.is_remote ? "Remote branches" : "Local branches", icon: GitBranch, disabledReason: branch.is_current ? "This branch is already checked out." : worktreeUnavailable($repoStore), action: () => repoStore.checkoutBranch(checkoutNameFor(branch)) }));
+    if (mode === "branches") {
+      const branches = remoteBranchHits.length > 0
+        ? mergeBranchesByIdentity($repoStore.branches, remoteBranchHits)
+        : $repoStore.branches;
+      return branches.map(branch => ({ id: `branch:${repoPath}:${branch.name}`, label: branch.name, description: branch.is_current ? "Current branch" : `${branch.last_author} · ${branch.last_summary}`, category: branch.is_remote ? "Remote branches" : "Local branches", icon: GitBranch, disabledReason: branch.is_current ? "This branch is already checked out." : worktreeUnavailable($repoStore), action: () => repoStore.checkoutBranch(checkoutNameFor(branch)) }));
+    }
     if (mode === "commits") {
       if ($graphStore.visiblePath !== repoPath) return [];
       return $graphStore.commits.map(commit => ({ id: `commit:${repoPath}:${commit.id}`, label: commit.summary, description: `${commit.id.slice(0, 8)} · ${commit.author_name}`, keywords: `${commit.id} ${commit.author_email}`, category: "Loaded commits", icon: GitCommitHorizontal, action: async () => { await repoStore.selectCommitDiff(commit.id); repoStore.setActiveTab("history", "diff"); } }));

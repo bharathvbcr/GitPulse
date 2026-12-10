@@ -139,6 +139,11 @@ export interface IdleShedderWiringDeps {
       opts?: { refScope?: "named" | "all" },
     ): Promise<void>;
   };
+  sessions?: {
+    setSessionCacheLimit(limit: number): void;
+    shedAllPayloads(): number;
+    rehydrateActive(): Promise<void>;
+  };
   invalidateListing?: (repoPath?: string) => void;
   evictHarness?: () => number;
   publishStage?: (stage: IdleStage) => void;
@@ -241,6 +246,7 @@ export function startIdleShedder(deps: IdleShedderWiringDeps = {}): IdleShedder 
   const profileSource = deps.profileSource ?? resourceProfile;
   const gpu = deps.gpu ?? { policy: gpuPolicy, slots: gpuSlots };
   const graph = deps.graph ?? graphStore;
+  const sessions = deps.sessions ?? repoStore;
   const invalidateListing = deps.invalidateListing ?? invalidateRepoListing;
   const evictHarness = deps.evictHarness ?? (() => harnessStore.evictInactiveRepositories());
   const publishStage = deps.publishStage ?? publishIdleStage;
@@ -290,6 +296,7 @@ export function startIdleShedder(deps: IdleShedderWiringDeps = {}): IdleShedder 
         gpu.policy.hideGraceMs = 0;
         gpu.slots.releaseIdle?.();
         graph.setCacheLimit(1);
+        sessions.setSessionCacheLimit(1);
         retainActiveListing(activeRepo());
         evictHarness();
         publishStage("soft_shed");
@@ -297,6 +304,7 @@ export function startIdleShedder(deps: IdleShedderWiringDeps = {}): IdleShedder 
       onDeepShed() {
         gpu.slots.setSuspended?.(true);
         graph.shedAll();
+        sessions.shedAllPayloads();
         invalidateListing();
         sendIdleHint(true);
         publishStage("deep_shed");
@@ -307,6 +315,7 @@ export function startIdleShedder(deps: IdleShedderWiringDeps = {}): IdleShedder 
           slots: gpu.slots,
           policy: gpu.policy,
           graph,
+          sessions,
         });
         gpu.slots.setSuspended?.(false);
         sendIdleHint(false);
@@ -322,6 +331,7 @@ export function startIdleShedder(deps: IdleShedderWiringDeps = {}): IdleShedder 
                 refScope: filter.refScope,
               })
               .catch(() => undefined);
+            void sessions.rehydrateActive().catch(() => undefined);
           }
         }
       },

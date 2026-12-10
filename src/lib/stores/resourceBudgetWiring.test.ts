@@ -4,6 +4,7 @@ import { COMPACT_BUDGETS } from "../resourceBudgets";
 import { gpuPolicy, gpuSlots } from "../terminal/gpuRenderer";
 import { graphStore } from "./graphStore";
 import { refreshHostLoad, resetHostLoadForTests, type HostLoadStatus, type ResourceProfile } from "./hostLoadStore";
+import { repoStore } from "./repoStore";
 import { startResourceBudgets, stopResourceBudgetsForTests } from "./resourceBudgetWiring";
 
 vi.mock("@tauri-apps/api/core", () => ({ invoke: vi.fn() }));
@@ -56,7 +57,12 @@ const statusWith = (p: ResourceProfile): HostLoadStatus =>
     previous_boot: null,
   }) satisfies HostLoadStatus;
 
-const ROOMY = { gpu_contexts: 8, gpu_hide_grace_ms: 300_000, graph_cache_repositories: 6 };
+const ROOMY = {
+  gpu_contexts: 8,
+  gpu_hide_grace_ms: 300_000,
+  graph_cache_repositories: 6,
+  session_cache_repositories: 16,
+};
 
 beforeEach(() => {
   vi.mocked(invoke).mockReset();
@@ -65,15 +71,17 @@ beforeEach(() => {
   gpuSlots.setCap(COMPACT_BUDGETS.gpu_contexts);
   gpuPolicy.hideGraceMs = COMPACT_BUDGETS.gpu_hide_grace_ms;
   graphStore.setCacheLimit(COMPACT_BUDGETS.graph_cache_repositories);
+  repoStore.setSessionCacheLimit(COMPACT_BUDGETS.session_cache_repositories);
 });
 afterEach(() => stopResourceBudgetsForTests());
 
-describe("the profile sizes the terminal's GPU pool and the graph cache", () => {
+describe("the profile sizes the terminal's GPU pool, graph cache, and session cache", () => {
   it("holds the compact budgets until the first status arrives", () => {
     startResourceBudgets();
     expect(gpuSlots.cap()).toBe(2);
     expect(gpuPolicy.hideGraceMs).toBe(15_000);
     expect(graphStore.cacheLimit()).toBe(2);
+    expect(repoStore.sessionCacheLimit()).toBe(4);
   });
 
   it("takes a larger budget at once, and a smaller one back", async () => {
@@ -83,12 +91,14 @@ describe("the profile sizes the terminal's GPU pool and the graph cache", () => 
     expect(gpuSlots.cap()).toBe(8);
     expect(gpuPolicy.hideGraceMs).toBe(300_000);
     expect(graphStore.cacheLimit()).toBe(6);
+    expect(repoStore.sessionCacheLimit()).toBe(16);
 
     vi.mocked(invoke).mockResolvedValueOnce(statusWith(profile("compact", COMPACT_BUDGETS)));
     await refreshHostLoad();
     expect(gpuSlots.cap()).toBe(2);
     expect(gpuPolicy.hideGraceMs).toBe(15_000);
     expect(graphStore.cacheLimit()).toBe(2);
+    expect(repoStore.sessionCacheLimit()).toBe(4);
   });
 
   it("releases hidden contexts beyond a smaller cap when the profile shrinks", async () => {

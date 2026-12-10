@@ -1730,7 +1730,7 @@
                   </section>
                   <section
                     class="gp-card p-4 flex flex-col gap-1"
-                    hidden={!any(["auto-github-alerts", "auto-coverage"])}
+                    hidden={!any(["auto-github-alerts", "auto-coverage", "coverage-thresholds"])}
                   >
                     <h3 class="gp-label mb-1">When a repository opens</h3>
                     <div data-setting="auto-github-alerts" hidden={!shown("auto-github-alerts")}>
@@ -1750,6 +1750,46 @@
                         checked={$interfaceStore.autoRunCoverage}
                         onchange={(next) => interfaceStore.setAutoRunCoverage(next)}
                       />
+                    </div>
+                    <div
+                      data-setting="coverage-thresholds"
+                      hidden={!shown("coverage-thresholds")}
+                      class="pt-3 mt-2 flex flex-col gap-2"
+                    >
+                      <div class="flex flex-col gap-0.5">
+                        <span class="text-xs font-medium text-textPrimary">Coverage fallback thresholds</span>
+                        <span class="text-micro text-textMuted">
+                          Used only when a repository has no <code class="font-mono">.waylode/coverage-policy.json</code> and no discovered test config (<code class="font-mono">vitest.config.*</code>, <code class="font-mono">jest.config.*</code>, <code class="font-mono">pyproject.toml</code>, or <code class="font-mono">scripts/check-coverage-floor.mjs</code>).
+                        </span>
+                      </div>
+                      <div class="flex flex-wrap items-center gap-4">
+                        <label class="flex items-center gap-2 text-xs text-textSecondary">
+                          <span>Pass floor (%)</span>
+                          <input
+                            type="number"
+                            min="0"
+                            max="100"
+                            step="1"
+                            aria-label="Fallback coverage pass threshold percentage"
+                            class="gp-field w-20 tabular-nums"
+                            value={$interfaceStore.coveragePassThreshold}
+                            onchange={(e) => interfaceStore.setCoveragePassThreshold(Number(e.currentTarget.value))}
+                          />
+                        </label>
+                        <label class="flex items-center gap-2 text-xs text-textSecondary">
+                          <span>Warn cutoff (%)</span>
+                          <input
+                            type="number"
+                            min="0"
+                            max={$interfaceStore.coveragePassThreshold}
+                            step="1"
+                            aria-label="Fallback coverage warn threshold percentage"
+                            class="gp-field w-20 tabular-nums"
+                            value={$interfaceStore.coverageWarnThreshold}
+                            onchange={(e) => interfaceStore.setCoverageWarnThreshold(Number(e.currentTarget.value))}
+                          />
+                        </label>
+                      </div>
                     </div>
                   </section>
                   <div class="gp-card p-4" data-setting="hygiene-defaults" hidden={!shown("hygiene-defaults")}>

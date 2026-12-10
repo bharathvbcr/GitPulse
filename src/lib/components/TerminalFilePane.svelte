@@ -29,14 +29,17 @@
     documentIn,
     documentKey,
     editDocument,
+    evictDocuments,
     hasDraft,
     holdDocument,
     isDocumentReadOnly,
     isHeldElsewhere,
     loadDocument,
     openDocuments,
+    remapDocuments,
     saveDocument,
   } from "../files/openDocuments";
+  import { isAtOrUnder, remapPath } from "../files/fileOps";
   import { overwriteNote } from "../files/overwriteNote";
   import { explorerBrowseFolder, isExplorerBrowseFolder } from "../files/explorerFolder";
   import { isCaseInsensitiveFs, sameRepo } from "../repos/paths";
@@ -434,6 +437,41 @@
   function chooseFile(path: string, line: number | null = null, column: number | null = null) {
     if (!path) return;
     onSelectFile?.(path, line, column);
+  }
+
+  function handlePathMoved(from: string, to: string) {
+    if (repoPath) {
+      remapDocuments(repoPath, from, to);
+      for (const [key, entry] of [...visited.entries()]) {
+        if (entry.repo === repoPath && isAtOrUnder(entry.path, from)) {
+          visited.delete(key);
+          const nextPath = remapPath(entry.path, from, to);
+          visited.set(documentKey(repoPath, nextPath), { repo: repoPath, path: nextPath });
+        }
+      }
+    }
+    if (filePath && isAtOrUnder(filePath, from)) {
+      const nextPath = remapPath(filePath, from, to);
+      chooseFile(nextPath, revealLine, revealColumn);
+    }
+  }
+
+  function handlePathDeleted(path: string) {
+    if (repoPath) {
+      evictDocuments(repoPath, path);
+      for (const [key, entry] of [...visited.entries()]) {
+        if (entry.repo === repoPath && isAtOrUnder(entry.path, path)) {
+          visited.delete(key);
+        }
+      }
+    }
+    if (filePath && isAtOrUnder(filePath, path)) {
+      loadError = null;
+      diffPayload = null;
+      diffError = null;
+      loadedDiffKey = "";
+      onResolvedPath?.("");
+    }
   }
 
   function handleDraftChange(newContent: string, sourceContent: string) {
@@ -846,6 +884,8 @@
             chooseFile(p);
             onKeepFile?.(p);
           }}
+          onPathMoved={(from, to) => handlePathMoved(from, to)}
+          onPathDeleted={(p) => handlePathDeleted(p)}
           onSelectMatch={(p, line, col) => chooseFile(p, line, col)}
         />
       </div>

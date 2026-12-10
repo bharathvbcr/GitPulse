@@ -29,7 +29,8 @@ pub use app_facets::{
     APP_TTL as APP_FACETS_TTL,
 };
 pub use collision_memo::{
-    collision_for_path_memoized, MemoizedCollision, TTL as COLLISION_MEMO_TTL,
+    collision_for_path_memoized, collision_risk_memoized, MemoizedCollision,
+    TTL as COLLISION_MEMO_TTL,
 };
 pub use entity_collision::{
     classify_incoming, classify_overlapping_path, parse_old_side_ranges, EntityCollisionKind,
@@ -2496,7 +2497,7 @@ pub(crate) const MAX_RETURNED_CLAIMS: usize = 256;
 /// the other succeeded or like neither ran. A store read with unreadable lines
 /// skipped keeps its rows and says so in `claims_error`; a list cut at its cap
 /// says so in `claims_truncated` and `claims_total`.
-fn attach_file_claims(risk: &mut CollisionRisk, repo_path: &str, only: Option<&str>) {
+pub(super) fn attach_file_claims(risk: &mut CollisionRisk, repo_path: &str, only: Option<&str>) {
     let now = claims::now_ms();
     match claims::read_unified(Path::new(repo_path), now) {
         Ok(read) => {

@@ -297,6 +297,90 @@ fn pro_team_and_enterprise_byoc_bundle_validation() {
 }
 
 #[test]
+fn allow_insecure_loopback_cannot_bypass_enterprise_custom_relay_restriction() {
+    let now = now_secs();
+
+    for tier in [Tier::Pro, Tier::Team] {
+        for rejected_url in [
+            "wss://custom.example.invalid",
+            "wss://localhost.example.invalid",
+            "wss://127.0.0.1.example.invalid",
+            "wss://[::ffff:127.0.0.1]:8443",
+            "wss://127.0.0.1@custom.example.invalid",
+            "ws://custom.example.invalid:8080",
+            "not-a-valid-url",
+        ] {
+            let cfg = RemoteControlConfig {
+                tier,
+                remote_control_enabled: true,
+                relay_url: Some(rejected_url.into()),
+                allow_insecure_loopback: true,
+                ..Default::default()
+            };
+            let err = evaluate_relay_gate(&cfg, None, now).unwrap_err();
+            assert!(
+                matches!(err, RelayGateError::InvalidRelayUrl(_)),
+                "expected InvalidRelayUrl for tier={tier:?} url={rejected_url:?}, got {err:?}"
+            );
+            assert_eq!(err.exit_code(), 1);
+        }
+
+        for allowed_loopback in [
+            "ws://127.0.0.1:18080",
+            "ws://localhost:18080",
+            "ws://[::1]:18080",
+            "wss://127.0.0.1:18443",
+        ] {
+            let cfg = RemoteControlConfig {
+                tier,
+                remote_control_enabled: true,
+                relay_url: Some(allowed_loopback.into()),
+                allow_insecure_loopback: true,
+                ..Default::default()
+            };
+            let eff = evaluate_relay_gate(&cfg, None, now).unwrap_or_else(|err| {
+                panic!(
+                    "expected loopback url={allowed_loopback:?} to be allowed for tier={tier:?}, got {err:?}"
+                )
+            });
+            assert_eq!(eff.relay_url, allowed_loopback);
+        }
+
+        // Without allow_insecure_loopback, even loopback custom URLs are refused on Pro/Team.
+        let loopback_without_flag = RemoteControlConfig {
+            tier,
+            remote_control_enabled: true,
+            relay_url: Some("ws://127.0.0.1:18080".into()),
+            allow_insecure_loopback: false,
+            ..Default::default()
+        };
+        assert!(matches!(
+            evaluate_relay_gate(&loopback_without_flag, None, now),
+            Err(RelayGateError::InvalidRelayUrl(_))
+        ));
+    }
+
+    // Enterprise without a signed OrgPolicyBundle must continue to reject custom
+    // relay_url even when allow_insecure_loopback is true.
+    for ent_url in ["wss://custom.example.invalid", "ws://127.0.0.1:18080"] {
+        let ent_no_bundle = RemoteControlConfig {
+            tier: Tier::Enterprise,
+            remote_control_enabled: true,
+            relay_url: Some(ent_url.into()),
+            allow_insecure_loopback: true,
+            ..Default::default()
+        };
+        assert!(
+            matches!(
+                evaluate_relay_gate(&ent_no_bundle, None, now),
+                Err(RelayGateError::InvalidEnterpriseBundle(_))
+            ),
+            "expected InvalidEnterpriseBundle for enterprise without bundle url={ent_url:?}"
+        );
+    }
+}
+
+#[test]
 fn relay_lock_is_independent_of_catchup_lock_and_single_owner() {
     let dir = tempfile::tempdir().unwrap();
     let catchup_lock = match daemon_lock::acquire(dir.path(), "0.2.0") {
@@ -1508,6 +1592,7 @@ done
         program: script_path,
         args: vec![],
         cwd: temp.path().to_path_buf(),
+        env: std::collections::BTreeMap::new(),
         approval_policy: CodexApprovalPolicy::OnRequest,
         sandbox_mode: CodexSandboxMode::WorkspaceWrite,
         rpc_timeout: Duration::from_secs(5),
@@ -1584,6 +1669,51 @@ done
         .expect("turn/interrupt");
     assert_eq!(intr["interrupted"], true);
 
+    client.shutdown().await;
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn codex_app_server_spawn_applies_env_overrides() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let temp = tempfile::tempdir().unwrap();
+    let script_path = temp.path().join("mock-codex-env.sh");
+    let script = r#"#!/bin/sh
+while IFS= read -r line; do
+  case "$line" in
+    *'"method":"initialize"'*)
+      printf '{"jsonrpc":"2.0","id":1,"result":{"session":"%s","legacy":"%s","lease":"%s"}}\n' \
+        "$WAYLODE_SESSION_ID" "$GITPULSE_SESSION_ID" "$WAYLODE_LEASE_BIN"
+      ;;
+  esac
+done
+"#;
+    std::fs::write(&script_path, script).unwrap();
+    std::fs::set_permissions(&script_path, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    let mut cfg = CodexLaunchConfig::default_for_repo(temp.path());
+    cfg.program = script_path;
+    cfg.args = vec![];
+    cfg.rpc_timeout = Duration::from_secs(5);
+    cfg.env.insert(
+        crate::alerts::bridge::SESSION_ENV.to_owned(),
+        "mavi-42-1".to_owned(),
+    );
+    cfg.env.insert(
+        crate::alerts::bridge::LEGACY_SESSION_ENV.to_owned(),
+        "mavi-42-1".to_owned(),
+    );
+    cfg.env.insert(
+        crate::hooks::lease_env::BIN_ENV.to_owned(),
+        "/tmp/fake-lease-bin".to_owned(),
+    );
+
+    let client = CodexAppServerClient::spawn(cfg).expect("spawn mock codex with env");
+    let init = client.initialize().await.expect("initialize");
+    assert_eq!(init["session"], "mavi-42-1");
+    assert_eq!(init["legacy"], "mavi-42-1");
+    assert_eq!(init["lease"], "/tmp/fake-lease-bin");
     client.shutdown().await;
 }
 
@@ -2301,12 +2431,12 @@ fn platform_trust_anchor_reads_32_byte_keys_from_generic_passwords_and_validates
 
 #[test]
 fn crypto_audit_gate_fails_closed_by_default_until_t11() {
-    use super::config::{evaluate_crypto_audit_gate, CRYPTO_AUDIT_APPROVED};
+    use super::config::{evaluate_secret_bundle_crypto_audit_gate, CRYPTO_AUDIT_APPROVED};
     assert!(!CRYPTO_AUDIT_APPROVED);
-    let err = evaluate_crypto_audit_gate(false).unwrap_err();
+    let err = evaluate_secret_bundle_crypto_audit_gate(false).unwrap_err();
     assert!(err.message.contains("crypto_audit_gate_active"));
     assert!(err.message.contains("T-11"));
-    assert!(evaluate_crypto_audit_gate(true).is_ok());
+    assert!(evaluate_secret_bundle_crypto_audit_gate(true).is_ok());
 }
 
 #[test]
@@ -3009,4 +3139,409 @@ fn relay_ws_to_http_base_maps_schemes_and_rejects_unknown() {
         "http://127.0.0.1:8787"
     );
     assert!(relay_ws_to_http_base("ftp://relay.example").is_err());
+}
+
+#[test]
+fn primary_offline_and_tier_crypto_gates_enforce_zero_calls() {
+    use super::config::{
+        evaluate_capability_gate, evaluate_crypto_audit_gate, is_primary_offline,
+        EffectiveRelayConfig, RelayCapability, DEFAULT_KEYCHAIN_ACCESS_GROUP,
+        LEGACY_CLOUD_RELAY_URL, LEGACY_KEYCHAIN_ACCESS_GROUP, REMOTE_CONFIG_FILE,
+    };
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let now = now_secs();
+
+    // Canonical Waylode defaults and legacy fallbacks match GitPulse-labs.
+    assert_eq!(DEFAULT_CLOUD_RELAY_URL, "wss://relay.waylode.dev");
+    assert_eq!(LEGACY_CLOUD_RELAY_URL, "wss://relay.gitpulse.dev");
+    assert_eq!(DEFAULT_KEYCHAIN_ACCESS_GROUP, "dev.vbcr.waylode.shared");
+    assert_eq!(LEGACY_KEYCHAIN_ACCESS_GROUP, "com.gitpulse.desktop.shared");
+
+    // 1. Default Primary config is offline, fails closed with exit code 4, and makes zero calls.
+    let default_cfg = RemoteControlConfig::default();
+    assert_eq!(default_cfg.tier, Tier::Free);
+    assert_eq!(default_cfg.tier.edition(), "primary");
+    assert!(!default_cfg.signed_in);
+    assert!(!default_cfg.remote_control_enabled);
+    assert!(!default_cfg.allow_unreviewed_crypto);
+    assert!(is_primary_offline(&default_cfg));
+
+    let transport_calls = AtomicUsize::new(0);
+    let gated_call = |cfg: &RemoteControlConfig, cap: RelayCapability| {
+        let eff = evaluate_capability_gate(cfg, cap, None, now)?;
+        transport_calls.fetch_add(1, Ordering::SeqCst);
+        Ok::<EffectiveRelayConfig, RelayGateError>(eff)
+    };
+
+    for &cap in RelayCapability::ALL {
+        let err = gated_call(&default_cfg, cap).unwrap_err();
+        assert!(
+            matches!(err, RelayGateError::FreeOrDisabled(_)),
+            "default Primary config must refuse {} with FreeOrDisabled, got {err:?}",
+            cap.as_str()
+        );
+        assert_eq!(err.exit_code(), EXIT_CODE_FREE_OR_DISABLED);
+    }
+    assert_eq!(
+        transport_calls.load(Ordering::SeqCst),
+        0,
+        "Primary offline mode must record zero transport calls"
+    );
+
+    // 2. Signed-in Free tier with remote_control_enabled gets ShareReceivingInbox only.
+    let free_signed_in = RemoteControlConfig {
+        tier: Tier::Free,
+        signed_in: true,
+        remote_control_enabled: true,
+        ..Default::default()
+    };
+    assert!(!is_primary_offline(&free_signed_in));
+    let eff_free = evaluate_capability_gate(
+        &free_signed_in,
+        RelayCapability::ShareReceivingInbox,
+        None,
+        now,
+    )
+    .expect("signed-in free tier allows share_receiving_inbox");
+    assert!(eff_free.allows_capability(RelayCapability::ShareReceivingInbox));
+    assert!(!eff_free.allows_capability(RelayCapability::MobileSteering));
+    assert!(matches!(
+        evaluate_capability_gate(&free_signed_in, RelayCapability::MobileSteering, None, now),
+        Err(RelayGateError::FreeOrDisabled(_))
+    ));
+    assert!(matches!(
+        evaluate_capability_gate(&free_signed_in, RelayCapability::SpaceRadar, None, now),
+        Err(RelayGateError::FreeOrDisabled(_))
+    ));
+
+    // 3. Pro tier allows personal non-E2EE capabilities, gates DeviceSync behind crypto audit,
+    //    and refuses Space capabilities.
+    assert_eq!(Tier::Pro.edition(), "labs");
+    assert!(!Tier::Pro.allows_space_labs());
+    let pro_cfg = RemoteControlConfig {
+        tier: Tier::Pro,
+        signed_in: true,
+        remote_control_enabled: true,
+        allow_unreviewed_crypto: false,
+        ..Default::default()
+    };
+    assert!(evaluate_capability_gate(&pro_cfg, RelayCapability::R2DevmapCache, None, now).is_ok());
+    let pro_device_sync_err =
+        evaluate_capability_gate(&pro_cfg, RelayCapability::DeviceSync, None, now).unwrap_err();
+    assert!(matches!(
+        pro_device_sync_err,
+        RelayGateError::CryptoAuditGateActive(_)
+    ));
+    assert_eq!(pro_device_sync_err.exit_code(), EXIT_CODE_FREE_OR_DISABLED);
+    assert!(matches!(
+        evaluate_capability_gate(&pro_cfg, RelayCapability::TeamBlast, None, now),
+        Err(RelayGateError::FreeOrDisabled(_))
+    ));
+
+    // 4. Team tier enforces crypto-audit gate fail-closed until allow_unreviewed_crypto = true.
+    assert_eq!(Tier::Team.edition(), "labs");
+    assert!(Tier::Team.allows_space_labs());
+    let team_unacked = RemoteControlConfig {
+        tier: Tier::Team,
+        signed_in: true,
+        remote_control_enabled: true,
+        allow_unreviewed_crypto: false,
+        ..Default::default()
+    };
+    assert!(matches!(
+        evaluate_crypto_audit_gate(&team_unacked),
+        Err(RelayGateError::CryptoAuditGateActive(_))
+    ));
+    for &cap in RelayCapability::ALL {
+        if cap.requires_crypto_audit_gate() {
+            let err = evaluate_capability_gate(&team_unacked, cap, None, now).unwrap_err();
+            assert!(
+                matches!(err, RelayGateError::CryptoAuditGateActive(_)),
+                "team tier without allow_unreviewed_crypto must refuse {} with CryptoAuditGateActive, got {err:?}",
+                cap.as_str()
+            );
+            assert_eq!(err.exit_code(), EXIT_CODE_FREE_OR_DISABLED);
+        }
+    }
+
+    let team_acked = RemoteControlConfig {
+        allow_unreviewed_crypto: true,
+        ..team_unacked.clone()
+    };
+    assert!(evaluate_crypto_audit_gate(&team_acked).is_ok());
+    for &cap in RelayCapability::ALL {
+        if cap.minimum_tier() != Tier::Enterprise {
+            let eff = evaluate_capability_gate(&team_acked, cap, None, now)
+                .unwrap_or_else(|e| panic!("team acked should allow {}: {e}", cap.as_str()));
+            assert!(eff.allows_capability(cap));
+        } else {
+            assert!(matches!(
+                evaluate_capability_gate(&team_acked, cap, None, now),
+                Err(RelayGateError::FreeOrDisabled(_))
+            ));
+        }
+    }
+
+    // 5. Enterprise tier allows all capabilities when signed in + acked.
+    assert_eq!(Tier::Enterprise.edition(), "labs");
+    assert!(Tier::Enterprise.allows_space_labs());
+    let ent_acked = RemoteControlConfig {
+        tier: Tier::Enterprise,
+        signed_in: true,
+        remote_control_enabled: true,
+        allow_unreviewed_crypto: true,
+        ..Default::default()
+    };
+    for &cap in RelayCapability::ALL {
+        assert!(
+            evaluate_capability_gate(&ent_acked, cap, None, now).is_ok(),
+            "enterprise acked should allow {}",
+            cap.as_str()
+        );
+    }
+
+    // 6. Backward compatibility: legacy remote-control.json omitting signed_in and
+    //    allow_unreviewed_crypto and using wss://relay.gitpulse.dev loads safely.
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(
+        dir.path().join(REMOTE_CONFIG_FILE),
+        r#"{"version":1,"tier":"pro","remote_control_enabled":true,"relay_url":"wss://relay.gitpulse.dev"}"#,
+    )
+    .unwrap();
+    let legacy = RemoteControlConfig::load_from_dir(dir.path()).unwrap();
+    assert!(!legacy.signed_in, "omitted signed_in must default to false");
+    assert!(
+        !legacy.allow_unreviewed_crypto,
+        "omitted allow_unreviewed_crypto must default to false"
+    );
+    let legacy_eff = evaluate_relay_gate(&legacy, None, now)
+        .expect("legacy wss://relay.gitpulse.dev must remain accepted");
+    assert_eq!(legacy_eff.relay_url, LEGACY_CLOUD_RELAY_URL);
+}
+
+#[test]
+fn edition_contract_schema_matches_rust_tier_and_capability_gates() {
+    use super::config::{EffectiveRelayConfig, RelayCapability};
+    use std::collections::{BTreeMap, BTreeSet};
+
+    // Spec 003 T-08 & T-09: server-only capabilities in the schema that have no host-side gate.
+    // None remain: `unlimited_private_pr_gates`, `team_spend_rollups` and the
+    // Enterprise `siem_soc2_audit_export`, `oidc_scim` and `mdm` now have host
+    // gates in `RelayCapability`.
+    const SERVER_ONLY_CAPABILITIES: &[&str] = &[];
+    // Spec 003 T-09: documented host-side capabilities absent from the schema example.
+    const HOST_ONLY_EXAMPLE_EXCEPTIONS: &[&str] = &["team_presence", "team_blast", "cloud_a2a"];
+
+    let raw = include_str!(
+        "../../../specs/003-primary-and-labs-editions/contracts/edition-boundary.schema.json"
+    );
+    let schema: serde_json::Value =
+        serde_json::from_str(raw).expect("edition-boundary.schema.json must be valid JSON");
+    let example = schema["examples"]
+        .as_array()
+        .and_then(|arr| arr.first())
+        .expect("schema must contain examples[0]");
+
+    let invariants = &example["invariants"];
+    assert_eq!(invariants["zero_local_paywalls"].as_bool(), Some(true));
+    assert_eq!(
+        invariants["zero_telemetry_in_primary"].as_bool(),
+        Some(true)
+    );
+    assert_eq!(
+        invariants["relay_auth_required_for_labs"].as_bool(),
+        Some(true)
+    );
+    assert_eq!(
+        invariants["e2ee_audit_required_before_customer_payloads"].as_bool(),
+        Some(true)
+    );
+
+    let wire_tiers = example["wire_tiers"]
+        .as_array()
+        .expect("examples[0].wire_tiers must be an array");
+    assert_eq!(wire_tiers.len(), 4, "expected 4 wire tiers");
+
+    let rust_by_name: BTreeMap<&str, RelayCapability> = RelayCapability::ALL
+        .iter()
+        .copied()
+        .map(|cap| (cap.as_str(), cap))
+        .collect();
+    let mut seen_in_schema: BTreeSet<String> = BTreeSet::new();
+
+    for entry in wire_tiers {
+        let tier_id = entry["tier_id"].as_str().expect("tier_id");
+        let edition = entry["edition"].as_str().expect("edition");
+        let requires_sign_in = entry["requires_sign_in"]
+            .as_bool()
+            .expect("requires_sign_in");
+
+        let tier = match tier_id {
+            "free" => Tier::Free,
+            "pro" => Tier::Pro,
+            "team" => Tier::Team,
+            "enterprise" => Tier::Enterprise,
+            other => panic!("unexpected tier_id in schema: {other}"),
+        };
+        assert_eq!(tier.as_str(), tier_id);
+        assert_eq!(
+            tier.edition(),
+            edition,
+            "edition mismatch for tier '{tier_id}'"
+        );
+
+        // Verify requires_sign_in for free wire tier matches EffectiveRelayConfig::allows_capability.
+        if tier == Tier::Free {
+            assert!(
+                requires_sign_in,
+                "free wire tier inbox must require sign-in"
+            );
+            let signed_out_eff = EffectiveRelayConfig {
+                tier: Tier::Free,
+                signed_in: false,
+                relay_url: DEFAULT_CLOUD_RELAY_URL.to_string(),
+                remote_approval_policy: RemoteApprovalPolicy::Allow,
+                pty_input_entitled: false,
+                allow_unreviewed_crypto: false,
+                keychain_access_group: super::config::DEFAULT_KEYCHAIN_ACCESS_GROUP.to_string(),
+                org_id: None,
+                workspace_roots: Vec::new(),
+            };
+            assert!(!signed_out_eff.allows_capability(RelayCapability::ShareReceivingInbox));
+            let signed_in_eff = EffectiveRelayConfig {
+                signed_in: true,
+                ..signed_out_eff
+            };
+            assert!(signed_in_eff.allows_capability(RelayCapability::ShareReceivingInbox));
+        } else {
+            assert!(
+                requires_sign_in,
+                "Labs tier '{tier_id}' must require sign-in"
+            );
+        }
+
+        for cap_val in entry["capabilities"]
+            .as_array()
+            .expect("capabilities array")
+        {
+            let cap_str = cap_val.as_str().expect("capability string");
+            assert!(
+                seen_in_schema.insert(cap_str.to_string()),
+                "duplicate capability '{cap_str}' in schema"
+            );
+
+            if SERVER_ONLY_CAPABILITIES.contains(&cap_str) {
+                assert!(
+                    !rust_by_name.contains_key(cap_str),
+                    "capability '{cap_str}' is listed as server-only but now exists in RelayCapability"
+                );
+                continue;
+            }
+
+            let rust_cap = rust_by_name.get(cap_str).unwrap_or_else(|| {
+                panic!(
+                    "schema capability '{cap_str}' at tier '{tier_id}' is missing from RelayCapability"
+                )
+            });
+            assert_eq!(
+                rust_cap.minimum_tier(),
+                tier,
+                "minimum_tier mismatch for '{cap_str}'"
+            );
+            assert!(
+                tier.allows_capability(*rust_cap),
+                "tier '{tier_id}' must allow '{cap_str}'"
+            );
+        }
+    }
+
+    // Reverse check: every Rust capability must appear in the schema or the documented exception list.
+    for &cap in RelayCapability::ALL {
+        let name = cap.as_str();
+        if seen_in_schema.contains(name) {
+            assert!(
+                !HOST_ONLY_EXAMPLE_EXCEPTIONS.contains(&name),
+                "capability '{name}' is now in the schema; remove it from HOST_ONLY_EXAMPLE_EXCEPTIONS"
+            );
+        } else {
+            assert!(
+                HOST_ONLY_EXAMPLE_EXCEPTIONS.contains(&name),
+                "RelayCapability::{cap:?} ('{name}') is missing from edition-boundary.schema.json examples[0]"
+            );
+        }
+    }
+}
+
+#[test]
+fn primary_byok_surfaces_never_reference_labs_gates() {
+    use std::path::Path;
+
+    const FORBIDDEN_IDENTIFIERS: &[&str] = &[
+        "RelayCapability",
+        "is_primary_offline",
+        "evaluate_capability_gate",
+        "RemoteControlConfig",
+    ];
+
+    fn collect_rs_files(path: &Path, out: &mut Vec<std::path::PathBuf>) {
+        if path.is_file() {
+            if path.extension().and_then(|e| e.to_str()) == Some("rs") {
+                out.push(path.to_path_buf());
+            }
+            return;
+        }
+        let entries = std::fs::read_dir(path)
+            .unwrap_or_else(|e| panic!("failed to read {}: {e}", path.display()));
+        for entry in entries {
+            let entry = entry.unwrap();
+            collect_rs_files(&entry.path(), out);
+        }
+    }
+
+    let src_root = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+    let targets = [
+        src_root.join("runner"),
+        // `task_source` was removed as unused; its tracker clients live in
+        // `github/forge/trackers.rs`, which the forge entry above covers.
+        src_root.join("github/forge"),
+        src_root.join("insights/spend.rs"),
+    ];
+
+    let mut files = Vec::new();
+    for target in &targets {
+        assert!(
+            target.exists(),
+            "expected Primary BYOK surface path to exist: {}",
+            target.display()
+        );
+        collect_rs_files(target, &mut files);
+    }
+    assert!(
+        !files.is_empty(),
+        "expected at least one BYOK Rust source file"
+    );
+
+    let mut violations = Vec::new();
+    for file in files {
+        let contents = std::fs::read_to_string(&file)
+            .unwrap_or_else(|e| panic!("failed to read {}: {e}", file.display()));
+        for (idx, line) in contents.lines().enumerate() {
+            for ident in FORBIDDEN_IDENTIFIERS {
+                if line.contains(ident) {
+                    violations.push(format!(
+                        "{}:{}: contains '{ident}'",
+                        file.display(),
+                        idx + 1
+                    ));
+                }
+            }
+        }
+    }
+
+    assert!(
+        violations.is_empty(),
+        "Primary BYOK surfaces must never consult Labs gates (SC-007):\n{}",
+        violations.join("\n")
+    );
 }

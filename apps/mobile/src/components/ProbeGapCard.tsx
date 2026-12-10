@@ -2,7 +2,16 @@ import { StyleSheet, Text, View } from "react-native";
 import type { ProbeGap } from "../protocol/types";
 import { colors, radii, spacing } from "../theme/tokens";
 
-export function ProbeGapCard({ gap }: { gap: ProbeGap }) {
+export const PROBE_GAP_FOOTNOTE =
+  "An unread or partial probe is not a quiet workspace.";
+
+export function ProbeGapCard({
+  gap,
+  showFootnote = true,
+}: {
+  gap: ProbeGap;
+  showFootnote?: boolean;
+}) {
   const isBlocking = gap.kind === "failed" || gap.kind === "skipped";
   return (
     <View
@@ -29,9 +38,7 @@ export function ProbeGapCard({ gap }: { gap: ProbeGap }) {
         </Text>
       </View>
       <Text style={styles.reason}>{gap.reason}</Text>
-      <Text style={styles.footnote}>
-        An unread or partial probe is not a quiet workspace.
-      </Text>
+      {showFootnote && <Text style={styles.footnote}>{PROBE_GAP_FOOTNOTE}</Text>}
     </View>
   );
 }

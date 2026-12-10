@@ -54,9 +54,6 @@ pub const MANAGED_STOP_TIMEOUT: Duration = Duration::from_secs(60);
 /// lane deadline plus [`ADVERTISED_DEADLINE_MARGIN`].
 pub const MANAGED_CONTINUE_TIMEOUT: Duration = Duration::from_secs(65);
 
-/// How long `work.enhancements.refine` may take: Manvi's model-call budget
-/// (150 s) plus the 30 s it allows for grounding and board reads around it.
-pub const REFINE_TIMEOUT: Duration = Duration::from_secs(180);
 /// How long `work.assist.complete` may take: Manvi's 150 s model-call deadline
 /// plus the 30 s it allows around it. The op has its own lane in Manvi, so it
 /// never waits behind an enhancement.
@@ -75,7 +72,6 @@ pub(crate) fn op_deadline(op: &str) -> Duration {
         "work.runs.managed.prepare" => MANAGED_PREPARE_TIMEOUT,
         "work.runs.managed.stop" => MANAGED_STOP_TIMEOUT,
         "work.runs.managed.continue" => MANAGED_CONTINUE_TIMEOUT,
-        "work.enhancements.refine" => REFINE_TIMEOUT,
         "work.assist.complete" => ASSIST_TIMEOUT,
         "work.scan.gaps" => SCAN_START_TIMEOUT,
         _ => DEFAULT_CALL_TIMEOUT,
@@ -2273,11 +2269,7 @@ const HOSTED_OPS: [&str; 2] = [OP_SERVE_STATUS, OP_SERVE_STOP_ALL];
 
 /// Ops whose answer depends on the model the server was started with.
 #[cfg(unix)]
-const MODEL_BOUND_OPS: [&str; 3] = [
-    "work.enhancements.generate",
-    "work.enhancements.refine",
-    "work.assist.complete",
-];
+const MODEL_BOUND_OPS: [&str; 2] = ["work.enhancements.generate", "work.assist.complete"];
 
 /// How the profile worker came to ask for a hosted server.
 #[cfg(unix)]
@@ -3086,13 +3078,9 @@ pub fn call(op: &str, params: Option<Value>, timeout: Duration) -> Result<Value,
     call_in_slot(slot(), op, params, Budget::Fixed(timeout), None)
 }
 
-/// What to tell a person when the running Manvi does not advertise `op`: the
-/// feature the op belongs to, so a missing `work.tasks.suggest` does not read
-/// as a task-enhancement problem.
+/// What to tell a person when the running Manvi does not advertise `op`.
 fn missing_op_message(op: &str) -> String {
     let feature = match op {
-        "work.tasks.suggest" => "Suggest next",
-        "work.tasks.organize" => "organising the board",
         "work.verify.task" | "work.verify.get" => "task verification",
         "work.scan.gaps" | "work.scan.get" | "work.scan.cancel" => "the repository gap scan",
         "work.runs.managed.prepare" | "work.runs.managed.activate" | "work.runs.managed.stop" => {
@@ -3393,13 +3381,10 @@ impl ProfileConnection {
                 | "work.runs.managed.continue"
                 | "work.verify.task"
                 | "work.verify.get"
-                | "work.enhancements.refine"
                 | "work.assist.complete"
                 | "work.scan.gaps"
                 | "work.scan.get"
                 | "work.scan.cancel"
-                | "work.tasks.suggest"
-                | "work.tasks.organize"
         ) {
             return Err(HarnessError::Protocol(
                 "unsupported profile worker operation".into(),
@@ -5777,12 +5762,14 @@ done
     #[test]
     fn a_missing_op_names_its_own_feature() {
         for (op, feature) in [
-            ("work.tasks.suggest", "Suggest next"),
-            ("work.tasks.organize", "organising the board"),
             ("work.verify.task", "task verification"),
             ("work.scan.gaps", "the repository gap scan"),
             ("work.runs.managed.prepare", "managed runs"),
             ("work.runs.managed.continue", "follow-ups to a managed run"),
+            (
+                "work.assist.complete",
+                "GitPulse's AI features through Manvi",
+            ),
             ("work.enhancements.generate", "task enhancements"),
         ] {
             let message = missing_op_message(op);
@@ -5792,7 +5779,6 @@ done
                 "{message}"
             );
         }
-        assert!(!missing_op_message("work.tasks.suggest").contains("enhancements"));
     }
 
     #[test]

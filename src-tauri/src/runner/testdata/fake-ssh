@@ -100,6 +100,10 @@ if [ "$mode" = G ]; then
   if [ -f "$FAKE_RUNNERS/$alias_/proxy" ]; then
     printf 'proxyjump %s\n' "$(cat "$FAKE_RUNNERS/$alias_/proxy")"
   fi
+  # A machine with a `known_hosts_path` file emits userknownhostsfile for local preflight tests.
+  if [ -f "$FAKE_RUNNERS/$alias_/known_hosts_path" ]; then
+    printf 'userknownhostsfile %s\n' "$(cat "$FAKE_RUNNERS/$alias_/known_hosts_path")"
+  fi
   exit 0
 fi
 

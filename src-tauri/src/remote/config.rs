@@ -26,11 +26,22 @@ pub const EXIT_CODE_FREE_OR_DISABLED: i32 = 4;
 pub const RELAY_LOCK_FILE: &str = "wayloded-relay.lock";
 
 /// Default cloud relay WebSocket URL for `pro` and `team` tiers.
-pub const DEFAULT_CLOUD_RELAY_URL: &str = "wss://relay.gitpulse.dev";
+pub const DEFAULT_CLOUD_RELAY_URL: &str = "wss://relay.waylode.dev";
+
+/// Legacy GitPulse cloud relay WebSocket URL accepted for backwards compatibility.
+pub const LEGACY_CLOUD_RELAY_URL: &str = "wss://relay.gitpulse.dev";
 
 /// Default macOS Data Protection Keychain Access Group shared between
 /// Waylode Desktop and `wayloded --relay` in notarized builds.
-pub const DEFAULT_KEYCHAIN_ACCESS_GROUP: &str = "com.gitpulse.desktop.shared";
+pub const DEFAULT_KEYCHAIN_ACCESS_GROUP: &str = "dev.vbcr.waylode.shared";
+
+/// Legacy GitPulse macOS Keychain Access Group checked as read fallback.
+pub const LEGACY_KEYCHAIN_ACCESS_GROUP: &str = "com.gitpulse.desktop.shared";
+
+pub(crate) fn is_default_cloud_relay_url(raw: &str) -> bool {
+    let trimmed = raw.trim().trim_end_matches('/');
+    trimmed == DEFAULT_CLOUD_RELAY_URL || trimmed == LEGACY_CLOUD_RELAY_URL
+}
 
 /// Persisted config file name inside the Waylode config directory.
 pub const REMOTE_CONFIG_FILE: &str = "remote-control.json";
@@ -65,8 +76,19 @@ impl Tier {
         }
     }
 
+    pub fn edition(self) -> &'static str {
+        match self {
+            Tier::Free => "primary",
+            Tier::Pro | Tier::Team | Tier::Enterprise => "labs",
+        }
+    }
+
     pub fn allows_remote_control(self) -> bool {
         matches!(self, Tier::Pro | Tier::Team | Tier::Enterprise)
+    }
+
+    pub fn allows_space_labs(self) -> bool {
+        matches!(self, Tier::Team | Tier::Enterprise)
     }
 
     pub fn allows_capability(self, cap: RelayCapability) -> bool {
@@ -80,6 +102,9 @@ impl Tier {
                 matches!(self, Tier::Pro | Tier::Team | Tier::Enterprise)
             }
             RelayCapability::SpaceRadar
+            | RelayCapability::TeamPresence
+            | RelayCapability::TeamBlast
+            | RelayCapability::CloudA2a
             | RelayCapability::TeamKillswitch
             | RelayCapability::UnlimitedPrivatePrGates
             | RelayCapability::TeamSpendRollups => {
@@ -96,6 +121,9 @@ impl Tier {
 
 /// Explicit capability gates matching
 /// `specs/003-primary-and-labs-editions/contracts/edition-boundary.schema.json`.
+///
+/// `TeamPresence`, `TeamBlast` and `CloudA2a` are host-side gates the schema
+/// example does not list (see the parity test's documented exceptions).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum RelayCapability {
     ShareReceivingInbox,
@@ -105,6 +133,9 @@ pub enum RelayCapability {
     MobileSteering,
     PrivatePrGates,
     SpaceRadar,
+    TeamPresence,
+    TeamBlast,
+    CloudA2a,
     TeamKillswitch,
     UnlimitedPrivatePrGates,
     TeamSpendRollups,
@@ -116,6 +147,7 @@ pub enum RelayCapability {
 }
 
 impl RelayCapability {
+    /// All capability variants in wire-tier order.
     pub const ALL: &'static [Self] = &[
         Self::ShareReceivingInbox,
         Self::DeviceSync,
@@ -124,6 +156,9 @@ impl RelayCapability {
         Self::MobileSteering,
         Self::PrivatePrGates,
         Self::SpaceRadar,
+        Self::TeamPresence,
+        Self::TeamBlast,
+        Self::CloudA2a,
         Self::TeamKillswitch,
         Self::UnlimitedPrivatePrGates,
         Self::TeamSpendRollups,
@@ -151,6 +186,9 @@ impl RelayCapability {
             Self::MobileSteering => "mobile_steering",
             Self::PrivatePrGates => "private_pr_gates",
             Self::SpaceRadar => "space_radar",
+            Self::TeamPresence => "team_presence",
+            Self::TeamBlast => "team_blast",
+            Self::CloudA2a => "cloud_a2a",
             Self::TeamKillswitch => "team_killswitch",
             Self::UnlimitedPrivatePrGates => "unlimited_private_pr_gates",
             Self::TeamSpendRollups => "team_spend_rollups",
@@ -162,6 +200,18 @@ impl RelayCapability {
         }
     }
 
+    pub fn requires_crypto_audit_gate(self) -> bool {
+        matches!(
+            self,
+            Self::DeviceSync
+                | Self::SpaceRadar
+                | Self::TeamPresence
+                | Self::TeamBlast
+                | Self::CloudA2a
+                | Self::TeamKillswitch
+        )
+    }
+
     pub fn minimum_tier(self) -> Tier {
         match self {
             Self::ShareReceivingInbox => Tier::Free,
@@ -171,6 +221,9 @@ impl RelayCapability {
             | Self::MobileSteering
             | Self::PrivatePrGates => Tier::Pro,
             Self::SpaceRadar
+            | Self::TeamPresence
+            | Self::TeamBlast
+            | Self::CloudA2a
             | Self::TeamKillswitch
             | Self::UnlimitedPrivatePrGates
             | Self::TeamSpendRollups => Tier::Team,
@@ -182,6 +235,7 @@ impl RelayCapability {
         }
     }
 }
+
 
 /// Supported host-direct BYOC SIEM sink connector types.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -620,7 +674,10 @@ impl std::error::Error for CryptoAuditGateError {}
 /// Refuses bundle creation, decryption, and re-keying by default while
 /// [`CRYPTO_AUDIT_APPROVED`] is `false` unless `allow_unreviewed_crypto` is
 /// explicitly set for local audit/testing harnesses.
-pub fn evaluate_crypto_audit_gate(
+///
+/// Distinct from [`evaluate_crypto_audit_gate`], which gates sealed relay
+/// payloads on a [`RemoteControlConfig`].
+pub fn evaluate_secret_bundle_crypto_audit_gate(
     allow_unreviewed_crypto: bool,
 ) -> Result<(), CryptoAuditGateError> {
     if CRYPTO_AUDIT_APPROVED || allow_unreviewed_crypto {
@@ -643,15 +700,22 @@ pub struct RemoteControlConfig {
     pub tier: Tier,
     #[serde(default)]
     pub remote_control_enabled: bool,
-    /// Explicit local override for audit/testing harnesses while `[T-11]` is
-    /// still open; defaults to `false` (fail closed).
+    /// True when the user explicitly signed in to a Waylode Labs account.
+    /// Primary offline mode (`tier == Free && !signed_in` or `!remote_control_enabled`)
+    /// guarantees zero network calls, zero sockets, and zero Keychain prompts.
     #[serde(default)]
-    pub allow_unreviewed_crypto: bool,
+    pub signed_in: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub relay_url: Option<String>,
     /// Separate entitlement for `pty.input` RCE surface (Opus P0-7); off by default.
     #[serde(default)]
     pub pty_input_entitled: bool,
+    /// Explicit E2EE crypto-audit gate opt-in (`X-Waylode-Crypto-Preview: ack`).
+    /// Fail-closed `false` by default for sealed customer Space payloads, and
+    /// the explicit local override for encrypted secret-bundle audit/testing
+    /// harnesses while `[T-11]` is still open.
+    #[serde(default)]
+    pub allow_unreviewed_crypto: bool,
     #[serde(default = "default_keychain_access_group")]
     pub keychain_access_group: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -676,9 +740,10 @@ impl Default for RemoteControlConfig {
             version: REMOTE_CONFIG_SCHEMA_VERSION,
             tier: Tier::Free,
             remote_control_enabled: false,
-            allow_unreviewed_crypto: false,
+            signed_in: false,
             relay_url: None,
             pty_input_entitled: false,
+            allow_unreviewed_crypto: false,
             keychain_access_group: default_keychain_access_group(),
             org_policy_bundle: None,
             workspace_roots: Vec::new(),
@@ -773,9 +838,11 @@ impl RemoteControlConfig {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct EffectiveRelayConfig {
     pub tier: Tier,
+    pub signed_in: bool,
     pub relay_url: String,
     pub remote_approval_policy: RemoteApprovalPolicy,
     pub pty_input_entitled: bool,
+    pub allow_unreviewed_crypto: bool,
     pub keychain_access_group: String,
     pub org_id: Option<String>,
     pub allowed_siem_sinks: Vec<SiemSinkDescriptor>,
@@ -784,15 +851,26 @@ pub struct EffectiveRelayConfig {
 
 impl EffectiveRelayConfig {
     pub fn allows_capability(&self, cap: RelayCapability) -> bool {
-        self.tier.allows_capability(cap)
+        if !self.tier.allows_capability(cap) {
+            return false;
+        }
+        if self.tier == Tier::Free && !self.signed_in {
+            return false;
+        }
+        if cap.requires_crypto_audit_gate() && !self.allow_unreviewed_crypto {
+            return false;
+        }
+        true
     }
 }
 
-/// Why `wayloded --relay` refused to start.
+/// Why `wayloded --relay` or a capability gate refused to start.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum RelayGateError {
     /// Hard Free/Local invariant: exit code `4`, zero sockets/network opened.
     FreeOrDisabled(String),
+    /// E2EE audit gate active (`allow_unreviewed_crypto == false`); fail-closed.
+    CryptoAuditGateActive(String),
     /// Enterprise policy bundle missing signature / expired / invalid.
     InvalidEnterpriseBundle(String),
     /// Invalid or insecure relay URL.
@@ -802,7 +880,9 @@ pub enum RelayGateError {
 impl RelayGateError {
     pub fn exit_code(&self) -> i32 {
         match self {
-            RelayGateError::FreeOrDisabled(_) => EXIT_CODE_FREE_OR_DISABLED,
+            RelayGateError::FreeOrDisabled(_) | RelayGateError::CryptoAuditGateActive(_) => {
+                EXIT_CODE_FREE_OR_DISABLED
+            }
             RelayGateError::InvalidEnterpriseBundle(_) | RelayGateError::InvalidRelayUrl(_) => 1,
         }
     }
@@ -812,6 +892,7 @@ impl std::fmt::Display for RelayGateError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             RelayGateError::FreeOrDisabled(msg)
+            | RelayGateError::CryptoAuditGateActive(msg)
             | RelayGateError::InvalidEnterpriseBundle(msg)
             | RelayGateError::InvalidRelayUrl(msg) => f.write_str(msg),
         }
@@ -819,6 +900,26 @@ impl std::fmt::Display for RelayGateError {
 }
 
 impl std::error::Error for RelayGateError {}
+
+/// Returns `true` when the profile is in Waylode Primary offline mode:
+/// `tier == Free && !signed_in` or `!remote_control_enabled`.
+///
+/// Callers MUST check this before opening any socket, making any HTTP request,
+/// spawning background relay tasks, or prompting the OS Keychain.
+pub fn is_primary_offline(cfg: &RemoteControlConfig) -> bool {
+    (cfg.tier == Tier::Free && !cfg.signed_in) || !cfg.remote_control_enabled
+}
+
+/// Enforces the E2EE crypto-audit gate fail-closed for sealed customer payloads.
+pub fn evaluate_crypto_audit_gate(cfg: &RemoteControlConfig) -> Result<(), RelayGateError> {
+    if !cfg.allow_unreviewed_crypto {
+        return Err(RelayGateError::CryptoAuditGateActive(
+            "E2EE crypto audit gate is active: set allow_unreviewed_crypto=true to send X-Waylode-Crypto-Preview: ack for sealed Space payloads"
+                .into(),
+        ));
+    }
+    Ok(())
+}
 
 /// Validates whether `wayloded --relay` is permitted to start.
 ///
@@ -843,6 +944,45 @@ pub fn evaluate_relay_gate(
         ));
     }
 
+    build_effective_relay_config(cfg, pinned_org_key, now_secs)
+}
+
+/// Validates an edition-boundary capability gate before opening any socket or Keychain anchor.
+///
+/// All five Enterprise capabilities (`org_signed_policy_bundles`, `siem_soc2_audit_export`,
+/// `oidc_scim`, `byoc_relay`, `mdm`) fail closed on non-Enterprise tiers before any I/O.
+pub fn evaluate_capability_gate(
+    cfg: &RemoteControlConfig,
+    capability: RelayCapability,
+    pinned_org_key: Option<&VerifyingKey>,
+    now_secs: i64,
+) -> Result<EffectiveRelayConfig, RelayGateError> {
+    if is_primary_offline(cfg) {
+        return Err(RelayGateError::FreeOrDisabled(
+            "Waylode Primary offline mode active: zero network calls, zero sockets, zero Keychain prompts"
+                .into(),
+        ));
+    }
+    if !cfg.tier.allows_capability(capability) {
+        return Err(RelayGateError::FreeOrDisabled(format!(
+            "capability '{}' requires tier '{}' or higher (current tier: '{}')",
+            capability.as_str(),
+            capability.minimum_tier().as_str(),
+            cfg.tier.as_str()
+        )));
+    }
+    if capability.requires_crypto_audit_gate() {
+        evaluate_crypto_audit_gate(cfg)?;
+    }
+
+    build_effective_relay_config(cfg, pinned_org_key, now_secs)
+}
+
+fn build_effective_relay_config(
+    cfg: &RemoteControlConfig,
+    pinned_org_key: Option<&VerifyingKey>,
+    now_secs: i64,
+) -> Result<EffectiveRelayConfig, RelayGateError> {
     let mut remote_approval_policy = RemoteApprovalPolicy::Allow;
     let mut pty_input_entitled = cfg.pty_input_entitled;
     let mut org_id = None;
@@ -878,7 +1018,7 @@ pub fn evaluate_relay_gate(
         } else if cfg
             .relay_url
             .as_deref()
-            .is_some_and(|u| u.trim() != DEFAULT_CLOUD_RELAY_URL)
+            .is_some_and(|u| !u.trim().is_empty() && !is_default_cloud_relay_url(u))
         {
             return Err(RelayGateError::InvalidEnterpriseBundle(
                 "enterprise BYOC relay_url requires a valid offline org-signed policy bundle"
@@ -888,22 +1028,29 @@ pub fn evaluate_relay_gate(
     } else if cfg
         .relay_url
         .as_deref()
-        .is_some_and(|u| !u.trim().is_empty() && u.trim() != DEFAULT_CLOUD_RELAY_URL)
-        && !cfg.allow_insecure_loopback
+        .is_some_and(|u| !u.trim().is_empty() && !is_default_cloud_relay_url(u))
     {
-        return Err(RelayGateError::InvalidRelayUrl(format!(
-            "custom BYOC relay_url is only permitted on enterprise tier (got tier '{}')",
-            cfg.tier.as_str()
-        )));
+        let loopback_override_allowed = cfg.allow_insecure_loopback
+            && url::Url::parse(&relay_url)
+                .ok()
+                .is_some_and(|parsed| is_loopback_host(parsed.host_str()));
+        if !loopback_override_allowed {
+            return Err(RelayGateError::InvalidRelayUrl(format!(
+                "custom BYOC relay_url is only permitted on enterprise tier (got tier '{}')",
+                cfg.tier.as_str()
+            )));
+        }
     }
 
     validate_relay_url(&relay_url, cfg.allow_insecure_loopback)?;
 
     Ok(EffectiveRelayConfig {
         tier: cfg.tier,
+        signed_in: cfg.signed_in,
         relay_url,
         remote_approval_policy,
         pty_input_entitled,
+        allow_unreviewed_crypto: cfg.allow_unreviewed_crypto,
         keychain_access_group: cfg.keychain_access_group.clone(),
         org_id,
         allowed_siem_sinks,
@@ -911,31 +1058,8 @@ pub fn evaluate_relay_gate(
     })
 }
 
-/// Validates an edition-boundary capability gate before opening any socket or network I/O.
-///
-/// All five Enterprise capabilities (`org_signed_policy_bundles`, `siem_soc2_audit_export`,
-/// `oidc_scim`, `byoc_relay`, `mdm`) fail closed on non-Enterprise tiers before any I/O.
-pub fn evaluate_capability_gate(
-    cfg: &RemoteControlConfig,
-    capability: RelayCapability,
-    pinned_org_key: Option<&VerifyingKey>,
-    now_secs: i64,
-) -> Result<EffectiveRelayConfig, RelayGateError> {
-    if !cfg.tier.allows_capability(capability) {
-        return Err(RelayGateError::FreeOrDisabled(format!(
-            "capability '{}' requires tier '{}' or higher (current tier: '{}')",
-            capability.as_str(),
-            capability.minimum_tier().as_str(),
-            cfg.tier.as_str()
-        )));
-    }
-    if !cfg.remote_control_enabled {
-        return Err(RelayGateError::FreeOrDisabled(
-            "remote_control opt-in is disabled; refusing to open any socket or network connection"
-                .into(),
-        ));
-    }
-    evaluate_relay_gate(cfg, pinned_org_key, now_secs)
+fn is_loopback_host(host: Option<&str>) -> bool {
+    matches!(host, Some("127.0.0.1" | "localhost" | "[::1]" | "::1"))
 }
 
 fn validate_relay_url(raw: &str, allow_insecure_loopback: bool) -> Result<(), RelayGateError> {
@@ -951,11 +1075,7 @@ fn validate_relay_url(raw: &str, allow_insecure_loopback: bool) -> Result<(), Re
             Ok(())
         }
         "ws" if allow_insecure_loopback => {
-            let is_loopback = matches!(
-                parsed.host_str(),
-                Some("127.0.0.1") | Some("localhost") | Some("[::1]") | Some("::1")
-            );
-            if !is_loopback {
+            if !is_loopback_host(parsed.host_str()) {
                 return Err(RelayGateError::InvalidRelayUrl(
                     "plaintext ws:// is refused for non-loopback hosts".into(),
                 ));

@@ -3,6 +3,7 @@ import { IpcError } from "../../ipc/invoke";
 import { get } from "svelte/store";
 import {
   createHarnessStore,
+  deriveGovernanceSummary,
   promptSafe,
   unconfirmedEndpoint,
   verdictDetail,
@@ -11,6 +12,7 @@ import {
   type HarnessStatus,
   type PolicyVerdict,
 } from "../harnessStore";
+import type { Grant, GrantView } from "../../grants/types";
 import { MAX_AGENT_ACTIONS } from "../../agents/activity";
 import type { CatchUp } from "../../ingest/types";
 import {
@@ -1089,5 +1091,218 @@ describe("AI endpoint consent, shared and stale", () => {
     const long = promptSafe("m".repeat(1_000_000));
     expect(Array.from(long)).toHaveLength(121);
     expect(long.endsWith("…")).toBe(true);
+  });
+});
+
+describe("governance summary and centralized grant polling", () => {
+  const NOW = Date.parse("2026-12-09T12:00:00Z");
+
+  function makeGrant(over: Partial<Grant> = {}): Grant {
+    return {
+      id: "g-1",
+      grantor: { authority: "human", id: "op" },
+      reason: "urgent hotfix",
+      scope: { task_id: "t-1", rules: ["plan-scope"], paths: ["src/a.ts"], once: false },
+      issued_at: "2026-12-09T11:00:00Z",
+      expires_at: "2026-12-09T13:00:00Z",
+      consumed: false,
+      ...over,
+    };
+  }
+
+  function makeHarness(posture: string): HarnessStatus {
+    return {
+      available: true,
+      binary: "/usr/local/bin/manvi",
+      protocol: 1,
+      posture,
+      ops: ["policy.check"],
+      error: "",
+      error_code: "",
+    };
+  }
+
+  it("reports strict when posture is strict/devcouncil with clean verdict and no active grants", () => {
+    for (const posture of ["strict", "devcouncil"]) {
+      const summary = deriveGovernanceSummary({
+        harness: makeHarness(posture),
+        lastVerdict: verdict({ status: "allowed" }),
+        grants: { available: true, path: "/repo/.devcouncil/grants.jsonl", grants: [], error: "" },
+        grantsLoadError: null,
+        grantClock: NOW,
+      });
+      expect(summary.strict).toBe(true);
+      expect(summary.hasWarning).toBe(false);
+      expect(summary.reasons).toEqual([]);
+      expect(summary.summary).toBe("");
+      expect(summary.postureBadge).toBe("Strict");
+      expect(summary.tone).toBe("ok");
+      expect(summary.activeGrantCount).toBe(0);
+      expect(summary.refusedLedgerError).toBeNull();
+    }
+  });
+
+  it("reports non-strict with human-readable reasons for relaxed postures (host, dev, yolo)", () => {
+    const host = deriveGovernanceSummary({
+      harness: makeHarness("host"),
+      lastVerdict: verdict({ status: "allowed" }),
+      grants: null,
+      grantsLoadError: null,
+      grantClock: NOW,
+    });
+    expect(host.strict).toBe(false);
+    expect(host.hasWarning).toBe(true);
+    expect(host.postureBadge).toBe("Host");
+    expect(host.tone).toBe("warn");
+    expect(host.summary).toContain("host checks");
+
+    const yolo = deriveGovernanceSummary({
+      harness: makeHarness("yolo"),
+      lastVerdict: verdict({ status: "allowed" }),
+      grants: null,
+      grantsLoadError: null,
+      grantClock: NOW,
+    });
+    expect(yolo.strict).toBe(false);
+    expect(yolo.postureBadge).toBe("YOLO");
+    expect(yolo.tone).toBe("danger");
+    expect(yolo.summary).toContain("yolo checks");
+  });
+
+  it("never renders degraded, demoted, active-grant, or refused-ledger runs as strict", () => {
+    const degraded = deriveGovernanceSummary({
+      harness: makeHarness("strict"),
+      lastVerdict: verdict({ status: "degraded", degraded: ["secrets-scan", "git-hooks"] }),
+      grants: null,
+      grantsLoadError: null,
+      grantClock: NOW,
+    });
+    expect(degraded.strict).toBe(false);
+    expect(degraded.degradedChecks).toEqual(["secrets-scan", "git-hooks"]);
+    expect(degraded.summary).toContain("2 checks couldn't run");
+
+    const demoted = deriveGovernanceSummary({
+      harness: makeHarness("strict"),
+      lastVerdict: verdict({ status: "demoted", demoted: "no active task" }),
+      grants: null,
+      grantsLoadError: null,
+      grantClock: NOW,
+    });
+    expect(demoted.strict).toBe(false);
+    expect(demoted.demoted).toBe("no active task");
+    expect(demoted.summary).toContain("demoted: no active task");
+
+    const withGrant = deriveGovernanceSummary({
+      harness: makeHarness("strict"),
+      lastVerdict: verdict({ status: "allowed" }),
+      grants: {
+        available: true,
+        path: "/repo/.devcouncil/grants.jsonl",
+        grants: [
+          makeGrant({ id: "active-1" }),
+          makeGrant({ id: "expired-1", expires_at: "2026-12-09T11:30:00Z" }),
+          makeGrant({ id: "used-1", consumed: true }),
+        ],
+        error: "",
+      },
+      grantsLoadError: null,
+      grantClock: NOW,
+    });
+    expect(withGrant.strict).toBe(false);
+    expect(withGrant.activeGrantCount).toBe(1);
+    expect(withGrant.totalGrantCount).toBe(3);
+    expect(withGrant.summary).toContain("1 active override");
+
+    const refused = deriveGovernanceSummary({
+      harness: makeHarness("strict"),
+      lastVerdict: verdict({ status: "allowed" }),
+      grants: {
+        available: true,
+        path: "/repo/.devcouncil/grants.jsonl",
+        grants: [],
+        error: "line 3: invalid signature",
+      },
+      grantsLoadError: null,
+      grantClock: NOW,
+    });
+    expect(refused.strict).toBe(false);
+    expect(refused.refusedLedgerError).toBe("line 3: invalid signature");
+    expect(refused.summary).toContain("grant ledger has refused entries");
+  });
+
+  it("rejects stale repo A grant responses after switching to repo B and polls only the active repo", async () => {
+    vi.useFakeTimers();
+    try {
+      const repoA = "/work/repo-a";
+      const repoB = "/work/repo-b";
+      const pendingA = deferred<GrantView>();
+      const pendingB = deferred<GrantView>();
+      const grantCalls: string[] = [];
+
+      const store = createHarnessStore({
+        now: () => NOW,
+        grantScheduler: {
+          setInterval: (cb, ms) => globalThis.setInterval(cb, ms),
+          clearInterval: (h) => globalThis.clearInterval(h as ReturnType<typeof globalThis.setInterval>),
+        },
+        invoke: (async (cmd: string, args?: Record<string, unknown>) => {
+          if (cmd !== "cmd_grants_view") throw new Error(`unexpected ${cmd}`);
+          const repo = String(args?.repoPath ?? "");
+          grantCalls.push(repo);
+          if (repo === repoA && grantCalls.filter((r) => r === repoA).length === 1) {
+            return pendingA.promise;
+          }
+          if (repo === repoB && grantCalls.filter((r) => r === repoB).length === 1) {
+            return pendingB.promise;
+          }
+          return { available: true, path: `${repo}/.devcouncil/grants.jsonl`, grants: [], error: "" };
+        }) as <T>(cmd: string, args?: Record<string, unknown>) => Promise<T>,
+      });
+
+      store.activateRepository(repoA);
+      expect(get(store).grantsLoading).toBe(true);
+      expect(get(store).grants).toBeNull();
+
+      // Switch to repo B before repo A responds.
+      store.activateRepository(repoB);
+      expect(get(store).grantsLoading).toBe(true);
+      expect(get(store).grants).toBeNull();
+
+      // Late response from repo A must NOT leak into repo B's projection.
+      pendingA.resolve({
+        available: true,
+        path: `${repoA}/.devcouncil/grants.jsonl`,
+        grants: [makeGrant({ id: "a-only" })],
+        error: "",
+      });
+      await Promise.resolve();
+      expect(get(store).grants).toBeNull();
+
+      // Repo B resolves cleanly.
+      pendingB.resolve({
+        available: true,
+        path: `${repoB}/.devcouncil/grants.jsonl`,
+        grants: [makeGrant({ id: "b-only" })],
+        error: "",
+      });
+      await vi.waitFor(() => expect(get(store).grants?.grants[0]?.id).toBe("b-only"));
+      expect(get(store).grantsLoading).toBe(false);
+
+      // Polling ticks every 10s for repo B only.
+      const beforeTicks = grantCalls.length;
+      vi.advanceTimersByTime(10_000);
+      await vi.waitFor(() => expect(grantCalls.length).toBe(beforeTicks + 1));
+      expect(grantCalls.at(-1)).toBe(repoB);
+
+      // Deactivating stops polling.
+      store.activateRepository(null);
+      const afterDeactivate = grantCalls.length;
+      vi.advanceTimersByTime(30_000);
+      expect(grantCalls.length).toBe(afterDeactivate);
+
+      store.disposeGrantsTimer();
+    } finally {
+      vi.useRealTimers();
+    }
   });
 });

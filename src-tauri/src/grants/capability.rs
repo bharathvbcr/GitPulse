@@ -296,24 +296,120 @@ fn components_are_protected(parts: &[String], repo_relative: bool) -> bool {
     false
 }
 
+fn is_tilde_path(raw: &str) -> bool {
+    let trimmed = raw.trim();
+    if trimmed == "~" || trimmed.starts_with("~/") || trimmed.starts_with("~\\") {
+        return true;
+    }
+    if let Some(rest) = trimmed.strip_prefix('~') {
+        if let Some((user, _)) = rest.split_once(['/', '\\']) {
+            return !user.is_empty()
+                && user
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.'));
+        }
+    }
+    false
+}
+
+/// Resolves symlinks component-by-component (up to 40 hops) and canonicalizes
+/// the deepest existing ancestor before re-attaching any nonexistent tail.
+/// Returns `None` on symlink loops or if no ancestor can be canonicalized.
+fn resolve_canonical_path(path: &Path) -> Option<PathBuf> {
+    let mut cur = PathBuf::new();
+    let mut remaining: Vec<std::ffi::OsString> = path
+        .components()
+        .filter_map(|c| match c {
+            Component::RootDir => {
+                cur.push(std::path::MAIN_SEPARATOR_STR);
+                None
+            }
+            Component::Prefix(p) => {
+                cur.push(p.as_os_str());
+                None
+            }
+            Component::CurDir => None,
+            Component::ParentDir => Some(std::ffi::OsString::from("..")),
+            Component::Normal(s) => Some(s.to_os_string()),
+        })
+        .collect();
+    remaining.reverse();
+
+    let mut hops = 0usize;
+    while let Some(seg) = remaining.pop() {
+        if seg == ".." {
+            cur.pop();
+            continue;
+        }
+        cur.push(&seg);
+        if let Ok(meta) = std::fs::symlink_metadata(&cur) {
+            if meta.file_type().is_symlink() {
+                if hops >= 40 {
+                    return None;
+                }
+                let target = std::fs::read_link(&cur).ok()?;
+                hops += 1;
+                if target.is_absolute() {
+                    cur = PathBuf::new();
+                } else {
+                    cur.pop();
+                }
+                let mut expanded: Vec<std::ffi::OsString> = target
+                    .components()
+                    .filter_map(|c| match c {
+                        Component::RootDir => {
+                            cur.push(std::path::MAIN_SEPARATOR_STR);
+                            None
+                        }
+                        Component::Prefix(p) => {
+                            cur.push(p.as_os_str());
+                            None
+                        }
+                        Component::CurDir => None,
+                        Component::ParentDir => Some(std::ffi::OsString::from("..")),
+                        Component::Normal(s) => Some(s.to_os_string()),
+                    })
+                    .collect();
+                expanded.reverse();
+                remaining.extend(expanded);
+            }
+        }
+    }
+
+    let mut tail = Vec::new();
+    let mut probe = cur;
+    loop {
+        if let Ok(canon) = probe.canonicalize() {
+            let mut resolved = canon;
+            for seg in tail.into_iter().rev() {
+                resolved.push(seg);
+            }
+            return Some(resolved);
+        }
+        let name = probe.file_name()?.to_os_string();
+        tail.push(name);
+        if !probe.pop() {
+            return None;
+        }
+    }
+}
+
 /// Returns true when `candidate` names a protected configuration, hook,
-/// grant-ledger, or credential path that no capability grant may cover.
+/// grant-ledger, credential, or repo-escaping path that no capability grant may cover.
 pub fn is_protected_path(repo_root: &Path, candidate: &str) -> bool {
     let normalized = normalize_slash_path(candidate);
     if normalized.is_empty() {
         return false;
     }
-    if normalized.starts_with("~/") || normalized == "~" {
-        let trimmed = normalized.trim_start_matches("~/");
-        let parts: Vec<String> = trimmed
-            .split('/')
-            .filter(|s| !s.is_empty())
-            .map(str::to_string)
-            .collect();
-        return components_are_protected(&parts, false);
+    if is_tilde_path(&normalized) {
+        return true;
     }
 
+    let canon_repo = repo_root
+        .canonicalize()
+        .unwrap_or_else(|_| repo_root.to_path_buf());
     let path = Path::new(&normalized);
+
     if !path.is_absolute() {
         let Some(parts) = clean_relative_components(&normalized) else {
             // Escapes repo root via `..`: treat as non-grantable/protected.
@@ -322,24 +418,27 @@ pub fn is_protected_path(repo_root: &Path, candidate: &str) -> bool {
         if components_are_protected(&parts, true) {
             return true;
         }
-        let joined = repo_root.join(&normalized);
-        if let Ok(canon) = joined.canonicalize() {
-            if let Ok(rel) = canon.strip_prefix(repo_root) {
-                let rel_parts: Vec<String> = rel
-                    .components()
-                    .filter_map(|c| match c {
-                        Component::Normal(s) => Some(s.to_string_lossy().into_owned()),
-                        _ => None,
-                    })
-                    .collect();
-                return components_are_protected(&rel_parts, true);
-            }
+        let joined = canon_repo.join(&normalized);
+        let Some(resolved) = resolve_canonical_path(&joined) else {
             return true;
+        };
+        if let Ok(rel) = resolved.strip_prefix(&canon_repo) {
+            let rel_parts: Vec<String> = rel
+                .components()
+                .filter_map(|c| match c {
+                    Component::Normal(s) => Some(s.to_string_lossy().into_owned()),
+                    _ => None,
+                })
+                .collect();
+            return components_are_protected(&rel_parts, true);
         }
-        return false;
+        return true;
     }
 
-    if let Ok(rel) = path.strip_prefix(repo_root) {
+    let Some(resolved) = resolve_canonical_path(path) else {
+        return true;
+    };
+    if let Ok(rel) = resolved.strip_prefix(&canon_repo) {
         let rel_parts: Vec<String> = rel
             .components()
             .filter_map(|c| match c {
@@ -347,18 +446,9 @@ pub fn is_protected_path(repo_root: &Path, candidate: &str) -> bool {
                 _ => None,
             })
             .collect();
-        if components_are_protected(&rel_parts, true) {
-            return true;
-        }
+        return components_are_protected(&rel_parts, true);
     }
-    let abs_parts: Vec<String> = path
-        .components()
-        .filter_map(|c| match c {
-            Component::Normal(s) => Some(s.to_string_lossy().into_owned()),
-            _ => None,
-        })
-        .collect();
-    components_are_protected(&abs_parts, false)
+    true
 }
 
 fn validate_path_glob(glob: &str) -> Result<String, String> {
@@ -483,7 +573,7 @@ fn tokenize_simple_command(command: &str) -> Option<Vec<String>> {
                     }
                 }
                 '\n' | '\r' | '\0' | ';' | '|' | '&' | '<' | '>' | '`' => return None,
-                '$' => return None,
+                '$' | '*' | '?' | '[' | ']' | '{' | '}' | '~' => return None,
                 '\'' => {
                     in_token = true;
                     quote = Some('\'');
@@ -796,62 +886,136 @@ fn resolve_working_dir_relative(
     let Some(raw) = working_dir.map(str::trim).filter(|s| !s.is_empty()) else {
         return Ok(None);
     };
+    if is_tilde_path(raw) {
+        return Err(format!("working_dir `{raw}` is outside repository root"));
+    }
+    let canon_repo = repo_root
+        .canonicalize()
+        .unwrap_or_else(|_| repo_root.to_path_buf());
     let p = Path::new(raw);
     let abs = if p.is_absolute() {
         p.to_path_buf()
     } else {
-        repo_root.join(p)
+        canon_repo.join(p)
     };
-    let resolved = abs.canonicalize().unwrap_or_else(|_| abs.clone());
-    if resolved == repo_root {
+    let resolved = resolve_canonical_path(&abs)
+        .ok_or_else(|| format!("working_dir `{raw}` is outside repository root"))?;
+    if resolved == canon_repo {
         return Ok(None);
     }
     let rel = resolved
-        .strip_prefix(repo_root)
-        .or_else(|_| abs.strip_prefix(repo_root))
+        .strip_prefix(&canon_repo)
         .map_err(|_| format!("working_dir `{raw}` is outside repository root"))?;
     Ok(Some(normalize_slash_path(&rel.to_string_lossy())))
 }
 
-fn extract_path_candidates(tokens: &[String], repo_root: &Path) -> Vec<String> {
+fn push_candidate_if_pathlike(
+    out: &mut Vec<String>,
+    candidate: &str,
+    repo_root: &Path,
+    effective_dir: &Path,
+    allow_existing_bare: bool,
+) {
+    let norm = normalize_slash_path(candidate);
+    if norm.is_empty() {
+        return;
+    }
+    let is_prot = is_protected_path(repo_root, &norm)
+        || (!Path::new(&norm).is_absolute()
+            && effective_dir != repo_root
+            && is_protected_path(repo_root, &effective_dir.join(&norm).to_string_lossy()));
+    if is_prot
+        || norm.contains('/')
+        || norm.starts_with('.')
+        || is_tilde_path(&norm)
+        || (allow_existing_bare
+            && (repo_root.join(&norm).exists() || effective_dir.join(&norm).exists()))
+    {
+        out.push(norm);
+    }
+}
+
+fn extract_path_candidates(
+    tokens: &[String],
+    repo_root: &Path,
+    effective_dir: &Path,
+) -> Vec<String> {
     let mut out = Vec::new();
     for (idx, tok) in tokens.iter().enumerate() {
         if idx == 0 && !tok.contains('/') && !tok.contains('\\') {
             continue;
         }
-        let candidate = if let Some((_, rhs)) = tok.split_once('=') {
-            if tok.starts_with('-') {
+        if let Some((_, rhs)) = tok.split_once('=') {
+            let candidate = if tok.starts_with('-') {
                 rhs
             } else {
                 tok.as_str()
+            };
+            push_candidate_if_pathlike(&mut out, candidate, repo_root, effective_dir, true);
+            continue;
+        }
+        if tok.starts_with("--") || tok == "-" {
+            continue;
+        }
+        if tok.starts_with('-') {
+            // Inspect attached short-flag operands such as `-t.git/hooks`,
+            // `-o.git/config`, `-rt.git/hooks`, or `-tescape_dir`.
+            let bytes = tok.as_bytes();
+            let mut i = 1usize;
+            while i < bytes.len() && bytes[i].is_ascii_alphabetic() {
+                i += 1;
+                if i >= bytes.len() {
+                    break;
+                }
+                let suffix = &tok[i..];
+                let norm = normalize_slash_path(suffix);
+                if norm.is_empty() {
+                    continue;
+                }
+                let is_prot = is_protected_path(repo_root, &norm)
+                    || (!Path::new(&norm).is_absolute()
+                        && effective_dir != repo_root
+                        && is_protected_path(
+                            repo_root,
+                            &effective_dir.join(&norm).to_string_lossy(),
+                        ));
+                let pathlike = if i == 2 {
+                    norm.contains('/') || norm.starts_with('.') || is_tilde_path(&norm)
+                } else {
+                    norm.starts_with('/') || norm.starts_with('.') || is_tilde_path(&norm)
+                };
+                if is_prot || pathlike {
+                    out.push(norm);
+                }
             }
-        } else if tok.starts_with('-') {
-            continue;
-        } else {
-            tok.as_str()
-        };
-        let norm = normalize_slash_path(candidate);
-        if norm.is_empty() {
             continue;
         }
-        if is_protected_path(repo_root, &norm)
-            || norm.contains('/')
-            || norm.starts_with('.')
-            || repo_root.join(&norm).exists()
-        {
-            out.push(norm);
-        }
+        push_candidate_if_pathlike(&mut out, tok.as_str(), repo_root, effective_dir, true);
     }
     out
 }
 
-fn to_repo_relative(repo_root: &Path, candidate: &str) -> Option<String> {
-    let p = Path::new(candidate);
-    if !p.is_absolute() {
-        let parts = clean_relative_components(candidate)?;
-        return Some(parts.join("/"));
+fn to_repo_relative(repo_root: &Path, effective_dir: &Path, candidate: &str) -> Option<String> {
+    let normalized = normalize_slash_path(candidate);
+    if normalized.is_empty() || is_tilde_path(&normalized) {
+        return None;
     }
-    let rel = p.strip_prefix(repo_root).ok()?;
+    let canon_repo = repo_root
+        .canonicalize()
+        .unwrap_or_else(|_| repo_root.to_path_buf());
+    let p = Path::new(&normalized);
+    let target = if !p.is_absolute() {
+        if effective_dir == repo_root {
+            clean_relative_components(&normalized)?;
+            canon_repo.join(&normalized)
+        } else {
+            effective_dir.join(&normalized)
+        }
+    } else {
+        p.to_path_buf()
+    };
+    let resolved = resolve_canonical_path(&target)?;
+    let rel = resolved.strip_prefix(&canon_repo).ok()?;
     Some(normalize_slash_path(&rel.to_string_lossy()))
 }
 
@@ -882,21 +1046,31 @@ pub(crate) fn check_grant_match_at(
             return Ok(None);
         }
     }
-    let path_candidates = extract_path_candidates(&cmd_tokens, &repo_root);
-    for cand in &path_candidates {
-        if is_protected_path(&repo_root, cand) {
-            return Ok(None);
-        }
-    }
-
     let wd_rel = match resolve_working_dir_relative(&repo_root, working_dir) {
         Ok(rel) => rel,
         Err(_) => return Ok(None),
     };
+    let effective_dir = wd_rel
+        .as_deref()
+        .map(|rel| repo_root.join(rel))
+        .unwrap_or_else(|| repo_root.clone());
+
+    let path_candidates = extract_path_candidates(&cmd_tokens, &repo_root, &effective_dir);
+    for cand in &path_candidates {
+        if is_protected_path(&repo_root, cand) {
+            return Ok(None);
+        }
+        if !Path::new(cand).is_absolute()
+            && effective_dir != repo_root
+            && is_protected_path(&repo_root, &effective_dir.join(cand).to_string_lossy())
+        {
+            return Ok(None);
+        }
+    }
 
     let mut targets: Vec<String> = Vec::new();
     for cand in &path_candidates {
-        let Some(rel) = to_repo_relative(&repo_root, cand) else {
+        let Some(rel) = to_repo_relative(&repo_root, &effective_dir, cand) else {
             return Ok(None);
         };
         if !rel.is_empty() {
@@ -1281,5 +1455,106 @@ mod tests {
             Some(assertion_jwt.as_str())
         );
         assert_eq!(grant.space_id.as_deref(), Some("sp_ent"));
+    }
+
+    #[test]
+    fn grant_parsing_and_path_containment_reject_all_bypass_vectors() {
+        let repo = temp_repo();
+        let repo_str = repo.path().to_str().unwrap().to_string();
+        std::fs::create_dir_all(repo.path().join("src")).unwrap();
+        std::fs::write(repo.path().join("marker.txt"), "ok").unwrap();
+
+        create_grant_at(
+            &repo_str,
+            CreateGrantRequest {
+                ttl_secs: 300,
+                path_globs: vec!["**/*".into()],
+                argv_prefixes: vec!["cp".into(), "cargo test".into(), "git status".into()],
+                reason: "regression test".into(),
+                granted_by: Some("tester".into()),
+            },
+            1_700_000_000,
+        )
+        .expect("create grant");
+
+        // Control: direct protected target must return Ok(None).
+        assert!(check_grant_match_at(
+            &repo_str,
+            "cp marker.txt .git/hooks/canary",
+            None,
+            1_700_000_010
+        )
+        .unwrap()
+        .is_none());
+
+        // Shell globs, brace expansions, attached short flags, tilde paths, and subdir escapes.
+        for (cmd, wd) in [
+            ("cp marker.txt .git/hook[s]/canary", None),
+            ("cp marker.txt .waylode/capability-grants.jso?", None),
+            ("cp marker.txt .git/{hooks,info}/canary", None),
+            ("cp marker.txt .git/hooks/*", None),
+            ("cp -t.git/hooks marker.txt", None),
+            ("cp -rt.git/hooks marker.txt", None),
+            ("cp -o.git/config marker.txt", None),
+            ("cp marker.txt ~/canary.txt", None),
+            ("cp marker.txt '~/canary.txt'", None),
+            ("cp marker.txt ~", None),
+            ("cp marker.txt hooks/canary", Some(".git")),
+        ] {
+            assert!(
+                check_grant_match_at(&repo_str, cmd, wd, 1_700_000_010)
+                    .unwrap()
+                    .is_none(),
+                "bypass unexpectedly matched grant: cmd={cmd:?} wd={wd:?}"
+            );
+        }
+
+        // Legitimate repo-internal commands with literal flags must still match.
+        for (cmd, wd) in [
+            ("cp -r src/a src/b", None),
+            ("cp marker.txt src/out.txt", None),
+            ("cargo test --lib", None),
+            ("git status -s", None),
+        ] {
+            assert!(
+                check_grant_match_at(&repo_str, cmd, wd, 1_700_000_010)
+                    .unwrap()
+                    .is_some(),
+                "legitimate command failed to match grant: cmd={cmd:?} wd={wd:?}"
+            );
+        }
+
+        // Symlink confinement checks (Unix).
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::symlink;
+
+            let outside = tempfile::tempdir().unwrap();
+            let escape_dir = repo.path().join("escape_dir");
+            symlink(outside.path(), &escape_dir).unwrap();
+            let abs_escape_wd = escape_dir.to_string_lossy().into_owned();
+            let abs_escape_child_wd = escape_dir.join("new_sub").to_string_lossy().into_owned();
+            let abs_escape_file = escape_dir
+                .join("new_sub/file.txt")
+                .to_string_lossy()
+                .into_owned();
+            let abs_cp_cmd = format!("cp marker.txt {abs_escape_file}");
+
+            for (cmd, wd) in [
+                ("cp marker.txt out.txt", Some(abs_escape_wd.as_str())),
+                ("cp marker.txt out.txt", Some(abs_escape_child_wd.as_str())),
+                ("cp marker.txt out.txt", Some("escape_dir")),
+                ("cp marker.txt escape_dir/new_sub/file.txt", None),
+                ("cp -tescape_dir marker.txt", None),
+                (abs_cp_cmd.as_str(), None),
+            ] {
+                assert!(
+                    check_grant_match_at(&repo_str, cmd, wd, 1_700_000_010)
+                        .unwrap()
+                        .is_none(),
+                    "symlink bypass unexpectedly matched grant: cmd={cmd:?} wd={wd:?}"
+                );
+            }
+        }
     }
 }

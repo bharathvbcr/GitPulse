@@ -1,5 +1,10 @@
 <script lang="ts">
-  import type { RepoChange, RepoChangedPayload, RepoGonePayload } from "./lib/repos/events";
+  import type {
+    RepoChange,
+    RepoChangedPayload,
+    RepoGonePayload,
+    WatchEndedPayload,
+  } from "./lib/repos/events";
   import { readRepoChange, routeRepoChange } from "./lib/repos/changeScope";
   import type { LedgerAppended } from "./lib/ledger/types";
   import { onDestroy, onMount, tick, untrack } from "svelte";
@@ -51,6 +56,7 @@
   import { repoWindowTitle, syncWindowChrome } from "./lib/desktop/windowChrome";
   import Logo from "./lib/components/Logo.svelte";
   import HarnessBadge from "./lib/components/HarnessBadge.svelte";
+  import LiveSpendHud from "./lib/components/LiveSpendHud.svelte";
   import Sidebar from "./lib/components/Sidebar.svelte";
   import RepoPaneRecovery from "./lib/components/RepoPaneRecovery.svelte";
   import {
@@ -98,6 +104,7 @@
   const reportMods = (message: string) => toastStore.error(message);
   import DropOverlay from "./lib/components/DropOverlay.svelte";
   import {
+    closeSetupWizard,
     initToolsOnLaunch,
     onboardingStore,
     openSetupWizard,
@@ -236,6 +243,8 @@
     maybeNotifyGithubAlerts,
   } from "./lib/health/githubAlerts";
   import { openExternal } from "./lib/desktop/openExternal";
+  import { dispatchNativeMenu } from "./lib/desktop/nativeActions";
+  import { isTerminalKeyTarget, shellOwnsKey } from "./lib/keyboard/terminalFocus";
   import { shouldSkipWebviewShortcut } from "./lib/ui/webviewShortcuts";
   import { applyUiScale, nativeZoomSetter } from "./lib/ui/uiScale";
   import { applyAccent } from "./lib/ui/accents";
@@ -342,11 +351,35 @@
     }
   });
 
+  /** Section requested by openSettingsSection when a chunk load failed, restored on toast retry. */
+  let retrySettingsSection: SettingsSectionId | null = null;
+
+  /** Reopens Settings after a failed chunk load succeeds on toast retry. */
+  function retrySettingsModal() {
+    const section = retrySettingsSection;
+    retrySettingsSection = null;
+    if (section) {
+      void openSettingsSection(section);
+    } else {
+      isSettingsModalOpen = true;
+    }
+  }
+
   /** Opens Settings directly to a section, waiting for the lazy chunk on first open. */
   async function openSettingsSection(section: SettingsSectionId | string) {
     requestedSettingsSection = section;
     isSettingsModalOpen = true;
-    await loadSettingsModal();
+    settingsMounted = true;
+    try {
+      await loadSettingsModal();
+    } catch {
+      // LazyMount owns the diagnostics entry and sticky retry toast; avoid a duplicate toast.
+      retrySettingsSection = section;
+      isSettingsModalOpen = false;
+      requestedSettingsSection = null;
+      return;
+    }
+    retrySettingsSection = null;
     await tick();
     window.dispatchEvent(new CustomEvent("waylode:open-settings", { detail: { section } }));
   }
@@ -1052,10 +1085,45 @@
         case "zoom.reset":
           interfaceStore.resetZoom();
           return true;
+        case "repo.open":
+          return dispatchNativeMenu({ id: "open" }, shellHandlers);
+        case "repo.clone":
+          return dispatchNativeMenu({ id: "clone" }, shellHandlers);
+        case "repo.close_tab":
+          return dispatchNativeMenu({ id: "close-tab" }, shellHandlers);
+        case "repo.reopen_tab":
+          return dispatchNativeMenu({ id: "reopen-repo-tab" }, shellHandlers);
+        case "repo.refresh":
+          return dispatchNativeMenu({ id: "refresh" }, shellHandlers);
+        case "repo.fetch":
+          return dispatchNativeMenu({ id: "fetch" }, shellHandlers);
+        case "repo.pull":
+          return dispatchNativeMenu({ id: "pull" }, shellHandlers);
+        case "repo.push":
+          return dispatchNativeMenu({ id: "push" }, shellHandlers);
+        case "theme.toggle":
+          return dispatchNativeMenu({ id: "toggle-theme" }, shellHandlers);
         default:
           return false;
       }
     };
+
+    /**
+     * Actions whose default chords are live native menu accelerators on macOS
+     * under Tauri. On Windows and Linux, native menus are display-only, so the
+     * webview dispatches these directly.
+     */
+    const MACOS_NATIVE_MENU_KEYMAP_ACTIONS: ReadonlySet<string> = new Set([
+      "repo.open",
+      "repo.clone",
+      "repo.close_tab",
+      "repo.reopen_tab",
+      "repo.refresh",
+      "repo.fetch",
+      "repo.pull",
+      "repo.push",
+      "theme.toggle",
+    ]);
 
     /**
      * Actions the app keymap (`resolveKeymap`: Settings overrides, feature
@@ -1076,8 +1144,11 @@
     ]);
 
     const handleGlobalKeydown = (e: KeyboardEvent) => {
+      if (e.defaultPrevented) return;
       if (shouldSkipWebviewShortcut(e, isTauri())) return;
+      const inTerminal = isTerminalKeyTarget(e.target);
       const isInput =
+        inTerminal ||
         e.target instanceof HTMLInputElement ||
         e.target instanceof HTMLTextAreaElement ||
         (e.target as HTMLElement | null)?.isContentEditable;
@@ -1088,6 +1159,21 @@
         if (b.feature && featureReason(b.feature, disabledFeatures) !== undefined) return false;
         return eventMatchesBinding(e, b, os);
       });
+
+      // Synchronous focus ownership check: Control chords typed into a focused
+      // terminal belong to the shell (Ctrl+C/Z/Y/X/V/A/M/R/F/O//) unless the
+      // chord is the terminal dock toggle itself.
+      if (shellOwnsKey(e)) {
+        if (
+          matched?.id === "dock.toggle" &&
+          $repoStore.currentPath &&
+          !keymapStore.isTerminalPassthrough(e, macos)
+        ) {
+          e.preventDefault();
+          repoStore.toggleTerminal();
+        }
+        return;
+      }
 
       if (!isInput && keymapStore.getState().leaderActive) {
         e.preventDefault();
@@ -1137,7 +1223,14 @@
 
       // A chord the reader unbound in the Keybindings editor stays unbound
       // even where the app keymap below has a default for it.
-      const keymapHit = isInput ? null : keymapStore.resolve(e, "global", macos);
+      // Modified primary chords (Ctrl/Cmd+...) outside a terminal still reach
+      // global menu/workspace shortcuts even when focus is in a text field,
+      // while bare keys stay owned by the input.
+      const hasPrimaryMod = e.ctrlKey || e.metaKey;
+      const keymapHit =
+        inTerminal || (isInput && !hasPrimaryMod)
+          ? null
+          : keymapStore.resolve(e, "global", macos);
       if (keymapHit?.kind === "unbound") {
         e.preventDefault();
         e.stopPropagation();
@@ -1223,6 +1316,12 @@
           // `resolveKeymap` above owns these chords (Settings overrides and
           // feature gates, palette toggle included); answering them here too
           // would bypass a hidden feature or a rebinding.
+        } else if (
+          isTauri() &&
+          macos &&
+          MACOS_NATIVE_MENU_KEYMAP_ACTIONS.has(keymapHit.action)
+        ) {
+          // On macOS under Tauri, the native menu owns these chords directly.
         } else if (dispatchKeyAction(keymapHit.action)) {
           e.preventDefault();
           return;
@@ -1460,7 +1559,7 @@
             : false;
           routeRepoChange(path, change ?? null, blocked, {
             ...fileDerivedTargets,
-            repoState: (repo) => void repoStore.handleRepoChanged(repo),
+            repoState: (repo, touched) => void repoStore.handleRepoChanged(repo, touched),
           });
         },
         listenRepoChanged: (changed) =>
@@ -1504,6 +1603,17 @@
       (err) => diagnostics.warn("boot:repo-gone", err),
     );
 
+    // A watched repository's native loop exited unexpectedly (stream closed or
+    // thread panicked). Repair admitted watches on demand instead of 60 s
+    // polling.
+    const watchEndedListenReady = listen<WatchEndedPayload>("watch-ended", (event) => {
+      const path = event.payload?.path;
+      if (path) void repoStore.handleWatchEnded(path);
+    }).then(
+      (unlisten) => track(unlisten),
+      (err) => diagnostics.warn("boot:watch-ended", err),
+    );
+
     // The action journal follows the durable ledger rather than accumulating
     // in memory. Every guarded mutation announces its cursor; the store pages
     // from where it left off, so a missed notification costs nothing.
@@ -1538,6 +1648,7 @@
         incidentsListenReady,
         devmapListenReady,
         repoGoneListenReady,
+        watchEndedListenReady,
         ledgerListenReady,
         awakeOpenSettingsListenReady,
         tick(),
@@ -1896,6 +2007,9 @@
     <!-- Host-wide chips, last so the Diagnostics badge sits at the window corner. -->
     <div class="gp-titlebar-actions flex items-center gap-2 shrink-0 pl-2 h-full" data-waylode-slot="titlebar:right">
       <LazyMount load={loadSlotHost} name="Title-bar slots" props={{ slot: "titlebar:right" }} />
+      {#if !manviInStatusBar}
+        <LiveSpendHud variant="statusbar" repoPath={$currentRepoPath} />
+      {/if}
       {#if !elementHidden("manvi", $featureStore.disabled)}
         {#if $interfaceStore.showHarnessBadges && !manviInStatusBar}
           <HarnessBadge variant="compact" />
@@ -2182,7 +2296,12 @@
     agentsOpen={$interfaceStore.globalSurface === "agents"}
     terminalOpen={terminalDockOpen} />
   {#if setupWizardMounted}
-    <LazyMount load={loadSetupWizard} name="The setup wizard" />
+    <LazyMount
+      load={loadSetupWizard}
+      name="The setup wizard"
+      onError={() => { setupWizardMounted = false; closeSetupWizard(); }}
+      onRetry={() => openSetupWizard($setupWizard.tool, $setupWizard.step)}
+    />
   {/if}
 
   {#if tasksMounted && !surfaceDisabled("tasks", $featureStore.disabled)}
@@ -2232,22 +2351,58 @@
        down the log that records it. -->
   <svelte:boundary failed={paneFailed} onerror={(error) => paneCrashes.report("overlays", error)}>
     {#if rebaseMounted}
-      <LazyMount load={loadRebaseModal} name="The rebase planner" props={{ isOpen: isRebaseModalOpen, onClose: () => (isRebaseModalOpen = false) }} />
+      <LazyMount
+        load={loadRebaseModal}
+        name="The rebase planner"
+        props={{ isOpen: isRebaseModalOpen, onClose: () => (isRebaseModalOpen = false) }}
+        onError={() => { rebaseMounted = false; isRebaseModalOpen = false; }}
+        onRetry={openRebaseDialog}
+      />
     {/if}
     {#if cloneMounted}
-      <LazyMount load={loadCloneModal} name="The clone dialog" props={{ isOpen: isCloneModalOpen, onClose: () => (isCloneModalOpen = false) }} />
+      <LazyMount
+        load={loadCloneModal}
+        name="The clone dialog"
+        props={{ isOpen: isCloneModalOpen, onClose: () => (isCloneModalOpen = false) }}
+        onError={() => { cloneMounted = false; isCloneModalOpen = false; }}
+        onRetry={openCloneDialog}
+      />
     {/if}
     {#if settingsMounted}
-      <LazyMount load={loadSettingsModal} name="Settings" props={{ isOpen: isSettingsModalOpen, requestedSection: requestedSettingsSection, onClose: () => { isSettingsModalOpen = false; requestedSettingsSection = null; } }} />
+      <LazyMount
+        load={loadSettingsModal}
+        name="Settings"
+        props={{ isOpen: isSettingsModalOpen, requestedSection: requestedSettingsSection, onClose: () => { isSettingsModalOpen = false; requestedSettingsSection = null; retrySettingsSection = null; } }}
+        onError={() => { if (requestedSettingsSection) retrySettingsSection = requestedSettingsSection; settingsMounted = false; isSettingsModalOpen = false; requestedSettingsSection = null; }}
+        onRetry={retrySettingsModal}
+      />
     {/if}
     {#if shortcutsMounted}
-      <LazyMount load={loadShortcutsModal} name="The shortcuts sheet" props={{ isOpen: isShortcutsOpen, onClose: () => (isShortcutsOpen = false) }} />
+      <LazyMount
+        load={loadShortcutsModal}
+        name="The shortcuts sheet"
+        props={{ isOpen: isShortcutsOpen, onClose: () => (isShortcutsOpen = false) }}
+        onError={() => { shortcutsMounted = false; isShortcutsOpen = false; }}
+        onRetry={() => (isShortcutsOpen = true)}
+      />
     {/if}
     {#if paletteMounted}
-      <LazyMount load={loadCommandPalette} name="The command palette" props={{ openSignal: paletteOpenSignal, onClone: openCloneDialog, onRebase: openRebaseDialog }} />
+      <LazyMount
+        load={loadCommandPalette}
+        name="The command palette"
+        props={{ openSignal: paletteOpenSignal, onClone: openCloneDialog, onRebase: openRebaseDialog }}
+        onError={() => { paletteMounted = false; paletteOpenSignal = 0; }}
+        onRetry={openCommandPalette}
+      />
     {/if}
     {#if branchCleanupMounted}
-      <LazyMount load={loadBranchCleanupModal} name="Branch cleanup" props={{ isOpen: isBranchCleanupOpen, onClose: () => (isBranchCleanupOpen = false) }} />
+      <LazyMount
+        load={loadBranchCleanupModal}
+        name="Branch cleanup"
+        props={{ isOpen: isBranchCleanupOpen, onClose: () => (isBranchCleanupOpen = false) }}
+        onError={() => { branchCleanupMounted = false; isBranchCleanupOpen = false; }}
+        onRetry={openBranchCleanupDialog}
+      />
     {/if}
     <LeaderHud />
     <Tooltip />
@@ -2259,7 +2414,13 @@
   </div>
   <svelte:boundary failed={paneFailed} onerror={(error) => paneCrashes.report("diagnostics", error)}>
     {#if diagnosticsMounted}
-      <LazyMount load={loadDiagnosticsModal} name="Diagnostics" props={{ isOpen: isDiagnosticsOpen, onClose: () => (isDiagnosticsOpen = false), onReportIssue: () => openHelpPage("issues/new/choose") }} />
+      <LazyMount
+        load={loadDiagnosticsModal}
+        name="Diagnostics"
+        props={{ isOpen: isDiagnosticsOpen, onClose: () => (isDiagnosticsOpen = false), onReportIssue: () => openHelpPage("issues/new/choose") }}
+        onError={() => { diagnosticsMounted = false; isDiagnosticsOpen = false; }}
+        onRetry={() => (isDiagnosticsOpen = true)}
+      />
     {/if}
   </svelte:boundary>
   <Splash />

@@ -139,14 +139,43 @@ fn control_base(home: Option<PathBuf>, runtime: Option<PathBuf>) -> Option<PathB
     }
 }
 
-fn system_control_dir() -> Result<PathBuf, String> {
-    let base = control_base(
+#[cfg(unix)]
+fn tmp_control_dir() -> Option<PathBuf> {
+    // SAFETY: `geteuid` has no preconditions and cannot fail.
+    let me = unsafe { libc::geteuid() };
+    Some(PathBuf::from(format!("/tmp/wl-{me}")))
+}
+
+#[cfg(not(unix))]
+fn tmp_control_dir() -> Option<PathBuf> {
+    None
+}
+
+fn resolve_control_dir(
+    home: Option<PathBuf>,
+    runtime: Option<PathBuf>,
+    tmp_fallback: Option<PathBuf>,
+) -> Result<PathBuf, String> {
+    let base = control_base(home, runtime)
+        .filter(|base| base.is_absolute())
+        .ok_or_else(|| {
+            "there is no per-user directory to keep the shared connection in".to_string()
+        })?;
+    let primary = base.join(CONTROL_DIR_NAME);
+    if socket_path_error(&primary).is_some() {
+        if let Some(fallback) = tmp_fallback {
+            return verify_or_create_control_dir(fallback);
+        }
+    }
+    verify_or_create_control_dir(primary)
+}
+
+pub(crate) fn system_control_dir() -> Result<PathBuf, String> {
+    resolve_control_dir(
         std::env::var_os("HOME").map(PathBuf::from),
         std::env::var_os("XDG_RUNTIME_DIR").map(PathBuf::from),
+        tmp_control_dir(),
     )
-    .filter(|base| base.is_absolute())
-    .ok_or_else(|| "there is no per-user directory to keep the shared connection in".to_string())?;
-    control_dir_in(&base)
 }
 
 /// Why a socket named `<dir>/<40-character hash>` cannot be bound, when it
@@ -161,12 +190,9 @@ fn socket_path_error(dir: &Path) -> Option<String> {
     })
 }
 
-/// The sharing-socket directory under `base`: made 0700 if absent, and refused
-/// unless it is a real directory (not a link) owned by this user with no group
-/// or other access, and short enough for a unix socket path. The `Err` is the
-/// sentence `cmd_runner_status` shows for why sharing is off.
-pub fn control_dir_in(base: &Path) -> Result<PathBuf, String> {
-    let dir = base.join(CONTROL_DIR_NAME);
+/// Ensures `dir` exists as a private `0o700` plain directory owned by the
+/// current effective user and short enough for a Unix domain socket path.
+fn verify_or_create_control_dir(dir: PathBuf) -> Result<PathBuf, String> {
     if let Some(too_long) = socket_path_error(&dir) {
         return Err(too_long);
     }
@@ -199,6 +225,14 @@ pub fn control_dir_in(base: &Path) -> Result<PathBuf, String> {
         let _ = dir;
         Err("connection sharing is not available on this platform".to_string())
     }
+}
+
+/// The sharing-socket directory under `base`: made 0700 if absent, and refused
+/// unless it is a real directory (not a link) owned by this user with no group
+/// or other access, and short enough for a unix socket path. The `Err` is the
+/// sentence `cmd_runner_status` shows for why sharing is off.
+pub fn control_dir_in(base: &Path) -> Result<PathBuf, String> {
+    verify_or_create_control_dir(base.join(CONTROL_DIR_NAME))
 }
 
 /// The options every invocation carries. One list, so none can lose one.
@@ -421,57 +455,92 @@ pub fn classify_disconnect_cause(
     transport::supervisor::classify_disconnect(stderr, exit_code)
 }
 
-/// Which code an ssh-level failure (exit 255) is, from OpenSSH's own words. The
-/// changed-key warning is checked before the unknown-key one, because it ends
-/// with the same "Host key verification failed." line.
-pub fn classify_failure(stderr: &str) -> RunnerRefusal {
-    let lower = stderr.to_ascii_lowercase();
+/// Classifies known OpenSSH error patterns from `stderr`, returning `None` when
+/// the text does not match a recognizable SSH failure.
+///
+/// The returned refusal always carries redacted, bounded `stderr` via
+/// [`stderr_tail`]. Shared by [`classify_failure`] (SSH exit 255) and
+/// `service::classify_git_transport` (git-over-SSH errors) so both paths stay
+/// aligned on host-key, authentication, and transport patterns.
+pub fn classify_ssh_stderr(stderr: &str) -> Option<RunnerRefusal> {
+    let detail = stderr_tail(stderr.as_bytes());
+    let lower = detail.to_ascii_lowercase();
     let has = |needle: &str| lower.contains(needle);
+    let suffix = if detail.is_empty() {
+        String::new()
+    } else {
+        format!(" OpenSSH said: {detail}")
+    };
     if has("remote host identification has changed") || (has("offending") && has("key in")) {
-        return RunnerRefusal::new(
+        return Some(RunnerRefusal::new(
             Code::HostKeyChanged,
             format!(
                 "The runner's SSH host key is not the one on record, so Waylode refused to \
-                 connect. OpenSSH said: {stderr}"
+                 connect.{suffix}"
             ),
-        );
+        ));
     }
     // A negotiation failure is not an unknown key: no key was ever offered to
     // compare, so telling the person to "check the fingerprint" would send them
     // the wrong way. It is checked before the unknown-key words below, because
     // OpenSSH can follow it with "Host key verification failed." too.
     if has("no matching host key type") || has("no matching host key") {
-        return RunnerRefusal::new(
+        return Some(RunnerRefusal::new(
             Code::HostKeyAlgorithm,
             format!(
                 "SSH and the runner share no host key algorithm, so the connection was refused \
                  before any key could be checked. This is a configuration mismatch (an old \
                  OpenSSH on one side, or a HostKeyAlgorithms setting in ~/.ssh/config), not an \
-                 unknown key. OpenSSH said: {stderr}"
+                 unknown key.{suffix}"
             ),
-        );
+        ));
     }
     if has("host key verification failed") || has("strict checking") || has("is not known") {
-        return RunnerRefusal::new(
+        return Some(RunnerRefusal::new(
             Code::HostKeyUnknown,
-            "The runner's SSH host key is not in known_hosts. Waylode never accepts an unknown \
-             key: pin the host public key when adding the runner or verify the fingerprint in \
-             OpenSSH first.",
-        );
+            format!(
+                "The runner's SSH host key is not in known_hosts. Waylode never accepts an \
+                 unknown key: pin the host public key when adding the runner or verify the \
+                 fingerprint in OpenSSH first.{suffix}"
+            ),
+        ));
     }
     if has("permission denied")
         || has("authentication failed")
         || has("too many authentication failures")
     {
-        return RunnerRefusal::new(
+        return Some(RunnerRefusal::new(
             Code::SshAuthFailed,
-            "SSH could not authenticate to the runner without a prompt. Load the key into your \
-             agent (ssh-add) or use a key without a passphrase, then try again.",
-        );
+            format!(
+                "SSH could not authenticate to the runner without a prompt. Load the key into \
+                 your agent (ssh-add) or use a key without a passphrase, then try again.{suffix}"
+            ),
+        ));
     }
+    if has("could not resolve hostname")
+        || has("connection timed out")
+        || has("connection refused")
+        || has("no route to host")
+    {
+        return Some(RunnerRefusal::new(
+            Code::RunnerUnreachable,
+            format!("The runner could not be reached over SSH: {detail}"),
+        ));
+    }
+    None
+}
+
+/// Which code an ssh-level failure (exit 255) is, from OpenSSH's own words. The
+/// changed-key warning is checked before the unknown-key one, because it ends
+/// with the same "Host key verification failed." line.
+pub fn classify_failure(stderr: &str) -> RunnerRefusal {
+    if let Some(refusal) = classify_ssh_stderr(stderr) {
+        return refusal;
+    }
+    let detail = stderr_tail(stderr.as_bytes());
     RunnerRefusal::new(
         Code::RunnerUnreachable,
-        format!("The runner could not be reached over SSH: {stderr}"),
+        format!("The runner could not be reached over SSH: {detail}"),
     )
 }
 
@@ -851,6 +920,52 @@ mod tests {
         assert!(refusal.contains("not a plain directory"), "{refusal}");
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn long_home_falls_back_to_verified_tmp_dir_and_refuses_unsafe_tmp_dir() {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        let tmp_parent = tempfile::Builder::new()
+            .prefix("wl")
+            .tempdir_in("/tmp")
+            .unwrap();
+        let long_home = PathBuf::from("/Users/a-corporate-username-over-31-bytes");
+        assert!(long_home.as_os_str().len() > 31);
+        assert!(socket_path_error(&long_home.join(CONTROL_DIR_NAME)).is_some());
+
+        // Fallback creates and verifies a private 0o700 per-user directory under /tmp.
+        let fallback = tmp_parent.path().join("wl-fallback");
+        let resolved =
+            resolve_control_dir(Some(long_home.clone()), None, Some(fallback.clone())).unwrap();
+        assert_eq!(resolved, fallback);
+        let meta = std::fs::symlink_metadata(&resolved).unwrap();
+        assert!(meta.is_dir() && !meta.file_type().is_symlink());
+        assert_eq!(meta.mode() & 0o077, 0);
+
+        // An unsafe /tmp fallback with group/other permissions is refused.
+        std::fs::set_permissions(&fallback, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let refusal =
+            resolve_control_dir(Some(long_home.clone()), None, Some(fallback.clone())).unwrap_err();
+        assert!(refusal.contains("accessible to other users"), "{refusal}");
+
+        // A symlink at the /tmp fallback path is refused.
+        std::fs::remove_dir(&fallback).unwrap();
+        std::os::unix::fs::symlink(tmp_parent.path(), &fallback).unwrap();
+        let refusal = resolve_control_dir(Some(long_home), None, Some(fallback)).unwrap_err();
+        assert!(refusal.contains("not a plain directory"), "{refusal}");
+    }
+
+    #[test]
+    fn tab_argv_never_carries_control_master_options() {
+        let shared_env = env(Some("/tmp/wl-1000"), None);
+        let tab = tab_argv(&shared_env, "mini", "'true'").unwrap();
+        for forbidden in ["ControlMaster", "ControlPath", "ControlPersist"] {
+            assert!(
+                !tab.iter().any(|arg| arg.contains(forbidden)),
+                "{forbidden} must not appear in tab_argv: {tab:?}"
+            );
+        }
+    }
+
     #[test]
     fn exit_255_is_classified_by_what_openssh_said() {
         let code = |text: &str| classify_failure(text).code;
@@ -971,6 +1086,79 @@ mod tests {
         assert_eq!(
             classify_failure("Host key verification failed.").code,
             Code::HostKeyUnknown
+        );
+    }
+
+    #[test]
+    fn classify_failure_preserves_redacted_stderr_for_host_key_unknown_and_auth_failed() {
+        let unknown = classify_failure(
+            "\x1b[31mNo ED25519 host key is known for mini and you have requested strict checking.\nHost key verification failed.",
+        );
+        assert_eq!(unknown.code, Code::HostKeyUnknown);
+        assert!(
+            unknown.message.contains("OpenSSH said:"),
+            "{}",
+            unknown.message
+        );
+        assert!(
+            unknown
+                .message
+                .contains("No ED25519 host key is known for mini"),
+            "{}",
+            unknown.message
+        );
+        assert!(
+            !unknown.message.contains('\x1b'),
+            "control characters must be stripped: {}",
+            unknown.message
+        );
+
+        let fake_secret = "sk-ant-api03-AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA";
+        let auth = classify_failure(&format!(
+            "Permission denied (publickey,keyboard-interactive). token={fake_secret}"
+        ));
+        assert_eq!(auth.code, Code::SshAuthFailed);
+        assert!(
+            auth.message.contains("OpenSSH said:")
+                && auth
+                    .message
+                    .contains("Permission denied (publickey,keyboard-interactive)."),
+            "{}",
+            auth.message
+        );
+        assert!(
+            !auth.message.contains(fake_secret),
+            "secrets must be redacted: {}",
+            auth.message
+        );
+    }
+
+    #[test]
+    fn classify_ssh_stderr_matches_openssh_patterns_and_returns_none_for_non_ssh() {
+        assert_eq!(
+            classify_ssh_stderr("no matching host key found").map(|r| r.code),
+            Some(Code::HostKeyAlgorithm)
+        );
+        assert_eq!(
+            classify_ssh_stderr("Received disconnect: Too many authentication failures")
+                .map(|r| r.code),
+            Some(Code::SshAuthFailed)
+        );
+        assert_eq!(
+            classify_ssh_stderr("Authentication failed for user dev").map(|r| r.code),
+            Some(Code::SshAuthFailed)
+        );
+        assert_eq!(
+            classify_ssh_stderr("you have requested strict checking").map(|r| r.code),
+            Some(Code::HostKeyUnknown)
+        );
+        assert_eq!(
+            classify_ssh_stderr("No RSA host key is not known for host").map(|r| r.code),
+            Some(Code::HostKeyUnknown)
+        );
+        assert_eq!(
+            classify_ssh_stderr("fatal: repository '/tmp/repo' does not exist"),
+            None
         );
     }
 

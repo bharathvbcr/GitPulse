@@ -174,11 +174,15 @@ pub async fn cmd_branch_cleanup_plan(
 
 /// The half of ref retention `cmd_branch_cleanup_plan` cannot see: a commit
 /// held by a tag alone is on no branch, so that plan counts it nowhere.
+///
+/// Omitting `limit` scans the default `TAG_LIST_CAP` newest tags; passing
+/// `limit: Some(0)` scans every tag in the repository.
 #[tauri::command(async)]
 pub async fn cmd_tag_cleanup_plan(
     repo_path: String,
+    limit: Option<usize>,
 ) -> Result<crate::ops::TagCleanupPlan, IpcError> {
-    off_thread(move || crate::ops::tag_cleanup_plan(&repo_path)).await
+    off_thread(move || crate::ops::tag_cleanup_plan(&repo_path, limit)).await
 }
 
 #[tauri::command(async)]

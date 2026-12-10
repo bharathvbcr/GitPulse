@@ -57,10 +57,13 @@
     unifiedPatchFileFromPrEntry,
     type UnifiedPatchFile,
   } from "../../diff/unifiedPatch";
+  import ReviewCommentsDrawer from "../ReviewCommentsDrawer.svelte";
   import {
     dispatchReviewCommentsToAgent,
+    partitionReviewCommentsForAgent,
     reviewCommentsStore,
     type AddReviewCommentInput,
+    type ReviewComment,
   } from "../../diff/reviewComments";
   import { sendToAgentFromPage } from "../../terminal/sendFromPage";
   import { composeMaviThread } from "../../mavi/navigate";
@@ -258,6 +261,8 @@
   let inlineReviewVerdict = $state<PrReviewVerdict>("comment");
   let inlineReviewSummary = $state("");
   let sendingComments = $state(false);
+  let activePrBatchIndex = $state(0);
+  let patchView = $state<UnifiedPatchView>();
   let rootEl: HTMLDivElement | undefined = $state();
   let devmapNotice = $state<{
     kind: "unavailable" | "stale_not_found";
@@ -391,6 +396,17 @@
 
   const reviewScopeKey = $derived(`pr:${repoPath}:${number}:${detail?.head_oid ?? ""}`);
   const prComments = $derived($reviewCommentsStore[reviewScopeKey] ?? []);
+  const prCommentBatches = $derived(
+    partitionReviewCommentsForAgent(prComments, { prNumber: number }),
+  );
+
+  $effect(() => {
+    if (prCommentBatches.length === 0) {
+      activePrBatchIndex = 0;
+    } else if (activePrBatchIndex >= prCommentBatches.length) {
+      activePrBatchIndex = prCommentBatches.length - 1;
+    }
+  });
 
   let preReviewLoading = $state(false);
   let preReviewError = $state<string | null>(null);
@@ -462,6 +478,10 @@
 
   function addPrComment(input: Omit<AddReviewCommentInput, "scopeKey">) {
     reviewCommentsStore.add({ ...input, scopeKey: reviewScopeKey });
+  }
+
+  function updatePrComment(id: string, note: string) {
+    reviewCommentsStore.update(reviewScopeKey, id, note);
   }
 
   function removePrComment(id: string) {
@@ -542,24 +562,42 @@
     }
   }
 
-  async function sendPrCommentsToAgent(target: "terminal" | "mavi") {
+  function jumpToPrComment(comment: ReviewComment) {
+    void patchView?.jumpToComment(comment);
+  }
+
+  async function sendPrCommentsToAgent(target: "terminal" | "mavi", batchIndex = activePrBatchIndex) {
     if (prComments.length === 0 || sendingComments) return;
     sendingComments = true;
     try {
       const res = await dispatchReviewCommentsToAgent(
         prComments,
-        { target, checkout: repoPath, prNumber: number },
+        { target, checkout: repoPath, prNumber: number, batchIndex },
         {
           sendToTerminal: (text, checkout) => sendToAgentFromPage(text, checkout),
           sendToMavi: (text) => composeMaviThread(text),
         },
       );
       if (res.sent) {
-        toastStore.success(
-          target === "mavi"
-            ? `Opened Mavi composer with ${prComments.length} review comment${prComments.length === 1 ? "" : "s"}.`
-            : `Sent ${prComments.length} review comment${prComments.length === 1 ? "" : "s"} to agent.`,
-        );
+        const countLabel = `${res.includedCount} review comment${res.includedCount === 1 ? "" : "s"}`;
+        if (res.omittedCount > 0) {
+          const remainingBatches = res.batchCount - 1;
+          const remainingLabel = `${res.omittedCount} comment${res.omittedCount === 1 ? "" : "s"} remaining in ${remainingBatches} other batch${remainingBatches === 1 ? "" : "es"}.`;
+          toastStore.warning(
+            target === "mavi"
+              ? `Opened Mavi composer with batch ${res.batchIndex + 1} of ${res.batchCount} (${countLabel}). ${remainingLabel}`
+              : `Sent batch ${res.batchIndex + 1} of ${res.batchCount} (${countLabel}) to agent. ${remainingLabel}`,
+          );
+          if (res.batchIndex + 1 < res.batchCount) {
+            activePrBatchIndex = res.batchIndex + 1;
+          }
+        } else {
+          toastStore.success(
+            target === "mavi"
+              ? `Opened Mavi composer with ${countLabel}.`
+              : `Sent ${countLabel} to agent.`,
+          );
+        }
       }
     } finally {
       sendingComments = false;
@@ -944,39 +982,24 @@
                 Publish to GitHub
               </button>
             </div>
-            <div class="flex items-center gap-1.5 shrink-0">
-              <button
-                type="button"
-                class="gp-btn"
-                data-size="sm"
-                disabled={sendingComments}
-                data-testid="pr-send-review-comments"
-                onclick={() => void sendPrCommentsToAgent("terminal")}
-              >
-                Send {prComments.length} review comment{prComments.length === 1 ? "" : "s"} to agent
-              </button>
-              <button
-                type="button"
-                class="gp-btn"
-                data-size="sm"
-                disabled={sendingComments}
-                data-testid="pr-send-review-comments-mavi"
-                title="Send review comments to Mavi (agent threads)"
-                onclick={() => void sendPrCommentsToAgent("mavi")}
-              >
-                Send to Mavi · Agent threads
-              </button>
-              <button
-                type="button"
-                class="gp-btn"
-                data-variant="ghost"
-                data-size="sm"
-                onclick={() => reviewCommentsStore.clearScope(reviewScopeKey)}
-              >
-                Clear
-              </button>
-            </div>
           </div>
+          <ReviewCommentsDrawer
+            comments={prComments}
+            prNumber={number}
+            sending={sendingComments}
+            activeBatchIndex={activePrBatchIndex}
+            onSelectBatch={(idx) => (activePrBatchIndex = idx)}
+            onSend={(target, batchIndex) => void sendPrCommentsToAgent(target, batchIndex)}
+            onUpdate={updatePrComment}
+            onRemove={removePrComment}
+            onClear={() => reviewCommentsStore.clearScope(reviewScopeKey)}
+            onJump={jumpToPrComment}
+            drawerTestId="pr-review-comments-drawer"
+            sendTestId="pr-send-review-comments"
+            maviTestId="pr-send-review-comments-mavi"
+            maviLabel="Send to Mavi · Agent threads"
+            maviTitle="Send review comments to Mavi (agent threads)"
+          />
         {/if}
         {#if contextNotice}
           <div class="gp-notice text-micro" data-tone="warn" role="status" data-testid="pr-context-notice">
@@ -1031,6 +1054,7 @@
         <div class={preReviewRailOpen ? "grid grid-cols-1 lg:grid-cols-[minmax(0,1fr)_20rem] gap-2 items-start" : ""}>
           <div class="min-w-0">
             <UnifiedPatchView
+              bind:this={patchView}
               files={prFiles}
               totalFileCount={detail.changed_files}
               hasMoreFiles={hasMoreFiles}
@@ -1048,6 +1072,7 @@
               reviewThreads={reviewThreads}
               threadBusyId={threadBusyId}
               onAddComment={addPrComment}
+              onUpdateComment={updatePrComment}
               onRemoveComment={removePrComment}
               onReplyThread={handleReplyThread}
               onToggleThreadResolved={handleToggleThreadResolved}

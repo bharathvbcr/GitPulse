@@ -249,8 +249,12 @@ const type=(input,value)=>{input.value=value;input.dispatchEvent(new Event("inpu
  filterStore.setSearch("nothing-matches-this");
  await until(()=>text().includes("No reflog entries match"),"no match");
  check("a filter that matches nothing says so instead of an empty table",()=>!table());
- filterStore.setSearch("");
- await until(()=>entry("HEAD@{0}"),"unfiltered");
+ check("the reflog source is chosen once, by HistoryView's HEAD moves tab, with no nested toggle",()=>{const buttons=[...preview.querySelectorAll("button")];return !buttons.some(b=>b.textContent.trim()==="Git reflog")&&buttons.filter(b=>b.textContent.trim()==="HEAD moves").length===1;});
+ const clearReflogFilter=[...preview.querySelectorAll("button")].find(b=>b.textContent.trim()==="Clear filter");
+ check("the filtered reflog empty state offers a Clear filter button",()=>Boolean(clearReflogFilter));
+ clearReflogFilter?.click();
+ await until(()=>entry("HEAD@{0}"),"unfiltered via Clear filter button");
+ check("clicking Clear filter restores the reflog entries and clears the search",()=>get(filterStore).searchQuery===""&&Boolean(entry("HEAD@{0}")));
 
  // --- leaving and coming back -------------------------------------------------
  repoStore.setViewSection("history","diff");

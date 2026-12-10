@@ -22,12 +22,15 @@ export const MAVI_CHANGES_WIDTH_BOUNDS = {
 
 export const MAVI_RESIZE_STEP = 16;
 
+import { isValidHarnessId } from "./harnesses";
+
 export type MaviChatWidth = "compact" | "standard" | "wide" | "full";
 export type MaviDensity = "compact" | "comfortable" | "spacious";
 export type MaviTextSize = "sm" | "md" | "lg";
 export type MaviSendKey = "enter" | "mod_enter";
 export type MaviMessageStyle = "bubbles" | "editorial";
-export type MaviDefaultAgent = "claude" | "agy";
+/** A registry harness id: `claude`, `codex`, `agy`, or `acp:<launcher id>`. */
+export type MaviDefaultAgent = string;
 export type MaviSummaryEngine = "claude" | "ai";
 
 export interface MaviPrefs {
@@ -47,6 +50,7 @@ export interface MaviPrefs {
   summarizeOnEnd: boolean;
   summaryEngine: MaviSummaryEngine;
   summaryModel: string;
+  autoResumeOnStartup: boolean;
 }
 
 export const MAVI_PREF_DEFAULTS: Readonly<MaviPrefs> = {
@@ -66,6 +70,7 @@ export const MAVI_PREF_DEFAULTS: Readonly<MaviPrefs> = {
   summarizeOnEnd: false,
   summaryEngine: "claude",
   summaryModel: "haiku",
+  autoResumeOnStartup: false,
 };
 
 export const MAVI_CHAT_WIDTH_CSS: Readonly<Record<MaviChatWidth, string>> = {
@@ -134,7 +139,9 @@ function isMessageStyle(value: unknown): value is MaviMessageStyle {
 }
 
 function isDefaultAgent(value: unknown): value is MaviDefaultAgent {
-  return value === "claude" || value === "agy";
+  if (isValidHarnessId(value)) return true;
+  // Custom launcher ids from tools.json may also carry uppercase letters or dots.
+  return typeof value === "string" && /^acp:[a-zA-Z0-9._-]{1,64}$/.test(value);
 }
 
 function isSummaryEngine(value: unknown): value is MaviSummaryEngine {
@@ -177,6 +184,7 @@ export function parseMaviPrefs(raw: unknown): MaviPrefs {
     summarizeOnEnd: parseBool(obj.summarizeOnEnd, MAVI_PREF_DEFAULTS.summarizeOnEnd),
     summaryEngine: isSummaryEngine(obj.summaryEngine) ? obj.summaryEngine : MAVI_PREF_DEFAULTS.summaryEngine,
     summaryModel: isValidSummaryModel(obj.summaryModel) ? obj.summaryModel : MAVI_PREF_DEFAULTS.summaryModel,
+    autoResumeOnStartup: parseBool(obj.autoResumeOnStartup, MAVI_PREF_DEFAULTS.autoResumeOnStartup),
   };
 }
 
@@ -336,6 +344,14 @@ export class MaviPrefsStore {
   }
   set summaryModel(value: string) {
     this.#state.summaryModel = isValidSummaryModel(value) ? value : MAVI_PREF_DEFAULTS.summaryModel;
+    this.#persist();
+  }
+
+  get autoResumeOnStartup(): boolean {
+    return this.#state.autoResumeOnStartup;
+  }
+  set autoResumeOnStartup(value: boolean) {
+    this.#state.autoResumeOnStartup = Boolean(value);
     this.#persist();
   }
 

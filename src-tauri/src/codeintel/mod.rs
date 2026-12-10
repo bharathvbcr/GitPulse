@@ -8,7 +8,7 @@ use crate::engine::git_cli::validate_repo_git_safe;
 use crate::ipc_error::CommandError;
 use devmap_query::{
     Cancel, NameQueryFilter, Request, ResolutionAvailability, Response, Rung, RungHistogram,
-    ScopeReport, SourceFreshness, StoreQueryEngine,
+    ScopeReport, SourceFreshness, StoreQueryEngine, UnresolvedNamesakes,
 };
 use devmap_resolve::model::ResolvedEdge;
 use devmap_store::{Store, CURRENT_SCHEMA_VERSION};
@@ -141,6 +141,45 @@ pub struct CodeintelEdge {
     pub confidence: f32,
 }
 
+fn is_zero(n: &usize) -> bool {
+    *n == 0
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CodeintelDeadEvidence {
+    pub sites: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub first_path: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub first_byte: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub first_line: Option<u32>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CodeintelDeadCluster {
+    pub cluster_id: u32,
+    pub members: Vec<String>,
+    pub size: usize,
+    pub confidence: f32,
+    pub reason: String,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CodeintelExcludedLanguage {
+    pub language: String,
+    pub not_examined: u64,
+    pub exempt: u64,
+    pub by_reason: std::collections::BTreeMap<String, u64>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CodeintelExcludedPopulation {
+    pub not_examined: u64,
+    pub exempt: u64,
+    pub languages: Vec<CodeintelExcludedLanguage>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CodeintelDeadSymbol {
     pub symbol_name: String,
@@ -148,6 +187,8 @@ pub struct CodeintelDeadSymbol {
     pub confidence: f32,
     pub is_exempt: bool,
     pub exemption_reason: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub evidence: Option<CodeintelDeadEvidence>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -180,10 +221,16 @@ pub struct CodeintelResponse<T> {
     pub items: Vec<T>,
     pub total: u32,
     pub shown: u32,
+    /// Entries withheld by the token budget (`shown + hidden == total`).
+    #[serde(default)]
+    pub hidden: u32,
     pub truncated: bool,
     /// Set when the producer stopped early — distinct from budget truncation.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub walk_incomplete: Option<String>,
+    /// Informative note on a complete answer (distinct from `walk_incomplete`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub note: Option<String>,
     /// What the uncommitted-worktree overlay contributed or could not: symbols recovered
     /// by the fallback scan, an unreadable overlay, or a failed or capped live change
     /// list. Present means the answer is not a plain index read; it is not an early stop.
@@ -192,6 +239,21 @@ pub struct CodeintelResponse<T> {
     /// Population across the resolution ladder before any `min_rung` filter.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub rungs: Option<CodeintelRungHistogram>,
+    /// Abandoned strongly-connected cycles found by `dead_symbols`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dead_clusters: Option<Vec<CodeintelDeadCluster>>,
+    /// Clusters found but omitted by the producer's cluster cap.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub dead_clusters_truncated: usize,
+    /// Reason why `dead_clusters` is absent when the pass refused (e.g. oversized graph).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dead_clusters_incomplete: Option<String>,
+    /// Uncalled symbols spared by visibility or recorded exemptions in `dead_symbols`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub excluded: Option<CodeintelExcludedPopulation>,
+    /// Unresolved call sites naming an `impact` target.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unresolved_namesakes: Option<UnresolvedNamesakes>,
     /// The path, language and kind filters the answer was restricted to, with
     /// the scoped and whole corpus sizes. Absent when nothing was narrowed.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -213,10 +275,17 @@ impl<T> CodeintelResponse<T> {
             items: Vec::new(),
             total: 0,
             shown: 0,
+            hidden: 0,
             truncated: false,
             walk_incomplete: None,
+            note: None,
             overlay_note: None,
             rungs: None,
+            dead_clusters: None,
+            dead_clusters_truncated: 0,
+            dead_clusters_incomplete: None,
+            excluded: None,
+            unresolved_namesakes: None,
             scope: None,
         }
     }
@@ -229,10 +298,17 @@ impl<T> CodeintelResponse<T> {
             items,
             total,
             shown,
+            hidden: total.saturating_sub(shown),
             truncated,
             walk_incomplete: None,
+            note: None,
             overlay_note: None,
             rungs: None,
+            dead_clusters: None,
+            dead_clusters_truncated: 0,
+            dead_clusters_incomplete: None,
+            excluded: None,
+            unresolved_namesakes: None,
             scope: None,
         }
     }
@@ -256,9 +332,9 @@ pub struct CodeintelStatus {
     pub is_fresh: Option<bool>,
     #[serde(default)]
     pub freshness_reason: Option<String>,
-    /// Independent checks; null means this reader could not verify that facet.
-    #[serde(default)]
-    pub source_freshness: Option<bool>,
+    /// Structured 4-field whole-tree freshness object (`fresh`, `generation_id`,
+    /// `reason`, `verified_age_ms`), matching `devmap mcp` and `devmap status --json`.
+    pub source_freshness: SourceFreshness,
     #[serde(default)]
     pub analyzer_freshness: Option<bool>,
     #[serde(default)]
@@ -269,6 +345,24 @@ pub struct CodeintelStatus {
     pub total_symbols: Option<u32>,
     pub total_edges: Option<u32>,
     pub reason: Option<String>,
+    /// True when the store schema is current, a generation exists, and the search index is usable.
+    #[serde(default)]
+    pub query_ready: bool,
+    /// True when the store requires a rebuild (schema-behind or obsolete extraction payload).
+    #[serde(default)]
+    pub rebuild_required: bool,
+    /// True when the store schema differs from `SUPPORTED_STORE_SCHEMA`.
+    #[serde(default)]
+    pub schema_outdated: bool,
+    /// Why the index is degraded or unavailable, or `None` when healthy.
+    #[serde(default)]
+    pub degraded_reason: Option<String>,
+    #[serde(default)]
+    pub coverage_gaps: Option<serde_json::Value>,
+    #[serde(default)]
+    pub quarantined_count: Option<usize>,
+    #[serde(default)]
+    pub resolution_rate: Option<serde_json::Value>,
 }
 
 /// Locates the code intelligence SQLite database for a repository.
@@ -539,30 +633,71 @@ fn require_argument(label: &str, value: &str) -> Result<(), String> {
 /// what crosses the boundary.
 fn from_engine<S, T>(response: Response<S>, map: impl Fn(S) -> T) -> CodeintelResponse<T> {
     let Response {
+        source_freshness,
         items,
-        total,
         shown,
+        hidden,
+        total,
         truncated,
+        tokens_used: _,
         resolution,
         walk_incomplete,
+        note,
         rungs,
-        source_freshness,
+        dead_clusters,
+        dead_clusters_truncated,
+        dead_clusters_incomplete,
+        excluded,
+        unresolved_namesakes,
         scope,
-        ..
     } = response;
     let mut out = match resolution {
         ResolutionAvailability::Unavailable { reason } => CodeintelResponse::unavailable(reason),
-        ResolutionAvailability::Available => CodeintelResponse::ok(
-            items.into_iter().map(map).collect(),
-            total,
-            shown,
-            truncated,
-        ),
+        ResolutionAvailability::Available => {
+            let mut ok = CodeintelResponse::ok(
+                items.into_iter().map(map).collect(),
+                total,
+                shown,
+                truncated,
+            );
+            ok.hidden = hidden;
+            ok
+        }
     };
     out.walk_incomplete = walk_incomplete.and_then(|reason| {
         fold_qualification_reason(std::iter::once(reason), QUALIFICATION_MAX_CHARS)
     });
+    out.note = note;
     out.rungs = rungs.map(CodeintelRungHistogram::from);
+    out.dead_clusters = dead_clusters.map(|clusters| {
+        clusters
+            .into_iter()
+            .map(|c| CodeintelDeadCluster {
+                cluster_id: c.cluster_id,
+                members: c.members,
+                size: c.size,
+                confidence: c.confidence,
+                reason: c.reason,
+            })
+            .collect()
+    });
+    out.dead_clusters_truncated = dead_clusters_truncated;
+    out.dead_clusters_incomplete = dead_clusters_incomplete;
+    out.excluded = excluded.map(|pop| CodeintelExcludedPopulation {
+        not_examined: pop.not_examined,
+        exempt: pop.exempt,
+        languages: pop
+            .languages
+            .into_iter()
+            .map(|lang| CodeintelExcludedLanguage {
+                language: lang.language,
+                not_examined: lang.not_examined,
+                exempt: lang.exempt,
+                by_reason: lang.by_reason,
+            })
+            .collect(),
+    });
+    out.unresolved_namesakes = unresolved_namesakes;
     out.source_freshness = source_freshness;
     out.scope = scope;
     out
@@ -1141,13 +1276,65 @@ pub fn finish_cancellable_query(token: Option<&str>) {
     }
 }
 
+fn status_source_freshness_object(
+    fresh: Option<bool>,
+    generation_id: Option<u32>,
+    reason: Option<&str>,
+) -> SourceFreshness {
+    match (fresh, generation_id) {
+        (Some(true), Some(gen_id)) => SourceFreshness {
+            fresh: Some(true),
+            generation_id: Some(gen_id),
+            reason: None,
+            verified_age_ms: Some(0),
+        },
+        (Some(false), Some(gen_id)) => SourceFreshness {
+            fresh: Some(false),
+            generation_id: Some(gen_id),
+            reason: reason
+                .map(str::to_string)
+                .or_else(|| Some("working tree differs from indexed generation".to_string())),
+            verified_age_ms: Some(0),
+        },
+        (Some(flag), None) => SourceFreshness {
+            fresh: Some(flag),
+            generation_id: None,
+            reason: reason.map(str::to_string),
+            verified_age_ms: Some(0),
+        },
+        (None, gen_id) => SourceFreshness {
+            fresh: None,
+            generation_id: gen_id,
+            reason: reason
+                .map(str::to_string)
+                .or_else(|| Some("source freshness was not verified".to_string())),
+            verified_age_ms: None,
+        },
+    }
+}
+
+fn compute_rebuild_required(degraded: Option<&str>, schema_outdated: bool) -> bool {
+    if schema_outdated {
+        return true;
+    }
+    let Some(reason) = degraded else {
+        return false;
+    };
+    reason.contains("stored extraction payload is obsolete")
+        || reason.contains("run `devmap build` to migrate")
+        || (reason.contains("store schema is") && reason.contains("this binary speaks"))
+}
+
 /// An unavailable status, carrying the path we looked at and why we stopped.
 fn status_unavailable(db_path: String, reason: String) -> CodeintelStatus {
+    let schema_outdated = reason.contains("schema version")
+        || (reason.contains("store schema is") && reason.contains("this binary speaks"));
+    let rebuild_required = compute_rebuild_required(Some(&reason), schema_outdated);
     CodeintelStatus {
         available: false,
         is_fresh: None,
         freshness_reason: Some(reason.clone()),
-        source_freshness: None,
+        source_freshness: SourceFreshness::unverified(reason.clone()),
         analyzer_freshness: None,
         pending_count: None,
         db_path,
@@ -1155,8 +1342,68 @@ fn status_unavailable(db_path: String, reason: String) -> CodeintelStatus {
         total_files: None,
         total_symbols: None,
         total_edges: None,
-        reason: Some(reason),
+        reason: Some(reason.clone()),
+        query_ready: false,
+        rebuild_required,
+        schema_outdated,
+        degraded_reason: Some(reason),
+        coverage_gaps: None,
+        quarantined_count: None,
+        resolution_rate: None,
     }
+}
+
+/// Renders the ten `StoreStatus::coverage_gaps` categories in the exact shape
+/// `devmap-serve` emits from `protocol::coverage_gaps_json`.
+fn coverage_gaps_json(status: &devmap_store::StoreStatus) -> serde_json::Value {
+    let sample = |gap: &devmap_store::CoverageGapSample| {
+        serde_json::json!({
+            "total": gap.total,
+            "shown": gap.shown.len(),
+            "truncated": gap.truncated(),
+            "paths": gap.shown.iter().map(|row| serde_json::json!({
+                "path": row.path,
+                "reason": row.reason,
+            })).collect::<Vec<_>>(),
+        })
+    };
+    let over_limit = {
+        let gap = &status.coverage_gaps.over_limit;
+        serde_json::json!({
+            "total": gap.total,
+            "shown": gap.shown.len(),
+            "truncated": gap.truncated(),
+            "paths": gap.shown.iter().map(|row| {
+                let sizes = devmap_extract::model::DiscoverySkipReason::parse_over_limit(&row.reason);
+                serde_json::json!({
+                    "path": row.path,
+                    "reason": row.reason,
+                    "bytes": sizes.map(|(bytes, _)| bytes),
+                    "limit": sizes.map(|(_, limit)| limit),
+                })
+            }).collect::<Vec<_>>(),
+        })
+    };
+    serde_json::json!({
+        "discovery_refused": sample(&status.coverage_gaps.discovery_refused),
+        "parse_failed": sample(&status.coverage_gaps.parse_failed),
+        "pattern_recovered": sample(&status.coverage_gaps.pattern_recovered),
+        "call_blind": sample(&status.coverage_gaps.call_blind),
+        "import_blind": sample(&status.coverage_gaps.import_blind),
+        "not_parsed": sample(&status.coverage_gaps.not_parsed),
+        "partial_parse": sample(&status.coverage_gaps.partial_parse),
+        "resolution_budget": sample(&status.coverage_gaps.resolution_budget),
+        "over_limit": over_limit,
+        "excluded_by_policy": sample(&status.coverage_gaps.excluded_by_policy),
+    })
+}
+
+fn latest_resolution_rate_json(store: &Store) -> Option<serde_json::Value> {
+    store
+        .latest_resolution_rate()
+        .ok()
+        .flatten()
+        .and_then(|rate| serde_json::to_value(rate).ok())
 }
 
 fn evaluate_zero_copy_status(
@@ -1234,11 +1481,24 @@ pub fn status(repo_path: &str) -> CodeintelStatus {
                 );
             };
 
+            let degraded_reason = summary
+                .degraded_reason
+                .clone()
+                .or_else(|| summary.freshness_reason());
+            let schema_outdated = false;
+            let rebuild_required =
+                compute_rebuild_required(degraded_reason.as_deref(), schema_outdated);
+            let search_index_damaged = store.search_index_damage().ok().flatten().is_some();
+
             CodeintelStatus {
                 available: true,
                 is_fresh: Some(summary.is_fresh()),
                 freshness_reason: summary.freshness_reason(),
-                source_freshness: summary.source_freshness,
+                source_freshness: status_source_freshness_object(
+                    summary.source_freshness,
+                    Some(gen_id),
+                    degraded_reason.as_deref(),
+                ),
                 analyzer_freshness: summary.analyzer_freshness,
                 pending_count: Some(summary.pending_count),
                 db_path: default_db_str,
@@ -1247,6 +1507,13 @@ pub fn status(repo_path: &str) -> CodeintelStatus {
                 total_symbols: u32::try_from(summary.node_count).ok(),
                 total_edges: u32::try_from(summary.edge_count).ok(),
                 reason: None,
+                query_ready: !schema_outdated && !search_index_damaged,
+                rebuild_required,
+                schema_outdated,
+                degraded_reason,
+                coverage_gaps: Some(coverage_gaps_json(&summary)),
+                quarantined_count: Some(summary.quarantined_count),
+                resolution_rate: latest_resolution_rate_json(&store),
             }
         }
         OpenedRepoStore::Stacked {
@@ -1273,12 +1540,23 @@ pub fn status(repo_path: &str) -> CodeintelStatus {
                 && summary.analyzer_freshness == Some(true)
                 && wt_fresh == Some(true)
                 && combined_reason.is_none();
+            let degraded_reason = combined_reason
+                .clone()
+                .or_else(|| summary.degraded_reason.clone());
+            let schema_outdated = false;
+            let rebuild_required =
+                compute_rebuild_required(degraded_reason.as_deref(), schema_outdated);
+            let search_index_damaged = store.search_index_damage().ok().flatten().is_some();
 
             CodeintelStatus {
                 available: true,
                 is_fresh: Some(is_fresh),
                 freshness_reason: combined_reason,
-                source_freshness: wt_fresh,
+                source_freshness: status_source_freshness_object(
+                    wt_fresh,
+                    Some(gen_id),
+                    degraded_reason.as_deref(),
+                ),
                 analyzer_freshness: summary.analyzer_freshness,
                 pending_count: Some(summary.pending_count),
                 db_path: db_str,
@@ -1287,6 +1565,13 @@ pub fn status(repo_path: &str) -> CodeintelStatus {
                 total_symbols: u32::try_from(summary.node_count).ok(),
                 total_edges: u32::try_from(summary.edge_count).ok(),
                 reason: None,
+                query_ready: !schema_outdated && !search_index_damaged,
+                rebuild_required,
+                schema_outdated,
+                degraded_reason,
+                coverage_gaps: Some(coverage_gaps_json(&summary)),
+                quarantined_count: Some(summary.quarantined_count),
+                resolution_rate: latest_resolution_rate_json(&store),
             }
         }
     }
@@ -2014,6 +2299,12 @@ pub fn dead_symbols(
             confidence: dead.confidence,
             is_exempt: dead.is_exempt,
             exemption_reason: dead.exemption_reason,
+            evidence: dead.evidence.map(|ev| CodeintelDeadEvidence {
+                sites: ev.sites,
+                first_path: ev.first_path,
+                first_byte: ev.first_byte,
+                first_line: ev.first_line,
+            }),
         }),
         Err(e) => CodeintelResponse::unavailable(format!("Dead symbols analysis failed: {e}")),
     }
@@ -5168,7 +5459,7 @@ pub(crate) mod tests {
         // Matching source bytes must not carry them to `is_fresh`.
         let repo = freshness_audit_matching_source_fixture();
         let response = status(repo.path().to_str().unwrap());
-        assert_eq!(response.source_freshness, Some(true), "{response:?}");
+        assert_eq!(response.source_freshness.fresh, Some(true), "{response:?}");
         assert_eq!(response.analyzer_freshness, Some(false));
         assert_eq!(response.is_fresh, Some(false));
         assert!(response
@@ -5187,7 +5478,7 @@ pub(crate) mod tests {
         let repo = freshness_audit_matching_source_fixture();
         stamp_current_payload_identity(repo.path());
         let response = status(repo.path().to_str().unwrap());
-        assert_eq!(response.source_freshness, Some(true), "{response:?}");
+        assert_eq!(response.source_freshness.fresh, Some(true), "{response:?}");
         assert_eq!(response.analyzer_freshness, Some(true), "{response:?}");
         assert_eq!(response.is_fresh, Some(true), "{response:?}");
     }
@@ -5200,12 +5491,12 @@ pub(crate) mod tests {
             .enqueue_pending_paths(&["src/caller.rs".to_string()])
             .unwrap();
         let response = status(repo.path().to_str().unwrap());
-        assert_eq!(response.source_freshness, None);
+        assert_eq!(response.source_freshness.fresh, None);
         assert_eq!(response.analyzer_freshness, None);
         assert_eq!(response.is_fresh, Some(false));
         assert!(response.freshness_reason.unwrap().contains("pending"));
         let empty = status(git_repo().path().to_str().unwrap());
-        assert_eq!(empty.source_freshness, None);
+        assert_eq!(empty.source_freshness.fresh, None);
         assert_eq!(empty.analyzer_freshness, None);
         assert!(!empty.available);
     }
@@ -5217,18 +5508,18 @@ pub(crate) mod tests {
         let path = repo.path().join("src/caller.rs");
         for iteration in 0..100 {
             std::fs::write(&path, format!("fn changed_{iteration}() {{}}\n")).unwrap();
-            assert_eq!(status(root).source_freshness, Some(false));
+            assert_eq!(status(root).source_freshness.fresh, Some(false));
             std::fs::write(&path, CALLER_SOURCE).unwrap();
-            assert_eq!(status(root).source_freshness, Some(true));
+            assert_eq!(status(root).source_freshness.fresh, Some(true));
             let new_path = repo.path().join("src/additional.rs");
             std::fs::write(&new_path, "fn added() {}\n").unwrap();
-            assert_eq!(status(root).source_freshness, Some(false));
+            assert_eq!(status(root).source_freshness.fresh, Some(false));
             std::fs::remove_file(new_path).unwrap();
             std::fs::remove_file(&path).unwrap();
-            assert_eq!(status(root).source_freshness, Some(false));
+            assert_eq!(status(root).source_freshness.fresh, Some(false));
             std::fs::write(&path, CALLER_SOURCE).unwrap();
             let current = status(root);
-            assert_eq!(current.source_freshness, Some(true));
+            assert_eq!(current.source_freshness.fresh, Some(true));
             assert_eq!(current.analyzer_freshness, Some(false));
             assert_eq!(current.is_fresh, Some(false));
         }
@@ -5419,6 +5710,88 @@ pub(crate) mod tests {
             "total_symbols was hardcoded None, so the hook renderer's \
              'N symbols across M files' always said zero"
         );
+    }
+
+    #[test]
+    fn status_exposes_all_ten_coverage_gaps_quarantined_count_and_resolution_rate() {
+        let repo = repo_with_one_generation();
+        let root = repo.path().to_string_lossy().to_string();
+
+        // Seed a persisted resolution_rate on the latest generation so we
+        // verify status reads and forwards it verbatim.
+        let conn = rusqlite::Connection::open(map_path(repo.path())).expect("open fixture db");
+        conn.execute(
+            "UPDATE generations SET analysis_json = ?1 WHERE id = 1",
+            [serde_json::json!({
+                "resolution_rate": {
+                    "resolved_sites": 8,
+                    "unresolved_sites": 2,
+                    "explained_sites": 1,
+                    "gross_permille": 800,
+                    "net_permille": 889,
+                    "by_language": {}
+                }
+            })
+            .to_string()],
+        )
+        .expect("seed resolution_rate");
+        conn.close().expect("close fixture db");
+
+        let stat = status(&root);
+        assert!(stat.available, "status refused: {:?}", stat.reason);
+        assert_eq!(stat.quarantined_count, Some(0));
+
+        let gaps = stat
+            .coverage_gaps
+            .as_ref()
+            .expect("coverage_gaps must be populated");
+        for key in [
+            "discovery_refused",
+            "parse_failed",
+            "pattern_recovered",
+            "call_blind",
+            "import_blind",
+            "not_parsed",
+            "partial_parse",
+            "resolution_budget",
+            "over_limit",
+            "excluded_by_policy",
+        ] {
+            let bucket = &gaps[key];
+            assert!(bucket.is_object(), "missing coverage_gaps.{key}: {gaps}");
+            assert!(bucket["total"].is_u64(), "missing total on {key}: {bucket}");
+            assert!(bucket["shown"].is_u64(), "missing shown on {key}: {bucket}");
+            assert!(
+                bucket["truncated"].is_boolean(),
+                "missing truncated on {key}: {bucket}"
+            );
+            assert!(
+                bucket["paths"].is_array(),
+                "missing paths on {key}: {bucket}"
+            );
+        }
+
+        let rate = stat
+            .resolution_rate
+            .as_ref()
+            .expect("resolution_rate must be populated when persisted");
+        assert_eq!(rate["resolved_sites"], 8);
+        assert_eq!(rate["unresolved_sites"], 2);
+
+        // Legacy serialized payloads omitting the new fields must still deserialize.
+        let legacy: CodeintelStatus = serde_json::from_value(serde_json::json!({
+            "available": true,
+            "db_path": "/tmp/devmap.sqlite",
+            "generation_id": 1,
+            "total_files": 1,
+            "total_symbols": 2,
+            "total_edges": 1,
+            "reason": null
+        }))
+        .expect("legacy CodeintelStatus JSON must deserialize cleanly");
+        assert!(legacy.coverage_gaps.is_none());
+        assert!(legacy.quarantined_count.is_none());
+        assert!(legacy.resolution_rate.is_none());
     }
 
     /// The file count falls back rather than attributing another build's number.

@@ -928,6 +928,30 @@ jobs:
           echo "args=$args" >> "$GITHUB_OUTPUT"
           echo "cargo_args=$cargo_args" >> "$GITHUB_OUTPUT"
 
+      # Tauri CLI 2.x unconditionally passes `--bins` to Cargo, so pre-building
+      # headless binaries before `tauri build` would overwrite them with `gui`
+      # builds. Passing a `beforeBundleCommand` config overlay rebuilds the four
+      # headless binaries with `--no-default-features --locked` after `cargo build`
+      # completes and immediately before bundling, keeping GUI crates and window
+      # runtime symbols out of the shipped companion binaries.
+      - name: Configure Headless Pre-Bundle Build
+        id: headless_config
+        shell: bash
+        run: |
+          set -euo pipefail
+          cfg="$(node --input-type=commonjs -e '
+            const fs = require("node:fs");
+            const path = require("node:path");
+            const file = path.join(process.env.RUNNER_TEMP, "tauri-headless-before-bundle.json");
+            fs.writeFileSync(file, JSON.stringify({
+              build: {
+                beforeBundleCommand: "cargo build --manifest-path src-tauri/Cargo.toml --release --locked --no-default-features --bin wayloded --bin waylode-mcp --bin waylode-hook --bin waylode-ptyd"
+              }
+            }));
+            process.stdout.write(file);
+          ')"
+          echo "path=$cfg" >> "$GITHUB_OUTPUT"
+
       # Compile/bundle matrix runs read-only with no GitHub release token or
       # releaseId; installers are staged as workflow artifacts and uploaded
       # solely by the downstream publish job.
@@ -950,7 +974,10 @@ jobs:
           uploadUpdaterSignatures: false
           # `--` hands the rest to cargo: the shipping build resolves exactly
           # the committed Cargo.lock, not whatever it would resolve today.
-          args: ${{ matrix.args }} ${{ steps.bundle_args.outputs.args }} --config ${{ steps.sidecar_config.outputs.config }} -- --locked ${{ steps.bundle_args.outputs.cargo_args }}
+          # `--config` runs `beforeBundleCommand` after `cargo build` so the
+          # four headless binaries are rebuilt without `gui` before bundling.
+          # The sidecar `--config` adds the bundled DevCouncil binaries.
+          args: ${{ matrix.args }} --config "${{ steps.headless_config.outputs.path }}" ${{ steps.bundle_args.outputs.args }} --config ${{ steps.sidecar_config.outputs.config }} -- --locked --bin waylode ${{ steps.bundle_args.outputs.cargo_args }}
 
       - name: Installer Names Match The Release Manifest
         shell: bash
@@ -1098,6 +1125,30 @@ jobs:
           echo "args=$args" >> "$GITHUB_OUTPUT"
           echo "cargo_args=$cargo_args" >> "$GITHUB_OUTPUT"
 
+      # Tauri CLI 2.x unconditionally passes `--bins` to Cargo, so pre-building
+      # headless binaries before `tauri build` would overwrite them with `gui`
+      # builds. Passing a `beforeBundleCommand` config overlay rebuilds the four
+      # headless binaries with `--no-default-features --locked` after `cargo build`
+      # completes and immediately before bundling, keeping GUI crates and window
+      # runtime symbols out of the shipped companion binaries.
+      - name: Configure Headless Pre-Bundle Build
+        id: headless_config
+        shell: bash
+        run: |
+          set -euo pipefail
+          cfg="$(node --input-type=commonjs -e '
+            const fs = require("node:fs");
+            const path = require("node:path");
+            const file = path.join(process.env.RUNNER_TEMP, "tauri-headless-before-bundle.json");
+            fs.writeFileSync(file, JSON.stringify({
+              build: {
+                beforeBundleCommand: "cargo build --manifest-path src-tauri/Cargo.toml --release --locked --no-default-features --bin wayloded --bin waylode-mcp --bin waylode-hook --bin waylode-ptyd"
+              }
+            }));
+            process.stdout.write(file);
+          ')"
+          echo "path=$cfg" >> "$GITHUB_OUTPUT"
+
       - name: Azure OIDC Login
         uses: azure/login@a641126d1b8aa4d1fa005f4f92df94a3a4c4c906 # v3.1.0
         with:
@@ -1160,7 +1211,7 @@ jobs:
         with:
           uploadUpdaterJson: false
           uploadUpdaterSignatures: false
-          args: ${{ matrix.args }} ${{ steps.bundle_args.outputs.args }} --config ${{ steps.sidecar_config.outputs.config }} -- --locked ${{ steps.bundle_args.outputs.cargo_args }}
+          args: ${{ matrix.args }} --config "${{ steps.headless_config.outputs.path }}" ${{ steps.bundle_args.outputs.args }} --config ${{ steps.sidecar_config.outputs.config }} -- --locked --bin waylode ${{ steps.bundle_args.outputs.cargo_args }}
 
       - name: Installer Names Match The Release Manifest
         shell: bash
@@ -1497,7 +1548,11 @@ jobs:
           TRIPLE: ${{ matrix.triple }}
         run: |
           set -euo pipefail
-          bun tauri build --target "$TRIPLE" --no-bundle --config '{"build":{"beforeBuildCommand":""}}' -- --locked
+          # Tauri CLI 2.x passes `--bins` to Cargo, so run `tauri build --no-bundle`
+          # first and then rebuild the four headless binaries with `--no-default-features`
+          # so the staged companion binaries stay free of GUI crates and symbols.
+          bun tauri build --target "$TRIPLE" --no-bundle --config '{"build":{"beforeBuildCommand":""}}' -- --locked --bin waylode
+          cargo build --manifest-path src-tauri/Cargo.toml --release --target "$TRIPLE" --locked --no-default-features --bin wayloded --bin waylode-mcp --bin waylode-hook --bin waylode-ptyd
 
       - name: Confirm The Build Did Not Rebuild The Frontend
         run: |

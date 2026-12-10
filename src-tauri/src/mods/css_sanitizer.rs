@@ -1,9 +1,18 @@
+use cssparser::{ParseError, Parser, Token};
+
 pub const MAX_MOD_CSS_BYTES: usize = 64 * 1024;
+pub const MAX_SANITIZED_CSS_BYTES: usize = 64 * 1024;
+pub const MAX_MOD_CSS_RULES: usize = 256;
+pub const MAX_SELECTOR_COST: usize = 16;
+pub const MAX_COMBINATOR_DEPTH: usize = 3;
+pub const MAX_MOD_SELECTOR_COST: usize = 1024;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CssSanitizeResult {
     pub css: String,
     pub warnings: Vec<String>,
+    pub rule_count: usize,
+    pub total_selector_cost: usize,
 }
 
 /// Index just past the string literal that opens at `bytes[start]` (a quote).
@@ -167,108 +176,343 @@ const NTH_FUNCTIONS: &[&str] = &[
     "nth-last-of-type",
 ];
 
-/// Why a selector may not be written by a mod, or None. Every selector that
-/// passes is then prefixed with the moddable root unconditionally, so what is
-/// refused here is whatever could still escape the prefix or reach a recovery
-/// door (Settings, the command palette, the alert strip, a dialog).
-fn selector_refusal(sel: &str) -> Option<String> {
+const COST_SIMPLE_SELECTOR: usize = 1;
+const COST_DESCENDANT_COMBINATOR: usize = 3;
+const COST_EXPLICIT_COMBINATOR: usize = 2;
+const COST_ATTRIBUTE_SELECTOR: usize = 4;
+const COST_NTH_PSEUDO: usize = 4;
+const COST_PSEUDO: usize = 1;
+
+/// Validates an attribute selector's inner `[ ... ]` tokens using `cssparser`.
+/// Substring and prefix attribute matches (`*=`, `^=`, `$=`, `~=`, `|=`) are
+/// refused; only attribute presence (`[attr]`) or exact `=` match (`[attr=val]`)
+/// are allowed.
+fn validate_attribute_block(parser: &mut Parser<'_>) -> Result<(), String> {
+    let mut saw_name = false;
+    let mut saw_eq = false;
+    let mut saw_value = false;
+
+    while !parser.is_exhausted() {
+        let tok = parser
+            .next()
+            .map_err(|_| "malformed attribute selector".to_string())?;
+        match tok {
+            Token::Ident(name) => {
+                let lower = name.to_ascii_lowercase();
+                if PROTECTED_SELECTOR_TOKENS.iter().any(|p| lower.contains(p)) {
+                    return Err(
+                        "targets a protected root, dialog, palette, settings, alert or supervision surface"
+                            .into(),
+                    );
+                }
+                if !saw_name {
+                    saw_name = true;
+                } else if saw_eq && !saw_value {
+                    saw_value = true;
+                } else {
+                    return Err("malformed attribute selector".into());
+                }
+            }
+            Token::Delim('=') => {
+                if !saw_name || saw_eq {
+                    return Err("malformed attribute selector".into());
+                }
+                saw_eq = true;
+            }
+            Token::SubstringMatch => {
+                return Err("the attribute operator *= is not allowed".into());
+            }
+            Token::PrefixMatch => {
+                return Err("the attribute operator ^= is not allowed".into());
+            }
+            Token::SuffixMatch => {
+                return Err("the attribute operator $= is not allowed".into());
+            }
+            Token::IncludeMatch => {
+                return Err("the attribute operator ~= is not allowed".into());
+            }
+            Token::DashMatch => {
+                return Err("the attribute operator |= is not allowed".into());
+            }
+            _ => return Err("unsupported token in attribute selector".into()),
+        }
+    }
+
+    if !saw_name || (saw_eq && !saw_value) {
+        return Err("malformed attribute selector".into());
+    }
+    Ok(())
+}
+
+/// Parses and scores a single selector with `cssparser`. Returns the selector's
+/// matching cost, or a refusal reason if the selector violates security guards,
+/// uses a universal `*` selector, exceeds `MAX_COMBINATOR_DEPTH`, or exceeds
+/// `MAX_SELECTOR_COST`.
+pub fn analyze_selector(sel: &str) -> Result<usize, String> {
     if sel.contains('"') || sel.contains('\'') || sel.contains('\\') || sel.contains('/') {
-        return Some("quotes, escapes and comments are not allowed in a selector".into());
+        return Err("quotes, escapes and comments are not allowed in a selector".into());
     }
     if sel.contains('{') || sel.contains('}') || sel.contains(';') || sel.contains('@') {
-        return Some("a selector may not contain { } ; or @".into());
+        return Err("a selector may not contain { } ; or @".into());
     }
+
     let lower = normalized_for_inspection(sel);
     let compact: String = lower.chars().filter(|c| !c.is_whitespace()).collect();
-    if compact.starts_with(['>', '+', '~', '|']) {
-        return Some("a selector may not start with a combinator".into());
-    }
-    if compact.starts_with('*') {
-        return Some("a selector may not start with *".into());
-    }
-    for token in compact.split(|c: char| !(c.is_ascii_alphanumeric() || c == '-' || c == '_')) {
-        if matches!(token, "html" | "body" | "head") {
-            return Some(format!("a selector may not name <{token}>"));
-        }
-    }
-    // Substring and prefix attribute matches could aim at a protected surface
-    // without naming it (`[class*=sett]`); only exact `=` matches remain.
-    for operator in ["*=", "^=", "$=", "~=", "|="] {
-        if compact.contains(operator) {
-            return Some(format!("the attribute operator {operator} is not allowed"));
-        }
-    }
-    // Pseudo-elements: only ::before, ::after, ::placeholder and ::selection.
-    // Vendor ones (::-webkit-*, ::-moz-*) reach into native widgets, and the
-    // single-colon legacy spellings are refused so the guard below has one
-    // shape to place.
-    if compact.contains(":-") {
-        return Some("vendor-prefixed pseudo-classes and elements are not allowed".into());
-    }
-    for legacy in [":before", ":after", ":first-line", ":first-letter"] {
-        for (at, _) in compact.match_indices(legacy) {
-            if !compact[..at].ends_with(':') {
-                return Some(format!("{legacy} is not allowed; write the :: form"));
-            }
-        }
-    }
-    for (at, _) in compact.match_indices("::") {
-        let name: String = compact[at + 2..]
-            .chars()
-            .take_while(|c| c.is_ascii_alphanumeric() || *c == '-')
-            .collect();
-        if !matches!(
-            name.as_str(),
-            "before" | "after" | "placeholder" | "selection"
-        ) {
-            return Some(format!("the pseudo-element ::{name} is not allowed"));
-        }
-    }
-    for pseudo in FORBIDDEN_PSEUDOS {
-        if compact.contains(pseudo) {
-            return Some(format!("{pseudo}(…) is not allowed in a selector"));
-        }
-    }
     for token in PROTECTED_SELECTOR_TOKENS {
         if compact.contains(token) {
-            return Some(
+            return Err(
                 "targets a protected root, dialog, palette, settings, alert or supervision surface"
                     .into(),
             );
         }
     }
-    // Parentheses are allowed only for the structural :nth-*(an+b) functions.
-    let chars: Vec<char> = compact.chars().collect();
-    let mut i = 0;
-    while i < chars.len() {
-        match chars[i] {
-            '(' => {
-                let before: String = chars[..i].iter().collect();
-                let name = before
-                    .rsplit(|c: char| !(c.is_ascii_alphanumeric() || c == '-'))
-                    .next()
-                    .unwrap_or("");
-                let Some(close) = chars[i..].iter().position(|c| *c == ')') else {
-                    return Some("unbalanced parenthesis in selector".into());
-                };
-                let inner: String = chars[i + 1..i + close].iter().collect();
-                let ok = NTH_FUNCTIONS.contains(&name)
-                    && !inner.is_empty()
-                    && inner
-                        .chars()
-                        .all(|c| c.is_ascii_digit() || "n+-".contains(c))
-                    || NTH_FUNCTIONS.contains(&name) && matches!(inner.as_str(), "odd" | "even");
-                if !ok {
-                    return Some("only :nth-*(an+b) may take arguments in a selector".into());
-                }
-                i += close;
+
+    let mut parser = Parser::new(sel);
+
+    let mut cost: usize = 0;
+    let mut combinator_depth: usize = 0;
+    let mut has_any_compound = false;
+    let mut saw_whitespace_since_compound = false;
+    let mut pending_combinator: Option<char> = None;
+
+    let account_combinator = |has_any: &mut bool,
+                              saw_ws: &mut bool,
+                              pending: &mut Option<char>,
+                              depth: &mut usize,
+                              total_cost: &mut usize|
+     -> Result<(), String> {
+        if *has_any {
+            if pending.is_some() {
+                *pending = None;
+                *saw_ws = false;
+            } else if *saw_ws {
+                *depth += 1;
+                *total_cost += COST_DESCENDANT_COMBINATOR;
+                *saw_ws = false;
             }
-            ')' => return Some("unbalanced parenthesis in selector".into()),
-            _ => {}
         }
-        i += 1;
+        *has_any = true;
+        Ok(())
+    };
+
+    while !parser.is_exhausted() {
+        let tok = match parser.next_including_whitespace() {
+            Ok(t) => t.clone(),
+            Err(_) => break,
+        };
+        match tok {
+            Token::WhiteSpace(_) => {
+                if has_any_compound && pending_combinator.is_none() {
+                    saw_whitespace_since_compound = true;
+                }
+            }
+            Token::Delim('*') => {
+                return Err("universal selector '*' is not allowed".into());
+            }
+            Token::Delim('|') => {
+                return Err("namespace combinator '|' is not allowed".into());
+            }
+            Token::Delim(c @ ('>' | '+' | '~')) => {
+                if !has_any_compound {
+                    return Err("a selector may not start with a combinator".into());
+                }
+                if pending_combinator.is_some() {
+                    return Err("consecutive combinators are not allowed in a selector".into());
+                }
+                pending_combinator = Some(c);
+                saw_whitespace_since_compound = false;
+                combinator_depth += 1;
+                cost += COST_EXPLICIT_COMBINATOR;
+            }
+            Token::Delim('.') => {
+                account_combinator(
+                    &mut has_any_compound,
+                    &mut saw_whitespace_since_compound,
+                    &mut pending_combinator,
+                    &mut combinator_depth,
+                    &mut cost,
+                )?;
+                match parser.next_including_whitespace() {
+                    Ok(Token::Ident(class_name)) => {
+                        let lower_name = class_name.to_ascii_lowercase();
+                        if matches!(lower_name.as_str(), "html" | "body" | "head") {
+                            return Err(format!("a selector may not name <{lower_name}>"));
+                        }
+                        cost += COST_SIMPLE_SELECTOR;
+                    }
+                    _ => return Err("expected class name after '.'".into()),
+                }
+            }
+            Token::Ident(ident) => {
+                let lower_name = ident.to_ascii_lowercase();
+                if matches!(lower_name.as_str(), "html" | "body" | "head") {
+                    return Err(format!("a selector may not name <{lower_name}>"));
+                }
+                account_combinator(
+                    &mut has_any_compound,
+                    &mut saw_whitespace_since_compound,
+                    &mut pending_combinator,
+                    &mut combinator_depth,
+                    &mut cost,
+                )?;
+                cost += COST_SIMPLE_SELECTOR;
+            }
+            Token::IDHash(id) | Token::Hash(id) => {
+                let lower_id = id.to_ascii_lowercase();
+                if matches!(lower_id.as_str(), "html" | "body" | "head") {
+                    return Err(format!("a selector may not name <{lower_id}>"));
+                }
+                account_combinator(
+                    &mut has_any_compound,
+                    &mut saw_whitespace_since_compound,
+                    &mut pending_combinator,
+                    &mut combinator_depth,
+                    &mut cost,
+                )?;
+                cost += COST_SIMPLE_SELECTOR;
+            }
+            Token::SquareBracketBlock => {
+                account_combinator(
+                    &mut has_any_compound,
+                    &mut saw_whitespace_since_compound,
+                    &mut pending_combinator,
+                    &mut combinator_depth,
+                    &mut cost,
+                )?;
+                let attr_res: Result<(), ParseError<String>> =
+                    parser.parse_nested_block(|nested| {
+                        validate_attribute_block(nested).map_err(ParseError::custom)
+                    });
+                if let Err(err) = attr_res {
+                    return Err(match err.kind {
+                        cssparser::ParseErrorKind::Custom(msg) => msg,
+                        _ => "malformed attribute selector".into(),
+                    });
+                }
+                cost += COST_ATTRIBUTE_SELECTOR;
+            }
+            Token::Colon => {
+                account_combinator(
+                    &mut has_any_compound,
+                    &mut saw_whitespace_since_compound,
+                    &mut pending_combinator,
+                    &mut combinator_depth,
+                    &mut cost,
+                )?;
+                let next_tok = parser
+                    .next_including_whitespace()
+                    .map_err(|_| "expected pseudo-class or pseudo-element after ':'".to_string())?
+                    .clone();
+                match next_tok {
+                    Token::Colon => {
+                        let pe_tok = parser
+                            .next_including_whitespace()
+                            .map_err(|_| "expected pseudo-element name after '::'".to_string())?
+                            .clone();
+                        match pe_tok {
+                            Token::Ident(name) => {
+                                let lower_name = name.to_ascii_lowercase();
+                                if lower_name.starts_with('-') {
+                                    return Err(
+                                        "vendor-prefixed pseudo-classes and elements are not allowed"
+                                            .into(),
+                                    );
+                                }
+                                if !matches!(
+                                    lower_name.as_str(),
+                                    "before" | "after" | "placeholder" | "selection"
+                                ) {
+                                    return Err(format!(
+                                        "the pseudo-element ::{lower_name} is not allowed"
+                                    ));
+                                }
+                                cost += COST_PSEUDO;
+                            }
+                            Token::Function(name) => {
+                                let lower_name = name.to_ascii_lowercase();
+                                return Err(format!(
+                                    "the pseudo-element ::{lower_name} is not allowed"
+                                ));
+                            }
+                            _ => return Err("malformed pseudo-element".into()),
+                        }
+                    }
+                    Token::Ident(name) => {
+                        let lower_name = name.to_ascii_lowercase();
+                        if lower_name.starts_with('-') {
+                            return Err(
+                                "vendor-prefixed pseudo-classes and elements are not allowed"
+                                    .into(),
+                            );
+                        }
+                        if matches!(
+                            lower_name.as_str(),
+                            "before" | "after" | "first-line" | "first-letter"
+                        ) {
+                            return Err(format!(":{lower_name} is not allowed; write the :: form"));
+                        }
+                        let with_colon = format!(":{lower_name}");
+                        if FORBIDDEN_PSEUDOS.contains(&with_colon.as_str()) {
+                            return Err(format!("{with_colon}(…) is not allowed in a selector"));
+                        }
+                        cost += COST_PSEUDO;
+                    }
+                    Token::Function(name) => {
+                        let lower_name = name.to_ascii_lowercase();
+                        if lower_name.starts_with('-') {
+                            return Err(
+                                "vendor-prefixed pseudo-classes and elements are not allowed"
+                                    .into(),
+                            );
+                        }
+                        let with_colon = format!(":{lower_name}");
+                        if FORBIDDEN_PSEUDOS.contains(&with_colon.as_str()) {
+                            return Err(format!("{with_colon}(…) is not allowed in a selector"));
+                        }
+                        if !NTH_FUNCTIONS.contains(&lower_name.as_str()) {
+                            return Err("only :nth-*(an+b) may take arguments in a selector".into());
+                        }
+                        let nth_res: Result<(), ParseError<()>> =
+                            parser.parse_nested_block(|nested| {
+                                cssparser::parse_nth(nested)?;
+                                nested.expect_exhausted()?;
+                                Ok(())
+                            });
+                        if nth_res.is_err() {
+                            return Err("only :nth-*(an+b) may take arguments in a selector".into());
+                        }
+                        cost += COST_NTH_PSEUDO;
+                    }
+                    _ => return Err("malformed pseudo-class".into()),
+                }
+            }
+            Token::Comma => {
+                return Err("unexpected comma inside single selector".into());
+            }
+            _ => {
+                return Err("unsupported token in selector".into());
+            }
+        }
     }
-    None
+
+    if !has_any_compound {
+        return Err("empty selector".into());
+    }
+    if pending_combinator.is_some() {
+        return Err("a selector may not end with a combinator".into());
+    }
+    if combinator_depth > MAX_COMBINATOR_DEPTH {
+        return Err(format!(
+            "combinator depth {combinator_depth} exceeds maximum of {MAX_COMBINATOR_DEPTH}"
+        ));
+    }
+    if cost > MAX_SELECTOR_COST {
+        return Err(format!(
+            "selector cost {cost} exceeds maximum of {MAX_SELECTOR_COST}"
+        ));
+    }
+
+    Ok(cost)
 }
 
 /// Appends a guard so the selector's subject is never a recovery door
@@ -282,16 +526,54 @@ fn guard_protected(selector: &str) -> String {
     }
 }
 
-fn scope_selector_list(selectors: &str) -> Result<String, String> {
+/// Splits a selector list on top-level commas (outside `(...)` and `[...]`).
+fn split_selector_list(selectors: &str) -> Result<Vec<&str>, String> {
+    let mut parts = Vec::new();
+    let mut paren_depth: usize = 0;
+    let mut bracket_depth: usize = 0;
+    let mut start = 0;
+    for (i, ch) in selectors.char_indices() {
+        match ch {
+            '(' => paren_depth += 1,
+            ')' => {
+                paren_depth = paren_depth
+                    .checked_sub(1)
+                    .ok_or_else(|| "unbalanced parenthesis in selector".to_string())?;
+            }
+            '[' => bracket_depth += 1,
+            ']' => {
+                bracket_depth = bracket_depth
+                    .checked_sub(1)
+                    .ok_or_else(|| "unbalanced bracket in selector".to_string())?;
+            }
+            ',' if paren_depth == 0 && bracket_depth == 0 => {
+                parts.push(&selectors[start..i]);
+                start = i + 1;
+            }
+            _ => {}
+        }
+    }
+    if paren_depth != 0 {
+        return Err("unbalanced parenthesis in selector".into());
+    }
+    if bracket_depth != 0 {
+        return Err("unbalanced bracket in selector".into());
+    }
+    parts.push(&selectors[start..]);
+    Ok(parts)
+}
+
+fn scope_selector_list(selectors: &str) -> Result<(String, usize), String> {
     let mut scoped = Vec::new();
-    for part in selectors.split(',') {
+    let mut total_cost = 0usize;
+    for part in split_selector_list(selectors)? {
         let trimmed = part.trim();
         if trimmed.is_empty() {
             continue;
         }
-        if let Some(reason) = selector_refusal(trimmed) {
-            return Err(format!("Selector '{trimmed}' refused: {reason}"));
-        }
+        let cost = analyze_selector(trimmed)
+            .map_err(|reason| format!("Selector '{trimmed}' refused: {reason}"))?;
+        total_cost = total_cost.saturating_add(cost);
         scoped.push(format!(
             "[data-waylode-moddable=\"true\"] {}",
             guard_protected(trimmed)
@@ -300,7 +582,7 @@ fn scope_selector_list(selectors: &str) -> Result<String, String> {
     if scoped.is_empty() {
         return Err("Empty selector list".into());
     }
-    Ok(scoped.join(", "))
+    Ok((scoped.join(", "), total_cost))
 }
 
 /// Splits declarations on \`;\` outside strings. A string holding \`;\`, and a
@@ -334,10 +616,11 @@ fn split_declarations(body: &str) -> Result<Vec<&str>, String> {
     Ok(parts)
 }
 
-/// The only custom properties a mod may read with `var()`: the app's theme
-/// tokens (colours and radii). A mod may not define a custom property of its
-/// own, so `--h: none; display: var(--h)` has nothing to smuggle through.
-pub const ALLOWED_VAR_TOKENS: &[&str] = &[
+/// Raw RGB triplet tokens (`r g b`) from `src/app.css`. Because they expand to
+/// bare numeric channels rather than a complete CSS color, mods may only use
+/// them inside `rgb(var(--c-*))`, `rgb(var(--c-*) / <alpha>)`, or
+/// `rgba(var(--c-*), <alpha>)`.
+pub const ALLOWED_RGB_TRIPLET_TOKENS: &[&str] = &[
     "--c-bg",
     "--c-surface",
     "--c-surface-hover",
@@ -348,10 +631,45 @@ pub const ALLOWED_VAR_TOKENS: &[&str] = &[
     "--c-text-muted",
     "--c-text-faint",
     "--c-danger",
+    "--c-on-danger",
     "--c-ok",
+    "--c-on-ok",
     "--c-warn",
+    "--c-on-warn",
     "--c-info",
+    "--c-on-info",
     "--c-unknown",
+    "--c-on-unknown",
+];
+
+/// Full semantic color tokens (`rgb(var(--c-*))`) from `src/app.css` `@theme`.
+/// These expand to ready-to-use CSS colors and may be referenced directly via
+/// `var(--color-*)` in color properties.
+pub const ALLOWED_COLOR_VAR_TOKENS: &[&str] = &[
+    "--color-background",
+    "--color-surface",
+    "--color-surfaceHover",
+    "--color-border",
+    "--color-accent",
+    "--color-textPrimary",
+    "--color-textMuted",
+    "--color-faint",
+    "--color-onAccent",
+    "--color-ok",
+    "--color-onOk",
+    "--color-warn",
+    "--color-onWarn",
+    "--color-danger",
+    "--color-onDanger",
+    "--color-info",
+    "--color-onInfo",
+    "--color-unknown",
+    "--color-onUnknown",
+];
+
+/// Theme radius length tokens. Only these may be referenced via `var()` in
+/// length properties so color tokens cannot be passed where lengths are expected.
+pub const ALLOWED_LENGTH_VAR_TOKENS: &[&str] = &[
     "--gp-r-xs",
     "--gp-r-sm",
     "--gp-r-md",
@@ -359,6 +677,31 @@ pub const ALLOWED_VAR_TOKENS: &[&str] = &[
     "--gp-r-xl",
     "--gp-r-full",
 ];
+
+fn semantic_color_alias_for_triplet(triplet: &str) -> Option<&'static str> {
+    match triplet {
+        "--c-bg" => Some("--color-background"),
+        "--c-surface" => Some("--color-surface"),
+        "--c-surface-hover" => Some("--color-surfaceHover"),
+        "--c-border" => Some("--color-border"),
+        "--c-accent" => Some("--color-accent"),
+        "--c-text" => Some("--color-textPrimary"),
+        "--c-text-muted" => Some("--color-textMuted"),
+        "--c-text-faint" => Some("--color-faint"),
+        "--c-on-accent" => Some("--color-onAccent"),
+        "--c-ok" => Some("--color-ok"),
+        "--c-on-ok" => Some("--color-onOk"),
+        "--c-warn" => Some("--color-warn"),
+        "--c-on-warn" => Some("--color-onWarn"),
+        "--c-danger" => Some("--color-danger"),
+        "--c-on-danger" => Some("--color-onDanger"),
+        "--c-info" => Some("--color-info"),
+        "--c-on-info" => Some("--color-onInfo"),
+        "--c-unknown" => Some("--color-unknown"),
+        "--c-on-unknown" => Some("--color-onUnknown"),
+        _ => None,
+    }
+}
 
 const MAX_AT_RULE_DEPTH: usize = 3;
 const MAX_BRACE_DEPTH: usize = 16;
@@ -677,16 +1020,68 @@ fn split_number(tok: &str) -> Option<(f32, &str)> {
     n.is_finite().then_some((n, &tok[end..]))
 }
 
-/// `var(--token)` or `var(--token, fallback)`: the token's name and the fallback.
-fn parse_var(s: &str) -> Option<(&str, Option<&str>)> {
+/// `var(--token)` or `var(--token, fallback)`: returns the canonical token name
+/// from `allowed` and the optional fallback.
+fn parse_var_in<'a>(
+    s: &'a str,
+    allowed: &[&'static str],
+) -> Option<(&'static str, Option<&'a str>)> {
     let inner = s.strip_prefix("var(")?.strip_suffix(')')?;
     let (name, fallback) = match inner.split_once(',') {
         Some((n, f)) => (n.trim(), Some(f.trim())),
         None => (inner.trim(), None),
     };
-    ALLOWED_VAR_TOKENS
-        .contains(&name)
-        .then_some((name, fallback))
+    let canonical = allowed
+        .iter()
+        .copied()
+        .find(|t| t.eq_ignore_ascii_case(name))?;
+    Some((canonical, fallback))
+}
+
+fn alpha_token_ok(tok: &str) -> bool {
+    // "none" is not accepted: rgb(0 0 0 / none) is a zero alpha.
+    split_number(tok)
+        .is_some_and(|(n, unit)| (0.0..=1000.0).contains(&n) && matches!(unit, "" | "%"))
+}
+
+fn rgb_triplet_fallback_ok(fallback: &str) -> bool {
+    if fallback.contains(['(', ')']) {
+        return false;
+    }
+    let toks: Vec<&str> = fallback.split_whitespace().collect();
+    toks.len() == 3
+        && toks.iter().all(|t| {
+            split_number(t).is_some_and(|(n, unit)| n.abs() <= 1000.0 && matches!(unit, "" | "%"))
+        })
+}
+
+/// Parses `var(--c-*)`, `var(--c-*) / <alpha>`, or `var(--c-*), <alpha>` inside
+/// `rgb(...)` / `rgba(...)`. Returns the triplet token name and optional alpha token.
+fn parse_rgb_var_args(inner: &str) -> Option<(&'static str, Option<&str>)> {
+    let inner = inner.trim();
+    let slash_parts = split_top_level(inner, '/')?;
+    let (var_part, alpha_part) = match slash_parts.as_slice() {
+        [only] => {
+            let comma_parts = split_top_level(only.trim(), ',')?;
+            match comma_parts.as_slice() {
+                [v] => (v.trim(), None),
+                [v, a] => (v.trim(), Some(a.trim())),
+                _ => return None,
+            }
+        }
+        [v, a] => (v.trim(), Some(a.trim())),
+        _ => return None,
+    };
+    let (token, fallback) = parse_var_in(var_part, ALLOWED_RGB_TRIPLET_TOKENS)?;
+    if !fallback.is_none_or(rgb_triplet_fallback_ok) {
+        return None;
+    }
+    if let Some(alpha) = alpha_part {
+        if !alpha_token_ok(alpha) {
+            return None;
+        }
+    }
+    Some((token, alpha_part))
 }
 
 fn color_args_ok(inner: &str) -> bool {
@@ -706,9 +1101,11 @@ fn color_args_ok(inner: &str) -> bool {
         })
 }
 
-/// The colour grammar: hex, a named colour, rgb()/rgba()/hsl()/hsla()/oklch()
-/// with plain numeric arguments, or a theme token (with an optional colour
-/// fallback). Nothing else, so no calc(), env(), attr() or url().
+/// The colour grammar: hex, a named colour, rgb()/rgba() with plain numeric
+/// arguments or an allowlisted `--c-*` RGB triplet token (with optional alpha),
+/// hsl()/hsla()/oklch() with plain numeric arguments, or a semantic `--color-*`
+/// token (with an optional colour fallback). Nothing else, so no calc(), env(),
+/// attr() or url().
 fn valid_color(s: &str, depth: usize) -> bool {
     let s = s.trim();
     if s.is_empty() || depth > MAX_VALUE_DEPTH {
@@ -727,9 +1124,10 @@ fn valid_color(s: &str, depth: usize) -> bool {
         return false;
     };
     match &s[..open] {
-        "var" => parse_var(s)
+        "var" => parse_var_in(s, ALLOWED_COLOR_VAR_TOKENS)
             .is_some_and(|(_, fallback)| fallback.is_none_or(|f| valid_color(f, depth + 1))),
-        "rgb" | "rgba" | "hsl" | "hsla" | "oklch" => color_args_ok(inner),
+        "rgb" | "rgba" => color_args_ok(inner) || parse_rgb_var_args(inner).is_some(),
+        "hsl" | "hsla" | "oklch" => color_args_ok(inner),
         _ => false,
     }
 }
@@ -751,7 +1149,14 @@ fn color_alpha(s: &str) -> Option<f32> {
             _ => None,
         };
     }
-    let inner = s.split_once('(')?.1.strip_suffix(')')?;
+    let (func, rest) = s.split_once('(')?;
+    let inner = rest.strip_suffix(')')?;
+    if matches!(func, "rgb" | "rgba") {
+        if let Some((_, alpha)) = parse_rgb_var_args(inner) {
+            let (n, unit) = split_number(alpha?)?;
+            return Some(if unit == "%" { n / 100.0 } else { n });
+        }
+    }
     let toks: Vec<&str> = inner
         .split(|c: char| c == ',' || c == '/' || c.is_whitespace())
         .filter(|t| !t.is_empty())
@@ -770,10 +1175,11 @@ fn visible_text_color(s: &str) -> bool {
 
 /// A length with a unit (or a bare 0), within a sane bound. The bound is in px;
 /// em, rem and ch get an eighth of it, a percentage is capped at 50 and only
-/// where `allow_pct`. A theme token is accepted as a length too.
+/// where `allow_pct`. Only `--gp-r-*` radius tokens are accepted via `var()`.
 fn length_ok(tok: &str, signed: bool, max_px: f32, allow_pct: bool) -> bool {
     if tok.starts_with("var(") {
-        return parse_var(tok).is_some_and(|(_, fallback)| fallback.is_none());
+        return parse_var_in(tok, ALLOWED_LENGTH_VAR_TOKENS)
+            .is_some_and(|(_, fallback)| fallback.is_none());
     }
     if tok == "0" {
         return true;
@@ -936,9 +1342,84 @@ fn words_ok(v: &str, words: &[&str], count: std::ops::RangeInclusive<usize>) -> 
         .is_some_and(|toks| count.contains(&toks.len()) && toks.iter().all(|t| words.contains(t)))
 }
 
+/// Restores canonical camelCase spelling for allowlisted `--color-*` custom
+/// properties after `normalized_for_inspection` lower-cased the value, because
+/// CSS custom property names are case-sensitive in browsers.
+fn restore_semantic_color_token_case(v: &str) -> String {
+    if !v.contains("--color-") {
+        return v.to_string();
+    }
+    let bytes = v.as_bytes();
+    let mut out = String::with_capacity(v.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if v[i..].starts_with("--color-") {
+            let start = i;
+            i += "--color-".len();
+            while i < bytes.len() && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'-') {
+                i += 1;
+            }
+            let raw_tok = &v[start..i];
+            if let Some(&canonical) = ALLOWED_COLOR_VAR_TOKENS
+                .iter()
+                .find(|t| t.eq_ignore_ascii_case(raw_tok))
+            {
+                out.push_str(canonical);
+            } else {
+                out.push_str(raw_tok);
+            }
+        } else {
+            let ch = v[i..].chars().next().unwrap();
+            out.push(ch);
+            i += ch.len_utf8();
+        }
+    }
+    out
+}
+
+fn property_accepts_color(prop: &str) -> bool {
+    matches!(
+        prop,
+        "color"
+            | "background"
+            | "background-color"
+            | "border-color"
+            | "outline-color"
+            | "text-decoration-color"
+            | "accent-color"
+            | "caret-color"
+            | "box-shadow"
+            | "text-shadow"
+    ) || prop.ends_with("-color")
+}
+
+/// Finds the first bare `var(--c-*)` RGB triplet token not directly wrapped in
+/// `rgb(...)` or `rgba(...)`, so we can emit an actionable warning.
+fn find_bare_rgb_triplet_token(v: &str) -> Option<&'static str> {
+    let mut search_from = 0;
+    while let Some(rel) = v[search_from..].find("var(") {
+        let pos = search_from + rel;
+        let before = v[..pos].trim_end();
+        let wrapped_in_rgb = before.ends_with("rgb(") || before.ends_with("rgba(");
+        let after_var = &v[pos + 4..];
+        if !wrapped_in_rgb {
+            let tok_start = after_var.trim_start();
+            let tok_end = tok_start
+                .find(|c: char| !(c.is_ascii_alphanumeric() || c == '-'))
+                .unwrap_or(tok_start.len());
+            let tok = &tok_start[..tok_end];
+            if let Some(&canonical) = ALLOWED_RGB_TRIPLET_TOKENS.iter().find(|t| **t == tok) {
+                return Some(canonical);
+            }
+        }
+        search_from = pos + 4;
+    }
+    None
+}
+
 /// The value to emit for `prop`, or None when it is outside that property's
 /// grammar. `v` is already escape-decoded and lower-cased, so what is checked
-/// is exactly what is written.
+/// is exactly what is written (with canonical casing restored for `--color-*`).
 fn validate_value(prop: &str, v: &str) -> Option<String> {
     if prop == "font-family" {
         return font_family_value(v);
@@ -984,11 +1465,15 @@ fn validate_value(prop: &str, v: &str) -> Option<String> {
         other if other.ends_with("-style") => words_ok(&v, BORDER_STYLES, 1..=1),
         _ => false,
     };
+    if !ok {
+        return None;
+    }
+    let v = restore_semantic_color_token_case(&v);
     // Last gate, on the text that will be written.
     let safe = v
         .bytes()
-        .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b" #.%,()/+-_".contains(&b));
-    (ok && safe).then_some(v)
+        .all(|b| b.is_ascii_alphabetic() || b.is_ascii_digit() || b" #.%,()/+-_".contains(&b));
+    safe.then_some(v)
 }
 
 fn strip_important(v: &str) -> (String, bool) {
@@ -1056,9 +1541,32 @@ fn sanitize_declarations(body: &str, warnings: &mut Vec<String>) -> Result<Strin
         }
         match validate_value(&prop, &value) {
             Some(v) => kept.push(format!("{prop}: {v}")),
-            None => warnings.push(format!(
-                "Removed '{prop}': value is outside what a mod may set"
-            )),
+            None => {
+                if property_accepts_color(&prop) {
+                    if let Some(token) = find_bare_rgb_triplet_token(&value) {
+                        if let Some(alias) = semantic_color_alias_for_triplet(token) {
+                            warnings.push(format!(
+                                "Removed '{prop}': '{token}' is a raw RGB triplet; wrap it as rgb(var({token})) or use var({alias})"
+                            ));
+                        } else {
+                            warnings.push(format!(
+                                "Removed '{prop}': '{token}' is a raw RGB triplet; wrap it as rgb(var({token}))"
+                            ));
+                        }
+                        continue;
+                    }
+                }
+                if prop == "color" && valid_color(&value, 0) {
+                    warnings.push(
+                        "Removed 'color': text opacity must be at least 0.3 so text stays readable"
+                            .into(),
+                    );
+                    continue;
+                }
+                warnings.push(format!(
+                    "Removed '{prop}': value is outside what a mod may set"
+                ));
+            }
         }
     }
     Ok(kept.join("; "))
@@ -1112,7 +1620,22 @@ fn scan_block_end(css: &str, start: usize) -> Result<usize, String> {
     Err("Unbalanced '{' in mod CSS".into())
 }
 
-fn sanitize_blocks(css: &str, warnings: &mut Vec<String>, depth: usize) -> Result<String, String> {
+#[derive(Default)]
+struct SanitizeBudget {
+    rule_count: usize,
+    total_selector_cost: usize,
+    output_bytes: usize,
+    warned_rule_cap: bool,
+    warned_cost_cap: bool,
+    warned_byte_cap: bool,
+}
+
+fn sanitize_blocks(
+    css: &str,
+    warnings: &mut Vec<String>,
+    depth: usize,
+    budget: &mut SanitizeBudget,
+) -> Result<String, String> {
     let mut out = String::new();
     let bytes = css.as_bytes();
     let mut i = 0;
@@ -1158,12 +1681,26 @@ fn sanitize_blocks(css: &str, warnings: &mut Vec<String>, depth: usize) -> Resul
                 if depth + 1 > MAX_AT_RULE_DEPTH {
                     return Err("@media/@supports are nested too deeply".into());
                 }
-                let inner_sanitized = sanitize_blocks(inner, warnings, depth + 1)?;
+                let wrapper_overhead = prelude.len() + " {\n}\n".len();
+                if budget.output_bytes + wrapper_overhead > MAX_SANITIZED_CSS_BYTES {
+                    if !budget.warned_byte_cap {
+                        warnings.push(format!(
+                            "Sanitized CSS output exceeded {} byte budget; remaining rules dropped",
+                            MAX_SANITIZED_CSS_BYTES
+                        ));
+                        budget.warned_byte_cap = true;
+                    }
+                    continue;
+                }
+                budget.output_bytes += wrapper_overhead;
+                let inner_sanitized = sanitize_blocks(inner, warnings, depth + 1, budget)?;
                 if !inner_sanitized.trim().is_empty() {
                     out.push_str(prelude);
                     out.push_str(" {\n");
                     out.push_str(&inner_sanitized);
                     out.push_str("}\n");
+                } else {
+                    budget.output_bytes = budget.output_bytes.saturating_sub(wrapper_overhead);
                 }
             } else {
                 warnings.push(format!("Blocked at-rule '{prelude}'"));
@@ -1172,13 +1709,42 @@ fn sanitize_blocks(css: &str, warnings: &mut Vec<String>, depth: usize) -> Resul
         }
 
         match scope_selector_list(prelude) {
-            Ok(scoped_sel) => {
+            Ok((scoped_sel, sel_cost)) => {
                 let decls = sanitize_declarations(inner, warnings)?;
                 if !decls.is_empty() {
-                    out.push_str(&scoped_sel);
-                    out.push_str(" { ");
-                    out.push_str(&decls);
-                    out.push_str(" }\n");
+                    if budget.rule_count + 1 > MAX_MOD_CSS_RULES {
+                        if !budget.warned_rule_cap {
+                            warnings.push(format!(
+                                "Mod CSS exceeded maximum of {MAX_MOD_CSS_RULES} rules; remaining rules dropped"
+                            ));
+                            budget.warned_rule_cap = true;
+                        }
+                        continue;
+                    }
+                    if budget.total_selector_cost.saturating_add(sel_cost) > MAX_MOD_SELECTOR_COST {
+                        if !budget.warned_cost_cap {
+                            warnings.push(format!(
+                                "Mod CSS exceeded total selector cost budget ({MAX_MOD_SELECTOR_COST}); remaining rules dropped"
+                            ));
+                            budget.warned_cost_cap = true;
+                        }
+                        continue;
+                    }
+                    let rule_text = format!("{scoped_sel} {{ {decls} }}\n");
+                    if budget.output_bytes + rule_text.len() > MAX_SANITIZED_CSS_BYTES {
+                        if !budget.warned_byte_cap {
+                            warnings.push(format!(
+                                "Sanitized CSS output exceeded {} byte budget; remaining rules dropped",
+                                MAX_SANITIZED_CSS_BYTES
+                            ));
+                            budget.warned_byte_cap = true;
+                        }
+                        continue;
+                    }
+                    budget.rule_count += 1;
+                    budget.total_selector_cost += sel_cost;
+                    budget.output_bytes += rule_text.len();
+                    out.push_str(&rule_text);
                 }
             }
             Err(reason) => warnings.push(reason),
@@ -1201,8 +1767,14 @@ pub fn sanitize_mod_css(raw: &str) -> Result<CssSanitizeResult, String> {
         return Err(reason.into());
     }
     let mut warnings = Vec::new();
-    let css = sanitize_blocks(&no_comments, &mut warnings, 0)?;
-    Ok(CssSanitizeResult { css, warnings })
+    let mut budget = SanitizeBudget::default();
+    let css = sanitize_blocks(&no_comments, &mut warnings, 0, &mut budget)?;
+    Ok(CssSanitizeResult {
+        css,
+        warnings,
+        rule_count: budget.rule_count,
+        total_selector_cost: budget.total_selector_cost,
+    })
 }
 
 #[cfg(test)]
@@ -1437,11 +2009,96 @@ mod tests {
         dropped("color: var(--not-a-token)");
         dropped("color: var(--h)");
         dropped("background-color: var(--c-accent, var(--h))");
-        kept("color: var(--c-accent)", "color: var(--c-accent)");
+        dropped("color: var(--c-accent)");
+        dropped("background-color: var(--c-surface, #fff)");
+        kept("color: rgb(var(--c-accent))", "color: rgb(var(--c-accent))");
+        kept("color: var(--color-accent)", "color: var(--color-accent)");
         kept(
-            "background-color: var(--c-surface, #fff)",
-            "background-color: var(--c-surface, #fff)",
+            "color: var(--color-textPrimary)",
+            "color: var(--color-textPrimary)",
         );
+        kept(
+            "background-color: var(--color-surface, #fff)",
+            "background-color: var(--color-surface, #fff)",
+        );
+    }
+
+    #[test]
+    fn rgb_var_triplets_and_semantic_color_aliases_work_with_warnings_for_bare_triplets() {
+        kept(
+            "background-color: rgb(var(--c-accent))",
+            "background-color: rgb(var(--c-accent))",
+        );
+        kept(
+            "background-color: rgb(var(--c-surface) / 50%)",
+            "background-color: rgb(var(--c-surface) / 50%)",
+        );
+        kept(
+            "background-color: rgb(var(--c-accent) / 0.15)",
+            "background-color: rgb(var(--c-accent) / 0.15)",
+        );
+        kept(
+            "background-color: rgba(var(--c-accent), 0.25)",
+            "background-color: rgba(var(--c-accent), 0.25)",
+        );
+        kept("color: rgb(var(--c-on-ok))", "color: rgb(var(--c-on-ok))");
+        kept("color: var(--color-accent)", "color: var(--color-accent)");
+        kept(
+            "color: var(--color-textPrimary)",
+            "color: var(--color-textPrimary)",
+        );
+        kept(
+            "background-color: var(--color-surfaceHover, rgb(var(--c-surface)))",
+            "background-color: var(--color-surfaceHover, rgb(var(--c-surface)))",
+        );
+        kept(
+            "color: rgb(var(--c-text) / 0.5)",
+            "color: rgb(var(--c-text) / 0.5)",
+        );
+        kept(
+            "color: rgba(var(--c-text), 0.8)",
+            "color: rgba(var(--c-text), 0.8)",
+        );
+
+        // Bare RGB triplet in a color property is dropped with an actionable warning.
+        let bare = sanitize_mod_css(".gp-card { color: var(--c-accent); }").unwrap();
+        assert!(bare.css.is_empty(), "bare triplet was kept: {}", bare.css);
+        assert!(
+            bare.warnings
+                .iter()
+                .any(|w| w.contains("rgb(var(--c-accent))") && w.contains("var(--color-accent)")),
+            "expected actionable bare-triplet warning, got: {:?}",
+            bare.warnings
+        );
+
+        // Low-alpha rgb(var(--c-*)) text color is dropped with an actionable warning.
+        let faint = sanitize_mod_css(".gp-card { color: rgb(var(--c-text) / 0.1); }").unwrap();
+        assert!(
+            faint.css.is_empty(),
+            "low-alpha text was kept: {}",
+            faint.css
+        );
+        assert!(
+            faint.warnings.iter().any(|w| w.contains("0.3")),
+            "expected actionable opacity-floor warning, got: {:?}",
+            faint.warnings
+        );
+
+        for bad in [
+            "color: rgba(var(--c-text), 0.1)",
+            "color: rgb(var(--c-text) / 20%)",
+            "background-color: hsl(var(--c-accent))",
+            "background-color: oklch(var(--c-accent))",
+            "background-color: rgb(var(--color-accent))",
+            "background-color: rgb(var(--gp-r-md))",
+            "background-color: rgb(var(--c-accent), 0, 0)",
+            "background-color: rgb(var(--c-accent) / none)",
+            "background-color: rgb(var(--c-accent) / calc(1))",
+            "background-color: rgb(var(--c-accent) 0.5)",
+            "color: var(--gp-r-md)",
+        ] {
+            dropped(bad);
+        }
     }
 
     #[test]
@@ -1509,10 +2166,15 @@ mod tests {
             "background: linear-gradient(to right, red 0%, blue 100%)",
         );
         kept(
-            "background: linear-gradient(45deg, var(--c-bg), var(--c-surface))",
-            "background: linear-gradient(45deg, var(--c-bg), var(--c-surface))",
+            "background: linear-gradient(45deg, rgb(var(--c-bg)), rgb(var(--c-surface)))",
+            "background: linear-gradient(45deg, rgb(var(--c-bg)), rgb(var(--c-surface)))",
+        );
+        kept(
+            "background: linear-gradient(45deg, var(--color-background), var(--color-surface))",
+            "background: linear-gradient(45deg, var(--color-background), var(--color-surface))",
         );
         for bad in [
+            "background: linear-gradient(45deg, var(--c-bg), var(--c-surface))",
             "background: image-set(\"a.png\" 1x)",
             "background: linear-gradient(red)",
             "background: linear-gradient(red, calc(1px))",
@@ -1540,7 +2202,13 @@ mod tests {
         kept("border-top-width: thin", "border-top-width: thin");
         kept("gap: 4px 8px", "gap: 4px 8px");
         kept("padding: var(--gp-r-md)", "padding: var(--gp-r-md)");
+        kept(
+            "border-radius: var(--gp-r-md)",
+            "border-radius: var(--gp-r-md)",
+        );
         for bad in [
+            "padding: var(--c-accent)",
+            "padding: var(--color-accent)",
             "padding: -4px",
             "padding: 9999px",
             "padding: 4",
@@ -1819,5 +2487,130 @@ mod tests {
         ] {
             assert!(sanitize_mod_css(bad).unwrap().css.is_empty(), "{bad}");
         }
+    }
+
+    // ---- AST selector cost scoring and per-mod budgets -------------------
+
+    #[test]
+    fn ast_parser_blocks_universal_selector_anywhere_including_descendants() {
+        for bad in [
+            "* { color: red }",
+            "div * { color: red }",
+            ".gp-card > * { color: red }",
+            ".gp-card + * { color: red }",
+            ".gp-card ~ * { color: red }",
+            ".gp-card * .x { color: red }",
+        ] {
+            let res = sanitize_mod_css(bad).unwrap();
+            assert!(
+                res.css.is_empty(),
+                "kept universal selector: {bad} -> {}",
+                res.css
+            );
+            assert!(
+                res.warnings
+                    .iter()
+                    .any(|w| w.contains("universal selector '*'")),
+                "missing universal warning for {bad}: {:?}",
+                res.warnings
+            );
+        }
+    }
+
+    #[test]
+    fn ast_parser_scores_selector_cost_and_blocks_deep_combinator_chains() {
+        // Simple class selector: cost 1
+        assert_eq!(analyze_selector(".gp-card").unwrap(), 1);
+        // Descendant combinator: .gp-card (1) + descendant (3) + span (1) = 5
+        assert_eq!(analyze_selector(".gp-card span").unwrap(), 5);
+        // Child combinator: .gp-card (1) + child (2) + span (1) = 4
+        assert_eq!(analyze_selector(".gp-card > span").unwrap(), 4);
+        // Attribute selector: .gp-card (1) + [data-size=sm] (4) = 5
+        assert_eq!(analyze_selector(".gp-card[data-size=sm]").unwrap(), 5);
+        // :nth-child: .gp-card (1) + :nth-child(2n+1) (4) = 5
+        assert_eq!(analyze_selector(".gp-card:nth-child(2n+1)").unwrap(), 5);
+        // :nth-child with `of` selector list is rejected
+        assert!(analyze_selector(".gp-card:nth-child(2n+1 of .other)").is_err());
+
+        // Deep combinator chain (depth 4 > MAX_COMBINATOR_DEPTH 3) is blocked.
+        let deep = sanitize_mod_css(".a .b .c .d .e { color: red }").unwrap();
+        assert!(deep.css.is_empty());
+        assert!(
+            deep.warnings.iter().any(|w| w.contains("combinator depth")),
+            "{:?}",
+            deep.warnings
+        );
+
+        let deep_child = sanitize_mod_css(".a > .b > .c > .d > .e { color: red }").unwrap();
+        assert!(deep_child.css.is_empty());
+
+        // Expensive selector exceeding MAX_SELECTOR_COST (16) even at depth <= 3:
+        // .a[data-x=a][data-y=b] .b[data-z=c]:nth-child(2n+1)
+        // = 1 + 4 + 4 + 3 + 1 + 4 + 4 = 21 > 16
+        let expensive =
+            sanitize_mod_css(".a[data-x=a][data-y=b] .b[data-z=c]:nth-child(2n+1) { color: red }")
+                .unwrap();
+        assert!(expensive.css.is_empty());
+        assert!(
+            expensive
+                .warnings
+                .iter()
+                .any(|w| w.contains("selector cost")),
+            "{:?}",
+            expensive.warnings
+        );
+    }
+
+    #[test]
+    fn enforces_rule_count_cap_and_reports_warning() {
+        let input = ".gp-card { color: red }\n".repeat(MAX_MOD_CSS_RULES + 50);
+        let res = sanitize_mod_css(&input).unwrap();
+        assert_eq!(res.rule_count, MAX_MOD_CSS_RULES);
+        assert!(
+            res.warnings
+                .iter()
+                .any(|w| w.contains(&format!("maximum of {MAX_MOD_CSS_RULES} rules"))),
+            "{:?}",
+            res.warnings
+        );
+    }
+
+    #[test]
+    fn enforces_per_mod_selector_cost_budget() {
+        // Each rule has cost: .a[data-x=a] .b[data-y=b] = 1 + 4 + 3 + 1 + 4 = 13 <= 16.
+        // 100 rules * 13 = 1300 > MAX_MOD_SELECTOR_COST (1024).
+        let input = ".a[data-x=a] .b[data-y=b] { color: red }\n".repeat(100);
+        let res = sanitize_mod_css(&input).unwrap();
+        assert!(res.total_selector_cost <= MAX_MOD_SELECTOR_COST);
+        assert_eq!(res.rule_count, MAX_MOD_SELECTOR_COST / 13);
+        assert!(
+            res.warnings
+                .iter()
+                .any(|w| w.contains("selector cost budget")),
+            "{:?}",
+            res.warnings
+        );
+    }
+
+    #[test]
+    fn enforces_sanitized_output_byte_budget() {
+        // Each comma-separated selector adds 89 bytes of scoping/guard overhead,
+        // so raw input under 64 KiB can easily expand past MAX_SANITIZED_CSS_BYTES.
+        // A rule with 12 short selectors `.a, .b, ...` expands to ~1200 bytes.
+        let rule = ".a,.b,.c,.d,.e,.f,.g,.h,.i,.j,.k,.l { color: red }\n";
+        let input = rule.repeat(80);
+        assert!(input.len() < MAX_MOD_CSS_BYTES);
+        let res = sanitize_mod_css(&input).unwrap();
+        assert!(
+            res.css.len() <= MAX_SANITIZED_CSS_BYTES,
+            "sanitized output {} exceeded cap {}",
+            res.css.len(),
+            MAX_SANITIZED_CSS_BYTES
+        );
+        assert!(
+            res.warnings.iter().any(|w| w.contains("byte budget")),
+            "{:?}",
+            res.warnings
+        );
     }
 }

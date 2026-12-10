@@ -78,7 +78,7 @@ use std::time::{Duration, Instant};
 /// A kept read older than this is not served. A silently dead stream (or a
 /// global git setting no worktree watch can see) leaves the answer stale for at
 /// most this long; the real read at the cap is also what convicts it.
-pub(crate) const KEPT_STATUS_MAX_AGE: Duration = Duration::from_secs(60);
+pub(crate) const KEPT_STATUS_MAX_AGE: Duration = Duration::from_secs(300);
 /// How long a suspect watch is given for an event to arrive before it is
 /// convicted. The stream's own latency is milliseconds.
 pub(crate) const SUSPECT_GRACE: Duration = Duration::from_secs(3);
@@ -293,6 +293,10 @@ pub(crate) struct PollSkip {
     has_root: bool,
     epoch: AtomicU64,
     ended: AtomicBool,
+    /// Shared with [`super::debouncer::RepoFileWatcher`]'s bounded event queue.
+    /// While set, the watch is in an overflowed state and may not vouch for
+    /// trust admissions.
+    overflow: Arc<AtomicBool>,
     root: std::path::PathBuf,
     root_id: Option<RootId>,
     trust: Mutex<Trust>,
@@ -310,6 +314,7 @@ impl PollSkip {
             has_root: root.is_some(),
             epoch: AtomicU64::new(0),
             ended: AtomicBool::new(false),
+            overflow: Arc::new(AtomicBool::new(false)),
             root: root.map(Path::to_path_buf).unwrap_or_default(),
             root_id: root.and_then(root_id),
             trust: Mutex::new(Trust::default()),
@@ -329,6 +334,31 @@ impl PollSkip {
     /// The watch is over; nothing it said before may be relied on after.
     pub(crate) fn end(&self) {
         self.ended.store(true, Ordering::Release);
+    }
+
+    /// The shared overflow flag for this watch's bounded event queue.
+    pub(crate) fn overflow_flag(&self) -> Arc<AtomicBool> {
+        Arc::clone(&self.overflow)
+    }
+
+    /// Records a queue overflow: marks the watch overflowed AND advances the
+    /// epoch so admissions cached before the overflow stay invalid even after
+    /// the debounce loop drains the overflow flag.
+    #[cfg(test)]
+    pub(crate) fn note_overflow(&self) {
+        self.overflow.store(true, Ordering::Release);
+        self.event();
+    }
+
+    /// True while the watch's event queue has an undrained overflow.
+    pub(crate) fn is_overflowed(&self) -> bool {
+        self.overflow.load(Ordering::Acquire)
+    }
+
+    /// True if the directory at `root` is no longer the inode that was
+    /// registered.
+    pub(crate) fn root_moved(&self) -> bool {
+        self.root_id.is_some() && root_id(&self.root) != self.root_id
     }
 
     pub(crate) fn epoch_now(&self) -> u64 {
@@ -565,6 +595,43 @@ impl PollSkip {
         let mut trust = self.lock();
         self.suspect_if(&mut trust, previous == epoch && !same, epoch, now);
     }
+
+    // ---- repository trust admission: fail-closed epoch vouching ----
+
+    /// The epoch a trust admission starting now may be keyed under, or `None`
+    /// when this watch cannot vouch (non-recursive, ended, root moved,
+    /// overflowed, suspect, or convicted).
+    pub(crate) fn trust_epoch(&self, now: Instant) -> Option<u64> {
+        if self.is_overflowed() {
+            return None;
+        }
+        let epoch = self.cover(now).ok()?;
+        let trust = self.lock();
+        if trust.convicted || trust.suspect.is_some() || self.is_overflowed() {
+            return None;
+        }
+        if self.epoch_now() != epoch {
+            return None;
+        }
+        Some(epoch)
+    }
+
+    /// Whether a trust admission cached under `epoch` is still vouched for at
+    /// `now`: recursive, streaming, root unmoved, not overflowed, not suspect
+    /// or convicted, and the live epoch is still exactly `epoch`.
+    pub(crate) fn vouch_trust(&self, epoch: u64, now: Instant) -> bool {
+        if self.is_overflowed() {
+            return false;
+        }
+        if self.cover(now) != Ok(epoch) {
+            return false;
+        }
+        let trust = self.lock();
+        !trust.convicted
+            && trust.suspect.is_none()
+            && !self.is_overflowed()
+            && self.epoch_now() == epoch
+    }
 }
 
 #[cfg(all(test, unix))]
@@ -600,6 +667,30 @@ mod tests {
         let epoch = skip.cover_at(now).expect("armed");
         skip.settle(epoch, rows, now);
         epoch
+    }
+
+    #[test]
+    fn kept_status_serves_up_to_300_seconds_and_still_convicts_after_cap() {
+        assert_eq!(KEPT_STATUS_MAX_AGE, Duration::from_secs(300));
+        let (_temp, skip) = armed();
+        let t0 = Instant::now();
+        let clean = vec![row("a.rs")];
+        let epoch = read_and_keep(&skip, &clean, t0);
+
+        // Still served at 299 s (well past the old 60 s cap).
+        assert!(skip.serve(epoch, t0 + Duration::from_secs(299)).is_some());
+        // Expires at 300 s.
+        assert!(skip.serve(epoch, t0 + Duration::from_secs(300)).is_none());
+
+        // Real read at 300 s disagrees while epoch stayed unchanged -> suspect -> convicted after SUSPECT_GRACE.
+        let aged = skip.begin(t0 + Duration::from_secs(300), true);
+        assert!(aged.served.is_none());
+        let drifted = vec![row("a.rs"), row("b.rs")];
+        skip.settle(epoch, &drifted, t0 + Duration::from_secs(300));
+        let after_grace = skip.begin(t0 + Duration::from_secs(300) + SUSPECT_GRACE, true);
+        assert!(after_grace.served.is_none());
+        assert!(after_grace.keep_under.is_none());
+        assert_eq!(skip.counted(Outcome::ReadConvicted), 1);
     }
 
     #[test]
@@ -652,6 +743,42 @@ mod tests {
         assert_eq!(ended.cover_at(now), None);
         assert_eq!(ended.begin(now, true).keep_under, None);
         assert_eq!(ended.counted(Outcome::Unavailable(Why::Ended)), 1);
+    }
+
+    #[test]
+    fn trust_epoch_and_vouch_trust_reject_events_overflow_end_and_non_recursive() {
+        let (_temp, skip) = armed();
+        let now = Instant::now();
+        let epoch = skip.trust_epoch(now).expect("recursive watch vouches");
+        assert!(skip.vouch_trust(epoch, now));
+
+        // Any event advances the epoch and invalidates the previous epoch.
+        skip.event();
+        assert!(!skip.vouch_trust(epoch, now));
+        let epoch2 = skip.trust_epoch(now).expect("new epoch after event");
+        assert_ne!(epoch2, epoch);
+        assert!(skip.vouch_trust(epoch2, now));
+
+        // Overflow prevents vouching while set AND invalidates prior epochs even after cleared.
+        skip.note_overflow();
+        assert!(skip.trust_epoch(now).is_none());
+        assert!(!skip.vouch_trust(epoch2, now));
+        skip.overflow_flag().store(false, Ordering::Release);
+        assert!(!skip.vouch_trust(epoch2, now));
+        let epoch3 = skip.trust_epoch(now).expect("recovers after drain");
+        assert!(skip.vouch_trust(epoch3, now));
+
+        // Ending the watch fails closed permanently.
+        skip.end();
+        assert!(skip.trust_epoch(now).is_none());
+        assert!(!skip.vouch_trust(epoch3, now));
+
+        // Non-recursive watches never vouch.
+        let temp2 = tempfile::TempDir::new().unwrap();
+        let root2 = temp2.path().canonicalize().unwrap();
+        let non_rec = PollSkip::new(Some(&root2), false);
+        assert!(non_rec.trust_epoch(now).is_none());
+        assert!(!non_rec.vouch_trust(0, now));
     }
 
     /// The live-epoch guard in `serve`, which no test pinned (deleting it left the suite green),

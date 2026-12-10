@@ -2126,6 +2126,129 @@ pub fn query_human_issuance_via_default_socket(
     query_human_issuance_via_socket(&path, session_id, request_id, text_sha256)
 }
 
+/* ── Desktop process-wide broker lifecycle ───────────────────────────────── */
+
+struct DesktopBrokerSlot {
+    broker: Arc<ApprovalBroker>,
+    _lock: Option<crate::alerts::control_plane::ControlPlaneLock>,
+    #[cfg(unix)]
+    server: Option<ApprovalBrokerServer>,
+}
+
+static DESKTOP_BROKER: std::sync::OnceLock<Mutex<Option<DesktopBrokerSlot>>> =
+    std::sync::OnceLock::new();
+
+fn desktop_broker_slot() -> &'static Mutex<Option<DesktopBrokerSlot>> {
+    DESKTOP_BROKER.get_or_init(|| Mutex::new(None))
+}
+
+/// Starts the desktop process's [`ApprovalBroker`] and (on Unix) binds
+/// [`ApprovalBrokerServer`] at [`default_socket_path`] so `gitpulse-hook`
+/// processes can verify `HumanConfirmed` mailbox issuances fail-closed.
+///
+/// Safe to call more than once; subsequent calls return the existing broker.
+pub fn start_desktop_broker() -> Result<Arc<ApprovalBroker>, String> {
+    let mut guard = desktop_broker_slot()
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if let Some(existing) = guard.as_ref() {
+        return Ok(Arc::clone(&existing.broker));
+    }
+    let config_dir = crate::tool_config::default_config_dir()
+        .ok_or_else(|| "Waylode configuration directory is unavailable".to_string())?;
+    let socket_path = default_socket_path().unwrap_or_else(|| config_dir.join(SOCKET_NAME));
+    let mailbox_root = config_dir.join("agent-mailbox");
+    let broker = Arc::new(ApprovalBroker::new(
+        "host-desktop",
+        mailbox_root,
+        default_presence_provider(),
+        Arc::new(TrustedApprovalKeyStore::new()),
+    ));
+    let lock = match crate::alerts::control_plane::ControlPlaneLock::try_acquire(
+        &config_dir,
+        crate::alerts::control_plane::ControlPlaneOwnerMode::Desktop,
+        &socket_path,
+    ) {
+        Ok(Some(lock)) => Some(lock),
+        Ok(None) => {
+            log::info!(
+                target: "alerts",
+                "control-plane.lock held by another owner; desktop approval broker will not claim socket"
+            );
+            None
+        }
+        Err(err) => {
+            log::warn!(target: "alerts", "control-plane.lock acquisition failed: {err}");
+            None
+        }
+    };
+    #[cfg(unix)]
+    let server = if lock.is_some() {
+        match ApprovalBrokerServer::bind_and_start(socket_path.clone(), Arc::clone(&broker)) {
+            Ok(srv) => Some(srv),
+            Err(err) => {
+                log::warn!(target: "alerts", "approval broker socket start failed: {err}");
+                None
+            }
+        }
+    } else {
+        None
+    };
+    *guard = Some(DesktopBrokerSlot {
+        broker: Arc::clone(&broker),
+        _lock: lock,
+        #[cfg(unix)]
+        server,
+    });
+    Ok(broker)
+}
+
+/// Returns the active desktop [`ApprovalBroker`], if started in this process.
+pub fn desktop_broker() -> Option<Arc<ApprovalBroker>> {
+    desktop_broker_slot()
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .as_ref()
+        .map(|slot| Arc::clone(&slot.broker))
+}
+
+/// Records a `HumanConfirmed` mailbox deposit in the active desktop broker's
+/// issuance ledger (if started in this process).
+pub fn record_desktop_human_issuance(
+    session_id: &str,
+    request_id: &str,
+    text: &str,
+    created_at_ms: u64,
+) {
+    if let Some(broker) = desktop_broker() {
+        broker.record_human_issuance(session_id, request_id, text, created_at_ms);
+    }
+}
+
+/// Fail-closed local issuance verifier used on non-Unix platforms (and as an
+/// in-process fallback): returns `true` only if an active local
+/// [`ApprovalBroker`] verifies `(session_id, request_id, text_sha256)`.
+#[cfg_attr(unix, allow(dead_code))]
+pub fn verify_human_issuance_local(session_id: &str, request_id: &str, text_sha256: &str) -> bool {
+    desktop_broker()
+        .is_some_and(|broker| broker.verify_human_issuance(session_id, request_id, text_sha256))
+}
+
+/// Shuts down the desktop [`ApprovalBrokerServer`] and releases its control-plane
+/// lock on app exit.
+pub fn shutdown_desktop_broker() {
+    let mut guard = desktop_broker_slot()
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if let Some(mut slot) = guard.take() {
+        #[cfg(unix)]
+        if let Some(mut srv) = slot.server.take() {
+            srv.shutdown();
+        }
+        slot.broker.release_all_holds("desktop_shutdown");
+    }
+}
+
 /// Sends a `register_or_attach` request from `waylode-hook permission-bridge`
 /// and waits up to `wait_budget` for the broker's [`HookBrokerReply`].
 ///

@@ -59,6 +59,8 @@ describe("worktree listing depth", () => {
       "App.svelte": ["dirty"],
       // Renders diff stats, divergence and dev-server routes per row.
       "lib/components/WorktreesPanel.svelte": ["full"],
+      // Shared Mavi & Task Board dispatch controller: worktree paths and branches for idle selection.
+      "lib/mavi/dispatchController.svelte.ts": ["listing"],
       // Dirty counts only.
       "lib/work/load.ts": ["dirty"],
       // Branch, head and the dirty counts single-lane and batched merges are judged on.
