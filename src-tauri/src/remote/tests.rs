@@ -1891,3 +1891,348 @@ fn approval_state_write_does_not_follow_a_planted_temp_symlink_and_is_private() 
     assert_eq!(mode(dir.path()), 0o700);
     assert!(!tmp.exists(), "the temp name is gone after the rename");
 }
+
+#[test]
+fn pty_session_unlock_allows_noise_ik_input_and_revokes_on_expiry_or_lock() {
+    use super::pty_gate::{pty_unlock_digest, PtyInputUnlockRequest, PtySessionInputRequest};
+
+    let now = now_secs();
+    let (_, _, mob_p256_secret, _, mob_cert, rev_cache) =
+        build_verified_mobile_fixture(now, vec![]);
+
+    let gate = PtyInputGate::new("host-1", true, RemoteApprovalPolicy::StepUp);
+    let consent = gate
+        .grant_desktop_consent("sess-live-1", "mob-iphone-1", 120, now)
+        .expect("desktop consent granted");
+
+    // 1. PtyInput before P-256 PtyInputUnlock MUST fail closed with UnlockRequired
+    let cmd_payload = b"git status\r";
+    let cmd_b64 = base64::engine::general_purpose::STANDARD.encode(cmd_payload);
+    let session_req = PtySessionInputRequest {
+        session_id: "sess-live-1".into(),
+        consent_token_id: consent.token_id.clone(),
+        device_id: "mob-iphone-1".into(),
+        payload_b64: cmd_b64.clone(),
+    };
+    assert_eq!(
+        gate.authorize_session_input(&session_req, &rev_cache, now),
+        Err(PtyGateDenial::UnlockRequired)
+    );
+
+    // 2. Complete one hardware P-256 PtyInputUnlock handshake
+    let digest = pty_unlock_digest("sess-live-1", &consent.token_id).expect("unlock digest");
+    let step_up = sign_approval_decision_software(
+        &mob_p256_secret,
+        "mob-iphone-1",
+        "host-1",
+        &consent.token_id,
+        &digest,
+        ApprovalDecisionKind::AllowOnce,
+        "unlock-nonce-1",
+        now - 5,
+        now + 60,
+    )
+    .expect("sign unlock");
+    let unlock_req = PtyInputUnlockRequest {
+        session_id: "sess-live-1".into(),
+        consent_token_id: consent.token_id.clone(),
+        step_up,
+    };
+    let unlocked_until = gate
+        .unlock_session(&unlock_req, &mob_cert, &rev_cache, now)
+        .expect("valid P-256 unlock succeeds");
+    assert_eq!(unlocked_until, consent.expires_at);
+    assert!(gate.is_window_unlocked(&consent.token_id, "sess-live-1", "mob-iphone-1", now));
+
+    // Replaying the same unlock nonce MUST fail closed
+    assert_eq!(
+        gate.unlock_session(&unlock_req, &mob_cert, &rev_cache, now),
+        Err(PtyGateDenial::NonceReplayed)
+    );
+
+    // 3. Subsequent Noise IK PtyInput frames succeed without per-keystroke signatures
+    let written1 = gate
+        .authorize_session_input(&session_req, &rev_cache, now + 1)
+        .expect("first Noise IK input allowed");
+    assert_eq!(written1, cmd_payload);
+
+    let ctrl_c_req = PtySessionInputRequest {
+        session_id: "sess-live-1".into(),
+        consent_token_id: consent.token_id.clone(),
+        device_id: "mob-iphone-1".into(),
+        payload_b64: base64::engine::general_purpose::STANDARD.encode(b"\x03"),
+    };
+    let written2 = gate
+        .authorize_session_input(&ctrl_c_req, &rev_cache, now + 2)
+        .expect("second Noise IK input allowed");
+    assert_eq!(written2, b"\x03");
+
+    // 4. Expiry immediately revokes access
+    assert_eq!(
+        gate.authorize_session_input(&session_req, &rev_cache, now + 121),
+        Err(PtyGateDenial::ConsentExpired)
+    );
+
+    // 5. Desktop revoke immediately clears unlocked window
+    let consent2 = gate
+        .grant_desktop_consent("sess-live-2", "mob-iphone-1", 120, now)
+        .expect("second consent granted");
+    let digest2 = pty_unlock_digest("sess-live-2", &consent2.token_id).expect("digest2");
+    let step_up2 = sign_approval_decision_software(
+        &mob_p256_secret,
+        "mob-iphone-1",
+        "host-1",
+        &consent2.token_id,
+        &digest2,
+        ApprovalDecisionKind::AllowOnce,
+        "unlock-nonce-2",
+        now - 5,
+        now + 60,
+    )
+    .expect("sign unlock2");
+    gate.unlock_session(
+        &PtyInputUnlockRequest {
+            session_id: "sess-live-2".into(),
+            consent_token_id: consent2.token_id.clone(),
+            step_up: step_up2,
+        },
+        &mob_cert,
+        &rev_cache,
+        now,
+    )
+    .expect("unlock2");
+    assert!(gate.revoke_consent(&consent2.token_id));
+    assert!(!gate.is_window_unlocked(&consent2.token_id, "sess-live-2", "mob-iphone-1", now));
+    assert_eq!(
+        gate.authorize_session_input(
+            &PtySessionInputRequest {
+                session_id: "sess-live-2".into(),
+                consent_token_id: consent2.token_id.clone(),
+                device_id: "mob-iphone-1".into(),
+                payload_b64: cmd_b64,
+            },
+            &rev_cache,
+            now,
+        ),
+        Err(PtyGateDenial::ConsentMissing)
+    );
+
+    // 6. Audit entries record SHA-256 digests and NEVER raw keystrokes
+    let audits = gate.audit_entries();
+    let expected_cmd_sha = sha256_hex(cmd_payload);
+    assert!(audits.iter().any(|e| e.allowed
+        && e.payload_sha256 == expected_cmd_sha
+        && e.payload_bytes == cmd_payload.len()));
+    let audit_json = serde_json::to_string(&audits).expect("serialize audits");
+    assert!(!audit_json.contains("git status"));
+}
+
+#[cfg(unix)]
+#[test]
+fn ptyd_handoff_attaches_replays_transcript_resizes_writes_streams_output_and_releases_on_takeover()
+{
+    use crate::terminal::host::proto::{self, Envelope, Hello, HostFrame, Request, PROTOCOL};
+    use crate::terminal::{TerminalSpawned, TranscriptRead, TranscriptTail};
+    use std::io::BufReader;
+    use std::os::unix::net::UnixListener;
+    use std::sync::{Arc, Mutex};
+    use waylode_protocol::wire::ControlPlaneEvent;
+
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let sock_path = tmp.path().join("ptyd-handoff-stream.sock");
+    let listener = UnixListener::bind(&sock_path).expect("bind mock ptyd");
+
+    let recorded_ops: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+    let recorded_writes: Arc<Mutex<Vec<Vec<u8>>>> = Arc::new(Mutex::new(Vec::new()));
+    let server_ops = Arc::clone(&recorded_ops);
+    let server_writes = Arc::clone(&recorded_writes);
+
+    let server = std::thread::spawn(move || {
+        let (mut stream, _) = listener.accept().expect("accept daemon");
+        let mut reader = BufReader::new(stream.try_clone().expect("clone"));
+        while let Ok(Some((header, payload))) = proto::read_frame(&mut reader) {
+            let env: Envelope = proto::decode(&header).expect("decode envelope");
+            match env.request {
+                Request::Hello { .. } => {
+                    let reply = HostFrame::Reply {
+                        id: env.id,
+                        ok: Some(
+                            serde_json::to_value(Hello {
+                                protocol: PROTOCOL,
+                                build: "0.2.0".into(),
+                                pid: std::process::id(),
+                                sessions: 1,
+                            })
+                            .unwrap(),
+                        ),
+                        error: None,
+                    };
+                    proto::write_frame(&mut stream, &reply, &[]).unwrap();
+                }
+                Request::Transcript { session, .. } => {
+                    server_ops
+                        .lock()
+                        .unwrap()
+                        .push(format!("transcript:{session}"));
+                    let history = b"\x1b[32mhistory line\x1b[0m\r\n";
+                    let tail = TranscriptRead::Found(TranscriptTail {
+                        data_b64: base64::engine::general_purpose::STANDARD.encode(history),
+                        bytes: history.len(),
+                        retained: history.len() as u64,
+                        total_bytes: history.len() as u64,
+                        truncated: false,
+                        rotated: false,
+                        clipped: false,
+                        gap_markers: 0,
+                        unrecorded_bytes: 0,
+                        redacted: false,
+                        live: true,
+                        settled: false,
+                        recording_error: None,
+                        run_id: None,
+                    });
+                    let reply = HostFrame::Reply {
+                        id: env.id,
+                        ok: Some(serde_json::to_value(tail).unwrap()),
+                        error: None,
+                    };
+                    proto::write_frame(&mut stream, &reply, &[]).unwrap();
+                }
+                Request::Attach {
+                    session,
+                    rows,
+                    cols,
+                } => {
+                    server_ops
+                        .lock()
+                        .unwrap()
+                        .push(format!("attach:{session}:{rows}x{cols}"));
+                    let reply = HostFrame::Reply {
+                        id: env.id,
+                        ok: Some(
+                            serde_json::to_value(TerminalSpawned {
+                                id: session.clone(),
+                                shell: "/bin/zsh".into(),
+                                cwd: "/repo".into(),
+                                isolation: None,
+                            })
+                            .unwrap(),
+                        ),
+                        error: None,
+                    };
+                    proto::write_frame(&mut stream, &reply, &[]).unwrap();
+                    // Push live HostFrame::Output (> 16 KiB) to verify LossyPtyStreamBuffer chunking
+                    let live_bytes = vec![b'A'; MAX_PTY_CHUNK_BYTES + 128];
+                    let out_frame = HostFrame::Output { session };
+                    proto::write_frame(&mut stream, &out_frame, &live_bytes).unwrap();
+                }
+                Request::Resize {
+                    session,
+                    rows,
+                    cols,
+                } => {
+                    server_ops
+                        .lock()
+                        .unwrap()
+                        .push(format!("resize:{session}:{rows}x{cols}"));
+                    let reply = HostFrame::Reply {
+                        id: env.id,
+                        ok: Some(serde_json::Value::Null),
+                        error: None,
+                    };
+                    proto::write_frame(&mut stream, &reply, &[]).unwrap();
+                }
+                Request::Write { session } => {
+                    server_ops.lock().unwrap().push(format!("write:{session}"));
+                    server_writes.lock().unwrap().push(payload);
+                    let reply = HostFrame::Reply {
+                        id: env.id,
+                        ok: Some(serde_json::Value::Null),
+                        error: None,
+                    };
+                    proto::write_frame(&mut stream, &reply, &[]).unwrap();
+                }
+                Request::Ack { .. } => {
+                    let reply = HostFrame::Reply {
+                        id: env.id,
+                        ok: Some(serde_json::Value::Null),
+                        error: None,
+                    };
+                    let _ = proto::write_frame(&mut stream, &reply, &[]);
+                }
+                Request::DetachAll => {
+                    server_ops.lock().unwrap().push("detach_all".into());
+                    break;
+                }
+                _ => break,
+            }
+        }
+    });
+
+    let emitted: Arc<Mutex<Vec<ControlPlaneEvent>>> = Arc::new(Mutex::new(Vec::new()));
+    let emitted_cb = Arc::clone(&emitted);
+
+    let coord = PtydHandoffCoordinator::new();
+    coord.set_pty_output_emitter(Some(Arc::new(move |ev| {
+        emitted_cb.lock().unwrap().push(ev);
+    })));
+    coord
+        .daemon_attach_ptyd(&sock_path, "0.2.0", Duration::from_secs(2))
+        .expect("daemon attached");
+
+    let attach_res = coord
+        .attach_session("sess-1", 30, 80, Some(32 * 1024), Duration::from_secs(2))
+        .expect("attach session");
+    assert_eq!(attach_res.spawned.id, "sess-1");
+    assert_eq!(attach_res.spawned.shell, "/bin/zsh");
+    assert_eq!(attach_res.history_events.len(), 1);
+
+    coord
+        .resize_session("sess-1", 42, 96, Duration::from_secs(2))
+        .expect("resize session");
+    coord
+        .write_session("sess-1", b"cargo test\r", Duration::from_secs(2))
+        .expect("write session");
+
+    // Wait briefly for the reader thread to emit the chunked live HostFrame::Output
+    let deadline = std::time::Instant::now() + Duration::from_secs(2);
+    while emitted.lock().unwrap().len() < 3 && std::time::Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(10));
+    }
+
+    let events = emitted.lock().unwrap().clone();
+    assert!(
+        events.len() >= 3,
+        "expected 1 history chunk + 2 chunked live output events (<= 16 KiB each), got {}",
+        events.len()
+    );
+    for ev in &events {
+        if let ControlPlaneEvent::PtyOutput { data_b64, .. } = ev {
+            let decoded = base64::engine::general_purpose::STANDARD
+                .decode(data_b64)
+                .unwrap();
+            assert!(decoded.len() <= MAX_PTY_CHUNK_BYTES);
+        } else {
+            panic!("expected ControlPlaneEvent::PtyOutput, got {ev:?}");
+        }
+    }
+
+    let ack = coord.handle_takeover(TakeoverPtydRequest {
+        desktop_pid: std::process::id(),
+    });
+    assert!(ack.released_prior_link);
+    assert!(!coord.holds_ptyd_link());
+    assert!(coord.is_desktop_active());
+
+    server.join().unwrap();
+    let ops = recorded_ops.lock().unwrap().clone();
+    assert!(ops.contains(&"transcript:sess-1".to_string()));
+    assert!(ops.contains(&"attach:sess-1:30x80".to_string()));
+    assert!(ops.contains(&"resize:sess-1:42x96".to_string()));
+    assert!(ops.contains(&"write:sess-1".to_string()));
+    assert!(ops.contains(&"detach_all".to_string()));
+    assert_eq!(
+        recorded_writes.lock().unwrap().as_slice(),
+        &[b"cargo test\r".to_vec()]
+    );
+}

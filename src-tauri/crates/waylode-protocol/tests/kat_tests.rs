@@ -1432,3 +1432,49 @@ fn kat_cross_language_vector_files_match_byte_for_byte() {
     .unwrap();
     assert_eq!(re_signed, signed_steer);
 }
+
+#[test]
+fn kat_control_plane_pty_attach_detach_resize_unlock_roundtrip() {
+    let step_up = sign_approval_decision_software(
+        &MOBILE_P256_SECRET,
+        "dev_mobile_01",
+        "dev_host_01",
+        "ptyc_8f3a",
+        &"a".repeat(64),
+        ApprovalDecisionKind::AllowOnce,
+        "nonce-pty-unlock-1",
+        NOW - 5,
+        NOW + 300,
+    )
+    .expect("sign unlock");
+
+    let events = [
+        ControlPlaneEvent::PtyAttach {
+            session_key: "claude:repo:1".into(),
+            rows: 34,
+            cols: 82,
+            max_history_bytes: Some(65_536),
+        },
+        ControlPlaneEvent::PtyDetach {
+            session_key: "claude:repo:1".into(),
+        },
+        ControlPlaneEvent::PtyResize {
+            session_key: "claude:repo:1".into(),
+            rows: 40,
+            cols: 96,
+        },
+        ControlPlaneEvent::PtyInputUnlock {
+            session_key: "claude:repo:1".into(),
+            consent_grant_id: "ptyc_8f3a".into(),
+            step_up,
+        },
+    ];
+
+    let expected_tags = ["pty_attach", "pty_detach", "pty_resize", "pty_input_unlock"];
+    for (event, tag) in events.iter().zip(expected_tags) {
+        let encoded = serde_json::to_value(event).expect("serialize");
+        assert_eq!(encoded["type"], tag);
+        let decoded: ControlPlaneEvent = serde_json::from_value(encoded).expect("deserialize");
+        assert_eq!(&decoded, event);
+    }
+}

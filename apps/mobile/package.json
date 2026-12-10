@@ -10,6 +10,7 @@
     "ios": "expo run:ios",
     "prebuild": "expo prebuild",
     "build:ffi": "bash ./scripts/build-rust-ffi.sh",
+    "build:xterm": "node ./scripts/build-xterm-bundle.mjs",
     "typecheck": "tsc --noEmit",
     "test": "vitest run",
     "test:watch": "vitest"
@@ -17,6 +18,9 @@
   "dependencies": {
     "@shopify/flash-list": "^2.0.2",
     "@waylode/core": "file:../../packages/waylode-core",
+    "@xterm/addon-fit": "0.12.0-beta.334",
+    "@xterm/addon-unicode11": "0.10.0-beta.334",
+    "@xterm/xterm": "6.1.0-beta.340",
     "expo": "~58.1.1",
     "expo-camera": "~58.0.14",
     "expo-constants": "~58.0.16",

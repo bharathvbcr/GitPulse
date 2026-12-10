@@ -357,6 +357,35 @@ export type ControlPlaneEvent =
       readonly reason: string;
     }
   | {
+      readonly type: "pty_attach";
+      readonly session_key: string;
+      readonly rows: number;
+      readonly cols: number;
+      readonly max_history_bytes?: number;
+    }
+  | {
+      readonly type: "pty_detach";
+      readonly session_key: string;
+    }
+  | {
+      readonly type: "pty_resize";
+      readonly session_key: string;
+      readonly rows: number;
+      readonly cols: number;
+    }
+  | {
+      readonly type: "pty_input_unlock";
+      readonly session_key: string;
+      readonly consent_grant_id: string;
+      readonly step_up: SignedApprovalDecision;
+    }
+  | {
+      readonly type: "pty_input";
+      readonly session_key: string;
+      readonly consent_grant_id: string;
+      readonly data_b64: string;
+    }
+  | {
       readonly type: "pty_output";
       readonly host_epoch: number;
       readonly seq: number;

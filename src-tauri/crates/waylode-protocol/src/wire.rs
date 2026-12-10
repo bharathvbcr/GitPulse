@@ -630,6 +630,41 @@ pub enum ControlPlaneEvent {
         /// Client-generated correlation identifier.
         request_id: String,
     },
+    /// Request attachment to a live PTY session with initial viewport dimensions and optional transcript history replay.
+    PtyAttach {
+        /// Target session key.
+        session_key: String,
+        /// Initial mobile terminal viewport rows.
+        rows: u16,
+        /// Initial mobile terminal viewport columns.
+        cols: u16,
+        /// Optional maximum transcript history bytes to replay before live output.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        max_history_bytes: Option<usize>,
+    },
+    /// Detach a mobile client from a PTY session stream.
+    PtyDetach {
+        /// Target session key.
+        session_key: String,
+    },
+    /// Resize an attached PTY session to match updated mobile viewport dimensions.
+    PtyResize {
+        /// Target session key.
+        session_key: String,
+        /// Updated viewport rows.
+        rows: u16,
+        /// Updated viewport columns.
+        cols: u16,
+    },
+    /// One-time hardware P-256 biometric step-up unlock for an active Desktop-granted PTY consent window (Opus P0-7 / #23).
+    PtyInputUnlock {
+        /// Target session key.
+        session_key: String,
+        /// Consent grant identifier issued by Desktop.
+        consent_grant_id: String,
+        /// Hardware P-256 `SignedApprovalDecision` (`allow_once`) binding `(session_key, consent_grant_id)`.
+        step_up: SignedApprovalDecision,
+    },
     /// Read-only PTY output chunk (`FrameClass::Pty`, never buffered).
     PtyOutput {
         /// Target session key.

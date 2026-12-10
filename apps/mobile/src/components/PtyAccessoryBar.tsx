@@ -1,81 +1,116 @@
 import { useState } from "react";
-import { Pressable, StyleSheet, Text, View } from "react-native";
+import { Pressable, ScrollView, StyleSheet, Text } from "react-native";
+import {
+  applyCtrlModifier,
+  PTY_ACCESSORY_KEYS,
+  resolveAccessorySequence,
+  type PtyAccessoryKey,
+} from "../pty/ptyInputHelpers";
 import { colors, radii, spacing } from "../theme/tokens";
+
+export { applyCtrlModifier, PTY_ACCESSORY_KEYS, resolveAccessorySequence, type PtyAccessoryKey };
 
 export interface PtyAccessoryBarProps {
   readonly enabled: boolean;
   readonly onSendSequence: (bytes: string) => void;
+  readonly ctrlArmed?: boolean;
+  readonly onCtrlArmedChange?: (armed: boolean) => void;
 }
 
-const KEYS: ReadonlyArray<{ label: string; seq: string }> = [
-  { label: "Esc", seq: "\x1b" },
-  { label: "Tab", seq: "\t" },
-  { label: "Ctrl-C", seq: "\x03" },
-  { label: "↑", seq: "\x1b[A" },
-  { label: "↓", seq: "\x1b[B" },
-  { label: "←", seq: "\x1b[D" },
-  { label: "→", seq: "\x1b[C" },
-];
+export function PtyAccessoryBar({
+  enabled,
+  onSendSequence,
+  ctrlArmed: controlledCtrlArmed,
+  onCtrlArmedChange,
+}: PtyAccessoryBarProps) {
+  const [uncontrolledCtrlArmed, setUncontrolledCtrlArmed] = useState(false);
+  const ctrlArmed = controlledCtrlArmed ?? uncontrolledCtrlArmed;
 
-export function PtyAccessoryBar({ enabled, onSendSequence }: PtyAccessoryBarProps) {
-  const [ctrlArmed, setCtrlArmed] = useState(false);
+  const setCtrlArmed = (next: boolean) => {
+    if (onCtrlArmedChange) {
+      onCtrlArmedChange(next);
+    } else {
+      setUncontrolledCtrlArmed(next);
+    }
+  };
 
   return (
-    <View style={[styles.bar, !enabled && styles.barDisabled]}>
+    <ScrollView
+      horizontal
+      showsHorizontalScrollIndicator={false}
+      style={[styles.barContainer, !enabled && styles.barDisabled]}
+      contentContainerStyle={styles.barContent}
+      keyboardShouldPersistTaps="always"
+    >
       <Pressable
+        accessibilityRole="button"
+        accessibilityState={{ selected: ctrlArmed, disabled: !enabled }}
         style={[styles.key, ctrlArmed && styles.keyArmed]}
         disabled={!enabled}
-        onPress={() => setCtrlArmed((prev) => !prev)}
+        onPress={() => setCtrlArmed(!ctrlArmed)}
       >
-        <Text style={styles.keyText}>Ctrl</Text>
+        <Text style={[styles.keyText, ctrlArmed && styles.keyTextArmed]}>Ctrl</Text>
       </Pressable>
 
-      {KEYS.map((item) => (
+      {PTY_ACCESSORY_KEYS.map((item) => (
         <Pressable
           key={item.label}
+          accessibilityRole="button"
+          accessibilityState={{ disabled: !enabled }}
           style={styles.key}
           disabled={!enabled}
           onPress={() => {
+            const seq = resolveAccessorySequence(item, ctrlArmed);
             setCtrlArmed(false);
-            onSendSequence(item.seq);
+            onSendSequence(seq);
           }}
         >
           <Text style={styles.keyText}>{item.label}</Text>
         </Pressable>
       ))}
-    </View>
+    </ScrollView>
   );
 }
 
 const styles = StyleSheet.create({
-  bar: {
-    flexDirection: "row",
-    flexWrap: "wrap",
-    gap: spacing.xs,
-    padding: spacing.sm,
-    backgroundColor: colors.surface,
+  barContainer: {
+    flexGrow: 0,
+    backgroundColor: "#111c2d",
     borderTopWidth: 1,
-    borderTopColor: colors.border,
+    borderTopColor: "#3e484f",
+  },
+  barContent: {
+    flexDirection: "row",
+    alignItems: "center",
+    gap: spacing.xs,
+    paddingHorizontal: spacing.md,
+    paddingVertical: spacing.sm,
   },
   barDisabled: {
     opacity: 0.35,
   },
   key: {
-    backgroundColor: colors.surfaceElevated,
+    minHeight: 36,
+    justifyContent: "center",
+    alignItems: "center",
+    backgroundColor: "#1f2a3c",
     borderWidth: 1,
-    borderColor: colors.border,
+    borderColor: "#3e484f",
     borderRadius: radii.sm,
-    paddingHorizontal: spacing.md,
-    paddingVertical: spacing.sm,
+    paddingHorizontal: 10,
   },
   keyArmed: {
     borderColor: colors.accent,
-    backgroundColor: colors.infoBg,
+    backgroundColor: colors.accent,
   },
   keyText: {
-    color: colors.text,
+    color: "#d8e3fb",
     fontFamily: "Courier",
     fontSize: 12,
+    fontWeight: "600",
+  },
+  keyTextArmed: {
+    color: "#00354a",
     fontWeight: "700",
   },
 });

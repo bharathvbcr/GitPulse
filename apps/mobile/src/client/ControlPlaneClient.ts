@@ -22,6 +22,19 @@ import {
 } from "../protocol/types";
 import { assertSecureRelayUrl } from "./noiseRelayTransport";
 
+export const MAX_PTY_SESSION_BUFFER_CHUNKS = 256;
+export const MAX_PTY_SESSION_BUFFER_BYTES = 256 * 1024;
+
+export interface AttachedPtyViewport {
+  readonly rows: number;
+  readonly cols: number;
+  readonly maxHistoryBytes?: number;
+}
+
+interface SessionPtyBuffer {
+  chunks: string[];
+  totalBytes: number;
+}
 export { RECONNECT_MIN_MS, RECONNECT_MAX_MS };
 export const RELAY_CLOSE_REVOKED_OR_DOWNGRADED = WS_CLOSE_REVOKED;
 
@@ -143,6 +156,9 @@ export class ControlPlaneClient {
   private tunnel: EncryptedTunnelSocket | null = null;
   private listeners = new Set<(state: ControlPlaneState) => void>();
   private ptyOutputListeners = new Set<(sessionKey: string, chunkB64: string) => void>();
+  private ptyResetListeners = new Set<(sessionKey: string) => void>();
+  private attachedPtySessions = new Map<string, AttachedPtyViewport>();
+  private ptyOutputBuffers = new Map<string, SessionPtyBuffer>();
   private reconnectAttempt = 0;
   private reconnectTimer: ReturnType<typeof setTimeout> | null = null;
   private closedByUser = false;
@@ -188,6 +204,98 @@ export class ControlPlaneClient {
     };
   }
 
+  subscribePtyReset(listener: (sessionKey: string) => void): () => void {
+    this.ptyResetListeners.add(listener);
+    return () => {
+      this.ptyResetListeners.delete(listener);
+    };
+  }
+
+  /**
+   * Returns a snapshot of bounded buffered base64 PTY chunks retained for a
+   * mounted drawer so output arriving before WebView readiness is never lost.
+   */
+  getBufferedPtyOutput(sessionKey: string): readonly string[] {
+    const entry = this.ptyOutputBuffers.get(sessionKey);
+    return entry ? [...entry.chunks] : [];
+  }
+
+  /**
+   * Attaches a mounted mobile PTY drawer, retaining its viewport dimensions so
+   * reconnects and `cursor_gap` events automatically resend `pty_attach`.
+   */
+  attachPty(
+    sessionKey: string,
+    rows: number,
+    cols: number,
+    maxHistoryBytes?: number,
+  ): void {
+    const safeRows = Math.max(1, Math.floor(rows));
+    const safeCols = Math.max(1, Math.floor(cols));
+    const viewport: AttachedPtyViewport = {
+      rows: safeRows,
+      cols: safeCols,
+      ...(maxHistoryBytes !== undefined ? { maxHistoryBytes } : {}),
+    };
+    this.attachedPtySessions.set(sessionKey, viewport);
+    if (!this.ptyOutputBuffers.has(sessionKey)) {
+      this.ptyOutputBuffers.set(sessionKey, { chunks: [], totalBytes: 0 });
+    }
+    this.sendPtyAttachFrame(sessionKey, viewport);
+  }
+
+  /**
+   * Detaches a mobile PTY drawer and releases its per-session ring buffer.
+   */
+  detachPty(sessionKey: string): void {
+    this.attachedPtySessions.delete(sessionKey);
+    this.ptyOutputBuffers.delete(sessionKey);
+    this.sendControlFrame({
+      type: "pty_detach",
+      session_key: sessionKey,
+    });
+  }
+
+  /**
+   * Updates viewport dimensions for an attached PTY session and notifies the host.
+   */
+  resizePty(sessionKey: string, rows: number, cols: number): void {
+    const safeRows = Math.max(1, Math.floor(rows));
+    const safeCols = Math.max(1, Math.floor(cols));
+    const existing = this.attachedPtySessions.get(sessionKey);
+    if (existing) {
+      this.attachedPtySessions.set(sessionKey, {
+        ...existing,
+        rows: safeRows,
+        cols: safeCols,
+      });
+    }
+    this.sendControlFrame({
+      type: "pty_resize",
+      session_key: sessionKey,
+      rows: safeRows,
+      cols: safeCols,
+    });
+  }
+
+  /**
+   * Sends a one-time hardware P-256 `pty_input_unlock` handshake for an active
+   * Desktop consent window so subsequent Noise IK `pty_input` frames are authorized.
+   */
+  unlockPtyInput(
+    sessionKey: string,
+    consentGrantId: string,
+    stepUp: SignedApprovalDecision,
+  ): void {
+    assertValidSignedApprovalDecision(stepUp);
+    this.sendControlFrame({
+      type: "pty_input_unlock",
+      session_key: sessionKey,
+      consent_grant_id: consentGrantId,
+      step_up: stepUp,
+    });
+  }
+
   connect(): void {
     if (this.state.connectionState === "revoked") {
       return;
@@ -211,6 +319,7 @@ export class ControlPlaneClient {
       this.setState({ connectionState: "connected" });
       // Opus R6: Host is source of truth; request full inbox_snapshot on connect/reconnect.
       this.requestInboxSnapshot();
+      this.reattachActivePtySessions(false);
     };
 
     socket.onmessage = (event) => {
@@ -387,6 +496,7 @@ export class ControlPlaneClient {
     this.sendControlFrame({
       type: "pty_input",
       session_key: sessionKey,
+      consent_grant_id: grant.audit_id,
       audit_id: grant.audit_id,
       data_b64: dataB64,
     });
@@ -532,6 +642,9 @@ export class ControlPlaneClient {
       }
 
       case "pty_output": {
+        if (this.attachedPtySessions.has(event.session_key)) {
+          this.appendToPtyBuffer(event.session_key, event.chunk_b64);
+        }
         for (const listener of this.ptyOutputListeners) {
           listener(event.session_key, event.chunk_b64);
         }
@@ -551,6 +664,7 @@ export class ControlPlaneClient {
           message: `Cursor gap detected (oldest available seq ${event.oldest_available_seq}, latest ${event.latest_seq}); requesting full inbox_snapshot from host.`,
         });
         this.requestInboxSnapshot();
+        this.reattachActivePtySessions(true);
         break;
       }
 
@@ -574,6 +688,11 @@ export class ControlPlaneClient {
       case "steering_preview_resp":
       case "steering_confirm_resp":
       case "snapshot_resync_req":
+      case "pty_attach":
+      case "pty_detach":
+      case "pty_resize":
+      case "pty_input_unlock":
+      case "pty_input":
       case "ping":
       case "pong":
         break;
@@ -609,6 +728,50 @@ export class ControlPlaneClient {
       title: "Remote Control Disconnected",
       message: reason,
     });
+  }
+
+  private sendPtyAttachFrame(sessionKey: string, viewport: AttachedPtyViewport): void {
+    this.sendControlFrame({
+      type: "pty_attach",
+      session_key: sessionKey,
+      rows: viewport.rows,
+      cols: viewport.cols,
+      ...(viewport.maxHistoryBytes !== undefined
+        ? { max_history_bytes: viewport.maxHistoryBytes }
+        : {}),
+    });
+  }
+
+  private reattachActivePtySessions(resetBuffers: boolean): void {
+    for (const [sessionKey, viewport] of this.attachedPtySessions.entries()) {
+      if (resetBuffers) {
+        this.ptyOutputBuffers.set(sessionKey, { chunks: [], totalBytes: 0 });
+        for (const listener of this.ptyResetListeners) {
+          listener(sessionKey);
+        }
+      }
+      this.sendPtyAttachFrame(sessionKey, viewport);
+    }
+  }
+
+  private appendToPtyBuffer(sessionKey: string, chunkB64: string): void {
+    let entry = this.ptyOutputBuffers.get(sessionKey);
+    if (!entry) {
+      entry = { chunks: [], totalBytes: 0 };
+      this.ptyOutputBuffers.set(sessionKey, entry);
+    }
+    const approxBytes = Math.floor((chunkB64.length * 3) / 4);
+    entry.chunks.push(chunkB64);
+    entry.totalBytes += approxBytes;
+    while (
+      entry.chunks.length > MAX_PTY_SESSION_BUFFER_CHUNKS ||
+      (entry.totalBytes > MAX_PTY_SESSION_BUFFER_BYTES && entry.chunks.length > 1)
+    ) {
+      const evicted = entry.chunks.shift();
+      if (evicted !== undefined) {
+        entry.totalBytes = Math.max(0, entry.totalBytes - Math.floor((evicted.length * 3) / 4));
+      }
+    }
   }
 
   private sendControlFrame(payload: Record<string, unknown>): void {
