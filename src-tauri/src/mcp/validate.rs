@@ -51,6 +51,7 @@ impl Violation {
 const SUPPORTED_KEYWORDS: &[&str] = &[
     "type",
     "description",
+    "default",
     "properties",
     "required",
     "additionalProperties",

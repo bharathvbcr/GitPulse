@@ -1,34 +1,28 @@
-//! DevMap tool-name parity for `waylode-mcp` (legacy alias `gitpulse-mcp`).
+//! DevMap tool-name and schema parity for `waylode-mcp` (legacy alias `gitpulse-mcp`).
 //!
-//! Upstream `devmap_serve::mcp::TOOL_NAMES` is the published surface of the
-//! standalone `devmap mcp` server. Waylode does not vendor that crate (it
-//! pulls `hyper` / HTTP transport crates Waylode does not otherwise need);
-//! instead this module serves a subset of it (12 of upstream's tools) with
-//! in-process dispatch through [`crate::codeintel`]. That every name served
-//! here is one upstream publishes is checked by `scripts/check-schema-parity.mjs`
-//! against `TOOL_NAMES` at the DevCouncil commit vendored in VENDOR.json.
+//! All 12 shared `devmap_*` tool schemas, canonical argument types, and the
+//! 15-field `devmap_status` payload builder come from the vendored,
+//! transport-free `devmap-mcp-contract` crate (shared with upstream
+//! `devmap-serve` without pulling `tokio`/`hyper`/`notify` or tree-sitter
+//! grammars).
 //!
 //! Every call still requires Waylode's `repo_path` — this process mediates
 //! many repositories. The standalone `devmap mcp` server accepts the same
 //! argument and refuses first-wins when more than one store is in scope.
 
 use crate::ipc_error::CommandError;
-use serde_json::{json, Value};
+use serde_json::{json, Map, Value};
 
-use crate::codeintel::{NameQueryOptions, WalkBounds, MCP_DEFAULT_WALK_DEPTH};
+use crate::codeintel::{NameQueryOptions, WalkBounds};
 
-use super::validate::{tool_args, Spec, ToolArgs, Unit};
-use super::{budget_spec, parse, path_spec, repo_spec, tool, BudgetArgs, RepoArgs, MAX_ARG_CHARS};
+use super::validate::{exact_int, validate, ToolArgs, Violation};
+use super::{parse, repo_spec, tool};
 
-/// The `devmap_*` tools Waylode serves: a subset of
-/// `devmap_serve::mcp::TOOL_NAMES` (upstream publishes more), listed in the
-/// order Waylode advertises them.
+/// The 12 shared `devmap_*` tools served by both `waylode-mcp` and `devmap mcp`.
 ///
-/// Waylode does not vendor devmap-serve, so nothing in this crate can read
-/// upstream's list. The test below only checks `tool_definitions()` against
-/// this list. That every name here is one upstream publishes is checked by the
-/// tool-list row of `scripts/check-schema-parity.mjs` (`bun run
-/// check:schema-parity`), at the DevCouncil commit vendored in VENDOR.json.
+/// Kept as a literal array so `scripts/check-schema-parity.mjs` can parse it
+/// statically, while the compile-time assertion below guarantees exact parity
+/// with `devmap_mcp_contract::SHARED_TOOL_NAMES`.
 pub const TOOL_NAMES: &[&str] = &[
     "devmap_status",
     "devmap_search",
@@ -44,164 +38,779 @@ pub const TOOL_NAMES: &[&str] = &[
     "devmap_ask_evidence",
 ];
 
-fn depth_spec() -> Spec {
-    Spec::int(
-        "Maximum traversal depth (default 3). A walk stopped by this cap sets walk_incomplete.",
-        1,
-        64,
-    )
+const _: () = {
+    assert!(
+        TOOL_NAMES.len() == devmap_mcp_contract::SHARED_TOOL_NAMES.len(),
+        "TOOL_NAMES length drifted from devmap_mcp_contract::SHARED_TOOL_NAMES"
+    );
+    let mut i = 0;
+    while i < TOOL_NAMES.len() {
+        let a = TOOL_NAMES[i].as_bytes();
+        let b = devmap_mcp_contract::SHARED_TOOL_NAMES[i].as_bytes();
+        assert!(a.len() == b.len(), "TOOL_NAMES entry drifted from contract");
+        let mut j = 0;
+        while j < a.len() {
+            assert!(a[j] == b[j], "TOOL_NAMES entry drifted from contract");
+            j += 1;
+        }
+        i += 1;
+    }
+};
+
+/// Builds Waylode's `inputSchema.properties` for a shared `devmap_*` tool
+/// directly from `devmap-mcp-contract`, prepending Waylode's required
+/// `repo_path` property and annotating bounded string descriptions with their
+/// character unit so Waylode's schema-unit invariants stay explicit.
+fn contract_properties(tool_name: &str) -> Value {
+    let schema = devmap_mcp_contract::tool_input_schema(tool_name)
+        .unwrap_or_else(|| panic!("missing contract schema for {tool_name}"));
+    let mut out = Map::new();
+    out.insert("repo_path".into(), repo_spec().schema());
+    if let Some(props) = schema.get("properties").and_then(Value::as_object) {
+        for (key, value) in props {
+            out.insert(key.clone(), with_char_unit_note(value.clone()));
+        }
+    }
+    Value::Object(out)
 }
 
-fn confidence_spec() -> Spec {
-    Spec::Num {
-        desc: "Minimum edge confidence in [0,1] (default 0.0)",
-        min: 0.0,
-        max: 1.0,
+fn with_char_unit_note(mut prop: Value) -> Value {
+    let Some(obj) = prop.as_object_mut() else {
+        return prop;
+    };
+    let ty = obj.get("type").and_then(Value::as_str);
+    if ty == Some("string") && obj.get("enum").is_none() {
+        if let Some(max) = obj.get("maxLength").and_then(Value::as_u64) {
+            let desc = obj.get("description").and_then(Value::as_str).unwrap_or("");
+            if !desc.contains("characters)") && !desc.contains("bytes, UTF-8)") {
+                obj.insert(
+                    "description".into(),
+                    Value::String(format!("{desc} (at most {max} characters)")),
+                );
+            }
+        }
+    } else if ty == Some("array") {
+        let item_max = obj
+            .get("items")
+            .and_then(|items| items.get("maxLength"))
+            .and_then(Value::as_u64);
+        if let Some(max) = item_max {
+            let desc = obj.get("description").and_then(Value::as_str).unwrap_or("");
+            if !desc.contains("characters)") && !desc.contains("bytes, UTF-8)") {
+                obj.insert(
+                    "description".into(),
+                    Value::String(format!("{desc} (each item at most {max} characters)")),
+                );
+            }
+        }
+    }
+    prop
+}
+
+/// Builds the schema `from_args` enforces: everything in `object_schema()`
+/// (`type`, `required`, `additionalProperties: false`, `enum`, string/array
+/// bounds) except numeric `minimum`/`maximum` (other than `minimum: 0` on
+/// unsigned integer fields), matching `tool_args!` so direct `handle()` calls
+/// let `WalkBounds::resolve()` refuse out-of-range numbers with `available: false`
+/// while `handle_tool_call` enforces full `object_schema()` via `validate()`.
+fn from_args_schema(mut schema: Value) -> Value {
+    if let Some(props) = schema.get_mut("properties").and_then(Value::as_object_mut) {
+        for prop in props.values_mut() {
+            if let Some(obj) = prop.as_object_mut() {
+                match obj.get("type").and_then(Value::as_str) {
+                    Some("integer") => {
+                        obj.insert("maximum".into(), json!(u32::MAX));
+                        if obj
+                            .get("minimum")
+                            .and_then(Value::as_i64)
+                            .is_some_and(|m| m > 0)
+                        {
+                            obj.insert("minimum".into(), json!(0));
+                        }
+                    }
+                    Some("number") => {
+                        obj.remove("minimum");
+                        obj.remove("maximum");
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+    schema
+}
+
+fn validated_object<'a>(
+    schema: &Value,
+    arguments: &'a Value,
+) -> Result<&'a Map<String, Value>, Vec<Violation>> {
+    let violations = validate(arguments, &from_args_schema(schema.clone()));
+    if !violations.is_empty() {
+        return Err(violations);
+    }
+    Ok(arguments
+        .as_object()
+        .expect("validate guarantees an object"))
+}
+
+fn get_str(obj: &Map<String, Value>, key: &str) -> Option<String> {
+    obj.get(key).and_then(Value::as_str).map(str::to_owned)
+}
+
+fn get_bool(obj: &Map<String, Value>, key: &str) -> Option<bool> {
+    obj.get(key).and_then(Value::as_bool)
+}
+
+fn get_u32(obj: &Map<String, Value>, key: &str) -> Option<u32> {
+    obj.get(key)
+        .and_then(Value::as_number)
+        .and_then(exact_int)
+        .and_then(|n| u32::try_from(n).ok())
+}
+
+fn get_usize(obj: &Map<String, Value>, key: &str) -> Option<usize> {
+    obj.get(key)
+        .and_then(Value::as_number)
+        .and_then(exact_int)
+        .and_then(|n| usize::try_from(n).ok())
+}
+
+fn get_f32(obj: &Map<String, Value>, key: &str) -> Option<f32> {
+    obj.get(key).and_then(Value::as_f64).map(|v| v as f32)
+}
+
+fn get_str_vec(obj: &Map<String, Value>, key: &str) -> Option<Vec<String>> {
+    obj.get(key).and_then(Value::as_array).map(|arr| {
+        arr.iter()
+            .filter_map(Value::as_str)
+            .map(str::to_owned)
+            .collect()
+    })
+}
+
+#[cfg(test)]
+fn insert_opt<T: serde::Serialize>(map: &mut Map<String, Value>, key: &str, value: &Option<T>) {
+    if let Some(v) = value {
+        map.insert(key.into(), json!(v));
     }
 }
 
-fn min_rung_spec() -> Spec {
-    path_spec("Optional minimum resolution rung")
+// ---------------------------------------------------------------------------
+// Contract-backed ToolArgs structs for all 12 shared `devmap_*` tools.
+// Each struct derives its JSON Schema from `devmap_mcp_contract` (+ required
+// `repo_path`) and converts into the corresponding `devmap_mcp_contract::*Args`
+// struct literal for compile-time drift detection.
+// ---------------------------------------------------------------------------
+
+pub(super) struct StatusArgs {
+    pub repo_path: String,
 }
 
-fn targets_spec() -> Spec {
-    Spec::StrArray {
-        desc: "Symbols or file paths (max 16)",
-        min_items: 1,
-        max_items: crate::codeintel::MAX_NEIGHBOR_TARGETS,
-        item_min: 1,
-        item_max: MAX_ARG_CHARS as usize,
-        unit: Unit::Chars,
+impl StatusArgs {
+    fn into_contract(self) -> (String, devmap_mcp_contract::StatusArgs) {
+        (self.repo_path, devmap_mcp_contract::StatusArgs {})
     }
 }
 
-// Argument structs for the tools whose shape is their own. The ones shared with
-// the `gitpulse_*` surface (`RepoArgs`, `BudgetArgs`) live in the
-// parent module.
-
-tool_args! {
-    pub(super) struct DependenciesArgs {
-        repo_path: String = repo_spec(),
-        target: String = path_spec("File or symbol whose dependencies to read"),
-        budget: Option<u32> = budget_spec(),
-        min_confidence: Option<f32> = confidence_spec(),
-        min_rung: Option<String> = min_rung_spec(),
+impl ToolArgs for StatusArgs {
+    const FIELDS: &'static [&'static str] = &["repo_path"];
+    fn properties() -> Value {
+        contract_properties("devmap_status")
+    }
+    fn required() -> Vec<&'static str> {
+        vec!["repo_path"]
+    }
+    fn from_args(arguments: &Value) -> Result<Self, Vec<Violation>> {
+        let obj = validated_object(&Self::object_schema(), arguments)?;
+        Ok(Self {
+            repo_path: get_str(obj, "repo_path").expect("required"),
+        })
+    }
+    #[cfg(test)]
+    fn to_value(&self) -> Value {
+        json!({ "repo_path": self.repo_path })
     }
 }
 
-tool_args! {
-    pub(super) struct ImpactArgs {
-        repo_path: String = repo_spec(),
-        target: String = path_spec("Symbol or file path"),
-        budget: Option<u32> = budget_spec(),
-        depth: Option<usize> = depth_spec(),
-        min_confidence: Option<f32> = confidence_spec(),
-        min_rung: Option<String> = min_rung_spec(),
+pub(super) struct SearchArgs {
+    pub repo_path: String,
+    pub query: String,
+    pub budget: Option<u32>,
+    pub semantic: Option<bool>,
+    pub paths: Option<Vec<String>>,
+    pub path: Option<String>,
+    pub languages: Option<Vec<String>>,
+    pub language: Option<String>,
+    pub kinds: Option<Vec<String>>,
+    pub kind: Option<String>,
+}
+
+impl SearchArgs {
+    fn into_contract(self) -> (String, devmap_mcp_contract::SearchArgs) {
+        (
+            self.repo_path,
+            devmap_mcp_contract::SearchArgs {
+                query: self.query,
+                budget: self.budget.unwrap_or(devmap_mcp_contract::DEFAULT_BUDGET),
+                semantic: self.semantic.unwrap_or(false),
+                paths: self.paths.unwrap_or_default(),
+                path: self.path,
+                languages: self.languages.unwrap_or_default(),
+                language: self.language,
+                kinds: self.kinds.unwrap_or_default(),
+                kind: self.kind,
+            },
+        )
     }
 }
 
-tool_args! {
-    pub(super) struct TraceArgs {
-        repo_path: String = repo_spec(),
-        from: String = path_spec("Origin symbol or file"),
-        to: String = path_spec("Destination symbol or file"),
-        budget: Option<u32> = budget_spec(),
-        depth: Option<usize> = depth_spec(),
-        min_confidence: Option<f32> = confidence_spec(),
-        min_rung: Option<String> = min_rung_spec(),
+impl ToolArgs for SearchArgs {
+    const FIELDS: &'static [&'static str] = &[
+        "repo_path",
+        "query",
+        "budget",
+        "semantic",
+        "paths",
+        "path",
+        "languages",
+        "language",
+        "kinds",
+        "kind",
+    ];
+    fn properties() -> Value {
+        contract_properties("devmap_search")
+    }
+    fn required() -> Vec<&'static str> {
+        vec!["repo_path", "query"]
+    }
+    fn from_args(arguments: &Value) -> Result<Self, Vec<Violation>> {
+        let obj = validated_object(&Self::object_schema(), arguments)?;
+        Ok(Self {
+            repo_path: get_str(obj, "repo_path").expect("required"),
+            query: get_str(obj, "query").expect("required"),
+            budget: get_u32(obj, "budget"),
+            semantic: get_bool(obj, "semantic"),
+            paths: get_str_vec(obj, "paths"),
+            path: get_str(obj, "path"),
+            languages: get_str_vec(obj, "languages"),
+            language: get_str(obj, "language"),
+            kinds: get_str_vec(obj, "kinds"),
+            kind: get_str(obj, "kind"),
+        })
+    }
+    #[cfg(test)]
+    fn to_value(&self) -> Value {
+        let mut map = Map::new();
+        map.insert("repo_path".into(), json!(self.repo_path));
+        map.insert("query".into(), json!(self.query));
+        insert_opt(&mut map, "budget", &self.budget);
+        insert_opt(&mut map, "semantic", &self.semantic);
+        insert_opt(&mut map, "paths", &self.paths);
+        insert_opt(&mut map, "path", &self.path);
+        insert_opt(&mut map, "languages", &self.languages);
+        insert_opt(&mut map, "language", &self.language);
+        insert_opt(&mut map, "kinds", &self.kinds);
+        insert_opt(&mut map, "kind", &self.kind);
+        Value::Object(map)
     }
 }
 
-tool_args! {
-    pub(super) struct NeighborsArgs {
-        repo_path: String = repo_spec(),
-        targets: Vec<String> = targets_spec(),
-        budget: Option<u32> = budget_spec(),
-        depth: Option<usize> = depth_spec(),
-        min_confidence: Option<f32> = confidence_spec(),
+pub(super) struct DependenciesArgs {
+    pub repo_path: String,
+    pub target: String,
+    pub budget: Option<u32>,
+    pub min_confidence: Option<f32>,
+    pub min_rung: Option<String>,
+}
+
+impl DependenciesArgs {
+    fn into_contract(self) -> (String, devmap_mcp_contract::DependenciesArgs) {
+        (
+            self.repo_path,
+            devmap_mcp_contract::DependenciesArgs {
+                target: self.target,
+                budget: self.budget.unwrap_or(devmap_mcp_contract::DEFAULT_BUDGET),
+                min_confidence: self.min_confidence.unwrap_or(0.0),
+                min_rung: self.min_rung,
+            },
+        )
     }
 }
 
-tool_args! {
-    pub(super) struct PreviewArgs {
-        repo_path: String = repo_spec(),
-        file: String = path_spec("Repository-relative path being edited"),
-        content: String = Spec::chars("Proposed full replacement content", 0, 1_048_576),
-        budget: Option<u32> = budget_spec(),
+impl ToolArgs for DependenciesArgs {
+    const FIELDS: &'static [&'static str] = &[
+        "repo_path",
+        "target",
+        "budget",
+        "min_confidence",
+        "min_rung",
+    ];
+    fn properties() -> Value {
+        contract_properties("devmap_dependencies")
+    }
+    fn required() -> Vec<&'static str> {
+        vec!["repo_path", "target"]
+    }
+    fn from_args(arguments: &Value) -> Result<Self, Vec<Violation>> {
+        let obj = validated_object(&Self::object_schema(), arguments)?;
+        Ok(Self {
+            repo_path: get_str(obj, "repo_path").expect("required"),
+            target: get_str(obj, "target").expect("required"),
+            budget: get_u32(obj, "budget"),
+            min_confidence: get_f32(obj, "min_confidence"),
+            min_rung: get_str(obj, "min_rung"),
+        })
+    }
+    #[cfg(test)]
+    fn to_value(&self) -> Value {
+        let mut map = Map::new();
+        map.insert("repo_path".into(), json!(self.repo_path));
+        map.insert("target".into(), json!(self.target));
+        insert_opt(&mut map, "budget", &self.budget);
+        insert_opt(&mut map, "min_confidence", &self.min_confidence);
+        insert_opt(&mut map, "min_rung", &self.min_rung);
+        Value::Object(map)
     }
 }
 
-// The path, language and kind narrowing `search` and `explore` share. The plural
-// lists and the single-value spellings are the standalone server's, and both are
-// read: a single value is one more entry of its list.
-fn paths_spec() -> Spec {
-    Spec::chars_array(
-        "Restrict to files under these repository-relative path prefixes (`src/`); a prefix that matches no indexed file is refused",
-        devmap_query::MAX_SCOPE_PATHS,
-        MAX_ARG_CHARS as usize,
-    )
+pub(super) struct ImpactArgs {
+    pub repo_path: String,
+    pub target: String,
+    pub budget: Option<u32>,
+    pub depth: Option<usize>,
+    pub min_rung: Option<String>,
+    pub layers: Option<bool>,
 }
 
-fn languages_spec() -> Spec {
-    Spec::chars_array(
-        "Restrict to files in these languages, as the index labels them (`rust`, `typescript`); a language no indexed file has is refused",
-        devmap_query::MAX_SCOPE_LANGUAGES,
-        64,
-    )
-}
-
-fn kinds_spec() -> Spec {
-    Spec::chars_array(
-        "Restrict to these symbol kinds (`function`, `struct`), ignoring case; an unknown kind is refused and the known ones listed",
-        devmap_query::MAX_SCOPE_KINDS,
-        64,
-    )
-}
-
-tool_args! {
-    pub(super) struct SearchArgs {
-        repo_path: String = repo_spec(),
-        query: String = path_spec("Symbol name or prefix"),
-        budget: Option<u32> = budget_spec(),
-        paths: Option<Vec<String>> = paths_spec(),
-        path: Option<String> = path_spec("One path prefix; same as a single entry of paths"),
-        languages: Option<Vec<String>> = languages_spec(),
-        language: Option<String> = Spec::chars("One language; same as a single entry of languages", 1, 64),
-        kinds: Option<Vec<String>> = kinds_spec(),
-        kind: Option<String> = Spec::chars("One symbol kind; same as a single entry of kinds", 1, 64),
+impl ImpactArgs {
+    fn into_contract(self) -> (String, devmap_mcp_contract::ImpactArgs) {
+        (
+            self.repo_path,
+            devmap_mcp_contract::ImpactArgs {
+                target: self.target,
+                budget: self.budget.unwrap_or(devmap_mcp_contract::DEFAULT_BUDGET),
+                depth: self.depth.unwrap_or(devmap_mcp_contract::DEFAULT_DEPTH),
+                min_rung: self.min_rung,
+                layers: self.layers.unwrap_or(false),
+            },
+        )
     }
 }
 
-tool_args! {
-    pub(super) struct ExploreArgs {
-        repo_path: String = repo_spec(),
-        query: String = path_spec("Symbol name or fragment"),
-        budget: Option<u32> = budget_spec(),
-        limit: Option<u32> = Spec::int("Maximum definitions to return (default 20)", 1, 100),
-        depth: Option<usize> = depth_spec(),
-        min_confidence: Option<f32> = confidence_spec(),
-        paths: Option<Vec<String>> = paths_spec(),
-        path: Option<String> = path_spec("One path prefix; same as a single entry of paths"),
-        languages: Option<Vec<String>> = languages_spec(),
-        language: Option<String> = Spec::chars("One language; same as a single entry of languages", 1, 64),
-        kinds: Option<Vec<String>> = kinds_spec(),
-        kind: Option<String> = Spec::chars("One symbol kind; same as a single entry of kinds", 1, 64),
+impl ToolArgs for ImpactArgs {
+    const FIELDS: &'static [&'static str] = &[
+        "repo_path",
+        "target",
+        "budget",
+        "depth",
+        "min_rung",
+        "layers",
+    ];
+    fn properties() -> Value {
+        contract_properties("devmap_impact")
+    }
+    fn required() -> Vec<&'static str> {
+        vec!["repo_path", "target"]
+    }
+    fn from_args(arguments: &Value) -> Result<Self, Vec<Violation>> {
+        let obj = validated_object(&Self::object_schema(), arguments)?;
+        Ok(Self {
+            repo_path: get_str(obj, "repo_path").expect("required"),
+            target: get_str(obj, "target").expect("required"),
+            budget: get_u32(obj, "budget"),
+            depth: get_usize(obj, "depth"),
+            min_rung: get_str(obj, "min_rung"),
+            layers: get_bool(obj, "layers"),
+        })
+    }
+    #[cfg(test)]
+    fn to_value(&self) -> Value {
+        let mut map = Map::new();
+        map.insert("repo_path".into(), json!(self.repo_path));
+        map.insert("target".into(), json!(self.target));
+        insert_opt(&mut map, "budget", &self.budget);
+        insert_opt(&mut map, "depth", &self.depth);
+        insert_opt(&mut map, "min_rung", &self.min_rung);
+        insert_opt(&mut map, "layers", &self.layers);
+        Value::Object(map)
+    }
+}
+
+pub(super) struct TraceArgs {
+    pub repo_path: String,
+    pub from: String,
+    pub to: Option<String>,
+    pub budget: Option<u32>,
+    pub depth: Option<usize>,
+    pub min_rung: Option<String>,
+}
+
+impl TraceArgs {
+    fn into_contract(self) -> (String, devmap_mcp_contract::TraceArgs) {
+        (
+            self.repo_path,
+            devmap_mcp_contract::TraceArgs {
+                from: self.from,
+                to: self.to,
+                budget: self.budget.unwrap_or(devmap_mcp_contract::DEFAULT_BUDGET),
+                depth: self.depth.unwrap_or(devmap_mcp_contract::DEFAULT_DEPTH),
+                min_rung: self.min_rung,
+            },
+        )
+    }
+}
+
+impl ToolArgs for TraceArgs {
+    const FIELDS: &'static [&'static str] =
+        &["repo_path", "from", "to", "budget", "depth", "min_rung"];
+    fn properties() -> Value {
+        contract_properties("devmap_trace")
+    }
+    fn required() -> Vec<&'static str> {
+        vec!["repo_path", "from"]
+    }
+    fn from_args(arguments: &Value) -> Result<Self, Vec<Violation>> {
+        let obj = validated_object(&Self::object_schema(), arguments)?;
+        Ok(Self {
+            repo_path: get_str(obj, "repo_path").expect("required"),
+            from: get_str(obj, "from").expect("required"),
+            to: get_str(obj, "to"),
+            budget: get_u32(obj, "budget"),
+            depth: get_usize(obj, "depth"),
+            min_rung: get_str(obj, "min_rung"),
+        })
+    }
+    #[cfg(test)]
+    fn to_value(&self) -> Value {
+        let mut map = Map::new();
+        map.insert("repo_path".into(), json!(self.repo_path));
+        map.insert("from".into(), json!(self.from));
+        insert_opt(&mut map, "to", &self.to);
+        insert_opt(&mut map, "budget", &self.budget);
+        insert_opt(&mut map, "depth", &self.depth);
+        insert_opt(&mut map, "min_rung", &self.min_rung);
+        Value::Object(map)
+    }
+}
+
+pub(super) struct NeighborsArgs {
+    pub repo_path: String,
+    pub targets: Vec<String>,
+    pub budget: Option<u32>,
+    pub depth: Option<usize>,
+    pub min_confidence: Option<f32>,
+    pub min_rung: Option<String>,
+}
+
+impl NeighborsArgs {
+    fn into_contract(self) -> (String, devmap_mcp_contract::NeighborsArgs) {
+        (
+            self.repo_path,
+            devmap_mcp_contract::NeighborsArgs {
+                targets: self.targets,
+                budget: self.budget.unwrap_or(devmap_mcp_contract::DEFAULT_BUDGET),
+                depth: self.depth.unwrap_or(devmap_mcp_contract::DEFAULT_DEPTH),
+                min_confidence: self.min_confidence.unwrap_or(0.0),
+                min_rung: self.min_rung,
+            },
+        )
+    }
+}
+
+impl ToolArgs for NeighborsArgs {
+    const FIELDS: &'static [&'static str] = &[
+        "repo_path",
+        "targets",
+        "budget",
+        "depth",
+        "min_confidence",
+        "min_rung",
+    ];
+    fn properties() -> Value {
+        contract_properties("devmap_neighbors")
+    }
+    fn required() -> Vec<&'static str> {
+        vec!["repo_path", "targets"]
+    }
+    fn from_args(arguments: &Value) -> Result<Self, Vec<Violation>> {
+        let obj = validated_object(&Self::object_schema(), arguments)?;
+        Ok(Self {
+            repo_path: get_str(obj, "repo_path").expect("required"),
+            targets: get_str_vec(obj, "targets").expect("required"),
+            budget: get_u32(obj, "budget"),
+            depth: get_usize(obj, "depth"),
+            min_confidence: get_f32(obj, "min_confidence"),
+            min_rung: get_str(obj, "min_rung"),
+        })
+    }
+    #[cfg(test)]
+    fn to_value(&self) -> Value {
+        let mut map = Map::new();
+        map.insert("repo_path".into(), json!(self.repo_path));
+        map.insert("targets".into(), json!(self.targets));
+        insert_opt(&mut map, "budget", &self.budget);
+        insert_opt(&mut map, "depth", &self.depth);
+        insert_opt(&mut map, "min_confidence", &self.min_confidence);
+        insert_opt(&mut map, "min_rung", &self.min_rung);
+        Value::Object(map)
+    }
+}
+
+pub(super) struct DeadSymbolsArgs {
+    pub repo_path: String,
+    pub budget: Option<u32>,
+}
+
+impl DeadSymbolsArgs {
+    fn into_contract(self) -> (String, devmap_mcp_contract::DeadSymbolsArgs) {
+        (
+            self.repo_path,
+            devmap_mcp_contract::DeadSymbolsArgs {
+                budget: self.budget.unwrap_or(devmap_mcp_contract::DEFAULT_BUDGET),
+            },
+        )
+    }
+}
+
+impl ToolArgs for DeadSymbolsArgs {
+    const FIELDS: &'static [&'static str] = &["repo_path", "budget"];
+    fn properties() -> Value {
+        contract_properties("devmap_dead_symbols")
+    }
+    fn required() -> Vec<&'static str> {
+        vec!["repo_path"]
+    }
+    fn from_args(arguments: &Value) -> Result<Self, Vec<Violation>> {
+        let obj = validated_object(&Self::object_schema(), arguments)?;
+        Ok(Self {
+            repo_path: get_str(obj, "repo_path").expect("required"),
+            budget: get_u32(obj, "budget"),
+        })
+    }
+    #[cfg(test)]
+    fn to_value(&self) -> Value {
+        let mut map = Map::new();
+        map.insert("repo_path".into(), json!(self.repo_path));
+        insert_opt(&mut map, "budget", &self.budget);
+        Value::Object(map)
+    }
+}
+
+pub(super) struct ClonesArgs {
+    pub repo_path: String,
+    pub budget: Option<u32>,
+    pub kind: Option<String>,
+    pub min_nodes: Option<usize>,
+    pub path: Option<String>,
+}
+
+impl ClonesArgs {
+    fn into_contract(self) -> (String, devmap_mcp_contract::ClonesArgs) {
+        (
+            self.repo_path,
+            devmap_mcp_contract::ClonesArgs {
+                budget: self.budget.unwrap_or(devmap_mcp_contract::DEFAULT_BUDGET),
+                kind: self.kind,
+                min_nodes: self.min_nodes,
+                path: self.path,
+            },
+        )
+    }
+}
+
+impl ToolArgs for ClonesArgs {
+    const FIELDS: &'static [&'static str] = &["repo_path", "budget", "kind", "min_nodes", "path"];
+    fn properties() -> Value {
+        contract_properties("devmap_clones")
+    }
+    fn required() -> Vec<&'static str> {
+        vec!["repo_path"]
+    }
+    fn from_args(arguments: &Value) -> Result<Self, Vec<Violation>> {
+        let obj = validated_object(&Self::object_schema(), arguments)?;
+        Ok(Self {
+            repo_path: get_str(obj, "repo_path").expect("required"),
+            budget: get_u32(obj, "budget"),
+            kind: get_str(obj, "kind"),
+            min_nodes: get_usize(obj, "min_nodes"),
+            path: get_str(obj, "path"),
+        })
+    }
+    #[cfg(test)]
+    fn to_value(&self) -> Value {
+        let mut map = Map::new();
+        map.insert("repo_path".into(), json!(self.repo_path));
+        insert_opt(&mut map, "budget", &self.budget);
+        insert_opt(&mut map, "kind", &self.kind);
+        insert_opt(&mut map, "min_nodes", &self.min_nodes);
+        insert_opt(&mut map, "path", &self.path);
+        Value::Object(map)
+    }
+}
+
+pub(super) struct PreviewArgs {
+    pub repo_path: String,
+    pub file: String,
+    pub content: String,
+    pub budget: Option<u32>,
+    pub min_confidence: Option<f32>,
+}
+
+impl PreviewArgs {
+    fn into_contract(self) -> (String, devmap_mcp_contract::PreviewArgs) {
+        (
+            self.repo_path,
+            devmap_mcp_contract::PreviewArgs {
+                file: self.file,
+                content: self.content,
+                budget: self.budget.unwrap_or(devmap_mcp_contract::DEFAULT_BUDGET),
+                min_confidence: self
+                    .min_confidence
+                    .unwrap_or(devmap_query::PREVIEW_CALLER_MIN_CONFIDENCE),
+            },
+        )
+    }
+}
+
+impl ToolArgs for PreviewArgs {
+    const FIELDS: &'static [&'static str] =
+        &["repo_path", "file", "content", "budget", "min_confidence"];
+    fn properties() -> Value {
+        contract_properties("devmap_preview")
+    }
+    fn required() -> Vec<&'static str> {
+        vec!["repo_path", "file", "content"]
+    }
+    fn from_args(arguments: &Value) -> Result<Self, Vec<Violation>> {
+        let obj = validated_object(&Self::object_schema(), arguments)?;
+        Ok(Self {
+            repo_path: get_str(obj, "repo_path").expect("required"),
+            file: get_str(obj, "file").expect("required"),
+            content: get_str(obj, "content").expect("required"),
+            budget: get_u32(obj, "budget"),
+            min_confidence: get_f32(obj, "min_confidence"),
+        })
+    }
+    #[cfg(test)]
+    fn to_value(&self) -> Value {
+        let mut map = Map::new();
+        map.insert("repo_path".into(), json!(self.repo_path));
+        map.insert("file".into(), json!(self.file));
+        map.insert("content".into(), json!(self.content));
+        insert_opt(&mut map, "budget", &self.budget);
+        insert_opt(&mut map, "min_confidence", &self.min_confidence);
+        Value::Object(map)
+    }
+}
+
+pub(super) struct ExploreArgs {
+    pub repo_path: String,
+    pub query: String,
+    pub budget: Option<u32>,
+    pub limit: Option<usize>,
+    pub depth: Option<usize>,
+    pub min_confidence: Option<f32>,
+    pub paths: Option<Vec<String>>,
+    pub path: Option<String>,
+    pub languages: Option<Vec<String>>,
+    pub language: Option<String>,
+    pub kinds: Option<Vec<String>>,
+    pub kind: Option<String>,
+}
+
+impl ExploreArgs {
+    fn into_contract(self) -> (String, devmap_mcp_contract::ExploreArgs) {
+        (
+            self.repo_path,
+            devmap_mcp_contract::ExploreArgs {
+                query: self.query,
+                budget: self.budget.unwrap_or(devmap_mcp_contract::DEFAULT_BUDGET),
+                limit: self
+                    .limit
+                    .unwrap_or(devmap_mcp_contract::DEFAULT_EXPLORE_LIMIT),
+                depth: self.depth.unwrap_or(devmap_mcp_contract::DEFAULT_DEPTH),
+                min_confidence: self.min_confidence.unwrap_or(0.0),
+                paths: self.paths.unwrap_or_default(),
+                path: self.path,
+                languages: self.languages.unwrap_or_default(),
+                language: self.language,
+                kinds: self.kinds.unwrap_or_default(),
+                kind: self.kind,
+            },
+        )
+    }
+}
+
+impl ToolArgs for ExploreArgs {
+    const FIELDS: &'static [&'static str] = &[
+        "repo_path",
+        "query",
+        "budget",
+        "limit",
+        "depth",
+        "min_confidence",
+        "paths",
+        "path",
+        "languages",
+        "language",
+        "kinds",
+        "kind",
+    ];
+    fn properties() -> Value {
+        contract_properties("devmap_explore")
+    }
+    fn required() -> Vec<&'static str> {
+        vec!["repo_path", "query"]
+    }
+    fn from_args(arguments: &Value) -> Result<Self, Vec<Violation>> {
+        let obj = validated_object(&Self::object_schema(), arguments)?;
+        Ok(Self {
+            repo_path: get_str(obj, "repo_path").expect("required"),
+            query: get_str(obj, "query").expect("required"),
+            budget: get_u32(obj, "budget"),
+            limit: get_usize(obj, "limit"),
+            depth: get_usize(obj, "depth"),
+            min_confidence: get_f32(obj, "min_confidence"),
+            paths: get_str_vec(obj, "paths"),
+            path: get_str(obj, "path"),
+            languages: get_str_vec(obj, "languages"),
+            language: get_str(obj, "language"),
+            kinds: get_str_vec(obj, "kinds"),
+            kind: get_str(obj, "kind"),
+        })
+    }
+    #[cfg(test)]
+    fn to_value(&self) -> Value {
+        let mut map = Map::new();
+        map.insert("repo_path".into(), json!(self.repo_path));
+        map.insert("query".into(), json!(self.query));
+        insert_opt(&mut map, "budget", &self.budget);
+        insert_opt(&mut map, "limit", &self.limit);
+        insert_opt(&mut map, "depth", &self.depth);
+        insert_opt(&mut map, "min_confidence", &self.min_confidence);
+        insert_opt(&mut map, "paths", &self.paths);
+        insert_opt(&mut map, "path", &self.path);
+        insert_opt(&mut map, "languages", &self.languages);
+        insert_opt(&mut map, "language", &self.language);
+        insert_opt(&mut map, "kinds", &self.kinds);
+        insert_opt(&mut map, "kind", &self.kind);
+        Value::Object(map)
     }
 }
 
 /// The options both name queries run with on this surface: the caller's
 /// filters, a verified freshness verdict, and (for `explore`) the neighbourhood.
 fn name_query_options(
-    paths: Option<Vec<String>>,
+    paths: Vec<String>,
     path: Option<String>,
-    languages: Option<Vec<String>>,
+    languages: Vec<String>,
     language: Option<String>,
-    kinds: Option<Vec<String>>,
+    kinds: Vec<String>,
     kind: Option<String>,
     neighborhood: bool,
 ) -> NameQueryOptions {
-    let joined = |list: Option<Vec<String>>, one: Option<String>| -> Vec<String> {
-        list.into_iter().flatten().chain(one).collect()
+    let joined = |list: Vec<String>, one: Option<String>| -> Vec<String> {
+        list.into_iter().chain(one).collect()
     };
     NameQueryOptions {
         paths: joined(paths, path),
@@ -212,24 +821,119 @@ fn name_query_options(
     }
 }
 
-tool_args! {
-    pub(super) struct AffectedTestsArgs {
-        repo_path: String = repo_spec(),
-        targets: Vec<String> = targets_spec(),
-        budget: Option<u32> = budget_spec(),
-        depth: Option<usize> = depth_spec(),
-        min_confidence: Option<f32> = confidence_spec(),
+pub(super) struct AffectedTestsArgs {
+    pub repo_path: String,
+    pub targets: Vec<String>,
+    pub budget: Option<u32>,
+    pub depth: Option<usize>,
+    pub min_confidence: Option<f32>,
+}
+
+impl AffectedTestsArgs {
+    fn into_contract(self) -> (String, devmap_mcp_contract::AffectedTestsArgs) {
+        (
+            self.repo_path,
+            devmap_mcp_contract::AffectedTestsArgs {
+                targets: self.targets,
+                budget: self.budget.unwrap_or(devmap_mcp_contract::DEFAULT_BUDGET),
+                depth: self.depth.unwrap_or(devmap_mcp_contract::DEFAULT_DEPTH),
+                min_confidence: self.min_confidence.unwrap_or(0.0),
+            },
+        )
     }
 }
 
-tool_args! {
-    pub(super) struct AskEvidenceArgs {
-        repo_path: String = repo_spec(),
-        query: String = path_spec("A plain-language question or description of behaviour."),
-        budget: Option<u32> = budget_spec(),
-        min_confidence: Option<f32> = confidence_spec(),
-        paths: Option<Vec<String>> = paths_spec(),
-        languages: Option<Vec<String>> = languages_spec(),
+impl ToolArgs for AffectedTestsArgs {
+    const FIELDS: &'static [&'static str] =
+        &["repo_path", "targets", "budget", "depth", "min_confidence"];
+    fn properties() -> Value {
+        contract_properties("devmap_affected_tests")
+    }
+    fn required() -> Vec<&'static str> {
+        vec!["repo_path", "targets"]
+    }
+    fn from_args(arguments: &Value) -> Result<Self, Vec<Violation>> {
+        let obj = validated_object(&Self::object_schema(), arguments)?;
+        Ok(Self {
+            repo_path: get_str(obj, "repo_path").expect("required"),
+            targets: get_str_vec(obj, "targets").expect("required"),
+            budget: get_u32(obj, "budget"),
+            depth: get_usize(obj, "depth"),
+            min_confidence: get_f32(obj, "min_confidence"),
+        })
+    }
+    #[cfg(test)]
+    fn to_value(&self) -> Value {
+        let mut map = Map::new();
+        map.insert("repo_path".into(), json!(self.repo_path));
+        map.insert("targets".into(), json!(self.targets));
+        insert_opt(&mut map, "budget", &self.budget);
+        insert_opt(&mut map, "depth", &self.depth);
+        insert_opt(&mut map, "min_confidence", &self.min_confidence);
+        Value::Object(map)
+    }
+}
+
+pub(super) struct AskEvidenceArgs {
+    pub repo_path: String,
+    pub query: String,
+    pub budget: Option<u32>,
+    pub min_confidence: Option<f32>,
+    pub paths: Option<Vec<String>>,
+    pub languages: Option<Vec<String>>,
+}
+
+impl AskEvidenceArgs {
+    fn into_contract(self) -> (String, devmap_mcp_contract::AskEvidenceArgs) {
+        (
+            self.repo_path,
+            devmap_mcp_contract::AskEvidenceArgs {
+                query: self.query,
+                budget: self.budget.unwrap_or(devmap_mcp_contract::DEFAULT_BUDGET),
+                min_confidence: self.min_confidence.unwrap_or(1.0),
+                paths: self.paths.unwrap_or_default(),
+                languages: self.languages.unwrap_or_default(),
+            },
+        )
+    }
+}
+
+impl ToolArgs for AskEvidenceArgs {
+    const FIELDS: &'static [&'static str] = &[
+        "repo_path",
+        "query",
+        "budget",
+        "min_confidence",
+        "paths",
+        "languages",
+    ];
+    fn properties() -> Value {
+        contract_properties("devmap_ask_evidence")
+    }
+    fn required() -> Vec<&'static str> {
+        vec!["repo_path", "query"]
+    }
+    fn from_args(arguments: &Value) -> Result<Self, Vec<Violation>> {
+        let obj = validated_object(&Self::object_schema(), arguments)?;
+        Ok(Self {
+            repo_path: get_str(obj, "repo_path").expect("required"),
+            query: get_str(obj, "query").expect("required"),
+            budget: get_u32(obj, "budget"),
+            min_confidence: get_f32(obj, "min_confidence"),
+            paths: get_str_vec(obj, "paths"),
+            languages: get_str_vec(obj, "languages"),
+        })
+    }
+    #[cfg(test)]
+    fn to_value(&self) -> Value {
+        let mut map = Map::new();
+        map.insert("repo_path".into(), json!(self.repo_path));
+        map.insert("query".into(), json!(self.query));
+        insert_opt(&mut map, "budget", &self.budget);
+        insert_opt(&mut map, "min_confidence", &self.min_confidence);
+        insert_opt(&mut map, "paths", &self.paths);
+        insert_opt(&mut map, "languages", &self.languages);
+        Value::Object(map)
     }
 }
 
@@ -308,15 +1012,16 @@ fn neighbors_output_schema() -> Value {
 }
 
 fn status_output_schema() -> Value {
-    json!({
-        "type": "object",
-        "properties": {
-            "available": { "type": "boolean" },
-            "db_path": { "type": "string" },
-            "reason": { "type": ["string", "null"] }
-        },
-        "required": ["available", "db_path"]
-    })
+    devmap_mcp_contract::status_output_schema()
+}
+
+fn impact_output_schema() -> Value {
+    let mut schema = envelope_schema(edge_schema());
+    schema["properties"]
+        .as_object_mut()
+        .expect("envelope properties")
+        .insert("blast_radius".into(), blast_radius_schema());
+    schema
 }
 
 fn search_output_schema() -> Value {
@@ -518,8 +1223,8 @@ pub fn tool_definitions() -> Vec<Value> {
             "devmap_status",
             "DevMap status",
             "Index health for a repository: generation, node/edge counts, freshness. Call first when another DevMap tool returns an empty or surprising answer.",
-            RepoArgs::properties(),
-            &RepoArgs::required(),
+            StatusArgs::properties(),
+            &StatusArgs::required(),
             status_output_schema(),
         ),
         tool(
@@ -544,12 +1249,12 @@ pub fn tool_definitions() -> Vec<Value> {
             "Downstream blast radius / affected callers for a symbol or file.",
             ImpactArgs::properties(),
             &ImpactArgs::required(),
-            envelope_schema(edge_schema()),
+            impact_output_schema(),
         ),
         tool(
             "devmap_trace",
             "DevMap trace",
-            "Shortest edge path between two symbols in the code graph.",
+            "Shortest edge path between two symbols (or outbound reach from one symbol) in the code graph.",
             TraceArgs::properties(),
             &TraceArgs::required(),
             envelope_schema(edge_schema()),
@@ -566,16 +1271,16 @@ pub fn tool_definitions() -> Vec<Value> {
             "devmap_dead_symbols",
             "DevMap dead symbols",
             "Unreferenced symbols. Unavailable is reported; an empty list never means the check did not run.",
-            BudgetArgs::properties(),
-            &BudgetArgs::required(),
+            DeadSymbolsArgs::properties(),
+            &DeadSymbolsArgs::required(),
             dead_symbols_output_schema(),
         ),
         tool(
             "devmap_clones",
             "DevMap clones",
             "Duplicate and structurally similar code groups.",
-            BudgetArgs::properties(),
-            &BudgetArgs::required(),
+            ClonesArgs::properties(),
+            &ClonesArgs::required(),
             clones_output_schema(),
         ),
         tool(
@@ -615,11 +1320,9 @@ pub fn tool_definitions() -> Vec<Value> {
 
 /// `depth` and `min_confidence` as the caller sent them. A number out of range
 /// is refused by [`WalkBounds`], so neither is silently replaced by a default.
-/// A call that names no depth walks [`MCP_DEFAULT_WALK_DEPTH`], the figure
-/// `depth_spec` advertises, not the app's own deeper default.
 fn bounds(depth: Option<usize>, min_confidence: Option<f32>) -> WalkBounds {
     WalkBounds {
-        max_depth: Some(depth.unwrap_or(MCP_DEFAULT_WALK_DEPTH)),
+        max_depth: depth,
         min_confidence,
     }
 }
@@ -628,11 +1331,13 @@ fn bounds(depth: Option<usize>, min_confidence: Option<f32>) -> WalkBounds {
 pub fn handle(name: &str, arguments: &Value) -> Result<Value, CommandError> {
     match name {
         "devmap_status" => {
-            let a: RepoArgs = parse(name, arguments)?;
-            Ok(json!(crate::codeintel::status(&a.repo_path)))
+            let parsed: StatusArgs = parse(name, arguments)?;
+            let (repo_path, _args) = parsed.into_contract();
+            Ok(crate::codeintel::devmap_status_payload(&repo_path))
         }
         "devmap_search" => {
-            let a: SearchArgs = parse(name, arguments)?;
+            let parsed: SearchArgs = parse(name, arguments)?;
+            let (repo_path, a) = parsed.into_contract();
             let options = name_query_options(
                 a.paths,
                 a.path,
@@ -642,81 +1347,116 @@ pub fn handle(name: &str, arguments: &Value) -> Result<Value, CommandError> {
                 a.kind,
                 false,
             );
-            Ok(json!(crate::codeintel::search_with(
-                &a.repo_path,
+            Ok(json!(crate::codeintel::search_with_mode(
+                &repo_path,
                 &a.query,
-                a.budget,
+                Some(a.budget),
+                a.semantic,
                 &options
             )))
         }
         "devmap_dependencies" => {
-            let a: DependenciesArgs = parse(name, arguments)?;
+            let parsed: DependenciesArgs = parse(name, arguments)?;
+            let (repo_path, a) = parsed.into_contract();
             Ok(json!(crate::codeintel::dependencies_at_rung(
-                &a.repo_path,
+                &repo_path,
                 &a.target,
-                a.budget,
+                Some(a.budget),
                 a.min_rung.as_deref(),
-                bounds(None, a.min_confidence),
+                bounds(None, Some(a.min_confidence)),
                 None
             )))
         }
         "devmap_impact" => {
-            let a: ImpactArgs = parse(name, arguments)?;
-            Ok(json!(crate::codeintel::impact_at_rung(
-                &a.repo_path,
-                &a.target,
-                a.budget,
-                a.min_rung.as_deref(),
-                bounds(a.depth, a.min_confidence),
-                None
-            )))
+            let parsed: ImpactArgs = parse(name, arguments)?;
+            let (repo_path, a) = parsed.into_contract();
+            devmap_mcp_contract::validate_impact_args(a.layers, a.min_rung.as_deref())
+                .map_err(CommandError::from)?;
+            if a.layers {
+                let layered = crate::codeintel::impact_layered_with_depth(
+                    &repo_path,
+                    &a.target,
+                    Some(a.budget),
+                    Some(a.depth),
+                    None,
+                );
+                let mut value = json!(layered.edges);
+                if let Some(obj) = value.as_object_mut() {
+                    obj.insert("blast_radius".into(), json!(layered.blast_radius));
+                }
+                Ok(value)
+            } else {
+                Ok(json!(crate::codeintel::impact_at_rung(
+                    &repo_path,
+                    &a.target,
+                    Some(a.budget),
+                    a.min_rung.as_deref(),
+                    bounds(Some(a.depth), None),
+                    None
+                )))
+            }
         }
         "devmap_trace" => {
-            let a: TraceArgs = parse(name, arguments)?;
-            Ok(json!(crate::codeintel::trace_between_at_rung(
-                &a.repo_path,
+            let parsed: TraceArgs = parse(name, arguments)?;
+            let (repo_path, a) = parsed.into_contract();
+            Ok(json!(crate::codeintel::trace_at_rung(
+                &repo_path,
                 &a.from,
-                &a.to,
-                a.budget,
+                a.to.as_deref(),
+                Some(a.budget),
                 a.min_rung.as_deref(),
-                bounds(a.depth, a.min_confidence),
+                bounds(Some(a.depth), None),
                 None
             )))
         }
         "devmap_neighbors" => {
-            let a: NeighborsArgs = parse(name, arguments)?;
+            let parsed: NeighborsArgs = parse(name, arguments)?;
+            let (repo_path, a) = parsed.into_contract();
             Ok(json!(crate::codeintel::neighbors_envelope(
                 crate::codeintel::neighbors(
-                    &a.repo_path,
+                    &repo_path,
                     &a.targets,
-                    a.budget,
-                    None,
-                    bounds(a.depth, a.min_confidence)
+                    Some(a.budget),
+                    a.min_rung.as_deref(),
+                    bounds(Some(a.depth), Some(a.min_confidence))
                 )
             )))
         }
         "devmap_dead_symbols" => {
-            let a: BudgetArgs = parse(name, arguments)?;
+            let parsed: DeadSymbolsArgs = parse(name, arguments)?;
+            let (repo_path, a) = parsed.into_contract();
             Ok(json!(crate::codeintel::dead_symbols(
-                &a.repo_path,
-                a.budget
+                &repo_path,
+                Some(a.budget)
             )))
         }
         "devmap_clones" => {
-            let a: BudgetArgs = parse(name, arguments)?;
-            Ok(json!(crate::codeintel::clones(&a.repo_path, a.budget)))
+            let parsed: ClonesArgs = parse(name, arguments)?;
+            let (repo_path, a) = parsed.into_contract();
+            Ok(json!(crate::codeintel::clones_with(
+                &repo_path,
+                Some(a.budget),
+                a.kind.as_deref(),
+                u32::try_from(a.min_nodes.unwrap_or(0)).unwrap_or(u32::MAX),
+                a.path.as_deref(),
+            )))
         }
         "devmap_preview" => {
-            let a: PreviewArgs = parse(name, arguments)?;
+            let parsed: PreviewArgs = parse(name, arguments)?;
+            let explicit_budget = parsed.budget;
+            let explicit_min_confidence = parsed.min_confidence;
+            let (repo_path, a) = parsed.into_contract();
             Ok(proxy_devmap_preview(
-                &a.repo_path,
+                &repo_path,
                 &a.file,
                 &a.content,
-                a.budget,
+                explicit_budget,
+                explicit_min_confidence,
             ))
         }
         "devmap_explore" => {
-            let a: ExploreArgs = parse(name, arguments)?;
+            let parsed: ExploreArgs = parse(name, arguments)?;
+            let (repo_path, a) = parsed.into_contract();
             let options = name_query_options(
                 a.paths,
                 a.path,
@@ -727,34 +1467,34 @@ pub fn handle(name: &str, arguments: &Value) -> Result<Value, CommandError> {
                 true,
             );
             Ok(json!(crate::codeintel::explore_with(
-                &a.repo_path,
+                &repo_path,
                 &a.query,
-                a.budget,
-                a.limit,
-                bounds(a.depth, a.min_confidence),
+                Some(a.budget),
+                Some(u32::try_from(a.limit).unwrap_or(u32::MAX)),
+                bounds(Some(a.depth), Some(a.min_confidence)),
                 &options
             )))
         }
         "devmap_affected_tests" => {
-            let a: AffectedTestsArgs = parse(name, arguments)?;
+            let parsed: AffectedTestsArgs = parse(name, arguments)?;
+            let (repo_path, a) = parsed.into_contract();
             Ok(json!(crate::codeintel::affected_tests(
-                &a.repo_path,
+                &repo_path,
                 &a.targets,
-                a.budget,
-                bounds(a.depth, a.min_confidence)
+                Some(a.budget),
+                bounds(Some(a.depth), Some(a.min_confidence))
             )))
         }
         "devmap_ask_evidence" => {
-            let a: AskEvidenceArgs = parse(name, arguments)?;
-            let paths = a.paths.unwrap_or_default();
-            let languages = a.languages.unwrap_or_default();
+            let parsed: AskEvidenceArgs = parse(name, arguments)?;
+            let (repo_path, a) = parsed.into_contract();
             Ok(json!(crate::codeintel::ask_evidence_with(
-                &a.repo_path,
+                &repo_path,
                 &a.query,
-                a.budget,
-                a.min_confidence,
-                &paths,
-                &languages,
+                Some(a.budget),
+                Some(a.min_confidence),
+                &a.paths,
+                &a.languages,
                 true,
             )))
         }
@@ -771,7 +1511,13 @@ fn preview_unavailable(file: &str, reason: impl Into<String>) -> Value {
     })
 }
 
-fn proxy_devmap_preview(repo_path: &str, file: &str, content: &str, budget: Option<u32>) -> Value {
+fn proxy_devmap_preview(
+    repo_path: &str,
+    file: &str,
+    content: &str,
+    budget: Option<u32>,
+    min_confidence: Option<f32>,
+) -> Value {
     // Trust is decided before anything else, so the answer for a repository
     // does not depend on whether `devmap` happens to be on this host's PATH.
     // A repository that names a program is refused, as every other devmap_*
@@ -805,6 +1551,7 @@ fn proxy_devmap_preview(repo_path: &str, file: &str, content: &str, budget: Opti
         file,
         content,
         budget,
+        min_confidence,
         |bin, repo, args, stdin| {
             let cmd = crate::engine::process::build_capture_command(
                 bin,
@@ -833,6 +1580,7 @@ fn proxy_devmap_preview_with<F>(
     file: &str,
     content: &str,
     budget: Option<u32>,
+    min_confidence: Option<f32>,
     runner: F,
 ) -> Value
 where
@@ -852,6 +1600,7 @@ where
     };
     let repo_str = repo.to_string_lossy().into_owned();
     let budget_str = budget.map(|b| b.to_string());
+    let min_conf_str = min_confidence.map(|c| c.to_string());
     let mut args: Vec<&str> = vec![
         "preview",
         "--file",
@@ -867,6 +1616,10 @@ where
     if let Some(b) = budget_str.as_deref() {
         args.push("--budget");
         args.push(b);
+    }
+    if let Some(c) = min_conf_str.as_deref() {
+        args.push("--min-confidence");
+        args.push(c);
     }
     let (success, status_code, stdout, stderr) =
         match runner(binary_path, &repo, &args, content.as_bytes()) {
@@ -1045,7 +1798,7 @@ mod tests {
     }
 
     #[test]
-    fn impact_honours_depth_and_min_confidence() {
+    fn impact_honours_depth_and_min_rung() {
         let (_dir, root) = two_hop_repo();
         let at = |extra: Value| {
             let mut args = json!({ "repo_path": root, "target": "probe_island" });
@@ -1066,9 +1819,15 @@ mod tests {
             "depth 2 reaches the second caller"
         );
         assert!(
-            !at(json!({ "depth": 2, "min_confidence": 0.5 })).contains(&callee_hop),
-            "the 0.3 edge is below min_confidence"
+            !at(json!({ "depth": 2, "min_rung": "high" })).contains(&callee_hop),
+            "the 0.3 edge is below min_rung high"
         );
+        // min_confidence is not part of the upstream devmap_impact contract.
+        assert!(handle(
+            "devmap_impact",
+            &json!({ "repo_path": root, "target": "probe_island", "min_confidence": 0.5 })
+        )
+        .is_err());
     }
 
     #[test]
@@ -1096,7 +1855,7 @@ mod tests {
     }
 
     #[test]
-    fn trace_honours_depth_and_min_confidence() {
+    fn trace_honours_depth_and_min_rung() {
         let (_dir, root) = two_hop_repo();
         let trace = |extra: Value| {
             let mut args =
@@ -1113,10 +1872,16 @@ mod tests {
             "a two-edge path within two hops"
         );
         assert_eq!(
-            trace(json!({ "depth": 2, "min_confidence": 0.5 })),
+            trace(json!({ "depth": 2, "min_rung": "high" })),
             0,
             "the path needs the 0.3 edge"
         );
+        // min_confidence is not part of the upstream devmap_trace contract.
+        assert!(handle(
+            "devmap_trace",
+            &json!({ "repo_path": root, "from": "probe_caller", "to": "probe_island", "min_confidence": 0.5 })
+        )
+        .is_err());
     }
 
     #[test]
@@ -1307,11 +2072,13 @@ mod tests {
         for definition in tool_definitions() {
             let depth = &definition["inputSchema"]["properties"]["depth"];
             if depth.is_object() {
+                let expected = crate::codeintel::MCP_DEFAULT_WALK_DEPTH as u64;
                 assert!(
-                    depth["description"].as_str().unwrap().contains(&format!(
-                        "default {}",
-                        crate::codeintel::MCP_DEFAULT_WALK_DEPTH
-                    )),
+                    depth["default"].as_u64() == Some(expected)
+                        || depth["description"]
+                            .as_str()
+                            .unwrap_or("")
+                            .contains(&format!("default {expected}")),
                     "{}: {depth}",
                     definition["name"]
                 );
@@ -1563,11 +2330,13 @@ mod tests {
             "src/lib.rs",
             "pub fn f() {}",
             Some(500),
+            Some(0.75),
             |bin, _, args, stdin| {
                 assert_eq!(bin, "/fake/bin/devmap");
                 assert!(args.contains(&"--json"));
                 assert!(args.contains(&"preview"));
                 assert!(args.windows(2).any(|w| w == ["--budget", "500"]));
+                assert!(args.windows(2).any(|w| w == ["--min-confidence", "0.75"]));
                 assert_eq!(stdin, b"pub fn f() {}");
                 Ok((
                     true,
@@ -1588,6 +2357,7 @@ mod tests {
             &repo,
             "src/lib.rs",
             "pub fn f() {}",
+            None,
             None,
             |_, _, _, _| Ok((false, 1, Vec::new(), b"no devmap index".to_vec())),
         );
@@ -1615,6 +2385,7 @@ mod tests {
             "src/lib.rs",
             "x",
             None,
+            None,
             |_, _, _, _| panic!("must not spawn devmap on untrusted repo"),
         );
         assert_eq!(refused["available"], false);
@@ -1628,6 +2399,236 @@ mod tests {
         assert_eq!(schema["additionalProperties"], json!(false));
         assert!(schema["properties"]["paths"].is_object());
         assert!(schema["properties"]["languages"].is_object());
+        assert_eq!(
+            schema["properties"]["min_confidence"]["default"],
+            json!(1.0)
+        );
+    }
+
+    #[test]
+    fn all_12_tool_schemas_match_devmap_mcp_contract_modulo_repo_path() {
+        let defs = tool_definitions();
+        assert_eq!(defs.len(), devmap_mcp_contract::SHARED_TOOL_NAMES.len());
+
+        for (def, &expected_name) in defs.iter().zip(devmap_mcp_contract::SHARED_TOOL_NAMES) {
+            assert_eq!(def["name"].as_str(), Some(expected_name));
+            let contract = devmap_mcp_contract::tool_input_schema(expected_name)
+                .unwrap_or_else(|| panic!("contract schema missing for {expected_name}"));
+            let input = &def["inputSchema"];
+            assert_eq!(
+                input["additionalProperties"],
+                json!(false),
+                "{expected_name}"
+            );
+
+            // Required fields: Waylode's required == ["repo_path"] + contract.required.
+            let mut waylode_req: Vec<&str> = input["required"]
+                .as_array()
+                .expect("required array")
+                .iter()
+                .map(|v| v.as_str().unwrap())
+                .collect();
+            assert_eq!(waylode_req.remove(0), "repo_path", "{expected_name}");
+            let contract_req: Vec<&str> = contract
+                .get("required")
+                .and_then(Value::as_array)
+                .map(|arr| arr.iter().map(|v| v.as_str().unwrap()).collect())
+                .unwrap_or_default();
+            assert_eq!(waylode_req, contract_req, "{expected_name} required fields");
+
+            // Properties: Waylode's properties minus repo_path match contract structurally.
+            let waylode_props = input["properties"].as_object().expect("properties");
+            assert!(waylode_props.contains_key("repo_path"), "{expected_name}");
+            let contract_props = contract["properties"].as_object().expect("contract props");
+            assert_eq!(
+                waylode_props.len(),
+                contract_props.len() + 1,
+                "{expected_name} property count"
+            );
+            for (k, c_prop) in contract_props {
+                let w_prop = waylode_props
+                    .get(k)
+                    .unwrap_or_else(|| panic!("{expected_name} missing prop {k}"));
+                for structural_key in [
+                    "type",
+                    "minimum",
+                    "maximum",
+                    "minLength",
+                    "maxLength",
+                    "minItems",
+                    "maxItems",
+                    "enum",
+                    "default",
+                    "items",
+                ] {
+                    assert_eq!(
+                        w_prop.get(structural_key),
+                        c_prop.get(structural_key),
+                        "{expected_name}.{k}.{structural_key}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn devmap_status_returns_canonical_15_field_upstream_payload_and_keeps_ui_status_intact() {
+        let (_dir, root) = two_hop_repo();
+        let out = ask("devmap_status", json!({ "repo_path": root }));
+        let obj = out.as_object().expect("status object");
+        let mut keys: Vec<&str> = obj.keys().map(String::as_str).collect();
+        keys.sort_unstable();
+        let mut expected: Vec<&str> = devmap_mcp_contract::STATUS_KEYS.to_vec();
+        expected.sort_unstable();
+        assert_eq!(
+            keys, expected,
+            "devmap_status must emit the 15 upstream keys"
+        );
+        assert!(
+            obj["generation_id"].is_u64(),
+            "generation_id present: {out}"
+        );
+        assert!(obj["node_count"].is_u64(), "node_count present: {out}");
+        assert!(obj["edge_count"].is_u64(), "edge_count present: {out}");
+        assert!(
+            obj["coverage_gaps"].is_object(),
+            "coverage_gaps object: {out}"
+        );
+        assert!(
+            !obj.contains_key("total_symbols"),
+            "no legacy Waylode-only keys"
+        );
+        assert!(
+            !obj.contains_key("total_edges"),
+            "no legacy Waylode-only keys"
+        );
+
+        // Unavailable repo also emits all 15 canonical keys with is_fresh: false.
+        let unavail = ask("devmap_status", json!({ "repo_path": "/no/such/repo" }));
+        let uobj = unavail.as_object().expect("unavail status object");
+        let mut ukeys: Vec<&str> = uobj.keys().map(String::as_str).collect();
+        ukeys.sort_unstable();
+        assert_eq!(
+            ukeys, expected,
+            "unavailable devmap_status keeps all 15 keys"
+        );
+        assert_eq!(uobj["is_fresh"], false);
+        assert!(uobj["degraded_reason"].is_string());
+
+        // Desktop UI CodeintelStatus remains intact.
+        let ui = crate::codeintel::status(&root);
+        assert!(ui.available);
+        assert!(ui.total_symbols.is_some());
+        assert!(ui.total_edges.is_some());
+        assert!(!ui.db_path.is_empty());
+    }
+
+    #[test]
+    fn devmap_search_supports_semantic_flag() {
+        let (_dir, root) = two_hop_repo();
+        let out = ask(
+            "devmap_search",
+            json!({ "repo_path": root, "query": "probe callee", "semantic": true }),
+        );
+        assert_eq!(out["available"], true, "{out}");
+    }
+
+    #[test]
+    fn devmap_impact_supports_layers_and_rejects_layers_with_min_rung() {
+        let (_dir, root) = two_hop_repo();
+        let layered = ask(
+            "devmap_impact",
+            json!({ "repo_path": root, "target": "probe_island", "layers": true }),
+        );
+        assert_eq!(layered["available"], true, "{layered}");
+        assert!(
+            layered["blast_radius"].is_object(),
+            "blast_radius present: {layered}"
+        );
+        assert!(
+            layered["items"].is_array(),
+            "edges flattened at top level: {layered}"
+        );
+
+        let err = handle(
+            "devmap_impact",
+            &json!({
+                "repo_path": root,
+                "target": "probe_island",
+                "layers": true,
+                "min_rung": "high"
+            }),
+        )
+        .expect_err("layers + min_rung must be refused");
+        assert!(
+            err.message().contains("layers") && err.message().contains("min_rung"),
+            "unexpected error: {}",
+            err.message()
+        );
+    }
+
+    #[test]
+    fn devmap_trace_supports_optional_to() {
+        let (_dir, root) = two_hop_repo();
+        let out = ask(
+            "devmap_trace",
+            json!({ "repo_path": root, "from": "probe_caller" }),
+        );
+        assert_eq!(out["available"], true, "{out}");
+        assert!(
+            !edge_symbols(&out).is_empty(),
+            "single-endpoint trace returns outbound reach: {out}"
+        );
+    }
+
+    #[test]
+    fn devmap_neighbors_supports_min_rung_and_validates_enum() {
+        let (_dir, root) = two_hop_repo();
+        let out = ask(
+            "devmap_neighbors",
+            json!({
+                "repo_path": root,
+                "targets": ["probe_caller"],
+                "depth": 2,
+                "min_rung": "high"
+            }),
+        );
+        assert_eq!(out["available"], true, "{out}");
+        let callees = callee_symbols(&out["items"][0]);
+        assert!(callees.contains(&"probe_callee".to_string()), "{out}");
+        assert!(
+            !callees.contains(&"probe_island".to_string()),
+            "0.3 edge filtered by min_rung=high: {out}"
+        );
+
+        // Invalid min_rung rejected by schema enum.
+        assert!(handle(
+            "devmap_neighbors",
+            &json!({ "repo_path": root, "targets": ["probe_caller"], "min_rung": "bogus" })
+        )
+        .is_err());
+    }
+
+    #[test]
+    fn devmap_clones_supports_kind_min_nodes_and_path() {
+        let (_dir, root) = two_hop_repo();
+        let out = ask(
+            "devmap_clones",
+            json!({
+                "repo_path": root,
+                "kind": "exact",
+                "min_nodes": 5,
+                "path": "src/"
+            }),
+        );
+        assert_eq!(out["available"], true, "{out}");
+
+        // Invalid kind rejected by schema enum.
+        assert!(handle(
+            "devmap_clones",
+            &json!({ "repo_path": root, "kind": "fuzzy" })
+        )
+        .is_err());
     }
 
     #[test]

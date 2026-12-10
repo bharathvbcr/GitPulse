@@ -1289,6 +1289,113 @@ pub fn status(repo_path: &str) -> CodeintelStatus {
     }
 }
 
+/// Builds the canonical 15-field upstream `devmap_status` MCP payload via
+/// `devmap-mcp-contract`, while keeping [`CodeintelStatus`] / [`status`] intact
+/// for the desktop UI.
+pub fn devmap_status_payload(repo_path: &str) -> serde_json::Value {
+    let repo = match resolve_repo(repo_path) {
+        Ok(repo) => repo,
+        Err(e) => return devmap_mcp_contract::unavailable_status_payload(e.into_message()),
+    };
+    let default_db_str = map_path(&repo).to_string_lossy().into_owned();
+    let opened = match open_store_any(&repo) {
+        Ok(s) => s,
+        Err(e) => return devmap_mcp_contract::unavailable_status_payload(e),
+    };
+
+    match opened {
+        OpenedRepoStore::Local(store) => {
+            let summary = match store.status(&default_db_str) {
+                Ok(summary) => summary,
+                Err(e) => {
+                    return devmap_mcp_contract::unavailable_status_payload(format!(
+                        "Database error: {e}"
+                    ))
+                }
+            };
+            let degraded_reason =
+                match devmap_mcp_contract::store_degraded_reason(&store, &summary, None) {
+                    Ok(reason) => reason,
+                    Err(e) => {
+                        return devmap_mcp_contract::unavailable_status_payload(format!(
+                            "Database error: {e}"
+                        ))
+                    }
+                };
+            let is_fresh = summary.latest_generation.is_some()
+                && summary.is_fresh()
+                && degraded_reason.is_none();
+            match devmap_mcp_contract::build_status_payload(
+                &store,
+                &summary,
+                is_fresh,
+                summary.source_freshness,
+                degraded_reason,
+            ) {
+                Ok(payload) => payload,
+                Err(e) => {
+                    devmap_mcp_contract::unavailable_status_payload(format!("Database error: {e}"))
+                }
+            }
+        }
+        OpenedRepoStore::Stacked {
+            store,
+            meta,
+            stacked,
+        } => {
+            let db_str = meta.base_db_path;
+            let summary = match store.status(&db_str) {
+                Ok(summary) => summary,
+                Err(e) => {
+                    return devmap_mcp_contract::unavailable_status_payload(format!(
+                        "Database error: {e}"
+                    ))
+                }
+            };
+            let (wt_fresh, combined_reason) = evaluate_zero_copy_status(
+                &repo,
+                &meta.anchor_repo_root,
+                &store,
+                &summary,
+                Some(stacked.as_ref()),
+            );
+            let store_degraded =
+                match devmap_mcp_contract::store_degraded_reason(&store, &summary, None) {
+                    Ok(reason) => reason,
+                    Err(e) => {
+                        return devmap_mcp_contract::unavailable_status_payload(format!(
+                            "Database error: {e}"
+                        ))
+                    }
+                };
+            let degraded_reason = match (combined_reason, store_degraded) {
+                (Some(a), Some(b)) if a == b => Some(a),
+                (Some(a), Some(b)) => Some(format!("{a}; {b}")),
+                (Some(a), None) => Some(a),
+                (None, Some(b)) => Some(b),
+                (None, None) => None,
+            };
+            let is_fresh = summary.latest_generation.is_some()
+                && summary.pending_count == 0
+                && summary.analyzer_freshness == Some(true)
+                && wt_fresh == Some(true)
+                && degraded_reason.is_none();
+            match devmap_mcp_contract::build_status_payload(
+                &store,
+                &summary,
+                is_fresh,
+                wt_fresh,
+                degraded_reason,
+            ) {
+                Ok(payload) => payload,
+                Err(e) => {
+                    devmap_mcp_contract::unavailable_status_payload(format!("Database error: {e}"))
+                }
+            }
+        }
+    }
+}
+
 /// Files in generation `gen_id`, without reading the generation's file rows.
 ///
 /// devmap has no `COUNT(*)` over `generation_files` on its public surface, but
@@ -1584,6 +1691,17 @@ pub fn search_with(
     token_budget: Option<u32>,
     options: &NameQueryOptions,
 ) -> CodeintelResponse<CodeintelSymbolHit> {
+    search_with_mode(repo_path, query, token_budget, false, options)
+}
+
+/// Search with optional semantic (BM25 + identifier splitting) mode.
+pub fn search_with_mode(
+    repo_path: &str,
+    query: &str,
+    token_budget: Option<u32>,
+    semantic: bool,
+    options: &NameQueryOptions,
+) -> CodeintelResponse<CodeintelSymbolHit> {
     if let Err(e) = require_argument("query", query) {
         return CodeintelResponse::unavailable(e);
     }
@@ -1597,14 +1715,26 @@ pub fn search_with(
     };
     let hit_ctx = WorktreeHitContext::load(&opened);
     let engine = StoreQueryEngine::new(&opened.store).with_stacked(opened.stacked.as_ref());
-    let req = Request {
-        query: query.to_string(),
-        token_budget: token_budget.unwrap_or(DEFAULT_CODEINTEL_BUDGET),
-        min_confidence: 0.0,
-        max_depth: 10,
+    let budget = token_budget.unwrap_or(DEFAULT_CODEINTEL_BUDGET);
+
+    let result = if semantic {
+        let scope = match filter.as_ref().map(|f| f.symbol_scope()).transpose() {
+            Ok(scope) => scope.flatten(),
+            Err(e) => return CodeintelResponse::unavailable(e.to_string()),
+        };
+        let kinds = filter.as_ref().map(|f| f.kinds()).unwrap_or(&[]);
+        engine.search_semantic_filtered(query, budget, scope.as_ref(), kinds)
+    } else {
+        let req = Request {
+            query: query.to_string(),
+            token_budget: budget,
+            min_confidence: 0.0,
+            max_depth: 10,
+        };
+        engine.search_filtered(req, filter.as_ref())
     };
 
-    match engine.search_filtered(req, filter.as_ref()) {
+    match result {
         Ok(res) => {
             let mut out = from_engine(res, |hit| {
                 let mut source_span = hit.source_span;
@@ -2084,6 +2214,70 @@ pub fn trace_between_at_rung(
     }
 }
 
+/// Trace from `from` to optional `to`, narrowed to a named resolution rung.
+///
+/// When `to` is `Some`, finds the shortest path using `min_rung` as the edge
+/// confidence floor (matching upstream `devmap-serve`). When `to` is `None`,
+/// traces the outbound reach from `from` via `engine.trace_at_rung`.
+pub fn trace_at_rung(
+    repo_path: &str,
+    from: &str,
+    to: Option<&str>,
+    token_budget: Option<u32>,
+    min_rung: Option<&str>,
+    bounds: WalkBounds,
+    cancel: Option<Cancel>,
+) -> CodeintelResponse<CodeintelEdge> {
+    if let Err(e) = require_argument("from", from) {
+        return CodeintelResponse::unavailable(e);
+    }
+    let rung = match parse_min_rung(min_rung) {
+        Ok(r) => r,
+        Err(e) => return CodeintelResponse::unavailable(e),
+    };
+    let (min_confidence, max_depth) = match bounds.resolve() {
+        Ok(b) => b,
+        Err(e) => return CodeintelResponse::unavailable(e),
+    };
+    let (store, stacked) = match open_repo_map_with_stacked(repo_path) {
+        Ok(pair) => pair,
+        Err(e) => return CodeintelResponse::unavailable(e.into_message()),
+    };
+    let mut engine = StoreQueryEngine::new(&store).with_stacked(stacked.as_ref());
+    if let Some(cancel) = cancel {
+        engine = engine.with_cancel(cancel);
+    }
+    let budget = token_budget.unwrap_or(DEFAULT_CODEINTEL_BUDGET);
+
+    if let Some(destination) = to {
+        if let Err(e) = require_argument("to", destination) {
+            return CodeintelResponse::unavailable(e);
+        }
+        let rung_confidence = rung.map_or(0.0, |r| r.floor_millis() as f32 / 1000.0);
+        let req = Request {
+            query: (from.to_string(), destination.to_string()),
+            token_budget: budget,
+            min_confidence: min_confidence.max(rung_confidence),
+            max_depth,
+        };
+        match engine.trace_between(req) {
+            Ok(res) => from_engine(res, map_edge),
+            Err(e) => CodeintelResponse::unavailable(format!("Trace between failed: {e}")),
+        }
+    } else {
+        let req = Request {
+            query: from.to_string(),
+            token_budget: budget,
+            min_confidence,
+            max_depth,
+        };
+        match engine.trace_at_rung(req, rung) {
+            Ok(res) => from_engine(res, map_edge),
+            Err(e) => CodeintelResponse::unavailable(format!("Trace failed: {e}")),
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CodeintelNeighbors {
     pub target: String,
@@ -2280,6 +2474,17 @@ pub fn impact_layered_with_cancel(
     token_budget: Option<u32>,
     cancel: Option<Cancel>,
 ) -> CodeintelLayeredImpact {
+    impact_layered_with_depth(repo_path, target, token_budget, None, cancel)
+}
+
+/// Layered impact with an optional depth bound and cooperative cancel token.
+pub fn impact_layered_with_depth(
+    repo_path: &str,
+    target: &str,
+    token_budget: Option<u32>,
+    max_depth: Option<usize>,
+    cancel: Option<Cancel>,
+) -> CodeintelLayeredImpact {
     if let Err(e) = require_argument("target", target) {
         return CodeintelLayeredImpact {
             available: false,
@@ -2293,6 +2498,27 @@ pub fn impact_layered_with_cancel(
             },
         };
     }
+    let (_min_confidence, resolved_depth) = match (WalkBounds {
+        max_depth,
+        min_confidence: None,
+    })
+    .resolve()
+    {
+        Ok(bounds) => bounds,
+        Err(e) => {
+            return CodeintelLayeredImpact {
+                available: false,
+                reason: Some(e.clone()),
+                edges: CodeintelResponse::unavailable(e.clone()),
+                blast_radius: CodeintelBlastRadius {
+                    seeds: Vec::new(),
+                    unmatched_targets: vec![target.to_string()],
+                    layers: CodeintelResponse::unavailable(e),
+                    total_impacted: 0,
+                },
+            }
+        }
+    };
     let (store, stacked) = match open_repo_map_with_stacked(repo_path) {
         Ok(pair) => pair,
         Err(e) => {
@@ -2317,7 +2543,7 @@ pub fn impact_layered_with_cancel(
         query: target.to_string(),
         token_budget: token_budget.unwrap_or(DEFAULT_CODEINTEL_BUDGET),
         min_confidence: 0.0,
-        max_depth: 10,
+        max_depth: resolved_depth,
     };
     match engine.impact_layered(req) {
         Ok(layered) => {
@@ -3327,6 +3553,33 @@ pub struct CodeintelClones {
 
 /// Duplicate-code groups with coverage honesty.
 pub fn clones(repo_path: &str, token_budget: Option<u32>) -> CodeintelClones {
+    clones_with(repo_path, token_budget, None, 0, None)
+}
+
+/// Duplicate-code groups with optional `kind`, `min_nodes`, and `path` filters.
+pub fn clones_with(
+    repo_path: &str,
+    token_budget: Option<u32>,
+    kind: Option<&str>,
+    min_nodes: u32,
+    path: Option<&str>,
+) -> CodeintelClones {
+    let wanted = match kind {
+        None => None,
+        Some(raw) => match devmap_query::parse_clone_kind(raw) {
+            Some(parsed) => Some(parsed),
+            None => {
+                let msg = format!("kind must be exact or structural, got {raw}");
+                return CodeintelClones {
+                    available: false,
+                    reason: Some(msg.clone()),
+                    groups: CodeintelResponse::unavailable(msg),
+                    signed_symbols: 0,
+                    unsigned_symbols: 0,
+                };
+            }
+        },
+    };
     let (store, stacked) = match open_repo_map_with_stacked(repo_path) {
         Ok(s) => s,
         Err(e) => {
@@ -3341,7 +3594,7 @@ pub fn clones(repo_path: &str, token_budget: Option<u32>) -> CodeintelClones {
     };
     let engine = StoreQueryEngine::new(&store).with_stacked(stacked.as_ref());
     let budget = token_budget.unwrap_or(DEFAULT_CODEINTEL_BUDGET);
-    match engine.clones(budget, None, 0, None) {
+    match engine.clones(budget, wanted, min_nodes, path) {
         Ok(report) => {
             let groups = from_engine(report.groups, |g| CodeintelCloneGroup {
                 size: g.members.len(),
