@@ -56,6 +56,7 @@ import { installWallpaperMotion } from "../ui/appearance/wallpaperMotion";
 import { hostLoadPulse, startHostLoad } from "./hostLoadStore";
 import { themeStore } from "./themeStore";
 import { hostPlatform } from "./platformStore";
+import { activeModThemes } from "../mods/modStore";
 import { isAgentFilter, type AgentFilter } from "../agents/plane";
 import { isAgentGroupMode, type AgentGroupMode } from "../agents/viewModel";
 import {
@@ -1515,6 +1516,7 @@ installAppearance({
   theme: themeStore,
   platform: hostPlatform,
   customBackdrop: customWallpaper,
+  modThemes: activeModThemes,
 });
 // The moving wallpaper, beside the still: it decides on its own inputs (the
 // host's power and load among them) and owns the one layer that moves.

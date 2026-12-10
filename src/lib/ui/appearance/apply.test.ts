@@ -425,6 +425,66 @@ describe("installAppearance", () => {
     store.set(prefs({ density: "compact" }));
     expect(root.attributes.get("data-density")).toBe("comfortable");
   });
+
+  it("flows modThemes through installAppearance into planAppearance, guards contrast, and respects user theme precedence", () => {
+    const darkMod = exportTheme({
+      name: "Mod Midnight",
+      appearance: "dark",
+      colors: { base: "#0d1117", accent: "#58a6ff" },
+    });
+    const lowContrastMod = exportTheme({
+      name: "Unreadable Mod",
+      appearance: "dark",
+      colors: { base: "#111111", accent: "#58a6ff", text: "#141414" },
+    });
+    const userDark = exportTheme({
+      name: "User Dark",
+      appearance: "dark",
+      colors: { base: "#1a1426", accent: "#f472b6" },
+    });
+    if (!darkMod.ok || !lowContrastMod.ok || !userDark.ok) throw new Error("fixture invalid");
+
+    const root = new FakeRoot();
+    const store = writable<AppearancePrefs>(prefs());
+    const theme = writable<"dark" | "light">("dark");
+    const platform = writable({ native_material: false });
+    const modThemes = writable<readonly (typeof darkMod.theme)[]>([]);
+
+    const stop = installAppearance({ prefs: store, theme, platform, modThemes, target: root });
+    expect(root.values.has("--c-bg")).toBe(false);
+
+    // Enabling a mod theme applies derived tokens to the document root.
+    modThemes.set([darkMod.theme]);
+    const modBg = root.values.get("--c-bg");
+    expect(modBg).toBeDefined();
+
+    // User customTheme takes precedence over modThemes.
+    store.set(prefs({ customTheme: userDark.theme }));
+    const userBg = root.values.get("--c-bg");
+    expect(userBg).toBeDefined();
+    expect(userBg).not.toBe(modBg);
+
+    // User customThemeByAppearance also takes precedence over modThemes.
+    store.set(prefs({ customTheme: null, customThemeByAppearance: { light: null, dark: userDark.theme } }));
+    expect(root.values.get("--c-bg")).toBe(userBg);
+
+    // Clearing user custom themes falls back to the active mod theme.
+    store.set(prefs());
+    expect(root.values.get("--c-bg")).toBe(modBg);
+
+    // A low-contrast mod theme is refused by deriveTokens() with an appearance note.
+    modThemes.set([lowContrastMod.theme]);
+    expect(root.values.has("--c-bg")).toBe(false);
+    expect(get(appearanceNotes).map((n) => n.id)).toContain("theme-refused");
+
+    // Clearing modThemes (mod disabled / safe mode) removes all mod theme tokens.
+    modThemes.set([darkMod.theme]);
+    expect(root.values.has("--c-bg")).toBe(true);
+    modThemes.set([]);
+    expect(root.values.has("--c-bg")).toBe(false);
+
+    stop();
+  });
 });
 
 describe("the wallpaper", () => {

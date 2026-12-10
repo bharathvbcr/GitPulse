@@ -3,6 +3,8 @@ use serde_json::Value;
 
 pub const MOD_SCHEMA_ID: &str = "waylode-mod/1";
 pub const MAX_MOD_MANIFEST_BYTES: usize = 256 * 1024;
+pub const MAX_MOD_THEME_BYTES: usize = 64 * 1024;
+pub const MAX_THEMES: usize = 8;
 pub const MAX_PALETTE_COMMANDS: usize = 32;
 pub const MAX_SLOTS: usize = 24;
 
@@ -35,14 +37,13 @@ pub struct ModSlotContribution {
 /// claim a surface that does not exist: a sandboxed panel, an executable,
 /// disabling features, terminal recipes (no recipe can ever run, so none is
 /// accepted, validated or consented to), keybindings (a mod must not rebind
-/// the person's keys), themes and saved queries.
+/// the person's keys), and saved queries.
 const UNSUPPORTED_MANIFEST_KEYS: &[&str] = &[
     "sandboxed_panel",
     "executable",
     "disables_features",
     "recipes",
     "keybindings",
-    "themes",
     "saved_queries",
 ];
 
@@ -63,6 +64,8 @@ pub struct ModManifest {
     pub requires_features: Vec<String>,
     #[serde(default)]
     pub css_file: Option<String>,
+    #[serde(default)]
+    pub themes: Vec<String>,
     #[serde(default)]
     pub palette_commands: Vec<ModPaletteCommand>,
     #[serde(default)]
@@ -205,6 +208,14 @@ pub fn validate_manifest_value(val: &Value) -> Result<ModManifest, Vec<String>> 
             errors.push(format!("Invalid css_file path '{css}'"));
         }
     }
+    if manifest.themes.len() > MAX_THEMES {
+        errors.push(format!("Too many themes (maximum {MAX_THEMES})"));
+    }
+    for theme_path in &manifest.themes {
+        if !is_safe_relative_path(theme_path) || !theme_path.ends_with(".json") {
+            errors.push(format!("Invalid theme path '{theme_path}'"));
+        }
+    }
     if manifest.palette_commands.len() > MAX_PALETTE_COMMANDS {
         errors.push("Too many palette_commands".into());
     }
@@ -281,7 +292,6 @@ mod tests {
             "disables_features": ["view:mavi"],
             "recipes": [{ "id": "dev", "label": "Dev", "launcher": "shell", "argv": ["echo"] }],
             "keybindings": { "view.work": "a" },
-            "themes": [],
             "saved_queries": []
         });
         let errs = validate_manifest_value(&json).unwrap_err();
@@ -290,12 +300,63 @@ mod tests {
         assert!(joined.contains("'executable' is not supported"));
         assert!(joined.contains("'sandboxed_panel' is not supported"));
         assert!(joined.contains("'disables_features' is not supported"));
-        for key in ["recipes", "keybindings", "themes", "saved_queries"] {
+        for key in ["recipes", "keybindings", "saved_queries"] {
             assert!(
                 joined.contains(&format!("'{key}' is not supported")),
                 "{key}"
             );
         }
+    }
+
+    #[test]
+    fn validates_manifest_theme_paths_and_limits() {
+        let valid = serde_json::json!({
+            "schema": MOD_SCHEMA_ID,
+            "id": "theme-pack",
+            "name": "Theme Pack",
+            "version": "1.0.0",
+            "themes": ["themes/dark.json", "themes/light.json"]
+        });
+        let parsed = validate_manifest_value(&valid).unwrap();
+        assert_eq!(parsed.themes, vec!["themes/dark.json", "themes/light.json"]);
+
+        for bad_path in [
+            "../escape.json",
+            "/etc/passwd.json",
+            "C:/evil.json",
+            "themes/dark.css",
+            "themes/no-ext",
+            "",
+        ] {
+            let bad = serde_json::json!({
+                "schema": MOD_SCHEMA_ID,
+                "id": "theme-pack",
+                "name": "Theme Pack",
+                "version": "1.0.0",
+                "themes": [bad_path]
+            });
+            let errs = validate_manifest_value(&bad).unwrap_err();
+            assert!(
+                errs.iter().any(|e| e.contains("Invalid theme path")),
+                "expected invalid theme path for {bad_path:?}, got {errs:?}"
+            );
+        }
+
+        let too_many: Vec<String> = (0..=MAX_THEMES)
+            .map(|i| format!("themes/t{i}.json"))
+            .collect();
+        let over = serde_json::json!({
+            "schema": MOD_SCHEMA_ID,
+            "id": "theme-pack",
+            "name": "Theme Pack",
+            "version": "1.0.0",
+            "themes": too_many
+        });
+        let errs = validate_manifest_value(&over).unwrap_err();
+        assert!(
+            errs.iter().any(|e| e.contains("Too many themes")),
+            "{errs:?}"
+        );
     }
 
     #[test]

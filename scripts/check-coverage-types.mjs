@@ -571,6 +571,8 @@ function normalizeRustType(type) {
   // serde writes a path as a JSON string (and refuses one that is not UTF-8),
   // so `PathBuf` meets TypeScript's `string`.
   if (stripTypePath(compact) === "PathBuf") return "string";
+  // An untyped JSON payload (`serde_json::Value`) meets TypeScript's `unknown`.
+  if (stripTypePath(compact) === "Value") return "unknown";
   if (compact === "bool") return "boolean";
   if (/^(?:u|i)(?:8|16|32|64|128|size)$/.test(compact) || /^(?:f32|f64)$/.test(compact)) {
     return "number";
