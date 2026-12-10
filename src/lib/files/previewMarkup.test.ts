@@ -107,13 +107,25 @@ describe("parseTagAttributes", () => {
 
   it("invokes the provided custom entity decoder for quoted and unquoted values", () => {
     const customDecode = (text: string) =>
-      text.replace(/&#x3a;/gi, ":").replace(/&amp;/g, "&").replace(/&lt;/g, "<");
+      text.replace(/&#x3a;|&amp;|&lt;/gi, (entity) => {
+        switch (entity.toLowerCase()) {
+          case "&#x3a;":
+            return ":";
+          case "&amp;":
+            return "&";
+          case "&lt;":
+            return "<";
+          default:
+            return entity;
+        }
+      });
 
-    const tag = `<a href="java&#x3a;script&amp;1" title=a&lt;b>`;
+    const tag = `<a href="java&#x3a;script&amp;1" title=a&lt;b data-escaped="&amp;lt;">`;
     const attrs = parseTagAttributes(tag, 2, tag.length - 1, customDecode);
 
     expect(getAttr(attrs, "href")?.value).toBe("java:script&1");
     expect(getAttr(attrs, "title")?.value).toBe("a<b");
+    expect(getAttr(attrs, "data-escaped")?.value).toBe("&lt;");
   });
 
   it("strips a trailing / from an unquoted self-closing attribute", () => {
