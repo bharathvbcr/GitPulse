@@ -74,6 +74,52 @@ impl GitLabProvider {
         }
         Ok(resp.body)
     }
+
+    /// Fetches changed file diffs for a GitLab Merge Request (`GET merge_requests/:iid/changes`).
+    pub fn fetch_mr_changes(
+        &self,
+        repo: &ForgeRepoRef,
+        mr_iid: u64,
+    ) -> Result<serde_json::Value, CommandError> {
+        let body = self.get_json(repo, &format!("merge_requests/{mr_iid}/changes"))?;
+        serde_json::from_slice(&body)
+            .map_err(|e| CommandError::from(format!("Invalid GitLab MR changes JSON: {e}")))
+    }
+
+    /// Executes a confirmed GitLab pipeline action (`rerun`/`retry` or `cancel`).
+    pub fn pipeline_action(
+        &self,
+        repo: &ForgeRepoRef,
+        pipeline_id: u64,
+        action: &str,
+    ) -> Result<serde_json::Value, CommandError> {
+        let endpoint = match action {
+            "rerun" | "retry" => format!("pipelines/{pipeline_id}/retry"),
+            "cancel" => format!("pipelines/{pipeline_id}/cancel"),
+            other => {
+                return Err(CommandError::from(format!(
+                    "Unsupported GitLab pipeline action: {other}"
+                )));
+            }
+        };
+        let token = Self::auth_token(&repo.host).ok_or_else(|| {
+            CommandError::from(format!(
+                "GitLab pipeline action on {} requires a token in Keychain or GITLAB_TOKEN",
+                repo.host
+            ))
+        })?;
+        let url = Self::project_endpoint(repo, &endpoint)?;
+        let headers = [("PRIVATE-TOKEN", token.as_str(), true)];
+        let resp = forge_http_request(Method::POST, url, &headers, None)?;
+        if !(200..300).contains(&resp.status) {
+            return Err(CommandError::from(format!(
+                "GitLab pipeline {action} failed with HTTP {}",
+                resp.status
+            )));
+        }
+        serde_json::from_slice(&resp.body)
+            .map_err(|e| CommandError::from(format!("Invalid GitLab pipeline response JSON: {e}")))
+    }
 }
 
 impl ForgeProvider for GitLabProvider {

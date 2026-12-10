@@ -2194,6 +2194,16 @@ pub struct McpFamilySettings {
     /// `tools.json` written before this family existed leaves it off too.
     #[serde(default)]
     pub awake: bool,
+    /// Read-only external forge and tracker queries (`waylode_forge_*`,
+    /// `waylode_tracker_issues`, `waylode://forge{+repo_path}`). On by default.
+    #[serde(default = "bool_true")]
+    pub integrations_read: bool,
+    /// External forge and tracker write proposals (`waylode_forge_propose_*`,
+    /// `waylode_tracker_import`, `waylode_tracker_propose_update`). Off until
+    /// explicitly enabled, matching `awake`, and every remote mutation still
+    /// queues unconfirmed (`confirmed = false`) in the durable outbox.
+    #[serde(default)]
+    pub integrations_write: bool,
 }
 
 impl Default for McpFamilySettings {
@@ -2206,6 +2216,8 @@ impl Default for McpFamilySettings {
             insights: true,
             browser: true,
             awake: false,
+            integrations_read: true,
+            integrations_write: false,
         }
     }
 }
@@ -3265,6 +3277,8 @@ pub enum McpFamily {
     Tasks,
     Insights,
     Awake,
+    IntegrationsRead,
+    IntegrationsWrite,
 }
 
 impl McpFamily {
@@ -3278,6 +3292,8 @@ impl McpFamily {
             Self::Tasks => "tasks",
             Self::Insights => "insights",
             Self::Awake => "awake",
+            Self::IntegrationsRead => "integrations_read",
+            Self::IntegrationsWrite => "integrations_write",
         }
     }
 
@@ -3290,6 +3306,8 @@ impl McpFamily {
             Self::Tasks => mcp.tasks,
             Self::Insights => mcp.insights,
             Self::Awake => mcp.awake,
+            Self::IntegrationsRead => mcp.integrations_read,
+            Self::IntegrationsWrite => mcp.integrations_write,
         }
     }
 
@@ -3310,7 +3328,10 @@ pub enum McpGate {
     Ungated(&'static str),
 }
 
-use McpFamily::{Awake, Browser, Devmap, Insights, Tasks, Terminal, Worktrees};
+use McpFamily::{
+    Awake, Browser, Devmap, Insights, IntegrationsRead, IntegrationsWrite, Tasks, Terminal,
+    Worktrees,
+};
 
 /// Tools by exact name, beyond the prefixes `mcp_tool_gate` matches.
 const TOOL_FAMILIES: &[(&str, &[McpFamily])] = &[
@@ -3340,6 +3361,19 @@ const TOOL_FAMILIES: &[(&str, &[McpFamily])] = &[
     ("waylode_campaign_audit", &[Insights]),
     ("waylode_landed", &[Insights]),
     ("waylode_awake_session", &[Awake]),
+    ("waylode_forge_context", &[IntegrationsRead]),
+    ("waylode_forge_pr_view", &[IntegrationsRead]),
+    ("waylode_forge_pr_diff", &[IntegrationsRead]),
+    ("waylode_forge_ci_runs", &[IntegrationsRead]),
+    ("waylode_forge_alerts", &[IntegrationsRead]),
+    ("waylode_tracker_issues", &[IntegrationsRead]),
+    ("waylode_forge_propose_comment", &[IntegrationsWrite]),
+    (
+        "waylode_forge_propose_workflow_action",
+        &[IntegrationsWrite],
+    ),
+    ("waylode_tracker_import", &[IntegrationsWrite, Tasks]),
+    ("waylode_tracker_propose_update", &[IntegrationsWrite]),
 ];
 
 /// Tools no family covers, each with why.
@@ -3458,6 +3492,7 @@ pub fn mcp_resource_gate(facet: &str) -> Option<McpGate> {
     const TASKS: &[McpFamily] = &[Tasks];
     const DEVMAP: &[McpFamily] = &[Devmap];
     const WORKTREES: &[McpFamily] = &[Worktrees];
+    const INTEGRATIONS_READ: &[McpFamily] = &[IntegrationsRead];
     match facet {
         "insights" | "collisions" | "elsewhere" | "changes" | "context" | "ledger" | "campaign" => {
             Some(McpGate::Families(INSIGHTS))
@@ -3465,6 +3500,7 @@ pub fn mcp_resource_gate(facet: &str) -> Option<McpGate> {
         "tasks" => Some(McpGate::Families(TASKS)),
         "codeintel" | "blast" => Some(McpGate::Families(DEVMAP)),
         "radar" => Some(McpGate::Families(WORKTREES)),
+        "forge" => Some(McpGate::Families(INTEGRATIONS_READ)),
         "status" => Some(McpGate::Ungated("the same document as waylode_status")),
         "peers" | "threads" | "handoffs" => Some(McpGate::Ungated(
             "agent-to-agent messaging, not a repository capability",
@@ -5160,6 +5196,7 @@ mod tests {
             tasks: false,
             devmap: false,
             worktrees: false,
+            integrations_read: false,
             ..McpFamilySettings::default()
         };
         for (facet, family) in [
@@ -5170,6 +5207,7 @@ mod tests {
             ("codeintel", "devmap"),
             ("blast", "devmap"),
             ("radar", "worktrees"),
+            ("forge", "integrations_read"),
         ] {
             let gate = mcp_resource_gate(facet).expect(facet);
             assert_eq!(
@@ -5183,6 +5221,82 @@ mod tests {
             assert_eq!(mcp_gate_refusal(gate, &mcp), None, "{facet}");
         }
         assert_eq!(mcp_resource_gate("not_a_facet"), None);
+    }
+
+    #[test]
+    fn integrations_read_and_write_families_gate_independently_with_write_off_by_default() {
+        let defaults = McpFamilySettings::default();
+        assert!(defaults.integrations_read);
+        assert!(!defaults.integrations_write);
+
+        for read_tool in [
+            "waylode_forge_context",
+            "waylode_forge_pr_view",
+            "waylode_forge_pr_diff",
+            "waylode_forge_ci_runs",
+            "waylode_forge_alerts",
+            "waylode_tracker_issues",
+        ] {
+            assert_eq!(refused(read_tool, &defaults), None, "{read_tool}");
+        }
+        for write_tool in [
+            "waylode_forge_propose_comment",
+            "waylode_forge_propose_workflow_action",
+            "waylode_tracker_import",
+            "waylode_tracker_propose_update",
+        ] {
+            assert_eq!(
+                refused(write_tool, &defaults),
+                Some("integrations_write"),
+                "{write_tool}"
+            );
+        }
+
+        // Older tools.json without the new keys keeps read on and write off.
+        let older = parse_config(r#"{"version":1,"mcp":{"devmap":false}}"#).unwrap();
+        assert!(older.mcp.integrations_read);
+        assert!(!older.mcp.integrations_write);
+
+        // Enabling write while disabling read gates read tools and forge resource only.
+        let write_only = parse_config(
+            r#"{"version":1,"mcp":{"integrations_read":false,"integrations_write":true}}"#,
+        )
+        .unwrap();
+        assert!(!write_only.mcp.integrations_read);
+        assert!(write_only.mcp.integrations_write);
+        assert_eq!(
+            refused("waylode_forge_context", &write_only.mcp),
+            Some("integrations_read")
+        );
+        assert_eq!(
+            refused("waylode_forge_propose_comment", &write_only.mcp),
+            None
+        );
+        assert_eq!(refused("waylode_tracker_import", &write_only.mcp), None);
+        assert!(mcp_resource_refusal_with("forge", &write_only.mcp).is_some());
+
+        // waylode_tracker_import also requires tasks family.
+        let tasks_off = McpFamilySettings {
+            integrations_write: true,
+            tasks: false,
+            ..McpFamilySettings::default()
+        };
+        assert_eq!(refused("waylode_tracker_import", &tasks_off), Some("tasks"));
+        assert_eq!(
+            refused("waylode_tracker_propose_update", &tasks_off),
+            None
+        );
+
+        let message = refusal_message(
+            "tool",
+            "waylode_forge_propose_comment",
+            McpFamily::IntegrationsWrite,
+        );
+        assert!(
+            message.contains("off until it is enabled")
+                && message.contains("\"integrations_write\": true"),
+            "{message}"
+        );
     }
 
     #[test]

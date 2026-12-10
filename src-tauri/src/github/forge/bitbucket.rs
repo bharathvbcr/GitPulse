@@ -88,6 +88,73 @@ impl BitbucketProvider {
         let body = self.get_json(repo, &format!("pullrequests/{pr_id}/diffstat?pagelen=100"))?;
         parse_bitbucket_diffstat(&body)
     }
+
+    /// Executes a confirmed Bitbucket pipeline action (`cancel`/`stop` or `trigger`).
+    pub fn pipeline_action(
+        &self,
+        repo: &ForgeRepoRef,
+        action: &str,
+        pipeline_uuid: Option<&str>,
+        git_ref: Option<&str>,
+    ) -> Result<serde_json::Value, CommandError> {
+        let auth = Self::auth_header_value(&repo.host).ok_or_else(|| {
+            CommandError::from(
+                "Bitbucket pipeline action requires a token in Keychain or BITBUCKET_TOKEN",
+            )
+        })?;
+        let headers = [("Authorization", auth.as_str(), true)];
+        let (url, payload) = match action {
+            "cancel" | "stop" => {
+                let uuid = pipeline_uuid
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .ok_or_else(|| {
+                        CommandError::from("Bitbucket pipeline cancel requires pipeline_uuid")
+                    })?;
+                (
+                    Self::repo_endpoint(repo, &format!("pipelines/{uuid}/stopPipeline"))?,
+                    None,
+                )
+            }
+            "trigger" => {
+                let ref_name = git_ref
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .ok_or_else(|| {
+                        CommandError::from("Bitbucket pipeline trigger requires git_ref")
+                    })?;
+                (
+                    Self::repo_endpoint(repo, "pipelines/")?,
+                    Some(serde_json::json!({
+                        "target": {
+                            "ref_type": "branch",
+                            "type": "pipeline_ref_target",
+                            "ref_name": ref_name,
+                        }
+                    })),
+                )
+            }
+            other => {
+                return Err(CommandError::from(format!(
+                    "Unsupported Bitbucket pipeline action: {other}"
+                )));
+            }
+        };
+        let resp = forge_http_request(Method::POST, url, &headers, payload.as_ref())?;
+        if !(200..300).contains(&resp.status) {
+            return Err(CommandError::from(format!(
+                "Bitbucket pipeline {action} failed with HTTP {}",
+                resp.status
+            )));
+        }
+        if resp.body.is_empty() {
+            Ok(serde_json::json!({ "status": resp.status }))
+        } else {
+            serde_json::from_slice(&resp.body).map_err(|e| {
+                CommandError::from(format!("Invalid Bitbucket pipeline response JSON: {e}"))
+            })
+        }
+    }
 }
 
 impl ForgeProvider for BitbucketProvider {

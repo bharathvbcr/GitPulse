@@ -102,6 +102,9 @@ fn hand_arguments(name: &str) -> Option<Value> {
             "pool_id": "pool-probe", "pool_token": "gpst_probe_0123456789abcdef"
         }),
         "waylode_worktree_merge_batch" => json!({ "lanes": [{ "branch": "feat/untrusted" }] }),
+        "waylode_tracker_issues" => json!({ "tracker": "linear" }),
+        "waylode_tracker_import" => json!({ "tracker": "linear" }),
+        "waylode_forge_propose_workflow_action" => json!({ "action": "rerun", "run_id": 1 }),
         _ => return None,
     })
 }
@@ -208,6 +211,18 @@ fn every_read_tool_the_control_does_not_refuse_is_declared_repository_independen
 /// not a hand-kept one: a new write tool is swept the day it is registered.
 #[test]
 fn every_write_tool_is_refused_for_an_inert_repository() {
+    // Enable opt-in write families (like `integrations_write`) so the sweep
+    // reaches each handler's repository-trust gate rather than stopping at the
+    // family gate.
+    let serial = crate::test_support::env::env_serial();
+    let cfg_dir = tempfile::tempdir().expect("cfg dir");
+    let tools_json = cfg_dir.path().join("tools.json");
+    std::fs::write(&tools_json, r#"{"version":1,"mcp":{"integrations_write":true}}"#)
+        .expect("write tools.json");
+    let _env = crate::test_support::env::bind_env(&serial)
+        .set(crate::tool_config::TOOL_CONFIG_ENV, &tools_json)
+        .invalidating(crate::tool_config::invalidate_cache);
+
     let _profile = board_profile();
     let inert = inert();
     let mut admitted = Vec::new();

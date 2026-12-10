@@ -53,6 +53,7 @@ mod git_argv_injection_tests;
 mod handoff_tests;
 pub(crate) mod handoff_tools;
 pub mod inspector;
+pub(crate) mod integrations;
 #[cfg(test)]
 mod kickoff_placement_tests;
 #[cfg(test)]
@@ -2523,6 +2524,129 @@ tool_args! {
     }
 }
 
+tool_args! {
+    struct ForgePrViewArgs {
+        repo_path: String = repo_spec(),
+        number: u64 = Spec::int("Pull request or merge request number", 1, i64::MAX as u64),
+    }
+}
+
+tool_args! {
+    struct ForgePrDiffArgs {
+        repo_path: String = repo_spec(),
+        number: u64 = Spec::int("Pull request or merge request number", 1, i64::MAX as u64),
+        max_bytes: Option<u32> = Spec::int(
+            "Maximum diff bytes to return (1024..=524288, default 131072)",
+            1024,
+            524_288,
+        ),
+    }
+}
+
+tool_args! {
+    struct ForgeCiRunsArgs {
+        repo_path: String = repo_spec(),
+        limit: Option<u32> = Spec::int("Maximum workflow or pipeline runs to return (1..=50, default 20)", 1, 50),
+    }
+}
+
+tool_args! {
+    struct ForgeAlertsArgs {
+        repo_path: String = repo_spec(),
+        kind: Option<String> = Spec::one_of(
+            "Security alert category to fetch (default: 'all')",
+            &["all", "dependabot", "code_scanning"],
+        ),
+    }
+}
+
+tool_args! {
+    struct TrackerIssuesArgs {
+        repo_path: String = repo_spec(),
+        tracker: String = Spec::one_of(
+            "External tracker to query: 'github', 'linear', 'jira', or 'trello'",
+            &["github", "linear", "jira", "trello"],
+        ),
+        team_key: Option<String> = Spec::bytes("Optional Linear team key filter (e.g. 'ENG')", 1, 64),
+        site_base_url: Option<String> = Spec::bytes("Optional HTTPS Jira site base URL (e.g. 'https://acme.atlassian.net')", 1, 512),
+        jql: Option<String> = Spec::bytes("Optional Jira JQL query string", 1, 2048),
+        email: Option<String> = Spec::bytes("Optional Atlassian account email for Jira Basic auth", 1, 256),
+        state: Option<String> = Spec::bytes("Optional issue state filter (e.g. 'open', 'closed')", 1, 64),
+        labels: Option<Vec<String>> = Spec::bytes_array("Optional label filters", 32, 128),
+        assignee: Option<String> = Spec::bytes("Optional assignee filter", 1, 128),
+        limit: Option<u32> = Spec::int("Maximum issues to fetch (1..=50, default 25)", 1, 50),
+    }
+}
+
+tool_args! {
+    struct ForgeProposeCommentArgs {
+        repo_path: String = repo_spec(),
+        number: u64 = Spec::int("Pull request, merge request, or issue number", 1, i64::MAX as u64),
+        body: String = Spec::bytes("Markdown comment body (secret-scanned; enqueued unconfirmed for human approval)", 1, 32_768),
+        target_kind: Option<String> = Spec::one_of(
+            "Target object kind (default: 'pr')",
+            &["pr", "mr", "issue"],
+        ),
+        provider: Option<String> = Spec::one_of(
+            "Optional forge provider override when remote is not auto-detected",
+            &["github", "gitlab", "bitbucket"],
+        ),
+        from_agent: Option<String> = Spec::bytes("Agent identifier posting the confirmation ask (default: 'waylode-mcp')", 1, 128),
+        thread_key: Option<String> = Spec::bytes("Optional attention-inbox thread key", 1, 128),
+    }
+}
+
+tool_args! {
+    struct ForgeProposeWorkflowActionArgs {
+        repo_path: String = repo_spec(),
+        action: String = Spec::one_of(
+            "Workflow or pipeline action to propose: 'rerun', 'cancel', or 'trigger'",
+            &["rerun", "cancel", "trigger"],
+        ),
+        run_id: Option<u64> = Spec::int("Workflow run or GitLab pipeline ID (required for rerun/cancel unless pipeline_uuid is provided)", 1, i64::MAX as u64),
+        workflow: Option<String> = Spec::bytes("Workflow filename or ID (for GitHub trigger)", 1, 256),
+        git_ref: Option<String> = Spec::bytes("Git branch or tag ref (required for trigger)", 1, 256),
+        pipeline_uuid: Option<String> = Spec::bytes("Bitbucket pipeline UUID (for Bitbucket cancel)", 1, 128),
+        reason: Option<String> = Spec::bytes("Short human-readable rationale for the proposed CI action", 1, 1024),
+        provider: Option<String> = Spec::one_of(
+            "Optional forge provider override when remote is not auto-detected",
+            &["github", "gitlab", "bitbucket"],
+        ),
+        from_agent: Option<String> = Spec::bytes("Agent identifier posting the confirmation ask (default: 'waylode-mcp')", 1, 128),
+        thread_key: Option<String> = Spec::bytes("Optional attention-inbox thread key", 1, 128),
+    }
+}
+
+tool_args! {
+    struct TrackerImportArgs {
+        repo_path: String = repo_spec(),
+        tracker: String = Spec::one_of(
+            "External tracker to import from: 'linear' or 'jira'",
+            &["linear", "jira"],
+        ),
+        team_key: Option<String> = Spec::bytes("Optional Linear team key filter", 1, 64),
+        site_base_url: Option<String> = Spec::bytes("HTTPS Jira site base URL (required for Jira import)", 1, 512),
+        jql: Option<String> = Spec::bytes("Jira JQL query (required for Jira import)", 1, 2048),
+        email: Option<String> = Spec::bytes("Optional Atlassian account email for Jira Basic auth", 1, 256),
+        limit: Option<u32> = Spec::int("Maximum issues to import (1..=50, default 20)", 1, 50),
+    }
+}
+
+tool_args! {
+    struct TrackerProposeUpdateArgs {
+        repo_path: String = repo_spec(),
+        task_id: String = Spec::bytes("Local Waylode task ID or item_id linked to an external tracker issue", 1, 128),
+        state: Option<String> = Spec::bytes("Proposed remote state or status (e.g. 'open', 'closed', 'In Progress')", 1, 128),
+        title: Option<String> = Spec::bytes("Proposed updated remote issue title", 1, 512),
+        body: Option<String> = Spec::bytes("Proposed updated remote issue description/body", 1, 32_768),
+        labels: Option<Vec<String>> = Spec::bytes_array("Proposed remote labels", 32, 128),
+        site_base_url: Option<String> = Spec::bytes("Optional HTTPS Jira site base URL for Jira updates", 1, 512),
+        email: Option<String> = Spec::bytes("Optional Atlassian account email for Jira updates", 1, 256),
+        from_agent: Option<String> = Spec::bytes("Agent identifier posting the confirmation ask (default: 'waylode-mcp')", 1, 128),
+        thread_key: Option<String> = Spec::bytes("Optional attention-inbox thread key", 1, 128),
+    }
+}
+
 fn awake_sudoers_output_schema() -> Value {
     let mut props = serde_json::Map::new();
     for (k, v) in [
@@ -3342,7 +3466,8 @@ fn build_tools() -> Vec<Value> {
                     "item_id": { "type": "string" },
                     "repository": { "type": "object" },
                     "task": { "type": "object" },
-                    "brief": { "type": "string" }
+                    "brief": { "type": "string" },
+                    "external": { "type": ["object", "null"] }
                 },
                 "required": ["ok", "item_id", "repository", "task", "brief"]
             }),
@@ -5176,6 +5301,232 @@ fn build_tools() -> Vec<Value> {
             awake_snapshot_output_schema(),
             false,
         ),
+        tool(
+            "waylode_forge_context",
+            "Read forge repository context",
+            "Discover the repository's GitHub, GitLab, or Bitbucket remote and return pull/merge requests, open issues, recent CI runs/pipelines, and releases. Read-only; gated by integrations_read.",
+            RepoArgs::properties(),
+            &RepoArgs::required(),
+            json!({
+                "type": "object",
+                "properties": {
+                    "ok": { "type": "boolean" },
+                    "repo_path": { "type": "string" },
+                    "available": { "type": "boolean" },
+                    "cli_present": { "type": "boolean" },
+                    "forge": { "type": ["object", "null"] },
+                    "pull_requests": { "type": "array" },
+                    "issues": { "type": "array" },
+                    "workflow_runs": { "type": "array" },
+                    "releases": { "type": "array" },
+                    "warnings": { "type": "array" },
+                    "error": { "type": ["string", "null"] }
+                },
+                "required": ["ok", "repo_path", "available", "forge", "pull_requests", "issues", "workflow_runs", "releases"]
+            }),
+        ),
+        tool(
+            "waylode_forge_pr_view",
+            "Inspect forge pull or merge request",
+            "Fetch detailed metadata, review state, and CI checks for a specific pull request (GitHub/Bitbucket) or merge request (GitLab). Read-only; gated by integrations_read.",
+            ForgePrViewArgs::properties(),
+            &ForgePrViewArgs::required(),
+            json!({
+                "type": "object",
+                "properties": {
+                    "ok": { "type": "boolean" },
+                    "repo_path": { "type": "string" },
+                    "forge": { "type": "string" },
+                    "full_path": { "type": "string" },
+                    "pull_request": { "type": "object" }
+                },
+                "required": ["ok", "repo_path", "forge", "full_path", "pull_request"]
+            }),
+        ),
+        tool(
+            "waylode_forge_pr_diff",
+            "Read bounded forge PR or MR diff",
+            "Fetch a size-capped diff or diffstat for a specific pull request or merge request on GitHub, GitLab, or Bitbucket. Read-only; gated by integrations_read.",
+            ForgePrDiffArgs::properties(),
+            &ForgePrDiffArgs::required(),
+            json!({
+                "type": "object",
+                "properties": {
+                    "ok": { "type": "boolean" },
+                    "repo_path": { "type": "string" },
+                    "forge": { "type": "string" },
+                    "full_path": { "type": "string" },
+                    "number": { "type": "integer" },
+                    "diff": { "type": "object" }
+                },
+                "required": ["ok", "repo_path", "forge", "full_path", "number", "diff"]
+            }),
+        ),
+        tool(
+            "waylode_forge_ci_runs",
+            "List forge CI workflow or pipeline runs",
+            "Fetch recent GitHub Actions workflow runs, GitLab pipelines, or Bitbucket pipelines for the repository. Read-only; gated by integrations_read.",
+            ForgeCiRunsArgs::properties(),
+            &ForgeCiRunsArgs::required(),
+            json!({
+                "type": "object",
+                "properties": {
+                    "ok": { "type": "boolean" },
+                    "repo_path": { "type": "string" },
+                    "forge": { "type": "string" },
+                    "full_path": { "type": "string" },
+                    "available": { "type": "boolean" },
+                    "checked": { "type": "boolean" },
+                    "runs": { "type": "array" },
+                    "truncated": { "type": "boolean" },
+                    "error": { "type": ["string", "null"] }
+                },
+                "required": ["ok", "repo_path", "forge", "full_path", "available", "checked", "runs", "truncated"]
+            }),
+        ),
+        tool(
+            "waylode_forge_alerts",
+            "Read forge security alerts",
+            "Fetch Dependabot and code scanning security alerts for a GitHub repository. Read-only; gated by integrations_read.",
+            ForgeAlertsArgs::properties(),
+            &ForgeAlertsArgs::required(),
+            json!({
+                "type": "object",
+                "properties": {
+                    "ok": { "type": "boolean" },
+                    "repo_path": { "type": "string" },
+                    "forge": { "type": "string" },
+                    "full_path": { "type": "string" },
+                    "dependabot": { "type": ["object", "null"] },
+                    "code_scanning": { "type": ["object", "null"] },
+                    "error": { "type": ["string", "null"] }
+                },
+                "required": ["ok", "repo_path", "forge", "full_path"]
+            }),
+        ),
+        tool(
+            "waylode_tracker_issues",
+            "Query external issue tracker",
+            "Read issues from GitHub Issues, Linear, Jira, or Trello honoring SSRF validation and bounded limits. Read-only; gated by integrations_read.",
+            TrackerIssuesArgs::properties(),
+            &TrackerIssuesArgs::required(),
+            json!({
+                "type": "object",
+                "properties": {
+                    "ok": { "type": "boolean" },
+                    "repo_path": { "type": "string" },
+                    "tracker": { "type": "string" },
+                    "returned": { "type": "integer" },
+                    "issues": { "type": "array" }
+                },
+                "required": ["ok", "repo_path", "tracker", "returned", "issues"]
+            }),
+        ),
+        mutating_tool(
+            "waylode_forge_propose_comment",
+            "Propose forge PR/MR/issue comment via outbox",
+            "Enqueue an unconfirmed (confirmed: false, state: pending) PR/MR/issue comment into the durable external outbox after secret scanning and repository trust checks, and post a confirmation ask to the attention inbox. Never delivers remotely without explicit desktop human confirmation. Refused until \"mcp\": {\"integrations_write\": true} is enabled in tools.json.",
+            ForgeProposeCommentArgs::properties(),
+            &ForgeProposeCommentArgs::required(),
+            json!({
+                "type": "object",
+                "properties": {
+                    "ok": { "type": "boolean" },
+                    "repo_path": { "type": "string" },
+                    "outbox_id": { "type": "string" },
+                    "provider": { "type": "string" },
+                    "op": { "type": "string" },
+                    "state": { "type": "string" },
+                    "confirmed": { "type": "boolean" },
+                    "idempotency_key": { "type": "string" },
+                    "payload_digest": { "type": "string" },
+                    "replayed": { "type": "boolean" },
+                    "inbox_thread_key": { "type": "string" },
+                    "inbox_message_id": { "type": "string" },
+                    "delivered_remotely": { "type": "boolean" }
+                },
+                "required": ["ok", "repo_path", "outbox_id", "provider", "op", "state", "confirmed", "idempotency_key", "payload_digest", "replayed", "inbox_thread_key", "inbox_message_id", "delivered_remotely"]
+            }),
+            false,
+        ),
+        mutating_tool(
+            "waylode_forge_propose_workflow_action",
+            "Propose forge CI workflow action via outbox",
+            "Enqueue an unconfirmed (confirmed: false, state: pending) CI workflow/pipeline action (rerun, cancel, or trigger) into the durable external outbox after secret scanning and repository trust checks, and post a confirmation ask to the attention inbox. Never delivers remotely without explicit desktop human confirmation. Refused until \"mcp\": {\"integrations_write\": true} is enabled in tools.json.",
+            ForgeProposeWorkflowActionArgs::properties(),
+            &ForgeProposeWorkflowActionArgs::required(),
+            json!({
+                "type": "object",
+                "properties": {
+                    "ok": { "type": "boolean" },
+                    "repo_path": { "type": "string" },
+                    "outbox_id": { "type": "string" },
+                    "provider": { "type": "string" },
+                    "op": { "type": "string" },
+                    "action": { "type": "string" },
+                    "state": { "type": "string" },
+                    "confirmed": { "type": "boolean" },
+                    "idempotency_key": { "type": "string" },
+                    "payload_digest": { "type": "string" },
+                    "replayed": { "type": "boolean" },
+                    "inbox_thread_key": { "type": "string" },
+                    "inbox_message_id": { "type": "string" },
+                    "delivered_remotely": { "type": "boolean" }
+                },
+                "required": ["ok", "repo_path", "outbox_id", "provider", "op", "action", "state", "confirmed", "idempotency_key", "payload_digest", "replayed", "inbox_thread_key", "inbox_message_id", "delivered_remotely"]
+            }),
+            false,
+        ),
+        mutating_tool(
+            "waylode_tracker_import",
+            "Import external tracker issues to task board",
+            "Import issues from Linear or Jira onto the local Waylode task board with structured external provenance (work_external_sync) and schema-17 outbox_seed (confirmed: false). Refused until \"mcp\": {\"integrations_write\": true} and \"tasks\": true are enabled in tools.json.",
+            TrackerImportArgs::properties(),
+            &TrackerImportArgs::required(),
+            json!({
+                "type": "object",
+                "properties": {
+                    "ok": { "type": "boolean" },
+                    "tracker": { "type": "string" },
+                    "repository": { "type": "object" },
+                    "imported_count": { "type": "integer" },
+                    "updated_existing": { "type": "integer" },
+                    "tasks": { "type": "array" },
+                    "delivered_remotely": { "type": "boolean" }
+                },
+                "required": ["ok", "tracker", "repository", "imported_count", "updated_existing", "tasks", "delivered_remotely"]
+            }),
+            false,
+        ),
+        mutating_tool(
+            "waylode_tracker_propose_update",
+            "Propose external tracker issue update via outbox",
+            "Enqueue an unconfirmed (confirmed: false, state: pending) remote issue update for an imported/linked task into the durable external outbox after secret scanning and repository trust checks, and post a confirmation ask to the attention inbox. Never delivers remotely without explicit desktop human confirmation. Refused until \"mcp\": {\"integrations_write\": true} is enabled in tools.json.",
+            TrackerProposeUpdateArgs::properties(),
+            &TrackerProposeUpdateArgs::required(),
+            json!({
+                "type": "object",
+                "properties": {
+                    "ok": { "type": "boolean" },
+                    "repo_path": { "type": "string" },
+                    "task_id": { "type": "string" },
+                    "outbox_id": { "type": "string" },
+                    "provider": { "type": "string" },
+                    "op": { "type": "string" },
+                    "target_ref": { "type": "string" },
+                    "state": { "type": "string" },
+                    "confirmed": { "type": "boolean" },
+                    "idempotency_key": { "type": "string" },
+                    "payload_digest": { "type": "string" },
+                    "replayed": { "type": "boolean" },
+                    "inbox_thread_key": { "type": "string" },
+                    "inbox_message_id": { "type": "string" },
+                    "delivered_remotely": { "type": "boolean" }
+                },
+                "required": ["ok", "repo_path", "task_id", "outbox_id", "provider", "op", "target_ref", "state", "confirmed", "idempotency_key", "payload_digest", "replayed", "inbox_thread_key", "inbox_message_id", "delivered_remotely"]
+            }),
+            false,
+        ),
     ];
     tools.extend(devmap_parity::tool_definitions());
     tools
@@ -5200,7 +5551,7 @@ fn discover_result(modern: bool) -> Value {
             json!({
                 "supportedVersions": [PROTOCOL_VERSION],
                 "capabilities": capabilities(),
-                "instructions": "Waylode control plane (86 canonical tools by default: 74 waylode_* + 12 devmap_*; set WAYLODE_MCP_NO_DEVMAP=1 when standalone `devmap mcp` is loaded). Read tools (readOnlyHint: true) never mutate git or task state: waylode_insights, waylode_sessions, waylode_status, waylode_active_changes, waylode_collision_risk, waylode_merge_conflicts, waylode_change_context, waylode_ledger_events, waylode_turn_checkpoints, waylode_task_view, waylode_list_tasks, waylode_get_task, waylode_terminal_list, waylode_terminal_wait, waylode_terminal_read, waylode_worktree_inbox, waylode_inbox_read, waylode_agent_peers, waylode_agent_peek, waylode_agent_status, waylode_worktree_radar, waylode_campaign_audit, waylode_host_load, waylode_awake_status, waylode_stack_info, waylode_codeintel_*, waylode_provenance, waylode_landed, and devmap_*. Writes are policy-gated (repository trust + harness::guard_command) across: task board (waylode_add_task, waylode_import_tasks, waylode_complete_task, waylode_delete_task, waylode_merge_tasks), worktrees & landing/stacks/checkpoints (waylode_worktree_create, waylode_worktree_switch, waylode_worktree_isolate, waylode_worktree_prune, waylode_worktree_merge, waylode_worktree_merge_batch, waylode_worktree_commit, waylode_worktree_claim, waylode_worktree_release, waylode_worktree_send_message, waylode_worktree_overlay_sync, waylode_land_proposals, waylode_stack_restack, waylode_checkpoint_restore), inbox/A2A/handoffs/claims/kickoff (waylode_inbox_post, waylode_inbox_withdraw, waylode_inbox_answer, waylode_kickoff_agent, waylode_agent_register, waylode_agent_deregister, waylode_agent_send, waylode_agent_inbox, waylode_agent_wait, waylode_agent_handoff, waylode_agent_result, waylode_claim_transfer), and desktop terminal/browser/teardown (waylode_browser_open, waylode_terminal_spawn, waylode_terminal_exec, waylode_terminal_open_file, waylode_terminal_send, waylode_terminal_close, waylode_session_teardown). Host Keep Awake on macOS (waylode_awake_session) is a host-wide write with no repository-trust gate: it reaches only the running app's own session over its mailbox, and it is refused until the person turns on the awake tool family (\"mcp\": {\"awake\": true} in tools.json), which starts off. Start with waylode_insights and waylode_host_load before fanning out parallel lanes; use waylode_change_context, waylode_collision_risk, waylode_worktree_claim, waylode_worktree_radar, and waylode_agent_* / waylode_claim_transfer for multi-agent coordination; land cleanly with waylode_worktree_commit, waylode_worktree_merge_batch, waylode_land_proposals, and waylode_stack_restack; wrap up with waylode_agent_deregister, waylode_worktree_release, waylode_session_teardown, and waylode_complete_task. Views are also addressable as waylode://<facet>{+repo_path} resources; waylode://server/manifest describes the full catalog. Pass absolute repo_path on every repository-scoped call.",
+                "instructions": "Waylode control plane (96 canonical tools by default: 84 waylode_* + 12 devmap_*; set WAYLODE_MCP_NO_DEVMAP=1 when standalone `devmap mcp` is loaded). Read tools (readOnlyHint: true) never mutate git or task state: waylode_insights, waylode_sessions, waylode_status, waylode_active_changes, waylode_collision_risk, waylode_merge_conflicts, waylode_change_context, waylode_ledger_events, waylode_turn_checkpoints, waylode_task_view, waylode_list_tasks, waylode_get_task, waylode_terminal_list, waylode_terminal_wait, waylode_terminal_read, waylode_worktree_inbox, waylode_inbox_read, waylode_agent_peers, waylode_agent_peek, waylode_agent_status, waylode_worktree_radar, waylode_campaign_audit, waylode_host_load, waylode_awake_status, waylode_stack_info, waylode_codeintel_*, waylode_provenance, waylode_landed, waylode_forge_context, waylode_forge_pr_view, waylode_forge_pr_diff, waylode_forge_ci_runs, waylode_forge_alerts, waylode_tracker_issues, and devmap_*. Writes are policy-gated (repository trust + harness::guard_command) across: task board (waylode_add_task, waylode_import_tasks, waylode_complete_task, waylode_delete_task, waylode_merge_tasks), worktrees & landing/stacks/checkpoints (waylode_worktree_create, waylode_worktree_switch, waylode_worktree_isolate, waylode_worktree_prune, waylode_worktree_merge, waylode_worktree_merge_batch, waylode_worktree_commit, waylode_worktree_claim, waylode_worktree_release, waylode_worktree_send_message, waylode_worktree_overlay_sync, waylode_land_proposals, waylode_stack_restack, waylode_checkpoint_restore), inbox/A2A/handoffs/claims/kickoff (waylode_inbox_post, waylode_inbox_withdraw, waylode_inbox_answer, waylode_kickoff_agent, waylode_agent_register, waylode_agent_deregister, waylode_agent_send, waylode_agent_inbox, waylode_agent_wait, waylode_agent_handoff, waylode_agent_result, waylode_claim_transfer), desktop terminal/browser/teardown (waylode_browser_open, waylode_terminal_spawn, waylode_terminal_exec, waylode_terminal_open_file, waylode_terminal_send, waylode_terminal_close, waylode_session_teardown), and external forge/tracker outbox proposals (waylode_forge_propose_comment, waylode_forge_propose_workflow_action, waylode_tracker_import, waylode_tracker_propose_update — refused until \"mcp\": {\"integrations_write\": true} in tools.json; proposals enqueue confirmed=false entries for desktop human approval and never mutate remotes directly). Host Keep Awake on macOS (waylode_awake_session) is a host-wide write with no repository-trust gate: it reaches only the running app's own session over its mailbox, and it is refused until the person turns on the awake tool family (\"mcp\": {\"awake\": true} in tools.json), which starts off. Start with waylode_insights and waylode_host_load before fanning out parallel lanes; use waylode_change_context, waylode_collision_risk, waylode_worktree_claim, waylode_worktree_radar, and waylode_agent_* / waylode_claim_transfer for multi-agent coordination; land cleanly with waylode_worktree_commit, waylode_worktree_merge_batch, waylode_land_proposals, and waylode_stack_restack; wrap up with waylode_agent_deregister, waylode_worktree_release, waylode_session_teardown, and waylode_complete_task. Views are also addressable as waylode://<facet>{+repo_path} resources (including waylode://forge{+repo_path}); waylode://server/manifest describes the full catalog. Pass absolute repo_path on every repository-scoped call.",
             }),
         ),
         DISCOVER_TTL_MS,
@@ -7394,6 +7745,115 @@ pub(crate) fn handle_tool_call(requested: &str, arguments: &Value) -> Result<Val
                 };
                 owner.awake_session(&req, std::time::Duration::from_secs(25))
             }
+        }
+        "waylode_forge_context" => {
+            let a: RepoArgs = parse(name, arguments)?;
+            Ok(integrations::forge_context_document(&a.repo_path))
+        }
+        "waylode_forge_pr_view" => {
+            let a: ForgePrViewArgs = parse(name, arguments)?;
+            integrations::forge_pr_view(&a.repo_path, a.number)
+        }
+        "waylode_forge_pr_diff" => {
+            let a: ForgePrDiffArgs = parse(name, arguments)?;
+            integrations::forge_pr_diff(&a.repo_path, a.number, a.max_bytes.map(|n| n as usize))
+        }
+        "waylode_forge_ci_runs" => {
+            let a: ForgeCiRunsArgs = parse(name, arguments)?;
+            integrations::forge_ci_runs(&a.repo_path, a.limit.map(|n| n as usize))
+        }
+        "waylode_forge_alerts" => {
+            let a: ForgeAlertsArgs = parse(name, arguments)?;
+            integrations::forge_alerts(&a.repo_path, a.kind.as_deref().unwrap_or("all"))
+        }
+        "waylode_tracker_issues" => {
+            let a: TrackerIssuesArgs = parse(name, arguments)?;
+            let labels = a.labels.unwrap_or_default();
+            integrations::tracker_issues(&integrations::TrackerQueryParams {
+                repo_path: &a.repo_path,
+                tracker: &a.tracker,
+                team_key: a.team_key.as_deref(),
+                site_base_url: a.site_base_url.as_deref(),
+                jql: a.jql.as_deref(),
+                email: a.email.as_deref(),
+                state: a.state.as_deref(),
+                labels: &labels,
+                assignee: a.assignee.as_deref(),
+                limit: a.limit.unwrap_or(25) as usize,
+            })
+        }
+        "waylode_forge_propose_comment" => {
+            let a: ForgeProposeCommentArgs = parse(name, arguments)?;
+            let store = open_task_profile(true)?.ok_or_else(|| NO_BOARD.to_string())?;
+            integrations::forge_propose_comment(
+                &store,
+                &integrations::ProposeCommentParams {
+                    repo_path: &a.repo_path,
+                    number: a.number,
+                    body: &a.body,
+                    target_kind: a.target_kind.as_deref().unwrap_or("pr"),
+                    provider: a.provider.as_deref(),
+                    from_agent: a.from_agent.as_deref().unwrap_or("waylode-mcp"),
+                    thread_key: a.thread_key.as_deref(),
+                },
+            )
+        }
+        "waylode_forge_propose_workflow_action" => {
+            let a: ForgeProposeWorkflowActionArgs = parse(name, arguments)?;
+            let store = open_task_profile(true)?.ok_or_else(|| NO_BOARD.to_string())?;
+            integrations::forge_propose_workflow_action(
+                &store,
+                &integrations::ProposeWorkflowActionParams {
+                    repo_path: &a.repo_path,
+                    action: &a.action,
+                    run_id: a.run_id,
+                    workflow: a.workflow.as_deref(),
+                    git_ref: a.git_ref.as_deref(),
+                    pipeline_uuid: a.pipeline_uuid.as_deref(),
+                    reason: a.reason.as_deref(),
+                    provider: a.provider.as_deref(),
+                    from_agent: a.from_agent.as_deref().unwrap_or("waylode-mcp"),
+                    thread_key: a.thread_key.as_deref(),
+                },
+            )
+        }
+        "waylode_tracker_import" => {
+            let a: TrackerImportArgs = parse(name, arguments)?;
+            let store = open_task_profile(true)?.ok_or_else(|| NO_BOARD.to_string())?;
+            integrations::tracker_import(
+                &store,
+                &integrations::TrackerQueryParams {
+                    repo_path: &a.repo_path,
+                    tracker: &a.tracker,
+                    team_key: a.team_key.as_deref(),
+                    site_base_url: a.site_base_url.as_deref(),
+                    jql: a.jql.as_deref(),
+                    email: a.email.as_deref(),
+                    state: None,
+                    labels: &[],
+                    assignee: None,
+                    limit: a.limit.unwrap_or(20) as usize,
+                },
+            )
+        }
+        "waylode_tracker_propose_update" => {
+            let a: TrackerProposeUpdateArgs = parse(name, arguments)?;
+            let store = open_task_profile(true)?.ok_or_else(|| NO_BOARD.to_string())?;
+            integrations::tracker_propose_update(
+                &store,
+                &integrations::ProposeTrackerUpdateParams {
+                    repo_path: &a.repo_path,
+                    task_id: &a.task_id,
+                    state: a.state.as_deref(),
+                    title: a.title.as_deref(),
+                    body: a.body.as_deref(),
+                    labels: a.labels.as_deref(),
+                    site_base_url: a.site_base_url.as_deref(),
+                    email: a.email.as_deref(),
+                    from_agent: a.from_agent.as_deref().unwrap_or("waylode-mcp"),
+                    thread_key: a.thread_key.as_deref(),
+                },
+            )
         }
         _ => Err(format!("Unknown tool: {requested}")),
     }
@@ -9665,6 +10125,10 @@ mod tests {
                             | "waylode_agent_wait"
                             | "waylode_claim_transfer"
                             | "waylode_awake_session"
+                            | "waylode_forge_propose_comment"
+                            | "waylode_forge_propose_workflow_action"
+                            | "waylode_tracker_import"
+                            | "waylode_tracker_propose_update"
                     ),
                     "unexpected mutating tool {name}"
                 );
@@ -10547,6 +11011,12 @@ mod tests {
         ),
         ("waylode_provenance", "one provenance record, no list"),
         ("waylode_landed", "one landing record, no list"),
+        ("waylode_forge_pr_view", "one pull/merge request detail object, no list"),
+        ("waylode_forge_pr_diff", "one bounded PR/MR diff object, no list"),
+        ("waylode_forge_alerts", "two optional alert summary objects, no top-level list"),
+        ("waylode_forge_propose_comment", "one outbox proposal receipt, no list"),
+        ("waylode_forge_propose_workflow_action", "one outbox proposal receipt, no list"),
+        ("waylode_tracker_propose_update", "one outbox proposal receipt, no list"),
         ("devmap_status", "one status envelope, no list"),
         ("devmap_preview", "one preview verdict, no list"),
     ];
@@ -10695,6 +11165,22 @@ mod tests {
         (
             "waylode_awake_session",
             "no waiting audio devices, throttled browsers, or warnings in headless fixture",
+        ),
+        (
+            "waylode_forge_context",
+            "local fixture repository has no remote forge PRs, issues, runs, or releases",
+        ),
+        (
+            "waylode_forge_ci_runs",
+            "local fixture repository has no remote forge CI runs",
+        ),
+        (
+            "waylode_tracker_issues",
+            "local fixture has no live tracker credentials",
+        ),
+        (
+            "waylode_tracker_import",
+            "local fixture has no live tracker credentials",
         ),
     ];
 
@@ -11377,7 +11863,7 @@ mod tests {
             }),
             &mut validated,
         );
-        call_writer(
+        let _ = call_writer(
             "waylode_kickoff_agent",
             json!({
                 "repo_path": wt_repo,
@@ -11391,6 +11877,64 @@ mod tests {
             }),
             &mut validated,
         );
+        // Validate forge/tracker outbox proposal tools against their outputSchema
+        // (they enqueue confirmed=false entries locally and never touch remote APIs).
+        with_awake_family_on(|| {
+            let _ = call_writer(
+                "waylode_forge_propose_comment",
+                json!({
+                    "repo_path": wt_repo,
+                    "number": 7,
+                    "body": "Schema probe comment proposal",
+                    "provider": "github",
+                    "from_agent": "schema-probe",
+                }),
+                &mut validated,
+            );
+            let _ = call_writer(
+                "waylode_forge_propose_workflow_action",
+                json!({
+                    "repo_path": wt_repo,
+                    "action": "rerun",
+                    "run_id": 42,
+                    "provider": "github",
+                    "from_agent": "schema-probe",
+                }),
+                &mut validated,
+            );
+            if let Ok(Some(store)) = open_task_profile(true) {
+                let sample_import =
+                    crate::github::forge::trackers::map_tracker_issue_to_workbench_task(
+                        &crate::github::forge::trackers::TrackerIssue {
+                            tracker: crate::github::forge::trackers::TrackerKind::Linear,
+                            external_id: "lin-uuid-999".into(),
+                            key: "ENG-999".into(),
+                            title: "Schema probe linked issue".into(),
+                            description: "Linked external issue for outputSchema validation".into(),
+                            status_raw: "Todo".into(),
+                            priority_raw: "High".into(),
+                            labels: vec!["probe".into()],
+                            assignee: None,
+                            url: "https://linear.app/acme/issue/ENG-999".into(),
+                            updated_at: "2026-01-01T00:00:00Z".into(),
+                        },
+                    );
+                if crate::workbench::intake::import_external_tasks(&store, &wt_repo, &[sample_import.clone()])
+                    .is_ok()
+                {
+                    let _ = call_writer(
+                        "waylode_tracker_propose_update",
+                        json!({
+                            "repo_path": wt_repo,
+                            "task_id": sample_import.id,
+                            "state": "In Progress",
+                            "from_agent": "schema-probe",
+                        }),
+                        &mut validated,
+                    );
+                }
+            }
+        });
         call_writer(
             "waylode_agent_register",
             json!({
@@ -11865,6 +12409,30 @@ mod tests {
             );
         }
 
+        // Tools that require live remote forge/tracker network access and
+        // credentials cannot produce an Ok payload in offline unit fixtures;
+        // verify they fail cleanly with a structured error instead of panicking.
+        let live_external_tools: &[(&str, Value)] = &[
+            ("waylode_forge_pr_view", json!({ "repo_path": wt_repo, "number": 1 })),
+            ("waylode_forge_pr_diff", json!({ "repo_path": wt_repo, "number": 1 })),
+            ("waylode_forge_ci_runs", json!({ "repo_path": wt_repo })),
+            ("waylode_forge_alerts", json!({ "repo_path": wt_repo })),
+            ("waylode_tracker_issues", json!({ "repo_path": wt_repo, "tracker": "linear" })),
+            ("waylode_tracker_import", json!({ "repo_path": wt_repo, "tracker": "linear" })),
+        ];
+        for (name, args) in live_external_tools {
+            let res = with_awake_family_on(|| handle_tool_call(name, args));
+            if let Ok(payload) = res {
+                let schema = &tools()
+                    .into_iter()
+                    .find(|t| t["name"] == *name)
+                    .unwrap()["outputSchema"];
+                let problems = validate::validate(&payload, schema);
+                assert!(problems.is_empty(), "{name} outputSchema mismatch: {problems:?}");
+                validated.insert((*name).to_string());
+            }
+        }
+
         // Every advertised tool is validated or explicitly exempt. A tool whose
         // every call errored was never checked, and says why.
         for tool in tools() {
@@ -11873,6 +12441,9 @@ mod tests {
                 continue;
             }
             if !cfg!(target_os = "macos") && macos_only.iter().any(|(only, _)| *only == name) {
+                continue;
+            }
+            if live_external_tools.iter().any(|(ext, _)| *ext == name) {
                 continue;
             }
             assert!(
@@ -11999,12 +12570,15 @@ mod tests {
     /// Runs `body` with a `tools.json` whose `mcp` block turns the `awake`
     /// family on, bound only for `body`: the family starts off, and a call that
     /// exercises `waylode_awake_session` past its gate has to say so.
-    fn with_awake_family_on<T>(body: impl FnOnce() -> T) -> T {
+    pub(super) fn with_awake_family_on<T>(body: impl FnOnce() -> T) -> T {
         let serial = crate::test_support::env::env_serial();
         let dir = tempfile::TempDir::new().expect("tempdir");
         let tools_json = dir.path().join("tools.json");
-        std::fs::write(&tools_json, r#"{"version":1,"mcp":{"awake":true}}"#)
-            .expect("write tools.json");
+        std::fs::write(
+            &tools_json,
+            r#"{"version":1,"mcp":{"awake":true,"integrations_write":true}}"#,
+        )
+        .expect("write tools.json");
         let _env = crate::test_support::env::bind_env(&serial)
             .set(crate::tool_config::TOOL_CONFIG_ENV, &tools_json)
             .invalidating(crate::tool_config::invalidate_cache);
@@ -12586,7 +13160,7 @@ mod tests {
         }
     }
 
-    fn task_fixture() -> (tempfile::TempDir, tempfile::TempDir, String) {
+    pub(super) fn task_fixture() -> (tempfile::TempDir, tempfile::TempDir, String) {
         let dir = tempfile::tempdir().expect("tempdir");
         let repo = dir.path().to_string_lossy().into_owned();
         let init = std::process::Command::new("git")
@@ -14426,6 +15000,22 @@ mod tests {
                 "waylode_worktree_commit",
                 json!({ "repo_path": repo, "message": "probe" }),
             ),
+            (
+                "waylode_forge_propose_comment",
+                json!({ "repo_path": repo, "number": 1, "body": "probe", "provider": "github" }),
+            ),
+            (
+                "waylode_forge_propose_workflow_action",
+                json!({ "repo_path": repo, "action": "rerun", "run_id": 1, "provider": "github" }),
+            ),
+            (
+                "waylode_tracker_import",
+                json!({ "repo_path": repo, "tracker": "linear" }),
+            ),
+            (
+                "waylode_tracker_propose_update",
+                json!({ "repo_path": repo, "task_id": "linear-1", "state": "Done" }),
+            ),
         ];
         // Every tool that is not read-only must be probed here on the inert
         // fixture (or by `task_writes_are_refused_for_an_untrusted_repository`
@@ -14461,17 +15051,19 @@ mod tests {
         // Every probe is run and every miss is reported together, so one
         // wrongly shaped probe does not hide the others.
         let mut unrefused = Vec::new();
-        for (name, args) in table {
-            let (error, message) = tool_json(name, args);
-            let refused = error
-                && message
-                    .as_str()
-                    .unwrap_or_default()
-                    .contains(crate::repository_trust::REQUIRED);
-            if !refused {
-                unrefused.push(format!("{name}: {message}"));
+        with_awake_family_on(|| {
+            for (name, args) in table {
+                let (error, message) = tool_json(name, args);
+                let refused = error
+                    && message
+                        .as_str()
+                        .unwrap_or_default()
+                        .contains(crate::repository_trust::REQUIRED);
+                if !refused {
+                    unrefused.push(format!("{name}: {message}"));
+                }
             }
-        }
+        });
         assert!(
             unrefused.is_empty(),
             "tools that did not refuse an inert repository: {unrefused:#?}"
@@ -15683,6 +16275,16 @@ mod tests {
             ("waylode_landed", LandedArgs),
             ("waylode_awake_status", AwakeStatusArgs),
             ("waylode_awake_session", AwakeSessionArgs),
+            ("waylode_forge_context", RepoArgs),
+            ("waylode_forge_pr_view", ForgePrViewArgs),
+            ("waylode_forge_pr_diff", ForgePrDiffArgs),
+            ("waylode_forge_ci_runs", ForgeCiRunsArgs),
+            ("waylode_forge_alerts", ForgeAlertsArgs),
+            ("waylode_tracker_issues", TrackerIssuesArgs),
+            ("waylode_forge_propose_comment", ForgeProposeCommentArgs),
+            ("waylode_forge_propose_workflow_action", ForgeProposeWorkflowActionArgs),
+            ("waylode_tracker_import", TrackerImportArgs),
+            ("waylode_tracker_propose_update", TrackerProposeUpdateArgs),
             ("devmap_status", RepoArgs),
             ("devmap_search", dm::SearchArgs),
             ("devmap_dependencies", dm::DependenciesArgs),
@@ -15837,6 +16439,16 @@ mod tests {
                 ("waylode_landed", LandedArgs),
                 ("waylode_awake_status", AwakeStatusArgs),
                 ("waylode_awake_session", AwakeSessionArgs),
+                ("waylode_forge_context", RepoArgs),
+                ("waylode_forge_pr_view", ForgePrViewArgs),
+                ("waylode_forge_pr_diff", ForgePrDiffArgs),
+                ("waylode_forge_ci_runs", ForgeCiRunsArgs),
+                ("waylode_forge_alerts", ForgeAlertsArgs),
+                ("waylode_tracker_issues", TrackerIssuesArgs),
+                ("waylode_forge_propose_comment", ForgeProposeCommentArgs),
+                ("waylode_forge_propose_workflow_action", ForgeProposeWorkflowActionArgs),
+                ("waylode_tracker_import", TrackerImportArgs),
+                ("waylode_tracker_propose_update", TrackerProposeUpdateArgs),
                 ("devmap_status", RepoArgs),
                 ("devmap_search", dm::SearchArgs),
                 ("devmap_dependencies", dm::DependenciesArgs),
@@ -18403,6 +19015,218 @@ mod deferral_retry_tests {
         )
         .expect("decide held");
         assert_eq!(held["decision"]["allowed"], false, "{held}");
+    }
+
+    #[test]
+    fn integrations_write_tools_are_refused_by_default_until_enabled() {
+        let serial = crate::test_support::env::env_serial();
+        let cfg_dir = tempfile::tempdir().expect("cfg dir");
+        let tools_json = cfg_dir.path().join("tools.json");
+        let _env = crate::test_support::env::bind_env(&serial)
+            .set(crate::tool_config::TOOL_CONFIG_ENV, &tools_json)
+            .invalidating(crate::tool_config::invalidate_cache);
+
+        let repo = "/tmp/nonexistent-integrations-gate-repo";
+        for (name, args) in [
+            (
+                "waylode_forge_propose_comment",
+                json!({ "repo_path": repo, "number": 1, "body": "hello", "provider": "github" }),
+            ),
+            (
+                "waylode_forge_propose_workflow_action",
+                json!({ "repo_path": repo, "action": "rerun", "run_id": 1, "provider": "github" }),
+            ),
+            (
+                "waylode_tracker_import",
+                json!({ "repo_path": repo, "tracker": "linear" }),
+            ),
+            (
+                "waylode_tracker_propose_update",
+                json!({ "repo_path": repo, "task_id": "t-1", "state": "Done" }),
+            ),
+        ] {
+            let err = handle_tool_call(name, &args).expect_err("must be refused by default");
+            assert!(
+                err.contains("'integrations_write' tool family"),
+                "{name} expected integrations_write refusal, got: {err}"
+            );
+        }
+    }
+
+    #[test]
+    fn forge_propose_comment_and_workflow_action_enqueue_unconfirmed_outbox_and_reject_secrets() {
+        let (dir, _profile, repo) = super::tests::task_fixture();
+        crate::test_support::trust_repo(dir.path());
+
+        super::tests::with_awake_family_on(|| {
+            // 1. Secret in comment body must be rejected before enqueueing.
+            let secret_err = handle_tool_call(
+                "waylode_forge_propose_comment",
+                &json!({
+                    "repo_path": repo,
+                    "number": 42,
+                    "body": "Leaked token ghp_1234567890abcdefghijklmnopqrstuvwxyz1234",
+                    "provider": "github",
+                }),
+            )
+            .expect_err("secret must be rejected");
+            assert!(
+                secret_err.contains("secret_detected"),
+                "expected secret_detected, got: {secret_err}"
+            );
+
+            // 2. Clean comment proposal enqueues confirmed=false, state=pending, posts inbox ask.
+            let res = handle_tool_call(
+                "waylode_forge_propose_comment",
+                &json!({
+                    "repo_path": repo,
+                    "number": 42,
+                    "body": "Looks solid; ready after CI passes.",
+                    "provider": "github",
+                    "from_agent": "reviewer-agent",
+                }),
+            )
+            .expect("comment proposal should succeed");
+            assert_eq!(res["ok"], true);
+            assert_eq!(res["confirmed"], false);
+            assert_eq!(res["state"], "pending");
+            assert_eq!(res["delivered_remotely"], false);
+            assert!(res["outbox_id"].as_str().is_some_and(|s| !s.is_empty()));
+            assert!(res["inbox_message_id"].as_str().is_some_and(|s| !s.is_empty()));
+
+            // 3. Workflow rerun proposal enqueues confirmed=false, state=pending, never delivers.
+            let wf = handle_tool_call(
+                "waylode_forge_propose_workflow_action",
+                &json!({
+                    "repo_path": repo,
+                    "action": "rerun",
+                    "run_id": 9001,
+                    "reason": "Flaky network timeout on runner",
+                    "provider": "github",
+                }),
+            )
+            .expect("workflow proposal should succeed");
+            assert_eq!(wf["ok"], true);
+            assert_eq!(wf["confirmed"], false);
+            assert_eq!(wf["state"], "pending");
+            assert_eq!(wf["action"], "rerun");
+            assert_eq!(wf["delivered_remotely"], false);
+
+            // Verify attention inbox contains ask messages for both proposals.
+            let inbox = handle_tool_call(
+                "waylode_inbox_read",
+                &json!({ "repo_path": repo, "kind": "ask" }),
+            )
+            .expect("inbox read");
+            let threads = inbox["threads"].as_array().expect("threads array");
+            assert!(
+                threads.len() >= 2,
+                "expected at least 2 confirmation ask threads in attention inbox: {inbox}"
+            );
+        });
+    }
+
+    #[test]
+    fn tracker_propose_update_enqueues_unconfirmed_outbox_from_task_provenance() {
+        let (dir, _profile, repo) = super::tests::task_fixture();
+        crate::test_support::trust_repo(dir.path());
+
+        let store = open_task_profile(true)
+            .expect("open store")
+            .expect("store exists");
+        let sample = crate::github::forge::trackers::map_tracker_issue_to_workbench_task(
+            &crate::github::forge::trackers::TrackerIssue {
+                tracker: crate::github::forge::trackers::TrackerKind::Linear,
+                external_id: "lin-uuid-77".into(),
+                key: "ENG-77".into(),
+                title: "Audit outbox confirmation flow".into(),
+                description: "Ensure MCP proposals always require desktop human confirmation".into(),
+                status_raw: "Todo".into(),
+                priority_raw: "Urgent".into(),
+                labels: vec!["security".into()],
+                assignee: None,
+                url: "https://linear.app/acme/issue/ENG-77".into(),
+                updated_at: "2026-02-01T00:00:00Z".into(),
+            },
+        );
+        let task_id = sample.id.clone();
+        let import_report =
+            crate::workbench::intake::import_external_tasks(&store, &repo, &[sample])
+                .expect("import external task");
+        assert_eq!(import_report["imported_count"], 1);
+
+        // Verify waylode_get_task exposes structured `external` provenance.
+        let got = handle_tool_call(
+            "waylode_get_task",
+            &json!({ "repo_path": repo, "task_id": task_id }),
+        )
+        .expect("get task");
+        assert_eq!(got["external"]["provider"], "linear");
+        assert_eq!(got["external"]["external_key"], "ENG-77");
+
+        // Propose an update over MCP with integrations_write enabled.
+        super::tests::with_awake_family_on(|| {
+            let res = handle_tool_call(
+                "waylode_tracker_propose_update",
+                &json!({
+                    "repo_path": repo,
+                    "task_id": task_id,
+                    "state": "In Progress",
+                    "title": "Audit outbox confirmation flow (in progress)",
+                }),
+            )
+            .expect("tracker propose update");
+            assert_eq!(res["ok"], true);
+            assert_eq!(res["provider"], "linear");
+            assert_eq!(res["target_ref"], "ENG-77");
+            assert_eq!(res["confirmed"], false);
+            assert_eq!(res["state"], "pending");
+            assert_eq!(res["delivered_remotely"], false);
+        });
+    }
+
+    #[test]
+    fn forge_resource_and_pre_merge_review_prompt_respect_integrations_read_gate() {
+        let (dir, _profile, repo) = super::tests::task_fixture();
+        crate::test_support::trust_repo(dir.path());
+        let uri = format!("waylode://forge{repo}");
+
+        // Allowed by default (integrations_read defaults to true).
+        let contents = resources::read(&uri).expect("forge resource reads by default");
+        let doc: Value = serde_json::from_str(contents[0]["text"].as_str().unwrap()).unwrap();
+        assert_eq!(doc["repo_path"], repo);
+
+        // Pre-merge review prompt bundles context, changes, and forge facets.
+        let prompt = prompts::get("waylode_pre_merge_review", &json!({ "repo_path": repo }))
+            .expect("pre_merge_review prompt resolves");
+        let messages = prompt["messages"].as_array().expect("messages");
+        assert!(
+            messages.iter().any(|m| {
+                m["content"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .any(|block| block["resource"]["uri"].as_str() == Some(uri.as_str()))
+            }),
+            "pre_merge_review must embed waylode://forge resource: {prompt}"
+        );
+
+        // When integrations_read is disabled, waylode://forge is refused.
+        let serial = crate::test_support::env::env_serial();
+        let cfg_dir = tempfile::tempdir().expect("cfg dir");
+        let tools_json = cfg_dir.path().join("tools.json");
+        std::fs::write(&tools_json, r#"{"version":1,"mcp":{"integrations_read":false}}"#)
+            .expect("write tools.json");
+        let _env = crate::test_support::env::bind_env(&serial)
+            .set(crate::tool_config::TOOL_CONFIG_ENV, &tools_json)
+            .invalidating(crate::tool_config::invalidate_cache);
+
+        let err = resources::read(&uri).expect_err("forge resource must be refused when integrations_read=false");
+        assert!(
+            err.message().contains("integrations_read"),
+            "expected integrations_read refusal, got: {}",
+            err.message()
+        );
     }
 }
 

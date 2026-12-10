@@ -27,6 +27,7 @@ pub mod external_changes;
 #[cfg(not(feature = "gui"))]
 #[path = "workbench/external_changes_headless.rs"]
 pub mod external_changes;
+pub(crate) mod external_outbox;
 mod github_sync;
 mod in_flight;
 pub(crate) mod intake;
@@ -308,6 +309,7 @@ impl WorkbenchState {
         // open-file scan, and a launch must not wait on that.
         reconcile::reclaim_expired(self);
         github_sync::sweep_delivering_on_startup(self);
+        external_outbox::sweep_delivering_on_startup(self);
         queue_driver::sweep_expired_queues(self);
         released
     }
@@ -732,6 +734,69 @@ impl WorkbenchState {
         }
         if method == "outbox.deliver" {
             return github_sync::deliver(self, input);
+        }
+        if method.starts_with("external_outbox.") || method.starts_with("external_sync.") {
+            return external_outbox::handle_host_method(self, method, input);
+        }
+        if method == "items.put" {
+            if let Ok(mut obj) = serde_json::from_str::<Value>(input) {
+                if let Some(prov) = obj
+                    .as_object_mut()
+                    .and_then(|map| map.remove("external_provenance"))
+                {
+                    let clean_input = obj.to_string();
+                    let put_result = self.with_store(|store| query(store, method, &clean_input))?;
+                    if let Some(task_id) = put_result["item"]["id"]
+                        .as_str()
+                        .or_else(|| obj["id"].as_str())
+                    {
+                        let provider = prov["source_tracker"]
+                            .as_str()
+                            .or_else(|| prov["provider"].as_str())
+                            .unwrap_or_default()
+                            .to_string();
+                        let external_id = prov["external_id"]
+                            .as_str()
+                            .unwrap_or_default()
+                            .to_string();
+                        let external_key = prov["external_key"]
+                            .as_str()
+                            .unwrap_or_default()
+                            .to_string();
+                        if !provider.is_empty()
+                            && (!external_id.is_empty() || !external_key.is_empty())
+                        {
+                            let req = external_outbox::ExternalSyncUpsert {
+                                task_id: task_id.to_string(),
+                                provider,
+                                external_id,
+                                external_key,
+                                external_url: prov["external_url"]
+                                    .as_str()
+                                    .unwrap_or_default()
+                                    .to_string(),
+                                repo_slug: prov["repo_slug"]
+                                    .as_str()
+                                    .unwrap_or_default()
+                                    .to_string(),
+                                outbound_opt_in: prov["outbound_opt_in"].as_bool().unwrap_or(false),
+                                outbox_seed: prov.get("outbox_seed").cloned(),
+                                last_seen: prov.get("last_seen").cloned().or_else(|| {
+                                    prov.get("outbox_seed")
+                                        .and_then(|s| s.get("canonical_payload"))
+                                        .cloned()
+                                }),
+                                sync_state: Some("linked".into()),
+                                updated_at_remote: prov["updated_at"].as_str().map(ToOwned::to_owned),
+                            };
+                            let _ = self.with_store(|store| {
+                                external_outbox::upsert_external_sync(store.connection(), &req)
+                            });
+                        }
+                    }
+                    return Ok(put_result);
+                }
+            }
         }
         if method == "runs.prepare_managed" {
             return terminal_launch::prepare_managed(self, input);

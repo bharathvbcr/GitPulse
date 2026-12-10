@@ -78,6 +78,13 @@ const CATALOG: &[Prompt] = &[
         arguments: &[REPO_ARG],
         facets: &["insights"],
     },
+    Prompt {
+        name: "waylode_pre_merge_review",
+        title: "Pre-merge review",
+        description: "Bundles local change context and active diffs with external forge pull/merge request and CI run state for pre-merge review. Read-only: any external comment or workflow action must be proposed via the durable outbox for human confirmation.",
+        arguments: &[REPO_ARG],
+        facets: &["context", "changes", "forge"],
+    },
 ];
 
 pub fn capability() -> Value {
@@ -369,21 +376,23 @@ mod tests {
     }
 
     #[test]
-    fn expose_legacy_includes_the_four_deprecated_gitpulse_prompts() {
+    fn expose_legacy_includes_the_five_deprecated_gitpulse_prompts() {
         let serial = crate::test_support::env::env_serial();
         {
             let _off = crate::test_support::env::bind_env(&serial)
                 .remove(super::super::EXPOSE_LEGACY_ENV)
                 .remove(super::super::LEGACY_EXPOSE_LEGACY_ENV);
-            assert_eq!(list().len(), 4);
+            assert_eq!(list().len(), 5);
         }
 
         let _on =
             crate::test_support::env::bind_env(&serial).set(super::super::EXPOSE_LEGACY_ENV, "1");
         let expanded = list();
-        assert_eq!(expanded.len(), 8);
+        assert_eq!(expanded.len(), 10);
         assert!(expanded.iter().any(|p| p["name"] == "gitpulse_preflight"));
         assert!(expanded.iter().any(|p| p["name"] == "waylode_preflight"));
+        assert!(expanded.iter().any(|p| p["name"] == "gitpulse_pre_merge_review"));
+        assert!(expanded.iter().any(|p| p["name"] == "waylode_pre_merge_review"));
     }
 
     #[test]
