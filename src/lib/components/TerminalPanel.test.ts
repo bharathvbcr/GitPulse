@@ -235,7 +235,12 @@ describe("TerminalPanel dock sections", () => {
   it("counts agents elsewhere that need the reader in the Agents dot, and tells the header when the active tab is listed", () => {
     const attention = source.slice(source.indexOf("const agentAttention"), source.indexOf("function selectAgentRow"));
     expect(attention).toContain("agentRowsElsewhere.filter((row) => row.attention)");
+    expect(attention).toContain("const agentErrorCount");
+    expect(attention).toContain("const agentAttentionTone");
+    expect(attention).toContain('agentErrorCount > 0 ? "danger" : agentAttention > 0 ? "warn" : null');
     expect(attention).toContain("const activeSessionListed");
+    expect(source).toContain("{agentAttentionTone}");
+    expect(source).toContain("{agentErrorCount}");
     expect(source).toContain("{activeSessionListed}");
   });
 

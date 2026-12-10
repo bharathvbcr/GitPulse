@@ -56,9 +56,13 @@
     /** No checkout to show a tree for. */
     explorerDisabled?: boolean;
     os: HostOS;
-    /** Agents here that want the reader: drawn as a dot on the Agents button. */
+    /** Agents here that want the reader: drawn as a severity-toned count badge on the Agents button. */
     agentAttention?: number;
-    /** Live running agents across repositories: shown on Agents when no agent needs attention. */
+    /** Highest severity tone among agents needing attention (`danger` over `warn`), or null. */
+    agentAttentionTone?: "danger" | "warn" | null;
+    /** Number of agents currently in a failed/error state. */
+    agentErrorCount?: number;
+    /** Live running agents across repositories: shown alongside attention on Agents. */
     agentsRunning?: number;
     repoName: string | null;
     repoPath: string | null;
@@ -111,6 +115,8 @@
     explorerDisabled = false,
     os,
     agentAttention = 0,
+    agentAttentionTone = null,
+    agentErrorCount = 0,
     agentsRunning = 0,
     repoName,
     repoPath,
@@ -155,14 +161,24 @@
     return id === "files" ? explorerOpen : section === id;
   }
 
+  const effectiveAttentionTone = $derived<"danger" | "warn">(
+    agentAttentionTone ?? (agentErrorCount > 0 ? "danger" : "warn"),
+  );
+
   function sectionTitle(entry: (typeof DOCK_SECTIONS)[number]): string {
     const chord = dockSectionChordLabel(entry.id, os);
     if (entry.id === "agents") {
-      if (agentAttention > 0 && agentsRunning > 0) {
-        return `${entry.hint} — ${agentAttention} ${agentAttention === 1 ? "needs" : "need"} you, ${agentsRunning} running (${chord})`;
+      const attentionPart =
+        agentAttention > 0
+          ? agentErrorCount > 0
+            ? `${agentErrorCount} failed${agentAttention > agentErrorCount ? `, ${agentAttention - agentErrorCount} waiting` : ""}`
+            : `${agentAttention} ${agentAttention === 1 ? "needs" : "need"} you`
+          : null;
+      if (attentionPart && agentsRunning > 0) {
+        return `${entry.hint} — ${attentionPart}, ${agentsRunning} running (${chord})`;
       }
-      if (agentAttention > 0) {
-        return `${entry.hint} — ${agentAttention} ${agentAttention === 1 ? "needs" : "need"} you (${chord})`;
+      if (attentionPart) {
+        return `${entry.hint} — ${attentionPart} (${chord})`;
       }
       if (agentsRunning > 0) {
         return `${entry.hint} — ${agentsRunning} running (${chord})`;
@@ -268,9 +284,19 @@
   >
     <Icon size={13} class="shrink-0" /><span class="@max-[34rem]:sr-only">{entry.label}</span>
     {#if entry.id === "agents" && agentAttention > 0}
-      <span class="inline-block h-1.5 w-1.5 rounded-full bg-warn shrink-0" aria-hidden="true" data-testid="dock-agents-attention"></span>
-      <span class="sr-only">, {agentAttention} {agentAttention === 1 ? "agent needs" : "agents need"} you{agentsRunning > 0 ? `, ${agentsRunning} running` : ""}</span>
-    {:else if entry.id === "agents" && agentsRunning > 0}
+      <span
+        class="inline-flex h-4 min-w-4 items-center justify-center rounded-full px-1 font-mono text-micro font-medium tabular-nums leading-none shrink-0 {effectiveAttentionTone === 'danger'
+          ? 'bg-danger/20 text-danger'
+          : 'bg-warn/20 text-warn'}"
+        aria-hidden="true"
+        data-testid="dock-agents-attention"
+        data-tone={effectiveAttentionTone}
+      >{agentAttention}</span>
+      <span class="sr-only">, {agentErrorCount > 0
+        ? `${agentErrorCount} ${agentErrorCount === 1 ? "agent" : "agents"} failed${agentAttention > agentErrorCount ? `, ${agentAttention - agentErrorCount} waiting` : ""}`
+        : `${agentAttention} ${agentAttention === 1 ? "agent needs" : "agents need"} you`}</span>
+    {/if}
+    {#if entry.id === "agents" && agentsRunning > 0}
       <Loader2 size={10} class="animate-spin text-accent shrink-0" aria-hidden="true" data-testid="dock-agents-running" />
       <span class="tabular-nums text-micro text-accent shrink-0" aria-hidden="true" data-testid="dock-agents-running-count">{agentsRunning}</span>
       <span class="sr-only">, {agentsRunning} {agentsRunning === 1 ? "agent" : "agents"} running</span>

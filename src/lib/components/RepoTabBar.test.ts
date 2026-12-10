@@ -620,5 +620,17 @@ describe("RepoTabBar", () => {
       expect(stripMenu).toContain("Group all by parent folder");
       expect(stripMenu).toContain("Open repository…");
     });
+
+    it("passes agentStates to computeTabLayout and renders a severity-toned BellRing badge on groupHead", () => {
+      const layoutCall = source.slice(source.indexOf("computeTabLayout("), source.indexOf("const groupHeadersByName"));
+      expect(layoutCall).toContain("agentStates,");
+      const groupHeadSnippet = source.slice(source.indexOf("{#snippet groupHead"), source.indexOf("{#snippet repoTab"));
+      expect(groupHeadSnippet).toContain("info.agentAttentionCount > 0");
+      expect(groupHeadSnippet).toContain("data-group-agent-attention={info.agentAttentionTone");
+      expect(groupHeadSnippet).toContain("<BellRing size={10}");
+      expect(groupHeadSnippet).toContain("text-danger");
+      expect(groupHeadSnippet).toContain("text-warn");
+      expect(groupHeadSnippet).toContain("text-info");
+    });
   });
 });

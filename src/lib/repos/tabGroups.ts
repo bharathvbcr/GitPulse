@@ -2,6 +2,19 @@ import { normalizeRepoPath, pathSegments } from "./paths";
 import { familyLabels, familyName } from "./repoFamily";
 import type { OpenRepoTab } from "../stores/repoStore";
 import { lookupGroupColor, type GroupColor, type TabColor } from "./tabColors";
+import type { RepoAgentPill, RepoAgentTone } from "../agents/repoAttention";
+
+const AGENT_TONE_RANK: Record<RepoAgentTone, number> = {
+  danger: 3,
+  warn: 2,
+  info: 1,
+};
+
+function higherAgentTone(a: RepoAgentTone | null, b: RepoAgentTone | null): RepoAgentTone | null {
+  if (!a) return b;
+  if (!b) return a;
+  return AGENT_TONE_RANK[a] >= AGENT_TONE_RANK[b] ? a : b;
+}
 
 export const MAX_GROUP_NAME_LENGTH = 40;
 export const MAX_COLLAPSED_GROUPS = 64;
@@ -48,6 +61,10 @@ export interface GroupHeaderItem {
   isDirty: boolean;
   conflictedCount: number;
   terminalCount: number;
+  /** Number of member repositories with an active agent attention request. */
+  agentAttentionCount: number;
+  /** Highest severity tone among member agent alerts (`danger` > `warn` > `info`), or null. */
+  agentAttentionTone: RepoAgentTone | null;
   tabIds: string[];
   color: TabColor | null;
   /** Tabs a collapse-inactive hides: never the active ones or the pinned ones. */
@@ -180,6 +197,7 @@ export function computeTabLayout(
   groupColors: readonly GroupColor[] = [],
   stacking: StackingOptions = { enabled: false },
   grouping: GroupingOptions = {},
+  agentStates?: ReadonlyMap<string, RepoAgentPill>,
 ): TabLayoutResult {
   const collapsedSet = new Set(
     Array.from(collapsedGroups).map((g) => normalizeGroupName(g)).filter((g): g is string => g !== null),
@@ -205,18 +223,22 @@ export function computeTabLayout(
   const hasLiveShell = (tab: OpenRepoTab): boolean =>
     keepActiveShells && (terminalCounts?.get(tab.path) ?? 0) > 0;
 
+  const hasAgentAttention = (tab: OpenRepoTab): boolean =>
+    agentStates?.get(tab.path)?.state === "attention";
+
   /**
    * Whether a collapse hides a unit (one tab, or every checkout of a stack).
    * The one rule every visibility answer below asks: a pinned member keeps the
    * unit on screen through any collapse, and an active one (or one with a live
-   * shell, when those are kept) keeps it through a collapse of inactive tabs.
+   * shell, when those are kept, or an urgent agent request) keeps it through a
+   * collapse of inactive tabs.
    */
   const collapseHides = (group: string | null, members: readonly OpenRepoTab[]): boolean => {
     if (group === null) return false;
     if (members.some((tab) => tab.pinned)) return false;
     if (collapsedSet.has(group)) return true;
     if (!shouldCollapseInactiveForGroup(group)) return false;
-    return !members.some((tab) => tab.isActive || hasLiveShell(tab));
+    return !members.some((tab) => tab.isActive || hasLiveShell(tab) || hasAgentAttention(tab));
   };
 
   const expandedStacks = new Set(stacking.expanded ?? []);
@@ -249,6 +271,8 @@ export function computeTabLayout(
     let isDirty = false;
     let conflictedCount = 0;
     let terminalCount = 0;
+    let agentAttentionCount = 0;
+    let agentAttentionTone: RepoAgentTone | null = null;
     const tabIds: string[] = [];
 
     for (const t of groupTabs) {
@@ -259,11 +283,16 @@ export function computeTabLayout(
       if (terminalCounts) {
         terminalCount += terminalCounts.get(t.path) || 0;
       }
+      const agentState = agentStates?.get(t.path);
+      if (agentState?.state === "attention") {
+        agentAttentionCount += 1;
+        agentAttentionTone = higherAgentTone(agentAttentionTone, agentState.tone ?? "warn");
+      }
     }
 
     const collapseInactive = shouldCollapseInactiveForGroup(group);
     const hasLiveShells = terminalCount > 0;
-    const isGroupActive = hasActiveTab || (keepActiveShells && hasLiveShells);
+    const isGroupActive = hasActiveTab || (keepActiveShells && hasLiveShells) || agentAttentionCount > 0;
     const isCollapsed = isFullyCollapsed || (collapseInactive && !isGroupActive);
 
     groupHeaders.set(group, {
@@ -277,6 +306,8 @@ export function computeTabLayout(
       isDirty,
       conflictedCount,
       terminalCount,
+      agentAttentionCount,
+      agentAttentionTone,
       tabIds,
       color: lookupGroupColor(groupColors, group),
       // Both counted from the drawn units once the tree exists, below.

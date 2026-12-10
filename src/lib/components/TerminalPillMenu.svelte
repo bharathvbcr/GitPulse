@@ -279,6 +279,11 @@
   }
 
   async function focusListed(key: string) {
+    if (key.startsWith("mavi:")) {
+      closeMenu();
+      void showMaviThread(key.slice("mavi:".length));
+      return;
+    }
     const record = $terminalSessions.find((session) => session.key === key);
     if (!record) {
       launchError = "No shell";
