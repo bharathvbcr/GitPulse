@@ -3706,4 +3706,88 @@ printf '%s\n' '{"synced_files":2,"deleted_files":0,"cleaned_files":0,"rebased_to
             "unexpected argv: {tokens:?}"
         );
     }
+
+    #[test]
+    fn vendored_devmap_stdio_schema_matches_gitpulse_decoders() {
+        let contracts_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .expect("GitPulse repo root")
+            .join("contracts");
+        let schema_raw = fs::read_to_string(contracts_dir.join("devmap.stdio.v1.schema.json"))
+            .expect("vendored devmap.stdio.v1.schema.json");
+        let schema: Value = serde_json::from_str(&schema_raw).expect("valid JSON schema");
+        assert_eq!(
+            schema.get("$schema").and_then(Value::as_str),
+            Some("https://json-schema.org/draft/2020-12/schema"),
+            "devmap stdio schema must declare Draft 2020-12"
+        );
+
+        let defs = schema
+            .get("$defs")
+            .and_then(Value::as_object)
+            .expect("$defs object");
+        let commands = defs
+            .get("DevmapCommandsSchema")
+            .and_then(|c| c.get("properties"))
+            .and_then(Value::as_object)
+            .expect("DevmapCommandsSchema.properties");
+
+        for cmd in [
+            "status",
+            "build",
+            "build_unchanged",
+            "preview",
+            "seed",
+            "doctor",
+            "paths",
+            "clones",
+            "version",
+            "error_envelope",
+        ] {
+            assert!(
+                commands.contains_key(cmd),
+                "vendored devmap.stdio.v1.schema.json missing command {cmd:?}"
+            );
+        }
+
+        // Verify status DTO exposes fields read by `remember_good_status` / `CliStatus`.
+        let status_props = defs
+            .get("StatusResponseDto")
+            .and_then(|d| d.get("properties"))
+            .and_then(Value::as_object)
+            .expect("StatusResponseDto.properties");
+        for field in [
+            "generation_id",
+            "is_fresh",
+            "query_ready",
+            "reader_ready",
+            "schema_version",
+            "expected_schema_version",
+        ] {
+            assert!(
+                status_props.contains_key(field),
+                "StatusResponseDto missing field {field:?} read by GitPulse"
+            );
+        }
+
+        // Verify preview DTO exposes fields read by GitPulse preview flow.
+        let preview_props = defs
+            .get("PreviewResponseDto")
+            .and_then(|d| d.get("properties"))
+            .and_then(Value::as_object)
+            .expect("PreviewResponseDto.properties");
+        for field in [
+            "file_path",
+            "file_is_indexed",
+            "parse_status",
+            "delta_available",
+            "broken_callers",
+            "symbols",
+        ] {
+            assert!(
+                preview_props.contains_key(field),
+                "PreviewResponseDto missing field {field:?} read by GitPulse"
+            );
+        }
+    }
 }

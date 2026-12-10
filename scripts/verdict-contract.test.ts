@@ -29,7 +29,7 @@ describe("vendored contracts are unmodified", () => {
   const recorded = readFileSync(contractsUrl("CHECKSUMS"), "utf8").trim().split("\n");
 
   it("records a checksum for every tracked contract file", () => {
-    expect(recorded.length).toBe(5);
+    expect(recorded.length).toBe(9);
   });
 
   for (const line of recorded) {
@@ -179,6 +179,41 @@ describe("classification parity with the shared fixture", () => {
     const reached = new Set(fixture.cases.map((c: { expect: string }) => c.expect));
     for (const state of contractStates) {
       expect(reached.has(state), `no case in the fixture reaches "${state}"`).toBe(true);
+    }
+  });
+});
+
+describe("vendored stdio JSON schemas", () => {
+  const draft202012 = "https://json-schema.org/draft/2020-12/schema";
+
+  for (const name of [
+    "dcgrep.stdio.v1.schema.json",
+    "dcstore.stdio.v1.schema.json",
+    "dcverify.stdio.v1.schema.json",
+    "devmap.stdio.v1.schema.json",
+  ]) {
+    it(`${name} declares Draft 2020-12`, () => {
+      const doc = JSON.parse(readFileSync(contractsUrl(name), "utf8"));
+      expect(doc.$schema).toBe(draft202012);
+    });
+  }
+
+  it("devmap.stdio.v1.schema.json covers every devmap command GitPulse invokes", () => {
+    const doc = JSON.parse(readFileSync(contractsUrl("devmap.stdio.v1.schema.json"), "utf8"));
+    const cmds = Object.keys(doc.$defs?.DevmapCommandsSchema?.properties ?? {});
+    for (const required of [
+      "build",
+      "build_unchanged",
+      "status",
+      "preview",
+      "seed",
+      "doctor",
+      "paths",
+      "clones",
+      "version",
+      "error_envelope",
+    ]) {
+      expect(cmds, `missing devmap command ${required}`).toContain(required);
     }
   });
 });
