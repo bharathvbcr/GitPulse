@@ -149,6 +149,15 @@ pub(crate) fn downgraded_peer_provenance(request_id: &str) -> EnvelopeProvenance
     }
 }
 
+/// Authority provenance kind tracked in the in-memory control-plane issuance
+/// ledger. Kept distinct in the ledger key so a `SystemSteward` deposit can
+/// never verify as `HumanConfirmed` or vice versa.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub(crate) enum IssuanceKind {
+    HumanConfirmed,
+    SystemSteward,
+}
+
 #[derive(Debug, Clone)]
 struct HumanIssuanceEntry {
     text_sha256: String,
@@ -159,10 +168,11 @@ struct HumanIssuanceEntry {
 #[derive(Debug, Default)]
 struct HumanIssuanceState {
     next_seq: u64,
-    entries: HashMap<(PathBuf, String, String), HumanIssuanceEntry>,
+    entries: HashMap<(IssuanceKind, PathBuf, String, String), HumanIssuanceEntry>,
 }
 
-/// In-memory issuance ledger for `EnvelopeProvenance::HumanConfirmed` messages.
+/// In-memory issuance ledger for authoritative mailbox messages
+/// (`EnvelopeProvenance::HumanConfirmed` and `EnvelopeProvenance::SystemSteward`).
 ///
 /// Only the control-plane owner process populates this ledger (strictly in-process,
 /// never via a Unix socket write op and never backed by an agent-writable `0600`
@@ -179,8 +189,9 @@ impl HumanIssuanceLedger {
         Self::default()
     }
 
-    pub(crate) fn record_scoped(
+    pub(crate) fn record_kind_scoped(
         &self,
+        kind: IssuanceKind,
         scope: &Path,
         session_uuid: &str,
         request_id: &str,
@@ -200,7 +211,12 @@ impl HumanIssuanceLedger {
         guard
             .entries
             .retain(|_, entry| entry.expires_at_ms >= now_ms);
-        let key = (scope.to_path_buf(), session_key, request_id.to_owned());
+        let key = (
+            kind,
+            scope.to_path_buf(),
+            session_key,
+            request_id.to_owned(),
+        );
         if let Some(existing) = guard.entries.get(&key) {
             if const_time_eq(existing.text_sha256.as_bytes(), text_sha256.as_bytes()) {
                 return existing.seq;
@@ -229,8 +245,9 @@ impl HumanIssuanceLedger {
         seq
     }
 
-    pub(crate) fn verify_scoped(
+    pub(crate) fn verify_kind_scoped(
         &self,
+        kind: IssuanceKind,
         scope: &Path,
         session_uuid: &str,
         request_id: &str,
@@ -238,6 +255,7 @@ impl HumanIssuanceLedger {
     ) -> bool {
         let now_ms = millis(SystemTime::now());
         let key = (
+            kind,
             scope.to_path_buf(),
             session_uuid.to_ascii_lowercase(),
             request_id.to_owned(),
@@ -260,8 +278,9 @@ pub(crate) fn process_human_issuance_ledger() -> &'static HumanIssuanceLedger {
     LEDGER.get_or_init(HumanIssuanceLedger::new)
 }
 
-/// Verifies whether a `HumanConfirmed` mailbox envelope was genuinely issued
-/// by the control-plane owner process for this `(session_uuid, request_id, text_sha256)`.
+/// Verifies whether an authoritative (`HumanConfirmed` or `SystemSteward`)
+/// mailbox envelope was genuinely issued by the control-plane owner process for
+/// this `(session_uuid, request_id, text_sha256)`.
 pub(crate) trait HumanIssuanceVerifier: Send + Sync {
     fn verify_human_issuance(
         &self,
@@ -270,6 +289,16 @@ pub(crate) trait HumanIssuanceVerifier: Send + Sync {
         request_id: &str,
         text_sha256: &str,
     ) -> bool;
+
+    fn verify_steward_issuance(
+        &self,
+        _mailbox_root: &Path,
+        _session_uuid: &str,
+        _request_id: &str,
+        _text_sha256: &str,
+    ) -> bool {
+        false
+    }
 }
 
 /// Verifier that checks an explicit in-memory [`HumanIssuanceLedger`].
@@ -293,15 +322,34 @@ impl HumanIssuanceVerifier for LedgerHumanVerifier {
         request_id: &str,
         text_sha256: &str,
     ) -> bool {
-        self.ledger
-            .verify_scoped(mailbox_root, session_uuid, request_id, text_sha256)
+        self.ledger.verify_kind_scoped(
+            IssuanceKind::HumanConfirmed,
+            mailbox_root,
+            session_uuid,
+            request_id,
+            text_sha256,
+        )
+    }
+
+    fn verify_steward_issuance(
+        &self,
+        mailbox_root: &Path,
+        session_uuid: &str,
+        request_id: &str,
+        text_sha256: &str,
+    ) -> bool {
+        self.ledger.verify_kind_scoped(
+            IssuanceKind::SystemSteward,
+            mailbox_root,
+            session_uuid,
+            request_id,
+            text_sha256,
+        )
     }
 }
 
-/// Verifier that rejects every `HumanConfirmed` claim (simulates an owner
-/// restart, or a broker that answers and refuses). A broker nobody listens on is
-/// not this: the default mailbox keeps a sidecar's trust then (see
-/// `HumanIssuanceVerifier` callers in `authenticate_provenance`).
+/// Verifier that rejects every authoritative (`HumanConfirmed` / `SystemSteward`)
+/// claim (simulates an owner restart, missing broker, or broker refusal).
 #[cfg(test)]
 pub(crate) struct RejectAllHumanVerifier;
 
@@ -528,6 +576,18 @@ pub(crate) struct ClaimedEnvelope {
     /// `deliver::render_message` can never emit `human_reminder` for an
     /// unverified envelope.
     pub(crate) human_verified: bool,
+    /// `true` ONLY when `provenance` is `EnvelopeProvenance::SystemSteward` AND
+    /// the envelope matched a control-plane steward issuance record for
+    /// `(session_uuid, request_id, sha256(text))`. Defense in depth so
+    /// `deliver::render_message` can never emit `host_governor` XML for an
+    /// unverified envelope.
+    pub(crate) steward_verified: bool,
+}
+
+struct AuthenticatedProvenance {
+    provenance: EnvelopeProvenance,
+    human_verified: bool,
+    steward_verified: bool,
 }
 
 /// Most expired-delivery records held at once.
@@ -884,8 +944,9 @@ impl Mailbox {
             .ok_or_else(|| MailboxError::Io("There is no GitPulse configuration directory.".into()))
     }
 
-    fn record_human_issuance(
+    fn record_authority_issuance(
         &self,
+        kind: IssuanceKind,
         session_uuid: &str,
         request_id: &str,
         text: &str,
@@ -893,46 +954,62 @@ impl Mailbox {
     ) {
         match &self.ledger {
             Some(ledger) => {
-                ledger.record_scoped(&self.root, session_uuid, request_id, text, created);
-            }
-            None => {
-                process_human_issuance_ledger().record_scoped(
+                ledger.record_kind_scoped(
+                    kind,
                     &self.root,
                     session_uuid,
                     request_id,
                     text,
                     created,
                 );
-                if self.query_broker_socket {
-                    crate::alerts::approval_broker::record_desktop_human_issuance(
-                        session_uuid,
-                        request_id,
-                        text,
-                        created,
-                    );
-                }
+            }
+            None => {
+                process_human_issuance_ledger().record_kind_scoped(
+                    kind,
+                    &self.root,
+                    session_uuid,
+                    request_id,
+                    text,
+                    created,
+                );
             }
         }
     }
 
-    fn verify_human_issuance(
+    fn verify_authority_issuance(
         &self,
+        kind: IssuanceKind,
         session_uuid: &str,
         request_id: &str,
         text_sha256: &str,
     ) -> bool {
         if let Some(verifier) = &self.verifier {
-            return verifier.verify_human_issuance(
+            return match kind {
+                IssuanceKind::HumanConfirmed => verifier.verify_human_issuance(
+                    &self.root,
+                    session_uuid,
+                    request_id,
+                    text_sha256,
+                ),
+                IssuanceKind::SystemSteward => verifier.verify_steward_issuance(
+                    &self.root,
+                    session_uuid,
+                    request_id,
+                    text_sha256,
+                ),
+            };
+        }
+        if let Some(ledger) = &self.ledger {
+            return ledger.verify_kind_scoped(
+                kind,
                 &self.root,
                 session_uuid,
                 request_id,
                 text_sha256,
             );
         }
-        if let Some(ledger) = &self.ledger {
-            return ledger.verify_scoped(&self.root, session_uuid, request_id, text_sha256);
-        }
-        if process_human_issuance_ledger().verify_scoped(
+        if process_human_issuance_ledger().verify_kind_scoped(
+            kind,
             &self.root,
             session_uuid,
             request_id,
@@ -941,58 +1018,127 @@ impl Mailbox {
             return true;
         }
         if self.query_broker_socket {
-            // Fail closed: a cross-process HumanConfirmed sidecar is trusted only
-            // when a live approval broker explicitly verifies the issuance. When no
-            // broker is listening or the broker refuses, downgrade to untrusted
-            // PeerAgent framing.
+            // Fail closed: cross-process authoritative envelopes (`HumanConfirmed`
+            // and `SystemSteward`) are trusted ONLY when a live control-plane
+            // broker explicitly answers `IssuanceAnswer::Verified`. Missing
+            // sockets (`NoBroker`), timeouts, refusals, and non-Unix hosts
+            // without an explicit verifier all downgrade to untrusted peer framing.
             #[cfg(unix)]
             {
                 use crate::alerts::approval_broker::{
-                    query_human_issuance_via_default_socket, IssuanceAnswer,
+                    query_human_issuance_via_default_socket,
+                    query_steward_issuance_via_default_socket, IssuanceAnswer,
                 };
-                return query_human_issuance_via_default_socket(
-                    session_uuid,
-                    request_id,
-                    text_sha256,
-                ) == IssuanceAnswer::Verified;
+                let answer = match kind {
+                    IssuanceKind::HumanConfirmed => query_human_issuance_via_default_socket(
+                        session_uuid,
+                        request_id,
+                        text_sha256,
+                    ),
+                    IssuanceKind::SystemSteward => query_steward_issuance_via_default_socket(
+                        session_uuid,
+                        request_id,
+                        text_sha256,
+                    ),
+                };
+                return answer == IssuanceAnswer::Verified;
             }
             #[cfg(not(unix))]
             {
-                return crate::alerts::approval_broker::verify_human_issuance_local(
-                    session_uuid,
-                    request_id,
-                    text_sha256,
-                );
+                return false;
             }
         }
         false
     }
 
+    fn verify_human_issuance(
+        &self,
+        session_uuid: &str,
+        request_id: &str,
+        text_sha256: &str,
+    ) -> bool {
+        self.verify_authority_issuance(
+            IssuanceKind::HumanConfirmed,
+            session_uuid,
+            request_id,
+            text_sha256,
+        )
+    }
+
+    fn verify_steward_issuance(
+        &self,
+        session_uuid: &str,
+        request_id: &str,
+        text_sha256: &str,
+    ) -> bool {
+        self.verify_authority_issuance(
+            IssuanceKind::SystemSteward,
+            session_uuid,
+            request_id,
+            text_sha256,
+        )
+    }
+
     /// Authenticates `provenance` for `(session_uuid, request_id, text)`.
     ///
-    /// A `HumanConfirmed` sidecar that cannot be verified by the issuance ledger
-    /// or a live approval broker is downgraded to untrusted `PeerAgent` framing
-    /// (`human_verified = false`).
+    /// Both `HumanConfirmed` and `SystemSteward` sidecars must verify against
+    /// the in-memory control-plane issuance ledger or a live approval broker.
+    /// Any unverified authoritative envelope fails closed and is downgraded to
+    /// untrusted `PeerAgent` framing (`human_verified = false`,
+    /// `steward_verified = false`).
     fn authenticate_provenance(
         &self,
         session_uuid: &str,
         request_id: &str,
         text: &str,
         provenance: EnvelopeProvenance,
-    ) -> (EnvelopeProvenance, bool) {
-        if provenance == EnvelopeProvenance::HumanConfirmed {
-            let digest = text_sha256_hex(text);
-            if self.verify_human_issuance(session_uuid, request_id, &digest) {
-                (EnvelopeProvenance::HumanConfirmed, true)
-            } else {
-                log::warn!(
-                    target: "mailbox",
-                    "downgrading unverified HumanConfirmed envelope (request_id={request_id}) to untrusted PeerAgent framing"
-                );
-                (downgraded_peer_provenance(request_id), false)
+    ) -> AuthenticatedProvenance {
+        match provenance {
+            EnvelopeProvenance::HumanConfirmed => {
+                let digest = text_sha256_hex(text);
+                if self.verify_human_issuance(session_uuid, request_id, &digest) {
+                    AuthenticatedProvenance {
+                        provenance: EnvelopeProvenance::HumanConfirmed,
+                        human_verified: true,
+                        steward_verified: false,
+                    }
+                } else {
+                    log::warn!(
+                        target: "mailbox",
+                        "downgrading unverified HumanConfirmed envelope (request_id={request_id}) to untrusted PeerAgent framing"
+                    );
+                    AuthenticatedProvenance {
+                        provenance: downgraded_peer_provenance(request_id),
+                        human_verified: false,
+                        steward_verified: false,
+                    }
+                }
             }
-        } else {
-            (provenance, false)
+            EnvelopeProvenance::SystemSteward { .. } => {
+                let digest = text_sha256_hex(text);
+                if self.verify_steward_issuance(session_uuid, request_id, &digest) {
+                    AuthenticatedProvenance {
+                        provenance,
+                        human_verified: false,
+                        steward_verified: true,
+                    }
+                } else {
+                    log::warn!(
+                        target: "mailbox",
+                        "downgrading unverified SystemSteward envelope (request_id={request_id}) to untrusted PeerAgent framing"
+                    );
+                    AuthenticatedProvenance {
+                        provenance: downgraded_peer_provenance(request_id),
+                        human_verified: false,
+                        steward_verified: false,
+                    }
+                }
+            }
+            other => AuthenticatedProvenance {
+                provenance: other,
+                human_verified: false,
+                steward_verified: false,
+            },
         }
     }
 
@@ -1456,8 +1602,26 @@ impl Mailbox {
                             "That request id already carried a different message.".into(),
                         ));
                     }
-                    if provenance == EnvelopeProvenance::HumanConfirmed {
-                        self.record_human_issuance(&key, request_id, &redacted, stamp);
+                    match &provenance {
+                        EnvelopeProvenance::HumanConfirmed => {
+                            self.record_authority_issuance(
+                                IssuanceKind::HumanConfirmed,
+                                &key,
+                                request_id,
+                                &redacted,
+                                stamp,
+                            );
+                        }
+                        EnvelopeProvenance::SystemSteward { .. } => {
+                            self.record_authority_issuance(
+                                IssuanceKind::SystemSteward,
+                                &key,
+                                request_id,
+                                &redacted,
+                                stamp,
+                            );
+                        }
+                        _ => {}
                     }
                     return Ok(Deposit {
                         request_id: request_id.to_owned(),
@@ -1538,8 +1702,26 @@ impl Mailbox {
             self.remove_provenance(&key, request_id);
             return Err(io("could not publish the message", &error));
         }
-        if provenance == EnvelopeProvenance::HumanConfirmed {
-            self.record_human_issuance(&key, request_id, &redacted, created);
+        match &provenance {
+            EnvelopeProvenance::HumanConfirmed => {
+                self.record_authority_issuance(
+                    IssuanceKind::HumanConfirmed,
+                    &key,
+                    request_id,
+                    &redacted,
+                    created,
+                );
+            }
+            EnvelopeProvenance::SystemSteward { .. } => {
+                self.record_authority_issuance(
+                    IssuanceKind::SystemSteward,
+                    &key,
+                    request_id,
+                    &redacted,
+                    created,
+                );
+            }
+            _ => {}
         }
         Ok(Deposit {
             request_id: request_id.to_owned(),
@@ -1739,8 +1921,8 @@ impl Mailbox {
                     read_message(&dir.join(&name)),
                     self.read_provenance(key, id),
                 ) {
-                    let (effective, _) = self.authenticate_provenance(key, id, &text, prov);
-                    if !accept(&effective) {
+                    let auth = self.authenticate_provenance(key, id, &text, prov);
+                    if !accept(&auth.provenance) {
                         refused = true;
                         continue;
                     }
@@ -1758,16 +1940,16 @@ impl Mailbox {
                 self.read_provenance(key, &id),
             ) {
                 (Ok(text), Ok(provenance)) => {
-                    let (provenance, human_verified) =
-                        self.authenticate_provenance(key, &id, &text, provenance);
+                    let auth = self.authenticate_provenance(key, &id, &text, provenance);
                     claimed_batch.push(ClaimedEnvelope {
                         claim: Claim {
                             request_id: id,
                             text,
                         },
-                        provenance,
+                        provenance: auth.provenance,
                         created_at_ms,
-                        human_verified,
+                        human_verified: auth.human_verified,
+                        steward_verified: auth.steward_verified,
                     });
                 }
                 (Err(error), _) | (_, Err(error)) => {
@@ -1844,9 +2026,8 @@ impl Mailbox {
                 self.read_provenance(&key, id),
             ) {
                 (Ok(text), Ok(provenance)) => {
-                    let (provenance, human_verified) =
-                        self.authenticate_provenance(&key, id, &text, provenance);
-                    if accept(&provenance) {
+                    let auth = self.authenticate_provenance(&key, id, &text, provenance);
+                    if accept(&auth.provenance) {
                         out.push((
                             name.clone(),
                             ClaimedEnvelope {
@@ -1854,9 +2035,10 @@ impl Mailbox {
                                     request_id: id.to_owned(),
                                     text,
                                 },
-                                provenance,
+                                provenance: auth.provenance,
                                 created_at_ms,
-                                human_verified,
+                                human_verified: auth.human_verified,
+                                steward_verified: auth.steward_verified,
                             },
                         ));
                     }
@@ -1988,8 +2170,8 @@ impl Mailbox {
                 self.read_provenance(&key, id),
             ) {
                 (Ok(text), Ok(provenance)) => {
-                    let (provenance, _) = self.authenticate_provenance(&key, id, &text, provenance);
-                    if accept(&provenance) {
+                    let auth = self.authenticate_provenance(&key, id, &text, provenance);
+                    if accept(&auth.provenance) {
                         return Ok(true);
                     }
                 }
@@ -2604,16 +2786,17 @@ where
                 mailbox.read_provenance(&key, &item.envelope.claim.request_id),
             ) {
                 (Ok(held_text), Ok(raw_prov)) => {
-                    let (held_prov, held_verified) = mailbox.authenticate_provenance(
+                    let auth = mailbox.authenticate_provenance(
                         &key,
                         &item.envelope.claim.request_id,
                         &held_text,
                         raw_prov,
                     );
                     held_text == item.envelope.claim.text
-                        && held_prov == item.envelope.provenance
-                        && held_verified == item.envelope.human_verified
-                        && accept(&held_prov)
+                        && auth.provenance == item.envelope.provenance
+                        && auth.human_verified == item.envelope.human_verified
+                        && auth.steward_verified == item.envelope.steward_verified
+                        && accept(&auth.provenance)
                 }
                 _ => false,
             };
