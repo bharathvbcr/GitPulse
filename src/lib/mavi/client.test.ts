@@ -45,6 +45,12 @@ describe("maviClient", () => {
     await maviClient.sshHosts();
     await maviClient.sshProbe("gpu", "~/x");
     await maviClient.conversationCheck("/r", "c");
+    const pageReq = { conversationId: "c", repoPath: "/r", fromTurn: 1, toTurn: 5 };
+    const searchReq = { conversationId: "c", repoPath: "/r", query: "timeout" };
+    const forgetReq = { conversationId: "c", repoPath: "/r" };
+    await maviClient.historyPage(pageReq);
+    await maviClient.historySearch(searchReq);
+    await maviClient.historyForget(forgetReq);
     expect(calls.invoke).toEqual([
       ["cmd_mavi_start", { request }],
       ["cmd_mavi_send", { id: "s", text: "hi" }],
@@ -65,6 +71,9 @@ describe("maviClient", () => {
       ["cmd_mavi_ssh_hosts", undefined],
       ["cmd_mavi_ssh_probe", { host: "gpu", dir: "~/x" }],
       ["cmd_mavi_conversation_check", { repoPath: "/r", conversationId: "c" }],
+      ["cmd_mavi_history_page", { request: pageReq }],
+      ["cmd_mavi_history_search", { request: searchReq }],
+      ["cmd_mavi_history_forget", { request: forgetReq }],
     ]);
   });
 

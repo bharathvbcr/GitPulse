@@ -26,6 +26,10 @@ const host = vi.hoisted(() => {
     modes: new Map<string, string>(),
     setModes: [] as { id: string; mode: string; acknowledged: boolean }[],
     setModeError: null as Error | null,
+    historyPages: new Map<string, { entries: { seq: number; line: string }[]; totalTurns?: number; minTurn?: number | null; maxTurn?: number | null; hasOlder?: boolean; hasNewer?: boolean }>(),
+    historyPageCalls: [] as unknown[],
+    historySearchHits: new Map<string, { seq: number; turn: number; atMs: number; entryKind: string; snippet: string; rank: number }[]>(),
+    historyForgets: [] as unknown[],
   };
   return state;
 });
@@ -68,6 +72,28 @@ vi.mock("./client", () => ({
     }),
     interrupt: vi.fn(async () => {}),
     stop: vi.fn(async () => {}),
+    historyPage: vi.fn(async (request: { conversationId: string; fromTurn?: number; toTurn?: number }) => {
+      host.historyPageCalls.push(request);
+      const entry = host.historyPages.get(request.conversationId);
+      return {
+        entries: entry?.entries ?? [],
+        totalTurns: entry?.totalTurns ?? 0,
+        minTurn: entry?.minTurn ?? null,
+        maxTurn: entry?.maxTurn ?? null,
+        hasOlder: entry?.hasOlder ?? false,
+        hasNewer: entry?.hasNewer ?? false,
+        fromCache: true,
+        backfilled: false,
+      };
+    }),
+    historySearch: vi.fn(async (request: { conversationId: string; query: string }) => ({
+      hits: host.historySearchHits.get(request.conversationId) ?? [],
+      totalTurns: host.historyPages.get(request.conversationId)?.totalTurns ?? 0,
+    })),
+    historyForget: vi.fn(async (request: unknown) => {
+      host.historyForgets.push(request);
+      return true;
+    }),
   },
 }));
 
@@ -141,6 +167,10 @@ beforeEach(() => {
   host.modes.clear();
   host.setModes = [];
   host.setModeError = null;
+  host.historyPages.clear();
+  host.historyPageCalls = [];
+  host.historySearchHits.clear();
+  host.historyForgets = [];
 });
 
 afterEach(() => {
@@ -874,5 +904,148 @@ describe("maviStore panes and shared context", () => {
       ],
     } as unknown as Parameters<typeof buildClientTranscript>[0];
     expect(buildClientTranscript(tl)).toBe("User: [shared context from “Other”] Carry on");
+  });
+
+  it("assembles long transcripts tail-first, preserving the opening prompt and latest turns", async () => {
+    const { buildClientTranscript } = await import("./store.svelte");
+    const items = [];
+    for (let turn = 1; turn <= 30; turn++) {
+      items.push({
+        kind: "user",
+        id: `u${turn}`,
+        turn,
+        text: `Prompt for turn ${turn}: ${"x".repeat(400)}`,
+        at: null,
+      });
+      items.push({
+        kind: "assistant",
+        id: `a${turn}`,
+        turn,
+        messageId: `m${turn}`,
+        text: `Answer for turn ${turn}: ${"y".repeat(400)}`,
+        streaming: false,
+        final: true,
+      });
+    }
+    const out = buildClientTranscript({ items } as unknown as Parameters<typeof buildClientTranscript>[0], { maxChars: 2400 });
+    expect(out.length).toBeLessThanOrEqual(2400);
+    expect(out).toContain("Prompt for turn 1:");
+    expect(out).toContain("[… earlier turns omitted …]");
+    expect(out).toContain("Answer for turn 30:");
+    expect(out).not.toContain("Answer for turn 5:");
+  });
+
+  it("filters transcripts to an explicit turn range", async () => {
+    const { buildClientTranscript } = await import("./store.svelte");
+    const items = [
+      { kind: "user", id: "u1", turn: 1, text: "First turn", at: null },
+      { kind: "user", id: "u2", turn: 2, text: "Second turn", at: null },
+      { kind: "user", id: "u3", turn: 3, text: "Third turn", at: null },
+    ];
+    const out = buildClientTranscript({ items } as unknown as Parameters<typeof buildClientTranscript>[0], {
+      fromTurn: 2,
+      toTurn: 2,
+    });
+    expect(out).toBe("User: Second turn");
+  });
+
+  it("hydrates stopped local and SSH threads from SQLite history and prunes on forget", async () => {
+    const { THREADS_STORAGE_KEY } = await import("./threads");
+    const convId = "1f0e6c1a-4d1f-4c55-9b0e-2f8f5a1d3b99";
+    storage.setItem(
+      THREADS_STORAGE_KEY,
+      JSON.stringify([
+        {
+          key: "ssh-stopped",
+          sessionId: null,
+          title: "Profile ingest",
+          target: { kind: "ssh", host: "gpu-box", dir: "~/ingest" },
+          mode: "edit",
+          model: null,
+          conversationId: convId,
+          createdAt: 1,
+          lastActivityAt: 10,
+          seenAt: 10,
+          movedToTerminalAt: null,
+        },
+      ]),
+    );
+    host.historyPages.set(convId, {
+      entries: [
+        { seq: 1, line: line({ type: "mavi_user", text: "Profile the ingest worker", turn: 1 }) },
+        { seq: 2, line: line({ type: "assistant", message: { id: "a1", role: "assistant", content: [{ type: "text", text: "Found hotspot in batch_decode" }] } }) },
+      ],
+      totalTurns: 4,
+      minTurn: 1,
+      maxTurn: 4,
+      hasOlder: false,
+      hasNewer: false,
+    });
+
+    const store = await freshStore();
+    await store.open("ssh-stopped");
+    expect(store.timelines["ssh-stopped"]?.items.some((i) => i.kind === "assistant" && i.text.includes("batch_decode"))).toBe(true);
+    expect(store.historyMeta["ssh-stopped"]?.totalTurns).toBe(4);
+    expect(host.historyPageCalls.at(-1)).toMatchObject({ conversationId: convId, host: "gpu-box", dir: "~/ingest" });
+
+    // Search and jump to turn outside current slice.
+    host.historySearchHits.set(convId, [
+      { seq: 1, turn: 1, atMs: 1000, entryKind: "user", snippet: "Profile the \x1eingest\x1f worker", rank: -1 },
+    ]);
+    const search = await store.searchHistory("ssh-stopped", "ingest");
+    expect(search.hits).toHaveLength(1);
+    expect(await store.loadHistoryTurn("ssh-stopped", 1)).toBe(true);
+
+    // Forgetting prunes the SQLite index too.
+    store.forget("ssh-stopped");
+    expect(store.historyMeta["ssh-stopped"]).toBeUndefined();
+    expect(host.historyForgets).toEqual([{ conversationId: convId, host: "gpu-box", dir: "~/ingest" }]);
+  });
+
+  it("shares a specific turn range by querying historyPage for indexed threads", async () => {
+    const { THREADS_STORAGE_KEY } = await import("./threads");
+    const convId = "7c0e6c1a-4d1f-4c55-9b0e-2f8f5a1d3b21";
+    storage.setItem(
+      THREADS_STORAGE_KEY,
+      JSON.stringify([
+        {
+          key: "src",
+          sessionId: null,
+          title: "Long thread",
+          target: { kind: "local", root: "/repo" },
+          mode: "ask",
+          model: null,
+          conversationId: convId,
+          createdAt: 1,
+          lastActivityAt: 10,
+          seenAt: 10,
+          movedToTerminalAt: null,
+        },
+      ]),
+    );
+    host.historyPages.set(convId, {
+      entries: [
+        { seq: 10, line: line({ type: "mavi_user", text: "Turn 2 question", turn: 2 }) },
+        { seq: 11, line: line({ type: "assistant", message: { id: "a2", role: "assistant", content: [{ type: "text", text: "Turn 2 answer" }] } }) },
+      ],
+      totalTurns: 5,
+      minTurn: 2,
+      maxTurn: 2,
+      hasOlder: true,
+      hasNewer: true,
+    });
+
+    const store = await freshStore();
+    const target = await store.create({ target: local, mode: "ask", firstMessage: "Target" });
+    const badRange = await store.shareContext("src", target, "transcript", { fromTurn: 5, toTurn: 2 });
+    expect(badRange.ok).toBe(false);
+
+    const ok = await store.shareContext("src", target, "transcript", { fromTurn: 2, toTurn: 2 });
+    expect(ok.ok).toBe(true);
+    if (ok.ok) {
+      expect(ok.context.text).toContain("Turn 2 question");
+      expect(ok.context.text).toContain("Turn 2 answer");
+    }
+    expect(host.historyPageCalls.at(-1)).toMatchObject({ conversationId: convId, repoPath: "/repo", fromTurn: 2, toTurn: 2 });
   });
 });

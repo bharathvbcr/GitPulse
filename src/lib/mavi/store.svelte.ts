@@ -31,18 +31,25 @@ import {
   type ThreadStatus,
 } from "./threads";
 import type {
+  HistoryForgetRequest,
   MaviAttachmentDraft,
   MaviEntry,
+  MaviHistoryPage,
+  MaviHistorySearchResult,
   MaviSummary,
   MaviSummaryEngine,
   MaviTarget,
   SummarizeRequest,
+  ThreadHistoryMeta,
   ThreadState,
   ThreadWorkSummary,
+  TimelineItem,
   ToolItem,
+  TranscriptRange,
 } from "./types";
 
 const MAX_CLIENT_TRANSCRIPT_CHARS = 24_000;
+const OMITTED_TURNS_MARKER = "[… earlier turns omitted …]";
 
 function toolPrimaryArg(tool: ToolItem): string | null {
   const input = tool.input;
@@ -56,52 +63,159 @@ function toolPrimaryArg(tool: ToolItem): string | null {
   return null;
 }
 
-/** Extracts a concise, bounded transcript from a thread's loaded timeline. */
-export function buildClientTranscript(timeline: ThreadState | null | undefined): string {
-  if (!timeline?.items.length) return "";
-  const lines: string[] = [];
-  let totalChars = 0;
-  for (const item of timeline.items) {
-    let line: string | null = null;
-    if (item.kind === "user") {
-      // Context shared in from another thread is that thread's, not this one's:
-      // naming it keeps a share back from nesting one transcript in another.
-      const { contexts, body } = splitSharedContext(item.text);
-      const sharedNote = contexts.map((c) => `[shared context from “${c.fromTitle}”]`).join(" ");
-      const text = [sharedNote, body.trim()].filter(Boolean).join(" ");
-      const attNames = item.attachments?.map((a) => a.name).filter(Boolean) ?? [];
-      const attNote = attNames.length > 0 ? `[attached: ${attNames.join(", ")}]` : "";
-      if (text) {
-        const clipped = text.length > 2000 ? `${text.slice(0, 1999)}…` : text;
-        line = attNote ? `User: ${clipped} ${attNote}` : `User: ${clipped}`;
-      } else if (attNote) {
-        line = `User: ${attNote}`;
-      }
-    } else if (item.kind === "assistant") {
-      const text = item.text.trim();
-      if (text) line = `Assistant: ${text.length > 2000 ? `${text.slice(0, 1999)}…` : text}`;
-    } else if (item.kind === "tool") {
-      const arg = toolPrimaryArg(item);
-      line = arg ? `Tool ${item.name} (${item.status}): ${arg}` : `Tool ${item.name} (${item.status})`;
-    } else if (item.kind === "turn_end") {
-      if (item.summary?.detail || item.summary?.needsAction) {
-        const parts = [`Turn summary [${item.summary.category || (item.ok ? "ok" : "failed")}]`];
-        if (item.summary.detail) parts.push(item.summary.detail.trim());
-        if (item.summary.needsAction) parts.push(`(needs action: ${item.summary.needsAction.trim()})`);
-        line = parts.join(": ");
-      } else if (!item.ok) {
-        line = `Turn ${item.turn} ended (${item.subtype})`;
-      }
-    } else if (item.kind === "notice" && item.tone === "error") {
-      line = `Notice: ${item.text.trim()}`;
+function formatTranscriptItem(item: TimelineItem): string | null {
+  if (item.kind === "user") {
+    // Context shared in from another thread is that thread's, not this one's:
+    // naming it keeps a share back from nesting one transcript in another.
+    const { contexts, body } = splitSharedContext(item.text);
+    const sharedNote = contexts.map((c) => `[shared context from “${c.fromTitle}”]`).join(" ");
+    const text = [sharedNote, body.trim()].filter(Boolean).join(" ");
+    const attNames = item.attachments?.map((a) => a.name).filter(Boolean) ?? [];
+    const attNote = attNames.length > 0 ? `[attached: ${attNames.join(", ")}]` : "";
+    if (text) {
+      const clipped = text.length > 2000 ? `${text.slice(0, 1999)}…` : text;
+      return attNote ? `User: ${clipped} ${attNote}` : `User: ${clipped}`;
     }
-    if (!line) continue;
-    const nextLen = totalChars + line.length + (lines.length > 0 ? 1 : 0);
-    if (nextLen > MAX_CLIENT_TRANSCRIPT_CHARS) break;
-    lines.push(line);
-    totalChars = nextLen;
+    if (attNote) return `User: ${attNote}`;
+    return null;
   }
-  return lines.join("\n");
+  if (item.kind === "assistant") {
+    const text = item.text.trim();
+    return text ? `Assistant: ${text.length > 2000 ? `${text.slice(0, 1999)}…` : text}` : null;
+  }
+  if (item.kind === "tool") {
+    const arg = toolPrimaryArg(item);
+    return arg ? `Tool ${item.name} (${item.status}): ${arg}` : `Tool ${item.name} (${item.status})`;
+  }
+  if (item.kind === "turn_end") {
+    if (item.summary?.detail || item.summary?.needsAction) {
+      const parts = [`Turn summary [${item.summary.category || (item.ok ? "ok" : "failed")}]`];
+      if (item.summary.detail) parts.push(item.summary.detail.trim());
+      if (item.summary.needsAction) parts.push(`(needs action: ${item.summary.needsAction.trim()})`);
+      return parts.join(": ");
+    }
+    if (!item.ok) return `Turn ${item.turn} ended (${item.subtype})`;
+    return null;
+  }
+  if (item.kind === "notice" && item.tone === "error") {
+    return `Notice: ${item.text.trim()}`;
+  }
+  return null;
+}
+
+export interface BuildTranscriptOptions extends TranscriptRange {
+  readonly maxChars?: number;
+}
+
+/**
+ * Extracts a concise, bounded transcript from a thread's loaded timeline.
+ *
+ * Uses tail-first assembly so long conversations preserve the latest turns
+ * instead of head-truncating them away. In default mode (no explicit turn
+ * range), keeps the opening user prompt plus as many recent lines as fit
+ * within `maxChars` (24,000 by default).
+ */
+export function buildClientTranscript(
+  timeline: ThreadState | null | undefined,
+  options?: BuildTranscriptOptions,
+): string {
+  if (!timeline?.items.length) return "";
+  const maxChars = Math.max(1, options?.maxChars ?? MAX_CLIENT_TRANSCRIPT_CHARS);
+  const hasRange = options?.fromTurn !== undefined || options?.toTurn !== undefined;
+  const fromTurn = options?.fromTurn;
+  const toTurn = options?.toTurn;
+
+  const formatted: { line: string; isUser: boolean }[] = [];
+  for (const item of timeline.items) {
+    if (fromTurn !== undefined && item.turn < fromTurn) continue;
+    if (toTurn !== undefined && item.turn > toTurn) continue;
+    const line = formatTranscriptItem(item);
+    if (line) formatted.push({ line, isUser: item.kind === "user" });
+  }
+  if (formatted.length === 0) return "";
+
+  const full = formatted.map((f) => f.line).join("\n");
+  if (full.length <= maxChars) return full;
+
+  if (hasRange) {
+    // Tail-first within the selected range so the end of the range is preserved.
+    const tail: string[] = [];
+    let used = 0;
+    const markerBudget = OMITTED_TURNS_MARKER.length + 1;
+    for (let i = formatted.length - 1; i >= 0; i--) {
+      const line = formatted[i]!.line;
+      const next = used + line.length + (tail.length > 0 ? 1 : 0);
+      const needsMarker = i > 0;
+      if (next + (needsMarker ? markerBudget : 0) > maxChars) {
+        if (tail.length === 0) {
+          tail.push(line.slice(0, maxChars));
+        }
+        break;
+      }
+      tail.push(line);
+      used = next;
+    }
+    tail.reverse();
+    if (tail.length < formatted.length && used + markerBudget <= maxChars) {
+      return `${OMITTED_TURNS_MARKER}\n${tail.join("\n")}`;
+    }
+    return tail.join("\n");
+  }
+
+  // Default mode: keep the opening user prompt (if any) + latest lines within budget.
+  const openingIdx = formatted.findIndex((f) => f.isUser);
+  const openingLine = openingIdx >= 0 ? formatted[openingIdx]!.line : null;
+  const markerBudget = OMITTED_TURNS_MARKER.length + 1;
+  const reserveOpening = openingLine !== null && openingLine.length + markerBudget + 32 <= maxChars;
+  const openingCost = reserveOpening ? openingLine!.length + 1 : 0;
+
+  const tail: string[] = [];
+  let tailChars = 0;
+  let firstTailIdx = formatted.length;
+  for (let i = formatted.length - 1; i >= 0; i--) {
+    if (reserveOpening && i === openingIdx) break;
+    const line = formatted[i]!.line;
+    const nextTail = tailChars + line.length + (tail.length > 0 ? 1 : 0);
+    const skippedBefore = reserveOpening ? i > openingIdx + 1 : i > 0;
+    const total = openingCost + (skippedBefore ? markerBudget : 0) + nextTail;
+    if (total > maxChars) break;
+    tail.push(line);
+    tailChars = nextTail;
+    firstTailIdx = i;
+  }
+  tail.reverse();
+
+  if (reserveOpening) {
+    if (tail.length === 0) return openingLine!.slice(0, maxChars);
+    const skipped = firstTailIdx > openingIdx + 1;
+    return skipped ? `${openingLine}\n${OMITTED_TURNS_MARKER}\n${tail.join("\n")}` : `${openingLine}\n${tail.join("\n")}`;
+  }
+
+  if (tail.length === 0) return formatted[formatted.length - 1]!.line.slice(0, maxChars);
+  if (firstTailIdx > 0 && tailChars + markerBudget <= maxChars) {
+    return `${OMITTED_TURNS_MARKER}\n${tail.join("\n")}`;
+  }
+  return tail.join("\n");
+}
+
+function historyTargetFor(record: ThreadRecord): HistoryForgetRequest | null {
+  if (!record.conversationId) return null;
+  if (record.target.kind === "local") {
+    return { conversationId: record.conversationId, repoPath: record.target.root };
+  }
+  return { conversationId: record.conversationId, host: record.target.host, dir: record.target.dir };
+}
+
+function metaFromPage(page: MaviHistoryPage): ThreadHistoryMeta {
+  return {
+    totalTurns: page.totalTurns,
+    minTurn: page.minTurn,
+    maxTurn: page.maxTurn,
+    hasOlder: page.hasOlder,
+    hasNewer: page.hasNewer,
+    fromCache: page.fromCache,
+    backfilled: page.backfilled,
+  };
 }
 
 function storage(): Storage | null {
@@ -200,6 +314,8 @@ class MaviStore {
   records = $state<ThreadRecord[]>([]);
   summaries = $state<Record<string, MaviSummary>>({});
   timelines = $state<Record<string, ThreadState>>({});
+  /** Indexed history paging metadata for threads loaded from SQLite. */
+  historyMeta = $state<Record<string, ThreadHistoryMeta>>({});
   /** Messages written while a turn runs, sent in order when it ends. */
   queues = $state<Record<string, string[]>>({});
   /** Attachments queued in strict index lockstep with `queues`. */
@@ -530,11 +646,101 @@ class MaviStore {
   /** Fills a thread's timeline once: live events reach only timelines that exist. */
   async #ensureLoaded(record: ThreadRecord): Promise<void> {
     const key = record.key;
-    if (this.timelines[key] || !record.sessionId) {
-      if (!this.timelines[key]) this.timelines[key] = emptyThread();
+    if (this.timelines[key]) return;
+    if (record.sessionId) {
+      await this.#load(record);
       return;
     }
-    await this.#load(record);
+    if (record.conversationId && typeof maviClient.historyPage === "function") {
+      await this.#loadHistory(record);
+      return;
+    }
+    this.timelines[key] = emptyThread();
+  }
+
+  /** Hydrates a stopped thread once at a time from the local SQLite transcript index. */
+  #loadHistory(record: ThreadRecord): Promise<void> {
+    const running = this.#loads.get(record.key);
+    if (running) return running;
+    const load = this.#hydrateFromHistory(record).finally(() => this.#loads.delete(record.key));
+    this.#loads.set(record.key, load);
+    return load;
+  }
+
+  async #hydrateFromHistory(record: ThreadRecord): Promise<void> {
+    const target = historyTargetFor(record);
+    if (!target || typeof maviClient.historyPage !== "function") {
+      if (!this.timelines[record.key]) this.timelines[record.key] = emptyThread();
+      return;
+    }
+    try {
+      const page = await maviClient.historyPage({ ...target, allowBackfill: true });
+      if (!this.record(record.key)) return;
+      const timeline = emptyThread();
+      for (const entry of page.entries) applyLine(timeline, entry.line, entry.seq, entry.at_ms ?? null);
+      this.timelines[record.key] = timeline;
+      this.historyMeta[record.key] = metaFromPage(page);
+      delete this.errors[record.key];
+    } catch (error) {
+      if (!this.record(record.key)) return;
+      if (!this.timelines[record.key]) this.timelines[record.key] = emptyThread();
+      this.errors[record.key] = error instanceof Error ? error.message : String(error);
+    }
+  }
+
+  /** Runs an FTS5 full-text search over the thread's indexed history. */
+  async searchHistory(key: string, query: string, limit?: number): Promise<MaviHistorySearchResult> {
+    const record = this.record(key);
+    const trimmed = query.trim();
+    const fallbackTurns = this.historyMeta[key]?.totalTurns ?? this.timelines[key]?.turn ?? 0;
+    if (!record || !trimmed || typeof maviClient.historySearch !== "function") {
+      return { hits: [], totalTurns: fallbackTurns };
+    }
+    const target = historyTargetFor(record);
+    if (!target) return { hits: [], totalTurns: fallbackTurns };
+    return await maviClient.historySearch({
+      ...target,
+      query: trimmed,
+      ...(limit !== undefined ? { limit } : {}),
+    });
+  }
+
+  /**
+   * Ensures `turn` is loaded in `timelines[key]`, paging a turn window from
+   * SQLite when the turn lies outside the currently loaded slice.
+   */
+  async loadHistoryTurn(key: string, turn: number): Promise<boolean> {
+    const existing = this.timelines[key];
+    if (existing?.items.some((item) => item.turn === turn)) return true;
+    const record = this.record(key);
+    const target = record ? historyTargetFor(record) : null;
+    if (!record || !target || typeof maviClient.historyPage !== "function") return false;
+    const page = await maviClient.historyPage({
+      ...target,
+      fromTurn: Math.max(0, turn - 2),
+      toTurn: turn + 2,
+      allowBackfill: false,
+    });
+    if (!this.record(key)) return false;
+    if (page.entries.length === 0) return false;
+    const timeline = emptyThread();
+    for (const entry of page.entries) applyLine(timeline, entry.line, entry.seq, entry.at_ms ?? null);
+    this.timelines[key] = timeline;
+    this.historyMeta[key] = metaFromPage(page);
+    return true;
+  }
+
+  /** Restores the latest timeline window after inspecting an earlier history slice. */
+  async loadLatestHistory(key: string): Promise<void> {
+    const record = this.record(key);
+    if (!record) return;
+    if (record.sessionId) {
+      delete this.historyMeta[key];
+      this.timelines[key] = emptyThread();
+      await this.#load(record);
+      return;
+    }
+    await this.#hydrateFromHistory(record);
   }
 
   /** Replays a thread's session once at a time: a second caller joins the first. */
@@ -636,6 +842,7 @@ class MaviStore {
     const summary = await maviClient.start(base);
     record.sessionId = summary.id;
     this.summaries[summary.id] = summary;
+    delete this.historyMeta[key];
     if (record.conversationId) {
       // The host seeds the conversation's earlier turns from Claude Code's
       // transcript into the new session, so the timeline is rebuilt from that
@@ -723,6 +930,7 @@ class MaviStore {
       this.records = [record, ...this.records];
     }
     this.summaries[summary.id] = summary;
+    delete this.historyMeta[key];
     this.timelines[key] = emptyThread();
     this.#place(key, paneId);
     await this.#load(this.record(key) ?? record);
@@ -781,6 +989,7 @@ class MaviStore {
     fromKey: string,
     toKey: string,
     kind?: SharedContextKind,
+    range?: TranscriptRange,
   ): Promise<{ ok: true; context: SharedContext } | { ok: false; reason: string }> {
     if (fromKey === toKey) return { ok: false, reason: "A thread cannot share context with itself." };
     const from = this.record(fromKey);
@@ -792,9 +1001,33 @@ class MaviStore {
       text = from.workSummary?.text ?? "";
       if (!text.trim()) return { ok: false, reason: `“${from.title}” has no work summary yet.` };
     } else {
-      // A thread never opened this run has no timeline: replay it first.
-      await this.#ensureLoaded(from);
-      text = buildClientTranscript(this.timelines[fromKey]);
+      const hasRange = range?.fromTurn !== undefined || range?.toTurn !== undefined;
+      if (hasRange && range?.fromTurn !== undefined && range?.toTurn !== undefined && range.fromTurn > range.toTurn) {
+        return { ok: false, reason: "Start turn must be less than or equal to end turn." };
+      }
+      if (hasRange && from.conversationId && typeof maviClient.historyPage === "function") {
+        const target = historyTargetFor(from);
+        const page = target
+          ? await maviClient.historyPage({
+              ...target,
+              ...(range?.fromTurn !== undefined ? { fromTurn: range.fromTurn } : {}),
+              ...(range?.toTurn !== undefined ? { toTurn: range.toTurn } : {}),
+              allowBackfill: true,
+            })
+          : null;
+        if (page && page.entries.length > 0) {
+          const temp = emptyThread();
+          for (const entry of page.entries) applyLine(temp, entry.line, entry.seq, entry.at_ms ?? null);
+          text = buildClientTranscript(temp, range);
+        } else {
+          await this.#ensureLoaded(from);
+          text = buildClientTranscript(this.timelines[fromKey], range);
+        }
+      } else {
+        // A thread never opened this run has no timeline: replay or hydrate it first.
+        await this.#ensureLoaded(from);
+        text = buildClientTranscript(this.timelines[fromKey], range);
+      }
       if (!text.trim()) return { ok: false, reason: `“${from.title}” has no conversation to share yet.` };
     }
     const others = (this.sharedContext[toKey] ?? []).filter((c) => c.fromKey !== fromKey);
@@ -977,9 +1210,14 @@ class MaviStore {
     if (record) {
       childTabs.forget(key);
       void closeThreadChildren(key).catch(() => {});
+      const target = historyTargetFor(record);
+      if (target && typeof maviClient.historyForget === "function") {
+        void maviClient.historyForget(target).catch(() => {});
+      }
     }
     this.records = this.records.filter((r) => r.key !== key);
     delete this.timelines[key];
+    delete this.historyMeta[key];
     delete this.queues[key];
     delete this.queuedAttachments[key];
     delete this.drafts[key];

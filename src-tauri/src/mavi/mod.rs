@@ -28,6 +28,7 @@
 pub(crate) mod alerts;
 pub mod codex;
 pub mod history;
+pub mod index;
 pub mod session;
 pub mod ssh;
 pub mod summary;
@@ -83,6 +84,8 @@ pub struct MaviState {
     /// Worktrees and conversations a start in progress has claimed, so two
     /// quick starts (a double click) cannot both pass the checks.
     starting: Arc<Mutex<std::collections::HashSet<String>>>,
+    /// Lazily opened local SQLite transcript index + background mirror worker.
+    transcript_index: Arc<Mutex<Option<(Arc<index::TranscriptIndex>, index::IndexWriter)>>>,
 }
 
 /// Releases a start's claims however the start ends.
@@ -117,6 +120,35 @@ impl MaviState {
             .values()
             .cloned()
             .collect()
+    }
+
+    fn index_pair(&self) -> Result<(Arc<index::TranscriptIndex>, index::IndexWriter), String> {
+        let mut guard = self
+            .transcript_index
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        if let Some(pair) = guard.as_ref() {
+            return Ok(pair.clone());
+        }
+        let idx = Arc::new(index::TranscriptIndex::open_default()?);
+        let writer = index::IndexWriter::spawn(Arc::clone(&idx))?;
+        let pair = (idx, writer);
+        *guard = Some(pair.clone());
+        Ok(pair)
+    }
+
+    fn index_handle(&self) -> Result<Arc<index::TranscriptIndex>, String> {
+        self.index_pair().map(|(idx, _)| idx)
+    }
+
+    fn index_writer(&self) -> Option<index::IndexWriter> {
+        match self.index_pair() {
+            Ok((_, writer)) => Some(writer),
+            Err(err) => {
+                log::warn!("mavi transcript index unavailable: {err}");
+                None
+            }
+        }
     }
 }
 
@@ -510,6 +542,7 @@ fn start(
         crate::workbench::terminal_command::validate_model_id("model", m)?;
     }
 
+    let index_writer = state.index_writer();
     let session = match request.backend {
         MaviBackend::Claude => {
             let args = claude_command_args.expect("claude args built");
@@ -550,6 +583,7 @@ fn start(
                 emit,
                 history,
                 reconnect,
+                index_writer,
             )?
         }
         MaviBackend::Codex => {
@@ -564,7 +598,16 @@ fn start(
             cfg.program = PathBuf::from(program);
             cfg.approval_policy = approval_policy;
             cfg.sandbox_mode = sandbox_mode;
-            Session::spawn_codex(id.clone(), target, mode, model, cfg, emit, resume_id)?
+            Session::spawn_codex(
+                id.clone(),
+                target,
+                mode,
+                model,
+                cfg,
+                emit,
+                resume_id,
+                index_writer,
+            )?
         }
         MaviBackend::Acp => {
             let launcher_id = request
@@ -590,7 +633,16 @@ fn start(
             let mut cfg = crate::acp::AcpLaunchConfig::new(profile.binary, &cwd);
             cfg.args = profile.args;
             cfg.env = profile.env;
-            Session::spawn_acp(id.clone(), target, mode, model, cfg, cwd, emit)?
+            Session::spawn_acp(
+                id.clone(),
+                target,
+                mode,
+                model,
+                cfg,
+                cwd,
+                emit,
+                index_writer,
+            )?
         }
     };
     let summary = session.summary();
@@ -936,6 +988,230 @@ pub async fn cmd_mavi_summarize(
     off_thread(move || summary::summarize(&state, &workbench, request)).await
 }
 
+#[derive(Clone, Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+pub struct HistoryPageRequest {
+    pub conversation_id: String,
+    #[serde(default)]
+    pub repo_path: Option<String>,
+    #[serde(default)]
+    pub host: Option<String>,
+    #[serde(default)]
+    pub dir: Option<String>,
+    #[serde(default)]
+    pub from_turn: Option<u32>,
+    #[serde(default)]
+    pub to_turn: Option<u32>,
+    #[serde(default)]
+    pub before_seq: Option<u64>,
+    #[serde(default)]
+    pub limit: Option<usize>,
+    #[serde(default)]
+    pub allow_backfill: Option<bool>,
+}
+
+#[derive(Clone, Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+pub struct HistorySearchRequest {
+    pub conversation_id: String,
+    #[serde(default)]
+    pub repo_path: Option<String>,
+    #[serde(default)]
+    pub host: Option<String>,
+    #[serde(default)]
+    pub dir: Option<String>,
+    pub query: String,
+    #[serde(default)]
+    pub limit: Option<usize>,
+}
+
+#[derive(Clone, Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+pub struct HistoryForgetRequest {
+    pub conversation_id: String,
+    #[serde(default)]
+    pub repo_path: Option<String>,
+    #[serde(default)]
+    pub host: Option<String>,
+    #[serde(default)]
+    pub dir: Option<String>,
+}
+
+fn validate_history_target(
+    conversation_id: &str,
+    repo_path: Option<&str>,
+    host: Option<&str>,
+    dir: Option<&str>,
+    allow_missing_local_dir: bool,
+) -> Result<(String, MaviTarget), CommandError> {
+    let conv = conversation_id.trim();
+    if !ssh::is_uuid(conv) {
+        return Err(CommandError::plain("A conversation id is a UUID."));
+    }
+    let conv = conv.to_ascii_lowercase();
+    let target = match (repo_path, host) {
+        (Some(repo), None) => {
+            let root_text = match worktree_root(repo) {
+                Ok(root) => crate::engine::process::plain_path_text(&root.to_string_lossy()),
+                Err(_) if allow_missing_local_dir => crate::engine::process::plain_path_text(repo),
+                Err(err) => return Err(CommandError::plain(err)),
+            };
+            MaviTarget::Local { root: root_text }
+        }
+        (None, Some(host)) => {
+            let dir = dir.unwrap_or("~").trim().to_owned();
+            if !ssh::valid_host(host) {
+                return Err(CommandError::plain(
+                    "That is not a host name ssh accepts here.",
+                ));
+            }
+            if !ssh::valid_remote_dir(&dir) {
+                return Err(CommandError::plain(
+                    "Give the remote directory as an absolute or ~/ path.",
+                ));
+            }
+            MaviTarget::Ssh {
+                host: host.to_owned(),
+                dir,
+            }
+        }
+        _ => {
+            return Err(CommandError::plain(
+                "Choose a local repository or an ssh host, not both.",
+            ))
+        }
+    };
+    Ok((conv, target))
+}
+
+/// Ensures the local SQLite index is hydrated and reconciled against any
+/// changed `.jsonl` transcript (size + mtime) for local threads, or serves
+/// cached rows offline for SSH threads with optional remote backfill on miss.
+fn ensure_indexed(
+    idx: &index::TranscriptIndex,
+    conv: &str,
+    target: &MaviTarget,
+    allow_remote_backfill: bool,
+) -> Result<(bool, bool), CommandError> {
+    let cached = idx.thread_meta(conv, target)?;
+    match target {
+        MaviTarget::Local { root } => {
+            let root_path = Path::new(root);
+            let disk_meta = history::local_transcript_meta(root_path, conv)
+                .ok()
+                .flatten();
+            let needs_backfill = match (&cached, &disk_meta) {
+                (Some(c), Some((_, size, mtime_ms))) => {
+                    c.entry_count == 0
+                        || c.source_size != Some(*size)
+                        || c.source_mtime_ms != Some(*mtime_ms)
+                }
+                (None, Some(_)) => true,
+                _ => false,
+            };
+            if needs_backfill {
+                if let Ok((hist, size, mtime_ms)) = history::load_all(root_path, conv) {
+                    idx.replace_thread(conv, target, hist.lines, Some(size), Some(mtime_ms))?;
+                    return Ok((false, true));
+                }
+            }
+            Ok((cached.is_some_and(|c| c.entry_count > 0), false))
+        }
+        MaviTarget::Ssh { host, dir } => {
+            if cached.as_ref().is_some_and(|c| c.entry_count > 0) {
+                return Ok((true, false));
+            }
+            if !allow_remote_backfill {
+                return Ok((false, false));
+            }
+            match history::load_remote_all(host, dir, conv) {
+                Ok(history::RemoteLoad::Loaded(hist)) => {
+                    idx.replace_thread(conv, target, hist.lines, None, None)?;
+                    Ok((false, true))
+                }
+                Ok(history::RemoteLoad::Elsewhere) | Err(_) => Ok((false, false)),
+            }
+        }
+    }
+}
+
+/// Reads a bounded page of normalized, redacted history entries from the local
+/// SQLite index, reconciling local `.jsonl` changes or backfilling on cache miss.
+#[tauri::command(async)]
+pub async fn cmd_mavi_history_page(
+    state: State<'_, MaviState>,
+    request: HistoryPageRequest,
+) -> Result<index::MaviHistoryPage, IpcError> {
+    let state = state.inner().clone();
+    off_thread(move || {
+        let (conv, target) = validate_history_target(
+            &request.conversation_id,
+            request.repo_path.as_deref(),
+            request.host.as_deref(),
+            request.dir.as_deref(),
+            false,
+        )?;
+        let idx = state.index_handle()?;
+        let allow_backfill = request.allow_backfill.unwrap_or(true);
+        let (from_cache, backfilled) = ensure_indexed(&idx, &conv, &target, allow_backfill)?;
+        Ok(idx.page(
+            &conv,
+            &target,
+            request.from_turn,
+            request.to_turn,
+            request.before_seq,
+            request.limit,
+            from_cache,
+            backfilled,
+        )?)
+    })
+    .await
+}
+
+/// Runs a full-text FTS5 search across a thread's indexed history.
+#[tauri::command(async)]
+pub async fn cmd_mavi_history_search(
+    state: State<'_, MaviState>,
+    request: HistorySearchRequest,
+) -> Result<index::MaviHistorySearchResult, IpcError> {
+    let state = state.inner().clone();
+    off_thread(move || {
+        let (conv, target) = validate_history_target(
+            &request.conversation_id,
+            request.repo_path.as_deref(),
+            request.host.as_deref(),
+            request.dir.as_deref(),
+            false,
+        )?;
+        let idx = state.index_handle()?;
+        let _ = ensure_indexed(&idx, &conv, &target, false)?;
+        Ok(idx.search(&conv, &target, &request.query, request.limit)?)
+    })
+    .await
+}
+
+/// Deletes a forgotten thread's rows from the local SQLite index and FTS5 table.
+#[tauri::command(async)]
+pub async fn cmd_mavi_history_forget(
+    state: State<'_, MaviState>,
+    request: HistoryForgetRequest,
+) -> Result<(), IpcError> {
+    let state = state.inner().clone();
+    off_thread(move || {
+        let (conv, target) = validate_history_target(
+            &request.conversation_id,
+            request.repo_path.as_deref(),
+            request.host.as_deref(),
+            request.dir.as_deref(),
+            true,
+        )?;
+        let idx = state.index_handle()?;
+        let _ = idx.forget(&conv, &target)?;
+        Ok(())
+    })
+    .await
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1233,5 +1509,89 @@ mod tests {
         assert_eq!(infos[0].size_bytes, Some(5));
         assert_eq!(infos[1].kind, "directory");
         assert_eq!(infos[1].name, "nested");
+    }
+
+    #[test]
+    fn history_target_validation_enforces_uuid_and_worktree_root() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir(dir.path().join(".git")).unwrap();
+        let nested = dir.path().join("src");
+        std::fs::create_dir(&nested).unwrap();
+
+        let bad_uuid = validate_history_target(
+            "not-a-uuid",
+            Some(&nested.to_string_lossy()),
+            None,
+            None,
+            false,
+        );
+        assert!(bad_uuid.is_err());
+
+        let conv = "0D235A3D-03CF-44A9-AD04-EFFB59321456";
+        let (norm_conv, target) =
+            validate_history_target(conv, Some(&nested.to_string_lossy()), None, None, false)
+                .unwrap();
+        assert_eq!(norm_conv, conv.to_ascii_lowercase());
+        let expected_root = crate::engine::process::plain_path_text(
+            &std::fs::canonicalize(dir.path()).unwrap().to_string_lossy(),
+        );
+        assert_eq!(
+            target,
+            MaviTarget::Local {
+                root: expected_root
+            }
+        );
+
+        // Non-git folder is rejected on read, but allowed on forget when deleted.
+        let non_git = tempfile::tempdir().unwrap();
+        assert!(validate_history_target(
+            conv,
+            Some(&non_git.path().to_string_lossy()),
+            None,
+            None,
+            false,
+        )
+        .is_err());
+        assert!(validate_history_target(
+            conv,
+            Some(&non_git.path().to_string_lossy()),
+            None,
+            None,
+            true,
+        )
+        .is_ok());
+    }
+
+    #[test]
+    fn ensure_indexed_serves_cached_ssh_thread_offline_without_network() {
+        let idx = index::TranscriptIndex::open_in_memory(index::DEFAULT_MAX_BYTES).unwrap();
+        let conv = "0d235a3d-03cf-44a9-ad04-effb59321456";
+        let target = MaviTarget::Ssh {
+            host: "unreachable.invalid".into(),
+            dir: "/srv/app".into(),
+        };
+        idx.replace_thread(
+            conv,
+            &target,
+            vec![
+                serde_json::json!({"type": "mavi_user", "text": "check deploy", "turn": 1})
+                    .to_string(),
+            ],
+            None,
+            None,
+        )
+        .unwrap();
+
+        // Must return immediately from cache even with allow_remote_backfill = true.
+        let (from_cache, backfilled) = ensure_indexed(&idx, conv, &target, true).unwrap();
+        assert!(from_cache);
+        assert!(!backfilled);
+        let page = idx
+            .page(
+                conv, &target, None, None, None, None, from_cache, backfilled,
+            )
+            .unwrap();
+        assert_eq!(page.entries.len(), 1);
+        assert!(page.from_cache);
     }
 }

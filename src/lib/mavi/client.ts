@@ -5,12 +5,17 @@
 import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 import { invoke } from "../ipc/invoke";
 import type {
+  HistoryForgetRequest,
+  HistoryPageRequest,
+  HistorySearchRequest,
   MaviAttachmentInfo,
   MaviAttachmentInput,
   MaviConversationCheck,
   MaviEntry,
   MaviEventPayload,
   MaviFileDiff,
+  MaviHistoryPage,
+  MaviHistorySearchResult,
   MaviProbe,
   MaviReplay,
   MaviSummary,
@@ -85,6 +90,9 @@ export const maviClient = {
   conversationCheck: (repoPath: string, conversationId: string) =>
     invoke<MaviConversationCheck>("cmd_mavi_conversation_check", { repoPath, conversationId }),
   summarize: (request: SummarizeRequest) => invoke<MaviWorkSummary>("cmd_mavi_summarize", { request }),
+  historyPage: (request: HistoryPageRequest) => invoke<MaviHistoryPage>("cmd_mavi_history_page", { request }),
+  historySearch: (request: HistorySearchRequest) => invoke<MaviHistorySearchResult>("cmd_mavi_history_search", { request }),
+  historyForget: (request: HistoryForgetRequest) => invoke<boolean>("cmd_mavi_history_forget", { request }),
 };
 
 export function onMaviEvents(handler: (id: string, entries: MaviEntry[]) => void): Promise<UnlistenFn> {
