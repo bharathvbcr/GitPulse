@@ -8161,9 +8161,24 @@ fn build_tool_tasks_allowed(args: &[String], kind: ManviActionKind) -> bool {
     saw_task
 }
 
-fn node_package_command_allowed(args: &[String], kind: ManviActionKind) -> bool {
+fn node_package_command_allowed(program: &str, args: &[String], kind: ManviActionKind) -> bool {
     let Some(subcommand) = args.get(1).map(|s| s.to_ascii_lowercase()) else {
         return false;
+    };
+    let exec_allowed = || match program {
+        // `pnpm exec` and `yarn exec` strictly run local `node_modules/.bin`
+        // executables without downloading from the registry; `npm exec` needs
+        // `--no` / `--no-install`; `bun exec` executes arbitrary shell scripts
+        // and is never allowed.
+        "pnpm" | "yarn" => {
+            local_js_runner(args, 2)
+                || matches!(
+                    args.get(2).map(String::as_str),
+                    Some("vitest" | "jest" | "c8" | "nyc")
+                )
+        }
+        "npm" => local_js_runner(args, 2),
+        _ => false,
     };
     match kind {
         ManviActionKind::Health => match subcommand.as_str() {
@@ -8176,7 +8191,7 @@ fn node_package_command_allowed(args: &[String], kind: ManviActionKind) -> bool 
             "run" => npm_run_is_verification(args),
             // npm exec may otherwise download a missing package. `--no` makes
             // this a local-dependency-only execution on supported npm builds.
-            "exec" => local_js_runner(args, 2),
+            "exec" => exec_allowed(),
             _ => false,
         },
         // Generation may additionally install the missing coverage provider.
@@ -8184,10 +8199,35 @@ fn node_package_command_allowed(args: &[String], kind: ManviActionKind) -> bool 
         ManviActionKind::CoverageGenerator => match subcommand.as_str() {
             "test" => true,
             "run" => npm_run_is_verification(args),
-            "exec" => local_js_runner(args, 2),
+            "exec" => exec_allowed(),
             "install" | "i" | "add" => node_coverage_provider_install_allowed(args),
             _ => false,
         },
+    }
+}
+
+/// Narrow allowlist for `uv run` and `poetry run` coverage commands.
+///
+/// Only `pytest` and read/export `coverage` subcommands are accepted, and they
+/// must appear immediately after `run` so package-injecting flags such as
+/// `uv run --with <pkg>` or arbitrary commands like `uv run sh` are refused.
+fn python_runner_command_allowed(args: &[String], kind: ManviActionKind) -> bool {
+    if !matches!(
+        kind,
+        ManviActionKind::Coverage | ManviActionKind::CoverageGenerator
+    ) {
+        return false;
+    }
+    if args.get(1).map(String::as_str) != Some("run") {
+        return false;
+    }
+    match args.get(2).map(|s| s.to_ascii_lowercase()).as_deref() {
+        Some("pytest") => true,
+        Some("coverage") => command_is_one_of(
+            &args[2..],
+            &["run", "report", "html", "xml", "json", "lcov"],
+        ),
+        _ => false,
     }
 }
 
@@ -8303,7 +8343,9 @@ pub(crate) fn validate_manvi_action(args: &[String], kind: ManviActionKind) -> R
     let repo_local = repo_local_program(&spelled);
     let program = repo_local.unwrap_or(spelled.as_str()).to_string();
     let allowed = match program.as_str() {
-        "npm" | "pnpm" | "yarn" | "bun" => node_package_command_allowed(args, kind),
+        "npm" | "pnpm" | "yarn" | "bun" => {
+            node_package_command_allowed(program.as_str(), args, kind)
+        }
         "npx" => {
             matches!(
                 kind,
@@ -8343,6 +8385,7 @@ pub(crate) fn validate_manvi_action(args: &[String], kind: ManviActionKind) -> R
                 ManviActionKind::Coverage | ManviActionKind::CoverageGenerator
             ) && command_is_one_of(args, &["run", "report", "html", "xml", "json", "lcov"])
         }
+        "uv" | "poetry" => python_runner_command_allowed(args, kind),
         "go" => match kind {
             ManviActionKind::Health => command_is_one_of(args, &["get", "mod", "test", "list"]),
             ManviActionKind::Coverage | ManviActionKind::CoverageGenerator => {
@@ -11502,9 +11545,90 @@ mod tests {
             ],
             // JVM: the wrapper a project ships so nobody needs a system Maven.
             vec!["./mvnw".into(), "verify".into()],
+            // Python runners: uv run / poetry run for pytest and coverage export.
+            vec![
+                "uv".into(),
+                "run".into(),
+                "pytest".into(),
+                "--cov".into(),
+                "--cov-report=xml".into(),
+            ],
+            vec!["uv".into(), "run".into(), "coverage".into(), "xml".into()],
+            vec![
+                "poetry".into(),
+                "run".into(),
+                "pytest".into(),
+                "--cov".into(),
+                "--cov-report=xml".into(),
+            ],
+            vec![
+                "poetry".into(),
+                "run".into(),
+                "coverage".into(),
+                "xml".into(),
+            ],
+            // JS runners: pnpm/yarn local exec and dev-dependency provider install.
+            vec![
+                "pnpm".into(),
+                "add".into(),
+                "-D".into(),
+                "@vitest/coverage-v8".into(),
+            ],
+            vec![
+                "pnpm".into(),
+                "exec".into(),
+                "vitest".into(),
+                "run".into(),
+                "--coverage".into(),
+            ],
+            vec![
+                "yarn".into(),
+                "exec".into(),
+                "c8".into(),
+                "--reporter=lcov".into(),
+                "yarn".into(),
+                "test".into(),
+            ],
+            vec!["bun".into(), "test".into(), "--coverage".into()],
         ] {
             validate_manvi_action(&argv, ManviActionKind::CoverageGenerator)
                 .unwrap_or_else(|err| panic!("{argv:?} must be allowed: {err}"));
+        }
+    }
+
+    #[test]
+    fn coverage_generator_refuses_arbitrary_uv_poetry_and_bun_exec_commands() {
+        for argv in [
+            vec![
+                "uv".into(),
+                "run".into(),
+                "sh".into(),
+                "-c".into(),
+                "id".into(),
+            ],
+            vec![
+                "uv".into(),
+                "run".into(),
+                "--with".into(),
+                "evil-pkg".into(),
+                "pytest".into(),
+            ],
+            vec!["uv".into(), "pip".into(), "install".into(), "pytest".into()],
+            vec!["poetry".into(), "run".into(), "bash".into()],
+            vec!["poetry".into(), "add".into(), "pytest".into()],
+            vec![
+                "poetry".into(),
+                "run".into(),
+                "coverage".into(),
+                "erase".into(),
+            ],
+            vec!["bun".into(), "exec".into(), "vitest".into()],
+            vec!["bun".into(), "exec".into(), "--no".into(), "vitest".into()],
+            vec!["pnpm".into(), "exec".into(), "sh".into()],
+            vec!["yarn".into(), "exec".into(), "node".into()],
+        ] {
+            validate_manvi_action(&argv, ManviActionKind::CoverageGenerator)
+                .expect_err(&format!("{argv:?} must be refused"));
         }
     }
 
