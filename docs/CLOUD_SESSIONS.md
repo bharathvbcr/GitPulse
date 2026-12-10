@@ -44,6 +44,18 @@ those and the agent will find it on PATH
   - As root (a cloud VM) devmap is a real 0755 copy in `/usr/local/bin` and the
     stamp is in `/usr/local/share/gitpulse-devmap`, so the session user can run
     and check it. As a normal user it is `$HOME/.local/bin`.
+  - Pass `--with-radar` (or set `WAYLODE_WITH_RADAR=1`) to also delegate to
+    `scripts/install-radar.sh` for `waylode-hook` and the minimal Claude plugin
+    bundle while keeping the non-blocking exit-0 cloud default (unless `--strict`
+    is set).
+- `scripts/install-radar.sh`: one-command headless installer and self-extracting
+  Claude Code plugin bundle for `waylode-hook` (and optionally `waylode-mcp`
+  with `--with-mcp`). Installs binaries into `~/.local/bin` (or `/usr/local/bin`
+  as root), extracts the minimal `plugins/waylode/` hook manifests into
+  `~/.local/share/waylode/plugin` without a full repository checkout, registers
+  `waylode@waylode` via `claude plugin` when the `claude` CLI is on `PATH`, and
+  supports `--demo` to verify `waylode-hook collision-guard` across two
+  temporary worktrees.
 - `scripts/cloud/session-start.sh`, wired as a `SessionStart` hook (matcher
   `startup|resume`, the matcher the cloud-environments page uses) in
   `.claude/settings.json`:
@@ -138,6 +150,47 @@ install them, and nothing here is downloadable until the version-locked bundle
 (T-27) and its toolchain probe (T-45) exist. Run these as the user the agent
 sessions run as:
 
+### One-command radar setup and `--demo` verification
+
+If you want `waylode-hook` and Claude Code's edit-time collision radar hooks
+without cloning the whole repository or copying binaries by hand, run the
+self-extracting installer as the user the agent sessions run as:
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/bharathvbcr/GitPulse/main/scripts/install-radar.sh | bash
+```
+
+Or from an existing checkout:
+
+```bash
+scripts/install-radar.sh          # installs waylode-hook + minimal plugin bundle
+scripts/install-radar.sh --with-mcp  # also builds and installs waylode-mcp
+scripts/install-radar.sh --demo   # verifies collision-guard across two temporary worktrees
+```
+
+What `scripts/install-radar.sh` does:
+
+- Installs `waylode-hook` (and `waylode-mcp` when `--with-mcp` is passed) into
+  `~/.local/bin` (or `/usr/local/bin` when run as root), reusing an existing
+  install or local checkout build before falling back to a headless `cargo`
+  source build (`--no-default-features`).
+- Extracts only the minimal `plugins/waylode/` hook manifests
+  (`PreToolUse` `collision-guard` and `command-gate` plus plugin metadata) into
+  `~/.local/share/waylode/plugin`, so no full Git checkout is required.
+- Idempotently runs `claude plugin marketplace add ~/.local/share/waylode/plugin`
+  and `claude plugin install waylode@waylode` when the `claude` CLI is present
+  (or prints the exact commands to run once `claude` is installed).
+- With `--demo`, creates a temporary Git repository with two linked worktrees,
+  edits a file in one worktree, pipes a synthetic `PreToolUse` payload for the
+  second worktree into `waylode-hook collision-guard`, prints the warning and
+  its `FileLevel` or symbol status, and removes the temporary directory on exit.
+
+In cloud or SSH bootstrap scripts, pass `scripts/cloud/setup.sh --with-radar`
+to run `scripts/install-radar.sh` alongside `devmap` while preserving the
+non-blocking exit-0 cloud default.
+
+### Manual build and registration steps
+
 1. Build from a checkout of this repository, on the host or on one of the same
    architecture:
    `cargo build --release --locked --manifest-path src-tauri/Cargo.toml --no-default-features --bin waylode-hook --bin waylode-mcp --bin wayloded --bin waylode-ptyd`.
@@ -146,11 +199,13 @@ sessions run as:
    Linux. The last end-to-end run was on
    2026-11-28, on an x86_64 Ubuntu 24.04 VM and in an arm64 container, before
    `waylode-ptyd` joined the check (`specs/004-remote-agents-and-session-posture/research.md`).
-2. Put `waylode-mcp` and `waylode-hook` on that user's `PATH`, for example
+2. Put `waylode-mcp` and `waylode-hook` on that user's `PATH` (or let
+   `scripts/install-radar.sh` place them in `~/.local/bin/`), for example
    `install -m 0755 src-tauri/target/release/waylode-mcp ~/.local/bin/`.
-3. Add the plugin with Claude Code's own commands, again as that user:
-   `claude plugin marketplace add <checkout>` and
-   `claude plugin install waylode@waylode`.
+3. Add the plugin with Claude Code's own commands, again as that user (done
+   automatically by `scripts/install-radar.sh` when `claude` is on `PATH`):
+   `claude plugin marketplace add ~/.local/share/waylode/plugin` (or `<checkout>`)
+   and `claude plugin install waylode@waylode`.
 4. Trust each repository, in a terminal, by the person who owns the host:
    `waylode-mcp trust <path>` shows the repository and asks them to type its
    folder name (over ssh: `ssh -t <host> waylode-mcp trust <path>`).

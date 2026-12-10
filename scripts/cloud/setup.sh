@@ -3,9 +3,11 @@
 # container. Idempotent. One owner of the pin: DEVMAP_REV in
 # .github/workflows/ci.yml (read from there, never copied into this file).
 #
-# DevMap is the only Waylode tool this can provide on Linux. `waylode-mcp`
-# (legacy `gitpulse-mcp`) has no published Linux build, so it is NOT installed
-# here; docs/CLOUD_SESSIONS.md describes building the headless one from source.
+# DevMap is installed by default on Linux. Pass `--with-radar` (or set
+# WAYLODE_WITH_RADAR=1) to also run the headless `waylode-hook` and minimal
+# Claude plugin installer (`scripts/install-radar.sh`). `waylode-mcp` (legacy
+# `gitpulse-mcp`) has no published Linux build, so it is NOT installed here by
+# default; docs/CLOUD_SESSIONS.md describes building the headless one from source.
 #
 # Default exit status is 0 even when DevMap could not be installed (or anything
 # else went wrong), because a setup script that exits non-zero blocks the whole
@@ -13,7 +15,7 @@
 # "devmap: UNAVAILABLE: <reason>". Only --strict (or DEVMAP_SETUP_STRICT=1)
 # turns UNAVAILABLE into exit 1.
 #
-#   scripts/cloud/setup.sh [--strict]
+#   scripts/cloud/setup.sh [--strict] [--with-radar]
 #
 # Layout: as root (a cloud VM) devmap is a real 0755 copy in /usr/local/bin and
 # the stamp is in /usr/local/share/waylode-devmap (falling back to legacy
@@ -33,21 +35,82 @@
 set -Eeuo pipefail
 
 STRICT="${DEVMAP_SETUP_STRICT:-0}"
+WITH_RADAR="${WAYLODE_WITH_RADAR:-0}"
 for arg in "$@"; do
   case "$arg" in
     --strict) STRICT=1 ;;
+    --with-radar) WITH_RADAR=1 ;;
     *) echo "setup.sh: unknown argument: $arg" >&2; exit 2 ;;
   esac
 done
 
-NO_MCP="waylode-mcp (legacy gitpulse-mcp): no published Linux build; not installed by this script (a headless build from source is in docs/CLOUD_SESSIONS.md)"
+NO_MCP="waylode-mcp (legacy gitpulse-mcp): no published Linux build; not installed by this script (a headless build from source is in docs/CLOUD_SESSIONS.md; pass --with-radar to install waylode-hook)"
+
+run_radar_install() {
+  local here radar_script tmp_radar="" radar_args=() radar_rc=0
+  local radar_bin_dir="${WAYLODE_BIN_DIR:-${DEVMAP_BIN_DIR:-}}"
+  local radar_sysroot="${WAYLODE_SYSROOT:-${SYSROOT:-}}"
+  local radar_timeout="${WAYLODE_INSTALL_TIMEOUT:-${INSTALL_TIMEOUT:-1800}}"
+  if [ "$STRICT" = 1 ]; then
+    radar_args=(--strict)
+  else
+    radar_args=(--non-blocking)
+  fi
+
+  here="$({ cd "$(dirname "${BASH_SOURCE[0]:-$0}")" 2>/dev/null && pwd; } || true)"
+  radar_script="$here/../install-radar.sh"
+  if [ -n "$here" ] && [ -f "$radar_script" ]; then
+    WAYLODE_BIN_DIR="$radar_bin_dir" \
+      WAYLODE_SYSROOT="$radar_sysroot" \
+      WAYLODE_INSTALL_TIMEOUT="$radar_timeout" \
+      bash "$radar_script" "${radar_args[@]}" || radar_rc=$?
+    return "$radar_rc"
+  fi
+
+  if ! command -v curl >/dev/null 2>&1; then
+    echo "waylode-hook: UNAVAILABLE: install-radar.sh not found beside setup.sh and curl is unavailable"
+    return 1
+  fi
+
+  tmp_radar="$(mktemp)" || {
+    echo "waylode-hook: UNAVAILABLE: cannot create temp file for install-radar.sh"
+    return 1
+  }
+  if curl -fsSL --max-time "${DOWNLOAD_TIMEOUT:-120}" -o "$tmp_radar" "${RAW_BASE:-https://raw.githubusercontent.com/bharathvbcr/GitPulse/main}/scripts/install-radar.sh" 2>/dev/null; then
+    WAYLODE_BIN_DIR="$radar_bin_dir" \
+      WAYLODE_SYSROOT="$radar_sysroot" \
+      WAYLODE_INSTALL_TIMEOUT="$radar_timeout" \
+      bash "$tmp_radar" "${radar_args[@]}" || radar_rc=$?
+  else
+    echo "waylode-hook: UNAVAILABLE: failed to fetch scripts/install-radar.sh from ${RAW_BASE:-github}"
+    radar_rc=1
+  fi
+  rm -f "$tmp_radar" 2>/dev/null || true
+  return "$radar_rc"
+}
+
+finish_setup() { # $1 = devmap_ok (1|0), $2 = devmap outcome line
+  local devmap_ok="$1" outcome="$2" radar_rc=0
+  trap - ERR
+  if [ "$WITH_RADAR" != 1 ]; then
+    echo "$NO_MCP"
+    echo "$outcome"
+    if [ "$devmap_ok" != 1 ] && [ "$STRICT" = 1 ]; then exit 1; fi
+    exit 0
+  fi
+
+  echo "$NO_MCP"
+  echo "$outcome"
+  run_radar_install || radar_rc=$?
+  if [ "$STRICT" = 1 ] && { [ "$devmap_ok" != 1 ] || [ "$radar_rc" -ne 0 ]; }; then
+    exit 1
+  fi
+  exit 0
+}
 
 # Last-line outcome. Never prints AVAILABLE for anything that was not verified.
 unavailable() {
-  echo "$NO_MCP"
-  echo "devmap: UNAVAILABLE: $1"
-  if [ "$STRICT" = 1 ]; then exit 1; fi
-  exit 0
+  finish_setup 0 "devmap: UNAVAILABLE: $1"
 }
 # Anything not handled below still ends in the UNAVAILABLE outcome, not a bare non-zero exit.
 trap 'unavailable "unexpected failure (status $?) near line $LINENO of setup.sh"' ERR
@@ -120,7 +183,7 @@ REV=""; PIN_SRC=""
 resolve_rev() {
   local here ci
   if [ -n "${DEVMAP_REV:-}" ]; then REV="$DEVMAP_REV"; PIN_SRC="env DEVMAP_REV"; return; fi
-  here="$(cd "$(dirname "${BASH_SOURCE[0]:-$0}")" 2>/dev/null && pwd || true)"
+  here="$({ cd "$(dirname "${BASH_SOURCE[0]:-$0}")" 2>/dev/null && pwd; } || true)"
   ci="$here/../../.github/workflows/ci.yml"
   if [ -n "$here" ] && [ -f "$ci" ]; then
     REV="$(sed -n 's/^  DEVMAP_REV: \([0-9a-f]\{40\}\)[[:space:]]*$/\1/p' "$ci" | head -n 1)"
@@ -145,9 +208,7 @@ report_ok() { # $1 = how
   local ver
   ver="$("$BIN_DIR/devmap" --version 2>&1 | head -n 1 || true)"
   [ -n "$ver" ] || unavailable "installed binary failed to run --version"
-  echo "$NO_MCP"
-  echo "devmap: AVAILABLE $ver at $BIN_DIR/devmap ($1)"
-  exit 0
+  finish_setup 1 "devmap: AVAILABLE $ver at $BIN_DIR/devmap ($1)"
 }
 
 existing_stamp() {
