@@ -94,6 +94,14 @@ fn read_tools_never_hand_a_caller_string_to_git_as_an_option() {
             json!({ "repo_path": repo, "branch": v }),
         ));
         calls.push((
+            "waylode_list_refs",
+            json!({ "repo_path": repo, "remote": v }),
+        ));
+        calls.push((
+            "waylode_list_refs",
+            json!({ "repo_path": repo, "prefix": v }),
+        ));
+        calls.push((
             "waylode_turn_checkpoints",
             json!({ "repo_path": repo, "id": v }),
         ));

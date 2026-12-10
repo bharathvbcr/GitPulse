@@ -2127,7 +2127,11 @@ impl GitReader {
         tip_counts_against(&repo, base_oid).map(|counts| counts.len())
     }
 
-    pub fn list_tags(repo_path: &str) -> Result<TagList, CommandError> {
+    /// Lists every tag in the repository, newest first, with peeled commit IDs
+    /// and ahead/behind counts against the default branch. Unlike [`Self::list_tags`],
+    /// this does not cut at [`TAG_LIST_CAP`] so paginated callers can walk all tags
+    /// without silent truncation.
+    pub fn list_all_tags(repo_path: &str) -> Result<Vec<TagInfo>, CommandError> {
         let repo = validate_repo_git_safe(repo_path)?;
         // A tag row could name a commit but never say where that commit stood.
         // Work parked on a tag (`retired/...`) sits on no branch, so the branch
@@ -2174,6 +2178,24 @@ impl GitReader {
                 compared_to: measured.map(|(_, name)| name),
             });
         }
+        Ok(tags)
+    }
+
+    /// Counts all tag refs under `refs/tags/` without applying [`TAG_LIST_CAP`]
+    /// or computing ahead/behind counts, so callers that only need an exact
+    /// `tag_count` avoid per-tag commit graph walks.
+    pub fn count_tags(repo_path: &str) -> Result<usize, CommandError> {
+        let repo = validate_repo_git_safe(repo_path)?;
+        let text = ref_cache::git_text(
+            &repo,
+            &["refs/tags"],
+            &["for-each-ref", "--format=%(refname)", "refs/tags/"],
+        )?;
+        Ok(text.lines().filter(|line| !line.is_empty()).count())
+    }
+
+    pub fn list_tags(repo_path: &str) -> Result<TagList, CommandError> {
+        let mut tags = Self::list_all_tags(repo_path)?;
         let truncated = tags.len() > TAG_LIST_CAP;
         tags.truncate(TAG_LIST_CAP);
         Ok(TagList { tags, truncated })
