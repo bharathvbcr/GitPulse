@@ -27,6 +27,9 @@ const FACT_LABELS: Record<AttentionSignal["kind"], string> = {
   ci_failed: "CI failed on the branch you pushed.",
   ci_cancelled: "CI was canceled on the branch you pushed.",
   ci_passed: "CI passed on the branch you pushed.",
+  routine_completed: "Workbench routine completed in an isolated worktree.",
+  routine_failed: "Workbench routine failed in an isolated worktree.",
+  routine_skipped: "Workbench routine was skipped.",
 };
 
 /**

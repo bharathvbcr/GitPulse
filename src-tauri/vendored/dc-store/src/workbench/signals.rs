@@ -31,9 +31,16 @@ use super::{Error, Input, Result, attention, decisions};
 use rusqlite::{OptionalExtension, params};
 
 /// Where a result was observed. Closed: a reader decides what each means.
-const SOURCES: [&str; 2] = ["github", "ci_local"];
+const SOURCES: [&str; 3] = ["github", "ci_local", "routine"];
 /// The stored attention kind is this with `run_` in front (see the module docs).
-const KINDS: [&str; 3] = ["ci_passed", "ci_failed", "ci_cancelled"];
+const KINDS: [&str; 6] = [
+    "ci_passed",
+    "ci_failed",
+    "ci_cancelled",
+    "routine_completed",
+    "routine_failed",
+    "routine_skipped",
+];
 /// Signals one task may hold. A branch that is pushed to all day, polled by a
 /// watcher that never stops, must not grow the inbox without bound; at the
 /// limit the call is refused loudly rather than dropped.
@@ -76,13 +83,13 @@ pub(super) fn record(input: &Input<'_>, now: i64) -> Result<String> {
     let task_id = input.id("task_id")?;
     let source = input.required_text("source", 16)?;
     if !SOURCES.contains(&source.as_str()) {
-        return Err(Error::invalid("source must be github or ci_local"));
+        return Err(Error::invalid("source must be github, ci_local, or routine"));
     }
     let external_id = input.id("external_id")?;
-    let kind = input.required_text("kind", 16)?;
+    let kind = input.required_text("kind", 32)?;
     if !KINDS.contains(&kind.as_str()) {
         return Err(Error::invalid(
-            "kind must be ci_passed, ci_failed or ci_cancelled",
+            "kind must be ci_passed, ci_failed, ci_cancelled, routine_completed, routine_failed, or routine_skipped",
         ));
     }
     let conclusion = input.required_text("conclusion", CONCLUSION_MAX)?;

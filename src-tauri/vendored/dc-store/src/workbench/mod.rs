@@ -7,6 +7,7 @@ mod automation;
 mod backups;
 mod briefs;
 mod compaction;
+pub mod cron;
 mod decisions;
 mod enhancements;
 mod input;
@@ -16,6 +17,7 @@ mod notifications;
 mod outbox;
 mod queue;
 mod refine;
+mod routines;
 mod runs;
 mod scope;
 mod signals;
@@ -40,7 +42,7 @@ const SCHEMA: &str = include_str!("schema.sql");
 /// version is refused, so every host sharing a profile must be built at the
 /// same one; `dcstore --version` reports it so a host can check that before
 /// handing a profile to a store it did not build.
-pub const WORKBENCH_SCHEMA: i64 = 17;
+pub const WORKBENCH_SCHEMA: i64 = 18;
 const MAX_INTEGER: i64 = 9_007_199_254_740_990;
 // Reserve envelope/cursor space within a 2 MiB response. The collector stops
 // fetching rows at this bound, including for full revision and event documents.
@@ -122,6 +124,8 @@ enum Entity {
     Queue,
     IssueSync,
     Outbox,
+    Routine,
+    RoutineRun,
 }
 impl Entity {
     fn table(self) -> &'static str {
@@ -139,6 +143,8 @@ impl Entity {
             Self::Queue => "work_queue",
             Self::IssueSync => "work_issue_sync",
             Self::Outbox => "work_outbox",
+            Self::Routine => "work_routines",
+            Self::RoutineRun => "work_routine_runs",
         }
     }
     fn name(self) -> &'static str {
@@ -156,6 +162,8 @@ impl Entity {
             Self::Queue => "queue",
             Self::IssueSync => "issue_sync",
             Self::Outbox => "outbox",
+            Self::Routine => "routine",
+            Self::RoutineRun => "routine_run",
         }
     }
     fn live(self) -> &'static str {
@@ -170,7 +178,8 @@ impl Entity {
             | Self::Decision
             | Self::Queue
             | Self::IssueSync
-            | Self::Outbox => "1",
+            | Self::Outbox
+            | Self::RoutineRun => "1",
             _ => "deleted=0",
         }
     }
@@ -262,6 +271,10 @@ impl Store {
                 | "outbox.complete"
                 | "outbox.fail"
                 | "outbox.cancel"
+                | "routines.put"
+                | "routines.delete"
+                | "routines.advance"
+                | "routines.runs.record"
                 | "store.compact"
                 | "store.upgrade"
                 | "store.vacuum"
@@ -300,6 +313,10 @@ impl Store {
                     | "outbox.preview"
                     | "outbox.get"
                     | "outbox.list"
+                    | "routines.get"
+                    | "routines.list"
+                    | "routines.runs.get"
+                    | "routines.runs.list"
             )
         {
             return Err(Error {
@@ -902,6 +919,14 @@ fn migrate_step(conn: &Connection, from: i64) -> Result<()> {
             // tables or their invariants and must refuse this profile.
             conn.execute_batch(include_str!("queue_outbox.sql"))?;
         }
+        17 => {
+            // Recurring workbench routines (`work_routines`), deduplicated
+            // routine run history (`work_routine_runs`), and routine outcome
+            // signals (`run_routine_completed`, `run_routine_failed`,
+            // `run_routine_skipped`). Older hosts do not know these tables or
+            // signal kinds and must refuse this profile.
+            conn.execute_batch(include_str!("routines.sql"))?;
+        }
         other => {
             return Err(Error {
                 code: "schema_unsupported",
@@ -1138,6 +1163,8 @@ fn mutate(input: &Input<'_>, method: &str, now: i64, now_ms: i64) -> Result<Stri
         | "outbox.complete"
         | "outbox.fail"
         | "outbox.cancel" => Entity::Outbox,
+        "routines.put" | "routines.delete" | "routines.advance" => Entity::Routine,
+        "routines.runs.record" => Entity::RoutineRun,
         "enhancements.create"
         | "enhancements.complete"
         | "enhancements.accept"
@@ -1233,6 +1260,18 @@ fn mutate(input: &Input<'_>, method: &str, now: i64, now_ms: i64) -> Result<Stri
         }
         method if matches!(entity, Entity::IssueSync | Entity::Outbox) => {
             outbox::mutate(input, entity, method, &id, revision, now)?;
+            Affected::none()
+        }
+        "routines.put" => {
+            routines::put(input, &id, revision, now)?;
+            Affected::none()
+        }
+        "routines.advance" => {
+            routines::advance(input, &id, revision, now)?;
+            Affected::none()
+        }
+        "routines.runs.record" => {
+            routines::record_run(input, &id, revision, now)?;
             Affected::none()
         }
         _ => {
@@ -1799,6 +1838,10 @@ fn read(input: &Input<'_>, method: &str, now: i64) -> Result<String> {
         "outbox.preview" => outbox::preview(input),
         "outbox.get" => get(input, Entity::Outbox),
         "outbox.list" => outbox::list_outbox(input, now),
+        "routines.get" => get(input, Entity::Routine),
+        "routines.list" => routines::list(input),
+        "routines.runs.get" => get(input, Entity::RoutineRun),
+        "routines.runs.list" => routines::list_runs(input),
         "notifications.settings.get" => get(input, Entity::NotificationSettings),
         "notifications.delivery.get" => get(input, Entity::NotificationDelivery),
         "notifications.pending.list" => notifications::pending(input, now),
