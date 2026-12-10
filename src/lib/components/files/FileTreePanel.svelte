@@ -102,7 +102,7 @@
   import { LAYERS } from "../../ui/layers";
   import { popover, restoreFocusTo, popoverExit } from "../../ui/popover";
   import { focusAdjacentToMenuOpener } from "../../ui/focusTrap";
-  import VirtualList from "../VirtualList.svelte";
+  import AccessibleTree from "../a11y/AccessibleTree.svelte";
   import ScrollCue from "../ScrollCue.svelte";
   import EmptyState from "../EmptyState.svelte";
   import LanguageLogo from "../LanguageLogo.svelte";
@@ -1835,30 +1835,48 @@
   {/if}
 
   <!-- Main Tree Viewport -->
-  <div
-    class="flex-1 min-h-0 relative"
-    role="tree"
-    aria-label="Workspace files"
-    aria-activedescendant={selectedIndex >= 0 && selectedIndex < rows.length
+  <AccessibleTree
+    items={rows}
+    ariaLabel="Workspace files"
+    activeItemId={selectedIndex >= 0 && selectedIndex < rows.length
       ? treeItemId(rows[selectedIndex])
       : undefined}
-    tabindex="0"
+    rowHeight={ROW_HEIGHT}
+    overscan={OVERSCAN}
+    contentWidth
+    bind:scrollTop
+    bind:scrollerEl={containerEl}
+    scrollCue
+    isLoading={isLoading && !hasLoaded}
+    isError={Boolean(errorMsg && !hasLoaded)}
+    class="flex-1 min-h-0 relative"
+    viewportClass="flex-1 min-h-0 h-full"
+    itemMeta={(r, index) => ({
+      id: treeItemId(r),
+      level: r.depth + 1,
+      setSize: rows.length,
+      posInSet: index + 1,
+      selected: effectiveSelected === r.path,
+      expanded: r.kind === "dir" ? !isCollapsed(r.path) : undefined,
+    })}
     onfocus={() => {
       if (selectedIndex < 0 && rows.length > 0) selectedIndex = 0;
     }}
     onkeydown={handleKeydown}
   >
-    {#if isLoading && !hasLoaded}
+    {#snippet loading()}
       <div class="p-3 space-y-1 overflow-hidden h-full">
         <Skeleton variant="tree-row" count={14} />
       </div>
-    {:else if errorMsg && !hasLoaded}
+    {/snippet}
+    {#snippet error()}
       <div class="h-full flex flex-col items-center justify-center gap-2 text-xs p-4 text-center">
-        <span class="font-medium text-danger">{describeFailure({ verb: "list", object: "the files" }, errorMsg).headline}</span>
+        <span class="font-medium text-danger">{describeFailure({ verb: "list", object: "the files" }, errorMsg ?? "").headline}</span>
         <span class="text-textMuted">{errorMsg}</span>
         <button type="button" class="gp-btn" data-size="sm" onclick={() => { if (effectiveRepoPath) void loadFiles(effectiveRepoPath, true, isBrowseFolder); }}>Try again</button>
       </div>
-    {:else if rows.length === 0}
+    {/snippet}
+    {#snippet empty()}
       {#if externalPathIntent}
         <EmptyState
           icon={FolderOpen}
@@ -1872,60 +1890,46 @@
           hint={isFiltering ? "Try clearing or relaxing your search/status filter." : isBrowseFolder ? "No files detected in this folder." : "No files detected in this repository."}
         />
       {/if}
-    {:else}
-      <div bind:this={containerEl} class="h-full">
-        <VirtualList
-          items={rows}
-          rowHeight={ROW_HEIGHT}
-          overscan={OVERSCAN}
-          contentWidth
-          bind:scrollTop
-          scrollCue
-          class="h-full"
-        >
-          {#snippet row(r, index)}
-            {#if r}
-              {@const isOpen = effectiveSelected === r.path}
-              {@const isCursor = rows[selectedIndex]?.key === r.key}
-              {@const status = r.kind === "file" ? statusMap.get(r.path) : null}
-              {@const changeKind = classifyFileChange(status)}
-              {@const dirtyCount = r.kind === "dir" ? (dirtyDirs.get(r.path) ?? 0) : 0}
-              <div
-                id={treeItemId(r)}
-                role="treeitem"
-                tabindex="-1"
-                draggable="true"
-                aria-selected={isOpen}
-                aria-level={r.depth + 1}
-                aria-setsize={rows.length}
-                aria-posinset={index + 1}
-                aria-expanded={r.kind === "dir" ? !isCollapsed(r.path) : undefined}
-                ondragstart={(e) => {
-                  const base = (effectiveRepoPath ?? "").replace(/[\\/]+$/, "");
-                  const sep = base.includes("\\") ? "\\" : "/";
-                  const fullPath = base ? `${base}${sep}${r.path}` : r.path;
-                  e.dataTransfer?.setData("application/x-waylode-filepath", fullPath);
-                  e.dataTransfer?.setData("text/plain", r.path);
-                  if (e.dataTransfer) e.dataTransfer.effectAllowed = "copy";
-                  terminalDropZones.beginInAppDrag([fullPath], r.kind === "file");
-                }}
-                ondragend={() => {
-                  terminalDropZones.endInAppDrag();
-                }}
-                onclick={() => rowAction(r)}
-                ondblclick={() => { if (r.kind === "file") pinFile(r.path); }}
-                onkeydown={(e) => { if (e.key === "Enter") rowAction(r); }}
-                oncontextmenu={(e) => openContextMenu(r, e)}
-                style="height: {ROW_HEIGHT}px;"
-                class="relative flex items-center gap-1 w-max min-w-full pr-1.5 text-left cursor-pointer group transition-colors {isOpen
-                  ? 'bg-accent/15 text-textPrimary'
-                  : isCursor
-                    ? 'bg-surfaceHover text-textPrimary'
-                    : 'hover:bg-surfaceHover/70 text-textPrimary/90'} {isCursor && !isOpen
-                  ? 'ring-1 ring-inset ring-accent/40'
-                  : ''}"
-                title={r.path}
-              >
+    {/snippet}
+    {#snippet row(r, _index, treeItemAttrs)}
+      {@const isOpen = effectiveSelected === r.path}
+      {@const isCursor = rows[selectedIndex]?.key === r.key}
+      {@const status = r.kind === "file" ? statusMap.get(r.path) : null}
+      {@const changeKind = classifyFileChange(status)}
+      {@const dirtyCount = r.kind === "dir" ? (dirtyDirs.get(r.path) ?? 0) : 0}
+      <!-- Justified: role="treeitem" and keyboard/focus semantics are spread
+           dynamically via treeItemAttrs from AccessibleTree, which Svelte's
+           static a11y analyzer cannot resolve at compile time. -->
+      <!-- svelte-ignore a11y_no_static_element_interactions -->
+      <div
+        {...treeItemAttrs}
+        draggable="true"
+        ondragstart={(e) => {
+          const base = (effectiveRepoPath ?? "").replace(/[\\/]+$/, "");
+          const sep = base.includes("\\") ? "\\" : "/";
+          const fullPath = base ? `${base}${sep}${r.path}` : r.path;
+          e.dataTransfer?.setData("application/x-waylode-filepath", fullPath);
+          e.dataTransfer?.setData("text/plain", r.path);
+          if (e.dataTransfer) e.dataTransfer.effectAllowed = "copy";
+          terminalDropZones.beginInAppDrag([fullPath], r.kind === "file");
+        }}
+        ondragend={() => {
+          terminalDropZones.endInAppDrag();
+        }}
+        onclick={() => rowAction(r)}
+        ondblclick={() => { if (r.kind === "file") pinFile(r.path); }}
+        onkeydown={(e) => { if (e.key === "Enter") rowAction(r); }}
+        oncontextmenu={(e) => openContextMenu(r, e)}
+        style="height: {ROW_HEIGHT}px;"
+        class="relative flex items-center gap-1 w-max min-w-full pr-1.5 text-left cursor-pointer group transition-colors {isOpen
+          ? 'bg-accent/15 text-textPrimary'
+          : isCursor
+            ? 'bg-surfaceHover text-textPrimary'
+            : 'hover:bg-surfaceHover/70 text-textPrimary/90'} {isCursor && !isOpen
+          ? 'ring-1 ring-inset ring-accent/40'
+          : ''}"
+        title={r.path}
+      >
                 <!--
                   The height is stated, not inherited. VirtualList places row
                   n at n * rowHeight and renders the snippet with no sizing
@@ -2025,12 +2029,8 @@
                   </button>
                 </div>
               </div>
-            {/if}
-          {/snippet}
-        </VirtualList>
-      </div>
-    {/if}
-  </div>
+    {/snippet}
+  </AccessibleTree>
   </div>
 
   <div class="flex-1 min-h-0 flex flex-col" class:hidden={!contentMode}>

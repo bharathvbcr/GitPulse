@@ -61,7 +61,7 @@ describe("RepoTabBar", () => {
     // fixed rather than following the last tab. The free space before it is
     // the window-drag zone (E3): the strip scrolls before that space shrinks
     // below 48px.
-    const tabs = source.indexOf('aria-label="Workspace"');
+    const tabs = source.indexOf('ariaLabel="Workspace"');
     const zone = source.indexOf("data-drag-zone");
     const open = source.indexOf('data-testid="open-repo-tab"');
     const menu = source.indexOf('data-testid="open-repo-menu"');
@@ -176,7 +176,9 @@ describe("RepoTabBar", () => {
   });
 
   it("gives the strip the diffuse edge", () => {
-    expect(source).toContain('<ScrollCue target={scroller} axis="x" diffuse />');
+    expect(source).toContain("scrollCue={!hideTabStrip}");
+    expect(source).toContain("scrollCueDiffuse");
+    expect(source).toContain("scrollCueTarget={scroller}");
   });
 
   it("dismisses Fleet with the same close control Agents and Tasks use", () => {
@@ -197,19 +199,16 @@ describe("RepoTabBar", () => {
       interfaceStore.setFleetOpen(false);
     }
 
-    // One snippet draws all three surfaces, so Fleet's wiring is read at its
-    // call site and the close control's behaviour at the snippet.
+    // One snippet draws all three surfaces, and the close control renders
+    // outside role="tablist" in AccessibleTabList's sibling actions slot.
     const fleet = source.slice(
       source.indexOf('id: "fleet"'),
       source.indexOf('id: "agents"'),
     );
     expect(fleet).toContain("onselect: () => interfaceStore.toggleFleet()");
     expect(fleet).toContain("onclose: () => interfaceStore.setFleetOpen(false)");
-    const snippet = source.slice(source.indexOf("{#snippet surfaceTab"), source.indexOf("{#snippet groupHead"));
-    expect(snippet.indexOf("onclick={spec.onselect}")).toBeLessThan(snippet.indexOf('data-testid="{spec.id}-tab-close"'));
-    expect(snippet).toContain("{#if spec.open}");
-    expect(snippet).toContain("event.stopPropagation()");
-    expect(snippet).toContain("spec.onclose()");
+    expect(source).toContain('data-testid="{activeSurfaceAction.id}-tab-close"');
+    expect(source).toContain("activeSurfaceAction.onclose()");
   });
 
   it("renders tab bar when tabs are open", async () => {

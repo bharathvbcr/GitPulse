@@ -9,7 +9,6 @@
   import { bindHorizontalWheel } from "../dom/overflowHint";
   import { isTauri } from "../platform";
   import { isImeComposition } from "../keyboard/imeGuard";
-  import { nextRovingIndex, type RovingKey } from "../dom/rovingFocus";
   import { classifyShortcut, shouldSkipWebviewShortcut } from "../ui/webviewShortcuts";
   import { LAYERS } from "../ui/layers";
   import { popover, popoverExit } from "../ui/popover";
@@ -86,7 +85,7 @@
   import { markEnter, markExit, popupEnter, tabEnter, tabExit } from "../ui/headerMotion";
   import { hostPlatform } from "../stores/platformStore";
   import { shortcutTextLabel } from "../ui/platformCopy";
-  import ScrollCue from "./ScrollCue.svelte";
+  import AccessibleTabList from "./a11y/AccessibleTabList.svelte";
   import RepoLogo from "./RepoLogo.svelte";
   import RepoGroupPicker from "./RepoGroupPicker.svelte";
   import LazyMount from "./LazyMount.svelte";
@@ -991,23 +990,7 @@
       if (!id) return;
       e.preventDefault();
       moveFocusedTabBy(id, e.key === "ArrowLeft" ? -1 : 1);
-      return;
     }
-    if (e.ctrlKey || e.altKey || e.metaKey) return;
-    const key = e.key as RovingKey;
-    if (key !== "ArrowLeft" && key !== "ArrowRight" && key !== "Home" && key !== "End") return;
-    // One roving set across the surfaces and the repositories: the title bar
-    // is one tablist, so Left/Right pass from Tasks into the first repository.
-    const tabs =
-      tablist?.querySelectorAll<HTMLElement>(
-        "[data-surface-tab], [data-tab-index], [data-group-head], [data-stack-head]",
-      ) ?? [];
-    if (tabs.length === 0) return;
-    const current = Array.from(tabs).findIndex((el) => el === document.activeElement);
-    const next = nextRovingIndex(current, tabs.length, key);
-    if (next === null) return;
-    e.preventDefault();
-    tabs[next]?.focus();
   }
 
   async function closeTabFromKeyboard(id: string, index: number) {
@@ -1286,6 +1269,35 @@
   }
 
   const activeRepoTabId = $derived($repoStore.activeTabId);
+  const activeFoldedStack = $derived(
+    tabLayout.visibleItems.find(
+      (item): item is StackHeaderItem =>
+        item.kind === "stack-header" && !item.isExpanded && item.hasActiveTab,
+    ) ?? null,
+  );
+  const activeRepoTab = $derived.by(() => {
+    if (activeFoldedStack && activeFoldedStack.current.isActive) {
+      return activeFoldedStack.current;
+    }
+    const visibleItem = tabLayout.visibleItems.find(
+      (item): item is TabItem => item.kind === "tab" && item.tab.isActive,
+    );
+    return visibleItem?.tab ?? null;
+  });
+  const surfaceAction = (id: "fleet" | "agents" | "tasks", label: string, onclose: () => void) => ({
+    id,
+    label,
+    onclose,
+  });
+  const activeSurfaceAction = $derived(
+    fleetOpen
+      ? surfaceAction("fleet", "Fleet", () => interfaceStore.setFleetOpen(false))
+      : agentsOpen
+        ? surfaceAction("agents", "Agents", () => interfaceStore.setAgentsOpen(false))
+        : tasksOpen
+          ? surfaceAction("tasks", "Tasks", () => interfaceStore.setTasksOpen(false))
+          : null,
+  );
   $effect(() => {
     // Re-run on activation changes, not just on element binding — otherwise
     // the newly active tab never scrolls into view (mirrors ViewTabBar). Keyed
@@ -1314,9 +1326,9 @@
 })}
   {@const Icon = spec.icon}
   {@const surfaceCount = spec.count ?? 0}
-  <!-- The tab and its close control are siblings, as a repository tab's are:
-       a second target inside a tab is how a close gets mis-hit. -->
-  <div class="{surfaceChipClass(spec.open)} pr-1!" data-testid="{spec.id}-tab-chip" data-surface={spec.id}>
+  <!-- Strict tablist -> tab ownership: close controls live in
+       AccessibleTabList's sibling actions slot outside the tablist. -->
+  <div role="presentation" class="{surfaceChipClass(spec.open)}" data-testid="{spec.id}-tab-chip" data-surface={spec.id}>
     <button
       type="button"
       role="tab"
@@ -1354,24 +1366,6 @@
         </span>
       {/if}
     </button>
-    {#if spec.open}
-      <button
-        type="button"
-        class="gp-icon-btn"
-        data-size="sm"
-        data-tone="danger"
-        tabindex="-1"
-        data-testid="{spec.id}-tab-close"
-        aria-label="Close {spec.label}"
-        title="Close {spec.label}"
-        onclick={(event) => {
-          event.stopPropagation();
-          spec.onclose();
-        }}
-      >
-        <X size={11} aria-hidden="true" />
-      </button>
-    {/if}
   </div>
 {/snippet}
 
@@ -1387,6 +1381,8 @@
     >
       <button
         type="button"
+        role="tab"
+        aria-selected={info.isCollapsed && info.hidesActiveTab}
         class="h-7 px-2 flex items-center gap-1.5 rounded-lg border text-xs font-medium cursor-pointer transition-colors {groupChrome(info)} {dragHoverGroup === info.group ? 'ring-2 ring-accent border-accent' : ''}"
         aria-expanded={!info.isCollapsed}
         aria-label={groupAriaLabel(info)}
@@ -1595,27 +1591,10 @@
           <span class="sr-only">{terminalCounts.get(tab.path)} terminal sessions running</span>
         </span>
       {/if}
-    </button>
-    {#if tab.isDirty}
-      <button type="button" class="shrink-0 grid place-items-center w-5 h-5 rounded-full hover:bg-warn/15 focus-visible:ring-1 focus-visible:ring-accent"
-        title="Preview uncommitted changes in {tab.label}" aria-label="Preview uncommitted changes in {tab.label}"
-        onclick={() => void repoStore.previewUncommitted(tab.path)}>
-        <span class="w-1.5 h-1.5 rounded-full bg-warn shadow-[0_0_6px_rgb(251_191_36/0.8)]"></span>
-      </button>
-    {/if}
-    <button
-      type="button"
-      tabindex="-1"
-      data-tab-close
-      title="Close"
-      aria-label={`Close ${tab.label}`}
-      onclick={(e) => {
-        e.stopPropagation();
-        void repoStore.closeTab(tab.id);
-      }}
-      class="ml-auto p-0.5 rounded-full opacity-0 group-hover:opacity-100 hover:bg-background hover:text-danger {tab.isActive ? 'opacity-100' : ''}"
-    >
-      <X size={11} />
+      {#if tab.isDirty}
+        <span class="w-1.5 h-1.5 rounded-full bg-warn shadow-[0_0_6px_rgb(251_191_36/0.8)] shrink-0" aria-hidden="true"></span>
+        <span class="sr-only">, uncommitted changes</span>
+      {/if}
     </button>
   </div>
 {/snippet}
@@ -1658,6 +1637,8 @@
     {#if info.isExpanded}
       <button
         type="button"
+        role="tab"
+        aria-selected={false}
         class="h-7 pl-2 pr-2.5 flex items-center gap-1.5 rounded-full text-meta font-medium focus-visible:outline-hidden focus-visible:ring-1 focus-visible:ring-accent/70"
         aria-expanded="true"
         aria-label={`${info.label}, ${info.tabCount} checkouts shown as tabs. Fold them into one tab`}
@@ -1691,7 +1672,7 @@
         data-active-repo={info.hasActiveTab ? "true" : "false"}
         onclick={() => selectRepoTab(current.id)}
         onkeydown={(e) => onStackKeydown(e, info)}
-        class="h-7 pl-2 pr-1 flex items-center gap-1.5 text-left rounded-l-full focus-visible:outline-hidden focus-visible:ring-1 focus-visible:ring-accent/70"
+        class="h-7 pl-2 pr-2 flex items-center gap-1.5 text-left rounded-full focus-visible:outline-hidden focus-visible:ring-1 focus-visible:ring-accent/70"
       >
         <!-- The second tile behind the logo says "several checkouts", as the
              layers glyph did. -->
@@ -1741,33 +1722,10 @@
             {/if}
           </span>
         {/if}
-      </button>
-      {#if current.isDirty}
-        <button type="button" class="shrink-0 grid place-items-center w-5 h-5 rounded-full hover:bg-warn/15 focus-visible:ring-1 focus-visible:ring-accent"
-          tabindex="-1"
-          title="Preview uncommitted changes in {member.name}" aria-label="Preview uncommitted changes in {member.name}"
-          onclick={() => void repoStore.previewUncommitted(current.path)}>
-          <span class="w-1.5 h-1.5 rounded-full bg-warn shadow-[0_0_6px_rgb(251_191_36/0.8)]"></span>
-        </button>
-      {/if}
-      <button
-        type="button"
-        tabindex="-1"
-        data-stack-switch={info.key}
-        aria-haspopup="menu"
-        aria-expanded={switcherOpen}
-        aria-controls={switcherOpen ? "repo-stack-menu" : undefined}
-        aria-label={`Switch checkout of ${info.label} (${info.tabCount} open)`}
-        title={`${info.tabCount} checkouts of ${info.label} — switch, show as tabs, or close`}
-        onclick={(e) => openStackMenu(e, info)}
-        class="mr-1 h-5 pl-1.5 pr-1 flex items-center gap-0.5 rounded-full border border-edge bg-background/60 text-micro font-mono tabular-nums hover:border-accent/35 hover:text-accent {switcherOpen ? 'border-accent/65 text-accent' : ''}"
-      >
-        <span>{info.tabCount}</span>
-        {#if info.isDirty && !current.isDirty}
-          <!-- Another checkout has changes: say so without naming which until asked. -->
-          <span class="w-1 h-1 rounded-full bg-warn" aria-hidden="true"></span>
+        {#if current.isDirty}
+          <span class="w-1.5 h-1.5 rounded-full bg-warn shadow-[0_0_6px_rgb(251_191_36/0.8)] shrink-0" aria-hidden="true"></span>
         {/if}
-        <ChevronDown size={10} class="shrink-0" />
+        <span class="text-micro font-mono tabular-nums opacity-75 shrink-0" aria-hidden="true">({info.tabCount})</span>
       </button>
     {/if}
   </div>
@@ -1778,91 +1736,153 @@
        selected tab and one roving stop; Open, the drag zone and the workspace
        actions follow it. -->
   <div class="relative flex min-w-0 flex-1 items-center gap-1.5 self-stretch text-xs" data-repo-strip>
-    <div
-      bind:this={tablist}
-      role="tablist"
-      tabindex="-1"
-      aria-label="Workspace"
-      data-workspace-tablist
+    <AccessibleTabList
+      ariaLabel="Workspace"
+      bind:tablistEl={tablist}
+      scrollCue={!hideTabStrip}
+      scrollCueDiffuse
+      scrollCueTarget={scroller}
+      wrapperClass="min-w-0 shrink self-stretch gap-1.5"
       class="flex min-w-0 shrink items-center gap-1.5 self-stretch"
-      onkeydown={onTablistKeydown}
+      data-workspace-tablist=""
+      onKeydown={onTablistKeydown}
     >
-      <!-- Fleet, Agents and Tasks are peers of a repository tab, not of a
-           view: one surface for the whole workspace, not another repository. -->
-      {#if !surfaceDisabled("fleet", $featureStore.disabled) && (fleetOpen || !$interfaceStore.hiddenSurfaces.includes("fleet"))}
-      {@render surfaceTab({
-        id: "fleet",
-        open: fleetOpen,
-        label: "Fleet",
-        title: "Fleet — every open repository at a glance: changes, sync, worktrees, agents and, on demand, size and health.",
-        icon: LayoutGrid,
-        onselect: () => interfaceStore.toggleFleet(),
-        onclose: () => interfaceStore.setFleetOpen(false),
-        tour: "fleet",
-      })}
-      {/if}
-      {#if !surfaceDisabled("agents", $featureStore.disabled) && (agentsOpen || !$interfaceStore.hiddenSurfaces.includes("agents"))}
-      {@render surfaceTab({
-        id: "agents",
-        open: agentsOpen,
-        label: "Agents",
-        title: "Agents — checkouts on disk, processes this window started, and runs that need you. A checkout is not a running process.",
-        icon: Bot,
-        onselect: () => interfaceStore.setAgentsOpen(true),
-        onclose: () => interfaceStore.setAgentsOpen(false),
-        count: liveAgents,
-        countTitle: `${plural(liveAgents, "live agent terminal", "live agent terminals")} this window started`,
-        countNoun: "running",
-        tour: "agents",
-      })}
-      {/if}
-      {#if !surfaceDisabled("tasks", $featureStore.disabled) && (tasksOpen || !$interfaceStore.hiddenSurfaces.includes("tasks"))}
-      {@render surfaceTab({
-        id: "tasks",
-        open: tasksOpen,
-        label: "Tasks",
-        title: "Tasks — global, workspace and repository Kanban boards",
-        icon: ListChecks,
-        onselect: () => interfaceStore.setTasksOpen(true),
-        onclose: () => interfaceStore.setTasksOpen(false),
-        count: $taskChrome.openTabs,
-        countTitle: `${$taskChrome.openTabs} open ${$taskChrome.openTabs === 1 ? "task" : "tasks"}`,
-        countNoun: "open",
-        tour: "tasks",
-      })}
-      {/if}
-    {#if !hideTabStrip}
-      <div class="gp-separator m-0! h-3.5! w-0.5! shrink-0 bg-textMuted/35!" aria-hidden="true"></div>
-      <div class="relative min-w-0 max-w-full shrink self-stretch">
-      <div
-        bind:this={scroller}
-        class="gp-header-scroll h-full flex items-center gap-1 min-w-0 py-1"
-        data-repo-strip-scroller
-        role="presentation"
-        ondragover={onScrollerDragOver}
-        ondrop={onScrollerDrop}
-        oncontextmenu={onStripContext}
-      >
-        {#each tabLayout.visibleItems as item (`${item.kind}:${item.id}`)}
-          <!-- The wrapper is the keyed item's own element, so its transition
-               belongs to the each block and plays when a tab opens or closes,
-               not when an ancestor block changes. It is a plain flex box (not
-               display: contents, which cannot be animated). -->
-          <div class="flex shrink-0 items-center" data-tab-motion in:tabEnter out:tabExit>
-            {#if item.kind === "group-header"}
-              {@render groupHead(item)}
-            {:else if item.kind === "stack-header"}
-              {@render stackHead(item)}
-            {:else}
-              {@render repoTab(item)}
-            {/if}
+      {#snippet tabs()}
+        <!-- Fleet, Agents and Tasks are peers of a repository tab, not of a
+             view: one surface for the whole workspace, not another repository. -->
+        {#if !surfaceDisabled("fleet", $featureStore.disabled) && (fleetOpen || !$interfaceStore.hiddenSurfaces.includes("fleet"))}
+        {@render surfaceTab({
+          id: "fleet",
+          open: fleetOpen,
+          label: "Fleet",
+          title: "Fleet — every open repository at a glance: changes, sync, worktrees, agents and, on demand, size and health.",
+          icon: LayoutGrid,
+          onselect: () => interfaceStore.toggleFleet(),
+          onclose: () => interfaceStore.setFleetOpen(false),
+          tour: "fleet",
+        })}
+        {/if}
+        {#if !surfaceDisabled("agents", $featureStore.disabled) && (agentsOpen || !$interfaceStore.hiddenSurfaces.includes("agents"))}
+        {@render surfaceTab({
+          id: "agents",
+          open: agentsOpen,
+          label: "Agents",
+          title: "Agents — checkouts on disk, processes this window started, and runs that need you. A checkout is not a running process.",
+          icon: Bot,
+          onselect: () => interfaceStore.setAgentsOpen(true),
+          onclose: () => interfaceStore.setAgentsOpen(false),
+          count: liveAgents,
+          countTitle: `${plural(liveAgents, "live agent terminal", "live agent terminals")} this window started`,
+          countNoun: "running",
+          tour: "agents",
+        })}
+        {/if}
+        {#if !surfaceDisabled("tasks", $featureStore.disabled) && (tasksOpen || !$interfaceStore.hiddenSurfaces.includes("tasks"))}
+        {@render surfaceTab({
+          id: "tasks",
+          open: tasksOpen,
+          label: "Tasks",
+          title: "Tasks — global, workspace and repository Kanban boards",
+          icon: ListChecks,
+          onselect: () => interfaceStore.setTasksOpen(true),
+          onclose: () => interfaceStore.setTasksOpen(false),
+          count: $taskChrome.openTabs,
+          countTitle: `${$taskChrome.openTabs} open ${$taskChrome.openTabs === 1 ? "task" : "tasks"}`,
+          countNoun: "open",
+          tour: "tasks",
+        })}
+        {/if}
+        {#if !hideTabStrip}
+          <div class="gp-separator m-0! h-3.5! w-0.5! shrink-0 bg-textMuted/35!" aria-hidden="true"></div>
+          <div class="relative min-w-0 max-w-full shrink self-stretch" role="presentation">
+            <div
+              bind:this={scroller}
+              class="gp-header-scroll h-full flex items-center gap-1 min-w-0 py-1"
+              data-repo-strip-scroller
+              role="presentation"
+              ondragover={onScrollerDragOver}
+              ondrop={onScrollerDrop}
+              oncontextmenu={onStripContext}
+            >
+              {#each tabLayout.visibleItems as item (`${item.kind}:${item.id}`)}
+                <!-- The wrapper is the keyed item's own element, so its transition
+                     belongs to the each block and plays when a tab opens or closes,
+                     not when an ancestor block changes. It is a plain flex box (not
+                     display: contents, which cannot be animated). -->
+                <div role="presentation" class="flex shrink-0 items-center" data-tab-motion in:tabEnter out:tabExit>
+                  {#if item.kind === "group-header"}
+                    {@render groupHead(item)}
+                  {:else if item.kind === "stack-header"}
+                    {@render stackHead(item)}
+                  {:else}
+                    {@render repoTab(item)}
+                  {/if}
+                </div>
+              {/each}
+            </div>
           </div>
-        {/each}
-      </div>
-      <ScrollCue target={scroller} axis="x" diffuse />
-      </div>
-    {/if}
-    </div>
+        {/if}
+      {/snippet}
+
+      {#snippet actions()}
+        {#if activeSurfaceAction}
+          <button
+            type="button"
+            class="gp-icon-btn"
+            data-size="sm"
+            data-tone="danger"
+            data-testid="{activeSurfaceAction.id}-tab-close"
+            aria-label="Close {activeSurfaceAction.label}"
+            title="Close {activeSurfaceAction.label}"
+            onclick={() => activeSurfaceAction.onclose()}
+          >
+            <X size={11} aria-hidden="true" />
+          </button>
+        {:else if !hideTabStrip && viewingRepo && activeRepoTab}
+          {#if activeRepoTab.isDirty}
+            <button
+              type="button"
+              class="shrink-0 grid place-items-center w-5 h-5 rounded-full hover:bg-warn/15 focus-visible:ring-1 focus-visible:ring-accent"
+              title="Preview uncommitted changes in {activeRepoTab.label}"
+              aria-label="Preview uncommitted changes in {activeRepoTab.label}"
+              onclick={() => void repoStore.previewUncommitted(activeRepoTab.path)}
+            >
+              <span class="w-1.5 h-1.5 rounded-full bg-warn shadow-[0_0_6px_rgb(251_191_36/0.8)]"></span>
+            </button>
+          {/if}
+          {#if activeFoldedStack}
+            {@const switcherOpen = stackMenu?.key === activeFoldedStack.key}
+            <button
+              type="button"
+              data-stack-switch={activeFoldedStack.key}
+              aria-haspopup="menu"
+              aria-expanded={switcherOpen}
+              aria-controls={switcherOpen ? "repo-stack-menu" : undefined}
+              aria-label={`Switch checkout of ${activeFoldedStack.label} (${activeFoldedStack.tabCount} open)`}
+              title={`${activeFoldedStack.tabCount} checkouts of ${activeFoldedStack.label} — switch, show as tabs, or close`}
+              onclick={(e) => openStackMenu(e, activeFoldedStack)}
+              class="h-5 pl-1.5 pr-1 flex items-center gap-0.5 rounded-full border border-edge bg-background/60 text-micro font-mono tabular-nums hover:border-accent/35 hover:text-accent {switcherOpen ? 'border-accent/65 text-accent' : ''}"
+            >
+              <span>{activeFoldedStack.tabCount}</span>
+              {#if activeFoldedStack.isDirty && !activeFoldedStack.current.isDirty}
+                <span class="w-1 h-1 rounded-full bg-warn" aria-hidden="true"></span>
+              {/if}
+              <ChevronDown size={10} class="shrink-0" />
+            </button>
+          {/if}
+          <button
+            type="button"
+            data-tab-close
+            title="Close"
+            aria-label={`Close ${activeRepoTab.label}`}
+            onclick={() => void repoStore.closeTab(activeRepoTab.id)}
+            class="p-0.5 rounded-full text-textMuted hover:bg-background hover:text-danger"
+          >
+            <X size={11} />
+          </button>
+        {/if}
+      {/snippet}
+    </AccessibleTabList>
 
     {#if !hideTabStrip && overflowUnits.length > 0}
       <!-- Only when the strip hides something: a menu of the units that are

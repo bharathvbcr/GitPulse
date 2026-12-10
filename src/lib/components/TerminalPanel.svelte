@@ -238,7 +238,7 @@
     type TabDropZone,
     type TabStripDropMode,
   } from "../terminal/splitTree";
-  import ScrollCue from "./ScrollCue.svelte";
+  import AccessibleTabList from "./a11y/AccessibleTabList.svelte";
   import LauncherIcon from "./LauncherIcon.svelte";
   import RepoLogo from "./RepoLogo.svelte";
   import {
@@ -5554,6 +5554,7 @@
              it, so the wrapper itself must not take focus or a role. -->
         <!-- svelte-ignore a11y_no_static_element_interactions -->
         <div
+          role="presentation"
           data-terminal-tab={tab.id}
           data-group-id={groupMeta?.group.id}
           data-active={isActiveTab ? "true" : "false"}
@@ -5665,31 +5666,6 @@
           {#if isActiveTab}
             <span aria-hidden="true" class="w-0.5 h-3.5 rounded-full bg-accent shrink-0"></span>
           {/if}
-          {#if isRenamingThisTab}
-            <input
-              bind:this={inlineRenameInput}
-              bind:value={inlineRenameDraft}
-              data-inline-rename
-              data-testid="terminal-inline-rename-input"
-              aria-label="Rename terminal tab"
-              maxlength="64"
-              class="gp-field h-6 px-1.5 py-0 min-w-20 w-36 text-micro"
-              onpointerdown={(event) => event.stopPropagation()}
-              onclick={(event) => event.stopPropagation()}
-              onkeydown={(event) => {
-                if (isImeComposition(event)) return;
-                event.stopPropagation();
-                if (event.key === "Enter") {
-                  event.preventDefault();
-                  commitInlineRename(tab.id, true);
-                } else if (event.key === "Escape") {
-                  event.preventDefault();
-                  cancelInlineRename(true);
-                }
-              }}
-              onblur={() => commitInlineRename(tab.id)}
-            />
-          {/if}
           <button
             type="button"
             role="tab"
@@ -5711,7 +5687,6 @@
               tabStripDropHint = null;
             }}
             class="terminal-tab-label truncate"
-            class:hidden={isRenamingThisTab}
             onclick={(event) => {
               if (event.altKey && (splitRoot ? !inActiveSplitGroup : !isActiveTab)) {
                 openTabInSplit(tab.id);
@@ -5725,45 +5700,18 @@
           >
             <LauncherIcon kind={tab.launcher} size={12} class="mr-1 align-[-2px]" />{#if splitSlot}<span aria-hidden="true" data-testid="terminal-tab-split-slot" class="inline-flex items-center justify-center min-w-3.5 h-3.5 px-1 mr-1 rounded text-micro tabular-nums align-[1px] {isActiveTab ? 'bg-accent/15 text-accent border border-accent/65 font-semibold' : 'bg-surfaceHover text-textMuted border border-border/65'}">{splitSlot}</span>{/if}{#if tab.pinned}<span aria-hidden="true" data-testid="terminal-tab-pinned-icon" class="inline-flex mr-1 align-[-1px] text-accent"><Pin size={10} /></span>{/if}{#if isTabProtected(tab.id)}<span data-testid="terminal-tab-protected-icon" class="inline-flex mr-1 align-[-1px] text-textMuted" role="img" aria-label="Protected from batch close" title="Protected from batch close"><Lock size={10} /></span>{/if}{#if unread.has(tab.id)}<span aria-label="Unread output" class="text-accent">● </span>{/if}{#if tab.parentSessionId}<span class="text-accent mr-0.5" data-testid="terminal-tab-child-badge" title={parentTitleForTab(tab) ? `Child of ${parentTitleForTab(tab)}` : "Child session spawned by parent agent"}>↳</span>{/if}{tabLabel(tab)}{#if gatePostureBadge(tab.launcher)}{@const gate = gatePostureBadge(tab.launcher)}{#if gate}<span class="text-warn" data-testid="terminal-tab-no-gate" title={gate.title}> · {gate.label}</span>{/if}{/if}{#if isolationReducedBadge(tabIsolation[tab.id])}{@const reduced = isolationReducedBadge(tabIsolation[tab.id])}{#if reduced}<span class="text-warn" data-testid="terminal-tab-isolation-reduced" title={reduced.title}> · {reduced.label}</span>{/if}{/if}{#if tabStatuses[tab.id] === "exited"}<span class="text-textMuted"> · Ended</span>{:else if tabStatuses[tab.id] === "error"}<span class="text-danger"> · Error</span>{:else if oscStatusBadge(effectiveAgentStatuses[tab.id])}{@const badge = oscStatusBadge(effectiveAgentStatuses[tab.id])}{#if badge}<span class={badge.cls} data-testid="terminal-tab-osc-status" title={effectiveAgentStatuses[tab.id]?.detail ?? badge.label}> · {badge.label}</span>{/if}{/if}
           </button>
-          {#if canOpenInSplit}
-            <button
-              type="button"
-              class="terminal-tab-open-split gp-icon-btn opacity-0 group-hover:opacity-100 focus-visible:opacity-100 hover:text-accent"
-              data-size="sm"
-              data-testid="terminal-tab-open-in-split"
-              onclick={(event) => {
-                event.stopPropagation();
-                openTabInSplit(tab.id);
-              }}
-              aria-label={`Open ${tabLabel(tab)} in split`}
-              title={`Open ${tabLabel(tab)} side-by-side in split (Alt+Click)`}
-            >
-              <Columns2 size={11} />
-            </button>
-          {/if}
-          <button
-            type="button"
-            class="gp-icon-btn opacity-50 group-hover:opacity-100 focus-visible:opacity-100 hover:text-danger"
-            data-size="sm"
-            onclick={() => void requestClose(tab.id)}
-            aria-label={`Close ${tabLabel(tab)}`}
-            title="Close this session ({shortcutTextLabel('⌃⇧W', $hostPlatform.os)}) — the process is terminated"
-          >
-            <X size={11} />
-          </button>
         </div>
       {/snippet}
-      <!-- Justified: role=tablist is a container here, not a widget that takes focus;
-           the focusable items are the tab buttons inside it. Its drag handlers only
-           accept a drop on the empty strip (event.target === currentTarget). -->
-      <!-- svelte-ignore a11y_interactive_supports_focus -->
-      <div
-        bind:this={tabScroller}
-        data-terminal-tab-scroller
+      <AccessibleTabList
+        ariaLabel="Terminal sessions"
+        bind:tablistEl={tabScroller}
+        scrollCue
+        manualRoving
+        wrapperClass="h-full flex-1 min-w-0 self-stretch items-stretch"
+        class="terminal-tab-scroller h-full flex-1 min-w-0 flex items-stretch gap-1 overflow-x-auto overflow-y-hidden"
+        actionsClass="pl-1"
+        data-terminal-tab-scroller=""
         data-crowded={crowdedTabStrip(tabState.tabs.length) ? "true" : "false"}
-        class="terminal-tab-scroller h-full flex items-stretch gap-1 overflow-x-auto overflow-y-hidden"
-        role="tablist"
-        aria-label="Terminal sessions"
         ondragover={(event) => {
           if (event.target !== event.currentTarget) return;
           if (!draggedTabId && !draggedGroupId) return;
@@ -5800,6 +5748,7 @@
           splitGroups = recordGroupActivePane(detached.groups, tabState.activeId);
         }}
       >
+      {#snippet tabs()}
       {#each tabStripSegments as segment (segment.kind === "group" ? segment.group.id : segment.tab.id)}
         {#if segment.kind === "group"}
           {@const isGroupActive = activeGroup?.id === segment.group.id}
@@ -5807,6 +5756,7 @@
           {@const groupAtt = groupAttentions[segment.group.id]}
           {@const groupDropHint = tabStripDropHint?.groupId === segment.group.id ? tabStripDropHint.mode : null}
           <div
+            role="presentation"
             data-testid="terminal-tab-group"
             data-group-id={segment.group.id}
             data-group-active={isGroupActive ? "true" : "false"}
@@ -5829,160 +5779,123 @@
               {@const linked = splitReach[segment.group.id]}
               <span
                 data-testid="terminal-group-agent-link"
+                aria-hidden="true"
                 class="shrink-0 px-0.5 text-micro text-accent tabular-nums"
                 title={`${linked} panes in this split run agents that can message each other`}
-                aria-label={`${linked} panes in this split run agents that can message each other`}
               >⇄{linked}</span>
             {/if}
-            {#if inlineRenameGroupId === segment.group.id}
-              <input
-                bind:this={inlineRenameGroupInput}
-                bind:value={inlineRenameGroupDraft}
-                data-inline-rename
-                data-testid="terminal-group-rename-input"
-                aria-label="Rename terminal pair"
-                maxlength="48"
-                class="gp-field h-6 px-1.5 py-0 min-w-16 w-28 text-micro"
-                onpointerdown={(event) => event.stopPropagation()}
-                onclick={(event) => event.stopPropagation()}
-                onkeydown={(event) => {
-                  if (isImeComposition(event)) return;
+            <button
+              type="button"
+              role="tab"
+              aria-selected={isGroupActive}
+              tabindex="-1"
+              id={`terminal-pair-badge-${segment.group.id}`}
+              data-testid="terminal-tab-group-badge"
+              data-group-attention={groupAtt?.tone ?? "none"}
+              draggable={inlineRenameGroupId !== segment.group.id}
+              ondragstart={(event) => {
+                draggedTabId = null;
+                draggedGroupId = segment.group.id;
+                event.dataTransfer?.setData("application/x-waylode-terminal-group", segment.group.id);
+                if (event.dataTransfer) event.dataTransfer.effectAllowed = "move";
+              }}
+              ondragend={() => {
+                draggedGroupId = null;
+                draggedTabId = null;
+                tabDropHint = null;
+                tabStripDropHint = null;
+              }}
+              ondragover={(event) => {
+                if (draggedGroupId && draggedGroupId !== segment.group.id) {
+                  const rect = event.currentTarget.getBoundingClientRect();
+                  const rx = rect.width > 0 ? (event.clientX - rect.left) / rect.width : 0;
+                  event.preventDefault();
                   event.stopPropagation();
-                  if (event.key === "Enter") {
-                    event.preventDefault();
-                    commitGroupInlineRename(segment.group.id, true);
-                  } else if (event.key === "Escape") {
-                    event.preventDefault();
-                    cancelGroupInlineRename(true);
-                  }
-                }}
-                onblur={() => commitGroupInlineRename(segment.group.id)}
-              />
-            {:else}
-              <button
-                type="button"
-                id={`terminal-pair-badge-${segment.group.id}`}
-                data-testid="terminal-tab-group-badge"
-                data-group-attention={groupAtt?.tone ?? "none"}
-                draggable={inlineRenameGroupId !== segment.group.id}
-                ondragstart={(event) => {
-                  draggedTabId = null;
-                  draggedGroupId = segment.group.id;
-                  event.dataTransfer?.setData("application/x-waylode-terminal-group", segment.group.id);
-                  if (event.dataTransfer) event.dataTransfer.effectAllowed = "move";
-                }}
-                ondragend={() => {
+                  if (event.dataTransfer) event.dataTransfer.dropEffect = "move";
+                  tabStripDropHint = { groupId: segment.group.id, mode: rx < 0.5 ? "before" : "after" };
+                  return;
+                }
+                if (draggedTabId && !segment.tabs.some((t) => t.id === draggedTabId)) {
+                  event.preventDefault();
+                  event.stopPropagation();
+                  if (event.dataTransfer) event.dataTransfer.dropEffect = "move";
+                  tabStripDropHint = { groupId: segment.group.id, mode: "pair" };
+                }
+              }}
+              ondragleave={(event) => {
+                if (event.relatedTarget instanceof Node && event.currentTarget.contains(event.relatedTarget)) return;
+                if (tabStripDropHint?.groupId === segment.group.id) tabStripDropHint = null;
+              }}
+              ondrop={(event) => {
+                if (draggedGroupId && draggedGroupId !== segment.group.id) {
+                  const movingGroup = draggedGroupId;
+                  const pos = tabStripDropHint?.groupId === segment.group.id && tabStripDropHint.mode === "after" ? "after" : "before";
                   draggedGroupId = null;
                   draggedTabId = null;
-                  tabDropHint = null;
                   tabStripDropHint = null;
-                }}
-                ondragover={(event) => {
-                  if (draggedGroupId && draggedGroupId !== segment.group.id) {
-                    const rect = event.currentTarget.getBoundingClientRect();
-                    const rx = rect.width > 0 ? (event.clientX - rect.left) / rect.width : 0;
-                    event.preventDefault();
-                    event.stopPropagation();
-                    if (event.dataTransfer) event.dataTransfer.dropEffect = "move";
-                    tabStripDropHint = { groupId: segment.group.id, mode: rx < 0.5 ? "before" : "after" };
-                    return;
-                  }
-                  if (draggedTabId && !segment.tabs.some((t) => t.id === draggedTabId)) {
-                    event.preventDefault();
-                    event.stopPropagation();
-                    if (event.dataTransfer) event.dataTransfer.dropEffect = "move";
-                    tabStripDropHint = { groupId: segment.group.id, mode: "pair" };
-                  }
-                }}
-                ondragleave={(event) => {
-                  if (event.relatedTarget instanceof Node && event.currentTarget.contains(event.relatedTarget)) return;
-                  if (tabStripDropHint?.groupId === segment.group.id) tabStripDropHint = null;
-                }}
-                ondrop={(event) => {
-                  if (draggedGroupId && draggedGroupId !== segment.group.id) {
-                    const movingGroup = draggedGroupId;
-                    const pos = tabStripDropHint?.groupId === segment.group.id && tabStripDropHint.mode === "after" ? "after" : "before";
-                    draggedGroupId = null;
-                    draggedTabId = null;
-                    tabStripDropHint = null;
-                    event.preventDefault();
-                    event.stopPropagation();
-                    const reordered = reorderSplitGroupInStrip(tabState.tabs, splitGroups, movingGroup, segment.group.id, pos);
-                    tabState = { ...tabState, tabs: reordered.tabs };
-                    splitGroups = reordered.groups;
-                    return;
-                  }
-                  if (draggedTabId && !segment.tabs.some((t) => t.id === draggedTabId)) {
-                    const moving = draggedTabId;
-                    const anchorId = segment.group.activePaneId ?? segment.tabs[0]?.id;
-                    draggedTabId = null;
-                    draggedGroupId = null;
-                    tabStripDropHint = null;
-                    if (!anchorId) return;
-                    event.preventDefault();
-                    event.stopPropagation();
-                    zoomedPaneId = null;
-                    const outcome = applyTabStripDrop(tabState.tabs, splitGroups, {
-                      movingTabId: moving,
-                      targetTabId: anchorId,
-                      mode: "pair",
-                      pinnedIds: pinnedTabIds,
-                    });
-                    if (outcome.refusedReason) {
-                      sessionError = outcome.refusedReason;
-                      return;
-                    }
-                    const nextState = outcome.activeTabId
-                      ? activateTab({ ...tabState, tabs: outcome.tabs }, outcome.activeTabId)
-                      : { ...tabState, tabs: outcome.tabs };
-                    tabState = nextState;
-                    splitGroups = recordGroupActivePane(outcome.groups, nextState.activeId);
-                  }
-                }}
-                class="inline-flex items-center gap-1 px-1.5 py-0.5 rounded text-micro font-medium cursor-grab active:cursor-grabbing transition-colors {isGroupActive ? 'text-accent hover:bg-accent/15' : 'text-textMuted hover:text-textPrimary hover:bg-surfaceHover'}"
-                onclick={() => activateSplitGroup(segment.group.id)}
-                ondblclick={(event) => {
+                  event.preventDefault();
                   event.stopPropagation();
-                  startGroupInlineRename(segment.group.id);
-                }}
-                oncontextmenu={(event) => {
-                  openGroupContextMenu(segment.group.id, event, event.currentTarget as HTMLElement);
-                }}
-                onkeydown={(event) => {
-                  if (event.key === "ContextMenu" || (event.shiftKey && event.key === "F10")) {
-                    openGroupContextMenu(segment.group.id, event, event.currentTarget as HTMLElement);
+                  const reordered = reorderSplitGroupInStrip(tabState.tabs, splitGroups, movingGroup, segment.group.id, pos);
+                  tabState = { ...tabState, tabs: reordered.tabs };
+                  splitGroups = reordered.groups;
+                  return;
+                }
+                if (draggedTabId && !segment.tabs.some((t) => t.id === draggedTabId)) {
+                  const moving = draggedTabId;
+                  const anchorId = segment.group.activePaneId ?? segment.tabs[0]?.id;
+                  draggedTabId = null;
+                  draggedGroupId = null;
+                  tabStripDropHint = null;
+                  if (!anchorId) return;
+                  event.preventDefault();
+                  event.stopPropagation();
+                  zoomedPaneId = null;
+                  const outcome = applyTabStripDrop(tabState.tabs, splitGroups, {
+                    movingTabId: moving,
+                    targetTabId: anchorId,
+                    mode: "pair",
+                    pinnedIds: pinnedTabIds,
+                  });
+                  if (outcome.refusedReason) {
+                    sessionError = outcome.refusedReason;
+                    return;
                   }
-                }}
-                title={`Switch to ${segLabel} (${segment.tabs.length} panes) — drag badge to reorder pair, drop a tab here to join pair, double-click to rename, right-click for pair options`}
-              >
-                <Columns2 size={10} class="shrink-0" />
-                <span>{segLabel}</span>
-                {#if !isGroupActive && groupAtt?.badgeLabel}
-                  <span
-                    data-testid="terminal-tab-group-attention"
-                    aria-label={`${segLabel}: ${groupAtt.badgeLabel}`}
-                    class={groupAtt.tone === "danger" ? "text-danger" : groupAtt.tone === "warn" ? "text-warn" : "text-accent"}
-                  >●</span>
-                {/if}
-              </button>
-            {/if}
+                  const nextState = outcome.activeTabId
+                    ? activateTab({ ...tabState, tabs: outcome.tabs }, outcome.activeTabId)
+                    : { ...tabState, tabs: outcome.tabs };
+                  tabState = nextState;
+                  splitGroups = recordGroupActivePane(outcome.groups, nextState.activeId);
+                }
+              }}
+              class="inline-flex items-center gap-1 px-1.5 py-0.5 rounded text-micro font-medium cursor-grab active:cursor-grabbing transition-colors {isGroupActive ? 'text-accent hover:bg-accent/15' : 'text-textMuted hover:text-textPrimary hover:bg-surfaceHover'}"
+              onclick={() => activateSplitGroup(segment.group.id)}
+              ondblclick={(event) => {
+                event.stopPropagation();
+                startGroupInlineRename(segment.group.id);
+              }}
+              oncontextmenu={(event) => {
+                openGroupContextMenu(segment.group.id, event, event.currentTarget as HTMLElement);
+              }}
+              onkeydown={(event) => {
+                if (event.key === "ContextMenu" || (event.shiftKey && event.key === "F10")) {
+                  openGroupContextMenu(segment.group.id, event, event.currentTarget as HTMLElement);
+                }
+              }}
+              title={`Switch to ${segLabel} (${segment.tabs.length} panes) — drag badge to reorder pair, drop a tab here to join pair, double-click to rename, right-click for pair options`}
+            >
+              <Columns2 size={10} class="shrink-0" />
+              <span>{segLabel}</span>
+              {#if !isGroupActive && groupAtt?.badgeLabel}
+                <span
+                  data-testid="terminal-tab-group-attention"
+                  aria-label={`${segLabel}: ${groupAtt.badgeLabel}`}
+                  class={groupAtt.tone === "danger" ? "text-danger" : groupAtt.tone === "warn" ? "text-warn" : "text-accent"}
+                >●</span>
+              {/if}
+            </button>
             {#each segment.tabs as tab (tab.id)}
               {@render tabItem(tab)}
             {/each}
-            <button
-              type="button"
-              class="gp-icon-btn opacity-60 hover:opacity-100 hover:text-textPrimary"
-              data-size="sm"
-              data-testid="terminal-tab-group-unsplit"
-              onclick={(event) => {
-                event.stopPropagation();
-                ungroupPair(segment.group.id);
-              }}
-              aria-label={`Ungroup ${segLabel}`}
-              title={`Ungroup ${segLabel} (keeps sessions open)`}
-            >
-              1×
-            </button>
           </div>
         {:else}
           {@render tabItem(segment.tab)}
@@ -6076,8 +5989,104 @@
           <span>Detach</span>
         </div>
       {/if}
-      </div>
-      <ScrollCue target={tabScroller} axis="x" />
+      {/snippet}
+      {#snippet actions()}
+        {@const renamingTab = inlineRenameSurface === "tab" && inlineRenameTabId ? tabState.tabs.find((t) => t.id === inlineRenameTabId) ?? null : null}
+        {@const renamingGroup = inlineRenameGroupId ? splitGroups.find((g) => g.id === inlineRenameGroupId) ?? null : null}
+        {@const activeTab = tabState.tabs.find((t) => t.id === tabState.activeId) ?? null}
+        {@const splitCandidate = tabState.tabs.length >= 2 && leafPaneIds(splitRoot).length < MAX_SPLIT_PANES
+          ? tabState.tabs.find((t) => (splitRoot ? !hasPane(splitRoot, t.id) : t.id !== tabState.activeId)) ?? null
+          : null}
+        {#if renamingTab}
+          <input
+            bind:this={inlineRenameInput}
+            bind:value={inlineRenameDraft}
+            data-inline-rename
+            data-testid="terminal-inline-rename-input"
+            aria-label="Rename terminal tab"
+            maxlength="64"
+            class="gp-field h-6 px-1.5 py-0 min-w-20 w-36 text-micro"
+            onpointerdown={(event) => event.stopPropagation()}
+            onclick={(event) => event.stopPropagation()}
+            onkeydown={(event) => {
+              if (isImeComposition(event)) return;
+              event.stopPropagation();
+              if (event.key === "Enter") {
+                event.preventDefault();
+                commitInlineRename(renamingTab.id, true);
+              } else if (event.key === "Escape") {
+                event.preventDefault();
+                cancelInlineRename(true);
+              }
+            }}
+            onblur={() => { if (renamingTab) commitInlineRename(renamingTab.id); }}
+          />
+        {:else if renamingGroup}
+          <input
+            bind:this={inlineRenameGroupInput}
+            bind:value={inlineRenameGroupDraft}
+            data-inline-rename
+            data-testid="terminal-group-rename-input"
+            aria-label="Rename terminal pair"
+            maxlength="48"
+            class="gp-field h-6 px-1.5 py-0 min-w-16 w-28 text-micro"
+            onpointerdown={(event) => event.stopPropagation()}
+            onclick={(event) => event.stopPropagation()}
+            onkeydown={(event) => {
+              if (isImeComposition(event)) return;
+              event.stopPropagation();
+              if (event.key === "Enter") {
+                event.preventDefault();
+                if (renamingGroup) commitGroupInlineRename(renamingGroup.id, true);
+              } else if (event.key === "Escape") {
+                event.preventDefault();
+                cancelGroupInlineRename(true);
+              }
+            }}
+            onblur={() => { if (renamingGroup) commitGroupInlineRename(renamingGroup.id); }}
+          />
+        {/if}
+        {#if activeGroup}
+          <button
+            type="button"
+            class="gp-icon-btn opacity-70 hover:opacity-100 hover:text-textPrimary"
+            data-size="sm"
+            data-testid="terminal-tab-group-unsplit"
+            data-group-id={activeGroup.id}
+            onclick={() => ungroupPair(activeGroup.id)}
+            aria-label={`Ungroup ${activeGroupLabel ?? "Pair"}`}
+            title={`Ungroup ${activeGroupLabel ?? "Pair"} (keeps sessions open)`}
+          >
+            1×
+          </button>
+        {/if}
+        {#if splitCandidate}
+          <button
+            type="button"
+            class="terminal-tab-open-split gp-icon-btn opacity-70 hover:opacity-100 hover:text-accent"
+            data-size="sm"
+            data-testid="terminal-tab-open-in-split"
+            onclick={() => openTabInSplit(splitCandidate.id)}
+            aria-label={`Open ${tabLabel(splitCandidate)} in split`}
+            title={`Open ${tabLabel(splitCandidate)} side-by-side in split (Alt+Click)`}
+          >
+            <Columns2 size={11} />
+          </button>
+        {/if}
+        {#if activeTab}
+          <button
+            type="button"
+            class="gp-icon-btn opacity-60 hover:opacity-100 hover:text-danger"
+            data-size="sm"
+            onclick={() => void requestClose(activeTab.id)}
+            aria-label={`Close ${tabLabel(activeTab)}`}
+            title="Close this session ({shortcutTextLabel('⌃⇧W', $hostPlatform.os)}) — the process is terminated"
+          >
+            <X size={11} />
+          </button>
+        {/if}
+      {/snippet}
+      </AccessibleTabList>
       </div>
 
       <div class="flex items-center gap-1 shrink-0 pl-1.5">
@@ -8537,7 +8546,7 @@
     scrollbar-width: thin;
   }
   .terminal-tab-label { max-width: 14rem; }
-  [data-crowded="true"] .terminal-tab-label { max-width: 7rem; }
+  :global([data-crowded="true"]) .terminal-tab-label { max-width: 7rem; }
   @container terminal-strip (max-width: 520px) {
     /* Broadcast keeps its icon and title; its word returns while it is on. */
     .terminal-launcher-label,
@@ -8552,7 +8561,7 @@
       white-space: nowrap;
       border: 0;
     }
-    .terminal-tab-scroller[data-crowded="true"] .terminal-tab-label {
+    :global(.terminal-tab-scroller[data-crowded="true"]) .terminal-tab-label {
       max-width: 4rem;
     }
     /* Room for the tabs themselves. Each tab's inline "open in split" is an

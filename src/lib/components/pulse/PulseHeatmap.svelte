@@ -4,6 +4,7 @@
   import { repoStore } from "../../stores/repoStore";
   import { filterStore } from "../../stores/filterStore";
   import SettingSegment from "../SettingSegment.svelte";
+  import AccessibleDataGrid from "../a11y/AccessibleDataGrid.svelte";
   import { Activity } from "@lucide/svelte";
 
   let {
@@ -20,6 +21,9 @@
 
   const weeksCount = $derived(range === "53w" ? 53 : 13);
   const weeks = $derived(computeHeatmap(commits, weeksCount, now, mode));
+  const dayRows = $derived<readonly (readonly (HeatmapDay | null)[])[]>(
+    Array.from({ length: 7 }, (_, dayIdx) => weeks.map((week) => week.days[dayIdx] ?? null))
+  );
   const gridMinWidth = $derived((weeks.length + 1) * 28);
   const weekdayLabels = ["Sun", "", "Tue", "", "Thu", "", "Sat"] as const;
 
@@ -68,11 +72,9 @@
     repoStore.setActiveTab("history");
   }
 
-  function handleDayKey(day: HeatmapDay, event: KeyboardEvent) {
-    if (event.key === "Enter" || event.key === " ") {
-      event.preventDefault();
-      handleDayClick(day);
-    }
+  function formatDayLabel(day: HeatmapDay | null): string {
+    if (!day) return "No date";
+    return `${day.date}: ${day.count} commit${day.count === 1 ? "" : "s"} (+${day.additions} / -${day.deletions})`;
   }
 </script>
 
@@ -135,31 +137,28 @@
           {/each}
         </div>
 
-        <!-- Weeks -->
-        <div class="flex gap-1 flex-1">
-          {#each weeks as week (week.weekIndex)}
-            <div class="flex flex-col gap-1">
-              {#each week.days as day, dIdx (dIdx)}
-                {#if day}
-                  <button
-                    type="button"
-                    onclick={() => handleDayClick(day)}
-                    onkeydown={(e) => handleDayKey(day, e)}
-                    onmouseenter={() => (hoveredDay = day)}
-                    onmouseleave={() => (hoveredDay = null)}
-                    onfocus={() => (hoveredDay = day)}
-                    onblur={() => (hoveredDay = null)}
-                    aria-label="{day.date}: {day.count} commit{day.count === 1 ? '' : 's'} (+{day.additions} / -{day.deletions})"
-                    class="w-6 h-6 rounded-xs transition-colors duration-(--gp-dur-instant) ease-(--gp-ease-effect) cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent {cellColor(day.level)}"
-                    title="{day.date}: {day.count} commit{day.count === 1 ? '' : 's'} (+{day.additions} / -{day.deletions})"
-                  ></button>
-                {:else}
-                  <div class="w-6 h-6" aria-hidden="true"></div>
-                {/if}
-              {/each}
-            </div>
-          {/each}
-        </div>
+        <!-- Weeks (7 day rows x weeksCount week columns): 24x24px cells on a 28px pitch -->
+        <AccessibleDataGrid
+          rows={dayRows}
+          ariaLabel="Contribution calendar"
+          cellLabel={(day) => formatDayLabel(day)}
+          cellTitle={(day) => (day ? formatDayLabel(day) : undefined)}
+          isCellDisabled={(day) => day === null}
+          class="flex flex-col gap-1 flex-1"
+          rowClass="flex gap-1"
+          cellClass={(day) =>
+            day
+              ? `w-6 h-6 rounded-xs transition-colors duration-(--gp-dur-instant) ease-(--gp-ease-effect) cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent ${cellColor(day.level)}`
+              : "w-6 h-6"
+          }
+          onActivate={(day) => {
+            if (day) handleDayClick(day);
+          }}
+          onFocusCell={(day) => (hoveredDay = day)}
+          onBlurCell={() => (hoveredDay = null)}
+        >
+          {#snippet cell()}{/snippet}
+        </AccessibleDataGrid>
       </div>
     </div>
   </div>

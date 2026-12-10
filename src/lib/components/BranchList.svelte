@@ -40,15 +40,12 @@
   import ScrollCue from "./ScrollCue.svelte";
   import EmptyState from "./EmptyState.svelte";
   import FreshnessBadge from "./FreshnessBadge.svelte";
+  import AccessibleTree from "./a11y/AccessibleTree.svelte";
   import { freshnessStore } from "../provenance/store";
   import {
     buildRowOffsets,
-    clampScrollTopToOffsets,
-    rowTop,
     scrollOffsetToCenter,
     scrollOffsetToReveal,
-    totalRowHeight,
-    windowFromOffsets,
   } from "../sidebar/rowWindow";
   import { popover, popoverExit, restoreFocusTo, type DismissReason } from "../ui/popover";
   import { parsePinned, pinnedKey, prunePinnedIndex, saveRepoPins, serializePinned } from "../branches/pins";
@@ -191,7 +188,6 @@
   let containerEl: HTMLDivElement | undefined = $state();
   let chipScroller: HTMLDivElement | undefined = $state();
   let scrollTop = $state(0);
-  let viewportHeight = $state(450);
 
   let workAdd = $derived($repoStore.statuses.reduce((n, s) => n + (s.additions || 0), 0));
   let workDel = $derived($repoStore.statuses.reduce((n, s) => n + (s.deletions || 0), 0));
@@ -218,22 +214,9 @@
   );
   let rowOffsets = $derived(buildRowOffsets(rowHeights));
 
-  // clampScrollTopToOffsets mirrors VirtualList: after a filter/density
-  // change shrinks the list under a deep anchor, the raw scrollTop would
-  // paint one frame of tail-only rows until the browser's async clamp
-  // round-trips; clamping here keeps that frame correct too. The empty-band
-  // guarantee lives inside windowFromOffsets.
-  let win = $derived.by(() =>
-    windowFromOffsets(
-      clampScrollTopToOffsets(scrollTop, rowOffsets, viewportHeight),
-      viewportHeight,
-      rowOffsets,
-      BRANCH_OVERSCAN
-    )
-  );
-  let visibleRows = $derived(allRows.slice(win.start, win.end));
-  let totalHeight = $derived(totalRowHeight(rowOffsets));
-  let offsetY = $derived(rowTop(rowOffsets, win.start));
+  function branchTreeItemId(row: (typeof allRows)[number]): string {
+    return `branch-tree-${row.key.replace(/[^a-zA-Z0-9_-]/g, "_")}`;
+  }
 
   // Counts for quick filter tabs. The pinned chip mirrors the Pinned SECTION,
   // which only lists names that still resolve to live branches — counting the
@@ -369,7 +352,7 @@
       if (!containerEl) return;
       selectedIndex = idx;
       containerEl.scrollTo({
-        top: scrollOffsetToCenter(rowOffsets, idx, viewportHeight),
+        top: scrollOffsetToCenter(rowOffsets, idx, containerEl.clientHeight),
         behavior: "smooth",
       });
     });
@@ -457,6 +440,18 @@
       e.preventDefault();
       selectedIndex = Math.max(0, selectedIndex - 1);
       ensureVisible(selectedIndex);
+    } else if (e.key === "Home") {
+      if (allRows.length > 0) {
+        e.preventDefault();
+        selectedIndex = 0;
+        ensureVisible(selectedIndex);
+      }
+    } else if (e.key === "End") {
+      if (allRows.length > 0) {
+        e.preventDefault();
+        selectedIndex = allRows.length - 1;
+        ensureVisible(selectedIndex);
+      }
     } else if (e.key === "Enter" || e.key === " ") {
       if (selectedIndex >= 0 && selectedIndex < allRows.length) {
         e.preventDefault();
@@ -1038,7 +1033,7 @@
   </button>
 {/snippet}
 
-{#snippet branchRow(branch: BranchInfo, depth: number, isRowSelected: boolean)}
+{#snippet branchRow(branch: BranchInfo, depth: number, isRowSelected: boolean, treeItemAttrs: Record<string, unknown>)}
   {@const selected = $filterStore.selectedBranch === branch.name}
   {@const isPinned = pinnedNames.has(branch.name)}
   {@const leaf = branchLeafName(branch)}
@@ -1049,6 +1044,7 @@
     !branch.is_current &&
     !branch.is_default}
   <div
+    {...treeItemAttrs}
     class="gp-cv-row relative w-full flex items-center gap-1.5 group {ROW_MOTION} select-none border-y border-transparent bg-clip-padding ring-1 ring-inset {multiLine
       ? 'rounded-2xl'
       : 'rounded-full pr-1'} {branch.is_current
@@ -1059,6 +1055,7 @@
   >
     <button
       type="button"
+      tabindex="-1"
       onclick={(e) => togglePin(branch.name, e)}
       title={isPinned ? "Unpin branch" : "Pin branch to top"}
       aria-label={isPinned ? "Unpin branch" : "Pin branch to top"}
@@ -1068,6 +1065,7 @@
     </button>
     <button
       type="button"
+      tabindex="-1"
       onclick={() => selectRef(branch.name)}
       ondblclick={() => checkoutName(checkoutNameFor(branch))}
       onkeydown={(event) => {
@@ -1180,9 +1178,10 @@
   </div>
 {/snippet}
 
-{#snippet tagRow(row: TagRow, isRowSelected: boolean)}
+{#snippet tagRow(row: TagRow, isRowSelected: boolean, treeItemAttrs: Record<string, unknown>)}
   <button
     type="button"
+    {...treeItemAttrs}
     onclick={() => selectRef(row.tag.name)}
     oncontextmenu={(e) => openTagMenu(e, row.tag)}
     title={tagTooltip(row.tag)}
@@ -1206,12 +1205,12 @@
   </button>
 {/snippet}
 
-{#snippet folderHeader(row: FolderHeaderRow, isRowSelected: boolean)}
+{#snippet folderHeader(row: FolderHeaderRow, isRowSelected: boolean, treeItemAttrs: Record<string, unknown>)}
   {@const closed = isCollapsed(row.folderId, "local")}
   <button
     type="button"
+    {...treeItemAttrs}
     onclick={() => toggle(row.folderId, "local")}
-    aria-expanded={!closed}
     class="gp-cv-row gp-label w-full flex items-center gap-1.5 hover:text-textPrimary {ROW_MOTION} select-none {isRowSelected ? 'bg-surfaceHover text-textPrimary' : ''}"
     style="height: {HEADER_HEIGHT}px; contain-intrinsic-size: auto {HEADER_HEIGHT}px; padding-left: {8 + row.depth * 12}px"
   >
@@ -1225,12 +1224,12 @@
   </button>
 {/snippet}
 
-{#snippet sectionHeader(row: SectionHeaderRow, isRowSelected: boolean)}
+{#snippet sectionHeader(row: SectionHeaderRow, isRowSelected: boolean, treeItemAttrs: Record<string, unknown>)}
   {@const closed = isCollapsed(row.sectionId, row.section.kind)}
   <button
     type="button"
+    {...treeItemAttrs}
     onclick={() => toggle(row.sectionId, row.section.kind)}
-    aria-expanded={!closed}
     class="gp-label w-full flex items-center gap-1 px-2 py-1 hover:text-textPrimary select-none {isRowSelected ? 'bg-surfaceHover text-textPrimary' : ''}"
     style="height: {HEADER_HEIGHT}px; contain-intrinsic-size: auto {HEADER_HEIGHT}px;"
   >
@@ -1253,24 +1252,24 @@
   </button>
 {/snippet}
 
-<!-- Container with full keyboard navigation support -->
-<!--
-  Deliberately NOT a strict ARIA tree: correct semantics need treeitem/group
-  children with roving tabindex; faking it announces broken structure to
-  screen readers. Rows stay real buttons so native semantics carry instead.
--->
-<!-- Justified: the Branches region stays focusable and handles arrow-key
-     navigation across rows (while keeping native `<button>` semantics rather
-     than faking an ARIA tree). Removing `tabindex="0"` or `onkeydown` would
-     make keyboard row navigation unreachable. -->
-<!-- svelte-ignore a11y_no_noninteractive_tabindex -->
+<!-- Container: a named "Branches" region landmark around the whole panel.
+     The tree semantics (treeitem rows, aria-activedescendant, arrow keys) live
+     in AccessibleTree's viewport below; the toolbar, merge button, filter
+     input and quick filter chips sit outside that tree, inside this region.
+     The region intercepts Escape to clear the search and close the menu. -->
 <!-- svelte-ignore a11y_no_noninteractive_element_interactions -->
 <div
   class="flex flex-col h-full focus:outline-hidden"
   role="region"
   aria-label="Branches"
-  tabindex="0"
-  onkeydown={handleKeydown}
+  onkeydown={(e) => {
+    if (e.key === "Escape" && (query || menu)) {
+      e.preventDefault();
+      query = "";
+      debouncedQuery = "";
+      closeMenu();
+    }
+  }}
 >
   <!-- Header Bar -->
   <div class="flex flex-col gap-1 px-2 min-w-0 {gapBand}">
@@ -1465,42 +1464,68 @@
     </form>
   {/if}
 
-  <!-- Virtual Scroller Container -->
-  <div class="relative flex-1 min-h-0">
-  <div
-    bind:this={containerEl}
-    bind:clientHeight={viewportHeight}
-    onscroll={(e) => (scrollTop = e.currentTarget.scrollTop)}
-    class="h-full overflow-y-auto min-h-0 relative select-none will-change-scroll {scrollerAir}"
+  <!-- Virtualized Accessible Tree Viewport -->
+  <AccessibleTree
+    items={allRows}
+    ariaLabel="Branches"
+    activeItemId={selectedIndex >= 0 && selectedIndex < allRows.length
+      ? branchTreeItemId(allRows[selectedIndex])
+      : undefined}
+    key={(r) => r.key}
+    {rowHeights}
+    overscan={BRANCH_OVERSCAN}
+    bind:scrollTop
+    bind:scrollerEl={containerEl}
+    scrollCue
+    class="flex-1 min-h-0"
+    viewportClass="flex-1 min-h-0 h-full"
+    scrollerClass="select-none will-change-scroll {scrollerAir}"
+    itemMeta={(row, index) => ({
+      id: branchTreeItemId(row),
+      level:
+        row.kind === "section-header"
+          ? 1
+          : row.kind === "folder-header"
+            ? row.depth + 2
+            : row.kind === "branch"
+              ? row.depth + 2
+              : 2,
+      setSize: allRows.length,
+      posInSet: index + 1,
+      selected:
+        row.kind === "branch"
+          ? $filterStore.selectedBranch === row.branch.name
+          : row.kind === "tag"
+            ? $filterStore.selectedBranch === row.tag.name
+            : selectedIndex === index,
+      expanded:
+        row.kind === "section-header"
+          ? !isCollapsed(row.sectionId, row.section.kind)
+          : row.kind === "folder-header"
+            ? !isCollapsed(row.folderId, "local")
+            : undefined,
+    })}
+    onfocus={() => {
+      if (selectedIndex < 0 && allRows.length > 0) selectedIndex = 0;
+    }}
+    onkeydown={handleKeydown}
   >
-    {#if allRows.length === 0}
+    {#snippet empty()}
       <EmptyState compact icon={GitBranch} title={query ? `No branches match "${query}"` : "No branches found"} />
-    {:else}
-      <!-- Total Virtual Spacer -->
-      <div style="height: {totalHeight}px; position: relative; width: 100%;">
-        <!-- Rendered Slice Container -->
-        <div
-          style="transform: translate3d(0, {offsetY}px, 0); position: absolute; top: 0; left: 0; right: 0; will-change: transform;"
-        >
-          {#each visibleRows as row, i (row.key)}
-            {@const globalIdx = win.start + i}
-            {@const isRowSelected = selectedIndex === globalIdx}
-            {#if row.kind === "section-header"}
-              {@render sectionHeader(row, isRowSelected)}
-            {:else if row.kind === "folder-header"}
-              {@render folderHeader(row, isRowSelected)}
-            {:else if row.kind === "branch"}
-              {@render branchRow(row.branch, row.depth, isRowSelected)}
-            {:else}
-              {@render tagRow(row, isRowSelected)}
-            {/if}
-          {/each}
-        </div>
-      </div>
-    {/if}
-  </div>
-  <ScrollCue target={containerEl} axis="y" />
-  </div>
+    {/snippet}
+    {#snippet row(item, globalIdx, treeItemAttrs)}
+      {@const isRowSelected = selectedIndex === globalIdx}
+      {#if item.kind === "section-header"}
+        {@render sectionHeader(item, isRowSelected, treeItemAttrs)}
+      {:else if item.kind === "folder-header"}
+        {@render folderHeader(item, isRowSelected, treeItemAttrs)}
+      {:else if item.kind === "branch"}
+        {@render branchRow(item.branch, item.depth, isRowSelected, treeItemAttrs)}
+      {:else}
+        {@render tagRow(item, isRowSelected, treeItemAttrs)}
+      {/if}
+    {/snippet}
+  </AccessibleTree>
 </div>
 
 {#if mergeRequest}

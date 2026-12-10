@@ -13,8 +13,9 @@ const source = readFileSync(
 
 describe("PulseHeatmap", () => {
   it("keyboard-activates a day the same way a click does", () => {
-    expect(source).toContain("handleDayKey");
-    expect(source).toContain('event.key === "Enter"');
+    expect(source).toContain('import AccessibleDataGrid from "../a11y/AccessibleDataGrid.svelte"');
+    expect(source).toContain("onActivate={(day) => {");
+    expect(source).toContain("handleDayClick(day)");
   });
 
   it("switches between commits and lines changed through the shared segmented control", () => {
@@ -27,7 +28,7 @@ describe("PulseHeatmap", () => {
     expect(source).toContain('"bg-surfaceHover hover:bg-border/60"');
   });
 
-  it("renders native 24x24px buttons for day cells with 28px week pitch and no gridcell divs", () => {
+  it("renders 24x24px day cells with 28px week pitch, owned by the shared grid", () => {
     const { body } = render(PulseHeatmap, {
       props: {
         commits: [
@@ -46,7 +47,11 @@ describe("PulseHeatmap", () => {
         now: Date.UTC(2026, 5, 13, 12, 0, 0),
       },
     });
-    expect(body).not.toContain('role="gridcell"');
+    // Day cells are role="gridcell" only inside AccessibleDataGrid's
+    // role="grid" -> role="row" structure, never as orphans.
+    expect(body).toContain('role="grid"');
+    expect(body).toContain('role="row"');
+    expect(source).not.toContain('role="gridcell"');
     expect(body).not.toContain("w-[10.5px]");
     expect(body).toContain("w-6 h-6");
     expect(source).toContain("left: {month.weekIndex * 28}px;");

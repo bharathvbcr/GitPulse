@@ -1,10 +1,24 @@
-import { readFileSync } from "node:fs";
-import { dirname, join } from "node:path";
+import { readdirSync, readFileSync } from "node:fs";
+import { dirname, join, relative } from "node:path";
 import { fileURLToPath } from "node:url";
 import { describe, expect, it } from "vitest";
 
 const here = dirname(fileURLToPath(import.meta.url));
 const source = (path: string) => readFileSync(join(here, path), "utf8");
+
+function walkSvelteFiles(dir: string): string[] {
+  const out: string[] = [];
+  for (const entry of readdirSync(dir, { withFileTypes: true })) {
+    const full = join(dir, entry.name);
+    if (entry.isDirectory()) {
+      if (entry.name === "a11y") continue;
+      out.push(...walkSvelteFiles(full));
+    } else if (entry.isFile() && entry.name.endsWith(".svelte")) {
+      out.push(relative(here, full).replace(/\\/g, "/"));
+    }
+  }
+  return out.sort();
+}
 
 describe("modal accessible-name contract", () => {
   it.each([
@@ -71,3 +85,59 @@ describe("segmented-control semantics", () => {
     expect(text).toContain('alt={`After version of ${filePath}`}');
   });
 });
+
+describe("shared composite ARIA primitives contract", () => {
+  it.each([
+    ["RepoTabBar.svelte", "AccessibleTabList", 'role="tablist"'],
+    ["TerminalPanel.svelte", "AccessibleTabList", 'role="tablist"'],
+    ["BranchList.svelte", "AccessibleTree", 'role="tree"'],
+    ["files/FileTreePanel.svelte", "AccessibleTree", 'role="tree"'],
+    ["pulse/PulseHeatmap.svelte", "AccessibleDataGrid", 'role="gridcell"'],
+    ["pulse/PulsePunchCard.svelte", "AccessibleDataGrid", 'role="gridcell"'],
+  ])("migrates %s to %s with zero local %s markup", (file, primitive, forbiddenRole) => {
+    const text = source(file);
+    expect(text).toContain(primitive);
+    expect(text).not.toContain(forbiddenRole);
+  });
+
+  it("forbids raw role=gridcell anywhere outside src/lib/components/a11y/", () => {
+    const offenders = walkSvelteFiles(here).filter((file) =>
+      /(?<!\[)\brole="gridcell"/.test(source(file)),
+    );
+    expect(offenders).toEqual([]);
+  });
+
+  it("forbids adding new raw role=tablist or role=tree outside src/lib/components/a11y/", () => {
+    // Frozen legacy allowlist for pre-existing components not yet migrated.
+    // Entries may only be REMOVED as components migrate to AccessibleTabList /
+    // AccessibleTree — never add new components here.
+    const legacyTablistFiles = new Set([
+      "AgentInbox.svelte",
+      "BrowserElementPicker.svelte",
+      "DiffFileRail.svelte",
+      "FileViewer.svelte",
+      "GitHubPanel.svelte",
+      "KeybindingsSettings.svelte",
+      "RepoMapPanel.svelte",
+      "SettingsModal.svelte",
+      "SidebarViewSwitch.svelte",
+      "TaskBoard.svelte",
+      "TaskEditor.svelte",
+      "ViewSectionTabs.svelte",
+      "github/PullRequestDetail.svelte",
+    ]);
+    const legacyTreeFiles = new Set(["RepoMapPanel.svelte"]);
+
+    const allFiles = walkSvelteFiles(here);
+    const newTablistOffenders = allFiles.filter(
+      (file) => !legacyTablistFiles.has(file) && /(?<!\[)\brole="tablist"/.test(source(file)),
+    );
+    const newTreeOffenders = allFiles.filter(
+      (file) => !legacyTreeFiles.has(file) && /(?<!\[)\brole="tree"/.test(source(file)),
+    );
+
+    expect(newTablistOffenders).toEqual([]);
+    expect(newTreeOffenders).toEqual([]);
+  });
+});
+

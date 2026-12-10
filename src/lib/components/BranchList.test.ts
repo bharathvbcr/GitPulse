@@ -317,30 +317,30 @@ describe("BranchList pin persistence via branches/pins", () => {
 });
 
 describe("BranchList virtual window tail guarantee", () => {
+  const accessibleTreeSource = readFileSync(
+    join(dirname(fileURLToPath(import.meta.url)), "a11y/AccessibleTree.svelte"),
+    "utf8",
+  );
+
   it("clamps the anchor before computing the window, using live geometry", () => {
-    // Same property the fixed-height version guarded: a deep anchor over a
-    // list that just shrank must not paint a frame of nothing. The tail
-    // guarantee itself now lives inside windowFromOffsets (see
-    // sidebar/rowWindow.test.ts) because no caller wants the empty band.
-    expect(source).toContain("windowFromOffsets(");
-    expect(source).toContain("clampScrollTopToOffsets(scrollTop, rowOffsets, viewportHeight)");
-    const winIdx = source.indexOf("windowFromOffsets(");
-    const block = source.slice(winIdx, winIdx + 300);
-    expect(block).toContain("rowOffsets");
-    expect(block).toContain("viewportHeight");
-    expect(block).toContain("BRANCH_OVERSCAN");
+    // BranchList delegates variable-height virtual windowing to AccessibleTree,
+    // passing rowHeights and BRANCH_OVERSCAN.
+    expect(source).toContain("<AccessibleTree");
+    expect(source).toContain("{rowHeights}");
+    expect(source).toContain("overscan={BRANCH_OVERSCAN}");
+    expect(accessibleTreeSource).toContain("windowFromOffsets(");
+    expect(accessibleTreeSource).toContain("clampScrollTopToOffsets(scrollTop, offsets, viewportHeight)");
   });
 
   it("answers every scroll-position question from the one offsets array", () => {
     // Rows are no longer all one height, so `index * height` is wrong
-    // everywhere. It does not throw — it silently scrolls to another row —
-    // so the guard is that no such arithmetic survives and that all four
-    // position consumers read rowOffsets.
+    // everywhere. BranchList computes rowOffsets for reveal/center scrolling
+    // and delegates windowing to AccessibleTree's rowHeights prefix-sum path.
     expect(source).toContain("let rowOffsets = $derived(buildRowOffsets(rowHeights));");
-    expect(source).toContain("totalRowHeight(rowOffsets)");
-    expect(source).toContain("rowTop(rowOffsets, win.start)");
+    expect(accessibleTreeSource).toContain("totalRowHeight(offsets)");
+    expect(accessibleTreeSource).toContain("rowTop(offsets, win.start)");
     expect(source).toContain("scrollOffsetToReveal(rowOffsets, index, containerEl.scrollTop, containerEl.clientHeight, CUE_CLEAR_PX)");
-    expect(source).toContain("scrollOffsetToCenter(rowOffsets, idx, viewportHeight)");
+    expect(source).toContain("scrollOffsetToCenter(rowOffsets, idx, containerEl.clientHeight)");
     // No surviving uniform-height arithmetic.
     expect(source).not.toMatch(/idx \* [A-Z_]*HEIGHT/);
     expect(source).not.toMatch(/index \* [A-Z_]*HEIGHT/);
@@ -577,11 +577,11 @@ describe("BranchList menu keyboard accessibility", () => {
 });
 
 describe("BranchList tree container a11y", () => {
-  it("labels the role=region landmark without role=tree while keeping the deliberate design comment", () => {
+  it("wraps the panel in a labelled region and delegates tree semantics to AccessibleTree", () => {
     expect(source).toMatch(/role="region"\s*aria-label="Branches"/s);
+    expect(source).toContain('import AccessibleTree from "./a11y/AccessibleTree.svelte"');
+    expect(source).toContain('ariaLabel="Branches"');
     expect(source).not.toContain('role="tree"');
-    // The non-ARIA-tree rationale must survive the change.
-    expect(source).toContain("Deliberately NOT a strict ARIA tree");
   });
 });
 
