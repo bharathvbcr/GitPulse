@@ -200,11 +200,51 @@ function structFields(source: string, name: string): string[] {
   return [...body.matchAll(/^\s+pub (\w+):/gm)].map((m) => m[1]);
 }
 
-/** Keys of the `json!({ ... })` literal plus every `params["key"] =` assignment in a function. */
+/** Top-level keys of the `json!({ ... })` literal plus every `params["key"] =` assignment in a function. */
 function paramKeys(fn: string): string[] {
-  const literal = /json!\(\{([^}]*)\}\)/.exec(fn);
-  expect(literal, "params json! literal not found").not.toBeNull();
-  const keys = [...literal![1].matchAll(/"(\w+)"\s*:/g)].map((m) => m[1]);
+  const start = fn.search(/json!\(\{/);
+  expect(start, "params json! literal not found").toBeGreaterThanOrEqual(0);
+  const openBrace = fn.indexOf("{", start);
+  let depth = 0;
+  let end = -1;
+  let inString = false;
+  let escaped = false;
+  let topLevel = "";
+  for (let i = openBrace; i < fn.length; i++) {
+    const ch = fn[i];
+    if (inString) {
+      if (depth === 1) topLevel += ch;
+      if (escaped) {
+        escaped = false;
+      } else if (ch === "\\") {
+        escaped = true;
+      } else if (ch === '"') {
+        inString = false;
+      }
+      continue;
+    }
+    if (ch === '"') {
+      inString = true;
+      if (depth === 1) topLevel += ch;
+      continue;
+    }
+    if (ch === "{") {
+      depth++;
+      if (depth > 1) topLevel += " ";
+      continue;
+    }
+    if (ch === "}") {
+      depth--;
+      if (depth === 0) {
+        end = i;
+        break;
+      }
+      continue;
+    }
+    if (depth === 1) topLevel += ch;
+  }
+  expect(end, "params json! closing brace not found").toBeGreaterThan(openBrace);
+  const keys = [...topLevel.matchAll(/"(\w+)"\s*:/g)].map((m) => m[1]);
   keys.push(...[...fn.matchAll(/params\["(\w+)"\]\s*=/g)].map((m) => m[1]));
   return keys;
 }
@@ -396,6 +436,83 @@ describe("the ops GitPulse names are served", () => {
       expect(missingRequired(keys, "AssistCompleteParams")).toEqual([]);
     }
     expect(declared("AssistCompleteParams")).toEqual(expect.arrayContaining(["system", "user", "max_output_tokens", "dry_run"]));
+  });
+
+  it("what GitPulse sends capability.probe, local.scan, chat.prepare, and chat.settle is declared and complete", () => {
+    const aiRs = read("src-tauri", "src", "ai", "mod.rs");
+
+    const probeKeys = paramKeys(block(aiRs, /fn fetch_probe\(/));
+    expect(probeKeys).toEqual(expect.arrayContaining(["base_url", "model", "declared_context_window", "max_output_tokens", "timeout_ms"]));
+    expect(undeclared(probeKeys, "ProbeParams")).toEqual([]);
+    expect(missingRequired(probeKeys, "ProbeParams")).toEqual([]);
+
+    const scanKeys = paramKeys(block(aiRs, /pub fn scan_local_servers\(/));
+    expect(scanKeys).toEqual(expect.arrayContaining(["timeout_ms", "capabilities"]));
+    expect(undeclared(scanKeys, "LocalScanParams")).toEqual([]);
+    expect(missingRequired(scanKeys, "LocalScanParams")).toEqual([]);
+
+    const prepareKeys = paramKeys(block(aiRs, /fn prepare\(/));
+    expect(prepareKeys).toEqual(expect.arrayContaining(["session_id", "system", "messages", "context_window", "reserved_output", "observed_prompt_tokens"]));
+    expect(undeclared(prepareKeys, "PrepareParams")).toEqual([]);
+    expect(missingRequired(prepareKeys, "PrepareParams")).toEqual([]);
+
+    const settleKeys = paramKeys(block(aiRs, /fn settle\(/));
+    expect(settleKeys).toEqual(expect.arrayContaining(["content", "server_parsed_calls", "reasoning_out_of_band", "output_tokens", "max_tokens_applied", "finish_reason"]));
+    expect(undeclared(settleKeys, "SettleParams")).toEqual([]);
+    expect(missingRequired(settleKeys, "SettleParams")).toEqual([]);
+  });
+
+  it("what GitPulse sends work.tasks.suggest and work.tasks.organize is declared and complete", () => {
+    const suggestRs = read("src-tauri", "src", "workbench", "suggest.rs");
+    const suggestBody = block(suggestRs, /pub\(crate\) fn params\(/);
+    const suggestKeys = [...suggestBody.matchAll(/out\.insert\("(\w+)"\.into\(\)/g)].map((m) => m[1]);
+    expect(suggestKeys).toEqual(expect.arrayContaining(["request_id", "repository_id", "limit", "max_priority"]));
+    expect(undeclared(suggestKeys, "SuggestParams")).toEqual([]);
+    expect(missingRequired(suggestKeys, "SuggestParams")).toEqual([]);
+
+    const organizeRs = read("src-tauri", "src", "workbench", "organize.rs");
+    const organizeBody = block(organizeRs, /pub\(crate\) fn params\(/);
+    const organizeKeys = [...organizeBody.matchAll(/out\.insert\("(\w+)"\.into\(\)/g)].map((m) => m[1]);
+    expect(organizeKeys).toEqual(expect.arrayContaining(["request_id", "repository_id"]));
+    expect(undeclared(organizeKeys, "OrganizeParams")).toEqual([]);
+    expect(missingRequired(organizeKeys, "OrganizeParams")).toEqual([]);
+  });
+
+  it("what GitPulse sends work.runs.managed.activate, work.runs.managed.stop, and work.enhancements.generate is declared and complete", () => {
+    const managedRs = read("src-tauri", "src", "workbench", "managed_run.rs");
+    const activateMatch = /"work\.runs\.managed\.activate",\s*json!\(\{([^}]*)\}\)/.exec(managedRs);
+    expect(activateMatch, "work.runs.managed.activate call not found").not.toBeNull();
+    const activateKeys = [...activateMatch![1].matchAll(/"(\w+)"\s*:/g)].map((m) => m[1]);
+    expect(activateKeys).toEqual(expect.arrayContaining(["id", "owner_id", "session_id", "process_id", "process_start"]));
+    expect(undeclared(activateKeys, "ManagedActivateParams")).toEqual([]);
+    expect(missingRequired(activateKeys, "ManagedActivateParams")).toEqual([]);
+
+    const stopMatch = /"work\.runs\.managed\.stop",\s*json!\(\{([^}]*)\}\)/.exec(managedRs);
+    expect(stopMatch, "work.runs.managed.stop call not found").not.toBeNull();
+    const stopKeys = [...stopMatch![1].matchAll(/"(\w+)"\s*:/g)].map((m) => m[1]);
+    expect(stopKeys).toEqual(expect.arrayContaining(["id"]));
+    expect(undeclared(stopKeys, "ManagedStopParams")).toEqual([]);
+    expect(missingRequired(stopKeys, "ManagedStopParams")).toEqual([]);
+
+    const genBody = block(workbenchRs, /fn generation_input\(/);
+    const genLiteral = /params:\s*json!\(\{([^}]*"expected_revision"[^}]*)\}\)/.exec(genBody);
+    expect(genLiteral, "generation_input params literal not found").not.toBeNull();
+    const genKeys = [...genLiteral![1].matchAll(/"(\w+)"\s*:/g)].map((m) => m[1]);
+    expect(genKeys).toEqual(expect.arrayContaining(["id", "request_id", "expected_revision"]));
+    expect(undeclared(genKeys, "EnhancementGenerateParams")).toEqual([]);
+    expect(missingRequired(genKeys, "EnhancementGenerateParams")).toEqual([]);
+  });
+
+  it("Prepared decodes ManagedPrepared permissively without deny_unknown_fields and declares only contract fields", () => {
+    const managedRs = read("src-tauri", "src", "workbench", "managed_run.rs");
+    const structStart = managedRs.indexOf("struct Prepared {");
+    expect(structStart).toBeGreaterThan(0);
+    const header = managedRs.slice(Math.max(0, structStart - 120), structStart);
+    expect(header).not.toContain("deny_unknown_fields");
+    const body = block(managedRs, /struct Prepared \{/);
+    const fields = [...body.matchAll(/^\s+(?:pub\s+)?(\w+):/gm)].map((m) => m[1]);
+    expect(fields).toEqual(expect.arrayContaining(["protocol_version", "id", "owner_id", "session_id", "process_id", "phase", "harness_digest", "harness_recovery"]));
+    expect(undeclared(fields, "ManagedPrepared")).toEqual([]);
   });
 
   it("the evidence type the completion gate reads is the one Manvi stores a verification under", () => {

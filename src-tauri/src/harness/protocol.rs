@@ -62,6 +62,10 @@ pub struct HelloResult {
     #[serde(default)]
     pub protocol: i64,
     #[serde(default)]
+    pub min_protocol: Option<i64>,
+    #[serde(default)]
+    pub max_protocol: Option<i64>,
+    #[serde(default)]
     pub ops: Vec<String>,
     #[serde(default)]
     pub posture: String,
