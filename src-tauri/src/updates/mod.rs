@@ -185,7 +185,7 @@ pub fn classify_install_method(
                 if has_rpm_db && !has_dpkg_db {
                     return "linux_rpm";
                 }
-                if has_dpkg_db {
+                if has_dpkg_db && !has_rpm_db {
                     return "linux_deb";
                 }
             }
@@ -204,12 +204,28 @@ pub fn classify_install_method(
     }
 }
 
+/// Returns true when `dpkg_info_dir` contains a `waylode*.list` file
+/// (covering both `waylode.list` and multi-arch `waylode:amd64.list` /
+/// `waylode:arm64.list` records).
+fn has_dpkg_package_in(dpkg_info_dir: &Path) -> bool {
+    let Ok(entries) = std::fs::read_dir(dpkg_info_dir) else {
+        return false;
+    };
+    entries.flatten().any(|entry| {
+        let name = entry.file_name();
+        let Some(name) = name.to_str() else {
+            return false;
+        };
+        name.starts_with("waylode") && name.ends_with(".list") && entry.path().is_file()
+    })
+}
+
 /// Detects how the running Waylode executable was installed on this host.
 /// Read-only and subprocess-free.
 pub fn detect_install_method() -> &'static str {
     let exe = std::env::current_exe().ok();
     let appimage_env = std::env::var_os("APPIMAGE").is_some_and(|v| !v.is_empty());
-    let has_dpkg_package = Path::new("/var/lib/dpkg/info/waylode.list").exists();
+    let has_dpkg_package = has_dpkg_package_in(Path::new("/var/lib/dpkg/info"));
     let has_dpkg_db = Path::new("/var/lib/dpkg/status").exists();
     let has_rpm_db =
         Path::new("/var/lib/rpm").exists() || Path::new("/usr/lib/sysimage/rpm").exists();
@@ -226,8 +242,9 @@ pub fn detect_install_method() -> &'static str {
 
 /// Exact release asset filename matching `scripts/check-release-assets.mjs`
 /// for `(version, os, arch, install_method)`, or `None` when no installer
-/// asset applies (e.g. a dev build, an unsupported arch, or a beta `.rpm`
-/// which the release workflow omits because RPM forbids `-` in versions).
+/// asset applies (e.g. a dev build, an unsupported arch, an unknown Linux
+/// install, or a beta `.rpm` which the release workflow omits because RPM
+/// forbids `-` in versions).
 pub fn recommended_asset_for(
     version: Version,
     os: &str,
@@ -247,7 +264,7 @@ pub fn recommended_asset_for(
                 Some(format!("Waylode-{version}-1.x86_64.rpm"))
             }
         }
-        ("linux", "x86_64", _) => Some(format!("Waylode_{version}_amd64.deb")),
+        ("linux", "x86_64", "linux_deb") => Some(format!("Waylode_{version}_amd64.deb")),
         ("linux", "aarch64", "linux_appimage") => {
             Some(format!("Waylode_{version}_aarch64.AppImage"))
         }
@@ -258,7 +275,7 @@ pub fn recommended_asset_for(
                 Some(format!("Waylode-{version}-1.aarch64.rpm"))
             }
         }
-        ("linux", "aarch64", _) => Some(format!("Waylode_{version}_arm64.deb")),
+        ("linux", "aarch64", "linux_deb") => Some(format!("Waylode_{version}_arm64.deb")),
         ("windows", "x86_64", _) => Some(format!("Waylode_{version}_x64-setup.exe")),
         ("windows", "aarch64", _) => Some(format!("Waylode_{version}_arm64-setup.exe")),
         _ => None,
@@ -2455,6 +2472,83 @@ mod tests {
             recommended_asset_for(stable, "macos", "aarch64", "dev_build"),
             None
         );
+        assert_eq!(
+            recommended_asset_for(stable, "linux", "x86_64", "unknown"),
+            None,
+            "unknown Linux installs must not default to .deb"
+        );
+        assert_eq!(
+            recommended_asset_for(stable, "linux", "aarch64", "unknown"),
+            None,
+            "unknown Linux arm64 installs must not default to .deb"
+        );
+    }
+
+    #[test]
+    fn dpkg_detection_matches_multi_arch_lists_and_avoids_dual_db_rpm_misclassification() {
+        let dir = tempfile::tempdir().unwrap();
+        assert!(!has_dpkg_package_in(dir.path()));
+        std::fs::write(dir.path().join("other.list"), "").unwrap();
+        assert!(!has_dpkg_package_in(dir.path()));
+
+        // Multi-arch dpkg info filename (e.g. Debian/Ubuntu amd64/arm64).
+        let multi_arch = dir.path().join("waylode:amd64.list");
+        std::fs::write(&multi_arch, "/usr/bin/waylode\n").unwrap();
+        assert!(has_dpkg_package_in(dir.path()));
+        std::fs::remove_file(&multi_arch).unwrap();
+
+        let arm64_arch = dir.path().join("waylode:arm64.list");
+        std::fs::write(&arm64_arch, "/usr/bin/waylode\n").unwrap();
+        assert!(has_dpkg_package_in(dir.path()));
+        std::fs::remove_file(&arm64_arch).unwrap();
+
+        let plain = dir.path().join("waylode.list");
+        std::fs::write(&plain, "/usr/bin/waylode\n").unwrap();
+        assert!(has_dpkg_package_in(dir.path()));
+
+        // Dual-database Linux host (both dpkg and rpm DBs present) without a
+        // waylode dpkg package record must not be misclassified as linux_deb.
+        assert_eq!(
+            classify_install_method(
+                "linux",
+                Some(Path::new("/usr/bin/waylode")),
+                false,
+                false,
+                false,
+                true,
+                true
+            ),
+            "unknown"
+        );
+        // Dual-database host WITH a waylode dpkg package record is still linux_deb.
+        assert_eq!(
+            classify_install_method(
+                "linux",
+                Some(Path::new("/usr/bin/waylode")),
+                false,
+                false,
+                true,
+                true,
+                true
+            ),
+            "linux_deb"
+        );
+    }
+
+    #[test]
+    fn release_is_published_with_timeout_does_not_require_curl_and_enforces_deadline() {
+        let err = release_is_published_with_timeout(
+            "v1.5.0",
+            parse_version("1.5.0").unwrap(),
+            Duration::ZERO,
+        )
+        .expect_err("zero timeout must fail closed");
+        assert!(
+            !err.message().contains("curl"),
+            "release probe must not depend on curl: {}",
+            err.message()
+        );
+        assert!(err.message().contains("deadline"), "{}", err.message());
     }
 
     #[test]
