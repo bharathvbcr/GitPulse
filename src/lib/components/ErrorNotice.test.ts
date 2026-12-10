@@ -109,10 +109,12 @@ describe("ErrorNotice and formatError wiring across Mavi, Settings, and Worktree
   });
 
   it("wires WorktreesPanel hooksError and panel error to ErrorNotice with retry and dismiss", () => {
+    // The hooks consent moved into the create-worktree modal with the form.
+    const modal = read("CreateWorktreeModal.svelte");
+    expect(modal).toContain('testId="worktrees-hooks-error"');
+    expect(modal).toContain("onRetry={() => void readHooksPreview()}");
+    expect(modal).toContain("onDismiss={() => (hooksError = null)}");
     const src = read("WorktreesPanel.svelte");
-    expect(src).toContain('testId="worktrees-hooks-error"');
-    expect(src).toContain("onRetry={() => void readHooksPreview()}");
-    expect(src).toContain("onDismiss={() => (hooksError = null)}");
     expect(src).toContain('testId="worktrees-panel-error"');
     expect(src).toContain("onRetry={() => void load()}");
     expect(src).toContain("onDismiss={() => (error = null)}");

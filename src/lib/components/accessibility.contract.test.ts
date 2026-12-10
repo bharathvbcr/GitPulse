@@ -560,7 +560,8 @@ describe("shared form primitives and accessible control labels", () => {
   });
 
   it("multi-field forms provide persistent visible labels through FormField", () => {
-    const worktrees = source("WorktreesPanel.svelte");
+    // The add-worktree form lives in its own modal.
+    const worktrees = source("CreateWorktreeModal.svelte");
     expect(worktrees).toContain('<FormField label="Worktree path">');
     expect(worktrees).toContain('<FormField label="New branch"');
     expect(worktrees).toContain('<FormField label="Start point"');

@@ -6,10 +6,10 @@ import { render } from "svelte/server";
 import { escapeRegExp } from "../text/lineSearch";
 import WorktreesPanel from "./WorktreesPanel.svelte";
 
-const source = readFileSync(
-  join(dirname(fileURLToPath(import.meta.url)), "WorktreesPanel.svelte"),
-  "utf8"
-);
+const here = dirname(fileURLToPath(import.meta.url));
+const source = readFileSync(join(here, "WorktreesPanel.svelte"), "utf8");
+const createModalSource = readFileSync(join(here, "CreateWorktreeModal.svelte"), "utf8");
+const landReportSource = readFileSync(join(here, "WorktreeLandReportModal.svelte"), "utf8");
 
 describe("WorktreesPanel", () => {
   it("labels the add-worktree button for screen readers", () => {
@@ -83,15 +83,17 @@ describe("WorktreesPanel agent worktree affordances", () => {
     // excludes the directory from git status first and names the branch after
     // the attempt. The panel's "agent lane" preset skipped both, nested inside
     // whichever checkout was selected, and cmd_add_worktree now refuses it.
-    expect(source).not.toContain("spawnAgentLane");
-    expect(source).not.toContain(".gitpulse/worktrees");
-    expect(source).not.toContain("Agent Lane");
-    expect(source).not.toMatch(/\bZap\b/);
+    for (const src of [source, createModalSource]) {
+      expect(src).not.toContain("spawnAgentLane");
+      expect(src).not.toContain(".gitpulse/worktrees");
+      expect(src).not.toContain("Agent Lane");
+      expect(src).not.toMatch(/\bZap\b/);
+    }
   });
 });
 
 describe("WorktreesPanel controls say what they do", () => {
-  const header = source.slice(source.indexOf("<FolderGit2 size={11} />"), source.indexOf("{#if showAddForm}"));
+  const header = source.slice(source.indexOf("<FolderGit2 size={11} />"), source.indexOf("{#if error}"));
 
   it("gives prune and AI summary different icons", () => {
     expect(header).toContain("<Eraser size={11}");
@@ -121,7 +123,7 @@ describe("WorktreesPanel controls say what they do", () => {
     expect(source).toContain('data-testid="worktrees-empty"');
     expect(source).toMatch(/onlyMain = \$derived\(\s*!isLoading && !error && worktrees\.length > 0 && worktrees\.every\(\(wt\) => wt\.is_main\)/);
     const empty = source.slice(source.indexOf('data-testid="worktrees-empty"'));
-    expect(empty.slice(0, 600)).toContain("onclick={() => (showAddForm = true)}");
+    expect(empty.slice(0, 600)).toContain("onclick={launchCreateModal}");
   });
 });
 
@@ -197,16 +199,18 @@ describe("WorktreesPanel removal safety", () => {
   it("routes every worktree mutation through repoStore with the target captured before the first await", () => {
     // The store journals (kind, label, ok), counts the call for the quit guard
     // and queues it per repository, so the panel keeps none of that itself.
-    expect(source).not.toContain("harnessStore");
-    expect(source).not.toMatch(/invoke(<[^>]*>)?\("cmd_(add|remove|lock|unlock)_worktree"/);
-    expect(source).not.toContain('"cmd_worktree_merge_teardown"');
-    for (const [start, end, wrapper] of [
-      ["async function toggleLock", "async function prune", "repoStore.lockWorktree("],
-      ["async function create", "function armRemove", "repoStore.addWorktree("],
-      ["function armRemove", "function open", "repoStore.removeWorktree("],
-      ["function armMerge", "async function fetchAiSummary", "repoStore.worktreeMergeTeardown("],
+    for (const src of [source, createModalSource]) {
+      expect(src).not.toContain("harnessStore");
+      expect(src).not.toMatch(/invoke(<[^>]*>)?\("cmd_(add|remove|lock|unlock)_worktree"/);
+      expect(src).not.toContain('"cmd_worktree_merge_teardown"');
+    }
+    for (const [src, start, end, wrapper] of [
+      [source, "async function toggleLock", "async function prune", "repoStore.lockWorktree("],
+      [createModalSource, "async function create", "function requestClose", "repoStore.addWorktree("],
+      [source, "function armRemove", "function open", "repoStore.removeWorktree("],
+      [source, "function armMerge", "async function fetchAiSummary", "repoStore.worktreeMergeTeardown("],
     ] as const) {
-      const body = source.slice(source.indexOf(start), source.indexOf(end));
+      const body = src.slice(src.indexOf(start), src.indexOf(end));
       const captured = body.indexOf("repoStore.captureTarget()");
       const firstAwait = body.indexOf("await ");
       expect(captured, `${start} captures a target`).toBeGreaterThan(-1);
@@ -249,7 +253,10 @@ describe("WorktreesPanel removal safety", () => {
   });
 
   it("freezes worktree creation inputs before calling the store", () => {
-    const body = source.slice(source.indexOf("async function create"), source.indexOf("function armRemove"));
+    const body = createModalSource.slice(
+      createModalSource.indexOf("async function create"),
+      createModalSource.indexOf("function requestClose"),
+    );
     const call = body.indexOf("repoStore.addWorktree(");
     expect(call, "the create call").toBeGreaterThan(-1);
     for (const declaration of [
@@ -348,7 +355,10 @@ describe("WorktreesPanel GitPulse task worktrees", () => {
  */
 
 describe("the hooks consent belongs to the repository it was read for", () => {
-  const reset = source.slice(source.indexOf("const tabScope = repoScope("), source.indexOf("\n  );", source.indexOf("const tabScope = repoScope(")));
+  const reset = createModalSource.slice(
+    createModalSource.indexOf("const tabScope = repoScope("),
+    createModalSource.indexOf("\n  );", createModalSource.indexOf("const tabScope = repoScope(")),
+  );
 
   it("a tab switch unticks the box and drops the previous repository's preview", () => {
     expect(reset.length).toBeGreaterThan(100);
@@ -357,13 +367,13 @@ describe("the hooks consent belongs to the repository it was read for", () => {
 
   it("a read or approval that outlives its repository leaves the new one's busy flag and error alone", () => {
     for (const name of ["readHooksPreview", "approveHooks"]) {
-      const start = source.indexOf(`async function ${name}(`);
-      const body = source.slice(start, source.indexOf("\n  }\n", start));
+      const start = createModalSource.indexOf(`async function ${name}(`);
+      const body = createModalSource.slice(start, createModalSource.indexOf("\n  }\n", start));
       expect(body, name).toContain("const epoch = tabScope.epoch;");
       expect(body, name).toContain("if (tabScope.isCurrent(epoch)) hooksBusy = false;");
       expect(body, name).not.toMatch(/^\s*hooksBusy = false;$/m);
     }
-    expect(source).toContain("if (tabScope.isCurrent(epoch)) await readHooksPreview();");
+    expect(createModalSource).toContain("if (tabScope.isCurrent(epoch)) await readHooksPreview();");
   });
 });
 
@@ -390,31 +400,96 @@ describe("a task state that could not be read is not an unbound worktree", () =>
   });
 });
 
-describe("WorktreesPanel DevMap seeding and sparse-cone provisioning", () => {
+describe("CreateWorktreeModal DevMap seeding, folder picker, and sparse-cone provisioning", () => {
   // The default was the zero-copy pointer until 2026-11-06, when it was
   // measured to be invisible to the `devmap` binary agents run: a pointer-only
   // worktree answers query_ready:false and DevMap's hook cold-builds a full
   // index beside it (docs/ZERO_COPY_AGENTIC_WORKTREES.md §7). The default is
   // now a CoW-cloned store; the pointer stays available, off by default.
   it("seeds a CoW DevMap store by default, keeps the pointer opt-in, and passes both and sparse paths through repoStore.addWorktree", () => {
-    expect(source).toContain("let seedDevmap = $state(true);");
-    expect(source).toContain("let zeroCopyDevmap = $state(false);");
-    expect(source).toContain("let sparsePathsInput = $state(\"\");");
-    expect(source).toContain("Seed the code map index (copy-on-write clone, then built here)");
-    expect(source).toContain("Link to the main code map instead of copying it (Waylode only)");
-    expect(source).toContain('aria-label="Sparse checkout paths"');
-    expect(source).toContain("seedDevmap,");
-    expect(source).toContain("zeroCopyDevmap,");
-    expect(source).toContain("sparsePaths: sparsePaths.length > 0 ? sparsePaths : null,");
-    expect(source).not.toContain("cmd_add_worktree");
+    expect(createModalSource).toContain("let seedDevmap = $state(true);");
+    expect(createModalSource).toContain("let zeroCopyDevmap = $state(false);");
+    expect(createModalSource).toContain("let sparsePathsInput = $state(\"\");");
+    expect(createModalSource).toContain("Seed the code map index (copy-on-write clone, then built here)");
+    expect(createModalSource).toContain("Link to the main code map instead of copying it (Waylode only)");
+    expect(createModalSource).toContain('aria-label="Sparse checkout paths"');
+    expect(createModalSource).toContain("seedDevmap,");
+    expect(createModalSource).toContain("zeroCopyDevmap,");
+    expect(createModalSource).toContain("sparsePaths: sparsePaths.length > 0 ? sparsePaths : null,");
+    expect(createModalSource).not.toContain("cmd_add_worktree");
 
-    const reset = source.slice(
-      source.indexOf("const tabScope = repoScope("),
-      source.indexOf("\n  );", source.indexOf("const tabScope = repoScope(")),
+    const reset = createModalSource.slice(
+      createModalSource.indexOf("const tabScope = repoScope("),
+      createModalSource.indexOf("\n  );", createModalSource.indexOf("const tabScope = repoScope(")),
     );
     expect(reset).toContain("seedDevmap = true;");
     expect(reset).toContain("zeroCopyDevmap = false;");
     expect(reset).toContain('sparsePathsInput = "";');
+  });
+
+  it("uses CloneModal accessibility patterns, cmd_pick_folder, sibling path preview, and collapsible advanced options", () => {
+    expect(createModalSource).toContain("use:trapFocus");
+    expect(createModalSource).toContain("guardedDismiss(isCreating || hooksBusy, onClose)");
+    expect(createModalSource).toContain("LAYERS.MODAL");
+    expect(createModalSource).toContain('role="dialog"');
+    expect(createModalSource).toContain('aria-modal="true"');
+    expect(createModalSource).toContain('e.key === "Escape" && requestClose()');
+    expect(createModalSource).toContain('invoke<string | null>("cmd_pick_folder")');
+    expect(createModalSource).toContain("suggestWorktreePath(");
+    expect(createModalSource).toContain("defaultWorktreeParentDir(");
+    expect(createModalSource).toContain('data-testid="worktree-advanced-options"');
+    expect(createModalSource).toContain("<details");
+  });
+});
+
+describe("WorktreeLandReportModal and persistent Land Queue state", () => {
+  it("persists batch results per repository outside the eligibleLand block and auto-opens only on issues", () => {
+    expect(source).toContain("let batchResultsByRepo = $state<Record<string, WorktreeMergeBatchResult>>({});");
+    expect(source).toContain("batchResultsByRepo = { ...batchResultsByRepo, [target.path]: res };");
+    expect(source).toContain("if (summary.hasIssues) launchLandReport();");
+    expect(source).toContain('data-testid="worktrees-land-summary-pill"');
+    expect(source).toContain('data-testid="worktrees-land-summary-dismiss"');
+
+    // The summary pill must render outside the queue bar so clearing eligibleLand never unmounts it.
+    const pillIdx = source.indexOf('data-testid="worktrees-land-summary-pill"');
+    const queueBarIdx = source.indexOf('data-testid="worktrees-queue-bar"');
+    expect(pillIdx).toBeGreaterThan(-1);
+    expect(queueBarIdx).toBeGreaterThan(pillIdx);
+  });
+
+  it("adds Cancel and a 6-second auto-disarm timer to batchConfirm and shows active lane count while busy", () => {
+    expect(source).toContain('data-testid="worktrees-land-queue-cancel"');
+    expect(source).toContain("}, 6000);");
+    expect(source).toContain("disarmBatchConfirm()");
+    expect(source).toContain("Landing ${batchActiveCount} worktree");
+  });
+
+  it("renders all WorktreeMergeBatchOutcome fields and modal lifecycle guards in WorktreeLandReportModal", () => {
+    expect(landReportSource).toContain("use:trapFocus");
+    expect(landReportSource).toContain("guardedDismiss(false, onClose)");
+    expect(landReportSource).toContain("LAYERS.MODAL");
+    expect(landReportSource).toContain('role="dialog"');
+    expect(landReportSource).toContain('aria-modal="true"');
+    expect(landReportSource).toContain('e.key === "Escape" && requestClose()');
+    for (const field of [
+      "out.error",
+      "out.conflict_paths",
+      "out.held_reason",
+      "describeHeldReason(out.held_reason)",
+      "out.removal_error",
+      "out.branch_error",
+      "out.checkout_note",
+      "out.would_refuse",
+      "out.green_ref_note",
+      "out.worktree_removed",
+      "out.branch_deleted",
+      "out.checkout_advanced",
+    ]) {
+      expect(landReportSource, field).toContain(field);
+    }
+    expect(landReportSource).toContain('data-testid="land-report-open-worktree"');
+    expect(landReportSource).toContain('data-testid="land-report-copy-conflicts"');
+    expect(landReportSource).toContain("copyText(");
   });
 });
 

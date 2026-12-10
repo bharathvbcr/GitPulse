@@ -770,6 +770,9 @@
             text(branchList()).includes("beta-only") && !text(branchList()).includes("alpha-only"));
           check("worktrees: none of alpha's rows are shown while beta's load is in flight", () =>
             !text(worktreesPanel()).includes("alpha-wt-one") && text(worktreesPanel()).includes("Worktrees (0)"));
+          // The add form is a lazily mounted modal now; it closes on the switch
+          // with the same short exit transition as the menus above.
+          await sleepUntil(() => !worktreePath(), 3000);
           check("worktrees: the add form and its typed path are gone", () => !worktreePath());
           check("composer: alpha's draft does not follow (the draft is the session's)", () => textarea().value === "");
           check("composer: 'Include unstaged' is back to unchecked", () => includeUnstaged().checked === false);
