@@ -235,6 +235,10 @@ pub struct CoverageArtifact {
     /// Hit lines past the end of their source file, dropped.
     #[serde(default)]
     pub lines_past_eof: usize,
+    /// Filesystem modification timestamp of the artifact in Unix epoch
+    /// milliseconds, when available from disk metadata.
+    #[serde(default)]
+    pub modified_at_ms: Option<u64>,
 }
 
 impl CoverageArtifact {
@@ -249,6 +253,7 @@ impl CoverageArtifact {
             stale_files: 0,
             unresolved_files: 0,
             lines_past_eof: 0,
+            modified_at_ms: None,
         }
     }
 }
@@ -740,7 +745,7 @@ impl CoverageScanner {
                             // nothing: drop files edited after the report was
                             // written, and lines past the end of what is on
                             // disk, before they can be merged by max.
-                            let (map, stale_files, lines_past_eof) =
+                            let (map, stale_files, lines_past_eof, modified_at_ms) =
                                 drop_stale_and_out_of_range(&repo, &cand.rel, map, &mut checks);
                             // A parse that yields no records is not "0%
                             // covered" data — it's an artifact we understood
@@ -762,6 +767,7 @@ impl CoverageScanner {
                                 row.stale_files = stale_files;
                                 row.unresolved_files = unresolved_files;
                                 row.lines_past_eof = lines_past_eof;
+                                row.modified_at_ms = modified_at_ms;
                                 artifacts.push(row);
                                 continue;
                             }
@@ -781,6 +787,7 @@ impl CoverageScanner {
                                 stale_files,
                                 unresolved_files,
                                 lines_past_eof,
+                                modified_at_ms,
                             });
                             if exhausted {
                                 truncated = true;
@@ -4362,21 +4369,27 @@ impl SourceChecks {
     }
 }
 
+type LineHitsMap = HashMap<String, BTreeMap<usize, u64>>;
+
 /// Drops, per file, what a report cannot truthfully say about the code now on
 /// disk: files modified after the report was written (stale), and hit lines
-/// past the file's last line. Returns the kept map, the stale file count and
-/// the dropped-line count. A file that cannot be inspected is kept — it
-/// resolved to a real path already. The stale check is metadata only and
-/// always runs; the end-of-file check is byte reads and runs within `checks`.
+/// past the file's last line. Returns the kept map, the stale file count,
+/// the dropped-line count, and the artifact's disk modification timestamp in
+/// Unix epoch milliseconds (when readable). A file that cannot be inspected is
+/// kept — it resolved to a real path already. The stale check is metadata only
+/// and always runs; the end-of-file check is byte reads and runs within `checks`.
 fn drop_stale_and_out_of_range(
     repo: &Path,
     artifact_rel: &str,
-    map: HashMap<String, BTreeMap<usize, u64>>,
+    map: LineHitsMap,
     checks: &mut SourceChecks,
-) -> (HashMap<String, BTreeMap<usize, u64>>, usize, usize) {
+) -> (LineHitsMap, usize, usize, Option<u64>) {
     let report_mtime = std::fs::metadata(repo.join(artifact_rel))
         .and_then(|m| m.modified())
         .ok();
+    let modified_at_ms = report_mtime
+        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+        .and_then(|d| u64::try_from(d.as_millis()).ok());
     let mut kept = HashMap::with_capacity(map.len());
     let (mut stale, mut past_eof) = (0usize, 0usize);
     for (path, mut lines) in map {
@@ -4407,7 +4420,7 @@ fn drop_stale_and_out_of_range(
             kept.insert(path, lines);
         }
     }
-    (kept, stale, past_eof)
+    (kept, stale, past_eof, modified_at_ms)
 }
 
 #[cfg(test)]
@@ -8280,7 +8293,7 @@ mod mapping_tests {
             .unwrap()
             .set_modified(old)
             .unwrap();
-        let (kept, stale, past_eof) = drop_stale_and_out_of_range(
+        let (kept, stale, past_eof, old_mtime_ms) = drop_stale_and_out_of_range(
             repo.path(),
             "lcov.info",
             map,
@@ -8289,6 +8302,7 @@ mod mapping_tests {
         assert_eq!(stale, 2, "both sources are newer than the old report");
         assert!(kept.is_empty());
         assert_eq!(past_eof, 0);
+        assert!(old_mtime_ms.is_some());
 
         // A report newer than its sources keeps them and trims past-EOF lines.
         let mut map: HashMap<String, BTreeMap<usize, u64>> = HashMap::new();
@@ -8303,13 +8317,14 @@ mod mapping_tests {
             .unwrap()
             .set_modified(fresh)
             .unwrap();
-        let (kept, stale, past_eof) = drop_stale_and_out_of_range(
+        let (kept, stale, past_eof, fresh_mtime_ms) = drop_stale_and_out_of_range(
             repo.path(),
             "lcov.info",
             map,
             &mut budget(None, DEFAULT_MAX_SOURCE_READS),
         );
         assert_eq!((stale, past_eof), (0, 2));
+        assert!(fresh_mtime_ms > old_mtime_ms);
         assert_eq!(
             kept["src/a.rs"].keys().copied().collect::<Vec<_>>(),
             vec![1, 3]
@@ -8345,10 +8360,28 @@ mod mapping_tests {
             .unwrap();
         assert!(row.skipped, "{row:?}");
         assert_eq!(row.stale_files, 1);
+        assert!(
+            row.modified_at_ms.is_some(),
+            "artifact mtime must be exposed on scanned artifacts"
+        );
         assert_eq!(
             report.overall.lines_found, 0,
             "stale hits reached the totals"
         );
+    }
+
+    #[test]
+    fn coverage_artifact_deserializes_without_modified_at_ms() {
+        let json = r#"{
+            "path": "coverage/lcov.info",
+            "format": "lcov",
+            "family": "javascript",
+            "skipped": false,
+            "skip_reason": null,
+            "totals": { "lines_found": 10, "lines_hit": 8, "percentage": 80.0 }
+        }"#;
+        let parsed: CoverageArtifact = serde_json::from_str(json).unwrap();
+        assert_eq!(parsed.modified_at_ms, None);
     }
 
     #[test]
@@ -8558,7 +8591,7 @@ mod mapping_tests {
         map.insert("src/a.rs".into(), BTreeMap::from([(1, 1), (500, 1)]));
         map.insert("src/b.rs".into(), BTreeMap::from([(1, 1)]));
         let mut checks = budget(None, 0);
-        let (kept, stale, past_eof) =
+        let (kept, stale, past_eof, _) =
             drop_stale_and_out_of_range(repo.path(), "lcov.info", map, &mut checks);
         assert_eq!(stale, 2);
         assert!(kept.is_empty());
@@ -8576,7 +8609,7 @@ mod mapping_tests {
         map.insert("src/a.rs".into(), BTreeMap::from([(1, 1), (500, 1)]));
         map.insert("src/b.rs".into(), BTreeMap::from([(1, 1)]));
         let mut checks = budget(None, 0);
-        let (kept, stale, past_eof) =
+        let (kept, stale, past_eof, _) =
             drop_stale_and_out_of_range(repo.path(), "lcov.info", map, &mut checks);
         assert_eq!((stale, past_eof), (0, 0));
         assert_eq!(kept.len(), 2);
@@ -8834,7 +8867,7 @@ mod mapping_tests {
             "src/link.rs".into(),
             BTreeMap::from([(1, 1), (2, 1), (500, 1)]),
         );
-        let (kept, stale, past_eof) = drop_stale_and_out_of_range(
+        let (kept, stale, past_eof, _) = drop_stale_and_out_of_range(
             repo.path(),
             "lcov.info",
             map,

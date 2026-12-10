@@ -95,13 +95,26 @@
   import ListPreviewToggle from "./ListPreviewToggle.svelte";
   import { LIST_PREVIEW_ROWS, previewSlice } from "../ui/previewList";
   import CoverageAgentPrompt from "./CoverageAgentPrompt.svelte";
-  import { filterCoverageFiles, missedLineBlocks, moveMissedBlock, coverageScanReasons, coverageScanStatus, type CoverageFilter, type CoverageSort } from "../coverage/explorer";
+  import { formatRelativeTime } from "../format";
+  import {
+    artifactDroppedCounts,
+    coverageScanReasons,
+    coverageScanStatus,
+    filterCoverageFiles,
+    missedLineBlocks,
+    moveMissedBlock,
+    oldestArtifactModifiedAtMs,
+    totalStaleFiles,
+    type CoverageFilter,
+    type CoverageSort,
+  } from "../coverage/explorer";
   import { isImeComposition } from "../keyboard/imeGuard";
 
   let report: CoverageReport | null = $state(null);
   let isScanning = $state(false);
   let scanError = $state<string | null>(null);
   let selectedPath = $state<string | null>(null);
+  let selectedStaleTransition = $state(false);
   // Raw: the whole file's lines, replaced wholesale on each load.
   let sourceLines: string[] = $state.raw([]);
   let hitMap: Map<number, number> = $state(new Map());
@@ -207,7 +220,14 @@
     const wanted = selectedPath;
     const retained =
       wanted !== null && next.files.some((f) => f.path.toLowerCase() === wanted.toLowerCase());
-    if (!retained) {
+    const prevHadSelected =
+      wanted !== null &&
+      prev !== null &&
+      prev.files.some((f) => f.path.toLowerCase() === wanted.toLowerCase());
+    const staleTransition =
+      !retained && prevHadSelected && totalStaleFiles(next) > totalStaleFiles(prev);
+    selectedStaleTransition = staleTransition;
+    if (!retained && !staleTransition) {
       const first = next.files[0]?.path ?? null;
       selectedPath = first;
       // The auto-pick is a real selection: echo it into the per-repo session
@@ -439,6 +459,9 @@
     isScanning || scanError !== null
       ? []
       : coverageScanReasons(report as CoverageReport | null, coverageExclusions.length > 0),
+  );
+  let oldestArtifactModifiedAt = $derived(
+    oldestArtifactModifiedAtMs((report as CoverageReport | null)?.artifacts),
   );
   let scanStatusPartial = $derived(scanError !== null || scanReasons.length > 0);
   let scanStatusTitle = $derived(
@@ -1240,7 +1263,10 @@
   $effect(() => {
     const selected = storeSelection;
     if (selected) {
-      untrack(() => { selectedPath = selected; });
+      untrack(() => {
+        if (selected !== selectedPath) selectedStaleTransition = false;
+        selectedPath = selected;
+      });
     }
   });
 
@@ -1281,6 +1307,7 @@
       clearFileFilters();
       fileSort = "missed";
       selectedScope = false;
+      selectedStaleTransition = false;
       lastScanAt = null;
       if (!repo) {
         scanInflight?.cancel();
@@ -1429,6 +1456,7 @@
   });
 
   function selectFile(path: string) {
+    selectedStaleTransition = false;
     selectedPath = path;
     repoStore.selectFilePath(path);
   }
@@ -1519,12 +1547,21 @@
         <span class="text-meta text-warn truncate min-w-0" title={scanStatusTitle}>{scanReasons[0]}{scanReasons.length > 1 ? ` · +${scanReasons.length - 1} more` : ""}</span>
       {/if}
       <!-- Qualifies a report that was read. With nothing parsed there is no
-           artifact whose age could be unknown, and the caveat was noise. -->
+           artifact whose age could be shown, and the caveat was noise. -->
       {#if report?.artifacts.some((artifact) => !artifact.skipped)}
-        <span
-          class="text-meta text-faint shrink-0"
-          title="The scanner does not receive artifact generation timestamps or test outcomes, so it cannot say how old a report on disk is."
-        >Artifact age unknown</span>
+        {#if oldestArtifactModifiedAt !== null}
+          <span
+            class="text-meta text-faint shrink-0"
+            data-coverage-artifact-age
+            title={`Oldest coverage artifact modified on disk: ${new Date(oldestArtifactModifiedAt).toLocaleString()}. Test outcomes are not verified by the scanner.`}
+          >Artifact {formatRelativeTime(Math.floor(oldestArtifactModifiedAt / 1000))}</span>
+        {:else}
+          <span
+            class="text-meta text-faint shrink-0"
+            data-coverage-artifact-age
+            title="No artifact modification timestamps were available from disk, so the scanner can’t say how old a report is."
+          >Artifact age unknown</span>
+        {/if}
       {/if}
       {#if scanError}<button type="button" class="gp-btn shrink-0" data-size="sm" disabled={isScanning} onclick={rescan}>Try again</button>{/if}
     {/snippet}
@@ -1672,6 +1709,7 @@
       {#if stripFamilies.length > 0 || report.truncated}
       <div class="px-4 py-1.5 flex flex-wrap items-center gap-x-4 gap-y-1 min-w-0">
         {#each stripFamilies as view (view.family)}
+          {@const skipped = report.artifacts.filter((artifact) => artifact.skipped && artifact.family === view.family)}
           <div data-coverage-family={view.family} class="flex flex-wrap items-center gap-x-1.5 gap-y-1 min-w-0 max-w-full" title="{view.status.expected_formats.join(', ')} · {view.status.expected_paths.join(', ')}">
             <span class="w-2 h-2 rounded-full shrink-0" style="background-color: {view.status.color_hex}"></span>
             <span class="text-textPrimary/80 shrink-0">{view.status.languages.join(", ") || view.label}</span>
@@ -1679,6 +1717,14 @@
             {#if view.toolDetail}
               <span class="text-warn truncate min-w-0 max-w-[32rem]" data-width-cap="one truncating line of tool output beside the family label" title={view.toolDetail}>{view.toolDetail}</span>
             {/if}
+            {#each skipped as artifact, i (`${i}:${artifact.path}`)}
+              <span
+                class="text-warn truncate min-w-0 max-w-[32rem]"
+                data-width-cap="one truncating line of skipped artifact reason beside the family label"
+                data-coverage-skipped-artifact={artifact.path}
+                title={`${artifact.path}${artifact.skip_reason ? `: ${artifact.skip_reason}` : " (skipped)"}`}
+              >skipped <span class="font-mono">{artifact.path}</span>{artifact.skip_reason ? `: ${artifact.skip_reason}` : ""}</span>
+            {/each}
             {#if view.pipeline}
               <button
                 type="button"
@@ -1940,14 +1986,21 @@
       {/if}
 
       {#if report && report.artifacts.length > 0}
-        <div class="p-2 text-micro text-textMuted font-sans max-h-28 overflow-auto">
+        <div data-coverage-artifact-list class="p-2 text-micro text-textMuted font-sans max-h-28 overflow-auto space-y-1">
           {#each previewSlice(report.artifacts, artifactsExpanded, LIST_PREVIEW_ROWS) as artifact, i (`${i}:${artifact.path}`)}
-            <div class="truncate" title={artifact.skip_reason || artifact.format}>
-              {artifact.path}
-              <span class="text-faint">({artifact.format})</span>
-              {#if artifact.skipped}
-                <span class="text-warn"> skipped</span>
-              {/if}
+            {@const dropped = artifactDroppedCounts(artifact)}
+            {@const artifactTitle = [artifact.format, artifact.skip_reason, dropped.length > 0 ? `dropped from totals: ${dropped.join(", ")}` : null].filter(Boolean).join(" · ")}
+            <div data-coverage-artifact={artifact.path} class="flex flex-wrap items-center gap-x-1.5 gap-y-0.5 min-w-0" title={artifactTitle}>
+              <span class="truncate min-w-0">
+                {artifact.path}
+                <span class="text-faint">({artifact.format})</span>
+                {#if artifact.skipped}
+                  <span class="text-warn"> skipped</span>
+                {/if}
+              </span>
+              {#each dropped as badge (badge)}
+                <span class="px-1 py-px rounded bg-warn/15 text-warn tabular-nums shrink-0" data-coverage-artifact-drop>{badge}</span>
+              {/each}
             </div>
           {/each}
         </div>
@@ -1998,6 +2051,14 @@
           <div class="gp-notice text-meta" data-tone="warn" role="status">
             <TriangleAlert size={12} class="mt-px shrink-0" style="color: var(--gp-notice-ink)" />
             <div class="min-w-0 flex-1">Gutter view capped for display; totals still reflect the full file.</div>
+          </div>
+        </div>
+      {/if}
+      {#if selectedStaleTransition && !noCoverageFiles}
+        <div class="px-4 py-1.5 font-sans shrink-0">
+          <div class="gp-notice text-meta" data-tone="warn" role="status" data-coverage-stale-notice>
+            <TriangleAlert size={12} class="mt-px shrink-0" style="color: var(--gp-notice-ink)" />
+            <div class="min-w-0 flex-1">Coverage for this file may be stale — it disappeared from the report while stale files increased. Regenerate coverage and rescan.</div>
           </div>
         </div>
       {/if}
@@ -2119,13 +2180,19 @@
       {:else if selectedPath}
         <EmptyState
           icon={FileCode}
-          title={!contentError && hitMap.size === 0 ? "Not in any coverage report" : "No source available"}
+          title={!contentError && hitMap.size === 0
+            ? selectedStaleTransition
+              ? "Coverage may be stale"
+              : "Not in any coverage report"
+            : "No source available"}
           hint={contentError
             ? `The source for this path couldn't be loaded: ${contentError}`
             : hitMap.size === 0
-              ? scanTruncated
-                ? "The scan was capped, so this file's absence may be incomplete rather than a real zero."
-                : "This file was not instrumented by the coverage artifacts found in the repository."
+              ? selectedStaleTransition
+                ? "This file disappeared from coverage while stale files increased — it may have been edited after the report was written. Regenerate coverage and rescan."
+                : scanTruncated
+                  ? "The scan was capped, so this file's absence may be incomplete rather than a real zero."
+                  : "This file was not instrumented by the coverage artifacts found in the repository."
               : "The source for this path couldn't be loaded."}
         />
       {:else}

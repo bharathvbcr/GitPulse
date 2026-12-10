@@ -1,8 +1,56 @@
-import type { CoverageReport, FileCoverageSummary } from "./types";
+import type { CoverageArtifact, CoverageReport, FileCoverageSummary } from "./types";
 
 export type CoverageFilter = "all" | "missed" | "below80";
 export type CoverageSort = "path" | "missed" | "coverage";
 export interface MissedBlock { start: number; end: number }
+
+function positiveCount(value: unknown): number {
+  return typeof value === "number" && Number.isFinite(value) && value > 0 ? value : 0;
+}
+
+function sumArtifactCounts(
+  artifacts: readonly CoverageArtifact[],
+  pick: (artifact: CoverageArtifact) => unknown,
+): number {
+  return artifacts.reduce((sum, artifact) => sum + positiveCount(pick(artifact)), 0);
+}
+
+/** Total stale files dropped across all artifacts in a report. */
+export function totalStaleFiles(report: CoverageReport | null): number {
+  return report ? sumArtifactCounts(report.artifacts, a => a.stale_files) : 0;
+}
+
+/**
+ * Oldest filesystem modification timestamp (in Unix epoch ms) among non-skipped
+ * artifacts, or `null` when no non-skipped artifact carries a valid timestamp.
+ */
+export function oldestArtifactModifiedAtMs(artifacts: readonly CoverageArtifact[] | undefined): number | null {
+  if (!artifacts) return null;
+  let oldest: number | null = null;
+  for (const artifact of artifacts) {
+    if (artifact.skipped) continue;
+    const ts = artifact.modified_at_ms;
+    if (typeof ts !== "number" || !Number.isFinite(ts) || ts <= 0) continue;
+    if (oldest === null || ts < oldest) oldest = ts;
+  }
+  return oldest;
+}
+
+/**
+ * Human-readable drop summary badges for one artifact, matching the counters
+ * surfaced in plain-text coverage reports (`stale_files`, `unresolved_files`,
+ * `lines_past_eof`).
+ */
+export function artifactDroppedCounts(artifact: CoverageArtifact): string[] {
+  const dropped: string[] = [];
+  const stale = positiveCount(artifact.stale_files);
+  const unresolved = positiveCount(artifact.unresolved_files);
+  const pastEof = positiveCount(artifact.lines_past_eof);
+  if (stale > 0) dropped.push(`${stale} stale ${stale === 1 ? "file" : "files"}`);
+  if (unresolved > 0) dropped.push(`${unresolved} unresolved ${unresolved === 1 ? "file" : "files"}`);
+  if (pastEof > 0) dropped.push(`${pastEof} ${pastEof === 1 ? "line" : "lines"} past end of file`);
+  return dropped;
+}
 
 export function filterCoverageFiles(files: readonly FileCoverageSummary[], query: string, language: string, filter: CoverageFilter, sort: CoverageSort): FileCoverageSummary[] {
   const needle = query.trim().toLowerCase();
@@ -42,7 +90,7 @@ export function moveMissedBlock(blocks: readonly MissedBlock[], current: number 
 /**
  * Every reason this scan covers less than the repository, in the reader's words.
  *
- * "Partial coverage" on its own names none of the six conditions that produce
+ * "Partial coverage" on its own names none of the conditions that produce
  * it, so a header showing it could not answer the only question it raises. The
  * status below is now derived from this list rather than from a second copy of
  * the same predicates, which also fixes an over-report: a limit notice that
@@ -57,15 +105,16 @@ export function coverageScanReasons(report: CoverageReport | null, excluded: boo
     if (notice && notice.total > notice.kept) reasons.push(`only ${notice.kept} of ${notice.total} ${notice.resource} were kept`);
   }
   if (report.go_modules_partial) reasons.push("the Go module search was cut short");
-  const skipped = report.artifacts.filter(a => a.skipped).length;
-  if (skipped > 0) reasons.push(`${skipped} coverage ${skipped === 1 ? "artifact was" : "artifacts were"} skipped`);
   // Only a real positive count adds: a missing, null, NaN or negative value
   // from a malformed report must neither cancel nor hide another artifact's.
-  const unresolved = report.artifacts.reduce((sum, a) => {
-    const n = a.unresolved_files;
-    return typeof n === "number" && Number.isFinite(n) && n > 0 ? sum + n : sum;
-  }, 0);
+  const stale = sumArtifactCounts(report.artifacts, a => a.stale_files);
+  if (stale > 0) reasons.push(`${stale} stale ${stale === 1 ? "file was" : "files were"} dropped after source edits`);
+  const skipped = report.artifacts.filter(a => a.skipped).length;
+  if (skipped > 0) reasons.push(`${skipped} coverage ${skipped === 1 ? "artifact was" : "artifacts were"} skipped`);
+  const unresolved = sumArtifactCounts(report.artifacts, a => a.unresolved_files);
   if (unresolved > 0) reasons.push(`${unresolved} reported ${unresolved === 1 ? "file" : "files"} matched no file in this repository`);
+  const pastEof = sumArtifactCounts(report.artifacts, a => a.lines_past_eof);
+  if (pastEof > 0) reasons.push(`${pastEof} ${pastEof === 1 ? "line" : "lines"} past end of file ${pastEof === 1 ? "was" : "were"} dropped`);
   const missing = report.families.filter(f => !f.found);
   if (missing.length > 0) reasons.push(`no report found for ${missing.map(f => f.family).join(", ")}`);
   if (excluded) reasons.push("a command only passed with files excluded from measurement");

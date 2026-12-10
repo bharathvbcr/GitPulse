@@ -31,6 +31,8 @@ export interface CoverageArtifact {
   unresolved_files?: number;
   /** Hit lines past the end of their source file, dropped. Absent on older reports. */
   lines_past_eof?: number;
+  /** Filesystem modification timestamp of the artifact in Unix epoch milliseconds. Absent on older reports. */
+  modified_at_ms?: number | null;
 }
 
 export interface FileCoverageSummary {
