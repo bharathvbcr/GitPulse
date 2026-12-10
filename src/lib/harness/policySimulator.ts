@@ -1,5 +1,34 @@
 import { invoke } from "../ipc/invoke";
+import { isTauri } from "../platform";
 import type { PolicyStatus, PolicyVerdict } from "../stores/harnessStore";
+
+export interface ActivePolicyBundleSpec {
+  id: string;
+  name: string;
+  version: string;
+  allowed_commands: string[];
+  forbidden_changes: string[];
+  sample_commands: string[];
+  sample_paths: string[];
+}
+
+export interface ActiveBundleSignerMeta {
+  space_id?: string;
+  bundle_version?: number;
+  state_sha256?: string;
+  org_id?: string;
+  key_id?: string;
+  remote_approval?: string;
+  relay_url?: string;
+  expires_at?: number;
+}
+
+export interface ActivePolicyBundleInspector {
+  active: boolean;
+  sha256?: string;
+  bundle?: ActivePolicyBundleSpec | null;
+  signer?: ActiveBundleSignerMeta | null;
+}
 
 export interface CapabilityGrantMatch {
   grant_id: string;
@@ -95,6 +124,13 @@ export async function revokeCapabilityGrant(
   grantId: string,
 ): Promise<boolean> {
   return invoke<boolean>("cmd_revoke_capability_grant", { repoPath, grantId });
+}
+
+export async function getActivePolicyBundle(): Promise<ActivePolicyBundleInspector> {
+  if (!isTauri()) {
+    return { active: false };
+  }
+  return invoke<ActivePolicyBundleInspector>("cmd_active_policy_bundle");
 }
 
 /** Splits comma- or newline-separated glob/prefix lists cleanly. */

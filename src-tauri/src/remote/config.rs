@@ -202,6 +202,43 @@ impl OrgPolicyBundle {
     }
 }
 
+/// Unified Primary + Labs composite payload carried inside a decrypted
+/// `SealedE2EEEnvelope`. Primary extracts `relay_policy` for `wayloded --relay`
+/// without altering the existing offline [`OrgPolicyBundle`] struct.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CompositeOrgPolicyPayload {
+    #[serde(default)]
+    pub execution_policy: serde_json::Value,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub relay_policy: Option<OrgPolicyBundle>,
+}
+
+/// Extracts `relay_policy` from a composite policy bundle JSON payload.
+/// Returns `Ok(None)` when the composite payload carries only `execution_policy`.
+pub fn extract_relay_policy_from_composite(
+    json_bytes: &[u8],
+) -> Result<Option<OrgPolicyBundle>, String> {
+    let payload: CompositeOrgPolicyPayload = serde_json::from_slice(json_bytes)
+        .map_err(|e| format!("failed to parse composite policy bundle payload: {e}"))?;
+    Ok(payload.relay_policy)
+}
+
+/// Parses either a standalone offline [`OrgPolicyBundle`] JSON document or a
+/// unified [`CompositeOrgPolicyPayload`] carrying `relay_policy`.
+pub fn parse_org_policy_bundle_or_composite(json_bytes: &[u8]) -> Result<OrgPolicyBundle, String> {
+    let value: serde_json::Value = serde_json::from_slice(json_bytes)
+        .map_err(|e| format!("failed to parse policy bundle JSON: {e}"))?;
+    if value.get("execution_policy").is_some() || value.get("relay_policy").is_some() {
+        let composite: CompositeOrgPolicyPayload = serde_json::from_value(value)
+            .map_err(|e| format!("failed to parse composite policy bundle: {e}"))?;
+        return composite.relay_policy.ok_or_else(|| {
+            "composite policy bundle does not contain a relay_policy section".to_string()
+        });
+    }
+    serde_json::from_value(value)
+        .map_err(|e| format!("failed to parse offline OrgPolicyBundle: {e}"))
+}
+
 pub const REMOTE_CONFIG_SCHEMA_VERSION: u32 = 1;
 const MAX_REMOTE_CONFIG_BYTES: u64 = 1024 * 1024;
 
@@ -295,8 +332,22 @@ impl RemoteControlConfig {
                 MAX_REMOTE_CONFIG_BYTES
             ));
         }
-        let value: serde_json::Value = serde_json::from_slice(&buf)
+        let mut value: serde_json::Value = serde_json::from_slice(&buf)
             .map_err(|e| format!("failed to parse {}: {e}", path.display()))?;
+        if let Some(raw_bundle) = value.get("org_policy_bundle").cloned() {
+            if raw_bundle.is_object()
+                && (raw_bundle.get("execution_policy").is_some()
+                    || raw_bundle.get("relay_policy").is_some())
+            {
+                let extracted = raw_bundle
+                    .get("relay_policy")
+                    .cloned()
+                    .unwrap_or(serde_json::Value::Null);
+                if let Some(obj) = value.as_object_mut() {
+                    obj.insert("org_policy_bundle".to_string(), extracted);
+                }
+            }
+        }
         if let Some(raw_version) = value.get("version") {
             let Some(version) = raw_version.as_u64() else {
                 return Err(format!(

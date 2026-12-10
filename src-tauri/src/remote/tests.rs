@@ -538,6 +538,78 @@ fn an_org_policy_bundle_signed_by_a_weak_key_is_refused() {
 }
 
 #[test]
+fn composite_policy_bundle_extracts_relay_policy_without_altering_offline_struct() {
+    use super::config::{
+        extract_relay_policy_from_composite, parse_org_policy_bundle_or_composite,
+        CompositeOrgPolicyPayload,
+    };
+
+    let now = now_secs();
+    let org_sk = SigningKey::from_bytes(&[0x55; 32]);
+    let org_vk = org_sk.verifying_key();
+    let offline_bundle = OrgPolicyBundle::sign(
+        &org_sk,
+        "acme-corp",
+        Some("wss://relay.acme.internal".into()),
+        RemoteApprovalPolicy::StepUp,
+        false,
+        now - 60,
+        now + 86_400,
+        "org-key-2026",
+    );
+
+    // 1. Standalone offline OrgPolicyBundle still parses & verifies identically.
+    let offline_bytes = serde_json::to_vec(&offline_bundle).unwrap();
+    let parsed_offline = parse_org_policy_bundle_or_composite(&offline_bytes).unwrap();
+    assert_eq!(parsed_offline, offline_bundle);
+    parsed_offline.verify(&org_vk, now).unwrap();
+
+    // 2. Composite payload carrying execution_policy + relay_policy extracts relay_policy.
+    let composite = CompositeOrgPolicyPayload {
+        execution_policy: json!({
+            "id": "ent-strict",
+            "name": "Enterprise Strict",
+            "version": "1.0.0",
+            "allowed_commands": ["git status"],
+            "forbidden_changes": [".env*"]
+        }),
+        relay_policy: Some(offline_bundle.clone()),
+    };
+    let composite_bytes = serde_json::to_vec(&composite).unwrap();
+    let extracted = extract_relay_policy_from_composite(&composite_bytes)
+        .unwrap()
+        .expect("relay_policy present");
+    assert_eq!(extracted, offline_bundle);
+    extracted.verify(&org_vk, now).unwrap();
+
+    let parsed_from_composite = parse_org_policy_bundle_or_composite(&composite_bytes).unwrap();
+    assert_eq!(parsed_from_composite, offline_bundle);
+
+    // 3. RemoteControlConfig::load_from_dir seamlessly extracts relay_policy from composite JSON.
+    let dir = tempfile::tempdir().unwrap();
+    let cfg_json = json!({
+        "version": 1,
+        "tier": "enterprise",
+        "remote_control_enabled": true,
+        "org_policy_bundle": composite
+    });
+    std::fs::write(
+        dir.path().join(super::config::REMOTE_CONFIG_FILE),
+        serde_json::to_vec_pretty(&cfg_json).unwrap(),
+    )
+    .unwrap();
+    let loaded = RemoteControlConfig::load_from_dir(dir.path()).unwrap();
+    assert_eq!(loaded.org_policy_bundle.as_ref(), Some(&offline_bundle));
+    let effective = evaluate_relay_gate(&loaded, Some(&org_vk), now).unwrap();
+    assert_eq!(effective.relay_url, "wss://relay.acme.internal");
+    assert_eq!(
+        effective.remote_approval_policy,
+        RemoteApprovalPolicy::StepUp
+    );
+    assert_eq!(effective.org_id.as_deref(), Some("acme-corp"));
+}
+
+#[test]
 fn noise_ik_roundtrip_sliding_window_replay_rejection_and_backoff_bounds() {
     let now = now_secs();
     let (_, _, _, mob_x_secret, mob_cert, rev_cache) = build_verified_mobile_fixture(now, vec![]);
