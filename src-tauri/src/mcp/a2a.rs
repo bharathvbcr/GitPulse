@@ -387,6 +387,25 @@ pub(crate) fn reach_desktop_agent_deliver(
     prompt: Option<String>,
     task_id: Option<String>,
 ) -> Option<Result<Value, String>> {
+    reach_desktop_agent_deliver_with_caller(
+        repo_root, peer_id, msg_id, spawn, provider, branch, prompt, task_id, None, None, None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn reach_desktop_agent_deliver_with_caller(
+    repo_root: &str,
+    peer_id: &str,
+    msg_id: &str,
+    spawn: Option<String>,
+    provider: Option<String>,
+    branch: Option<String>,
+    prompt: Option<String>,
+    task_id: Option<String>,
+    caller_session_id: Option<String>,
+    caller_token: Option<String>,
+    external_caller_id: Option<String>,
+) -> Option<Result<Value, String>> {
     #[cfg(target_os = "macos")]
     {
         let profile = crate::browser::profile_dir()?;
@@ -401,13 +420,26 @@ pub(crate) fn reach_desktop_agent_deliver(
             branch,
             prompt,
             task_id,
+            caller_session_id,
+            caller_token,
+            external_caller_id,
         };
         Some(owner.agent_deliver(&req, Duration::from_millis(3_200)))
     }
     #[cfg(not(target_os = "macos"))]
     {
         let _ = (
-            repo_root, peer_id, msg_id, spawn, provider, branch, prompt, task_id,
+            repo_root,
+            peer_id,
+            msg_id,
+            spawn,
+            provider,
+            branch,
+            prompt,
+            task_id,
+            caller_session_id,
+            caller_token,
+            external_caller_id,
         );
         None
     }
@@ -493,16 +525,21 @@ pub(crate) fn reach_desktop_teardown(
     op: &str,
     target_id: Option<&str>,
     caller_session_id: Option<&str>,
+    caller_token: Option<&str>,
+    external_caller_id: Option<&str>,
 ) -> Option<Result<Value, String>> {
-    reach_desktop_agent_deliver(
+    reach_desktop_agent_deliver_with_caller(
         repo_root,
         op,
         target_id.unwrap_or("teardown"),
         None,
         None,
-        caller_session_id.map(str::to_string),
+        None,
         None,
         target_id.map(str::to_string),
+        caller_session_id.map(str::to_string),
+        caller_token.map(str::to_string),
+        external_caller_id.map(str::to_string),
     )
 }
 

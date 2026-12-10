@@ -722,6 +722,9 @@ pub fn serve_agent_deliver<R: tauri::Runtime>(
         branch,
         prompt,
         task_id,
+        caller_session_id,
+        caller_token,
+        external_caller_id,
         ..
     } = request
     else {
@@ -749,19 +752,43 @@ pub fn serve_agent_deliver<R: tauri::Runtime>(
         );
     }
 
+    if peer_id == "teardown:auth" {
+        let terminals = app
+            .try_state::<crate::terminal::TerminalSessions>()
+            .ok_or("terminal sessions state is unavailable")?;
+        crate::terminal::orchestrate::authorize_teardown_caller(
+            terminals.inner(),
+            repo,
+            caller_session_id.as_deref(),
+            caller_token.as_deref(),
+            external_caller_id.as_deref(),
+        )?;
+        return Ok(serde_json::json!({ "ok": true }));
+    }
+
     if peer_id == "teardown:managed" {
         let run_id = task_id
             .as_deref()
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .ok_or("managed teardown requires run_id")?;
+        let terminals = app
+            .try_state::<crate::terminal::TerminalSessions>()
+            .ok_or("terminal sessions state is unavailable")?;
+        crate::terminal::orchestrate::authorize_teardown_caller(
+            terminals.inner(),
+            repo,
+            caller_session_id.as_deref(),
+            caller_token.as_deref(),
+            external_caller_id.as_deref(),
+        )?;
         let wb = app
             .try_state::<crate::workbench::WorkbenchState>()
             .map(|s| s.inner().clone())
             .ok_or("workbench state is unavailable")?;
         wb.request(
             "runs.stop_managed",
-            &serde_json::json!({ "id": run_id }).to_string(),
+            &serde_json::json!({ "id": run_id, "repo_path": repo }).to_string(),
         )
         .map_err(|e| format!("{}: {}", e.code, e.message))?;
         return Ok(serde_json::json!({
@@ -790,7 +817,9 @@ pub fn serve_agent_deliver<R: tauri::Runtime>(
             &ui,
             repo,
             target_sid,
-            branch.as_deref(),
+            caller_session_id.as_deref(),
+            caller_token.as_deref(),
+            external_caller_id.as_deref(),
             force_busy,
         );
     }
@@ -806,7 +835,9 @@ pub fn serve_agent_deliver<R: tauri::Runtime>(
             terminals.inner(),
             &ui,
             repo,
-            branch.as_deref(),
+            caller_session_id.as_deref(),
+            caller_token.as_deref(),
+            external_caller_id.as_deref(),
             force_busy,
             dry_run,
         );
@@ -2475,6 +2506,9 @@ mod tests {
                 branch: None,
                 prompt: None,
                 task_id: None,
+                caller_session_id: None,
+                caller_token: None,
+                external_caller_id: None,
             };
             let ans = serve_agent_deliver(app.handle(), &req).expect("serve_agent_deliver");
             assert_eq!(
@@ -2803,6 +2837,9 @@ mod tests {
             branch: None,
             prompt: None,
             task_id: None,
+            caller_session_id: None,
+            caller_token: None,
+            external_caller_id: None,
         };
         let ans = serve_agent_deliver(app.handle(), &req).expect("serve_agent_deliver");
         assert_eq!(ans["delivery_outcome"], "awaiting_banner_confirm", "{ans}");
