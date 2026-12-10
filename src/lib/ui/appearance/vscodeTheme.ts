@@ -7,7 +7,14 @@
  * imported accents never masquerade as success, warning, danger, or info.
  */
 import { deriveTokens, SHIPPED_BASE_HEX, SHIPPED_CONTRAST, STATUS_HUES, type Appearance } from "../color/derive";
-import { ensureContrast, TEXT_MIN } from "../color/guard";
+import {
+  ACHROMATIC_ACCENT_CHROMA,
+  MIN_STATUS_ACCENT_SEPARATION,
+  TEXT_MIN,
+  clearHueFromAccent,
+  ensureContrast,
+  signedHueDistance,
+} from "../color/guard";
 import {
   clampToGamut,
   formatHex,
@@ -27,7 +34,12 @@ export const MAX_VSIX_ENTRIES = 256;
 export const MAX_VSIX_ENTRY_BYTES = 512 * 1024;
 export const MAX_VSCODE_COLOR_KEYS = 3000;
 export const MAX_INCLUDE_DEPTH = 4;
-export const MIN_STATUS_ACCENT_SEPARATION = 30;
+export {
+  ACHROMATIC_ACCENT_CHROMA,
+  MIN_STATUS_ACCENT_SEPARATION,
+  clearHueFromAccent,
+  signedHueDistance,
+};
 
 const ZIP_EOCD_SIG = 0x06054b50;
 const ZIP_CD_SIG = 0x02014b50;
@@ -41,7 +53,6 @@ const DEFAULT_ACCENT: Readonly<Record<Appearance, string>> = {
   dark: "#4f8cff",
   light: "#2563eb",
 };
-const ACHROMATIC_ACCENT_CHROMA = 0.04;
 
 export interface VsCodeThemeHints {
   readonly fallbackName?: string;
@@ -173,32 +184,6 @@ export function parseHexWithAlpha(raw: unknown, backdrop: Rgb): Rgb | null {
     Math.round(g * alpha + backdrop[1] * (1 - alpha)),
     Math.round(b * alpha + backdrop[2] * (1 - alpha)),
   ];
-}
-
-/**
- * Shortest angular distance in degrees between two hues in `[-180, 180)`.
- */
-export function signedHueDistance(fromHue: number, toHue: number): number {
-  const delta = normalizeHue(toHue - fromHue);
-  return delta >= 180 ? delta - 360 : delta;
-}
-
-/**
- * Rotates `statusHue` in OKLCH so it sits at least `minSeparation` degrees
- * away from vibrant accents (`accent.c >= 0.04`).
- */
-export function clearHueFromAccent(
-  statusHue: number,
-  accent: Oklch,
-  minSeparation = MIN_STATUS_ACCENT_SEPARATION,
-): number {
-  const normalized = normalizeHue(statusHue);
-  if (!Number.isFinite(accent.c) || accent.c < ACHROMATIC_ACCENT_CHROMA) return normalized;
-  const delta = signedHueDistance(accent.h, normalized);
-  if (Math.abs(delta) >= minSeparation) return normalized;
-  return delta >= 0
-    ? normalizeHue(accent.h + minSeparation)
-    : normalizeHue(accent.h - minSeparation);
 }
 
 function isPlainRecord(value: unknown): value is Record<string, unknown> {
@@ -450,7 +435,12 @@ export function importVsCodeThemeObject(
   }
 
   const derived = deriveTokens(
-    { ...validated.theme.colors, contrast: validated.theme.colors.contrast ?? SHIPPED_CONTRAST },
+    {
+      ...validated.theme.colors,
+      contrast: validated.theme.colors.contrast ?? SHIPPED_CONTRAST,
+      ...(validated.theme.syntax ? { syntax: validated.theme.syntax } : {}),
+      ...(validated.theme.ansi ? { ansi: validated.theme.ansi } : {}),
+    },
     validated.theme.appearance,
   );
   if (!derived.ok) {
@@ -459,6 +449,15 @@ export function importVsCodeThemeObject(
     const safeBaseRgb = parseHexWithAlpha(safeBaseHex, initialBackdrop) ?? initialBackdrop;
     const safeAccentFit = fitReadableColor(accentRaw, safeBaseRgb, appearance);
     const safeAccentOklch = rgbToOklch(safeAccentFit);
+    const safeAnsiEntries: Partial<Record<string, string>> = {};
+    for (const ansiKey of [
+      "black", "red", "green", "yellow", "blue", "magenta", "cyan", "white",
+      "brightBlack", "brightRed", "brightGreen", "brightYellow", "brightBlue", "brightMagenta", "brightCyan", "brightWhite",
+    ] as const) {
+      const cap = ansiKey[0].toUpperCase() + ansiKey.slice(1);
+      const rgb = pickColor(parsed.colors, [`terminal.ansi${cap}`], safeBaseRgb);
+      if (rgb) safeAnsiEntries[ansiKey] = formatHex(fitReadableColor(rgb, safeBaseRgb, appearance));
+    }
     const safeCandidate = {
       ...validated.theme,
       colors: {
@@ -470,22 +469,38 @@ export function importVsCodeThemeObject(
         danger: clearAndFitStatusColor(dangerRaw, STATUS_HUES.danger, safeAccentOklch, safeBaseRgb, appearance),
         info: clearAndFitStatusColor(infoRaw, STATUS_HUES.info, safeAccentOklch, safeBaseRgb, appearance),
       },
+      ...(Object.keys(safeAnsiEntries).length > 0 ? { ansi: safeAnsiEntries } : {}),
     };
     const rechecked = validateTheme(safeCandidate);
     if (!rechecked.ok) {
       return { ok: false, reason: "The VS Code theme colors couldn't pass contrast checks.", errors: rechecked.errors };
     }
     const rederived = deriveTokens(
-      { ...rechecked.theme.colors, contrast: rechecked.theme.colors.contrast ?? SHIPPED_CONTRAST },
+      {
+        ...rechecked.theme.colors,
+        contrast: rechecked.theme.colors.contrast ?? SHIPPED_CONTRAST,
+        ...(rechecked.theme.syntax ? { syntax: rechecked.theme.syntax } : {}),
+        ...(rechecked.theme.ansi ? { ansi: rechecked.theme.ansi } : {}),
+      },
       rechecked.theme.appearance,
     );
     if (!rederived.ok) {
       return { ok: false, reason: "The VS Code theme colors couldn't pass contrast checks.", errors: [] };
     }
-    return { ok: true, theme: rechecked.theme, ignoredKeys: [] };
+    return {
+      ok: true,
+      theme: rechecked.theme,
+      ignoredKeys: [],
+      adjustedKeys: rederived.report.filter((entry) => entry.adjusted).map((entry) => entry.key),
+    };
   }
 
-  return { ok: true, theme: validated.theme, ignoredKeys: [] };
+  return {
+    ok: true,
+    theme: validated.theme,
+    ignoredKeys: [],
+    adjustedKeys: derived.report.filter((entry) => entry.adjusted).map((entry) => entry.key),
+  };
 }
 
 interface ZipEntry {

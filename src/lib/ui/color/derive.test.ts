@@ -13,7 +13,7 @@ import {
   type DeriveInputs,
   type TokenKey,
 } from "./derive";
-import { NON_TEXT_MIN, TEXT_MIN } from "./guard";
+import { MIN_STATUS_ACCENT_SEPARATION, NON_TEXT_MIN, TEXT_MIN, signedHueDistance } from "./guard";
 import { contrastRatio, formatHex, parseHex, rgbToOklch, type Rgb } from "./oklch";
 
 const css = readFileSync(new URL("../../../app.css", import.meta.url), "utf8");
@@ -250,6 +250,56 @@ describe("derive: accent and overrides", () => {
     const { tokens } = derive("dark", { base: "#1a0f14" });
     const base = rgbToOklch(parseHex("#1a0f14") as Rgb);
     expect(Math.abs(rgbToOklch(triplet(tokens["--c-surface"])).h - base.h)).toBeLessThan(15);
+  });
+
+  it("clears colliding status hues >= 30 degrees away from vibrant accents while keeping 4.5:1 contrast", () => {
+    const result = derive("dark", {
+      accent: "#ff5c6c",
+      danger: "#ff6670",
+      ok: "#ff5a60",
+    });
+    const accentLch = rgbToOklch(triplet(result.tokens["--c-accent"]));
+    for (const key of ["--c-ok", "--c-warn", "--c-danger", "--c-info"] as const) {
+      const statusRgb = triplet(result.tokens[key]);
+      const sep = Math.abs(signedHueDistance(accentLch.h, rgbToOklch(statusRgb).h));
+      expect(sep, key).toBeGreaterThanOrEqual(MIN_STATUS_ACCENT_SEPARATION);
+      expect(contrastRatio(statusRgb, triplet(result.tokens["--c-surface-hover"])), key).toBeGreaterThanOrEqual(TEXT_MIN);
+    }
+    expect(result.report.find((e) => e.key === "--c-danger")?.adjusted).toBe(true);
+    expect(result.report.find((e) => e.key === "--c-ok")?.adjusted).toBe(true);
+  });
+
+  it("leaves status hues alone when the accent is achromatic", () => {
+    const result = derive("dark", { accent: "#d4d4d8" });
+    for (const role of ["ok", "warn", "danger", "info"] as const) {
+      const lch = rgbToOklch(triplet(result.tokens[`--c-${role}` as TokenKey]));
+      const diff = Math.abs(signedHueDistance(STATUS_HUES[role], lch.h));
+      expect(diff, role).toBeLessThan(4);
+    }
+  });
+
+  it("guards custom ANSI overrides against --c-bg and --c-surface to TEXT_MIN and rejects unfixable ones", () => {
+    const guarded = derive("dark", {
+      ansi: {
+        blue: "#2e4170",
+        brightGreen: "#86efac",
+      },
+    });
+    const bg = triplet(guarded.tokens["--c-bg"]);
+    const surface = triplet(guarded.tokens["--c-surface"]);
+    expect(guarded.ansi["--gp-ansi-blue"]).toBeDefined();
+    expect(guarded.ansi["--gp-ansi-blue"]).not.toBe("#2e4170");
+    const blueRgb = parseHex(guarded.ansi["--gp-ansi-blue"])!;
+    expect(contrastRatio(blueRgb, bg)).toBeGreaterThanOrEqual(TEXT_MIN);
+    expect(contrastRatio(blueRgb, surface)).toBeGreaterThanOrEqual(TEXT_MIN);
+    expect(guarded.report.find((e) => e.key === "--gp-ansi-blue")?.adjusted).toBe(true);
+    expect(guarded.report.find((e) => e.key === "--gp-ansi-bright-green")?.adjusted).toBe(false);
+
+    const refused = deriveTokens(inputsFor("dark", { ansi: { black: "#000000" } }), "dark");
+    expect(refused.ok).toBe(false);
+    if (!refused.ok) {
+      expect(refused.failures.some((f) => f.key === "--gp-ansi-black")).toBe(true);
+    }
   });
 });
 

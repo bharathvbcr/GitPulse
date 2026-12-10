@@ -8,6 +8,7 @@ import {
   SHIPPED_CONTRAST,
   SHIPPED_SYNTAX,
   SYNTAX_KEYS,
+  SYNTAX_MIN,
   deriveTokens,
   type Appearance,
   type DeriveInputs,
@@ -142,5 +143,51 @@ describe("syntax colours under a custom palette", () => {
         }
       }
     }
+  });
+
+  it("guards custom syntax overrides across all 12 code backgrounds to SYNTAX_MIN (4.55:1)", () => {
+    const result = deriveTokens(
+      {
+        base: SHIPPED_BASE_HEX.dark,
+        accent: "#809eff",
+        contrast: SHIPPED_CONTRAST,
+        syntax: {
+          keyword: "#4b4068", // too dark over dark surfaces & tints
+          string: "#2f6b4b", // low-contrast green
+        },
+      },
+      "dark",
+    );
+    expect(result.ok).toBe(true);
+    if (!result.ok) return;
+    const backgrounds = codeBackgrounds(result.tokens);
+    expect(backgrounds).toHaveLength(12);
+    for (const key of ["--c-syntax-keyword", "--c-syntax-string"] as const) {
+      const colour = rgbFunction(result.syntax[key]);
+      for (const bg of backgrounds) {
+        expect(contrastRatio(colour, bg), key).toBeGreaterThanOrEqual(TEXT_MIN);
+      }
+      const entry = result.report.find((item) => item.key === key);
+      expect(entry?.adjusted, key).toBe(true);
+      expect(entry?.ratio ?? 0).toBeGreaterThanOrEqual(SYNTAX_MIN);
+    }
+  });
+
+  it("refuses an unfixable custom syntax override and names its token key", () => {
+    const result = deriveTokens(
+      {
+        base: SHIPPED_BASE_HEX.dark,
+        accent: "#809eff",
+        contrast: SHIPPED_CONTRAST,
+        syntax: { keyword: "#000000" },
+      },
+      "dark",
+    );
+    expect(result.ok).toBe(false);
+    if (result.ok) return;
+    const failure = result.failures.find((item) => item.key === "--c-syntax-keyword");
+    expect(failure).toBeDefined();
+    expect(failure?.minimum).toBe(SYNTAX_MIN);
+    expect(failure?.ratio).toBeLessThan(SYNTAX_MIN);
   });
 });

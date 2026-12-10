@@ -11,7 +11,7 @@
  * Export builds the file from the preferences in force and runs it back through
  * the same validator, so what is written is exactly what an import accepts.
  */
-import { SHIPPED_BASE_HEX, SHIPPED_CONTRAST, type Appearance } from "../color/derive";
+import { SHIPPED_BASE_HEX, SHIPPED_CONTRAST, deriveTokens, type Appearance } from "../color/derive";
 import { formatHex } from "../color/oklch";
 import {
   FIELD_GAIN,
@@ -19,6 +19,7 @@ import {
   SHIPPED_RADIUS_SCALE,
   resolveAccent,
   rotateHueHex,
+  themeInputs,
   type AppearancePrefs,
 } from "./apply";
 import { DEFAULT_ACCENT } from "../accents";
@@ -45,8 +46,32 @@ const SYSTEM_UI = "system-ui";
 const SYSTEM_MONO = "ui-monospace";
 
 export type ThemeImport =
-  | { readonly ok: true; readonly theme: GitPulseTheme; readonly ignoredKeys: readonly string[] }
+  | {
+      readonly ok: true;
+      readonly theme: GitPulseTheme;
+      readonly ignoredKeys: readonly string[];
+      readonly adjustedKeys?: readonly string[];
+    }
   | { readonly ok: false; readonly reason: string; readonly errors: readonly ThemeError[] };
+
+const STATUS_TOKEN_KEYS: ReadonlySet<string> = new Set(["--c-ok", "--c-warn", "--c-danger", "--c-info"]);
+
+/** Summarises syntax, ANSI, or status colour adjustments made by `deriveTokens()` for import status copy. */
+export function describeAdjustedColors(adjustedKeys?: readonly string[]): string {
+  if (!adjustedKeys || adjustedKeys.length === 0) return "";
+  const categories: string[] = [];
+  if (adjustedKeys.some((key) => key.startsWith("--c-syntax-"))) categories.push("syntax");
+  if (adjustedKeys.some((key) => key.startsWith("--gp-ansi-"))) categories.push("ANSI");
+  if (adjustedKeys.some((key) => STATUS_TOKEN_KEYS.has(key))) categories.push("status");
+  if (categories.length === 0) return "";
+  const list =
+    categories.length === 1
+      ? categories[0]
+      : categories.length === 2
+        ? `${categories[0]} and ${categories[1]}`
+        : `${categories.slice(0, -1).join(", ")}, and ${categories[categories.length - 1]}`;
+  return ` Adjusted ${list} colors for contrast and readability.`;
+}
 
 /** Parses and validates theme file text (`gitpulse-theme/1` or VS Code JSON/JSONC). Never throws. */
 export function importThemeText(text: string): ThemeImport {
@@ -98,13 +123,38 @@ export function importThemeText(text: string): ThemeImport {
     return { ok: false, reason: "The file isn't valid JSON.", errors: [] };
   }
   const checked = validateTheme(parsed);
-  if (checked.ok) return { ok: true, theme: checked.theme, ignoredKeys: checked.ignoredKeys };
-  const first = checked.errors.slice(0, 3).map((error) => `${error.path} ${error.message}`);
-  const more = checked.errors.length - first.length;
+  if (!checked.ok) {
+    const first = checked.errors.slice(0, 3).map((error) => `${error.path} ${error.message}`);
+    const more = checked.errors.length - first.length;
+    return {
+      ok: false,
+      reason: `${first.join("; ")}${more > 0 ? `; and ${more} more` : ""}.`,
+      errors: checked.errors,
+    };
+  }
+  const derived = deriveTokens(themeInputs(checked.theme), checked.theme.appearance);
+  if (!derived.ok) {
+    const errors: ThemeError[] = derived.failures.map((failure) => ({
+      path: failure.key,
+      message:
+        failure.ratio === undefined
+          ? failure.message
+          : `reaches ${failure.ratio.toFixed(1)}:1 of ${failure.minimum}:1`,
+    }));
+    const first = errors.slice(0, 3).map((error) => `${error.path} ${error.message}`);
+    const more = errors.length - first.length;
+    return {
+      ok: false,
+      reason: `${first.join("; ")}${more > 0 ? `; and ${more} more` : ""}.`,
+      errors,
+    };
+  }
+  const adjustedKeys = derived.report.filter((entry) => entry.adjusted).map((entry) => entry.key);
   return {
-    ok: false,
-    reason: `${first.join("; ")}${more > 0 ? `; and ${more} more` : ""}.`,
-    errors: checked.errors,
+    ok: true,
+    theme: checked.theme,
+    ignoredKeys: checked.ignoredKeys,
+    adjustedKeys,
   };
 }
 
