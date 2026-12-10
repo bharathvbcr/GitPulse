@@ -16,6 +16,7 @@ import {
   type NativeLifecycleSheetOutcome,
   type NativeSteeringSheetOutcome,
   type NativeWorkspaceTxSheetOutcome,
+  type NativeStopSheetOutcome,
 } from "@waylode/crypto";
 import {
   ControlPlaneClient,
@@ -42,6 +43,8 @@ import {
   type SessionSnapshot,
   type SignedApprovalDecision,
   type SignedWorkspaceTxCommit,
+  type SessionStopMode,
+  type SessionStopReq,
   type SteeringConfirmReq,
   type SteeringConfirmResp,
   type SteeringPreviewReq,
@@ -267,6 +270,11 @@ export interface ControlPlaneContextValue {
     sheet: NativeSteeringSheetOutcome;
     receipt?: SteeringConfirmResp;
   }>;
+  readonly launchNativeStopConfirmSheet: (
+    session: SessionSnapshot,
+    mode: SessionStopMode,
+  ) => Promise<{ sheet: NativeStopSheetOutcome }>;
+  readonly requestSessionStop: (req: SessionStopReq) => void;
   readonly previewSteering: (req: SteeringPreviewReq) => Promise<SteeringPreviewResp>;
   readonly confirmSteering: (req: SteeringConfirmReq) => Promise<SteeringConfirmResp>;
   readonly subscribePtySession: (sessionKey: string, maxSnapshotBytes?: number) => void;
@@ -842,6 +850,28 @@ export function ControlPlaneProvider({
         }
         return { sheet };
       },
+      async launchNativeStopConfirmSheet(session: SessionSnapshot, mode: SessionStopMode) {
+        const requestId = `stop-${Date.now()}-${Math.random().toString(36).slice(2, 10)}`;
+        const sheet = await WaylodeCrypto.presentStopConfirmSheet({
+          host_id: session.host_id ?? "local-host",
+          session_key: session.session_key,
+          request_id: requestId,
+          mode,
+          repo_label: session.repo_label,
+          session_title: session.title,
+          harness_label: session.harness,
+        });
+        if (sheet.status === "signed" && sheet.signed_stop) {
+          client.requestSessionStop({
+            request_id: requestId,
+            session_key: session.session_key,
+            mode,
+            signed: sheet.signed_stop,
+          });
+        }
+        return { sheet };
+      },
+      requestSessionStop: (req) => client.requestSessionStop(req),
       previewSteering: (req) => client.previewSteering(req),
       confirmSteering: (req) => client.confirmSteering(req),
       subscribePtySession: (sessionKey, maxSnapshotBytes) =>

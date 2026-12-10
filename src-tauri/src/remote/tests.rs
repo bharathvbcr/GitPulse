@@ -4091,3 +4091,322 @@ async fn relay_control_socket_roundtrip_status_grant_revoke_and_shutdown() {
         .expect("watch ok");
     assert!(*shutdown_rx.borrow());
 }
+
+#[test]
+fn spend_hydration_populates_snapshot_and_tracks_deltas_and_breaker_trips() {
+    use super::tunnel::{
+        build_breaker_attention_wake_push, hydrate_session_spend, CapabilitySet,
+        InboxSnapshotProvider, SessionSnapshot, SpendBreakerState, SpendDeltaTracker,
+        SpendHydratingSnapshotProvider, StaticInboxSnapshotProvider, StopChannel, WakePushKind,
+    };
+    use crate::insights::spend::{
+        SessionSpendRow, SpendBreakerConfig, SpendBreakerStatus, SpendSummary,
+    };
+
+    let make_session = |key: &str, provider_id: Option<&str>| SessionSnapshot {
+        session_key: key.to_string(),
+        repo_path: "/repo/waylode".to_string(),
+        repo_label: "waylode".to_string(),
+        worktree_path: "/repo/waylode".to_string(),
+        branch: Some("main".to_string()),
+        harness: "codex".to_string(),
+        title: "Codex Worker".to_string(),
+        presence: "live".to_string(),
+        fully_idle: false,
+        provider_session_id: provider_id.map(str::to_string),
+        attention: None,
+        attention_detail: None,
+        capabilities: CapabilitySet {
+            harness: "codex".to_string(),
+            approval_channel: ApprovalChannel::CodexAppServer,
+            supports_remote_approval: true,
+            supports_active_steering: true,
+            supports_idle_wake: true,
+            ungated: false,
+            queued_steering_ttl_sec: None,
+            pty_input_enabled: false,
+            supports_remote_stop: true,
+            stop_channel: Some(StopChannel::CodexTurnInterrupt),
+        },
+        active_subagents: vec![],
+        pending_approval_ids: vec![],
+        dirty_files: Some(1),
+        workspace_summary: None,
+        spend: None,
+        updated_at_ms: 1_800_000_000_000,
+    };
+
+    let make_summary = |cost_nano: u64,
+                        daily_nano: u64,
+                        session_tripped: bool,
+                        daily_tripped: bool| SpendSummary {
+        repo_path: "/repo/waylode".to_string(),
+        period_ym: "2026-12".to_string(),
+        pricing_source: "embedded".to_string(),
+        today_cost_usd: (daily_nano as f64) / 1e9,
+        today_cost_nano_usd: daily_nano,
+        month_cost_usd: (daily_nano as f64) / 1e9,
+        month_cost_nano_usd: daily_nano,
+        total_input_tokens: 100_000,
+        total_output_tokens: 20_000,
+        total_cache_read_tokens: 10_000,
+        total_cache_creation_tokens: 2_000,
+        today_input_tokens: 100_000,
+        today_output_tokens: 20_000,
+        today_cache_read_tokens: 10_000,
+        today_cache_creation_tokens: 2_000,
+        recent_audit_events: vec![],
+        sessions: vec![SessionSpendRow {
+            session_id: "thread-abc".to_string(),
+            agent_kind: "codex".to_string(),
+            model: "gpt-5-codex".to_string(),
+            input_tokens: 100_000,
+            output_tokens: 20_000,
+            cache_read_tokens: 10_000,
+            cache_creation_tokens: 2_000,
+            cost_usd: (cost_nano as f64) / 1e9,
+            cost_nano_usd: cost_nano,
+            tripped: session_tripped,
+            last_activity_ts: String::new(),
+            last_turn_context_tokens: 0,
+        }],
+        breakers: SpendBreakerConfig {
+            enabled: true,
+            daily_cap_usd: Some(25.0),
+            session_cap_usd: Some(5.0),
+            active_waivers: vec![],
+        },
+        breaker_status: SpendBreakerStatus {
+            armed: true,
+            tripped: session_tripped || daily_tripped,
+            daily_tripped,
+            tripped_sessions: if session_tripped {
+                vec!["thread-abc".to_string()]
+            } else {
+                vec![]
+            },
+            reason: if daily_tripped {
+                Some("Daily AI spend cap reached ($25.00 / $25.00).".to_string())
+            } else if session_tripped {
+                Some("1 session(s) reached the $5.00 per-session runaway cap.".to_string())
+            } else {
+                None
+            },
+            waived: false,
+            daily_waived: false,
+            waived_sessions: vec![],
+            active_waivers: vec![],
+            effective_daily_cap_usd: None,
+        },
+    };
+
+    // 1. SpendHydratingSnapshotProvider hydrates spend on `sessions()`.
+    let base_provider = StaticInboxSnapshotProvider::with_sessions(
+        vec![],
+        vec![make_session("codex:1", Some("thread-abc"))],
+    );
+    let summary_ok = make_summary(1_000_000_000, 2_000_000_000, false, false);
+    let hydrating =
+        SpendHydratingSnapshotProvider::new(base_provider, move |_| Some(summary_ok.clone()));
+    let hydrated_sessions = hydrating.sessions();
+    assert_eq!(hydrated_sessions.len(), 1);
+    let spend = hydrated_sessions[0].spend.as_ref().expect("spend hydrated");
+    assert_eq!(spend.cost_nano_usd, 1_000_000_000);
+    assert_eq!(spend.daily_cost_nano_usd, 2_000_000_000);
+    assert_eq!(spend.session_cap_nano_usd, Some(5_000_000_000));
+    assert_eq!(spend.daily_cap_nano_usd, Some(25_000_000_000));
+    assert_eq!(spend.breaker_state, SpendBreakerState::Ok);
+    assert_eq!(spend.model.as_deref(), Some("gpt-5-codex"));
+
+    // 2. SpendDeltaTracker suppresses small noise below threshold, emits on threshold or state change.
+    let mut tracker = SpendDeltaTracker::new(50_000_000); // $0.05
+    let mut s = hydrated_sessions[0].clone();
+    let first = tracker.evaluate(&s).expect("initial snapshot emits delta");
+    assert!(first.emit_delta);
+    assert!(!first.emit_attention_wake_push);
+
+    // +$0.01 (below $0.05 threshold, same breaker state) -> suppressed
+    hydrate_session_spend(
+        &mut s,
+        &make_summary(1_010_000_000, 2_010_000_000, false, false),
+    );
+    assert!(tracker.evaluate(&s).is_none());
+
+    // +$0.10 -> crosses threshold, emits delta without wake push
+    hydrate_session_spend(
+        &mut s,
+        &make_summary(1_100_000_000, 2_100_000_000, false, false),
+    );
+    let sig = tracker.evaluate(&s).expect("threshold crossed");
+    assert!(sig.emit_delta);
+    assert!(!sig.emit_attention_wake_push);
+    assert_eq!(sig.breaker_state, SpendBreakerState::Ok);
+
+    // 80% of $5.00 cap ($4.10) -> transitions to Warning
+    hydrate_session_spend(
+        &mut s,
+        &make_summary(4_100_000_000, 4_100_000_000, false, false),
+    );
+    let warn_sig = tracker.evaluate(&s).expect("warning transition");
+    assert_eq!(warn_sig.breaker_state, SpendBreakerState::Warning);
+    assert!(!warn_sig.emit_attention_wake_push);
+
+    // Session cap reached ($5.05) -> transitions to TrippedSession + attention wake push
+    hydrate_session_spend(
+        &mut s,
+        &make_summary(5_050_000_000, 5_050_000_000, true, false),
+    );
+    let trip_sig = tracker.evaluate(&s).expect("tripped_session transition");
+    assert_eq!(trip_sig.breaker_state, SpendBreakerState::TrippedSession);
+    assert!(trip_sig.emit_attention_wake_push);
+
+    // Daily cap reached ($25.50) -> transitions to TrippedDaily + attention wake push
+    hydrate_session_spend(
+        &mut s,
+        &make_summary(5_050_000_000, 25_500_000_000, true, true),
+    );
+    let daily_sig = tracker.evaluate(&s).expect("tripped_daily transition");
+    assert_eq!(daily_sig.breaker_state, SpendBreakerState::TrippedDaily);
+    assert!(daily_sig.emit_attention_wake_push);
+
+    let wake = build_breaker_attention_wake_push("host-mac-1", 42, 1_800_000_300, None);
+    assert_eq!(wake.kind, WakePushKind::Attention);
+    assert_eq!(wake.stream_seq, 42);
+}
+
+#[tokio::test]
+async fn stop_ingress_gate_verifies_signed_stops_and_fails_closed() {
+    use super::tunnel::{
+        RemoteStopTarget, SessionStopMode, SessionStopOutcome, SessionStopReq, StopIngressGate,
+    };
+    use waylode_protocol::crypto::sign_session_stop_software;
+
+    let now = now_secs();
+    let (id_seed, _, mob_p256_secret, _, mob_cert, rev_cache) =
+        build_verified_mobile_fixture(now, vec![]);
+    let gate = StopIngressGate::new("host-mac-1");
+
+    // 1. Unsigned request fails closed with Rejected before touching target.
+    let unsigned_req = SessionStopReq {
+        request_id: "stop-unsigned".into(),
+        session_key: "codex:1".into(),
+        mode: SessionStopMode::InterruptTurn,
+        signed: None,
+    };
+    let ack = gate
+        .handle_stop_request(&unsigned_req, Some(&mob_cert), &rev_cache, None, now)
+        .await;
+    assert_eq!(ack.outcome, SessionStopOutcome::Rejected);
+
+    // 2. Valid hardware-signed request against an observe-only / unsupported session returns Unsupported.
+    let signed_unsupported = sign_session_stop_software(
+        &mob_p256_secret,
+        "mob-iphone-1",
+        "host-mac-1",
+        "obs:1",
+        "stop-obs-1",
+        SessionStopMode::StopSession,
+        "nonce-obs-1",
+        now - 5,
+        now + 120,
+    )
+    .unwrap();
+    let unsupported_req = SessionStopReq {
+        request_id: "stop-obs-1".into(),
+        session_key: "obs:1".into(),
+        mode: SessionStopMode::StopSession,
+        signed: Some(signed_unsupported),
+    };
+    let obs_target = RemoteStopTarget::Unsupported {
+        reason: "Observe-only session has no desktop control handle.".into(),
+    };
+    let ack = gate
+        .handle_stop_request(
+            &unsupported_req,
+            Some(&mob_cert),
+            &rev_cache,
+            Some(&obs_target),
+            now,
+        )
+        .await;
+    assert_eq!(ack.outcome, SessionStopOutcome::Unsupported);
+
+    // 3. Replaying the exact same nonce fails closed with Rejected.
+    let replay_ack = gate
+        .handle_stop_request(
+            &unsupported_req,
+            Some(&mob_cert),
+            &rev_cache,
+            Some(&obs_target),
+            now,
+        )
+        .await;
+    assert_eq!(replay_ack.outcome, SessionStopOutcome::Rejected);
+
+    // 4. Expired signed stop fails closed with Rejected.
+    let expired_signed = sign_session_stop_software(
+        &mob_p256_secret,
+        "mob-iphone-1",
+        "host-mac-1",
+        "codex:1",
+        "stop-exp-1",
+        SessionStopMode::InterruptTurn,
+        "nonce-exp-1",
+        now - 300,
+        now - 10,
+    )
+    .unwrap();
+    let expired_req = SessionStopReq {
+        request_id: "stop-exp-1".into(),
+        session_key: "codex:1".into(),
+        mode: SessionStopMode::InterruptTurn,
+        signed: Some(expired_signed),
+    };
+    let exp_ack = gate
+        .handle_stop_request(&expired_req, Some(&mob_cert), &rev_cache, None, now)
+        .await;
+    assert_eq!(exp_ack.outcome, SessionStopOutcome::Rejected);
+
+    // 5. Revoked mobile device fails closed with Revoked.
+    let revoked_list = issue_revocation_list(
+        &id_seed,
+        2,
+        now - 30,
+        now + 3_600,
+        vec!["mob-iphone-1".into()],
+    )
+    .unwrap();
+    let mut revoked_cache = RevocationCache::new(
+        ed25519_public_from_secret(&id_seed),
+        Duration::from_secs(300),
+    );
+    revoked_cache.update(revoked_list, now).unwrap();
+    let rev_signed = sign_session_stop_software(
+        &mob_p256_secret,
+        "mob-iphone-1",
+        "host-mac-1",
+        "codex:1",
+        "stop-rev-1",
+        SessionStopMode::StopSession,
+        "nonce-rev-1",
+        now - 5,
+        now + 120,
+    )
+    .unwrap();
+    let rev_req = SessionStopReq {
+        request_id: "stop-rev-1".into(),
+        session_key: "codex:1".into(),
+        mode: SessionStopMode::StopSession,
+        signed: Some(rev_signed),
+    };
+    let rev_ack = gate
+        .handle_stop_request(&rev_req, Some(&mob_cert), &revoked_cache, None, now)
+        .await;
+    assert_eq!(rev_ack.outcome, SessionStopOutcome::Revoked);
+
+    // 6. Stale revocation cache fails closed with Rejected.
+    let stale_ack = gate
+        .handle_stop_request(&rev_req, Some(&mob_cert), &rev_cache, None, now + 4_000)
+        .await;
+    assert_eq!(stale_ack.outcome, SessionStopOutcome::Rejected);
+}

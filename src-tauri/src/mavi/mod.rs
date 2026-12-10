@@ -121,6 +121,32 @@ impl MaviState {
             .cloned()
             .collect()
     }
+
+    /// Interrupts the running turn of a Mavi session for verified remote stop routing.
+    ///
+    /// Returns `Ok(true)` if the interrupt signal was sent, `Ok(false)` if the session
+    /// has already exited, or `Err` if the session is unknown or signaling failed.
+    pub(crate) fn interrupt_session(&self, id: &str) -> Result<bool, String> {
+        let session = self.get(id).map_err(|e| e.message().to_string())?;
+        if session.has_exited() {
+            return Ok(false);
+        }
+        session.interrupt()?;
+        Ok(true)
+    }
+
+    /// Stops a Mavi session's agent process for verified remote stop routing.
+    ///
+    /// Returns `Ok(true)` if stop was initiated, `Ok(false)` if the session has already
+    /// exited, or `Err` if the session is unknown.
+    pub(crate) fn stop_session(&self, id: &str) -> Result<bool, String> {
+        let session = self.get(id).map_err(|e| e.message().to_string())?;
+        if session.has_exited() {
+            return Ok(false);
+        }
+        session.stop();
+        Ok(true)
+    }
 }
 
 /// Stops every agent. Called when the app exits, so no agent outlives it:

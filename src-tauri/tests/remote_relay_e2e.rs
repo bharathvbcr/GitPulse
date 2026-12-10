@@ -1169,11 +1169,14 @@ async fn live_relay_free_gate_pro_noise_ik_approvals_steering_and_4003_revocatio
             ungated: false,
             queued_steering_ttl_sec: None,
             pty_input_enabled: false,
+            supports_remote_stop: false,
+            stop_channel: None,
         },
         active_subagents: Vec::new(),
         pending_approval_ids: vec![wire_ticket.ticket_id.clone()],
         dirty_files: Some(1),
         workspace_summary: None,
+        spend: None,
         updated_at_ms: now_unix_ms(),
     };
 

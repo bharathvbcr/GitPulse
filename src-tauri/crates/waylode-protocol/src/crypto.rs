@@ -20,15 +20,16 @@
 //!   ChaCha20-Poly1305 + host Ed25519 signature) for metadata-free APNs/FCM NSE wake pushes.
 
 use crate::canonical::{
-    approval_signing_bytes, hex_encode, lifecycle_signing_bytes, steering_signing_bytes,
-    steering_text_sha256_hex, validate_non_empty_id, validate_sha256_hex,
+    approval_signing_bytes, hex_encode, lifecycle_signing_bytes, session_stop_signing_bytes,
+    steering_signing_bytes, steering_text_sha256_hex, validate_non_empty_id, validate_sha256_hex,
     workspace_tx_signing_bytes,
 };
 use crate::error::{ProtocolError, Result};
 use crate::wire::{
-    AgentLifecycleAction, ApprovalDecisionKind, DeviceCertificate, DeviceKind,
-    SignedAgentLifecycle, SignedApprovalDecision, SignedRevocationList, SignedSteeringConfirm,
-    SignedWorkspaceTxCommit, CLOCK_SKEW_SECS, MAX_CERT_TTL_SECS, MAX_PREVIEW_CT_BYTES,
+    AgentLifecycleAction, ApprovalDecisionKind, DeviceCertificate, DeviceKind, SessionStopMode,
+    SignedAgentLifecycle, SignedApprovalDecision, SignedRevocationList, SignedSessionStop,
+    SignedSteeringConfirm, SignedWorkspaceTxCommit, CLOCK_SKEW_SECS, MAX_CERT_TTL_SECS,
+    MAX_PREVIEW_CT_BYTES,
 };
 use base64::engine::general_purpose::STANDARD;
 use base64::Engine;
@@ -1047,6 +1048,152 @@ pub fn sign_workspace_tx_commit_software(
         tx_id: tx_id.to_string(),
         session_key: session_key.to_string(),
         plan_sha256: plan_sha256.to_string(),
+        nonce: nonce.to_string(),
+        issued_at,
+        expires_at,
+        device_id: device_id.to_string(),
+        sig_p256_der_b64: STANDARD.encode(sig.as_bytes()),
+    })
+}
+
+// ---------------------------------------------------------------------------
+// P-256 Hardware Session Stop Verification
+// ---------------------------------------------------------------------------
+
+/// Verifies a [`SignedSessionStop`] end-to-end before a host interrupts or stops a
+/// remote session:
+/// 1. Verifies `signer_cert` chains to the Keychain-pinned `identity_pub_ed25519`,
+///    is unexpired, within `<= 30 day` TTL, and satisfies `revocation_policy` (mandatory).
+/// 2. Verifies `signer_cert.device_id == signed.device_id` and extracts `approval_pub_p256`.
+/// 3. Verifies exact binding to `(expected_host_id, expected_session_key,
+///    expected_request_id, expected_mode)`.
+/// 4. Enforces `signed` time validity (`issued_at <= now + skew`, `now < expires_at`).
+/// 5. Verifies the ASN.1 DER ECDSA-P256-SHA256 signature over [`session_stop_signing_bytes`].
+#[allow(clippy::too_many_arguments)]
+pub fn verify_session_stop(
+    signed: &SignedSessionStop,
+    signer_cert: &DeviceCertificate,
+    identity_pub_ed25519: &[u8; 32],
+    expected_host_id: &str,
+    expected_session_key: &str,
+    expected_request_id: &str,
+    expected_mode: SessionStopMode,
+    revocation_policy: RevocationPolicy<'_>,
+    now_sec: i64,
+) -> Result<SessionStopMode> {
+    verify_device_certificate(
+        signer_cert,
+        identity_pub_ed25519,
+        revocation_policy,
+        now_sec,
+    )?;
+
+    if signer_cert.device_id != signed.device_id {
+        return Err(ProtocolError::BindingMismatch(
+            "session_stop.device_id does not match DeviceCertificate.device_id".to_string(),
+        ));
+    }
+    if signed.host_id != expected_host_id {
+        return Err(ProtocolError::BindingMismatch(
+            "session_stop.host_id mismatch".to_string(),
+        ));
+    }
+    if signed.session_key != expected_session_key {
+        return Err(ProtocolError::BindingMismatch(
+            "session_stop.session_key mismatch".to_string(),
+        ));
+    }
+    if signed.request_id != expected_request_id {
+        return Err(ProtocolError::BindingMismatch(
+            "session_stop.request_id mismatch".to_string(),
+        ));
+    }
+    if signed.mode != expected_mode {
+        return Err(ProtocolError::BindingMismatch(
+            "session_stop.mode mismatch".to_string(),
+        ));
+    }
+    if signed.expires_at <= signed.issued_at || now_sec >= signed.expires_at {
+        return Err(ProtocolError::Expired("session stop".to_string()));
+    }
+    if signed.issued_at > now_sec.saturating_add(CLOCK_SKEW_SECS) {
+        return Err(ProtocolError::NotYetValid("session stop".to_string()));
+    }
+
+    let p256_b64 = signer_cert
+        .approval_pub_p256_b64
+        .as_deref()
+        .ok_or_else(|| {
+            ProtocolError::BindingMismatch(
+                "signer DeviceCertificate has no enrolled P-256 approval key".to_string(),
+            )
+        })?;
+    let p256_sec1 = STANDARD
+        .decode(p256_b64)
+        .map_err(|_| ProtocolError::Malformed("approval_pub_p256_b64".to_string()))?;
+    let p256_vk = P256VerifyingKey::from_sec1_bytes(&p256_sec1)
+        .map_err(|_| ProtocolError::Malformed("invalid SEC1 P-256 public key".to_string()))?;
+
+    let sig_der_bytes = STANDARD
+        .decode(&signed.sig_p256_der_b64)
+        .map_err(|_| ProtocolError::Malformed("sig_p256_der_b64".to_string()))?;
+    let der_sig = DerSignature::from_bytes(&sig_der_bytes)
+        .map_err(|_| ProtocolError::Malformed("invalid ASN.1 DER P-256 signature".to_string()))?;
+
+    let signing_bytes = session_stop_signing_bytes(
+        &signed.host_id,
+        &signed.session_key,
+        &signed.request_id,
+        signed.mode,
+        &signed.nonce,
+        signed.issued_at,
+        signed.expires_at,
+    )?;
+
+    p256_vk
+        .verify(&signing_bytes, &der_sig)
+        .map_err(|_| ProtocolError::BadSignature("P-256 session stop".to_string()))?;
+
+    Ok(signed.mode)
+}
+
+/// Software P-256 signing helper for deterministic session stop tests.
+///
+/// Production mobile apps MUST sign inside Secure Enclave / StrongBox using
+/// [`session_stop_signing_bytes`] and never export raw P-256 private keys.
+#[allow(clippy::too_many_arguments)]
+pub fn sign_session_stop_software(
+    p256_secret_scalar: &[u8; 32],
+    device_id: &str,
+    host_id: &str,
+    session_key: &str,
+    request_id: &str,
+    mode: SessionStopMode,
+    nonce: &str,
+    issued_at: i64,
+    expires_at: i64,
+) -> Result<SignedSessionStop> {
+    use p256::ecdsa::signature::Signer as P256Signer;
+    use p256::ecdsa::SigningKey as P256SigningKey;
+
+    validate_non_empty_id(device_id, "device_id", 64)?;
+    let signing_bytes = session_stop_signing_bytes(
+        host_id,
+        session_key,
+        request_id,
+        mode,
+        nonce,
+        issued_at,
+        expires_at,
+    )?;
+    let sk = P256SigningKey::from_bytes(p256_secret_scalar.into())
+        .map_err(|_| ProtocolError::InvalidInput("invalid P-256 secret scalar".to_string()))?;
+    let sig: DerSignature = sk.sign(&signing_bytes);
+    Ok(SignedSessionStop {
+        host_id: host_id.to_string(),
+        session_key: session_key.to_string(),
+        request_id: request_id.to_string(),
+        mode,
         nonce: nonce.to_string(),
         issued_at,
         expires_at,

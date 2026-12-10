@@ -16,7 +16,8 @@
 
 use crate::error::{ProtocolError, Result};
 use crate::wire::{
-    AgentLifecycleAction, ApprovalDecisionKind, WorkspacePlannedStep, WorkspaceRecipeKind,
+    AgentLifecycleAction, ApprovalDecisionKind, SessionStopMode, WorkspacePlannedStep,
+    WorkspaceRecipeKind,
 };
 use serde_json::Value;
 use sha2::{Digest, Sha256};
@@ -75,6 +76,9 @@ pub const AGENT_LIFECYCLE_SIGNING_DOMAIN: &[u8] = b"gitpulse-lifecycle/v1\n";
 /// Domain prefix prepended to canonical JSON before P-256 signing/verification of
 /// every `SignedWorkspaceTxCommit`.
 pub const WORKSPACE_TX_SIGNING_DOMAIN: &[u8] = b"gitpulse-workspace-tx/v1\n";
+/// Domain prefix prepended to canonical JSON before P-256 signing/verification of
+/// every `SignedSessionStop`.
+pub const SESSION_STOP_SIGNING_DOMAIN: &[u8] = b"gitpulse-session-stop/v1\n";
 
 /// Maximum nesting depth accepted during canonicalization to prevent stack abuse.
 const MAX_JSON_DEPTH: usize = 64;
@@ -658,6 +662,57 @@ pub fn workspace_tx_signing_bytes(
     let canonical = canonical_json_bytes(&Value::Object(map))?;
     let mut out = Vec::with_capacity(WORKSPACE_TX_SIGNING_DOMAIN.len() + canonical.len());
     out.extend_from_slice(WORKSPACE_TX_SIGNING_DOMAIN);
+    out.extend_from_slice(&canonical);
+    Ok(out)
+}
+
+/// Builds the exact domain-separated bytes signed by the mobile hardware P-256 key
+/// for a [`crate::wire::SignedSessionStop`]:
+///
+/// ```text
+/// gitpulse-session-stop/v1\n{"expires_at":...,"host_id":...,"issued_at":...,"mode":...,"nonce":...,"request_id":...,"session_key":...}
+/// ```
+#[allow(clippy::too_many_arguments)]
+pub fn session_stop_signing_bytes(
+    host_id: &str,
+    session_key: &str,
+    request_id: &str,
+    mode: SessionStopMode,
+    nonce: &str,
+    issued_at: i64,
+    expires_at: i64,
+) -> Result<Vec<u8>> {
+    validate_non_empty_id(host_id, "host_id", 128)?;
+    validate_non_empty_id(session_key, "session_key", 128)?;
+    validate_non_empty_id(request_id, "request_id", 128)?;
+    validate_non_empty_id(nonce, "nonce", 128)?;
+    if expires_at <= issued_at {
+        return Err(ProtocolError::InvalidInput(
+            "expires_at must be strictly greater than issued_at".to_string(),
+        ));
+    }
+
+    let mut map = serde_json::Map::with_capacity(7);
+    map.insert("expires_at".to_string(), Value::from(expires_at));
+    map.insert("host_id".to_string(), Value::String(host_id.to_string()));
+    map.insert("issued_at".to_string(), Value::from(issued_at));
+    map.insert(
+        "mode".to_string(),
+        Value::String(mode.as_wire_str().to_string()),
+    );
+    map.insert("nonce".to_string(), Value::String(nonce.to_string()));
+    map.insert(
+        "request_id".to_string(),
+        Value::String(request_id.to_string()),
+    );
+    map.insert(
+        "session_key".to_string(),
+        Value::String(session_key.to_string()),
+    );
+
+    let canonical = canonical_json_bytes(&Value::Object(map))?;
+    let mut out = Vec::with_capacity(SESSION_STOP_SIGNING_DOMAIN.len() + canonical.len());
+    out.extend_from_slice(SESSION_STOP_SIGNING_DOMAIN);
     out.extend_from_slice(&canonical);
     Ok(out)
 }

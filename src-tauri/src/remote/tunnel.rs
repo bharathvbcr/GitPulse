@@ -6,6 +6,11 @@
 //! `waylode-protocol` crate (Opus R1/R2/R6, #20, #23, #31).
 
 use crate::alerts::approval_broker::ApprovalTicketSummary;
+use crate::insights::spend::{
+    SessionSpendRow, SpendBreakerConfig, SpendBreakerStatus, SpendSummary,
+};
+use crate::mavi::MaviState;
+use crate::remote::codex_app_server::CodexAppServerClient;
 use crate::remote::config::{KeychainStatus, REMOTE_APPROVAL_STATE_FILE};
 use crate::remote::pty_gate::{BoundedNonceSet, MAX_USED_NONCES};
 use crate::remote::revocations::{RevocationCache, TrustAnchorError, TrustAnchorProvider};
@@ -25,22 +30,24 @@ pub use waylode_protocol::canonical::{
 };
 pub use waylode_protocol::crypto::{
     seal_preview, sign_relay_request, verify_agent_lifecycle, verify_approval_decision,
-    verify_steering_confirm, verify_workspace_tx_commit, EpochHandshakeReplayGuard, NoiseHandshake,
-    RelayAuthHeaders, RevocationPolicy, TunnelSession, DEVICE_HEADER, NOISE_PARAMS,
-    REPLAY_WINDOW_SIZE, SIGNATURE_HEADER, TIMESTAMP_HEADER,
+    verify_session_stop, verify_steering_confirm, verify_workspace_tx_commit,
+    EpochHandshakeReplayGuard, NoiseHandshake, RelayAuthHeaders, RevocationPolicy, TunnelSession,
+    DEVICE_HEADER, NOISE_PARAMS, REPLAY_WINDOW_SIZE, SIGNATURE_HEADER, TIMESTAMP_HEADER,
 };
 pub use waylode_protocol::wire::{
     bound_inbox_snapshot_sessions, AgentLifecycleAction, AgentLifecycleReq, AgentLifecycleResp,
     AgentLifecycleStatus, ApprovalChannel, ApprovalDecisionKind, ApprovalOutcome,
     ApprovalResolvedEvent, ApprovalTicket, BlastRadiusSummary, CapabilitySet, ControlPlaneEvent,
     DeviceCertificate, DiffHunkFile, FrameClass, OuterFrame, SessionDiffReq, SessionDiffResp,
-    SessionSnapshot, SignedAgentLifecycle, SignedApprovalDecision, SignedSteeringConfirm,
-    SignedWorkspaceTxCommit, SubagentSummary, WakePushFrame, WakePushKind, WorkspaceFileSummary,
-    WorkspaceInspectReq, WorkspaceInspectionPayload, WorkspacePlannedStep, WorkspaceRecipeKind,
-    WorkspaceStepKind, WorkspaceStepReceipt, WorkspaceStepStatus, WorkspaceStreamAck,
-    WorkspaceStreamChunk, WorkspaceStreamKind, WorkspaceSummary, WorkspaceTxOutcome,
-    WorkspaceTxPlan, WorkspaceTxPlanReq, WorkspaceTxResult, GPTF_VERSION, MAX_CONTROL_FRAME_BYTES,
-    MAX_PREVIEW_CT_BYTES, MAX_PTY_FRAME_BYTES, MAX_WORKSPACE_FRAME_BYTES,
+    SessionSnapshot, SessionSpendSnapshot, SessionStopAck, SessionStopMode, SessionStopOutcome,
+    SessionStopReq, SignedAgentLifecycle, SignedApprovalDecision, SignedSessionStop,
+    SignedSteeringConfirm, SignedWorkspaceTxCommit, SpendBreakerState, StopChannel,
+    SubagentSummary, WakePushFrame, WakePushKind, WorkspaceFileSummary, WorkspaceInspectReq,
+    WorkspaceInspectionPayload, WorkspacePlannedStep, WorkspaceRecipeKind, WorkspaceStepKind,
+    WorkspaceStepReceipt, WorkspaceStepStatus, WorkspaceStreamAck, WorkspaceStreamChunk,
+    WorkspaceStreamKind, WorkspaceSummary, WorkspaceTxOutcome, WorkspaceTxPlan, WorkspaceTxPlanReq,
+    WorkspaceTxResult, GPTF_VERSION, MAX_CONTROL_FRAME_BYTES, MAX_PREVIEW_CT_BYTES,
+    MAX_PTY_FRAME_BYTES, MAX_WORKSPACE_FRAME_BYTES,
 };
 use waylode_protocol::ProtocolError;
 
@@ -258,6 +265,499 @@ impl SteeringIngressGate {
                 reason: err.to_string(),
             },
         }
+    }
+}
+
+/// Verified remote stop authorization produced by [`StopIngressGate`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VerifiedSessionStop {
+    pub device_id: String,
+    pub request_id: String,
+    pub session_key: String,
+    pub mode: SessionStopMode,
+}
+
+/// Concrete desktop control handle targeted by a verified [`SessionStopReq`].
+///
+/// Standalone remote stop commands route strictly to structured harness stop APIs
+/// (`CodexAppServerClient::turn_interrupt` or `MaviState::{interrupt_session, stop_session}`)
+/// and never bypass `pty.input` RCE consent boundaries.
+pub enum RemoteStopTarget {
+    /// Active Codex app-server thread/turn controlled via `turn/interrupt`.
+    Codex {
+        client: Arc<CodexAppServerClient>,
+        thread_id: String,
+        turn_id: Option<String>,
+    },
+    /// Hosted Mavi session controlled via `MaviSession::interrupt` / `MaviSession::stop`.
+    Mavi {
+        state: MaviState,
+        session_id: String,
+    },
+    /// Observe-only or ungated session with no desktop control handle.
+    Unsupported { reason: String },
+}
+
+/// Host-side remote session stop ingress verifier mirroring [`SteeringIngressGate`].
+///
+/// Enforces hardware P-256 signature verification, `DeviceCertificate` chain and
+/// expiry validation, mandatory non-stale `RevocationCache` (`RevocationPolicy::Enforced`),
+/// and single-use nonce replay protection before any running session handle is touched.
+pub struct StopIngressGate {
+    host_id: String,
+    used_nonces: Mutex<BoundedNonceSet>,
+}
+
+impl StopIngressGate {
+    pub fn new(host_id: impl Into<String>) -> Self {
+        Self {
+            host_id: host_id.into(),
+            used_nonces: Mutex::new(BoundedNonceSet::with_capacity(MAX_USED_NONCES)),
+        }
+    }
+
+    /// Strictly verifies a remote [`SignedSessionStop`] via `waylode-protocol`
+    /// with a mandatory non-stale [`RevocationCache`] and single-use nonce tracking.
+    #[allow(clippy::too_many_arguments)]
+    pub fn verify_strict(
+        &self,
+        signed: &SignedSessionStop,
+        expected_session_key: &str,
+        expected_request_id: &str,
+        expected_mode: SessionStopMode,
+        device_cert: &DeviceCertificate,
+        revocations: &RevocationCache,
+        now_secs: i64,
+    ) -> Result<VerifiedSessionStop, ProtocolError> {
+        let policy = revocations.enforced_policy(now_secs)?;
+        let verified_mode = verify_session_stop(
+            signed,
+            device_cert,
+            revocations.identity_pub_ed25519(),
+            &self.host_id,
+            expected_session_key,
+            expected_request_id,
+            expected_mode,
+            policy,
+            now_secs,
+        )?;
+
+        // Commit nonce only after P-256 + cert + revocation verification succeeds.
+        let mut nonces = self
+            .used_nonces
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if !nonces.insert(signed.nonce.clone()) {
+            return Err(ProtocolError::ReplayDetected {
+                got: 0,
+                high_water: 0,
+            });
+        }
+
+        Ok(VerifiedSessionStop {
+            device_id: signed.device_id.clone(),
+            request_id: signed.request_id.clone(),
+            session_key: signed.session_key.clone(),
+            mode: verified_mode,
+        })
+    }
+
+    /// Verifies an inbound [`SessionStopReq`] fail-closed, returning either the
+    /// verified authorization or a ready-to-send [`SessionStopAck`] (`rejected` / `revoked`).
+    pub fn verify_request(
+        &self,
+        req: &SessionStopReq,
+        device_cert: Option<&DeviceCertificate>,
+        revocations: &RevocationCache,
+        now_secs: i64,
+    ) -> Result<VerifiedSessionStop, SessionStopAck> {
+        let reject = |outcome: SessionStopOutcome, reason: String| SessionStopAck {
+            request_id: req.request_id.clone(),
+            session_key: req.session_key.clone(),
+            mode: req.mode,
+            outcome,
+            reason: Some(reason),
+            resolved_at: now_secs,
+        };
+
+        let Some(signed) = req.signed.as_ref() else {
+            return Err(reject(
+                SessionStopOutcome::Rejected,
+                "missing SignedSessionStop envelope".to_string(),
+            ));
+        };
+        let Some(cert) = device_cert else {
+            return Err(reject(
+                SessionStopOutcome::Rejected,
+                "missing signer device certificate".to_string(),
+            ));
+        };
+
+        self.verify_strict(
+            signed,
+            &req.session_key,
+            &req.request_id,
+            req.mode,
+            cert,
+            revocations,
+            now_secs,
+        )
+        .map_err(|err| {
+            let outcome = match err {
+                ProtocolError::Revoked(_) => SessionStopOutcome::Revoked,
+                _ => SessionStopOutcome::Rejected,
+            };
+            reject(outcome, err.to_string())
+        })
+    }
+
+    /// Verifies `req` fail-closed and, only if cryptographic + revocation + nonce
+    /// checks succeed, routes the stop to `target` and returns a [`SessionStopAck`].
+    pub async fn handle_stop_request(
+        &self,
+        req: &SessionStopReq,
+        device_cert: Option<&DeviceCertificate>,
+        revocations: &RevocationCache,
+        target: Option<&RemoteStopTarget>,
+        now_secs: i64,
+    ) -> SessionStopAck {
+        if let Err(ack) = self.verify_request(req, device_cert, revocations, now_secs) {
+            return ack;
+        }
+
+        let Some(target) = target else {
+            return SessionStopAck {
+                request_id: req.request_id.clone(),
+                session_key: req.session_key.clone(),
+                mode: req.mode,
+                outcome: SessionStopOutcome::Unsupported,
+                reason: Some("Desktop has no remote stop control handle for this session.".into()),
+                resolved_at: now_secs,
+            };
+        };
+
+        execute_verified_stop(target, req, now_secs).await
+    }
+}
+
+async fn execute_verified_stop(
+    target: &RemoteStopTarget,
+    req: &SessionStopReq,
+    now_secs: i64,
+) -> SessionStopAck {
+    match target {
+        RemoteStopTarget::Codex {
+            client,
+            thread_id,
+            turn_id,
+        } => {
+            let Some(active_turn_id) = turn_id.as_deref().filter(|s| !s.is_empty()) else {
+                return SessionStopAck {
+                    request_id: req.request_id.clone(),
+                    session_key: req.session_key.clone(),
+                    mode: req.mode,
+                    outcome: SessionStopOutcome::AlreadyIdle,
+                    reason: Some("Codex thread has no active turn to interrupt.".into()),
+                    resolved_at: now_secs,
+                };
+            };
+            match client.turn_interrupt(thread_id, active_turn_id).await {
+                Ok(_) => SessionStopAck {
+                    request_id: req.request_id.clone(),
+                    session_key: req.session_key.clone(),
+                    mode: req.mode,
+                    outcome: match req.mode {
+                        SessionStopMode::InterruptTurn => SessionStopOutcome::Interrupted,
+                        SessionStopMode::StopSession => SessionStopOutcome::Stopped,
+                    },
+                    reason: None,
+                    resolved_at: now_secs,
+                },
+                Err(err) => SessionStopAck {
+                    request_id: req.request_id.clone(),
+                    session_key: req.session_key.clone(),
+                    mode: req.mode,
+                    outcome: SessionStopOutcome::Rejected,
+                    reason: Some(format!("codex turn_interrupt failed: {err}")),
+                    resolved_at: now_secs,
+                },
+            }
+        }
+        RemoteStopTarget::Mavi { state, session_id } => {
+            let res = match req.mode {
+                SessionStopMode::InterruptTurn => state.interrupt_session(session_id),
+                SessionStopMode::StopSession => state.stop_session(session_id),
+            };
+            match res {
+                Ok(true) => SessionStopAck {
+                    request_id: req.request_id.clone(),
+                    session_key: req.session_key.clone(),
+                    mode: req.mode,
+                    outcome: match req.mode {
+                        SessionStopMode::InterruptTurn => SessionStopOutcome::Interrupted,
+                        SessionStopMode::StopSession => SessionStopOutcome::Stopped,
+                    },
+                    reason: None,
+                    resolved_at: now_secs,
+                },
+                Ok(false) => SessionStopAck {
+                    request_id: req.request_id.clone(),
+                    session_key: req.session_key.clone(),
+                    mode: req.mode,
+                    outcome: SessionStopOutcome::AlreadyIdle,
+                    reason: Some("Mavi session has already exited.".into()),
+                    resolved_at: now_secs,
+                },
+                Err(err) => SessionStopAck {
+                    request_id: req.request_id.clone(),
+                    session_key: req.session_key.clone(),
+                    mode: req.mode,
+                    outcome: SessionStopOutcome::Rejected,
+                    reason: Some(err),
+                    resolved_at: now_secs,
+                },
+            }
+        }
+        RemoteStopTarget::Unsupported { reason } => SessionStopAck {
+            request_id: req.request_id.clone(),
+            session_key: req.session_key.clone(),
+            mode: req.mode,
+            outcome: SessionStopOutcome::Unsupported,
+            reason: Some(reason.clone()),
+            resolved_at: now_secs,
+        },
+    }
+}
+
+/// Default spend change threshold (`$0.05` in nano-USD) that triggers a `SessionDelta`.
+pub const DEFAULT_SPEND_DELTA_THRESHOLD_NANO_USD: u64 = 50_000_000;
+
+/// Fraction of a configured cap (80% in basis points) at which breaker state enters `Warning`.
+pub const SPEND_WARNING_RATIO_BPS: u64 = 8_000;
+
+const NANO_PER_USD_F64: f64 = 1_000_000_000.0;
+
+/// Converts an optional positive USD cap into nano-USD (`USD * 1e9`).
+pub fn usd_cap_to_nano_usd(cap_usd: Option<f64>) -> Option<u64> {
+    let cap = cap_usd?;
+    if !cap.is_finite() || cap <= 0.0 {
+        return None;
+    }
+    Some((cap * NANO_PER_USD_F64).round().clamp(1.0, u64::MAX as f64) as u64)
+}
+
+/// Derives a wire [`SessionSpendSnapshot`] from host spend telemetry (`insights::spend`).
+pub fn build_session_spend_snapshot(
+    row: Option<&SessionSpendRow>,
+    daily_cost_nano_usd: u64,
+    breakers: &SpendBreakerConfig,
+    breaker_status: &SpendBreakerStatus,
+) -> SessionSpendSnapshot {
+    // Temporary waivers (`insights::spend` breaker waivers) raise the effective daily
+    // cap and exempt waived sessions; mirror that so mobile never shows a waived
+    // session or day as tripped.
+    let daily_cap_nano_usd = if breakers.enabled {
+        usd_cap_to_nano_usd(
+            breaker_status
+                .effective_daily_cap_usd
+                .or(breakers.daily_cap_usd),
+        )
+    } else {
+        None
+    };
+    let session_cap_nano_usd = if breakers.enabled {
+        usd_cap_to_nano_usd(breakers.session_cap_usd)
+    } else {
+        None
+    };
+
+    let cost_nano_usd = row.map_or(0, |r| r.cost_nano_usd);
+    let session_tripped = breakers.enabled
+        && row.is_some_and(|r| {
+            r.tripped
+                || breaker_status.tripped_sessions.contains(&r.session_id)
+                || (!breaker_status.waived_sessions.contains(&r.session_id)
+                    && session_cap_nano_usd.is_some_and(|cap| r.cost_nano_usd >= cap))
+        });
+    let daily_tripped = breakers.enabled
+        && (breaker_status.daily_tripped
+            || (!breaker_status.daily_waived
+                && daily_cap_nano_usd.is_some_and(|cap| daily_cost_nano_usd >= cap)));
+
+    let approaching = |cost: u64, cap: Option<u64>| -> bool {
+        cap.is_some_and(|c| {
+            c > 0
+                && u128::from(cost).saturating_mul(10_000)
+                    >= u128::from(c).saturating_mul(u128::from(SPEND_WARNING_RATIO_BPS))
+        })
+    };
+
+    let (breaker_state, breaker_reason) = if daily_tripped {
+        (
+            SpendBreakerState::TrippedDaily,
+            breaker_status.reason.clone().or_else(|| {
+                breakers
+                    .daily_cap_usd
+                    .map(|cap| format!("Daily AI spend cap reached (${cap:.2})."))
+            }),
+        )
+    } else if session_tripped {
+        (
+            SpendBreakerState::TrippedSession,
+            breaker_status.reason.clone().or_else(|| {
+                breakers
+                    .session_cap_usd
+                    .map(|cap| format!("Session reached the ${cap:.2} per-session spend cap."))
+            }),
+        )
+    } else if breakers.enabled
+        && (approaching(cost_nano_usd, session_cap_nano_usd)
+            || approaching(daily_cost_nano_usd, daily_cap_nano_usd))
+    {
+        (
+            SpendBreakerState::Warning,
+            Some("Approaching configured spend circuit-breaker cap.".to_string()),
+        )
+    } else {
+        (SpendBreakerState::Ok, None)
+    };
+
+    SessionSpendSnapshot {
+        cost_nano_usd,
+        input_tokens: row.map_or(0, |r| r.input_tokens),
+        output_tokens: row.map_or(0, |r| r.output_tokens),
+        cache_read_tokens: row.map_or(0, |r| r.cache_read_tokens),
+        cache_creation_tokens: row.map_or(0, |r| r.cache_creation_tokens),
+        daily_cost_nano_usd,
+        daily_cap_nano_usd,
+        session_cap_nano_usd,
+        breaker_state,
+        breaker_reason,
+        model: row.and_then(|r| {
+            let trimmed = r.model.trim();
+            if trimmed.is_empty() {
+                None
+            } else {
+                Some(trimmed.to_string())
+            }
+        }),
+    }
+}
+
+/// Hydrates `session.spend` from a [`SpendSummary`] by matching `provider_session_id`
+/// or `session_key` against `summary.sessions`.
+pub fn hydrate_session_spend(session: &mut SessionSnapshot, summary: &SpendSummary) {
+    let matched_row = summary.sessions.iter().find(|row| {
+        session
+            .provider_session_id
+            .as_deref()
+            .is_some_and(|pid| pid == row.session_id)
+            || row.session_id == session.session_key
+    });
+    session.spend = Some(build_session_spend_snapshot(
+        matched_row,
+        summary.today_cost_nano_usd,
+        &summary.breakers,
+        &summary.breaker_status,
+    ));
+}
+
+/// Hydrates `spend` on every [`SessionSnapshot`] in `sessions`.
+pub fn hydrate_sessions_spend(sessions: &mut [SessionSnapshot], summary: &SpendSummary) {
+    for session in sessions {
+        hydrate_session_spend(session, summary);
+    }
+}
+
+/// Decision returned by [`SpendDeltaTracker::evaluate`] when session spend updates.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SpendDeltaSignal {
+    /// True when the host should broadcast a `ControlPlaneEvent::SessionDelta`.
+    pub emit_delta: bool,
+    /// True when the breaker newly entered a tripped state and warrants a `WakePushKind::Attention` push.
+    pub emit_attention_wake_push: bool,
+    /// Current breaker state observed on the session.
+    pub breaker_state: SpendBreakerState,
+}
+
+/// Tracks per-session reported spend and breaker state so the host emits
+/// `SessionDelta` only when breaker state changes or spend crosses a threshold.
+#[derive(Debug, Clone)]
+pub struct SpendDeltaTracker {
+    threshold_nano_usd: u64,
+    last_reported: HashMap<String, (u64, SpendBreakerState)>,
+}
+
+impl Default for SpendDeltaTracker {
+    fn default() -> Self {
+        Self::new(DEFAULT_SPEND_DELTA_THRESHOLD_NANO_USD)
+    }
+}
+
+impl SpendDeltaTracker {
+    pub fn new(threshold_nano_usd: u64) -> Self {
+        Self {
+            threshold_nano_usd: threshold_nano_usd.max(1),
+            last_reported: HashMap::new(),
+        }
+    }
+
+    /// Evaluates whether `session` should trigger a `SessionDelta` and/or an
+    /// attention wake push, updating the tracker's baseline when emitted.
+    pub fn evaluate(&mut self, session: &SessionSnapshot) -> Option<SpendDeltaSignal> {
+        let spend = session.spend.as_ref()?;
+        let is_tripped = matches!(
+            spend.breaker_state,
+            SpendBreakerState::TrippedSession | SpendBreakerState::TrippedDaily
+        );
+        match self.last_reported.get(&session.session_key).copied() {
+            None => {
+                self.last_reported.insert(
+                    session.session_key.clone(),
+                    (spend.cost_nano_usd, spend.breaker_state),
+                );
+                Some(SpendDeltaSignal {
+                    emit_delta: true,
+                    emit_attention_wake_push: is_tripped,
+                    breaker_state: spend.breaker_state,
+                })
+            }
+            Some((prev_cost, prev_state)) => {
+                let state_changed = prev_state != spend.breaker_state;
+                let crossed_threshold =
+                    spend.cost_nano_usd.saturating_sub(prev_cost) >= self.threshold_nano_usd;
+                if !state_changed && !crossed_threshold {
+                    return None;
+                }
+                let newly_tripped = is_tripped && state_changed;
+                self.last_reported.insert(
+                    session.session_key.clone(),
+                    (spend.cost_nano_usd, spend.breaker_state),
+                );
+                Some(SpendDeltaSignal {
+                    emit_delta: true,
+                    emit_attention_wake_push: newly_tripped,
+                    breaker_state: spend.breaker_state,
+                })
+            }
+        }
+    }
+}
+
+/// Builds a metadata-free `WakePushKind::Attention` wake push when a spend circuit breaker trips.
+pub fn build_breaker_attention_wake_push(
+    host_device: impl Into<String>,
+    stream_seq: u64,
+    expires_at: i64,
+    preview_ct_b64: Option<String>,
+) -> WakePushFrame {
+    WakePushFrame {
+        v: GPTF_VERSION,
+        kind: WakePushKind::Attention,
+        host_device: host_device.into(),
+        stream_seq,
+        expires_at,
+        preview_ct_b64,
     }
 }
 
@@ -904,16 +1404,25 @@ pub trait InboxSnapshotProvider: Send + Sync {
     }
 }
 
-/// Thread-safe snapshot provider backed by an in-memory ticket list.
+/// Thread-safe snapshot provider backed by in-memory ticket and session lists.
 #[derive(Debug, Default)]
 pub struct StaticInboxSnapshotProvider {
     tickets: Mutex<Vec<ApprovalTicket>>,
+    sessions: Mutex<Vec<SessionSnapshot>>,
 }
 
 impl StaticInboxSnapshotProvider {
     pub fn new(tickets: Vec<ApprovalTicket>) -> Self {
         Self {
             tickets: Mutex::new(tickets),
+            sessions: Mutex::new(Vec::new()),
+        }
+    }
+
+    pub fn with_sessions(tickets: Vec<ApprovalTicket>, sessions: Vec<SessionSnapshot>) -> Self {
+        Self {
+            tickets: Mutex::new(tickets),
+            sessions: Mutex::new(sessions),
         }
     }
 
@@ -922,11 +1431,72 @@ impl StaticInboxSnapshotProvider {
             *guard = next;
         }
     }
+
+    pub fn set_sessions(&self, next: Vec<SessionSnapshot>) {
+        if let Ok(mut guard) = self.sessions.lock() {
+            *guard = next;
+        }
+    }
+
+    /// Hydrates `spend` across all stored sessions from the given [`SpendSummary`].
+    pub fn hydrate_spend(&self, summary: &SpendSummary) {
+        if let Ok(mut guard) = self.sessions.lock() {
+            hydrate_sessions_spend(&mut guard, summary);
+        }
+    }
 }
 
 impl InboxSnapshotProvider for StaticInboxSnapshotProvider {
     fn open_approvals(&self) -> Vec<ApprovalTicket> {
         self.tickets.lock().map(|g| g.clone()).unwrap_or_default()
+    }
+
+    fn sessions(&self) -> Vec<SessionSnapshot> {
+        self.sessions.lock().map(|g| g.clone()).unwrap_or_default()
+    }
+}
+
+/// Decorates any [`InboxSnapshotProvider`] by hydrating [`SessionSnapshot::spend`]
+/// from a live [`SpendSummary`] supplier on every snapshot read.
+pub struct SpendHydratingSnapshotProvider<P, F> {
+    inner: P,
+    spend_for_repo: F,
+}
+
+impl<P, F> SpendHydratingSnapshotProvider<P, F>
+where
+    P: InboxSnapshotProvider,
+    F: Fn(&str) -> Option<SpendSummary> + Send + Sync,
+{
+    pub fn new(inner: P, spend_for_repo: F) -> Self {
+        Self {
+            inner,
+            spend_for_repo,
+        }
+    }
+}
+
+impl<P, F> InboxSnapshotProvider for SpendHydratingSnapshotProvider<P, F>
+where
+    P: InboxSnapshotProvider,
+    F: Fn(&str) -> Option<SpendSummary> + Send + Sync,
+{
+    fn open_approvals(&self) -> Vec<ApprovalTicket> {
+        self.inner.open_approvals()
+    }
+
+    fn sessions(&self) -> Vec<SessionSnapshot> {
+        let mut sessions = self.inner.sessions();
+        let mut cache: HashMap<String, Option<SpendSummary>> = HashMap::new();
+        for session in &mut sessions {
+            let summary = cache
+                .entry(session.repo_path.clone())
+                .or_insert_with(|| (self.spend_for_repo)(&session.repo_path));
+            if let Some(summary) = summary.as_ref() {
+                hydrate_session_spend(session, summary);
+            }
+        }
+        sessions
     }
 }
 
@@ -1667,6 +2237,39 @@ where
             .send(Message::Text(text.into()))
             .await
             .map_err(|e| format!("send inbox_snapshot: {e}"))?;
+    }
+    Ok(())
+}
+
+/// Broadcasts an incremental [`ControlPlaneEvent::SessionDelta`] to all active paired mobile sessions.
+pub async fn emit_session_delta<S, E>(
+    ws_sink: &mut S,
+    host_device_id: &str,
+    session: SessionSnapshot,
+    noise_mgr: &Arc<Mutex<HostNoiseManager>>,
+) -> Result<(), String>
+where
+    S: futures_util::Sink<Message, Error = E> + Unpin,
+    E: std::fmt::Display,
+{
+    let frames = {
+        let mut mgr = noise_mgr
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let delta = ControlPlaneEvent::SessionDelta {
+            host_id: host_device_id.to_string(),
+            session,
+        };
+        mgr.broadcast_event(FrameClass::Control, 300, &delta)
+            .map_err(|e| e.to_string())?
+    };
+
+    for frame in frames {
+        let text = serde_json::to_string(&frame).map_err(|e| e.to_string())?;
+        ws_sink
+            .send(Message::Text(text.into()))
+            .await
+            .map_err(|e| format!("send session_delta: {e}"))?;
     }
     Ok(())
 }

@@ -16,6 +16,7 @@ import {
   TicketExpiryBadge,
 } from "@/components/FreshnessBanner";
 import { ProbeGapCard } from "@/components/ProbeGapCard";
+import { SessionSpendBadge } from "@/components/SessionSpendBadge";
 import { SubagentTree } from "@/components/SubagentTree";
 import { formatDirtyFilesBadge } from "@/inbox/filterSessions";
 import {
@@ -138,6 +139,19 @@ export default function UnifiedInboxScreen() {
               />
             </View>
             <Text style={styles.bannerMsg}>{banners[0].message}</Text>
+            {banners[0].session_key && (
+              <Pressable
+                style={styles.bannerLink}
+                onPress={() =>
+                  router.push({
+                    pathname: "/sessions/[key]",
+                    params: { key: encodeURIComponent(banners[0].session_key!) },
+                  })
+                }
+              >
+                <Text style={styles.bannerLinkText}>Inspect Session →</Text>
+              </Pressable>
+            )}
           </View>
         )}
 
@@ -171,6 +185,19 @@ export default function UnifiedInboxScreen() {
                       />
                     </View>
                     <Text style={styles.bannerMsg}>{banner.message}</Text>
+                    {banner.session_key && (
+                      <Pressable
+                        style={styles.bannerLink}
+                        onPress={() =>
+                          router.push({
+                            pathname: "/sessions/[key]",
+                            params: { key: encodeURIComponent(banner.session_key!) },
+                          })
+                        }
+                      >
+                        <Text style={styles.bannerLinkText}>Inspect Session →</Text>
+                      </Pressable>
+                    )}
                   </View>
                 ))}
               </View>
@@ -342,6 +369,8 @@ export default function UnifiedInboxScreen() {
                 ))}
               </View>
 
+              <SessionSpendBadge spend={session.spend} />
+
               {session.attention && (
                 <Text style={styles.attentionLine}>
                   Attention: {session.attention}
@@ -457,6 +486,8 @@ const styles = StyleSheet.create({
   },
   bannerTitle: { color: colors.text, fontWeight: "800", fontSize: 13, flex: 1, flexShrink: 1 },
   bannerMsg: { color: colors.text, fontSize: 12, lineHeight: 17 },
+  bannerLink: { marginTop: spacing.xs + 2, alignSelf: "flex-start" },
+  bannerLinkText: { color: colors.accent, fontSize: 12, fontWeight: "700" },
   alertSummaryRow: {
     flexDirection: "row",
     justifyContent: "space-between",

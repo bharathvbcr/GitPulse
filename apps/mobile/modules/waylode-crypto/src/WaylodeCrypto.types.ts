@@ -223,6 +223,44 @@ export interface NativeWorkspaceTxSheetOutcome {
   readonly error_message?: string;
 }
 
+export const ALLOWED_SESSION_STOP_MODES = ["interrupt_turn", "stop_session"] as const;
+export type SessionStopMode = (typeof ALLOWED_SESSION_STOP_MODES)[number];
+
+/**
+ * Hardware P-256 signed standalone session stop envelope.
+ * Matches `src-tauri/crates/waylode-protocol/src/wire.rs` `SignedSessionStop` (`#[serde(deny_unknown_fields)]`).
+ * Domain: `gitpulse-session-stop/v1\n` + canonical sorted JSON.
+ */
+export interface SignedSessionStop {
+  readonly host_id: string;
+  readonly session_key: string;
+  readonly request_id: string;
+  readonly mode: SessionStopMode;
+  readonly nonce: string;
+  readonly issued_at: number;
+  readonly expires_at: number;
+  readonly device_id: string;
+  readonly sig_p256_der_b64: string;
+}
+
+export interface NativeStopSheetRequest {
+  readonly host_id: string;
+  readonly session_key: string;
+  readonly request_id: string;
+  readonly mode: SessionStopMode;
+  readonly repo_label: string;
+  readonly session_title: string;
+  readonly harness_label: string;
+  /** Validity window in seconds for the signed stop envelope (default 120s). */
+  readonly ttl_sec?: number;
+}
+
+export interface NativeStopSheetOutcome {
+  readonly status: "signed" | "cancelled" | "biometric_failed" | "error";
+  readonly signed_stop?: SignedSessionStop;
+  readonly error_message?: string;
+}
+
 export interface VerifyApprovalDecisionParams {
   readonly decision_json: string;
   readonly cert_json: string;
@@ -289,6 +327,9 @@ export interface NativeWaylodeCryptoBinding {
   presentWorkspaceTxSheet?(
     request: NativeWorkspaceTxSheetRequest,
   ): Promise<NativeWorkspaceTxSheetOutcome>;
+  presentStopConfirmSheet?(
+    request: NativeStopSheetRequest,
+  ): Promise<NativeStopSheetOutcome>;
   signDenyDecision(request: DenyOnlySignRequest): Promise<SignedApprovalDecision>;
   verifyApprovalDecision(params: VerifyApprovalDecisionParams): Promise<ApprovalDecisionKind>;
   authenticateBiometricStepUp(reason: string): Promise<BiometricStepUpResult>;
@@ -597,4 +638,69 @@ export function assertValidSignedWorkspaceTxCommit(
     throw new Error("Invalid SignedWorkspaceTxCommit: expires_at must be after issued_at.");
   }
   assertNoRawKeyMaterial(record, "SignedWorkspaceTxCommit");
+}
+
+const ALLOWED_SIGNED_STOP_KEYS = new Set([
+  "host_id",
+  "session_key",
+  "request_id",
+  "mode",
+  "nonce",
+  "issued_at",
+  "expires_at",
+  "device_id",
+  "sig_p256_der_b64",
+]);
+
+/**
+ * Strictly validates a hardware-signed `SignedSessionStop`
+ * (`#[serde(deny_unknown_fields)]` parity) before sending over the tunnel.
+ */
+export function assertValidSignedSessionStop(
+  candidate: unknown,
+): asserts candidate is SignedSessionStop {
+  if (!candidate || typeof candidate !== "object" || Array.isArray(candidate)) {
+    throw new Error("SECURITY VIOLATION: SignedSessionStop must be a JSON object.");
+  }
+  const record = candidate as Record<string, unknown>;
+  for (const key of Object.keys(record)) {
+    if (!ALLOWED_SIGNED_STOP_KEYS.has(key)) {
+      throw new Error(
+        `SECURITY VIOLATION: Unknown field "${key}" rejected by SignedSessionStop deny_unknown_fields contract.`,
+      );
+    }
+  }
+
+  const mode = record.mode;
+  if (
+    typeof mode !== "string" ||
+    !(ALLOWED_SESSION_STOP_MODES as readonly string[]).includes(mode)
+  ) {
+    throw new Error(
+      `SECURITY VIOLATION: Invalid SessionStopMode "${String(mode)}". Allowed: interrupt_turn | stop_session.`,
+    );
+  }
+
+  const requiredStringFields = [
+    "host_id",
+    "session_key",
+    "request_id",
+    "nonce",
+    "device_id",
+    "sig_p256_der_b64",
+  ] as const;
+  for (const field of requiredStringFields) {
+    if (typeof record[field] !== "string" || (record[field] as string).length === 0) {
+      throw new Error(`Invalid SignedSessionStop: missing non-empty "${field}".`);
+    }
+  }
+
+  if (typeof record.issued_at !== "number" || typeof record.expires_at !== "number") {
+    throw new Error("Invalid SignedSessionStop: issued_at and expires_at must be numbers.");
+  }
+  if (record.expires_at <= record.issued_at) {
+    throw new Error("Invalid SignedSessionStop: expires_at must be after issued_at.");
+  }
+
+  assertNoRawKeyMaterial(record, "SignedSessionStop");
 }

@@ -1079,6 +1079,8 @@ fn kat_pinned_golden_digest_and_uniffi_tunnel_roundtrip() {
                     ungated: true,
                     queued_steering_ttl_sec: Some(7200),
                     pty_input_enabled: false,
+                    supports_remote_stop: false,
+                    stop_channel: None,
                 },
                 active_subagents: vec![SubagentSummary {
                     agent_id: "sub_1".to_string(),
@@ -1093,6 +1095,7 @@ fn kat_pinned_golden_digest_and_uniffi_tunnel_roundtrip() {
                 pending_approval_ids: vec![],
                 dirty_files: Some(3),
                 workspace_summary: None,
+                spend: None,
                 updated_at_ms: 1_800_000_005_000,
             }],
             open_approvals: vec![ApprovalTicket {
@@ -1534,6 +1537,8 @@ fn kat_workspace_summary_and_inbox_snapshot_enforce_byte_budgets() {
                 ungated: false,
                 queued_steering_ttl_sec: None,
                 pty_input_enabled: false,
+                supports_remote_stop: false,
+                stop_channel: None,
             },
             active_subagents: vec![SubagentSummary {
                 agent_id: format!("sub-{i}"),
@@ -1548,6 +1553,7 @@ fn kat_workspace_summary_and_inbox_snapshot_enforce_byte_budgets() {
             pending_approval_ids: vec![],
             dirty_files: Some(80),
             workspace_summary: Some(huge_summary.clone()),
+            spend: None,
             updated_at_ms: 1_700_000_002_000,
         })
         .collect();
@@ -1730,4 +1736,303 @@ fn kat_p256_agent_lifecycle_verify_and_session_diff_roundtrip() {
         let decoded: ControlPlaneEvent = serde_json::from_str(&json_str).unwrap();
         assert_eq!(decoded, event);
     }
+}
+
+#[test]
+fn legacy_session_snapshot_without_spend_or_stop_deserializes_safely() {
+    let legacy_json = json!({
+        "session_key": "sess_legacy_1",
+        "repo_path": "/repo",
+        "repo_label": "repo",
+        "worktree_path": "/repo",
+        "branch": "main",
+        "harness": "claude",
+        "title": "Legacy Session",
+        "presence": "live",
+        "fully_idle": false,
+        "capabilities": {
+            "harness": "claude",
+            "approval_channel": "presence_gated_hook",
+            "supports_remote_approval": true,
+            "supports_active_steering": true,
+            "supports_idle_wake": false,
+            "ungated": false,
+            "pty_input_enabled": false
+        },
+        "updated_at_ms": 1_800_000_000_000i64
+    });
+
+    let snap: SessionSnapshot =
+        serde_json::from_value(legacy_json).expect("legacy SessionSnapshot must deserialize");
+    assert!(snap.spend.is_none());
+    assert!(!snap.capabilities.supports_remote_stop);
+    assert!(snap.capabilities.stop_channel.is_none());
+
+    // Serializing a snapshot without `spend` must omit the `spend` key for older clients.
+    let re_serialized = serde_json::to_value(&snap).unwrap();
+    assert!(re_serialized.get("spend").is_none());
+    assert!(re_serialized["capabilities"].get("stop_channel").is_none());
+}
+
+#[test]
+fn session_snapshot_with_spend_and_signed_session_stop_roundtrip_and_fail_closed() {
+    use waylode_protocol::canonical::session_stop_signing_bytes;
+    use waylode_protocol::crypto::{sign_session_stop_software, verify_session_stop};
+    use waylode_protocol::uniffi_api::{
+        build_session_stop_signing_bytes as ffi_build_stop_bytes,
+        verify_session_stop as ffi_verify_stop,
+    };
+    use waylode_protocol::wire::{
+        SessionSpendSnapshot, SessionStopAck, SessionStopMode, SessionStopOutcome, SessionStopReq,
+        SignedSessionStop, SpendBreakerState, StopChannel, MAX_CONTROL_FRAME_BYTES,
+    };
+
+    let identity_pub = ed25519_public_from_secret(&IDENTITY_SEED);
+    let mobile_ed_pub = ed25519_public_from_secret(&MOBILE_ED_SEED);
+    let mobile_x_pub = x25519_public_from_secret(&MOBILE_X_SECRET);
+    let mobile_p256_pub = p256_compressed_pub(&MOBILE_P256_SECRET);
+
+    let mobile_cert = issue_device_certificate(
+        &IDENTITY_SEED,
+        "dev_mobile_01",
+        DeviceKind::Mobile,
+        "iPhone",
+        &mobile_ed_pub,
+        &mobile_x_pub,
+        Some(&mobile_p256_pub),
+        NOW - 60,
+        NOW + 86_400,
+    )
+    .unwrap();
+    let rev_list = issue_revocation_list(&IDENTITY_SEED, 1, NOW - 60, NOW + 3_600, vec![]).unwrap();
+
+    let snap = SessionSnapshot {
+        session_key: "codex:repo:1".to_string(),
+        repo_path: "/repo".to_string(),
+        repo_label: "repo".to_string(),
+        worktree_path: "/repo".to_string(),
+        branch: Some("main".to_string()),
+        harness: "codex".to_string(),
+        title: "Codex Session".to_string(),
+        presence: "live".to_string(),
+        fully_idle: false,
+        provider_session_id: Some("thread-1".to_string()),
+        attention: None,
+        attention_detail: None,
+        capabilities: CapabilitySet {
+            harness: "codex".to_string(),
+            approval_channel: ApprovalChannel::CodexAppServer,
+            supports_remote_approval: true,
+            supports_active_steering: true,
+            supports_idle_wake: true,
+            ungated: false,
+            queued_steering_ttl_sec: None,
+            pty_input_enabled: false,
+            supports_remote_stop: true,
+            stop_channel: Some(StopChannel::CodexTurnInterrupt),
+        },
+        active_subagents: vec![],
+        pending_approval_ids: vec![],
+        dirty_files: Some(2),
+        workspace_summary: None,
+        spend: Some(SessionSpendSnapshot {
+            cost_nano_usd: 1_250_000_000,
+            input_tokens: 120_000,
+            output_tokens: 15_000,
+            cache_read_tokens: 40_000,
+            cache_creation_tokens: 5_000,
+            daily_cost_nano_usd: 4_500_000_000,
+            daily_cap_nano_usd: Some(25_000_000_000),
+            session_cap_nano_usd: Some(5_000_000_000),
+            breaker_state: SpendBreakerState::Ok,
+            breaker_reason: None,
+            model: Some("gpt-5-codex".to_string()),
+        }),
+        updated_at_ms: 1_800_000_005_000,
+    };
+
+    let delta = ControlPlaneEvent::SessionDelta {
+        host_id: "dev_host_01".to_string(),
+        session: snap.clone(),
+    };
+    let delta_bytes = serde_json::to_vec(&delta).unwrap();
+    assert!(delta_bytes.len() < MAX_CONTROL_FRAME_BYTES);
+    let decoded_delta: ControlPlaneEvent = serde_json::from_slice(&delta_bytes).unwrap();
+    assert_eq!(decoded_delta, delta);
+
+    let signed_stop = sign_session_stop_software(
+        &MOBILE_P256_SECRET,
+        "dev_mobile_01",
+        "dev_host_01",
+        "codex:repo:1",
+        "stop-req-1",
+        SessionStopMode::InterruptTurn,
+        "nonce-stop-1",
+        NOW - 5,
+        NOW + 120,
+    )
+    .unwrap();
+
+    // Domain separation & FFI byte parity.
+    let expected_bytes = session_stop_signing_bytes(
+        "dev_host_01",
+        "codex:repo:1",
+        "stop-req-1",
+        SessionStopMode::InterruptTurn,
+        "nonce-stop-1",
+        NOW - 5,
+        NOW + 120,
+    )
+    .unwrap();
+    assert!(expected_bytes.starts_with(b"gitpulse-session-stop/v1\n"));
+    let ffi_bytes = ffi_build_stop_bytes(
+        "dev_host_01",
+        "codex:repo:1",
+        "stop-req-1",
+        SessionStopMode::InterruptTurn,
+        "nonce-stop-1",
+        NOW - 5,
+        NOW + 120,
+    )
+    .unwrap();
+    assert_eq!(expected_bytes, ffi_bytes);
+
+    // Valid verification via crypto and FFI.
+    let mode = verify_session_stop(
+        &signed_stop,
+        &mobile_cert,
+        &identity_pub,
+        "dev_host_01",
+        "codex:repo:1",
+        "stop-req-1",
+        SessionStopMode::InterruptTurn,
+        RevocationPolicy::Enforced {
+            list: &rev_list,
+            min_version: 1,
+        },
+        NOW,
+    )
+    .unwrap();
+    assert_eq!(mode, SessionStopMode::InterruptTurn);
+
+    let ffi_mode = ffi_verify_stop(
+        &serde_json::to_string(&signed_stop).unwrap(),
+        &serde_json::to_string(&mobile_cert).unwrap(),
+        &identity_pub,
+        "dev_host_01",
+        "codex:repo:1",
+        "stop-req-1",
+        SessionStopMode::InterruptTurn,
+        &serde_json::to_string(&rev_list).unwrap(),
+        1,
+        NOW,
+    )
+    .unwrap();
+    assert_eq!(ffi_mode, SessionStopMode::InterruptTurn);
+
+    // Mode escalation tamper fails closed with BindingMismatch.
+    assert!(matches!(
+        verify_session_stop(
+            &signed_stop,
+            &mobile_cert,
+            &identity_pub,
+            "dev_host_01",
+            "codex:repo:1",
+            "stop-req-1",
+            SessionStopMode::StopSession,
+            RevocationPolicy::Enforced {
+                list: &rev_list,
+                min_version: 1,
+            },
+            NOW,
+        ),
+        Err(ProtocolError::BindingMismatch(_))
+    ));
+
+    // Expired stop fails closed.
+    assert!(matches!(
+        verify_session_stop(
+            &signed_stop,
+            &mobile_cert,
+            &identity_pub,
+            "dev_host_01",
+            "codex:repo:1",
+            "stop-req-1",
+            SessionStopMode::InterruptTurn,
+            RevocationPolicy::Enforced {
+                list: &rev_list,
+                min_version: 1,
+            },
+            NOW + 121,
+        ),
+        Err(ProtocolError::Expired(_))
+    ));
+
+    // Revoked device fails closed.
+    let revoked_list = issue_revocation_list(
+        &IDENTITY_SEED,
+        2,
+        NOW - 60,
+        NOW + 3_600,
+        vec!["dev_mobile_01".to_string()],
+    )
+    .unwrap();
+    assert!(matches!(
+        verify_session_stop(
+            &signed_stop,
+            &mobile_cert,
+            &identity_pub,
+            "dev_host_01",
+            "codex:repo:1",
+            "stop-req-1",
+            SessionStopMode::InterruptTurn,
+            RevocationPolicy::Enforced {
+                list: &revoked_list,
+                min_version: 2,
+            },
+            NOW,
+        ),
+        Err(ProtocolError::Revoked(_))
+    ));
+
+    // Unknown field smuggling into SignedSessionStop fails closed at deserialization.
+    let mut smuggled = serde_json::to_value(&signed_stop).unwrap();
+    smuggled
+        .as_object_mut()
+        .unwrap()
+        .insert("pty_input".to_string(), json!("rm -rf /"));
+    assert!(serde_json::from_value::<SignedSessionStop>(smuggled).is_err());
+
+    // ControlPlaneEvent::{SessionStopReq, SessionStopAck} wire roundtrip.
+    let req_evt = ControlPlaneEvent::SessionStopReq {
+        req: SessionStopReq {
+            request_id: "stop-req-1".to_string(),
+            session_key: "codex:repo:1".to_string(),
+            mode: SessionStopMode::InterruptTurn,
+            signed: Some(signed_stop),
+        },
+    };
+    let req_bytes = serde_json::to_vec(&req_evt).unwrap();
+    assert!(req_bytes.len() < MAX_CONTROL_FRAME_BYTES);
+    assert_eq!(
+        serde_json::from_slice::<ControlPlaneEvent>(&req_bytes).unwrap(),
+        req_evt
+    );
+
+    let ack_evt = ControlPlaneEvent::SessionStopAck {
+        ack: SessionStopAck {
+            request_id: "stop-req-1".to_string(),
+            session_key: "codex:repo:1".to_string(),
+            mode: SessionStopMode::InterruptTurn,
+            outcome: SessionStopOutcome::Interrupted,
+            reason: None,
+            resolved_at: NOW,
+        },
+    };
+    let ack_bytes = serde_json::to_vec(&ack_evt).unwrap();
+    assert!(ack_bytes.len() < MAX_CONTROL_FRAME_BYTES);
+    assert_eq!(
+        serde_json::from_slice::<ControlPlaneEvent>(&ack_bytes).unwrap(),
+        ack_evt
+    );
 }
