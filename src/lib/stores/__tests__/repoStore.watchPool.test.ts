@@ -3,7 +3,7 @@
  * native watch table: watches are pooled by recency (`repos/watchPool.ts`),
  * and the rest are parked until someone opens them.
  */
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import { get, writable } from "svelte/store";
 import { createRepoStore, type InvokeFn } from "../repoStore";
 import { memoryStorage, savePersistedWorkspace, WORKSPACE_VERSION, type StorageLike } from "../../repos/persist";
@@ -206,12 +206,14 @@ describe("restoring more repositories than the watch pool", () => {
     await store.restoreWorkspace();
     expect(get(store).openTabs).toHaveLength(total);
     expect(get(store).currentPath).toBe(repo(60));
-    expect(native.watched.size).toBe(WATCH_POOL_SIZE);
+    await vi.waitFor(() => {
+      expect(native.watched.size).toBe(WATCH_POOL_SIZE);
+      expect(new Set(native.reads).size).toBe(WATCH_POOL_SIZE);
+    });
     expect(native.log.filter((line) => line.startsWith("watch "))).toHaveLength(WATCH_POOL_SIZE);
     // The active repository is the first one watched and the first one read.
     expect(native.log[0]).toBe(`watch ${repo(60)}`);
     expect(native.reads[0]).toBe(repo(60));
-    expect(new Set(native.reads).size).toBe(WATCH_POOL_SIZE);
     const tabs = get(store).openTabs;
     const parked = tabs.filter((tab) => tab.watch === "parked");
     expect(parked).toHaveLength(total - WATCH_POOL_SIZE);
@@ -236,8 +238,10 @@ describe("a restore that replaces live sessions", () => {
     const store = makeStore(native.invoke, storage);
     for (let i = 0; i < WATCH_POOL_SIZE; i += 1) await store.openRepo(repo(i));
     await store.restoreWorkspace();
-    const live = get(store).openTabs.filter((tab) => tab.watch === "watching");
-    expect(live).toHaveLength(WATCH_POOL_SIZE);
+    await vi.waitFor(() => {
+      const live = get(store).openTabs.filter((tab) => tab.watch === "watching");
+      expect(live).toHaveLength(WATCH_POOL_SIZE);
+    });
   });
 });
 
@@ -259,6 +263,11 @@ describe("restore cost does not grow with the workspace", () => {
     let publishes = 0;
     const stop = store.subscribe(() => { publishes += 1; });
     await store.restoreWorkspace();
+    const expectedLive = Math.min(count, WATCH_POOL_SIZE);
+    await vi.waitFor(() => {
+      expect(native.watched.size).toBe(expectedLive);
+      expect(new Set(native.reads).size).toBe(expectedLive);
+    });
     stop();
     return { store, native, publishes };
   }

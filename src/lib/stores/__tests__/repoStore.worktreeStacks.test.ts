@@ -2,7 +2,7 @@
  * The store's half of worktree stacking: the family each tab carries, where a
  * new checkout lands, and the shortcuts that step through the strip as drawn.
  */
-import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { get, writable } from "svelte/store";
 import { IpcError } from "../../ipc/invoke";
 import { createRepoStore, type InvokeFn } from "../repoStore";
@@ -252,7 +252,9 @@ describe("a family learned after the first open", () => {
     expect(atFirstRead!.families[0]).toBeTruthy();
     expect(atFirstRead!.families[0]).toBe(atFirstRead!.families[2]);
     expect(reads[0]).toBe(MAIN);
-    expect(new Set(reads)).toEqual(new Set([MAIN, wt("a"), OTHER]));
+    await vi.waitFor(() =>
+      expect(new Set(reads)).toEqual(new Set([MAIN, wt("a"), OTHER])),
+    );
     expect(get(store).openTabs.find((t) => t.isActive)?.path).toBe(MAIN);
   });
 
