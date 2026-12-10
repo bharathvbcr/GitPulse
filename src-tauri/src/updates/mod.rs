@@ -97,8 +97,8 @@ pub struct UpdateCheck {
     /// Host CPU architecture (`std::env::consts::ARCH`).
     pub arch: String,
     /// Detected installation method (`"macos_app"`, `"macos_translocated"`,
-    /// `"linux_appimage"`, `"linux_deb"`, `"linux_rpm"`, `"windows_installer"`,
-    /// `"dev_build"`, or `"unknown"`).
+    /// `"linux_appimage"`, `"linux_deb"`, `"linux_rpm"`, `"windows_nsis"`,
+    /// `"windows_msi"`, `"windows_installer"`, `"dev_build"`, or `"unknown"`).
     pub install_method: String,
     /// Exact release asset filename recommended for this host & install method
     /// when `update_available` is true, matching `scripts/check-release-assets.mjs`.
@@ -131,8 +131,29 @@ impl UpdateCheck {
     }
 }
 
+/// Returns true when a Windows executable path lies under `Program Files`
+/// or `Program Files (x86)` (using slash-normalized ASCII-lowercase matching
+/// so Windows paths are testable on any host OS).
+fn looks_like_windows_program_files(path: &Path) -> bool {
+    let normalized = path
+        .to_string_lossy()
+        .replace('\\', "/")
+        .to_ascii_lowercase();
+    normalized.contains("/program files/") || normalized.contains("/program files (x86)/")
+}
+
+/// Checks whether a sibling `uninstall.exe` exists beside `exe` (the marker
+/// written by NSIS installers). Read-only and subprocess-free.
+fn has_sibling_windows_uninstaller(exe: Option<&Path>) -> bool {
+    exe.is_some_and(|path| {
+        path.parent()
+            .is_some_and(|dir| dir.join("uninstall.exe").is_file())
+    })
+}
+
 /// Pure classifier for the running installation method, separated from live
 /// process/filesystem queries so every host layout is unit-testable.
+#[allow(clippy::too_many_arguments)]
 pub fn classify_install_method(
     os: &str,
     exe: Option<&Path>,
@@ -141,6 +162,7 @@ pub fn classify_install_method(
     has_dpkg_package: bool,
     has_dpkg_db: bool,
     has_rpm_db: bool,
+    has_windows_uninstaller: bool,
 ) -> &'static str {
     let looks_like_cargo_target = exe.is_some_and(|p| {
         let s = p.to_string_lossy();
@@ -194,8 +216,14 @@ pub fn classify_install_method(
         "windows" => {
             if debug_build || looks_like_cargo_target {
                 "dev_build"
-            } else if exe.is_some() {
-                "windows_installer"
+            } else if has_windows_uninstaller {
+                "windows_nsis"
+            } else if let Some(path) = exe {
+                if looks_like_windows_program_files(path) {
+                    "windows_msi"
+                } else {
+                    "windows_installer"
+                }
             } else {
                 "unknown"
             }
@@ -229,6 +257,7 @@ pub fn detect_install_method() -> &'static str {
     let has_dpkg_db = Path::new("/var/lib/dpkg/status").exists();
     let has_rpm_db =
         Path::new("/var/lib/rpm").exists() || Path::new("/usr/lib/sysimage/rpm").exists();
+    let has_windows_uninstaller = has_sibling_windows_uninstaller(exe.as_deref());
     classify_install_method(
         std::env::consts::OS,
         exe.as_deref(),
@@ -237,6 +266,7 @@ pub fn detect_install_method() -> &'static str {
         has_dpkg_package,
         has_dpkg_db,
         has_rpm_db,
+        has_windows_uninstaller,
     )
 }
 
@@ -276,8 +306,13 @@ pub fn recommended_asset_for(
             }
         }
         ("linux", "aarch64", "linux_deb") => Some(format!("Waylode_{version}_arm64.deb")),
-        ("windows", "x86_64", _) => Some(format!("Waylode_{version}_x64-setup.exe")),
-        ("windows", "aarch64", _) => Some(format!("Waylode_{version}_arm64-setup.exe")),
+        ("windows", "x86_64", "windows_nsis") => Some(format!("Waylode_{version}_x64-setup.exe")),
+        ("windows", "aarch64", "windows_nsis") => {
+            Some(format!("Waylode_{version}_arm64-setup.exe"))
+        }
+        ("windows", "x86_64", "windows_msi") => Some(format!("Waylode_{version}_x64_en-US.msi")),
+        ("windows", "aarch64", "windows_msi") => Some(format!("Waylode_{version}_arm64_en-US.msi")),
+        ("windows", _, _) => None,
         _ => None,
     }
 }
@@ -2352,6 +2387,7 @@ mod tests {
                 false,
                 false,
                 false,
+                false,
                 false
             ),
             "macos_app"
@@ -2362,6 +2398,7 @@ mod tests {
                 Some(Path::new(
                     "/private/var/folders/xx/AppTranslocation/ABC/d/Waylode.app/Contents/MacOS/waylode"
                 )),
+                false,
                 false,
                 false,
                 false,
@@ -2378,6 +2415,7 @@ mod tests {
                 false,
                 false,
                 false,
+                false,
                 false
             ),
             "linux_appimage"
@@ -2390,6 +2428,7 @@ mod tests {
                 false,
                 true,
                 true,
+                false,
                 false
             ),
             "linux_deb"
@@ -2402,14 +2441,73 @@ mod tests {
                 false,
                 false,
                 false,
-                true
+                true,
+                false
             ),
             "linux_rpm"
         );
         assert_eq!(
             classify_install_method(
                 "windows",
+                Some(Path::new(
+                    r"C:\Users\alice\AppData\Local\Waylode\waylode.exe"
+                )),
+                false,
+                false,
+                false,
+                false,
+                false,
+                true
+            ),
+            "windows_nsis"
+        );
+        assert_eq!(
+            classify_install_method(
+                "windows",
                 Some(Path::new(r"C:\Program Files\Waylode\waylode.exe")),
+                false,
+                false,
+                false,
+                false,
+                false,
+                true
+            ),
+            "windows_nsis",
+            "per-machine NSIS with sibling uninstall.exe must not be misclassified as MSI"
+        );
+        assert_eq!(
+            classify_install_method(
+                "windows",
+                Some(Path::new(r"C:\Program Files\Waylode\waylode.exe")),
+                false,
+                false,
+                false,
+                false,
+                false,
+                false
+            ),
+            "windows_msi"
+        );
+        assert_eq!(
+            classify_install_method(
+                "windows",
+                Some(Path::new(r"C:\Program Files (x86)\Waylode\waylode.exe")),
+                false,
+                false,
+                false,
+                false,
+                false,
+                false
+            ),
+            "windows_msi"
+        );
+        assert_eq!(
+            classify_install_method(
+                "windows",
+                Some(Path::new(
+                    r"C:\Users\alice\AppData\Local\Waylode\waylode.exe"
+                )),
+                false,
                 false,
                 false,
                 false,
@@ -2426,10 +2524,18 @@ mod tests {
                 true,
                 false,
                 false,
+                false,
                 false
             ),
             "dev_build"
         );
+
+        let dir = tempfile::tempdir().unwrap();
+        let fake_exe = dir.path().join("waylode.exe");
+        std::fs::write(&fake_exe, b"").unwrap();
+        assert!(!has_sibling_windows_uninstaller(Some(&fake_exe)));
+        std::fs::write(dir.path().join("uninstall.exe"), b"").unwrap();
+        assert!(has_sibling_windows_uninstaller(Some(&fake_exe)));
 
         assert_eq!(
             recommended_asset_for(stable, "macos", "aarch64", "macos_app").as_deref(),
@@ -2461,12 +2567,30 @@ mod tests {
             "beta releases omit .rpm packages"
         );
         assert_eq!(
-            recommended_asset_for(stable, "windows", "x86_64", "windows_installer").as_deref(),
+            recommended_asset_for(stable, "windows", "x86_64", "windows_nsis").as_deref(),
             Some("Waylode_1.5.0_x64-setup.exe")
         );
         assert_eq!(
-            recommended_asset_for(stable, "windows", "aarch64", "windows_installer").as_deref(),
+            recommended_asset_for(stable, "windows", "aarch64", "windows_nsis").as_deref(),
             Some("Waylode_1.5.0_arm64-setup.exe")
+        );
+        assert_eq!(
+            recommended_asset_for(stable, "windows", "x86_64", "windows_msi").as_deref(),
+            Some("Waylode_1.5.0_x64_en-US.msi")
+        );
+        assert_eq!(
+            recommended_asset_for(stable, "windows", "aarch64", "windows_msi").as_deref(),
+            Some("Waylode_1.5.0_arm64_en-US.msi")
+        );
+        assert_eq!(
+            recommended_asset_for(stable, "windows", "x86_64", "windows_installer"),
+            None,
+            "ambiguous windows_installer must not recommend a potentially mismatched format"
+        );
+        assert_eq!(
+            recommended_asset_for(stable, "windows", "aarch64", "windows_installer"),
+            None,
+            "ambiguous windows_installer must not recommend a potentially mismatched format"
         );
         assert_eq!(
             recommended_asset_for(stable, "macos", "aarch64", "dev_build"),
@@ -2516,7 +2640,8 @@ mod tests {
                 false,
                 false,
                 true,
-                true
+                true,
+                false
             ),
             "unknown"
         );
@@ -2529,7 +2654,8 @@ mod tests {
                 false,
                 true,
                 true,
-                true
+                true,
+                false
             ),
             "linux_deb"
         );
