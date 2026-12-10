@@ -82,7 +82,7 @@
           cmd_task_view: () => ({ available: scenario === "task", store_path: "", leases: [], error: "" }),
           cmd_list_worktrees: () => worktrees,
           cmd_list_capability_grants: () => [],
-          cmd_github_context: () => ({ available: scenario !== "unavailable", cli_present: true,
+          cmd_remote_context: () => ({ available: scenario !== "unavailable", cli_present: true,
             owner: "example", repo: "repo", pull_requests: ["empty", "stress", "bare", "bare_probe_failed"].includes(scenario) ? [] : [
               pr(148, "Make code review easier to navigate", "codex/review-flow"),
               pr(151, "Search across repository files", "feature/repository-search")],
@@ -104,7 +104,7 @@
           },
         };
         if (scenario === "failed") {
-          for (const command of ["cmd_task_view", "cmd_list_worktrees", "cmd_github_context", "cmd_ledger_tail", "cmd_grants_view", "cmd_collision_risk"]) fixtures[command] = () => { throw new Error("Fixture source unavailable"); };
+          for (const command of ["cmd_task_view", "cmd_list_worktrees", "cmd_remote_context", "cmd_ledger_tail", "cmd_grants_view", "cmd_collision_risk"]) fixtures[command] = () => { throw new Error("Fixture source unavailable"); };
         }
         window.__TAURI_INTERNALS__ = {
           invoke: async (cmd, args) => {

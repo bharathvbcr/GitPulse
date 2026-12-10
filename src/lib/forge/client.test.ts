@@ -7,54 +7,87 @@ vi.mock("../ipc/invoke", () => ({
 
 import {
   buildWorkbenchTaskFromImport,
-  discoverForgeRemote,
   forgeKindLabel,
   forgePrNoun,
+  forgePrPrefix,
   importJiraIssues,
   importLinearIssues,
   importTasksToWorkbench,
-  loadForgeContext,
-  postForgeNote,
-  type ForgeRepoRef,
+  listForgeAccounts,
+  removeForgeAccount,
+  revokeForgeAccountToken,
+  saveForgeAccount,
+  testForgeAccount,
   type WorkbenchImportedTask,
 } from "./client";
 
-describe("forge/client — all 5 Wave-2 multi-forge & tracker IPCs", () => {
+describe("forge/client — multi-forge account store & tracker IPCs", () => {
   beforeEach(() => {
     invokeMock.mockReset();
   });
 
-  it("formats forge labels and nouns accurately", () => {
+  it("formats forge labels, nouns, and PR prefixes accurately across all 5 forges", () => {
     expect(forgeKindLabel("git_lab")).toBe("GitLab");
     expect(forgeKindLabel("bitbucket")).toBe("Bitbucket");
     expect(forgeKindLabel("git_hub")).toBe("GitHub");
+    expect(forgeKindLabel("gitea")).toBe("Gitea");
+    expect(forgeKindLabel("forgejo")).toBe("Forgejo");
     expect(forgePrNoun("git_lab")).toBe("Merge Request");
     expect(forgePrNoun("bitbucket")).toBe("Pull Request");
+    expect(forgePrNoun("gitea")).toBe("Pull Request");
+    expect(forgePrNoun("forgejo")).toBe("Pull Request");
+    expect(forgePrPrefix("git_lab")).toBe("!");
+    expect(forgePrPrefix("git_hub")).toBe("#");
+    expect(forgePrPrefix("gitea")).toBe("#");
+    expect(forgePrPrefix("forgejo")).toBe("#");
   });
 
-  it("invokes discover, load_context, post_note, linear, and jira with exact Rust arg names", async () => {
-    const repo: ForgeRepoRef = {
+  it("invokes forge account store, linear, and jira commands with exact Rust arg names", async () => {
+    invokeMock.mockResolvedValueOnce([]);
+    await listForgeAccounts();
+    expect(invokeMock).toHaveBeenLastCalledWith("cmd_forge_accounts_list");
+
+    invokeMock.mockResolvedValueOnce({
       kind: "git_lab",
-      host: "gitlab.com",
-      owner: "acme/core",
-      name: "app",
-      full_path: "acme/core/app",
-    };
+      label: "Corp GitLab",
+      host: "gitlab.corp.internal",
+      host_url: "https://gitlab.corp.internal",
+      api_base: "https://gitlab.corp.internal/api/v4",
+      has_token: true,
+      builtin: false,
+      env_fallback_active: false,
+    });
+    await saveForgeAccount({
+      kind: "git_lab",
+      label: " Corp GitLab ",
+      hostUrl: " https://gitlab.corp.internal ",
+      token: " glpat-secret ",
+    });
+    expect(invokeMock).toHaveBeenLastCalledWith("cmd_forge_account_save", {
+      kind: "git_lab",
+      label: "Corp GitLab",
+      hostUrl: "https://gitlab.corp.internal",
+      token: "glpat-secret",
+    });
 
-    invokeMock.mockResolvedValueOnce(repo);
-    expect(await discoverForgeRemote("/repo")).toEqual(repo);
-    expect(invokeMock).toHaveBeenLastCalledWith("cmd_forge_discover", { repoPath: "/repo" });
+    invokeMock.mockResolvedValueOnce({ ok: true, username: "ada", message: "Authenticated as ada" });
+    await testForgeAccount("git_lab", "https://gitlab.corp.internal");
+    expect(invokeMock).toHaveBeenLastCalledWith("cmd_forge_account_test", {
+      kind: "git_lab",
+      hostUrl: "https://gitlab.corp.internal",
+    });
 
-    invokeMock.mockResolvedValueOnce({ pull_requests: [] });
-    await loadForgeContext(repo);
-    expect(invokeMock).toHaveBeenLastCalledWith("cmd_forge_load_context", { repo });
+    invokeMock.mockResolvedValueOnce({});
+    await revokeForgeAccountToken("git_lab", "gitlab.corp.internal");
+    expect(invokeMock).toHaveBeenLastCalledWith("cmd_forge_account_revoke", {
+      kind: "git_lab",
+      host: "gitlab.corp.internal",
+    });
 
-    invokeMock.mockResolvedValueOnce({ id: "note-1", url: null, body: "LGTM" });
-    await postForgeNote(repo, 42, "LGTM");
-    expect(invokeMock).toHaveBeenLastCalledWith("cmd_forge_post_note", {
-      repo,
-      prNumber: 42,
-      body: "LGTM",
+    invokeMock.mockResolvedValueOnce(null);
+    await removeForgeAccount("gitlab.corp.internal");
+    expect(invokeMock).toHaveBeenLastCalledWith("cmd_forge_account_remove", {
+      host: "gitlab.corp.internal",
     });
 
     invokeMock.mockResolvedValueOnce([]);

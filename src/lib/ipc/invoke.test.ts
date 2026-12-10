@@ -362,7 +362,7 @@ describe("invoke wait bound (ft-3b404cb4)", () => {
     vi.useFakeTimers();
     try {
       const invoke = withDeferralRetry(hang as never);
-      const context = invoke("cmd_github_context", { repoPath: "/r" }).catch((e: unknown) => e);
+      const context = invoke("cmd_remote_context", { repoPath: "/r" }).catch((e: unknown) => e);
       const runs = invoke("cmd_github_runs", { repoPath: "/r" }).catch((e: unknown) => e);
       await vi.advanceTimersByTimeAsync(10 * 60_000);
       expect(await context).toMatchObject({ name: "DeadlineError" });
@@ -379,7 +379,7 @@ describe("invoke wait bound (ft-3b404cb4)", () => {
       const raw = vi.fn(() => new Promise<string>((resolve) => { answers.push(resolve); }));
       const invoke = withDeferralRetry(raw as never);
       const long = invoke<string>("cmd_long_job", { a: 1 });
-      const optedOut = invoke<string>("cmd_github_context", { repoPath: "/r" }, { deadlineMs: Infinity });
+      const optedOut = invoke<string>("cmd_remote_context", { repoPath: "/r" }, { deadlineMs: Infinity });
       await vi.advanceTimersByTimeAsync(60 * 60_000);
       answers.forEach((answer) => answer("done"));
       await expect(long).resolves.toBe("done");

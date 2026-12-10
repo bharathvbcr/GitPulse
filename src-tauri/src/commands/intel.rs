@@ -555,40 +555,68 @@ pub async fn cmd_spend_breakers_save(
     off_thread(move || crate::insights::spend::save_breaker_config(config)).await
 }
 
-/// Discover configured Git forge remote (GitHub, GitLab, or Bitbucket).
+/// List configured custom forge hosts and built-in forges with token status (never plaintext tokens).
 #[tauri::command(async)]
-pub async fn cmd_forge_discover(
-    repo_path: String,
-) -> Result<Option<crate::github::forge::ForgeRepoRef>, IpcError> {
-    off_thread(move || crate::github::forge::discover_forge_remote(&repo_path)).await
-}
-
-/// Load pull/merge requests, issues, and CI pipelines from GitLab or Bitbucket.
-#[tauri::command(async)]
-pub async fn cmd_forge_load_context(
-    repo: crate::github::forge::ForgeRepoRef,
-) -> Result<crate::github::GitHubContext, IpcError> {
-    off_thread(move || Ok(crate::github::forge::load_non_github_forge_context(&repo))).await
-}
-
-/// Post a note/comment on a GitLab MR or Bitbucket PR.
-#[tauri::command(async)]
-pub async fn cmd_forge_post_note(
-    repo: crate::github::forge::ForgeRepoRef,
-    pr_number: u64,
-    body: String,
-) -> Result<crate::github::forge::ForgeNoteReceipt, IpcError> {
+pub async fn cmd_forge_accounts_list(
+) -> Result<Vec<crate::github::forge::accounts::ForgeAccountView>, IpcError> {
     off_thread(move || {
-        use crate::github::forge::{
-            bitbucket::BitbucketProvider, gitlab::GitLabProvider, ForgeKind, ForgeProvider,
-        };
-        match repo.kind {
-            ForgeKind::GitLab => GitLabProvider::new().post_note(&repo, pr_number, &body),
-            ForgeKind::Bitbucket => BitbucketProvider::new().post_note(&repo, pr_number, &body),
-            ForgeKind::GitHub => Err(CommandError::plain(
-                "Use GitHub CLI actions for GitHub pull requests.",
-            )),
-        }
+        let store = crate::github::forge::accounts::ForgeAccountStore::default_store()
+            .ok_or_else(|| CommandError::from("Could not resolve app config directory"))?;
+        store.list_accounts()
+    })
+    .await
+}
+
+/// Save a custom forge host (SSRF-validated HTTPS) and/or store its token in the OS Keychain.
+#[tauri::command(async)]
+pub async fn cmd_forge_account_save(
+    kind: crate::github::forge::ForgeKind,
+    label: String,
+    host_url: String,
+    token: Option<String>,
+) -> Result<crate::github::forge::accounts::ForgeAccountView, IpcError> {
+    let secret = token.map(zeroize::Zeroizing::new);
+    off_thread(move || {
+        let store = crate::github::forge::accounts::ForgeAccountStore::default_store()
+            .ok_or_else(|| CommandError::from("Could not resolve app config directory"))?;
+        store.save_account(kind, &label, &host_url, secret)
+    })
+    .await
+}
+
+/// Verify live authentication against a forge host using its registered provider.
+#[tauri::command(async)]
+pub async fn cmd_forge_account_test(
+    kind: crate::github::forge::ForgeKind,
+    host_url: String,
+) -> Result<crate::github::forge::accounts::ForgeAuthTestResult, IpcError> {
+    off_thread(move || {
+        crate::github::forge::accounts::ForgeAccountStore::test_account(kind, &host_url)
+    })
+    .await
+}
+
+/// Revoke a stored keychain token for a forge host while keeping the host configuration.
+#[tauri::command(async)]
+pub async fn cmd_forge_account_revoke(
+    kind: crate::github::forge::ForgeKind,
+    host: String,
+) -> Result<crate::github::forge::accounts::ForgeAccountView, IpcError> {
+    off_thread(move || {
+        let store = crate::github::forge::accounts::ForgeAccountStore::default_store()
+            .ok_or_else(|| CommandError::from("Could not resolve app config directory"))?;
+        store.revoke_token(kind, &host)
+    })
+    .await
+}
+
+/// Remove a custom forge host from configuration and revoke any stored keychain token for it.
+#[tauri::command(async)]
+pub async fn cmd_forge_account_remove(host: String) -> Result<(), IpcError> {
+    off_thread(move || {
+        let store = crate::github::forge::accounts::ForgeAccountStore::default_store()
+            .ok_or_else(|| CommandError::from("Could not resolve app config directory"))?;
+        store.remove_account(&host)
     })
     .await
 }

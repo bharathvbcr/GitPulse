@@ -143,7 +143,7 @@
       const lastArgs = (cmd) => calls.filter((c) => c.cmd === cmd).at(-1)?.args;
       /** Answers for the narrow runs poll, in order. */
       const pollAnswers = [];
-      /** A held cmd_github_context: resolves when released. */
+      /** A held cmd_remote_context: resolves when released. */
       let contextGate = null;
       let contextMode = "ok";
       const holdContext = () => { let release; const promise = new Promise((resolve) => { release = resolve; }); return { promise, release }; };
@@ -185,7 +185,7 @@
         cmd_devmap_maybe_refresh: () => ({
           decision: "skip_unavailable", facts: { available: false, is_fresh: false, schema_ok: false, already_building: false }, reason: null,
         }),
-        cmd_github_context: async (a) => {
+        cmd_remote_context: async (a) => {
           if (contextGate) await contextGate.promise;
           // "throw": the command itself fails (offline). "error": gh answers with a
           // context that carries an error and no listings (rate limit).
@@ -286,7 +286,7 @@
       const { filterStore } = await import("../src/lib/stores/filterStore.ts");
       const { harnessStore } = await import("../src/lib/stores/harnessStore.ts");
       const { isMacOS } = await import("../src/lib/platform.ts");
-      const GitHubPanel = (await import("../src/lib/components/GitHubPanel.svelte")).default;
+      const GitHubPanel = (await import("../src/lib/components/RemotePanel.svelte")).default;
 
       const verdicts = [];
       const recordVerdict = harnessStore.recordVerdict;
@@ -595,11 +595,11 @@
           unmount(panel);
           await settle();
           contextGate = holdContext();
-          const contextsBefore = count("cmd_github_context");
+          const contextsBefore = count("cmd_remote_context");
           panel = mount(GitHubPanel, { target: stage });
           await tick();
           check("a remount draws the cached context at once, while the refetch is still out", () =>
-            text().includes("PR 5") && count("cmd_github_context") === contextsBefore + 1);
+            text().includes("PR 5") && count("cmd_remote_context") === contextsBefore + 1);
           check("a hydrated listing carries no fetch stamp until the refetch lands", () => !/fetched /.test(text()));
           check("and the refetch blanks nothing behind a full-pane placeholder", () => !!section("Open pull requests") && prCards() === 5);
           button("this branch").click();
@@ -623,11 +623,11 @@
             { available: true, checked: true, cli_present: true, owner: "acme", repo: "app", truncated: false, error: null, runs: redRows, went_red: [] },
             { available: true, checked: true, cli_present: true, owner: "acme", repo: "app", truncated: false, error: null, runs: redRows, went_red: [redTen] },
           );
-          const contextsDuringPoll = count("cmd_github_context");
+          const contextsDuringPoll = count("cmd_remote_context");
           await until(() => count("cmd_github_runs") >= 1, 15000);
           await settle();
           check("a filtered-off, collapsed in-flight run is still polled — on the narrow runs command", () =>
-            count("cmd_github_runs") >= 1 && count("cmd_github_context") === contextsDuringPoll);
+            count("cmd_github_runs") >= 1 && count("cmd_remote_context") === contextsDuringPoll);
           check("a poll that could not run leaves the fetched rows in place", () =>
             runTitles().join() === "run 1,run 2,run 3" && !text().includes("Run listing unavailable"));
           await until(() => runTitles()[0] === "polled 1", 15000);
@@ -654,12 +654,12 @@
           const rescanButton = buttons().find((b) => b.textContent.trim() === "Rescan");
           check("a run listing that could not be checked offers Rescan on the timeline", () => Boolean(rescanButton));
           contexts[A].runs_error = null;
-          const contextsBeforeRescan = count("cmd_github_context");
+          const contextsBeforeRescan = count("cmd_remote_context");
           rescanButton.click();
-          await until(() => count("cmd_github_context") > contextsBeforeRescan);
+          await until(() => count("cmd_remote_context") > contextsBeforeRescan);
           await settle();
           check("Rescan makes exactly one full context read, not a new fetch path", () =>
-            count("cmd_github_context") === contextsBeforeRescan + 1);
+            count("cmd_remote_context") === contextsBeforeRescan + 1);
           check("and a Rescan that answers clears the could-not-check notice", () =>
             !buttons().find((b) => b.textContent.trim() === "Rescan") && runTitles()[0] === "run 1");
 
@@ -778,7 +778,7 @@
             $('input[aria-label="Issue labels"]', issues()).value === "bug");
           check("and cannot send without a title", () => button("Report issue", issues()).disabled);
           await input($('input[aria-label="Issue title"]', issues()), "Search is slow");
-          const contextsBeforeReport = count("cmd_github_context");
+          const contextsBeforeReport = count("cmd_remote_context");
           button("Report issue", issues()).click();
           await until(() => text().includes("Issue reported"));
           await settle();
@@ -786,7 +786,7 @@
             lastArgs("cmd_github_create_issue")?.title === "Search is slow" && lastArgs("cmd_github_create_issue")?.labels.join() === "bug");
           check("and says so with the policy verdict, then opens it", () =>
             text().includes("Issue reported — ") && opened.some((url) => url === "https://github.com/acme/app/issues/99"));
-          check("and Remote re-reads GitHub so the issue can appear", () => count("cmd_github_context") > contextsBeforeReport);
+          check("and Remote re-reads GitHub so the issue can appear", () => count("cmd_remote_context") > contextsBeforeReport);
 
           const addButton = (n) => $$("button", issues()).filter((el) => words(el) === "Add to tasks")[n];
           const putsBefore = taskStore.length;
@@ -865,7 +865,7 @@
           await input($('input[aria-label="Release tag"]', releases()), "");
           check("an empty tag disables it again", () => button("Push release tag", releases()).disabled);
           await input($('input[aria-label="Release tag"]', releases()), "v3.0.1");
-          const contextsBeforePush = count("cmd_github_context");
+          const contextsBeforePush = count("cmd_remote_context");
           button("Push release tag", releases()).click();
           await until(() => text().includes("Pushed v3.0.1 to origin"));
           await settle();
@@ -873,7 +873,7 @@
             lastArgs("cmd_publish_release")?.tag === "v3.0.1" && lastArgs("cmd_publish_release")?.message === "Release v3.0.1" &&
             text().includes("Pushed v3.0.1 to origin — ") && text().includes("the release workflow can now build the app"));
           check("the form closes and Remote re-reads GitHub", () =>
-            !$('input[aria-label="Release tag"]', releases()) && count("cmd_github_context") > contextsBeforePush);
+            !$('input[aria-label="Release tag"]', releases()) && count("cmd_remote_context") > contextsBeforePush);
           // A message the person wrote is theirs, even one that starts with
           // "Release ": the tag rewrites only a message nobody has typed.
           button("Push release tag…", releases()).click();

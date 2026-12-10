@@ -192,7 +192,7 @@ describe("array operations on $repoStore", () => {
     "lib/components/DiffViewer.svelte": 1,
     "lib/components/FileViewer.svelte": 3,
     "lib/components/FleetView.svelte": 1,
-    "lib/components/GitHubPanel.svelte": 2,
+    "lib/components/RemotePanel.svelte": 2,
     "lib/components/RepoPanel.svelte": 1,
     "lib/components/RepoTabBar.svelte": 11,
     "lib/components/TaskAgentPanel.svelte": 1,

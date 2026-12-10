@@ -1403,7 +1403,7 @@ export function fontShorthandSize(value) {
  * what it renders; this list is the floor that keeps a migrated page from sliding back.
  */
 export const PAGE_COMPONENTS = new Set([
-  "StoragePanel", "FirebasePanel", "GitHubPanel", "CodeStackViewer", "WorkView", "HygienePanel",
+  "StoragePanel", "FirebasePanel", "RemotePanel", "CodeStackViewer", "WorkView", "HygienePanel",
   "RepoPanel", "OutgoingCommitReview", "CoverageViewer", "GlobalCleaner", "AgentsView", "HealthPanel",
 ].map((n) => `src/lib/components/${n}.svelte`));
 /** A width that is not a cap: the parent's own measure, or none. */
