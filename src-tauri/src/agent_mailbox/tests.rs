@@ -2210,3 +2210,178 @@ fn teammate_peer_agent_never_promotes_to_human_and_respects_peer_overflow_and_ma
         .iter()
         .any(|c| c.claim.text.contains("waylode_agent_inbox")));
 }
+
+#[test]
+fn backoff_progression_reaches_four_seconds_within_four_seconds() {
+    assert_eq!(POLL, Duration::from_millis(250));
+    assert_eq!(POLL_MAX, Duration::from_secs(4));
+    assert_eq!(HEARTBEAT, Duration::from_secs(4));
+    assert_eq!(WAITER_STALE, Duration::from_secs(10));
+    assert_eq!(SAFETY_RESCAN, Duration::from_secs(30));
+
+    let mut interval = POLL;
+    let mut sequence = vec![interval];
+    let mut cumulative_before_cap = Duration::ZERO;
+    while interval < POLL_MAX {
+        cumulative_before_cap += interval;
+        interval = next_poll_interval(interval);
+        sequence.push(interval);
+    }
+    assert_eq!(
+        sequence,
+        vec![
+            Duration::from_millis(250),
+            Duration::from_millis(500),
+            Duration::from_secs(1),
+            Duration::from_secs(2),
+            Duration::from_secs(4),
+        ]
+    );
+    assert!(
+        cumulative_before_cap <= Duration::from_secs(4),
+        "backoff took {cumulative_before_cap:?} to reach 4s cap"
+    );
+    assert_eq!(next_poll_interval(POLL_MAX), POLL_MAX);
+}
+
+#[test]
+fn claim_batch_uses_single_regular_files_pass() {
+    let (_dir, mailbox) = mailbox();
+    let now = SystemTime::now();
+    mailbox
+        .deposit(SESSION, "single-pass", "hello", now)
+        .unwrap();
+
+    test_counters::reset();
+    let (claimed, refused) = mailbox
+        .claim_batch_reporting_refused(SESSION, 1, now, |_| true)
+        .unwrap();
+    assert_eq!(claimed.len(), 1);
+    assert!(!refused);
+    assert_eq!(
+        test_counters::session_lock_calls(),
+        1,
+        "claim_batch_reporting_refused should acquire lock_session once"
+    );
+    assert_eq!(
+        test_counters::read_dir_calls(),
+        1,
+        "claim_batch_reporting_refused should share a single regular_files pass with expire_session"
+    );
+}
+
+#[test]
+fn idle_waiter_skips_read_dir_and_flock_when_mtimes_unchanged() {
+    let (_dir, mailbox) = mailbox();
+    mailbox.ensure_session(SESSION, SystemTime::now()).unwrap();
+
+    // Run a 4.5-second idle wait: wakes at ~0s, 0.25s, 0.75s, 1.75s, 3.75s (beat), 4.5s.
+    // Only the initial scan (and at most one racy-mtime confirmation scan at 0.25s)
+    // may touch `regular_files` / `lock_session`; all subsequent idle ticks and the
+    // heartbeat tick must issue zero `read_dir` and zero `lock_session` calls.
+    test_counters::reset();
+    let outcome = mailbox.wait(SESSION, Duration::from_millis(4500)).unwrap();
+    assert_eq!(outcome, Wait::TimedOut);
+
+    let locks = test_counters::session_lock_calls();
+    let scans = test_counters::read_dir_calls();
+    assert!(
+        locks <= 2,
+        "expected at most 2 session locks during 4.5s idle wait (initial + racy check), got {locks}"
+    );
+    // `Waiter::register_in_pool_with_cap` calls `live_waiters` (1 regular_files) + at most 2 scans.
+    assert!(
+        scans <= 3,
+        "expected at most 3 regular_files calls during 4.5s idle wait (1 register + <=2 scans), got {scans}"
+    );
+}
+
+#[test]
+fn idle_waiter_wakes_on_deposit_and_epoch_bump_and_keeps_beating() {
+    // 1. Deposit after idle backoff wakes waiter and delivers with one scan.
+    let (_dir, mailbox) = mailbox();
+    let outcome = std::thread::scope(|scope| {
+        let waiter = scope.spawn(|| {
+            test_counters::reset();
+            let res = mailbox.wait(SESSION, Duration::from_secs(15)).unwrap();
+            (
+                res,
+                test_counters::session_lock_calls(),
+                test_counters::read_dir_calls(),
+            )
+        });
+        assert!(
+            crate::test_support::env::wait_until(Duration::from_secs(5), || {
+                mailbox.listening(SESSION, SystemTime::now())
+            }),
+            "the waiter never registered"
+        );
+        // Wait past the initial 250ms + 500ms windows so the waiter is idle in backoff.
+        std::thread::sleep(Duration::from_millis(900));
+        mailbox
+            .deposit(SESSION, "after-idle", "wake up", SystemTime::now())
+            .unwrap();
+        waiter.join().unwrap()
+    });
+    assert_eq!(
+        outcome.0,
+        Wait::Message(Claim {
+            request_id: "after-idle".into(),
+            text: "wake up".into(),
+        })
+    );
+    assert!(
+        outcome.1 <= 3,
+        "expected <= 3 session locks (initial + optional racy + wake claim), got {}",
+        outcome.1
+    );
+    assert!(
+        outcome.2 <= 4,
+        "expected <= 4 regular_files calls (register + initial + optional racy + wake claim), got {}",
+        outcome.2
+    );
+
+    // 2. Heartbeat refreshes waiter file mtime within the 4s backoff ceiling so the
+    // waiter stays live well under the 10s WAITER_STALE threshold, and bumping
+    // turn_epoch after idle backoff displaces it cleanly.
+    let (_dir2, mailbox2) = self::mailbox();
+    let outcome2 = std::thread::scope(|scope| {
+        let waiter = scope.spawn(|| {
+            mailbox2
+                .wait_in_pool(SESSION, Duration::from_secs(15), WaitPool::Hosted)
+                .unwrap()
+        });
+        assert!(
+            crate::test_support::env::wait_until(Duration::from_secs(5), || {
+                mailbox2.listening(SESSION, SystemTime::now())
+            }),
+            "the second waiter never registered"
+        );
+        let dir2 = mailbox2.root.join(SESSION);
+        let waiter_path = regular_files(&dir2)
+            .into_iter()
+            .find(|(n, _)| is_waiter_name(n))
+            .map(|(n, _)| dir2.join(n))
+            .expect("waiter file should exist");
+        let initial_mtime = mtime_of(&waiter_path).expect("waiter mtime");
+
+        // Wait past the 3.75s beat point so the waiter beats at least once.
+        assert!(
+            crate::test_support::env::wait_until(Duration::from_secs(6), || {
+                mtime_of(&waiter_path).is_some_and(|m| m > initial_mtime)
+            }),
+            "waiter heartbeat did not advance registration mtime within 6s"
+        );
+        assert!(
+            mailbox2.listening(SESSION, SystemTime::now()),
+            "waiter should remain live under WAITER_STALE after heartbeat"
+        );
+
+        assert_eq!(mailbox2.bump_turn_epoch(SESSION).unwrap(), 1);
+        waiter.join().unwrap()
+    });
+    assert!(
+        matches!(outcome2, EnvelopeWait::Declined(_)),
+        "expected Declined after epoch bump, got {outcome2:?}"
+    );
+}
