@@ -465,12 +465,108 @@ fn lookup_folded(maps: &FileHitMaps, rel: &str) -> Option<HitMap> {
         .map(|(_, value)| value.clone())
 }
 
+/// Resolved artifact directories and filenames that the dedicated coverage
+/// artifact watcher monitors for a repository.
+#[derive(Debug, Clone)]
+pub struct CoverageWatchTargets {
+    pub repo_root: std::path::PathBuf,
+    /// Specific artifact parent directories (deduplicated, sorted, bounded).
+    pub directories: Vec<std::path::PathBuf>,
+    /// Expected artifact filenames (e.g. `lcov.info`, `coverage-final.json`).
+    pub filenames: HashSet<String>,
+    /// Expected repository-relative artifact paths (e.g. `coverage/lcov.info`).
+    pub relative_paths: Vec<String>,
+}
+
+/// Returns `true` when `filename` matches a recognized coverage artifact name
+/// or extension handled by the coverage scanner.
+pub(crate) fn is_known_coverage_artifact_filename(filename: &str) -> bool {
+    format_from_filename(filename).is_some()
+}
+
 pub struct CoverageScanner;
 
 impl CoverageScanner {
     pub fn scan(repo_path: &str) -> Result<CoverageReport, CommandError> {
         Self::scan_with_limits(repo_path, ScanLimits::default().with_audit_deadline())
             .map(|(report, _)| report)
+    }
+
+    /// Resolves the repository's expected coverage artifact parent directories
+    /// and filenames using the scanner's own family detection and candidate
+    /// tables, without parsing any artifacts.
+    pub fn watch_targets(repo_path: &str) -> Result<CoverageWatchTargets, CommandError> {
+        const MAX_WATCH_DIRS: usize = 64;
+        let repo = validate_repo(repo_path)?;
+        let detected = detect_families(&repo)?;
+        let candidates = collect_candidates(
+            &detected.families,
+            &detected.cargo_dirs,
+            &detected.go_mod_dirs,
+            &detected.jvm_dirs,
+        );
+
+        let mut dir_set: BTreeSet<std::path::PathBuf> = BTreeSet::new();
+        let mut filenames: HashSet<String> = HashSet::new();
+        let mut relative_paths: Vec<String> = Vec::with_capacity(candidates.len());
+
+        // Always include the repo root so root-level artifacts (`lcov.info`,
+        // `coverage.xml`, `coverage.out`) and first-time creation of `coverage/`
+        // are observed non-recursively.
+        dir_set.insert(repo.clone());
+
+        for cand in candidates {
+            relative_paths.push(cand.rel.clone());
+            let rel_path = Path::new(&cand.rel);
+            if let Some(name) = rel_path.file_name().and_then(|n| n.to_str()) {
+                filenames.insert(name.to_string());
+            }
+            if let Some(parent) = rel_path.parent() {
+                if !parent.as_os_str().is_empty() {
+                    if let Ok(joined) = sandbox_join(&repo, &parent.to_string_lossy()) {
+                        dir_set.insert(joined);
+                    }
+                }
+            }
+        }
+
+        for family in detected.families.keys() {
+            for extra in extra_dirs_for(family) {
+                if let Ok(joined) = sandbox_join(&repo, extra) {
+                    dir_set.insert(joined);
+                }
+            }
+        }
+        for dir in &detected.cargo_dirs {
+            if !dir.is_empty() {
+                if let Ok(joined) = sandbox_join(&repo, dir) {
+                    dir_set.insert(joined);
+                }
+            }
+        }
+        for dir in &detected.go_mod_dirs {
+            if !dir.is_empty() {
+                if let Ok(joined) = sandbox_join(&repo, dir) {
+                    dir_set.insert(joined);
+                }
+            }
+        }
+        for dir in &detected.jvm_dirs {
+            if !dir.is_empty() {
+                if let Ok(joined) = sandbox_join(&repo, dir) {
+                    dir_set.insert(joined);
+                }
+            }
+        }
+
+        let directories = dir_set.into_iter().take(MAX_WATCH_DIRS).collect();
+
+        Ok(CoverageWatchTargets {
+            repo_root: repo,
+            directories,
+            filenames,
+            relative_paths,
+        })
     }
 
     pub fn file_coverage(repo_path: &str, file_path: &str) -> Result<FileCoverage, CommandError> {

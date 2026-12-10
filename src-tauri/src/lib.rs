@@ -343,6 +343,8 @@ pub fn run() {
             Some(vec!["--background"]),
         ))
         .manage(crate::watcher::WatcherState::default())
+        .manage(crate::watcher::CoverageWatcherState::default())
+        .manage(crate::analyzer::CoverageVerificationState::default())
         .manage(desktop::DesktopState::default())
         .manage(workbench::WorkbenchState::default())
         .manage(mavi::MaviState::default())
@@ -773,6 +775,11 @@ pub fn run() {
             cmd_get_pulse_snapshots,
             cmd_scan_coverage,
             cmd_get_file_coverage,
+            cmd_start_coverage_watch,
+            cmd_stop_coverage_watch,
+            cmd_get_coverage_verification_history,
+            cmd_record_coverage_verification,
+            cmd_notify_coverage_session,
             cmd_scan_deps_health,
             cmd_scan_secrets,
             cmd_storage_scan,

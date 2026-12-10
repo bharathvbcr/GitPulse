@@ -94,6 +94,66 @@ import { adoptOutput, pushOutput, emitExit } from "./tauriMocks";
           }, runDelay));
           case "cmd_ai_coverage_report": aiCalls.push(args); if (knobs.aiHandler) return knobs.aiHandler(args); return { text: "1. Regenerate the JavaScript report: `npm run coverage`", reasoning: "", model: "fixture-model", base_url: "", context_window: 0, context_source: "fixture", prompt_tokens: 1, completion_tokens: 1, truncated: false, diff_truncated: false, diff_used_bytes: 0, diff_total_bytes: 0, budget: { planned_by_harness: false, before_tokens: 0, threshold_tokens: 0, insufficient: false, calibration_samples: 0 }, warnings: [] };
           case "cmd_get_file_coverage": if (knobs.detailHandler) return knobs.detailHandler(args); return { path: args.filePath, language: "TypeScript", color_hex: "#3178c6", lines: [...[1, 4, 5, 6, 7, 8, 9].map(line_no => ({ line_no, hits: 1 })), ...(mode === "redistributed" ? [45, 46, 60] : [2, 3, 60]).map(line_no => ({ line_no, hits: 0 }))], totals, truncated: false, lines_truncated: false };
+          case "cmd_start_coverage_watch":
+          case "cmd_stop_coverage_watch":
+            return null;
+          case "cmd_get_coverage_verification_history":
+          case "cmd_record_coverage_verification":
+          case "cmd_notify_coverage_session":
+            if (location.search.includes("demo=verification")) {
+              return {
+                repo_path: args.repoPath,
+                active_session_id: null,
+                runs: [
+                  {
+                    id: "cov-demo-2",
+                    recorded_at_ms: Date.now() - 12000,
+                    trigger: "session_exited",
+                    session_id: "term-42",
+                    session_launcher: "claude",
+                    session_status: "exited",
+                    overall: { lines_found: 100, lines_hit: 84, percentage: 84.0 },
+                    languages: [
+                      { language: "TypeScript", color_hex: "#3178c6", files: 3, lines_found: 70, lines_hit: 60, percentage: 85.7 },
+                      { language: "Rust", color_hex: "#dea584", files: 1, lines_found: 30, lines_hit: 24, percentage: 80.0 },
+                    ],
+                    artifact_paths: ["coverage/lcov.info"],
+                    truncated: false,
+                    delta: {
+                      overall_percentage_delta: 14.0,
+                      overall_lines_hit_delta: 14,
+                      overall_lines_found_delta: 0,
+                      languages: [
+                        { language: "TypeScript", previous_percentage: 71.4, current_percentage: 85.7, percentage_delta: 14.3, lines_hit_delta: 10, lines_found_delta: 0 },
+                        { language: "Rust", previous_percentage: 66.7, current_percentage: 80.0, percentage_delta: 13.3, lines_hit_delta: 4, lines_found_delta: 0 },
+                      ],
+                      files: [
+                        { path: "src/app.ts", language: "TypeScript", previous_percentage: 65.0, current_percentage: 90.0, percentage_delta: 25.0, lines_hit_delta: 10, lines_found_delta: 0, status: "improved" },
+                        { path: "src-tauri/src/watcher/coverage_watch.rs", language: "Rust", previous_percentage: 66.7, current_percentage: 80.0, percentage_delta: 13.3, lines_hit_delta: 4, lines_found_delta: 0, status: "improved" },
+                      ],
+                      total_changed_files: 2,
+                    },
+                  },
+                  {
+                    id: "cov-demo-1",
+                    recorded_at_ms: Date.now() - 95000,
+                    trigger: "session_started",
+                    session_id: "term-42",
+                    session_launcher: "claude",
+                    session_status: "running",
+                    overall: { lines_found: 100, lines_hit: 70, percentage: 70.0 },
+                    languages: [
+                      { language: "TypeScript", color_hex: "#3178c6", files: 3, lines_found: 70, lines_hit: 50, percentage: 71.4 },
+                      { language: "Rust", color_hex: "#dea584", files: 1, lines_found: 30, lines_hit: 20, percentage: 66.7 },
+                    ],
+                    artifact_paths: ["coverage/lcov.info"],
+                    truncated: false,
+                    delta: null,
+                  },
+                ],
+              };
+            }
+            return { repo_path: args.repoPath, active_session_id: null, runs: [] };
           case "cmd_get_file_content": {
             if (knobs.contentHandler) return knobs.contentHandler(args);
             const content = Array.from({ length: 100 }, (_, i) => `export const line${i + 1} = ${i + 1};`).join("\n");

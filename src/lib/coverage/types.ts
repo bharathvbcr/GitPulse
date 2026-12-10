@@ -99,3 +99,63 @@ export interface CoverageReport {
   /** Whether a bound cut the module search short; a partial list means partial coverage. */
   go_modules_partial?: boolean;
 }
+
+export interface CoverageArtifactHash {
+  path: string;
+  hash: string;
+}
+
+export interface CoverageArtifactChangedPayload {
+  repo_path: string;
+  artifacts: CoverageArtifactHash[];
+}
+
+export interface LanguageCoverageDelta {
+  language: string;
+  previous_percentage: number;
+  current_percentage: number;
+  percentage_delta: number;
+  lines_hit_delta: number;
+  lines_found_delta: number;
+}
+
+export interface FileCoverageDelta {
+  path: string;
+  language: string;
+  previous_percentage: number;
+  current_percentage: number;
+  percentage_delta: number;
+  lines_hit_delta: number;
+  lines_found_delta: number;
+  status: string;
+}
+
+export interface CoverageDelta {
+  overall_percentage_delta: number;
+  overall_lines_hit_delta: number;
+  overall_lines_found_delta: number;
+  languages: LanguageCoverageDelta[];
+  files: FileCoverageDelta[];
+  total_changed_files: number;
+}
+
+export interface CoverageVerificationRun {
+  id: string;
+  recorded_at_ms: number;
+  trigger: string;
+  session_id: string | null;
+  session_launcher: string | null;
+  session_status: string | null;
+  overall: CoverageTotals;
+  languages: CoverageLanguageSplit[];
+  artifact_paths: string[];
+  truncated: boolean;
+  delta: CoverageDelta | null;
+}
+
+export interface CoverageVerificationHistory {
+  repo_path: string;
+  active_session_id: string | null;
+  runs: CoverageVerificationRun[];
+}
+

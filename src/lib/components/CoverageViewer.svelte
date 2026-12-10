@@ -2,7 +2,11 @@
   import { createRepoPanelCache } from "../panels/repoPanelCache";
   import { densityStore } from "../stores/densityStore";
   import { rowHeight } from "../ui/density";
-  import type { CoverageReport, FileCoverageSummary } from "../coverage/types";
+  import type {
+    CoverageReport,
+    CoverageVerificationHistory,
+    FileCoverageSummary,
+  } from "../coverage/types";
 
   // Survives the per-tab remount so revisiting the coverage view renders the
   // last scan instantly instead of a full-pane "Scanning coverage…" flash.
@@ -95,6 +99,16 @@
   import ListPreviewToggle from "./ListPreviewToggle.svelte";
   import { LIST_PREVIEW_ROWS, previewSlice } from "../ui/previewList";
   import CoverageAgentPrompt from "./CoverageAgentPrompt.svelte";
+  import CoverageVerificationDrawer from "./CoverageVerificationDrawer.svelte";
+  import {
+    formatVerificationDeltaSummary,
+    getCoverageVerificationHistory,
+    listenCoverageArtifactChanged,
+    recordCoverageVerification,
+    startCoverageWatch,
+    stopCoverageWatch,
+  } from "../coverage/verification";
+  import { isCaseInsensitiveFs, sameRepo } from "../repos/paths";
   import { filterCoverageFiles, missedLineBlocks, moveMissedBlock, coverageScanReasons, coverageScanStatus, type CoverageFilter, type CoverageSort } from "../coverage/explorer";
   import { isImeComposition } from "../keyboard/imeGuard";
 
@@ -125,6 +139,13 @@
   let sourceScrollTop = $state(0);
   let activeMissed = $state<number | null>(null);
   let selectedScope = $state(false);
+  let verificationHistory: CoverageVerificationHistory | null = $state(null);
+  let verificationOpen = $state(false);
+  let retryNonce = $state(0);
+  const pathOptions = { caseInsensitive: isCaseInsensitiveFs() };
+  const latestDeltaSummary = $derived(
+    formatVerificationDeltaSummary(verificationHistory?.runs[0] ?? null),
+  );
   let coverageRoot = $state<HTMLDivElement>();
   let languageStrip = $state<HTMLDivElement>();
   /** The report files list in the aside opens on LIST_PREVIEW_ROWS and resets per repository. */
@@ -288,7 +309,16 @@
     const repo = $repoStore.currentPath;
     if (!repo) return;
     const guard = beginScan();
-    void scan(repo, guard);
+    void scan(repo, guard).then((fresh) => {
+      if (!fresh || !guard.isLive()) return;
+      void recordCoverageVerification(repo, "manual_rescan")
+        .then((history) => {
+          if ($currentRepoPath === repo) verificationHistory = history;
+        })
+        .catch(() => {
+          /* verification history is best-effort */
+        });
+    });
   }
 
   /** A rescan whose result the caller needs, not just its side effect. */
@@ -1288,6 +1318,8 @@
         selectedPath = null;
         scanError = null;
         isScanning = false;
+        verificationHistory = null;
+        verificationOpen = false;
         resetManvi();
         return;
       }
@@ -1327,7 +1359,55 @@
           scanError = snap.error;
         }
       });
+
+      // Load durable verification history and start the dedicated coverage
+      // artifact watcher (bypasses EventFilter and COST_FLOOR).
+      let active = true;
+      let unlistenArtifacts: (() => void) | null = null;
+      verificationHistory = null;
+      void getCoverageVerificationHistory(repo)
+        .then((history) => {
+          if (active && $currentRepoPath === repo) {
+            verificationHistory = history;
+          }
+        })
+        .catch(() => {
+          /* best-effort in headless / mock environments */
+        });
+      void startCoverageWatch(repo).catch(() => {
+        /* best-effort in headless / mock environments */
+      });
+      void listenCoverageArtifactChanged((payload) => {
+        if (!active || !sameRepo(payload.repo_path, repo, pathOptions)) return;
+        const artifactGuard = beginScan();
+        void scan(repo, artifactGuard).then((fresh) => {
+          if (!active || !fresh) return;
+          void recordCoverageVerification(repo, "artifact_changed")
+            .then((history) => {
+              if (active && $currentRepoPath === repo) {
+                verificationHistory = history;
+              }
+            })
+            .catch(() => {
+              /* best-effort */
+            });
+        });
+      })
+        .then((unlisten) => {
+          if (!active) {
+            unlisten();
+          } else {
+            unlistenArtifacts = unlisten;
+          }
+        })
+        .catch(() => {
+          /* best-effort when Tauri event bridge is unavailable */
+        });
+
       return () => {
+        active = false;
+        unlistenArtifacts?.();
+        void stopCoverageWatch(repo).catch(() => {});
         unsubscribe();
         if (scanInflight === guard) {
           guard.cancel();
@@ -1835,10 +1915,35 @@
        against the file list it sends the agent into rather than pushing the
        measurement down the page. -->
   {#key $repoStore.currentPath}
-    <CoverageAgentPrompt repoPath={$repoStore.currentPath} {report} exclusions={coverageExclusions} scanFailed={scanError !== null}
-      onRescan={rescan} scanning={isScanning} bind:selectedScope
-      focus={selectedFile ? { file: selectedFile, blocks: missedBlocks, detailAvailable: !isLoadingFile && fileLoaded && !fileError, partial: linesTruncated || scanTruncated || report?.truncated === true } : undefined} />
+    <CoverageAgentPrompt
+      repoPath={$repoStore.currentPath}
+      {report}
+      exclusions={coverageExclusions}
+      scanFailed={scanError !== null}
+      onRescan={rescan}
+      scanning={isScanning}
+      bind:selectedScope
+      {unsuccessfulScripts}
+      {latestDeltaSummary}
+      onVerificationUpdate={(history) => {
+        verificationHistory = history;
+      }}
+      {retryNonce}
+      focus={selectedFile ? { file: selectedFile, blocks: missedBlocks, detailAvailable: !isLoadingFile && fileLoaded && !fileError, partial: linesTruncated || scanTruncated || report?.truncated === true } : undefined}
+    />
   {/key}
+
+  <CoverageVerificationDrawer
+    history={verificationHistory}
+    bind:open={verificationOpen}
+    retryDisabled={!$repoStore.currentPath}
+    onRetry={() => {
+      retryNonce += 1;
+    }}
+    onSelectFile={(path) => {
+      selectFile(path);
+    }}
+  />
 
   <div class="flex-1 flex min-h-0 min-w-0">
     <div class="gp-float-card w-72 max-w-[40%] min-w-40 shrink-0 flex flex-col p-1.5 min-h-0" data-coverage-file-card>

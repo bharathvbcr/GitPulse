@@ -3,6 +3,7 @@ mod ancestors;
 /// The door `benches/watcher.rs` measures the event classifier through.
 #[doc(hidden)]
 pub mod bench_seam;
+pub mod coverage_watch;
 pub mod debouncer;
 pub(crate) mod filter;
 #[cfg(test)]
@@ -16,6 +17,10 @@ mod storm;
 mod turn_ref_tests;
 pub(crate) mod vouch;
 
+pub use coverage_watch::{
+    CoverageArtifactChangedPayload, CoverageArtifactHash, CoverageWatcherState,
+    COVERAGE_ARTIFACT_CHANGED_EVENT,
+};
 pub use debouncer::{RepoFileWatcher, WatchDegradation, WatchDegradationKind};
 pub use scope::WatchScope;
 

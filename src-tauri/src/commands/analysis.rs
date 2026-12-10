@@ -72,6 +72,73 @@ pub async fn cmd_get_file_coverage(
     off_thread(move || CoverageScanner::file_coverage(&repo_path, &file_path)).await
 }
 
+#[tauri::command(async)]
+pub async fn cmd_start_coverage_watch(
+    app: AppHandle,
+    state: State<'_, crate::watcher::CoverageWatcherState>,
+    repo_path: String,
+) -> Result<(), IpcError> {
+    let watcher_state = state.inner().clone();
+    off_thread(move || watcher_state.start_watch(app, repo_path)).await
+}
+
+#[tauri::command(async)]
+pub async fn cmd_stop_coverage_watch(
+    state: State<'_, crate::watcher::CoverageWatcherState>,
+    repo_path: String,
+) -> Result<(), IpcError> {
+    let watcher_state = state.inner().clone();
+    off_thread(move || {
+        watcher_state
+            .stop_watch(&repo_path)
+            .map_err(CommandError::from)
+    })
+    .await
+}
+
+#[tauri::command(async)]
+pub async fn cmd_get_coverage_verification_history(
+    state: State<'_, crate::analyzer::CoverageVerificationState>,
+    repo_path: String,
+) -> Result<crate::analyzer::CoverageVerificationHistory, IpcError> {
+    let verification = state.inner().clone();
+    off_thread(move || verification.get_history(&repo_path)).await
+}
+
+#[tauri::command(async)]
+pub async fn cmd_record_coverage_verification(
+    state: State<'_, crate::analyzer::CoverageVerificationState>,
+    repo_path: String,
+    trigger: String,
+    session_id: Option<String>,
+    session_launcher: Option<String>,
+    session_status: Option<String>,
+) -> Result<crate::analyzer::CoverageVerificationHistory, IpcError> {
+    let verification = state.inner().clone();
+    off_thread(move || {
+        verification.scan_and_record(
+            &repo_path,
+            &trigger,
+            session_id,
+            session_launcher,
+            session_status,
+        )
+    })
+    .await
+}
+
+#[tauri::command(async)]
+pub async fn cmd_notify_coverage_session(
+    state: State<'_, crate::analyzer::CoverageVerificationState>,
+    repo_path: String,
+    session_id: String,
+    launcher: Option<String>,
+    status: String,
+) -> Result<crate::analyzer::CoverageVerificationHistory, IpcError> {
+    let verification = state.inner().clone();
+    off_thread(move || verification.notify_session(&repo_path, session_id, launcher, status)).await
+}
+
 type DepsFlights =
     crate::singleflight::SingleFlight<String, Result<DepsHealthReport, CommandError>>;
 

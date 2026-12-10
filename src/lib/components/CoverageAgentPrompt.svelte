@@ -1,8 +1,14 @@
 <script lang="ts">
-  import { onDestroy } from "svelte";
+  import { onDestroy, untrack } from "svelte";
   import { Check, Clipboard, LoaderCircle, Terminal, RefreshCw } from "@lucide/svelte";
-  import { formatCoverageAgentPrompt, type CoverageExclusionNotice, type CoverageAgentFocus } from "../coverage/report";
-  import type { CoverageReport } from "../coverage/types";
+  import {
+    formatCoverageAgentPrompt,
+    type CoverageExclusionNotice,
+    type CoverageAgentFocus,
+    type FailedCoverageScript,
+  } from "../coverage/report";
+  import type { CoverageReport, CoverageVerificationHistory } from "../coverage/types";
+  import { notifyCoverageSession } from "../coverage/verification";
   import { copyText } from "../desktop/clipboard";
   import { repoStore } from "../stores/repoStore";
   import { PROMPT_LAUNCHERS, terminalLaunchRequests, type PromptLauncher } from "../terminal/launchRequests";
@@ -11,7 +17,20 @@
   import { isCaseInsensitiveFs, sameRepo } from "../repos/paths";
   import Checkbox from "./Checkbox.svelte";
 
-  let { repoPath, report, exclusions = [], scanFailed = false, focus, selectedScope = $bindable(false), onRescan, scanning = false }: {
+  let {
+    repoPath,
+    report,
+    exclusions = [],
+    scanFailed = false,
+    focus,
+    selectedScope = $bindable(false),
+    onRescan,
+    scanning = false,
+    unsuccessfulScripts = [],
+    latestDeltaSummary = null,
+    onVerificationUpdate,
+    retryNonce = 0,
+  }: {
     repoPath: string | null;
     report: CoverageReport | null;
     exclusions?: readonly CoverageExclusionNotice[];
@@ -20,9 +39,22 @@
     selectedScope?: boolean;
     onRescan: () => void;
     scanning?: boolean;
+    unsuccessfulScripts?: readonly FailedCoverageScript[];
+    latestDeltaSummary?: string | null;
+    onVerificationUpdate?: (history: CoverageVerificationHistory) => void;
+    retryNonce?: number;
   } = $props();
 
-  const prompt = $derived(formatCoverageAgentPrompt(report, repoPath ?? "Open a repository first", exclusions, scanFailed, selectedScope ? focus : undefined));
+  const prompt = $derived(
+    formatCoverageAgentPrompt(
+      report,
+      repoPath ?? "Open a repository first",
+      exclusions,
+      scanFailed,
+      selectedScope ? focus : undefined,
+      { unsuccessfulScripts, latestDeltaSummary },
+    ),
+  );
   const agentSessions = terminalLaunchRequests.sessions;
   // One checkout, however it is spelled: the same rule the tab strip and the
   // terminal registry match on.
@@ -43,6 +75,8 @@
   let copyTimer: ReturnType<typeof setTimeout> | undefined;
   let launchController: AbortController | undefined;
   let destroyed = false;
+  let lastNotifiedSessionKey: string | null = null;
+  let handledRetryNonce = 0;
 
   $effect(() => {
     // Feedback always refers to the snapshot currently shown in the preview.
@@ -50,6 +84,40 @@
     copied = false;
     failure = null;
     clearTimeout(copyTimer);
+  });
+
+  // Notify backend verification store on session start and when status enters
+  // "exited" so exit triggers a final verification snapshot and UI rescan.
+  $effect(() => {
+    const repo = repoPath;
+    const session = recentSession;
+    if (!repo || !session) return;
+    const transitionKey = `${repo}::${session.id}::${session.status}`;
+    if (transitionKey === lastNotifiedSessionKey) return;
+    lastNotifiedSessionKey = transitionKey;
+    const isExited = session.status === "exited";
+    void notifyCoverageSession(repo, session.id, session.status, session.launcher)
+      .then((history) => {
+        if (destroyed) return;
+        onVerificationUpdate?.(history);
+        if (isExited) onRescan();
+      })
+      .catch(() => {
+        // Best-effort: even if verification IPC is unavailable (e.g. headless mock),
+        // exiting an agent session still triggers a rescan.
+        if (!destroyed && isExited) onRescan();
+      });
+  });
+
+  // Open the preloaded prompt preview when the verification drawer requests a retry.
+  $effect(() => {
+    const nextRetry = retryNonce;
+    if (nextRetry > 0 && nextRetry !== handledRetryNonce) {
+      untrack(() => {
+        handledRetryNonce = nextRetry;
+        previewOpen = true;
+      });
+    }
   });
 
   onDestroy(() => {
@@ -158,7 +226,11 @@
       <span class="text-textMuted">{PROVIDER_LABELS[recentSession.launcher]} session: {recentSession.status}</span>
       <button type="button" class="gp-btn" data-size="sm" onclick={() => { repoStore.setTerminalOpen(true); recentSession?.reveal(); }}>View agent session</button>
       <button type="button" class="gp-btn" data-size="sm" disabled={scanning} onclick={onRescan}><RefreshCw size={11} /> Rescan results</button>
-      <span class="text-textMuted">Session status does not verify coverage. Rescan after the report is written.</span>
+      <span class="text-textMuted">
+        {recentSession.status === "exited"
+          ? "Final verification snapshot recorded on session exit."
+          : "Watching coverage artifacts live; exiting triggers a final verification snapshot."}
+      </span>
     </div>
   {/if}
   {#if !repoPath}<p class="mt-1.5 text-meta text-textMuted">Open a repository to generate its coverage prompt.</p>{/if}

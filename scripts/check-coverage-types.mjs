@@ -121,6 +121,24 @@ export const CONTRACTS = Object.freeze([
   { label: "attempt-review", rustPath: rust("workbench", "review.rs"), tsPath: ts("workbench", "attemptReview.ts"), structs: ["AttemptReview"] },
   { label: "verify-status", rustPath: rust("workbench", "verify_status.rs"), tsPath: ts("workbench", "verifyStatus.ts"), structs: ["PostedVerifyStatus"] },
   { label: "coverage", rustPath: DEFAULT_RUST_SOURCE, tsPath: DEFAULT_TS_SOURCE, structs: CHECKED_STRUCTS },
+  {
+    label: "coverage-verification",
+    rustPath: rust("analyzer", "coverage_verification.rs"),
+    tsPath: DEFAULT_TS_SOURCE,
+    structs: [
+      "LanguageCoverageDelta",
+      "FileCoverageDelta",
+      "CoverageDelta",
+      "CoverageVerificationRun",
+      "CoverageVerificationHistory",
+    ],
+  },
+  {
+    label: "coverage-watch",
+    rustPath: rust("watcher", "coverage_watch.rs"),
+    tsPath: DEFAULT_TS_SOURCE,
+    structs: ["CoverageArtifactHash", "CoverageArtifactChangedPayload"],
+  },
   { label: "terminal", rustPath: TERMINAL_RUST_SOURCE, tsPath: TERMINAL_TS_SOURCE, structs: TERMINAL_STRUCTS },
   // Whether Claude Code saved a hosted conversation (`cmd_terminal_conversations`):
   // Resume is offered only when `transcript` reads "found".
