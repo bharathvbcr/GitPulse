@@ -591,7 +591,11 @@ pub fn run() {
                 log::error!("Cleaner scheduler failed to start: {error}", error = error.message());
             }
             if let Err(error) = runner::start_tick() {
-                log::error!(target: "runner", "runner kill-switch tick failed to start: {error}");
+                log::error!(target: "runner", "Runner heartbeat & kill-switch tick failed to start: {error}");
+                supervisor::note_degraded(
+                    "runner kill switch",
+                    &format!("runner tick failed to start: {error}"),
+                );
             }
             if let Err(e) = desktop::install_menu(app.handle()) {
                 log::error!(target: "setup", "menu installation failed: {e}");

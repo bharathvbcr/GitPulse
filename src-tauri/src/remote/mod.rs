@@ -16,25 +16,28 @@ pub mod tunnel;
 #[cfg(test)]
 mod tests;
 
+use crate::runner::transport::supervisor::{DisconnectCause, MachineSupervisor};
 use config::{
     acquire_relay_lock, discover_trusted_repositories, evaluate_relay_gate, EffectiveRelayConfig,
     KeychainStatus, RemoteControlConfig, EXIT_CODE_FREE_OR_DISABLED,
 };
 use ptyd_handoff::PtydHandoffCoordinator;
+#[cfg(unix)]
+use ptyd_handoff::{TakeoverAck, TakeoverPtydRequest};
 use revocations::{
     PlatformTrustAnchor, RevocationCache, SignedRevocationList, TrustAnchorError,
     TrustAnchorProvider, DEFAULT_REVOCATION_STALE_TTL,
 };
 use serde::Serialize;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
-use tokio::sync::watch;
+use tokio::sync::{mpsc, watch};
 use tunnel::{
     now_unix_ms, now_unix_secs, run_host_tunnel_once, write_remote_approval_state,
-    HostNoiseManager, HostTunnelParams, InboxSnapshotProvider, ReconnectBackoff,
-    RemoteApprovalState, StaticInboxSnapshotProvider, TunnelSessionEnd,
+    ControlPlaneEvent, HostNoiseManager, HostTunnelParams, InboxSnapshotProvider, ReconnectBackoff,
+    RelayWireMessage, RemoteApprovalState, StaticInboxSnapshotProvider, TunnelSessionEnd,
 };
-
 /// Local Unix control socket filename under `<config_dir>/wayloded/` that
 /// accepts `TakeoverPtydRequest` JSON lines from Waylode Desktop.
 pub const RELAY_CONTROL_SOCKET_FILE: &str = "relay-control.sock";
@@ -61,15 +64,6 @@ fn try_load_cached_revocations(config_dir: &Path, cache: &Arc<Mutex<RevocationCa
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
     let _ = guard.update(list, now_unix_secs());
-}
-
-fn derive_host_device_id(identity_pub: &[u8; 32]) -> String {
-    let mut suffix = String::with_capacity(16);
-    for byte in &identity_pub[..8] {
-        use std::fmt::Write as _;
-        let _ = write!(&mut suffix, "{byte:02x}");
-    }
-    format!("host-{suffix}")
 }
 
 /// Spawns the local Unix control socket listener that coordinates
@@ -310,6 +304,240 @@ pub async fn run_relay_runtime_with_components(
     exit_code
 }
 
+/// Control-plane commands handled concurrently with the outbound relay tunnel.
+#[derive(Debug)]
+pub enum RelayControlCommand {
+    /// Desktop asks `wayloded --relay` to detach and close its `waylode-ptyd`
+    /// link so Desktop can take over within [`ptyd_handoff::HandoffRetryPolicy`].
+    #[cfg(unix)]
+    TakeoverPtyd {
+        request: TakeoverPtydRequest,
+        reply: tokio::sync::oneshot::Sender<TakeoverAck>,
+    },
+    /// Desktop disconnected cleanly; daemon may re-attach to `waylode-ptyd`.
+    DesktopDisconnected,
+}
+
+/// Summary returned when [`run_supervised_relay_loop`] exits.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SupervisedRelayOutcome {
+    pub exit_code: i32,
+    pub last_end: TunnelSessionEnd,
+    pub attempts: u32,
+    pub reconnects: u32,
+    pub takeovers_handled: u32,
+}
+
+/// Runs the supervised `wayloded --relay` outbound tunnel loop alongside a
+/// concurrent [`PtydHandoffCoordinator`] control-plane handler.
+///
+/// - Reconnects on [`TunnelSessionEnd::GoingAway`] and
+///   [`TunnelSessionEnd::TransportError`] using jittered [`ReconnectBackoff`]
+///   while updating [`crate::runner::transport::MachineSupervisor`].
+/// - Stops immediately (fail-closed, exit code `4`) on
+///   [`TunnelSessionEnd::RevokedOrDowngraded`],
+///   [`TunnelSessionEnd::KeychainLocked`], or
+///   [`TunnelSessionEnd::RevocationStale`].
+/// - Processes [`RelayControlCommand::TakeoverPtyd`] concurrently so Desktop
+///   always receives [`TakeoverAck`] without waiting for tunnel reconnects.
+#[allow(clippy::too_many_arguments)]
+pub async fn run_supervised_relay_loop(
+    params: HostTunnelParams,
+    trust: &dyn TrustAnchorProvider,
+    revocations: Arc<Mutex<RevocationCache>>,
+    noise_mgr: Arc<Mutex<HostNoiseManager>>,
+    snapshot_provider: Arc<dyn InboxSnapshotProvider>,
+    handoff: Arc<PtydHandoffCoordinator>,
+    control_rx: Option<mpsc::Receiver<RelayControlCommand>>,
+    mut shutdown: watch::Receiver<bool>,
+    inbound_tx: Option<mpsc::Sender<(String, ControlPlaneEvent)>>,
+    mut outbound_rx: Option<mpsc::Receiver<RelayWireMessage>>,
+) -> SupervisedRelayOutcome {
+    let takeovers_handled = Arc::new(AtomicU32::new(0));
+
+    // Spawn the ptyd handoff control handler so Desktop takeover requests are
+    // serviced immediately even while the tunnel is in reconnect backoff.
+    let control_task = control_rx.map(|mut rx| {
+        let handoff = Arc::clone(&handoff);
+        let takeovers = Arc::clone(&takeovers_handled);
+        let mut ctrl_shutdown = shutdown.clone();
+        tokio::spawn(async move {
+            loop {
+                tokio::select! {
+                    _ = ctrl_shutdown.changed() => {
+                        if *ctrl_shutdown.borrow() {
+                            break;
+                        }
+                    }
+                    maybe_cmd = rx.recv() => {
+                        let Some(cmd) = maybe_cmd else {
+                            break;
+                        };
+                        match cmd {
+                            #[cfg(unix)]
+                            RelayControlCommand::TakeoverPtyd { request, reply } => {
+                                let ack = handoff.handle_takeover(request);
+                                takeovers.fetch_add(1, Ordering::Relaxed);
+                                let _ = reply.send(ack);
+                            }
+                            RelayControlCommand::DesktopDisconnected => {
+                                handoff.on_desktop_disconnected();
+                            }
+                        }
+                    }
+                }
+            }
+        })
+    });
+
+    let mut supervisor = MachineSupervisor::new(
+        format!("relay:{}", params.host_device_id),
+        crate::runner::transport::RemotePosture::default(),
+        now_unix_ms() as u64,
+    );
+    let mut backoff = ReconnectBackoff::default();
+    let mut attempts: u32 = 0;
+    let mut reconnects: u32 = 0;
+
+    let (exit_code, last_end) = loop {
+        if *shutdown.borrow() {
+            break (0, TunnelSessionEnd::Shutdown);
+        }
+
+        attempts = attempts.saturating_add(1);
+        let end = run_host_tunnel_once(
+            &params,
+            trust,
+            &revocations,
+            &noise_mgr,
+            snapshot_provider.as_ref(),
+            inbound_tx.as_ref(),
+            outbound_rx.as_mut(),
+            shutdown.clone(),
+        )
+        .await;
+
+        match end {
+            TunnelSessionEnd::Shutdown => {
+                break (0, TunnelSessionEnd::Shutdown);
+            }
+            TunnelSessionEnd::RevokedOrDowngraded(reason) => {
+                log::error!(
+                    target: "wayloded",
+                    "relay closed with 4003 (revoked/downgraded): {reason}"
+                );
+                let _ = supervisor.on_disconnect(DisconnectCause::AuthDenied, now_unix_ms() as u64);
+                break (
+                    EXIT_CODE_FREE_OR_DISABLED,
+                    TunnelSessionEnd::RevokedOrDowngraded(reason),
+                );
+            }
+            TunnelSessionEnd::KeychainLocked(reason) => {
+                log::error!(
+                    target: "wayloded",
+                    "relay stopping because platform trust anchor is locked/unavailable: {reason}"
+                );
+                let _ = supervisor.on_disconnect(DisconnectCause::AuthDenied, now_unix_ms() as u64);
+                break (
+                    EXIT_CODE_FREE_OR_DISABLED,
+                    TunnelSessionEnd::KeychainLocked(reason),
+                );
+            }
+            TunnelSessionEnd::RevocationStale => {
+                log::warn!(
+                    target: "wayloded",
+                    "relay stopping because revocation cache is stale past TTL"
+                );
+                let _ = supervisor.on_disconnect(DisconnectCause::AuthDenied, now_unix_ms() as u64);
+                break (
+                    EXIT_CODE_FREE_OR_DISABLED,
+                    TunnelSessionEnd::RevocationStale,
+                );
+            }
+            TunnelSessionEnd::GoingAway(reason) => {
+                reconnects = reconnects.saturating_add(1);
+                let delay = backoff.next_delay();
+                let _ =
+                    supervisor.on_disconnect(DisconnectCause::NetworkDrop, now_unix_ms() as u64);
+                log::info!(
+                    target: "wayloded",
+                    "relay sent 1001 GoingAway ({reason}); reconnecting in {}ms (attempt {attempts})",
+                    delay.as_millis()
+                );
+                tokio::select! {
+                    _ = tokio::time::sleep(delay) => {}
+                    _ = shutdown.changed() => {
+                        if *shutdown.borrow() {
+                            break (0, TunnelSessionEnd::Shutdown);
+                        }
+                    }
+                }
+            }
+            TunnelSessionEnd::TransportError(reason) => {
+                reconnects = reconnects.saturating_add(1);
+                let delay = backoff.next_delay();
+                let _ =
+                    supervisor.on_disconnect(DisconnectCause::NetworkDrop, now_unix_ms() as u64);
+                log::warn!(
+                    target: "wayloded",
+                    "relay transport error ({reason}); reconnecting in {}ms (attempt {attempts})",
+                    delay.as_millis()
+                );
+                tokio::select! {
+                    _ = tokio::time::sleep(delay) => {}
+                    _ = shutdown.changed() => {
+                        if *shutdown.borrow() {
+                            break (0, TunnelSessionEnd::Shutdown);
+                        }
+                    }
+                }
+            }
+        }
+    };
+
+    // Release any held waylode-ptyd link on shutdown so Desktop never blocks.
+    #[cfg(unix)]
+    if handoff.holds_ptyd_link() {
+        let _ = handoff.handle_takeover(TakeoverPtydRequest {
+            desktop_pid: std::process::id(),
+        });
+    }
+
+    if let Some(handle) = control_task {
+        handle.abort();
+    }
+
+    if matches!(last_end, TunnelSessionEnd::Shutdown) {
+        let _ = write_remote_approval_state(
+            &params.state_dir,
+            &RemoteApprovalState::ReleasedToNative {
+                reason: "daemon_stopped".into(),
+                updated_at_ms: now_unix_ms(),
+            },
+        );
+    }
+
+    SupervisedRelayOutcome {
+        exit_code,
+        last_end,
+        attempts,
+        reconnects,
+        takeovers_handled: takeovers_handled.load(Ordering::Relaxed),
+    }
+}
+
+/// Stable per-host device id derived from the host device Ed25519 public key
+/// (from its seed), so distinct hosts sharing one pinned identity never collide.
+fn derive_host_device_id(seed: &[u8; 32]) -> String {
+    let pub_bytes = waylode_protocol::crypto::ed25519_public_from_secret(seed);
+    let mut hex = String::with_capacity(16);
+    for byte in &pub_bytes[..8] {
+        use std::fmt::Write as _;
+        let _ = write!(&mut hex, "{byte:02x}");
+    }
+    format!("host-{hex}")
+}
+
 /// Structured NDJSON status report emitted by `wayloded --relay` on startup
 /// or `--once` health probe.
 #[derive(Debug, Clone, Serialize)]
@@ -448,6 +676,20 @@ pub fn run_relay_with_trust_anchor(
             return EXIT_CODE_FREE_OR_DISABLED;
         }
     };
+    let host_seed = match trust.host_device_ed25519_seed() {
+        Ok(seed) => seed,
+        Err(err) => {
+            log::error!(target: "wayloded", "failed to load host Ed25519 seed: {err}");
+            let _ = write_remote_approval_state(
+                config_dir,
+                &RemoteApprovalState::ReleasedToNative {
+                    reason: err.to_string(),
+                    updated_at_ms: now_unix_ms(),
+                },
+            );
+            return EXIT_CODE_FREE_OR_DISABLED;
+        }
+    };
 
     let revocations = Arc::new(Mutex::new(RevocationCache::new(
         identity_pub,
@@ -455,7 +697,7 @@ pub fn run_relay_with_trust_anchor(
     )));
     try_load_cached_revocations(config_dir, &revocations);
 
-    let host_device_id = derive_host_device_id(&identity_pub);
+    let host_device_id = derive_host_device_id(&host_seed);
     let noise_mgr = Arc::new(Mutex::new(HostNoiseManager::new(host_device_id, 1)));
     let snapshot_provider = StaticInboxSnapshotProvider::default();
     let handoff = Arc::new(PtydHandoffCoordinator::new());

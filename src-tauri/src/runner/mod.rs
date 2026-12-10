@@ -8,6 +8,7 @@
 pub mod approval;
 pub(crate) mod bundle;
 pub mod cloud;
+pub mod control_plane;
 pub mod error;
 pub mod hostkey;
 pub mod launch;

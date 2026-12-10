@@ -326,3 +326,112 @@ fn refuses_path_traversal_relative_paths_and_untrusted_repositories() {
         "path_traversal_refused"
     );
 }
+
+#[test]
+fn runner_and_mavi_rpc_methods_enforce_trust_and_return_expected_results() {
+    let tmp = tempfile::tempdir().unwrap();
+    let trusted_dir = tmp.path().join("trusted-mavi");
+    let untrusted_dir = tmp.path().join("untrusted-mavi");
+    std::fs::create_dir_all(&trusted_dir).unwrap();
+    std::fs::create_dir_all(&untrusted_dir).unwrap();
+    init_git_repo(&trusted_dir);
+    init_git_repo(&untrusted_dir);
+    let trusted = trust_repo(&trusted_dir);
+    let untrusted = untrusted_dir
+        .canonicalize()
+        .unwrap()
+        .to_string_lossy()
+        .into_owned();
+
+    // Modify tracked file and add an untracked file in the trusted repo.
+    std::fs::write(trusted_dir.join("README.md"), "hello\nmodified\n").unwrap();
+    std::fs::write(trusted_dir.join("new_file.txt"), "brand new\n").unwrap();
+
+    let cfg = DaemonConfig::default();
+    let lines = vec![
+        serde_json::json!({
+            "id": 1,
+            "method": "runner.list_sessions",
+            "params": { "socket_name": "waylode-nonexistent-test-sock" }
+        })
+        .to_string(),
+        serde_json::json!({
+            "id": 2,
+            "method": "runner.tmux_liveness",
+            "params": { "tmux_binary": "../bad/tmux" }
+        })
+        .to_string(),
+        serde_json::json!({
+            "id": 3,
+            "method": "mavi.fingerprint",
+            "params": { "repo_path": trusted }
+        })
+        .to_string(),
+        serde_json::json!({
+            "id": 4,
+            "method": "mavi.file_diff",
+            "params": { "repo_path": trusted, "path": "README.md" }
+        })
+        .to_string(),
+        serde_json::json!({
+            "id": 5,
+            "method": "mavi.file_diff",
+            "params": { "repo_path": trusted, "path": "../etc/passwd" }
+        })
+        .to_string(),
+        serde_json::json!({
+            "id": 6,
+            "method": "mavi.fingerprint",
+            "params": { "repo_path": untrusted }
+        })
+        .to_string(),
+    ];
+
+    let responses = round_trip_lines(&lines, &cfg);
+    assert_eq!(responses.len(), 6, "{responses:?}");
+
+    // 1. runner.list_sessions returns cleanly (empty list when socket has no server).
+    assert!(responses[0].error.is_none(), "{:?}", responses[0]);
+    assert!(responses[0].result.as_ref().unwrap()["live_sessions"].is_array());
+
+    // 2. runner.tmux_liveness rejects invalid tmux binary with path traversal.
+    assert_eq!(
+        responses[1].error.as_ref().unwrap().kind,
+        "invalid_params",
+        "{:?}",
+        responses[1]
+    );
+
+    // 3. mavi.fingerprint returns modified and untracked files under trusted repo.
+    assert!(responses[2].error.is_none(), "{:?}", responses[2]);
+    let fp: crate::daemon::MaviFingerprintResult =
+        serde_json::from_value(responses[2].result.clone().unwrap()).unwrap();
+    assert!(fp.is_git_repo);
+    let root = fp.root.trim_end_matches('/');
+    let readme_key = format!("{root}/README.md");
+    let new_key = format!("{root}/new_file.txt");
+    assert!(fp.paths.contains_key(&readme_key), "paths={:?}", fp.paths);
+    assert!(fp.paths.contains_key(&new_key), "paths={:?}", fp.paths);
+
+    // 4. mavi.file_diff returns unified diff for modified tracked file.
+    assert!(responses[3].error.is_none(), "{:?}", responses[3]);
+    let diff: crate::daemon::MaviFileDiffResult =
+        serde_json::from_value(responses[3].result.clone().unwrap()).unwrap();
+    assert!(diff.patch.contains("modified"), "patch={}", diff.patch);
+
+    // 5. mavi.file_diff refuses path traversal.
+    assert_eq!(
+        responses[4].error.as_ref().unwrap().kind,
+        "path_traversal_refused",
+        "{:?}",
+        responses[4]
+    );
+
+    // 6. mavi.fingerprint refuses untrusted repo.
+    assert_eq!(
+        responses[5].error.as_ref().unwrap().kind,
+        "repository_trust_required",
+        "{:?}",
+        responses[5]
+    );
+}

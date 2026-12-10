@@ -861,23 +861,8 @@ pub async fn cmd_mavi_file_diff(
                 // Inside the thread's repository only: relative to its top
                 // level, or absolute and checked on the host to lie inside it,
                 // so a diff request cannot read another file there.
-                if !ssh::valid_remote_path(&path) {
-                    return Err(CommandError::plain(
-                        "That path is not inside the remote repository.",
-                    ));
-                }
-                let (ok, bytes, truncated) = ssh::run_remote(
-                    host,
-                    &ssh::remote_diff_command(dir, &path),
-                    Duration::from_secs(30),
-                    worktree::MAX_DIFF_BYTES,
-                )?;
-                if !ok && bytes.is_empty() {
-                    return Err(CommandError::plain(
-                        "Couldn't read that file's diff from the host.",
-                    ));
-                }
-                let patch = dc_redact::redact_secrets(&String::from_utf8_lossy(&bytes));
+                let (patch, truncated) =
+                    ssh::remote_file_diff(host, dir, &path).map_err(CommandError::plain)?;
                 Ok(MaviFileDiff { patch, truncated })
             }
         }
