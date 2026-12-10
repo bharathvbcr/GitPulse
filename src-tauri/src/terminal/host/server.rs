@@ -11,6 +11,7 @@
 //! with a reason; when the first one's connection ends — it quit, crashed, or
 //! stopped reading for [`WRITE_DEADLINE`] — the next is welcome.
 
+use super::cgroup::{self, CgroupPlan};
 use super::proto::{
     self, Envelope, Hello, HostFrame, Request, Retired, WireEnded, WireNotice, PROTOCOL,
 };
@@ -44,6 +45,9 @@ const DEPARTING_SETTLE: Duration = Duration::from_secs(2);
 /// final fire-and-forget frame queued ahead of FIN). Wakes immediately via
 /// `Condvar` when the departing connection ends.
 const HANDOFF_GRACE: Duration = Duration::from_millis(250);
+/// How long `waylode-ptyd` waits for a retiring host to release `ptyd-v*.lock`
+/// during an upgrade handoff before concluding another live host owns it.
+const LOCK_HANDOFF_WAIT: Duration = Duration::from_millis(1_500);
 /// The default for how long a host with no app and no sessions waits before it
 /// exits.
 pub const DEFAULT_IDLE_EXIT: Duration = Duration::from_secs(30);
@@ -332,6 +336,7 @@ fn mark_signalled(payload: &mut crate::terminal::TerminalExitPayload, signalled:
 struct HostEvents {
     link: Arc<Link>,
     receipts: Arc<Receipts>,
+    cgroups: Arc<Mutex<HashMap<String, CgroupPlan>>>,
     run_id: Option<String>,
     /// Set by the signal hook before it stops the sessions.
     signalled: Arc<AtomicBool>,
@@ -353,6 +358,14 @@ impl SessionEvents for HostEvents {
 
     fn exit(&self, ended: SessionEnded) {
         let mut payload = ended.payload;
+        if let Some(plan) = self
+            .cgroups
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .remove(&payload.id)
+        {
+            cgroup::cleanup_terminal_cgroup(&plan);
+        }
         mark_signalled(&mut payload, self.signalled.load(Ordering::SeqCst));
         let ended = WireEnded {
             payload,
@@ -383,6 +396,8 @@ struct Host {
     /// Test-only master holds (`Request::Hold`), released by `Release` or
     /// when the connection that took them ends.
     holds: Mutex<HashMap<String, engine::MasterHold>>,
+    /// Per-terminal Linux delegated sub-cgroup plans (cleaned up on exit).
+    cgroups: Arc<Mutex<HashMap<String, CgroupPlan>>>,
     /// Set by a granted `Retire`: the accept loop ends.
     retire: AtomicBool,
     /// Wakes the accept loop when `retire` is set, when an introduction ends
@@ -441,13 +456,34 @@ impl Host {
                 let events = Arc::new(HostEvents {
                     link: self.link.clone(),
                     receipts: self.receipts.clone(),
+                    cgroups: self.cgroups.clone(),
                     run_id: request.run_id.clone(),
                     signalled: self.signalled.clone(),
                 });
                 match engine::start_unobserved(&self.engine, request, self.sink(), events) {
                     Ok(started) => {
                         let (process, process_error) = match started.process {
-                            Ok(process) => (Some(process), None),
+                            Ok(process) => {
+                                let plan =
+                                    cgroup::attach_pid_to_terminal_cgroup(&session, process.0);
+                                if matches!(plan, CgroupPlan::DelegatedSubCgroup { .. }) {
+                                    self.cgroups
+                                        .lock()
+                                        .unwrap_or_else(PoisonError::into_inner)
+                                        .insert(session.clone(), plan);
+                                    if !self.engine.lock_sessions().contains_key(&session) {
+                                        if let Some(plan) = self
+                                            .cgroups
+                                            .lock()
+                                            .unwrap_or_else(PoisonError::into_inner)
+                                            .remove(&session)
+                                        {
+                                            cgroup::cleanup_terminal_cgroup(&plan);
+                                        }
+                                    }
+                                }
+                                (Some(process), None)
+                            }
                             Err(error) => (None, Some(error)),
                         };
                         json(proto::SpawnReply {
@@ -867,10 +903,11 @@ fn serve_with(config: ServeConfig, engine: Engine, install_shutdown_hook: bool) 
         eprintln!("waylode-ptyd: {error}");
         return exit_code::FAILED;
     }
-    let _lock = match crate::daemon_lock::acquire_named(
+    let _lock = match crate::daemon_lock::acquire_named_with_retry(
         &config.dir,
         &super::lock_name(PROTOCOL),
         crate::updates::CURRENT_VERSION,
+        LOCK_HANDOFF_WAIT,
     ) {
         crate::daemon_lock::Acquire::Held(lock) => lock,
         crate::daemon_lock::Acquire::Occupied(owner) => {
@@ -926,6 +963,7 @@ fn serve_with(config: ServeConfig, engine: Engine, install_shutdown_hook: bool) 
         receipts,
         transcripts,
         holds: Mutex::default(),
+        cgroups: Arc::default(),
         retire: AtomicBool::new(false),
         wake,
         signalled: Arc::new(AtomicBool::new(false)),
@@ -1013,9 +1051,10 @@ fn serve_with(config: ServeConfig, engine: Engine, install_shutdown_hook: bool) 
             }
         }
     };
-    drop(listener);
     // The shutdown hook holds the host for the life of the process, so the
-    // store is stopped here, not by a drop: what is queued is written first.
+    // store is stopped here, not by a drop: what is queued is written first,
+    // while the socket and lock are still held so a replacement host does not
+    // race with our lock release.
     if let Ok(transcripts) = &host.transcripts {
         transcripts.shutdown();
     }
@@ -1023,6 +1062,8 @@ fn serve_with(config: ServeConfig, engine: Engine, install_shutdown_hook: bool) 
     // host decided to go must keep it, and nothing but this host binds it
     // while the lock is held.
     let _ = std::fs::remove_file(&socket);
+    drop(listener);
+    drop(_lock);
     code
 }
 

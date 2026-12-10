@@ -382,8 +382,8 @@ pub(crate) fn route_exit_requested<R: Runtime>(
     let begin = exit::begin(app, exit::Origin::Internal);
     if begin != exit::Begin::Proceed {
         // The exit is held for a confirmation, so whatever an earlier approval
-        // chose for the hosted runs is not for this one.
-        crate::harness::hosted::reset_exit_choice();
+        // chose for hosted runs or terminals is not for this one.
+        exit::reset_quit_choices(app);
     }
     begin
 }
@@ -2352,22 +2352,26 @@ mod tests {
         assert_ne!(repository_switcher_key(&a), repository_switcher_key(&b));
     }
 
-    /// The quit's choice for hosted runs is for one approved quit. When that
-    /// quit is held for a confirmation or cancelled, a later exit nobody was
-    /// asked about (a signal) must not find `Stop` still set.
+    /// The quit's choice for hosted runs and terminals is for one approved quit.
+    /// When that quit is held for a confirmation or cancelled, a later exit
+    /// nobody was asked about (a signal) must not find `Stop` still set.
     #[test]
     fn a_prevented_or_cancelled_quit_does_not_leave_stop_behind() {
         use crate::harness::hosted::{exit_choice, set_exit_choice, ExitChoice};
         let _serial = crate::harness::sidecar::test_serial();
         let app = tauri::test::mock_builder().build(crate::context()).unwrap();
         app.manage(DesktopState::default());
+        app.manage(crate::terminal::TerminalSessions::default());
         let handle = app.handle();
         let state = handle.state::<DesktopState>();
+        let sessions = handle.state::<crate::terminal::TerminalSessions>();
 
         // A quit that proceeds keeps the choice: it is the one it was made for.
         set_exit_choice(ExitChoice::Stop);
+        sessions.set_leave_running(false);
         assert_eq!(route_exit_requested(handle, Some(0)), exit::Begin::Proceed);
         assert_eq!(exit_choice(), ExitChoice::Stop);
+        assert!(!sessions.leaves_sessions_running());
 
         // A code-less exit held behind a request already waiting is prevented.
         state.exit.arm();
@@ -2382,13 +2386,22 @@ mod tests {
             ExitChoice::Leave,
             "a prevented exit must not leave Stop set for a later exit nobody was asked about"
         );
+        assert!(
+            sessions.leaves_sessions_running(),
+            "a prevented exit must restore TerminalSessions::leaves_sessions_running() to true"
+        );
 
         // The person cancels the quit they had answered Stop to.
         set_exit_choice(ExitChoice::Stop);
+        sessions.set_leave_running(false);
         let pending = state.exit.take().expect("the open request");
         exit::settle(handle, pending, false);
         assert_eq!(exit_choice(), ExitChoice::Leave);
-        crate::harness::hosted::reset_exit_choice();
+        assert!(
+            sessions.leaves_sessions_running(),
+            "a cancelled exit must restore TerminalSessions::leaves_sessions_running() to true"
+        );
+        exit::reset_quit_choices(handle);
     }
 
     #[cfg(target_os = "macos")]
