@@ -754,7 +754,7 @@
         </nav>
         <p class="rail-note">Drafts survive view changes. {platformChord("⌘S", "Ctrl+S", $hostPlatform.os)} saves; Alt ↑/↓ navigates. Add Shift to skip resolved blocks.</p>
       </aside>
-      <main class="editor-main">
+      <section class="editor-main" aria-label="Conflict editor">
         <div class="file-toolbar">
           <div class="file-title"><FileCode2 size={15} /><span title={selectedFile ?? ""}>{selectedFile}</span></div>
           <select class="gp-select mobile-file-select" aria-label="Conflicted file" bind:value={selectedFile} disabled={isSaving}>
@@ -857,7 +857,7 @@
             </section>
           </div>
         {/if}
-      </main>
+      </section>
     </div>
   {/if}
 </div>
