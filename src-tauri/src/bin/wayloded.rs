@@ -1028,7 +1028,6 @@ mod tests {
 
         let opt_out_dir = tempfile::tempdir().expect("opt-out config dir");
         let opt_out = waylode_lib::remote::config::RemoteControlConfig {
-            tier: waylode_lib::remote::config::Tier::Pro,
             remote_control_enabled: false,
             ..Default::default()
         };
@@ -1042,7 +1041,7 @@ mod tests {
         assert_eq!(
             waylode_lib::remote::run_relay_mode(opt_out_dir.path(), true, None),
             4,
-            "pro tier with remote_control_enabled=false must exit 4"
+            "remote_control_enabled=false must exit 4"
         );
         assert!(
             !opt_out_dir
@@ -1054,7 +1053,6 @@ mod tests {
 
         let pro_dir = tempfile::tempdir().expect("pro config dir");
         let pro = waylode_lib::remote::config::RemoteControlConfig {
-            tier: waylode_lib::remote::config::Tier::Pro,
             remote_control_enabled: true,
             keychain_access_group: "com.gitpulse.test.unprovisioned-group".into(),
             ..Default::default()

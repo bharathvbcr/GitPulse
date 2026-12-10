@@ -18,12 +18,20 @@ mod tests;
 
 use config::{
     acquire_relay_lock, discover_trusted_repositories, evaluate_relay_gate, EffectiveRelayConfig,
-    KeychainStatus, RemoteControlConfig, EXIT_CODE_FREE_OR_DISABLED,
+    KeychainStatus, RelayAdmission, RemoteControlConfig, EXIT_CODE_FREE_OR_DISABLED,
+    MAX_ADMISSION_LEASE_TTL_SECS,
 };
-use revocations::{PlatformTrustAnchor, TrustAnchorError, TrustAnchorProvider};
+use revocations::{
+    fetch_relay_admission_from_relay, PlatformTrustAnchor, TrustAnchorError, TrustAnchorProvider,
+};
 use serde::Serialize;
+use sha2::{Digest as _, Sha256};
 use std::path::Path;
+use std::time::{Duration, Instant};
+use tokio::sync::watch;
 use tunnel::{now_unix_ms, now_unix_secs, write_remote_approval_state, RemoteApprovalState};
+
+const LEASE_REFRESH_INTERVAL: Duration = Duration::from_secs(60);
 
 /// Structured NDJSON status report emitted by `wayloded --relay` on startup
 /// or `--once` health probe.
@@ -40,18 +48,134 @@ pub struct RelayStartupReport {
     pub status: String,
 }
 
+fn derive_host_device_id(seed: &[u8; 32]) -> String {
+    let vk = ed25519_dalek::SigningKey::from_bytes(seed).verifying_key();
+    let digest = Sha256::digest(vk.as_bytes());
+    let mut hex = String::with_capacity(16);
+    for byte in &digest[..8] {
+        use std::fmt::Write as _;
+        let _ = write!(&mut hex, "{byte:02x}");
+    }
+    format!("host-{hex}")
+}
+
+fn acquire_live_relay_admission(
+    cfg: &RemoteControlConfig,
+    trust: &dyn TrustAnchorProvider,
+) -> Result<RelayAdmission, String> {
+    let seed = trust
+        .host_device_ed25519_seed()
+        .map_err(|e| format!("host signing seed unavailable: {e}"))?;
+    let host_device_id = derive_host_device_id(&seed);
+    let relay_url = cfg.candidate_relay_url();
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .map_err(|e| format!("failed to build admission runtime: {e}"))?;
+    rt.block_on(fetch_relay_admission_from_relay(
+        &relay_url,
+        &host_device_id,
+        &seed,
+    ))
+}
+
+/// Background periodic entitlement lease refresh for `wayloded --relay`.
+///
+/// Terminates the active relay session immediately if the relay downgrades the
+/// account to `Free`, rejects the device, or remains unreachable past the
+/// in-memory lease TTL ceiling.
+pub fn spawn_relay_lease_refresh_task(
+    config_dir: std::path::PathBuf,
+    relay_url: String,
+    host_device_id: String,
+    host_ed25519_seed: zeroize::Zeroizing<[u8; 32]>,
+    refresh_interval: Duration,
+    initial_ttl: Duration,
+    shutdown_tx: watch::Sender<bool>,
+    mut shutdown_rx: watch::Receiver<bool>,
+) -> tokio::task::JoinHandle<()> {
+    tokio::spawn(async move {
+        let mut lease_expires_at = Instant::now() + initial_ttl;
+        let mut ticker = tokio::time::interval(refresh_interval);
+        ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        ticker.tick().await;
+        loop {
+            tokio::select! {
+                _ = shutdown_rx.changed() => {
+                    if *shutdown_rx.borrow() {
+                        break;
+                    }
+                }
+                _ = ticker.tick() => {
+                    match fetch_relay_admission_from_relay(
+                        &relay_url,
+                        &host_device_id,
+                        &host_ed25519_seed,
+                    ).await {
+                        Ok(admission) => {
+                            if !admission.tier.allows_remote_control() {
+                                let reason = format!(
+                                    "entitlement_downgraded: relay returned tier '{}'",
+                                    admission.tier.as_str()
+                                );
+                                log::warn!(target: "wayloded", "terminating relay session: {reason}");
+                                let _ = write_remote_approval_state(
+                                    &config_dir,
+                                    &RemoteApprovalState::ReleasedToNative {
+                                        reason,
+                                        updated_at_ms: now_unix_ms(),
+                                    },
+                                );
+                                let _ = shutdown_tx.send(true);
+                                break;
+                            }
+                            let ttl = Duration::from_secs(
+                                admission.lease_ttl_secs.clamp(1, MAX_ADMISSION_LEASE_TTL_SECS),
+                            );
+                            lease_expires_at = Instant::now() + ttl;
+                        }
+                        Err(err) => {
+                            let is_auth_rejection = err.contains("HTTP 401") || err.contains("HTTP 403");
+                            if is_auth_rejection || Instant::now() >= lease_expires_at {
+                                let reason = if is_auth_rejection {
+                                    format!("entitlement_revoked: {err}")
+                                } else {
+                                    format!("entitlement_lease_expired: {err}")
+                                };
+                                log::warn!(target: "wayloded", "terminating relay session: {reason}");
+                                let _ = write_remote_approval_state(
+                                    &config_dir,
+                                    &RemoteApprovalState::ReleasedToNative {
+                                        reason,
+                                        updated_at_ms: now_unix_ms(),
+                                    },
+                                );
+                                let _ = shutdown_tx.send(true);
+                                break;
+                            }
+                            log::warn!(target: "wayloded", "transient relay lease refresh error (lease still valid): {err}");
+                        }
+                    }
+                }
+            }
+        }
+    })
+}
+
 /// Production entrypoint for `wayloded --relay`.
 ///
 /// Always enforces:
-/// 1. **Hard Free/Local Invariant:** checks [`evaluate_relay_gate`] BEFORE
-///    acquiring any lock or opening any Unix/network socket; exits **`4`** on
-///    `free` tier or when `remote_control_enabled == false`.
+/// 1. **Hard Free/Local Invariant:** checks `remote_control_enabled` BEFORE
+///    touching Keychain, acquiring any lock, or opening any Unix/network socket;
+///    exits **`4`** when `remote_control_enabled == false`.
 /// 2. **Production Trust Anchor Invariant (Opus #15 & #31):** loads the
 ///    OS-backed [`PlatformTrustAnchor`] (macOS Data Protection Keychain Access
 ///    Group / Linux Secret Service) and NEVER falls back to an in-memory or
-///    agent-writable file anchor. If no real platform trust anchor is
-///    provisioned or the Keychain is locked, refuses with exit **`4`** and
-///    emits `trust_anchor_unavailable` / `keychain_locked`.
+///    agent-writable file anchor.
+/// 3. **Live Relay Admission:** performs an authenticated `GET /v1/entitlements`
+///    against `gitpulse-relay` and passes the live [`RelayAdmission`] into
+///    [`evaluate_relay_gate`], failing closed with exit **`4`** if unreachable
+///    or on the `free` tier.
 pub fn run_relay_mode(
     config_dir: &Path,
     once: bool,
@@ -65,8 +189,55 @@ pub fn run_relay_mode(
         }
     };
 
+    if !cfg.remote_control_enabled {
+        log::error!(
+            target: "wayloded",
+            "remote_control opt-in is disabled; refusing to open any socket or network connection"
+        );
+        return EXIT_CODE_FREE_OR_DISABLED;
+    }
+
+    // Production trust anchor ONLY — never falls back to an in-memory anchor!
+    let platform_trust = PlatformTrustAnchor::new(&cfg.keychain_access_group);
+    if let Err(err) = platform_trust.verify_ready() {
+        let code_reason = match &err {
+            TrustAnchorError::KeychainLocked(reason) => format!("keychain_locked: {reason}"),
+            TrustAnchorError::Unavailable(reason) => format!("trust_anchor_unavailable: {reason}"),
+            TrustAnchorError::InvalidKeyMaterial(reason) => {
+                format!("trust_anchor_unavailable: {reason}")
+            }
+        };
+        log::error!(target: "wayloded", "refusing --relay startup: {code_reason}");
+        let _ = write_remote_approval_state(
+            config_dir,
+            &RemoteApprovalState::ReleasedToNative {
+                reason: code_reason,
+                updated_at_ms: now_unix_ms(),
+            },
+        );
+        return EXIT_CODE_FREE_OR_DISABLED;
+    }
+
+    let admission = match acquire_live_relay_admission(&cfg, &platform_trust) {
+        Ok(admission) => admission,
+        Err(err) => {
+            log::error!(
+                target: "wayloded",
+                "live relay admission failed (failing closed): {err}"
+            );
+            let _ = write_remote_approval_state(
+                config_dir,
+                &RemoteApprovalState::ReleasedToNative {
+                    reason: format!("relay_admission_failed: {err}"),
+                    updated_at_ms: now_unix_ms(),
+                },
+            );
+            return EXIT_CODE_FREE_OR_DISABLED;
+        }
+    };
+
     let effective: EffectiveRelayConfig =
-        match evaluate_relay_gate(&cfg, pinned_org_key, now_unix_secs()) {
+        match evaluate_relay_gate(&cfg, &admission, pinned_org_key, now_unix_secs()) {
             Ok(effective) => effective,
             Err(refusal) => {
                 log::error!(target: "wayloded", "{refusal}");
@@ -74,8 +245,6 @@ pub fn run_relay_mode(
             }
         };
 
-    // Production trust anchor ONLY — never falls back to an in-memory anchor!
-    let platform_trust = PlatformTrustAnchor::new(&effective.keychain_access_group);
     run_relay_with_trust_anchor(config_dir, once, &effective, &platform_trust)
 }
 
@@ -161,8 +330,35 @@ pub fn run_relay_with_trust_anchor(
         }
     };
 
+    let seed = trust.host_device_ed25519_seed().ok();
+    let relay_url = effective.relay_url.clone();
+    let config_dir_owned = config_dir.to_path_buf();
+
     rt.block_on(async move {
-        let _ = tokio::signal::ctrl_c().await;
+        let (shutdown_tx, mut shutdown_rx) = watch::channel(false);
+        let lease_task = seed.map(|seed| {
+            let host_device_id = derive_host_device_id(&seed);
+            spawn_relay_lease_refresh_task(
+                config_dir_owned.clone(),
+                relay_url,
+                host_device_id,
+                seed,
+                LEASE_REFRESH_INTERVAL,
+                Duration::from_secs(MAX_ADMISSION_LEASE_TTL_SECS),
+                shutdown_tx.clone(),
+                shutdown_rx.clone(),
+            )
+        });
+
+        tokio::select! {
+            _ = tokio::signal::ctrl_c() => {
+                let _ = shutdown_tx.send(true);
+            }
+            _ = shutdown_rx.changed() => {}
+        }
+        if let Some(handle) = lease_task {
+            let _ = handle.await;
+        }
     });
     let _ = write_remote_approval_state(
         config_dir,

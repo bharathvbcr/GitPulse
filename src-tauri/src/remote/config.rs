@@ -209,20 +209,54 @@ fn default_remote_config_version() -> u32 {
     REMOTE_CONFIG_SCHEMA_VERSION
 }
 
+/// Maximum lifetime of an in-memory relay admission lease (15 minutes).
+pub const MAX_ADMISSION_LEASE_TTL_SECS: u64 = 15 * 60;
+
+/// Live entitlement admission returned by an authenticated `gitpulse-relay`
+/// `GET /v1/entitlements` check.
+///
+/// Tier and `pty_input_entitled` are NEVER read from `remote-control.json`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RelayAdmission {
+    pub tier: Tier,
+    pub signed_in: bool,
+    pub pty_input_entitled: bool,
+    pub lease_ttl_secs: u64,
+}
+
+impl RelayAdmission {
+    pub fn free() -> Self {
+        Self {
+            tier: Tier::Free,
+            signed_in: false,
+            pty_input_entitled: false,
+            lease_ttl_secs: MAX_ADMISSION_LEASE_TTL_SECS,
+        }
+    }
+
+    pub fn from_tier(tier: Tier) -> Self {
+        Self {
+            tier,
+            signed_in: tier != Tier::Free,
+            pty_input_entitled: false,
+            lease_ttl_secs: MAX_ADMISSION_LEASE_TTL_SECS,
+        }
+    }
+}
+
 /// Persisted remote-control configuration loaded by `wayloded --relay`.
+///
+/// Stores ONLY non-authoritative user opt-in intent (`remote_control_enabled`),
+/// workspace roots, and connection settings. Tier and `pty_input_entitled` come
+/// exclusively from a live [`RelayAdmission`] obtained from `gitpulse-relay`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RemoteControlConfig {
     #[serde(default = "default_remote_config_version")]
     pub version: u32,
     #[serde(default)]
-    pub tier: Tier,
-    #[serde(default)]
     pub remote_control_enabled: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub relay_url: Option<String>,
-    /// Separate entitlement for `pty.input` RCE surface (Opus P0-7); off by default.
-    #[serde(default)]
-    pub pty_input_entitled: bool,
     #[serde(default = "default_keychain_access_group")]
     pub keychain_access_group: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -245,10 +279,8 @@ impl Default for RemoteControlConfig {
     fn default() -> Self {
         Self {
             version: REMOTE_CONFIG_SCHEMA_VERSION,
-            tier: Tier::Free,
             remote_control_enabled: false,
             relay_url: None,
-            pty_input_entitled: false,
             keychain_access_group: default_keychain_access_group(),
             org_policy_bundle: None,
             workspace_roots: Vec::new(),
@@ -322,6 +354,26 @@ impl RemoteControlConfig {
         parsed.version = REMOTE_CONFIG_SCHEMA_VERSION;
         Ok(parsed)
     }
+
+    /// Candidate relay URL used to perform the initial live admission check.
+    pub fn candidate_relay_url(&self) -> String {
+        if let Some(bundle) = &self.org_policy_bundle {
+            if let Some(url) = bundle
+                .relay_url
+                .as_deref()
+                .map(str::trim)
+                .filter(|u| !u.is_empty())
+            {
+                return url.to_string();
+            }
+        }
+        self.relay_url
+            .as_deref()
+            .map(str::trim)
+            .filter(|u| !u.is_empty())
+            .map(ToString::to_string)
+            .unwrap_or_else(|| DEFAULT_CLOUD_RELAY_URL.to_string())
+    }
 }
 
 /// Validated, ready-to-run relay settings produced only after all tier, opt-in,
@@ -371,29 +423,30 @@ impl std::error::Error for RelayGateError {}
 
 /// Validates whether `wayloded --relay` is permitted to start.
 ///
-/// Must be called **before** acquiring locks, binding sockets, or opening any
-/// network connection. Returns `Err(RelayGateError::FreeOrDisabled(_))`
-/// (exit code `4`) whenever `tier == Free` or `!remote_control_enabled`.
+/// Must be called **before** acquiring locks or binding sockets. Returns
+/// `Err(RelayGateError::FreeOrDisabled(_))` (exit code `4`) whenever
+/// `!cfg.remote_control_enabled` or the live [`RelayAdmission`] tier is `Free`.
 pub fn evaluate_relay_gate(
     cfg: &RemoteControlConfig,
+    admission: &RelayAdmission,
     pinned_org_key: Option<&VerifyingKey>,
     now_secs: i64,
 ) -> Result<EffectiveRelayConfig, RelayGateError> {
-    if !cfg.tier.allows_remote_control() {
-        return Err(RelayGateError::FreeOrDisabled(
-            "remote control relay is disabled on the free tier; refusing to open any socket or network connection"
-                .into(),
-        ));
-    }
     if !cfg.remote_control_enabled {
         return Err(RelayGateError::FreeOrDisabled(
             "remote_control opt-in is disabled; refusing to open any socket or network connection"
                 .into(),
         ));
     }
+    if !admission.tier.allows_remote_control() {
+        return Err(RelayGateError::FreeOrDisabled(
+            "remote control relay is disabled on the free tier; refusing to open any socket or network connection"
+                .into(),
+        ));
+    }
 
     let mut remote_approval_policy = RemoteApprovalPolicy::Allow;
-    let mut pty_input_entitled = cfg.pty_input_entitled;
+    let mut pty_input_entitled = admission.pty_input_entitled;
     let mut org_id = None;
     let mut relay_url = cfg
         .relay_url
@@ -401,7 +454,7 @@ pub fn evaluate_relay_gate(
         .filter(|u| !u.trim().is_empty())
         .unwrap_or_else(|| DEFAULT_CLOUD_RELAY_URL.to_string());
 
-    if cfg.tier == Tier::Enterprise {
+    if admission.tier == Tier::Enterprise {
         if let Some(bundle) = &cfg.org_policy_bundle {
             let org_key = pinned_org_key.ok_or_else(|| {
                 RelayGateError::InvalidEnterpriseBundle(
@@ -414,8 +467,8 @@ pub fn evaluate_relay_gate(
                 .map_err(RelayGateError::InvalidEnterpriseBundle)?;
             remote_approval_policy = bundle.remote_approval;
             // Org bundle can only narrow, never unilaterally enable pty_input
-            // without explicit local entitlement too.
-            pty_input_entitled = cfg.pty_input_entitled && bundle.allow_pty_input;
+            // without explicit live relay entitlement too.
+            pty_input_entitled = admission.pty_input_entitled && bundle.allow_pty_input;
             org_id = Some(bundle.org_id.clone());
             if let Some(bundle_url) = &bundle.relay_url {
                 if !bundle_url.trim().is_empty() {
@@ -440,14 +493,14 @@ pub fn evaluate_relay_gate(
     {
         return Err(RelayGateError::InvalidRelayUrl(format!(
             "custom BYOC relay_url is only permitted on enterprise tier (got tier '{}')",
-            cfg.tier.as_str()
+            admission.tier.as_str()
         )));
     }
 
     validate_relay_url(&relay_url, cfg.allow_insecure_loopback)?;
 
     Ok(EffectiveRelayConfig {
-        tier: cfg.tier,
+        tier: admission.tier,
         relay_url,
         remote_approval_policy,
         pty_input_entitled,

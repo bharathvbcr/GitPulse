@@ -11,8 +11,8 @@ use super::codex_app_server::{
 };
 use super::config::{
     acquire_relay_lock, discover_trusted_repositories, evaluate_relay_gate, relay_running,
-    KeychainStatus, OrgPolicyBundle, RelayGateError, RemoteApprovalPolicy, RemoteControlConfig,
-    Tier, DEFAULT_CLOUD_RELAY_URL, EXIT_CODE_FREE_OR_DISABLED,
+    KeychainStatus, OrgPolicyBundle, RelayAdmission, RelayGateError, RemoteApprovalPolicy,
+    RemoteControlConfig, Tier, DEFAULT_CLOUD_RELAY_URL, EXIT_CODE_FREE_OR_DISABLED,
 };
 use super::manvi_tickets::{
     compute_manvi_action_sha256, ManviDecisionOutcome, ManviMobileDecision, ManviTicketBridge,
@@ -135,30 +135,48 @@ fn build_verified_mobile_fixture(
 fn free_tier_and_disabled_opt_in_refuse_with_exit_4() {
     let now = now_secs();
     let default_cfg = RemoteControlConfig::default();
-    let err = evaluate_relay_gate(&default_cfg, None, now).unwrap_err();
+    let err = evaluate_relay_gate(&default_cfg, &RelayAdmission::free(), None, now).unwrap_err();
     assert!(matches!(err, RelayGateError::FreeOrDisabled(_)));
     assert_eq!(err.exit_code(), EXIT_CODE_FREE_OR_DISABLED);
     assert_eq!(err.exit_code(), 4);
 
     let free_opted_in = RemoteControlConfig {
-        tier: Tier::Free,
         remote_control_enabled: true,
         ..Default::default()
     };
     assert_eq!(
-        evaluate_relay_gate(&free_opted_in, None, now)
+        evaluate_relay_gate(&free_opted_in, &RelayAdmission::free(), None, now)
             .unwrap_err()
             .exit_code(),
         4
     );
 
     let pro_disabled = RemoteControlConfig {
-        tier: Tier::Pro,
         remote_control_enabled: false,
         ..Default::default()
     };
     assert_eq!(
-        evaluate_relay_gate(&pro_disabled, None, now)
+        evaluate_relay_gate(
+            &pro_disabled,
+            &RelayAdmission::from_tier(Tier::Pro),
+            None,
+            now
+        )
+        .unwrap_err()
+        .exit_code(),
+        4
+    );
+
+    // Editing remote-control.json to claim tier/pty_input_entitled has zero effect.
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(
+        dir.path().join(crate::remote::config::REMOTE_CONFIG_FILE),
+        r#"{"version":1,"remote_control_enabled":true,"tier":"enterprise","pty_input_entitled":true}"#,
+    )
+    .unwrap();
+    let tampered = RemoteControlConfig::load_from_dir(dir.path()).unwrap();
+    assert_eq!(
+        evaluate_relay_gate(&tampered, &RelayAdmission::free(), None, now)
             .unwrap_err()
             .exit_code(),
         4
@@ -169,7 +187,6 @@ fn free_tier_and_disabled_opt_in_refuse_with_exit_4() {
 fn run_relay_mode_refuses_with_exit_4_and_trust_anchor_unavailable_without_platform_keychain() {
     let dir = tempfile::tempdir().unwrap();
     let cfg = RemoteControlConfig {
-        tier: Tier::Pro,
         remote_control_enabled: true,
         keychain_access_group: "com.gitpulse.test.unprovisioned-trust-anchor".into(),
         ..Default::default()
@@ -204,8 +221,14 @@ fn run_relay_mode_refuses_with_exit_4_and_trust_anchor_unavailable_without_platf
     let platform = PlatformTrustAnchor::new("com.gitpulse.test.unprovisioned-trust-anchor");
     assert!(platform.verify_ready().is_err());
 
-    // Conversely, with a ready test anchor, `run_relay_with_trust_anchor` succeeds cleanly.
-    let eff = evaluate_relay_gate(&cfg, None, now_secs()).unwrap();
+    // Conversely, with a ready test anchor and live Pro admission, `run_relay_with_trust_anchor` succeeds cleanly.
+    let eff = evaluate_relay_gate(
+        &cfg,
+        &RelayAdmission::from_tier(Tier::Pro),
+        None,
+        now_secs(),
+    )
+    .unwrap();
     let ready_anchor = InMemoryTrustAnchor::unlocked([0x11; 32], [0x22; 32], [0x33; 32]);
     assert_eq!(
         run_relay_with_trust_anchor(dir.path(), true, &eff, &ready_anchor),
@@ -218,22 +241,26 @@ fn pro_team_and_enterprise_byoc_bundle_validation() {
     let now = now_secs();
 
     let pro_cfg = RemoteControlConfig {
-        tier: Tier::Pro,
         remote_control_enabled: true,
         ..Default::default()
     };
-    let eff = evaluate_relay_gate(&pro_cfg, None, now).expect("pro allowed");
+    let eff = evaluate_relay_gate(&pro_cfg, &RelayAdmission::from_tier(Tier::Pro), None, now)
+        .expect("pro allowed");
     assert_eq!(eff.relay_url, DEFAULT_CLOUD_RELAY_URL);
     assert!(!eff.pty_input_entitled);
 
     let pro_custom = RemoteControlConfig {
-        tier: Tier::Pro,
         remote_control_enabled: true,
         relay_url: Some("wss://attacker.example".into()),
         ..Default::default()
     };
     assert!(matches!(
-        evaluate_relay_gate(&pro_custom, None, now),
+        evaluate_relay_gate(
+            &pro_custom,
+            &RelayAdmission::from_tier(Tier::Pro),
+            None,
+            now
+        ),
         Err(RelayGateError::InvalidRelayUrl(_))
     ));
 
@@ -251,14 +278,19 @@ fn pro_team_and_enterprise_byoc_bundle_validation() {
     );
 
     let ent_cfg = RemoteControlConfig {
-        tier: Tier::Enterprise,
         remote_control_enabled: true,
         relay_url: Some("wss://other.example".into()),
-        pty_input_entitled: true,
         org_policy_bundle: Some(bundle.clone()),
         ..Default::default()
     };
-    let eff = evaluate_relay_gate(&ent_cfg, Some(&org_vk), now).expect("enterprise allowed");
+    let ent_admission = RelayAdmission {
+        tier: Tier::Enterprise,
+        signed_in: true,
+        pty_input_entitled: true,
+        lease_ttl_secs: 900,
+    };
+    let eff = evaluate_relay_gate(&ent_cfg, &ent_admission, Some(&org_vk), now)
+        .expect("enterprise allowed");
     assert_eq!(eff.relay_url, "wss://relay.acme.internal");
     assert_eq!(eff.remote_approval_policy, RemoteApprovalPolicy::StepUp);
     assert!(!eff.pty_input_entitled, "org bundle must narrow pty_input");
@@ -271,7 +303,7 @@ fn pro_team_and_enterprise_byoc_bundle_validation() {
         ..ent_cfg.clone()
     };
     assert!(matches!(
-        evaluate_relay_gate(&tampered_cfg, Some(&org_vk), now),
+        evaluate_relay_gate(&tampered_cfg, &ent_admission, Some(&org_vk), now),
         Err(RelayGateError::InvalidEnterpriseBundle(_))
     ));
 
@@ -286,15 +318,88 @@ fn pro_team_and_enterprise_byoc_bundle_validation() {
         "org-key-2026",
     );
     let bad_url_cfg = RemoteControlConfig {
-        tier: Tier::Enterprise,
         remote_control_enabled: true,
         org_policy_bundle: Some(bad_url_bundle),
         ..Default::default()
     };
     assert!(matches!(
-        evaluate_relay_gate(&bad_url_cfg, Some(&org_vk), now),
+        evaluate_relay_gate(&bad_url_cfg, &ent_admission, Some(&org_vk), now),
         Err(RelayGateError::InvalidRelayUrl(_))
     ));
+}
+
+#[tokio::test]
+async fn live_relay_admission_and_downgrade_or_expiry_terminates_session() {
+    use std::sync::{
+        atomic::{AtomicUsize, Ordering},
+        Arc,
+    };
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let req_count = Arc::new(AtomicUsize::new(0));
+    let req_count_srv = Arc::clone(&req_count);
+
+    let server = tokio::spawn(async move {
+        // Request 1: Pro admission; Request 2: downgraded to Free.
+        for _ in 0..2 {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let mut buf = [0u8; 2048];
+            let _ = sock.read(&mut buf).await;
+            let n = req_count_srv.fetch_add(1, Ordering::SeqCst);
+            let body = if n == 0 {
+                r#"{"entitlements":{"tier":"pro","pty_input_entitled":true,"lease_ttl_secs":300}}"#
+            } else {
+                r#"{"entitlements":{"tier":"free","pty_input_entitled":false,"lease_ttl_secs":300}}"#
+            };
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                body.len(),
+                body
+            );
+            let _ = sock.write_all(resp.as_bytes()).await;
+        }
+    });
+
+    let relay_url = format!("ws://{addr}");
+    let seed = zeroize::Zeroizing::new([0x42u8; 32]);
+    let initial =
+        super::revocations::fetch_relay_admission_from_relay(&relay_url, "host-test", &seed)
+            .await
+            .expect("initial admission");
+    assert_eq!(initial.tier, Tier::Pro);
+    assert!(initial.pty_input_entitled);
+
+    let dir = tempfile::tempdir().unwrap();
+    let (shutdown_tx, mut shutdown_rx) = tokio::sync::watch::channel(false);
+    let task = super::spawn_relay_lease_refresh_task(
+        dir.path().to_path_buf(),
+        relay_url,
+        "host-test".into(),
+        seed,
+        Duration::from_millis(25),
+        Duration::from_secs(60),
+        shutdown_tx,
+        shutdown_rx.clone(),
+    );
+
+    tokio::time::timeout(Duration::from_secs(5), shutdown_rx.changed())
+        .await
+        .expect("downgrade must trigger session termination")
+        .unwrap();
+    assert!(*shutdown_rx.borrow());
+    let _ = task.await;
+    let _ = server.await;
+
+    let state = read_remote_approval_state(dir.path()).unwrap();
+    assert!(state.is_released());
+    let json = serde_json::to_string(&state).unwrap();
+    assert!(
+        json.contains("entitlement_downgraded"),
+        "expected entitlement_downgraded, got {json}"
+    );
 }
 
 #[test]
@@ -1723,14 +1828,14 @@ fn remote_config_reads_legacy_unversioned_and_refuses_future_version_and_oversiz
     let dir = tempfile::tempdir().unwrap();
     let cfg_path = dir.path().join(crate::remote::config::REMOTE_CONFIG_FILE);
 
-    // Legacy unversioned file defaults to version 1.
+    // Legacy unversioned file defaults to version 1; legacy `tier` field is ignored.
     std::fs::write(&cfg_path, r#"{"tier":"pro","remote_control_enabled":true}"#).unwrap();
     let loaded = RemoteControlConfig::load_from_dir(dir.path()).unwrap();
     assert_eq!(
         loaded.version,
         crate::remote::config::REMOTE_CONFIG_SCHEMA_VERSION
     );
-    assert_eq!(loaded.tier, Tier::Pro);
+    assert!(loaded.remote_control_enabled);
 
     // Future schema version 2 is refused with actionable error.
     std::fs::write(

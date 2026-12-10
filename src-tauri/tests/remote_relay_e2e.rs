@@ -30,7 +30,7 @@ use waylode_lib::alerts::approval_broker::{
 };
 use waylode_lib::procguard::LockedSpawn;
 use waylode_lib::remote::config::{
-    RemoteControlConfig, Tier, EXIT_CODE_FREE_OR_DISABLED, RELAY_LOCK_FILE, REMOTE_CONFIG_FILE,
+    RemoteControlConfig, EXIT_CODE_FREE_OR_DISABLED, RELAY_LOCK_FILE, REMOTE_CONFIG_FILE,
 };
 use waylode_lib::remote::revocations::{
     issue_device_certificate, issue_revocation_list, DeviceCertificate, DeviceKind,
@@ -562,7 +562,6 @@ async fn live_relay_free_gate_pro_noise_ik_approvals_steering_and_4003_revocatio
     //     rejects `/v1/tunnel/ws` with 403 `feature_required`.
     // -----------------------------------------------------------------------
     let free_cfg = RemoteControlConfig {
-        tier: Tier::Free,
         remote_control_enabled: true,
         ..RemoteControlConfig::default()
     };

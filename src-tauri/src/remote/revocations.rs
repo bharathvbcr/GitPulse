@@ -552,3 +552,134 @@ impl RevocationCache {
         verify_device_certificate(cert, &self.identity_pub_ed25519, policy, now_secs)
     }
 }
+
+/// Converts a WebSocket relay URL to its `https://` or `http://` base URL.
+pub fn relay_ws_to_http_base(relay_url: &str) -> Result<String, String> {
+    let trimmed = relay_url.trim().trim_end_matches('/');
+    const PLAINTEXT_WS_PREFIX: &str = concat!("ws", "://");
+    if let Some(rest) = trimmed.strip_prefix("wss://") {
+        Ok(format!("https://{rest}"))
+    } else if let Some(rest) = trimmed.strip_prefix(PLAINTEXT_WS_PREFIX) {
+        Ok(format!("http://{rest}"))
+    } else if trimmed.starts_with("https://") || trimmed.starts_with("http://") {
+        Ok(trimmed.to_string())
+    } else {
+        Err(format!("unsupported relay URL scheme: {relay_url}"))
+    }
+}
+
+#[derive(serde::Deserialize)]
+struct RelayEntitlementsResponse {
+    #[serde(default)]
+    tier: Option<String>,
+    #[serde(default)]
+    effective_tier: Option<String>,
+    #[serde(default)]
+    pty_input_entitled: bool,
+    #[serde(default)]
+    lease_ttl_secs: Option<u64>,
+}
+
+#[derive(serde::Deserialize)]
+struct RelayEntitlementsEnvelope {
+    #[serde(default)]
+    entitlements: Option<RelayEntitlementsResponse>,
+    #[serde(default)]
+    tier: Option<String>,
+    #[serde(default)]
+    effective_tier: Option<String>,
+    #[serde(default)]
+    pty_input_entitled: bool,
+    #[serde(default)]
+    lease_ttl_secs: Option<u64>,
+}
+
+fn parse_wire_tier(raw: Option<&str>) -> crate::remote::config::Tier {
+    match raw.map(str::trim).map(str::to_ascii_lowercase).as_deref() {
+        Some("pro") | Some("geek") => crate::remote::config::Tier::Pro,
+        Some("team") => crate::remote::config::Tier::Team,
+        Some("enterprise") => crate::remote::config::Tier::Enterprise,
+        _ => crate::remote::config::Tier::Free,
+    }
+}
+
+/// Fetches a live [`crate::remote::config::RelayAdmission`] from
+/// `GET /v1/entitlements` using Ed25519 device-signed authentication headers.
+///
+/// Fails closed on any network, timeout, HTTP status, or JSON parse error.
+pub async fn fetch_relay_admission_from_relay(
+    relay_url: &str,
+    host_device_id: &str,
+    host_ed25519_seed: &[u8; 32],
+) -> Result<crate::remote::config::RelayAdmission, String> {
+    use base64::Engine as _;
+    use ed25519_dalek::{Signer as _, SigningKey};
+
+    let base = relay_ws_to_http_base(relay_url)?;
+    let endpoint = format!("{base}/v1/entitlements");
+    let now_secs = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    let signing_key = SigningKey::from_bytes(host_ed25519_seed);
+    let payload = format!("GET\n/v1/entitlements\n{host_device_id}\n{now_secs}");
+    let sig = signing_key.sign(payload.as_bytes());
+    let sig_b64 = base64::engine::general_purpose::STANDARD.encode(sig.to_bytes());
+
+    let _ = rustls::crypto::ring::default_provider().install_default();
+    let client = reqwest::Client::builder()
+        .timeout(Duration::from_secs(10))
+        .build()
+        .map_err(|e| format!("failed to build relay HTTP client: {e}"))?;
+
+    let resp = client
+        .get(&endpoint)
+        .header("X-Waylode-Device-Id", host_device_id)
+        .header("X-Waylode-Timestamp", now_secs.to_string())
+        .header("X-Waylode-Signature", sig_b64)
+        .send()
+        .await
+        .map_err(|e| format!("relay entitlement check failed: {e}"))?;
+
+    let status = resp.status();
+    if !status.is_success() {
+        return Err(format!(
+            "relay entitlement check returned HTTP {}",
+            status.as_u16()
+        ));
+    }
+
+    let bytes = resp
+        .bytes()
+        .await
+        .map_err(|e| format!("failed to read relay entitlement body: {e}"))?;
+    let env: RelayEntitlementsEnvelope = serde_json::from_slice(&bytes)
+        .map_err(|e| format!("invalid relay entitlement JSON: {e}"))?;
+
+    let (tier_raw, eff_raw, pty_input_entitled, ttl_opt) = match env.entitlements {
+        Some(inner) => (
+            inner.tier,
+            inner.effective_tier,
+            inner.pty_input_entitled,
+            inner.lease_ttl_secs,
+        ),
+        None => (
+            env.tier,
+            env.effective_tier,
+            env.pty_input_entitled,
+            env.lease_ttl_secs,
+        ),
+    };
+
+    let tier = parse_wire_tier(eff_raw.as_deref().or(tier_raw.as_deref()));
+    let lease_ttl_secs = ttl_opt
+        .unwrap_or(crate::remote::config::MAX_ADMISSION_LEASE_TTL_SECS)
+        .clamp(1, crate::remote::config::MAX_ADMISSION_LEASE_TTL_SECS);
+
+    Ok(crate::remote::config::RelayAdmission {
+        tier,
+        signed_in: tier != crate::remote::config::Tier::Free,
+        pty_input_entitled,
+        lease_ttl_secs,
+    })
+}
