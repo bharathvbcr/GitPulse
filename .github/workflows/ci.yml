@@ -1548,3 +1548,29 @@ jobs:
           fi
           echo "Checking $(git rev-list --count "$TIP" --not "$BASE") commit(s) in $BASE..$TIP"
           bun run check:fixture-authors "$TIP" "$BASE"
+
+  # Enforce all 19 UI and accessibility design rules in strict mode.
+  # scripts/design-lint.mjs uses only Node built-in modules and local repository
+  # files, so this job reports design violations in seconds without `bun install`.
+  design-lint:
+    name: Design Lint
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Checkout Repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+
+      - name: Setup Node.js
+        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7
+        with:
+          node-version: 22
+
+      - name: Setup Bun
+        uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2
+        with:
+          bun-version-file: package.json
+
+      - name: Design Lint Gate
+        run: bun run design:gate

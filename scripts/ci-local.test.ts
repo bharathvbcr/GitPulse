@@ -191,6 +191,10 @@ describe("ci:local mirrors the workflows it stands in for", () => {
     const gate = GATES.find((g) => g.id === "design-lint");
     expect(gate).toBeDefined();
     expect(commandLine(gate!)).toBe("bun run design:gate");
+    expect(gate?.local).toBeUndefined();
+    expect(gate?.covers).toEqual(["bun run design:gate"]);
+    expect(workflow("ci.yml")).toContain("bun run design:gate");
+    expect(workflow("release.yml")).toContain("bun run design:gate");
     const scripts = JSON.parse(readFileSync(new URL("../package.json", import.meta.url), "utf8")).scripts as Record<string, string>;
     expect(scripts["design:gate"]).toBe("node scripts/design-lint.mjs --strict");
     // A failing design gate fails the run, like any other gate.
