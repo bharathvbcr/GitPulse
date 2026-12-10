@@ -1096,7 +1096,7 @@
         aria-pressed={outlineOpen}
         data-testid="code-outline-toggle"
         class="gp-btn py-0.5! px-2! flex items-center gap-1 text-meta {outlineOpen ? 'text-accent bg-accent/15 border-accent/35' : 'text-textMuted hover:text-textPrimary'}"
-        title="Toggle DevMap symbol outline rail ({symbolIntel?.entries.length ?? 0} symbols)"
+        title="Toggle code map symbol outline rail ({symbolIntel?.entries.length ?? 0} symbols)"
       >
         <ListTree size={12} />
         <span>Outline{#if symbolIntel && symbolIntel.entries.length > 0} ({symbolIntel.entries.length}){/if}</span>
@@ -1359,7 +1359,7 @@
             <div class="flex-1 overflow-y-auto p-1.5 space-y-0.5">
               {#if !symbolIntel || !symbolIntel.available}
                 <p class="px-2 py-2 text-micro text-textMuted">
-                  {symbolIntel?.reason ?? "No DevMap symbols indexed for this file yet."}
+                  {symbolIntel?.reason ?? "No code map symbols indexed for this file yet."}
                 </p>
               {:else if symbolIntel.entries.length === 0}
                 <p class="px-2 py-2 text-micro text-textMuted">No top-level symbols in this file.</p>

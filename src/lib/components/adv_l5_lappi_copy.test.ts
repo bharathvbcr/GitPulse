@@ -29,7 +29,7 @@ function descriptionOf(label: string): string {
 
 describe("the Ask Lappi switch copy", () => {
   it("adv_l5_does_not_claim_GitPulse_sends_the_diff_nowhere_else", () => {
-    const description = descriptionOf("Ask Lappi on ambiguous commit types");
+    const description = descriptionOf("Suggest ambiguous commit types locally");
     // The subject is what is false: a scoped "this switch sends it nowhere
     // else" would be true and is not what this pins.
     expect(description).not.toMatch(/GitPulse sends it nowhere else/);

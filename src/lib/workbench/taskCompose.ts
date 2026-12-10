@@ -757,7 +757,7 @@ export function formatDraftAgentCopy(draft: DraftAgentCopy): string | null {
   const lines = [
     AGENT_COPY_COMPLETION,
     "",
-    "# Unsaved GitPulse task draft",
+    "# Unsaved Waylode task draft",
     "This has not been saved. Treat these fields as the author's current intent, not a stored revision.",
     "",
     AGENT_GUIDANCE_SECTION,

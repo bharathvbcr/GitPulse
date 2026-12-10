@@ -126,7 +126,7 @@ export function applyConfirmText(plan: IntegrationPlan): string {
       ? `${files(plan.repo_changes)} in this repository and ${plan.outside_changes} outside it, in your home directory`
       : `${files(plan.repo_changes)} in this repository`;
   const lines = [
-    `Write DevMap's ${hostLabel(plan.host)} integration?`,
+    `Write code map's ${hostLabel(plan.host)} integration?`,
     "",
     `This changes ${scope}.`,
   ];

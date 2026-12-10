@@ -100,7 +100,7 @@ export const KEY_ACTION_CATALOG: readonly KeyActionDescriptor[] = [
   { id: "diff.prev_file", label: "Previous diff file", scope: "diff", description: "Jump to previous file in diff rail ([f)" },
   { id: "diff.stage_line", label: "Stage diff line", scope: "diff", description: "Stage selected line or hunk (s)" },
   { id: "diff.unstage_line", label: "Unstage diff line", scope: "diff", description: "Unstage selected line or hunk (u)" },
-  { id: "code.goto_definition", label: "Go to definition", scope: "global", description: "Jump to DevMap symbol definition (F12 / gd)" },
+  { id: "code.goto_definition", label: "Go to definition", scope: "global", description: "Jump to code map symbol definition (F12 / gd)" },
   { id: "zoom.in", label: "Zoom in", scope: "global", description: "Increase interface zoom" },
   { id: "zoom.out", label: "Zoom out", scope: "global", description: "Decrease interface zoom" },
   { id: "zoom.reset", label: "Actual size", scope: "global", description: "Reset interface zoom" },

@@ -25,8 +25,36 @@ const EXAMPLES: Record<string, { hit: string[]; miss: string[] }> = {
   "repo map": { hit: ["Rebuild the repo map"], miss: ["Rebuild the code map", "repository map"] },
   codeintel: { hit: ["codeintel is stale", "Codeintel"], miss: ["codeintelStore", "code_intel"] },
   devmap: {
-    hit: ["Run devmap build", "devmap is stale", "(devmap)", "Install devmap."],
-    miss: ["DevMap", "devmap/status.json", "path/devmap", ".devmap", "devmapper", "devmap-cli", "mydevmap"],
+    hit: ["Run devmap build", "devmap is stale", "(devmap)", "Install devmap.", "DevMap", "Install DevMap in Settings"],
+    miss: ["devmap/status.json", "path/devmap", ".devmap", "devmapper", "devmap-cli", "mydevmap"],
+  },
+  DevCouncil: {
+    hit: ["Install DevCouncil", "devcouncil suite", "DEVCouncil"],
+    miss: ["code analysis", "devcouncilStore"],
+  },
+  Lappi: {
+    hit: ["Ask Lappi", "lappi settings", "LAPPI"],
+    miss: ["Commit type helper", "LAPPI_COLLECT=0", "lappiStore"],
+  },
+  "Pure-ODB": {
+    hit: ["Pure-ODB conflict proposals", "pure-odb"],
+    miss: ["Saved conflict proposals", "ODB"],
+  },
+  "ODB tree": {
+    hit: ["Build resolved ODB tree", "odb trees"],
+    miss: ["Build resolved snapshot", "tree"],
+  },
+  "TF-IDF": {
+    hit: ["TF-IDF name ranking", "tf-idf"],
+    miss: ["fuzzy name ranking", "IDF"],
+  },
+  "waylode-ptyd": {
+    hit: ["separate host process (waylode-ptyd)", "WAYLODE-PTYD"],
+    miss: ["background terminal host", "waylode"],
+  },
+  gitpulse: {
+    hit: ["GitPulse Health", "refs/gitpulse/proposals/", ".gitpulse-theme.json", "GITPULSE"],
+    miss: ["Waylode", "gitpulse_complete_task"],
   },
   MANVI: { hit: ["MANVI blocked this", "Ask MANVI."], miss: ["Manvi blocked this", "manvi", "MANVIA"] },
   harness: {
@@ -87,16 +115,22 @@ describe("BANNED_UI_TERMS contract", () => {
   it("is exactly the UI_RULES §3 banned line plus the glossary's never-say column", () => {
     expect(BANNED_UI_TERMS.map((banned) => banned.term).sort()).toEqual(
       [
+        "DevCouncil",
+        "Lappi",
         "MANVI",
+        "ODB tree",
         "Options",
         "Oops",
         "Preferences",
+        "Pure-ODB",
+        "TF-IDF",
         "attempt",
         "code graph",
         "codeintel",
         "could not",
         "devmap",
         "generation N",
+        "gitpulse",
         "harness",
         "is_fresh",
         "lane",
@@ -112,6 +146,7 @@ describe("BANNED_UI_TERMS contract", () => {
         "snake_case identifier",
         "successfully",
         "ticket",
+        "waylode-ptyd",
       ].sort(),
     );
   });
@@ -186,9 +221,9 @@ describe("case sensitivity where case is the point", () => {
     expect(findBannedTerms("Manvi policy blocked this.")).toEqual([]);
   });
 
-  it("bans lowercase devmap and leaves DevMap, the CLI's product name", () => {
-    expect(findBannedTerms("DevMap").map((b) => b.term)).toEqual([]);
-    expect(findBannedTerms("Install DevMap in Settings").map((b) => b.term)).toEqual([]);
+  it("bans devmap case-insensitively (both devmap and DevMap)", () => {
+    expect(findBannedTerms("DevMap").map((b) => b.term)).toEqual(["devmap"]);
+    expect(findBannedTerms("Install DevMap in Settings").map((b) => b.term)).toEqual(["devmap"]);
     expect(findBannedTerms("devmap").map((b) => b.term)).toEqual(["devmap"]);
   });
 

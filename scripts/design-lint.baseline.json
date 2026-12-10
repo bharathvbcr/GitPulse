@@ -1,6 +1,6 @@
 {
   "schema": 1,
-  "commit": "6785a34e1475c7402d0a4e9853f145802317758d",
+  "commit": "0cbecaf59962430e44ab7f47fb831b8d2c5a460f",
   "retake": "Taken at the commit above. It must be retaken at the overhaul BASE_SHA from a clean checkout (`node scripts/design-lint.mjs --baseline`), so another session's half-finished work never becomes the floor.",
   "rules": {
     "1": {
@@ -75,12 +75,26 @@
     },
     "14": {
       "name": "banned-ui-terms",
-      "total": 9,
+      "total": 53,
       "files": {
-        "src/lib/components/BrowserSession.svelte": 2,
+        "src/lib/components/BrowserSession.svelte": 3,
+        "src/lib/components/DevcouncilSuitePanel.svelte": 1,
         "src/lib/components/FirebasePanel.svelte": 4,
+        "src/lib/components/GitHubPanel.svelte": 1,
+        "src/lib/components/ReflogViewer.svelte": 1,
+        "src/lib/components/TaskHandoffForm.svelte": 2,
+        "src/lib/components/ThemeFileSettings.svelte": 1,
+        "src/lib/components/TurnCheckpointsPanel.svelte": 1,
+        "src/lib/components/WorktreesPanel.svelte": 1,
+        "src/lib/components/onboarding/SetupWizard.svelte": 14,
         "src/lib/secrets/agentPrompt.ts": 1,
-        "src/lib/workbench/taskCompose.ts": 2
+        "src/lib/tools/agentConnect.ts": 7,
+        "src/lib/tools/devcouncilInstall.ts": 10,
+        "src/lib/ui/settingsCatalog.ts": 1,
+        "src/lib/ui/settingsGroups.ts": 1,
+        "src/lib/ui/settingsSections.ts": 1,
+        "src/lib/workbench/taskCompose.ts": 2,
+        "src/lib/workbench/verifyStatus.ts": 1
       }
     },
     "15": {

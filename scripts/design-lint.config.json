@@ -40,6 +40,114 @@
       "file": "src/lib/components/HarnessBadge.svelte",
       "term": "<select>",
       "reason": "An invisible native <select> (opacity 0, inset 0) sits over a gp-select face that draws the chosen model with its own icon. The native element keeps keyboard, screen-reader role and the platform popup; the painting is the gp-select span beside it."
+    },
+    {
+      "rule": 14,
+      "file": "src/lib/components/DevcouncilSuitePanel.svelte",
+      "term": "DevCouncil",
+      "reason": "Settings → Agents CLI installer panel where the DevCouncil CLI suite name must appear."
+    },
+    {
+      "rule": 14,
+      "file": "src/lib/components/onboarding/SetupWizard.svelte",
+      "term": "DevCouncil",
+      "reason": "Settings → Agents optional CLI installer wizard where the DevCouncil binary suite name must appear."
+    },
+    {
+      "rule": 14,
+      "file": "src/lib/components/onboarding/SetupWizard.svelte",
+      "term": "devmap",
+      "reason": "Settings → Agents optional CLI installer wizard where the DevMap binary name must appear."
+    },
+    {
+      "rule": 14,
+      "file": "src/lib/tools/devcouncilInstall.ts",
+      "term": "DevCouncil",
+      "reason": "Settings → Agents CLI installer commands and status text for the DevCouncil suite."
+    },
+    {
+      "rule": 14,
+      "file": "src/lib/tools/devcouncilInstall.ts",
+      "term": "devmap",
+      "reason": "Settings → Agents CLI installer commands and status text for the DevMap CLI."
+    },
+    {
+      "rule": 14,
+      "file": "src/lib/tools/agentConnect.ts",
+      "term": "DevCouncil",
+      "reason": "Agent CLI setup prompt instructing how to install DevCouncil's optional code map CLI."
+    },
+    {
+      "rule": 14,
+      "file": "src/lib/tools/agentConnect.ts",
+      "term": "gitpulse",
+      "reason": "Agent CLI setup prompt naming the GitHub repository (bharathvbcr/GitPulse) and legacy gitpulse MCP cleanup commands."
+    },
+    {
+      "rule": 14,
+      "file": "src/lib/ui/settingsCatalog.ts",
+      "term": "devmap",
+      "reason": "Settings → Agents CLI installer row label naming the DevMap CLI."
+    },
+    {
+      "rule": 14,
+      "file": "src/lib/ui/settingsGroups.ts",
+      "term": "devmap",
+      "reason": "Settings → Agents CLI installer group heading naming the DevMap CLI."
+    },
+    {
+      "rule": 14,
+      "file": "src/lib/ui/settingsSections.ts",
+      "term": "devmap",
+      "reason": "Settings → Agents section description naming the DevMap CLI installer."
+    },
+    {
+      "rule": 14,
+      "file": "src/lib/components/BrowserSession.svelte",
+      "term": "gitpulse",
+      "reason": "Exact magic comment syntax (# gitpulse-preview: http://localhost:PORT) parsed by preview discovery."
+    },
+    {
+      "rule": 14,
+      "file": "src/lib/components/GitHubPanel.svelte",
+      "term": "gitpulse",
+      "reason": "Exact Git notes ref path (refs/notes/gitpulse/verification) stored by the backend."
+    },
+    {
+      "rule": 14,
+      "file": "src/lib/components/ReflogViewer.svelte",
+      "term": "gitpulse",
+      "reason": "Exact Git ref prefix (refs/gitpulse/ops) stored by the backend."
+    },
+    {
+      "rule": 14,
+      "file": "src/lib/components/TaskHandoffForm.svelte",
+      "term": "gitpulse",
+      "reason": "Exact worktree directory (.gitpulse/worktrees/…) and branch prefix (gitpulse/…) created by the backend."
+    },
+    {
+      "rule": 14,
+      "file": "src/lib/components/ThemeFileSettings.svelte",
+      "term": "gitpulse",
+      "reason": "Secondary legacy compatibility note naming the older .gitpulse-theme.json import format."
+    },
+    {
+      "rule": 14,
+      "file": "src/lib/components/TurnCheckpointsPanel.svelte",
+      "term": "gitpulse",
+      "reason": "Exact Git ref prefix (refs/gitpulse/turns/) stored by the backend."
+    },
+    {
+      "rule": 14,
+      "file": "src/lib/components/WorktreesPanel.svelte",
+      "term": "gitpulse",
+      "reason": "Exact repository hooks directory path (.gitpulse/hooks) read by the backend."
+    },
+    {
+      "rule": 14,
+      "file": "src/lib/workbench/verifyStatus.ts",
+      "term": "DevCouncil",
+      "reason": "Exact GitHub commit status context name (devcouncil/verify) posted via gh."
     }
   ],
   "deferred": []

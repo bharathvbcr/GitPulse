@@ -97,7 +97,7 @@
   <p class="text-textMuted text-micro leading-snug" data-testid="idle-memory-note">
     Balanced (default) frees off-screen GPU contexts and repository caches when unfocused or hidden
     (Stage 1), then hibernates the idle window after 10 minutes while keeping shells and agent
-    sessions alive in <code>gitpulse-ptyd</code> (Stage 2). Off keeps the window resident;
+    sessions alive in the background terminal host (Stage 2). Off keeps the window resident;
     Aggressive sheds faster and hibernates under critical memory pressure.
   </p>
   {#if status && (status.hibernate_count ?? 0) > 0}
