@@ -186,6 +186,7 @@ export function createSessionLifecycle(options: {
     subscription?.(); subscription = null;
     slot?.release(); slot = null;
     id = null;
+    sentSize = null;
     resizeWarned = false;
   }
   /** Tells the view when a failed start was a trust refusal, by its kind. */
@@ -466,6 +467,7 @@ export function createSessionLifecycle(options: {
       while (pendingSize && id && !disposed) {
         const size = pendingSize, target = id;
         pendingSize = null;
+        if (sentSize && sentSize.rows === size.rows && sentSize.cols === size.cols) continue;
         resizeLog.resize({
           sessionId: target,
           cause: size.cause,
@@ -473,9 +475,11 @@ export function createSessionLifecycle(options: {
           to: { cols: size.cols, rows: size.rows },
           renderer: options.renderer?.() ?? "unknown",
         });
-        sentSize = { rows: size.rows, cols: size.cols };
         try {
           await terminalDeadline(transport.resize(target, size.rows, size.cols), INPUT_HARD_MS, "Terminal resize", { clock: options.clock, pauseWhileHidden: true });
+          if (!disposed && id === target) {
+            sentSize = { rows: size.rows, cols: size.cols };
+          }
           resizeWarned = false;
         } catch (error) {
           if (!disposed && id === target && !sessionIsGone(error) && !resizeWarned) {
@@ -527,7 +531,14 @@ export function createSessionLifecycle(options: {
     write: (data: string, binary = false) => input?.write(data, binary) ?? false,
     resize(rows: number, cols: number, cause: ResizeCause = "unknown") {
       if (!Number.isFinite(rows) || !Number.isFinite(cols) || rows < 1 || cols < 1) return;
-      pendingSize = { rows: Math.min(1000, Math.round(rows)), cols: Math.min(1000, Math.round(cols)), cause };
+      const nextRows = Math.min(1000, Math.round(rows));
+      const nextCols = Math.min(1000, Math.round(cols));
+      // Skip queuing when no resize is in flight and the PTY already holds this grid.
+      if (!resizing && sentSize && sentSize.rows === nextRows && sentSize.cols === nextCols) {
+        pendingSize = null;
+        return;
+      }
+      pendingSize = { rows: nextRows, cols: nextCols, cause };
       void resizeLatest();
     },
     fail,

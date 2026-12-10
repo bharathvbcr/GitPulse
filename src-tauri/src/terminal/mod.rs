@@ -6688,6 +6688,11 @@ pub(in crate::terminal) fn engine_resize_session(
     // one thread, and a master lock that never came free must make this resize
     // fail, not take every later resize of the session down with it.
     let size = bounded_pty_size(rows, cols);
+    if entry_rows.load(Ordering::Acquire) == size.rows
+        && entry_cols.load(Ordering::Acquire) == size.cols
+    {
+        return Ok(());
+    }
     let resized = {
         let held = lock_within(&master, MASTER_LOCK_BUDGET)?;
         held.as_ref()
@@ -9789,6 +9794,41 @@ mod tests {
             .get_size()
             .unwrap();
         assert_eq!((size.rows, size.cols), (40, 120));
+        kill_session(&state, &spawned.id, KillOrigin::Unspecified).unwrap();
+    }
+
+    /// Unchanged bounded dimensions must return early without touching the PTY
+    /// master (no redundant SIGWINCH), while a real dimension change must still
+    /// reach the master and report errors such as a closed master.
+    #[cfg(unix)]
+    #[test]
+    fn unchanged_resize_skips_pty_master_and_changed_resize_still_reaches_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = TerminalSessions::default();
+        let spawned = spawn_script(&state, dir.path(), "sleep 300".into());
+        let master = state
+            .test_engine
+            .lock_sessions()
+            .get(&spawned.id)
+            .unwrap()
+            .master
+            .clone();
+
+        // Resize to a known size first.
+        resize_session(&state, &spawned.id, 35, 110).unwrap();
+
+        // While the master lock is held, an unchanged resize returns Ok(())
+        // immediately without blocking on the master or issuing a SIGWINCH.
+        let held = master.lock().unwrap();
+        resize_session(&state, &spawned.id, 35, 110).unwrap();
+        drop(held);
+
+        // If the master is closed, a resize to DIFFERENT dimensions must still
+        // surface MASTER_CLOSED rather than being masked.
+        *master.lock().unwrap() = None;
+        let err = resize_session(&state, &spawned.id, 36, 110).unwrap_err();
+        assert_eq!(err, MASTER_CLOSED);
+
         kill_session(&state, &spawned.id, KillOrigin::Unspecified).unwrap();
     }
 

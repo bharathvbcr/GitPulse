@@ -62,13 +62,25 @@ describe("resize causes name what moved the box", () => {
     expect(panel).toMatch(/function revealTab\(id: string, cause: ResizeCause = "reveal"\)/);
   });
 
-  it("tags a pane zoom and unzoom as zoom and unzoom, not as a reveal", () => {
+  it("tags a pane zoom as zoom and focuses without bypassing the unzoom hold on unzoom", () => {
     for (const fn of ["function toggleZoomPane()", "function zoomSplitPane("]) {
       const at = panel.indexOf(fn);
       const body = panel.slice(at, panel.indexOf("\n  }\n", at));
-      expect(body, fn).toContain('zoomedPaneId ? "zoom" : "unzoom"');
-      expect(body, fn).toMatch(/revealTab\((activeId|id), cause\)/);
+      expect(body, fn).toMatch(/revealTab\((activeId|id), "zoom"\)/);
+      expect(body, fn).toMatch(/focusTab\((activeId|id)\)/);
+      expect(body, fn).not.toContain('"unzoom"');
     }
+  });
+
+  it("holds sibling fits before split mutations and skips synchronous reveal fits during layout holds", () => {
+    expect(panel).toContain('sessions[paneId]?.holdFits("split")');
+    for (const fn of ["async function splitActive(", "async function splitPaneWithNewKind(", "function closeSplit()", "function removePaneFromSplit("]) {
+      const at = panel.indexOf(fn);
+      const body = panel.slice(at, panel.indexOf("\n  }\n", at));
+      expect(body, fn).toContain("holdSplitFits(");
+    }
+    const revealBody = session.slice(session.indexOf("export function reveal("), session.indexOf("export async function openFind"));
+    expect(revealBody).toContain("if (!fits.isHeld(LAYOUT_HOLD_CAUSES))");
   });
 
   it("does not call a panel toggle beside a pane that stayed on screen a reveal", () => {
