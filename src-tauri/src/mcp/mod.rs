@@ -175,8 +175,8 @@ pub const LEDGER_MAX_LIMIT: u32 = 1_000;
 pub const LEDGER_FILTER_MAX_BYTES: usize = 4_096;
 /// Ceiling on `waylode_active_changes`, matching what the backend enforces.
 pub const CHANGES_MAX_LIMIT: u32 = 500;
-/// Ceiling on the code-intelligence token budget.
-pub const BUDGET_MAX: u32 = 200_000;
+/// Ceiling on the code-intelligence token budget, read from `devmap-query`.
+pub const BUDGET_MAX: u32 = devmap_query::params::MAX_TOKEN_BUDGET;
 /// Longest `repo_path` / symbol argument accepted. Well past any real path,
 /// short enough that a megabyte of `A`s is refused before it reaches git.
 pub(crate) const MAX_ARG_CHARS: u32 = 4_096;
@@ -612,7 +612,12 @@ pub(crate) fn path_spec(description: &'static str) -> Spec {
 }
 
 pub(crate) fn budget_spec() -> Spec {
-    Spec::int("Maximum tokens of results", 1, u64::from(BUDGET_MAX))
+    Spec::int_default(
+        "Maximum tokens of results",
+        1,
+        u64::from(BUDGET_MAX),
+        i64::from(devmap_query::params::DEFAULT_TOKEN_BUDGET),
+    )
 }
 
 /// A task named the way the board names it: its `task_id` or its `item_id`.
@@ -5276,13 +5281,47 @@ fn tool_exec_error(modern: bool, message: impl Into<String>) -> Value {
 /// This is the spec's *"Servers **MUST**: Validate all tool inputs"*. Before it
 /// existed the schema was decoration and a wrong-typed argument silently became
 /// a default.
+fn normalize_case_insensitive_kind_args<'a>(
+    name: &str,
+    arguments: &'a Value,
+) -> std::borrow::Cow<'a, Value> {
+    if !matches!(
+        name,
+        "devmap_search"
+            | "devmap_explore"
+            | "waylode_codeintel_search"
+            | "waylode_codeintel_explore"
+    ) {
+        return std::borrow::Cow::Borrowed(arguments);
+    }
+    let Some(obj) = arguments.as_object() else {
+        return std::borrow::Cow::Borrowed(arguments);
+    };
+    if !obj.contains_key("kind") && !obj.contains_key("kinds") {
+        return std::borrow::Cow::Borrowed(arguments);
+    }
+    let mut cloned = obj.clone();
+    if let Some(Value::String(text)) = cloned.get_mut("kind") {
+        *text = text.to_ascii_lowercase();
+    }
+    if let Some(Value::Array(items)) = cloned.get_mut("kinds") {
+        for item in items.iter_mut() {
+            if let Value::String(text) = item {
+                *text = text.to_ascii_lowercase();
+            }
+        }
+    }
+    std::borrow::Cow::Owned(Value::Object(cloned))
+}
+
 fn validate_arguments(requested: &str, arguments: &Value) -> Result<(), String> {
     let canonical = canonical_tool_name(requested);
     let name = canonical.as_ref();
     let Some(tool) = catalog().iter().find(|t| t["name"] == name) else {
         return Ok(());
     };
-    let violations = validate::validate(arguments, &tool["inputSchema"]);
+    let normalized = normalize_case_insensitive_kind_args(name, arguments);
+    let violations = validate::validate(normalized.as_ref(), &tool["inputSchema"]);
     if violations.is_empty() {
         return Ok(());
     }

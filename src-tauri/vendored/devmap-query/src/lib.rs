@@ -33,6 +33,7 @@ pub mod map_preview;
 pub mod model;
 pub mod overlay;
 mod page;
+pub mod params;
 pub mod query_match;
 pub mod rung;
 pub mod scope;
@@ -113,6 +114,11 @@ pub use stacked::{
 
 pub use cas::{blake3_hash, CasAstStore, CAS_TOMBSTONE};
 pub use overlay::{OverlayEdge, RoaringBitmap, WorktreeOverlay};
+pub use params::{
+    DEFAULT_EXPLORE_LIMIT, DEFAULT_MIN_CONFIDENCE, DEFAULT_TOKEN_BUDGET, DEFAULT_WALK_DEPTH,
+    MAX_EXPLORE_LIMIT, MAX_LISTED_ALTERNATIVES, NEIGHBOR_FAN_OUT_MULTIPLIER, RUNG_LABELS,
+    SYMBOL_KIND_LABELS,
+};
 pub use rung::{
     filter_by_rung, histogram as rung_histogram, LadderHistogram, ResolutionLadderTier, Rung,
     RungHistogram,

@@ -51,6 +51,9 @@ impl Violation {
 const SUPPORTED_KEYWORDS: &[&str] = &[
     "type",
     "description",
+    // Non-constraining documentation metadata advertising the runtime default
+    // applied when an optional argument is omitted.
+    "default",
     "properties",
     "required",
     "additionalProperties",
@@ -432,11 +435,13 @@ pub enum Spec {
         desc: &'static str,
         min: i64,
         max: u64,
+        default: Option<i64>,
     },
     Num {
         desc: &'static str,
         min: f64,
         max: f64,
+        default: Option<f64>,
     },
     Bool {
         desc: &'static str,
@@ -447,6 +452,7 @@ pub enum Spec {
         max_items: usize,
         item_min: usize,
         item_max: usize,
+        item_enum: Option<&'static [&'static str]>,
         unit: Unit,
     },
     ObjArray {
@@ -486,6 +492,7 @@ impl Spec {
             max_items,
             item_min: 0,
             item_max,
+            item_enum: None,
             unit: Unit::Bytes,
         }
     }
@@ -498,12 +505,56 @@ impl Spec {
             max_items,
             item_min: 0,
             item_max,
+            item_enum: None,
+            unit: Unit::Chars,
+        }
+    }
+
+    /// An array of strings whose items must belong to `values`.
+    pub const fn chars_array_enum(
+        desc: &'static str,
+        min_items: usize,
+        max_items: usize,
+        item_min: usize,
+        item_max: usize,
+        values: &'static [&'static str],
+    ) -> Self {
+        Self::StrArray {
+            desc,
+            min_items,
+            max_items,
+            item_min,
+            item_max,
+            item_enum: Some(values),
             unit: Unit::Chars,
         }
     }
 
     pub const fn int(desc: &'static str, min: i64, max: u64) -> Self {
-        Self::Int { desc, min, max }
+        Self::Int {
+            desc,
+            min,
+            max,
+            default: None,
+        }
+    }
+
+    pub const fn int_default(desc: &'static str, min: i64, max: u64, default: i64) -> Self {
+        Self::Int {
+            desc,
+            min,
+            max,
+            default: Some(default),
+        }
+    }
+
+    pub const fn num_default(desc: &'static str, min: f64, max: f64, default: f64) -> Self {
+        Self::Num {
+            desc,
+            min,
+            max,
+            default: Some(default),
+        }
     }
 
     pub const fn flag(desc: &'static str) -> Self {
@@ -539,18 +590,40 @@ impl Spec {
                 "maxLength": ENUM_MAX_LEN,
                 "description": desc
             }),
-            Self::Int { desc, min, max } => json!({
-                "type": "integer",
-                "description": desc,
-                "minimum": min,
-                "maximum": max
-            }),
-            Self::Num { desc, min, max } => json!({
-                "type": "number",
-                "description": desc,
-                "minimum": min,
-                "maximum": max
-            }),
+            Self::Int {
+                desc,
+                min,
+                max,
+                default,
+            } => {
+                let mut schema = json!({
+                    "type": "integer",
+                    "description": desc,
+                    "minimum": min,
+                    "maximum": max
+                });
+                if let Some(default) = default {
+                    schema["default"] = json!(default);
+                }
+                schema
+            }
+            Self::Num {
+                desc,
+                min,
+                max,
+                default,
+            } => {
+                let mut schema = json!({
+                    "type": "number",
+                    "description": desc,
+                    "minimum": min,
+                    "maximum": max
+                });
+                if let Some(default) = default {
+                    schema["default"] = json!(default);
+                }
+                schema
+            }
             Self::Bool { desc } => json!({ "type": "boolean", "description": desc }),
             Self::StrArray {
                 desc,
@@ -558,11 +631,15 @@ impl Spec {
                 max_items,
                 item_min,
                 item_max,
+                item_enum,
                 unit,
             } => {
                 let mut item = json!({ "type": "string", "maxLength": item_max });
                 if item_min > 0 {
                     item["minLength"] = json!(item_min);
+                }
+                if let Some(values) = item_enum {
+                    item["enum"] = json!(values);
                 }
                 let mut schema = json!({
                     "type": "array",
@@ -1263,7 +1340,7 @@ mod tests {
             level: Option<u8> = Spec::int("How high", 0, 3),
             offset: Option<i64> = Spec::int("Where", 0, i64::MAX.unsigned_abs()),
             width: Option<usize> = Spec::int("How wide", 1, 64),
-            ratio: Option<f32> = Spec::Num { desc: "A ratio", min: 0.0, max: 1.0 },
+            ratio: Option<f32> = Spec::Num { desc: "A ratio", min: 0.0, max: 1.0, default: None },
             label: Option<String> = Spec::bytes("A label", 1, 6),
             tags: Option<Vec<String>> = Spec::bytes_array("Tags", 2, 3),
             on: Option<bool> = Spec::flag("Whether"),
@@ -1606,5 +1683,40 @@ mod tests {
         // The cut landed inside a run of 3-byte characters and still produced a
         // valid String; this is the boundary search working.
         assert!(message.len() > MAX_REFUSAL_BYTES - 8);
+    }
+
+    #[test]
+    fn default_metadata_keyword_is_supported_and_non_constraining() {
+        let int_schema = Spec::int_default("walk depth", 1, 64, 3).schema();
+        assert_eq!(int_schema["default"], json!(3));
+        assert!(unsupported_keywords(&int_schema).is_empty());
+        assert!(validate(&json!(3), &int_schema).is_empty());
+        assert_eq!(
+            validate(&json!(65), &int_schema)
+                .into_iter()
+                .map(|v| v.render())
+                .collect::<Vec<_>>(),
+            vec!["must be <= 64"]
+        );
+
+        let num_schema = Spec::num_default("min confidence", 0.0, 1.0, 1.0).schema();
+        assert_eq!(num_schema["default"], json!(1.0));
+        assert!(unsupported_keywords(&num_schema).is_empty());
+        assert!(validate(&json!(0.5), &num_schema).is_empty());
+        assert!(!validate(&json!(1.5), &num_schema).is_empty());
+    }
+
+    #[test]
+    fn chars_array_enum_emits_items_enum_and_enforces_it() {
+        let schema =
+            Spec::chars_array_enum("kinds", 0, 10, 1, 32, &["function", "struct"]).schema();
+        assert!(unsupported_keywords(&schema).is_empty());
+        assert_eq!(schema["items"]["enum"], json!(["function", "struct"]));
+        assert!(validate(&json!(["function", "struct"]), &schema).is_empty());
+        let violations: Vec<String> = validate(&json!(["function", "bogus"]), &schema)
+            .into_iter()
+            .map(|v| v.render())
+            .collect();
+        assert_eq!(violations, vec!["[1]: must be one of [function, struct]"]);
     }
 }

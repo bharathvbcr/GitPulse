@@ -267,8 +267,354 @@ export function schemasAt(devcouncil, rev, run = spawnSync) {
 }
 
 export const TOOL_NAMES_READER = "Waylode devmap tools (vs devmap-serve TOOL_NAMES)";
+export const PARAM_CONTRACTS_READER = "DevMap parameter contracts (devmap-query, devmap-serve, waylode-mcp)";
 const UPSTREAM_TOOLS_FILE = "devmap-serve/src/mcp.rs";
+const PARAMS_FILE = "devmap-query/src/params.rs";
 const GITPULSE_TOOLS_FILE = path.join("src-tauri", "src", "mcp", "devmap_parity.rs");
+const GITPULSE_MCP_MOD_FILE = path.join("src-tauri", "src", "mcp", "mod.rs");
+
+const PARAM_INT_CONSTS = [
+  "DEFAULT_TOKEN_BUDGET",
+  "MAX_TOKEN_BUDGET",
+  "DEFAULT_WALK_DEPTH",
+  "MAX_TRAVERSAL_DEPTH",
+  "DEFAULT_EXPLORE_LIMIT",
+  "MAX_EXPLORE_LIMIT",
+  "MAX_LISTED_ALTERNATIVES",
+  "NEIGHBOR_FAN_OUT_MULTIPLIER",
+];
+
+const PARAM_FLOAT_CONSTS = [
+  "DEFAULT_MIN_CONFIDENCE",
+  "ASK_DEFAULT_MIN_CONFIDENCE",
+];
+
+const PARAM_LIST_CONSTS = [
+  "RUNG_LABELS",
+  "SYMBOL_KIND_LABELS",
+];
+
+const ENGINE_FILE = "devmap-query/src/engine.rs";
+const ASK_FILE = "devmap-query/src/ask.rs";
+const RUNG_FILE = "devmap-query/src/rung.rs";
+
+/**
+ * Extracts a Rust integer constant (allowing `_` separators) from stripped code.
+ *
+ * @param {string} code
+ * @param {string} name
+ * @returns {number | null}
+ */
+function parseRustIntConst(code, name) {
+  const match = new RegExp(String.raw`\bpub const ${name}:\s*[iu](?:8|16|32|64|size)\s*=\s*([0-9_]+)\s*;`).exec(code);
+  if (!match) return null;
+  const value = Number(match[1].replace(/_/g, ""));
+  return Number.isSafeInteger(value) ? value : null;
+}
+
+/**
+ * Extracts a Rust float constant from stripped code.
+ *
+ * @param {string} code
+ * @param {string} name
+ * @returns {number | null}
+ */
+function parseRustFloatConst(code, name) {
+  const match = new RegExp(String.raw`\bpub const ${name}:\s*f(?:32|64)\s*=\s*([0-9]+(?:\.[0-9]+)?)\s*;`).exec(code);
+  if (!match) return null;
+  const value = Number(match[1]);
+  return Number.isFinite(value) ? value : null;
+}
+
+/**
+ * Parses canonical parameter constants and enum label lists from
+ * `devmap-query/src/{params,engine,ask,rung}.rs` via `read(relativeFile)`.
+ *
+ * @param {(file: string) => string} read
+ * @returns {{ ints: Record<string, number>, floats: Record<string, number>, lists: Record<string, string[]> } | { error: string }}
+ */
+export function parseParamsModule(read) {
+  let paramsCode;
+  let engineCode;
+  let askCode;
+  let rungCode;
+  try {
+    paramsCode = withoutTestItems(withoutComments(read(PARAMS_FILE)));
+    engineCode = withoutTestItems(withoutComments(read(ENGINE_FILE)));
+    askCode = withoutTestItems(withoutComments(read(ASK_FILE)));
+    rungCode = withoutTestItems(withoutComments(read(RUNG_FILE)));
+  } catch (err) {
+    return { error: err instanceof Error ? err.message : String(err) };
+  }
+
+  /** @type {Record<string, number>} */
+  const ints = {};
+  for (const name of ["DEFAULT_TOKEN_BUDGET", "DEFAULT_WALK_DEPTH", "DEFAULT_EXPLORE_LIMIT", "MAX_EXPLORE_LIMIT", "MAX_LISTED_ALTERNATIVES"]) {
+    const value = parseRustIntConst(paramsCode, name);
+    if (value === null) return { error: `missing integer constant ${name} in ${PARAMS_FILE}` };
+    ints[name] = value;
+  }
+
+  for (const name of ["MAX_TOKEN_BUDGET", "MAX_TRAVERSAL_DEPTH"]) {
+    const direct = parseRustIntConst(paramsCode, name);
+    const delegated = new RegExp(String.raw`\bpub const ${name}\b[^;]*=`).test(paramsCode)
+      ? parseRustIntConst(engineCode, name)
+      : null;
+    const value = direct ?? delegated;
+    if (value === null) return { error: `missing integer constant ${name}` };
+    ints[name] = value;
+  }
+
+  const directFanOut = parseRustIntConst(paramsCode, "NEIGHBOR_FAN_OUT_MULTIPLIER");
+  if (directFanOut !== null) {
+    ints.NEIGHBOR_FAN_OUT_MULTIPLIER = directFanOut;
+  } else {
+    const mulMatch = /\bpub const NEIGHBOR_FAN_OUT_MULTIPLIER:\s*usize\s*=\s*MAX_NEIGHBOR_TARGETS\s*\*\s*(\d+)\s*;/.exec(paramsCode);
+    const maxTargets = parseRustIntConst(engineCode, "MAX_NEIGHBOR_TARGETS");
+    if (!mulMatch || maxTargets === null) return { error: "missing NEIGHBOR_FAN_OUT_MULTIPLIER" };
+    ints.NEIGHBOR_FAN_OUT_MULTIPLIER = maxTargets * Number(mulMatch[1]);
+  }
+
+  /** @type {Record<string, number>} */
+  const floats = {};
+  const defaultConf = parseRustFloatConst(paramsCode, "DEFAULT_MIN_CONFIDENCE");
+  if (defaultConf === null) return { error: `missing float constant DEFAULT_MIN_CONFIDENCE in ${PARAMS_FILE}` };
+  floats.DEFAULT_MIN_CONFIDENCE = defaultConf;
+
+  const directAskConf = parseRustFloatConst(paramsCode, "ASK_DEFAULT_MIN_CONFIDENCE");
+  if (directAskConf !== null) {
+    floats.ASK_DEFAULT_MIN_CONFIDENCE = directAskConf;
+  } else if (/\bpub const ASK_DEFAULT_MIN_CONFIDENCE\b/.test(paramsCode)) {
+    const askLiteral = parseRustFloatConst(askCode, "ASK_DEFAULT_MIN_CONFIDENCE");
+    if (askLiteral !== null) {
+      floats.ASK_DEFAULT_MIN_CONFIDENCE = askLiteral;
+    } else if (/Rung::Deterministic\.floor_millis\(\)\s*as\s*f32\s*\/\s*1000\.0/.test(askCode)) {
+      floats.ASK_DEFAULT_MIN_CONFIDENCE = 1.0;
+    } else {
+      return { error: `unreadable ASK_DEFAULT_MIN_CONFIDENCE in ${ASK_FILE}` };
+    }
+  } else {
+    return { error: `missing ASK_DEFAULT_MIN_CONFIDENCE in ${PARAMS_FILE}` };
+  }
+
+  /** @type {Record<string, string[]>} */
+  const lists = {};
+  const directRungs = rustListNames(paramsCode, /\bpub const RUNG_LABELS\b[^=]*=\s*&\[/, /"([^"]+)"/g);
+  if (directRungs !== null) {
+    lists.RUNG_LABELS = directRungs;
+  } else {
+    const variantRefs = rustListNames(paramsCode, /\bpub const RUNG_LABELS\b[^=]*=\s*&\[/, /Rung::([A-Za-z0-9_]+)\.label\(\)/g);
+    if (variantRefs === null) return { error: `missing list constant RUNG_LABELS in ${PARAMS_FILE}` };
+    const labelBlock = /pub const fn label\s*\(self\)\s*->\s*&'static str\s*\{[\s\S]*?\n\s*\}/.exec(rungCode)?.[0] ?? "";
+    /** @type {Record<string, string>} */
+    const variantMap = {};
+    for (const m of labelBlock.matchAll(/Rung::([A-Za-z0-9_]+)\s*=>\s*"([^"]+)"/g)) {
+      variantMap[m[1]] = m[2];
+    }
+    const resolved = variantRefs.map((v) => variantMap[v]);
+    if (resolved.some((v) => !v)) return { error: `unresolved RUNG_LABELS variants in ${RUNG_FILE}` };
+    lists.RUNG_LABELS = resolved;
+  }
+
+  const kinds = rustListNames(paramsCode, /\bpub const SYMBOL_KIND_LABELS\b[^=]*=\s*&\[/, /"([^"]+)"/g);
+  if (kinds === null) return { error: `missing list constant SYMBOL_KIND_LABELS in ${PARAMS_FILE}` };
+  lists.SYMBOL_KIND_LABELS = kinds;
+
+  return { ints, floats, lists };
+}
+
+/**
+ * Checks that `waylode-mcp` wires its parameter defaults, bounds, enums,
+ * aliases, and `file::symbol` guidance to `devmap_query::params`.
+ *
+ * @param {string} devmapParitySrc
+ * @param {string} mcpModSrc
+ * @returns {{ issues: string[] }}
+ */
+export function inspectWaylodeParamContract(devmapParitySrc, mcpModSrc) {
+  const parityCode = withoutTestItems(withoutComments(devmapParitySrc));
+  const modCode = withoutTestItems(withoutComments(mcpModSrc));
+  /** @type {string[]} */
+  const issues = [];
+
+  if (!/\bconst\s+BUDGET_MAX\s*:\s*u32\s*=\s*devmap_query::params::MAX_TOKEN_BUDGET\s*;/.test(modCode)) {
+    issues.push("waylode-mcp BUDGET_MAX must reference devmap_query::params::MAX_TOKEN_BUDGET");
+  }
+  if (!/fn\s+budget_spec\b[\s\S]*?Spec::int_default\([\s\S]*?DEFAULT_TOKEN_BUDGET/.test(modCode)) {
+    issues.push("waylode-mcp budget_spec must emit DEFAULT_TOKEN_BUDGET default");
+  }
+
+  const requiredRefs = [
+    ["DEFAULT_WALK_DEPTH", "depth_spec default"],
+    ["MAX_TRAVERSAL_DEPTH", "depth_spec maximum"],
+    ["DEFAULT_MIN_CONFIDENCE", "confidence_spec default"],
+    ["ASK_DEFAULT_MIN_CONFIDENCE", "ask_confidence_spec default"],
+    ["RUNG_LABELS", "min_rung_spec enum"],
+    ["SYMBOL_KIND_LABELS", "kind/kinds enum"],
+  ];
+  for (const [token, label] of requiredRefs) {
+    if (!parityCode.includes(token)) {
+      issues.push(`waylode-mcp missing devmap_query::params::${token} (${label})`);
+    }
+  }
+  if (!/fn\s+fan_out_budget_spec\b[\s\S]*?32x/.test(parityCode)) {
+    issues.push("waylode-mcp fan_out_budget_spec missing 32x fan-out warning");
+  }
+
+  const askBlock = /struct\s+AskEvidenceArgs\s*\{[\s\S]*?\}/.exec(parityCode)?.[0] ?? "";
+  for (const field of ["ask_confidence_spec()", "min_rung:", "path:", "language:"]) {
+    if (!askBlock.includes(field)) {
+      issues.push(`waylode-mcp AskEvidenceArgs missing ${field}`);
+    }
+  }
+
+  const neighborsBlock = /struct\s+NeighborsArgs\s*\{[\s\S]*?\}/.exec(parityCode)?.[0] ?? "";
+  for (const field of ["fan_out_budget_spec()", "min_rung:", "min_confidence:"]) {
+    if (!neighborsBlock.includes(field)) {
+      issues.push(`waylode-mcp NeighborsArgs missing ${field}`);
+    }
+  }
+
+  for (const structName of ["DependenciesArgs", "ImpactArgs", "TraceArgs", "ExploreArgs", "AffectedTestsArgs"]) {
+    const block = new RegExp(String.raw`struct\s+${structName}\s*\{[\s\S]*?\}`).exec(parityCode)?.[0] ?? "";
+    if (!block.includes("min_rung:") || !block.includes("min_confidence:")) {
+      issues.push(`waylode-mcp ${structName} must expose both min_confidence and min_rung`);
+    }
+  }
+
+  if (!parityCode.includes("file::symbol")) {
+    issues.push("waylode-mcp traversal target descriptions missing file::symbol guidance");
+  }
+
+  return { issues };
+}
+
+/**
+ * Checks that `devmap-serve/src/mcp.rs` wires its parameter defaults, bounds,
+ * enums, aliases, and `file::symbol` guidance to `devmap_query::params`.
+ *
+ * @param {string} mcpSrc
+ * @returns {{ issues: string[] }}
+ */
+export function inspectDevmapServeParamContract(mcpSrc) {
+  const code = withoutTestItems(withoutComments(mcpSrc));
+  /** @type {string[]} */
+  const issues = [];
+
+  const requiredRefs = [
+    ["DEFAULT_TOKEN_BUDGET", "budget default"],
+    ["MAX_TOKEN_BUDGET", "budget maximum"],
+    ["DEFAULT_WALK_DEPTH", "depth default"],
+    ["MAX_TRAVERSAL_DEPTH", "depth maximum"],
+    ["DEFAULT_MIN_CONFIDENCE", "confidence default"],
+    ["ASK_DEFAULT_MIN_CONFIDENCE", "ask confidence default"],
+    ["NEIGHBOR_FAN_OUT_MULTIPLIER", "neighbors fan-out warning"],
+    ["RUNG_LABELS", "min_rung enum"],
+    ["SYMBOL_KIND_LABELS", "kind/kinds enum"],
+  ];
+  for (const [token, label] of requiredRefs) {
+    if (!code.includes(token)) {
+      issues.push(`devmap-serve missing devmap_query::params::${token} (${label})`);
+    }
+  }
+
+  if (!code.includes("file::symbol")) {
+    issues.push("devmap-serve traversal target descriptions missing file::symbol guidance");
+  }
+  if (!/confidence_prop_defaulting\([\s\S]*?ASK_DEFAULT_MIN_CONFIDENCE\)/.test(code)) {
+    issues.push("devmap-serve missing confidence_prop_defaulting(ASK_DEFAULT_MIN_CONFIDENCE) for ask/ask_evidence");
+  }
+  if (!/fan_out_budget_prop\([\s\S]*?DEFAULT_TOKEN_BUDGET\)/.test(code)) {
+    issues.push("devmap-serve missing fan_out_budget_prop(DEFAULT_TOKEN_BUDGET) for neighbors");
+  }
+  if (!/singular_kind_prop\b/.test(code)) {
+    issues.push("devmap-serve missing singular_kind_prop() with SYMBOL_KIND_LABELS enum");
+  }
+
+  return { issues };
+}
+
+/**
+ * Compares canonical `devmap-query::params` constants across DevCouncil and
+ * GitPulse's vendored copy, plus the `devmap-serve` and `waylode-mcp` schema
+ * wiring.
+ *
+ * @param {ReturnType<typeof parseParamsModule>} upstreamParams
+ * @param {ReturnType<typeof parseParamsModule>} vendoredParams
+ * @param {{ issues: string[] } | { error: string }} upstreamServe
+ * @param {{ issues: string[] } | { error: string }} waylode
+ * @returns {Row}
+ */
+export function parameterContractRow(upstreamParams, vendoredParams, upstreamServe, waylode) {
+  const reader = PARAM_CONTRACTS_READER;
+  if ("error" in upstreamParams) return { reader, verdict: "unverifiable", detail: `DevCouncil params.rs unreadable: ${upstreamParams.error}` };
+  if ("error" in vendoredParams) return { reader, verdict: "unverifiable", detail: `vendored params.rs unreadable: ${vendoredParams.error}` };
+  if ("error" in upstreamServe) return { reader, verdict: "unverifiable", detail: `devmap-serve mcp.rs unreadable: ${upstreamServe.error}` };
+  if ("error" in waylode) return { reader, verdict: "unverifiable", detail: `waylode-mcp unreadable: ${waylode.error}` };
+
+  /** @type {string[]} */
+  const diffs = [];
+  for (const name of PARAM_INT_CONSTS) {
+    if (vendoredParams.ints[name] !== upstreamParams.ints[name]) {
+      diffs.push(`${name} vendored=${vendoredParams.ints[name]} vs upstream=${upstreamParams.ints[name]}`);
+    }
+  }
+  for (const name of PARAM_FLOAT_CONSTS) {
+    if (vendoredParams.floats[name] !== upstreamParams.floats[name]) {
+      diffs.push(`${name} vendored=${vendoredParams.floats[name]} vs upstream=${upstreamParams.floats[name]}`);
+    }
+  }
+  for (const name of PARAM_LIST_CONSTS) {
+    const a = vendoredParams.lists[name];
+    const b = upstreamParams.lists[name];
+    if (a.length !== b.length || a.some((v, idx) => v !== b[idx])) {
+      diffs.push(`${name} vendored=[${a.join(", ")}] vs upstream=[${b.join(", ")}]`);
+    }
+  }
+  diffs.push(...upstreamServe.issues, ...waylode.issues);
+
+  if (diffs.length > 0) {
+    return { reader, verdict: "stale", detail: diffs.join("; ") };
+  }
+  return {
+    reader,
+    verdict: "match",
+    detail: `budget ${upstreamParams.ints.DEFAULT_TOKEN_BUDGET}/${upstreamParams.ints.MAX_TOKEN_BUDGET}, depth ${upstreamParams.ints.DEFAULT_WALK_DEPTH}/${upstreamParams.ints.MAX_TRAVERSAL_DEPTH}, ask min_confidence ${upstreamParams.floats.ASK_DEFAULT_MIN_CONFIDENCE}, ${upstreamParams.lists.RUNG_LABELS.length} rungs, ${upstreamParams.lists.SYMBOL_KIND_LABELS.length} symbol kinds`,
+  };
+}
+
+/**
+ * Runs parameter contract parity checks against a DevCouncil checkout and
+ * GitPulse's working tree.
+ *
+ * @param {string} devcouncil
+ * @returns {Row}
+ */
+export function parameterContractRowAt(devcouncil) {
+  /** @param {string} file */
+  const readOrErr = (file) => {
+    try {
+      return { text: readFileSync(file, "utf8") };
+    } catch (err) {
+      return { error: `${file}: ${err instanceof Error ? err.message : String(err)}` };
+    }
+  };
+
+  const upstreamParams = parseParamsModule((file) => readFileSync(path.join(devcouncil, OWNER_PREFIX, file), "utf8"));
+  const vendoredParams = parseParamsModule((file) => readFileSync(path.join(REPO_ROOT, VENDORED_PREFIX, file), "utf8"));
+  const upServeFile = readOrErr(path.join(devcouncil, OWNER_PREFIX, UPSTREAM_TOOLS_FILE));
+  const gpParityFile = readOrErr(path.join(REPO_ROOT, GITPULSE_TOOLS_FILE));
+  const gpModFile = readOrErr(path.join(REPO_ROOT, GITPULSE_MCP_MOD_FILE));
+
+  const upstreamServe = "error" in upServeFile ? upServeFile : inspectDevmapServeParamContract(upServeFile.text);
+  const waylode = "error" in gpParityFile
+    ? gpParityFile
+    : "error" in gpModFile
+      ? gpModFile
+      : inspectWaylodeParamContract(gpParityFile.text, gpModFile.text);
+
+  return parameterContractRow(upstreamParams, vendoredParams, upstreamServe, waylode);
+}
 
 /**
  * The quoted strings in the `[...]` that follows `declaration`, or null when
@@ -719,6 +1065,7 @@ export async function collect({ app, timeoutMs, env = process.env }) {
   const rows = readings.map((reading) => judge(owner, reading));
   rows.push(contractRow("Waylode copy of Manvi's serve contract", path.join(REPO_ROOT, SERVE_CONTRACT), manvi));
   rows.push(toolNamesRowAt(devcouncil, vendoredDevmapRev()));
+  rows.push(parameterContractRowAt(devcouncil));
   return { owner, ownerError: null, devcouncil, rows };
 }
 

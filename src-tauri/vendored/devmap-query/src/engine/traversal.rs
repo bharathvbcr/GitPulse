@@ -396,10 +396,15 @@ pub(super) fn refuse_ambiguous(target: &str, starts: &[(String, String)]) -> any
         .map(|(symbol, file)| node_id_of(file, symbol))
         .collect();
     if unique.len() > 1 {
-        let candidates: Vec<String> = unique.into_iter().collect();
+        let total = unique.len();
+        let cap = crate::params::MAX_LISTED_ALTERNATIVES;
+        let mut shown: Vec<String> = unique.into_iter().take(cap).collect();
+        if total > shown.len() {
+            shown.push(format!("… and {} more", total - cap));
+        }
         anyhow::bail!(
             "ambiguous symbol '{target}'; use an exact ID or file::symbol; candidates: {}",
-            candidates.join(", ")
+            shown.join(", ")
         );
     }
     Ok(())
@@ -872,5 +877,28 @@ mod tests {
             .expect_err("two distinct ids must be refused")
             .to_string();
         assert!(error.contains("a.rs::foo, b.rs::foo"), "{error}");
+    }
+
+    #[test]
+    fn refuse_ambiguous_caps_candidates_at_max_listed_alternatives() {
+        use super::refuse_ambiguous;
+        let starts: Vec<(String, String)> = (0..25)
+            .map(|i| ("run".to_string(), format!("src/f{i:02}.rs")))
+            .collect();
+        let error = refuse_ambiguous("run", &starts)
+            .expect_err("25 distinct ids must be refused")
+            .to_string();
+        assert!(error.contains("file::symbol"), "{error}");
+        assert!(error.contains("… and 5 more"), "{error}");
+        let listed = error.split("candidates: ").nth(1).expect("candidates list");
+        let entries: Vec<&str> = listed.split(", ").collect();
+        assert_eq!(
+            entries.len(),
+            crate::params::MAX_LISTED_ALTERNATIVES + 1,
+            "{error}"
+        );
+        assert!(error.contains("src/f00.rs::run"), "{error}");
+        assert!(error.contains("src/f19.rs::run"), "{error}");
+        assert!(!error.contains("src/f20.rs::run"), "{error}");
     }
 }
