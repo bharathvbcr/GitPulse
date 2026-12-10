@@ -15,7 +15,12 @@ import {
 } from "./contextTray";
 
 const repo = "/work/repo";
-const entry = (path: string, startLine: number, endLine = startLine, checkout = repo): TrayEntry => ({ checkout, path, startLine, endLine });
+const entry = (
+  path: string,
+  startLine: number,
+  endLine = startLine,
+  checkout = repo,
+): TrayEntry => ({ checkout, path, startLine, endLine });
 
 beforeEach(() => contextTrays.set({}));
 
@@ -37,7 +42,10 @@ describe("addToTray", () => {
 
   it("keeps the same range in another checkout, since it is another file's text", () => {
     addToTray(repo, entry("a.ts", 1));
-    expect(addToTray(repo, entry("a.ts", 1, 1, "/work/repo-wt/x"))).toEqual({ ok: true, added: true });
+    expect(addToTray(repo, entry("a.ts", 1, 1, "/work/repo-wt/x"))).toEqual({
+      ok: true,
+      added: true,
+    });
   });
 
   it("refuses at the cap with a reason and evicts nothing", () => {
@@ -87,7 +95,9 @@ describe("clearTray and what Insert all types", () => {
   it("refuses to insert an empty tray or one past the message bound, with the size", () => {
     expect(trayProblem([])).toBe("The tray is empty.");
     expect(trayProblem([entry("a.ts", 1)])).toBeNull();
-    const big = Array.from({ length: 20 }, (_, i) => entry("d/".repeat(MAX_TRAY_PATH / 4) + `f${i}.ts`, 1));
+    const big = Array.from({ length: 20 }, (_, i) =>
+      entry("d/".repeat(MAX_TRAY_PATH / 4) + `f${i}.ts`, 1),
+    );
     expect(trayBytes(big)).toBeGreaterThan(AGENT_MESSAGE_MAX_BYTES);
     expect(trayProblem(big)).toContain(String(trayBytes(big)));
   });

@@ -129,25 +129,14 @@ describe("deadbranch frontend helpers", () => {
 
     // Filter by minimum age
     const aged = filterStaleBranches(branches, "", 30, false, false);
-    expect(aged.map((b) => b.name)).toEqual([
-      "feature/old-2",
-      "feature/old-3",
-      "origin/remote-1",
-    ]);
+    expect(aged.map((b) => b.name)).toEqual(["feature/old-2", "feature/old-3", "origin/remote-1"]);
 
     // Filter by mergedOnly
     const merged = filterStaleBranches(branches, "", 0, true, false);
-    expect(merged.map((b) => b.name)).toEqual([
-      "feature/old-2",
-      "origin/remote-1",
-    ]);
+    expect(merged.map((b) => b.name)).toEqual(["feature/old-2", "origin/remote-1"]);
 
     // Filter by localOnly
     const local = filterStaleBranches(branches, "", 0, false, true);
-    expect(local.map((b) => b.name)).toEqual([
-      "feature/old-1",
-      "feature/old-2",
-      "feature/old-3",
-    ]);
+    expect(local.map((b) => b.name)).toEqual(["feature/old-1", "feature/old-2", "feature/old-3"]);
   });
 });

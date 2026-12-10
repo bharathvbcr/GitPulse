@@ -12,8 +12,14 @@ const UUID = "0d235a3d-03cf-44a9-ad04-effb59321456";
 
 const fake = vi.hoisted(() => ({
   log: [] as string[],
-  transcript: { state: "found", reason: null as string | null } as { state: string; reason: string | null },
-  hosted: new Map<string, { sessionId: string; repoPath: string; startDir: string | null; mode: null }>(),
+  transcript: { state: "found", reason: null as string | null } as {
+    state: string;
+    reason: string | null;
+  },
+  hosted: new Map<
+    string,
+    { sessionId: string; repoPath: string; startDir: string | null; mode: null }
+  >(),
   opened: true as boolean,
   launchError: null as Error | null,
   phases: new Map<string, string>(),
@@ -35,9 +41,12 @@ vi.mock("../terminal/sessionLimit", async () => {
   return { terminalSessionLimit: w(8) };
 });
 vi.mock("../terminal/transcripts", () => ({
-  checkTranscripts: async (ids: string[]) => new Map(ids.map((id) => [id.toLowerCase(), fake.transcript])),
+  checkTranscripts: async (ids: string[]) =>
+    new Map(ids.map((id) => [id.toLowerCase(), fake.transcript])),
 }));
-vi.mock("../terminal/hostedAgent", () => ({ hostedClaude: { byTerminal: (id: string) => fake.hosted.get(id) } }));
+vi.mock("../terminal/hostedAgent", () => ({
+  hostedClaude: { byTerminal: (id: string) => fake.hosted.get(id) },
+}));
 vi.mock("../terminal/sessionFocus", () => ({
   focusTerminalSession: async (record: { key: string }) => {
     fake.log.push(`focus ${record.key}`);
@@ -46,8 +55,16 @@ vi.mock("../terminal/sessionFocus", () => ({
 }));
 vi.mock("../terminal/launchRequests", () => ({
   terminalLaunchRequests: {
-    request: async (path: string, launcher: string, _p?: unknown, _q?: unknown, options?: { resume?: { sessionId: string } }) => {
-      fake.log.push(`launch ${launcher} ${path}${options?.resume ? ` resume ${options.resume.sessionId}` : ""}`);
+    request: async (
+      path: string,
+      launcher: string,
+      _p?: unknown,
+      _q?: unknown,
+      options?: { resume?: { sessionId: string } },
+    ) => {
+      fake.log.push(
+        `launch ${launcher} ${path}${options?.resume ? ` resume ${options.resume.sessionId}` : ""}`,
+      );
       if (fake.launchError) throw fake.launchError;
     },
   },
@@ -142,7 +159,13 @@ describe("continueInTerminal", () => {
   it("marks the thread moved, ends the Mavi agent, then starts the tab resuming the conversation", async () => {
     fake.phases.set("k", "idle");
     expect(await continueInTerminal("k")).toEqual({ ok: true });
-    expect(fake.log).toEqual(["open /r", "moved k true", "stop k", `launch claude /r resume ${UUID}`, "dock true"]);
+    expect(fake.log).toEqual([
+      "open /r",
+      "moved k true",
+      "stop k",
+      `launch claude /r resume ${UUID}`,
+      "dock true",
+    ]);
   });
 
   it("takes the move back when the tab cannot start", async () => {
@@ -155,12 +178,21 @@ describe("continueInTerminal", () => {
 
   it("refuses before stopping anything when the transcript is missing, unsure, or the tab cannot open", async () => {
     fake.transcript = { state: "absent", reason: null };
-    expect(await continueInTerminal("k")).toMatchObject({ ok: false, reason: expect.stringContaining("nothing to move") });
+    expect(await continueInTerminal("k")).toMatchObject({
+      ok: false,
+      reason: expect.stringContaining("nothing to move"),
+    });
     fake.transcript = { state: "error", reason: "unreadable" };
-    expect(await continueInTerminal("k")).toMatchObject({ ok: false, reason: expect.stringContaining("unreadable") });
+    expect(await continueInTerminal("k")).toMatchObject({
+      ok: false,
+      reason: expect.stringContaining("unreadable"),
+    });
     fake.transcript = { state: "found", reason: null };
     fake.opened = false;
-    expect(await continueInTerminal("k")).toMatchObject({ ok: false, reason: expect.stringContaining("Nothing was moved") });
+    expect(await continueInTerminal("k")).toMatchObject({
+      ok: false,
+      reason: expect.stringContaining("Nothing was moved"),
+    });
     expect(fake.log.some((l) => l.startsWith("stop") || l.startsWith("moved"))).toBe(false);
     expect(await continueInTerminal("gone")).toEqual({ ok: false, reason: "That thread is gone." });
   });
@@ -168,8 +200,20 @@ describe("continueInTerminal", () => {
   it("with the conversation already in a tab, ends the Mavi side and shows the tab instead of running both", async () => {
     fake.phases.set("k", "idle");
     fake.hosted.set("pty-1", { sessionId: UUID, repoPath: "/r", startDir: null, mode: null });
-    tabs.set([{ key: "tab-1", repoPath: "/r", label: "Claude", launcher: "claude", status: "running", sessionId: "pty-1" }]);
-    expect(await continueInTerminal("k")).toMatchObject({ ok: true, note: expect.stringContaining("already open") });
+    tabs.set([
+      {
+        key: "tab-1",
+        repoPath: "/r",
+        label: "Claude",
+        launcher: "claude",
+        status: "running",
+        sessionId: "pty-1",
+      },
+    ]);
+    expect(await continueInTerminal("k")).toMatchObject({
+      ok: true,
+      note: expect.stringContaining("already open"),
+    });
     expect(fake.log).toEqual(["stop k", "moved k true", "focus tab-1"]);
   });
 });
@@ -182,8 +226,20 @@ describe("bringBackToMavi", () => {
 
     fake.log = [];
     fake.hosted.set("pty-1", { sessionId: UUID, repoPath: "/r", startDir: null, mode: null });
-    tabs.set([{ key: "tab-1", repoPath: "/r", label: "Claude", launcher: "claude", status: "running", sessionId: "pty-1" }]);
-    expect(await bringBackToMavi("k")).toMatchObject({ ok: false, reason: expect.stringContaining("still running") });
+    tabs.set([
+      {
+        key: "tab-1",
+        repoPath: "/r",
+        label: "Claude",
+        launcher: "claude",
+        status: "running",
+        sessionId: "pty-1",
+      },
+    ]);
+    expect(await bringBackToMavi("k")).toMatchObject({
+      ok: false,
+      reason: expect.stringContaining("still running"),
+    });
     expect(fake.log).toEqual(["focus tab-1"]);
     expect(await bringBackToMavi("gone")).toMatchObject({ ok: false });
   });
@@ -218,29 +274,50 @@ describe("continueInMavi", () => {
 
   beforeEach(() => {
     fake.records = [];
-    fake.hosted.set("pty-1", { sessionId: UUID.toUpperCase(), repoPath: "/r", startDir: null, mode: null });
+    fake.hosted.set("pty-1", {
+      sessionId: UUID.toUpperCase(),
+      repoPath: "/r",
+      startDir: null,
+      mode: null,
+    });
     tabs.set([claudeTab()]);
   });
 
   it("checks, asks, ends the tab, and only then starts the Mavi agent", async () => {
     const confirm = vi.fn(async () => true);
     expect(await continueInMavi("tab-1", confirm)).toEqual({ ok: true, key: "new-key" });
-    expect(confirm).toHaveBeenCalledWith(expect.objectContaining({ root: "/r", mode: "ask", conversationId: UUID, title: "Port the CLI" }));
+    expect(confirm).toHaveBeenCalledWith(
+      expect.objectContaining({
+        root: "/r",
+        mode: "ask",
+        conversationId: UUID,
+        title: "Port the CLI",
+      }),
+    );
     expect(fake.log).toEqual(["close tab-1", `adopt /r ${UUID}`]);
   });
 
   it("refuses before the tab ends: a conversation saved elsewhere, a busy worktree, or a declined question", async () => {
     fake.check = { state: "elsewhere", reason: null, root: null };
-    expect(await continueInMavi("tab-1", async () => true)).toMatchObject({ ok: false, reason: expect.stringContaining("subdirectory") });
+    expect(await continueInMavi("tab-1", async () => true)).toMatchObject({
+      ok: false,
+      reason: expect.stringContaining("subdirectory"),
+    });
 
     fake.check = { state: "found", reason: null, root: "/r" };
     fake.records = [record({ key: "busy" })];
     fake.phases.set("busy", "working");
-    expect(await continueInMavi("tab-1", async () => true)).toMatchObject({ ok: false, reason: expect.stringContaining("already working") });
+    expect(await continueInMavi("tab-1", async () => true)).toMatchObject({
+      ok: false,
+      reason: expect.stringContaining("already working"),
+    });
 
     fake.records = [];
     expect(await continueInMavi("tab-1", async () => false)).toEqual({ ok: false, reason: "" });
-    expect(await continueInMavi("no-tab", async () => true)).toMatchObject({ ok: false, reason: "That terminal tab is gone." });
+    expect(await continueInMavi("no-tab", async () => true)).toMatchObject({
+      ok: false,
+      reason: "That terminal tab is gone.",
+    });
     expect(fake.log).toEqual([]);
   });
 });

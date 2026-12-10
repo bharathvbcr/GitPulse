@@ -44,7 +44,9 @@ describe("approval notification presentation waits for the Deny categories", () 
     const n = fakeNotifications();
     const registered = registerApprovalNotificationPresentation(n.module, NOTIFICATION_CATEGORIES);
 
-    expect(n.registrations.map((r) => r.actions)).toEqual([[ACTION_DENY_ID, ACTION_DENY_AND_INTERRUPT_ID]]);
+    expect(n.registrations.map((r) => r.actions)).toEqual([
+      [ACTION_DENY_ID, ACTION_DENY_AND_INTERRUPT_ID],
+    ]);
     const handler = n.handler();
     expect(handler).not.toBeNull();
 
@@ -82,7 +84,11 @@ describe("approval notification presentation waits for the Deny categories", () 
             {
               identifier: "approve",
               buttonTitle: "Approve",
-              options: { opensAppToForeground: false, isDestructive: false, isAuthenticationRequired: true },
+              options: {
+                opensAppToForeground: false,
+                isDestructive: false,
+                isAuthenticationRequired: true,
+              },
             },
           ],
         },

@@ -14,7 +14,12 @@
  */
 
 import { STATUSES, asTaskStatus, isLegacyStatus, type TaskStatus } from "../workbench/vocabulary";
-import { emptyFacet, normalizePriority, type DueFilter, type TaskFacet } from "../workbench/taskOrganize";
+import {
+  emptyFacet,
+  normalizePriority,
+  type DueFilter,
+  type TaskFacet,
+} from "../workbench/taskOrganize";
 import {
   isBoardLayout,
   isTaskDensity,
@@ -75,7 +80,12 @@ export type WipLimits = Partial<Record<TaskStatus, number>>;
 
 /** A limit from storage or an input box, or null for "no limit". */
 export function sanitizeWipLimit(value: unknown): number | null {
-  const n = typeof value === "number" ? value : typeof value === "string" && value.trim() ? Number(value) : NaN;
+  const n =
+    typeof value === "number"
+      ? value
+      : typeof value === "string" && value.trim()
+        ? Number(value)
+        : NaN;
   return Number.isSafeInteger(n) && n >= 1 && n <= MAX_WIP_LIMIT ? n : null;
 }
 
@@ -102,9 +112,13 @@ export type WipState = "under" | "at" | "over";
  * loaded page: a column showing thirty of forty tasks is over a limit of
  * thirty-five even though only thirty are on screen.
  */
-export function wipState(total: number | null | undefined, limit: number | null | undefined): WipState | null {
+export function wipState(
+  total: number | null | undefined,
+  limit: number | null | undefined,
+): WipState | null {
   if (limit == null || !Number.isFinite(limit) || limit < 1) return null;
-  const count = typeof total === "number" && Number.isFinite(total) ? Math.max(0, Math.trunc(total)) : 0;
+  const count =
+    typeof total === "number" && Number.isFinite(total) ? Math.max(0, Math.trunc(total)) : 0;
   return count > limit ? "over" : count === limit ? "at" : "under";
 }
 
@@ -156,12 +170,18 @@ export function sanitizeFacet(value: unknown): TaskFacet {
     severity: facetText(raw.severity),
     due: DUE_FILTERS.find((due) => due === raw.due) ?? "all",
     // A view saved before this facet existed has none, and shows every repository.
-    repository: typeof raw.repository === "string" && /^[A-Za-z0-9_-]{1,128}$/.test(raw.repository) ? raw.repository : "all",
+    repository:
+      typeof raw.repository === "string" && /^[A-Za-z0-9_-]{1,128}$/.test(raw.repository)
+        ? raw.repository
+        : "all",
   };
 }
 
 export function sanitizeSnapshot(value: unknown): TaskViewSnapshot {
-  const raw = value && typeof value === "object" && !Array.isArray(value) ? value as Record<string, unknown> : {};
+  const raw =
+    value && typeof value === "object" && !Array.isArray(value)
+      ? (value as Record<string, unknown>)
+      : {};
   return {
     layout: isBoardLayout(raw.layout) ? raw.layout : "board",
     density: isTaskDensity(raw.density) ? raw.density : "comfortable",
@@ -199,11 +219,13 @@ export function sanitizeBoardPrefs(value: unknown): BoardPrefs {
   if (!value || typeof value !== "object" || Array.isArray(value)) return emptyBoardPrefs();
   const raw = value as Record<string, unknown>;
   const views: SavedTaskView[] = [];
-  const ids = new Set<string>(), names = new Set<string>();
+  const ids = new Set<string>(),
+    names = new Set<string>();
   for (const entry of Array.isArray(raw.views) ? raw.views : []) {
     const view = sanitizeSavedView(entry);
     if (!view || ids.has(view.id) || names.has(view.name.toLowerCase())) continue;
-    ids.add(view.id); names.add(view.name.toLowerCase());
+    ids.add(view.id);
+    names.add(view.name.toLowerCase());
     views.push(view);
     if (views.length >= MAX_VIEWS_PER_BOARD) break;
   }
@@ -240,7 +262,11 @@ export function boardPrefs(boards: Record<string, BoardPrefs>, key: string): Boa
   return boards[key] ?? emptyBoardPrefs();
 }
 
-function withBoard(boards: Record<string, BoardPrefs>, key: string, prefs: BoardPrefs): Record<string, BoardPrefs> {
+function withBoard(
+  boards: Record<string, BoardPrefs>,
+  key: string,
+  prefs: BoardPrefs,
+): Record<string, BoardPrefs> {
   const next = { ...boards };
   if (!prefs.views.length && !Object.keys(prefs.wip).length) delete next[key];
   else next[key] = prefs;
@@ -272,20 +298,47 @@ export function saveView(
   const prefs = boardPrefs(boards, key);
   const existing = prefs.views.find((view) => view.name.toLowerCase() === clean.toLowerCase());
   if (!existing && prefs.views.length >= MAX_VIEWS_PER_BOARD) {
-    return { ok: false, reason: `A board keeps at most ${MAX_VIEWS_PER_BOARD} saved views. Delete one first.` };
+    return {
+      ok: false,
+      reason: `A board keeps at most ${MAX_VIEWS_PER_BOARD} saved views. Delete one first.`,
+    };
   }
-  const view: SavedTaskView = { id: existing?.id ?? newId().replace(/[^A-Za-z0-9_-]/g, "").slice(0, 64), name: clean, ...sanitizeSnapshot(snapshot) };
+  const view: SavedTaskView = {
+    id:
+      existing?.id ??
+      newId()
+        .replace(/[^A-Za-z0-9_-]/g, "")
+        .slice(0, 64),
+    name: clean,
+    ...sanitizeSnapshot(snapshot),
+  };
   if (!view.id) return { ok: false, reason: "Couldn't name the view." };
-  const views = existing ? prefs.views.map((entry) => entry.id === existing.id ? view : entry) : [...prefs.views, view];
-  return { ok: true, boards: withBoard(boards, key, { ...prefs, views }), view, replaced: Boolean(existing) };
+  const views = existing
+    ? prefs.views.map((entry) => (entry.id === existing.id ? view : entry))
+    : [...prefs.views, view];
+  return {
+    ok: true,
+    boards: withBoard(boards, key, { ...prefs, views }),
+    view,
+    replaced: Boolean(existing),
+  };
 }
 
-export function deleteView(boards: Record<string, BoardPrefs>, key: string, id: string): Record<string, BoardPrefs> {
+export function deleteView(
+  boards: Record<string, BoardPrefs>,
+  key: string,
+  id: string,
+): Record<string, BoardPrefs> {
   const prefs = boardPrefs(boards, key);
   return withBoard(boards, key, { ...prefs, views: prefs.views.filter((view) => view.id !== id) });
 }
 
-export function setWipLimit(boards: Record<string, BoardPrefs>, key: string, status: TaskStatus, limit: unknown): Record<string, BoardPrefs> {
+export function setWipLimit(
+  boards: Record<string, BoardPrefs>,
+  key: string,
+  status: TaskStatus,
+  limit: unknown,
+): Record<string, BoardPrefs> {
   if (!isBoardKey(key) || !STATUSES.includes(status)) return boards;
   const prefs = boardPrefs(boards, key);
   const wip = { ...prefs.wip };

@@ -1,6 +1,11 @@
 import { invoke } from "../ipc/invoke";
 import { copyText } from "../desktop/clipboard";
-import { APP_BUILD_ID, APP_VERSION, formatDiagnosticFailure, redactDiagnosticText } from "../diagnostics/diagnostics";
+import {
+  APP_BUILD_ID,
+  APP_VERSION,
+  formatDiagnosticFailure,
+  redactDiagnosticText,
+} from "../diagnostics/diagnostics";
 import type { PersistedLog } from "../diagnostics/types";
 import type { DevmapCliStatus } from "./types";
 import type { LiveIndexSnapshot } from "./liveIndex";
@@ -30,11 +35,13 @@ function boundedSection(text: string): string {
  * run_id joins subsequent progress and completion events, including after a crash. */
 function nativeSection(label: string, lines: readonly string[]): string {
   const devmap = lines.filter((line) => line.includes(" [devmap] "));
-  return boundedSection([
-    `${label}: ${devmap.length} code map entries in ${lines.length} sampled backend entries (limit ${LOG_LINES}).`,
-    "Recent tail across repositories; older entries may have rotated out. Match the repository and the run ID.",
-    ...(devmap.length ? devmap : ["No code map entries in this sampled tail."]),
-  ].join("\n"));
+  return boundedSection(
+    [
+      `${label}: ${devmap.length} code map entries in ${lines.length} sampled backend entries (limit ${LOG_LINES}).`,
+      "Recent tail across repositories; older entries may have rotated out. Match the repository and the run ID.",
+      ...(devmap.length ? devmap : ["No code map entries in this sampled tail."]),
+    ].join("\n"),
+  );
 }
 
 export function formatDevmapLogs(
@@ -43,21 +50,27 @@ export function formatDevmapLogs(
   durable: PromiseSettledResult<PersistedLog>,
 ): string {
   const contextText = boundedSection(JSON.stringify(context, null, 2));
-  const memoryText = memory.status === "fulfilled"
-    ? nativeSection("Current session", memory.value)
-    : `Current session log unavailable: ${formatDiagnosticFailure(memory.reason)}`;
-  const durableText = durable.status === "fulfilled"
-    ? [
-        `Durable log path: ${durable.value.path || "unavailable"}`,
-        ...(durable.value.degraded ? [`Durable log incomplete: ${durable.value.degraded}`] : []),
-        nativeSection("Durable log", durable.value.lines),
-      ].join("\n")
-    : `Durable log unavailable: ${formatDiagnosticFailure(durable.reason)}`;
+  const memoryText =
+    memory.status === "fulfilled"
+      ? nativeSection("Current session", memory.value)
+      : `Current session log unavailable: ${formatDiagnosticFailure(memory.reason)}`;
+  const durableText =
+    durable.status === "fulfilled"
+      ? [
+          `Durable log path: ${durable.value.path || "unavailable"}`,
+          ...(durable.value.degraded ? [`Durable log incomplete: ${durable.value.degraded}`] : []),
+          nativeSection("Durable log", durable.value.lines),
+        ].join("\n")
+      : `Durable log unavailable: ${formatDiagnosticFailure(durable.reason)}`;
   return [
     `Waylode code map logs — ${new Date().toISOString()}`,
     `Waylode ${APP_VERSION} (${APP_BUILD_ID})`,
-    "Map context at copy request:", contextText,
-    "", boundedSection(memoryText), "", boundedSection(durableText),
+    "Map context at copy request:",
+    contextText,
+    "",
+    boundedSection(memoryText),
+    "",
+    boundedSection(durableText),
   ].join("\n");
 }
 
@@ -66,10 +79,18 @@ export async function copyDevmapLogs(
   isCurrent: () => boolean,
 ): Promise<"copied" | "failed" | "stale"> {
   const [memory, durable] = await Promise.allSettled([
-    invoke<string[]>("cmd_diagnostic_log_tail", { maxLines: LOG_LINES }, { deadlineMs: DEVMAP_LOG_READ_TIMEOUT_MS }),
-    invoke<PersistedLog>("cmd_diagnostic_persisted_log", { maxLines: LOG_LINES }, { deadlineMs: DEVMAP_LOG_READ_TIMEOUT_MS }),
+    invoke<string[]>(
+      "cmd_diagnostic_log_tail",
+      { maxLines: LOG_LINES },
+      { deadlineMs: DEVMAP_LOG_READ_TIMEOUT_MS },
+    ),
+    invoke<PersistedLog>(
+      "cmd_diagnostic_persisted_log",
+      { maxLines: LOG_LINES },
+      { deadlineMs: DEVMAP_LOG_READ_TIMEOUT_MS },
+    ),
   ]);
   // A repository switch or destroyed panel must not copy the previous repo.
   if (!isCurrent()) return "stale";
-  return await copyText(formatDevmapLogs(context, memory, durable)) ? "copied" : "failed";
+  return (await copyText(formatDevmapLogs(context, memory, durable))) ? "copied" : "failed";
 }

@@ -83,9 +83,7 @@ export function preferredDeadLists(map: RepoMapDocument): {
   return {
     unwired: dedupePreserveOrder(map.unwired_candidates ?? []),
     deadSymbols: dedupePreserveOrder(map.dead_symbol_candidates ?? []),
-    unreachable: unreachableSuppressed
-      ? []
-      : dedupePreserveOrder(map.unreachable_files ?? []),
+    unreachable: unreachableSuppressed ? [] : dedupePreserveOrder(map.unreachable_files ?? []),
     unreachableSuppressed,
   };
 }

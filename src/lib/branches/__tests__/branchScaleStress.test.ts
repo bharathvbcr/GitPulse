@@ -1,10 +1,6 @@
 import { describe, expect, it } from "vitest";
 import type { BranchInfo, TagInfo } from "../types";
-import {
-  groupBranches,
-  filterBranchSections,
-  highlightMatches,
-} from "../groupBranches";
+import { groupBranches, filterBranchSections, highlightMatches } from "../groupBranches";
 import { flattenRows } from "../flattenRows";
 import { computeWindow } from "../../dom/virtualWindow";
 import { wallClockBudget } from "../../testing/wallClock";
@@ -65,7 +61,8 @@ function generateStressBranches(count: number): { branches: BranchInfo[]; tags: 
       name: `v${Math.floor(t / 10)}.${t % 10}.0`,
       commit_id: `tag_oid_${t.toString(16).padStart(40, "0")}`,
       message: t % 2 === 0 ? `Release tag ${t}` : null,
-      commits_ahead_of_base: 0, commits_behind_base: 0,
+      commits_ahead_of_base: 0,
+      commits_behind_base: 0,
     });
   }
 

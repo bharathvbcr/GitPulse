@@ -145,7 +145,11 @@
         cfgOwnerTag = nextCfg.owner_tag || "solo";
         cfgInstanceType = nextCfg.instance_type ?? "t3.large";
         cfgIdleSeconds = String(nextCfg.idle_destroy_after_s ?? 3600);
-        budgetCapDollars = String(Math.round((nextCfg.monthly_budget_cap_cents || nextBudget.monthly_cap_cents || 5000) / 100));
+        budgetCapDollars = String(
+          Math.round(
+            (nextCfg.monthly_budget_cap_cents || nextBudget.monthly_cap_cents || 5000) / 100,
+          ),
+        );
       }
     } catch (err) {
       error = formatError(err);
@@ -171,7 +175,8 @@
       return;
     }
     if (!isValidHostPublicKeyFormat(newHostKey)) {
-      error = "A pinned SSH host public key (<type> <base64>) is required — Waylode never trusts on first connection (no TOFU).";
+      error =
+        "A pinned SSH host public key (<type> <base64>) is required — Waylode never trusts on first connection (no TOFU).";
       return;
     }
     busyId = "add-runner";
@@ -343,8 +348,13 @@
       "Approved. The Mac confirmed it.",
     );
   const handleRevoke = (approvalId: string) =>
-    approvalAction(`revoke:${approvalId}`, () => revokeRunnerApproval(approvalId), "Approval revoked.");
-  const accountLabel = (account: string | null) => (account ? `the '${account}' account` : "the unnamed token");
+    approvalAction(
+      `revoke:${approvalId}`,
+      () => revokeRunnerApproval(approvalId),
+      "Approval revoked.",
+    );
+  const accountLabel = (account: string | null) =>
+    account ? `the '${account}' account` : "the unnamed token";
   const handleToggleSignin = (approvalId: string, enabled: boolean, account: string | null) =>
     approvalAction(
       `signin:${approvalId}`,
@@ -406,7 +416,8 @@
     // Blank is allowed: Waylode prices the sizes it knows. A typed value must be a real one.
     const estimate = parseHourlyEstimateCents(vmHourlyCents);
     if (!idle.ok || !estimate.ok) {
-      error = (!idle.ok ? idle.error : !estimate.ok ? estimate.error : "") || "Check the VM settings.";
+      error =
+        (!idle.ok ? idle.error : !estimate.ok ? estimate.error : "") || "Check the VM settings.";
       notice = null;
       return;
     }

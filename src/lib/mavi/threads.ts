@@ -9,7 +9,14 @@
  * transcript. A resumed thread says so instead of pretending to remember.
  */
 import { isPermissionMode } from "../terminal/agentDefaults";
-import type { MaviPhase, MaviSummary, MaviTarget, ThreadState, ThreadWorkSummary, TimelineItem } from "./types";
+import type {
+  MaviPhase,
+  MaviSummary,
+  MaviTarget,
+  ThreadState,
+  ThreadWorkSummary,
+  TimelineItem,
+} from "./types";
 
 export const THREADS_STORAGE_KEY = "gitpulse.mavi.threads.v1";
 export const MAX_THREAD_RECORDS = 60;
@@ -86,12 +93,16 @@ export function readThreadRecords(storage: StorageLike | null): ThreadRecord[] {
         // Kept so a reloaded page reattaches to an agent that is still running;
         // `MaviStore.init` drops it when the host no longer has that session
         // (it never survives an app relaunch).
-        sessionId: typeof r.sessionId === "string" && r.sessionId.startsWith("mavi-") ? r.sessionId : null,
+        sessionId:
+          typeof r.sessionId === "string" && r.sessionId.startsWith("mavi-") ? r.sessionId : null,
         title: typeof r.title === "string" ? r.title.slice(0, 200) : "Untitled thread",
         target: r.target,
         mode: typeof r.mode === "string" && isPermissionMode(r.mode) ? r.mode : "ask",
         model: typeof r.model === "string" ? r.model : null,
-        conversationId: typeof r.conversationId === "string" && /^[0-9a-f-]{36}$/i.test(r.conversationId) ? r.conversationId : null,
+        conversationId:
+          typeof r.conversationId === "string" && /^[0-9a-f-]{36}$/i.test(r.conversationId)
+            ? r.conversationId
+            : null,
         createdAt: typeof r.createdAt === "number" ? r.createdAt : 0,
         lastActivityAt: typeof r.lastActivityAt === "number" ? r.lastActivityAt : 0,
         seenAt: typeof r.seenAt === "number" ? r.seenAt : 0,
@@ -106,10 +117,15 @@ export function readThreadRecords(storage: StorageLike | null): ThreadRecord[] {
   }
 }
 
-export function writeThreadRecords(storage: StorageLike | null, records: readonly ThreadRecord[]): void {
+export function writeThreadRecords(
+  storage: StorageLike | null,
+  records: readonly ThreadRecord[],
+): void {
   if (!storage) return;
   try {
-    const kept = [...records].sort((a, b) => b.lastActivityAt - a.lastActivityAt).slice(0, MAX_THREAD_RECORDS);
+    const kept = [...records]
+      .sort((a, b) => b.lastActivityAt - a.lastActivityAt)
+      .slice(0, MAX_THREAD_RECORDS);
     storage.setItem(THREADS_STORAGE_KEY, JSON.stringify(kept));
   } catch {
     /* storage full or disabled: the rail still works for this run */
@@ -118,7 +134,11 @@ export function writeThreadRecords(storage: StorageLike | null, records: readonl
 
 /** A short title from the first message. */
 export function titleFrom(text: string): string {
-  const line = text.split("\n").map((l) => l.trim()).find(Boolean) ?? "";
+  const line =
+    text
+      .split("\n")
+      .map((l) => l.trim())
+      .find(Boolean) ?? "";
   const clean = line.replace(/\s+/g, " ");
   return clean.length > 64 ? `${clean.slice(0, 63)}…` : clean || "Untitled thread";
 }
@@ -167,8 +187,10 @@ export const STATUS_LABEL: Record<ThreadStatus, string> = {
 
 export function threadStatus(
   record: Pick<ThreadRecord, "seenAt">,
-  summary: Pick<MaviSummary, "phase" | "last_activity_ms" | "background_tasks" | "exit_ok"> &
-    Partial<Pick<MaviSummary, "last_turn">> | null,
+  summary:
+    | (Pick<MaviSummary, "phase" | "last_activity_ms" | "background_tasks" | "exit_ok"> &
+        Partial<Pick<MaviSummary, "last_turn">>)
+    | null,
   state: Pick<ThreadState, "items"> | null,
   open: boolean,
 ): ThreadStatus {
@@ -192,7 +214,8 @@ export function threadStatus(
   }
   if (unseen && lastEnd && lastEnd.kind === "turn_end") {
     if (!lastEnd.ok && !lastEnd.interrupted) return "failed";
-    if (lastEnd.summary?.category === "review_ready" || lastEnd.summary?.needsAction) return "review";
+    if (lastEnd.summary?.category === "review_ready" || lastEnd.summary?.needsAction)
+      return "review";
     return "done";
   }
   // A thread no page has replayed this run: the host's own account of the turn.

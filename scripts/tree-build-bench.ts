@@ -13,17 +13,30 @@ const LOAD_LIMIT = 30;
 const runs = Math.max(7, Number(process.argv[2] ?? 9));
 
 function paths(count: number): string[] {
-  return Array.from({ length: count }, (_, i) => `src/d${Math.floor(i / 1000)}/m${Math.floor(i / 100) % 10}/f${i}.ts`);
+  return Array.from(
+    { length: count },
+    (_, i) => `src/d${Math.floor(i / 1000)}/m${Math.floor(i / 100) % 10}/f${i}.ts`,
+  );
 }
 
 function stats(samples: number[]) {
   const sorted = [...samples].sort((a, b) => a - b);
-  return { n: sorted.length, minMs: +sorted[0].toFixed(2), medianMs: +sorted[Math.floor(sorted.length / 2)].toFixed(2) };
+  return {
+    n: sorted.length,
+    minMs: +sorted[0].toFixed(2),
+    medianMs: +sorted[Math.floor(sorted.length / 2)].toFixed(2),
+  };
 }
 
 const loadBefore = loadavg()[0];
 if (loadBefore > LOAD_LIMIT) {
-  console.log(JSON.stringify({ skipped: true, reason: `1-minute load ${loadBefore.toFixed(1)} is above ${LOAD_LIMIT} at the start`, loadBefore }));
+  console.log(
+    JSON.stringify({
+      skipped: true,
+      reason: `1-minute load ${loadBefore.toFixed(1)} is above ${LOAD_LIMIT} at the start`,
+      loadBefore,
+    }),
+  );
   process.exit(0);
 }
 
@@ -40,4 +53,6 @@ for (const count of [20_000, 100_000]) {
   results[`paths_${count}`] = stats(samples);
 }
 const loadAfter = loadavg()[0];
-console.log(JSON.stringify({ ...results, loadBefore, loadAfter, contaminated: loadAfter > LOAD_LIMIT }));
+console.log(
+  JSON.stringify({ ...results, loadBefore, loadAfter, contaminated: loadAfter > LOAD_LIMIT }),
+);

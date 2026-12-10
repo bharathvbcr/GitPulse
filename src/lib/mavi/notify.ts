@@ -82,7 +82,15 @@ export function moveMaviAttendance(
  * title leads, then the thread it belongs to, so two tabs from two threads
  * read apart.
  */
-export function childTabNotice(card: Pick<ChildCard, "title" | "state">, threadTitle: string): string {
-  const what = card.state === "needs_input" ? "needs your approval" : card.state === "done" ? "finished" : "ended";
+export function childTabNotice(
+  card: Pick<ChildCard, "title" | "state">,
+  threadTitle: string,
+): string {
+  const what =
+    card.state === "needs_input"
+      ? "needs your approval"
+      : card.state === "done"
+        ? "finished"
+        : "ended";
   return `“${card.title}” (from “${threadTitle}”) ${what}.`;
 }

@@ -14,7 +14,10 @@
    * A dialog guarding unsaved or in-flight work passes `dismissable={false}`
    * and keeps its own Cancel button as the only way out.
    */
-  export function closesOnKey(event: { key: string; isComposing?: boolean; keyCode?: number }, dismissable: boolean): boolean {
+  export function closesOnKey(
+    event: { key: string; isComposing?: boolean; keyCode?: number },
+    dismissable: boolean,
+  ): boolean {
     return dismissable && isDialogEscape(event);
   }
 
@@ -26,9 +29,10 @@
    * Enter dismiss it, so look in the body, then the footer, and fall back to
    * the card itself.
    */
-  export function preferredFocus<E extends FocusableProbe, C extends { querySelector(selectors: string): Region<E> | null }>(
-    card: C,
-  ): E | C {
+  export function preferredFocus<
+    E extends FocusableProbe,
+    C extends { querySelector(selectors: string): Region<E> | null },
+  >(card: C): E | C {
     for (const part of ["[data-dialog-body]", "[data-dialog-footer]"]) {
       const region = card.querySelector(part);
       const first = region ? enumerateFocusables(region)[0] : undefined;

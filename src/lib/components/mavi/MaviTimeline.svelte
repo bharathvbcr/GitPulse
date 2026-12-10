@@ -101,12 +101,15 @@
   /** Every turn's footer totals, in one pass. */
   let totals = $derived(allTurnTotals(thread, root));
   let showLatestPill = $derived(shouldShowLatestPill(pin));
-  let textClass = $derived(textSize === "sm" ? "text-xs" : textSize === "lg" ? "text-base" : "text-sm");
+  let textClass = $derived(
+    textSize === "sm" ? "text-xs" : textSize === "lg" ? "text-base" : "text-sm",
+  );
 
   /** Changes whenever the visible tail grows: a new row, more streamed text, or session summary state. */
   let tailKey = $derived.by(() => {
     const last = thread.items[thread.items.length - 1];
-    const size = last && (last.kind === "assistant" || last.kind === "thinking") ? last.text.length : 0;
+    const size =
+      last && (last.kind === "assistant" || last.kind === "thinking") ? last.text.length : 0;
     return `${thread.items.length}:${size}:${working}:${summarizing}:${workSummary?.createdAt ?? 0}:${workSummary?.text.length ?? 0}:${summaryError ?? ""}`;
   });
 
@@ -125,10 +128,18 @@
 
   function scheduleJumpTimer(delayMs: number) {
     clearJumpTimer();
-    jumpTimer = setTimeout(() => {
-      jumpTimer = undefined;
-      pin = onJumpTimeout(pin, scroller ? readMetrics(scroller) : null, performance.now(), autoScroll);
-    }, Math.max(16, delayMs));
+    jumpTimer = setTimeout(
+      () => {
+        jumpTimer = undefined;
+        pin = onJumpTimeout(
+          pin,
+          scroller ? readMetrics(scroller) : null,
+          performance.now(),
+          autoScroll,
+        );
+      },
+      Math.max(16, delayMs),
+    );
   }
 
   onDestroy(clearJumpTimer);
@@ -177,7 +188,12 @@
 
   function onPointerRelease() {
     if (!pin.pointerActive) return;
-    pin = reducePointerEnd(pin, scroller ? readMetrics(scroller) : null, performance.now(), autoScroll);
+    pin = reducePointerEnd(
+      pin,
+      scroller ? readMetrics(scroller) : null,
+      performance.now(),
+      autoScroll,
+    );
   }
 
   async function toBottom() {
@@ -253,7 +269,8 @@
    * which the visible activity lines show.
    */
   let announcement = $derived.by(() => {
-    if (thread.items.some((i) => i.kind === "tool" && i.approval?.state === "open")) return "The agent is waiting for your answer.";
+    if (thread.items.some((i) => i.kind === "tool" && i.approval?.state === "open"))
+      return "The agent is waiting for your answer.";
     if (working) return "The agent is working.";
     if (thread.ended) return "The agent ended.";
     return thread.turn > 0 ? "The agent finished the turn." : "";
@@ -269,7 +286,12 @@
   }
 
   function firstThoughtLine(text: string): string {
-    return text.split("\n").map((line) => line.trim()).find(Boolean) ?? "";
+    return (
+      text
+        .split("\n")
+        .map((line) => line.trim())
+        .find(Boolean) ?? ""
+    );
   }
 
   function formatDuration(ms: number | null): string {
@@ -283,8 +305,13 @@
     if (end.interrupted) return "Stopped";
     // From the transcript: it finished, but when and at what cost is not recorded per turn.
     if (end.history) return "Earlier turn";
-    if (!end.ok) return end.subtype === "error_max_turns" ? "Hit the turn limit" : "Ended with an error";
-    return end.summary?.category === "review_ready" ? "Ready for review" : end.summary?.category === "blocked" ? "Blocked" : "Done";
+    if (!end.ok)
+      return end.subtype === "error_max_turns" ? "Hit the turn limit" : "Ended with an error";
+    return end.summary?.category === "review_ready"
+      ? "Ready for review"
+      : end.summary?.category === "blocked"
+        ? "Blocked"
+        : "Done";
   }
 </script>
 

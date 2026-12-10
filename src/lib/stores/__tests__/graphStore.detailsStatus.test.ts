@@ -91,7 +91,9 @@ describe("graphStore commit details status", () => {
     };
     const store = createGraphStore({
       invoke,
-      diagnostics: { warn: (source: string, detail: unknown) => void warnings.push([source, detail]) },
+      diagnostics: {
+        warn: (source: string, detail: unknown) => void warnings.push([source, detail]),
+      },
     });
     store.showRepo("/r");
     await store.loadGraph("/r");

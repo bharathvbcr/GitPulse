@@ -6,7 +6,17 @@
   import { describeFailure } from "../ui/copy/describeFailure";
   import { priorityLabel } from "../workbench/taskOrganize";
   import { beginWave, currentWave, resumeActiveWave } from "../workbench/waveHost";
-  import { DEFAULT_WAVES, DEFAULT_WAVE_SIZE, MAX_WAVES, MAX_WAVE_SIZE, clampWaveSize, clampWaves, type MemberPhase, type WaveRecord, type WaveRunner } from "../workbench/waveLaunch";
+  import {
+    DEFAULT_WAVES,
+    DEFAULT_WAVE_SIZE,
+    MAX_WAVES,
+    MAX_WAVE_SIZE,
+    clampWaveSize,
+    clampWaves,
+    type MemberPhase,
+    type WaveRecord,
+    type WaveRunner,
+  } from "../workbench/waveLaunch";
 
   /**
    * Run the board in waves: launch the top N suggested tasks, wait for each to
@@ -44,25 +54,43 @@
   const running = $derived(record?.state === "running");
   /** The wave on screen belongs to another repository than the board being looked at. */
   const foreign = $derived(record !== null && record.repositoryId !== repositoryId);
-  const nameOf = (id: string | null) => (id ? names[id] ?? id : "no repository");
+  const nameOf = (id: string | null) => (id ? (names[id] ?? id) : "no repository");
   const LABELS: Record<MemberPhase, string> = {
-    launching: "Starting", running: "Agent working", verifying: "Verifying", ready: "Verified, waiting to merge",
-    merging: "Merging", verifying_merge: "Verifying the merge", merged: "Merged", held: "Held for review", stopped: "Stopped",
+    launching: "Starting",
+    running: "Agent working",
+    verifying: "Verifying",
+    ready: "Verified, waiting to merge",
+    merging: "Merging",
+    verifying_merge: "Verifying the merge",
+    merged: "Merged",
+    held: "Held for review",
+    stopped: "Stopped",
   };
   const STATES: Record<WaveRecord["state"], string> = {
-    running: "Running", done: "Finished", cancelled: "Stopped", halted: "Halted after a failed re-verify", failed: "Stopped: its state couldn't be kept", refused: "Refused to start from a partial ranking",
+    running: "Running",
+    done: "Finished",
+    cancelled: "Stopped",
+    halted: "Halted after a failed re-verify",
+    failed: "Stopped: its state couldn't be kept",
+    refused: "Refused to start from a partial ranking",
   };
 
   function watch(next: WaveRunner) {
-    runner = next; record = next.record();
+    runner = next;
+    record = next.record();
     stopPoll?.();
     // Stops while the window is hidden and catches up when it returns.
     stopPoll = createAdaptiveTimer(() => {
       if (!runner || disposed) return;
       record = runner.record();
-      if (record.state !== "running") { stopPoll?.(); stopPoll = null; }
+      if (record.state !== "running") {
+        stopPoll?.();
+        stopPoll = null;
+      }
     }, 1000);
-    void next.finished.then((done) => { if (!disposed && runner === next) record = done; });
+    void next.finished.then((done) => {
+      if (!disposed && runner === next) record = done;
+    });
   }
 
   /** Names the repositories a wave and this board belong to; an unread name falls back to its id, never to another repository's. */
@@ -70,7 +98,14 @@
   function learnName(id: string) {
     if (asked.has(id)) return;
     asked.add(id);
-    void getRepository(id).then((found) => { if (!disposed) names[id] = found.name; }, () => { asked.delete(id); });
+    void getRepository(id).then(
+      (found) => {
+        if (!disposed) names[id] = found.name;
+      },
+      () => {
+        asked.delete(id);
+      },
+    );
   }
   $effect(() => {
     if (repositoryId) learnName(repositoryId);
@@ -78,33 +113,66 @@
   });
 
   onMount(async () => {
-    if (runner) { watch(runner); return; }
+    if (runner) {
+      watch(runner);
+      return;
+    }
     try {
       const found = await resumeActiveWave();
       if (disposed) return;
       partial = !found.complete;
       if (found.runner) watch(found.runner);
-    } catch (cause) { if (!disposed) error = failure("resume", "a wave left running", cause); }
+    } catch (cause) {
+      if (!disposed) error = failure("resume", "a wave left running", cause);
+    }
   });
-  onDestroy(() => { disposed = true; stopPoll?.(); });
+  onDestroy(() => {
+    disposed = true;
+    stopPoll?.();
+  });
 
   async function start() {
     if (!repositoryId || busy || running) return;
-    busy = true; error = "";
-    try { watch(await beginWave({ repositoryId, n: clampWaveSize(size), waves: clampWaves(waves), acceptUnchecked, ...(maxPriority === "all" ? {} : { maxPriority }) })); }
-    catch (cause) { if (!disposed) error = failure("start", "the wave", cause); }
-    finally { if (!disposed) busy = false; }
+    busy = true;
+    error = "";
+    try {
+      watch(
+        await beginWave({
+          repositoryId,
+          n: clampWaveSize(size),
+          waves: clampWaves(waves),
+          acceptUnchecked,
+          ...(maxPriority === "all" ? {} : { maxPriority }),
+        }),
+      );
+    } catch (cause) {
+      if (!disposed) error = failure("start", "the wave", cause);
+    } finally {
+      if (!disposed) busy = false;
+    }
   }
   async function stop() {
     if (!runner || busy) return;
-    busy = true; stopping = true;
+    busy = true;
+    stopping = true;
     // Every wait but a merge ends at once; a merge in flight finishes or rolls back first, and the panel says so meanwhile.
     const settling = runner.cancel();
     const watching = runner;
-    const stopFollow = createAdaptiveTimer(() => { if (!disposed && runner === watching) record = watching.record(); }, 250);
-    try { await settling; if (!disposed && runner) record = runner.record(); }
-    catch (cause) { if (!disposed) error = failure("stop", "the wave", cause); }
-    finally { stopFollow(); if (!disposed) { busy = false; stopping = false; } }
+    const stopFollow = createAdaptiveTimer(() => {
+      if (!disposed && runner === watching) record = watching.record();
+    }, 250);
+    try {
+      await settling;
+      if (!disposed && runner) record = runner.record();
+    } catch (cause) {
+      if (!disposed) error = failure("stop", "the wave", cause);
+    } finally {
+      stopFollow();
+      if (!disposed) {
+        busy = false;
+        stopping = false;
+      }
+    }
   }
 </script>
 

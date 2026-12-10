@@ -57,7 +57,9 @@ describe("CoverageViewer source contracts", () => {
   it("holds the file's source lines in raw state: replaced wholesale, never written in place", () => {
     // A $state proxy over a 100k-line file is a cost, not a visible behaviour.
     expect(source).toContain("let sourceLines: string[] = $state.raw([]);");
-    expect(source).not.toMatch(/sourceLines\.(?:push|pop|shift|unshift|splice|sort|reverse|fill)\(/);
+    expect(source).not.toMatch(
+      /sourceLines\.(?:push|pop|shift|unshift|splice|sort|reverse|fill)\(/,
+    );
     expect(source).not.toMatch(/sourceLines\[[^\]]+\]\s*=[^=]/);
   });
 
@@ -74,10 +76,18 @@ describe("CoverageViewer source contracts", () => {
     // leave no trace a page can show; the countdown itself is createCopyFlash's
     // (desktop/clipboard.test.ts).
     const required = [
-      "reportFlash.reset();", "reportFlash.dispose();", "aiFlash.reset();", "aiFlash.dispose();",
-      "scanErrorFlash.reset();", "scanErrorFlash.dispose();",
-      "window.clearTimeout(copiedScriptTimer);", "window.clearTimeout(copiedAllTimer);", "window.clearTimeout(copiedStepTimer);",
-      "generationInflight?.cancel();", "opsInflight?.cancel();", "scanInflight?.cancel();",
+      "reportFlash.reset();",
+      "reportFlash.dispose();",
+      "aiFlash.reset();",
+      "aiFlash.dispose();",
+      "scanErrorFlash.reset();",
+      "scanErrorFlash.dispose();",
+      "window.clearTimeout(copiedScriptTimer);",
+      "window.clearTimeout(copiedAllTimer);",
+      "window.clearTimeout(copiedStepTimer);",
+      "generationInflight?.cancel();",
+      "opsInflight?.cancel();",
+      "scanInflight?.cancel();",
     ];
     expect(required.filter((line) => !source.includes(line))).toEqual([]);
   });

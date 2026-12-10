@@ -39,18 +39,38 @@ import { dayStartSec, dueInRange, dueState } from "./taskOrganize";
 import { PRIORITY_LABELS, parsePriority } from "./taskPriority";
 import { fold, STOPWORDS, words as lexiconWords } from "./taskLexicon";
 
-export type QueryKey = "kind" | "status" | "priority" | "owner" | "label" | "repo" | "due" | "severity" | "title";
+export type QueryKey =
+  | "kind"
+  | "status"
+  | "priority"
+  | "owner"
+  | "label"
+  | "repo"
+  | "due"
+  | "severity"
+  | "title";
 
 /** Every spelling a reader may type for a key, lower case. */
 const KEY_ALIASES: Readonly<Record<string, Exclude<QueryKey, "title">>> = {
-  is: "kind", type: "kind", kind: "kind",
-  status: "status", state: "status", column: "status",
-  priority: "priority", prio: "priority", p: "priority",
-  owner: "owner", assignee: "owner",
-  label: "label", labels: "label", tag: "label",
-  repo: "repo", repository: "repo",
+  is: "kind",
+  type: "kind",
+  kind: "kind",
+  status: "status",
+  state: "status",
+  column: "status",
+  priority: "priority",
+  prio: "priority",
+  p: "priority",
+  owner: "owner",
+  assignee: "owner",
+  label: "label",
+  labels: "label",
+  tag: "label",
+  repo: "repo",
+  repository: "repo",
   due: "due",
-  severity: "severity", sev: "severity",
+  severity: "severity",
+  sev: "severity",
 };
 
 const PRIORITY_NAMES = PRIORITY_LABELS.map((name) => name.toLowerCase());
@@ -107,7 +127,11 @@ export interface QueryContext {
   nowSec: number;
 }
 
-export interface Token { text: string; start: number; end: number }
+export interface Token {
+  text: string;
+  start: number;
+  end: number;
+}
 
 /** Split on whitespace; a double-quoted run (an unclosed one runs to the end) is one token. */
 export function queryTokens(input: string): Token[] {
@@ -136,7 +160,11 @@ function statusValue(value: string): TaskStatus | "open" | null {
   const v = value.toLowerCase().replace(/[\s-]+/g, "_");
   if (v === "open") return "open";
   if (v === "wip" || v === "inprogress" || v === "doing") return "in_progress";
-  return asTaskStatus(v) ?? STATUSES.find((status) => STATUS_LABELS[status].toLowerCase().replace(/\s+/g, "_") === v) ?? null;
+  return (
+    asTaskStatus(v) ??
+    STATUSES.find((status) => STATUS_LABELS[status].toLowerCase().replace(/\s+/g, "_") === v) ??
+    null
+  );
 }
 
 /** `urgent`/`p0`/`0` → "0" … `low`/`p3`/`3` → "3". */
@@ -163,28 +191,45 @@ const IS_SHORTCUTS: Readonly<Record<string, { key: Exclude<QueryKey, "title">; v
 function resolveDueRange(value: string): { value: string } | { problem: string } {
   const ends = DUE_RANGE.exec(value.trim());
   const [from, to] = [ends?.[1] ?? "", ends?.[2] ?? ""];
-  const bad = (why: string) => ({ problem: `due:${value} is not a date range (${why}). Not applied.` });
-  if (!ends || (from === "" && to === "")) return bad("write it as 2026-11-01..2026-11-30, or with one end open");
+  const bad = (why: string) => ({
+    problem: `due:${value} is not a date range (${why}). Not applied.`,
+  });
+  if (!ends || (from === "" && to === ""))
+    return bad("write it as 2026-11-01..2026-11-30, or with one end open");
   const [start, end] = [from === "" ? null : dayStartSec(from), to === "" ? null : dayStartSec(to)];
-  if ((from !== "" && start === null) || (to !== "" && end === null)) return bad("one end is not a real day");
+  if ((from !== "" && start === null) || (to !== "" && end === null))
+    return bad("one end is not a real day");
   if (start !== null && end !== null && start > end) return bad("it ends before it starts");
   return { value: `${from}..${to}` };
 }
 
-function resolve(key: Exclude<QueryKey, "title">, value: string): { value: string } | { problem: string } {
+function resolve(
+  key: Exclude<QueryKey, "title">,
+  value: string,
+): { value: string } | { problem: string } {
   switch (key) {
     case "status": {
       const status = statusValue(value);
-      return status ? { value: status } : { problem: `status:${value} is not a column (${STATUSES.join(", ")}, or open). Not applied.` };
+      return status
+        ? { value: status }
+        : {
+            problem: `status:${value} is not a column (${STATUSES.join(", ")}, or open). Not applied.`,
+          };
     }
     case "priority": {
       const priority = priorityValue(value);
-      return priority ? { value: priority } : { problem: `priority:${value} is not a priority (${PRIORITY_NAMES.join(", ")}, or p0–p3). Not applied.` };
+      return priority
+        ? { value: priority }
+        : {
+            problem: `priority:${value} is not a priority (${PRIORITY_NAMES.join(", ")}, or p0–p3). Not applied.`,
+          };
     }
     case "due": {
       if (value.includes("..")) return resolveDueRange(value);
       const due = DUE_VALUES.find((entry) => entry === value.toLowerCase());
-      return due ? { value: due } : { problem: `due:${value} is not a due filter (${DUE_VALUES.join(", ")}). Not applied.` };
+      return due
+        ? { value: due }
+        : { problem: `due:${value} is not a due filter (${DUE_VALUES.join(", ")}). Not applied.` };
     }
     default:
       return { value: value.toLowerCase() };
@@ -197,10 +242,14 @@ function resolve(key: Exclude<QueryKey, "title">, value: string): { value: strin
  */
 function listPieces(value: string): string[] {
   const pieces: string[] = [];
-  let piece = "", quoted = false;
+  let piece = "",
+    quoted = false;
   for (const ch of value) {
     if (ch === '"') quoted = !quoted;
-    if (ch === "," && !quoted) { pieces.push(piece); piece = ""; } else piece += ch;
+    if (ch === "," && !quoted) {
+      pieces.push(piece);
+      piece = "";
+    } else piece += ch;
   }
   pieces.push(piece);
   return pieces.filter((entry) => unquote(entry) !== "");
@@ -212,7 +261,10 @@ function isOr(token: string): boolean {
 }
 
 /** A word token: `raws` holds one entry, or several joined by `OR`. */
-interface WordGroup { raws: string[]; words: string[][] }
+interface WordGroup {
+  raws: string[];
+  words: string[][];
+}
 
 /** The folded clauses for the groups, stopwords aside unless they are all there is. */
 function clausesOf(groups: readonly WordGroup[], phrases: readonly string[]): string[][] {
@@ -230,13 +282,16 @@ function clausesOf(groups: readonly WordGroup[], phrases: readonly string[]): st
     }
     // `a OR b-c`: each alternative is its token's first word; a token's
     // other words must match as well, as they would without the OR.
-    const alternatives = [...new Set(kept.map((list) => list[0]).filter((word): word is string => Boolean(word)))];
+    const alternatives = [
+      ...new Set(kept.map((list) => list[0]).filter((word): word is string => Boolean(word))),
+    ];
     if (alternatives.length) clauses.push(alternatives);
     for (const list of kept) for (const word of list.slice(1)) clauses.push([word]);
   }
   // Stopwords say nothing beside other words, but a search of only
   // stopwords ("the", "todo") is still a search for them.
-  if (!clauses.length && !phrases.length && stopped.length) return [...new Set(stopped)].map((word) => [word]);
+  if (!clauses.length && !phrases.length && stopped.length)
+    return [...new Set(stopped)].map((word) => [word]);
   return clauses;
 }
 
@@ -259,12 +314,14 @@ export function parseTaskQuery(input: unknown): ParsedTaskQuery {
     else dropped++;
   };
   const orRefused = () => {
-    if (joinNext) problems.push("OR joins two words; the one here has no word after it, so it was ignored.");
+    if (joinNext)
+      problems.push("OR joins two words; the one here has no word after it, so it was ignored.");
     joinNext = false;
   };
   for (const token of queryTokens(source)) {
     if (isOr(token.text)) {
-      if (!afterWord || joinNext) problems.push("OR joins two words; the one here has no word before it, so it was ignored.");
+      if (!afterWord || joinNext)
+        problems.push("OR joins two words; the one here has no word before it, so it was ignored.");
       else joinNext = true;
       afterWord = false;
       continue;
@@ -280,13 +337,24 @@ export function parseTaskQuery(input: unknown): ParsedTaskQuery {
       // `is:` alone is a filter being typed, not words to search for.
       for (const piece of listPieces(qualifier[2])) {
         const value = unquote(piece);
-        const shortcut = qualifier[1].toLowerCase() === "is" ? IS_SHORTCUTS[value.toLowerCase()] : undefined;
+        const shortcut =
+          qualifier[1].toLowerCase() === "is" ? IS_SHORTCUTS[value.toLowerCase()] : undefined;
         const target = shortcut?.key ?? key;
         const resolved = resolve(target, shortcut?.value ?? value);
-        if ("problem" in resolved) { problems.push(resolved.problem); continue; }
+        if ("problem" in resolved) {
+          problems.push(resolved.problem);
+          continue;
+        }
         if (seen.has(`${target}:${resolved.value}`)) continue;
         seen.add(`${target}:${resolved.value}`);
-        add({ key: target, value: resolved.value, negated, raw: token.text, start: token.start, end: token.end });
+        add({
+          key: target,
+          value: resolved.value,
+          negated,
+          raw: token.text,
+          start: token.start,
+          end: token.end,
+        });
       }
       continue;
     }
@@ -294,7 +362,15 @@ export function parseTaskQuery(input: unknown): ParsedTaskQuery {
       orRefused();
       afterWord = false;
       const word = unquote(body).toLowerCase();
-      if (word) add({ key: "title", value: word, negated: true, raw: token.text, start: token.start, end: token.end });
+      if (word)
+        add({
+          key: "title",
+          value: word,
+          negated: true,
+          raw: token.text,
+          start: token.start,
+          end: token.end,
+        });
       continue;
     }
     // The store searches only letters, digits and `_`; a token with none of
@@ -310,7 +386,12 @@ export function parseTaskQuery(input: unknown): ParsedTaskQuery {
       continue;
     }
     // `https://…` and `10:30` are words; `foo:bar` reads like a filter that is not one.
-    if (qualifier && /^[a-z]{2,12}$/i.test(qualifier[1]) && qualifier[2] !== "" && !qualifier[2].startsWith("//")) {
+    if (
+      qualifier &&
+      /^[a-z]{2,12}$/i.test(qualifier[1]) &&
+      qualifier[2] !== "" &&
+      !qualifier[2].startsWith("//")
+    ) {
       problems.push(`${qualifier[1]}: is not a filter, so "${word}" was searched as words.`);
     }
     const list = lexiconWords(word);
@@ -326,10 +407,18 @@ export function parseTaskQuery(input: unknown): ParsedTaskQuery {
     joinNext = false;
     afterWord = true;
   }
-  if (joinNext) problems.push("OR joins two words; the one at the end has no word after it, so it was ignored.");
-  if (dropped > 0) problems.push(`Only the first ${MAX_QUERY_TERMS} filters apply; ${dropped} more ${dropped === 1 ? "was" : "were"} ignored.`);
+  if (joinNext)
+    problems.push(
+      "OR joins two words; the one at the end has no word after it, so it was ignored.",
+    );
+  if (dropped > 0)
+    problems.push(
+      `Only the first ${MAX_QUERY_TERMS} filters apply; ${dropped} more ${dropped === 1 ? "was" : "were"} ignored.`,
+    );
   const text = textOrder
-    .flatMap((entry) => (typeof entry === "string" ? [entry] : entry.raws.length === 1 ? entry.raws : []))
+    .flatMap((entry) =>
+      typeof entry === "string" ? [entry] : entry.raws.length === 1 ? entry.raws : [],
+    )
     .join(" ")
     .slice(0, MAX_QUERY_TEXT);
   const clauses = clausesOf(groups, phrases);
@@ -359,13 +448,18 @@ function kindMatches(kind: string, value: string): boolean {
  * The one test for both the board's `repo:` filter and the navigator's box,
  * so the two cannot disagree about which repository a word names.
  */
-export function repositoryMatches(repo: Pick<Repository, "name" | "identity_key">, needle: string): boolean {
+export function repositoryMatches(
+  repo: Pick<Repository, "name" | "identity_key">,
+  needle: string,
+): boolean {
   const value = needle.trim().toLowerCase();
   if (!value) return true;
   if (repo.name.toLowerCase().includes(value)) return true;
   const identity = repo.identity_key.toLowerCase();
   if (value.includes("/")) return identity.includes(value);
-  return identity.split(/[/:@\\]+/).some((part) => part === value || part.replace(/\.git$/, "") === value);
+  return identity
+    .split(/[/:@\\]+/)
+    .some((part) => part === value || part.replace(/\.git$/, "") === value);
 }
 
 function repoMatches(card: TaskCard, value: string, ctx: QueryContext): boolean {
@@ -388,9 +482,12 @@ function dueMatches(card: TaskCard, value: string, nowSec: number): boolean {
 function termHolds(card: TaskCard, term: QueryTerm, ctx: QueryContext): boolean {
   const none = NONE_WORDS.has(term.value);
   switch (term.key) {
-    case "kind": return kindMatches(card.kind, term.value);
-    case "status": return term.value === "open" ? card.status !== "done" : card.status === term.value;
-    case "priority": return String(card.priority) === term.value;
+    case "kind":
+      return kindMatches(card.kind, term.value);
+    case "status":
+      return term.value === "open" ? card.status !== "done" : card.status === term.value;
+    case "priority":
+      return String(card.priority) === term.value;
     case "owner": {
       const owner = (card.owner ?? "").trim().toLowerCase();
       return none ? owner === "" : owner === term.value;
@@ -403,9 +500,12 @@ function termHolds(card: TaskCard, term: QueryTerm, ctx: QueryContext): boolean 
       const severity = (card.severity ?? "").trim().toLowerCase();
       return none ? severity === "" : severity === term.value;
     }
-    case "repo": return repoMatches(card, term.value, ctx);
-    case "due": return dueMatches(card, term.value, ctx.nowSec);
-    case "title": return card.title.toLowerCase().includes(term.value);
+    case "repo":
+      return repoMatches(card, term.value, ctx);
+    case "due":
+      return dueMatches(card, term.value, ctx.nowSec);
+    case "title":
+      return card.title.toLowerCase().includes(term.value);
   }
 }
 
@@ -415,12 +515,19 @@ function termHolds(card: TaskCard, term: QueryTerm, ctx: QueryContext): boolean 
  * Positive filters on one key are alternatives; each key that has any must
  * be met by one of them. Every negated filter must fail.
  */
-export function cardMatchesQuery(card: TaskCard, parsed: ParsedTaskQuery, ctx: QueryContext): boolean {
+export function cardMatchesQuery(
+  card: TaskCard,
+  parsed: ParsedTaskQuery,
+  ctx: QueryContext,
+): boolean {
   if (parsed.terms.length === 0) return true;
   const wanted = new Map<QueryKey, boolean>();
   for (const term of parsed.terms) {
     const holds = termHolds(card, term, ctx);
-    if (term.negated) { if (holds) return false; continue; }
+    if (term.negated) {
+      if (holds) return false;
+      continue;
+    }
     wanted.set(term.key, (wanted.get(term.key) ?? false) || holds);
   }
   for (const met of wanted.values()) if (!met) return false;
@@ -487,7 +594,11 @@ export function toggleQueryTerm(search: string, filter: string): string {
   const [wanted] = parseTaskQuery(filter).terms;
   if (!wanted) return search;
   const present = parseTaskQuery(search).terms.filter((term) => sameTerm(term, wanted));
-  if (present.length > 0) return editSpans(search, present.map((term) => ({ ...term, replacement: tokenWithout(term.raw, wanted) })));
+  if (present.length > 0)
+    return editSpans(
+      search,
+      present.map((term) => ({ ...term, replacement: tokenWithout(term.raw, wanted) })),
+    );
   const next = search.trim() ? `${search.trim()} ${filter.trim()}` : filter.trim();
   return next.length <= MAX_QUERY_TEXT ? next : search;
 }
@@ -501,7 +612,9 @@ export function toggleQueryTerm(search: string, filter: string): string {
 export type QueryControl = "status" | "due-range";
 
 function controlTerm(term: QueryTerm, control: QueryControl): boolean {
-  return control === "status" ? term.key === "status" : term.key === "due" && term.value.includes("..");
+  return control === "status"
+    ? term.key === "status"
+    : term.key === "due" && term.value.includes("..");
 }
 
 /**
@@ -520,7 +633,8 @@ export function queryControlValue(parsed: ParsedTaskQuery, control: QueryControl
   const held = ofKey.filter((term) => controlTerm(term, control));
   if (held.length === 0) return "";
   const [only] = held;
-  const alone = !only.negated && parsed.terms.every((term) => term === only || term.start !== only.start);
+  const alone =
+    !only.negated && parsed.terms.every((term) => term === only || term.start !== only.start);
   return alone ? only.value : null;
 }
 
@@ -538,7 +652,12 @@ function tokenWithoutControl(raw: string, control: QueryControl): string {
   const kept = pieces.filter((piece) => {
     const read = parseTaskQuery(`${match[1]}${match[2]}:${piece}`).terms;
     if (read.some((term) => controlTerm(term, control))) return false;
-    return !(control === "due-range" && key === "due" && read.length === 0 && unquote(piece).includes(".."));
+    return !(
+      control === "due-range" &&
+      key === "due" &&
+      read.length === 0 &&
+      unquote(piece).includes("..")
+    );
   });
   if (kept.length === pieces.length) return raw;
   return kept.length ? `${match[1]}${match[2]}:${kept.join(",")}` : "";
@@ -564,7 +683,9 @@ export function dueRangeFilter(from: string, to: string): string {
 export function setQueryControl(search: string, control: QueryControl, filter: string): string {
   const edits = queryTokens(search.slice(0, MAX_QUERY_TEXT)).flatMap((token) => {
     const replacement = tokenWithoutControl(token.text, control);
-    return replacement === token.text ? [] : [{ start: token.start, end: token.end, raw: token.text, replacement }];
+    return replacement === token.text
+      ? []
+      : [{ start: token.start, end: token.end, raw: token.text, replacement }];
   });
   const cleared = editSpans(search, edits);
   if (filter === "") return cleared;
@@ -581,10 +702,16 @@ export function queryChips(parsed: ParsedTaskQuery): QueryTerm[] {
 // ---- Completions -----------------------------------------------------------
 
 /** One completion row: what it shows and the token it puts in place of the one being typed. */
-export interface QuerySuggestion { label: string; detail: string; insert: string }
+export interface QuerySuggestion {
+  label: string;
+  detail: string;
+  insert: string;
+}
 
 /** Values the loaded board can offer per key; fixed vocabularies are offered whatever loaded. */
-export type SuggestionSources = Partial<Record<"kind" | "owner" | "label" | "severity" | "repo", readonly string[]>>;
+export type SuggestionSources = Partial<
+  Record<"kind" | "owner" | "label" | "severity" | "repo", readonly string[]>
+>;
 
 export const MAX_SUGGESTIONS = 8;
 
@@ -610,15 +737,26 @@ export function quoteValue(value: string): string {
 function valuesFor(name: string, sources: SuggestionSources): readonly string[] {
   const key = KEY_ALIASES[name.toLowerCase()];
   switch (key) {
-    case "kind": return name.toLowerCase() === "is" ? [...Object.keys(IS_SHORTCUTS), ...(sources.kind ?? [])] : sources.kind ?? [];
-    case "status": return [...STATUSES, "open"];
-    case "priority": return PRIORITY_NAMES;
-    case "due": return DUE_VALUES;
-    case "owner": return [...(sources.owner ?? []), "none"];
-    case "label": return [...(sources.label ?? []), "none"];
-    case "severity": return [...(sources.severity ?? []), "none"];
-    case "repo": return sources.repo ?? [];
-    default: return [];
+    case "kind":
+      return name.toLowerCase() === "is"
+        ? [...Object.keys(IS_SHORTCUTS), ...(sources.kind ?? [])]
+        : (sources.kind ?? []);
+    case "status":
+      return [...STATUSES, "open"];
+    case "priority":
+      return PRIORITY_NAMES;
+    case "due":
+      return DUE_VALUES;
+    case "owner":
+      return [...(sources.owner ?? []), "none"];
+    case "label":
+      return [...(sources.label ?? []), "none"];
+    case "severity":
+      return [...(sources.severity ?? []), "none"];
+    case "repo":
+      return sources.repo ?? [];
+    default:
+      return [];
   }
 }
 
@@ -638,20 +776,34 @@ export function suggest(prefix: string, sources: SuggestionSources): QuerySugges
     const partial = fold(unquote(rest.slice(comma + 1)));
     const values = [...new Set(valuesFor(match[2], sources).filter((value) => value.trim()))];
     const starts = values.filter((value) => fold(value).startsWith(partial));
-    const contains = values.filter((value) => !fold(value).startsWith(partial) && fold(value).includes(partial));
+    const contains = values.filter(
+      (value) => !fold(value).startsWith(partial) && fold(value).includes(partial),
+    );
     return [...starts, ...contains]
       .filter((value) => fold(value) !== partial || partial === "")
       .slice(0, MAX_SUGGESTIONS)
-      .map((value) => ({ label: `${match[2]}:${value}`, detail: "", insert: `${match[1]}${match[2]}:${head}${quoteValue(value)}` }));
+      .map((value) => ({
+        label: `${match[2]}:${value}`,
+        detail: "",
+        insert: `${match[1]}${match[2]}:${head}${quoteValue(value)}`,
+      }));
   }
   const word = fold(prefix.replace(/^-/, ""));
   if (word.length < 2 || !/^[a-z]+$/.test(word)) return [];
-  return SUGGESTED_KEYS.filter((key) => key.name.startsWith(word) && key.name !== word)
-    .map((key) => ({ label: `${key.name}:`, detail: key.detail, insert: `${prefix.startsWith("-") ? "-" : ""}${key.name}:` }));
+  return SUGGESTED_KEYS.filter((key) => key.name.startsWith(word) && key.name !== word).map(
+    (key) => ({
+      label: `${key.name}:`,
+      detail: key.detail,
+      insert: `${prefix.startsWith("-") ? "-" : ""}${key.name}:`,
+    }),
+  );
 }
 
 /** The token the caret is in: its index and the text up to the caret. */
-export function tokenAtCaret(text: string, caret: number): { index: number; prefix: string } | null {
+export function tokenAtCaret(
+  text: string,
+  caret: number,
+): { index: number; prefix: string } | null {
   const list = queryTokens(typeof text === "string" ? text.slice(0, MAX_QUERY_TEXT) : "");
   const index = list.findIndex((token) => caret >= token.start && caret <= token.end);
   if (index === -1) return null;
@@ -662,7 +814,11 @@ export function tokenAtCaret(text: string, caret: number): { index: number; pref
  * `text` with the token at `index` replaced by `raw`, and where the caret
  * goes: after a space to keep typing, or straight after a bare `key:`.
  */
-export function replaceToken(text: string, index: number, raw: string): { text: string; caret: number } {
+export function replaceToken(
+  text: string,
+  index: number,
+  raw: string,
+): { text: string; caret: number } {
   const list = queryTokens(text.slice(0, MAX_QUERY_TEXT)).map((token) => token.text);
   if (index < 0 || index >= list.length) return { text, caret: text.length };
   list[index] = raw;
@@ -670,7 +826,10 @@ export function replaceToken(text: string, index: number, raw: string): { text: 
   const after = list.slice(index + 1).join(" ");
   const gap = raw.endsWith(":") ? "" : " ";
   const joined = `${before}${gap}${after ? (gap ? "" : " ") + after : ""}`;
-  return { text: joined.slice(0, MAX_QUERY_TEXT), caret: Math.min(before.length + gap.length, MAX_QUERY_TEXT) };
+  return {
+    text: joined.slice(0, MAX_QUERY_TEXT),
+    caret: Math.min(before.length + gap.length, MAX_QUERY_TEXT),
+  };
 }
 
 /** The filters a reader can type, for the search box's help. */
@@ -679,12 +838,18 @@ export const QUERY_HELP: readonly { example: string; meaning: string }[] = [
   { example: "is:open", meaning: "Also is:closed, is:unassigned, is:overdue" },
   { example: "priority:high", meaning: "urgent, high, normal, low, or p0–p3" },
   { example: "status:review", meaning: "A column, or status:open for not done" },
-  { example: "repo:gitpulse", meaning: "A linked repository: part of its name, a folder or owner, or a path with /" },
+  {
+    example: "repo:gitpulse",
+    meaning: "A linked repository: part of its name, a folder or owner, or a path with /",
+  },
   { example: "owner:pat", meaning: "Owner; owner:none for unassigned" },
   { example: "label:ci", meaning: "Label; label:none for unlabelled" },
   { example: "severity:high", meaning: "Severity; severity:none for unset" },
   { example: "due:overdue", meaning: "overdue, soon, later, none, any" },
-  { example: "due:2026-11-01..2026-11-30", meaning: "Due within those days; leave one end open with due:2026-11-01.." },
+  {
+    example: "due:2026-11-01..2026-11-30",
+    meaning: "Due within those days; leave one end open with due:2026-11-01..",
+  },
   { example: "-is:bug", meaning: "A leading - excludes; -word excludes titles holding it" },
   { example: "label:ui,ci", meaning: "A comma list is any of its values" },
   { example: 'label:"needs review"', meaning: "Quote a value with spaces" },

@@ -25,37 +25,55 @@ function devmapPinProblems(ci: string): string[] {
   const problems: string[] = [];
 
   const pins = [...ci.matchAll(/^ {2}DEVMAP_REV: (\S+)\s*$/gm)].map((m) => m[1]);
-  if (pins.length !== 1) problems.push(`expected exactly one DEVMAP_REV in the workflow, found ${pins.length}`);
-  else if (!/^[0-9a-f]{40}$/.test(pins[0])) problems.push(`DEVMAP_REV ${pins[0]} is not a full 40-character commit SHA`);
+  if (pins.length !== 1)
+    problems.push(`expected exactly one DEVMAP_REV in the workflow, found ${pins.length}`);
+  else if (!/^[0-9a-f]{40}$/.test(pins[0]))
+    problems.push(`DEVMAP_REV ${pins[0]} is not a full 40-character commit SHA`);
 
   for (const line of ci.split("\n").filter((l) => l.includes("cargo install --git"))) {
-    if (!line.includes('--rev "$DEVMAP_REV"')) problems.push(`an install does not use --rev "$DEVMAP_REV": ${line.trim()}`);
+    if (!line.includes('--rev "$DEVMAP_REV"'))
+      problems.push(`an install does not use --rev "$DEVMAP_REV": ${line.trim()}`);
     if (!line.includes("--locked")) problems.push(`an install is not --locked: ${line.trim()}`);
   }
 
-  const installing = [...ci.matchAll(/\n {2}([a-z][a-z-]*):\n/g)].map((m) => m[1]).filter((id) => jobText(ci, id).includes("name: Install devmap"));
+  const installing = [...ci.matchAll(/\n {2}([a-z][a-z-]*):\n/g)]
+    .map((m) => m[1])
+    .filter((id) => jobText(ci, id).includes("name: Install devmap"));
   if (installing.length === 0) problems.push("no job installs devmap");
   // The worktree crate's cli_e2e tests drive the real CLI, so a job that runs them needs it too.
   for (const id of [...ci.matchAll(/\n {2}([a-z][a-z-]*):\n/g)].map((m) => m[1])) {
-    const runsWorktreeCrate = /cargo test --manifest-path crates\/waylode-worktree\/Cargo\.toml/.test(jobText(ci, id));
-    if (runsWorktreeCrate && !installing.includes(id)) problems.push(`${id} runs the worktree crate's tests without installing devmap`);
+    const runsWorktreeCrate =
+      /cargo test --manifest-path crates\/waylode-worktree\/Cargo\.toml/.test(jobText(ci, id));
+    if (runsWorktreeCrate && !installing.includes(id))
+      problems.push(`${id} runs the worktree crate's tests without installing devmap`);
   }
   for (const id of installing) {
     const job = jobText(ci, id);
     const install = job.indexOf("name: Install devmap");
     const check = job.indexOf("bun run check:vendor-schema");
     if (check === -1) problems.push(`${id} installs devmap but never runs check:vendor-schema`);
-    else if (check < install) problems.push(`${id} runs check:vendor-schema before it installs devmap`);
+    else if (check < install)
+      problems.push(`${id} runs check:vendor-schema before it installs devmap`);
     // The restore and the save each name a key, and the two must both move with the pin.
     const keys = job.split("\n").filter((l) => /^\s+key: devmap-/.test(l));
-    if (keys.length === 0 || keys.some((l) => !/\$\{\{ env\.DEVMAP_REV \}\}/.test(l))) problems.push(`${id} caches devmap on a key that does not include DEVMAP_REV`);
+    if (keys.length === 0 || keys.some((l) => !/\$\{\{ env\.DEVMAP_REV \}\}/.test(l)))
+      problems.push(`${id} caches devmap on a key that does not include DEVMAP_REV`);
     // `actions/cache` saves in a post step that runs only if the whole job passed. These jobs'
     // suites are red on a runner more often than not, so the verified build is saved on its own.
-    if (/uses: actions\/cache@/.test(job)) problems.push(`${id} caches devmap with actions/cache, which saves only when the whole job succeeds`);
+    if (/uses: actions\/cache@/.test(job))
+      problems.push(
+        `${id} caches devmap with actions/cache, which saves only when the whole job succeeds`,
+      );
     // The save whose key is devmap's: a job may save other builds too (manvi).
-    const save = [...job.matchAll(/actions\/cache\/save@[^\n]*\n(?:(?! {6}- name:)[^\n]*\n)*?\s+key: devmap-/g)][0]?.index ?? -1;
+    const save =
+      [
+        ...job.matchAll(
+          /actions\/cache\/save@[^\n]*\n(?:(?! {6}- name:)[^\n]*\n)*?\s+key: devmap-/g,
+        ),
+      ][0]?.index ?? -1;
     if (save === -1) problems.push(`${id} never saves its devmap build with actions/cache/save`);
-    else if (check !== -1 && save < check) problems.push(`${id} saves its devmap build before check:vendor-schema has passed`);
+    else if (check !== -1 && save < check)
+      problems.push(`${id} saves its devmap build before check:vendor-schema has passed`);
   }
   return problems;
 }
@@ -70,8 +88,10 @@ function coverageOrderProblems(coverage: string): string[] {
   // The step, not the words: a comment near the top already mentions `cargo llvm-cov`.
   const install = coverage.indexOf("name: Install devmap");
   const suite = coverage.indexOf("name: Generate Rust Coverage");
-  if (suite === -1) return ["coverage.yml has no 'Generate Rust Coverage' step; this contract needs updating"];
-  if (install === -1 || install > suite) return ["coverage.yml runs the instrumented suite before it installs devmap"];
+  if (suite === -1)
+    return ["coverage.yml has no 'Generate Rust Coverage' step; this contract needs updating"];
+  if (install === -1 || install > suite)
+    return ["coverage.yml runs the instrumented suite before it installs devmap"];
   return [];
 }
 
@@ -86,17 +106,25 @@ describe("devmap pin contract", () => {
 
   it("holds the coverage workflow to the same rules and the same pin as ci.yml", () => {
     expect(devmapPinProblems(coverage)).toEqual([]);
-    expect(devmapPin(coverage), "coverage.yml builds devmap from another commit than ci.yml").toBe(devmapPin(ci));
+    expect(devmapPin(coverage), "coverage.yml builds devmap from another commit than ci.yml").toBe(
+      devmapPin(ci),
+    );
     expect(coverageOrderProblems(coverage)).toEqual([]);
   });
 
   it("builds from the commit the vendored devmap-store schema number comes from", () => {
     // The pin's schema is not readable here (DevCouncil is a different repository),
     // so the number the workflow comment states is held against the vendored one.
-    const vendored = /pub const CURRENT_SCHEMA_VERSION:\s*i32\s*=\s*(\d+)/.exec(read("src-tauri/vendored/devmap-store/src/schema.rs"))?.[1];
-    const stated = /DevCouncil commit `devmap` is built from[\s\S]*?store schema (\d+)/.exec(ci)?.[1];
+    const vendored = /pub const CURRENT_SCHEMA_VERSION:\s*i32\s*=\s*(\d+)/.exec(
+      read("src-tauri/vendored/devmap-store/src/schema.rs"),
+    )?.[1];
+    const stated = /DevCouncil commit `devmap` is built from[\s\S]*?store schema (\d+)/.exec(
+      ci,
+    )?.[1];
     expect(vendored, "vendored schema number not found").toBeDefined();
-    expect(stated, `ci.yml states schema ${stated}, the vendored crates are at ${vendored}`).toBe(vendored);
+    expect(stated, `ci.yml states schema ${stated}, the vendored crates are at ${vendored}`).toBe(
+      vendored,
+    );
   });
 
   it("builds devmap from the DevCouncil commit the vendored devmap crates come from", () => {
@@ -110,25 +138,41 @@ describe("devmap pin contract", () => {
       crates: { name: string; origin: { repo: string; commit: string } }[];
     };
     const devmapCommits = new Set(
-      vendor.crates.filter((c) => c.origin.repo === "devcouncil" && c.name.startsWith("devmap-")).map((c) => c.origin.commit),
+      vendor.crates
+        .filter((c) => c.origin.repo === "devcouncil" && c.name.startsWith("devmap-"))
+        .map((c) => c.origin.commit),
     );
-    expect(devmapCommits.size, `the vendored devmap crates come from ${[...devmapCommits].join(", ")}`).toBe(1);
+    expect(
+      devmapCommits.size,
+      `the vendored devmap crates come from ${[...devmapCommits].join(", ")}`,
+    ).toBe(1);
     const [vendored] = devmapCommits;
     const pins: [string, string | undefined][] = [
-      ...[".github/workflows/ci.yml", ".github/workflows/coverage.yml", ".github/workflows/test-parallel.yml", ".github/workflows/release.yml"].map(
-        (path): [string, string | undefined] => [path, devmapPin(read(path))],
-      ),
-      ["Containerfile.linux-test", /^ARG DEVMAP_REV=(\S+)\s*$/m.exec(read("Containerfile.linux-test"))?.[1]],
+      ...[
+        ".github/workflows/ci.yml",
+        ".github/workflows/coverage.yml",
+        ".github/workflows/test-parallel.yml",
+        ".github/workflows/release.yml",
+      ].map((path): [string, string | undefined] => [path, devmapPin(read(path))]),
+      [
+        "Containerfile.linux-test",
+        /^ARG DEVMAP_REV=(\S+)\s*$/m.exec(read("Containerfile.linux-test"))?.[1],
+      ],
     ];
     for (const [path, pin] of pins) {
-      expect(pin, `${path} builds devmap from ${pin}, the vendored devmap crates come from ${vendored}`).toBe(vendored);
+      expect(
+        pin,
+        `${path} builds devmap from ${pin}, the vendored devmap crates come from ${vendored}`,
+      ).toBe(vendored);
     }
   });
 
   it("the coverage ordering rule fails on a job that installs devmap late or never", () => {
     const missing = coverage.replace("name: Install devmap", "name: Fetch devmap");
     expect(missing).not.toBe(coverage);
-    expect(coverageOrderProblems(missing)).toEqual(["coverage.yml runs the instrumented suite before it installs devmap"]);
+    expect(coverageOrderProblems(missing)).toEqual([
+      "coverage.yml runs the instrumented suite before it installs devmap",
+    ]);
     const noSuite = coverage.replace("name: Generate Rust Coverage", "name: Something else");
     expect(noSuite).not.toBe(coverage);
     expect(coverageOrderProblems(noSuite)[0]).toContain("this contract needs updating");
@@ -140,37 +184,83 @@ describe("devmap pin contract", () => {
       expect(mutated, `the mutation ${String(from)} matched nothing`).not.toBe(ci);
       return devmapPinProblems(mutated);
     };
-    const has = (problems: string[], text: string) => expect(problems).toEqual(expect.arrayContaining([expect.stringContaining(text)]));
+    const has = (problems: string[], text: string) =>
+      expect(problems).toEqual(expect.arrayContaining([expect.stringContaining(text)]));
 
     it("an abbreviated or branch pin", () => {
       has(broken(/DEVMAP_REV: [0-9a-f]{40}/, "DEVMAP_REV: main"), "not a full 40-character");
       has(broken(/DEVMAP_REV: [0-9a-f]{40}/, "DEVMAP_REV: b32d2862"), "not a full 40-character");
     });
     it("an install that ignores the pin", () => {
-      has(broken('--rev "$DEVMAP_REV" devmap-cli --locked', "devmap-cli --locked"), 'does not use --rev "$DEVMAP_REV"');
+      has(
+        broken('--rev "$DEVMAP_REV" devmap-cli --locked', "devmap-cli --locked"),
+        'does not use --rev "$DEVMAP_REV"',
+      );
     });
     it("an install that is not --locked", () => {
-      has(broken('devmap-cli --locked --root "$root"', 'devmap-cli --root "$root"'), "not --locked");
+      has(
+        broken('devmap-cli --locked --root "$root"', 'devmap-cli --root "$root"'),
+        "not --locked",
+      );
     });
     it("a job that installs devmap but never checks the schema", () => {
-      has(broken(/\n {6}- name: Installed devmap matches the vendored schema\n {8}run: bun run check:vendor-schema\n/, "\n"), "never runs check:vendor-schema");
+      has(
+        broken(
+          /\n {6}- name: Installed devmap matches the vendored schema\n {8}run: bun run check:vendor-schema\n/,
+          "\n",
+        ),
+        "never runs check:vendor-schema",
+      );
     });
     it("a cache key that does not move with the pin", () => {
-      has(broken(/key: devmap-\$\{\{ runner\.os \}\}-\$\{\{ runner\.arch \}\}-\$\{\{ env\.DEVMAP_REV \}\}/g, "key: devmap-${{ runner.os }}"), "does not include DEVMAP_REV");
+      has(
+        broken(
+          /key: devmap-\$\{\{ runner\.os \}\}-\$\{\{ runner\.arch \}\}-\$\{\{ env\.DEVMAP_REV \}\}/g,
+          "key: devmap-${{ runner.os }}",
+        ),
+        "does not include DEVMAP_REV",
+      );
       // Only the save's key: a restore on the pin and a save under another key is a cache that never hits.
-      has(broken(/(actions\/cache\/save@[^\n]*\n\s+with:\n\s+path: [^\n]*\n\s+key: devmap-)\$\{\{ runner\.os \}\}-\$\{\{ runner\.arch \}\}-\$\{\{ env\.DEVMAP_REV \}\}/, "$1${{ runner.os }}"), "does not include DEVMAP_REV");
+      has(
+        broken(
+          /(actions\/cache\/save@[^\n]*\n\s+with:\n\s+path: [^\n]*\n\s+key: devmap-)\$\{\{ runner\.os \}\}-\$\{\{ runner\.arch \}\}-\$\{\{ env\.DEVMAP_REV \}\}/,
+          "$1${{ runner.os }}",
+        ),
+        "does not include DEVMAP_REV",
+      );
     });
     it("a job that runs the worktree crate's tests without devmap", () => {
-      has(broken(/(rust-test-macos-extras:[\s\S]*?)- name: Install devmap/, "$1- name: Fetch devmap"), "runs the worktree crate's tests without installing devmap");
+      has(
+        broken(/(rust-test-macos-extras:[\s\S]*?)- name: Install devmap/, "$1- name: Fetch devmap"),
+        "runs the worktree crate's tests without installing devmap",
+      );
     });
     it("a cache that is saved only when the whole job passes", () => {
-      has(broken("uses: actions/cache/restore@", "uses: actions/cache@"), "saves only when the whole job succeeds");
+      has(
+        broken("uses: actions/cache/restore@", "uses: actions/cache@"),
+        "saves only when the whole job succeeds",
+      );
     });
     it("a build that is restored but never saved, or saved before it is checked", () => {
-      has(broken(/\n {6}- name: Keep the verified devmap build\n[\s\S]*?\n\n/, "\n\n"), "never saves its devmap build");
-      has(broken(/(\n {6}- name: Cache devmap\n)/, "\n      - name: Early\n        uses: actions/cache/save@x\n        with:\n          path: ~/.cache/gitpulse-ci/devmap\n          key: devmap-${{ runner.os }}-${{ runner.arch }}-${{ env.DEVMAP_REV }}\n$1"), "before check:vendor-schema has passed");
+      has(
+        broken(/\n {6}- name: Keep the verified devmap build\n[\s\S]*?\n\n/, "\n\n"),
+        "never saves its devmap build",
+      );
+      has(
+        broken(
+          /(\n {6}- name: Cache devmap\n)/,
+          "\n      - name: Early\n        uses: actions/cache/save@x\n        with:\n          path: ~/.cache/gitpulse-ci/devmap\n          key: devmap-${{ runner.os }}-${{ runner.arch }}-${{ env.DEVMAP_REV }}\n$1",
+        ),
+        "before check:vendor-schema has passed",
+      );
       // Another build's save does not stand in for devmap's.
-      has(broken(/\n {6}- name: Keep the verified devmap build\n[\s\S]*?\n\n/, "\n\n      - name: Keep another build\n        uses: actions/cache/save@x\n        with:\n          path: ~/.cache/other\n          key: other-1\n\n"), "never saves its devmap build");
+      has(
+        broken(
+          /\n {6}- name: Keep the verified devmap build\n[\s\S]*?\n\n/,
+          "\n\n      - name: Keep another build\n        uses: actions/cache/save@x\n        with:\n          path: ~/.cache/other\n          key: other-1\n\n",
+        ),
+        "never saves its devmap build",
+      );
     });
   });
 });

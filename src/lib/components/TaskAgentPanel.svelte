@@ -28,15 +28,53 @@
   import SendToAgent from "./SendToAgent.svelte";
   import TaskHandoffForm from "./TaskHandoffForm.svelte";
   import { interfaceStore } from "../stores/interfaceStore";
-  import { attemptNotices, clearAttemptNotice, consumeTaskTerminal, noteAttempt, pruneTaskTerminals, taskTerminalRequests } from "../terminal/taskLaunches";
-  import { closeWithConfirmation, terminalSessions, type TerminalSessionRecord } from "../terminal/sessionRegistry";
+  import {
+    attemptNotices,
+    clearAttemptNotice,
+    consumeTaskTerminal,
+    noteAttempt,
+    pruneTaskTerminals,
+    taskTerminalRequests,
+  } from "../terminal/taskLaunches";
+  import {
+    closeWithConfirmation,
+    terminalSessions,
+    type TerminalSessionRecord,
+  } from "../terminal/sessionRegistry";
   import { terminalSessionLimit } from "../terminal/sessionLimit";
   import { focusTerminalSession } from "../terminal/sessionFocus";
   import { PERMISSION_LABELS } from "../terminal/agentDefaults";
-  import { attemptStartNote, openAttemptCheckout, queuedTerminalNote, resumeTaskConversation, showAttemptTerminal, stopWatchingAttempt, trustAttemptCheckout } from "../workbench/taskTerminal";
-  import { attemptWorktreeOffer, discardAttemptWorktree, mergeAttemptWorktree, mergeTargetLabel, reviewAttemptChanges } from "../workbench/attemptWorktree";
+  import {
+    attemptStartNote,
+    openAttemptCheckout,
+    queuedTerminalNote,
+    resumeTaskConversation,
+    showAttemptTerminal,
+    stopWatchingAttempt,
+    trustAttemptCheckout,
+  } from "../workbench/taskTerminal";
+  import {
+    attemptWorktreeOffer,
+    discardAttemptWorktree,
+    mergeAttemptWorktree,
+    mergeTargetLabel,
+    reviewAttemptChanges,
+  } from "../workbench/attemptWorktree";
   import { describeCheckout } from "../terminal/checkoutLabel";
-  import { asksForReader, attemptStage, checkoutChanges, monitorAttempt, orderMonitored, readPendingRequests, releasedNote, requestsLine, waitingLabel, type MonitorContext, type MonitoredAttempt, type PendingRequests } from "../workbench/taskSessions";
+  import {
+    asksForReader,
+    attemptStage,
+    checkoutChanges,
+    monitorAttempt,
+    orderMonitored,
+    readPendingRequests,
+    releasedNote,
+    requestsLine,
+    waitingLabel,
+    type MonitorContext,
+    type MonitoredAttempt,
+    type PendingRequests,
+  } from "../workbench/taskSessions";
   import { sessionActivity } from "../terminal/sessionActivity";
   import { repoStore } from "../stores/repoStore";
   import { identityKey, isCaseInsensitiveFs } from "../repos/paths";
@@ -73,7 +111,16 @@
   import { bindForegroundChanges, readBackgroundDocument } from "../runtime/foreground";
   import type { OpenTabRef } from "../workbench/openMembership";
 
-  let { task, repositories, openTabs = [], disabled = false, dirty = false, active = true, onCount, onAttention }: {
+  let {
+    task,
+    repositories,
+    openTabs = [],
+    disabled = false,
+    dirty = false,
+    active = true,
+    onCount,
+    onAttention,
+  }: {
     task: Task;
     repositories: Repository[];
     openTabs?: OpenTabRef[];
@@ -113,7 +160,9 @@
    */
   let clock = $state(Date.now());
 
-  let settings = $state<HandoffSettings>(untrack(() => sanitizeHandoff($interfaceStore.taskHandoff)));
+  let settings = $state<HandoffSettings>(
+    untrack(() => sanitizeHandoff($interfaceStore.taskHandoff)),
+  );
   let gate = $state<HandoffGate>({ ok: false, reason: "" });
   let launching = $state(false);
   let preparePending = $state(false);
@@ -147,7 +196,12 @@
    * store answers. Keyed by the id the run will have, so the row the run
    * then fills is the same row.
    */
-  let preparing = $state<{ id: string; provider: TaskRun["provider"]; kind: TaskRun["kind"]; worktree: boolean } | null>(null);
+  let preparing = $state<{
+    id: string;
+    provider: TaskRun["provider"];
+    kind: TaskRun["kind"];
+    worktree: boolean;
+  } | null>(null);
   let runs = $state<TaskRun[]>([]);
   let total = $state(0);
   let cursor = $state<string | null>(null);
@@ -158,7 +212,9 @@
    * row would keep offering Merge and Discard on a directory that is gone.
    */
   let removedWorktrees = $state<ReadonlySet<string>>(new Set());
-  const worktreeRemoved = (runId: string) => { removedWorktrees = new Set(removedWorktrees).add(runId); };
+  const worktreeRemoved = (runId: string) => {
+    removedWorktrees = new Set(removedWorktrees).add(runId);
+  };
   let decisionRefresh = $state(0);
   let expandedForm = $state<boolean | null>(null);
   /**
@@ -192,17 +248,17 @@
   /** What each row action was doing, as a bare verb and its object, for the failure line. */
   const ACTION_FAILURES: Record<string, readonly [verb: string, object: string]> = {
     "Opening terminal": ["open", "the terminal"],
-    "Trusting": ["trust", "the checkout"],
+    Trusting: ["trust", "the checkout"],
     "Opening conversation": ["open", "the conversation"],
-    "Stopping": ["stop", "the agent"],
-    "Canceling": ["cancel", "the preparation"],
-    "Resuming": ["resume", "the run"],
-    "Releasing": ["release", "the checkout"],
+    Stopping: ["stop", "the agent"],
+    Canceling: ["cancel", "the preparation"],
+    Resuming: ["resume", "the run"],
+    Releasing: ["release", "the checkout"],
     "Reading output": ["read", "the output"],
     "Opening checkout": ["open", "the checkout"],
     "Opening changes": ["open", "the changes"],
-    "Merging": ["merge", "the worktree"],
-    "Discarding": ["discard", "the worktree"],
+    Merging: ["merge", "the worktree"],
+    Discarding: ["discard", "the worktree"],
   };
   const STAGE_TONES = { live: "accent", ask: "warn", bad: "danger", done: "neutral" } as const;
 
@@ -228,7 +284,12 @@
     notices: (runId) => $attemptNotices.get(runId),
     trustPending: (repoPath) => {
       const key = identityKey(repoPath, pathOpts);
-      return !!key && $repoStore.openTabs.some((tab) => tab.trustRequired && identityKey(tab.path, pathOpts) === key);
+      return (
+        !!key &&
+        $repoStore.openTabs.some(
+          (tab) => tab.trustRequired && identityKey(tab.path, pathOpts) === key,
+        )
+      );
     },
   });
   /** One attempt as the pane describes it (`taskSessions.ts::monitorAttempt`, shared with the board). */
@@ -247,26 +308,41 @@
   /** Whether anything is working. A boolean, so a tick of `now` (which rebuilds `live` as a new array) wakes nothing that only asks this. */
   const anyLive = $derived(live.length > 0);
   /** The attempt being prepared, until a run with its id is on the pane. */
-  const pendingRow = $derived(preparing && !allRuns.some((run) => run.id === preparing?.id) ? preparing : null);
-  const ended = $derived(allRuns.filter((run) => !runHoldsCheckout(run, clock)).sort((a, b) => b.created_at - a.created_at));
+  const pendingRow = $derived(
+    preparing && !allRuns.some((run) => run.id === preparing?.id) ? preparing : null,
+  );
+  const ended = $derived(
+    allRuns
+      .filter((run) => !runHoldsCheckout(run, clock))
+      .sort((a, b) => b.created_at - a.created_at),
+  );
   // `asksForReader` reads a module flag Svelte cannot track. Reading the bell
   // setting first is what recomputes the count when it flips; the store pushes
   // the flag in before it notifies, so the recount sees the new answer.
-  const askingCount = $derived(($interfaceStore.bellAsksForReader, monitored.filter((row) => asksForReader(row.tone)).length));
+  const askingCount = $derived(
+    ($interfaceStore.bellAsksForReader, monitored.filter((row) => asksForReader(row.tone)).length),
+  );
   // Null means "nobody has chosen"; the default follows whether a run is live,
   // and waits for a first successful read: an unread history is not an empty one.
   const formOpen = $derived(expandedForm ?? (readOnce && live.length === 0));
   const summary = $derived.by(() => {
-    if (!total && !allRuns.length) return historyError ? "Couldn't read runs." : loading ? "Reading runs…" : "No runs yet.";
+    if (!total && !allRuns.length)
+      return historyError ? "Couldn't read runs." : loading ? "Reading runs…" : "No runs yet.";
     const floor = liveComplete ? "" : "at least ";
     const working = live.length ? `${floor}${live.length} working now` : "Nothing working now";
-    const asking = askingCount ? ` · ${askingCount} ${askingCount === 1 ? "needs" : "need"} you` : "";
+    const asking = askingCount
+      ? ` · ${askingCount} ${askingCount === 1 ? "needs" : "need"} you`
+      : "";
     const count = Math.max(total, allRuns.length);
     return `${working}${asking} · ${count} ${count === 1 ? "run" : "runs"}`;
   });
 
-  $effect(() => { onCount?.(live.length); });
-  $effect(() => { onAttention?.(askingCount); });
+  $effect(() => {
+    onCount?.(live.length);
+  });
+  $effect(() => {
+    onAttention?.(askingCount);
+  });
 
   $effect(() => {
     // Ticks only while there is a working attempt to describe and the page
@@ -276,11 +352,31 @@
     // moved between two runs (always, on a slow host) until Svelte gave up with effect_update_depth_exceeded.
     if (!active || !anyLive) return;
     let interval: ReturnType<typeof setInterval> | null = null;
-    const start = () => { if (!interval && !readBackgroundDocument()) { now = Date.now(); interval = setInterval(() => { now = Date.now(); }, 1000); } };
-    const stop = () => { if (interval) clearInterval(interval); interval = null; };
+    const start = () => {
+      if (!interval && !readBackgroundDocument()) {
+        now = Date.now();
+        interval = setInterval(() => {
+          now = Date.now();
+        }, 1000);
+      }
+    };
+    const stop = () => {
+      if (interval) clearInterval(interval);
+      interval = null;
+    };
     start();
-    const unbind = bindForegroundChanges(document, typeof window === "undefined" ? null : window, () => { if (readBackgroundDocument()) stop(); else start(); });
-    return () => { unbind(); stop(); };
+    const unbind = bindForegroundChanges(
+      document,
+      typeof window === "undefined" ? null : window,
+      () => {
+        if (readBackgroundDocument()) stop();
+        else start();
+      },
+    );
+    return () => {
+      unbind();
+      stop();
+    };
   });
 
   function schedule() {
@@ -299,7 +395,10 @@
       active: true,
     });
     if (delay === null) return;
-    timer = setTimeout(() => { timer = null; void refresh(); }, delay);
+    timer = setTimeout(() => {
+      timer = null;
+      void refresh();
+    }, delay);
   }
   async function refresh(more = false) {
     if (loading || disposed || !active) return;
@@ -307,7 +406,7 @@
     const ticket = generation;
     try {
       const [page, working] = await Promise.all([
-        listTaskRuns(task.id, more ? cursor ?? undefined : undefined),
+        listTaskRuns(task.id, more ? (cursor ?? undefined) : undefined),
         more ? null : listLiveTaskRuns(task.id),
       ]);
       if (disposed || ticket !== generation) return;
@@ -317,9 +416,15 @@
       // live read has ended since, and is not shown as running.
       runs = mergeLoadedPage(runs, page.items, {
         more,
-        dropStale: working?.complete ? (row) => runHoldsCheckout(row, Date.now()) && !working.runs.some((live) => live.id === row.id) : undefined,
+        dropStale: working?.complete
+          ? (row) =>
+              runHoldsCheckout(row, Date.now()) && !working.runs.some((live) => live.id === row.id)
+          : undefined,
       });
-      if (working) { liveRuns = working.runs; liveComplete = working.complete; }
+      if (working) {
+        liveRuns = working.runs;
+        liveComplete = working.complete;
+      }
       if (more) pagedBeyond = true;
       total = page.total;
       if (more || !pagedBeyond) cursor = page.next_cursor;
@@ -331,8 +436,12 @@
       historyError = "";
       readOnce = true;
       if (working) void readPending(working.runs, ticket);
-    } catch (cause) { if (!disposed && ticket === generation) historyError = failure("read", "the runs", cause); }
-    finally { loading = false; schedule(); }
+    } catch (cause) {
+      if (!disposed && ticket === generation) historyError = failure("read", "the runs", cause);
+    } finally {
+      loading = false;
+      schedule();
+    }
   }
   /**
    * How many requests each working managed attempt is waiting on. A run whose
@@ -346,20 +455,44 @@
   }
   /** Replaces a run wherever this pane holds it. */
   function replaceRun(next: TaskRun) {
-    runs = runs.map((item) => item.id === next.id ? next : item);
-    liveRuns = liveRuns.map((item) => item.id === next.id ? next : item);
+    runs = runs.map((item) => (item.id === next.id ? next : item));
+    liveRuns = liveRuns.map((item) => (item.id === next.id ? next : item));
   }
   $effect(() => {
-    if (!active) { if (timer) clearTimeout(timer); timer = null; return; }
-    untrack(() => { void refresh(); });
+    if (!active) {
+      if (timer) clearTimeout(timer);
+      timer = null;
+      return;
+    }
+    untrack(() => {
+      void refresh();
+    });
     const wake = () => {
-      if (readBackgroundDocument()) { if (timer) { clearTimeout(timer); timer = null; } return; }
+      if (readBackgroundDocument()) {
+        if (timer) {
+          clearTimeout(timer);
+          timer = null;
+        }
+        return;
+      }
       void refresh();
     };
-    const unbind = bindForegroundChanges(document, typeof window === "undefined" ? null : window, wake);
-    return () => { unbind(); if (timer) clearTimeout(timer); timer = null; };
+    const unbind = bindForegroundChanges(
+      document,
+      typeof window === "undefined" ? null : window,
+      wake,
+    );
+    return () => {
+      unbind();
+      if (timer) clearTimeout(timer);
+      timer = null;
+    };
   });
-  onDestroy(() => { disposed = true; generation += 1; if (timer) clearTimeout(timer); });
+  onDestroy(() => {
+    disposed = true;
+    generation += 1;
+    if (timer) clearTimeout(timer);
+  });
 
   /** Puts a run on the pane (history first), counted once whichever callback brings it. */
   function admit(run: TaskRun) {
@@ -395,7 +528,8 @@
     if (!id) return;
     const run = allRuns.find((item) => item.id === id);
     const notice = $attemptNotices.get(id);
-    const started = notice?.phase === "running" || (!!run && ["starting", "running"].includes(run.state));
+    const started =
+      notice?.phase === "running" || (!!run && ["starting", "running"].includes(run.state));
     // A recorded failure does not end the wait: a start whose reply this
     // window lost is still claimed by the host, which the next read shows.
     if (!started && !(run && !runHoldsCheckout(run, clock))) return;
@@ -419,20 +553,29 @@
    * attempt holds it (the button is disabled then, so this says so rather
    * than doing nothing if a press still arrives).
    */
-  async function act(run: Pick<TaskRun, "id">, how: { label: string; mutates: boolean }, work: () => Promise<void>) {
+  async function act(
+    run: Pick<TaskRun, "id">,
+    how: { label: string; mutates: boolean },
+    work: () => Promise<void>,
+  ) {
     if (!canAct(run.id, inflight, mutationHolder, how.mutates)) {
-      if (!inflight[run.id]) say(run.id, "note", slotHeldNote(run.id, inflight, mutationHolder) ?? "Another run's action is running.");
+      if (!inflight[run.id])
+        say(
+          run.id,
+          "note",
+          slotHeldNote(run.id, inflight, mutationHolder) ?? "Another run's action is running.",
+        );
       return;
     }
     inflight = { ...inflight, [run.id]: how.label };
     if (how.mutates) mutationHolder = run.id;
     unsay(run.id);
-    try { await work(); }
-    catch (cause) {
+    try {
+      await work();
+    } catch (cause) {
       const [verb, object] = ACTION_FAILURES[how.label] ?? ["finish", "the action"];
       say(run.id, "error", failure(verb, object, cause));
-    }
-    finally {
+    } finally {
       if (!disposed) {
         const rest = { ...inflight };
         delete rest[run.id];
@@ -457,15 +600,20 @@
   function showSession(run: TaskRun, record: TerminalSessionRecord) {
     return act(run, { label: "Opening conversation", mutates: false }, async () => {
       const outcome = await focusTerminalSession(record);
-      if (!outcome.ok) say(run.id, "error", "That session can no longer be shown. It may have just ended.");
+      if (!outcome.ok)
+        say(run.id, "error", "That session can no longer be shown. It may have just ended.");
     });
   }
   function stopSession(run: TaskRun, record: TerminalSessionRecord) {
     return act(run, { label: "Stopping", mutates: false }, async () => {
       if (!(await closeWithConfirmation(record))) return;
-      say(run.id, "note", record.taskRunId === run.id
-        ? `${PROVIDER_LABELS[run.provider] ?? run.provider} was stopped. The run has ended; start a new one to continue.`
-        : "The resumed conversation was stopped.");
+      say(
+        run.id,
+        "note",
+        record.taskRunId === run.id
+          ? `${PROVIDER_LABELS[run.provider] ?? run.provider} was stopped. The run has ended; start a new one to continue.`
+          : "The resumed conversation was stopped.",
+      );
     });
   }
   function cancel(run: TaskRun) {
@@ -485,12 +633,28 @@
     replaceRun(current);
     reviewingRunID = current.id;
     // Recovered: whatever failure was recorded for its start is history.
-    if (current.state === "running") noteAttempt(current.id, "running", `Managed ${PROVIDER_LABELS[current.provider]} is running.`);
-    say(current.id, "note", current.state === "running" ? `Managed ${PROVIDER_LABELS[current.provider]} started. Review its requests below.` : `Managed run: ${current.state}.`);
+    if (current.state === "running")
+      noteAttempt(
+        current.id,
+        "running",
+        `Managed ${PROVIDER_LABELS[current.provider]} is running.`,
+      );
+    say(
+      current.id,
+      "note",
+      current.state === "running"
+        ? `Managed ${PROVIDER_LABELS[current.provider]} started. Review its requests below.`
+        : `Managed run: ${current.state}.`,
+    );
   }
-  function resumeManaged(run: TaskRun) { return act(run, { label: "Resuming", mutates: true }, () => manage(run)); }
+  function resumeManaged(run: TaskRun) {
+    return act(run, { label: "Resuming", mutates: true }, () => manage(run));
+  }
   function stopManaged(run: TaskRun) {
-    return act(run, { label: "Stopping", mutates: false }, async () => { await stopManagedRun(run.id); say(run.id, "note", "Stop requested. Waiting for process confirmation."); });
+    return act(run, { label: "Stopping", mutates: false }, async () => {
+      await stopManagedRun(run.id);
+      say(run.id, "note", "Stop requested. Waiting for process confirmation.");
+    });
   }
   /**
    * Ask the host to free a checkout this attempt still holds. It decides on
@@ -506,14 +670,22 @@
     });
   }
   function inspect(run: TaskRun) {
-    return act(run, { label: "Reading output", mutates: false }, async () => { const current = await getTaskRun(run.id); if (!disposed) detail = current; });
+    return act(run, { label: "Reading output", mutates: false }, async () => {
+      const current = await getTaskRun(run.id);
+      if (!disposed) detail = current;
+    });
   }
   function resume(run: TaskRun) {
     return act(run, { label: "Resuming", mutates: true }, async () => {
       const result = await resumeTaskConversation(run);
       if (result.outcome === "unavailable") say(run.id, "note", result.reason);
       else if (result.outcome === "queued") say(run.id, "note", queuedTerminalNote(run.cwd));
-      else say(run.id, "note", "Resuming the conversation in its checkout. It is listed under this run; Show conversation to continue it.");
+      else
+        say(
+          run.id,
+          "note",
+          "Resuming the conversation in its checkout. It is listed under this run; Show conversation to continue it.",
+        );
     });
   }
 
@@ -531,7 +703,12 @@
    */
   function openCheckout(run: TaskRun) {
     return act(run, { label: "Opening checkout", mutates: false }, async () => {
-      if (!(await openAttemptCheckout(run))) say(run.id, "error", `${run.cwd} did not open. If its repository tab shows an error, that is why; otherwise try again.`);
+      if (!(await openAttemptCheckout(run)))
+        say(
+          run.id,
+          "error",
+          `${run.cwd} did not open. If its repository tab shows an error, that is why; otherwise try again.`,
+        );
     });
   }
   /** Its uncommitted changes, in the repository view. Moves the reader, on request. */

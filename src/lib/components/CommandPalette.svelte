@@ -2,7 +2,17 @@
   import { onMount, tick, untrack } from "svelte";
   import { get } from "svelte/store";
   import { fade, scale } from "svelte/transition";
-  import { FileCode, FolderGit2, GitBranch, GitCommit, Search, X, ArrowRight, LoaderCircle, Info } from "@lucide/svelte";
+  import {
+    FileCode,
+    FolderGit2,
+    GitBranch,
+    GitCommit,
+    Search,
+    X,
+    ArrowRight,
+    LoaderCircle,
+    Info,
+  } from "@lucide/svelte";
   import { currentRepoPath, repoStore } from "../stores/repoStore";
   import { graphStore } from "../stores/graphStore";
   import { interfaceStore } from "../stores/interfaceStore";
@@ -19,11 +29,31 @@
   import LanguageLogo from "./LanguageLogo.svelte";
   import { scrollEdgeFade } from "../ui/scrollEdgeFade";
   import MissingToolNotice from "./MissingToolNotice.svelte";
-  import { buildCommands, helpCommands, repoUnavailable, worktreeUnavailable, type PaletteHostActions } from "../palette/catalog";
+  import {
+    buildCommands,
+    helpCommands,
+    repoUnavailable,
+    worktreeUnavailable,
+    type PaletteHostActions,
+  } from "../palette/catalog";
   import { featureStore } from "../features/featureStore";
   import { buildModPaletteItems } from "../palette/actionRegistry";
   import { activeModPaletteCommands, modStore } from "../mods/modStore";
-  import { PALETTE_MODES, PAGE_SIZE, MAX_QUERY_LENGTH, modeLandsOnRepositoryPage, parsePaletteQuery, rankItems, readFrecency, recordFrecency, actionFailure, type PaletteItem, type PaletteMode, type Frecency, type PaletteStorage } from "../palette/model";
+  import {
+    PALETTE_MODES,
+    PAGE_SIZE,
+    MAX_QUERY_LENGTH,
+    modeLandsOnRepositoryPage,
+    parsePaletteQuery,
+    rankItems,
+    readFrecency,
+    recordFrecency,
+    actionFailure,
+    type PaletteItem,
+    type PaletteMode,
+    type Frecency,
+    type PaletteStorage,
+  } from "../palette/model";
   import { emptySearch, scheduleSearch, workspaceRoot } from "../palette/search";
 
   /**
@@ -44,7 +74,12 @@
     onactive?: (id: string | undefined) => void;
   }
 
-  let { openSignal = 0, onClone, onRebase, dropdown = null }: { openSignal?: number; dropdown?: DropdownHost | null } & PaletteHostActions = $props();
+  let {
+    openSignal = 0,
+    onClone,
+    onRebase,
+    dropdown = null,
+  }: { openSignal?: number; dropdown?: DropdownHost | null } & PaletteHostActions = $props();
   /** Ids differ per presentation: the inline card and the ⌘K dialog can both be on screen. */
   const idp = untrack(() => (dropdown ? "page-palette" : "palette"));
   const listboxId = untrack(() => (dropdown ? "page-palette-listbox" : "command-palette-listbox"));
@@ -70,20 +105,23 @@
   let listEl: HTMLDivElement | undefined = $state();
 
   function storage(): PaletteStorage | null {
-    try { return window.localStorage; } catch { return null; }
+    try {
+      return window.localStorage;
+    } catch {
+      return null;
+    }
   }
 
   let parsed = $derived(parsePaletteQuery(query));
   let mode = $derived.by(() => parsed.mode);
   let effectiveSearchText = $derived(parsed.text);
-  let currentMode = $derived(PALETTE_MODES.find(entry => entry.mode === mode) ?? PALETTE_MODES[0]);
+  let currentMode = $derived(
+    PALETTE_MODES.find((entry) => entry.mode === mode) ?? PALETTE_MODES[0],
+  );
   let repoPath = $derived($currentRepoPath);
   let commands = $derived([
     ...buildCommands($repoStore, changeMode, { onClone, onRebase }),
-    ...buildModPaletteItems(
-      activeModPaletteCommands($modStore),
-      $featureStore.disabled,
-    ),
+    ...buildModPaletteItems(activeModPaletteCommands($modStore), $featureStore.disabled),
   ]);
   let isRemoteSearch = $derived(mode === "files" || mode === "symbols" || mode === "workspace");
   let symbolSearchNote = $derived(mode === "symbols" ? searchResult.note : null);
@@ -99,16 +137,27 @@
     const generation = repoGeneration;
     const searchText = searchMode === "files" ? "" : effectiveSearchText;
     const semantic = searchMode === "workspace" ? parsed.semantic : false;
-    void generation; void retrySignal;
-    if (!open || !path || !(searchMode === "files" || searchMode === "symbols" || searchMode === "workspace") || (searchMode !== "files" && !searchText)) {
+    void generation;
+    void retrySignal;
+    if (
+      !open ||
+      !path ||
+      !(searchMode === "files" || searchMode === "symbols" || searchMode === "workspace") ||
+      (searchMode !== "files" && !searchText)
+    ) {
       searchResult = emptySearch();
       return;
     }
-    return scheduleSearch({ mode: searchMode, repoPath: path, text: searchText, semantic }, result => { searchResult = result; });
+    return scheduleSearch(
+      { mode: searchMode, repoPath: path, text: searchText, semantic },
+      (result) => {
+        searchResult = result;
+      },
+    );
   });
 
   function changeMode(next: PaletteMode) {
-    setQuery(PALETTE_MODES.find(entry => entry.mode === next)?.prefix ?? ">");
+    setQuery(PALETTE_MODES.find((entry) => entry.mode === next)?.prefix ?? ">");
     actionError = null;
     actionNotice = null;
     focusInput();
@@ -122,57 +171,149 @@
   async function openWorkspaceHit(root: string, filePath: string) {
     const opened = await repoStore.openRepo(root);
     const current = get(repoStore);
-    if (!opened || !current.currentPath || !sameRepo(root, current.currentPath, { caseInsensitive: isCaseInsensitiveFs() })) {
-      throw Error(current.error || "The target repository couldn't be opened. No file was selected.");
+    if (
+      !opened ||
+      !current.currentPath ||
+      !sameRepo(root, current.currentPath, { caseInsensitive: isCaseInsensitiveFs() })
+    ) {
+      throw Error(
+        current.error || "The target repository couldn't be opened. No file was selected.",
+      );
     }
     selectFile(filePath);
   }
 
   let allAvailableItems = $derived.by<PaletteItem[]>(() => {
     if (mode === "help") return helpCommands(changeMode);
-    if (mode === "repositories") return commands.filter(command => ["Repositories", "Open repositories", "Recent repositories"].includes(command.category));
-    if (mode === "files") return searchResult.files.map(path => ({ id: `file:${repoPath}:${path}`, label: path.split("/").pop() ?? path, description: path, filePath: path, category: "Repository files", icon: FileCode, action: () => selectFile(path) }));
-    if (mode === "symbols") return searchResult.symbols.map(hit => ({ id: `symbol:${repoPath}:${hit.file_path}:${hit.symbol_name}:${hit.span_start_line}`, label: hit.symbol_name, description: `${hit.kind} · ${hit.file_path}:${hit.span_start_line}`, filePath: hit.file_path, category: "Code Intelligence", icon: FileCode, action: () => selectFile(hit.file_path) }));
-    if (mode === "workspace") return searchResult.workspace.map(hit => {
-      const root = workspaceRoot(hit.repo, searchResult.repos);
-      return { id: `ws:${hit.repo}:${hit.file_path}:${hit.symbol_name}:${hit.span_start_line}`, label: hit.symbol_name, description: `${hit.repo} · ${hit.kind} · ${hit.file_path}:${hit.span_start_line}`, filePath: hit.file_path, category: "Cross-repo symbols", icon: FileCode, disabledReason: root ? undefined : `The workspace registry cannot uniquely resolve ${hit.repo}. Open Map to repair its registration.`, action: () => { if (root) return openWorkspaceHit(root, hit.file_path); } };
-    });
-    if (mode === "branches") return $repoStore.branches.map(branch => ({ id: `branch:${repoPath}:${branch.name}`, label: branch.name, description: branch.is_current ? "Current branch" : `${branch.last_author} · ${branch.last_summary}`, category: branch.is_remote ? "Remote branches" : "Local branches", icon: GitBranch, disabledReason: branch.is_current ? "This branch is already checked out." : worktreeUnavailable($repoStore), action: () => repoStore.checkoutBranch(checkoutNameFor(branch)) }));
+    if (mode === "repositories")
+      return commands.filter((command) =>
+        ["Repositories", "Open repositories", "Recent repositories"].includes(command.category),
+      );
+    if (mode === "files")
+      return searchResult.files.map((path) => ({
+        id: `file:${repoPath}:${path}`,
+        label: path.split("/").pop() ?? path,
+        description: path,
+        filePath: path,
+        category: "Repository files",
+        icon: FileCode,
+        action: () => selectFile(path),
+      }));
+    if (mode === "symbols")
+      return searchResult.symbols.map((hit) => ({
+        id: `symbol:${repoPath}:${hit.file_path}:${hit.symbol_name}:${hit.span_start_line}`,
+        label: hit.symbol_name,
+        description: `${hit.kind} · ${hit.file_path}:${hit.span_start_line}`,
+        filePath: hit.file_path,
+        category: "Code Intelligence",
+        icon: FileCode,
+        action: () => selectFile(hit.file_path),
+      }));
+    if (mode === "workspace")
+      return searchResult.workspace.map((hit) => {
+        const root = workspaceRoot(hit.repo, searchResult.repos);
+        return {
+          id: `ws:${hit.repo}:${hit.file_path}:${hit.symbol_name}:${hit.span_start_line}`,
+          label: hit.symbol_name,
+          description: `${hit.repo} · ${hit.kind} · ${hit.file_path}:${hit.span_start_line}`,
+          filePath: hit.file_path,
+          category: "Cross-repo symbols",
+          icon: FileCode,
+          disabledReason: root
+            ? undefined
+            : `The workspace registry cannot uniquely resolve ${hit.repo}. Open Map to repair its registration.`,
+          action: () => {
+            if (root) return openWorkspaceHit(root, hit.file_path);
+          },
+        };
+      });
+    if (mode === "branches")
+      return $repoStore.branches.map((branch) => ({
+        id: `branch:${repoPath}:${branch.name}`,
+        label: branch.name,
+        description: branch.is_current
+          ? "Current branch"
+          : `${branch.last_author} · ${branch.last_summary}`,
+        category: branch.is_remote ? "Remote branches" : "Local branches",
+        icon: GitBranch,
+        disabledReason: branch.is_current
+          ? "This branch is already checked out."
+          : worktreeUnavailable($repoStore),
+        action: () => repoStore.checkoutBranch(checkoutNameFor(branch)),
+      }));
     if (mode === "commits") {
       if ($graphStore.visiblePath !== repoPath) return [];
-      return $graphStore.commits.map(commit => ({ id: `commit:${repoPath}:${commit.id}`, label: commit.summary, description: `${commit.id.slice(0, 8)} · ${commit.author_name}`, keywords: `${commit.id} ${commit.author_email}`, category: "Loaded commits", icon: GitCommit, action: async () => { await repoStore.selectCommitDiff(commit.id); repoStore.setActiveTab("history", "diff"); } }));
+      return $graphStore.commits.map((commit) => ({
+        id: `commit:${repoPath}:${commit.id}`,
+        label: commit.summary,
+        description: `${commit.id.slice(0, 8)} · ${commit.author_name}`,
+        keywords: `${commit.id} ${commit.author_email}`,
+        category: "Loaded commits",
+        icon: GitCommit,
+        action: async () => {
+          await repoStore.selectCommitDiff(commit.id);
+          repoStore.setActiveTab("history", "diff");
+        },
+      }));
     }
     return commands;
   });
 
   // Remote providers own relevance (including TF-IDF); do not refilter their
   // results by the literal query or reorder them by local usage counts.
-  let matchedItems = $derived(mode === "symbols" || mode === "workspace"
-    ? allAvailableItems.filter((item, index, items) => items.findIndex(other => other.id === item.id) === index)
-    : rankItems(allAvailableItems, effectiveSearchText, history));
+  let matchedItems = $derived(
+    mode === "symbols" || mode === "workspace"
+      ? allAvailableItems.filter(
+          (item, index, items) => items.findIndex((other) => other.id === item.id) === index,
+        )
+      : rankItems(allAvailableItems, effectiveSearchText, history),
+  );
   let pageCount = $derived(Math.max(1, Math.ceil(matchedItems.length / PAGE_SIZE)));
   let filteredCommands = $derived(matchedItems.slice(page * PAGE_SIZE, (page + 1) * PAGE_SIZE));
   let activeCommand = $derived(filteredCommands[highlighted]);
   let requiresRepo = $derived(!["commands", "help", "repositories"].includes(mode));
   let unavailable = $derived(requiresRepo ? repoUnavailable($repoStore) : undefined);
-  let searchNote = $derived(symbolSearchNote ?? workspaceSearchNote ?? (mode === "files" ? searchResult.note : null));
-  let historyNote = $derived(mode === "commits" ?
-    ($graphStore.visiblePath !== repoPath ? "History has not loaded for this repository. Open History to load commits." :
-      $graphStore.error ? `History unavailable: ${$graphStore.error}` :
-      `${$graphStore.commits.length} loaded commits${$graphStore.hasMore ? "; older commits are available in History" : ""}. ${$graphStore.notices.join(" ")}`) : null);
-  let resultSummary = $derived(searchResult.loading && isRemoteSearch ? "Searching…" :
-    `${matchedItems.length ? page * PAGE_SIZE + 1 : 0}–${Math.min((page + 1) * PAGE_SIZE, matchedItems.length)} of ${matchedItems.length} results`);
+  let searchNote = $derived(
+    symbolSearchNote ?? workspaceSearchNote ?? (mode === "files" ? searchResult.note : null),
+  );
+  let historyNote = $derived(
+    mode === "commits"
+      ? $graphStore.visiblePath !== repoPath
+        ? "History has not loaded for this repository. Open History to load commits."
+        : $graphStore.error
+          ? `History unavailable: ${$graphStore.error}`
+          : `${$graphStore.commits.length} loaded commits${$graphStore.hasMore ? "; older commits are available in History" : ""}. ${$graphStore.notices.join(" ")}`
+      : null,
+  );
+  let resultSummary = $derived(
+    searchResult.loading && isRemoteSearch
+      ? "Searching…"
+      : `${matchedItems.length ? page * PAGE_SIZE + 1 : 0}–${Math.min((page + 1) * PAGE_SIZE, matchedItems.length)} of ${matchedItems.length} results`,
+  );
 
   $effect(() => {
-    void query; void repoPath;
-    untrack(() => { page = 0; highlighted = 0; actionError = null; actionNotice = null; });
+    void query;
+    void repoPath;
+    untrack(() => {
+      page = 0;
+      highlighted = 0;
+      actionError = null;
+      actionNotice = null;
+    });
   });
   $effect(() => {
-    if (page >= pageCount) untrack(() => { page = pageCount - 1; });
-    if (highlighted >= filteredCommands.length) untrack(() => { highlighted = Math.max(0, filteredCommands.length - 1); });
+    if (page >= pageCount)
+      untrack(() => {
+        page = pageCount - 1;
+      });
+    if (highlighted >= filteredCommands.length)
+      untrack(() => {
+        highlighted = Math.max(0, filteredCommands.length - 1);
+      });
   });
   $effect(() => {
-    void highlighted; void filteredCommands;
+    void highlighted;
+    void filteredCommands;
     listEl?.querySelector('[data-highlighted="true"]')?.scrollIntoView({ block: "nearest" });
   });
 
@@ -184,12 +325,24 @@
    * synchronously). Otherwise the restore would land on top of the new dialog.
    */
   let handingOff = $state(false);
-  function focusInput() { (dropdown ? dropdown.input : inputEl)?.focus(); }
-  function close() { handingOff = false; if (dropdown) dropdown.onclose(); else dialogOpen = false; }
-  function closeForHandoff() { handingOff = true; if (dropdown) dropdown.onclose(); else dialogOpen = false; }
+  function focusInput() {
+    (dropdown ? dropdown.input : inputEl)?.focus();
+  }
+  function close() {
+    handingOff = false;
+    if (dropdown) dropdown.onclose();
+    else dialogOpen = false;
+  }
+  function closeForHandoff() {
+    handingOff = true;
+    if (dropdown) dropdown.onclose();
+    else dialogOpen = false;
+  }
 
   /** A file, branch, commit or symbol lives on the repository page: bring it back from Fleet, Agents or Tasks. */
-  function showRepositoryPage() { interfaceStore.setGlobalSurface("repository"); }
+  function showRepositoryPage() {
+    interfaceStore.setGlobalSurface("repository");
+  }
 
   async function run(index: number) {
     const command = filteredCommands[index];
@@ -208,7 +361,10 @@
     actionError = null;
     actionNotice = null;
     try {
-      if (command.closeBefore) { closeForHandoff(); await tick(); }
+      if (command.closeBefore) {
+        closeForHandoff();
+        await tick();
+      }
       const result = await command.action();
       const failure = actionFailure(result);
       if (failure) {
@@ -222,18 +378,27 @@
       const message = error instanceof Error ? error.message : String(error);
       if (isOpen && openEpoch === epoch) actionError = message;
       else repoStore.setError(message);
-    } finally { pendingAction = null; }
+    } finally {
+      pendingAction = null;
+    }
   }
 
   function modalOccupied(): boolean {
-    return isPromptOpen() || Boolean(document.querySelector('[aria-modal="true"]:not([data-command-palette])'));
+    return (
+      isPromptOpen() ||
+      Boolean(document.querySelector('[aria-modal="true"]:not([data-command-palette])'))
+    );
   }
 
   function requestOpen() {
     if (modalOccupied()) return;
     openEpoch += 1;
     history = readFrecency(storage());
-    dialogQuery = ""; page = 0; highlighted = 0; actionError = null; actionNotice = null;
+    dialogQuery = "";
+    page = 0;
+    highlighted = 0;
+    actionError = null;
+    actionNotice = null;
     dialogOpen = true;
     inputEl?.focus();
   }
@@ -257,23 +422,43 @@
     // Inline, the card answers only keys typed in the field it hangs from;
     // ⌘K stays the dialog's, and every other key is the page's.
     if (dropdown && event.target !== dropdown.input) return;
-    if (!dropdown && (event.metaKey || event.ctrlKey) && !event.altKey && !event.shiftKey && event.key.toLowerCase() === "k") {
+    if (
+      !dropdown &&
+      (event.metaKey || event.ctrlKey) &&
+      !event.altKey &&
+      !event.shiftKey &&
+      event.key.toLowerCase() === "k"
+    ) {
       // Ctrl+K typed into a terminal is readline's kill-line, not the palette.
       if (shellOwnsKey(event)) return;
       if (modalOccupied()) return;
-      event.preventDefault(); event.stopImmediatePropagation();
-      if (isOpen) close(); else requestOpen();
+      event.preventDefault();
+      event.stopImmediatePropagation();
+      if (isOpen) close();
+      else requestOpen();
       return;
     }
     if (!isOpen) return;
     if (event.key === "Escape") {
-      event.preventDefault(); event.stopImmediatePropagation(); close(); return;
+      event.preventDefault();
+      event.stopImmediatePropagation();
+      close();
+      return;
     }
     // Buttons (mode chips, Retry, paging) keep native Enter/Space behavior.
-    if (event.target !== (dropdown ? dropdown.input : inputEl) || event.metaKey || event.ctrlKey || event.altKey) return;
-    if (!["ArrowDown", "ArrowUp", "Home", "End", "PageDown", "PageUp", "Enter"].includes(event.key)) return;
-    event.preventDefault(); event.stopImmediatePropagation();
-    if (event.key === "ArrowDown") setHighlight(Math.min(highlighted + 1, Math.max(0, filteredCommands.length - 1)));
+    if (
+      event.target !== (dropdown ? dropdown.input : inputEl) ||
+      event.metaKey ||
+      event.ctrlKey ||
+      event.altKey
+    )
+      return;
+    if (!["ArrowDown", "ArrowUp", "Home", "End", "PageDown", "PageUp", "Enter"].includes(event.key))
+      return;
+    event.preventDefault();
+    event.stopImmediatePropagation();
+    if (event.key === "ArrowDown")
+      setHighlight(Math.min(highlighted + 1, Math.max(0, filteredCommands.length - 1)));
     else if (event.key === "ArrowUp") setHighlight(Math.max(0, highlighted - 1));
     else if (event.key === "Home") setHighlight(0);
     else if (event.key === "End") setHighlight(Math.max(0, filteredCommands.length - 1));
@@ -296,7 +481,10 @@
     untrack(() => {
       openEpoch += 1;
       history = readFrecency(storage());
-      page = 0; highlighted = 0; actionError = null; actionNotice = null;
+      page = 0;
+      highlighted = 0;
+      actionError = null;
+      actionNotice = null;
     });
   });
   // The field carries the combobox; it names the highlighted option.

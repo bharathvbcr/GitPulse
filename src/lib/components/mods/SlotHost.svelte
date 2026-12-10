@@ -16,7 +16,8 @@
     $slotRegistry.filter(
       (entry) =>
         entry.slot === slot &&
-        (!entry.requiresFeature || !isFeatureDisabled(entry.requiresFeature, $featureStore.disabled)),
+        (!entry.requiresFeature ||
+          !isFeatureDisabled(entry.requiresFeature, $featureStore.disabled)),
     ),
   );
 

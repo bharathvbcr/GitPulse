@@ -27,7 +27,9 @@
   // the app does, and the translation happens once here rather than at each
   // call site. Both fields are mapped: the chord sits in the keycap AND is
   // usually named again in the prose ("Press ⌘K anytime to…").
-  const shownShortcut = $derived(shortcut ? shortcutTextLabel(shortcut, $hostPlatform.os) : shortcut);
+  const shownShortcut = $derived(
+    shortcut ? shortcutTextLabel(shortcut, $hostPlatform.os) : shortcut,
+  );
   const shownDescription = $derived(shortcutTextLabel(description, $hostPlatform.os));
 
   let isSeen = $derived(Boolean($interfaceStore.seenCoachMarks?.[id]));

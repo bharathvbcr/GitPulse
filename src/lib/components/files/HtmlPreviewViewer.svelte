@@ -315,25 +315,21 @@
     const guard = createAsyncGuard();
     assetGuard = guard;
     isRefreshing = true;
-    void inlineLocalHtmlAssets(
-      html,
-      { repoPath: repo, filePath: file },
-      async (r, p) => {
-        try {
-          if (useFolderBlob || isExplorerBrowseFolder(r)) {
-            return await getFolderFileBlob(r, p, false);
-          }
-          return await invoke<FileBlob>("cmd_get_file_blob", {
-            repoPath: r,
-            filePath: p,
-            commitId: null,
-            withDigest: false,
-          });
-        } catch {
-          return null;
+    void inlineLocalHtmlAssets(html, { repoPath: repo, filePath: file }, async (r, p) => {
+      try {
+        if (useFolderBlob || isExplorerBrowseFolder(r)) {
+          return await getFolderFileBlob(r, p, false);
         }
-      },
-    ).then((result) => {
+        return await invoke<FileBlob>("cmd_get_file_blob", {
+          repoPath: r,
+          filePath: p,
+          commitId: null,
+          withDigest: false,
+        });
+      } catch {
+        return null;
+      }
+    }).then((result) => {
       if (!guard.isLive()) return;
       inlinedAssets = result;
       isRefreshing = false;
@@ -350,7 +346,8 @@
     };
     sync(el.clientWidth, el.clientHeight);
     return observeResize(el, (entries) => {
-      const rect = entries.find((entry) => entry.target === el)?.contentRect ?? entries[0]?.contentRect;
+      const rect =
+        entries.find((entry) => entry.target === el)?.contentRect ?? entries[0]?.contentRect;
       if (rect) sync(rect.width, rect.height);
     });
   });
@@ -386,10 +383,13 @@
       ? "gp-seg-btn flex flex-1 min-w-0 items-center justify-center gap-1 px-2!"
       : "gp-seg-btn flex items-center gap-1 @md/htmlview:gap-1.5 px-2! @md/htmlview:px-2.5!",
   );
-  const modeLabelClass = $derived(layout.toolbar === "stacked" ? "hidden @3xs/htmlview:inline truncate" : "");
+  const modeLabelClass = $derived(
+    layout.toolbar === "stacked" ? "hidden @3xs/htmlview:inline truncate" : "",
+  );
 
   const activePresetSpec = $derived(
-    HTML_VIEWPORT_PRESETS.find((preset) => preset.id === viewportPreset) ?? HTML_VIEWPORT_PRESETS[0],
+    HTML_VIEWPORT_PRESETS.find((preset) => preset.id === viewportPreset) ??
+      HTML_VIEWPORT_PRESETS[0],
   );
   const frameDimensions = $derived.by(() => {
     const w = activePresetSpec.width;

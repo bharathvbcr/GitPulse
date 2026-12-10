@@ -76,7 +76,10 @@ const stale = (s: ReliefStatus = status()): ReliefOutcome => ({
   age_ms: 95_000,
   cause: "age",
 });
-const unreadable: ReliefOutcome = { state: "unreadable", reason: "not a status this build understands" };
+const unreadable: ReliefOutcome = {
+  state: "unreadable",
+  reason: "not a status this build understands",
+};
 
 const pulse = (over: Partial<HostLoadPulse> = {}): HostLoadPulse => ({
   state: "fresh",
@@ -155,7 +158,9 @@ describe("the Health row for memory protection", () => {
     expect(requested).toContain("If the supervisor is not running");
     expect(requested).toContain("kill -CONT");
     expect(requested).not.toContain("resumes them on its next check");
-    const live = render(HostReliefPanel, { props: { outcome: fresh(), now: NOW, requested: true } }).body;
+    const live = render(HostReliefPanel, {
+      props: { outcome: fresh(), now: NOW, requested: true },
+    }).body;
     expect(live).toContain("resumes them on its next check");
     expect(live).not.toContain("kill -CONT");
   });
@@ -171,11 +176,16 @@ describe("the Health row for memory protection", () => {
   });
 
   it("says absent is not a pause, and a calm fresh status is idle", () => {
-    const absent = render(HostReliefPanel, { props: { outcome: { state: "absent" }, now: NOW } }).body;
+    const absent = render(HostReliefPanel, {
+      props: { outcome: { state: "absent" }, now: NOW },
+    }).body;
     expect(absent).toContain("No memory protection status has been published");
     expect(absent).not.toContain("Resume all");
     const calm = render(HostReliefPanel, {
-      props: { outcome: fresh(status({ rung: "none", frozen: [], slowed: 0, binding: null })), now: NOW },
+      props: {
+        outcome: fresh(status({ rung: "none", frozen: [], slowed: 0, binding: null })),
+        now: NOW,
+      },
     }).body;
     expect(calm).toContain("Memory protection is idle");
     expect(calm).toContain('data-tone="ok"');
@@ -200,7 +210,9 @@ describe("the Health row for memory protection", () => {
     expect(body).not.toContain("build or test is paused");
     expect(body).not.toContain("build or test paused");
     expect(body).toContain(">Advise only<");
-    expect(body).toContain("In Advise mode it would pause 1 build or test and slow 4 agent process(es)");
+    expect(body).toContain(
+      "In Advise mode it would pause 1 build or test and slow 4 agent process(es)",
+    );
     expect(body).toContain("Would pause");
     expect(body).toContain("cargo test --workspace");
     expect(body).toContain("Memory protection is in Advise mode, so nothing was paused or slowed");
@@ -237,9 +249,9 @@ describe("the Health row for memory protection", () => {
     const rest = status({ rung: "none", frozen: [], slowed: 0, binding: null });
     expect(reliefIsCalm(fresh(rest))).toBe(true);
     // A leftover failure from an earlier episode does not make rest uneasy.
-    expect(
-      reliefIsCalm(fresh({ ...rest, failures: [{ at_ms: 1, pid: 1, what: "old" }] })),
-    ).toBe(true);
+    expect(reliefIsCalm(fresh({ ...rest, failures: [{ at_ms: 1, pid: 1, what: "old" }] }))).toBe(
+      true,
+    );
     expect(reliefIsCalm(fresh(status({ rung: "slow", frozen: [], slowed: 0 })))).toBe(false);
     expect(reliefIsCalm(stale(rest))).toBe(false);
     expect(reliefIsCalm(null)).toBe(false);
@@ -249,17 +261,31 @@ describe("the Health row for memory protection", () => {
     const body = render(HostReliefPanel, { props: { outcome: unreadable, now: NOW } }).body;
     expect(body).toContain("host-relief-resume");
     expect(body).toContain("Resume all");
-    const sent = render(HostReliefPanel, { props: { outcome: unreadable, now: NOW, requested: true } }).body;
+    const sent = render(HostReliefPanel, {
+      props: { outcome: unreadable, now: NOW, requested: true },
+    }).body;
     expect(sent).toContain("couldn't be verified");
     expect(sent).toContain("kill -CONT");
-    const absent = render(HostReliefPanel, { props: { outcome: { state: "absent" }, now: NOW } }).body;
+    const absent = render(HostReliefPanel, {
+      props: { outcome: { state: "absent" }, now: NOW },
+    }).body;
     expect(absent).not.toContain("Resume all");
   });
 
   it("says why a Stale status is stale", () => {
-    const gone: ReliefOutcome = { state: "stale", status: status(), age_ms: 2_000, cause: "writer_gone" };
+    const gone: ReliefOutcome = {
+      state: "stale",
+      status: status(),
+      age_ms: 2_000,
+      cause: "writer_gone",
+    };
     expect(reliefHeadline(gone)).toContain("no longer running");
-    const ahead: ReliefOutcome = { state: "stale", status: status(), age_ms: 0, cause: "clock_ahead" };
+    const ahead: ReliefOutcome = {
+      state: "stale",
+      status: status(),
+      age_ms: 0,
+      cause: "clock_ahead",
+    };
     expect(reliefHeadline(ahead)).toContain("ahead of this computer's clock");
   });
 
@@ -290,7 +316,9 @@ describe("the status bar text", () => {
   it("speaks alone when the bar would have been quiet, and says an unreadable status was not verified", () => {
     const calm = pulse();
     expect(statusChip(calm)).toBeNull();
-    expect(statusChip(calm, { paused: 1, unverified: false })?.text).toBe("Memory protection · 1 paused");
+    expect(statusChip(calm, { paused: 1, unverified: false })?.text).toBe(
+      "Memory protection · 1 paused",
+    );
     const unknown = statusChip(calm, { paused: 0, unverified: true });
     expect(unknown?.text).toBe("Memory protection · pause status unverified");
     expect(unknown?.tone).toBe("muted");
@@ -329,7 +357,10 @@ describe("the status bar text", () => {
 
 describe("reading and resuming", () => {
   it("rows are one per paused tree", () => {
-    const rows = pausedRows(status({ frozen: [tree(), tree({ pid: 5, advised_only: true })] }), NOW);
+    const rows = pausedRows(
+      status({ frozen: [tree(), tree({ pid: 5, advised_only: true })] }),
+      NOW,
+    );
     expect(rows).toHaveLength(1);
     expect(rows[0].key).toBe("4242:7");
   });
@@ -351,8 +382,16 @@ describe("reading and resuming", () => {
 
   describe("ending a paused tree and pausing an offered one", () => {
     const offered = (over: Partial<FrozenTree> = {}) =>
-      tree({ pid: 5151, start_us: 9, advised_only: true, why: "observed", command: "node build.js", ...over });
-    const body = (outcome: ReliefOutcome) => render(HostReliefPanel, { props: { outcome, now: NOW } }).body;
+      tree({
+        pid: 5151,
+        start_us: 9,
+        advised_only: true,
+        why: "observed",
+        command: "node build.js",
+        ...over,
+      });
+    const body = (outcome: ReliefOutcome) =>
+      render(HostReliefPanel, { props: { outcome, now: NOW } }).body;
 
     it("renders End beside Resume all for a paused tree, and only while the status is fresh", () => {
       const live = body(fresh());
@@ -366,7 +405,9 @@ describe("reading and resuming", () => {
     });
 
     it("renders an observed tree as an offer with a Pause and never lists it as paused", () => {
-      const html = body(fresh(status({ rung: "slow", slowed: 0, frozen: [], offers: [offered()] })));
+      const html = body(
+        fresh(status({ rung: "slow", slowed: 0, frozen: [], offers: [offered()] })),
+      );
       expect(html).toContain('data-testid="host-relief-offer-row"');
       expect(html).toContain("node build.js");
       expect(html).toContain('data-testid="host-relief-pause"');
@@ -377,7 +418,9 @@ describe("reading and resuming", () => {
 
     it("renders an untrusted offer as advice with no Pause, and no Pause outside Act mode", () => {
       const untrusted = body(
-        fresh(status({ rung: "slow", slowed: 0, frozen: [], offers: [offered({ why: "untrusted" })] })),
+        fresh(
+          status({ rung: "slow", slowed: 0, frozen: [], offers: [offered({ why: "untrusted" })] }),
+        ),
       );
       expect(untrusted).toContain("does not trust this repository");
       expect(untrusted).not.toContain('data-testid="host-relief-pause"');
@@ -392,7 +435,9 @@ describe("reading and resuming", () => {
       const html = body(fresh());
       expect(html).not.toContain("host-relief-offers");
       expect(reliefIsCalm(fresh(status({ rung: "none", slowed: 0, frozen: [] })))).toBe(true);
-      expect(reliefIsCalm(fresh(status({ rung: "none", slowed: 0, frozen: [], offers: [offered()] })))).toBe(false);
+      expect(
+        reliefIsCalm(fresh(status({ rung: "none", slowed: 0, frozen: [], offers: [offered()] }))),
+      ).toBe(false);
     });
 
     it("asks first, with the command and pid, and leaves the request only when confirmed", async () => {
@@ -401,7 +446,9 @@ describe("reading and resuming", () => {
       expect(await requestEndTree(target, decline)).toBe(false);
       expect(invoke).not.toHaveBeenCalled();
       const ask = decline.mock.calls[0][0] as { message: string; destructive?: boolean };
-      expect(ask.message).toBe("This stops cargo test --workspace (pid 4242). The agent will see it fail.");
+      expect(ask.message).toBe(
+        "This stops cargo test --workspace (pid 4242). The agent will see it fail.",
+      );
       expect(ask.destructive).toBe(true);
 
       vi.mocked(invoke).mockResolvedValueOnce(undefined);
@@ -420,32 +467,47 @@ describe("reading and resuming", () => {
       expect(endRequestOutcome(status(), target, asked)).toEqual({ state: "waiting" });
       // SIGTERM sent, not confirmed.
       expect(
-        endRequestOutcome(status({ frozen: [], ending: [{ ...target, since_ms: NOW }] }), target, asked),
+        endRequestOutcome(
+          status({ frozen: [], ending: [{ ...target, since_ms: NOW }] }),
+          target,
+          asked,
+        ),
       ).toEqual({ state: "ending" });
       // Confirmed gone.
       expect(
-        endRequestOutcome(status({ frozen: [], ended: [{ ...target, since_ms: NOW }] }), target, asked),
+        endRequestOutcome(
+          status({ frozen: [], ended: [{ ...target, since_ms: NOW }] }),
+          target,
+          asked,
+        ),
       ).toEqual({ state: "ended" });
       // An older ending of the same process is not this request's.
       expect(
-        endRequestOutcome(status({ frozen: [], ended: [{ ...target, since_ms: asked - 5 }] }), target, asked).state,
+        endRequestOutcome(
+          status({ frozen: [], ended: [{ ...target, since_ms: asked - 5 }] }),
+          target,
+          asked,
+        ).state,
       ).toBe("waiting");
       // Refused: the reason from the supervisor, for this tree only.
       const refused = (detail: string) =>
         status({ last_action: { at_ms: NOW, kind: "refused", detail } });
       expect(
         endRequestOutcome(
-          refused("a request to end pid 4242 was ignored: Waylode is not holding that process tree paused"),
+          refused(
+            "a request to end pid 4242 was ignored: Waylode is not holding that process tree paused",
+          ),
           target,
           asked,
         ),
       ).toEqual({
         state: "refused",
-        detail: "a request to end pid 4242 was ignored: Waylode is not holding that process tree paused",
+        detail:
+          "a request to end pid 4242 was ignored: Waylode is not holding that process tree paused",
       });
-      expect(endRequestOutcome(refused("a request to end pid 999 was ignored"), target, asked).state).toBe(
-        "waiting",
-      );
+      expect(
+        endRequestOutcome(refused("a request to end pid 999 was ignored"), target, asked).state,
+      ).toBe("waiting");
     });
 
     it("lists what was asked to end apart from what was confirmed ended", () => {
@@ -462,8 +524,12 @@ describe("reading and resuming", () => {
       expect(html).toContain("Not confirmed gone yet");
       expect(html).toContain('data-testid="host-relief-ended-row"');
       expect(html).toContain("confirmed gone");
-      expect(reliefHeadline(fresh(status({ frozen: [], ending: [tree()] })))).toContain("not confirmed gone yet");
-      expect(reliefIsCalm(fresh(status({ rung: "none", slowed: 0, frozen: [], ending: [tree()] })))).toBe(false);
+      expect(reliefHeadline(fresh(status({ frozen: [], ending: [tree()] })))).toContain(
+        "not confirmed gone yet",
+      );
+      expect(
+        reliefIsCalm(fresh(status({ rung: "none", slowed: 0, frozen: [], ending: [tree()] }))),
+      ).toBe(false);
     });
 
     it("pause asks first too, and names the same tree by pid and start time", async () => {
@@ -482,7 +548,9 @@ describe("reading and resuming", () => {
 
     it("an end request that could not be written is an error, never a quiet success", async () => {
       vi.mocked(invoke).mockRejectedValueOnce(new Error("disk full"));
-      await expect(requestEndTree(tree(), vi.fn().mockResolvedValue(true))).rejects.toThrow("disk full");
+      await expect(requestEndTree(tree(), vi.fn().mockResolvedValue(true))).rejects.toThrow(
+        "disk full",
+      );
     });
   });
 

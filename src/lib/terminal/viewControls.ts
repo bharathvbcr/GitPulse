@@ -95,15 +95,18 @@ export type TerminalViewChord =
  * Elsewhere Control+Shift (and Control+Alt+C for last output) is the terminal
  * convention, because plain Control belongs to the shell.
  */
-export function terminalViewChord(event: {
-  key: string;
-  metaKey: boolean;
-  ctrlKey: boolean;
-  altKey: boolean;
-  shiftKey: boolean;
-  isComposing?: boolean;
-  keyCode?: number;
-}, os?: string): TerminalViewChord | null {
+export function terminalViewChord(
+  event: {
+    key: string;
+    metaKey: boolean;
+    ctrlKey: boolean;
+    altKey: boolean;
+    shiftKey: boolean;
+    isComposing?: boolean;
+    keyCode?: number;
+  },
+  os?: string,
+): TerminalViewChord | null {
   if (isImeComposition(event)) return null;
   const lower = event.key.toLowerCase();
   if (os !== "macos" && event.ctrlKey && event.altKey && !event.metaKey && !event.shiftKey) {
@@ -114,17 +117,22 @@ export function terminalViewChord(event: {
   const controlShift = os !== "macos" && event.ctrlKey && event.shiftKey && !event.metaKey;
   if (!command && !controlShift) return null;
   switch (lower) {
-    case "f": return "find";
+    case "f":
+      return "find";
     case "c":
       if (os === "macos") return event.shiftKey ? "copy-last-output" : "copy-selection";
       return "copy-selection";
     case "=":
-    case "+": return "zoom-in";
+    case "+":
+      return "zoom-in";
     case "_":
-    case "-": return "zoom-out";
+    case "-":
+      return "zoom-out";
     case ")":
-    case "0": return "zoom-reset";
-    default: return null;
+    case "0":
+      return "zoom-reset";
+    default:
+      return null;
   }
 }
 
@@ -139,11 +147,26 @@ export function terminalViewChord(event: {
  * the alternate buffer and is owed the raw keys. Null means "not ours".
  */
 export function macLineEditing(
-  event: { key: string; metaKey: boolean; ctrlKey: boolean; altKey: boolean; shiftKey: boolean; isComposing?: boolean; keyCode?: number },
+  event: {
+    key: string;
+    metaKey: boolean;
+    ctrlKey: boolean;
+    altKey: boolean;
+    shiftKey: boolean;
+    isComposing?: boolean;
+    keyCode?: number;
+  },
   os: string | undefined,
   alternateScreen: boolean,
 ): string | null {
-  if (os !== "macos" || alternateScreen || isImeComposition(event) || event.ctrlKey || event.shiftKey) return null;
+  if (
+    os !== "macos" ||
+    alternateScreen ||
+    isImeComposition(event) ||
+    event.ctrlKey ||
+    event.shiftKey
+  )
+    return null;
   if (event.metaKey && !event.altKey) {
     if (event.key === "ArrowLeft") return "\x01";
     if (event.key === "ArrowRight") return "\x05";
@@ -233,14 +256,26 @@ export function spawnGridSize(
   rendered = true,
 ): { rows: number; cols: number } {
   const whole = (value: number | undefined, fallback: number, floor: number) =>
-    typeof value === "number" && Number.isFinite(value) ? Math.min(1000, Math.max(floor, Math.floor(value))) : fallback;
+    typeof value === "number" && Number.isFinite(value)
+      ? Math.min(1000, Math.max(floor, Math.floor(value)))
+      : fallback;
   if (!rendered) return { rows: 24, cols: 80 };
   return { rows: whole(dims?.rows, 24, 1), cols: whole(dims?.cols, 80, 2) };
 }
 
 /** Whether an element is laid out with a box (not inside `display: none`). */
-export function hasRenderedBox(element: { getClientRects(): { length: number }; clientWidth: number; clientHeight: number } | null | undefined): boolean {
-  return !!element && element.getClientRects().length > 0 && element.clientWidth > 0 && element.clientHeight > 0;
+export function hasRenderedBox(
+  element:
+    | { getClientRects(): { length: number }; clientWidth: number; clientHeight: number }
+    | null
+    | undefined,
+): boolean {
+  return (
+    !!element &&
+    element.getClientRects().length > 0 &&
+    element.clientWidth > 0 &&
+    element.clientHeight > 0
+  );
 }
 
 /** The addon caps highlighted results; a capped count is never a total. */

@@ -7,11 +7,7 @@ import {
   type HealthSummaryInput,
   type HealthTone,
 } from "./summary";
-import type {
-  CodeScanningReport,
-  DependabotReport,
-  DepsHealthReport,
-} from "./types";
+import type { CodeScanningReport, DependabotReport, DepsHealthReport } from "./types";
 import type { CodeintelStatus } from "../codeintel/types";
 import type { SecretsReport } from "../secrets/types";
 
@@ -36,7 +32,14 @@ function cleanSecrets(overrides: Partial<SecretsReport> = {}): SecretsReport {
     scanned_at_ms: 1_000_000,
     duration_ms: 10,
     engine: "dc-redact 0.2.5",
-    second_opinion: { state: "ran", completeness: "complete", version: "2.7.0", findings_total: 0, confirmed: 0, added: 0 },
+    second_opinion: {
+      state: "ran",
+      completeness: "complete",
+      version: "2.7.0",
+      findings_total: 0,
+      confirmed: 0,
+      added: 0,
+    },
     skipped_total: 0,
     skipped: [],
     ...overrides,
@@ -74,9 +77,7 @@ function dependabot(overrides: Partial<DependabotReport> = {}): DependabotReport
   };
 }
 
-function codeScanning(
-  overrides: Partial<CodeScanningReport> = {},
-): CodeScanningReport {
+function codeScanning(overrides: Partial<CodeScanningReport> = {}): CodeScanningReport {
   return {
     available: true,
     cli_present: true,
@@ -138,23 +139,99 @@ describe("summarizeHealth — the all-clear is earned, never assumed", () => {
     ["the audit never ran", { report: report({ scanners_ran: [], audit_complete: false }) }],
     ["the audit was partial", { report: report({ audit_complete: false }) }],
     ["Dependabot was never fetched", { dependabot: null }],
-    ["Dependabot could not be reached", { dependabot: dependabot({ available: false, error: "gh exited 1" }) }],
-    ["Dependabot came back missing a severity tier", { dependabot: dependabot({ truncated: true, partial_tiers: ["critical"] }) }],
+    [
+      "Dependabot could not be reached",
+      { dependabot: dependabot({ available: false, error: "gh exited 1" }) },
+    ],
+    [
+      "Dependabot came back missing a severity tier",
+      { dependabot: dependabot({ truncated: true, partial_tiers: ["critical"] }) },
+    ],
     ["code scanning was never fetched", { codeScanning: null }],
-    ["code scanning could not be reached", { codeScanning: codeScanning({ available: false, error: "no access" }) }],
-    ["npm is missing so nothing could be checked for updates", { report: report({ npm_cli_present: false }) }],
+    [
+      "code scanning could not be reached",
+      { codeScanning: codeScanning({ available: false, error: "no access" }) },
+    ],
+    [
+      "npm is missing so nothing could be checked for updates",
+      { report: report({ npm_cli_present: false }) },
+    ],
     ["there is no code graph", { codegraph: null }],
-    ["the dead-code query did not run", { deadCode: { available: false, reason: "budget", total: 0, shown: 0, truncated: false, walkIncomplete: null } }],
-    ["the dead-code walk was incomplete", { deadCode: { available: true, reason: null, total: 0, shown: 0, truncated: false, walkIncomplete: "3 unresolved sites" } }],
-    ["the dead-code query stopped at its budget", { deadCode: { available: true, reason: null, total: 0, shown: 0, truncated: true, walkIncomplete: null } }],
+    [
+      "the dead-code query did not run",
+      {
+        deadCode: {
+          available: false,
+          reason: "budget",
+          total: 0,
+          shown: 0,
+          truncated: false,
+          walkIncomplete: null,
+        },
+      },
+    ],
+    [
+      "the dead-code walk was incomplete",
+      {
+        deadCode: {
+          available: true,
+          reason: null,
+          total: 0,
+          shown: 0,
+          truncated: false,
+          walkIncomplete: "3 unresolved sites",
+        },
+      },
+    ],
+    [
+      "the dead-code query stopped at its budget",
+      {
+        deadCode: {
+          available: true,
+          reason: null,
+          total: 0,
+          shown: 0,
+          truncated: true,
+          walkIncomplete: null,
+        },
+      },
+    ],
     ["the working tree was never scanned for secrets", { secrets: null }],
     ["the secrets scan was partial", { secrets: cleanSecrets({ completeness: "partial" }) }],
-    ["the secrets scan did not report its completeness", { secrets: cleanSecrets({ completeness: "unverified" }) }],
-    ["the secrets scanner was unavailable", { secrets: cleanSecrets({ ok: false, error: "kingfisher not found", kingfisher_present: false }) }],
-    ["the secrets scan lost rows it could not read", { secrets: cleanSecrets({ findings_unreadable: 2 }) }],
-    ["the clean secrets scan was never corroborated by Kingfisher", { secrets: cleanSecrets({ second_opinion: { state: "not_run" } }) }],
-    ["Kingfisher was not installed to corroborate a clean secrets scan", { secrets: cleanSecrets({ second_opinion: { state: "not_installed" } }) }],
-    ["Kingfisher's second opinion was unavailable", { secrets: cleanSecrets({ second_opinion: { state: "unavailable", reason: "kingfisher output was truncated" } }) }],
+    [
+      "the secrets scan did not report its completeness",
+      { secrets: cleanSecrets({ completeness: "unverified" }) },
+    ],
+    [
+      "the secrets scanner was unavailable",
+      {
+        secrets: cleanSecrets({
+          ok: false,
+          error: "kingfisher not found",
+          kingfisher_present: false,
+        }),
+      },
+    ],
+    [
+      "the secrets scan lost rows it could not read",
+      { secrets: cleanSecrets({ findings_unreadable: 2 }) },
+    ],
+    [
+      "the clean secrets scan was never corroborated by Kingfisher",
+      { secrets: cleanSecrets({ second_opinion: { state: "not_run" } }) },
+    ],
+    [
+      "Kingfisher was not installed to corroborate a clean secrets scan",
+      { secrets: cleanSecrets({ second_opinion: { state: "not_installed" } }) },
+    ],
+    [
+      "Kingfisher's second opinion was unavailable",
+      {
+        secrets: cleanSecrets({
+          second_opinion: { state: "unavailable", reason: "kingfisher output was truncated" },
+        }),
+      },
+    ],
   ])("refuses an all-clear when %s", (_why, override) => {
     const summary = summarizeHealth(cleanInput(override));
     expect(summary.clearClaimable).toBe(false);
@@ -166,7 +243,23 @@ describe("summarizeHealth — the all-clear is earned, never assumed", () => {
 
   it("ranks any secret finding critical and states a floor as a floor", () => {
     const found = facet(
-      cleanInput({ secrets: cleanSecrets({ findings: [{ rule_id: "betterleaks.github-pat", rule_name: "github-pat", path: "src/app.env", line: 3, confidence: "high", location: "tracked", secret_group: 1 }], findings_total: 3, findings_truncated: true }) }),
+      cleanInput({
+        secrets: cleanSecrets({
+          findings: [
+            {
+              rule_id: "betterleaks.github-pat",
+              rule_name: "github-pat",
+              path: "src/app.env",
+              line: 3,
+              confidence: "high",
+              location: "tracked",
+              secret_group: 1,
+            },
+          ],
+          findings_total: 3,
+          findings_truncated: true,
+        }),
+      }),
       "secrets",
     );
     expect(found.tone).toBe("critical");
@@ -271,7 +364,9 @@ describe("summarizeHealth — GitHub alert states are all distinguishable", () =
 
   it("does not report an empty partial list as '0 open'", () => {
     const f = facet(
-      cleanInput({ dependabot: dependabot({ truncated: true, partial_tiers: ["critical"], alerts: [] }) }),
+      cleanInput({
+        dependabot: dependabot({ truncated: true, partial_tiers: ["critical"], alerts: [] }),
+      }),
       "dependabot",
     );
     expect(f.value).toBe("incomplete");
@@ -314,12 +409,18 @@ describe("summarizeHealth — the local audit", () => {
         report: report({
           scanners_ran: [],
           audit_complete: false,
-          audit_coverage: { found: 2, audited: 0, unaudited: ["npm:package-lock.json", "cargo:Cargo.lock"] },
+          audit_coverage: {
+            found: 2,
+            audited: 0,
+            unaudited: ["npm:package-lock.json", "cargo:Cargo.lock"],
+          },
         }),
       }),
       "vulnerabilities",
     );
-    expect(none.caveat).toContain("0 of 2 audited; not audited: npm:package-lock.json, cargo:Cargo.lock.");
+    expect(none.caveat).toContain(
+      "0 of 2 audited; not audited: npm:package-lock.json, cargo:Cargo.lock.",
+    );
   });
 
   it("marks a partial audit's counts as a floor even when it found things", () => {

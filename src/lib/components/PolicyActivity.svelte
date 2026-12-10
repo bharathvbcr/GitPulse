@@ -21,7 +21,18 @@
     adoptionOffered,
     createRepositoryRefreshTimer,
   } from "../harness/policyPresentation";
-  import { ChevronRight, Clipboard, History, Play, Plus, Shield, ShieldAlert, ShieldCheck, Trash2, X } from "@lucide/svelte";
+  import {
+    ChevronRight,
+    Clipboard,
+    History,
+    Play,
+    Plus,
+    Shield,
+    ShieldAlert,
+    ShieldCheck,
+    Trash2,
+    X,
+  } from "@lucide/svelte";
   import {
     createCapabilityGrant,
     listCapabilityGrants,
@@ -80,7 +91,11 @@
       await invoke<string[]>("cmd_adopt_ledger", { repoPath: repo });
       await harnessStore.catchUp(repo);
     } catch (error: unknown) {
-      adoptError = failure("adopt", "the activity history", redactDiagnosticText(formatError(error)));
+      adoptError = failure(
+        "adopt",
+        "the activity history",
+        redactDiagnosticText(formatError(error)),
+      );
     } finally {
       adopting = false;
     }
@@ -136,7 +151,11 @@
       grantClock = Date.now();
     } catch (error: unknown) {
       if (!grantRequests.isCurrent(generation) || $currentRepoPath !== repo) return;
-      grantsLoadError = failure("refresh", "grant history", redactDiagnosticText(formatError(error)));
+      grantsLoadError = failure(
+        "refresh",
+        "grant history",
+        redactDiagnosticText(formatError(error)),
+      );
       if (showLoading) grants = null;
     } finally {
       if (grantRequests.isCurrent(generation) && $currentRepoPath === repo) grantsLoading = false;

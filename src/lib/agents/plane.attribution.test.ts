@@ -1,7 +1,17 @@
 import { describe, expect, it } from "vitest";
 import { applyAgentFilter, uniqueRowId } from "./plane";
 import { agentKindLabel as kindLabel } from "../work/agentWorktree";
-import { family, listing, probe, project, snapshot, task, tasks, terminal, worktree } from "./__tests__/fixtures";
+import {
+  family,
+  listing,
+  probe,
+  project,
+  snapshot,
+  task,
+  tasks,
+  terminal,
+  worktree,
+} from "./__tests__/fixtures";
 
 const ALPHA = "/repo/.claude/worktrees/alpha";
 const BETA = "/repo/.claude/worktrees/beta";
@@ -31,7 +41,12 @@ describe("P1: one repository read through two of its checkouts", () => {
       worktrees: family().worktrees,
       collisions: { ...snapshot().collisions, scanned_worktrees: 1, unscanned_worktrees: 2 },
     });
-    const plane = project({ probes: [probe({ snapshot: partial }), probe({ path: BETA, label: "beta", snapshot: partial })] });
+    const plane = project({
+      probes: [
+        probe({ snapshot: partial }),
+        probe({ path: BETA, label: "beta", snapshot: partial }),
+      ],
+    });
     expect(plane.gaps.filter((gap) => gap.kind === "partial")).toHaveLength(1);
   });
 });
@@ -43,7 +58,10 @@ describe("P3/P4: a terminal binds to the checkout that contains its directory", 
       terminals: [terminal({ cwd: `${BETA}/src/lib`, title: "deep" })],
     });
     expect(plane.rows).toHaveLength(2);
-    expect(plane.rows.find((row) => row.worktreePath === BETA)).toMatchObject({ presence: "live", liveKey: "t1" });
+    expect(plane.rows.find((row) => row.worktreePath === BETA)).toMatchObject({
+      presence: "live",
+      liveKey: "t1",
+    });
   });
 
   it("does not take a sibling that only shares a name prefix", () => {
@@ -57,9 +75,14 @@ describe("P3/P4: a terminal binds to the checkout that contains its directory", 
   it("does not bind a known directory outside every checkout to the tab's checkout", () => {
     const plane = project({
       probes: [probe({ snapshot: family() })],
-      terminals: [terminal({ repoPath: ALPHA, cwd: "/elsewhere/project", label: "Codex", title: "away" })],
+      terminals: [
+        terminal({ repoPath: ALPHA, cwd: "/elsewhere/project", label: "Codex", title: "away" }),
+      ],
     });
-    expect(plane.rows.find((row) => row.worktreePath === ALPHA)).toMatchObject({ presence: "on-disk", liveKey: null });
+    expect(plane.rows.find((row) => row.worktreePath === ALPHA)).toMatchObject({
+      presence: "on-disk",
+      liveKey: null,
+    });
     const away = plane.rows.find((row) => row.liveKey === "t1");
     // Kind and checkout come from where the process is, not from the tab it was opened from.
     expect(away).toMatchObject({ worktreePath: "/elsewhere/project", kind: "Codex" });
@@ -89,12 +112,17 @@ describe("P5: a task folds only into its own run's host", () => {
     const plane = project({
       probes: [probe({ snapshot: family() })],
       terminals: [terminal({ cwd: ALPHA, title: "someone else" })],
-      tasks: tasks({ tasks: [task({ runId: "run-9", cwd: ALPHA, tone: "problem", disconnected: true })] }),
+      tasks: tasks({
+        tasks: [task({ runId: "run-9", cwd: ALPHA, tone: "problem", disconnected: true })],
+      }),
     });
     const live = plane.rows.find((row) => row.liveKey === "t1");
     expect(live?.taskRunId).toBeNull();
     expect(live?.attention).not.toContain("disconnected");
-    expect(plane.rows.find((row) => row.taskRunId === "run-9")).toMatchObject({ presence: "missing", liveKey: null });
+    expect(plane.rows.find((row) => row.taskRunId === "run-9")).toMatchObject({
+      presence: "missing",
+      liveKey: null,
+    });
     for (const row of plane.rows) {
       expect(row.presence === "live" && row.attention.includes("disconnected")).toBe(false);
     }
@@ -103,10 +131,15 @@ describe("P5: a task folds only into its own run's host", () => {
   it("still into the on-disk checkout it is running in, subdirectory included", () => {
     const plane = project({
       probes: [probe({ snapshot: family() })],
-      tasks: tasks({ tasks: [task({ runId: "run-9", cwd: `${ALPHA}/src`, tone: "problem", disconnected: true })] }),
+      tasks: tasks({
+        tasks: [task({ runId: "run-9", cwd: `${ALPHA}/src`, tone: "problem", disconnected: true })],
+      }),
     });
     expect(plane.rows).toHaveLength(2);
-    expect(plane.rows.find((row) => row.worktreePath === ALPHA)).toMatchObject({ presence: "on-disk", taskRunId: "run-9" });
+    expect(plane.rows.find((row) => row.worktreePath === ALPHA)).toMatchObject({
+      presence: "on-disk",
+      taskRunId: "run-9",
+    });
   });
 
   it("does not call its own run's terminal disconnected", () => {
@@ -124,7 +157,9 @@ describe("P6: a task row names its repository, not its directory", () => {
   it("carries the repository path it was given and keeps the directory as the checkout", () => {
     const plane = project({
       probes: [],
-      tasks: tasks({ tasks: [task({ repoPath: "/repo", cwd: "/scratch/run-1", tone: "needs-you" })] }),
+      tasks: tasks({
+        tasks: [task({ repoPath: "/repo", cwd: "/scratch/run-1", tone: "needs-you" })],
+      }),
     });
     expect(plane.rows[0]).toMatchObject({ repoPath: "/repo", worktreePath: "/scratch/run-1" });
   });
@@ -141,7 +176,9 @@ describe("P6: a task row names its repository, not its directory", () => {
   it("joins the repository a read probe already names", () => {
     const plane = project({
       probes: [probe({ snapshot: family() })],
-      tasks: tasks({ tasks: [task({ repoPath: "/repo", cwd: "/scratch/run-1", tone: "needs-you" })] }),
+      tasks: tasks({
+        tasks: [task({ repoPath: "/repo", cwd: "/scratch/run-1", tone: "needs-you" })],
+      }),
     });
     const attempt = plane.rows.find((row) => row.taskRunId === "run-1");
     expect(attempt).toMatchObject({ repoPath: "/repo", repoLabel: "Repo" });
@@ -153,16 +190,30 @@ describe("rows backed by a task run", () => {
   it("show the run's provider as kind and the task title as name, over the lane's own kind", () => {
     const lane = "/repo/.gitpulse/worktrees/fix-gate-1a2b";
     const plane = project({
-      probes: [probe({
-        snapshot: snapshot({
-          worktrees: listing([worktree({ path: lane, agent_kind: "gitpulse", session_slug: "fix-gate-1a2b", name: "fix-gate-1a2b" })]),
+      probes: [
+        probe({
+          snapshot: snapshot({
+            worktrees: listing([
+              worktree({
+                path: lane,
+                agent_kind: "gitpulse",
+                session_slug: "fix-gate-1a2b",
+                name: "fix-gate-1a2b",
+              }),
+            ]),
+          }),
         }),
-      })],
+      ],
       terminals: [terminal({ cwd: lane, taskRunId: "run-1", label: "Codex", title: "Codex" })],
       tasks: tasks({ tasks: [task({ cwd: lane, provider: "codex", title: "Fix the gate" })] }),
     });
     expect(plane.rows).toHaveLength(1);
-    expect(plane.rows[0]).toMatchObject({ kind: "codex", session: "Fix the gate", taskRunId: "run-1", liveKey: "t1" });
+    expect(plane.rows[0]).toMatchObject({
+      kind: "codex",
+      session: "Fix the gate",
+      taskRunId: "run-1",
+      liveKey: "t1",
+    });
     expect(kindLabel(plane.rows[0].kind)).toBe("Codex");
   });
 

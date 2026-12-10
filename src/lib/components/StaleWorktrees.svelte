@@ -27,9 +27,15 @@
   let epoch = 0;
 
   const sums = $derived(privateBytesTotal(storage.worktrees));
-  const partialSum = $derived(Math.max(storage.worktrees_listed ?? 0, storage.worktrees.length) > storage.worktrees.length);
-  const overBudget = $derived(maxPrivateBytes !== null && maxPrivateBytes > 0 && sums.total > maxPrivateBytes);
-  const unexamined = $derived(staleReport ? Math.max(0, staleReport.listed - staleReport.examined) : 0);
+  const partialSum = $derived(
+    Math.max(storage.worktrees_listed ?? 0, storage.worktrees.length) > storage.worktrees.length,
+  );
+  const overBudget = $derived(
+    maxPrivateBytes !== null && maxPrivateBytes > 0 && sums.total > maxPrivateBytes,
+  );
+  const unexamined = $derived(
+    staleReport ? Math.max(0, staleReport.listed - staleReport.examined) : 0,
+  );
 
   async function loadBudget(mine: number) {
     try {
@@ -48,30 +54,51 @@
   $effect(() => {
     void repoPath;
     epoch++;
-    staleReport = null; error = null; removeError = null; confirming = null; removing = null; finding = false;
+    staleReport = null;
+    error = null;
+    removeError = null;
+    confirming = null;
+    removing = null;
+    finding = false;
     void loadBudget(epoch);
-    return () => { epoch++; };
+    return () => {
+      epoch++;
+    };
   });
 
   async function find() {
     if (finding || removing) return;
-    const mine = epoch; finding = true; error = null; confirming = null;
+    const mine = epoch;
+    finding = true;
+    error = null;
+    confirming = null;
     try {
       const next = await invoke<StaleWorktreeReport>("cmd_storage_stale_worktrees", { repoPath });
       if (mine === epoch) staleReport = next;
-    } catch (e) { if (mine === epoch) error = formatError(e); }
-    finally { if (mine === epoch) finding = false; }
+    } catch (e) {
+      if (mine === epoch) error = formatError(e);
+    } finally {
+      if (mine === epoch) finding = false;
+    }
   }
 
   async function remove(path: string) {
     if (removing || confirming !== path) return;
     const target = repoStore.captureTarget();
-    if (!target) { removeError = "Couldn't remove the worktree. No repository is open; nothing was run."; return; }
-    const mine = epoch; removing = path; removeError = null;
+    if (!target) {
+      removeError = "Couldn't remove the worktree. No repository is open; nothing was run.";
+      return;
+    }
+    const mine = epoch;
+    removing = path;
+    removeError = null;
     try {
       const trusted = await repoStore.trustRepo(path);
       if (!trusted) return;
-      if (mine !== epoch || !repoStore.targetIsActive(target)) { removeError = "The repository changed while this was waiting; nothing was run."; return; }
+      if (mine !== epoch || !repoStore.targetIsActive(target)) {
+        removeError = "The repository changed while this was waiting; nothing was run.";
+        return;
+      }
       // Never forced: a worktree git refuses to remove stays, and the refusal is shown.
       const outcome = await repoStore.removeWorktree(path, false, target, true);
       if (mine !== epoch) return;
@@ -84,8 +111,11 @@
       void storageMetric.refresh(repoPath, { force: true });
       removing = null;
       await find();
-    } catch (e) { if (mine === epoch) removeError = formatError(e); }
-    finally { if (mine === epoch) removing = null; }
+    } catch (e) {
+      if (mine === epoch) removeError = formatError(e);
+    } finally {
+      if (mine === epoch) removing = null;
+    }
   }
 </script>
 

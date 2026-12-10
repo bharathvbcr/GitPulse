@@ -43,8 +43,11 @@ describe("CodeGraphCanvas", () => {
   });
 
   it("offers accessible search and keyboard navigation without compiler warnings", () => {
-    const { warnings } = compile(source, { filename: "CodeGraphCanvas.svelte", generate: "client" });
-    expect(warnings.filter(w => w.code.startsWith("a11y"))).toEqual([]);
+    const { warnings } = compile(source, {
+      filename: "CodeGraphCanvas.svelte",
+      generate: "client",
+    });
+    expect(warnings.filter((w) => w.code.startsWith("a11y"))).toEqual([]);
     expect(source).toContain('aria-label="Find a file or symbol"');
     expect(source).toContain("onkeydown={onKeyDown}");
     expect(source).toContain("graphNodeOpenPath(selectedNode)");
@@ -54,7 +57,9 @@ describe("CodeGraphCanvas", () => {
 
 describe("CodeGraphCanvas interaction cost and recovery", () => {
   it("lays out in a fixed content space, so a resize never re-lays out", () => {
-    expect(source).toContain("buildCodeGraphModel(payload, CODE_GRAPH_LAYOUT_WIDTH, CODE_GRAPH_LAYOUT_HEIGHT)");
+    expect(source).toContain(
+      "buildCodeGraphModel(payload, CODE_GRAPH_LAYOUT_WIDTH, CODE_GRAPH_LAYOUT_HEIGHT)",
+    );
     expect(source).not.toMatch(/buildCodeGraphModel\(payload,\s*width,\s*height\)/);
     expect(source).toContain('from "../codeintel/codeMap"');
     expect(source).not.toContain("vendored/");
@@ -63,9 +68,14 @@ describe("CodeGraphCanvas interaction cost and recovery", () => {
   it("hit-tests hover at most once per frame, from the newest pointer position", () => {
     expect(source).toContain("const hoverScheduler = createFrameScheduler()");
     // Every hitTestCodeGraph on the move path sits inside the scheduled job.
-    const move = source.slice(source.indexOf("function onPointerMove"), source.indexOf("function onPointerUp"));
+    const move = source.slice(
+      source.indexOf("function onPointerMove"),
+      source.indexOf("function onPointerUp"),
+    );
     expect(move).toContain("hoverScheduler.schedule(");
-    expect(move.indexOf("hitTestCodeGraph")).toBeGreaterThan(move.indexOf("hoverScheduler.schedule("));
+    expect(move.indexOf("hitTestCodeGraph")).toBeGreaterThan(
+      move.indexOf("hoverScheduler.schedule("),
+    );
     expect(move).not.toContain("getBoundingClientRect()\n    return");
     expect(source).toContain("hoverScheduler.cancel()");
   });
@@ -83,8 +93,12 @@ describe("CodeGraphCanvas interaction cost and recovery", () => {
     expect(source).toContain('canvas?.addEventListener("contextlost", onContextLost)');
     expect(source).toContain('canvas?.addEventListener("contextrestored", onContextRestored)');
     expect(source).toContain('canvas?.removeEventListener("contextlost", onContextLost)');
-    expect(source).toMatch(/function onContextLost\(event: Event\) \{\s*event\.preventDefault\(\);\s*gpuCtx = null;\s*schedulePaint\(\);/);
-    expect(source).toMatch(/function onContextRestored\(\) \{\s*gpuCtx = null;\s*schedulePaint\(\);/);
+    expect(source).toMatch(
+      /function onContextLost\(event: Event\) \{\s*event\.preventDefault\(\);\s*gpuCtx = null;\s*schedulePaint\(\);/,
+    );
+    expect(source).toMatch(
+      /function onContextRestored\(\) \{\s*gpuCtx = null;\s*schedulePaint\(\);/,
+    );
     expect(source).toContain("watchDevicePixelRatio(");
     expect(source).toContain("detachDpr()");
   });
@@ -118,7 +132,9 @@ describe("CodeGraphCanvas fit follows the stage", () => {
   });
 
   it("re-fits on a resize while it is set, and only repaints once the reader has moved the view", () => {
-    expect(functionBody("measure")).toMatch(/if \(fitFollowsStage\) resetView\(\);\s*else schedulePaint\(\);/);
+    expect(functionBody("measure")).toMatch(
+      /if \(fitFollowsStage\) resetView\(\);\s*else schedulePaint\(\);/,
+    );
   });
 
   it("is cleared by zoom (buttons, keys and wheel all go through zoomAt)", () => {
@@ -162,24 +178,50 @@ describe("CodeGraphCanvas fit follows the stage", () => {
 describe("buildCodeGraphModel layout space", () => {
   it("defaults to the fixed content space the canvas passes", async () => {
     const graph = await import("../codeintel/codeMap");
-    const payload = { nodes: [{ id: "a", name: "a" }, { id: "b", name: "b" }, { id: "c", name: "c" }], links: [{ source: "a", target: "b" }] };
-    const fixed = graph.buildCodeGraphModel(payload, graph.CODE_GRAPH_LAYOUT_WIDTH, graph.CODE_GRAPH_LAYOUT_HEIGHT);
-    expect(graph.buildCodeGraphModel(payload).nodes.map((n) => [n.x, n.y])).toEqual(fixed.nodes.map((n) => [n.x, n.y]));
+    const payload = {
+      nodes: [
+        { id: "a", name: "a" },
+        { id: "b", name: "b" },
+        { id: "c", name: "c" },
+      ],
+      links: [{ source: "a", target: "b" }],
+    };
+    const fixed = graph.buildCodeGraphModel(
+      payload,
+      graph.CODE_GRAPH_LAYOUT_WIDTH,
+      graph.CODE_GRAPH_LAYOUT_HEIGHT,
+    );
+    expect(graph.buildCodeGraphModel(payload).nodes.map((n) => [n.x, n.y])).toEqual(
+      fixed.nodes.map((n) => [n.x, n.y]),
+    );
   });
 
   it("counts layoutNodes, buildCodeGraphModel, and hitTestCodeGraph passes through the codeMap probe seam", async () => {
     const graph = await import("../codeintel/codeMap");
-    const payload = { nodes: [{ id: "a", name: "a" }, { id: "b", name: "b" }], links: [{ source: "a", target: "b" }] };
+    const payload = {
+      nodes: [
+        { id: "a", name: "a" },
+        { id: "b", name: "b" },
+      ],
+      links: [{ source: "a", target: "b" }],
+    };
     const layoutsBefore = graph.codeGraphLayoutCount();
     graph.buildCodeGraphModel(payload);
-    graph.buildCodeGraphModel(payload, graph.CODE_GRAPH_LAYOUT_WIDTH, graph.CODE_GRAPH_LAYOUT_HEIGHT);
+    graph.buildCodeGraphModel(
+      payload,
+      graph.CODE_GRAPH_LAYOUT_WIDTH,
+      graph.CODE_GRAPH_LAYOUT_HEIGHT,
+    );
     expect(graph.codeGraphLayoutCount() - layoutsBefore).toBe(2);
 
     const laidOut = graph.layoutNodes([{ id: "a", name: "a" }], 800, 560);
     expect(laidOut).toHaveLength(1);
     expect(graph.codeGraphLayoutCount() - layoutsBefore).toBe(3);
 
-    const model = graph.buildCodeGraphModel({ nodes: [{ id: "a", name: "a", x: 100, y: 100 }], links: [] });
+    const model = graph.buildCodeGraphModel({
+      nodes: [{ id: "a", name: "a", x: 100, y: 100 }],
+      links: [],
+    });
     const hitsBefore = graph.codeGraphHitTestCount();
     const hit = graph.hitTestCodeGraph(model, 100, 100, 0, 0, 1);
     const miss = graph.hitTestCodeGraph(model, 0, 0, 0, 0, 1);
@@ -192,9 +234,19 @@ describe("buildCodeGraphModel layout space", () => {
     expect(graph.getCodeGraphColor({ id: "a", name: "a", path: "a.ts" }, true)).toBeTruthy();
     const noop = () => {};
     const stubCtx = {
-      save: noop, restore: noop, clearRect: noop, fillRect: noop,
-      beginPath: noop, moveTo: noop, lineTo: noop, arc: noop,
-      fill: noop, stroke: noop, fillText: noop, translate: noop, scale: noop,
+      save: noop,
+      restore: noop,
+      clearRect: noop,
+      fillRect: noop,
+      beginPath: noop,
+      moveTo: noop,
+      lineTo: noop,
+      arc: noop,
+      fill: noop,
+      stroke: noop,
+      fillText: noop,
+      translate: noop,
+      scale: noop,
     } as unknown as CanvasRenderingContext2D;
     let customColorCalls = 0;
     graph.paintCodeGraph(stubCtx, {
@@ -223,7 +275,9 @@ describe("CodeGraphCanvas globe, focus and design-rule pins", () => {
     expect(source).toContain("let globeOn = $state(globeChoice);");
     expect(source).toContain("const globeActive = $derived(globeOn && globeAvailable);");
     // The sphere layout runs only while the globe is showing.
-    expect(source).toMatch(/unitPoints = \$derived\.by\(\(\) => globeActive \? layoutOnSphere\(model\) : \[\]\)/);
+    expect(source).toMatch(
+      /unitPoints = \$derived\.by\(\(\) => globeActive \? layoutOnSphere\(model\) : \[\]\)/,
+    );
   });
 
   it("rotates on drag and arrow keys, faces the focused node, and jumps under reduced motion", () => {
@@ -249,12 +303,16 @@ describe("CodeGraphCanvas globe, focus and design-rule pins", () => {
 
   it("carries no colour literals, uppercase tracking labels or off-scale weights", () => {
     expect(source).not.toMatch(/#[0-9a-fA-F]{3,8}\b/);
-    expect(source).not.toMatch(/text-transform:\s*uppercase|letter-spacing|font-weight:\s*(?:550|650)/);
+    expect(source).not.toMatch(
+      /text-transform:\s*uppercase|letter-spacing|font-weight:\s*(?:550|650)/,
+    );
     expect(source).not.toContain("DEPENDENCY MAP");
     expect(source).not.toContain("Code graph canvas");
     expect(source).not.toContain("Loading graph");
     expect(source).toContain("<Skeleton");
-    expect(source).not.toMatch(/\.(?:map-button|community-chip|language-swatch|fit-button|map-search)\b/);
+    expect(source).not.toMatch(
+      /\.(?:map-button|community-chip|language-swatch|fit-button|map-search)\b/,
+    );
   });
 
   it("shows path context for repeated names without changing ids", () => {
@@ -272,6 +330,8 @@ describe("CodeGraphCanvas About hint", () => {
     expect(tag).toContain(`title="${about}"`);
     expect(tag).toContain('type="button"');
     expect(tag).toContain(`aria-label="About this view: ${about}"`);
-    expect(render(CodeGraphCanvas, { props: { load: null } }).body).not.toContain("code-graph-about");
+    expect(render(CodeGraphCanvas, { props: { load: null } }).body).not.toContain(
+      "code-graph-about",
+    );
   });
 });

@@ -20,17 +20,35 @@
     onRefresh: () => void;
     onClose: () => void;
   }
-  let { result, loading, error, priority, onPriority, onOpen, onRefresh, onClose }: Props = $props();
+  let { result, loading, error, priority, onPriority, onOpen, onRefresh, onClose }: Props =
+    $props();
 
-  const left = $derived(result ? result.excluded.in_progress + result.excluded.review + result.excluded.duplicate + result.excluded.blocked + result.excluded.unread + result.excluded.filtered : 0);
-  const partial = $derived(result !== null && (!result.board.complete || result.board.unhydrated > 0));
-  const blockedHidden = $derived(result ? Math.max(0, result.excluded.blocked - result.blocked.length) : 0);
+  const left = $derived(
+    result
+      ? result.excluded.in_progress +
+          result.excluded.review +
+          result.excluded.duplicate +
+          result.excluded.blocked +
+          result.excluded.unread +
+          result.excluded.filtered
+      : 0,
+  );
+  const partial = $derived(
+    result !== null && (!result.board.complete || result.board.unhydrated > 0),
+  );
+  const blockedHidden = $derived(
+    result ? Math.max(0, result.excluded.blocked - result.blocked.length) : 0,
+  );
   /** One line per open task whose links were not read, and one for a read a bound cut: either can hide a blocker. */
   const partialNote = $derived.by(() => {
     if (!result) return "";
     const notes: string[] = [];
-    if (result.board.unhydrated > 0) notes.push(`${result.board.unhydrated} open tasks' links couldn't be read, so a task here may be blocked by one of them`);
-    if (!result.board.complete && result.board.unhydrated === 0) notes.push(`only ${result.board.scanned} tasks were read`);
+    if (result.board.unhydrated > 0)
+      notes.push(
+        `${result.board.unhydrated} open tasks' links couldn't be read, so a task here may be blocked by one of them`,
+      );
+    if (!result.board.complete && result.board.unhydrated === 0)
+      notes.push(`only ${result.board.scanned} tasks were read`);
     return notes.join("; ");
   });
   function choose(event: Event) {

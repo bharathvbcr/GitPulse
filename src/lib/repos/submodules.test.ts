@@ -18,12 +18,7 @@ import {
   type SubmoduleState,
 } from "./submodules";
 
-const ALL_STATES: SubmoduleState[] = [
-  "Uninitialized",
-  "UpToDate",
-  "CommitDiffers",
-  "Conflicted",
-];
+const ALL_STATES: SubmoduleState[] = ["Uninitialized", "UpToDate", "CommitDiffers", "Conflicted"];
 
 function sub(extra: Partial<SubmoduleInfo> = {}): SubmoduleInfo {
   return {
@@ -136,15 +131,23 @@ describe("change consequences", () => {
 
   it("treats deinit as destructive and says what is lost", () => {
     expect(isDestructiveSubmoduleChange({ kind: "deinit", path: "x", force: false })).toBe(true);
-    expect(isDestructiveSubmoduleChange({ kind: "update", path: null, recursive: false })).toBe(false);
-    expect(isDestructiveSubmoduleChange({ kind: "sync", path: null, recursive: false })).toBe(false);
+    expect(isDestructiveSubmoduleChange({ kind: "update", path: null, recursive: false })).toBe(
+      false,
+    );
+    expect(isDestructiveSubmoduleChange({ kind: "sync", path: null, recursive: false })).toBe(
+      false,
+    );
     const text = submoduleChangeConsequence({ kind: "deinit", path: "vendor/lib", force: true });
     expect(text).toContain("Uncommitted changes inside it are lost");
     expect(text).toContain("vendor/lib");
   });
 
   it("distinguishes updating one submodule from updating all of them", () => {
-    const one = submoduleChangeConsequence({ kind: "update", path: "vendor/lib", recursive: false });
+    const one = submoduleChangeConsequence({
+      kind: "update",
+      path: "vendor/lib",
+      recursive: false,
+    });
     const all = submoduleChangeConsequence({ kind: "update", path: null, recursive: false });
     expect(one).toContain("this submodule");
     expect(all).toContain("every submodule");

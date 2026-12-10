@@ -6,27 +6,14 @@
  * Zero Svelte, DOM, or Tauri imports.
  */
 
-import type {
-  ApprovalChannel,
-  CapabilitySet,
-  SubagentSummary,
-} from "../protocol/types";
+import type { ApprovalChannel, CapabilitySet, SubagentSummary } from "../protocol/types";
 import {
   defaultCapabilitiesForHarness,
   describeControlCapabilities,
   type CapabilityBadge,
 } from "./capabilities";
-import {
-  identityKey,
-  nearestContaining,
-  plural,
-  type PathIdentityOptions,
-} from "./paths";
-import {
-  agentKind,
-  asksForReader,
-  type SessionAttentionUrgency,
-} from "./vocabulary";
+import { identityKey, nearestContaining, plural, type PathIdentityOptions } from "./paths";
+import { agentKind, asksForReader, type SessionAttentionUrgency } from "./vocabulary";
 
 export const MAX_AGENT_REPOS = 64;
 export const MAX_AGENT_ROWS = 400;
@@ -40,13 +27,7 @@ export const AGENT_COLUMNS = [
 ] as const;
 
 export type AgentColumnKey = (typeof AGENT_COLUMNS)[number]["key"];
-export type AgentFilter =
-  | "all"
-  | "attention"
-  | "notifications"
-  | "gaps"
-  | "live"
-  | "parallel";
+export type AgentFilter = "all" | "attention" | "notifications" | "gaps" | "live" | "parallel";
 
 export function isAgentFilter(value: unknown): value is AgentFilter {
   return (
@@ -79,9 +60,7 @@ export const ATTENTION_REASONS = [
 
 export type AttentionReason = (typeof ATTENTION_REASONS)[number];
 
-const ATTENTION_RANK = new Map(
-  ATTENTION_REASONS.map((reason, index) => [reason, index]),
-);
+const ATTENTION_RANK = new Map(ATTENTION_REASONS.map((reason, index) => [reason, index]));
 
 const FILTER_ATTENTION = new Set<AttentionReason>([
   "needs-you",
@@ -103,11 +82,7 @@ export const NOTIFICATION_REASONS = new Set<AttentionReason>([
   "notice",
 ]);
 
-export const UNREAD_REASONS = new Set<AttentionReason>([
-  "unscanned",
-  "unprobed",
-  "unmeasured",
-]);
+export const UNREAD_REASONS = new Set<AttentionReason>(["unscanned", "unprobed", "unmeasured"]);
 
 const REASON_LABEL: Record<AttentionReason, string> = {
   "needs-you": "Needs you",
@@ -418,8 +393,11 @@ const LIVE_DETAIL = "A process this window started.";
 const EXITED_DETAIL = "A process this window started. It has exited.";
 
 function clean(value: string, max = MAX_TEXT): string {
-  // biome-ignore lint/suspicious/noControlCharactersInRegex: intentional control-character/ANSI pattern
-  const text = value.replace(/[\u0000-\u001f\u007f]/g, " ").replace(/\s+/g, " ").trim();
+  const text = value
+    // biome-ignore lint/suspicious/noControlCharactersInRegex: intentional control-character/ANSI pattern
+    .replace(/[\u0000-\u001f\u007f]/g, " ")
+    .replace(/\s+/g, " ")
+    .trim();
   if (text.length <= max) return text;
   return `${text.slice(0, max - 1)}…`;
 }
@@ -428,10 +406,7 @@ function keyOf(path: string, paths: PathIdentityOptions): string {
   return identityKey(path, paths) || path;
 }
 
-function knownCwd(
-  terminal: { cwd: string | null },
-  paths?: PathIdentityOptions,
-): string | null {
+function knownCwd(terminal: { cwd: string | null }, paths?: PathIdentityOptions): string | null {
   const cwd = terminal.cwd?.trim() ?? "";
   if (!cwd) return null;
   if (paths && !identityKey(cwd, paths)) return null;
@@ -487,16 +462,10 @@ function checkoutLabel(item: PlaneWorktreeSummary): string {
 }
 
 function orderReasons(reasons: Set<AttentionReason>): AttentionReason[] {
-  return [...reasons].sort(
-    (a, b) => (ATTENTION_RANK.get(a) ?? 99) - (ATTENTION_RANK.get(b) ?? 99),
-  );
+  return [...reasons].sort((a, b) => (ATTENTION_RANK.get(a) ?? 99) - (ATTENTION_RANK.get(b) ?? 99));
 }
 
-const TERMINAL_EVENT_REASONS = new Set<AttentionReason>([
-  "needs-you",
-  "error",
-  "finished",
-]);
+const TERMINAL_EVENT_REASONS = new Set<AttentionReason>(["needs-you", "error", "finished"]);
 
 function attentionText(reasons: readonly AttentionReason[]): string {
   if (reasons.length === 0) return "";
@@ -522,9 +491,7 @@ function wantsAttention(reasons: readonly AttentionReason[]): boolean {
 }
 
 function asksForAttention(reasons: readonly AttentionReason[]): boolean {
-  return reasons.some(
-    (reason) => FILTER_ATTENTION.has(reason) && !UNREAD_REASONS.has(reason),
-  );
+  return reasons.some((reason) => FILTER_ATTENTION.has(reason) && !UNREAD_REASONS.has(reason));
 }
 
 function urgentRank(reasons: readonly AttentionReason[]): number {
@@ -541,10 +508,7 @@ function probeRank(item: PlaneProbe): number {
   return 0;
 }
 
-function collapseProbes(
-  probes: readonly PlaneProbe[],
-  paths: PathIdentityOptions,
-): PlaneProbe[] {
+function collapseProbes(probes: readonly PlaneProbe[], paths: PathIdentityOptions): PlaneProbe[] {
   const by = new Map<string, PlaneProbe>();
   const order: string[] = [];
   for (const probe of probes) {
@@ -565,12 +529,7 @@ function collisionPaths(
   paths: PathIdentityOptions,
 ): Set<string> | null {
   const facet = snapshot.collisions;
-  if (
-    !facet.ok ||
-    facet.unscanned_worktrees > 0 ||
-    facet.failed_worktrees > 0 ||
-    facet.truncated
-  ) {
+  if (!facet.ok || facet.unscanned_worktrees > 0 || facet.failed_worktrees > 0 || facet.truncated) {
     return null;
   }
   const found = new Set<string>();
@@ -598,10 +557,7 @@ function checkoutReasons(
   return reasons;
 }
 
-function terminalReasons(
-  terminal: PlaneTerminal,
-  bellAsks: boolean,
-): AttentionReason[] {
+function terminalReasons(terminal: PlaneTerminal, bellAsks: boolean): AttentionReason[] {
   if (terminal.attention === "needs-you") {
     if (
       terminal.attentionUrgency === "informational" ||
@@ -621,9 +577,7 @@ function terminalReasons(
     return [];
   }
   if (terminal.attention === "finished") {
-    return terminal.attentionEvent === "idle_prompt"
-      ? ["idle-waiting"]
-      : ["finished"];
+    return terminal.attentionEvent === "idle_prompt" ? ["idle-waiting"] : ["finished"];
   }
   return [];
 }
@@ -647,9 +601,7 @@ function taskReasons(task: PlaneTask, bellAsks: boolean): AttentionReason[] {
 function keepTerminal(terminal: PlaneTerminal, bellAsks: boolean): boolean {
   if (!terminal.key) return false;
   if (LIVE_STATUS.has(terminal.status)) return true;
-  return terminalReasons(terminal, bellAsks).some(
-    (reason) => !NOTIFICATION_REASONS.has(reason),
-  );
+  return terminalReasons(terminal, bellAsks).some((reason) => !NOTIFICATION_REASONS.has(reason));
 }
 
 function deriveTerminalUrgency(
@@ -698,12 +650,8 @@ function attach(draft: Draft, terminal: PlaneTerminal, bellAsks: boolean): void 
     draft.attentionUrgency = deriveTerminalUrgency(terminal, bellAsks);
     draft.attentionEvent = terminal.attentionEvent ?? null;
     draft.attentionChannel = terminal.attentionChannel ?? null;
-    draft.attentionLabel = terminal.attentionLabel
-      ? clean(terminal.attentionLabel, 80)
-      : null;
-    draft.attentionDetail = terminal.attentionDetail
-      ? clean(terminal.attentionDetail, 240)
-      : null;
+    draft.attentionLabel = terminal.attentionLabel ? clean(terminal.attentionLabel, 80) : null;
+    draft.attentionDetail = terminal.attentionDetail ? clean(terminal.attentionDetail, 240) : null;
     draft.attentionAt =
       typeof terminal.attentionAt === "number" &&
       Number.isFinite(terminal.attentionAt) &&
@@ -784,8 +732,7 @@ function fromTerminal(
 ): Draft {
   const where = cwd ?? terminal.repoPath;
   const place = nearestContaining(places, where, paths);
-  const family =
-    place?.family ?? nearestContaining(places, terminal.repoPath, paths)?.family;
+  const family = place?.family ?? nearestContaining(places, terminal.repoPath, paths)?.family;
   const kind = agentKind(where);
   const checkout = kind
     ? "Agent checkout"
@@ -850,11 +797,7 @@ function foldTask(draft: Draft, task: PlaneTask, bellAsks: boolean): void {
   }
   for (const reason of taskReasons(task, bellAsks)) {
     if (reason === "disconnected" && draft.liveKey !== null) continue;
-    if (
-      reason === "finished" &&
-      draft.liveKey !== null &&
-      draft.attention.has("idle-waiting")
-    ) {
+    if (reason === "finished" && draft.liveKey !== null && draft.attention.has("idle-waiting")) {
       continue;
     }
     draft.attention.add(reason);
@@ -874,8 +817,7 @@ function fromTask(
   const kind = clean(task.provider, 40);
   return {
     repoPath,
-    repoLabel:
-      family?.repoLabel || (repoPath ? clean(repoPath, 80) : "Repository not resolved"),
+    repoLabel: family?.repoLabel || (repoPath ? clean(repoPath, 80) : "Repository not resolved"),
     kind,
     launcher: kind || null,
     session: clean(task.title, 80),
@@ -884,8 +826,7 @@ function fromTask(
     checkoutPath: task.cwd || null,
     origin: "task",
     presence: "missing",
-    presenceDetail:
-      "The workbench has this run, and no terminal in this window is attached to it.",
+    presenceDetail: "The workbench has this run, and no terminal in this window is attached to it.",
     attention: new Set(taskReasons(task, bellAsks)),
     terminalPrimaryReason: null,
     attentionUrgency: null,
@@ -913,9 +854,7 @@ function fromTask(
 }
 
 function completeRead(snapshot: PlaneInsightsSnapshot): boolean {
-  return (
-    snapshot.agents.ok && !snapshot.agents.truncated && !snapshot.worktrees.truncated
-  );
+  return snapshot.agents.ok && !snapshot.agents.truncated && !snapshot.worktrees.truncated;
 }
 
 const EMPTY_ROLLUP: AgentRollup = Object.freeze({
@@ -948,9 +887,7 @@ interface LiveProcess {
 
 const MAX_LINEAGE = 32;
 
-function collectProcesses(
-  snapshots: readonly PlaneInsightsSnapshot[],
-): Map<number, LiveProcess> {
+function collectProcesses(snapshots: readonly PlaneInsightsSnapshot[]): Map<number, LiveProcess> {
   const found = new Map<number, LiveProcess>();
   for (const snapshot of snapshots) {
     for (const worktree of snapshot.agents.live.worktrees) {
@@ -1010,11 +947,7 @@ function subagentRow(id: string, sub: SubagentSummary, above: AgentRow): AgentRo
     attention,
     attentionLabel: attentionText(attention),
     attentionUrgency:
-      attention[0] === "needs-you"
-        ? "blocking"
-        : attention[0] === "error"
-          ? "error"
-          : null,
+      attention[0] === "needs-you" ? "blocking" : attention[0] === "error" ? "error" : null,
     attentionEvent: null,
     attentionChannel: null,
     attentionDetail: sub.label ?? null,
@@ -1119,10 +1052,7 @@ function placeSessions(
     return row && kept.has(row) ? row : null;
   };
   const made = new Map<number, AgentRow | null>();
-  const containerOf = (
-    process: LiveProcess,
-    trail: Set<number>,
-  ): AgentRow | null => {
+  const containerOf = (process: LiveProcess, trail: Set<number>): AgentRow | null => {
     const memo = made.get(process.pid);
     if (memo !== undefined) return memo;
     if (process.parentPid === null) return ownerOf(process);
@@ -1197,8 +1127,7 @@ function settleRollups(row: AgentRow): AgentRollup {
     unobserved += (child.attentionObserved ? 0 : 1) + below.unobserved;
     subagents += (child.origin === "subagent" ? 1 : 0) + below.subagents;
     liveSubagents +=
-      (child.origin === "subagent" && child.presence === "live" ? 1 : 0) +
-      below.liveSubagents;
+      (child.origin === "subagent" && child.presence === "live" ? 1 : 0) + below.liveSubagents;
     for (const reason of child.attention) if (asks(reason)) reasons.add(reason);
     for (const reason of below.attention) reasons.add(reason);
   }
@@ -1265,10 +1194,7 @@ export function projectAgentPlane(input: PlaneInput): AgentPlane {
         repoPath: probe.path,
         label,
         kind: "failed",
-        reason: clean(
-          snapshot.worktrees.error || "Worktrees couldn't be listed.",
-          240,
-        ),
+        reason: clean(snapshot.worktrees.error || "Worktrees couldn't be listed.", 240),
       });
       continue;
     }
@@ -1294,8 +1220,7 @@ export function projectAgentPlane(input: PlaneInput): AgentPlane {
 
   for (const [familyKey, entries] of members) {
     const named =
-      entries.find((entry) => keyOf(entry.probe.path, paths) === familyKey) ??
-      entries[0];
+      entries.find((entry) => keyOf(entry.probe.path, paths) === familyKey) ?? entries[0];
     const complete = entries.filter((entry) => completeRead(entry.snapshot));
     const counted = entries.filter((entry) => entry.snapshot.agents.ok);
     const family: Family = {
@@ -1323,8 +1248,7 @@ export function projectAgentPlane(input: PlaneInput): AgentPlane {
         repoPath: family.repoPath,
         label: family.repoLabel,
         kind: "partial",
-        reason:
-          "The worktree list was capped. Session counts for this repository are a floor.",
+        reason: "The worktree list was capped. Session counts for this repository are a floor.",
       });
     }
     let collisions: Set<string> | null = null;
@@ -1339,10 +1263,7 @@ export function projectAgentPlane(input: PlaneInput): AgentPlane {
         kind: "partial",
         reason: named.snapshot.collisions.ok
           ? "Collision scan did not cover every worktree. An empty overlap list is not a clear one."
-          : clean(
-              named.snapshot.collisions.error || "Collisions couldn't be read.",
-              240,
-            ),
+          : clean(named.snapshot.collisions.error || "Collisions couldn't be read.", 240),
       });
     }
     for (const entry of entries) {
@@ -1378,10 +1299,7 @@ export function projectAgentPlane(input: PlaneInput): AgentPlane {
   for (const terminal of input.terminals) {
     if (!keepTerminal(terminal, bellAsks) || !terminalInScope(terminal)) continue;
     const previous = chosen.get(terminal.key);
-    if (
-      !previous ||
-      (!LIVE_STATUS.has(previous.status) && LIVE_STATUS.has(terminal.status))
-    ) {
+    if (!previous || (!LIVE_STATUS.has(previous.status) && LIVE_STATUS.has(terminal.status))) {
       chosen.set(terminal.key, terminal);
     }
   }
@@ -1487,30 +1405,19 @@ export function projectAgentPlane(input: PlaneInput): AgentPlane {
 
   const attemptRows = new Map<string, Draft>();
   for (const draft of drafts) {
-    if (
-      draft.taskRunId &&
-      draft.runRole !== "continuation" &&
-      !attemptRows.has(draft.taskRunId)
-    ) {
+    if (draft.taskRunId && draft.runRole !== "continuation" && !attemptRows.has(draft.taskRunId)) {
       attemptRows.set(draft.taskRunId, draft);
     }
   }
   for (const draft of drafts) {
-    if (
-      draft.runRole !== "continuation" ||
-      draft.origin !== "terminal" ||
-      !draft.taskRunId
-    ) {
+    if (draft.runRole !== "continuation" || draft.origin !== "terminal" || !draft.taskRunId) {
       continue;
     }
     const host = attemptRows.get(draft.taskRunId);
     if (host && host !== draft) draft.parent = host;
   }
 
-  const groups = new Map<
-    string,
-    { size: number; disk: number | null; floor: boolean }
-  >();
+  const groups = new Map<string, { size: number; disk: number | null; floor: boolean }>();
   const groupKeys = drafts.map((draft, index) =>
     draft.repoPath ? keyOf(draft.repoPath, paths) : `\u0000${index}`,
   );
@@ -1538,10 +1445,8 @@ export function projectAgentPlane(input: PlaneInput): AgentPlane {
 
   drafts.forEach((draft, index) => {
     const group = groups.get(groupKeys[index])!;
-    const parallelFloor =
-      group.floor || (group.disk !== null && group.disk > group.size);
-    const parallelCount =
-      group.disk === null ? group.size : Math.max(group.size, group.disk);
+    const parallelFloor = group.floor || (group.disk !== null && group.disk > group.size);
+    const parallelCount = group.disk === null ? group.size : Math.max(group.size, group.disk);
     if (parallelFloor) sessionsAreFloor = true;
     const attention = orderReasons(draft.attention);
     if (asksForAttention(attention)) needing += 1;
@@ -1652,15 +1557,7 @@ export function projectAgentPlane(input: PlaneInput): AgentPlane {
 
   const lineage = collectProcesses(readProbes.map((entry) => entry.snapshot));
   countOutsideSessions(lineage, checkouts, rowOf, kept, paths);
-  const placed = placeSessions(
-    lineage,
-    rows,
-    draftOf,
-    checkouts,
-    rowOf,
-    paths,
-    used,
-  );
+  const placed = placeSessions(lineage, rows, draftOf, checkouts, rowOf, paths, used);
   if (placed.unplaced > 0) {
     gaps.push({
       repoPath: "",
@@ -1716,18 +1613,12 @@ function matchesAgentFilter(row: AgentRow, filter: AgentFilter): boolean {
   }
 }
 
-export function applyAgentFilter(
-  rows: readonly AgentRow[],
-  filter: AgentFilter,
-): AgentRow[] {
+export function applyAgentFilter(rows: readonly AgentRow[], filter: AgentFilter): AgentRow[] {
   if (filter === "all") return [...rows];
   return rows.filter((row) => matchesAgentFilter(row, filter));
 }
 
-export function applyAgentTree(
-  roots: readonly AgentRow[],
-  filter: AgentFilter,
-): AgentRow[] {
+export function applyAgentTree(roots: readonly AgentRow[], filter: AgentFilter): AgentRow[] {
   if (filter === "all") return [...roots];
   const keeps = (row: AgentRow): boolean =>
     matchesAgentFilter(row, filter) || row.children.some(keeps);
@@ -1781,17 +1672,14 @@ export function rollupSummary(row: AgentRow): {
   presence: string;
   attention: string;
 } {
-  const { descendants, live, attention, unobserved, subagents, liveSubagents } =
-    row.rollup;
+  const { descendants, live, attention, unobserved, subagents, liveSubagents } = row.rollup;
   if (descendants === 0) return { presence: "", attention: "" };
   const parts: string[] = [];
   if (attention.length > 0) parts.push(`Under it: ${attentionText(attention)}`);
   if (unobserved > 0) parts.push(`${unobserved} not observed`);
   const presenceParts = [`${live} of ${plural(descendants, "nested row", "nested rows")} live`];
   if (subagents > 0) {
-    presenceParts.push(
-      `${liveSubagents}/${plural(subagents, "sub-agent", "sub-agents")} active`,
-    );
+    presenceParts.push(`${liveSubagents}/${plural(subagents, "sub-agent", "sub-agents")} active`);
   }
   return {
     presence: presenceParts.join(" · "),
@@ -1809,8 +1697,7 @@ export function scopeToRepository(
   return rows.filter(
     (row) =>
       (row.repoPath !== "" && identityKey(row.repoPath, paths) === key) ||
-      (row.checkoutPath !== null &&
-        identityKey(row.checkoutPath, paths) === key),
+      (row.checkoutPath !== null && identityKey(row.checkoutPath, paths) === key),
   );
 }
 

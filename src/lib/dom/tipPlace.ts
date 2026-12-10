@@ -106,11 +106,15 @@ export function placeTooltipBubble(
 
   let side: TipSide;
   if (prefer === "above" ? fitsAbove : fitsBelow) side = prefer;
-  else if (prefer === "above" ? fitsBelow : fitsAbove) side = prefer === "above" ? "below" : "above";
+  else if (prefer === "above" ? fitsBelow : fitsAbove)
+    side = prefer === "above" ? "below" : "above";
   else side = ay > vh - (ay + ah) ? "above" : "below";
 
   const rawTop = side === "above" ? aboveTop : belowTop;
-  const top = Math.min(Math.max(MARGIN, finite(rawTop, MARGIN)), Number.isFinite(maxTop) ? maxTop : MARGIN);
+  const top = Math.min(
+    Math.max(MARGIN, finite(rawTop, MARGIN)),
+    Number.isFinite(maxTop) ? maxTop : MARGIN,
+  );
 
   return {
     left: Number.isFinite(left) ? left : MARGIN,
@@ -125,7 +129,9 @@ export function tipCoversAnchor(
   anchor: TipRect,
   bubble: { width: number; height: number },
 ): boolean {
-  const vertical = placed.top < anchor.top + anchor.height && placed.top + bubble.height > anchor.top;
-  const horizontal = placed.left < anchor.left + anchor.width && placed.left + bubble.width > anchor.left;
+  const vertical =
+    placed.top < anchor.top + anchor.height && placed.top + bubble.height > anchor.top;
+  const horizontal =
+    placed.left < anchor.left + anchor.width && placed.left + bubble.width > anchor.left;
   return vertical && horizontal;
 }

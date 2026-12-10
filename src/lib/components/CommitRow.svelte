@@ -1,11 +1,7 @@
 <script lang="ts">
   import type { VisualCommitRow } from "../canvas/GraphRenderer";
   import { getBranchColor } from "../canvas/Palette";
-  import {
-    formatTimestamp,
-    timestampTitle,
-    type TimestampStyle,
-  } from "../ui/timestampStyle";
+  import { formatTimestamp, timestampTitle, type TimestampStyle } from "../ui/timestampStyle";
   import AuthorAvatar from "../authors/AuthorAvatar.svelte";
   import { isKeyboardFocus } from "../dom/focusVisibility";
   import {
@@ -246,7 +242,9 @@
   }
   /** Ref chips the strip moved off its one visible line (see wrappedChildren). */
   let wrappedRefs = $state(0);
-  const hiddenRefs = $derived(wrappedRefs > 0 ? refs.slice(Math.max(0, refs.length - wrappedRefs)) : []);
+  const hiddenRefs = $derived(
+    wrappedRefs > 0 ? refs.slice(Math.max(0, refs.length - wrappedRefs)) : [],
+  );
 </script>
 
 <div

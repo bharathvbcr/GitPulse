@@ -23,7 +23,24 @@
     type EnhancementSummary,
     type Task,
   } from "../workbench/client";
-  import { acceptEnhancementInput, assistEngineName, draftingKind, draftingVerb, enhancementApplyBlock, enhancementOptionLabel, runAppleEnhancement, startQuickEnhance, DEFAULT_ASSIST_ENGINE, ENHANCEMENT_STATE_LABELS, EnhancementAction, appendedHistory, enhancementMoved, liveEnhancement, refreshedHistory, type AssistEngine } from "../workbench/taskEnhance";
+  import {
+    acceptEnhancementInput,
+    assistEngineName,
+    draftingKind,
+    draftingVerb,
+    enhancementApplyBlock,
+    enhancementOptionLabel,
+    runAppleEnhancement,
+    startQuickEnhance,
+    DEFAULT_ASSIST_ENGINE,
+    ENHANCEMENT_STATE_LABELS,
+    EnhancementAction,
+    appendedHistory,
+    enhancementMoved,
+    liveEnhancement,
+    refreshedHistory,
+    type AssistEngine,
+  } from "../workbench/taskEnhance";
   import { timestampFormat } from "../ui/timestampFormat";
   import {
     appleBadge,
@@ -243,7 +260,11 @@
   );
   /** Why the selected proposal cannot be applied here, or "" when it can. */
   const applyBlock = $derived(enhancementApplyBlock(proposal, task));
-  const liveAttempt = $derived(liveEnhancement(proposal, now) || liveEnhancement(latestActive, now) || entries.some((entry) => liveEnhancement(entry, now)));
+  const liveAttempt = $derived(
+    liveEnhancement(proposal, now) ||
+      liveEnhancement(latestActive, now) ||
+      entries.some((entry) => liveEnhancement(entry, now)),
+  );
   const stale = $derived(Boolean(proposal && task && proposal.source_revision !== task.revision));
   const ready = $derived(proposal?.state === "ready");
   /**
@@ -253,39 +274,62 @@
    * act on, so the review prints this instead of only greying out.
    */
   const acceptBlock = $derived(
-    dirty ? "Save or discard your edits before accepting a suggestion."
-      : stale ? "This suggestion is for an older task revision. Ask again to apply it."
-      : "",
+    dirty
+      ? "Save or discard your edits before accepting a suggestion."
+      : stale
+        ? "This suggestion is for an older task revision. Ask again to apply it."
+        : "",
   );
   const gate = $derived(canAskManvi({ title, description, repository_ids: repositoryIds }, notes));
-  const manviGate = $derived(canQuickEnhance({ locked_fields: lockedFields }, configuration, configurationError));
+  const manviGate = $derived(
+    canQuickEnhance({ locked_fields: lockedFields }, configuration, configurationError),
+  );
   const available = $derived(requested.filter((field) => !lockedFields.includes(field)));
   // Offered only where it could ever work: a build with the bridge linked in.
   // A picker whose second option is permanently "not in this build" teaches
   // the reader to ignore the picker.
   const appleOffered = $derived(Boolean(apple?.compiled));
-  const engine = $derived<AssistEngine>(requestedEngine === "apple" && appleReady(apple) ? "apple" : DEFAULT_ASSIST_ENGINE);
+  const engine = $derived<AssistEngine>(
+    requestedEngine === "apple" && appleReady(apple) ? "apple" : DEFAULT_ASSIST_ENGINE,
+  );
   const engineName = $derived(assistEngineName(engine));
   const appleRequest = $derived({
     fields: available as string[],
     notes,
     title,
     description,
-    context: appleContext({ kind: task?.kind, repositories: [...repositoryNames], labels: task?.labels ?? [] }),
+    context: appleContext({
+      kind: task?.kind,
+      repositories: [...repositoryNames],
+      labels: task?.labels ?? [],
+    }),
   });
   const appleAsk = $derived(appleGate(apple, appleRequest));
   // One derivation: the verb below and the `kind` the request carries are the
   // same value rendered two ways, so the button cannot promise an operation
   // other than the one that runs.
   const askKind = $derived(draftingKind({ notes, title, description }));
-  const askLabel = $derived(busy || preparing
-    ? (quick ? "Enhancing…" : `Asking ${engineName}…`)
-    : `${draftingVerb(askKind, quick)} with ${engineName}`);
+  const askLabel = $derived(
+    busy || preparing
+      ? quick
+        ? "Enhancing…"
+        : `Asking ${engineName}…`
+      : `${draftingVerb(askKind, quick)} with ${engineName}`,
+  );
   const selectionSummary = $derived(liveSelection ? describeSelection(liveSelection) : "");
-  const confirmedModel = $derived(configuration?.model_source === "env" && configuration.model.trim()
-    ? (liveSelection ? describeSelection({ ...liveSelection, model: configuration.model }) : `${configuration.provider} / ${configuration.model}`)
-    : selectionSummary);
-  const manviReady = $derived(!configPending && Boolean(liveSelection) && Boolean(configuration?.provider.trim() && configuration?.model.trim()) && !configurationError);
+  const confirmedModel = $derived(
+    configuration?.model_source === "env" && configuration.model.trim()
+      ? liveSelection
+        ? describeSelection({ ...liveSelection, model: configuration.model })
+        : `${configuration.provider} / ${configuration.model}`
+      : selectionSummary,
+  );
+  const manviReady = $derived(
+    !configPending &&
+      Boolean(liveSelection) &&
+      Boolean(configuration?.provider.trim() && configuration?.model.trim()) &&
+      !configurationError,
+  );
   const fieldReason = $derived(
     lockedFields.includes("title") && lockedFields.includes("description")
       ? "Title and description are locked"
@@ -301,8 +345,21 @@
   );
   const askDisabled = $derived(
     engine === "apple"
-      ? disabled || acting || liveAttempt || available.length === 0 || Boolean(gate) || !appleAsk.ok || !manviGate.ok
-      : disabled || acting || liveAttempt || configPending || available.length === 0 || Boolean(gate) || !manviReady || !manviGate.ok,
+      ? disabled ||
+          acting ||
+          liveAttempt ||
+          available.length === 0 ||
+          Boolean(gate) ||
+          !appleAsk.ok ||
+          !manviGate.ok
+      : disabled ||
+          acting ||
+          liveAttempt ||
+          configPending ||
+          available.length === 0 ||
+          Boolean(gate) ||
+          !manviReady ||
+          !manviGate.ok,
   );
   /**
    * No model is there to draft with: Manvi has no provider and model (its
@@ -314,12 +371,22 @@
    * notes too long), which is the same choice the Manvi side refuses.
    */
   const noModel = $derived(
-    !disabled && !acting && !liveAttempt
-      && (engine === "apple" ? apple !== null && apple.state !== "available" : !configPending && !manviReady),
+    !disabled &&
+      !acting &&
+      !liveAttempt &&
+      (engine === "apple"
+        ? apple !== null && apple.state !== "available"
+        : !configPending && !manviReady),
   );
-  const revisionDirty = $derived(proposal?.fields.some((field) => revisionDraft[field] !== proposal?.proposed[field]) ?? false);
-  const failureAdvice = $derived(proposal?.failure ? explainEnhancementFailure(proposal.failure) : null);
-  const expiredLive = $derived(Boolean(proposal && liveEnhancement(proposal, now) && now >= proposal.expires_at));
+  const revisionDirty = $derived(
+    proposal?.fields.some((field) => revisionDraft[field] !== proposal?.proposed[field]) ?? false,
+  );
+  const failureAdvice = $derived(
+    proposal?.failure ? explainEnhancementFailure(proposal.failure) : null,
+  );
+  const expiredLive = $derived(
+    Boolean(proposal && liveEnhancement(proposal, now) && now >= proposal.expires_at),
+  );
 
   /** "Couldn't <verb> <object>. <Reason>." for an error line. */
   function failure(verb: string, object: string, cause: unknown): string {
@@ -329,25 +396,44 @@
 
   function toggleField(field: EnhancementField, on: boolean) {
     if (acting || disabled || lockedFields.includes(field)) return;
-    requested = on ? [...new Set([...requested, field])] : requested.filter((value) => value !== field);
+    requested = on
+      ? [...new Set([...requested, field])]
+      : requested.filter((value) => value !== field);
   }
   function setLock(field: EnhancementField, on: boolean) {
     if (acting || disabled) return;
-    lockedFields = on ? [...new Set([...lockedFields, field])] : lockedFields.filter((value) => value !== field);
+    lockedFields = on
+      ? [...new Set([...lockedFields, field])]
+      : lockedFields.filter((value) => value !== field);
   }
   function toggleSelected(field: EnhancementField, checked: boolean) {
-    selected = checked ? [...new Set([...selected, field])] : selected.filter((value) => value !== field);
+    selected = checked
+      ? [...new Set([...selected, field])]
+      : selected.filter((value) => value !== field);
   }
 
   onMount(() => {
-    const unsub = harnessStore.subscribe(() => { harnessTick += 1; });
-    const update = () => { visible = !readBackgroundDocument(); now = Date.now() / 1000; };
+    const unsub = harnessStore.subscribe(() => {
+      harnessTick += 1;
+    });
+    const update = () => {
+      visible = !readBackgroundDocument();
+      now = Date.now() / 1000;
+    };
     update();
-    const unbindForeground = bindForegroundChanges(document, typeof window === "undefined" ? null : window, update);
+    const unbindForeground = bindForegroundChanges(
+      document,
+      typeof window === "undefined" ? null : window,
+      update,
+    );
     void loadConfig();
-    void appleIntelligenceStatus().then((status) => { if (!disposed) apple = status; });
+    void appleIntelligenceStatus().then((status) => {
+      if (!disposed) apple = status;
+    });
     if (task) void history();
-    const stopClock = createAdaptiveTimer(() => { now = Date.now() / 1000; }, 1000);
+    const stopClock = createAdaptiveTimer(() => {
+      now = Date.now() / 1000;
+    }, 1000);
     return () => {
       disposed = true;
       unsub();
@@ -358,24 +444,44 @@
     };
   });
 
-  $effect(() => { onBusy(controlsLocked); });
-  $effect(() => { onEditing(editing); });
-  $effect(() => { onEngine(engineName); });
-  $effect(() => { onFlash([...flash]); });
+  $effect(() => {
+    onBusy(controlsLocked);
+  });
+  $effect(() => {
+    onEditing(editing);
+  });
+  $effect(() => {
+    onEngine(engineName);
+  });
+  $effect(() => {
+    onFlash([...flash]);
+  });
   // Whether something is waiting to be reviewed. The sheet draws a dot on the
   // Task tab from this, so a reader sitting on Agent knows to come back.
-  $effect(() => { onReview(ready); });
-  $effect(() => { onStatus({ state: proposal?.state ?? null, uncertain: needsReconcile }); });
+  $effect(() => {
+    onReview(ready);
+  });
+  $effect(() => {
+    onStatus({ state: proposal?.state ?? null, uncertain: needsReconcile });
+  });
   $effect(() => {
     // Configuration belongs to the shared model selection. A picker change
     // must recover this editor without closing it or losing the draft.
     // A string, not the object: `liveSelection` is rebuilt on every store
     // tick, and only a change of provider, endpoint or model should reload.
     void (liveSelection ? JSON.stringify(selectionWire(liveSelection)) : "");
-    untrack(() => { void loadConfig(); });
+    untrack(() => {
+      void loadConfig();
+    });
   });
   $effect(() => {
-    if (quick && active) untrack(() => { if (!startRequest) { void loadConfig(); void history(); } });
+    if (quick && active)
+      untrack(() => {
+        if (!startRequest) {
+          void loadConfig();
+          void history();
+        }
+      });
   });
   $effect(() => {
     // `disabled` is part of the condition, not just of `startEnhancement`'s own
@@ -387,25 +493,41 @@
     // seam being closed, not a bug being patched.
     if (active && !disabled && startRequest > lastStart) {
       lastStart = startRequest;
-      untrack(() => { void startEnhancement(); });
+      untrack(() => {
+        void startEnhancement();
+      });
     }
   });
   $effect(() => {
     const worker = $automaticUpdates.status;
-    if (active && visible && !acting && !editing && worker && task) untrack(() => { void history(); });
+    if (active && visible && !acting && !editing && worker && task)
+      untrack(() => {
+        void history();
+      });
   });
   $effect(() => {
     if (!active || !proposal || !liveEnhancement(proposal)) return;
     const id = proposal.id;
-    return createAdaptiveTimer(() => { void poll(id); }, 1000);
+    return createAdaptiveTimer(() => {
+      void poll(id);
+    }, 1000);
   });
   // A live attempt the review is not on — the reader picked an older one —
   // is still followed, through the history read, so the picker's states and
   // the one-live-attempt guard stay true while it runs.
   $effect(() => {
-    if (!active || !visible || !latestActive || !liveEnhancement(latestActive) || latestActive.id === proposal?.id) return;
+    if (
+      !active ||
+      !visible ||
+      !latestActive ||
+      !liveEnhancement(latestActive) ||
+      latestActive.id === proposal?.id
+    )
+      return;
     const id = latestActive.id;
-    return createAdaptiveTimer(() => { if (!acting && !editing) void follow(id); }, 2000);
+    return createAdaptiveTimer(() => {
+      if (!acting && !editing) void follow(id);
+    }, 2000);
   });
   /**
    * Read the model configuration, sharing one request between callers.
@@ -434,7 +556,9 @@
         const key = await readConfig();
         if (disposed || key === JSON.stringify(liveSelection)) return;
       }
-    })().finally(() => { configLoad = null; });
+    })().finally(() => {
+      configLoad = null;
+    });
     return configLoad;
   }
   async function readConfig(): Promise<string> {
@@ -446,7 +570,8 @@
       configuration = config;
       configurationError = null;
     } catch (cause) {
-      if (!disposed && selectionKey === JSON.stringify(liveSelection)) configurationError = failure("read", "the Manvi configuration", cause);
+      if (!disposed && selectionKey === JSON.stringify(liveSelection))
+        configurationError = failure("read", "the Manvi configuration", cause);
     } finally {
       if (!disposed) configPending = false;
     }
@@ -462,8 +587,10 @@
       // is what the picker lists, and the active attempt is what the review
       // should be on when the reader has not picked one, wherever it sits.
       const [result, active] = await Promise.all([
-        bounded(listEnhancements(id, append ? cursor ?? undefined : undefined)),
-        append ? Promise.resolve(latestActive) : bounded(latestEnhancement(id, ACTIVE_ENHANCEMENT_STATES)),
+        bounded(listEnhancements(id, append ? (cursor ?? undefined) : undefined)),
+        append
+          ? Promise.resolve(latestActive)
+          : bounded(latestEnhancement(id, ACTIVE_ENHANCEMENT_STATES)),
       ]);
       if (disposed) return;
       const loaded = { entries, cursor, extended: pagedPastFirst };
@@ -471,19 +598,35 @@
       // The picker must be able to name the attempt the review is on, so the
       // pages down to an older active attempt are loaded — bounded, and the
       // count line below still says how many of the total are listed.
-      for (let pages = 0; active && next.cursor && pages < MAX_HISTORY_CATCH_UP && !next.entries.some((entry) => entry.id === active.id); pages++) {
+      for (
+        let pages = 0;
+        active &&
+        next.cursor &&
+        pages < MAX_HISTORY_CATCH_UP &&
+        !next.entries.some((entry) => entry.id === active.id);
+        pages++
+      ) {
         next = appendedHistory(next, await bounded(listEnhancements(id, next.cursor)));
         if (disposed) return;
       }
-      entries = next.entries; cursor = next.cursor; pagedPastFirst = next.extended;
+      entries = next.entries;
+      cursor = next.cursor;
+      pagedPastFirst = next.extended;
       total = result.total;
       latestActive = active;
       const wanted = active?.id ?? result.items[0]?.id;
       // Follow the newest active attempt until the reader picks one: an older
       // review on screen must not hide a run that started since.
-      if (wanted && (!proposal || (!readerPicked && proposal.id !== wanted && !liveEnhancement(proposal)))) await choose(wanted);
-    } catch (cause) { if (!disposed) error = failure("read", "the suggestions", cause); }
-    finally { if (!disposed) historyLoading = false; }
+      if (
+        wanted &&
+        (!proposal || (!readerPicked && proposal.id !== wanted && !liveEnhancement(proposal)))
+      )
+        await choose(wanted);
+    } catch (cause) {
+      if (!disposed) error = failure("read", "the suggestions", cause);
+    } finally {
+      if (!disposed) historyLoading = false;
+    }
   }
 
   async function pick(id: string) {
@@ -495,7 +638,10 @@
     // The picker is disabled while locked, so this guard is now only reached
     // from `history()`'s auto-select. It stays because a swap mid-mutation
     // would strand the receipt the action is holding.
-    if (editing || acting) { selectedId = proposal?.id ?? ""; return; }
+    if (editing || acting) {
+      selectedId = proposal?.id ?? "";
+      return;
+    }
     const ticket = ++selecting;
     selectedId = id;
     selectPending = true;
@@ -512,7 +658,10 @@
       // Snap back to the revision actually on screen. A picker still naming an
       // entry it failed to load is the same lie as a review that never
       // changed: the control would say one thing and the diff below another.
-      if (!disposed && ticket === selecting) { selectPending = false; selectedId = proposal?.id ?? ""; }
+      if (!disposed && ticket === selecting) {
+        selectPending = false;
+        selectedId = proposal?.id ?? "";
+      }
     }
   }
 
@@ -522,7 +671,14 @@
     const ticket = epoch;
     try {
       const next = await bounded(getEnhancement(id));
-      if (disposed || ticket !== epoch || acting || proposal?.id !== id || next.revision < (proposal?.revision ?? 0)) return;
+      if (
+        disposed ||
+        ticket !== epoch ||
+        acting ||
+        proposal?.id !== id ||
+        next.revision < (proposal?.revision ?? 0)
+      )
+        return;
       error = "";
       // Nothing moved: keep the object on screen and skip the history read.
       if (!enhancementMoved(proposal, next)) return;
@@ -530,7 +686,9 @@
       if (task) void history();
     } catch (cause) {
       if (!disposed && ticket === epoch) error = failure("refresh", "the suggestion status", cause);
-    } finally { polling = false; }
+    } finally {
+      polling = false;
+    }
   }
 
   /**
@@ -547,13 +705,17 @@
     } catch {
       // Fall back to the read this tick used to make; it reports its own failure.
       if (!disposed) void history();
-    } finally { polling = false; }
+    } finally {
+      polling = false;
+    }
   }
 
   async function retry() {
     const pending = action.pending;
     if (!pending || busy || disabled) return;
-    busy = true; epoch++; error = "";
+    busy = true;
+    epoch++;
+    error = "";
     try {
       const result = await action.run(pending.method, pending.input, pending.taskID);
       if (disposed) return;
@@ -561,8 +723,14 @@
       if (result.task) onApplied(result.task);
       note = "Enhancement action confirmed.";
       if (task) await history();
-    } catch (cause) { if (!disposed) error = failure("confirm", "the action", cause); }
-    finally { if (!disposed) { needsReconcile = action.pending !== null; busy = false; } }
+    } catch (cause) {
+      if (!disposed) error = failure("confirm", "the action", cause);
+    } finally {
+      if (!disposed) {
+        needsReconcile = action.pending !== null;
+        busy = false;
+      }
+    }
   }
 
   async function startEnhancement() {
@@ -573,19 +741,28 @@
       await loadConfig();
       if (task) await history();
       readyConfig = Boolean(configuration && !configurationError);
-    } finally { preparing = false; }
+    } finally {
+      preparing = false;
+    }
     if (readyConfig && !disposed && active && !disabled && !liveAttempt) void generate();
   }
 
   async function generate() {
     if (askDisabled && !quick) {
-      error = gate ?? (engine === "apple" ? appleAsk.reason : fieldReason)
-        ?? (liveAttempt ? "A suggestion is already in progress." : `${engineName} cannot draft this task yet.`);
+      error =
+        gate ??
+        (engine === "apple" ? appleAsk.reason : fieldReason) ??
+        (liveAttempt
+          ? "A suggestion is already in progress."
+          : `${engineName} cannot draft this task yet.`);
       return;
     }
     if (quick && (liveAttempt || disabled || controlsLocked || !available.length || !task)) return;
     if (quick && engine !== "apple" && !manviReady) return;
-    busy = true; epoch++; error = ""; note = "";
+    busy = true;
+    epoch++;
+    error = "";
+    note = "";
     // Read before the draft is saved: saving consumes the notes into the
     // fields, which would turn an "extract from notes" request into an
     // "improve" with nothing in it — not what the button promised.
@@ -614,44 +791,65 @@
       // The filter is the store's states, not its clock: a pending proposal past its expiry no longer counts.
       if (existing && liveEnhancement(existing)) {
         const current = await bounded(getEnhancement(existing.id));
-        if (!disposed) { proposal = current; note = "A suggestion is already in progress."; await history(); }
+        if (!disposed) {
+          proposal = current;
+          note = "A suggestion is already in progress.";
+          await history();
+        }
         return;
       }
-      const result = engine === "apple"
-        ? await runAppleEnhancement(saved, available, {
-            kind: asked.kind,
-            notes: asked.notes,
-            title,
-            description,
-            context: appleContext({ kind: saved.kind, repositories: [...repositoryNames], labels: saved.labels }),
-          })
-        : (await startQuickEnhance(saved, available, configuration!, action)).proposal;
+      const result =
+        engine === "apple"
+          ? await runAppleEnhancement(saved, available, {
+              kind: asked.kind,
+              notes: asked.notes,
+              title,
+              description,
+              context: appleContext({
+                kind: saved.kind,
+                repositories: [...repositoryNames],
+                labels: saved.labels,
+              }),
+            })
+          : (await startQuickEnhance(saved, available, configuration!, action)).proposal;
       if (disposed) return;
       proposal = result;
       selected = result.fields.filter((field) => !lockedFields.includes(field));
-      const changed = result.state === "ready" && (
-        suggestionDiffers(title, result.proposed.title ?? "") ||
-        suggestionDiffers(description, result.proposed.description ?? "")
-      );
-      note = result.state === "ready"
-        ? (changed ? "Ready to review below." : `${engineName} kept your wording.`)
-        : `${engineName} is drafting title and description.`;
+      const changed =
+        result.state === "ready" &&
+        (suggestionDiffers(title, result.proposed.title ?? "") ||
+          suggestionDiffers(description, result.proposed.description ?? ""));
+      note =
+        result.state === "ready"
+          ? changed
+            ? "Ready to review below."
+            : `${engineName} kept your wording.`
+          : `${engineName} is drafting title and description.`;
       await history();
     } catch (cause) {
       if (!disposed) error = failure("draft", "the suggestion", cause);
     } finally {
-      if (!disposed) { needsReconcile = action.pending !== null; busy = false; }
+      if (!disposed) {
+        needsReconcile = action.pending !== null;
+        busy = false;
+      }
     }
   }
 
   function editSuggestion() {
     if (!proposal || proposal.state !== "ready" || disabled || acting) return;
-    selecting++; revisionDraft = { ...proposal.proposed }; editing = true;
+    selecting++;
+    revisionDraft = { ...proposal.proposed };
+    editing = true;
   }
 
   async function saveSuggestion() {
     if (!proposal || !revisionDirty) return;
-    const input: Record<string, unknown> = { id: proposal.id, request_id: newID(), expected_revision: proposal.revision };
+    const input: Record<string, unknown> = {
+      id: proposal.id,
+      request_id: newID(),
+      expected_revision: proposal.revision,
+    };
     for (const field of proposal.fields) {
       if (revisionDraft[field] !== proposal.proposed[field]) input[field] = revisionDraft[field];
     }
@@ -660,51 +858,93 @@
 
   async function mutate(method: EnhancementMutation, input: Record<string, unknown>) {
     if (busy || disabled || !task) return;
-    selecting++; busy = true; error = ""; note = "";
+    selecting++;
+    busy = true;
+    error = "";
+    note = "";
     try {
       const result = await action.run(method, input, task.id);
       if (disposed) return;
-      selecting++; proposal = result.proposal;
+      selecting++;
+      proposal = result.proposal;
       selected = proposal.fields.filter((field) => !lockedFields.includes(field));
-      if (method === "enhancements.revise") { editing = false; revisionDraft = {}; }
+      if (method === "enhancements.revise") {
+        editing = false;
+        revisionDraft = {};
+      }
       if (result.task) onApplied(result.task);
       needsReconcile = false;
       if (method === "enhancements.accept") {
         // What the store says was accepted, not what was asked for: the flash
         // is a claim about fields that actually changed, so it reads the
         // result rather than the request.
-        const changed = proposal.accepted_fields.filter((field) => field === "title" || field === "description");
-        note = changed.length === 1 ? `Saved the suggested ${changed[0]}.`
-          : changed.length ? "Saved the suggested title and description."
-          : labels[proposal.state];
+        const changed = proposal.accepted_fields.filter(
+          (field) => field === "title" || field === "description",
+        );
+        note =
+          changed.length === 1
+            ? `Saved the suggested ${changed[0]}.`
+            : changed.length
+              ? "Saved the suggested title and description."
+              : labels[proposal.state];
         flash = [...changed];
         if (flashTimer) clearTimeout(flashTimer);
-        flashTimer = setTimeout(() => { flash = []; }, 1600);
+        flashTimer = setTimeout(() => {
+          flash = [];
+        }, 1600);
       } else {
-        note = method === "enhancements.revise" ? "Suggestion saved. The task has not changed." : labels[proposal.state];
+        note =
+          method === "enhancements.revise"
+            ? "Suggestion saved. The task has not changed."
+            : labels[proposal.state];
       }
       await history();
-    } catch (cause) { if (!disposed) { error = failure(method === "enhancements.accept" ? "apply" : method === "enhancements.undo" ? "undo" : "update", "the suggestion", cause); needsReconcile = action.pending !== null; } }
-    finally { if (!disposed) busy = false; }
+    } catch (cause) {
+      if (!disposed) {
+        error = failure(
+          method === "enhancements.accept"
+            ? "apply"
+            : method === "enhancements.undo"
+              ? "undo"
+              : "update",
+          "the suggestion",
+          cause,
+        );
+        needsReconcile = action.pending !== null;
+      }
+    } finally {
+      if (!disposed) busy = false;
+    }
   }
 
   async function act(method: EnhancementMutation) {
     if (!proposal || !task) return;
-    const input: Record<string, unknown> = { id: proposal.id, request_id: newID(), expected_revision: proposal.revision };
-    if (method === "enhancements.accept" || method === "enhancements.undo") input.expected_task_revision = task.revision;
+    const input: Record<string, unknown> = {
+      id: proposal.id,
+      request_id: newID(),
+      expected_revision: proposal.revision,
+    };
+    if (method === "enhancements.accept" || method === "enhancements.undo")
+      input.expected_task_revision = task.revision;
     if (method === "enhancements.accept") {
       const accepted = acceptEnhancementInput(proposal, task, selected, String(input.request_id));
-      if (!accepted) { error = "This suggestion no longer matches the saved task. Request a fresh suggestion."; return; }
+      if (!accepted) {
+        error = "This suggestion no longer matches the saved task. Request a fresh suggestion.";
+        return;
+      }
       Object.assign(input, accepted);
     }
     if (method === "enhancements.recover") {
-      if (!await askConfirm({
-        title: "Release this expired run?",
-        message: "Its provider outcome is unknown. Starting again may make another model call.",
-        confirmLabel: "Release",
-        cancelLabel: "Keep waiting",
-        destructive: true,
-      })) return;
+      if (
+        !(await askConfirm({
+          title: "Release this expired run?",
+          message: "Its provider outcome is unknown. Starting again may make another model call.",
+          confirmLabel: "Release",
+          cancelLabel: "Keep waiting",
+          destructive: true,
+        }))
+      )
+        return;
       input.worker_id = proposal.worker_id;
       input.acknowledge_uncertain = true;
     }

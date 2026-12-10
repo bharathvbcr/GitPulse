@@ -135,7 +135,9 @@ export function formatOmissionSummary(omissions: Omissions): string[] {
     );
   }
   if (omissions.too_large > 0) {
-    notes.push(`${omissions.too_large} oversized file${omissions.too_large === 1 ? "" : "s"} skipped`);
+    notes.push(
+      `${omissions.too_large} oversized file${omissions.too_large === 1 ? "" : "s"} skipped`,
+    );
   }
   if (omissions.nested_repos > 0) {
     notes.push(
@@ -143,7 +145,9 @@ export function formatOmissionSummary(omissions: Omissions): string[] {
     );
   }
   if (omissions.tool_state > 0) {
-    notes.push(`${omissions.tool_state} tool-state file${omissions.tool_state === 1 ? "" : "s"} skipped`);
+    notes.push(
+      `${omissions.tool_state} tool-state file${omissions.tool_state === 1 ? "" : "s"} skipped`,
+    );
   }
   return notes;
 }
@@ -155,8 +159,14 @@ export function filterTurnCheckpoints(
   const needle = query.trim().toLowerCase();
   if (!needle) return [...entries];
   return entries.filter((entry) =>
-    [entry.label, entry.branch ?? "", entry.session_id ?? "", entry.id, entry.event ?? "", entry.commit]
-      .some((field) => field.toLowerCase().includes(needle)),
+    [
+      entry.label,
+      entry.branch ?? "",
+      entry.session_id ?? "",
+      entry.id,
+      entry.event ?? "",
+      entry.commit,
+    ].some((field) => field.toLowerCase().includes(needle)),
   );
 }
 

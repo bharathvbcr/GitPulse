@@ -8,8 +8,17 @@
  * (`viewportY` lines above the viewport), so a match at the very top of the
  * buffer is the one case the bar can still cover.
  */
-export function linesToClearOverlay(matchViewportRow: number, overlayRows: number, viewportY: number): number {
-  if (!Number.isFinite(matchViewportRow) || !Number.isFinite(overlayRows) || !Number.isFinite(viewportY)) return 0;
+export function linesToClearOverlay(
+  matchViewportRow: number,
+  overlayRows: number,
+  viewportY: number,
+): number {
+  if (
+    !Number.isFinite(matchViewportRow) ||
+    !Number.isFinite(overlayRows) ||
+    !Number.isFinite(viewportY)
+  )
+    return 0;
   if (matchViewportRow < 0 || matchViewportRow >= overlayRows) return 0;
   return Math.max(0, Math.min(Math.ceil(overlayRows - matchViewportRow), Math.floor(viewportY)));
 }

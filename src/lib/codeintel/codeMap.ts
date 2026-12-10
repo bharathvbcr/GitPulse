@@ -33,7 +33,10 @@ import {
   type CodeGraphModel,
   type LaidOutNode,
 } from "../../../src-tauri/vendored/devmap-query/assets/code-map/src/graphPayload";
-import type { GraphVizLink, GraphVizNode } from "../../../src-tauri/vendored/devmap-query/assets/code-map/src/types";
+import type {
+  GraphVizLink,
+  GraphVizNode,
+} from "../../../src-tauri/vendored/devmap-query/assets/code-map/src/types";
 
 export * from "../../../src-tauri/vendored/devmap-query/assets/code-map/src/areaTree";
 export * from "../../../src-tauri/vendored/devmap-query/assets/code-map/src/areaTreeNav";

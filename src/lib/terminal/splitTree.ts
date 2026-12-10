@@ -205,7 +205,7 @@ export function insertChildSplitPane(
     const rightLeaf = leafPaneIds(root.b)[0] ?? leaves[1];
     const next = splitPane(root, rightLeaf, childPaneId, "col", "after", 0.5);
     return next && next.kind === "branch" && next.b.kind === "branch"
-      ? equalizeSplits(next, next.b.id) ?? next
+      ? (equalizeSplits(next, next.b.id) ?? next)
       : next;
   }
 
@@ -218,7 +218,7 @@ export function insertChildSplitPane(
     const tailLeaf = rightLeaves[rightLeaves.length - 1] ?? splitTargetParent;
     const next = splitPane(root, tailLeaf, childPaneId, "col", "after", 0.5);
     return next && next.kind === "branch" && next.b.kind === "branch"
-      ? equalizeSplits(next, next.b.id) ?? next
+      ? (equalizeSplits(next, next.b.id) ?? next)
       : next;
   }
 
@@ -241,10 +241,18 @@ export function planChildSplit(
 ): SplitNode | null {
   const leaves = leafPaneIds(parentTree);
   const splitTarget = parentTree
-    ? (hasPane(parentTree, parentPaneId) ? parentPaneId : leaves[0])
+    ? hasPane(parentTree, parentPaneId)
+      ? parentPaneId
+      : leaves[0]
     : parentPaneId;
   if (!splitTarget || leaves.length >= MAX_SPLIT_PANES) return null;
-  return insertChildSplitPane(parentTree, splitTarget, childPaneId, containerWidth, containerHeight);
+  return insertChildSplitPane(
+    parentTree,
+    splitTarget,
+    childPaneId,
+    containerWidth,
+    containerHeight,
+  );
 }
 
 /**
@@ -286,11 +294,7 @@ export function replacePane(
 }
 
 /** Swaps two leaves already present in `root`. */
-export function swapPanes(
-  root: SplitNode | null,
-  paneA: string,
-  paneB: string,
-): SplitNode | null {
+export function swapPanes(root: SplitNode | null, paneA: string, paneB: string): SplitNode | null {
   if (!root || !paneA || !paneB || paneA === paneB) return root;
   if (!hasPane(root, paneA) || !hasPane(root, paneB)) return root;
 
@@ -359,7 +363,12 @@ function replaceBranch(
  * side-by-side panes are `A | (B | C)`, one run of three segments. A leaf or a
  * branch split the other way is one segment.
  */
-function runSegments(node: SplitNode, direction: SplitDirection, share = 1, out: number[] = []): number[] {
+function runSegments(
+  node: SplitNode,
+  direction: SplitDirection,
+  share = 1,
+  out: number[] = [],
+): number[] {
   if (node.kind === "branch" && node.direction === direction) {
     const r = clampSplitRatio(node.ratio);
     runSegments(node.a, direction, share * r, out);
@@ -529,9 +538,15 @@ export function visiblePaneIds(
 }
 
 /** Whether `zoomedPaneId` names a pane that is shown, so it alone fills the area. */
-function zoomApplies(root: SplitNode | null, activeId: string | null, zoomedPaneId: string | null): boolean {
+function zoomApplies(
+  root: SplitNode | null,
+  activeId: string | null,
+  zoomedPaneId: string | null,
+): boolean {
   if (!zoomedPaneId) return false;
-  return (root?.kind === "branch" && hasPane(root, zoomedPaneId)) || (!root && zoomedPaneId === activeId);
+  return (
+    (root?.kind === "branch" && hasPane(root, zoomedPaneId)) || (!root && zoomedPaneId === activeId)
+  );
 }
 
 export function computeSplitLayout(
@@ -649,27 +664,33 @@ export function adjacentPane(
   for (const [id, box] of Object.entries(panes)) {
     if (id === fromPaneId) continue;
     if (dir === "right" || dir === "left") {
-      const overlap = Math.min(from.top + from.height, box.top + box.height) - Math.max(from.top, box.top);
+      const overlap =
+        Math.min(from.top + from.height, box.top + box.height) - Math.max(from.top, box.top);
       if (overlap <= eps) continue;
-      const dist = dir === "right"
-        ? box.left - (from.left + from.width)
-        : from.left - (box.left + box.width);
+      const dist =
+        dir === "right" ? box.left - (from.left + from.width) : from.left - (box.left + box.width);
       if (dist < -eps) continue;
       const align = Math.abs(box.top - from.top);
-      if (dist < bestDistance - eps || (Math.abs(dist - bestDistance) <= eps && align < bestAlign)) {
+      if (
+        dist < bestDistance - eps ||
+        (Math.abs(dist - bestDistance) <= eps && align < bestAlign)
+      ) {
         bestDistance = Math.max(0, dist);
         bestAlign = align;
         bestId = id;
       }
     } else {
-      const overlap = Math.min(from.left + from.width, box.left + box.width) - Math.max(from.left, box.left);
+      const overlap =
+        Math.min(from.left + from.width, box.left + box.width) - Math.max(from.left, box.left);
       if (overlap <= eps) continue;
-      const dist = dir === "down"
-        ? box.top - (from.top + from.height)
-        : from.top - (box.top + box.height);
+      const dist =
+        dir === "down" ? box.top - (from.top + from.height) : from.top - (box.top + box.height);
       if (dist < -eps) continue;
       const align = Math.abs(box.left - from.left);
-      if (dist < bestDistance - eps || (Math.abs(dist - bestDistance) <= eps && align < bestAlign)) {
+      if (
+        dist < bestDistance - eps ||
+        (Math.abs(dist - bestDistance) <= eps && align < bestAlign)
+      ) {
         bestDistance = Math.max(0, dist);
         bestAlign = align;
         bestId = id;
@@ -975,9 +996,10 @@ export function upsertSplitGroup(
   }
 
   const newLeaves = new Set(leafPaneIds(nextTree));
-  const resolvedId = targetId && groups.some((group) => group.id === targetId)
-    ? targetId
-    : (targetId || mintSplitGroupId());
+  const resolvedId =
+    targetId && groups.some((group) => group.id === targetId)
+      ? targetId
+      : targetId || mintSplitGroupId();
   const nextName =
     options?.name !== undefined
       ? cleanTabName(options.name, 48) || undefined
@@ -1078,7 +1100,11 @@ export function renameSplitGroup(
     changed = true;
     return cleaned
       ? { ...group, name: cleaned }
-      : { id: group.id, tree: group.tree, ...(group.activePaneId ? { activePaneId: group.activePaneId } : {}) };
+      : {
+          id: group.id,
+          tree: group.tree,
+          ...(group.activePaneId ? { activePaneId: group.activePaneId } : {}),
+        };
   });
   return changed ? next : (groups as SplitGroup[]);
 }
@@ -1103,7 +1129,9 @@ export function orderGroupsByTabOrder(
 ): SplitGroup[] {
   if (groups.length <= 1) return groups as SplitGroup[];
   const indexById = new Map<string, number>();
-  tabs.forEach((tab, index) => { indexById.set(tab.id, index); });
+  tabs.forEach((tab, index) => {
+    indexById.set(tab.id, index);
+  });
   const earliestFor = (group: SplitGroup): number => {
     let min = Number.POSITIVE_INFINITY;
     for (const id of leafPaneIds(group.tree)) {
@@ -1228,9 +1256,7 @@ export function cycleSplitGroup(
   const leaves = leafPaneIds(group.tree);
   if (leaves.length === 0) return null;
   const targetPaneId =
-    group.activePaneId && hasPane(group.tree, group.activePaneId)
-      ? group.activePaneId
-      : leaves[0];
+    group.activePaneId && hasPane(group.tree, group.activePaneId) ? group.activePaneId : leaves[0];
   return { group, targetPaneId };
 }
 
@@ -1284,10 +1310,7 @@ export interface PairJoinTarget {
  * the tab on a pair's badge. Its own pair and pairs already at the pane limit
  * are left out. Labels match the strip's badges.
  */
-export function pairJoinTargets(
-  groups: readonly SplitGroup[],
-  tabId: string,
-): PairJoinTarget[] {
+export function pairJoinTargets(groups: readonly SplitGroup[], tabId: string): PairJoinTarget[] {
   const targets: PairJoinTarget[] = [];
   groups.forEach((group, index) => {
     const leaves = leafPaneIds(group.tree);
@@ -1420,7 +1443,14 @@ export function applyTabStripDrop<T extends { id: string }>(
     if (refreshedTargetGroup) {
       let nextTree: SplitNode | null = null;
       if (leafPaneIds(refreshedTargetGroup.tree).length < MAX_SPLIT_PANES) {
-        nextTree = splitPane(refreshedTargetGroup.tree, targetTabId, movingTabId, "row", "after", 0.5);
+        nextTree = splitPane(
+          refreshedTargetGroup.tree,
+          targetTabId,
+          movingTabId,
+          "row",
+          "after",
+          0.5,
+        );
       } else {
         const choice = chooseSplitReplacementSlot(
           refreshedTargetGroup.tree,
@@ -1657,9 +1687,7 @@ export function moveSplitGroupByStep<T extends { id: string }>(
   const coLocated = coLocateTabsForGroups(tabs, groups);
   const orderedGroups = orderGroupsByTabOrder(groups, coLocated);
   const segments = buildTabStripSegments(coLocated, orderedGroups);
-  const segIdx = segments.findIndex(
-    (seg) => seg.kind === "group" && seg.group.id === groupId,
-  );
+  const segIdx = segments.findIndex((seg) => seg.kind === "group" && seg.group.id === groupId);
   const targetIdx = segIdx + step;
   if (segIdx < 0 || targetIdx < 0 || targetIdx >= segments.length) {
     return { tabs: coLocated, groups: orderedGroups };
@@ -1805,7 +1833,6 @@ export function summarizeSplitGroupAttention(
   return summarizePaneSetAttention(leafPaneIds(group.tree), unreadIds, agentStatuses);
 }
 
-
 export function serializeSplitWorkspace(
   rootOrGroups: SplitNode | readonly SplitGroup[] | null,
   leaves: Record<string, PersistedSplitLeafMeta>,
@@ -1884,7 +1911,8 @@ export function parsePersistedLeaves(rawLeaves: unknown): Record<string, Persist
     const meta = item as Record<string, unknown>;
     if (typeof meta.launcher !== "string") continue;
     const cleanName = typeof meta.name === "string" ? cleanTabName(meta.name, 120) : "";
-    const cleanLaunchName = typeof meta.launchName === "string" ? cleanTabName(meta.launchName, 120) : "";
+    const cleanLaunchName =
+      typeof meta.launchName === "string" ? cleanTabName(meta.launchName, 120) : "";
     const cleanTitle = typeof meta.title === "string" ? cleanTabName(meta.title, 256) : "";
     const rawSnippet =
       meta.snippet && typeof meta.snippet === "object" && !Array.isArray(meta.snippet)
@@ -1893,15 +1921,22 @@ export function parsePersistedLeaves(rawLeaves: unknown): Record<string, Persist
     const snippet =
       rawSnippet && typeof rawSnippet.content === "string"
         ? {
-            title: cleanTabName(typeof rawSnippet.title === "string" ? rawSnippet.title : "", 64) || "Command output",
+            title:
+              cleanTabName(typeof rawSnippet.title === "string" ? rawSnippet.title : "", 64) ||
+              "Command output",
             content: rawSnippet.content.slice(0, MAX_PERSISTED_SNIPPET_CHARS),
           }
         : undefined;
     leaves[id] = {
       launcher: meta.launcher as TabKind,
-      slotIndex: typeof meta.slotIndex === "number" && Number.isFinite(meta.slotIndex) ? meta.slotIndex : 0,
-      ...(typeof meta.backendSessionId === "string" && meta.backendSessionId ? { backendSessionId: meta.backendSessionId } : {}),
-      ...(typeof meta.parentSessionId === "string" && meta.parentSessionId ? { parentSessionId: meta.parentSessionId } : {}),
+      slotIndex:
+        typeof meta.slotIndex === "number" && Number.isFinite(meta.slotIndex) ? meta.slotIndex : 0,
+      ...(typeof meta.backendSessionId === "string" && meta.backendSessionId
+        ? { backendSessionId: meta.backendSessionId }
+        : {}),
+      ...(typeof meta.parentSessionId === "string" && meta.parentSessionId
+        ? { parentSessionId: meta.parentSessionId }
+        : {}),
       ...(typeof meta.filePath === "string" && meta.filePath ? { filePath: meta.filePath } : {}),
       ...(typeof meta.revealLine === "number" ? { revealLine: meta.revealLine } : {}),
       ...(typeof meta.revealColumn === "number" ? { revealColumn: meta.revealColumn } : {}),
@@ -1919,9 +1954,7 @@ export function parsePersistedLeaves(rawLeaves: unknown): Record<string, Persist
   return leaves;
 }
 
-export function parsePersistedSplitWorkspace(
-  raw: string | null | undefined,
-): {
+export function parsePersistedSplitWorkspace(raw: string | null | undefined): {
   tree: SplitNode;
   groups: SplitGroup[];
   activeGroupId: string | null;
@@ -1943,8 +1976,12 @@ export function parsePersistedSplitWorkspace(
       const gRec = item as Record<string, unknown>;
       const gTree = parseRawSplitNode(gRec.tree, 0);
       if (!gTree || gTree.kind !== "branch") continue;
-      const id = typeof gRec.id === "string" ? cleanTabName(gRec.id, 48) || mintSplitGroupId() : mintSplitGroupId();
-      const name = typeof gRec.name === "string" ? cleanTabName(gRec.name, 48) || undefined : undefined;
+      const id =
+        typeof gRec.id === "string"
+          ? cleanTabName(gRec.id, 48) || mintSplitGroupId()
+          : mintSplitGroupId();
+      const name =
+        typeof gRec.name === "string" ? cleanTabName(gRec.name, 48) || undefined : undefined;
       const activePaneId = typeof gRec.activePaneId === "string" ? gRec.activePaneId : undefined;
       rawGroups.push({
         id,
@@ -1956,10 +1993,12 @@ export function parsePersistedSplitWorkspace(
     const groups = normalizeSplitGroups(rawGroups);
     if (groups.length === 0) return null;
     const requestedActive =
-      typeof rec.activeGroupId === "string" && groups.some((group) => group.id === rec.activeGroupId)
+      typeof rec.activeGroupId === "string" &&
+      groups.some((group) => group.id === rec.activeGroupId)
         ? rec.activeGroupId
         : null;
-    const activeGroup = (requestedActive ? groups.find((g) => g.id === requestedActive) : null) ?? groups[0];
+    const activeGroup =
+      (requestedActive ? groups.find((g) => g.id === requestedActive) : null) ?? groups[0];
     return {
       tree: activeGroup.tree,
       groups,
@@ -2044,7 +2083,6 @@ export function remapSplitTree(
   return normalizeRoot(walk(tree, 0));
 }
 
-
 export type SplitSlotChord =
   | "focus-pane-1"
   | "focus-pane-2"
@@ -2079,9 +2117,7 @@ function altSplitKey(event: { key: string; code?: string }): SplitChord | null {
   if (event.key === "]" || event.code === "BracketRight") return "focus-next-pane";
   if (event.key === "[" || event.code === "BracketLeft") return "focus-prev-pane";
   if (event.key === "0" || event.code === "Digit0") return "unsplit";
-  const digitMatch =
-    /^[1-8]$/.exec(event.key)?.[0] ??
-    /^Digit([1-8])$/.exec(event.code ?? "")?.[1];
+  const digitMatch = /^[1-8]$/.exec(event.key)?.[0] ?? /^Digit([1-8])$/.exec(event.code ?? "")?.[1];
   if (digitMatch) {
     return `focus-pane-${digitMatch}` as SplitSlotChord;
   }

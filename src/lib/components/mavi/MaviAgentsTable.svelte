@@ -5,7 +5,16 @@
    * treegrid on purpose: a thread is neither a PTY nor a worktree, and the
    * plane's projection is about those (see `mavi/agentsRows.ts`).
    */
-  import { MessagesSquare, Square, ArrowUpRight, Loader2, Plus, AlertCircle, ShieldAlert, CheckCircle2 } from "@lucide/svelte";
+  import {
+    MessagesSquare,
+    Square,
+    ArrowUpRight,
+    Loader2,
+    Plus,
+    AlertCircle,
+    ShieldAlert,
+    CheckCircle2,
+  } from "@lucide/svelte";
   import type { MaviAgentRow } from "../../mavi/agentsRows";
   import { maviStore } from "../../mavi/store.svelte";
   import { composeMaviThread, showMaviThread } from "../../mavi/navigate";
@@ -33,7 +42,9 @@
     try {
       await maviStore.stop(row.key);
     } catch (error) {
-      toastStore.warning(`Couldn't end “${row.title}”: ${error instanceof Error ? error.message : String(error)}`);
+      toastStore.warning(
+        `Couldn't end “${row.title}”: ${error instanceof Error ? error.message : String(error)}`,
+      );
     }
   }
 </script>

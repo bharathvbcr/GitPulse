@@ -11,9 +11,23 @@
    */
   import { Search } from "@lucide/svelte";
   import { LAYERS } from "../ui/layers";
-  import { MAX_QUERY_TEXT, replaceToken, suggest, tokenAtCaret, type QuerySuggestion, type SuggestionSources } from "../workbench/taskQuery";
+  import {
+    MAX_QUERY_TEXT,
+    replaceToken,
+    suggest,
+    tokenAtCaret,
+    type QuerySuggestion,
+    type SuggestionSources,
+  } from "../workbench/taskQuery";
 
-  let { id, value = $bindable(""), sources, busy = false, describedby, title }: {
+  let {
+    id,
+    value = $bindable(""),
+    sources,
+    busy = false,
+    describedby,
+    title,
+  }: {
     id: string;
     value: string;
     sources: SuggestionSources;
@@ -35,7 +49,10 @@
   const open = $derived(options.length > 0);
   const listId = $derived(`${id}-suggestions`);
   // A new list starts with nothing chosen, so Enter never takes one by accident.
-  $effect(() => { options; active = -1; });
+  $effect(() => {
+    options;
+    active = -1;
+  });
 
   function track() {
     caret = input?.selectionStart ?? value.length;
@@ -71,8 +88,15 @@
     }
     if (e.key === "Escape") {
       e.stopPropagation();
-      if (open) { dismissed = true; return; }
-      if (value) { e.preventDefault(); value = ""; return; }
+      if (open) {
+        dismissed = true;
+        return;
+      }
+      if (value) {
+        e.preventDefault();
+        value = "";
+        return;
+      }
       input?.blur();
     }
   }

@@ -22,11 +22,7 @@
   } from "../health/hostLoadMetrics";
   import { pollHostLoad } from "../health/hostLoadPoll";
   import { hostRelief, reliefChipInput } from "../health/hostRelief";
-  import {
-    hostLoadHistory,
-    hostLoadPulse,
-    hostLoadStatus,
-  } from "../stores/hostLoadStore";
+  import { hostLoadHistory, hostLoadPulse, hostLoadStatus } from "../stores/hostLoadStore";
   import { hostPlatform } from "../stores/platformStore";
   import { repoStore } from "../stores/repoStore";
   import { LAYERS } from "../ui/layers";

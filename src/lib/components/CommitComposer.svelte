@@ -24,7 +24,11 @@
   import { repoScope } from "../repos/repoScope.svelte";
   import { isImeComposition } from "../keyboard/imeGuard";
   import { previewStore, previewSummary } from "../codeintel/previewStore";
-  import { getImpactLayeredMany, cancelCodeintelQuery, newCodeintelCancelToken } from "../codeintel/client";
+  import {
+    getImpactLayeredMany,
+    cancelCodeintelQuery,
+    newCodeintelCancelToken,
+  } from "../codeintel/client";
   import {
     composeLayeredImpacts,
     emptyComposedBlast,
@@ -84,9 +88,7 @@
   let nothingToCommit = $derived(
     quickCommit ? dirtyCount === 0 : stagedFiles.length === 0 && !isAmending,
   );
-  let commitDisabled = $derived(
-    !commitMessage.trim() || conflictedCount > 0 || nothingToCommit,
-  );
+  let commitDisabled = $derived(!commitMessage.trim() || conflictedCount > 0 || nothingToCommit);
   let commitTitle = $derived(
     nothingToCommit
       ? AGENT_COMMIT_CLEAN
@@ -140,10 +142,7 @@
       void getImpactLayeredMany(repo, kept, 800, cancelToken)
         .then((results) => {
           if (!guard.isLive()) return;
-          blast = composeLayeredImpacts(
-            [...results, ...omitted.map(omittedLayeredImpact)],
-            paths,
-          );
+          blast = composeLayeredImpacts([...results, ...omitted.map(omittedLayeredImpact)], paths);
           blastLoading = false;
         })
         .catch(() => {
@@ -221,7 +220,10 @@
     if (!outcome.ok) {
       // A refused commit keeps its message: the user has to change the action,
       // not retype the description of it.
-      commitError = { message: outcome.error ?? "The commit did not run.", kind: ipcErrorKind(outcome.cause) };
+      commitError = {
+        message: outcome.error ?? "The commit did not run.",
+        kind: ipcErrorKind(outcome.cause),
+      };
       return;
     }
     commitDraft.set("");

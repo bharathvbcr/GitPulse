@@ -180,7 +180,9 @@ describe("release version gate", () => {
     );
     const { code, stdout } = await runScript(["--root", dir]);
     expect(code).toBe(1);
-    expect(stdout).toMatch(new RegExp(`crates/waylode-worktree/Cargo\\.lock \\(${CRATE_NAME}\\) = "0\\.4\\.1"`));
+    expect(stdout).toMatch(
+      new RegExp(`crates/waylode-worktree/Cargo\\.lock \\(${CRATE_NAME}\\) = "0\\.4\\.1"`),
+    );
   });
 
   it("ignores a crate's Cargo.lock that does not record the app crate", async () => {
@@ -209,7 +211,9 @@ describe("release version gate", () => {
     const { code, stdout } = await runScript(["--root", dir]);
     expect(code).toBe(1);
     expect(stdout).toMatch(/crates\/waylode-worktree\/Cargo\.toml = "9\.9\.9"/);
-    expect(stdout).toMatch(/crates\/waylode-worktree\/Cargo\.lock \(waylode-worktree\) = "9\.9\.9"/);
+    expect(stdout).toMatch(
+      /crates\/waylode-worktree\/Cargo\.lock \(waylode-worktree\) = "9\.9\.9"/,
+    );
   });
 
   it("fails when waylode-gate-proxy drifts from the app version although its lock never records the app crate", async () => {
@@ -228,7 +232,9 @@ describe("release version gate", () => {
     const { code, stdout } = await runScript(["--root", dir]);
     expect(code).toBe(1);
     expect(stdout).toMatch(/crates\/waylode-gate-proxy\/Cargo\.toml = "1\.5\.0"/);
-    expect(stdout).toMatch(/crates\/waylode-gate-proxy\/Cargo\.lock \(waylode-gate-proxy\) = "1\.5\.0"/);
+    expect(stdout).toMatch(
+      /crates\/waylode-gate-proxy\/Cargo\.lock \(waylode-gate-proxy\) = "1\.5\.0"/,
+    );
   });
 
   // Root reads past mode 000, and Windows ignores it, so neither can make the manifest unreadable.
@@ -264,7 +270,9 @@ describe("release version gate", () => {
     );
     const { code, stdout } = await runScript(["--root", dir]);
     expect(code).toBe(1);
-    expect(stdout).toMatch(/internal crate lock drift: src-tauri\/crates\/waylode-protocol\/Cargo\.lock \(waylode-protocol\) = "0\.1\.0"/);
+    expect(stdout).toMatch(
+      /internal crate lock drift: src-tauri\/crates\/waylode-protocol\/Cargo\.lock \(waylode-protocol\) = "0\.1\.0"/,
+    );
   });
 
   it("checks optional version fields in root marketplace manifests when present", async () => {
@@ -272,7 +280,11 @@ describe("release version gate", () => {
     await mkdir(path.join(dir, ".claude-plugin"), { recursive: true });
     await writeFile(
       path.join(dir, ".claude-plugin", "marketplace.json"),
-      JSON.stringify({ name: "waylode", plugins: [{ name: "waylode", version: "0.4.1" }] }, null, 2),
+      JSON.stringify(
+        { name: "waylode", plugins: [{ name: "waylode", version: "0.4.1" }] },
+        null,
+        2,
+      ),
     );
     const { code, stdout } = await runScript(["--root", dir]);
     expect(code).toBe(1);
@@ -298,7 +310,11 @@ describe("release version gate", () => {
     const dir = await scratchTree("stale-npm-lock");
     await writeFile(
       path.join(dir, "package-lock.json"),
-      JSON.stringify({ name: CRATE_NAME, version: "0.4.1", packages: { "": { version: "0.4.1" } } }),
+      JSON.stringify({
+        name: CRATE_NAME,
+        version: "0.4.1",
+        packages: { "": { version: "0.4.1" } },
+      }),
     );
     const { code, stdout } = await runScript(["--root", dir]);
     expect(code).toBe(0);
@@ -395,7 +411,9 @@ describe("release version gate", () => {
 
     const suffixed = await runScript(["--root", dir, "--tag", "v0.4.2-rc.1"]);
     expect(suffixed.code).toBe(1);
-    expect(suffixed.stdout).toMatch(/must be v<major>\.<minor>\.<patch> or v<major>\.<minor>\.<patch>-beta\.<n>/);
+    expect(suffixed.stdout).toMatch(
+      /must be v<major>\.<minor>\.<patch> or v<major>\.<minor>\.<patch>-beta\.<n>/,
+    );
   });
 
   it("passes a beta tree whose MSI version and bundle targets match the beta rules", async () => {
@@ -432,8 +450,13 @@ describe("release version gate", () => {
     };
     const missing = await runScript(["--root", await scratchTree("beta-no-wix", all)]);
     expect(missing.code).toBe(1);
-    expect(missing.stdout).toMatch(/beta 0\.2\.0-beta\.3 needs bundle\.windows\.wix\.version = "0\.2\.0\.3".*found null/);
-    const stale = await runScript(["--root", await scratchTree("beta-stale-wix", { ...all, wix: "0.2.0.2" })]);
+    expect(missing.stdout).toMatch(
+      /beta 0\.2\.0-beta\.3 needs bundle\.windows\.wix\.version = "0\.2\.0\.3".*found null/,
+    );
+    const stale = await runScript([
+      "--root",
+      await scratchTree("beta-stale-wix", { ...all, wix: "0.2.0.2" }),
+    ]);
     expect(stale.code).toBe(1);
     expect(stale.stdout).toMatch(/found "0\.2\.0\.2"/);
   });
@@ -450,13 +473,25 @@ describe("release version gate", () => {
       pluginCodex: beta,
       wix: "0.2.0.3",
     };
-    const allTargets = await runScript(["--root", await scratchTree("beta-all-targets", { ...betaBase, targets: "all" })]);
+    const allTargets = await runScript([
+      "--root",
+      await scratchTree("beta-all-targets", { ...betaBase, targets: "all" }),
+    ]);
     expect(allTargets.code).toBe(1);
     expect(allTargets.stdout).toMatch(/beta 0\.2\.0-beta\.3 needs bundle\.targets.*RPM/);
-    const withRpm = await runScript(["--root", await scratchTree("beta-rpm-targets", { ...betaBase, targets: [...BETA_BUNDLE_TARGETS, "rpm"] })]);
+    const withRpm = await runScript([
+      "--root",
+      await scratchTree("beta-rpm-targets", {
+        ...betaBase,
+        targets: [...BETA_BUNDLE_TARGETS, "rpm"],
+      }),
+    ]);
     expect(withRpm.code).toBe(1);
     expect(withRpm.stdout).toMatch(/RPM/);
-    const stableBetaTargets = await runScript(["--root", await scratchTree("stable-beta-targets", { targets: BETA_BUNDLE_TARGETS })]);
+    const stableBetaTargets = await runScript([
+      "--root",
+      await scratchTree("stable-beta-targets", { targets: BETA_BUNDLE_TARGETS }),
+    ]);
     expect(stableBetaTargets.code).toBe(1);
     expect(stableBetaTargets.stdout).toMatch(/stable 0\.4\.2 must set bundle\.targets = "all"/);
   });
@@ -471,7 +506,13 @@ describe("release version gate", () => {
   it("fails a manifest version that is neither release shape, even with no tag", async () => {
     const odd = "0.4.2-rc.1";
     const dir = await scratchTree("odd-suffix", {
-      pkg: odd, tauri: odd, cargoToml: odd, cargoLock: odd, plugin: odd, pluginClaude: odd, pluginCodex: odd,
+      pkg: odd,
+      tauri: odd,
+      cargoToml: odd,
+      cargoLock: odd,
+      plugin: odd,
+      pluginClaude: odd,
+      pluginCodex: odd,
     });
     const { code, stdout } = await runScript(["--root", dir]);
     expect(code).toBe(1);
@@ -561,7 +602,7 @@ describe("manifest parsers", () => {
   });
 
   it("ignores a commented-out Cargo.toml version", () => {
-    const toml = ['[package]', '# version = "9.9.9"', 'version = "1.2.3"'].join("\n");
+    const toml = ["[package]", '# version = "9.9.9"', 'version = "1.2.3"'].join("\n");
     expect(parseCargoTomlVersion(toml)).toBe("1.2.3");
   });
 
@@ -595,7 +636,11 @@ describe("manifest parsers", () => {
 
   it("parses well-formed tags and refuses the rest", () => {
     expect(parseTag("v1.2.3")).toEqual({ ok: true, version: "1.2.3", prerelease: false });
-    expect(parseTag("v0.2.0-beta.1")).toEqual({ ok: true, version: "0.2.0-beta.1", prerelease: true });
+    expect(parseTag("v0.2.0-beta.1")).toEqual({
+      ok: true,
+      version: "0.2.0-beta.1",
+      prerelease: true,
+    });
     expect(parseTag("v0.2.0-beta.65535").ok).toBe(true);
     expect(parseTag("v0.2.0-beta.65536").ok).toBe(false);
     expect(parseTag("v0.2.0-beta.0").ok).toBe(false);
@@ -609,7 +654,6 @@ describe("manifest parsers", () => {
   });
 });
 
-
 it("maps a beta to its MSI version and a stable to none", () => {
   expect(msiVersion("0.2.0-beta.1")).toBe("0.2.0.1");
   expect(msiVersion("1.4.12-beta.65535")).toBe("1.4.12.65535");
@@ -617,6 +661,9 @@ it("maps a beta to its MSI version and a stable to none", () => {
   expect(msiVersion("0.2.0-rc.1")).toBeNull();
 });
 
-it.each(["v01.2.3", "v1.02.3", "v1.2.03", "v9007199254740992.0.0"])("rejects noncanonical or unsafe release tag %s", tag => {
-  expect(parseTag(tag).ok).toBe(false);
-});
+it.each(["v01.2.3", "v1.02.3", "v1.2.03", "v9007199254740992.0.0"])(
+  "rejects noncanonical or unsafe release tag %s",
+  (tag) => {
+    expect(parseTag(tag).ok).toBe(false);
+  },
+);

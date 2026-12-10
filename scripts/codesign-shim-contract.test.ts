@@ -101,20 +101,27 @@ describe("universal-build codesign shim", () => {
       .filter((line) => !/^\s*#/.test(line))
       .join("\n");
     for (const name of helpers) {
-      expect(code, `scripts/bin/codesign hardcodes "${name}" instead of reading Cargo.toml`).not.toContain(
-        name,
-      );
+      expect(
+        code,
+        `scripts/bin/codesign hardcodes "${name}" instead of reading Cargo.toml`,
+      ).not.toContain(name);
     }
     expect(code, "the shim no longer reads the cargo manifest").toContain("Cargo.toml");
-    expect(code, "the shim no longer reads the bundler's main binary name").toContain("mainBinaryName");
+    expect(code, "the shim no longer reads the bundler's main binary name").toContain(
+      "mainBinaryName",
+    );
   });
 
   describe.skipIf(process.platform === "win32")("driven with a recorder", () => {
     it("signs every sibling [[bin]] before the main binary, with the same flags", () => {
       const recorded = withRecorder((dir, env) => {
         writeSiblingBins(dir, declaredBinaries);
-        execFileSync(shimPath, signArgs(join(dir, MAIN_BINARY)), { env: { ...process.env, ...env } });
-        return readFileSync(env.RECORD as string, "utf8").trim().split("\n");
+        execFileSync(shimPath, signArgs(join(dir, MAIN_BINARY)), {
+          env: { ...process.env, ...env },
+        });
+        return readFileSync(env.RECORD as string, "utf8")
+          .trim()
+          .split("\n");
       });
 
       expect(recorded).toHaveLength(declaredBinaries.length);
@@ -123,7 +130,9 @@ describe("universal-build codesign shim", () => {
       expect(last).toContain("--force");
       expect(last).toContain("-s");
       for (const helper of helpers) {
-        const index = recorded.findIndex((line) => line.endsWith(`/${helper}`) || line.endsWith(` ${helper}`));
+        const index = recorded.findIndex(
+          (line) => line.endsWith(`/${helper}`) || line.endsWith(` ${helper}`),
+        );
         expect(index, `nested helper "${helper}" was not signed`).toBeGreaterThanOrEqual(0);
         expect(index).toBeLessThan(recorded.length - 1);
         expect(recorded[index]).toContain("--force");
@@ -136,7 +145,9 @@ describe("universal-build codesign shim", () => {
       const recorded = withRecorder((dir, env) => {
         writeSiblingBins(dir, declaredBinaries);
         execFileSync(shimPath, signArgs(join(dir, helper)), { env: { ...process.env, ...env } });
-        return readFileSync(env.RECORD as string, "utf8").trim().split("\n");
+        return readFileSync(env.RECORD as string, "utf8")
+          .trim()
+          .split("\n");
       });
       expect(recorded).toHaveLength(1);
       expect(recorded[0].endsWith(`/${helper}`) || recorded[0].endsWith(` ${helper}`)).toBe(true);
@@ -145,8 +156,12 @@ describe("universal-build codesign shim", () => {
     it("does not mutate binaries on a display/verify invocation", () => {
       const recorded = withRecorder((dir, env) => {
         writeSiblingBins(dir, declaredBinaries);
-        execFileSync(shimPath, ["-d", "-v", join(dir, MAIN_BINARY)], { env: { ...process.env, ...env } });
-        return readFileSync(env.RECORD as string, "utf8").trim().split("\n");
+        execFileSync(shimPath, ["-d", "-v", join(dir, MAIN_BINARY)], {
+          env: { ...process.env, ...env },
+        });
+        return readFileSync(env.RECORD as string, "utf8")
+          .trim()
+          .split("\n");
       });
       expect(recorded).toHaveLength(1);
       expect(recorded[0]).toContain("-d");
@@ -155,70 +170,77 @@ describe("universal-build codesign shim", () => {
     it("skips a helper that is not in the directory rather than inventing a file", () => {
       const recorded = withRecorder((dir, env) => {
         writeFileSync(join(dir, MAIN_BINARY), "");
-        execFileSync(shimPath, signArgs(join(dir, MAIN_BINARY)), { env: { ...process.env, ...env } });
-        return readFileSync(env.RECORD as string, "utf8").trim().split("\n");
+        execFileSync(shimPath, signArgs(join(dir, MAIN_BINARY)), {
+          env: { ...process.env, ...env },
+        });
+        return readFileSync(env.RECORD as string, "utf8")
+          .trim()
+          .split("\n");
       });
       expect(recorded).toHaveLength(1);
-      expect(recorded[0].endsWith(`/${MAIN_BINARY}`) || recorded[0].endsWith(` ${MAIN_BINARY}`)).toBe(true);
+      expect(
+        recorded[0].endsWith(`/${MAIN_BINARY}`) || recorded[0].endsWith(` ${MAIN_BINARY}`),
+      ).toBe(true);
     });
   });
 
-  describe.skipIf(process.platform !== "darwin" || !existsSync("/usr/bin/codesign") || !existsSync("/bin/ls"))(
-    "against real codesign in an app bundle",
-    () => {
-      function withBundle<T>(run: (macos: string) => T): T {
-        const dir = mkdtempSync(join(tmpdir(), "waylode-codesign-app-"));
-        try {
-          const macos = join(dir, "Waylode.app", "Contents", "MacOS");
-          mkdirSync(macos, { recursive: true });
-          writeFileSync(
-            join(dir, "Waylode.app", "Contents", "Info.plist"),
-            [
-              `<?xml version="1.0" encoding="UTF-8"?>`,
-              `<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">`,
-              `<plist version="1.0"><dict>`,
-              `<key>CFBundleExecutable</key><string>${MAIN_BINARY}</string>`,
-              `<key>CFBundleIdentifier</key><string>dev.vbcr.waylode</string>`,
-              `<key>CFBundlePackageType</key><string>APPL</string>`,
-              `</dict></plist>`,
-              "",
-            ].join("\n"),
-          );
-          for (const name of declaredBinaries) {
-            copyFileSync("/bin/ls", join(macos, name));
-            spawnSync("/usr/bin/codesign", ["--remove-signature", join(macos, name)], { encoding: "utf8" });
-          }
-          return run(macos);
-        } finally {
-          rmSync(dir, { recursive: true, force: true });
-        }
-      }
-
-      it("is the failure the universal release hit: unsigned nested helper, main signed first", () => {
-        // Characterises Apple's rule against unmodified codesign, so a
-        // future codesign that stops caring would fail this rather than
-        // leave the shim looking load-bearing for a bug that no longer exists.
-        const result = withBundle((macos) =>
-          spawnSync("/usr/bin/codesign", signArgs(join(macos, MAIN_BINARY)), { encoding: "utf8" }),
+  describe.skipIf(
+    process.platform !== "darwin" || !existsSync("/usr/bin/codesign") || !existsSync("/bin/ls"),
+  )("against real codesign in an app bundle", () => {
+    function withBundle<T>(run: (macos: string) => T): T {
+      const dir = mkdtempSync(join(tmpdir(), "waylode-codesign-app-"));
+      try {
+        const macos = join(dir, "Waylode.app", "Contents", "MacOS");
+        mkdirSync(macos, { recursive: true });
+        writeFileSync(
+          join(dir, "Waylode.app", "Contents", "Info.plist"),
+          [
+            `<?xml version="1.0" encoding="UTF-8"?>`,
+            `<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">`,
+            `<plist version="1.0"><dict>`,
+            `<key>CFBundleExecutable</key><string>${MAIN_BINARY}</string>`,
+            `<key>CFBundleIdentifier</key><string>dev.vbcr.waylode</string>`,
+            `<key>CFBundlePackageType</key><string>APPL</string>`,
+            `</dict></plist>`,
+            "",
+          ].join("\n"),
         );
-        expect(result.status).not.toBe(0);
-        expect(result.stderr).toMatch(/code object is not signed at all/);
-        expect(result.stderr).toMatch(/In subcomponent:/);
-        expect(
-          helpers.some((helper) => result.stderr.includes(helper)),
-          `stderr named none of the declared helpers:\n${result.stderr}`,
-        ).toBe(true);
-      });
-
-      it("lets the same sign succeed by signing nested helpers first", () => {
-        const result = withBundle((macos) =>
-          spawnSync(shimPath, signArgs(join(macos, MAIN_BINARY)), {
+        for (const name of declaredBinaries) {
+          copyFileSync("/bin/ls", join(macos, name));
+          spawnSync("/usr/bin/codesign", ["--remove-signature", join(macos, name)], {
             encoding: "utf8",
-            env: { ...process.env, WAYLODE_REAL_CODESIGN: "/usr/bin/codesign" },
-          }),
-        );
-        expect(result.status, result.stderr).toBe(0);
-      });
-    },
-  );
+          });
+        }
+        return run(macos);
+      } finally {
+        rmSync(dir, { recursive: true, force: true });
+      }
+    }
+
+    it("is the failure the universal release hit: unsigned nested helper, main signed first", () => {
+      // Characterises Apple's rule against unmodified codesign, so a
+      // future codesign that stops caring would fail this rather than
+      // leave the shim looking load-bearing for a bug that no longer exists.
+      const result = withBundle((macos) =>
+        spawnSync("/usr/bin/codesign", signArgs(join(macos, MAIN_BINARY)), { encoding: "utf8" }),
+      );
+      expect(result.status).not.toBe(0);
+      expect(result.stderr).toMatch(/code object is not signed at all/);
+      expect(result.stderr).toMatch(/In subcomponent:/);
+      expect(
+        helpers.some((helper) => result.stderr.includes(helper)),
+        `stderr named none of the declared helpers:\n${result.stderr}`,
+      ).toBe(true);
+    });
+
+    it("lets the same sign succeed by signing nested helpers first", () => {
+      const result = withBundle((macos) =>
+        spawnSync(shimPath, signArgs(join(macos, MAIN_BINARY)), {
+          encoding: "utf8",
+          env: { ...process.env, WAYLODE_REAL_CODESIGN: "/usr/bin/codesign" },
+        }),
+      );
+      expect(result.status, result.stderr).toBe(0);
+    });
+  });
 });

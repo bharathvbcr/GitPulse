@@ -1,8 +1,4 @@
-import {
-  invoke as tauriInvoke,
-  type InvokeArgs,
-  type InvokeOptions,
-} from "@tauri-apps/api/core";
+import { invoke as tauriInvoke, type InvokeArgs, type InvokeOptions } from "@tauri-apps/api/core";
 import { MAX_DEFERRED_RETRIES, jitteredRetryDelayMs } from "../async/deferral";
 import { withDeadline } from "../async/deadline";
 import { whenDocumentShown } from "../runtime/foreground";
@@ -186,10 +182,16 @@ let cancellable: ReadonlySet<string> = new Set();
 let cancelWith: CancelRead | null = null;
 
 /** Sends the cancel for `requestId` through `send`; see `cancelRead` in `sharedReads.ts`. */
-type CancelRead = (send: (cmd: string, args: { requestId: string }) => Promise<unknown>, requestId: string) => Promise<unknown>;
+type CancelRead = (
+  send: (cmd: string, args: { requestId: string }) => Promise<unknown>,
+  requestId: string,
+) => Promise<unknown>;
 
 /** Registers the reads that can be stopped and the call that stops one. Replaces any earlier registration. */
-export function configureReadCancellation(commands: ReadonlySet<string>, cancel: CancelRead | null): void {
+export function configureReadCancellation(
+  commands: ReadonlySet<string>,
+  cancel: CancelRead | null,
+): void {
   cancellable = commands;
   cancelWith = cancel;
 }
@@ -204,7 +206,9 @@ export function configureReadCancellation(commands: ReadonlySet<string>, cancel:
  */
 const requestScope = (() => {
   try {
-    return Array.from(crypto.getRandomValues(new Uint32Array(2)), (n) => n.toString(16).padStart(8, "0")).join("");
+    return Array.from(crypto.getRandomValues(new Uint32Array(2)), (n) =>
+      n.toString(16).padStart(8, "0"),
+    ).join("");
   } catch {
     return `${Date.now().toString(16)}${Math.floor(Math.random() * 0xffffffff).toString(16)}`;
   }
@@ -369,7 +373,13 @@ function releaseCaller(interest: Interest): void {
 /** Whether `rest` is one plain-object argument, the only shape an id can be added to. */
 function carriesNamedArguments(rest: Rest): boolean {
   const [args] = rest;
-  return rest.length === 1 && typeof args === "object" && args !== null && Object.getPrototypeOf(args) === Object.prototype && !("requestId" in args);
+  return (
+    rest.length === 1 &&
+    typeof args === "object" &&
+    args !== null &&
+    Object.getPrototypeOf(args) === Object.prototype &&
+    !("requestId" in args)
+  );
 }
 
 /**
@@ -412,10 +422,16 @@ function retryKey(cmd: string, args: InvokeArgs | undefined): string | null {
       // identical reads past each other.
       if (proto === Object.prototype || proto === null) {
         return Object.fromEntries(
-          Object.entries(value as Record<string, unknown>).sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0)),
+          Object.entries(value as Record<string, unknown>).sort(([a], [b]) =>
+            a < b ? -1 : a > b ? 1 : 0,
+          ),
         );
       }
-    } else if (typeof value === "function" || typeof value === "bigint" || typeof value === "symbol") {
+    } else if (
+      typeof value === "function" ||
+      typeof value === "bigint" ||
+      typeof value === "symbol"
+    ) {
       plain = false;
     }
     return value;
@@ -467,7 +483,10 @@ export function withDeferralRetryProbed(raw: Raw, options: DeferralRetryOptions 
    */
   const retrying = new Map<string, { chain: Promise<unknown>; interests: Waiters }>();
   /** Allowlisted reads in flight, by command and canonical arguments; see `sharedReads.ts`. */
-  const sharing = new Map<string, { promise: Promise<unknown>; generation: number; interests: Waiters }>();
+  const sharing = new Map<
+    string,
+    { promise: Promise<unknown>; generation: number; interests: Waiters }
+  >();
 
   /**
    * One call to `raw`, always as a promise. Tauri's own `invoke` returns one;
@@ -564,7 +583,13 @@ export function withDeferralRetryProbed(raw: Raw, options: DeferralRetryOptions 
   function openWaiters(cmd: string, rest: Rest, interest: Interest): Waiters {
     // Only a caller that can leave (it carries an abort signal) makes an id
     // worth sending; every other call goes out exactly as it always did.
-    const id = signalled.has(interest) && cancellable.has(cmd) && cancelWith !== null && carriesNamedArguments(rest) ? newRequestId() : null;
+    const id =
+      signalled.has(interest) &&
+      cancellable.has(cmd) &&
+      cancelWith !== null &&
+      carriesNamedArguments(rest)
+        ? newRequestId()
+        : null;
     // Fire and forget: the cancel is an optimisation. It goes straight to
     // `call`, not through `dispatch`, so it neither ends the join generation
     // nor is retried; a lost cancel only lets the read finish.
@@ -619,11 +644,13 @@ export function withDeferralRetryProbed(raw: Raw, options: DeferralRetryOptions 
   }
 
   function invoke<T>(cmd: string, ...given: Given): Promise<T> {
-    if (given.length < 2) return bound(cmd, given.length === 0 ? [] : [given[0]], COMMAND_DEADLINES_MS[cmd], undefined);
+    if (given.length < 2)
+      return bound(cmd, given.length === 0 ? [] : [given[0]], COMMAND_DEADLINES_MS[cmd], undefined);
     const [args, options] = given;
     if (options === undefined) return bound(cmd, [args], COMMAND_DEADLINES_MS[cmd], undefined);
     const { deadlineMs, signal, headers } = options;
-    const rest: Rest = headers !== undefined ? [args, { headers }] : args === undefined ? [] : [args];
+    const rest: Rest =
+      headers !== undefined ? [args, { headers }] : args === undefined ? [] : [args];
     return bound(cmd, rest, deadlineMs ?? COMMAND_DEADLINES_MS[cmd], signal);
   }
 
@@ -642,7 +669,12 @@ export function withDeferralRetryProbed(raw: Raw, options: DeferralRetryOptions 
   return { invoke, retained };
 
   /** `dispatch` under the caller's wait bound; a call with neither adds nothing. */
-  function bound<T>(cmd: string, rest: Rest, deadlineMs: number | undefined, signal: AbortSignal | undefined): Promise<T> {
+  function bound<T>(
+    cmd: string,
+    rest: Rest,
+    deadlineMs: number | undefined,
+    signal: AbortSignal | undefined,
+  ): Promise<T> {
     const limited = deadlineMs !== undefined && Number.isFinite(deadlineMs);
     if (!limited && !signal) return dispatch<T>(cmd, rest, ALWAYS_INTERESTED);
     // Still waiting: not aborted and inside the deadline. The deferral retry
@@ -650,13 +682,18 @@ export function withDeferralRetryProbed(raw: Raw, options: DeferralRetryOptions 
     // answered with an `AbortError` or a `DeadlineError` is never the reason
     // another command goes out.
     const startedAt = Date.now();
-    const interest: Interest = () => !signal?.aborted && !(limited && Date.now() - startedAt >= (deadlineMs as number));
+    const interest: Interest = () =>
+      !signal?.aborted && !(limited && Date.now() - startedAt >= (deadlineMs as number));
     // Before the call is made: `openWaiters` and `Waiters.add` read it.
     if (signal) signalled.add(interest);
-    const answer = withDeadline(() => dispatch<T>(cmd, rest, interest), limited ? deadlineMs : Infinity, {
-      signal,
-      message: `${cmd} timed out after ${Math.round((deadlineMs ?? 0) / 1000)} s without an answer`,
-    });
+    const answer = withDeadline(
+      () => dispatch<T>(cmd, rest, interest),
+      limited ? deadlineMs : Infinity,
+      {
+        signal,
+        message: `${cmd} timed out after ${Math.round((deadlineMs ?? 0) / 1000)} s without an answer`,
+      },
+    );
     if (signal) {
       // An abort is this caller leaving. When it was the last one waiting on a
       // read the backend can stop, the backend is told (see `Waiters`). A

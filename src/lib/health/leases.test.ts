@@ -52,35 +52,77 @@ describe("lease wording", () => {
     expect(capacityLine(status())).toBe("4 of 4 build slots may run.");
     expect(
       capacityLine(
-        status({ capacity: { configured: 4, slots: 2, refuses: false, tier: "elevated", note: "halved from 4 while the host load is elevated" } }),
+        status({
+          capacity: {
+            configured: 4,
+            slots: 2,
+            refuses: false,
+            tier: "elevated",
+            note: "halved from 4 while the host load is elevated",
+          },
+        }),
       ),
     ).toBe("2 of 4 build slots may run (halved from 4 while the host load is elevated).");
     expect(
-      capacityLine(status({ capacity: { configured: 4, slots: 0, refuses: true, tier: "severe", note: "no new builds while the host load is severe" } })),
+      capacityLine(
+        status({
+          capacity: {
+            configured: 4,
+            slots: 0,
+            refuses: true,
+            tier: "severe",
+            note: "no new builds while the host load is severe",
+          },
+        }),
+      ),
     ).toContain("No new build may start");
     expect(capacityLine(status({ on: false }))).toContain("switched off");
   });
 
   it("never reads a count that couldn't be taken as zero", () => {
-    expect(missesLine(status({ misses: null, misses_error: "no such directory" }))).toContain("couldn't be counted: no such directory");
+    expect(missesLine(status({ misses: null, misses_error: "no such directory" }))).toContain(
+      "couldn't be counted: no such directory",
+    );
     expect(missesLine(status({ misses: 0 }))).toContain("No build ran without a lease");
-    expect(missesLine(status({ misses: 2 }))).toBe("2 builds ran without a lease in the last 15 minutes.");
+    expect(missesLine(status({ misses: 2 }))).toBe(
+      "2 builds ran without a lease in the last 15 minutes.",
+    );
     // A capped read is a floor and never says "No build".
     const capped = missesLine(status({ misses: 0, misses_truncated: true }));
     expect(capped).toContain("At least 0 builds");
     expect(capped).not.toContain("No build ran");
-    expect(missesLine(status({ misses: 3, misses_truncated: true }))).toContain("At least 3 builds");
-    expect(unleasedLine(status({ unleased_running: null, unleased_error: "the process table couldn't be read" }))).toContain("couldn't be counted");
-    expect(unleasedLine(status({ unleased_running: 0 }))).toContain("Every running heavy build holds a slot");
-    expect(unleasedLine(status({ unleased_running: 3 }))).toContain("3 cargo or go builds running hold no slot");
+    expect(missesLine(status({ misses: 3, misses_truncated: true }))).toContain(
+      "At least 3 builds",
+    );
+    expect(
+      unleasedLine(
+        status({ unleased_running: null, unleased_error: "the process table couldn't be read" }),
+      ),
+    ).toContain("couldn't be counted");
+    expect(unleasedLine(status({ unleased_running: 0 }))).toContain(
+      "Every running heavy build holds a slot",
+    );
+    expect(unleasedLine(status({ unleased_running: 3 }))).toContain(
+      "3 cargo or go builds running hold no slot",
+    );
   });
 
   it("shows a lock with no record as an unknown holder, and ages a holder and a waiter", () => {
-    expect(holderCells({ slot: 2, pid: 99, record: null }, 5)).toEqual(["2", "pid 99, unknown", "unknown", "unknown"]);
-    const cells = holderCells({ slot: 1, pid: 10, record: record({ overflow: true }) }, 721_000_000_000);
+    expect(holderCells({ slot: 2, pid: 99, record: null }, 5)).toEqual([
+      "2",
+      "pid 99, unknown",
+      "unknown",
+      "unknown",
+    ]);
+    const cells = holderCells(
+      { slot: 1, pid: 10, record: record({ overflow: true }) },
+      721_000_000_000,
+    );
     expect(cells[1]).toContain("started without a slot");
     expect(cells[3]).toBe("12 min");
-    expect(waiterCells({ name: "n", record: record({ granted_mono_ns: null }) }, 1, 721_000_000_000)[0]).toBe("2");
+    expect(
+      waiterCells({ name: "n", record: record({ granted_mono_ns: null }) }, 1, 721_000_000_000)[0],
+    ).toBe("2");
   });
 
   it("names a terminal tab's place in the queue", () => {
@@ -97,25 +139,43 @@ describe("lease wording", () => {
 
   it("explains each activity state", () => {
     const base: IdleSession = {
-      terminal_session: "term-1", kind: "claude", pid: 1, start_us: 1, cwd: "/w",
-      footprint: { status: "value", value: 1 }, park_blocked: null,
+      terminal_session: "term-1",
+      kind: "claude",
+      pid: 1,
+      start_us: 1,
+      cwd: "/w",
+      footprint: { status: "value", value: 1 },
+      park_blocked: null,
       activity: { state: "idle", since_ms: 1_200_000, why: "it waits" },
     };
     expect(activityLine(base)).toBe("Idle for 20 min: it waits.");
-    expect(activityLine({ ...base, activity: { state: "busy", why: "it builds" } })).toBe("Not idle: it builds.");
-    expect(activityLine({ ...base, activity: { state: "unknown", why: "CPU unreadable" } })).toContain("Not known to be idle");
+    expect(activityLine({ ...base, activity: { state: "busy", why: "it builds" } })).toBe(
+      "Not idle: it builds.",
+    );
+    expect(
+      activityLine({ ...base, activity: { state: "unknown", why: "CPU unreadable" } }),
+    ).toContain("Not known to be idle");
   });
 
   it("offers Park only for an idle, resumable session that has been idle past the park time", () => {
     const idle: IdleSession = {
-      terminal_session: "term-1", kind: "claude", pid: 1, start_us: 1, cwd: "/w",
-      footprint: { status: "value", value: 1 }, park_blocked: null,
+      terminal_session: "term-1",
+      kind: "claude",
+      pid: 1,
+      start_us: 1,
+      cwd: "/w",
+      footprint: { status: "value", value: 1 },
+      park_blocked: null,
       activity: { state: "idle", since_ms: 3_600_000, why: "it waits" },
     };
     const report = { park_after_s: 3600 };
     expect(parkOffered(idle, report)).toBe(true);
-    expect(parkOffered({ ...idle, activity: { state: "idle", since_ms: 3_599_999, why: "x" } }, report)).toBe(false);
-    expect(parkOffered({ ...idle, park_blocked: "GitPulse did not launch it" }, report)).toBe(false);
+    expect(
+      parkOffered({ ...idle, activity: { state: "idle", since_ms: 3_599_999, why: "x" } }, report),
+    ).toBe(false);
+    expect(parkOffered({ ...idle, park_blocked: "GitPulse did not launch it" }, report)).toBe(
+      false,
+    );
     expect(parkOffered({ ...idle, terminal_session: null }, report)).toBe(false);
     expect(parkOffered({ ...idle, activity: { state: "unknown", why: "x" } }, report)).toBe(false);
     expect(parkOffered({ ...idle, activity: { state: "busy", why: "x" } }, report)).toBe(false);

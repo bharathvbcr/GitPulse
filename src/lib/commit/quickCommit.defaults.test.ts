@@ -52,7 +52,9 @@ describe("the real dependencies behind Quick Commit", () => {
       initialValue: "i",
       confirmLabel: "c",
     });
-    expect(askText).toHaveBeenCalledWith(expect.objectContaining({ title: "t", initialValue: "i" }));
+    expect(askText).toHaveBeenCalledWith(
+      expect.objectContaining({ title: "t", initialValue: "i" }),
+    );
     await deps.commitAll("feat: x");
     expect(fakeRepoStore.quickCommit).toHaveBeenCalledWith("feat: x");
     deps.setDraft("draft");

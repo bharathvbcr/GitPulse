@@ -90,7 +90,12 @@ describe("parseCodeintelResponse", () => {
   });
 
   describe("scope", () => {
-    const base = { available: true, items: [], truncated: false, source_freshness: { fresh: true } };
+    const base = {
+      available: true,
+      items: [],
+      truncated: false,
+      source_freshness: { fresh: true },
+    };
     const scope = {
       paths: ["src/lib"],
       languages: ["typescript"],
@@ -163,8 +168,10 @@ describe("parseCodeintelResponse folds walk_incomplete at the boundary", () => {
     // which is the one thing the field exists to prevent.
     for (const odd of ["---", "···", "!!!", "…", "-;-;-"]) {
       const parsed = ok(odd);
-      expect(parsed.walk_incomplete, `dropped a qualification for ${JSON.stringify(odd)}`)
-        .toBeTruthy();
+      expect(
+        parsed.walk_incomplete,
+        `dropped a qualification for ${JSON.stringify(odd)}`,
+      ).toBeTruthy();
     }
   });
 
@@ -266,16 +273,20 @@ describe("parseCodeintelStatus", () => {
   it("keeps a real analyzer-freshness sentence intact", () => {
     const real =
       "analyzer freshness unverified: whether the stored payload is current cannot be decided " +
-      "by this build: the answer is the compiled grammar version for \"markdown\", and this " +
+      'by this build: the answer is the compiled grammar version for "markdown", and this ' +
       "binary was built without the parsing frontend. Build with `--features parse` to ask.";
-    expect(parseCodeintelStatus({ available: true, db_path: "/x", freshness_reason: real })
-      .freshness_reason).toBe(real);
+    expect(
+      parseCodeintelStatus({ available: true, db_path: "/x", freshness_reason: real })
+        .freshness_reason,
+    ).toBe(real);
   });
 
   it("does not collapse an absent freshness_reason into null", () => {
     // "the backend said nothing" is not "the backend said null"; flattening
     // the two makes an unasked question look answered.
-    expect(parseCodeintelStatus({ available: true, db_path: "/x" }).freshness_reason).toBeUndefined();
+    expect(
+      parseCodeintelStatus({ available: true, db_path: "/x" }).freshness_reason,
+    ).toBeUndefined();
     expect(
       parseCodeintelStatus({ available: true, db_path: "/x", freshness_reason: null })
         .freshness_reason,
@@ -296,13 +307,19 @@ describe("buildFailureReason", () => {
 
   it("reads a --json refusal from the envelope on stdout, where stderr is empty", () => {
     const outcome = failed({ report: { error: "store at /w/.devcouncil is not a devmap store" } });
-    expect(buildFailureReason(outcome, "the build failed")).toBe("store at /w/.devcouncil is not a devmap store");
+    expect(buildFailureReason(outcome, "the build failed")).toBe(
+      "store at /w/.devcouncil is not a devmap store",
+    );
   });
 
   it("falls back to stderr, then to the caller's sentence", () => {
-    expect(buildFailureReason(failed({ stderr: " locked by pid 41\n" }), "x")).toBe("locked by pid 41");
+    expect(buildFailureReason(failed({ stderr: " locked by pid 41\n" }), "x")).toBe(
+      "locked by pid 41",
+    );
     for (const report of [undefined, null, "text", [], { error: "" }, { error: 7 }, { files: 3 }]) {
-      expect(buildFailureReason(failed({ report }), "the build failed"), String(report)).toBe("the build failed");
+      expect(buildFailureReason(failed({ report }), "the build failed"), String(report)).toBe(
+        "the build failed",
+      );
     }
   });
 });

@@ -30,7 +30,10 @@
 
   function scanRepository(repoPath: string, secondOpinion: boolean): Promise<SecretsReport> {
     return inflightScans.run(secondOpinion ? repoPath + SECOND_OPINION_KEY : repoPath, () =>
-      invoke<unknown>("cmd_scan_secrets", secondOpinion ? { repoPath, secondOpinion: true } : { repoPath }).then((payload) => {
+      invoke<unknown>(
+        "cmd_scan_secrets",
+        secondOpinion ? { repoPath, secondOpinion: true } : { repoPath },
+      ).then((payload) => {
         const next = parseSecretsReport(payload);
         if (shouldCache(secretsCache.get(repoPath), next)) secretsCache.set(repoPath, next);
         return next;

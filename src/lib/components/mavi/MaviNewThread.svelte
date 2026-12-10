@@ -48,7 +48,11 @@
   import { isTauri } from "../../platform";
   import { terminalDropZones } from "../../terminal/dropZoneRegistry";
   import { currentRepoPath, repoStore } from "../../stores/repoStore";
-  import { agentDefaults, agentDefaultsStore, saveAgentDefaults } from "../../stores/agentDefaultsStore";
+  import {
+    agentDefaults,
+    agentDefaultsStore,
+    saveAgentDefaults,
+  } from "../../stores/agentDefaultsStore";
   import { effectiveMode, modelChoiceOf } from "../../terminal/agentDefaults";
   import { agentModelCatalogs, loadAgentModels } from "../../terminal/agentModelCatalog";
   import { terminalLaunchRequests } from "../../terminal/launchRequests";
@@ -117,7 +121,9 @@
     }
   }
 
-  let defaultClaudeModel = $derived(modelChoiceOf($agentDefaultsStore.defaults, "claude").model ?? "");
+  let defaultClaudeModel = $derived(
+    modelChoiceOf($agentDefaultsStore.defaults, "claude").model ?? "",
+  );
   let defaultAgyModel = $derived(modelChoiceOf($agentDefaultsStore.defaults, "agy").model ?? "");
 
   let agentChosen = false;
@@ -168,7 +174,10 @@
   let agentTriggerEl: HTMLButtonElement | undefined = $state();
   let targetTriggerEl: HTMLButtonElement | undefined = $state();
 
-  function popoverConfig(kind: Exclude<ToolbarPopover, null>, anchorEl: HTMLElement | undefined): PopoverOptions {
+  function popoverConfig(
+    kind: Exclude<ToolbarPopover, null>,
+    anchorEl: HTMLElement | undefined,
+  ): PopoverOptions {
     return {
       anchor: { kind: "element", element: anchorEl, gap: 6, align: "start" },
       inset: 8,
@@ -229,12 +238,12 @@
   let claudeCatalogModels = $derived(
     claudeCatalogState?.status === "ready"
       ? claudeCatalogState.catalog.models
-      : claudeCatalogState?.previous?.models ?? [],
+      : (claudeCatalogState?.previous?.models ?? []),
   );
   let agyCatalogModels = $derived(
     agyCatalogState?.status === "ready"
       ? agyCatalogState.catalog.models
-      : agyCatalogState?.previous?.models ?? [],
+      : (agyCatalogState?.previous?.models ?? []),
   );
   let modelsLoading = $derived(
     claudeCatalogState?.status === "loading" || agyCatalogState?.status === "loading",
@@ -263,7 +272,9 @@
   });
 
   let slashCommands = $derived(
-    activeTrigger?.kind === "/" ? filterSlashCommands(activeTrigger.query, { inThread: false, working: false }) : [],
+    activeTrigger?.kind === "/"
+      ? filterSlashCommands(activeTrigger.query, { inThread: false, working: false })
+      : [],
   );
   let matchedFiles = $derived(
     activeTrigger?.kind === "@" ? filterRepoFiles(repoFiles, activeTrigger.query) : [],
@@ -296,14 +307,20 @@
       maviStore.records.some((r) => {
         if (r.target.kind !== "local") return false;
         const phase = maviStore.summaryOf(r)?.phase;
-        return !!phase && phase !== "ended" && r.target.root.replace(/[\\/]+$/, "") === $currentRepoPath!.replace(/[\\/]+$/, "");
+        return (
+          !!phase &&
+          phase !== "ended" &&
+          r.target.root.replace(/[\\/]+$/, "") === $currentRepoPath!.replace(/[\\/]+$/, "")
+        );
       }),
   );
   /** Agent terminals already working in this checkout (their edits are not this thread's). */
   let terminalAgentsHere = $derived(
     $currentRepoPath
       ? runningAgents($terminalSessions).filter((record) =>
-          sameRepo(record.checkout ?? record.repoPath, $currentRepoPath!, { caseInsensitive: isCaseInsensitiveFs() }),
+          sameRepo(record.checkout ?? record.repoPath, $currentRepoPath!, {
+            caseInsensitive: isCaseInsensitiveFs(),
+          }),
         ).length
       : 0,
   );
@@ -326,7 +343,10 @@
   }
 
   onMount(() => {
-    void maviClient.sshHosts().then((list) => (hosts = list)).catch(() => (hosts = []));
+    void maviClient
+      .sshHosts()
+      .then((list) => (hosts = list))
+      .catch(() => (hosts = []));
     if (message) fit();
     if (typeof document !== "undefined" && !document.querySelector("[data-dialog-scrim]")) {
       promptEl?.focus();
@@ -348,7 +368,9 @@
       (agent === "agy"
         ? !!$currentRepoPath
         : (mode !== "bypass" || acknowledged) &&
-          (where === "local" ? !!$currentRepoPath : host.trim().length > 0 && dir.trim().length > 0 && probeOk)),
+          (where === "local"
+            ? !!$currentRepoPath
+            : host.trim().length > 0 && dir.trim().length > 0 && probeOk)),
   );
 
   $effect(() => {
@@ -395,7 +417,9 @@
       await applyReplacement("");
       if (busyHere) {
         newWorktree = true;
-        toastStore.info("Another Mavi thread is working in this repository, so a new worktree is required.");
+        toastStore.info(
+          "Another Mavi thread is working in this repository, so a new worktree is required.",
+        );
       } else {
         newWorktree = !newWorktree;
       }
@@ -537,7 +561,9 @@
       try {
         const picked = await maviClient.pickFiles($currentRepoPath);
         if (picked.length === 0) return;
-        mergeIncomingAttachments(picked.map((info) => attachmentDraftFromInfo(info, $currentRepoPath)));
+        mergeIncomingAttachments(
+          picked.map((info) => attachmentDraftFromInfo(info, $currentRepoPath)),
+        );
       } catch (e) {
         toastStore.warning(`Couldn't pick files: ${e instanceof Error ? e.message : String(e)}`);
       }
@@ -674,7 +700,10 @@
 
   /** Creates the sibling worktree; its path, or null after saying why not. */
   async function createWorktree(repo: string): Promise<string | null> {
-    const plan = planWorktree(repo, slugFromMessage(message || fallbackTitleForAttachments(attachments)));
+    const plan = planWorktree(
+      repo,
+      slugFromMessage(message || fallbackTitleForAttachments(attachments)),
+    );
     if (!plan) {
       error = "Couldn't work out where to put a sibling worktree for this repository.";
       return null;
@@ -699,7 +728,8 @@
       else error = `Couldn't create the worktree: ${outcome.error ?? "it did not complete."}`;
       return null;
     }
-    for (const notice of worktreeSetupNotices(outcome.output ?? {}, "create")) toastStore.warning(notice);
+    for (const notice of worktreeSetupNotices(outcome.output ?? {}, "create"))
+      toastStore.warning(notice);
     return outcome.output?.path ?? plan.path;
   }
 

@@ -42,7 +42,10 @@ describe("buildSplitRows alignment", () => {
   });
 
   it("collapses a balanced block to one row per pair, not two", () => {
-    const lines = diff(...Array.from({ length: 400 }, (_, i) => `-old ${i}`), ...Array.from({ length: 400 }, (_, i) => `+new ${i}`));
+    const lines = diff(
+      ...Array.from({ length: 400 }, (_, i) => `-old ${i}`),
+      ...Array.from({ length: 400 }, (_, i) => `+new ${i}`),
+    );
     expect(codeRows(lines)).toHaveLength(400);
   });
 
@@ -224,9 +227,7 @@ describe("tones", () => {
 
   it("gives split chrome the same tones the unified list would", () => {
     const model = buildSplitRows(
-      parseUnifiedDiff(
-        ["diff --git a/x b/x", "index 1..2", "@@ -1 +1 @@", " ctx", ""].join("\n"),
-      ),
+      parseUnifiedDiff(["diff --git a/x b/x", "index 1..2", "@@ -1 +1 @@", " ctx", ""].join("\n")),
     );
     expect([...splitTones(model)]).toEqual([TONE_FILE, TONE_NONE, TONE_HUNK, TONE_CTX]);
   });
@@ -240,7 +241,9 @@ describe("tones", () => {
 
 describe("nextChangeRow", () => {
   const tones = (pattern: string) =>
-    new Uint8Array([...pattern].map((c) => (c === "+" ? TONE_ADD : c === "-" ? TONE_DEL : TONE_CTX)));
+    new Uint8Array(
+      [...pattern].map((c) => (c === "+" ? TONE_ADD : c === "-" ? TONE_DEL : TONE_CTX)),
+    );
 
   it("lands on the first line of the next block, not the next changed line", () => {
     //          0123456789

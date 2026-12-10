@@ -1,7 +1,18 @@
 <script lang="ts">
-  import { ChevronDown, ChevronRight, FileDiff, Filter, MessageSquarePlus, Trash2 } from "@lucide/svelte";
+  import {
+    ChevronDown,
+    ChevronRight,
+    FileDiff,
+    Filter,
+    MessageSquarePlus,
+    Trash2,
+  } from "@lucide/svelte";
   import { splitUnifiedPatch, type UnifiedFileStatus } from "../diff/unifiedPatch";
-  import type { AddReviewCommentInput, ReviewComment, ReviewCommentSide } from "../diff/reviewComments";
+  import type {
+    AddReviewCommentInput,
+    ReviewComment,
+    ReviewCommentSide,
+  } from "../diff/reviewComments";
 
   interface Props {
     patch: string;
@@ -50,9 +61,17 @@
     draftNote = "";
   }
 
-  function commentsForLine(filePath: string, lineNumber: number, side: ReviewCommentSide): ReviewComment[] {
+  function commentsForLine(
+    filePath: string,
+    lineNumber: number,
+    side: ReviewCommentSide,
+  ): ReviewComment[] {
     return comments.filter(
-      (c) => c.filePath === filePath && c.side === side && lineNumber >= c.startLine && lineNumber <= c.endLine,
+      (c) =>
+        c.filePath === filePath &&
+        c.side === side &&
+        lineNumber >= c.startLine &&
+        lineNumber <= c.endLine,
     );
   }
 

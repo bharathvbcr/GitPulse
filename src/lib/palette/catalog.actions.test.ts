@@ -15,8 +15,13 @@ vi.mock("../desktop/clipboard", () => ({ copyText: vi.fn() }));
 const snapshot = (patch: Partial<RepoState> = {}): RepoState => ({ ...get(repoStore), ...patch });
 const ready = (patch: Partial<RepoState> = {}) =>
   snapshot({
-    activeTabId: "tab-1", currentPath: "/repo", currentBranch: "main", isLoading: false, isBare: false,
-    operation: { operation: "merge", probeFailed: false }, ...patch,
+    activeTabId: "tab-1",
+    currentPath: "/repo",
+    currentBranch: "main",
+    isLoading: false,
+    isBare: false,
+    operation: { operation: "merge", probeFailed: false },
+    ...patch,
   } as Partial<RepoState>);
 
 afterEach(() => vi.restoreAllMocks());
@@ -64,7 +69,10 @@ describe("palette commands that hand off to the stores and views", () => {
   it("pulls with rebase against the repository the palette was built for", async () => {
     const pull = vi.spyOn(repoStore, "pull").mockResolvedValue(undefined as never);
     await find(ready(), "pull-rebase").action();
-    expect(pull).toHaveBeenCalledWith(undefined, undefined, true, { tabId: "tab-1", path: "/repo" });
+    expect(pull).toHaveBeenCalledWith(undefined, undefined, true, {
+      tabId: "tab-1",
+      path: "/repo",
+    });
   });
 
   it("drives each repository-group command through the store", async () => {
@@ -85,8 +93,12 @@ describe("palette commands that hand off to the stores and views", () => {
   });
 
   it("flips collapsing of inactive group tabs from its current setting, and toggles the shell rule", async () => {
-    const setCollapse = vi.spyOn(interfaceStore, "setCollapseInactiveGroupTabs").mockImplementation(() => {});
-    const toggleShells = vi.spyOn(interfaceStore, "toggleCollapseInactiveIncludeShells").mockImplementation(() => {});
+    const setCollapse = vi
+      .spyOn(interfaceStore, "setCollapseInactiveGroupTabs")
+      .mockImplementation(() => {});
+    const toggleShells = vi
+      .spyOn(interfaceStore, "toggleCollapseInactiveIncludeShells")
+      .mockImplementation(() => {});
     const current = get(interfaceStore).collapseInactiveGroupTabs;
     await find(ready(), "collapse_inactive_group_tabs").action();
     expect(setCollapse).toHaveBeenCalledWith(!current);

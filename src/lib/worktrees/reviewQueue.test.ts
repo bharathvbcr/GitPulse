@@ -31,8 +31,19 @@ describe("worktree reviewQueue and batch land helpers", () => {
     wt({ path: "/repo", name: "main", branch: "main", is_main: true, dirty_files: 0 }),
     wt({ path: "/repo/.gitpulse/worktrees/a", name: "a", branch: "feat/a", dirty_files: 3 }),
     wt({ path: "/repo/.gitpulse/worktrees/b", name: "b", branch: "feat/b", dirty_files: 0 }),
-    wt({ path: "/repo/.gitpulse/worktrees/c", name: "c", branch: "gitpulse/task-c", dirty_files: 1 }),
-    wt({ path: "/repo/.gitpulse/worktrees/d", name: "d", branch: "feat/d", dirty_files: 0, is_locked: true }),
+    wt({
+      path: "/repo/.gitpulse/worktrees/c",
+      name: "c",
+      branch: "gitpulse/task-c",
+      dirty_files: 1,
+    }),
+    wt({
+      path: "/repo/.gitpulse/worktrees/d",
+      name: "d",
+      branch: "feat/d",
+      dirty_files: 0,
+      is_locked: true,
+    }),
   ];
 
   it("filters dirty worktrees and steps forward/backward with wrap", () => {
@@ -49,7 +60,16 @@ describe("worktree reviewQueue and batch land helpers", () => {
     expect(eligible.map((w) => w.name)).toEqual(["b"]);
 
     const lanes = buildBatchMergeLanes(
-      [...list, wt({ path: "/repo/.gitpulse/worktrees/e", name: "e", branch: "gitpulse/task-e", head: "deadbeef", dirty_files: 0 })],
+      [
+        ...list,
+        wt({
+          path: "/repo/.gitpulse/worktrees/e",
+          name: "e",
+          branch: "gitpulse/task-e",
+          head: "deadbeef",
+          dirty_files: 0,
+        }),
+      ],
       new Set(["/repo/.gitpulse/worktrees/b", "/repo/.gitpulse/worktrees/e"]),
       { verifyInScratch: true },
     );

@@ -1,11 +1,6 @@
 import { readFileSync } from "node:fs";
 import { afterEach, describe, expect, it } from "vitest";
-import {
-  BACKDROP_IN_MS,
-  BACKDROP_OUT_MS,
-  CARD_IN_MS,
-  CARD_OUT_MS,
-} from "../ui/transitions";
+import { BACKDROP_IN_MS, BACKDROP_OUT_MS, CARD_IN_MS, CARD_OUT_MS } from "../ui/transitions";
 import { setReduceMotionOverride, type MediaMatch } from "./easing";
 import { BAKED_SPRINGS } from "./springs.generated";
 import {
@@ -98,7 +93,9 @@ describe("easings", () => {
     const declared = /--mac-liquid-ease:\s*([^;]+);/.exec(css)?.[1]?.trim();
     expect(declared).toBe(LIQUID_EASE_FALLBACK);
     for (const token of EASING_TOKENS) {
-      expect(EASING_FALLBACK[token], token).toBe(token === "exit" ? EXIT_EASE : LIQUID_EASE_FALLBACK);
+      expect(EASING_FALLBACK[token], token).toBe(
+        token === "exit" ? EXIT_EASE : LIQUID_EASE_FALLBACK,
+      );
       expect(EASING_FALLBACK[token], token).not.toContain("linear(");
     }
   });
@@ -160,11 +157,16 @@ describe("cssVariables", () => {
 
   it("upgrades exactly the four springs inside one @supports block, once each", () => {
     const overrides = cssSpringOverrides();
-    expect(overrides.startsWith("@supports (transition-timing-function: linear(0, 1)) {")).toBe(true);
-    const defined = [...overrides.matchAll(/^\s+(--gp-[a-z-]+):\s*(.+);$/gm)];
-    expect(defined.map((m) => m[1]).sort()).toEqual(
-      ["--gp-ease-effect", "--gp-ease-spatial", "--gp-ease-spatial-fast", "--gp-ease-spatial-slow"],
+    expect(overrides.startsWith("@supports (transition-timing-function: linear(0, 1)) {")).toBe(
+      true,
     );
+    const defined = [...overrides.matchAll(/^\s+(--gp-[a-z-]+):\s*(.+);$/gm)];
+    expect(defined.map((m) => m[1]).sort()).toEqual([
+      "--gp-ease-effect",
+      "--gp-ease-spatial",
+      "--gp-ease-spatial-fast",
+      "--gp-ease-spatial-slow",
+    ]);
     for (const m of defined) expect(m[2]).toMatch(/^linear\(/);
     expect(overrides).not.toContain("--gp-dur-");
     expect(overrides).not.toContain("--gp-ease-exit");

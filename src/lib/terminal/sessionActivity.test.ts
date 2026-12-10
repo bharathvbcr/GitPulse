@@ -28,9 +28,14 @@ describe("the attention vocabulary matches the native notifier's", () => {
     // Read from the Rust table rather than listed here, so an event added
     // there fails this test instead of reaching the pane as "Signalled".
     const bridge = readFileSync(join(here, "../../../src-tauri/src/alerts/bridge.rs"), "utf8");
-    const table = bridge.slice(bridge.indexOf("pub const EVENTS"), bridge.indexOf("];", bridge.indexOf("pub const EVENTS")));
+    const table = bridge.slice(
+      bridge.indexOf("pub const EVENTS"),
+      bridge.indexOf("];", bridge.indexOf("pub const EVENTS")),
+    );
     const rows = [
-      ...table.matchAll(/name:\s*"([a-z_]+)"[^}]*need:\s*Need::(\w+)[^}]*urgency:\s*Urgency::(\w+)/g),
+      ...table.matchAll(
+        /name:\s*"([a-z_]+)"[^}]*need:\s*Need::(\w+)[^}]*urgency:\s*Urgency::(\w+)/g,
+      ),
     ].map((match) => ({ name: match[1], need: match[2], urgency: match[3] }));
     expect(rows.length).toBeGreaterThanOrEqual(12);
     expect(Object.keys(ATTENTION_EVENTS).sort()).toEqual(rows.map((r) => r.name).sort());
@@ -120,13 +125,35 @@ describe("the attention vocabulary matches the native notifier's", () => {
 
 describe("isReaderInput", () => {
   it("counts keys, text, Enter and Ctrl-C as the reader's", () => {
-    for (const data of ["y", "2", "\r", "\x03", "\x1bOP", "hello world", "\x1b[200~pasted\x1b[201~", "\x1b"]) {
+    for (const data of [
+      "y",
+      "2",
+      "\r",
+      "\x03",
+      "\x1bOP",
+      "hello world",
+      "\x1b[200~pasted\x1b[201~",
+      "\x1b",
+    ]) {
       expect(isReaderInput(data), JSON.stringify(data)).toBe(true);
     }
   });
 
   it("does not count a navigation key: a menu is answered by Enter, Escape or a digit, not by moving through it", () => {
-    for (const data of ["\x1b[A", "\x1b[B", "\x1b[C\x1b[D", "\x1b[1;5A", "\x1b[3~", "\x1b[Z", "\x1b[H", "\x1b[200~\x1b[201~", "\x1bOA", "\x1bOB", "\x1bOH", "\x1bOF"]) {
+    for (const data of [
+      "\x1b[A",
+      "\x1b[B",
+      "\x1b[C\x1b[D",
+      "\x1b[1;5A",
+      "\x1b[3~",
+      "\x1b[Z",
+      "\x1b[H",
+      "\x1b[200~\x1b[201~",
+      "\x1bOA",
+      "\x1bOB",
+      "\x1bOH",
+      "\x1bOF",
+    ]) {
       expect(isReaderInput(data), JSON.stringify(data)).toBe(false);
     }
   });
@@ -137,8 +164,20 @@ describe("isReaderInput", () => {
   });
 
   it("does not count replies xterm sends on the program's behalf", () => {
-    for (const data of ["\x1b[I", "\x1b[O", "\x1b[12;40R", "\x1b[?1;2c", "\x1b[>0;276;0c", "\x1b[?2004;1$y",
-      "\x1b]11;rgb:0000/0000/0000\x07", "\x1b]10;rgb:ffff/ffff/ffff\x1b\\", "\x1b[<0;10;5M", "\x1b[M !!", "\x1b[I\x1b[12;40R", ""]) {
+    for (const data of [
+      "\x1b[I",
+      "\x1b[O",
+      "\x1b[12;40R",
+      "\x1b[?1;2c",
+      "\x1b[>0;276;0c",
+      "\x1b[?2004;1$y",
+      "\x1b]11;rgb:0000/0000/0000\x07",
+      "\x1b]10;rgb:ffff/ffff/ffff\x1b\\",
+      "\x1b[<0;10;5M",
+      "\x1b[M !!",
+      "\x1b[I\x1b[12;40R",
+      "",
+    ]) {
       expect(isReaderInput(data), JSON.stringify(data)).toBe(false);
     }
   });
@@ -150,21 +189,35 @@ describe("isReaderInput", () => {
 
 describe("parseAttention", () => {
   it("turns a hook event into what it asks of the reader", () => {
-    expect(parseAttention({ session: "term-1-a", channel: "hook", event: "permission_prompt", detail: "Bash: cargo test" }, 5))
-      .toEqual({
-        session: "term-1-a",
-        attention: {
-          kind: "needs-you",
-          urgency: "blocking",
-          event: "permission_prompt",
+    expect(
+      parseAttention(
+        {
+          session: "term-1-a",
           channel: "hook",
-          label: "Needs your permission",
+          event: "permission_prompt",
           detail: "Bash: cargo test",
-          at: 5,
         },
-      });
-    expect(parseAttention({ session: "t", channel: "hook", event: "agent_completed" }, 5)?.attention?.kind).toBe("finished");
-    expect(parseAttention({ session: "t", channel: "hook", event: "error" }, 5)?.attention?.kind).toBe("error");
+        5,
+      ),
+    ).toEqual({
+      session: "term-1-a",
+      attention: {
+        kind: "needs-you",
+        urgency: "blocking",
+        event: "permission_prompt",
+        channel: "hook",
+        label: "Needs your permission",
+        detail: "Bash: cargo test",
+        at: 5,
+      },
+    });
+    expect(
+      parseAttention({ session: "t", channel: "hook", event: "agent_completed" }, 5)?.attention
+        ?.kind,
+    ).toBe("finished");
+    expect(
+      parseAttention({ session: "t", channel: "hook", event: "error" }, 5)?.attention?.kind,
+    ).toBe("error");
   });
 
   it("calls a terminal signal with no event signalled — never needs-you", () => {
@@ -177,14 +230,20 @@ describe("parseAttention", () => {
       detail: null,
       at: 5,
     });
-    expect(parseAttention({ session: "t", channel: "bell", event: null }, 5)?.attention?.kind).toBe("signalled");
+    expect(parseAttention({ session: "t", channel: "bell", event: null }, 5)?.attention?.kind).toBe(
+      "signalled",
+    );
   });
 
   it("drops an event the table does not name, saying so once, instead of counting it as asking", () => {
     const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
     try {
-      expect(parseAttention({ session: "t", channel: "hook", event: "not_in_table" }, 5)).toBeNull();
-      expect(parseAttention({ session: "t", channel: "hook", event: "not_in_table" }, 6)).toBeNull();
+      expect(
+        parseAttention({ session: "t", channel: "hook", event: "not_in_table" }, 5),
+      ).toBeNull();
+      expect(
+        parseAttention({ session: "t", channel: "hook", event: "not_in_table" }, 6),
+      ).toBeNull();
       expect(warn).toHaveBeenCalledTimes(1);
       expect(String(warn.mock.calls[0][0])).toContain("not_in_table");
       // Inherited names are not table entries, and neither is a non-string.
@@ -194,29 +253,50 @@ describe("parseAttention", () => {
       const activity = createSessionActivity(() => 100);
       activity.announce({ session: "term-1", channel: "hook", event: "future_event" });
       expect(get(activity).has("term-1")).toBe(false);
-      expect(activity.replay([{ session: "term-1", channel: "hook", event: "future_event", age_ms: 1 }], 0)).toBe(0);
+      expect(
+        activity.replay(
+          [{ session: "term-1", channel: "hook", event: "future_event", age_ms: 1 }],
+          0,
+        ),
+      ).toBe(0);
     } finally {
       warn.mockRestore();
     }
   });
 
   it("refuses a malformed announcement rather than guessing", () => {
-    for (const raw of [null, "x", [], {}, { session: "", channel: "hook" }, { session: "../x", channel: "hook" }, { session: "t" }, { session: "a".repeat(129), channel: "bell" }]) {
+    for (const raw of [
+      null,
+      "x",
+      [],
+      {},
+      { session: "", channel: "hook" },
+      { session: "../x", channel: "hook" },
+      { session: "t" },
+      { session: "a".repeat(129), channel: "bell" },
+    ]) {
       expect(parseAttention(raw, 1), JSON.stringify(raw)).toBeNull();
     }
   });
 
   it("strips control characters and bounds what the program said", () => {
-    const parsed = parseAttention({ session: "t", channel: "osc9", detail: `\x1b[31m${"z".repeat(5000)}\x07` }, 1);
+    const parsed = parseAttention(
+      { session: "t", channel: "osc9", detail: `\x1b[31m${"z".repeat(5000)}\x07` },
+      1,
+    );
     expect(parsed?.attention?.detail?.length).toBeLessThanOrEqual(240);
     // biome-ignore lint/suspicious/noControlCharactersInRegex: intentional control-character/ANSI pattern
     expect(parsed?.attention?.detail).not.toMatch(/[\x00-\x1f]/);
-    expect(parseAttention({ session: "t", channel: "osc9", detail: "   " }, 1)?.attention?.detail).toBeNull();
+    expect(
+      parseAttention({ session: "t", channel: "osc9", detail: "   " }, 1)?.attention?.detail,
+    ).toBeNull();
   });
 });
 
 describe("createSessionActivity's default clock", () => {
-  afterEach(() => { vi.restoreAllMocks(); });
+  afterEach(() => {
+    vi.restoreAllMocks();
+  });
 
   it("reads the page's wall clock when it is asked, not the one it was built with", () => {
     const activity = createSessionActivity();
@@ -228,14 +308,22 @@ describe("createSessionActivity's default clock", () => {
 
 describe("createSessionActivity", () => {
   let now = 1_000_000;
-  beforeEach(() => { vi.useFakeTimers(); now = 1_000_000; });
-  afterEach(() => { vi.useRealTimers(); });
+  beforeEach(() => {
+    vi.useFakeTimers();
+    now = 1_000_000;
+  });
+  afterEach(() => {
+    vi.useRealTimers();
+  });
   const make = () => createSessionActivity(() => now);
 
   it("keeps attention until the reader types, however much the agent prints", () => {
     const activity = make();
     activity.announce({ session: "term-1", channel: "hook", event: "agent_completed" });
-    for (let i = 0; i < 20; i += 1) { now += 300; activity.output("term-1"); }
+    for (let i = 0; i < 20; i += 1) {
+      now += 300;
+      activity.output("term-1");
+    }
     activity.input("term-1", "\x1b[I");
     expect(get(activity).get("term-1")?.attention?.kind).toBe("finished");
     activity.input("term-1", "y");
@@ -253,9 +341,14 @@ describe("createSessionActivity", () => {
   it("publishes output at most once a second per session, and the last one still lands", () => {
     const activity = make();
     let publishes = 0;
-    const stop = activity.subscribe(() => { publishes += 1; });
+    const stop = activity.subscribe(() => {
+      publishes += 1;
+    });
     publishes = 0;
-    for (let i = 0; i < 100; i += 1) { now += 10; activity.output("term-1"); }
+    for (let i = 0; i < 100; i += 1) {
+      now += 10;
+      activity.output("term-1");
+    }
     expect(publishes).toBe(1);
     now += ACTIVITY_PUBLISH_MS;
     vi.advanceTimersByTime(ACTIVITY_PUBLISH_MS);
@@ -270,7 +363,9 @@ describe("createSessionActivity", () => {
     // not cost twenty publishes a second.
     const activity = make();
     let publishes = 0;
-    const stop = activity.subscribe(() => { publishes += 1; });
+    const stop = activity.subscribe(() => {
+      publishes += 1;
+    });
     publishes = 0;
     const sessions = Array.from({ length: 20 }, (_, i) => `term-${i}`);
     for (let tick = 0; tick < 10; tick += 1) {
@@ -281,14 +376,18 @@ describe("createSessionActivity", () => {
     now += ACTIVITY_PUBLISH_MS;
     vi.advanceTimersByTime(ACTIVITY_PUBLISH_MS);
     expect(publishes).toBe(2);
-    for (const session of sessions) expect(get(activity).get(session)?.lastOutputAt).toBe(1_000_000 + 100);
+    for (const session of sessions)
+      expect(get(activity).get(session)?.lastOutputAt).toBe(1_000_000 + 100);
     stop();
   });
 
   it("treats a title change as a sign of life and keeps the title clean", () => {
     const activity = make();
     activity.title("term-1", "\x1b]0;✳ Fixing the importer\x07");
-    expect(get(activity).get("term-1")).toMatchObject({ title: "]0;✳ Fixing the importer", lastOutputAt: now });
+    expect(get(activity).get("term-1")).toMatchObject({
+      title: "]0;✳ Fixing the importer",
+      lastOutputAt: now,
+    });
     activity.title("term-2", "x".repeat(1000));
     vi.advanceTimersByTime(ACTIVITY_PUBLISH_MS);
     expect(get(activity).get("term-2")?.title?.length).toBe(120);
@@ -307,7 +406,10 @@ describe("createSessionActivity", () => {
 
   it("stays bounded, giving way the longest-quiet session first", () => {
     const activity = make();
-    for (let i = 0; i < MAX_TRACKED_ACTIVITY + 25; i += 1) { now += 1; activity.output(`term-${i}`); }
+    for (let i = 0; i < MAX_TRACKED_ACTIVITY + 25; i += 1) {
+      now += 1;
+      activity.output(`term-${i}`);
+    }
     vi.advanceTimersByTime(ACTIVITY_PUBLISH_MS);
     const tracked = get(activity);
     expect(tracked.size).toBe(MAX_TRACKED_ACTIVITY);
@@ -317,7 +419,12 @@ describe("createSessionActivity", () => {
 });
 
 describe("what answers a request", () => {
-  const ask = { session: "term-1", channel: "hook", event: "permission_request", detail: "Bash: cargo test" };
+  const ask = {
+    session: "term-1",
+    channel: "hook",
+    event: "permission_request",
+    detail: "Bash: cargo test",
+  };
 
   it("clears on the notifier's word that it was answered, and only then", () => {
     let now = 1_000;
@@ -326,7 +433,9 @@ describe("what answers a request", () => {
     for (const event of ["prompt_submitted", "tool_finished", "session_ended"]) {
       activity.announce(ask);
       now += 1;
-      expect(activity.announce({ session: "term-1", channel: "hook", event, detail: "ignored" })).toBe(true);
+      expect(
+        activity.announce({ session: "term-1", channel: "hook", event, detail: "ignored" }),
+      ).toBe(true);
       expect(get(activity).get("term-1")?.attention, event).toBeNull();
     }
   });
@@ -370,28 +479,62 @@ describe("what answers a request", () => {
 
   it("refuses a hostile snapshot without throwing", () => {
     const activity = createSessionActivity(() => 1_000);
-    for (const raw of [null, {}, "x", [null, 7, { session: "../x" }, { session: "term-1", channel: "hook", event: "prompt_submitted" }]]) {
+    for (const raw of [
+      null,
+      {},
+      "x",
+      [
+        null,
+        7,
+        { session: "../x" },
+        { session: "term-1", channel: "hook", event: "prompt_submitted" },
+      ],
+    ]) {
       expect(activity.replay(raw, 0)).toBe(0);
     }
     // An absurd or negative age does not reach back past a week or forward in time.
-    activity.replay([{ ...ask, age_ms: Number.MAX_SAFE_INTEGER }, { ...ask, session: "term-2", age_ms: -5 }], 0);
+    activity.replay(
+      [
+        { ...ask, age_ms: Number.MAX_SAFE_INTEGER },
+        { ...ask, session: "term-2", age_ms: -5 },
+      ],
+      0,
+    );
     expect(get(activity).get("term-1")?.attention?.at).toBe(1_000 - 7 * 24 * 60 * 60 * 1000);
     expect(get(activity).get("term-2")?.attention?.at).toBe(1_000);
     // Bounded however long the list.
-    const flood = Array.from({ length: MAX_TRACKED_ACTIVITY * 10 }, (_, i) => ({ ...ask, session: `term-${i}` }));
+    const flood = Array.from({ length: MAX_TRACKED_ACTIVITY * 10 }, (_, i) => ({
+      ...ask,
+      session: `term-${i}`,
+    }));
     activity.replay(flood, 0);
     expect(get(activity).size).toBeLessThanOrEqual(MAX_TRACKED_ACTIVITY);
   });
 
   it("binds before it catches up, and a failed catch-up does not undo the listener", async () => {
     const order: string[] = [];
-    const listen = async () => { order.push("listen"); return () => {}; };
+    const listen = async () => {
+      order.push("listen");
+      return () => {};
+    };
     const activity = createSessionActivity(() => 1);
-    const unlisten = await bindAttention(listen, activity, async () => { order.push("standing"); return []; });
+    const unlisten = await bindAttention(listen, activity, async () => {
+      order.push("standing");
+      return [];
+    });
     expect(order).toEqual(["listen", "standing"]);
     expect(typeof unlisten).toBe("function");
     let reported: unknown = null;
-    const kept = await bindAttention(listen, activity, async () => { throw new Error("host gone"); }, (error) => { reported = error; });
+    const kept = await bindAttention(
+      listen,
+      activity,
+      async () => {
+        throw new Error("host gone");
+      },
+      (error) => {
+        reported = error;
+      },
+    );
     expect(typeof kept).toBe("function");
     expect(String(reported)).toContain("host gone");
   });
@@ -399,7 +542,9 @@ describe("what answers a request", () => {
   it("cleans every row of the shared table exactly as the Rust cleaner does", () => {
     // `src-tauri/src/alerts/text_tests.rs` reads the same file and asserts the
     // same `clean` column against `alerts::text::sanitize`.
-    const table = JSON.parse(readFileSync(join(here, "../../../scripts/fixtures/sanitize-cases.json"), "utf8")) as {
+    const table = JSON.parse(
+      readFileSync(join(here, "../../../scripts/fixtures/sanitize-cases.json"), "utf8"),
+    ) as {
       cases: Array<{ name: string; input: string; clean: string }>;
     };
     expect(table.cases.length).toBeGreaterThanOrEqual(15);
@@ -408,21 +553,32 @@ describe("what answers a request", () => {
     }
     const names = table.cases.map((row) => row.input).join("");
     for (const probe of ["‮", "⁦", "⁩", "​", "‏", "﻿", "\u{e0001}", ""]) {
-      expect(names.includes(probe), `no row exercises U+${probe.codePointAt(0)!.toString(16)}`).toBe(true);
+      expect(
+        names.includes(probe),
+        `no row exercises U+${probe.codePointAt(0)!.toString(16)}`,
+      ).toBe(true);
     }
   });
 
   it("holds every attention and title path to that cleaner", () => {
     const activity = createSessionActivity(() => 10);
-    activity.announce({ session: "term-1", channel: "hook", event: "permission_prompt", detail: "rm‮ -rf​ /" });
+    activity.announce({
+      session: "term-1",
+      channel: "hook",
+      event: "permission_prompt",
+      detail: "rm‮ -rf​ /",
+    });
     expect(get(activity).get("term-1")?.attention?.detail).toBe("rm -rf /");
     activity.title("term-1", "⁦build⁩﻿ ok");
     expect(get(activity).get("term-1")?.title).toBe("build ok");
   });
 
   it("leaves a bell and a finished agent out of asksForReader by default", () => {
-    expect([..."needs-you error signalled finished".split(" "), null].map((kind) => asksForReader(kind as never)))
-      .toEqual([true, true, false, false, false]);
+    expect(
+      [..."needs-you error signalled finished".split(" "), null].map((kind) =>
+        asksForReader(kind as never),
+      ),
+    ).toEqual([true, true, false, false, false]);
   });
 
   describe("the bell setting", () => {
@@ -430,8 +586,11 @@ describe("what answers a request", () => {
 
     it("with the bell setting on, signalled is an ask; off drops signalled while needs-you/error stay", () => {
       setSignalledAsksForReader(true);
-      expect([..."needs-you error signalled finished".split(" "), null].map((kind) => asksForReader(kind as never)))
-        .toEqual([true, true, true, false, false]);
+      expect(
+        [..."needs-you error signalled finished".split(" "), null].map((kind) =>
+          asksForReader(kind as never),
+        ),
+      ).toEqual([true, true, true, false, false]);
       setSignalledAsksForReader(false);
       expect(asksForReader("signalled")).toBe(false);
       expect(asksForReader("needs-you")).toBe(true);
@@ -724,7 +883,13 @@ describe("what answers a request", () => {
     it("treats idle_prompt as informational finished rather than blocking", async () => {
       const { activityAttentionLabel, activityToAgentStatus } = await import("./sessionActivity");
       const parsed = parseAttention(
-        { session: "term-idle", channel: "hook", event: "idle_prompt", urgency: "informational", at: 42_000 },
+        {
+          session: "term-idle",
+          channel: "hook",
+          event: "idle_prompt",
+          urgency: "informational",
+          at: 42_000,
+        },
         99_000,
       );
       expect(parsed).toEqual({
@@ -743,11 +908,15 @@ describe("what answers a request", () => {
       expect(asksForReader(parsed?.attention?.kind)).toBe(false);
       expect(isBlockingAttention(parsed?.attention)).toBe(false);
       expect(isInformationalAttention(parsed?.attention)).toBe(true);
-      expect(activityToAgentStatus({ lastOutputAt: null, title: null, attention: parsed!.attention })).toEqual({
+      expect(
+        activityToAgentStatus({ lastOutputAt: null, title: null, attention: parsed!.attention }),
+      ).toEqual({
         state: "done",
         detail: "Waiting for you",
       });
-      expect(activityAttentionLabel({ lastOutputAt: null, title: null, attention: parsed!.attention })).toBeNull();
+      expect(
+        activityAttentionLabel({ lastOutputAt: null, title: null, attention: parsed!.attention }),
+      ).toBeNull();
     });
 
     it("preserves M3a Attention payload fields and handles event-less urgency values", () => {
@@ -777,7 +946,16 @@ describe("what answers a request", () => {
       });
 
       expect(
-        parseAttention({ session: "term-osc", channel: "osc7501", event: null, urgency: "blocking", detail: "Approve" }, 5_000),
+        parseAttention(
+          {
+            session: "term-osc",
+            channel: "osc7501",
+            event: null,
+            urgency: "blocking",
+            detail: "Approve",
+          },
+          5_000,
+        ),
       ).toEqual({
         session: "term-osc",
         attention: {
@@ -792,7 +970,16 @@ describe("what answers a request", () => {
       });
 
       expect(
-        parseAttention({ session: "term-osc", channel: "osc7501", event: null, urgency: "error", detail: "Crashed" }, 5_000),
+        parseAttention(
+          {
+            session: "term-osc",
+            channel: "osc7501",
+            event: null,
+            urgency: "error",
+            detail: "Crashed",
+          },
+          5_000,
+        ),
       ).toEqual({
         session: "term-osc",
         attention: {
@@ -806,14 +993,22 @@ describe("what answers a request", () => {
         },
       });
 
-      expect(parseAttention({ session: "term-osc", channel: "osc7501", event: null, urgency: "clear" }, 5_000)).toEqual({
+      expect(
+        parseAttention(
+          { session: "term-osc", channel: "osc7501", event: null, urgency: "clear" },
+          5_000,
+        ),
+      ).toEqual({
         session: "term-osc",
         attention: null,
       });
 
       // Unknown/malformed urgency with event: null defaults safely to informational signalled.
       expect(
-        parseAttention({ session: "term-osc", channel: "bell", event: null, urgency: "unknown_future", at: 0 }, 7_777),
+        parseAttention(
+          { session: "term-osc", channel: "bell", event: null, urgency: "unknown_future", at: 0 },
+          7_777,
+        ),
       ).toEqual({
         session: "term-osc",
         attention: {
@@ -832,9 +1027,21 @@ describe("what answers a request", () => {
       const activity = createSessionActivity(() => 100_000);
       const applied = activity.replay(
         [
-          { session: "s-block", channel: "hook", event: "permission_request", detail: "Bash: rm", age_ms: 1_000 },
+          {
+            session: "s-block",
+            channel: "hook",
+            event: "permission_request",
+            detail: "Bash: rm",
+            age_ms: 1_000,
+          },
           { session: "s-idle", channel: "hook", event: "idle_prompt", detail: null, age_ms: 2_000 },
-          { session: "s-done", channel: "hook", event: "turn_finished", detail: "Done", age_ms: 3_000 },
+          {
+            session: "s-done",
+            channel: "hook",
+            event: "turn_finished",
+            detail: "Done",
+            age_ms: 3_000,
+          },
           { session: "s-err", channel: "hook", event: "error", detail: "API 500", age_ms: 4_000 },
           { session: "s-osc", channel: "osc9", event: null, detail: "Tests green", age_ms: 5_000 },
         ],
@@ -842,11 +1049,40 @@ describe("what answers a request", () => {
       );
       expect(applied).toBe(5);
       const map = get(activity);
-      expect(map.get("s-block")?.attention).toMatchObject({ urgency: "blocking", event: "permission_request", channel: "hook", at: 99_000 });
-      expect(map.get("s-idle")?.attention).toMatchObject({ kind: "finished", urgency: "informational", event: "idle_prompt", channel: "hook", at: 98_000 });
-      expect(map.get("s-done")?.attention).toMatchObject({ kind: "finished", urgency: "informational", event: "turn_finished", channel: "hook", at: 97_000 });
-      expect(map.get("s-err")?.attention).toMatchObject({ kind: "error", urgency: "error", event: "error", channel: "hook", at: 96_000 });
-      expect(map.get("s-osc")?.attention).toMatchObject({ kind: "signalled", urgency: "informational", event: null, channel: "osc9", at: 95_000 });
+      expect(map.get("s-block")?.attention).toMatchObject({
+        urgency: "blocking",
+        event: "permission_request",
+        channel: "hook",
+        at: 99_000,
+      });
+      expect(map.get("s-idle")?.attention).toMatchObject({
+        kind: "finished",
+        urgency: "informational",
+        event: "idle_prompt",
+        channel: "hook",
+        at: 98_000,
+      });
+      expect(map.get("s-done")?.attention).toMatchObject({
+        kind: "finished",
+        urgency: "informational",
+        event: "turn_finished",
+        channel: "hook",
+        at: 97_000,
+      });
+      expect(map.get("s-err")?.attention).toMatchObject({
+        kind: "error",
+        urgency: "error",
+        event: "error",
+        channel: "hook",
+        at: 96_000,
+      });
+      expect(map.get("s-osc")?.attention).toMatchObject({
+        kind: "signalled",
+        urgency: "informational",
+        event: null,
+        channel: "osc9",
+        at: 95_000,
+      });
     });
 
     it("provides pure M4 urgency helpers independent of global bell state", () => {
@@ -881,7 +1117,9 @@ describe("what answers a request", () => {
       expect(isInformationalAttention("error")).toBe(false);
 
       // Legacy fixture without urgency/event/channel falls back cleanly.
-      expect(classifyAttentionUrgency({ kind: "needs-you", label: "Ask", detail: null, at: 1 })).toBe("blocking");
+      expect(
+        classifyAttentionUrgency({ kind: "needs-you", label: "Ask", detail: null, at: 1 }),
+      ).toBe("blocking");
       expect(classifyAttentionUrgency(null)).toBeNull();
       expect(isBlockingAttention(undefined)).toBe(false);
       expect(isInformationalAttention(undefined)).toBe(false);
@@ -915,7 +1153,15 @@ describe("what answers a request", () => {
       // Subsequent replay from before dismiss MUST NOT resurrect the dismissed notification.
       expect(
         activity.replay(
-          [{ session: "term-agy", channel: "hook", event: "turn_finished", detail: "Plan ready", age_ms: 50 }],
+          [
+            {
+              session: "term-agy",
+              channel: "hook",
+              event: "turn_finished",
+              detail: "Plan ready",
+              age_ms: 50,
+            },
+          ],
           20_050,
         ),
       ).toBe(0);
@@ -934,7 +1180,14 @@ describe("what answers a request", () => {
       }
 
       // Refuses blocking/error asks and invalid/empty sessions.
-      for (const event of ["permission_prompt", "permission_request", "agent_needs_input", "elicitation_dialog", "elicitation_url_dialog", "error"]) {
+      for (const event of [
+        "permission_prompt",
+        "permission_request",
+        "agent_needs_input",
+        "elicitation_dialog",
+        "elicitation_url_dialog",
+        "error",
+      ]) {
         activity.announce({ session: "s-block", channel: "hook", event, detail: "Action needed" });
         expect(activity.dismiss("s-block"), event).toBe(false);
         expect(get(activity).get("s-block")?.attention).not.toBeNull();

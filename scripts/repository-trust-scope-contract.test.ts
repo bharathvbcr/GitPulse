@@ -57,7 +57,8 @@ describe("the trust scope contract", () => {
     expect(fully, "isFullyTrusted must exist").not.toBeNull();
     expect(fully![0]).not.toContain('"inert"');
     expect(fully![0]).not.toContain('"none"');
-    for (const scope of ["checkout", "repository", "folder"]) expect(fully![0]).toContain(`"${scope}"`);
+    for (const scope of ["checkout", "repository", "folder"])
+      expect(fully![0]).toContain(`"${scope}"`);
   });
 
   it("says the same thing about an inert repository everywhere it is said", () => {
@@ -65,7 +66,9 @@ describe("the trust scope contract", () => {
     expect(notice, "INERT_NOTICE must be a literal").not.toBeNull();
     expect(notice![1]).toBe("Allowed automatically: nothing in its Git setup runs code.");
     // The security document describes the same sentence, lower-cased in prose.
-    expect(read(SECURITY).toLowerCase()).toContain("allowed automatically: nothing in its git setup runs code");
+    expect(read(SECURITY).toLowerCase()).toContain(
+      "allowed automatically: nothing in its git setup runs code",
+    );
   });
 
   it("names the surfaces a grant can come from the way the settings panel shows them", () => {

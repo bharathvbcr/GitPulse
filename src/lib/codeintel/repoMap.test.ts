@@ -147,9 +147,9 @@ describe("repoMap honesty helpers", () => {
         },
       }),
     ).toBeNull();
-    expect(
-      coverageGapSummary({ coverage_gaps: { malformed: { total: null } } }),
-    ).toBe("malformed: unavailable");
+    expect(coverageGapSummary({ coverage_gaps: { malformed: { total: null } } })).toBe(
+      "malformed: unavailable",
+    );
   });
 
   it("formats caps without implying a truncated sample is complete", () => {

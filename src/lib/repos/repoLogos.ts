@@ -12,7 +12,13 @@ import { invoke } from "../ipc/invoke";
 import { listRepoFiles } from "../files/repoListing";
 import type { FileBlob } from "../files/types";
 import { familyName } from "./repoFamily";
-import { displayName, identityKey, normalizeRepoPath, sameRepo, type PathIdentityOptions } from "./paths";
+import {
+  displayName,
+  identityKey,
+  normalizeRepoPath,
+  sameRepo,
+  type PathIdentityOptions,
+} from "./paths";
 import { createRepoLogoStore, type LogoTarget, type StorageLike } from "./repoLogoStore";
 import type { TabColor } from "./tabColors";
 import { normalizeTabColor } from "./tabColors";
@@ -28,7 +34,12 @@ function browserStorage(): StorageLike | null {
 export const repoLogos = createRepoLogoStore({
   list: (repoPath) => listRepoFiles(repoPath),
   blob: (repoPath, filePath) =>
-    invoke<FileBlob>("cmd_get_file_blob", { repoPath, filePath, commitId: null, withDigest: false }),
+    invoke<FileBlob>("cmd_get_file_blob", {
+      repoPath,
+      filePath,
+      commitId: null,
+      withDigest: false,
+    }),
   storage: browserStorage(),
 });
 
@@ -78,20 +89,34 @@ export function logoSubject(
   const normalized = normalizeRepoPath(path) ?? path;
   const family = tab?.family ?? null;
   const key = family ? `family:${family}` : `path:${identityKey(normalized, options)}`;
-  const display = name?.trim()
-    || (tab?.familyRoot ? familyName(tab.familyRoot) : "")
-    || tab?.label?.trim()
-    || displayName(normalized);
+  const display =
+    name?.trim() ||
+    (tab?.familyRoot ? familyName(tab.familyRoot) : "") ||
+    tab?.label?.trim() ||
+    displayName(normalized);
   return {
-    target: { key, repoPath: tab?.path ?? normalized, blocked: tab?.trustRequired === true || tab?.missing === true },
+    target: {
+      key,
+      repoPath: tab?.path ?? normalized,
+      blocked: tab?.trustRequired === true || tab?.missing === true,
+    },
     name: display,
     color: normalizeTabColor(tab?.color ?? null),
     settled:
-      !tab || family !== null || tab.countsKnown === true || !!tab.error || tab.watch === "parked" || tab.missing === true,
+      !tab ||
+      family !== null ||
+      tab.countsKnown === true ||
+      !!tab.error ||
+      tab.watch === "parked" ||
+      tab.missing === true,
   };
 }
 
 /** The open tab showing this checkout, if one does. */
-export function tabForLogo<T extends LogoTab>(path: string, tabs: readonly T[], options: PathIdentityOptions): T | null {
+export function tabForLogo<T extends LogoTab>(
+  path: string,
+  tabs: readonly T[],
+  options: PathIdentityOptions,
+): T | null {
   return tabs.find((tab) => sameRepo(tab.path, path, options)) ?? null;
 }

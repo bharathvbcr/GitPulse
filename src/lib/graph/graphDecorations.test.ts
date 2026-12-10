@@ -8,7 +8,12 @@ import {
   countCommitsByAuthor,
 } from "./graphDecorations";
 
-const ref = (name: string, kind: RefDecoration["kind"], commit_id: string, is_head = false): RefDecoration => ({
+const ref = (
+  name: string,
+  kind: RefDecoration["kind"],
+  commit_id: string,
+  is_head = false,
+): RefDecoration => ({
   name,
   kind,
   commit_id,
@@ -79,7 +84,12 @@ describe("buildRefsByCommit", () => {
 describe("buildCloseTargets", () => {
   it("names the commit a branch's closing line descends to", () => {
     const rows = [
-      row("tip", { lane: 1, connections: [{ from_lane: 1, to_lane: 0, to_row_offset: 2, is_merge: false, color_index: 1 }] }),
+      row("tip", {
+        lane: 1,
+        connections: [
+          { from_lane: 1, to_lane: 0, to_row_offset: 2, is_merge: false, color_index: 1 },
+        ],
+      }),
       row("main1"),
       row("base"),
     ];
@@ -88,10 +98,33 @@ describe("buildCloseTargets", () => {
 
   it("ignores straight lines, merges, dangling edges and offsets outside the rows", () => {
     const rows = [
-      row("straight", { connections: [{ from_lane: 0, to_lane: 0, to_row_offset: 1, is_merge: false, color_index: 0 }] }),
-      row("merge", { connections: [{ from_lane: 0, to_lane: 1, to_row_offset: 1, is_merge: true, color_index: 0 }] }),
-      row("dangling", { connections: [{ from_lane: 1, to_lane: 0, to_row_offset: 1, is_merge: false, color_index: 0, is_dangling: true }] }),
-      row("past", { connections: [{ from_lane: 1, to_lane: 0, to_row_offset: 99, is_merge: false, color_index: 0 }] }),
+      row("straight", {
+        connections: [
+          { from_lane: 0, to_lane: 0, to_row_offset: 1, is_merge: false, color_index: 0 },
+        ],
+      }),
+      row("merge", {
+        connections: [
+          { from_lane: 0, to_lane: 1, to_row_offset: 1, is_merge: true, color_index: 0 },
+        ],
+      }),
+      row("dangling", {
+        connections: [
+          {
+            from_lane: 1,
+            to_lane: 0,
+            to_row_offset: 1,
+            is_merge: false,
+            color_index: 0,
+            is_dangling: true,
+          },
+        ],
+      }),
+      row("past", {
+        connections: [
+          { from_lane: 1, to_lane: 0, to_row_offset: 99, is_merge: false, color_index: 0 },
+        ],
+      }),
       row("last"),
     ];
     expect(buildCloseTargets(rows).size).toBe(0);
@@ -108,6 +141,8 @@ describe("countCommitsByAuthor", () => {
     const counts = countCommitsByAuthor(rows);
     expect(authorCountFor(counts, rows[0])).toBe(2);
     expect(authorCountFor(counts, rows[2])).toBe(1);
-    expect(authorCountFor(counts, { author_name: "Eve", author_email: "eve@example.com" })).toBeNull();
+    expect(
+      authorCountFor(counts, { author_name: "Eve", author_email: "eve@example.com" }),
+    ).toBeNull();
   });
 });

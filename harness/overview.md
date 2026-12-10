@@ -9,19 +9,19 @@ The result tooltip contains the full JSON report. Every scenario checks for
 browser crashes and unconfigured commands. **Switch theme** and resize the
 pane to inspect both themes.
 
-| Query | Checks |
-| --- | --- |
-| Default | Filtering, attention, search/reset, repository switching, local review after commit inspection, Resolve navigation, failed opens, delayed collision scanning and cached remounts |
-| `?scenario=detached` | Detached status and review action |
-| `?scenario=bare` | Bare repository without a working-tree review action |
-| `?scenario=task` | Mixed clean/unscanned worktrees on one task |
-| `?scenario=partial` | GitHub warnings/truncation, failed workflow, known overlaps alongside failed probes |
-| `?scenario=failed` | Source failures do not claim an empty workspace |
-| `?scenario=stress` | 250 worktrees, progressive rows and search beyond the rendered page |
-| `?scenario=empty` | Empty workspace |
-| `?scenario=closed` | No repository open |
-| `?scenario=unavailable` | Absent GitHub and failed overlap scan |
-| `?scenario=long` | Long repository path; the normal interactions also run |
+| Query                   | Checks                                                                                                                                                                           |
+| ----------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Default                 | Filtering, attention, search/reset, repository switching, local review after commit inspection, Resolve navigation, failed opens, delayed collision scanning and cached remounts |
+| `?scenario=detached`    | Detached status and review action                                                                                                                                                |
+| `?scenario=bare`        | Bare repository without a working-tree review action                                                                                                                             |
+| `?scenario=task`        | Mixed clean/unscanned worktrees on one task                                                                                                                                      |
+| `?scenario=partial`     | GitHub warnings/truncation, failed workflow, known overlaps alongside failed probes                                                                                              |
+| `?scenario=failed`      | Source failures do not claim an empty workspace                                                                                                                                  |
+| `?scenario=stress`      | 250 worktrees, progressive rows and search beyond the rendered page                                                                                                              |
+| `?scenario=empty`       | Empty workspace                                                                                                                                                                  |
+| `?scenario=closed`      | No repository open                                                                                                                                                               |
+| `?scenario=unavailable` | Absent GitHub and failed overlap scan                                                                                                                                            |
+| `?scenario=long`        | Long repository path; the normal interactions also run                                                                                                                           |
 
 The regression gate runs every row above in one go (`bun run test:browser --
 --harness overview`, and `test:webkit` for WebKit): its host page frames each

@@ -48,7 +48,9 @@
     return `${days}d`;
   }
 
-  const failure = $derived(error ? describeFailure({ verb: "scan", object: "release tags" }, error) : null);
+  const failure = $derived(
+    error ? describeFailure({ verb: "scan", object: "release tags" }, error) : null,
+  );
 
   /**
    * One sentence, appended to both commit-derived cards.

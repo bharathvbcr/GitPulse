@@ -100,7 +100,8 @@
    * the raw CodeViewer collects it.
    */
   $effect(() => {
-    const wanted = $revealRequest?.path === filePath || (revealTarget !== null && revealTarget?.line !== null);
+    const wanted =
+      $revealRequest?.path === filePath || (revealTarget !== null && revealTarget?.line !== null);
     // Raw and Split already mount a CodeViewer that collects the request; only
     // the rendered page needs to give way, and the user's choice stands.
     if (wanted && untrack(() => viewMode) === "rendered") viewMode = "raw";
@@ -275,7 +276,14 @@
       void mdFindFieldRef?.openLine();
       return;
     }
-    if (e.key === "F3" && !e.metaKey && !e.ctrlKey && !e.altKey && mdSearchOpen && mdMarks.length > 0) {
+    if (
+      e.key === "F3" &&
+      !e.metaKey &&
+      !e.ctrlKey &&
+      !e.altKey &&
+      mdSearchOpen &&
+      mdMarks.length > 0
+    ) {
       e.preventDefault();
       e.stopPropagation();
       stepMdMatch(e.shiftKey ? -1 : 1);
@@ -303,7 +311,8 @@
     };
     sync(el.clientWidth);
     return observeResize(el, (entries) => {
-      const rect = entries.find((entry) => entry.target === el)?.contentRect ?? entries[0]?.contentRect;
+      const rect =
+        entries.find((entry) => entry.target === el)?.contentRect ?? entries[0]?.contentRect;
       if (rect) sync(rect.width);
     });
   });
@@ -320,7 +329,9 @@
       ? "gp-seg-btn flex flex-1 min-w-0 items-center justify-center gap-1 px-2!"
       : "gp-seg-btn flex items-center gap-1 @md/markdev:gap-1.5 px-2! @md/markdev:px-2.5!",
   );
-  let modeLabelClass = $derived(layout.toolbar === "stacked" ? "hidden @3xs/markdev:inline truncate" : "");
+  let modeLabelClass = $derived(
+    layout.toolbar === "stacked" ? "hidden @3xs/markdev:inline truncate" : "",
+  );
 
   async function handleCopySource() {
     if (!(await copyText(rawContent))) {
@@ -350,14 +361,18 @@
     void rendered;
     if (!previewContainerEl || !note || shownFile !== filePath || !rendered.html) return;
     const fragment = takeAnchor(note.repoPath, note.path);
-    if (fragment) findFragmentTarget(previewContainerEl, fragment)?.scrollIntoView({ block: "start" });
+    if (fragment)
+      findFragmentTarget(previewContainerEl, fragment)?.scrollIntoView({ block: "start" });
   });
 
   function scrollToHeading(id: string) {
     if (!previewContainerEl) return;
     // Scoped to this preview and matched by id rather than by `#${id}`
     // selector: a heading "1. Setup" has an id no selector accepts unescaped.
-    findFragmentTarget(previewContainerEl, id)?.scrollIntoView({ behavior: "smooth", block: "start" });
+    findFragmentTarget(previewContainerEl, id)?.scrollIntoView({
+      behavior: "smooth",
+      block: "start",
+    });
   }
 
   /** KiB, for the omitted-tail notice. */

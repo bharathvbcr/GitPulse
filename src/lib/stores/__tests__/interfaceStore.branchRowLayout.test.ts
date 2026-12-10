@@ -15,7 +15,7 @@ const KEY = "gitpulse_interface_prefs";
 async function withStored<T>(
   stored: Record<string, unknown> | undefined,
   run: (
-    store: (typeof import("../interfaceStore"))["interfaceStore"],
+    store: typeof import("../interfaceStore")["interfaceStore"],
     storage: ReturnType<typeof memoryStorage>,
   ) => Promise<T> | T,
 ): Promise<T> {
@@ -53,10 +53,13 @@ describe("branch row layout default", () => {
   });
 
   it("is three lines again after a reset", async () => {
-    const after = await withStored({ branchRowLayout: "one-line", branchRowLayoutRev: 1 }, (store) => {
-      store.reset();
-      return get(store).branchRowLayout;
-    });
+    const after = await withStored(
+      { branchRowLayout: "one-line", branchRowLayoutRev: 1 },
+      (store) => {
+        store.reset();
+        return get(store).branchRowLayout;
+      },
+    );
     expect(after).toBe("three-line");
   });
 });

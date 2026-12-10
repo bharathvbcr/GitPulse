@@ -60,7 +60,15 @@
     type StackHeaderItem,
     type TabItem,
   } from "../repos/tabGroups";
-  import { activationStops, jumpDigitFor, planDrop, unitForTab, unitGroup, unitIds, type StripUnit } from "../repos/stripNav";
+  import {
+    activationStops,
+    jumpDigitFor,
+    planDrop,
+    unitForTab,
+    unitGroup,
+    unitIds,
+    type StripUnit,
+  } from "../repos/stripNav";
   import { checkoutName } from "../repos/repoFamily";
   import { expandedStacks, lastUsedCheckouts, setStackExpanded } from "../repos/stackState";
   import {
@@ -123,7 +131,9 @@
   // The field store: it notifies only when the tab list is replaced, not on
   // every repository publish (repoStoreEffects.contract.test.ts).
   const openTabsStore = repoStore.openTabs;
-  const logoBrowseTab = $derived(logoBrowseId ? ($openTabsStore.find((item) => item.id === logoBrowseId) ?? null) : null);
+  const logoBrowseTab = $derived(
+    logoBrowseId ? ($openTabsStore.find((item) => item.id === logoBrowseId) ?? null) : null,
+  );
   // Measured menu box feeds the shared clamp so the tab menu can never open
   // off-screen (the old innerWidth-200 guess overflowed on short windows).
   let menuEl: HTMLDivElement | undefined = $state();
@@ -183,13 +193,9 @@
     ),
   );
 
-  const groupHeadersByName = $derived(
-    new Map(tabLayout.groups.map((g) => [g.group, g])),
-  );
+  const groupHeadersByName = $derived(new Map(tabLayout.groups.map((g) => [g.group, g])));
 
-  const stackHeadersByKey = $derived(
-    new Map(tabLayout.stacks.map((s) => [s.key, s])),
-  );
+  const stackHeadersByKey = $derived(new Map(tabLayout.stacks.map((s) => [s.key, s])));
 
   function unitKey(unit: StripUnit): string {
     return unit.kind === "tab" ? `tab:${unit.id}` : `stack:${unit.key}`;
@@ -197,7 +203,9 @@
 
   function stackMembers(info: StackHeaderItem): OpenRepoTab[] {
     const byId = new Map($repoStore.openTabs.map((tab) => [tab.id, tab]));
-    return info.tabIds.map((id) => byId.get(id)).filter((tab): tab is OpenRepoTab => tab !== undefined);
+    return info.tabIds
+      .map((id) => byId.get(id))
+      .filter((tab): tab is OpenRepoTab => tab !== undefined);
   }
 
   /**
@@ -219,9 +227,7 @@
     return `${info.label}, ${where}${branch}, ${info.tabCount} checkouts${changes}`;
   }
 
-  const collapsedGroupSet = $derived(
-    new Set($repoStore.collapsedGroups),
-  );
+  const collapsedGroupSet = $derived(new Set($repoStore.collapsedGroups));
 
   const distinctGroupNames = $derived(
     Array.from(
@@ -233,16 +239,17 @@
     ),
   );
 
-  const ungroupedTabs = $derived(
-    $repoStore.openTabs.filter((t) => !normalizeGroupName(t.group)),
-  );
+  const ungroupedTabs = $derived($repoStore.openTabs.filter((t) => !normalizeGroupName(t.group)));
 
   function inheritedColorNote(group: string | null | undefined): string | null {
     const color = lookupGroupColor($repoStore.groupColors, normalizeGroupName(group));
     return color ? `Using the ${TAB_COLOR_LABEL[color]} group color` : null;
   }
 
-  function tabColorInfo(tab: OpenRepoTab): { color: TabColor | null; source: "own" | "group" | null } {
+  function tabColorInfo(tab: OpenRepoTab): {
+    color: TabColor | null;
+    source: "own" | "group" | null;
+  } {
     const own = normalizeTabColor(tab.color);
     if (own) return { color: own, source: "own" };
     const inherited = lookupGroupColor($repoStore.groupColors, normalizeGroupName(tab.group));
@@ -271,15 +278,13 @@
 
   function groupTitle(info: GroupHeaderItem): string {
     const inactiveNote =
-      info.collapsedInactiveCount > 0
-        ? ` (${info.collapsedInactiveCount} inactive collapsed)`
-        : "";
+      info.collapsedInactiveCount > 0 ? ` (${info.collapsedInactiveCount} inactive collapsed)` : "";
     const shellsNote =
       info.terminalCount > 0
         ? ` · ${info.terminalCount} active shell${info.terminalCount === 1 ? "" : "s"}`
         : "";
     const action = info.isCollapsed || info.collapsedInactiveCount > 0 ? "expand" : "collapse";
-    return `Group: ${info.label} (${info.tabCount} ${info.tabCount === 1 ? 'repository' : 'repositories'}${inactiveNote}${shellsNote}${pinnedShownNote(info, " · ")})\nClick to ${action} · Right-click for options · F2 to rename · Delete to close`;
+    return `Group: ${info.label} (${info.tabCount} ${info.tabCount === 1 ? "repository" : "repositories"}${inactiveNote}${shellsNote}${pinnedShownNote(info, " · ")})\nClick to ${action} · Right-click for options · F2 to rename · Delete to close`;
   }
 
   function onGroupHeadClick(info: GroupHeaderItem) {
@@ -310,7 +315,12 @@
 
   let unusedRecents = $derived(
     $repoStore.recentRepos.filter(
-      (path) => !isPathAmong(path, $repoStore.openTabs.map((tab) => tab.path), pathOpts),
+      (path) =>
+        !isPathAmong(
+          path,
+          $repoStore.openTabs.map((tab) => tab.path),
+          pathOpts,
+        ),
     ),
   );
   const tasksOpen = $derived($interfaceStore.globalSurface === "tasks");
@@ -329,15 +339,18 @@
    */
   const agentStates = $derived(
     new Map(
-      $openTabsStore.map((tab) => [
-        tab.path,
-        repoAgentPill({
-          plane: $headerAgentPlane.plane,
-          probes: $headerAgentPlane.probes,
-          repoPath: tab.path,
-          paths: pathOpts,
-        }),
-      ] as const),
+      $openTabsStore.map(
+        (tab) =>
+          [
+            tab.path,
+            repoAgentPill({
+              plane: $headerAgentPlane.plane,
+              probes: $headerAgentPlane.probes,
+              repoPath: tab.path,
+              paths: pathOpts,
+            }),
+          ] as const,
+      ),
     ),
   );
 
@@ -412,7 +425,9 @@
     closeMenu();
     if (wasOpen && e.type === "click") return;
     stackMenuOpener =
-      trigger?.closest<HTMLElement>("[data-stack-shell]")?.querySelector<HTMLElement>("[data-stack-head]") ?? trigger;
+      trigger
+        ?.closest<HTMLElement>("[data-stack-shell]")
+        ?.querySelector<HTMLElement>("[data-stack-head]") ?? trigger;
     stackMenu = box
       ? { x: box.left, y: box.bottom + 4, key: info.key }
       : { x: e.clientX, y: e.clientY, key: info.key };
@@ -423,7 +438,9 @@
     closeMenu();
     if (ids.length === 0) return;
     const confirmed = await askConfirm({
-      title: keepId ? `Close other checkouts of ${info.label}` : `Close every checkout of ${info.label}`,
+      title: keepId
+        ? `Close other checkouts of ${info.label}`
+        : `Close every checkout of ${info.label}`,
       message: `Close ${ids.length} ${info.label} ${ids.length === 1 ? "tab" : "tabs"}? The worktrees stay on disk; only the tabs close.`,
       confirmLabel: keepId ? "Close others" : "Close all",
       destructive: true,
@@ -496,12 +513,10 @@
 
   async function confirmCloseOtherGroups(keepGroup: string) {
     closeGroupMenu();
-    const otherTabs = $repoStore.openTabs.filter(
-      (t) => {
-        const g = normalizeGroupName(t.group);
-        return g !== null && g !== keepGroup;
-      },
-    );
+    const otherTabs = $repoStore.openTabs.filter((t) => {
+      const g = normalizeGroupName(t.group);
+      return g !== null && g !== keepGroup;
+    });
     if (otherTabs.length === 0) return;
     const confirmed = await askConfirm({
       title: "Close other groups",
@@ -546,13 +561,17 @@
   const menuTabOpen = $derived(!menu || $repoStore.openTabs.some((tab) => tab.id === menu?.id));
   $effect(() => {
     if (!menuTabOpen) {
-      untrack(() => { menu = null; });
+      untrack(() => {
+        menu = null;
+      });
     }
   });
 
   $effect(() => {
     if (groupMenu && !groupHeadersByName.has(groupMenu.group)) {
-      untrack(() => { groupMenu = null; });
+      untrack(() => {
+        groupMenu = null;
+      });
     }
   });
 
@@ -560,15 +579,18 @@
   // must not outlive it pointing at tabs that are now drawn on their own.
   $effect(() => {
     if (stackMenu && !stackHeadersByKey.has(stackMenu.key)) {
-      untrack(() => { stackMenu = null; });
+      untrack(() => {
+        stackMenu = null;
+      });
     }
   });
 
   function onContext(e: MouseEvent, id: string) {
     e.preventDefault();
-    menuOpener = e.currentTarget instanceof HTMLElement
-      ? e.currentTarget.querySelector<HTMLElement>('[role="tab"]')
-      : null;
+    menuOpener =
+      e.currentTarget instanceof HTMLElement
+        ? e.currentTarget.querySelector<HTMLElement>('[role="tab"]')
+        : null;
     menu = { x: e.clientX, y: e.clientY, id };
     menuPage = "root";
     recentsOpen = false;
@@ -630,8 +652,15 @@
     anchor: { kind: "point" as const, x: stackMenu?.x ?? 0, y: stackMenu?.y ?? 0 },
     estimate: { width: 288, height: 240 },
     revision: stackMenu ? `${stackMenu.key}@${stackMenu.x},${stackMenu.y}` : undefined,
-    dismiss: { inside: "[data-stack-menu], [data-stack-switch]", resize: true, escape: "none" as const },
-    onDismiss: () => { stackMenu = null; stackMenuOpener = null; },
+    dismiss: {
+      inside: "[data-stack-menu], [data-stack-switch]",
+      resize: true,
+      escape: "none" as const,
+    },
+    onDismiss: () => {
+      stackMenu = null;
+      stackMenuOpener = null;
+    },
   });
 
   const stripMenuDismissal = $derived({
@@ -651,7 +680,9 @@
     inset: 8,
     revision: $repoStore.recentRepos.length,
     dismiss: { inside: "[data-recents-menu]", resize: true, escape: "none" as const },
-    onDismiss: () => { recentsOpen = false; },
+    onDismiss: () => {
+      recentsOpen = false;
+    },
   });
 
   function focusPopup(element: HTMLElement | undefined) {
@@ -692,7 +723,12 @@
       closeGroupPage();
       return;
     }
-    if (menuPage === "root" && e.key === "ArrowRight" && e.target instanceof HTMLElement && e.target.hasAttribute("data-group-submenu")) {
+    if (
+      menuPage === "root" &&
+      e.key === "ArrowRight" &&
+      e.target instanceof HTMLElement &&
+      e.target.hasAttribute("data-group-submenu")
+    ) {
       e.preventDefault();
       openGroupPage();
       return;
@@ -741,7 +777,10 @@
     if (isImeComposition(e)) return;
     // Escape closes any open tab menu, regardless of where focus sits —
     // same window-listener pattern as ViewTabBar.
-    if (e.key === "Escape" && (menu || recentsOpen || overflowOpen || groupMenu || stackMenu || stripMenu)) {
+    if (
+      e.key === "Escape" &&
+      (menu || recentsOpen || overflowOpen || groupMenu || stackMenu || stripMenu)
+    ) {
       e.preventDefault();
       closeMenu({ restoreFocus: true });
       return;
@@ -893,12 +932,14 @@
     const unit = unitForTab(tabLayout, id);
     const stops = tabLayout.visibleItems.filter((item) => item.kind !== "group-header");
     const index = stops.findIndex((item) =>
-      unit?.kind === "stack" ? item.kind === "stack-header" && item.key === unit.key : item.id === id,
+      unit?.kind === "stack"
+        ? item.kind === "stack-header" && item.key === unit.key
+        : item.id === id,
     );
-    const name = unit?.kind === "stack" ? stackHeadersByKey.get(unit.key)?.label ?? tab.label : tab.label;
-    moveAnnouncement = index >= 0
-      ? `Moved ${name} to position ${index + 1} of ${stops.length}`
-      : `Moved ${name}`;
+    const name =
+      unit?.kind === "stack" ? (stackHeadersByKey.get(unit.key)?.label ?? tab.label) : tab.label;
+    moveAnnouncement =
+      index >= 0 ? `Moved ${name} to position ${index + 1} of ${stops.length}` : `Moved ${name}`;
   }
 
   /** After a move the store applied: say where it landed and keep focus on it. */
@@ -927,8 +968,13 @@
     setStackExpanded(info.key, open);
     const focusId = info.current.id;
     window.setTimeout(() => {
-      const head = scroller?.querySelector<HTMLElement>(`[data-stack-head="${CSS.escape(info.key)}"]`);
-      (open ? scroller?.querySelector<HTMLElement>(`[role="tab"][data-tab-id="${CSS.escape(focusId)}"]`) : head)?.focus();
+      const head = scroller?.querySelector<HTMLElement>(
+        `[data-stack-head="${CSS.escape(info.key)}"]`,
+      );
+      (open
+        ? scroller?.querySelector<HTMLElement>(`[role="tab"][data-tab-id="${CSS.escape(focusId)}"]`)
+        : head
+      )?.focus();
     }, 0);
   }
 
@@ -942,7 +988,10 @@
     // Alt+Enter is the one chorded key here. Anything else held down belongs
     // to someone else — Cmd+= / Cmd+- are the zoom accelerators.
     const bare = !e.metaKey && !e.ctrlKey && !e.altKey;
-    if ((bare && e.key === "ArrowDown") || (e.key === "Enter" && e.altKey && !e.metaKey && !e.ctrlKey)) {
+    if (
+      (bare && e.key === "ArrowDown") ||
+      (e.key === "Enter" && e.altKey && !e.metaKey && !e.ctrlKey)
+    ) {
       e.preventDefault();
       const trigger = (e.currentTarget as HTMLElement | null)
         ?.closest<HTMLElement>("[data-stack-shell]")
@@ -1004,7 +1053,10 @@
   async function closeTabFromKeyboard(id: string, index: number) {
     await repoStore.closeTab(id);
     window.setTimeout(() => {
-      const tabs = scroller?.querySelectorAll<HTMLElement>("[data-tab-index], [data-stack-head][role='tab']") ?? [];
+      const tabs =
+        scroller?.querySelectorAll<HTMLElement>(
+          "[data-tab-index], [data-stack-head][role='tab']",
+        ) ?? [];
       (tabs[Math.min(index, tabs.length - 1)] ?? scroller)?.focus();
     }, 0);
   }
@@ -1023,7 +1075,14 @@
   // more than a path and could not be placed or styled.
   const CARD_INTENT_MS = 500;
   const CARD_GRACE_MS = 120;
-  const NO_AGENTS: RepoAgentPill = { state: "none", live: 0, reason: null, tone: null, phrase: "", why: "" };
+  const NO_AGENTS: RepoAgentPill = {
+    state: "none",
+    live: 0,
+    reason: null,
+    tone: null,
+    phrase: "",
+    why: "",
+  };
 
   let card = $state<{ id: string; anchor: HTMLElement } | null>(null);
   let cardTimer: ReturnType<typeof setTimeout> | undefined;
@@ -1038,11 +1097,24 @@
     if (event.pointerType !== "mouse" && event.pointerType !== "pen") return;
     clearTimeout(cardTimer);
     const anchor = event.currentTarget instanceof HTMLElement ? event.currentTarget : null;
-    if (!anchor || dragFrom !== null || menu || recentsOpen || groupMenu || stackMenu || stripMenu || overflowOpen) return;
+    if (
+      !anchor ||
+      dragFrom !== null ||
+      menu ||
+      recentsOpen ||
+      groupMenu ||
+      stackMenu ||
+      stripMenu ||
+      overflowOpen
+    )
+      return;
     // Already reading cards: the next one follows at once.
-    cardTimer = setTimeout(() => {
-      card = { id, anchor };
-    }, card ? 0 : CARD_INTENT_MS);
+    cardTimer = setTimeout(
+      () => {
+        card = { id, anchor };
+      },
+      card ? 0 : CARD_INTENT_MS,
+    );
   }
 
   function onTabLeave() {
@@ -1055,7 +1127,9 @@
     cardTimer = undefined;
   }
 
-  const cardTab = $derived(card ? $openTabsStore.find((item) => item.id === card?.id) ?? null : null);
+  const cardTab = $derived(
+    card ? ($openTabsStore.find((item) => item.id === card?.id) ?? null) : null,
+  );
   const cardRows = $derived.by(() => {
     const tab = cardTab;
     if (!tab) return [];
@@ -1066,17 +1140,33 @@
     return tabCardRows({
       tab,
       sync: tab.sync ?? null,
-      fetchedAt: fetchedMs === undefined ? undefined : fetchedMs === null ? null : Math.floor(fetchedMs / 1000),
+      fetchedAt:
+        fetchedMs === undefined
+          ? undefined
+          : fetchedMs === null
+            ? null
+            : Math.floor(fetchedMs / 1000),
       terminals: terminalCounts.get(tab.path) ?? 0,
       agents: agentStates.get(tab.path) ?? NO_AGENTS,
     });
   });
   const cardPlacement = $derived({
-    anchor: { kind: "element" as const, element: card?.anchor ?? null, gap: 6, align: "start" as const },
+    anchor: {
+      kind: "element" as const,
+      element: card?.anchor ?? null,
+      gap: 6,
+      align: "start" as const,
+    },
     estimate: { width: 288, height: 168 },
     inset: 8,
     revision: `${card?.id ?? ""}:${cardRows.length}`,
-    dismiss: { inside: "[data-tab-card]", pointer: "pointerdown" as const, scroll: true, resize: true, escape: "bubble" as const },
+    dismiss: {
+      inside: "[data-tab-card]",
+      pointer: "pointerdown" as const,
+      scroll: true,
+      resize: true,
+      escape: "bubble" as const,
+    },
     onDismiss: () => closeCard(),
   });
 
@@ -1153,7 +1243,10 @@
           dirty: item.isDirty,
           conflicts: item.conflictedCount,
           terminals: item.terminalCount,
-          ask: stackMembers(item).map((member) => agentRequest(member.path)).find((entry) => entry !== null) ?? null,
+          ask:
+            stackMembers(item)
+              .map((member) => agentRequest(member.path))
+              .find((entry) => entry !== null) ?? null,
         });
       } else if (item.kind === "tab") {
         if (!offscreen.has(`tab:${item.tab.id}`)) continue;
@@ -1176,7 +1269,10 @@
 
   // The menu's content can empty while open (the window grew): close it.
   $effect(() => {
-    if (overflowUnits.length === 0) untrack(() => { overflowOpen = false; });
+    if (overflowUnits.length === 0)
+      untrack(() => {
+        overflowOpen = false;
+      });
   });
 
   const overflowPlacement = $derived({
@@ -1184,8 +1280,14 @@
     estimate: { width: 256, height: 200 },
     inset: 8,
     revision: overflowUnits.length,
-    dismiss: { inside: "[data-overflow-menu], [data-overflow-popup]", resize: true, escape: "none" as const },
-    onDismiss: () => { overflowOpen = false; },
+    dismiss: {
+      inside: "[data-overflow-menu], [data-overflow-popup]",
+      resize: true,
+      escape: "none" as const,
+    },
+    onDismiss: () => {
+      overflowOpen = false;
+    },
   });
 
   $effect(() => {
@@ -1231,7 +1333,7 @@
       return;
     }
     dragFrom = unit;
-    const id = unit.kind === "tab" ? unit.id : unitIds(tabLayout, unit)[0] ?? "";
+    const id = unit.kind === "tab" ? unit.id : (unitIds(tabLayout, unit)[0] ?? "");
     if (e.dataTransfer) {
       e.dataTransfer.effectAllowed = "move";
       e.dataTransfer.setData("text/plain", id);

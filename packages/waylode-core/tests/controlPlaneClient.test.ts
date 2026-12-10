@@ -276,9 +276,7 @@ describe("packages/waylode-core ControlPlaneClient", () => {
     expect(client.getState().connection).toBe("reconnecting");
     const delay = timers.flushNext();
     expect(delay).toBe(RECONNECT_MIN_MS);
-    expect(openedUris[1]).toBe(
-      buildTunnelRequestUri("client", { after_epoch: 3, after_seq: 42 }),
-    );
+    expect(openedUris[1]).toBe(buildTunnelRequestUri("client", { after_epoch: 3, after_seq: 42 }));
 
     sockets[1].emitOpen();
     expect(client.getState().connection).toBe("connected");

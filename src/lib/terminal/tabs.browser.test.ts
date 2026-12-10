@@ -47,13 +47,17 @@ describe("the browser session type", () => {
 
   it("can be requested from the palette, without a prompt", async () => {
     expect(agentPromptArgs("browser")).toBeNull();
-    expect(() => agentPromptArgs("browser", "inspect the header")).toThrow(/Initial prompts require/);
+    expect(() => agentPromptArgs("browser", "inspect the header")).toThrow(
+      /Initial prompts require/,
+    );
     const requests = createTerminalLaunchRequests();
     const pending = requests.request("/repo", "browser");
     expect(get(requests)?.launcher).toBe("browser");
     requests.take("/repo")?.complete();
     await expect(pending).resolves.toBeUndefined();
-    await expect(requests.request("/repo", "browser", "a prompt")).rejects.toThrow(/Initial prompts require/);
+    await expect(requests.request("/repo", "browser", "a prompt")).rejects.toThrow(
+      /Initial prompts require/,
+    );
   });
 });
 
@@ -62,7 +66,12 @@ describe("the page zoom browser sessions are placed by", () => {
     const root = { style: { setProperty: () => {} } };
     await applyUiScale(1.25, { setZoom: async () => {}, root });
     expect(get(pageZoom)).toBe(1.25);
-    await applyUiScale(1.25, { setZoom: async () => { throw new Error("refused"); }, root });
+    await applyUiScale(1.25, {
+      setZoom: async () => {
+        throw new Error("refused");
+      },
+      root,
+    });
     expect(get(pageZoom)).toBe(1);
     await applyUiScale(3, { setZoom: async () => {}, root });
     expect(get(pageZoom)).toBe(1.5);

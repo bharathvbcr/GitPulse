@@ -58,7 +58,5 @@ export function timestampTitle(
   nowSec?: number,
 ): string {
   if (!timestampSec) return "";
-  return style === "absolute"
-    ? formatRelativeTime(timestampSec, nowSec)
-    : formatDate(timestampSec);
+  return style === "absolute" ? formatRelativeTime(timestampSec, nowSec) : formatDate(timestampSec);
 }

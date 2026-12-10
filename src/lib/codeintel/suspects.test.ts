@@ -112,7 +112,13 @@ describe("parseSuspectsPayload", () => {
             nearest_distance: 0,
             touched: [
               { qualified_name: "a::b", file_path: "a", distance: 0, lines: 3, body_changed: true },
-              { qualified_name: "a::c", file_path: "a", distance: 1, lines: 9, body_changed: false },
+              {
+                qualified_name: "a::c",
+                file_path: "a",
+                distance: 1,
+                lines: 9,
+                body_changed: false,
+              },
               { qualified_name: "a::d", file_path: "a", distance: 2, lines: 1, body_changed: null },
             ],
           },

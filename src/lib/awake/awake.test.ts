@@ -136,7 +136,9 @@ describe("validateAwakeConfig", () => {
   });
 
   it("rejects out-of-range durations, inverted battery floors, and unsafe SSIDs", () => {
-    expect(validateAwakeConfig({ ...defaultAwakeConfig(), default_duration_secs: 30 })).not.toBeNull();
+    expect(
+      validateAwakeConfig({ ...defaultAwakeConfig(), default_duration_secs: 30 }),
+    ).not.toBeNull();
     expect(
       validateAwakeConfig({
         ...defaultAwakeConfig(),

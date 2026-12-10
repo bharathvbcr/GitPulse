@@ -2,7 +2,14 @@ import { describe, expect, it } from "vitest";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { readFileSync } from "node:fs";
-import { CARGO_ARGS, cargoEnv, executedHeadlessTests, headlessTargetDir, judge, main } from "./check-headless-tests.mjs";
+import {
+  CARGO_ARGS,
+  cargoEnv,
+  executedHeadlessTests,
+  headlessTargetDir,
+  judge,
+  main,
+} from "./check-headless-tests.mjs";
 
 const REPO_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const DEFAULT_TARGET = path.join(REPO_ROOT, "src-tauri", "target");
@@ -42,7 +49,9 @@ describe("check-headless-tests", () => {
     const onlyTrust = PASSING.replace(/test a_kickoff[^\n]*\n/, "");
     const verdict = judge({ status: 0, output: onlyTrust });
     expect(verdict.code).toBe(1);
-    expect(verdict.message).toContain("a_kickoff_on_a_host_with_no_desktop_says_no_desktop_on_host");
+    expect(verdict.message).toContain(
+      "a_kickoff_on_a_host_with_no_desktop_says_no_desktop_on_host",
+    );
     const onlyKickoff = PASSING.replace(/test headless_build[^\n]*\n/, "");
     expect(judge({ status: 0, output: onlyKickoff }).code).toBe(1);
   });
@@ -73,8 +82,12 @@ describe("check-headless-tests", () => {
   it("respects an explicit CARGO_TARGET_DIR by nesting under it, and resolves a relative one against the repo", () => {
     const explicit = path.join(path.sep, "elsewhere", "target-x");
     // resolve() is a no-op on POSIX and adds the drive on Windows, as the script does.
-    expect(headlessTargetDir({ CARGO_TARGET_DIR: explicit })).toBe(path.join(path.resolve(explicit), "headless"));
-    expect(headlessTargetDir({ CARGO_TARGET_DIR: "tmp/t" })).toBe(path.join(REPO_ROOT, "tmp", "t", "headless"));
+    expect(headlessTargetDir({ CARGO_TARGET_DIR: explicit })).toBe(
+      path.join(path.resolve(explicit), "headless"),
+    );
+    expect(headlessTargetDir({ CARGO_TARGET_DIR: "tmp/t" })).toBe(
+      path.join(REPO_ROOT, "tmp", "t", "headless"),
+    );
     expect(headlessTargetDir({ CARGO_TARGET_DIR: "" })).toBe(path.join(DEFAULT_TARGET, "headless"));
   });
 
@@ -83,7 +96,10 @@ describe("check-headless-tests", () => {
     expect(env.CARGO_TARGET_DIR).toBe(path.join(path.resolve("/tmp/t"), "headless"));
     expect(env.PATH).toBe("/bin");
     // The spawn itself must use this environment, or the isolation is a function nobody calls.
-    const source = readFileSync(path.join(REPO_ROOT, "scripts", "check-headless-tests.mjs"), "utf8");
+    const source = readFileSync(
+      path.join(REPO_ROOT, "scripts", "check-headless-tests.mjs"),
+      "utf8",
+    );
     const spawnCall = /spawn\("cargo", CARGO_ARGS, \{[\s\S]*?\}\);/.exec(source)?.[0] ?? "";
     expect(spawnCall).toMatch(/env: cargoEnv\(\)/);
   });

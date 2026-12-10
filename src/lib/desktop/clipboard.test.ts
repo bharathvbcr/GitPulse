@@ -1,5 +1,11 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { copyImageBlob, copyText, createCopyFlash, readClipboardText, type WebClipboard } from "./clipboard";
+import {
+  copyImageBlob,
+  copyText,
+  createCopyFlash,
+  readClipboardText,
+  type WebClipboard,
+} from "./clipboard";
 
 function fakeDocument(execResult: boolean) {
   const removed: string[] = [];
@@ -14,7 +20,10 @@ function fakeDocument(execResult: boolean) {
     removed,
     execCommand: (command: string) => command === "copy" && execResult,
     createElement: () => textarea,
-    body: { appendChild: () => {}, removeChild: (node: unknown) => void removed.push(String(node)) },
+    body: {
+      appendChild: () => {},
+      removeChild: (node: unknown) => void removed.push(String(node)),
+    },
   };
 }
 
@@ -28,10 +37,10 @@ describe("copyText", () => {
 
   it("falls back to execCommand when the async clipboard rejects", async () => {
     const doc = fakeDocument(true);
-    const ok = await copyText(
-      "fallback",
-      { clipboard: { writeText: async () => Promise.reject(new Error("denied")) }, document: doc },
-    );
+    const ok = await copyText("fallback", {
+      clipboard: { writeText: async () => Promise.reject(new Error("denied")) },
+      document: doc,
+    });
     expect(ok).toBe(true);
     expect(doc.textarea.value).toBe("fallback");
     expect(doc.removed).toHaveLength(1);
@@ -39,10 +48,10 @@ describe("copyText", () => {
 
   it("reports failure when both paths fail", async () => {
     const doc = fakeDocument(false);
-    const ok = await copyText(
-      "lost",
-      { clipboard: { writeText: async () => Promise.reject(new Error("denied")) }, document: doc },
-    );
+    const ok = await copyText("lost", {
+      clipboard: { writeText: async () => Promise.reject(new Error("denied")) },
+      document: doc,
+    });
     expect(ok).toBe(false);
   });
 
@@ -58,21 +67,37 @@ describe("copyText", () => {
 
 describe("readClipboardText", () => {
   it("returns the clipboard's text", async () => {
-    expect(await readClipboardText({ clipboard: { readText: async () => "pasted" } })).toEqual({ ok: true, text: "pasted" });
+    expect(await readClipboardText({ clipboard: { readText: async () => "pasted" } })).toEqual({
+      ok: true,
+      text: "pasted",
+    });
   });
 
   it("says unavailable when there is no clipboard or no read API, and failed when the read throws", async () => {
-    expect(await readClipboardText({ clipboard: null })).toEqual({ ok: false, reason: "unavailable" });
-    expect(await readClipboardText({ clipboard: {} })).toEqual({ ok: false, reason: "unavailable" });
+    expect(await readClipboardText({ clipboard: null })).toEqual({
+      ok: false,
+      reason: "unavailable",
+    });
+    expect(await readClipboardText({ clipboard: {} })).toEqual({
+      ok: false,
+      reason: "unavailable",
+    });
     const refused = { readText: () => Promise.reject(new Error("NotAllowedError")) };
-    expect(await readClipboardText({ clipboard: refused })).toEqual({ ok: false, reason: "failed" });
+    expect(await readClipboardText({ clipboard: refused })).toEqual({
+      ok: false,
+      reason: "failed",
+    });
   });
 });
 
 describe("createCopyFlash", () => {
   afterEach(() => vi.useRealTimers());
   const ok: WebClipboard = { writeText: async () => {} };
-  const bad: WebClipboard = { writeText: async () => { throw new Error("denied"); } };
+  const bad: WebClipboard = {
+    writeText: async () => {
+      throw new Error("denied");
+    },
+  };
 
   it("lights on success, clears after the delay, and restarts on a second copy", async () => {
     vi.useFakeTimers();
@@ -122,15 +147,29 @@ describe("copyImageBlob", () => {
     const clipboard = { write: async (items: unknown[]) => void written.push(...items) };
     const blob = new Blob(["png-bytes"], { type: "image/png" });
 
-    expect(await copyImageBlob(blob, "image/png", { clipboard, ClipboardItemCtor: FakeItem })).toBe(true);
-    expect(await copyImageBlob(Promise.resolve(blob), "image/png", { clipboard, ClipboardItemCtor: FakeItem })).toBe(true);
+    expect(await copyImageBlob(blob, "image/png", { clipboard, ClipboardItemCtor: FakeItem })).toBe(
+      true,
+    );
+    expect(
+      await copyImageBlob(Promise.resolve(blob), "image/png", {
+        clipboard,
+        ClipboardItemCtor: FakeItem,
+      }),
+    ).toBe(true);
     expect(written).toHaveLength(2);
   });
 
   it("returns false cleanly when ClipboardItem or clipboard.write is missing or rejects", async () => {
     const blob = new Blob(["png"], { type: "image/png" });
-    expect(await copyImageBlob(blob, "image/png", { clipboard: null, ClipboardItemCtor: null })).toBe(false);
-    expect(await copyImageBlob(Promise.reject(new Error("raster fail")), "image/png", { clipboard: null, ClipboardItemCtor: null })).toBe(false);
+    expect(
+      await copyImageBlob(blob, "image/png", { clipboard: null, ClipboardItemCtor: null }),
+    ).toBe(false);
+    expect(
+      await copyImageBlob(Promise.reject(new Error("raster fail")), "image/png", {
+        clipboard: null,
+        ClipboardItemCtor: null,
+      }),
+    ).toBe(false);
     class FakeItem {
       constructor(public items: Record<string, Blob | PromiseLike<Blob>>) {}
     }

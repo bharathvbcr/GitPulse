@@ -98,7 +98,10 @@ export const sessionLedgerStore: Readable<SessionLedgerStoreState> = {
   subscribe: ledgerStore.subscribe,
 };
 
-function recomputeCounts(offers: readonly SessionLedgerOffer[], reconcilePending = false): SessionLedgerView {
+function recomputeCounts(
+  offers: readonly SessionLedgerOffer[],
+  reconcilePending = false,
+): SessionLedgerView {
   return {
     offers: [...offers],
     reopenable_count: offers.filter((offer) => offer.resumable).length,
@@ -179,7 +182,10 @@ export function subscribeSessionLedger(): () => void {
       .catch((err) => {
         if (epoch !== listenEpoch || subscriberCount === 0) return;
         const message = formatError(err, "session-ledger");
-        diagnostics.warn("session-ledger", `Failed to subscribe to session ledger events: ${message}`);
+        diagnostics.warn(
+          "session-ledger",
+          `Failed to subscribe to session ledger events: ${message}`,
+        );
         ledgerStore.update((current) => ({ ...current, error: message }));
       });
     void refreshSessionLedger().catch((err) => {
@@ -226,7 +232,9 @@ export async function dismissSessionLedgerRow(rowId: string): Promise<SessionLed
  * listed if reopening fails.
  */
 export async function checkReopenSessionLedgerRow(rowId: string): Promise<SessionReopenCheck> {
-  const checked = await invoke<SessionReopenCheck>("cmd_terminal_session_ledger_reopen_check", { rowId });
+  const checked = await invoke<SessionReopenCheck>("cmd_terminal_session_ledger_reopen_check", {
+    rowId,
+  });
   mergeOfferInStore(checked.offer);
   return checked;
 }
@@ -250,7 +258,10 @@ export function reopenableOffers(offers: readonly SessionLedgerOffer[]): Session
 }
 
 /** The offered ancestor a row hangs under, or null when it is itself top-level. */
-function offeredRoot(offer: SessionLedgerOffer, byId: ReadonlyMap<string, SessionLedgerOffer>): SessionLedgerOffer | null {
+function offeredRoot(
+  offer: SessionLedgerOffer,
+  byId: ReadonlyMap<string, SessionLedgerOffer>,
+): SessionLedgerOffer | null {
   const seen = new Set<string>([offer.row_id]);
   let root: SessionLedgerOffer | null = null;
   let cursor = offer;
@@ -280,7 +291,9 @@ export function topLevelOffers(offers: readonly SessionLedgerOffer[]): SessionLe
 }
 
 /** Children (any depth) of each top-level offer, keyed by the top-level row id, in ledger order. */
-export function childOffersByParent(offers: readonly SessionLedgerOffer[]): Map<string, SessionLedgerOffer[]> {
+export function childOffersByParent(
+  offers: readonly SessionLedgerOffer[],
+): Map<string, SessionLedgerOffer[]> {
   const byId = new Map(offers.map((offer) => [offer.row_id, offer]));
   const out = new Map<string, SessionLedgerOffer[]>();
   for (const offer of offers) {
@@ -291,7 +304,9 @@ export function childOffersByParent(offers: readonly SessionLedgerOffer[]): Map<
 }
 
 /** Offers in display order: each top-level row followed by its children, which are marked `child`. */
-export function offerRows(offers: readonly SessionLedgerOffer[]): { offer: SessionLedgerOffer; child: boolean }[] {
+export function offerRows(
+  offers: readonly SessionLedgerOffer[],
+): { offer: SessionLedgerOffer; child: boolean }[] {
   const children = childOffersByParent(offers);
   return topLevelOffers(offers).flatMap((offer) => [
     { offer, child: false },
@@ -327,7 +342,12 @@ export interface ReopenOfferDeps {
   check?: (rowId: string) => Promise<SessionReopenCheck>;
   repo?: Pick<
     RepoFocusActions,
-    "showRepositorySurface" | "snapshot" | "activateTab" | "openRepo" | "setTerminalOpen" | "identity"
+    | "showRepositorySurface"
+    | "snapshot"
+    | "activateTab"
+    | "openRepo"
+    | "setTerminalOpen"
+    | "identity"
   >;
   enqueue?: (request: TaskTerminalRequest) => void;
 }
@@ -487,7 +507,9 @@ export const INCIDENT_WINDOW_MS = 60 * 60 * 1000;
 
 /** Splits the ledger into agent rows that can be resumed and those that cannot (shell and corrupt rows are not agents). */
 export function summarizeInterrupted(offers: readonly SessionLedgerOffer[]): InterruptedSummary {
-  const agents = offers.filter((offer) => offer.end_state !== "unreadable" && offer.launcher !== "shell");
+  const agents = offers.filter(
+    (offer) => offer.end_state !== "unreadable" && offer.launcher !== "shell",
+  );
   const entries = topLevelOffers(agents);
   const newest = Math.max(0, ...entries.map((offer) => offer.ended_at ?? 0));
   // A row with no end time is still running or unknown: it is current, never "earlier".

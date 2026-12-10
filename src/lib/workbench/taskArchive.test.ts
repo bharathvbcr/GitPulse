@@ -16,7 +16,11 @@ import {
 } from "./taskArchive";
 import { STATUSES, type TaskStatus } from "./vocabulary";
 
-const at = (archived: boolean, id: string = String(archived), status: TaskStatus = "ready") => ({ id, archived, status });
+const at = (archived: boolean, id: string = String(archived), status: TaskStatus = "ready") => ({
+  id,
+  archived,
+  status,
+});
 
 describe("what the archive holds", () => {
   // Archived is its own flag now. Every status can be archived and every
@@ -87,38 +91,86 @@ describe("the summary line", () => {
   // are reported together whenever they differ, so 30 rows on screen can
   // never read as the complete archive.
   it("carries both numbers while the archive is only partly loaded", () => {
-    expect(archiveSummary(30, 412)).toEqual({ text: "Showing 30 of 412 archived tasks.", partial: true, pending: false });
-    expect(archiveSummary(1, 2)).toEqual({ text: "Showing 1 of 2 archived tasks.", partial: true, pending: false });
+    expect(archiveSummary(30, 412)).toEqual({
+      text: "Showing 30 of 412 archived tasks.",
+      partial: true,
+      pending: false,
+    });
+    expect(archiveSummary(1, 2)).toEqual({
+      text: "Showing 1 of 2 archived tasks.",
+      partial: true,
+      pending: false,
+    });
   });
 
   it("drops the second number only when everything is on screen", () => {
-    expect(archiveSummary(412, 412)).toEqual({ text: "412 archived tasks.", partial: false, pending: false });
-    expect(archiveSummary(1, 1)).toEqual({ text: "1 archived task.", partial: false, pending: false });
+    expect(archiveSummary(412, 412)).toEqual({
+      text: "412 archived tasks.",
+      partial: false,
+      pending: false,
+    });
+    expect(archiveSummary(1, 1)).toEqual({
+      text: "1 archived task.",
+      partial: false,
+      pending: false,
+    });
   });
 
   it("says nothing is here only for an actually empty scope", () => {
-    expect(archiveSummary(0, 0)).toEqual({ text: "No archived tasks in this scope.", partial: false, pending: false });
-    expect(archiveSummary(0, 7)).toEqual({ text: "Showing 0 of 7 archived tasks.", partial: true, pending: false });
+    expect(archiveSummary(0, 0)).toEqual({
+      text: "No archived tasks in this scope.",
+      partial: false,
+      pending: false,
+    });
+    expect(archiveSummary(0, 7)).toEqual({
+      text: "Showing 0 of 7 archived tasks.",
+      partial: true,
+      pending: false,
+    });
   });
 
   // The dock defers its query while its window is in the background, and "0
   // rows loaded" once rendered as an empty archive under a header badge
   // reading 34. A query that never ran must not answer like one that ran.
   it("keeps an unread archive distinct from an empty one", () => {
-    expect(archiveSummary(null, 0)).toEqual({ text: "Archived tasks have not loaded yet.", partial: false, pending: true });
-    expect(archiveSummary(null, 34)).toEqual({ text: "Archived tasks have not loaded yet.", partial: false, pending: true });
+    expect(archiveSummary(null, 0)).toEqual({
+      text: "Archived tasks have not loaded yet.",
+      partial: false,
+      pending: true,
+    });
+    expect(archiveSummary(null, 34)).toEqual({
+      text: "Archived tasks have not loaded yet.",
+      partial: false,
+      pending: true,
+    });
     expect(archiveSummary(0, 0).pending).toBe(false);
     expect(archiveSummary(null, 34).text).not.toBe(archiveSummary(0, 0).text);
   });
 
   it("never reports fewer tasks in total than it is showing", () => {
-    expect(archiveSummary(30, 4)).toEqual({ text: "30 archived tasks.", partial: false, pending: false });
-    expect(archiveSummary(30, -1)).toEqual({ text: "30 archived tasks.", partial: false, pending: false });
+    expect(archiveSummary(30, 4)).toEqual({
+      text: "30 archived tasks.",
+      partial: false,
+      pending: false,
+    });
+    expect(archiveSummary(30, -1)).toEqual({
+      text: "30 archived tasks.",
+      partial: false,
+      pending: false,
+    });
   });
 
   it("tolerates fractional and negative counts from a hostile payload", () => {
-    expect(archiveSummary(2.7, 9.9)).toEqual({ text: "Showing 2 of 9 archived tasks.", partial: true, pending: false });
-    expect(archiveSummary(-5, 0)).toEqual({ text: "No archived tasks in this scope.", partial: false, pending: false });
+    expect(archiveSummary(2.7, 9.9)).toEqual({
+      text: "Showing 2 of 9 archived tasks.",
+      partial: true,
+      pending: false,
+    });
+    expect(archiveSummary(-5, 0)).toEqual({
+      text: "No archived tasks in this scope.",
+      partial: false,
+      pending: false,
+    });
   });
 
   it("names what it counts in the deleted view", () => {
@@ -136,7 +188,9 @@ describe("the row stamp", () => {
   // A task archived out of Ready was never completed. Printing its last
   // update as a completion would put a time on the screen the store does not have.
   it("never invents a completion time", () => {
-    expect(archiveStamp({ completed_at: null, updated_at: 90 }, relative)).toBe("Not completed · updated t90");
+    expect(archiveStamp({ completed_at: null, updated_at: 90 }, relative)).toBe(
+      "Not completed · updated t90",
+    );
   });
 });
 
@@ -190,7 +244,8 @@ describe("refreshing in place", () => {
 
 describe("what the selection bar's Archive says", () => {
   it("is disabled for an entirely archived selection, busy or not, and still says why", () => {
-    for (const busy of [false, true]) expect(archiveControl("all", busy)).toEqual({ disabled: true, title: ALREADY_ARCHIVED });
+    for (const busy of [false, true])
+      expect(archiveControl("all", busy)).toEqual({ disabled: true, title: ALREADY_ARCHIVED });
     expect(ALREADY_ARCHIVED).toBe("Already archived");
   });
 

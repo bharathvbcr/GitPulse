@@ -100,7 +100,8 @@ export async function readAgentCwds(
   sessionIds: readonly string[],
   deps: AgentCwdDeps = {},
 ): Promise<Map<string, string>> {
-  const read = deps.read ?? ((sessionId: string) => invoke<unknown>("cmd_terminal_context", { sessionId }));
+  const read =
+    deps.read ?? ((sessionId: string) => invoke<unknown>("cmd_terminal_context", { sessionId }));
   const now = deps.now ?? (() => Date.now());
   const ids = uniqueIds(sessionIds);
   const started = now();
@@ -138,7 +139,8 @@ type DirectoryRecord = { sessionId?: string | null; label: string };
  */
 export function createAgentDirectorySweep(
   sessions: Readable<readonly DirectoryRecord[]>,
-  read: (sessionIds: readonly string[]) => Promise<Map<string, string>> = (ids) => readAgentCwds(ids),
+  read: (sessionIds: readonly string[]) => Promise<Map<string, string>> = (ids) =>
+    readAgentCwds(ids),
 ): AgentDirectorySweep {
   let generation = 0;
   let targets: string | null = null;

@@ -19,7 +19,8 @@ export async function retryListing<T>(
   options: { delays?: readonly number[]; sleep?: (ms: number) => Promise<void> } = {},
 ): Promise<T> {
   const delays = options.delays ?? LISTING_RETRY_DELAYS_MS;
-  const sleep = options.sleep ?? ((ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms)));
+  const sleep =
+    options.sleep ?? ((ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms)));
   for (let tries = 0; ; tries += 1) {
     try {
       return await attempt();

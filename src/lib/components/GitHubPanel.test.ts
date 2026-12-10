@@ -56,7 +56,10 @@ describe("GitHubPanel confirmation and refresh contracts", () => {
   });
 
   it("hands the confirmation up instead of keeping a copy on the row that may unmount", () => {
-    const row = readFileSync(join(dirname(fileURLToPath(import.meta.url)), "github", "PullRequestDetail.svelte"), "utf8");
+    const row = readFileSync(
+      join(dirname(fileURLToPath(import.meta.url)), "github", "PullRequestDetail.svelte"),
+      "utf8",
+    );
     expect(row).toContain("onChanged: (message: string) => void;");
     expect(row).not.toContain("let notice");
     expect(row).toContain(">Try again</button>");
@@ -64,7 +67,10 @@ describe("GitHubPanel confirmation and refresh contracts", () => {
 
   it("hands the run timeline the panel's own refresh as its Rescan, not a new fetch path", () => {
     // Behavior is proven in harness/github-panel.html (one click, one context read).
-    const timeline = source.slice(source.indexOf("<DeliveryTimeline"), source.indexOf("/>", source.indexOf("<DeliveryTimeline")));
+    const timeline = source.slice(
+      source.indexOf("<DeliveryTimeline"),
+      source.indexOf("/>", source.indexOf("<DeliveryTimeline")),
+    );
     expect(timeline).toContain("onRescan={() => void loadAll()}");
     expect(source).toContain('onclick={loadAll} class="gp-btn"');
   });
@@ -74,7 +80,10 @@ describe("GitHubPanel confirmation and refresh contracts", () => {
     expect(source).toContain("if (next.error && ctx && !ctx.error) {");
     expect(source).toContain("disabled={loading || workflowsLoading}");
     // The stamp is only moved by a read that landed.
-    const failure = source.slice(source.indexOf("function reportRefreshFailure"), source.indexOf("async function loadWorkflowsFor"));
+    const failure = source.slice(
+      source.indexOf("function reportRefreshFailure"),
+      source.indexOf("async function loadWorkflowsFor"),
+    );
     expect(failure).not.toContain("fetchedAt");
   });
 });
@@ -84,7 +93,9 @@ describe("GitHubPanel silent background refresh", () => {
   // while visible. Remote now owns that single read; no second poller exists.
   it("refreshes once a minute through the adaptive timer, keyed on the repository", () => {
     expect(source).toContain("const BACKGROUND_REFRESH_MS = 60_000;");
-    expect(source).toContain("createAdaptiveTimer(() => void refreshQuietly(repo), BACKGROUND_REFRESH_MS)");
+    expect(source).toContain(
+      "createAdaptiveTimer(() => void refreshQuietly(repo), BACKGROUND_REFRESH_MS)",
+    );
   });
 
   it("runs no timer while a global surface hides the repository", () => {
@@ -96,8 +107,13 @@ describe("GitHubPanel silent background refresh", () => {
   });
 
   it("claims neither loading nor the action banner, and yields to a read a person asked for", () => {
-    const body = source.slice(source.indexOf("async function refreshQuietly"), source.indexOf("/** A failed refresh over data already on screen"));
-    expect(body).toContain("if (quietRefreshing || loading || $repoStore.currentPath !== repo) return;");
+    const body = source.slice(
+      source.indexOf("async function refreshQuietly"),
+      source.indexOf("/** A failed refresh over data already on screen"),
+    );
+    expect(body).toContain(
+      "if (quietRefreshing || loading || $repoStore.currentPath !== repo) return;",
+    );
     expect(body).not.toContain("loading = true");
     expect(body).not.toContain("actionNotice");
     expect(body).not.toContain("actionError");
@@ -105,7 +121,10 @@ describe("GitHubPanel silent background refresh", () => {
   });
 
   it("keeps what is on screen when the background read fails, and says so beside the stamp", () => {
-    const body = source.slice(source.indexOf("async function refreshQuietly"), source.indexOf("/** A failed refresh over data already on screen"));
+    const body = source.slice(
+      source.indexOf("async function refreshQuietly"),
+      source.indexOf("/** A failed refresh over data already on screen"),
+    );
     expect(body).toContain("if (next.error) {");
     expect(body).toContain("Couldn't refresh GitHub in the background.");
     expect(source).toContain("{#if backgroundError}");
@@ -114,7 +133,10 @@ describe("GitHubPanel silent background refresh", () => {
   });
 
   it("drops a background answer for a repository that is no longer open", () => {
-    const body = source.slice(source.indexOf("async function refreshQuietly"), source.indexOf("/** A failed refresh over data already on screen"));
+    const body = source.slice(
+      source.indexOf("async function refreshQuietly"),
+      source.indexOf("/** A failed refresh over data already on screen"),
+    );
     expect(body).toContain("if ($repoStore.currentPath !== repo || loading) return;");
   });
 });
@@ -127,7 +149,9 @@ describe("GitHubPanel's issue, outgoing and release additions", () => {
 
   it("mounts the three cards where the design puts them", () => {
     expect(source).toContain("<OutgoingCommitReview />");
-    expect(source).toContain("<IssueTaskActions issues={ctx.issues} onReported={() => void loadAll()}>");
+    expect(source).toContain(
+      "<IssueTaskActions issues={ctx.issues} onReported={() => void loadAll()}>",
+    );
     expect(source).toContain("runs={runs}");
   });
 });

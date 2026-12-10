@@ -115,9 +115,10 @@ describe("universal-build lipo shim", () => {
       .filter((line) => !/^\s*#/.test(line))
       .join("\n");
     for (const name of declaredBinaries.filter((bin) => bin !== MAIN_BINARY)) {
-      expect(code, `scripts/bin/lipo hardcodes "${name}" instead of reading Cargo.toml`).not.toContain(
-        name,
-      );
+      expect(
+        code,
+        `scripts/bin/lipo hardcodes "${name}" instead of reading Cargo.toml`,
+      ).not.toContain(name);
     }
     expect(code, "the shim no longer reads the manifest").toContain("Cargo.toml");
   });
@@ -129,14 +130,18 @@ describe("universal-build lipo shim", () => {
           for (const arch of ["aarch64", "x86_64"]) writeFileSync(archBinary(dir, arch, name), "");
         }
         execFileSync(shimPath, mainLipoArgs(dir), { env: { ...process.env, ...env } });
-        return readFileSync(env.RECORD as string, "utf8").trim().split("\n");
+        return readFileSync(env.RECORD as string, "utf8")
+          .trim()
+          .split("\n");
       });
 
       // One lipo per declared binary — the main one Tauri asked for, plus the
       // auxiliaries Tauri skips, each stitched from both architectures.
       expect(recorded).toHaveLength(declaredBinaries.length);
       for (const name of declaredBinaries) {
-        const line = recorded.find((entry) => entry.includes(`/universal-apple-darwin/release/${name}`));
+        const line = recorded.find((entry) =>
+          entry.includes(`/universal-apple-darwin/release/${name}`),
+        );
         expect(line, `no universal binary was built for "${name}"`).toBeTruthy();
         expect(line).toContain(`/aarch64-apple-darwin/release/${name}`);
         expect(line).toContain(`/x86_64-apple-darwin/release/${name}`);
@@ -178,7 +183,9 @@ describe("universal-build lipo shim", () => {
         execFileSync(shimPath, ["-create", "-output", join(dir, "out-unrelated"), other], {
           env: { ...process.env, ...env },
         });
-        return readFileSync(env.RECORD as string, "utf8").trim().split("\n");
+        return readFileSync(env.RECORD as string, "utf8")
+          .trim()
+          .split("\n");
       });
       expect(recorded).toHaveLength(1);
     });

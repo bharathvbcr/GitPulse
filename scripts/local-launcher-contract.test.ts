@@ -23,7 +23,9 @@ function agentKindNames(): string[] {
 
 function localLauncherSet(): string[] {
   const source = read("../src/lib/terminal/copyActions.ts");
-  const match = source.match(/const LOCAL_OSC52_LAUNCHERS: ReadonlySet<string> = new Set\(\[([\s\S]*?)\]\);/);
+  const match = source.match(
+    /const LOCAL_OSC52_LAUNCHERS: ReadonlySet<string> = new Set\(\[([\s\S]*?)\]\);/,
+  );
   expect(match, "LOCAL_OSC52_LAUNCHERS not found in copyActions.ts").not.toBeNull();
   return [...match![1].matchAll(/"([^"]+)"/g)].map((m) => m[1]);
 }
@@ -48,6 +50,8 @@ describe("local launcher contract", () => {
     expect(read("../src-tauri/src/terminal/mod.rs")).toContain(
       'pub(crate) const NOT_LOCAL_AGENT_LABEL: &str = "Terminal (not a local agent)";',
     );
-    expect(read("../src/lib/terminal/dockAgents.ts")).toContain('export const NOT_LOCAL_AGENT_SUFFIX = "not a local agent";');
+    expect(read("../src/lib/terminal/dockAgents.ts")).toContain(
+      'export const NOT_LOCAL_AGENT_SUFFIX = "not a local agent";',
+    );
   });
 });

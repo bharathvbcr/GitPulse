@@ -67,7 +67,15 @@ export const MENU_LIMITS = {
 export const MENU_TONES = ["neutral", "warning", "busy", "changed", "clean"] as const;
 export const MENU_WATCH_STATUSES = ["unknown", "watching", "degraded"] as const;
 export const MENU_AGENT_SOURCES = ["terminal", "managed", "inbox", "external"] as const;
-export const MENU_AGENT_PROVIDERS = ["claude", "agy", "codex", "manvi", "grok", "shell", "other"] as const;
+export const MENU_AGENT_PROVIDERS = [
+  "claude",
+  "agy",
+  "codex",
+  "manvi",
+  "grok",
+  "shell",
+  "other",
+] as const;
 export const MENU_AGENT_URGENCIES = ["blocking", "error", "informational"] as const;
 /** The only actions the tray summary row may invoke. */
 export const TRAY_SUMMARY_IDS = [
@@ -89,19 +97,70 @@ export const FOCUS_AGENT_PREFIX = "focus-agent:";
  * because those lists are matched by exact id and a path is not a constant.
  */
 export const MENU_ACTION_IDS: readonly string[] = [
-  "clear-recents", "check-updates", "stage-all", "unstage-all", "create-branch",
-  "rename-branch", "operation-continue", "operation-abort", "operation-skip",
-  "copy-repo-path", "copy-branch", "copy-commit", "reveal-repo", "open-remote",
-  "open", "clone", "settings", "shortcuts", "diagnostics", "documentation",
-  "release-notes", "report-issue", "setup-tools", "safe-mode", "walkthrough", "permissions",
-  "zoom-in", "zoom-out",
-  "reset-zoom", "refresh", "toggle-theme", "theme-system", "theme-light",
-  "theme-dark", "tab-work", "tab-history", "tab-code", "tab-insights", "tab-mavi", "fleet", "agents",
-  "terminal-dock", "fetch", "pull", "push", "stash", "stash-pop",
-  "quick-commit", "rebase", "palette", "focus-filter", "close-tab",
-  "next-repo-tab", "prev-repo-tab", "reopen-repo-tab",
-  "repo-tab-1", "repo-tab-2", "repo-tab-3", "repo-tab-4", "repo-tab-5", "repo-tab-6",
-  "repo-tab-7", "repo-tab-8", "repo-tab-9",
+  "clear-recents",
+  "check-updates",
+  "stage-all",
+  "unstage-all",
+  "create-branch",
+  "rename-branch",
+  "operation-continue",
+  "operation-abort",
+  "operation-skip",
+  "copy-repo-path",
+  "copy-branch",
+  "copy-commit",
+  "reveal-repo",
+  "open-remote",
+  "open",
+  "clone",
+  "settings",
+  "shortcuts",
+  "diagnostics",
+  "documentation",
+  "release-notes",
+  "report-issue",
+  "setup-tools",
+  "safe-mode",
+  "walkthrough",
+  "permissions",
+  "zoom-in",
+  "zoom-out",
+  "reset-zoom",
+  "refresh",
+  "toggle-theme",
+  "theme-system",
+  "theme-light",
+  "theme-dark",
+  "tab-work",
+  "tab-history",
+  "tab-code",
+  "tab-insights",
+  "tab-mavi",
+  "fleet",
+  "agents",
+  "terminal-dock",
+  "fetch",
+  "pull",
+  "push",
+  "stash",
+  "stash-pop",
+  "quick-commit",
+  "rebase",
+  "palette",
+  "focus-filter",
+  "close-tab",
+  "next-repo-tab",
+  "prev-repo-tab",
+  "reopen-repo-tab",
+  "repo-tab-1",
+  "repo-tab-2",
+  "repo-tab-3",
+  "repo-tab-4",
+  "repo-tab-5",
+  "repo-tab-6",
+  "repo-tab-7",
+  "repo-tab-8",
+  "repo-tab-9",
 ];
 
 /**
@@ -218,8 +277,7 @@ export function menuStateProblem(state: MenuState): string | null {
     state.trayDetails.some(over) ||
     over(state.traySummary.text) ||
     over(state.trayDetail) ||
-    (state.trayTitle !== null &&
-      Array.from(state.trayTitle).length > MENU_LIMITS.trayTitleChars)
+    (state.trayTitle !== null && Array.from(state.trayTitle).length > MENU_LIMITS.trayTitleChars)
   ) {
     return "Native menu text exceeds its limit";
   }
@@ -258,8 +316,13 @@ export function menuStateProblem(state: MenuState): string | null {
     return "Native menu overrides exceed their entry limit";
   }
   for (const [id, accel] of accelerators) {
-    // biome-ignore lint/suspicious/noControlCharactersInRegex: intentional control-character/ANSI pattern
-    if (!isKnownAction(id) || !accel || byteLength(accel) > 64 || /[\u0000-\u001f\u007f-\u009f]/.test(accel)) {
+    if (
+      !isKnownAction(id) ||
+      !accel ||
+      byteLength(accel) > 64 ||
+      // biome-ignore lint/suspicious/noControlCharactersInRegex: intentional control-character/ANSI pattern
+      /[\u0000-\u001f\u007f-\u009f]/.test(accel)
+    ) {
       return "Native menu accelerator override is invalid";
     }
   }
@@ -387,7 +450,11 @@ export function sendableMenuState(state: MenuState): { state: MenuState; problem
   for (const req of state.agentRequests) {
     // biome-ignore lint/suspicious/noControlCharactersInRegex: intentional control-character/ANSI pattern
     const cleanId = req.id.replace(/[\u0000-\u001f\u007f-\u009f]/g, "");
-    if (!cleanId || byteLength(cleanId) > MENU_LIMITS.agentRequestIdBytes || seenRequests.has(cleanId)) {
+    if (
+      !cleanId ||
+      byteLength(cleanId) > MENU_LIMITS.agentRequestIdBytes ||
+      seenRequests.has(cleanId)
+    ) {
       continue;
     }
     if (agentRequests.length >= MENU_LIMITS.agentRequests) break;
@@ -395,7 +462,9 @@ export function sendableMenuState(state: MenuState): { state: MenuState; problem
     const agentLabel = clampText(req.agentLabel, MENU_LIMITS.text) || "Agent";
     const reason = clampText(req.reason, MENU_LIMITS.text) || "Needs attention";
     const repoPath =
-      req.repoPath !== null && req.repoPath.length > 0 && byteLength(req.repoPath) <= MENU_LIMITS.path
+      req.repoPath !== null &&
+      req.repoPath.length > 0 &&
+      byteLength(req.repoPath) <= MENU_LIMITS.path
         ? req.repoPath
         : null;
     agentRequests.push({
@@ -453,8 +522,11 @@ export function sendableMenuState(state: MenuState): { state: MenuState; problem
       Object.entries(state.accelerators ?? {})
         .filter(([id, accel]) => isKnownAction(id) && typeof accel === "string" && accel.length > 0)
         .slice(0, 64)
-        // biome-ignore lint/suspicious/noControlCharactersInRegex: intentional control-character/ANSI pattern
-        .map(([id, accel]) => [id, clampText(accel.replace(/[\u0000-\u001f\u007f-\u009f]/g, "") || "Cmd+K", 64)]),
+        .map(([id, accel]) => [
+          id,
+          // biome-ignore lint/suspicious/noControlCharactersInRegex: intentional control-character/ANSI pattern
+          clampText(accel.replace(/[\u0000-\u001f\u007f-\u009f]/g, "") || "Cmd+K", 64),
+        ]),
     ),
     status: {
       ...card,

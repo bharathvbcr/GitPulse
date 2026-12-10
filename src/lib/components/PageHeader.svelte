@@ -48,7 +48,17 @@
     class?: string;
   }
 
-  let { title, description, level = 2, leading, meta, actions, toolbar, descriptionTestId, class: className = "" }: Props = $props();
+  let {
+    title,
+    description,
+    level = 2,
+    leading,
+    meta,
+    actions,
+    toolbar,
+    descriptionTestId,
+    class: className = "",
+  }: Props = $props();
 </script>
 
 <header

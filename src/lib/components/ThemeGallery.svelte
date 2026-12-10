@@ -2,7 +2,11 @@
   import { Check, X } from "@lucide/svelte";
   import { interfaceStore } from "../stores/interfaceStore";
   import { themeStore } from "../stores/themeStore";
-  import { BUILTIN_BACKDROPS, builtinBackdropUrl, isBuiltinBackdrop } from "../ui/appearance/backdrops";
+  import {
+    BUILTIN_BACKDROPS,
+    builtinBackdropUrl,
+    isBuiltinBackdrop,
+  } from "../ui/appearance/backdrops";
   import { THEME_PRESETS, sameTheme, type ThemePreset } from "../ui/appearance/presets";
   import { customWallpaper } from "../ui/appearance/wallpaperStore";
   import ThemeTile from "./ThemeTile.svelte";

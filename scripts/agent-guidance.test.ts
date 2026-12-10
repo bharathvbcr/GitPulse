@@ -3,39 +3,50 @@ import path from "node:path";
 import { spawnSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
 import { describe, expect, it } from "vitest";
-import { AGENT_COPY_COMPLETION, AGENT_GUIDANCE_SECTION as GUIDANCE } from "../src/lib/workbench/taskCompose";
+import {
+  AGENT_COPY_COMPLETION,
+  AGENT_GUIDANCE_SECTION as GUIDANCE,
+} from "../src/lib/workbench/taskCompose";
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 
-it.each(["AGENTS.md", "CLAUDE.md"])("%s is DevMap-pivotal, Waylode-branded, and has no GitNexus block", (name) => {
-  const guide = readFileSync(new URL(`../${name}`, import.meta.url), "utf8");
-  expect(guide).not.toContain("<!-- gitnexus:start -->");
-  expect(guide).not.toContain("<!-- gitnexus:end -->");
-  // GitNexus is retired: the guide must not offer it even as a fallback.
-  expect(guide).not.toMatch(/gitnexus/i);
-  expect(guide).not.toContain("MUST run impact analysis before editing");
-  expect(guide).not.toContain(".cursor/skills/");
-  expect(guide).toContain("devmap status --json");
-  expect(guide).toContain("devmap_search");
-  expect(guide).toContain("waylode_insights");
-  expect(guide).toContain("waylode_codeintel_search");
-  expect(guide).toContain("waylode-mcp");
-  expect(guide).toContain("WAYLODE_MCP_NO_DEVMAP=1");
-  expect(guide).toContain("devmap impact");
-  expect(guide).toContain("devmap paths --json");
-  expect(guide).toContain("devmap build --manifest");
-  expect(guide).toContain("Never copy another worktree");
-  expect(guide).toContain("unavailable");
-  expect(guide).toContain("truncated");
-  expect(guide).toContain("DevMap is the primary index");
-  expect(guide).toContain("components and modules");
-  expect(guide).toContain("Manvi wraps them");
-  expect(guide).toContain("Waylode uses");
-});
+it.each(["AGENTS.md", "CLAUDE.md"])(
+  "%s is DevMap-pivotal, Waylode-branded, and has no GitNexus block",
+  (name) => {
+    const guide = readFileSync(new URL(`../${name}`, import.meta.url), "utf8");
+    expect(guide).not.toContain("<!-- gitnexus:start -->");
+    expect(guide).not.toContain("<!-- gitnexus:end -->");
+    // GitNexus is retired: the guide must not offer it even as a fallback.
+    expect(guide).not.toMatch(/gitnexus/i);
+    expect(guide).not.toContain("MUST run impact analysis before editing");
+    expect(guide).not.toContain(".cursor/skills/");
+    expect(guide).toContain("devmap status --json");
+    expect(guide).toContain("devmap_search");
+    expect(guide).toContain("waylode_insights");
+    expect(guide).toContain("waylode_codeintel_search");
+    expect(guide).toContain("waylode-mcp");
+    expect(guide).toContain("WAYLODE_MCP_NO_DEVMAP=1");
+    expect(guide).toContain("devmap impact");
+    expect(guide).toContain("devmap paths --json");
+    expect(guide).toContain("devmap build --manifest");
+    expect(guide).toContain("Never copy another worktree");
+    expect(guide).toContain("unavailable");
+    expect(guide).toContain("truncated");
+    expect(guide).toContain("DevMap is the primary index");
+    expect(guide).toContain("components and modules");
+    expect(guide).toContain("Manvi wraps them");
+    expect(guide).toContain("Waylode uses");
+  },
+);
 
 it("keeps the bundled DevMap skills and plugin marketplace available to Git", () => {
-  const published = ["devmap", "devmap-debugging", "devmap-exploring", "devmap-impact", "devmap-refactoring"]
-    .map((skill) => `.agents/skills/${skill}/SKILL.md`);
+  const published = [
+    "devmap",
+    "devmap-debugging",
+    "devmap-exploring",
+    "devmap-impact",
+    "devmap-refactoring",
+  ].map((skill) => `.agents/skills/${skill}/SKILL.md`);
   published.push(".agents/plugins/marketplace.json");
   for (const path of published) {
     const result = spawnSync("git", ["check-ignore", "--no-index", "-q", path], {
@@ -60,24 +71,35 @@ it("keeps the bundled DevMap skills and plugin marketplace available to Git", ()
   }
 });
 
-it.each(["AGENTS.md", "CLAUDE.md"])("%s lists the five DevMap skills and all twelve Waylode plugin skills", (name) => {
-  const guide = readFileSync(new URL(`../${name}`, import.meta.url), "utf8");
-  for (const skill of ["devmap", "devmap-debugging", "devmap-exploring", "devmap-impact", "devmap-refactoring"]) {
-    const rel = `.agents/skills/${skill}/SKILL.md`;
-    expect(guide).toContain(rel);
-    const contents = readFileSync(new URL(`../${rel}`, import.meta.url), "utf8");
-    expect(contents).toContain(`name: ${skill}\n`);
-    expect(contents).toContain("devmap paths --json");
-  }
-  const pluginSkillDirs = readdirSync(path.join(ROOT, "plugins", "waylode", "skills"))
-    .filter((entry) => statSync(path.join(ROOT, "plugins", "waylode", "skills", entry)).isDirectory())
-    .sort();
-  expect(pluginSkillDirs.length).toBeGreaterThanOrEqual(12);
-  for (const skill of pluginSkillDirs) {
-    const rel = `plugins/waylode/skills/${skill}/SKILL.md`;
-    expect(guide, `${name} omits ${rel}`).toContain(rel);
-  }
-});
+it.each(["AGENTS.md", "CLAUDE.md"])(
+  "%s lists the five DevMap skills and all twelve Waylode plugin skills",
+  (name) => {
+    const guide = readFileSync(new URL(`../${name}`, import.meta.url), "utf8");
+    for (const skill of [
+      "devmap",
+      "devmap-debugging",
+      "devmap-exploring",
+      "devmap-impact",
+      "devmap-refactoring",
+    ]) {
+      const rel = `.agents/skills/${skill}/SKILL.md`;
+      expect(guide).toContain(rel);
+      const contents = readFileSync(new URL(`../${rel}`, import.meta.url), "utf8");
+      expect(contents).toContain(`name: ${skill}\n`);
+      expect(contents).toContain("devmap paths --json");
+    }
+    const pluginSkillDirs = readdirSync(path.join(ROOT, "plugins", "waylode", "skills"))
+      .filter((entry) =>
+        statSync(path.join(ROOT, "plugins", "waylode", "skills", entry)).isDirectory(),
+      )
+      .sort();
+    expect(pluginSkillDirs.length).toBeGreaterThanOrEqual(12);
+    for (const skill of pluginSkillDirs) {
+      const rel = `plugins/waylode/skills/${skill}/SKILL.md`;
+      expect(guide, `${name} omits ${rel}`).toContain(rel);
+    }
+  },
+);
 
 // Antigravity loads only the first 24000 bytes of a skill body and `agy plugin
 // validate --strict` rejects a longer one, so the staged plugin bundle fails to
@@ -85,11 +107,16 @@ it.each(["AGENTS.md", "CLAUDE.md"])("%s lists the five DevMap skills and all twe
 const SKILL_BYTE_BUDGET = 24_000;
 it.each(
   readdirSync(path.join(ROOT, "plugins", "waylode", "skills"))
-    .filter((entry) => statSync(path.join(ROOT, "plugins", "waylode", "skills", entry)).isDirectory())
+    .filter((entry) =>
+      statSync(path.join(ROOT, "plugins", "waylode", "skills", entry)).isDirectory(),
+    )
     .sort(),
 )("plugin skill %s stays under the Antigravity load limit", (skill) => {
   const bytes = statSync(path.join(ROOT, "plugins", "waylode", "skills", skill, "SKILL.md")).size;
-  expect(bytes, `${skill}/SKILL.md is ${bytes} bytes; keep it under ${SKILL_BYTE_BUDGET}`).toBeLessThan(SKILL_BYTE_BUDGET);
+  expect(
+    bytes,
+    `${skill}/SKILL.md is ${bytes} bytes; keep it under ${SKILL_BYTE_BUDGET}`,
+  ).toBeLessThan(SKILL_BYTE_BUDGET);
 });
 
 it("does not ship GitNexus skills under .claude/skills", () => {
@@ -167,7 +194,9 @@ const terminalLaunchSource = readFileSync(
 );
 /** "devmap" must match on its own, not inside "devmap-impact". */
 const namesWhole = (haystack: string, needle: string): boolean =>
-  new RegExp(`(?<![\\w-])${needle.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}(?![\\w-])`).test(haystack);
+  new RegExp(`(?<![\\w-])${needle.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}(?![\\w-])`).test(
+    haystack,
+  );
 /**
  * The host namespaces a plugin's skills by the plugin's name, so the plugin's
  * `insights` is `waylode:insights`; the bare name would match ordinary prose
@@ -233,11 +262,18 @@ describe("the agent guidance every task handoff carries", () => {
     const vendored = new URL("../src-tauri/vendored/dc-store/src/workbench/", import.meta.url);
     const text = readFileSync(new URL("agent_guidance.md", vendored), "utf8").trim();
     expect(text.length).toBeGreaterThan(1000);
-    const heading = /AGENT_GUIDANCE_HEADING: &str = "([^"]+)";/.exec(readFileSync(new URL("briefs.rs", vendored), "utf8"))?.[1];
+    const heading = /AGENT_GUIDANCE_HEADING: &str = "([^"]+)";/.exec(
+      readFileSync(new URL("briefs.rs", vendored), "utf8"),
+    )?.[1];
     expect(heading).toBeDefined();
     expect(GUIDANCE).toBe(`${heading}\n${text}`);
     // No GitPulse-side copy may come back beside the store's.
-    expect(readFileSync(new URL("../src-tauri/src/workbench/terminal_command.rs", import.meta.url), "utf8")).not.toMatch(/include_str!\([^)]*guidance/i);
+    expect(
+      readFileSync(
+        new URL("../src-tauri/src/workbench/terminal_command.rs", import.meta.url),
+        "utf8",
+      ),
+    ).not.toMatch(/include_str!\([^)]*guidance/i);
     // Shared by every permission mode, so the completion rule stays per lane:
     // an inspect launch is told not to change the task's status.
     expect(text).not.toMatch(/(?:waylode|gitpulse)_complete_task/);

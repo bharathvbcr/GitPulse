@@ -22,7 +22,10 @@ export function createStatusConnection(bridge: StatusBridge) {
         try {
           if (listeners.size === 0) {
             const unsubscribe = await bridge.subscribe((next) => {
-              if (!listeners.disposed) { revision++; bridge.apply(next); }
+              if (!listeners.disposed) {
+                revision++;
+                bridge.apply(next);
+              }
             });
             listeners.track(unsubscribe);
             if (listeners.disposed) return;
@@ -33,9 +36,13 @@ export function createStatusConnection(bridge: StatusBridge) {
         } catch (error) {
           if (!listeners.disposed && startedAt === revision) bridge.failed(error);
         }
-      })().finally(() => { inflight = null; });
+      })().finally(() => {
+        inflight = null;
+      });
       return inflight;
     },
-    dispose() { listeners.dispose(); },
+    dispose() {
+      listeners.dispose();
+    },
   };
 }

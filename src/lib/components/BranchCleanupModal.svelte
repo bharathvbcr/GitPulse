@@ -14,12 +14,7 @@
   import EmptyState from "./EmptyState.svelte";
   import Skeleton from "./Skeleton.svelte";
   import { fade, scale } from "svelte/transition";
-  import {
-    backdropFade,
-    backdropFadeOut,
-    cardScale,
-    cardScaleOut,
-  } from "../ui/transitions";
+  import { backdropFade, backdropFadeOut, cardScale, cardScaleOut } from "../ui/transitions";
   import {
     deadbranchListBackups,
     deadbranchScan,
@@ -30,10 +25,7 @@
     preselectMerged,
     severityBadge,
   } from "../branches/deadbranch";
-  import type {
-    DeadbranchBackupInfo,
-    DeadbranchScanResult,
-  } from "../branches/types";
+  import type { DeadbranchBackupInfo, DeadbranchScanResult } from "../branches/types";
   import {
     AlertCircle,
     Archive,
@@ -99,7 +91,9 @@
   /** `owner` when it is still the repository in front; otherwise says so and returns null. */
   function liveTarget(owner: MutationTarget | null, what: string): MutationTarget | null {
     if (owner && repoStore.targetIsActive(owner)) return owner;
-    toastStore.error(`${what}: the repository changed since this list was read. Rescan, then try again.`);
+    toastStore.error(
+      `${what}: the repository changed since this list was read. Rescan, then try again.`,
+    );
     return null;
   }
 
@@ -110,21 +104,21 @@
    * showing) is for the list on screen, and the list now is another's.
    * Returns true when the caller should go on and draw the banner.
    */
-  function showsHere(owner: MutationTarget, message: string, backupPath: string | null | undefined): boolean {
+  function showsHere(
+    owner: MutationTarget,
+    message: string,
+    backupPath: string | null | undefined,
+  ): boolean {
     if (repoStore.targetIsActive(owner)) return true;
-    toastStore.info(`${displayName(owner.path)}: ${message}${backupPath ? ` Backup: ${backupPath}` : ""}`);
+    toastStore.info(
+      `${displayName(owner.path)}: ${message}${backupPath ? ` Backup: ${backupPath}` : ""}`,
+    );
     return false;
   }
 
   const displayedBranches = $derived.by(() => {
     if (!scanResult) return [];
-    return filterStaleBranches(
-      scanResult.branches,
-      query,
-      minDays,
-      mergedOnly,
-      localOnly,
-    );
+    return filterStaleBranches(scanResult.branches, query, minDays, mergedOnly, localOnly);
   });
 
   const selectableBranches = $derived(
@@ -132,8 +126,7 @@
   );
 
   const allSelected = $derived(
-    selectableBranches.length > 0 &&
-      selectableBranches.every((b) => selectedRefs.has(b.full_ref)),
+    selectableBranches.length > 0 && selectableBranches.every((b) => selectedRefs.has(b.full_ref)),
   );
 
   async function runScan() {
@@ -247,7 +240,12 @@
     const branchesToClean = Array.from(selectedRefs);
 
     try {
-      const outcome = await repoStore.deadbranchClean(branchesToClean, forceDelete, createBackup, target);
+      const outcome = await repoStore.deadbranchClean(
+        branchesToClean,
+        forceDelete,
+        createBackup,
+        target,
+      );
       const res = outcome.output;
       if (!reportFailure(outcome, "Couldn't clean the branches") || !res) return;
       if (!showsHere(target, res.message, res.backup_path)) return;

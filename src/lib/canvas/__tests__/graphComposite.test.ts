@@ -91,7 +91,10 @@ function row(id: string, overrides: Partial<VisualCommitRow> = {}): VisualCommit
   };
 }
 
-function frameRequest(rows: VisualCommitRow[], overrides: Partial<GraphFrameRequest> = {}): GraphFrameRequest {
+function frameRequest(
+  rows: VisualCommitRow[],
+  overrides: Partial<GraphFrameRequest> = {},
+): GraphFrameRequest {
   return {
     rows,
     dataVersion: 1,
@@ -123,7 +126,14 @@ function stubAndSelectionRows(): VisualCommitRow[] {
   return [
     row("tip", {
       connections: [
-        { from_lane: 0, to_lane: 0, to_row_offset: 1, is_merge: false, color_index: 1, is_dangling: true },
+        {
+          from_lane: 0,
+          to_lane: 0,
+          to_row_offset: 1,
+          is_merge: false,
+          color_index: 1,
+          is_dangling: true,
+        },
       ],
     }),
     row("sel"),
@@ -139,13 +149,28 @@ describe("paintGraphFrame layering", () => {
     const cache = createGraphStaticCache(
       (r) => {
         painterRequests.push(r);
-        renderer.render(r.ctx, req.rows, Math.max(0, r.firstRow - 60), r.firstRow + r.rowCount - 1, r.stripTopCss, undefined, { viewportHeight: r.viewportCssHeight }, null);
+        renderer.render(
+          r.ctx,
+          req.rows,
+          Math.max(0, r.firstRow - 60),
+          r.firstRow + r.rowCount - 1,
+          r.stripTopCss,
+          undefined,
+          { viewportHeight: r.viewportCssHeight },
+          null,
+        );
       },
       fakeSurfaceFactory(),
       { stripCssHeight: 72 }, // two rows per strip at rowHeight 36
     );
     const recorder = frameRecorder();
-    const blitted = paintGraphFrame(recorder.ctx, recorder.ctx.canvas as HTMLCanvasElement, renderer, cache, req);
+    const blitted = paintGraphFrame(
+      recorder.ctx,
+      recorder.ctx.canvas as HTMLCanvasElement,
+      renderer,
+      cache,
+      req,
+    );
     return { recorder, blitted, painterRequests };
   }
 
@@ -174,11 +199,20 @@ describe("paintGraphFrame layering", () => {
   });
 
   it("bypass path still layers stubs under a full render and reports the miss", () => {
-    const rows = [row("only", {
-      connections: [
-        { from_lane: 0, to_lane: 0, to_row_offset: 1, is_merge: false, color_index: 0, is_dangling: true },
-      ],
-    })];
+    const rows = [
+      row("only", {
+        connections: [
+          {
+            from_lane: 0,
+            to_lane: 0,
+            to_row_offset: 1,
+            is_merge: false,
+            color_index: 0,
+            is_dangling: true,
+          },
+        ],
+      }),
+    ];
     const { recorder, blitted } = paintWithRealStrips(frameRequest(rows));
 
     // One row cannot engage the strip cache (totalRows < 2).
@@ -188,10 +222,10 @@ describe("paintGraphFrame layering", () => {
     expect(stubStrokes).toHaveLength(2);
     // Full render painted node bodies (fills) after the stub strokes.
     const lastStubIndex = recorder.ops.reduce(
-      (acc, o, i) => (o.op === "stroke" && o.alpha < 1 ? i : acc), -1);
-    const bodyFillAfterStub = recorder.ops.some(
-      (o, i) => o.op === "fill" && i > lastStubIndex,
+      (acc, o, i) => (o.op === "stroke" && o.alpha < 1 ? i : acc),
+      -1,
     );
+    const bodyFillAfterStub = recorder.ops.some((o, i) => o.op === "fill" && i > lastStubIndex);
     expect(bodyFillAfterStub).toBe(true);
   });
 
@@ -199,9 +233,7 @@ describe("paintGraphFrame layering", () => {
     // A merge edge spanning row 0 -> row 90 (offset 90 > LOOKBACK_ROWS=60):
     // baked into tiles it would lose its middle at every seam, so the frame
     // contract hands it to the live overlay instead.
-    const rows: VisualCommitRow[] = Array.from({ length: 100 }, (_, i) =>
-      row(`c${i}`),
-    );
+    const rows: VisualCommitRow[] = Array.from({ length: 100 }, (_, i) => row(`c${i}`));
     rows[0].parent_ids = ["c90"];
     rows[0].connections.push({
       from_lane: 0,
@@ -222,9 +254,7 @@ describe("paintGraphFrame layering", () => {
     expect(firstBezier).toBeGreaterThan(lastBlit);
     // And its endpoint node was re-stamped over the stroke (repair pass).
     const firstBezierIndex = firstBezier;
-    const repairFill = recorder.ops.some(
-      (o, i) => o.op === "fill" && i > firstBezierIndex,
-    );
+    const repairFill = recorder.ops.some((o, i) => o.op === "fill" && i > firstBezierIndex);
     expect(repairFill).toBe(true);
   });
 });

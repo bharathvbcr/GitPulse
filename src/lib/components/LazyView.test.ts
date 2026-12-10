@@ -54,7 +54,10 @@ describe("LazyView pending and failed states", () => {
   it("hands a freshly loaded view in on the base token, transform and opacity only", () => {
     expect(source).toContain('motionMs("base")');
     expect(source).toContain("in:viewEnter");
-    const enter = source.slice(source.indexOf("function viewEnter("), source.indexOf("let { load, name"));
+    const enter = source.slice(
+      source.indexOf("function viewEnter("),
+      source.indexOf("let { load, name"),
+    );
     expect(enter).toContain("opacity: ${t}");
     expect(enter).toContain("translate3d(0,");
     expect(enter).not.toMatch(/\b(width|height|margin|top|left)\s*:/);
@@ -67,9 +70,14 @@ describe("LazyView pending and failed states", () => {
     // Pinned from the agent-capacity harness: the dock mounts one panel per
     // repository tab, all awaiting one loader. A late sibling flipping to the
     // wrapper branch remounted its terminal panel and opened an extra shell.
-    const landed = source.slice(source.indexOf("(module) => {"), source.indexOf("(error: unknown)"));
+    const landed = source.slice(
+      source.indexOf("(module) => {"),
+      source.indexOf("(error: unknown)"),
+    );
     expect(landed.indexOf("if (resolved.has(loader)) return;")).toBeGreaterThan(-1);
-    expect(landed.indexOf("if (resolved.has(loader)) return;")).toBeLessThan(landed.indexOf("handedOff = true;"));
+    expect(landed.indexOf("if (resolved.has(loader)) return;")).toBeLessThan(
+      landed.indexOf("handedOff = true;"),
+    );
   });
 
   it("swaps the skeleton for the view without an outro that would split the box", () => {

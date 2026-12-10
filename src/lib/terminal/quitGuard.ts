@@ -31,8 +31,16 @@ const MAX_SHELL_TABS_PROBED = 32;
 
 /** The program name a foreground process reports, reduced to a launcher kind. */
 function agentKindOf(process: string | null): string | null {
-  const stem = (process ?? "").trim().split(/[\\/]/).pop()?.replace(/\.exe$/i, "").toLowerCase() ?? "";
-  return LAUNCHERS.find((launcher) => launcher.kind !== "shell" && launcher.kind === stem)?.kind ?? null;
+  const stem =
+    (process ?? "")
+      .trim()
+      .split(/[\\/]/)
+      .pop()
+      ?.replace(/\.exe$/i, "")
+      .toLowerCase() ?? "";
+  return (
+    LAUNCHERS.find((launcher) => launcher.kind !== "shell" && launcher.kind === stem)?.kind ?? null
+  );
 }
 
 export async function quitRisks(
@@ -41,8 +49,13 @@ export async function quitRisks(
 ): Promise<AtRisk[]> {
   const invoke = deps.invoke ?? (tauriInvoke as Invoke);
   const report = deps.onError ?? (() => {});
-  const risks: AtRisk[] = runningAgents(records).map((record) => ({ label: record.label, repoPath: record.repoPath }));
-  const known = new Set(records.map((record) => record.sessionId).filter((id): id is string => Boolean(id)));
+  const risks: AtRisk[] = runningAgents(records).map((record) => ({
+    label: record.label,
+    repoPath: record.repoPath,
+  }));
+  const known = new Set(
+    records.map((record) => record.sessionId).filter((id): id is string => Boolean(id)),
+  );
   const counted = new Set(runningAgents(records).map((record) => record.sessionId));
 
   try {
@@ -60,17 +73,24 @@ export async function quitRisks(
   await Promise.all(
     shells.slice(0, MAX_SHELL_TABS_PROBED).map(async (record) => {
       try {
-        const context = parseTerminalContext(await invoke<unknown>("cmd_terminal_context", { sessionId: record.sessionId }));
+        const context = parseTerminalContext(
+          await invoke<unknown>("cmd_terminal_context", { sessionId: record.sessionId }),
+        );
         // A malformed answer is a check that did not run, and is reported as
         // one rather than passing silently as "no agent here".
         if (!context) throw new Error("The terminal host returned an unreadable context.");
         const agent = agentKindOf(context.process);
-        if (agent && context.busy === true) risks.push({ label: `${record.label} (${agent})`, repoPath: record.repoPath });
+        if (agent && context.busy === true)
+          risks.push({ label: `${record.label} (${agent})`, repoPath: record.repoPath });
       } catch (error) {
         report(`the foreground of ${record.label}`, error);
       }
     }),
   );
-  if (shells.length > MAX_SHELL_TABS_PROBED) report("shell tabs", new Error(`only ${MAX_SHELL_TABS_PROBED} of ${shells.length} were checked`));
+  if (shells.length > MAX_SHELL_TABS_PROBED)
+    report(
+      "shell tabs",
+      new Error(`only ${MAX_SHELL_TABS_PROBED} of ${shells.length} were checked`),
+    );
   return risks;
 }

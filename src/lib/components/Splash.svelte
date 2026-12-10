@@ -19,7 +19,8 @@
   export function handOffSplash(
     plate: SplashElement | null,
     fadeMs: number,
-    schedule: (callback: () => void, ms: number) => unknown = (callback, ms) => setTimeout(callback, ms),
+    schedule: (callback: () => void, ms: number) => unknown = (callback, ms) =>
+      setTimeout(callback, ms),
   ): boolean {
     if (!plate) return false;
     if (fadeMs <= 0) {

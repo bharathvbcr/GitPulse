@@ -115,7 +115,8 @@ export const KNOWN_ACRONYMS: readonly string[] = [
 ];
 
 const TOKEN = /[\p{L}\p{N}]+(?:['’][\p{L}]+)*/gu;
-const MODIFIER_KEY = /(?:^|\+)(?:cmd|command|ctrl|control|alt|option|opt|shift|meta|win|super|fn)(?:\+|$)/i;
+const MODIFIER_KEY =
+  /(?:^|\+)(?:cmd|command|ctrl|control|alt|option|opt|shift|meta|win|super|fn)(?:\+|$)/i;
 const SHORTCUT_GLYPH = /[⌘⌥⌃⇧⎋↵⇥⌫␣]/u;
 const EDGE_PUNCTUATION = /^[("'[“‘]+|[)"'\].,;:!?”’]+$/g;
 
@@ -159,7 +160,9 @@ function capitalizeFirst(word: string): string {
 }
 
 function isShoutingLabel(label: string): boolean {
-  const tokens = (label.match(TOKEN) ?? []).filter((token) => Array.from(token).filter((c) => hasLetter(c)).length >= 2);
+  const tokens = (label.match(TOKEN) ?? []).filter(
+    (token) => Array.from(token).filter((c) => hasLetter(c)).length >= 2,
+  );
   if (tokens.length < 2) return false;
   if (!tokens.every((token) => token === token.toUpperCase())) return false;
   return tokens.some((token) => Array.from(token).filter((c) => hasLetter(c)).length >= 5);
@@ -204,7 +207,10 @@ function protectedSpans(label: string, phrases: readonly string[]): Span[] {
  * `[...PROPER_NOUNS, "Kingfisher"]` to extend rather than replace. An entry
  * that is blank throws, because a blank phrase would match everywhere.
  */
-export function toSentenceCase(label: string, properNouns: readonly string[] = PROPER_NOUNS): string {
+export function toSentenceCase(
+  label: string,
+  properNouns: readonly string[] = PROPER_NOUNS,
+): string {
   const nouns = properNouns.map((noun) => noun.trim());
   if (nouns.some((noun) => noun.length === 0)) {
     throw new RangeError("toSentenceCase: a proper noun must not be blank");
@@ -246,6 +252,9 @@ export function toSentenceCase(label: string, properNouns: readonly string[] = P
 }
 
 /** True when `toSentenceCase` would leave `label` unchanged. An empty label is trivially so. */
-export function isSentenceCase(label: string, properNouns: readonly string[] = PROPER_NOUNS): boolean {
+export function isSentenceCase(
+  label: string,
+  properNouns: readonly string[] = PROPER_NOUNS,
+): boolean {
   return toSentenceCase(label, properNouns) === label;
 }

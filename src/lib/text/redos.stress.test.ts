@@ -35,11 +35,27 @@ function rng(seed: number): () => number {
   };
 }
 
-const ATOMS = ["a", "b", "ab", "aa", "[a-z]", "[a-b]", "[0-9]", "\\d", "\\w", "\\s", ".", "x", "foo", "bar", "_"];
+const ATOMS = [
+  "a",
+  "b",
+  "ab",
+  "aa",
+  "[a-z]",
+  "[a-b]",
+  "[0-9]",
+  "\\d",
+  "\\w",
+  "\\s",
+  ".",
+  "x",
+  "foo",
+  "bar",
+  "_",
+];
 const QUANTS = ["*", "+", "{1,}", "{2,}", "{2,4}", "{3}", "{1}", "?", ""];
 
 function generatePattern(next: () => number): string {
-  const pick = <T,>(xs: readonly T[]): T => xs[Math.floor(next() * xs.length)];
+  const pick = <T>(xs: readonly T[]): T => xs[Math.floor(next() * xs.length)];
   const branches: string[] = [];
   for (let b = 0; b < 1 + Math.floor(next() * 4); b += 1) {
     let piece = "";

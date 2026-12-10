@@ -51,7 +51,13 @@
     windowFromOffsets,
   } from "../sidebar/rowWindow";
   import { popover, popoverExit, restoreFocusTo, type DismissReason } from "../ui/popover";
-  import { parsePinned, pinnedKey, prunePinnedIndex, saveRepoPins, serializePinned } from "../branches/pins";
+  import {
+    parsePinned,
+    pinnedKey,
+    prunePinnedIndex,
+    saveRepoPins,
+    serializePinned,
+  } from "../branches/pins";
   import { browserStorage } from "../repos/persist";
   import { repoScope } from "../repos/repoScope.svelte";
   import {
@@ -159,11 +165,7 @@
   // The list's bottom padding clears the last row off the edge once the fade
   // is gone at the end of the list.
   let scrollerAir = $derived(
-    $densityStore === "compact"
-      ? "pb-1"
-      : $interfaceStore.density === "spacious"
-        ? "pb-3"
-        : "pb-2",
+    $densityStore === "compact" ? "pb-1" : $interfaceStore.density === "spacious" ? "pb-3" : "pb-2",
   );
   /** The chevron band and fade ramp at a scroll edge (`--gp-sidebar-cue-band` + `-ramp` in app.css, 2rem + 0.5rem). */
   const CUE_CLEAR_PX = 40;
@@ -214,7 +216,7 @@
   // A second source of geometry is exactly how a variable-height list starts
   // scrolling to the wrong row.
   let rowHeights = $derived(
-    allRows.map((row) => sidebarRowHeight(row.kind, $densityStore, rowLayout))
+    allRows.map((row) => sidebarRowHeight(row.kind, $densityStore, rowLayout)),
   );
   let rowOffsets = $derived(buildRowOffsets(rowHeights));
 
@@ -228,8 +230,8 @@
       clampScrollTopToOffsets(scrollTop, rowOffsets, viewportHeight),
       viewportHeight,
       rowOffsets,
-      BRANCH_OVERSCAN
-    )
+      BRANCH_OVERSCAN,
+    ),
   );
   let visibleRows = $derived(allRows.slice(win.start, win.end));
   let totalHeight = $derived(totalRowHeight(rowOffsets));
@@ -240,11 +242,9 @@
   // stored set would advertise pins whose branches were deleted elsewhere.
   let localCount = $derived($repoStore.branches.filter((b) => !b.is_remote).length);
   let remoteCount = $derived($repoStore.branches.filter((b) => b.is_remote).length);
-  let pinnedCount = $derived(
-    groupedSections.find((s) => s.kind === "pinned")?.branchCount ?? 0
-  );
+  let pinnedCount = $derived(groupedSections.find((s) => s.kind === "pinned")?.branchCount ?? 0);
   let staleCount = $derived(
-    $repoStore.branches.filter((b) => isStaleBranch(b.last_commit_timestamp)).length
+    $repoStore.branches.filter((b) => isStaleBranch(b.last_commit_timestamp)).length,
   );
   let activeCount = $derived($repoStore.branches.length - staleCount);
 
@@ -505,7 +505,13 @@
     // follows `scroll` events, which a busy frame delivers late, so a second
     // arrow key pressed before the first scroll's event landed was measured
     // against a stale offset and left its row clipped at the edge.
-    const top = scrollOffsetToReveal(rowOffsets, index, containerEl.scrollTop, containerEl.clientHeight, CUE_CLEAR_PX);
+    const top = scrollOffsetToReveal(
+      rowOffsets,
+      index,
+      containerEl.scrollTop,
+      containerEl.clientHeight,
+      CUE_CLEAR_PX,
+    );
     if (top !== null) containerEl.scrollTo({ top });
   }
 
@@ -648,7 +654,10 @@
   // against the branch as it exists NOW (is_current/is_remote gating), not
   // the snapshot captured at right-click time.
   function liveBranch(stale: BranchInfo): BranchInfo {
-    return $repoStore.branches.find((b) => b.name === stale.name && b.is_remote === stale.is_remote) ?? stale;
+    return (
+      $repoStore.branches.find((b) => b.name === stale.name && b.is_remote === stale.is_remote) ??
+      stale
+    );
   }
 
   async function copyText(value: string) {
@@ -770,11 +779,7 @@
   let menuShape = $derived.by(() => {
     if (!menu) return "";
     const b = menu.branch ? liveBranch(menu.branch) : null;
-    return b
-      ? `${pinnedNames.has(b.name)}|${b.is_current}|${b.is_remote}`
-      : menu.tag
-        ? "tag"
-        : "";
+    return b ? `${pinnedNames.has(b.name)}|${b.is_current}|${b.is_remote}` : menu.tag ? "tag" : "";
   });
 
   /**

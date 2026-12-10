@@ -14,11 +14,7 @@ import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import { compile } from "svelte/compiler";
 import { computeVirtualWindow, type VirtualWindow } from "./test-utils";
-import {
-  clampScrollTop,
-  computeWindow,
-  ensureNonEmptyWindow,
-} from "@/lib/dom/virtualWindow";
+import { clampScrollTop, computeWindow, ensureNonEmptyWindow } from "@/lib/dom/virtualWindow";
 
 const SRC_COMPONENTS = join(__dirname, "..", "..", "..", "src", "lib", "components");
 
@@ -30,7 +26,7 @@ function virtualListRuntimePipeline(
   rowHeight: number,
   viewportHeight: number,
   scrollTop: number,
-  overscan = 8
+  overscan = 8,
 ): VirtualWindow {
   const effectiveScroll = clampScrollTop(scrollTop, total, rowHeight, viewportHeight);
   const rawWin = computeWindow(effectiveScroll, viewportHeight, total, rowHeight, overscan);
@@ -86,7 +82,13 @@ describe("Feature 10 Adversarial Stress: TaskBoard & FleetView Virtualization", 
             expect(win.startIndex).toBeLessThanOrEqual(win.endIndex);
 
             // Also verify against the pure VirtualList runtime pipeline
-            const pipeWin = virtualListRuntimePipeline(totalTasks, rowHeight, viewportHeight, scroll, buffer);
+            const pipeWin = virtualListRuntimePipeline(
+              totalTasks,
+              rowHeight,
+              viewportHeight,
+              scroll,
+              buffer,
+            );
             expect(pipeWin.renderedCount).toBeLessThanOrEqual(40);
             expect(pipeWin.startIndex).toBeGreaterThanOrEqual(0);
             expect(pipeWin.endIndex).toBeLessThanOrEqual(totalTasks);
@@ -106,7 +108,13 @@ describe("Feature 10 Adversarial Stress: TaskBoard & FleetView Virtualization", 
           const maxScroll = totalCards * cardHeight - viewportHeight;
           for (let step = 0; step <= 10; step++) {
             const scroll = Math.floor(maxScroll * (step / 10));
-            const win = computeVirtualWindow(totalCards, cardHeight, viewportHeight, scroll, buffer);
+            const win = computeVirtualWindow(
+              totalCards,
+              cardHeight,
+              viewportHeight,
+              scroll,
+              buffer,
+            );
             expect(win.renderedCount).toBeLessThanOrEqual(40);
             expect(win.startIndex).toBeGreaterThanOrEqual(0);
             expect(win.endIndex).toBeLessThanOrEqual(totalCards);
@@ -154,7 +162,7 @@ describe("Feature 10 Adversarial Stress: TaskBoard & FleetView Virtualization", 
       let seed = 0x2f4a6b8c;
       const nextRand = () => {
         seed += 0x6d2b79f5;
-    let t = seed;
+        let t = seed;
         t = Math.imul(t ^ (t >>> 15), t | 1);
         t ^= t + Math.imul(t ^ (t >>> 7), t | 61);
         return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
@@ -166,10 +174,17 @@ describe("Feature 10 Adversarial Stress: TaskBoard & FleetView Virtualization", 
           totalIterations++;
           // Random scroll range covering [0, maxScroll * 1.5] (including overscroll)
           const scroll = Math.floor(nextRand() * (totalHeight * 1.2));
-          const win = computeVirtualWindow(tc.total, tc.rowHeight, tc.viewHeight, scroll, tc.buffer);
+          const win = computeVirtualWindow(
+            tc.total,
+            tc.rowHeight,
+            tc.viewHeight,
+            scroll,
+            tc.buffer,
+          );
 
           // Assert exact mathematical invariant
-          const reconstructedHeight = win.topPadding + win.renderedCount * tc.rowHeight + win.bottomPadding;
+          const reconstructedHeight =
+            win.topPadding + win.renderedCount * tc.rowHeight + win.bottomPadding;
           expect(reconstructedHeight).toBe(tc.total * tc.rowHeight);
           expect(win.totalHeight).toBe(tc.total * tc.rowHeight);
 
@@ -179,8 +194,15 @@ describe("Feature 10 Adversarial Stress: TaskBoard & FleetView Virtualization", 
           expect(win.renderedCount).toBe(win.endIndex - win.startIndex);
 
           // Verify runtime pipeline satisfies exact invariant as well
-          const pipeWin = virtualListRuntimePipeline(tc.total, tc.rowHeight, tc.viewHeight, scroll, tc.buffer);
-          const pipeReconstructed = pipeWin.topPadding + pipeWin.renderedCount * tc.rowHeight + pipeWin.bottomPadding;
+          const pipeWin = virtualListRuntimePipeline(
+            tc.total,
+            tc.rowHeight,
+            tc.viewHeight,
+            scroll,
+            tc.buffer,
+          );
+          const pipeReconstructed =
+            pipeWin.topPadding + pipeWin.renderedCount * tc.rowHeight + pipeWin.bottomPadding;
           expect(pipeReconstructed).toBe(tc.total * tc.rowHeight);
         }
       }
@@ -241,7 +263,9 @@ describe("Feature 10 Adversarial Stress: TaskBoard & FleetView Virtualization", 
         expect(win.bottomPadding).toBeGreaterThanOrEqual(0);
 
         // Mathematical sum holds
-        expect(win.topPadding + win.renderedCount * rowHeight + win.bottomPadding).toBe(total * rowHeight);
+        expect(win.topPadding + win.renderedCount * rowHeight + win.bottomPadding).toBe(
+          total * rowHeight,
+        );
 
         // Pipeline check
         const pipeWin = virtualListRuntimePipeline(total, rowHeight, viewHeight, scroll, 8);
@@ -295,8 +319,12 @@ describe("Feature 10 Adversarial Stress: TaskBoard & FleetView Virtualization", 
       expect(spaciousWin.renderedCount).toBeLessThanOrEqual(40);
 
       // Invariant holds for both densities
-      expect(compactWin.topPadding + compactWin.renderedCount * 32 + compactWin.bottomPadding).toBe(1500 * 32);
-      expect(spaciousWin.topPadding + spaciousWin.renderedCount * 40 + spaciousWin.bottomPadding).toBe(1500 * 40);
+      expect(compactWin.topPadding + compactWin.renderedCount * 32 + compactWin.bottomPadding).toBe(
+        1500 * 32,
+      );
+      expect(
+        spaciousWin.topPadding + spaciousWin.renderedCount * 40 + spaciousWin.bottomPadding,
+      ).toBe(1500 * 40);
 
       // Smaller row height allows more visible rows in same viewport
       expect(compactWin.renderedCount).toBeGreaterThanOrEqual(spaciousWin.renderedCount);
@@ -314,8 +342,12 @@ describe("Feature 10 Adversarial Stress: TaskBoard & FleetView Virtualization", 
       expect(spaciousWin.totalHeight).toBe(500 * 72);
       expect(compactWin.renderedCount).toBeLessThanOrEqual(40);
       expect(spaciousWin.renderedCount).toBeLessThanOrEqual(40);
-      expect(compactWin.topPadding + compactWin.renderedCount * 58 + compactWin.bottomPadding).toBe(500 * 58);
-      expect(spaciousWin.topPadding + spaciousWin.renderedCount * 72 + spaciousWin.bottomPadding).toBe(500 * 72);
+      expect(compactWin.topPadding + compactWin.renderedCount * 58 + compactWin.bottomPadding).toBe(
+        500 * 58,
+      );
+      expect(
+        spaciousWin.topPadding + spaciousWin.renderedCount * 72 + spaciousWin.bottomPadding,
+      ).toBe(500 * 72);
     });
 
     it("4.3: FleetView toggles between compact (36px) and spacious (44px) preserving exact spacer height", () => {
@@ -330,8 +362,12 @@ describe("Feature 10 Adversarial Stress: TaskBoard & FleetView Virtualization", 
       expect(spaciousWin.totalHeight).toBe(3000 * 44);
       expect(compactWin.renderedCount).toBeLessThanOrEqual(40);
       expect(spaciousWin.renderedCount).toBeLessThanOrEqual(40);
-      expect(compactWin.topPadding + compactWin.renderedCount * 36 + compactWin.bottomPadding).toBe(3000 * 36);
-      expect(spaciousWin.topPadding + spaciousWin.renderedCount * 44 + spaciousWin.bottomPadding).toBe(3000 * 44);
+      expect(compactWin.topPadding + compactWin.renderedCount * 36 + compactWin.bottomPadding).toBe(
+        3000 * 36,
+      );
+      expect(
+        spaciousWin.topPadding + spaciousWin.renderedCount * 44 + spaciousWin.bottomPadding,
+      ).toBe(3000 * 44);
     });
   });
 
@@ -439,8 +475,12 @@ describe("Feature 10 Adversarial Stress: TaskBoard & FleetView Virtualization", 
       expect(source).toContain("LIST_ROW_HEIGHT_SPACIOUS = 40");
       expect(source).toContain("BOARD_CARD_HEIGHT_COMPACT = 58");
       expect(source).toContain("BOARD_CARD_HEIGHT_SPACIOUS = 72");
-      expect(source).toContain("listRowHeight = $derived(compact ? LIST_ROW_HEIGHT_COMPACT : LIST_ROW_HEIGHT_SPACIOUS)");
-      expect(source).toContain("boardCardHeight = $derived(compact ? BOARD_CARD_HEIGHT_COMPACT : BOARD_CARD_HEIGHT_SPACIOUS)");
+      expect(source).toContain(
+        "listRowHeight = $derived(compact ? LIST_ROW_HEIGHT_COMPACT : LIST_ROW_HEIGHT_SPACIOUS)",
+      );
+      expect(source).toContain(
+        "boardCardHeight = $derived(compact ? BOARD_CARD_HEIGHT_COMPACT : BOARD_CARD_HEIGHT_SPACIOUS)",
+      );
 
       // Verify threshold > 35 in list mode and board mode
       expect(source).toContain("listCards.length > 35");
@@ -461,7 +501,9 @@ describe("Feature 10 Adversarial Stress: TaskBoard & FleetView Virtualization", 
       expect(source).toContain("fleetRowHeight");
       expect(source).toContain("FLEET_ROW_COMPACT = 36");
       expect(source).toContain("FLEET_ROW_SPACIOUS = 44");
-      expect(source).toContain("fleetRowHeight = $derived($interfaceStore.fleetCompact ? FLEET_ROW_COMPACT : FLEET_ROW_SPACIOUS)");
+      expect(source).toContain(
+        "fleetRowHeight = $derived($interfaceStore.fleetCompact ? FLEET_ROW_COMPACT : FLEET_ROW_SPACIOUS)",
+      );
 
       // Verify threshold > 30 in flat list mode
       expect(source).toContain("visibleRows.length > 30");

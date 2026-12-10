@@ -26,7 +26,9 @@
   function label(card: ChildCard): string {
     if (card.state === "needs_input") return "Needs your approval";
     if (card.state === "done") return "Finished";
-    return card.exitCode !== null && card.exitCode !== 0 ? `Ended (exit ${card.exitCode})` : "Ended";
+    return card.exitCode !== null && card.exitCode !== 0
+      ? `Ended (exit ${card.exitCode})`
+      : "Ended";
   }
 
   async function open(card: ChildCard) {
@@ -41,7 +43,9 @@
 
   async function ask(card: ChildCard) {
     try {
-      await onAsk(`Read terminal tab ${card.sessionId} with waylode_terminal_read and tell me what it needs.`);
+      await onAsk(
+        `Read terminal tab ${card.sessionId} with waylode_terminal_read and tell me what it needs.`,
+      );
       notes[card.sessionId] = "";
     } catch (e) {
       notes[card.sessionId] = e instanceof Error ? e.message : String(e);

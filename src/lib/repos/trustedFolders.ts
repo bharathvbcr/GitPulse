@@ -40,10 +40,14 @@ export interface FolderList {
 }
 
 /** What the list says about itself when it is not the whole store; null when it is complete. */
-export function folderListNotice(list: Pick<FolderList, "truncated" | "unreadable">): string | null {
+export function folderListNotice(
+  list: Pick<FolderList, "truncated" | "unreadable">,
+): string | null {
   const parts: string[] = [];
   if (list.unreadable > 0) {
-    parts.push(`${list.unreadable} trusted-folder record${list.unreadable === 1 ? " is" : "s are"} unreadable and ${list.unreadable === 1 ? "trusts" : "trust"} nothing.`);
+    parts.push(
+      `${list.unreadable} trusted-folder record${list.unreadable === 1 ? " is" : "s are"} unreadable and ${list.unreadable === 1 ? "trusts" : "trust"} nothing.`,
+    );
   }
   if (list.truncated) parts.push("List incomplete: more trust records exist than were read.");
   return parts.length ? parts.join(" ") : null;

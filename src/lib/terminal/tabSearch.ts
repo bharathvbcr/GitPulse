@@ -7,11 +7,7 @@
  */
 
 import { matchFolded } from "../branches/groupBranches";
-import {
-  launcherLabel,
-  tabLabel,
-  type TerminalTab,
-} from "./tabs";
+import { launcherLabel, tabLabel, type TerminalTab } from "./tabs";
 import type { TerminalSessionRecord } from "./sessionRegistry";
 
 export const TERMINAL_SEARCH_QUERY_LIMIT = 128;
@@ -89,11 +85,7 @@ export function fieldSearchRank(tokenLower: string, field: string): number {
   if (folded === tokenLower) return 5;
   if (folded.startsWith(tokenLower)) return 4;
   let hasSubstring = false;
-  for (
-    let at = folded.indexOf(tokenLower);
-    at !== -1;
-    at = folded.indexOf(tokenLower, at + 1)
-  ) {
+  for (let at = folded.indexOf(tokenLower); at !== -1; at = folded.indexOf(tokenLower, at + 1)) {
     hasSubstring = true;
     if (isWordBoundary(field, at)) return 3;
   }
@@ -152,7 +144,9 @@ export function matchesTerminalSearch(
 export function filterTerminalTabs(
   tabs: readonly TerminalTab[],
   query: unknown,
-  extras?: Readonly<Record<string, { status?: string; unread?: boolean; agentDetail?: string; groupLabel?: string }>>,
+  extras?: Readonly<
+    Record<string, { status?: string; unread?: boolean; agentDetail?: string; groupLabel?: string }>
+  >,
 ): TerminalTab[] {
   if (!Array.isArray(tabs)) return [];
   return tabs.filter((tab) => {

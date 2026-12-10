@@ -83,20 +83,36 @@ describe("readAgentCwds", () => {
 });
 
 describe("agentCwdTargets", () => {
-  const rec = (sessionId: string | null, label: string, fields: Record<string, unknown> = {}) =>
-    ({ sessionId, label, ...fields });
+  const rec = (sessionId: string | null, label: string, fields: Record<string, unknown> = {}) => ({
+    sessionId,
+    label,
+    ...fields,
+  });
 
   it("puts agents ahead of shells, so shells only fill what the cap leaves", () => {
-    const shells = Array.from({ length: MAX_AGENT_CWD_READS }, (_, index) => rec(`sh-${index}`, "Shell"));
-    const ids = agentCwdTargets([...shells, rec("claude-1", "Claude"), rec(null, "Codex"), rec("codex-1", "Codex")]);
+    const shells = Array.from({ length: MAX_AGENT_CWD_READS }, (_, index) =>
+      rec(`sh-${index}`, "Shell"),
+    );
+    const ids = agentCwdTargets([
+      ...shells,
+      rec("claude-1", "Claude"),
+      rec(null, "Codex"),
+      rec("codex-1", "Codex"),
+    ]);
     expect(ids.slice(0, 2)).toEqual(["claude-1", "codex-1"]);
     expect(ids).toHaveLength(MAX_AGENT_CWD_READS);
     expect(ids.filter((id) => id.startsWith("sh-"))).toHaveLength(MAX_AGENT_CWD_READS - 2);
   });
 
   it("does not change when only a title or a status changes", () => {
-    const before = agentCwdTargets([rec("a", "Claude", { title: "one", status: "starting" }), rec("b", "Shell")]);
-    const after = agentCwdTargets([rec("a", "Claude", { title: "two", status: "running" }), rec("b", "Shell")]);
+    const before = agentCwdTargets([
+      rec("a", "Claude", { title: "one", status: "starting" }),
+      rec("b", "Shell"),
+    ]);
+    const after = agentCwdTargets([
+      rec("a", "Claude", { title: "two", status: "running" }),
+      rec("b", "Shell"),
+    ]);
     expect(after).toEqual(before);
   });
 });
@@ -130,7 +146,10 @@ describe("createAgentDirectorySweep", () => {
     await settle();
     expect(calls).toHaveLength(1);
 
-    sessions.set([{ sessionId: "a", label: "Claude" }, { sessionId: "b", label: "Shell" }]);
+    sessions.set([
+      { sessionId: "a", label: "Claude" },
+      { sessionId: "b", label: "Shell" },
+    ]);
     await settle();
     expect(calls.at(-1)).toEqual(["a", "b"]);
     stop();
@@ -193,6 +212,8 @@ describe("nearestContaining", () => {
     expect(nearestContaining(index, "/repository", PATHS)).toBeUndefined();
     expect(nearestContaining(index, "/elsewhere", PATHS)).toBeUndefined();
     expect(nearestContaining(index, "", PATHS)).toBeUndefined();
-    expect(nearestContaining(new Map([["c:/work", "drive"]]), "C:\\work\\sub", PATHS)).toBe("drive");
+    expect(nearestContaining(new Map([["c:/work", "drive"]]), "C:\\work\\sub", PATHS)).toBe(
+      "drive",
+    );
   });
 });

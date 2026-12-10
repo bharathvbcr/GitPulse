@@ -4,7 +4,12 @@
   import { currentRepoPath, repoStore } from "../stores/repoStore";
   import { graphStore, normalizeDiffPayload } from "../stores/graphStore";
   import { resolveCurrentCommitId } from "../graph/currentCommit";
-  import { harnessStore, aiReadiness, describeAiTarget, type AiGeneration } from "../stores/harnessStore";
+  import {
+    harnessStore,
+    aiReadiness,
+    describeAiTarget,
+    type AiGeneration,
+  } from "../stores/harnessStore";
   import { createAsyncGuard, type AsyncGuard } from "../async/guard";
   import {
     GitCommit,
@@ -80,7 +85,12 @@
     ),
   );
   let paneCeiling = $derived(
-    fitPaneHeight(COMMIT_PANE_BOUNDS.max, containerHeight, COMMIT_PANE_MIN_VIEW_HEIGHT, COMMIT_PANE_BOUNDS),
+    fitPaneHeight(
+      COMMIT_PANE_BOUNDS.max,
+      containerHeight,
+      COMMIT_PANE_MIN_VIEW_HEIGHT,
+      COMMIT_PANE_BOUNDS,
+    ),
   );
 
   $effect(() => {
@@ -150,7 +160,9 @@
   // Where Graph's Suspects list ranked this commit, whichever list it was
   // selected from: the verdict travels with the commit, not with the list.
   let suspect = $derived(
-    selectedCommit ? (suspectMarks($suspectsQuery, $currentRepoPath).get(selectedCommit.id) ?? null) : null,
+    selectedCommit
+      ? (suspectMarks($suspectsQuery, $currentRepoPath).get(selectedCommit.id) ?? null)
+      : null,
   );
   let filterActive = $derived(
     $filterStore.searchQuery.trim() !== "" || Boolean($filterStore.selectedBranch),
@@ -158,7 +170,9 @@
   // What the list that selected this commit calls it (a reflog selector), for
   // the branch-here and reset-here prompts.
   let actionLabel = $derived(labelFor($historySelectionLabel, selectedCommit?.id));
-  let readDetails = $derived(details !== null && details.id === selectedCommit?.id ? details : null);
+  let readDetails = $derived(
+    details !== null && details.id === selectedCommit?.id ? details : null,
+  );
   let headerSummary = $derived(
     offGraph && readDetails ? readDetails.summary : (selectedCommit?.summary ?? ""),
   );
@@ -193,7 +207,9 @@
     return copy.detail ? `${copy.headline} ${copy.detail}` : copy.headline;
   }
   let detailsFailure = $derived(
-    detailsStatus === "error" ? describeFailure({ verb: "load", object: "commit details" }, detailsError) : null,
+    detailsStatus === "error"
+      ? describeFailure({ verb: "load", object: "commit details" }, detailsError)
+      : null,
   );
   let diffFailure = $derived(
     diffError ? describeFailure({ verb: "read", object: "this diff" }, diffError) : null,

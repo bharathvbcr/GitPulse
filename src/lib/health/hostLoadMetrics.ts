@@ -157,7 +157,10 @@ const THERMAL_STEP: Record<Thermal, number> = {
   critical: 3,
 };
 
-function cpuSeverity(cpuPct: number | null | undefined, loadPerCore: number | null | undefined): MetricSeverity {
+function cpuSeverity(
+  cpuPct: number | null | undefined,
+  loadPerCore: number | null | undefined,
+): MetricSeverity {
   if (cpuPct !== null && cpuPct !== undefined && Number.isFinite(cpuPct)) {
     if (cpuPct >= 90) return "critical";
     if (cpuPct >= 75) return "warn";
@@ -192,7 +195,10 @@ function memorySeverity(
   return "normal";
 }
 
-function thermalSeverity(thermal: Thermal | null | undefined, tempC: number | null | undefined): MetricSeverity {
+function thermalSeverity(
+  thermal: Thermal | null | undefined,
+  tempC: number | null | undefined,
+): MetricSeverity {
   if (thermal === "critical") return "critical";
   if (thermal === "serious") return "warn";
   if (tempC !== null && tempC !== undefined && Number.isFinite(tempC)) {
@@ -202,7 +208,11 @@ function thermalSeverity(thermal: Thermal | null | undefined, tempC: number | nu
   return "normal";
 }
 
-function storageSeverity(pulse: HostLoadPulse, free: number | null | undefined, total: number | null | undefined): MetricSeverity {
+function storageSeverity(
+  pulse: HostLoadPulse,
+  free: number | null | undefined,
+  total: number | null | undefined,
+): MetricSeverity {
   if (pulse.governor.binding === "low_disk" || pulse.governor.binding === "disk_filling") {
     if (!pulse.governor.admit && !pulse.governor.overridden) return "critical";
     return "warn";
@@ -264,7 +274,11 @@ export function bottomBarMetrics(
       title: `CPU usage: ${pulse.cpu_pct.toFixed(1)}%${pulse.load_per_core != null ? ` · load ${pulse.load_per_core.toFixed(2)}/core` : ""}`,
       severity: cpuSeverity(pulse.cpu_pct, pulse.load_per_core),
     });
-  } else if (pulse.load_per_core !== null && pulse.load_per_core !== undefined && Number.isFinite(pulse.load_per_core)) {
+  } else if (
+    pulse.load_per_core !== null &&
+    pulse.load_per_core !== undefined &&
+    Number.isFinite(pulse.load_per_core)
+  ) {
     items.push({
       kind: "cpu",
       label: `${pulse.load_per_core.toFixed(1)}x`,
@@ -313,7 +327,9 @@ export function bottomBarMetrics(
     items.push({
       kind: "thermal",
       label,
-      title: tempText ? `Thermal: ${thermalName.toLowerCase()} · ${tempText}` : `Thermal state: ${thermalName.toLowerCase()}`,
+      title: tempText
+        ? `Thermal: ${thermalName.toLowerCase()} · ${tempText}`
+        : `Thermal state: ${thermalName.toLowerCase()}`,
       severity: thermalSeverity(pulse.thermal, pulse.thermal_temp_c),
     });
   }
@@ -377,9 +393,7 @@ export function sparklineGeometry(
   const peak = Math.max(...finiteValues);
   const rawLatest = slice[slice.length - 1];
   const latest =
-    rawLatest !== null && rawLatest !== undefined && Number.isFinite(rawLatest)
-      ? rawLatest
-      : null;
+    rawLatest !== null && rawLatest !== undefined && Number.isFinite(rawLatest) ? rawLatest : null;
 
   const padY = Math.min(2, height / 6);
   const usableH = Math.max(1, height - padY * 2);
@@ -456,7 +470,10 @@ function powerSourceOf(
   const power = pulse.power ?? readingValue(host?.power);
   if (power === "ac") return { source: "ac", label: "AC power" };
   if (power === "battery") return { source: "battery", label: "Battery" };
-  return { source: "unknown", label: describeReading(host?.power, (p) => (p === "ac" ? "AC power" : "Battery")) };
+  return {
+    source: "unknown",
+    label: describeReading(host?.power, (p) => (p === "ac" ? "AC power" : "Battery")),
+  };
 }
 
 /** Builds the detailed live-graph model for the bottom-bar host metrics popover. */
@@ -468,7 +485,9 @@ export function popoverDetailModel(
   const live = isLiveHostLoadPulse(pulse);
   const snapshot = live && status?.snapshot?.enabled !== false ? (status?.snapshot ?? null) : null;
   const host = snapshot?.host;
-  const unavailableLabel = !pulse.enabled ? "switched off" : sensorStateLabel(pulse.state, pulse.age_ms);
+  const unavailableLabel = !pulse.enabled
+    ? "switched off"
+    : sensorStateLabel(pulse.state, pulse.age_ms);
   const inactiveSubtext = !pulse.enabled ? "Host sensor is off" : "Sampler inactive";
 
   const powerInfo = powerSourceOf(pulse, host, live);
@@ -489,7 +508,11 @@ export function popoverDetailModel(
   const loadPerCoreNow = live ? (pulse.load_per_core ?? null) : null;
   const usePctSeries = hasCpuPctHistory || cpuPctNow !== null;
   const cpuSeries = history.map((item) =>
-    isLiveHostLoadPulse(item) ? (usePctSeries ? (item.cpu_pct ?? null) : (item.load_per_core ?? null)) : null,
+    isLiveHostLoadPulse(item)
+      ? usePctSeries
+        ? (item.cpu_pct ?? null)
+        : (item.load_per_core ?? null)
+      : null,
   );
   const cpuStats: MetricStat[] = [];
   if (loadVal) {
@@ -572,23 +595,31 @@ export function popoverDetailModel(
 
   // Thermal card
   const thermalState = live ? (pulse.thermal ?? readingValue(host?.thermal) ?? null) : null;
-  const tempNow = live ? (pulse.thermal_temp_c ?? readingValue(host?.thermal_temp_c) ?? null) : null;
+  const tempNow = live
+    ? (pulse.thermal_temp_c ?? readingValue(host?.thermal_temp_c) ?? null)
+    : null;
   const thermalAvailable = live && (thermalState !== null || tempNow !== null);
   const thermalStateText = thermalState ? THERMAL_LABEL[thermalState] : "Unknown";
 
   // Storage card
   const diskFree = live ? (pulse.disk_free_bytes ?? readingValue(host?.free_disk) ?? null) : null;
-  const diskTotal = live ? (pulse.disk_total_bytes ?? readingValue(host?.total_disk) ?? null) : null;
+  const diskTotal = live
+    ? (pulse.disk_total_bytes ?? readingValue(host?.total_disk) ?? null)
+    : null;
   const diskUsedPct =
     diskFree !== null && diskTotal && diskTotal > 0
       ? Math.max(0, Math.min(100, Math.round(((diskTotal - diskFree) / diskTotal) * 1000) / 10))
       : null;
   const storageStats: MetricStat[] = [];
-  const writeRate = live ? (pulse.disk_write_rate ?? readingValue(snapshot?.launched_write_rate) ?? null) : null;
+  const writeRate = live
+    ? (pulse.disk_write_rate ?? readingValue(snapshot?.launched_write_rate) ?? null)
+    : null;
   if (writeRate !== null) {
     storageStats.push({ label: "Agent writes", value: bytesPerSecond(writeRate) });
   }
-  const fillRate = live ? (pulse.disk_fill_rate ?? readingValue(snapshot?.disk_fill_rate) ?? null) : null;
+  const fillRate = live
+    ? (pulse.disk_fill_rate ?? readingValue(snapshot?.disk_fill_rate) ?? null)
+    : null;
   if (fillRate !== null) {
     storageStats.push({ label: "Fill rate", value: `${bytes(fillRate)}/min` });
   }
@@ -645,11 +676,12 @@ export function popoverDetailModel(
     },
     gpu: {
       available: gpuAvailable,
-      primaryText: gpuPctNow !== null
-        ? `${gpuPctNow.toFixed(1)}%`
-        : !live
-          ? unavailableLabel
-          : describeReading(host?.gpu, (g) => `${g.utilization_pct.toFixed(1)}%`),
+      primaryText:
+        gpuPctNow !== null
+          ? `${gpuPctNow.toFixed(1)}%`
+          : !live
+            ? unavailableLabel
+            : describeReading(host?.gpu, (g) => `${g.utilization_pct.toFixed(1)}%`),
       subtext: gpuAvailable
         ? gpuSubParts.length > 0
           ? gpuSubParts.join(" · ")
@@ -684,7 +716,10 @@ export function popoverDetailModel(
       usedPct: memUsedPct,
       severity: live ? memorySeverity(pulse, memUsed, memTotal) : "normal",
       series: history.map((item) =>
-        isLiveHostLoadPulse(item) && item.mem_used_bytes != null && item.mem_total_bytes && item.mem_total_bytes > 0
+        isLiveHostLoadPulse(item) &&
+        item.mem_used_bytes != null &&
+        item.mem_total_bytes &&
+        item.mem_total_bytes > 0
           ? (item.mem_used_bytes / item.mem_total_bytes) * 100
           : null,
       ),

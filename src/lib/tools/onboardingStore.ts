@@ -33,7 +33,14 @@ import type { DevcouncilPreset } from "./devcouncilInstall";
 import { formatError } from "../ui/formatError";
 import { describeError } from "../ui/copy/describeFailure";
 
-export type WizardStep = "explain" | "source" | "preflight" | "install" | "verify" | "connect" | "done";
+export type WizardStep =
+  | "explain"
+  | "source"
+  | "preflight"
+  | "install"
+  | "verify"
+  | "connect"
+  | "done";
 
 export interface StackInstallState {
   active: boolean;
@@ -148,7 +155,9 @@ export function resetEnsureToolsStatus(): void {
   toolsStatusFirstRead = null;
 }
 
-export async function refreshSuiteStatus(repoPath: string | null = null): Promise<SuiteReport | null> {
+export async function refreshSuiteStatus(
+  repoPath: string | null = null,
+): Promise<SuiteReport | null> {
   try {
     const next = await getDevcouncilSuite(repoPath);
     suite.set(next);
@@ -312,9 +321,9 @@ function needsDevcouncilComponents(
  * Installs any missing DevCouncil components (Analysis suite by default) and Manvi
  * sequentially from Waylode setup, updating progress and running verification.
  */
-export async function runInstallStack(
-  options?: { devcouncilPreset?: DevcouncilInAppPreset },
-): Promise<boolean> {
+export async function runInstallStack(options?: {
+  devcouncilPreset?: DevcouncilInAppPreset;
+}): Promise<boolean> {
   if (get(installing)) return false;
   const preset = options?.devcouncilPreset ?? "analysis";
   stackInstall.set({
@@ -427,7 +436,9 @@ export async function dismissFirstRun() {
 export async function markOnboardingComplete() {
   const current = get(config)?.config ?? (await refreshToolConfig())?.config;
   if (!current) {
-    throw new Error("Tool configuration is not loaded yet, so setup completion couldn't be recorded.");
+    throw new Error(
+      "Tool configuration is not loaded yet, so setup completion couldn't be recorded.",
+    );
   }
   const next = await saveToolConfig({
     ...current,
@@ -446,7 +457,10 @@ export async function markOnboardingComplete() {
  * anything was installed or verify had passed; only a passing verify for this
  * tool earns it.
  */
-export function setupOutcome(report: VerifyReport | null, tool: ExternalTool): "passed" | "failed" | "skipped" {
+export function setupOutcome(
+  report: VerifyReport | null,
+  tool: ExternalTool,
+): "passed" | "failed" | "skipped" {
   if (!report || report.tool !== tool) return "skipped";
   return report.ok ? "passed" : "failed";
 }

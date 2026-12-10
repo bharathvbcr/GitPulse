@@ -22,9 +22,7 @@ describe("branchRowHeight", () => {
     // Density arrives from a persisted store; a corrupted value must not
     // yield an undefined row height that breaks window math.
     expect(branchRowHeight("garbage" as "spacious")).toBe(BRANCH_ROW_HEIGHT.spacious);
-    expect(branchRowHeight(undefined as unknown as "spacious")).toBe(
-      BRANCH_ROW_HEIGHT.spacious,
-    );
+    expect(branchRowHeight(undefined as unknown as "spacious")).toBe(BRANCH_ROW_HEIGHT.spacious);
   });
 });
 

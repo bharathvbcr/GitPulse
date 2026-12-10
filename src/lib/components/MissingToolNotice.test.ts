@@ -24,7 +24,10 @@ describe("MissingToolNotice", () => {
   beforeEach(() => onboardingStore.status.set(null));
 
   it("compiles without warnings", () => {
-    const { warnings } = compile(source, { generate: "client", filename: "MissingToolNotice.svelte" });
+    const { warnings } = compile(source, {
+      generate: "client",
+      filename: "MissingToolNotice.svelte",
+    });
     expect(warnings).toEqual([]);
   });
 
@@ -55,7 +58,10 @@ describe("MissingToolNotice", () => {
 
   it("another failure: shows the surface's honest text and no install CTA", () => {
     onboardingStore.status.set(tools(false));
-    const body = html({ graph: { available: true }, otherText: "Suspects unavailable — not the same as no suspects." });
+    const body = html({
+      graph: { available: true },
+      otherText: "Suspects unavailable — not the same as no suspects.",
+    });
     expect(body).not.toContain("<button");
     const pending = html({ otherText: "Suspects unavailable — not the same as no suspects." });
     expect(pending).toContain("not the same as no suspects");

@@ -1,12 +1,7 @@
 import { describe, expect, it } from "vitest";
 import { SETTINGS_CATALOG } from "./settingsCatalog";
 import { SETTINGS_SECTIONS } from "./settingsSections";
-import {
-  SETTINGS_GROUPS,
-  groupTooltip,
-  sectionTooltip,
-  visibleGroups,
-} from "./settingsGroups";
+import { SETTINGS_GROUPS, groupTooltip, sectionTooltip, visibleGroups } from "./settingsGroups";
 
 describe("SETTINGS_GROUPS", () => {
   it("puts every catalog entry in exactly one group, on its own page", () => {
@@ -44,7 +39,10 @@ describe("SETTINGS_GROUPS", () => {
     for (const section of firsts) {
       const start = order.indexOf(section);
       const end = order.lastIndexOf(section);
-      expect(order.slice(start, end + 1).every((s) => s === section), section).toBe(true);
+      expect(
+        order.slice(start, end + 1).every((s) => s === section),
+        section,
+      ).toBe(true);
     }
   });
 });
@@ -75,7 +73,10 @@ describe("tooltips", () => {
   });
 
   it("summarises a page by group", () => {
-    const text = sectionTooltip("Commit graph", visibleGroups("graph", () => true));
+    const text = sectionTooltip(
+      "Commit graph",
+      visibleGroups("graph", () => true),
+    );
     expect(text.split("\n")).toEqual([
       "Commit graph",
       "Graph: Graph width, Refs drawn",
@@ -86,15 +87,20 @@ describe("tooltips", () => {
   it("names a group of one by its setting alone, never as a heading over itself", () => {
     const [density] = visibleGroups("appearance", (id) => id === "density");
     expect(groupTooltip(density)).toBe("Density");
-    expect(sectionTooltip("Repository hygiene", visibleGroups("hygiene", () => true))).toBe(
-      "Repository hygiene\nHygiene defaults\nGlobal build cleaner",
-    );
+    expect(
+      sectionTooltip(
+        "Repository hygiene",
+        visibleGroups("hygiene", () => true),
+      ),
+    ).toBe("Repository hygiene\nHygiene defaults\nGlobal build cleaner");
     // A label the pill shortens still shows the setting's full name on hover.
     const [hide] = visibleGroups("features", (id) => id === "features-hide");
     expect(groupTooltip(hide)).toBe("Hide interface elements");
     for (const group of visibleGroups("agents", () => true)) {
       const text = groupTooltip(group);
-      expect(text.split("\n").length, group.label).toBe(group.settings.length === 1 ? 1 : group.settings.length + 1);
+      expect(text.split("\n").length, group.label).toBe(
+        group.settings.length === 1 ? 1 : group.settings.length + 1,
+      );
     }
   });
 

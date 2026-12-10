@@ -13,7 +13,11 @@ import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { describe, expect, it } from "vitest";
 import { SETTINGS_CATALOG } from "../ui/settingsCatalog";
-import { listedModel, type AgentModelCatalog, type CatalogState } from "../terminal/agentModelCatalog";
+import {
+  listedModel,
+  type AgentModelCatalog,
+  type CatalogState,
+} from "../terminal/agentModelCatalog";
 
 const here = dirname(fileURLToPath(import.meta.url));
 const row = readFileSync(join(here, "AgentModelSettings.svelte"), "utf8");
@@ -24,7 +28,17 @@ describe("agent models", () => {
   it("is findable by the words a reader would type, in its own wrapper", () => {
     const entry = SETTINGS_CATALOG.find((item) => item.id === "agent-models");
     expect(entry?.section).toBe("agents");
-    for (const word of ["model", "effort", "fallback", "advisor", "antigravity", "opus", "fable", "gemini", "routing"]) {
+    for (const word of [
+      "model",
+      "effort",
+      "fallback",
+      "advisor",
+      "antigravity",
+      "opus",
+      "fable",
+      "gemini",
+      "routing",
+    ]) {
       expect(entry?.keywords, `"${word}" does not find this setting`).toContain(word);
     }
     // Its own wrapper: nested in another entry's, a search matching only
@@ -48,7 +62,9 @@ describe("agent models", () => {
   });
 
   it("stores the CLI's own choice as absence and carries every other default through", () => {
-    expect(row).toContain("saveAgentDefaults(withModelChoice(view.defaults, launcher, next, slot))");
+    expect(row).toContain(
+      "saveAgentDefaults(withModelChoice(view.defaults, launcher, next, slot))",
+    );
     expect(row).toContain('text === "" ? undefined');
   });
 
@@ -85,7 +101,9 @@ describe("agent models", () => {
   });
 
   it("warns about a stored model the listing does not know, and only from a successful listing", () => {
-    expect(markup).toContain('view.modelListing[launcher] === "listed" && listedModel(catalogs[launcher], model) === false');
+    expect(markup).toContain(
+      'view.modelListing[launcher] === "listed" && listedModel(catalogs[launcher], model) === false',
+    );
   });
 
   it("warns about an unlisted commit model too, from the same check as the main one", () => {
@@ -101,8 +119,15 @@ describe("agent models", () => {
 
   it("decides unlisted per model: a listed slug is not warned about, an unlisted one is", () => {
     const catalog: AgentModelCatalog = {
-      launcher: "agy", models: [{ id: "gemini-4-hydrogen", label: null }], listing: "listed", command: "agy models",
-      cached: false, fetched_at: 1, skipped: 0, truncated: false, error: null,
+      launcher: "agy",
+      models: [{ id: "gemini-4-hydrogen", label: null }],
+      listing: "listed",
+      command: "agy models",
+      cached: false,
+      fetched_at: 1,
+      skipped: 0,
+      truncated: false,
+      error: null,
     } as unknown as AgentModelCatalog;
     const state = { status: "ready", catalog } as unknown as CatalogState;
     expect(listedModel(state, "gemini-4-hydrogen")).toBe(true);

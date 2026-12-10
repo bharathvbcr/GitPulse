@@ -36,7 +36,9 @@ describe("describeFailure headline", () => {
   });
 
   it("lowercases the verb, keeps the object's own case, and drops stray end punctuation", () => {
-    expect(describeFailure({ verb: "Fetch", object: "origin." }, "x").headline).toBe("Couldn't fetch origin.");
+    expect(describeFailure({ verb: "Fetch", object: "origin." }, "x").headline).toBe(
+      "Couldn't fetch origin.",
+    );
     expect(describeFailure({ verb: "  DELETE ", object: "GitHub issues?!" }, "x").headline).toBe(
       "Couldn't delete GitHub issues.",
     );
@@ -50,9 +52,15 @@ describe("describeFailure headline", () => {
 
   it("falls back rather than throwing on blank, empty or whitespace-only action parts", () => {
     expect(describeFailure({ verb: "", object: "" }, "x").headline).toBe("Couldn't finish that.");
-    expect(describeFailure({ verb: "   ", object: "branches" }, "x").headline).toBe("Couldn't finish branches.");
-    expect(describeFailure({ verb: "fetch", object: " \n " }, "x").headline).toBe("Couldn't fetch that.");
-    expect(describeFailure({ verb: "...", object: "?!" }, "x").headline).toBe("Couldn't finish that.");
+    expect(describeFailure({ verb: "   ", object: "branches" }, "x").headline).toBe(
+      "Couldn't finish branches.",
+    );
+    expect(describeFailure({ verb: "fetch", object: " \n " }, "x").headline).toBe(
+      "Couldn't fetch that.",
+    );
+    expect(describeFailure({ verb: "...", object: "?!" }, "x").headline).toBe(
+      "Couldn't finish that.",
+    );
   });
 
   it("caps a very long object and keeps the ellipsis visible without a trailing period", () => {
@@ -112,14 +120,18 @@ describe("describeFailure detail", () => {
   });
 
   it("collapses multi-line backend output to one line", () => {
-    const err = new Error("fatal: unable to access\n\tremote: denied\r\n  hint: check your token\n\n");
+    const err = new Error(
+      "fatal: unable to access\n\tremote: denied\r\n  hint: check your token\n\n",
+    );
     expect(describeFailure(fetchBranches, err).detail).toBe(
       "fatal: unable to access remote: denied hint: check your token",
     );
   });
 
   it("strips ANSI colour codes and control characters", () => {
-    expect(describeFailure(fetchBranches, "\u001b[31merror\u001b[0m: bad\u0000ref\u0007").detail).toBe("error: bad ref");
+    expect(
+      describeFailure(fetchBranches, "\u001b[31merror\u001b[0m: bad\u0000ref\u0007").detail,
+    ).toBe("error: bad ref");
   });
 
   it("caps a very long backend error at the default and ends it with an ellipsis", () => {
@@ -145,12 +157,15 @@ describe("describeFailure detail", () => {
     for (const maxDetailChars of [0, -3, Number.NaN, Number.POSITIVE_INFINITY]) {
       const detail = describeFailure(fetchBranches, long, { maxDetailChars }).detail ?? "";
       expect(detail.length, String(maxDetailChars)).toBeGreaterThan(0);
-      expect(Array.from(detail).length, String(maxDetailChars)).toBeLessThanOrEqual(DETAIL_MAX_CHARS);
+      expect(Array.from(detail).length, String(maxDetailChars)).toBeLessThanOrEqual(
+        DETAIL_MAX_CHARS,
+      );
     }
   });
 
   it("never splits a surrogate pair when it cuts", () => {
-    const detail = describeFailure(fetchBranches, "🚀".repeat(500), { maxDetailChars: 7 }).detail ?? "";
+    const detail =
+      describeFailure(fetchBranches, "🚀".repeat(500), { maxDetailChars: 7 }).detail ?? "";
     expect(detail).toBe(`${"🚀".repeat(6)}…`);
     expect(/[\uD800-\uDBFF](?![\uDC00-\uDFFF])/.test(detail)).toBe(false);
   });
@@ -176,7 +191,11 @@ describe("the error template itself is clean copy", () => {
 describe("confirmDestructive", () => {
   it("builds the title, body and danger button from the template", () => {
     expect(
-      confirmDestructive({ verb: "Delete", object: "branch feature/x", consequence: "This removes the branch and its 3 unmerged commits" }),
+      confirmDestructive({
+        verb: "Delete",
+        object: "branch feature/x",
+        consequence: "This removes the branch and its 3 unmerged commits",
+      }),
     ).toEqual({
       title: "Delete branch feature/x?",
       body: "This removes the branch and its 3 unmerged commits.",
@@ -187,38 +206,63 @@ describe("confirmDestructive", () => {
   });
 
   it("capitalizes a lowercase verb and keeps an existing sentence end", () => {
-    const copy = confirmDestructive({ verb: "discard", object: "12 changes", consequence: "They can't be recovered." });
+    const copy = confirmDestructive({
+      verb: "discard",
+      object: "12 changes",
+      consequence: "They can't be recovered.",
+    });
     expect(copy.title).toBe("Discard 12 changes?");
     expect(copy.confirmLabel).toBe("Discard");
     expect(copy.body).toBe("They can't be recovered.");
-    expect(confirmDestructive({ verb: "Remove", object: "a", consequence: "Gone…" }).body).toBe("Gone…");
-    expect(confirmDestructive({ verb: "Remove", object: "a", consequence: "Sure?" }).body).toBe("Sure?");
+    expect(confirmDestructive({ verb: "Remove", object: "a", consequence: "Gone…" }).body).toBe(
+      "Gone…",
+    );
+    expect(confirmDestructive({ verb: "Remove", object: "a", consequence: "Sure?" }).body).toBe(
+      "Sure?",
+    );
   });
 
   it("flattens a multi-line consequence and caps a huge one", () => {
-    const flat = confirmDestructive({ verb: "Delete", object: "x", consequence: "Line one\nline two" });
+    const flat = confirmDestructive({
+      verb: "Delete",
+      object: "x",
+      consequence: "Line one\nline two",
+    });
     expect(flat.body).toBe("Line one line two.");
-    const capped = confirmDestructive({ verb: "Delete", object: "x", consequence: "w".repeat(10_000) });
+    const capped = confirmDestructive({
+      verb: "Delete",
+      object: "x",
+      consequence: "w".repeat(10_000),
+    });
     expect(Array.from(capped.body).length).toBeLessThanOrEqual(DETAIL_MAX_CHARS + 1);
   });
 
   it("strips a question mark the caller already put on the object", () => {
-    expect(confirmDestructive({ verb: "Delete", object: "the worktree?", consequence: "Gone" }).title).toBe(
-      "Delete the worktree?",
-    );
+    expect(
+      confirmDestructive({ verb: "Delete", object: "the worktree?", consequence: "Gone" }).title,
+    ).toBe("Delete the worktree?");
   });
 
   it("throws on a blank verb, object or consequence rather than showing an empty dialog", () => {
-    expect(() => confirmDestructive({ verb: "", object: "x", consequence: "y" })).toThrow(TypeError);
-    expect(() => confirmDestructive({ verb: "Delete", object: "  ", consequence: "y" })).toThrow(TypeError);
-    expect(() => confirmDestructive({ verb: "Delete", object: "x", consequence: "\n" })).toThrow(TypeError);
-    expect(() => confirmDestructive({ verb: "?", object: "x", consequence: "y" })).toThrow(TypeError);
+    expect(() => confirmDestructive({ verb: "", object: "x", consequence: "y" })).toThrow(
+      TypeError,
+    );
+    expect(() => confirmDestructive({ verb: "Delete", object: "  ", consequence: "y" })).toThrow(
+      TypeError,
+    );
+    expect(() => confirmDestructive({ verb: "Delete", object: "x", consequence: "\n" })).toThrow(
+      TypeError,
+    );
+    expect(() => confirmDestructive({ verb: "?", object: "x", consequence: "y" })).toThrow(
+      TypeError,
+    );
   });
 
   it("keeps unicode objects whole", () => {
-    expect(confirmDestructive({ verb: "Delete", object: "ブランチ 🚀", consequence: "元に戻せません" }).title).toBe(
-      "Delete ブランチ 🚀?",
-    );
+    expect(
+      confirmDestructive({ verb: "Delete", object: "ブランチ 🚀", consequence: "元に戻せません" })
+        .title,
+    ).toBe("Delete ブランチ 🚀?");
   });
 
   it("uses only live verbs' own labels: Cancel stays Cancel and the variant is never primary", () => {
@@ -275,17 +319,23 @@ describe("toOneLine", () => {
 
 describe("failureLine", () => {
   it("joins the headline and the reason as two sentences", () => {
-    expect(failureLine("Couldn't create the branch", "exists")).toBe("Couldn't create the branch. Exists.");
+    expect(failureLine("Couldn't create the branch", "exists")).toBe(
+      "Couldn't create the branch. Exists.",
+    );
     expect(failureLine("Couldn't create the branch.", "A branch named x already exists.")).toBe(
       "Couldn't create the branch. A branch named x already exists.",
     );
   });
   it("keeps a reason's own closing punctuation and flattens its lines", () => {
-    expect(failureLine("Couldn't push", "rejected:\n  non-fast-forward?")).toBe("Couldn't push. Rejected: non-fast-forward?");
+    expect(failureLine("Couldn't push", "rejected:\n  non-fast-forward?")).toBe(
+      "Couldn't push. Rejected: non-fast-forward?",
+    );
   });
   it("says the action did not finish when no reason came back", () => {
     for (const reason of [undefined, null, "", "  \n "]) {
-      expect(failureLine("Couldn't delete the tag", reason)).toBe("Couldn't delete the tag. It did not complete.");
+      expect(failureLine("Couldn't delete the tag", reason)).toBe(
+        "Couldn't delete the tag. It did not complete.",
+      );
     }
   });
 });
@@ -295,7 +345,9 @@ describe("describeError and runtime faults", () => {
 
   function recorded(): readonly string[] {
     let entries: readonly { message: string }[] = [];
-    diagnostics.subscribe((next) => { entries = next; })();
+    diagnostics.subscribe((next) => {
+      entries = next;
+    })();
     return entries.map((entry) => entry.message);
   }
 
@@ -303,7 +355,12 @@ describe("describeError and runtime faults", () => {
   afterEach(() => diagnostics.clear());
 
   it("never returns a JavaScript runtime fault verbatim, and records it in Diagnostics", () => {
-    for (const fault of [new TypeError(RAW), new ReferenceError("x is not defined"), new RangeError("Invalid array length"), new SyntaxError("Unexpected token")]) {
+    for (const fault of [
+      new TypeError(RAW),
+      new ReferenceError("x is not defined"),
+      new RangeError("Invalid array length"),
+      new SyntaxError("Unexpected token"),
+    ]) {
       diagnostics.clear();
       const text = describeError(fault, "test-source");
       expect(text).toBe(INTERNAL_ERROR_COPY);
@@ -315,7 +372,9 @@ describe("describeError and runtime faults", () => {
   it("leaves what the backend said alone and records nothing", () => {
     expect(describeError("clone failed")).toBe("clone failed");
     expect(describeError(new Error("db locked"))).toBe("db locked");
-    expect(describeError(new IpcError("unclassified", "File not found: a.ts"))).toBe("File not found: a.ts");
+    expect(describeError(new IpcError("unclassified", "File not found: a.ts"))).toBe(
+      "File not found: a.ts",
+    );
     expect(describeError({ message: "rpc failed", code: -1 })).toBe("rpc failed");
     expect(recorded()).toEqual([]);
   });

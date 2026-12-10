@@ -17,7 +17,8 @@ describe("paste markers inside the clipboard", () => {
     expect(stripped).not.toContain(PASTE_END);
     // Bounded on adversarial nesting.
     let deep = "x";
-    for (let i = 0; i < 200; i++) deep = `\x1b[20${deep.includes(PASTE_START) ? PASTE_END : PASTE_START}1~${deep}`;
+    for (let i = 0; i < 200; i++)
+      deep = `\x1b[20${deep.includes(PASTE_START) ? PASTE_END : PASTE_START}1~${deep}`;
     // biome-ignore lint/suspicious/noControlCharactersInRegex: intentional control-character/ANSI pattern
     expect(stripPasteMarkers(deep)).not.toMatch(/\x1b\[20[01]~/);
   });
@@ -30,7 +31,8 @@ describe("pastes that run before they are read", () => {
   });
 
   it("does not ask for one command, with or without its newline, or for a bracketed paste", () => {
-    for (const text of ["", "ls -la", "ls -la\n", "ls -la\r\n"]) expect(planPaste(text, false).question).toBeNull();
+    for (const text of ["", "ls -la", "ls -la\n", "ls -la\r\n"])
+      expect(planPaste(text, false).question).toBeNull();
     expect(planPaste("make\nmake install\n", true).question).toBeNull();
     expect(planPaste("make\nmake install\n", true).text).toBe("make\nmake install\n");
   });

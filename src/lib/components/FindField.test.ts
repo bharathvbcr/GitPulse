@@ -95,7 +95,7 @@ describe("FindField", () => {
     });
     expect(matchBody).toContain("data-find-field");
     expect(matchBody).toContain('data-find-mode="find"');
-    expect(matchBody).toContain('data-goto-mode-toggle');
+    expect(matchBody).toContain("data-goto-mode-toggle");
     expect(matchBody).toContain("2 of 5");
 
     const { body: colonBody } = render(FindField, {

@@ -114,7 +114,10 @@ const COMMENT_CLOSERS = { block: "*/", html: "-->" } as const;
  * tracker. So rather than trust it, "every scanned file closes what it opens" is
  * asserted below: a blinded scanner must not read as a clean one.
  */
-function outsideComments(line: string, state: CommentState): { visible: string; next: CommentState } {
+function outsideComments(
+  line: string,
+  state: CommentState,
+): { visible: string; next: CommentState } {
   if (state === "code" && line.trim().startsWith("//")) return { visible: "", next: "code" };
   let visible = "";
   let rest = line;
@@ -220,7 +223,8 @@ describe("platform vocabulary has one owner", () => {
     expect(
       hits,
       "these strings name one platform's furniture to every host; take the word " +
-        "from src/lib/ui/platformCopy.ts instead:\n" + describeHits(hits),
+        "from src/lib/ui/platformCopy.ts instead:\n" +
+        describeHits(hits),
     ).toEqual([]);
   });
 
@@ -357,7 +361,8 @@ describe("reads comments as explanation and everything else as output", () => {
     expect(
       unclosed,
       "the scanner stopped reading these files partway, so their remaining " +
-        "lines were skipped rather than checked:\n" + unclosed.join("\n"),
+        "lines were skipped rather than checked:\n" +
+        unclosed.join("\n"),
     ).toEqual([]);
   });
 });
@@ -397,7 +402,8 @@ describe("modifier glyphs have one mapper", () => {
     expect(
       hits,
       "a raw macOS glyph reaches non-Mac readers; route it through " +
-        "shortcutKeyLabel / shortcutTextLabel:\n" + describeHits(hits),
+        "shortcutKeyLabel / shortcutTextLabel:\n" +
+        describeHits(hits),
     ).toEqual([]);
   });
 

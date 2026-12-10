@@ -1,9 +1,5 @@
 import { describe, expect, it } from "vitest";
-import {
-  parseCodeScanningReport,
-  parseDependabotReport,
-  parseDepsHealthReport,
-} from "./types";
+import { parseCodeScanningReport, parseDependabotReport, parseDepsHealthReport } from "./types";
 
 describe("parseDepsHealthReport", () => {
   it("throws on null rather than looking like a repo with no packages", () => {
@@ -41,7 +37,11 @@ describe("parseDepsHealthReport", () => {
       ...base,
       audit_coverage: { found: 2, audited: 1, unaudited: ["cargo:Cargo.lock"] },
     });
-    expect(parsed.audit_coverage).toEqual({ found: 2, audited: 1, unaudited: ["cargo:Cargo.lock"] });
+    expect(parsed.audit_coverage).toEqual({
+      found: 2,
+      audited: 1,
+      unaudited: ["cargo:Cargo.lock"],
+    });
     expect(parseDepsHealthReport(base).audit_coverage).toBeUndefined();
     expect(() => parseDepsHealthReport({ ...base, audit_coverage: { found: "2" } })).toThrow(
       /audit_coverage was corrupt/,
@@ -108,17 +108,25 @@ describe("parseDependabotReport / parseCodeScanningReport", () => {
 
   it("carries the severity tiers a partial result could not read", () => {
     const base = { available: true, alerts: [], truncated: true };
-    expect(parseDependabotReport({ ...base, partial_tiers: ["high", "low"] }).partial_tiers).toEqual([
-      "high",
-      "low",
+    expect(
+      parseDependabotReport({ ...base, partial_tiers: ["high", "low"] }).partial_tiers,
+    ).toEqual(["high", "low"]);
+    expect(parseCodeScanningReport({ ...base, partial_tiers: ["error"] }).partial_tiers).toEqual([
+      "error",
     ]);
-    expect(parseCodeScanningReport({ ...base, partial_tiers: ["error"] }).partial_tiers).toEqual(["error"]);
   });
 
   it("reads an absent partial_tiers as none, and refuses a corrupt one", () => {
-    expect(parseDependabotReport({ available: true, alerts: [], truncated: false }).partial_tiers).toEqual([]);
+    expect(
+      parseDependabotReport({ available: true, alerts: [], truncated: false }).partial_tiers,
+    ).toEqual([]);
     expect(() =>
-      parseDependabotReport({ available: true, alerts: [], truncated: true, partial_tiers: "high" }),
+      parseDependabotReport({
+        available: true,
+        alerts: [],
+        truncated: true,
+        partial_tiers: "high",
+      }),
     ).toThrow(/partial_tiers/);
   });
 });

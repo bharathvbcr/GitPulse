@@ -7,7 +7,11 @@
   import { repoStore } from "../src/lib/stores/repoStore";
   import type { OpenTabRef } from "../src/lib/workbench/openMembership";
   import type { Repository, Task } from "../src/lib/workbench/client";
-  let { task, repositories, openTabs = [] }: { task: Task; repositories: Repository[]; openTabs?: OpenTabRef[] } = $props();
+  let {
+    task,
+    repositories,
+    openTabs = [],
+  }: { task: Task; repositories: Repository[]; openTabs?: OpenTabRef[] } = $props();
   let active = $state(true);
   let working = $state(0);
   let asking = $state(0);
@@ -15,7 +19,13 @@
   // task tabs: {#key session.pane}. A launch must survive that.
   let paneKey = $state(0);
   // As SessionNotificationBridge does in the app: announcements feed the pane.
-  onMount(() => { let stop: (() => void) | null = null; void bindAttention(listen).then((unlisten) => { stop = unlisten; }); return () => stop?.(); });
+  onMount(() => {
+    let stop: (() => void) | null = null;
+    void bindAttention(listen).then((unlisten) => {
+      stop = unlisten;
+    });
+    return () => stop?.();
+  });
   const load = () => import("../src/lib/components/TerminalPanel.svelte");
 </script>
 

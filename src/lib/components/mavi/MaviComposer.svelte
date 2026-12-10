@@ -122,13 +122,19 @@
   let loadedRepoPath = "";
   let modelsRequested = false;
 
-  let textClass = $derived(textSize === "sm" ? "text-xs" : textSize === "lg" ? "text-base" : "text-sm");
+  let textClass = $derived(
+    textSize === "sm" ? "text-xs" : textSize === "lg" ? "text-base" : "text-sm",
+  );
   let modChord = $derived(shortcutTextLabel("⌘↵", $hostPlatform.os));
   let hintText = $derived.by(() => {
     if (sendKey === "mod_enter") {
-      return working ? `${modChord} queues · Enter new line · Esc stops` : `${modChord} sends · Enter new line`;
+      return working
+        ? `${modChord} queues · Enter new line · Esc stops`
+        : `${modChord} sends · Enter new line`;
     }
-    return working ? "Enter queues · Shift+Enter new line · Esc stops" : "Enter sends · Shift+Enter new line";
+    return working
+      ? "Enter queues · Shift+Enter new line · Esc stops"
+      : "Enter sends · Shift+Enter new line";
   });
   let sendTitle = $derived.by(() => {
     const keyLabel = sendKey === "mod_enter" ? modChord : "Enter";
@@ -158,10 +164,14 @@
   });
 
   let slashCommands = $derived(
-    activeTrigger?.kind === "/" ? filterSlashCommands(activeTrigger.query, { inThread: true, working }) : [],
+    activeTrigger?.kind === "/"
+      ? filterSlashCommands(activeTrigger.query, { inThread: true, working })
+      : [],
   );
   let matchedFiles = $derived(
-    activeTrigger?.kind === "@" ? filterRepoFiles(repoFiles, activeTrigger.query, touchedFiles) : [],
+    activeTrigger?.kind === "@"
+      ? filterRepoFiles(repoFiles, activeTrigger.query, touchedFiles)
+      : [],
   );
   let matchedModels = $derived(
     activeTrigger?.kind === "&" ? filterAgentModels(agentModelOptions, activeTrigger.query) : [],
@@ -175,13 +185,13 @@
           ? matchedModels.length
           : 0,
   );
-  let effectiveSelectedIndex = $derived(
-    itemCount > 0 ? Math.min(selectedIndex, itemCount - 1) : 0,
-  );
+  let effectiveSelectedIndex = $derived(itemCount > 0 ? Math.min(selectedIndex, itemCount - 1) : 0);
 
   let lastTriggerSignature = "";
   $effect(() => {
-    const sig = activeTrigger ? `${activeTrigger.kind}:${activeTrigger.start}:${activeTrigger.query}` : "";
+    const sig = activeTrigger
+      ? `${activeTrigger.kind}:${activeTrigger.start}:${activeTrigger.query}`
+      : "";
     if (sig !== lastTriggerSignature) {
       lastTriggerSignature = sig;
       selectedIndex = 0;
@@ -478,7 +488,11 @@
       if (
         itemCount > 0 &&
         (event.key === "Tab" ||
-          (event.key === "Enter" && !event.shiftKey && !event.metaKey && !event.ctrlKey && !event.altKey))
+          (event.key === "Enter" &&
+            !event.shiftKey &&
+            !event.metaKey &&
+            !event.ctrlKey &&
+            !event.altKey))
       ) {
         event.preventDefault();
         selectActiveItem();

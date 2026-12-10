@@ -106,7 +106,9 @@ describe("Tier 3: Cross-Feature Combinations (Pairwise Coverage)", () => {
     expect(coordinator.activeCount()).toBe(3);
 
     // Clean up
-    repos.forEach((repo) => { coordinator.release(repo); });
+    repos.forEach((repo) => {
+      coordinator.release(repo);
+    });
     expect(coordinator.activeCount()).toBe(0);
   });
 
@@ -168,8 +170,18 @@ describe("Tier 3: Cross-Feature Combinations (Pairwise Coverage)", () => {
     // Model resolved symbol graph
     const resolvedNodes = [
       { id: "node-1", qualifiedName: "QueryBuilder", type: "class" },
-      { id: "node-2", qualifiedName: "QueryBuilder.filter", type: "method", returnType: "QueryBuilder" },
-      { id: "node-3", qualifiedName: "QueryBuilder.execute", type: "method", returnType: "QueryResult" },
+      {
+        id: "node-2",
+        qualifiedName: "QueryBuilder.filter",
+        type: "method",
+        returnType: "QueryBuilder",
+      },
+      {
+        id: "node-3",
+        qualifiedName: "QueryBuilder.execute",
+        type: "method",
+        returnType: "QueryResult",
+      },
     ];
 
     const resolvedEdges = [

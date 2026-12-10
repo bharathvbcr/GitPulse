@@ -100,10 +100,26 @@
   ] as const;
 
   const SERIOUS_TIMEOUT_OPTIONS = [
-    { value: "300", label: "5m", title: "End lid-closed session after 5 minutes at Serious thermal state" },
-    { value: "600", label: "10m", title: "End lid-closed session after 10 minutes at Serious thermal state" },
-    { value: "900", label: "15m", title: "End lid-closed session after 15 minutes at Serious thermal state" },
-    { value: "1800", label: "30m", title: "End lid-closed session after 30 minutes at Serious thermal state" },
+    {
+      value: "300",
+      label: "5m",
+      title: "End lid-closed session after 5 minutes at Serious thermal state",
+    },
+    {
+      value: "600",
+      label: "10m",
+      title: "End lid-closed session after 10 minutes at Serious thermal state",
+    },
+    {
+      value: "900",
+      label: "15m",
+      title: "End lid-closed session after 15 minutes at Serious thermal state",
+    },
+    {
+      value: "1800",
+      label: "30m",
+      title: "End lid-closed session after 30 minutes at Serious thermal state",
+    },
   ] as const;
 
   const any = (ids: readonly string[]) => ids.some((id) => shown(id));
@@ -439,7 +455,9 @@
       : "120",
   );
   const seriousTimeoutValue = $derived(
-    SERIOUS_TIMEOUT_OPTIONS.some((o) => o.value === String(config.sustained_serious_lid_closed_secs))
+    SERIOUS_TIMEOUT_OPTIONS.some(
+      (o) => o.value === String(config.sustained_serious_lid_closed_secs),
+    )
       ? String(config.sustained_serious_lid_closed_secs)
       : "900",
   );

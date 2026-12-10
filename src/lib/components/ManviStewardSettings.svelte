@@ -19,7 +19,10 @@
     saveManviStewardRepoOverride,
     saveManviStewardSettings,
   } from "../stores/stewardStore";
-  import type { ManviStewardSettings as StewardSettingsModel, RepoStewardOverride } from "../steward/types";
+  import type {
+    ManviStewardSettings as StewardSettingsModel,
+    RepoStewardOverride,
+  } from "../steward/types";
 
   let {
     active = true,
@@ -45,8 +48,16 @@
   ];
 
   const SCOPE_CHOICES: readonly { value: "global" | "custom"; label: string; title: string }[] = [
-    { value: "global", label: "Use global", title: "Follow the global Manvi steward settings for this repository" },
-    { value: "custom", label: "Override repository", title: "Set custom steward switches for this repository and all its worktrees" },
+    {
+      value: "global",
+      label: "Use global",
+      title: "Follow the global Manvi steward settings for this repository",
+    },
+    {
+      value: "custom",
+      label: "Override repository",
+      title: "Set custom steward switches for this repository and all its worktrees",
+    },
   ];
 
   let busy = $state(false);

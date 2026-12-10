@@ -111,7 +111,7 @@ export function answerFromPayload(
     symptom,
     since,
     available,
-    reason: available ? null : (response.reason?.trim() || "the suspects walk did not run"),
+    reason: available ? null : response.reason?.trim() || "the suspects walk did not run",
     items: available ? response.items : [],
     // `total` counts what the walk saw; `items` is what fitted in the budget.
     // Never below the row count, so a heading cannot claim fewer than it lists.
@@ -326,8 +326,7 @@ export function createSuspectsQuery(deps: SuspectsQueryDeps = {}) {
     /** Asks the symptom field for focus, once it is on screen. */
     requestFocus: () => store.update((s) => ({ ...s, focusPending: true })),
     /** The symptom field took focus. */
-    consumeFocus: () =>
-      store.update((s) => (s.focusPending ? { ...s, focusPending: false } : s)),
+    consumeFocus: () => store.update((s) => (s.focusPending ? { ...s, focusPending: false } : s)),
   };
 }
 

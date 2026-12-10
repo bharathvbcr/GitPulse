@@ -44,8 +44,16 @@ describe("modal transition params", () => {
   it("produces deterministic params that preserve the entrance feel", () => {
     expect(backdropFade(media(false))).toEqual({ duration: 140 });
     expect(backdropFadeOut(media(false))).toEqual({ duration: 70 });
-    expect(cardScale(media(false))).toEqual({ duration: 320, start: 0.97, easing: expect.any(Function) });
-    expect(cardScaleOut(media(false))).toEqual({ duration: 70, start: 0.97, easing: expect.any(Function) });
+    expect(cardScale(media(false))).toEqual({
+      duration: 320,
+      start: 0.97,
+      easing: expect.any(Function),
+    });
+    expect(cardScaleOut(media(false))).toEqual({
+      duration: 70,
+      start: 0.97,
+      easing: expect.any(Function),
+    });
     expect(CARD_START).toBe(0.97);
     expect(CARD_START_MAC).toBe(0.985);
   });
@@ -53,15 +61,31 @@ describe("modal transition params", () => {
   it("collapses to zero under prefers-reduced-motion, including OUTs", () => {
     expect(backdropFade(media(true))).toEqual({ duration: 0 });
     expect(backdropFadeOut(media(true))).toEqual({ duration: 0 });
-    expect(cardScale(media(true))).toEqual({ duration: 0, start: 0.97, easing: expect.any(Function) });
-    expect(cardScaleOut(media(true))).toEqual({ duration: 0, start: 0.97, easing: expect.any(Function) });
+    expect(cardScale(media(true))).toEqual({
+      duration: 0,
+      start: 0.97,
+      easing: expect.any(Function),
+    });
+    expect(cardScaleOut(media(true))).toEqual({
+      duration: 0,
+      start: 0.97,
+      easing: expect.any(Function),
+    });
   });
 
   it("treats a missing media source as motion-enabled", () => {
     expect(backdropFade(null)).toEqual({ duration: BACKDROP_IN_MS });
     expect(backdropFadeOut(null)).toEqual({ duration: BACKDROP_OUT_MS });
-    expect(cardScale(null)).toEqual({ duration: CARD_IN_MS, start: CARD_START, easing: expect.any(Function) });
-    expect(cardScaleOut(null)).toEqual({ duration: CARD_OUT_MS, start: CARD_START, easing: expect.any(Function) });
+    expect(cardScale(null)).toEqual({
+      duration: CARD_IN_MS,
+      start: CARD_START,
+      easing: expect.any(Function),
+    });
+    expect(cardScaleOut(null)).toEqual({
+      duration: CARD_OUT_MS,
+      start: CARD_START,
+      easing: expect.any(Function),
+    });
   });
 
   it("enters on the spatial spring and leaves on the exit curve", () => {

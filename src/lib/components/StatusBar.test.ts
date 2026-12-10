@@ -34,11 +34,16 @@ beforeAll(() => preloadMountForTests(loadHostLoadSegment));
 describe("StatusBar", () => {
   it("loads the host-load strip through LazyMount, only on the repository surface", () => {
     expect(source).not.toMatch(/import HostLoadSegment from/);
-    const repoOnly = source.slice(source.indexOf('{#if $interfaceStore.globalSurface === "repository"}'));
+    const repoOnly = source.slice(
+      source.indexOf('{#if $interfaceStore.globalSurface === "repository"}'),
+    );
     expect(repoOnly).toContain("load={loadHostLoadSegment}");
   });
   it("opens uncommitted files rather than retaining a previous commit diff", () => {
-    const changes = source.slice(source.indexOf("<!-- Working Tree Changes"), source.indexOf("<!-- Conflicts Indicator"));
+    const changes = source.slice(
+      source.indexOf("<!-- Working Tree Changes"),
+      source.indexOf("<!-- Conflicts Indicator"),
+    );
     expect(changes).toContain("repoStore.previewUncommitted()");
   });
   afterEach(() => {
@@ -95,7 +100,7 @@ describe("StatusBar", () => {
   });
 
   it("tells its host whether it is on screen, and that it is not once it unmounts", () => {
-    expect(source).toContain('shown = $bindable(false)');
+    expect(source).toContain("shown = $bindable(false)");
     expect(source).toContain('shown = detail !== "hidden";');
     expect(source).toMatch(/return \(\) => \{\s*shown = false;\s*\};/);
   });

@@ -25,8 +25,7 @@ function branch(partial: Partial<BranchInfo> & Pick<BranchInfo, "name">): Branch
   };
 }
 
-const expand = (sections: BranchSection[]): FlatRow[] =>
-  flattenRows(sections, () => false);
+const expand = (sections: BranchSection[]): FlatRow[] => flattenRows(sections, () => false);
 
 /** Every branch input must surface as exactly one branch row when expanded. */
 function branchRows(rows: FlatRow[]): FlatRow[] {
@@ -34,39 +33,51 @@ function branchRows(rows: FlatRow[]): FlatRow[] {
 }
 
 describe("groupBranches + flattenRows stress: deep-path scale", () => {
-  it("groups and flattens 2k branches on a shared 40-segment spine under 2500ms", () => {
-    const spine = Array.from({ length: 39 }, (_, k) => `d${String(k).padStart(2, "0")}`).join("/");
-    const branches = Array.from({ length: 2_000 }, (_, i) => branch({ name: `${spine}/br-${i}` }));
+  it(
+    "groups and flattens 2k branches on a shared 40-segment spine under 2500ms",
+    () => {
+      const spine = Array.from({ length: 39 }, (_, k) => `d${String(k).padStart(2, "0")}`).join(
+        "/",
+      );
+      const branches = Array.from({ length: 2_000 }, (_, i) =>
+        branch({ name: `${spine}/br-${i}` }),
+      );
 
-    const startedAt = performance.now();
-    const sections = groupBranches(branches);
-    const rows = expand(sections);
-    const elapsedMs = performance.now() - startedAt;
+      const startedAt = performance.now();
+      const sections = groupBranches(branches);
+      const rows = expand(sections);
+      const elapsedMs = performance.now() - startedAt;
 
-    expectWithinBudget(elapsedMs, 500, "treeShape");
-    // section header + 39 folder headers + 2000 branch rows.
-    expect(rows).toHaveLength(1 + 39 + 2_000);
-    const deepestFolderRows = rows.filter(
-      (r) => r.kind === "folder-header" && (r as { depth: number }).depth === 38
-    );
-    expect(deepestFolderRows).toHaveLength(1);
-    expect(branchRows(rows)).toHaveLength(2_000);
-  }, STRESS_TIMEOUT_MS);
+      expectWithinBudget(elapsedMs, 500, "treeShape");
+      // section header + 39 folder headers + 2000 branch rows.
+      expect(rows).toHaveLength(1 + 39 + 2_000);
+      const deepestFolderRows = rows.filter(
+        (r) => r.kind === "folder-header" && (r as { depth: number }).depth === 38,
+      );
+      expect(deepestFolderRows).toHaveLength(1);
+      expect(branchRows(rows)).toHaveLength(2_000);
+    },
+    STRESS_TIMEOUT_MS,
+  );
 
-  it("survives 40-deep DISJOINT paths (60 roots x 39 folders) under the same bound", () => {
-    // 40 segments per name: root r{i} + 38 middles + leaf.
-    const branches = Array.from({ length: 60 }, (_, r) =>
-      branch({
-        name: [`r${r}`, ...Array.from({ length: 38 }, (_, k) => `d${k}`), "leaf"].join("/"),
-      })
-    );
-    const startedAt = performance.now();
-    const rows = expand(groupBranches(branches));
-    const elapsedMs = performance.now() - startedAt;
-    expectWithinBudget(elapsedMs, 500, "treeShape");
-    expect(rows.filter((r) => r.kind === "folder-header")).toHaveLength(60 * 39);
-    expect(branchRows(rows)).toHaveLength(60);
-  }, STRESS_TIMEOUT_MS);
+  it(
+    "survives 40-deep DISJOINT paths (60 roots x 39 folders) under the same bound",
+    () => {
+      // 40 segments per name: root r{i} + 38 middles + leaf.
+      const branches = Array.from({ length: 60 }, (_, r) =>
+        branch({
+          name: [`r${r}`, ...Array.from({ length: 38 }, (_, k) => `d${k}`), "leaf"].join("/"),
+        }),
+      );
+      const startedAt = performance.now();
+      const rows = expand(groupBranches(branches));
+      const elapsedMs = performance.now() - startedAt;
+      expectWithinBudget(elapsedMs, 500, "treeShape");
+      expect(rows.filter((r) => r.kind === "folder-header")).toHaveLength(60 * 39);
+      expect(branchRows(rows)).toHaveLength(60);
+    },
+    STRESS_TIMEOUT_MS,
+  );
 });
 
 describe("groupBranches + flattenRows stress: duplicate ref names", () => {
@@ -82,7 +93,11 @@ describe("groupBranches + flattenRows stress: duplicate ref names", () => {
   });
 
   it("keeps a pinned branch distinct from its local twin", () => {
-    const sections = groupBranches([branch({ name: "main", is_current: true })], [], new Set(["main"]));
+    const sections = groupBranches(
+      [branch({ name: "main", is_current: true })],
+      [],
+      new Set(["main"]),
+    );
     const pinned = sections.find((s) => s.kind === "pinned")!;
     const local = sections.find((s) => s.kind === "local")!;
     expect(pinned.branches.map((b) => b.name)).toEqual(["main"]);
@@ -221,7 +236,7 @@ describe("groupBranches + flattenRows stress: tags and section identity", () => 
     expect(() =>
       flattenRows(sections, () => {
         throw new Error("collapsed store poisoned");
-      })
+      }),
     ).toThrow("collapsed store poisoned");
   });
 
@@ -231,12 +246,12 @@ describe("groupBranches + flattenRows stress: tags and section identity", () => 
       branch({ name: "feat/sub/deep" }),
       branch({ name: "solo" }),
     ]);
-    const collapsedFolders = new Set(
-      sections[0].folders.map((f) => f.id)
-    );
+    const collapsedFolders = new Set(sections[0].folders.map((f) => f.id));
     const rows = flattenRows(sections, (id) => collapsedFolders.has(id));
     // Top-level feat folder visible, everything beneath it hidden; solo untouched.
-    expect(branchRows(rows).map((r) => (r.kind === "branch" ? r.branch.name : ""))).toEqual(["solo"]);
+    expect(branchRows(rows).map((r) => (r.kind === "branch" ? r.branch.name : ""))).toEqual([
+      "solo",
+    ]);
     expect(rows.filter((r) => r.kind === "folder-header")).toHaveLength(1);
   });
 });

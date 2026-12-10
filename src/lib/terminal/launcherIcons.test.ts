@@ -20,7 +20,11 @@ describe("launcher icons", () => {
   });
 
   it("draws a plain shell with GitPulse's own mark, in the muted text colour", () => {
-    expect(LAUNCHER_ICONS.shell).toEqual({ icon: null, mark: "shell", tint: "var(--color-textMuted)" });
+    expect(LAUNCHER_ICONS.shell).toEqual({
+      icon: null,
+      mark: "shell",
+      tint: "var(--color-textMuted)",
+    });
   });
 
   it("draws a Manvi session with Manvi's own mark in Manvi's red, not a generic shield", () => {
@@ -30,7 +34,9 @@ describe("launcher icons", () => {
   it("names only marks BrandMark.svelte can draw, each as one filled path", () => {
     const source = readFileSync(new URL("../components/BrandMark.svelte", import.meta.url), "utf8");
     const table = /const MARKS[^=]*=\s*\{([\s\S]*?)\n {2}\};/.exec(source)?.[1] ?? "";
-    const drawn = new Map([...table.matchAll(/^ {4}(\w+): \{[\s\S]*?\bd: "([^"]+)"/gm)].map((m) => [m[1], m[2]]));
+    const drawn = new Map(
+      [...table.matchAll(/^ {4}(\w+): \{[\s\S]*?\bd: "([^"]+)"/gm)].map((m) => [m[1], m[2]]),
+    );
     expect(drawn.size).toBeGreaterThan(0);
     for (const [kind, spec] of Object.entries(LAUNCHER_ICONS)) {
       // Manvi's is its published two-colour tile, checked on its own below.

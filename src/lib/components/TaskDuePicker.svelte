@@ -25,7 +25,14 @@
    * should be the last before it gets one.
    */
   import { onMount } from "svelte";
-  import { CalendarDays, ChevronDown, ChevronLeft, ChevronRight, Clock, WandSparkles } from "@lucide/svelte";
+  import {
+    CalendarDays,
+    ChevronDown,
+    ChevronLeft,
+    ChevronRight,
+    Clock,
+    WandSparkles,
+  } from "@lucide/svelte";
   import { portal } from "../dom/portal";
   import { LAYERS } from "../ui/layers";
   import { shouldDismissOverlay } from "../ui/dismiss";
@@ -95,11 +102,21 @@
     const rect = triggerEl.getBoundingClientRect();
     const width = popupEl?.offsetWidth || estimate?.width || 286;
     const height = popupEl?.offsetHeight || estimate?.height || 360;
-    pos = clampMenuPosition(rect.left, rect.bottom + 6, width, height, window.innerWidth, window.innerHeight);
+    pos = clampMenuPosition(
+      rect.left,
+      rect.bottom + 6,
+      width,
+      height,
+      window.innerWidth,
+      window.innerHeight,
+    );
   }
 
   function toggleOpen() {
-    if (open) { close(); return; }
+    if (open) {
+      close();
+      return;
+    }
     fit({ width: 286, height: 360 });
     open = true;
   }
@@ -139,13 +156,18 @@
     close({ restoreFocus: true });
   }
 
-  $effect(() => { if (open && popupEl) fit(); });
-  $effect(() => { if (disabled && open) close(); });
+  $effect(() => {
+    if (open && popupEl) fit();
+  });
+  $effect(() => {
+    if (disabled && open) close();
+  });
 
   onMount(() => {
     const onPointer = (event: PointerEvent) => {
       if (!open) return;
-      if (shouldDismissOverlay(event.target, "[data-task-due-picker], [data-task-due-popup]")) close();
+      if (shouldDismissOverlay(event.target, "[data-task-due-picker], [data-task-due-popup]"))
+        close();
     };
     const onKey = (event: KeyboardEvent) => {
       if (!open) return;

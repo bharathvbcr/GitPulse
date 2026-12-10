@@ -1,6 +1,11 @@
 import { describe, expect, it } from "vitest";
 import { get } from "svelte/store";
-import { MAX_QUEUED_BROWSE, createBrowseQueue, parseBrowseRequest, type BrowseDeps } from "./browseRequests";
+import {
+  MAX_QUEUED_BROWSE,
+  createBrowseQueue,
+  parseBrowseRequest,
+  type BrowseDeps,
+} from "./browseRequests";
 import { TERMINAL_SESSION_PENDING } from "../terminal/sessionMessages";
 import { isLoopbackUrl } from "./browserSession";
 import { createTerminalLaunchRequests } from "../terminal/launchRequests";
@@ -24,8 +29,19 @@ function fakeDeps(over: Partial<BrowseDeps> = {}) {
 
 describe("agents' browser session requests", () => {
   it("reads only a well-formed event", () => {
-    expect(parseBrowseRequest({ repo: "/r", url: "http://localhost:3000/" })).toEqual({ repo: "/r", url: "http://localhost:3000/" });
-    for (const bad of [null, "x", {}, { repo: "/r" }, { repo: 1, url: "u" }, { repo: "", url: "u" }, { repo: "/r", url: "x".repeat(2049) }]) {
+    expect(parseBrowseRequest({ repo: "/r", url: "http://localhost:3000/" })).toEqual({
+      repo: "/r",
+      url: "http://localhost:3000/",
+    });
+    for (const bad of [
+      null,
+      "x",
+      {},
+      { repo: "/r" },
+      { repo: 1, url: "u" },
+      { repo: "", url: "u" },
+      { repo: "/r", url: "x".repeat(2049) },
+    ]) {
       expect(parseBrowseRequest(bad)).toBeNull();
     }
   });
@@ -36,7 +52,14 @@ describe("agents' browser session requests", () => {
     queue.push({ repo: "/a", url: "http://localhost:1/" });
     queue.push({ repo: "/b", url: "http://localhost:2/" });
     await queue.settled();
-    expect(log).toEqual(["open /a", "dock", "launch /a http://localhost:1/", "open /b", "dock", "launch /b http://localhost:2/"]);
+    expect(log).toEqual([
+      "open /a",
+      "dock",
+      "launch /a http://localhost:1/",
+      "open /b",
+      "dock",
+      "launch /b http://localhost:2/",
+    ]);
   });
 
   it("waits for the launch channel instead of failing on a pending launch", async () => {
@@ -99,7 +122,9 @@ describe("agents' browser session requests", () => {
     const fake = fakeDeps({ launch: () => blocked });
     const queue = createBrowseQueue(fake.deps);
     // One is taken at once; the rest wait.
-    const accepted = Array.from({ length: MAX_QUEUED_BROWSE + 2 }, (_, i) => queue.push({ repo: "/a", url: `http://localhost:${i + 1}/` }));
+    const accepted = Array.from({ length: MAX_QUEUED_BROWSE + 2 }, (_, i) =>
+      queue.push({ repo: "/a", url: `http://localhost:${i + 1}/` }),
+    );
     expect(accepted.filter(Boolean)).toHaveLength(MAX_QUEUED_BROWSE + 1);
     expect(fake.failures).toHaveLength(1);
     expect(fake.failures[0]).toContain("already waiting");
@@ -118,7 +143,9 @@ describe("the launch channel's browser requests", () => {
     await pending;
     expect(requests.busy).toBe(false);
     await expect(requests.requestBrowser("/repo", "  ")).rejects.toThrow(/address/);
-    await expect(requests.requestBrowser("/repo", `http://localhost/${"x".repeat(2048)}`)).rejects.toThrow(/2048/);
+    await expect(
+      requests.requestBrowser("/repo", `http://localhost/${"x".repeat(2048)}`),
+    ).rejects.toThrow(/2048/);
   });
 });
 

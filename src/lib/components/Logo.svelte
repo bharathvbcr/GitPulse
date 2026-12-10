@@ -49,7 +49,7 @@
   // Derived, not computed once: a `const` here would freeze the transform at
   // whatever variant the component first mounted with.
   const artTransform = $derived(
-    variant === "badge" ? "translate(3.04 3.04) scale(0.81)" : "translate(-2.4 -2.4) scale(1.15)"
+    variant === "badge" ? "translate(3.04 3.04) scale(0.81)" : "translate(-2.4 -2.4) scale(1.15)",
   );
 </script>
 

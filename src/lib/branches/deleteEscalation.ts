@@ -10,11 +10,7 @@ import type { BranchInfo } from "./types";
  * by retrying with `-D`, so only that case earns an escalation prompt —
  * everything else would just bounce off the same server-side guard.
  */
-export type DeleteFailureKind =
-  | "unmerged"
-  | "default-branch"
-  | "worktree-checked-out"
-  | "other";
+export type DeleteFailureKind = "unmerged" | "default-branch" | "worktree-checked-out" | "other";
 
 export interface DeleteFailureDecision {
   kind: DeleteFailureKind;

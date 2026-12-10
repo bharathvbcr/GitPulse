@@ -8,7 +8,12 @@ import {
   sessionsByRepo,
   type TerminalSessionRecord,
 } from "./sessionRegistry";
-import { DEFAULT_TERMINAL_SESSIONS, MAX_TERMINAL_SESSIONS, currentSessionLimit, setTerminalSessionLimit } from "./sessionLimit";
+import {
+  DEFAULT_TERMINAL_SESSIONS,
+  MAX_TERMINAL_SESSIONS,
+  currentSessionLimit,
+  setTerminalSessionLimit,
+} from "./sessionLimit";
 
 function record(overrides: Partial<TerminalSessionRecord> = {}): TerminalSessionRecord {
   return {
@@ -82,8 +87,11 @@ describe("terminal session registry", () => {
     const registry = createSessionRegistry();
     try {
       setTerminalSessionLimit(DEFAULT_TERMINAL_SESSIONS + 6);
-      for (let index = 0; index < DEFAULT_TERMINAL_SESSIONS + 6; index += 1) registry.reserve(record({ key: String(index) }));
-      expect(() => registry.reserve(record({ key: "over" }))).toThrow(`All ${DEFAULT_TERMINAL_SESSIONS + 6} terminal sessions`);
+      for (let index = 0; index < DEFAULT_TERMINAL_SESSIONS + 6; index += 1)
+        registry.reserve(record({ key: String(index) }));
+      expect(() => registry.reserve(record({ key: "over" }))).toThrow(
+        `All ${DEFAULT_TERMINAL_SESSIONS + 6} terminal sessions`,
+      );
       // Lowered below what is open: nothing new opens until enough close.
       setTerminalSessionLimit(4);
       expect(() => registry.reserve(record({ key: "lowered" }))).toThrow("All 4 terminal sessions");
@@ -162,12 +170,10 @@ describe("sessionsByRepo", () => {
     // the Agents plane already treat those as one checkout (`identityKey`).
     // A badge keyed differently counted the same checkout as two.
     const insensitive = { caseInsensitive: true };
-    const counts = sessionsByRepo([
-      { repoPath: "/r/A" },
-      { repoPath: "/r/a" },
-      { repoPath: "/r/a/" },
-      { repoPath: "/r//a" },
-    ], insensitive);
+    const counts = sessionsByRepo(
+      [{ repoPath: "/r/A" }, { repoPath: "/r/a" }, { repoPath: "/r/a/" }, { repoPath: "/r//a" }],
+      insensitive,
+    );
     expect(counts.size).toBe(1);
     expect(counts.get("/r/a")).toBe(4);
     expect(counts.get("/R/A/")).toBe(4);
@@ -177,7 +183,10 @@ describe("sessionsByRepo", () => {
   });
 
   it("keeps case apart on a case-sensitive volume, and folds only separators there", () => {
-    const counts = sessionsByRepo([{ repoPath: "/r/A" }, { repoPath: "/r/a" }, { repoPath: "/r/a/" }], { caseInsensitive: false });
+    const counts = sessionsByRepo(
+      [{ repoPath: "/r/A" }, { repoPath: "/r/a" }, { repoPath: "/r/a/" }],
+      { caseInsensitive: false },
+    );
     expect(counts.size).toBe(2);
     expect(counts.get("/r/A")).toBe(1);
     expect(counts.get("/r/a")).toBe(2);
@@ -192,8 +201,9 @@ describe("sessionsByRepo", () => {
       t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
       return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
     };
-    const pick = <T,>(list: readonly T[]) => list[Math.floor(random() * list.length)];
-    const flipCase = (text: string) => [...text].map((ch) => (random() < 0.5 ? ch.toUpperCase() : ch.toLowerCase())).join("");
+    const pick = <T>(list: readonly T[]) => list[Math.floor(random() * list.length)];
+    const flipCase = (text: string) =>
+      [...text].map((ch) => (random() < 0.5 ? ch.toUpperCase() : ch.toLowerCase())).join("");
     const respell = (path: string, caseInsensitive: boolean) => {
       let out = caseInsensitive ? flipCase(path) : path;
       if (random() < 0.3) out = out.replace(/\//g, "\\");
@@ -203,7 +213,12 @@ describe("sessionsByRepo", () => {
       if (random() < 0.4) out += pick(["/", "//", "\\"]);
       return out;
     };
-    const checkouts = ["/Users/me/Code/app", "/Users/me/Code/app/.claude/worktrees/fix-1", "/Volumes/Work/api", "/srv/repo"];
+    const checkouts = [
+      "/Users/me/Code/app",
+      "/Users/me/Code/app/.claude/worktrees/fix-1",
+      "/Volumes/Work/api",
+      "/srv/repo",
+    ];
     for (let round = 0; round < 200; round += 1) {
       const caseInsensitive = random() < 0.5;
       const options = { caseInsensitive };
@@ -219,7 +234,10 @@ describe("sessionsByRepo", () => {
       expect(counts.size, JSON.stringify(records)).toBe(expected.size);
       for (const [checkout, count] of expected) {
         // Asked under yet another spelling, the answer is the same count.
-        expect(counts.get(respell(checkout, caseInsensitive)), `${checkout} in ${JSON.stringify(records)}`).toBe(count);
+        expect(
+          counts.get(respell(checkout, caseInsensitive)),
+          `${checkout} in ${JSON.stringify(records)}`,
+        ).toBe(count);
       }
     }
   });
@@ -229,10 +247,12 @@ describe("sessionsByRepo", () => {
     registry.reserve(record({ key: "a", repoPath: "/r/one" }));
     registry.reserve(record({ key: "b", repoPath: "/r/two" }));
     registry.reserve(record({ key: "c", repoPath: "/r/one" }));
-    expect([...sessionsByRepo(get(registry), { caseInsensitive: false })]).toEqual([["/r/one", 2], ["/r/two", 1]]);
+    expect([...sessionsByRepo(get(registry), { caseInsensitive: false })]).toEqual([
+      ["/r/one", 2],
+      ["/r/two", 1],
+    ]);
   });
 });
-
 
 /**
  * A clicked notification names the backend's PTY id, which is the only handle
@@ -291,16 +311,42 @@ describe("one record per native session", () => {
   it("a record that identifies a session displaces any other holding it, and nothing else", () => {
     const registry = createSessionRegistry();
     const close = async () => {};
-    const adopted = registry.reserve({ key: "detached:term-1", repoPath: "/r", label: "Claude", status: "running", close });
+    const adopted = registry.reserve({
+      key: "detached:term-1",
+      repoPath: "/r",
+      label: "Claude",
+      status: "running",
+      close,
+    });
     adopted.identify("term-1");
-    const other = registry.reserve({ key: "tab-2", repoPath: "/r", label: "Shell", status: "running", close });
+    const other = registry.reserve({
+      key: "tab-2",
+      repoPath: "/r",
+      label: "Shell",
+      status: "running",
+      close,
+    });
     other.identify("term-2");
-    const tab = registry.reserve({ key: "tab-1", repoPath: "/r", label: "Claude", status: "starting", close });
+    const tab = registry.reserve({
+      key: "tab-1",
+      repoPath: "/r",
+      label: "Claude",
+      status: "starting",
+      close,
+    });
     tab.identify("term-1");
-    expect(get(registry).map((record) => record.key).sort()).toEqual(["tab-1", "tab-2"]);
+    expect(
+      get(registry)
+        .map((record) => record.key)
+        .sort(),
+    ).toEqual(["tab-1", "tab-2"]);
     // The displaced holder releasing late frees nothing that is not its own.
     adopted.release();
-    expect(get(registry).map((record) => record.key).sort()).toEqual(["tab-1", "tab-2"]);
+    expect(
+      get(registry)
+        .map((record) => record.key)
+        .sort(),
+    ).toEqual(["tab-1", "tab-2"]);
   });
 });
 
@@ -310,14 +356,36 @@ describe("handing a slot over", () => {
     const { DEFAULT_TERMINAL_SESSIONS } = await import("./sessionLimit");
     const registry = create();
     const slots = Array.from({ length: DEFAULT_TERMINAL_SESSIONS }, (_, i) =>
-      registry.reserve({ key: `k${i}`, repoPath: "/r", label: "Shell", status: "running", close: async () => {} }));
+      registry.reserve({
+        key: `k${i}`,
+        repoPath: "/r",
+        label: "Shell",
+        status: "running",
+        close: async () => {},
+      }),
+    );
     const seen: number[] = [];
     const stop = registry.subscribe((records) => seen.push(records.length));
     seen.length = 0;
-    const next = slots[0].handOver({ key: "detached:x", repoPath: "/r", label: "Shell", status: "kept", sessionId: "x", close: async () => {} });
+    const next = slots[0].handOver({
+      key: "detached:x",
+      repoPath: "/r",
+      label: "Shell",
+      status: "kept",
+      sessionId: "x",
+      close: async () => {},
+    });
     stop();
     expect(seen).toEqual([DEFAULT_TERMINAL_SESSIONS]);
-    expect(() => registry.reserve({ key: "late", repoPath: "/r", label: "Shell", status: "s", close: async () => {} })).toThrow();
+    expect(() =>
+      registry.reserve({
+        key: "late",
+        repoPath: "/r",
+        label: "Shell",
+        status: "s",
+        close: async () => {},
+      }),
+    ).toThrow();
     // The new handle owns the record; the old one is spent.
     slots[0].release();
     next.update("still running");
@@ -329,9 +397,23 @@ describe("handing a slot over", () => {
   it("refuses a key another record holds, and leaves the original in place", async () => {
     const { createSessionRegistry: create } = await import("./sessionRegistry");
     const registry = create();
-    const a = registry.reserve({ key: "a", repoPath: "/r", label: "Shell", status: "s", close: async () => {} });
-    registry.reserve({ key: "b", repoPath: "/r", label: "Shell", status: "s", close: async () => {} });
-    expect(() => a.handOver({ key: "b", repoPath: "/r", label: "Shell", status: "s", close: async () => {} })).toThrow();
+    const a = registry.reserve({
+      key: "a",
+      repoPath: "/r",
+      label: "Shell",
+      status: "s",
+      close: async () => {},
+    });
+    registry.reserve({
+      key: "b",
+      repoPath: "/r",
+      label: "Shell",
+      status: "s",
+      close: async () => {},
+    });
+    expect(() =>
+      a.handOver({ key: "b", repoPath: "/r", label: "Shell", status: "s", close: async () => {} }),
+    ).toThrow();
     expect(get(registry).map((r) => r.key)).toEqual(["a", "b"]);
     a.release();
     expect(get(registry).map((r) => r.key)).toEqual(["b"]);
@@ -343,7 +425,13 @@ describe("runningAgents", () => {
     const base = { repoPath: "/r", label: "x", status: "running", close: async () => {} };
     const records: TerminalSessionRecord[] = [
       { ...base, key: "a", launcher: "claude", sessionId: "s1" },
-      { ...base, key: "detached:s2", launcher: "codex", sessionId: "s2", status: "Still running — not shown in any tab" },
+      {
+        ...base,
+        key: "detached:s2",
+        launcher: "codex",
+        sessionId: "s2",
+        status: "Still running — not shown in any tab",
+      },
       { ...base, key: "b", launcher: "shell", sessionId: "s3" },
       { ...base, key: "c", sessionId: "s4" },
       { ...base, key: "d", launcher: "claude", status: "starting" },
@@ -358,7 +446,9 @@ describe("live title updates via slot.retitle", () => {
     const registry = createSessionRegistry();
     const reveal = () => {};
     const confirmClose = async () => true;
-    const slot = registry.reserve(record({ label: "Claude", launcher: "claude", status: "running", reveal, confirmClose }));
+    const slot = registry.reserve(
+      record({ label: "Claude", launcher: "claude", status: "running", reveal, confirmClose }),
+    );
     slot.identify("term-live-1");
 
     const publications: Array<string | undefined> = [];

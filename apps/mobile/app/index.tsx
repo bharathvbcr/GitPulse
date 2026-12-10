@@ -4,11 +4,7 @@ import { useRouter } from "expo-router";
 import { CapabilityBadge } from "@/components/CapabilityBadge";
 import { ProbeGapCard } from "@/components/ProbeGapCard";
 import { SubagentTree } from "@/components/SubagentTree";
-import {
-  deriveCapabilityBadges,
-  type HarnessKind,
-  type SessionSnapshot,
-} from "@/protocol/types";
+import { deriveCapabilityBadges, type HarnessKind, type SessionSnapshot } from "@/protocol/types";
 import { useControlPlane } from "@/state/ControlPlaneContext";
 import { colors, radii, spacing } from "@/theme/tokens";
 
@@ -156,15 +152,13 @@ export default function UnifiedInboxScreen() {
 
       {/* Cross-Repo / Cross-Harness Session Rows */}
       <View style={styles.section}>
-        <Text style={styles.sectionTitle}>
-          Active Sessions ({filteredSessions.length})
-        </Text>
+        <Text style={styles.sectionTitle}>Active Sessions ({filteredSessions.length})</Text>
         {filteredSessions.length === 0 ? (
           <View style={styles.emptyCard}>
             <Text style={styles.emptyTitle}>No sessions match "{filter}"</Text>
             <Text style={styles.emptySub}>
-              Pair a desktop running `wayloded --relay` (Geek / Squad / Enterprise) to view
-              live Claude, Antigravity, Codex, and Manvi sessions.
+              Pair a desktop running `wayloded --relay` (Geek / Squad / Enterprise) to view live
+              Claude, Antigravity, Codex, and Manvi sessions.
             </Text>
           </View>
         ) : (

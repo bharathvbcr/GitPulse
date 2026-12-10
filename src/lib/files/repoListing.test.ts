@@ -134,7 +134,10 @@ describe("listings of closed tabs", () => {
 describe("one owner for cmd_list_repo_files", () => {
   it("no other source file asks the backend for the listing", () => {
     const src = join(dirname(fileURLToPath(import.meta.url)), "..");
-    const askers = filesUnder(src, (name) => (name.endsWith(".ts") || name.endsWith(".svelte")) && !name.endsWith(".test.ts"))
+    const askers = filesUnder(
+      src,
+      (name) => (name.endsWith(".ts") || name.endsWith(".svelte")) && !name.endsWith(".test.ts"),
+    )
       .filter((file) => readFileSync(file, "utf8").includes("cmd_list_repo_files"))
       .map((file) => relative(src, file));
     expect(askers).toEqual([join("files", "repoListing.ts")]);

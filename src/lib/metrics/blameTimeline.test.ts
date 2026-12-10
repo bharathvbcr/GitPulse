@@ -110,11 +110,7 @@ describe("buildBlameTimeline denominators", () => {
     const byKey = Object.fromEntries(timeline.extras.map((extra) => [extra.key, extra.lines]));
     expect(byKey).toEqual({ uncommitted: 4, future: 2, undated: 3 });
     // Order is the one they are drawn in: newest-flavoured first.
-    expect(timeline.extras.map((extra) => extra.key)).toEqual([
-      "uncommitted",
-      "future",
-      "undated",
-    ]);
+    expect(timeline.extras.map((extra) => extra.key)).toEqual(["uncommitted", "future", "undated"]);
     expect(timeline.datedLines).toBe(5);
   });
 
@@ -157,10 +153,7 @@ describe("buildBlameTimeline denominators", () => {
 describe("the axis", () => {
   it("runs from the oldest line to the period containing now, with gaps drawn", () => {
     const timeline = buildBlameTimeline(
-      [
-        ...block(10, { timestamp: at(2025, 6, 4) }),
-        ...block(10, { timestamp: at(2026, 9, 2) }),
-      ],
+      [...block(10, { timestamp: at(2025, 6, 4) }), ...block(10, { timestamp: at(2026, 9, 2) })],
       NOW,
     );
     expect(timeline.granularity).toBe("month");
@@ -578,9 +571,9 @@ describe("the age scale has one owner", () => {
     expect(blameRowTint(line({ timestamp: Math.floor(NOW / 1000) + 86_400 }), NOW)).toBe(
       "transparent",
     );
-    expect(
-      blameRowTint(line({ commit_id: ZERO, timestamp: Math.floor(NOW / 1000) }), NOW),
-    ).toBe("transparent");
+    expect(blameRowTint(line({ commit_id: ZERO, timestamp: Math.floor(NOW / 1000) }), NOW)).toBe(
+      "transparent",
+    );
   });
 
   it("puts the band shares and the periods over the same population", () => {
@@ -597,9 +590,7 @@ describe("the age scale has one owner", () => {
     expect(byId).toEqual({ fresh: 40, recent: 25, settled: 0, old: 15 });
 
     // The legend keeps naming the whole scale even where a band is empty.
-    expect(timeline.bands.map((share) => share.band.id)).toEqual(
-      AGE_BANDS.map((band) => band.id),
-    );
+    expect(timeline.bands.map((share) => share.band.id)).toEqual(AGE_BANDS.map((band) => band.id));
 
     // Both partitions cover exactly the file, so a reader can add either one
     // up and get 100% — and a clock-skewed line is in the `future` extra in

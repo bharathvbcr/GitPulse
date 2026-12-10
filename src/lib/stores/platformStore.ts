@@ -1,10 +1,5 @@
 import { readable, type Readable } from "svelte/store";
-import {
-  fallbackHostPlatform,
-  isTauri,
-  parseHostPlatform,
-  type HostProfile,
-} from "../platform";
+import { fallbackHostPlatform, isTauri, parseHostPlatform, type HostProfile } from "../platform";
 
 /**
  * The host platform and its native capabilities, resolved from the backend.

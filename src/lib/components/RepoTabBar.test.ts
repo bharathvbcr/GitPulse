@@ -45,13 +45,18 @@ describe("RepoTabBar", () => {
     expect(tasks).toBeGreaterThan(agents);
     // Below 1100px the label gives way to icon plus badge, so the count must
     // live in the name: the badge is aria-hidden.
-    expect(source).toContain("aria-label={surfaceCount > 0 ? `${spec.label}, ${surfaceCount} ${spec.countNoun ?? \"\"}`.trim() : spec.label}");
+    expect(source).toContain(
+      'aria-label={surfaceCount > 0 ? `${spec.label}, ${surfaceCount} ${spec.countNoun ?? ""}`.trim() : spec.label}',
+    );
   });
 
   it("opens the recent-repositories menu aligned to the trigger's end edge", () => {
     // Open sits at the right edge now, so a start-aligned 320px menu would
     // spill off the window.
-    const placement = source.slice(source.indexOf("const recentsPlacement"), source.indexOf("estimate: { width: 320"));
+    const placement = source.slice(
+      source.indexOf("const recentsPlacement"),
+      source.indexOf("estimate: { width: 320"),
+    );
     expect(placement).toContain('align: "end"');
     expect(placement).not.toContain('align: "start"');
   });
@@ -77,9 +82,15 @@ describe("RepoTabBar", () => {
     expect(zoneTag).toContain("data-tauri-drag-region");
     // The gap is marked by the same hairline as the surfaces/repositories
     // break, and the hairline takes no pointer events so the zone still drags.
-    const rule = source.slice(source.indexOf("data-drag-zone>", zone), source.indexOf("</div>", zone));
+    const rule = source.slice(
+      source.indexOf("data-drag-zone>", zone),
+      source.indexOf("</div>", zone),
+    );
     expect(rule).toMatch(/class="gp-separator pointer-events-none[^"]*"[^>]*data-drag-zone-rule/);
-    const openTag = source.slice(source.lastIndexOf("<button", open), source.indexOf("\n    >", open));
+    const openTag = source.slice(
+      source.lastIndexOf("<button", open),
+      source.indexOf("\n    >", open),
+    );
     expect(openTag).not.toContain("ml-auto");
     expect(openTag).toContain("shrink-0");
   });
@@ -94,7 +105,11 @@ describe("RepoTabBar", () => {
       // The surfaces are tabs of that list, in Fleet, Agents, Tasks order.
       const tabs = [...body.matchAll(/<button\b[^>]*role="tab"[^>]*>/g)].map((match) => match[0]);
       const surfaces = tabs.filter((tag) => tag.includes("data-surface-tab"));
-      expect(surfaces.map((tag) => /data-surface-tab="(\w+)"/.exec(tag)?.[1])).toEqual(["fleet", "agents", "tasks"]);
+      expect(surfaces.map((tag) => /data-surface-tab="(\w+)"/.exec(tag)?.[1])).toEqual([
+        "fleet",
+        "agents",
+        "tasks",
+      ]);
       // Exactly one tab is the roving stop: the active repository, with the
       // repository surface showing.
       expect(tabs.filter((tag) => tag.includes('tabindex="0"'))).toHaveLength(1);
@@ -134,13 +149,16 @@ describe("RepoTabBar", () => {
   it("replaces the native title tooltip with the hover card, opened after the intent delay", () => {
     // Native `title` on the tab shell is gone (the card says more and is
     // placed by the popover owner); the card is portaled and closes on drag.
-    const tab = source.slice(source.indexOf("{#snippet repoTab"), source.indexOf("{#snippet stackHead"));
+    const tab = source.slice(
+      source.indexOf("{#snippet repoTab"),
+      source.indexOf("{#snippet stackHead"),
+    );
     expect(tab).not.toMatch(/\n    title=\{/);
     expect(tab).toContain("onpointerenter={(e) => onTabEnter(e, tab.id)}");
     expect(tab).toContain("closeCard();");
     expect(source).toContain("const CARD_INTENT_MS = 500;");
     expect(source).toContain("use:popover={cardPlacement}");
-    expect(source).toContain("use:portal={\"body\"}");
+    expect(source).toContain('use:portal={"body"}');
   });
 
   it("jumps to a repository with Cmd/Ctrl+1-9 through the store, which makes 9 the last", () => {
@@ -150,7 +168,10 @@ describe("RepoTabBar", () => {
     expect(handler).toContain("repoStore.activateTabByDigit(Number(digit[1]))");
     expect(handler).not.toContain("activationStops");
     // A key a terminal or editor already consumed is not a tab jump.
-    const jump = handler.slice(handler.indexOf('case "jumpToTab"'), handler.indexOf('case "cycleTabs"'));
+    const jump = handler.slice(
+      handler.indexOf('case "jumpToTab"'),
+      handler.indexOf('case "cycleTabs"'),
+    );
     expect(jump).toContain("if (e.defaultPrevented) return;");
   });
 
@@ -161,7 +182,10 @@ describe("RepoTabBar", () => {
   });
 
   it("marks a background tab whose agent asks for the reader, and never marks an unread one", () => {
-    const tab = source.slice(source.indexOf("{#snippet repoTab"), source.indexOf("{#snippet stackHead"));
+    const tab = source.slice(
+      source.indexOf("{#snippet repoTab"),
+      source.indexOf("{#snippet stackHead"),
+    );
     expect(tab).toContain("data-agent-mark={ask.reason}");
     expect(tab).toContain("{#if !(tab.isActive && viewingRepo)}");
     // Only an `attention` state draws a mark; unknown stays unknown.
@@ -199,14 +223,16 @@ describe("RepoTabBar", () => {
 
     // One snippet draws all three surfaces, so Fleet's wiring is read at its
     // call site and the close control's behaviour at the snippet.
-    const fleet = source.slice(
-      source.indexOf('id: "fleet"'),
-      source.indexOf('id: "agents"'),
-    );
+    const fleet = source.slice(source.indexOf('id: "fleet"'), source.indexOf('id: "agents"'));
     expect(fleet).toContain("onselect: () => interfaceStore.toggleFleet()");
     expect(fleet).toContain("onclose: () => interfaceStore.setFleetOpen(false)");
-    const snippet = source.slice(source.indexOf("{#snippet surfaceTab"), source.indexOf("{#snippet groupHead"));
-    expect(snippet.indexOf("onclick={spec.onselect}")).toBeLessThan(snippet.indexOf('data-testid="{spec.id}-tab-close"'));
+    const snippet = source.slice(
+      source.indexOf("{#snippet surfaceTab"),
+      source.indexOf("{#snippet groupHead"),
+    );
+    expect(snippet.indexOf("onclick={spec.onselect}")).toBeLessThan(
+      snippet.indexOf('data-testid="{spec.id}-tab-close"'),
+    );
     expect(snippet).toContain("{#if spec.open}");
     expect(snippet).toContain("event.stopPropagation()");
     expect(snippet).toContain("spec.onclose()");
@@ -254,7 +280,11 @@ describe("RepoTabBar", () => {
       // when a new one is refused.
       await repoStore.openRepo("/repo/shelled", { allowBroken: true, activate: true });
       const first = terminalSessions.reserve({
-        key: "badge-1", repoPath: "/repo/shelled", label: "Shell", status: "running", close: async () => {},
+        key: "badge-1",
+        repoPath: "/repo/shelled",
+        label: "Shell",
+        status: "running",
+        close: async () => {},
       });
       try {
         let body = render(RepoTabBar).body;
@@ -263,7 +293,11 @@ describe("RepoTabBar", () => {
         expect(body).not.toContain("2 terminal sessions running in");
 
         const second = terminalSessions.reserve({
-          key: "badge-2", repoPath: "/repo/shelled", label: "Claude", status: "running", close: async () => {},
+          key: "badge-2",
+          repoPath: "/repo/shelled",
+          label: "Claude",
+          status: "running",
+          close: async () => {},
         });
         try {
           body = render(RepoTabBar).body;
@@ -285,7 +319,11 @@ describe("RepoTabBar", () => {
     it("does not mark a repository whose sessions belong to another one", async () => {
       await repoStore.openRepo("/repo/quiet", { allowBroken: true, activate: true });
       const elsewhere = terminalSessions.reserve({
-        key: "badge-3", repoPath: "/repo/somewhere-else", label: "Shell", status: "running", close: async () => {},
+        key: "badge-3",
+        repoPath: "/repo/somewhere-else",
+        label: "Shell",
+        status: "running",
+        close: async () => {},
       });
       try {
         expect(render(RepoTabBar).body).not.toContain("terminal session running in");
@@ -587,8 +625,18 @@ describe("RepoTabBar", () => {
       const stripMenu = source.slice(source.indexOf("{#if stripMenu}"));
 
       // The tab menu acts on one tab only.
-      for (const label of ["Pin", "Move to start", "Move to end", "Add to group", "Change group (", "Remove from group",
-        "Copy path", "Revoke repository trust…", "Close others", "Close tabs to the right"]) {
+      for (const label of [
+        "Pin",
+        "Move to start",
+        "Move to end",
+        "Add to group",
+        "Change group (",
+        "Remove from group",
+        "Copy path",
+        "Revoke repository trust…",
+        "Close others",
+        "Close tabs to the right",
+      ]) {
         expect(tabMenu).toContain(label);
       }
       // Joining a group is a submenu row (with its arrow) that swaps in the
@@ -597,8 +645,18 @@ describe("RepoTabBar", () => {
       expect(tabMenu).toContain("<RepoGroupPicker");
       expect(tabMenu).not.toContain("Add to group…");
       expect(tabMenu).not.toContain("Change group…");
-      for (const label of ["Move left", "Move right", "Move to group", "Collapse", "Expand", "Ungroup",
-        "Group all by parent folder", "active shells", "Close group", "Open repository…"]) {
+      for (const label of [
+        "Move left",
+        "Move right",
+        "Move to group",
+        "Collapse",
+        "Expand",
+        "Ungroup",
+        "Group all by parent folder",
+        "active shells",
+        "Close group",
+        "Open repository…",
+      ]) {
         expect(tabMenu).not.toContain(label);
       }
       expect(tabMenu.match(/role="menuitem"/g)?.length ?? 0).toBeLessThanOrEqual(12);

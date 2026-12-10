@@ -66,7 +66,8 @@ export function readGraphReadingShared(
   const entry = { at: now(), reading: readGraphReading(repoPath, read) };
   sharedReadings.set(repoPath, entry);
   void entry.reading.then((reading) => {
-    if (reading === "unknown" && sharedReadings.get(repoPath) === entry) sharedReadings.delete(repoPath);
+    if (reading === "unknown" && sharedReadings.get(repoPath) === entry)
+      sharedReadings.delete(repoPath);
   });
   return entry.reading;
 }
@@ -90,7 +91,9 @@ export async function buildGraphIndex(
     if (outcome.ok) return { ok: true };
     return {
       ok: false,
-      error: boundText(buildFailureReason(outcome, outcome.stdout.trim() || "the code map build failed")),
+      error: boundText(
+        buildFailureReason(outcome, outcome.stdout.trim() || "the code map build failed"),
+      ),
     };
   } catch (err) {
     return { ok: false, error: boundText(err instanceof Error ? err.message : String(err)) };

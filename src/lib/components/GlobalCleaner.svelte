@@ -4,9 +4,26 @@
   import { hostPlatform } from "../stores/platformStore";
   import { closedAppSchedulingReason } from "../ui/platformCopy";
   import { FolderPlus, RefreshCw, Clock, ShieldCheck, X } from "@lucide/svelte";
-  import type { CleanerConfig, CleanerInventory, CleanerState, CloneBudget, ReclaimScopes } from "../storage/hygiene/globalTypes";
-  import { anyScopeOn, cloneBudgetOf, scopeLabel, scopesOf } from "../storage/hygiene/reclaimConfig";
-  import { cleanupAllowed, coverageNotice, itemStatusLabel, runRowsSummary, scheduledWaitNotice } from "../storage/hygiene/globalEligibility";
+  import type {
+    CleanerConfig,
+    CleanerInventory,
+    CleanerState,
+    CloneBudget,
+    ReclaimScopes,
+  } from "../storage/hygiene/globalTypes";
+  import {
+    anyScopeOn,
+    cloneBudgetOf,
+    scopeLabel,
+    scopesOf,
+  } from "../storage/hygiene/reclaimConfig";
+  import {
+    cleanupAllowed,
+    coverageNotice,
+    itemStatusLabel,
+    runRowsSummary,
+    scheduledWaitNotice,
+  } from "../storage/hygiene/globalEligibility";
   import { humanBytes } from "../storage/format";
   import { formatError } from "../ui/formatError";
   import { createAdaptiveTimer } from "../runtime/adaptiveTimer";
@@ -35,7 +52,9 @@
   // A running Claude session no scratch folder can be matched to: the scan says
   // so once, as its own sentence, so it does not hide in the folders left alone.
   const SESSION_UNMATCHED = "cannot be matched to a session folder";
-  const uncheckedCount = $derived(inventory?.kept?.filter((item) => item.reason.startsWith(COULD_NOT_CHECK)).length ?? 0);
+  const uncheckedCount = $derived(
+    inventory?.kept?.filter((item) => item.reason.startsWith(COULD_NOT_CHECK)).length ?? 0,
+  );
   const GIB = 1073741824;
   const IDLE_DAY_CHOICES = [7, 14, 30, 90];
   const CLONE_CHOICES = [2, 4, 8, 16];
@@ -45,82 +64,180 @@
   const budget = $derived(draft ? cloneBudgetOf(draft) : null);
   /** The saved policy turns a scope on, but nobody has inspected it yet: no run uses it. */
   const scheduleWait = $derived(cleaner ? scheduledWaitNotice(cleaner) : null);
-  const scopesAwaitPreview = $derived(cleaner ? anyScopeOn(scopesOf(cleaner.config)) && !cleaner.scopes_previewed : false);
+  const scopesAwaitPreview = $derived(
+    cleaner ? anyScopeOn(scopesOf(cleaner.config)) && !cleaner.scopes_previewed : false,
+  );
   /** A saved value outside the presets stays selectable instead of silently reading as the first option. */
-  const withCurrent = (choices: number[], current: number) => (choices.includes(current) ? choices : [...choices, current].sort((a, b) => a - b));
+  const withCurrent = (choices: number[], current: number) =>
+    choices.includes(current) ? choices : [...choices, current].sort((a, b) => a - b);
   function setScope<K extends keyof ReclaimScopes>(key: K, value: ReclaimScopes[K]) {
     if (!draft) return;
-    draft.scopes = { ...scopesOf(draft), [key]: value }; edited();
+    draft.scopes = { ...scopesOf(draft), [key]: value };
+    edited();
   }
   function setBudget<K extends keyof CloneBudget>(key: K, value: CloneBudget[K]) {
     if (!draft) return;
-    draft.clone_budget = { ...cloneBudgetOf(draft), [key]: value }; edited();
+    draft.clone_budget = { ...cloneBudgetOf(draft), [key]: value };
+    edited();
   }
-  const paths = (text: string) => text.split("\n").map(p => p.trim()).filter(Boolean);
+  const paths = (text: string) =>
+    text
+      .split("\n")
+      .map((p) => p.trim())
+      .filter(Boolean);
 
   function accept(next: CleanerState, reset = false) {
     cleaner = next;
     if (!dirty || reset) {
-      draft = { ...next.config, roots: [...next.config.roots], exclusions: [...next.config.exclusions] };
-      rootsText = draft.roots.join("\n"); exclusionsText = draft.exclusions.join("\n"); longLivedText = (draft.long_lived_paths ?? []).join("\n"); dirty = false;
+      draft = {
+        ...next.config,
+        roots: [...next.config.roots],
+        exclusions: [...next.config.exclusions],
+      };
+      rootsText = draft.roots.join("\n");
+      exclusionsText = draft.exclusions.join("\n");
+      longLivedText = (draft.long_lived_paths ?? []).join("\n");
+      dirty = false;
     }
   }
   async function refresh() {
     if (loading) return;
-    const mine = epoch; loading = true;
+    const mine = epoch;
+    loading = true;
     try {
       const next = await invoke<CleanerState>("cmd_cleaner_state");
-      if (live && mine === epoch) { accept(next); refreshError = null; }
-    } catch (e) { if (live && mine === epoch) refreshError = formatError(e); }
-    finally { if (mine === epoch) loading = false; }
+      if (live && mine === epoch) {
+        accept(next);
+        refreshError = null;
+      }
+    } catch (e) {
+      if (live && mine === epoch) refreshError = formatError(e);
+    } finally {
+      if (mine === epoch) loading = false;
+    }
   }
-  function edited() { dirty = true; inventory = null; }
+  function edited() {
+    dirty = true;
+    inventory = null;
+  }
   async function reloadSaved() {
     if (busy) return;
-    const mine = epoch; busy = true; error = null;
-    try { const next = await invoke<CleanerState>("cmd_cleaner_state"); if (live && mine === epoch) { accept(next, true); notice = "Reloaded the saved policy. Unsaved edits were discarded."; } }
-    catch (e) { if (live && mine === epoch) error = formatError(e); }
-    finally { if (live && mine === epoch) busy = false; }
+    const mine = epoch;
+    busy = true;
+    error = null;
+    try {
+      const next = await invoke<CleanerState>("cmd_cleaner_state");
+      if (live && mine === epoch) {
+        accept(next, true);
+        notice = "Reloaded the saved policy. Unsaved edits were discarded.";
+      }
+    } catch (e) {
+      if (live && mine === epoch) error = formatError(e);
+    } finally {
+      if (live && mine === epoch) busy = false;
+    }
   }
   async function addRoot() {
-    try { const path = await invoke<string | null>("cmd_pick_folder"); if (path && live) { rootsText = [...new Set([...paths(rootsText), path])].join("\n"); edited(); } }
-    catch (e) { if (live) error = formatError(e); }
+    try {
+      const path = await invoke<string | null>("cmd_pick_folder");
+      if (path && live) {
+        rootsText = [...new Set([...paths(rootsText), path])].join("\n");
+        edited();
+      }
+    } catch (e) {
+      if (live) error = formatError(e);
+    }
   }
   async function save() {
     if (!draft || busy) return;
-    const mine = epoch; busy = true; error = null; notice = null;
-    const config = { ...draft, roots: paths(rootsText), exclusions: paths(exclusionsText), long_lived_paths: paths(longLivedText) };
-    if (config.enabled && config.next_run_at === 0) config.next_run_at = Math.floor(Date.now()/1000) + config.interval_hours * 3600;
+    const mine = epoch;
+    busy = true;
+    error = null;
+    notice = null;
+    const config = {
+      ...draft,
+      roots: paths(rootsText),
+      exclusions: paths(exclusionsText),
+      long_lived_paths: paths(longLivedText),
+    };
+    if (config.enabled && config.next_run_at === 0)
+      config.next_run_at = Math.floor(Date.now() / 1000) + config.interval_hours * 3600;
     try {
       const next = await invoke<CleanerState>("cmd_cleaner_save", { config });
-      if (live && mine === epoch) { accept(next, true); notice = "Policy saved. Changes stop any cleanup already in progress."; }
-    } catch (e) { if (live && mine === epoch) error = formatError(e); }
-    finally { if (live && mine === epoch) busy = false; }
+      if (live && mine === epoch) {
+        accept(next, true);
+        notice = "Policy saved. Changes stop any cleanup already in progress.";
+      }
+    } catch (e) {
+      if (live && mine === epoch) error = formatError(e);
+    } finally {
+      if (live && mine === epoch) busy = false;
+    }
   }
   async function inspect() {
     if (busy || inspecting || dirty) return;
-    const mine = epoch; inspecting = true; error = null;
-    try { const next = await invoke<CleanerInventory>("cmd_cleaner_scan"); if (live && mine === epoch) inventory = next; }
-    catch (e) { if (live && mine === epoch) error = formatError(e); }
-    finally { if (live && mine === epoch) inspecting = false; }
+    const mine = epoch;
+    inspecting = true;
+    error = null;
+    try {
+      const next = await invoke<CleanerInventory>("cmd_cleaner_scan");
+      if (live && mine === epoch) inventory = next;
+    } catch (e) {
+      if (live && mine === epoch) error = formatError(e);
+    } finally {
+      if (live && mine === epoch) inspecting = false;
+    }
   }
   async function run() {
     if (!cleaner || dirty || busy || cleaner.running || !cleanupAllowed(inventory)) return;
-    const mine = epoch; busy = true; error = null;
-    try { const next = await invoke<CleanerState>("cmd_cleaner_run", { revision: cleaner.config.revision }); if (live && mine === epoch) { accept(next); inventory = null; notice = "Cleanup started with the saved policy. Every target is inspected again before removal."; } }
-    catch (e) { if (live && mine === epoch) error = formatError(e); }
-    finally { if (live && mine === epoch) busy = false; }
+    const mine = epoch;
+    busy = true;
+    error = null;
+    try {
+      const next = await invoke<CleanerState>("cmd_cleaner_run", {
+        revision: cleaner.config.revision,
+      });
+      if (live && mine === epoch) {
+        accept(next);
+        inventory = null;
+        notice =
+          "Cleanup started with the saved policy. Every target is inspected again before removal.";
+      }
+    } catch (e) {
+      if (live && mine === epoch) error = formatError(e);
+    } finally {
+      if (live && mine === epoch) busy = false;
+    }
   }
   async function stop() {
-    const mine = epoch; error = null;
-    try { const next = await invoke<CleanerState>("cmd_cleaner_cancel"); if (live && mine === epoch) { accept(next); notice = "Cancellation requested. Removed entries cannot be restored."; } }
-    catch (e) { if (live && mine === epoch) error = formatError(e); }
+    const mine = epoch;
+    error = null;
+    try {
+      const next = await invoke<CleanerState>("cmd_cleaner_cancel");
+      if (live && mine === epoch) {
+        accept(next);
+        notice = "Cancellation requested. Removed entries cannot be restored.";
+      }
+    } catch (e) {
+      if (live && mine === epoch) error = formatError(e);
+    }
   }
   $effect(() => {
     if (!active) return;
-    live = true; epoch++; busy = false; inspecting = false; loading = false; void refresh();
-    const stopTimer = createAdaptiveTimer(() => { void refresh(); }, 3000);
-    return () => { live = false; epoch++; stopTimer(); };
+    live = true;
+    epoch++;
+    busy = false;
+    inspecting = false;
+    loading = false;
+    void refresh();
+    const stopTimer = createAdaptiveTimer(() => {
+      void refresh();
+    }, 3000);
+    return () => {
+      live = false;
+      epoch++;
+      stopTimer();
+    };
   });
 </script>
 

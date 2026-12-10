@@ -21,7 +21,13 @@ import {
   type SharedContextKind,
 } from "./sharedContext";
 import { childTabs, closeThreadChildren } from "./childTabs.svelte";
-import { maviClient, onMaviEvents, onMaviStatus, type MaviModeId, type StartRequest } from "./client";
+import {
+  maviClient,
+  onMaviEvents,
+  onMaviStatus,
+  type MaviModeId,
+  type StartRequest,
+} from "./client";
 import {
   readThreadRecords,
   threadStatus,
@@ -46,7 +52,16 @@ const MAX_CLIENT_TRANSCRIPT_CHARS = 24_000;
 
 function toolPrimaryArg(tool: ToolItem): string | null {
   const input = tool.input;
-  for (const key of ["file_path", "notebook_path", "path", "command", "pattern", "description", "url", "query"]) {
+  for (const key of [
+    "file_path",
+    "notebook_path",
+    "path",
+    "command",
+    "pattern",
+    "description",
+    "url",
+    "query",
+  ]) {
     const value = input[key];
     if (typeof value === "string" && value.trim()) {
       const compact = value.trim().replace(/\s+/g, " ");
@@ -82,12 +97,15 @@ export function buildClientTranscript(timeline: ThreadState | null | undefined):
       if (text) line = `Assistant: ${text.length > 2000 ? `${text.slice(0, 1999)}…` : text}`;
     } else if (item.kind === "tool") {
       const arg = toolPrimaryArg(item);
-      line = arg ? `Tool ${item.name} (${item.status}): ${arg}` : `Tool ${item.name} (${item.status})`;
+      line = arg
+        ? `Tool ${item.name} (${item.status}): ${arg}`
+        : `Tool ${item.name} (${item.status})`;
     } else if (item.kind === "turn_end") {
       if (item.summary?.detail || item.summary?.needsAction) {
         const parts = [`Turn summary [${item.summary.category || (item.ok ? "ok" : "failed")}]`];
         if (item.summary.detail) parts.push(item.summary.detail.trim());
-        if (item.summary.needsAction) parts.push(`(needs action: ${item.summary.needsAction.trim()})`);
+        if (item.summary.needsAction)
+          parts.push(`(needs action: ${item.summary.needsAction.trim()})`);
         line = parts.join(": ");
       } else if (!item.ok) {
         line = `Turn ${item.turn} ended (${item.subtype})`;
@@ -152,7 +170,10 @@ function newPaneId(): string {
 }
 
 /** The pane layout kept across a restart: which thread each column showed, and the focused one. */
-function readPanes(store: Storage | null, known: ReadonlySet<string>): { keys: (string | null)[]; focused: number } | null {
+function readPanes(
+  store: Storage | null,
+  known: ReadonlySet<string>,
+): { keys: (string | null)[]; focused: number } | null {
   try {
     const raw = store?.getItem(PANES_KEY);
     const value: unknown = raw ? JSON.parse(raw) : null;
@@ -170,7 +191,13 @@ function readPanes(store: Storage | null, known: ReadonlySet<string>): { keys: (
         out.push(null);
       }
     }
-    const index = typeof focused === "number" && Number.isInteger(focused) && focused >= 0 && focused < out.length ? focused : 0;
+    const index =
+      typeof focused === "number" &&
+      Number.isInteger(focused) &&
+      focused >= 0 &&
+      focused < out.length
+        ? focused
+        : 0;
     return { keys: out, focused: index };
   } catch {
     return null;
@@ -289,7 +316,12 @@ class MaviStore {
   }
 
   status(record: ThreadRecord): ThreadStatus {
-    return threadStatus(record, this.summaryOf(record), this.timelines[record.key] ?? null, this.isShown(record.key));
+    return threadStatus(
+      record,
+      this.summaryOf(record),
+      this.timelines[record.key] ?? null,
+      this.isShown(record.key),
+    );
   }
 
   /** The focused pane's thread: what the rail marks as open and the changes column follows. */
@@ -316,7 +348,10 @@ class MaviStore {
 
   #persistPanes(): void {
     const keys = this.panes.map((p) => p.key);
-    const focused = Math.max(0, this.panes.findIndex((p) => p.id === this.focusedPaneId));
+    const focused = Math.max(
+      0,
+      this.panes.findIndex((p) => p.id === this.focusedPaneId),
+    );
     try {
       storage()?.setItem(PANES_KEY, JSON.stringify({ keys, focused }));
     } catch {
@@ -331,7 +366,8 @@ class MaviStore {
    */
   #place(key: string, paneId?: string): void {
     const shown = this.paneShowing(key);
-    const pane = shown ?? (paneId ? this.panes.find((p) => p.id === paneId) : undefined) ?? this.focusedPane;
+    const pane =
+      shown ?? (paneId ? this.panes.find((p) => p.id === paneId) : undefined) ?? this.focusedPane;
     pane.key = key;
     this.focusedPaneId = pane.id;
     this.#persistPanes();
@@ -375,7 +411,8 @@ class MaviStore {
     }
     const remaining = this.panes.filter((p) => p.id !== paneId);
     this.panes = remaining;
-    if (this.focusedPaneId === paneId) this.focusedPaneId = remaining[Math.min(index, remaining.length - 1)]!.id;
+    if (this.focusedPaneId === paneId)
+      this.focusedPaneId = remaining[Math.min(index, remaining.length - 1)]!.id;
     this.#persistPanes();
   }
 
@@ -556,7 +593,8 @@ class MaviStore {
       if (!this.record(record.key)) return;
       this.timelines[record.key] = timeline;
       const live = this.timelines[record.key]!;
-      for (const entry of replay.entries) applyLine(live, entry.line, entry.seq, entry.at_ms ?? null);
+      for (const entry of replay.entries)
+        applyLine(live, entry.line, entry.seq, entry.at_ms ?? null);
       this.#onSummary(replay.summary);
     } catch (error) {
       if (!this.record(record.key)) return;
@@ -567,7 +605,8 @@ class MaviStore {
       const buffered = this.#buffer.get(record.key) ?? [];
       this.#buffer.delete(record.key);
       const live = this.timelines[record.key];
-      if (live) for (const entry of buffered) applyLine(live, entry.line, entry.seq, entry.at_ms ?? null);
+      if (live)
+        for (const entry of buffered) applyLine(live, entry.line, entry.seq, entry.at_ms ?? null);
     }
   }
 
@@ -674,7 +713,11 @@ class MaviStore {
     title?: string;
   }): Promise<string> {
     const paneId = this.focusedPaneId;
-    const request: StartRequest = { repoPath: options.root, mode: options.mode, resume: options.conversationId };
+    const request: StartRequest = {
+      repoPath: options.root,
+      mode: options.mode,
+      resume: options.conversationId,
+    };
     if (options.acknowledged) request.acknowledged = true;
     // A thread this conversation already had keeps its key (and its tabs);
     // otherwise the key minted here becomes the new thread's.
@@ -739,7 +782,11 @@ class MaviStore {
   }
 
   /** Sends now when the agent is between turns, otherwise queues. */
-  async send(key: string, text: string, attachments?: readonly MaviAttachmentDraft[]): Promise<void> {
+  async send(
+    key: string,
+    text: string,
+    attachments?: readonly MaviAttachmentDraft[],
+  ): Promise<void> {
     const record = this.record(key);
     if (!record?.sessionId) throw new Error("Resume this thread before sending.");
     const items = [...(attachments ?? [])];
@@ -782,11 +829,13 @@ class MaviStore {
     toKey: string,
     kind?: SharedContextKind,
   ): Promise<{ ok: true; context: SharedContext } | { ok: false; reason: string }> {
-    if (fromKey === toKey) return { ok: false, reason: "A thread cannot share context with itself." };
+    if (fromKey === toKey)
+      return { ok: false, reason: "A thread cannot share context with itself." };
     const from = this.record(fromKey);
     if (!from) return { ok: false, reason: "That thread is gone." };
     if (!this.record(toKey)) return { ok: false, reason: "The thread to share into is gone." };
-    const chosen: SharedContextKind = kind ?? (from.workSummary?.text.trim() ? "summary" : "transcript");
+    const chosen: SharedContextKind =
+      kind ?? (from.workSummary?.text.trim() ? "summary" : "transcript");
     let text: string;
     if (chosen === "summary") {
       text = from.workSummary?.text ?? "";
@@ -795,11 +844,15 @@ class MaviStore {
       // A thread never opened this run has no timeline: replay it first.
       await this.#ensureLoaded(from);
       text = buildClientTranscript(this.timelines[fromKey]);
-      if (!text.trim()) return { ok: false, reason: `“${from.title}” has no conversation to share yet.` };
+      if (!text.trim())
+        return { ok: false, reason: `“${from.title}” has no conversation to share yet.` };
     }
     const others = (this.sharedContext[toKey] ?? []).filter((c) => c.fromKey !== fromKey);
     if (others.length >= MAX_SHARED_CONTEXTS) {
-      return { ok: false, reason: `At most ${MAX_SHARED_CONTEXTS} shares can wait for one message; remove one first.` };
+      return {
+        ok: false,
+        reason: `At most ${MAX_SHARED_CONTEXTS} shares can wait for one message; remove one first.`,
+      };
     }
     const context: SharedContext = {
       id: newKey(),
@@ -811,7 +864,11 @@ class MaviStore {
     };
     const next = [...others, context];
     if (sharedContextBytes(next) > MAX_SHARED_BYTES) {
-      return { ok: false, reason: "That would make the message too large for the agent; remove a share or share a work summary instead." };
+      return {
+        ok: false,
+        reason:
+          "That would make the message too large for the agent; remove a share or share a work summary instead.",
+      };
     }
     this.sharedContext[toKey] = next;
     return { ok: true, context };
@@ -868,7 +925,12 @@ class MaviStore {
     }
   }
 
-  async answer(key: string, requestId: string, decision: "allow" | "deny", message?: string): Promise<void> {
+  async answer(
+    key: string,
+    requestId: string,
+    decision: "allow" | "deny",
+    message?: string,
+  ): Promise<void> {
     const record = this.record(key);
     if (!record?.sessionId) return;
     await maviClient.answer(record.sessionId, requestId, decision, message);
@@ -883,11 +945,18 @@ class MaviStore {
     if (live && record.sessionId) {
       const updated = await maviClient.setMode(record.sessionId, mode, acknowledged);
       const existing = this.summaries[updated.id];
-      if (!existing || (existing.phase !== "ended" && updated.last_activity_ms >= existing.last_activity_ms)) {
+      if (
+        !existing ||
+        (existing.phase !== "ended" && updated.last_activity_ms >= existing.last_activity_ms)
+      ) {
         this.summaries[updated.id] = updated;
       }
       const current = this.record(key);
-      if (current && current.sessionId === updated.id && this.summaries[updated.id]?.phase !== "ended") {
+      if (
+        current &&
+        current.sessionId === updated.id &&
+        this.summaries[updated.id]?.phase !== "ended"
+      ) {
         current.mode = updated.mode;
         this.#persist();
       }
@@ -972,7 +1041,8 @@ class MaviStore {
 
   forget(key: string): void {
     const record = this.record(key);
-    if (record?.sessionId && this.summaries[record.sessionId]?.phase !== "ended") void maviClient.stop(record.sessionId);
+    if (record?.sessionId && this.summaries[record.sessionId]?.phase !== "ended")
+      void maviClient.stop(record.sessionId);
     // Forgetting a thread ends its terminal tabs too; a stop or interrupt does not.
     if (record) {
       childTabs.forget(key);
@@ -1017,7 +1087,9 @@ class MaviStore {
       id: `moved:${record.movedToTerminalAt ?? Date.now()}:${moved ? 1 : 0}`,
       turn: timeline.turn,
       tone: "info",
-      text: moved ? "Moved to a Claude Code tab in the terminal dock; the agent here ends." : "The move to the terminal did not happen; the conversation stays here.",
+      text: moved
+        ? "Moved to a Claude Code tab in the terminal dock; the agent here ends."
+        : "The move to the terminal did not happen; the conversation stays here.",
     });
   }
 
@@ -1088,7 +1160,8 @@ class MaviStore {
       const summary = this.summaryOf(record);
       if (!summary || summary.phase === "ended") continue;
       const working = summary.phase === "working" || summary.phase === "approval";
-      for (const path of summary.touched) out.push({ path, key: record.key, title: record.title, working });
+      for (const path of summary.touched)
+        out.push({ path, key: record.key, title: record.title, working });
     }
     return out;
   }

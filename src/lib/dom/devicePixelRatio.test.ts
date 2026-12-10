@@ -9,8 +9,12 @@ function fakeWindow(initial = 1) {
   const matchMedia = (query: string) => {
     queries.push(query);
     return {
-      addEventListener: (_type: string, listener: () => void) => { live.add(listener); },
-      removeEventListener: (_type: string, listener: () => void) => { live.delete(listener); },
+      addEventListener: (_type: string, listener: () => void) => {
+        live.add(listener);
+      },
+      removeEventListener: (_type: string, listener: () => void) => {
+        live.delete(listener);
+      },
     };
   };
   const move = (ratio: number) => {
@@ -18,7 +22,12 @@ function fakeWindow(initial = 1) {
     // The old query stops matching: its listeners fire once.
     for (const listener of [...live]) listener();
   };
-  return { win: Object.assign(win, { matchMedia }) as unknown as PixelRatioWindow, move, queries, listeners: () => live.size };
+  return {
+    win: Object.assign(win, { matchMedia }) as unknown as PixelRatioWindow,
+    move,
+    queries,
+    listeners: () => live.size,
+  };
 }
 
 describe("watchDevicePixelRatio", () => {
@@ -37,7 +46,12 @@ describe("watchDevicePixelRatio", () => {
     w.move(1.5);
     w.move(1);
     expect(seen).toEqual([2, 1.5, 1]);
-    expect(w.queries).toEqual(["(resolution: 1dppx)", "(resolution: 2dppx)", "(resolution: 1.5dppx)", "(resolution: 1dppx)"]);
+    expect(w.queries).toEqual([
+      "(resolution: 1dppx)",
+      "(resolution: 2dppx)",
+      "(resolution: 1.5dppx)",
+      "(resolution: 1dppx)",
+    ]);
     expect(w.listeners()).toBe(1);
   });
 
@@ -55,6 +69,8 @@ describe("watchDevicePixelRatio", () => {
 
   it("does nothing, and says nothing, without a window or without matchMedia", () => {
     expect(() => watchDevicePixelRatio(() => {}, undefined)()).not.toThrow();
-    expect(() => watchDevicePixelRatio(() => {}, { devicePixelRatio: 1 } as unknown as PixelRatioWindow)()).not.toThrow();
+    expect(() =>
+      watchDevicePixelRatio(() => {}, { devicePixelRatio: 1 } as unknown as PixelRatioWindow)(),
+    ).not.toThrow();
   });
 });

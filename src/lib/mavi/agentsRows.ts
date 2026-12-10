@@ -15,7 +15,13 @@
  */
 import type { AgentFilter } from "../agents/plane";
 import type { MaviSummary } from "./types";
-import { STATUS_LABEL, STATUS_PRIORITY, targetLabel, type ThreadRecord, type ThreadStatus } from "./threads";
+import {
+  STATUS_LABEL,
+  STATUS_PRIORITY,
+  targetLabel,
+  type ThreadRecord,
+  type ThreadStatus,
+} from "./threads";
 
 export interface MaviAgentRow {
   readonly key: string;
@@ -57,7 +63,11 @@ export function maviAgentRows(
   records: readonly ThreadRecord[],
   summaryOf: (record: ThreadRecord) => Pick<MaviSummary, "phase" | "touched"> | null,
   statusOf: (record: ThreadRecord) => ThreadStatus,
-  options: { filter: AgentFilter; scope: string | null; sameRepo: (a: string, b: string) => boolean },
+  options: {
+    filter: AgentFilter;
+    scope: string | null;
+    sameRepo: (a: string, b: string) => boolean;
+  },
 ): MaviAgentRow[] {
   const rows: MaviAgentRow[] = [];
   for (const record of records) {
@@ -86,7 +96,9 @@ export function maviAgentRows(
     });
   }
   return rows.sort(
-    (a, b) => STATUS_PRIORITY.indexOf(a.status) - STATUS_PRIORITY.indexOf(b.status) || b.lastActivityAt - a.lastActivityAt,
+    (a, b) =>
+      STATUS_PRIORITY.indexOf(a.status) - STATUS_PRIORITY.indexOf(b.status) ||
+      b.lastActivityAt - a.lastActivityAt,
   );
 }
 

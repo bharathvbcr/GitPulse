@@ -1,6 +1,16 @@
 <script lang="ts">
   import { onMount } from "svelte";
-  import { Award, Copy, Download, GitBranch, Play, Plus, RefreshCw, Trophy, Workflow } from "@lucide/svelte";
+  import {
+    Award,
+    Copy,
+    Download,
+    GitBranch,
+    Play,
+    Plus,
+    RefreshCw,
+    Trophy,
+    Workflow,
+  } from "@lucide/svelte";
   import {
     computeCampaignDagLayers,
     createCampaign,
@@ -35,8 +45,22 @@
   let campTitle = $state("");
   let campMaxParallel = $state(2);
   let draftNodes = $state<CampaignNodeSpec[]>([
-    { id: "impl", title: "Implement change", task_id: null, depends_on: [], launcher: "claude", role: "author" },
-    { id: "verify", title: "Adversarial review", task_id: null, depends_on: ["impl"], launcher: "codex", role: "verifier" },
+    {
+      id: "impl",
+      title: "Implement change",
+      task_id: null,
+      depends_on: [],
+      launcher: "claude",
+      role: "author",
+    },
+    {
+      id: "verify",
+      title: "Adversarial review",
+      task_id: null,
+      depends_on: ["impl"],
+      launcher: "codex",
+      role: "verifier",
+    },
   ]);
 
   // Best-of-N race creator state
@@ -98,7 +122,12 @@
     error = null;
     notice = null;
     try {
-      const created = await createCampaign(repo, campTitle.trim(), Math.max(1, campMaxParallel), draftNodes);
+      const created = await createCampaign(
+        repo,
+        campTitle.trim(),
+        Math.max(1, campMaxParallel),
+        draftNodes,
+      );
       campaigns = [created, ...campaigns];
       campTitle = "";
       notice = `Launched campaign "${created.title}" (${created.nodes.length} nodes).`;
@@ -126,7 +155,10 @@
 
   function addCandidateSpec() {
     const n = raceCandidates.length + 1;
-    raceCandidates = [...raceCandidates, { label: `Candidate ${n}`, provider: "claude", model: null }];
+    raceCandidates = [
+      ...raceCandidates,
+      { label: `Candidate ${n}`, provider: "claude", model: null },
+    ];
   }
 
   async function handleStartRace(event: SubmitEvent) {
@@ -137,7 +169,12 @@
     error = null;
     notice = null;
     try {
-      const created = await startBestOfNRace(repo, raceTitle.trim(), racePrompt.trim(), raceCandidates);
+      const created = await startBestOfNRace(
+        repo,
+        raceTitle.trim(),
+        racePrompt.trim(),
+        raceCandidates,
+      );
       races = [created, ...races];
       raceTitle = "";
       racePrompt = "";

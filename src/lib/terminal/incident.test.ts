@@ -50,15 +50,19 @@ function hostTabs(
 }
 
 /** A transcript check answering `state(i)` for the conversation `uuid(i)`; found for every one by default. */
-function transcripts(state: (i: number) => TranscriptState = () => "found"): TranscriptCheck & { asked: string[][] } {
+function transcripts(
+  state: (i: number) => TranscriptState = () => "found",
+): TranscriptCheck & { asked: string[][] } {
   const asked: string[][] = [];
   const check = async (ids: string[]) => {
     asked.push(ids);
-    return new Map(ids.map((id) => {
-      const i = Number(id.slice(-12));
-      const answer = state(i);
-      return [id, { state: answer, reason: answer === "unknown" ? "denied" : null }] as const;
-    }));
+    return new Map(
+      ids.map((id) => {
+        const i = Number(id.slice(-12));
+        const answer = state(i);
+        return [id, { state: answer, reason: answer === "unknown" ? "denied" : null }] as const;
+      }),
+    );
   };
   return Object.assign(check, { asked });
 }
@@ -78,7 +82,14 @@ function controller(parts: ReturnType<typeof hostTabs>, check: TranscriptCheck =
   return { c, notices, done, failed };
 }
 
-const report = (r: Partial<ResumeReport>): ResumeReport => ({ offered: 0, started: 0, deferred: 0, failed: 0, missing: 0, ...r });
+const report = (r: Partial<ResumeReport>): ResumeReport => ({
+  offered: 0,
+  started: 0,
+  deferred: 0,
+  failed: 0,
+  missing: 0,
+  ...r,
+});
 
 describe("parseIncident", () => {
   it("reads the exact payload the backend emits", () => {
@@ -117,7 +128,10 @@ describe("parseIncident", () => {
   it("keeps every session id the backend may send", () => {
     // Lockstep with the recorder: a smaller cap here silently drops sessions
     // the backend listed, and Resume N never offers them.
-    const source = readFileSync(new URL("../../../src-tauri/src/terminal/incident.rs", import.meta.url), "utf8");
+    const source = readFileSync(
+      new URL("../../../src-tauri/src/terminal/incident.rs", import.meta.url),
+      "utf8",
+    );
     const backend = /pub const MAX_MEMBERS: usize = (\d+);/.exec(source);
     expect(backend, "MAX_MEMBERS not found in incident.rs").not.toBeNull();
     expect(MAX_INCIDENT_SESSIONS).toBe(Number(backend?.[1]));
@@ -141,7 +155,11 @@ describe("planIncident", () => {
   // S2-06: offered only when Claude Code saved it; unknown is said apart, absent never offered.
   it("offers only conversations whose transcript was found, and counts unknown apart from absent", async () => {
     const { store } = hostTabs(3);
-    const plan = await planIncident(incident(), store, transcripts((i) => (i === 1 ? "found" : i === 2 ? "absent" : "unknown")));
+    const plan = await planIncident(
+      incident(),
+      store,
+      transcripts((i) => (i === 1 ? "found" : i === 2 ? "absent" : "unknown")),
+    );
     expect(plan.resumable).toEqual([{ terminalId: "term-1", sessionId: uuid(1) }]);
     expect(plan.skipped).toBe(1);
     expect(plan.unknown).toBe(1);
@@ -150,7 +168,11 @@ describe("planIncident", () => {
   it("an incident naming sessions this page never hosted resumes nothing, and checks nothing", async () => {
     const store = createHostedClaudeStore(null);
     const check = transcripts();
-    expect(await planIncident(incident(), store, check)).toEqual({ resumable: [], unknown: 0, skipped: 3 });
+    expect(await planIncident(incident(), store, check)).toEqual({
+      resumable: [],
+      unknown: 0,
+      skipped: 3,
+    });
     expect(check.asked).toEqual([]);
   });
 
@@ -158,7 +180,11 @@ describe("planIncident", () => {
     const store = createHostedClaudeStore(null);
     store.begin({ sessionId: uuid(1), repoPath: "/r", startDir: null, mode: null, startedAt: 1 });
     store.bind(uuid(1), "term-1");
-    const plan = await planIncident(incident({ session_ids: ["term-1", "term-1"] }), store, transcripts());
+    const plan = await planIncident(
+      incident({ session_ids: ["term-1", "term-1"] }),
+      store,
+      transcripts(),
+    );
     expect(plan.resumable).toHaveLength(1);
   });
 });
@@ -174,14 +200,21 @@ describe("the incident controller", () => {
   });
 
   it("says when conversations could not be checked, and does not offer them", async () => {
-    const { c, notices } = controller(hostTabs(3), transcripts((i) => (i === 3 ? "unknown" : "found")));
+    const { c, notices } = controller(
+      hostTabs(3),
+      transcripts((i) => (i === 3 ? "unknown" : "found")),
+    );
     await c.handle(incident());
     expect(notices[0].action?.label).toBe("Resume 2");
     expect(notices[0].message).toContain("1 more couldn't be checked for a saved conversation");
   });
 
   it("says sender unknown rather than guessing, and offers nothing when nothing can resume", async () => {
-    const { c, notices } = controller({ store: createHostedClaudeStore(null), resumers: createResumers(), relaunched: [] });
+    const { c, notices } = controller({
+      store: createHostedClaudeStore(null),
+      resumers: createResumers(),
+      relaunched: [],
+    });
     await c.handle(incident({ sender: null, sender_note: "sender unknown" }));
     expect(notices[0].action).toBeNull();
     expect(notices[0].message).toContain("sender unknown");
@@ -190,7 +223,11 @@ describe("the incident controller", () => {
 
   it("a repeated event for one incident is offered once, even while the first is being checked", async () => {
     const { c, notices } = controller(hostTabs(3));
-    await Promise.all([c.handle(incident()), c.handle(incident()), c.handle(incident({ session_ids: ["term-1"] }))]);
+    await Promise.all([
+      c.handle(incident()),
+      c.handle(incident()),
+      c.handle(incident({ session_ids: ["term-1"] })),
+    ]);
     expect(notices).toHaveLength(1);
   });
 
@@ -230,7 +267,9 @@ describe("the incident controller", () => {
 
   // S2-04: only a process that started counts as resumed.
   it("a relaunch that failed or waits for a slot is never counted as resumed", async () => {
-    const parts = hostTabs(4, { outcome: (i) => (i === 2 ? "failed" : i === 3 ? "deferred" : "started") });
+    const parts = hostTabs(4, {
+      outcome: (i) => (i === 2 ? "failed" : i === 3 ? "deferred" : "started"),
+    });
     const { c, notices, failed, done } = controller(parts);
     await c.handle(incident({ session_ids: ["term-1", "term-2", "term-3", "term-4"] }));
     await notices[0].action?.onClick();
@@ -274,7 +313,9 @@ describe("the incident controller", () => {
   it("describes a single session without a plural", async () => {
     const store = createHostedClaudeStore(null);
     const one = incident({ session_ids: ["term-1"] });
-    expect(describeIncident(one, await planIncident(one, store, transcripts()))).toContain("1 terminal session ended");
+    expect(describeIncident(one, await planIncident(one, store, transcripts()))).toContain(
+      "1 terminal session ended",
+    );
   });
 });
 
@@ -284,11 +325,15 @@ describe("what taking the offer did, in words", () => {
   });
 
   it("names each kind of outcome instead of blaming a missing tab", () => {
-    const line = describeResumeReport(report({ offered: 5, started: 1, deferred: 2, failed: 1, missing: 1 }));
+    const line = describeResumeReport(
+      report({ offered: 5, started: 1, deferred: 2, failed: 1, missing: 1 }),
+    );
     expect(line).toBe(
       "Resumed 1 of 5 Claude conversations: 2 waiting for a free terminal slot (each starts when one frees); " +
         "1 couldn't start (each tab says why); 1 no longer had a tab to resume in.",
     );
-    expect(describeResumeReport(report({ offered: 2, failed: 2 }))).toBe("Resumed 0 of 2 Claude conversations: 2 couldn't start (each tab says why).");
+    expect(describeResumeReport(report({ offered: 2, failed: 2 }))).toBe(
+      "Resumed 0 of 2 Claude conversations: 2 couldn't start (each tab says why).",
+    );
   });
 });

@@ -51,7 +51,8 @@ export function parsePriority(raw: unknown): Priority | null {
   if (plain) return Number(plain[1]) as Priority;
   if (text in NAMES) return NAMES[text];
   const brief = /^([0-3]) \(([a-z]+)\)$/.exec(text);
-  if (brief && brief[2] in NAMES && NAMES[brief[2]] === Number(brief[1])) return Number(brief[1]) as Priority;
+  if (brief && brief[2] in NAMES && NAMES[brief[2]] === Number(brief[1]))
+    return Number(brief[1]) as Priority;
   return null;
 }
 

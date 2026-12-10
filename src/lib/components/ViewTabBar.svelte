@@ -123,7 +123,8 @@
    * back here (`ViewSectionTabs`' `onExitUp`).
    */
   function onKeydown(event: KeyboardEvent) {
-    if (!(event.target instanceof HTMLElement) || !event.target.hasAttribute("data-view-button")) return;
+    if (!(event.target instanceof HTMLElement) || !event.target.hasAttribute("data-view-button"))
+      return;
     if (event.key === "ArrowDown") {
       event.preventDefault();
       sectionTabs?.focusActive();
@@ -207,9 +208,12 @@
       return;
     }
     if (event.key !== "ArrowDown" && event.key !== "ArrowUp") return;
-    const items = [...(event.currentTarget as HTMLElement).querySelectorAll<HTMLElement>(".gp-view-flyout-item")];
+    const items = [
+      ...(event.currentTarget as HTMLElement).querySelectorAll<HTMLElement>(".gp-view-flyout-item"),
+    ];
     const at = items.indexOf(document.activeElement as HTMLElement);
-    const next = event.key === "ArrowDown" ? (at + 1) % items.length : (at - 1 + items.length) % items.length;
+    const next =
+      event.key === "ArrowDown" ? (at + 1) % items.length : (at - 1 + items.length) % items.length;
     event.preventDefault();
     items[next]?.focus();
   }

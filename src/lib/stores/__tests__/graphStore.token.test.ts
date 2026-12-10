@@ -175,13 +175,18 @@ describe("graphStore revision token", () => {
 
   it("keeps the rows held on a refs-only answer, takes the new refs and token, and counts what it decoded", async () => {
     const { invoke, calls } = backend((n) =>
-      n === 1 ? full("a", "t1") : n === 2 ? refsOnly("t2", ["main", "side"]) : unchanged("t2")
+      n === 1 ? full("a", "t1") : n === 2 ? refsOnly("t2", ["main", "side"]) : unchanged("t2"),
     );
     const store = createGraphStore({ invoke });
     store.showRepo("/r/a");
     await store.loadGraph("/r/a");
     const rows = get(store).rows;
-    expect(store.decodeCounters()).toMatchObject({ answers: 1, full: 1, rowsDecoded: 1, refsDecoded: 0 });
+    expect(store.decodeCounters()).toMatchObject({
+      answers: 1,
+      full: 1,
+      rowsDecoded: 1,
+      refsDecoded: 0,
+    });
 
     await store.loadGraph("/r/a");
 
@@ -206,7 +211,7 @@ describe("graphStore revision token", () => {
   it("a refs-only answer that carries no token drops the held one, so the next reload is a full read", async () => {
     const answer = { ...refsOnly("x", ["main"]), graph_token: null };
     const { invoke, calls } = backend((n) =>
-      n === 1 ? full("a", "t1") : n === 2 ? answer : full("a", "t3")
+      n === 1 ? full("a", "t1") : n === 2 ? answer : full("a", "t3"),
     );
     const store = createGraphStore({ invoke });
     store.showRepo("/r/a");
@@ -225,7 +230,7 @@ describe("graphStore revision token", () => {
 
   it("asks again without a token when a refs-only answer arrives for a page it was not offered a token for", async () => {
     const { invoke, calls } = backend((n) =>
-      n === 1 ? full("a", "t1") : n === 2 ? refsOnly("t2", ["x"]) : full("b", "t3")
+      n === 1 ? full("a", "t1") : n === 2 ? refsOnly("t2", ["x"]) : full("b", "t3"),
     );
     const store = createGraphStore({ invoke });
     store.showRepo("/r/a");

@@ -42,11 +42,7 @@ export function previewCap(previewCount: number): number {
  * collapse that renders zero rows reads as "this repository has none of
  * these", which is the one thing a collapsed section must never say.
  */
-export function previewSlice<T>(
-  all: readonly T[],
-  expanded: boolean,
-  previewCount: number,
-): T[] {
+export function previewSlice<T>(all: readonly T[], expanded: boolean, previewCount: number): T[] {
   if (expanded) return [...all];
   return all.slice(0, previewCap(previewCount));
 }

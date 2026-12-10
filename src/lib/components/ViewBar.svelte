@@ -81,8 +81,10 @@
     });
   });
   const agentsLabel = $derived.by(() => {
-    if (agents.state === "unknown") return `Agents, ${agents.phrase.toLowerCase()}. ${agents.why} Open Agents for this repository`;
-    const live = agents.live > 0 ? `, ${plural(agents.live, "agent running", "agents running")}` : "";
+    if (agents.state === "unknown")
+      return `Agents, ${agents.phrase.toLowerCase()}. ${agents.why} Open Agents for this repository`;
+    const live =
+      agents.live > 0 ? `, ${plural(agents.live, "agent running", "agents running")}` : "";
     return agents.state === "attention"
       ? `Agents, ${agents.phrase.toLowerCase()}${live}`
       : `Agents${live}`;
@@ -131,7 +133,7 @@
   // The glance is its own chunk, loaded once the row is up: everything it
   // shows arrives after the first paint anyway, and the entry chunk has no
   // room for it (vite.config.ts MAX_PRODUCTION_CHUNK_BYTES).
-  let Glance = $state<(typeof import("./ViewBarGlance.svelte"))["default"] | null>(null);
+  let Glance = $state<typeof import("./ViewBarGlance.svelte")["default"] | null>(null);
   onMount(() => {
     import("./ViewBarGlance.svelte").then(
       (module) => {

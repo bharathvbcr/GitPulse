@@ -7,8 +7,7 @@ export type PortalTarget = string | HTMLElement;
  */
 export function resolvePortalTarget(target: PortalTarget): HTMLElement | null {
   if (typeof document === "undefined") return null;
-  const resolved =
-    typeof target === "string" ? document.querySelector(target) : target;
+  const resolved = typeof target === "string" ? document.querySelector(target) : target;
   return resolved instanceof HTMLElement ? resolved : null;
 }
 

@@ -14,32 +14,52 @@ import { createRepoStore, type InvokeFn } from "../stores/repoStore";
  * instead is each link of the chain: which stores the component's source binds,
  * and, on the real store, how often each of them notifies per publish.
  */
-const source = readFileSync(join(dirname(fileURLToPath(import.meta.url)), "StatusBar.svelte"), "utf8");
+const source = readFileSync(
+  join(dirname(fileURLToPath(import.meta.url)), "StatusBar.svelte"),
+  "utf8",
+);
 
 /** `const xStore = repoStore.x;` bindings: the field stores the component subscribes to. */
 function boundFieldStores(): Record<string, string> {
   const bound: Record<string, string> = {};
-  for (const match of source.matchAll(/const\s+(\w+)\s*=\s*repoStore\.(\w+)\s*;/g)) bound[match[2]] = match[1];
+  for (const match of source.matchAll(/const\s+(\w+)\s*=\s*repoStore\.(\w+)\s*;/g))
+    bound[match[2]] = match[1];
   return bound;
 }
 
 const status = (path: string, staged = false) => ({
-  path, status_code: "M", is_staged: staged, is_conflicted: false, additions: 1, deletions: 0,
+  path,
+  status_code: "M",
+  is_staged: staged,
+  is_conflicted: false,
+  additions: 1,
+  deletions: 0,
 });
 
 async function openedStore() {
   let statuses = [status("a.ts")];
   const invoke: InvokeFn = async (cmd, args) => {
     switch (cmd) {
-      case "cmd_resolve_repo": return { path: String(args?.repoPath), name: "r", is_bare: false } as never;
-      case "cmd_list_branches": return [] as never;
-      case "cmd_get_status": return statuses as never;
-      case "cmd_list_tags": return { tags: [], truncated: false } as never;
-      case "cmd_stash_list": return { entries: [], truncated: false } as never;
-      case "cmd_repo_operation": return null as never;
-      case "cmd_watch_repo": return String(args?.repoPath) as never;
-      case "cmd_unwatch_repo": case "cmd_note_tab_activated": case "cmd_set_recent_menu": return undefined as never;
-      default: throw new Error(`unexpected command ${cmd}`);
+      case "cmd_resolve_repo":
+        return { path: String(args?.repoPath), name: "r", is_bare: false } as never;
+      case "cmd_list_branches":
+        return [] as never;
+      case "cmd_get_status":
+        return statuses as never;
+      case "cmd_list_tags":
+        return { tags: [], truncated: false } as never;
+      case "cmd_stash_list":
+        return { entries: [], truncated: false } as never;
+      case "cmd_repo_operation":
+        return null as never;
+      case "cmd_watch_repo":
+        return String(args?.repoPath) as never;
+      case "cmd_unwatch_repo":
+      case "cmd_note_tab_activated":
+      case "cmd_set_recent_menu":
+        return undefined as never;
+      default:
+        throw new Error(`unexpected command ${cmd}`);
     }
   };
   const store = createRepoStore({
@@ -49,7 +69,12 @@ async function openedStore() {
     graph: { showRepo: () => {}, loadGraph: async () => {}, evict: () => {} },
   });
   await store.openRepo("/r/statusbar");
-  return { store, setStatuses: (next: ReturnType<typeof status>[]) => { statuses = next; } };
+  return {
+    store,
+    setStatuses: (next: ReturnType<typeof status>[]) => {
+      statuses = next;
+    },
+  };
 }
 
 describe("StatusBar subscribes through field stores", () => {
@@ -57,7 +82,17 @@ describe("StatusBar subscribes through field stores", () => {
     expect(source).not.toMatch(/\$repoStore\b/);
     const names = Object.keys(boundFieldStores()).sort();
     expect(names).toEqual(
-      ["branches", "conflictedCount", "currentBranch", "isLoading", "operation", "stagedCount", "statuses", "statusUnavailableSince", "watch"].sort(),
+      [
+        "branches",
+        "conflictedCount",
+        "currentBranch",
+        "isLoading",
+        "operation",
+        "stagedCount",
+        "statuses",
+        "statusUnavailableSince",
+        "watch",
+      ].sort(),
     );
   });
 

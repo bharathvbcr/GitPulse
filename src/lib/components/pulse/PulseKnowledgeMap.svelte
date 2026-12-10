@@ -43,7 +43,7 @@
     if (diffDays === 1) return "yesterday";
     if (diffDays < 30) return `${diffDays} days ago`;
     const months = Math.floor(diffDays / 30);
-    return `${months} ${months === 1 ? 'month' : 'months'} ago`;
+    return `${months} ${months === 1 ? "month" : "months"} ago`;
   }
 </script>
 

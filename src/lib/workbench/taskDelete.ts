@@ -37,12 +37,20 @@ export interface DeleteBatchResult {
   total: number;
 }
 
-const RETRYABLE_CODES = new Set(["transport_error", "worker_error", "store_error", "protocol_error"]);
+const RETRYABLE_CODES = new Set([
+  "transport_error",
+  "worker_error",
+  "store_error",
+  "protocol_error",
+]);
 
 export function displayTitle(title: unknown, cap = 80): string {
   if (typeof title !== "string") return "(untitled)";
-  // biome-ignore lint/suspicious/noControlCharactersInRegex: intentional control-character/ANSI pattern
-  const cleaned = title.replace(/[\u0000-\u001F\u007F]/g, " ").replace(/\s+/g, " ").trim();
+  const cleaned = title
+    // biome-ignore lint/suspicious/noControlCharactersInRegex: intentional control-character/ANSI pattern
+    .replace(/[\u0000-\u001F\u007F]/g, " ")
+    .replace(/\s+/g, " ")
+    .trim();
   if (!cleaned) return "(untitled)";
   if (!Number.isFinite(cap) || cap < 8) return cleaned.slice(0, 8);
   return cleaned.length > cap ? `${cleaned.slice(0, cap - 1)}…` : cleaned;
@@ -92,7 +100,8 @@ export function deleteConfirmCopy(tasks: readonly DeletableTask[]): {
   const extra = items.length - listed.length;
   if (extra > 0) listed.push(`• and ${extra} more`);
   const noun = items.length === 1 ? "task" : "tasks";
-  const heading = items.length === 1 ? `Delete “${items[0].title}”?` : `Delete ${items.length} tasks?`;
+  const heading =
+    items.length === 1 ? `Delete “${items[0].title}”?` : `Delete ${items.length} tasks?`;
   return {
     title: heading,
     message: [
@@ -106,11 +115,16 @@ export function deleteConfirmCopy(tasks: readonly DeletableTask[]): {
 
 export function deleteAttempt(task: DeletableTask, requestId: string): DeleteAttempt | null {
   if (!isTaskId(task.id) || !isRevision(task.revision)) return null;
-  if (typeof requestId !== "string" || requestId.length === 0 || requestId.length > 128) return null;
+  if (typeof requestId !== "string" || requestId.length === 0 || requestId.length > 128)
+    return null;
   return { id: task.id, request_id: requestId, expected_revision: task.revision };
 }
 
-export function classifyDeleteError(error: unknown): { code: string; message: string; retryable: boolean } {
+export function classifyDeleteError(error: unknown): {
+  code: string;
+  message: string;
+  retryable: boolean;
+} {
   const code = error instanceof WorkbenchError ? error.code : "transport_error";
   const message = explainError(error);
   if (code === "not_found") return { code, message, retryable: false };
@@ -127,9 +141,10 @@ export async function runBoundedSerial<T>(
   options: { limit?: number; cancelled?: () => boolean } = {},
 ): Promise<{ done: T[]; failed: { item: T; error: unknown }[]; skipped: T[] }> {
   const list = Array.isArray(items) ? items : [];
-  const cap = Number.isSafeInteger(options.limit) && (options.limit ?? 0) > 0
-    ? Math.min(options.limit as number, 10_000)
-    : MAX_DELETE_BATCH;
+  const cap =
+    Number.isSafeInteger(options.limit) && (options.limit ?? 0) > 0
+      ? Math.min(options.limit as number, 10_000)
+      : MAX_DELETE_BATCH;
   const skipped = list.slice(cap);
   const done: T[] = [];
   const failed: { item: T; error: unknown }[] = [];
@@ -146,7 +161,9 @@ export async function runBoundedSerial<T>(
 }
 
 function writeTimeout(ms: number | undefined): number {
-  return ms !== undefined && Number.isFinite(ms) && ms > 0 ? Math.min(ms, 120_000) : DELETE_ATTEMPT_TIMEOUT_MS;
+  return ms !== undefined && Number.isFinite(ms) && ms > 0
+    ? Math.min(ms, 120_000)
+    : DELETE_ATTEMPT_TIMEOUT_MS;
 }
 
 /**
@@ -174,21 +191,36 @@ export async function restoreTasks(
 /** Format a human-readable summary for a restore pass. */
 export function restoreSummary(result: DeleteBatchResult): string {
   const parts: string[] = [];
-  if (result.deleted.length) parts.push(`Restored ${result.deleted.length === 1 ? "1 task" : `${result.deleted.length} tasks`}.`);
+  if (result.deleted.length)
+    parts.push(
+      `Restored ${result.deleted.length === 1 ? "1 task" : `${result.deleted.length} tasks`}.`,
+    );
   if (result.failed.length) {
     const first = result.failed[0];
-    parts.push(result.failed.length > 1
-      ? `${result.failed.length} failed (${first.code}: ${first.message}).`
-      : `Couldn't restore “${first.title}” (${first.code}: ${first.message}).`);
+    parts.push(
+      result.failed.length > 1
+        ? `${result.failed.length} failed (${first.code}: ${first.message}).`
+        : `Couldn't restore “${first.title}” (${first.code}: ${first.message}).`,
+    );
   }
-  if (result.skipped > 0) parts.push(`Held ${result.skipped} more — restore again to continue (cap ${MAX_DELETE_BATCH} per pass).`);
+  if (result.skipped > 0)
+    parts.push(
+      `Held ${result.skipped} more — restore again to continue (cap ${MAX_DELETE_BATCH} per pass).`,
+    );
   return parts.length ? parts.join(" ") : "Nothing was restored.";
 }
 
 async function writeEach(
   tasks: readonly DeletableTask[],
   run: (attempt: DeleteAttempt) => Promise<void>,
-  options: { newID: () => string; limit?: number; cancelled?: () => boolean; timeout?: number; settled: (error: unknown) => boolean; timeoutMessage: string },
+  options: {
+    newID: () => string;
+    limit?: number;
+    cancelled?: () => boolean;
+    timeout?: number;
+    settled: (error: unknown) => boolean;
+    timeoutMessage: string;
+  },
 ): Promise<DeleteBatchResult> {
   const items = uniqueDeletable(tasks);
   const attempts = items
@@ -197,17 +229,26 @@ async function writeEach(
       return attempt ? { task, attempt } : null;
     })
     .filter((row): row is { task: DeletableTask; attempt: DeleteAttempt } => row !== null);
-  const exec = (attempt: DeleteAttempt) => bounded(run(attempt), writeTimeout(options.timeout), options.timeoutMessage ?? "Restore timed out. Try again to confirm its result.");
+  const exec = (attempt: DeleteAttempt) =>
+    bounded(
+      run(attempt),
+      writeTimeout(options.timeout),
+      options.timeoutMessage ?? "Restore timed out. Try again to confirm its result.",
+    );
 
-  const serial = await runBoundedSerial(attempts, async (row) => {
-    try {
-      await exec(row.attempt);
-    } catch (error) {
-      if (options.settled(error)) return;
-      if (!isRetryableDelete(error)) throw error;
-      await exec(row.attempt);
-    }
-  }, { limit: options.limit, cancelled: options.cancelled });
+  const serial = await runBoundedSerial(
+    attempts,
+    async (row) => {
+      try {
+        await exec(row.attempt);
+      } catch (error) {
+        if (options.settled(error)) return;
+        if (!isRetryableDelete(error)) throw error;
+        await exec(row.attempt);
+      }
+    },
+    { limit: options.limit, cancelled: options.cancelled },
+  );
 
   const failed: DeleteFailure[] = serial.failed.map((entry) => {
     const classified = classifyDeleteError(entry.error);
@@ -235,7 +276,10 @@ export function removeFromColumns(
 ): Partial<Record<TaskStatus, Page<TaskCard>>> {
   if (!(ids instanceof Set) || ids.size === 0) return columns;
   const next: Partial<Record<TaskStatus, Page<TaskCard>>> = {};
-  for (const [status, page] of Object.entries(columns) as [TaskStatus, Page<TaskCard> | undefined][]) {
+  for (const [status, page] of Object.entries(columns) as [
+    TaskStatus,
+    Page<TaskCard> | undefined,
+  ][]) {
     if (!page) continue;
     const items = page.items.filter((item) => !ids.has(item.id));
     const removed = page.items.length - items.length;

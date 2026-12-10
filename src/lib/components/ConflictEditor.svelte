@@ -1,9 +1,5 @@
 <script module lang="ts">
-  import type {
-    ConflictChunk,
-    ConflictDocument,
-    ConflictResolutionChoice,
-  } from "../diff/conflict";
+  import type { ConflictChunk, ConflictDocument, ConflictResolutionChoice } from "../diff/conflict";
 
   export interface ConflictCustomDraft {
     value: string;
@@ -29,23 +25,31 @@
 
   /** Choices are reusable only for an identical source document, including EOLs. */
   export function sameConflictSource(next: ConflictDocument, current: ConflictDocument): boolean {
-    const source = (doc: ConflictDocument) => JSON.stringify({
-      ...doc,
-      segments: doc.segments.map((segment) => segment.Conflict
-        ? { Conflict: { ...segment.Conflict, resolution: "Unresolved" } }
-        : segment),
-    });
+    const source = (doc: ConflictDocument) =>
+      JSON.stringify({
+        ...doc,
+        segments: doc.segments.map((segment) =>
+          segment.Conflict
+            ? { Conflict: { ...segment.Conflict, resolution: "Unresolved" } }
+            : segment,
+        ),
+      });
     return source(next) === source(current);
   }
 
   export function resolutionLabel(choice: ConflictResolutionChoice): string {
     if (typeof choice === "object") return choice.Custom === "" ? "Custom · empty" : "Custom";
     switch (choice) {
-      case "Unresolved": return "Needs resolution";
-      case "AcceptOurs": return "Current selected";
-      case "AcceptTheirs": return "Incoming selected";
-      case "AcceptBothOursFirst": return "Both · current first";
-      case "AcceptBothTheirsFirst": return "Both · incoming first";
+      case "Unresolved":
+        return "Needs resolution";
+      case "AcceptOurs":
+        return "Current selected";
+      case "AcceptTheirs":
+        return "Incoming selected";
+      case "AcceptBothOursFirst":
+        return "Both · current first";
+      case "AcceptBothTheirsFirst":
+        return "Both · incoming first";
     }
   }
 
@@ -91,7 +95,10 @@
    * chunk resolutions — so carry choices over only for identical source.
    * A different or externally changed file starts from its own parse untouched.
    */
-  export function adoptResolutions(next: ConflictDocument, current: ConflictDocument | null): ConflictDocument {
+  export function adoptResolutions(
+    next: ConflictDocument,
+    current: ConflictDocument | null,
+  ): ConflictDocument {
     if (!current || !sameConflictSource(next, current)) return next;
     const carried = new Map<number, ConflictResolutionChoice>();
     for (const seg of current.segments) {

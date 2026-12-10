@@ -32,7 +32,14 @@ function branch(name: string, current: boolean): BranchInfo {
 const NAMES = ["main", "one", "two", "three"];
 
 function fileStatus(path: string) {
-  return { path, status_code: "M", is_staged: false, is_conflicted: false, additions: 1, deletions: 0 };
+  return {
+    path,
+    status_code: "M",
+    is_staged: false,
+    is_conflicted: false,
+    additions: 1,
+    deletions: 0,
+  };
 }
 
 interface Gate {
@@ -56,7 +63,12 @@ function harness() {
     const path = String(args?.repoPath ?? "");
     switch (cmd) {
       case "cmd_resolve_repo":
-        return { path, name: path.split("/").pop(), is_bare: false, common_dir: `${path}/.git` } as never;
+        return {
+          path,
+          name: path.split("/").pop(),
+          is_bare: false,
+          common_dir: `${path}/.git`,
+        } as never;
       case "cmd_get_status": {
         const answer = state.statusAnswer;
         if (state.holdNextStatus) {
@@ -69,11 +81,16 @@ function harness() {
       }
       case "cmd_list_branches":
         return NAMES.map((name, i) => branch(name, i === 0)) as never;
-      case "cmd_list_tags": return { tags: [], truncated: false } as never;
-      case "cmd_stash_list": return { entries: [], truncated: false } as never;
-      case "cmd_repo_operation": return null as never;
-      case "cmd_last_fetch_at": return null as never;
-      case "cmd_watch_repo": return path as never;
+      case "cmd_list_tags":
+        return { tags: [], truncated: false } as never;
+      case "cmd_stash_list":
+        return { entries: [], truncated: false } as never;
+      case "cmd_repo_operation":
+        return null as never;
+      case "cmd_last_fetch_at":
+        return null as never;
+      case "cmd_watch_repo":
+        return path as never;
       case "cmd_branch_stats": {
         state.statsCalls.push(path);
         if (state.holdNextStats) {
@@ -105,7 +122,8 @@ function harness() {
           compute_failures: 0,
         } as never;
       }
-      default: return undefined as never;
+      default:
+        return undefined as never;
     }
   };
   const store = createRepoStore({
@@ -113,7 +131,12 @@ function harness() {
     storage: memoryStorage(),
     caseInsensitive: true,
     graph: { showRepo: () => {}, loadGraph: async () => {}, evict: () => {} },
-    filter: { subscribe: writable({ searchQuery: "", selectedBranch: null }).subscribe, setSearch: () => {}, selectBranch: () => {}, clear: () => {} },
+    filter: {
+      subscribe: writable({ searchQuery: "", selectedBranch: null }).subscribe,
+      setSearch: () => {},
+      selectBranch: () => {},
+      clear: () => {},
+    },
     terminals: { countFor: () => 0, hostedFor: () => 0 },
   });
   return { store, state };

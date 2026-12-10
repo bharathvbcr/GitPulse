@@ -65,7 +65,11 @@
     // word, and two controls reading "Add" in one row is a coin flip for a
     // reader and for anything looking one up by name.
     { value: "manual", label: "Manual", title: "Create this task from what you typed" },
-    { value: "assist", label: "Draft", title: "Create this task, then ask for a title and description to review" },
+    {
+      value: "assist",
+      label: "Draft",
+      title: "Create this task, then ask for a title and description to review",
+    },
   ];
 
   export function focus() {
@@ -97,16 +101,26 @@
 
   function tokenClass(kind: QuickAddTokenKind): string {
     switch (kind) {
-      case "priority": return "tok-priority";
-      case "label": return "tok-label";
-      case "owner": return "tok-owner";
-      case "kind": return "tok-kind";
-      case "repository": return "tok-repo";
-      case "due": return "tok-due";
-      case "separator": return "tok-sep";
-      case "description": return "tok-desc";
-      case "unknown": return "tok-unknown";
-      default: return "";
+      case "priority":
+        return "tok-priority";
+      case "label":
+        return "tok-label";
+      case "owner":
+        return "tok-owner";
+      case "kind":
+        return "tok-kind";
+      case "repository":
+        return "tok-repo";
+      case "due":
+        return "tok-due";
+      case "separator":
+        return "tok-sep";
+      case "description":
+        return "tok-desc";
+      case "unknown":
+        return "tok-unknown";
+      default:
+        return "";
     }
   }
 </script>

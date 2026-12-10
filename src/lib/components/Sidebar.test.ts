@@ -8,7 +8,7 @@ import { summarizeStatuses, type StatusLike } from "../files/fileStatus";
 
 const source = readFileSync(
   join(dirname(fileURLToPath(import.meta.url)), "Sidebar.svelte"),
-  "utf8"
+  "utf8",
 );
 
 describe("Sidebar", () => {
@@ -55,7 +55,7 @@ describe("Sidebar resize shell", () => {
     expect(source).toContain("aria-valuenow=");
     expect(source).toContain("aria-valuemin={SIDEBAR_MIN_WIDTH}");
     expect(source).toContain("aria-valuemax={SIDEBAR_MAX_WIDTH}");
-    expect(source).toContain("tabindex=\"0\"");
+    expect(source).toContain('tabindex="0"');
   });
 
   it("resizes via pointer capture and keyboard steps, resetting on double-click", () => {
@@ -68,12 +68,16 @@ describe("Sidebar resize shell", () => {
     // Double-click resets — but NOT within the post-drag suppression window:
     // a two-click fine-tune must never snap back to the default mid-gesture.
     expect(source).toContain("lastDragEndAt");
-    expect(source).toMatch(/ondblclick=\{\(\) => \{\s*if \(Date\.now\(\) - lastDragEndAt > 250\)\s*layoutStore\.setWidth\(SIDEBAR_DEFAULT_WIDTH\);/);
+    expect(source).toMatch(
+      /ondblclick=\{\(\) => \{\s*if \(Date\.now\(\) - lastDragEndAt > 250\)\s*layoutStore\.setWidth\(SIDEBAR_DEFAULT_WIDTH\);/,
+    );
   });
 
   it("drives width from the persisted layout store, not a hardcoded class", () => {
     expect(source).not.toContain("w-80 ");
-    expect(source).toMatch(/style="width:\{shownCollapsed \? SIDEBAR_COLLAPSED_WIDTH : \$layoutStore\.width\}px"/);
+    expect(source).toMatch(
+      /style="width:\{shownCollapsed \? SIDEBAR_COLLAPSED_WIDTH : \$layoutStore\.width\}px"/,
+    );
     // Was: "transition-[width] duration-(--gp-dur-fast)" on every non-drag
     // frame, then the one-shot `gp-slide-docked` width utility. Nothing
     // animates layout now: the column takes its final width once (at the start
@@ -99,7 +103,7 @@ describe("Sidebar resize shell", () => {
 
   it("keeps a 44 px rail in the column while the overlay panel floats", () => {
     expect(source).toContain("data-sidebar-rail-slot");
-    expect(source).toContain("style=\"width:{SIDEBAR_COLLAPSED_WIDTH}px\"");
+    expect(source).toContain('style="width:{SIDEBAR_COLLAPSED_WIDTH}px"');
     expect(source).toContain("inert={!collapsed}");
     expect(source).toContain("data-sidebar-panel");
   });
@@ -113,7 +117,10 @@ describe("Sidebar resize shell", () => {
     // panel until its slide-out ends), and never in the rail.
     expect(source.match(/\{#if !(?:collapsed|shownCollapsed)\}/g)?.length).toBe(2);
     expect(source.match(/\{@render resizer\(\)\}/g)?.length).toBe(2);
-    const rail = source.slice(source.indexOf("{#snippet rail()}"), source.indexOf("{#snippet resizer()}"));
+    const rail = source.slice(
+      source.indexOf("{#snippet rail()}"),
+      source.indexOf("{#snippet resizer()}"),
+    );
     expect(rail).not.toContain('role="separator"');
   });
 });
@@ -177,7 +184,7 @@ describe("Sidebar repo pulse strip", () => {
   it("summarizes the working tree with additions, deletions, conflicts, or clean state", () => {
     expect(source).toContain("+{totalAdditions}");
     expect(source).toContain("−{totalDeletions}");
-    expect(source).toContain("{dirtyCount} changed file{dirtyCount === 1 ? \"\" : \"s\"}");
+    expect(source).toContain('{dirtyCount} changed file{dirtyCount === 1 ? "" : "s"}');
     expect(source).toContain("{#if conflictedCount > 0}");
     expect(source).toContain("<AlertTriangle");
     expect(source).toContain("Working tree clean");
@@ -201,7 +208,9 @@ describe("Sidebar repo pulse strip", () => {
   });
 
   it("sizes the change bar from staged, unstaged, untracked, and conflict counts", () => {
-    const row = (partial: Partial<StatusLike> & Pick<StatusLike, "path" | "status_code">): StatusLike => ({
+    const row = (
+      partial: Partial<StatusLike> & Pick<StatusLike, "path" | "status_code">,
+    ): StatusLike => ({
       is_staged: false,
       is_conflicted: false,
       additions: 0,
@@ -215,7 +224,13 @@ describe("Sidebar repo pulse strip", () => {
       row({ path: "d.ts", status_code: "??" }),
       row({ path: "e.ts", status_code: "UU", is_conflicted: true }),
     ]);
-    expect(summary).toMatchObject({ staged: 2, unstaged: 1, untracked: 1, conflicted: 1, dirty: 5 });
+    expect(summary).toMatchObject({
+      staged: 2,
+      unstaged: 1,
+      untracked: 1,
+      conflicted: 1,
+      dirty: 5,
+    });
     expect(workingTreeSegments(summary)).toEqual([
       { kind: "staged", count: 2, percent: 40 },
       { kind: "unstaged", count: 1, percent: 20 },
@@ -231,11 +246,13 @@ describe("Sidebar repo pulse strip", () => {
       { kind: "staged", count: 1, percent: 50 },
       { kind: "unstaged", count: 1, percent: 50 },
     ]);
-    expect(workingTreeSegments({ staged: 0, unstaged: 0, untracked: 0, conflicted: 0 })).toEqual([]);
+    expect(workingTreeSegments({ staged: 0, unstaged: 0, untracked: 0, conflicted: 0 })).toEqual(
+      [],
+    );
   });
 
   it("stays hidden when no repository is open", () => {
-    expect(source).toContain('{#if $repoStore.currentPath}');
+    expect(source).toContain("{#if $repoStore.currentPath}");
   });
 });
 
@@ -245,7 +262,9 @@ describe("Sidebar quick actions", () => {
     expect(source).toContain("void repoStore.pull()");
     expect(source).toContain("void repoStore.push()");
     expect(source).toContain("void repoStore.stashSave()");
-    expect((source.match(/disabled={\$repoStore\.isLoading}/g) ?? []).length).toBeGreaterThanOrEqual(4);
+    expect(
+      (source.match(/disabled={\$repoStore\.isLoading}/g) ?? []).length,
+    ).toBeGreaterThanOrEqual(4);
     expect(source).toContain('aria-label="Fetch from remote"');
     expect(source).toContain('aria-label="Pull from upstream"');
     expect(source).toContain('aria-label="Push to upstream"');
@@ -339,7 +358,7 @@ describe("Sidebar change lists", () => {
     expect(source).toContain('from "../sidebar/layoutStore"');
     const layoutStoreSource = readFileSync(
       join(dirname(fileURLToPath(import.meta.url)), "../sidebar/layoutStore.ts"),
-      "utf8"
+      "utf8",
     );
     expect(layoutStoreSource).toContain('"gitpulse_sidebar_sections"');
     expect(layoutStoreSource).toContain('"gitpulse_sidebar_layout"');
@@ -371,23 +390,31 @@ describe("Sidebar change lists", () => {
     expect(source).toContain('data-testid="sidebar-rail-files"');
     expect(source).toContain("FolderTree");
     // Lazy-loaded Explorer chunk so main stays under the 640 kB budget
-    expect(source).toContain('const loadSidebarExplorer = () => import("./SidebarExplorerPane.svelte")');
+    expect(source).toContain(
+      'const loadSidebarExplorer = () => import("./SidebarExplorerPane.svelte")',
+    );
     expect(source).not.toContain('from "./files/ExplorerRail.svelte"');
     expect(source).toContain("load={loadSidebarExplorer}");
     // Explicit user control over where clicked files open (Auto | Code | Tab |
     // Split), through the shared control (ExplorerOpenTarget.test.ts renders it
     // and holds its markup), plus 1-click "Move Explorer to the dock".
     expect(explorerPaneSource).toContain('testidPrefix: "sidebar-explorer"');
-    expect(explorerPaneSource).toContain('const OPEN_TARGETS = ["auto", "code", "tab", "split"] as const;');
+    expect(explorerPaneSource).toContain(
+      'const OPEN_TARGETS = ["auto", "code", "tab", "split"] as const;',
+    );
     expect(explorerPaneSource).toContain('data-testid="sidebar-explorer-dock-terminal"');
     // Routing goes through the one shared resolver, `resolveFileOpen` (which
     // lets a double-click follow its own clicks), unit-tested in
     // layoutStore.test. "Auto" needs the last-used surface and the dock's state.
     expect(explorerPaneSource).toContain("resolveFileOpen(");
-    expect(explorerPaneSource).toContain('terminalActive: $lastSurface === "terminal" && $repoStore.terminalOpen');
+    expect(explorerPaneSource).toContain(
+      'terminalActive: $lastSurface === "terminal" && $repoStore.terminalOpen',
+    );
     expect(explorerPaneSource).not.toMatch(/altKey \? "split"|metaOrCtrlKey \? /);
     // A double-click (onPinFile) asks to keep the file's tab.
-    expect(explorerPaneSource).toContain("onPinFile={(path) => void handleOpenFile(path, null, null, true)}");
+    expect(explorerPaneSource).toContain(
+      "onPinFile={(path) => void handleOpenFile(path, null, null, true)}",
+    );
     // Moving the tree to the dock moves it: one file tree per checkout, so
     // the sidebar goes back to Git rather than keep a second copy.
     expect(explorerPaneSource).toContain("terminalExplorerSidebar.setOpen(true)");
@@ -395,7 +422,9 @@ describe("Sidebar change lists", () => {
     // ...and hands the dock the checkout it moved, so the dock shows that tree.
     expect(explorerPaneSource).toContain("requestDockExplorer(effectiveRepoPath);");
     // A focus request made while this lazy pane was loading is still answered.
-    expect(explorerPaneSource).toContain("isFreshExplorerRequest($sidebarExplorerFocusRequest) ? -1");
+    expect(explorerPaneSource).toContain(
+      "isFreshExplorerRequest($sidebarExplorerFocusRequest) ? -1",
+    );
     // The dock hands focus to this tree rather than open a second one.
     expect(explorerPaneSource).toContain("$sidebarExplorerFocusRequest");
     expect(explorerPaneSource).toContain("new AbortController()");
@@ -432,14 +461,18 @@ describe("Sidebar change lists", () => {
 
   it("draws the Git | Explorer switcher as tabs whose panels exist for them to point at", () => {
     expect(source).toContain('import SidebarViewSwitch from "./SidebarViewSwitch.svelte"');
-    expect(source).toContain("<SidebarViewSwitch view={sidebarView} onSelect={selectSidebarView} />");
+    expect(source).toContain(
+      "<SidebarViewSwitch view={sidebarView} onSelect={selectSidebarView} />",
+    );
     // Each panel names itself after its tab, so aria-controls resolves and a
     // screen reader can say which tab a panel belongs to.
     expect(source).toContain('id={panelId("sidebar-view", "git")}');
     expect(source).toContain('id={panelId("sidebar-view", "files")}');
     // With no repository there is no switch, so the Git column is no tab's panel.
     expect(source).toContain('role={$repoStore.currentPath ? "tabpanel" : undefined}');
-    expect(source).toContain('aria-labelledby={$repoStore.currentPath ? tabId("sidebar-view", "git") : undefined}');
+    expect(source).toContain(
+      'aria-labelledby={$repoStore.currentPath ? tabId("sidebar-view", "git") : undefined}',
+    );
     expect(source).toContain('aria-labelledby={tabId("sidebar-view", "files")}');
     // The Explorer panel exists from the first paint; only its contents wait
     // until it is first shown. Gating the container dangled aria-controls.
@@ -460,10 +493,16 @@ describe("Sidebar change lists", () => {
     );
     // One decision owns which targets count (opensExplorerPage); a row keeps
     // its own double-click, which pins the file where its click opened it.
-    expect(root).toMatch(/ondblclick=\{\(event\) => \{\s*if \(opensExplorerPage\(event\)\) openExplorerPage\(\);\s*\}\}/);
-    expect(explorerPaneSource).toContain('import { opensExplorerPage } from "../files/explorerPageGesture"');
+    expect(root).toMatch(
+      /ondblclick=\{\(event\) => \{\s*if \(opensExplorerPage\(event\)\) openExplorerPage\(\);\s*\}\}/,
+    );
+    expect(explorerPaneSource).toContain(
+      'import { opensExplorerPage } from "../files/explorerPageGesture"',
+    );
     // Navigation goes through the page owner every other entry point uses.
-    expect(explorerPaneSource).toMatch(/function openExplorerPage\(\) \{\s*repoStore\.setActiveTab\("code", "explorer"\);/);
+    expect(explorerPaneSource).toMatch(
+      /function openExplorerPage\(\) \{\s*repoStore\.setActiveTab\("code", "explorer"\);/,
+    );
     // A gesture alone is mouse-only; the same move is one labelled button.
     expect(explorerPaneSource).toContain('data-testid="sidebar-explorer-open-page"');
     expect(explorerPaneSource).toContain('aria-label="Open the Explorer page"');

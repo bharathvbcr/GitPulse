@@ -71,8 +71,20 @@ function makeContext(overrides: Partial<ConsoleContext> = {}): ConsoleContext {
       fresh: true,
     },
     scripts: [
-      { command: "bun run check", label: "Typecheck", source: "package.json", kind: "verify", long_running: false },
-      { command: "bun run test", label: "Test", source: "package.json", kind: "test", long_running: false },
+      {
+        command: "bun run check",
+        label: "Typecheck",
+        source: "package.json",
+        kind: "verify",
+        long_running: false,
+      },
+      {
+        command: "bun run test",
+        label: "Test",
+        source: "package.json",
+        kind: "test",
+        long_running: false,
+      },
     ],
     ...overrides,
   };
@@ -213,7 +225,8 @@ describe("analyzeConsoleExecution", () => {
       result: makeResult({
         command: "git rebase main",
         exit_code: 1,
-        stderr_tail: "error: cannot rebase: You have unstaged changes.\nPlease commit your changes or stash them before you rebase.",
+        stderr_tail:
+          "error: cannot rebase: You have unstaged changes.\nPlease commit your changes or stash them before you rebase.",
       }),
     };
 
@@ -246,7 +259,8 @@ describe("analyzeConsoleExecution", () => {
       result: makeResult({
         command: "git merge main",
         exit_code: 1,
-        stdout_tail: "CONFLICT (content): Merge conflict in src/App.svelte\nAutomatic merge failed; fix conflicts and then commit the result.",
+        stdout_tail:
+          "CONFLICT (content): Merge conflict in src/App.svelte\nAutomatic merge failed; fix conflicts and then commit the result.",
       }),
     };
 

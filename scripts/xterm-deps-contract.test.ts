@@ -26,7 +26,9 @@ const BUN_LOCK = JSON.parse(
 };
 
 const declared = (deps: Record<string, string> | undefined): string[] =>
-  Object.keys(deps ?? {}).filter((name) => name.startsWith("@xterm/")).sort();
+  Object.keys(deps ?? {})
+    .filter((name) => name.startsWith("@xterm/"))
+    .sort();
 
 const SOURCE = /\.(?:ts|svelte|js|mjs|html)$/;
 // `from "x"`, `import("x")`, `require("x")`: a specifier in a module position,
@@ -117,7 +119,11 @@ describe("the import scan", () => {
       'const b = await import("@xterm/addon-b");',
       'const c = require("@xterm/addon-c");',
     ].join("\n");
-    expect([...xtermImports(text)].sort()).toEqual(["@xterm/addon-a", "@xterm/addon-b", "@xterm/addon-c"]);
+    expect([...xtermImports(text)].sort()).toEqual([
+      "@xterm/addon-a",
+      "@xterm/addon-b",
+      "@xterm/addon-c",
+    ]);
   });
 
   it("ignores line, block and HTML comments, including prose-wrapped block lines", () => {
@@ -132,7 +138,8 @@ describe("the import scan", () => {
   });
 
   it("keeps an import that follows a URL literal or a closed comment", () => {
-    const text = 'const u = "https://x.test/"; import { A } from "@xterm/addon-a"; /* c */ import("@xterm/addon-b");';
+    const text =
+      'const u = "https://x.test/"; import { A } from "@xterm/addon-a"; /* c */ import("@xterm/addon-b");';
     expect([...xtermImports(text)].sort()).toEqual(["@xterm/addon-a", "@xterm/addon-b"]);
   });
 });

@@ -113,10 +113,7 @@ import {
   type HydrationFacet,
   type MetadataFacetPayload,
 } from "../repos/hydration";
-import {
-  createStatusPoller,
-  STATUS_UNAVAILABLE_AFTER_FAILURES,
-} from "../repos/statusPoller";
+import { createStatusPoller, STATUS_UNAVAILABLE_AFTER_FAILURES } from "../repos/statusPoller";
 import { createWatchCoordinator } from "../repos/watchCoordinator";
 import { createTabActions } from "../repos/tabActions";
 import { createViewNavigation } from "../repos/viewNavigation";
@@ -197,7 +194,8 @@ export function createRepoStore(deps: RepoStoreDeps = {}) {
   const graph = deps.graph ?? graphStore;
   const filters = deps.filter ?? filterStore;
   const terminals = deps.terminals ?? {
-    countFor: (repoPath: string) => sessionsByRepo(get(terminalSessions), options).get(repoPath) ?? 0,
+    countFor: (repoPath: string) =>
+      sessionsByRepo(get(terminalSessions), options).get(repoPath) ?? 0,
     hostedFor: (repoPath: string) =>
       sessionsByRepo(
         get(terminalSessions).filter((record) => !!record.checkout),
@@ -402,9 +400,7 @@ export function createRepoStore(deps: RepoStoreDeps = {}) {
         return false;
       }
       if (key === "operation") {
-        if (
-          operationStatesEqual(session.operation, incoming as unknown as OperationState)
-        ) {
+        if (operationStatesEqual(session.operation, incoming as unknown as OperationState)) {
           continue;
         }
         return false;
@@ -493,10 +489,7 @@ export function createRepoStore(deps: RepoStoreDeps = {}) {
   function setError(error: string | null): void {
     if (error) mirrorUserFacingError("repo", error);
     const session = activeSession();
-    if (
-      internal.workspaceError === error &&
-      (session === undefined || session.error === error)
-    ) {
+    if (internal.workspaceError === error && (session === undefined || session.error === error)) {
       return;
     }
     if (session) {
@@ -821,9 +814,7 @@ export function createRepoStore(deps: RepoStoreDeps = {}) {
     unstageFile: async (filePath: string) => {
       const session = activeSession();
       if (!session) return { ok: false, error: "No active repository" };
-      const file = session.statuses.find(
-        (entry) => entry.path === filePath && entry.is_staged,
-      );
+      const file = session.statuses.find((entry) => entry.path === filePath && entry.is_staged);
       const filePaths = file ? indexSelectionPaths([file], "unstage") : [filePath];
       return runMutating(
         "unstage",
@@ -879,22 +870,14 @@ export function createRepoStore(deps: RepoStoreDeps = {}) {
       runMutating("checkout", revision, (path) =>
         invokeFn("cmd_checkout_detached", { repoPath: path, revision }),
       ),
-    createBranch: async (
-      branchName: string,
-      startPoint?: string,
-      target?: MutationTarget | null,
-    ) =>
+    createBranch: async (branchName: string, startPoint?: string, target?: MutationTarget | null) =>
       runMutating(
         "branch",
         branchName,
         (path) => invokeFn("cmd_create_branch", { repoPath: path, branchName, startPoint }),
         { target, facet: "branches" },
       ),
-    renameBranch: async (
-      oldName: string,
-      newName: string,
-      target?: MutationTarget | null,
-    ) =>
+    renameBranch: async (oldName: string, newName: string, target?: MutationTarget | null) =>
       runMutating(
         "branch-rename",
         `${oldName} → ${newName}`,
@@ -935,11 +918,7 @@ export function createRepoStore(deps: RepoStoreDeps = {}) {
       runMutating("revert", commits.join(", "), (path) =>
         invokeFn("cmd_revert", { repoPath: path, commits, noCommit }),
       ),
-    resetTo: async (
-      mode: ResetMode,
-      target: string,
-      repository?: MutationTarget | null,
-    ) =>
+    resetTo: async (mode: ResetMode, target: string, repository?: MutationTarget | null) =>
       runMutating(
         `reset-${mode}`,
         target,
@@ -1040,15 +1019,11 @@ export function createRepoStore(deps: RepoStoreDeps = {}) {
         (path) => invokeFn("cmd_prune_worktree", { repoPath: path }),
         { target },
       ),
-    worktreeCowSync: async (
-      worktreePath: string,
-      target?: MutationTarget | null,
-    ) =>
+    worktreeCowSync: async (worktreePath: string, target?: MutationTarget | null) =>
       runMutating(
         "worktree-cow-sync",
         worktreePath,
-        (path) =>
-          invokeFn("cmd_worktree_cow_sync", { repoPath: path, targetPath: worktreePath }),
+        (path) => invokeFn("cmd_worktree_cow_sync", { repoPath: path, targetPath: worktreePath }),
         { target },
       ),
     addWorktree: async (
@@ -1108,8 +1083,7 @@ export function createRepoStore(deps: RepoStoreDeps = {}) {
       runMutating(
         "worktree-lock",
         targetPath,
-        (path) =>
-          invokeFn("cmd_lock_worktree", { repoPath: path, targetPath, reason: null }),
+        (path) => invokeFn("cmd_lock_worktree", { repoPath: path, targetPath, reason: null }),
         { target, expected: handled ? () => true : undefined },
       ),
     unlockWorktree: async (
@@ -1322,10 +1296,7 @@ export function createRepoStore(deps: RepoStoreDeps = {}) {
         },
         fetch: (path) => autoFetchRepo(path),
         onError: (path, error) =>
-          diagnostics.warn(
-            "autoFetch",
-            `auto-fetch of ${path} failed: ${formatErrorRaw(error)}`,
-          ),
+          diagnostics.warn("autoFetch", `auto-fetch of ${path} failed: ${formatErrorRaw(error)}`),
       });
       return createAdaptiveTimer(() => void scheduler.tick(), AUTO_FETCH_TICK_MS);
     },
@@ -1402,8 +1373,7 @@ export function createRepoStore(deps: RepoStoreDeps = {}) {
       runMutating(
         "stash",
         message ?? "",
-        (path) =>
-          invokeFn("cmd_stash_save", { repoPath: path, message, options: stashOptions }),
+        (path) => invokeFn("cmd_stash_save", { repoPath: path, message, options: stashOptions }),
         { target },
       ),
     stashPop: async (target?: MutationTarget | null) => {
@@ -1422,8 +1392,7 @@ export function createRepoStore(deps: RepoStoreDeps = {}) {
       if (session.stashFailed) {
         return {
           ok: false as const,
-          error:
-            "The stash list couldn't be read, so popping it would target the wrong entry.",
+          error: "The stash list couldn't be read, so popping it would target the wrong entry.",
         };
       }
       const top = session.stashEntries[0];

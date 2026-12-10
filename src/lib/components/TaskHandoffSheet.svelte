@@ -78,7 +78,9 @@
   const closable = $derived(!busy || prepared);
   let closeButton: HTMLButtonElement;
 
-  onMount(() => { closeButton?.focus(); });
+  onMount(() => {
+    closeButton?.focus();
+  });
 
   /**
    * The one way this sheet launches, for the button and the shortcut alike.
@@ -92,8 +94,14 @@
 
   function onKey(event: KeyboardEvent) {
     event.stopPropagation();
-    if (event.key === "Escape" && closable) { event.preventDefault(); onClose(); }
-    if ((event.metaKey || event.ctrlKey) && event.key === "Enter") { event.preventDefault(); launch(); }
+    if (event.key === "Escape" && closable) {
+      event.preventDefault();
+      onClose();
+    }
+    if ((event.metaKey || event.ctrlKey) && event.key === "Enter") {
+      event.preventDefault();
+      launch();
+    }
   }
 </script>
 

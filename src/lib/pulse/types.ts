@@ -315,7 +315,6 @@ export interface PeriodCompareDeltas {
   readonly priorWindowCovered: boolean;
 }
 
-
 /**
  * Scope of the commit population a summary is drawn from.
  *

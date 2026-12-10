@@ -176,7 +176,12 @@
     ),
   );
   const externalRootLabel = $derived(
-    repoPath ? repoPath.replace(/[\\/]+$/, "").split(/[\\/]/).pop() || repoPath : "",
+    repoPath
+      ? repoPath
+          .replace(/[\\/]+$/, "")
+          .split(/[\\/]/)
+          .pop() || repoPath
+      : "",
   );
   const fullDisplayPath = $derived(
     filePath && repoPath ? `${repoPath.replace(/[\\/]+$/, "")}/${filePath}` : (filePath ?? ""),
@@ -245,10 +250,17 @@
     loadError = null;
     const useFolderMode = effectiveFolderMode;
     try {
-      const result = await loadDocument(repoPath, target, { force, remount, folderMode: useFolderMode });
+      const result = await loadDocument(repoPath, target, {
+        force,
+        remount,
+        folderMode: useFolderMode,
+      });
       if (!guard.isLive() || result.status !== "failed") return;
       if (fallbackPath && fallbackPath !== target) {
-        const fallback = await loadDocument(repoPath, fallbackPath, { force, folderMode: useFolderMode });
+        const fallback = await loadDocument(repoPath, fallbackPath, {
+          force,
+          folderMode: useFolderMode,
+        });
         if (!guard.isLive()) return;
         if (fallback.status === "loaded") {
           onResolvedPath?.(fallbackPath);
@@ -264,7 +276,12 @@
   /** Drafts on files this pane showed that no other host shows: the ones closing it would lose. */
   function ownDirtyPaths(): string[] {
     return [...visited.values()]
-      .filter((v) => v.repo === repoPath && hasDraft(v.repo, v.path) && !isHeldElsewhere(v.repo, v.path, holder))
+      .filter(
+        (v) =>
+          v.repo === repoPath &&
+          hasDraft(v.repo, v.path) &&
+          !isHeldElsewhere(v.repo, v.path, holder),
+      )
       .map((v) => v.path);
   }
 
@@ -379,7 +396,14 @@
     inFolderMode: boolean,
   ) {
     lensInflight?.cancel();
-    if (inFolderMode || !repo || !targetPath || mode !== "code" || typeof line !== "number" || line < 1) {
+    if (
+      inFolderMode ||
+      !repo ||
+      !targetPath ||
+      mode !== "code" ||
+      typeof line !== "number" ||
+      line < 1
+    ) {
       quickLensSymbol = null;
       quickLensCallers = [];
       quickLensTotalCallers = 0;
@@ -536,9 +560,7 @@
   }
 
   async function handleCopyPath() {
-    const toCopy = filePath
-      ? (isExternalRoot ? fullDisplayPath : filePath)
-      : snippet?.content;
+    const toCopy = filePath ? (isExternalRoot ? fullDisplayPath : filePath) : snippet?.content;
     if (!toCopy) return;
     if (await copyText(toCopy)) {
       copiedPath = true;
@@ -556,7 +578,10 @@
     await editorFileSaveQueue.whenIdle(dirtyPaths.map((p) => documentKey(repoPath, p)));
     const remaining = ownDirtyPaths();
     if (remaining.length === 0) return true;
-    const summary = remaining.length <= 3 ? remaining.map((p) => `• ${p}`).join("\n") : `${remaining.length} files`;
+    const summary =
+      remaining.length <= 3
+        ? remaining.map((p) => `• ${p}`).join("\n")
+        : `${remaining.length} files`;
     return askConfirm({
       title: "Discard unsaved edits?",
       message: `Closing this file split will discard unsaved drafts:\n${summary}`,
@@ -575,7 +600,9 @@
   }
 
   export function reveal(): void {
-    paneRoot?.querySelector<HTMLElement>("[role='textbox'], input, button")?.focus({ preventScroll: true });
+    paneRoot
+      ?.querySelector<HTMLElement>("[role='textbox'], input, button")
+      ?.focus({ preventScroll: true });
   }
 
   export function readContext(): Promise<ContextRead> {
@@ -584,7 +611,10 @@
 
   export function handleViewChord(event: KeyboardEvent): boolean {
     if (event.defaultPrevented || isImeComposition(event) || !paneRoot) return false;
-    if (isCommitSearchChord(event) && triggerFileSearch(paneRoot, "find", extractSelectionSeed(null, paneRoot))) {
+    if (
+      isCommitSearchChord(event) &&
+      triggerFileSearch(paneRoot, "find", extractSelectionSeed(null, paneRoot))
+    ) {
       event.preventDefault();
       event.stopPropagation();
       return true;

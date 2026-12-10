@@ -33,7 +33,11 @@ describe("slideDocked", () => {
         expect(DOCKED_SLIDE_PROPERTIES, `${slide}: ${property}`).toContain(property);
       }
       // No layout property, and not the `offset` keyframe key either.
-      expect([...properties].some((property) => /^(width|height|margin|padding|top|left|right|bottom)/.test(property))).toBe(false);
+      expect(
+        [...properties].some((property) =>
+          /^(width|height|margin|padding|top|left|right|bottom)/.test(property),
+        ),
+      ).toBe(false);
     }
   });
 
@@ -52,12 +56,24 @@ describe("slideDocked", () => {
   it("travels the open width less the rail's: in from away to home, out from home to away", () => {
     const into = fakeElement();
     slideDocked(into.element, "in", 300, () => {}, FULL);
-    expect(into.played[0].frames[0]).toMatchObject({ transform: "translate3d(-300px, 0, 0)", opacity: 0 });
-    expect(into.played[0].frames[1]).toMatchObject({ transform: "translate3d(0, 0, 0)", opacity: 1 });
+    expect(into.played[0].frames[0]).toMatchObject({
+      transform: "translate3d(-300px, 0, 0)",
+      opacity: 0,
+    });
+    expect(into.played[0].frames[1]).toMatchObject({
+      transform: "translate3d(0, 0, 0)",
+      opacity: 1,
+    });
     const out = fakeElement();
     slideDocked(out.element, "out", 300, () => {}, FULL);
-    expect(out.played[0].frames[0]).toMatchObject({ transform: "translate3d(0, 0, 0)", opacity: 1 });
-    expect(out.played[0].frames[1]).toMatchObject({ transform: "translate3d(-300px, 0, 0)", opacity: 0 });
+    expect(out.played[0].frames[0]).toMatchObject({
+      transform: "translate3d(0, 0, 0)",
+      opacity: 1,
+    });
+    expect(out.played[0].frames[1]).toMatchObject({
+      transform: "translate3d(-300px, 0, 0)",
+      opacity: 0,
+    });
   });
 
   it("never travels a negative or non-finite distance the wrong way", () => {

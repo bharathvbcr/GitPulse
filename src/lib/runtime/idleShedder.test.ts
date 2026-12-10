@@ -84,7 +84,11 @@ function fakeHost() {
   };
 
   return {
-    doc: doc as unknown as EventTarget & { hidden: boolean; visibilityState: string; hasFocus: () => boolean },
+    doc: doc as unknown as EventTarget & {
+      hidden: boolean;
+      visibilityState: string;
+      hasFocus: () => boolean;
+    },
     win: win as unknown as EventTarget,
     blur() {
       focused = false;
@@ -132,7 +136,12 @@ describe("idleShedder", () => {
     const host = fakeHost();
     const { actions, events } = spyActions();
 
-    const shedder = createIdleShedder(actions, { initialMode: "balanced", doc: host.doc, win: host.win, timers });
+    const shedder = createIdleShedder(actions, {
+      initialMode: "balanced",
+      doc: host.doc,
+      win: host.win,
+      timers,
+    });
     host.blur();
     advance(IDLE_MEMORY_SCHEDULES.balanced.softShedMs - 1);
     expect(get(shedder.stage)).toBe("active");
@@ -157,7 +166,12 @@ describe("idleShedder", () => {
     const host = fakeHost();
     const { actions, events } = spyActions();
 
-    const shedder = createIdleShedder(actions, { initialMode: "balanced", doc: host.doc, win: host.win, timers });
+    const shedder = createIdleShedder(actions, {
+      initialMode: "balanced",
+      doc: host.doc,
+      win: host.win,
+      timers,
+    });
     host.hide();
     advance(IDLE_MEMORY_SCHEDULES.balanced.deepShedMs);
     expect(get(shedder.stage)).toBe("deep_shed");
@@ -179,7 +193,12 @@ describe("idleShedder", () => {
       hibernateBlocker: () => blocker,
     });
 
-    const shedder = createIdleShedder(actions, { initialMode: "balanced", doc: host.doc, win: host.win, timers });
+    const shedder = createIdleShedder(actions, {
+      initialMode: "balanced",
+      doc: host.doc,
+      win: host.win,
+      timers,
+    });
     host.hide();
     advance(IDLE_MEMORY_SCHEDULES.balanced.hibernateMs);
     await Promise.resolve();
@@ -203,7 +222,12 @@ describe("idleShedder", () => {
     const host = fakeHost();
     const { actions, events } = spyActions();
 
-    const shedder = createIdleShedder(actions, { initialMode: "balanced", doc: host.doc, win: host.win, timers });
+    const shedder = createIdleShedder(actions, {
+      initialMode: "balanced",
+      doc: host.doc,
+      win: host.win,
+      timers,
+    });
     for (let i = 0; i < 10; i += 1) {
       host.blur();
       advance(10_000);
@@ -221,7 +245,12 @@ describe("idleShedder", () => {
     const host = fakeHost();
     const { actions, events } = spyActions();
 
-    const shedder = createIdleShedder(actions, { initialMode: "off", doc: host.doc, win: host.win, timers });
+    const shedder = createIdleShedder(actions, {
+      initialMode: "off",
+      doc: host.doc,
+      win: host.win,
+      timers,
+    });
     host.hide();
     advance(30 * 60_000);
     expect(get(shedder.stage)).toBe("active");

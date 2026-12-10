@@ -1,9 +1,5 @@
 import { describe, expect, it } from "vitest";
-import {
-  buildRunnablePlanSteps,
-  extractPlanSteps,
-  tokenizeCommand,
-} from "./tokenize";
+import { buildRunnablePlanSteps, extractPlanSteps, tokenizeCommand } from "./tokenize";
 
 describe("tokenizeCommand", () => {
   it("splits plain words", () => {
@@ -46,7 +42,7 @@ describe("tokenizeCommand", () => {
 
   it("inside double quotes escapes only the sh-legal set", () => {
     expect(tokenizeCommand('echo "a\\"b"')).toEqual({ ok: true, argv: ["echo", 'a"b'] });
-    expect(tokenizeCommand("echo \"a\\nb\"")).toEqual({ ok: true, argv: ["echo", "a\\nb"] });
+    expect(tokenizeCommand('echo "a\\nb"')).toEqual({ ok: true, argv: ["echo", "a\\nb"] });
   });
 
   it("refuses pipes, chaining, and redirection instead of mis-running them", () => {
@@ -107,13 +103,9 @@ describe("extractPlanSteps", () => {
   });
 
   it("reads fenced blocks as step lines too", () => {
-    const plan = [
-      "1. Apply the fix:",
-      "",
-      "```bash",
-      "npm audit fix --package lodash",
-      "```",
-    ].join("\n");
+    const plan = ["1. Apply the fix:", "", "```bash", "npm audit fix --package lodash", "```"].join(
+      "\n",
+    );
     const steps = extractPlanSteps(plan);
     expect(steps).toHaveLength(1);
     expect(steps[0].commands).toEqual(["npm audit fix --package lodash"]);

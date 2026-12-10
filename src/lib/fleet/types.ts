@@ -384,7 +384,13 @@ export interface FleetRow {
   readonly headline: string;
 
   /* Tier 0 — free, from the live session. Absent entirely on recents rows. */
-  readonly changes: Cell<{ files: number; staged: number; conflicted: number; additions: number; deletions: number }>;
+  readonly changes: Cell<{
+    files: number;
+    staged: number;
+    conflicted: number;
+    additions: number;
+    deletions: number;
+  }>;
   readonly sync: Cell<{ ahead: number; behind: number; stash: number }>;
   /** Present when the filesystem watch is not confirmed live. */
   readonly watchWarning: string | null;

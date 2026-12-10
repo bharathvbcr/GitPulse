@@ -20,7 +20,13 @@
   let hint = $state<OverflowHint | undefined>(undefined);
 
   const target = $derived(
-    which === "strip" ? strip : which === "other" ? other : which === "toolbar" ? toolbar : undefined,
+    which === "strip"
+      ? strip
+      : which === "other"
+        ? other
+        : which === "toolbar"
+          ? toolbar
+          : undefined,
   );
 
   export function retarget(next: Which) {

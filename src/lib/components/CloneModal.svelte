@@ -5,12 +5,7 @@
   import { guardedDismiss } from "./modalGuard";
   import { fade, scale } from "svelte/transition";
   import { repoStore } from "../stores/repoStore";
-  import {
-    backdropFade,
-    backdropFadeOut,
-    cardScale,
-    cardScaleOut,
-  } from "../ui/transitions";
+  import { backdropFade, backdropFadeOut, cardScale, cardScaleOut } from "../ui/transitions";
   import { trapFocus } from "../ui/focusTrap";
   import { LAYERS } from "../ui/layers";
   import { reportPanelError } from "../diagnostics/report";

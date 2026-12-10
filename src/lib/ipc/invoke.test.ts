@@ -45,14 +45,20 @@ function harness(
     await settle();
     const wake = release;
     release = [];
-    wake.forEach((resolve) => { resolve(); });
+    wake.forEach((resolve) => {
+      resolve();
+    });
     await settle();
   };
   return { invoke, raw, calls, delays, tick, settle, sleeping: () => release.length };
 }
 
 describe("withDeferralRetry reads the kind, never the message", () => {
-  const instant = { sleep: () => Promise.resolve(), random: () => 0, whenShown: () => Promise.resolve() };
+  const instant = {
+    sleep: () => Promise.resolve(),
+    random: () => 0,
+    whenShown: () => Promise.resolve(),
+  };
 
   /** A command that rejects with `payload` once, then answers. */
   function rejectsOnce(payload: unknown) {
@@ -73,10 +79,19 @@ describe("withDeferralRetry reads the kind, never the message", () => {
 
   it.each([
     ["a string that says it is a deferral", DEFERRAL_MESSAGE],
-    ["an `unclassified` error whose message says it is a deferral", { kind: "unclassified", message: DEFERRAL_MESSAGE }],
-    ["a `{code, message}` payload whose message says it is a deferral", { code: "refused", message: DEFERRAL_MESSAGE }],
+    [
+      "an `unclassified` error whose message says it is a deferral",
+      { kind: "unclassified", message: DEFERRAL_MESSAGE },
+    ],
+    [
+      "a `{code, message}` payload whose message says it is a deferral",
+      { code: "refused", message: DEFERRAL_MESSAGE },
+    ],
     ["an Error whose message says it is a deferral", new Error(DEFERRAL_MESSAGE)],
-    ["a kind this build does not know", { kind: "deferred_for_a_while", message: DEFERRAL_MESSAGE }],
+    [
+      "a kind this build does not know",
+      { kind: "deferred_for_a_while", message: DEFERRAL_MESSAGE },
+    ],
     ["another kind", { kind: "stale_stash", message: DEFERRAL_MESSAGE }],
   ])("throws %s as it came, once", async (_name, payload) => {
     const { raw, invoke } = rejectsOnce(payload);
@@ -104,7 +119,9 @@ describe("withDeferralRetry", () => {
 
   it("does not retry a failure that is not a deferral", async () => {
     const h = harness([new Error("fatal: not a git repository")]);
-    await expect(h.invoke("cmd_get_status", { repoPath: "/r" })).rejects.toThrow("not a git repository");
+    await expect(h.invoke("cmd_get_status", { repoPath: "/r" })).rejects.toThrow(
+      "not a git repository",
+    );
     expect(h.raw).toHaveBeenCalledTimes(1);
     expect(h.delays).toEqual([]);
   });
@@ -128,10 +145,15 @@ describe("withDeferralRetry", () => {
   // and then shows the error as it came, permanent message and all.
   it("gives a permanent failure typed as a deferral back after the bounded retries, message intact", async () => {
     const permanent = { kind: "deferred_under_load", message: "fatal: bad object HEAD" };
-    const raw = vi.fn(async () => { throw permanent; });
+    const raw = vi.fn(async () => {
+      throw permanent;
+    });
     const delays: number[] = [];
     const invoke = withDeferralRetry(raw as never, {
-      sleep: (ms) => { delays.push(ms); return Promise.resolve(); },
+      sleep: (ms) => {
+        delays.push(ms);
+        return Promise.resolve();
+      },
       random: () => 0,
       whenShown: () => Promise.resolve(),
     });
@@ -148,7 +170,11 @@ describe("withDeferralRetry", () => {
     const second = h.invoke("cmd_stash_list", { repoPath: "/r" });
     const third = h.invoke("cmd_stash_list", { repoPath: "/r" });
     await h.tick();
-    await expect(Promise.all([first, second, third])).resolves.toEqual(["answer", "answer", "answer"]);
+    await expect(Promise.all([first, second, third])).resolves.toEqual([
+      "answer",
+      "answer",
+      "answer",
+    ]);
     // One declined call plus one retry, however many callers asked meanwhile.
     expect(h.raw).toHaveBeenCalledTimes(2);
   });
@@ -160,8 +186,12 @@ describe("withDeferralRetry", () => {
     await h.tick();
     await h.tick();
     await Promise.all([a, b]);
-    expect(h.calls.filter(([, args]) => (args as { repoPath: string }).repoPath === "/a")).toHaveLength(2);
-    expect(h.calls.filter(([, args]) => (args as { repoPath: string }).repoPath === "/b")).toHaveLength(2);
+    expect(
+      h.calls.filter(([, args]) => (args as { repoPath: string }).repoPath === "/a"),
+    ).toHaveLength(2);
+    expect(
+      h.calls.filter(([, args]) => (args as { repoPath: string }).repoPath === "/b"),
+    ).toHaveLength(2);
   });
 
   it("does not retry a call whose arguments are not plain data", async () => {
@@ -300,7 +330,9 @@ describe("the frontend has one IPC entry point", () => {
     );
     // The retry above is safe only because a command that reached the
     // mutation guard never carries the deferral marker out.
-    expect(/pub\(crate\) fn run_command_scope</.test(source), "run_command_scope exists").toBe(true);
+    expect(/pub\(crate\) fn run_command_scope</.test(source), "run_command_scope exists").toBe(
+      true,
+    );
     expect(/fn not_retryable\(/.test(source), "not_retryable exists").toBe(true);
   });
 });
@@ -337,20 +369,29 @@ describe("invoke wait bound (ft-3b404cb4)", () => {
     const raw = vi.fn(hang);
     const invoke = withDeferralRetry(raw as never);
     const controller = new AbortController();
-    const outcome = invoke("cmd_x", undefined, { signal: controller.signal }).catch((e: unknown) => e);
+    const outcome = invoke("cmd_x", undefined, { signal: controller.signal }).catch(
+      (e: unknown) => e,
+    );
     controller.abort();
     expect(await outcome).toMatchObject({ name: "AbortError" });
     const gone = new AbortController();
     gone.abort();
-    await expect(invoke("cmd_z", undefined, { signal: gone.signal })).rejects.toMatchObject({ name: "AbortError" });
+    await expect(invoke("cmd_z", undefined, { signal: gone.signal })).rejects.toMatchObject({
+      name: "AbortError",
+    });
     expect(raw).toHaveBeenCalledTimes(1);
   });
 
   it("the deadline covers the deferral backoff, not just one attempt", async () => {
     vi.useFakeTimers();
     try {
-      const raw = vi.fn(async () => { throw DEFERRAL; });
-      const invoke = withDeferralRetry(raw as never, { random: () => 0, whenShown: () => Promise.resolve() });
+      const raw = vi.fn(async () => {
+        throw DEFERRAL;
+      });
+      const invoke = withDeferralRetry(raw as never, {
+        random: () => 0,
+        whenShown: () => Promise.resolve(),
+      });
       const outcome = invoke("cmd_x", { a: 1 }, { deadlineMs: 4_000 }).catch((e: unknown) => e);
       await vi.advanceTimersByTimeAsync(4_001);
       expect(await outcome).toMatchObject({ name: "DeadlineError" });
@@ -377,12 +418,23 @@ describe("invoke wait bound (ft-3b404cb4)", () => {
     vi.useFakeTimers();
     try {
       const answers: Array<(v: string) => void> = [];
-      const raw = vi.fn(() => new Promise<string>((resolve) => { answers.push(resolve); }));
+      const raw = vi.fn(
+        () =>
+          new Promise<string>((resolve) => {
+            answers.push(resolve);
+          }),
+      );
       const invoke = withDeferralRetry(raw as never);
       const long = invoke<string>("cmd_long_job", { a: 1 });
-      const optedOut = invoke<string>("cmd_github_context", { repoPath: "/r" }, { deadlineMs: Infinity });
+      const optedOut = invoke<string>(
+        "cmd_github_context",
+        { repoPath: "/r" },
+        { deadlineMs: Infinity },
+      );
       await vi.advanceTimersByTimeAsync(60 * 60_000);
-      answers.forEach((answer) => { answer("done"); });
+      answers.forEach((answer) => {
+        answer("done");
+      });
       await expect(long).resolves.toBe("done");
       await expect(optedOut).resolves.toBe("done");
     } finally {

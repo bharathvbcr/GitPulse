@@ -29,11 +29,15 @@
     if (!upstream) {
       return {
         kind: "unknown",
-        reason: "This branch has no upstream, so unpushed commits can't be counted. A review compares against the default branch.",
+        reason:
+          "This branch has no upstream, so unpushed commits can't be counted. A review compares against the default branch.",
       };
     }
     if (branch.is_gone) {
-      return { kind: "unknown", reason: `The upstream ${upstream} no longer exists, so unpushed commits can't be counted.` };
+      return {
+        kind: "unknown",
+        reason: `The upstream ${upstream} no longer exists, so unpushed commits can't be counted.`,
+      };
     }
     return branch.ahead_count > 0
       ? { kind: "ahead", count: branch.ahead_count, upstream }

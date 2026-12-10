@@ -19,7 +19,12 @@ function pinnedChannel(toolchain: string): string | undefined {
 function unpinnedFuzzCalls(text: string): string[] {
   return text
     .split("\n")
-    .filter((line) => !line.trim().startsWith("#") && /\bcargo\b(?!\s+\+)\s+fuzz\b/.test(line) && !/\bcargo install\b/.test(line))
+    .filter(
+      (line) =>
+        !line.trim().startsWith("#") &&
+        /\bcargo\b(?!\s+\+)\s+fuzz\b/.test(line) &&
+        !/\bcargo install\b/.test(line),
+    )
     .map((line) => line.trim());
 }
 

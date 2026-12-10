@@ -43,8 +43,16 @@
   let importError = $state<string | null>(null);
 
   const PRESET_OPTIONS: readonly { value: KeymapPresetId; label: string; title: string }[] = [
-    { value: "default", label: "Default", title: "Standard Waylode keymap with Wave-1 triage chords" },
-    { value: "vim-triage", label: "Vim Triage", title: "Opt-in Vim triage preset (j/k hunks, gd definition, Space leader)" },
+    {
+      value: "default",
+      label: "Default",
+      title: "Standard Waylode keymap with Wave-1 triage chords",
+    },
+    {
+      value: "vim-triage",
+      label: "Vim Triage",
+      title: "Opt-in Vim triage preset (j/k hunks, gd definition, Space leader)",
+    },
   ];
 
   const SCOPE_OPTIONS: readonly { value: EditableScope; label: string }[] = [
@@ -81,7 +89,13 @@
   function handleRecordKeydown(event: KeyboardEvent, scope: EditableScope, actionId: string) {
     event.preventDefault();
     event.stopPropagation();
-    if (event.key === "Escape" && !event.metaKey && !event.ctrlKey && !event.altKey && !event.shiftKey) {
+    if (
+      event.key === "Escape" &&
+      !event.metaKey &&
+      !event.ctrlKey &&
+      !event.altKey &&
+      !event.shiftKey
+    ) {
       recordingAction = null;
       return;
     }
@@ -129,7 +143,10 @@
       if (summary.appliedRecipesCount > 0) {
         parts.push(`${summary.appliedRecipesCount} terminal recipe(s)`);
       }
-      importStatus = parts.length > 0 ? `Imported ${parts.join(", ")}.` : "Config imported (no recognized sections).";
+      importStatus =
+        parts.length > 0
+          ? `Imported ${parts.join(", ")}.`
+          : "Config imported (no recognized sections).";
     } catch (err) {
       importError = formatError(err);
     }

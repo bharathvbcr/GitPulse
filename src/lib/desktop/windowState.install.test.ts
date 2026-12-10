@@ -38,7 +38,9 @@ vi.mock("@tauri-apps/api/dpi", () => ({
   },
 }));
 
-function memoryStorage(initial: Record<string, string> = {}): WindowStateStorage & { data: Map<string, string> } {
+function memoryStorage(
+  initial: Record<string, string> = {},
+): WindowStateStorage & { data: Map<string, string> } {
   const data = new Map(Object.entries(initial));
   return {
     data,
@@ -101,9 +103,17 @@ describe("installWindowStatePersistence", () => {
   });
 
   it("pulls a rectangle saved on a monitor that is gone back onto one that exists", async () => {
-    const offscreen = JSON.stringify({ x: 9000, y: 9000, width: 1280, height: 850, maximized: false });
+    const offscreen = JSON.stringify({
+      x: 9000,
+      y: 9000,
+      width: 1280,
+      height: 850,
+      maximized: false,
+    });
     const dispose = await installWindowStatePersistence(true, memoryStorage({ [KEY]: offscreen }));
-    const position = (win.setPosition.mock.calls as unknown as [{ x: number; y: number }][])[0]?.[0] as { x: number; y: number };
+    const position = (
+      win.setPosition.mock.calls as unknown as [{ x: number; y: number }][]
+    )[0]?.[0] as { x: number; y: number };
     expect(position.x).toBeLessThan(1920);
     expect(position.y).toBeLessThan(1080);
     dispose();
@@ -119,7 +129,13 @@ describe("installWindowStatePersistence", () => {
     await vi.advanceTimersByTimeAsync(399);
     expect(storage.data.has(KEY)).toBe(false);
     await vi.advanceTimersByTimeAsync(2);
-    expect(JSON.parse(storage.data.get(KEY)!)).toEqual({ x: 40, y: 50, width: 1300, height: 900, maximized: false });
+    expect(JSON.parse(storage.data.get(KEY)!)).toEqual({
+      x: 40,
+      y: 50,
+      width: 1300,
+      height: 900,
+      maximized: false,
+    });
     expect(win.outerSize).toHaveBeenCalledTimes(1);
     dispose();
   });

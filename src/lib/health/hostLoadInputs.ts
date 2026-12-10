@@ -38,7 +38,14 @@ export const INPUT_SPECS: readonly InputSpec[] = [
     label: "Swap used",
     description:
       "How much of this computer's memory has spilled to swap on disk, as a multiple of its physical memory. A machine this far into swap slows to a crawl and can hang, even while the system still reports normal memory pressure.",
-    rule: { unit: "x memory", step: 0.05, max: 8, lowerIsWorse: false, elevatedLabel: "Slow background work at", severeLabel: "Refuse launches at" },
+    rule: {
+      unit: "x memory",
+      step: 0.05,
+      max: 8,
+      lowerIsWorse: false,
+      elevatedLabel: "Slow background work at",
+      severeLabel: "Refuse launches at",
+    },
     canRefuse: true,
   },
   {
@@ -47,7 +54,14 @@ export const INPUT_SPECS: readonly InputSpec[] = [
     label: "Memory compressor",
     description:
       "How full the memory compressor is, as a fraction of its segment limit. The 2026-10-07 panic happened with it full.",
-    rule: { unit: "of limit", step: 0.05, max: 1, lowerIsWorse: false, elevatedLabel: "Slow background work at", severeLabel: "Refuse launches at" },
+    rule: {
+      unit: "of limit",
+      step: 0.05,
+      max: 1,
+      lowerIsWorse: false,
+      elevatedLabel: "Slow background work at",
+      severeLabel: "Refuse launches at",
+    },
     canRefuse: true,
   },
   {
@@ -56,7 +70,14 @@ export const INPUT_SPECS: readonly InputSpec[] = [
     label: "CPU load",
     description:
       "The 1-minute load average per logical CPU. A load of 1.0 per CPU keeps every core busy; far above that, work is queuing.",
-    rule: { unit: "per CPU", step: 0.5, max: 256, lowerIsWorse: false, elevatedLabel: "Slow background work at", severeLabel: "Refuse launches at" },
+    rule: {
+      unit: "per CPU",
+      step: 0.5,
+      max: 256,
+      lowerIsWorse: false,
+      elevatedLabel: "Slow background work at",
+      severeLabel: "Refuse launches at",
+    },
     canRefuse: true,
   },
   {
@@ -72,7 +93,8 @@ export const INPUT_SPECS: readonly InputSpec[] = [
     id: "battery",
     settingId: "host-load-battery",
     label: "Battery power",
-    description: "Running on battery counts as elevated, so background work is slowed to save power. It never refuses a launch.",
+    description:
+      "Running on battery counts as elevated, so background work is slowed to save power. It never refuses a launch.",
     rule: null,
     canRefuse: false,
   },
@@ -82,7 +104,14 @@ export const INPUT_SPECS: readonly InputSpec[] = [
     label: "Free disk space",
     description:
       "Free space on the volume Waylode keeps its state on, which is what slows background work and refuses launches; the command gate checks the volume an agent's command runs in. Lower is worse: below the first number background work is slowed, below the second launches may be refused. Swap files share this space, so by default both numbers follow this computer's memory: half of it and a quarter of it, never under 20 and 10 GiB. A number you set is kept as you set it.",
-    rule: { unit: "GiB free", step: 1, max: 1_048_576, lowerIsWorse: true, elevatedLabel: "Slow background work below", severeLabel: "Refuse launches below" },
+    rule: {
+      unit: "GiB free",
+      step: 1,
+      max: 1_048_576,
+      lowerIsWorse: true,
+      elevatedLabel: "Slow background work below",
+      severeLabel: "Refuse launches below",
+    },
     canRefuse: true,
   },
 ];
@@ -131,13 +160,18 @@ export function liveReading(id: InputId, snapshot: Snapshot | null): string | nu
   const host = snapshot.host;
   const gap = (reading: { status: string; value: unknown } | undefined): string => {
     const why = reading && reading.status === "unavailable" ? reading.value : "failed";
-    return why === "unsupported" ? "not measured here" : why === "not_yet" ? "pending" : "unreadable";
+    return why === "unsupported"
+      ? "not measured here"
+      : why === "not_yet"
+        ? "pending"
+        : "unreadable";
   };
   switch (id) {
     case "swap": {
       const used = readingValue(host.swap_used);
       const memory = readingValue(host.memsize);
-      if (used === null || memory === null || memory === 0) return gap(used === null ? host.swap_used : host.memsize);
+      if (used === null || memory === null || memory === 0)
+        return gap(used === null ? host.swap_used : host.memsize);
       return `now ${(used / memory).toFixed(2)}x`;
     }
     case "compressor_segments": {
@@ -149,7 +183,8 @@ export function liveReading(id: InputId, snapshot: Snapshot | null): string | nu
     case "load": {
       const load = readingValue(host.load);
       const cores = readingValue(host.cores);
-      if (load === null || cores === null || cores.logical === 0) return gap(load === null ? host.load : host.cores);
+      if (load === null || cores === null || cores.logical === 0)
+        return gap(load === null ? host.load : host.cores);
       return `now ${(load[0] / cores.logical).toFixed(2)}`;
     }
     case "thermal": {
@@ -158,7 +193,11 @@ export function liveReading(id: InputId, snapshot: Snapshot | null): string | nu
     }
     case "battery": {
       const power = readingValue(host.power);
-      return power === null ? gap(host.power) : power === "battery" ? "now on battery" : "now on mains power";
+      return power === null
+        ? gap(host.power)
+        : power === "battery"
+          ? "now on battery"
+          : "now on mains power";
     }
     case "disk": {
       const free = readingValue(host.free_disk);
@@ -170,7 +209,10 @@ export function liveReading(id: InputId, snapshot: Snapshot | null): string | nu
 /** The disk guards beyond the level, as Settings rows: their own mode and numbers. */
 export type GuardId = keyof DiskGuard;
 
-export const GUARD_SPECS: Record<GuardId, { settingId: string; label: string; description: string }> = {
+export const GUARD_SPECS: Record<
+  GuardId,
+  { settingId: string; label: string; description: string }
+> = {
   fill: {
     settingId: "host-load-disk-fill",
     label: "Disk filling fast",
@@ -190,11 +232,13 @@ const MAX_HORIZON_MIN = 10_080;
 /** Why the fill rule cannot be saved, or null. Mirrors `fill_problem` in Rust. */
 export function fillProblem(rule: DiskGuard["fill"]): string | null {
   const { elevated_within_min: elevated, severe_within_min: severe } = rule;
-  if (!Number.isFinite(elevated) || !Number.isFinite(severe)) return "Disk filling: both horizons must be numbers.";
+  if (!Number.isFinite(elevated) || !Number.isFinite(severe))
+    return "Disk filling: both horizons must be numbers.";
   if (elevated <= 0 || severe <= 0 || elevated > MAX_HORIZON_MIN || severe > MAX_HORIZON_MIN) {
     return `Disk filling: horizons must be above 0 and at most ${MAX_HORIZON_MIN} minutes.`;
   }
-  if (severe > elevated) return "Disk filling: the refuse horizon must not be longer than the slow-down one.";
+  if (severe > elevated)
+    return "Disk filling: the refuse horizon must not be longer than the slow-down one.";
   return null;
 }
 

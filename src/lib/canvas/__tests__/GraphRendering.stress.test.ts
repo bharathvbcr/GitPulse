@@ -135,8 +135,7 @@ describe("long-edge rendering under stress", () => {
     // One connector stroke plus node-repair stamps for the visible rows its
     // conservative bounding box touches — bounded by the ~20-row window,
     // NEVER by the 20k-row history.
-    const totalOps =
-      (counts.stroke ?? 0) + (counts.beginPath ?? 0) + (counts.bezier ?? 0);
+    const totalOps = (counts.stroke ?? 0) + (counts.beginPath ?? 0) + (counts.bezier ?? 0);
     expect(counts.stroke!).toBeGreaterThan(0);
     expect(totalOps).toBeLessThanOrEqual(4 * 21);
   });
@@ -161,9 +160,7 @@ describe("long-edge rendering under stress", () => {
       },
     );
     const { ctx, counts } = countingContext();
-    expect(() =>
-      renderer.drawLongConnectors(ctx, rows, 0, 6, 0, 720, {}),
-    ).not.toThrow();
+    expect(() => renderer.drawLongConnectors(ctx, rows, 0, 6, 0, 720, {})).not.toThrow();
     expect(counts.stroke ?? 0).toBe(0);
     expect(() => renderer.render(ctx, rows, 0, 6, 0)).not.toThrow();
   });

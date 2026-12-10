@@ -251,7 +251,9 @@
     const row = rows[index];
     if (!row) return;
     cursor = index;
-    const action = resolveRowAction(row.id, armedBase, compareGesture, (id) => indexOfCommit(ids, id));
+    const action = resolveRowAction(row.id, armedBase, compareGesture, (id) =>
+      indexOfCommit(ids, id),
+    );
     switch (action.kind) {
       case "arm":
         armedPick = action.commitId;

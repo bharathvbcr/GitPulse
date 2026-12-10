@@ -76,7 +76,10 @@ export const MAVI_CHAT_WIDTH_CSS: Readonly<Record<MaviChatWidth, string>> = {
 };
 
 export const MAVI_DENSITY_CSS: Readonly<
-  Record<MaviDensity, { readonly turnGap: string; readonly rowGap: string; readonly bubblePad: string }>
+  Record<
+    MaviDensity,
+    { readonly turnGap: string; readonly rowGap: string; readonly bubblePad: string }
+  >
 > = {
   compact: { turnGap: "16px", rowGap: "6px", bubblePad: "7px 11px" },
   comfortable: { turnGap: "24px", rowGap: "10px", bubblePad: "10px 14px" },
@@ -101,7 +104,12 @@ function clampWidth(px: number, min: number, max: number, fallback: number): num
 }
 
 export function clampRailWidth(px: number): number {
-  return clampWidth(px, MAVI_RAIL_WIDTH_BOUNDS.min, MAVI_RAIL_WIDTH_BOUNDS.max, MAVI_RAIL_WIDTH_BOUNDS.default);
+  return clampWidth(
+    px,
+    MAVI_RAIL_WIDTH_BOUNDS.min,
+    MAVI_RAIL_WIDTH_BOUNDS.max,
+    MAVI_RAIL_WIDTH_BOUNDS.default,
+  );
 }
 
 export function clampChangesWidth(px: number): number {
@@ -172,11 +180,19 @@ export function parseMaviPrefs(raw: unknown): MaviPrefs {
     expandTools: parseBool(obj.expandTools, MAVI_PREF_DEFAULTS.expandTools),
     showTurnMeta: parseBool(obj.showTurnMeta, MAVI_PREF_DEFAULTS.showTurnMeta),
     sendKey: isSendKey(obj.sendKey) ? obj.sendKey : MAVI_PREF_DEFAULTS.sendKey,
-    messageStyle: isMessageStyle(obj.messageStyle) ? obj.messageStyle : MAVI_PREF_DEFAULTS.messageStyle,
-    defaultAgent: isDefaultAgent(obj.defaultAgent) ? obj.defaultAgent : MAVI_PREF_DEFAULTS.defaultAgent,
+    messageStyle: isMessageStyle(obj.messageStyle)
+      ? obj.messageStyle
+      : MAVI_PREF_DEFAULTS.messageStyle,
+    defaultAgent: isDefaultAgent(obj.defaultAgent)
+      ? obj.defaultAgent
+      : MAVI_PREF_DEFAULTS.defaultAgent,
     summarizeOnEnd: parseBool(obj.summarizeOnEnd, MAVI_PREF_DEFAULTS.summarizeOnEnd),
-    summaryEngine: isSummaryEngine(obj.summaryEngine) ? obj.summaryEngine : MAVI_PREF_DEFAULTS.summaryEngine,
-    summaryModel: isValidSummaryModel(obj.summaryModel) ? obj.summaryModel : MAVI_PREF_DEFAULTS.summaryModel,
+    summaryEngine: isSummaryEngine(obj.summaryEngine)
+      ? obj.summaryEngine
+      : MAVI_PREF_DEFAULTS.summaryEngine,
+    summaryModel: isValidSummaryModel(obj.summaryModel)
+      ? obj.summaryModel
+      : MAVI_PREF_DEFAULTS.summaryModel,
   };
 }
 

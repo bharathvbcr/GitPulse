@@ -23,8 +23,10 @@ export function isSourceMapPath(filePath) {
  * @returns {boolean}
  */
 export function hasSourceMapComment(filePath, text) {
-  return SOURCE_MAP_SCANNED_EXTENSIONS.has(path.extname(filePath).toLowerCase())
-    && SOURCE_MAP_REFERENCE.test(text);
+  return (
+    SOURCE_MAP_SCANNED_EXTENSIONS.has(path.extname(filePath).toLowerCase()) &&
+    SOURCE_MAP_REFERENCE.test(text)
+  );
 }
 
 /**
@@ -38,8 +40,11 @@ export function isSourceMapDocument(data) {
   if (data.length < 2 || data.length > 64 * 1024 * 1024) return false;
   let offset = data[0] === 0xef && data[1] === 0xbb && data[2] === 0xbf ? 3 : 0;
   while (
-    offset < data.length
-    && (data[offset] === 0x20 || data[offset] === 0x09 || data[offset] === 0x0a || data[offset] === 0x0d)
+    offset < data.length &&
+    (data[offset] === 0x20 ||
+      data[offset] === 0x09 ||
+      data[offset] === 0x0a ||
+      data[offset] === 0x0d)
   ) {
     offset += 1;
   }
@@ -47,11 +52,12 @@ export function isSourceMapDocument(data) {
   try {
     const parsed = JSON.parse(data.toString("utf8", offset));
     return Boolean(
-      parsed
-      && typeof parsed === "object"
-      && !Array.isArray(parsed)
-      && parsed.version === 3
-      && ((typeof parsed.mappings === "string" && Array.isArray(parsed.sources)) || Array.isArray(parsed.sections)),
+      parsed &&
+        typeof parsed === "object" &&
+        !Array.isArray(parsed) &&
+        parsed.version === 3 &&
+        ((typeof parsed.mappings === "string" && Array.isArray(parsed.sources)) ||
+          Array.isArray(parsed.sections)),
     );
   } catch {
     return false;
@@ -82,8 +88,12 @@ export function shippedSourceMaps(dir) {
       const relative = path.relative(dir, full).split(path.sep).join("/");
       if (isSourceMapPath(entry.name)) found.push(relative);
       else if (entry.isDirectory()) walk(full);
-      else if (entry.isFile() && SOURCE_MAP_SCANNED_EXTENSIONS.has(path.extname(entry.name).toLowerCase())
-        && hasSourceMapComment(entry.name, readFileSync(full, "utf8"))) found.push(relative);
+      else if (
+        entry.isFile() &&
+        SOURCE_MAP_SCANNED_EXTENSIONS.has(path.extname(entry.name).toLowerCase()) &&
+        hasSourceMapComment(entry.name, readFileSync(full, "utf8"))
+      )
+        found.push(relative);
     }
   };
   walk(dir);
@@ -99,7 +109,11 @@ export function shippedSourceMaps(dir) {
  * of an untagged commit may still be the build behind an installed app, so it
  * is only ever bounded by count, and by a larger one.
  */
-export const DEFAULT_RETENTION = Object.freeze({ keepDirty: 3, maxDirtyAgeMs: 14 * DAY_MS, keepClean: 5 });
+export const DEFAULT_RETENTION = Object.freeze({
+  keepDirty: 3,
+  maxDirtyAgeMs: 14 * DAY_MS,
+  keepClean: 5,
+});
 
 /**
  * @typedef {{ keepDirty?: number, maxDirtyAgeMs?: number, keepClean?: number,
@@ -132,18 +146,31 @@ export function privateSourceMaps(stamp, root = path.resolve(".build-evidence"),
         let maps = 0;
         for (const [name, output] of Object.entries(bundle)) {
           const destination = path.resolve(directory, name);
-          if (!destination.startsWith(`${directory}${path.sep}`)) this.error("Unsafe build evidence path");
+          if (!destination.startsWith(`${directory}${path.sep}`))
+            this.error("Unsafe build evidence path");
           if (output.type === "chunk" || name.endsWith(".map")) {
             const content = output.type === "chunk" ? output.code : output.source;
             mkdirSync(path.dirname(destination), { recursive: true, mode: 0o700 });
             writeFileSync(destination, content, { mode: 0o600 });
-            if (output.type === "chunk") chunks[name] = createHash("sha256").update(output.code).digest("hex");
-            if (name.endsWith(".map")) { maps++; delete bundle[name]; }
+            if (output.type === "chunk")
+              chunks[name] = createHash("sha256").update(output.code).digest("hex");
+            if (name.endsWith(".map")) {
+              maps++;
+              delete bundle[name];
+            }
           }
         }
         if (!maps) this.error("Build produced no private source maps");
-        writeFileSync(path.join(directory, "manifest.json"), JSON.stringify({ ...stamp, chunks, maps }, null, 2), { mode: 0o600 });
-        this.emitFile({ type: "asset", fileName: "build-info.json", source: JSON.stringify(stamp) });
+        writeFileSync(
+          path.join(directory, "manifest.json"),
+          JSON.stringify({ ...stamp, chunks, maps }, null, 2),
+          { mode: 0o600 },
+        );
+        this.emitFile({
+          type: "asset",
+          fileName: "build-info.json",
+          source: JSON.stringify(stamp),
+        });
       },
     },
     writeBundle(options) {
@@ -152,12 +179,14 @@ export function privateSourceMaps(stamp, root = path.resolve(".build-evidence"),
       // evidence of the build it was meant to replace.
       if (options.dir) {
         const leaked = shippedSourceMaps(options.dir);
-        if (leaked.length) this.error(`the bundle would ship its source maps: ${leaked.join(", ")}`);
+        if (leaked.length)
+          this.error(`the bundle would ship its source maps: ${leaked.join(", ")}`);
       }
       const { pruned, failed } = pruneEvidence(evidenceRoot, stamp.id, retention);
       // A snapshot that could not be removed is a disk-space problem, not a
       // broken build: the bundle is already written. Say so, loudly.
-      for (const failure of failed) this.warn(`build evidence ${failure.id} was not pruned: ${failure.error}`);
+      for (const failure of failed)
+        this.warn(`build evidence ${failure.id} was not pruned: ${failure.error}`);
       if (pruned.length) this.info(`pruned ${pruned.length} build evidence snapshot(s)`);
     },
   };
@@ -198,13 +227,23 @@ export function pruneEvidence(root, currentId, retention = {}) {
     if (snapshot.dirty) dirty.push(snapshot);
     else clean.push(snapshot);
   }
-  const newestFirst = (/** @type {{ builtAt: number }} */ a, /** @type {{ builtAt: number }} */ b) => b.builtAt - a.builtAt;
+  const newestFirst = (
+    /** @type {{ builtAt: number }} */ a,
+    /** @type {{ builtAt: number }} */ b,
+  ) => b.builtAt - a.builtAt;
   dirty.sort(newestFirst);
   clean.sort(newestFirst);
-  const doomed = dirty.filter((s, i) => i >= keepDirty || now - s.builtAt > maxDirtyAgeMs).map((s) => s.id);
+  const doomed = dirty
+    .filter((s, i) => i >= keepDirty || now - s.builtAt > maxDirtyAgeMs)
+    .map((s) => s.id);
   const released = clean.length ? (retention.releaseRevisions ?? releaseRevisions)() : null;
   if (released) {
-    doomed.push(...clean.filter((s) => !released.has(s.revision)).slice(keepClean).map((s) => s.id));
+    doomed.push(
+      ...clean
+        .filter((s) => !released.has(s.revision))
+        .slice(keepClean)
+        .map((s) => s.id),
+    );
   }
   /** @type {string[]} */
   const pruned = [];
@@ -230,8 +269,14 @@ function readSnapshot(root, id) {
   try {
     const manifest = JSON.parse(readFileSync(path.join(root, id, "manifest.json"), "utf8"));
     const builtAt = Date.parse(manifest?.builtAt);
-    if (manifest?.id !== id || typeof manifest.dirty !== "boolean" || typeof manifest.revision !== "string"
-      || !manifest.revision || !Number.isFinite(builtAt)) return null;
+    if (
+      manifest?.id !== id ||
+      typeof manifest.dirty !== "boolean" ||
+      typeof manifest.revision !== "string" ||
+      !manifest.revision ||
+      !Number.isFinite(builtAt)
+    )
+      return null;
     return { id, dirty: manifest.dirty, revision: manifest.revision, builtAt };
   } catch {
     return null;

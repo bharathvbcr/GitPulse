@@ -26,7 +26,10 @@ function importedBindings(script: string): Set<string> {
     for (const spec of match[1].split(",")) {
       const trimmed = spec.trim();
       if (!trimmed || trimmed.startsWith("type ")) continue;
-      const local = trimmed.split(/\s+as\s+/).at(-1)?.trim();
+      const local = trimmed
+        .split(/\s+as\s+/)
+        .at(-1)
+        ?.trim();
       if (local) names.add(local);
     }
   }
@@ -70,9 +73,7 @@ describe("App view code splitting", () => {
       script,
       `${view} is statically imported, which puts it back in the entry chunk`,
     ).not.toMatch(new RegExp(`import\\s+${view}\\s+from`));
-    expect(script, `${view} has no dynamic loader`).toContain(
-      `const load${view} = () => import(`,
-    );
+    expect(script, `${view} has no dynamic loader`).toContain(`const load${view} = () => import(`);
     // Used in the template, not necessarily as `load={…}` on a LazyView:
     // a loader may be handed to a view that owns the section it belongs to
     // (History takes the reflog's, for Graph's HEAD-moves list). What must never happen is a loader that
@@ -286,7 +287,9 @@ describe("App overlay wiring", () => {
     expect(source).toContain("await editorFileSaveQueue.whenIdle()");
     expect(source).toContain("hasUnsavedEditorDrafts()");
     expect(source).toContain("Quit with Unsaved Edits?");
-    expect(source).toContain("Conflict drafts are retained for recovery when local storage is available");
+    expect(source).toContain(
+      "Conflict drafts are retained for recovery when local storage is available",
+    );
     // Every deferred save is flushed before the native exit, through the one
     // registry the stores join, not a list App keeps by hand.
     const flushCall = source.indexOf("    flushBeforeExit();\n    exitApproved = true;");
@@ -305,7 +308,9 @@ describe("App overlay wiring", () => {
     expect(managed).toBeGreaterThan(-1);
     expect(managed).toBeLessThan(body.indexOf("decideQuitTerminals({"));
     expect(body).toContain("listRuns: listAllLiveRuns");
-    expect(body).toMatch(/if \(managedRuns\.cancelled\) \{ cancelNativeExitRequest\(\); return; \}/);
+    expect(body).toMatch(
+      /if \(managedRuns\.cancelled\) \{ cancelNativeExitRequest\(\); return; \}/,
+    );
     expect(source).toContain('import { listAllLiveRuns } from "./lib/workbench/client"');
   });
 
@@ -320,12 +325,14 @@ describe("App overlay wiring", () => {
     expect(body).toContain("if (exitRequestPending) return;");
     expect(cancelled.length).toBe(returns.length - 1);
     expect(cancelled.length).toBeGreaterThanOrEqual(5);
-    expect(body).toContain("cancelNativeExitRequest();\n      diagnostics.error(\"desktop:exit\"");
+    expect(body).toContain('cancelNativeExitRequest();\n      diagnostics.error("desktop:exit"');
 
     // The acknowledgement goes out before the confirmation can await anything.
     const listener = source.slice(source.indexOf('listen<void>("gitpulse-exit-requested"'));
     expect(listener.indexOf('answer: "seen"')).toBeGreaterThan(-1);
-    expect(listener.indexOf('answer: "seen"')).toBeLessThan(listener.indexOf("answerNativeExitRequest()"));
+    expect(listener.indexOf('answer: "seen"')).toBeLessThan(
+      listener.indexOf("answerNativeExitRequest()"),
+    );
   });
 
   it("owns boot unlistens through createListenerTracker, not an inline array", () => {
@@ -360,9 +367,13 @@ describe("App overlay wiring", () => {
     // The Diagnostics write goes through mirrorUserFacingError, which skips the
     // internal-fault sentence describeError already recorded.
     expect(effect.indexOf("mirrorUserFacingError(")).toBeGreaterThan(-1);
-    expect(effect.indexOf("untrack(() => {")).toBeLessThan(effect.indexOf("mirrorUserFacingError("));
+    expect(effect.indexOf("untrack(() => {")).toBeLessThan(
+      effect.indexOf("mirrorUserFacingError("),
+    );
     expect(effect.indexOf("untrack(() => {")).toBeLessThan(effect.indexOf("toastStore.error"));
-    expect(effect.indexOf("untrack(() => {")).toBeLessThan(effect.indexOf("repoStore.setError(null)"));
+    expect(effect.indexOf("untrack(() => {")).toBeLessThan(
+      effect.indexOf("repoStore.setError(null)"),
+    );
   });
 
   it("catches up the harness journal only on a genuine repository path change", () => {
@@ -380,7 +391,6 @@ describe("App overlay wiring", () => {
     expect(effect.indexOf("untrack(() => {")).toBeLessThan(effect.indexOf("harnessStore.catchUp"));
   });
 });
-
 
 describe("App chrome preferences", () => {
   it("has one Open entry point, on the tab strip, with Clone wired beside it", () => {
@@ -413,7 +423,9 @@ describe("App chrome preferences", () => {
     const start = source.indexOf('paneCrashes.report("sidebar"');
     expect(start).toBeGreaterThan(-1);
     expect(source.slice(Math.max(0, start - 120), start)).toContain("failed={sidebarFailed}");
-    expect(source).toMatch(/\{#snippet sidebarFailed[\s\S]*?<RepoPaneRecovery \{reset\} \/>[\s\S]*?\{\/snippet\}/);
+    expect(source).toMatch(
+      /\{#snippet sidebarFailed[\s\S]*?<RepoPaneRecovery \{reset\} \/>[\s\S]*?\{\/snippet\}/,
+    );
   });
 
   it("isolates StatusBar crashes under the status pane boundary", () => {
@@ -429,7 +441,9 @@ describe("App chrome preferences", () => {
     // Tasks, Open, Recents and the app-wide keydown listener.
     const idx = source.indexOf("<RepoTabBar");
     expect(idx).toBeGreaterThan(-1);
-    expect(source).toContain("<RepoTabBar onOpen={() => void repoStore.pickAndOpenRepo()} onClone={openCloneDialog} />");
+    expect(source).toContain(
+      "<RepoTabBar onOpen={() => void repoStore.pickAndOpenRepo()} onClone={openCloneDialog} />",
+    );
     expect(source.slice(Math.max(0, idx - 160), idx)).not.toContain("autoHideRepoTabs");
   });
 
@@ -441,7 +455,6 @@ describe("App chrome preferences", () => {
     );
   });
 });
-
 
 describe("App display preferences", () => {
   /**
@@ -498,7 +511,9 @@ describe("the two header rows", () => {
     // Row 2 follows row 1 and sits under the same crash boundary.
     expect(viewBar).toBeGreaterThan(headerEnd);
     expect(source.indexOf("</svelte:boundary>", viewBar)).toBeGreaterThan(viewBar);
-    expect(source.slice(source.indexOf("<svelte:boundary"), header)).toContain('paneCrashes.report("header"');
+    expect(source.slice(source.indexOf("<svelte:boundary"), header)).toContain(
+      'paneCrashes.report("header"',
+    );
   });
 
   it("drops the wordmark: the title bar carries the logo mark and no control after it but the tabs", () => {
@@ -511,25 +526,35 @@ describe("the two header rows", () => {
   });
 
   it("orders the host-wide chips Manvi then Diagnostics, last, so the badge sits at the corner", () => {
-    const row = source.slice(source.indexOf('class="gp-titlebar-actions'), source.indexOf("</header>"));
+    const row = source.slice(
+      source.indexOf('class="gp-titlebar-actions'),
+      source.indexOf("</header>"),
+    );
     expect(row.indexOf("<HarnessBadge")).toBeGreaterThan(-1);
     expect(row.indexOf("<HarnessBadge")).toBeLessThan(row.indexOf('aria-label="Open Diagnostics"'));
   });
 
   it("keeps only the compact Manvi chip in the title bar, and only where the status bar is not showing it", () => {
-    const row = source.slice(source.indexOf('class="gp-titlebar-actions'), source.indexOf("</header>"));
+    const row = source.slice(
+      source.indexOf('class="gp-titlebar-actions'),
+      source.indexOf("</header>"),
+    );
     expect(row).toContain('<HarnessBadge variant="compact" />');
-    expect(row).not.toContain('<HarnessBadge />');
+    expect(row).not.toContain("<HarnessBadge />");
     // One signal: the status bar says whether it is on screen, the surface says whether it is visible.
-    expect(source).toContain('bind:shown={statusBarShown}');
+    expect(source).toContain("bind:shown={statusBarShown}");
     expect(source).toMatch(
       /manviInStatusBar = \$derived\(\$interfaceStore\.globalSurface === "repository" && statusBarShown\)/,
     );
   });
 
   it("makes each row its own container and gives both the dense glass fill", () => {
-    expect(source.slice(source.indexOf("<header"), source.indexOf("<header") + 200)).toContain("@container");
-    expect(source.slice(source.indexOf("<header"), source.indexOf("<header") + 300)).toContain("gp-repo-tabs");
+    expect(source.slice(source.indexOf("<header"), source.indexOf("<header") + 200)).toContain(
+      "@container",
+    );
+    expect(source.slice(source.indexOf("<header"), source.indexOf("<header") + 300)).toContain(
+      "gp-repo-tabs",
+    );
     expect(viewBarSource).toContain("@container gp-glass gp-repo-tabs");
     expect(viewBarSource).toMatch(/<nav[^>]*\bdata-viewbar\b/s);
   });
@@ -556,7 +581,10 @@ describe("title-bar overflow", () => {
   it("is measured from the controls, not from empty space", () => {
     expect(start).toBeGreaterThanOrEqual(0);
     expect(end).toBeGreaterThan(start);
-    const row = /<div class="([^"]*min-w-full[^"]*w-max[^"]*|[^"]*w-max[^"]*min-w-full[^"]*)"([^>]*)>/.exec(region);
+    const row =
+      /<div class="([^"]*min-w-full[^"]*w-max[^"]*|[^"]*w-max[^"]*min-w-full[^"]*)"([^>]*)>/.exec(
+        region,
+      );
     expect(row).not.toBeNull();
     // No padding after the last control...
     expect(row![1]).not.toMatch(/(^|\s)(px|pr|pe)-/);
@@ -567,9 +595,14 @@ describe("title-bar overflow", () => {
   });
 
   it("refuses the tab-changing native menu items while a prompt is open", () => {
-    const gate = source.slice(source.indexOf("canDispatch: (event) =>"), source.indexOf("open: () => void repoStore.pickAndOpenRepo()"));
+    const gate = source.slice(
+      source.indexOf("canDispatch: (event) =>"),
+      source.indexOf("open: () => void repoStore.pickAndOpenRepo()"),
+    );
     expect(gate).toContain("!exitRequestPending");
     expect(gate).toContain("!(isPromptOpen() && blockedWhilePrompting(event.id))");
-    expect(gate.indexOf("blockedWhilePrompting")).toBeLessThan(gate.indexOf("canDispatchMenuEvent("));
+    expect(gate.indexOf("blockedWhilePrompting")).toBeLessThan(
+      gate.indexOf("canDispatchMenuEvent("),
+    );
   });
 });

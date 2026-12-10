@@ -1,4 +1,9 @@
-import { displayName, identityKey, isCaseInsensitiveFs, type PathIdentityOptions } from "../repos/paths";
+import {
+  displayName,
+  identityKey,
+  isCaseInsensitiveFs,
+  type PathIdentityOptions,
+} from "../repos/paths";
 import { launcherLabel, type TabKind } from "./tabs";
 import type { EffectiveIsolation } from "../isolation/types";
 import type { AgentOscStatus } from "./commandBlocks";
@@ -56,7 +61,11 @@ export interface DockRepoGroup {
   collapsed: boolean;
 }
 
-export type CurrentRepoRef = string | null | undefined | { path?: string | null; name?: string | null };
+export type CurrentRepoRef =
+  | string
+  | null
+  | undefined
+  | { path?: string | null; name?: string | null };
 
 const RUNNING_STATUS_RE = /^(working|running|starting)$/i;
 const DANGER_ATTENTION_RE = /fail|error/i;
@@ -78,7 +87,10 @@ export function filterDockAgents(rows: readonly DockAgentRow[], query: string): 
   const tokens = query.trim().toLowerCase().split(/\s+/).filter(Boolean);
   if (tokens.length === 0) return [...rows];
   return rows.filter((row) => {
-    const kindLabel = row.launcher !== "file" && row.launcher !== "browser" ? launcherLabel(row.launcher) : row.launcher;
+    const kindLabel =
+      row.launcher !== "file" && row.launcher !== "browser"
+        ? launcherLabel(row.launcher)
+        : row.launcher;
     const haystack = [
       row.title,
       row.detail,
@@ -99,7 +111,10 @@ export function filterDockAgents(rows: readonly DockAgentRow[], query: string): 
 }
 
 /** Filter rows by quick status pill (`all`, `running`, `attention`, `done`). */
-export function filterDockAgentsByStatus(rows: readonly DockAgentRow[], filter: DockAgentFilter): DockAgentRow[] {
+export function filterDockAgentsByStatus(
+  rows: readonly DockAgentRow[],
+  filter: DockAgentFilter,
+): DockAgentRow[] {
   if (filter === "running") return rows.filter((row) => isDockAgentRunning(row));
   if (filter === "attention") return rows.filter((row) => Boolean(row.attention));
   if (filter === "done") return rows.filter((row) => Boolean(row.done) && !row.attention);
@@ -228,7 +243,8 @@ export function groupDockAgentsByRepo(
     const normalizedPathKey = effectivePath ? identityKey(effectivePath, pathOptions) : "";
     const isCurrent = normalizedPathKey
       ? Boolean(currentKey && normalizedPathKey === currentKey)
-      : isHere || Boolean(current.name && effectiveName.toLowerCase() === current.name.toLowerCase());
+      : isHere ||
+        Boolean(current.name && effectiveName.toLowerCase() === current.name.toLowerCase());
 
     const key = normalizedPathKey
       ? `path:${normalizedPathKey}`
@@ -310,7 +326,8 @@ export function oscStatusBadge(status: AgentOscStatus | null | undefined): DockA
 /** The attention a tab's OSC 7501 status asks for, marked when no local agent CLI was seen to send it. */
 export function oscAttentionLabel(status: AgentOscStatus | null | undefined): string | null {
   if (!status) return null;
-  const label = status.state === "blocked" ? "Needs input" : status.state === "error" ? "Failed" : null;
+  const label =
+    status.state === "blocked" ? "Needs input" : status.state === "error" ? "Failed" : null;
   if (!label || status.local !== false) return label;
   return `${label} (${NOT_LOCAL_AGENT_SUFFIX})`;
 }
@@ -371,7 +388,9 @@ export const ISOLATION_REDUCED_LABEL = "Isolation reduced";
  * the backend's own (`EffectiveIsolation.degraded_reason`): this never infers
  * a degradation, it only shows one the spawn path reported.
  */
-export function isolationReducedBadge(isolation: EffectiveIsolation | null | undefined): GatePostureBadge | null {
+export function isolationReducedBadge(
+  isolation: EffectiveIsolation | null | undefined,
+): GatePostureBadge | null {
   const reason = isolation?.degraded_reason?.trim();
   if (!reason) return null;
   return {

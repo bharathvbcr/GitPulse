@@ -75,11 +75,30 @@
       const transcript = await readLegacyTranscript(protocol, session.id);
       const label = legacySessionLabel(session);
       if (transcript.kind === "found") {
-        shown = { key, label, body: transcriptPlainText(transcript.text), notices: transcriptNotices(transcript) };
+        shown = {
+          key,
+          label,
+          body: transcriptPlainText(transcript.text),
+          notices: transcriptNotices(transcript),
+        };
       } else if (transcript.kind === "missing") {
-        shown = { key, label, body: "", notices: ["The host has no saved output for this session."] };
+        shown = {
+          key,
+          label,
+          body: "",
+          notices: ["The host has no saved output for this session."],
+        };
       } else {
-        shown = { key, label, body: "", notices: [transcript.kind === "unavailable" ? transcript.reason : `The output could not be read: ${transcript.reason}`] };
+        shown = {
+          key,
+          label,
+          body: "",
+          notices: [
+            transcript.kind === "unavailable"
+              ? transcript.reason
+              : `The output could not be read: ${transcript.reason}`,
+          ],
+        };
       }
     } finally {
       showing = null;

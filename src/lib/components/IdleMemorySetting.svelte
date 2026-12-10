@@ -30,12 +30,14 @@
     {
       value: "balanced",
       label: "Balanced",
-      title: "Shed off-screen caches after 45 s unfocused, deep-shed after 30 s hidden, and hibernate after 10 minutes hidden (Default)",
+      title:
+        "Shed off-screen caches after 45 s unfocused, deep-shed after 30 s hidden, and hibernate after 10 minutes hidden (Default)",
     },
     {
       value: "aggressive",
       label: "Aggressive",
-      title: "Shed off-screen caches after 20 s unfocused, deep-shed after 5 s hidden, and hibernate after 3 minutes hidden or under critical pressure",
+      title:
+        "Shed off-screen caches after 20 s unfocused, deep-shed after 5 s hidden, and hibernate after 3 minutes hidden or under critical pressure",
     },
   ];
 

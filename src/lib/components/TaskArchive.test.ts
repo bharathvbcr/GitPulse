@@ -66,7 +66,13 @@ describe("the dock takes its grounds from the shared material", () => {
  */
 describe("the dock owns no write path or policy of its own", () => {
   it("never calls the store's mutations itself", () => {
-    for (const forbidden of ["putTask", "deleteTask", "taskWrite", "new TaskBatch", "restoreDeletedTask"]) {
+    for (const forbidden of [
+      "putTask",
+      "deleteTask",
+      "taskWrite",
+      "new TaskBatch",
+      "restoreDeletedTask",
+    ]) {
       expect(source, `TaskArchive must not call ${forbidden}`).not.toContain(forbidden);
     }
   });
@@ -74,8 +80,12 @@ describe("the dock owns no write path or policy of its own", () => {
   it("stops at the caps the batch and the delete pass enforce, rather than inventing one", () => {
     // A cap of 100 (or 50) cannot be reached with the harness fixture's 34
     // archived tasks; the claim is that both are imported, never re-declared.
-    expect(source).toMatch(/import \{[^}]*\bMAX_TASK_SELECTION\b[^}]*\} from "\.\.\/workbench\/taskActions"/);
-    expect(source).toMatch(/import \{[^}]*\bMAX_DELETE_BATCH\b[^}]*\} from "\.\.\/workbench\/taskDelete"/);
+    expect(source).toMatch(
+      /import \{[^}]*\bMAX_TASK_SELECTION\b[^}]*\} from "\.\.\/workbench\/taskActions"/,
+    );
+    expect(source).toMatch(
+      /import \{[^}]*\bMAX_DELETE_BATCH\b[^}]*\} from "\.\.\/workbench\/taskDelete"/,
+    );
     expect(source).not.toMatch(/const\s+\w*[Cc]ap\w*\s*=\s*\d+/);
   });
 
@@ -96,7 +106,9 @@ describe("the dock owns no write path or policy of its own", () => {
 describe("the dock stays current after a write", () => {
   it("subscribes to the live event and accepts the board's direct nudge", () => {
     expect(source).toContain("loader.connect(");
-    expect(readFileSync(new URL("../workbench/liveLoader.ts", import.meta.url), "utf8")).toContain("changed: schedule");
+    expect(readFileSync(new URL("../workbench/liveLoader.ts", import.meta.url), "utf8")).toContain(
+      "changed: schedule",
+    );
     expect(source).toContain("refreshToken");
     expect(board).toContain("refreshToken={archiveToken}");
   });
@@ -107,7 +119,10 @@ describe("the dock stays current after a write", () => {
     // Not from loadBoard: that also runs on every debounced keystroke, and
     // would reset the dock's paging and selection under a reader who is
     // only typing in the board's search box.
-    const loadBoard = board.slice(board.indexOf("async function loadBoard("), board.indexOf("function taskWritten("));
+    const loadBoard = board.slice(
+      board.indexOf("async function loadBoard("),
+      board.indexOf("function taskWritten("),
+    );
     expect(loadBoard).not.toContain("taskWritten()");
   });
 });

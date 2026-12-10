@@ -35,7 +35,10 @@ describe("Lappi switches in a browser preview", () => {
   });
 
   it("starts with both switches off", () => {
-    expect(DEFAULT_LAPPI_SETTINGS).toEqual({ ask_on_ambiguous_commit_type: false, record_caller_data: false });
+    expect(DEFAULT_LAPPI_SETTINGS).toEqual({
+      ask_on_ambiguous_commit_type: false,
+      record_caller_data: false,
+    });
   });
 });
 

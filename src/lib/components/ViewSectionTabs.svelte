@@ -68,7 +68,12 @@
     return sectionsFor(view).filter((section) => listed.has(section.id));
   });
   const active = $derived(activeSectionFor(view, $repoStore.viewSections));
-  const activeIndex = $derived(Math.max(0, sections.findIndex((s) => s.id === active)));
+  const activeIndex = $derived(
+    Math.max(
+      0,
+      sections.findIndex((s) => s.id === active),
+    ),
+  );
   const groupLabel = $derived(VIEW_REGISTRY[view].label);
 
   let list: HTMLDivElement | undefined = $state();

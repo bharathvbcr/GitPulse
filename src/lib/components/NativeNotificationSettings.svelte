@@ -4,13 +4,38 @@
   import { onMount } from "svelte";
   import { isTauri } from "../platform";
   import { hostPlatform } from "../stores/platformStore";
-  import { desktopNotificationsSupported, notificationPermissionHint, notificationUnavailableReason, osDisplayName, systemSettingsName } from "../ui/platformCopy";
-  import { explainError, getNotificationSettings, nativeNotificationStatus, newID, notificationDraft, putNotificationSettings, type NativeNotificationStatus, type NotificationDraft, type NotificationSettings, type NotificationWrite, type Scope } from "../workbench/client";
+  import {
+    desktopNotificationsSupported,
+    notificationPermissionHint,
+    notificationUnavailableReason,
+    osDisplayName,
+    systemSettingsName,
+  } from "../ui/platformCopy";
+  import {
+    explainError,
+    getNotificationSettings,
+    nativeNotificationStatus,
+    newID,
+    notificationDraft,
+    putNotificationSettings,
+    type NativeNotificationStatus,
+    type NotificationDraft,
+    type NotificationSettings,
+    type NotificationWrite,
+    type Scope,
+  } from "../workbench/client";
   let { scope, taskID }: { scope: Scope; taskID?: string } = $props();
-  let saved = $state<NotificationSettings | null>(null), draft = $state<NotificationDraft | null>(null), native = $state<NativeNotificationStatus | null>(null);
-  let pending = $state<NotificationWrite | null>(null), busy = $state(false), error = $state("");
-  let quiet = $state(false), start = $state("22:00"), end = $state("07:00");
-  let disposed = false, loaded = false;
+  let saved = $state<NotificationSettings | null>(null),
+    draft = $state<NotificationDraft | null>(null),
+    native = $state<NativeNotificationStatus | null>(null);
+  let pending = $state<NotificationWrite | null>(null),
+    busy = $state(false),
+    error = $state("");
+  let quiet = $state(false),
+    start = $state("22:00"),
+    end = $state("07:00");
+  let disposed = false,
+    loaded = false;
   let expanded = $state(false);
   /**
    * Whether this host can deliver OS banners at all.
@@ -34,48 +59,120 @@
   const unavailable = $derived(
     supported
       ? null
-      : notificationUnavailableReason($hostPlatform.os, native?.available ?? false, native?.error ?? null),
+      : notificationUnavailableReason(
+          $hostPlatform.os,
+          native?.available ?? false,
+          native?.error ?? null,
+        ),
   );
-  const muteField = $derived(taskID ? "muted_task_ids" : scope.kind === "workspace" ? "muted_workspace_ids" : "muted_repository_ids");
-  const muted = $derived(!!draft?.[muteField].includes(taskID ?? (scope.kind !== "global" ? scope.id : "")));
-  const muteCount = $derived(draft ? draft.muted_workspace_ids.length + draft.muted_repository_ids.length + draft.muted_task_ids.length : 0);
+  const muteField = $derived(
+    taskID
+      ? "muted_task_ids"
+      : scope.kind === "workspace"
+        ? "muted_workspace_ids"
+        : "muted_repository_ids",
+  );
+  const muted = $derived(
+    !!draft?.[muteField].includes(taskID ?? (scope.kind !== "global" ? scope.id : "")),
+  );
+  const muteCount = $derived(
+    draft
+      ? draft.muted_workspace_ids.length +
+          draft.muted_repository_ids.length +
+          draft.muted_task_ids.length
+      : 0,
+  );
   async function refresh() {
-    if (busy || pending) return; busy = true; error = "";
+    if (busy || pending) return;
+    busy = true;
+    error = "";
     try {
-      const settings = await getNotificationSettings(); if (disposed) return;
-      saved = settings; draft = notificationDraft(settings); quiet = settings.quiet_start !== null;
-      if (settings.quiet_start !== null && settings.quiet_end !== null) { start = formatClockMinutes(settings.quiet_start); end = formatClockMinutes(settings.quiet_end); }
-      if (isTauri()) { const status = await nativeNotificationStatus(); if (!disposed) native = status; }
-    } catch (cause) { if (!disposed) error = explainError(cause); } finally { if (!disposed) busy = false; }
+      const settings = await getNotificationSettings();
+      if (disposed) return;
+      saved = settings;
+      draft = notificationDraft(settings);
+      quiet = settings.quiet_start !== null;
+      if (settings.quiet_start !== null && settings.quiet_end !== null) {
+        start = formatClockMinutes(settings.quiet_start);
+        end = formatClockMinutes(settings.quiet_end);
+      }
+      if (isTauri()) {
+        const status = await nativeNotificationStatus();
+        if (!disposed) native = status;
+      }
+    } catch (cause) {
+      if (!disposed) error = explainError(cause);
+    } finally {
+      if (!disposed) busy = false;
+    }
   }
-  onMount(() => () => { disposed = true; });
-  $effect(() => { if (expanded && !loaded) { loaded = true; void refresh(); } });
+  onMount(() => () => {
+    disposed = true;
+  });
+  $effect(() => {
+    if (expanded && !loaded) {
+      loaded = true;
+      void refresh();
+    }
+  });
   function toggleMute() {
-    if (!draft || !taskID && scope.kind === "global") return;
+    if (!draft || (!taskID && scope.kind === "global")) return;
     const id = taskID ?? (scope.kind !== "global" ? scope.id : "");
-    const ids = draft[muteField]; draft = { ...draft, [muteField]: muted ? ids.filter((value) => value !== id) : [...ids, id] };
+    const ids = draft[muteField];
+    draft = { ...draft, [muteField]: muted ? ids.filter((value) => value !== id) : [...ids, id] };
   }
   async function save() {
     if (busy || !saved || !draft) return;
-    busy = true; error = "";
+    busy = true;
+    error = "";
     try {
       if (!pending) {
-        const next = { ...draft, quiet_start: quiet ? parseClockMinutes(start) : null, quiet_end: quiet ? parseClockMinutes(end) : null };
-        if (quiet && next.quiet_start === next.quiet_end) throw new Error("Quiet-hour start and end must differ.");
-        if (next.enabled && isTauri() && (!native || !["authorized", "provisional"].includes(native.authorization))) {
-          const status = await nativeNotificationStatus(true); if (disposed) return; native = status;
-          if (!status.available || !["authorized", "provisional"].includes(status.authorization)) throw new Error(status.error ?? notificationPermissionHint($hostPlatform.os));
+        const next = {
+          ...draft,
+          quiet_start: quiet ? parseClockMinutes(start) : null,
+          quiet_end: quiet ? parseClockMinutes(end) : null,
+        };
+        if (quiet && next.quiet_start === next.quiet_end)
+          throw new Error("Quiet-hour start and end must differ.");
+        if (
+          next.enabled &&
+          isTauri() &&
+          (!native || !["authorized", "provisional"].includes(native.authorization))
+        ) {
+          const status = await nativeNotificationStatus(true);
+          if (disposed) return;
+          native = status;
+          if (!status.available || !["authorized", "provisional"].includes(status.authorization))
+            throw new Error(status.error ?? notificationPermissionHint($hostPlatform.os));
         }
-        pending = { ...next, id: "profile", expected_revision: saved.revision, request_id: newID() };
+        pending = {
+          ...next,
+          id: "profile",
+          expected_revision: saved.revision,
+          request_id: newID(),
+        };
       }
-      const result = await putNotificationSettings(pending); if (disposed) return;
-      saved = result; draft = notificationDraft(result); pending = null;
+      const result = await putNotificationSettings(pending);
+      if (disposed) return;
+      saved = result;
+      draft = notificationDraft(result);
+      pending = null;
     } catch (cause) {
       if (!disposed) {
         error = explainError(cause);
-        if (typeof cause === "object" && cause !== null && "code" in cause && !["transport_error", "worker_error", "protocol_error", "timeout"].includes(String(cause.code))) pending = null;
+        if (
+          typeof cause === "object" &&
+          cause !== null &&
+          "code" in cause &&
+          !["transport_error", "worker_error", "protocol_error", "timeout"].includes(
+            String(cause.code),
+          )
+        )
+          pending = null;
       }
-    } finally { if (!disposed) busy = false; }
+    } finally {
+      if (!disposed) busy = false;
+    }
   }
 </script>
 

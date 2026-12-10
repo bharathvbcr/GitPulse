@@ -69,9 +69,7 @@ export function parseReport(text) {
  * @param {Map<string, number>} bytesByTest @param {number} budgetBytes
  */
 export function overBudget(bytesByTest, budgetBytes) {
-  return [...bytesByTest]
-    .filter(([, bytes]) => bytes > budgetBytes)
-    .sort((a, b) => b[1] - a[1]);
+  return [...bytesByTest].filter(([, bytes]) => bytes > budgetBytes).sort((a, b) => b[1] - a[1]);
 }
 
 /** @param {string[]} argv */
@@ -88,9 +86,14 @@ function parseArgs(argv) {
     i += 1;
   }
   /** @type {[string, number][]} */
-  const counts = [["--budget-mib", options.budgetMib], ["--jobs", options.jobs], ["--top", options.top]];
+  const counts = [
+    ["--budget-mib", options.budgetMib],
+    ["--jobs", options.jobs],
+    ["--top", options.top],
+  ];
   for (const [name, number] of counts) {
-    if (!Number.isInteger(number) || number < 1) throw new Error(`${name} needs a positive integer`);
+    if (!Number.isInteger(number) || number < 1)
+      throw new Error(`${name} needs a positive integer`);
   }
   return options;
 }
@@ -98,14 +101,26 @@ function parseArgs(argv) {
 function libTestBinary() {
   const build = spawnSync(
     "cargo",
-    ["test", "--manifest-path", "src-tauri/Cargo.toml", "--lib", "--no-run", "--message-format=json"],
+    [
+      "test",
+      "--manifest-path",
+      "src-tauri/Cargo.toml",
+      "--lib",
+      "--no-run",
+      "--message-format=json",
+    ],
     { cwd: REPO_ROOT, encoding: "utf8", maxBuffer: 256 * MIB },
   );
   if (build.status !== 0) throw new Error(`cargo could not build the lib tests:\n${build.stderr}`);
   for (const line of build.stdout.split("\n")) {
     if (!line.startsWith("{")) continue;
     const message = JSON.parse(line);
-    if (message.reason === "compiler-artifact" && message.profile?.test && message.target?.name === "waylode_lib" && message.executable) {
+    if (
+      message.reason === "compiler-artifact" &&
+      message.profile?.test &&
+      message.target?.name === "waylode_lib" &&
+      message.executable
+    ) {
       return message.executable;
     }
   }
@@ -117,7 +132,10 @@ function libTestBinary() {
  * @param {string} filter
  */
 function listTests(binary, filter) {
-  const listed = spawnSync(binary, ["--list", "--format", "terse"], { encoding: "utf8", maxBuffer: 64 * MIB });
+  const listed = spawnSync(binary, ["--list", "--format", "terse"], {
+    encoding: "utf8",
+    maxBuffer: 64 * MIB,
+  });
   if (listed.status !== 0) throw new Error(`could not list tests:\n${listed.stderr}`);
   return listed.stdout
     .split("\n")
@@ -134,7 +152,11 @@ function listTests(binary, filter) {
 function runOne(binary, test, reportFile) {
   return new Promise((resolve) => {
     const child = spawn(binary, ["--exact", test, "--test-threads=1"], {
-      env: { ...process.env, GITPULSE_TEST_DISKIO_REPORT: reportFile, GITPULSE_TEST_WRITE_BUDGET: "0" },
+      env: {
+        ...process.env,
+        GITPULSE_TEST_DISKIO_REPORT: reportFile,
+        GITPULSE_TEST_WRITE_BUDGET: "0",
+      },
       stdio: "ignore",
     });
     child.on("close", (code, signal) => resolve({ test, code, signal }));
@@ -170,7 +192,9 @@ async function main() {
   const unmeasured = tests.filter((test) => !bytesByTest.has(test));
   const sorted = [...bytesByTest].sort((a, b) => b[1] - a[1]);
   const total = sorted.reduce((sum, [, bytes]) => sum + bytes, 0);
-  console.log(`measured ${bytesByTest.size} of ${tests.length} tests; ${(total / MIB).toFixed(0)} MiB written in all`);
+  console.log(
+    `measured ${bytesByTest.size} of ${tests.length} tests; ${(total / MIB).toFixed(0)} MiB written in all`,
+  );
   console.log(`largest ${Math.min(options.top, sorted.length)} writers:`);
   for (const [test, bytes] of sorted.slice(0, options.top)) {
     console.log(`  ${(bytes / MIB).toFixed(1).padStart(10)} MiB  ${test}`);
@@ -180,14 +204,23 @@ async function main() {
   if (offenders.length > 0) {
     ok = false;
     console.error(`\nOVER BUDGET (${options.budgetMib} MiB):`);
-    for (const [test, bytes] of offenders) console.error(`  ${(bytes / MIB).toFixed(1)} MiB  ${test}`);
+    for (const [test, bytes] of offenders)
+      console.error(`  ${(bytes / MIB).toFixed(1)} MiB  ${test}`);
   }
   if (unmeasured.length > 0 || unreadable.length > 0) {
     ok = false;
-    console.error(`\n${unmeasured.length} test(s) produced no measurement and ${unreadable.length} report line(s) were unreadable; an unmeasured test is not a test within budget.`);
+    console.error(
+      `\n${unmeasured.length} test(s) produced no measurement and ${unreadable.length} report line(s) were unreadable; an unmeasured test is not a test within budget.`,
+    );
     for (const test of unmeasured.slice(0, 20)) console.error(`  unmeasured: ${test}`);
   }
-  if (failed.length > 0) console.error(`\n${failed.length} test(s) failed when run alone (not a budget finding): ${failed.slice(0, 10).map((f) => f.test).join(", ")}`);
+  if (failed.length > 0)
+    console.error(
+      `\n${failed.length} test(s) failed when run alone (not a budget finding): ${failed
+        .slice(0, 10)
+        .map((f) => f.test)
+        .join(", ")}`,
+    );
   process.exit(ok ? 0 : 1);
 }
 

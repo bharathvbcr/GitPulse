@@ -135,7 +135,11 @@ async function scratchRepo(prefix: string, initial = "0.4.0-beta.1") {
 
 describe("bump-release-version", () => {
   it("validates release versions and enforces MSI numeric limits", () => {
-    expect(validateTargetVersion("0.4.0-beta.2")).toEqual({ ok: true, version: "0.4.0-beta.2", beta: 2 });
+    expect(validateTargetVersion("0.4.0-beta.2")).toEqual({
+      ok: true,
+      version: "0.4.0-beta.2",
+      beta: 2,
+    });
     expect(validateTargetVersion("v1.2.3")).toEqual({ ok: true, version: "1.2.3", beta: null });
     expect(validateTargetVersion("1.2.3-rc.1").ok).toBe(false);
     expect(validateTargetVersion("256.0.0").ok).toBe(false);
@@ -154,18 +158,20 @@ describe("bump-release-version", () => {
     expect(result.bundleTargets).toEqual([...BETA_BUNDLE_TARGETS]);
     expect(result.docReferences).toEqual([{ file: "README.md", line: 1, tag: "v0.4.0-beta.1" }]);
 
-    const tauri = JSON.parse(await readFile(path.join(dir, "src-tauri", "tauri.conf.json"), "utf8"));
+    const tauri = JSON.parse(
+      await readFile(path.join(dir, "src-tauri", "tauri.conf.json"), "utf8"),
+    );
     expect(tauri.version).toBe("0.4.0-beta.2");
     expect(tauri.bundle.windows.wix.version).toBe("0.4.0.2");
     expect(tauri.bundle.windows.wix.upgradeCode).toBe("b6ba8858-9476-58c2-a749-8f985b9a9d0a");
     expect(tauri.bundle.targets).toEqual([...BETA_BUNDLE_TARGETS]);
 
-    expect(await readFile(path.join(dir, "crates", "waylode-gate-proxy", "Cargo.toml"), "utf8")).toContain(
-      'version = "0.4.0-beta.2"',
-    );
-    expect(await readFile(path.join(dir, "crates", "waylode-gate-proxy", "Cargo.lock"), "utf8")).toContain(
-      'name = "waylode-gate-proxy"\nversion = "0.4.0-beta.2"',
-    );
+    expect(
+      await readFile(path.join(dir, "crates", "waylode-gate-proxy", "Cargo.toml"), "utf8"),
+    ).toContain('version = "0.4.0-beta.2"');
+    expect(
+      await readFile(path.join(dir, "crates", "waylode-gate-proxy", "Cargo.lock"), "utf8"),
+    ).toContain('name = "waylode-gate-proxy"\nversion = "0.4.0-beta.2"');
     expect(runVersionCheck({ sources: defaultSources(dir), tag: "v0.4.0-beta.2" }).ok).toBe(true);
   });
 
@@ -183,14 +189,18 @@ describe("bump-release-version", () => {
     expect(result.bundleTargets).toBe("all");
     expect(result.updated).toContain("CHANGELOG.md");
 
-    const tauri = JSON.parse(await readFile(path.join(dir, "src-tauri", "tauri.conf.json"), "utf8"));
+    const tauri = JSON.parse(
+      await readFile(path.join(dir, "src-tauri", "tauri.conf.json"), "utf8"),
+    );
     expect(tauri.version).toBe("0.4.0");
     expect(tauri.bundle.windows.wix.version).toBeUndefined();
     expect(tauri.bundle.windows.wix.upgradeCode).toBe("b6ba8858-9476-58c2-a749-8f985b9a9d0a");
     expect(tauri.bundle.targets).toBe("all");
 
     const changelog = await readFile(path.join(dir, "CHANGELOG.md"), "utf8");
-    expect(changelog).toContain("## [Unreleased]\n\n## [0.4.0] - 2026-12-01\n\n### Added\n\n- New release tooling");
+    expect(changelog).toContain(
+      "## [Unreleased]\n\n## [0.4.0] - 2026-12-01\n\n### Added\n\n- New release tooling",
+    );
 
     expect(runVersionCheck({ sources: defaultSources(dir), tag: "v0.4.0" }).ok).toBe(true);
   });
@@ -202,7 +212,9 @@ describe("bump-release-version", () => {
     expect(result.wixVersion).toBe("0.5.0.1");
     expect(result.bundleTargets).toEqual([...BETA_BUNDLE_TARGETS]);
 
-    const tauri = JSON.parse(await readFile(path.join(dir, "src-tauri", "tauri.conf.json"), "utf8"));
+    const tauri = JSON.parse(
+      await readFile(path.join(dir, "src-tauri", "tauri.conf.json"), "utf8"),
+    );
     expect(tauri.bundle.windows.wix.version).toBe("0.5.0.1");
     expect(tauri.bundle.windows.wix.upgradeCode).toBe("b6ba8858-9476-58c2-a749-8f985b9a9d0a");
     expect(tauri.bundle.targets).toEqual([...BETA_BUNDLE_TARGETS]);
@@ -222,19 +234,29 @@ describe("bump-release-version", () => {
 
   it("refuses empty or duplicate changelog promotion", () => {
     expect(() =>
-      promoteChangelog("# Changelog\n\n## [Unreleased]\n\n## [0.4.0] - 2026-11-18\n\n- x\n", "0.5.0", "2026-12-01"),
+      promoteChangelog(
+        "# Changelog\n\n## [Unreleased]\n\n## [0.4.0] - 2026-11-18\n\n- x\n",
+        "0.5.0",
+        "2026-12-01",
+      ),
     ).toThrow(/empty/);
     expect(() =>
-      promoteChangelog("# Changelog\n\n## [Unreleased]\n\n- y\n\n## [0.5.0] - 2026-11-18\n\n- x\n", "0.5.0", "2026-12-01"),
+      promoteChangelog(
+        "# Changelog\n\n## [Unreleased]\n\n- y\n\n## [0.5.0] - 2026-11-18\n\n- x\n",
+        "0.5.0",
+        "2026-12-01",
+      ),
     ).toThrow(/already has a section/);
   });
 
   it("rewrites only the targeted [package] / [[package]] versions in Cargo files", () => {
-    const toml = '[dependencies]\nserde = { version = "1.0.0" }\n\n[package]\nname = "waylode"\nversion = "0.4.0"\n';
+    const toml =
+      '[dependencies]\nserde = { version = "1.0.0" }\n\n[package]\nname = "waylode"\nversion = "0.4.0"\n';
     expect(rewriteCargoTomlVersion(toml, "0.5.0")).toBe(
       '[dependencies]\nserde = { version = "1.0.0" }\n\n[package]\nname = "waylode"\nversion = "0.5.0"\n',
     );
-    const lock = 'version = 4\n\n[[package]]\nname = "serde"\nversion = "1.0.0"\n\n[[package]]\nname = "waylode"\nversion = "0.4.0"\n';
+    const lock =
+      'version = 4\n\n[[package]]\nname = "serde"\nversion = "1.0.0"\n\n[[package]]\nname = "waylode"\nversion = "0.4.0"\n';
     expect(rewriteCargoLockVersion(lock, "waylode", "0.5.0")).toBe(
       'version = 4\n\n[[package]]\nname = "serde"\nversion = "1.0.0"\n\n[[package]]\nname = "waylode"\nversion = "0.5.0"\n',
     );
@@ -259,9 +281,15 @@ describe("bump-release-version", () => {
       "",
     ].join("\n");
     const promoted = promoteChangelog(withFooter, "0.4.0", "2026-12-01");
-    expect(promoted).toContain("[Unreleased]: https://github.com/bharathvbcr/GitPulse/compare/v0.4.0...HEAD");
-    expect(promoted).toContain("[0.4.0]: https://github.com/bharathvbcr/GitPulse/compare/v0.4.0-beta.1...v0.4.0");
-    expect(promoted).toContain("[0.4.0-beta.1]: https://github.com/bharathvbcr/GitPulse/releases/tag/v0.4.0-beta.1");
+    expect(promoted).toContain(
+      "[Unreleased]: https://github.com/bharathvbcr/GitPulse/compare/v0.4.0...HEAD",
+    );
+    expect(promoted).toContain(
+      "[0.4.0]: https://github.com/bharathvbcr/GitPulse/compare/v0.4.0-beta.1...v0.4.0",
+    );
+    expect(promoted).toContain(
+      "[0.4.0-beta.1]: https://github.com/bharathvbcr/GitPulse/releases/tag/v0.4.0-beta.1",
+    );
 
     // When ## [Unreleased] is the last heading before footer links, footer links must not be swallowed.
     const unreleasedOnly = [
@@ -295,32 +323,44 @@ describe("bump-release-version", () => {
 
   // A read-only mode bit does not stop a write on Windows, so the failure this
   // test needs cannot be made there.
-  it.skipIf(process.platform === "win32")("rolls back all earlier edits and cleans up temp files if a later write fails", async () => {
-    const dir = await scratchRepo("rollback", "0.4.0-beta.1");
-    const pkgBefore = await readFile(path.join(dir, "package.json"), "utf8");
-    const tauriBefore = await readFile(path.join(dir, "src-tauri", "tauri.conf.json"), "utf8");
-    // Make a later plugin manifest directory read-only so writing its temp file fails mid-bump.
-    const targetPlugin = path.join(dir, "plugins", "waylode", ".cursor-plugin", "plugin.json");
-    const parentDir = path.dirname(targetPlugin);
-    const { chmod, readdir } = await import("node:fs/promises");
-    await chmod(parentDir, 0o555);
-    try {
-      expect(() => bumpReleaseVersion({ root: dir, version: "0.4.0" })).toThrow();
-    } finally {
-      await chmod(parentDir, 0o755);
-    }
-    expect(await readFile(path.join(dir, "package.json"), "utf8")).toBe(pkgBefore);
-    expect(await readFile(path.join(dir, "src-tauri", "tauri.conf.json"), "utf8")).toBe(tauriBefore);
-    const leftover = (await readdir(dir)).filter((name) => name.includes(".tmp."));
-    expect(leftover).toEqual([]);
-  });
+  it.skipIf(process.platform === "win32")(
+    "rolls back all earlier edits and cleans up temp files if a later write fails",
+    async () => {
+      const dir = await scratchRepo("rollback", "0.4.0-beta.1");
+      const pkgBefore = await readFile(path.join(dir, "package.json"), "utf8");
+      const tauriBefore = await readFile(path.join(dir, "src-tauri", "tauri.conf.json"), "utf8");
+      // Make a later plugin manifest directory read-only so writing its temp file fails mid-bump.
+      const targetPlugin = path.join(dir, "plugins", "waylode", ".cursor-plugin", "plugin.json");
+      const parentDir = path.dirname(targetPlugin);
+      const { chmod, readdir } = await import("node:fs/promises");
+      await chmod(parentDir, 0o555);
+      try {
+        expect(() => bumpReleaseVersion({ root: dir, version: "0.4.0" })).toThrow();
+      } finally {
+        await chmod(parentDir, 0o755);
+      }
+      expect(await readFile(path.join(dir, "package.json"), "utf8")).toBe(pkgBefore);
+      expect(await readFile(path.join(dir, "src-tauri", "tauri.conf.json"), "utf8")).toBe(
+        tauriBefore,
+      );
+      const leftover = (await readdir(dir)).filter((name) => name.includes(".tmp."));
+      expect(leftover).toEqual([]);
+    },
+  );
 
   it("answers --help with exit 0 and emits valid --json on CLI dry-run", async () => {
     const help = await execFileAsync(process.execPath, [scriptPath, "--help"]);
     expect(help.stdout).toContain("Usage:");
 
     const dir = await scratchRepo("cli-json", "0.4.0-beta.1");
-    const dry = await execFileAsync(process.execPath, [scriptPath, "0.4.0", "--root", dir, "--dry-run", "--json"]);
+    const dry = await execFileAsync(process.execPath, [
+      scriptPath,
+      "0.4.0",
+      "--root",
+      dir,
+      "--dry-run",
+      "--json",
+    ]);
     const parsed = JSON.parse(dry.stdout);
     expect(parsed.ok).toBe(true);
     expect(parsed.dryRun).toBe(true);

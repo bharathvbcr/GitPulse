@@ -1,11 +1,12 @@
 ---
+
 title: Kitchen sink
 tags: [docs, markdown]
 ---
 
-# GitPulse *Markdown* `viewer`
+# GitPulse _Markdown_ `viewer`
 
-A paragraph with **bold**, _emphasis_, ***both***, ~~struck~~, ==highlighted **strong**==, `inline code`, a [relative link](docs/guide.md#install), a [root link](/README.md), an [external link](https://example.com/path?q=1), a [mail link](mailto:someone@example.com), a [section link](#tables), a [script link](javascript:alert(1)) and an autolink <https://example.org>.
+A paragraph with **bold**, _emphasis_, **_both_**, ~~struck~~, ==highlighted **strong**==, `inline code`, a [relative link](docs/guide.md#install), a [root link](/README.md), an [external link](https://example.com/path?q=1), a [mail link](mailto:someone@example.com), a [section link](#tables), a [script link](javascript:alert(1)) and an autolink <https://example.org>.
 
 Hard line break follows\
 next line. Inline math $e^{i\pi} + 1 = 0$ and a #tag and a [[Wiki Link]].
@@ -36,10 +37,10 @@ Term
 
 ## Tables
 
-| Left | Center | Right |
-|:-----|:------:|------:|
-| a | **b** | `c` |
-| long cell with a [link](https://example.com) | x | 1.0 |
+| Left                                         | Center | Right |
+| :------------------------------------------- | :----: | ----: |
+| a                                            | **b**  |   `c` |
+| long cell with a [link](https://example.com) |   x    |   1.0 |
 
 ## Quotes and callouts
 

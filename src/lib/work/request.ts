@@ -2,7 +2,9 @@
 export const WORK_TIMEOUT_MS = 20_000;
 
 export function workTimeout(value = WORK_TIMEOUT_MS): number {
-  return Number.isFinite(value) && value > 0 ? Math.min(WORK_TIMEOUT_MS, Math.max(1, value)) : WORK_TIMEOUT_MS;
+  return Number.isFinite(value) && value > 0
+    ? Math.min(WORK_TIMEOUT_MS, Math.max(1, value))
+    : WORK_TIMEOUT_MS;
 }
 
 /** The timeout error's text; the wait itself is `withDeadline` (../async/deadline.ts). */

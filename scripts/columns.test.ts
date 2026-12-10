@@ -17,7 +17,10 @@ describe("aligned columns", () => {
   });
 
   it("re-aligns when a longer label is added rather than needing hand-counted padding", () => {
-    const before = alignRows([{ label: "one", value: "1" }, { label: "two", value: "2" }]);
+    const before = alignRows([
+      { label: "one", value: "1" },
+      { label: "two", value: "2" },
+    ]);
     const after = alignRows([
       { label: "one", value: "1" },
       { label: "two", value: "2" },

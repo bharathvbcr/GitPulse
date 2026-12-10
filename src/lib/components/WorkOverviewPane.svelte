@@ -50,7 +50,9 @@
   const { conflictedCount, statuses } = repoStore;
   const isBare = $derived($repoStore.isBare);
   const op = $derived($repoStore.operation);
-  const live = $derived(!isBare && ($conflictedCount > 0 || op.operation !== null || op.probeFailed));
+  const live = $derived(
+    !isBare && ($conflictedCount > 0 || op.operation !== null || op.probeFailed),
+  );
   // Retained drafts are not reactive on their own; reading the statuses,
   // operation state and `$conflictDraftProbe` re-runs this whenever the
   // repository's status moves or an action inside the editor may have changed
@@ -136,7 +138,9 @@
     manualOpen = false;
     bumpConflictDraftProbe();
     void tick().then(() => {
-      const button = overviewSection?.querySelector<HTMLElement>('[data-testid="overview-conflicts-btn"]');
+      const button = overviewSection?.querySelector<HTMLElement>(
+        '[data-testid="overview-conflicts-btn"]',
+      );
       if (button && !button.hasAttribute("disabled")) {
         button.focus({ preventScroll: true });
       } else {

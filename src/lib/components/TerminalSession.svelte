@@ -68,22 +68,32 @@
     if (value === "transparent") return "#00000000";
     const channels = value.match(/^rgba?\(([^)]+)\)$/i);
     if (!channels) return value;
-    const parts = channels[1].split(/[\s,/]+/).filter(Boolean).map(Number);
+    const parts = channels[1]
+      .split(/[\s,/]+/)
+      .filter(Boolean)
+      .map(Number);
     if (parts.length < 3 || parts.slice(0, 3).some((n) => !Number.isFinite(n))) return value;
     const alpha = parts.length > 3 && Number.isFinite(parts[3]) ? parts[3] : 1;
     const byte = (n: number) =>
-      Math.max(0, Math.min(255, Math.round(n))).toString(16).padStart(2, "0");
+      Math.max(0, Math.min(255, Math.round(n)))
+        .toString(16)
+        .padStart(2, "0");
     const opacity = alpha >= 1 ? "" : byte(alpha * 255);
     return `#${parts.slice(0, 3).map(byte).join("")}${opacity}`;
   }
 
   function hexWithAlpha(value: string, alpha: number): string {
     const clean = hexColor(value).trim();
-    const byte = (n: number) => Math.max(0, Math.min(255, Math.round(n))).toString(16).padStart(2, "0");
+    const byte = (n: number) =>
+      Math.max(0, Math.min(255, Math.round(n)))
+        .toString(16)
+        .padStart(2, "0");
     const alphaHex = byte(alpha * 255);
     if (/^#[0-9a-f]{6}$/i.test(clean)) return `${clean.toLowerCase()}${alphaHex}`;
     if (/^#[0-9a-f]{3}$/i.test(clean)) {
-      const r = clean[1], g = clean[2], b = clean[3];
+      const r = clean[1],
+        g = clean[2],
+        b = clean[3];
       return `#${r}${r}${g}${g}${b}${b}${alphaHex}`.toLowerCase();
     }
     const triplet = clean.match(/^(\d{1,3})\s+(\d{1,3})\s+(\d{1,3})$/);
@@ -101,7 +111,9 @@
    * and populates all 16 ANSI colors from derived theme tokens (or optional
    * `--gp-ansi-*` overrides).
    */
-  export function buildTermTheme(v: (name: string, fallback: string) => string): Record<string, string> {
+  export function buildTermTheme(
+    v: (name: string, fallback: string) => string,
+  ): Record<string, string> {
     const accent = v("--accent-color", "#809eff");
     const fg = v("--text-primary", "#e9edf8");
     const bg = hexColor(v("--bg-terminal", "#141a29"));
@@ -144,7 +156,10 @@
    * rebuilds its colour set and refreshes the glyph atlas whether or not
    * anything changed, so an unchanged palette is not set again.
    */
-  export function sameTheme(a: Record<string, string> | null, b: Record<string, string> | null): boolean {
+  export function sameTheme(
+    a: Record<string, string> | null,
+    b: Record<string, string> | null,
+  ): boolean {
     if (!a || !b) return false;
     const keys = Object.keys(a);
     return keys.length === Object.keys(b).length && keys.every((key) => a[key] === b[key]);
@@ -195,7 +210,10 @@
     let lastProbe: ResolvedPathTarget | null = null;
     let firstError: string | null = null;
 
-    const tryProbe = async (rawPath: string, baseDir?: string | null): Promise<ResolvedPathTarget | null> => {
+    const tryProbe = async (
+      rawPath: string,
+      baseDir?: string | null,
+    ): Promise<ResolvedPathTarget | null> => {
       if (!isCurrent()) return null;
       try {
         const result = await options.probe(rawPath, baseDir);
@@ -276,7 +294,10 @@
         action.line === null
           ? ""
           : ` (line ${action.line}${action.column === null ? "" : `, column ${action.column}`})`;
-      const verb = (isHtmlFile(action.path) || isSvgFile(action.path)) && action.line === null ? "Preview" : "Open";
+      const verb =
+        (isHtmlFile(action.path) || isSvgFile(action.path)) && action.line === null
+          ? "Preview"
+          : "Open";
       if (action.repoPath) {
         const repoName = displayName(action.repoPath);
         return options.canSplit

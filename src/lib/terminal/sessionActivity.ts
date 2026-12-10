@@ -47,14 +47,21 @@ export const ATTENTION_EVENTS = {
   idle_prompt: { kind: "finished", urgency: "informational", label: "Waiting for you" },
   agent_needs_input: { kind: "needs-you", urgency: "blocking", label: "Needs your input" },
   elicitation_dialog: { kind: "needs-you", urgency: "blocking", label: "Asking you a question" },
-  elicitation_url_dialog: { kind: "needs-you", urgency: "blocking", label: "Asking you to open a link" },
+  elicitation_url_dialog: {
+    kind: "needs-you",
+    urgency: "blocking",
+    label: "Asking you to open a link",
+  },
   agent_completed: { kind: "finished", urgency: "informational", label: "Finished its work" },
   turn_finished: { kind: "finished", urgency: "informational", label: "Finished its turn" },
   error: { kind: "error", urgency: "error", label: "Stopped on an error" },
   prompt_submitted: { kind: "clear", urgency: "clear", label: "Working again" },
   tool_finished: { kind: "clear", urgency: "clear", label: "Working again" },
   session_ended: { kind: "clear", urgency: "clear", label: "Session ended" },
-} as const satisfies Record<string, { kind: AttentionKind | "clear"; urgency: AttentionUrgency; label: string }>;
+} as const satisfies Record<
+  string,
+  { kind: AttentionKind | "clear"; urgency: AttentionUrgency; label: string }
+>;
 
 /**
  * Semantic urgency of an attention announcement (`alerts::bridge::Urgency`).
@@ -249,12 +256,15 @@ export interface AutoWakeFacts {
  */
 export function canAutoWakePeerInbox(facts: AutoWakeFacts): boolean {
   if (!facts.autoWake) return false;
-  if (facts.inboxGeneration <= 0 || facts.attemptedGeneration >= facts.inboxGeneration) return false;
+  if (facts.inboxGeneration <= 0 || facts.attemptedGeneration >= facts.inboxGeneration)
+    return false;
   if (facts.foregroundProcess !== "agy") return false;
   const activity = facts.activity;
   if (!activity || !activity.fullyIdle || activity.dirtyPrompt) return false;
-  if (activity.lastInputAt != null && facts.now - activity.lastInputAt < PEER_QUIESCENCE_MS) return false;
-  if (activity.lastOutputAt != null && facts.now - activity.lastOutputAt < PEER_QUIESCENCE_MS) return false;
+  if (activity.lastInputAt != null && facts.now - activity.lastInputAt < PEER_QUIESCENCE_MS)
+    return false;
+  if (activity.lastOutputAt != null && facts.now - activity.lastOutputAt < PEER_QUIESCENCE_MS)
+    return false;
   return true;
 }
 
@@ -280,7 +290,10 @@ function rangeClass(ranges: ReadonlyArray<readonly [number, number]>): string {
   return `[${ranges.map(([lo, hi]) => (lo === hi ? at(lo) : `${at(lo)}-${at(hi)}`)).join("")}]`;
 }
 const HIDDEN = new RegExp(rangeClass(hiddenCodepoints.drop as Array<[number, number]>), "gu");
-const SEPARATORS = new RegExp(`${rangeClass(hiddenCodepoints.space as Array<[number, number]>)}+`, "gu");
+const SEPARATORS = new RegExp(
+  `${rangeClass(hiddenCodepoints.space as Array<[number, number]>)}+`,
+  "gu",
+);
 
 /**
  * Cleans and bounds text that came from a program: hidden characters dropped,
@@ -291,7 +304,9 @@ const SEPARATORS = new RegExp(`${rangeClass(hiddenCodepoints.space as Array<[num
  */
 export function clean(value: unknown, max: number): string | null {
   if (typeof value !== "string") return null;
-  const text = Array.from(value.replace(HIDDEN, "").replace(SEPARATORS, " ").trim()).slice(0, max).join("");
+  const text = Array.from(value.replace(HIDDEN, "").replace(SEPARATORS, " ").trim())
+    .slice(0, max)
+    .join("");
   return text || null;
 }
 
@@ -397,11 +412,13 @@ let pastCap = 0;
 let lastSummaryAt = -Infinity;
 
 function logUnknownEvent(event: unknown, now: number): void {
-  const name = typeof event === "string" ? clean(event, 64) ?? "" : `<${typeof event}>`;
+  const name = typeof event === "string" ? (clean(event, 64) ?? "") : `<${typeof event}>`;
   if (loggedUnknown.has(name)) return;
   if (loggedUnknown.size < MAX_LOGGED_UNKNOWN) {
     loggedUnknown.add(name);
-    console.warn(`[gitpulse-alerts] ignored an attention event this window does not know: ${JSON.stringify(name)}`);
+    console.warn(
+      `[gitpulse-alerts] ignored an attention event this window does not know: ${JSON.stringify(name)}`,
+    );
     return;
   }
   pastCap += 1;
@@ -417,7 +434,10 @@ function logUnknownEvent(event: unknown, now: number): void {
  * announcement: it came over IPC, from a native side that may be newer.
  * `attention: null` is a valid announcement: whatever stood was answered.
  */
-export function parseAttention(raw: unknown, now: number): { session: string; attention: SessionAttention | null } | null {
+export function parseAttention(
+  raw: unknown,
+  now: number,
+): { session: string; attention: SessionAttention | null } | null {
   if (!raw || typeof raw !== "object" || Array.isArray(raw)) return null;
   const row = raw as Record<string, unknown>;
   if (typeof row.session !== "string" || !SESSION_ID.test(row.session)) return null;
@@ -565,7 +585,10 @@ export function createSessionActivity(clock: () => number = () => Date.now()) {
   let pending: ReturnType<typeof setTimeout> | null = null;
 
   const publish = () => {
-    if (pending) { clearTimeout(pending); pending = null; }
+    if (pending) {
+      clearTimeout(pending);
+      pending = null;
+    }
     store.set(new Map(entries));
   };
   /**
@@ -579,10 +602,20 @@ export function createSessionActivity(clock: () => number = () => Date.now()) {
       lastThrottled = now;
       publish();
     } else if (!pending) {
-      pending = setTimeout(() => { pending = null; lastThrottled = clock(); store.set(new Map(entries)); }, ACTIVITY_PUBLISH_MS - (now - lastThrottled));
+      pending = setTimeout(
+        () => {
+          pending = null;
+          lastThrottled = clock();
+          store.set(new Map(entries));
+        },
+        ACTIVITY_PUBLISH_MS - (now - lastThrottled),
+      );
     }
   };
-  const update = (session: string, change: (current: SessionActivity) => SessionActivity): boolean => {
+  const update = (
+    session: string,
+    change: (current: SessionActivity) => SessionActivity,
+  ): boolean => {
     if (!SESSION_ID.test(session)) return false;
     const current = entries.get(session) ?? EMPTY;
     if (!entries.has(session) && entries.size >= MAX_TRACKED_ACTIVITY) {
@@ -590,10 +623,20 @@ export function createSessionActivity(clock: () => number = () => Date.now()) {
       let oldest: string | null = null;
       let oldestAt = Infinity;
       for (const [key, value] of entries) {
-        const at = Math.max(value.lastOutputAt ?? 0, value.lastInputAt ?? 0, value.attention?.at ?? 0);
-        if (at < oldestAt) { oldest = key; oldestAt = at; }
+        const at = Math.max(
+          value.lastOutputAt ?? 0,
+          value.lastInputAt ?? 0,
+          value.attention?.at ?? 0,
+        );
+        if (at < oldestAt) {
+          oldest = key;
+          oldestAt = at;
+        }
       }
-      if (oldest) { entries.delete(oldest); changed.delete(oldest); }
+      if (oldest) {
+        entries.delete(oldest);
+        changed.delete(oldest);
+      }
     }
     entries.set(session, change(current));
     return true;
@@ -610,7 +653,10 @@ export function createSessionActivity(clock: () => number = () => Date.now()) {
     subscribeStructural(run: (value: ReadonlyMap<string, SessionActivity>) => void): () => void {
       let last: ReadonlyMap<string, SessionActivity> | null = null;
       return store.subscribe((value) => {
-        if (last && sameApartFromOutput(last, value)) { last = value; return; }
+        if (last && sameApartFromOutput(last, value)) {
+          last = value;
+          return;
+        }
         last = value;
         run(value);
       });
@@ -624,12 +670,18 @@ export function createSessionActivity(clock: () => number = () => Date.now()) {
     title(session: string, value: string) {
       const now = clock();
       const rawClean = clean(value, MAX_TITLE);
-      const title = rawClean ? (stripTitleSpinner(rawClean) || null) : null;
+      const title = rawClean ? stripTitleSpinner(rawClean) || null : null;
       const existing = entries.get(session);
-      if (existing && existing.title === title && existing.lastOutputAt !== null && now - existing.lastOutputAt < ACTIVITY_PUBLISH_MS) {
+      if (
+        existing &&
+        existing.title === title &&
+        existing.lastOutputAt !== null &&
+        now - existing.lastOutputAt < ACTIVITY_PUBLISH_MS
+      ) {
         return;
       }
-      if (update(session, (current) => ({ ...current, title, lastOutputAt: now }))) publishThrottled(now);
+      if (update(session, (current) => ({ ...current, title, lastOutputAt: now })))
+        publishThrottled(now);
     },
     /**
      * The reader typed into the session: whatever it asked is answered, and
@@ -728,13 +780,15 @@ export function createSessionActivity(clock: () => number = () => Date.now()) {
         if ((changed.get(parsed.session) ?? -Infinity) >= since) continue;
         const rec = row && typeof row === "object" ? (row as Record<string, unknown>) : undefined;
         const age = rec?.age_ms;
-        const at = typeof age === "number" && Number.isFinite(age) && age >= 0
-          ? now - Math.min(age, MAX_REPLAY_AGE_MS)
-          : now;
+        const at =
+          typeof age === "number" && Number.isFinite(age) && age >= 0
+            ? now - Math.min(age, MAX_REPLAY_AGE_MS)
+            : now;
         const rawEvent = typeof rec?.event === "string" ? rec.event : null;
         const rawFullyIdle = typeof rec?.fully_idle === "boolean" ? rec.fully_idle : undefined;
         const rawProviderSessionId =
-          typeof rec?.provider_session_id === "string" && CANONICAL_UUID.test(rec.provider_session_id)
+          typeof rec?.provider_session_id === "string" &&
+          CANONICAL_UUID.test(rec.provider_session_id)
             ? rec.provider_session_id.toLowerCase()
             : undefined;
         const attention = { ...parsed.attention, at };
@@ -804,7 +858,9 @@ export async function bindAttention(
   clock: () => number = Date.now,
 ): Promise<() => void> {
   const since = clock();
-  const unlisten = await listen(ATTENTION_EVENT, (event) => { activity.announce(event.payload); });
+  const unlisten = await listen(ATTENTION_EVENT, (event) => {
+    activity.announce(event.payload);
+  });
   if (standing) {
     try {
       activity.replay(await standing(), since);

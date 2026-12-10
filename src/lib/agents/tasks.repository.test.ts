@@ -8,10 +8,24 @@ const PATHS = { caseInsensitive: false };
 
 function run(fields: Partial<TaskRun> & { id: string }): TaskRun {
   return {
-    revision: 1, updated_at: SECONDS, kind: "external_terminal", task_id: "t1", source_revision: 1,
-    task_title: "Fix the gate", repository_id: "r1", provider: "claude", permission_mode: "ask",
-    state: "running", cwd: "/scratch/attempt-1", created_at: SECONDS, expires_at: SECONDS + 600,
-    session_id: null, exit_code: null, reason: "", outcome_uncertain: false, ...fields,
+    revision: 1,
+    updated_at: SECONDS,
+    kind: "external_terminal",
+    task_id: "t1",
+    source_revision: 1,
+    task_title: "Fix the gate",
+    repository_id: "r1",
+    provider: "claude",
+    permission_mode: "ask",
+    state: "running",
+    cwd: "/scratch/attempt-1",
+    created_at: SECONDS,
+    expires_at: SECONDS + 600,
+    session_id: null,
+    exit_code: null,
+    reason: "",
+    outcome_uncertain: false,
+    ...fields,
   };
 }
 
@@ -23,7 +37,13 @@ const watch: TaskBoardWatch = {
   now: NOW,
 };
 
-const board = (runs: TaskRun[]) => ({ runs, complete: true, pending: new Map(), readAt: NOW, error: null });
+const board = (runs: TaskRun[]) => ({
+  runs,
+  complete: true,
+  pending: new Map(),
+  readAt: NOW,
+  error: null,
+});
 
 describe("P6: a task attempt's repository comes from its repository id", () => {
   it("uses the resolved repository path, never the attempt's directory", () => {

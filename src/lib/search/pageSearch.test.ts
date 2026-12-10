@@ -54,7 +54,10 @@ describe("page search registry", () => {
     // section switch.
     const graph = filter("graph");
     const diff = filter("diff");
-    const disposers = [registerPageSearch("history:graph", graph), registerPageSearch("history:diff", diff)];
+    const disposers = [
+      registerPageSearch("history:graph", graph),
+      registerPageSearch("history:diff", diff),
+    ];
     pageSearchFor("history:diff")?.setQuery("needle");
     expect(pageSearchFor("history:graph")?.query()).toBe("");
     expect(pageSearchFor("history:diff")?.query()).toBe("needle");
@@ -63,7 +66,8 @@ describe("page search registry", () => {
 
   it("reports a view's standing filter until its owner goes", () => {
     let applied = true;
-    const read = () => (applied ? { label: "Commits: “fix”", title: "Clear", clear: () => (applied = false) } : null);
+    const read = () =>
+      applied ? { label: "Commits: “fix”", title: "Clear", clear: () => (applied = false) } : null;
     const dispose = registerStandingFilter("history", read);
     expect(standingFilterFor("history")?.label).toBe("Commits: “fix”");
     expect(standingFilterFor("code")).toBeNull();

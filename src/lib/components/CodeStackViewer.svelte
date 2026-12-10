@@ -1,7 +1,6 @@
 <script module lang="ts">
   import { createRepoPanelCache } from "../panels/repoPanelCache";
 
-
   // Survives the per-tab remount so revisiting the stack view renders the
   // last-known hierarchy instantly; the fetch then refreshes it in place.
   const stackCache = createRepoPanelCache<StackHierarchyPayload>();

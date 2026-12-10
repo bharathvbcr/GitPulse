@@ -11,12 +11,21 @@
   import { askConfirm } from "../stores/modalStore";
   import { describeFailure } from "../ui/copy/describeFailure";
   import {
-    postAvailability, postConfirm, postedSummary, postVerifyResult, setVerifyStatus, verifyStatusEnabled,
+    postAvailability,
+    postConfirm,
+    postedSummary,
+    postVerifyResult,
+    setVerifyStatus,
+    verifyStatusEnabled,
   } from "../workbench/verifyStatus";
   import Toggle from "./Toggle.svelte";
   import VerificationChip from "./VerificationChip.svelte";
 
-  let { taskId, revision, repositoryPath = "" }: { taskId: string; revision: number; repositoryPath?: string } = $props();
+  let {
+    taskId,
+    revision,
+    repositoryPath = "",
+  }: { taskId: string; revision: number; repositoryPath?: string } = $props();
   // The repository's opt-in, as the app read it. `null` is "not read yet": the
   // action stays disabled until a read says `true`.
   let optedIn = $state<boolean | null>(null);
@@ -40,29 +49,44 @@
   async function refresh(targetTask = taskId) {
     try {
       const next = await getVerification(targetTask);
-      if (targetTask === taskId) { verification = next; error = ""; }
+      if (targetTask === taskId) {
+        verification = next;
+        error = "";
+      }
     } catch (e) {
       if (targetTask === taskId) error = failure("read", "the verification", e);
     }
   }
   async function verify() {
     if (busy) return;
-    busy = true; error = "";
-    try { await runVerification(taskId); }
-    catch (e) { error = failure("start", "the verification", e); }
-    finally { busy = false; }
+    busy = true;
+    error = "";
+    try {
+      await runVerification(taskId);
+    } catch (e) {
+      error = failure("start", "the verification", e);
+    } finally {
+      busy = false;
+    }
     await refresh();
   }
   async function readOptIn(path: string) {
-    optedIn = null; optInError = "";
+    optedIn = null;
+    optInError = "";
     if (path.trim() === "") return;
-    try { const enabled = await verifyStatusEnabled(path); if (path === repositoryPath) optedIn = enabled === true; }
-    catch (e) { if (path === repositoryPath) optInError = explainError(e); }
+    try {
+      const enabled = await verifyStatusEnabled(path);
+      if (path === repositoryPath) optedIn = enabled === true;
+    } catch (e) {
+      if (path === repositoryPath) optInError = explainError(e);
+    }
   }
   async function toggleOptIn(next: boolean) {
     if (savingOptIn || posting || repositoryPath.trim() === "") return;
     const target = repositoryPath;
-    savingOptIn = true; posted = ""; error = "";
+    savingOptIn = true;
+    posted = "";
+    error = "";
     try {
       await setVerifyStatus(target, next);
       if (!next && target === repositoryPath) withComment = false;
@@ -78,7 +102,8 @@
     const targetRepo = repositoryPath;
     const targetTask = taskId;
     const comment = withComment;
-    posted = ""; error = "";
+    posted = "";
+    error = "";
     if (!(await askConfirm({ ...postConfirm(comment) }))) return;
     if (targetRepo !== repositoryPath || targetTask !== taskId || !availability.allowed) return;
     posting = true;
@@ -86,8 +111,11 @@
       const result = await postVerifyResult(targetRepo, targetTask, { comment });
       if (targetRepo === repositoryPath && targetTask === taskId) posted = postedSummary(result);
     } catch (e) {
-      if (targetRepo === repositoryPath && targetTask === taskId) error = failure("post", "the verify result", e);
-    } finally { posting = false; }
+      if (targetRepo === repositoryPath && targetTask === taskId)
+        error = failure("post", "the verify result", e);
+    } finally {
+      posting = false;
+    }
   }
   $effect(() => {
     const id = taskId;
@@ -112,7 +140,9 @@
   });
   onMount(() =>
     // Stops while the window is hidden and polls once when it returns.
-    createAdaptiveTimer(() => { if (verification?.state === "running") void refresh(); }, 4000),
+    createAdaptiveTimer(() => {
+      if (verification?.state === "running") void refresh();
+    }, 4000),
   );
 </script>
 

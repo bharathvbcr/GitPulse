@@ -21,15 +21,25 @@ function popoverTags(markup: string): string[] {
   // A comment that names the action is not an element that uses it.
   const source = markup.replace(/<!--[\s\S]*?-->/g, (comment) => " ".repeat(comment.length));
   const tags: string[] = [];
-  for (let at = source.indexOf("use:popover"); at >= 0; at = source.indexOf("use:popover", at + 1)) {
+  for (
+    let at = source.indexOf("use:popover");
+    at >= 0;
+    at = source.indexOf("use:popover", at + 1)
+  ) {
     const start = source.lastIndexOf("<", at);
     let depth = 0;
     let quote = "";
     let end = at;
     for (; end < source.length; end += 1) {
       const ch = source[end];
-      if (quote) { if (ch === quote) quote = ""; continue; }
-      if (depth === 0 && (ch === '"' || ch === "'")) { quote = ch; continue; }
+      if (quote) {
+        if (ch === quote) quote = "";
+        continue;
+      }
+      if (depth === 0 && (ch === '"' || ch === "'")) {
+        quote = ch;
+        continue;
+      }
       if (ch === "{") depth += 1;
       else if (ch === "}") depth -= 1;
       else if (ch === ">" && depth === 0) break;
@@ -63,7 +73,10 @@ describe("popoverExit", () => {
 describe("every popover the action places leaves with the shared exit", () => {
   /** Elements that carry `use:popover` for dismissal only and own a different exit. Each names the evidence. */
   const OWN_EXIT: Record<string, { tag: RegExp; why: string }> = {
-    "lib/components/Sidebar.svelte": { tag: /out:panelOut/, why: "the floating sidebar slides out" },
+    "lib/components/Sidebar.svelte": {
+      tag: /out:panelOut/,
+      why: "the floating sidebar slides out",
+    },
     "lib/components/TerminalDock.svelte": {
       tag: /--gp-dock-exit-ms/,
       why: "the row holds the dock for --gp-dock-exit-ms while its sheet slides out through gp-dock-slide-out (data-phase)",
@@ -89,7 +102,8 @@ describe("every popover the action places leaves with the shared exit", () => {
 
   it("lets only the listed elements keep their own exit, and the shared one covers the rest", () => {
     for (const { rel, tag } of found) {
-      if (OWN_EXIT[rel]?.tag.test(tag)) expect(tag, `${rel}: ${OWN_EXIT[rel].why}`).not.toMatch(/\bout:popoverExit\b/);
+      if (OWN_EXIT[rel]?.tag.test(tag))
+        expect(tag, `${rel}: ${OWN_EXIT[rel].why}`).not.toMatch(/\bout:popoverExit\b/);
     }
     const shared = found.filter(({ tag }) => /\bout:popoverExit\b/.test(tag));
     expect(shared.length).toBeGreaterThanOrEqual(22);
@@ -99,6 +113,8 @@ describe("every popover the action places leaves with the shared exit", () => {
     const bar = readFileSync(join(SRC, "lib/components/RepoTabBar.svelte"), "utf8");
     expect(bar).not.toContain("popupExit");
     expect(bar.match(/in:popupEnter\s+out:popoverExit/g)).toHaveLength(2);
-    expect(readFileSync(join(SRC, "lib/ui/headerMotion.ts"), "utf8")).not.toMatch(/export const popupExit\b/);
+    expect(readFileSync(join(SRC, "lib/ui/headerMotion.ts"), "utf8")).not.toMatch(
+      /export const popupExit\b/,
+    );
   });
 });

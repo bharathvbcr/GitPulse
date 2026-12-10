@@ -64,7 +64,10 @@ export function formatRunSummary(res: TerminalRunResult): string {
     const cause = failureLine(err, out);
     if (cause) return cause;
   }
-  const firstLine = (text: string) => lines(text).find((line) => line.trim())?.trim() ?? "";
+  const firstLine = (text: string) =>
+    lines(text)
+      .find((line) => line.trim())
+      ?.trim() ?? "";
   const first = firstLine(err) || firstLine(out);
   if (first) return clampLine(first);
   return runPassed(res)

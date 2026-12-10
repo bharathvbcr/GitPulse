@@ -205,7 +205,8 @@ export function formatCentsUsd(cents: number): string {
 }
 
 export function formatRunnerBytes(bytes: number | null | undefined): string {
-  if (bytes === null || bytes === undefined || !Number.isFinite(bytes) || bytes < 0) return "unknown";
+  if (bytes === null || bytes === undefined || !Number.isFinite(bytes) || bytes < 0)
+    return "unknown";
   if (bytes >= 1024 ** 3) return `${(bytes / 1024 ** 3).toFixed(1)} GiB`;
   if (bytes >= 1024 ** 2) return `${(bytes / 1024 ** 2).toFixed(1)} MiB`;
   if (bytes >= 1024) return `${(bytes / 1024).toFixed(1)} KiB`;
@@ -311,7 +312,8 @@ export const MAX_SIGNIN_ACCOUNT_LEN = 32;
  */
 export function signinAccountNameError(raw: string): string | null {
   const name = raw.trim();
-  if (name === "default") return "`default` names the token saved without a name; choose another name.";
+  if (name === "default")
+    return "`default` names the token saved without a name; choose another name.";
   if (!new RegExp(`^[a-z0-9][a-z0-9-]{0,${MAX_SIGNIN_ACCOUNT_LEN - 1}}$`).test(name)) {
     return `An account name is 1 to ${MAX_SIGNIN_ACCOUNT_LEN} lowercase letters, digits or \`-\`, starting with a letter or digit.`;
   }
@@ -387,7 +389,10 @@ export function setRunnerMacSignin(
  * account (null or blank: the unnamed token). It cannot be read back.
  */
 export function saveRunnerMacSigninToken(token: string, account?: string | null): Promise<void> {
-  return invoke<void>("cmd_runner_mac_signin_token_save", { token: token.trim(), account: accountArg(account) });
+  return invoke<void>("cmd_runner_mac_signin_token_save", {
+    token: token.trim(),
+    account: accountArg(account),
+  });
 }
 
 /** Removes an account's token from the Keychain (null or blank: the unnamed one). */
@@ -543,7 +548,10 @@ export function probeNotice(probe: RunnerProbe): string {
 
 /** A sentence when the bring-back list is a capped sample; `null` when it is the whole list. */
 export function truncationNotice(
-  review: Pick<SnapshotReview, "files" | "files_total" | "files_truncated" | "merge_base" | "quarantine_ref">,
+  review: Pick<
+    SnapshotReview,
+    "files" | "files_total" | "files_truncated" | "merge_base" | "quarantine_ref"
+  >,
 ): string | null {
   if (!review.files_truncated) return null;
   return `Showing first ${review.files.length} of ${review.files_total} files. Inspect the rest with git diff ${review.merge_base}..${review.quarantine_ref}`;
@@ -552,14 +560,25 @@ export function truncationNotice(
 export type Parsed = { ok: true; value: number } | { ok: false; error: string };
 
 /** A whole number of at least `min` from typed text. Blank, non-numeric or too small input is an error, never a substitute. */
-export function parseWholeNumber(raw: string | number | null | undefined, label: string, min: number): Parsed {
+export function parseWholeNumber(
+  raw: string | number | null | undefined,
+  label: string,
+  min: number,
+): Parsed {
   const text = String(raw ?? "").trim();
   if (text === "") return { ok: false, error: `Enter ${label}.` };
   const value = Number(text);
   if (!Number.isFinite(value) || !Number.isInteger(value)) {
-    return { ok: false, error: `${label[0].toUpperCase()}${label.slice(1)} must be a whole number.` };
+    return {
+      ok: false,
+      error: `${label[0].toUpperCase()}${label.slice(1)} must be a whole number.`,
+    };
   }
-  if (value < min) return { ok: false, error: `${label[0].toUpperCase()}${label.slice(1)} must be at least ${min}.` };
+  if (value < min)
+    return {
+      ok: false,
+      error: `${label[0].toUpperCase()}${label.slice(1)} must be at least ${min}.`,
+    };
   return { ok: true, value };
 }
 

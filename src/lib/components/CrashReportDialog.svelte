@@ -73,7 +73,10 @@
       try {
         safeMode = await deps.safeMode();
       } catch (failure) {
-        toastStore.warning("Couldn't tell whether Waylode started in safe mode: " + describeError(failure, "crash-report"));
+        toastStore.warning(
+          "Couldn't tell whether Waylode started in safe mode: " +
+            describeError(failure, "crash-report"),
+        );
       }
     })();
     void (async () => {
@@ -85,7 +88,9 @@
         text = buildReport(pending, { includeLogs: false });
       } catch (failure) {
         // A crash we could not read is not "no crash": say so, once.
-        toastStore.error("Couldn't read the last crash report: " + describeError(failure, "crash-report"));
+        toastStore.error(
+          "Couldn't read the last crash report: " + describeError(failure, "crash-report"),
+        );
       }
     })();
   });
@@ -114,7 +119,9 @@
       await resolveCrash(deps, view, dontAskAgain);
     } catch (failure) {
       toastStore.warning(
-        "Couldn't record your answer (" + describeError(failure, "crash-report") + "). The report was closed here and may be offered again at the next launch.",
+        "Couldn't record your answer (" +
+          describeError(failure, "crash-report") +
+          "). The report was closed here and may be offered again at the next launch.",
       );
     } finally {
       busy = false;
@@ -134,7 +141,9 @@
           : "The issue form is open, but the clipboard was unavailable, so the form holds only a shortened report.",
       );
       if (!recorded) {
-        toastStore.warning("Couldn't record that the report was opened, so it may be offered again at the next launch.");
+        toastStore.warning(
+          "Couldn't record that the report was opened, so it may be offered again at the next launch.",
+        );
       }
       close();
     } catch (failure) {
@@ -207,7 +216,11 @@
     try {
       const bundle = await deps.bundle({ signature: view.signature });
       bundleNote =
-        "Saved " + bundle.path + " (" + bundle.redacted_count + " secret(s) redacted) and opened its folder. Drag the file into the issue: the posting tool cannot attach files.";
+        "Saved " +
+        bundle.path +
+        " (" +
+        bundle.redacted_count +
+        " secret(s) redacted) and opened its folder. Drag the file into the issue: the posting tool cannot attach files.";
     } catch (failure) {
       error = describeError(failure, "crash-report");
     } finally {
@@ -222,12 +235,17 @@
         // Safe mode the person asked for (a flag or WAYLODE_SAFE_MODE) is not
         // this button's to end; the backend left it on and says why.
         safeMode = after;
-        toastStore.info(after.reason ?? "Safe mode was requested at launch and stays on until Waylode is restarted without it.");
+        toastStore.info(
+          after.reason ??
+            "Safe mode was requested at launch and stays on until Waylode is restarted without it.",
+        );
         return;
       }
       await modStore.setSafeMode(false);
       safeMode = { active: false, reason: null };
-      toastStore.info("Safe mode is off. Restart Waylode to bring back everything that was skipped.");
+      toastStore.info(
+        "Safe mode is off. Restart Waylode to bring back everything that was skipped.",
+      );
     } catch (failure) {
       toastStore.error("Couldn't leave safe mode: " + describeError(failure, "crash-report"));
     }

@@ -9,9 +9,7 @@ export function SubagentTree({ subagents }: { subagents: readonly SubagentSummar
 
   return (
     <View style={styles.container}>
-      <Text style={styles.heading}>
-        Active Swarm / Sub-Agents ({subagents.length})
-      </Text>
+      <Text style={styles.heading}>Active Swarm / Sub-Agents ({subagents.length})</Text>
       {subagents.map((sub) => (
         <View key={sub.agent_id} style={styles.row}>
           <View style={styles.branchLine} />

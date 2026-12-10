@@ -13,7 +13,12 @@ export function remoteWebsite(raw: string | null): string | null {
   }
   try {
     const url = new URL(value);
-    if (!["https:", "http:", "ssh:", "git:"].includes(url.protocol) || !url.hostname || !url.pathname.replace(/\//g, "")) return null;
+    if (
+      !["https:", "http:", "ssh:", "git:"].includes(url.protocol) ||
+      !url.hostname ||
+      !url.pathname.replace(/\//g, "")
+    )
+      return null;
     if (url.protocol === "ssh:" || url.protocol === "git:") {
       // WHATWG URLs cannot switch a non-special scheme to a special scheme in place.
       const website = new URL(`https://${url.hostname}${url.pathname}`);
@@ -26,5 +31,7 @@ export function remoteWebsite(raw: string | null): string | null {
     url.hash = "";
     url.pathname = url.pathname.replace(/\.git\/?$/, "");
     return url.href;
-  } catch { return null; }
+  } catch {
+    return null;
+  }
 }

@@ -13,13 +13,31 @@
  * decide. Every outcome — created, skipped, a repository that could not be
  * registered — is reported, so a partial import never reads as a full one.
  */
-import { explainError, newID, putWorkspace, registerRepository, type Repository, type Workspace, type WorkspaceCard } from "./client";
+import {
+  explainError,
+  newID,
+  putWorkspace,
+  registerRepository,
+  type Repository,
+  type Workspace,
+  type WorkspaceCard,
+} from "./client";
 import { WORKSPACE_SPACING } from "./workspaceOrder";
 
-export interface TabGroupSource { path: string; group?: string | null }
-export interface GroupColorSource { group: string; color: string }
+export interface TabGroupSource {
+  path: string;
+  group?: string | null;
+}
+export interface GroupColorSource {
+  group: string;
+  color: string;
+}
 
-export interface TabGroupPlan { name: string; color: string; paths: string[] }
+export interface TabGroupPlan {
+  name: string;
+  color: string;
+  paths: string[];
+}
 
 /** The same name, the way a reader would judge it: trimmed, case-folded. */
 export function workspaceNameKey(name: string): string {
@@ -27,14 +45,20 @@ export function workspaceNameKey(name: string): string {
 }
 
 /** Named groups on the strip, in the order their first tab appears. */
-export function tabGroups(tabs: readonly TabGroupSource[], colors: readonly GroupColorSource[] = []): TabGroupPlan[] {
+export function tabGroups(
+  tabs: readonly TabGroupSource[],
+  colors: readonly GroupColorSource[] = [],
+): TabGroupPlan[] {
   const groups = new Map<string, TabGroupPlan>();
   for (const tab of tabs) {
     const name = tab.group?.trim();
     if (!name) continue;
     const key = workspaceNameKey(name);
     const existing = groups.get(key);
-    if (existing) { if (!existing.paths.includes(tab.path)) existing.paths.push(tab.path); continue; }
+    if (existing) {
+      if (!existing.paths.includes(tab.path)) existing.paths.push(tab.path);
+      continue;
+    }
     const color = colors.find((entry) => workspaceNameKey(entry.group) === key)?.color ?? "";
     groups.set(key, { name, color, paths: [tab.path] });
   }
@@ -55,11 +79,19 @@ export interface ImportReport {
 
 export function importSummary(report: ImportReport): string {
   const parts: string[] = [];
-  if (report.created.length) parts.push(`Created ${report.created.length} ${report.created.length === 1 ? "workspace" : "workspaces"}`);
-  if (report.skipped.length) parts.push(`skipped ${report.skipped.length} ${report.skipped.length === 1 ? "group that already has" : "groups that already have"} a workspace`);
+  if (report.created.length)
+    parts.push(
+      `Created ${report.created.length} ${report.created.length === 1 ? "workspace" : "workspaces"}`,
+    );
+  if (report.skipped.length)
+    parts.push(
+      `skipped ${report.skipped.length} ${report.skipped.length === 1 ? "group that already has" : "groups that already have"} a workspace`,
+    );
   if (report.failed.length) parts.push(`${report.failed.length} couldn't be imported`);
   const sentence = parts.join(", ");
-  return sentence ? `${sentence.charAt(0).toUpperCase()}${sentence.slice(1)}.` : "No tab groups to import.";
+  return sentence
+    ? `${sentence.charAt(0).toUpperCase()}${sentence.slice(1)}.`
+    : "No tab groups to import.";
 }
 
 /**
@@ -80,7 +112,10 @@ export async function importTabGroups(
   let position = existing.reduce((max, group) => Math.max(max, group.position), 0);
   for (const plan of plans) {
     if (taken.has(workspaceNameKey(plan.name))) {
-      report.skipped.push({ name: plan.name, reason: "A workspace with this name already exists." });
+      report.skipped.push({
+        name: plan.name,
+        reason: "A workspace with this name already exists.",
+      });
       continue;
     }
     const ids: string[] = [];
@@ -94,20 +129,35 @@ export async function importTabGroups(
       }
     }
     if (!ids.length) {
-      report.failed.push({ name: plan.name, error: `No repository in this group could be registered. ${unregistered.join("; ")}` });
+      report.failed.push({
+        name: plan.name,
+        error: `No repository in this group could be registered. ${unregistered.join("; ")}`,
+      });
       continue;
     }
     position += WORKSPACE_SPACING;
     try {
       const id = newID();
       await io.put({
-        id, request_id: newID(), expected_revision: 0,
-        name: plan.name, description: "", icon: "", color: plan.color,
-        position, pinned: false, archived: false, repository_ids: ids,
+        id,
+        request_id: newID(),
+        expected_revision: 0,
+        name: plan.name,
+        description: "",
+        icon: "",
+        color: plan.color,
+        position,
+        pinned: false,
+        archived: false,
+        repository_ids: ids,
       });
       taken.add(workspaceNameKey(plan.name));
       report.created.push({ name: plan.name, repositories: ids.length });
-      if (unregistered.length) report.failed.push({ name: plan.name, error: `Created without ${unregistered.length === 1 ? "one repository" : `${unregistered.length} repositories`}: ${unregistered.join("; ")}` });
+      if (unregistered.length)
+        report.failed.push({
+          name: plan.name,
+          error: `Created without ${unregistered.length === 1 ? "one repository" : `${unregistered.length} repositories`}: ${unregistered.join("; ")}`,
+        });
     } catch (cause) {
       report.failed.push({ name: plan.name, error: explainError(cause) });
     }

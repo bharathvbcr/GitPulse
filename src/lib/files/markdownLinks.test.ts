@@ -53,22 +53,42 @@ describe("resolveMarkdownLink", () => {
   });
 
   it("resolves relative paths against the note's folder, and /paths against the repository", () => {
-    expect(resolveMarkdownLink("setup.md", note)).toEqual({ kind: "file", path: "docs/guide/setup.md", fragment: null });
+    expect(resolveMarkdownLink("setup.md", note)).toEqual({
+      kind: "file",
+      path: "docs/guide/setup.md",
+      fragment: null,
+    });
     expect(resolveMarkdownLink("./setup.md#install", note)).toEqual({
       kind: "file",
       path: "docs/guide/setup.md",
       fragment: "install",
     });
-    expect(resolveMarkdownLink("../api.md", note)).toEqual({ kind: "file", path: "docs/api.md", fragment: null });
-    expect(resolveMarkdownLink("/README.md", note)).toEqual({ kind: "file", path: "README.md", fragment: null });
+    expect(resolveMarkdownLink("../api.md", note)).toEqual({
+      kind: "file",
+      path: "docs/api.md",
+      fragment: null,
+    });
+    expect(resolveMarkdownLink("/README.md", note)).toEqual({
+      kind: "file",
+      path: "README.md",
+      fragment: null,
+    });
     expect(resolveMarkdownLink("Wiki%20Link.md", note)).toEqual({
       kind: "file",
       path: "docs/guide/Wiki Link.md",
       fragment: null,
     });
-    expect(resolveMarkdownLink("a.md?plain=1#L3", note)).toEqual({ kind: "file", path: "docs/guide/a.md", fragment: "L3" });
+    expect(resolveMarkdownLink("a.md?plain=1#L3", note)).toEqual({
+      kind: "file",
+      path: "docs/guide/a.md",
+      fragment: "L3",
+    });
     const atRoot = { repoPath: "/work/repo", path: "README.md" };
-    expect(resolveMarkdownLink("docs/a.md", atRoot)).toEqual({ kind: "file", path: "docs/a.md", fragment: null });
+    expect(resolveMarkdownLink("docs/a.md", atRoot)).toEqual({
+      kind: "file",
+      path: "docs/a.md",
+      fragment: null,
+    });
   });
 
   it("refuses a path that climbs out of the repository, however it is spelled", () => {
@@ -87,7 +107,9 @@ describe("resolveMarkdownLink", () => {
     expect(resolveMarkdownLink("docs/", note).kind).toBe("refused");
     expect(resolveMarkdownLink("%E0%A4%A.md", note).kind).toBe("refused");
     expect(resolveMarkdownLink("a%00.md", note).kind).toBe("refused");
-    expect(resolveMarkdownLink(`https://example.com/${"a".repeat(5000)}`, note).kind).toBe("refused");
+    expect(resolveMarkdownLink(`https://example.com/${"a".repeat(5000)}`, note).kind).toBe(
+      "refused",
+    );
     expect(resolveMarkdownLink(`${"a/".repeat(3000)}x.md`, note).kind).toBe("refused");
   });
 
@@ -126,7 +148,9 @@ function container(children: ReturnType<typeof element>[]) {
 }
 
 function event(target: unknown) {
-  return { target, preventDefault: vi.fn() } as unknown as MouseEvent & { preventDefault: ReturnType<typeof vi.fn> };
+  return { target, preventDefault: vi.fn() } as unknown as MouseEvent & {
+    preventDefault: ReturnType<typeof vi.fn>;
+  };
 }
 
 function context(overrides: Partial<MarkdownClickContext> = {}): MarkdownClickContext {
@@ -157,7 +181,15 @@ describe("handleMarkdownClick", () => {
     handleMarkdownClick(event(element(relative, ["img[data-withheld-src]"])), context());
     expect(relative.src).toBe("https://cdn.example/p.png");
 
-    for (const bad of ["javascript:alert(1)", "data:text/html,x", "file:///etc/passwd", "", "http://plain.example/p.png", "https://", "///x"]) {
+    for (const bad of [
+      "javascript:alert(1)",
+      "data:text/html,x",
+      "file:///etc/passwd",
+      "",
+      "http://plain.example/p.png",
+      "https://",
+      "///x",
+    ]) {
       const held = { src: "#", "data-withheld-src": bad };
       handleMarkdownClick(event(element(held, ["img[data-withheld-src]"])), context());
       expect(held.src, bad).toBe("#");
@@ -177,15 +209,28 @@ describe("handleMarkdownClick", () => {
 
   it("loads a withheld picture from the keyboard with Enter or Space, and ignores other keys", () => {
     for (const key of ["Enter", " "]) {
-      const attrs = { src: "#", "data-withheld-src": "https://cdn.example/p.png", role: "button", tabindex: "0" };
-      const press = { key, target: element(attrs, ["img[data-withheld-src]"]), preventDefault: vi.fn() };
+      const attrs = {
+        src: "#",
+        "data-withheld-src": "https://cdn.example/p.png",
+        role: "button",
+        tabindex: "0",
+      };
+      const press = {
+        key,
+        target: element(attrs, ["img[data-withheld-src]"]),
+        preventDefault: vi.fn(),
+      };
       handleMarkdownKeydown(press as unknown as KeyboardEvent);
       expect(press.preventDefault, key).toHaveBeenCalled();
       expect(attrs.src, key).toBe("https://cdn.example/p.png");
       expect("tabindex" in attrs, key).toBe(false);
     }
     const attrs = { src: "#", "data-withheld-src": "https://cdn.example/p.png" };
-    const press = { key: "a", target: element(attrs, ["img[data-withheld-src]"]), preventDefault: vi.fn() };
+    const press = {
+      key: "a",
+      target: element(attrs, ["img[data-withheld-src]"]),
+      preventDefault: vi.fn(),
+    };
     handleMarkdownKeydown(press as unknown as KeyboardEvent);
     expect(press.preventDefault).not.toHaveBeenCalled();
     expect(attrs.src).toBe("#");
@@ -200,10 +245,14 @@ describe("handleMarkdownClick", () => {
   });
 
   it("opens external links through the OS opener and reports a failure", async () => {
-    const failing = context({ openExternal: vi.fn(async () => Promise.reject(new Error("denied"))) });
+    const failing = context({
+      openExternal: vi.fn(async () => Promise.reject(new Error("denied"))),
+    });
     handleMarkdownClick(event(element({ href: "https://example.com" }, ["a[href]"])), failing);
     expect(failing.openExternal).toHaveBeenCalledWith("https://example.com");
-    await vi.waitFor(() => expect(failing.report).toHaveBeenCalledWith(expect.stringContaining("denied")));
+    await vi.waitFor(() =>
+      expect(failing.report).toHaveBeenCalledWith(expect.stringContaining("denied")),
+    );
   });
 
   it("scrolls to a fragment inside this note only, by its prefixed id", () => {
@@ -256,7 +305,10 @@ describe("footnote ids", () => {
   // footnote link lands on its definition). Here: the pass exists and runs
   // before the document-wide id prefix, which would otherwise hide the clash.
   it("namespaces footnote definitions ahead of the id prefix", () => {
-    const source = readFileSync(join(dirname(fileURLToPath(import.meta.url)), "markdownLinks.ts"), "utf8");
+    const source = readFileSync(
+      join(dirname(fileURLToPath(import.meta.url)), "markdownLinks.ts"),
+      "utf8",
+    );
     expect(source.indexOf("namespaceFootnotes(root);")).toBeGreaterThan(-1);
     expect(source.indexOf("namespaceFootnotes(root);")).toBeLessThan(
       source.indexOf("element.id = `${MARKDOWN_ID_PREFIX}${element.id}`"),

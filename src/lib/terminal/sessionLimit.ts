@@ -22,7 +22,12 @@ export const MAX_TERMINAL_SESSIONS = 128;
 
 /** Whether `value` is a limit the backend accepts: a whole number in 1..=ceiling. */
 export function isTerminalSessionLimit(value: unknown): value is number {
-  return typeof value === "number" && Number.isInteger(value) && value >= 1 && value <= MAX_TERMINAL_SESSIONS;
+  return (
+    typeof value === "number" &&
+    Number.isInteger(value) &&
+    value >= 1 &&
+    value <= MAX_TERMINAL_SESSIONS
+  );
 }
 
 const limit = writable(DEFAULT_TERMINAL_SESSIONS);

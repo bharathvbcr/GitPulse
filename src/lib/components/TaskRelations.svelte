@@ -104,7 +104,7 @@
 
   // Linear-style subtask breakdown & kickoff state
   let childSubtasks = $state<TaskCard[]>(
-    untrack(() => (initialSubtasks ? [...initialSubtasks] : []))
+    untrack(() => (initialSubtasks ? [...initialSubtasks] : [])),
   );
   let breakdownText = $state("");
   let subtaskKickoffMode = $state<KickoffMode>("managed");
@@ -114,10 +114,10 @@
 
   // Task-linked Agent Inbox threads
   let linkedThreads = $state<AgentInboxThread[]>(
-    untrack(() => (initialInboxThreads ? [...initialInboxThreads] : []))
+    untrack(() => (initialInboxThreads ? [...initialInboxThreads] : [])),
   );
   let readiness = $state<TaskReadiness | null>(
-    untrack(() => (initialReadiness !== undefined ? initialReadiness : null))
+    untrack(() => (initialReadiness !== undefined ? initialReadiness : null)),
   );
   let threadReplyText = $state<Record<string, string>>({});
   let askTargetAgent = $state<KickoffProvider>("claude");
@@ -135,12 +135,10 @@
   const splitCandidates = $derived(
     splitCriteriaIntoSubtasks(
       acceptanceCriteria,
-      childSubtasks.map((sub) => sub.title)
-    )
+      childSubtasks.map((sub) => sub.title),
+    ),
   );
-  const childRollup = $derived(
-    calculateSubtaskRollup(childSubtasks.map((sub) => sub.status))
-  );
+  const childRollup = $derived(calculateSubtaskRollup(childSubtasks.map((sub) => sub.status)));
 
   /** Ids already asked for, so a lookup in flight is not asked for again. Not state: nothing renders it. */
   const requested = new Set<string>();
@@ -153,7 +151,7 @@
       (found) => name(id, found.title),
       // A deleted target is named as one; any other failure leaves the id on screen.
       (cause) =>
-        name(id, cause instanceof WorkbenchError && cause.code === "not_found" ? null : id)
+        name(id, cause instanceof WorkbenchError && cause.code === "not_found" ? null : id),
     );
   }
   // Resolve titles for links whose target this sheet has not asked about yet.
@@ -258,7 +256,10 @@
     return body;
   }
 
-  function mergeUniqueSubtasks(existing: readonly TaskCard[], added: readonly TaskCard[]): TaskCard[] {
+  function mergeUniqueSubtasks(
+    existing: readonly TaskCard[],
+    added: readonly TaskCard[],
+  ): TaskCard[] {
     const byId = new Map<string, TaskCard>();
     for (const item of existing) byId.set(item.id, item);
     for (const item of added) byId.set(item.id, item);
@@ -392,8 +393,10 @@
     if (!text) return "";
     // Said, not skipped: a silent refusal let Save report "Saved" while the
     // item stayed typed, and Close then asked to discard edits.
-    if (checklist.length >= MAX_CHECKLIST) return `The checklist holds ${MAX_CHECKLIST} items, so the one you typed was not added. Remove one first.`;
-    if (new TextEncoder().encode(text).length > MAX_CHECKLIST_TEXT) return `The checklist item you typed is longer than ${MAX_CHECKLIST_TEXT} bytes. Shorten it before saving.`;
+    if (checklist.length >= MAX_CHECKLIST)
+      return `The checklist holds ${MAX_CHECKLIST} items, so the one you typed was not added. Remove one first.`;
+    if (new TextEncoder().encode(text).length > MAX_CHECKLIST_TEXT)
+      return `The checklist item you typed is longer than ${MAX_CHECKLIST_TEXT} bytes. Shorten it before saving.`;
     addEntry();
     return "";
   }

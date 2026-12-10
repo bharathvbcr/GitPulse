@@ -17,10 +17,24 @@ const SECONDS = NOW / 1000;
 
 function run(fields: Partial<TaskRun> & { id: string }): TaskRun {
   return {
-    revision: 1, updated_at: SECONDS, kind: "external_terminal", task_id: "t1", source_revision: 1,
-    task_title: "Fix the gate", repository_id: "r1", provider: "claude", permission_mode: "ask",
-    state: "running", cwd: "/repo/.claude/worktrees/alpha", created_at: SECONDS, expires_at: SECONDS + 600,
-    session_id: null, exit_code: null, reason: "", outcome_uncertain: false, ...fields,
+    revision: 1,
+    updated_at: SECONDS,
+    kind: "external_terminal",
+    task_id: "t1",
+    source_revision: 1,
+    task_title: "Fix the gate",
+    repository_id: "r1",
+    provider: "claude",
+    permission_mode: "ask",
+    state: "running",
+    cwd: "/repo/.claude/worktrees/alpha",
+    created_at: SECONDS,
+    expires_at: SECONDS + 600,
+    session_id: null,
+    exit_code: null,
+    reason: "",
+    outcome_uncertain: false,
+    ...fields,
   };
 }
 
@@ -33,39 +47,59 @@ const watch: TaskBoardWatch = {
   repositoryPath: () => null,
 };
 
-const record = (fields: Partial<TerminalSessionRecord> & { key: string }): TerminalSessionRecord =>
-  ({ repoPath: "/repo/.claude/worktrees/alpha", label: "Claude", status: "running", close: async () => {}, ...fields });
+const record = (
+  fields: Partial<TerminalSessionRecord> & { key: string },
+): TerminalSessionRecord => ({
+  repoPath: "/repo/.claude/worktrees/alpha",
+  label: "Claude",
+  status: "running",
+  close: async () => {},
+  ...fields,
+});
 
 describe("taskProbeFromBoard", () => {
   it("keeps an unread board distinct from a failed read and from no attempts", () => {
-    expect(taskProbeFromBoard(
-      { runs: [], complete: true, pending: new Map(), readAt: null, error: null },
-      watch,
-    )).toMatchObject({ unread: true, ok: false, tasks: [] });
+    expect(
+      taskProbeFromBoard(
+        { runs: [], complete: true, pending: new Map(), readAt: null, error: null },
+        watch,
+      ),
+    ).toMatchObject({ unread: true, ok: false, tasks: [] });
 
-    expect(taskProbeFromBoard(
-      { runs: [], complete: true, pending: new Map(), readAt: null, error: "store down" },
-      watch,
-    )).toMatchObject({ unread: false, ok: false, error: "store down" });
+    expect(
+      taskProbeFromBoard(
+        { runs: [], complete: true, pending: new Map(), readAt: null, error: "store down" },
+        watch,
+      ),
+    ).toMatchObject({ unread: false, ok: false, error: "store down" });
 
-    expect(taskProbeFromBoard(
-      { runs: [], complete: true, pending: new Map(), readAt: NOW, error: null },
-      watch,
-    )).toMatchObject({ ok: true, unread: false, complete: true, tasks: [] });
+    expect(
+      taskProbeFromBoard(
+        { runs: [], complete: true, pending: new Map(), readAt: NOW, error: null },
+        watch,
+      ),
+    ).toMatchObject({ ok: true, unread: false, complete: true, tasks: [] });
   });
 
   it("carries the shared judgement and a capped pending page", () => {
-    const probe = taskProbeFromBoard({
-      runs: [run({ id: "run-1" })],
-      complete: false,
-      pending: new Map([["run-1", { count: 1, more: true }]]),
-      readAt: NOW,
-      error: null,
-    }, {
-      ...watch,
-      records: [record({ key: "k", taskRunId: "run-1", sessionId: "term" })],
-      activity: () => ({ lastOutputAt: NOW, title: null, attention: { kind: "needs-you", label: "Needs you", detail: null, at: NOW } }),
-    });
+    const probe = taskProbeFromBoard(
+      {
+        runs: [run({ id: "run-1" })],
+        complete: false,
+        pending: new Map([["run-1", { count: 1, more: true }]]),
+        readAt: NOW,
+        error: null,
+      },
+      {
+        ...watch,
+        records: [record({ key: "k", taskRunId: "run-1", sessionId: "term" })],
+        activity: () => ({
+          lastOutputAt: NOW,
+          title: null,
+          attention: { kind: "needs-you", label: "Needs you", detail: null, at: NOW },
+        }),
+      },
+    );
     expect(probe.complete).toBe(false);
     expect(probe.tasks[0]).toMatchObject({
       runId: "run-1",
@@ -78,19 +112,25 @@ describe("taskProbeFromBoard", () => {
   });
 
   it("reports a running attempt with no terminal here as disconnected", () => {
-    const probe = taskProbeFromBoard({
-      runs: [run({ id: "run-2" })],
-      complete: true,
-      pending: new Map(),
-      readAt: NOW,
-      error: null,
-    }, watch);
+    const probe = taskProbeFromBoard(
+      {
+        runs: [run({ id: "run-2" })],
+        complete: true,
+        pending: new Map(),
+        readAt: NOW,
+        error: null,
+      },
+      watch,
+    );
     expect(probe.tasks[0]).toMatchObject({ disconnected: true, tone: "problem" });
   });
 
   it("P6: names the run's repository from its repository_id, not from its cwd", () => {
     const board = {
-      runs: [run({ id: "run-1", repository_id: "r1" }), run({ id: "run-2", repository_id: "r-gone", cwd: "/scratch/x" })],
+      runs: [
+        run({ id: "run-1", repository_id: "r1" }),
+        run({ id: "run-2", repository_id: "r-gone", cwd: "/scratch/x" }),
+      ],
       complete: true,
       pending: new Map(),
       readAt: NOW,
@@ -100,13 +140,23 @@ describe("taskProbeFromBoard", () => {
       ...watch,
       repositoryPath: (id) => (id === "r1" ? "/repo" : null),
     });
-    expect(probe.tasks[0]).toMatchObject({ repoPath: "/repo", cwd: "/repo/.claude/worktrees/alpha" });
+    expect(probe.tasks[0]).toMatchObject({
+      repoPath: "/repo",
+      cwd: "/repo/.claude/worktrees/alpha",
+    });
     expect(probe.tasks[1]).toMatchObject({ repoPath: "", cwd: "/scratch/x" });
   });
 });
 
 describe("readRegisteredRepositories", () => {
-  const repo = (id: string) => ({ id, revision: 1, updated_at: 0, name: id, identity_key: `local:/${id}/.git`, remote_url: null });
+  const repo = (id: string) => ({
+    id,
+    revision: 1,
+    updated_at: 0,
+    name: id,
+    identity_key: `local:/${id}/.git`,
+    remote_url: null,
+  });
 
   it("follows the cursor to the end, and stops at the page cap saying so", async () => {
     const cursors: Array<string | undefined> = [];
@@ -123,7 +173,13 @@ describe("readRegisteredRepositories", () => {
     let calls = 0;
     const capped = await readRegisteredRepositories(async () => {
       calls += 1;
-      return { items: [repo(`r${calls}`)], total: 999, shown: 1, has_more: true, next_cursor: `c${calls}` };
+      return {
+        items: [repo(`r${calls}`)],
+        total: 999,
+        shown: 1,
+        has_more: true,
+        next_cursor: `c${calls}`,
+      };
     });
     expect(calls).toBe(MAX_REPOSITORY_PAGES);
     expect(capped.complete).toBe(false);
@@ -131,7 +187,14 @@ describe("readRegisteredRepositories", () => {
 });
 
 describe("createRegisteredRepositories", () => {
-  const repo = (id: string) => ({ id, revision: 1, updated_at: 0, name: id, identity_key: `local:/${id}/.git`, remote_url: null });
+  const repo = (id: string) => ({
+    id,
+    revision: 1,
+    updated_at: 0,
+    name: id,
+    identity_key: `local:/${id}/.git`,
+    remote_url: null,
+  });
   const settle = () => new Promise((resolve) => setTimeout(resolve, 0));
 
   it("reads once, again for a new id, and never twice for an id that stays unknown", async () => {
@@ -174,11 +237,14 @@ describe("createRegisteredRepositories", () => {
     let time = 0;
     let reads = 0;
     let fail = true;
-    const registry = createRegisteredRepositories(async () => {
-      reads += 1;
-      if (fail) throw new Error("store down");
-      return { repositories: [repo("r1")] };
-    }, () => time);
+    const registry = createRegisteredRepositories(
+      async () => {
+        reads += 1;
+        if (fail) throw new Error("store down");
+        return { repositories: [repo("r1")] };
+      },
+      () => time,
+    );
     registry.want(["r1"]);
     await settle();
     expect(reads).toBe(1);

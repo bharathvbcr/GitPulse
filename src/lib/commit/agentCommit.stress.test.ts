@@ -41,10 +41,14 @@ describe("agentCommit stress testing & hardening", () => {
     expect(byteLength).toBeLessThanOrEqual(AGENT_PROMPT_MAX_BYTES);
 
     // Essential instructions must be preserved intact
-    expect(prompt).toContain("Inspect the working directory changes and record an accurate Git commit.");
+    expect(prompt).toContain(
+      "Inspect the working directory changes and record an accurate Git commit.",
+    );
     expect(prompt).toContain("AGENTS.md / CLAUDE.md");
     expect(prompt).toContain("Repository:");
-    expect(prompt).toContain("[GitPulse context clipped; inspect the repository for the remaining details.]");
+    expect(prompt).toContain(
+      "[GitPulse context clipped; inspect the repository for the remaining details.]",
+    );
 
     // No raw unescaped control characters or unhandled BiDi
     expect(prompt).not.toContain("\x00");
@@ -138,7 +142,11 @@ describe("agentCommit stress testing & hardening", () => {
       const cwd = existsSync(`${out}.cwd`) ? readFileSync(`${out}.cwd`, "utf8").trim() : null;
       // A spawn killed by its timeout has a null status and often no stderr;
       // name why it ended so that failure does not read as a quoting bug.
-      const ended = result.error ? `${result.error.message}; ` : result.signal ? `signal ${result.signal}; ` : "";
+      const ended = result.error
+        ? `${result.error.message}; `
+        : result.signal
+          ? `signal ${result.signal}; `
+          : "";
       return { status: result.status, stderr: `${ended}${result.stderr}`, argv, cwd };
     }
 
@@ -207,7 +215,7 @@ describe("agentCommit stress testing & hardening", () => {
 
     for (const prompt of hostilePrompts) {
       const snippet = getAgentCommitSdkSnippet("agy", prompt, '/repo/with"quote');
-      expect(snippet).toContain('from google_antigravity import Agent');
+      expect(snippet).toContain("from google_antigravity import Agent");
       // The snippet must safely stringify prompt and path
       expect(snippet).toContain(JSON.stringify(prompt));
       expect(snippet).toContain(JSON.stringify('/repo/with"quote'));
@@ -272,8 +280,10 @@ describe("agentCommit stress testing & hardening", () => {
     const byteLength = new TextEncoder().encode(prompt).byteLength;
     expect(byteLength).toBeLessThanOrEqual(AGENT_PROMPT_MAX_BYTES);
 
-    // Decoding must succeed cleanly without replacement character 
-    const decoded = new TextDecoder("utf-8", { fatal: true }).decode(new TextEncoder().encode(prompt));
+    // Decoding must succeed cleanly without replacement character
+    const decoded = new TextDecoder("utf-8", { fatal: true }).decode(
+      new TextEncoder().encode(prompt),
+    );
     expect(decoded).toBe(prompt);
   });
 });

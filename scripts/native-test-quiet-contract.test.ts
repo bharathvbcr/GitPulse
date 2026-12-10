@@ -37,19 +37,32 @@ const targets = readdirSync(TESTS)
   .filter((name) => name.endsWith(".rs"))
   .map((name) => ({ name, source: readFileSync(path.join(TESTS, name), "utf8") }))
   // gtk_runtime runs a real loop on Linux, where there is no activation policy.
-  .filter(({ name, source }) => runsARealLoop(source) && source.includes("target_os = \"macos\"") && name !== "gtk_runtime.rs");
+  .filter(
+    ({ name, source }) =>
+      runsARealLoop(source) && source.includes('target_os = "macos"') && name !== "gtk_runtime.rs",
+  );
 
 describe("native test quiet contract", () => {
   it("finds the native targets it is meant to guard", () => {
     const names = targets.map((t) => t.name);
-    for (const expected of ["browser_pane_isolation.rs", "native_quit_guard.rs", "native_status_material.rs"]) {
-      expect(names, `${expected} no longer runs a real loop, or the detector stopped seeing it`).toContain(expected);
+    for (const expected of [
+      "browser_pane_isolation.rs",
+      "native_quit_guard.rs",
+      "native_status_material.rs",
+    ]) {
+      expect(
+        names,
+        `${expected} no longer runs a real loop, or the detector stopped seeing it`,
+      ).toContain(expected);
     }
   });
 
   for (const { name, source } of targets) {
     it(`${name} runs its loop as an Accessory application`, () => {
-      expect(silencesTheApp(source), `${name} runs a real Tauri loop without quiet_app::out_of_the_way`).toBe(true);
+      expect(
+        silencesTheApp(source),
+        `${name} runs a real Tauri loop without quiet_app::out_of_the_way`,
+      ).toBe(true);
     });
   }
 
@@ -63,7 +76,9 @@ describe("native test quiet contract", () => {
     // the Dock icon back.
     const helper = readFileSync(HELPER, "utf8");
     const body = helper.slice(helper.indexOf("pub fn out_of_the_way"));
-    expect(body.slice(0, body.indexOf("\n}"))).toContain("waylode_lib::desktop::keep_off_screen();");
+    expect(body.slice(0, body.indexOf("\n}"))).toContain(
+      "waylode_lib::desktop::keep_off_screen();",
+    );
   });
 
   it("the detector rejects the shape before the fix and accepts it after", () => {

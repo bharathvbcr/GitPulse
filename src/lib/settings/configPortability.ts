@@ -73,7 +73,9 @@ export function exportWaylodeConfig(): PortableWaylodeConfig {
 }
 
 /** Serializes portable config as formatted JSON for `~/.config/waylode/config.json`. */
-export function serializeWaylodeConfig(config: PortableWaylodeConfig = exportWaylodeConfig()): string {
+export function serializeWaylodeConfig(
+  config: PortableWaylodeConfig = exportWaylodeConfig(),
+): string {
   return JSON.stringify(config, null, 2);
 }
 
@@ -132,10 +134,14 @@ export function parseWaylodeConfig(input: string | unknown): PortableWaylodeConf
         ? routingRaw.allowBlockingInFocus
         : currentRouting.allowBlockingInFocus,
     mutedRepos: Array.isArray(routingRaw.mutedRepos)
-      ? routingRaw.mutedRepos.filter((v): v is string => typeof v === "string" && v.trim().length > 0)
+      ? routingRaw.mutedRepos.filter(
+          (v): v is string => typeof v === "string" && v.trim().length > 0,
+        )
       : [...currentRouting.mutedRepos],
     mutedLanes: Array.isArray(routingRaw.mutedLanes)
-      ? routingRaw.mutedLanes.filter((v): v is string => typeof v === "string" && v.trim().length > 0)
+      ? routingRaw.mutedLanes.filter(
+          (v): v is string => typeof v === "string" && v.trim().length > 0,
+        )
       : [...currentRouting.mutedLanes],
   };
 
@@ -158,7 +164,9 @@ export function importWaylodeConfig(input: string | unknown): ConfigImportSummar
 
   const hasKeybindings = Boolean(rawObj && typeof rawObj === "object" && "keybindings" in rawObj);
   const hasEditor = Boolean(rawObj && typeof rawObj === "object" && "editor" in rawObj);
-  const hasNotifications = Boolean(rawObj && typeof rawObj === "object" && "notifications" in rawObj);
+  const hasNotifications = Boolean(
+    rawObj && typeof rawObj === "object" && "notifications" in rawObj,
+  );
   const hasRecipes = Boolean(rawObj && typeof rawObj === "object" && "terminalRecipes" in rawObj);
 
   if (hasKeybindings) {

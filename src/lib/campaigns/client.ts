@@ -204,9 +204,7 @@ export function computeCampaignDagLayers(nodes: readonly CampaignNodeView[]): {
     if (bucket) bucket.push(n);
     else layerBuckets.set(d, [n]);
   }
-  const layers = [...layerBuckets.entries()]
-    .sort((a, b) => a[0] - b[0])
-    .map(([, items]) => items);
+  const layers = [...layerBuckets.entries()].sort((a, b) => a[0] - b[0]).map(([, items]) => items);
 
   return { layers, hasCycle, missingDeps };
 }

@@ -36,18 +36,16 @@ describe("formatSectionCount", () => {
   it("qualifies a filtered view rather than presenting it as a total", () => {
     // "Direct" filters the rows that survived the scan cap, so it has no total
     // of its own. An unqualified "3 direct" was a floor printed as a count.
-    expect(
-      formatSectionCount({ shown: 3, total: 3, atLeast: true, qualifier: "direct" }),
-    ).toBe("at least 3 direct");
-    expect(formatSectionCount({ shown: 3, total: 3, qualifier: "direct" })).toBe(
-      "3 direct",
+    expect(formatSectionCount({ shown: 3, total: 3, atLeast: true, qualifier: "direct" })).toBe(
+      "at least 3 direct",
     );
+    expect(formatSectionCount({ shown: 3, total: 3, qualifier: "direct" })).toBe("3 direct");
   });
 
   it("never prints a floor of zero when a cap dropped everything that was filtered", () => {
-    expect(
-      formatSectionCount({ shown: 0, total: 0, atLeast: true, qualifier: "direct" }),
-    ).toBe("direct count unknown");
+    expect(formatSectionCount({ shown: 0, total: 0, atLeast: true, qualifier: "direct" })).toBe(
+      "direct count unknown",
+    );
     expect(formatSectionCount({ shown: 0, total: 0, atLeast: true })).toBe("count unknown");
     expect(formatSectionCount({ shown: 0, total: 0, qualifier: "direct" })).toBe("0 direct");
   });

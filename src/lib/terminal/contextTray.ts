@@ -44,7 +44,10 @@ export function trayFor(repoPath: string): readonly TrayEntry[] {
 }
 
 const same = (a: TrayEntry, b: TrayEntry) =>
-  a.checkout === b.checkout && a.path === b.path && a.startLine === b.startLine && a.endLine === b.endLine;
+  a.checkout === b.checkout &&
+  a.path === b.path &&
+  a.startLine === b.startLine &&
+  a.endLine === b.endLine;
 
 /**
  * Adds a range. An identical range (same checkout, path and lines) is already
@@ -53,8 +56,14 @@ const same = (a: TrayEntry, b: TrayEntry) =>
  */
 export function addToTray(repoPath: string, entry: TrayEntry): TrayAdd {
   if (!repoPath) return { ok: false, reason: "Open a repository first." };
-  if (!entry.path || entry.path.length > MAX_TRAY_PATH) return { ok: false, reason: "That file's path cannot be added to the tray." };
-  if (!Number.isInteger(entry.startLine) || !Number.isInteger(entry.endLine) || entry.startLine < 1 || entry.endLine < 1) {
+  if (!entry.path || entry.path.length > MAX_TRAY_PATH)
+    return { ok: false, reason: "That file's path cannot be added to the tray." };
+  if (
+    !Number.isInteger(entry.startLine) ||
+    !Number.isInteger(entry.endLine) ||
+    entry.startLine < 1 ||
+    entry.endLine < 1
+  ) {
     return { ok: false, reason: "Select a line range first." };
   }
   const next: TrayEntry = {
@@ -65,7 +74,10 @@ export function addToTray(repoPath: string, entry: TrayEntry): TrayAdd {
   const current = trayFor(repoPath);
   if (current.some((existing) => same(existing, next))) return { ok: true, added: false };
   if (current.length >= MAX_TRAY_ENTRIES) {
-    return { ok: false, reason: `The tray holds ${MAX_TRAY_ENTRIES} ranges. Insert or clear it before adding more.` };
+    return {
+      ok: false,
+      reason: `The tray holds ${MAX_TRAY_ENTRIES} ranges. Insert or clear it before adding more.`,
+    };
   }
   contextTrays.update((all) => ({ ...all, [repoPath]: [...current, next] }));
   return { ok: true, added: true };

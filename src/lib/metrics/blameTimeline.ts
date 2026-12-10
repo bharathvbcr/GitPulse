@@ -54,13 +54,7 @@ export const MAX_PERIODS = 48;
 export type BlameGranularity = "day" | "week" | "month" | "quarter" | "year";
 
 /** Finest first: the axis takes the first that fits {@link MAX_PERIODS}. */
-const GRANULARITIES: readonly BlameGranularity[] = [
-  "day",
-  "week",
-  "month",
-  "quarter",
-  "year",
-];
+const GRANULARITIES: readonly BlameGranularity[] = ["day", "week", "month", "quarter", "year"];
 
 /**
  * The age scale, declared once for the row tint, the column fill and the
@@ -90,8 +84,22 @@ export interface AgeBand {
 
 export const AGE_BANDS: readonly AgeBand[] = [
   { id: "fresh", label: "< 7d", maxDays: 7, rgb: "239, 68, 68", tintAlpha: 0.2, fillAlpha: 0.7 },
-  { id: "recent", label: "< 30d", maxDays: 30, rgb: "245, 158, 11", tintAlpha: 0.15, fillAlpha: 0.7 },
-  { id: "settled", label: "< 90d", maxDays: 90, rgb: "59, 130, 246", tintAlpha: 0.12, fillAlpha: 0.7 },
+  {
+    id: "recent",
+    label: "< 30d",
+    maxDays: 30,
+    rgb: "245, 158, 11",
+    tintAlpha: 0.15,
+    fillAlpha: 0.7,
+  },
+  {
+    id: "settled",
+    label: "< 90d",
+    maxDays: 90,
+    rgb: "59, 130, 246",
+    tintAlpha: 0.12,
+    fillAlpha: 0.7,
+  },
   {
     id: "old",
     label: "Older",
@@ -253,20 +261,7 @@ const EMPTY_TIMELINE: BlameTimeline = {
   medianAgeDays: null,
 };
 
-const MONTHS = [
-  "Jan",
-  "Feb",
-  "Mar",
-  "Apr",
-  "May",
-  "Jun",
-  "Jul",
-  "Aug",
-  "Sep",
-  "Oct",
-  "Nov",
-  "Dec",
-];
+const MONTHS = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
 
 /**
  * Whether two blame answers draw the same page. A background revalidation that
@@ -505,10 +500,7 @@ export function selectionLabel(
   return extra ? extra.label : null;
 }
 
-const EXTRA_META: Record<
-  BlameExtra["key"],
-  { label: string; explanation: string }
-> = {
+const EXTRA_META: Record<BlameExtra["key"], { label: string; explanation: string }> = {
   uncommitted: {
     label: "Uncommitted",
     explanation:
@@ -536,10 +528,7 @@ const EXTRA_ORDER: readonly BlameExtra["key"][] = ["uncommitted", "future", "und
  * @param nowMs The instant to measure ages against. Injected so this is pure
  *   and so the picture, the row tints and the filter all agree on "now".
  */
-export function buildBlameTimeline(
-  lines: readonly BlameLine[],
-  nowMs: number,
-): BlameTimeline {
+export function buildBlameTimeline(lines: readonly BlameLine[], nowMs: number): BlameTimeline {
   if (!Number.isFinite(nowMs) || lines.length === 0) {
     return { ...EMPTY_TIMELINE, nowMs: Number.isFinite(nowMs) ? nowMs : 0 };
   }
@@ -582,9 +571,7 @@ export function buildBlameTimeline(
   const clamped = hasAxis && starts === null;
   // Bound to a const before it is read inside a closure: a narrowed `let` does
   // not stay narrowed across one.
-  const axis: readonly number[] = hasAxis
-    ? (starts ?? clampedYearAxis(axisEnd, MAX_PERIODS))
-    : [];
+  const axis: readonly number[] = hasAxis ? (starts ?? clampedYearAxis(axisEnd, MAX_PERIODS)) : [];
   const step = granularity;
 
   const bounds = axis.map((start, index) => ({

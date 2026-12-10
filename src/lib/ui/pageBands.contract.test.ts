@@ -19,54 +19,72 @@ function tagWith(source: string, anchor: string): string {
 }
 
 const BARS: ReadonlyArray<readonly [file: string, anchors: readonly string[]]> = [
-  ["../components/files/FileTreePanel.svelte", [
-    "flex flex-col h-full font-sans text-xs min-h-0 overflow-hidden select-none",
-    'relative shrink-0" data-tip-place',
-    "data-explorer-title-row",
-    "data-explorer-toolbar-row",
-    "overscroll-contain space-y-1.5",
-  ]],
+  [
+    "../components/files/FileTreePanel.svelte",
+    [
+      "flex flex-col h-full font-sans text-xs min-h-0 overflow-hidden select-none",
+      'relative shrink-0" data-tip-place',
+      "data-explorer-title-row",
+      "data-explorer-toolbar-row",
+      "overscroll-contain space-y-1.5",
+    ],
+  ],
   ["../components/files/ExplorerOpenTarget.svelte", ["data-explorer-open-target"]],
-  ["../components/ContentSearch.svelte", ["data-content-search", "gp-section-edge flex flex-col gap-1.5 shrink-0"]],
+  [
+    "../components/ContentSearch.svelte",
+    ["data-content-search", "gp-section-edge flex flex-col gap-1.5 shrink-0"],
+  ],
   ["../components/FileViewer.svelte", ["data-file-path-strip"]],
-  ["../components/files/CodeViewer.svelte", [
-    "relative shrink-0 gp-section-edge select-none",
-    "gp-section-edge text-micro font-mono",
-  ]],
+  [
+    "../components/files/CodeViewer.svelte",
+    ["relative shrink-0 gp-section-edge select-none", "gp-section-edge text-micro font-mono"],
+  ],
   ["../components/files/MediaViewer.svelte", ['relative shrink-0 select-none" data-tip-place']],
   ["../components/files/MarkDevViewer.svelte", ['relative shrink-0 select-none" data-tip-place']],
-  ["../components/files/HtmlPreviewViewer.svelte", [
-    "data-html-toolbar",
-    "data-html-controls-bar",
-    "data-html-mode-row",
-  ]],
-  ["../components/files/SvgPreviewViewer.svelte", [
-    "data-svg-toolbar",
-    "data-svg-controls-bar",
-    "data-svg-mode-row",
-  ]],
+  [
+    "../components/files/HtmlPreviewViewer.svelte",
+    ["data-html-toolbar", "data-html-controls-bar", "data-html-mode-row"],
+  ],
+  [
+    "../components/files/SvgPreviewViewer.svelte",
+    ["data-svg-toolbar", "data-svg-controls-bar", "data-svg-mode-row"],
+  ],
   ["../components/RepoMapPanel.svelte", ["gap-x-3 gap-y-1 px-3 py-2 text-meta text-textMuted"]],
-  ["../components/TerminalFilePane.svelte", [
-    "px-2 h-8 select-none",
-    "px-2.5 py-1 text-textMuted text-micro",
-    "px-2.5 py-1 text-micro",
-  ]],
+  [
+    "../components/TerminalFilePane.svelte",
+    ["px-2 h-8 select-none", "px-2.5 py-1 text-textMuted text-micro", "px-2.5 py-1 text-micro"],
+  ],
   ["../components/TerminalPanel.svelte", ['px-2 h-9 min-w-0"']],
   ["../components/DockHeader.svelte", ["px-3 py-1.5 flex flex-wrap gap-2 items-center shrink-0"]],
   ["../components/TerminalSession.svelte", ["min-w-0 flex items-center gap-2 px-4 h-8"]],
   ["../components/TerminalDock.svelte", ["px-2.5 flex items-center gap-2 select-none"]],
-  ["../components/CoverageViewer.svelte", ["data-coverage-family-strip", "px-3 py-1.5 font-sans flex flex-wrap"]],
-  ["../components/WorkOverviewPane.svelte", ['data-testid="work-blocked-verdict"', 'data-testid="work-retained-drafts"']],
+  [
+    "../components/CoverageViewer.svelte",
+    ["data-coverage-family-strip", "px-3 py-1.5 font-sans flex flex-wrap"],
+  ],
+  [
+    "../components/WorkOverviewPane.svelte",
+    ['data-testid="work-blocked-verdict"', 'data-testid="work-retained-drafts"'],
+  ],
   ["../components/HealthPanel.svelte", ["px-4 py-1.5 flex flex-wrap items-center"]],
-  ["../components/BlameViewer.svelte", [
-    "px-4 py-2 flex flex-wrap items-center justify-between gap-x-3 gap-y-1.5",
-    "px-4 py-2 font-sans shrink-0 flex flex-col gap-1.5",
-  ]],
-  ["../components/DiffViewer.svelte", ["gap-y-1 px-3 py-1.5 font-sans", "gap-y-1 px-3 py-1 font-sans"]],
+  [
+    "../components/BlameViewer.svelte",
+    [
+      "px-4 py-2 flex flex-wrap items-center justify-between gap-x-3 gap-y-1.5",
+      "px-4 py-2 font-sans shrink-0 flex flex-col gap-1.5",
+    ],
+  ],
+  [
+    "../components/DiffViewer.svelte",
+    ["gap-y-1 px-3 py-1.5 font-sans", "gap-y-1 px-3 py-1 font-sans"],
+  ],
   ["../components/BlastRadiusPanel.svelte", ["gap-2 px-2.5 py-2"]],
   ["../components/GraphNotices.svelte", ['data-testid="graph-notices"']],
   ["../components/GraphClipNotice.svelte", ["shrink-0 px-2 py-1 text-micro"]],
-  ["../components/FleetView.svelte", ["shrink-0 px-4 py-3 flex flex-col gap-3", "shrink-0 px-4 py-2 flex flex-wrap"]],
+  [
+    "../components/FleetView.svelte",
+    ["shrink-0 px-4 py-3 flex flex-col gap-3", "shrink-0 px-4 py-2 flex flex-wrap"],
+  ],
   ["../components/Sidebar.svelte", ["p-3 flex items-center justify-between gap-1"]],
   ["../components/BrowserSession.svelte", ['px-2 h-8" onsubmit']],
 ];
@@ -108,9 +126,9 @@ describe("side columns are floating cards", () => {
   }
 
   it("keeps the Coverage file list's widths", () => {
-    expect(tagWith(read("../components/CoverageViewer.svelte"), "data-coverage-file-card")).toContain(
-      "w-72 max-w-[40%] min-w-40 shrink-0",
-    );
+    expect(
+      tagWith(read("../components/CoverageViewer.svelte"), "data-coverage-file-card"),
+    ).toContain("w-72 max-w-[40%] min-w-40 shrink-0");
   });
 
   it("FileTreeColumn takes its float class from the caller and no longer forces h-full", () => {
@@ -124,12 +142,19 @@ describe("side columns are floating cards", () => {
     const board = read("../components/TaskBoard.svelte");
     expect(tagWith(board, 'id="task-scope-rail"')).toContain("class:gp-float-card={!overlay}");
     expect(board).toContain(".navigator{width:188px;flex-shrink:0;padding:10px 8px;overflow:auto}");
-    expect(board).toMatch(/\.navigator\.is-overlay\{background:var\(--mac-fill-surface,rgb\(var\(--c-surface\)\)\);/);
+    expect(board).toMatch(
+      /\.navigator\.is-overlay\{background:var\(--mac-fill-surface,rgb\(var\(--c-surface\)\)\);/,
+    );
   });
 
   it("the scoped rails keep no fill of their own", () => {
     const inbox = read("../components/AgentInbox.svelte");
-    expect(inbox.slice(inbox.indexOf(".threads-pane {"), inbox.indexOf("}", inbox.indexOf(".threads-pane {")))).not.toContain("background");
+    expect(
+      inbox.slice(
+        inbox.indexOf(".threads-pane {"),
+        inbox.indexOf("}", inbox.indexOf(".threads-pane {")),
+      ),
+    ).not.toContain("background");
     const conflict = read("../components/ConflictEditor.svelte");
     const rail = conflict.match(/\.file-rail \{[^}]*\}/)?.[0] ?? "";
     expect(rail).toContain("width: 210px");
@@ -149,9 +174,17 @@ describe("the status bar sits on the window's ground", () => {
   });
 
   it("clears the macOS glass fill, restores the plate under reduced transparency and drops the sheen", () => {
-    expect(css).toMatch(/html\.macos \.gp-glass\.gp-status-bar \{\s*background-color: transparent;\s*\}/);
-    expect(css).toMatch(/html\.macos \.gp-glass\.gp-status-bar \{\s*background-color: rgb\(var\(--c-bg\)\);\s*\}/);
-    expect(css).toMatch(/html\.macos\[data-transparency="reduced"\] \.gp-glass\.gp-status-bar \{\s*background-color: rgb\(var\(--c-bg\)\);\s*\}/);
-    expect(css).toMatch(/html\.macos \.gp-glass\.gp-status-bar \{\s*background-image: none;\s*box-shadow: none;\s*\}/);
+    expect(css).toMatch(
+      /html\.macos \.gp-glass\.gp-status-bar \{\s*background-color: transparent;\s*\}/,
+    );
+    expect(css).toMatch(
+      /html\.macos \.gp-glass\.gp-status-bar \{\s*background-color: rgb\(var\(--c-bg\)\);\s*\}/,
+    );
+    expect(css).toMatch(
+      /html\.macos\[data-transparency="reduced"\] \.gp-glass\.gp-status-bar \{\s*background-color: rgb\(var\(--c-bg\)\);\s*\}/,
+    );
+    expect(css).toMatch(
+      /html\.macos \.gp-glass\.gp-status-bar \{\s*background-image: none;\s*box-shadow: none;\s*\}/,
+    );
   });
 });

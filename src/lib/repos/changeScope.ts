@@ -32,7 +32,15 @@ export type ChangeDependency = (change: RepoChange) => boolean;
 
 /** Every kind this build understands; checked against `ChangeKind` in Rust. */
 export const CHANGE_KINDS: readonly ChangeKind[] = [
-  "refs", "index", "config", "ignore", "objects", "git_state", "worktree", "documents", "unknown",
+  "refs",
+  "index",
+  "config",
+  "ignore",
+  "objects",
+  "git_state",
+  "worktree",
+  "documents",
+  "unknown",
 ];
 
 const KINDS: ReadonlySet<string> = new Set(CHANGE_KINDS);

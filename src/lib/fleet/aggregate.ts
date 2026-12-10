@@ -255,7 +255,13 @@ export function fleetHeadline(rows: readonly FleetRow[]): FleetHeadline {
   const needs = attention === 1 ? "needs" : "need";
   const attentionClause = `${attention} ${needs} attention`;
   if (scope.length === 0) {
-    return { open: 0, attention: 0, unknown: 0, attentionClause, sentence: "No repositories are open." };
+    return {
+      open: 0,
+      attention: 0,
+      unknown: 0,
+      attentionClause,
+      sentence: "No repositories are open.",
+    };
   }
   if (attention === 0) {
     return {

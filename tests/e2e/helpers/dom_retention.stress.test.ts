@@ -4,10 +4,7 @@ import { fileURLToPath } from "node:url";
 import { describe, expect, it } from "vitest";
 import { compile } from "svelte/compiler";
 import { createRepoPanelCache, type RepoPanelCache } from "../../../src/lib/panels/repoPanelCache";
-import {
-  ViewSectionPanelRetentionManager,
-  type TabViewState,
-} from "./test-utils";
+import { ViewSectionPanelRetentionManager, type TabViewState } from "./test-utils";
 
 const here = dirname(fileURLToPath(import.meta.url));
 const componentsDir = join(here, "..", "..", "..", "src", "lib", "components");
@@ -159,7 +156,12 @@ describe("Feature 11 Challenge 2: State and Scroll Retention across Navigation",
     scrollOffset: number;
     activeDiffFile: string | null;
     expandedTreeNodes: Set<string>;
-    editorTabs: Array<{ id: string; path: string; dirty: boolean; cursor: { line: number; col: number } }>;
+    editorTabs: Array<{
+      id: string;
+      path: string;
+      dirty: boolean;
+      cursor: { line: number; col: number };
+    }>;
     searchQuery: string;
     selectedCommitId: string | null;
     domMounted: boolean;
@@ -210,7 +212,12 @@ describe("Feature 11 Challenge 2: State and Scroll Retention across Navigation",
       activeDiffFile: "src/lib/components/ViewSectionPanel.svelte",
       expandedTreeNodes: new Set(["src", "src/lib", "src/lib/components", "tests"]),
       editorTabs: [
-        { id: "tab-1", path: "src/lib/components/ViewSectionPanel.svelte", dirty: true, cursor: { line: 45, col: 12 } },
+        {
+          id: "tab-1",
+          path: "src/lib/components/ViewSectionPanel.svelte",
+          dirty: true,
+          cursor: { line: 45, col: 12 },
+        },
         { id: "tab-2", path: "package.json", dirty: false, cursor: { line: 10, col: 0 } },
       ],
       searchQuery: "ViewSectionPanel",
@@ -393,7 +400,10 @@ describe("Feature 11 Challenge 3: Memory Leak and Node Growth Bounds", () => {
   it("3.3: Bounded DOM element model prevents detached node accumulation", () => {
     // Model a simulated DOM manager with an LRU retention cap
     class BoundedDomRetentionPool {
-      private domNodes = new Map<string, { rootId: string; elementCount: number; detached: boolean }>();
+      private domNodes = new Map<
+        string,
+        { rootId: string; elementCount: number; detached: boolean }
+      >();
       private cache: RepoPanelCache<string>;
       private elementsPerRepo = 120; // Simulated DOM subtrees (e.g., file tree nodes, diff rows)
 
@@ -407,7 +417,11 @@ describe("Feature 11 Challenge 3: Memory Leak and Node Growth Bounds", () => {
         if (!existing) {
           // Mount new DOM nodes
           const rootId = `dom-root-${repoPath}`;
-          this.domNodes.set(repoPath, { rootId, elementCount: this.elementsPerRepo, detached: false });
+          this.domNodes.set(repoPath, {
+            rootId,
+            elementCount: this.elementsPerRepo,
+            detached: false,
+          });
           this.cache.set(repoPath, rootId);
 
           // Evict any nodes no longer present in cache
@@ -469,9 +483,15 @@ describe("Feature 11 Challenge 4: Leaf Key Absence Scan", () => {
       expect(keyBlocks.length, `${viewName} contains unexpected KeyBlock in template AST`).toBe(0);
 
       // Verify no key blocks on currentPath or repoStore
-      expect(content, `${viewName} contains {#key $repoStore.currentPath}`).not.toMatch(/\{#key\s+\$repoStore\.currentPath\}/);
-      expect(content, `${viewName} contains {#key $currentRepoPath}`).not.toMatch(/\{#key\s+\$currentRepoPath\}/);
-      expect(content, `${viewName} contains {#key currentPath}`).not.toMatch(/\{#key\s+currentPath\}/);
+      expect(content, `${viewName} contains {#key $repoStore.currentPath}`).not.toMatch(
+        /\{#key\s+\$repoStore\.currentPath\}/,
+      );
+      expect(content, `${viewName} contains {#key $currentRepoPath}`).not.toMatch(
+        /\{#key\s+\$currentRepoPath\}/,
+      );
+      expect(content, `${viewName} contains {#key currentPath}`).not.toMatch(
+        /\{#key\s+currentPath\}/,
+      );
 
       // Verify each view wraps its content in ViewSectionPanel
       expect(content).toContain("<ViewSectionPanel");
@@ -483,8 +503,12 @@ describe("Feature 11 Challenge 4: Leaf Key Absence Scan", () => {
     const appSource = readFileSync(appPath, "utf8");
 
     // Verify architectural comment and absence of destructive keys
-    expect(appSource).not.toMatch(/\{#key \$repoStore\.currentPath\}\s*<(?:WorkspaceView|CodeView|HistoryView|InsightsView)/);
-    expect(appSource).not.toMatch(/\{#key currentPath\}\s*<(?:WorkspaceView|CodeView|HistoryView|InsightsView)/);
+    expect(appSource).not.toMatch(
+      /\{#key \$repoStore\.currentPath\}\s*<(?:WorkspaceView|CodeView|HistoryView|InsightsView)/,
+    );
+    expect(appSource).not.toMatch(
+      /\{#key currentPath\}\s*<(?:WorkspaceView|CodeView|HistoryView|InsightsView)/,
+    );
   });
 
   it("4.3: Primary view section leaves do NOT reintroduce currentPath key blocks", () => {
@@ -506,8 +530,12 @@ describe("Feature 11 Challenge 4: Leaf Key Absence Scan", () => {
       const content = readFileSync(filePath, "utf8");
 
       // Verify none of these leaves key their root on currentPath
-      expect(content, `${childName} keys on currentPath`).not.toContain("{#key $repoStore.currentPath}");
-      expect(content, `${childName} keys on currentRepoPath`).not.toContain("{#key $currentRepoPath}");
+      expect(content, `${childName} keys on currentPath`).not.toContain(
+        "{#key $repoStore.currentPath}",
+      );
+      expect(content, `${childName} keys on currentRepoPath`).not.toContain(
+        "{#key $currentRepoPath}",
+      );
     }
   });
 });

@@ -67,7 +67,8 @@ describe("pre-push release hook", () => {
     const pattern = hook.match(/grep -Eq '(\^v[^']+)'/)?.[1];
     expect(pattern, "the hook's tag-shape pattern moved").toBeDefined();
     const shape = new RegExp(pattern ?? "$^");
-    for (const ok of ["v0.2.0", "v0.2.0-beta.1", "v1.0.0-beta.12"]) expect(shape.test(ok), ok).toBe(true);
+    for (const ok of ["v0.2.0", "v0.2.0-beta.1", "v1.0.0-beta.12"])
+      expect(shape.test(ok), ok).toBe(true);
     for (const bad of ["v0.03", "v0.2.0-rc.1", "v0.2.0-beta.0", "v0.2.0-beta", "v0.2.0-beta.1x"]) {
       expect(shape.test(bad), bad).toBe(false);
     }
@@ -128,7 +129,10 @@ describe("pre-push release hook", () => {
     // nothing at all.
     // The hook lists the commits a push would add, so the input names a commit
     // this checkout has; pushing a branch to its own tip adds none.
-    const head = execFileSync("git", ["rev-parse", "HEAD"], { cwd: REPO_ROOT, encoding: "utf8" }).trim();
+    const head = execFileSync("git", ["rev-parse", "HEAD"], {
+      cwd: REPO_ROOT,
+      encoding: "utf8",
+    }).trim();
     const result = execFileSync("bash", [".githooks/pre-push", "origin", "unused-url"], {
       cwd: REPO_ROOT,
       input: `refs/heads/main ${head} refs/heads/main ${head}\n`,

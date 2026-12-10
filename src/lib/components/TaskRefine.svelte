@@ -16,12 +16,36 @@
   import { Sparkles } from "@lucide/svelte";
   import { describeFailure } from "../ui/copy/describeFailure";
   import Checkbox from "./Checkbox.svelte";
-  import { explainError, getRefinement, getTask, newID, WorkbenchError, type RefinePart, type Task } from "../workbench/client";
-  import { applyConflict, applyRefine, confirmReviewed, dismissRefine, refineDiff, requestRefine, selectableParts, type ApplyHeld, type RefineResult } from "../workbench/proposals";
+  import {
+    explainError,
+    getRefinement,
+    getTask,
+    newID,
+    WorkbenchError,
+    type RefinePart,
+    type Task,
+  } from "../workbench/client";
+  import {
+    applyConflict,
+    applyRefine,
+    confirmReviewed,
+    dismissRefine,
+    refineDiff,
+    requestRefine,
+    selectableParts,
+    type ApplyHeld,
+    type RefineResult,
+  } from "../workbench/proposals";
   import { effectiveSelection } from "../workbench/taskModel";
   import { harnessStore } from "../stores/harnessStore";
 
-  let { task, repositoryPath, disabled = false, onApplied, initial = null }: {
+  let {
+    task,
+    repositoryPath,
+    disabled = false,
+    onApplied,
+    initial = null,
+  }: {
     task: Task | null;
     repositoryPath: string;
     /** The sheet has unsaved edits or is busy: asking or applying would discard them. */
@@ -50,7 +74,9 @@
   let reviewed = $state<string[]>([]);
 
   const diff = $derived(task && result ? refineDiff(task, result) : null);
-  const locked = $derived<readonly RefinePart[]>(task && result ? selectableParts(task, result).locked : []);
+  const locked = $derived<readonly RefinePart[]>(
+    task && result ? selectableParts(task, result).locked : [],
+  );
   /** Only what is chosen and still allowed: a lock that arrived after the choice drops it. */
   const chosen = $derived([...picked].filter((part) => !locked.includes(part)));
   const nothingPicked = $derived(chosen.length === 0);
@@ -67,61 +93,100 @@
 
   async function ask() {
     if (!task || asking || disabled) return;
-    asking = true; error = ""; message = "";
+    asking = true;
+    error = "";
+    message = "";
     try {
-      const next = await requestRefine(repositoryPath, task, effectiveSelection(get(harnessStore)), attempt);
+      const next = await requestRefine(
+        repositoryPath,
+        task,
+        effectiveSelection(get(harnessStore)),
+        attempt,
+      );
       attempt = newID();
-      result = next; picked = defaultParts(next); held = null; reviewed = [];
+      result = next;
+      picked = defaultParts(next);
+      held = null;
+      reviewed = [];
     } catch (cause) {
       result = null;
       error = failure("get", "refinements from Manvi", cause);
-    } finally { asking = false; }
+    } finally {
+      asking = false;
+    }
   }
 
   function toggle(part: RefinePart) {
     if (locked.includes(part)) return;
     const next = new Set(picked);
     if (!next.delete(part)) next.add(part);
-    picked = next; held = null;
+    picked = next;
+    held = null;
   }
 
   async function dismiss() {
     const dropped = result;
     result = null;
     // Best effort: a proposal that cannot be rejected now simply stays stored.
-    if (dropped) try { await dismissRefine(dropped); } catch { /* nothing was applied either way */ }
+    if (dropped)
+      try {
+        await dismissRefine(dropped);
+      } catch {
+        /* nothing was applied either way */
+      }
   }
 
   async function apply(confirm: readonly { item_id: string }[] = []) {
     // The sheet's unsaved edits are replaced by the task an apply returns, so a dirty or busy sheet cannot apply.
     if (!result || blocked) return;
-    applying = true; error = ""; message = "";
+    applying = true;
+    error = "";
+    message = "";
     const reviewedProposal = result;
     const sent = confirmReviewed(reviewed, confirm);
     try {
       const receipt = await applyRefine(repositoryPath, reviewedProposal, chosen, sent);
-      if (receipt.outcome === "related_tasks_exist") { held = receipt; reviewed = sent; return; }
-      held = null; reviewed = [];
+      if (receipt.outcome === "related_tasks_exist") {
+        held = receipt;
+        reviewed = sent;
+        return;
+      }
+      held = null;
+      reviewed = [];
       // Applied, whatever follows: the write is done and a retry would be refused as a reused request.
       message = `Applied: ${receipt.criteriaAdded} criteria added, ${receipt.linksAdded} links added, ${receipt.createdTaskIds.length} tasks created in Backlog.`;
       result = null;
-      try { onApplied(await getTask(reviewedProposal.task_id)); }
-      catch (reread) { message += ` ${failure("re-read", "the task", reread, "Refresh it to see the result.")}`; }
+      try {
+        onApplied(await getTask(reviewedProposal.task_id));
+      } catch (reread) {
+        message += ` ${failure("re-read", "the task", reread, "Refresh it to see the result.")}`;
+      }
     } catch (cause) {
       if (cause instanceof WorkbenchError && cause.code === "revision_conflict") {
         // Refused, nothing written. Say which side moved, show the task as it is now, and ask again against it.
-        result = null; held = null; reviewed = [];
-        const [freshTask, stored] = await Promise.allSettled([getTask(reviewedProposal.task_id), getRefinement(reviewedProposal.enhancement_id)]);
+        result = null;
+        held = null;
+        reviewed = [];
+        const [freshTask, stored] = await Promise.allSettled([
+          getTask(reviewedProposal.task_id),
+          getRefinement(reviewedProposal.enhancement_id),
+        ]);
         const current = freshTask.status === "fulfilled" ? freshTask.value : null;
-        error = applyConflict(reviewedProposal, current, stored.status === "fulfilled" ? stored.value : null).message;
+        error = applyConflict(
+          reviewedProposal,
+          current,
+          stored.status === "fulfilled" ? stored.value : null,
+        ).message;
         if (current) onApplied(current);
-        else error += ` ${failure("re-read", "the task", freshTask.status === "rejected" ? freshTask.reason : "no reply")}`;
+        else
+          error += ` ${failure("re-read", "the task", freshTask.status === "rejected" ? freshTask.reason : "no reply")}`;
       } else {
         error = failure("apply", "the refinements", cause);
       }
-    } finally { applying = false; }
+    } finally {
+      applying = false;
+    }
   }
-
 </script>
 
 <!-- The part checkboxes choose what to apply; they are not the task's fields. TaskEditor marks

@@ -107,10 +107,7 @@ describe("freshness store", () => {
   it("lets the newer load win when two overlap", async () => {
     const slow = deferred<ProvenanceFreshness[]>();
     const fast = deferred<ProvenanceFreshness[]>();
-    const invoke = vi
-      .fn()
-      .mockReturnValueOnce(slow.promise)
-      .mockReturnValueOnce(fast.promise);
+    const invoke = vi.fn().mockReturnValueOnce(slow.promise).mockReturnValueOnce(fast.promise);
     const store = createFreshnessStore({ invoke: invoke as never });
     const branches = store.consumer("branches");
 

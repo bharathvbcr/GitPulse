@@ -3,7 +3,13 @@ import type { FileStatus } from "../stores/repoStore";
 import { indexSelectionPaths } from "./bulkOps";
 
 const file = (path: string, status_code = "M ", old_path?: string): FileStatus => ({
-  path, status_code, old_path, is_staged: true, is_conflicted: false, additions: 0, deletions: 0,
+  path,
+  status_code,
+  old_path,
+  is_staged: true,
+  is_conflicted: false,
+  additions: 0,
+  deletions: 0,
 });
 
 describe("index selection paths", () => {
@@ -12,7 +18,9 @@ describe("index selection paths", () => {
     expect(indexSelectionPaths([file("literal[1].txt")], "stage")).toEqual(["literal[1].txt"]);
   });
   it("unstages both sides of a rename and deduplicates shared paths", () => {
-    expect(indexSelectionPaths([file("new", "R ", "old"), file("old"), file("new")], "unstage")).toEqual(["new", "old"]);
+    expect(
+      indexSelectionPaths([file("new", "R ", "old"), file("old"), file("new")], "unstage"),
+    ).toEqual(["new", "old"]);
   });
   it("does not unstage the source of a copy", () => {
     expect(indexSelectionPaths([file("copy", "C ", "original")], "unstage")).toEqual(["copy"]);

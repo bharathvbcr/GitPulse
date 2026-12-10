@@ -48,7 +48,11 @@ describe("createListenerTracker", () => {
   it("a late throwing unlisten is swallowed instead of escaping track()", () => {
     const tracker = createListenerTracker();
     tracker.dispose();
-    expect(() => tracker.track(() => { throw new Error("dead"); })).not.toThrow();
+    expect(() =>
+      tracker.track(() => {
+        throw new Error("dead");
+      }),
+    ).not.toThrow();
   });
 
   it("double dispose is safe and does not re-run fns", () => {
@@ -65,7 +69,9 @@ describe("createListenerTracker", () => {
     const tracker = createListenerTracker();
     const order: string[] = [];
     tracker.track(() => order.push("oldest"));
-    tracker.track(() => { throw new Error("already gone"); });
+    tracker.track(() => {
+      throw new Error("already gone");
+    });
     tracker.track(() => order.push("newest"));
     expect(() => tracker.dispose()).not.toThrow();
     expect(order).toEqual(["newest", "oldest"]);

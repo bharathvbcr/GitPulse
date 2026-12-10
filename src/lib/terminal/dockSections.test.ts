@@ -51,8 +51,12 @@ describe("dockSectionForChord", () => {
 
   it("leaves the split-pane jump chord (no Shift) to the split tree", () => {
     // ⌥⌘1–8 / Ctrl+Alt+1–8 focus split pane N (`terminalSplitChord`).
-    expect(dockSectionForChord({ ...key, altKey: true, metaKey: true, code: "Digit1" }, "macos")).toBeNull();
-    expect(dockSectionForChord({ ...key, altKey: true, ctrlKey: true, code: "Digit1" }, "linux")).toBeNull();
+    expect(
+      dockSectionForChord({ ...key, altKey: true, metaKey: true, code: "Digit1" }, "macos"),
+    ).toBeNull();
+    expect(
+      dockSectionForChord({ ...key, altKey: true, ctrlKey: true, code: "Digit1" }, "linux"),
+    ).toBeNull();
   });
 
   it("ignores digits outside 1-4, a missing code and chords missing a modifier", () => {
@@ -60,15 +64,21 @@ describe("dockSectionForChord", () => {
     expect(dockSectionForChord({ ...pc, code: "Digit5" }, "linux")).toBeNull();
     expect(dockSectionForChord({ ...pc, code: "Digit0" }, "linux")).toBeNull();
     expect(dockSectionForChord({ ...pc, code: "", key: "1" }, "linux")).toBeNull();
-    expect(dockSectionForChord({ ...key, ctrlKey: true, shiftKey: true, code: "Digit1" }, "linux")).toBeNull();
-    expect(dockSectionForChord({ ...key, altKey: true, shiftKey: true, code: "Digit1" }, "linux")).toBeNull();
+    expect(
+      dockSectionForChord({ ...key, ctrlKey: true, shiftKey: true, code: "Digit1" }, "linux"),
+    ).toBeNull();
+    expect(
+      dockSectionForChord({ ...key, altKey: true, shiftKey: true, code: "Digit1" }, "linux"),
+    ).toBeNull();
   });
 
   it("leaves the wrong host's modifier alone", () => {
     const shift = { ...key, altKey: true, shiftKey: true };
     expect(dockSectionForChord({ ...shift, metaKey: true, code: "Digit1" }, "linux")).toBeNull();
     expect(dockSectionForChord({ ...shift, ctrlKey: true, code: "Digit1" }, "macos")).toBeNull();
-    expect(dockSectionForChord({ ...shift, ctrlKey: true, metaKey: true, code: "Digit1" }, "macos")).toBeNull();
+    expect(
+      dockSectionForChord({ ...shift, ctrlKey: true, metaKey: true, code: "Digit1" }, "macos"),
+    ).toBeNull();
   });
 });
 
@@ -129,8 +139,14 @@ describe("dockStatus", () => {
   const clean = { ok: true, overlapping_files: 0, shared_worktree_files: 0 };
 
   it("is empty when nothing is wrong", () => {
-    expect(dockStatus({ conflictedCount: 0, collision: clean })).toEqual({ primary: null, others: [] });
-    expect(dockStatus({ conflictedCount: 0, collision: null })).toEqual({ primary: null, others: [] });
+    expect(dockStatus({ conflictedCount: 0, collision: clean })).toEqual({
+      primary: null,
+      others: [],
+    });
+    expect(dockStatus({ conflictedCount: 0, collision: null })).toEqual({
+      primary: null,
+      others: [],
+    });
   });
 
   it("puts conflicts before collisions before an unverified check", () => {
@@ -138,24 +154,47 @@ describe("dockStatus", () => {
     expect(both.primary).toMatchObject({ kind: "conflict", tone: "danger", label: "2 conflicts" });
     expect(both.others.map((entry) => entry.kind)).toEqual(["collision"]);
 
-    const collisionOnly = dockStatus({ conflictedCount: 0, collision: { ...clean, overlapping_files: 1 } });
-    expect(collisionOnly.primary).toMatchObject({ kind: "collision", tone: "warn", label: "1 cross-worktree collision" });
+    const collisionOnly = dockStatus({
+      conflictedCount: 0,
+      collision: { ...clean, overlapping_files: 1 },
+    });
+    expect(collisionOnly.primary).toMatchObject({
+      kind: "collision",
+      tone: "warn",
+      label: "1 cross-worktree collision",
+    });
 
-    const unverified = dockStatus({ conflictedCount: 0, collision: { ok: false, overlapping_files: 0, shared_worktree_files: 0 } });
-    expect(unverified.primary).toMatchObject({ kind: "unverified", tone: "neutral", label: "Collisions unverified" });
+    const unverified = dockStatus({
+      conflictedCount: 0,
+      collision: { ok: false, overlapping_files: 0, shared_worktree_files: 0 },
+    });
+    expect(unverified.primary).toMatchObject({
+      kind: "unverified",
+      tone: "neutral",
+      label: "Collisions unverified",
+    });
   });
 
   it("singularises and prefers overlapping over shared dirty files", () => {
     expect(dockStatus({ conflictedCount: 1, collision: null }).primary?.label).toBe("1 conflict");
-    const shared = dockStatus({ conflictedCount: 0, collision: { ...clean, shared_worktree_files: 4 } });
+    const shared = dockStatus({
+      conflictedCount: 0,
+      collision: { ...clean, shared_worktree_files: 4 },
+    });
     expect(shared.primary?.label).toBe("4 shared dirty files");
-    const mixed = dockStatus({ conflictedCount: 0, collision: { ...clean, overlapping_files: 2, shared_worktree_files: 4 } });
+    const mixed = dockStatus({
+      conflictedCount: 0,
+      collision: { ...clean, overlapping_files: 2, shared_worktree_files: 4 },
+    });
     expect(mixed.primary?.label).toBe("2 cross-worktree collisions");
     expect(mixed.others).toEqual([]);
   });
 
   it("a failed collision check hides the file counts it could not verify", () => {
-    const result = dockStatus({ conflictedCount: 1, collision: { ok: false, overlapping_files: 5, shared_worktree_files: 5 } });
+    const result = dockStatus({
+      conflictedCount: 1,
+      collision: { ok: false, overlapping_files: 5, shared_worktree_files: 5 },
+    });
     expect(result.primary?.kind).toBe("conflict");
     expect(result.others.map((entry) => entry.kind)).toEqual(["unverified"]);
   });

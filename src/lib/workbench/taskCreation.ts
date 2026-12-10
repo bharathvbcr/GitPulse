@@ -43,12 +43,17 @@ const NO_SEED: CreationSeed = { repositoryIds: [], primaryRepositoryId: "", home
 /** Repository the scope links a new task to before the reader chooses. */
 function seedFor(scope: Scope, context: CreationContext): CreationSeed {
   const home = scope.kind === "workspace" ? scope.id : null;
-  const primary = scope.kind === "repository"
-    ? scope.id
-    : scope.kind === "workspace"
-      ? context.workspaceMembers?.[0] ?? ""
-      : context.repositories[0]?.id ?? "";
-  return { repositoryIds: primary ? [primary] : [], primaryRepositoryId: primary, homeWorkspaceId: home };
+  const primary =
+    scope.kind === "repository"
+      ? scope.id
+      : scope.kind === "workspace"
+        ? (context.workspaceMembers?.[0] ?? "")
+        : (context.repositories[0]?.id ?? "");
+  return {
+    repositoryIds: primary ? [primary] : [],
+    primaryRepositoryId: primary,
+    homeWorkspaceId: home,
+  };
 }
 
 export function taskCreation(scope: Scope, context: CreationContext): TaskCreation {
@@ -56,7 +61,12 @@ export function taskCreation(scope: Scope, context: CreationContext): TaskCreati
     return { allowed: false, blocked: "Tasks are still loading.", caveat: null, seed: NO_SEED };
   }
   if (context.repositories.length === 0) {
-    return { allowed: false, blocked: "Add a repository to create tasks.", caveat: null, seed: NO_SEED };
+    return {
+      allowed: false,
+      blocked: "Add a repository to create tasks.",
+      caveat: null,
+      seed: NO_SEED,
+    };
   }
   const seed = seedFor(scope, context);
   if (scope.kind !== "workspace" || seed.primaryRepositoryId) {
@@ -66,9 +76,10 @@ export function taskCreation(scope: Scope, context: CreationContext): TaskCreati
   // and the sheet's first control is where one gets linked. Refusing here was
   // the dead end — a disabled button with nothing on screen saying why.
   const name = context.workspaceName?.trim();
-  const caveat = context.workspaceMembers === null
-    ? "This workspace's repositories couldn't be read. Choose one in the task."
-    : `${name ? `${name} has` : "This workspace has"} no repositories yet. Choose one in the task.`;
+  const caveat =
+    context.workspaceMembers === null
+      ? "This workspace's repositories couldn't be read. Choose one in the task."
+      : `${name ? `${name} has` : "This workspace has"} no repositories yet. Choose one in the task.`;
   return { allowed: true, blocked: null, caveat, seed };
 }
 

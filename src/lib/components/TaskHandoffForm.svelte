@@ -112,7 +112,9 @@
      * once it is accepted or refused — so a host can show the attempt from
      * the moment Launch is pressed, keyed as the run it becomes.
      */
-    onPreparing?: (draft: { id: string; provider: AgentProvider; kind: RunKind; worktree: boolean } | null) => void;
+    onPreparing?: (
+      draft: { id: string; provider: AgentProvider; kind: RunKind; worktree: boolean } | null,
+    ) => void;
   } = $props();
 
   /** How long the checkout field must stay unchanged before its Git identity is read. */
@@ -145,7 +147,9 @@
   let disposed = false;
 
   const pathOpts = { caseInsensitive: isCaseInsensitiveFs() };
-  const selected = $derived(repositoryIds.includes(repositoryId) ? repositoryId : primaryRepositoryId);
+  const selected = $derived(
+    repositoryIds.includes(repositoryId) ? repositoryId : primaryRepositoryId,
+  );
   const candidates = $derived(checkoutCandidates(selected, repositories, openTabs, pathOpts));
   /**
    * Every control is locked while a preparation outcome is unknown.
@@ -156,9 +160,22 @@
    * changing the request would risk a second run for the same attempt.
    */
   const locked = $derived(busy || disabled || pending !== null);
-  const gate = $derived(handoffGate({ checkout, settings, acknowledgedBypass: acknowledged, dirty, busy: busy || disabled, model: modelOverride }));
-  const overrideFields = $derived(settings.kind === "managed" ? [] : modelOverrideFields(settings.provider));
-  const repositoryName = $derived(repositories.find((repo) => repo.id === selected)?.name ?? selected);
+  const gate = $derived(
+    handoffGate({
+      checkout,
+      settings,
+      acknowledgedBypass: acknowledged,
+      dirty,
+      busy: busy || disabled,
+      model: modelOverride,
+    }),
+  );
+  const overrideFields = $derived(
+    settings.kind === "managed" ? [] : modelOverrideFields(settings.provider),
+  );
+  const repositoryName = $derived(
+    repositories.find((repo) => repo.id === selected)?.name ?? selected,
+  );
   /**
    * Attempts already holding a checkout in this repository, from any task.
    * Null while unread or after a failed read: then nothing is forced, and a
@@ -184,13 +201,19 @@
     // Settled typing only: each read runs Git in the checkout.
     const timer = setTimeout(() => {
       bounded(checkoutIdentity(path)).then(
-        (identity) => { if (!disposed && ticket === identityTicket) targetGitDir = identity.git_dir; },
-        () => { if (!disposed && ticket === identityTicket) targetGitDir = null; },
+        (identity) => {
+          if (!disposed && ticket === identityTicket) targetGitDir = identity.git_dir;
+        },
+        () => {
+          if (!disposed && ticket === identityTicket) targetGitDir = null;
+        },
       );
     }, CHECKOUT_IDENTITY_SETTLE_MS);
     return () => clearTimeout(timer);
   });
-  const holder = $derived(checkoutHolder(holding, holdingError, { path: checkout, git_dir: targetGitDir }, pathOpts));
+  const holder = $derived(
+    checkoutHolder(holding, holdingError, { path: checkout, git_dir: targetGitDir }, pathOpts),
+  );
   const occupant = $derived(holder.kind === "held" ? holder.run : null);
   /**
    * A checkout that already has an agent can only take this one in a
@@ -207,14 +230,26 @@
       const runs = await listHoldingRuns(repository);
       if (!disposed && ticket === holdingTicket) holding = runs;
     } catch (error) {
-      if (!disposed && ticket === holdingTicket) { holding = null; holdingError = explainError(error); }
+      if (!disposed && ticket === holdingTicket) {
+        holding = null;
+        holdingError = explainError(error);
+      }
     }
   }
-  $effect(() => { const repository = selected; untrack(() => { void loadHolding(repository); }); });
+  $effect(() => {
+    const repository = selected;
+    untrack(() => {
+      void loadHolding(repository);
+    });
+  });
 
-  export function launchState(): HandoffGate { return gate; }
+  export function launchState(): HandoffGate {
+    return gate;
+  }
 
-  onDestroy(() => { disposed = true; });
+  onDestroy(() => {
+    disposed = true;
+  });
 
   // A model typed for one agent names nothing for another, and a managed
   // attempt takes none, so a change of either clears it — however `settings`
@@ -222,12 +257,23 @@
   let overrideFor = untrack(() => `${settings.provider}:${settings.kind}`);
   $effect(() => {
     const key = `${settings.provider}:${settings.kind}`;
-    if (key !== overrideFor) { overrideFor = key; untrack(() => { modelOverride = { ...NO_MODEL_OVERRIDE }; }); }
+    if (key !== overrideFor) {
+      overrideFor = key;
+      untrack(() => {
+        modelOverride = { ...NO_MODEL_OVERRIDE };
+      });
+    }
   });
 
-  $effect(() => { onGate?.(gate); });
-  $effect(() => { onBusy?.(busy); });
-  $effect(() => { onPending?.(pending !== null); });
+  $effect(() => {
+    onGate?.(gate);
+  });
+  $effect(() => {
+    onBusy?.(busy);
+  });
+  $effect(() => {
+    onPending?.(pending !== null);
+  });
 
   // The checkout follows the repository. A reader who typed one keeps it; an
   // untouched field takes the best candidate for whatever is now selected.
@@ -241,8 +287,14 @@
     touchedCheckout = true;
     provisionWorktree = pending.worktree === true;
     acknowledged = pending.acknowledge_bypass;
-    settings = reconcileHandoff({ provider: pending.provider, kind: pending.kind ?? "external_terminal", permission: pending.permission_mode, keepWarm: settings.keepWarm });
-    note = "This run's earlier preparation was never answered. Try it again, or discard it to start over.";
+    settings = reconcileHandoff({
+      provider: pending.provider,
+      kind: pending.kind ?? "external_terminal",
+      permission: pending.permission_mode,
+      keepWarm: settings.keepWarm,
+    });
+    note =
+      "This run's earlier preparation was never answered. Try it again, or discard it to start over.";
   });
   $effect(() => {
     const best = preferredCheckout(candidates);
@@ -274,15 +326,21 @@
     releasePendingPreparation(pending.task_id, pending.id);
     pending = null;
     error = "";
-    note = "Discarded. If the store did create that run it is listed under this task's Agents, holds its checkout until it expires, and can be canceled there.";
+    note =
+      "Discarded. If the store did create that run it is listed under this task's Agents, holds its checkout until it expires, and can be canceled there.";
     void loadHolding(selected);
   }
 
   async function browse() {
     try {
       const path = await invoke<string | null>("cmd_pick_folder");
-      if (path && !disposed) { checkout = path; touchedCheckout = true; }
-    } catch (cause) { error = explainError(cause); }
+      if (path && !disposed) {
+        checkout = path;
+        touchedCheckout = true;
+      }
+    } catch (cause) {
+      error = explainError(cause);
+    }
   }
 
   /**
@@ -327,7 +385,10 @@
     const preparing = onPreparing;
     /** The request actually sent, once it is: what a settled answer releases. */
     let sent: RunPreparation | null = null;
-    busy = true; error = ""; note = ""; refusedByPressure = false;
+    busy = true;
+    error = "";
+    note = "";
+    refusedByPressure = false;
     try {
       if (!pending) {
         const path = normalizeCheckout(checkout);
@@ -335,7 +396,9 @@
         const latest = await bounded(getTask(taskId));
         if (disposed) return;
         if (latest.revision !== revision) {
-          throw new Error("This task changed since it was loaded. Refresh the saved task and run its latest revision.");
+          throw new Error(
+            "This task changed since it was loaded. Refresh the saved task and run its latest revision.",
+          );
         }
         const repo = await bounded(getRepository(repository));
         if (disposed) return;
@@ -343,7 +406,9 @@
         if (!model.ok) throw new Error(model.reason);
         // The host makes the worktree, inside the same step that prepares the
         // attempt, and removes it again if the attempt is refused.
-        if (useWorktree) note = "Creating a worktree and running this repository's setup. A dependency install can take several minutes; the run appears here when it is ready.";
+        if (useWorktree)
+          note =
+            "Creating a worktree and running this repository's setup. A dependency install can take several minutes; the run appears here when it is ready.";
         const prepared: RunPreparation = {
           kind: settings.kind,
           id: newID(),
@@ -365,11 +430,19 @@
         pending = prepared;
       }
       const preparation = pending;
-      preparing?.({ id: preparation.id, provider: preparation.provider, kind: preparation.kind ?? "external_terminal", worktree: preparation.worktree === true });
+      preparing?.({
+        id: preparation.id,
+        provider: preparation.provider,
+        kind: preparation.kind ?? "external_terminal",
+        worktree: preparation.worktree === true,
+      });
       // A worktree attempt runs the repository's setup inside this call: give
       // it the setup's own bound, not the 30 s a store read gets.
       sent = preparation;
-      const run = await bounded(prepareTaskRun(preparation), preparation.worktree ? WORKTREE_PREPARE_TIMEOUT_MS : undefined);
+      const run = await bounded(
+        prepareTaskRun(preparation),
+        preparation.worktree ? WORKTREE_PREPARE_TIMEOUT_MS : undefined,
+      );
       releasePendingPreparation(preparation.task_id, preparation.id);
       pending = null;
       // Accepted: from here on the attempt exists, and its start belongs to
@@ -378,7 +451,8 @@
       const starting = startPreparedAttempt(run, { remember: chosen });
       if (!disposed) {
         // Mirrors what the owner remembers: `bypass` is never carried over.
-        if (settings.permission === "bypass") settings = { ...settings, permission: defaultHandoff().permission };
+        if (settings.permission === "bypass")
+          settings = { ...settings, permission: defaultHandoff().permission };
         acknowledged = false;
         // A model for one launch is for that launch: the next one, from a
         // form that stays mounted (the Agent pane), starts from the default.
@@ -394,7 +468,9 @@
     } catch (cause) {
       // Settled before the disposal check: a refusal that lands after the
       // sheet closed must not be replayed by the next one as if unanswered.
-      const settled = cause instanceof WorkbenchError && !["transport_error", "worker_error", "store_error"].includes(cause.code);
+      const settled =
+        cause instanceof WorkbenchError &&
+        !["transport_error", "worker_error", "store_error"].includes(cause.code);
       if (settled && sent) releasePendingPreparation(sent.task_id, sent.id);
       if (disposed) return;
       error = explainError(cause);

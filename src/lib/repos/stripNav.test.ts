@@ -21,7 +21,11 @@ const FAMILY = `${ROOT}/.git`;
 const wt = (slug: string) => `${ROOT}/.claude/worktrees/${slug}`;
 const STACK = stackKeyFor(null, FAMILY);
 
-function layoutOf(tabs: OpenRepoTab[], stacking: StackingOptions = { enabled: true }, collapsed: string[] = []) {
+function layoutOf(
+  tabs: OpenRepoTab[],
+  stacking: StackingOptions = { enabled: true },
+  collapsed: string[] = [],
+) {
   return computeTabLayout(tabs, collapsed, undefined, [], stacking);
 }
 
@@ -55,7 +59,12 @@ describe("moving units in drawn order", () => {
     // Drawn: A, {GitPulse:3}, B, C. Moving A right once lands after the stack.
     const layout = layoutOf(strip());
     expect(moveUnit(layout, { kind: "tab", id: "/code/A" }, 1)).toEqual([
-      ROOT, wt("one"), wt("two"), "/code/A", "/code/B", "/code/C",
+      ROOT,
+      wt("one"),
+      wt("two"),
+      "/code/A",
+      "/code/B",
+      "/code/C",
     ]);
   });
 
@@ -73,12 +82,26 @@ describe("moving units in drawn order", () => {
     const layout = layoutOf(strip(), { enabled: true, expanded: [STACK] });
     const unit = unitForTab(layout, wt("one"));
     expect(unit).toEqual({ kind: "tab", id: wt("one") });
-    expect(moveUnit(layout, unit!, -1)).toEqual(["/code/A", wt("one"), ROOT, wt("two"), "/code/B", "/code/C"]);
+    expect(moveUnit(layout, unit!, -1)).toEqual([
+      "/code/A",
+      wt("one"),
+      ROOT,
+      wt("two"),
+      "/code/B",
+      "/code/C",
+    ]);
     // The last checkout cannot step out of the stack.
     const last = { kind: "tab" as const, id: wt("two") };
     expect(canMoveUnit(layout, last, 1)).toBe(false);
     expect(moveUnit(layout, last, 1)).toBeNull();
-    expect(moveUnitToEdge(layout, last, "start")).toEqual(["/code/A", wt("two"), ROOT, wt("one"), "/code/B", "/code/C"]);
+    expect(moveUnitToEdge(layout, last, "start")).toEqual([
+      "/code/A",
+      wt("two"),
+      ROOT,
+      wt("one"),
+      "/code/B",
+      "/code/C",
+    ]);
   });
 
   it("refuses non-integer, zero and out-of-range steps", () => {
@@ -93,11 +116,7 @@ describe("moving units in drawn order", () => {
   });
 
   it("moves a group member only within its group", () => {
-    const tabs = [
-      repoTab("/g/a", { group: "g" }),
-      repoTab("/x"),
-      repoTab("/g/b", { group: "g" }),
-    ];
+    const tabs = [repoTab("/g/a", { group: "g" }), repoTab("/x"), repoTab("/g/b", { group: "g" })];
     const layout = layoutOf(tabs);
     // Drawn: [g] a b, x. b is last in its group, so it cannot move right.
     expect(canMoveUnit(layout, { kind: "tab", id: "/g/b" }, 1)).toBe(false);
@@ -110,7 +129,14 @@ describe("planning drops", () => {
     const layout = layoutOf(strip());
     const a = { kind: "tab" as const, id: "/code/A" };
     const c = { kind: "tab" as const, id: "/code/C" };
-    expect(planDrop(layout, a, c, false)?.order).toEqual([ROOT, wt("one"), wt("two"), "/code/B", "/code/C", "/code/A"]);
+    expect(planDrop(layout, a, c, false)?.order).toEqual([
+      ROOT,
+      wt("one"),
+      wt("two"),
+      "/code/B",
+      "/code/C",
+      "/code/A",
+    ]);
     expect(planDrop(layout, a, a, true)).toBeNull();
     // Dropping A on the left half of its right-hand neighbour is where it already is.
     expect(planDrop(layout, a, { kind: "stack", key: STACK }, true)).toBeNull();
@@ -118,12 +144,16 @@ describe("planning drops", () => {
 
   it("refuses to drag a tab into a repository it is not a checkout of", () => {
     const layout = layoutOf(strip(), { enabled: true, expanded: [STACK] });
-    expect(planDrop(layout, { kind: "tab", id: "/code/A" }, { kind: "tab", id: wt("one") }, true)).toBeNull();
+    expect(
+      planDrop(layout, { kind: "tab", id: "/code/A" }, { kind: "tab", id: wt("one") }, true),
+    ).toBeNull();
   });
 
   it("refuses to drag a checkout out of its stack within the same group", () => {
     const layout = layoutOf(strip(), { enabled: true, expanded: [STACK] });
-    expect(planDrop(layout, { kind: "tab", id: wt("one") }, { kind: "tab", id: "/code/C" }, false)).toBeNull();
+    expect(
+      planDrop(layout, { kind: "tab", id: wt("one") }, { kind: "tab", id: "/code/C" }, false),
+    ).toBeNull();
   });
 
   it("moves a tab into the group it is dropped among, next to the tab it was dropped on", () => {
@@ -146,7 +176,12 @@ describe("planning drops", () => {
   it("lets an unfolded checkout leave for another group, where it stacks with its family", () => {
     const tabs = [...strip(), repoTab("/g/a", { group: "g" })];
     const layout = layoutOf(tabs, { enabled: true, expanded: [STACK] });
-    const plan = planDrop(layout, { kind: "tab", id: wt("two") }, { kind: "tab", id: "/g/a" }, false);
+    const plan = planDrop(
+      layout,
+      { kind: "tab", id: wt("two") },
+      { kind: "tab", id: "/g/a" },
+      false,
+    );
     expect(plan?.group).toBe("g");
     expect(plan?.order.at(-1)).toBe(wt("two"));
   });
@@ -162,7 +197,14 @@ describe("activation stops", () => {
     const tabs = [...strip(), repoTab("/g/a", { group: "g" }), repoTab("/g/b", { group: "g" })];
     const layout = layoutOf(tabs, { enabled: true, expanded: [STACK] }, ["g"]);
     expect(activationStops(layout)).toEqual([
-      "/code/A", ROOT, wt("one"), wt("two"), "/code/B", "/code/C", "/g/a", "/g/b",
+      "/code/A",
+      ROOT,
+      wt("one"),
+      wt("two"),
+      "/code/B",
+      "/code/C",
+      "/g/a",
+      "/g/b",
     ]);
   });
 
@@ -211,7 +253,8 @@ describe("digit jumps", () => {
     for (let count = 1; count <= 14; count += 1) {
       for (let index = 0; index < count; index += 1) {
         const digit = jumpDigitFor(index, count);
-        if (digit !== null) expect(jumpTargetIndex(digit, count), `${index} of ${count}`).toBe(index);
+        if (digit !== null)
+          expect(jumpTargetIndex(digit, count), `${index} of ${count}`).toBe(index);
       }
     }
   });
@@ -230,7 +273,10 @@ describe("pinned tabs beside a collapsed group's hidden members", () => {
   it("steps a move over hidden siblings, so the strip changes with every move", () => {
     const layout = layoutOf(tabs(), { enabled: false }, ["kit"]);
     expect(moveUnit(layout, anchor, 1)).toEqual([
-      "/code/kit/drifter", "/code/kit/keeper", "/code/kit/anchor", "/code/Solo",
+      "/code/kit/drifter",
+      "/code/kit/keeper",
+      "/code/kit/anchor",
+      "/code/Solo",
     ]);
     expect(canMoveUnit(layout, anchor, 1)).toBe(true);
     expect(canMoveUnit(layout, anchor, -1)).toBe(false);

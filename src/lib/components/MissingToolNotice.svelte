@@ -81,7 +81,10 @@
   const gap = $derived(
     reading === null
       ? null
-      : classifyGraphGap({ graph: reading, devmapInstalled: $toolsStatus?.devmap.installed ?? null }),
+      : classifyGraphGap({
+          graph: reading,
+          devmapInstalled: $toolsStatus?.devmap.installed ?? null,
+        }),
   );
   const blockedReason = $derived(
     buildBlockReason(false, repoPath ? $snapshots[repoPath]?.phase : undefined),

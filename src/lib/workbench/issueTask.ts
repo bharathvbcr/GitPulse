@@ -100,14 +100,30 @@ export function inferTaskKind(labels: readonly unknown[]): "bug" | "feature" | "
 
 /** Label words that name a priority on the board's scale (0 Urgent … 3 Low). */
 const LABEL_PRIORITIES: Readonly<Record<string, Priority>> = Object.assign(Object.create(null), {
-  p0: 0, critical: 0, blocker: 0, urgent: 0,
-  p1: 1, high: 1, important: 1,
-  p2: 2, medium: 2, normal: 2,
-  p3: 3, low: 3, minor: 3, trivial: 3,
+  p0: 0,
+  critical: 0,
+  blocker: 0,
+  urgent: 0,
+  p1: 1,
+  high: 1,
+  important: 1,
+  p2: 2,
+  medium: 2,
+  normal: 2,
+  p3: 3,
+  low: 3,
+  minor: 3,
+  trivial: 3,
 });
 
 /** Namespaces a tracker puts before the word: `priority:high`, `prio/critical`. */
-const LABEL_NAMESPACES: ReadonlySet<string> = new Set(["priority", "prio", "pri", "severity", "sev"]);
+const LABEL_NAMESPACES: ReadonlySet<string> = new Set([
+  "priority",
+  "prio",
+  "pri",
+  "severity",
+  "sev",
+]);
 
 /** The priority one label names, or null: `P1`, `high`, `priority: high`, `prio/critical`, `p0: outage`. */
 function labelPriority(label: string): Priority | null {
@@ -189,10 +205,12 @@ export function sanitizeIssueLabels(
 export function formatAgentDescription(issue: Partial<IssueInfo>, guidance?: string): string {
   const num = typeof issue.number === "number" && !Number.isNaN(issue.number) ? issue.number : 0;
   const title = typeof issue.title === "string" ? issue.title.trim() : "";
-  const author = typeof issue.author === "string" && issue.author.trim() ? issue.author.trim() : "unknown";
+  const author =
+    typeof issue.author === "string" && issue.author.trim() ? issue.author.trim() : "unknown";
   const url = typeof issue.url === "string" && issue.url.trim() ? issue.url.trim() : "";
   const state = typeof issue.state === "string" && issue.state.trim() ? issue.state.trim() : "open";
-  const updated = typeof issue.updated_at === "string" && issue.updated_at.trim() ? issue.updated_at.trim() : "";
+  const updated =
+    typeof issue.updated_at === "string" && issue.updated_at.trim() ? issue.updated_at.trim() : "";
   const labels = Array.isArray(issue.labels)
     ? issue.labels.filter((l): l is string => typeof l === "string").join(", ")
     : "";
@@ -251,10 +269,7 @@ export function formatAcceptanceCriteria(issue: Partial<IssueInfo>): string[] {
   const criteria1 = cleanTitle
     ? `Resolve GitHub issue #${num}: ${cleanTitle}`.slice(0, 300).trim()
     : `Resolve GitHub issue #${num}`;
-  return [
-    criteria1,
-    "Verify fix with automated test suite ensuring no regressions",
-  ];
+  return [criteria1, "Verify fix with automated test suite ensuring no regressions"];
 }
 
 /** Check if a TaskCard matches a GitHub issue number by title or label. */
@@ -264,10 +279,7 @@ export function isIssueInTask(
 ): boolean {
   if (!card || issueNumber <= 0) return false;
   if (card.labels && Array.isArray(card.labels)) {
-    if (
-      card.labels.includes(`issue-${issueNumber}`) ||
-      card.labels.includes(`#${issueNumber}`)
-    ) {
+    if (card.labels.includes(`issue-${issueNumber}`) || card.labels.includes(`#${issueNumber}`)) {
       return true;
     }
   }
@@ -328,10 +340,7 @@ export function findTaskForIssue(
 }
 
 /** Check if issue number exists in task list. */
-export function isIssueInTasks(
-  tasks: readonly TaskCard[],
-  issueNumber: number,
-): boolean {
+export function isIssueInTasks(tasks: readonly TaskCard[], issueNumber: number): boolean {
   return findTaskForIssue(tasks, issueNumber) !== undefined;
 }
 

@@ -31,7 +31,9 @@ const CLIP_NOTE = "\n\n[Waylode clipped this task to stay below GitHub's body li
 const MARKER = "<!-- gitpulse:task-issue:v1 -->";
 
 /** The backend refuses these in a title; they reorder how text renders. */
-const BIDI_OVERRIDES = new Set([0x202a, 0x202b, 0x202c, 0x202d, 0x202e, 0x2066, 0x2067, 0x2068, 0x2069]);
+const BIDI_OVERRIDES = new Set([
+  0x202a, 0x202b, 0x202c, 0x202d, 0x202e, 0x2066, 0x2067, 0x2068, 0x2069,
+]);
 
 export interface TaskIssueDraft {
   title: string;
@@ -55,7 +57,10 @@ function cleanTitle(value: unknown): string {
   const collapsed = chars.join("").replace(/\s+/g, " ").trim();
   const points = Array.from(collapsed || "Untitled task");
   if (points.length <= MAX_TASK_ISSUE_TITLE) return points.join("");
-  return `${points.slice(0, MAX_TASK_ISSUE_TITLE - 1).join("").trimEnd()}…`;
+  return `${points
+    .slice(0, MAX_TASK_ISSUE_TITLE - 1)
+    .join("")
+    .trimEnd()}…`;
 }
 
 /** Newlines and tabs shape Markdown; every other control character is refused by the backend. */
@@ -73,7 +78,9 @@ function cleanLine(value: unknown): string {
   return cleanBody(value).replace(/\s+/g, " ").trim();
 }
 
-export function taskIssueDraft(task: Pick<Task, "title" | "description" | "acceptance_criteria">): TaskIssueDraft {
+export function taskIssueDraft(
+  task: Pick<Task, "title" | "description" | "acceptance_criteria">,
+): TaskIssueDraft {
   const description = cleanBody(task.description).trim();
   const criteria = (Array.isArray(task.acceptance_criteria) ? task.acceptance_criteria : [])
     .map(cleanLine)
@@ -122,7 +129,10 @@ export function linkedLabels(
   const label = issueLinkLabel(issueNumber);
   if (labels.includes(label)) return { ok: true, labels: [...labels] };
   if (labels.length >= MAX_TASK_LABELS) {
-    return { ok: false, reason: `the task already has ${MAX_TASK_LABELS} labels, the most it can hold` };
+    return {
+      ok: false,
+      reason: `the task already has ${MAX_TASK_LABELS} labels, the most it can hold`,
+    };
   }
   return { ok: true, labels: [...labels, label] };
 }
@@ -144,7 +154,9 @@ export async function linkTaskToIssue(
   const next = linkedLabels(task.labels, issueNumber);
   if (!next.ok) return next;
   try {
-    const saved = await bounded(io.put(taskWrite(task.id, task.revision, { ...taskDraft(task), labels: next.labels })));
+    const saved = await bounded(
+      io.put(taskWrite(task.id, task.revision, { ...taskDraft(task), labels: next.labels })),
+    );
     if (saved.id !== task.id || !saved.labels.includes(issueLinkLabel(issueNumber))) {
       return { ok: false, reason: "the saved task does not carry the link label" };
     }
@@ -170,7 +182,9 @@ export function taskIssueConfirmation(input: {
   checkout: string;
   derived: boolean;
 }): string {
-  const clipped = input.draft.clipped ? "\n\nThe description is too long for an issue and will be clipped." : "";
+  const clipped = input.draft.clipped
+    ? "\n\nThe description is too long for an issue and will be clipped."
+    : "";
   return (
     `${input.draft.title}\n\n` +
     `Create this issue on the GitHub remote of ${input.repositoryName}, read from ${checkoutPhrase(input.checkout, input.derived)}? ` +
@@ -239,11 +253,23 @@ export async function prepareTaskIssues(
     if (seen.has(card.id)) continue;
     seen.add(card.id);
     const onCard = linkedIssueNumber(card);
-    if (onCard !== null) { skipped.push({ title: card.title, reason: `already linked to #${onCard}` }); continue; }
+    if (onCard !== null) {
+      skipped.push({ title: card.title, reason: `already linked to #${onCard}` });
+      continue;
+    }
     const pending = io.unlinked?.(card.id) ?? null;
-    if (pending !== null) { skipped.push({ title: card.title, reason: `issue #${pending} already exists for it; link it instead` }); continue; }
+    if (pending !== null) {
+      skipped.push({
+        title: card.title,
+        reason: `issue #${pending} already exists for it; link it instead`,
+      });
+      continue;
+    }
     const target = io.resolve(card);
-    if (typeof target === "string") { skipped.push({ title: card.title, reason: target }); continue; }
+    if (typeof target === "string") {
+      skipped.push({ title: card.title, reason: target });
+      continue;
+    }
     let task: Task;
     try {
       task = await bounded(io.read(card.id));
@@ -252,7 +278,10 @@ export async function prepareTaskIssues(
       continue;
     }
     const linked = linkedIssueNumber(task);
-    if (linked !== null) { skipped.push({ title: task.title, reason: `already linked to #${linked}` }); continue; }
+    if (linked !== null) {
+      skipped.push({ title: task.title, reason: `already linked to #${linked}` });
+      continue;
+    }
     ready.push({ task, target, draft: taskIssueDraft(task) });
   }
   return { ready, skipped };
@@ -263,7 +292,10 @@ export async function prepareTaskIssues(
  * the repository whose remote receives it, and every task it will not file.
  * A run of exactly one task reads the way the single confirmation always did.
  */
-export function taskIssuesConfirmation(ready: readonly PreparedTaskIssue[], skipped: readonly SkippedTaskIssue[]): string {
+export function taskIssuesConfirmation(
+  ready: readonly PreparedTaskIssue[],
+  skipped: readonly SkippedTaskIssue[],
+): string {
   if (ready.length === 1 && skipped.length === 0) {
     const [only] = ready;
     return taskIssueConfirmation({ draft: only.draft, ...only.target });
@@ -275,9 +307,14 @@ export function taskIssuesConfirmation(ready: readonly PreparedTaskIssue[], skip
     group.titles.push(entry.draft.title);
     groups.set(key, group);
   }
-  const lines = [ready.length === 1 ? "Create 1 issue on GitHub?" : `Create ${ready.length} issues on GitHub?`];
+  const lines = [
+    ready.length === 1 ? "Create 1 issue on GitHub?" : `Create ${ready.length} issues on GitHub?`,
+  ];
   for (const { target, titles } of groups.values()) {
-    lines.push("", `${target.repositoryName} — remote read from ${checkoutPhrase(target.checkout, target.derived)}:`);
+    lines.push(
+      "",
+      `${target.repositoryName} — remote read from ${checkoutPhrase(target.checkout, target.derived)}:`,
+    );
     for (const title of titles) lines.push(`• ${title}`);
   }
   if (skipped.length) {
@@ -290,7 +327,10 @@ export function taskIssuesConfirmation(ready: readonly PreparedTaskIssue[], skip
     CARRIES,
     "Issues are created one at a time, and the run stops at the first one that does not go through cleanly.",
   );
-  if (clipped) lines.push(`${clipped === 1 ? "One description is" : `${clipped} descriptions are`} too long for an issue and will be clipped.`);
+  if (clipped)
+    lines.push(
+      `${clipped === 1 ? "One description is" : `${clipped} descriptions are`} too long for an issue and will be clipped.`,
+    );
   return lines.join("\n");
 }
 
@@ -303,7 +343,14 @@ export function taskIssuesConfirmation(ready: readonly PreparedTaskIssue[], skip
  */
 export type TaskIssueResult =
   | { state: "linked"; title: string; number: number; url: string | null; task: Task }
-  | { state: "unlinked"; title: string; taskId: string; number: number | null; url: string | null; reason: string }
+  | {
+      state: "unlinked";
+      title: string;
+      taskId: string;
+      number: number | null;
+      url: string | null;
+      reason: string;
+    }
   | { state: "refused"; title: string; reason: string }
   | { state: "unknown"; title: string; issueTitle: string; reason: string }
   | { state: "not_attempted"; title: string };
@@ -331,13 +378,20 @@ export interface TaskIssueRunIO {
  * and because linked tasks are skipped, re-running the same selection resumes
  * from where this run stopped.
  */
-export async function runTaskIssues(entries: readonly PreparedTaskIssue[], io: TaskIssueRunIO): Promise<TaskIssueResult[]> {
+export async function runTaskIssues(
+  entries: readonly PreparedTaskIssue[],
+  io: TaskIssueRunIO,
+): Promise<TaskIssueResult[]> {
   const link = io.link ?? linkTaskToIssue;
   const results: TaskIssueResult[] = [];
   let halted = false;
   for (const [index, entry] of entries.entries()) {
     const title = entry.task.title;
-    if (halted || io.stopped?.()) { halted = true; results.push({ state: "not_attempted", title }); continue; }
+    if (halted || io.stopped?.()) {
+      halted = true;
+      results.push({ state: "not_attempted", title });
+      continue;
+    }
     io.progress?.(index + 1, entries.length, title);
     let outcome: { ok: boolean; error?: string; output?: string };
     try {
@@ -347,22 +401,38 @@ export async function runTaskIssues(entries: readonly PreparedTaskIssue[], io: T
     }
     if (!outcome.ok) {
       const reason = outcome.error?.trim() || "GitHub did not say why.";
-      results.push(outcomeUnknown(reason)
-        ? { state: "unknown", title, issueTitle: entry.draft.title, reason }
-        : { state: "refused", title, reason });
+      results.push(
+        outcomeUnknown(reason)
+          ? { state: "unknown", title, issueTitle: entry.draft.title, reason }
+          : { state: "refused", title, reason },
+      );
       halted = true;
       continue;
     }
     const number = issueNumberFromOutput(outcome.output);
     const url = issueUrlFromOutput(outcome.output);
     if (number === null) {
-      results.push({ state: "unlinked", title, taskId: entry.task.id, number: null, url, reason: "GitHub's reply did not name the new issue's number" });
+      results.push({
+        state: "unlinked",
+        title,
+        taskId: entry.task.id,
+        number: null,
+        url,
+        reason: "GitHub's reply did not name the new issue's number",
+      });
       halted = true;
       continue;
     }
     const linked = await link(entry.task, number);
     if (!linked.ok) {
-      results.push({ state: "unlinked", title, taskId: entry.task.id, number, url, reason: linked.reason });
+      results.push({
+        state: "unlinked",
+        title,
+        taskId: entry.task.id,
+        number,
+        url,
+        reason: linked.reason,
+      });
       halted = true;
       continue;
     }
@@ -378,28 +448,42 @@ export function summarizeTaskIssues(
   stoppedByReader: boolean,
 ): { ok: boolean; message: string } {
   const parts: string[] = [];
-  const linked = results.filter((r): r is Extract<TaskIssueResult, { state: "linked" }> => r.state === "linked");
-  if (linked.length === 1) parts.push(`Created issue #${linked[0].number} and linked the task to it.`);
-  else if (linked.length > 1) parts.push(`Created and linked ${linked.length} issues (${linked.map((r) => `#${r.number}`).join(", ")}).`);
+  const linked = results.filter(
+    (r): r is Extract<TaskIssueResult, { state: "linked" }> => r.state === "linked",
+  );
+  if (linked.length === 1)
+    parts.push(`Created issue #${linked[0].number} and linked the task to it.`);
+  else if (linked.length > 1)
+    parts.push(
+      `Created and linked ${linked.length} issues (${linked.map((r) => `#${r.number}`).join(", ")}).`,
+    );
   for (const r of results) {
     if (r.state === "unlinked") {
-      parts.push(r.number === null
-        ? `An issue was created for “${r.title}”, but ${r.reason}, so the task is not linked — check GitHub before filing it again.`
-        : `Created issue #${r.number} for “${r.title}”, but the task is not linked: ${r.reason}.`);
+      parts.push(
+        r.number === null
+          ? `An issue was created for “${r.title}”, but ${r.reason}, so the task is not linked — check GitHub before filing it again.`
+          : `Created issue #${r.number} for “${r.title}”, but the task is not linked: ${r.reason}.`,
+      );
     } else if (r.state === "refused") {
       parts.push(`Not created — “${r.title}”: ${r.reason}`);
     } else if (r.state === "unknown") {
-      parts.push(`Couldn't confirm whether “${r.title}” was filed (${r.reason}). Check GitHub for an issue titled “${r.issueTitle}” before filing it again.`);
+      parts.push(
+        `Couldn't confirm whether “${r.title}” was filed (${r.reason}). Check GitHub for an issue titled “${r.issueTitle}” before filing it again.`,
+      );
     }
   }
   const pending = results.filter((r) => r.state === "not_attempted").length;
   if (pending) {
-    parts.push(stoppedByReader
-      ? `Stopped as asked; ${pending === 1 ? "1 task was" : `${pending} tasks were`} not filed.`
-      : `Stopped there; ${pending === 1 ? "1 more task was" : `${pending} more tasks were`} not filed.`);
+    parts.push(
+      stoppedByReader
+        ? `Stopped as asked; ${pending === 1 ? "1 task was" : `${pending} tasks were`} not filed.`
+        : `Stopped there; ${pending === 1 ? "1 more task was" : `${pending} more tasks were`} not filed.`,
+    );
   }
   if (skipped.length) {
-    parts.push(`Skipped ${skipped.length === 1 ? "1 task" : `${skipped.length} tasks`}: ${skipped.map((s) => `“${s.title}” (${s.reason})`).join("; ")}.`);
+    parts.push(
+      `Skipped ${skipped.length === 1 ? "1 task" : `${skipped.length} tasks`}: ${skipped.map((s) => `“${s.title}” (${s.reason})`).join("; ")}.`,
+    );
   }
   const ok = results.length > 0 && linked.length === results.length;
   return { ok, message: parts.join(" ") || "No task was filed." };

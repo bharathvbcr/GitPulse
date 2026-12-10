@@ -36,14 +36,14 @@
   import { requestConflictsFocus } from "./lib/ui/workConflicts";
   import { requestInboxFocus } from "./lib/agents/inboxFocus";
   import { showsDiagnosticsButton } from "./lib/ui/diagnosticsButton";
-  import {
-    subscribeNativeShell,
-    syncRecentMenu,
-    takePendingOpen,
-  } from "./lib/desktop/nativeShell";
+  import { subscribeNativeShell, syncRecentMenu, takePendingOpen } from "./lib/desktop/nativeShell";
   import { gitActionCount, waitForGitIdle } from "./lib/desktop/exitGuard";
   import { nativeMenuState } from "./lib/desktop/menuStateStore";
-  import { blockedWhilePrompting, canDispatchMenuEvent, createMenuPickGuard } from "./lib/desktop/menuState";
+  import {
+    blockedWhilePrompting,
+    canDispatchMenuEvent,
+    createMenuPickGuard,
+  } from "./lib/desktop/menuState";
   import { createMenuSync } from "./lib/desktop/menuSync";
   import { createLazyMenuCommands } from "./lib/desktop/menuCommandsLazy";
   import { repoWindowTitle, syncWindowChrome } from "./lib/desktop/windowChrome";
@@ -64,7 +64,13 @@
   import { isImeComposition } from "./lib/keyboard/imeGuard";
   import { sectionForChord } from "./lib/views/viewShortcuts";
   import { featureStore } from "./lib/features/featureStore";
-  import { elementHidden, featureReason, sectionDisabled, surfaceDisabled, viewDisabled } from "./lib/features/clamp";
+  import {
+    elementHidden,
+    featureReason,
+    sectionDisabled,
+    surfaceDisabled,
+    viewDisabled,
+  } from "./lib/features/clamp";
   import { VIEW_PANE_ID } from "./lib/views/viewRegistry";
   import Tooltip from "./lib/components/Tooltip.svelte";
   import ToastContainer from "./lib/components/ToastContainer.svelte";
@@ -110,7 +116,13 @@
   // The first-run walkthrough is mounted at startup (it decides for itself whether
   // to open) but its code is its own chunk; see lazyLoaders.ts for why the loader
   // lives there.
-  import { loadCrashReportDialog, loadInterruptedAgentsNotice, loadSlotHost, loadWorkspacePresetPicker, warmLazyChunks } from "./lib/components/lazyLoaders";
+  import {
+    loadCrashReportDialog,
+    loadInterruptedAgentsNotice,
+    loadSlotHost,
+    loadWorkspacePresetPicker,
+    warmLazyChunks,
+  } from "./lib/components/lazyLoaders";
   import { crashDeps } from "./lib/diagnostics/crashIpc";
   import TerminalDock from "./lib/components/TerminalDock.svelte";
   import Splash from "./lib/components/Splash.svelte";
@@ -176,20 +188,12 @@
   import RepoTabBar from "./lib/components/RepoTabBar.svelte";
   import ViewBar from "./lib/components/ViewBar.svelte";
   import PromptModal from "./lib/components/PromptModal.svelte";
-  import {
-    FolderOpen,
-    Download,
-    Clock,
-    Bug,
-  } from "@lucide/svelte";
+  import { FolderOpen, Download, Clock, Bug } from "@lucide/svelte";
   import {
     GRAPH_FETCH_DEBOUNCE_MS,
     createGraphFetchScheduler,
   } from "./lib/graph/graphFetchScheduler";
-  import {
-    runBootSequence,
-    type NativeShellHandlers,
-  } from "./lib/boot/bootSequence";
+  import { runBootSequence, type NativeShellHandlers } from "./lib/boot/bootSequence";
   import { createListenerTracker } from "./lib/dom/listenerTracker";
   import {
     REPOSITORY_URL,
@@ -198,10 +202,7 @@
     describeUpdateCheck,
     maybeNotifyUpdate,
   } from "./lib/updates/updateCheck";
-  import {
-    loadGithubAlerts,
-    maybeNotifyGithubAlerts,
-  } from "./lib/health/githubAlerts";
+  import { loadGithubAlerts, maybeNotifyGithubAlerts } from "./lib/health/githubAlerts";
   import { openExternal } from "./lib/desktop/openExternal";
   import { shouldSkipWebviewShortcut } from "./lib/ui/webviewShortcuts";
   import { applyUiScale, nativeZoomSetter } from "./lib/ui/uiScale";
@@ -231,10 +232,7 @@
   import LeaderHud from "./lib/components/LeaderHud.svelte";
   import type { QuitTerminals } from "./lib/terminal/quitChoice";
   import { listAllLiveRuns } from "./lib/workbench/client";
-  import {
-    hasUnsavedEditorDrafts,
-    unsavedEditorDrafts,
-  } from "./lib/files/editorDraftRegistry";
+  import { hasUnsavedEditorDrafts, unsavedEditorDrafts } from "./lib/files/editorDraftRegistry";
   import { editorFileSaveQueue } from "./lib/files/serialSave";
   // Loaded at startup: it restores recovered conflict drafts into the
   // unsaved-drafts registry, and registers its own quit flush.
@@ -277,9 +275,15 @@
   let paletteMounted = $state(false);
   let paletteOpenSignal = $state(0);
 
-  function openCloneDialog() { isCloneModalOpen = true; }
-  function openRebaseDialog() { isRebaseModalOpen = true; }
-  function openBranchCleanupDialog() { isBranchCleanupOpen = true; }
+  function openCloneDialog() {
+    isCloneModalOpen = true;
+  }
+  function openRebaseDialog() {
+    isRebaseModalOpen = true;
+  }
+  function openBranchCleanupDialog() {
+    isBranchCleanupOpen = true;
+  }
 
   /** Arms the palette chunk and asks it to open once it is there. */
   function openCommandPalette() {
@@ -334,7 +338,9 @@
   // the compact chip, so a failing gate is never out of sight. The bar stays
   // mounted, but 0 high, under the other surfaces, hence the surface term.
   let statusBarShown = $state(false);
-  const manviInStatusBar = $derived($interfaceStore.globalSurface === "repository" && statusBarShown);
+  const manviInStatusBar = $derived(
+    $interfaceStore.globalSurface === "repository" && statusBarShown,
+  );
 
   // --- fleet keep-alive -----------------------------------------------------
   // Fleet is workspace-scoped, so it sits BESIDE the repository pane rather
@@ -463,7 +469,10 @@
 
   /** Total occurrences across recorded errors, for the header badge. */
   let diagnosticErrorCount = $derived(
-    $diagnostics.reduce((total, entry) => (entry.severity === "error" ? total + entry.count : total), 0),
+    $diagnostics.reduce(
+      (total, entry) => (entry.severity === "error" ? total + entry.count : total),
+      0,
+    ),
   );
 
   const paneCrashes = createPaneCrashReporter(diagnostics, () => {
@@ -505,7 +514,11 @@
       section: activeSectionFor($repoStore.activeTab, $repoStore.viewSections),
       historyList: $repoStore.historyList,
     });
-    window.dispatchEvent(new CustomEvent(target === "suspects-symptom" ? FOCUS_SUSPECTS_SYMPTOM_EVENT : FOCUS_PAGE_SEARCH_EVENT));
+    window.dispatchEvent(
+      new CustomEvent(
+        target === "suspects-symptom" ? FOCUS_SUSPECTS_SYMPTOM_EVENT : FOCUS_PAGE_SEARCH_EVENT,
+      ),
+    );
   }
 
   /**
@@ -529,15 +542,17 @@
   }
 
   const loadQuitCode = () =>
-    Promise.all([import("./lib/terminal/quitChoice"), import("./lib/terminal/quitGuard"), import("./lib/mavi/quit")]).then(
-      ([choice, guard, mavi]) => ({
-        decideQuitManagedRuns: choice.decideQuitManagedRuns,
-        decideQuitTerminals: choice.decideQuitTerminals,
-        readTerminalBackend: choice.readTerminalBackend,
-        quitRisks: guard.quitRisks,
-        maviQuitRisks: mavi.maviQuitRisks,
-      }),
-    );
+    Promise.all([
+      import("./lib/terminal/quitChoice"),
+      import("./lib/terminal/quitGuard"),
+      import("./lib/mavi/quit"),
+    ]).then(([choice, guard, mavi]) => ({
+      decideQuitManagedRuns: choice.decideQuitManagedRuns,
+      decideQuitTerminals: choice.decideQuitTerminals,
+      readTerminalBackend: choice.readTerminalBackend,
+      quitRisks: guard.quitRisks,
+      maviQuitRisks: mavi.maviQuitRisks,
+    }));
   let exitRequestPending = false;
   let exitApproved = false;
 
@@ -566,7 +581,9 @@
       quitCode = await loadQuitCode();
     } catch (error) {
       diagnostics.error("desktop:quit-guard", error);
-      toastStore.error(`Couldn't check what quitting would end, so Waylode stays open. ${formatErrorRaw(error)}`);
+      toastStore.error(
+        `Couldn't check what quitting would end, so Waylode stays open. ${formatErrorRaw(error)}`,
+      );
       cancelNativeExitRequest();
       return;
     }
@@ -581,9 +598,13 @@
       hosted: async () => (await quitCode.readTerminalBackend()).managed?.hosted === true,
       listRuns: listAllLiveRuns,
       displayName,
-      onError: (what, error) => diagnostics.warn("desktop:quit-guard", `Couldn't check ${what}. ${formatErrorRaw(error)}`),
+      onError: (what, error) =>
+        diagnostics.warn("desktop:quit-guard", `Couldn't check ${what}. ${formatErrorRaw(error)}`),
     });
-    if (managedRuns.cancelled) { cancelNativeExitRequest(); return; }
+    if (managedRuns.cancelled) {
+      cancelNativeExitRequest();
+      return;
+    }
     // With the terminal host, sessions can outlive this app: a quit with any
     // running asks whether to leave them or stop them. In-process, quitting
     // ends every PTY, and an agent's work in progress with it; every other way
@@ -591,13 +612,25 @@
     const decision = await quitCode.decideQuitTerminals({
       ask: askChoice,
       displayName,
-      onError: (what, error) => diagnostics.warn("desktop:quit-guard", `Couldn't check ${what}. ${formatErrorRaw(error)}`),
+      onError: (what, error) =>
+        diagnostics.warn("desktop:quit-guard", `Couldn't check ${what}. ${formatErrorRaw(error)}`),
     });
-    if ("cancelled" in decision) { cancelNativeExitRequest(); return; }
-    const terminals: QuitTerminals | undefined = decision.backend === "host" ? decision.terminals : undefined;
-    const terminalAgents = decision.backend === "host" ? [] : await quitCode.quitRisks(get(terminalSessions), {
-      onError: (what, error) => diagnostics.warn("desktop:quit-guard", `Couldn't check ${what}. ${formatErrorRaw(error)}`),
-    });
+    if ("cancelled" in decision) {
+      cancelNativeExitRequest();
+      return;
+    }
+    const terminals: QuitTerminals | undefined =
+      decision.backend === "host" ? decision.terminals : undefined;
+    const terminalAgents =
+      decision.backend === "host"
+        ? []
+        : await quitCode.quitRisks(get(terminalSessions), {
+            onError: (what, error) =>
+              diagnostics.warn(
+                "desktop:quit-guard",
+                `Couldn't check ${what}. ${formatErrorRaw(error)}`,
+              ),
+          });
     // Mavi agents end with the app whatever the terminal backend keeps.
     const maviAgents = quitCode.maviQuitRisks(
       maviStore.records,
@@ -606,25 +639,45 @@
     );
     const agents = [...terminalAgents, ...maviAgents];
     if (agents.length > 0) {
-      const listed = agents.slice(0, 5).map((record) => `• ${record.label} — ${displayName(record.repoPath)}`).join("\n");
+      const listed = agents
+        .slice(0, 5)
+        .map((record) => `• ${record.label} — ${displayName(record.repoPath)}`)
+        .join("\n");
       const omitted = agents.length > 5 ? `\n…and ${agents.length - 5} more` : "";
       const quit = await askConfirm({
-        title: agents.length === 1 ? "Quit While an Agent Is Running?" : `Quit While ${agents.length} Agents Are Running?`,
+        title:
+          agents.length === 1
+            ? "Quit While an Agent Is Running?"
+            : `Quit While ${agents.length} Agents Are Running?`,
         message: `${listed}${omitted}\nQuitting Waylode ends ${agents.length === 1 ? "this agent" : "these agents"} and whatever ${agents.length === 1 ? "it is" : "they are"} in the middle of.${maviAgents.some((a) => a.resumable) ? "\nMavi threads can be resumed after you reopen Waylode." : ""}`,
         confirmLabel: agents.length === 1 ? "Quit and End Agent" : "Quit and End Agents",
         cancelLabel: "Keep Working",
         destructive: true,
       });
-      if (!quit) { cancelNativeExitRequest(); return; }
+      if (!quit) {
+        cancelNativeExitRequest();
+        return;
+      }
     }
     const gitActions = gitActionCount(get(repoStore.mutationActivity));
     if (gitActions > 0) {
-      const wait = await askConfirm({ title: "Finish Git Actions Before Quit?",
+      const wait = await askConfirm({
+        title: "Finish Git Actions Before Quit?",
         message: `${gitActions} Git action${gitActions === 1 ? " is" : "s are"} still running. Wait for them before quitting.`,
-        confirmLabel: "Wait and Quit", cancelLabel: "Keep Working" });
-      if (!wait) { cancelNativeExitRequest(); return; }
-      try { await waitForGitIdle(repoStore.mutationActivity); }
-      catch (error) { toastStore.error(formatError(error)); cancelNativeExitRequest(); return; }
+        confirmLabel: "Wait and Quit",
+        cancelLabel: "Keep Working",
+      });
+      if (!wait) {
+        cancelNativeExitRequest();
+        return;
+      }
+      try {
+        await waitForGitIdle(repoStore.mutationActivity);
+      } catch (error) {
+        toastStore.error(formatError(error));
+        cancelNativeExitRequest();
+        return;
+      }
     }
 
     if (editorFileSaveQueue.pending > 0) {
@@ -713,7 +766,10 @@
       try {
         const url = new URL(window.location.href);
         url.searchParams.delete("wake");
-        const cleanUrl = url.pathname + (url.searchParams.toString() ? `?${url.searchParams.toString()}` : "") + url.hash;
+        const cleanUrl =
+          url.pathname +
+          (url.searchParams.toString() ? `?${url.searchParams.toString()}` : "") +
+          url.hash;
         window.history.replaceState(window.history.state, "", cleanUrl);
       } catch {
         // Ignore restricted history state in synthetic test hosts.
@@ -739,25 +795,24 @@
     });
     track(() => stopIdleShedder());
 
-    track(installBackgroundScope({
-      subscribe: repoStore.subscribe,
-      target: document,
-      apply: (scope) => {
-        const trusted = pathsTrustedForBackground(
-          get(repoStore).openTabs,
-          scope.activeKey,
-        );
-        const background = {
-          activeKey: trusted.activeKey,
-          retainedKeys: trusted.retainedKeys,
-          visible: scope.visible,
-        };
-        liveIndex.setScope(background);
-        autoInit.setScope(background);
-        setDocsVaultRefreshScope(background);
-        repoMetrics.setScope(background);
-      },
-    }));
+    track(
+      installBackgroundScope({
+        subscribe: repoStore.subscribe,
+        target: document,
+        apply: (scope) => {
+          const trusted = pathsTrustedForBackground(get(repoStore).openTabs, scope.activeKey);
+          const background = {
+            activeKey: trusted.activeKey,
+            retainedKeys: trusted.retainedKeys,
+            visible: scope.visible,
+          };
+          liveIndex.setScope(background);
+          autoInit.setScope(background);
+          setDocsVaultRefreshScope(background);
+          repoMetrics.setScope(background);
+        },
+      }),
+    );
 
     const guardBrowserUnload = (event: BeforeUnloadEvent) => {
       flushBeforeExit();
@@ -868,8 +923,9 @@
 
     const escapeBrowserFocus = () => {
       const target =
-        document.querySelector<HTMLElement>('[data-view-tab], [role="tab"][aria-selected="true"]') ??
-        document.getElementById(VIEW_PANE_ID);
+        document.querySelector<HTMLElement>(
+          '[data-view-tab], [role="tab"][aria-selected="true"]',
+        ) ?? document.getElementById(VIEW_PANE_ID);
       target?.focus();
     };
     window.addEventListener("gitpulse:escape-browser", escapeBrowserFocus);
@@ -891,7 +947,10 @@
       if (!repo) return;
       try {
         // Dirty counts are all the review queue reads.
-        const list = await invoke<WorktreeInfo[]>("cmd_list_worktrees", { repoPath: repo, depth: "dirty" });
+        const list = await invoke<WorktreeInfo[]>("cmd_list_worktrees", {
+          repoPath: repo,
+          depth: "dirty",
+        });
         const queue = dirtyReviewQueue(list);
         const next = stepReviewQueue(queue, repo, delta);
         if (!next) {
@@ -1126,7 +1185,12 @@
           case "view.history":
           case "view.insights":
           case "view.mavi": {
-            const tab = matched.id.slice("view.".length) as "work" | "code" | "history" | "insights" | "mavi";
+            const tab = matched.id.slice("view.".length) as
+              | "work"
+              | "code"
+              | "history"
+              | "insights"
+              | "mavi";
             if ($repoStore.currentPath && !viewDisabled(tab, disabledFeatures)) {
               e.preventDefault();
               interfaceStore.setGlobalSurface("repository");
@@ -1176,13 +1240,17 @@
       }
       // ⌥1…⌥n selects a section of the ACTIVE view. Matched on `code` because ⌥1 on a Mac produces "¡".
       if (!isInput && $repoStore.currentPath) {
-        const section = sectionForChord($repoStore.activeTab, {
-          alt: e.altKey,
-          ctrl: e.ctrlKey,
-          meta: e.metaKey,
-          shift: e.shiftKey,
-          code: e.code,
-        }, $featureStore.disabled);
+        const section = sectionForChord(
+          $repoStore.activeTab,
+          {
+            alt: e.altKey,
+            ctrl: e.ctrlKey,
+            meta: e.metaKey,
+            shift: e.shiftKey,
+            code: e.code,
+          },
+          $featureStore.disabled,
+        );
         if (section) {
           e.preventDefault();
           interfaceStore.setGlobalSurface("repository");
@@ -1309,8 +1377,13 @@
         // send Overview while a merge is stopped; Overview leads with the
         // editor then, so land on it rather than wherever the rows were left.
         const operation = $repoStore.operation;
-        if (tab === "work" && section === "overview" &&
-          (operation.operation !== null || operation.probeFailed || get(repoStore.conflictedCount) > 0)) {
+        if (
+          tab === "work" &&
+          section === "overview" &&
+          (operation.operation !== null ||
+            operation.probeFailed ||
+            get(repoStore.conflictedCount) > 0)
+        ) {
           requestConflictsFocus();
         }
         repoStore.setActiveTab(tab, section);

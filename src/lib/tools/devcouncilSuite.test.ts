@@ -99,7 +99,10 @@ describe("missingSummary", () => {
   it("never counts an optional component as missing", () => {
     // GitPulse does not start the Go host, so its absence is not a problem and
     // must not put an amber warning on a healthy installation.
-    const components = [component(), component({ id: "devcouncil", need: "optional", installed: false })];
+    const components = [
+      component(),
+      component({ id: "devcouncil", need: "optional", installed: false }),
+    ];
     expect(missingNeeded(components)).toEqual([]);
     expect(missingSummary(components)).toContain("Every component");
   });

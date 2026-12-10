@@ -261,7 +261,7 @@ describe("computeHygiene", () => {
 
   it("counts every signature format as signed and never reads one as unsigned", () => {
     const commits = (["pgp", "ssh", "x509", "other", "none"] as const).map((signature) =>
-      createMockCommit({ signature })
+      createMockCommit({ signature }),
     );
     const hygiene = computeHygiene(commits);
     expect(hygiene.signedCount).toBe(4);
@@ -273,7 +273,7 @@ describe("computeHygiene", () => {
     // 2 signed, 1 unsigned, 2 unread: the share is over the 3 that are known,
     // not 2 of 5 (which would call the unread ones unsigned).
     const commits = (["pgp", "ssh", "none", "unknown", "unknown"] as const).map((signature) =>
-      createMockCommit({ signature })
+      createMockCommit({ signature }),
     );
     const hygiene = computeHygiene(commits);
     expect(hygiene.totalCommits).toBe(5);
@@ -320,8 +320,22 @@ describe("computeHotspotRisks", () => {
     const mockCoverage = {
       overall: { lines_found: 100, lines_hit: 50, percentage: 50 },
       files: [
-        { path: "src/risky.ts", language: "ts", color_hex: "#3178c6", lines_found: 100, lines_hit: 20, percentage: 20 },
-        { path: "src/tested.ts", language: "ts", color_hex: "#3178c6", lines_found: 100, lines_hit: 95, percentage: 95 },
+        {
+          path: "src/risky.ts",
+          language: "ts",
+          color_hex: "#3178c6",
+          lines_found: 100,
+          lines_hit: 20,
+          percentage: 20,
+        },
+        {
+          path: "src/tested.ts",
+          language: "ts",
+          color_hex: "#3178c6",
+          lines_found: 100,
+          lines_hit: 95,
+          percentage: 95,
+        },
       ],
       artifacts: [],
       truncated: false,
@@ -343,9 +357,7 @@ describe("computeHotspotRisks", () => {
   });
 
   it("does not treat an unscanned coverage report as untested", () => {
-    const topFiles = [
-      { path: "src/risky.ts", additions: 500, deletions: 200, commits_count: 15 },
-    ];
+    const topFiles = [{ path: "src/risky.ts", additions: 500, deletions: 200, commits_count: 15 }];
     const risks = computeHotspotRisks(topFiles, null);
     expect(risks[0].coverageStatus).toBe("unscanned");
     expect(risks[0].coveragePercentage).toBeNull();
@@ -435,10 +447,17 @@ describe("computePeriodCompare", () => {
     });
 
     it("is true for a complete scan, however young the history", () => {
-      const deltas = computePeriodCompare([createMockCommit({ timestamp: ago(3) })], nowMs, 30, false);
+      const deltas = computePeriodCompare(
+        [createMockCommit({ timestamp: ago(3) })],
+        nowMs,
+        30,
+        false,
+      );
       expect(deltas.priorWindowCovered).toBe(true);
       // Omitting the argument means a complete scan, so existing callers keep compiling.
-      expect(computePeriodCompare([createMockCommit({ timestamp: ago(3) })], nowMs).priorWindowCovered).toBe(true);
+      expect(
+        computePeriodCompare([createMockCommit({ timestamp: ago(3) })], nowMs).priorWindowCovered,
+      ).toBe(true);
     });
   });
 });
@@ -501,7 +520,6 @@ describe("computeCommitWindow", () => {
   });
 });
 
-
 describe("computeHygiene signature adversarial cases", () => {
   it("never produces NaN or Infinity for any all-one-kind repo", () => {
     for (const signature of ["none", "pgp", "ssh", "x509", "other", "unknown"] as const) {
@@ -529,7 +547,7 @@ describe("computeHygiene signature adversarial cases", () => {
   it("counts signed + unsigned + unread to the total, across a large mixed walk", () => {
     const kinds = ["pgp", "none", "unknown", "x509", "other", "none", "ssh"] as const;
     const commits = Array.from({ length: 25_000 }, (_, n) =>
-      createMockCommit({ signature: kinds[n % kinds.length] })
+      createMockCommit({ signature: kinds[n % kinds.length] }),
     );
     const hygiene = computeHygiene(commits);
     const unsigned = commits.filter((c) => c.signature === "none").length;
@@ -559,16 +577,18 @@ describe("DST and non-UTC timezone bucketing", () => {
 
   it("counts exclusive calendar days accurately across spring-forward and fall-back transitions", () => {
     expect(calendarDaysBetween(localSec(2026, 3, 7) * 1000, localSec(2026, 3, 9) * 1000)).toBe(1);
-    expect(calendarDaysBetween(localSec(2026, 10, 31) * 1000, localSec(2026, 11, 2) * 1000)).toBe(1);
+    expect(calendarDaysBetween(localSec(2026, 10, 31) * 1000, localSec(2026, 11, 2) * 1000)).toBe(
+      1,
+    );
     expect(calendarDaysBetween(localSec(2026, 4, 4) * 1000, localSec(2026, 4, 6) * 1000)).toBe(1);
     expect(calendarDaysBetween(localSec(2026, 9, 26) * 1000, localSec(2026, 9, 28) * 1000)).toBe(1);
   });
 
   it("buckets heatmap days, streaks, and weekly line changes on exact local midnights across DST transitions", () => {
     for (const [y, m, dBefore, dTrans, dAfter, endYear, endMonth, endDay] of [
-      [2026, 3, 7, 8, 9, 2026, 3, 14],     // 23h transition in US
-      [2026, 10, 31, 1, 2, 2026, 11, 7],   // Oct 31 .. Nov 2 (special-cased below)
-      [2026, 9, 26, 27, 28, 2026, 10, 3],  // 23h transition in NZ
+      [2026, 3, 7, 8, 9, 2026, 3, 14], // 23h transition in US
+      [2026, 10, 31, 1, 2, 2026, 11, 7], // Oct 31 .. Nov 2 (special-cased below)
+      [2026, 9, 26, 27, 28, 2026, 10, 3], // 23h transition in NZ
     ]) {
       const prevMonth = dTrans === 1 ? 10 : m;
       const transMonth = dTrans === 1 ? 11 : m;
@@ -622,9 +642,7 @@ describe("DST and non-UTC timezone bucketing", () => {
       expect(window.lastDay).toBe("2026-11-01");
 
       const weeks = computeHeatmap(commits, 2, localSec(2026, 11, 2, 12, 0) * 1000);
-      const nov1 = weeks
-        .flatMap((w) => w.days)
-        .find((d) => d !== null && d.date === "2026-11-01");
+      const nov1 = weeks.flatMap((w) => w.days).find((d) => d !== null && d.date === "2026-11-01");
       expect(nov1?.count).toBe(2);
       expect(nov1?.additions).toBe(30);
     },

@@ -119,7 +119,8 @@ class FakeDocument {
   listeners = new Map<string, Set<() => void>>();
   media = { motion: new FakeMedia(), transparency: new FakeMedia() };
   defaultView = {
-    matchMedia: (query: string) => (query.includes("motion") ? this.media.motion : this.media.transparency),
+    matchMedia: (query: string) =>
+      query.includes("motion") ? this.media.motion : this.media.transparency,
   };
   createElement(tag: string) {
     return new FakeElement(tag);
@@ -146,7 +147,12 @@ const asDoc = (doc: FakeDocument) => doc as unknown as Document;
 
 const NONE: WallpaperState = { status: "none" };
 const READY_VIDEO: WallpaperState = {
-  status: "ready", url: "blob:still", name: "clip.mp4", width: 10, height: 10, videoUrl: "blob:video",
+  status: "ready",
+  url: "blob:still",
+  name: "clip.mp4",
+  width: 10,
+  height: 10,
+  videoUrl: "blob:video",
 };
 
 describe("renderMotion", () => {
@@ -202,7 +208,14 @@ describe("renderMotion", () => {
     const layer = doc.layer();
     expect(layer?.dataset.wallpaperMotion).toBe("video");
     const video = layer?.querySelector("video") as FakeElement;
-    expect([video.muted, video.loop, video.autoplay, video.playsInline, video.controls, video.disablePictureInPicture]).toEqual([true, true, true, true, false, true]);
+    expect([
+      video.muted,
+      video.loop,
+      video.autoplay,
+      video.playsInline,
+      video.controls,
+      video.disablePictureInPicture,
+    ]).toEqual([true, true, true, true, false, true]);
     expect(video.poster).toBe("blob:still");
     expect(video.src).toBe("blob:video");
     expect(video.playCalls).toBe(1);
@@ -213,12 +226,21 @@ describe("renderMotion", () => {
 
   it("never gives a style or a src a URL that is not our own data: or blob:", () => {
     const doc = new FakeDocument();
-    const hostile: MotionPlan = { kind: "video", key: "x", src: "https://evil.example/a.mp4", poster: 'blob:a"b' };
+    const hostile: MotionPlan = {
+      kind: "video",
+      key: "x",
+      src: "https://evil.example/a.mp4",
+      poster: 'blob:a"b',
+    };
     renderMotion(asDoc(doc), hostile);
     const video = doc.layer()?.querySelector("video") as FakeElement;
     expect(video.src).toBe("");
     expect(video.poster).toBe("");
-    const layers: MotionPlan = { kind: "builtin", key: "k", layers: [{ kind: "fade", url: "javascript:alert(1)", seconds: 1, delay: 0 }] };
+    const layers: MotionPlan = {
+      kind: "builtin",
+      key: "k",
+      layers: [{ kind: "fade", url: "javascript:alert(1)", seconds: 1, delay: 0 }],
+    };
     renderMotion(asDoc(doc), layers);
     expect(doc.layer()?.children).toHaveLength(0);
   });
@@ -269,20 +291,52 @@ describe("renderMotion", () => {
 
 describe("installWallpaperMotion", () => {
   const pulse = (over: Partial<HostLoadPulse> = {}) =>
-    ({ enabled: true, state: "fresh", power: "ac", thermal: "nominal", pressure: "normal", compressor_thrash: false, load_per_core: 0.1, ...over }) as unknown as HostLoadPulse;
+    ({
+      enabled: true,
+      state: "fresh",
+      power: "ac",
+      thermal: "nominal",
+      pressure: "normal",
+      compressor_thrash: false,
+      load_per_core: 0.1,
+      ...over,
+    }) as unknown as HostLoadPulse;
 
   function setup(over: { backdrop?: string; custom?: WallpaperState } = {}) {
     const doc = new FakeDocument();
     doc.documentElement.classes.add("macos");
-    const prefs = writable({ backdrop: over.backdrop ?? "neural", wallpaperMotion: true, reduceMotion: false });
+    const prefs = writable({
+      backdrop: over.backdrop ?? "neural",
+      wallpaperMotion: true,
+      reduceMotion: false,
+    });
     const platform = writable({ native_material: true });
     const custom = writable<WallpaperState>(over.custom ?? NONE);
     const pulses = writable<HostLoadPulse | null>(null);
     let time = 1_000;
     const startPulse = vi.fn();
-    const sources = { prefs, platform, custom, pulse: pulses, startPulse, doc: asDoc(doc), now: () => time } as unknown as MotionSources;
+    const sources = {
+      prefs,
+      platform,
+      custom,
+      pulse: pulses,
+      startPulse,
+      doc: asDoc(doc),
+      now: () => time,
+    } as unknown as MotionSources;
     const stop = installWallpaperMotion(sources);
-    return { doc, prefs, platform, custom, pulses, startPulse, stop, advance: (ms: number) => { time += ms; } };
+    return {
+      doc,
+      prefs,
+      platform,
+      custom,
+      pulses,
+      startPulse,
+      stop,
+      advance: (ms: number) => {
+        time += ms;
+      },
+    };
   }
 
   beforeEach(() => vi.useFakeTimers());
@@ -349,7 +403,12 @@ describe("installWallpaperMotion", () => {
       addEventListener() {},
       removeEventListener() {},
     });
-    vi.stubGlobal("document", { visibilityState: "visible", hasFocus: () => true, addEventListener() {}, removeEventListener() {} });
+    vi.stubGlobal("document", {
+      visibilityState: "visible",
+      hasFocus: () => true,
+      addEventListener() {},
+      removeEventListener() {},
+    });
     const t = setup();
     for (let i = 0; i < QUIET_PULSES; i += 1) t.pulses.set(pulse());
     expect(get(wallpaperMotionState).play).toBe(true);
@@ -395,11 +454,16 @@ describe("installWallpaperMotion", () => {
   it("re-evaluates when the root's class or motion attributes change", () => {
     let observed: (() => void) | null = null;
     const disconnect = vi.fn();
-    vi.stubGlobal("MutationObserver", class {
-      constructor(fn: () => void) { observed = fn; }
-      observe() {}
-      disconnect = disconnect;
-    });
+    vi.stubGlobal(
+      "MutationObserver",
+      class {
+        constructor(fn: () => void) {
+          observed = fn;
+        }
+        observe() {}
+        disconnect = disconnect;
+      },
+    );
     try {
       const t = setup();
       for (let i = 0; i < QUIET_PULSES; i += 1) t.pulses.set(pulse());

@@ -76,7 +76,8 @@ export function workspaceFor({ goDir, devcouncil, gusset, goVersion }) {
     devcouncil: path.resolve(goDir, "..", "..", "DevCouncil"),
     gusset: path.resolve(goDir, "..", "..", "gusset"),
   };
-  if (path.resolve(devcouncil) === defaults.devcouncil && path.resolve(gusset) === defaults.gusset) return null;
+  if (path.resolve(devcouncil) === defaults.devcouncil && path.resolve(gusset) === defaults.gusset)
+    return null;
   return [
     `go ${goVersion}`,
     "",
@@ -129,7 +130,8 @@ function check() {
     console.error(`gusset-check: ${error instanceof Error ? error.message : String(error)}`);
     return 2;
   }
-  const scratch = workspace === null ? null : mkdtempSync(path.join(os.tmpdir(), "gitpulse-gusset-"));
+  const scratch =
+    workspace === null ? null : mkdtempSync(path.join(os.tmpdir(), "gitpulse-gusset-"));
   try {
     /** @type {Record<string, string>} */
     const goWork = {};
@@ -155,7 +157,9 @@ function run(envScript, goWork) {
     ENV_SCRIPT_TIMEOUT_MS,
   );
   if (envResult.error || envResult.status !== 0) {
-    console.error(`gusset-check: cgo-env.sh failed: ${envResult.error?.message ?? `exit ${envResult.status}`}`);
+    console.error(
+      `gusset-check: cgo-env.sh failed: ${envResult.error?.message ?? `exit ${envResult.status}`}`,
+    );
     return 2;
   }
   const cgoEnv = parseEnvLines(String(envResult.stdout));

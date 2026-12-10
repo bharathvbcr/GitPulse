@@ -9,13 +9,23 @@
   import { interfaceStore } from "../stores/interfaceStore";
   import { hostPressure, resourceProfile } from "../stores/hostLoadStore";
   import { prewarmTabLimit } from "../resourceBudgets";
-  import { closeWithConfirmation, sessionByNativeId, terminalSessions, type TerminalSessionRecord } from "../terminal/sessionRegistry";
+  import {
+    closeWithConfirmation,
+    sessionByNativeId,
+    terminalSessions,
+    type TerminalSessionRecord,
+  } from "../terminal/sessionRegistry";
   import { terminalSessionLimit } from "../terminal/sessionLimit";
   import type { ResizeCause } from "../terminal/resizeLog";
   import { loadAgentDefaults } from "../stores/agentDefaultsStore";
   import type { PermissionMode } from "../terminal/agentDefaults";
   import type { FocusOutcome } from "../terminal/sessionFocus";
-  import { claimedFileOpen, claimedReference, isPromptLauncher, terminalLaunchRequests } from "../terminal/launchRequests";
+  import {
+    claimedFileOpen,
+    claimedReference,
+    isPromptLauncher,
+    terminalLaunchRequests,
+  } from "../terminal/launchRequests";
   import {
     forgetRecipients,
     pickRecipient,
@@ -23,10 +33,22 @@
     recipientChoice,
     type RecipientCandidate,
   } from "../terminal/recipient";
-  import { clearTray, contextTrays, trayBytes, trayProblem, trayText } from "../terminal/contextTray";
+  import {
+    clearTray,
+    contextTrays,
+    trayBytes,
+    trayProblem,
+    trayText,
+  } from "../terminal/contextTray";
   import { requestPin } from "../files/pinRequests";
   import { requestTreeReveal, treeRevealRequest } from "../files/revealRequests";
-  import { createSplitPublisher, livePeerIdsByTerminal, messageSplitAgent, reachableAgentsByGroup, splitPublishPayload } from "../terminal/splitPeers";
+  import {
+    createSplitPublisher,
+    livePeerIdsByTerminal,
+    messageSplitAgent,
+    reachableAgentsByGroup,
+    splitPublishPayload,
+  } from "../terminal/splitPeers";
   import { fetchAgentPeers } from "../agents/collaboration";
   import { opensExplorerPage } from "../files/explorerPageGesture";
   import {
@@ -41,12 +63,28 @@
     type SidebarFileOpenTarget,
   } from "../sidebar/layoutStore";
   import { lastSurface } from "../ui/lastSurface";
-  import { taskTerminalRequests, taskTerminalHolds, consumeTaskTerminalRequest, heldElsewhere, holdTaskTerminal, launchFor, releaseTaskTerminal, requestFor, type HostCandidate, type TaskTerminalRequest } from "../terminal/taskLaunches";
+  import {
+    taskTerminalRequests,
+    taskTerminalHolds,
+    consumeTaskTerminalRequest,
+    heldElsewhere,
+    holdTaskTerminal,
+    launchFor,
+    releaseTaskTerminal,
+    requestFor,
+    type HostCandidate,
+    type TaskTerminalRequest,
+  } from "../terminal/taskLaunches";
   import { displayName, isCaseInsensitiveFs, sameRepo } from "../repos/paths";
   import { consoleLaunchRequests, consumeConsoleLaunch } from "../terminal/consoleLaunches";
   import { boundedCommand, retainCommand, retainExecutions } from "../terminal/consoleHistory";
   import { harnessStore } from "../stores/harnessStore";
-  import { dockSection, dockSectionForChord, dockStatus, type DockSection } from "../terminal/dockSections";
+  import {
+    dockSection,
+    dockSectionForChord,
+    dockStatus,
+    type DockSection,
+  } from "../terminal/dockSections";
   import { invoke } from "../ipc/invoke";
   import {
     Trash2,
@@ -108,7 +146,10 @@
     TERMINAL_EXPLORER_WIDTH_DEFAULT,
     TERMINAL_EXPLORER_WIDTH_MAX,
     TERMINAL_EXPLORER_WIDTH_MIN,
-    terminalExplorerSidebar, keepsRailPin, resolveDockRail } from "../terminal/explorerSidebar";
+    terminalExplorerSidebar,
+    keepsRailPin,
+    resolveDockRail,
+  } from "../terminal/explorerSidebar";
   import {
     NO_FOLLOW_TARGET,
     adoptFollowPane,
@@ -121,23 +162,54 @@
   import { stopChildrenQuestion } from "../terminal/stopChildren";
   import LegacySessions from "./LegacySessions.svelte";
   import { protectedSkipOf, type KillOrigin } from "../terminal/killOrigin";
-  import { noteProtection, partitionByProtection, protectedSessions, setSessionProtected, sparedNotice } from "../terminal/protection";
+  import {
+    noteProtection,
+    partitionByProtection,
+    protectedSessions,
+    setSessionProtected,
+    sparedNotice,
+  } from "../terminal/protection";
   import { askConfirm, askText } from "../stores/modalStore";
   import { toastStore } from "../stores/toastStore";
   import { openTaskForRun } from "../workbench/taskOpen";
-  import { groupSessionsByRepository, sessionRow, summarizeCheckout, type CheckoutTab } from "../terminal/checkoutLabel";
-  import { sessionCountLabel, sessionIsLive, sessionListCommand, sessionListNotice, sessionStatusLabel } from "../terminal/sessionList";
+  import {
+    groupSessionsByRepository,
+    sessionRow,
+    summarizeCheckout,
+    type CheckoutTab,
+  } from "../terminal/checkoutLabel";
+  import {
+    sessionCountLabel,
+    sessionIsLive,
+    sessionListCommand,
+    sessionListNotice,
+    sessionStatusLabel,
+  } from "../terminal/sessionList";
   import { forgetEndedTail } from "../terminal/endedBuffer";
   import { panelTabCounts } from "../terminal/panelTabCounts";
-  import { activityAttentionLabel, activityToAgentStatus, sessionActivity } from "../terminal/sessionActivity";
-  import { scrollbackSnapshots } from "../terminal/scrollbackSnapshot";
-  import { createPrewarmLedger, pageWarmCount, whenIdle, PREWARM_GAP_MS, PREWARM_SETTLE_MAX_MS, PREWARM_START_DELAY_MS } from "../terminal/prewarm";
-  import { hasRenderedBox } from "../terminal/viewControls";
   import {
-    nextSplitChildGrids,
-    SplitSeqBook,
-  } from "../terminal/splitChildGrid";
-  import { detachedAdoptionFailed, detachedAdoptionSettled, isAdoptedSession, parseListing, reclaimAdoptedSession } from "../terminal/detachedSessions";
+    activityAttentionLabel,
+    activityToAgentStatus,
+    sessionActivity,
+  } from "../terminal/sessionActivity";
+  import { scrollbackSnapshots } from "../terminal/scrollbackSnapshot";
+  import {
+    createPrewarmLedger,
+    pageWarmCount,
+    whenIdle,
+    PREWARM_GAP_MS,
+    PREWARM_SETTLE_MAX_MS,
+    PREWARM_START_DELAY_MS,
+  } from "../terminal/prewarm";
+  import { hasRenderedBox } from "../terminal/viewControls";
+  import { nextSplitChildGrids, SplitSeqBook } from "../terminal/splitChildGrid";
+  import {
+    detachedAdoptionFailed,
+    detachedAdoptionSettled,
+    isAdoptedSession,
+    parseListing,
+    reclaimAdoptedSession,
+  } from "../terminal/detachedSessions";
   import {
     buildRestoredStrip,
     buildTabStrip,
@@ -165,7 +237,11 @@
     subscribeSessionLedger,
   } from "../terminal/sessionLedger";
   import { formatDroppedPathsForSession, relativeToRepo } from "../terminal/dropFormatting";
-  import { classifyDropRegion, terminalDropZones, type DropRegion } from "../terminal/dropZoneRegistry";
+  import {
+    classifyDropRegion,
+    terminalDropZones,
+    type DropRegion,
+  } from "../terminal/dropZoneRegistry";
   import {
     agentEvents,
     consumePendingChildSpawns,
@@ -175,7 +251,12 @@
     type TerminalOpenFileRequestPayload,
   } from "../terminal/agentEvents";
   import type { AgentOscStatus } from "../terminal/commandBlocks";
-  import { gatePostureBadge, isolationReducedBadge, oscAttentionLabel, oscStatusBadge } from "../terminal/dockAgents";
+  import {
+    gatePostureBadge,
+    isolationReducedBadge,
+    oscAttentionLabel,
+    oscStatusBadge,
+  } from "../terminal/dockAgents";
   import type { EffectiveIsolation } from "../isolation/types";
   import { getCollisionRisk } from "../insights/client";
   import type { CollisionRisk } from "../insights/types";
@@ -538,20 +619,24 @@
    * and a dock that saved it before the toggle existed opens in Shell with the
    * Explorer showing.
    */
-  let section = $state<DockSection>(untrack(() => {
-    const saved = get(dockSection);
-    if (saved !== "files") return saved;
-    terminalExplorerSidebar.setOpen(true);
-    dockSection.set("shell");
-    return "shell";
-  }));
+  let section = $state<DockSection>(
+    untrack(() => {
+      const saved = get(dockSection);
+      if (saved !== "files") return saved;
+      terminalExplorerSidebar.setOpen(true);
+      dockSection.set("shell");
+      return "shell";
+    }),
+  );
   /**
    * "shell" while the pane canvas is on screen (the Shell section),
    * "console" while it is not (Console, and the Agents lens, which treats the
    * panes as off-screen exactly as the Console does). Every on-screen check
    * below reads this, so xterm fit and GPU slots follow the section.
    */
-  const mode = $derived<PtyMode>(section === "agents" || section === "console" ? "console" : "shell");
+  const mode = $derived<PtyMode>(
+    section === "agents" || section === "console" ? "console" : "shell",
+  );
   function setSection(next: DockSection) {
     if (next === "files") {
       showExplorer();
@@ -626,7 +711,9 @@
   /** What the reader chose last; shown as `nextLauncher` once this host is known to offer it. */
   let chosenLauncher = $state<TabKind>(get(interfaceStore).terminalLauncher);
   const nextLauncher = $derived(offeredDockTabKind(chosenLauncher, $hostPlatform.browser_sessions));
-  const activeLauncher = $derived(tabState.tabs.find((tab) => tab.id === activeId)?.launcher ?? null);
+  const activeLauncher = $derived(
+    tabState.tabs.find((tab) => tab.id === activeId)?.launcher ?? null,
+  );
   const activeIsNonTerminal = $derived(activeLauncher === "browser" || activeLauncher === "file");
   let splitGroups = $state<SplitGroup[]>([]);
   let zoomedPaneId = $state<string | null>(null);
@@ -635,10 +722,20 @@
   let recipeNameDraft = $state("");
   let recipesAnchorEl = $state<HTMLButtonElement | undefined>(undefined);
   const recipesDismissal = $derived({
-    anchor: { kind: "element" as const, element: recipesAnchorEl, gap: 4, place: "below" as const, align: "end" as const },
+    anchor: {
+      kind: "element" as const,
+      element: recipesAnchorEl,
+      gap: 4,
+      place: "below" as const,
+      align: "end" as const,
+    },
     estimate: { width: 272, height: 220 },
     inset: 8,
-    dismiss: { inside: "[data-terminal-recipes-menu], [data-terminal-recipes-btn]", pointer: "pointerdown" as const, escape: "capture" as const },
+    dismiss: {
+      inside: "[data-terminal-recipes-menu], [data-terminal-recipes-btn]",
+      pointer: "pointerdown" as const,
+      escape: "capture" as const,
+    },
     onDismiss: () => (recipesMenuOpen = false),
   });
   let draggedTabId = $state<string | null>(null);
@@ -698,11 +795,15 @@
   /** This panel's repository or one of its tabs' checkouts. */
   function holdsCheckout(checkout: string): boolean {
     if (repoPath && sameRepo(checkout, repoPath, pathOpts)) return true;
-    return tabState.tabs.some((tab) => Boolean(tab.checkout && sameRepo(tab.checkout, checkout, pathOpts)));
+    return tabState.tabs.some((tab) =>
+      Boolean(tab.checkout && sameRepo(tab.checkout, checkout, pathOpts)),
+    );
   }
   // A move the sidebar asked for. Answered on mount too when fresh: the move
   // itself opens the dock, so this panel may be mounting because of it.
-  let answeredMove = untrack(() => (isFreshExplorerRequest($dockExplorerMove) ? -1 : $dockExplorerMove.n));
+  let answeredMove = untrack(() =>
+    isFreshExplorerRequest($dockExplorerMove) ? -1 : $dockExplorerMove.n,
+  );
   $effect(() => {
     const move = $dockExplorerMove;
     untrack(() => {
@@ -717,7 +818,10 @@
   // actually on screen, so the page's own rail yields to it.
   const railPanel = Symbol("dock-rail");
   $effect(() => {
-    setDockExplorerShown(railPanel, visible && explorerSidebarOpen && mode === "shell" ? dockTreeCheckout : null);
+    setDockExplorerShown(
+      railPanel,
+      visible && explorerSidebarOpen && mode === "shell" ? dockTreeCheckout : null,
+    );
   });
   onDestroy(() => setDockExplorerShown(railPanel, null));
   // The pin lasts until the rail is closed or another tab is picked.
@@ -739,7 +843,9 @@
     });
   });
   /** On screen: the reader's saved choice, unless the sidebar already shows this checkout's tree. */
-  const explorerSidebarOpen = $derived(Boolean(repoPath) && explorerPreferenceOpen && !sidebarOwnsTree);
+  const explorerSidebarOpen = $derived(
+    Boolean(repoPath) && explorerPreferenceOpen && !sidebarOwnsTree,
+  );
   /** This checkout's tree is on screen, beside Shell's panes (not behind a lens) or in the sidebar: the Explorer toggles read pressed. */
   const explorerShown = $derived((explorerSidebarOpen && mode === "shell") || sidebarOwnsTree);
   /**
@@ -751,7 +857,11 @@
     const path = checkout ?? repoPath;
     if (!path) return false;
     if ($sidebarExplorerRepo && sameRepo(path, $sidebarExplorerRepo, pathOpts)) return true;
-    return explorerSidebarOpen && Boolean(dockTreeCheckout) && sameRepo(path, dockTreeCheckout as string, pathOpts);
+    return (
+      explorerSidebarOpen &&
+      Boolean(dockTreeCheckout) &&
+      sameRepo(path, dockTreeCheckout as string, pathOpts)
+    );
   }
   // The dock's tree coming on screen folds every file pane's own rail, even one
   // the reader opened by hand while the sidebar held the tree: the tree moved
@@ -761,15 +871,26 @@
     const open = explorerSidebarOpen;
     untrack(() => {
       if (open && !dockTreeWasOpen) {
-        for (const tab of tabState.tabs) if (tab.launcher === "file" && outerTreeShows(tab.checkout)) filePanes[tab.id]?.yieldExplorer();
+        for (const tab of tabState.tabs)
+          if (tab.launcher === "file" && outerTreeShows(tab.checkout))
+            filePanes[tab.id]?.yieldExplorer();
       }
       dockTreeWasOpen = open;
     });
   });
   /** The app-wide open target, one setting for this explorer and the sidebar's (`resolveFileOpen`). */
   const explorerOpenTarget = $derived<SidebarFileOpenTarget>($sidebarNavStore.openTarget);
-  const DOCK_OPEN_TARGETS = ["auto", "tab", "split"] as const satisfies readonly SidebarFileOpenTarget[];
-  const DOCK_OPEN_TARGETS_WITH_CODE = ["auto", "tab", "split", "code"] as const satisfies readonly SidebarFileOpenTarget[];
+  const DOCK_OPEN_TARGETS = [
+    "auto",
+    "tab",
+    "split",
+  ] as const satisfies readonly SidebarFileOpenTarget[];
+  const DOCK_OPEN_TARGETS_WITH_CODE = [
+    "auto",
+    "tab",
+    "split",
+    "code",
+  ] as const satisfies readonly SidebarFileOpenTarget[];
   const explorerSidebarWidth = $derived($terminalExplorerSidebar.width);
   let explorerResizing = $state(false);
   let explorerAsideEl = $state<HTMLElement | null>(null);
@@ -841,7 +962,9 @@
   let inlineRenameGroupId = $state<string | null>(null);
   let inlineRenameGroupDraft = $state("");
   let inlineRenameGroupInput = $state<HTMLInputElement | null>(null);
-  const pinnedTabIds = $derived(new Set(tabState.tabs.filter((tab) => tab.pinned).map((tab) => tab.id)));
+  const pinnedTabIds = $derived(
+    new Set(tabState.tabs.filter((tab) => tab.pinned).map((tab) => tab.id)),
+  );
   const groupedTabIds = $derived(allGroupedPaneIds(splitGroups));
   const activeGroup = $derived(findGroupForPane(splitGroups, activeId));
   const activeGroupIndex = $derived(
@@ -906,12 +1029,15 @@
     if (!splitRoot) return;
     const rawName =
       recipeNameDraft.trim() ||
-      (await askText({
-        title: "Save split layout recipe",
-        message: "Name this split-pane layout and its pane launchers so you can replay it in one click.",
-        placeholder: "e.g. Claude + Tests + Shell",
-        confirmLabel: "Save recipe",
-      }))?.trim();
+      (
+        await askText({
+          title: "Save split layout recipe",
+          message:
+            "Name this split-pane layout and its pane launchers so you can replay it in one click.",
+          placeholder: "e.g. Claude + Tests + Shell",
+          confirmLabel: "Save recipe",
+        })
+      )?.trim();
     if (!rawName) return;
     const recipe = captureSplitRecipe(rawName, splitRoot, tabState.tabs);
     if (!recipe) {
@@ -927,7 +1053,8 @@
     if (!repoPath) return;
     const createdPaneIds: string[] = [];
     for (const spec of recipe.panes) {
-      const kind: SessionKind = spec.launcher === "file" || spec.launcher === "browser" ? "shell" : spec.launcher;
+      const kind: SessionKind =
+        spec.launcher === "file" || spec.launcher === "browser" ? "shell" : spec.launcher;
       if (!canCreateKind(kind)) {
         sessionError = capacityTitleFor(kind);
         break;
@@ -935,7 +1062,8 @@
       const createdId = newTab(kind);
       if (!createdId) break;
       if (spec.label) tabState = renameTab(tabState, createdId, spec.label);
-      if (spec.initialCommand) tabState = setTabInitialCommand(tabState, createdId, spec.initialCommand);
+      if (spec.initialCommand)
+        tabState = setTabInitialCommand(tabState, createdId, spec.initialCommand);
       createdPaneIds.push(createdId);
     }
     if (createdPaneIds.length < 2) return;
@@ -992,7 +1120,7 @@
   });
   const tabStripSegments = $derived(buildTabStripSegments(tabState.tabs, splitGroups));
   const orderedStripTabs = $derived(coLocateTabsForGroups(tabState.tabs, splitGroups));
-  const activeSplitSlot = $derived(activeId ? splitSlotByTabId[activeId] ?? null : null);
+  const activeSplitSlot = $derived(activeId ? (splitSlotByTabId[activeId] ?? null) : null);
   /** The pane canvas's least height; below it the pane area scrolls (`minimumSplitHeight`). */
   const paneCanvasMinHeight = $derived(minimumSplitHeight(splitRoot, activeId, zoomedPaneId));
   const visibleFileTab = $derived(
@@ -1005,12 +1133,17 @@
   );
   const hasVisibleFilePane = $derived(
     tabState.tabs.some(
-      (tab) => tab.launcher === "file" && (splitRoot ? visibleIds.includes(tab.id) : tab.id === activeId),
+      (tab) =>
+        tab.launcher === "file" && (splitRoot ? visibleIds.includes(tab.id) : tab.id === activeId),
     ),
   );
   const activeExplorerFile = $derived(selectedExplorerFile ?? visibleFileTab?.filePath ?? null);
   const stripPairDropTargetId = $derived.by(() => {
-    if (!draggedTabId || tabState.tabs.length < 2 || leafPaneIds(splitRoot).length >= MAX_SPLIT_PANES) {
+    if (
+      !draggedTabId ||
+      tabState.tabs.length < 2 ||
+      leafPaneIds(splitRoot).length >= MAX_SPLIT_PANES
+    ) {
       return null;
     }
     if (splitRoot && hasPane(splitRoot, draggedTabId)) return null;
@@ -1142,7 +1275,11 @@
         ...next,
         tabs: next.tabs.map((tab) =>
           tab.id === tabId
-            ? { ...tab, launchName: meta.launchName, ...(tab.name ? {} : { name: meta.launchName }) }
+            ? {
+                ...tab,
+                launchName: meta.launchName,
+                ...(tab.name ? {} : { name: meta.launchName }),
+              }
             : tab,
         ),
       };
@@ -1152,7 +1289,9 @@
     } else if (meta.name && !current.name && !current.userNamed) {
       next = {
         ...next,
-        tabs: next.tabs.map((tab) => (tab.id === tabId ? { ...tab, name: tab.name ?? meta.name } : tab)),
+        tabs: next.tabs.map((tab) =>
+          tab.id === tabId ? { ...tab, name: tab.name ?? meta.name } : tab,
+        ),
       };
     }
     const latest = next.tabs.find((tab) => tab.id === tabId);
@@ -1166,7 +1305,9 @@
       // By id: the restored pane is this tab, whatever its path is spelled as.
       next = {
         ...next,
-        tabs: next.tabs.map((tab) => (tab.id === tabId && tab.launcher === "file" ? { ...tab, kept: true } : tab)),
+        tabs: next.tabs.map((tab) =>
+          tab.id === tabId && tab.launcher === "file" ? { ...tab, kept: true } : tab,
+        ),
       };
     }
     return next;
@@ -1220,7 +1361,8 @@
         const strip = parsePersistedTabStrip(raw);
         const available: AdoptedFact[] = [];
         for (const record of get(terminalSessions)) {
-          if (!isAdoptedSession(record) || !record.sessionId || !record.reveal || record.taskRunId) continue;
+          if (!isAdoptedSession(record) || !record.sessionId || !record.reveal || record.taskRunId)
+            continue;
           available.push({
             sessionId: record.sessionId,
             repoPath: record.repoPath,
@@ -1236,7 +1378,9 @@
             Boolean(repoPath) &&
             (sameRepo(fact.repoPath, repoPath as string, pathOpts) ||
               (meta.checkout !== undefined && sameRepo(fact.repoPath, meta.checkout, pathOpts))),
-          splitLeafIds: new Set(split ? split.groups.flatMap((group) => leafPaneIds(group.tree)) : []),
+          splitLeafIds: new Set(
+            split ? split.groups.flatMap((group) => leafPaneIds(group.tree)) : [],
+          ),
           maxTabs: MAX_STRIP_TABS,
         });
         if (plan.tabs.length > 0) {
@@ -1256,7 +1400,8 @@
       } catch {
         /* localStorage unavailable: nothing to restore */
       }
-      if (!restored && tabState.tabs.length === 0 && !requestWillOpenFirstTab()) tabState = initialState();
+      if (!restored && tabState.tabs.length === 0 && !requestWillOpenFirstTab())
+        tabState = initialState();
     });
   });
 
@@ -1305,7 +1450,14 @@
   let warming = $state<ReadonlySet<string>>(new Set());
   $effect(() => {
     // `warming` is read so the next tab is planned when the last one settles.
-    if (stripRestorePending || deferredTabs.size === 0 || !visible || mode !== "shell" || warming.size > 0) return;
+    if (
+      stripRestorePending ||
+      deferredTabs.size === 0 ||
+      !visible ||
+      mode !== "shell" ||
+      warming.size > 0
+    )
+      return;
     const next = prewarm.plan({
       order: tabState.tabs.map((tab) => tab.id),
       activeId: tabState.activeId,
@@ -1314,13 +1466,15 @@
     });
     if (next === null) return;
     return whenIdle(
-      () => untrack(() => {
-        if (!deferredTabs.has(next) || !panesContainerEl || !hasRenderedBox(panesContainerEl)) return;
-        prewarm.begin(next, performance.now(), (id) => {
-          warming = new Set(prewarm.settlingIds());
-          takeOverDeferred([id]);
-        });
-      }),
+      () =>
+        untrack(() => {
+          if (!deferredTabs.has(next) || !panesContainerEl || !hasRenderedBox(panesContainerEl))
+            return;
+          prewarm.begin(next, performance.now(), (id) => {
+            warming = new Set(prewarm.settlingIds());
+            takeOverDeferred([id]);
+          });
+        }),
       prewarm.warmedCount() === 0 ? PREWARM_START_DELAY_MS : PREWARM_GAP_MS,
     );
   });
@@ -1333,7 +1487,10 @@
         (id) => tabStatuses[id],
         (id) => tabState.tabs.some((tab) => tab.id === id),
       );
-      if (released.length > 0) untrack(() => { warming = new Set(prewarm.settlingIds()); });
+      if (released.length > 0)
+        untrack(() => {
+          warming = new Set(prewarm.settlingIds());
+        });
     };
     // Tracked: a status or a tab list that changes re-runs this and releases what has settled.
     release();
@@ -1345,7 +1502,14 @@
     const key = splitStorageKey(repoPath);
     const readyToHydrate = !isTauri() || $detachedAdoptionSettled || adoptionTimedOut;
     const ids = new Set(tabState.tabs.map((tab) => tab.id));
-    if (!key || !readyToHydrate || stripRestorePending || hydratedSplitForRepo === key || ids.size === 0) return;
+    if (
+      !key ||
+      !readyToHydrate ||
+      stripRestorePending ||
+      hydratedSplitForRepo === key ||
+      ids.size === 0
+    )
+      return;
     hydratedSplitForRepo = key;
     untrack(() => {
       if (splitGroups.length > 0) return;
@@ -1457,8 +1621,7 @@
             (parsed.activeGroupId
               ? restoredGroups.find((group) => group.id === parsed.activeGroupId)
               : null) ?? restoredGroups[0];
-          const preferredPane =
-            targetGroup.activePaneId ?? leafPaneIds(targetGroup.tree)[0];
+          const preferredPane = targetGroup.activePaneId ?? leafPaneIds(targetGroup.tree)[0];
           if (preferredPane && parsed.activeGroupId !== null) {
             nextState = activateTab(nextState, preferredPane);
           }
@@ -1519,7 +1682,8 @@
     if (!key || hydratedSplitForRepo !== key) return;
     // Saved beside the split layout, by backend session id, so a reload can put
     // every tab back (`reloadRestore`). Read here so the effect follows it.
-    const backendIdOf = (tab: TerminalTab) => backendSessionIdByTabId[tab.id] || tab.attachSessionId;
+    const backendIdOf = (tab: TerminalTab) =>
+      backendSessionIdByTabId[tab.id] || tab.attachSessionId;
     const strip = buildTabStrip(
       tabState.tabs,
       tabState.activeId,
@@ -1625,11 +1789,13 @@
       splitGroups,
       activeId,
       nextLauncher,
-      Object.keys(tabStatuses).filter((id) => tabStatuses[id] === "exited" || tabStatuses[id] === "error"),
+      Object.keys(tabStatuses).filter(
+        (id) => tabStatuses[id] === "exited" || tabStatuses[id] === "error",
+      ),
     ),
   );
   const splitPartnerTab = $derived(
-    splitPartner ? tabState.tabs.find((tab) => tab.id === splitPartner) ?? null : null,
+    splitPartner ? (tabState.tabs.find((tab) => tab.id === splitPartner) ?? null) : null,
   );
   /** What a plain Split will put in the new pane, for its tooltip and menu. */
   const splitWithLabel = $derived(
@@ -1638,7 +1804,9 @@
       : `new ${nextLauncher === "file" ? "Files tab" : launcherLabel(nextLauncher)}`,
   );
   const canPlainSplit = $derived(
-    Boolean(activeId) && leafPaneIds(splitRoot).length < MAX_SPLIT_PANES && (Boolean(splitPartner) || canCreateKind(nextLauncher)),
+    Boolean(activeId) &&
+      leafPaneIds(splitRoot).length < MAX_SPLIT_PANES &&
+      (Boolean(splitPartner) || canCreateKind(nextLauncher)),
   );
   let tabAgentStatuses = $state<Record<string, AgentOscStatus | null>>({});
   let tabBrowserStates = $state<Record<string, BrowserPageState>>({});
@@ -1693,7 +1861,13 @@
     return next;
   });
   const activeDisplay = $derived(
-    activeTab ? tabDisplayTitle(activeTab, effectiveAgentStatuses[activeTab.id], tabBrowserStates[activeTab.id]) : null,
+    activeTab
+      ? tabDisplayTitle(
+          activeTab,
+          effectiveAgentStatuses[activeTab.id],
+          tabBrowserStates[activeTab.id],
+        )
+      : null,
   );
   const hiddenSplitSummary = $derived(
     summarizeHiddenSplitSiblings(splitRoot, zoomedPaneId, unread, effectiveAgentStatuses),
@@ -1783,15 +1957,21 @@
     if (activeChildTabs.length === 0) childrenPopoverOpen = false;
   });
   const dockStatusSummary = $derived(
-    dockStatus({ conflictedCount: checkoutInfo?.conflictedCount ?? 0, collision: collisionSummary }),
+    dockStatus({
+      conflictedCount: checkoutInfo?.conflictedCount ?? 0,
+      collision: collisionSummary,
+    }),
   );
   const statusDetail = $derived.by(() => {
     const kind = dockStatusSummary.primary?.kind;
-    if (kind === "unverified") return collisionSummary?.error || "Cross-worktree collision check unavailable";
+    if (kind === "unverified")
+      return collisionSummary?.error || "Cross-worktree collision check unavailable";
     if (kind === "collision") {
       return (
-        collisionSummary?.items.slice(0, 6).map((item) => item.path).join(", ") ||
-        "Concurrent dirty files across worktrees or live sessions"
+        collisionSummary?.items
+          .slice(0, 6)
+          .map((item) => item.path)
+          .join(", ") || "Concurrent dirty files across worktrees or live sessions"
       );
     }
     return null;
@@ -1818,12 +1998,13 @@
         const attention =
           tabStatus === "error"
             ? "Failed"
-            : (backendId ? activityAttentionLabel(act) : null) ?? oscAttentionLabel(agentStatus);
+            : ((backendId ? activityAttentionLabel(act) : null) ?? oscAttentionLabel(agentStatus));
         const done =
           !attention &&
           tabStatus !== "exited" &&
           (agentStatus?.state === "done" || actStatus?.state === "done");
-        const fullyIdle = Boolean(act?.fullyIdle && !act?.dirtyPrompt) || agentStatus?.state === "idle";
+        const fullyIdle =
+          Boolean(act?.fullyIdle && !act?.dirtyPrompt) || agentStatus?.state === "idle";
         const running =
           (tabStatus === "running" || tabStatus === "starting") &&
           !attention &&
@@ -1833,12 +2014,12 @@
         const status =
           tabStatus === "exited"
             ? { label: "Ended", cls: "text-textMuted" }
-            : oscBadge ??
+            : (oscBadge ??
               (done
                 ? { label: "Done", cls: "text-ok" }
                 : running
                   ? { label: "Running", cls: "text-accent" }
-                  : null);
+                  : null));
         return {
           id: tab.id,
           launcher: tab.launcher,
@@ -1853,7 +2034,8 @@
           checkout: checkoutInfo?.label.checkout ?? checkoutInfo?.currentBranch ?? null,
           running,
           done,
-          attentionDetail: act?.attention?.detail ?? (attention ? (agentStatus?.detail ?? null) : null),
+          attentionDetail:
+            act?.attention?.detail ?? (attention ? (agentStatus?.detail ?? null) : null),
           lastActivityAt: act?.lastOutputAt ?? null,
           parentSessionId: tab.parentSessionId ?? null,
           childAlias: tab.childAlias ?? null,
@@ -1875,7 +2057,11 @@
       const live = session.sessionId ? $sessionActivity.get(session.sessionId) : undefined;
       const liveStatus = activityToAgentStatus(live);
       const cleaned = (raw: string | null | undefined) =>
-        raw ? stripTitleSpinner(raw).replace(/^[✳✦★•]+\s+/u, "").trim() : "";
+        raw
+          ? stripTitleSpinner(raw)
+              .replace(/^[✳✦★•]+\s+/u, "")
+              .trim()
+          : "";
       const launcher = session.launcher ?? "claude";
       const own = cleaned(session.title);
       const liveTitle = cleaned(live?.title);
@@ -1884,7 +2070,8 @@
         (liveTitle && !isGenericLauncherTitle(liveTitle, launcher) ? liveTitle : "") ||
         session.label.trim() ||
         launcherLabel(launcher);
-      const attention = session.attention ?? (session.sessionId ? activityAttentionLabel(live) : null);
+      const attention =
+        session.attention ?? (session.sessionId ? activityAttentionLabel(live) : null);
       const isLive = session.status === "running" || session.status === "starting";
       const done =
         !attention &&
@@ -1994,9 +2181,13 @@
   // repositories) and this strip's tabs, ended ones included (`MAX_STRIP_TABS`).
   const stripFull = $derived(!canOpenTab(tabState, MAX_STRIP_TABS));
   const canCreate = $derived(!stripFull && $terminalSessions.length < $terminalSessionLimit);
-  const capacityTitle = $derived(canCreate ? "New terminal session" : stripFull
-    ? `This repository's terminal holds ${MAX_STRIP_TABS} tabs, the most it can — close ended ones to open another`
-    : `All ${$terminalSessionLimit} terminal sessions are open — close one under ⋯ → All sessions, or raise the limit in Settings → Agents`);
+  const capacityTitle = $derived(
+    canCreate
+      ? "New terminal session"
+      : stripFull
+        ? `This repository's terminal holds ${MAX_STRIP_TABS} tabs, the most it can — close ended ones to open another`
+        : `All ${$terminalSessionLimit} terminal sessions are open — close one under ⋯ → All sessions, or raise the limit in Settings → Agents`,
+  );
   /**
    * A browser session holds a tab but no process slot, so only the strip
    * bounds it here; the backend caps open pages (`browser::MAX_PANES`) and
@@ -2014,14 +2205,18 @@
         : "Open files & Markdown beside terminal";
     }
     if (kind !== "browser") return capacityTitle;
-    if (!$hostPlatform.browser_sessions) return "Browser sessions are not available on this computer yet";
+    if (!$hostPlatform.browser_sessions)
+      return "Browser sessions are not available on this computer yet";
     return stripFull
       ? `This repository's terminal holds ${MAX_STRIP_TABS} tabs, the most it can — close ended ones to open another`
       : "New browser session — a local dev server's page";
   }
   let focusTabStrip = false;
   const tabExtras = $derived.by(() => {
-    const extras: Record<string, { status?: string; unread?: boolean; agentDetail?: string; groupLabel?: string }> = {};
+    const extras: Record<
+      string,
+      { status?: string; unread?: boolean; agentDetail?: string; groupLabel?: string }
+    > = {};
     for (const tab of tabState.tabs) {
       extras[tab.id] = {
         status: tabStatuses[tab.id],
@@ -2034,10 +2229,15 @@
   });
   const filteredTabs = $derived(filterTerminalTabs(tabState.tabs, sessionQuery, tabExtras));
   const filteredSessions = $derived(filterSessionRecords($terminalSessions, sessionListQuery));
-  const sessionGroups = $derived(groupSessionsByRepository(filteredSessions, repoPath, checkouts, pathOpts));
+  const sessionGroups = $derived(
+    groupSessionsByRepository(filteredSessions, repoPath, checkouts, pathOpts),
+  );
   const sessionListFlat = $derived(sessionGroups.flatMap((group) => group.sessions));
   const sessionListLive = $derived(
-    $terminalSessions.reduce((count, session) => count + (sessionIsLive(session.status) ? 1 : 0), 0),
+    $terminalSessions.reduce(
+      (count, session) => count + (sessionIsLive(session.status) ? 1 : 0),
+      0,
+    ),
   );
   const sessionListMessage = $derived(
     sessionListNotice($terminalSessions.length, filteredSessions.length, sessionListLive),
@@ -2045,11 +2245,16 @@
   const sessionListIndex = $derived.by(() => {
     const rows = sessionListFlat;
     if (rows.length === 0) return -1;
-    if (sessionListHighlight !== null && sessionListHighlight >= 0 && sessionListHighlight < rows.length) {
+    if (
+      sessionListHighlight !== null &&
+      sessionListHighlight >= 0 &&
+      sessionListHighlight < rows.length
+    ) {
       return sessionListHighlight;
     }
     const focused = rows.findIndex(
-      (session) => session.key === activeId && !!repoPath && sameRepo(repoPath, session.repoPath, pathOpts),
+      (session) =>
+        session.key === activeId && !!repoPath && sameRepo(repoPath, session.repoPath, pathOpts),
     );
     return focused >= 0 ? focused : 0;
   });
@@ -2084,7 +2289,9 @@
     },
     estimate: { width: 224, height: 340 },
     inset: 8,
-    revision: tabContextMenu ? `${tabContextMenu.tabId}:${tabContextMenu.x}:${tabContextMenu.y}` : "",
+    revision: tabContextMenu
+      ? `${tabContextMenu.tabId}:${tabContextMenu.x}:${tabContextMenu.y}`
+      : "",
     dismiss: {
       inside: "[data-terminal-tab-context-menu]",
       resize: true,
@@ -2132,7 +2339,9 @@
     },
     estimate: { width: 224, height: 280 },
     inset: 8,
-    revision: groupContextMenu ? `${groupContextMenu.groupId}:${groupContextMenu.x}:${groupContextMenu.y}` : "",
+    revision: groupContextMenu
+      ? `${groupContextMenu.groupId}:${groupContextMenu.x}:${groupContextMenu.y}`
+      : "",
     dismiss: {
       inside: "[data-terminal-group-context-menu]",
       resize: true,
@@ -2168,7 +2377,8 @@
   ) {
     event.preventDefault();
     event.stopPropagation();
-    const opener = anchorEl ?? (event.currentTarget instanceof HTMLElement ? event.currentTarget : null);
+    const opener =
+      anchorEl ?? (event.currentTarget instanceof HTMLElement ? event.currentTarget : null);
     const point = resolveContextMenuPoint(event, opener);
     closeChrome();
     tabContextMenuOpener = opener;
@@ -2182,7 +2392,8 @@
   ) {
     event.preventDefault();
     event.stopPropagation();
-    const opener = anchorEl ?? (event.currentTarget instanceof HTMLElement ? event.currentTarget : null);
+    const opener =
+      anchorEl ?? (event.currentTarget instanceof HTMLElement ? event.currentTarget : null);
     const point = resolveContextMenuPoint(event, opener);
     closeChrome();
     splitContextMenuOpener = opener;
@@ -2201,7 +2412,8 @@
   ) {
     event.preventDefault();
     event.stopPropagation();
-    const opener = anchorEl ?? (event.currentTarget instanceof HTMLElement ? event.currentTarget : null);
+    const opener =
+      anchorEl ?? (event.currentTarget instanceof HTMLElement ? event.currentTarget : null);
     const point = resolveContextMenuPoint(event, opener);
     closeChrome();
     groupContextMenuOpener = opener;
@@ -2219,7 +2431,9 @@
     }
     const items = Array.from(
       event.currentTarget instanceof HTMLElement
-        ? event.currentTarget.querySelectorAll<HTMLButtonElement>('button[role="menuitem"]:not(:disabled)')
+        ? event.currentTarget.querySelectorAll<HTMLButtonElement>(
+            'button[role="menuitem"]:not(:disabled)',
+          )
         : [],
     );
     if (items.length === 0) return;
@@ -2286,7 +2500,11 @@
       event.preventDefault();
       if (sessionListFlat.length === 0) return;
       const current = sessionListIndex < 0 ? 0 : sessionListIndex;
-      sessionListHighlight = stepSearchIndex(sessionListFlat.length, current, command === "down" ? 1 : -1);
+      sessionListHighlight = stepSearchIndex(
+        sessionListFlat.length,
+        current,
+        command === "down" ? 1 : -1,
+      );
       return;
     }
     if (command === "escape") {
@@ -2313,7 +2531,10 @@
 
   function openLauncherMenu() {
     launcherQuery = "";
-    launcherHighlight = Math.max(0, dockTabTypes.findIndex((launcher) => launcher.kind === nextLauncher));
+    launcherHighlight = Math.max(
+      0,
+      dockTabTypes.findIndex((launcher) => launcher.kind === nextLauncher),
+    );
     closeChrome();
     launcherMenuOpen = true;
     void tick().then(() => launcherSearchInput?.focus());
@@ -2604,7 +2825,11 @@
     if (isImeComposition(event)) return;
     if (event.key === "ArrowDown" || event.key === "ArrowUp") {
       event.preventDefault();
-      sessionHighlight = stepSearchIndex(filteredTabs.length, sessionHighlight, event.key === "ArrowDown" ? 1 : -1);
+      sessionHighlight = stepSearchIndex(
+        filteredTabs.length,
+        sessionHighlight,
+        event.key === "ArrowDown" ? 1 : -1,
+      );
       return;
     }
     if (event.key === "Enter") {
@@ -2625,7 +2850,11 @@
     }
     if (event.key === "ArrowDown" || event.key === "ArrowUp") {
       event.preventDefault();
-      launcherHighlight = stepSearchIndex(filteredLaunchers.length, launcherHighlight, event.key === "ArrowDown" ? 1 : -1);
+      launcherHighlight = stepSearchIndex(
+        filteredLaunchers.length,
+        launcherHighlight,
+        event.key === "ArrowDown" ? 1 : -1,
+      );
       return;
     }
     if (event.key === "Enter") {
@@ -2668,7 +2897,9 @@
     return request && !canCreate && !tabFor(tabState, request) ? request : null;
   });
 
-  const repoLedgerOffers = $derived(filterOffersForRepo($sessionLedgerStore.offers, repoPath, pathOpts));
+  const repoLedgerOffers = $derived(
+    filterOffersForRepo($sessionLedgerStore.offers, repoPath, pathOpts),
+  );
   const repoReopenableOffers = $derived(reopenableOffers(topLevelOffers(repoLedgerOffers)));
   let reopeningLedgerRowId = $state<string | null>(null);
   let reopeningAllLedger = $state(false);
@@ -2740,7 +2971,11 @@
     const here = repoPath;
     const held = $taskTerminalHolds;
     const hosted = here
-      ? $taskTerminalRequests.filter((request) => !heldElsewhere(request, holder, held) && requestFor([request], here, pathOpts, checkouts))
+      ? $taskTerminalRequests.filter(
+          (request) =>
+            !heldElsewhere(request, holder, held) &&
+            requestFor([request], here, pathOpts, checkouts),
+        )
       : [];
     const limit = $terminalSessionLimit;
     const used = $terminalSessions.length;
@@ -2792,7 +3027,10 @@
     // Still marked until it is gone, or an opener run in between would take
     // the refused tab for a running one and consume its request. The request
     // stays queued for the next free slot.
-    queueMicrotask(() => { dropTab(id, true); refusals += 1; });
+    queueMicrotask(() => {
+      dropTab(id, true);
+      refusals += 1;
+    });
     return true;
   }
 
@@ -2841,9 +3079,10 @@
     }
     const outcome = await onGoToSession(session);
     if (!outcome.ok) {
-      sessionError = outcome.reason === "unavailable"
-        ? "That session couldn't be shown. It may have just exited; the Sessions list refreshes when it does."
-        : "That session is no longer running.";
+      sessionError =
+        outcome.reason === "unavailable"
+          ? "That session couldn't be shown. It may have just exited; the Sessions list refreshes when it does."
+          : "That session is no longer running.";
     }
   }
 
@@ -2946,10 +3185,17 @@
   function adoptedRecordFor(tabId: string): TerminalSessionRecord | null {
     const attach = tabState.tabs.find((tab) => tab.id === tabId)?.attachSessionId;
     if (!attach) return null;
-    return get(terminalSessions).find((record) => isAdoptedSession(record) && record.sessionId === attach) ?? null;
+    return (
+      get(terminalSessions).find(
+        (record) => isAdoptedSession(record) && record.sessionId === attach,
+      ) ?? null
+    );
   }
 
-  async function requestClose(id: string, origin: KillOrigin = "tab_close"): Promise<"closed" | "declined" | "spared" | "failed"> {
+  async function requestClose(
+    id: string,
+    origin: KillOrigin = "tab_close",
+  ): Promise<"closed" | "declined" | "spared" | "failed"> {
     if (closing.has(id)) return "declined";
     closing.add(id);
     try {
@@ -2991,16 +3237,25 @@
     if (tab.launcher === "browser") return true;
     if (tab.launcher === "file") return (await filePanes[id]?.confirmClose()) ?? true;
     const status = tabStatuses[id];
-    const agent = tab.launcher === "shell" ? null : {
-      name: launcherLabel(tab.launcher),
-      // A restored tab not yet shown has no mounted session to report a status,
-      // but its process is running by definition: ask as for a running agent.
-      running: status === "starting" || status === "running" || deferredTabs.has(id),
-      taskAttempt: Boolean(tab.taskRunId),
-    };
+    const agent =
+      tab.launcher === "shell"
+        ? null
+        : {
+            name: launcherLabel(tab.launcher),
+            // A restored tab not yet shown has no mounted session to report a status,
+            // but its process is running by definition: ask as for a running agent.
+            running: status === "starting" || status === "running" || deferredTabs.has(id),
+            taskAttempt: Boolean(tab.taskRunId),
+          };
     // A tab with no mounted session to ask is unknown, not idle.
-    const question = closeQuestion((await sessions[id]?.readContext()) ?? CONTEXT_UNKNOWN, tabLabel(tab), agent);
-    return !question || (await askConfirm({ ...question, confirmLabel: "Close", destructive: true }));
+    const question = closeQuestion(
+      (await sessions[id]?.readContext()) ?? CONTEXT_UNKNOWN,
+      tabLabel(tab),
+      agent,
+    );
+    return (
+      !question || (await askConfirm({ ...question, confirmLabel: "Close", destructive: true }))
+    );
   }
 
   $effect(() => {
@@ -3016,7 +3271,11 @@
       // Text for a session, not a session to open: branch before anything that opens a tab.
       if (claimed.launcher === "reference") {
         const reference = claimedReference(claimed);
-        claimed.complete(reference ? sendReferenceToAgent(reference.text, reference.checkout || undefined) : "There is nothing to send.");
+        claimed.complete(
+          reference
+            ? sendReferenceToAgent(reference.text, reference.checkout || undefined)
+            : "There is nothing to send.",
+        );
         return;
       }
       if (claimed.launcher === "browser") {
@@ -3033,11 +3292,18 @@
         // `ClaimedFileOpen.checkout`), not whichever tab happens to be active.
         if (plan.mode === "tab") {
           claimed.complete(
-            openFileTabFor(plan.filePath, plan.line, plan.column, { focus: plan.focus, checkout: plan.checkout, keep: plan.keep }),
+            openFileTabFor(plan.filePath, plan.line, plan.column, {
+              focus: plan.focus,
+              checkout: plan.checkout,
+              keep: plan.keep,
+            }),
           );
           return;
         }
-        const err = openFileSplitFor(plan.filePath, plan.line, plan.column, { focus: plan.focus, checkout: plan.checkout });
+        const err = openFileSplitFor(plan.filePath, plan.line, plan.column, {
+          focus: plan.focus,
+          checkout: plan.checkout,
+        });
         if (!err && plan.keep) keepFileShown(plan.filePath, plan.checkout);
         claimed.complete(err);
         return;
@@ -3055,14 +3321,18 @@
       // started from the palette must not appear in the agent list that
       // Coverage's "View agent session" reads.
       const agent = isPromptLauncher(claimed.launcher) ? claimed.launcher : null;
-      if (createdId && agent && (claimed.prompt !== undefined || claimed.resume !== undefined)) terminalLaunchRequests.remember({
-        id: createdId, repoPath: claimed.repoPath, launcher: agent, status: "starting",
-        reveal() {
-          showShell();
-          selectTab(createdId);
-          void tick().then(() => revealTab(createdId));
-        },
-      });
+      if (createdId && agent && (claimed.prompt !== undefined || claimed.resume !== undefined))
+        terminalLaunchRequests.remember({
+          id: createdId,
+          repoPath: claimed.repoPath,
+          launcher: agent,
+          status: "starting",
+          reveal() {
+            showShell();
+            selectTab(createdId);
+            void tick().then(() => revealTab(createdId));
+          },
+        });
       claimed.complete(createdId ? undefined : capacityTitleFor(claimed.launcher));
     });
   });
@@ -3082,7 +3352,8 @@
       name: tabLabel(tab),
     }));
     untrack(() => {
-      if (publishedRecipientsFor && publishedRecipientsFor !== here) forgetRecipients(publishedRecipientsFor);
+      if (publishedRecipientsFor && publishedRecipientsFor !== here)
+        forgetRecipients(publishedRecipientsFor);
       publishedRecipientsFor = here || null;
       if (here) publishRecipients(here, rows);
     });
@@ -3120,7 +3391,8 @@
   ) {
     if (!tabState.tabs.some((tab) => tab.id === id)) return;
     focusTabStrip = false;
-    const anchor = activeId && activeId !== id ? activeId : tabState.tabs.find((t) => t.id !== id)?.id ?? null;
+    const anchor =
+      activeId && activeId !== id ? activeId : (tabState.tabs.find((t) => t.id !== id)?.id ?? null);
     const anchorGroup = anchor ? findGroupForPane(splitGroups, anchor) : null;
     if (zoomedPaneId) zoomedPaneId = null;
 
@@ -3136,7 +3408,7 @@
       if (leafPaneIds(baseTree).length < MAX_SPLIT_PANES) {
         const target = hasPane(baseTree, anchor)
           ? anchor
-          : leafPaneIds(baseTree).at(-1) ?? anchor;
+          : (leafPaneIds(baseTree).at(-1) ?? anchor);
         const nextTree = splitPane(baseTree, target, id, direction, position, 0.5);
         applyGroupsAndCoLocate(
           upsertSplitGroup(baseGroups, nextTree, {
@@ -3161,7 +3433,8 @@
         );
         return;
       }
-      sessionError = "All split panes are pinned at the 8-pane limit — unpin or remove a pane first.";
+      sessionError =
+        "All split panes are pinned at the 8-pane limit — unpin or remove a pane first.";
       return;
     }
 
@@ -3278,7 +3551,9 @@
     if (prevActive && opened.id !== prevActive && leafPaneIds(baseTree).length < MAX_SPLIT_PANES) {
       zoomedPaneId = null;
       const target = baseTree
-        ? (hasPane(baseTree, prevActive) ? prevActive : leafPaneIds(baseTree)[0])
+        ? hasPane(baseTree, prevActive)
+          ? prevActive
+          : leafPaneIds(baseTree)[0]
         : prevActive;
       const nextTree = target ? splitPane(baseTree, target, opened.id, "row", "after", 0.5) : null;
       upsertGroupForAnchor(prevActive, nextTree, opened.state, opened.id);
@@ -3292,7 +3567,8 @@
           ? activateTab(opened.state, prevActive)
           : opened.state;
         tabState = preserved;
-        sessionError = "Opened browser tab in the background because all 8 split panes are pinned — unpin or remove a pane to show it.";
+        sessionError =
+          "Opened browser tab in the background because all 8 split panes are pinned — unpin or remove a pane to show it.";
       } else {
         tabState = opened.state;
       }
@@ -3390,7 +3666,9 @@
     const targetActive = shouldFocus ? result.id : prevActive;
     if (anchorId && result.id !== anchorId && !hasPane(baseTree, result.id)) {
       const splitTarget = baseTree
-        ? (hasPane(baseTree, anchorId) ? anchorId : leafPaneIds(baseTree)[0])
+        ? hasPane(baseTree, anchorId)
+          ? anchorId
+          : leafPaneIds(baseTree)[0]
         : anchorId;
       if (splitTarget && leafPaneIds(baseTree).length < MAX_SPLIT_PANES) {
         if (zoomedPaneId && zoomedPaneId !== result.id) zoomedPaneId = null;
@@ -3407,7 +3685,8 @@
             shouldFocus && prevActive && hasPane(baseTree, prevActive)
               ? activateTab(result.state, prevActive)
               : result.state;
-          sessionError = "Opened file tab in the background because all 8 split panes are pinned — unpin or remove a pane to show it.";
+          sessionError =
+            "Opened file tab in the background because all 8 split panes are pinned — unpin or remove a pane to show it.";
         } else {
           tabState = result.state;
         }
@@ -3492,7 +3771,8 @@
     scheduleSplitGridReport();
     if (!ownRepo) return;
     const startDir = relativeToRepo(payload.cwd, repoPath);
-    const checkout = startDir === null && payload.cwd && payload.cwd !== repoPath ? payload.cwd : null;
+    const checkout =
+      startDir === null && payload.cwd && payload.cwd !== repoPath ? payload.cwd : null;
     const parentTabId = tabIdForBackendSession(payload.parent_session_id) ?? tabState.activeId;
     const result = openAttachedChildTab(tabState, {
       sessionId: payload.id,
@@ -3512,7 +3792,12 @@
     showShell();
     const parentGroup = parentTabId ? findGroupForPane(splitGroups, parentTabId) : null;
     const parentTree = parentGroup?.tree ?? null;
-    if (payload.split && parentTabId && parentTabId !== result.id && !hasPane(parentTree, result.id)) {
+    if (
+      payload.split &&
+      parentTabId &&
+      parentTabId !== result.id &&
+      !hasPane(parentTree, result.id)
+    ) {
       const nextTree = planChildSplit(
         parentTree,
         parentTabId,
@@ -3541,7 +3826,8 @@
   function classicScrollbarWidth(): number {
     if (measuredScrollbarWidth !== null) return measuredScrollbarWidth;
     const probe = document.createElement("div");
-    probe.style.cssText = "position:absolute;visibility:hidden;width:100px;height:100px;overflow:scroll";
+    probe.style.cssText =
+      "position:absolute;visibility:hidden;width:100px;height:100px;overflow:scroll";
     document.body.append(probe);
     measuredScrollbarWidth = probe.offsetWidth - probe.clientWidth;
     probe.remove();
@@ -3593,20 +3879,24 @@
         if (reportedSplitGrids.get(backendId) === key) reportedSplitGrids.delete(backendId);
       };
       try {
-        void Promise.resolve(invoke("cmd_terminal_set_split_child_grid", { sessionId: backendId, grids, seenSeq, seenSeqs })).then(
-          (known) => {
-            if (known !== false) {
-              retriedSplitGrids.delete(backendId);
-              return;
-            }
-            // The registry does not know the session (yet): the same key is not sent again by the next layout
-            // event, only by one timed retry, a child event, or a layout that changes the key.
-            if (reportedSplitGrids.get(backendId) === key) refusedSplitGrids.set(backendId, key);
-            undelivered();
-            retrySplitGridReport(backendId);
-          },
-          undelivered,
-        );
+        void Promise.resolve(
+          invoke("cmd_terminal_set_split_child_grid", {
+            sessionId: backendId,
+            grids,
+            seenSeq,
+            seenSeqs,
+          }),
+        ).then((known) => {
+          if (known !== false) {
+            retriedSplitGrids.delete(backendId);
+            return;
+          }
+          // The registry does not know the session (yet): the same key is not sent again by the next layout
+          // event, only by one timed retry, a child event, or a layout that changes the key.
+          if (reportedSplitGrids.get(backendId) === key) refusedSplitGrids.set(backendId, key);
+          undelivered();
+          retrySplitGridReport(backendId);
+        }, undelivered);
       } catch {
         undelivered();
       }
@@ -3668,12 +3958,24 @@
   }
 
   async function stopActiveChildren() {
-    const { closable: targets, spared } = partitionByProtection([...activeChildTabs], (child) => isTabProtected(child.id));
-    protectionNotice = sparedNotice(spared.map((child) => tabLabel(child)), "Stop children");
+    const { closable: targets, spared } = partitionByProtection([...activeChildTabs], (child) =>
+      isTabProtected(child.id),
+    );
+    protectionNotice = sparedNotice(
+      spared.map((child) => tabLabel(child)),
+      "Stop children",
+    );
     if (targets.length === 0) return;
     // Stopping ends whatever each child is doing and cannot be undone, so it
     // is asked first, naming what will stop (as closing a running agent's tab does).
-    if (!(await askConfirm({ ...stopChildrenQuestion(targets.map((child) => tabLabel(child))), confirmLabel: "Stop", destructive: true }))) return;
+    if (
+      !(await askConfirm({
+        ...stopChildrenQuestion(targets.map((child) => tabLabel(child))),
+        confirmLabel: "Stop",
+        destructive: true,
+      }))
+    )
+      return;
     for (const child of targets) {
       try {
         await sessions[child.id]?.close("stop_children");
@@ -3706,7 +4008,8 @@
 
   function handleAgentOpenFile(payload: TerminalOpenFileRequestPayload) {
     if (!repoPath || !sameRepo(payload.repo_path, repoPath, pathOpts)) return;
-    const anchorId = tabIdForBackendSession(payload.caller_session_id) ?? tabState.activeId ?? undefined;
+    const anchorId =
+      tabIdForBackendSession(payload.caller_session_id) ?? tabState.activeId ?? undefined;
     showShell();
     const err = openFileSplitFor(payload.path, payload.line, payload.column, {
       focus: false,
@@ -3765,7 +4068,9 @@
         (pane.filePath !== normalizePaneFilePath(payload.path) ||
           (pane.checkout || undefined) !== (checkout || undefined))
       ) {
-        tabState = setTabFile(tabState, paneId, payload.path, 1, null, { checkout: checkout ?? "" });
+        tabState = setTabFile(tabState, paneId, payload.path, 1, null, {
+          checkout: checkout ?? "",
+        });
       }
       adoptFollowPaneById(paneId);
       void tick().then(() => filePanes[paneId]?.reloadIfClean());
@@ -3819,7 +4124,8 @@
       const rel = relativeToRepo(paths[0], paneRepo);
       if (rel && rel !== ".") {
         const direction: SplitDirection = region === "left" || region === "right" ? "row" : "col";
-        const position: "before" | "after" = region === "left" || region === "top" ? "before" : "after";
+        const position: "before" | "after" =
+          region === "left" || region === "top" ? "before" : "after";
         const err = openFileSplitFor(rel, 1, null, {
           focus: true,
           anchorId: paneId,
@@ -3879,9 +4185,7 @@
         getRect: () => node.getBoundingClientRect(),
         isVisible: () =>
           Boolean(
-            visible &&
-              mode === "shell" &&
-              (splitIds ? splitIds.includes(id) : activeId === id),
+            visible && mode === "shell" && (splitIds ? splitIds.includes(id) : activeId === id),
           ),
         canSplitEdges: (paths) => canEdgeSplitDrop(paths, id),
         onHover: (region) => {
@@ -4003,7 +4307,9 @@
 
   function focusFirstContextMenuItem(node: HTMLElement) {
     void tick().then(() => {
-      node.querySelector<HTMLButtonElement>('button[role="menuitem"]:not(:disabled)')?.focus({ preventScroll: true });
+      node
+        .querySelector<HTMLButtonElement>('button[role="menuitem"]:not(:disabled)')
+        ?.focus({ preventScroll: true });
     });
   }
 
@@ -4017,7 +4323,12 @@
    * A preview pane moves to it; a kept pane keeps its file, and the chosen
    * one opens in a tab beside it, as a click in any other explorer does.
    */
-  function selectInFilePane(tab: TerminalTab, filePath: string, line: number | null, column: number | null) {
+  function selectInFilePane(
+    tab: TerminalTab,
+    filePath: string,
+    line: number | null,
+    column: number | null,
+  ) {
     const current = tabState.tabs.find((candidate) => candidate.id === tab.id) ?? tab;
     const folderMode = Boolean(current.folderMode);
     if (canRepointFileTab(current, filePath)) {
@@ -4091,7 +4402,12 @@
     // A Files tab, through the one owner every tab open uses: a file pane
     // already on screen is repointed rather than another opened, and a kept
     // pane keeps its file. The active pane stays where it was.
-    const err = openFileTabFor(filePath, line, column, { focus: true, checkout, keep, activateRepointed: false });
+    const err = openFileTabFor(filePath, line, column, {
+      focus: true,
+      checkout,
+      keep,
+      activateRepointed: false,
+    });
     if (err) sessionError = err;
   }
 
@@ -4131,7 +4447,9 @@
       event.preventDefault();
       event.stopPropagation();
       terminalExplorerSidebar.setWidth(
-        clampExplorerSidebarWidth(explorerSidebarWidth + (event.key === "ArrowRight" ? step : -step)),
+        clampExplorerSidebarWidth(
+          explorerSidebarWidth + (event.key === "ArrowRight" ? step : -step),
+        ),
       );
     } else if (event.key === "Enter" || event.key === "Home") {
       event.preventDefault();
@@ -4144,11 +4462,17 @@
     if (!splitRoot || !activeGroup || hasPane(splitRoot, id)) return;
     const choice = chooseSplitReplacementSlot(splitRoot, activeId, pinnedTabIds);
     if (!choice || choice.mode === "blocked") {
-      sessionError = "All split panes are pinned at the 8-pane limit — unpin or remove a pane first.";
+      sessionError =
+        "All split panes are pinned at the 8-pane limit — unpin or remove a pane first.";
       return;
     }
     const baseGroups = removePaneFromGroups(splitGroups, id);
-    const refreshed = findGroupForPane(baseGroups, activeGroup.id === findGroupForPane(baseGroups, activeId)?.id ? activeId : leafPaneIds(activeGroup.tree)[0]);
+    const refreshed = findGroupForPane(
+      baseGroups,
+      activeGroup.id === findGroupForPane(baseGroups, activeId)?.id
+        ? activeId
+        : leafPaneIds(activeGroup.tree)[0],
+    );
     const targetTree = refreshed?.tree ?? splitRoot;
     const nextTree =
       choice.mode === "replace"
@@ -4211,7 +4535,12 @@
   /** Formats dropped/pasted paths for the actual recipient session (`@path` for agents, shell-escaped for shells). */
   function sendPathsToPreferredSession(paths: readonly string[]) {
     const preferred = preferredRecipientSessionTab();
-    if (!preferred || preferred.launcher === "browser" || preferred.launcher === "file" || !repoPath) {
+    if (
+      !preferred ||
+      preferred.launcher === "browser" ||
+      preferred.launcher === "file" ||
+      !repoPath
+    ) {
       sessionError = "Open an agent or shell session first to send a reference.";
       return;
     }
@@ -4318,15 +4647,24 @@
 
   function handlePanelKey(event: KeyboardEvent) {
     if (!visible || event.defaultPrevented) return;
-    if (event.target instanceof HTMLElement && event.target.hasAttribute("data-inline-rename")) return;
+    if (event.target instanceof HTMLElement && event.target.hasAttribute("data-inline-rename"))
+      return;
     if (
       event.key === "Escape" &&
       !isImeComposition(event) &&
-      (dockMenuOpen || tabOptions || sessionListOpen || sessionSearchOpen || launcherMenuOpen || tabContextMenu || splitContextMenu || groupContextMenu)
+      (dockMenuOpen ||
+        tabOptions ||
+        sessionListOpen ||
+        sessionSearchOpen ||
+        launcherMenuOpen ||
+        tabContextMenu ||
+        splitContextMenu ||
+        groupContextMenu)
     ) {
       const sessionsWereOpen = sessionListOpen;
       closeChrome();
-      event.preventDefault(); event.stopPropagation();
+      event.preventDefault();
+      event.stopPropagation();
       if (sessionsWereOpen) restoreFocusTo(sessionListTrigger);
       else if (activeId) revealTab(activeId);
       return;
@@ -4392,7 +4730,8 @@
       }
       // Looked up once the tab has mounted, outside the effect's tracking.
       revealTab(id);
-      if (focusTabStrip) tabScroller?.querySelector<HTMLButtonElement>(`[id="terminal-tab-${id}"]`)?.focus();
+      if (focusTabStrip)
+        tabScroller?.querySelector<HTMLButtonElement>(`[id="terminal-tab-${id}"]`)?.focus();
       // Opening the Explorer with the reveal: the rail, not the pane, ends with focus.
       settleExplorerFocus();
     });
@@ -4519,9 +4858,7 @@
 
     const anchorTab = tabState.tabs.find((tab) => tab.id === anchorPaneId);
     const dir =
-      kind === "shell"
-        ? (options?.startDir ?? startDirFrom(read ?? CONTEXT_UNKNOWN))
-        : null;
+      kind === "shell" ? (options?.startDir ?? startDirFrom(read ?? CONTEXT_UNKNOWN)) : null;
     focusTabStrip = false;
     zoomedPaneId = null;
 
@@ -4819,7 +5156,9 @@
     splitGroups = renameSplitGroup(splitGroups, groupId, draft);
     if (restoreFocus) {
       void tick().then(() => {
-        tabScroller?.querySelector<HTMLButtonElement>(`[id="terminal-pair-badge-${groupId}"]`)?.focus();
+        tabScroller
+          ?.querySelector<HTMLButtonElement>(`[id="terminal-pair-badge-${groupId}"]`)
+          ?.focus();
       });
     }
   }
@@ -4829,7 +5168,9 @@
     inlineRenameGroupId = null;
     if (restoreFocus && groupId) {
       void tick().then(() => {
-        tabScroller?.querySelector<HTMLButtonElement>(`[id="terminal-pair-badge-${groupId}"]`)?.focus();
+        tabScroller
+          ?.querySelector<HTMLButtonElement>(`[id="terminal-pair-badge-${groupId}"]`)
+          ?.focus();
       });
     }
   }
@@ -4924,15 +5265,18 @@
       if (rect.width <= 0 || rect.height <= 0) return;
       if (sash.direction === "row") {
         const relX = (moveEvent.clientX - rect.left) / rect.width;
-        const localRatio = sash.parentBox.width > 0 ? (relX - sash.parentBox.left) / sash.parentBox.width : 0.5;
+        const localRatio =
+          sash.parentBox.width > 0 ? (relX - sash.parentBox.left) / sash.parentBox.width : 0.5;
         setActiveSplitTree(resizeBranch(splitRoot, sash.branchId, localRatio));
       } else {
         const relY = (moveEvent.clientY - rect.top) / rect.height;
-        const localRatio = sash.parentBox.height > 0 ? (relY - sash.parentBox.top) / sash.parentBox.height : 0.5;
+        const localRatio =
+          sash.parentBox.height > 0 ? (relY - sash.parentBox.top) / sash.parentBox.height : 0.5;
         setActiveSplitTree(resizeBranch(splitRoot, sash.branchId, localRatio));
       }
     });
-    const onMove = (moveEvent: PointerEvent) => moves.push({ clientX: moveEvent.clientX, clientY: moveEvent.clientY });
+    const onMove = (moveEvent: PointerEvent) =>
+      moves.push({ clientX: moveEvent.clientX, clientY: moveEvent.clientY });
 
     const finish = () => {
       moves.flush();
@@ -4958,11 +5302,23 @@
     if (sash.direction === "row" && (event.key === "ArrowLeft" || event.key === "ArrowRight")) {
       event.preventDefault();
       event.stopPropagation();
-      setActiveSplitTree(resizeBranch(splitRoot, sash.branchId, sash.ratio + (event.key === "ArrowRight" ? step : -step)));
+      setActiveSplitTree(
+        resizeBranch(
+          splitRoot,
+          sash.branchId,
+          sash.ratio + (event.key === "ArrowRight" ? step : -step),
+        ),
+      );
     } else if (sash.direction === "col" && (event.key === "ArrowUp" || event.key === "ArrowDown")) {
       event.preventDefault();
       event.stopPropagation();
-      setActiveSplitTree(resizeBranch(splitRoot, sash.branchId, sash.ratio + (event.key === "ArrowDown" ? step : -step)));
+      setActiveSplitTree(
+        resizeBranch(
+          splitRoot,
+          sash.branchId,
+          sash.ratio + (event.key === "ArrowDown" ? step : -step),
+        ),
+      );
     } else if (event.key === "Enter" || event.key === "Home") {
       event.preventDefault();
       event.stopPropagation();
@@ -5023,7 +5379,10 @@
                     ...tab,
                     filePath: undefined,
                     ...(tab.userNamed ? { userNamed: false, name: tab.launchName } : {}),
-                    snippet: { title: cleanTitle.slice(0, 64), content: content.slice(0, 256 * 1024) },
+                    snippet: {
+                      title: cleanTitle.slice(0, 64),
+                      content: content.slice(0, 256 * 1024),
+                    },
                     revealLine: 1,
                     revealColumn: null,
                     revealSeq: (tab.revealSeq ?? 0) + 1,
@@ -5039,7 +5398,9 @@
     const baseTree = anchorGroup?.tree ?? null;
     if (anchorId && result.id !== anchorId && !hasPane(baseTree, result.id)) {
       const splitTarget = baseTree
-        ? (hasPane(baseTree, anchorId) ? anchorId : leafPaneIds(baseTree)[0])
+        ? hasPane(baseTree, anchorId)
+          ? anchorId
+          : leafPaneIds(baseTree)[0]
         : anchorId;
       if (splitTarget && leafPaneIds(baseTree).length < MAX_SPLIT_PANES) {
         if (zoomedPaneId && zoomedPaneId !== result.id) zoomedPaneId = null;
@@ -5054,7 +5415,8 @@
         } else {
           tabState = result.state;
           if (choice?.mode === "blocked") {
-            sessionError = "Opened snippet tab in the background because all 8 split panes are pinned — unpin or remove a pane to show it.";
+            sessionError =
+              "Opened snippet tab in the background because all 8 split panes are pinned — unpin or remove a pane to show it.";
           }
         }
       } else {
@@ -5069,7 +5431,8 @@
 
   function outputAction(event: Event) {
     if (!(event.currentTarget instanceof HTMLSelectElement) || !activeId) return;
-    const session = sessions[activeId], action = event.currentTarget.value;
+    const session = sessions[activeId],
+      action = event.currentTarget.value;
     event.currentTarget.value = "";
     if (action === "selection") void session?.copySelection();
     else if (action === "copy-md") {

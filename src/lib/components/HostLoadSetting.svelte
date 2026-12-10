@@ -34,7 +34,11 @@
   const settings = $derived<HostLoadSettings>($hostLoadSettings ?? DEFAULT_HOST_LOAD_SETTINGS);
   const thresholdsAreDefault = $derived(defaultThresholds(settings.thresholds));
   const HOOK_MODES: readonly { value: HostLoadHookMode; label: string; title: string }[] = [
-    { value: "enforce", label: "Refuse", title: "Refuse a heavy command the host cannot take, with a reason" },
+    {
+      value: "enforce",
+      label: "Refuse",
+      title: "Refuse a heavy command the host cannot take, with a reason",
+    },
     { value: "advise", label: "Advise", title: "Tell the agent, never refuse" },
     { value: "off", label: "Off", title: "Say nothing about load" },
   ];
@@ -48,7 +52,14 @@
     { value: "on", label: "Queue", title: "A cargo or go build waits for a free slot" },
     { value: "off", label: "Off", title: "Builds run at once and the wrapper says nothing" },
   ];
-  const SLOT_COUNTS: readonly { value: string; label: string }[] = ["1", "2", "3", "4", "6", "8"].map((n) => ({
+  const SLOT_COUNTS: readonly { value: string; label: string }[] = [
+    "1",
+    "2",
+    "3",
+    "4",
+    "6",
+    "8",
+  ].map((n) => ({
     value: n,
     label: n,
   }));

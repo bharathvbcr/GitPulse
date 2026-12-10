@@ -37,7 +37,14 @@
   import Checkbox from "./Checkbox.svelte";
   import { LAYERS } from "../ui/layers";
   import { popover, restoreFocusTo, popoverExit } from "../ui/popover";
-  import { groupRows, summaryLine, outsiderLine, type LinkSummary, type PickerRow, type TriggerChip } from "../workbench/taskRepositories";
+  import {
+    groupRows,
+    summaryLine,
+    outsiderLine,
+    type LinkSummary,
+    type PickerRow,
+    type TriggerChip,
+  } from "../workbench/taskRepositories";
   import type { OpenTabRef } from "../workbench/openMembership";
 
   let {
@@ -147,7 +154,9 @@
     const onKey = (event: KeyboardEvent) => {
       if (!open || event.key !== "Tab") return;
       if (!popupEl || !(event.target instanceof Node) || !popupEl.contains(event.target)) return;
-      const focusables = popupEl.querySelectorAll<HTMLElement>("input:not(:disabled), button:not(:disabled)");
+      const focusables = popupEl.querySelectorAll<HTMLElement>(
+        "input:not(:disabled), button:not(:disabled)",
+      );
       if (!focusables.length) return;
       const edge = event.shiftKey ? focusables[0] : focusables[focusables.length - 1];
       if (document.activeElement === edge) close();

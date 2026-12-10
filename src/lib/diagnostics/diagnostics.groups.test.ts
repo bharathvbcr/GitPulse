@@ -8,21 +8,27 @@ import {
   type DiagnosticEntry,
 } from "./diagnostics";
 
-function entry(over: Partial<DiagnosticEntry> & Pick<DiagnosticEntry, "id" | "at">): DiagnosticEntry {
+function entry(
+  over: Partial<DiagnosticEntry> & Pick<DiagnosticEntry, "id" | "at">,
+): DiagnosticEntry {
   return { severity: "error", source: "repo", message: "boom", count: 1, ...over };
 }
 
 describe("normalizeDiagnosticMessage", () => {
   it("collapses whitespace and drops trailing punctuation", () => {
     expect(normalizeDiagnosticMessage("clone  failed\n here. ")).toBe("clone failed here");
-    expect(normalizeDiagnosticMessage("clone failed!")).toBe(normalizeDiagnosticMessage("clone failed"));
+    expect(normalizeDiagnosticMessage("clone failed!")).toBe(
+      normalizeDiagnosticMessage("clone failed"),
+    );
   });
 
   it("masks object ids and timestamps but not plain numbers or paths", () => {
     expect(normalizeDiagnosticMessage("bad object 3f2a9c1d4e at 2026-11-12T22:01:12Z")).toBe(
       normalizeDiagnosticMessage("bad object abcdef0123 at 2026-11-12T23:59:59Z"),
     );
-    expect(normalizeDiagnosticMessage("exit code 128")).not.toBe(normalizeDiagnosticMessage("exit code 129"));
+    expect(normalizeDiagnosticMessage("exit code 128")).not.toBe(
+      normalizeDiagnosticMessage("exit code 129"),
+    );
     expect(normalizeDiagnosticMessage("no such file /a/b")).not.toBe(
       normalizeDiagnosticMessage("no such file /a/c"),
     );

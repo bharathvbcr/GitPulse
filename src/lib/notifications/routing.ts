@@ -75,10 +75,14 @@ function readPrefs(): NotificationRoutingPrefs {
       focusDnd: obj.focusDnd === true,
       allowBlockingInFocus: obj.allowBlockingInFocus === true,
       mutedRepos: Array.isArray(obj.mutedRepos)
-        ? obj.mutedRepos.filter((v): v is string => typeof v === "string" && v.trim().length > 0).map(normalizeId)
+        ? obj.mutedRepos
+            .filter((v): v is string => typeof v === "string" && v.trim().length > 0)
+            .map(normalizeId)
         : [],
       mutedLanes: Array.isArray(obj.mutedLanes)
-        ? obj.mutedLanes.filter((v): v is string => typeof v === "string" && v.trim().length > 0).map((v) => v.trim())
+        ? obj.mutedLanes
+            .filter((v): v is string => typeof v === "string" && v.trim().length > 0)
+            .map((v) => v.trim())
         : [],
     };
   } catch {
@@ -103,7 +107,12 @@ export function isWithinQuietHours(
   quietEnd: number | null | undefined,
   now: Date = new Date(),
 ): boolean {
-  if (quietStart === null || quietStart === undefined || quietEnd === null || quietEnd === undefined) {
+  if (
+    quietStart === null ||
+    quietStart === undefined ||
+    quietEnd === null ||
+    quietEnd === undefined
+  ) {
     return false;
   }
   if (!Number.isFinite(quietStart) || !Number.isFinite(quietEnd) || quietStart === quietEnd) {

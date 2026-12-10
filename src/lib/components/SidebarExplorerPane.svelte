@@ -88,14 +88,18 @@
    * still loading (the dock asked a moment before the lazy chunk arrived) is
    * still answered on mount; an old one is not.
    */
-  let answeredFocus = isFreshExplorerRequest($sidebarExplorerFocusRequest) ? -1 : $sidebarExplorerFocusRequest.n;
+  let answeredFocus = isFreshExplorerRequest($sidebarExplorerFocusRequest)
+    ? -1
+    : $sidebarExplorerFocusRequest.n;
   $effect(() => {
     const request = $sidebarExplorerFocusRequest.n;
     if (request === answeredFocus || request === 0) return;
     answeredFocus = request;
     void tick().then(() => {
       paneEl
-        ?.querySelector<HTMLElement>('[role="treeitem"][tabindex="0"], [role="tree"], [role="treeitem"], input')
+        ?.querySelector<HTMLElement>(
+          '[role="treeitem"][tabindex="0"], [role="tree"], [role="treeitem"], input',
+        )
         ?.focus({ preventScroll: true });
     });
   });

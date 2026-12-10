@@ -62,7 +62,10 @@ export const NOTIFICATION_CATEGORIES: readonly NotificationCategorySpec[] = Obje
  * Runtime guard asserting Opus M1: zero Approve actions exist anywhere in notification categories.
  */
 export function assertNoLockScreenApproveActions(
-  categories: readonly { identifier: string; actions: readonly { identifier: string; buttonTitle: string }[] }[],
+  categories: readonly {
+    identifier: string;
+    actions: readonly { identifier: string; buttonTitle: string }[];
+  }[],
 ): void {
   for (const category of categories) {
     for (const action of category.actions) {
@@ -107,8 +110,7 @@ export function describePushExtensionsPlan(
   assertNoLockScreenApproveActions(NOTIFICATION_CATEGORIES);
   return {
     iosExtensionName: "WaylodeNotificationService",
-    iosBundleIdentifier:
-      options.nseBundleIdentifier ?? "com.gitpulse.mobile.NotificationService",
+    iosBundleIdentifier: options.nseBundleIdentifier ?? "com.gitpulse.mobile.NotificationService",
     iosAppGroup: options.appGroup ?? "group.com.gitpulse.mobile",
     iosUsesHermes: false,
     iosMemoryBudgetMb: 24,
@@ -157,11 +159,18 @@ export function withWaylodePushExtensions<T extends ExpoConfig>(
     const configPlugins = require("expo/config-plugins") as {
       withDangerousMod?: (
         cfg: ExpoConfig,
-        params: [string, (c: { modRequest: { projectRoot: string; platformProjectRoot: string } }) => Promise<unknown> | unknown],
+        params: [
+          string,
+          (c: {
+            modRequest: { projectRoot: string; platformProjectRoot: string };
+          }) => Promise<unknown> | unknown,
+        ],
       ) => ExpoConfig;
       withAndroidManifest?: (
         cfg: ExpoConfig,
-        mod: (c: { modResults: { manifest: { application?: Array<Record<string, unknown>> } } }) => unknown,
+        mod: (c: {
+          modResults: { manifest: { application?: Array<Record<string, unknown>> } };
+        }) => unknown,
       ) => ExpoConfig;
     };
 

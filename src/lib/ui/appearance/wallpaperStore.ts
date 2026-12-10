@@ -30,7 +30,13 @@ export const MAX_WALLPAPER_EDGE = 2560;
 export const WALLPAPER_QUALITY = 0.86;
 
 /** Raster types the decoder is asked to read. SVG is deliberately absent. */
-export const WALLPAPER_TYPES = ["image/png", "image/jpeg", "image/webp", "image/gif", "image/avif"] as const;
+export const WALLPAPER_TYPES = [
+  "image/png",
+  "image/jpeg",
+  "image/webp",
+  "image/gif",
+  "image/avif",
+] as const;
 /** Video types offered to the decoder; the decoder still has the last word. */
 export const WALLPAPER_VIDEO_TYPES = ["video/mp4", "video/webm", "video/quicktime"] as const;
 /** Largest video kept. It is stored as picked, so this bounds the IndexedDB entry. */
@@ -92,11 +98,16 @@ export type WallpaperState =
 export type WallpaperRefusal = { readonly ok: false; readonly reason: string };
 
 /** Whether `file` may be decoded at all. Pure, so the rule is tested without a browser. */
-export function checkWallpaperFile(file: { readonly type: string; readonly size: number; readonly name: string }):
-  | { readonly ok: true; readonly kind: "image" | "video" }
-  | WallpaperRefusal {
+export function checkWallpaperFile(file: {
+  readonly type: string;
+  readonly size: number;
+  readonly name: string;
+}): { readonly ok: true; readonly kind: "image" | "video" } | WallpaperRefusal {
   if (file.type === "image/svg+xml" || /\.svgz?$/i.test(file.name)) {
-    return { ok: false, reason: "SVG files can't be used as a wallpaper. Use a PNG, JPEG, WebP, GIF or AVIF image." };
+    return {
+      ok: false,
+      reason: "SVG files can't be used as a wallpaper. Use a PNG, JPEG, WebP, GIF or AVIF image.",
+    };
   }
   if ((WALLPAPER_VIDEO_TYPES as readonly string[]).includes(file.type)) {
     if (file.size === 0) return { ok: false, reason: "The file is empty." };
@@ -125,11 +136,19 @@ export function checkWallpaperFile(file: { readonly type: string; readonly size:
 }
 
 /** The size the image is re-encoded at: the longest edge held to `MAX_WALLPAPER_EDGE`, never upscaled. */
-export function fitWithin(width: number, height: number, edge = MAX_WALLPAPER_EDGE): { width: number; height: number } {
+export function fitWithin(
+  width: number,
+  height: number,
+  edge = MAX_WALLPAPER_EDGE,
+): { width: number; height: number } {
   const longest = Math.max(width, height);
-  if (longest <= edge) return { width: Math.max(1, Math.round(width)), height: Math.max(1, Math.round(height)) };
+  if (longest <= edge)
+    return { width: Math.max(1, Math.round(width)), height: Math.max(1, Math.round(height)) };
   const scale = edge / longest;
-  return { width: Math.max(1, Math.round(width * scale)), height: Math.max(1, Math.round(height * scale)) };
+  return {
+    width: Math.max(1, Math.round(width * scale)),
+    height: Math.max(1, Math.round(height * scale)),
+  };
 }
 
 async function reencode(file: Blob): Promise<{ blob: Blob; width: number; height: number }> {
@@ -142,7 +161,9 @@ async function reencode(file: Blob): Promise<{ blob: Blob; width: number; height
     const context = canvas.getContext("2d");
     if (!context) throw new Error("This window couldn't draw the image.");
     context.drawImage(bitmap, 0, 0, size.width, size.height);
-    const blob = await new Promise<Blob | null>((resolve) => canvas.toBlob(resolve, "image/jpeg", WALLPAPER_QUALITY));
+    const blob = await new Promise<Blob | null>((resolve) =>
+      canvas.toBlob(resolve, "image/jpeg", WALLPAPER_QUALITY),
+    );
     if (!blob) throw new Error("This window couldn't encode the image.");
     return { blob, width: size.width, height: size.height };
   } finally {
@@ -164,7 +185,10 @@ async function firstFrame(file: Blob): Promise<{ blob: Blob; width: number; heig
   try {
     await new Promise<void>((resolve, reject) => {
       const timer = setTimeout(
-        () => reject(new Error(`it showed no picture within ${VIDEO_FIRST_FRAME_TIMEOUT_MS / 1000} seconds`)),
+        () =>
+          reject(
+            new Error(`it showed no picture within ${VIDEO_FIRST_FRAME_TIMEOUT_MS / 1000} seconds`),
+          ),
         VIDEO_FIRST_FRAME_TIMEOUT_MS,
       );
       video.addEventListener("loadeddata", () => (clearTimeout(timer), resolve()), { once: true });
@@ -172,7 +196,9 @@ async function firstFrame(file: Blob): Promise<{ blob: Blob; width: number; heig
         "error",
         () => {
           clearTimeout(timer);
-          const detail = video.error ? ` (${video.error.code}${video.error.message ? `: ${video.error.message}` : ""})` : "";
+          const detail = video.error
+            ? ` (${video.error.code}${video.error.message ? `: ${video.error.message}` : ""})`
+            : "";
           reject(new Error(`this window can't decode it${detail}`));
         },
         { once: true },
@@ -195,7 +221,9 @@ async function firstFrame(file: Blob): Promise<{ blob: Blob; width: number; heig
     const context = canvas.getContext("2d");
     if (!context) throw new Error("this window couldn't draw its first frame");
     context.drawImage(video, 0, 0, size.width, size.height);
-    const blob = await new Promise<Blob | null>((resolve) => canvas.toBlob(resolve, "image/jpeg", WALLPAPER_QUALITY));
+    const blob = await new Promise<Blob | null>((resolve) =>
+      canvas.toBlob(resolve, "image/jpeg", WALLPAPER_QUALITY),
+    );
     if (!blob) throw new Error("this window couldn't encode its first frame");
     return { blob, width: size.width, height: size.height };
   } finally {
@@ -252,7 +280,9 @@ async function withStore<T>(
       // cannot hold); the transaction's is often null by the time it aborts.
       const cause = (fallback: string) => {
         const error = request.error ?? transaction.error;
-        return error ? new Error(`${fallback} (${error.name}${error.message ? `: ${error.message}` : ""})`) : new Error(fallback);
+        return error
+          ? new Error(`${fallback} (${error.name}${error.message ? `: ${error.message}` : ""})`)
+          : new Error(fallback);
       };
       transaction.oncomplete = () => resolve(value);
       transaction.onerror = () => reject(cause("IndexedDB refused the change."));
@@ -269,12 +299,16 @@ export function isStored(value: unknown): value is StoredWallpaper {
   const record = value as Record<string, unknown>;
   return (
     (record.blob instanceof Blob ||
-      (record.blob instanceof ArrayBuffer && typeof record.blobType === "string" && record.blobType.startsWith("image/"))) &&
+      (record.blob instanceof ArrayBuffer &&
+        typeof record.blobType === "string" &&
+        record.blobType.startsWith("image/"))) &&
     typeof record.name === "string" &&
     typeof record.width === "number" &&
     typeof record.height === "number" &&
     (record.video === undefined ||
-      (record.video instanceof ArrayBuffer && typeof record.videoType === "string" && record.videoType.startsWith("video/")))
+      (record.video instanceof ArrayBuffer &&
+        typeof record.videoType === "string" &&
+        record.videoType.startsWith("video/")))
   );
 }
 
@@ -296,7 +330,9 @@ function publish(stored: StoredWallpaper | null): void {
   currentUrl = URL.createObjectURL(
     stored.blob instanceof Blob ? stored.blob : new Blob([stored.blob], { type: stored.blobType }),
   );
-  currentVideoUrl = stored.video ? URL.createObjectURL(new Blob([stored.video], { type: stored.videoType })) : null;
+  currentVideoUrl = stored.video
+    ? URL.createObjectURL(new Blob([stored.video], { type: stored.videoType }))
+    : null;
   state.set({
     status: "ready",
     url: currentUrl,
@@ -328,11 +364,14 @@ export function loadWallpaper(): Promise<void> {
 }
 
 /** The custom wallpaper as it stands. Starts the load on first subscription. */
-export const customWallpaper: Readable<WallpaperState> = readable<WallpaperState>({ status: "loading" }, (set) => {
-  const stop = state.subscribe(set);
-  void loadWallpaper();
-  return stop;
-});
+export const customWallpaper: Readable<WallpaperState> = readable<WallpaperState>(
+  { status: "loading" },
+  (set) => {
+    const stop = state.subscribe(set);
+    void loadWallpaper();
+    return stop;
+  },
+);
 
 /**
  * Re-encodes and stores `file`, then publishes it. Resolves with a refusal the

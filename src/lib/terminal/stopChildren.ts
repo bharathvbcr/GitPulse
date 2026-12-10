@@ -6,7 +6,10 @@
 
 const NAMES_SHOWN = 8;
 
-export function stopChildrenQuestion(labels: readonly string[]): { title: string; message: string } {
+export function stopChildrenQuestion(labels: readonly string[]): {
+  title: string;
+  message: string;
+} {
   const count = labels.length;
   const names = labels.map((label) => label.trim() || "Untitled session");
   const shown = names.slice(0, NAMES_SHOWN).join(", ");

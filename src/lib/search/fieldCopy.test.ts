@@ -47,7 +47,9 @@ describe("paletteFieldCopy", () => {
   });
 
   it("drops the shortcut hint below its threshold and keeps it from there up", () => {
-    expect(paletteFieldCopy({ subject: "x", width: FIELD_KEYCAP_MIN_WIDTH - 1 }).showKeycap).toBe(false);
+    expect(paletteFieldCopy({ subject: "x", width: FIELD_KEYCAP_MIN_WIDTH - 1 }).showKeycap).toBe(
+      false,
+    );
     expect(paletteFieldCopy({ subject: "x", width: FIELD_KEYCAP_MIN_WIDTH }).showKeycap).toBe(true);
   });
 
@@ -55,7 +57,9 @@ describe("paletteFieldCopy", () => {
     // The same text that does not fit beside the hint fits once it is gone.
     const text = "Search gitpulse";
     const width = FIELD_KEYCAP_MIN_WIDTH - 1;
-    expect(FIELD_KEYCAP_MIN_WIDTH - FIELD_CHROME_PX - FIELD_KEYCAP_PX).toBeLessThan(text.length * FIELD_CHAR_PX);
+    expect(FIELD_KEYCAP_MIN_WIDTH - FIELD_CHROME_PX - FIELD_KEYCAP_PX).toBeLessThan(
+      text.length * FIELD_CHAR_PX,
+    );
     expect(width - FIELD_CHROME_PX).toBeGreaterThanOrEqual(text.length * FIELD_CHAR_PX);
     expect(paletteFieldCopy({ subject: "gitpulse", width }).placeholder).toBe(text);
   });

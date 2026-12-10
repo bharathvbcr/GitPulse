@@ -259,11 +259,12 @@ export function describeWorkspace(summary: WorkspaceWip): string {
  */
 export function shouldWarnBeforeClosing(summary: WorkspaceWip): boolean {
   return summary.repos.some((repo) =>
-    repo.reasons.some((reason) =>
-      reason.kind === "conflicts" ||
-      reason.kind === "operation" ||
-      reason.kind === "uncommitted" ||
-      reason.kind === "unknown",
+    repo.reasons.some(
+      (reason) =>
+        reason.kind === "conflicts" ||
+        reason.kind === "operation" ||
+        reason.kind === "uncommitted" ||
+        reason.kind === "unknown",
     ),
   );
 }

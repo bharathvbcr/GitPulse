@@ -67,12 +67,18 @@ export function docsRenameHonesty(outcome: DocRenameOutcome | null | undefined):
   }
   if (outcome.failed.length > 0) {
     parts.push(
-      `${outcome.failed.length} note(s) couldn't be rewritten: ${listed(outcome.failed.map((f) => `${f.path} (${f.error})`), "; ")}`,
+      `${outcome.failed.length} note(s) couldn't be rewritten: ${listed(
+        outcome.failed.map((f) => `${f.path} (${f.error})`),
+        "; ",
+      )}`,
     );
   }
   if (outcome.leftBroken.length > 0) {
     parts.push(
-      `${outcome.leftBroken.length} link(s) were left pointing at the old path: ${listed(outcome.leftBroken.map((l) => `${l.source} -> ${l.target}`), ", ")}`,
+      `${outcome.leftBroken.length} link(s) were left pointing at the old path: ${listed(
+        outcome.leftBroken.map((l) => `${l.source} -> ${l.target}`),
+        ", ",
+      )}`,
     );
   }
   if (parts.length === 0) return null;

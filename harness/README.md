@@ -7,7 +7,7 @@
 the assertion itself, and a `stopped(error)` for the outer `catch`.
 
 Pass the assertion as a thunk. Evaluating it at the call site means an assertion
-that *throws* never reaches the helper, so no row is written for it and the
+that _throws_ never reaches the helper, so no row is written for it and the
 verdict names a built-in rather than the check — which is how a null lookup one
 line above an assertion came to report `TypeError` and nothing else. `stopped`
 then writes down where the run ended, because the rows after a throw are absent,
@@ -56,7 +56,7 @@ and neither measures a box.
 
 `#app` is a fixed 1280×820 stage with `overflow:hidden`, so a width probe is
 measuring the component and not the window. The page drives `HealthPanel`
-through six scan fixtures — findings, nothing-found, nothing-*ran*, a saturated
+through six scan fixtures — findings, nothing-found, nothing-_ran_, a saturated
 report, hostile strings, and a failed scan — crossed with the four GitHub alert
 states, and asserts:
 
@@ -238,7 +238,7 @@ things a node test cannot reach:
 - **The rail maps the list actually drawn.** Under a filter the file and the
   drawn list are different lists, and a map of the other one points every mark
   at a row that is not there. The run filters to one band and requires the rail
-  to carry only that tone. It also clicks the rail in the *middle* of the list
+  to carry only that tone. It also clicks the rail in the _middle_ of the list
   and requires the click to land in the middle of the viewport: at the ends,
   centring and top-aligning both clamp to the same place, so that is the one
   position where the rule is visible at all.
@@ -360,8 +360,8 @@ not verify opening a file inside the installed Tauri application.
 every Svelte test in this repo is source-text or `render()` from
 `svelte/server`, and why `effect_update_depth_exceeded` reached a release.
 
-`scripts/effect-loop-contract.test.ts` guards the *shape* statically. This
-harness is how the *behaviour* gets checked, in a real browser with the real
+`scripts/effect-loop-contract.test.ts` guards the _shape_ statically. This
+harness is how the _behaviour_ gets checked, in a real browser with the real
 Svelte client runtime.
 
 ```bash
@@ -402,7 +402,7 @@ presented).
   or mounts no xterm, sets `armed: false`, puts the reason first in
   `otherCrashes` and titles the page `gp-stress FAIL unarmed …`.
 - `tabs`, `cycles`
-- `css=1` — load the real stylesheet, for *looking* at a component instead of
+- `css=1` — load the real stylesheet, for _looking_ at a component instead of
   only stressing it. Off by default: a behaviour run should not depend on
   Tailwind having compiled.
 
@@ -415,9 +415,8 @@ Two rules learned the hard way:
 2. **Run `LoopCanary` first.** It reproduces the defect on purpose, so a clean
    sweep can be told apart from a harness that detects nothing. And pick a
    scenario that can actually arm the bug: StoragePanel's loop needs the effect
-   to *re-run* against a cached measurement, so `mount` reports a false clean
+   to _re-run_ against a cached measurement, so `mount` reports a false clean
    and `switch` is what catches it.
-
 
 ## `settings.html` — the settings page's document-side behaviour
 
@@ -425,7 +424,7 @@ Three of the Settings preferences do not live in a component at all: the accent
 writes an inline `--c-accent` on `<html>`, "reduce motion" stamps `data-motion`,
 and the tab width publishes `--gp-tab-size`. None of that is reachable from
 `environment: "node"` — there is no stylesheet, no cascade and no computed
-style — so the unit tests can only check that the appliers *would* write the
+style — so the unit tests can only check that the appliers _would_ write the
 right thing.
 
 ```bash
@@ -441,7 +440,7 @@ three appliers `App.svelte` runs. `window.__gp` exposes the stores and
 
 - click a swatch, then read `getComputedStyle(document.documentElement)` —
   `--c-accent`, `--accent-color` (the canvas graph's input), `--ring-focus` and
-  `--shadow-glow` must all move together, and the default must *remove* the
+  `--shadow-glow` must all move together, and the default must _remove_ the
   inline property rather than restate it;
 - toggle reduce motion and read `animationName` on a `.gp-view` element;
 - pick a tab width and read `tabSize` on a `<pre>`;
@@ -607,6 +606,7 @@ One idle on-screen pane and five docks, on the real pool and hold of the chosen 
 loss the engine forced, with the pane it hit, and the idle pane's final renderer. Check the machine's load first
 (under 30), and run it with the page otherwise idle and with steady output into the shown dock. `--phases 2:16`
 is a smoke run.
+
 ## Host load: Settings and Health
 
 `harness/settings.html` and `harness/health.html` render the governor's UI

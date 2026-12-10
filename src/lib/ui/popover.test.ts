@@ -86,7 +86,13 @@ describe("popover listener registration", () => {
   it("puts each listener on the phase its job requires", () => {
     const win = fakeWindow();
     const handle = popover(fakeNode(), {
-      dismiss: { pointer: "pointerdown", contextmenu: true, scroll: true, resize: true, escape: "capture" },
+      dismiss: {
+        pointer: "pointerdown",
+        contextmenu: true,
+        scroll: true,
+        resize: true,
+        escape: "capture",
+      },
     });
     // pointerdown and Escape capture so a stopPropagation below cannot
     // suppress dismissal; scroll captures because scroll does not bubble at
@@ -116,7 +122,13 @@ describe("popover listener registration", () => {
     // close, so a leaked listener cannot outlive the panel.
     const win = fakeWindow();
     const handle = popover(fakeNode(), {
-      dismiss: { pointer: "pointerdown", contextmenu: true, scroll: true, resize: true, escape: "bubble" },
+      dismiss: {
+        pointer: "pointerdown",
+        contextmenu: true,
+        scroll: true,
+        resize: true,
+        escape: "bubble",
+      },
     });
     expect(win.listeners).toHaveLength(5);
     handle.destroy();
@@ -204,7 +216,11 @@ describe("popover dismissal", () => {
     const checkbox = { nodeType: 1, tagName: "INPUT", type: "checkbox" };
     const node = fakeNode({ width: 100, height: 50 }, [field, button, checkbox]);
     let active: unknown = field;
-    vi.stubGlobal("document", { get activeElement() { return active; } });
+    vi.stubGlobal("document", {
+      get activeElement() {
+        return active;
+      },
+    });
     const { seen, options } = dismissals({ dismiss: { scroll: true, resize: true } });
     const handle = popover(node, options as PopoverOptions);
     win.dispatch("scroll", { target: { nodeType: 1 } }, true);
@@ -216,7 +232,16 @@ describe("popover dismissal", () => {
       win.dispatch("scroll", { target: { nodeType: 1 } }, true);
       win.dispatch("resize", {});
     }
-    expect(seen).toEqual(["scroll", "resize", "scroll", "resize", "scroll", "resize", "scroll", "resize"]);
+    expect(seen).toEqual([
+      "scroll",
+      "resize",
+      "scroll",
+      "resize",
+      "scroll",
+      "resize",
+      "scroll",
+      "resize",
+    ]);
     handle.destroy();
   });
 
@@ -297,7 +322,11 @@ describe("popover placement", () => {
     fakeWindow({ width: 400, height: 300 });
     const node = fakeNode({ width: 320, height: 240 });
     const handle = popover(node, {
-      anchor: { kind: "element", element: anchorElement({ left: 160, bottom: 40, top: 14 }), gap: 6 },
+      anchor: {
+        kind: "element",
+        element: anchorElement({ left: 160, bottom: 40, top: 14 }),
+        gap: 6,
+      },
       inset: 8,
     });
     expect(Number.parseFloat(node.style.left)).toBeGreaterThanOrEqual(8);
@@ -323,7 +352,12 @@ describe("popover placement", () => {
     fakeWindow();
     const node = fakeNode({ width: 288, height: 220 });
     const handle = popover(node, {
-      anchor: { kind: "element", element: anchorElement({ left: 40, top: 300 }), gap: 6, place: "above" },
+      anchor: {
+        kind: "element",
+        element: anchorElement({ left: 40, top: 300 }),
+        gap: 6,
+        place: "above",
+      },
     });
     expect(node.style).toEqual({ left: "40px", top: "74px" });
     handle.destroy();
@@ -335,7 +369,12 @@ describe("popover placement", () => {
     fakeWindow();
     const node = fakeNode({ width: 288, height: 400 });
     const handle = popover(node, {
-      anchor: { kind: "element", element: anchorElement({ left: 40, top: 100 }), gap: 6, place: "above" },
+      anchor: {
+        kind: "element",
+        element: anchorElement({ left: 40, top: 100 }),
+        gap: 6,
+        place: "above",
+      },
     });
     expect(node.style.top).toBe("0px");
     handle.destroy();
@@ -463,7 +502,12 @@ describe("popover placement", () => {
     fakeWindow();
     const node = fakeNode({ width: 100, height: 50 });
     const handle = popover(node, {
-      anchor: { kind: "element", element: anchorElement({ left: 40, top: 8, bottom: 30 }), gap: 6, align: "end" },
+      anchor: {
+        kind: "element",
+        element: anchorElement({ left: 40, top: 8, bottom: 30 }),
+        gap: 6,
+        align: "end",
+      },
     });
     expect(node.style).toEqual({ left: "40px", top: "36px" });
     handle.destroy();
@@ -475,7 +519,11 @@ describe("popover placement", () => {
     fakeWindow({ width: 1000, height: 800 });
     const node = fakeNode({ width: 200, height: 300 });
     const handle = popover(node, {
-      anchor: { kind: "element", element: anchorElement({ left: 40, top: 700, bottom: 724 }), gap: 6 },
+      anchor: {
+        kind: "element",
+        element: anchorElement({ left: 40, top: 700, bottom: 724 }),
+        gap: 6,
+      },
       inset: 8,
     });
     expect(node.style).toEqual({ left: "40px", top: "394px" });
@@ -502,7 +550,11 @@ describe("popover placement", () => {
     fakeWindow({ width: 1000, height: 400 });
     const node = fakeNode({ width: 200, height: 300 });
     const handle = popover(node, {
-      anchor: { kind: "element", element: anchorElement({ left: 40, top: 180, bottom: 204 }), gap: 6 },
+      anchor: {
+        kind: "element",
+        element: anchorElement({ left: 40, top: 180, bottom: 204 }),
+        gap: 6,
+      },
       inset: 8,
     });
     // Below was asked for and does not fit; above does not fit either. The
@@ -569,7 +621,10 @@ describe("restoreFocusTo", () => {
 describe("popover outside a browser", () => {
   it("is inert under SSR instead of throwing", () => {
     vi.stubGlobal("window", undefined);
-    const handle = popover(fakeNode(), { anchor: { kind: "point", x: 1, y: 2 }, dismiss: { resize: true } });
+    const handle = popover(fakeNode(), {
+      anchor: { kind: "point", x: 1, y: 2 },
+      dismiss: { resize: true },
+    });
     expect(() => handle.update({})).not.toThrow();
     expect(() => handle.destroy()).not.toThrow();
   });

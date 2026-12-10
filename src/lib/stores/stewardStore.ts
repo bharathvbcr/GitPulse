@@ -53,8 +53,7 @@ export function isMasterStewardEnabled(
 ): boolean {
   if (typeof envForced === "boolean") return envForced;
   return (
-    settings.enabled ||
-    Object.values(settings.repositories).some((ov) => ov?.enabled === true)
+    settings.enabled || Object.values(settings.repositories).some((ov) => ov?.enabled === true)
   );
 }
 
@@ -85,7 +84,7 @@ function mergeIncomingStewardStatus(
   preserveRepoContext: boolean,
 ): ManviStewardStatus {
   const repoCommonDir = preserveRepoContext
-    ? incoming.repo_common_dir ?? prev.repo_common_dir
+    ? (incoming.repo_common_dir ?? prev.repo_common_dir)
     : incoming.repo_common_dir;
   const effective = resolveEffectiveStewardPolicy(
     incoming.settings,
@@ -96,8 +95,7 @@ function mergeIncomingStewardStatus(
     ...incoming,
     repo_common_dir: repoCommonDir,
     effective,
-    next_check_ms:
-      repoCommonDir !== null && !effective.enabled ? null : incoming.next_check_ms,
+    next_check_ms: repoCommonDir !== null && !effective.enabled ? null : incoming.next_check_ms,
   };
 }
 

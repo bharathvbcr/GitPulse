@@ -1,10 +1,5 @@
 import { describe, expect, it } from "vitest";
-import {
-  dedupePreserveOrder,
-  eachKeysAreUnique,
-  keyedList,
-  uniqueKeyAllocator,
-} from "./eachKeys";
+import { dedupePreserveOrder, eachKeysAreUnique, keyedList, uniqueKeyAllocator } from "./eachKeys";
 
 describe("uniqueKeyAllocator", () => {
   it.each([
@@ -51,10 +46,7 @@ describe("dedupePreserveOrder", () => {
 
 describe("keyedList", () => {
   it("makes Svelte-safe keys when the source repeats an id", () => {
-    const rows = keyedList(
-      ["x.rs::f", "y.rs::g", "x.rs::f"],
-      (id) => id,
-    );
+    const rows = keyedList(["x.rs::f", "y.rs::g", "x.rs::f"], (id) => id);
     expect(rows.map((r) => r.key)).toEqual(["x.rs::f", "y.rs::g", "x.rs::f#1"]);
     expect(eachKeysAreUnique(rows, (r) => r.key)).toBe(true);
   });

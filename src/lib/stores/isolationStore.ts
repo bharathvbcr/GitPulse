@@ -84,7 +84,6 @@ export function resetIsolationStore(): void {
   store.set(INITIAL_STATE);
 }
 
-
 export async function loadIsolationState(repoPath?: string | null): Promise<void> {
   if (!isTauri()) return;
   store.update((s) => ({ ...s, loading: true, error: null }));
@@ -217,7 +216,9 @@ export async function auditDevcontainer(
   }
 }
 
-export async function reconcileContainerLanes(confirmEmpty = false): Promise<ReconcileReport | null> {
+export async function reconcileContainerLanes(
+  confirmEmpty = false,
+): Promise<ReconcileReport | null> {
   if (!isTauri()) return null;
   store.update((s) => ({ ...s, error: null }));
   try {

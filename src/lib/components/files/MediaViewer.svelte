@@ -1,11 +1,6 @@
 <script lang="ts">
   import { untrack } from "svelte";
-  import {
-    Image as ImageIcon,
-    Binary,
-    Maximize2,
-    ExternalLink,
-  } from "@lucide/svelte";
+  import { Image as ImageIcon, Binary, Maximize2, ExternalLink } from "@lucide/svelte";
   import { openInDefaultApp } from "../../desktop/openInShell";
   import { repoStore } from "../../stores/repoStore";
   import type { LineEnding } from "../../files/types";
@@ -77,8 +72,8 @@
   );
   let isMarkdown = $derived(
     filePath.toLowerCase().endsWith(".md") ||
-    filePath.toLowerCase().endsWith(".markdown") ||
-    filePath.toLowerCase().endsWith(".mdx")
+      filePath.toLowerCase().endsWith(".markdown") ||
+      filePath.toLowerCase().endsWith(".mdx"),
   );
   let isHtml = $derived(!blob.is_binary && isHtmlFile(filePath));
 

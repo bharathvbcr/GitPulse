@@ -52,7 +52,8 @@ export function parseQuestions(input: Record<string, unknown>): AskQuestion[] | 
       for (const o of q.options) {
         if (typeof o !== "object" || o === null) continue;
         const label = text((o as Record<string, unknown>).label).trim();
-        if (label) options.push({ label, description: text((o as Record<string, unknown>).description) });
+        if (label)
+          options.push({ label, description: text((o as Record<string, unknown>).description) });
       }
     }
     out.push({ question, header: text(q.header), options, multiSelect: q.multiSelect === true });
@@ -116,7 +117,8 @@ export interface GivenAnswer {
 export function answersFromResult(result: string): GivenAnswer[] | null {
   const out: GivenAnswer[] = [];
   const pattern = /"([^"]+)"="([^"]*)"/g;
-  for (let m = pattern.exec(result); m; m = pattern.exec(result)) out.push({ question: m[1]!, answer: m[2]! });
+  for (let m = pattern.exec(result); m; m = pattern.exec(result))
+    out.push({ question: m[1]!, answer: m[2]! });
   return out.length ? out : null;
 }
 

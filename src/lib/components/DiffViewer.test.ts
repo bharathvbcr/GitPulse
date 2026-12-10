@@ -9,7 +9,7 @@ import { expandDiffLinesWithContext } from "./DiffViewer.svelte";
 
 const source = readFileSync(
   join(dirname(fileURLToPath(import.meta.url)), "DiffViewer.svelte"),
-  "utf8"
+  "utf8",
 );
 
 /**
@@ -31,22 +31,34 @@ describe("DiffViewer source contracts", () => {
     const reads = source.split('invoke<FileBlob>("cmd_get_file_blob", {').slice(1);
     expect(reads.length).toBe(1);
     // Each read's argument object ends at the first `});` after it opens.
-    for (const read of reads) expect(read.slice(0, read.indexOf("});"))).toContain("withDigest: false");
+    for (const read of reads)
+      expect(read.slice(0, read.indexOf("});"))).toContain("withDigest: false");
     expect(source.split("readImageSide(").length - 1).toBe(3); // the definition and the two sides
   });
 
   it("reads the two image sides separately, so one failing does not discard the other", () => {
-    const load = source.slice(source.indexOf("async function loadImageBlobs"), source.indexOf("function retryImage"));
+    const load = source.slice(
+      source.indexOf("async function loadImageBlobs"),
+      source.indexOf("function retryImage"),
+    );
     expect(load).toContain("Promise.all");
     // The outer catch that nulled both sides is gone; a throw is caught per side.
     expect(load).not.toContain("catch");
-    expect(source.slice(source.indexOf("async function readImageSide"), source.indexOf("async function loadImageBlobs"))).toContain("catch");
+    expect(
+      source.slice(
+        source.indexOf("async function readImageSide"),
+        source.indexOf("async function loadImageBlobs"),
+      ),
+    ).toContain("catch");
   });
 
   it("keeps the window key handler from taking another control's Enter and Escape", () => {
     // What a key does to a focused button is a rendered fact (harness/diff.html
     // dispatches it); these pin the structure that makes it true.
-    const handler = source.slice(source.indexOf("function onWindowKeydown"), source.indexOf("Switches the diff to another commit"));
+    const handler = source.slice(
+      source.indexOf("function onWindowKeydown"),
+      source.indexOf("Switches the diff to another commit"),
+    );
     expect(handler.slice(0, 400)).toContain("if (event.defaultPrevented) return;");
     // Enter that is not in the find box belongs to a control unless it is on the diff body.
     expect(handler).not.toMatch(/searchOpen && !typing && event\.key === "Enter"/);
@@ -55,7 +67,10 @@ describe("DiffViewer source contracts", () => {
     // handles them on its own input and marks them handled, so the window
     // rule above (which returns on defaultPrevented) never sees them.
     expect(source).toContain("<FindField");
-    const field = readFileSync(join(dirname(fileURLToPath(import.meta.url)), "FindField.svelte"), "utf8");
+    const field = readFileSync(
+      join(dirname(fileURLToPath(import.meta.url)), "FindField.svelte"),
+      "utf8",
+    );
     const keys = field.slice(field.indexOf("function onkeydown"), field.indexOf("</script>"));
     expect(keys).toContain('event.key === "Enter"');
     expect(keys).toContain('event.key === "Escape"');
@@ -64,7 +79,10 @@ describe("DiffViewer source contracts", () => {
   });
 
   it("says a copied patch is partial when the backend cut the diff", () => {
-    const copy = source.slice(source.indexOf("async function copyPatch"), source.indexOf("let selectedGraphRow"));
+    const copy = source.slice(
+      source.indexOf("async function copyPatch"),
+      source.indexOf("let selectedGraphRow"),
+    );
     expect(copy).toContain("if (cutByBackend) toastStore.warning(");
     // A renderer cut does not shorten `selectedDiff`, so it must not rename the button.
     expect(source).toContain('cutByBackend ? "Copy partial patch" : "Copy patch"');
@@ -103,7 +121,7 @@ describe("DiffViewer source contracts", () => {
     // A scroll frame must not re-parse the diff or re-tokenize a visible line;
     // a render check sees the same rows either way and cannot tell.
     expect(source).toContain("const parseCache = createParseCache();");
-    expect(source).not.toContain("parseUnifiedDiff($repoStore.selectedDiff || \"\")");
+    expect(source).not.toContain('parseUnifiedDiff($repoStore.selectedDiff || "")');
     expect(source).toContain("const spanCache = new WeakMap<");
   });
 
@@ -121,7 +139,10 @@ describe("DiffViewer source contracts", () => {
       const start = source.lastIndexOf("$effect(() => {", at);
       const end = source.indexOf("\n  });\n", at);
       expect(start).toBeGreaterThan(-1);
-      expect(source.slice(start, end), `the effect around ${marker} reads $repoStore`).not.toContain("$repoStore");
+      expect(
+        source.slice(start, end),
+        `the effect around ${marker} reads $repoStore`,
+      ).not.toContain("$repoStore");
     }
   });
 
@@ -145,7 +166,19 @@ describe("DiffViewer source contracts", () => {
     const fileLines = new Map<string, readonly string[]>([
       [
         "a.ts",
-        ["line1", "line2", "line3", "line4", "line5", "line6", "line7", "line8", "line9", "line10", "line11"],
+        [
+          "line1",
+          "line2",
+          "line3",
+          "line4",
+          "line5",
+          "line6",
+          "line7",
+          "line8",
+          "line9",
+          "line10",
+          "line11",
+        ],
       ],
     ]);
     const expanded = expandDiffLinesWithContext(
@@ -162,7 +195,9 @@ describe("DiffViewer source contracts", () => {
     expect(newNos).toEqual([2, 3, 4, 5, 6, 7, 8, 9, 10, 11]);
 
     // Verify rewritten @@ header counts match expanded hunk rows for Stage Hunk.
-    const firstHdrIdx = expanded.lines.findIndex((l) => l.type === "hdr" && l.content.startsWith("@@"));
+    const firstHdrIdx = expanded.lines.findIndex(
+      (l) => l.type === "hdr" && l.content.startsWith("@@"),
+    );
     const firstHdr = expanded.lines[firstHdrIdx];
     expect(firstHdr.content).toBe("@@ -2,4 +2,4 @@ function demo()");
     expect(expanded.hunkMetaByHeaderLine.get(firstHdr)?.canExpandAbove).toBe(1);

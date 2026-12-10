@@ -18,7 +18,10 @@ import { nativeTabMenuId, REGISTERED_VIEWS } from "../src/lib/views/viewRegistry
  * cannot be missed", but nothing called it: the Rust ids are hand-written
  * constants. This asserts the correspondence the helper implied.
  */
-const actions = readFileSync(new URL("../src-tauri/src/desktop/actions.rs", import.meta.url), "utf8");
+const actions = readFileSync(
+  new URL("../src-tauri/src/desktop/actions.rs", import.meta.url),
+  "utf8",
+);
 const menu = readFileSync(new URL("../src-tauri/src/desktop/menu.rs", import.meta.url), "utf8");
 
 /**
@@ -34,8 +37,10 @@ const MENU_VIEWS = REGISTERED_VIEWS;
 
 describe("native section menus match the frontend registry", () => {
   it("lists every destination exactly once, with the same label", () => {
-    const entries = [...actions.matchAll(/\("(section:[^\"]+)", "([^\"]+)"\)/g)]
-      .map((match) => [match[1], match[2]]);
+    const entries = [...actions.matchAll(/\("(section:[^\"]+)", "([^\"]+)"\)/g)].map((match) => [
+      match[1],
+      match[2],
+    ]);
     const expected = REGISTERED_VIEWS.flatMap((view) =>
       (view.sections ?? []).map((section) => [`section:${view.id}:${section.id}`, section.label]),
     );
@@ -52,8 +57,19 @@ describe("native section menus match the frontend registry", () => {
   });
 
   it("exposes all Help and zoom actions in the built menu", () => {
-    for (const name of ["SHORTCUTS", "DIAGNOSTICS", "DOCUMENTATION", "RELEASE_NOTES",
-      "REPORT_ISSUE", "SETUP_TOOLS", "WALKTHROUGH", "PERMISSIONS", "ZOOM_IN", "ZOOM_OUT", "RESET_ZOOM"]) {
+    for (const name of [
+      "SHORTCUTS",
+      "DIAGNOSTICS",
+      "DOCUMENTATION",
+      "RELEASE_NOTES",
+      "REPORT_ISSUE",
+      "SETUP_TOOLS",
+      "WALKTHROUGH",
+      "PERMISSIONS",
+      "ZOOM_IN",
+      "ZOOM_OUT",
+      "RESET_ZOOM",
+    ]) {
       expect(menu).toContain(`actions::${name}`);
       expect(actions).toContain(`${name} => Self::`);
     }
@@ -97,9 +113,7 @@ describe("every actionable native id has a frontend handler", () => {
   const rustIds = [...actions.matchAll(/pub const [A-Z0-9_]+: &str = "([a-z0-9-]+)"/g)].map(
     (m) => m[1],
   );
-  const handled = new Set(
-    [...dispatcher.matchAll(/case "([a-z0-9-]+)":/g)].map((m) => m[1]),
-  );
+  const handled = new Set([...dispatcher.matchAll(/case "([a-z0-9-]+)":/g)].map((m) => m[1]));
   const viewIds = new Set(REGISTERED_VIEWS.map((view) => nativeTabMenuId(view.id)));
 
   /**
@@ -115,9 +129,7 @@ describe("every actionable native id has a frontend handler", () => {
   });
 
   it("leaves no clickable id without a handler", () => {
-    const orphans = rustIds.filter(
-      (id) => !handled.has(id) && !viewIds.has(id) && !INERT.has(id),
-    );
+    const orphans = rustIds.filter((id) => !handled.has(id) && !viewIds.has(id) && !INERT.has(id));
     expect(orphans).toEqual([]);
   });
 
@@ -130,7 +142,6 @@ describe("every actionable native id has a frontend handler", () => {
     }
   });
 });
-
 
 /**
  * No two native menu items may claim the same accelerator.
@@ -227,7 +238,9 @@ function declaredAccelerators(): Accelerator[] {
   // digits were outside this collision check until the tables were added here.
   // A table's platform is its name: `…_MACOS` and `…_OTHER` are both compiled
   // and one is chosen by `cfg!` at runtime, so no `#[cfg]` marks them.
-  for (const table of source.matchAll(/const\s+(\w+_BINDINGS\w*)\s*:[^=]*=\s*&\[([\s\S]*?)\n\];/g)) {
+  for (const table of source.matchAll(
+    /const\s+(\w+_BINDINGS\w*)\s*:[^=]*=\s*&\[([\s\S]*?)\n\];/g,
+  )) {
     const bucket: CfgBucket = table[1].endsWith("_MACOS")
       ? "macos"
       : table[1].endsWith("_OTHER")
@@ -283,7 +296,8 @@ describe("no two native menu items claim the same accelerator", () => {
   });
 
   it("sees the repository-tab and per-host view digits in the tables", () => {
-    const byBucket = (bucket: CfgBucket) => accelerators.filter((a) => a.bucket === bucket).map((a) => a.value);
+    const byBucket = (bucket: CfgBucket) =>
+      accelerators.filter((a) => a.bucket === bucket).map((a) => a.value);
     for (const digit of [1, 2, 3, 4, 5, 6, 7, 8, 9]) {
       expect(byBucket("always"), `repository tab ${digit}`).toContain(`CmdOrCtrl+${digit}`);
     }
@@ -315,7 +329,10 @@ describe("no two native menu items claim the same accelerator", () => {
       for (const { value, bucket } of accelerators) {
         if (bucket === (macos ? "not-macos" : "macos")) continue;
         const chord = resolve(value, macos);
-        expect(seen.get(chord), `${value} and ${seen.get(chord)} are one chord (macOS: ${macos})`).toBeUndefined();
+        expect(
+          seen.get(chord),
+          `${value} and ${seen.get(chord)} are one chord (macOS: ${macos})`,
+        ).toBeUndefined();
         seen.set(chord, value);
       }
     }

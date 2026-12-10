@@ -123,9 +123,7 @@ describe("app.css mirrors every reduced-motion rule onto the attribute", () => {
       const mirrored = selector
         .split(",")
         .map((branch) =>
-          branch
-            .trim()
-            .replace(/^html(\.macos)?/, `html$1[${MOTION_ATTRIBUTE}="${REDUCED}"]`),
+          branch.trim().replace(/^html(\.macos)?/, `html$1[${MOTION_ATTRIBUTE}="${REDUCED}"]`),
         )
         .join(", ");
       expect(mirrored, `not anchored on html: ${selector}`).not.toBe(selector);
@@ -140,8 +138,6 @@ describe("app.css mirrors every reduced-motion rule onto the attribute", () => {
     const noPreference = css.slice(css.indexOf("@media (prefers-reduced-motion: no-preference)"));
     expect(noPreference).toContain(`html:not([${MOTION_ATTRIBUTE}="${REDUCED}"]) .gp-view`);
     expect(noPreference).toContain(`html:not([${MOTION_ATTRIBUTE}="${REDUCED}"]) .gp-pop`);
-    expect(noPreference).toContain(
-      `html:not([${MOTION_ATTRIBUTE}="${REDUCED}"]) .gp-overlay`,
-    );
+    expect(noPreference).toContain(`html:not([${MOTION_ATTRIBUTE}="${REDUCED}"]) .gp-overlay`);
   });
 });

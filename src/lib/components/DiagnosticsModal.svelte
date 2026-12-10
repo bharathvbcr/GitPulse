@@ -1,6 +1,14 @@
 <script module lang="ts">
-  import type { DaemonStatus, Degraded, PersistedLog as PersistedLogShape } from "../diagnostics/types";
-  import type { DiagnosticEntry, DiagnosticGroup, DiagnosticSeverity } from "../diagnostics/diagnostics";
+  import type {
+    DaemonStatus,
+    Degraded,
+    PersistedLog as PersistedLogShape,
+  } from "../diagnostics/types";
+  import type {
+    DiagnosticEntry,
+    DiagnosticGroup,
+    DiagnosticSeverity,
+  } from "../diagnostics/diagnostics";
 
   export type BackendDiagnosticStatus =
     | "idle"

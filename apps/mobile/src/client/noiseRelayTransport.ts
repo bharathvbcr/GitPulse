@@ -1,12 +1,6 @@
-import {
-  WaylodeCrypto,
-  assertNoRawKeyMaterial,
-} from "@waylode/crypto";
+import { WaylodeCrypto, assertNoRawKeyMaterial } from "@waylode/crypto";
 import type { OuterFrame, SignedRevocationList } from "../protocol/types";
-import type {
-  ControlPlaneTransport,
-  EncryptedTunnelSocket,
-} from "./ControlPlaneClient";
+import type { ControlPlaneTransport, EncryptedTunnelSocket } from "./ControlPlaneClient";
 
 const LOOPBACK_HOSTS = new Set(["127.0.0.1", "localhost", "[::1]", "::1"]);
 
@@ -47,10 +41,7 @@ export interface NoiseRelayTransportOptions {
   readonly getDeviceId: () => string;
   readonly getPairedHost: () => PairedRelayHost | null;
   readonly getHostEpoch: () => number;
-  readonly createRawSocket?: (
-    url: string,
-    headers: Record<string, string>,
-  ) => RawCarrierSocketLike;
+  readonly createRawSocket?: (url: string, headers: Record<string, string>) => RawCarrierSocketLike;
   readonly fetchImpl?: RelayFetchImpl;
   readonly crypto?: NoiseRelayCryptoFacade;
   readonly now?: () => number;
@@ -178,13 +169,15 @@ function defaultCreateRawSocket(
   headers: Record<string, string>,
 ): RawCarrierSocketLike {
   assertSecureRelayUrl(url);
-  const RnWs = (globalThis as unknown as {
-    WebSocket?: new (
-      u: string,
-      protocols?: string | string[],
-      options?: { headers?: Record<string, string> },
-    ) => RawCarrierSocketLike;
-  }).WebSocket;
+  const RnWs = (
+    globalThis as unknown as {
+      WebSocket?: new (
+        u: string,
+        protocols?: string | string[],
+        options?: { headers?: Record<string, string> },
+      ) => RawCarrierSocketLike;
+    }
+  ).WebSocket;
   if (!RnWs) {
     throw new Error("WebSocket carrier unavailable in current runtime.");
   }
@@ -327,7 +320,10 @@ export function createNoiseRelayTransport(
     protocol: "noise_ik_gptf_v1",
     fetchJson,
 
-    connectEncrypted(urlOrUri: string, extraHeaders?: Record<string, string>): EncryptedTunnelSocket {
+    connectEncrypted(
+      urlOrUri: string,
+      extraHeaders?: Record<string, string>,
+    ): EncryptedTunnelSocket {
       let openHandler: (() => void) | null = null;
       let messageHandler: ((event: { data: string }) => void) | null = null;
       let closeHandler: ((event: { code: number; reason?: string }) => void) | null = null;

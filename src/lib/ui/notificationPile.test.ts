@@ -1,9 +1,21 @@
 import { describe, expect, it } from "vitest";
-import { buriedUnread, focusStayedInside, notificationPile, pileToggleLabel } from "./notificationPile";
+import {
+  buriedUnread,
+  focusStayedInside,
+  notificationPile,
+  pileToggleLabel,
+} from "./notificationPile";
 
 describe("notification pile", () => {
   it("draws nothing for an empty or unusable count", () => {
-    for (const count of [0, -1, -0.5, Number.NaN, Number.POSITIVE_INFINITY, Number.NEGATIVE_INFINITY]) {
+    for (const count of [
+      0,
+      -1,
+      -0.5,
+      Number.NaN,
+      Number.POSITIVE_INFINITY,
+      Number.NEGATIVE_INFINITY,
+    ]) {
       expect(notificationPile(count, false)).toEqual({ shown: 0, peeks: 0 });
       expect(notificationPile(count, true)).toEqual({ shown: 0, peeks: 0 });
     }

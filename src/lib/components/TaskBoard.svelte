@@ -5,7 +5,40 @@
   import { createResizeObservation } from "../dom/observeResize";
   import { onMount, tick, untrack } from "svelte";
   import { invoke } from "../ipc/invoke";
-  import { AlertTriangle, Archive, ArrowDownWideNarrow, ArrowUpDown, Bot, Check, CircleAlert, CircleQuestionMark, ListFilter, ChevronDown, ChevronRight, ChevronUp, Clipboard, CornerDownRight, Ellipsis, Eye, EyeOff, FolderSync, Import, Inbox, LayoutGrid, List, Merge, PanelLeft, Plus, RefreshCw, Search, Sparkles, SquarePen, Trash2, Undo2, X } from "@lucide/svelte";
+  import {
+    AlertTriangle,
+    Archive,
+    ArrowDownWideNarrow,
+    ArrowUpDown,
+    Bot,
+    Check,
+    CircleAlert,
+    CircleQuestionMark,
+    ListFilter,
+    ChevronDown,
+    ChevronRight,
+    ChevronUp,
+    Clipboard,
+    CornerDownRight,
+    Ellipsis,
+    Eye,
+    EyeOff,
+    FolderSync,
+    Import,
+    Inbox,
+    LayoutGrid,
+    List,
+    Merge,
+    PanelLeft,
+    Plus,
+    RefreshCw,
+    Search,
+    Sparkles,
+    SquarePen,
+    Trash2,
+    Undo2,
+    X,
+  } from "@lucide/svelte";
   import { isMacOS } from "../platform";
   import { createListenerTracker } from "../dom/listenerTracker";
   import { createAdaptiveTimer } from "../runtime/adaptiveTimer";
@@ -17,48 +50,226 @@
   import { portal } from "../dom/portal";
   import { LAYERS } from "../ui/layers";
   import { popover, restoreFocusTo, popoverExit } from "../ui/popover";
-  import { MAX_COLUMN_PAGES, fillColumns, readOn, readToEnd, reloadPaged, reloadSize, samePage, sameRecords } from "../workbench/boardPaging";
-  import { createLiveLoader, createLiveReturn, liveOnScreen, LIVE_MIN_GAP_MS, LIVE_RETRY_MAX_MS } from "../workbench/liveLoader";
-  import { createBusyGrace } from "../workbench/busyGrace";
-  import { cardFace, dragExceeded, grabPoint, type GrabPoint, insertIndexFromY, insertionNeighbors, insertionPosition, neighborStatus, parseColumnStatus, shouldCommitMove } from "../workbench/boardDrag";
   import {
-    explainError, getTask, getTaskBrief, getWorkspace, listAttention, listRepositories, listTasks, listWorkspaces, newID, organizeTasks, putTask, registerRepository, restoreDeletedTask, suggestTasks, WorkbenchError,
-    NAVIGATOR_PAGE_SIZE, STATUSES, subscribeWorkbenchChanges, STATUS_LABELS, TASK_PAGE_SIZE, taskDraft, taskWrite,
-    type Page, type Repository, type Scope, type Task, type TaskCard, type TaskDraft, type TaskListFilter, type TaskOrganization, type TaskStatus, type TaskSuggestions, type Workspace, type WorkspaceCard,
+    MAX_COLUMN_PAGES,
+    fillColumns,
+    readOn,
+    readToEnd,
+    reloadPaged,
+    reloadSize,
+    samePage,
+    sameRecords,
+  } from "../workbench/boardPaging";
+  import {
+    createLiveLoader,
+    createLiveReturn,
+    liveOnScreen,
+    LIVE_MIN_GAP_MS,
+    LIVE_RETRY_MAX_MS,
+  } from "../workbench/liveLoader";
+  import { createBusyGrace } from "../workbench/busyGrace";
+  import {
+    cardFace,
+    dragExceeded,
+    grabPoint,
+    type GrabPoint,
+    insertIndexFromY,
+    insertionNeighbors,
+    insertionPosition,
+    neighborStatus,
+    parseColumnStatus,
+    shouldCommitMove,
+  } from "../workbench/boardDrag";
+  import {
+    explainError,
+    getTask,
+    getTaskBrief,
+    getWorkspace,
+    listAttention,
+    listRepositories,
+    listTasks,
+    listWorkspaces,
+    newID,
+    organizeTasks,
+    putTask,
+    registerRepository,
+    restoreDeletedTask,
+    suggestTasks,
+    WorkbenchError,
+    NAVIGATOR_PAGE_SIZE,
+    STATUSES,
+    subscribeWorkbenchChanges,
+    STATUS_LABELS,
+    TASK_PAGE_SIZE,
+    taskDraft,
+    taskWrite,
+    type Page,
+    type Repository,
+    type Scope,
+    type Task,
+    type TaskCard,
+    type TaskDraft,
+    type TaskListFilter,
+    type TaskOrganization,
+    type TaskStatus,
+    type TaskSuggestions,
+    type Workspace,
+    type WorkspaceCard,
   } from "../workbench/client";
-  import { addableOpenTabs, attachRepositories, openAddActionLabel, openMembershipCandidates, pickerSelectionIds } from "../workbench/openMembership";
+  import {
+    addableOpenTabs,
+    attachRepositories,
+    openAddActionLabel,
+    openMembershipCandidates,
+    pickerSelectionIds,
+  } from "../workbench/openMembership";
   import { quickAddRefusal, taskCreation } from "../workbench/taskCreation";
-  import { checkoutFlag, defaultRelinkIO, readCheckouts, relinkCheckout, type CheckoutHealth, type RelinkOutcome } from "../workbench/repositoryRelink";
+  import {
+    checkoutFlag,
+    defaultRelinkIO,
+    readCheckouts,
+    relinkCheckout,
+    type CheckoutHealth,
+    type RelinkOutcome,
+  } from "../workbench/repositoryRelink";
   import { resolveGitRoot } from "../desktop/nativeShell";
   import { applyMove, moveWrites, navigatorOrder } from "../workbench/workspaceOrder";
   import { importSummary, importTabGroups, tabGroups } from "../workbench/workspaceImport";
-  import { DEFAULT_TASK_REPOSITORY_SORT, TASK_REPOSITORY_SORTS, TASK_REPOSITORY_SORT_LABELS, sortNavigatorRepositories, type TaskRepositorySort, workspaceMembershipLabel } from "../workbench/taskRepositories";
-  import { hiddenByRepository, hiddenRepositoryNote, hiddenRepositoryPhrase, hidesRepositories } from "../workbench/taskHiddenRepositories";
-  import { cardsById, contextMenuAnchor, duplicateTitle, flattenVisibleIds, isContextMenuKey, rangeSelect, taskMenuItems, toggleSelection, type TaskMenuItem } from "../workbench/taskMenu";
-  import { checkoutCandidates, handoffFromTarget, type HandoffSettings } from "../workbench/taskHandoff";
-  import { linkTaskToIssue, MAX_TASK_ISSUE_BATCH, prepareTaskIssues, runTaskIssues, summarizeTaskIssues, taskIssuesConfirmation, type TaskIssueResult, type TaskIssueTarget } from "../workbench/taskIssue";
+  import {
+    DEFAULT_TASK_REPOSITORY_SORT,
+    TASK_REPOSITORY_SORTS,
+    TASK_REPOSITORY_SORT_LABELS,
+    sortNavigatorRepositories,
+    type TaskRepositorySort,
+    workspaceMembershipLabel,
+  } from "../workbench/taskRepositories";
+  import {
+    hiddenByRepository,
+    hiddenRepositoryNote,
+    hiddenRepositoryPhrase,
+    hidesRepositories,
+  } from "../workbench/taskHiddenRepositories";
+  import {
+    cardsById,
+    contextMenuAnchor,
+    duplicateTitle,
+    flattenVisibleIds,
+    isContextMenuKey,
+    rangeSelect,
+    taskMenuItems,
+    toggleSelection,
+    type TaskMenuItem,
+  } from "../workbench/taskMenu";
+  import {
+    checkoutCandidates,
+    handoffFromTarget,
+    type HandoffSettings,
+  } from "../workbench/taskHandoff";
+  import {
+    linkTaskToIssue,
+    MAX_TASK_ISSUE_BATCH,
+    prepareTaskIssues,
+    runTaskIssues,
+    summarizeTaskIssues,
+    taskIssuesConfirmation,
+    type TaskIssueResult,
+    type TaskIssueTarget,
+  } from "../workbench/taskIssue";
   import { askConfirm } from "../stores/modalStore";
   import { openExternal } from "../desktop/openExternal";
-  import { cardMatchesQuery, dueRangeFilter, parseTaskQuery, queryChips, queryControlValue, queryHas, removeQueryTerm, repositoryMatches, setQueryControl, toggleQueryTerm, QUERY_HELP, type QueryContext, type SuggestionSources } from "../workbench/taskQuery";
-  import { describeMatch, searchCards, type RankContext, type RankedCard, type SearchOrder } from "../workbench/taskRank";
-  import { CANDIDATE_PAGE, MAX_CANDIDATES, bucketByStatus, canLoadMore, candidatesComplete, describeSearch, nextCandidates, planSearch, readAllCandidates, reloadCandidates, type CandidateRead, type CandidateSet, type SearchPlan } from "../workbench/taskSearchPlan";
+  import {
+    cardMatchesQuery,
+    dueRangeFilter,
+    parseTaskQuery,
+    queryChips,
+    queryControlValue,
+    queryHas,
+    removeQueryTerm,
+    repositoryMatches,
+    setQueryControl,
+    toggleQueryTerm,
+    QUERY_HELP,
+    type QueryContext,
+    type SuggestionSources,
+  } from "../workbench/taskQuery";
+  import {
+    describeMatch,
+    searchCards,
+    type RankContext,
+    type RankedCard,
+    type SearchOrder,
+  } from "../workbench/taskRank";
+  import {
+    CANDIDATE_PAGE,
+    MAX_CANDIDATES,
+    bucketByStatus,
+    canLoadMore,
+    candidatesComplete,
+    describeSearch,
+    nextCandidates,
+    planSearch,
+    readAllCandidates,
+    reloadCandidates,
+    type CandidateRead,
+    type CandidateSet,
+    type SearchPlan,
+  } from "../workbench/taskSearchPlan";
   import PageHeader from "./PageHeader.svelte";
   import TaskSearchField from "./TaskSearchField.svelte";
-  import { applyOrganizedPriority, cardChrome, cardMatchesFacet, collectFacetOptions, emptyFacet, facetActive, allLoadedCards, priorityLabel, priorityOrderNote, reorderPlan, partitionLanes, listRows, sortByPriority, type TaskFacet, type TaskLane } from "../workbench/taskOrganize";
+  import {
+    applyOrganizedPriority,
+    cardChrome,
+    cardMatchesFacet,
+    collectFacetOptions,
+    emptyFacet,
+    facetActive,
+    allLoadedCards,
+    priorityLabel,
+    priorityOrderNote,
+    reorderPlan,
+    partitionLanes,
+    listRows,
+    sortByPriority,
+    type TaskFacet,
+    type TaskLane,
+  } from "../workbench/taskOrganize";
   import { plural } from "../format";
-  import { archiveAction, archivable, archiveControl, archiveRefusal, archiveSkipped, archiveState } from "../workbench/taskArchive";
+  import {
+    archiveAction,
+    archivable,
+    archiveControl,
+    archiveRefusal,
+    archiveSkipped,
+    archiveState,
+  } from "../workbench/taskArchive";
   import { interfaceStore } from "../stores/interfaceStore";
   import { hiddenColumnReport, visibleBoardStatuses } from "../ui/taskView";
-  import { boardKey as viewBoardKey, boardPrefs, effectiveSwimlane, wipState, type SavedTaskView, type TaskViewSnapshot } from "../ui/taskBoardViews";
+  import {
+    boardKey as viewBoardKey,
+    boardPrefs,
+    effectiveSwimlane,
+    wipState,
+    type SavedTaskView,
+    type TaskViewSnapshot,
+  } from "../ui/taskBoardViews";
   import TaskSavedViews from "./TaskSavedViews.svelte";
   import TaskSuggestPanel from "./TaskSuggestPanel.svelte";
   import TaskOrganizePanel from "./TaskOrganizePanel.svelte";
   import { createSuggestWatch, suggestSignature } from "../workbench/suggestFreshness";
   import WavePanel from "./WavePanel.svelte";
   import { consumeTaskOpen, taskOpenRequest } from "../workbench/taskOpen";
-  import { parseQuickAddDue, quickAddDraft, type QuickAddMode, type QuickAddResult } from "../workbench/taskQuickAdd";
+  import {
+    parseQuickAddDue,
+    quickAddDraft,
+    type QuickAddMode,
+    type QuickAddResult,
+  } from "../workbench/taskQuickAdd";
   import { removeFromColumns, restoreSummary, restoreTasks } from "../workbench/taskDelete";
-  import { joinAgentCopies, MAX_AGENT_COPY_TASKS, wrapSavedBriefForAgent } from "../workbench/taskCompose";
+  import {
+    joinAgentCopies,
+    MAX_AGENT_COPY_TASKS,
+    wrapSavedBriefForAgent,
+  } from "../workbench/taskCompose";
   import { createBoardAgents } from "../workbench/boardAgents";
   import { taskAgentSummaries, type TaskAgentSummary } from "../workbench/taskSessions";
   import { terminalSessions } from "../terminal/sessionRegistry";
@@ -66,7 +277,18 @@
   import { checkTasksReadiness, type ReadinessCheck } from "../workbench/readiness";
   import { terminalSessionLimit } from "../terminal/sessionLimit";
   import { sessionActivity } from "../terminal/sessionActivity";
-  import { DEFERRED_DELETE_MS, TaskBatch, UNDO_OFFER_MS, bounded, defer, describeTaskAction, MAX_TASK_SELECTION, type TaskAction, type TaskChanges, type UndoPlan } from "../workbench/taskActions";
+  import {
+    DEFERRED_DELETE_MS,
+    TaskBatch,
+    UNDO_OFFER_MS,
+    bounded,
+    defer,
+    describeTaskAction,
+    MAX_TASK_SELECTION,
+    type TaskAction,
+    type TaskChanges,
+    type UndoPlan,
+  } from "../workbench/taskActions";
   import {
     MAX_TASK_TABS,
     TASK_EDITOR_PANE_ID,
@@ -87,8 +309,18 @@
   import TaskActionDialog from "./TaskActionDialog.svelte";
   import TaskMergeDialog from "./TaskMergeDialog.svelte";
   import CardVerdict from "./CardVerdict.svelte";
-  import { getBoardVerdicts, sameVerdicts, type CardVerdict as Verdict } from "../workbench/verification";
-  import { childProgressLabel, getBoardLineage, sameLineage, withLineage, type CardLineage } from "../workbench/lineage";
+  import {
+    getBoardVerdicts,
+    sameVerdicts,
+    type CardVerdict as Verdict,
+  } from "../workbench/verification";
+  import {
+    childProgressLabel,
+    getBoardLineage,
+    sameLineage,
+    withLineage,
+    type CardLineage,
+  } from "../workbench/lineage";
   import { mergeEligibility } from "../workbench/taskMerge";
   import TaskEditor from "./TaskEditor.svelte";
   import WorkspaceEditor from "./WorkspaceEditor.svelte";
@@ -107,7 +339,8 @@
   import LazyMount from "./LazyMount.svelte";
   import { describeFailure, unknownState } from "../ui/copy/describeFailure";
 
-  const loadCampaignsMatrixPanel: ViewLoader = () => import("./campaigns/CampaignsMatrixPanel.svelte");
+  const loadCampaignsMatrixPanel: ViewLoader = () =>
+    import("./campaigns/CampaignsMatrixPanel.svelte");
   const loadForgeImportModal = () => import("./forge/ForgeImportModal.svelte");
   let showCampaigns = $state(false);
   let forgeImportOpen = $state(false);
@@ -116,7 +349,11 @@
     if (forgeImportOpen) forgeImportMounted = true;
   });
 
-  let { repositoryPath = null, active = true, acceptsOpenRequests = false }: {
+  let {
+    repositoryPath = null,
+    active = true,
+    acceptsOpenRequests = false,
+  }: {
     repositoryPath?: string | null;
     active?: boolean;
     /** Only the global board opens a task asked for from elsewhere (`taskOpen.ts`). */
@@ -130,9 +367,12 @@
   }
   const [sendScope, receiveScope] = crossfade(liquidSelection());
   let scope = $state<Scope>({ kind: "global" });
-  let repositories = $state<Repository[]>([]), workspaces = $state<WorkspaceCard[]>([]);
-  let repositoryCursor = $state<string | null>(null), workspaceCursor = $state<string | null>(null);
-  let repositoryTotal = $state(0), workspaceTotal = $state(0);
+  let repositories = $state<Repository[]>([]),
+    workspaces = $state<WorkspaceCard[]>([]);
+  let repositoryCursor = $state<string | null>(null),
+    workspaceCursor = $state<string | null>(null);
+  let repositoryTotal = $state(0),
+    workspaceTotal = $state(0);
   let columns = $state<Partial<Record<TaskStatus, Page<TaskCard>>>>({});
   /** Verification verdicts for the cards loaded, read once per board load. */
   let verdicts = $state<ReadonlyMap<string, Verdict>>(new Map());
@@ -142,21 +382,40 @@
   let lineageError = $state("");
   /** DAG dependency readiness for loaded cards (`items.readiness`). */
   let readiness = $state<ReadonlyMap<string, ReadinessCheck>>(new Map());
-  let search = $state(""); let initialized = $state(false); let loading = $state(false);
-  let error = $state(""); let catalogError = $state(""); let liveNotice = $state(""); let announce = $state("");
+  let search = $state("");
+  let initialized = $state(false);
+  let loading = $state(false);
+  let error = $state("");
+  let catalogError = $state("");
+  let liveNotice = $state("");
+  let announce = $state("");
   let taskTabs = $state<TaskTabState>(emptyTaskTabs());
-  let session = $state<{ tabId: string; pane: string; value: Task | null; status?: TaskStatus; seed?: Partial<TaskDraft> } | null>(null);
+  let session = $state<{
+    tabId: string;
+    pane: string;
+    value: Task | null;
+    status?: TaskStatus;
+    seed?: Partial<TaskDraft>;
+  } | null>(null);
   let workspaceEditor = $state<{ value: Workspace | null } | null>(null);
   let editorHandle = $state<{ canLeave: () => Promise<boolean> }>();
   let enhanceHandle = $state<{ canLeave: () => Promise<boolean> }>();
   let tabStrip: HTMLDivElement | undefined = $state();
   let workspaceHandle = $state<{ canLeave: () => Promise<boolean> }>();
   let pendingUpdate = $state<TaskBatch | null>(null);
-  let actionDialog = $state<{ cards: TaskCard[]; action: TaskAction; batch?: TaskBatch } | null>(null);
+  let actionDialog = $state<{ cards: TaskCard[]; action: TaskAction; batch?: TaskBatch } | null>(
+    null,
+  );
   /** The latest write the board can still take back (`offerUndo`). */
   let undoOffer = $state<UndoPlan | null>(null);
   let undoTimer: ReturnType<typeof setTimeout> | undefined;
-  type PendingDeletion = { batch: TaskBatch; cards: TaskCard[]; ids: ReadonlySet<string>; running: boolean; window: ReturnType<typeof defer> };
+  type PendingDeletion = {
+    batch: TaskBatch;
+    cards: TaskCard[];
+    ids: ReadonlySet<string>;
+    running: boolean;
+    window: ReturnType<typeof defer>;
+  };
   /**
    * A confirmed deletion that has not been written yet (`deferDeletion`).
    * Raw, not proxied: the timer and the strip must act on the same entry,
@@ -169,7 +428,10 @@
   /** The scope the loaded columns were read for, whatever the search was. */
   let loadedScope = $state("");
   let unreadError = $state("");
-  let unreadRevision = 0, initializationRevision = 0, openingRevision = 0, catalogRevision = 0;
+  let unreadRevision = 0,
+    initializationRevision = 0,
+    openingRevision = 0,
+    catalogRevision = 0;
   // ---- Search (`taskQuery.ts`, `taskRank.ts`, `taskSearchPlan.ts`) --------
   /**
    * The search box read once, by the parser the archive and the navigator
@@ -184,8 +446,12 @@
    */
   const statusControl = $derived(queryControlValue(parsedQuery, "status"));
   const rangeControl = $derived(queryControlValue(parsedQuery, "due-range"));
-  const rangeEnds = $derived<[string, string]>(rangeControl ? (rangeControl.split("..") as [string, string]) : ["", ""]);
-  const setDueRange = (from: string, to: string) => { search = setQueryControl(search, "due-range", dueRangeFilter(from, to)); };
+  const rangeEnds = $derived<[string, string]>(
+    rangeControl ? (rangeControl.split("..") as [string, string]) : ["", ""],
+  );
+  const setDueRange = (from: string, to: string) => {
+    search = setQueryControl(search, "due-range", dueRangeFilter(from, to));
+  };
   /** The Filters bar's choices: applied with the search's filters by `cardVisible`, kept by saved views. */
   let facet = $state<TaskFacet>(emptyFacet());
   // ---- Hidden repositories (`taskHiddenRepositories.ts`) ------------------
@@ -197,7 +463,9 @@
   /** Whether the navigator's Hidden group is open. */
   let showHiddenRepositories = $state(false);
   /** Hidden ids the loaded catalog has no row for: a later page, or a repository no longer registered. */
-  const hiddenUnloaded = $derived(hiddenRepositories.filter((id) => !repositoryById.has(id)).length);
+  const hiddenUnloaded = $derived(
+    hiddenRepositories.filter((id) => !repositoryById.has(id)).length,
+  );
   /**
    * A search or a Filters choice switches the board from per-column pages to
    * one candidate set for the scope, ranked and filtered here. The fetch key
@@ -205,9 +473,24 @@
    * re-filters what is loaded without a request. Hiding a repository does the
    * same: a column page would count tasks the board cannot show.
    */
-  const plan = $derived(planSearch(scope, parsedQuery, facet, repositories, repositoryCursor === null, hidingRepositories));
+  const plan = $derived(
+    planSearch(
+      scope,
+      parsedQuery,
+      facet,
+      repositories,
+      repositoryCursor === null,
+      hidingRepositories,
+    ),
+  );
   /** A repository the reader narrowed the board to; its tasks show even while it is hidden. */
-  const narrowedTo = $derived(plan.scope.kind === "repository" ? plan.scope.id : facet.repository !== "all" ? facet.repository : null);
+  const narrowedTo = $derived(
+    plan.scope.kind === "repository"
+      ? plan.scope.id
+      : facet.repository !== "all"
+        ? facet.repository
+        : null,
+  );
   function hiddenHere(card: TaskCard): boolean {
     return hidingRepositories && hiddenByRepository(card, hiddenRepositorySet, narrowedTo);
   }
@@ -234,9 +517,11 @@
   /** The search's candidates; null while the board browses columns. */
   let candidates = $state.raw<CandidateSet | null>(null);
   /** What a Load all is walking — the search's candidates or one column — and the flag Stop sets for it to check between pages. */
-  let loadingAll = $state<"search" | TaskStatus | null>(null); let stopLoadingAll = false;
+  let loadingAll = $state<"search" | TaskStatus | null>(null);
+  let stopLoadingAll = false;
   /** The board is reading the rest of its tasks on its own (`fillBoard`); each fill takes a ticket so only the newest clears it. */
-  let filling = $state(false); let fillTicket = 0;
+  let filling = $state(false);
+  let fillTicket = 0;
   /** The newest fill, which the live loader waits for: a change mid-fill is read after it, not by killing it. */
   let fillRun: Promise<void> = Promise.resolve();
   const boardKey = $derived(JSON.stringify([scope, plan.key]));
@@ -247,33 +532,87 @@
    * blank. Another scope's cards are never shown, and nothing pages, counts
    * or reports until the load lands.
    */
-  const provisional = $derived(loadedKey !== "" && loadedKey !== boardKey && loadedScope === JSON.stringify(scope) && (searching || candidates !== null));
+  const provisional = $derived(
+    loadedKey !== "" &&
+      loadedKey !== boardKey &&
+      loadedScope === JSON.stringify(scope) &&
+      (searching || candidates !== null),
+  );
   // A deletion waiting out its undo window is already gone from the board:
   // its cards, its counts and anything a selection could act on.
-  const displayColumns = $derived(loadedKey === boardKey || provisional ? (pendingDelete ? removeFromColumns(columns, pendingDelete.ids) : columns) : {});
+  const displayColumns = $derived(
+    loadedKey === boardKey || provisional
+      ? pendingDelete
+        ? removeFromColumns(columns, pendingDelete.ids)
+        : columns
+      : {},
+  );
   // `JSON.stringify(facet)`, not `facet`: the Filters selects write a field in
   // place, which reading the object alone does not track, so a filter change
   // used to leave a selection it had hidden — for a bulk Delete to act on.
-  $effect(() => { boardKey; JSON.stringify(facet); search; selected = new Set(); selectionAnchor = null; menu = null; });
+  $effect(() => {
+    boardKey;
+    JSON.stringify(facet);
+    search;
+    selected = new Set();
+    selectionAnchor = null;
+    menu = null;
+  });
   // An undo offer belongs to the board it was made on. A pending deletion is
   // not withdrawn by a scope change: it is still the reader's to undo.
-  $effect(() => { JSON.stringify(scope); untrack(() => offerUndo(null)); });
+  $effect(() => {
+    JSON.stringify(scope);
+    untrack(() => offerUndo(null));
+  });
   // A suggestion ranks one board's tasks: another scope drops it, and an open panel asks again.
-  $effect(() => { JSON.stringify(scope); untrack(() => { suggestWatch.reset(); suggestTicket++; suggestion = null; suggestError = ""; suggestLoading = false; if (showSuggest) void askSuggest(); }); });
+  $effect(() => {
+    JSON.stringify(scope);
+    untrack(() => {
+      suggestWatch.reset();
+      suggestTicket++;
+      suggestion = null;
+      suggestError = "";
+      suggestLoading = false;
+      if (showSuggest) void askSuggest();
+    });
+  });
   // A task whose priority or status changed, or that came or went, is ranked
   // from its old fields until Manvi is asked again: one debounced re-ask per
   // burst of changes while the panel is open. A closed panel asks on reopening.
-  const suggestWatch = createSuggestWatch(() => { if (showSuggest && !disposed) void askSuggest(); }, 400);
+  const suggestWatch = createSuggestWatch(() => {
+    if (showSuggest && !disposed) void askSuggest();
+  }, 400);
   const suggestSig = $derived(suggestSignature(columns));
-  $effect(() => { const key = loadedKey === boardKey ? boardKey : null, signature = suggestSig; untrack(() => suggestWatch.observe(key, signature)); });
-  let opening = $state(false); let moving = $state(false); let deleting = $state(false);
+  $effect(() => {
+    const key = loadedKey === boardKey ? boardKey : null,
+      signature = suggestSig;
+    untrack(() => suggestWatch.observe(key, signature));
+  });
+  let opening = $state(false);
+  let moving = $state(false);
+  let deleting = $state(false);
   /**
    * A held card, before and during its drag. Owned by one pointer: every
    * later event for the press is matched on `pointerId`, so a second finger
    * or pen can neither move nor end it. `target` holds the capture.
    */
-  let press = $state<{ card: TaskCard; pointerId: number; x: number; y: number; grab: GrabPoint; target: HTMLElement } | null>(null);
-  let drag = $state<{ card: TaskCard; over: TaskStatus | null; insertIndex: number; lane: string; local: number; x: number; y: number } | null>(null);
+  let press = $state<{
+    card: TaskCard;
+    pointerId: number;
+    x: number;
+    y: number;
+    grab: GrabPoint;
+    target: HTMLElement;
+  } | null>(null);
+  let drag = $state<{
+    card: TaskCard;
+    over: TaskStatus | null;
+    insertIndex: number;
+    lane: string;
+    local: number;
+    x: number;
+    y: number;
+  } | null>(null);
   /**
    * Set while a drop or a context-menu press is still being dispatched, so
    * the click that same gesture produces does not also open the card. The
@@ -287,7 +626,9 @@
   function swallowGestureClick() {
     skipClick = true;
     clearTimeout(skipClickTimer);
-    skipClickTimer = setTimeout(() => { skipClick = false; }, 0);
+    skipClickTimer = setTimeout(() => {
+      skipClick = false;
+    }, 0);
   }
   let showInbox = $state(false);
   let showArchive = $state(false);
@@ -305,7 +646,9 @@
   let membershipToken = $state(0);
   let selected = $state<Set<string>>(new Set());
   let selectionAnchor = $state<string | null>(null);
-  let menu = $state<{ cards: TaskCard[]; column: TaskStatus | null; x: number; y: number } | null>(null);
+  let menu = $state<{ cards: TaskCard[]; column: TaskStatus | null; x: number; y: number } | null>(
+    null,
+  );
   let enhanceId = $state<string | null>(null);
   /**
    * Bumped to ask a freshly opened Quick Enhance to start generating at once.
@@ -332,7 +675,8 @@
   let handoff = $state<{ card: TaskCard; settings: HandoffSettings } | null>(null);
   let now = $state(Math.floor(Date.now() / 1000));
   let boardEl: HTMLDivElement | undefined = $state();
-  let revision = 0; let disposed = false;
+  let revision = 0;
+  let disposed = false;
   /** Bumped by each read the reader asks for, so a background read begun before it is not applied over it. */
   let interactions = 0;
   /** The banner's error came from a background read, so the next one that succeeds may clear it. */
@@ -343,9 +687,19 @@
    * time instead of blanking it and raising a banner above the board. `held`
    * is when the answer still on screen was read, or null while it is current.
    */
-  const boardGrace = createBusyGrace(), verdictGrace = createBusyGrace(), lineageGrace = createBusyGrace(), catalogGrace = createBusyGrace();
-  let held = $state<Record<"board" | "verdicts" | "lineage" | "catalog", number | null>>({ board: null, verdicts: null, lineage: null, catalog: null });
-  const heldSince = $derived(Math.min(...Object.values(held).filter((at): at is number => at !== null)));
+  const boardGrace = createBusyGrace(),
+    verdictGrace = createBusyGrace(),
+    lineageGrace = createBusyGrace(),
+    catalogGrace = createBusyGrace();
+  let held = $state<Record<"board" | "verdicts" | "lineage" | "catalog", number | null>>({
+    board: null,
+    verdicts: null,
+    lineage: null,
+    catalog: null,
+  });
+  const heldSince = $derived(
+    Math.min(...Object.values(held).filter((at): at is number => at !== null)),
+  );
   const paused = $derived(Number.isFinite(heldSince));
   function forgetHeld() {
     for (const grace of [boardGrace, verdictGrace, lineageGrace, catalogGrace]) grace.forget();
@@ -366,12 +720,18 @@
    * stands, instead of being dropped. Only the latest is kept.
    */
   let deferredPaging = $state.raw<(() => void) | null>(null);
-  function deferPaging(run: () => void) { deferredPaging = run; }
+  function deferPaging(run: () => void) {
+    deferredPaging = run;
+  }
   const pathOpts = { caseInsensitive: isCaseInsensitiveFs() };
-  const openTabRefs = $derived($repoStore.openTabs.map((tab) => ({ path: tab.path, label: tab.label })));
+  const openTabRefs = $derived(
+    $repoStore.openTabs.map((tab) => ({ path: tab.path, label: tab.label })),
+  );
   const catalogIds = $derived(repositories.map((repo) => repo.id));
   const selectedForMenu = $derived(pickerSelectionIds(scope.kind, workspaceMemberIds, catalogIds));
-  const menuTabs = $derived(addableOpenTabs(openMembershipCandidates(openTabRefs, repositories, selectedForMenu, pathOpts)));
+  const menuTabs = $derived(
+    addableOpenTabs(openMembershipCandidates(openTabRefs, repositories, selectedForMenu, pathOpts)),
+  );
   const emptyAddLabel = $derived(openAddActionLabel(menuTabs));
   /**
    * Registered repositories a workspace scope could still take in.
@@ -386,11 +746,15 @@
   });
   const title = $derived.by(() => {
     const target = scope;
-    return target.kind === "global" ? "Tasks" : target.kind === "workspace"
-      ? workspaces.find((w) => w.id === target.id)?.name ?? "Workspace"
-      : repositories.find((r) => r.id === target.id)?.name ?? "Repository";
+    return target.kind === "global"
+      ? "Tasks"
+      : target.kind === "workspace"
+        ? (workspaces.find((w) => w.id === target.id)?.name ?? "Workspace")
+        : (repositories.find((r) => r.id === target.id)?.name ?? "Repository");
   });
-  const addRepoLabel = $derived(scope.kind === "workspace" ? `Add repository to ${title}` : "Add repository");
+  const addRepoLabel = $derived(
+    scope.kind === "workspace" ? `Add repository to ${title}` : "Add repository",
+  );
   /**
    * Portaled and clamped, from the shared popover owner.
    *
@@ -443,13 +807,17 @@
   $effect(() => {
     const el = boardEl;
     if (!el) return;
-    const read = () => { if (el.clientWidth > 0) boardWidth = el.clientWidth; };
+    const read = () => {
+      if (el.clientWidth > 0) boardWidth = el.clientWidth;
+    };
     read();
     const observation = createResizeObservation(read);
     observation.observe(el);
     return () => observation.disconnect();
   });
-  $effect(() => { if (railDocked) railOpen = false; });
+  $effect(() => {
+    if (railDocked) railOpen = false;
+  });
   function closeRail(options?: { restoreFocus?: boolean }) {
     addMenu = false;
     repoSortMenu = false;
@@ -458,13 +826,32 @@
     if (options?.restoreFocus) restoreFocusTo(railToggleEl);
   }
   function toggleRail() {
-    if (railDocked) { addMenu = false; repoSortMenu = false; interfaceStore.setTaskNavigatorCollapsed(true); return; }
-    if (railOpen) { closeRail({ restoreFocus: true }); return; }
+    if (railDocked) {
+      addMenu = false;
+      repoSortMenu = false;
+      interfaceStore.setTaskNavigatorCollapsed(true);
+      return;
+    }
+    if (railOpen) {
+      closeRail({ restoreFocus: true });
+      return;
+    }
     // Below the toolbar, so the toggle that opened it stays in reach to close it.
     const header = boardEl?.querySelector("header");
-    railTop = header && boardEl ? Math.max(0, Math.round(header.getBoundingClientRect().bottom - boardEl.getBoundingClientRect().top)) : 0;
+    railTop =
+      header && boardEl
+        ? Math.max(
+            0,
+            Math.round(header.getBoundingClientRect().bottom - boardEl.getBoundingClientRect().top),
+          )
+        : 0;
     railOpen = true;
-    void tick().then(() => (railEl?.querySelector<HTMLElement>('.nav-scope[aria-pressed="true"]') ?? railEl?.querySelector<HTMLElement>(".nav-scope"))?.focus());
+    void tick().then(() =>
+      (
+        railEl?.querySelector<HTMLElement>('.nav-scope[aria-pressed="true"]') ??
+        railEl?.querySelector<HTMLElement>(".nav-scope")
+      )?.focus(),
+    );
   }
   /** Back beside the board, for a reader who collapsed the rail on a wide window. */
   function dockRail() {
@@ -497,7 +884,8 @@
    * default by the time this runs) and are never claimed here.
    */
   function onRailKeydown(event: KeyboardEvent) {
-    if (event.defaultPrevented || event.altKey || event.ctrlKey || event.metaKey || event.shiftKey) return;
+    if (event.defaultPrevented || event.altKey || event.ctrlKey || event.metaKey || event.shiftKey)
+      return;
     const keys = ["ArrowDown", "ArrowUp", "Home", "End"];
     if (!keys.includes(event.key) || !railEl) return;
     const target = event.target;
@@ -508,10 +896,14 @@
     const index = rows.indexOf(target);
     if (index < 0 && !(fromSearch && event.key === "ArrowDown")) return;
     event.preventDefault();
-    const next = event.key === "Home" ? 0
-      : event.key === "End" ? rows.length - 1
-      : event.key === "ArrowDown" ? Math.min(rows.length - 1, index + 1)
-      : Math.max(0, index - 1);
+    const next =
+      event.key === "Home"
+        ? 0
+        : event.key === "End"
+          ? rows.length - 1
+          : event.key === "ArrowDown"
+            ? Math.min(rows.length - 1, index + 1)
+            : Math.max(0, index - 1);
     rows[next]?.focus();
   }
   const loadedCards = $derived(allLoadedCards(displayColumns));
@@ -523,9 +915,16 @@
    * loaded shows as itself. The chosen one stays listed even when no loaded
    * card links it, so the select never shows a blank for an active filter.
    */
-  const facetRepositories = $derived([...new Set([...facetOptions.repositories, ...(facet.repository === "all" ? [] : [facet.repository])])]
-    .map((id) => ({ id, name: repositoryById.get(id)?.name ?? id }))
-    .sort((a, b) => a.name.localeCompare(b.name)));
+  const facetRepositories = $derived(
+    [
+      ...new Set([
+        ...facetOptions.repositories,
+        ...(facet.repository === "all" ? [] : [facet.repository]),
+      ]),
+    ]
+      .map((id) => ({ id, name: repositoryById.get(id)?.name ?? id }))
+      .sort((a, b) => a.name.localeCompare(b.name)),
+  );
   const filtering = $derived(facetActive(facet) || search.trim().length > 0);
   // Layout, density, hidden columns and card chips are reader preferences the
   // profile remembers; the header and the View menu write them back.
@@ -534,12 +933,16 @@
   const cardFields = $derived(new Set($interfaceStore.taskCardFields));
   const hiddenColumns = $derived($interfaceStore.taskHiddenColumns);
   const showArchived = $derived($interfaceStore.taskShowArchivedWorkspaces);
-  const visibleWorkspaces = $derived(showArchived ? workspaces : workspaces.filter((group) => !group.archived));
+  const visibleWorkspaces = $derived(
+    showArchived ? workspaces : workspaces.filter((group) => !group.archived),
+  );
   /** The navigator's order; moves are computed against this same list. */
   const orderedWorkspaces = $derived(navigatorOrder(visibleWorkspaces));
   /** The navigator's repository order; the sheet's own picker keeps raw catalog order. */
   const repositorySort = $derived($interfaceStore.taskRepositorySort);
-  const orderedRepositories = $derived(sortNavigatorRepositories(repositories, repositorySort, openTabRefs, pathOpts));
+  const orderedRepositories = $derived(
+    sortNavigatorRepositories(repositories, repositorySort, openTabRefs, pathOpts),
+  );
   let repoSortMenu = $state(false);
   let repoSortTriggerEl: HTMLButtonElement | undefined = $state();
   let repoSortMenuEl: HTMLDivElement | undefined = $state();
@@ -573,8 +976,10 @@
   $effect(() => {
     if (!repoSortMenu || !repoSortMenuEl) return;
     const id = window.setTimeout(() => {
-      (repoSortMenuEl?.querySelector<HTMLElement>('[role="menuitemradio"][aria-checked="true"]')
-        ?? repoSortMenuEl?.querySelector<HTMLElement>('[role="menuitemradio"]'))?.focus();
+      (
+        repoSortMenuEl?.querySelector<HTMLElement>('[role="menuitemradio"][aria-checked="true"]') ??
+        repoSortMenuEl?.querySelector<HTMLElement>('[role="menuitemradio"]')
+      )?.focus();
     }, 0);
     return () => clearTimeout(id);
   });
@@ -585,13 +990,26 @@
       closeRepoSortMenu({ restoreFocus: true });
       return;
     }
-    const items = [...(event.currentTarget as HTMLElement).querySelectorAll<HTMLElement>("button:not([disabled])")];
+    const items = [
+      ...(event.currentTarget as HTMLElement).querySelectorAll<HTMLElement>(
+        "button:not([disabled])",
+      ),
+    ];
     if (items.length === 0) return;
     const index = Math.max(0, items.indexOf(event.target as HTMLElement));
-    if (event.key === "ArrowDown") { event.preventDefault(); items[(index + 1) % items.length]?.focus(); }
-    else if (event.key === "ArrowUp") { event.preventDefault(); items[(index - 1 + items.length) % items.length]?.focus(); }
-    else if (event.key === "Home") { event.preventDefault(); items[0]?.focus(); }
-    else if (event.key === "End") { event.preventDefault(); items[items.length - 1]?.focus(); }
+    if (event.key === "ArrowDown") {
+      event.preventDefault();
+      items[(index + 1) % items.length]?.focus();
+    } else if (event.key === "ArrowUp") {
+      event.preventDefault();
+      items[(index - 1 + items.length) % items.length]?.focus();
+    } else if (event.key === "Home") {
+      event.preventDefault();
+      items[0]?.focus();
+    } else if (event.key === "End") {
+      event.preventDefault();
+      items[items.length - 1]?.focus();
+    }
   }
   // ---- Navigator search -------------------------------------------------
   // Narrows the workspace and repository rows by name (and a repository's
@@ -602,10 +1020,18 @@
   const navNeedle = $derived(navFilter.trim().toLowerCase());
   const navFiltering = $derived(navNeedle.length > 0);
   function navShowsWorkspace(group: WorkspaceCard): boolean {
-    return !navFiltering || (scope.kind === "workspace" && scope.id === group.id) || group.name.toLowerCase().includes(navNeedle);
+    return (
+      !navFiltering ||
+      (scope.kind === "workspace" && scope.id === group.id) ||
+      group.name.toLowerCase().includes(navNeedle)
+    );
   }
   function navShowsRepository(repo: Repository): boolean {
-    return !navFiltering || (scope.kind === "repository" && scope.id === repo.id) || repositoryMatches(repo, navNeedle);
+    return (
+      !navFiltering ||
+      (scope.kind === "repository" && scope.id === repo.id) ||
+      repositoryMatches(repo, navNeedle)
+    );
   }
   const navWorkspaceMatches = $derived(orderedWorkspaces.filter(navShowsWorkspace).length);
   const navRepositoryMatches = $derived(repositories.filter(navShowsRepository).length);
@@ -613,7 +1039,11 @@
   const importableGroups = $derived(tabGroups($repoStore.openTabs, $repoStore.groupColors));
   let movingGroup = $state(false);
   let importingGroups = $state(false);
-  const columnTotals = $derived(Object.fromEntries(STATUSES.map((status) => [status, columnCount(status)])) as Partial<Record<TaskStatus, number>>);
+  const columnTotals = $derived(
+    Object.fromEntries(STATUSES.map((status) => [status, columnCount(status)])) as Partial<
+      Record<TaskStatus, number>
+    >,
+  );
   /**
    * Work a hidden column is keeping off screen.
    *
@@ -628,8 +1058,12 @@
    * the hidden-column note or the empty states for the moment it takes.
    */
   const blank = $derived(loading && loadedKey !== boardKey);
-  const hiddenWork = $derived(initialized && !blank ? hiddenColumnReport(hiddenColumns, columnTotals) : null);
-  const quickAddRepositories = $derived(repositories.map((repo) => ({ id: repo.id, name: repo.name })));
+  const hiddenWork = $derived(
+    initialized && !blank ? hiddenColumnReport(hiddenColumns, columnTotals) : null,
+  );
+  const quickAddRepositories = $derived(
+    repositories.map((repo) => ({ id: repo.id, name: repo.name })),
+  );
   /**
    * Whether this scope can hold a new task, why not, and what one starts as.
    *
@@ -644,7 +1078,10 @@
       initialized,
       repositories,
       workspaceMembers: workspaceMemberIds,
-      workspaceName: target.kind === "workspace" ? workspaces.find((group) => group.id === target.id)?.name ?? "" : "",
+      workspaceName:
+        target.kind === "workspace"
+          ? (workspaces.find((group) => group.id === target.id)?.name ?? "")
+          : "",
     });
   });
   const selectedCards = $derived(cardsById(displayColumns, selected));
@@ -666,7 +1103,16 @@
    * label, so this is also what stops a re-run filing it twice.
    */
   let relinks = $state<{ taskId: string; number: number; title: string }[]>([]);
-  const busy = $derived(moving || opening || deleting || deletesRunning > 0 || filingIssue || actionDialog !== null || mergeDialog !== null || pendingUpdate !== null);
+  const busy = $derived(
+    moving ||
+      opening ||
+      deleting ||
+      deletesRunning > 0 ||
+      filingIssue ||
+      actionDialog !== null ||
+      mergeDialog !== null ||
+      pendingUpdate !== null,
+  );
   /** The selection bar's Archive button: disabled with its reason when nothing would change. */
   const archiveBar = $derived(archiveControl(selectionArchived, busy));
   const openCardIds = $derived(openSavedTaskIds(taskTabs));
@@ -683,19 +1129,34 @@
     publishTaskChrome({ openTabs: taskTabs.tabs.length, inProgress: inProgressCount });
   });
   const shown = $derived.by(() => {
-    const counts = Object.fromEntries(STATUSES.map((status) => [status, visibleIn(status).length])) as Partial<Record<TaskStatus, number>>;
+    const counts = Object.fromEntries(
+      STATUSES.map((status) => [status, visibleIn(status).length]),
+    ) as Partial<Record<TaskStatus, number>>;
     return visibleBoardStatuses(hiddenColumns, counts, drag !== null);
   });
   /** The list's rows: a relevance ranking as ranked, otherwise across every status in the reader's order. */
-  const listCards = $derived(listRows(shown.map((status) => visibleIn(status)), listOrder()));
+  const listCards = $derived(
+    listRows(
+      shown.map((status) => visibleIn(status)),
+      listOrder(),
+    ),
+  );
   /** What is on screen per column, in the order it is drawn, for range and select-all. */
-  const drawnColumns = $derived(Object.fromEntries(STATUSES.map((status) => [status, { items: visibleIn(status) }])) as Partial<Record<TaskStatus, { items: TaskCard[] }>>);
+  const drawnColumns = $derived(
+    Object.fromEntries(STATUSES.map((status) => [status, { items: visibleIn(status) }])) as Partial<
+      Record<TaskStatus, { items: TaskCard[] }>
+    >,
+  );
   // ---- Saved views, lanes and limits, per board (`taskBoardViews.ts`) -----
   const viewBoard = $derived(viewBoardKey(scope));
   const wipLimits = $derived(boardPrefs($interfaceStore.taskBoards, viewBoard).wip);
   const swimlane = $derived(effectiveSwimlane(layout, $interfaceStore.taskSwimlane));
   /** Lanes over the cards on screen, or null when the board draws none. */
-  const laneList = $derived(swimlane === "none" ? null : partitionLanes(listCards, swimlane, (status) => STATUS_LABELS[status], STATUSES));
+  const laneList = $derived(
+    swimlane === "none"
+      ? null
+      : partitionLanes(listCards, swimlane, (status) => STATUS_LABELS[status], STATUSES),
+  );
   /** One grid for the head row and every lane, so a column lines up down the board. */
   const laneGrid = $derived(`grid-template-columns: repeat(${shown.length}, minmax(196px, 1fr))`);
   const viewSnapshot = $derived<TaskViewSnapshot>({
@@ -710,7 +1171,9 @@
   });
   /** Against the store's total for the column, never its loaded page; a search's counts are matches, not the column's load. */
   function wipOf(status: TaskStatus) {
-    return loadedKey === boardKey && !searching ? wipState(displayColumns[status]?.total, wipLimits[status]) : null;
+    return loadedKey === boardKey && !searching
+      ? wipState(displayColumns[status]?.total, wipLimits[status])
+      : null;
   }
   function laneAria(group: TaskLane): string {
     const by = swimlane === "label" ? "first label" : swimlane;
@@ -724,21 +1187,34 @@
     if (facetActive(view.facet)) showFilters = true;
     announce = `Showing the saved view ${view.name}`;
   }
-  function repoName(id: string) { return repositories.find((repo) => repo.id === id)?.name; }
+  function repoName(id: string) {
+    return repositories.find((repo) => repo.id === id)?.name;
+  }
   const repositoryById = $derived(new Map(repositories.map((repo) => [repo.id, repo])));
   /** Names of hidden repositories the catalog has loaded, in the stored order. */
-  const hiddenRepositoryLabels = $derived(hiddenRepositories.flatMap((id) => {
-    const name = repositoryById.get(id)?.name?.trim();
-    return name ? [name] : [];
-  }));
+  const hiddenRepositoryLabels = $derived(
+    hiddenRepositories.flatMap((id) => {
+      const name = repositoryById.get(id)?.name?.trim();
+      return name ? [name] : [];
+    }),
+  );
   /** Collapsed heading. Names the repositories; a count only when none of them are loaded. */
-  const hiddenGroupLabel = $derived(hiddenRepositoryLabels.length > 0
-    ? `Hidden · ${hiddenRepositoryPhrase(hiddenRepositoryLabels, hiddenRepositories.length)}`
-    : `Hidden (${hiddenRepositories.length})`);
-  const queryContext = $derived<QueryContext>({ repository: (id) => repositoryById.get(id), nowSec: now });
+  const hiddenGroupLabel = $derived(
+    hiddenRepositoryLabels.length > 0
+      ? `Hidden · ${hiddenRepositoryPhrase(hiddenRepositoryLabels, hiddenRepositories.length)}`
+      : `Hidden (${hiddenRepositories.length})`,
+  );
+  const queryContext = $derived<QueryContext>({
+    repository: (id) => repositoryById.get(id),
+    nowSec: now,
+  });
   /** The Filters bar and the search box's filters: what the words are ranked over. */
   function filtersHold(card: TaskCard): boolean {
-    return !hiddenHere(card) && cardMatchesFacet(card, facet, now) && cardMatchesQuery(card, parsedQuery, queryContext);
+    return (
+      !hiddenHere(card) &&
+      cardMatchesFacet(card, facet, now) &&
+      cardMatchesQuery(card, parsedQuery, queryContext)
+    );
   }
   /** Relevance reorders only a search with words; filters alone keep board order. */
   const order = $derived<SearchOrder>(searching && parsedQuery.words ? sort : "board");
@@ -751,13 +1227,20 @@
   // Description hits belong to the word they were read for: never credited
   // to a new word while its own read is in flight.
   const rankContext = $derived.by<RankContext>(() => {
-    const hits = loadedKey === boardKey ? candidates?.textHits : undefined, word = plan.word;
-    return { repoName, storeMatched: (id, typed) => word !== null && hits !== undefined && hits.has(id) && typed.startsWith(word) };
+    const hits = loadedKey === boardKey ? candidates?.textHits : undefined,
+      word = plan.word;
+    return {
+      repoName,
+      storeMatched: (id, typed) =>
+        word !== null && hits !== undefined && hits.has(id) && typed.startsWith(word),
+    };
   });
   /** The words ranked over the loaded cards the filters pass; null without words. */
-  const ranking = $derived(searching && parsedQuery.words && (loadedKey === boardKey || provisional)
-    ? searchCards(loadedCards.filter(filtersHold), parsedQuery.words, rankContext, { order })
-    : null);
+  const ranking = $derived(
+    searching && parsedQuery.words && (loadedKey === boardKey || provisional)
+      ? searchCards(loadedCards.filter(filtersHold), parsedQuery.words, rankContext, { order })
+      : null,
+  );
   /** The ranked cards by id, and per column in the order the ranking gives. */
   const ranked = $derived.by(() => {
     const byId = new Map<string, RankedCard>();
@@ -787,30 +1270,58 @@
   }
   /** A column's count: the store's total while browsing, the matches while searching. */
   function columnCount(status: TaskStatus): number {
-    return searching ? visibleIn(status).length : displayColumns[status]?.total ?? 0;
+    return searching ? visibleIn(status).length : (displayColumns[status]?.total ?? 0);
   }
-  const total = $derived(searching ? visibleCount : STATUSES.reduce((sum, status) => sum + (displayColumns[status]?.total ?? 0), 0));
+  const total = $derived(
+    searching
+      ? visibleCount
+      : STATUSES.reduce((sum, status) => sum + (displayColumns[status]?.total ?? 0), 0),
+  );
   /** The coverage line: what a search read, matched and ranked, and whether it is partial. */
   const searchReport = $derived.by(() => {
     if (!searching) return null;
     if (provisional) return "Searching every task on this board…";
     if (!candidates || loadedKey !== boardKey) return null;
-    return describeSearch({ matched: visibleCount, set: candidates, word: plan.word, relaxed: ranking?.relaxed ?? false, ranked: order === "relevance" });
+    return describeSearch({
+      matched: visibleCount,
+      set: candidates,
+      word: plan.word,
+      relaxed: ranking?.relaxed ?? false,
+      ranked: order === "relevance",
+    });
   });
   /** The search's own Load more and Load all: offered where the automatic read (`fillBoard`) stopped short, not while it runs. */
-  const moreCandidates = $derived(!filling && searching && candidates !== null && loadedKey === boardKey && canLoadMore(candidates));
+  const moreCandidates = $derived(
+    !filling &&
+      searching &&
+      candidates !== null &&
+      loadedKey === boardKey &&
+      canLoadMore(candidates),
+  );
   /** What hidden repositories keep off this board, counted over the loaded tasks; null when nothing is hidden here. */
   const hiddenRepositoryReport = $derived.by(() => {
     if (!hidingRepositories || !initialized || !candidates || loadedKey !== boardKey) return null;
     const tasks = loadedCards.filter(hiddenHere).length;
-    return { tasks, line: hiddenRepositoryNote({ tasks, repositories: hiddenRepositories.length, complete: candidatesComplete(candidates) }, hiddenRepositoryLabels) };
+    return {
+      tasks,
+      line: hiddenRepositoryNote(
+        {
+          tasks,
+          repositories: hiddenRepositories.length,
+          complete: candidatesComplete(candidates),
+        },
+        hiddenRepositoryLabels,
+      ),
+    };
   });
   /** Completions for the search box: the loaded values, and every registered repository. */
   const suggestionSources = $derived.by<SuggestionSources>(() => ({
     kind: facetOptions.kinds,
     owner: facetOptions.owners,
     label: facetOptions.labels,
-    severity: [...new Set(loadedCards.map((card) => card.severity?.trim() ?? "").filter(Boolean))].sort((a, b) => a.localeCompare(b)),
+    severity: [
+      ...new Set(loadedCards.map((card) => card.severity?.trim() ?? "").filter(Boolean)),
+    ].sort((a, b) => a.localeCompare(b)),
     repo: scope.kind === "repository" ? [] : repositories.map((repo) => repo.name),
   }));
 
@@ -830,19 +1341,27 @@
     // An unchanged list keeps its identity, so the navigator and everything
     // derived from it (the search plan, completions) are not recomputed.
     if (!sameRecords(repositories, repos.items)) repositories = repos.items;
-    repositoryTotal = repos.total; repositoryCursor = repos.next_cursor;
+    repositoryTotal = repos.total;
+    repositoryCursor = repos.next_cursor;
     if (!sameRecords(workspaces, groups.items)) workspaces = groups.items;
-    workspaceTotal = groups.total; workspaceCursor = groups.next_cursor;
+    workspaceTotal = groups.total;
+    workspaceCursor = groups.next_cursor;
     catalogError = "";
   }
   /** Each column as read, keeping the column already shown wherever the read found nothing new. */
-  function keepUnchanged(next: Partial<Record<TaskStatus, Page<TaskCard>>>): Partial<Record<TaskStatus, Page<TaskCard>>> {
-    const kept = Object.fromEntries(Object.entries(next).map(([status, page]) => {
-      const shown = columns[status as TaskStatus];
-      return [status, samePage(shown, page) ? shown : page];
-    })) as Partial<Record<TaskStatus, Page<TaskCard>>>;
+  function keepUnchanged(
+    next: Partial<Record<TaskStatus, Page<TaskCard>>>,
+  ): Partial<Record<TaskStatus, Page<TaskCard>>> {
+    const kept = Object.fromEntries(
+      Object.entries(next).map(([status, page]) => {
+        const shown = columns[status as TaskStatus];
+        return [status, samePage(shown, page) ? shown : page];
+      }),
+    ) as Partial<Record<TaskStatus, Page<TaskCard>>>;
     const keys = Object.keys(kept);
-    const same = keys.length === Object.keys(columns).length && keys.every((status) => kept[status as TaskStatus] === columns[status as TaskStatus]);
+    const same =
+      keys.length === Object.keys(columns).length &&
+      keys.every((status) => kept[status as TaskStatus] === columns[status as TaskStatus]);
     return same ? columns : kept;
   }
   /**
@@ -855,7 +1374,11 @@
    * anything meanwhile — a "Load more" or a move would otherwise be
    * overwritten by an answer read before it.
    */
-  async function loadBoard(target: Scope = scope, current: SearchPlan = plan, quiet = false): Promise<boolean> {
+  async function loadBoard(
+    target: Scope = scope,
+    current: SearchPlan = plan,
+    quiet = false,
+  ): Promise<boolean> {
     return (await readBoard(target, current, quiet)) === "applied";
   }
   /**
@@ -863,13 +1386,27 @@
    * meanwhile ("gave way", asked again as it was), or the read failed (retried
    * with a growing delay by the live loader, `liveLoader.ts`).
    */
-  async function readBoard(target: Scope, current: SearchPlan, quiet: boolean): Promise<"applied" | "gave way" | "failed"> {
+  async function readBoard(
+    target: Scope,
+    current: SearchPlan,
+    quiet: boolean,
+  ): Promise<"applied" | "gave way" | "failed"> {
     // Before the revision moves: a quiet read that bumped it under a running
     // "Load more" discarded that load's pages and left the board loading.
     if (quiet && (loading || moving)) return "gave way";
-    const generation = ++revision, key = JSON.stringify([target, current.key]), touched = interactions;
-    if (!quiet) { loading = true; error = ""; refreshError = false; }
-    const stale = () => generation !== revision || disposed || key !== boardKey || (quiet && (loading || moving || touched !== interactions));
+    const generation = ++revision,
+      key = JSON.stringify([target, current.key]),
+      touched = interactions;
+    if (!quiet) {
+      loading = true;
+      error = "";
+      refreshError = false;
+    }
+    const stale = () =>
+      generation !== revision ||
+      disposed ||
+      key !== boardKey ||
+      (quiet && (loading || moving || touched !== interactions));
     try {
       // Columns hold what is on the board: an archived task leaves them
       // whatever its status. The badge is the archive's own total for the
@@ -881,14 +1418,25 @@
         // each re-read as far as the reader had loaded it.
         const kept = candidates !== null && loadedKey === key ? candidates : null;
         const [set, archive] = await Promise.all([
-          reloadCandidates((query, cursor) => listTasks(current.scope, null, query, cursor, CANDIDATE_PAGE, BOARD), current.word, kept),
+          reloadCandidates(
+            (query, cursor) => listTasks(current.scope, null, query, cursor, CANDIDATE_PAGE, BOARD),
+            current.word,
+            kept,
+          ),
           archived,
         ]);
         if (stale()) return "gave way";
         const pages = bucketByStatus(set.cards);
-        candidates = set; columns = keepUnchanged(pages); loadedKey = key; loadedScope = JSON.stringify(target); archivedCount = archive.total;
+        candidates = set;
+        columns = keepUnchanged(pages);
+        loadedKey = key;
+        loadedScope = JSON.stringify(target);
+        archivedCount = archive.total;
         // A hidden repository's tasks are not this board's work in progress.
-        if (candidatesComplete(set) && JSON.stringify(current.scope) === JSON.stringify(target)) inProgressCount = (pages.in_progress?.items ?? []).filter((card) => !hiddenHere(card)).length;
+        if (candidatesComplete(set) && JSON.stringify(current.scope) === JSON.stringify(target))
+          inProgressCount = (pages.in_progress?.items ?? []).filter(
+            (card) => !hiddenHere(card),
+          ).length;
         keepSelected(pages);
         settled(quiet);
         void fillBoard(generation, key, target, current);
@@ -900,22 +1448,39 @@
       // columns, say nothing about this scope's pages.
       const kept = candidates === null && loadedScope === JSON.stringify(target);
       const [pages, archive] = await Promise.all([
-        Promise.all(STATUSES.map(async (status) => {
-          // A column read past 600 cards (Load all) is read back at the store's page size, not cut to 600.
-          // Past its first page a column was read on by the fill 200 at a time, and is read back that way:
-          // 450 cards are 3 requests a change, not 15.
-          const loaded = kept ? columns[status]?.items.length ?? 0 : 0, size = reloadSize(loaded, TASK_PAGE_SIZE, CANDIDATE_PAGE, TASK_PAGE_SIZE);
-          return [status, await reloadPaged((cursor) => listTasks(target, status, "", cursor, size, BOARD), loaded, size)] as const;
-        })),
+        Promise.all(
+          STATUSES.map(async (status) => {
+            // A column read past 600 cards (Load all) is read back at the store's page size, not cut to 600.
+            // Past its first page a column was read on by the fill 200 at a time, and is read back that way:
+            // 450 cards are 3 requests a change, not 15.
+            const loaded = kept ? (columns[status]?.items.length ?? 0) : 0,
+              size = reloadSize(loaded, TASK_PAGE_SIZE, CANDIDATE_PAGE, TASK_PAGE_SIZE);
+            return [
+              status,
+              await reloadPaged(
+                (cursor) => listTasks(target, status, "", cursor, size, BOARD),
+                loaded,
+                size,
+              ),
+            ] as const;
+          }),
+        ),
         archived,
       ]);
       if (stale()) return "gave way";
       const read = Object.fromEntries(pages);
-      columns = keepUnchanged(read); candidates = null; loadedKey = key; loadedScope = JSON.stringify(target); archivedCount = archive.total;
+      columns = keepUnchanged(read);
+      candidates = null;
+      loadedKey = key;
+      loadedScope = JSON.stringify(target);
+      archivedCount = archive.total;
       inProgressCount = columns.in_progress?.total ?? 0;
       keepSelected(read);
       settled(quiet);
-      void loadCardReads(pages.flatMap(([, page]) => page.items.map((card) => card.id)), generation);
+      void loadCardReads(
+        pages.flatMap(([, page]) => page.items.map((card) => card.id)),
+        generation,
+      );
       void fillBoard(generation, key, target, current);
       return "applied";
     } catch (cause) {
@@ -927,16 +1492,24 @@
         held.board = boardGrace.held();
         // A background read that failed says so, and the next one that
         // succeeds clears what it said; neither touches the reader's own error.
-        if (!holding && !(quiet && error && !refreshError)) { error = failure("load", "tasks", cause); refreshError = quiet; }
+        if (!holding && !(quiet && error && !refreshError)) {
+          error = failure("load", "tasks", cause);
+          refreshError = quiet;
+        }
       }
       return "failed";
+    } finally {
+      if (!quiet && generation === revision && !disposed) loading = false;
     }
-    finally { if (!quiet && generation === revision && !disposed) loading = false; }
   }
   /** A read landed: a failure only an earlier background read reported is over. */
   function settled(quiet: boolean) {
-    boardGrace.succeeded(); held.board = null;
-    if (quiet && refreshError) { error = ""; refreshError = false; }
+    boardGrace.succeeded();
+    held.board = null;
+    if (quiet && refreshError) {
+      error = "";
+      refreshError = false;
+    }
   }
   /**
    * The rest of the board, read on its own after each read that landed: every
@@ -953,7 +1526,12 @@
    * change that adds tasks past a full column does the same, so the board
    * never settles short of its end while it is under the cap.
    */
-  function fillBoard(generation: number, key: string, target: Scope, current: SearchPlan): Promise<void> {
+  function fillBoard(
+    generation: number,
+    key: string,
+    target: Scope,
+    current: SearchPlan,
+  ): Promise<void> {
     fillRun = fillRest(generation, key, target, current);
     return fillRun;
   }
@@ -961,7 +1539,10 @@
     const touched = interactions;
     const stale = () => generation !== revision || disposed || key !== boardKey;
     const live = () => !stale() && !moving && touched === interactions;
-    const unread = current.mode === "search" ? candidates !== null && canLoadMore(candidates) : STATUSES.some((status) => columns[status]?.next_cursor);
+    const unread =
+      current.mode === "search"
+        ? candidates !== null && canLoadMore(candidates)
+        : STATUSES.some((status) => columns[status]?.next_cursor);
     // A fill that cannot start yet (a move or Load more is under way) asks for
     // the quiet re-read that starts it once the board is idle; a move's own
     // reload, which runs while `moving` is still set, would otherwise leave a
@@ -977,15 +1558,20 @@
       if (current.mode === "search") {
         let shown = candidates;
         if (!shown) return;
-        const read: CandidateRead = (query, cursor) => listTasks(current.scope, null, query, cursor, CANDIDATE_PAGE, BOARD);
+        const read: CandidateRead = (query, cursor) =>
+          listTasks(current.scope, null, query, cursor, CANDIDATE_PAGE, BOARD);
         await readAllCandidates(shown, current.word, read, (next) => {
           // Only over the set it read from: a reload or a Load more that replaced it wins.
           if (!live() || candidates !== shown) return false;
-          candidates = shown = next; columns = bucketByStatus(next.cards);
+          candidates = shown = next;
+          columns = bucketByStatus(next.cards);
           return true;
         });
         if (live() && candidates === shown && shown && candidatesComplete(shown)) {
-          if (JSON.stringify(current.scope) === JSON.stringify(target)) inProgressCount = (columns.in_progress?.items ?? []).filter((card) => !hiddenHere(card)).length;
+          if (JSON.stringify(current.scope) === JSON.stringify(target))
+            inProgressCount = (columns.in_progress?.items ?? []).filter(
+              (card) => !hiddenHere(card),
+            ).length;
           settled(true);
         }
         if (!stale() && candidates && canLoadMore(candidates) && !live()) background.schedule();
@@ -999,26 +1585,38 @@
           if (!live()) return false;
           // A page that read back what the column already shows draws nothing.
           if (samePage(columns[status], page)) return true;
-          columns = { ...columns, [status]: page }; grew = true; return true;
+          columns = { ...columns, [status]: page };
+          grew = true;
+          return true;
         },
         live,
         budget: MAX_CANDIDATES,
       });
       if (stale()) return;
-      if (outcome === "stopped" && !live()) { background.schedule(); return; }
+      if (outcome === "stopped" && !live()) {
+        background.schedule();
+        return;
+      }
       inProgressCount = columns.in_progress?.total ?? 0;
       // A fill that read on cleanly ends what an earlier failed one said.
       settled(true);
     } catch (cause) {
       // The board's own read, never the reader's: the next one that lands
       // clears it (`settled`), and an error the reader caused is left alone.
-      if (!stale() && !(error && !refreshError)) { error = failure("load", "all tasks", cause); refreshError = true; }
+      if (!stale() && !(error && !refreshError)) {
+        error = failure("load", "all tasks", cause);
+        refreshError = true;
+      }
     } finally {
       if (ticket === fillTicket) filling = false;
       // The cards it added need their verdicts and subtask counts, whether or
       // not it read to the end: a card shown without them must not look like
       // one nobody checked. The read before the fill asked for its own.
-      if (grew && !stale()) void loadCardReads(Object.values(columns).flatMap((page) => page?.items.map((card) => card.id) ?? []), generation);
+      if (grew && !stale())
+        void loadCardReads(
+          Object.values(columns).flatMap((page) => page?.items.map((card) => card.id) ?? []),
+          generation,
+        );
     }
   }
   /** Drops from the selection what the read no longer holds; an unchanged selection keeps its identity. */
@@ -1034,14 +1632,22 @@
   async function loadVerdicts(ids: string[], generation: number) {
     try {
       const read = await getBoardVerdicts(ids);
-      if (generation === revision && !disposed) { if (!sameVerdicts(verdicts, read)) verdicts = read; verdictError = ""; verdictGrace.succeeded(); held.verdicts = null; }
+      if (generation === revision && !disposed) {
+        if (!sameVerdicts(verdicts, read)) verdicts = read;
+        verdictError = "";
+        verdictGrace.succeeded();
+        held.verdicts = null;
+      }
     } catch (cause) {
       if (generation !== revision || disposed) return;
       // A busy refusal keeps the chips on screen for a bounded grace (`busyGrace.ts`); anything else clears them and says so.
       const holding = verdictGrace.failed(cause);
       held.verdicts = verdictGrace.held();
       if (holding) background.schedule();
-      else { verdicts = new Map(); verdictError = explainError(cause); }
+      else {
+        verdicts = new Map();
+        verdictError = explainError(cause);
+      }
     }
   }
   /**
@@ -1052,13 +1658,21 @@
   async function loadLineage(ids: string[], generation: number) {
     try {
       const read = await getBoardLineage(ids);
-      if (generation === revision && !disposed) { if (!sameLineage(lineage, read)) lineage = read; lineageError = ""; lineageGrace.succeeded(); held.lineage = null; }
+      if (generation === revision && !disposed) {
+        if (!sameLineage(lineage, read)) lineage = read;
+        lineageError = "";
+        lineageGrace.succeeded();
+        held.lineage = null;
+      }
     } catch (cause) {
       if (generation !== revision || disposed) return;
       const holding = lineageGrace.failed(cause);
       held.lineage = lineageGrace.held();
       if (holding) background.schedule();
-      else { lineage = new Map(); lineageError = explainError(cause); }
+      else {
+        lineage = new Map();
+        lineageError = explainError(cause);
+      }
     }
   }
   async function loadReadiness(ids: string[], generation: number) {
@@ -1103,17 +1717,24 @@
    * debounced keystroke and would reset the dock's paging and selection under
    * a reader who is only typing.
    */
-  function taskWritten() { archiveToken++; }
+  function taskWritten() {
+    archiveToken++;
+  }
   function loadedHas(id: string, pages: Partial<Record<TaskStatus, Page<TaskCard>>>): boolean {
     return Object.values(pages).some((page) => page?.items.some((item) => item.id === id));
   }
   async function loadUnread(target: Scope = scope) {
-    const ticket = ++unreadRevision, key = JSON.stringify(target);
+    const ticket = ++unreadRevision,
+      key = JSON.stringify(target);
     try {
       const page = await listAttention(target, "unread");
-      if (!disposed && ticket === unreadRevision && key === JSON.stringify(scope)) { unread = page.total; unreadError = ""; }
+      if (!disposed && ticket === unreadRevision && key === JSON.stringify(scope)) {
+        unread = page.total;
+        unreadError = "";
+      }
     } catch (cause) {
-      if (!disposed && ticket === unreadRevision && key === JSON.stringify(scope)) unreadError = explainError(cause);
+      if (!disposed && ticket === unreadRevision && key === JSON.stringify(scope))
+        unreadError = explainError(cause);
     }
   }
   async function refresh() {
@@ -1122,13 +1743,24 @@
     // Retry beside a failed membership read reloaded everything except the
     // thing that failed.
     membershipToken++;
-    try { await catalog(); } catch (cause) { catalogError = failure("refresh", "repositories and workspaces", cause); }
-    if (initialized && active && !disposed) { await loadBoard(); await loadUnread(); }
+    try {
+      await catalog();
+    } catch (cause) {
+      catalogError = failure("refresh", "repositories and workspaces", cause);
+    }
+    if (initialized && active && !disposed) {
+      await loadBoard();
+      await loadUnread();
+    }
   }
   /** The Refresh button: disabled until its read lands, which is what tells a caller it finished. */
   async function explicitRefresh() {
     refreshing = true;
-    try { await (initialized ? refresh() : initialize()); } finally { refreshing = false; }
+    try {
+      await (initialized ? refresh() : initialize());
+    } finally {
+      refreshing = false;
+    }
   }
   /**
    * Keeping the board current after a change made elsewhere — an agent over
@@ -1147,15 +1779,23 @@
       // focused or not; on every change they cost a read of runs and one per
       // live run (workbench reads, no git). Their own timer still stops on blur.
       void boardAgents.refresh();
-      if (loading || moving) { background.schedule(); return; }
+      if (loading || moving) {
+        background.schedule();
+        return;
+      }
       membershipToken++;
       let failed = false;
-      try { await catalog(); catalogGrace.succeeded(); held.catalog = null; } catch (cause) {
+      try {
+        await catalog();
+        catalogGrace.succeeded();
+        held.catalog = null;
+      } catch (cause) {
         failed = true;
         // A busy refusal keeps the catalog as it is for a bounded grace; anything else is said.
         const holding = catalogGrace.failed(cause);
         held.catalog = catalogGrace.held();
-        if (!disposed && !holding) catalogError = failure("refresh", "repositories and workspaces", cause);
+        if (!disposed && !holding)
+          catalogError = failure("refresh", "repositories and workspaces", cause);
       }
       const outcome = await readBoard(scope, plan, true);
       // The reader started something meanwhile: ask again as it stands. A failure is the loader's to retry, with backoff.
@@ -1166,23 +1806,42 @@
       await cardRun;
       await loadUnread();
       // Chips held through a refusal are stale: the loader asks again, backing off, until they land or the grace ends.
-      return failed || outcome === "failed" || held.verdicts !== null || held.lineage !== null ? "failed" : undefined;
+      return failed || outcome === "failed" || held.verdicts !== null || held.lineage !== null
+        ? "failed"
+        : undefined;
     },
-    onError: (cause) => { if (!disposed) liveNotice = `${failure("keep", "live updates running", cause)} Use Refresh.`; },
+    onError: (cause) => {
+      if (!disposed) liveNotice = `${failure("keep", "live updates running", cause)} Use Refresh.`;
+    },
   });
+  // biome-ignore format: pinned single-line function in foreground.contract.test.ts
   function scheduleRefresh() { background.schedule(); }
   async function initialize(path: string | null = repositoryPath) {
     const ticket = ++initializationRevision;
-    revision++; unreadRevision++; initialized = false; loading = true; catalogError = "";
+    revision++;
+    unreadRevision++;
+    initialized = false;
+    loading = true;
+    catalogError = "";
     try {
       const repo = path ? await registerRepository(path) : null;
       if (disposed || ticket !== initializationRevision) return;
       scope = repo ? { kind: "repository", id: repo.id } : { kind: "global" };
       await catalog();
       if (!disposed && ticket === initializationRevision) initialized = true;
-    } catch (cause) { if (!disposed && ticket === initializationRevision) { catalogError = failure("load", "tasks", cause); loading = false; } }
+    } catch (cause) {
+      if (!disposed && ticket === initializationRevision) {
+        catalogError = failure("load", "tasks", cause);
+        loading = false;
+      }
+    }
   }
-  $effect(() => { const path = repositoryPath; untrack(() => { void initialize(path); }); });
+  $effect(() => {
+    const path = repositoryPath;
+    untrack(() => {
+      void initialize(path);
+    });
+  });
   // The back link from a terminal session (see `taskOpen.ts`). Waits for the
   // board to finish starting — its restore of the last open tab would
   // otherwise replace the task asked for — and for any edit in progress,
@@ -1194,7 +1853,10 @@
       if (!consumeTaskOpen(id)) return;
       // Said where it can be seen: the ceiling's own message is for a screen
       // reader, and this request came from another surface.
-      if (refuseAtCeiling(id)) { error = announce; return; }
+      if (refuseAtCeiling(id)) {
+        error = announce;
+        return;
+      }
       void openTask(id);
     });
   });
@@ -1204,7 +1866,10 @@
   // says so too. Read only while the board is shown.
   const boardAgents = createBoardAgents();
   $effect(() => {
-    if (!active) { boardAgents.stop(); return; }
+    if (!active) {
+      boardAgents.stop();
+      return;
+    }
     untrack(() => boardAgents.start());
     return () => boardAgents.stop();
   });
@@ -1231,13 +1896,26 @@
   function agentsTitle(summary: TaskAgentSummary): string {
     const floor = $boardAgents.complete ? "" : "at least ";
     const working = `${floor}${summary.working} ${summary.working === 1 ? "agent" : "agents"} working`;
-    return summary.asking ? `${working} · ${summary.asking} ${summary.asking === 1 ? "needs" : "need"} you` : working;
+    return summary.asking
+      ? `${working} · ${summary.asking} ${summary.asking === 1 ? "needs" : "need"} you`
+      : working;
   }
   onMount(() => {
     const listeners = createListenerTracker();
-    const changed = () => { scheduleRefresh(); };
-    listeners.track(subscribeWorkbenchChanges({ changed, unavailable: (message) => { if (!disposed) liveNotice = `Couldn't watch for live updates. ${message} Use Refresh.`; } }));
-    const stopClock = createAdaptiveTimer(() => { now = Math.floor(Date.now() / 1000); }, 30_000);
+    const changed = () => {
+      scheduleRefresh();
+    };
+    listeners.track(
+      subscribeWorkbenchChanges({
+        changed,
+        unavailable: (message) => {
+          if (!disposed) liveNotice = `Couldn't watch for live updates. ${message} Use Refresh.`;
+        },
+      }),
+    );
+    const stopClock = createAdaptiveTimer(() => {
+      now = Math.floor(Date.now() / 1000);
+    }, 30_000);
     const returned = createLiveReturn();
     const onForeground = () => {
       boardAgents.wake();
@@ -1246,7 +1924,8 @@
       if (!readBackgroundDocument()) checkoutToken++;
       // Only a hidden window pauses the board: one on screen beside another
       // app is where an agent's new task is meant to show up (`liveOnScreen`).
-      const visible = liveOnScreen(), back = returned(visible);
+      const visible = liveOnScreen(),
+        back = returned(visible);
       if (!visible) {
         background.reset();
         return;
@@ -1255,9 +1934,22 @@
       if (back) scheduleRefresh();
     };
     listeners.track(stopClock);
-    listeners.track(bindForegroundChanges(document, typeof window === "undefined" ? null : window, onForeground));
+    listeners.track(
+      bindForegroundChanges(document, typeof window === "undefined" ? null : window, onForeground),
+    );
     return () => {
-      disposed = true; suggestWatch.reset(); revision++; unreadRevision++; initializationRevision++; openingRevision++; pendingUpdate?.stop(); background.dispose(); clearTimeout(undoTimer); clearTimeout(skipClickTimer); dropFrame.cancel(); listeners.dispose();
+      disposed = true;
+      suggestWatch.reset();
+      revision++;
+      unreadRevision++;
+      initializationRevision++;
+      openingRevision++;
+      pendingUpdate?.stop();
+      background.dispose();
+      clearTimeout(undoTimer);
+      clearTimeout(skipClickTimer);
+      dropFrame.cancel();
+      listeners.dispose();
       // Leaving the board ends the undo window rather than dropping it: the
       // reader saw these tasks go, so they go.
       if (pendingDelete && !pendingDelete.running) void commitPendingDelete();
@@ -1268,12 +1960,22 @@
     // Keyed on what the store is asked, not the text: a keystroke that only
     // changes the ranking or a filter re-reads nothing.
     boardKey;
-    const target = untrack(() => scope), current = untrack(() => plan);
+    const target = untrack(() => scope),
+      current = untrack(() => plan);
     // Another scope or search: what was held belongs to the old one, and so does a paging click waiting its turn.
-    if (untrack(() => loadedKey) !== boardKey) { forgetHeld(); deferredPaging = null; }
+    if (untrack(() => loadedKey) !== boardKey) {
+      forgetHeld();
+      deferredPaging = null;
+    }
     loading = true;
-    const timer = setTimeout(() => { void loadBoard(target, current); void loadUnread(target); }, 250);
-    return () => { clearTimeout(timer); revision++; };
+    const timer = setTimeout(() => {
+      void loadBoard(target, current);
+      void loadUnread(target);
+    }, 250);
+    return () => {
+      clearTimeout(timer);
+      revision++;
+    };
   });
   // ---- Where each repository's checkout is -------------------------------
   // Read before anyone acts, so a moved or deleted checkout is marked on its
@@ -1284,8 +1986,12 @@
   let checkouts = $state.raw<ReadonlyMap<string, CheckoutHealth>>(new Map());
   let checkoutToken = $state(0);
   let checkoutRevision = 0;
-  const checkoutKey = $derived(repositories.map((repo) => `${repo.id}|${repo.identity_key}`).join("\n"));
-  const uncheckedCheckouts = $derived([...checkouts.values()].filter((health) => health.state === "unknown"));
+  const checkoutKey = $derived(
+    repositories.map((repo) => `${repo.id}|${repo.identity_key}`).join("\n"),
+  );
+  const uncheckedCheckouts = $derived(
+    [...checkouts.values()].filter((health) => health.state === "unknown"),
+  );
   /** The failure a red notice above the read notes already states. */
   const statedFailure = $derived(catalogError || error);
   /** A read note's cause, or a pointer to the notice above when it says the same thing. */
@@ -1320,10 +2026,14 @@
     }
     const id = scope.id;
     workspaceMemberIds = null;
-    void getWorkspace(id).then((full) => {
-      if (disposed || scope.kind !== "workspace" || scope.id !== id) return;
-      workspaceMemberIds = full.repository_ids;
-    }).catch((cause) => { if (!disposed) catalogError = failure("read", "this workspace's repositories", cause); });
+    void getWorkspace(id)
+      .then((full) => {
+        if (disposed || scope.kind !== "workspace" || scope.id !== id) return;
+        workspaceMemberIds = full.repository_ids;
+      })
+      .catch((cause) => {
+        if (!disposed) catalogError = failure("read", "this workspace's repositories", cause);
+      });
   });
   $effect(() => {
     if (!addMenu || !addMenuEl) return;
@@ -1340,7 +2050,8 @@
     if (scope.kind !== "workspace" || ids.length === 0) return;
     const saved = await attachRepositories(scope.id, ids);
     if (disposed) return;
-    if (scope.kind === "workspace" && scope.id === saved.id) workspaceMemberIds = saved.repository_ids;
+    if (scope.kind === "workspace" && scope.id === saved.id)
+      workspaceMemberIds = saved.repository_ids;
   }
   /** What just happened, said in full: adding here also joins a workspace. */
   function addedAnnouncement(names: string[]): string {
@@ -1362,8 +2073,11 @@
       await catalog();
       announce = addedAnnouncement(added.map((repo) => repo.name));
       toastStore.success(announce);
-    } catch (cause) { catalogError = failure("add", "repositories", cause); }
-    finally { adding = false; }
+    } catch (cause) {
+      catalogError = failure("add", "repositories", cause);
+    } finally {
+      adding = false;
+    }
   }
   /**
    * Join repositories the catalog already holds to this workspace.
@@ -1380,10 +2094,15 @@
       await attachToScope(ids);
       if (disposed) return;
       await catalog();
-      announce = addedAnnouncement(ids.map((id) => repositories.find((repo) => repo.id === id)?.name ?? id));
+      announce = addedAnnouncement(
+        ids.map((id) => repositories.find((repo) => repo.id === id)?.name ?? id),
+      );
       toastStore.success(announce);
-    } catch (cause) { catalogError = failure("add", "repositories", cause); }
-    finally { adding = false; }
+    } catch (cause) {
+      catalogError = failure("add", "repositories", cause);
+    } finally {
+      adding = false;
+    }
   }
   /**
    * Point a repository at the checkout it moved to (`repositoryRelink.ts`).
@@ -1395,22 +2114,36 @@
     if (relinking || busy) return;
     relinking = true;
     try {
-      const io = defaultRelinkIO(() => invoke<string | null>("cmd_pick_folder"), (prompt) => askConfirm(prompt));
+      const io = defaultRelinkIO(
+        () => invoke<string | null>("cmd_pick_folder"),
+        (prompt) => askConfirm(prompt),
+      );
       await settleRelink(await relinkCheckout(repo, io));
-    } finally { if (!disposed) relinking = false; }
+    } finally {
+      if (!disposed) relinking = false;
+    }
   }
   async function retryRelink() {
     const pending = relinkPending;
     if (!pending || relinking) return;
     relinking = true;
-    try { await settleRelink(await pending.retry()); }
-    finally { if (!disposed) relinking = false; }
+    try {
+      await settleRelink(await pending.retry());
+    } finally {
+      if (!disposed) relinking = false;
+    }
   }
   async function settleRelink(outcome: RelinkOutcome) {
     if (disposed || outcome.kind === "cancelled") return;
-    if (outcome.kind === "uncertain") { relinkPending = outcome; return; }
+    if (outcome.kind === "uncertain") {
+      relinkPending = outcome;
+      return;
+    }
     relinkPending = null;
-    if (outcome.kind === "failed") { catalogError = outcome.message; return; }
+    if (outcome.kind === "failed") {
+      catalogError = outcome.message;
+      return;
+    }
     announce = outcome.message;
     toastStore.success(outcome.message);
     // A repository write, not a task write: the tasks are untouched, so the
@@ -1423,7 +2156,9 @@
       const path = await invoke<string | null>("cmd_pick_folder");
       if (!path) return;
       await addPaths([path]);
-    } catch (cause) { catalogError = failure("add", "the folder", cause); }
+    } catch (cause) {
+      catalogError = failure("add", "the folder", cause);
+    }
   }
   function toggleAddMenu() {
     if (adding) return;
@@ -1431,7 +2166,10 @@
     // With nothing to list, the menu would be one "Choose folder…" row; go
     // straight there. A workspace with registered repositories to join has
     // rows even when no tab is open, so it must not take that shortcut.
-    if (menuTabs.length === 0 && attachable.length === 0) { void pickFolder(); return; }
+    if (menuTabs.length === 0 && attachable.length === 0) {
+      void pickFolder();
+      return;
+    }
     addMenu = !addMenu;
   }
   function onAddMenuKey(event: KeyboardEvent) {
@@ -1441,23 +2179,52 @@
       closeAddMenu({ restoreFocus: true });
       return;
     }
-    const items = [...(event.currentTarget as HTMLElement).querySelectorAll<HTMLElement>('[role="menuitem"]')];
+    const items = [
+      ...(event.currentTarget as HTMLElement).querySelectorAll<HTMLElement>('[role="menuitem"]'),
+    ];
     if (items.length === 0) return;
     const index = Math.max(0, items.indexOf(event.target as HTMLElement));
-    if (event.key === "ArrowDown") { event.preventDefault(); items[(index + 1) % items.length]?.focus(); }
-    else if (event.key === "ArrowUp") { event.preventDefault(); items[(index - 1 + items.length) % items.length]?.focus(); }
-    else if (event.key === "Home") { event.preventDefault(); items[0]?.focus(); }
-    else if (event.key === "End") { event.preventDefault(); items[items.length - 1]?.focus(); }
+    if (event.key === "ArrowDown") {
+      event.preventDefault();
+      items[(index + 1) % items.length]?.focus();
+    } else if (event.key === "ArrowUp") {
+      event.preventDefault();
+      items[(index - 1 + items.length) % items.length]?.focus();
+    } else if (event.key === "Home") {
+      event.preventDefault();
+      items[0]?.focus();
+    } else if (event.key === "End") {
+      event.preventDefault();
+      items[items.length - 1]?.focus();
+    }
   }
   async function moreRepositories() {
     if (!repositoryCursor) return;
-    try { const next = await listRepositories(repositoryCursor); repositories = [...repositories, ...next.items.filter((r) => !repositories.some((old) => old.id === r.id))]; repositoryCursor = next.next_cursor; repositoryTotal = next.total; }
-    catch (cause) { catalogError = failure("load", "more repositories", cause); }
+    try {
+      const next = await listRepositories(repositoryCursor);
+      repositories = [
+        ...repositories,
+        ...next.items.filter((r) => !repositories.some((old) => old.id === r.id)),
+      ];
+      repositoryCursor = next.next_cursor;
+      repositoryTotal = next.total;
+    } catch (cause) {
+      catalogError = failure("load", "more repositories", cause);
+    }
   }
   async function moreWorkspaces() {
     if (!workspaceCursor) return;
-    try { const next = await listWorkspaces(workspaceCursor); workspaces = [...workspaces, ...next.items.filter((r) => !workspaces.some((old) => old.id === r.id))]; workspaceCursor = next.next_cursor; workspaceTotal = next.total; }
-    catch (cause) { catalogError = failure("load", "more workspaces", cause); }
+    try {
+      const next = await listWorkspaces(workspaceCursor);
+      workspaces = [
+        ...workspaces,
+        ...next.items.filter((r) => !workspaces.some((old) => old.id === r.id)),
+      ];
+      workspaceCursor = next.next_cursor;
+      workspaceTotal = next.total;
+    } catch (cause) {
+      catalogError = failure("load", "more workspaces", cause);
+    }
   }
   /**
    * Whether the open task, and the Quick Enhance sheet if one is up, may be
@@ -1475,10 +2242,15 @@
   async function confirmDiscard(_message: string): Promise<boolean> {
     if (!(await canLeaveSession())) return false;
     dropDraftSessionTab();
-    return !workspaceEditor || await workspaceHandle?.canLeave() === true;
+    return !workspaceEditor || (await workspaceHandle?.canLeave()) === true;
   }
   async function openQuickEnhance(id: string) {
-    if (!(await confirmDiscard("Open Quick Enhance? Unsaved edits in the current editor will be discarded."))) return;
+    if (
+      !(await confirmDiscard(
+        "Open Quick Enhance? Unsaved edits in the current editor will be discarded.",
+      ))
+    )
+      return;
     session = null;
     enhanceId = id;
     // Opening the sheet to look at a task must never spend a model request.
@@ -1500,18 +2272,25 @@
       if (tab?.draft) taskTabs = closeTaskTab(taskTabs, id);
       return;
     }
-    opening = true; const ticket = ++openingRevision;
+    opening = true;
+    const ticket = ++openingRevision;
     try {
       const full = await bounded(getTask(id));
       if (disposed || ticket !== openingRevision) return;
       session = { tabId: full.id, pane: full.id, value: full };
-      taskTabs = updateTaskTab(taskTabs, id, { title: full.title, status: full.status, draft: false });
+      taskTabs = updateTaskTab(taskTabs, id, {
+        title: full.title,
+        status: full.status,
+        draft: false,
+      });
     } catch (cause) {
       if (!disposed && ticket === openingRevision) {
         error = failure("open", "the task", cause);
         taskTabs = closeTaskTab(taskTabs, id);
       }
-    } finally { if (!disposed && ticket === openingRevision) opening = false; }
+    } finally {
+      if (!disposed && ticket === openingRevision) opening = false;
+    }
   }
   async function closeOpenTab(id: string) {
     if (session?.tabId === id) {
@@ -1555,14 +2334,22 @@
     try {
       const result = await applyMove(writes);
       if (disposed) return;
-      try { await catalog(); } catch (cause) { catalogError = failure("refresh", "repositories and workspaces", cause); }
+      try {
+        await catalog();
+      } catch (cause) {
+        catalogError = failure("refresh", "repositories and workspaces", cause);
+      }
       if (result.failed.length) {
         catalogError = `${name} did not finish moving: ${result.failed.length} of ${writes.length} ${writes.length === 1 ? "workspace" : "workspaces"} couldn't be updated. ${result.failed[0]?.error ?? ""}`;
       } else {
         announce = `${name} moved ${delta < 0 ? "up" : "down"}`;
       }
-      boardEl?.querySelector<HTMLElement>(`[data-workspace-row="${CSS.escape(id)}"] > button`)?.focus();
-    } finally { if (!disposed) movingGroup = false; }
+      boardEl
+        ?.querySelector<HTMLElement>(`[data-workspace-row="${CSS.escape(id)}"] > button`)
+        ?.focus();
+    } finally {
+      if (!disposed) movingGroup = false;
+    }
   }
   /**
    * Make a workspace of every named tab group that has none yet
@@ -1574,36 +2361,60 @@
     importingGroups = true;
     try {
       for (let page = 0; workspaceCursor && page < 50; page++) await moreWorkspaces();
-      if (workspaceCursor) { catalogError = "Not every workspace could be read, so the import couldn't tell which tab groups already have one."; return; }
+      if (workspaceCursor) {
+        catalogError =
+          "Not every workspace could be read, so the import couldn't tell which tab groups already have one.";
+        return;
+      }
       const report = await importTabGroups(importableGroups, workspaces);
       if (disposed) return;
-      try { await catalog(); } catch (cause) { catalogError = failure("refresh", "repositories and workspaces", cause); }
+      try {
+        await catalog();
+      } catch (cause) {
+        catalogError = failure("refresh", "repositories and workspaces", cause);
+      }
       announce = importSummary(report);
       if (report.created.length) toastStore.success(announce);
-      if (report.failed.length) catalogError = `${announce} ${report.failed.map((entry) => `${entry.name}: ${entry.error}`).join(" ")}`;
+      if (report.failed.length)
+        catalogError = `${announce} ${report.failed.map((entry) => `${entry.name}: ${entry.error}`).join(" ")}`;
       else if (!report.created.length) toastStore.info(announce);
-    } catch (cause) { if (!disposed) catalogError = failure("import", "tab groups", cause); }
-    finally { if (!disposed) importingGroups = false; }
+    } catch (cause) {
+      if (!disposed) catalogError = failure("import", "tab groups", cause);
+    } finally {
+      if (!disposed) importingGroups = false;
+    }
   }
   async function newWorkspace() {
-    if (busy || !await confirmDiscard("Open a new workspace?") || disposed) return;
-    session = null; taskTabs = emptyTaskTabs(); enhanceId = null; workspaceEditor = { value: null };
+    if (busy || !(await confirmDiscard("Open a new workspace?")) || disposed) return;
+    session = null;
+    taskTabs = emptyTaskTabs();
+    enhanceId = null;
+    workspaceEditor = { value: null };
   }
   async function editWorkspace(id: string) {
     if (busy) return;
-    opening = true; const ticket = ++openingRevision;
+    opening = true;
+    const ticket = ++openingRevision;
     try {
-      if (!await confirmDiscard("Open workspace settings?")) return;
+      if (!(await confirmDiscard("Open workspace settings?"))) return;
       const full = await bounded(getWorkspace(id));
       if (disposed || ticket !== openingRevision) return;
-      session = null; taskTabs = emptyTaskTabs(); enhanceId = null; workspaceEditor = { value: full };
-    } catch (cause) { if (!disposed && ticket === openingRevision) error = failure("open", "workspace settings", cause); }
-    finally { if (!disposed && ticket === openingRevision) opening = false; }
+      session = null;
+      taskTabs = emptyTaskTabs();
+      enhanceId = null;
+      workspaceEditor = { value: full };
+    } catch (cause) {
+      if (!disposed && ticket === openingRevision)
+        error = failure("open", "workspace settings", cause);
+    } finally {
+      if (!disposed && ticket === openingRevision) opening = false;
+    }
   }
   /** Ask Manvi which open tasks to start next. The newest ask wins; a stale answer never replaces it. */
   async function askSuggest() {
     const ticket = ++suggestTicket;
-    suggestLoading = true; suggestError = "";
+    suggestLoading = true;
+    suggestError = "";
     try {
       const answer = await suggestTasks({
         limit: 5,
@@ -1614,8 +2425,11 @@
       suggestion = answer;
     } catch (cause) {
       if (disposed || ticket !== suggestTicket) return;
-      suggestion = null; suggestError = failure("ask", "Manvi for suggestions", cause);
-    } finally { if (!disposed && ticket === suggestTicket) suggestLoading = false; }
+      suggestion = null;
+      suggestError = failure("ask", "Manvi for suggestions", cause);
+    } finally {
+      if (!disposed && ticket === suggestTicket) suggestLoading = false;
+    }
   }
   function toggleSuggest() {
     showSuggest = !showSuggest;
@@ -1625,24 +2439,35 @@
   /** Ask Manvi for a priority proposal. The newest ask wins. Accepting a row is separate and does not replace the proposal. */
   async function askOrganize() {
     const ticket = ++organizeTicket;
-    organizeLoading = true; organizeError = "";
+    organizeLoading = true;
+    organizeError = "";
     try {
-      const answer = await organizeTasks(scope.kind === "repository" ? { repository_id: scope.id } : {});
+      const answer = await organizeTasks(
+        scope.kind === "repository" ? { repository_id: scope.id } : {},
+      );
       if (disposed || ticket !== organizeTicket) return;
       organization = answer;
       organizeOutcomes = {};
       organizeEpoch++;
     } catch (cause) {
       if (disposed || ticket !== organizeTicket) return;
-      organization = null; organizeError = failure("ask", "Manvi to organize tasks", cause);
-    } finally { if (!disposed && ticket === organizeTicket) organizeLoading = false; }
+      organization = null;
+      organizeError = failure("ask", "Manvi to organize tasks", cause);
+    } finally {
+      if (!disposed && ticket === organizeTicket) organizeLoading = false;
+    }
   }
   function toggleOrganize() {
     showOrganize = !showOrganize;
     if (showOrganize && !organizeLoading) void askOrganize();
   }
   function organizeRowRefusal(error: unknown): boolean {
-    return error instanceof WorkbenchError && (error.code === "revision_conflict" || error.code === "field_locked" || error.code === "not_found");
+    return (
+      error instanceof WorkbenchError &&
+      (error.code === "revision_conflict" ||
+        error.code === "field_locked" ||
+        error.code === "not_found")
+    );
   }
   /**
    * Write the accepted rows. Each one is read again first. A task edited since
@@ -1653,13 +2478,16 @@
   async function acceptOrganized(ids: string[]) {
     const proposal = organization;
     if (!proposal || organizeApplying || ids.length === 0) return;
-    organizeApplying = true; organizeError = "";
+    organizeApplying = true;
+    organizeError = "";
     const outcomes = { ...organizeOutcomes };
     let applied = 0;
     const refusalText = (reason: "different_task" | "edited" | "priority_moved") =>
-      reason === "edited" ? "This task was edited since the proposal. It was not changed."
-      : reason === "priority_moved" ? "Its priority changed since the proposal. It was not changed."
-      : "The task that was read is not the one in the proposal. It was not changed.";
+      reason === "edited"
+        ? "This task was edited since the proposal. It was not changed."
+        : reason === "priority_moved"
+          ? "Its priority changed since the proposal. It was not changed."
+          : "The task that was read is not the one in the proposal. It was not changed.";
     try {
       for (const id of ids) {
         const change = proposal.changes.find((row) => row.id === id);
@@ -1678,7 +2506,8 @@
         if (disposed) return;
         try {
           const decision = await applyOrganizedPriority(change, current, (priority) =>
-            bounded(putTask(taskWrite(id, change.revision, { ...taskDraft(current), priority }))));
+            bounded(putTask(taskWrite(id, change.revision, { ...taskDraft(current), priority }))),
+          );
           if (decision.action === "apply") {
             outcomes[id] = `Accepted: ${priorityLabel(change.from)} → ${priorityLabel(change.to)}.`;
             applied++;
@@ -1696,7 +2525,11 @@
       organizeOutcomes = outcomes;
       organizeApplying = false;
       if (applied > 0 && !disposed) {
-        try { await refresh(); } catch (cause) { if (!organizeError) organizeError = failure("refresh", "the board", cause); }
+        try {
+          await refresh();
+        } catch (cause) {
+          if (!organizeError) organizeError = failure("refresh", "the board", cause);
+        }
       }
     }
   }
@@ -1704,22 +2537,38 @@
     if (session?.tabId === id && session.value) return;
     if (busy) return;
     if (refuseAtCeiling(id)) return;
-    opening = true; const ticket = ++openingRevision;
+    opening = true;
+    const ticket = ++openingRevision;
     try {
       if (!(await canLeaveSession())) return;
       dropDraftSessionTab();
       if (disposed || ticket !== openingRevision) return;
       const full = await bounded(getTask(id));
       if (disposed || ticket !== openingRevision) return;
-      workspaceEditor = null; enhanceId = null;
-      taskTabs = openTaskTab(taskTabs, { id: full.id, title: full.title, status: full.status, draft: false });
+      workspaceEditor = null;
+      enhanceId = null;
+      taskTabs = openTaskTab(taskTabs, {
+        id: full.id,
+        title: full.title,
+        status: full.status,
+        draft: false,
+      });
       session = { tabId: full.id, pane: full.id, value: full };
-    } catch (cause) { if (!disposed && ticket === openingRevision) error = failure("open", "the task", cause); }
-    finally { if (!disposed && ticket === openingRevision) opening = false; }
+    } catch (cause) {
+      if (!disposed && ticket === openingRevision) error = failure("open", "the task", cause);
+    } finally {
+      if (!disposed && ticket === openingRevision) opening = false;
+    }
   }
   function openLoaded(task: Task) {
-    workspaceEditor = null; enhanceId = null;
-    taskTabs = openTaskTab(taskTabs, { id: task.id, title: task.title, status: task.status, draft: false });
+    workspaceEditor = null;
+    enhanceId = null;
+    taskTabs = openTaskTab(taskTabs, {
+      id: task.id,
+      title: task.title,
+      status: task.status,
+      draft: false,
+    });
     session = { tabId: task.id, pane: task.id, value: task };
   }
   /**
@@ -1728,29 +2577,50 @@
    * lands. Stop, a new search or a new scope ends an `all` walk between pages.
    */
   async function loadMoreCandidates(all = false) {
-    const set = candidates, current = plan;
+    const set = candidates,
+      current = plan;
     if (!set || loadedKey !== boardKey) return;
-    if (loading || moving) { deferPaging(() => void loadMoreCandidates(all)); return; }
+    if (loading || moving) {
+      deferPaging(() => void loadMoreCandidates(all));
+      return;
+    }
     if (!canLoadMore(set)) return;
-    const generation = revision, key = boardKey;
+    const generation = revision,
+      key = boardKey;
     const stale = () => generation !== revision || disposed || key !== boardKey;
-    interactions++; loading = true; paging = true; loadingAll = all ? "search" : null; stopLoadingAll = false; error = ""; refreshError = false;
-    const read: CandidateRead = (query, cursor) => listTasks(current.scope, null, query, cursor, CANDIDATE_PAGE, BOARD);
+    interactions++;
+    loading = true;
+    paging = true;
+    loadingAll = all ? "search" : null;
+    stopLoadingAll = false;
+    error = "";
+    refreshError = false;
+    const read: CandidateRead = (query, cursor) =>
+      listTasks(current.scope, null, query, cursor, CANDIDATE_PAGE, BOARD);
     const show = (next: CandidateSet) => {
       if (stale()) return false;
-      candidates = next; columns = bucketByStatus(next.cards);
+      candidates = next;
+      columns = bucketByStatus(next.cards);
       announce = `Searched ${next.broad.loaded} of ${next.broad.total} tasks.`;
       return !stopLoadingAll;
     };
     try {
       if (all) await readAllCandidates(set, current.word, read, show);
       else show(await nextCandidates(set, current.word, read));
-    } catch (cause) { if (generation === revision && !disposed) error = failure("load", "more tasks", cause); }
-    finally { loadingAll = null; paging = false; if (generation === revision && !disposed) loading = false; }
+    } catch (cause) {
+      if (generation === revision && !disposed) error = failure("load", "more tasks", cause);
+    } finally {
+      loadingAll = null;
+      paging = false;
+      if (generation === revision && !disposed) loading = false;
+    }
   }
   /** Whether a column has cards beyond the loaded ones, so the end of what is loaded is not its end. */
   function tailUnknown(status: TaskStatus): boolean {
-    return Boolean(columns[status]?.next_cursor) || (searching && candidates !== null && !candidatesComplete(candidates));
+    return (
+      Boolean(columns[status]?.next_cursor) ||
+      (searching && candidates !== null && !candidatesComplete(candidates))
+    );
   }
   /**
    * Read a column to its true end, so a card sent to the bottom is positioned
@@ -1762,36 +2632,77 @@
     if (!tailUnknown(status)) return true;
     const refusal = `${STATUS_LABELS[status]} has more tasks than are loaded, so the card was not moved to its end. ${searching ? "Load more tasks, or clear the search," : "Try again,"} then move it again.`;
     const page = columns[status];
-    if (searching || !page || loadedKey !== boardKey) { error = refusal; return false; }
-    const generation = revision, key = boardKey;
-    interactions++; loading = true; error = ""; refreshError = false;
+    if (searching || !page || loadedKey !== boardKey) {
+      error = refusal;
+      return false;
+    }
+    const generation = revision,
+      key = boardKey;
+    interactions++;
+    loading = true;
+    error = "";
+    refreshError = false;
     try {
-      const all = await readToEnd((cursor) => listTasks(scope, status, "", cursor, TASK_PAGE_SIZE, BOARD), page);
+      const all = await readToEnd(
+        (cursor) => listTasks(scope, status, "", cursor, TASK_PAGE_SIZE, BOARD),
+        page,
+      );
       if (generation !== revision || disposed || key !== boardKey) return false;
-      if (!all) { error = refusal; return false; }
+      if (!all) {
+        error = refusal;
+        return false;
+      }
       columns = { ...columns, [status]: all };
       return true;
-    } catch (cause) { if (generation === revision && !disposed) error = failure("load", "the column", cause); return false; }
-    finally { if (generation === revision && !disposed) loading = false; }
+    } catch (cause) {
+      if (generation === revision && !disposed) error = failure("load", "the column", cause);
+      return false;
+    } finally {
+      if (generation === revision && !disposed) loading = false;
+    }
   }
   async function pageColumn(status: TaskStatus, cursor: string) {
     if (searching || loadedKey !== boardKey) return;
     // Pressed while the board re-reads after a write: done once that is over, from where the column then ends.
-    if (loading || moving) { deferPaging(() => { const next = columns[status]?.next_cursor; if (next) void pageColumn(status, next); }); return; }
-    const generation = revision, key = boardKey;
-    interactions++; loading = true; paging = true; error = ""; refreshError = false;
+    if (loading || moving) {
+      deferPaging(() => {
+        const next = columns[status]?.next_cursor;
+        if (next) void pageColumn(status, next);
+      });
+      return;
+    }
+    const generation = revision,
+      key = boardKey;
+    interactions++;
+    loading = true;
+    paging = true;
+    error = "";
+    refreshError = false;
     try {
       // The fill's page size: past the board's cap this is how the rest of a column is reached.
       const result = await listTasks(scope, status, "", cursor, CANDIDATE_PAGE, BOARD);
       if (generation !== revision || disposed || key !== boardKey) return;
-      const items = [...new Map([...(columns[status]?.items ?? []), ...result.items].map((item) => [item.id, item])).values()];
+      const items = [
+        ...new Map(
+          [...(columns[status]?.items ?? []), ...result.items].map((item) => [item.id, item]),
+        ).values(),
+      ];
       columns = { ...columns, [status]: { ...result, items, shown: items.length } };
-      loadCardReads(Object.values(columns).flatMap((page) => page?.items.map((card) => card.id) ?? []), generation);
-    } catch (cause) { if (generation === revision && !disposed) error = failure("load", "more tasks", cause); }
-    finally { paging = false; if (generation === revision && !disposed) loading = false; }
+      loadCardReads(
+        Object.values(columns).flatMap((page) => page?.items.map((card) => card.id) ?? []),
+        generation,
+      );
+    } catch (cause) {
+      if (generation === revision && !disposed) error = failure("load", "more tasks", cause);
+    } finally {
+      paging = false;
+      if (generation === revision && !disposed) loading = false;
+    }
   }
   /** Cards loaded across every column: what Load all budgets against `MAX_CANDIDATES`, since each one is drawn. */
-  const columnCards = $derived(Object.values(columns).reduce((sum, page) => sum + (page?.items.length ?? 0), 0));
+  const columnCards = $derived(
+    Object.values(columns).reduce((sum, page) => sum + (page?.items.length ?? 0), 0),
+  );
   /**
    * A column read to its end, `CANDIDATE_PAGE` cards a request, drawn as each
    * page lands. It stops once the board holds `MAX_CANDIDATES` cards, on Stop,
@@ -1801,31 +2712,59 @@
   async function loadColumnAll(status: TaskStatus) {
     const page = columns[status];
     if (searching || loadedKey !== boardKey) return;
-    if (loading || moving) { deferPaging(() => void loadColumnAll(status)); return; }
+    if (loading || moving) {
+      deferPaging(() => void loadColumnAll(status));
+      return;
+    }
     if (!page?.next_cursor) return;
-    const generation = revision, key = boardKey, target = scope;
+    const generation = revision,
+      key = boardKey,
+      target = scope;
     const stale = () => generation !== revision || disposed || key !== boardKey;
     const budget = MAX_CANDIDATES - (columnCards - page.items.length);
     if (budget <= page.items.length) return;
-    interactions++; loading = true; paging = true; loadingAll = status; stopLoadingAll = false; error = ""; refreshError = false;
+    interactions++;
+    loading = true;
+    paging = true;
+    loadingAll = status;
+    stopLoadingAll = false;
+    error = "";
+    refreshError = false;
     try {
-      await readOn((cursor) => listTasks(target, status, "", cursor, CANDIDATE_PAGE, BOARD), page, MAX_COLUMN_PAGES, {
-        maxRows: budget,
-        onPage: (next) => {
-          if (stale()) return false;
-          columns = { ...columns, [status]: next };
-          return !stopLoadingAll;
+      await readOn(
+        (cursor) => listTasks(target, status, "", cursor, CANDIDATE_PAGE, BOARD),
+        page,
+        MAX_COLUMN_PAGES,
+        {
+          maxRows: budget,
+          onPage: (next) => {
+            if (stale()) return false;
+            columns = { ...columns, [status]: next };
+            return !stopLoadingAll;
+          },
         },
-      });
-      if (!stale()) loadCardReads(Object.values(columns).flatMap((one) => one?.items.map((card) => card.id) ?? []), generation);
-    } catch (cause) { if (generation === revision && !disposed) error = failure("load", "all tasks", cause); }
-    finally { loadingAll = null; paging = false; if (generation === revision && !disposed) loading = false; }
+      );
+      if (!stale())
+        loadCardReads(
+          Object.values(columns).flatMap((one) => one?.items.map((card) => card.id) ?? []),
+          generation,
+        );
+    } catch (cause) {
+      if (generation === revision && !disposed) error = failure("load", "all tasks", cause);
+    } finally {
+      loadingAll = null;
+      paging = false;
+      if (generation === revision && !disposed) loading = false;
+    }
   }
   // A paging click that came during a re-read (`deferPaging`) runs once the board is idle.
   $effect(() => {
     if (!deferredPaging || loading || moving || !initialized) return;
     const run = deferredPaging;
-    untrack(() => { deferredPaging = null; run(); });
+    untrack(() => {
+      deferredPaging = null;
+      run();
+    });
   });
   /**
    * Where a drag at this point would drop.
@@ -1837,22 +2776,40 @@
    * the insertion line shows); `index` is the same slot in the whole loaded
    * column, which is what the write needs.
    */
-  function dropAtPoint(x: number, y: number, draggedId: string): { over: TaskStatus | null; lane: string; local: number; index: number } {
+  function dropAtPoint(
+    x: number,
+    y: number,
+    draggedId: string,
+  ): { over: TaskStatus | null; lane: string; local: number; index: number } {
     const node = document.elementFromPoint(x, y);
     const cell = node instanceof Element ? node.closest("[data-task-column]") : null;
     const over = parseColumnStatus(cell?.getAttribute("data-task-column"));
     const lane = cell?.closest<HTMLElement>("[data-task-lane]")?.dataset.taskLane ?? "";
     if (!cell || !over) return { over, lane, local: 0, index: 0 };
-    const drawn = [...cell.querySelectorAll<HTMLElement>("[data-task-card]")].filter((el) => el.dataset.cardId !== draggedId);
-    const local = insertIndexFromY(drawn.map((el) => { const rect = el.getBoundingClientRect(); return rect.top + rect.height / 2; }), y);
+    const drawn = [...cell.querySelectorAll<HTMLElement>("[data-task-card]")].filter(
+      (el) => el.dataset.cardId !== draggedId,
+    );
+    const local = insertIndexFromY(
+      drawn.map((el) => {
+        const rect = el.getBoundingClientRect();
+        return rect.top + rect.height / 2;
+      }),
+      y,
+    );
     const rest = (displayColumns[over]?.items ?? []).filter((item) => item.id !== draggedId);
     const at = (id: string | undefined) => rest.findIndex((item) => item.id === id);
-    const before = drawn[local], last = drawn.at(-1);
-    const index = before ? at(before.dataset.cardId) : last ? at(last.dataset.cardId) + 1 : rest.length;
+    const before = drawn[local],
+      last = drawn.at(-1);
+    const index = before
+      ? at(before.dataset.cardId)
+      : last
+        ? at(last.dataset.cardId) + 1
+        : rest.length;
     return { over, lane, local, index: index < 0 ? rest.length : index };
   }
   function releasePointer(target: EventTarget | null, pointerId: number) {
-    if (target instanceof HTMLElement && target.hasPointerCapture(pointerId)) target.releasePointerCapture(pointerId);
+    if (target instanceof HTMLElement && target.hasPointerCapture(pointerId))
+      target.releasePointerCapture(pointerId);
   }
   /**
    * The press and drag end on the window, not the card: a card a refresh or
@@ -1873,16 +2830,29 @@
   }
   // A board hidden mid-drag (a surface switch from the keyboard) would leave
   // the preview on <body>, over whatever is shown instead.
-  $effect(() => { if (!active) untrack(cancelDrag); });
+  $effect(() => {
+    if (!active) untrack(cancelDrag);
+  });
   function onCardPointerDown(e: PointerEvent, card: TaskCard) {
     if (opening) return;
     if (e.button !== 0 || busy || menu || press || reorderLocked) return;
     const target = e.currentTarget as HTMLElement;
-    press = { card, pointerId: e.pointerId, x: e.clientX, y: e.clientY, grab: grabPoint({ x: e.clientX, y: e.clientY }, target.getBoundingClientRect()), target };
+    press = {
+      card,
+      pointerId: e.pointerId,
+      x: e.clientX,
+      y: e.clientY,
+      grab: grabPoint({ x: e.clientX, y: e.clientY }, target.getBoundingClientRect()),
+      target,
+    };
     // Capture keeps the moves coming once the pointer leaves the window. A
     // pointer the browser has already stopped tracking cannot be captured;
     // the window listeners still see that press through to its end.
-    try { target.setPointerCapture(e.pointerId); } catch { /* uncaptured press, ended by the window listeners */ }
+    try {
+      target.setPointerCapture(e.pointerId);
+    } catch {
+      /* uncaptured press, ended by the window listeners */
+    }
   }
   // The preview follows every move; the drop target (an elementFromPoint plus
   // a rect read per card) is measured once per frame, from the latest point.
@@ -1893,13 +2863,22 @@
     if (!drag) {
       if (!dragExceeded(e.clientX - press.x, e.clientY - press.y)) return;
       menu = null;
-      drag = { card: press.card, over: press.card.status, insertIndex: 0, lane: "", local: 0, x: e.clientX, y: e.clientY };
+      drag = {
+        card: press.card,
+        over: press.card.status,
+        insertIndex: 0,
+        lane: "",
+        local: 0,
+        x: e.clientX,
+        y: e.clientY,
+      };
     }
     drag = { ...drag, x: e.clientX, y: e.clientY };
     dropMeasure = { x: e.clientX, y: e.clientY, id: drag.card.id };
     // The move that starts the drag is measured at once, against the layout the
     // press was made on; every later one waits for its frame.
-    if (first) measureDrop(); else dropFrame.schedule(measureDrop);
+    if (first) measureDrop();
+    else dropFrame.schedule(measureDrop);
   }
   let dropMeasure: { x: number; y: number; id: string } | null = null;
   /** Measure the drop target for the newest pointer position not yet measured. */
@@ -1908,7 +2887,15 @@
     dropMeasure = null;
     if (!at || !drag || drag.card.id !== at.id) return;
     const target = dropAtPoint(at.x, at.y, at.id);
-    drag = { card: drag.card, over: target.over, insertIndex: target.index, lane: target.lane, local: target.local, x: at.x, y: at.y };
+    drag = {
+      card: drag.card,
+      over: target.over,
+      insertIndex: target.index,
+      lane: target.lane,
+      local: target.local,
+      x: at.x,
+      y: at.y,
+    };
   }
   function onCardPointerUp(e: PointerEvent) {
     if (!ownsPointer(e)) return;
@@ -1926,7 +2913,9 @@
    * The one place a drop becomes a write, for the pointer and the keyboard.
    */
   async function dropCard(card: TaskCard, over: TaskStatus | null, insertIndex: number) {
-    const fromIndex = (displayColumns[card.status]?.items ?? []).findIndex((item) => item.id === card.id);
+    const fromIndex = (displayColumns[card.status]?.items ?? []).findIndex(
+      (item) => item.id === card.id,
+    );
     if (!shouldCommitMove(card.status, over, { moving, fromIndex, insertIndex })) return;
     let items = displayColumns[over]?.items ?? [];
     let { before, after } = insertionNeighbors(items, card.id, insertIndex);
@@ -1939,10 +2928,19 @@
       ({ before, after } = insertionNeighbors(items, card.id, items.length));
       position = insertionPosition(before, after);
     }
-    if (after !== null && (position >= after || before !== null && position <= before)) {
-      const plan = reorderPlan(items,card,insertIndex);
-      if (columns[over]?.next_cursor || (candidates && !candidatesComplete(candidates)) || plan.cards.length > MAX_TASK_SELECTION) { error = `This column needs re-spacing. Load its remaining tasks first; up to ${MAX_TASK_SELECTION} tasks can be reordered together. Priority and title sorting remain available.`; return; }
-      await applyUpdate(new TaskBatch(plan.cards,{kind:"reorder",status:over,positions:plan.positions}));
+    if (after !== null && (position >= after || (before !== null && position <= before))) {
+      const plan = reorderPlan(items, card, insertIndex);
+      if (
+        columns[over]?.next_cursor ||
+        (candidates && !candidatesComplete(candidates)) ||
+        plan.cards.length > MAX_TASK_SELECTION
+      ) {
+        error = `This column needs re-spacing. Load its remaining tasks first; up to ${MAX_TASK_SELECTION} tasks can be reordered together. Priority and title sorting remain available.`;
+        return;
+      }
+      await applyUpdate(
+        new TaskBatch(plan.cards, { kind: "reorder", status: over, positions: plan.positions }),
+      );
     } else await moveCard(card, over, position);
   }
   /** The keyboard's move to the neighbouring column: to its bottom, which is only known once the column is read to its end. */
@@ -2068,7 +3066,9 @@
   async function moveCardAcross(card: TaskCard, status: TaskStatus, position: number) {
     await moveCard(card, status, position);
     if (disposed) return;
-    const moved = boardEl?.querySelector<HTMLElement>(`[data-task-column="${status}"] [data-task-card][data-card-id="${CSS.escape(card.id)}"]`);
+    const moved = boardEl?.querySelector<HTMLElement>(
+      `[data-task-column="${status}"] [data-task-card][data-card-id="${CSS.escape(card.id)}"]`,
+    );
     if (!moved) return;
     announce = `${card.title} moved to ${STATUS_LABELS[status]}`;
     moved.focus();
@@ -2084,8 +3084,9 @@
     const cards = [...group.querySelectorAll<HTMLElement>("[data-task-card]")];
     const index = cards.indexOf(from);
     if (index === -1) return null;
-    const target = key === "Home" ? 0 : key === "End" ? cards.length - 1 : index + (key === "ArrowUp" ? -1 : 1);
-    return target === index ? null : cards[target] ?? null;
+    const target =
+      key === "Home" ? 0 : key === "End" ? cards.length - 1 : index + (key === "ArrowUp" ? -1 : 1);
+    return target === index ? null : (cards[target] ?? null);
   }
   /**
    * Move a card one place up or down its column from the keyboard — the drag
@@ -2093,7 +3094,13 @@
    */
   async function nudgeCard(card: TaskCard, delta: -1 | 1) {
     if (busy) return;
-    if (reorderLocked) { announce = boardSort === "priority" ? "Cards are ordered by priority. Switch to Board order in the View menu to move a card within its column." : "Matches are ordered by relevance. Switch to Board order to move a card within its column."; return; }
+    if (reorderLocked) {
+      announce =
+        boardSort === "priority"
+          ? "Cards are ordered by priority. Switch to Board order in the View menu to move a card within its column."
+          : "Matches are ordered by relevance. Switch to Board order to move a card within its column.";
+      return;
+    }
     const items = displayColumns[card.status]?.items ?? [];
     const from = items.findIndex((item) => item.id === card.id);
     const to = from + delta;
@@ -2102,7 +3109,9 @@
     if (disposed) return;
     announce = `${card.title} moved ${delta < 0 ? "up" : "down"} in ${STATUS_LABELS[card.status]}`;
     // The board reloaded; put the focus back on the card it was on.
-    boardEl?.querySelector<HTMLElement>(`[data-task-card][data-card-id="${CSS.escape(card.id)}"]`)?.focus();
+    boardEl
+      ?.querySelector<HTMLElement>(`[data-task-card][data-card-id="${CSS.escape(card.id)}"]`)
+      ?.focus();
   }
   function onBoardKeydown(e: KeyboardEvent) {
     // Before the focus checks: Safari does not focus a pressed button, so
@@ -2115,13 +3124,37 @@
     if (!active || !boardEl) return;
     const target = e.target;
     if (!(target instanceof Node) || !boardEl.contains(target)) return;
-    if (target instanceof HTMLInputElement || target instanceof HTMLTextAreaElement || target instanceof HTMLSelectElement) return;
-    if (target instanceof HTMLElement && target.closest("[role=dialog], .task-editor, .workspace-editor, [data-task-menu], .editor-dock")) return;
+    if (
+      target instanceof HTMLInputElement ||
+      target instanceof HTMLTextAreaElement ||
+      target instanceof HTMLSelectElement
+    )
+      return;
+    if (
+      target instanceof HTMLElement &&
+      target.closest(
+        "[role=dialog], .task-editor, .workspace-editor, [data-task-menu], .editor-dock",
+      )
+    )
+      return;
     if (e.key === "Escape") {
-      if (menu) { menu = null; return; }
-      if (selected.size) { selected = new Set(); selectionAnchor = null; return; }
+      if (menu) {
+        menu = null;
+        return;
+      }
+      if (selected.size) {
+        selected = new Set();
+        selectionAnchor = null;
+        return;
+      }
     }
-    if ((e.metaKey || e.ctrlKey) && !e.shiftKey && !e.altKey && e.key.toLowerCase() === "z" && (pendingDelete || undoOffer)) {
+    if (
+      (e.metaKey || e.ctrlKey) &&
+      !e.shiftKey &&
+      !e.altKey &&
+      e.key.toLowerCase() === "z" &&
+      (pendingDelete || undoOffer)
+    ) {
       e.preventDefault();
       void undoLast();
       return;
@@ -2150,7 +3183,12 @@
       quickAddEl.focus();
       return;
     }
-    if ((e.metaKey || e.ctrlKey) && e.shiftKey && e.key.toLowerCase() === "c" && selected.size > 0) {
+    if (
+      (e.metaKey || e.ctrlKey) &&
+      e.shiftKey &&
+      e.key.toLowerCase() === "c" &&
+      selected.size > 0
+    ) {
       e.preventDefault();
       void copyCardsForAgent(selectedCards);
       return;
@@ -2166,23 +3204,35 @@
     }
   }
   async function applyUpdate(batch: TaskBatch) {
-    if (moving || pendingUpdate && pendingUpdate !== batch) return;
-    interactions++; moving = true; error = ""; refreshError = false; pendingUpdate = batch;
+    if (moving || (pendingUpdate && pendingUpdate !== batch)) return;
+    interactions++;
+    moving = true;
+    error = "";
+    refreshError = false;
+    pendingUpdate = batch;
     try {
       await batch.run();
       if (disposed) return;
       const rows = batch.snapshot();
-      if (!rows.some(row => row.state === "uncertain" || row.state === "waiting")) pendingUpdate = null;
-      const done = rows.filter(row => row.state === "done").length;
+      if (!rows.some((row) => row.state === "uncertain" || row.state === "waiting"))
+        pendingUpdate = null;
+      const done = rows.filter((row) => row.state === "done").length;
       // Every write this board makes through here can be taken back, except
       // a restore: its undo would be a redo nobody asked for.
       const plan = batch.undo();
       offerUndo(plan);
-      announce = plan ? `${plan.label}${done < rows.length ? ` (${done} of ${rows.length})` : ""}. Undo is available.` : `${done} of ${rows.length} tasks updated`;
-      if (done) { taskWritten(); await loadBoard(); }
-      const failure = rows.find(row => row.state === "uncertain" || row.state === "failed");
+      announce = plan
+        ? `${plan.label}${done < rows.length ? ` (${done} of ${rows.length})` : ""}. Undo is available.`
+        : `${done} of ${rows.length} tasks updated`;
+      if (done) {
+        taskWritten();
+        await loadBoard();
+      }
+      const failure = rows.find((row) => row.state === "uncertain" || row.state === "failed");
       if (failure) error = failure.error;
-    } finally { moving = false; }
+    } finally {
+      moving = false;
+    }
   }
   /**
    * Offer to undo a batch that wrote something.
@@ -2195,10 +3245,16 @@
   function offerUndo(plan: UndoPlan | null) {
     clearTimeout(undoTimer);
     undoOffer = plan;
-    if (plan) undoTimer = setTimeout(() => { if (undoOffer === plan) undoOffer = null; }, UNDO_OFFER_MS);
+    if (plan)
+      undoTimer = setTimeout(() => {
+        if (undoOffer === plan) undoOffer = null;
+      }, UNDO_OFFER_MS);
   }
   async function undoLast() {
-    if (pendingDelete && !pendingDelete.running) { cancelPendingDelete(); return; }
+    if (pendingDelete && !pendingDelete.running) {
+      cancelPendingDelete();
+      return;
+    }
     const plan = undoOffer;
     if (!plan || busy) return;
     offerUndo(null);
@@ -2220,9 +3276,17 @@
     offerUndo(null);
     const ids = new Set(cards.map((card) => card.id));
     selected = new Set([...selected].filter((id) => !ids.has(id)));
-    const entry: PendingDeletion = { batch, cards, ids, running: false, window: defer(DEFERRED_DELETE_MS, () => { void commitPendingDelete(entry); }) };
+    const entry: PendingDeletion = {
+      batch,
+      cards,
+      ids,
+      running: false,
+      window: defer(DEFERRED_DELETE_MS, () => {
+        void commitPendingDelete(entry);
+      }),
+    };
     pendingDelete = entry;
-    announce = `${describeTaskAction({kind:"delete"}, cards.length)}. Undo is available for ${DEFERRED_DELETE_MS / 1000} seconds.`;
+    announce = `${describeTaskAction({ kind: "delete" }, cards.length)}. Undo is available for ${DEFERRED_DELETE_MS / 1000} seconds.`;
   }
   function deferDialogDeletion(batch: TaskBatch) {
     const cards = actionDialog?.cards;
@@ -2254,19 +3318,23 @@
       // The board went away mid-window; the deletion still went out, so say
       // what did not, where it can still be read.
       const missed = rows.length - done.length;
-      if (missed) toastStore.error(`Couldn't delete ${plural(missed, "task")}. Open Tasks to try again.`);
+      if (missed)
+        toastStore.error(`Couldn't delete ${plural(missed, "task")}. Open Tasks to try again.`);
       return;
     }
     deletesRunning--;
     if (pendingDelete === entry) pendingDelete = null;
     tasksChanged(done);
-    if (done.length === rows.length) { announce = describeTaskAction({kind:"delete"}, done.length); return; }
+    if (done.length === rows.length) {
+      announce = describeTaskAction({ kind: "delete" }, done.length);
+      return;
+    }
     void loadBoard();
-    actionDialog = { cards: entry.cards, action: {kind:"delete"}, batch: entry.batch };
+    actionDialog = { cards: entry.cards, action: { kind: "delete" }, batch: entry.batch };
   }
   async function moveCard(card: TaskCard, status: TaskStatus, position: number) {
-    if (busy || card.status === status && card.position === position) return;
-    await applyUpdate(new TaskBatch([card], {kind:"update", changes:{status,position}}));
+    if (busy || (card.status === status && card.position === position)) return;
+    await applyUpdate(new TaskBatch([card], { kind: "update", changes: { status, position } }));
   }
   /**
    * Run one already-built action over a selection.
@@ -2277,11 +3345,14 @@
    */
   async function applyTaskAction(cards: TaskCard[], action: TaskAction) {
     if (busy || !cards.length) return;
-    if (cards.length > MAX_TASK_SELECTION) { error = `Select at most ${MAX_TASK_SELECTION} loaded tasks per action.`; return; }
+    if (cards.length > MAX_TASK_SELECTION) {
+      error = `Select at most ${MAX_TASK_SELECTION} loaded tasks per action.`;
+      return;
+    }
     await applyUpdate(new TaskBatch(cards, action));
   }
   async function patchCards(cards: TaskCard[], patch: TaskChanges) {
-    await applyTaskAction(cards, {kind:"update", changes:patch});
+    await applyTaskAction(cards, { kind: "update", changes: patch });
   }
   /**
    * Archive a selection from the card menu or the selection bar.
@@ -2324,7 +3395,11 @@
    * `quickAddDraft` refuses when no repository is linked, and the refusal names
    * the two ways out — the `^` marker, or the editor.
    */
-  async function createFromQuickAdd(parsed: QuickAddResult, status: TaskStatus = "backlog", mode: QuickAddMode = "manual"): Promise<boolean> {
+  async function createFromQuickAdd(
+    parsed: QuickAddResult,
+    status: TaskStatus = "backlog",
+    mode: QuickAddMode = "manual",
+  ): Promise<boolean> {
     if (busy || quickAdding) return false;
     const draft = quickAddDraft(parsed, quickAddDefaults(status));
     if (!draft) {
@@ -2337,8 +3412,15 @@
     // Asked *before* the write, not after. Drafting ends by opening a sheet
     // over the editor, and reversing these leaves a reader who answers "Keep
     // editing" with a task already on the board and no way to review it.
-    if (mode === "assist" && !(await confirmDiscard("Draft this task? Unsaved edits in the current editor will be discarded."))) return false;
-    quickAdding = true; error = "";
+    if (
+      mode === "assist" &&
+      !(await confirmDiscard(
+        "Draft this task? Unsaved edits in the current editor will be discarded.",
+      ))
+    )
+      return false;
+    quickAdding = true;
+    error = "";
     try {
       const saved = await bounded(putTask(taskWrite(newID(), 0, draft)));
       if (disposed) return true;
@@ -2359,19 +3441,30 @@
     } catch (cause) {
       if (!disposed) error = failure("create", "the task", cause);
       return false;
-    } finally { if (!disposed) quickAdding = false; }
+    } finally {
+      if (!disposed) quickAdding = false;
+    }
   }
 
   /** Hand a typed quick-add line to the full editor rather than saving it. */
   async function expandQuickAdd(parsed: QuickAddResult, status: TaskStatus = "backlog") {
     if (busy) return;
     const draft = quickAddDraft(parsed, quickAddDefaults(status));
-    if (!draft) { await createTask(status); return; }
+    if (!draft) {
+      await createTask(status);
+      return;
+    }
     const draftId = `draft-${newID()}`;
     if (refuseAtCeiling(draftId)) return;
     if (!(await confirmDiscard("Start a new task and discard the current unsaved edits?"))) return;
-    workspaceEditor = null; enhanceId = null;
-    taskTabs = openTaskTab(taskTabs, { id: draftId, title: draft.title || "New task", status, draft: true });
+    workspaceEditor = null;
+    enhanceId = null;
+    taskTabs = openTaskTab(taskTabs, {
+      id: draftId,
+      title: draft.title || "New task",
+      status,
+      draft: true,
+    });
     session = { tabId: draftId, pane: draftId, value: null, status, seed: draft };
   }
 
@@ -2387,11 +3480,15 @@
     // Every caller reads `creation` before offering this, so a refusal here is
     // a keyboard shortcut or a stale click — it still has to say why rather
     // than open a sheet that can never be saved.
-    if (!creation.allowed) { error = creation.blocked ?? "This scope cannot hold a new task."; return; }
+    if (!creation.allowed) {
+      error = creation.blocked ?? "This scope cannot hold a new task.";
+      return;
+    }
     const draftId = `draft-${newID()}`;
     if (refuseAtCeiling(draftId)) return;
     if (!(await confirmDiscard("Start a new task and discard the current unsaved edits?"))) return;
-    workspaceEditor = null; enhanceId = null;
+    workspaceEditor = null;
+    enhanceId = null;
     taskTabs = openTaskTab(taskTabs, { id: draftId, title: "New task", status, draft: true });
     session = { tabId: draftId, pane: draftId, value: null, status };
   }
@@ -2399,7 +3496,12 @@
     taskWritten();
     void loadBoard();
     if (!session) return;
-    taskTabs = retargetTaskTab(taskTabs, session.tabId, { id: saved.id, title: saved.title, status: saved.status, draft: false });
+    taskTabs = retargetTaskTab(taskTabs, session.tabId, {
+      id: saved.id,
+      title: saved.title,
+      status: saved.status,
+      draft: false,
+    });
     session = { ...session, tabId: saved.id, value: saved, status: saved.status };
   }
   function onEditorClose() {
@@ -2410,9 +3512,12 @@
   }
   async function removeSelected() {
     const cards = selectedCards;
-    if (busy || !cards.length || !await confirmDiscard("Delete selected tasks?")) return;
-    if (cards.length > MAX_TASK_SELECTION) { error = `Select at most ${MAX_TASK_SELECTION} loaded tasks per action.`; return; }
-    actionDialog = { cards: [...cards], action: {kind:"delete"} };
+    if (busy || !cards.length || !(await confirmDiscard("Delete selected tasks?"))) return;
+    if (cards.length > MAX_TASK_SELECTION) {
+      error = `Select at most ${MAX_TASK_SELECTION} loaded tasks per action.`;
+      return;
+    }
+    actionDialog = { cards: [...cards], action: { kind: "delete" } };
   }
   /**
    * Restore and delete from the archive dock.
@@ -2431,32 +3536,52 @@
    */
   async function restoreDeleted(cards: TaskCard[]): Promise<string> {
     if (busy || !cards.length) return "";
-    const result = await restoreTasks(cards, async (attempt) => { await restoreDeletedTask(attempt.id, attempt.expected_revision, attempt.request_id); }, { newID });
-    if (result.deleted.length) { taskWritten(); void loadBoard(); }
+    const result = await restoreTasks(
+      cards,
+      async (attempt) => {
+        await restoreDeletedTask(attempt.id, attempt.expected_revision, attempt.request_id);
+      },
+      { newID },
+    );
+    if (result.deleted.length) {
+      taskWritten();
+      void loadBoard();
+    }
     const line = restoreSummary(result);
     announce = line;
     return line;
   }
   async function archiveDockAction(cards: TaskCard[], action: TaskAction) {
     if (busy || !cards.length) return;
-    if (cards.length > MAX_TASK_SELECTION) { error = `Select at most ${MAX_TASK_SELECTION} loaded tasks per action.`; return; }
-    if (!await confirmDiscard("Change archived tasks?")) return;
+    if (cards.length > MAX_TASK_SELECTION) {
+      error = `Select at most ${MAX_TASK_SELECTION} loaded tasks per action.`;
+      return;
+    }
+    if (!(await confirmDiscard("Change archived tasks?"))) return;
     actionDialog = { cards: [...cards], action };
   }
   function tasksChanged(ids: string[]) {
     columns = removeFromColumns(columns, new Set(ids));
     if (ids.length) taskWritten();
-    selected = new Set([...selected].filter(id => !ids.includes(id)));
+    selected = new Set([...selected].filter((id) => !ids.includes(id)));
     const dropped = Boolean(session?.value && ids.includes(session.value.id));
     if (dropped) session = null;
     for (const id of ids) taskTabs = closeTaskTab(taskTabs, id);
     if (enhanceId && ids.includes(enhanceId)) enhanceId = null;
     if (dropped && taskTabs.activeId) void restoreActiveTab();
-    if (ids.length) { void loadBoard(); void loadUnread(); }
+    if (ids.length) {
+      void loadBoard();
+      void loadUnread();
+    }
   }
   async function copyValues(text: string, ok: string) {
-    if (await copyText(text)) { announce = ok; toastStore.success(ok); }
-    else { error = "Clipboard unavailable"; toastStore.error("Clipboard unavailable"); }
+    if (await copyText(text)) {
+      announce = ok;
+      toastStore.success(ok);
+    } else {
+      error = "Clipboard unavailable";
+      toastStore.error("Clipboard unavailable");
+    }
   }
   async function copyCardsForAgent(cards: TaskCard[]) {
     const unique = cards.slice(0, MAX_AGENT_COPY_TASKS);
@@ -2474,10 +3599,13 @@
     }
     const joined = joinAgentCopies(parts);
     const extra = cards.length - unique.length;
-    if (joined && await copyText(joined)) {
-      announce = extra > 0
-        ? `Copied ${parts.length} tasks for an agent. Held ${extra} more (cap ${MAX_AGENT_COPY_TASKS}).`
-        : parts.length === 1 ? "Copied task for an agent." : `Copied ${parts.length} tasks for an agent.`;
+    if (joined && (await copyText(joined))) {
+      announce =
+        extra > 0
+          ? `Copied ${parts.length} tasks for an agent. Held ${extra} more (cap ${MAX_AGENT_COPY_TASKS}).`
+          : parts.length === 1
+            ? "Copied task for an agent."
+            : `Copied ${parts.length} tasks for an agent.`;
       if (failed.length) error = failed.join(" ");
       else toastStore.success(announce);
     } else {
@@ -2490,8 +3618,13 @@
     const repository = repositories.find((repo) => repo.id === repositoryId);
     if (!repository) return "its repository is not loaded, so there is no remote to file on";
     const checkout = checkoutCandidates(repository.id, repositories, openTabRefs, pathOpts)[0];
-    if (!checkout) return `no working checkout of ${repository.name} is known; open it in Waylode first`;
-    return { repositoryName: repository.name, checkout: checkout.path, derived: checkout.source === "derived" };
+    if (!checkout)
+      return `no working checkout of ${repository.name} is known; open it in Waylode first`;
+    return {
+      repositoryName: repository.name,
+      checkout: checkout.path,
+      derived: checkout.source === "derived",
+    };
   }
   /** Carry a freshly linked task into the editor tab that has it open. */
   function adoptLinked(task: Task) {
@@ -2513,7 +3646,10 @@
    */
   async function fileTaskIssues(cards: TaskCard[]) {
     if (busy || !cards.length) return;
-    if (cards.length > MAX_TASK_ISSUE_BATCH) { error = `File at most ${MAX_TASK_ISSUE_BATCH} tasks as issues at a time.`; return; }
+    if (cards.length > MAX_TASK_ISSUE_BATCH) {
+      error = `File at most ${MAX_TASK_ISSUE_BATCH} tasks as issues at a time.`;
+      return;
+    }
     filingIssue = true;
     issueStop = false;
     error = "";
@@ -2524,7 +3660,10 @@
         unlinked: (id) => relinks.find((entry) => entry.taskId === id)?.number ?? null,
       });
       if (disposed) return;
-      if (!ready.length) { error = summarizeTaskIssues([], skipped, false).message; return; }
+      if (!ready.length) {
+        error = summarizeTaskIssues([], skipped, false).message;
+        return;
+      }
       const one = ready.length === 1;
       const confirmed = await askConfirm({
         title: one ? "Create GitHub issue" : "Create GitHub issues",
@@ -2533,16 +3672,34 @@
       });
       if (!confirmed || disposed) return;
       const results = await runTaskIssues(ready, {
-        create: (entry) => repoStore.reportIssue(entry.draft.title, entry.draft.body, [], { repoPath: entry.target.checkout }),
+        create: (entry) =>
+          repoStore.reportIssue(entry.draft.title, entry.draft.body, [], {
+            repoPath: entry.target.checkout,
+          }),
         stopped: () => issueStop || disposed,
-        progress: (index, total, title) => { issueProgress = { index, total, title }; announce = `Filing issue ${index} of ${total}: ${title}`; },
+        progress: (index, total, title) => {
+          issueProgress = { index, total, title };
+          announce = `Filing issue ${index} of ${total}: ${title}`;
+        },
       });
       const summary = summarizeTaskIssues(results, skipped, issueStop);
-      const linked = results.filter((r): r is Extract<TaskIssueResult, { state: "linked" }> => r.state === "linked");
-      const urls = results.flatMap((r) => (r.state === "linked" || r.state === "unlinked") && r.url ? [r.url] : []);
-      const open = urls.length === 1 ? { label: "Open", onClick: () => openExternal(urls[0]) } : undefined;
-      const lost = results.find((r): r is Extract<TaskIssueResult, { state: "unlinked" }> => r.state === "unlinked" && r.number !== null);
-      if (lost && lost.number !== null) relinks = [...relinks.filter((entry) => entry.taskId !== lost.taskId), { taskId: lost.taskId, number: lost.number, title: lost.title }];
+      const linked = results.filter(
+        (r): r is Extract<TaskIssueResult, { state: "linked" }> => r.state === "linked",
+      );
+      const urls = results.flatMap((r) =>
+        (r.state === "linked" || r.state === "unlinked") && r.url ? [r.url] : [],
+      );
+      const open =
+        urls.length === 1 ? { label: "Open", onClick: () => openExternal(urls[0]) } : undefined;
+      const lost = results.find(
+        (r): r is Extract<TaskIssueResult, { state: "unlinked" }> =>
+          r.state === "unlinked" && r.number !== null,
+      );
+      if (lost && lost.number !== null)
+        relinks = [
+          ...relinks.filter((entry) => entry.taskId !== lost.taskId),
+          { taskId: lost.taskId, number: lost.number, title: lost.title },
+        ];
       // Reload before reporting: a reload clears `error` as it starts, and
       // would otherwise erase the account of what this run did not file.
       if (linked.length) {
@@ -2551,8 +3708,15 @@
         await loadBoard();
         if (disposed) return;
       }
-      if (summary.ok) { announce = summary.message; toastStore.success(summary.message, open); }
-      else { error = summary.message; announce = summary.message; if (linked.length || urls.length) toastStore.warning("Some issues were filed; see the board for what was not.", open); }
+      if (summary.ok) {
+        announce = summary.message;
+        toastStore.success(summary.message, open);
+      } else {
+        error = summary.message;
+        announce = summary.message;
+        if (linked.length || urls.length)
+          toastStore.warning("Some issues were filed; see the board for what was not.", open);
+      }
     } catch (cause) {
       if (!disposed) error = failure("file", "issues", cause);
     } finally {
@@ -2573,7 +3737,10 @@
       const fresh = await bounded(getTask(pending.taskId));
       const linked = await linkTaskToIssue(fresh, pending.number);
       if (disposed) return;
-      if (!linked.ok) { error = `Issue #${pending.number} still is not linked to “${pending.title}”: ${linked.reason}.`; return; }
+      if (!linked.ok) {
+        error = `Issue #${pending.number} still is not linked to “${pending.title}”: ${linked.reason}.`;
+        return;
+      }
       relinks = relinks.filter((entry) => entry.taskId !== pending.taskId);
       error = "";
       announce = `Linked “${pending.title}” to issue #${pending.number}.`;
@@ -2602,24 +3769,46 @@
         if (cards[0]) {
           const draftId = `draft-${newID()}`;
           if (refuseAtCeiling(draftId)) return;
-          void confirmDiscard("Start a duplicate and discard the current unsaved edits?").then((ok) => {
-            if (!ok) return;
-            opening = true;
-            void getTask(cards[0].id).then((full) => {
-              if (disposed) return;
-              workspaceEditor = null;
-              enhanceId = null;
-              const copy = taskDraft(full);
-              const title = duplicateTitle(full.title);
-              taskTabs = openTaskTab(taskTabs, { id: draftId, title, status: full.status, draft: true });
-              session = { tabId: draftId, pane: draftId, value: null, status: full.status, seed: { ...copy, title, position: Date.now() } };
-            }).catch((cause) => { if (!disposed) error = failure("duplicate", "the task", cause); })
-              .finally(() => { opening = false; });
-          });
+          void confirmDiscard("Start a duplicate and discard the current unsaved edits?").then(
+            (ok) => {
+              if (!ok) return;
+              opening = true;
+              void getTask(cards[0].id)
+                .then((full) => {
+                  if (disposed) return;
+                  workspaceEditor = null;
+                  enhanceId = null;
+                  const copy = taskDraft(full);
+                  const title = duplicateTitle(full.title);
+                  taskTabs = openTaskTab(taskTabs, {
+                    id: draftId,
+                    title,
+                    status: full.status,
+                    draft: true,
+                  });
+                  session = {
+                    tabId: draftId,
+                    pane: draftId,
+                    value: null,
+                    status: full.status,
+                    seed: { ...copy, title, position: Date.now() },
+                  };
+                })
+                .catch((cause) => {
+                  if (!disposed) error = failure("duplicate", "the task", cause);
+                })
+                .finally(() => {
+                  opening = false;
+                });
+            },
+          );
         }
         break;
       case "copyTitle":
-        void copyValues(cards.map((card) => card.title).join("\n"), cards.length === 1 ? "Copied title" : `Copied ${cards.length} titles`);
+        void copyValues(
+          cards.map((card) => card.title).join("\n"),
+          cards.length === 1 ? "Copied title" : `Copied ${cards.length} titles`,
+        );
         break;
       case "copyId":
         if (cards[0]) void copyValues(cards[0].id, "Copied task ID");
@@ -2629,7 +3818,9 @@
           try {
             const brief = await getTaskBrief(cards[0].id, cards[0].revision);
             await copyValues(brief.markdown, `Copied saved revision ${cards[0].revision}`);
-          } catch (cause) { error = failure("copy", "the brief", cause); }
+          } catch (cause) {
+            error = failure("copy", "the brief", cause);
+          }
         }
         break;
       case "copyAgent":
@@ -2643,7 +3834,10 @@
         break;
       case "due": {
         const due = dueFromChoice(item.action.choice);
-        if (item.action.choice !== "clear" && due === null) { error = "Couldn't resolve that due date."; break; }
+        if (item.action.choice !== "clear" && due === null) {
+          error = "Couldn't resolve that due date.";
+          break;
+        }
         void patchCards(cards, { due_at: due });
         break;
       }
@@ -2653,7 +3847,10 @@
       case "label": {
         const { label, add } = item.action;
         if (busy || !cards.length) break;
-        if (cards.length > MAX_TASK_SELECTION) { error = `Select at most ${MAX_TASK_SELECTION} loaded tasks per action.`; break; }
+        if (cards.length > MAX_TASK_SELECTION) {
+          error = `Select at most ${MAX_TASK_SELECTION} loaded tasks per action.`;
+          break;
+        }
         void applyUpdate(new TaskBatch(cards, { kind: "label", label, add }));
         break;
       }
@@ -2661,7 +3858,11 @@
         void fileTaskIssues(cards);
         break;
       case "agent":
-        if (cards[0]) handoff = { card: cards[0], settings: handoffFromTarget(item.action.target, $interfaceStore.taskHandoff) };
+        if (cards[0])
+          handoff = {
+            card: cards[0],
+            settings: handoffFromTarget(item.action.target, $interfaceStore.taskHandoff),
+          };
         break;
       case "selectColumn":
         if (column) {
@@ -2682,10 +3883,19 @@
     }
   }
   /** Whether the insertion line goes before `cardId` in the cell drawing `drawn`. */
-  function insertBefore(status: TaskStatus, lane: string, drawn: readonly TaskCard[], cardId: string): boolean {
-    if (!drag || drag.over !== status || drag.lane !== lane || drag.card.id === cardId) return false;
+  function insertBefore(
+    status: TaskStatus,
+    lane: string,
+    drawn: readonly TaskCard[],
+    cardId: string,
+  ): boolean {
+    if (!drag || drag.over !== status || drag.lane !== lane || drag.card.id === cardId)
+      return false;
     const draggedId = drag.card.id;
-    return drawn.filter((item) => item.id !== draggedId).findIndex((item) => item.id === cardId) === drag.local;
+    return (
+      drawn.filter((item) => item.id !== draggedId).findIndex((item) => item.id === cardId) ===
+      drag.local
+    );
   }
   function insertAtEnd(status: TaskStatus, lane: string, drawn: readonly TaskCard[]): boolean {
     if (!drag || drag.over !== status || drag.lane !== lane) return false;

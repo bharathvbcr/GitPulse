@@ -20,21 +20,46 @@
     onRefresh: () => void;
     onClose: () => void;
   }
-  let { result, loading, applying, error, outcomes, onOpen, onAccept, onAcceptAll, onRefresh, onClose }: Props = $props();
+  let {
+    result,
+    loading,
+    applying,
+    error,
+    outcomes,
+    onOpen,
+    onAccept,
+    onAcceptAll,
+    onRefresh,
+    onClose,
+  }: Props = $props();
 
   let rejected = $state<string[]>([]);
   const pending = $derived(
-    result ? result.changes.filter((change) => !rejected.includes(change.id) && outcomes[change.id] === undefined) : [],
+    result
+      ? result.changes.filter(
+          (change) => !rejected.includes(change.id) && outcomes[change.id] === undefined,
+        )
+      : [],
   );
   const partial = $derived(
-    result !== null && (!result.coverage.complete || result.coverage.unread > 0 || result.coverage.unhydrated > 0 || result.coverage.unrevisioned > 0),
+    result !== null &&
+      (!result.coverage.complete ||
+        result.coverage.unread > 0 ||
+        result.coverage.unhydrated > 0 ||
+        result.coverage.unrevisioned > 0),
   );
   const partialNote = $derived.by(() => {
     if (!result) return "";
     const notes: string[] = [];
     if (result.coverage.unread > 0) notes.push(`${result.coverage.unread} tasks were not read`);
-    if (result.coverage.unhydrated > 0) notes.push(`${result.coverage.unhydrated} open tasks' links were not read, so they were not treated as blocking and were not lowered`);
-    if (result.coverage.unrevisioned > 0) notes.push(`${result.coverage.unrevisioned} tasks had no revision, so they were left out of the proposal`);
+    if (result.coverage.unhydrated > 0)
+      notes.push(
+        `${result.coverage.unhydrated} open tasks' links were not read, so they were not treated as blocking and were not lowered`,
+      );
+    if (result.coverage.unrevisioned > 0)
+      notes.push(
+        `${result.coverage.unrevisioned} tasks had no revision, so they were left out of the proposal`,
+      );
     if (result.coverage.note) notes.push(result.coverage.note);
     return notes.join(" ");
   });

@@ -9,7 +9,14 @@
   import { backdropFade, backdropFadeOut, cardScale, cardScaleOut } from "../ui/transitions";
   import { DEFERRED_DELETE_MS, TaskBatch, type TaskAction } from "../workbench/taskActions";
   import type { TaskCard } from "../workbench/client";
-  let { tasks, action, batch: existing, onDefer, onClose, onChanged }: {
+  let {
+    tasks,
+    action,
+    batch: existing,
+    onDefer,
+    onClose,
+    onChanged,
+  }: {
     tasks: TaskCard[];
     action: TaskAction;
     /** A batch that already ran (a deferred deletion): show its receipts and retry it. */
@@ -22,29 +29,59 @@
     onClose: () => void;
     onChanged: (ids: string[]) => void;
   } = $props();
-  const batch = untrack(() => existing) ?? new TaskBatch(untrack(() => tasks), untrack(() => action));
-  let rows = $state(batch.snapshot()), busy = $state(false), started = $state(untrack(() => existing) !== undefined), stopped = $state(false);
+  const batch =
+    untrack(() => existing) ??
+    new TaskBatch(
+      untrack(() => tasks),
+      untrack(() => action),
+    );
+  let rows = $state(batch.snapshot()),
+    busy = $state(false),
+    started = $state(untrack(() => existing) !== undefined),
+    stopped = $state(false);
   const deferring = $derived(onDefer !== undefined && action.kind === "delete" && !started);
   let cancelButton: HTMLButtonElement;
   let disposed = false;
   const deleting = $derived(action.kind === "delete");
-  const done = $derived(rows.filter(row => row.state === "done").length);
-  const uncertain = $derived(rows.some(row => row.state === "uncertain"));
-  const waiting = $derived(rows.some(row => row.state === "waiting"));
-  const failures = $derived(rows.filter(row => row.state === "failed").length);
-  onDestroy(() => { disposed = true; batch.stop(); });
-  onMount(() => { void tick().then(() => { if(!disposed) cancelButton.focus(); }); });
+  const done = $derived(rows.filter((row) => row.state === "done").length);
+  const uncertain = $derived(rows.some((row) => row.state === "uncertain"));
+  const waiting = $derived(rows.some((row) => row.state === "waiting"));
+  const failures = $derived(rows.filter((row) => row.state === "failed").length);
+  onDestroy(() => {
+    disposed = true;
+    batch.stop();
+  });
+  onMount(() => {
+    void tick().then(() => {
+      if (!disposed) cancelButton.focus();
+    });
+  });
   async function run() {
     if (busy) return;
-    if (deferring && onDefer) { onDefer(batch); return; }
-    busy = true; started = true; stopped = false;
-    await batch.run(() => { if (!disposed) rows = batch.snapshot(); });
-    if (!disposed) { busy = false; onChanged(rows.filter(row => row.state === "done").map(row => row.id)); }
+    if (deferring && onDefer) {
+      onDefer(batch);
+      return;
+    }
+    busy = true;
+    started = true;
+    stopped = false;
+    await batch.run(() => {
+      if (!disposed) rows = batch.snapshot();
+    });
+    if (!disposed) {
+      busy = false;
+      onChanged(rows.filter((row) => row.state === "done").map((row) => row.id));
+    }
   }
-  function close() { if (!busy && !uncertain) onClose(); }
+  function close() {
+    if (!busy && !uncertain) onClose();
+  }
   function key(event: KeyboardEvent) {
     event.stopPropagation();
-    if (event.key === "Escape") { event.preventDefault(); close(); }
+    if (event.key === "Escape") {
+      event.preventDefault();
+      close();
+    }
   }
 </script>
 

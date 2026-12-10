@@ -4,13 +4,14 @@
   import { guardedDismiss } from "./modalGuard";
   import { graphStore } from "../stores/graphStore";
   import { fade, scale } from "svelte/transition";
+  import { backdropFade, backdropFadeOut, cardScale, cardScaleOut } from "../ui/transitions";
   import {
-    backdropFade,
-    backdropFadeOut,
-    cardScale,
-    cardScaleOut,
-  } from "../ui/transitions";
-  import { rebasePlanProblem, moveRebaseItem, seedRebasePlan, shouldReseed, type RebaseStep } from "../rebase/planner";
+    rebasePlanProblem,
+    moveRebaseItem,
+    seedRebasePlan,
+    shouldReseed,
+    type RebaseStep,
+  } from "../rebase/planner";
   import { trapFocus } from "../ui/focusTrap";
   import { LAYERS } from "../ui/layers";
   import { scrollEdgeFade } from "../ui/scrollEdgeFade";
@@ -39,7 +40,9 @@
 
   let planRepoPath = $state<string | null>(null);
   let planGeneration = $state(0);
-  const planCurrent = $derived(planRepoPath === $repoStore.currentPath && planGeneration === $repoStore.generation);
+  const planCurrent = $derived(
+    planRepoPath === $repoStore.currentPath && planGeneration === $repoStore.generation,
+  );
 
   const planProblem = $derived(rebasePlanProblem(items));
 
@@ -58,7 +61,16 @@
     const current = planSignature($graphStore.commits);
     // Rebuild the plan only when it cannot destroy user work: on opening, or
     // while pristine and the underlying history actually moved.
-    if ((!wasOpen || planCurrent) && shouldReseed({ isOpen, wasOpen, dirty: planDirty, currentSignature: current, seededSignature })) {
+    if (
+      (!wasOpen || planCurrent) &&
+      shouldReseed({
+        isOpen,
+        wasOpen,
+        dirty: planDirty,
+        currentSignature: current,
+        seededSignature,
+      })
+    ) {
       untrack(() => {
         planRepoPath = $currentRepoPath;
         planGeneration = repoGeneration;
@@ -77,7 +89,8 @@
     // redirect the completion effects ($repoStore.currentPath re-read after
     // the awaits would target whatever tab is now active).
     const repoPath = $repoStore.currentPath;
-    if (!repoPath || items.length === 0 || isExecuting || !planCurrent || planProblem !== null) return;
+    if (!repoPath || items.length === 0 || isExecuting || !planCurrent || planProblem !== null)
+      return;
     isExecuting = true;
     errorMsg = null;
 
@@ -93,8 +106,13 @@
 
       const result = await repoStore.rebaseInteractive(ontoBranch, steps);
       if (!result.ok) {
-        const failure = describeFailure({ verb: "complete", object: "the rebase" }, result.error ?? "");
-        errorMsg = result.error ? `${failure.headline} ${failure.detail ?? result.error}` : failure.headline;
+        const failure = describeFailure(
+          { verb: "complete", object: "the rebase" },
+          result.error ?? "",
+        );
+        errorMsg = result.error
+          ? `${failure.headline} ${failure.detail ?? result.error}`
+          : failure.headline;
         return;
       }
       onClose?.();

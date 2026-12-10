@@ -56,7 +56,8 @@ const STARTING = "starting";
 const RUNNING = "running";
 
 function phaseOf(record: TerminalSessionRecord): Pick<AttemptSession, "phase" | "label"> {
-  if (isAdoptedSession(record)) return { phase: "adopted", label: "Running · not shown in any tab" };
+  if (isAdoptedSession(record))
+    return { phase: "adopted", label: "Running · not shown in any tab" };
   if (record.status === STARTING) return { phase: "starting", label: "Starting…" };
   if (record.status === RUNNING) return { phase: "running", label: "Running in this window" };
   // A live record whose status is neither is carrying a message: a pending
@@ -83,7 +84,8 @@ export function attemptTerminalView(
   if (!runId) return { sessions: [], waiting: null };
   const sessions: AttemptSession[] = [];
   for (const record of records) {
-    const role = record.taskRunId === runId ? "attempt" : record.continuesRunId === runId ? "resumed" : null;
+    const role =
+      record.taskRunId === runId ? "attempt" : record.continuesRunId === runId ? "resumed" : null;
     if (!role) continue;
     sessions.push({ record, role, ...phaseOf(record) });
   }
@@ -97,7 +99,12 @@ export function attemptTerminalView(
     const served = sessions.some((session) => session.role === role);
     if (served) continue;
     // Trust first: no free slot serves a checkout the dock will not host.
-    const reason = request.trustPending || trustPending(request.repoPath) ? "trust" : capacityFull ? "capacity" : "checkout";
+    const reason =
+      request.trustPending || trustPending(request.repoPath)
+        ? "trust"
+        : capacityFull
+          ? "capacity"
+          : "checkout";
     waiting = { role, reason, checkout: request.repoPath };
     if (role === "attempt") break;
   }
@@ -109,13 +116,19 @@ function lastSegment(path: string): string {
 }
 
 /** The sentence for a waiting request: what it waits for, then what to do. */
-export function waitingLabel(waiting: NonNullable<AttemptTerminalView["waiting"]>, limit: number): string {
+export function waitingLabel(
+  waiting: NonNullable<AttemptTerminalView["waiting"]>,
+  limit: number,
+): string {
   const lead = waiting.role === "attempt" ? "" : "Resumed conversation · ";
   const name = lastSegment(waiting.checkout);
   switch (waiting.reason) {
-    case "capacity": return `${lead}Waiting for a terminal slot — all ${limit} are in use. Close one, or raise the limit in Settings → Agents.`;
-    case "trust": return `${lead}Waiting for you to trust ${name}. Choose Trust checkout and the agent starts.`;
-    default: return `${lead}Waiting for ${name} to open.`;
+    case "capacity":
+      return `${lead}Waiting for a terminal slot — all ${limit} are in use. Close one, or raise the limit in Settings → Agents.`;
+    case "trust":
+      return `${lead}Waiting for you to trust ${name}. Choose Trust checkout and the agent starts.`;
+    default:
+      return `${lead}Waiting for ${name} to open.`;
   }
 }
 
@@ -128,10 +141,27 @@ export function waitingLabel(waiting: NonNullable<AttemptTerminalView["waiting"]
  * itself announced; `active` and `quiet` only from when it last printed, and
  * say exactly that — never "working" or "stuck", which output cannot tell.
  */
-export type GlanceTone = "needs-you" | "error" | "signalled" | "finished" | "problem" | "starting" | "active" | "quiet" | "adopted";
+export type GlanceTone =
+  | "needs-you"
+  | "error"
+  | "signalled"
+  | "finished"
+  | "problem"
+  | "starting"
+  | "active"
+  | "quiet"
+  | "adopted";
 
 export const GLANCE_RANK: Record<GlanceTone, number> = {
-  "needs-you": 0, error: 1, signalled: 2, finished: 3, problem: 4, starting: 5, active: 6, quiet: 7, adopted: 8,
+  "needs-you": 0,
+  error: 1,
+  signalled: 2,
+  finished: 3,
+  problem: 4,
+  starting: 5,
+  active: 6,
+  quiet: 7,
+  adopted: 8,
 };
 
 /** Output within this long reads as "output Ns ago" rather than "quiet". */
@@ -157,31 +187,50 @@ export function shortSpan(ms: number): string {
   return minutes % 60 ? `${hours}h ${minutes % 60}m` : `${hours}h`;
 }
 
-export function agentGlance(session: AttemptSession, activity: SessionActivity | undefined, now: number): AgentGlance {
+export function agentGlance(
+  session: AttemptSession,
+  activity: SessionActivity | undefined,
+  now: number,
+): AgentGlance {
   const title = activity?.title ?? null;
-  if (session.phase === "starting") return { tone: "starting", headline: "Starting…", detail: null, title };
+  if (session.phase === "starting")
+    return { tone: "starting", headline: "Starting…", detail: null, title };
   // A problem's label is itself what the reader must act on, so it stays.
-  if (session.phase === "problem") return { tone: "problem", headline: session.label, detail: null, title };
+  if (session.phase === "problem")
+    return { tone: "problem", headline: session.label, detail: null, title };
   const attention = activity?.attention;
   if (attention) {
     // An adopted session is the one the reader cannot see, so what it asked
     // matters most there; the line keeps saying why it is not on screen.
     const where = session.phase === "adopted" ? " · not shown in any tab" : "";
-    return { tone: attention.kind, headline: `${attention.label} · ${shortSpan(now - attention.at)} ago${where}`, detail: attention.detail, title };
+    return {
+      tone: attention.kind,
+      headline: `${attention.label} · ${shortSpan(now - attention.at)} ago${where}`,
+      detail: attention.detail,
+      title,
+    };
   }
-  if (session.phase === "adopted") return { tone: "adopted", headline: session.label, detail: null, title };
+  if (session.phase === "adopted")
+    return { tone: "adopted", headline: session.label, detail: null, title };
   const last = activity?.lastOutputAt ?? null;
-  if (last === null) return { tone: "quiet", headline: "Running · no output yet", detail: null, title };
+  if (last === null)
+    return { tone: "quiet", headline: "Running · no output yet", detail: null, title };
   const since = now - last;
   return since < ACTIVE_WINDOW_MS
-    ? { tone: "active", headline: since < 1000 ? "Output just now" : `Output ${shortSpan(since)} ago`, detail: null, title }
+    ? {
+        tone: "active",
+        headline: since < 1000 ? "Output just now" : `Output ${shortSpan(since)} ago`,
+        detail: null,
+        title,
+      }
     : { tone: "quiet", headline: `Quiet for ${shortSpan(since)}`, detail: null, title };
 }
 
 /** The most urgent glance among an attempt's sessions, or null with none. */
 export function mostUrgent(glances: readonly AgentGlance[]): AgentGlance | null {
   let best: AgentGlance | null = null;
-  for (const glance of glances) if (!best || GLANCE_RANK[glance.tone] < GLANCE_RANK[best.tone]) best = glance;
+  for (const glance of glances)
+    if (!best || GLANCE_RANK[glance.tone] < GLANCE_RANK[best.tone]) best = glance;
   return best;
 }
 
@@ -195,7 +244,12 @@ export function mostUrgent(glances: readonly AgentGlance[]): AgentGlance | null 
  */
 export function attemptUrgency(
   glances: readonly AgentGlance[],
-  extra: { pendingRequests?: number; waiting?: boolean; disconnected?: boolean; failed?: boolean } = {},
+  extra: {
+    pendingRequests?: number;
+    waiting?: boolean;
+    disconnected?: boolean;
+    failed?: boolean;
+  } = {},
 ): GlanceTone | null {
   const tones: GlanceTone[] = glances.map((glance) => glance.tone);
   if ((extra.pendingRequests ?? 0) > 0) tones.push("needs-you");
@@ -266,7 +320,13 @@ export interface MonitoredAttempt {
  * reader sees first and the card that sent them there say the same thing.
  */
 export function monitorAttempt(run: TaskRun, context: MonitorContext): MonitoredAttempt {
-  const view = attemptTerminalView(run.id, context.records, context.requests, context.capacityFull, context.trustPending);
+  const view = attemptTerminalView(
+    run.id,
+    context.records,
+    context.requests,
+    context.capacityFull,
+    context.trustPending,
+  );
   const own = view.sessions.some((session) => session.role === "attempt");
   const terminal = run.kind === "external_terminal";
   // A failure stands only while nothing has replaced it: no session of its
@@ -274,14 +334,35 @@ export function monitorAttempt(run: TaskRun, context: MonitorContext): Monitored
   // A claimed run whose start reply this window lost is running somewhere —
   // that is "not connected here", and Show terminal reconnects it.
   const notice = context.notices?.(run.id);
-  const unclaimed = run.state === "prepared" || (run.kind === "managed" && run.state === "starting");
-  const failure = notice?.phase === "failed" && unclaimed && !own && view.waiting?.role !== "attempt" ? notice.text : null;
-  const disconnected = terminal && !own && !view.waiting && !failure && ["starting", "running"].includes(run.state);
-  const unstarted = terminal && !own && !view.waiting && !failure && run.state === "prepared" && !runExpired(run, context.clock);
+  const unclaimed =
+    run.state === "prepared" || (run.kind === "managed" && run.state === "starting");
+  const failure =
+    notice?.phase === "failed" && unclaimed && !own && view.waiting?.role !== "attempt"
+      ? notice.text
+      : null;
+  const disconnected =
+    terminal && !own && !view.waiting && !failure && ["starting", "running"].includes(run.state);
+  const unstarted =
+    terminal &&
+    !own &&
+    !view.waiting &&
+    !failure &&
+    run.state === "prepared" &&
+    !runExpired(run, context.clock);
   const glances = view.sessions.map((session) =>
-    agentGlance(session, session.record.sessionId ? context.activity(session.record.sessionId) : undefined, context.now));
+    agentGlance(
+      session,
+      session.record.sessionId ? context.activity(session.record.sessionId) : undefined,
+      context.now,
+    ),
+  );
   const tone = runHoldsCheckout(run, context.clock)
-    ? attemptUrgency(glances, { pendingRequests: context.pending(run.id)?.count ?? 0, waiting: view.waiting !== null, disconnected, failed: failure !== null })
+    ? attemptUrgency(glances, {
+        pendingRequests: context.pending(run.id)?.count ?? 0,
+        waiting: view.waiting !== null,
+        disconnected,
+        failed: failure !== null,
+      })
     : attemptUrgency(glances);
   return { run, view, glances, tone, disconnected, unstarted, failure };
 }
@@ -298,48 +379,90 @@ export function monitorAttempt(run: TaskRun, context: MonitorContext): Monitored
  * outcome unobserved (killed mid-work: it needs a reader, it did not finish).
  */
 export interface AttemptStage {
-  stage: "starting" | "waiting" | "running" | "needs-you" | "failed" | "expired" | "ended" | "unresolved" | "unstarted";
+  stage:
+    | "starting"
+    | "waiting"
+    | "running"
+    | "needs-you"
+    | "failed"
+    | "expired"
+    | "ended"
+    | "unresolved"
+    | "unstarted";
   label: string;
   tone: "live" | "ask" | "bad" | "done";
 }
 
-export function attemptStage(row: Pick<MonitoredAttempt, "run" | "view" | "tone" | "failure" | "unstarted" | "disconnected">, clock: number): AttemptStage {
+export function attemptStage(
+  row: Pick<MonitoredAttempt, "run" | "view" | "tone" | "failure" | "unstarted" | "disconnected">,
+  clock: number,
+): AttemptStage {
   const { run } = row;
   if (row.failure) return { stage: "failed", label: RUN_START_FAILED_LABEL, tone: "bad" };
-  if (run.state === "prepared" && runExpired(run, clock)) return { stage: "expired", label: "Expired", tone: "done" };
+  if (run.state === "prepared" && runExpired(run, clock))
+    return { stage: "expired", label: "Expired", tone: "done" };
   if (run.state === "unresolved") return { stage: "unresolved", label: "Unresolved", tone: "bad" };
   if (run.state === "failed") return { stage: "ended", label: "Failed", tone: "bad" };
   if (run.state === "cancelled") return { stage: "ended", label: "Canceled", tone: "done" };
-  if (run.state === "exited") return { stage: "ended", label: run.outcome_uncertain ? "Ended · outcome unknown" : "Exited", tone: run.outcome_uncertain ? "ask" : "done" };
+  if (run.state === "exited")
+    return {
+      stage: "ended",
+      label: run.outcome_uncertain ? "Ended · outcome unknown" : "Exited",
+      tone: run.outcome_uncertain ? "ask" : "done",
+    };
   if (asksForReader(row.tone)) return { stage: "needs-you", label: "Needs you", tone: "ask" };
-  if (row.view.waiting?.role === "attempt") return { stage: "waiting", label: row.view.waiting.reason === "trust" ? "Needs trust" : "Starting agent", tone: row.view.waiting.reason === "trust" ? "ask" : "live" };
+  if (row.view.waiting?.role === "attempt")
+    return {
+      stage: "waiting",
+      label: row.view.waiting.reason === "trust" ? "Needs trust" : "Starting agent",
+      tone: row.view.waiting.reason === "trust" ? "ask" : "live",
+    };
   if (row.unstarted) return { stage: "unstarted", label: "Not started", tone: "live" };
-  if (run.state === "prepared" || run.state === "starting" || row.tone === "starting") return { stage: "starting", label: "Starting agent", tone: "live" };
+  if (run.state === "prepared" || run.state === "starting" || row.tone === "starting")
+    return { stage: "starting", label: "Starting agent", tone: "live" };
   if (row.disconnected) return { stage: "running", label: "Running elsewhere", tone: "live" };
   return { stage: "running", label: "Running", tone: "live" };
 }
 
 /** Most urgent first; among equals, the newest attempt first. */
-export function orderMonitored<T extends Pick<MonitoredAttempt, "run" | "tone">>(rows: readonly T[]): T[] {
+export function orderMonitored<T extends Pick<MonitoredAttempt, "run" | "tone">>(
+  rows: readonly T[],
+): T[] {
   const rank = (tone: GlanceTone | null) => (tone === null ? 99 : GLANCE_RANK[tone]);
-  return [...rows].sort((a, b) => rank(a.tone) - rank(b.tone) || b.run.created_at - a.run.created_at);
+  return [...rows].sort(
+    (a, b) => rank(a.tone) - rank(b.tone) || b.run.created_at - a.run.created_at,
+  );
 }
 
 /** A task's working agents in one line: how many, how many need you, the most urgent. */
-export interface TaskAgentSummary { working: number; asking: number; tone: GlanceTone | null }
+export interface TaskAgentSummary {
+  working: number;
+  asking: number;
+  tone: GlanceTone | null;
+}
 
 /**
  * The working attempts of every task, summarised per task. `runs` may hold
  * attempts that no longer hold a checkout; they are not counted.
  */
-export function taskAgentSummaries(runs: readonly TaskRun[], context: MonitorContext): Map<string, TaskAgentSummary> {
+export function taskAgentSummaries(
+  runs: readonly TaskRun[],
+  context: MonitorContext,
+): Map<string, TaskAgentSummary> {
   const out = new Map<string, TaskAgentSummary>();
   for (const run of runs) {
     if (!runHoldsCheckout(run, context.clock)) continue;
     const { tone } = monitorAttempt(run, context);
     const current = out.get(run.task_id) ?? { working: 0, asking: 0, tone: null };
-    const urgent = current.tone === null || (tone !== null && GLANCE_RANK[tone] < GLANCE_RANK[current.tone]) ? tone : current.tone;
-    out.set(run.task_id, { working: current.working + 1, asking: current.asking + (asksForReader(tone) ? 1 : 0), tone: urgent });
+    const urgent =
+      current.tone === null || (tone !== null && GLANCE_RANK[tone] < GLANCE_RANK[current.tone])
+        ? tone
+        : current.tone;
+    out.set(run.task_id, {
+      working: current.working + 1,
+      asking: current.asking + (asksForReader(tone) ? 1 : 0),
+      tone: urgent,
+    });
   }
   return out;
 }
@@ -351,7 +474,11 @@ export function taskAgentSummaries(runs: readonly TaskRun[], context: MonitorCon
  * not a clean tree. `shared` is a checkout that is not this attempt's own
  * worktree, whose changes may be anyone's.
  */
-export interface CheckoutChanges { files: number; branch: string | null; shared: boolean }
+export interface CheckoutChanges {
+  files: number;
+  branch: string | null;
+  shared: boolean;
+}
 
 /** Which attempt is asking, and the other attempts the caller knows are live. */
 export interface AttemptIdentity {
@@ -372,12 +499,20 @@ export interface AttemptIdentity {
  * from the host; the run record carries no ownership field to read instead.
  */
 export function isAttemptWorktree(cwd: string, runId: string): boolean {
-  const short = [...runId].filter((ch) => /[A-Za-z0-9]/.test(ch)).slice(0, 8).join("").toLowerCase();
+  const short = [...runId]
+    .filter((ch) => /[A-Za-z0-9]/.test(ch))
+    .slice(0, 8)
+    .join("")
+    .toLowerCase();
   if (short.length < 4) return false;
   const segments = pathSegments(cwd);
   if (segments.length < 3) return false;
   const [container, worktrees, name] = segments.slice(-3);
-  return container === ".gitpulse" && worktrees === "worktrees" && name.toLowerCase().endsWith(`-${short}`);
+  return (
+    container === ".gitpulse" &&
+    worktrees === "worktrees" &&
+    name.toLowerCase().endsWith(`-${short}`)
+  );
 }
 
 /**
@@ -396,7 +531,16 @@ export function releasedNote(run: Pick<TaskRun, "id" | "cwd">): string {
 
 export function checkoutChanges(
   cwd: string,
-  tabs: readonly Pick<OpenRepoTab, "path" | "familyRoot" | "isLoading" | "error" | "trustRequired" | "changedCount" | "currentBranch">[],
+  tabs: readonly Pick<
+    OpenRepoTab,
+    | "path"
+    | "familyRoot"
+    | "isLoading"
+    | "error"
+    | "trustRequired"
+    | "changedCount"
+    | "currentBranch"
+  >[],
   options: PathIdentityOptions,
   attempt: AttemptIdentity,
 ): CheckoutChanges | null {
@@ -408,7 +552,9 @@ export function checkoutChanges(
   // Shared unless it is this run's own worktree and no other live attempt is
   // working in it. The main checkout is never an attempt's own.
   const mainCheckout = !!tab.familyRoot && identityKey(tab.familyRoot, options) === key;
-  const crowded = (attempt.peers ?? []).some((peer) => peer.id !== attempt.runId && identityKey(peer.cwd, options) === key);
+  const crowded = (attempt.peers ?? []).some(
+    (peer) => peer.id !== attempt.runId && identityKey(peer.cwd, options) === key,
+  );
   const own = !mainCheckout && !crowded && isAttemptWorktree(cwd, attempt.runId);
   return { files: tab.changedCount, branch: tab.currentBranch, shared: !own };
 }
@@ -418,10 +564,19 @@ export function checkoutChanges(
  * the run's *pending* requests; `more` when that page was full, so the count
  * is a floor. A page of pending rows whose targets went stale counts none.
  */
-export interface PendingRequests { count: number; more: boolean }
+export interface PendingRequests {
+  count: number;
+  more: boolean;
+}
 
-export function pendingRequests(page: { items: readonly { state: string; actionable: boolean }[]; has_more: boolean }): PendingRequests {
-  return { count: page.items.filter((item) => item.state === "pending" && item.actionable).length, more: page.has_more };
+export function pendingRequests(page: {
+  items: readonly { state: string; actionable: boolean }[];
+  has_more: boolean;
+}): PendingRequests {
+  return {
+    count: page.items.filter((item) => item.state === "pending" && item.actionable).length,
+    more: page.has_more,
+  };
 }
 
 /**
@@ -431,13 +586,20 @@ export function pendingRequests(page: { items: readonly { state: string; actiona
  */
 export async function readPendingRequests(
   runs: readonly Pick<TaskRun, "id" | "kind" | "session_id">[],
-  list: (runId: string) => Promise<{ items: readonly { state: string; actionable: boolean }[]; has_more: boolean }>,
+  list: (
+    runId: string,
+  ) => Promise<{ items: readonly { state: string; actionable: boolean }[]; has_more: boolean }>,
 ): Promise<Map<string, PendingRequests>> {
   const managed = runs.filter((run) => run.kind === "managed" && run.session_id);
-  const answers = await Promise.all(managed.map(async (run) => {
-    try { return [run.id, pendingRequests(await list(run.id))] as const; }
-    catch { return null; }
-  }));
+  const answers = await Promise.all(
+    managed.map(async (run) => {
+      try {
+        return [run.id, pendingRequests(await list(run.id))] as const;
+      } catch {
+        return null;
+      }
+    }),
+  );
   return new Map(answers.filter((answer) => answer !== null));
 }
 
@@ -446,11 +608,18 @@ export async function readPendingRequests(
  * full ("30+"); a full page with nothing answerable on it says only that the
  * read did not reach the end — never "0+ waiting", and never as a request.
  */
-export function requestsLine(asked: PendingRequests | undefined): { tone: GlanceTone; text: string } | null {
+export function requestsLine(
+  asked: PendingRequests | undefined,
+): { tone: GlanceTone; text: string } | null {
   if (!asked) return null;
   if (asked.count > 0) {
     const count = asked.more ? `${asked.count}+` : String(asked.count);
-    return { tone: "needs-you", text: `${count} ${asked.count === 1 && !asked.more ? "request is" : "requests are"} waiting for you` };
+    return {
+      tone: "needs-you",
+      text: `${count} ${asked.count === 1 && !asked.more ? "request is" : "requests are"} waiting for you`,
+    };
   }
-  return asked.more ? { tone: "quiet", text: "More requests than one read shows · Review requests lists them" } : null;
+  return asked.more
+    ? { tone: "quiet", text: "More requests than one read shows · Review requests lists them" }
+    : null;
 }

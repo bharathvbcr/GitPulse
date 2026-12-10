@@ -41,7 +41,12 @@ const gone = makeOffer({
   reason: "no transcript",
 });
 const shell = makeOffer({ row_id: "sh", launcher: "shell", native_id: null, resumable: false });
-const corrupt = makeOffer({ row_id: "bad", launcher: "unreadable", end_state: "unreadable", resumable: false });
+const corrupt = makeOffer({
+  row_id: "bad",
+  launcher: "unreadable",
+  end_state: "unreadable",
+  resumable: false,
+});
 
 function repoDeps() {
   return {
@@ -60,8 +65,12 @@ describe("interrupted-agents notice logic", () => {
     expect(summary.agents.map((o) => o.row_id)).toEqual(["a1", "b1", "c1"]);
     expect(summary.resumable.map((o) => o.row_id)).toEqual(["a1", "b1"]);
     expect(summary.unresumable.map((o) => o.row_id)).toEqual(["c1"]);
-    expect(interruptedNoticeText(summary)).toBe("3 agent sessions were interrupted. 1 cannot be resumed.");
-    expect(interruptedNoticeText(summarizeInterrupted([repoA]))).toBe("1 agent session was interrupted.");
+    expect(interruptedNoticeText(summary)).toBe(
+      "3 agent sessions were interrupted. 1 cannot be resumed.",
+    );
+    expect(interruptedNoticeText(summarizeInterrupted([repoA]))).toBe(
+      "1 agent session was interrupted.",
+    );
   });
 
   it("does not re-raise after dismissal for the same offers, but does for a new row", () => {
@@ -70,7 +79,9 @@ describe("interrupted-agents notice logic", () => {
     const dismissed = new Set(["a1", "b1"]);
     expect(hasUndismissedInterrupted(summary, dismissed)).toBe(false);
     expect(hasUndismissedInterrupted(summarizeInterrupted([repoA]), dismissed)).toBe(false);
-    expect(hasUndismissedInterrupted(summarizeInterrupted([repoA, repoB, gone]), dismissed)).toBe(true);
+    expect(hasUndismissedInterrupted(summarizeInterrupted([repoA, repoB, gone]), dismissed)).toBe(
+      true,
+    );
   });
 });
 
@@ -82,7 +93,11 @@ describe("latest incident only", () => {
   const uuid = (n: number) => `6f0a6d1e-1111-4222-8333-${String(n).padStart(12, "0")}`;
   const lostAt = (prefix: string, at: number, n: number) =>
     Array.from({ length: n }, (_, i) =>
-      makeOffer({ row_id: `${prefix}${i}`, native_id: uuid(prefix === "t" ? i : 100 + i), ended_at: at + i * 30 }),
+      makeOffer({
+        row_id: `${prefix}${i}`,
+        native_id: uuid(prefix === "t" ? i : 100 + i),
+        ended_at: at + i * 30,
+      }),
     );
   const offers = [...lostAt("t", today, 15), ...lostAt("o", today - 5 * DAY, 17)];
 

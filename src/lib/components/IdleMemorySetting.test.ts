@@ -27,7 +27,10 @@ beforeEach(() => {
 
 describe("IdleMemorySetting", () => {
   it("compiles cleanly without Svelte warnings and uses SettingSegment", () => {
-    const { warnings } = compile(source, { generate: "client", filename: "IdleMemorySetting.svelte" });
+    const { warnings } = compile(source, {
+      generate: "client",
+      filename: "IdleMemorySetting.svelte",
+    });
     expect(warnings.filter((w) => w.code !== "css-unused-selector")).toEqual([]);
     expect(source).toContain("SettingSegment");
     expect(source).toContain("gitpulse-ptyd");

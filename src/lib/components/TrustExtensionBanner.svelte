@@ -22,7 +22,12 @@
   import type { TrustPreview } from "../repos/repositoryTrust";
   import { identityKey, isCaseInsensitiveFs } from "../repos/paths";
   import { announceTrustExtended, trustGranted } from "../repos/trustExtension";
-  import { INERT_BANNER_TEXT, trustInertRepository, trustNoticeKind, type TrustNoticeKind } from "../repos/trustNotice";
+  import {
+    INERT_BANNER_TEXT,
+    trustInertRepository,
+    trustNoticeKind,
+    type TrustNoticeKind,
+  } from "../repos/trustNotice";
 
   /**
    * Set when this repository was approved before the repository became the
@@ -53,7 +58,12 @@
       if (!granted || granted.count === seenGrant) return;
       seenGrant = granted.count;
       const repo = $currentRepoPath;
-      if (!repo || identityKey(granted.path, { caseInsensitive: isCaseInsensitiveFs() }) !== identityKey(repo, { caseInsensitive: isCaseInsensitiveFs() })) return;
+      if (
+        !repo ||
+        identityKey(granted.path, { caseInsensitive: isCaseInsensitiveFs() }) !==
+          identityKey(repo, { caseInsensitive: isCaseInsensitiveFs() })
+      )
+        return;
       const wasOffering = notice !== "none";
       void loadTrustScope(repo);
       if (wasOffering) void repoStore.hydrateFacet(repo, "all");

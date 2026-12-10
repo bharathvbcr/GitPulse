@@ -65,7 +65,12 @@
       }
       interfaceStore.applySettingsPatch(res.patch);
       interfaceStore.saveProfile(
-        buildSavedProfile($interfaceStore, `import-${Date.now()}`, res.name, $featureStore.disabled),
+        buildSavedProfile(
+          $interfaceStore,
+          `import-${Date.now()}`,
+          res.name,
+          $featureStore.disabled,
+        ),
       );
       statusMsg =
         res.skippedFields.length > 0

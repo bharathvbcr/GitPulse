@@ -21,7 +21,10 @@ const benches = join(dirname(fileURLToPath(import.meta.url)), "..", "src-tauri",
 const INPUT_ONLY = /^(?:[A-Z][A-Z0-9_]*|stdin_bytes|\w+\.len\(\))(?: as u64)?$/;
 
 function counters(source: string): { name: string; value: string }[] {
-  return [...source.matchAll(/\.counter\(\s*"([^"]+)"\s*,\s*([^)]*?)\)(?=\s*[.;])/g)].map((m) => ({ name: m[1], value: m[2].trim() }));
+  return [...source.matchAll(/\.counter\(\s*"([^"]+)"\s*,\s*([^)]*?)\)(?=\s*[.;])/g)].map((m) => ({
+    name: m[1],
+    value: m[2].trim(),
+  }));
 }
 
 const root = join(dirname(fileURLToPath(import.meta.url)), "..");

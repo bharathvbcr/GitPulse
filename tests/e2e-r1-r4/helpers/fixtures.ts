@@ -1,4 +1,9 @@
-import type { PlaneProbe, PlaneTask, PlaneTerminal, TaskProbe } from "../../../src/lib/agents/plane";
+import type {
+  PlaneProbe,
+  PlaneTask,
+  PlaneTerminal,
+  TaskProbe,
+} from "../../../src/lib/agents/plane";
 import type { MenuAgentRequest, MenuState } from "../../../src/lib/desktop/menuState";
 import type { InsightsSnapshot } from "../../../src/lib/insights/types";
 import { ledgerStatus } from "../../../src/lib/ledger/types";
@@ -237,9 +242,7 @@ export type MenuAgentRequestFixture = MenuAgentRequest;
 
 export type MenuStateFixture = MenuState;
 
-export function makeMenuAgentRequest(
-  overrides: Partial<MenuAgentRequest> = {},
-): MenuAgentRequest {
+export function makeMenuAgentRequest(overrides: Partial<MenuAgentRequest> = {}): MenuAgentRequest {
   const provider = overrides.provider ?? "claude";
   const urgency = overrides.urgency ?? "blocking";
   const defaultAgentLabel =
@@ -381,14 +384,15 @@ export function makeMenuStateWithRequests(
       id: "section:work:overview",
       text: conflicts > 0 ? `Resolve ${conflicts} conflicts` : "3 changed · 1 staged",
     },
-    statusOverrides: conflicts > 0
-      ? {
-          conflicts,
-          headline: "Conflicts need your attention",
-          tone: "warning",
-          primaryLabel: "Resolve conflicts",
-        }
-      : {},
+    statusOverrides:
+      conflicts > 0
+        ? {
+            conflicts,
+            headline: "Conflicts need your attention",
+            tone: "warning",
+            primaryLabel: "Resolve conflicts",
+          }
+        : {},
   });
 }
 

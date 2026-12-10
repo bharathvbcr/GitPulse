@@ -7,7 +7,12 @@
    * signal the agent redraws for.
    */
   import { Send } from "@lucide/svelte";
-  import { composerKeyAction, composerLabel, composerProblem, type ComposerOutcome } from "../terminal/agentComposer";
+  import {
+    composerKeyAction,
+    composerLabel,
+    composerProblem,
+    type ComposerOutcome,
+  } from "../terminal/agentComposer";
 
   let {
     agentLabel,

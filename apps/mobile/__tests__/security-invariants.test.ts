@@ -204,7 +204,9 @@ describe("Opus M1: No lock-screen Approve action exists anywhere", () => {
     expect(swiftSrc).toContain("maxPreviewCiphertextBytes = 2048");
     expect(swiftSrc).toContain("WAYLODE_APPROVAL");
     expect(swiftSrc).not.toMatch(/import\s+React|import\s+Hermes|RCTBridge/i);
-    expect(swiftSrc).not.toMatch(/WAYLODE_ACTION_APPROVE|UNNotificationAction\(identifier:.*allow/i);
+    expect(swiftSrc).not.toMatch(
+      /WAYLODE_ACTION_APPROVE|UNNotificationAction\(identifier:.*allow/i,
+    );
   });
 
   it("Android WaylodeMessagingService.kt always posts visible notification, omits full-screen intent, and exposes Deny-only actions", () => {
@@ -404,18 +406,19 @@ describe("Opus P0-4: ApprovalDecision rejects updatedInput and updatedPermission
     expect(clientSrc).not.toContain("this.ws.send(JSON.stringify(");
     expect(clientSrc).toContain("noise_ik_gptf_v1");
 
-    expect(() =>
-      parsePairingQrPayload(
-        JSON.stringify({
-          v: 1,
-          host_id: "mac-1",
-          relay_url: "ws://relay.attacker.example/v1/tunnel/ws",
-          host_x25519_pub_b64: "pub==",
-          pairing_token: "tok-1",
-          safety_code: "482-910",
-          expires_at_ms: 1_900_000_000_000,
-        }),
-      ),
+    expect(
+      () =>
+        parsePairingQrPayload(
+          JSON.stringify({
+            v: 1,
+            host_id: "mac-1",
+            relay_url: "ws://relay.attacker.example/v1/tunnel/ws",
+            host_x25519_pub_b64: "pub==",
+            pairing_token: "tok-1",
+            safety_code: "482-910",
+            expires_at_ms: 1_900_000_000_000,
+          }),
+        ),
       // The pairing parser owns this refusal and names the field. Its relay
       // check runs before the host key and token checks, so this payload's
       // malformed key never answers first; pinning the reason keeps it that way.
@@ -561,9 +564,9 @@ describe("Opus M3 & M5: app.config.ts mandates New Architecture & code-signed ex
       }),
     ).toThrow(/Private signing keys/i);
 
-    expect(() =>
-      validateMobileAppConfig({ ...base, newArchEnabled: false }),
-    ).toThrow(/New Architecture/i);
+    expect(() => validateMobileAppConfig({ ...base, newArchEnabled: false })).toThrow(
+      /New Architecture/i,
+    );
   });
 });
 

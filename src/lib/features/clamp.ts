@@ -9,11 +9,7 @@ import {
   type HideName,
 } from "./catalog";
 import type { ViewTab } from "../repos/persist";
-import {
-  defaultSectionFor,
-  REGISTERED_VIEWS,
-  resolveSection,
-} from "../views/viewRegistry";
+import { defaultSectionFor, REGISTERED_VIEWS, resolveSection } from "../views/viewRegistry";
 
 /** The reason every door gives for a feature that is off. */
 export const DISABLED_REASON = "Turned off in Settings → Features";
@@ -143,11 +139,7 @@ export function clampSession(
 }
 
 /** `disabled` with `id` turned on or off; pinned ids are never added. */
-export function withFeatureState(
-  disabled: readonly string[],
-  id: string,
-  on: boolean,
-): string[] {
+export function withFeatureState(disabled: readonly string[], id: string, on: boolean): string[] {
   const rest = disabled.filter((entry) => entry !== id);
   return on || isPinned(id) ? rest : [...rest, id];
 }
@@ -166,8 +158,10 @@ export function featureReasonForItem(
 ): string | undefined {
   if (disabled.length === 0) return undefined;
   const surface = SURFACE_ITEMS[itemId];
-  if (surface !== undefined) return surfaceDisabled(surface, disabled) ? DISABLED_REASON : undefined;
-  if (itemId === "terminal-dock") return elementHidden("terminal", disabled) ? HIDDEN_REASON : undefined;
+  if (surface !== undefined)
+    return surfaceDisabled(surface, disabled) ? DISABLED_REASON : undefined;
+  if (itemId === "terminal-dock")
+    return elementHidden("terminal", disabled) ? HIDDEN_REASON : undefined;
   const [head, next] = itemId.split(":");
   const view = REGISTERED_VIEWS.find((entry) => entry.id === head);
   if (!view) return undefined;

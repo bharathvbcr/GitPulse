@@ -41,11 +41,19 @@
   /** Run ids the user closed the managed line for; in memory, like the agent rows. */
   let dismissedRuns = $state<ReadonlySet<string>>(new Set());
   let pendingDismissed = $state(false);
-  const unreconciled = $derived($sessionLedgerStore.reconcile_pending === true && !pendingDismissed);
-  const managedRuns = $derived($interruptedManagedStore.runs.filter((run) => !dismissedRuns.has(run.id)));
+  const unreconciled = $derived(
+    $sessionLedgerStore.reconcile_pending === true && !pendingDismissed,
+  );
+  const managedRuns = $derived(
+    $interruptedManagedStore.runs.filter((run) => !dismissedRuns.has(run.id)),
+  );
   const agentsVisible = $derived(hasUndismissedInterrupted(summary, dismissed));
-  const managedFailed = $derived($interruptedManagedStore.status === "failed" && managedRuns.length === 0 && !pendingDismissed);
-  const visible = $derived(agentsVisible || unreconciled || managedFailed || managedRuns.length > 0);
+  const managedFailed = $derived(
+    $interruptedManagedStore.status === "failed" && managedRuns.length === 0 && !pendingDismissed,
+  );
+  const visible = $derived(
+    agentsVisible || unreconciled || managedFailed || managedRuns.length > 0,
+  );
 
   onMount(() => {
     void refreshInterruptedManaged();
@@ -54,7 +62,10 @@
 
   function dismiss() {
     dismissed = new Set([...dismissed, ...summary.agents.map((offer) => offer.row_id)]);
-    dismissedRuns = new Set([...dismissedRuns, ...$interruptedManagedStore.runs.map((run) => run.id)]);
+    dismissedRuns = new Set([
+      ...dismissedRuns,
+      ...$interruptedManagedStore.runs.map((run) => run.id),
+    ]);
     pendingDismissed = true;
   }
 
@@ -63,7 +74,9 @@
     reopening = true;
     failedCount = 0;
     try {
-      const outcome = await reopenAllSessionLedgerOffers(summary.resumable, { delayMs: REOPEN_PACE_MS });
+      const outcome = await reopenAllSessionLedgerOffers(summary.resumable, {
+        delayMs: REOPEN_PACE_MS,
+      });
       failedCount = outcome.failed;
       const parts = [`Reopened ${outcome.reopened} agent${outcome.reopened === 1 ? "" : "s"}.`];
       if (outcome.failed > 0) parts.push(`${outcome.failed} could not be reopened; see Review.`);

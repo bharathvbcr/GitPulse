@@ -1,7 +1,15 @@
 <script lang="ts">
   import type { ConflictChunk, ConflictResolutionChoice } from "../diff/conflict";
   import { conflictComparisonRows } from "../diff/conflictPresentation";
-  let { chunk, disabled, choose }: { chunk: ConflictChunk; disabled: boolean; choose: (choice: ConflictResolutionChoice) => void } = $props();
+  let {
+    chunk,
+    disabled,
+    choose,
+  }: {
+    chunk: ConflictChunk;
+    disabled: boolean;
+    choose: (choice: ConflictResolutionChoice) => void;
+  } = $props();
   const rows = $derived(conflictComparisonRows(chunk.ours_content, chunk.theirs_content));
   let oursPane = $state<HTMLDivElement>();
   let theirsPane = $state<HTMLDivElement>();

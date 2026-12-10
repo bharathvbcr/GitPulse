@@ -17,12 +17,7 @@ export interface ConsoleFollowUp {
   timeoutSecs?: number;
 }
 
-export type ConsoleExecutionKind =
-  | "ok"
-  | "failed"
-  | "timed_out"
-  | "blocked"
-  | "error";
+export type ConsoleExecutionKind = "ok" | "failed" | "timed_out" | "blocked" | "error";
 
 export interface ConsoleOutputAnalysis {
   kind: ConsoleExecutionKind;
@@ -142,7 +137,9 @@ function addFollowUp(list: ConsoleFollowUp[], seen: Set<string>, item: ConsoleFo
   list.push(item);
 }
 
-function findVerifyScript(context: ConsoleContext | null | undefined): ConsoleScriptSuggestion | null {
+function findVerifyScript(
+  context: ConsoleContext | null | undefined,
+): ConsoleScriptSuggestion | null {
   if (!context?.scripts?.length) return null;
   for (const kind of ["verify", "test", "lint"] as const) {
     const match = context.scripts.find((script) => script.kind === kind);
@@ -186,6 +183,7 @@ function installCommandFor(
       mutates: true,
     };
   }
+  // biome-ignore format: pinned line format in scripts/error-classifier-contract.test.ts
   if (/no matching package named|failed to select a version/i.test(output) && context?.stacks?.includes("rust")) {
     return {
       id: "diag-cargo-fetch",
@@ -310,7 +308,11 @@ export function analyzeConsoleExecution(
 
   if (runPassed(res)) {
     const cmd = normalizeCmd(entry.command);
-    if (cmd.startsWith("git status") && (hasDirtyGitOutput(cleanOutput) || (context?.git && context.git.staged + context.git.unstaged > 0))) {
+    if (
+      cmd.startsWith("git status") &&
+      (hasDirtyGitOutput(cleanOutput) ||
+        (context?.git && context.git.staged + context.git.unstaged > 0))
+    ) {
       addFollowUp(followUps, seen, {
         id: "next-diff-stat",
         command: "git diff --stat",
@@ -351,6 +353,7 @@ export function analyzeConsoleExecution(
   // Non-zero exit failure diagnostics
   const summary = formatRunSummary(res);
 
+  // biome-ignore format: pinned line format in scripts/error-classifier-contract.test.ts
   if (/CONFLICT \(|Automatic merge failed|fix conflicts|unmerged paths|unresolved conflict/i.test(cleanOutput)) {
     addFollowUp(followUps, seen, {
       id: "diag-conflict-files",
@@ -384,6 +387,7 @@ export function analyzeConsoleExecution(
     }
   }
 
+  // biome-ignore format: pinned line format in scripts/error-classifier-contract.test.ts
   if (/local changes.*would be overwritten|Please commit your changes or stash them|cannot (?:pull with )?rebase: You have unstaged changes|working tree is not clean|uncommitted changes/i.test(cleanOutput)) {
     addFollowUp(followUps, seen, {
       id: "diag-dirty-status",
@@ -427,6 +431,7 @@ export function analyzeConsoleExecution(
   const depFix = installCommandFor(cleanOutput, entry.command, context);
   if (depFix) addFollowUp(followUps, seen, depFix);
 
+  // biome-ignore format: pinned line format in scripts/error-classifier-contract.test.ts
   if (/: command not found|not recognized as an internal or external command|executable file not found|ENOENT|No such file or directory/i.test(cleanOutput)) {
     addFollowUp(followUps, seen, {
       id: "diag-cmd-not-found-shell",

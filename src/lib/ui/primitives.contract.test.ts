@@ -36,7 +36,9 @@ const single = blockOf("@utility gp-field {");
 describe("gp-notice", () => {
   it("has one rule per tone, each pointing --gp-notice-tone at its status role", () => {
     for (const tone of TONES) {
-      const rule = new RegExp(`&\\[data-tone="${tone}"\\]\\s*\\{[^}]*--gp-notice-tone:\\s*var\\(--c-${tone}\\);`);
+      const rule = new RegExp(
+        `&\\[data-tone="${tone}"\\]\\s*\\{[^}]*--gp-notice-tone:\\s*var\\(--c-${tone}\\);`,
+      );
       expect(notice, tone).toMatch(rule);
     }
   });
@@ -44,7 +46,9 @@ describe("gp-notice", () => {
   it("tints from the tone over an opaque surface, so it needs no Reduce Transparency twin", () => {
     const toned = blockOf("&[data-tone] {");
     expect(toned).toContain("background-color: rgb(var(--c-surface));");
-    expect(toned).toContain(`linear-gradient(rgb(var(--gp-notice-tone) / ${TINT}), rgb(var(--gp-notice-tone) / ${TINT}))`);
+    expect(toned).toContain(
+      `linear-gradient(rgb(var(--gp-notice-tone) / ${TINT}), rgb(var(--gp-notice-tone) / ${TINT}))`,
+    );
     expect(toned).toContain("border-color: rgb(var(--gp-notice-tone) / 0.35);");
     // Body text is the primary ink; the tone itself is exposed as ink for an icon or title.
     expect(toned).toContain("color: rgb(var(--c-text));");
@@ -68,8 +72,12 @@ describe("gp-notice", () => {
   });
 
   it("uses role tokens only: no palette color, hex or rgb triplet literal", () => {
-    const toned = TONES.map((tone) => blockOf(`&[data-tone="${tone}"] {`)).join("\n") + blockOf("&[data-tone] {");
-    expect(toned).not.toMatch(/#[0-9a-fA-F]{3,8}\b|\brgb\(\s*\d|\b(?:zinc|slate|gray|amber|rose|emerald|sky|red|green|blue)-\d/);
+    const toned =
+      TONES.map((tone) => blockOf(`&[data-tone="${tone}"] {`)).join("\n") +
+      blockOf("&[data-tone] {");
+    expect(toned).not.toMatch(
+      /#[0-9a-fA-F]{3,8}\b|\brgb\(\s*\d|\b(?:zinc|slate|gray|amber|rose|emerald|sky|red|green|blue)-\d/,
+    );
   });
 
   it("animates nothing, so it adds no reduced-motion entry", () => {
@@ -77,8 +85,11 @@ describe("gp-notice", () => {
   });
 
   it("keeps the bare form and the legacy modifiers working for the call sites that still use them", () => {
-    expect(notice).toContain("@apply mx-3 mt-2 rounded-xl border border-border/65 bg-surface/60 px-3 py-2 text-xs;");
-    for (const legacy of ["gp-notice-error", "gp-notice-warn"]) expect(css).toMatch(new RegExp(`^@utility ${legacy} \\{`, "m"));
+    expect(notice).toContain(
+      "@apply mx-3 mt-2 rounded-xl border border-border/65 bg-surface/60 px-3 py-2 text-xs;",
+    );
+    for (const legacy of ["gp-notice-error", "gp-notice-warn"])
+      expect(css).toMatch(new RegExp(`^@utility ${legacy} \\{`, "m"));
   });
 });
 
@@ -97,7 +108,9 @@ describe("gp-notice contrast, both themes", () => {
 
   /** `foreground` laid over `background` at `alpha`, unrounded like the browser. */
   function over(foreground: Rgb, background: Rgb, alpha: number): Rgb {
-    return [0, 1, 2].map((i) => foreground[i] * alpha + background[i] * (1 - alpha)) as unknown as Rgb;
+    return [0, 1, 2].map(
+      (i) => foreground[i] * alpha + background[i] * (1 - alpha),
+    ) as unknown as Rgb;
   }
 
   it("finds both theme blocks it is meant to measure", () => {
@@ -107,28 +120,42 @@ describe("gp-notice contrast, both themes", () => {
 
   describe.each(["dark", "light"] as const)("%s theme", (theme) => {
     // The fill is the tone at TINT over --c-surface; that is the ground for everything inside.
-    const fill = (tone: string) => over(triplet(theme, `c-${tone}`), triplet(theme, "c-surface"), TINT);
+    const fill = (tone: string) =>
+      over(triplet(theme, `c-${tone}`), triplet(theme, "c-surface"), TINT);
 
     it.each(TONES)("keeps body text at 4.5:1 on a %s notice", (tone) => {
       expect(contrastRatio(triplet(theme, "c-text"), fill(tone))).toBeGreaterThanOrEqual(TEXT_MIN);
     });
 
     it.each(TONES)("keeps secondary text at 4.5:1 on a %s notice", (tone) => {
-      expect(contrastRatio(triplet(theme, "c-text-muted"), fill(tone))).toBeGreaterThanOrEqual(TEXT_MIN);
-      expect(contrastRatio(triplet(theme, "c-text-faint"), fill(tone))).toBeGreaterThanOrEqual(TEXT_MIN);
+      expect(contrastRatio(triplet(theme, "c-text-muted"), fill(tone))).toBeGreaterThanOrEqual(
+        TEXT_MIN,
+      );
+      expect(contrastRatio(triplet(theme, "c-text-faint"), fill(tone))).toBeGreaterThanOrEqual(
+        TEXT_MIN,
+      );
     });
 
-    it.each(TONES)("keeps the %s tone readable as ink (title, icon) on its own fill at 4.5:1", (tone) => {
-      expect(contrastRatio(triplet(theme, `c-${tone}`), fill(tone))).toBeGreaterThanOrEqual(TEXT_MIN);
-    });
+    it.each(TONES)(
+      "keeps the %s tone readable as ink (title, icon) on its own fill at 4.5:1",
+      (tone) => {
+        expect(contrastRatio(triplet(theme, `c-${tone}`), fill(tone))).toBeGreaterThanOrEqual(
+          TEXT_MIN,
+        );
+      },
+    );
 
     it.each(TONES)("keeps accent text, as in a link inside a %s notice, at 4.5:1", (tone) => {
-      expect(contrastRatio(triplet(theme, "c-accent"), fill(tone))).toBeGreaterThanOrEqual(TEXT_MIN);
+      expect(contrastRatio(triplet(theme, "c-accent"), fill(tone))).toBeGreaterThanOrEqual(
+        TEXT_MIN,
+      );
     });
 
     it("keeps the danger edge of an invalid field at 3:1 against every surface", () => {
       for (const surface of ["c-bg", "c-surface", "c-surface-hover"]) {
-        expect(contrastRatio(triplet(theme, "c-danger"), triplet(theme, surface))).toBeGreaterThanOrEqual(NON_TEXT_MIN);
+        expect(
+          contrastRatio(triplet(theme, "c-danger"), triplet(theme, surface)),
+        ).toBeGreaterThanOrEqual(NON_TEXT_MIN);
       }
     });
   });
@@ -186,7 +213,8 @@ describe("gp-field-multi", () => {
         if (entry.isDirectory()) walk(new URL(`${entry.name}/`, dir));
         else if (entry.name.endsWith(".svelte")) {
           const text = readFileSync(new URL(entry.name, dir), "utf8");
-          if (/\bfocus(-within)?:(shadow-\(--ring-focus\)|border-accent\b(?!\/))/.test(text)) offenders.push(entry.name);
+          if (/\bfocus(-within)?:(shadow-\(--ring-focus\)|border-accent\b(?!\/))/.test(text))
+            offenders.push(entry.name);
         }
       }
     };
@@ -197,14 +225,22 @@ describe("gp-field-multi", () => {
   it("gives the ring back, opaque, to a user who asked for more contrast", () => {
     const more = blockOf("@media (prefers-contrast: more) {");
     expect(more).toContain("--field-focus-edge: rgb(var(--c-accent));");
-    expect(more).toMatch(/\.gp-field:focus,\s*\.gp-field:focus-within,\s*\.gp-field-multi:focus \{\s*box-shadow: var\(--ring-focus\);/);
+    expect(more).toMatch(
+      /\.gp-field:focus,\s*\.gp-field:focus-within,\s*\.gp-field-multi:focus \{\s*box-shadow: var\(--ring-focus\);/,
+    );
   });
 
   it("is in both reduced-motion lists and the macOS field fill, beside gp-field", () => {
     // gp-check sits between gp-field-multi and gp-view-flyout-item in both lists.
-    expect(css).toMatch(/html :is\([^)]*\.gp-field, \.gp-field-multi, \.gp-check, \.gp-view-flyout-item[^)]*\) \{\s*transition: none !important;/);
-    expect(css).toMatch(/html\[data-motion="reduced"\] :is\([^)]*\.gp-field, \.gp-field-multi, \.gp-check, \.gp-view-flyout-item[^)]*\) \{\s*transition: none !important;/);
-    expect(css).toContain('html.macos :where([class~="bg-background"], .gp-field, .gp-field-multi, .gp-select) {');
+    expect(css).toMatch(
+      /html :is\([^)]*\.gp-field, \.gp-field-multi, \.gp-check, \.gp-view-flyout-item[^)]*\) \{\s*transition: none !important;/,
+    );
+    expect(css).toMatch(
+      /html\[data-motion="reduced"\] :is\([^)]*\.gp-field, \.gp-field-multi, \.gp-check, \.gp-view-flyout-item[^)]*\) \{\s*transition: none !important;/,
+    );
+    expect(css).toContain(
+      'html.macos :where([class~="bg-background"], .gp-field, .gp-field-multi, .gp-select) {',
+    );
   });
 
   it("every existing call site still gets the multiline shape: gp-field gp-field-multi", () => {
@@ -249,7 +285,9 @@ describe("gp-check", () => {
   });
 
   it("uses role tokens only: no palette color, hex or rgb triplet literal", () => {
-    expect(check).not.toMatch(/#[0-9a-fA-F]{3,8}\b|\brgb\(\s*\d|\b(?:zinc|slate|gray|amber|rose|emerald|sky|red|green|blue)-\d/);
+    expect(check).not.toMatch(
+      /#[0-9a-fA-F]{3,8}\b|\brgb\(\s*\d|\b(?:zinc|slate|gray|amber|rose|emerald|sky|red|green|blue)-\d/,
+    );
   });
 });
 
@@ -269,21 +307,35 @@ describe("gp-check contrast, both themes", () => {
 
   describe.each(["dark", "light"] as const)("%s theme", (theme) => {
     it.each(SURFACES)("keeps the unchecked edge at 3:1 (WCAG 1.4.11) on %s", (surface) => {
-      expect(contrastRatio(triplet(theme, "c-text-faint"), triplet(theme, surface))).toBeGreaterThanOrEqual(NON_TEXT_MIN);
+      expect(
+        contrastRatio(triplet(theme, "c-text-faint"), triplet(theme, surface)),
+      ).toBeGreaterThanOrEqual(NON_TEXT_MIN);
     });
 
     it.each(SURFACES)("keeps the hovered edge at 3:1 on %s", (surface) => {
-      expect(contrastRatio(triplet(theme, "c-text-muted"), triplet(theme, surface))).toBeGreaterThanOrEqual(NON_TEXT_MIN);
+      expect(
+        contrastRatio(triplet(theme, "c-text-muted"), triplet(theme, surface)),
+      ).toBeGreaterThanOrEqual(NON_TEXT_MIN);
     });
 
-    it.each(ACCENTS.map((accent) => accent.id))("keeps the glyph at 3:1 on the %s accent fill", (id) => {
-      expect(contrastRatio(triplet(theme, "c-on-accent"), accentFor(id).rgb[theme])).toBeGreaterThanOrEqual(NON_TEXT_MIN);
-    });
+    it.each(ACCENTS.map((accent) => accent.id))(
+      "keeps the glyph at 3:1 on the %s accent fill",
+      (id) => {
+        expect(
+          contrastRatio(triplet(theme, "c-on-accent"), accentFor(id).rgb[theme]),
+        ).toBeGreaterThanOrEqual(NON_TEXT_MIN);
+      },
+    );
 
-    it.each(ACCENTS.map((accent) => accent.id))("keeps the %s accent fill at 3:1 on every surface", (id) => {
-      for (const surface of SURFACES) {
-        expect(contrastRatio(accentFor(id).rgb[theme], triplet(theme, surface))).toBeGreaterThanOrEqual(NON_TEXT_MIN);
-      }
-    });
+    it.each(ACCENTS.map((accent) => accent.id))(
+      "keeps the %s accent fill at 3:1 on every surface",
+      (id) => {
+        for (const surface of SURFACES) {
+          expect(
+            contrastRatio(accentFor(id).rgb[theme], triplet(theme, surface)),
+          ).toBeGreaterThanOrEqual(NON_TEXT_MIN);
+        }
+      },
+    );
   });
 });

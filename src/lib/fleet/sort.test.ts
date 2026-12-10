@@ -221,7 +221,17 @@ describe("hiddenFailures", () => {
     // whose they are.
     expect(HIDEABLE_COLUMNS).not.toContain("repository");
     expect(HIDEABLE_COLUMNS).not.toContain("severity");
-    for (const key of ["changes", "sync", "work", "commits", "activity", "loc", "storage", "health", "coverage"] as SortKey[]) {
+    for (const key of [
+      "changes",
+      "sync",
+      "work",
+      "commits",
+      "activity",
+      "loc",
+      "storage",
+      "health",
+      "coverage",
+    ] as SortKey[]) {
       expect(HIDEABLE_COLUMNS, key).toContain(key);
     }
   });

@@ -4,10 +4,25 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { parse } from "svelte/compiler";
 import {
-  createSourceFile, isArrayLiteralExpression, isAsExpression, isIdentifier, isIndexedAccessTypeNode,
-  isLiteralTypeNode, isParenthesizedTypeNode, isPropertySignature, isStringLiteral,
-  isTypeAliasDeclaration, isTypeLiteralNode, isTypeQueryNode, isTypeReferenceNode,
-  isUnionTypeNode, isVariableStatement, ScriptTarget, SyntaxKind, type Expression, type TypeNode,
+  createSourceFile,
+  isArrayLiteralExpression,
+  isAsExpression,
+  isIdentifier,
+  isIndexedAccessTypeNode,
+  isLiteralTypeNode,
+  isParenthesizedTypeNode,
+  isPropertySignature,
+  isStringLiteral,
+  isTypeAliasDeclaration,
+  isTypeLiteralNode,
+  isTypeQueryNode,
+  isTypeReferenceNode,
+  isUnionTypeNode,
+  isVariableStatement,
+  ScriptTarget,
+  SyntaxKind,
+  type Expression,
+  type TypeNode,
 } from "typescript";
 import { describe, expect, it } from "vitest";
 
@@ -204,11 +219,11 @@ const NO_TS_MIRROR = new Map<string, string>([
   ],
   [
     "ExitAnswer",
-    "argument to `cmd_exit_request_answer`; App.svelte sends the literals `\"seen\"` and `\"cancel\"` inline with no named type (App.test.ts pins `answer: \"seen\"`)",
+    'argument to `cmd_exit_request_answer`; App.svelte sends the literals `"seen"` and `"cancel"` inline with no named type (App.test.ts pins `answer: "seen"`)',
   ],
   [
     "ScanDepth",
-    "argument to `cmd_list_worktrees`; callers pass `\"listing\"`, `\"dirty\"` or `\"full\"` inline with no named type",
+    'argument to `cmd_list_worktrees`; callers pass `"listing"`, `"dirty"` or `"full"` inline with no named type',
   ],
   [
     "MountSpec",
@@ -384,7 +399,11 @@ function walk(dir: string, exts: string[]): string[] {
   for (const entry of readdirSync(dir, { withFileTypes: true })) {
     const full = path.join(dir, entry.name);
     if (entry.isDirectory()) out.push(...walk(full, exts));
-    else if (entry.isFile() && exts.some((e) => entry.name.endsWith(e)) && !/\.(test|spec)\./.test(entry.name)) {
+    else if (
+      entry.isFile() &&
+      exts.some((e) => entry.name.endsWith(e)) &&
+      !/\.(test|spec)\./.test(entry.name)
+    ) {
       out.push(full);
     }
   }
@@ -484,8 +503,11 @@ function rustEnums(root = RUST_ROOT): Map<string, RustEnum> {
 /** Resolve local union aliases without confusing payload strings with variants. */
 function typeAliasLiterals(source: string, name: string, tag?: string): Set<string> | null {
   const parsed = createSourceFile("enum-contract.ts", source, ScriptTarget.Latest);
-  const aliases = new Map(parsed.statements.filter(isTypeAliasDeclaration)
-    .map((declaration) => [declaration.name.text, declaration.type]));
+  const aliases = new Map(
+    parsed.statements
+      .filter(isTypeAliasDeclaration)
+      .map((declaration) => [declaration.name.text, declaration.type]),
+  );
   const root = aliases.get(name);
   if (!root) return null;
   // `const NAME = ["a", "b"] as const`: the const tuple a union is derived from
@@ -509,25 +531,37 @@ function typeAliasLiterals(source: string, name: string, tag?: string): Set<stri
   const active = new Set([name]);
   let visited = 0;
   const visit = (node: TypeNode, tagField: string | undefined, depth: number): void => {
-    if (++visited > 10_000) throw new Error(`${name}: union expansion exceeds the 10000-node budget`);
+    if (++visited > 10_000)
+      throw new Error(`${name}: union expansion exceeds the 10000-node budget`);
     if (depth > 64) throw new Error(`${name}: union expansion exceeds depth 64`);
     if (isUnionTypeNode(node)) {
-      node.types.forEach((child) => { visit(child, tagField, depth + 1); });
+      node.types.forEach((child) => {
+        visit(child, tagField, depth + 1);
+      });
     } else if (isParenthesizedTypeNode(node)) {
       visit(node.type, tagField, depth + 1);
     } else if (
-      isIndexedAccessTypeNode(node)
-      && node.indexType.kind === SyntaxKind.NumberKeyword
-      && isParenthesizedTypeNode(node.objectType)
-      && isTypeQueryNode(node.objectType.type)
-      && isIdentifier(node.objectType.type.exprName)
+      isIndexedAccessTypeNode(node) &&
+      node.indexType.kind === SyntaxKind.NumberKeyword &&
+      isParenthesizedTypeNode(node.objectType) &&
+      isTypeQueryNode(node.objectType.type) &&
+      isIdentifier(node.objectType.type.exprName)
     ) {
       const tuple = tuples.get(node.objectType.type.exprName.text);
-      if (!tuple) throw new Error(`${name}: no const string tuple named ${node.objectType.type.exprName.text}`);
-      tuple.forEach((value) => { literals.add(value); });
+      if (!tuple)
+        throw new Error(
+          `${name}: no const string tuple named ${node.objectType.type.exprName.text}`,
+        );
+      tuple.forEach((value) => {
+        literals.add(value);
+      });
     } else if (isLiteralTypeNode(node) && isStringLiteral(node.literal)) {
       literals.add(node.literal.text);
-    } else if (isTypeReferenceNode(node) && isIdentifier(node.typeName) && !node.typeArguments?.length) {
+    } else if (
+      isTypeReferenceNode(node) &&
+      isIdentifier(node.typeName) &&
+      !node.typeArguments?.length
+    ) {
       const reference = node.typeName.text;
       if (active.has(reference)) throw new Error(`${name}: cyclic union alias ${reference}`);
       const target = aliases.get(reference);
@@ -539,9 +573,12 @@ function typeAliasLiterals(source: string, name: string, tag?: string): Set<stri
       // Untagged objects are payload variants; neither their keys nor their
       // field values represent bare enum strings.
       if (tagField === undefined) return;
-      const member = node.members.find((candidate) => isPropertySignature(candidate)
-        && (isIdentifier(candidate.name) || isStringLiteral(candidate.name))
-        && candidate.name.text === tagField);
+      const member = node.members.find(
+        (candidate) =>
+          isPropertySignature(candidate) &&
+          (isIdentifier(candidate.name) || isStringLiteral(candidate.name)) &&
+          candidate.name.text === tagField,
+      );
       if (!member || !isPropertySignature(member) || !member.type || member.questionToken) {
         throw new Error(`${name}: object variant is missing required tag ${tagField}`);
       }
@@ -559,19 +596,28 @@ describe("TypeScript enum contract extraction", () => {
     const source = `type Base = 'Ours' | "Theirs";
       type Whole = (Base | "WorkingTree");
       export type Choice = { Chunks: string[] } | Whole | "StageOnly";`;
-    expect([...typeAliasLiterals(source, "Choice") ?? []].sort())
-      .toEqual(["Ours", "StageOnly", "Theirs", "WorkingTree"]);
+    expect([...(typeAliasLiterals(source, "Choice") ?? [])].sort()).toEqual([
+      "Ours",
+      "StageOnly",
+      "Theirs",
+      "WorkingTree",
+    ]);
   });
 
   it("does not mistake quoted payload keys or values for bare enum variants", () => {
-    expect([...typeAliasLiterals(`type Choice = "Unit" | { "Chunks": "payload" };`, "Choice") ?? []])
-      .toEqual(["Unit"]);
+    expect([
+      ...(typeAliasLiterals(`type Choice = "Unit" | { "Chunks": "payload" };`, "Choice") ?? []),
+    ]).toEqual(["Unit"]);
   });
 
   it("extracts only the declared tag across multiline object variants", () => {
     const source = `type Kind = "add" | 'remove';
       type Edit = { "kind": Kind; text: "not;a;tag" } | { kind: "rename"; name: string };`;
-    expect([...typeAliasLiterals(source, "Edit", "kind") ?? []].sort()).toEqual(["add", "remove", "rename"]);
+    expect([...(typeAliasLiterals(source, "Edit", "kind") ?? [])].sort()).toEqual([
+      "add",
+      "remove",
+      "rename",
+    ]);
   });
 
   it("reports unresolved aliases and cycles rather than treating them as empty coverage", () => {
@@ -580,19 +626,27 @@ describe("TypeScript enum contract extraction", () => {
   });
 
   it("bounds expansion depth and distinguishes a missing declaration", () => {
-    const source = Array.from({ length: 100 }, (_, i) => `type T${i} = T${i + 1};`).join("\n") + `type T100 = "end";`;
+    const source =
+      Array.from({ length: 100 }, (_, i) => `type T${i} = T${i + 1};`).join("\n") +
+      `type T100 = "end";`;
     expect(() => typeAliasLiterals(source, "T0")).toThrow(/depth/i);
     expect(typeAliasLiterals(`type Other = "Unit";`, "Choice")).toBeNull();
   });
 
   it("bounds repeated alias expansion as well as depth", () => {
-    const source = Array.from({ length: 14 }, (_, i) => `type T${i} = T${i + 1} | T${i + 1};`).join("\n") + `type T14 = "end";`;
+    const source =
+      Array.from({ length: 14 }, (_, i) => `type T${i} = T${i + 1} | T${i + 1};`).join("\n") +
+      `type T14 = "end";`;
     expect(() => typeAliasLiterals(source, "T0")).toThrow(/budget/i);
   });
 });
 
 /** String literals in the TS union named `name`, if one exists. */
-function tsUnion(name: string, tag?: string, root = TS_ROOT): { literals: Set<string>; file: string } | null {
+function tsUnion(
+  name: string,
+  tag?: string,
+  root = TS_ROOT,
+): { literals: Set<string>; file: string } | null {
   for (const entry of readTree(root, [".ts", ".svelte"])) {
     const { file, source } = entry;
     if (!new RegExp(`\\btype\\s+${name}\\s*=`).test(source)) continue;
@@ -601,15 +655,21 @@ function tsUnion(name: string, tag?: string, root = TS_ROOT): { literals: Set<st
       // Only Svelte's top-level module/instance scripts declare component
       // types. Comments, nested markup and similarly named tags do not.
       const component = parse(source, { modern: true, filename: file });
-      script = [component.module, component.instance].flatMap((block) => {
-        if (!block) return [];
-        const content = block.content;
-        if (!("start" in content) || typeof content.start !== "number"
-          || !("end" in content) || typeof content.end !== "number") {
-          throw new Error(`Missing Svelte script source span in ${file}`);
-        }
-        return [source.slice(content.start, content.end)];
-      }).join("\n");
+      script = [component.module, component.instance]
+        .flatMap((block) => {
+          if (!block) return [];
+          const content = block.content;
+          if (
+            !("start" in content) ||
+            typeof content.start !== "number" ||
+            !("end" in content) ||
+            typeof content.end !== "number"
+          ) {
+            throw new Error(`Missing Svelte script source span in ${file}`);
+          }
+          return [source.slice(content.start, content.end)];
+        })
+        .join("\n");
       entry.script = script;
     }
     const literals = typeAliasLiterals(script, name, tag);
@@ -631,13 +691,17 @@ describe("enum contract tree reads", () => {
     try {
       const names = ["Alpha", "Beta", "Gamma", "Delta", "Epsilon"];
       names.forEach((n, i) => {
-        writeFileSync(path.join(root, `${n}.${i % 2 === 0 ? "ts" : "svelte"}`),
-          i % 2 === 0 ? `export type ${n} = "${n.toLowerCase()}";`
-            : `<script lang="ts">type ${n} = "${n.toLowerCase()}";</script>`);
+        writeFileSync(
+          path.join(root, `${n}.${i % 2 === 0 ? "ts" : "svelte"}`),
+          i % 2 === 0
+            ? `export type ${n} = "${n.toLowerCase()}";`
+            : `<script lang="ts">type ${n} = "${n.toLowerCase()}";</script>`,
+        );
       });
       writeFileSync(path.join(root, "Ignored.test.ts"), `type Zeta = "zeta";`);
       const before = { ...treeIo };
-      for (const n of [...names, ...names]) expect(tsUnion(n, undefined, root)?.literals.has(n.toLowerCase())).toBe(true);
+      for (const n of [...names, ...names])
+        expect(tsUnion(n, undefined, root)?.literals.has(n.toLowerCase())).toBe(true);
       expect(tsUnion("Zeta", undefined, root)).toBeNull();
       expect(treeIo.walks - before.walks).toBe(1);
       expect(treeIo.reads - before.reads).toBe(names.length);
@@ -664,18 +728,59 @@ describe("enum contract tree reads", () => {
 
 describe("Svelte enum contract extraction", () => {
   it.each([
-    { name: "plain TypeScript", file: "Choice.ts", source: `type Choice = "Unit";`, expected: ["Unit"] },
-    { name: "instance script", source: `<script lang="ts">type Choice = "Unit";</script>`, expected: ["Unit"] },
-    { name: "module and instance aliases", source: `<script module lang="ts">type Base = "Unit";</script>
-      <script lang="ts">type Choice = Base | "Other";</script>`, expected: ["Other", "Unit"] },
-    { name: "quoted greater-than attribute", source: `<script lang="ts" data-note="a > b">type Choice = "Unit";</script>`, expected: ["Unit"] },
-    { name: "closing-tag whitespace", source: `<script lang="ts">type Choice = "Unit";</script >`, expected: ["Unit"] },
-    { name: "commented-out script", source: `<!-- <script lang="ts">type Choice = "Fake";</script> -->`, expected: null },
-    { name: "comment after a real script", source: `<script lang="ts">type Choice = "Unit";</script>
-      <!-- <script lang="ts">type Choice = "Fake";</script> -->`, expected: ["Unit"] },
-    { name: "nested script in markup", source: `<div><script>type Choice = "Fake";</script></div>`, expected: null },
-    { name: "uppercase component, not a Svelte script", source: `<SCRIPT>type Choice = "Fake";</SCRIPT>`, expected: null },
-    { name: "similarly named element", source: `<script-example>type Choice = "Fake";</script-example>`, expected: null },
+    {
+      name: "plain TypeScript",
+      file: "Choice.ts",
+      source: `type Choice = "Unit";`,
+      expected: ["Unit"],
+    },
+    {
+      name: "instance script",
+      source: `<script lang="ts">type Choice = "Unit";</script>`,
+      expected: ["Unit"],
+    },
+    {
+      name: "module and instance aliases",
+      source: `<script module lang="ts">type Base = "Unit";</script>
+      <script lang="ts">type Choice = Base | "Other";</script>`,
+      expected: ["Other", "Unit"],
+    },
+    {
+      name: "quoted greater-than attribute",
+      source: `<script lang="ts" data-note="a > b">type Choice = "Unit";</script>`,
+      expected: ["Unit"],
+    },
+    {
+      name: "closing-tag whitespace",
+      source: `<script lang="ts">type Choice = "Unit";</script >`,
+      expected: ["Unit"],
+    },
+    {
+      name: "commented-out script",
+      source: `<!-- <script lang="ts">type Choice = "Fake";</script> -->`,
+      expected: null,
+    },
+    {
+      name: "comment after a real script",
+      source: `<script lang="ts">type Choice = "Unit";</script>
+      <!-- <script lang="ts">type Choice = "Fake";</script> -->`,
+      expected: ["Unit"],
+    },
+    {
+      name: "nested script in markup",
+      source: `<div><script>type Choice = "Fake";</script></div>`,
+      expected: null,
+    },
+    {
+      name: "uppercase component, not a Svelte script",
+      source: `<SCRIPT>type Choice = "Fake";</SCRIPT>`,
+      expected: null,
+    },
+    {
+      name: "similarly named element",
+      source: `<script-example>type Choice = "Fake";</script-example>`,
+      expected: null,
+    },
     { name: "no script", source: `<p>type Choice = "Fake";</p>`, expected: null },
     { name: "empty component", source: "", expected: null },
   ])("reads $name using component syntax", ({ file = "Choice.svelte", source, expected }) => {
@@ -713,8 +818,10 @@ function unitDrift(enums: Map<string, RustEnum>, tsRoot: string): string[] {
     }
     const missing = unit.filter((v) => !ts.literals.has(v));
     const extra = [...ts.literals].filter((v) => !unit.includes(v));
-    if (missing.length > 0) drift.push(`${name}: Rust sends ${missing.join(", ")}; TS does not accept them`);
-    if (extra.length > 0) drift.push(`${name}: TS accepts ${extra.join(", ")}; Rust never sends them`);
+    if (missing.length > 0)
+      drift.push(`${name}: Rust sends ${missing.join(", ")}; TS does not accept them`);
+    if (extra.length > 0)
+      drift.push(`${name}: TS accepts ${extra.join(", ")}; Rust never sends them`);
   }
   return drift;
 }
@@ -727,7 +834,9 @@ describe("a const-tuple mirror is compared like any other union", () => {
       DeferredUnderLoad,
       StaleStash,
     }`;
-  const tuple = (kinds: string[]) => `export const IPC_ERROR_KINDS = [${kinds.map((k) => `"${k}"`).join(", ")}] as const;
+  const tuple = (
+    kinds: string[],
+  ) => `export const IPC_ERROR_KINDS = [${kinds.map((k) => `"${k}"`).join(", ")}] as const;
     export type IpcErrorKind = (typeof IPC_ERROR_KINDS)[number];`;
 
   function drift(rust: string, ts: string): string[] {
@@ -751,17 +860,22 @@ describe("a const-tuple mirror is compared like any other union", () => {
 
   it("fails when Rust gains a kind the tuple lacks", () => {
     const rust = RUST.replace("StaleStash,\n", "StaleStash,\n      IdentityMissing,\n");
-    expect(drift(rust, tuple(["unclassified", "deferred_under_load", "stale_stash"])))
-      .toEqual(["IpcErrorKind: Rust sends identity_missing; TS does not accept them"]);
+    expect(drift(rust, tuple(["unclassified", "deferred_under_load", "stale_stash"]))).toEqual([
+      "IpcErrorKind: Rust sends identity_missing; TS does not accept them",
+    ]);
   });
 
   it("fails when the tuple lists a kind Rust never sends", () => {
-    expect(drift(RUST, tuple(["unclassified", "deferred_under_load", "stale_stash", "from_the_future"])))
-      .toEqual(["IpcErrorKind: TS accepts from_the_future; Rust never sends them"]);
+    expect(
+      drift(RUST, tuple(["unclassified", "deferred_under_load", "stale_stash", "from_the_future"])),
+    ).toEqual(["IpcErrorKind: TS accepts from_the_future; Rust never sends them"]);
   });
 
   it("fails when a variant is renamed on one side only", () => {
-    const renamed = drift(RUST.replace("DeferredUnderLoad", "Deferred"), tuple(["unclassified", "deferred_under_load", "stale_stash"]));
+    const renamed = drift(
+      RUST.replace("DeferredUnderLoad", "Deferred"),
+      tuple(["unclassified", "deferred_under_load", "stale_stash"]),
+    );
     expect(renamed).toEqual([
       "IpcErrorKind: Rust sends deferred; TS does not accept them",
       "IpcErrorKind: TS accepts deferred_under_load; Rust never sends them",
@@ -770,15 +884,21 @@ describe("a const-tuple mirror is compared like any other union", () => {
 
   it("compares an enum Rust only deserializes (a command argument) too", () => {
     const argument = RUST.replace("#[derive(Serialize)]", "#[derive(Clone, Copy, Deserialize)]");
-    expect(drift(argument, tuple(["unclassified", "deferred_under_load", "stale_stash"]))).toEqual([]);
-    expect(drift(argument, tuple(["unclassified", "deferred_under_load", "stale_stashes"]))).toEqual([
+    expect(drift(argument, tuple(["unclassified", "deferred_under_load", "stale_stash"]))).toEqual(
+      [],
+    );
+    expect(
+      drift(argument, tuple(["unclassified", "deferred_under_load", "stale_stashes"])),
+    ).toEqual([
       "IpcErrorKind: Rust sends stale_stash; TS does not accept them",
       "IpcErrorKind: TS accepts stale_stashes; Rust never sends them",
     ]);
   });
 
   it("refuses a union built from a tuple that is not there, rather than reading it as empty", () => {
-    expect(() => drift(RUST, `export type IpcErrorKind = (typeof MISSING)[number];`)).toThrow(/MISSING/);
+    expect(() => drift(RUST, `export type IpcErrorKind = (typeof MISSING)[number];`)).toThrow(
+      /MISSING/,
+    );
   });
 });
 

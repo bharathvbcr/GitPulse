@@ -26,14 +26,8 @@
 import { describe, expect, it } from "vitest";
 import { readFileSync, existsSync } from "node:fs";
 import { join } from "node:path";
-import {
-  normalizePriority as normalizePriorityHelper,
-  type PriorityLevel,
-} from "./test-utils";
-import {
-  inferTaskPriority,
-  inferTaskSeverity,
-} from "@/lib/workbench/issueTask";
+import { normalizePriority as normalizePriorityHelper, type PriorityLevel } from "./test-utils";
+import { inferTaskPriority, inferTaskSeverity } from "@/lib/workbench/issueTask";
 import {
   parsePriority,
   numericPriority,
@@ -42,9 +36,7 @@ import {
   PRIORITY_LABELS,
   type Priority,
 } from "@/lib/workbench/taskPriority";
-import {
-  normalizePriority as normalizeFacetPriority,
-} from "@/lib/workbench/taskOrganize";
+import { normalizePriority as normalizeFacetPriority } from "@/lib/workbench/taskOrganize";
 import { TaskBatch } from "@/lib/workbench/taskActions";
 import {
   task,
@@ -73,37 +65,153 @@ describe("Feature 13 Challenge 1: Priority Fuzzing & Strict Invariants", () => {
 
   const ADVERSARIAL_RAW_VALUES = [
     // Extreme and special numbers
-    -1000, -100, -50, -1, 0, 1, 2, 3, 4, 10, 99, 999, 10000,
-    Number.MAX_SAFE_INTEGER, Number.MIN_SAFE_INTEGER,
-    Number.POSITIVE_INFINITY, Number.NEGATIVE_INFINITY,
-    Number.NaN, 0.0001, 2.9999, 3.0001, -0, +0,
+    -1000,
+    -100,
+    -50,
+    -1,
+    0,
+    1,
+    2,
+    3,
+    4,
+    10,
+    99,
+    999,
+    10000,
+    Number.MAX_SAFE_INTEGER,
+    Number.MIN_SAFE_INTEGER,
+    Number.POSITIVE_INFINITY,
+    Number.NEGATIVE_INFINITY,
+    Number.NaN,
+    0.0001,
+    2.9999,
+    3.0001,
+    -0,
+    +0,
 
     // Mixed-case and namespaced priority labels
-    "UrGeNt", "URGENT", "urgent", "critical", "CRITICAL", "CrItIcAl",
-    "blocker", "BLOCKER", "p0", "P0", "0", " 0 ", "  p0  ",
-    "high", "HIGH", "HiGh", "important", "IMPORTANT", "p1", "P1", "1", " 1 ",
-    "normal", "NORMAL", "medium", "MEDIUM", "p2", "P2", "2", " 2 ",
-    "low", "LOW", "minor", "MINOR", "trivial", "TRIVIAL", "p3", "P3", "3", " 3 ",
+    "UrGeNt",
+    "URGENT",
+    "urgent",
+    "critical",
+    "CRITICAL",
+    "CrItIcAl",
+    "blocker",
+    "BLOCKER",
+    "p0",
+    "P0",
+    "0",
+    " 0 ",
+    "  p0  ",
+    "high",
+    "HIGH",
+    "HiGh",
+    "important",
+    "IMPORTANT",
+    "p1",
+    "P1",
+    "1",
+    " 1 ",
+    "normal",
+    "NORMAL",
+    "medium",
+    "MEDIUM",
+    "p2",
+    "P2",
+    "2",
+    " 2 ",
+    "low",
+    "LOW",
+    "minor",
+    "MINOR",
+    "trivial",
+    "TRIVIAL",
+    "p3",
+    "P3",
+    "3",
+    " 3 ",
 
     // Tracker namespace variations
-    "priority:P0", "PRIORITY: p0", "prio:urgent", "sev:Critical", "SEV:critical",
-    "severity:blocker", "prio/critical", "sev/p0", "priority/urgent",
-    "priority:1", "prio:high", "sev:high", "severity:important",
-    "priority:2", "prio:medium", "sev:normal", "priority:normal",
-    "priority:3", "prio:low", "sev:minor", "severity:trivial",
+    "priority:P0",
+    "PRIORITY: p0",
+    "prio:urgent",
+    "sev:Critical",
+    "SEV:critical",
+    "severity:blocker",
+    "prio/critical",
+    "sev/p0",
+    "priority/urgent",
+    "priority:1",
+    "prio:high",
+    "sev:high",
+    "severity:important",
+    "priority:2",
+    "prio:medium",
+    "sev:normal",
+    "priority:normal",
+    "priority:3",
+    "prio:low",
+    "sev:minor",
+    "severity:trivial",
 
     // Malformed, compound, or adversarial strings
-    "", "   ", "\t\n\r", "0 (Low)", "1 (High)", "High (1)", "2 (Normal)", "3 (Low)",
-    "p-1", "p4", "p99", "sev0", "sev1", "sev2", "sev3", "sev4",
-    "priority:unknown", "sev:none", "undefined", "null", "NaN", "false", "true",
-    "[object Object]", "{}", "[]", "--1", "+1", "007", "3.14",
-    "\u0000", "\u0000p0", "p0\u0000", "🔥", "🚀", "drop table tasks;",
+    "",
+    "   ",
+    "\t\n\r",
+    "0 (Low)",
+    "1 (High)",
+    "High (1)",
+    "2 (Normal)",
+    "3 (Low)",
+    "p-1",
+    "p4",
+    "p99",
+    "sev0",
+    "sev1",
+    "sev2",
+    "sev3",
+    "sev4",
+    "priority:unknown",
+    "sev:none",
+    "undefined",
+    "null",
+    "NaN",
+    "false",
+    "true",
+    "[object Object]",
+    "{}",
+    "[]",
+    "--1",
+    "+1",
+    "007",
+    "3.14",
+    "\u0000",
+    "\u0000p0",
+    "p0\u0000",
+    "🔥",
+    "🚀",
+    "drop table tasks;",
 
     // Non-primitive & unexpected objects
-    null, undefined, true, false,
-    {}, { priority: 0 }, { rank: 1 }, { toString: () => "0" }, { valueOf: () => 1 },
-    [], [0], [1], ["urgent"], ["p0", "p3"], ["sev:Critical", "prio:low"],
-    [null, undefined, 123], () => 0, Symbol("priority"), new Date(),
+    null,
+    undefined,
+    true,
+    false,
+    {},
+    { priority: 0 },
+    { rank: 1 },
+    { toString: () => "0" },
+    { valueOf: () => 1 },
+    [],
+    [0],
+    [1],
+    ["urgent"],
+    ["p0", "p3"],
+    ["sev:Critical", "prio:low"],
+    [null, undefined, 123],
+    () => 0,
+    Symbol("priority"),
+    new Date(),
   ];
 
   it("1.1: normalizePriority (test helper) with 500+ fuzz inputs never crashes, never returns NaN, returns valid 0..3", () => {
@@ -307,7 +415,11 @@ describe("Feature 13 Challenge 2: Optimistic Concurrency Control & Mutation Inva
   class TaskStoreSimulation {
     private tasks: Map<string, SimulatedTask> = new Map();
 
-    createTask(id: string, initialRev = 1, status: SimulatedTask["status"] = "backlog"): SimulatedTask {
+    createTask(
+      id: string,
+      initialRev = 1,
+      status: SimulatedTask["status"] = "backlog",
+    ): SimulatedTask {
       const task: SimulatedTask = {
         id,
         title: "Test task " + id,
@@ -331,7 +443,7 @@ describe("Feature 13 Challenge 2: Optimistic Concurrency Control & Mutation Inva
       id: string,
       patch: { status?: SimulatedTask["status"]; title?: string },
       expectedRevision?: number,
-      requestId?: string
+      requestId?: string,
     ): MutationResult {
       const task = this.tasks.get(id);
       if (!task) {
@@ -360,7 +472,11 @@ describe("Feature 13 Challenge 2: Optimistic Concurrency Control & Mutation Inva
       }
 
       // If no changes in state
-      if (patch.status && patch.status === task.status && (!patch.title || patch.title === task.title)) {
+      if (
+        patch.status &&
+        patch.status === task.status &&
+        (!patch.title || patch.title === task.title)
+      ) {
         return {
           ok: true,
           outcome: "unchanged",
@@ -538,9 +654,7 @@ describe("Feature 13 Challenge 3: Evidence-Gated Completion Invariants", () => {
     head: string;
   }
 
-  type GateDecision =
-    | { type: "Passed"; verdict: string }
-    | { type: "Held"; reason: string };
+  type GateDecision = { type: "Passed"; verdict: string } | { type: "Held"; reason: string };
 
   /**
    * Precise simulation of `verification_gate.rs::judge` (lines 192–254).
@@ -549,12 +663,13 @@ describe("Feature 13 Challenge 3: Evidence-Gated Completion Invariants", () => {
     evidence: VerificationEvidence | null,
     task: WorkItem,
     repoIdentity: string,
-    currentHeadOfWorktree: (worktree: string) => string | null
+    currentHeadOfWorktree: (worktree: string) => string | null,
   ): GateDecision {
     if (!evidence) {
       return {
         type: "Held",
-        reason: "no verification record exists for this task: Manvi's work.verify.task has not judged it",
+        reason:
+          "no verification record exists for this task: Manvi's work.verify.task has not judged it",
       };
     }
 
@@ -589,7 +704,8 @@ describe("Feature 13 Challenge 3: Evidence-Gated Completion Invariants", () => {
     if (!evidence.head?.trim() || !evidence.worktree?.trim()) {
       return {
         type: "Held",
-        reason: "the verification record names no worktree or head, so it cannot be tied to the work",
+        reason:
+          "the verification record names no worktree or head, so it cannot be tied to the work",
       };
     }
 
@@ -604,7 +720,8 @@ describe("Feature 13 Challenge 3: Evidence-Gated Completion Invariants", () => {
     if (!currentHead) {
       return {
         type: "Held",
-        reason: "the head of the verified worktree could not be read, so the verdict cannot be tied to the work",
+        reason:
+          "the head of the verified worktree could not be read, so the verdict cannot be tied to the work",
       };
     }
 
@@ -629,7 +746,7 @@ describe("Feature 13 Challenge 3: Evidence-Gated Completion Invariants", () => {
     requestedStatus: "done" | "review" | "in_progress",
     evidence: VerificationEvidence | null,
     repoIdentity: string,
-    currentHeadLookup: (worktree: string) => string | null
+    currentHeadLookup: (worktree: string) => string | null,
   ): { status: string; requestedStatus: string; heldForReview: boolean; verification: string } {
     let gate: GateDecision | null = null;
     let heldReason: string | null = null;
@@ -695,7 +812,7 @@ describe("Feature 13 Challenge 3: Evidence-Gated Completion Invariants", () => {
     const resFail = completeTaskSim(task, "done", failedEvidence, "gitpulse", () => HEAD_COMMIT_1);
     expect(resFail.status).toBe("review");
     expect(resFail.heldForReview).toBe(true);
-    expect(resFail.verification).toContain("verification did not pass (outcome \"failed\")");
+    expect(resFail.verification).toContain('verification did not pass (outcome "failed")');
     expect(task.status).toBe("review");
 
     // Degraded outcome
@@ -703,7 +820,7 @@ describe("Feature 13 Challenge 3: Evidence-Gated Completion Invariants", () => {
     const resDeg = completeTaskSim(task, "done", failedEvidence, "gitpulse", () => HEAD_COMMIT_1);
     expect(resDeg.status).toBe("review");
     expect(resDeg.heldForReview).toBe(true);
-    expect(resDeg.verification).toContain("verification did not pass (outcome \"degraded\")");
+    expect(resDeg.verification).toContain('verification did not pass (outcome "degraded")');
   });
 
   it("3.3: Verification record with state 'running', 'pending', or 'could_not_run' is rejected", () => {
@@ -726,14 +843,26 @@ describe("Feature 13 Challenge 3: Evidence-Gated Completion Invariants", () => {
     };
 
     // 'running' state
-    const resRun = completeTaskSim(task, "done", unsettledEvidence, "gitpulse", () => HEAD_COMMIT_1);
+    const resRun = completeTaskSim(
+      task,
+      "done",
+      unsettledEvidence,
+      "gitpulse",
+      () => HEAD_COMMIT_1,
+    );
     expect(resRun.status).toBe("review");
     expect(resRun.heldForReview).toBe(true);
-    expect(resRun.verification).toContain("verification is still \"running\"; no verdict yet");
+    expect(resRun.verification).toContain('verification is still "running"; no verdict yet');
 
     // 'could_not_run' state
     unsettledEvidence.state = "could_not_run";
-    const resCnr = completeTaskSim(task, "done", unsettledEvidence, "gitpulse", () => HEAD_COMMIT_1);
+    const resCnr = completeTaskSim(
+      task,
+      "done",
+      unsettledEvidence,
+      "gitpulse",
+      () => HEAD_COMMIT_1,
+    );
     expect(resCnr.status).toBe("review");
     expect(resCnr.heldForReview).toBe(true);
     expect(resCnr.verification).toContain("verification could not run, so no verdict exists");
@@ -816,11 +945,7 @@ describe("Feature 13 Challenge 4: Backlog Review Deliverable & Task State Parity
   });
 
   it("4.2: Stored task file .tasks/ft-7e812b3fc7ea076a7da3a5d6a39d2e1f.json has verified done state and revision 6", () => {
-    const taskPath = join(
-      PROJECT_ROOT,
-      ".tasks",
-      "ft-7e812b3fc7ea076a7da3a5d6a39d2e1f.json"
-    );
+    const taskPath = join(PROJECT_ROOT, ".tasks", "ft-7e812b3fc7ea076a7da3a5d6a39d2e1f.json");
     expect(existsSync(taskPath)).toBe(true);
 
     const json = JSON.parse(readFileSync(taskPath, "utf8"));
@@ -867,18 +992,28 @@ describe("Feature 13 Challenge 5: Production TaskBatch OCC & Concurrency Stress 
 
   it("5.1: TaskBatch constructor strictly rejects invalid revisions, empty selections, and oversized batches", () => {
     // Empty selection
-    expect(() => new TaskBatch([], { kind: "delete" })).toThrow("Select between 1 and 100 distinct tasks");
+    expect(() => new TaskBatch([], { kind: "delete" })).toThrow(
+      "Select between 1 and 100 distinct tasks",
+    );
 
     // Oversized selection (> 100)
-    const over100 = Array.from({ length: 101 }, (_, i) => ({ id: `t-${i}`, title: `T${i}`, revision: 1 }));
-    expect(() => new TaskBatch(over100, { kind: "delete" })).toThrow("Select between 1 and 100 distinct tasks");
+    const over100 = Array.from({ length: 101 }, (_, i) => ({
+      id: `t-${i}`,
+      title: `T${i}`,
+      revision: 1,
+    }));
+    expect(() => new TaskBatch(over100, { kind: "delete" })).toThrow(
+      "Select between 1 and 100 distinct tasks",
+    );
 
     // Duplicate task IDs
     const duplicates = [
       { id: "dup-1", title: "D1", revision: 1 },
       { id: "dup-1", title: "D2", revision: 1 },
     ];
-    expect(() => new TaskBatch(duplicates, { kind: "delete" })).toThrow("Select between 1 and 100 distinct tasks");
+    expect(() => new TaskBatch(duplicates, { kind: "delete" })).toThrow(
+      "Select between 1 and 100 distinct tasks",
+    );
 
     // Invalid revisions: 0, negative, non-integer, non-safe integer
     const invalidRevs = [0, -1, -999, 1.5, NaN, Infinity, -Infinity, Number.MAX_SAFE_INTEGER + 10];
@@ -890,17 +1025,17 @@ describe("Feature 13 Challenge 5: Production TaskBatch OCC & Concurrency Stress 
 
     // Invalid update changes (priority > 3, negative position, invalid status)
     expect(() => {
-      new TaskBatch(
-        [{ id: "t1", title: "T1", revision: 1 }],
-        { kind: "update", changes: { priority: 4 } }
-      );
+      new TaskBatch([{ id: "t1", title: "T1", revision: 1 }], {
+        kind: "update",
+        changes: { priority: 4 },
+      });
     }).toThrow("Invalid task organization change");
 
     expect(() => {
-      new TaskBatch(
-        [{ id: "t1", title: "T1", revision: 1 }],
-        { kind: "update", changes: { position: -5 } }
-      );
+      new TaskBatch([{ id: "t1", title: "T1", revision: 1 }], {
+        kind: "update",
+        changes: { position: -5 },
+      });
     }).toThrow("Invalid task organization change");
   });
 
@@ -920,7 +1055,7 @@ describe("Feature 13 Challenge 5: Production TaskBatch OCC & Concurrency Stress 
         if (input.expected_revision !== storedTask.revision) {
           throw new WorkbenchError(
             "revision_conflict",
-            `Revision mismatch: expected ${input.expected_revision}, current is ${storedTask.revision}`
+            `Revision mismatch: expected ${input.expected_revision}, current is ${storedTask.revision}`,
           );
         }
         storedTask = task({
@@ -939,7 +1074,7 @@ describe("Feature 13 Challenge 5: Production TaskBatch OCC & Concurrency Stress 
       return new TaskBatch(
         [{ id: "task-occ-100", title: storedTask.title, revision: initialRev }],
         { kind: "update", changes: { status: "ready" } },
-        storeIO
+        storeIO,
       );
     });
 
@@ -992,7 +1127,7 @@ describe("Feature 13 Challenge 5: Production TaskBatch OCC & Concurrency Stress 
     const staleBatch = new TaskBatch(
       [{ id: "task-ooo-rev", title: storedTask.title, revision: 4 }],
       { kind: "update", changes: { status: "review" } },
-      storeIO
+      storeIO,
     );
     await staleBatch.run();
     const staleSnap = staleBatch.snapshot()[0];
@@ -1005,7 +1140,7 @@ describe("Feature 13 Challenge 5: Production TaskBatch OCC & Concurrency Stress 
     const futureBatch = new TaskBatch(
       [{ id: "task-ooo-rev", title: storedTask.title, revision: 8 }],
       { kind: "update", changes: { status: "done" } },
-      storeIO
+      storeIO,
     );
     await futureBatch.run();
     const futureSnap = futureBatch.snapshot()[0];
@@ -1018,7 +1153,7 @@ describe("Feature 13 Challenge 5: Production TaskBatch OCC & Concurrency Stress 
     const validBatch = new TaskBatch(
       [{ id: "task-ooo-rev", title: storedTask.title, revision: 5 }],
       { kind: "update", changes: { status: "review" } },
-      storeIO
+      storeIO,
     );
     await validBatch.run();
     const validSnap = validBatch.snapshot()[0];
@@ -1058,7 +1193,7 @@ describe("Feature 13 Challenge 5: Production TaskBatch OCC & Concurrency Stress 
       const batch = new TaskBatch(
         [{ id: "task-chain-500", title: storedTask.title, revision: expectedRev }],
         { kind: "update", changes: { status: nextStatus } },
-        storeIO
+        storeIO,
       );
       await batch.run();
       const snap = batch.snapshot()[0];
@@ -1161,14 +1296,14 @@ describe("Feature 13 Challenge 5: Production TaskBatch OCC & Concurrency Stress 
     const batchA = new TaskBatch(
       [{ id: "task-race-order", title: storedTask.title, revision: 5 }],
       { kind: "update", changes: { status: "ready" } },
-      storeIO
+      storeIO,
     );
 
     // Batch B: speculative next action expecting rev 6 -> moves to in_progress (rev 7)
     const batchB = new TaskBatch(
       [{ id: "task-race-order", title: storedTask.title, revision: 6 }],
       { kind: "update", changes: { status: "in_progress" } },
-      storeIO
+      storeIO,
     );
 
     // If Batch B runs out-of-order before Batch A:
@@ -1187,7 +1322,7 @@ describe("Feature 13 Challenge 5: Production TaskBatch OCC & Concurrency Stress 
     const batchBRetry = new TaskBatch(
       [{ id: "task-race-order", title: storedTask.title, revision: 6 }],
       { kind: "update", changes: { status: "in_progress" } },
-      storeIO
+      storeIO,
     );
     await batchBRetry.run();
     expect(batchBRetry.snapshot()[0].state).toBe("done");
@@ -1221,7 +1356,7 @@ describe("Feature 13 Challenge 5: Production TaskBatch OCC & Concurrency Stress 
     const forwardBatch = new TaskBatch(
       [{ id: "task-undo", title: storedTask.title, revision: 1 }],
       { kind: "update", changes: { status: "ready" } },
-      storeIO
+      storeIO,
     );
     await forwardBatch.run();
     expect(forwardBatch.snapshot()[0].state).toBe("done");

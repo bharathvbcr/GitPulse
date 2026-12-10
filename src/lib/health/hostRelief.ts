@@ -14,7 +14,11 @@ import { askConfirm } from "../stores/modalStore";
 
 export type ReliefMode = "off" | "advise" | "act";
 export type ReliefRung = "none" | "slow" | "freeze";
-export type ReliefBinding = "swap" | "compressor_segments" | "compressor_thrash" | "memory_pressure";
+export type ReliefBinding =
+  | "swap"
+  | "compressor_segments"
+  | "compressor_thrash"
+  | "memory_pressure";
 
 export interface FrozenTree {
   pid: number;
@@ -93,8 +97,7 @@ export function reliefEnded(status: ReliefStatus): FrozenTree[] {
   return status.ended ?? [];
 }
 
-const sameTree = (a: FrozenTree, b: FrozenTree) =>
-  a.pid === b.pid && a.start_us === b.start_us;
+const sameTree = (a: FrozenTree, b: FrozenTree) => a.pid === b.pid && a.start_us === b.start_us;
 
 /**
  * What became of a request to end `tree`, read from the status published
@@ -108,11 +111,21 @@ export type EndRequestOutcome =
   | { state: "ended" }
   | { state: "refused"; detail: string };
 
-export function endRequestOutcome(status: ReliefStatus, tree: FrozenTree, requestedAtMs: number): EndRequestOutcome {
-  if (reliefEnded(status).some((t) => sameTree(t, tree) && t.since_ms >= requestedAtMs)) return { state: "ended" };
+export function endRequestOutcome(
+  status: ReliefStatus,
+  tree: FrozenTree,
+  requestedAtMs: number,
+): EndRequestOutcome {
+  if (reliefEnded(status).some((t) => sameTree(t, tree) && t.since_ms >= requestedAtMs))
+    return { state: "ended" };
   if (reliefEnding(status).some((t) => sameTree(t, tree))) return { state: "ending" };
   const last = status.last_action;
-  if (last && last.kind === "refused" && last.at_ms >= requestedAtMs && last.detail.includes(`pid ${tree.pid}`)) {
+  if (
+    last &&
+    last.kind === "refused" &&
+    last.at_ms >= requestedAtMs &&
+    last.detail.includes(`pid ${tree.pid}`)
+  ) {
     return { state: "refused", detail: last.detail };
   }
   return { state: "waiting" };
@@ -239,7 +252,8 @@ export function reliefNowLabel(status: ReliefStatus): string {
   if (s.wouldPause.length > 0) would.push(`pause ${s.wouldPause.length} build or test`);
   if (s.wouldSlow > 0) would.push(`slow ${s.wouldSlow} agent process(es)`);
   if (would.length > 0) return `Nothing changed. In Advise mode it would ${would.join(" and ")}`;
-  if (s.offers.length > 0) return `Nothing paused. ${s.offers.length} build or test could be paused if you ask`;
+  if (s.offers.length > 0)
+    return `Nothing paused. ${s.offers.length} build or test could be paused if you ask`;
   if (s.failedToAct) return "Tried to act and couldn't; nothing is paused or slowed";
   if (status.rung !== "none") return "Engaged, but nothing is paused or slowed";
   return "Nothing slowed or paused";
@@ -347,7 +361,11 @@ export function endedRows(status: ReliefStatus, now: number): PausedRow[] {
 }
 
 /** What the confirm before "End" says: the command and what the agent will see. */
-export function endConfirmCopy(tree: FrozenTree): { title: string; message: string; confirmLabel: string } {
+export function endConfirmCopy(tree: FrozenTree): {
+  title: string;
+  message: string;
+  confirmLabel: string;
+} {
   return {
     title: "End this paused build?",
     message: `This stops ${tree.command} (pid ${tree.pid}). The agent will see it fail.`,
@@ -356,7 +374,11 @@ export function endConfirmCopy(tree: FrozenTree): { title: string; message: stri
 }
 
 /** What the confirm before "Pause" says. */
-export function pauseConfirmCopy(tree: FrozenTree): { title: string; message: string; confirmLabel: string } {
+export function pauseConfirmCopy(tree: FrozenTree): {
+  title: string;
+  message: string;
+  confirmLabel: string;
+} {
   return {
     title: "Pause this build?",
     message: `This pauses ${tree.command} (pid ${tree.pid}) under an agent Waylode did not start. It resumes when memory pressure eases, or after 10 minutes.`,
@@ -364,13 +386,21 @@ export function pauseConfirmCopy(tree: FrozenTree): { title: string; message: st
   };
 }
 
-type Confirm = (options: { title: string; message: string; confirmLabel: string; destructive?: boolean }) => Promise<boolean>;
+type Confirm = (options: {
+  title: string;
+  message: string;
+  confirmLabel: string;
+  destructive?: boolean;
+}) => Promise<boolean>;
 
 /**
  * Asks the person first, then leaves the end request for the supervisor.
  * Resolves true when the request was left, false when they declined.
  */
-export async function requestEndTree(tree: FrozenTree, confirm: Confirm = askConfirm): Promise<boolean> {
+export async function requestEndTree(
+  tree: FrozenTree,
+  confirm: Confirm = askConfirm,
+): Promise<boolean> {
   if (!(await confirm({ ...endConfirmCopy(tree), destructive: true }))) return false;
   await invoke<void>("cmd_host_relief_request_terminate", {
     pid: tree.pid,
@@ -381,7 +411,10 @@ export async function requestEndTree(tree: FrozenTree, confirm: Confirm = askCon
 }
 
 /** Asks the person first, then leaves the pause request for the supervisor. */
-export async function requestPauseTree(tree: FrozenTree, confirm: Confirm = askConfirm): Promise<boolean> {
+export async function requestPauseTree(
+  tree: FrozenTree,
+  confirm: Confirm = askConfirm,
+): Promise<boolean> {
   if (!(await confirm(pauseConfirmCopy(tree)))) return false;
   await invoke<void>("cmd_host_relief_request_pause", {
     pid: tree.pid,
@@ -413,7 +446,8 @@ export function reliefHeadline(outcome: ReliefOutcome | null): string {
     }
     case "fresh": {
       const s = reliefSummary(outcome.status);
-      if (s.paused > 0) return `${s.paused} build or test paused by memory protection. It resumes automatically.`;
+      if (s.paused > 0)
+        return `${s.paused} build or test paused by memory protection. It resumes automatically.`;
       const ending = reliefEnding(outcome.status).length;
       if (ending > 0) {
         return `${ending} build or test asked to end by memory protection. It is not confirmed gone yet.`;

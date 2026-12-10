@@ -1,10 +1,25 @@
 <script lang="ts">
   import { openConflicts } from "../ui/workConflicts";
   import { onMount, tick, untrack } from "svelte";
-  import { AlertTriangle, ArrowRight, Check, Cloud, GitBranch, GitMerge, Search, X } from "@lucide/svelte";
+  import {
+    AlertTriangle,
+    ArrowRight,
+    Check,
+    Cloud,
+    GitBranch,
+    GitMerge,
+    Search,
+    X,
+  } from "@lucide/svelte";
   import { repoStore } from "../stores/repoStore";
   import { toastStore } from "../stores/toastStore";
-  import { MERGE_MODES, mergeBlockedReason, mergeCandidates, mergeRef, type MergeRequest } from "../branches/mergeSelection";
+  import {
+    MERGE_MODES,
+    mergeBlockedReason,
+    mergeCandidates,
+    mergeRef,
+    type MergeRequest,
+  } from "../branches/mergeSelection";
   import HookRunNotice from "./HookRunNotice.svelte";
   import { trapFocus } from "../ui/focusTrap";
   import { portal } from "../dom/portal";
@@ -24,20 +39,40 @@
   let choicesEl: HTMLDivElement | undefined = $state();
   const MAX_VISIBLE = 100;
   let candidates = $derived(mergeCandidates($repoStore.branches, request.targetBranch));
-  let localCount = $derived(candidates.filter(branch => !branch.is_remote).length);
+  let localCount = $derived(candidates.filter((branch) => !branch.is_remote).length);
   let remoteCount = $derived(candidates.length - localCount);
-  let scopedCandidates = $derived(scope === "all" ? candidates : candidates.filter(branch => branch.is_remote === (scope === "remote")));
-  let matches = $derived(query.trim() ? mergeCandidates(scopedCandidates, request.targetBranch, query) : scopedCandidates);
+  let scopedCandidates = $derived(
+    scope === "all"
+      ? candidates
+      : candidates.filter((branch) => branch.is_remote === (scope === "remote")),
+  );
+  let matches = $derived(
+    query.trim()
+      ? mergeCandidates(scopedCandidates, request.targetBranch, query)
+      : scopedCandidates,
+  );
   let visible = $derived(matches.slice(0, MAX_VISIBLE));
-  let source = $derived(candidates.find(branch => mergeRef(branch) === selectedRef));
-  let selectionHidden = $derived(!!source && !visible.some(branch => mergeRef(branch) === selectedRef));
-  let tabStop = $derived(visible.some(branch => mergeRef(branch) === selectedRef) ? selectedRef : visible[0] ? mergeRef(visible[0]) : "");
+  let source = $derived(candidates.find((branch) => mergeRef(branch) === selectedRef));
+  let selectionHidden = $derived(
+    !!source && !visible.some((branch) => mergeRef(branch) === selectedRef),
+  );
+  let tabStop = $derived(
+    visible.some((branch) => mergeRef(branch) === selectedRef)
+      ? selectedRef
+      : visible[0]
+        ? mergeRef(visible[0])
+        : "",
+  );
   let blocked = $derived(mergeBlockedReason($repoStore, request));
   let selectionMissing = $derived(selectedRef !== "" && !source);
-  let conflicted = $derived($repoStore.operation.operation?.conflicted_total || $repoStore.conflictedCount);
+  let conflicted = $derived(
+    $repoStore.operation.operation?.conflicted_total || $repoStore.conflictedCount,
+  );
 
   // Child bindings settle after actions; focus only once the input is mounted.
-  onMount(() => { searchInput?.focus(); });
+  onMount(() => {
+    searchInput?.focus();
+  });
 
   function close() {
     if (!busy) onClose();
@@ -61,13 +96,30 @@
   }
 
   function navigateChoices(event: KeyboardEvent) {
-    const buttons = [...(choicesEl?.querySelectorAll<HTMLButtonElement>("button[data-merge-choice]:not(:disabled)") ?? [])];
+    const buttons = [
+      ...(choicesEl?.querySelectorAll<HTMLButtonElement>(
+        "button[data-merge-choice]:not(:disabled)",
+      ) ?? []),
+    ];
     if (!buttons.length) return;
-    const index = buttons.findIndex(button => button === document.activeElement);
-    const next = event.currentTarget === searchInput ? Math.max(0, buttons.findIndex(button => button.dataset.mergeRef === tabStop))
-      : event.key === "ArrowDown" || event.key === "ArrowRight" ? (index + 1) % buttons.length
-      : event.key === "ArrowUp" || event.key === "ArrowLeft" ? (index <= 0 ? buttons.length - 1 : index - 1)
-      : event.key === "Home" ? 0 : event.key === "End" ? buttons.length - 1 : -1;
+    const index = buttons.findIndex((button) => button === document.activeElement);
+    const next =
+      event.currentTarget === searchInput
+        ? Math.max(
+            0,
+            buttons.findIndex((button) => button.dataset.mergeRef === tabStop),
+          )
+        : event.key === "ArrowDown" || event.key === "ArrowRight"
+          ? (index + 1) % buttons.length
+          : event.key === "ArrowUp" || event.key === "ArrowLeft"
+            ? index <= 0
+              ? buttons.length - 1
+              : index - 1
+            : event.key === "Home"
+              ? 0
+              : event.key === "End"
+                ? buttons.length - 1
+                : -1;
     if (next < 0) return;
     event.preventDefault();
     if (event.currentTarget instanceof HTMLButtonElement) {
@@ -80,7 +132,9 @@
   async function submit() {
     // Read fresh state at the click boundary, including the captured destination.
     if (busy || mergeBlockedReason($repoStore, request)) return;
-    const chosen = mergeCandidates($repoStore.branches, request.targetBranch).find(branch => mergeRef(branch) === selectedRef);
+    const chosen = mergeCandidates($repoStore.branches, request.targetBranch).find(
+      (branch) => mergeRef(branch) === selectedRef,
+    );
     if (!chosen) return;
     busy = true;
     error = null;
@@ -88,12 +142,17 @@
       const outcome = await repoStore.mergeBranch(mergeRef(chosen), mode);
       if ($repoStore.currentPath !== request.repoPath) return;
       if (outcome.ok) {
-        toastStore.success(mode === "squash"
-          ? `Squashed ${chosen.name} into ${request.targetBranch}`
-          : `Merged ${chosen.name} into ${request.targetBranch}`);
+        toastStore.success(
+          mode === "squash"
+            ? `Squashed ${chosen.name} into ${request.targetBranch}`
+            : `Merged ${chosen.name} into ${request.targetBranch}`,
+        );
         onClose();
       } else {
-        const failure = describeFailure({ verb: "merge", object: chosen.name }, outcome.error ?? "");
+        const failure = describeFailure(
+          { verb: "merge", object: chosen.name },
+          outcome.error ?? "",
+        );
         error = outcome.error
           ? `${failure.headline} ${failure.detail ?? outcome.error}`
           : `${failure.headline} Review the repository and try again.`;

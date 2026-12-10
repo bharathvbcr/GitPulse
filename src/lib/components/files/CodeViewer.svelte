@@ -14,10 +14,7 @@
     type SupportedLanguage,
     type SyntaxToken,
   } from "../../files/syntaxHighlight";
-  import {
-    highlightDocument,
-    usesTreeSitter,
-  } from "../../diff/highlight";
+  import { highlightDocument, usesTreeSitter } from "../../diff/highlight";
   import { copyText } from "../../desktop/clipboard";
   import { describeError } from "../../ui/copy/describeFailure";
   import { askConfirm } from "../../stores/modalStore";
@@ -45,14 +42,26 @@
     resolveSymbolDefinition,
     type FileSymbolIntelligence,
   } from "../../codeintel/inlineNavigation";
-  import { requestReveal, consumeReveal, goToLineTarget, revealRequest } from "../../files/revealRequests";
+  import {
+    requestReveal,
+    consumeReveal,
+    goToLineTarget,
+    revealRequest,
+  } from "../../files/revealRequests";
   import { portal } from "../../dom/portal";
   import { popover, popoverExit, restoreFocusTo, type PopoverOptions } from "../../ui/popover";
   import { LAYERS } from "../../ui/layers";
   import { displayName } from "../../repos/paths";
   import { toastStore } from "../../stores/toastStore";
   import { KEYMAP_ACTION_EVENT, keymapStore } from "../../stores/keymapStore";
-  import { chooseRecipient, recipientChoice, recipientDirectory, recipientLabel, recipientOptionLabel, recipientView } from "../../terminal/recipient";
+  import {
+    chooseRecipient,
+    recipientChoice,
+    recipientDirectory,
+    recipientLabel,
+    recipientOptionLabel,
+    recipientView,
+  } from "../../terminal/recipient";
   import { addToTray, MAX_TRAY_ENTRIES } from "../../terminal/contextTray";
   import { composeSelectionContent, formatSelectionRef } from "../../terminal/selectionContent";
   import { clearActiveSelection, setActiveSelection } from "../../terminal/activeSelection";
@@ -198,7 +207,12 @@
     repoStore.setActiveTab("code");
   }
 
-  function handleTokenClick(event: MouseEvent, lineText: string, clickedText: string, tokenStartOffset: number) {
+  function handleTokenClick(
+    event: MouseEvent,
+    lineText: string,
+    clickedText: string,
+    tokenStartOffset: number,
+  ) {
     if (!(event.metaKey || event.ctrlKey) || event.altKey) return;
     const direct = extractIdentifierAt(lineText, tokenStartOffset + 1);
     const symbolName = direct?.name ?? pickIdentifierOnLine(clickedText, 1);
@@ -369,7 +383,16 @@
     }
     const anchor = firstMatchFrom(
       searchMatches,
-      Math.max(0, Math.floor(untrack(() => scrollTop) / Math.max(1, untrack(() => rowPx)))),
+      Math.max(
+        0,
+        Math.floor(
+          untrack(() => scrollTop) /
+            Math.max(
+              1,
+              untrack(() => rowPx),
+            ),
+        ),
+      ),
     );
     const nextIdx = anchor < 0 ? 0 : anchor;
     untrack(() => {
@@ -555,14 +578,20 @@
   let selectionRange = $derived(
     selectedLine === null
       ? null
-      : { lo: Math.min(selectedLine, selectedLineEnd ?? selectedLine), hi: Math.max(selectedLine, selectedLineEnd ?? selectedLine) },
+      : {
+          lo: Math.min(selectedLine, selectedLineEnd ?? selectedLine),
+          hi: Math.max(selectedLine, selectedLineEnd ?? selectedLine),
+        },
   );
   /** The checkout this file is in, and the repository whose terminal and tray it uses. */
   let sendCheckout = $derived(agentSend?.checkout ?? $repoStore.currentPath ?? "");
   let sendRepo = $derived(agentSend?.repoPath ?? $repoStore.currentPath ?? "");
   /** The one rule (`recipient.ts`) the panel sends by, over the sessions it last published. */
   let recipients = $derived(
-    recipientView($recipientDirectory[sendRepo] ?? [], { checkout: sendCheckout || null, stickyId: $recipientChoice[sendRepo] }),
+    recipientView($recipientDirectory[sendRepo] ?? [], {
+      checkout: sendCheckout || null,
+      stickyId: $recipientChoice[sendRepo],
+    }),
   );
   let recipientText = $derived(recipients.chosen ? recipientLabel(recipients.chosen) : null);
   let rangeText = $derived(
@@ -576,7 +605,11 @@
     anchor: { kind: "element", element: pickerAnchor, gap: 4, place: "below", align: "end" },
     estimate: { width: 220, height: 120 },
     inset: 8,
-    dismiss: { inside: "[data-agent-recipient-picker], [data-agent-recipient-trigger]", pointer: "pointerdown", escape: "capture" },
+    dismiss: {
+      inside: "[data-agent-recipient-picker], [data-agent-recipient-trigger]",
+      pointer: "pointerdown",
+      escape: "capture",
+    },
     onDismiss: () => (pickerOpen = false),
   });
 
@@ -605,14 +638,19 @@
       // The lines are a draft, not the file, only while it differs from what was read. The draft
       // is the shared one when the host supplies it: another view of this file may be the one
       // typing, and this viewer's own buffer only follows it.
-      unsaved: draftContent !== null ? draftContent !== editBaseline : isEditing && editDraft !== editBaseline,
+      unsaved:
+        draftContent !== null
+          ? draftContent !== editBaseline
+          : isEditing && editDraft !== editBaseline,
     });
     if (!composed.text) {
       toastStore.error("That selection is past the end of the file.");
       return;
     }
     if (composed.omittedLines > 0) {
-      toastStore.warning(`The selection is too long to send whole: ${composed.omittedLines} lines were left out, and the text says so.`);
+      toastStore.warning(
+        `The selection is too long to send whole: ${composed.omittedLines} lines were left out, and the text says so.`,
+      );
     }
     onSendSelectionToAgent(composed.text, sendCheckout || undefined);
   }
@@ -630,7 +668,10 @@
       endLine: selectionRange.hi,
     });
     if (!added.ok) toastStore.error(added.reason);
-    else if (added.added) toastStore.info(`Added ${rangeText} of ${filePath} to the context tray (up to ${MAX_TRAY_ENTRIES}).`);
+    else if (added.added)
+      toastStore.info(
+        `Added ${rangeText} of ${filePath} to the context tray (up to ${MAX_TRAY_ENTRIES}).`,
+      );
     else toastStore.info("That range is already in the context tray.");
   }
 
@@ -684,7 +725,13 @@
     const sendChord = (e.metaKey || e.ctrlKey) && onSendSelectionToAgent;
     // ⌥ changes `key` on macOS, so the chord with it is matched by the physical key.
     // Ctrl+Alt is AltGr on some Windows layouts, where it types a character instead.
-    if (sendChord && e.altKey && !e.shiftKey && e.code === "KeyL" && !e.getModifierState("AltGraph")) {
+    if (
+      sendChord &&
+      e.altKey &&
+      !e.shiftKey &&
+      e.code === "KeyL" &&
+      !e.getModifierState("AltGraph")
+    ) {
       e.preventDefault();
       e.stopPropagation();
       addSelectionToTray();
@@ -755,7 +802,15 @@
       }
       return;
     }
-    if (!isEditing && !isSearchOpen && !inTextInput && !e.metaKey && !e.ctrlKey && !e.altKey && !e.shiftKey) {
+    if (
+      !isEditing &&
+      !isSearchOpen &&
+      !inTextInput &&
+      !e.metaKey &&
+      !e.ctrlKey &&
+      !e.altKey &&
+      !e.shiftKey
+    ) {
       const lower = e.key.toLowerCase();
       if (pendingGdPrefix) {
         pendingGdPrefix = false;

@@ -52,7 +52,8 @@ function makeStore() {
     filter: {
       subscribe: filter.subscribe,
       setSearch: (query: string) => filter.update((s) => ({ ...s, searchQuery: query })),
-      selectBranch: (branch: string | null) => filter.update((s) => ({ ...s, selectedBranch: branch })),
+      selectBranch: (branch: string | null) =>
+        filter.update((s) => ({ ...s, selectedBranch: branch })),
       clear: () => filter.set({ searchQuery: "", selectedBranch: null }),
     },
   });

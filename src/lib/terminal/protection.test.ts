@@ -1,6 +1,13 @@
 import { get } from "svelte/store";
 import { describe, expect, it, vi } from "vitest";
-import { noteProtection, partitionByProtection, protectedSessions, replaceProtection, setSessionProtected, sparedNotice } from "./protection";
+import {
+  noteProtection,
+  partitionByProtection,
+  protectedSessions,
+  replaceProtection,
+  setSessionProtected,
+  sparedNotice,
+} from "./protection";
 
 describe("protection", () => {
   it("replaces what is known with the host listing, so a reloaded page learns the locks", () => {
@@ -14,7 +21,10 @@ describe("protection", () => {
     replaceProtection([]);
     const invoke = vi.fn(async () => true);
     await setSessionProtected("a", true, invoke as never);
-    expect(invoke).toHaveBeenCalledWith("cmd_terminal_set_title", { sessionId: "a", protected: true });
+    expect(invoke).toHaveBeenCalledWith("cmd_terminal_set_title", {
+      sessionId: "a",
+      protected: true,
+    });
     expect(get(protectedSessions).has("a")).toBe(true);
     await setSessionProtected("a", false, invoke as never);
     expect(get(protectedSessions).has("a")).toBe(false);
@@ -22,7 +32,9 @@ describe("protection", () => {
 
   it("draws no lock for a flag the backend refused to store", async () => {
     replaceProtection([]);
-    const invoke = vi.fn(async () => { throw new Error("not recorded"); });
+    const invoke = vi.fn(async () => {
+      throw new Error("not recorded");
+    });
     await expect(setSessionProtected("a", true, invoke as never)).rejects.toThrow("not recorded");
     expect(get(protectedSessions).has("a")).toBe(false);
   });
@@ -41,8 +53,14 @@ describe("protection", () => {
 
   it("names the sessions it left running", () => {
     expect(sparedNotice([], "batch close")).toBeNull();
-    expect(sparedNotice(["Claude"], "batch close")).toContain("Claude is protected from batch close and was left running");
-    const many = sparedNotice(Array.from({ length: 8 }, (_, i) => `s${i}`), "Stop children") ?? "";
+    expect(sparedNotice(["Claude"], "batch close")).toContain(
+      "Claude is protected from batch close and was left running",
+    );
+    const many =
+      sparedNotice(
+        Array.from({ length: 8 }, (_, i) => `s${i}`),
+        "Stop children",
+      ) ?? "";
     expect(many).toContain("and 2 more");
     expect(many).toContain("are protected");
   });

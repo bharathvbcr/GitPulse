@@ -121,7 +121,10 @@ describe("check:types coverage contract", () => {
 
     const freshnessCopy = await scratchCopy(ledger!.flattenFrom!, "flatten-rename");
     const source = await readFile(freshnessCopy, "utf8");
-    await writeFile(freshnessCopy, source.replace("pub stale_reason: String,", "pub stale_why: String,"));
+    await writeFile(
+      freshnessCopy,
+      source.replace("pub stale_reason: String,", "pub stale_why: String,"),
+    );
     const drifted = runTypeCheck({ ...ledger!, flattenFrom: freshnessCopy });
     expect(drifted.violations.join("\n")).toMatch(
       /LedgerStatus\.stale_why exists in Rust but has no TS property/,
@@ -142,8 +145,12 @@ describe("check:types coverage contract", () => {
     await writeFile(rustCopy, source.replace("pub unaudited: u64,", "pub unexamined: u64,"));
     const drifted = runTypeCheck({ ...storage!, rustPath: rustCopy });
     expect(drifted.ok).toBe(false);
-    expect(drifted.violations.join("\n")).toMatch(/ScanStats\.unexamined exists in Rust but has no TS property/);
-    expect(drifted.violations.join("\n")).toMatch(/ScanStats\.unaudited exists in TS but Rust never sends it/);
+    expect(drifted.violations.join("\n")).toMatch(
+      /ScanStats\.unexamined exists in Rust but has no TS property/,
+    );
+    expect(drifted.violations.join("\n")).toMatch(
+      /ScanStats\.unaudited exists in TS but Rust never sends it/,
+    );
   });
 
   it("holds the alert status's stale counter to its TS mirror", async () => {
@@ -155,7 +162,9 @@ describe("check:types coverage contract", () => {
     const source = await readFile(tsCopy, "utf8");
     await writeFile(tsCopy, source.replace("  stale: number;", "  stale_reports: number;"));
     const drifted = runTypeCheck({ ...alerts!, tsPath: tsCopy });
-    expect(drifted.violations.join("\n")).toMatch(/SessionAlertStatus\.stale exists in Rust but has no TS property/);
+    expect(drifted.violations.join("\n")).toMatch(
+      /SessionAlertStatus\.stale exists in Rust but has no TS property/,
+    );
   });
 
   it("fails when a Rust field is renamed away from its TS twin", async () => {
@@ -169,7 +178,9 @@ describe("check:types coverage contract", () => {
 
     const { code, stdout } = await runScript(["--rust", rustCopy]);
     expect(code).toBe(1);
-    expect(stdout).toMatch(/drift: CoverageTotals\.lines_struck exists in Rust but has no TS property/);
+    expect(stdout).toMatch(
+      /drift: CoverageTotals\.lines_struck exists in Rust but has no TS property/,
+    );
     expect(stdout).toMatch(/drift: CoverageTotals\.lines_hit exists in TS but Rust never sends it/);
     expect(stdout).toMatch(/FAIL: type contract violated/);
   });
@@ -209,7 +220,7 @@ describe("check:types coverage contract", () => {
     // name, not the Rust ident.
     const seeded = source.replace(
       "#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]\npub struct CoveredLine {",
-      "#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]\npub struct CoveredLine {\n    #[serde(rename = \"hit_count\")]",
+      '#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]\npub struct CoveredLine {\n    #[serde(rename = "hit_count")]',
     );
     expect(seeded).toMatch(/rename = "hit_count"/);
     await writeFile(rustCopy, seeded);
@@ -323,7 +334,10 @@ describe("wire-shape normalization", () => {
     );
     expect(violations.join("\n")).toMatch(/PascalCase/);
     // Refused, not guessed at: no struct is reported as checked.
-    expect(parseRustStructs(`#[serde(rename_all = "PascalCase")] pub struct P { pub a: u8 }`, ["P"]).structs.size).toBe(0);
+    expect(
+      parseRustStructs(`#[serde(rename_all = "PascalCase")] pub struct P { pub a: u8 }`, ["P"])
+        .structs.size,
+    ).toBe(0);
   });
 
   /**
@@ -357,11 +371,17 @@ describe("wire-shape normalization", () => {
     expect(compareTypes(rust, ts, ["V"]).typeDrifts).toEqual([]);
     // Only where Rust sends a string: a Rust enum field still compares by name.
     const enumSide = parseRustStructs(`pub struct W { pub kind: Other }`, ["W"]);
-    const tsW = parseTsInterfaces(`export type Kind = "a" | "b";\nexport interface W { kind: Kind; }`, ["W"]);
+    const tsW = parseTsInterfaces(
+      `export type Kind = "a" | "b";\nexport interface W { kind: Kind; }`,
+      ["W"],
+    );
     expect(compareTypes(enumSide, tsW, ["W"]).typeDrifts.map((d) => d.field)).toEqual(["kind"]);
     // An alias that is not wholly string literals is not widened.
     const rustM = parseRustStructs(`pub struct M { pub m: String }`, ["M"]);
-    const tsM = parseTsInterfaces(`export type Mixed = "x" | number;\nexport interface M { m: Mixed; }`, ["M"]);
+    const tsM = parseTsInterfaces(
+      `export type Mixed = "x" | number;\nexport interface M { m: Mixed; }`,
+      ["M"],
+    );
     expect(compareTypes(rustM, tsM, ["M"]).typeDrifts.map((d) => d.field)).toEqual(["m"]);
   });
 
@@ -466,7 +486,9 @@ describe("wire-shape normalization", () => {
     expect(ts?.get("b")?.type).toBe(rust?.get("b")?.type);
     expect(ts?.get("c")?.type).toBe(rust?.get("c")?.type);
     // The value type still counts: a map of the wrong values is drift.
-    const wrong = parseTsInterfaces(`export interface V { a: Record<string, number[]>; }`, ["V"]).interfaces.get("V")?.props;
+    const wrong = parseTsInterfaces(`export interface V { a: Record<string, number[]>; }`, [
+      "V",
+    ]).interfaces.get("V")?.props;
     expect(wrong?.get("a")?.type).not.toBe(rust?.get("a")?.type);
   });
 });
@@ -488,14 +510,36 @@ async function mutatedTs(edit: (source: string) => string) {
 const mutations: Array<[string, (s: string) => string]> = [
   ["drop Freshness.stale_reason", (s) => s.replace("  stale_reason: string;\n", "")],
   ["drop Freshness.freshness_ok", (s) => s.replace("  freshness_ok: boolean;\n", "")],
-  ["rename Freshness.stale_after_secs", (s) => s.replace("  stale_after_secs: number;", "  staleAfterSecs: number;")],
+  [
+    "rename Freshness.stale_after_secs",
+    (s) => s.replace("  stale_after_secs: number;", "  staleAfterSecs: number;"),
+  ],
   ["retype Freshness.stale to string", (s) => s.replace("  stale: boolean;", "  stale: string;")],
-  ["retype Freshness.catch_up (drop null)", (s) => s.replace("  catch_up: CatchUpSummary | null;", "  catch_up: CatchUpSummary;")],
-  ["drop LedgerStatus.history_only_bindings", (s) => s.replace("  history_only_bindings: number;\n", "")],
-  ["drop `extends Freshness` from LedgerStatus", (s) => s.replace("export interface LedgerStatus extends Freshness {", "export interface LedgerStatus {")],
-  ["retype LedgerStatus.recording_state to number", (s) => s.replace("  recording_state: string;", "  recording_state: number;")],
+  [
+    "retype Freshness.catch_up (drop null)",
+    (s) => s.replace("  catch_up: CatchUpSummary | null;", "  catch_up: CatchUpSummary;"),
+  ],
+  [
+    "drop LedgerStatus.history_only_bindings",
+    (s) => s.replace("  history_only_bindings: number;\n", ""),
+  ],
+  [
+    "drop `extends Freshness` from LedgerStatus",
+    (s) =>
+      s.replace(
+        "export interface LedgerStatus extends Freshness {",
+        "export interface LedgerStatus {",
+      ),
+  ],
+  [
+    "retype LedgerStatus.recording_state to number",
+    (s) => s.replace("  recording_state: string;", "  recording_state: number;"),
+  ],
   ["drop CatchUpSummary.stale_worktrees", (s) => s.replace("  stale_worktrees: number;\n", "")],
-  ["retype CatchUpSummary.recorded", (s) => s.replace("  recorded: number;", "  recorded: string;")],
+  [
+    "retype CatchUpSummary.recorded",
+    (s) => s.replace("  recorded: number;", "  recorded: string;"),
+  ],
 ];
 
 describe("check:types on a flattened LedgerStatus", () => {

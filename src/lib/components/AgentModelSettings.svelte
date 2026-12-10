@@ -26,7 +26,11 @@
    */
   import { onMount } from "svelte";
   import { AlertTriangle } from "@lucide/svelte";
-  import { agentDefaultsStore, loadAgentDefaults, saveAgentDefaults } from "../stores/agentDefaultsStore";
+  import {
+    agentDefaultsStore,
+    loadAgentDefaults,
+    saveAgentDefaults,
+  } from "../stores/agentDefaultsStore";
   import {
     MAX_FALLBACK_MODELS,
     MODEL_SUGGESTIONS,
@@ -40,7 +44,13 @@
     type ModelSlot,
   } from "../terminal/agentDefaults";
   import { LAUNCHERS, type LauncherKind } from "../terminal/tabs";
-  import { agentModelCatalogs, listedModel, loadAgentModels, type AgentModelCatalog, type CatalogState } from "../terminal/agentModelCatalog";
+  import {
+    agentModelCatalogs,
+    listedModel,
+    loadAgentModels,
+    type AgentModelCatalog,
+    type CatalogState,
+  } from "../terminal/agentModelCatalog";
   import { formatError } from "../ui/formatError";
 
   let { active = true }: { active?: boolean } = $props();
@@ -102,7 +112,10 @@
     return state.status === "ready" ? state.catalog : state.previous;
   }
 
-  function suggestionsFor(launcher: LauncherKind, field: ModelField): { id: string; label: string | null }[] {
+  function suggestionsFor(
+    launcher: LauncherKind,
+    field: ModelField,
+  ): { id: string; label: string | null }[] {
     if (field === "model" || field === "fallback") {
       const catalog = shownCatalog(catalogs[launcher]);
       if (catalog) return catalog.models;
@@ -111,7 +124,9 @@
   }
 
   function timeOf(ms: number): string {
-    return ms > 0 ? new Date(ms).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" }) : "";
+    return ms > 0
+      ? new Date(ms).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" })
+      : "";
   }
 
   /** One line saying what the list is, where it came from, and what went wrong. */
@@ -119,15 +134,22 @@
     const state = catalogs[launcher];
     if (!state) return null;
     if (state.status === "loading") return { text: "Asking for the model list…", problem: false };
-    if (state.status === "failed") return { text: `couldn't list models: ${state.message}`, problem: true };
+    if (state.status === "failed")
+      return { text: `couldn't list models: ${state.message}`, problem: true };
     const { catalog } = state;
     if (catalog.error) return { text: catalog.error, problem: true };
     const count = `${catalog.models.length}${catalog.truncated ? "+" : ""} model${catalog.models.length === 1 ? "" : "s"}`;
     const skipped = catalog.skipped ? `, ${catalog.skipped} unreadable skipped` : "";
     if (catalog.listing === "listed") {
-      return { text: `${count} from ${catalog.command ?? "the CLI"}${skipped}, ${catalog.cached ? "cached" : "fetched"} ${timeOf(catalog.fetched_at)}.`, problem: false };
+      return {
+        text: `${count} from ${catalog.command ?? "the CLI"}${skipped}, ${catalog.cached ? "cached" : "fetched"} ${timeOf(catalog.fetched_at)}.`,
+        problem: false,
+      };
     }
-    return { text: `${count}: the CLI's aliases and the models your Claude settings name${skipped}. Claude Code publishes no model list.`, problem: false };
+    return {
+      text: `${count}: the CLI's aliases and the models your Claude settings name${skipped}. Claude Code publishes no model list.`,
+      problem: false,
+    };
   }
 
   /** Why `text` cannot be stored for `field`, or `""` when it can. */
@@ -135,7 +157,8 @@
     if (text === "") return "";
     if (field === "fallback") {
       const list = parseFallbackList(text);
-      if (list.length > MAX_FALLBACK_MODELS) return `Name at most ${MAX_FALLBACK_MODELS} fallback models.`;
+      if (list.length > MAX_FALLBACK_MODELS)
+        return `Name at most ${MAX_FALLBACK_MODELS} fallback models.`;
       const bad = list.find((id) => !isModelId(id));
       if (bad !== undefined) return `"${bad}" is not a model name.`;
       if (new Set(list).size !== list.length) return "A fallback model is listed twice.";
@@ -168,7 +191,8 @@
     }
     const next: ModelChoice = { ...current };
     if (field === "fallback") next.fallback = text === "" ? undefined : parseFallbackList(text);
-    else if (field === "effort") next.effort = text === "" || !isEffortLevel(text) ? undefined : text;
+    else if (field === "effort")
+      next.effort = text === "" || !isEffortLevel(text) ? undefined : text;
     else next[field] = text === "" ? undefined : text;
     errors = { ...errors, [launcher]: "" };
     busy = true;
@@ -182,7 +206,12 @@
     }
   }
 
-  function onKey(event: KeyboardEvent, launcher: LauncherKind, field: ModelField, slot: ModelSlot = "models") {
+  function onKey(
+    event: KeyboardEvent,
+    launcher: LauncherKind,
+    field: ModelField,
+    slot: ModelSlot = "models",
+  ) {
     if (event.key === "Enter") {
       event.preventDefault();
       void commit(launcher, field, event.currentTarget as HTMLInputElement, slot);

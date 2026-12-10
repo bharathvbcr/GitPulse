@@ -33,8 +33,7 @@ const ADVICE: Partial<Record<CommitGraphState, { title: string; detail: string }
   },
   stale: {
     title: "Commit-graph is out of date",
-    detail:
-      "HEAD is newer than the commit-graph, so the newest history is walked without it.",
+    detail: "HEAD is newer than the commit-graph, so the newest history is walked without it.",
   },
   no_bloom: {
     title: "Commit-graph has no changed-path Bloom filters",
@@ -49,7 +48,9 @@ const ADVICE: Partial<Record<CommitGraphState, { title: string; detail: string }
  * present and covering HEAD, the repository has no commits, or the report
  * predates the detector (a missing field is "not checked", never "missing").
  */
-export function commitGraphHint(report: CommitGraphReport | null | undefined): CommitGraphHint | null {
+export function commitGraphHint(
+  report: CommitGraphReport | null | undefined,
+): CommitGraphHint | null {
   if (!report) return null;
   const advice = ADVICE[report.state];
   if (advice) {

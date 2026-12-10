@@ -14,9 +14,22 @@
   import { LAYERS } from "../ui/layers";
   import { STATUSES, STATUS_LABELS } from "../workbench/vocabulary";
   import { TASK_CARD_FIELDS, TASK_CARD_FIELD_LABELS, canHideStatus } from "../ui/taskView";
-  import { MAX_WIP_LIMIT, SWIMLANES, SWIMLANE_LABELS, TASK_ORDERS, TASK_ORDER_LABELS, boardPrefs, effectiveSwimlane, sanitizeWipLimit } from "../ui/taskBoardViews";
+  import {
+    MAX_WIP_LIMIT,
+    SWIMLANES,
+    SWIMLANE_LABELS,
+    TASK_ORDERS,
+    TASK_ORDER_LABELS,
+    boardPrefs,
+    effectiveSwimlane,
+    sanitizeWipLimit,
+  } from "../ui/taskBoardViews";
 
-  let { disabled = false, board, boardName }: {
+  let {
+    disabled = false,
+    board,
+    boardName,
+  }: {
     disabled?: boolean;
     /** `boardKey` of the board on screen: limits belong to one board, not to every board. */
     board: string;
@@ -25,7 +38,9 @@
   const limits = $derived(boardPrefs($interfaceStore.taskBoards, board).wip);
   const lane = $derived($interfaceStore.taskSwimlane);
   const order = $derived($interfaceStore.taskOrder);
-  const laneIgnored = $derived(lane !== "none" && effectiveSwimlane($interfaceStore.taskLayout, lane) === "none");
+  const laneIgnored = $derived(
+    lane !== "none" && effectiveSwimlane($interfaceStore.taskLayout, lane) === "none",
+  );
 
   let open = $state(false);
   let toggleEl: HTMLButtonElement | undefined = $state();

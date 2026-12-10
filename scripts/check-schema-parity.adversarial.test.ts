@@ -6,13 +6,23 @@ import { existsSync, readFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
-import { SCHEMAS, devmapReading, judge, rustConstant, schemasAt, summarize } from "./check-schema-parity.mjs";
+import {
+  SCHEMAS,
+  devmapReading,
+  judge,
+  rustConstant,
+  schemasAt,
+  summarize,
+} from "./check-schema-parity.mjs";
 import { readCliSchema } from "./check-vendor-schema.mjs";
 import { findSibling } from "./vendor-crates.mjs";
 import { wallClockBudget } from "../src/lib/testing/wallClock";
 
 /** The DevCouncil checkout the parity script itself would read. */
-const DEVCOUNCIL = process.env.WAYLODE_DEVCOUNCIL_ROOT ?? process.env.GITPULSE_DEVCOUNCIL_ROOT ?? findSibling("DevCouncil");
+const DEVCOUNCIL =
+  process.env.WAYLODE_DEVCOUNCIL_ROOT ??
+  process.env.GITPULSE_DEVCOUNCIL_ROOT ??
+  findSibling("DevCouncil");
 const C = "EXTRACTION_SCHEMA_VERSION";
 const owner = { store: 27, dcStore: 9, workbench: 13, extract: 94, lease: 2 };
 
@@ -32,13 +42,22 @@ describe("rustConstant, extraction constant lookalikes", () => {
   });
 
   it("does not match a constant whose name merely contains the one asked for", () => {
-    expect(rustConstant("pub const CURRENT_SCHEMA_VERSION: i32 = 27;", "SCHEMA_VERSION")).toBeNull();
-    expect(rustConstant("pub const MIN_READER_SCHEMA_VERSION: i32 = 25;", "SCHEMA_VERSION")).toBeNull();
+    expect(
+      rustConstant("pub const CURRENT_SCHEMA_VERSION: i32 = 27;", "SCHEMA_VERSION"),
+    ).toBeNull();
+    expect(
+      rustConstant("pub const MIN_READER_SCHEMA_VERSION: i32 = 25;", "SCHEMA_VERSION"),
+    ).toBeNull();
     expect(rustConstant(`pub const ${C}_X: u32 = 8;`, C)).toBeNull();
   });
 
   it("treats a cfg-gated pair with different values as unreadable, not as the first one", () => {
-    expect(rustConstant(`#[cfg(a)]\npub const ${C}: &str = "4";\n#[cfg(not(a))]\npub const ${C}: &str = "5";`, C)).toBeNull();
+    expect(
+      rustConstant(
+        `#[cfg(a)]\npub const ${C}: &str = "4";\n#[cfg(not(a))]\npub const ${C}: &str = "5";`,
+        C,
+      ),
+    ).toBeNull();
   });
 
   it("is loud, not wrong, for pub(crate)", () => {
@@ -69,7 +88,10 @@ describe("rustConstant against the real trees", () => {
   ];
   for (const { name, root } of roots) {
     it.skipIf(!existsSync(root))(`${name}: all four constants are whole numbers`, () => {
-      for (const { constant, file } of Object.values(SCHEMAS) as { constant: string; file: string }[]) {
+      for (const { constant, file } of Object.values(SCHEMAS) as {
+        constant: string;
+        file: string;
+      }[]) {
         const value = rustConstant(readFileSync(path.join(root, file), "utf8"), constant);
         expect(value, `${constant} in ${file}`).toBeGreaterThan(0);
       }
@@ -79,18 +101,32 @@ describe("rustConstant against the real trees", () => {
 
 describe("judge and summarize", () => {
   it("a reader that lists extract but reports none is never a match", () => {
-    expect(judge(owner, { reader: "r", keys: ["store", "extract"], schemas: { store: 27 } }).verdict).toBe("unverifiable");
-    expect(judge(owner, { reader: "r", keys: ["extract"], schemas: {} }).verdict).toBe("unverifiable");
+    expect(
+      judge(owner, { reader: "r", keys: ["store", "extract"], schemas: { store: 27 } }).verdict,
+    ).toBe("unverifiable");
+    expect(judge(owner, { reader: "r", keys: ["extract"], schemas: {} }).verdict).toBe(
+      "unverifiable",
+    );
   });
 
   it("absent still wins, and a known mismatch outranks an unreported key", () => {
-    expect(judge(owner, { reader: "r", keys: ["store", "extract"], absent: "not on PATH" }).verdict).toBe("absent");
-    expect(judge(owner, { reader: "r", keys: ["store", "extract"], schemas: { store: 27, extract: 87 } }).verdict).toBe("stale");
-    expect(judge(owner, { reader: "r", keys: ["store", "extract"], schemas: { store: 26 } }).verdict).toBe("stale");
+    expect(
+      judge(owner, { reader: "r", keys: ["store", "extract"], absent: "not on PATH" }).verdict,
+    ).toBe("absent");
+    expect(
+      judge(owner, { reader: "r", keys: ["store", "extract"], schemas: { store: 27, extract: 87 } })
+        .verdict,
+    ).toBe("stale");
+    expect(
+      judge(owner, { reader: "r", keys: ["store", "extract"], schemas: { store: 26 } }).verdict,
+    ).toBe("stale");
   });
 
   it("5 match + 3 unverifiable is FAIL", () => {
-    const rows = [...Array(5).fill({ verdict: "match" }), ...Array(3).fill({ verdict: "unverifiable" })];
+    const rows = [
+      ...Array(5).fill({ verdict: "match" }),
+      ...Array(3).fill({ verdict: "unverifiable" }),
+    ];
     expect(summarize(rows)).toEqual({ ok: false, summary: "FAIL: 5 match · 3 unverifiable" });
   });
 
@@ -98,7 +134,9 @@ describe("judge and summarize", () => {
   // ("NaN, DevCouncil writes 94") instead of unverifiable. Every shipped
   // reader validates upstream, so this is unreachable today.
   it("a NaN reading is unverifiable, not stale", () => {
-    expect(judge(owner, { reader: "r", keys: ["extract"], schemas: { extract: Number.NaN } }).verdict).toBe("unverifiable");
+    expect(
+      judge(owner, { reader: "r", keys: ["extract"], schemas: { extract: Number.NaN } }).verdict,
+    ).toBe("unverifiable");
   });
 });
 
@@ -106,23 +144,50 @@ describe("schemasAt on a commit that predates the constant", () => {
   it("returns the constants it can read and leaves the rest out, without throwing", () => {
     const devcouncil = DEVCOUNCIL;
     if (!existsSync(devcouncil)) return;
-    const failed = { status: 128, stdout: "", stderr: "fatal: path does not exist", error: undefined };
+    const failed = {
+      status: 128,
+      stdout: "",
+      stderr: "fatal: path does not exist",
+      error: undefined,
+    };
     // The double returns only the fields schemasAt reads, not a full spawnSync
     // result, so it is cast through unknown to the injected runner's type.
     const gate = ((_cmd: string, args: readonly string[]) =>
-      args[0] === "cat-file" ? { status: 0, stdout: "", error: undefined } : failed) as unknown as typeof spawnSync;
+      args[0] === "cat-file"
+        ? { status: 0, stdout: "", error: undefined }
+        : failed) as unknown as typeof spawnSync;
     expect(schemasAt(devcouncil, "a".repeat(40), gate)).toEqual({});
   });
 });
 
 describe("devmap (PATH) extract reading", () => {
   it("a devmap whose --version omits extract is unverifiable, never a match", () => {
-    const row = judge(owner, devmapReading({ available: true, expected: 27, extract: null, lease: null, versionLine: "x", source: "doctor" }));
+    const row = judge(
+      owner,
+      devmapReading({
+        available: true,
+        expected: 27,
+        extract: null,
+        lease: null,
+        versionLine: "x",
+        source: "doctor",
+      }),
+    );
     expect(row.verdict).toBe("unverifiable");
   });
 
   it("a devmap that prints extract 87 is stale", () => {
-    const row = judge(owner, devmapReading({ available: true, expected: 27, extract: 87, lease: null, versionLine: "x", source: "doctor" }));
+    const row = judge(
+      owner,
+      devmapReading({
+        available: true,
+        expected: 27,
+        extract: 87,
+        lease: null,
+        versionLine: "x",
+        source: "doctor",
+      }),
+    );
     expect(row.verdict).toBe("stale");
   });
 });
@@ -139,10 +204,13 @@ describe.skipIf(process.platform === "win32")("readCliSchema with a misbehaving 
     const dir = await mkdtemp(path.join(tmpdir(), "adv-devmap-"));
     dirs.push(dir);
     const bin = path.join(dir, "devmap");
-    await writeFile(bin, `#!/bin/sh
+    await writeFile(
+      bin,
+      `#!/bin/sh
 if [ "$1" = "doctor" ]; then echo '{"expected_schema_version":27,"code_graph_schema_version":2,"version":"0.2.4"}'; exit 0; fi
 if [ "$1" = "--version" ]; then ${versionBody}; fi
-`);
+`,
+    );
     await chmod(bin, 0o755);
     process.env.PATH = `${dir}:${realPath}`;
   }

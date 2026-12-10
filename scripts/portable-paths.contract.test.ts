@@ -63,7 +63,8 @@ function usesFileUrlPathname(source: string): boolean {
   const body = code(source);
   // Browser URLs legitimately use pathname (e.g. a Git remote website).
   // Keep this filesystem rule scoped to file-URL bases or filesystem code.
-  const filesystemContext = /\bimport\.meta\.url\b|["']file:|["'](?:node:)?(?:fs|path)(?:\/promises)?["']/.test(body);
+  const filesystemContext =
+    /\bimport\.meta\.url\b|["']file:|["'](?:node:)?(?:fs|path)(?:\/promises)?["']/.test(body);
   if (!filesystemContext) return false;
   if (/new URL\([^\n]*?\)\s*\.pathname/.test(body)) return true;
   if (!/\bimport\.meta\.url\b/.test(body) && !/new URL\s*\(/.test(body)) return false;
@@ -74,8 +75,14 @@ describe("filesystem paths are derived portably", () => {
   it("permits browser URL paths while still catching explicit file URL paths", () => {
     const prop = "pathname";
     expect(usesFileUrlPathname(`const url = new URL(input); url.${prop} = "/repo";`)).toBe(false);
-    expect(usesFileUrlPathname(`const url = new URL("file:///tmp"); read(url.${prop});`)).toBe(true);
-    expect(usesFileUrlPathname(`import { readFile } from "node:fs/promises"; const url = new URL(input); readFile(url.${prop});`)).toBe(true);
+    expect(usesFileUrlPathname(`const url = new URL("file:///tmp"); read(url.${prop});`)).toBe(
+      true,
+    );
+    expect(
+      usesFileUrlPathname(
+        `import { readFile } from "node:fs/promises"; const url = new URL(input); readFile(url.${prop});`,
+      ),
+    ).toBe(true);
   });
   it("scans a real tree, so a passing run is not a vacuous one", () => {
     expect(FILES.length).toBeGreaterThan(100);

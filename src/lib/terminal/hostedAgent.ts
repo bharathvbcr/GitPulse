@@ -15,6 +15,7 @@ import { isSessionId } from "./tabs";
 export type AgentProvider = "claude" | "agy";
 
 /** Flags that already say which conversation a launch is. */
+// biome-ignore format: pinned single-line set in resumeArgv.contract.test.ts
 const SESSION_FLAGS = new Set(["--resume", "-r", "--session-id", "--continue", "-c", "--conversation", "--fork", "--fork-session"]);
 
 /** Where the prompt starts: after `--` every argument is text, whatever it looks like. */
@@ -62,7 +63,9 @@ function namedSessionId(args: readonly string[], names: readonly string[]): stri
 /** Whether the arguments already name a conversation (start, resume or continue). */
 export function carriesSession(args: readonly string[]): boolean {
   const end = flagEnd(args);
-  return args.slice(0, end).some((arg) => SESSION_FLAGS.has(arg) || SESSION_FLAGS.has(arg.split("=")[0]));
+  return args
+    .slice(0, end)
+    .some((arg) => SESSION_FLAGS.has(arg) || SESSION_FLAGS.has(arg.split("=")[0]));
 }
 
 /**
@@ -133,13 +136,19 @@ export function conversationForStart(
     resumeId: string | null;
     fork?: boolean;
     args: string[] | undefined;
-    record: Omit<HostedAgent, "sessionId" | "terminalId" | "endedSignal" | "provider"> & { provider?: AgentProvider };
+    record: Omit<HostedAgent, "sessionId" | "terminalId" | "endedSignal" | "provider"> & {
+      provider?: AgentProvider;
+    };
     newId?: () => string;
     provider?: AgentProvider;
   },
 ): ConversationSpawnPlan {
   if (start.attach) {
-    return { args: start.args, sessionId: store.byTerminal(start.attach)?.sessionId ?? null, resume: null };
+    return {
+      args: start.args,
+      sessionId: store.byTerminal(start.attach)?.sessionId ?? null,
+      resume: null,
+    };
   }
   const provider = start.provider ?? start.record.provider ?? "claude";
   if (start.fork) {
@@ -204,9 +213,11 @@ function text(value: unknown, limit: number): string | null {
 export function readHostedAgent(raw: unknown): HostedAgent | null {
   if (typeof raw !== "object" || raw === null) return null;
   const r = raw as Record<string, unknown>;
-  const sessionId = typeof r.sessionId === "string" && isSessionId(r.sessionId) ? r.sessionId.toLowerCase() : null;
+  const sessionId =
+    typeof r.sessionId === "string" && isSessionId(r.sessionId) ? r.sessionId.toLowerCase() : null;
   const repoPath = text(r.repoPath, 4096);
-  if (!sessionId || !repoPath || typeof r.startedAt !== "number" || !Number.isFinite(r.startedAt)) return null;
+  if (!sessionId || !repoPath || typeof r.startedAt !== "number" || !Number.isFinite(r.startedAt))
+    return null;
   const provider: AgentProvider = r.provider === "agy" ? "agy" : "claude";
   return {
     sessionId,
@@ -218,7 +229,10 @@ export function readHostedAgent(raw: unknown): HostedAgent | null {
     startedAt: r.startedAt,
     endedSignal: text(r.endedSignal, 128),
     artifactDir: text(r.artifactDir, 4096),
-    forkedFrom: typeof r.forkedFrom === "string" && isSessionId(r.forkedFrom) ? r.forkedFrom.toLowerCase() : null,
+    forkedFrom:
+      typeof r.forkedFrom === "string" && isSessionId(r.forkedFrom)
+        ? r.forkedFrom.toLowerCase()
+        : null,
   };
 }
 
@@ -243,7 +257,8 @@ export function createHostedAgentStore(storage: HostedStorage | null) {
   function persist() {
     while (records.size > MAX_HOSTED_AGENT) {
       let oldest: HostedAgent | null = null;
-      for (const record of records.values()) if (!oldest || record.startedAt < oldest.startedAt) oldest = record;
+      for (const record of records.values())
+        if (!oldest || record.startedAt < oldest.startedAt) oldest = record;
       if (!oldest) break;
       records.delete(oldest.sessionId);
     }
@@ -258,7 +273,12 @@ export function createHostedAgentStore(storage: HostedStorage | null) {
 
   return {
     /** Records a launch before its process exists. */
-    begin(record: Omit<HostedAgent, "terminalId" | "endedSignal" | "provider"> & { provider?: AgentProvider; sessionId: string }) {
+    begin(
+      record: Omit<HostedAgent, "terminalId" | "endedSignal" | "provider"> & {
+        provider?: AgentProvider;
+        sessionId: string;
+      },
+    ) {
       records.set(record.sessionId, {
         ...record,
         provider: record.provider ?? "claude",
@@ -309,7 +329,11 @@ export function createHostedAgentStore(storage: HostedStorage | null) {
         repoPath,
         startDir: text(meta.startDir, 4096),
         mode: isPermissionMode(meta.mode) ? meta.mode : (existing?.mode ?? null),
-        startedAt: existing?.startedAt ?? (typeof meta.startedAt === "number" && Number.isFinite(meta.startedAt) ? meta.startedAt : Date.now()),
+        startedAt:
+          existing?.startedAt ??
+          (typeof meta.startedAt === "number" && Number.isFinite(meta.startedAt)
+            ? meta.startedAt
+            : Date.now()),
         endedSignal: null,
         artifactDir: text(meta.artifactDir, 4096) ?? existing?.artifactDir ?? null,
         forkedFrom: existing?.forkedFrom ?? null,
@@ -335,7 +359,8 @@ export function createHostedAgentStore(storage: HostedStorage | null) {
     byTerminal(terminalId: string): HostedAgent | undefined {
       let found: HostedAgent | undefined;
       for (const record of records.values()) {
-        if (record.terminalId === terminalId && (!found || record.startedAt >= found.startedAt)) found = record;
+        if (record.terminalId === terminalId && (!found || record.startedAt >= found.startedAt))
+          found = record;
       }
       return found;
     },

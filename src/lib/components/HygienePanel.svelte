@@ -7,7 +7,19 @@
   import { RefreshCw, ShieldCheck, FolderTree, Clock, X, GitBranch, Trash2 } from "@lucide/svelte";
   import type { StorageReport } from "../storage/types";
   import type { CacheInventory, HygienePlan, HygieneOutcome } from "../storage/hygiene/types";
-  import { DEFAULT_HYGIENE_DEFAULTS, INHERITED_OVERRIDE, RETENTION_CHOICES, ignoreRule, loadHygieneSettings, resolveRetention, reviewDue, saveDefaults, saveOverride, type HygieneDefaults, type RepoHygieneOverride } from "../storage/hygiene/preferences";
+  import {
+    DEFAULT_HYGIENE_DEFAULTS,
+    INHERITED_OVERRIDE,
+    RETENTION_CHOICES,
+    ignoreRule,
+    loadHygieneSettings,
+    resolveRetention,
+    reviewDue,
+    saveDefaults,
+    saveOverride,
+    type HygieneDefaults,
+    type RepoHygieneOverride,
+  } from "../storage/hygiene/preferences";
   import { humanBytes } from "../storage/format";
   import { copyText } from "../desktop/clipboard";
   import { harnessStore, type Guarded } from "../stores/harnessStore";
@@ -40,7 +52,13 @@
   let expired = $derived(plan !== null && clock >= plan.expires_at * 1000);
   let retention = $derived(resolveRetention(defaults, override));
 
-  function storage() { try { return localStorage; } catch { return null; } }
+  function storage() {
+    try {
+      return localStorage;
+    } catch {
+      return null;
+    }
+  }
   const unsaved = "Settings couldn't be saved; they apply only to this visit.";
   /** This repository's departure from the host-wide default. */
   function persistOverride() {
@@ -64,8 +82,14 @@
       // one review per week, not one per week per repository.
       defaults = { ...defaults, lastSharedReview: Date.now() };
       persistDefaults();
-    } catch (e) { if (alive && mine === epoch) { error = reportPanelError("hygiene", e); retryAfter = Date.now() + 60 * 60 * 1000; } }
-    finally { if (alive && mine === epoch) scanning = false; }
+    } catch (e) {
+      if (alive && mine === epoch) {
+        error = reportPanelError("hygiene", e);
+        retryAfter = Date.now() + 60 * 60 * 1000;
+      }
+    } finally {
+      if (alive && mine === epoch) scanning = false;
+    }
   }
 
   async function cancelPreview() {
@@ -73,8 +97,15 @@
     if (!current) return;
     try {
       await invoke<void>("cmd_hygiene_cancel", { repoPath: current.repo_path, planId: current.id });
-      if (alive) { if (!executing) { plan = null; pending = null; } else notice = "Cancellation requested. Entries already removed cannot be restored."; }
-    } catch (e) { if (alive) error = reportPanelError("hygiene", e); }
+      if (alive) {
+        if (!executing) {
+          plan = null;
+          pending = null;
+        } else notice = "Cancellation requested. Entries already removed cannot be restored.";
+      }
+    } catch (e) {
+      if (alive) error = reportPanelError("hygiene", e);
+    }
   }
 
   async function preview(target: string) {
@@ -85,7 +116,11 @@
     result = null;
     try {
       await cancelPreview();
-      const next = await invoke<HygienePlan>("cmd_hygiene_prepare", { repoPath, target, minAgeDays: retention.days });
+      const next = await invoke<HygienePlan>("cmd_hygiene_prepare", {
+        repoPath,
+        target,
+        minAgeDays: retention.days,
+      });
       if (!alive || mine !== epoch) {
         await invoke<void>("cmd_hygiene_cancel", { repoPath: next.repo_path, planId: next.id });
         return;
@@ -93,8 +128,11 @@
       plan = next;
       pending = next;
       clock = Date.now();
-    } catch (e) { if (alive && mine === epoch) error = reportPanelError("hygiene", e); }
-    finally { if (alive && mine === epoch) busy = false; }
+    } catch (e) {
+      if (alive && mine === epoch) error = reportPanelError("hygiene", e);
+    } finally {
+      if (alive && mine === epoch) busy = false;
+    }
   }
 
   async function execute() {
@@ -103,7 +141,10 @@
     executing = true;
     error = null;
     try {
-      const next = await invoke<Guarded<HygieneOutcome>>("cmd_hygiene_execute", { repoPath: current.repo_path, planId: current.id });
+      const next = await invoke<Guarded<HygieneOutcome>>("cmd_hygiene_execute", {
+        repoPath: current.repo_path,
+        planId: current.id,
+      });
       harnessStore.recordVerdict(next.policy, current.repo_path);
       if (!alive) return;
       result = next.output;
@@ -111,18 +152,32 @@
       pending = null;
       await onchanged();
       if (current.scope === "shared") inventory = null;
-    } catch (e) { if (alive) { error = reportPanelError("hygiene", e); plan = null; pending = null; } }
-    finally { if (alive) executing = false; }
+    } catch (e) {
+      if (alive) {
+        error = reportPanelError("hygiene", e);
+        plan = null;
+        pending = null;
+      }
+    } finally {
+      if (alive) executing = false;
+    }
   }
 
   async function copyIgnore(path: string) {
     const rule = ignoreRule(path);
-    if (!rule) { error = "This path requires manual ignore-rule review."; return; }
-    try {
-      if (!await copyText(rule + "\n")) { error = "Clipboard is unavailable. Add this reviewed rule manually: " + rule; return; }
-      notice = `Copied ${rule} — review it in the repository's .gitignore. Tracked files remain tracked.`;
+    if (!rule) {
+      error = "This path requires manual ignore-rule review.";
+      return;
     }
-    catch (e) { error = formatError(e); }
+    try {
+      if (!(await copyText(rule + "\n"))) {
+        error = "Clipboard is unavailable. Add this reviewed rule manually: " + rule;
+        return;
+      }
+      notice = `Copied ${rule} — review it in the repository's .gitignore. Tracked files remain tracked.`;
+    } catch (e) {
+      error = formatError(e);
+    }
   }
 
   onMount(() => {
@@ -131,7 +186,15 @@
     // preview and the user's explicit click, with backend revalidation.
     const tick = () => {
       clock = Date.now();
-      if (!readBackgroundDocument() && clock >= retryAfter && reviewDue(defaults, clock) && !busy && !executing && !scanning) void scanCaches();
+      if (
+        !readBackgroundDocument() &&
+        clock >= retryAfter &&
+        reviewDue(defaults, clock) &&
+        !busy &&
+        !executing &&
+        !scanning
+      )
+        void scanCaches();
     };
     tick();
     const stopTimer = createAdaptiveTimer(tick, 30_000);
@@ -139,7 +202,11 @@
       alive = false;
       epoch++;
       stopTimer();
-      if (pending) void invoke<void>("cmd_hygiene_cancel", { repoPath: pending.repo_path, planId: pending.id }).catch(e => console.warn("Could not cancel hygiene preview", formatErrorRaw(e)));
+      if (pending)
+        void invoke<void>("cmd_hygiene_cancel", {
+          repoPath: pending.repo_path,
+          planId: pending.id,
+        }).catch((e) => console.warn("Could not cancel hygiene preview", formatErrorRaw(e)));
     };
   });
 </script>

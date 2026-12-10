@@ -16,10 +16,22 @@
   import { portal } from "../dom/portal";
   import { popover, restoreFocusTo, popoverExit } from "../ui/popover";
   import { LAYERS } from "../ui/layers";
-  import { MAX_VIEW_NAME, boardPrefs, sameSnapshot, type SavedTaskView, type TaskViewSnapshot } from "../ui/taskBoardViews";
+  import {
+    MAX_VIEW_NAME,
+    boardPrefs,
+    sameSnapshot,
+    type SavedTaskView,
+    type TaskViewSnapshot,
+  } from "../ui/taskBoardViews";
   import { newID } from "../workbench/client";
 
-  let { disabled = false, board, boardName, current, onApply }: {
+  let {
+    disabled = false,
+    board,
+    boardName,
+    current,
+    onApply,
+  }: {
     disabled?: boolean;
     board: string;
     boardName: string;
@@ -36,7 +48,12 @@
   const views = $derived(boardPrefs($interfaceStore.taskBoards, board).views);
   const showing = $derived(views.find((view) => sameSnapshot(view, current)) ?? null);
   // A different board's draft name and message must not carry over.
-  $effect(() => { board; name = ""; message = ""; failed = false; });
+  $effect(() => {
+    board;
+    name = "";
+    message = "";
+    failed = false;
+  });
 
   let toggleEl: HTMLButtonElement | undefined = $state();
 
@@ -61,7 +78,10 @@
     event.preventDefault();
     const result = interfaceStore.saveTaskView(board, name, current, newID);
     failed = !result.ok;
-    if (!result.ok) { message = result.reason; return; }
+    if (!result.ok) {
+      message = result.reason;
+      return;
+    }
     message = result.replaced ? `Updated “${result.view.name}”.` : `Saved “${result.view.name}”.`;
     name = "";
   }

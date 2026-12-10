@@ -61,7 +61,12 @@
   // the repository palette there, whatever section the last active tab was on,
   // so a hidden History's commit filter or a hidden diff's find never takes it.
   const onRepository = $derived($interfaceStore.globalSurface === "repository");
-  const scope = $derived(pageScope($repoStore.activeTab, activeSectionFor($repoStore.activeTab, $repoStore.viewSections)));
+  const scope = $derived(
+    pageScope(
+      $repoStore.activeTab,
+      activeSectionFor($repoStore.activeTab, $repoStore.viewSections),
+    ),
+  );
   const provider = $derived(onRepository ? pageSearchFor(scope) : undefined);
   const inPalette = $derived(!provider);
   const value = $derived(inPalette ? paletteText : (provider?.query() ?? ""));
@@ -76,7 +81,11 @@
   // The repository the palette searches is the one whose tab was last active;
   // off the repository surface the field says which that is.
   const subject = $derived(
-    onRepository ? "this repository" : $repoStore.currentPath ? displayName($repoStore.currentPath) : null,
+    onRepository
+      ? "this repository"
+      : $repoStore.currentPath
+        ? displayName($repoStore.currentPath)
+        : null,
   );
   const copy = $derived(paletteFieldCopy({ subject, width: pillWidth }));
   const label = $derived(inPalette ? copy.label : (provider?.label ?? copy.label));
@@ -85,7 +94,7 @@
   // bar is in the entry chunk, the palette is not.
   // `requested` is a plain flag, not state: the effect must not read the
   // component it writes, or it would depend on its own result.
-  let Palette = $state<(typeof import("./CommandPalette.svelte"))["default"] | null>(null);
+  let Palette = $state<typeof import("./CommandPalette.svelte")["default"] | null>(null);
   let requested = false;
   $effect(() => {
     if (!cardOpen || requested) return;

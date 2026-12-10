@@ -26,6 +26,8 @@ describe("allowWebkitPage", () => {
   });
 
   it("refuses a source with no allow-list rather than running an unpatched copy", () => {
-    expect(() => allowWebkitPage("let x = 1\n", "/harness/x.html")).toThrow(/0 harness allow-lists/);
+    expect(() => allowWebkitPage("let x = 1\n", "/harness/x.html")).toThrow(
+      /0 harness allow-lists/,
+    );
   });
 });

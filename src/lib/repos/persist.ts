@@ -307,7 +307,10 @@ export function loadMigrated(
 
 export function workspaceEpoch(data: { epoch?: number } | null | undefined): number {
   const epoch = data?.epoch;
-  return typeof epoch === "number" && Number.isInteger(epoch) && epoch >= 0 && epoch <= 1_000_000_000
+  return typeof epoch === "number" &&
+    Number.isInteger(epoch) &&
+    epoch >= 0 &&
+    epoch <= 1_000_000_000
     ? epoch
     : 0;
 }
@@ -316,7 +319,10 @@ function tabIdentity(path: string, options: PathIdentityOptions): string {
   return identityKey(path, options);
 }
 
-function unionNames(left: readonly string[] | undefined, right: readonly string[] | undefined): string[] {
+function unionNames(
+  left: readonly string[] | undefined,
+  right: readonly string[] | undefined,
+): string[] {
   const out: string[] = [];
   const seen = new Set<string>();
   for (const name of [...(left ?? []), ...(right ?? [])]) {
@@ -364,8 +370,7 @@ export function coalescePersistedWorkspace(
     if (id) existingById.set(id, tab);
   }
 
-  const shrunkWithoutAuthority =
-    !epochAdvanced && incoming.tabs.length < existing.tabs.length;
+  const shrunkWithoutAuthority = !epochAdvanced && incoming.tabs.length < existing.tabs.length;
 
   const merged: PersistedTab[] = [];
   const seen = new Set<string>();
@@ -376,8 +381,8 @@ export function coalescePersistedWorkspace(
     seen.add(id);
     const group = epochAdvanced ? tab.group : (tab.group ?? prior?.group);
     const color = epochAdvanced
-      ? normalizeTabColor(tab.color) ?? undefined
-      : normalizeTabColor(tab.color) ?? normalizeTabColor(prior?.color) ?? undefined;
+      ? (normalizeTabColor(tab.color) ?? undefined)
+      : (normalizeTabColor(tab.color) ?? normalizeTabColor(prior?.color) ?? undefined);
     const next: PersistedTab = { ...tab, group };
     if (color) next.color = color;
     else delete next.color;
@@ -400,11 +405,16 @@ export function coalescePersistedWorkspace(
     }
   }
 
-  const activePath = merged.some((tab) => tabIdentity(tab.path, options) === tabIdentity(incoming.activePath ?? "", options))
+  const activePath = merged.some(
+    (tab) => tabIdentity(tab.path, options) === tabIdentity(incoming.activePath ?? "", options),
+  )
     ? incoming.activePath
-    : merged.some((tab) => tabIdentity(tab.path, options) === tabIdentity(existing.activePath ?? "", options))
+    : merged.some(
+          (tab) =>
+            tabIdentity(tab.path, options) === tabIdentity(existing.activePath ?? "", options),
+        )
       ? existing.activePath
-      : merged[0]?.path ?? null;
+      : (merged[0]?.path ?? null);
 
   const forgotTab = existing.tabs.some((tab) => {
     const id = tabIdentity(tab.path, options);
@@ -420,7 +430,10 @@ export function coalescePersistedWorkspace(
   const groupColors = retainLiveGroupColors(
     epochAdvanced
       ? readGroupColors(incoming.groupColors)
-      : overlayGroupColors(readGroupColors(existing.groupColors), readGroupColors(incoming.groupColors)),
+      : overlayGroupColors(
+          readGroupColors(existing.groupColors),
+          readGroupColors(incoming.groupColors),
+        ),
     liveGroups,
   );
 
@@ -474,7 +487,11 @@ export function loadPersistedWorkspace(
   const backup = readStoredWorkspace(storage, STORAGE_KEY_WORKSPACE_BACKUP, options);
   if (backup) return backup;
 
-  const recents = sanitizePathList(readJsonValue(storage.getItem(STORAGE_KEY_RECENT)), options, MAX_RECENT_REPOS);
+  const recents = sanitizePathList(
+    readJsonValue(storage.getItem(STORAGE_KEY_RECENT)),
+    options,
+    MAX_RECENT_REPOS,
+  );
   const last = normalizeRepoPath(storage.getItem(STORAGE_KEY_LAST_PATH) ?? "");
   const tabs: PersistedTab[] = last
     ? [{ path: last, pinned: false, viewTab: "work", searchQuery: "", selectedBranch: null }]
@@ -484,7 +501,12 @@ export function loadPersistedWorkspace(
     epoch: 0,
     tabs,
     activePath: last,
-    recents: last ? [last, ...recents.filter((path) => identityKey(path, options) !== identityKey(last, options))] : recents,
+    recents: last
+      ? [
+          last,
+          ...recents.filter((path) => identityKey(path, options) !== identityKey(last, options)),
+        ]
+      : recents,
     lastClosed: [],
     collapsedGroups: [],
     groupColors: [],
@@ -586,7 +608,10 @@ export function workspaceToPersisted(
   };
 }
 
-function sanitizePersisted(raw: Record<string, unknown>, options: PathIdentityOptions): PersistedWorkspace {
+function sanitizePersisted(
+  raw: Record<string, unknown>,
+  options: PathIdentityOptions,
+): PersistedWorkspace {
   const tabs: PersistedTab[] = [];
   const seen = new Set<string>();
   const incoming = Array.isArray(raw.tabs) ? raw.tabs : [];
@@ -624,12 +649,14 @@ function sanitizePersisted(raw: Record<string, unknown>, options: PathIdentityOp
   const recents = sanitizePathList(raw.recents, options, MAX_RECENT_REPOS);
   const lastClosed = sanitizePathList(raw.lastClosed, options, MAX_LAST_CLOSED);
   const activePath = normalizeRepoPath(typeof raw.activePath === "string" ? raw.activePath : "");
-  const activeExists = activePath && tabs.some((tab) => identityKey(tab.path, options) === identityKey(activePath, options));
+  const activeExists =
+    activePath &&
+    tabs.some((tab) => identityKey(tab.path, options) === identityKey(activePath, options));
   return {
     version: WORKSPACE_VERSION,
     epoch: workspaceEpoch(raw),
     tabs,
-    activePath: activeExists ? activePath : tabs[0]?.path ?? null,
+    activePath: activeExists ? activePath : (tabs[0]?.path ?? null),
     recents,
     lastClosed,
     collapsedGroups: sanitizeGroupList(raw.collapsedGroups),
@@ -665,7 +692,10 @@ function readGroupColors(raw: unknown): GroupColor[] {
 }
 
 /** Incoming names replace; groups the incoming list forgot stay. */
-function overlayGroupColors(base: readonly GroupColor[], incoming: readonly GroupColor[]): GroupColor[] {
+function overlayGroupColors(
+  base: readonly GroupColor[],
+  incoming: readonly GroupColor[],
+): GroupColor[] {
   const incomingByGroup = new Map(incoming.map((entry) => [entry.group, entry]));
   const out: GroupColor[] = [];
   const seen = new Set<string>();
@@ -682,7 +712,10 @@ function overlayGroupColors(base: readonly GroupColor[], incoming: readonly Grou
   return out;
 }
 
-function retainLiveGroupColors(colors: readonly GroupColor[], live: ReadonlySet<string>): GroupColor[] {
+function retainLiveGroupColors(
+  colors: readonly GroupColor[],
+  live: ReadonlySet<string>,
+): GroupColor[] {
   return colors.filter((entry) => live.has(entry.group));
 }
 

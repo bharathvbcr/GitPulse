@@ -12,14 +12,36 @@
    */
   import { onDestroy, untrack } from "svelte";
   import { Send, CheckCircle2, AlertCircle, LoaderCircle } from "@lucide/svelte";
-  import { getTaskRun, newID, previewAgentMessage, sendAgentMessage, WorkbenchError, type AgentSendPreview, type AttentionSignal } from "../workbench/client";
+  import {
+    getTaskRun,
+    newID,
+    previewAgentMessage,
+    sendAgentMessage,
+    WorkbenchError,
+    type AgentSendPreview,
+    type AttentionSignal,
+  } from "../workbench/client";
   import { describeError, describeFailure } from "../ui/copy/describeFailure";
-  import { AGENT_NOTE_MAX_CHARS, composeAgentMessage, confirmLabel, describeResume, describeSend, messageProblem, routeTitle, unknownOutcome } from "../workbench/sendToAgent";
+  import {
+    AGENT_NOTE_MAX_CHARS,
+    composeAgentMessage,
+    confirmLabel,
+    describeResume,
+    describeSend,
+    messageProblem,
+    routeTitle,
+    unknownOutcome,
+  } from "../workbench/sendToAgent";
   import { resumeTaskConversation } from "../workbench/taskTerminal";
   import { shortcutTextLabel } from "../ui/platformCopy";
   import { hostPlatform } from "../stores/platformStore";
 
-  let { runId, taskTitle, signal, label = "Send to agent" }: {
+  let {
+    runId,
+    taskTitle,
+    signal,
+    label = "Send to agent",
+  }: {
     /** The attempt whose agent hears it. */
     runId: string;
     /** The task's title, for a resumed conversation's tab. Read from the attempt when absent. */
@@ -96,11 +118,15 @@
     try {
       const next = await previewAgentMessage(runId, forText, id);
       if (disposed || ticket !== generation) return;
-      preview = next; previewedText = forText; previewError = "";
+      preview = next;
+      previewedText = forText;
+      previewError = "";
     } catch (cause) {
       if (disposed || ticket !== generation) return;
       // A route that could not be asked for is not a route. Nothing is offered.
-      preview = null; previewedText = null; previewError = failure("check", "where this would go", cause);
+      preview = null;
+      previewedText = null;
+      previewError = failure("check", "where this would go", cause);
     } finally {
       if (!disposed && ticket === generation) checking = false;
     }
@@ -108,22 +134,46 @@
 
   $effect(() => {
     if (!open) return;
-    const forText = text, id = requestId;
+    const forText = text,
+      id = requestId;
     if (timer) clearTimeout(timer);
     timer = null;
     if (messageProblem(forText)) {
       // Unsendable text is not asked about; the problem is on screen.
-      untrack(() => { generation += 1; checking = false; preview = null; previewedText = null; previewError = ""; });
+      untrack(() => {
+        generation += 1;
+        checking = false;
+        preview = null;
+        previewedText = null;
+        previewError = "";
+      });
       return;
     }
-    timer = setTimeout(() => { timer = null; void ask(forText, id); }, PREVIEW_DELAY_MS);
-    return () => { if (timer) clearTimeout(timer); timer = null; };
+    timer = setTimeout(() => {
+      timer = null;
+      void ask(forText, id);
+    }, PREVIEW_DELAY_MS);
+    return () => {
+      if (timer) clearTimeout(timer);
+      timer = null;
+    };
   });
-  onDestroy(() => { disposed = true; generation += 1; if (timer) clearTimeout(timer); });
+  onDestroy(() => {
+    disposed = true;
+    generation += 1;
+    if (timer) clearTimeout(timer);
+  });
 
   function toggle() {
     open = !open;
-    if (!open) { outcome = null; done = false; closed = false; askAgain = false; maybeDelivered = false; requestId = newID(); }
+    if (!open) {
+      outcome = null;
+      done = false;
+      closed = false;
+      askAgain = false;
+      maybeDelivered = false;
+      requestId = newID();
+    }
   }
   function edited() {
     // New text is a new message: a request id that carried other text would be refused.
@@ -135,16 +185,33 @@
   }
 
   async function send() {
-    if (!preview || preview.route === "unavailable" || !settled || problem || sending || done || closed) return;
-    const route = preview.route, sentText = text, id = requestId, retried = askAgain;
-    sending = true; outcome = null;
+    if (
+      !preview ||
+      preview.route === "unavailable" ||
+      !settled ||
+      problem ||
+      sending ||
+      done ||
+      closed
+    )
+      return;
+    const route = preview.route,
+      sentText = text,
+      id = requestId,
+      retried = askAgain;
+    sending = true;
+    outcome = null;
     try {
       const result = await sendAgentMessage(runId, sentText, id, route);
       if (disposed) return;
       if (result.route === "resume" && result.action === "open_resume") {
         const title = taskTitle ?? (await getTaskRun(runId)).task_title;
         const resumed = await resumeTaskConversation(
-          { id: runId, task_title: title, ...(result.resumeProvider ? { provider: result.resumeProvider } : {}) },
+          {
+            id: runId,
+            task_title: title,
+            ...(result.resumeProvider ? { provider: result.resumeProvider } : {}),
+          },
           "background",
           sentText,
         );
@@ -152,7 +219,10 @@
         if (resumed.outcome === "unavailable") {
           outcome = { tone: "error", text: `Nothing was sent. ${resumed.reason}` };
         } else {
-          outcome = { tone: "note", text: describeResume(resumed.outcome === "queued" ? "queued" : "started") };
+          outcome = {
+            tone: "note",
+            text: describeResume(resumed.outcome === "queued" ? "queued" : "started"),
+          };
           done = true;
         }
       } else {
@@ -175,7 +245,10 @@
         outcome = { tone: "error", text: describeError(cause, "send-to-agent") };
         void ask(sentText, id);
       } else {
-        outcome = { tone: "error", text: `${failure("confirm", "the send", cause)} Press Confirm again to try the same message. It is not sent twice.` };
+        outcome = {
+          tone: "error",
+          text: `${failure("confirm", "the send", cause)} Press Confirm again to try the same message. It is not sent twice.`,
+        };
         // A managed follow-up gives up after MANAGED_CONTINUE_TIMEOUT (65 s) but
         // Manvi may have written it by then, so "not confirmed" is not "not sent":
         // editing the note must warn that the new text is sent in addition.

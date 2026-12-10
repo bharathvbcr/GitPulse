@@ -6,31 +6,77 @@
   import Skeleton from "./Skeleton.svelte";
   import { cardScale, cardScaleOut } from "../ui/transitions";
   import { LAYERS } from "../ui/layers";
-  import { automaticQueueCount, automaticUpdates, enhancementConfiguration, explainError, getAutomation, newID, putAutomation, wakeAutomatic, watchAutomatic, WorkbenchError, type AutomationSettings } from "../workbench/client";
+  import {
+    automaticQueueCount,
+    automaticUpdates,
+    enhancementConfiguration,
+    explainError,
+    getAutomation,
+    newID,
+    putAutomation,
+    wakeAutomatic,
+    watchAutomatic,
+    WorkbenchError,
+    type AutomationSettings,
+  } from "../workbench/client";
   import { bindForegroundChanges, readBackgroundDocument } from "../runtime/foreground";
 
   let { active = true, compact = false }: { active?: boolean; compact?: boolean } = $props();
-  let opened = $state(false), loading = $state(false), saving = $state(false), visible = $state(!readBackgroundDocument());
-  let settings = $state<AutomationSettings | null>(null), error = $state(""), note = $state("");
-  let enabled = $state(true), override = $state(false), provider = $state(""), model = $state("");
-  let configured = $state(""), queued = $state<number | null>(null);
+  let opened = $state(false),
+    loading = $state(false),
+    saving = $state(false),
+    visible = $state(!readBackgroundDocument());
+  let settings = $state<AutomationSettings | null>(null),
+    error = $state(""),
+    note = $state("");
+  let enabled = $state(true),
+    override = $state(false),
+    provider = $state(""),
+    model = $state("");
+  let configured = $state(""),
+    queued = $state<number | null>(null);
   let pending = $state<Record<string, unknown> | null>(null);
   let disposed = false;
   let container: HTMLElement | undefined = $state();
   let trigger: HTMLButtonElement | undefined = $state();
   const settingsID = `task-automation-${newID()}`;
-  const labels = { not_started: "Not started", checking: "Checking saved work", idle: "Idle", disabled: "Off", waiting: "Waiting", generating: "Generating a suggestion", stopping: "Stopping", paused: "Needs attention", stopped: "Stopped" };
+  const labels = {
+    not_started: "Not started",
+    checking: "Checking saved work",
+    idle: "Idle",
+    disabled: "Off",
+    waiting: "Waiting",
+    generating: "Generating a suggestion",
+    stopping: "Stopping",
+    paused: "Needs attention",
+    stopped: "Stopped",
+  };
   const status = $derived($automaticUpdates.status);
 
   onMount(() => {
-    const update = () => { visible = !readBackgroundDocument(); };
-    const unbindForeground = bindForegroundChanges(document, typeof window === "undefined" ? null : window, update);
+    const update = () => {
+      visible = !readBackgroundDocument();
+    };
+    const unbindForeground = bindForegroundChanges(
+      document,
+      typeof window === "undefined" ? null : window,
+      update,
+    );
     const outside = (event: PointerEvent) => {
-      if (compact && active && opened && event.target instanceof Node && !container?.contains(event.target)) dismiss(false);
+      if (
+        compact &&
+        active &&
+        opened &&
+        event.target instanceof Node &&
+        !container?.contains(event.target)
+      )
+        dismiss(false);
     };
     const onEscape = (event: KeyboardEvent) => {
       if (compact && active && opened && event.key === "Escape" && !pending && !saving) {
-        event.preventDefault(); event.stopPropagation(); dismiss(true);
+        event.preventDefault();
+        event.stopPropagation();
+        dismiss(true);
       }
     };
     document.addEventListener("pointerdown", outside);
@@ -42,46 +88,92 @@
       document.removeEventListener("keydown", onEscape, true);
     };
   });
-  $effect(() => { if (active) void wakeAutomatic(); });
-  $effect(() => { if (active && visible) return watchAutomatic(); });
+  $effect(() => {
+    if (active) void wakeAutomatic();
+  });
+  $effect(() => {
+    if (active && visible) return watchAutomatic();
+  });
   async function queueCount() {
-    try { const count = await automaticQueueCount(); if (!disposed) queued = count; }
-    catch (cause) { if (!disposed) { queued = null; error = explainError(cause); } }
+    try {
+      const count = await automaticQueueCount();
+      if (!disposed) queued = count;
+    } catch (cause) {
+      if (!disposed) {
+        queued = null;
+        error = explainError(cause);
+      }
+    }
   }
   async function load() {
     if (loading || saving || pending) return;
-    loading = true; error = "";
+    loading = true;
+    error = "";
     try {
       const saved = await getAutomation();
       if (disposed) return;
-      settings = saved; enabled = saved.enabled; override = saved.provider !== null;
-      provider = saved.provider ?? ""; model = saved.model ?? "";
+      settings = saved;
+      enabled = saved.enabled;
+      override = saved.provider !== null;
+      provider = saved.provider ?? "";
+      model = saved.model ?? "";
       await queueCount();
       try {
         const selection = await enhancementConfiguration();
-        if (!disposed) configured = selection.model ? `${selection.provider} / ${selection.model}` : "No model selected in Manvi";
-      } catch (cause) { if (!disposed) configured = `Manvi selection unavailable: ${explainError(cause)}`; }
-    } catch (cause) { if (!disposed) error = explainError(cause); }
-    finally { if (!disposed) loading = false; }
+        if (!disposed)
+          configured = selection.model
+            ? `${selection.provider} / ${selection.model}`
+            : "No model selected in Manvi";
+      } catch (cause) {
+        if (!disposed) configured = `Manvi selection unavailable: ${explainError(cause)}`;
+      }
+    } catch (cause) {
+      if (!disposed) error = explainError(cause);
+    } finally {
+      if (!disposed) loading = false;
+    }
   }
   async function save(stop = false) {
     if (!settings || saving) return;
-    if (!pending) pending = { id: "profile", request_id: newID(), expected_revision: settings.revision,
-      enabled: stop ? false : enabled, provider: stop ? settings.provider : override ? provider.trim() : null, model: stop ? settings.model : override ? model.trim() : null };
-    saving = true; error = ""; note = "";
+    if (!pending)
+      pending = {
+        id: "profile",
+        request_id: newID(),
+        expected_revision: settings.revision,
+        enabled: stop ? false : enabled,
+        provider: stop ? settings.provider : override ? provider.trim() : null,
+        model: stop ? settings.model : override ? model.trim() : null,
+      };
+    saving = true;
+    error = "";
+    note = "";
     try {
       const saved = await putAutomation(pending);
       if (disposed) return;
-      pending = null; settings = saved; enabled = saved.enabled;
-      note = saved.enabled ? "Automatic suggestions are enabled for future text saves. Suggestions require your acceptance." : "Automatic suggestions are off. Queued work was cleared; running work must acknowledge cancellation.";
+      pending = null;
+      settings = saved;
+      enabled = saved.enabled;
+      note = saved.enabled
+        ? "Automatic suggestions are enabled for future text saves. Suggestions require your acceptance."
+        : "Automatic suggestions are off. Queued work was cleared; running work must acknowledge cancellation.";
       await queueCount();
     } catch (cause) {
       if (disposed) return;
       error = explainError(cause);
-      if (cause instanceof WorkbenchError && !["transport_error", "worker_error", "store_error", "protocol_error"].includes(cause.code)) pending = null;
-    } finally { if (!disposed) saving = false; }
+      if (
+        cause instanceof WorkbenchError &&
+        !["transport_error", "worker_error", "store_error", "protocol_error"].includes(cause.code)
+      )
+        pending = null;
+    } finally {
+      if (!disposed) saving = false;
+    }
   }
-  function toggle() { if (pending || saving) return; opened = !opened; if (opened) void load(); }
+  function toggle() {
+    if (pending || saving) return;
+    opened = !opened;
+    if (opened) void load();
+  }
   function dismiss(restoreFocus: boolean) {
     if (pending || saving) return;
     opened = false;

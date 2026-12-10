@@ -19,7 +19,14 @@ function listing(rows: Array<[string, string]>): string {
 
 describe("parseCodesignIdentities", () => {
   it("reads every numbered identity and nothing else", () => {
-    expect(parseCodesignIdentities(listing([[HASH_A, DEV], [HASH_B, DEVID]]))).toEqual([
+    expect(
+      parseCodesignIdentities(
+        listing([
+          [HASH_A, DEV],
+          [HASH_B, DEVID],
+        ]),
+      ),
+    ).toEqual([
       { hash: HASH_A, name: DEV },
       { hash: HASH_B, name: DEVID },
     ]);
@@ -30,17 +37,29 @@ describe("parseCodesignIdentities", () => {
 
 describe("chooseSigningIdentity", () => {
   it("prefers Developer ID over Apple Development and ignores other kinds", () => {
-    expect(chooseSigningIdentity([{ hash: HASH_A, name: DEV }, { hash: HASH_B, name: DEVID }])).toEqual({
+    expect(
+      chooseSigningIdentity([
+        { hash: HASH_A, name: DEV },
+        { hash: HASH_B, name: DEVID },
+      ]),
+    ).toEqual({
       value: DEVID,
       name: DEVID,
     });
     expect(chooseSigningIdentity([{ hash: HASH_A, name: DEV }])).toEqual({ value: DEV, name: DEV });
-    expect(chooseSigningIdentity([{ hash: HASH_A, name: "Apple Distribution: X (AB12CD34EF)" }])).toBeNull();
+    expect(
+      chooseSigningIdentity([{ hash: HASH_A, name: "Apple Distribution: X (AB12CD34EF)" }]),
+    ).toBeNull();
     expect(chooseSigningIdentity([])).toBeNull();
   });
 
   it("names a shared certificate name by hash, which codesign cannot resolve by name", () => {
-    expect(chooseSigningIdentity([{ hash: HASH_A, name: DEV }, { hash: HASH_B, name: DEV }])).toEqual({
+    expect(
+      chooseSigningIdentity([
+        { hash: HASH_A, name: DEV },
+        { hash: HASH_B, name: DEV },
+      ]),
+    ).toEqual({
       value: HASH_A,
       name: DEV,
     });
@@ -52,7 +71,14 @@ describe("isSigningBuild", () => {
     expect(isSigningBuild(["build"])).toBe(true);
     expect(isSigningBuild(["build", "--bundles", "app"])).toBe(true);
     expect(isSigningBuild(["bundle"])).toBe(true);
-    for (const args of [["dev"], [], ["build", "--help"], ["build", "--no-sign"], ["build", "--no-bundle"], ["info"]]) {
+    for (const args of [
+      ["dev"],
+      [],
+      ["build", "--help"],
+      ["build", "--no-sign"],
+      ["build", "--no-bundle"],
+      ["info"],
+    ]) {
       expect(isSigningBuild(args)).toBe(false);
     }
   });
@@ -97,9 +123,9 @@ describe("applySigningIdentity", () => {
 
   it("says the build is ad-hoc when no identity exists or the keychain cannot be read", () => {
     const empty: NodeJS.ProcessEnv = {};
-    expect(applySigningIdentity({ args: ["build"], env: empty, platform: "darwin", find: () => [] })).toContain(
-      "signed ad-hoc",
-    );
+    expect(
+      applySigningIdentity({ args: ["build"], env: empty, platform: "darwin", find: () => [] }),
+    ).toContain("signed ad-hoc");
     expect(empty.APPLE_SIGNING_IDENTITY).toBeUndefined();
 
     const failed: NodeJS.ProcessEnv = {};

@@ -5,32 +5,56 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { attachScrollGuard, scrollFeelOptions, type ScrollGuardTerminal } from "./scrollFeel";
 
 const require = createRequire(import.meta.url);
-const { Terminal } = require("@xterm/xterm") as { Terminal: new (options: Record<string, unknown>) => XtermLike };
+const { Terminal } = require("@xterm/xterm") as {
+  Terminal: new (options: Record<string, unknown>) => XtermLike;
+};
 
 interface XtermLike extends Omit<ScrollGuardTerminal, "element"> {
   write(data: string, callback: () => void): void;
   dispose(): void;
-  _core: { optionsService: { onOptionChange(listener: (key: string) => void): { dispose(): void } } };
+  _core: {
+    optionsService: { onOptionChange(listener: (key: string) => void): { dispose(): void } };
+  };
 }
 
 const lines = (count: number) => Array.from({ length: count }, (_, i) => `line ${i}\r\n`).join("");
-const write = (term: XtermLike, data: string) => new Promise<void>((resolve) => term.write(data, resolve));
+const write = (term: XtermLike, data: string) =>
+  new Promise<void>((resolve) => term.write(data, resolve));
 
 /** The guard's view of a real terminal, with a fake element standing in for the DOM node xterm has not opened. */
 const asGuarded = (term: XtermLike, element: HTMLElement): ScrollGuardTerminal => ({
   element,
   options: term.options,
   buffer: term.buffer,
-  get modes() { return term.modes; },
+  get modes() {
+    return term.modes;
+  },
   scrollLines: (amount) => term.scrollLines(amount),
 });
 
-function wheel(init: { deltaY: number; deltaX?: number; ctrlKey?: boolean; metaKey?: boolean; wheelDeltaY?: number }): WheelEvent {
-  return Object.assign(new Event("wheel"), { deltaX: 0, ctrlKey: false, metaKey: false, ...init }) as unknown as WheelEvent;
+function wheel(init: {
+  deltaY: number;
+  deltaX?: number;
+  ctrlKey?: boolean;
+  metaKey?: boolean;
+  wheelDeltaY?: number;
+}): WheelEvent {
+  return Object.assign(new Event("wheel"), {
+    deltaX: 0,
+    ctrlKey: false,
+    metaKey: false,
+    ...init,
+  }) as unknown as WheelEvent;
 }
 
 async function guarded(scrollback = 500, rows = 10) {
-  const term = new Terminal({ cols: 40, rows, scrollback, allowProposedApi: true, smoothScrollDuration: 150 });
+  const term = new Terminal({
+    cols: 40,
+    rows,
+    scrollback,
+    allowProposedApi: true,
+    smoothScrollDuration: 150,
+  });
   const element = new EventTarget() as unknown as HTMLElement;
   await write(term, lines(100));
   const detach = attachScrollGuard(asGuarded(term, element));
@@ -115,8 +139,13 @@ describe("guard edge cases (real xterm)", () => {
     const options: { smoothScrollDuration?: number } = { smoothScrollDuration: 150 };
     const element = new EventTarget() as unknown as HTMLElement;
     attachScrollGuard({
-      element, options, modes: { mouseTrackingMode: "none" }, buffer: { active: { viewportY: 5, baseY: 5, type: "normal" } },
-      scrollLines: () => { throw new Error("boom"); },
+      element,
+      options,
+      modes: { mouseTrackingMode: "none" },
+      buffer: { active: { viewportY: 5, baseY: 5, type: "normal" } },
+      scrollLines: () => {
+        throw new Error("boom");
+      },
     });
     // dispatchEvent reports listener exceptions asynchronously; call through a listener spy instead.
     const seen: unknown[] = [];
@@ -157,7 +186,9 @@ describe("guard edge cases (real xterm)", () => {
 
     const finger = await guarded();
     const fingerFired: string[] = [];
-    const fingerSub = finger.term._core.optionsService.onOptionChange((key) => fingerFired.push(key));
+    const fingerSub = finger.term._core.optionsService.onOptionChange((key) =>
+      fingerFired.push(key),
+    );
     for (let i = 0; i < 20; i += 1) finger.send(wheel({ deltaY: -12.5, wheelDeltaY: 37.5 }));
     // The first non-notch event takes the glide off once; no row moved, nothing else was written.
     expect(fingerFired).toEqual(["smoothScrollDuration"]);
@@ -167,7 +198,10 @@ describe("guard edge cases (real xterm)", () => {
   });
 
   it("prefers-reduced-motion must turn the glide off", () => {
-    vi.stubGlobal("matchMedia", (query: string) => ({ matches: query.includes("prefers-reduced-motion"), media: query }));
+    vi.stubGlobal("matchMedia", (query: string) => ({
+      matches: query.includes("prefers-reduced-motion"),
+      media: query,
+    }));
     expect(scrollFeelOptions().smoothScrollDuration).toBe(0);
   });
 });

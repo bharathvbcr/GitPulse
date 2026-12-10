@@ -23,7 +23,12 @@
   import { backdropFade, backdropFadeOut, cardScale, cardScaleOut } from "../ui/transitions";
   import { explainError, mergeTasks, type MergeResult, type TaskCard } from "../workbench/client";
 
-  let { cards, repositoryId, onClose, onMerged }: {
+  let {
+    cards,
+    repositoryId,
+    onClose,
+    onMerged,
+  }: {
     cards: TaskCard[];
     repositoryId: string;
     onClose: () => void;
@@ -34,29 +39,47 @@
   // The selection is fixed while the dialog is open; the first card is only the starting choice.
   let keep = $state(untrack(() => cards[0]?.id ?? ""));
   let reason = $state("");
-  let busy = $state(false), error = $state(""), result = $state<MergeResult | null>(null);
+  let busy = $state(false),
+    error = $state(""),
+    result = $state<MergeResult | null>(null);
   let cancelButton: HTMLButtonElement;
   const target = $derived(cards.find((card) => card.id === keep));
   const sources = $derived(cards.filter((card) => card.id !== keep));
-  const ready = $derived(!busy && result === null && target !== undefined && sources.length > 0 && reason.trim().length > 0);
+  const ready = $derived(
+    !busy &&
+      result === null &&
+      target !== undefined &&
+      sources.length > 0 &&
+      reason.trim().length > 0,
+  );
 
-  onMount(() => { void tick().then(() => cancelButton?.focus()); });
+  onMount(() => {
+    void tick().then(() => cancelButton?.focus());
+  });
 
   async function run() {
     if (!ready || !target) return;
-    busy = true; error = "";
+    busy = true;
+    error = "";
     try {
       result = await mergeTasks(repositoryId, target, sources, reason.trim());
       if (result.outcome !== "unchanged") onMerged(result);
     } catch (cause) {
       // A refusal writes nothing; the board is as it was.
       error = explainError(cause);
-    } finally { busy = false; }
+    } finally {
+      busy = false;
+    }
   }
-  function close() { if (!busy) onClose(); }
+  function close() {
+    if (!busy) onClose();
+  }
   function key(event: KeyboardEvent) {
     event.stopPropagation();
-    if (event.key === "Escape") { event.preventDefault(); close(); }
+    if (event.key === "Escape") {
+      event.preventDefault();
+      close();
+    }
   }
 </script>
 

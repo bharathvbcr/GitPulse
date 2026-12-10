@@ -18,7 +18,11 @@ import { sameRepo, type PathIdentityOptions } from "./paths";
 
 const OPTIONS: PathIdentityOptions = { caseInsensitive: false };
 
-function buildHarness(paths: readonly { path: string; group?: string | null }[], terminalCounts: Record<string, number> = {}, invokeImpl?: (command: string, args?: unknown) => Promise<unknown>) {
+function buildHarness(
+  paths: readonly { path: string; group?: string | null }[],
+  terminalCounts: Record<string, number> = {},
+  invokeImpl?: (command: string, args?: unknown) => Promise<unknown>,
+) {
   let internal: InternalState = {
     workspace: emptyWorkspace(),
     sessions: {},
@@ -204,10 +208,7 @@ describe("createTabActions", () => {
 
   it("cancels close routes when terminal-loss confirmation is declined", async () => {
     askConfirmMock.mockResolvedValueOnce(false);
-    const h = buildHarness(
-      [{ path: "/repo/a" }, { path: "/repo/b" }],
-      { "/repo/a": 2 },
-    );
+    const h = buildHarness([{ path: "/repo/a" }, { path: "/repo/b" }], { "/repo/a": 2 });
     const firstId = h.getInternal().workspace.tabs[0].id;
 
     await h.actions.closeTab(firstId);
@@ -219,11 +220,7 @@ describe("createTabActions", () => {
   });
 
   it("converges closeOtherTabs, closeTabsToTheRight, and closeGroup through retireClosedTabs", async () => {
-    const h1 = buildHarness([
-      { path: "/repo/a" },
-      { path: "/repo/b" },
-      { path: "/repo/c" },
-    ]);
+    const h1 = buildHarness([{ path: "/repo/a" }, { path: "/repo/b" }, { path: "/repo/c" }]);
     const keepId = h1.getInternal().workspace.tabs[1].id;
     await h1.actions.closeOtherTabs(keepId);
     expect(h1.getInternal().workspace.tabs.map((t) => t.path)).toEqual(["/repo/b"]);
@@ -231,11 +228,7 @@ describe("createTabActions", () => {
     expect(h1.unwatch).toHaveBeenCalledWith("/repo/a");
     expect(h1.unwatch).toHaveBeenCalledWith("/repo/c");
 
-    const h2 = buildHarness([
-      { path: "/repo/a" },
-      { path: "/repo/b" },
-      { path: "/repo/c" },
-    ]);
+    const h2 = buildHarness([{ path: "/repo/a" }, { path: "/repo/b" }, { path: "/repo/c" }]);
     await h2.actions.closeTabsToTheRight(h2.getInternal().workspace.tabs[0].id);
     expect(h2.getInternal().workspace.tabs.map((t) => t.path)).toEqual(["/repo/a"]);
     expect(h2.unwatch).toHaveBeenCalledWith("/repo/b");
@@ -265,7 +258,10 @@ describe("createTabActions", () => {
     ): Promise<void> {
       let answerDialog: (yes: boolean) => void = () => {};
       askConfirmMock.mockImplementationOnce(
-        () => new Promise<boolean>((resolve) => { answerDialog = resolve; }),
+        () =>
+          new Promise<boolean>((resolve) => {
+            answerDialog = resolve;
+          }),
       );
       const closing = close();
       await Promise.resolve();
@@ -284,14 +280,19 @@ describe("createTabActions", () => {
         expect(h.evict, `${path} left with its graph cache`).toHaveBeenCalledWith(path);
       }
       expect(Object.keys(h.getInternal().sessions).sort()).toEqual(
-        h.getInternal().workspace.tabs.map((tab) => tab.id).sort(),
+        h
+          .getInternal()
+          .workspace.tabs.map((tab) => tab.id)
+          .sort(),
       );
     }
 
     const EVER = ["/repo/a", "/repo/b", "/repo/c", "/repo/new"];
 
     it("closeOtherTabs closes only the tabs the dialog listed and releases each", async () => {
-      const h = buildHarness([{ path: "/repo/a" }, { path: "/repo/b" }, { path: "/repo/c" }], { "/repo/b": 1 });
+      const h = buildHarness([{ path: "/repo/a" }, { path: "/repo/b" }, { path: "/repo/c" }], {
+        "/repo/b": 1,
+      });
       const keepId = h.getInternal().workspace.tabs[0].id;
       await closeWithTabOpenedBehindDialog(h, () => h.actions.closeOtherTabs(keepId), true);
       expect(h.getInternal().workspace.tabs.map((t) => t.path)).toEqual(["/repo/a", "/repo/new"]);
@@ -300,7 +301,9 @@ describe("createTabActions", () => {
     });
 
     it("closeTabsToTheRight closes only the tabs the dialog listed and releases each", async () => {
-      const h = buildHarness([{ path: "/repo/a" }, { path: "/repo/b" }, { path: "/repo/c" }], { "/repo/c": 1 });
+      const h = buildHarness([{ path: "/repo/a" }, { path: "/repo/b" }, { path: "/repo/c" }], {
+        "/repo/c": 1,
+      });
       const anchorId = h.getInternal().workspace.tabs[0].id;
       await closeWithTabOpenedBehindDialog(h, () => h.actions.closeTabsToTheRight(anchorId), true);
       expect(h.getInternal().workspace.tabs.map((t) => t.path)).toEqual(["/repo/a", "/repo/new"]);
@@ -313,13 +316,18 @@ describe("createTabActions", () => {
         [{ path: "/repo/a", group: "grp" }, { path: "/repo/b", group: "grp" }, { path: "/repo/c" }],
         { "/repo/a": 1 },
       );
-      await closeWithTabOpenedBehindDialog(h, () => h.actions.closeGroup("grp"), true, { group: "grp" });
+      await closeWithTabOpenedBehindDialog(h, () => h.actions.closeGroup("grp"), true, {
+        group: "grp",
+      });
       expect(h.getInternal().workspace.tabs.map((t) => t.path)).toEqual(["/repo/c", "/repo/new"]);
       expectNoTabLeftUnreleased(h, EVER);
     });
 
     it("asks nothing and closes nothing for a tab id that is not open", async () => {
-      const h = buildHarness([{ path: "/repo/a" }, { path: "/repo/b" }], { "/repo/a": 1, "/repo/b": 1 });
+      const h = buildHarness([{ path: "/repo/a" }, { path: "/repo/b" }], {
+        "/repo/a": 1,
+        "/repo/b": 1,
+      });
       await h.actions.closeOtherTabs("no-such-tab");
       await h.actions.closeTabsToTheRight("no-such-tab");
       expect(askConfirmMock).not.toHaveBeenCalled();
@@ -327,21 +335,31 @@ describe("createTabActions", () => {
     });
 
     it("closes nothing when the dialog is declined", async () => {
-      const h = buildHarness([{ path: "/repo/a" }, { path: "/repo/b" }, { path: "/repo/c" }], { "/repo/b": 1 });
+      const h = buildHarness([{ path: "/repo/a" }, { path: "/repo/b" }, { path: "/repo/c" }], {
+        "/repo/b": 1,
+      });
       const keepId = h.getInternal().workspace.tabs[0].id;
       await closeWithTabOpenedBehindDialog(h, () => h.actions.closeOtherTabs(keepId), false);
-      expect(h.getInternal().workspace.tabs.map((t) => t.path)).toEqual(
-        ["/repo/a", "/repo/b", "/repo/c", "/repo/new"],
-      );
+      expect(h.getInternal().workspace.tabs.map((t) => t.path)).toEqual([
+        "/repo/a",
+        "/repo/b",
+        "/repo/c",
+        "/repo/new",
+      ]);
       expect(h.unwatch).not.toHaveBeenCalled();
     });
 
     it("skips a tab that was closed behind the dialog and does not close the survivor it was keeping", async () => {
-      const h = buildHarness([{ path: "/repo/a" }, { path: "/repo/b" }, { path: "/repo/c" }], { "/repo/b": 1 });
+      const h = buildHarness([{ path: "/repo/a" }, { path: "/repo/b" }, { path: "/repo/c" }], {
+        "/repo/b": 1,
+      });
       const [aId, bId] = h.getInternal().workspace.tabs.map((t) => t.id);
       let answerDialog: (yes: boolean) => void = () => {};
       askConfirmMock.mockImplementationOnce(
-        () => new Promise<boolean>((resolve) => { answerDialog = resolve; }),
+        () =>
+          new Promise<boolean>((resolve) => {
+            answerDialog = resolve;
+          }),
       );
       const closing = h.actions.closeOtherTabs(aId);
       await Promise.resolve();
@@ -354,11 +372,16 @@ describe("createTabActions", () => {
     });
 
     it("aborts when the tab being kept was closed behind the dialog", async () => {
-      const h = buildHarness([{ path: "/repo/a" }, { path: "/repo/b" }, { path: "/repo/c" }], { "/repo/b": 1 });
+      const h = buildHarness([{ path: "/repo/a" }, { path: "/repo/b" }, { path: "/repo/c" }], {
+        "/repo/b": 1,
+      });
       const [aId] = h.getInternal().workspace.tabs.map((t) => t.id);
       let answerDialog: (yes: boolean) => void = () => {};
       askConfirmMock.mockImplementationOnce(
-        () => new Promise<boolean>((resolve) => { answerDialog = resolve; }),
+        () =>
+          new Promise<boolean>((resolve) => {
+            answerDialog = resolve;
+          }),
       );
       const closing = h.actions.closeOtherTabs(aId);
       await Promise.resolve();
@@ -391,7 +414,9 @@ describe("revoking trust says what it does for the repository's scope", () => {
     askConfirmMock.mockResolvedValue(true);
     const id = harness.getInternal().workspace.tabs[0].id;
     await harness.actions.revokeTrust(id);
-    const asked = askConfirmMock.mock.calls as unknown as Array<[{ message: string; confirmLabel: string }]>;
+    const asked = askConfirmMock.mock.calls as unknown as Array<
+      [{ message: string; confirmLabel: string }]
+    >;
     return { calls, ask: asked[0]?.[0] };
   }
 

@@ -1,9 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import {
-  SKELETON_MIN_HOLD_MS,
-  SKELETON_SHOW_DELAY_MS,
-  startSkeletonGate,
-} from "./skeletonGate";
+import { SKELETON_MIN_HOLD_MS, SKELETON_SHOW_DELAY_MS, startSkeletonGate } from "./skeletonGate";
 
 describe("skeleton gate (fake timers)", () => {
   beforeEach(() => {

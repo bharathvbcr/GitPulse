@@ -206,7 +206,9 @@ export function createGraphStaticCache(
 
   function usable(): boolean {
     // Graceful bypass: degenerate graphs or zero-width gutters render direct.
-    return inputs !== null && inputs.dpr > 0 && inputs.cssWidth > 0 && totalRows >= 2 && rowsPerStrip > 0;
+    return (
+      inputs !== null && inputs.dpr > 0 && inputs.cssWidth > 0 && totalRows >= 2 && rowsPerStrip > 0
+    );
   }
 
   function touch(index: number, surface: CachedSurface): CachedSurface {

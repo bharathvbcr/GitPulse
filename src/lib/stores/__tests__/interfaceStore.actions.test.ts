@@ -10,7 +10,15 @@ const snapshot = (over: Partial<TaskViewSnapshot> = {}): TaskViewSnapshot => ({
   order: "priority",
   hiddenColumns: ["done"],
   cardFields: ["repo", "owner"],
-  facet: { priority: "all", kind: "all", owner: "all", label: "all", severity: "all", due: "all", repository: "all" },
+  facet: {
+    priority: "all",
+    kind: "all",
+    owner: "all",
+    label: "all",
+    severity: "all",
+    due: "all",
+    repository: "all",
+  },
   search: "",
   ...over,
 });
@@ -79,14 +87,19 @@ describe("task board preferences", () => {
   it("saves a view under a name, replaces it by that name, applies it, and deletes it", () => {
     let n = 0;
     const newId = () => {
-  n += 1;
-  return `view-${n}`;
-};
+      n += 1;
+      return `view-${n}`;
+    };
     const saved = interfaceStore.saveTaskView("global", "Mine", snapshot(), newId);
     expect(saved.ok).toBe(true);
     expect(get(interfaceStore).taskBoards.global.views.map((v) => v.name)).toEqual(["Mine"]);
 
-    const replaced = interfaceStore.saveTaskView("global", "mine", snapshot({ density: "comfortable" }), newId);
+    const replaced = interfaceStore.saveTaskView(
+      "global",
+      "mine",
+      snapshot({ density: "comfortable" }),
+      newId,
+    );
     expect(replaced.ok && replaced.replaced).toBe(true);
     expect(get(interfaceStore).taskBoards.global.views).toHaveLength(1);
 
@@ -95,8 +108,19 @@ describe("task board preferences", () => {
     expect(get(interfaceStore).taskBoards.global.views).toHaveLength(1);
 
     const view = get(interfaceStore).taskBoards.global.views[0];
-    interfaceStore.applyTaskView({ ...view, layout: "list", density: "compact", hiddenColumns: ["done"], cardFields: ["repo"] });
-    expect(get(interfaceStore)).toMatchObject({ taskLayout: "list", taskDensity: "compact", taskHiddenColumns: ["done"], taskCardFields: ["repo"] });
+    interfaceStore.applyTaskView({
+      ...view,
+      layout: "list",
+      density: "compact",
+      hiddenColumns: ["done"],
+      cardFields: ["repo"],
+    });
+    expect(get(interfaceStore)).toMatchObject({
+      taskLayout: "list",
+      taskDensity: "compact",
+      taskHiddenColumns: ["done"],
+      taskCardFields: ["repo"],
+    });
 
     interfaceStore.deleteTaskView("global", view.id);
     expect(get(interfaceStore).taskBoards.global?.views ?? []).toEqual([]);

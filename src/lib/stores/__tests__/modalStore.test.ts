@@ -59,8 +59,16 @@ describe("modalStore prompts", () => {
   });
 
   it("passes a destructive confirm through so the prompt can use the danger control", async () => {
-    const pending = askConfirm({ title: "Delete tasks?", destructive: true, confirmLabel: "Delete task" });
-    expect(get(promptState)?.options).toMatchObject({ mode: "confirm", destructive: true, confirmLabel: "Delete task" });
+    const pending = askConfirm({
+      title: "Delete tasks?",
+      destructive: true,
+      confirmLabel: "Delete task",
+    });
+    expect(get(promptState)?.options).toMatchObject({
+      mode: "confirm",
+      destructive: true,
+      confirmLabel: "Delete task",
+    });
     completePrompt(true);
     await expect(pending).resolves.toBe(true);
   });
@@ -72,7 +80,12 @@ describe("modalStore prompts", () => {
   });
 
   it("a validator that throws shows its message in the prompt instead of escaping", async () => {
-    const pending = askText({ title: "t", validate: () => { throw new Error("bad validator"); } });
+    const pending = askText({
+      title: "t",
+      validate: () => {
+        throw new Error("bad validator");
+      },
+    });
     expect(() => completePrompt("x")).not.toThrow();
     expect(get(promptError)).toContain("bad validator");
     expect(isPromptOpen()).toBe(true);

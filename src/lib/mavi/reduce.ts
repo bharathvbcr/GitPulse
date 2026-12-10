@@ -112,7 +112,13 @@ function streamOf(s: Scratch, parent: string | null): Stream {
 function scratchOf(state: ThreadState): Scratch {
   let s = scratch.get(state);
   if (!s) {
-    s = { streams: new Map(), summary: null, costBefore: state.costUsd, nextId: state.items.length, turnBase: 0 };
+    s = {
+      streams: new Map(),
+      summary: null,
+      costBefore: state.costUsd,
+      nextId: state.items.length,
+      turnBase: 0,
+    };
     scratch.set(state, s);
   }
   return s;
@@ -123,7 +129,8 @@ const TRIM_CHUNK = 200;
 
 function push(state: ThreadState, item: TimelineItem): void {
   state.items.push(item);
-  if (state.items.length > MAX_ITEMS) state.items.splice(0, state.items.length - MAX_ITEMS + TRIM_CHUNK);
+  if (state.items.length > MAX_ITEMS)
+    state.items.splice(0, state.items.length - MAX_ITEMS + TRIM_CHUNK);
 }
 
 /** A number for an item id that is unique within the thread. */
@@ -166,7 +173,13 @@ function toolById(state: ThreadState, id: string): ToolItem | undefined {
   return find(state, "tool", id);
 }
 
-function newTool(state: ThreadState, id: string, name: string, input: Json, parentId: string | null): ToolItem {
+function newTool(
+  state: ThreadState,
+  id: string,
+  name: string,
+  input: Json,
+  parentId: string | null,
+): ToolItem {
   const tool: ToolItem = {
     kind: "tool",
     id,
@@ -241,7 +254,11 @@ function unfinished<K extends "assistant" | "thinking">(
   for (let i = state.items.length - 1; i >= 0; i--) {
     const item = state.items[i]!;
     if (item.turn < state.turn) break;
-    if (item.kind === kind && (item as AssistantItem | ThinkingItem).messageId === messageId && !(item as AssistantItem).final) {
+    if (
+      item.kind === kind &&
+      (item as AssistantItem | ThinkingItem).messageId === messageId &&
+      !(item as AssistantItem).final
+    ) {
       found = item as Extract<TimelineItem, { kind: K }>;
     }
   }
@@ -269,10 +286,26 @@ function onStreamEvent(state: ThreadState, line: Json, s: Scratch): void {
       // reports what it found; only its tool calls are tracked here.
       if (parent && block.type !== "tool_use") break;
       if (block.type === "text") {
-        push(state, { kind: "assistant", id, turn: state.turn, messageId, text: str(block.text) ?? "", streaming: true, final: false });
+        push(state, {
+          kind: "assistant",
+          id,
+          turn: state.turn,
+          messageId,
+          text: str(block.text) ?? "",
+          streaming: true,
+          final: false,
+        });
         stream.blocks.set(index, id);
       } else if (block.type === "thinking") {
-        push(state, { kind: "thinking", id, turn: state.turn, messageId, text: "", streaming: true, final: false });
+        push(state, {
+          kind: "thinking",
+          id,
+          turn: state.turn,
+          messageId,
+          text: "",
+          streaming: true,
+          final: false,
+        });
         stream.blocks.set(index, id);
       } else if (block.type === "tool_use") {
         const toolId = str(block.id) ?? id;
@@ -293,7 +326,8 @@ function onStreamEvent(state: ThreadState, line: Json, s: Scratch): void {
         if (item && !item.final) item.text += str(delta.thinking) ?? "";
       } else if (delta.type === "input_json_delta") {
         const tool = toolById(state, id);
-        if (tool && Object.keys(tool.input).length === 0) tool.partialInput += str(delta.partial_json) ?? "";
+        if (tool && Object.keys(tool.input).length === 0)
+          tool.partialInput += str(delta.partial_json) ?? "";
       }
       break;
     }
@@ -327,7 +361,15 @@ function onAssistant(state: ThreadState, line: Json): void {
         open.streaming = false;
         open.final = true;
       } else if (text.trim()) {
-        push(state, { kind: "assistant", id: `${messageId}:t${uid(state)}`, turn: state.turn, messageId, text, streaming: false, final: true });
+        push(state, {
+          kind: "assistant",
+          id: `${messageId}:t${uid(state)}`,
+          turn: state.turn,
+          messageId,
+          text,
+          streaming: false,
+          final: true,
+        });
       }
     } else if (block.type === "thinking" || block.type === "redacted_thinking") {
       const text = str(block.thinking) ?? "";
@@ -337,13 +379,22 @@ function onAssistant(state: ThreadState, line: Json): void {
         open.streaming = false;
         open.final = true;
       } else {
-        push(state, { kind: "thinking", id: `${messageId}:h${uid(state)}`, turn: state.turn, messageId, text, streaming: false, final: true });
+        push(state, {
+          kind: "thinking",
+          id: `${messageId}:h${uid(state)}`,
+          turn: state.turn,
+          messageId,
+          text,
+          streaming: false,
+          final: true,
+        });
       }
     } else if (block.type === "tool_use") {
       const id = str(block.id);
       if (!id) continue;
       const input = obj(block.input) ?? {};
-      const tool = toolById(state, id) ?? newTool(state, id, str(block.name) ?? "tool", input, parent);
+      const tool =
+        toolById(state, id) ?? newTool(state, id, str(block.name) ?? "tool", input, parent);
       tool.name = str(block.name) ?? tool.name;
       tool.input = input;
       tool.partialInput = "";
@@ -360,7 +411,8 @@ function onUser(state: ThreadState, line: Json): void {
     if (block.type === "tool_result") {
       const id = str(block.tool_use_id);
       if (!id) continue;
-      const tool = toolById(state, id) ?? newTool(state, id, "tool", {}, str(line.parent_tool_use_id));
+      const tool =
+        toolById(state, id) ?? newTool(state, id, "tool", {}, str(line.parent_tool_use_id));
       const text = resultText(block.content);
       tool.result = text.length > MAX_RESULT_CHARS ? `${text.slice(0, MAX_RESULT_CHARS)}\n…` : text;
       const isError = block.is_error === true;
@@ -378,7 +430,13 @@ function onUser(state: ThreadState, line: Json): void {
     } else if (block.type === "text") {
       const text = str(block.text) ?? "";
       if (/^\[Request interrupted/.test(text)) {
-        push(state, { kind: "notice", id: `n${uid(state)}`, turn: state.turn, tone: "info", text: "You stopped this turn." });
+        push(state, {
+          kind: "notice",
+          id: `n${uid(state)}`,
+          turn: state.turn,
+          tone: "info",
+          text: "You stopped this turn.",
+        });
       }
     }
   }
@@ -394,7 +452,9 @@ function onControlRequest(state: ThreadState, line: Json): void {
   // answers with the agent's real input.
   const hidden = typeof sent.mavi_input_hidden === "string";
   const input = hidden ? {} : sent;
-  const tool = toolById(state, toolId) ?? newTool(state, toolId, str(request.tool_name) ?? "tool", input, null);
+  const tool =
+    toolById(state, toolId) ??
+    newTool(state, toolId, str(request.tool_name) ?? "tool", input, null);
   if (Object.keys(tool.input).length === 0) tool.input = input;
   tool.approval = {
     requestId,
@@ -409,7 +469,11 @@ function onControlCancel(state: ThreadState, line: Json): void {
   if (!requestId) return;
   for (let i = state.items.length - 1; i >= 0; i--) {
     const item = state.items[i]!;
-    if (item.kind === "tool" && item.approval?.requestId === requestId && item.approval.state === "open") {
+    if (
+      item.kind === "tool" &&
+      item.approval?.requestId === requestId &&
+      item.approval.state === "open"
+    ) {
       item.approval.state = "void";
       return;
     }
@@ -471,7 +535,8 @@ function onSystem(state: ThreadState, line: Json, s: Scratch): void {
       };
       // Normally before its result; attach late if the result came first.
       const last = state.items[state.items.length - 1];
-      if (last?.kind === "turn_end" && last.turn === state.turn && !last.summary) last.summary = summary;
+      if (last?.kind === "turn_end" && last.turn === state.turn && !last.summary)
+        last.summary = summary;
       else s.summary = summary;
       break;
     }
@@ -490,7 +555,13 @@ function onSystem(state: ThreadState, line: Json, s: Scratch): void {
       }
       break;
     case "compact_boundary":
-      push(state, { kind: "notice", id: `n${uid(state)}`, turn: state.turn, tone: "info", text: "The agent compacted its context." });
+      push(state, {
+        kind: "notice",
+        id: `n${uid(state)}`,
+        turn: state.turn,
+        tone: "info",
+        text: "The agent compacted its context.",
+      });
       break;
     default:
       break;
@@ -535,7 +606,13 @@ function onMavi(state: ThreadState, line: Json): void {
       if (line.automatic === true) {
         // A turn Claude Code started itself (a background task reporting
         // back): not the person's words, so not a message bubble.
-        push(state, { kind: "notice", id: `auto:${turn}:${uid(state)}`, turn, tone: "info", text: "A background task reported back, and the agent continued." });
+        push(state, {
+          kind: "notice",
+          id: `auto:${turn}:${uid(state)}`,
+          turn,
+          tone: "info",
+          text: "A background task reported back, and the agent continued.",
+        });
         break;
       }
       const attachments = parseUserAttachments(line.attachments);
@@ -548,7 +625,13 @@ function onMavi(state: ThreadState, line: Json): void {
         ...(attachments.length > 0 ? { attachments } : {}),
       });
       if (line.baseline === "unavailable") {
-        push(state, { kind: "notice", id: `n${uid(state)}`, turn, tone: "warn", text: "Couldn't read the worktree's state before this turn, so changes made outside the agent's edit tools will not be listed." });
+        push(state, {
+          kind: "notice",
+          id: `n${uid(state)}`,
+          turn,
+          tone: "warn",
+          text: "Couldn't read the worktree's state before this turn, so changes made outside the agent's edit tools will not be listed.",
+        });
       }
       break;
     }
@@ -581,7 +664,9 @@ function onMavi(state: ThreadState, line: Json): void {
       }
       break;
     case "mavi_turn_files":
-      state.turnFiles[num(line.turn) === null ? state.turn : num(line.turn)! + scratchOf(state).turnBase] = {
+      state.turnFiles[
+        num(line.turn) === null ? state.turn : num(line.turn)! + scratchOf(state).turnBase
+      ] = {
         available: line.available === true,
         partial: line.partial === true,
         moved: arr(line.moved)
@@ -607,11 +692,14 @@ function onMavi(state: ThreadState, line: Json): void {
       state.backgroundTasks = [];
       for (const item of state.items) {
         if (item.kind === "tool" && item.approval?.state === "open") item.approval.state = "void";
-        if (item.kind === "tool" && item.status === "running" && !item.background) item.status = "interrupted";
+        if (item.kind === "tool" && item.status === "running" && !item.background)
+          item.status = "interrupted";
         if (item.kind === "assistant" || item.kind === "thinking") item.streaming = false;
       }
       const clean = line.ok === true;
-      const tail = arr(line.stderr).filter((l): l is string => typeof l === "string").join("\n");
+      const tail = arr(line.stderr)
+        .filter((l): l is string => typeof l === "string")
+        .join("\n");
       push(state, {
         kind: "notice",
         id: `n${uid(state)}`,
@@ -646,14 +734,32 @@ function onMavi(state: ThreadState, line: Json): void {
     }
     case "mavi_history_end":
       if ((num(line.turns) ?? 0) > 0) {
-        push(state, { kind: "notice", id: `history-end:${uid(state)}`, turn: state.turn, tone: "info", text: "Continues in Mavi from here." });
+        push(state, {
+          kind: "notice",
+          id: `history-end:${uid(state)}`,
+          turn: state.turn,
+          tone: "info",
+          text: "Continues in Mavi from here.",
+        });
       }
       break;
     case "mavi_truncated":
-      push(state, { kind: "notice", id: `n${uid(state)}`, turn: state.turn, tone: "warn", text: `A ${num(line.bytes) ?? "very large"}-byte line from the agent was too long to show.` });
+      push(state, {
+        kind: "notice",
+        id: `n${uid(state)}`,
+        turn: state.turn,
+        tone: "warn",
+        text: `A ${num(line.bytes) ?? "very large"}-byte line from the agent was too long to show.`,
+      });
       break;
     case "mavi_redacted":
-      push(state, { kind: "notice", id: `n${uid(state)}`, turn: state.turn, tone: "info", text: "A line held a credential and was withheld." });
+      push(state, {
+        kind: "notice",
+        id: `n${uid(state)}`,
+        turn: state.turn,
+        tone: "info",
+        text: "A line held a credential and was withheld.",
+      });
       break;
     default:
       break;
@@ -665,7 +771,12 @@ function onMavi(state: ThreadState, line: Json): void {
  * `at` is when the host received it (`MaviEntry.at_ms`), which dates the
  * tool calls and background tasks the line starts.
  */
-export function applyLine(state: ThreadState, line: string, seq = 0, at: number | null = null): void {
+export function applyLine(
+  state: ThreadState,
+  line: string,
+  seq = 0,
+  at: number | null = null,
+): void {
   if (seq && seq <= state.lastSeq) return;
   if (seq) state.lastSeq = seq;
   state.lineAt = at !== null && Number.isFinite(at) && at > 0 ? at : null;
@@ -713,7 +824,13 @@ export function applyLine(state: ThreadState, line: string, seq = 0, at: number 
     case "rate_limit_event": {
       const status = str(obj(json.rate_limit_info)?.status);
       if (status && status !== "allowed" && status !== "allowed_warning") {
-        push(state, { kind: "notice", id: `n${uid(state)}`, turn: state.turn, tone: "warn", text: "The agent hit a usage limit." });
+        push(state, {
+          kind: "notice",
+          id: `n${uid(state)}`,
+          turn: state.turn,
+          tone: "warn",
+          text: "The agent hit a usage limit.",
+        });
       }
       return;
     }
@@ -735,5 +852,7 @@ export function applyAll(
 
 /** Open permission requests, oldest first. */
 export function openApprovals(state: ThreadState): ToolItem[] {
-  return state.items.filter((i): i is ToolItem => i.kind === "tool" && i.approval?.state === "open");
+  return state.items.filter(
+    (i): i is ToolItem => i.kind === "tool" && i.approval?.state === "open",
+  );
 }

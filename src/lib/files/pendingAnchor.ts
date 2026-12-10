@@ -32,7 +32,11 @@ export function requestAnchor(
 }
 
 /** The fragment waiting for this file, consumed; otherwise `null`. */
-export function takeAnchor(repoPath: string, path: string, now: number = Date.now()): string | null {
+export function takeAnchor(
+  repoPath: string,
+  path: string,
+  now: number = Date.now(),
+): string | null {
   const wanted = pending;
   if (!wanted || wanted.repoPath !== repoPath || wanted.path !== path) return null;
   pending = null;

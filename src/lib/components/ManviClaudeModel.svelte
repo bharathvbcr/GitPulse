@@ -24,7 +24,9 @@
    */
   let canChoose = $derived(manviWritable(manvi));
   /** The Claude choice while Manvi is on cloud, else null. */
-  let choice = $derived(manvi?.state === "ready" && manvi.mode === "cloud" ? { model: manvi.model } : null);
+  let choice = $derived(
+    manvi?.state === "ready" && manvi.mode === "cloud" ? { model: manvi.model } : null,
+  );
   /** null until the backend has answered. */
   let status = $state<ClaudeCredentialStatus | null>(null);
   let keySaved = $derived(status?.keySaved ?? null);

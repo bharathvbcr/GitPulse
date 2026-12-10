@@ -28,8 +28,8 @@
     summary.total === 0
       ? `No commits in the last ${summary.buckets.length} days`
       : `${summary.total} commit${summary.total === 1 ? "" : "s"} across ${active} of the last ` +
-        `${summary.buckets.length} days` +
-        (summary.partial ? ", which is the whole loaded history" : ""),
+          `${summary.buckets.length} days` +
+          (summary.partial ? ", which is the whole loaded history" : ""),
   );
 </script>
 

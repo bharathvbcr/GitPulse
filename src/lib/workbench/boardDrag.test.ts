@@ -82,19 +82,32 @@ describe("insertionPosition", () => {
   });
 
   it("commits a same-column drop only when the insert index actually moved", () => {
-    expect(shouldCommitMove("ready", "ready", { moving: false, fromIndex: 1, insertIndex: 1 })).toBe(false);
-    expect(shouldCommitMove("ready", "ready", { moving: false, fromIndex: 1, insertIndex: 3 })).toBe(true);
-    expect(shouldCommitMove("ready", "done", { moving: false, fromIndex: 1, insertIndex: 0 })).toBe(true);
-    expect(shouldCommitMove("ready", "done", { moving: true, fromIndex: 1, insertIndex: 0 })).toBe(false);
+    expect(
+      shouldCommitMove("ready", "ready", { moving: false, fromIndex: 1, insertIndex: 1 }),
+    ).toBe(false);
+    expect(
+      shouldCommitMove("ready", "ready", { moving: false, fromIndex: 1, insertIndex: 3 }),
+    ).toBe(true);
+    expect(shouldCommitMove("ready", "done", { moving: false, fromIndex: 1, insertIndex: 0 })).toBe(
+      true,
+    );
+    expect(shouldCommitMove("ready", "done", { moving: true, fromIndex: 1, insertIndex: 0 })).toBe(
+      false,
+    );
   });
 });
 
 describe("cardFace", () => {
-  const names = (id: string) => ({ r1: "GitPulse", r2: "Manvi" }[id]);
+  const names = (id: string) => ({ r1: "GitPulse", r2: "Manvi" })[id];
 
   it("leads with the title, pips only P0/P1, and returns at most one repo name", () => {
     const p0 = cardFace(
-      { title: "Fix overlay", priority: 0, repository_ids: ["r1", "r2"], labels: ["ui", "drag", "extra"] },
+      {
+        title: "Fix overlay",
+        priority: 0,
+        repository_ids: ["r1", "r2"],
+        labels: ["ui", "drag", "extra"],
+      },
       names,
     );
     expect(p0.title).toBe("Fix overlay");
@@ -126,20 +139,27 @@ describe("cardFace", () => {
   it("clamps a press outside the measured box onto its edge", () => {
     const box = { left: 300, top: 120, width: 240, height: 64 };
     expect(grabPoint({ x: 10, y: 10 }, box)).toEqual({ dx: 0, dy: 0, width: 240, height: 64 });
-    expect(grabPoint({ x: 9_000, y: 9_000 }, box)).toEqual({ dx: 240, dy: 64, width: 240, height: 64 });
+    expect(grabPoint({ x: 9_000, y: 9_000 }, box)).toEqual({
+      dx: 240,
+      dy: 64,
+      width: 240,
+      height: 64,
+    });
   });
 
   it("never produces a non-finite or negative preview from a degenerate measurement", () => {
     const bad = [Number.NaN, Number.POSITIVE_INFINITY, Number.NEGATIVE_INFINITY, -5, 0];
-    for (const width of bad) for (const left of bad) for (const x of bad) {
-      const grab = grabPoint({ x, y: x }, { left, top: left, width, height: width });
-      for (const value of Object.values(grab)) {
-        expect(Number.isFinite(value)).toBe(true);
-        expect(value).toBeGreaterThanOrEqual(0);
-      }
-      expect(grab.dx).toBeLessThanOrEqual(grab.width);
-      expect(grab.dy).toBeLessThanOrEqual(grab.height);
-    }
+    for (const width of bad)
+      for (const left of bad)
+        for (const x of bad) {
+          const grab = grabPoint({ x, y: x }, { left, top: left, width, height: width });
+          for (const value of Object.values(grab)) {
+            expect(Number.isFinite(value)).toBe(true);
+            expect(value).toBeGreaterThanOrEqual(0);
+          }
+          expect(grab.dx).toBeLessThanOrEqual(grab.width);
+          expect(grab.dy).toBeLessThanOrEqual(grab.height);
+        }
   });
 
   it("puts the pointer inside the preview for any press and any pointer position", () => {
@@ -149,10 +169,19 @@ describe("cardFace", () => {
       return seed / 2 ** 31;
     };
     for (let i = 0; i < 5_000; i++) {
-      const box = { left: rand() * 2_000 - 500, top: rand() * 2_000 - 500, width: rand() * 600, height: rand() * 300 };
-      const grab = grabPoint({ x: box.left + rand() * box.width, y: box.top + rand() * box.height }, box);
+      const box = {
+        left: rand() * 2_000 - 500,
+        top: rand() * 2_000 - 500,
+        width: rand() * 600,
+        height: rand() * 300,
+      };
+      const grab = grabPoint(
+        { x: box.left + rand() * box.width, y: box.top + rand() * box.height },
+        box,
+      );
       const pointer = { x: rand() * 4_000 - 1_000, y: rand() * 4_000 - 1_000 };
-      const left = pointer.x - grab.dx, top = pointer.y - grab.dy;
+      const left = pointer.x - grab.dx,
+        top = pointer.y - grab.dy;
       expect(pointer.x).toBeGreaterThanOrEqual(left - 1e-9);
       expect(pointer.x).toBeLessThanOrEqual(left + grab.width + 1e-9);
       expect(pointer.y).toBeGreaterThanOrEqual(top - 1e-9);
