@@ -3,10 +3,10 @@ import { fileURLToPath } from "node:url";
 import { readFileSync } from "node:fs";
 import { describe, expect, it } from "vitest";
 import { createHash } from "node:crypto";
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
-import { expectedAssetNames, supplementNames } from "./check-release-assets.mjs";
+import { expectedAssetNames, expectedInstallerNames, supplementNames } from "./check-release-assets.mjs";
 import { BUNDLE_CHECK_BUDGET_MS, COMMAND_TIMEOUT_MS, DOWNLOAD_TIMEOUT_MS, formatChecksumsManifest, runReleaseStage, type Runner } from "./release-state.mjs";
 
 const stateScript = readFileSync(new URL("./release-state.mjs", import.meta.url), "utf8");
@@ -192,11 +192,15 @@ describe("release workflow contracts", () => {
       expect(writeGrants(block), `${name} can write but does not wait for the tests`).toEqual([]);
       expect(holdsToken(block), `${name} holds a token but does not wait for the tests`).toBe(false);
     }
-    for (const name of ["prepare", "publish", "attest", "verify"]) {
+    for (const name of ["prepare", "publish", "verify"]) {
       expect(writeGrants(job(name)), name).toEqual(["contents: write"]);
       expect(needs(name), name).toContain("preflight");
       expect(needs(name), name).toContain("tests");
     }
+    expect(writeGrants(job("attest")), "attest").toEqual([]);
+    expect(needs("attest"), "attest").toContain("preflight");
+    expect(needs("attest"), "attest").toContain("tests");
+    expect(needs("attest"), "attest").toContain("macos-bundle");
     // The tests run on the commit preflight identified (checked out by tag, then
     // compared), and a failure is named in the verdict, which is written whatever
     // happened.
@@ -324,6 +328,7 @@ it("pins third-party actions to the commit their tag resolved to", () => {
     "tauri-apps/tauri-action@1deb371b0cd8bd54025b384f1cd735e725c4060f # v1",
     "taiki-e/install-action@073e1fd0bc889c9aee68dbaaa927cde1b5653a83 # v2",
     "anchore/sbom-action@dfcb83b97731532d72be422cbc51ee64adb6fd56 # v0.24.4",
+    "actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3",
   ]) {
     expect(workflow).toContain(`uses: ${pin}`);
   }
@@ -484,14 +489,31 @@ it("tells whoever rolls a release back how to delete its tag, and what the pre-p
 
 it("attaches checksums and SBOMs after every installer is published and before finalize", () => {
   const attest = workflow.slice(workflow.indexOf("\n  attest:"), workflow.indexOf("\n  verify:"));
-  expect(attest).toContain("needs: [preflight, tests, prepare, release, publish]");
+  expect(attest).toContain("needs: [preflight, tests, prepare, release, macos-bundle, publish]");
+  expect(writeGrants(attest)).toEqual([]);
+  expect(attest).toContain("contents: read");
+  expect(attest).not.toContain("secrets.GITHUB_TOKEN");
   expect(attest).toContain("ref: ${{ needs.preflight.outputs.commit }}");
   expect(attest).toContain(
     "uses: anchore/sbom-action@dfcb83b97731532d72be422cbc51ee64adb6fd56 # v0.24.4",
   );
   expect(attest).toContain("upload-release-assets: false");
   expect(attest).toContain("cargo cyclonedx --manifest-path src-tauri/Cargo.toml");
+  const mintPin = "uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3";
+  expect(attest).toContain(mintPin);
+  expect(attest).toContain("permission-contents: write");
+  expect(attest).toContain("skip-token-revoke: false");
+  expect(attest).toContain("GH_TOKEN: ${{ steps.attest-token.outputs.token }}");
   expect(attest).toContain("run: node scripts/release-state.mjs attest");
+  // The short-lived write token is minted only after every SBOM generator finishes,
+  // and immediately before the upload step.
+  const spdxIndex = attest.indexOf("uses: anchore/sbom-action@");
+  const cargoIndex = attest.indexOf("cargo cyclonedx --manifest-path src-tauri/Cargo.toml");
+  const mintIndex = attest.indexOf(mintPin);
+  const uploadIndex = attest.indexOf("run: node scripts/release-state.mjs attest");
+  expect(mintIndex).toBeGreaterThan(spdxIndex);
+  expect(mintIndex).toBeGreaterThan(cargoIndex);
+  expect(uploadIndex).toBeGreaterThan(mintIndex);
   const verify = workflow.slice(workflow.indexOf("\n  verify:"));
   expect(verify).toContain("needs: [preflight, tests, prepare, release, macos-frontend, macos-arch, macos-bundle, publish, attest]");
   expect(verify).toContain('if [ "${{ needs.attest.result }}" != "success" ]; then');
@@ -647,4 +669,165 @@ it("verifies per-leg installer names, macOS app bundle integrity, release waylod
   expect(verify).toContain("needs.prepare.result");
   expect(stateScript).toContain("verifyChecksumsMetadata(release)");
   expect(stateScript).toContain("verifyChecksumsManifest(");
+});
+
+it("hardens the inline publish upload script with pre-upload cleanup, transient retry, timeouts, signal checks, and SHA-256 verification", () => {
+  const publish = job("publish");
+  expect(publish).toContain("isTransientUploadError");
+  expect(publish).toContain("timeout: timeoutMs");
+  expect(publish).toContain("res.error || res.signal");
+  expect(publish).toContain('createHash("sha256")');
+
+  if (process.platform === "win32") return;
+
+  const match = /node --input-type=module - <<'NODE'\n([\s\S]*?)\n {10}NODE/.exec(publish);
+  expect(match, "inline publish node script not found").not.toBeNull();
+  const inlineScript = (match?.[1] ?? "").replace(/^ {10}/gm, "");
+
+  const repoRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
+  const version = "1.2.3";
+  const installers = expectedInstallerNames(version);
+
+  const runScenario = (mode: "rerun-and-408" | "perm-422" | "digest-mismatch") => {
+    const work = mkdtempSync(path.join(tmpdir(), `waylode-publish-${mode}-`));
+    try {
+      const assetsDir = path.join(work, "assets");
+      const binDir = path.join(work, "bin");
+      const stateFile = path.join(work, "state.json");
+      mkdirSync(assetsDir, { recursive: true });
+      mkdirSync(binDir, { recursive: true });
+
+      for (const name of installers) {
+        writeFileSync(path.join(assetsDir, name), `installer-bytes:${name}`);
+      }
+
+      const initialState = {
+        mode,
+        firstInstaller: installers[0],
+        releaseId: 42,
+        nextAssetId: 500,
+        uploadAttempts: {} as Record<string, number>,
+        deletedIds: [] as number[],
+        assets: mode === "rerun-and-408"
+          ? [
+              { id: 101, name: installers[0], state: "uploaded", digest: `sha256:${"0".repeat(64)}` },
+              { id: 102, name: installers[1], state: "starter", digest: null },
+            ]
+          : [],
+      };
+      writeFileSync(stateFile, JSON.stringify(initialState));
+
+      const fakeGh = path.join(binDir, "gh");
+      writeFileSync(fakeGh, `#!/usr/bin/env node
+import { createHash } from "node:crypto";
+import { readFileSync, writeFileSync } from "node:fs";
+
+const args = process.argv.slice(2);
+const statePath = process.env.FAKE_GH_STATE;
+const state = JSON.parse(readFileSync(statePath, "utf8"));
+const save = () => writeFileSync(statePath, JSON.stringify(state));
+
+const methodIdx = args.indexOf("--method");
+const method = methodIdx >= 0 ? args[methodIdx + 1] : "GET";
+const url = args.find((a) => a.startsWith("repos/") || a.startsWith("https://uploads.github.com/")) ?? "";
+
+const respond = (status, body) => {
+  process.stdout.write(\`HTTP/2.0 \${status} Status\\r\\nContent-Type: application/json\\r\\n\\r\\n\${body === null ? "" : JSON.stringify(body)}\`);
+  process.exit(status >= 400 ? 1 : 0);
+};
+
+if (method === "GET" && url === "repos/owner/repo/releases/42") {
+  respond(200, {
+    id: 42,
+    draft: true,
+    upload_url: "https://uploads.github.com/repos/owner/repo/releases/42/assets{?name,label}",
+    assets: state.assets,
+  });
+}
+
+if (method === "DELETE" && url.startsWith("repos/owner/repo/releases/assets/")) {
+  const id = Number(url.split("/").pop());
+  state.deletedIds.push(id);
+  state.assets = state.assets.filter((a) => a.id !== id);
+  save();
+  respond(204, null);
+}
+
+if (method === "POST" && url.startsWith("https://uploads.github.com/repos/owner/repo/releases/42/assets?name=")) {
+  const name = decodeURIComponent(url.split("?name=")[1]);
+  const inputIdx = args.indexOf("--input");
+  const filePath = args[inputIdx + 1];
+  state.uploadAttempts[name] = (state.uploadAttempts[name] ?? 0) + 1;
+
+  if (state.assets.some((a) => a.name === name)) {
+    save();
+    respond(422, { message: "already_exists" });
+  }
+
+  if (state.mode === "perm-422" && name === state.firstInstaller) {
+    save();
+    respond(422, { message: "Validation Failed" });
+  }
+
+  if (state.mode === "rerun-and-408" && name === state.firstInstaller && state.uploadAttempts[name] === 1) {
+    state.assets.push({ id: state.nextAssetId++, name, state: "starter", digest: null });
+    save();
+    respond(408, { message: "Request Timeout" });
+  }
+
+  const raw = readFileSync(filePath);
+  const hash = createHash("sha256").update(raw).digest("hex");
+  const digest = state.mode === "digest-mismatch" && name === state.firstInstaller
+    ? \`sha256:\${"f".repeat(64)}\`
+    : \`sha256:\${hash}\`;
+  const asset = { id: state.nextAssetId++, name, state: "uploaded", digest };
+  state.assets.push(asset);
+  save();
+  respond(201, asset);
+}
+
+process.stderr.write(\`Unexpected gh call: \${args.join(" ")}\\n\`);
+process.exit(1);
+`, { mode: 0o755 });
+
+      const result = spawnSync(process.execPath, ["--input-type=module", "-"], {
+        cwd: repoRoot,
+        input: inlineScript,
+        encoding: "utf8",
+        timeout: 15_000,
+        env: {
+          ...process.env,
+          PATH: `${binDir}${path.delimiter}${process.env.PATH ?? ""}`,
+          FAKE_GH_STATE: stateFile,
+          GH_REPO: "owner/repo",
+          RELEASE_ID: "42",
+          RELEASE_TAG: `v${version}`,
+          ASSETS_DIR: assetsDir,
+        },
+      });
+      const finalState = JSON.parse(readFileSync(stateFile, "utf8"));
+      return { result, finalState };
+    } finally {
+      rmSync(work, { recursive: true, force: true });
+    }
+  };
+
+  // 1. Pre-existing draft leftovers are deleted before upload, HTTP 408 is retried after
+  //    cleaning the partial starter asset, and all digests verify cleanly.
+  const ok = runScenario("rerun-and-408");
+  expect(ok.result.status, ok.result.stdout + ok.result.stderr).toBe(0);
+  expect(ok.finalState.deletedIds).toEqual([101, 102, 500]);
+  expect(ok.finalState.uploadAttempts[installers[0]]).toBe(2);
+  expect(ok.finalState.assets).toHaveLength(installers.length);
+
+  // 2. Permanent HTTP 422 fails fast on attempt 1 without retrying.
+  const perm = runScenario("perm-422");
+  expect(perm.result.status).not.toBe(0);
+  expect(perm.result.stderr).toContain("HTTP 422");
+  expect(perm.finalState.uploadAttempts[installers[0]]).toBe(1);
+
+  // 3. SHA-256 digest mismatch fails the publish job immediately.
+  const mismatch = runScenario("digest-mismatch");
+  expect(mismatch.result.status).not.toBe(0);
+  expect(mismatch.result.stderr).toContain("SHA-256 digest mismatch");
 });

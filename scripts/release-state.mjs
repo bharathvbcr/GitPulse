@@ -197,8 +197,8 @@ export function validateSbomDocuments(sboms) {
   if (typeof spdxDoc.spdxVersion !== "string" || spdxDoc.spdxVersion.trim() === "") {
     throw new Error("Invalid SPDX SBOM: missing non-empty spdxVersion");
   }
-  if (spdxDoc.packages !== undefined && !Array.isArray(spdxDoc.packages)) {
-    throw new Error("Invalid SPDX SBOM: packages must be an array");
+  if (!Array.isArray(spdxDoc.packages) || spdxDoc.packages.length === 0) {
+    throw new Error("Invalid SPDX SBOM: packages must be a non-empty array");
   }
   let cargoDoc;
   try {
@@ -209,8 +209,8 @@ export function validateSbomDocuments(sboms) {
   if (cargoDoc.bomFormat !== "CycloneDX") {
     throw new Error(`Invalid CycloneDX SBOM: expected bomFormat "CycloneDX", got ${JSON.stringify(cargoDoc.bomFormat)}`);
   }
-  if (cargoDoc.components !== undefined && !Array.isArray(cargoDoc.components)) {
-    throw new Error("Invalid CycloneDX SBOM: components must be an array");
+  if (!Array.isArray(cargoDoc.components) || cargoDoc.components.length === 0) {
+    throw new Error("Invalid CycloneDX SBOM: components must be a non-empty array");
   }
 }
 

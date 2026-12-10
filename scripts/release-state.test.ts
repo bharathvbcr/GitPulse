@@ -811,7 +811,10 @@ describe("remote release lifecycle", () => {
 });
 
 describe("attest stage", () => {
-  const sboms = {spdx: '{"spdxVersion":"SPDX-2.3"}', cargo: '{"bomFormat":"CycloneDX"}'};
+  const sboms = {
+    spdx: '{"spdxVersion":"SPDX-2.3","packages":[{"name":"waylode"}]}',
+    cargo: '{"bomFormat":"CycloneDX","components":[{"name":"waylode"}]}',
+  };
   const attest = {stage: "attest", repo: "owner/repo", tag, commit, releaseId: "42", sboms};
   const names = supplementNames("1.2.3");
   const sha = (text: string) => createHash("sha256").update(text, "utf8").digest("hex");
@@ -1059,10 +1062,14 @@ describe("attest stage", () => {
   it.each([
     ["non-JSON SPDX", {spdx: "not-json", cargo: sboms.cargo}, /Invalid SPDX SBOM/],
     ["SPDX missing spdxVersion", {spdx: '{"name":"gitpulse"}', cargo: sboms.cargo}, /spdxVersion/],
-    ["SPDX non-array packages", {spdx: '{"spdxVersion":"SPDX-2.3","packages":"bad"}', cargo: sboms.cargo}, /packages must be an array/],
+    ["SPDX missing packages", {spdx: '{"spdxVersion":"SPDX-2.3"}', cargo: sboms.cargo}, /packages must be a non-empty array/],
+    ["SPDX empty packages", {spdx: '{"spdxVersion":"SPDX-2.3","packages":[]}', cargo: sboms.cargo}, /packages must be a non-empty array/],
+    ["SPDX non-array packages", {spdx: '{"spdxVersion":"SPDX-2.3","packages":"bad"}', cargo: sboms.cargo}, /packages must be a non-empty array/],
     ["non-JSON CycloneDX", {spdx: sboms.spdx, cargo: "<html>502</html>"}, /Invalid CycloneDX SBOM/],
     ["CycloneDX with wrong bomFormat", {spdx: sboms.spdx, cargo: '{"bomFormat":"SPDX"}'}, /CycloneDX/],
-    ["CycloneDX non-array components", {spdx: sboms.spdx, cargo: '{"bomFormat":"CycloneDX","components":{}}'}, /components must be an array/],
+    ["CycloneDX missing components", {spdx: sboms.spdx, cargo: '{"bomFormat":"CycloneDX"}'}, /components must be a non-empty array/],
+    ["CycloneDX empty components", {spdx: sboms.spdx, cargo: '{"bomFormat":"CycloneDX","components":[]}',}, /components must be a non-empty array/],
+    ["CycloneDX non-array components", {spdx: sboms.spdx, cargo: '{"bomFormat":"CycloneDX","components":{}}'}, /components must be a non-empty array/],
   ])("refuses structurally invalid SBOM (%s) before reaching GitHub", (_label, badSboms, expected) => {
     const {run, calls} = fixture({release: installersOnly()});
     expect(() => validateSbomDocuments(badSboms)).toThrow(expected);

@@ -953,10 +953,12 @@ jobs:
         run: |
           node --input-type=module - <<'NODE'
           import { spawnSync } from "node:child_process";
-          import { readdirSync } from "node:fs";
+          import { createHash } from "node:crypto";
+          import { readdirSync, readFileSync } from "node:fs";
           import path from "node:path";
           import { parseTag } from "./scripts/check-release-version.mjs";
           import { expectedInstallerNames } from "./scripts/check-release-assets.mjs";
+          import { COMMAND_TIMEOUT_MS, DOWNLOAD_TIMEOUT_MS, isTransientUploadError } from "./scripts/release-state.mjs";
 
           const repo = process.env.GH_REPO;
           const releaseId = process.env.RELEASE_ID;
@@ -970,39 +972,133 @@ jobs:
             throw new Error(`Staged installer set mismatch.\nExpected: ${expected.join(", ")}\nActual:   ${actual.join(", ")}`);
           }
 
+          const runGh = (args, timeoutMs = COMMAND_TIMEOUT_MS) => spawnSync("gh", args, {
+            encoding: "utf8",
+            timeout: timeoutMs,
+            maxBuffer: 4 * 1024 * 1024,
+            env: { ...process.env, GH_PROMPT_DISABLED: "1" },
+          });
+
+          const parseHttpResponse = (stdout) => {
+            const statusMatch = /^HTTP\/[\d.]+ (\d{3})\b/.exec(stdout ?? "");
+            if (!statusMatch) return { status: 0, body: null };
+            const bodyMatch = /^HTTP\/[\d.]+ (\d{3})[^\n]*\r?\n[\s\S]*?\r?\n\r?\n([\s\S]*)$/.exec(stdout ?? "");
+            return { status: Number(statusMatch[1]), body: bodyMatch ? bodyMatch[2] : null };
+          };
+
+          const getDraft = () => {
+            const res = runGh(["api", "--include", `repos/${repo}/releases/${releaseId}`], COMMAND_TIMEOUT_MS);
+            const { status, body } = parseHttpResponse(res.stdout);
+            if (res.error || res.signal || res.status !== 0 || status < 200 || status >= 300 || body === null) {
+              const detail = res.error?.message ?? res.signal ?? (res.stderr ?? "").trim();
+              throw new Error(`Failed to fetch draft release ${releaseId} (status=${status}): ${detail}`);
+            }
+            return JSON.parse(body);
+          };
+
+          const deleteAsset = (id) => {
+            const res = runGh(["api", "--include", "--method", "DELETE", `repos/${repo}/releases/assets/${id}`], COMMAND_TIMEOUT_MS);
+            const { status } = parseHttpResponse(res.stdout);
+            if (res.error || res.signal) {
+              const detail = res.error?.message ?? res.signal ?? "";
+              throw new Error(`Failed to delete draft asset ${id}: ${detail}`);
+            }
+            if (status === 404) return;
+            if (res.status !== 0 || (status !== 204 && (status < 200 || status >= 300))) {
+              throw new Error(`Failed to delete draft asset ${id} (status=${status}): ${(res.stderr ?? "").trim()}`);
+            }
+          };
+
           const uploadPrefix = `https://uploads.github.com/repos/${repo}/releases/${releaseId}/assets`;
-          const release = JSON.parse(spawnSync("gh", ["api", `repos/${repo}/releases/${releaseId}`], { encoding: "utf8" }).stdout);
+          const release = getDraft();
           if (release.draft !== true || release.upload_url !== `${uploadPrefix}{?name,label}`) {
             throw new Error(`Refusing upload: draft=${String(release.draft)} upload_url=${String(release.upload_url)}`);
           }
 
+          // Delete any pre-existing draft assets matching staged installer names
+          // so failed-job reruns recover cleanly without HTTP 422 conflicts.
+          const stagedNames = new Set(actual);
+          for (const asset of release.assets ?? []) {
+            if (!stagedNames.has(String(asset?.name ?? ""))) continue;
+            if (typeof asset.id !== "number" || !Number.isSafeInteger(asset.id) || asset.id <= 0) {
+              throw new Error(`Invalid asset ID for leftover installer ${String(asset?.name)}`);
+            }
+            deleteAsset(asset.id);
+          }
+
+          const localDigests = new Map();
           for (const name of actual) {
             const filePath = path.join(assetsDir, name);
+            const localDigest = `sha256:${createHash("sha256").update(readFileSync(filePath)).digest("hex")}`;
+            localDigests.set(name, localDigest);
             let uploaded = false;
             for (let attempt = 1; attempt <= 3; attempt += 1) {
-              const res = spawnSync("gh", [
+              const res = runGh([
                 "api", "--include", "--method", "POST",
                 `${uploadPrefix}?name=${encodeURIComponent(name)}`,
                 "-H", "Content-Type: application/octet-stream",
                 "--input", filePath,
-              ], { encoding: "utf8", maxBuffer: 4 * 1024 * 1024 });
-              const status = Number(/^HTTP\/[\d.]+ (\d{3})\b/.exec(res.stdout ?? "")?.[1] ?? 0);
-              if (res.status === 0 && status >= 200 && status < 300) {
-                console.log(`Uploaded ${name} (HTTP ${status})`);
-                uploaded = true;
-                break;
+              ], DOWNLOAD_TIMEOUT_MS);
+              const { status, body } = parseHttpResponse(res.stdout);
+              let failureReason = "";
+              if (!res.error && !res.signal && res.status === 0 && status >= 200 && status < 300 && body !== null) {
+                let uploadedAsset;
+                try {
+                  uploadedAsset = JSON.parse(body);
+                } catch {
+                  failureReason = "incomplete response";
+                }
+                if (!failureReason) {
+                  if (typeof uploadedAsset?.digest === "string" && uploadedAsset.digest.length > 0) {
+                    const remoteDigest = uploadedAsset.digest.toLowerCase();
+                    if (remoteDigest !== localDigest) {
+                      throw new Error(`SHA-256 digest mismatch for ${name}: expected ${localDigest}, got ${remoteDigest}`);
+                    }
+                  }
+                  console.log(`Uploaded ${name} (HTTP ${status})`);
+                  uploaded = true;
+                  break;
+                }
+              } else if (res.error || res.signal) {
+                failureReason = status >= 400 ? `HTTP ${status}` : "incomplete response";
+              } else if (status === 0 || body === null) {
+                failureReason = "incomplete response";
+              } else {
+                failureReason = `HTTP ${status}`;
               }
-              if (attempt === 3 || (status >= 400 && status < 500 && status !== 429)) {
-                throw new Error(`Upload failed for ${name} (attempt ${attempt}, status=${status}): ${res.stderr}`);
+              const detail = res.error?.message ?? res.signal ?? (res.stderr ?? "").trim();
+              const message = `Upload failed for ${name} (attempt ${attempt}): ${failureReason}${detail ? ` (${detail})` : ""}`;
+              if (attempt === 3 || !isTransientUploadError(message)) {
+                throw new Error(message);
               }
-              const current = JSON.parse(spawnSync("gh", ["api", `repos/${repo}/releases/${releaseId}`], { encoding: "utf8" }).stdout);
+              const current = getDraft();
               for (const asset of current.assets ?? []) {
-                if (asset.name === name && typeof asset.id === "number") {
-                  spawnSync("gh", ["api", "--method", "DELETE", `repos/${repo}/releases/assets/${asset.id}`], { encoding: "utf8" });
+                if (asset.name === name && typeof asset.id === "number" && Number.isSafeInteger(asset.id) && asset.id > 0) {
+                  deleteAsset(asset.id);
                 }
               }
             }
             if (!uploaded) throw new Error(`Upload failed for ${name}`);
+          }
+
+          // Confirm every uploaded installer's GitHub-computed SHA-256 digest
+          // matches its local SHA-256 digest before publish exits.
+          const confirmed = getDraft();
+          if (confirmed.draft !== true) {
+            throw new Error(`Refusing confirmation: draft=${String(confirmed.draft)}`);
+          }
+          const confirmedByName = new Map(
+            (confirmed.assets ?? []).map((asset) => [String(asset?.name ?? ""), asset]),
+          );
+          for (const [name, localDigest] of localDigests) {
+            const asset = confirmedByName.get(name);
+            const remoteDigest = typeof asset?.digest === "string" ? asset.digest.toLowerCase() : "";
+            if (!/^sha256:[a-f0-9]{64}$/.test(remoteDigest)) {
+              throw new Error(`Missing or invalid GitHub SHA-256 digest for ${name}: ${String(asset?.digest)}`);
+            }
+            if (remoteDigest !== localDigest) {
+              throw new Error(`SHA-256 digest mismatch for ${name}: expected ${localDigest}, got ${remoteDigest}`);
+            }
           }
           NODE
 
@@ -1012,11 +1108,13 @@ jobs:
   # uploads on a rerun and never touches an installer.
   attest:
     name: Checksums & SBOMs
-    needs: [preflight, tests, prepare, release, publish]
+    needs: [preflight, tests, prepare, release, macos-bundle, publish]
     runs-on: ubuntu-latest
     timeout-minutes: 20
+    # SBOM generators run with read-only permissions. Write access is minted
+    # only for the final upload step via a short-lived GitHub App token.
     permissions:
-      contents: write
+      contents: read
     env:
       GH_REPO: ${{ github.repository }}
       RELEASE_COMMIT: ${{ needs.preflight.outputs.commit }}
@@ -1075,9 +1173,23 @@ jobs:
           git diff --exit-code -- src-tauri/Cargo.lock
           mv src-tauri/waylode.cargo.cdx.json "$RUNNER_TEMP/sbom.cargo.cdx.json"
 
+      # Requires repository secrets RELEASE_ATTEST_APP_ID and
+      # RELEASE_ATTEST_APP_PRIVATE_KEY for a GitHub App installed on this
+      # repository with minimal `contents: write` permission.
+      - name: Mint Short-Lived Attest Token
+        id: attest-token
+        uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3
+        with:
+          app-id: ${{ secrets.RELEASE_ATTEST_APP_ID }}
+          private-key: ${{ secrets.RELEASE_ATTEST_APP_PRIVATE_KEY }}
+          owner: ${{ github.repository_owner }}
+          repositories: ${{ github.event.repository.name }}
+          permission-contents: write
+          skip-token-revoke: false
+
       - name: Upload Checksums And SBOMs To The Draft
         env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_TOKEN: ${{ steps.attest-token.outputs.token }}
           RELEASE_SBOM_SPDX: ${{ runner.temp }}/sbom.spdx.json
           RELEASE_SBOM_CARGO: ${{ runner.temp }}/sbom.cargo.cdx.json
         run: node scripts/release-state.mjs attest
