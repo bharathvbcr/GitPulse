@@ -42,8 +42,6 @@
   import { sharedContextLabel, splitSharedContext } from "../../mavi/sharedContext";
   import { allTurnTotals } from "../../mavi/changes";
   import { formatUsd } from "../../insights/spendHud";
-  import { elapsed } from "../../mavi/progress";
-  import { createAdaptiveTimer } from "../../runtime/adaptiveTimer";
   import {
     JUMP_TIMEOUT_MS,
     createScrollPinState,
@@ -73,6 +71,7 @@
     remote = false,
     readOnly = false,
     historyStatus = null,
+    dockedStatus = true,
     autoScroll = true,
     showThinking = true,
     expandTools = false,
@@ -98,6 +97,7 @@
     remote?: boolean;
     readOnly?: boolean;
     historyStatus?: { status: MaviHistoryStatus; reason: string | null } | null;
+    dockedStatus?: boolean;
     autoScroll?: boolean;
     showThinking?: boolean;
     expandTools?: boolean;
@@ -207,26 +207,8 @@
   let totals = $derived(allTurnTotals(thread, root));
   let showLatestPill = $derived(shouldShowLatestPill(pin));
   let textClass = $derived(textSize === "sm" ? "text-xs" : textSize === "lg" ? "text-base" : "text-sm");
-  let showWorkingChip = $derived(working && thread.items[thread.items.length - 1]?.kind !== "tool");
-  let workingSince = $derived.by(() => {
-    if (!working) return null;
-    for (let i = thread.items.length - 1; i >= 0; i--) {
-      const item = thread.items[i]!;
-      if (item.kind === "turn_end") return null;
-      if (item.kind === "user") return item.at;
-    }
-    return null;
-  });
-  let workingNow = $state(Date.now());
-  let workingElapsed = $derived(workingSince !== null ? elapsed(workingSince, workingNow) : "");
-
-  $effect(() => {
-    if (!showWorkingChip || workingSince === null) return;
-    workingNow = Date.now();
-    return createAdaptiveTimer(() => {
-      workingNow = Date.now();
-    }, 1000);
-  });
+  /** The docked MaviProgress strip owns the working status (phase, elapsed, stalls); the chip only shows when undocked. */
+  let showWorkingChip = $derived(!dockedStatus && working && thread.items[thread.items.length - 1]?.kind !== "tool");
 
   /** Changes whenever the visible tail grows: a new row, more streamed text, or session summary state. */
   let tailKey = $derived.by(() => {
@@ -786,9 +768,6 @@
           <span class="gp-chip" data-tone="accent" role="status">
             <LoaderCircle size={11} class="shrink-0 animate-spin" aria-hidden="true" />
             <span class="truncate">{thread.activity ?? "Working…"}</span>
-            {#if workingElapsed}
-              <span class="shrink-0 tabular-nums text-textMuted">{workingElapsed}</span>
-            {/if}
           </span>
         </div>
       {/if}

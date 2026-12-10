@@ -2,12 +2,9 @@ import { readFileSync } from "node:fs";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { compile } from "svelte/compiler";
 import { render } from "svelte/server";
-import MaviTimeline from "./MaviTimeline.svelte";
 import MaviToolGroup from "./MaviToolGroup.svelte";
-import { emptyThread } from "../../mavi/reduce";
-import type { ThreadState, ToolItem } from "../../mavi/types";
+import type { ToolItem } from "../../mavi/types";
 
-const timelineSource = readFileSync(new URL("./MaviTimeline.svelte", import.meta.url), "utf8");
 const toolGroupSource = readFileSync(new URL("./MaviToolGroup.svelte", import.meta.url), "utf8");
 
 function makeTool(overrides: Partial<ToolItem> = {}): ToolItem {
@@ -29,75 +26,8 @@ function makeTool(overrides: Partial<ToolItem> = {}): ToolItem {
   };
 }
 
-function makeThread(userAt: number | null, activity: string | null = "Compacting context…"): ThreadState {
-  const thread = emptyThread();
-  thread.turn = 1;
-  thread.activity = activity;
-  thread.items.push({
-    kind: "user",
-    id: "u1:1",
-    turn: 1,
-    text: "Run the checks",
-    at: userAt,
-  });
-  return thread;
-}
-
 afterEach(() => {
   vi.useRealTimers();
-});
-
-describe("MaviTimeline working chip elapsed timer", () => {
-  it("compiles cleanly without warnings and wires a 1-second adaptive timer", () => {
-    const { warnings } = compile(timelineSource, { generate: "client", filename: "MaviTimeline.svelte" });
-    expect(warnings).toEqual([]);
-    expect(timelineSource).toContain("createAdaptiveTimer(");
-    expect(timelineSource).toContain("1000");
-    expect(timelineSource).toContain("elapsed(");
-  });
-
-  it("renders elapsed time when the active turn has a start timestamp and advances each second", () => {
-    vi.useFakeTimers();
-    const base = 1_765_382_400_000;
-    vi.setSystemTime(base + 42_000);
-
-    const props = {
-      thread: makeThread(base, "Compacting context…"),
-      root: "/repo",
-      working: true,
-      onAnswer: vi.fn(),
-      onShowTurn: vi.fn(),
-      onOpenFile: vi.fn(),
-    };
-
-    const html1 = render(MaviTimeline, { props }).body;
-    expect(html1).toContain("Compacting context…");
-    expect(html1).toContain("tabular-nums");
-    expect(html1).toContain(">42s<");
-
-    vi.setSystemTime(base + 43_000);
-    const html2 = render(MaviTimeline, { props }).body;
-    expect(html2).toContain(">43s<");
-  });
-
-  it("cleanly omits elapsed time when the active turn timestamp is null", () => {
-    vi.useFakeTimers();
-    vi.setSystemTime(1_765_382_442_000);
-
-    const html = render(MaviTimeline, {
-      props: {
-        thread: makeThread(null, "Requesting…"),
-        root: "/repo",
-        working: true,
-        onAnswer: vi.fn(),
-        onShowTurn: vi.fn(),
-        onOpenFile: vi.fn(),
-      },
-    }).body;
-
-    expect(html).toContain("Requesting…");
-    expect(html).not.toContain("tabular-nums");
-  });
 });
 
 describe("MaviToolGroup foreground tool elapsed timer", () => {

@@ -955,7 +955,7 @@
         </div>
       {/if}
       {#if thread}
-        <MaviProgress {thread} />
+        <MaviProgress {thread} {working} {root} />
       {/if}
       <MaviChildTabs threadKey={record.key} onAsk={(text) => maviStore.send(record.key, text)} />
       {#if running}

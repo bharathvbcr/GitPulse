@@ -30,6 +30,7 @@ import type {
   ToolItem,
   TurnEndItem,
   TurnSummary,
+  TurnWaitState,
 } from "./types";
 
 export const MAX_ITEMS = 4000;
@@ -47,6 +48,9 @@ export function emptyThread(): ThreadState {
     agentVersion: null,
     activity: null,
     rateLimit: null,
+    wait: null,
+    turnStartedAt: null,
+    lastEventAt: null,
     costUsd: 0,
     contextTelemetry: null,
     backgroundTasks: [],
@@ -182,6 +186,8 @@ export function continueInNewSession(state: ThreadState): void {
   s.summary = null;
   state.lastSeq = 0;
   state.ended = null;
+  state.wait = null;
+  state.turnStartedAt = null;
   // The old process's background tasks went with it.
   state.backgroundTasks = [];
 }
@@ -309,6 +315,13 @@ function onStreamEvent(state: ThreadState, line: Json, s: Scratch): void {
   if (!event) return;
   const parent = str(line.parent_tool_use_id);
   const stream = streamOf(s, parent);
+  if (
+    event.type === "message_start" ||
+    event.type === "content_block_start" ||
+    event.type === "content_block_delta"
+  ) {
+    state.wait = null;
+  }
   switch (event.type) {
     case "message_start": {
       stream.messageId = str(obj(event.message)?.id) ?? `m${uid(state)}`;
@@ -409,6 +422,7 @@ function onAssistant(state: ThreadState, line: Json, s: Scratch): void {
   if (!message) return;
   const used = sumClaudeContextTokens(obj(message.usage));
   if (used !== null) mergeTelemetry(state, { used_tokens: used });
+  state.wait = null;
   const parent = str(line.parent_tool_use_id);
   const explicitId = str(message.id);
   const stream = streamOf(s, parent);
@@ -643,7 +657,106 @@ function onResult(state: ThreadState, line: Json, s: Scratch): void {
   s.activeItems.clear();
   state.activity = null;
   if (end.ok) state.rateLimit = null;
+  state.wait = null;
+  state.turnStartedAt = null;
   push(state, end);
+}
+
+function timestampMs(value: unknown): number | null {
+  const n = num(value);
+  if (n !== null && n > 0) {
+    // Epoch seconds vs milliseconds.
+    return n < 1e12 ? Math.round(n * 1000) : Math.round(n);
+  }
+  const s = str(value)?.trim();
+  if (s) {
+    const parsed = Date.parse(s);
+    if (Number.isFinite(parsed)) return parsed;
+  }
+  return null;
+}
+
+function durationMs(value: unknown, unit: "ms" | "s"): number | null {
+  const n = num(value);
+  if (n === null || n <= 0) return null;
+  return unit === "s" ? Math.round(n * 1000) : Math.round(n);
+}
+
+function parseWaitUntil(objVal: Json, now: number | null): number | null {
+  const direct =
+    timestampMs(objVal.resetsAt) ??
+    timestampMs(objVal.resets_at) ??
+    timestampMs(objVal.waitUntil) ??
+    timestampMs(objVal.wait_until) ??
+    timestampMs(objVal.until);
+  if (direct !== null) return direct;
+  const delay =
+    durationMs(objVal.retryAfterMs, "ms") ??
+    durationMs(objVal.retry_after_ms, "ms") ??
+    durationMs(objVal.retryAfter, "s") ??
+    durationMs(objVal.retry_after, "s") ??
+    durationMs(objVal.delay_ms, "ms") ??
+    durationMs(objVal.delayMs, "ms");
+  if (delay !== null && now !== null) return now + delay;
+  return null;
+}
+
+function waitFromStatus(line: Json, now: number | null): TurnWaitState | null {
+  const rawStatus = (str(line.status) ?? str(line.phase))?.trim() ?? "";
+  if (!rawStatus || rawStatus === "idle" || rawStatus === "clear" || rawStatus === "none") {
+    return null;
+  }
+  const detail = (str(line.detail) ?? str(line.message) ?? str(line.reason))?.trim() || null;
+  const attempt = num(line.attempt);
+  const maxAttempts = num(line.max_attempts) ?? num(line.maxAttempts);
+  const until = parseWaitUntil(line, now);
+  const lower = rawStatus.toLowerCase();
+  if (lower === "compacting" || lower.startsWith("compact")) {
+    return {
+      kind: "compacting",
+      label: "Compacting context",
+      detail,
+      since: now,
+      until,
+      attempt: null,
+      maxAttempts: null,
+      expected: true,
+    };
+  }
+  if (lower === "retrying" || lower.startsWith("retry")) {
+    return {
+      kind: "retrying",
+      label: "Retrying",
+      detail,
+      since: now,
+      until,
+      attempt,
+      maxAttempts,
+      expected: true,
+    };
+  }
+  if (lower === "rate_limited" || lower === "rate-limited" || lower === "rate_limit") {
+    return {
+      kind: "rate_limited",
+      label: "Rate limited",
+      detail,
+      since: now,
+      until,
+      attempt,
+      maxAttempts,
+      expected: true,
+    };
+  }
+  return {
+    kind: "status",
+    label: rawStatus,
+    detail,
+    since: now,
+    until,
+    attempt,
+    maxAttempts,
+    expected: line.wait_expected === true || line.expected === true,
+  };
 }
 
 function onSystem(state: ThreadState, line: Json, s: Scratch): void {
@@ -655,16 +768,23 @@ function onSystem(state: ThreadState, line: Json, s: Scratch): void {
       state.cwd = str(line.cwd) ?? state.cwd;
       state.agentVersion = str(line.claude_code_version) ?? state.agentVersion;
       break;
-    case "task_summary":
-      state.activity = str(line.detail);
-      break;
     case "status": {
+      const mode = str(line.permissionMode)?.trim();
+      if (mode) state.permissionMode = mode;
+      if ("status" in line || "phase" in line) {
+        state.wait = waitFromStatus(line, state.lineAt);
+      }
+      // Mirror the common phases into the one-line activity too, so tool rows
+      // and the working fallback read the same text as the docked strip.
       const status = str(line.status);
       if (status === "requesting") state.activity = "Requesting…";
       else if (status === "compacting") state.activity = "Compacting context…";
       else if (line.status === null) state.activity = null;
       break;
     }
+    case "task_summary":
+      state.activity = str(line.detail);
+      break;
     case "post_turn_summary": {
       const summary: TurnSummary = {
         category: str(line.status_category) ?? "",
@@ -692,6 +812,7 @@ function onSystem(state: ThreadState, line: Json, s: Scratch): void {
       }
       break;
     case "compact_boundary":
+      if (state.wait?.kind === "compacting") state.wait = null;
       push(state, { kind: "notice", id: `n${uid(state)}`, turn: state.turn, tone: "info", text: "The agent compacted its context." });
       break;
     default:
@@ -735,6 +856,8 @@ function onMavi(state: ThreadState, line: Json): void {
       const sent = num(line.turn);
       const turn = sent === null ? state.turn + 1 : sent + scratchOf(state).turnBase;
       state.turn = Math.max(state.turn, turn);
+      state.wait = null;
+      state.turnStartedAt = num(line.at) ?? state.lineAt;
       if (line.automatic === true) {
         // A turn Claude Code started itself (a background task reporting
         // back): not the person's words, so not a message bubble.
@@ -880,6 +1003,8 @@ function onMavi(state: ThreadState, line: Json): void {
       state.ended = str(line.exit) ?? "ended";
       state.activity = null;
       state.rateLimit = null;
+      state.wait = null;
+      state.turnStartedAt = null;
       // A background task is a child of the agent's process group, which the
       // exit took down with it: none of them is still running.
       state.backgroundTasks = [];
@@ -985,6 +1110,7 @@ function onMavi(state: ThreadState, line: Json): void {
       break;
     case "mavi_rate_limit_resumed":
       state.rateLimit = null;
+      if (state.wait?.kind === "rate_limited") state.wait = null;
       push(state, {
         kind: "notice",
         id: `n${uid(state)}`,
@@ -995,6 +1121,7 @@ function onMavi(state: ThreadState, line: Json): void {
       break;
     case "mavi_rate_limit_cancelled":
       state.rateLimit = null;
+      if (state.wait?.kind === "rate_limited") state.wait = null;
       push(state, {
         kind: "notice",
         id: `n${uid(state)}`,
@@ -1005,6 +1132,7 @@ function onMavi(state: ThreadState, line: Json): void {
       break;
     case "mavi_rate_limit_exhausted": {
       state.rateLimit = null;
+      if (state.wait?.kind === "rate_limited") state.wait = null;
       const attempts = num(line.attempts);
       const maxAttempts = num(line.max_attempts);
       const detail = str(line.message);
@@ -1033,6 +1161,7 @@ export function applyLine(state: ThreadState, line: string, seq = 0, at: number 
   if (seq && seq <= state.lastSeq) return;
   if (seq) state.lastSeq = seq;
   state.lineAt = at !== null && Number.isFinite(at) && at > 0 ? at : null;
+  if (state.lineAt !== null) state.lastEventAt = state.lineAt;
   let value: unknown;
   try {
     value = JSON.parse(line);
@@ -1104,6 +1233,7 @@ export function applyLine(state: ThreadState, line: string, seq = 0, at: number 
         });
       }
       if (status && (status === "allowed" || status === "allowed_warning")) {
+        if (state.wait?.kind === "rate_limited") state.wait = null;
         return;
       }
       const parseReset = (v: unknown): number | null => {
@@ -1145,13 +1275,27 @@ export function applyLine(state: ThreadState, line: string, seq = 0, at: number 
         backend,
         observedAtMs: state.lineAt,
       };
+      const limitType = (str(info?.rateLimitType) ?? str(info?.rate_limit_type) ?? str(info?.limitType))?.trim() || null;
+      // The docked status strip reads the wait phase; the reset countdown
+      // comes from `until`, so a planned wait never trips the stall badge.
+      state.wait = {
+        kind: "rate_limited",
+        label: "Rate limited",
+        detail: limitType,
+        since: state.lineAt,
+        until: resetAtMs ?? (info ? parseWaitUntil(info, state.lineAt) : null),
+        attempt: null,
+        maxAttempts: null,
+        expected: true,
+      };
       const providerLabel = backend === "codex" ? "Codex" : "Claude Code";
+      const limitSuffix = limitType ? ` (${limitType})` : "";
       push(state, {
         kind: "notice",
         id: `n${uid(state)}`,
         turn: state.turn,
         tone: "info",
-        text: `${providerLabel} reached its usage limit. Auto-resume is scheduled.`,
+        text: `${providerLabel} reached its usage limit${limitSuffix}. Auto-resume is scheduled.`,
       });
       return;
     }
