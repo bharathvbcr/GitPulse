@@ -72,7 +72,6 @@
   import SessionNotificationBridge from "./lib/components/SessionNotificationBridge.svelte";
   import MaviBridge from "./lib/components/mavi/MaviBridge.svelte";
   import StatusBar from "./lib/components/StatusBar.svelte";
-  import CoachMark from "./lib/components/CoachMark.svelte";
   // The gate loads the tour's component only while the tour is open.
   import ProductTour from "./lib/components/onboarding/ProductTourGate.svelte";
   // The mods store (and the palette-action table it brings) is not needed for
@@ -100,6 +99,7 @@
     refreshToolConfig,
     refreshToolsStatus,
   } from "./lib/tools/onboardingStore";
+  import { markChecklistItem } from "./lib/tools/gettingStartedStore";
 
   const setupWizard = onboardingStore.wizard;
   import WorkspaceView from "./lib/components/WorkspaceView.svelte";
@@ -283,7 +283,14 @@
   function openCommandPalette() {
     paletteMounted = true;
     paletteOpenSignal += 1;
+    markChecklistItem("tryPalette");
   }
+
+  $effect(() => {
+    if ($repoStore.currentPath) {
+      markChecklistItem("openRepo");
+    }
+  });
 
   /** Opens Settings directly to a section, waiting for the lazy chunk on first open. */
   async function openSettingsSection(section: SettingsSectionId) {
@@ -850,6 +857,8 @@
     const openToolsSetup = () => openSetupWizard("devmap", "explain");
     window.addEventListener("gitpulse:setup-tools", openToolsSetup);
     track(() => window.removeEventListener("gitpulse:setup-tools", openToolsSetup));
+    window.addEventListener("waylode:open-palette", openCommandPalette);
+    track(() => window.removeEventListener("waylode:open-palette", openCommandPalette));
     void refreshToolsStatus();
     void refreshToolConfig();
 
@@ -2032,16 +2041,6 @@
       <StatusBar onOpenShortcuts={() => (isShortcutsOpen = true)} bind:shown={statusBarShown} />
       </svelte:boundary>
       {/if}
-
-    <!-- First-run coach mark onboarding tip -->
-    <CoachMark
-      id="coach-palette"
-      title="Command palette"
-      description="Press ⌘K anytime to search files, switch branches, run git commands, or jump to commits."
-      shortcut="⌘K"
-      active={Boolean($repoStore.currentPath)}
-      class="bottom-10 right-6"
-    />
   {/if}
   </div>
 

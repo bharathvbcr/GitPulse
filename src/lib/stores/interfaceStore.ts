@@ -126,6 +126,19 @@ export function isWatchScope(value: unknown): value is WatchScope {
   return value === "narrow" || value === "whole";
 }
 
+export interface GettingStartedCompleted {
+  openRepo: boolean;
+  chooseMode: boolean;
+  tryPalette: boolean;
+  optionalTools: boolean;
+}
+
+export interface GettingStartedPrefs {
+  collapsed: boolean;
+  dismissed: boolean;
+  completed: GettingStartedCompleted;
+}
+
 export interface InterfacePrefs extends AppearancePrefs {
   /**
    * Which accent tint the window wears. Applied as an inline `--c-accent`
@@ -424,6 +437,8 @@ export interface InterfacePrefs extends AppearancePrefs {
   terminalLauncher: SessionKind;
   /** Map of dismissed coach mark IDs. */
   seenCoachMarks: Record<string, boolean>;
+  /** Collapsible sidebar Getting Started checklist state. */
+  gettingStarted: GettingStartedPrefs;
   /**
    * Opt-in automatic release check. Off by default: GitPulse makes no network
    * request about itself until the user asks for one.
@@ -735,6 +750,16 @@ const DEFAULTS: InterfacePrefs = {
   terminalAgentComposer: false,
   terminalLauncher: "shell",
   seenCoachMarks: {},
+  gettingStarted: {
+    collapsed: true,
+    dismissed: false,
+    completed: {
+      openRepo: false,
+      chooseMode: false,
+      tryPalette: false,
+      optionalTools: false,
+    },
+  },
   checkForUpdates: false,
   lastUpdateCheckAt: 0,
   offerCrashReports: true,
@@ -787,6 +812,32 @@ function sanitizeCoachMarks(value: unknown): Record<string, boolean> {
   return out;
 }
 
+function sanitizeGettingStarted(value: unknown): GettingStartedPrefs {
+  const defaults = DEFAULTS.gettingStarted;
+  if (!value || typeof value !== "object" || Array.isArray(value)) {
+    return {
+      collapsed: defaults.collapsed,
+      dismissed: defaults.dismissed,
+      completed: { ...defaults.completed },
+    };
+  }
+  const raw = value as Record<string, unknown>;
+  const rawCompleted =
+    raw.completed && typeof raw.completed === "object" && !Array.isArray(raw.completed)
+      ? (raw.completed as Record<string, unknown>)
+      : {};
+  return {
+    collapsed: typeof raw.collapsed === "boolean" ? raw.collapsed : defaults.collapsed,
+    dismissed: typeof raw.dismissed === "boolean" ? raw.dismissed : defaults.dismissed,
+    completed: {
+      openRepo: rawCompleted.openRepo === true,
+      chooseMode: rawCompleted.chooseMode === true,
+      tryPalette: rawCompleted.tryPalette === true,
+      optionalTools: rawCompleted.optionalTools === true,
+    },
+  };
+}
+
 /**
  * A copy no caller can use to mutate DEFAULTS. The nested array and record
  * survive a spread by reference, so `{ ...DEFAULTS }` alone would hand every
@@ -810,6 +861,11 @@ function freshDefaults(): InterfacePrefs {
     taskBoards: {},
     taskHandoff: { ...DEFAULTS.taskHandoff },
     seenCoachMarks: { ...DEFAULTS.seenCoachMarks },
+    gettingStarted: {
+      collapsed: DEFAULTS.gettingStarted.collapsed,
+      dismissed: DEFAULTS.gettingStarted.dismissed,
+      completed: { ...DEFAULTS.gettingStarted.completed },
+    },
   };
 }
 
@@ -1019,6 +1075,7 @@ function readPrefs(): InterfacePrefs {
           ? clampPaneHeight(parsed.commitPaneHeight, COMMIT_PANE_BOUNDS)
           : DEFAULTS.commitPaneHeight,
       seenCoachMarks: sanitizeCoachMarks(parsed.seenCoachMarks),
+      gettingStarted: sanitizeGettingStarted(parsed.gettingStarted),
       // Anything other than an explicit `true` leaves the check off. A
       // corrupt or partially-written value must never opt a user in.
       checkForUpdates: parsed.checkForUpdates === true,
@@ -1430,6 +1487,10 @@ function createInterfaceStore() {
     dismissCoachMark: (id: string) =>
       patch((prefs) => ({ seenCoachMarks: { ...prefs.seenCoachMarks, [id]: true } })),
     resetCoachMarks: () => patch({ seenCoachMarks: {} }),
+    updateGettingStarted: (updater: (current: GettingStartedPrefs) => GettingStartedPrefs) =>
+      patch((prefs) => ({
+        gettingStarted: sanitizeGettingStarted(updater(prefs.gettingStarted)),
+      })),
     setBellAsksForReader: (on: boolean) => patch({ bellAsksForReader: on }),
     setWatchScope: (scope: WatchScope) => patch({ watchScope: isWatchScope(scope) ? scope : "narrow" }),
     setPreferredEditor: (editor: EditorChoice) =>

@@ -34,8 +34,17 @@ describe("product walkthrough lifecycle", () => {
     tour.next();
     const resumed = createProductTour(() => storage);
     resumed.initialize();
+    expect(get(resumed).open).toBe(false);
+    expect(get(resumed).step).toBe(1);
+    resumed.open();
     expect(get(resumed).open).toBe(true);
     expect(get(resumed).step).toBe(1);
+    // The app's gate asks for autoOpen, so a walkthrough left mid-way resumes
+    // on relaunch; a fresh profile is deferred and stays closed either way.
+    const relaunched = createProductTour(() => storage);
+    relaunched.initialize({ autoOpen: true });
+    expect(get(relaunched).open).toBe(true);
+    expect(get(relaunched).step).toBe(1);
   });
 
   it("persists Later without claiming completion and reopens at that step", () => {
@@ -49,12 +58,12 @@ describe("product walkthrough lifecycle", () => {
     expect(get(resumed).step).toBe(1);
   });
 
-  it("persists manual resume so a reload keeps the active tour open", () => {
+  it("persists manual resume step without auto-opening on reload", () => {
     const { tour, storage } = fixture();
     tour.initialize(); tour.open(); tour.next(); tour.dismiss(); tour.open();
     const resumed = createProductTour(() => storage);
     resumed.initialize();
-    expect(get(resumed).open).toBe(true);
+    expect(get(resumed).open).toBe(false);
     expect(get(resumed).step).toBe(1);
   });
 
@@ -98,6 +107,8 @@ describe("product walkthrough lifecycle", () => {
   it("ignores goTo while the tour is closed", () => {
     const { tour } = fixture();
     tour.initialize();
+    tour.open();
+    tour.dismiss();
     tour.goTo(3);
     expect(get(tour).open).toBe(false);
     expect(get(tour).step).toBe(0);
@@ -108,6 +119,9 @@ describe("product walkthrough lifecycle", () => {
     tour.initialize();
     expect(get(tour).open).toBe(false);
     expect(get(tour).status).toBe("deferred");
+    expect(get(tour).step).toBe(0);
+    tour.open();
+    expect(get(tour).open).toBe(true);
     expect(get(tour).step).toBe(0);
   });
 
@@ -149,7 +163,7 @@ describe("product walkthrough lifecycle", () => {
 
   it("initializes once and ignores navigation while closed", () => {
     const { tour } = fixture();
-    tour.initialize(); tour.dismiss(); tour.initialize(); tour.next(); tour.back();
+    tour.initialize(); tour.open(); tour.dismiss(); tour.initialize(); tour.next(); tour.back();
     expect(get(tour).open).toBe(false);
     expect(get(tour).step).toBe(0);
     expect(tour.finish()).toBe(false);

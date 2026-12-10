@@ -54,12 +54,13 @@ export function createProductTour(storage: () => TourStorage) {
   }
   return {
     subscribe,
-    initialize() {
+    initialize(options?: { autoOpen?: boolean }) {
       if (initialized) return;
       initialized = true;
+      const autoOpen = options?.autoOpen ?? false;
       try {
         const progress = parseProgress(storage().getItem(STORAGE_KEY));
-        publish({ ...progress, open: progress.status === "active" });
+        publish({ ...progress, open: autoOpen && progress.status === "active" });
       } catch {
         publish({ open: false, status: "deferred", error: "Walkthrough progress couldn't be loaded. You can continue from the beginning." });
       }

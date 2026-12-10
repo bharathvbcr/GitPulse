@@ -26,7 +26,9 @@
   // it, at launch. It is idempotent, so ProductTour's own call stays harmless.
   // Reading it here also means Settings' replay resumes from the saved step
   // rather than from step 0.
-  onMount(() => tour.initialize());
+  // `autoOpen` keeps that mid-way resume: the store itself never opens on
+  // initialize unless asked, so a fresh (deferred) profile stays closed.
+  onMount(() => tour.initialize({ autoOpen: true }));
 
   // Help → Guided Walkthrough…, the Welcome link, and the Command Palette
   // trigger this custom window event so App.svelte never statically imports

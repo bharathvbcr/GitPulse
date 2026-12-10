@@ -33,8 +33,9 @@ import type { DevcouncilPreset } from "./devcouncilInstall";
 import { formatError } from "../ui/formatError";
 import { describeError } from "../ui/copy/describeFailure";
 import { onboardingCoordinator } from "./onboardingCoordinator";
+import { markChecklistItem } from "./gettingStartedStore";
 
-export type WizardStep = "explain" | "source" | "preflight" | "install" | "verify" | "connect" | "done";
+export type WizardStep = "explain" | "install" | "connect";
 
 export interface StackInstallState {
   active: boolean;
@@ -272,6 +273,7 @@ export async function runInstall(
     }
     if (outcome.ok) {
       verify.set(await verifyTool(tool));
+      markChecklistItem("optionalTools");
     }
     return outcome;
   } catch (e) {
@@ -389,6 +391,7 @@ export async function runInstallStack(
 
     await refreshToolsStatus();
     await refreshSuiteStatus();
+    markChecklistItem("optionalTools");
     return true;
   } finally {
     stackInstall.update((s) => ({ ...s, active: false, currentLabel: null }));
@@ -463,6 +466,7 @@ export async function finishSetup(): Promise<boolean> {
     actionError.set(formatError(e));
     return false;
   }
+  markChecklistItem("optionalTools");
   closeSetupWizard();
   return true;
 }
