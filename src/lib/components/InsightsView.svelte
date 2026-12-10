@@ -27,11 +27,13 @@
     loadCoverage,
     loadHealth,
     loadStorage,
+    loadEnv,
   }: {
     loadPulse: ViewLoader;
     loadCoverage: ViewLoader;
     loadHealth: ViewLoader;
     loadStorage: ViewLoader;
+    loadEnv: ViewLoader;
   } = $props();
 
   const section = $derived(activeSectionFor("insights", $repoStore.viewSections));
@@ -74,6 +76,8 @@
       <LazyView load={loadHealth} name="Health" />
     {:else if section === "storage"}
       <LazyView load={loadStorage} name="Storage" />
+    {:else if section === "env"}
+      <LazyView load={loadEnv} name="Environment" />
     {:else}
       <LazyView load={loadPulse} name="Pulse" />
     {/if}

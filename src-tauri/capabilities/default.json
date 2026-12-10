@@ -496,6 +496,10 @@
     "allow-cmd-transcript-fts-search",
     "allow-cmd-mcp-inspector-recent",
     "allow-cmd-workspace-import-preview",
-    "allow-cmd-export-diagnostics-bundle"
+    "allow-cmd-export-diagnostics-bundle",
+    "allow-cmd-scan-env-parity",
+    "allow-cmd-reveal-env-value",
+    "allow-cmd-update-env-entry",
+    "allow-cmd-sync-missing-env-keys"
   ]
 }

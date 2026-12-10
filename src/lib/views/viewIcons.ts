@@ -10,6 +10,7 @@ import {
   GitGraph,
   HardDrive,
   HeartPulse,
+  KeyRound,
   LayoutDashboard,
   MessagesSquare,
   ListChecks,
@@ -59,6 +60,7 @@ export const SECTION_ICONS: Readonly<Record<ViewTab, Readonly<Record<string, Vie
     coverage: TestTube,
     health: HeartPulse,
     storage: HardDrive,
+    env: KeyRound,
   },
 };
 

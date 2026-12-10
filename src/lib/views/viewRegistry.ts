@@ -226,6 +226,13 @@ export const VIEW_REGISTRY: Readonly<Record<ViewTab, ViewRegistration>> = {
         summary: "Where disk went: git objects, worktrees, and ignored build artifacts.",
         paletteCommand: "Scan repository disk usage",
       },
+      {
+        id: "env",
+        label: "Environment",
+        summary:
+          "Environment file parity across worktrees, .gitignore protection status, and safe masked .env editing.",
+        paletteCommand: "Open Environment — .env parity and masked editor across worktrees",
+      },
     ],
   },
 };

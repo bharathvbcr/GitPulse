@@ -120,6 +120,68 @@ pub async fn cmd_scan_secrets(
     .await
 }
 
+/// Scans `.env*` files across the main checkout and all linked worktrees for
+/// key parity against `.env.example` / `.env.template` and checks live
+/// `.gitignore` status. Never returns plaintext secret values.
+#[tauri::command(async)]
+pub async fn cmd_scan_env_parity(
+    repo_path: String,
+) -> Result<crate::env_parity::EnvParityReport, IpcError> {
+    off_thread(move || crate::env_parity::scan_env_parity(&repo_path)).await
+}
+
+/// Reveals the plaintext value for a single requested key in a worktree's
+/// `.env*` file on explicit user action.
+#[tauri::command(async)]
+pub async fn cmd_reveal_env_value(
+    repo_path: String,
+    worktree_path: String,
+    relative_path: String,
+    key: String,
+) -> Result<crate::env_parity::RevealedEnvValue, IpcError> {
+    off_thread(move || {
+        crate::env_parity::reveal_env_value(&repo_path, &worktree_path, &relative_path, &key)
+    })
+    .await
+}
+
+/// Atomically updates (or appends) one key's value in a worktree's `.env*` file
+/// while preserving comments, blank lines, quoting, and file permissions.
+#[tauri::command(async)]
+pub async fn cmd_update_env_entry(
+    repo_path: String,
+    worktree_path: String,
+    relative_path: String,
+    key: String,
+    value: String,
+) -> Result<crate::env_parity::EnvUpdateResult, IpcError> {
+    off_thread(move || {
+        crate::env_parity::update_env_entry(
+            &repo_path,
+            &worktree_path,
+            &relative_path,
+            &key,
+            &value,
+        )
+    })
+    .await
+}
+
+/// Appends missing template keys as empty `KEY=` placeholders to a worktree's
+/// `.env*` file without copying plaintext secret values.
+#[tauri::command(async)]
+pub async fn cmd_sync_missing_env_keys(
+    repo_path: String,
+    worktree_path: String,
+    relative_path: String,
+    keys: Option<Vec<String>>,
+) -> Result<crate::env_parity::EnvSyncResult, IpcError> {
+    off_thread(move || {
+        crate::env_parity::sync_missing_env_keys(&repo_path, &worktree_path, &relative_path, keys)
+    })
+    .await
+}
+
 /// Full disk-usage scan of the repository (git internals, build/cache
 /// artifacts, large files, worktrees, stale-branch weight). The walk is
 /// budgeted and never follows symlinks; see `crate::storage`.
