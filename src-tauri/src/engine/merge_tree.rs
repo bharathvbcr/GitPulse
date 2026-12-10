@@ -265,16 +265,39 @@ pub(crate) fn prepare_with_message(
     };
 
     let target_tree = tree_of(repo, target_sha)?;
-    if !squash && fast_forward {
-        // The branch tip already contains the target. Recording another commit
-        // would hide that it was a fast-forward.
-        return Ok(branch_sha.to_string());
-    }
     if squash && merged_tree == target_tree {
         // Nothing new: the change is already on the target. An empty commit
         // would also leave a parked squash message behind, which the
         // in-checkout path deletes instead of committing.
         return Ok(target_sha.to_string());
+    }
+    // Defense-in-depth secret scan before landing the branch's commits into
+    // the target (covers both fast-forward and merge/squash commit-tree paths).
+    if let Err(err) = crate::leak_scan::range::guard_land_range(
+        repo,
+        target_sha,
+        branch_sha,
+        crate::leak_scan::staged::Policy::Enforce,
+    ) {
+        let now_ms = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX))
+            .unwrap_or(0);
+        let _ = crate::ledger::record_secret_gate_refusal(
+            &repo.to_string_lossy(),
+            "merge-tree",
+            "land",
+            &format!("land {branch} -> {target}"),
+            &err,
+            None,
+            now_ms,
+        );
+        return Err(refused(err));
+    }
+    if !squash && fast_forward {
+        // The branch tip already contains the target. Recording another commit
+        // would hide that it was a fast-forward.
+        return Ok(branch_sha.to_string());
     }
     // `commit-tree` runs no hooks. The in-checkout merge ran pre-commit,
     // pre-merge-commit and commit-msg (secret scanners live there), so a

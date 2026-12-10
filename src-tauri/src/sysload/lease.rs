@@ -502,7 +502,7 @@ fn parse_record(bytes: &[u8]) -> Option<LeaseRecord> {
 }
 
 /// The programs the app links into [`bin_dir`].
-pub const LINKED_PROGRAMS: [&str; 2] = ["cargo", "go"];
+pub const LINKED_PROGRAMS: [&str; 3] = ["cargo", "go", "git"];
 
 /// How long `gitpulse-hook --version` may take before the binary is taken as
 /// unverified. It answers from a constant, so this is only ever spent on a
@@ -763,7 +763,80 @@ pub fn launch_env(
     }
 }
 
-/// Makes `<config>/lease-bin/{cargo,go}` symlinks to `hook`, replacing a
+/// Environment overrides that place Waylode's `PATH` `git` shim ahead of the
+/// system `git` binary for every Waylode-launched terminal and agent session,
+/// while clearing any inherited `WAYLODE_GIT_SHIM_HELD` recursion guard.
+pub fn git_shim_launch_env(
+    config_dir: Option<&Path>,
+    existing_path: Option<&std::ffi::OsStr>,
+) -> Vec<(&'static str, Option<std::ffi::OsString>)> {
+    #[cfg(windows)]
+    const GIT_LINK_NAME: &str = "git.exe";
+    #[cfg(not(windows))]
+    const GIT_LINK_NAME: &str = "git";
+
+    let bin = config_dir.map(bin_dir);
+    let usable = bin.as_deref().is_some_and(|dir| {
+        let link = dir.join(GIT_LINK_NAME);
+        #[cfg(unix)]
+        {
+            link_problem(&link, None).is_none()
+        }
+        #[cfg(not(unix))]
+        {
+            link.is_file()
+        }
+    });
+    match (usable, bin) {
+        (true, Some(bin)) => vec![
+            ("PATH", Some(path_with_bin_first(&bin, existing_path))),
+            (
+                crate::hooks::lease_env::GIT_SHIM_BIN_ENV,
+                Some(bin.clone().into_os_string()),
+            ),
+            (
+                crate::hooks::lease_env::LEGACY_GIT_SHIM_BIN_ENV,
+                Some(bin.into_os_string()),
+            ),
+            (crate::hooks::lease_env::GIT_SHIM_HELD_ENV, None),
+            (crate::hooks::lease_env::LEGACY_GIT_SHIM_HELD_ENV, None),
+        ],
+        _ => vec![
+            (crate::hooks::lease_env::GIT_SHIM_BIN_ENV, None),
+            (crate::hooks::lease_env::LEGACY_GIT_SHIM_BIN_ENV, None),
+            (crate::hooks::lease_env::GIT_SHIM_HELD_ENV, None),
+            (crate::hooks::lease_env::LEGACY_GIT_SHIM_HELD_ENV, None),
+        ],
+    }
+}
+
+/// Installs `<config>/lease-bin/git.exe` on Windows via hard-link (falling back
+/// to file copy) so Waylode-launched shells intercept `git` on Windows too.
+#[cfg(windows)]
+pub fn ensure_git_shim_link(config_dir: &Path, hook: &Path) -> Result<(), String> {
+    if !hook.is_file() {
+        return Err(format!(
+            "{} does not exist, so git.exe shim cannot be installed",
+            hook.display()
+        ));
+    }
+    let bin = bin_dir(config_dir);
+    std::fs::create_dir_all(&bin).map_err(|e| format!("cannot create {}: {e}", bin.display()))?;
+    let target = bin.join("git.exe");
+    let tmp = bin.join(format!(".git.{}.exe.tmp", std::process::id()));
+    let _ = std::fs::remove_file(&tmp);
+    if std::fs::hard_link(hook, &tmp).is_err() {
+        std::fs::copy(hook, &tmp)
+            .map_err(|e| format!("cannot copy {} to {}: {e}", hook.display(), tmp.display()))?;
+    }
+    let _ = std::fs::remove_file(&target);
+    std::fs::rename(&tmp, &target).map_err(|e| {
+        let _ = std::fs::remove_file(&tmp);
+        format!("cannot install {}: {e}", target.display())
+    })
+}
+
+/// Makes `<config>/lease-bin/{cargo,go,git}` symlinks to `hook`, replacing a
 /// wrong or missing one by rename so a build never finds the folder half made.
 /// `Err` says what could not be done; links already right are left alone.
 ///

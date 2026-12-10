@@ -49,7 +49,10 @@ use crate::tool_config::LeaseMode;
 /// The subcommand: `waylode-hook lease -- cargo build`.
 pub const SUBCOMMAND: &str = "lease";
 
-pub use super::lease_env::{BIN_ENV, HELD_ENV, LEGACY_BIN_ENV, LEGACY_HELD_ENV, SHIM_HELD_ENV};
+pub use super::lease_env::{
+    BIN_ENV, GIT_SHIM_BIN_ENV, GIT_SHIM_HELD_ENV, HELD_ENV, LEGACY_BIN_ENV,
+    LEGACY_GIT_SHIM_BIN_ENV, LEGACY_GIT_SHIM_HELD_ENV, LEGACY_HELD_ENV, SHIM_HELD_ENV,
+};
 
 /// Test seams: the polling and announcing intervals, in milliseconds (clamped
 /// to a sane range). Real runs set neither. The directory and the program are

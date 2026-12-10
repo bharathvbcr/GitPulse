@@ -261,6 +261,11 @@ impl CommandError {
         }
     }
 
+    /// The structured detail its producer attached, if any.
+    pub(crate) fn detail(&self) -> Option<&serde_json::Value> {
+        self.origin.as_ref().and_then(|(_, detail)| detail.as_ref())
+    }
+
     /// True when the message contains `needle`.
     pub fn contains(&self, needle: &str) -> bool {
         self.message.contains(needle)

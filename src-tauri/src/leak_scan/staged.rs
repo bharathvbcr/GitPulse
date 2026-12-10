@@ -65,9 +65,13 @@ pub struct StagedScan {
     pub duration_ms: u64,
 }
 
-fn diff_args<'a>(extra: &[&'a str], pathspec: &'a [String]) -> Vec<&'a str> {
+fn diff_args<'a>(cached: bool, extra: &[&'a str], pathspec: &'a [String]) -> Vec<&'a str> {
     let mut args = vec!["diff"];
-    args.extend_from_slice(&DIFF_OPTIONS);
+    if cached {
+        args.extend_from_slice(&DIFF_OPTIONS);
+    } else {
+        args.extend_from_slice(&DIFF_OPTIONS[1..]);
+    }
     args.extend_from_slice(extra);
     if !pathspec.is_empty() {
         args.push("--");
@@ -80,14 +84,35 @@ fn diff_args<'a>(extra: &[&'a str], pathspec: &'a [String]) -> Vec<&'a str> {
 /// empty. Pass the exact pathspec strings the commit itself is given, so the
 /// scan and the commit cannot select different files.
 pub fn scan_staged(repo: &Path, pathspec: &[String]) -> Result<StagedScan, ScanFailure> {
+    scan_diff(repo, true, pathspec, "staged")
+}
+
+/// Scan unstaged working-tree changes to tracked or named files (for
+/// `git commit -a` / `--all` and explicit file pathspecs) so secrets modified
+/// in the working tree cannot slip past the index-only check.
+pub fn scan_worktree(repo: &Path, pathspec: &[String]) -> Result<StagedScan, ScanFailure> {
+    scan_diff(repo, false, pathspec, "working-tree")
+}
+
+fn scan_diff(
+    repo: &Path,
+    cached: bool,
+    pathspec: &[String],
+    label: &str,
+) -> Result<StagedScan, ScanFailure> {
     let started = Instant::now();
-    let raw = git(repo, &diff_args(&["--raw", "-z", "--no-abbrev"], pathspec))
-        .map_err(|_| ScanFailure("git could not list the staged changes".into()))?;
+    let raw = git(
+        repo,
+        &diff_args(cached, &["--raw", "-z", "--no-abbrev"], pathspec),
+    )
+    .map_err(|_| ScanFailure(format!("git could not list the {label} changes")))?;
     let entries = parse_raw(&raw).ok_or_else(|| {
-        ScanFailure("the staged-change listing was not in the expected form".into())
+        ScanFailure(format!(
+            "the {label}-change listing was not in the expected form"
+        ))
     })?;
-    let patch = git(repo, &diff_args(&["-p", "-U0"], pathspec))
-        .map_err(|_| ScanFailure("git could not produce the staged diff".into()))?;
+    let patch = git(repo, &diff_args(cached, &["-p", "-U0"], pathspec))
+        .map_err(|_| ScanFailure(format!("git could not produce the {label} diff")))?;
     let sections = parse_patch(&patch).map_err(|e| ScanFailure(e.describe().into()))?;
     // Both listings come from one diff queue; `pair_sections` is the one place
     // they are matched, and refuses what it cannot explain.
@@ -106,6 +131,10 @@ pub fn scan_staged(repo: &Path, pathspec: &[String]) -> Result<StagedScan, ScanF
             // replaced it.
             if !removed_half && entry.has_blob() {
                 blobs.push(entry);
+            } else if !removed_half && !cached {
+                // Working-tree binary diffs carry a zero dst_oid; scan the
+                // file on disk directly, failing closed if it cannot be read.
+                scan_worktree_binary(repo, &entry.path, &mut tally);
             }
             continue;
         }
@@ -125,6 +154,23 @@ pub fn scan_staged(repo: &Path, pathspec: &[String]) -> Result<StagedScan, ScanF
         tally,
         duration_ms: u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX),
     })
+}
+
+fn scan_worktree_binary(repo: &Path, rel_path: &str, tally: &mut Tally) {
+    let full = repo.join(rel_path);
+    let Ok(meta) = std::fs::metadata(&full) else {
+        tally.skip(rel_path, SkipReason::Unreadable, None);
+        return;
+    };
+    let size = meta.len();
+    if size > BATCH_BLOB_BYTES {
+        tally.skip(rel_path, SkipReason::Oversized, Some(size));
+        return;
+    }
+    match std::fs::read(&full) {
+        Ok(bytes) => tally.scan_blob(rel_path, &bytes),
+        Err(_) => tally.skip(rel_path, SkipReason::Unreadable, Some(size)),
+    }
 }
 
 /// Read and scan staged binary blobs by object id, within the per-blob cap
@@ -309,6 +355,33 @@ pub fn guard_commit(repo: &Path, pathspec: &[String], policy: Policy) -> Result<
     }
 }
 
+/// The commit gate for working-tree changes that `git commit -a` / `--all` or
+/// explicit file pathspecs would stage and commit.
+pub fn guard_commit_worktree(
+    repo: &Path,
+    pathspec: &[String],
+    policy: Policy,
+) -> Result<(), CommandError> {
+    if policy == Policy::HumanOverride {
+        return Ok(());
+    }
+    match scan_worktree(repo, pathspec) {
+        Ok(scan) if scan.tally.is_clean() => {
+            log::info!(
+                target: "leak_scan",
+                "working-tree changes scanned clean by {ENGINE}: {} inputs, {} lines, {} bytes in {} ms",
+                scan.tally.inputs_scanned,
+                scan.tally.lines_scanned,
+                scan.tally.bytes_scanned,
+                scan.duration_ms
+            );
+            Ok(())
+        }
+        Ok(scan) => Err(refusal(Gate::Commit, Some(&scan.tally), None)),
+        Err(failure) => Err(refusal(Gate::Commit, None, Some(&failure))),
+    }
+}
+
 /// A path as it may appear in a refusal: file names are text an agent wrote,
 /// so they pass the same redaction as everything else that is displayed.
 fn shown(path: &str) -> String {
@@ -324,6 +397,8 @@ pub enum Gate {
     /// A push of the commits the remote does not have
     /// ([`super::range::guard_push`]).
     Push,
+    /// An ODB batch or single-branch landing (`land_queue`, `merge_tree`).
+    Land,
 }
 
 impl Gate {
@@ -342,6 +417,13 @@ impl Gate {
                 unread: "The commits this push would send could not be scanned",
                 remedy: "Each of these is in a commit the push would send, and a later commit that deletes it does not take it out of history: rewrite the commits that added it (an interactive rebase, for example) before pushing.",
                 inputs: "input the push would send",
+            },
+            Self::Land => GateWording {
+                name: "land",
+                stopped: "Landing blocked by the secret scan. Nothing was landed.",
+                unread: "The commits this lane would land could not be scanned",
+                remedy: "Remove the credential from the lane's commits (for example, with an interactive rebase) before landing into the target branch.",
+                inputs: "input the lane would land",
             },
         }
     }

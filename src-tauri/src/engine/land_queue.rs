@@ -1270,9 +1270,7 @@ impl LandQueueRegistry {
             };
 
             let cur_tree = quarantine.tree_of(&cur)?;
-            let next_cur = if !req.squash && fast_forward {
-                req.source_oid.clone()
-            } else if req.squash && merged_tree == cur_tree {
+            if req.squash && merged_tree == cur_tree {
                 steps.push((
                     orig_idx,
                     StepResult::AlreadyLanded {
@@ -1281,6 +1279,43 @@ impl LandQueueRegistry {
                     },
                 ));
                 continue;
+            }
+            // Defense-in-depth secret scan before landing this lane into the
+            // target branch (covers both fast-forward and merge/squash paths).
+            // Use `tip` (the target branch base tip, which always lives in the
+            // main ODB unlike quarantined intermediate tips) as the exclusion base.
+            if let Err(err) = crate::leak_scan::range::guard_land_range(
+                repo,
+                tip,
+                &req.source_oid,
+                crate::leak_scan::staged::Policy::Enforce,
+            ) {
+                let now_ms = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map(|d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX))
+                    .unwrap_or(0);
+                let _ = crate::ledger::record_secret_gate_refusal(
+                    &repo.to_string_lossy(),
+                    "land-queue",
+                    "land",
+                    &format!("land {} -> {target_branch}", req.branch),
+                    &err,
+                    None,
+                    now_ms,
+                );
+                steps.push((
+                    orig_idx,
+                    StepResult::Fail {
+                        err: LandError::Rejected {
+                            message: err.into_message(),
+                        },
+                        tip_independent: false,
+                    },
+                ));
+                continue;
+            }
+            let next_cur = if !req.squash && fast_forward {
+                req.source_oid.clone()
             } else {
                 let mut gate = |args: &[&str]| harness_policy_gate(repo, args);
                 let hooks =

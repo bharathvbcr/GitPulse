@@ -943,12 +943,19 @@ fn git_command_with_env(
     // posix_spawn on macOS, without lossy conversion or a permanent cache
     // that would ignore a replaced/removed executable. Relative entries need
     // the OS's child-cwd semantics and deliberately retain the fallback.
-    let program = child_path.as_deref().and_then(|path| {
+    // Always skip Waylode's `git` shim directory and any `waylode-hook` /
+    // `gitpulse-hook` binary so internal `git_cli` calls never recurse through
+    // the `PATH` shim (especially when `leak_scan` runs inside the shim).
+    let shim_skip = crate::hooks::git_shim::shim_skip_dirs();
+    let resolve_source_path = child_path.as_deref().or(path_var);
+    let program = resolve_source_path.and_then(|path| {
         let dirs: Vec<PathBuf> = std::env::split_paths(path).collect();
-        dirs.iter()
-            .all(|dir| dir.is_absolute())
-            .then(|| find_in_dirs("git", &dirs))
-            .flatten()
+        if dirs.iter().all(|dir| dir.is_absolute()) {
+            crate::hooks::git_shim::resolve_real_git(path, &shim_skip, None)
+                .or_else(|| find_in_dirs("git", &dirs))
+        } else {
+            None
+        }
     });
     #[cfg(target_os = "macos")]
     let program = program.map(|resolved| {
@@ -984,6 +991,7 @@ fn git_command_with_env(
         _ => cmd.args(args),
     };
     pin_git_environment(&mut cmd);
+    cmd.env(crate::hooks::lease_env::GIT_SHIM_HELD_ENV, "1");
     if NO_LAZY_FETCH.get() {
         // Set after the scrub, like the other pins: a missing object of a
         // partial clone is then an error instead of a fetch from the remote.

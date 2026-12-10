@@ -6543,6 +6543,105 @@ pub fn record_op_snapshot_event(
     })
 }
 
+/// Appends a structured audit row when a secret gate (`waylode-git-shim`,
+/// `land-queue`, or `merge-tree`) blocks a commit, push, or landing.
+///
+/// The recorded `verdict_json` conforms to `PolicyVerdict` (`status: blocked`,
+/// `rule: "path.secret"`, `severity: "hard"`) and `detail_json` carries a
+/// `secret_gate` payload matching Manvi `policy.check.command`'s
+/// `SecretGateReport` so policy reporting stays unified across desktop and
+/// harness views.
+#[allow(clippy::too_many_arguments)]
+pub fn record_secret_gate_refusal(
+    repo_path: &str,
+    actor_id: &str,
+    gate: &str,
+    command: &str,
+    error: &crate::ipc_error::CommandError,
+    session_id: Option<&str>,
+    now_ms: u64,
+) -> Option<i64> {
+    let (anchor, worktree, task_id, stamp) = op_log_context(repo_path, None, now_ms);
+    let reason = error.message().to_string();
+    let raw_detail = error
+        .detail()
+        .cloned()
+        .unwrap_or_else(|| serde_json::json!({}));
+    let hits_total = raw_detail
+        .get("hits_total")
+        .and_then(serde_json::Value::as_u64)
+        .unwrap_or(0);
+    let skipped_total = raw_detail
+        .get("skipped_total")
+        .and_then(serde_json::Value::as_u64)
+        .unwrap_or(0);
+    let has_failure = raw_detail.get("failure").is_some_and(|v| !v.is_null());
+    let engine = raw_detail
+        .get("engine")
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or(crate::leak_scan::ENGINE);
+    let secret_gate_status = if has_failure && hits_total == 0 {
+        "error"
+    } else {
+        "blocked"
+    };
+    let verdict = crate::harness::PolicyVerdict {
+        status: crate::harness::PolicyStatus::Blocked,
+        checked: true,
+        target: command.to_string(),
+        rule: "path.secret".to_string(),
+        severity: "hard".to_string(),
+        reason: reason.clone(),
+        demoted: String::new(),
+        grant_id: String::new(),
+        granted_by: String::new(),
+        widened: String::new(),
+        degraded: Vec::new(),
+        task_id: task_id.clone().unwrap_or_default(),
+        detail: String::new(),
+        detail_code: String::new(),
+    };
+    let detail = serde_json::json!({
+        "source": actor_id,
+        "gate": gate,
+        "engine": engine,
+        "secret_gate": {
+            "status": secret_gate_status,
+            "gate": gate,
+            "engine": engine,
+            "reason": reason,
+            "hits_total": hits_total,
+            "skipped_total": skipped_total,
+        },
+        "scan": raw_detail,
+    });
+    let actor_kind = if crate::env_compat::var_compat(
+        crate::hooks::AGENT_KIND_ENV,
+        crate::hooks::LEGACY_AGENT_KIND_ENV,
+    )
+    .is_some()
+    {
+        ActorKind::Agent
+    } else {
+        ActorKind::System
+    };
+    record(Draft {
+        repo_path: anchor,
+        worktree_path: worktree,
+        actor_kind: Some(actor_kind),
+        actor_id: Some(actor_id.to_string()),
+        session_id: session_id.map(str::to_string),
+        task_id,
+        action: format!("secret_gate.{gate}.blocked"),
+        object: Some(command.to_string()),
+        outcome: Some(Outcome::Blocked),
+        verdict_json: serde_json::to_string(&verdict).ok(),
+        detail_json: serde_json::to_string(&detail).ok(),
+        event_stamp: Some(stamp),
+        ..Default::default()
+    })
+}
+
 /// Appends the ledger row for a landing that ran no verification and would be
 /// refused once landing fails closed (phase A: recorded, nothing refused).
 #[allow(clippy::too_many_arguments)]

@@ -45,11 +45,12 @@
 //! scan, plus [`super::staged`]'s blob budgets. Each bound reached is a
 //! counted skip, and a skip refuses the push like a finding does.
 //!
-//! **Not covered.** Commit messages and tag messages; a push GitPulse does
-//! not run (a shell or an agent's `git push`, the console's argv); and a ref
-//! that moves between this scan and the push, which sends what the ref then
-//! holds. Missing objects are not fetched from a promisor remote: a commit
-//! whose objects are not all here fails the scan.
+//! **Not covered.** Commit messages and tag messages; a caller that hardcodes
+//! an absolute path such as `/usr/bin/git` outside `PATH` (whose commits are
+//! still caught by the ODB batch-landing gate); and a ref that moves between
+//! this scan and the push, which sends what the ref then holds. Missing
+//! objects are not fetched from a promisor remote: a commit whose objects are
+//! not all here fails the scan.
 
 use super::staged::{refusal, scan_blobs, Gate, Policy, ScanFailure};
 use super::{
@@ -746,6 +747,177 @@ pub fn guard_push_within(
         }
         Ok(scan) => Err(refusal(Gate::Push, Some(&scan.tally), None)),
         Err(failure) => Err(refusal(Gate::Push, None, Some(&failure))),
+    }
+}
+
+/// Resolve what a raw `git push` invocation with explicit flags/refspecs would
+/// send. Used by the `PATH` `git` shim so `--all`, `--tags`, `--mirror`, and
+/// multi-refspec pushes are scanned with [`RangeLimits::DEFAULT`].
+pub fn resolve_push_specs(
+    repo: &Path,
+    remote: Option<&str>,
+    refspecs: &[String],
+    push_all: bool,
+    push_tags: bool,
+    push_mirror: bool,
+) -> Result<PushRange, ScanFailure> {
+    if !push_all && !push_tags && !push_mirror && refspecs.is_empty() {
+        return resolve_push(repo, remote, PushRefs::Branch(None));
+    }
+    let head = text(
+        &git(repo, &["rev-parse", "--symbolic-full-name", "HEAD"])
+            .map_err(|_| ScanFailure("git could not read the current branch".into()))?,
+    );
+    let current = head.starts_with("refs/heads/").then_some(head.as_str());
+    let remote = match remote {
+        Some(remote) => remote.to_string(),
+        None => {
+            if let Some(branch) = current {
+                let named = text(
+                    &git(
+                        repo,
+                        &["for-each-ref", "--format=%(push:remotename)", branch],
+                    )
+                    .map_err(|_| ScanFailure("git could not tell where this push goes".into()))?,
+                );
+                if !named.is_empty() {
+                    named
+                } else {
+                    "origin".to_string()
+                }
+            } else {
+                "origin".to_string()
+            }
+        }
+    };
+
+    let mut include = Vec::new();
+    let mut non_commits = Vec::new();
+    if push_mirror {
+        ref_commits(repo, &["refs/"], &mut include, &mut non_commits)?;
+    } else {
+        if push_all {
+            ref_commits(repo, &["refs/heads/"], &mut include, &mut non_commits)?;
+        }
+        if push_tags {
+            ref_commits(repo, &["refs/tags/"], &mut include, &mut non_commits)?;
+        }
+        for spec in refspecs {
+            refspec_commits(repo, spec, &mut include, &mut non_commits)?;
+        }
+    }
+
+    let names =
+        git(repo, &["remote"]).map_err(|_| ScanFailure("git could not list the remotes".into()))?;
+    let nested: Vec<String> = String::from_utf8_lossy(&names)
+        .lines()
+        .map(str::trim)
+        .filter(|name| !name.is_empty() && *name != remote)
+        .filter(|name| name.starts_with(&format!("{remote}/")))
+        .map(|name| format!("refs/remotes/{name}/"))
+        .collect();
+    let prefix = format!("refs/remotes/{remote}/");
+    let tracking = git(
+        repo,
+        &[
+            "for-each-ref",
+            "--format=%(refname)%00%(objectname)%00%(objecttype)%00%(*objectname)%00%(*objecttype)",
+            &prefix,
+        ],
+    )
+    .map_err(|_| ScanFailure("git could not list the remote's tracking refs".into()))?;
+    let mut exclude = Vec::new();
+    for line in tracking.split(|b| *b == b'\n').filter(|l| !l.is_empty()) {
+        let fields: Vec<String> = line
+            .split(|b| *b == 0)
+            .map(|f| String::from_utf8_lossy(f).into_owned())
+            .collect();
+        let [name, oid, kind, peeled, peeled_kind] = fields.as_slice() else {
+            continue;
+        };
+        if nested.iter().any(|n| name.starts_with(n)) {
+            continue;
+        }
+        match (kind.as_str(), peeled_kind.as_str()) {
+            ("commit", _) => exclude.push(oid.clone()),
+            ("tag", "commit") => exclude.push(peeled.clone()),
+            _ => {}
+        }
+    }
+    Ok(PushRange {
+        remote,
+        include,
+        exclude,
+        non_commits,
+    })
+}
+
+/// Push gate for arbitrary raw `git push` invocations from the `PATH` `git` shim.
+pub fn guard_push_specs(
+    repo: &Path,
+    remote: Option<&str>,
+    refspecs: &[String],
+    push_all: bool,
+    push_tags: bool,
+    push_mirror: bool,
+    policy: Policy,
+) -> Result<(), CommandError> {
+    if policy == Policy::HumanOverride {
+        return Ok(());
+    }
+    let scan = resolve_push_specs(repo, remote, refspecs, push_all, push_tags, push_mirror)
+        .and_then(|range| scan_range(repo, &range, RangeLimits::DEFAULT));
+    match scan {
+        Ok(scan) if scan.tally.is_clean() => {
+            log::info!(
+                target: "leak_scan",
+                "push scanned clean by {ENGINE}: {} commits, {} inputs, {} lines, {} bytes in {} ms",
+                scan.commits_scanned,
+                scan.tally.inputs_scanned,
+                scan.tally.lines_scanned,
+                scan.tally.bytes_scanned,
+                scan.duration_ms
+            );
+            Ok(())
+        }
+        Ok(scan) => Err(refusal(Gate::Push, Some(&scan.tally), None)),
+        Err(failure) => Err(refusal(Gate::Push, None, Some(&failure))),
+    }
+}
+
+/// Defense-in-depth landing gate for ODB batch and single-branch landings
+/// (`land_queue`, `merge_tree`). Scans every commit reachable from `source_sha`
+/// and not already reachable from `target_sha` using [`RangeLimits::DEFAULT`].
+pub fn guard_land_range(
+    repo: &Path,
+    target_sha: &str,
+    source_sha: &str,
+    policy: Policy,
+) -> Result<(), CommandError> {
+    if policy == Policy::HumanOverride {
+        return Ok(());
+    }
+    let range = PushRange {
+        remote: "land".to_string(),
+        include: vec![source_sha.to_string()],
+        exclude: vec![target_sha.to_string()],
+        non_commits: Vec::new(),
+    };
+    match scan_range(repo, &range, RangeLimits::DEFAULT) {
+        Ok(scan) if scan.tally.is_clean() => {
+            log::info!(
+                target: "leak_scan",
+                "land range scanned clean by {ENGINE}: {} commits, {} inputs, {} lines, {} bytes in {} ms",
+                scan.commits_scanned,
+                scan.tally.inputs_scanned,
+                scan.tally.lines_scanned,
+                scan.tally.bytes_scanned,
+                scan.duration_ms
+            );
+            Ok(())
+        }
+        Ok(scan) => Err(refusal(Gate::Land, Some(&scan.tally), None)),
+        Err(failure) => Err(refusal(Gate::Land, None, Some(&failure))),
     }
 }
 

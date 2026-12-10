@@ -3134,6 +3134,8 @@ fn normalize_task_environment(cmd: &mut CommandBuilder, cwd: &std::path::Path) {
                 | "GIT_CONFIG_PARAMETERS"
                 | crate::agent_env::CLAUDE_CODE
                 | crate::agent_env::CLAUDE_CODE_ENTRYPOINT
+                | crate::hooks::lease_env::GIT_SHIM_HELD_ENV
+                | crate::hooks::lease_env::LEGACY_GIT_SHIM_HELD_ENV
         ) || name.starts_with("GIT_CONFIG_KEY_")
             || name.starts_with("GIT_CONFIG_VALUE_")
         {
@@ -5457,7 +5459,8 @@ fn start_session_with<O: SessionObserver + ?Sized + 'static>(
     }
     // An agent CLI's builds go through the build-lease wrapper: its PATH
     // starts with the app's `lease-bin` links. A plain shell tab is a person's
-    // own and is not gated.
+    // own and is not build-lease gated.
+    let lease_config = crate::tool_config::default_config_dir();
     if launcher_kind(&resolved).is_some() {
         let existing = cmd.get_env("PATH").map(std::ffi::OsStr::to_os_string);
         // The lease-bin links are shell wrappers (`hooks::lease_wrapper`,
@@ -5481,9 +5484,22 @@ fn start_session_with<O: SessionObserver + ?Sized + 'static>(
         };
         #[cfg(not(unix))]
         let enabled = false;
-        let config = crate::tool_config::default_config_dir();
         for (name, value) in
-            crate::sysload::lease::launch_env(config.as_deref(), existing.as_deref(), enabled)
+            crate::sysload::lease::launch_env(lease_config.as_deref(), existing.as_deref(), enabled)
+        {
+            match value {
+                Some(value) => cmd.env(name, value),
+                None => cmd.env_remove(name),
+            }
+        }
+    }
+    // Every Waylode-launched terminal (agent or plain worktree shell) gets the
+    // `PATH` `git` shim ahead of system `git` when installed, so `git commit`
+    // and `git push` (including `--no-verify`) pass through the secret gate.
+    {
+        let existing = cmd.get_env("PATH").map(std::ffi::OsStr::to_os_string);
+        for (name, value) in
+            crate::sysload::lease::git_shim_launch_env(lease_config.as_deref(), existing.as_deref())
         {
             match value {
                 Some(value) => cmd.env(name, value),

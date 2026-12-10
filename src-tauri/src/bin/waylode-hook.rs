@@ -45,6 +45,12 @@ fn main() {
     // spawn budget the app and the agent servers spend. First, before any
     // spawn builds the gate; this only records the choice and blocks on nothing.
     waylode_lib::engine::process::run_process_with_shared_spawn_budget();
+    // When invoked as `git` (via Waylode's shim directory on PATH) or as
+    // `waylode-hook git-shim`, intercept commit/push secret scanning and
+    // exec/spawn the real `git` binary with no hook deadline or signal handler.
+    if let Some(code) = hooks::git_shim::maybe_run() {
+        std::process::exit(code);
+    }
     // A build leased through this binary (`cargo` or `go` through the app's
     // `lease-bin` links, or `gitpulse-hook lease -- <program>`) may wait for a
     // slot for hours and then becomes the build. It must start no hook
