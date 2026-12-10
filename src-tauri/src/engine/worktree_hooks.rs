@@ -1,10 +1,12 @@
-//! Declarative lifecycle hooks for GitPulse worktrees.
+//! Declarative lifecycle hooks for Waylode worktrees.
 //!
-//! Allows teams and workflows to configure lifecycle steps in `.gitpulse/hooks.toml`
-//! (or `.gitpulse/hooks.json`):
+//! Allows teams and workflows to configure lifecycle steps in `.waylode/hooks.json`,
+//! `.waylode/hooks.toml`, `.gitpulse/hooks.json`, `.gitpulse/hooks.toml`,
+//! `conductor.json`, `.conductor/settings.toml`, or `.cursor/worktrees.json`:
 //! - `post_create`: Run setup commands (e.g. `npm ci`, database seeding) in newly created worktrees.
 //! - `pre_merge`: Run checks/tests prior to merging a worktree into main.
-//! - `post_merge`: Run teardown/cleanup actions.
+//! - `post_merge`: Run post-merge actions in the main checkout.
+//! - `pre_remove`: Run teardown/archive commands before a worktree is deleted.
 //!
 //! # Security
 //! The file lives in the working tree, so whoever can write the tree (a pulled
@@ -41,7 +43,9 @@ const MAX_HOOK_COMMAND_CHARS: usize = 4096;
 /// Where approvals live, under the GitPulse configuration directory.
 const APPROVAL_DIR: &str = "worktree-hook-approvals-v1";
 
-/// Configuration read from `.gitpulse/hooks.toml` or `.gitpulse/hooks.json`.
+/// Configuration read from a worktree hooks file (`.waylode/hooks.*`,
+/// `.gitpulse/hooks.*`, `conductor.json`, `.conductor/settings.toml`, or
+/// `.cursor/worktrees.json`).
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
 pub struct WorktreeHooksConfig {
     #[serde(default)]
@@ -50,6 +54,8 @@ pub struct WorktreeHooksConfig {
     pub pre_merge: Vec<String>,
     #[serde(default)]
     pub post_merge: Vec<String>,
+    #[serde(default)]
+    pub pre_remove: Vec<String>,
 }
 
 impl WorktreeHooksConfig {
@@ -58,6 +64,7 @@ impl WorktreeHooksConfig {
             "post_create" => Ok(&self.post_create),
             "pre_merge" => Ok(&self.pre_merge),
             "post_merge" => Ok(&self.post_merge),
+            "pre_remove" => Ok(&self.pre_remove),
             other => Err(format!("Unknown worktree hook '{other}'").into()),
         }
     }
@@ -106,60 +113,221 @@ pub struct WorktreeHooksPreview {
     pub approved: bool,
 }
 
-/// Reads `.gitpulse/hooks.json`, else `.gitpulse/hooks.toml`, from `repo_root`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum HooksFileFormat {
+    WaylodeJson,
+    WaylodeToml,
+    ConductorJson,
+    ConductorToml,
+    CursorJson,
+}
+
+/// Supported hook config files in fixed precedence order.
+const HOOKS_FILE_CANDIDATES: &[(&str, HooksFileFormat)] = &[
+    (".waylode/hooks.json", HooksFileFormat::WaylodeJson),
+    (".waylode/hooks.toml", HooksFileFormat::WaylodeToml),
+    (".gitpulse/hooks.json", HooksFileFormat::WaylodeJson),
+    (".gitpulse/hooks.toml", HooksFileFormat::WaylodeToml),
+    ("conductor.json", HooksFileFormat::ConductorJson),
+    (".conductor/settings.toml", HooksFileFormat::ConductorToml),
+    (".cursor/worktrees.json", HooksFileFormat::CursorJson),
+];
+
+fn validate_config_limits(file: &str, config: &WorktreeHooksConfig) -> Result<(), CommandError> {
+    for list in [
+        &config.post_create,
+        &config.pre_merge,
+        &config.post_merge,
+        &config.pre_remove,
+    ] {
+        if list.len() > MAX_HOOK_COMMANDS
+            || list
+                .iter()
+                .any(|c| c.chars().count() > MAX_HOOK_COMMAND_CHARS)
+        {
+            return Err(format!(
+                "Invalid {file}: a hook lists more than {MAX_HOOK_COMMANDS} commands or a command over {MAX_HOOK_COMMAND_CHARS} characters"
+            )
+            .into());
+        }
+    }
+    Ok(())
+}
+
+/// Reads the highest-precedence worktree hooks file from `repo_root`.
+///
+/// Precedence order:
+/// 1. `.waylode/hooks.json`
+/// 2. `.waylode/hooks.toml`
+/// 3. `.gitpulse/hooks.json`
+/// 4. `.gitpulse/hooks.toml`
+/// 5. `conductor.json`
+/// 6. `.conductor/settings.toml`
+/// 7. `.cursor/worktrees.json`
 ///
 /// `Ok(None)` is "no hooks file". A file that cannot be read, is too large or
-/// does not parse is an error: it used to fall through to the other format or
-/// to no hooks, so a typo turned a team's pre-merge checks off without a word.
+/// does not parse is an error: never fall back silently to a lower-precedence
+/// file when a higher-precedence hooks file has an error.
 fn read_hooks_file(repo_root: &Path) -> Result<Option<LoadedHooks>, CommandError> {
-    let dir = repo_root.join(".gitpulse");
-    for (file, is_json) in [("hooks.json", true), ("hooks.toml", false)] {
-        let path = dir.join(file);
+    for &(rel_path, format) in HOOKS_FILE_CANDIDATES {
+        let path = repo_root.join(rel_path);
         let meta = match fs::symlink_metadata(&path) {
             Ok(meta) => meta,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
-            Err(e) => return Err(format!("Cannot read .gitpulse/{file}: {e}").into()),
+            Err(e) => return Err(format!("Cannot read {rel_path}: {e}").into()),
         };
         if !meta.is_file() {
-            return Err(format!("Refusing .gitpulse/{file}: it is not a regular file").into());
+            return Err(format!("Refusing {rel_path}: it is not a regular file").into());
         }
         if meta.len() > MAX_HOOKS_FILE_BYTES {
             return Err(format!(
-                "Refusing .gitpulse/{file}: {} bytes is over the {MAX_HOOKS_FILE_BYTES} byte limit",
+                "Refusing {rel_path}: {} bytes is over the {MAX_HOOKS_FILE_BYTES} byte limit",
                 meta.len()
             )
             .into());
         }
         let content =
-            fs::read_to_string(&path).map_err(|e| format!("Cannot read .gitpulse/{file}: {e}"))?;
-        let config = if is_json {
-            parse_json_hooks(&content)
-        } else {
-            parse_simple_toml_hooks(&content)
+            fs::read_to_string(&path).map_err(|e| format!("Cannot read {rel_path}: {e}"))?;
+        let config = match format {
+            HooksFileFormat::WaylodeJson => parse_json_hooks(&content),
+            HooksFileFormat::WaylodeToml => parse_simple_toml_hooks(&content),
+            HooksFileFormat::ConductorJson => parse_conductor_json_hooks(&content),
+            HooksFileFormat::ConductorToml => parse_conductor_toml_hooks(&content),
+            HooksFileFormat::CursorJson => parse_cursor_worktrees_hooks(&content),
         }
-        .map_err(|e| e.wrap(|e| format!("Invalid .gitpulse/{file}: {e}")))?;
-        for list in [&config.post_create, &config.pre_merge, &config.post_merge] {
-            if list.len() > MAX_HOOK_COMMANDS
-                || list
-                    .iter()
-                    .any(|c| c.chars().count() > MAX_HOOK_COMMAND_CHARS)
-            {
-                return Err(format!(
-                    "Invalid .gitpulse/{file}: a hook lists more than {MAX_HOOK_COMMANDS} commands or a command over {MAX_HOOK_COMMAND_CHARS} characters"
-                ).into());
-            }
-        }
+        .map_err(|e| e.wrap(|e| format!("Invalid {rel_path}: {e}")))?;
+        validate_config_limits(rel_path, &config)?;
         return Ok(Some(LoadedHooks {
-            file: if is_json {
-                ".gitpulse/hooks.json"
-            } else {
-                ".gitpulse/hooks.toml"
-            },
+            file: rel_path,
             content,
             config,
         }));
     }
     Ok(None)
+}
+
+/// Parses a JSON value that may be a single command string, an array of
+/// command strings, or `null`.
+fn parse_json_string_or_list(
+    value: &serde_json::Value,
+    field: &str,
+) -> Result<Vec<String>, CommandError> {
+    match value {
+        serde_json::Value::Null => Ok(Vec::new()),
+        serde_json::Value::String(s) => {
+            if s.trim().is_empty() {
+                Ok(Vec::new())
+            } else {
+                Ok(vec![s.clone()])
+            }
+        }
+        serde_json::Value::Array(items) => {
+            let mut out = Vec::with_capacity(items.len());
+            for item in items {
+                let s = item
+                    .as_str()
+                    .ok_or_else(|| format!("{field}: expected a string or array of strings"))?;
+                if !s.trim().is_empty() {
+                    out.push(s.to_string());
+                }
+            }
+            Ok(out)
+        }
+        _ => Err(format!("{field}: expected a string or array of strings").into()),
+    }
+}
+
+/// Parses Conductor `conductor.json`: maps `scripts.setup` -> `post_create`
+/// and `scripts.archive` -> `pre_remove` (also accepts top-level `setup` and
+/// `archive` when `scripts` is absent).
+fn parse_conductor_json_hooks(content: &str) -> Result<WorktreeHooksConfig, CommandError> {
+    let value: serde_json::Value = serde_json::from_str(content).map_err(|e| e.to_string())?;
+    let object = value.as_object().ok_or("expected a JSON object")?;
+    let scripts_obj = match object.get("scripts") {
+        Some(scripts) => scripts
+            .as_object()
+            .ok_or("scripts: expected a JSON object")?,
+        None => object,
+    };
+    let mut cfg = WorktreeHooksConfig::default();
+    if let Some(setup) = scripts_obj.get("setup") {
+        cfg.post_create = parse_json_string_or_list(setup, "setup")?;
+    }
+    if let Some(archive) = scripts_obj.get("archive") {
+        cfg.pre_remove = parse_json_string_or_list(archive, "archive")?;
+    }
+    Ok(cfg)
+}
+
+/// Parses Conductor `.conductor/settings.toml`: maps `[scripts]` (or top-level)
+/// `setup` -> `post_create` and `archive` -> `pre_remove`.
+fn parse_conductor_toml_hooks(content: &str) -> Result<WorktreeHooksConfig, CommandError> {
+    let mut cfg = WorktreeHooksConfig::default();
+    let mut current_section = "";
+
+    for (index, line) in content.lines().enumerate() {
+        let trimmed = line.trim();
+        if trimmed.starts_with('#') || trimmed.is_empty() {
+            continue;
+        }
+        if trimmed.starts_with('[') && trimmed.ends_with(']') && !trimmed.contains('=') {
+            current_section = trimmed[1..trimmed.len() - 1].trim();
+            continue;
+        }
+        if current_section != "scripts" && !current_section.is_empty() {
+            continue;
+        }
+        let Some((key, val)) = trimmed.split_once('=') else {
+            return Err(format!("line {}: expected key = value", index + 1).into());
+        };
+        let key = key.trim();
+        if !matches!(key, "setup" | "archive") {
+            continue;
+        }
+        let items = parse_toml_strings(val.trim())
+            .map_err(|e| e.wrap(|e| format!("line {}: {key}: {e}", index + 1)))?;
+        match key {
+            "setup" => cfg.post_create = items,
+            _ => cfg.pre_remove = items,
+        }
+    }
+
+    Ok(cfg)
+}
+
+/// Parses Cursor `.cursor/worktrees.json`, honoring OS-specific overrides
+/// (`setup-worktree-unix` / `setup-worktree-windows`) over `setup-worktree`.
+fn parse_cursor_worktrees_hooks(content: &str) -> Result<WorktreeHooksConfig, CommandError> {
+    parse_cursor_worktrees_for_os(content, cfg!(target_os = "windows"))
+}
+
+fn parse_cursor_worktrees_for_os(
+    content: &str,
+    is_windows: bool,
+) -> Result<WorktreeHooksConfig, CommandError> {
+    let value: serde_json::Value = serde_json::from_str(content).map_err(|e| e.to_string())?;
+    let object = value.as_object().ok_or("expected a JSON object")?;
+    let generic = object
+        .get("setup-worktree")
+        .map(|v| parse_json_string_or_list(v, "setup-worktree"))
+        .transpose()?;
+    let unix = object
+        .get("setup-worktree-unix")
+        .map(|v| parse_json_string_or_list(v, "setup-worktree-unix"))
+        .transpose()?;
+    let windows = object
+        .get("setup-worktree-windows")
+        .map(|v| parse_json_string_or_list(v, "setup-worktree-windows"))
+        .transpose()?;
+
+    let selected = if is_windows { windows } else { unix }
+        .or(generic)
+        .unwrap_or_default();
+
+    Ok(WorktreeHooksConfig {
+        post_create: selected,
+        ..WorktreeHooksConfig::default()
+    })
 }
 
 /// Parses the JSON form: `{"worktree": {...}}` or the lists at the top level.
@@ -201,7 +369,10 @@ fn parse_simple_toml_hooks(content: &str) -> Result<WorktreeHooksConfig, Command
             return Err(format!("line {}: expected key = value", index + 1).into());
         };
         let key = key.trim();
-        if !matches!(key, "post_create" | "pre_merge" | "post_merge") {
+        if !matches!(
+            key,
+            "post_create" | "pre_merge" | "post_merge" | "pre_remove"
+        ) {
             continue;
         }
         let items = parse_toml_strings(val.trim())
@@ -209,7 +380,8 @@ fn parse_simple_toml_hooks(content: &str) -> Result<WorktreeHooksConfig, Command
         match key {
             "post_create" => cfg.post_create = items,
             "pre_merge" => cfg.pre_merge = items,
-            _ => cfg.post_merge = items,
+            "post_merge" => cfg.post_merge = items,
+            _ => cfg.pre_remove = items,
         }
     }
 
@@ -372,7 +544,7 @@ pub fn approve_worktree_hooks(repo_root: &Path, shown: &str) -> Result<(), Comma
 fn approve_in(store: &Path, repo_root: &Path, shown: &str) -> Result<(), CommandError> {
     crate::repository_trust::require(repo_root)?;
     let loaded = read_hooks_file(repo_root)?
-        .ok_or("This repository has no .gitpulse/hooks file to approve")?;
+        .ok_or("This repository has no worktree hooks file to approve")?;
     if loaded.content != shown {
         return Err(
             "The hooks file changed after it was shown; review the new content and approve again"
@@ -393,6 +565,92 @@ fn approve_in(store: &Path, repo_root: &Path, shown: &str) -> Result<(), Command
     fs::rename(&staged, &path)
         .map_err(|e| format!("Cannot record hook approval: {e}"))
         .map_err(CommandError::from)
+}
+
+#[derive(Serialize)]
+struct WaylodeHooksEnvelope<'a> {
+    worktree: &'a WorktreeHooksConfig,
+}
+
+fn normalize_config(config: &WorktreeHooksConfig) -> WorktreeHooksConfig {
+    let clean = |list: &[String]| -> Vec<String> {
+        list.iter()
+            .map(|c| c.trim().to_string())
+            .filter(|c| !c.is_empty())
+            .collect()
+    };
+    WorktreeHooksConfig {
+        post_create: clean(&config.post_create),
+        pre_merge: clean(&config.pre_merge),
+        post_merge: clean(&config.post_merge),
+        pre_remove: clean(&config.pre_remove),
+    }
+}
+
+/// Saves `config` to `.waylode/hooks.json` inside `repo_root` and marks the
+/// written text approved. Never modifies competitor config files in place.
+pub fn save_worktree_hooks(
+    repo_root: &Path,
+    config: &WorktreeHooksConfig,
+) -> Result<WorktreeHooksPreview, CommandError> {
+    save_in(&approval_store()?, repo_root, config)
+}
+
+fn save_in(
+    store: &Path,
+    repo_root: &Path,
+    config: &WorktreeHooksConfig,
+) -> Result<WorktreeHooksPreview, CommandError> {
+    crate::repository_trust::require(repo_root)?;
+    let normalized = normalize_config(config);
+    validate_config_limits(".waylode/hooks.json", &normalized)?;
+    let mut content = serde_json::to_string_pretty(&WaylodeHooksEnvelope {
+        worktree: &normalized,
+    })
+    .map_err(|e| e.to_string())?;
+    content.push('\n');
+    if content.len() as u64 > MAX_HOOKS_FILE_BYTES {
+        return Err(format!(
+            "Refusing .waylode/hooks.json: {} bytes is over the {MAX_HOOKS_FILE_BYTES} byte limit",
+            content.len()
+        )
+        .into());
+    }
+    let dir = repo_root.join(".waylode");
+    fs::create_dir_all(&dir).map_err(|e| format!("Cannot create .waylode directory: {e}"))?;
+    let target = dir.join("hooks.json");
+    if let Ok(meta) = fs::symlink_metadata(&target) {
+        if !meta.is_file() {
+            return Err("Refusing .waylode/hooks.json: it is not a regular file"
+                .to_string()
+                .into());
+        }
+    }
+    let staged = dir.join("hooks.json.tmp");
+    fs::write(&staged, &content).map_err(|e| format!("Cannot write .waylode/hooks.json: {e}"))?;
+    fs::rename(&staged, &target).map_err(|e| format!("Cannot write .waylode/hooks.json: {e}"))?;
+    approve_in(store, repo_root, &content)?;
+    Ok(WorktreeHooksPreview {
+        file: ".waylode/hooks.json".to_string(),
+        content,
+        config: normalized,
+        approved: true,
+    })
+}
+
+/// Converts the currently detected hooks file (e.g. `conductor.json`,
+/// `.conductor/settings.toml`, `.cursor/worktrees.json`, or `.gitpulse/hooks.*`)
+/// into `.waylode/hooks.json` and marks it approved, leaving the source file
+/// untouched.
+pub fn convert_worktree_hooks(repo_root: &Path) -> Result<WorktreeHooksPreview, CommandError> {
+    convert_in(&approval_store()?, repo_root)
+}
+
+fn convert_in(store: &Path, repo_root: &Path) -> Result<WorktreeHooksPreview, CommandError> {
+    crate::repository_trust::require(repo_root)?;
+    let loaded = read_hooks_file(repo_root)?
+        .ok_or("This repository has no worktree hooks file to convert")?;
+    save_in(store, repo_root, &loaded.config)
 }
 
 /// The command gate as hooks are handed it: the repository and the argv
@@ -867,5 +1125,153 @@ post_merge = []
         assert_eq!(loaded.post_create, vec!["echo post_create_done"]);
         assert_eq!(loaded.pre_merge, vec!["echo pre_merge_done"]);
         assert!(loaded.post_merge.is_empty());
+        assert!(loaded.pre_remove.is_empty());
+    }
+
+    #[test]
+    fn precedence_order_prefers_waylode_then_gitpulse_then_conductor_then_cursor() {
+        let temp = tempdir().unwrap();
+        let write = |rel: &str, content: &str| {
+            let path = temp.path().join(rel);
+            if let Some(parent) = path.parent() {
+                fs::create_dir_all(parent).unwrap();
+            }
+            fs::write(path, content).unwrap();
+        };
+
+        write(
+            ".cursor/worktrees.json",
+            r#"{"setup-worktree":["echo cursor"]}"#,
+        );
+        let loaded = read_hooks_file(temp.path()).unwrap().unwrap();
+        assert_eq!(loaded.file, ".cursor/worktrees.json");
+        assert_eq!(loaded.config.post_create, vec!["echo cursor"]);
+
+        write(
+            ".conductor/settings.toml",
+            "[scripts]\nsetup = \"echo conductor-toml\"\narchive = \"echo archive-toml\"\n",
+        );
+        let loaded = read_hooks_file(temp.path()).unwrap().unwrap();
+        assert_eq!(loaded.file, ".conductor/settings.toml");
+        assert_eq!(loaded.config.post_create, vec!["echo conductor-toml"]);
+        assert_eq!(loaded.config.pre_remove, vec!["echo archive-toml"]);
+
+        write(
+            "conductor.json",
+            r#"{"scripts":{"setup":"echo conductor-json","archive":"echo archive-json"}}"#,
+        );
+        let loaded = read_hooks_file(temp.path()).unwrap().unwrap();
+        assert_eq!(loaded.file, "conductor.json");
+        assert_eq!(loaded.config.post_create, vec!["echo conductor-json"]);
+        assert_eq!(loaded.config.pre_remove, vec!["echo archive-json"]);
+
+        write(
+            ".gitpulse/hooks.toml",
+            "[worktree]\npost_create = [\"echo gp-toml\"]\npre_remove = [\"echo gp-rm\"]\n",
+        );
+        let loaded = read_hooks_file(temp.path()).unwrap().unwrap();
+        assert_eq!(loaded.file, ".gitpulse/hooks.toml");
+        assert_eq!(loaded.config.post_create, vec!["echo gp-toml"]);
+        assert_eq!(loaded.config.pre_remove, vec!["echo gp-rm"]);
+
+        write(
+            ".gitpulse/hooks.json",
+            r#"{"worktree":{"post_create":["echo gp-json"]}}"#,
+        );
+        let loaded = read_hooks_file(temp.path()).unwrap().unwrap();
+        assert_eq!(loaded.file, ".gitpulse/hooks.json");
+
+        write(
+            ".waylode/hooks.toml",
+            "[worktree]\npost_create = [\"echo wl-toml\"]\n",
+        );
+        let loaded = read_hooks_file(temp.path()).unwrap().unwrap();
+        assert_eq!(loaded.file, ".waylode/hooks.toml");
+
+        write(
+            ".waylode/hooks.json",
+            r#"{"worktree":{"post_create":["echo wl-json"]}}"#,
+        );
+        let loaded = read_hooks_file(temp.path()).unwrap().unwrap();
+        assert_eq!(loaded.file, ".waylode/hooks.json");
+        assert_eq!(loaded.config.post_create, vec!["echo wl-json"]);
+    }
+
+    #[test]
+    fn malformed_higher_precedence_file_never_falls_back_to_competitor_config() {
+        let temp = tempdir().unwrap();
+        fs::create_dir_all(temp.path().join(".waylode")).unwrap();
+        fs::write(temp.path().join(".waylode/hooks.json"), "{ invalid json").unwrap();
+        fs::write(
+            temp.path().join("conductor.json"),
+            r#"{"scripts":{"setup":"echo ok"}}"#,
+        )
+        .unwrap();
+
+        let err = read_hooks_file(temp.path()).unwrap_err();
+        assert!(
+            err.contains("Invalid .waylode/hooks.json"),
+            "{err}",
+            err = err.message()
+        );
+    }
+
+    #[test]
+    fn cursor_worktrees_selects_platform_specific_override_and_validates_fields() {
+        let content = r#"{
+            "setup-worktree": ["echo generic"],
+            "setup-worktree-unix": ["echo unix-1", "echo unix-2"],
+            "setup-worktree-windows": "echo win"
+        }"#;
+        let unix = parse_cursor_worktrees_for_os(content, false).unwrap();
+        assert_eq!(unix.post_create, vec!["echo unix-1", "echo unix-2"]);
+        let win = parse_cursor_worktrees_for_os(content, true).unwrap();
+        assert_eq!(win.post_create, vec!["echo win"]);
+
+        let fallback =
+            parse_cursor_worktrees_for_os(r#"{"setup-worktree":"./scripts/setup.sh"}"#, false)
+                .unwrap();
+        assert_eq!(fallback.post_create, vec!["./scripts/setup.sh"]);
+
+        assert!(parse_cursor_worktrees_for_os(r#"{"setup-worktree-windows": 42}"#, false).is_err());
+    }
+
+    #[test]
+    fn save_and_convert_write_waylode_hooks_json_approve_it_and_preserve_competitor_file() {
+        let repo = crate::test_support::git_repo();
+        let store = tempdir().unwrap();
+        let conductor_raw = r#"{"scripts":{"setup":"echo setup","archive":"echo archive"}}"#;
+        fs::write(repo.path().join("conductor.json"), conductor_raw).unwrap();
+
+        // Competitor file requires explicit approval before running.
+        let before = preview_in(store.path(), repo.path()).unwrap().unwrap();
+        assert_eq!(before.file, "conductor.json");
+        assert!(!before.approved);
+        assert_eq!(before.config.post_create, vec!["echo setup"]);
+        assert_eq!(before.config.pre_remove, vec!["echo archive"]);
+
+        // Converting writes .waylode/hooks.json, approves it, and leaves conductor.json untouched.
+        let converted = convert_in(store.path(), repo.path()).unwrap();
+        assert_eq!(converted.file, ".waylode/hooks.json");
+        assert!(converted.approved);
+        assert_eq!(converted.config.post_create, vec!["echo setup"]);
+        assert_eq!(converted.config.pre_remove, vec!["echo archive"]);
+        assert_eq!(
+            fs::read_to_string(repo.path().join("conductor.json")).unwrap(),
+            conductor_raw
+        );
+
+        let after = preview_in(store.path(), repo.path()).unwrap().unwrap();
+        assert_eq!(after.file, ".waylode/hooks.json");
+        assert!(after.approved);
+
+        // Editing the saved file on disk invalidates approval.
+        fs::write(
+            repo.path().join(".waylode/hooks.json"),
+            format!("{} ", converted.content),
+        )
+        .unwrap();
+        let edited = preview_in(store.path(), repo.path()).unwrap().unwrap();
+        assert!(!edited.approved);
     }
 }

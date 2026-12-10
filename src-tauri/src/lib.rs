@@ -858,6 +858,8 @@ pub fn run() {
             cmd_add_worktree,
             cmd_preview_worktree_hooks,
             cmd_approve_worktree_hooks,
+            cmd_save_worktree_hooks,
+            cmd_convert_worktree_hooks,
             cmd_remove_worktree,
             cmd_lock_worktree,
             cmd_unlock_worktree,

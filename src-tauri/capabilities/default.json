@@ -41,6 +41,8 @@
     "allow-cmd-apple-intelligence-draft",
     "allow-cmd-apple-intelligence-status",
     "allow-cmd-approve-worktree-hooks",
+    "allow-cmd-convert-worktree-hooks",
+    "allow-cmd-save-worktree-hooks",
     "allow-cmd-attempt-review",
     "allow-cmd-attempt-review-record",
     "allow-cmd-auto-fetch",

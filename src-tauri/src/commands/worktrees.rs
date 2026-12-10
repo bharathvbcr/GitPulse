@@ -273,6 +273,35 @@ pub async fn cmd_approve_worktree_hooks(
     .await
 }
 
+/// Saves worktree lifecycle scripts to `.waylode/hooks.json`, leaves any
+/// competitor config files untouched, and marks the saved content approved.
+#[tauri::command(async)]
+pub async fn cmd_save_worktree_hooks(
+    repo_path: String,
+    config: crate::engine::worktree_hooks::WorktreeHooksConfig,
+) -> Result<crate::engine::worktree_hooks::WorktreeHooksPreview, IpcError> {
+    off_thread(move || {
+        let repo = crate::engine::git_cli::validate_repo(&repo_path)?;
+        crate::engine::save_worktree_hooks(&repo, &config)
+    })
+    .await
+}
+
+/// Converts a detected hooks file (such as `conductor.json`,
+/// `.conductor/settings.toml`, `.cursor/worktrees.json`, or `.gitpulse/hooks.*`)
+/// into `.waylode/hooks.json` and marks it approved without modifying the
+/// original file.
+#[tauri::command(async)]
+pub async fn cmd_convert_worktree_hooks(
+    repo_path: String,
+) -> Result<crate::engine::worktree_hooks::WorktreeHooksPreview, IpcError> {
+    off_thread(move || {
+        let repo = crate::engine::git_cli::validate_repo(&repo_path)?;
+        crate::engine::convert_worktree_hooks(&repo)
+    })
+    .await
+}
+
 /// Removes a linked worktree, gated like every other destructive write.
 #[tauri::command(async)]
 pub async fn cmd_remove_worktree(
