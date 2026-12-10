@@ -299,36 +299,45 @@ pub async fn cmd_host_load_status() -> Result<crate::sysload::HostLoadStatus, Ip
 /// with no slot. Read-only: nothing here takes, frees or moves a slot.
 #[tauri::command(async)]
 pub async fn cmd_host_load_leases(
+    flights: State<'_, crate::singleflight::IpcSingleFlight>,
     queue_only: Option<bool>,
 ) -> Result<crate::sysload::lease::LeaseStatus, IpcError> {
     // A caller that only wants the queue (the terminal pill) skips the process
     // table and the marker directory; what it did not read says so.
-    let full = !queue_only.unwrap_or(false);
-    off_thread(move || {
-        let report = crate::sysload::governor_report();
-        let verdict = &report.verdict;
-        let load = if verdict.sensor.governs() {
-            crate::sysload::lease::Load::Verdict(crate::sysload::PublishedVerdict::of(verdict))
-        } else {
-            crate::sysload::lease::Load::Unknown(verdict.message.clone())
-        };
-        #[cfg(unix)]
-        let misses = if full {
-            crate::hooks::lease_wrapper::misses()
-        } else {
-            Err("not read: this was a queue-only read".to_string())
-        };
-        #[cfg(not(unix))]
-        let misses = Err("build leases are not supported on this platform".to_string());
-        Ok(crate::sysload::lease::status(
-            crate::tool_config::default_config_dir().as_deref(),
-            &crate::tool_config::host_load_leases(),
-            &load,
-            misses,
-            full,
-        ))
-    })
-    .await
+    let queue_only = queue_only.unwrap_or(false);
+    let full = !queue_only;
+    flights
+        .host_load_leases
+        .run(queue_only, move || async move {
+            off_thread(move || {
+                let report = crate::sysload::governor_report();
+                let verdict = &report.verdict;
+                let load = if verdict.sensor.governs() {
+                    crate::sysload::lease::Load::Verdict(crate::sysload::PublishedVerdict::of(
+                        verdict,
+                    ))
+                } else {
+                    crate::sysload::lease::Load::Unknown(verdict.message.clone())
+                };
+                #[cfg(unix)]
+                let misses = if full {
+                    crate::hooks::lease_wrapper::misses()
+                } else {
+                    Err("not read: this was a queue-only read".to_string())
+                };
+                #[cfg(not(unix))]
+                let misses = Err("build leases are not supported on this platform".to_string());
+                Ok(crate::sysload::lease::status(
+                    crate::tool_config::default_config_dir().as_deref(),
+                    &crate::tool_config::host_load_leases(),
+                    &load,
+                    misses,
+                    full,
+                ))
+            })
+            .await
+        })
+        .await
 }
 
 /// Which agent sessions are idle, and why each other one is not
@@ -336,9 +345,15 @@ pub async fn cmd_host_load_leases(
 #[tauri::command(async)]
 pub async fn cmd_host_load_idle(
     state: tauri::State<'_, crate::terminal::TerminalSessions>,
+    flights: State<'_, crate::singleflight::IpcSingleFlight>,
 ) -> Result<crate::sysload::activity::IdleReport, IpcError> {
     let sessions = state.inner().clone();
-    off_thread(move || Ok(crate::sysload::activity::report(&sessions))).await
+    flights
+        .host_load_idle
+        .run((), move || async move {
+            off_thread(move || Ok(crate::sysload::activity::report(&sessions))).await
+        })
+        .await
 }
 
 /// Parks one idle session a person chose in Health: after a Yes in a native
@@ -397,14 +412,20 @@ pub async fn cmd_host_load_admit_anyway() -> Result<String, IpcError> {
 /// file that could not be read. Read-only.
 #[tauri::command(async)]
 pub async fn cmd_host_relief_status(
+    flights: State<'_, crate::singleflight::IpcSingleFlight>,
 ) -> Result<crate::sysload::relief_status::ReliefOutcome, IpcError> {
-    off_thread(|| {
-        let dir = crate::sysload::relief_status::default_dir().ok_or_else(|| {
-            CommandError::from("there is no per-user config directory".to_string())
-        })?;
-        Ok(crate::sysload::relief_status::read_status(&dir))
-    })
-    .await
+    flights
+        .host_relief_status
+        .run((), || async {
+            off_thread(|| {
+                let dir = crate::sysload::relief_status::default_dir().ok_or_else(|| {
+                    CommandError::from("there is no per-user config directory".to_string())
+                })?;
+                Ok(crate::sysload::relief_status::read_status(&dir))
+            })
+            .await
+        })
+        .await
 }
 
 /// A person's "Resume all" in Health: leaves `host-relief-resume.request` for

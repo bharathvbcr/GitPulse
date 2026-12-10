@@ -100,7 +100,7 @@ pub(crate) fn is_record_id(id: &str) -> bool {
     is_record_id_within(id, MAX_RECORD_ID_BYTES)
 }
 
-#[derive(Debug, Serialize)]
+#[derive(Debug, Clone, Serialize)]
 pub struct WorkbenchError {
     pub code: String,
     pub message: String,
@@ -1496,13 +1496,43 @@ pub async fn cmd_workbench_launch_terminal(
 }
 
 #[cfg(feature = "gui")]
+fn verification_status_key(input: &str) -> Option<String> {
+    let parsed: Value = serde_json::from_str(input).ok()?;
+    let id = parsed["id"].as_str()?;
+    if id.is_empty() || id.len() > 128 {
+        return None;
+    }
+    Some(id.to_string())
+}
+
+#[cfg(feature = "gui")]
 #[tauri::command]
 pub async fn cmd_workbench_request(
     state: State<'_, WorkbenchState>,
+    flights: State<'_, crate::singleflight::IpcSingleFlight>,
     app: tauri::AppHandle,
     method: String,
     input: String,
 ) -> Result<String, WorkbenchError> {
+    if method == "verifications.status" {
+        if let Some(task_id) = verification_status_key(&input) {
+            let state = state.inner().clone();
+            return flights
+                .verification_status
+                .run(task_id, move || async move {
+                    let reservation = state.admit().await?;
+                    let response = tauri::async_runtime::spawn_blocking(move || {
+                        let _reservation = reservation;
+                        state.request(&method, &input)
+                    })
+                    .await
+                    .map_err(|e| WorkbenchError::new("worker_error", e.to_string()))??;
+                    announce(&app, &response);
+                    Ok(response.to_string())
+                })
+                .await;
+        }
+    }
     let reservation = state.admit().await?;
     let state = state.inner().clone();
     let response = tauri::async_runtime::spawn_blocking(move || {
