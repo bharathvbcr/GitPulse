@@ -455,6 +455,7 @@ impl HookInput {
             string_at(tool_args, "Path"),
             string_at(tool_args, "TargetFile"),
             string_at(tool_args, "file_path"),
+            string_at(Some(value), "file_path"),
         ]);
         let cwd = first_non_empty([string_at(Some(value), "cwd"), first_workspace_root(value)]);
         let hook_event_name = first_non_empty([
@@ -551,7 +552,7 @@ fn incoming_edit(value: &Value) -> Option<insights::IncomingEdit> {
         "Write" | "NotebookEdit" | "write_file" | "write_to_file" | "notebook_edit" => {
             Some(insights::IncomingEdit::WholeFile)
         }
-        "Edit" => Some(insights::IncomingEdit::Replacing(vec![string_at(
+        "Edit" | "StrReplace" => Some(insights::IncomingEdit::Replacing(vec![string_at(
             input,
             "old_string",
         )])),
@@ -5497,12 +5498,8 @@ fn report_agent_session_meta(repo_root: &str, input: &HookInput) {
 fn report_agent_session_meta(_repo_root: &str, _input: &HookInput) {}
 
 /// Repo-relative edit or Antigravity plan artifact extracted from a successful
-/// file-modifying `PostToolUse` hook payload for live "Follow Agent" split panes.
-///
-/// Only `report_agent_touched_file` (macOS) sends it, and the tests read it on
-/// every host, so it exists on macOS and under `cfg(test)`.
-#[cfg(unix)]
-#[cfg(any(target_os = "macos", test))]
+/// file-modifying `PostToolUse` hook payload for observed claim recording and
+/// live "Follow Agent" split panes.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct TouchedFileReport {
     pub repo: String,
@@ -5510,8 +5507,6 @@ pub(crate) struct TouchedFileReport {
     pub artifact: bool,
 }
 
-#[cfg(unix)]
-#[cfg(any(target_os = "macos", test))]
 fn normalize_normal_relative(rel: &Path) -> Option<String> {
     let mut parts = Vec::new();
     for component in rel.components() {
@@ -5533,8 +5528,6 @@ fn normalize_normal_relative(rel: &Path) -> Option<String> {
     }
 }
 
-#[cfg(unix)]
-#[cfg(any(target_os = "macos", test))]
 pub(crate) fn extract_touched_file_report(input: &HookInput) -> Option<TouchedFileReport> {
     if input.incoming.is_none()
         || input.hook_event_name == "PostToolUseFailure"
@@ -5591,6 +5584,36 @@ pub(crate) fn extract_touched_file_report(input: &HookInput) -> Option<TouchedFi
             ..
         } => None,
     }
+}
+
+/// Records an observed file claim after a successful file-editing tool call on
+/// `notify tool_finished`. Bounded in time and silent on failure so a slow or
+/// unwritable claim store never interrupts an agent turn.
+fn record_post_tool_claim(input: &HookInput) {
+    let sid = input.session_id.trim();
+    if sid.is_empty() {
+        return;
+    }
+    let Some(report) = extract_touched_file_report(input) else {
+        return;
+    };
+    if report.artifact {
+        return;
+    }
+    let repo = PathBuf::from(report.repo);
+    let sid = sid.to_string();
+    let path = report.path;
+    let cwd = input.cwd.clone();
+    let _ = within_budget(Duration::from_millis(200), move || {
+        let _ = crate::insights::claims::record_observed_with(
+            &repo,
+            &sid,
+            &path,
+            &cwd,
+            crate::insights::claims::now_ms(),
+            false,
+        );
+    });
 }
 
 #[cfg(target_os = "macos")]
@@ -6707,6 +6730,7 @@ fn run_notify(
         transport_available,
     );
     if argument == Some("tool_finished") {
+        record_post_tool_claim(input);
         report_agent_touched_file(input);
     }
     out
@@ -14257,6 +14281,210 @@ done
                 }
             }));
             assert_eq!(extract_touched_file_report(&failed_edit), None);
+        }
+
+        #[test]
+        fn run_notify_tool_finished_records_observed_claims_for_antigravity_and_cursor() {
+            let repo = crate::test_support::git_repo();
+            let canon_repo = std::fs::canonicalize(repo.path()).unwrap();
+            std::fs::create_dir_all(canon_repo.join("src")).unwrap();
+            let agy_file = canon_repo.join("src/agy.rs");
+            let cursor_file = canon_repo.join("src/cursor.rs");
+            std::fs::write(&agy_file, "pub fn a() {}\n").unwrap();
+            std::fs::write(&cursor_file, "pub fn c() {}\n").unwrap();
+
+            let agy_sid = "ec33ebf9-0cba-4100-8142-c61503f6c587";
+            let cursor_sid = "7d1f3b52-44aa-4c0e-9d21-6a0b8e5c1f77";
+
+            // Antigravity PostToolUse payload (camelCase toolCall.args.Path)
+            let agy_input = HookInput::from_value(&json!({
+                "hookEventName": "PostToolUse",
+                "cwd": canon_repo.to_string_lossy(),
+                "conversationId": agy_sid,
+                "toolCall": {
+                    "name": "write_file",
+                    "args": {
+                        "Path": agy_file.to_string_lossy(),
+                        "Content": "pub fn a() { 1 }\n"
+                    }
+                }
+            }));
+            let agy_out = run_notify(
+                Some("tool_finished"),
+                &agy_input,
+                |_, _| Ok(()),
+                INJECTED_TRANSPORT,
+            )
+            .unwrap();
+            assert!(
+                agy_out.is_silent(),
+                "run_notify must stay silent on stdout: {agy_out:?}"
+            );
+
+            // Cursor postToolUse payload (conversation_id + top-level file_path + StrReplace)
+            let cursor_input = HookInput::from_value(&json!({
+                "hook_event_name": "postToolUse",
+                "cursor_version": "2.0.0",
+                "conversation_id": cursor_sid,
+                "workspace_roots": [canon_repo.to_string_lossy()],
+                "tool_name": "StrReplace",
+                "file_path": cursor_file.to_string_lossy(),
+                "tool_input": {
+                    "old_string": "pub fn c() {}",
+                    "new_string": "pub fn c() { 2 }"
+                }
+            }));
+            assert_eq!(cursor_input.file_path, cursor_file.to_string_lossy());
+            let cursor_out = run_notify(
+                Some("tool_finished"),
+                &cursor_input,
+                |_, _| Ok(()),
+                INJECTED_TRANSPORT,
+            )
+            .unwrap();
+            assert!(
+                cursor_out.is_silent(),
+                "run_notify must stay silent on stdout: {cursor_out:?}"
+            );
+
+            let read = crate::insights::claims::read_for_worktree(
+                &canon_repo,
+                crate::insights::claims::now_ms(),
+            )
+            .expect("read_for_worktree should succeed");
+            assert!(
+                read.rows.iter().any(|c| {
+                    c.source == crate::insights::claims::ClaimSource::Observed
+                        && c.session_id.as_deref() == Some(agy_sid)
+                        && c.path == "src/agy.rs"
+                }),
+                "Antigravity edit should append an observed claim: {:?}",
+                read.rows
+            );
+            assert!(
+                read.rows.iter().any(|c| {
+                    c.source == crate::insights::claims::ClaimSource::Observed
+                        && c.session_id.as_deref() == Some(cursor_sid)
+                        && c.path == "src/cursor.rs"
+                }),
+                "Cursor edit should append an observed claim: {:?}",
+                read.rows
+            );
+        }
+
+        #[test]
+        fn run_notify_tool_finished_skips_claims_on_error_or_failure_event() {
+            let repo = crate::test_support::git_repo();
+            let canon_repo = std::fs::canonicalize(repo.path()).unwrap();
+            std::fs::create_dir_all(canon_repo.join("src")).unwrap();
+            let target = canon_repo.join("src/fail.rs");
+            std::fs::write(&target, "pub fn f() {}\n").unwrap();
+
+            // 1. PostToolUseFailure with empty error string -> skipped.
+            let failure_event = HookInput::from_value(&json!({
+                "hook_event_name": "PostToolUseFailure",
+                "session_id": "sess-failure-event",
+                "cwd": canon_repo.to_string_lossy(),
+                "tool_name": "Edit",
+                "tool_input": {
+                    "file_path": target.to_string_lossy(),
+                    "old_string": "a",
+                    "new_string": "b"
+                }
+            }));
+            run_notify(
+                Some("tool_finished"),
+                &failure_event,
+                |_, _| Ok(()),
+                INJECTED_TRANSPORT,
+            )
+            .unwrap();
+
+            // 2. Non-empty input.error on PostToolUse -> skipped.
+            let errored_tool = HookInput::from_value(&json!({
+                "hook_event_name": "PostToolUse",
+                "session_id": "sess-error-field",
+                "cwd": canon_repo.to_string_lossy(),
+                "tool_name": "Write",
+                "error": "permission denied",
+                "tool_input": {
+                    "file_path": target.to_string_lossy()
+                }
+            }));
+            run_notify(
+                Some("tool_finished"),
+                &errored_tool,
+                |_, _| Ok(()),
+                INJECTED_TRANSPORT,
+            )
+            .unwrap();
+
+            let read = crate::insights::claims::read_for_worktree(
+                &canon_repo,
+                crate::insights::claims::now_ms(),
+            )
+            .expect("read_for_worktree should succeed");
+            assert!(
+                read.rows.is_empty(),
+                "failed tool calls must not append observed claims: {:?}",
+                read.rows
+            );
+        }
+
+        #[test]
+        fn is_session_live_in_shared_recognizes_hydrated_codex_cursor_and_manvi_sessions() {
+            let repo = crate::test_support::git_repo();
+            let repo_str = repo.path().to_string_lossy().into_owned();
+            let make_session = |kind: &str, pid: u32, sid: &str| insights::LiveSession {
+                kind: kind.to_string(),
+                pid,
+                entrypoint: "cli".to_string(),
+                status: "running".to_string(),
+                cwd: repo_str.clone(),
+                tree: None,
+                run_id: None,
+                parent_pid: None,
+                session_id: Some(sid.to_string()),
+                proc_start: None,
+                registry_cwd: Some(repo_str.clone()),
+                start_us: Some(1_000),
+                is_caller: false,
+                ide_hosted: kind == "cursor",
+                terminal_session_id: None,
+            };
+            let shared = insights::SharedWorktree {
+                path: repo_str.clone(),
+                branch: Some("main".to_string()),
+                sessions: vec![
+                    make_session("codex", 101, "codex-sid-live"),
+                    make_session("cursor", 102, "cursor-sid-live"),
+                    make_session("manvi", 103, "manvi-sid-live"),
+                ],
+                files: Vec::new(),
+                scanned: true,
+                truncated: false,
+            };
+            let mut peers = None;
+            let mut agy_homes = None;
+            for sid in ["codex-sid-live", "cursor-sid-live", "manvi-sid-live"] {
+                assert!(
+                    is_session_live_in_shared(
+                        &shared,
+                        &mut peers,
+                        &mut agy_homes,
+                        repo.path(),
+                        sid,
+                    ),
+                    "hydrated session {sid} must be recognized as live in shared checkout"
+                );
+            }
+            assert!(!is_session_live_in_shared(
+                &shared,
+                &mut peers,
+                &mut agy_homes,
+                repo.path(),
+                "unknown-sid",
+            ));
         }
     }
 
