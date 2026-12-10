@@ -235,4 +235,65 @@ describe("graphStore revision token", () => {
     expect(calls.map((c) => c.knownToken)).toEqual([null, null, null]);
     expect(get(store).rows.map((r) => r.id)).toEqual(["b"]);
   });
+
+  it("invalidates cached commit refs and refetches on window_unchanged with refs_batched, while unchanged retains them", async () => {
+    const flush = async () => {
+      for (let i = 0; i < 6; i++) await Promise.resolve();
+    };
+    let graphCall = 0;
+    let refBatchCalls = 0;
+    const invoke: InvokeFn = async (cmd, args) => {
+      if (cmd === "cmd_get_commit_graph") {
+        graphCall += 1;
+        if (graphCall === 1) {
+          return { ...full("a", "t1"), refs: [], refs_batched: true } as never;
+        }
+        if (graphCall === 2) {
+          return { ...unchanged("t1"), refs_batched: true } as never;
+        }
+        return {
+          rows: [],
+          refs: [],
+          head_id: "a",
+          has_more: false,
+          graph_token: "t2",
+          window_unchanged: true,
+          refs_batched: true,
+        } as never;
+      }
+      if (cmd === "cmd_get_commit_refs") {
+        refBatchCalls += 1;
+        const ids = (args?.commitIds as string[]) ?? [];
+        const label = refBatchCalls === 1 ? "main" : "moved-branch";
+        return {
+          commits: ids.map((id) => ({
+            commit_id: id,
+            refs: [{ name: label, kind: "local", commit_id: id, is_head: true }],
+            overflow_count: 0,
+          })),
+        } as never;
+      }
+      if (cmd === "cmd_get_commit_details") return DETAILS as never;
+      throw new Error(cmd);
+    };
+
+    const store = createGraphStore({ invoke, refBatchDelayMs: 0 });
+    store.showRepo("/r/a");
+    await store.loadGraph("/r/a");
+    await flush();
+    expect(refBatchCalls).toBe(1);
+    expect(get(store).refsByCommit.get("a")?.map((r) => r.name)).toEqual(["main"]);
+
+    // Unchanged answer keeps the cached commit refs without refetching.
+    await store.loadGraph("/r/a");
+    await flush();
+    expect(refBatchCalls).toBe(1);
+    expect(get(store).refsByCommit.get("a")?.map((r) => r.name)).toEqual(["main"]);
+
+    // window_unchanged with a new token invalidates the ref cache and refetches.
+    await store.loadGraph("/r/a");
+    await flush();
+    expect(refBatchCalls).toBe(2);
+    expect(get(store).refsByCommit.get("a")?.map((r) => r.name)).toEqual(["moved-branch"]);
+  });
 });

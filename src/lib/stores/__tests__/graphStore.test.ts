@@ -960,3 +960,186 @@ describe("graphStore signature label when the details never load", () => {
     expect(signatureLabel(details?.signature_check).text).not.toBe("Checking signature…");
   });
 });
+
+describe("graphStore batched commit refs", () => {
+  const details = { id: "c0", summary: "d", changed_files: [], total_additions: 0, total_deletions: 0 };
+  const flush = async () => {
+    for (let i = 0; i < 6; i++) await Promise.resolve();
+  };
+
+  it("prefetches initial viewport refs when refs_batched is true and skips already-fetched ids", async () => {
+    const refBatches: Array<{ commitIds: string[]; refScope: unknown; perCommitCap: unknown }> = [];
+    const rows = Array.from({ length: 70 }, (_, i) => grow(`c${i}`));
+    const invoke: InvokeFn = async (cmd, args) => {
+      if (cmd === "cmd_get_commit_graph") {
+        return {
+          rows,
+          head_id: "c0",
+          refs: [],
+          has_more: false,
+          graph_token: "tok-1",
+          refs_batched: true,
+        } as never;
+      }
+      if (cmd === "cmd_get_commit_refs") {
+        const ids = (args?.commitIds as string[]) ?? [];
+        refBatches.push({
+          commitIds: [...ids],
+          refScope: args?.refScope,
+          perCommitCap: args?.perCommitCap,
+        });
+        return {
+          commits: ids.map((id) => ({
+            commit_id: id,
+            refs: id === "c0"
+              ? [{ name: "main", kind: "local", commit_id: "c0", is_head: true }]
+              : id === "c65"
+                ? [{ name: "v1.0", kind: "tag", commit_id: "c65", is_head: false }]
+                : [],
+            overflow_count: id === "c0" ? 2 : 0,
+          })),
+        } as never;
+      }
+      if (cmd === "cmd_get_commit_details") return details as never;
+      throw new Error(cmd);
+    };
+
+    const store = createGraphStore({ invoke, refScope: () => "named", refBatchDelayMs: 0 });
+    store.showRepo("/r/batched");
+    await store.loadGraph("/r/batched");
+    await flush();
+
+    // Initial viewport prefetch covers the first 60 rows immediately.
+    expect(refBatches).toHaveLength(1);
+    expect(refBatches[0].commitIds).toHaveLength(60);
+    expect(refBatches[0].refScope).toBe("named");
+    expect(get(store).refsByCommit.get("c0")?.map((r) => r.name)).toEqual(["main"]);
+    expect(get(store).refOverflowByCommit.get("c0")).toBe(2);
+
+    // Asking for already-fetched rows issues no extra IPC.
+    store.requestVisibleRefs("/r/batched", ["c0", "c1", "c2"]);
+    await new Promise((r) => setTimeout(r, 10));
+    expect(refBatches).toHaveLength(1);
+
+    // Scrolling to uncached rows fetches only the missing ids.
+    store.requestVisibleRefs("/r/batched", ["c59", "c65", "c66"]);
+    await new Promise((r) => setTimeout(r, 10));
+    await flush();
+    expect(refBatches).toHaveLength(2);
+    expect(refBatches[1].commitIds).toEqual(["c65", "c66"]);
+    expect(get(store).refsByCommit.get("c65")?.map((r) => r.name)).toEqual(["v1.0"]);
+  });
+
+  it("requestAllRefsForCommit fetches uncapped refs (perCommitCap: 0) and clears overflow", async () => {
+    const refCalls: Array<{ commitIds: string[]; perCommitCap: unknown }> = [];
+    const invoke: InvokeFn = async (cmd, args) => {
+      if (cmd === "cmd_get_commit_graph") {
+        return {
+          rows: [grow("c0")],
+          head_id: "c0",
+          refs: [],
+          has_more: false,
+          graph_token: "tok-1",
+          refs_batched: true,
+        } as never;
+      }
+      if (cmd === "cmd_get_commit_refs") {
+        const cap = args?.perCommitCap;
+        refCalls.push({ commitIds: [...((args?.commitIds as string[]) ?? [])], perCommitCap: cap });
+        if (cap === 0) {
+          return {
+            commits: [
+              {
+                commit_id: "c0",
+                refs: [
+                  { name: "main", kind: "local", commit_id: "c0", is_head: true },
+                  { name: "v1", kind: "tag", commit_id: "c0", is_head: false },
+                  { name: "v2", kind: "tag", commit_id: "c0", is_head: false },
+                ],
+                overflow_count: 0,
+              },
+            ],
+          } as never;
+        }
+        return {
+          commits: [
+            {
+              commit_id: "c0",
+              refs: [{ name: "main", kind: "local", commit_id: "c0", is_head: true }],
+              overflow_count: 2,
+            },
+          ],
+        } as never;
+      }
+      if (cmd === "cmd_get_commit_details") return details as never;
+      throw new Error(cmd);
+    };
+
+    const store = createGraphStore({ invoke, refBatchDelayMs: 0 });
+    store.showRepo("/r/overflow");
+    await store.loadGraph("/r/overflow");
+    await flush();
+    expect(get(store).refOverflowByCommit.get("c0")).toBe(2);
+
+    await store.requestAllRefsForCommit("/r/overflow", "c0");
+    expect(refCalls.at(-1)).toEqual({ commitIds: ["c0"], perCommitCap: 0 });
+    expect(get(store).refsByCommit.get("c0")?.map((r) => r.name)).toEqual(["main", "v1", "v2"]);
+    expect(get(store).refOverflowByCommit.has("c0")).toBe(false);
+  });
+
+  it("drops stale cmd_get_commit_refs responses after reload or repo eviction", async () => {
+    const staleGate = deferred<unknown>();
+    let refCall = 0;
+    const invoke: InvokeFn = async (cmd, args) => {
+      if (cmd === "cmd_get_commit_graph") {
+        return {
+          rows: [grow("c0")],
+          head_id: "c0",
+          refs: [],
+          has_more: false,
+          graph_token: refCall === 0 ? "tok-1" : "tok-2",
+          refs_batched: true,
+        } as never;
+      }
+      if (cmd === "cmd_get_commit_refs") {
+        refCall += 1;
+        if (refCall === 1) return staleGate.promise as never;
+        return {
+          commits: [
+            {
+              commit_id: "c0",
+              refs: [{ name: "fresh-branch", kind: "local", commit_id: "c0", is_head: true }],
+              overflow_count: 0,
+            },
+          ],
+        } as never;
+      }
+      if (cmd === "cmd_get_commit_details") return details as never;
+      throw new Error(cmd);
+    };
+
+    const store = createGraphStore({ invoke, refBatchDelayMs: 0 });
+    store.showRepo("/r/stale");
+    await store.loadGraph("/r/stale");
+
+    // Evict and reload before the first ref batch resolves.
+    store.evict("/r/stale");
+    store.showRepo("/r/stale");
+    await store.loadGraph("/r/stale");
+    await flush();
+    expect(get(store).refsByCommit.get("c0")?.map((r) => r.name)).toEqual(["fresh-branch"]);
+
+    // Now the stale first batch resolves; generation guard must ignore it.
+    staleGate.resolve({
+      commits: [
+        {
+          commit_id: "c0",
+          refs: [{ name: "stale-branch", kind: "local", commit_id: "c0", is_head: true }],
+          overflow_count: 0,
+        },
+      ],
+    });
+    await flush();
+    expect(get(store).refsByCommit.get("c0")?.map((r) => r.name)).toEqual(["fresh-branch"]);
+  });
+});

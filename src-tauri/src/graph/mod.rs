@@ -12,7 +12,9 @@ pub use ref_scope::{
     HiddenHistory, RefScope,
 };
 pub use refs::{
-    list_ref_decorations, probe_hidden_history, RefDecoration, RefKind, RefListing, REFS_OTHER_CAP,
+    get_commit_refs, list_ref_decorations, load_ref_index, probe_hidden_commits,
+    probe_hidden_history, CommitRefBatchEntry, CommitRefsBatchPayload, RefDecoration, RefIndex,
+    RefKind, RefListing, DEFAULT_PER_COMMIT_REF_CAP, MAX_INDEXED_REFS, REFS_OTHER_CAP,
 };
 pub use simplify::{
     simplify_history, simplify_history_reporting, Simplified, MAX_REWRITTEN_PARENTS,

@@ -34,8 +34,68 @@ export interface TagStandingLike {
   compared_to?: string | null;
 }
 
+function buildTagStanding(
+  tags: readonly TagStandingLike[],
+): Map<string, { ahead: number; base: string | null }> {
+  const standing = new Map<string, { ahead: number; base: string | null }>();
+  for (const tag of tags) {
+    standing.set(tag.name, { ahead: tag.commits_ahead_of_base, base: tag.compared_to ?? null });
+  }
+  return standing;
+}
+
+function refDecorationKind(ref: RefDecoration): RefItem["kind"] {
+  if (ref.kind === "head") return "head";
+  if (ref.kind === "tag") return "tag";
+  if (ref.kind === "remote") return "remote-branch";
+  // A ref outside branches, remotes and tags — only ever present
+  // under the "all refs" scope. It gets its own chip rather than
+  // falling through to "local-branch": drawing an agent-harness
+  // checkpoint as a branch is the mislabelling this whole path
+  // exists to prevent.
+  if (ref.kind === "other") return "other";
+  return ref.is_head ? "current-branch" : "local-branch";
+}
+
+function toRefItems(
+  refs: readonly RefDecoration[],
+  standing: ReadonlyMap<string, { ahead: number; base: string | null }>,
+): RefItem[] {
+  const list: RefItem[] = [];
+  for (const ref of refs) {
+    const kind = refDecorationKind(ref);
+    if (!list.some((r) => r.name === ref.name && r.kind === kind)) {
+      const tag = kind === "tag" ? standing.get(ref.name) : undefined;
+      list.push({
+        name: ref.name,
+        kind,
+        aheadOfBase: tag?.ahead ?? null,
+        comparedTo: tag?.base ?? null,
+      });
+    }
+  }
+  return list;
+}
+
 /**
- * Ref chips per commit id.
+ * Enriches the graph store's commit-indexed ref map with tag standing from the
+ * sidebar tag listing, without re-indexing a flat full-repository ref array.
+ */
+export function enrichRefsByCommit(
+  refsByCommit: ReadonlyMap<string, readonly RefDecoration[]>,
+  tags: readonly TagStandingLike[],
+): Map<string, RefItem[]> {
+  const standing = buildTagStanding(tags);
+  const map = new Map<string, RefItem[]>();
+  for (const [commitId, commitRefs] of refsByCommit) {
+    if (commitRefs.length === 0) continue;
+    map.set(commitId, toRefItems(commitRefs, standing));
+  }
+  return map;
+}
+
+/**
+ * Ref chips per commit id from a flat decoration array.
  *
  * The tag listing the sidebar already loaded carries each tag's standing
  * against the default base. Reusing it costs the graph nothing: no extra
@@ -47,42 +107,13 @@ export function buildRefsByCommit(
   refs: readonly RefDecoration[],
   tags: readonly TagStandingLike[],
 ): Map<string, RefItem[]> {
-  const standing = new Map<string, { ahead: number; base: string | null }>();
-  for (const tag of tags) {
-    standing.set(tag.name, { ahead: tag.commits_ahead_of_base, base: tag.compared_to ?? null });
-  }
-  const map = new Map<string, RefItem[]>();
+  const grouped = new Map<string, RefDecoration[]>();
   for (const ref of refs) {
-    const kind: RefItem["kind"] =
-      ref.kind === "head"
-        ? "head"
-        : ref.kind === "tag"
-          ? "tag"
-          : ref.kind === "remote"
-            ? "remote-branch"
-            // A ref outside branches, remotes and tags — only ever present
-            // under the "all refs" scope. It gets its own chip rather than
-            // falling through to "local-branch": drawing an agent-harness
-            // checkpoint as a branch is the mislabelling this whole path
-            // exists to prevent.
-            : ref.kind === "other"
-              ? "other"
-              : ref.is_head
-                ? "current-branch"
-                : "local-branch";
-    const list = map.get(ref.commit_id) ?? [];
-    if (!list.some((r) => r.name === ref.name && r.kind === kind)) {
-      const tag = kind === "tag" ? standing.get(ref.name) : undefined;
-      list.push({
-        name: ref.name,
-        kind,
-        aheadOfBase: tag?.ahead ?? null,
-        comparedTo: tag?.base ?? null,
-      });
-    }
-    map.set(ref.commit_id, list);
+    const list = grouped.get(ref.commit_id) ?? [];
+    list.push(ref);
+    grouped.set(ref.commit_id, list);
   }
-  return map;
+  return enrichRefsByCommit(grouped, tags);
 }
 
 /**

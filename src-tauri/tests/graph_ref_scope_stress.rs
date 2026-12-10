@@ -296,6 +296,7 @@ fn the_report_names_the_largest_namespaces_first() {
         commits: 41,
         capped: false,
         namespaces: hidden_ref_namespaces(names.iter().map(String::as_str)),
+        refs_scan_capped: false,
     };
     let warning = hidden_ref_warning(&hidden).expect("hidden commits must be reported");
     assert!(
@@ -312,6 +313,7 @@ fn a_single_segment_ref_is_not_described_as_a_directory() {
         commits: 2,
         capped: false,
         namespaces: hidden_ref_namespaces(["refs/stash"]),
+        refs_scan_capped: false,
     };
     let warning = hidden_ref_warning(&hidden).expect("hidden commits must be reported");
     assert!(warning.contains("refs/stash"), "{warning}");
@@ -384,6 +386,7 @@ fn a_probe_that_hits_its_ceiling_reports_a_floor() {
         commits: 5_000,
         capped: true,
         namespaces: hidden_ref_namespaces(["refs/cmux/a"]),
+        refs_scan_capped: false,
     };
     let warning = hidden_ref_warning(&hidden).expect("hidden commits must be reported");
     assert!(
@@ -626,4 +629,89 @@ fn a_thousand_checkpoints_do_not_reach_the_named_graph() {
     );
     assert!(listing.other_dropped > 0);
     assert!(listing.truncation_warning().is_some());
+}
+
+/// Batched ref lookups backed by the cached RefIndex must return exact
+/// decorations for requested commit IDs without a global 200-tag cutoff,
+/// while honoring RefScope and per-commit caps.
+#[test]
+fn batched_ref_index_preserves_tags_beyond_200_and_honors_scope() {
+    let (dir, repo) = seed();
+    let older = git(dir.path(), &["rev-parse", "HEAD"]);
+    git(dir.path(), &["tag", "ancient-tag", &older]);
+    git(
+        dir.path(),
+        &["update-ref", "refs/cmux/last-turn/older", &older],
+    );
+
+    std::fs::write(dir.path().join("a.txt"), "newer\n").unwrap();
+    git(dir.path(), &["add", "a.txt"]);
+    git(dir.path(), &["commit", "-m", "newer"]);
+    let newer = git(dir.path(), &["rev-parse", "HEAD"]);
+
+    let mut batch = String::new();
+    for i in 0..250 {
+        batch.push_str(&format!("create refs/tags/ci-build-{i:03} {newer}\n"));
+    }
+    let mut child = Command::new("git")
+        .args(["update-ref", "--stdin"])
+        .current_dir(dir.path())
+        .stdin(std::process::Stdio::piped())
+        .spawn_locked()
+        .expect("update-ref --stdin");
+    {
+        use std::io::Write;
+        child
+            .stdin
+            .as_mut()
+            .expect("stdin")
+            .write_all(batch.as_bytes())
+            .expect("write batch");
+    }
+    assert!(child.wait().expect("update-ref").success());
+
+    // Named scope excludes refs/cmux/* but preserves ancient-tag despite 250 newer tags.
+    let named = waylode_lib::graph::get_commit_refs(
+        &repo,
+        &[older.clone(), newer.clone()],
+        RefScope::Named,
+        Some(8),
+    )
+    .expect("named batched refs");
+    assert!(!named.refs_scan_capped);
+    let older_entry = named
+        .commits
+        .iter()
+        .find(|c| c.commit_id == older)
+        .expect("older commit entry");
+    assert_eq!(older_entry.overflow_count, 0);
+    assert!(older_entry
+        .refs
+        .iter()
+        .any(|d| d.kind == RefKind::Tag && d.name == "ancient-tag"));
+    assert!(
+        older_entry.refs.iter().all(|d| d.kind != RefKind::Other),
+        "named scope must not return Other refs"
+    );
+
+    let newer_entry = named
+        .commits
+        .iter()
+        .find(|c| c.commit_id == newer)
+        .expect("newer commit entry");
+    assert_eq!(newer_entry.refs.len(), 8);
+    assert_eq!(newer_entry.overflow_count, 251 - 8);
+
+    // All scope includes refs/cmux/last-turn/older on the older commit.
+    let all = waylode_lib::graph::get_commit_refs(
+        &repo,
+        std::slice::from_ref(&older),
+        RefScope::All,
+        Some(8),
+    )
+    .expect("all batched refs");
+    assert!(all.commits[0]
+        .refs
+        .iter()
+        .any(|d| d.kind == RefKind::Other && d.name == "cmux/last-turn/older"));
 }

@@ -173,6 +173,32 @@ export interface RefDecoration {
   remote?: string;
 }
 
+export interface CommitRefBatchEntry {
+  commit_id: string;
+  refs: RefDecoration[];
+  /** Number of additional refs pointing at this commit beyond `per_commit_cap`. */
+  overflow_count: number;
+}
+
+export interface CommitRefsBatchPayload {
+  commits: CommitRefBatchEntry[];
+  refs_scan_capped?: boolean;
+}
+
+const INITIAL_VIEWPORT_REF_PREFETCH = 60;
+const DEFAULT_REF_BATCH_DELAY_MS = 16;
+const DEFAULT_PER_COMMIT_REF_CAP = 16;
+
+function indexFlatRefs(refs: readonly RefDecoration[]): Map<string, readonly RefDecoration[]> {
+  const map = new Map<string, RefDecoration[]>();
+  for (const ref of refs) {
+    const list = map.get(ref.commit_id);
+    if (list) list.push(ref);
+    else map.set(ref.commit_id, [ref]);
+  }
+  return map;
+}
+
 export interface CommitGraphPayload {
   rows: VisualCommitRow[];
   head_id: string | null;
@@ -231,6 +257,11 @@ export interface CommitGraphPayload {
    * `rows` is empty. The window is recognised as identical, never patched.
    */
   window_unchanged?: boolean;
+  /**
+   * True when ref decorations are served on demand via `cmd_get_commit_refs`
+   * rather than bundled in `refs`. Absent on legacy payloads.
+   */
+  refs_batched?: boolean;
 }
 
 /**
@@ -254,6 +285,17 @@ export interface GraphState {
   rows: VisualCommitRow[];
   commits: VisualCommitRow[];
   refs: RefDecoration[];
+  /**
+   * Commit-indexed ref decorations populated from batched `cmd_get_commit_refs`
+   * responses (or seeded from `payload.refs` on legacy payloads). Shared across
+   * `CommitTable` and `CommitGraphRail` without full-array re-indexing.
+   */
+  refsByCommit: ReadonlyMap<string, readonly RefDecoration[]>;
+  /**
+   * Per-commit overflow counts when a commit carries more refs than
+   * `per_commit_cap`. Keyed by commit OID; absent means no overflow.
+   */
+  refOverflowByCommit: ReadonlyMap<string, number>;
   headId: string | null;
   selectedCommit: VisualCommitRow | null;
   selectedCommitDetails: SelectedCommitDetails | null;
@@ -303,6 +345,10 @@ interface CachedGraph {
   rows: VisualCommitRow[];
   commits: VisualCommitRow[];
   refs: RefDecoration[];
+  refsByCommit: Map<string, readonly RefDecoration[]>;
+  refOverflowByCommit: Map<string, number>;
+  fetchedRefCommitIds: Set<string>;
+  refsBatched: boolean;
   headId: string | null;
   selectedCommit: VisualCommitRow | null;
   selectedCommitDetails: SelectedCommitDetails | null;
@@ -371,6 +417,8 @@ function emptyVisible(
     rows: [],
     commits: [],
     refs: [],
+    refsByCommit: new Map(),
+    refOverflowByCommit: new Map(),
     headId: null,
     selectedCommit: null,
     selectedCommitDetails: null,
@@ -506,9 +554,12 @@ export function createGraphStore(
     refScope?: () => RefScope;
     /** How many repositories keep their rows; see {@link GRAPH_CACHE_LIMIT}. */
     cacheLimit?: number;
+    /** Debounce window (ms) for coalescing viewport ref-batch requests. */
+    refBatchDelayMs?: number;
   } = {}
 ) {
   let cacheLimit = Math.max(1, Math.floor(deps.cacheLimit ?? GRAPH_CACHE_LIMIT));
+  const refBatchDelayMs = Math.max(0, Math.floor(deps.refBatchDelayMs ?? DEFAULT_REF_BATCH_DELAY_MS));
   const invokeFn = deps.invoke ?? (invoke as InvokeFn);
   // Normalized at the seam: a persisted preference is user data, and the IPC
   // boundary must never receive a value the backend will refuse to
@@ -585,8 +636,16 @@ export function createGraphStore(
   /** Monotonic per-repo ordering so a slow details fetch from an older
    * selection can never overwrite a newer one's pane. */
   const selections = new Map<string, number>();
+  /** Monotonic per-repo ref-cache generation so stale batched ref responses
+   * are discarded on reload, `window_unchanged`, scope change, or eviction. */
+  const refGenerations = new Map<string, number>();
+  const pendingRefIds = new Map<string, Set<string>>();
+  const inFlightRefIds = new Map<string, Set<string>>();
+  const refBatchTimers = new Map<string, ReturnType<typeof setTimeout>>();
+  const lastVisibleCommitIds = new Map<string, string[]>();
   let epochSource = 0;
   let selectionSource = 0;
+  let refEpochSource = 0;
   let visiblePath: string | null = null;
 
   const { subscribe, update, set } = writable<GraphState>(
@@ -620,6 +679,147 @@ export function createGraphStore(
 
   function selectionCurrent(path: string, seq: number): boolean {
     return selections.get(path) === seq;
+  }
+
+  function clearRefTimer(path: string): void {
+    const timer = refBatchTimers.get(path);
+    if (timer !== undefined) {
+      clearTimeout(timer);
+      refBatchTimers.delete(path);
+    }
+  }
+
+  function bumpRefGeneration(path: string): number {
+    clearRefTimer(path);
+    pendingRefIds.delete(path);
+    inFlightRefIds.delete(path);
+    const next = ++refEpochSource;
+    refGenerations.set(path, next);
+    return next;
+  }
+
+  function initialPrefetchIds(repoPath: string, rows: readonly VisualCommitRow[]): string[] {
+    const remembered = lastVisibleCommitIds.get(repoPath);
+    if (remembered && remembered.length > 0) {
+      const present = new Set(rows.map((r) => r.id));
+      const matching = remembered.filter((id) => present.has(id));
+      if (matching.length > 0) return matching;
+    }
+    return rows.slice(0, INITIAL_VIEWPORT_REF_PREFETCH).map((r) => r.id);
+  }
+
+  async function fetchCommitRefsBatch(
+    repoPath: string,
+    commitIds: readonly string[],
+    opts: { perCommitCap?: number; force?: boolean } = {},
+  ): Promise<void> {
+    const cached = cache.get(repoPath);
+    if (!cached || !cached.refsBatched) return;
+    const inFlight = inFlightRefIds.get(repoPath) ?? new Set<string>();
+    const toFetch: string[] = [];
+    const seen = new Set<string>();
+    for (const rawId of commitIds) {
+      const id = rawId.trim();
+      if (!id || seen.has(id)) continue;
+      seen.add(id);
+      if (!opts.force && (cached.fetchedRefCommitIds.has(id) || inFlight.has(id))) continue;
+      toFetch.push(id);
+    }
+    if (toFetch.length === 0) return;
+
+    const refGen = refGenerations.get(repoPath) ?? 0;
+    const graphGen = generations.get(repoPath) ?? 0;
+    const expectedToken = cached.graphToken;
+    const expectedScope = cached.refScope;
+
+    for (const id of toFetch) inFlight.add(id);
+    inFlightRefIds.set(repoPath, inFlight);
+
+    try {
+      const response = await invokeFn<CommitRefsBatchPayload>("cmd_get_commit_refs", {
+        repoPath,
+        commitIds: toFetch,
+        refScope: expectedScope,
+        perCommitCap: opts.perCommitCap ?? DEFAULT_PER_COMMIT_REF_CAP,
+      });
+      if (refGenerations.get(repoPath) !== refGen || !isCurrent(repoPath, graphGen)) return;
+      const current = cache.get(repoPath);
+      if (
+        !current ||
+        !current.refsBatched ||
+        current.refScope !== expectedScope ||
+        current.graphToken !== expectedToken
+      ) {
+        return;
+      }
+
+      const nextRefsByCommit = new Map(current.refsByCommit);
+      const nextOverflow = new Map(current.refOverflowByCommit);
+      for (const id of toFetch) {
+        current.fetchedRefCommitIds.add(id);
+      }
+      for (const entry of response?.commits ?? []) {
+        if (!entry || typeof entry.commit_id !== "string") continue;
+        nextRefsByCommit.set(entry.commit_id, Array.isArray(entry.refs) ? entry.refs : []);
+        if (typeof entry.overflow_count === "number" && entry.overflow_count > 0) {
+          nextOverflow.set(entry.commit_id, entry.overflow_count);
+        } else {
+          nextOverflow.delete(entry.commit_id);
+        }
+      }
+      current.refsByCommit = nextRefsByCommit;
+      current.refOverflowByCommit = nextOverflow;
+      if (visiblePath === repoPath) {
+        update((s) => ({
+          ...s,
+          refsByCommit: nextRefsByCommit,
+          refOverflowByCommit: nextOverflow,
+        }));
+      }
+    } catch (err: unknown) {
+      if (refGenerations.get(repoPath) !== refGen || !isCurrent(repoPath, graphGen)) return;
+      reportFailure("graph-refs", `${repoPath}: ${formatErrorRaw(err)}`);
+    } finally {
+      const active = inFlightRefIds.get(repoPath);
+      if (active) {
+        for (const id of toFetch) active.delete(id);
+        if (active.size === 0) inFlightRefIds.delete(repoPath);
+      }
+    }
+  }
+
+  function scheduleVisibleRefs(repoPath: string, commitIds: readonly string[]): void {
+    if (!repoPath || commitIds.length === 0) return;
+    lastVisibleCommitIds.set(repoPath, [...commitIds]);
+    const cached = cache.get(repoPath);
+    if (!cached || !cached.refsBatched) return;
+    const inFlight = inFlightRefIds.get(repoPath);
+    let pending = pendingRefIds.get(repoPath);
+    let added = false;
+    for (const rawId of commitIds) {
+      const id = rawId.trim();
+      if (!id || cached.fetchedRefCommitIds.has(id) || inFlight?.has(id)) continue;
+      if (!pending) {
+        pending = new Set<string>();
+        pendingRefIds.set(repoPath, pending);
+      }
+      pending.add(id);
+      added = true;
+    }
+    if (!added || !pending || pending.size === 0) return;
+    clearRefTimer(repoPath);
+    const flush = () => {
+      refBatchTimers.delete(repoPath);
+      const batch = pendingRefIds.get(repoPath);
+      pendingRefIds.delete(repoPath);
+      if (!batch || batch.size === 0) return;
+      void fetchCommitRefsBatch(repoPath, [...batch]);
+    };
+    if (refBatchDelayMs === 0) {
+      flush();
+    } else {
+      refBatchTimers.set(repoPath, setTimeout(flush, refBatchDelayMs));
+    }
   }
 
   function limitFor(repoPath: string): number {
@@ -791,6 +991,8 @@ export function createGraphStore(
           rows: cached.rows,
           commits: cached.commits,
           refs: cached.refs,
+          refsByCommit: cached.refsByCommit,
+          refOverflowByCommit: cached.refOverflowByCommit,
           headId: cached.headId,
           selectedCommit: cached.selectedCommit,
           selectedCommitDetails: cached.selectedCommitDetails,
@@ -846,11 +1048,16 @@ export function createGraphStore(
         });
       }
       cache.clear();
+      for (const path of [...refBatchTimers.keys()]) clearRefTimer(path);
+      pendingRefIds.clear();
+      inFlightRefIds.clear();
       if (visiblePath !== null) {
         const path = visiblePath;
         update((s) => ({
           ...s,
           rows: [],
+          refsByCommit: new Map(),
+          refOverflowByCommit: new Map(),
           isLoading: false,
           visiblePath: path,
         }));
@@ -869,6 +1076,11 @@ export function createGraphStore(
       // store-wide sources above.
       generations.delete(path);
       selections.delete(path);
+      clearRefTimer(path);
+      refGenerations.delete(path);
+      pendingRefIds.delete(path);
+      inFlightRefIds.delete(path);
+      lastVisibleCommitIds.delete(path);
       loads.get(path)?.abort();
       loads.delete(path);
       warnedSignatures.delete(path);
@@ -1014,7 +1226,9 @@ export function createGraphStore(
           ) {
             const refs = payload.refs ?? [];
             const notices = payload.notices ?? [];
+            const refsBatched = payload.refs_batched === true;
             previous.refs = refs;
+            previous.refsBatched = refsBatched;
             previous.headId = payload.head_id;
             previous.notices = notices;
             previous.warnings = payload.warnings ?? [];
@@ -1024,6 +1238,16 @@ export function createGraphStore(
             // later reload whose fingerprint returned to the old one be
             // answered unchanged while these refs stayed on screen.
             previous.graphToken = payload.graph_token ?? null;
+            bumpRefGeneration(repoPath);
+            if (refsBatched) {
+              previous.refsByCommit = new Map();
+              previous.refOverflowByCommit = new Map();
+              previous.fetchedRefCommitIds = new Set();
+            } else {
+              previous.refsByCommit = indexFlatRefs(refs);
+              previous.refOverflowByCommit = new Map();
+              previous.fetchedRefCommitIds = new Set();
+            }
             touch(repoPath, previous);
             previous.signature = graphSignatureFrom(
               {
@@ -1040,6 +1264,8 @@ export function createGraphStore(
               update((s) => ({
                 ...s,
                 refs,
+                refsByCommit: previous.refsByCommit,
+                refOverflowByCommit: previous.refOverflowByCommit,
                 headId: payload.head_id,
                 notices,
                 warnings: previous.warnings,
@@ -1047,6 +1273,9 @@ export function createGraphStore(
                 error: null,
                 errorRequest: null,
               }));
+            }
+            if (refsBatched && previous.rows.length > 0) {
+              void fetchCommitRefsBatch(repoPath, initialPrefetchIds(repoPath, previous.rows));
             }
             return;
           }
@@ -1087,7 +1316,30 @@ export function createGraphStore(
           // Identical reload: retire the flag, keep every array identity so
           // downstream caches (canvas strips) survive untouched. The state
           // moved without moving the page, so the token is the new one.
-          previous.graphToken = payload.graph_token ?? null;
+          const nextToken = payload.graph_token ?? null;
+          const tokenChanged = nextToken !== previous.graphToken || nextToken === null;
+          previous.graphToken = nextToken;
+          if (payload.refs_batched === true && tokenChanged) {
+            previous.refsBatched = true;
+            bumpRefGeneration(repoPath);
+            previous.refsByCommit = new Map();
+            previous.refOverflowByCommit = new Map();
+            previous.fetchedRefCommitIds = new Set();
+            if (visiblePath === repoPath) {
+              update((s) => ({
+                ...s,
+                refsByCommit: previous.refsByCommit,
+                refOverflowByCommit: previous.refOverflowByCommit,
+                isLoading: false,
+                error: null,
+                errorRequest: null,
+              }));
+            }
+            if (previous.rows.length > 0) {
+              void fetchCommitRefsBatch(repoPath, initialPrefetchIds(repoPath, previous.rows));
+            }
+            return;
+          }
           settleVisible(repoPath);
           return;
         }
@@ -1115,10 +1367,17 @@ export function createGraphStore(
           previous.selectedCommitDetails?.id === selectedCommit.id
             ? previous.selectedCommitDetails
             : null;
+        const refsBatched = payload.refs_batched === true;
+        const nextRefs = payload.refs ?? [];
+        bumpRefGeneration(repoPath);
         const next: CachedGraph = {
           rows: payload.rows,
           commits: payload.rows,
-          refs: payload.refs ?? [],
+          refs: nextRefs,
+          refsByCommit: refsBatched ? new Map() : indexFlatRefs(nextRefs),
+          refOverflowByCommit: new Map(),
+          fetchedRefCommitIds: new Set(),
+          refsBatched,
           headId: payload.head_id,
           selectedCommit,
           selectedCommitDetails: keepDetails,
@@ -1146,6 +1405,8 @@ export function createGraphStore(
             rows: next.rows,
             commits: next.commits,
             refs: next.refs,
+            refsByCommit: next.refsByCommit,
+            refOverflowByCommit: next.refOverflowByCommit,
             headId: next.headId,
             selectedCommit: next.selectedCommit,
             selectedCommitDetails: next.selectedCommitDetails,
@@ -1174,6 +1435,12 @@ export function createGraphStore(
         // which is the thing the dedupe above exists to prevent. Failures that
         // are not warnings keep their own breadcrumbs: see graph-details and
         // graph-load below.
+
+        if (refsBatched && next.rows.length > 0) {
+          // Prefetch the initial viewport rows immediately after the graph
+          // page resolves so visible branch/tag chips land without flicker.
+          void fetchCommitRefsBatch(repoPath, initialPrefetchIds(repoPath, next.rows));
+        }
 
         if (selectedCommit) {
           await fetchDetails(repoPath, token, selectedCommit.id);
@@ -1213,6 +1480,23 @@ export function createGraphStore(
       if (next === null || !repoPath) return false;
       await api.loadGraph(repoPath, query, revision, { forceLimit: next });
       return true;
+    },
+    /**
+     * Requests batched ref decorations for visible commit rows (debounced).
+     * Already-fetched commit IDs for the current `(graphToken, refScope)` are
+     * skipped; non-batched legacy payloads are a no-op.
+     */
+    requestVisibleRefs: (repoPath: string | null, commitIds: readonly string[]): void => {
+      if (!repoPath) return;
+      scheduleVisibleRefs(repoPath, commitIds);
+    },
+    /**
+     * Fetches all indexed ref decorations for a single commit on demand
+     * (`perCommitCap: 0`), clearing any overflow cap for that commit.
+     */
+    requestAllRefsForCommit: async (repoPath: string, commitId: string): Promise<void> => {
+      if (!repoPath || !commitId) return;
+      await fetchCommitRefsBatch(repoPath, [commitId], { perCommitCap: 0, force: true });
     },
     /** Selects a drawn row, as a click on the graph does. Clears any pin. */
     selectCommit: (commit: VisualCommitRow, repoPath?: string) => select(commit, repoPath, false),

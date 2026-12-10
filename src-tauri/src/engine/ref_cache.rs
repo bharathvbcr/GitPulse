@@ -325,6 +325,20 @@ impl Stamp {
     pub(crate) fn settled_fingerprint(&self) -> Option<u64> {
         self.0.settled(wall_now()).then(|| self.0.fingerprint())
     }
+
+    /// True when this stamp was outside the racy window at read time AND is
+    /// still settled now (not from the future after a clock step-back).
+    pub(crate) fn is_settled(&self) -> bool {
+        self.1 && self.0.settled(wall_now())
+    }
+}
+
+/// True when an entry stored at `stored_at` is still within [`TTL`] on the
+/// monotonic clock (refusing entries from the future if the clock stepped back).
+pub(crate) fn is_fresh(stored_at: Instant) -> bool {
+    mono_now()
+        .checked_duration_since(stored_at)
+        .is_some_and(|age| age < TTL)
 }
 
 #[derive(Default)]
@@ -436,14 +450,16 @@ fn kept() -> &'static KeptTable {
 /// Non-blocking (`try_lock`) so an active reader/writer is never stalled, and
 /// returns the number of entries evicted.
 pub fn trim_idle() -> usize {
+    let mut evicted = crate::graph::refs::trim_ref_index_idle();
     let Ok(mut table) = kept().try_lock() else {
-        return 0;
+        return evicted;
     };
-    let evicted = table.len();
-    if evicted > 0 {
+    let raw_evicted = table.len();
+    if raw_evicted > 0 {
         table.clear();
         table.shrink_to_fit();
     }
+    evicted += raw_evicted;
     evicted
 }
 

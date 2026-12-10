@@ -944,6 +944,7 @@ fn commit_graph_payload_round_trips_warnings() {
         graph_token: None,
         unchanged: false,
         window_unchanged: false,
+        refs_batched: false,
     };
     let json = serde_json::to_string(&payload).unwrap();
     assert!(
