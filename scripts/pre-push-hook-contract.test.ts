@@ -1,7 +1,10 @@
-import { execFileSync } from "node:child_process";
-import { readFileSync } from "node:fs";
+import { execFileSync, spawnSync } from "node:child_process";
+import { copyFileSync, cpSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { delimiter, join } from "node:path";
 import { fileURLToPath } from "node:url";
-import { describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it } from "vitest";
+import { resolveLefthookBin } from "./install-git-hooks.mjs";
 
 /**
  * The release workflow triggers on `push: tags: v*`, checks the tag out, and
@@ -135,5 +138,77 @@ describe("pre-push release hook", () => {
       encoding: "utf8",
     });
     expect(result).toBe("");
+  });
+});
+
+const tempDirs: string[] = [];
+
+afterEach(() => {
+  for (const dir of tempDirs.splice(0)) {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+describe("Lefthook pre-push integration", { timeout: 30_000 }, () => {
+  const lefthookYml = readFileSync(new URL("../lefthook.yml", import.meta.url), "utf8");
+
+  it("wires pre-push in lefthook.yml to .githooks/pre-push with stdin forwarding", () => {
+    expect(lefthookYml).toContain("pre-push:");
+    expect(lefthookYml).toContain("use_stdin: true");
+    expect(lefthookYml).toContain("bash .githooks/pre-push {1} {2}");
+  });
+
+  it.skipIf(!hasBash)("blocks a stale v* release tag and allows an ordinary branch push through Lefthook", () => {
+    const lefthookBin = resolveLefthookBin(REPO_ROOT);
+    expect(lefthookBin, "lefthook binary must be installed").not.toBeNull();
+
+    const dir = mkdtempSync(join(tmpdir(), "gitpulse-lh-prepush-"));
+    const remote = mkdtempSync(join(tmpdir(), "gitpulse-lh-remote-"));
+    tempDirs.push(dir, remote);
+
+    const emptyConfig = join(dir, ".empty-gitconfig");
+    writeFileSync(emptyConfig, "");
+    const env: NodeJS.ProcessEnv = {
+      ...process.env,
+      GIT_CONFIG_GLOBAL: emptyConfig,
+      GIT_CONFIG_NOSYSTEM: "1",
+      PATH: `${join(REPO_ROOT, "node_modules", ".bin")}${delimiter}${process.env.PATH ?? ""}`,
+    };
+    for (const key of ["GIT_AUTHOR_NAME", "GIT_AUTHOR_EMAIL", "GIT_COMMITTER_NAME", "GIT_COMMITTER_EMAIL"]) {
+      delete env[key];
+    }
+
+    execFileSync("git", ["init", "-q", "--bare"], { cwd: remote, env });
+    execFileSync("git", ["init", "-q", "-b", "main"], { cwd: dir, env });
+    execFileSync("git", ["config", "commit.gpgsign", "false"], { cwd: dir, env });
+    execFileSync("git", ["config", "user.name", "Ada"], { cwd: dir, env });
+    execFileSync("git", ["config", "user.email", "ada@gitpulse.dev"], { cwd: dir, env });
+    execFileSync("git", ["remote", "add", "origin", remote], { cwd: dir, env });
+    cpSync(join(REPO_ROOT, ".githooks"), join(dir, ".githooks"), { recursive: true });
+    copyFileSync(join(REPO_ROOT, "lefthook.yml"), join(dir, "lefthook.yml"));
+
+    writeFileSync(join(dir, "a.txt"), "one\n");
+    execFileSync("git", ["add", "--", "a.txt"], { cwd: dir, env });
+    execFileSync("git", ["commit", "--no-verify", "-q", "-m", "first"], { cwd: dir, env });
+    execFileSync("git", ["tag", "v0.1.0"], { cwd: dir, env });
+
+    writeFileSync(join(dir, "b.txt"), "two\n");
+    execFileSync("git", ["add", "--", "b.txt"], { cwd: dir, env });
+    execFileSync("git", ["commit", "--no-verify", "-q", "-m", "second"], { cwd: dir, env });
+
+    execFileSync(lefthookBin!, ["install"], {
+      cwd: dir,
+      env,
+      shell: process.platform === "win32" && lefthookBin!.endsWith(".cmd"),
+    });
+
+    // Ordinary branch push succeeds through Lefthook pre-push.
+    const branchPush = spawnSync("git", ["push", "origin", "main"], { cwd: dir, env, encoding: "utf8" });
+    expect(branchPush.status, branchPush.stderr).toBe(0);
+
+    // Stale v* release tag (1 commit behind HEAD) is blocked through Lefthook pre-push.
+    const tagPush = spawnSync("git", ["push", "origin", "v0.1.0"], { cwd: dir, env, encoding: "utf8" });
+    expect(tagPush.status).not.toBe(0);
+    expect(`${tagPush.stdout}\n${tagPush.stderr}`).toContain("1 commit(s) behind HEAD");
   });
 });

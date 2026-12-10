@@ -43,24 +43,40 @@ Clone the repository and launch the development environment:
 git clone https://github.com/bharathvbcr/GitPulse.git
 cd GitPulse
 
-# 2. Install frontend dependencies
+# 2. Install frontend dependencies and Lefthook Git hooks automatically
 bun install --frozen-lockfile
 
-# 3. Point git at the repository's hooks (one-time, per clone)
-git config core.hooksPath .githooks
-
-# 4. Start Tauri in development mode (hot-reloads Rust & Svelte)
+# 3. Start Tauri in development mode (hot-reloads Rust & Svelte)
 bun run tauri dev
 ```
 
 > [!IMPORTANT]
-> Step 3 installs `.githooks/pre-push`, which refuses a release tag that would
-> publish the wrong tree. The release workflow triggers on `v*`, checks the tag
-> out and builds *that* tree, so a tag left behind on an older commit passes
-> every gate in CI and ships a self-consistent build of code you did not mean to
-> release — the one release failure a workflow cannot see, because it cannot
-> know which commit you meant. Deliberately re-releasing an older commit is
-> `git push --no-verify`.
+> `bun install --frozen-lockfile` runs `package.json`'s `prepare` script
+> (`node scripts/install-git-hooks.mjs`), which installs Lefthook Git hooks
+> declared in `lefthook.yml` automatically (skipped cleanly in CI, non-Git
+> directories, or checkouts with a custom `core.hooksPath`). If you previously
+> ran `git config core.hooksPath .githooks`, unset it once and re-run
+> `bun run prepare` to switch to Lefthook:
+> `git config --unset core.hooksPath && bun run prepare`.
+>
+> The installed hooks run:
+> - **`pre-commit`** (in parallel): `.githooks/pre-commit` (fixture-identity
+>   guard) plus glob-filtered checks on staged files (`check-workflows.mjs`,
+>   `cargo fmt --check`, `check-ipc-contract.mjs`, `design-lint.mjs --strict`,
+>   and `check-coverage-types.mjs`).
+> - **`pre-merge-commit`**: `.githooks/pre-merge-commit` (fixture-identity guard
+>   for merge commits).
+> - **`pre-push`**: `.githooks/pre-push`, which blocks fixture-authored commits
+>   and refuses a release tag that would publish the wrong tree. The release
+>   workflow triggers on `v*`, checks the tag out and builds *that* tree, so a
+>   tag left behind on an older commit passes every gate in CI and ships a
+>   self-consistent build of code you did not mean to release — the one release
+>   failure a workflow cannot see, because it cannot know which commit you meant.
+>
+> For a deliberate exception (such as re-releasing an older commit or bypassing
+> a hook locally), pass `--no-verify` (`git commit --no-verify`,
+> `git push --no-verify`) or set `LEFTHOOK=0` (or `LEFTHOOK_EXCLUDE=<name>` to
+> skip a single check).
 
 > [!NOTE]
 > The dev launcher automatically finds a free Vite port (5173, falling back through 5174–5193). Set `GITPULSE_DEV_PORT=<port>` to pin a custom port.
@@ -376,8 +392,8 @@ several were added after the drift had already happened.
 | `harness-fixture-contract` | A stress-harness fixture that has drifted from the interface it stands in for. The harness is the only place `$effect` actually runs, so a fixture answering a shape the app no longer reads turns a verification that could not run into one that looks like it ran and passed. `cmd_get_language_stats` sat there returning `{languages, total_code_lines}` long after the command started returning `{stats, truncated, ...}`, and every harness run since had been exercising an empty language bar and reporting it fine. The field list is derived from `src/lib/fleet/types.ts` rather than restated, because a hand-copied list is the same staleness one level up. |
 | `lipo-shim-contract` | A macOS release that builds and then dies at bundling, naming a file instead of a cause. Tauri's `universal-apple-darwin` build lipos only `mainBinaryName`, while its macOS bundler copies every `[[bin]]` in `Cargo.toml` into the `.app`, so `scripts/bin/lipo` stitches the rest by piggy-backing on the main binary's lipo. That made its helper list load-bearing for the release artifact, and the list was written down: `gitpulse-hook`, added after the list, never joined it. Nothing local could catch it, because a plain `tauri build` targets one architecture and never needs the shim — only the release workflow builds universal. (That workflow now compiles the two architectures in separate jobs and calls the shim itself in its `macos-bundle` job, with the arguments Tauri uses.) The contract drives the shim with a recorder standing in for the real lipo and asserts that every declared `[[bin]]` is stitched from both architectures, so the list must stay derived. |
 | `codesign-shim-contract` | The macOS universal bundle that now *has* every helper still dies at codesign. Tauri copies every `[[bin]]` into `Contents/MacOS` and signs them in manifest order — main binary first. Once `Info.plist` is in the bundle, codesign treats that file as the bundle executable and every other Mach-O in the same directory as nested code that must already be signed. `lipo` produces unsigned helpers, so the main-binary sign fails with `code object is not signed at all / In subcomponent: <helper>`. A thin `tauri build` cannot see it: linker ad-hoc signatures survive a single-arch copy. `scripts/bin/codesign` signs every sibling Cargo.toml declares, with Tauri's own identity and flags, before the main binary. The contract drives that with a recorder, and on Darwin reproduces Apple's nested-code refusal against `/usr/bin/codesign` so a future codesign that stops caring would fail the characterisation rather than leave the shim looking load-bearing. |
-| `pre-push-hook-contract` | A release tag that publishes a tree nobody meant to ship. `release.yml` triggers on `v*`, checks the tag out, and builds *that* tree — so every gate it runs (version manifests, changelog section) is evaluated at the tagged commit, and a tag left behind on an older commit passes all of them. `v0.0.6` sat 26 commits back with its own self-consistent 0.0.6 manifests and a 30-line `[0.0.6]` changelog section, so nothing in CI could have objected. The job cannot know which commit you meant; only the machine holding both the tag and the work can, which is why the check is a pre-push hook (`git config core.hooksPath .githooks`). The contract exists because an unrun hook and a passing hook look identical, and it derives the guarded glob from the workflow's own trigger so widening one without the other fails here. |
-| `fixture-author-hook-contract` | A test-fixture identity becoming the author or committer of a real commit. A fixture that writes `user.email` into this checkout's git config signs every later commit with it, and `.githooks/pre-commit` is what refuses that — but an unrun hook looks the same as a passing one. The test drives the real hook against real `git commit`s: the contract identity and the other fixture addresses are refused as author, as committer, and on an amend that would keep a fixture author, and a real identity still commits. Only `git commit` runs pre-commit, so the test also drives `.githooks/pre-merge-commit` against a real merge and `.githooks/pre-push` against real pushes to a bare remote: a fixture commit that bypassed pre-commit is refused at push, on an existing or a new branch, while one the remote already holds does not block later pushes. Pushing to a second remote, annotated-tag taggers, forty refs in one push, a five-thousand-commit history, addresses holding spaces, and a pushed object that cannot be read (refused, never passed) are covered too. The rule lives in `.githooks/lib/fixture-identity.sh`; it and `GitWriter::is_fixture_author_email` are both tested against `.githooks/lib/fixture-identity.cases`. |
+| `pre-push-hook-contract` | A release tag that publishes a tree nobody meant to ship. `release.yml` triggers on `v*`, checks the tag out, and builds *that* tree — so every gate it runs (version manifests, changelog section) is evaluated at the tagged commit, and a tag left behind on an older commit passes all of them. `v0.0.6` sat 26 commits back with its own self-consistent 0.0.6 manifests and a 30-line `[0.0.6]` changelog section, so nothing in CI could have objected. The job cannot know which commit you meant; only the machine holding both the tag and the work can, which is why the check is a pre-push hook (installed automatically via Lefthook in `lefthook.yml` during `bun install`). The contract exists because an unrun hook and a passing hook look identical, derives the guarded glob from the workflow's own trigger, and verifies Lefthook forwards push refs on stdin to `.githooks/pre-push`. |
+| `fixture-author-hook-contract` | A test-fixture identity becoming the author or committer of a real commit. A fixture that writes `user.email` into this checkout's git config signs every later commit with it, and `.githooks/pre-commit` (invoked by Lefthook in `lefthook.yml`) is what refuses that — but an unrun hook looks the same as a passing one. The test drives the real hooks (both directly and through Lefthook-installed hooks) against real `git commit`s: the contract identity and the other fixture addresses are refused as author, as committer, and on an amend that would keep a fixture author, and a real identity still commits. Only `git commit` runs pre-commit, so the test also drives `.githooks/pre-merge-commit` against a real merge and `.githooks/pre-push` against real pushes to a bare remote: a fixture commit that bypassed pre-commit is refused at push, on an existing or a new branch, while one the remote already holds does not block later pushes. Parallel multi-domain `pre-commit` failure reporting, pushing to a second remote, annotated-tag taggers, forty refs in one push, a five-thousand-commit history, addresses holding spaces, and a pushed object that cannot be read (refused, never passed) are covered too. The rule lives in `.githooks/lib/fixture-identity.sh`; it and `GitWriter::is_fixture_author_email` are both tested against `.githooks/lib/fixture-identity.cases`. |
 | `owner-home-path-contract` | The owner's home folder (`/Users/<owner>`, `/home/<owner>`, `C:\Users\<owner>` or the dashed Claude project-directory form, in any case) in a tracked file. It names the person and makes a command or test work on one machine only. Prose says "this repository", a command takes `--project-root "$PWD"`, a fixture uses a neutral home such as `/Users/someone`, and a test that needs a sibling checkout finds it with `findSibling` or `tool_install::find_sibling`. The scan is `git grep` over tracked files; a scan that could not run fails rather than reading as clean, and a planted-file control proves each spelling is caught before the repository's silence is trusted. |
 | `crash-windows-contract` | The list of crash windows in three write paths (the ledger, the ops log in `git_writer.rs`, worktree merge) drifting from the Rust source. `scripts/crash-windows.json` ties each window to its injection point and the test that proves recovery, or lists it uncovered with the reason. The test fails on a test-only hook in the scanned files that no row names, a row naming a hook or test that is gone, a cited test that is `#[ignore]`d or cfg-gated without the row saying so, and a duplicate id. It reads source text and does not run the Rust tests. Its scope is those files only, not the codebase; `crash-windows` holds the checking logic and its unit tests. |
 | `crash-report-contract` | The crash report's four Rust writers moving: the one panic hook recording the marker, `begin_session` in `setup`, `mark_clean_exit` in the single teardown run, and `record_web_content` in the web-content termination handler. It reads source text only; the hooks firing is covered by the Rust tests in `logging/crash.rs`. |

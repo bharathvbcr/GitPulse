@@ -1,0 +1,51 @@
+# Git hooks managed by Lefthook (installed automatically by `bun install` via `package.json` `prepare`).
+# Bypass for a deliberate exception: `git commit --no-verify`, `git push --no-verify`, or `LEFTHOOK=0`.
+
+glob_matcher: doublestar
+
+pre-commit:
+  parallel: true
+  commands:
+    fixture-identity:
+      # Use `{files}` so this always runs even when zero files are staged (e.g. `git commit --amend`).
+      files: echo .githooks/pre-commit
+      run: bash {files}
+
+    check-workflows:
+      glob: ".github/workflows/*.{yml,yaml}"
+      run: node scripts/check-workflows.mjs
+
+    cargo-fmt:
+      glob: "**/*.rs"
+      run: cargo fmt --manifest-path src-tauri/Cargo.toml --all -- --check
+
+    check-ipc-contract:
+      glob:
+        - "src/**/*.{ts,svelte}"
+        - "src-tauri/src/lib.rs"
+      run: node scripts/check-ipc-contract.mjs
+
+    design-lint:
+      glob: "src/**/*.{svelte,ts,css}"
+      run: node scripts/design-lint.mjs --strict
+
+    check-coverage-types:
+      glob:
+        - "src/lib/coverage/**/*.ts"
+        - "src/lib/terminal/**/*.ts"
+        - "src-tauri/src/analyzer/coverage.rs"
+        - "src-tauri/src/terminal/**/*.rs"
+        - "src/lib/**/*.ts"
+        - "src-tauri/src/**/*.rs"
+      run: node scripts/check-coverage-types.mjs
+
+pre-merge-commit:
+  commands:
+    fixture-identity:
+      run: bash .githooks/pre-merge-commit
+
+pre-push:
+  commands:
+    release-and-fixture-gate:
+      use_stdin: true
+      run: bash .githooks/pre-push {1} {2}

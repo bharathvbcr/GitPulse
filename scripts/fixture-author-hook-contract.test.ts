@@ -7,12 +7,13 @@
  * The denylist matches `GitWriter::is_fixture_author_email`.
  */
 import { execFileSync } from "node:child_process";
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { copyFileSync, cpSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { delimiter, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { afterEach, describe, expect, it } from "vitest";
 import { wallClockBudget } from "../src/lib/testing/wallClock";
+import { resolveLefthookBin } from "./install-git-hooks.mjs";
 
 const REPO_ROOT = fileURLToPath(new URL("..", import.meta.url));
 const HOOKS = join(REPO_ROOT, ".githooks");
@@ -492,5 +493,125 @@ describe.skipIf(!gitAvailable || !hasBash)("pre-push across remotes, tags and ma
     );
     expect(result.status).toBe(1);
     expect(result.stderr).toContain("could not list the commits refs/heads/main would push");
+  });
+});
+
+describe.skipIf(!gitAvailable || !hasBash)("Lefthook-managed hooks", { timeout: 30_000 }, () => {
+  const lefthookYml = readFileSync(join(REPO_ROOT, "lefthook.yml"), "utf8");
+  const lefthookBin = resolveLefthookBin(REPO_ROOT);
+
+  function initLefthookRepo(customConfig?: string): { dir: string; env: NodeJS.ProcessEnv } {
+    const dir = mkdtempSync(join(tmpdir(), "gitpulse-lefthook-"));
+    dirs.push(dir);
+    const emptyConfig = join(dir, ".empty-gitconfig");
+    writeFileSync(emptyConfig, "");
+    const binDir = join(REPO_ROOT, "node_modules", ".bin");
+    const env = envWithoutIdentity({
+      GIT_CONFIG_GLOBAL: emptyConfig,
+      GIT_CONFIG_NOSYSTEM: "1",
+      PATH: `${binDir}${delimiter}${process.env.PATH ?? ""}`,
+    });
+    git(dir, ["init", "-q", "-b", "main"], env);
+    git(dir, ["config", "commit.gpgsign", "false"], env);
+    git(dir, ["config", "user.name", "Ada"], env);
+    git(dir, ["config", "user.email", "ada@gitpulse.dev"], env);
+    cpSync(HOOKS, join(dir, ".githooks"), { recursive: true });
+    if (customConfig !== undefined) {
+      writeFileSync(join(dir, "lefthook.yml"), customConfig);
+    } else {
+      copyFileSync(join(REPO_ROOT, "lefthook.yml"), join(dir, "lefthook.yml"));
+    }
+    expect(lefthookBin, "lefthook binary must be installed").not.toBeNull();
+    execFileSync(lefthookBin!, ["install"], {
+      cwd: dir,
+      env,
+      shell: process.platform === "win32" && lefthookBin!.endsWith(".cmd"),
+    });
+    return { dir, env };
+  }
+
+  it("declares pre-commit (parallel), pre-merge-commit, and pre-push with required guardrails", () => {
+    expect(lefthookYml).toContain("pre-commit:");
+    expect(lefthookYml).toContain("parallel: true");
+    expect(lefthookYml).toContain(".githooks/pre-commit");
+    expect(lefthookYml).toContain("node scripts/check-workflows.mjs");
+    expect(lefthookYml).toContain("cargo fmt --manifest-path src-tauri/Cargo.toml --all -- --check");
+    expect(lefthookYml).toContain("node scripts/check-ipc-contract.mjs");
+    expect(lefthookYml).toContain("node scripts/design-lint.mjs --strict");
+    expect(lefthookYml).toContain("node scripts/check-coverage-types.mjs");
+    expect(lefthookYml).toContain("pre-merge-commit:");
+    expect(lefthookYml).toContain(".githooks/pre-merge-commit");
+    expect(lefthookYml).toContain("pre-push:");
+    expect(lefthookYml).toContain(".githooks/pre-push");
+  });
+
+  it("blocks fixture authors on commit, amend, and merge through Lefthook-installed hooks", () => {
+    const { dir, env } = initLefthookRepo();
+    writeFileSync(join(dir, "note.txt"), "hello\n");
+    git(dir, ["add", "--", "note.txt"], env);
+
+    // 1. Refuse fixture author on commit
+    git(dir, ["config", "user.email", "contract@gitpulse.test"], env);
+    const badCommit = tryGit(dir, ["commit", "-m", "bad"], env);
+    expect(badCommit.ok, badCommit.stderr).toBe(false);
+    expect(badCommit.stderr).toContain("contract@gitpulse.test");
+
+    // 2. Allow real author on commit
+    git(dir, ["config", "user.email", "ada@gitpulse.dev"], env);
+    const goodCommit = tryGit(dir, ["commit", "-m", "good"], env);
+    expect(goodCommit.ok, goodCommit.stderr).toBe(true);
+
+    // 3. Refuse amend that keeps a fixture author (even with zero staged files)
+    writeFileSync(join(dir, "fix.txt"), "x\n");
+    git(dir, ["add", "--", "fix.txt"], env);
+    git(dir, ["config", "user.email", "contract@gitpulse.test"], env);
+    git(dir, ["commit", "--no-verify", "-q", "-m", "fixture"], env);
+    git(dir, ["config", "user.email", "ada@gitpulse.dev"], env);
+    const badAmend = tryGit(dir, ["commit", "--amend", "-m", "amended"], env);
+    expect(badAmend.ok, badAmend.stderr).toBe(false);
+    expect(badAmend.stderr).toContain("contract@gitpulse.test");
+
+    // 4. Refuse fixture author on merge commit
+    git(dir, ["switch", "-q", "-c", "side"], env);
+    writeFileSync(join(dir, "side.txt"), "side\n");
+    git(dir, ["add", "--", "side.txt"], env);
+    git(dir, ["commit", "-q", "-m", "side"], env);
+    git(dir, ["switch", "-q", "main"], env);
+    writeFileSync(join(dir, "main.txt"), "main\n");
+    git(dir, ["add", "--", "main.txt"], env);
+    git(dir, ["commit", "-q", "-m", "main"], env);
+    git(dir, ["config", "user.email", "contract@gitpulse.test"], env);
+    const badMerge = tryGit(dir, ["merge", "--no-ff", "-m", "merge", "side"], env);
+    expect(badMerge.ok, badMerge.stderr).toBe(false);
+    expect(badMerge.stderr).toContain("contract@gitpulse.test");
+  });
+
+  it("reports combined parallel pre-commit failures when multiple staged domains fail", () => {
+    const config = `glob_matcher: doublestar
+pre-commit:
+  parallel: true
+  commands:
+    fixture-identity:
+      files: echo .githooks/pre-commit
+      run: bash {files}
+    check-workflows:
+      glob: ".github/workflows/*.{yml,yaml}"
+      run: node -e "console.error('WORKFLOW_FAIL'); process.exit(1)"
+    design-lint:
+      glob: "src/**/*.{svelte,ts,css}"
+      run: node -e "console.error('DESIGN_LINT_FAIL'); process.exit(1)"
+`;
+    const { dir, env } = initLefthookRepo(config);
+    mkdirSync(join(dir, ".github", "workflows"), { recursive: true });
+    mkdirSync(join(dir, "src"), { recursive: true });
+    writeFileSync(join(dir, ".github", "workflows", "bad.yml"), "invalid:\n");
+    writeFileSync(join(dir, "src", "App.svelte"), "<div style='color: #fff'></div>\n");
+    git(dir, ["add", "--", ".github/workflows/bad.yml", "src/App.svelte"], env);
+
+    const result = tryGit(dir, ["commit", "-m", "multi-domain"], env);
+    expect(result.ok).toBe(false);
+    expect(result.stderr).toContain("WORKFLOW_FAIL");
+    expect(result.stderr).toContain("DESIGN_LINT_FAIL");
+    expect(result.stderr).toContain("2 failed");
   });
 });
