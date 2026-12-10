@@ -1,9 +1,11 @@
 <script lang="ts">
   import { onDestroy, untrack } from "svelte";
   import { describeFailure } from "../ui/copy/describeFailure";
+  import ApprovalRequestCard from "./ApprovalRequestCard.svelte";
   import EmptyState from "./EmptyState.svelte";
   import Skeleton from "./Skeleton.svelte";
   import { MessageSquare } from "@lucide/svelte";
+  import { formatDecisionPayload } from "../workbench/formatDecisionPayload";
   import { mergeLoadedPage } from "../workbench/pageMerge";
   import { decisionWrite, decisionQuestions, structuredDecisionAnswer, listAgentDecisions, listPendingDecisions, saveAgentDecision, WorkbenchError, type AgentDecision, type DecisionQuestion, type DecisionWrite, type TaskRun } from "../workbench/client";
   let { run, refreshToken = 0, active = true }: { run: TaskRun; refreshToken?: number; active?: boolean } = $props();
@@ -13,6 +15,7 @@
   let questions = $state<Record<string, DecisionQuestion[]>>({});
   let structured = $state<Record<string, Record<string, string>>>({});
   let pending = $state<{ source: AgentDecision; input: DecisionWrite } | null>(null);
+  let activeDecision = $state<{ id: string; choice: "allow" | "deny" } | null>(null);
   // Set once a "Load more" page has landed, so a head refresh keeps that cursor.
   let pagedBeyond = false;
   let disposed = false;
@@ -21,7 +24,20 @@
     const copy = describeFailure({ verb, object }, cause);
     return copy.detail ? `${copy.headline} ${copy.detail}` : copy.headline;
   }
-  const labels = { pending: "Needs review", decided: "Decision saved · delivery pending", dispatching: "Delivery attempted · awaiting provider confirmation", resolved: "Provider confirmed resolution", cancelled: "Request canceled" };
+  const labels = {
+    pending: "Needs review",
+    decided: "Saved",
+    dispatching: "Sending",
+    resolved: "Confirmed",
+    cancelled: "Canceled",
+  } as const;
+  const statusTones = {
+    pending: "warn",
+    decided: "info",
+    dispatching: "info",
+    resolved: "ok",
+    cancelled: "neutral",
+  } as const;
   async function refresh(more = false) {
     if (loading || busy || pending || disposed || !active) return;
     loading = true;
@@ -55,7 +71,9 @@
   onDestroy(() => { disposed = true; });
   async function decide(source: AgentDecision, choice: DecisionWrite["decision"]) {
     if (busy || !active) return;
-    busy = true; error = "";
+    busy = true;
+    activeDecision = { id: source.id, choice: choice === "deny" ? "deny" : "allow" };
+    error = "";
     try {
       if (!pending) {
         const answer = choice === "answer" ? questions[source.id]?.length ? structuredDecisionAnswer(source, structured[source.id] ?? {}) : answers[source.id] : undefined;
@@ -70,7 +88,12 @@
         error = failure("save", "the decision", cause);
         if (cause instanceof WorkbenchError && !["transport_error", "worker_error", "store_error", "protocol_error", "timeout"].includes(cause.code)) pending = null;
       }
-    } finally { if (!disposed) busy = false; }
+    } finally {
+      if (!disposed) {
+        busy = false;
+        activeDecision = null;
+      }
+    }
   }
 </script>
 
@@ -83,34 +106,98 @@
   {#if !rows.length && loading}<Skeleton variant="text" count={3} />
   {:else if !rows.length && !error}<EmptyState compact icon={MessageSquare} title="No agent requests" hint="Terminal handoffs ask in the provider’s terminal." />{/if}
   {#each rows as item (item.id)}
-    <article>
-      <strong>{item.kind === "permission" ? "Permission request" : "Question"} · {labels[item.state]}</strong>
-      <p>Repository {item.repository_id} · saved task revision {item.source_revision} · policy revision {item.policy_revision}</p>
-      <p>{item.cwd}</p>
-      <textarea class="payload gp-field gp-field-multi" readonly rows="8" aria-label="Complete agent request" value={item.payload}></textarea>
-      <details><summary>Request identity</summary><p>Run {item.run_id} · session {item.session_id}</p><p>Provider task {item.provider_thread_id} · turn {item.provider_turn_id} · request {item.protocol_request_id}</p><p>SHA-256 {item.payload_digest}</p></details>
-      <p>Expires {new Date(item.expires_at * 1000).toLocaleString()}</p>
-      {#if item.reason}<p>{item.reason}</p>{/if}
-      {#if item.decision}<p>Saved response: {item.decision === "allow_once" ? "Allow once" : item.decision === "deny" ? "Deny" : item.answer}</p>{/if}
-      {#if item.state === "pending" && item.actionable}
-        <fieldset disabled={busy || !!pending || !active || Date.now() >= item.expires_at * 1000}>
-          {#if item.kind === "question"}
-            {#if questions[item.id]?.length}
-              {#each questions[item.id] as question (question.id)}
-                <label>{question.question}<textarea class="gp-field gp-field-multi" value={structured[item.id]?.[question.id] ?? ""} oninput={(event) => { structured[item.id] = {...structured[item.id], [question.id]:event.currentTarget.value}; }} maxlength="4096" rows="3"></textarea></label>
-                {#each question.options as option}
-                  <button class="gp-btn" type="button" title={option.description} onclick={() => { structured[item.id] = {...structured[item.id], [question.id]:option.label}; }}>{option.label}</button>
-                {/each}
-              {/each}
-              <button class="gp-btn" type="button" onclick={() => decide(item, "answer")} disabled={!questions[item.id].every((q) => structured[item.id]?.[q.id]?.trim())}>Save answers</button>
-            {:else}
-              <label>Answer<textarea class="gp-field gp-field-multi" bind:value={answers[item.id]} maxlength="16384" rows="3"></textarea></label><button class="gp-btn" type="button" onclick={() => decide(item, "answer")} disabled={!answers[item.id]?.trim()}>Save answer</button>
-            {/if}
-          {:else}<button class="gp-btn" type="button" onclick={() => decide(item, "allow_once")}>Allow once</button>{/if}
-          <button class="gp-btn" type="button" onclick={() => decide(item, "deny")}>Deny request</button>
-        </fieldset>
-      {:else if item.state === "pending"}<p>This request expired or its target changed. Return to the provider for a current request.</p>{/if}
-    </article>
+    {@const formatted = formatDecisionPayload(item.payload, item.kind)}
+    {@const canAct = item.state === "pending" && item.actionable && Date.now() < item.expires_at * 1000}
+    {@const hasStructuredQuestions = Boolean(questions[item.id]?.length)}
+    {@const questionIncomplete = item.kind === "question" && (hasStructuredQuestions
+      ? !questions[item.id].every((q) => structured[item.id]?.[q.id]?.trim())
+      : !answers[item.id]?.trim())}
+    <ApprovalRequestCard
+      title={formatted.title}
+      ariaLabel="{item.kind === 'permission' ? 'Permission request' : 'Question'}: {formatted.title}"
+      tone={item.state === "pending" ? "warn" : "neutral"}
+      statusLabel={labels[item.state]}
+      statusTone={statusTones[item.state]}
+      copyText={formatted.copyText}
+      copyLabel={formatted.kind === "command" ? "Copy command" : "Copy request"}
+      actionable={canAct}
+      busy={busy || !!pending || !active}
+      pendingDecision={activeDecision?.id === item.id ? activeDecision.choice : null}
+      allowLabel={item.kind === "question" ? (hasStructuredQuestions ? "Save answers" : "Save answer") : "Allow once"}
+      denyLabel="Deny"
+      allowDisabled={questionIncomplete}
+      onAllow={() => decide(item, item.kind === "question" ? "answer" : "allow_once")}
+      onDeny={() => decide(item, "deny")}
+    >
+      {#if formatted.description}
+        <p class="text-meta text-textMuted mb-2">{formatted.description}</p>
+      {/if}
+
+      {#if formatted.kind === "command" && formatted.command}
+        <pre class="decision-payload font-mono text-meta select-text">{formatted.command}</pre>
+      {:else if item.kind !== "question" || !hasStructuredQuestions}
+        <pre class="decision-payload font-mono text-meta select-text">{formatted.prettyJson}</pre>
+      {/if}
+
+      {#if canAct && item.kind === "question"}
+        <div class="question-inputs mt-3">
+          {#if hasStructuredQuestions}
+            {#each questions[item.id] as question (question.id)}
+              <label class="question-field">
+                <span class="gp-label">{question.question}</span>
+                <textarea
+                  class="gp-field gp-field-multi"
+                  value={structured[item.id]?.[question.id] ?? ""}
+                  oninput={(event) => { structured[item.id] = { ...structured[item.id], [question.id]: event.currentTarget.value }; }}
+                  maxlength="4096"
+                  rows="3"
+                ></textarea>
+              </label>
+              {#if question.options.length}
+                <div class="question-options">
+                  {#each question.options as option}
+                    <button
+                      class="gp-btn"
+                      data-size="sm"
+                      type="button"
+                      title={option.description}
+                      onclick={() => { structured[item.id] = { ...structured[item.id], [question.id]: option.label }; }}
+                    >
+                      {option.label}
+                    </button>
+                  {/each}
+                </div>
+              {/if}
+            {/each}
+          {:else}
+            <label class="question-field">
+              <span class="gp-label">Answer</span>
+              <textarea
+                class="gp-field gp-field-multi"
+                bind:value={answers[item.id]}
+                maxlength="16384"
+                rows="3"
+              ></textarea>
+            </label>
+          {/if}
+        </div>
+      {:else if item.state === "pending" && !canAct}
+        <p class="text-meta text-textMuted mt-2">This request expired or its target changed. Return to the provider for a current request.</p>
+      {/if}
+
+      {#if item.reason}<p class="text-meta text-textMuted mt-2">{item.reason}</p>{/if}
+      {#if item.decision}<p class="text-meta text-textMuted mt-2">Saved response: {item.decision === "allow_once" ? "Allow once" : item.decision === "deny" ? "Deny" : item.answer}</p>{/if}
+
+      {#snippet details()}
+        <p>Repository {item.repository_id} · saved task revision {item.source_revision} · policy revision {item.policy_revision}</p>
+        <p>Working directory {item.cwd}</p>
+        <p>Expires {new Date(item.expires_at * 1000).toLocaleString()}</p>
+        <p>Run {item.run_id} · session {item.session_id}</p>
+        <p>Provider task {item.provider_thread_id} · turn {item.provider_turn_id} · request {item.protocol_request_id}</p>
+        <p>SHA-256 {item.payload_digest}</p>
+        <pre class="decision-raw font-mono text-micro select-text" aria-label="Raw request payload">{formatted.raw}</pre>
+      {/snippet}
+    </ApprovalRequestCard>
   {/each}
   {#if cursor && rows.length >= 180}<p>Showing {rows.length} of {total} requests. The rest are not loaded here.</p>
   {:else if cursor}<button class="gp-btn" type="button" onclick={() => refresh(true)} disabled={loading || busy || !!pending}>Load more requests</button>{/if}
@@ -121,11 +208,9 @@
   .heading{display:flex;align-items:center;justify-content:space-between;gap:8px}
   h4{margin:0}
   p{margin:0;color:rgb(var(--c-text-muted));line-height:1.5;overflow-wrap:anywhere}
-  article{display:flex;flex-direction:column;gap:6px;padding:12px;border-radius:var(--gp-r-md);background:var(--mac-fill-bg,rgb(var(--c-bg)))}
-  .payload{font-family:monospace;max-height:280px;overflow:auto;white-space:pre-wrap;overflow-wrap:anywhere;font-size:var(--text-meta)}
-  fieldset{padding:0;border:0}
-  fieldset button{margin:4px 6px 4px 0}
-  label{display:grid;gap:6px}
+  .decision-payload,.decision-raw{margin:0;padding:8px 10px;border-radius:var(--gp-r-sm);background:rgb(var(--c-bg) / 0.65);border:1px solid var(--gp-edge);white-space:pre-wrap;overflow-wrap:anywhere;max-height:14rem;overflow:auto}
+  .question-inputs{display:flex;flex-direction:column;gap:8px}
+  .question-field{display:grid;gap:6px}
+  .question-options{display:flex;flex-wrap:wrap;gap:6px}
   textarea{font:inherit;width:100%}
-  summary{cursor:pointer}
 </style>

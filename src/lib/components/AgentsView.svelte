@@ -802,7 +802,7 @@
           data-testid="agents-view-mode-inbox"
         >
           <Inbox size={12} />
-          <span>Inbox</span>
+          <span>Agent asks</span>
           {#if peerBusCounts.peers + peerBusCounts.handoffs > 0}
             <span class="gp-chip" data-kind="count" data-size="inline" data-tone="neutral">
               {peerBusCounts.peers}/{peerBusCounts.handoffs}

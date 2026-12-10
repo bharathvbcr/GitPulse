@@ -31,7 +31,7 @@
     const listeners = createListenerTracker();
     listeners.track(loader.connect({
       onVisibility: (next) => { visible = next; },
-      onUnavailable: (message) => { notice = `Live updates unavailable: ${message}. Use Refresh inbox.`; },
+      onUnavailable: (message) => { notice = `Live updates unavailable: ${message}. Use Refresh.`; },
     }));
     // The load effect reads once on mount; the status poll then republishes
     // every 2 s, and only a change in what it says re-reads the inbox.
@@ -67,7 +67,7 @@
     busy = true; error = "";
     try {
       const current = await getAttention(item.id);
-      if (current.task_id !== item.task_id || current.target_id !== item.target_id || current.target_type !== item.target_type) throw new Error("The notification target changed. Refresh the inbox.");
+      if (current.task_id !== item.task_id || current.target_id !== item.target_id || current.target_type !== item.target_type) throw new Error("The notification target changed. Refresh notifications.");
       if (current.target_status === "task_deleted" || current.target_status === "unavailable") { notice = "This target is no longer available. Its notification remains in history."; return; }
       if (current.target_status !== "current") notice = "The task or result has changed. Showing the current task for review.";
       await onopen(current.task_id);
@@ -96,19 +96,19 @@
   {/if}
 {/snippet}
 
-<section class="inbox gp-glass bg-surface" aria-label="Inbox">
+<section class="inbox gp-glass bg-surface" aria-label="Notifications">
   <header>
     <div class="inbox-title">
       <span class="inbox-logo" aria-hidden="true"><Logo size={16} variant="badge" /></span>
-      <strong>Inbox</strong>
+      <strong>Notifications</strong>
     </div>
     <div class="controls">
-      <select class="gp-select" aria-label="Inbox filter" bind:value={filter}><option value="active">Active</option><option value="unread">Unread</option><option value="all">All</option></select>
+      <select class="gp-select" aria-label="Notifications filter" bind:value={filter}><option value="active">Active</option><option value="unread">Unread</option><option value="all">All</option></select>
       <button type="button" class="gp-btn" onclick={() => load()} disabled={busy}>Refresh</button>
     </div>
   </header>
   <details>
-    <summary>Notifications</summary>
+    <summary>Notification settings</summary>
     <NativeNotificationSettings {scope} />
   </details>
   {#if error}<div role="alert">{error}</div>{/if}
