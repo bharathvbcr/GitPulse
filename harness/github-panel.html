@@ -100,9 +100,9 @@
             pr(4),
             pr(5, { ci_status: "failure" }),
           ],
-          prs_truncated: true,
-          issues: [issue(11), issue(12), issue(13), issue(14), issue(15)], issues_truncated: true, issues_error: null,
-          workflow_runs: runsA, runs_error: null, runs_truncated: true,
+          prs_truncated: true, prs_total_count: 140,
+          issues: [issue(11), issue(12), issue(13), issue(14), issue(15)], issues_truncated: true, issues_total_count: 320, issues_error: null,
+          workflow_runs: runsA, runs_error: null, runs_truncated: true, runs_total_count: 500,
           releases: [release("v3.0.0", true), release("v2.0.0", false), release("v1.0.0", false)], releases_truncated: false, releases_error: null,
           warnings: ["gh is older than 2.40; some fields are missing"], error: null,
         },
@@ -130,7 +130,7 @@
       // Never fetched before the failing read, and ahead of its upstream: the local check must show without gh.
       contexts[E] = { ...structuredClone(contexts[D]), owner: "acme", repo: "epsilon", html_url: "https://github.com/acme/epsilon", pull_requests: [] };
       const workflowsFor = (path) => path === A
-        ? { available: true, cli_present: true, truncated: true, error: null,
+        ? { available: true, cli_present: true, truncated: true, total_count: 42, error: null,
             workflows: Array.from({ length: 12 }, (_, i) => ({ id: i + 1, name: `Workflow ${i + 1}`, path: `.github/workflows/w${i + 1}.yml`, state: "active" })) }
         : { available: true, cli_present: true, truncated: false, error: null, workflows: [] };
 
@@ -333,11 +333,27 @@
           check("the fetch is stamped", () => /fetched /.test(text()));
           check("the issues the context fetched are on screen", () =>
             !!section("Open issues") && words(section("Open issues")).includes("#11 Issue 11"));
-          check("a cut-short pull request listing says so", () => text().includes("Showing 5 pull requests; more open PRs exist."));
-          check("a cut-short issue listing says so", () => text().includes("Showing 5 issues; more open issues exist."));
+          check("a cut-short pull request listing shows loaded of total and external link", () =>
+            text().includes("Showing 5 of 140 pull requests") &&
+            text().includes("Open all 140 on GitHub") &&
+            words($('[data-testid="prs-count-badge"]', stage)) === "5 of 140");
+          check("a cut-short issue listing shows loaded of total and external link", () =>
+            text().includes("Showing 5 of 320 issues") &&
+            text().includes("Open all 320 on GitHub") &&
+            words($('[data-testid="issues-count-badge"]', stage)) === "5 of 320");
           check("backend warnings are shown, not swallowed", () => text().includes("gh is older than 2.40"));
-          check("the workflow truncation notice counts what was fetched, not the preview", () => text().includes("Showing 12 workflows; more exist."));
-          check("the run truncation notice counts what was fetched, not the preview", () => text().includes("Showing the 15 most recent runs; older runs exist."));
+          check("the workflow truncation footer counts what was fetched of total, not the preview", () =>
+            text().includes("Showing 12 of 42 workflows") &&
+            text().includes("Open all 42 on GitHub") &&
+            words($('[data-testid="workflows-count-badge"]', stage)) === "12 of 42");
+          check("the run truncation footer counts what was fetched of total, not the preview", () =>
+            text().includes("Showing 15 of 500 runs") &&
+            text().includes("Open all 500 on GitHub") &&
+            words($('[data-testid="runs-count-badge"]', stage)) === "15 of 500");
+          button("Open all 140 on GitHub", $('[data-testid="truncation-footer-pulls"]', stage)).click();
+          await settle();
+          check("clicking the truncation footer link opens the full GitHub list", () =>
+            opened.at(-1) === "https://github.com/acme/app/pulls" && windowOpens.length === 0);
 
           // ---- the rail: deploy section first, previews second -------------
           const heading = (name) => $$("h3", stage).find((el) => words(el) === name);

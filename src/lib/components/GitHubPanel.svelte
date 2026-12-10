@@ -114,6 +114,15 @@
   import type { GitHubRunsReport } from "../github/types";
   import LazyMount from "./LazyMount.svelte";
   import { discoverForgeRemote, forgeKindLabel, type ForgeRepoRef } from "../forge/client";
+  import {
+    CLIENT_PAGE_STEP,
+    forgeExternalListUrl,
+    formatCountBadge,
+    nextPageLimit,
+    remainingPageStep,
+    truncationFooterCopy,
+    type ForgeListSection,
+  } from "../github/listCounts";
 
   const loadForgeImportModal = () => import("./forge/ForgeImportModal.svelte");
   let forgeModalOpen = $state(false);
@@ -237,12 +246,24 @@
    */
   let workflowsExpanded = $state(false);
   let runsExpanded = $state(false);
+  /** Client-side 50-item stepping caps for prefetched listings. */
+  let prDisplayLimit = $state(CLIENT_PAGE_STEP);
+  let issueDisplayLimit = $state(CLIENT_PAGE_STEP);
+  let releaseDisplayLimit = $state(CLIENT_PAGE_STEP);
+  let wfExpandedLimit = $state(CLIENT_PAGE_STEP);
+  let runsExpandedLimit = $state(CLIENT_PAGE_STEP);
   /** Collapses the CI:local report without discarding it. */
   let ciReportOpen = $state(true);
 
   const prCounts = $derived(prFacetCounts(ctx?.pull_requests ?? []));
   const visiblePrs = $derived(filterPullRequests(ctx?.pull_requests ?? [], prFacet, prQuery));
+  const displayedPrs = $derived(visiblePrs.slice(0, prDisplayLimit));
+  const morePrsStep = $derived(remainingPageStep(displayedPrs.length, visiblePrs.length));
   const visibleIssues = $derived(filterIssues(ctx?.issues ?? [], issueQuery));
+  const displayedIssues = $derived(visibleIssues.slice(0, issueDisplayLimit));
+  const moreIssuesStep = $derived(remainingPageStep(displayedIssues.length, visibleIssues.length));
+  const displayedReleases = $derived(visibleReleases.slice(0, releaseDisplayLimit));
+  const moreReleasesStep = $derived(remainingPageStep(displayedReleases.length, visibleReleases.length));
   /**
    * The canonical run list for everything on screen.
    *
@@ -254,6 +275,9 @@
   const runs = $derived(runsFromPoll ? (liveRuns?.runs ?? []) : (ctx?.workflow_runs ?? []));
   const runsTruncated = $derived(
     runsFromPoll ? (liveRuns?.truncated ?? false) : (ctx?.runs_truncated ?? false),
+  );
+  const runsTotalCount = $derived(
+    runsFromPoll ? (liveRuns?.total_count ?? null) : (ctx?.runs_total_count ?? null),
   );
   /**
    * Whether the source the rows on screen actually came from ran.
@@ -283,10 +307,47 @@
    * still watches every run that was fetched — a collapsed section is not a
    * quieter one.
    */
-  const previewedRuns = $derived(previewSlice(visibleRuns, runsExpanded, RUN_PREVIEW_COUNT));
-  const visibleWfs = $derived(
-    previewSlice(workflows?.workflows ?? [], workflowsExpanded, WORKFLOW_PREVIEW_COUNT),
+  const previewedRuns = $derived(
+    runsExpanded
+      ? visibleRuns.slice(0, runsExpandedLimit)
+      : previewSlice(visibleRuns, false, RUN_PREVIEW_COUNT),
   );
+  const moreRunsStep = $derived(
+    runsExpanded ? remainingPageStep(previewedRuns.length, visibleRuns.length) : 0,
+  );
+  const visibleWfs = $derived(
+    workflowsExpanded
+      ? (workflows?.workflows ?? []).slice(0, wfExpandedLimit)
+      : previewSlice(workflows?.workflows ?? [], false, WORKFLOW_PREVIEW_COUNT),
+  );
+  const moreWfsStep = $derived(
+    workflowsExpanded
+      ? remainingPageStep(visibleWfs.length, workflows?.workflows.length ?? 0)
+      : 0,
+  );
+
+  // Reset client-side 50-item stepping whenever the active filter or collapse state changes.
+  $effect(() => {
+    void prFacet;
+    void prQuery;
+    prDisplayLimit = CLIENT_PAGE_STEP;
+  });
+  $effect(() => {
+    void issueQuery;
+    issueDisplayLimit = CLIENT_PAGE_STEP;
+  });
+  $effect(() => {
+    void latestReleaseOnly;
+    releaseDisplayLimit = CLIENT_PAGE_STEP;
+  });
+  $effect(() => {
+    if (!workflowsExpanded) wfExpandedLimit = CLIENT_PAGE_STEP;
+  });
+  $effect(() => {
+    void runsThisBranch;
+    if (!runsExpanded) runsExpandedLimit = CLIENT_PAGE_STEP;
+    else runsExpandedLimit = CLIENT_PAGE_STEP;
+  });
   /**
    * Density follows what is on screen, not what was fetched: the preview stays
    * comfortable and only the list the reader deliberately opened tightens.
@@ -669,6 +730,11 @@
       latestReleaseOnly = true;
       workflowsExpanded = false;
       runsExpanded = false;
+      prDisplayLimit = CLIENT_PAGE_STEP;
+      issueDisplayLimit = CLIENT_PAGE_STEP;
+      releaseDisplayLimit = CLIENT_PAGE_STEP;
+      wfExpandedLimit = CLIENT_PAGE_STEP;
+      runsExpandedLimit = CLIENT_PAGE_STEP;
       ciReportOpen = true;
       checkingOut.clear();
       ciReport = null;
@@ -1142,6 +1208,31 @@
     <!-- The snippet below runs after the branch is left behind in the type
          checker's eyes, so it reads the context through this binding. -->
     {@const c = ctx}
+    {#snippet truncationFooter(
+      loaded: number,
+      total: number | null | undefined,
+      noun: string,
+      sectionKey: ForgeListSection,
+    )}
+      {@const copy = truncationFooterCopy(loaded, total, noun, "GitHub")}
+      {@const externalUrl = forgeExternalListUrl(c.html_url, sectionKey, "git_hub")}
+      <div
+        class="mt-2 px-3 py-2 rounded-xl border border-edge bg-surface/60 flex items-center justify-between gap-2 flex-wrap text-meta"
+        data-testid="truncation-footer-{sectionKey}"
+      >
+        <span class="text-warn">{copy.summary}</span>
+        {#if externalUrl}
+          <button
+            type="button"
+            class="inline-flex items-center gap-1 text-accent hover:underline shrink-0"
+            onclick={() => void openExternal(externalUrl)}
+          >
+            <span>{copy.linkLabel}</span>
+            <ExternalLink size={12} />
+          </button>
+        {/if}
+      </div>
+    {/snippet}
     {#if actionNotice || actionError}
       <div
         class="gp-notice flex-col! gap-0!"
@@ -1171,7 +1262,14 @@
       <div class="@4xl:col-span-2 space-y-5 min-w-0">
         <section>
           <div class="flex items-center justify-between gap-3 mb-2">
-            <h3 class="gp-label">Open pull requests</h3>
+            <div class="flex items-center gap-2">
+              <h3 class="gp-label">Open pull requests</h3>
+              {#if ctx.pull_requests.length > 0 || ctx.prs_truncated}
+                <span class="gp-chip" data-kind="count" data-tone="neutral" data-testid="prs-count-badge">
+                  {formatCountBadge(ctx.pull_requests.length, ctx.prs_total_count, ctx.prs_truncated)}
+                </span>
+              {/if}
+            </div>
             <div class="flex items-center gap-2">
               {#if prFilterOn}
                 <span class="text-meta text-textMuted font-mono">
@@ -1243,7 +1341,7 @@
                         out:sendSelection={{ key: "pr-facet" }}
                       ></span>
                     {/if}
-                    <span>{PR_FACET_LABELS[candidate]}<span class="ml-1 font-mono text-micro opacity-70">{prCounts[candidate]}</span></span>
+                    <span>{PR_FACET_LABELS[candidate]}<span class="ml-1 font-mono text-micro opacity-70">{candidate === "all" ? formatCountBadge(prCounts.all, ctx.prs_total_count, ctx.prs_truncated) : prCounts[candidate]}</span></span>
                   </button>
                 {/each}
               </div>
@@ -1276,7 +1374,7 @@
               />
             {:else}
               <div class="space-y-2">
-                {#each visiblePrs as pr (pr.number)}
+                {#each displayedPrs as pr (pr.number)}
                   <div class="gp-card p-3.5 transition-colors hover:border-accent/35">
                   <div class="flex items-start justify-between gap-3">
                     <div class="min-w-0">
@@ -1360,16 +1458,34 @@
                   </div>
                 {/each}
               </div>
+              {#if morePrsStep > 0}
+                <button
+                  type="button"
+                  class="gp-btn mt-2"
+                  data-size="sm"
+                  data-testid="prs-show-more"
+                  onclick={() => (prDisplayLimit = nextPageLimit(prDisplayLimit, visiblePrs.length))}
+                >
+                  Show {morePrsStep} more ({displayedPrs.length} of {visiblePrs.length} loaded)
+                </button>
+              {/if}
             {/if}
             {#if ctx.prs_truncated}
-              <div class="mt-2 text-warn text-meta">Showing {ctx.pull_requests.length} pull requests; more open PRs exist. This is not complete coverage.</div>
+              {@render truncationFooter(ctx.pull_requests.length, ctx.prs_total_count, "pull requests", "pulls")}
             {/if}
           {/if}
         </section>
 
         <section>
           <div class="flex items-center justify-between gap-3 mb-2">
-            <h3 class="gp-label">Open issues</h3>
+            <div class="flex items-center gap-2">
+              <h3 class="gp-label">Open issues</h3>
+              {#if ctx.issues.length > 0 || ctx.issues_truncated}
+                <span class="gp-chip" data-kind="count" data-tone="neutral" data-testid="issues-count-badge">
+                  {formatCountBadge(ctx.issues.length, ctx.issues_total_count, ctx.issues_truncated)}
+                </span>
+              {/if}
+            </div>
             {#if ctx.issues.length > 3}
               <label class="relative w-48">
                 <Search size={12} class="absolute left-2.5 top-1/2 -translate-y-1/2 text-textMuted pointer-events-none" />
@@ -1403,7 +1519,7 @@
             />
           {:else}
             <div class="grid gap-2 @2xl:grid-cols-2">
-              {#each visibleIssues as issue (issue.number)}
+              {#each displayedIssues as issue (issue.number)}
                 <div class="gp-card p-3.5 flex items-start justify-between gap-3 transition-colors hover:border-accent/35">
                   <div class="min-w-0">
                     <div class="flex items-center gap-2 text-textPrimary font-medium flex-wrap">
@@ -1435,9 +1551,20 @@
                 </div>
               {/each}
             </div>
+            {#if moreIssuesStep > 0}
+              <button
+                type="button"
+                class="gp-btn mt-2"
+                data-size="sm"
+                data-testid="issues-show-more"
+                onclick={() => (issueDisplayLimit = nextPageLimit(issueDisplayLimit, visibleIssues.length))}
+              >
+                Show {moreIssuesStep} more ({displayedIssues.length} of {visibleIssues.length} loaded)
+              </button>
+            {/if}
           {/if}
           {#if c.issues_truncated}
-            <div class="mt-2 text-warn text-meta">Showing {c.issues.length} issues; more open issues exist. This is not complete coverage.</div>
+            {@render truncationFooter(c.issues.length, c.issues_total_count, "issues", "issues")}
           {/if}
             {/snippet}
           </IssueTaskActions>
@@ -1448,7 +1575,14 @@
            shipped. Workflows and their runs used to sit a grid row apart. -->
       <div class="space-y-5 min-w-0">
         <section>
-          <h3 class="gp-label mb-2">Workflows</h3>
+          <div class="flex items-center gap-2 mb-2">
+            <h3 class="gp-label">Workflows</h3>
+            {#if (workflows?.workflows.length ?? 0) > 0 || workflows?.truncated}
+              <span class="gp-chip" data-kind="count" data-tone="neutral" data-testid="workflows-count-badge">
+                {formatCountBadge(workflows?.workflows.length ?? 0, workflows?.total_count, workflows?.truncated ?? false)}
+              </span>
+            {/if}
+          </div>
           {#if workflows?.error}
             <div class="gp-notice" data-tone="unknown" role="status">
               Workflow listing unavailable: {workflows.error}
@@ -1513,8 +1647,19 @@
               noun="workflows"
               bind:expanded={workflowsExpanded}
             />
+            {#if moreWfsStep > 0}
+              <button
+                type="button"
+                class="gp-btn mt-2"
+                data-size="sm"
+                data-testid="workflows-show-more"
+                onclick={() => (wfExpandedLimit = nextPageLimit(wfExpandedLimit, workflows?.workflows.length ?? 0))}
+              >
+                Show {moreWfsStep} more ({visibleWfs.length} of {workflows.workflows.length} loaded)
+              </button>
+            {/if}
             {#if workflows.truncated}
-              <div class="mt-2 text-warn text-meta">Showing {workflows.workflows.length} workflows; more exist.</div>
+              {@render truncationFooter(workflows.workflows.length, workflows.total_count, "workflows", "actions")}
             {/if}
           {/if}
         </section>
@@ -1536,7 +1681,14 @@
 
         <section>
           <div class="flex items-center justify-between gap-2 mb-2">
-            <h3 class="gp-label">Workflow runs</h3>
+            <div class="flex items-center gap-2">
+              <h3 class="gp-label">Workflow runs</h3>
+              {#if runs.length > 0 || runsTruncated}
+                <span class="gp-chip" data-kind="count" data-tone="neutral" data-testid="runs-count-badge">
+                  {formatCountBadge(runs.length, runsTotalCount, runsTruncated)}
+                </span>
+              {/if}
+            </div>
             {#if $repoStore.currentBranch && runs.length > 0}
               <button
                 type="button"
@@ -1680,9 +1832,20 @@
               noun="runs"
               bind:expanded={runsExpanded}
             />
+            {#if moreRunsStep > 0}
+              <button
+                type="button"
+                class="gp-btn mt-2"
+                data-size="sm"
+                data-testid="runs-show-more"
+                onclick={() => (runsExpandedLimit = nextPageLimit(runsExpandedLimit, visibleRuns.length))}
+              >
+                Show {moreRunsStep} more ({previewedRuns.length} of {visibleRuns.length} loaded)
+              </button>
+            {/if}
           {/if}
           {#if runsTruncated}
-            <div class="mt-2 text-warn text-meta">Showing the {runs.length} most recent runs; older runs exist.</div>
+            {@render truncationFooter(runs.length, runsTotalCount, "runs", "actions")}
           {/if}
         </section>
 
@@ -1690,8 +1853,10 @@
           <div class="flex items-center justify-between gap-2 mb-2">
             <div class="flex items-center gap-2">
               <h3 class="gp-label">Releases</h3>
-              {#if (ctx.releases?.length ?? 0) > 0}
-                <span class="gp-chip" data-kind="count" data-tone="neutral">{ctx.releases.length}</span>
+              {#if (ctx.releases?.length ?? 0) > 0 || ctx.releases_truncated}
+                <span class="gp-chip" data-kind="count" data-tone="neutral" data-testid="releases-count-badge">
+                  {formatCountBadge(ctx.releases.length, ctx.releases_total_count, ctx.releases_truncated)}
+                </span>
               {/if}
             </div>
             {#if (ctx.releases?.length ?? 0) > 0}
@@ -1723,7 +1888,7 @@
             />
           {:else}
             <div class="space-y-2">
-              {#each visibleReleases as release, i (`${release.tag_name || release.name || "release"}#${i}`)}
+              {#each displayedReleases as release, i (`${release.tag_name || release.name || "release"}#${i}`)}
                 <div class="gp-card p-3 flex items-start justify-between gap-3 transition-colors hover:border-accent/35">
                   <div class="min-w-0 flex-1">
                     <div class="flex items-center gap-2 text-textPrimary font-medium flex-wrap">
@@ -1764,8 +1929,19 @@
                 </div>
               {/each}
             </div>
+            {#if moreReleasesStep > 0}
+              <button
+                type="button"
+                class="gp-btn mt-2"
+                data-size="sm"
+                data-testid="releases-show-more"
+                onclick={() => (releaseDisplayLimit = nextPageLimit(releaseDisplayLimit, visibleReleases.length))}
+              >
+                Show {moreReleasesStep} more ({displayedReleases.length} of {visibleReleases.length} loaded)
+              </button>
+            {/if}
             {#if ctx.releases_truncated}
-              <div class="mt-2 text-warn text-meta">Showing {ctx.releases.length} releases; more releases exist.</div>
+              {@render truncationFooter(ctx.releases.length, ctx.releases_total_count, "releases", "releases")}
             {/if}
           {/if}
           <ReleasePublish

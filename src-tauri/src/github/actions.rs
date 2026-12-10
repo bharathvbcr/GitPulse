@@ -23,7 +23,7 @@ use std::time::Duration;
 const GH_CALL_TIMEOUT: Duration = Duration::from_secs(60);
 /// Upper bound on workflows shown. One extra row is fetched so a capped list
 /// is reported instead of silently looking complete.
-pub const WORKFLOW_DISPLAY_LIMIT: usize = 50;
+pub const WORKFLOW_DISPLAY_LIMIT: usize = 200;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct WorkflowInfo {
@@ -44,6 +44,9 @@ pub struct WorkflowsReport {
     pub cli_present: bool,
     pub workflows: Vec<WorkflowInfo>,
     pub truncated: bool,
+    /// True total number of workflows on the remote, when known.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub total_count: Option<usize>,
     pub error: Option<String>,
 }
 
@@ -54,6 +57,7 @@ impl WorkflowsReport {
             cli_present,
             workflows: Vec::new(),
             truncated: false,
+            total_count: None,
             error,
         }
     }
@@ -273,6 +277,21 @@ pub(crate) fn run_gh_in(repo_path: &str, args: &[String]) -> Result<String, Comm
     Ok(output.stdout_text().trim().to_string())
 }
 
+fn fetch_workflows_total(remote: &GitHubRepoRef) -> Option<usize> {
+    let endpoint = format!(
+        "repos/{}/{}/actions/workflows?per_page=1",
+        remote.owner, remote.name
+    );
+    let mut args = vec!["api".to_string(), endpoint];
+    args.extend(super::api_host_flags(remote));
+    let refs: Vec<&str> = args.iter().map(String::as_str).collect();
+    let out = capture_command("gh", &refs, None, Duration::from_secs(15), &[]).ok()?;
+    if !out.success {
+        return None;
+    }
+    super::parse_total_count_json(&out.stdout).ok()
+}
+
 /// Loads the workflow list for the opened repository, degrading exactly like
 /// [`super::load_github_context`] does: every preventing condition comes back
 /// as an unavailable report with an explicit reason, never as "no workflows".
@@ -293,13 +312,21 @@ pub fn load_workflows_report(repo_path: &str) -> WorkflowsReport {
         return WorkflowsReport::unavailable(cli_present, Some(reason));
     }
     match list_workflows(&remote) {
-        Ok((workflows, truncated)) => WorkflowsReport {
-            available: true,
-            cli_present: true,
-            workflows,
-            truncated,
-            error: None,
-        },
+        Ok((workflows, truncated)) => {
+            let total_count = if truncated {
+                fetch_workflows_total(&remote)
+            } else {
+                Some(workflows.len())
+            };
+            WorkflowsReport {
+                available: true,
+                cli_present: true,
+                workflows,
+                truncated,
+                total_count,
+                error: None,
+            }
+        }
         Err(e) => WorkflowsReport::unavailable(true, Some(e.into_message())),
     }
 }

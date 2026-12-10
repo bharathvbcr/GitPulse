@@ -4,8 +4,9 @@
 //! with `GITLAB_TOKEN` / `GL_TOKEN` environment fallback. Zero proxy/relay coupling.
 
 use super::{
-    forge_http_request, lookup_forge_token, validate_https_api_base, ForgeIssue, ForgeKind,
-    ForgeNoteReceipt, ForgePipelineRun, ForgeProvider, ForgePullRequest, ForgeRepoRef,
+    forge_http_request, lookup_forge_token, validate_https_api_base, ForgeHttpResponse, ForgeIssue,
+    ForgeKind, ForgeListResult, ForgeNoteReceipt, ForgePipelineRun, ForgeProvider,
+    ForgePullRequest, ForgeRepoRef,
 };
 use crate::ipc_error::CommandError;
 use http::Method;
@@ -14,6 +15,10 @@ use url::Url;
 
 pub const GITLAB_KEYCHAIN_SERVICE: &str = "com.gitpulse.desktop.forge.gitlab";
 const GITLAB_TOKEN_ENVS: &[&str] = &["GITLAB_TOKEN", "GL_TOKEN"];
+/// Per-page size bounded at 100 items so each HTTP response stays within the 512 KiB safety cap.
+pub const GITLAB_PAGE_SIZE: usize = 100;
+/// Maximum pages prefetched per listing (up to 200 items total).
+pub const GITLAB_MAX_PAGES: usize = 2;
 
 /// GitLab REST v4 [`ForgeProvider`] implementation supporting gitlab.com and self-hosted GitLab.
 #[derive(Debug, Default, Clone)]
@@ -52,7 +57,11 @@ impl GitLabProvider {
         lookup_forge_token(GITLAB_KEYCHAIN_SERVICE, host, GITLAB_TOKEN_ENVS)
     }
 
-    fn get_json(&self, repo: &ForgeRepoRef, suffix: &str) -> Result<Vec<u8>, CommandError> {
+    fn get_page(
+        &self,
+        repo: &ForgeRepoRef,
+        suffix: &str,
+    ) -> Result<ForgeHttpResponse, CommandError> {
         let url = Self::project_endpoint(repo, suffix)?;
         let token = Self::auth_token(&repo.host);
         let mut headers = Vec::new();
@@ -72,8 +81,81 @@ impl GitLabProvider {
                 resp.status, repo.full_path
             )));
         }
-        Ok(resp.body)
+        Ok(resp)
     }
+
+    fn list_paginated<T, P>(
+        &self,
+        repo: &ForgeRepoRef,
+        base_suffix: &str,
+        parse: P,
+    ) -> Result<ForgeListResult<T>, CommandError>
+    where
+        P: Fn(&[u8]) -> Result<Vec<T>, CommandError>,
+    {
+        collect_gitlab_pages(GITLAB_MAX_PAGES, |page| {
+            let sep = if base_suffix.contains('?') { '&' } else { '?' };
+            let suffix = format!("{base_suffix}{sep}per_page={GITLAB_PAGE_SIZE}&page={page}");
+            let resp = self.get_page(repo, &suffix)?;
+            let items = parse(&resp.body)?;
+            Ok((items, resp.x_total, resp.x_next_page))
+        })
+    }
+}
+
+/// Fetches up to `max_pages` pages from GitLab, retaining `x-total` and stopping
+/// gracefully if a follow-up page fails (keeping page-1 rows and marking `truncated: true`).
+pub(crate) fn collect_gitlab_pages<T, F>(
+    max_pages: usize,
+    mut fetch_page: F,
+) -> Result<ForgeListResult<T>, CommandError>
+where
+    F: FnMut(u32) -> Result<(Vec<T>, Option<usize>, Option<u32>), CommandError>,
+{
+    let limit = max_pages.max(1);
+    let (mut items, mut total_count, mut next_page) = fetch_page(1)?;
+    let mut current_page: u32 = 1;
+    let mut pages_fetched: usize = 1;
+    let mut stopped_early = false;
+
+    while pages_fetched < limit {
+        let Some(next) = next_page else {
+            break;
+        };
+        if next <= current_page {
+            // Malformed or looping `x-next-page` header: stop rather than re-fetching.
+            next_page = None;
+            break;
+        }
+        match fetch_page(next) {
+            Ok((page_items, page_total, page_next)) => {
+                items.extend(page_items);
+                total_count = total_count.or(page_total);
+                next_page = page_next;
+                current_page = next;
+                pages_fetched += 1;
+            }
+            Err(_) => {
+                // Keep page 1's rows if page 2 fails (e.g. timeout or 512 KiB cap)
+                // and report the listing as truncated.
+                stopped_early = true;
+                break;
+            }
+        }
+    }
+
+    let truncated = stopped_early
+        || next_page.is_some()
+        || total_count.is_some_and(|total| items.len() < total);
+    if !truncated && total_count.is_none() {
+        total_count = Some(items.len());
+    }
+
+    Ok(ForgeListResult {
+        items,
+        truncated,
+        total_count,
+    })
 }
 
 impl ForgeProvider for GitLabProvider {
@@ -84,19 +166,22 @@ impl ForgeProvider for GitLabProvider {
     fn list_pull_requests(
         &self,
         repo: &ForgeRepoRef,
-    ) -> Result<Vec<ForgePullRequest>, CommandError> {
-        let body = self.get_json(repo, "merge_requests?state=opened&per_page=30")?;
-        parse_gitlab_mrs(&body)
+    ) -> Result<ForgeListResult<ForgePullRequest>, CommandError> {
+        self.list_paginated(repo, "merge_requests?state=opened", parse_gitlab_mrs)
     }
 
-    fn list_pipelines(&self, repo: &ForgeRepoRef) -> Result<Vec<ForgePipelineRun>, CommandError> {
-        let body = self.get_json(repo, "pipelines?per_page=20")?;
-        parse_gitlab_pipelines(&body)
+    fn list_pipelines(
+        &self,
+        repo: &ForgeRepoRef,
+    ) -> Result<ForgeListResult<ForgePipelineRun>, CommandError> {
+        self.list_paginated(repo, "pipelines", parse_gitlab_pipelines)
     }
 
-    fn list_issues(&self, repo: &ForgeRepoRef) -> Result<Vec<ForgeIssue>, CommandError> {
-        let body = self.get_json(repo, "issues?state=opened&per_page=30")?;
-        parse_gitlab_issues(&body)
+    fn list_issues(
+        &self,
+        repo: &ForgeRepoRef,
+    ) -> Result<ForgeListResult<ForgeIssue>, CommandError> {
+        self.list_paginated(repo, "issues?state=opened", parse_gitlab_issues)
     }
 
     fn post_note(
@@ -381,5 +466,58 @@ mod tests {
         let note = parse_gitlab_note(br#"{"id": 555, "body": "LGTM"}"#).unwrap();
         assert_eq!(note.id, "555");
         assert_eq!(note.body, "LGTM");
+    }
+
+    #[test]
+    fn collect_gitlab_pages_fetches_up_to_two_pages_and_respects_stop_bound() {
+        // 75 items on 1 page -> exact total, not truncated.
+        let single = collect_gitlab_pages(GITLAB_MAX_PAGES, |page| {
+            assert_eq!(page, 1);
+            Ok(((0..75).collect(), Some(75), None))
+        })
+        .unwrap();
+        assert_eq!(single.items.len(), 75);
+        assert!(!single.truncated);
+        assert_eq!(single.total_count, Some(75));
+
+        // 150 items across 2 pages -> all loaded, not truncated.
+        let two_complete = collect_gitlab_pages(GITLAB_MAX_PAGES, |page| match page {
+            1 => Ok(((0..100).collect(), Some(150), Some(2))),
+            2 => Ok(((100..150).collect(), Some(150), None)),
+            other => panic!("unexpected page {other}"),
+        })
+        .unwrap();
+        assert_eq!(two_complete.items.len(), 150);
+        assert!(!two_complete.truncated);
+        assert_eq!(two_complete.total_count, Some(150));
+
+        // 320 items with page 3 remaining -> stops after 2 pages (200 items), truncated=true.
+        let mut requested = Vec::new();
+        let capped = collect_gitlab_pages(GITLAB_MAX_PAGES, |page| {
+            requested.push(page);
+            match page {
+                1 => Ok(((0..100).collect(), Some(320), Some(2))),
+                2 => Ok(((100..200).collect(), Some(320), Some(3))),
+                other => panic!("must not fetch page {other}"),
+            }
+        })
+        .unwrap();
+        assert_eq!(requested, vec![1, 2]);
+        assert_eq!(capped.items.len(), 200);
+        assert!(capped.truncated);
+        assert_eq!(capped.total_count, Some(320));
+
+        // Page 2 failure -> preserves page 1's 100 items and marks truncated=true.
+        let partial = collect_gitlab_pages(GITLAB_MAX_PAGES, |page| match page {
+            1 => Ok(((0..100).collect(), Some(250), Some(2))),
+            2 => Err(CommandError::from(
+                "Forge HTTP response exceeded 512 KiB safety cap",
+            )),
+            other => panic!("unexpected page {other}"),
+        })
+        .unwrap();
+        assert_eq!(partial.items.len(), 100);
+        assert!(partial.truncated);
+        assert_eq!(partial.total_count, Some(250));
     }
 }

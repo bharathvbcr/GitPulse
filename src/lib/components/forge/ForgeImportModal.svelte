@@ -16,6 +16,14 @@
     type WorkbenchImportedTask,
   } from "../../forge/client";
   import type { GitHubContext } from "../../github/types";
+  import {
+    CLIENT_PAGE_STEP,
+    forgeExternalListUrl,
+    formatCountBadge,
+    nextPageLimit,
+    remainingPageStep,
+    truncationFooterCopy,
+  } from "../../github/listCounts";
   import { newID, putTask, type Task } from "../../workbench/client";
   import { currentRepoPath } from "../../stores/repoStore";
   import { LAYERS } from "../../ui/layers";
@@ -51,9 +59,16 @@
   let manualHost = $state("gitlab.com");
   let manualFullPath = $state("");
   let forgeContext = $state<GitHubContext | null>(null);
+  let loadedForgeKind = $state<ForgeKind>("git_lab");
+  let prDisplayLimit = $state(CLIENT_PAGE_STEP);
   let selectedPrNumber = $state<number | null>(null);
   let noteBody = $state("");
   let lastReceipt = $state<ForgeNoteReceipt | null>(null);
+
+  const displayedPrs = $derived((forgeContext?.pull_requests ?? []).slice(0, prDisplayLimit));
+  const morePrsStep = $derived(
+    remainingPageStep(displayedPrs.length, forgeContext?.pull_requests.length ?? 0),
+  );
 
   // Trackers state
   let trackerKind = $state<"linear" | "jira">("linear");
@@ -104,6 +119,8 @@
         manualFullPath = found.full_path;
         if (found.kind !== "git_hub") {
           forgeContext = await loadForgeContext(found);
+          loadedForgeKind = found.kind;
+          prDisplayLimit = CLIENT_PAGE_STEP;
           selectedPrNumber = forgeContext.pull_requests[0]?.number ?? null;
         }
       }
@@ -125,8 +142,20 @@
     notice = null;
     try {
       forgeContext = await loadForgeContext(ref);
+      loadedForgeKind = ref.kind;
+      prDisplayLimit = CLIENT_PAGE_STEP;
       selectedPrNumber = forgeContext.pull_requests[0]?.number ?? null;
-      notice = `Loaded ${forgeContext.pull_requests.length} ${forgePrNoun(ref.kind)}(s) and ${forgeContext.workflow_runs.length} pipeline(s) from ${forgeKindLabel(ref.kind)}.`;
+      const prCount = formatCountBadge(
+        forgeContext.pull_requests.length,
+        forgeContext.prs_total_count,
+        forgeContext.prs_truncated,
+      );
+      const runCount = formatCountBadge(
+        forgeContext.workflow_runs.length,
+        forgeContext.runs_total_count,
+        forgeContext.runs_truncated,
+      );
+      notice = `Loaded ${prCount} ${forgePrNoun(ref.kind)}(s) and ${runCount} pipeline(s) from ${forgeKindLabel(ref.kind)}.`;
     } catch (err) {
       error = formatError(err);
     } finally {
@@ -312,14 +341,15 @@
           </div>
 
           {#if forgeContext}
+            {@const fc = forgeContext}
             <div class="flex flex-col gap-3" data-testid="forge-context-view">
-              <div class="text-meta text-textMuted">
-                {forgeContext.owner}/{forgeContext.repo} · {forgeContext.pull_requests.length} open · {forgeContext.issues.length} issue(s) · {forgeContext.workflow_runs.length} pipeline(s)
+              <div class="text-meta text-textMuted" data-testid="forge-context-summary">
+                {fc.owner}/{fc.repo} · {formatCountBadge(fc.pull_requests.length, fc.prs_total_count, fc.prs_truncated)} open · {formatCountBadge(fc.issues.length, fc.issues_total_count, fc.issues_truncated)} issue(s) · {formatCountBadge(fc.workflow_runs.length, fc.runs_total_count, fc.runs_truncated)} pipeline(s)
               </div>
 
-              {#if forgeContext.pull_requests.length > 0}
+              {#if fc.pull_requests.length > 0}
                 <ul class="flex flex-col gap-1.5">
-                  {#each forgeContext.pull_requests as pr (pr.number)}
+                  {#each displayedPrs as pr (pr.number)}
                     <li class="gp-card p-2.5 flex items-center justify-between gap-2 bg-background/40">
                       <button
                         type="button"
@@ -341,6 +371,44 @@
                     </li>
                   {/each}
                 </ul>
+                {#if morePrsStep > 0}
+                  <div>
+                    <button
+                      type="button"
+                      class="gp-btn"
+                      data-size="sm"
+                      data-testid="forge-prs-show-more"
+                      onclick={() => (prDisplayLimit = nextPageLimit(prDisplayLimit, fc.pull_requests.length))}
+                    >
+                      Show {morePrsStep} more ({displayedPrs.length} of {fc.pull_requests.length} loaded)
+                    </button>
+                  </div>
+                {/if}
+              {/if}
+              {#if fc.prs_truncated}
+                {@const copy = truncationFooterCopy(
+                  fc.pull_requests.length,
+                  fc.prs_total_count,
+                  `${forgePrNoun(loadedForgeKind)}s`,
+                  forgeKindLabel(loadedForgeKind),
+                )}
+                {@const externalUrl = forgeExternalListUrl(fc.html_url, "pulls", loadedForgeKind)}
+                <div
+                  class="px-3 py-2 rounded-xl border border-edge bg-background/60 flex items-center justify-between gap-2 flex-wrap text-meta"
+                  data-testid="forge-prs-truncation-footer"
+                >
+                  <span class="text-warn">{copy.summary}</span>
+                  {#if externalUrl}
+                    <button
+                      type="button"
+                      class="inline-flex items-center gap-1 text-accent hover:underline shrink-0"
+                      onclick={() => void openExternal(externalUrl)}
+                    >
+                      <span>{copy.linkLabel}</span>
+                      <ExternalLink size={12} />
+                    </button>
+                  {/if}
+                </div>
               {/if}
 
               <form class="gp-card p-3 bg-background/60 flex flex-col gap-2" onsubmit={handlePostNote}>
