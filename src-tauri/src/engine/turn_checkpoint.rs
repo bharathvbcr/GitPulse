@@ -11,19 +11,35 @@
 //! # Security-Impact Statement (`refs/gitpulse/turns/*`)
 //!
 //! - Namespace and authority: checkpoints live only under
-//!   `refs/gitpulse/turns/<key>/<stamp>`, written by the desktop app process
-//!   (`serve_turn_checkpoint`), never by the decide-only hook, which only sends
-//!   `Request::RecordTurnCheckpoint` over the UID-authenticated single-instance
-//!   mailbox and only when `turn_checkpoints.enabled` is set (off by default).
-//!   The app does not trust the hook for that: `serve_turn_checkpoint` reads
-//!   the setting itself and, when it is off or unreadable, answers `skipped`
-//!   before any Git process, ref or ledger row, so a hook of another version
-//!   (or any local process that can reach the mailbox) cannot make a worktree
-//!   capture while the person has the feature off. Requests are also bounded:
-//!   at most [`crate::desktop::instance`]'s `MAX_CHECKPOINT_HANDLERS` (2)
-//!   captures are in flight at once, a share of the mailbox's gate slots, and
-//!   a further one is answered busy, so a burst of turn boundaries across many
-//!   worktrees cannot occupy the mailbox or run unbounded Git work.
+//!   `refs/gitpulse/turns/<key>/<stamp>`.
+//!   - **On macOS**, external hook processes are decide-only: they send
+//!     `Request::RecordTurnCheckpoint` over the UID-authenticated single-instance
+//!     mailbox only when `turn_checkpoints.enabled` is set (off by default), and
+//!     the desktop app process (`serve_turn_checkpoint`) is the sole writer of
+//!     refs and ledger rows. The app does not trust the hook for that:
+//!     `serve_turn_checkpoint` reads the setting itself and, when it is off or
+//!     unreadable, answers `skipped` before any Git process, ref or ledger row,
+//!     so a hook of another version (or any local process that can reach the
+//!     mailbox) cannot make a worktree capture while the person has the feature
+//!     off. Requests are also bounded: at most [`crate::desktop::instance`]'s
+//!     `MAX_CHECKPOINT_HANDLERS` (2) captures are in flight at once, a share of
+//!     the mailbox's gate slots, and a further one is answered busy, so a burst
+//!     of turn boundaries across many worktrees cannot occupy the mailbox or run
+//!     unbounded Git work.
+//!   - **Off macOS (Linux and Windows)**, there is no single-instance desktop
+//!     mailbox, so the security boundary is intentionally relaxed: the
+//!     `waylode-hook` process itself writes `refs/gitpulse/turns/*` and appends
+//!     the ledger row directly after verifying repository trust
+//!     (`repository_trust::require`) and `turn_checkpoints.enabled` (off by
+//!     default), using the same `CaptureConfig::production()` secret redaction,
+//!     `.env` exclusion, and untracked file caps, bounded by the hook's deadline
+//!     and coordinated across processes via a per-worktree lock file inside the
+//!     worktree's Git directory.
+//!   - **In Mavi** on every OS, local threads (`MaviTarget::Local`) run inside
+//!     the app/host process and invoke `capture_turn_checkpoint` directly at
+//!     turn boundaries after the same trust and `turn_checkpoints.enabled`
+//!     checks.
+//!
 //!   `<key>` hashes the branch ref name together with the worktree's own Git
 //!   directory (or, for a detached `HEAD`, that directory alone), so two
 //!   worktrees of one repository never read each other's checkpoints, even
@@ -61,9 +77,11 @@
 //!   when they were cut. The label is redacted, stripped of control characters
 //!   and cut to [`MAX_LABEL_CHARS`]; the session id is reduced to a safe
 //!   alphabet.
-//! - Concurrency: a per-worktree capture guard, not the repository mutation
-//!   lock, so a long capture never blocks a user's commit. A second request for
-//!   a worktree whose capture is running is answered `coalesced`.
+//! - Concurrency: a per-worktree capture guard (in-process set plus an
+//!   advisory lock file `<git-dir>/waylode-turn-checkpoint.lock` across
+//!   processes), not the repository mutation lock, so a long capture never
+//!   blocks a user's commit. A second request for a worktree whose capture is
+//!   running is answered `coalesced`.
 
 use std::collections::HashSet;
 use std::io::Read;
@@ -401,25 +419,108 @@ fn running() -> &'static Mutex<HashSet<PathBuf>> {
     RUNNING.get_or_init(|| Mutex::new(HashSet::new()))
 }
 
-/// Held for the length of one capture of one worktree.
-struct CaptureGuard(PathBuf);
+/// Name of the per-worktree advisory lock file placed inside the worktree's
+/// Git directory so concurrent `waylode-hook` / app processes coalesce instead
+/// of racing. Never unlinked on drop to avoid lock-file unlink races.
+const CAPTURE_LOCK_FILE: &str = "waylode-turn-checkpoint.lock";
+
+fn resolve_worktree_git_dir(worktree: &Path) -> Option<PathBuf> {
+    let dot_git = worktree.join(".git");
+    if dot_git.is_dir() {
+        return Some(dot_git);
+    }
+    if dot_git.is_file() {
+        if let Ok(text) = std::fs::read_to_string(&dot_git) {
+            if let Some(rest) = text.trim().strip_prefix("gitdir:") {
+                let raw = Path::new(rest.trim());
+                let resolved = if raw.is_absolute() {
+                    raw.to_path_buf()
+                } else {
+                    worktree.join(raw)
+                };
+                if resolved.is_dir() {
+                    return Some(resolved);
+                }
+            }
+        }
+    }
+    run_ok(worktree, &["rev-parse", "--absolute-git-dir"])
+        .ok()
+        .map(PathBuf::from)
+        .filter(|p| p.is_dir())
+}
+
+fn try_lock_worktree_file(worktree: &Path) -> Result<Option<std::fs::File>, ()> {
+    let Some(git_dir) = resolve_worktree_git_dir(worktree) else {
+        return Ok(None);
+    };
+    let lock_path = git_dir.join(CAPTURE_LOCK_FILE);
+    let mut options = std::fs::OpenOptions::new();
+    options.read(true).write(true).create(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    let Ok(file) = options.open(&lock_path) else {
+        // If we cannot open the lock file (e.g. read-only git dir), let the
+        // capture path surface the real error rather than misreporting busy.
+        return Ok(None);
+    };
+    match file.try_lock() {
+        Ok(()) => Ok(Some(file)),
+        Err(std::fs::TryLockError::WouldBlock) => Err(()),
+        Err(std::fs::TryLockError::Error(_)) => Ok(None),
+    }
+}
+
+/// Held for the length of one capture of one worktree, both in-process and
+/// across processes via an advisory file lock inside the worktree's Git dir.
+struct CaptureGuard {
+    worktree: PathBuf,
+    _file_lock: Option<std::fs::File>,
+}
 
 impl CaptureGuard {
     fn try_acquire(worktree: &Path) -> Option<Self> {
         let mut set = running()
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        set.insert(worktree.to_path_buf())
-            .then(|| CaptureGuard(worktree.to_path_buf()))
+        if !set.insert(worktree.to_path_buf()) {
+            return None;
+        }
+        drop(set);
+        let file_lock = match try_lock_worktree_file(worktree) {
+            Ok(file) => file,
+            Err(()) => {
+                running()
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .remove(worktree);
+                return None;
+            }
+        };
+        Some(CaptureGuard {
+            worktree: worktree.to_path_buf(),
+            _file_lock: file_lock,
+        })
     }
 }
 
 impl Drop for CaptureGuard {
     fn drop(&mut self) {
+        // Explicitly unlock before closing so a sibling thread's forked
+        // pre-exec child holding a transient copy of the open file description
+        // cannot keep the `flock` held after this guard drops. Release the file
+        // lock before clearing the in-process set so another thread in this
+        // process cannot observe the set free while the file lock is still held.
+        if let Some(file) = self._file_lock.take() {
+            let _ = file.unlock();
+        }
         running()
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .remove(&self.0);
+            .remove(&self.worktree);
     }
 }
 
@@ -1682,6 +1783,57 @@ pub fn restore_turn_checkpoint(
     })
 }
 
+/// Captures one turn checkpoint using [`CaptureConfig::production()`] and
+/// records the resulting ledger row. Shared by macOS `serve_turn_checkpoint`,
+/// off-macOS direct hook capture, and in-process Mavi local sessions so every
+/// platform enforces identical secret redaction, `.env` exclusion, untracked
+/// caps, and ledger event schema.
+pub(crate) fn capture_and_record_turn_checkpoint(
+    root: &str,
+    request: &CaptureRequest<'_>,
+) -> CaptureResult {
+    let cfg = CaptureConfig::production();
+    let result = capture_turn_checkpoint(root, request, &cfg);
+    record_capture_result(root, request.session_id, &result, cfg.now_ms);
+    result
+}
+
+fn record_capture_result(
+    root: &str,
+    session_id: Option<&str>,
+    result: &CaptureResult,
+    now_ms: u64,
+) {
+    crate::ledger::record_turn_checkpoint_event(
+        root,
+        session_id,
+        result.event.as_str(),
+        result.outcome.as_str(),
+        result.reason.as_deref(),
+        result.ref_name.as_deref(),
+        result.head.as_deref(),
+        &serde_json::json!({
+            "untracked_found": result.omissions.untracked_found,
+            "untracked_admitted": result.omissions.untracked_admitted,
+            "untracked_omitted": result.omissions.untracked_omitted(),
+            "env_files": result.omissions.env_files,
+            "secret_flagged": result.omissions.secret_flagged,
+            "unreadable_or_special": result.omissions.unreadable_or_special,
+            "too_large": result.omissions.too_large,
+            "nested_repos": result.omissions.nested_repos,
+            "tool_state": result.omissions.tool_state,
+            "wholesale": result.omissions.wholesale,
+            "wholesale_detail": result.omissions.wholesale_detail,
+            "cap_files": result.omissions.cap_files,
+            "cap_bytes": result.omissions.cap_bytes,
+            "found_bytes": result.omissions.found_bytes,
+            "pruned": result.pruned,
+            "prune_error": result.prune_error,
+        }),
+        now_ms,
+    );
+}
+
 // ── the app-side handler ──────────────────────────────────────────────────────
 
 /// Handles [`crate::desktop::instance::Request::RecordTurnCheckpoint`] inside
@@ -1727,43 +1879,13 @@ pub(crate) fn serve_turn_checkpoint_with(
     let root = find_git_root(Path::new(cwd))
         .map(|p| p.to_string_lossy().into_owned())
         .unwrap_or_else(|| cwd.clone());
-    let cfg = CaptureConfig::production();
-    let result = capture_turn_checkpoint(
+    let result = capture_and_record_turn_checkpoint(
         &root,
         &CaptureRequest {
             event,
             session_id: session_id.as_deref(),
             label: label.as_deref(),
         },
-        &cfg,
-    );
-    crate::ledger::record_turn_checkpoint_event(
-        &root,
-        session_id.as_deref(),
-        result.event.as_str(),
-        result.outcome.as_str(),
-        result.reason.as_deref(),
-        result.ref_name.as_deref(),
-        result.head.as_deref(),
-        &serde_json::json!({
-            "untracked_found": result.omissions.untracked_found,
-            "untracked_admitted": result.omissions.untracked_admitted,
-            "untracked_omitted": result.omissions.untracked_omitted(),
-            "env_files": result.omissions.env_files,
-            "secret_flagged": result.omissions.secret_flagged,
-            "unreadable_or_special": result.omissions.unreadable_or_special,
-            "too_large": result.omissions.too_large,
-            "nested_repos": result.omissions.nested_repos,
-            "tool_state": result.omissions.tool_state,
-            "wholesale": result.omissions.wholesale,
-            "wholesale_detail": result.omissions.wholesale_detail,
-            "cap_files": result.omissions.cap_files,
-            "cap_bytes": result.omissions.cap_bytes,
-            "found_bytes": result.omissions.found_bytes,
-            "pruned": result.pruned,
-            "prune_error": result.prune_error,
-        }),
-        cfg.now_ms,
     );
     serde_json::to_value(&result).map_err(|e| e.to_string())
 }

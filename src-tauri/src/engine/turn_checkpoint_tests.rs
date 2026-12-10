@@ -519,6 +519,36 @@ fn a_second_request_while_one_runs_is_coalesced_and_the_first_still_finishes() {
     assert_eq!(take(&dir, &rig.cfg).outcome, CaptureOutcome::Captured);
 }
 
+#[test]
+fn cross_process_lock_file_coalesces_concurrent_capture_without_corrupting_refs() {
+    let dir = init();
+    let canonical = std::fs::canonicalize(dir.path()).unwrap();
+    let rig = rig(1_000_000);
+
+    // Simulate another process holding the advisory per-worktree lock file
+    // directly inside `.git/` (without entering this process's in-memory set).
+    let lock_path = canonical.join(".git").join(CAPTURE_LOCK_FILE);
+    let external_lock = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(&lock_path)
+        .unwrap();
+    external_lock.try_lock().unwrap();
+
+    let coalesced = take(&dir, &rig.cfg);
+    assert_eq!(coalesced.outcome, CaptureOutcome::Coalesced);
+    assert!(refs_under(dir.path(), TURN_REF_PREFIX).is_empty());
+
+    let _ = external_lock.unlock();
+    drop(external_lock);
+
+    let captured = take(&dir, &rig.cfg);
+    assert_eq!(captured.outcome, CaptureOutcome::Captured);
+    assert_eq!(refs_under(dir.path(), TURN_REF_PREFIX).len(), 1);
+}
+
 // ── refs, keys, pruning ──────────────────────────────────────────────────────
 
 #[test]
