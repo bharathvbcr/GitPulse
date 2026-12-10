@@ -601,45 +601,66 @@ pub fn run() {
             }
             // Build `"main"` lazily on `--background` when the persisted tray
             // hint confirms the status icon is enabled, so login launches use
-            // 0 MB WebView RAM until revealed. When `--background` is absent, or
-            // when tray visibility is unknown/disabled, build `"main"` now
-            // (hidden on `--background` so `menuStateStore` can project
-            // `showStatusIcon`).
+            // 0 MB WebView RAM until revealed. When `--background` is absent or
+            // the persisted hint confirms the status icon is disabled (or tray
+            // setup fails), show `"main"` immediately so the app is never
+            // stranded without a window or status icon. When tray visibility is
+            // unknown on `--background`, build `"main"` hidden until
+            // `menuStateStore` projects `showStatusIcon`.
             {
                 let is_background = std::env::args_os().any(|arg| arg == "--background");
                 let tray_hint = desktop::hibernate::read_boot_tray_hint();
-                let skip_main_on_bg = is_background && matches!(tray_hint, Some((true, _)));
-                if skip_main_on_bg {
-                    let (_, hide_dock) = tray_hint.unwrap_or((true, true));
-                    if let Err(error) =
-                        desktop::apply_background_boot_tray(app.handle(), true, hide_dock)
-                    {
-                        log::warn!(
-                            target: "setup",
-                            "lazy background tray setup failed; building main window: {error}"
-                        );
-                        if let Err(build_err) = desktop::hibernate::build_main_window_with_visibility(
+                match desktop::hibernate::resolve_background_boot_mode(is_background, tray_hint) {
+                    desktop::hibernate::BackgroundBootMode::ShowMain => {
+                        if let Err(error) = desktop::hibernate::build_main_window_with_visibility(
+                            app.handle(),
+                            false,
+                            true,
+                        ) {
+                            log::error!(target: "setup", "main window creation failed: {error}");
+                        }
+                    }
+                    desktop::hibernate::BackgroundBootMode::LazyTray {
+                        hide_dock_when_closed,
+                    } => {
+                        if let Err(error) = desktop::apply_background_boot_tray(
+                            app.handle(),
+                            true,
+                            hide_dock_when_closed,
+                        ) {
+                            log::warn!(
+                                target: "setup",
+                                "lazy background tray setup failed; building main window: {error}"
+                            );
+                            if let Err(build_err) =
+                                desktop::hibernate::build_main_window_with_visibility(
+                                    app.handle(),
+                                    false,
+                                    true,
+                                )
+                            {
+                                log::error!(
+                                    target: "setup",
+                                    "main window creation failed: {build_err}"
+                                );
+                            }
+                        }
+                    }
+                    desktop::hibernate::BackgroundBootMode::HiddenUntilMenuSync => {
+                        if let Err(error) = desktop::hibernate::build_main_window_with_visibility(
                             app.handle(),
                             false,
                             false,
                         ) {
-                            log::error!(target: "setup", "main window creation failed: {build_err}");
+                            log::error!(target: "setup", "main window creation failed: {error}");
                         }
-                    }
-                } else if let Err(error) = desktop::hibernate::build_main_window_with_visibility(
-                    app.handle(),
-                    false,
-                    !is_background,
-                ) {
-                    log::error!(target: "setup", "main window creation failed: {error}");
-                }
-                if is_background && !skip_main_on_bg {
-                    workbench::external_changes::note_main_window_on_screen(false);
-                    #[cfg(target_os = "macos")]
-                    {
-                        let _ = app
-                            .handle()
-                            .set_activation_policy(tauri::ActivationPolicy::Accessory);
+                        workbench::external_changes::note_main_window_on_screen(false);
+                        #[cfg(target_os = "macos")]
+                        {
+                            let _ = app
+                                .handle()
+                                .set_activation_policy(tauri::ActivationPolicy::Accessory);
+                        }
                     }
                 }
             }
