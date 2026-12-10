@@ -61,7 +61,7 @@ describe("Wave-2 Power Ergonomics UI wiring", () => {
     expect(src).toContain("buildStackNavigationTable");
   });
 
-  it("wires Split Recipes, Broadcast Input warning banner, and raised agent scrollback cap", () => {
+  it("wires Split Recipes, Broadcast Input warning banner, broadcast safety guards, and raised agent scrollback cap", () => {
     const panel = read("TerminalPanel.svelte");
     const session = read("TerminalSession.svelte");
     expect(panel).toContain('data-testid="terminal-broadcast-toggle"');
@@ -69,7 +69,13 @@ describe("Wave-2 Power Ergonomics UI wiring", () => {
     expect(panel).toContain('data-testid="terminal-recipes-btn"');
     expect(panel).toContain('data-testid="terminal-recipes-menu"');
     expect(panel).toContain("sendRawInput");
+    expect(panel).toContain("eligibleBroadcastPaneIds(splitRoot, visibleIds, tabState.tabs)");
+    expect(panel).toContain("disabled={broadcastEligible.length < 2}");
+    expect(panel).toContain("!broadcastTargets.includes(sourceTabId)");
     expect(session).toContain("export function sendRawInput");
+    expect(session).toContain("if (!replyOnly) onPtyInput?.(data, false);");
+    expect(session).not.toContain("onPtyInput?.(data, true)");
+    expect(session).toContain("adaptBroadcastPaste(data, Boolean(term?.modes.bracketedPasteMode), binary)");
     expect(TERMINAL_AGENT_SCROLLBACK_DEFAULT).toBe(4000);
     expect(TERMINAL_AGENT_SCROLLBACK_DEFAULT).toBeLessThan(TERMINAL_SCROLLBACK_DEFAULT);
   });

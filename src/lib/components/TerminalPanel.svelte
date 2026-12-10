@@ -90,6 +90,10 @@
     splitRecipesStore,
     type SavedSplitRecipe,
   } from "../terminal/splitRecipes";
+  import {
+    eligibleBroadcastPaneIds,
+    resolveBroadcastRecipients,
+  } from "../terminal/broadcastInput";
   import { tokenizeCommand } from "../terminal/tokenize";
   import type { TerminalRunResult } from "../terminal/runResult";
   import { isImeComposition } from "../keyboard/imeGuard";
@@ -873,14 +877,9 @@
   const splitIds = $derived(splitRoot ? visibleIds : null);
   const splitLayout = $derived(computeSplitLayout(splitRoot, activeId, zoomedPaneId));
   const allSplitLeafIds = $derived(splitRoot ? leafPaneIds(splitRoot) : []);
-  /** The panes broadcast could reach: terminal panes of the split, not file or browser panes. */
+  /** The panes broadcast could reach: visible terminal panes of the split, not file, browser, or zoom-hidden panes. */
   const broadcastEligible = $derived(
-    splitRoot
-      ? allSplitLeafIds.filter((id) => {
-          const tab = tabState.tabs.find((candidate) => candidate.id === id);
-          return tab && tab.launcher !== "file" && tab.launcher !== "browser";
-        })
-      : [],
+    eligibleBroadcastPaneIds(splitRoot, visibleIds, tabState.tabs),
   );
   const broadcastTargets = $derived(broadcastInput ? broadcastEligible : []);
 
@@ -894,9 +893,8 @@
   });
 
   function handlePanePtyInput(sourceTabId: string, data: string, binary: boolean) {
-    if (!broadcastInput || !splitRoot) return;
-    for (const targetId of broadcastTargets) {
-      if (targetId === sourceTabId) continue;
+    if (!broadcastInput || !splitRoot || !broadcastTargets.includes(sourceTabId)) return;
+    for (const targetId of resolveBroadcastRecipients(broadcastInput, splitRoot, broadcastTargets, sourceTabId)) {
       sessions[targetId]?.sendRawInput(data, binary);
     }
   }
@@ -6237,12 +6235,12 @@
           data-size="sm"
           data-testid="terminal-broadcast-toggle"
           aria-pressed={broadcastInput}
-          disabled={!splitRoot}
+          disabled={broadcastEligible.length < 2}
           title={broadcastInput
-            ? "Broadcast Input ACTIVE — keystrokes go to all panes in the active split group. Click to turn off."
-            : splitRoot
-              ? "Broadcast typed keystrokes to all panes in the active split group"
-              : "Open a split group (2+ panes) to broadcast input"}
+            ? "Broadcast Input ACTIVE — keystrokes go to all visible terminal panes in the active split group. Click to turn off."
+            : broadcastEligible.length >= 2
+              ? "Broadcast typed keystrokes to all visible terminal panes in the active split group"
+              : "Show at least 2 terminal panes in the active split group to broadcast input"}
           onclick={() => (broadcastInput = !broadcastInput && broadcastEligible.length >= 2)}
         >
           <Radio size={12} class={broadcastInput ? "animate-pulse" : ""} />

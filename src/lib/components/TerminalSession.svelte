@@ -471,6 +471,7 @@
     TERMINAL_FONT_DEFAULT, TERMINAL_FONT_MIN, TERMINAL_FONT_MAX,
     SEARCH_HIGHLIGHT_LIMIT, SEARCH_QUERY_LIMIT,
   } from "../terminal/viewControls";
+  import { adaptBroadcastPaste } from "../terminal/broadcastInput";
 
   /**
    * One interactive PTY: a shell or agent CLI, its xterm, and nothing else.
@@ -1533,14 +1534,14 @@
       // leave its banner up.
       // Only typing opens the echo window: a TUI with mouse tracking or focus
       // reporting sends xterm replies continuously, which must not keep it open.
-      if (!isTerminalReplyOnly(data)) lastKeystrokeAt = performance.now();
+      const replyOnly = isTerminalReplyOnly(data);
+      if (!replyOnly) lastKeystrokeAt = performance.now();
       if (nativeSessionId && sessionActivity.input(nativeSessionId, data)) reportAttentionAnswered(nativeSessionId);
       lifecycle?.write(data);
-      onPtyInput?.(data, false);
+      if (!replyOnly) onPtyInput?.(data, false);
     });
     created.onBinary((data) => {
       lifecycle?.write(data, true);
-      onPtyInput?.(data, true);
     });
     // The renderer benches (scripts/tui-redraw-bench.mjs) ask for frame
     // pacing from inside the session. The answer goes back as the terminal's
@@ -2706,7 +2707,8 @@
   /** Writes raw bytes directly to this PTY (used by split broadcast input without re-emitting onData). */
   export function sendRawInput(data: string, binary = false): boolean {
     if (disposed || exited || !lifecycle) return false;
-    lifecycle.write(data, binary);
+    const payload = adaptBroadcastPaste(data, Boolean(term?.modes.bracketedPasteMode), binary);
+    lifecycle.write(payload, binary);
     return true;
   }
 
