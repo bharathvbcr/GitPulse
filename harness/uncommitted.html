@@ -354,6 +354,67 @@ async function sidebarDuplicateChecks(){
   check("duplicates: rendering them raised no runtime error",crashes.length===before);
  }finally{files=saved;await repoStore.refresh();await show("Sidebar");}
 }
+async function sidebarQuickActionChecks(){
+ const savedFiles=files;
+ const savedFetch=fixtures.cmd_fetch,savedPull=fixtures.cmd_pull,savedPush=fixtures.cmd_push,savedStash=fixtures.cmd_stash_save;
+ try{
+  // Clean working tree disables Stash with the clean-tree tooltip.
+  files=[];await repoStore.refresh();await show("Sidebar");await frames();
+  const stashBtn=()=>surface.querySelector('button[aria-label="Stash changes"]');
+  check("Sidebar: clean working tree disables Stash with clean-tree tooltip",
+   stashBtn()?.disabled===true&&stashBtn()?.title==="Nothing to stash (working tree clean)");
+
+  // Dirty working tree enables Stash with the normal tooltip.
+  files=[status("src/shared.ts",true)];await repoStore.refresh();await frames();
+  check("Sidebar: dirty working tree enables Stash with Stash changes tooltip",
+   stashBtn()?.disabled===false&&stashBtn()?.title==="Stash changes");
+
+  // Each expanded quick action disables with aria-busy and a spinning loader while in flight.
+  const actions=[
+   {cmd:"cmd_fetch",label:"Fetch from remote",other:"Pull from upstream"},
+   {cmd:"cmd_pull",label:"Pull from upstream",other:"Fetch from remote"},
+   {cmd:"cmd_push",label:"Push to upstream",other:"Fetch from remote"},
+   {cmd:"cmd_stash_save",label:"Stash changes",other:"Fetch from remote"},
+  ];
+  for(const act of actions){
+   let release;
+   fixtures[act.cmd]=()=>new Promise(resolve=>{release=()=>resolve("ok");});
+   const btn=()=>surface.querySelector(`button[aria-label="${act.label}"]`);
+   const sibling=()=>surface.querySelector(`button[aria-label="${act.other}"]`);
+   btn().click();
+   await until(()=>btn()?.getAttribute("aria-busy")==="true",`${act.label} busy`);
+   check(`Sidebar expanded: ${act.label} disables with aria-busy and spinner while in flight`,
+    btn()?.disabled===true&&btn()?.getAttribute("aria-busy")==="true"&&Boolean(btn()?.querySelector(".animate-spin"))&&sibling()?.disabled===false);
+   release();
+   await until(()=>btn()?.getAttribute("aria-busy")===null,`${act.label} settled`);
+   check(`Sidebar expanded: ${act.label} clears aria-busy and spinner when done`,
+    btn()?.getAttribute("aria-busy")===null&&!btn()?.querySelector(".animate-spin"));
+  }
+
+  // Collapsed sidebar rail shows per-action busy state and spinner too.
+  layoutStore.toggleCollapsed();await show("Sidebar");await frames();
+  try{
+   for(const act of actions.slice(0,3)){
+    let release;
+    fixtures[act.cmd]=()=>new Promise(resolve=>{release=()=>resolve("ok");});
+    const railBtn=()=>surface.querySelector(`[data-sidebar-rail] button[aria-label="${act.label}"]`);
+    railBtn().click();
+    await until(()=>railBtn()?.getAttribute("aria-busy")==="true",`collapsed ${act.label} busy`);
+    check(`Sidebar collapsed rail: ${act.label} disables with aria-busy and spinner while in flight`,
+     railBtn()?.disabled===true&&railBtn()?.getAttribute("aria-busy")==="true"&&Boolean(railBtn()?.querySelector(".animate-spin")));
+    release();
+    await until(()=>railBtn()?.getAttribute("aria-busy")===null,`collapsed ${act.label} settled`);
+   }
+  }finally{layoutStore.toggleCollapsed();}
+ }finally{
+  files=savedFiles;
+  if(savedFetch===undefined)delete fixtures.cmd_fetch;else fixtures.cmd_fetch=savedFetch;
+  if(savedPull===undefined)delete fixtures.cmd_pull;else fixtures.cmd_pull=savedPull;
+  if(savedPush===undefined)delete fixtures.cmd_push;else fixtures.cmd_push=savedPush;
+  if(savedStash===undefined)delete fixtures.cmd_stash_save;else fixtures.cmd_stash_save=savedStash;
+  await repoStore.refresh();
+ }
+}
 async function run(){
  document.getElementById("run").disabled=true;
  try{
@@ -478,7 +539,8 @@ async function run(){
   await sidebarWindowChecks();
   await sidebarFocusChecks();
   await sidebarDuplicateChecks();
- await agentCommitMenuChecks();
+  await sidebarQuickActionChecks();
+  await agentCommitMenuChecks();
   check("No unexpected commands",unexpected.length===0);
   check("No runtime errors",crashes.length===0);
  }catch(error){results.push({name:String(error),pass:false});}

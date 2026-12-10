@@ -43,11 +43,49 @@ describe("CommitComposer", () => {
     expect(source).not.toContain('aria-describedby="commit-message-keys"');
   });
 
-  it("announces an AI-generation error but leaves the commit error to the toast", () => {
+  it("announces AI-generation and commit errors via role=alert", () => {
     const ai = source.slice(source.indexOf("{#if aiError}"));
     expect(ai.slice(0, ai.indexOf("{/if}"))).toContain('<div role="alert"');
+    const secretScan = source.slice(
+      source.indexOf('{#if commitError?.kind === "secret_scan_blocked"}'),
+      source.indexOf('{:else if commitError?.kind === "identity_missing"}'),
+    );
+    expect(secretScan).toContain('role="alert"');
     const commit = source.slice(source.indexOf("{:else if commitError}"));
-    expect(commit.slice(0, commit.indexOf("{:else if lastVerdict}"))).not.toContain("role=");
+    expect(commit.slice(0, commit.indexOf("{:else if lastVerdict}"))).toContain('role="alert"');
+  });
+
+  it("guards against duplicate commit submissions and shows an inline committing indicator", () => {
+    const disabledExpr = source.slice(
+      source.indexOf("let commitDisabled"),
+      source.indexOf("let commitTitle"),
+    );
+    expect(disabledExpr).toContain("isCommitting");
+
+    const handleCommitFn = source.slice(
+      source.indexOf("async function handleCommit("),
+      source.indexOf("async function focusMessage("),
+    );
+    expect(handleCommitFn).toMatch(/async function handleCommit\([^)]*\)\s*\{\s*if \(isCommitting\) return;/);
+
+    const keydownFn = source.slice(
+      source.indexOf("function onMessageKeydown("),
+      source.indexOf("function duration("),
+    );
+    expect(keydownFn).toContain("event.preventDefault();");
+    expect(keydownFn).toContain("if (isCommitting) return;");
+    expect(keydownFn.indexOf("if (isCommitting) return;")).toBeLessThan(
+      keydownFn.indexOf("void handleCommit("),
+    );
+
+    const button = source.slice(
+      source.indexOf("data-commit-split"),
+      source.indexOf("data-commit-split-divider"),
+    );
+    expect(button).toContain("aria-busy={isCommitting || undefined}");
+    expect(button).toContain("{#if isCommitting}");
+    expect(button).toContain('<Loader size={12} class="animate-spin" />');
+    expect(button).toContain("<span>Committing…</span>");
   });
 
   it("returns focus to the message box when the identity prompt goes away", () => {

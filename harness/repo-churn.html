@@ -452,6 +452,56 @@
         statusRows = [stagedReadme];
         await repoStore.refresh(); await settle(10);
 
+        // ---- CommitComposer: in-flight duplicate guard, busy state, and alert roles.
+        if (include && include.checked) { include.click(); await settle(5); }
+        const savedCommitFixture = fixtures.cmd_commit;
+        try {
+          let resolveCommit;
+          fixtures.cmd_commit = (a) => {
+            commits.push({ kind: "commit", message: a.message, amend: a.amend });
+            return new Promise((resolve) => { resolveCommit = () => resolve("ok"); });
+          };
+          await type("Slow commit");
+          sentBefore = commits.length;
+          const submitBtn = () => app.querySelector("[data-commit-split] > button");
+          submitBtn().click();
+          await until(() => submitBtn()?.textContent.includes("Committing…"));
+          // Rapid repeat click and keyboard chords while commit is in flight must be ignored.
+          submitBtn().click();
+          message().dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", metaKey: true, ctrlKey: true, bubbles: true, cancelable: true }));
+          message().dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", metaKey: true, ctrlKey: true, shiftKey: true, bubbles: true, cancelable: true }));
+          await settle(5);
+          check("CommitComposer: rapid clicks and Cmd/Ctrl+Enter during a slow commit dispatch only one commit",
+            () => commits.length === sentBefore + 1);
+          check("CommitComposer: commit button disables with aria-busy, spinner, and Committing… while in flight",
+            () => submitBtn()?.disabled === true
+              && submitBtn()?.getAttribute("aria-busy") === "true"
+              && submitBtn()?.textContent.trim() === "Committing…"
+              && Boolean(submitBtn()?.querySelector(".animate-spin")));
+          resolveCommit();
+          await until(() => !submitBtn()?.textContent.includes("Committing…"));
+          await settle(5);
+          check("CommitComposer: commit button restores its normal label and clears aria-busy when done",
+            () => submitBtn()?.textContent.trim() === "Commit (1)" && submitBtn()?.getAttribute("aria-busy") === null);
+
+          // General commitError renders with role="alert".
+          fixtures.cmd_commit = () => Promise.reject(new Error("pre-commit hook failed"));
+          await type("Failing commit");
+          submitBtn().click();
+          await until(() => app.querySelector('[role="alert"]')?.textContent.includes("pre-commit hook failed"));
+          check("CommitComposer: general commit error renders with role=alert",
+            () => Boolean(app.querySelector('[role="alert"]')?.textContent.includes("pre-commit hook failed")));
+
+          // secret_scan_blocked error renders with role="alert".
+          fixtures.cmd_commit = () => Promise.reject({ kind: "secret_scan_blocked", message: "Possible secret in README.md:1" });
+          submitBtn().click();
+          await until(() => app.querySelector('[data-secret-scan-blocked]'));
+          check("CommitComposer: secret_scan_blocked error renders with role=alert",
+            () => app.querySelector('[data-secret-scan-blocked]')?.getAttribute("role") === "alert");
+        } finally {
+          fixtures.cmd_commit = savedCommitFixture;
+        }
+
         // ---- WorkView: "Show more" is the reader's, not the store's.
         await show(WorkView);
         const rows = () => app.querySelectorAll("[data-work-row]").length;
