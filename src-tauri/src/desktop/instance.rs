@@ -224,6 +224,14 @@ pub enum Request {
         prompt: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         task_id: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        permission_mode: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        caller_session_id: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        caller_token: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        external_caller_id: Option<String>,
     },
     /// Asks the app owner to snapshot `refs/heads`, `refs/tags`, and
     /// `git stash create` under `refs/gitpulse/ops/<n>` before a gated agent
@@ -460,6 +468,10 @@ impl Request {
                 branch,
                 prompt,
                 task_id,
+                permission_mode,
+                caller_session_id,
+                caller_token,
+                external_caller_id,
             } => {
                 if id.is_empty() || id.len() > MAX_NATIVE_ID || id.chars().any(char::is_control) {
                     return Err("deliver request id is empty, too long or not printable".into());
@@ -512,6 +524,38 @@ impl Request {
                         || tid.chars().any(char::is_control)
                     {
                         return Err("deliver task_id is empty, too long or not printable".into());
+                    }
+                }
+                if let Some(pm) = permission_mode.as_deref() {
+                    if !matches!(
+                        pm,
+                        "edit" | "auto_review" | "preapproved" | "ask" | "inspect"
+                    ) {
+                        return Err(
+                            "deliver permission_mode must be edit, auto_review, preapproved, ask or inspect"
+                                .into(),
+                        );
+                    }
+                }
+                if caller_session_id.is_some() != caller_token.is_some() {
+                    return Err(
+                        "deliver caller_session_id and caller_token must be provided together"
+                            .into(),
+                    );
+                }
+                if let Some(sid) = caller_session_id.as_deref() {
+                    if sid.is_empty() || sid.len() > 64 || sid.chars().any(char::is_control) {
+                        return Err("deliver caller_session_id is invalid".into());
+                    }
+                }
+                if let Some(tok) = caller_token.as_deref() {
+                    if tok.is_empty() || tok.len() > 128 || tok.chars().any(char::is_control) {
+                        return Err("deliver caller_token is invalid".into());
+                    }
+                }
+                if let Some(ext) = external_caller_id.as_deref() {
+                    if !crate::terminal::orchestrate::is_valid_external_caller_id(ext) {
+                        return Err("deliver external_caller_id is invalid".into());
                     }
                 }
                 Ok(())

@@ -722,6 +722,10 @@ pub fn serve_agent_deliver<R: tauri::Runtime>(
         branch,
         prompt,
         task_id,
+        permission_mode,
+        caller_session_id,
+        caller_token,
+        external_caller_id,
         ..
     } = request
     else {
@@ -730,12 +734,22 @@ pub fn serve_agent_deliver<R: tauri::Runtime>(
     crate::repository_trust::require(Path::new(repo)).map_err(|e| e.message().to_string())?;
 
     if let Some(mode) = spawn.as_deref() {
-        let permission_mode = peer_id.strip_prefix("kickoff:").filter(|m| {
-            matches!(
-                *m,
-                "edit" | "auto_review" | "preapproved" | "ask" | "inspect"
-            )
-        });
+        let resolved_permission_mode = permission_mode
+            .as_deref()
+            .filter(|m| {
+                matches!(
+                    *m,
+                    "edit" | "auto_review" | "preapproved" | "ask" | "inspect"
+                )
+            })
+            .or_else(|| {
+                peer_id.strip_prefix("kickoff:").filter(|m| {
+                    matches!(
+                        *m,
+                        "edit" | "auto_review" | "preapproved" | "ask" | "inspect"
+                    )
+                })
+            });
         return serve_kickoff_spawn(
             app,
             repo,
@@ -745,7 +759,10 @@ pub fn serve_agent_deliver<R: tauri::Runtime>(
             branch.as_deref(),
             prompt.as_deref(),
             task_id.as_deref(),
-            permission_mode,
+            resolved_permission_mode,
+            caller_session_id.as_deref(),
+            caller_token.as_deref(),
+            external_caller_id.as_deref(),
         );
     }
 
@@ -1008,6 +1025,47 @@ pub fn serve_agent_deliver<R: tauri::Runtime>(
     }))
 }
 
+/// Authorizes a kickoff spawn request against the orchestration session registry
+/// and enforces monotonic isolation posture and permission-mode escalation rules.
+#[cfg(any(target_os = "macos", test))]
+pub(crate) fn authorize_kickoff_spawn(
+    registry: &crate::terminal::orchestrate::OrchestrationRegistry,
+    repo: &str,
+    caller_session_id: Option<&str>,
+    caller_token: Option<&str>,
+    external_caller_id: Option<&str>,
+    permission_mode: Option<&str>,
+    child_posture: crate::isolation::policy::IsolationPosture,
+) -> Result<crate::terminal::orchestrate::CallerIdentity, String> {
+    let canonical_repo = std::fs::canonicalize(repo)
+        .unwrap_or_else(|_| std::path::PathBuf::from(repo))
+        .to_string_lossy()
+        .into_owned();
+    let caller = crate::terminal::orchestrate::authorize_caller(
+        registry,
+        caller_session_id,
+        caller_token,
+        external_caller_id,
+        &canonical_repo,
+    )?;
+    let parent_posture = caller.isolation_posture(child_posture);
+    crate::terminal::orchestrate::enforce_child_spawn_posture(parent_posture, child_posture)?;
+    if caller.is_external() {
+        if child_posture != crate::isolation::policy::IsolationPosture::Native {
+            return Err(format!(
+                "kickoff_auth_refused: external kickoff spawn is not permitted under '{}' isolation posture; provide authenticated terminal session credentials",
+                child_posture.as_str()
+            ));
+        }
+        if let Some(mode @ ("preapproved" | "auto_review")) = permission_mode {
+            return Err(format!(
+                "kickoff_auth_refused: permission_mode '{mode}' requires authenticated terminal session credentials"
+            ));
+        }
+    }
+    Ok(caller)
+}
+
 #[cfg(target_os = "macos")]
 #[allow(clippy::too_many_arguments)]
 fn serve_kickoff_spawn<R: tauri::Runtime>(
@@ -1020,11 +1078,27 @@ fn serve_kickoff_spawn<R: tauri::Runtime>(
     prompt: Option<&str>,
     task_id: Option<&str>,
     permission_mode: Option<&str>,
+    caller_session_id: Option<&str>,
+    caller_token: Option<&str>,
+    external_caller_id: Option<&str>,
 ) -> Result<serde_json::Value, String> {
     let chosen_provider = provider.unwrap_or("claude");
     if !matches!(chosen_provider, "claude" | "agy" | "codex") {
         return Err(format!("unsupported kickoff provider '{chosen_provider}'"));
     }
+    let terminals = app
+        .try_state::<crate::terminal::TerminalSessions>()
+        .ok_or("terminal session registry is unavailable")?;
+    let effective_policy = crate::isolation::effective::effective_isolation_policy()?;
+    authorize_kickoff_spawn(
+        &terminals.orchestration,
+        repo,
+        caller_session_id,
+        caller_token,
+        external_caller_id,
+        permission_mode,
+        effective_policy.posture,
+    )?;
     match mode {
         "terminal" => {
             let prompt_text = prompt
@@ -2475,6 +2549,10 @@ mod tests {
                 branch: None,
                 prompt: None,
                 task_id: None,
+                permission_mode: None,
+                caller_session_id: None,
+                caller_token: None,
+                external_caller_id: None,
             };
             let ans = serve_agent_deliver(app.handle(), &req).expect("serve_agent_deliver");
             assert_eq!(
@@ -2554,6 +2632,7 @@ mod tests {
         let repo = repo_dir.path().to_str().unwrap().to_string();
         let app = tauri::test::mock_builder()
             .manage(DesktopState::default())
+            .manage(crate::terminal::TerminalSessions::default())
             .build(crate::context())
             .unwrap();
         let desktop = app.state::<DesktopState>();
@@ -2571,6 +2650,9 @@ mod tests {
             Some("inspect"),
             None,
             None,
+            None,
+            None,
+            Some("mcp-1"),
         )
         .expect("serve_kickoff_spawn");
         assert_eq!(ans["delivery_outcome"], "queued_for_main_wake");
@@ -2689,6 +2771,7 @@ mod tests {
         let repo = repo_dir.path().to_str().unwrap().to_string();
         let app = tauri::test::mock_builder()
             .manage(DesktopState::default())
+            .manage(crate::terminal::TerminalSessions::default())
             .build(crate::context())
             .unwrap();
         let _main = WebviewWindowBuilder::new(&app, "main", WebviewUrl::App("index.html".into()))
@@ -2710,6 +2793,9 @@ mod tests {
             Some("inspect"),
             None,
             None,
+            None,
+            None,
+            Some("mcp-1"),
         )
         .expect("serve_kickoff_spawn");
         assert_eq!(
@@ -2803,6 +2889,10 @@ mod tests {
             branch: None,
             prompt: None,
             task_id: None,
+            permission_mode: None,
+            caller_session_id: None,
+            caller_token: None,
+            external_caller_id: None,
         };
         let ans = serve_agent_deliver(app.handle(), &req).expect("serve_agent_deliver");
         assert_eq!(ans["delivery_outcome"], "awaiting_banner_confirm", "{ans}");
@@ -2817,6 +2907,180 @@ mod tests {
             terminals.inner(),
             &spawned.id,
             crate::terminal::KillOrigin::Unspecified,
+        );
+    }
+
+    #[test]
+    fn authorize_kickoff_spawn_enforces_credentials_escalation_and_monotonic_posture() {
+        use crate::isolation::policy::IsolationPosture;
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        crate::test_support::git_in(dir.path(), &["init", "-q"]);
+        let repo = dir.path().canonicalize().expect("canonical");
+        let repo_str = repo.to_string_lossy().into_owned();
+
+        let state = crate::terminal::TerminalSessions::default();
+        let native_token =
+            crate::terminal::orchestrate::mint_session_token().expect("mint native token");
+        state
+            .orchestration
+            .register_session(
+                "term-200-1",
+                &native_token,
+                &repo,
+                &repo,
+                "claude",
+                24,
+                80,
+                crate::terminal::new_shared_telemetry(),
+                None,
+            )
+            .expect("register native session");
+        state
+            .orchestration
+            .set_session_isolation_posture("term-200-1", IsolationPosture::Native);
+
+        let contained_token =
+            crate::terminal::orchestrate::mint_session_token().expect("mint contained token");
+        state
+            .orchestration
+            .register_session(
+                "term-200-2",
+                &contained_token,
+                &repo,
+                &repo,
+                "claude",
+                24,
+                80,
+                crate::terminal::new_shared_telemetry(),
+                None,
+            )
+            .expect("register contained session");
+        state
+            .orchestration
+            .set_session_isolation_posture("term-200-2", IsolationPosture::Contained);
+
+        // Missing credentials entirely must be refused.
+        assert!(
+            authorize_kickoff_spawn(
+                &state.orchestration,
+                &repo_str,
+                None,
+                None,
+                None,
+                Some("edit"),
+                IsolationPosture::Native,
+            )
+            .is_err(),
+            "missing credentials must be refused"
+        );
+
+        // Invalid session token must be refused.
+        assert!(
+            authorize_kickoff_spawn(
+                &state.orchestration,
+                &repo_str,
+                Some("term-200-1"),
+                Some("wrong-token"),
+                None,
+                Some("edit"),
+                IsolationPosture::Native,
+            )
+            .is_err(),
+            "invalid session token must be refused"
+        );
+
+        // Backward-compatible external caller is allowed for default/edit under Native host posture,
+        // but refused for elevated permission modes (preapproved / auto_review) and stricter postures.
+        assert!(
+            authorize_kickoff_spawn(
+                &state.orchestration,
+                &repo_str,
+                None,
+                None,
+                Some("mcp-1234"),
+                Some("edit"),
+                IsolationPosture::Native,
+            )
+            .is_ok(),
+            "external caller with edit mode under Native posture should be allowed"
+        );
+        for mode in ["preapproved", "auto_review"] {
+            let err = authorize_kickoff_spawn(
+                &state.orchestration,
+                &repo_str,
+                None,
+                None,
+                Some("mcp-1234"),
+                Some(mode),
+                IsolationPosture::Native,
+            )
+            .expect_err("external caller must not escalate permission_mode");
+            assert!(
+                err.contains("kickoff_auth_refused"),
+                "expected kickoff_auth_refused for {mode}, got: {err}"
+            );
+        }
+        let ext_contained_err = authorize_kickoff_spawn(
+            &state.orchestration,
+            &repo_str,
+            None,
+            None,
+            Some("mcp-1234"),
+            Some("edit"),
+            IsolationPosture::Contained,
+        )
+        .expect_err("external caller must be refused under Contained host posture");
+        assert!(
+            ext_contained_err.contains("kickoff_auth_refused"),
+            "expected kickoff_auth_refused under Contained posture, got: {ext_contained_err}"
+        );
+
+        // Authenticated Native session may spawn a Native preapproved kickoff.
+        assert!(
+            authorize_kickoff_spawn(
+                &state.orchestration,
+                &repo_str,
+                Some("term-200-1"),
+                Some(&native_token),
+                None,
+                Some("preapproved"),
+                IsolationPosture::Native,
+            )
+            .is_ok(),
+            "authenticated Native session should be allowed to spawn Native preapproved kickoff"
+        );
+
+        // Monotonic isolation posture: Contained session cannot spawn a weaker Native child
+        // (including preapproved kickoffs).
+        let posture_err = authorize_kickoff_spawn(
+            &state.orchestration,
+            &repo_str,
+            Some("term-200-2"),
+            Some(&contained_token),
+            None,
+            Some("preapproved"),
+            IsolationPosture::Native,
+        )
+        .expect_err("Contained session must not spawn Native child");
+        assert!(
+            posture_err.contains("monotonic isolation violation"),
+            "expected monotonic isolation violation, got: {posture_err}"
+        );
+
+        // Contained session CAN spawn a Contained child (monotonic posture preserved).
+        assert!(
+            authorize_kickoff_spawn(
+                &state.orchestration,
+                &repo_str,
+                Some("term-200-2"),
+                Some(&contained_token),
+                None,
+                Some("preapproved"),
+                IsolationPosture::Contained,
+            )
+            .is_ok(),
+            "Contained session should be allowed to spawn Contained child"
         );
     }
 }

@@ -386,6 +386,10 @@ pub(crate) fn reach_desktop_agent_deliver(
     branch: Option<String>,
     prompt: Option<String>,
     task_id: Option<String>,
+    permission_mode: Option<String>,
+    caller_session_id: Option<String>,
+    caller_token: Option<String>,
+    external_caller_id: Option<String>,
 ) -> Option<Result<Value, String>> {
     #[cfg(target_os = "macos")]
     {
@@ -401,13 +405,28 @@ pub(crate) fn reach_desktop_agent_deliver(
             branch,
             prompt,
             task_id,
+            permission_mode,
+            caller_session_id,
+            caller_token,
+            external_caller_id,
         };
         Some(owner.agent_deliver(&req, Duration::from_millis(3_200)))
     }
     #[cfg(not(target_os = "macos"))]
     {
         let _ = (
-            repo_root, peer_id, msg_id, spawn, provider, branch, prompt, task_id,
+            repo_root,
+            peer_id,
+            msg_id,
+            spawn,
+            provider,
+            branch,
+            prompt,
+            task_id,
+            permission_mode,
+            caller_session_id,
+            caller_token,
+            external_caller_id,
         );
         None
     }
@@ -429,23 +448,31 @@ pub(crate) fn dispatch_kickoff_spawn(
     task_id: &str,
     msg_id: &str,
     permission_mode: Option<&str>,
+    caller_session_id: Option<String>,
+    caller_token: Option<String>,
+    external_caller_id: Option<String>,
 ) -> Result<KickoffSpawnOutcome, String> {
     let target_repo = crate::engine::git_cli::find_git_root(Path::new(worktree_path))
         .map(|p| p.to_string_lossy().into_owned())
         .unwrap_or_else(|| worktree_path.to_string());
-    let encoded_peer = match permission_mode.map(str::trim).filter(|s| !s.is_empty()) {
-        Some(pm) => format!("kickoff:{pm}"),
-        None => "kickoff:edit".to_string(),
-    };
+    let normalized_permission_mode = permission_mode
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .or_else(|| Some("edit".to_string()));
     match reach_desktop_agent_deliver(
         &target_repo,
-        &encoded_peer,
+        "kickoff",
         msg_id,
         Some(mode.to_string()),
         Some(provider.to_string()),
         Some(branch.to_string()),
         Some(prompt.to_string()),
         Some(task_id.to_string()),
+        normalized_permission_mode,
+        caller_session_id,
+        caller_token,
+        external_caller_id,
     ) {
         Some(Ok(reply)) => Ok(KickoffSpawnOutcome {
             delivery_outcome: reply["delivery_outcome"]
@@ -503,6 +530,10 @@ pub(crate) fn reach_desktop_teardown(
         caller_session_id.map(str::to_string),
         None,
         target_id.map(str::to_string),
+        None,
+        None,
+        None,
+        None,
     )
 }
 
@@ -1359,6 +1390,10 @@ pub(super) fn deliver_existing_bus_message_to_target(
             root_repo,
             &target.peer_id,
             &msg_id,
+            None,
+            None,
+            None,
+            None,
             None,
             None,
             None,

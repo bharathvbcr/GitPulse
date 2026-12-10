@@ -3088,7 +3088,7 @@ pub(crate) fn canonical_readable_repo(repo_path: &str) -> Result<std::path::Path
 }
 
 #[derive(Debug, Clone)]
-enum CallerIdentity {
+pub(crate) enum CallerIdentity {
     Session {
         id: String,
         posture: crate::isolation::policy::IsolationPosture,
@@ -3103,11 +3103,11 @@ impl CallerIdentity {
         }
     }
 
-    fn is_external(&self) -> bool {
+    pub(crate) fn is_external(&self) -> bool {
         matches!(self, Self::External(_))
     }
 
-    fn isolation_posture(
+    pub(crate) fn isolation_posture(
         &self,
         effective: crate::isolation::policy::IsolationPosture,
     ) -> crate::isolation::policy::IsolationPosture {
@@ -3147,7 +3147,7 @@ pub(crate) fn authorize_host_mutation(
     Ok(())
 }
 
-fn authorize_caller(
+pub(crate) fn authorize_caller(
     registry: &OrchestrationRegistry,
     caller_session_id: Option<&str>,
     caller_token: Option<&str>,

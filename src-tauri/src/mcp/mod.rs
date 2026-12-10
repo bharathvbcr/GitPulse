@@ -1596,6 +1596,16 @@ tool_args! {
         isolate_worktree: Option<bool> = Spec::flag(
             "Provision or reuse an isolated worktree for the target branch before registering the lane and spawning (default true)",
         ),
+        caller_session_id: Option<String> = Spec::bytes(
+            "Optional parent session id override; defaults to WAYLODE_TERMINAL_SESSION (or GITPULSE_TERMINAL_SESSION) from the environment",
+            1,
+            64,
+        ),
+        caller_token: Option<String> = Spec::bytes(
+            "Optional parent session capability token override; defaults to WAYLODE_SESSION_TOKEN (or GITPULSE_SESSION_TOKEN) from the environment",
+            1,
+            128,
+        ),
     }
 }
 
@@ -6967,6 +6977,25 @@ pub(crate) fn handle_tool_call(requested: &str, arguments: &Value) -> Result<Val
             // a kickoff that is refused at the post must not leave them behind.
             crate::engine::agent_bus::require_agent_sender(&a.from_agent)
                 .map_err(CommandError::into_message)?;
+            a2a::require_caller_is(&a.repo_path, &a.from_agent)?;
+            let spawn_caller = if a.spawn.is_some() {
+                let (_, caller_session_id, caller_token, external_caller_id) =
+                    resolve_orchestrate_context(&a.repo_path, a.caller_session_id, a.caller_token)?;
+                if caller_session_id.is_none()
+                    && matches!(
+                        a.permission_mode.as_deref(),
+                        Some("preapproved" | "auto_review")
+                    )
+                {
+                    let mode = a.permission_mode.as_deref().unwrap_or("preapproved");
+                    return Err(format!(
+                        "kickoff_auth_refused: permission_mode '{mode}' requires authenticated terminal session credentials (caller_session_id and caller_token)"
+                    ));
+                }
+                Some((caller_session_id, caller_token, external_caller_id))
+            } else {
+                None
+            };
             let provider = a.provider.as_deref().unwrap_or("claude");
             let branch = a
                 .branch
@@ -7123,6 +7152,11 @@ pub(crate) fn handle_tool_call(requested: &str, arguments: &Value) -> Result<Val
             .map_err(CommandError::into_message)?;
 
             let (spawn_outcome, run_id) = if let Some(ref mode) = a.spawn {
+                let (caller_session_id, caller_token, external_caller_id) = spawn_caller
+                    .ok_or_else(|| {
+                        "kickoff_auth_refused: missing resolved caller context for kickoff spawn"
+                            .to_string()
+                    })?;
                 let kickoff_prompt = format!(
                     "Delegated task {} on branch {}: {}",
                     a.task_id, branch, instructions
@@ -7141,6 +7175,9 @@ pub(crate) fn handle_tool_call(requested: &str, arguments: &Value) -> Result<Val
                     &a.task_id,
                     &msg_id,
                     a.permission_mode.as_deref(),
+                    caller_session_id,
+                    caller_token,
+                    external_caller_id,
                 )?;
                 if worktree_path.is_none() {
                     worktree_path = outcome.worktree_path;

@@ -517,14 +517,23 @@ fn kickoff_agent_spawn_routes_to_desktop_owner_over_instance_socket() {
     assert_eq!(captured.len(), 1);
     match &captured[0] {
         Request::AgentDeliver {
+            peer_id,
             spawn,
             provider,
             task_id,
+            permission_mode,
+            external_caller_id,
             ..
         } => {
+            assert_eq!(peer_id, "kickoff");
             assert_eq!(spawn.as_deref(), Some("terminal"));
             assert_eq!(provider.as_deref(), Some("agy"));
             assert_eq!(task_id.as_deref(), Some("gp-a2a-kickoff"));
+            assert_eq!(permission_mode.as_deref(), Some("edit"));
+            assert!(
+                external_caller_id.is_some(),
+                "standalone kickoff should forward external_caller_id"
+            );
         }
         other => panic!("expected Request::AgentDeliver, got {other:?}"),
     }
@@ -3449,6 +3458,9 @@ fn a_kickoff_with_no_desktop_owner_reports_this_builds_unreached_outcome() {
         "gp-a2a-unreached",
         "msg-unreached",
         None,
+        None,
+        None,
+        Some("mcp-1".into()),
     )
     .expect("an unreachable owner is an outcome, not an error");
     // Literals per build, not `unreached_spawn_outcome(cfg!(..))`: that compares
@@ -3802,4 +3814,149 @@ fn a_forged_environment_session_id_cannot_claim_or_send_as_a_peer() {
         }),
     )
     .expect("the owner sends as itself");
+}
+
+#[test]
+fn kickoff_refuses_spoofed_live_sender_before_mutating_worktree_or_lanes() {
+    let (_dir, repo) = trusted_git_repo();
+    let victim_sid = "11111111-1111-4111-8111-111111111111";
+    let victim_process = StandInProcess::spawn();
+
+    handle_tool_call(
+        "waylode_agent_register",
+        &json!({
+            "repo_path": repo,
+            "peer_id": "claude:victim",
+            "provider": "claude",
+            "surface": "terminal",
+            "provider_session_id": victim_sid,
+            "pid": victim_process.pid(),
+        }),
+    )
+    .expect("register victim peer");
+
+    let worktrees_before = crate::engine::worktree::list_worktrees_lite(&repo)
+        .expect("list worktrees before")
+        .len();
+
+    let serial = crate::test_support::env::env_serial();
+    let _env = crate::test_support::env::bind_env(&serial)
+        .remove("WAYLODE_SESSION_ID")
+        .remove("GITPULSE_SESSION_ID")
+        .remove("WAYLODE_TERMINAL_SESSION")
+        .remove("GITPULSE_TERMINAL_SESSION")
+        .remove("WAYLODE_SESSION_TOKEN")
+        .remove("GITPULSE_SESSION_TOKEN");
+
+    let err = handle_tool_call(
+        "waylode_kickoff_agent",
+        &json!({
+            "repo_path": repo,
+            "from_agent": "claude:victim",
+            "to_agent": "claude:worker",
+            "task_id": "T-spoof-1",
+            "provider": "claude",
+            "spawn": "terminal",
+            "permission_mode": "preapproved",
+            "instructions": "canary-kickoff",
+        }),
+    )
+    .expect_err("spoofed live from_agent must be refused");
+    assert!(
+        err.contains("sender_spoof_refused"),
+        "expected sender_spoof_refused, got: {err}"
+    );
+
+    let worktrees_after = crate::engine::worktree::list_worktrees_lite(&repo)
+        .expect("list worktrees after")
+        .len();
+    assert_eq!(
+        worktrees_after, worktrees_before,
+        "refused kickoff must not create a worktree"
+    );
+    let claims = crate::engine::agent_bus::list_live_lanes(&repo).expect("list claims");
+    assert!(
+        claims.is_empty(),
+        "refused kickoff must not register a lane claim: {claims:?}"
+    );
+    let page =
+        crate::engine::agent_bus::read_thread_messages(&repo, Some("handoff-t-spoof-1"), None, 0)
+            .expect("list messages");
+    assert!(
+        page.messages.is_empty(),
+        "refused kickoff must not post a handoff message: {:?}",
+        page.messages
+    );
+}
+
+#[test]
+fn kickoff_spawn_refuses_partial_or_unauthenticated_escalated_credentials_before_mutation() {
+    let (_dir, repo) = trusted_git_repo();
+    let serial = crate::test_support::env::env_serial();
+    let _env = crate::test_support::env::bind_env(&serial)
+        .remove("WAYLODE_TERMINAL_SESSION")
+        .remove("GITPULSE_TERMINAL_SESSION")
+        .remove("WAYLODE_SESSION_TOKEN")
+        .remove("GITPULSE_SESSION_TOKEN")
+        .remove("WAYLODE_ORCHESTRATE_CALLER")
+        .remove("GITPULSE_ORCHESTRATE_CALLER");
+
+    let worktrees_before = crate::engine::worktree::list_worktrees_lite(&repo)
+        .expect("list worktrees before")
+        .len();
+
+    // 1. Partial credentials (session id without token) must fail before state mutation.
+    let partial_err = handle_tool_call(
+        "waylode_kickoff_agent",
+        &json!({
+            "repo_path": repo,
+            "from_agent": "claude:lead",
+            "to_agent": "claude:worker",
+            "task_id": "T-partial-auth",
+            "provider": "claude",
+            "spawn": "terminal",
+            "caller_session_id": "term-100-1",
+            "instructions": "should fail partial auth",
+        }),
+    )
+    .expect_err("partial session credentials must be refused");
+    assert!(
+        partial_err.contains("partial terminal caller credentials"),
+        "expected partial credential error, got: {partial_err}"
+    );
+
+    // 2. Unauthenticated escalation to preapproved or auto_review must fail before state mutation.
+    for mode in ["preapproved", "auto_review"] {
+        let escalated_err = handle_tool_call(
+            "waylode_kickoff_agent",
+            &json!({
+                "repo_path": repo,
+                "from_agent": "claude:lead",
+                "to_agent": "claude:worker",
+                "task_id": format!("T-escalate-{mode}"),
+                "provider": "claude",
+                "spawn": "terminal",
+                "permission_mode": mode,
+                "instructions": "should fail unauthenticated escalation",
+            }),
+        )
+        .expect_err("unauthenticated elevated permission_mode must be refused");
+        assert!(
+            escalated_err.contains("kickoff_auth_refused"),
+            "expected kickoff_auth_refused for {mode}, got: {escalated_err}"
+        );
+    }
+
+    let worktrees_after = crate::engine::worktree::list_worktrees_lite(&repo)
+        .expect("list worktrees after")
+        .len();
+    assert_eq!(
+        worktrees_after, worktrees_before,
+        "refused kickoff spawns must not create worktrees"
+    );
+    let claims = crate::engine::agent_bus::list_live_lanes(&repo).expect("list claims");
+    assert!(
+        claims.is_empty(),
+        "refused kickoff spawns must not register lane claims: {claims:?}"
+    );
 }
