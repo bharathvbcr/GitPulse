@@ -1,5 +1,6 @@
 <script lang="ts">
   import { ChevronDown, ChevronRight, FileDiff, Filter, MessageSquarePlus, Trash2 } from "@lucide/svelte";
+  import FieldShell from "./ui/FieldShell.svelte";
   import { splitUnifiedPatch, type UnifiedFileStatus } from "../diff/unifiedPatch";
   import type { AddReviewCommentInput, ReviewComment, ReviewCommentSide } from "../diff/reviewComments";
 
@@ -186,16 +187,18 @@
     </div>
 
     {#if files.length > 4}
-      <div class="flex items-center gap-1.5 rounded border border-border/65 bg-background px-2 py-1">
-        <Filter size={11} class="shrink-0 text-textMuted" />
+      <FieldShell shape="rect" density="compact" class="bg-background">
+        {#snippet leading()}
+          <Filter size={11} class="shrink-0 text-textMuted" />
+        {/snippet}
         <input
           bind:value={fileFilter}
           type="text"
           placeholder="Filter files…"
           aria-label="Filter changed files"
-          class="flex-1 min-w-0 bg-transparent text-micro text-text outline-none placeholder:text-textMuted"
+          class="flex-1 min-w-0 bg-transparent text-micro text-text placeholder:text-textMuted"
         />
-      </div>
+      </FieldShell>
     {/if}
 
     <div class="space-y-1.5">

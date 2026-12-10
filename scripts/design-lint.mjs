@@ -1960,6 +1960,93 @@ export const RULES = [
       });
     },
   },
+  {
+    id: 20,
+    name: "text-input-outline",
+    summary: "outline-none, outline-hidden, or outline: none on a text input or textarea without an allow-listed focus wrapper",
+    svelte: true,
+    ts: false,
+    css: false,
+    run(m, report) {
+      const names = m.tagNames ?? [];
+      const parents = m.tagParents ?? [];
+      /** @type {Set<string>[]} */
+      const rawClassesOf = names.map(() => new Set());
+      /** @type {Set<string>[]} */
+      const plainClassesOf = names.map(() => new Set());
+      for (const cs of m.classSources) {
+        if (cs.tag < 0) continue;
+        for (const t of cs.tokens) {
+          rawClassesOf[cs.tag]?.add(t.raw);
+          if (t.variants.length === 0) plainClassesOf[cs.tag]?.add(t.util);
+        }
+      }
+      const FIELD_PRIMITIVES = new Set(["gp-field", "gp-field-multi"]);
+      /** @param {number} el */
+      const insideAllowListedPrimitive = (el) => {
+        for (let at = el; at >= 0; at = parents[at] ?? -1) {
+          if (names[at] === "FieldShell") return true;
+          for (const cls of plainClassesOf[at] ?? []) {
+            if (FIELD_PRIMITIVES.has(cls)) return true;
+          }
+        }
+        return false;
+      };
+      /** @param {number} el */
+      const hasFocusFallback = (el) => {
+        for (const raw of rawClassesOf[el] ?? []) {
+          if (/^(?:focus|focus-visible):(?:border-|ring-|outline-(?!none|hidden))/.test(raw)) return true;
+        }
+        for (let at = parents[el] ?? -1; at >= 0; at = parents[at] ?? -1) {
+          for (const raw of rawClassesOf[at] ?? []) {
+            if (raw.startsWith("focus-within:")) return true;
+          }
+        }
+        return false;
+      };
+      for (const cs of m.classSources) {
+        if (cs.tag < 0) continue;
+        const tn = names[cs.tag];
+        if (tn !== "input" && tn !== "textarea") continue;
+        if (insideAllowListedPrimitive(cs.tag)) continue;
+        const fallback = hasFocusFallback(cs.tag);
+        for (const t of cs.tokens) {
+          if (t.util === "outline-none") {
+            report(t.start, `${t.raw} on <${tn}>: wrap the field in FieldShell, gp-field, or gp-field-multi instead of stripping its focus outline`);
+          } else if (t.util === "outline-hidden" && !fallback) {
+            report(t.start, `${t.raw} on <${tn}> without a focus wrapper: wrap the field in FieldShell, gp-field, or gp-field-multi (or add focus-within/focus-visible chrome)`);
+          }
+        }
+      }
+      const hasStyleFocusWithin = m.cssRules.some((r) => !r.at && /:focus-within\b/.test(r.selector));
+      if (!hasStyleFocusWithin) {
+        /** @type {Set<string>} */
+        const inputClasses = new Set();
+        for (let el = 0; el < names.length; el++) {
+          if (names[el] !== "input" && names[el] !== "textarea") continue;
+          if (insideAllowListedPrimitive(el)) continue;
+          for (const cls of plainClassesOf[el] ?? []) inputClasses.add(cls);
+        }
+        for (const d of m.decls) {
+          if ((d.prop !== "outline" && d.prop !== "outline-style") || !/\bnone\b/i.test(d.value)) continue;
+          const sel = d.rule.selector;
+          if (!sel) continue;
+          const targetsTextInput = splitSelectors(sel).some((part) => {
+            const stripped = part.text.replace(/:not\((?:[^()]|\([^)]*\))*\)/g, "").trim();
+            const last = stripped.split(/\s*[\s>+~]\s*/).pop() ?? "";
+            const clean = last.replace(/::?[\w-]+(?:\((?:[^()]|\([^)]*\))*\))?/g, "").replace(/\[[^\]]*\]/g, "");
+            const tag = /^[a-z][\w-]*/.exec(clean)?.[0] ?? "";
+            if (tag === "input" || tag === "textarea") return true;
+            const classes = [...clean.matchAll(/\.(-?[_a-zA-Z][\w-]*)/g)].map((h) => h[1]);
+            return classes.some((c) => inputClasses.has(c));
+          });
+          if (targetsTextInput) {
+            report(d.start, `${d.prop}: ${d.value} on text input selector "${sel}": wrap the field in FieldShell or use outline: 2px solid transparent with a :focus-within wrapper`);
+          }
+        }
+      }
+    },
+  },
 ];
 
 // ---------------------------------------------------------------------------

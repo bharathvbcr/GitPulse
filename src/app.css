@@ -1431,67 +1431,17 @@ html[data-transparency~="reduced"] .gp-scroll-diffuse {
     box-shadow: var(--ring-focus);
   }
 
+  /* Bare text inputs outside a FieldShell or gp-field wrapper keep a visible
+     :focus-visible outline (WCAG 2.2 SC 2.4.7, Technique C45) without adding
+     a box-shadow ring. */
   input:not([type="checkbox"], [type="radio"], [type="range"], [type="color"], [type="file"]):focus-visible,
   textarea:focus-visible {
-    outline: none;
+    outline: 2px solid rgb(var(--c-accent));
+    outline-offset: 2px;
   }
 }
 
 @layer utilities {
-  /*
- * Forced colours (Windows High Contrast) and high-contrast preferences.
- *
- * The base focus style is `outline: none` plus a `box-shadow` ring. Forced
- * colours suppress box-shadow, and the removed outline is not restored — so
- * keyboard focus became invisible on a platform GitPulse ships to. The shadow
- * ring is the enhancement; a real outline is the floor, and it is drawn in the
- * system's own Highlight colour rather than a token, because in forced-colours
- * mode the palette belongs to the user, not to us.
- */
-  @media (forced-colors: active) {
-    button:focus-visible,
-    [role="button"]:focus-visible,
-    [role="tab"]:focus-visible,
-    [role="option"]:focus-visible,
-    a:focus-visible,
-    [tabindex]:focus-visible,
-    input:focus-visible,
-    textarea:focus-visible,
-    select:focus-visible,
-    .gp-focus-flash:focus-visible {
-      outline: 2px solid Highlight;
-      outline-offset: 2px;
-    }
-
-    /* Meaning carried only by a translucent tint is lost when the system
-     replaces every background. Keep the shapes readable as structure. */
-    .gp-card,
-    .gp-menu,
-    .gp-chip,
-    .gp-keycap,
-    .gp-segmented,
-    .gp-btn,
-    .gp-btn-primary,
-    .gp-btn-danger,
-    .gp-field,
-    .gp-separator,
-    .gp-menu-sep {
-      border: 1px solid CanvasText;
-    }
-
-    /* Gradient-fade edges vanish when the system owns the palette; a solid
-     CanvasText border is the floor so the panel break still reads. */
-    .gp-section-edge {
-      border-image: none;
-      border-color: CanvasText;
-    }
-
-    .gp-seg-btn[data-active='true'] {
-      outline: 2px solid Highlight;
-      outline-offset: -2px;
-    }
-  }
-
   /* A user asking for more contrast gets a thicker, opaque ring rather than the
    soft translucent halo the default theme uses. */
   @media (prefers-contrast: more) {
@@ -1510,6 +1460,56 @@ html[data-transparency~="reduced"] .gp-scroll-diffuse {
 
   /* Bubble primitives shared across views. One owner per shape keeps the
    geometry consistent; components compose these instead of re-deriving them. */
+}
+
+/*
+ * Forced colours (Windows High Contrast) — unlayered so system focus outlines
+ * and structural borders cannot be overridden by layered utilities or scoped
+ * component rules.
+ */
+@media (forced-colors: active) {
+  button:focus-visible,
+  [role="button"]:focus-visible,
+  [role="tab"]:focus-visible,
+  [role="option"]:focus-visible,
+  a:focus-visible,
+  [tabindex]:focus-visible,
+  input:focus-visible,
+  textarea:focus-visible,
+  select:focus-visible,
+  .gp-focus-flash:focus-visible {
+    outline: 2px solid Highlight;
+    outline-offset: 2px;
+  }
+
+  /* Meaning carried only by a translucent tint is lost when the system
+   replaces every background. Keep the shapes readable as structure. */
+  .gp-card,
+  .gp-menu,
+  .gp-chip,
+  .gp-keycap,
+  .gp-segmented,
+  .gp-btn,
+  .gp-btn-primary,
+  .gp-btn-danger,
+  .gp-field,
+  [data-field-shell],
+  .gp-separator,
+  .gp-menu-sep {
+    border: 1px solid CanvasText;
+  }
+
+  /* Gradient-fade edges vanish when the system owns the palette; a solid
+   CanvasText border is the floor so the panel break still reads. */
+  .gp-section-edge {
+    border-image: none;
+    border-color: CanvasText;
+  }
+
+  .gp-seg-btn[data-active='true'] {
+    outline: 2px solid Highlight;
+    outline-offset: -2px;
+  }
 }
 
 /* Pill range sliders (image-diff swipe/onion controls and future ones). */
