@@ -6,6 +6,7 @@
    * card toolbar hold agent/model, target, and permission mode choices.
    */
   import { onMount, tick, untrack } from "svelte";
+  import FieldShell from "../ui/FieldShell.svelte";
   import {
     AtSign,
     Check,
@@ -760,11 +761,10 @@
   }}
   aria-label="New Mavi thread"
 >
-  <!-- Justified: HTML5 drag-and-drop dropzone on the new-thread composer card; interactive controls sit inside. -->
-  <!-- svelte-ignore a11y_no_static_element_interactions -->
-  <div
-    class="mavi-hero gp-card relative w-full rounded-2xl"
-    class:mavi-hero-drop={dropActive || localDragOver}
+  <FieldShell
+    shape="card"
+    layout="stack"
+    class="mavi-hero gp-card relative w-full {dropActive || localDragOver ? 'mavi-hero-drop border-accent/65 bg-accent/5' : ''}"
     ondragenter={handleDragEnter}
     ondragover={handleDragOver}
     ondragleave={handleDragLeave}
@@ -1135,7 +1135,7 @@
         <span class="gp-keycap">{sendKeyLabel}</span>
       </div>
     </div>
-  </div>
+  </FieldShell>
 
   {#if error}
     <p class="gp-notice gp-notice-error text-meta w-full mx-0" role="alert">{error}</p>
@@ -1254,14 +1254,6 @@
   .mavi-start-shell {
     max-width: var(--mavi-lane-max, 46rem);
   }
-  .mavi-hero {
-    padding: 14px 16px 12px;
-    transition: border-color var(--gp-dur-fast) var(--gp-ease-effect);
-  }
-  .mavi-hero-drop {
-    border-color: rgb(var(--c-accent) / 0.65);
-    background: rgb(var(--c-accent) / 0.06);
-  }
   .mavi-hero-input {
     display: block;
     width: 100%;
@@ -1269,7 +1261,6 @@
     resize: none;
     background: transparent;
     border: 0;
-    outline: none;
     padding: 2px 2px 8px;
     -webkit-text-fill-color: rgb(var(--c-text));
   }

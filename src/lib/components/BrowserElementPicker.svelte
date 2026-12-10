@@ -1,5 +1,6 @@
 <script lang="ts">
   import { onDestroy, onMount, tick } from "svelte";
+  import FieldShell from "./ui/FieldShell.svelte";
   import {
     ArrowDown,
     ArrowLeft,
@@ -1396,8 +1397,9 @@
 
   <!-- Search / Selector query bar -->
   {#if searchOpen}
-    <div
-      class="absolute top-12 left-1/2 -translate-x-1/2 w-[min(520px,calc(100%-20px))] flex items-center gap-1.5 rounded-full border border-edgeStrong bg-surface px-2.5 py-1 shadow-pop cursor-default"
+    <FieldShell
+      shape="pill"
+      class="absolute top-12 left-1/2 -translate-x-1/2 w-[min(520px,calc(100%-20px))] border-edgeStrong bg-surface shadow-pop cursor-default"
       data-testid="browser-pick-search"
       onpointerenter={() => {
         hoverCursor = null;
@@ -1407,11 +1409,13 @@
       onclick={stopBubble}
       onwheel={stopBubble}
     >
-      {#if searchInFlight}
-        <LoaderCircle size={12} class="animate-spin text-accent shrink-0" />
-      {:else}
-        <Search size={12} class="text-textMuted shrink-0" />
-      {/if}
+      {#snippet leading()}
+        {#if searchInFlight}
+          <LoaderCircle size={12} class="animate-spin text-accent shrink-0" />
+        {:else}
+          <Search size={12} class="text-textMuted shrink-0" />
+        {/if}
+      {/snippet}
       <input
         bind:this={searchInputEl}
         bind:value={searchQuery}
@@ -1419,52 +1423,54 @@
         placeholder="Selector, @role, or text…"
         aria-label="Search elements"
         data-testid="browser-pick-search-input"
-        class="flex-1 min-w-0 bg-transparent text-meta font-mono text-textPrimary outline-none placeholder:text-textMuted"
+        class="flex-1 min-w-0 bg-transparent text-meta font-mono text-textPrimary placeholder:text-textMuted"
         oninput={handleSearchInput}
       />
-      {#if lastExecutedQuery}
-        <span class="font-mono text-micro text-textMuted tabular-nums shrink-0" data-testid="browser-pick-search-count">
-          {searchMatches.length > 0 ? `${searchMatchIndex + 1}/${searchMatches.length}` : "0/0"}
-        </span>
-      {/if}
-      <div class="flex items-center gap-0.5 shrink-0">
-        <button
-          type="button"
-          class="gp-icon-btn"
-          data-size="sm"
-          aria-label="Previous match"
-          title="Previous match (Shift+Enter)"
-          data-testid="browser-pick-search-prev"
-          disabled={searchMatches.length <= 1}
-          onclick={() => void stepSearchMatch(-1)}
-        >
-          <ChevronLeft size={12} />
-        </button>
-        <button
-          type="button"
-          class="gp-icon-btn"
-          data-size="sm"
-          aria-label="Next match"
-          title="Next match (Enter)"
-          data-testid="browser-pick-search-next"
-          disabled={searchMatches.length <= 1}
-          onclick={() => void stepSearchMatch(1)}
-        >
-          <ChevronRight size={12} />
-        </button>
-        <button
-          type="button"
-          class="gp-icon-btn"
-          data-size="sm"
-          aria-label="Close search"
-          title="Close search (Esc)"
-          data-testid="browser-pick-search-close"
-          onclick={closeSearch}
-        >
-          <X size={12} />
-        </button>
-      </div>
-    </div>
+      {#snippet trailing()}
+        {#if lastExecutedQuery}
+          <span class="font-mono text-micro text-textMuted tabular-nums shrink-0" data-testid="browser-pick-search-count">
+            {searchMatches.length > 0 ? `${searchMatchIndex + 1}/${searchMatches.length}` : "0/0"}
+          </span>
+        {/if}
+        <div class="flex items-center gap-0.5 shrink-0">
+          <button
+            type="button"
+            class="gp-icon-btn"
+            data-size="sm"
+            aria-label="Previous match"
+            title="Previous match (Shift+Enter)"
+            data-testid="browser-pick-search-prev"
+            disabled={searchMatches.length <= 1}
+            onclick={() => void stepSearchMatch(-1)}
+          >
+            <ChevronLeft size={12} />
+          </button>
+          <button
+            type="button"
+            class="gp-icon-btn"
+            data-size="sm"
+            aria-label="Next match"
+            title="Next match (Enter)"
+            data-testid="browser-pick-search-next"
+            disabled={searchMatches.length <= 1}
+            onclick={() => void stepSearchMatch(1)}
+          >
+            <ChevronRight size={12} />
+          </button>
+          <button
+            type="button"
+            class="gp-icon-btn"
+            data-size="sm"
+            aria-label="Close search"
+            title="Close search (Esc)"
+            data-testid="browser-pick-search-close"
+            onclick={closeSearch}
+          >
+            <X size={12} />
+          </button>
+        </div>
+      {/snippet}
+    </FieldShell>
   {/if}
 
   <!-- Click-to-Lock Inspector HUD -->

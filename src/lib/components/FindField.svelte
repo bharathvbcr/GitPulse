@@ -208,7 +208,7 @@
     use:fileSearchControl={controlHandle}
     role="search"
     aria-label={activeMode === "line" ? "Go to line" : label}
-    class="find-open flex h-7 {supportsGoToLine ? 'min-w-60 basis-64' : 'min-w-44 basis-44'} max-w-80 shrink grow items-center gap-0.5 rounded-full border border-edgeStrong bg-background pl-2.5 pr-0.5"
+    class="find-open flex h-7 {supportsGoToLine ? 'min-w-60 basis-64' : 'min-w-44 basis-44'} max-w-80 shrink grow items-center gap-0.5 rounded-full border border-edgeStrong focus-within:border-(--field-focus-edge) bg-background pl-2.5 pr-0.5"
     data-find-field
     data-find-mode={activeMode}
   >

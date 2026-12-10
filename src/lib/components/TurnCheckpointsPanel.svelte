@@ -4,6 +4,7 @@
   import { describeError } from "../ui/copy/describeFailure";
   import { shortHash } from "../format";
   import UnifiedPatchView from "./UnifiedPatchView.svelte";
+  import FieldShell from "./ui/FieldShell.svelte";
   import {
     diffTurnCheckpoint,
     filterTurnCheckpoints,
@@ -245,14 +246,18 @@
     </div>
   {:else}
     <div class="shrink-0 flex items-center gap-1 px-2 py-1.5">
-      <Filter size={11} class="shrink-0 text-textMuted" />
-      <input
-        bind:value={query}
-        type="text"
-        placeholder="Filter turns…"
-        aria-label="Filter turn checkpoints"
-        class="flex-1 min-w-0 bg-transparent text-micro text-text outline-none placeholder:text-textMuted"
-      />
+      <FieldShell shape="rect" density="compact" class="flex-1 min-w-0 bg-background">
+        {#snippet leading()}
+          <Filter size={11} class="shrink-0 text-textMuted" />
+        {/snippet}
+        <input
+          bind:value={query}
+          type="text"
+          placeholder="Filter turns…"
+          aria-label="Filter turn checkpoints"
+          class="flex-1 min-w-0 bg-transparent text-micro text-text placeholder:text-textMuted"
+        />
+      </FieldShell>
       <button
         type="button"
         class="gp-icon-btn"

@@ -25,6 +25,7 @@
    * should be the last before it gets one.
    */
   import { onMount } from "svelte";
+  import FieldShell from "./ui/FieldShell.svelte";
   import { CalendarDays, ChevronDown, ChevronLeft, ChevronRight, Clock, WandSparkles } from "@lucide/svelte";
   import { portal } from "../dom/portal";
   import { LAYERS } from "../ui/layers";
@@ -208,8 +209,10 @@
     role="dialog"
     aria-label="Pick a due date and time"
   >
-    <div class="phrase-row">
-      <WandSparkles size={12} class="shrink-0 text-textMuted" aria-hidden="true" />
+    <FieldShell shape="rect" density="compact" class="mb-2.5 bg-background/60">
+      {#snippet leading()}
+        <WandSparkles size={12} class="shrink-0 text-textMuted" aria-hidden="true" />
+      {/snippet}
       <input
         class="phrase"
         type="text"
@@ -224,10 +227,12 @@
           commitPhrase();
         }}
       />
-      {#if readingLabel}
-        <button type="button" class="gp-btn reading" data-variant="ghost" data-size="sm" data-testid="task-due-reading" onclick={commitPhrase}>{readingLabel}</button>
-      {/if}
-    </div>
+      {#snippet trailing()}
+        {#if readingLabel}
+          <button type="button" class="gp-btn reading" data-variant="ghost" data-size="sm" data-testid="task-due-reading" onclick={commitPhrase}>{readingLabel}</button>
+        {/if}
+      {/snippet}
+    </FieldShell>
 
     <div class="cal-head">
       <button type="button" class="gp-icon-btn" aria-label="Previous month" onclick={() => { browsed = shiftView(view, -1); }}>
@@ -287,8 +292,7 @@
   .due-relative{flex-shrink:0}
 
   .due-popup{position:fixed;width:min(286px,92vw);padding:10px;font-size:var(--text-xs);color:rgb(var(--c-text))}
-  .phrase-row{display:flex;align-items:center;gap:6px;border:1px solid var(--gp-edge);border-radius:var(--gp-r-sm);background:rgb(var(--c-bg) / 0.6);padding:5px 8px;margin-bottom:9px}
-  .phrase{flex:1;min-width:0;border:0;background:none;color:inherit;font:inherit;font-size:var(--text-xs);outline:none}
+  .phrase{flex:1;min-width:0;border:0;background:none;color:inherit;font:inherit;font-size:var(--text-xs)}
   .phrase::placeholder{color:rgb(var(--c-text-muted) / 0.7)}
   /* The reading is a button, not a label: seeing what was understood and
      accepting it are the same gesture. */
