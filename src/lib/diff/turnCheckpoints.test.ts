@@ -11,6 +11,8 @@ import {
   filterTurnCheckpoints,
   formatOmissionSummary,
   formatRelativeTurnTime,
+  isDirtyWorktreeRestoreError,
+  listTurnCheckpointFiles,
   listTurnCheckpoints,
   restoreTurnCheckpoint,
   totalOmittedFiles,
@@ -80,6 +82,45 @@ describe("turnCheckpoints IPC wrappers", () => {
         },
       ],
     ]);
+  });
+
+  it("calls listTurnCheckpointFiles and per-file diffTurnCheckpoint with exact parameter names", async () => {
+    invoke.mockClear();
+    await listTurnCheckpointFiles("/tmp/repo", "turn-002", "turn-001");
+    await diffTurnCheckpoint("/tmp/repo", "turn-002", "turn-001", "src/renamed.ts");
+    expect(invoke.mock.calls).toEqual([
+      [
+        "cmd_list_turn_checkpoint_files",
+        { repoPath: "/tmp/repo", id: "turn-002", against: "turn-001" },
+      ],
+      [
+        "cmd_diff_turn_checkpoint",
+        {
+          repoPath: "/tmp/repo",
+          id: "turn-002",
+          against: "turn-001",
+          filePath: "src/renamed.ts",
+        },
+      ],
+    ]);
+  });
+
+  it("detects dirty-worktree restore errors without misclassifying unrelated failures", () => {
+    expect(
+      isDirtyWorktreeRestoreError(
+        "working tree has uncommitted changes; pass force=true to overwrite them",
+      ),
+    ).toBe(true);
+    expect(
+      isDirtyWorktreeRestoreError({
+        message: "working tree became dirty before restore; pass force=true to overwrite",
+      }),
+    ).toBe(true);
+    expect(
+      isDirtyWorktreeRestoreError(
+        "cannot restore checkpoint while a rebase is in progress; finish or abort it first",
+      ),
+    ).toBe(false);
   });
 });
 

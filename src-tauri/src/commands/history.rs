@@ -373,15 +373,39 @@ pub async fn cmd_list_turn_checkpoints(
 }
 
 #[tauri::command(async)]
+pub async fn cmd_list_turn_checkpoint_files(
+    repo_path: String,
+    id: String,
+    against: Option<String>,
+) -> Result<crate::engine::turn_checkpoint::TurnCheckpointFileList, IpcError> {
+    off_thread(move || {
+        let _ = validate_repo(&repo_path)?;
+        crate::engine::turn_checkpoint::list_turn_checkpoint_files(
+            &repo_path,
+            &id,
+            against.as_deref(),
+        )
+        .map_err(CommandError::from)
+    })
+    .await
+}
+
+#[tauri::command(async)]
 pub async fn cmd_diff_turn_checkpoint(
     repo_path: String,
     id: String,
     against: Option<String>,
+    file_path: Option<String>,
 ) -> Result<crate::engine::turn_checkpoint::TurnCheckpointDiff, IpcError> {
     off_thread(move || {
         let _ = validate_repo(&repo_path)?;
-        crate::engine::turn_checkpoint::diff_turn_checkpoint(&repo_path, &id, against.as_deref())
-            .map_err(CommandError::from)
+        crate::engine::turn_checkpoint::diff_turn_checkpoint(
+            &repo_path,
+            &id,
+            against.as_deref(),
+            file_path.as_deref(),
+        )
+        .map_err(CommandError::from)
     })
     .await
 }

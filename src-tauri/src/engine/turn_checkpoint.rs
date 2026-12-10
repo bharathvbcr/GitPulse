@@ -1299,14 +1299,58 @@ fn parse_message(contents: &str) -> Parsed {
     parsed
 }
 
-/// `(files, additions, deletions, complete)` of `git diff --numstat base head`.
+/// Parsed per-file numstat record from `git diff --numstat -M -z`.
+struct NumstatEntry {
+    path: String,
+    additions: u64,
+    deletions: u64,
+    binary: bool,
+}
+
+fn parse_numstat_z(text: &str) -> Vec<NumstatEntry> {
+    let mut entries = Vec::new();
+    let mut parts = text.split('\0');
+    while let Some(record) = parts.next() {
+        if record.is_empty() {
+            continue;
+        }
+        let mut fields = record.splitn(3, '\t');
+        let (Some(add), Some(del), Some(rest)) = (fields.next(), fields.next(), fields.next())
+        else {
+            continue;
+        };
+        let path = if rest.is_empty() {
+            // Rename/copy in `-z` format: `<add>\t<del>\t\0<old_path>\0<new_path>\0`
+            let Some(_old_path) = parts.next() else {
+                break;
+            };
+            let Some(new_path) = parts.next() else {
+                break;
+            };
+            new_path.to_string()
+        } else {
+            rest.to_string()
+        };
+        let binary = add == "-" && del == "-";
+        entries.push(NumstatEntry {
+            path,
+            additions: add.parse::<u64>().unwrap_or(0),
+            deletions: del.parse::<u64>().unwrap_or(0),
+            binary,
+        });
+    }
+    entries
+}
+
+/// `(files, additions, deletions, complete)` of `git diff --numstat -M -z base to`.
 fn numstat(repo: &Path, base: &str, to: &str) -> Result<(usize, u64, u64, bool), String> {
     let (text, incomplete) = git_text_capped(
         repo,
         &[
             "diff",
             "--numstat",
-            "--no-renames",
+            "-M",
+            "-z",
             "--no-ext-diff",
             "--no-textconv",
             base,
@@ -1316,18 +1360,10 @@ fn numstat(repo: &Path, base: &str, to: &str) -> Result<(usize, u64, u64, bool),
         MAX_STAT_BYTES,
     )
     .map_err(|e| e.message().to_string())?;
-    let mut files = 0usize;
-    let mut additions = 0u64;
-    let mut deletions = 0u64;
-    for line in text.lines() {
-        let mut fields = line.splitn(3, '\t');
-        let (Some(add), Some(del), Some(_)) = (fields.next(), fields.next(), fields.next()) else {
-            continue;
-        };
-        files += 1;
-        additions += add.parse::<u64>().unwrap_or(0);
-        deletions += del.parse::<u64>().unwrap_or(0);
-    }
+    let parsed = parse_numstat_z(&text);
+    let files = parsed.len();
+    let additions = parsed.iter().map(|e| e.additions).sum();
+    let deletions = parsed.iter().map(|e| e.deletions).sum();
     Ok((files, additions, deletions, incomplete.is_none()))
 }
 
@@ -1385,7 +1421,33 @@ pub fn list_turn_checkpoints(repo_path: &str, limit: usize) -> Result<TurnCheckp
 
 // ── diff ──────────────────────────────────────────────────────────────────────
 
-/// The patch of one checkpoint.
+/// One file changed in a turn checkpoint diff, with rename metadata and line counts.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TurnCheckpointFile {
+    pub path: String,
+    pub old_path: Option<String>,
+    /// Normalized git status: `"added"`, `"modified"`, `"deleted"`, `"renamed"`,
+    /// `"copied"`, `"typechange"`, or `"unknown"`.
+    pub status: String,
+    pub additions: u64,
+    pub deletions: u64,
+    pub binary: bool,
+}
+
+/// Changed files of one checkpoint compared against `against` (or its parent commit).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TurnCheckpointFileList {
+    pub id: String,
+    /// The checkpoint compared against, or `None` for its parent commit.
+    pub against: Option<String>,
+    pub base_commit: String,
+    pub commit: String,
+    pub files: Vec<TurnCheckpointFile>,
+    /// True when the underlying git listing was cut at [`MAX_STAT_BYTES`].
+    pub truncated: bool,
+}
+
+/// The patch of one checkpoint (combined or scoped to a single `file_path`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TurnCheckpointDiff {
     pub id: String,
@@ -1398,6 +1460,178 @@ pub struct TurnCheckpointDiff {
     pub truncated: bool,
     /// True when a credential shape in the patch was redacted.
     pub redacted: bool,
+}
+
+fn normalize_diff_status(code: &str) -> &'static str {
+    match code.as_bytes().first().copied() {
+        Some(b'A') => "added",
+        Some(b'M') => "modified",
+        Some(b'D') => "deleted",
+        Some(b'R') => "renamed",
+        Some(b'C') => "copied",
+        Some(b'T') => "typechange",
+        _ => "unknown",
+    }
+}
+
+fn parse_name_status_z(text: &str) -> Vec<(String, Option<String>, String)> {
+    let mut rows = Vec::new();
+    let mut parts = text.split('\0');
+    while let Some(code) = parts.next() {
+        if code.is_empty() {
+            continue;
+        }
+        let status = normalize_diff_status(code);
+        let is_pair = matches!(code.as_bytes().first(), Some(b'R' | b'C'));
+        if is_pair {
+            let Some(old_path) = parts.next() else {
+                break;
+            };
+            let Some(new_path) = parts.next() else {
+                break;
+            };
+            rows.push((
+                new_path.to_string(),
+                Some(old_path.to_string()),
+                status.to_string(),
+            ));
+        } else {
+            let Some(path) = parts.next() else {
+                break;
+            };
+            rows.push((path.to_string(), None, status.to_string()));
+        }
+    }
+    rows
+}
+
+fn resolve_diff_endpoints(
+    repo: &Path,
+    key: &str,
+    id: &str,
+    against: Option<&str>,
+) -> Result<(String, String), String> {
+    let commit = resolve_checkpoint(repo, key, id)?;
+    let base = match against {
+        Some(other) => resolve_checkpoint(repo, key, other)?,
+        None => commit_tree_and_parent(repo, &commit)?
+            .1
+            .ok_or("the checkpoint has no parent commit to compare with")?,
+    };
+    Ok((base, commit))
+}
+
+/// Lists the changed files of checkpoint `id` against `against` (or its parent
+/// commit) using `-M` rename detection so callers can lazily diff one file at a
+/// time without hitting the combined-patch size cap.
+pub fn list_turn_checkpoint_files(
+    repo_path: &str,
+    id: &str,
+    against: Option<&str>,
+) -> Result<TurnCheckpointFileList, String> {
+    let repo = validate_repo_git_safe(repo_path).map_err(|e| e.message().to_string())?;
+    let line = resolve_line(&repo)?;
+    let (base, commit) = resolve_diff_endpoints(&repo, &line.key, id, against)?;
+
+    let (status_text, status_incomplete) = git_text_capped(
+        &repo,
+        &[
+            "diff",
+            "--name-status",
+            "-M",
+            "-z",
+            "--no-ext-diff",
+            "--no-textconv",
+            &base,
+            &commit,
+            "--",
+        ],
+        MAX_STAT_BYTES,
+    )
+    .map_err(|e| e.message().to_string())?;
+
+    let (numstat_text, numstat_incomplete) = git_text_capped(
+        &repo,
+        &[
+            "diff",
+            "--numstat",
+            "-M",
+            "-z",
+            "--no-ext-diff",
+            "--no-textconv",
+            &base,
+            &commit,
+            "--",
+        ],
+        MAX_STAT_BYTES,
+    )
+    .map_err(|e| e.message().to_string())?;
+
+    let mut stats_by_path: std::collections::HashMap<String, (u64, u64, bool)> =
+        std::collections::HashMap::new();
+    for entry in parse_numstat_z(&numstat_text) {
+        stats_by_path.insert(entry.path, (entry.additions, entry.deletions, entry.binary));
+    }
+
+    let files = parse_name_status_z(&status_text)
+        .into_iter()
+        .map(|(path, old_path, status)| {
+            let (additions, deletions, binary) =
+                stats_by_path.get(&path).copied().unwrap_or((0, 0, false));
+            TurnCheckpointFile {
+                path,
+                old_path,
+                status,
+                additions,
+                deletions,
+                binary,
+            }
+        })
+        .collect();
+
+    Ok(TurnCheckpointFileList {
+        id: id.to_string(),
+        against: against.map(str::to_string),
+        base_commit: base,
+        commit,
+        files,
+        truncated: status_incomplete.is_some() || numstat_incomplete.is_some(),
+    })
+}
+
+fn find_rename_old_path(repo: &Path, base: &str, commit: &str, target: &str) -> Option<String> {
+    let (text, _) = git_text_capped(
+        repo,
+        &[
+            "diff",
+            "--name-status",
+            "-M",
+            "-z",
+            "--no-ext-diff",
+            "--no-textconv",
+            base,
+            commit,
+            "--",
+        ],
+        MAX_STAT_BYTES,
+    )
+    .ok()?;
+    let rows = parse_name_status_z(&text);
+    let old_path = rows.iter().find_map(|(path, old, status)| {
+        if path == target && (status == "renamed" || status == "copied") {
+            old.clone()
+        } else {
+            None
+        }
+    })?;
+    // Only include `old_path` in the pathspec when no other entry writes to `old_path`.
+    if rows
+        .iter()
+        .any(|(path, _, _)| path == &old_path && path != target)
+    {
+        return None;
+    }
+    Some(old_path)
 }
 
 fn resolve_checkpoint(repo: &Path, key: &str, id: &str) -> Result<String, String> {
@@ -1425,36 +1659,44 @@ fn resolve_checkpoint(repo: &Path, key: &str, id: &str) -> Result<String, String
 }
 
 /// The patch from `against` (or the checkpoint's parent commit) to the
-/// checkpoint `id`, bounded, with external diff drivers and textconv off.
+/// checkpoint `id`, bounded to [`MAX_DIFF_BYTES`], with `-M` rename detection
+/// and external diff drivers/textconv off. When `file_path` is provided, only
+/// that file's patch is generated so each file receives its own byte budget.
 pub fn diff_turn_checkpoint(
     repo_path: &str,
     id: &str,
     against: Option<&str>,
+    file_path: Option<&str>,
 ) -> Result<TurnCheckpointDiff, String> {
+    if let Some(path) = file_path {
+        if path.is_empty() || path.contains('\0') {
+            return Err("file_path must be a non-empty relative path without NUL bytes".into());
+        }
+    }
     let repo = validate_repo_git_safe(repo_path).map_err(|e| e.message().to_string())?;
     let line = resolve_line(&repo)?;
-    let commit = resolve_checkpoint(&repo, &line.key, id)?;
-    let base = match against {
-        Some(other) => resolve_checkpoint(&repo, &line.key, other)?,
-        None => commit_tree_and_parent(&repo, &commit)?
-            .1
-            .ok_or("the checkpoint has no parent commit to compare with")?,
-    };
-    let (patch, incomplete) = git_text_capped(
-        &repo,
-        &[
-            "diff",
-            "--no-ext-diff",
-            "--no-textconv",
-            "--no-color",
-            "--no-renames",
-            &base,
-            &commit,
-            "--",
-        ],
-        MAX_DIFF_BYTES,
-    )
-    .map_err(|e| e.message().to_string())?;
+    let (base, commit) = resolve_diff_endpoints(&repo, &line.key, id, against)?;
+
+    let rename_old = file_path.and_then(|fp| find_rename_old_path(&repo, &base, &commit, fp));
+    let mut args: Vec<&str> = vec![
+        "diff",
+        "--no-ext-diff",
+        "--no-textconv",
+        "--no-color",
+        "-M",
+        &base,
+        &commit,
+        "--",
+    ];
+    if let Some(old) = rename_old.as_deref() {
+        args.push(old);
+    }
+    if let Some(fp) = file_path {
+        args.push(fp);
+    }
+
+    let (patch, incomplete) =
+        git_text_capped(&repo, &args, MAX_DIFF_BYTES).map_err(|e| e.message().to_string())?;
     let redacted_patch = dc_redact::redact_secrets(&patch);
     Ok(TurnCheckpointDiff {
         id: id.to_string(),

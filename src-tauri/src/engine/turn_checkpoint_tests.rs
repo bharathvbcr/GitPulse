@@ -657,10 +657,11 @@ fn two_worktrees_of_one_repository_never_read_each_others_checkpoints() {
     let other_id = in_wt.entries[0].id.clone();
     let main_id = in_main.entries[0].id.clone();
     if other_id != main_id {
-        assert!(diff_turn_checkpoint(&path_of(&main), &other_id, None).is_err());
+        assert!(diff_turn_checkpoint(&path_of(&main), &other_id, None, None).is_err());
     }
     assert!(
-        diff_turn_checkpoint(wt.to_str().unwrap(), &main_id, None).is_err() || other_id == main_id
+        diff_turn_checkpoint(wt.to_str().unwrap(), &main_id, None, None).is_err()
+            || other_id == main_id
     );
 }
 
@@ -833,7 +834,7 @@ fn diff_shows_the_checkpoint_against_its_parent_or_against_another_checkpoint() 
     let second = take(&dir, &rig.cfg);
 
     let to_parent =
-        diff_turn_checkpoint(&path_of(&dir), &second.id.clone().unwrap(), None).unwrap();
+        diff_turn_checkpoint(&path_of(&dir), &second.id.clone().unwrap(), None, None).unwrap();
     assert!(to_parent.patch.contains("+second"), "{}", to_parent.patch);
     assert!(to_parent.patch.contains("-base"));
     assert!(!to_parent.truncated);
@@ -842,6 +843,7 @@ fn diff_shows_the_checkpoint_against_its_parent_or_against_another_checkpoint() 
         &path_of(&dir),
         &second.id.unwrap(),
         Some(&first.id.unwrap()),
+        None,
     )
     .unwrap();
     assert!(between.patch.contains("-first") && between.patch.contains("+second"));
@@ -855,7 +857,7 @@ fn diff_shows_the_checkpoint_against_its_parent_or_against_another_checkpoint() 
         "0000000000000001",
     ] {
         assert!(
-            diff_turn_checkpoint(&path_of(&dir), bad, None).is_err(),
+            diff_turn_checkpoint(&path_of(&dir), bad, None, None).is_err(),
             "{bad:?}"
         );
     }
@@ -873,7 +875,7 @@ fn diff_output_is_bounded_and_redacted() {
     )
     .unwrap();
     let taken = take(&dir, &rig.cfg);
-    let diff = diff_turn_checkpoint(&path_of(&dir), &taken.id.unwrap(), None).unwrap();
+    let diff = diff_turn_checkpoint(&path_of(&dir), &taken.id.unwrap(), None, None).unwrap();
     assert!(diff.truncated);
     assert!(
         diff.patch.len() <= MAX_DIFF_BYTES + 64,
@@ -888,9 +890,103 @@ fn diff_output_is_bounded_and_redacted() {
     )
     .unwrap();
     let taken = take(&dir2, &rig.cfg);
-    let diff = diff_turn_checkpoint(&path_of(&dir2), &taken.id.unwrap(), None).unwrap();
+    let diff = diff_turn_checkpoint(&path_of(&dir2), &taken.id.unwrap(), None, None).unwrap();
     assert!(diff.redacted);
     assert!(!diff.patch.contains(&secret()));
+}
+
+#[test]
+fn per_file_diff_avoids_combined_truncation_and_redacts_secrets() {
+    let dir = init();
+    let rig = rig(45_000_000);
+    // Two files that together exceed MAX_DIFF_BYTES, while the second file alone is small.
+    let huge: String = (0..30_000).map(|i| format!("alpha line {i}\n")).collect();
+    assert!(huge.len() > MAX_DIFF_BYTES);
+    std::fs::write(dir.path().join("alpha.txt"), &huge).unwrap();
+    std::fs::write(
+        dir.path().join("zeta.txt"),
+        format!("zeta change\nsecret = {}\n", secret()),
+    )
+    .unwrap();
+    git_ok(dir.path(), &["add", "alpha.txt", "zeta.txt"]);
+    let taken = take(&dir, &rig.cfg);
+    let id = taken.id.unwrap();
+
+    // Combined diff is truncated before reaching zeta.txt.
+    let combined = diff_turn_checkpoint(&path_of(&dir), &id, None, None).unwrap();
+    assert!(combined.truncated);
+
+    // Listing files returns both files with accurate per-file line counts.
+    let listed = list_turn_checkpoint_files(&path_of(&dir), &id, None).unwrap();
+    assert!(!listed.truncated);
+    assert_eq!(listed.files.len(), 2);
+    let zeta_meta = listed.files.iter().find(|f| f.path == "zeta.txt").unwrap();
+    assert_eq!(zeta_meta.status, "added");
+    assert_eq!(zeta_meta.additions, 2);
+    assert_eq!(zeta_meta.deletions, 0);
+    assert!(!zeta_meta.binary);
+
+    // Scoped single-file diff gets its own 256 KB budget and redacts secrets.
+    let zeta_diff = diff_turn_checkpoint(&path_of(&dir), &id, None, Some("zeta.txt")).unwrap();
+    assert!(!zeta_diff.truncated);
+    assert!(zeta_diff.redacted);
+    assert!(
+        zeta_diff.patch.contains("+zeta change"),
+        "{}",
+        zeta_diff.patch
+    );
+    assert!(!zeta_diff.patch.contains(&secret()));
+    assert!(!zeta_diff.patch.contains("alpha line"));
+
+    // Invalid file_path values are rejected.
+    assert!(diff_turn_checkpoint(&path_of(&dir), &id, None, Some("")).is_err());
+    assert!(diff_turn_checkpoint(&path_of(&dir), &id, None, Some("a\0b")).is_err());
+}
+
+#[test]
+fn rename_detection_avoids_double_counting_in_numstat_file_list_and_diff() {
+    let dir = init();
+    let rig = rig(46_000_000);
+    let body: String = (0..40).map(|i| format!("stable line {i}\n")).collect();
+    std::fs::write(dir.path().join("before.txt"), &body).unwrap();
+    git_ok(dir.path(), &["add", "before.txt"]);
+    git_ok(dir.path(), &["commit", "-q", "-m", "add before.txt"]);
+
+    // Rename before.txt -> after.txt and append one line.
+    std::fs::remove_file(dir.path().join("before.txt")).unwrap();
+    std::fs::write(dir.path().join("after.txt"), format!("{body}appended\n")).unwrap();
+    git_ok(dir.path(), &["add", "-A"]);
+
+    let taken = take(&dir, &rig.cfg);
+    let id = taken.id.unwrap();
+
+    // numstat in list_turn_checkpoints uses -M so 1 file, +1, -0 (not 2 files, +41, -40).
+    let summary_list = list_turn_checkpoints(&path_of(&dir), 10).unwrap();
+    let entry = summary_list.entries.iter().find(|e| e.id == id).unwrap();
+    assert_eq!(entry.files, 1);
+    assert_eq!(entry.additions, 1);
+    assert_eq!(entry.deletions, 0);
+
+    // list_turn_checkpoint_files reports the rename with old_path and compact counts.
+    let file_list = list_turn_checkpoint_files(&path_of(&dir), &id, None).unwrap();
+    assert_eq!(file_list.files.len(), 1);
+    let renamed = &file_list.files[0];
+    assert_eq!(renamed.status, "renamed");
+    assert_eq!(renamed.old_path.as_deref(), Some("before.txt"));
+    assert_eq!(renamed.path, "after.txt");
+    assert_eq!(renamed.additions, 1);
+    assert_eq!(renamed.deletions, 0);
+
+    // Per-file diff for the renamed target preserves -M rename headers.
+    let file_diff = diff_turn_checkpoint(&path_of(&dir), &id, None, Some("after.txt")).unwrap();
+    assert!(
+        file_diff.patch.contains("rename from before.txt")
+            && file_diff.patch.contains("rename to after.txt"),
+        "{}",
+        file_diff.patch
+    );
+    assert!(file_diff.patch.contains("+appended"));
+    assert!(!file_diff.patch.contains("-stable line 0"));
 }
 
 // ── adversarial worktrees ────────────────────────────────────────────────────
