@@ -187,15 +187,124 @@ export interface CloudVmsConfigView {
   max_lifetime_s?: number;
 }
 
-/** Validates an out-of-band pinned SSH host key (`<type> <base64>`), rejecting empty/control input. */
+/** Verification modes supported by the Add Runner form (all zero-TOFU). */
+export const HOST_KEY_MODES = ["auto", "key", "ca"] as const;
+export type HostKeyMode = (typeof HOST_KEY_MODES)[number];
+
+/** Plain public-key types accepted by `parse_host_ca` in `src-tauri/src/runner/hostkey.rs`. */
+const HOST_CA_KEY_TYPES = new Set([
+  "ssh-ed25519",
+  "ecdsa-sha2-nistp256",
+  "ecdsa-sha2-nistp384",
+  "ecdsa-sha2-nistp521",
+  "ssh-rsa",
+]);
+
+function isPlainHostKeyType(token: string | undefined): token is string {
+  return Boolean(
+    token && (token.startsWith("ssh-") || token.startsWith("ecdsa-")) && !token.includes("-cert-"),
+  );
+}
+
+/**
+ * Validates an out-of-band pinned SSH host public key line before sending it
+ * to `cmd_runner_add`. Accepts both `<type> <base64> [comment]` and the
+ * three-token `<host> <type> <base64> [comment]` form from `ssh-keyscan` or
+ * `known_hosts`, while rejecting `-cert-` types and control characters,
+ * mirroring `parse_pasted_key` in `src-tauri/src/runner/hostkey.rs`.
+ */
 export function isValidHostPublicKeyFormat(raw: string): boolean {
   const key = raw.trim();
-  if (!key || key.length > 4096 || /[\u0000-\u001f\u007f]/.test(key)) return false;
+  if (!key || key.length > 4096 || /[\u0000-\u001f\u007f-\u009f]/.test(key)) return false;
   const parts = key.split(/\s+/);
-  if (parts.length < 2) return false;
-  const [kind, b64] = parts;
-  if (!kind || (!kind.startsWith("ssh-") && !kind.startsWith("ecdsa-"))) return false;
+  let b64: string | undefined;
+  if (parts.length >= 2 && isPlainHostKeyType(parts[0])) {
+    b64 = parts[1];
+  } else if (parts.length >= 3 && isPlainHostKeyType(parts[1])) {
+    b64 = parts[2];
+  } else {
+    return false;
+  }
   return Boolean(b64 && /^[A-Za-z0-9+/=]+$/.test(b64));
+}
+
+/**
+ * Validates a literal-host `@cert-authority <host> <type> <base64> [comment]`
+ * line before sending it to `cmd_runner_add`. Rejects wildcards, lists,
+ * negations, hashed hosts, `-cert-` types, and control characters, mirroring
+ * `parse_host_ca` in `src-tauri/src/runner/hostkey.rs`.
+ */
+export function isValidHostCaLineFormat(raw: string): boolean {
+  const line = raw.trim();
+  if (!line || line.length > 2048 || /[\u0000-\u001f\u007f-\u009f]/.test(line)) return false;
+  const parts = line.split(/\s+/);
+  if (parts.length < 4) return false;
+  const [marker, pattern, keyType, b64] = parts;
+  if (marker !== "@cert-authority") return false;
+  if (!pattern || /[,!*?|]/.test(pattern)) return false;
+  if (!keyType || !HOST_CA_KEY_TYPES.has(keyType)) return false;
+  return Boolean(b64 && /^[A-Za-z0-9+/=]+$/.test(b64));
+}
+
+/**
+ * Detects a backend `hostkey::scan_refusal` error for `ProxyJump` or
+ * `ProxyCommand` hosts so the Add Runner form can offer a one-click switch to
+ * Paste host key mode.
+ */
+export function isProxyScanRefusal(message: string | null | undefined): boolean {
+  if (!message) return false;
+  return /\bproxy(?:jump|command)\b/i.test(message) && /key scan|cannot fetch|paste its public key/i.test(message);
+}
+
+export interface AddRunnerInput {
+  alias: string;
+  label: string;
+  mode: HostKeyMode;
+  hostKey: string;
+  hostCaLine: string;
+}
+
+export type AddRunnerPrepared =
+  | {
+      ok: true;
+      alias: string;
+      label: string | null;
+      hostPublicKey: string | null;
+      hostCaLine: string | null;
+    }
+  | { ok: false; error: string };
+
+/**
+ * Validates Add Runner form inputs and enforces mutual exclusion between
+ * `hostPublicKey` and `hostCaLine` so switching modes never sends both pins
+ * to `cmd_runner_add`.
+ */
+export function prepareAddRunnerInput(input: AddRunnerInput): AddRunnerPrepared {
+  if (!input.alias.trim()) {
+    return { ok: false, error: "Enter an ~/.ssh/config Host alias." };
+  }
+  const label = input.label || null;
+  if (input.mode === "auto") {
+    return { ok: true, alias: input.alias, label, hostPublicKey: null, hostCaLine: null };
+  }
+  if (input.mode === "key") {
+    if (!isValidHostPublicKeyFormat(input.hostKey)) {
+      return {
+        ok: false,
+        error:
+          "Enter a valid SSH host public key (<type> <base64> or <host> <type> <base64>) — Waylode never trusts on first connection (no TOFU).",
+      };
+    }
+    return { ok: true, alias: input.alias, label, hostPublicKey: input.hostKey, hostCaLine: null };
+  }
+  if (!isValidHostCaLineFormat(input.hostCaLine)) {
+    return {
+      ok: false,
+      error:
+        "Enter a literal-host @cert-authority line (@cert-authority <host> <type> <base64>, no wildcards or lists) — Waylode never trusts on first connection (no TOFU).",
+    };
+  }
+  return { ok: true, alias: input.alias, label, hostPublicKey: null, hostCaLine: input.hostCaLine };
 }
 
 export function formatCentsUsd(cents: number): string {

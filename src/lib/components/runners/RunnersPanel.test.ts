@@ -9,16 +9,45 @@ const here = dirname(fileURLToPath(import.meta.url));
 const source = readFileSync(join(here, "RunnersPanel.svelte"), "utf8");
 
 describe("RunnersPanel", () => {
-  it("renders zero-sign-in Primary SSH Runners and BYOK Cloud VMs controls", () => {
+  it("renders zero-sign-in Primary SSH Runners and BYOK Cloud VMs controls with Auto-verify as default", () => {
     const { body } = render(RunnersPanel, { props: { active: false } });
     expect(body).toContain('data-testid="runners-panel"');
     expect(body).toContain("Your own hosts and your own AWS account. No Waylode account, no relay; host keys are pinned.");
     expect(body).not.toContain("zero sign-in");
     expect(body).toContain('data-testid="runner-alias-input"');
-    expect(body).toContain('data-testid="runner-hostkey-input"');
+    expect(body).toContain('data-testid="runner-add-btn"');
+    expect(body).toContain('data-testid="runner-hostkey-mode"');
+    expect(body).toContain('data-testid="runner-mode-auto"');
+    expect(body).toContain('data-testid="runner-mode-key"');
+    expect(body).toContain('data-testid="runner-mode-ca"');
+    expect(body).toMatch(/aria-pressed="true"[^>]*data-testid="runner-mode-auto"/);
+    expect(body).not.toContain('data-testid="runner-hostkey-input"');
+    expect(body).not.toContain('data-testid="runner-hostca-input"');
     expect(body).toContain("no TOFU");
     expect(body).toContain('data-testid="cloud-profile-input"');
     expect(body).toContain('data-testid="provision-create-btn"');
+  });
+
+  it("renders Paste host key and Host CA pin inputs exclusively in their respective modes with zero-TOFU copy", () => {
+    const keyMode = render(RunnersPanel, { props: { active: false, initialHostKeyMode: "key" } }).body;
+    expect(keyMode).toMatch(/aria-pressed="true"[^>]*data-testid="runner-mode-key"/);
+    expect(keyMode).toContain('data-testid="runner-hostkey-input"');
+    expect(keyMode).not.toContain('data-testid="runner-hostca-input"');
+    expect(keyMode).toContain("no TOFU");
+
+    const caMode = render(RunnersPanel, { props: { active: false, initialHostKeyMode: "ca" } }).body;
+    expect(caMode).toMatch(/aria-pressed="true"[^>]*data-testid="runner-mode-ca"/);
+    expect(caMode).toContain('data-testid="runner-hostca-input"');
+    expect(caMode).not.toContain('data-testid="runner-hostkey-input"');
+    expect(caMode).toContain("no TOFU");
+  });
+
+  it("wires mutual-exclusion preparation and ProxyJump/ProxyCommand fallback switching", () => {
+    expect(source).toContain("prepareAddRunnerInput");
+    expect(source).toContain("isProxyScanRefusal");
+    expect(source).toContain('data-testid="runner-switch-to-paste-key"');
+    expect(source).toContain("prepared.hostPublicKey");
+    expect(source).toContain("prepared.hostCaLine");
   });
 
   it("wires only safe permission modes (inspect/ask/edit) and all runner lifecycle actions", () => {
