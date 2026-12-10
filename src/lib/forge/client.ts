@@ -45,6 +45,14 @@ export interface WorkbenchImportedTask {
   outbox_seed: WorkbenchOutboxSeed;
 }
 
+/** Cursor-paginated page returned by `cmd_tracker_import_linear` and `cmd_tracker_import_jira`. */
+export interface TrackerImportPage {
+  items: WorkbenchImportedTask[];
+  total_count?: number | null;
+  has_more: boolean;
+  next_cursor?: string | null;
+}
+
 export function forgeKindLabel(kind: ForgeKind): string {
   switch (kind) {
     case "git_lab":
@@ -84,10 +92,12 @@ export function postForgeNote(
 export function importLinearIssues(
   teamKey: string | null | undefined,
   limit = 20,
-): Promise<WorkbenchImportedTask[]> {
-  return invoke<WorkbenchImportedTask[]>("cmd_tracker_import_linear", {
+  cursor?: string | null,
+): Promise<TrackerImportPage> {
+  return invoke<TrackerImportPage>("cmd_tracker_import_linear", {
     teamKey: teamKey?.trim() ? teamKey.trim() : null,
     limit,
+    cursor: cursor?.trim() ? cursor.trim() : null,
   });
 }
 
@@ -96,12 +106,14 @@ export function importJiraIssues(params: {
   jql: string;
   email?: string | null;
   limit?: number;
-}): Promise<WorkbenchImportedTask[]> {
-  return invoke<WorkbenchImportedTask[]>("cmd_tracker_import_jira", {
+  cursor?: string | null;
+}): Promise<TrackerImportPage> {
+  return invoke<TrackerImportPage>("cmd_tracker_import_jira", {
     siteBaseUrl: params.siteBaseUrl.trim(),
     jql: params.jql.trim(),
     email: params.email?.trim() ? params.email.trim() : null,
     limit: params.limit ?? 20,
+    cursor: params.cursor?.trim() ? params.cursor.trim() : null,
   });
 }
 

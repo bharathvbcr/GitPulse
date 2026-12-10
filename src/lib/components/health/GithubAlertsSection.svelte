@@ -1,9 +1,11 @@
 <script lang="ts">
+  import { LoaderCircle } from "@lucide/svelte";
   import HealthSection from "./HealthSection.svelte";
   import HealthTable from "./HealthTable.svelte";
   import ListPreviewToggle from "../ListPreviewToggle.svelte";
   import { healthSection } from "../../health/sections";
   import { describeFailure } from "../../ui/copy/describeFailure";
+  import { formatLoadMoreLabel } from "../../github/pagination";
   import type { SectionCount } from "../../health/counts";
   import type { HealthTone } from "../../health/summary";
   import type { CodeScanningReport, DependabotReport } from "../../health/types";
@@ -65,6 +67,11 @@
      */
     rowCount,
     expanded = $bindable(false),
+    hasMore = false,
+    loadingMore = false,
+    loadMoreError = null,
+    onLoadMore,
+    onRefreshFromStart,
     columns,
     row,
   }: {
@@ -76,6 +83,11 @@
     noun: string;
     rowCount: number;
     expanded?: boolean;
+    hasMore?: boolean;
+    loadingMore?: boolean;
+    loadMoreError?: string | null;
+    onLoadMore?: () => void;
+    onRefreshFromStart?: () => void;
     columns: readonly { label: string; width?: string; hideLabel?: boolean }[];
     row: import("svelte").Snippet;
   } = $props();
@@ -148,5 +160,41 @@
       {@render row()}
     </HealthTable>
     <ListPreviewToggle total={rowCount} {noun} bind:expanded />
+    {#if loadMoreError}
+      <div role="status" class="gp-notice mt-2" data-tone="warn" data-testid={`github-alerts-page-error-${id}`}>
+        <div class="min-w-0 flex-1">{loadMoreError}</div>
+        {#if onRefreshFromStart}
+          <button
+            type="button"
+            class="gp-btn shrink-0"
+            data-size="sm"
+            onclick={onRefreshFromStart}
+            data-testid={`github-alerts-refresh-${id}`}
+          >
+            Refresh from page 1
+          </button>
+        {/if}
+      </div>
+    {/if}
+    {#if hasMore && onLoadMore}
+      <div class="mt-2 flex items-center gap-2">
+        <button
+          type="button"
+          class="gp-btn"
+          data-variant="ghost"
+          data-size="sm"
+          disabled={loadingMore}
+          onclick={onLoadMore}
+          data-testid={`github-alerts-load-more-${id}`}
+        >
+          {#if loadingMore}
+            <LoaderCircle size={12} class="animate-spin" />
+            <span>Loading more {noun}…</span>
+          {:else}
+            <span>{formatLoadMoreLabel(rowCount, report?.total_count, 50, "more alerts")}</span>
+          {/if}
+        </button>
+      </div>
+    {/if}
   {/if}
 </HealthSection>

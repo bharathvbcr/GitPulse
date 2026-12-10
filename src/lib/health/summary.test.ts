@@ -487,4 +487,41 @@ describe("summarizeHealth — every facet has a jump target", () => {
       expect(f.caveat, `facet ${f.id} is not clear and says nothing`).toBeTruthy();
     }
   });
+
+  it("shows exact remote total_count without a plus suffix when truncated", () => {
+    const summary = summarizeHealth(
+      cleanInput({
+        dependabot: {
+          available: true,
+          cli_present: true,
+          is_github_remote: true,
+          slug: "acme/app",
+          alerts: [
+            {
+              number: 1,
+              package: "lodash",
+              ecosystem: "npm",
+              manifest_path: "package.json",
+              scope: "runtime",
+              severity: "high",
+              title: "Prototype pollution",
+              advisory_id: "GHSA-1",
+              cve_id: "CVE-2026-0001",
+              vulnerable_range: "< 4.17.21",
+              first_patched: "4.17.21",
+              url: "https://github.com/acme/app/security/dependabot/1",
+              created_at: "2026-04-01T00:00:00Z",
+            },
+          ],
+          truncated: true,
+          total_count: 112,
+          has_more: true,
+          next_cursor: "cur-2",
+        },
+      }),
+    );
+    const dep = summary.facets.find((f) => f.id === "dependabot");
+    expect(dep?.value).toBe("112 open");
+    expect(dep?.caveat).toContain("Showing 1 of 112 open dependabot alerts");
+  });
 });

@@ -235,8 +235,8 @@ export const CONTRACTS = Object.freeze([
   { label: "native rendering", rustPath: rust("native_rendering.rs"), tsPath: ts("desktop", "nativeRendering.ts"), structs: ["FlagStatus", "NativeRenderingStatus"] },
   { label: "repository trust", rustPath: rust("repository_trust.rs"), tsPath: ts("repos", "repositoryTrust.ts"), structs: ["TrustPreview"] },
   { label: "ci-local", rustPath: rust("ci_local.rs"), tsPath: ts("github", "types.ts"), structs: ["CiLocalReport"] },
-  { label: "workflows", rustPath: rust("github", "actions.rs"), tsPath: ts("github", "types.ts"), structs: ["WorkflowsReport"] },
-  { label: "github", rustPath: rust("github", "mod.rs"), tsPath: ts("github", "types.ts"), structs: ["GitHubContext", "PullRequestInfo", "WorkflowRunInfo", "GitHubRunsReport", "PullRequestDetail", "PullRequestDiff"] },
+  { label: "workflows", rustPath: rust("github", "actions.rs"), tsPath: ts("github", "types.ts"), structs: ["WorkflowsReport", "WorkflowsPage"] },
+  { label: "github", rustPath: rust("github", "mod.rs"), tsPath: ts("github", "types.ts"), structs: ["GitHubContext", "PullRequestInfo", "WorkflowRunInfo", "GitHubRunsReport", "PullRequestDetail", "PullRequestDiff", "PullRequestsPage", "IssuesPage", "ReleasesPage", "WorkflowRunsPage"] },
   // Firebase deployment state. `RolloutCommit.hash` is the join key to local
   // history, so a rename there would silently stop every commit matching and
   // render as "nothing is deployed" rather than as an error.
@@ -248,8 +248,8 @@ export const CONTRACTS = Object.freeze([
   // a classified failure into an unlabelled one.
   { label: "firebase-diagnose", rustPath: rust("firebase", "diagnose.rs"), tsPath: ts("firebase", "types.ts"), structs: ["FirebaseFailure", "FirebaseAttempt", "FirebaseAccount"] },
   { label: "author-avatars", rustPath: rust("github", "avatars.rs"), tsPath: ts("authors", "githubAvatars.ts"), structs: ["AuthorAvatarReport", "AuthorAvatar"] },
-  { label: "dependabot", rustPath: rust("github", "mod.rs"), tsPath: ts("health", "types.ts"), structs: ["DependabotReport"] },
-  { label: "code-scanning", rustPath: rust("github", "mod.rs"), tsPath: ts("health", "types.ts"), structs: ["CodeScanningReport", "CodeScanningAlertInfo"] },
+  { label: "dependabot", rustPath: rust("github", "mod.rs"), tsPath: ts("health", "types.ts"), structs: ["DependabotReport", "DependabotAlertsPage"] },
+  { label: "code-scanning", rustPath: rust("github", "mod.rs"), tsPath: ts("health", "types.ts"), structs: ["CodeScanningReport", "CodeScanningAlertInfo", "CodeScanningAlertsPage"] },
   { label: "deps", rustPath: rust("analyzer", "deps.rs"), tsPath: ts("health", "types.ts"), structs: ["DepsHealthReport"] },
   // The Secrets panel. `completeness` and `findings_unreadable` are what keep
   // a partial or lossy scan from rendering as clean; a rename on either side
@@ -431,7 +431,7 @@ export const CONTRACTS = Object.freeze([
   { label: "custom-launchers", rustPath: rust("tool_config.rs"), tsPath: ts("settings", "platformOps.ts"), structs: ["CustomLauncherProfile"] },
   { label: "diagnostics-bundle", rustPath: rust("desktop", "diagnostics.rs"), tsPath: ts("settings", "platformOps.ts"), structs: ["DiagnosticsBundleReceipt"] },
   { label: "forge", rustPath: rust("github", "forge", "mod.rs"), tsPath: ts("forge", "client.ts"), structs: ["ForgeNoteReceipt", "ForgeRepoRef"] },
-  { label: "tracker-import", rustPath: rust("github", "forge", "trackers.rs"), tsPath: ts("forge", "client.ts"), structs: ["WorkbenchImportedTask"] },
+  { label: "tracker-import", rustPath: rust("github", "forge", "trackers.rs"), tsPath: ts("forge", "client.ts"), structs: ["WorkbenchImportedTask", "TrackerImportPage"] },
   { label: "transcript-fts", rustPath: rust("ledger", "transcript_fts.rs"), tsPath: ts("insights", "searchInspector.ts"), structs: ["TranscriptFtsHit"] },
   { label: "mcp-inspector", rustPath: rust("mcp", "inspector.rs"), tsPath: ts("insights", "searchInspector.ts"), structs: ["McpInspectorSnapshot"] },
   // The live spend HUD and its breakers: a renamed cap would read as no limit.
