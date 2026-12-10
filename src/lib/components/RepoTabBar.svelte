@@ -13,6 +13,7 @@
   import { classifyShortcut, shouldSkipWebviewShortcut } from "../ui/webviewShortcuts";
   import { LAYERS } from "../ui/layers";
   import { popover, popoverExit } from "../ui/popover";
+  import { disclosureTriggerAttrs } from "../ui/disclosure";
   import { copyText } from "../desktop/clipboard";
   import { focusAdjacentToMenuOpener } from "../ui/focusTrap";
   import {
@@ -1732,9 +1733,7 @@
         type="button"
         tabindex="-1"
         data-stack-switch={info.key}
-        aria-haspopup="menu"
-        aria-expanded={switcherOpen}
-        aria-controls={switcherOpen ? "repo-stack-menu" : undefined}
+        {...disclosureTriggerAttrs({ open: switcherOpen, controls: "repo-stack-menu", haspopup: "menu" })}
         aria-label={`Switch checkout of ${info.label} (${info.tabCount} open)`}
         title={`${info.tabCount} checkouts of ${info.label} — switch, show as tabs, or close`}
         onclick={(e) => openStackMenu(e, info)}
@@ -1853,9 +1852,7 @@
           class="gp-btn"
           data-size="sm"
           data-testid="repo-overflow"
-          aria-haspopup="menu"
-          aria-expanded={overflowOpen}
-          aria-controls="repo-overflow-menu"
+          {...disclosureTriggerAttrs({ open: overflowOpen, controls: "repo-overflow-menu", haspopup: "menu" })}
           aria-label="{overflowUnits.length} more {overflowUnits.length === 1 ? 'repository' : 'repositories'}"
           title="Repositories scrolled out of view"
           onclick={() => {
@@ -1906,9 +1903,7 @@
         type="button"
         title="Clone or open a recent repository"
         aria-label="Clone or open a recent repository"
-        aria-haspopup="menu"
-        aria-expanded={recentsOpen}
-        aria-controls="recent-repositories-menu"
+        {...disclosureTriggerAttrs({ open: recentsOpen, controls: "recent-repositories-menu", haspopup: "menu" })}
         onclick={() => {
           menu = null;
           recentsOpen = !recentsOpen;

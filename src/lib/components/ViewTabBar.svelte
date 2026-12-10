@@ -17,6 +17,7 @@
   import { liquidSelection } from "../ui/transitions";
   import { portal } from "../dom/portal";
   import { popover, popoverExit } from "../ui/popover";
+  import { disclosureTriggerAttrs } from "../ui/disclosure";
   import { LAYERS } from "../ui/layers";
   import ViewSectionTabs from "./ViewSectionTabs.svelte";
 
@@ -286,7 +287,7 @@
           type="button"
           data-view-button
           aria-current={active ? "page" : undefined}
-          aria-controls={active ? VIEW_PANE_ID : undefined}
+          {...disclosureTriggerAttrs({ open: active, controls: VIEW_PANE_ID, kind: "none" })}
           aria-describedby={guide ? tipGuideDescId(guideKey) : undefined}
           aria-label={flag ? `${formatViewTabLabel(item, conflictedCount)} — ${flag.reason}` : undefined}
           aria-haspopup={!active && hasSections ? "true" : undefined}

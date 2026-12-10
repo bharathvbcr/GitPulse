@@ -33,6 +33,7 @@
   import { portal } from "../dom/portal";
   import { LAYERS } from "../ui/layers";
   import { popover, popoverExit, restoreFocusTo } from "../ui/popover";
+  import { disclosureTriggerAttrs } from "../ui/disclosure";
   import { platformChord, shortcutTextLabel } from "../ui/platformCopy";
   import { DOCK_SECTIONS, dockSectionChordLabel, type DockSection, type DockStatus } from "../terminal/dockSections";
   import type { TabKind } from "../terminal/tabs";
@@ -325,8 +326,7 @@
         class="gp-chip shrink-0 cursor-pointer tabular-nums"
         data-tone="warn"
         data-testid="dock-session-limit"
-        aria-expanded={sessionListOpen}
-        aria-controls="terminal-session-list"
+        {...disclosureTriggerAttrs({ open: sessionListOpen, controls: "terminal-session-list" })}
         title="Every session slot is in use — show all sessions to close one, or raise the limit in Settings"
         onclick={onToggleSessionList}
       >{sessionCountLabel}</button>
@@ -429,8 +429,7 @@
       type="button"
       role="menuitem"
       class="gp-menu-item"
-      aria-expanded={sessionListOpen}
-      aria-controls="terminal-session-list"
+      {...disclosureTriggerAttrs({ open: sessionListOpen, controls: "terminal-session-list" })}
       data-testid="terminal-session-count"
       title="Sessions across repositories"
       onclick={() => runItem(onToggleSessionList)}

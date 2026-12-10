@@ -137,7 +137,7 @@ describe("BranchList header", () => {
     expect(header).not.toContain("onclick={() => void runCreateTag()}");
     const createPill = sourceButton(header, "Create branch");
     expect(createPill).toContain("onclick={toggleCreateMenu}");
-    expect(createPill).toContain('aria-haspopup="menu"');
+    expect(createPill).toContain('haspopup: "menu"');
     expect(createPill).toContain('title="Create branch"');
     expect(visibleLabel(createPill)).toBe("");
     expect(visibleLabel(sourceButton(rendered, "Create branch"))).toBe("");

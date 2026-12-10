@@ -213,7 +213,7 @@ describe("CommitComposer", () => {
     expect(segmentEnd).toBeGreaterThan(segmentStart);
     const segment = menuSource.slice(segmentStart, segmentEnd);
     expect(segment).toContain("onclick={toggle}");
-    expect(segment).toContain('aria-haspopup="dialog"');
+    expect(segment).toContain('haspopup: "dialog"');
     expect(segment).toContain('aria-label="Ask agent"');
     expect(segment).not.toMatch(/>\s*Ask agent\s*</i);
   });

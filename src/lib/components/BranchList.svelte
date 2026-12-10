@@ -36,6 +36,7 @@
   import { branchTooltip, tagTooltip } from "../branches/branchTooltip";
   import { interfaceStore } from "../stores/interfaceStore";
   import { LAYERS } from "../ui/layers";
+  import { disclosureTriggerAttrs } from "../ui/disclosure";
   import BranchHealthDot from "./BranchHealthDot.svelte";
   import ScrollCue from "./ScrollCue.svelte";
   import EmptyState from "./EmptyState.svelte";
@@ -1306,9 +1307,7 @@
         onclick={toggleCreateMenu}
         title="Create branch"
         aria-label="Create branch"
-        aria-haspopup="menu"
-        aria-expanded={createMenuOpen}
-        aria-controls="branch-create-menu"
+        {...disclosureTriggerAttrs({ open: createMenuOpen, controls: "branch-create-menu", haspopup: "menu" })}
         data-branch-create-trigger
         class={headerActionClass}
       >
