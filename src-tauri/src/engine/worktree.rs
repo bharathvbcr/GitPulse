@@ -1341,9 +1341,77 @@ mod status_cell {
         tick: u64,
     }
 
+    static TABLE: OnceLock<Mutex<Table>> = OnceLock::new();
+
     fn table() -> &'static Mutex<Table> {
-        static TABLE: OnceLock<Mutex<Table>> = OnceLock::new();
         TABLE.get_or_init(|| Mutex::new(Table::default()))
+    }
+
+    /// Evicts idle status cells (those not currently filling) and shrinks the
+    /// backing map capacity. Never initializes `TABLE` or blocks an active lock.
+    pub(super) fn trim_idle() -> usize {
+        let Some(table) = TABLE.get() else {
+            return 0;
+        };
+        let Ok(mut guard) = table.try_lock() else {
+            return 0;
+        };
+        let before = guard.cells.len();
+        guard
+            .cells
+            .retain(|_, (_, cell)| match cell.state.try_lock() {
+                Ok(state) => state.filling.is_some(),
+                Err(TryLockError::Poisoned(poisoned)) => poisoned.into_inner().filling.is_some(),
+                Err(TryLockError::WouldBlock) => true,
+            });
+        let evicted = before.saturating_sub(guard.cells.len());
+        guard.cells.shrink_to_fit();
+        evicted
+    }
+
+    #[cfg(test)]
+    pub(super) fn insert_test_cell(dir: &Path, filling: bool) {
+        let key = key_for(dir);
+        let cell = cell_for(&key);
+        let mut state = cell.state.lock().unwrap_or_else(PoisonError::into_inner);
+        if filling {
+            state.filling = Some(Arc::new(Fill {
+                started: Instant::now(),
+                deadline_bound: false,
+                result: OnceLock::new(),
+                vouch: Mutex::new(None),
+            }));
+        } else {
+            state.filling = None;
+            state.held = Some(Held {
+                read: PorcelainRead {
+                    bytes: Arc::from("M  foo.rs\n"),
+                    started: Instant::now(),
+                    led: true,
+                },
+                valid_at: Instant::now(),
+                vouch: None,
+            });
+        }
+    }
+
+    #[cfg(test)]
+    pub(super) fn has_cell(dir: &Path) -> bool {
+        let Some(table) = TABLE.get() else {
+            return false;
+        };
+        let key = key_for(dir);
+        table
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .cells
+            .contains_key(&key)
+    }
+
+    #[cfg(test)]
+    pub(super) fn clear_test_cell(dir: &Path) {
+        let key = key_for(dir);
+        forget(&key);
     }
 
     fn key_for(dir: &Path) -> Key {
@@ -2298,9 +2366,24 @@ fn shallow_token(repo: &Path) -> Option<(String, bool)> {
     }
 }
 
+static HEAD_DIVERGENCE_CACHE: OnceLock<Mutex<LruMap<DivergenceKey, HeadDivergence>>> =
+    OnceLock::new();
+
 fn head_divergence_cache() -> &'static Mutex<LruMap<DivergenceKey, HeadDivergence>> {
-    static CACHE: OnceLock<Mutex<LruMap<DivergenceKey, HeadDivergence>>> = OnceLock::new();
-    CACHE.get_or_init(|| Mutex::new(LruMap::new(HEAD_DIVERGENCE_CACHE_CAPACITY)))
+    HEAD_DIVERGENCE_CACHE.get_or_init(|| Mutex::new(LruMap::new(HEAD_DIVERGENCE_CACHE_CAPACITY)))
+}
+
+fn trim_idle_head_divergence() -> usize {
+    let Some(cache) = HEAD_DIVERGENCE_CACHE.get() else {
+        return 0;
+    };
+    let Ok(mut guard) = cache.try_lock() else {
+        return 0;
+    };
+    let evicted = guard.len();
+    guard.clear();
+    guard.shrink_to_fit();
+    evicted
 }
 
 /// What [`measure_head_divergence`] established.
@@ -3427,9 +3510,59 @@ mod diff_stamp {
         stored: Instant,
     }
 
+    static TABLE: OnceLock<Mutex<HashMap<PathBuf, Kept>>> = OnceLock::new();
+
     fn table() -> &'static Mutex<HashMap<PathBuf, Kept>> {
-        static TABLE: OnceLock<Mutex<HashMap<PathBuf, Kept>>> = OnceLock::new();
         TABLE.get_or_init(|| Mutex::new(HashMap::new()))
+    }
+
+    pub(super) fn trim_idle() -> usize {
+        let Some(table) = TABLE.get() else {
+            return 0;
+        };
+        let Ok(mut guard) = table.try_lock() else {
+            return 0;
+        };
+        let evicted = guard.len();
+        guard.clear();
+        guard.shrink_to_fit();
+        evicted
+    }
+
+    #[cfg(test)]
+    pub(super) fn insert_test_entry(dir: &Path) {
+        let key = key(dir);
+        let mut guard = table().lock().unwrap_or_else(PoisonError::into_inner);
+        guard.insert(
+            key,
+            Kept {
+                stamp: DiffStamp {
+                    head: "0".repeat(40),
+                    status: Arc::from(""),
+                    index: None,
+                    files: Vec::new(),
+                    config: Vec::new(),
+                },
+                stat: WorktreeDiffStat {
+                    files_changed: 0,
+                    insertions: 0,
+                    deletions: 0,
+                },
+                stored: Instant::now(),
+            },
+        );
+    }
+
+    #[cfg(test)]
+    pub(super) fn has_entry(dir: &Path) -> bool {
+        let Some(table) = TABLE.get() else {
+            return false;
+        };
+        let key = key(dir);
+        table
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .contains_key(&key)
     }
 
     fn key(dir: &Path) -> PathBuf {
@@ -19962,5 +20095,85 @@ mod scan_once_adversarial_tests {
             git_text(src, &["status", "--porcelain"]).unwrap(),
             src_porcelain
         );
+    }
+}
+
+/// Evicts cold worktree status cells, head-divergence answers, and diff-stat
+/// stamps when idle, returning the total number of entries removed.
+///
+/// Non-blocking (`OnceLock::get` + `try_lock`): never initializes unused
+/// tables, never stalls active callers, and preserves any `status_cell`
+/// currently being filled.
+pub fn trim_idle() -> usize {
+    status_cell::trim_idle() + trim_idle_head_divergence() + diff_stamp::trim_idle()
+}
+
+#[cfg(test)]
+mod idle_trim_tests {
+    use super::*;
+
+    #[test]
+    fn trim_idle_evicts_idle_caches_and_preserves_active_status_cells() {
+        let idle_dir = tempfile::tempdir().unwrap();
+        let active_dir = tempfile::tempdir().unwrap();
+        let diff_dir = tempfile::tempdir().unwrap();
+
+        status_cell::insert_test_cell(idle_dir.path(), false);
+        status_cell::insert_test_cell(active_dir.path(), true);
+        diff_stamp::insert_test_entry(diff_dir.path());
+
+        let div_key: DivergenceKey = (
+            idle_dir.path().to_path_buf(),
+            String::new(),
+            "a".repeat(40),
+            "b".repeat(40),
+        );
+        {
+            let mut cache = head_divergence_cache()
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            cache.insert(
+                div_key.clone(),
+                HeadDivergence {
+                    ahead: 1,
+                    behind: 2,
+                },
+            );
+        }
+
+        assert!(status_cell::has_cell(idle_dir.path()));
+        assert!(status_cell::has_cell(active_dir.path()));
+        assert!(diff_stamp::has_entry(diff_dir.path()));
+
+        let evicted = trim_idle();
+        assert!(
+            evicted >= 3,
+            "expected at least idle cell + divergence + diff_stamp evicted, got {evicted}"
+        );
+
+        assert!(
+            !status_cell::has_cell(idle_dir.path()),
+            "idle status cell must be evicted"
+        );
+        assert!(
+            status_cell::has_cell(active_dir.path()),
+            "active filling status cell must remain intact"
+        );
+        assert!(
+            !diff_stamp::has_entry(diff_dir.path()),
+            "diff_stamp entry must be evicted"
+        );
+        {
+            let cache = head_divergence_cache()
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            assert!(
+                !cache.contains_key(&div_key),
+                "head_divergence_cache entry must be evicted"
+            );
+        }
+
+        // Clean up the active test cell so it does not linger in the static table.
+        status_cell::clear_test_cell(active_dir.path());
     }
 }
