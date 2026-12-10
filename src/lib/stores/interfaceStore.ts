@@ -1,4 +1,6 @@
 import { writable } from "svelte/store";
+import { APP_VERSION } from "../diagnostics/diagnostics";
+import { isBetaVersion } from "../updates/version";
 import { createDeferredWrite, flushOnPageHide } from "../async/deferredWrite";
 import {
   clampTerminalFontSize,
@@ -735,7 +737,7 @@ const DEFAULTS: InterfacePrefs = {
   lastUpdateCheckAt: 0,
   offerCrashReports: true,
   dismissedUpdateVersion: "",
-  includeBetaUpdates: false,
+  includeBetaUpdates: isBetaVersion(APP_VERSION),
   autoRunCoverage: false,
   autoScanGithubAlerts: true,
   bellAsksForReader: false,
@@ -1016,8 +1018,9 @@ function readPrefs(): InterfacePrefs {
       checkForUpdates: parsed.checkForUpdates === true,
       // The one opt-out here: only an explicit `false` turns the offer off.
       offerCrashReports: parsed.offerCrashReports !== false,
-      // Same rule: only an explicit `true` puts a user on the beta channel.
-      includeBetaUpdates: parsed.includeBetaUpdates === true,
+      // Default to the beta channel on `-beta.N` builds when no stored boolean
+      // exists, while preserving an explicit `false` opt-out (and `true` opt-in).
+      includeBetaUpdates: bool(parsed.includeBetaUpdates, DEFAULTS.includeBetaUpdates),
       // Same rule, and it matters more here: this one runs the repository's
       // test suites and writes files into the working tree.
       autoRunCoverage: parsed.autoRunCoverage === true,
