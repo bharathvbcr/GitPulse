@@ -8,6 +8,7 @@ vi.mock("../ipc/invoke", () => ({
 import {
   formatPayloadBytes,
   getMcpInspectorRecent,
+  getMcpInspectorStats,
   parseHighlightedSnippet,
   searchTranscriptFts,
 } from "./searchInspector";
@@ -43,5 +44,20 @@ describe("insights/searchInspector — FTS5 search & MCP inspector IPCs", () => 
       toolFilter: "devmap_impact",
       limit: 50,
     });
+
+    invokeMock.mockResolvedValueOnce({
+      total_recorded: 0,
+      retained: 0,
+      error_count: 0,
+      deadline_expired_count: 0,
+      walk_incomplete_count: 0,
+      truncated_count: 0,
+      avg_latency_ms: 0,
+      p95_latency_ms: 0,
+      total_payload_bytes: 0,
+      by_tool: {},
+    });
+    await getMcpInspectorStats();
+    expect(invokeMock).toHaveBeenLastCalledWith("cmd_mcp_inspector_stats");
   });
 });
