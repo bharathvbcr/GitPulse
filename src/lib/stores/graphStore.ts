@@ -88,6 +88,30 @@ export interface GraphDiffPayload {
   total_deletions: number;
 }
 
+export interface CommitGraphBundleRequest {
+  maxCommits: number;
+  query: string | null;
+  revision: string | null;
+  skip: number | null;
+  refScope: RefScope;
+  knownToken: string | null;
+}
+
+export interface PreparedGraphLoad {
+  repoPath: string;
+  token: number;
+  controller: AbortController;
+  olderLoad: AbortController | undefined;
+  query: string;
+  revision: string | null;
+  refScope: RefScope;
+  max: number;
+  refining: boolean;
+  knownToken: string | null;
+  opts: { forceLimit?: number; refScope?: RefScope; withoutToken?: boolean };
+  request: CommitGraphBundleRequest;
+}
+
 function coerceCount(value: unknown): number {
   return typeof value === "number" && Number.isFinite(value) && value > 0
     ? value
@@ -775,6 +799,197 @@ export function createGraphStore(
     }
   }
 
+  async function applyGraphPayload(
+    prepared: PreparedGraphLoad,
+    payload: CommitGraphPayload,
+  ): Promise<void> {
+    const { repoPath, token, query, revision, refScope, max, knownToken, opts } = prepared;
+    if (!isCurrent(repoPath, token)) return;
+    decodeCounters.answers += 1;
+    decodeCounters.rowsDecoded += payload.rows?.length ?? 0;
+    decodeCounters.refsDecoded += payload.refs?.length ?? 0;
+    if (payload.unchanged === true) decodeCounters.unchanged += 1;
+    else if (payload.window_unchanged === true) decodeCounters.refsOnly += 1;
+    else decodeCounters.full += 1;
+
+    const warningList = payload.warnings ?? [];
+    const warningSignature = warningList.join("\u0001");
+    if (warningSignature === "") {
+      warnedSignatures.delete(repoPath);
+    } else if (warnedSignatures.get(repoPath) !== warningSignature) {
+      warnedSignatures.set(repoPath, warningSignature);
+      for (const w of warningList) {
+        reportFailure("graph", `${repoPath}: ${w}`);
+      }
+    }
+
+    const previous = cache.get(repoPath);
+    if (payload.window_unchanged === true) {
+      if (
+        knownToken !== null &&
+        previous !== undefined &&
+        previous.graphToken === knownToken &&
+        previous.query === query &&
+        previous.revision === revision &&
+        previous.refScope === refScope &&
+        previous.maxCommits === max
+      ) {
+        const refs = payload.refs ?? [];
+        const notices = payload.notices ?? [];
+        previous.refs = refs;
+        previous.headId = payload.head_id;
+        previous.notices = notices;
+        previous.warnings = payload.warnings ?? [];
+        previous.graphToken = payload.graph_token ?? null;
+        touch(repoPath, previous);
+        previous.signature = graphSignatureFrom(
+          {
+            head_id: payload.head_id,
+            refs,
+            has_more: previous.hasMore,
+            notices,
+            mainline_id: previous.mainlineId,
+            mainline_name: previous.mainlineName,
+          },
+          previous.rowsSignature,
+        );
+        if (visiblePath === repoPath) {
+          update((s) => ({
+            ...s,
+            refs,
+            headId: payload.head_id,
+            notices,
+            warnings: previous.warnings,
+            isLoading: false,
+            error: null,
+            errorRequest: null,
+          }));
+        }
+        return;
+      }
+      return api.loadGraph(repoPath, query, revision, { ...opts, withoutToken: true });
+    }
+    if (payload.unchanged === true) {
+      if (
+        knownToken !== null &&
+        payload.graph_token === knownToken &&
+        previous !== undefined &&
+        previous.graphToken === knownToken &&
+        previous.query === query &&
+        previous.revision === revision &&
+        previous.refScope === refScope &&
+        previous.maxCommits === max
+      ) {
+        settleVisible(repoPath);
+        return;
+      }
+      return api.loadGraph(repoPath, query, revision, { ...opts, withoutToken: true });
+    }
+
+    const rowsSignature = graphRowsSignature(payload.rows);
+    const signature = graphSignatureFrom(payload, rowsSignature);
+    if (
+      previous &&
+      previous.query === query &&
+      previous.revision === revision &&
+      previous.refScope === refScope &&
+      previous.maxCommits === max &&
+      previous.signature === signature
+    ) {
+      previous.graphToken = payload.graph_token ?? null;
+      settleVisible(repoPath);
+      return;
+    }
+
+    const keepId = previous?.selectedCommit?.id ?? shed.get(repoPath)?.selectedCommitId ?? undefined;
+    const kept = keepId ? payload.rows.find((row) => row.id === keepId) : undefined;
+    const offGraph =
+      previous?.selectedCommit &&
+      (pinned.get(repoPath) === previous.selectedCommit.id ||
+        !previous.rows.some((row) => row.id === previous.selectedCommit?.id))
+        ? previous.selectedCommit
+        : undefined;
+    const selectedCommit =
+      kept ?? offGraph ?? (payload.rows.length > 0 ? (payload.rows[0] ?? null) : null);
+    if (selectedCommit?.id !== pinned.get(repoPath)) pinned.delete(repoPath);
+    const keepDetails =
+      previous &&
+      selectedCommit &&
+      previous.selectedCommitDetails?.id === selectedCommit.id
+        ? previous.selectedCommitDetails
+        : null;
+    const next: CachedGraph = {
+      rows: payload.rows,
+      commits: payload.rows,
+      refs: payload.refs ?? [],
+      headId: payload.head_id,
+      selectedCommit,
+      selectedCommitDetails: keepDetails,
+      selectedCommitDetailsStatus: keepDetails ? "ready" : "idle",
+      selectedCommitDetailsError: null,
+      query,
+      revision,
+      refScope,
+      maxCommits: max,
+      hasMore: payload.has_more === true,
+      warnings: payload.warnings ?? [],
+      notices: payload.notices ?? [],
+      mainlineId: payload.mainline_id ?? null,
+      mainlineName: payload.mainline_name ?? null,
+      signature,
+      rowsSignature,
+      graphToken: payload.graph_token ?? null,
+    };
+    shed.delete(repoPath);
+    touch(repoPath, next);
+    trim();
+    if (visiblePath === repoPath) {
+      update((s) => ({
+        ...s,
+        rows: next.rows,
+        commits: next.commits,
+        refs: next.refs,
+        headId: next.headId,
+        selectedCommit: next.selectedCommit,
+        selectedCommitDetails: next.selectedCommitDetails,
+        selectedCommitDetailsStatus: next.selectedCommitDetailsStatus,
+        selectedCommitDetailsError: next.selectedCommitDetailsError,
+        maxCommits: max,
+        hasMore: next.hasMore,
+        warnings: next.warnings,
+        notices: next.notices,
+        mainlineId: next.mainlineId,
+        mainlineName: next.mainlineName,
+        error: null,
+        errorRequest: null,
+        isLoading: false,
+        visiblePath: repoPath,
+      }));
+    }
+
+    if (selectedCommit) {
+      await fetchDetails(repoPath, token, selectedCommit.id);
+    }
+  }
+
+  function applyGraphError(prepared: PreparedGraphLoad, err: unknown): void {
+    const { repoPath, token, max, refining } = prepared;
+    if (!isCurrent(repoPath, token)) return;
+    if (visiblePath !== repoPath) {
+      reportFailure("graph-load", `graph load failed for ${repoPath}: ${formatErrorRaw(err)}`);
+    }
+    if (visiblePath === repoPath) {
+      update((s) => ({
+        ...s,
+        isLoading: false,
+        hasMore: s.hasMore,
+        error: formatError(err),
+        errorRequest: { limit: max, refining },
+        visiblePath: repoPath,
+      }));
+    }
+  }
+
   const api = {
     subscribe,
     showRepo: (path: string | null) => {
@@ -878,30 +1093,25 @@ export function createGraphStore(
       }
     },
     /**
-     * Requests one page of history. The per-repository page size persists in
-     * the cache, so "load more" raises it and reloads rather than stitching
-     * two independently-solved lane graphs together.
+     * Prepares a commit-graph request to be bundled inside
+     * `cmd_refresh_repo_bundle` while keeping the exact generation token,
+     * `AbortController`, and `knownToken` semantics as `loadGraph`.
      */
-    loadGraph: async (
+    prepareBundleLoad: (
       repoPath: string,
       query = "",
       revision: string | null = null,
-      opts: { forceLimit?: number; refScope?: RefScope; withoutToken?: boolean } = {}
-    ): Promise<void> => {
-      if (!repoPath) return;
-      query = normalizeGraphQuery(query);
+      opts: { forceLimit?: number; refScope?: RefScope; withoutToken?: boolean } = {},
+    ): PreparedGraphLoad | null => {
+      if (!repoPath) return null;
+      const normalizedQuery = normalizeGraphQuery(query);
       const token = bump(repoPath);
       const max = opts.forceLimit ?? limitFor(repoPath);
-      // Stale-while-revalidate: a background reload of the SAME view must
-      // not flash the progress bar over the cached rows. A blank slate, or
-      // rows that answer a different query or branch than the one asked
-      // for, shows the loading state: the user just typed a filter and
-      // must see it working, not a silent row swap half a second later.
       const refScope = refScopeOf(opts.refScope);
       const cached = cache.get(repoPath);
       const refining =
         cached !== undefined &&
-        (cached.query !== query ||
+        (cached.query !== normalizedQuery ||
           cached.revision !== revision ||
           cached.refScope !== refScope);
       if ((!cached || refining) && visiblePath === repoPath) {
@@ -916,9 +1126,6 @@ export function createGraphStore(
       const controller = new AbortController();
       const olderLoad = loads.get(repoPath);
       loads.set(repoPath, controller);
-      // The token vouches for the page held, so it is offered only for a
-      // reload of that very page: same query, branch, scope and window. A
-      // "load more" raises the window and so never sends one.
       const knownToken =
         !opts.withoutToken &&
         cached !== undefined &&
@@ -927,283 +1134,79 @@ export function createGraphStore(
         !revision
           ? cached.graphToken
           : null;
+      return {
+        repoPath,
+        token,
+        controller,
+        olderLoad,
+        query: normalizedQuery,
+        revision,
+        refScope,
+        max,
+        refining,
+        knownToken,
+        opts,
+        request: {
+          maxCommits: max,
+          query: normalizedQuery || null,
+          revision: revision || null,
+          skip: null,
+          refScope,
+          knownToken,
+        },
+      };
+    },
+    /**
+     * Applies a commit-graph result returned inside `cmd_refresh_repo_bundle`.
+     */
+    applyBundleResult: async (
+      prepared: PreparedGraphLoad,
+      outcome: { Ok: CommitGraphPayload } | { Err: unknown },
+    ): Promise<void> => {
+      if ("Ok" in outcome) {
+        await applyGraphPayload(prepared, outcome.Ok);
+      } else {
+        applyGraphError(prepared, outcome.Err);
+      }
+    },
+    /**
+     * Requests one page of history. The per-repository page size persists in
+     * the cache, so "load more" raises it and reloads rather than stitching
+     * two independently-solved lane graphs together.
+     */
+    loadGraph: async (
+      repoPath: string,
+      query = "",
+      revision: string | null = null,
+      opts: { forceLimit?: number; refScope?: RefScope; withoutToken?: boolean } = {}
+    ): Promise<void> => {
+      const prepared = api.prepareBundleLoad(repoPath, query, revision, opts);
+      if (!prepared) return;
       try {
         let pending: Promise<CommitGraphPayload>;
         try {
           pending = invokeFn<CommitGraphPayload>(
             "cmd_get_commit_graph",
             {
-              repoPath,
-              maxCommits: max,
-              query: query || null,
-              revision: revision || null,
-              refScope,
-              knownToken,
+              repoPath: prepared.repoPath,
+              maxCommits: prepared.max,
+              query: prepared.request.query,
+              revision: prepared.request.revision,
+              refScope: prepared.refScope,
+              knownToken: prepared.knownToken,
             },
-            { signal: controller.signal },
+            { signal: prepared.controller.signal },
           );
         } finally {
           // After the newer read is issued, never before: a newer load of the
           // same request joins the older read, and the older one is stopped
           // only when nobody else waits for it.
-          olderLoad?.abort();
+          prepared.olderLoad?.abort();
         }
         const payload = await pending;
-        if (!isCurrent(repoPath, token)) return;
-        decodeCounters.answers += 1;
-        decodeCounters.rowsDecoded += payload.rows?.length ?? 0;
-        decodeCounters.refsDecoded += payload.refs?.length ?? 0;
-        if (payload.unchanged === true) decodeCounters.unchanged += 1;
-        else if (payload.window_unchanged === true) decodeCounters.refsOnly += 1;
-        else decodeCounters.full += 1;
-
-        // Assembly warnings ride along with an otherwise-good payload: each
-        // one marks a degraded facet (the HEAD marker, ref labels) that would
-        // otherwise render as if it were honestly empty.
-        //
-        // `payload.notices` is deliberately NOT here. A notice is a true
-        // statement about the repository — "36 commits live in refs/cmux and
-        // this scope does not draw them" — and the backend keeps it in its own
-        // list precisely so the client cannot file it as a fault again. It
-        // used to go through this path, so a workspace of agent-driven
-        // repositories wrote the same correct sentence into the crash log on
-        // every launch, and once per new checkpoint commit besides (the
-        // dedupe key below embeds the count, so 36 → 37 is a fresh entry).
-        // It renders next to the graph instead; see `HistoryView`.
-        //
-        // Handled BEFORE the identical-payload short-circuit below. Warnings
-        // are not part of the rendered-history signature, so a degradation
-        // that appears while the rows stay the same — a ref listing that
-        // starts failing, a namespace that starts hiding commits — returned
-        // early and was never reported at all. Whether history changed and
-        // whether the load degraded are two different questions.
-        //
-        // Logged when the SET changes: a warning that is still true is not
-        // news, the watcher reloads on every settled write, and re-logging
-        // the same pair every few seconds is how a ring buffer loses the
-        // entry that mattered. The live set still rides in `state.warnings`.
-        const warningList = payload.warnings ?? [];
-        const warningSignature = warningList.join("\u0001");
-        if (warningSignature === "") {
-          warnedSignatures.delete(repoPath);
-        } else if (warnedSignatures.get(repoPath) !== warningSignature) {
-          warnedSignatures.set(repoPath, warningSignature);
-          for (const w of warningList) {
-            // Named by repository, like graph-details and graph-load below.
-            // The ring coalesces by fingerprint and deliberately keeps
-            // repository names discriminating, so an unattributed warning
-            // folds two repositories' problems into one entry with a count —
-            // which is exactly the case a workspace of several repos hits.
-            reportFailure("graph", `${repoPath}: ${w}`);
-          }
-        }
-
-        const previous = cache.get(repoPath);
-        if (payload.window_unchanged === true) {
-          // The walk returned the window held, and a ref moved: keep the rows
-          // (and their identity, so canvas caches survive) and take the refs.
-          // Guarded as the unchanged answer is, against the token offered.
-          if (
-            knownToken !== null &&
-            previous !== undefined &&
-            previous.graphToken === knownToken &&
-            previous.query === query &&
-            previous.revision === revision &&
-            previous.refScope === refScope &&
-            previous.maxCommits === max
-          ) {
-            const refs = payload.refs ?? [];
-            const notices = payload.notices ?? [];
-            previous.refs = refs;
-            previous.headId = payload.head_id;
-            previous.notices = notices;
-            previous.warnings = payload.warnings ?? [];
-            // Without a token of its own the answer leaves none: the held one
-            // was issued for the refs before this move, and the refs now
-            // drawn are not the ones it vouches for. Keeping it would let a
-            // later reload whose fingerprint returned to the old one be
-            // answered unchanged while these refs stayed on screen.
-            previous.graphToken = payload.graph_token ?? null;
-            touch(repoPath, previous);
-            previous.signature = graphSignatureFrom(
-              {
-                head_id: payload.head_id,
-                refs,
-                has_more: previous.hasMore,
-                notices,
-                mainline_id: previous.mainlineId,
-                mainline_name: previous.mainlineName,
-              },
-              previous.rowsSignature
-            );
-            if (visiblePath === repoPath) {
-              update((s) => ({
-                ...s,
-                refs,
-                headId: payload.head_id,
-                notices,
-                warnings: previous.warnings,
-                isLoading: false,
-                error: null,
-                errorRequest: null,
-              }));
-            }
-            return;
-          }
-          return api.loadGraph(repoPath, query, revision, { ...opts, withoutToken: true });
-        }
-        if (payload.unchanged === true) {
-          // The token named the page held: nothing to decode, hash or swap.
-          // Only trusted while the entry it was issued for is still the one
-          // cached; if that moved while the call was in flight, ask again for
-          // the whole page rather than keep rows that answer another view.
-          if (
-            knownToken !== null &&
-            payload.graph_token === knownToken &&
-            previous !== undefined &&
-            previous.graphToken === knownToken &&
-            previous.query === query &&
-            previous.revision === revision &&
-            previous.refScope === refScope &&
-            previous.maxCommits === max
-          ) {
-            settleVisible(repoPath);
-            return;
-          }
-          return api.loadGraph(repoPath, query, revision, { ...opts, withoutToken: true });
-        }
-        // One walk over the payload per reload: the cached side was hashed
-        // when it was stored, and the new entry keeps this one.
-        const rowsSignature = graphRowsSignature(payload.rows);
-        const signature = graphSignatureFrom(payload, rowsSignature);
-        if (
-          previous &&
-          previous.query === query &&
-          previous.revision === revision &&
-          previous.refScope === refScope &&
-          previous.maxCommits === max &&
-          previous.signature === signature
-        ) {
-          // Identical reload: retire the flag, keep every array identity so
-          // downstream caches (canvas strips) survive untouched. The state
-          // moved without moving the page, so the token is the new one.
-          previous.graphToken = payload.graph_token ?? null;
-          settleVisible(repoPath);
-          return;
-        }
-
-        const keepId = previous?.selectedCommit?.id ?? shed.get(repoPath)?.selectedCommitId ?? undefined;
-        const kept = keepId ? payload.rows.find((row) => row.id === keepId) : undefined;
-        // A selection the previous rows did not draw either was chosen by id
-        // (a reflog entry a reset orphaned): the walk was never going to hold
-        // it, so a reload keeps it rather than swapping in the newest row. A
-        // drawn selection a filter dropped still falls back, as before.
-        // A selection pinned by HEAD moves or Suspects is kept the same way,
-        // drawn or not: that list still highlights it.
-        const offGraph =
-          previous?.selectedCommit &&
-          (pinned.get(repoPath) === previous.selectedCommit.id ||
-            !previous.rows.some((row) => row.id === previous.selectedCommit?.id))
-            ? previous.selectedCommit
-            : undefined;
-        const selectedCommit =
-          kept ?? offGraph ?? (payload.rows.length > 0 ? (payload.rows[0] ?? null) : null);
-        if (selectedCommit?.id !== pinned.get(repoPath)) pinned.delete(repoPath);
-        const keepDetails =
-          previous &&
-          selectedCommit &&
-          previous.selectedCommitDetails?.id === selectedCommit.id
-            ? previous.selectedCommitDetails
-            : null;
-        const next: CachedGraph = {
-          rows: payload.rows,
-          commits: payload.rows,
-          refs: payload.refs ?? [],
-          headId: payload.head_id,
-          selectedCommit,
-          selectedCommitDetails: keepDetails,
-          selectedCommitDetailsStatus: keepDetails ? "ready" : "idle",
-          selectedCommitDetailsError: null,
-          query,
-          revision,
-          refScope,
-          maxCommits: max,
-          hasMore: payload.has_more === true,
-          warnings: payload.warnings ?? [],
-          notices: payload.notices ?? [],
-          mainlineId: payload.mainline_id ?? null,
-          mainlineName: payload.mainline_name ?? null,
-          signature,
-          rowsSignature,
-          graphToken: payload.graph_token ?? null,
-        };
-        shed.delete(repoPath);
-        touch(repoPath, next);
-        trim();
-        if (visiblePath === repoPath) {
-          update((s) => ({
-            ...s,
-            rows: next.rows,
-            commits: next.commits,
-            refs: next.refs,
-            headId: next.headId,
-            selectedCommit: next.selectedCommit,
-            selectedCommitDetails: next.selectedCommitDetails,
-            selectedCommitDetailsStatus: next.selectedCommitDetailsStatus,
-            selectedCommitDetailsError: next.selectedCommitDetailsError,
-            maxCommits: max,
-            hasMore: next.hasMore,
-            warnings: next.warnings,
-            notices: next.notices,
-            mainlineId: next.mainlineId,
-            mainlineName: next.mainlineName,
-            error: null,
-            errorRequest: null,
-            isLoading: false,
-            visiblePath: repoPath,
-          }));
-        }
-        // No console.warn for `next.warnings` here, deliberately. Backend read
-        // failures already reach diagnostics above, via reportFailure("graph").
-        // That path replaced this console loop but landed beside it instead of
-        // removing it, so every warning was recorded TWICE — once as "graph",
-        // once as "console" (the global console patch records both severities)
-        // — and the console copy re-fired on every load rather than only when
-        // the warning set changed. Two entries per warning, one of them
-        // repeating, is precisely how the ring loses the entry that mattered,
-        // which is the thing the dedupe above exists to prevent. Failures that
-        // are not warnings keep their own breadcrumbs: see graph-details and
-        // graph-load below.
-
-        if (selectedCommit) {
-          await fetchDetails(repoPath, token, selectedCommit.id);
-        }
+        await applyGraphPayload(prepared, payload);
       } catch (err: unknown) {
-        if (!isCurrent(repoPath, token)) return;
-        // A failed load is reported, not laundered into an empty graph: the
-        // last good cache stays intact so switching tabs serves real history.
-        // A background load has no pane to raise an error banner, so leave a
-        // diagnostics breadcrumb — an invisible failure used to vanish with
-        // no trace at all. Visible failures keep their banner as the one
-        // breadcrumb; double-reporting them would only duplicate it.
-        if (visiblePath !== repoPath) {
-          reportFailure("graph-load", `graph load failed for ${repoPath}: ${formatErrorRaw(err)}`);
-        }
-        if (visiblePath === repoPath) {
-          update((s) => ({
-            ...s,
-            isLoading: false,
-            // A failed load says nothing about whether older history exists:
-            // keep what the last good page reported, so "Load older history"
-            // does not vanish because one reload timed out.
-            hasMore: s.hasMore,
-            error: formatError(err),
-            // Retry repeats THIS request (its page size, and whether the
-            // rows on screen belong to a different filter).
-            errorRequest: { limit: max, refining },
-            visiblePath: repoPath,
-          }));
-        }
+        applyGraphError(prepared, err);
       }
     },
     /** Raises the page ceiling for a repository and reloads. */

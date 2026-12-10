@@ -1,3 +1,4 @@
+import { DEFAULT_FAN_OUT, mapItems } from "../async/pool";
 import { get } from "svelte/store";
 import type { createCommitDraftStore } from "../stores/commitDraftStore";
 import type { InvokeFn } from "../stores/graphStore";
@@ -110,11 +111,23 @@ export interface TabActionsDeps {
     | "unwatch"
     | "refreshOwedFor"
     | "onActivated"
-  >;
+  > &
+    Partial<
+      Pick<
+        ReturnType<typeof createWatchCoordinator>,
+        "watchScopeArg" | "applyWatchOutcome" | "runAdmittedWatch"
+      >
+    >;
   hydration: Pick<
     ReturnType<typeof createHydrationController>,
     "resolvePath" | "resolvedFields" | "snapshotIsFresh" | "hydrate"
-  > & Partial<Pick<ReturnType<typeof createHydrationController>, "cancelStatus">>;
+  > &
+    Partial<
+      Pick<
+        ReturnType<typeof createHydrationController>,
+        "cancelStatus" | "resolvePathsBatch" | "openOrActivate"
+      >
+    >;
   statusPoller: Pick<
     ReturnType<typeof createStatusPoller>,
     "ensure" | "stop" | "rearm" | "resetDuration"
@@ -163,6 +176,39 @@ export function createTabActions(deps: TabActionsDeps) {
     statusPoller,
   } = deps;
   const { familyUnknown } = sessionBook;
+  let restoreEpoch = 0;
+
+  async function runCompositeOpenOrActivate(
+    id: string,
+    path: string,
+    generation: number,
+    opts: {
+      foreground: boolean;
+      noteActivated: boolean;
+      includeSnapshot: boolean;
+    },
+  ): Promise<void> {
+    if (watchCoordinator.runAdmittedWatch && hydration.openOrActivate) {
+      await watchCoordinator.runAdmittedWatch(id, opts.foreground, async (admitted) => {
+        await hydration.openOrActivate!(id, path, generation, {
+          registerWatch: admitted,
+          watchScope: watchCoordinator.watchScopeArg?.(),
+          noteActivated: opts.noteActivated,
+          includeSnapshot: opts.includeSnapshot,
+          onWatchOutcome: (outcome) =>
+            watchCoordinator.applyWatchOutcome?.(id, outcome),
+        });
+      });
+      return;
+    }
+    if (opts.noteActivated && opts.foreground) {
+      await watchCoordinator.noteTabActivated(path);
+    }
+    await watchCoordinator.acquireWatch(id, path, opts.foreground);
+    if (opts.includeSnapshot) {
+      await hydration.hydrate(id, path, generation);
+    }
+  }
   const askConfirmFn = deps.askConfirm ?? defaultAskConfirm;
   const requestTrustFn = deps.requestRepositoryTrust ?? defaultRequestTrust;
   const forgetRepositoryFn =
@@ -330,12 +376,14 @@ export function createTabActions(deps: TabActionsDeps) {
       deps.revealGraph(activation);
     }
     deps.publish();
-    await watchCoordinator.acquireWatch(id, path, onScreen);
     if (onScreen) {
       watchCoordinator.onActivated(path);
-      await watchCoordinator.noteTabActivated(path);
     }
-    await hydration.hydrate(id, path, activation.generation);
+    await runCompositeOpenOrActivate(id, path, activation.generation, {
+      foreground: onScreen,
+      noteActivated: onScreen,
+      includeSnapshot: true,
+    });
     const after = deps.getInternal().sessions[id];
     if (after && after.generation === activation.generation && !after.trustRequired) {
       statusPoller.ensure();
@@ -356,6 +404,9 @@ export function createTabActions(deps: TabActionsDeps) {
       keepEpoch?: boolean;
       skipHydrate?: boolean;
       deferTrust?: boolean;
+      preResolved?:
+        | { ok: true; value: ResolvedRepo }
+        | { ok: false; error: unknown };
       restore?: {
         viewTab?: ViewTab;
         viewSections?: Record<string, string>;
@@ -372,7 +423,15 @@ export function createTabActions(deps: TabActionsDeps) {
     let resolved: ResolvedRepo | null = null;
     let deferredTrustMessage: string | null = null;
     try {
-      resolved = await hydration.resolvePath(rawPath);
+      if (extras.preResolved) {
+        if (extras.preResolved.ok) {
+          resolved = extras.preResolved.value;
+        } else {
+          throw extras.preResolved.error;
+        }
+      } else {
+        resolved = await hydration.resolvePath(rawPath);
+      }
     } catch (err: unknown) {
       const message = describeError(err, "repo");
       const refused = repositoryTrustRefused(err);
@@ -523,11 +582,11 @@ export function createTabActions(deps: TabActionsDeps) {
     deps.publish();
     if (!resolved) return true;
     if (extras.skipHydrate && !shouldPresent) return true;
-    await watchCoordinator.acquireWatch(opened.id, path, shouldPresent);
-    if (shouldPresent && !extras.keepEpoch) {
-      await watchCoordinator.noteTabActivated(path);
-    }
-    await hydration.hydrate(opened.id, path, session.generation);
+    await runCompositeOpenOrActivate(opened.id, path, session.generation, {
+      foreground: shouldPresent,
+      noteActivated: shouldPresent && !extras.keepEpoch,
+      includeSnapshot: true,
+    });
     const latest = deps.getInternal().sessions[opened.id];
     if (
       shouldPresent &&
@@ -595,15 +654,16 @@ export function createTabActions(deps: TabActionsDeps) {
     watchCoordinator.onActivated(session.path);
     statusPoller.resetDuration();
     statusPoller.rearm();
-    if (!extras.force) await watchCoordinator.noteTabActivated(session.path);
-    await watchCoordinator.acquireWatch(id, session.path, true);
-    if (
+    const needSnapshot = Boolean(
       extras.force ||
-      refreshOwed ||
-      !hydration.snapshotIsFresh(id, activation.generation)
-    ) {
-      await hydration.hydrate(id, session.path, activation.generation);
-    }
+        refreshOwed ||
+        !hydration.snapshotIsFresh(id, activation.generation),
+    );
+    await runCompositeOpenOrActivate(id, session.path, activation.generation, {
+      foreground: true,
+      noteActivated: !extras.force,
+      includeSnapshot: needSnapshot,
+    });
     statusPoller.ensure();
     deps.flushPersist();
   }
@@ -992,15 +1052,29 @@ export function createTabActions(deps: TabActionsDeps) {
           await activateTab(id, { force: true });
         };
 
+        const currentRestore = ++restoreEpoch;
+        const batchResolved =
+          ordered.length > 0 && hydration.resolvePathsBatch
+            ? await hydration.resolvePathsBatch(ordered.map((tab) => tab.path))
+            : null;
+
         const releasePublish = deps.holdPublish();
         try {
-          for (const tab of ordered) {
+          for (let i = 0; i < ordered.length; i += 1) {
+            const tab = ordered[i]!;
+            const entry = batchResolved?.[i];
+            const preResolved = entry
+              ? "Ok" in entry
+                ? ({ ok: true, value: entry.Ok } as const)
+                : ({ ok: false, error: entry.Err } as const)
+              : undefined;
             await openRepo(tab.path, {
               allowBroken: true,
               deferTrust: true,
               keepEpoch: true,
               activate: false,
               skipHydrate: true,
+              preResolved,
               pinned: tab.pinned,
               group: tab.group ?? null,
               ...(tab.color ? { color: tab.color } : {}),
@@ -1083,24 +1157,36 @@ export function createTabActions(deps: TabActionsDeps) {
         } finally {
           releaseParking();
         }
-        for (const id of toRead) {
-          const session = deps.getInternal().sessions[id];
-          if (
-            !session ||
-            session.hasHydrated ||
-            session.error ||
-            session.trustRequired
-          ) {
-            continue;
-          }
-          await watchCoordinator.acquireWatch(id, session.path, false);
-          if (watchCoordinator.hasWatch(id)) {
-            await hydration.hydrate(id, session.path, session.generation);
-          } else {
-            deps.applyToSession(id, session.generation, { isLoading: false });
-          }
-        }
         statusPoller.ensure();
+        if (toRead.length > 0) {
+          // Warm admitted background tabs asynchronously so `runBootSequence`
+          // proceeds to `open-pending`, `recent-menu`, and `repo-changed-listen`
+          // without stalling on background repositories.
+          void mapItems(toRead, DEFAULT_FAN_OUT, async (id) => {
+            if (restoreEpoch !== currentRestore) return;
+            const session = deps.getInternal().sessions[id];
+            if (
+              !session ||
+              session.hasHydrated ||
+              session.error ||
+              session.trustRequired
+            ) {
+              return;
+            }
+            if (!watchCoordinator.hasWatch(id)) {
+              deps.applyToSession(id, session.generation, { isLoading: false });
+              return;
+            }
+            await runCompositeOpenOrActivate(id, session.path, session.generation, {
+              foreground: false,
+              noteActivated: false,
+              includeSnapshot: true,
+            });
+            if (!watchCoordinator.hasWatch(id)) {
+              deps.applyToSession(id, session.generation, { isLoading: false });
+            }
+          });
+        }
       } finally {
         resumePersist();
       }

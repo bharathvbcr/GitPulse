@@ -221,6 +221,7 @@ export const CONTRACTS = Object.freeze([
   { label: "fleet-metrics", rustPath: rust("ledger", "mod.rs"), tsPath: ts("fleet", "types.ts"), structs: ["FleetMetrics", "FleetMetricsInput", "FleetLanguageStat"] },
   { label: "languages", rustPath: rust("engine", "git_reader.rs"), tsPath: ts("language", "barStats.ts"), structs: ["LanguageStatsReport", "RepoLanguageStat"] },
   { label: "repo", rustPath: rust("engine", "git_cli.rs"), tsPath: ts("repos", "storeTypes.ts"), structs: ["ResolvedRepo"] },
+  { label: "repo-batch", rustPath: rust("commands", "repo.rs"), tsPath: ts("repos", "hydration.ts"), structs: ["RepoMetadataBundle", "RepoSnapshotBundle", "OpenOrActivateRepoPayload", "RefreshRepoBundlePayload"] },
   // On-device drafting availability. The tagged `state` union is what keeps an
   // ineligible Mac, a switched-off setting and a bridge-less build apart, so a
   // drift here would collapse three different answers into one message.

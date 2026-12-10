@@ -46,6 +46,8 @@ export const CANCELLABLE_READ_COMMANDS: ReadonlySet<string> = new Set([
   "cmd_get_commit_file_diff",
   "cmd_get_range_diff",
   "cmd_get_compare_diff",
+  "cmd_open_or_activate_repo",
+  "cmd_refresh_repo_bundle",
 ]);
 
 /**
@@ -75,4 +77,5 @@ export const SHARED_READ_COMMANDS: ReadonlySet<string> = new Set([
   // The history rail's hover card: `git log --no-walk`, pure reads.
   "cmd_get_commit_notes",
   "cmd_get_commit_bodies",
+  "cmd_refresh_repo_bundle",
 ]);

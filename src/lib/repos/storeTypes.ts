@@ -1,7 +1,11 @@
 import { type PolicyVerdict } from "../stores/harnessStore";
 import { type BranchInfo, type TagInfo } from "../branches/types";
 import { type FilterState } from "../stores/filterStore";
-import type { InvokeFn } from "../stores/graphStore";
+import type {
+  CommitGraphPayload,
+  InvokeFn,
+  PreparedGraphLoad,
+} from "../stores/graphStore";
 import { type WorkspaceTabs } from "./tabModel";
 import { type StorageLike, type ViewTab } from "./persist";
 import { type GroupColor, type TabColor } from "./tabColors";
@@ -471,6 +475,15 @@ export interface RepoStoreDeps {
       revision?: string | null,
     ): Promise<void>;
     evict(path: string): void;
+    prepareBundleLoad?(
+      path: string,
+      query?: string,
+      revision?: string | null,
+    ): PreparedGraphLoad | null;
+    applyBundleResult?(
+      prepared: PreparedGraphLoad,
+      outcome: { Ok: CommitGraphPayload } | { Err: unknown },
+    ): Promise<void>;
   };
   filter?: {
     subscribe(run: (value: FilterState) => void): () => void;

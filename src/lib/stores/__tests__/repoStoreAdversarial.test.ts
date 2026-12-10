@@ -1,6 +1,7 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { get, writable } from "svelte/store";
 import { createRepoStore, type InvokeFn } from "../repoStore";
+import { withBatchedRepoInvoke } from "./batchedInvokeShim";
 import { memoryStorage } from "../../repos/persist";
 import { cancelPrompt, completePrompt, isPromptOpen, askText, promptError, promptState } from "../modalStore";
 import type { FilterState } from "../filterStore";
@@ -43,7 +44,7 @@ const graph = {
 };
 
 function makeInvoke(overrides: Partial<Record<string, InvokeFn>> = {}): InvokeFn {
-  return async (cmd, args) => {
+  return withBatchedRepoInvoke(async (cmd, args) => {
     const override = overrides[cmd];
     if (override) return override(cmd, args);
     switch (cmd) {
@@ -71,7 +72,7 @@ function makeInvoke(overrides: Partial<Record<string, InvokeFn>> = {}): InvokeFn
       default:
         throw new Error(`unexpected command ${cmd}`);
     }
-  };
+  });
 }
 
 function makeStore(invoke: InvokeFn) {

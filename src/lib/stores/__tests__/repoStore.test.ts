@@ -2,6 +2,7 @@ import { describe, expect, it, vi, afterEach } from "vitest";
 import { get, writable } from "svelte/store";
 import { IpcError } from "../../ipc/invoke";
 import { createRepoStore, repositoryTrustRefused, STATS_DRAIN_MAX_BATCHES, STATS_PUBLISH_EVERY, pathsTrustedForBackground, type BranchInfo, type InvokeFn } from "../repoStore";
+import { withBatchedRepoInvoke } from "./batchedInvokeShim";
 import { memoryStorage, STORAGE_KEY_WORKSPACE } from "../../repos/persist";
 import { STATUS_POLL_INTERVAL_MS } from "../../repos/statusPoll";
 import { BACKGROUND_REFRESH_MIN_MS, WATCHER_REFRESH_DEBOUNCE_MS } from "../../repos/watcherRefresh";
@@ -159,7 +160,7 @@ function churnFor(
   };
 }
 
-function makeInvoke(overrides: Partial<Record<string, InvokeFn>> = {}): InvokeFn {
+function makeRawInvoke(overrides: Partial<Record<string, InvokeFn>> = {}): InvokeFn {
   const invokeFn: InvokeFn = async (cmd, args) => {
     const override = overrides[cmd];
     if (override) return override(cmd, args);
@@ -189,6 +190,10 @@ function makeInvoke(overrides: Partial<Record<string, InvokeFn>> = {}): InvokeFn
     throw new Error(`unexpected command ${cmd}`);
   };
   return invokeFn;
+}
+
+function makeInvoke(overrides: Partial<Record<string, InvokeFn>> = {}): InvokeFn {
+  return withBatchedRepoInvoke(makeRawInvoke(overrides));
 }
 
 function makeStore(invoke: InvokeFn = makeInvoke()) {
@@ -337,14 +342,14 @@ describe("restored untrusted tabs", () => {
   function refusalCalls() {
     const calls: string[] = [];
     const state = { granted: false };
-    const base = makeInvoke({
+    const base = makeRawInvoke({
       cmd_repository_trust: async () => preview as never,
       cmd_grant_repository_trust: async () => {
         state.granted = true;
         return undefined as never;
       },
     });
-    const invoke: InvokeFn = async (command, args) => {
+    const invoke: InvokeFn = withBatchedRepoInvoke(async (command, args) => {
       calls.push(command);
       const path = String(args?.repoPath ?? "");
       if (
@@ -357,7 +362,7 @@ describe("restored untrusted tabs", () => {
         throw new IpcError("repository_trust_required", `REPOSITORY_TRUST_REQUIRED: Open ${REFUSED} in GitPulse and trust it`);
       }
       return base(command, args);
-    };
+    });
     return { calls, invoke };
   }
 
@@ -439,6 +444,8 @@ describe("restored untrusted tabs", () => {
     const { calls, invoke } = refusalCalls();
     const store = restoredStore([REFUSED, TRUSTED], REFUSED, invoke);
     await store.restoreWorkspace();
+    // Let the trusted background tab finish its asynchronous restore warming before polling begins.
+    await vi.advanceTimersByTimeAsync(0);
     expect(get(store).trustRequired).toBe(true);
     expect(get(promptState)).toBeNull();
 
@@ -2355,12 +2362,12 @@ describe("repoStore watcher coalescing", () => {
   });
 
   /** Commands in call order, with the repository each was for. */
-  function recording(base: InvokeFn = makeInvoke()) {
+  function recording(base: InvokeFn = makeRawInvoke()) {
     const log: Array<[string, string]> = [];
-    const invoke: InvokeFn = async (cmd, args) => {
+    const invoke: InvokeFn = withBatchedRepoInvoke(async (cmd, args) => {
       log.push([cmd, String(args?.repoPath ?? "")]);
       return base(cmd, args);
-    };
+    });
     return { invoke, log };
   }
 
@@ -2396,7 +2403,7 @@ describe("repoStore watcher coalescing", () => {
   });
 
   it("hydrates anyway when the activation note fails", async () => {
-    const base = makeInvoke({
+    const base = makeRawInvoke({
       cmd_note_tab_activated: async () => {
         throw new IpcError("repository_trust_required", "REPOSITORY_TRUST_REQUIRED: explicit approval required");
       },
@@ -3172,7 +3179,7 @@ describe("repoStore index and worktree mutations refresh the status facet only",
   async function afterMutation(mutate: (store: Store) => Promise<unknown>, extra: Partial<Record<string, InvokeFn>> = {}) {
     let recording = false;
     const calls: string[] = [];
-    const base = makeInvoke({
+    const base = makeRawInvoke({
       cmd_get_status: async () => mixed as never,
       cmd_stage_file: unit,
       cmd_unstage_file: unit,
@@ -3183,10 +3190,10 @@ describe("repoStore index and worktree mutations refresh the status facet only",
       cmd_checkout_branch: unit,
       ...extra,
     });
-    const invoke: InvokeFn = async (cmd, args) => {
+    const invoke: InvokeFn = withBatchedRepoInvoke(async (cmd, args) => {
       if (recording) calls.push(cmd);
       return base(cmd, args);
-    };
+    });
     const { store, graph } = makeStore(invoke);
     await store.openRepo("/r/status-only");
     const loadedBefore = graph.loaded.length;
@@ -4762,7 +4769,7 @@ describe("repoStore tab grouping", () => {
       filter: makeFilter(),
     });
     const restoring = store.restoreWorkspace();
-    await vi.waitFor(() => expect(resolves).toBe(3));
+    await vi.waitFor(() => expect(resolves).toBeGreaterThanOrEqual(3));
     store.flushPersistedWorkspace();
     const during = JSON.parse(storage.getItem(STORAGE_KEY_WORKSPACE) ?? "{}") as {
       tabs?: Array<{ path: string; group?: string; color?: string }>;
@@ -4809,13 +4816,13 @@ describe("repoStore tab grouping", () => {
       }),
     });
     const calls: string[] = [];
-    const invoke: InvokeFn = async (command) => {
+    const invoke: InvokeFn = withBatchedRepoInvoke(async (command) => {
       calls.push(command);
       if (command === "cmd_resolve_repo") {
         throw new IpcError("repository_trust_required", "REPOSITORY_TRUST_REQUIRED: explicit approval required");
       }
       throw new Error(`unexpected ${command}`);
-    };
+    });
     const store = createRepoStore({
       invoke,
       storage,

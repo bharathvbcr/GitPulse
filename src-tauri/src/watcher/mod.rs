@@ -1590,10 +1590,26 @@ pub fn start_watch(
     repo_path: String,
     scope: Option<WatchScope>,
 ) -> Result<String, CommandError> {
+    let canonical = validate_repo_git_safe(&repo_path)?;
+    start_watch_validated(app, state, repo_path, canonical, scope)
+}
+
+/// [`start_watch`] when the caller has already validated and canonicalized the
+/// repository via [`validate_repo_git_safe`], avoiding a second trust and
+/// filesystem check in composite lifecycle commands.
+#[cfg(feature = "gui")]
+pub fn start_watch_validated(
+    app: AppHandle,
+    state: &WatcherState,
+    repo_path: String,
+    canonical: PathBuf,
+    scope: Option<WatchScope>,
+) -> Result<String, CommandError> {
     let gone_app = app.clone();
-    start_watch_scoped(
+    start_watch_scoped_validated(
         state,
         repo_path,
+        canonical,
         scope,
         move |payload| {
             if let Err(e) = app.emit("repo-changed", &payload) {
@@ -1662,6 +1678,21 @@ where
     // name no program to run) passes without an approval. Staging, stashing and
     // everything that runs the repository's own code stay on `validate_repo`.
     let canonical = validate_repo_git_safe(&repo_path)?;
+    start_watch_scoped_validated(state, repo_path, canonical, scope, on_change, on_gone)
+}
+
+pub(crate) fn start_watch_scoped_validated<F, G>(
+    state: &WatcherState,
+    repo_path: String,
+    canonical: PathBuf,
+    scope: Option<WatchScope>,
+    on_change: F,
+    on_gone: G,
+) -> Result<String, CommandError>
+where
+    F: Fn(RepoChangedPayload) + Send + 'static,
+    G: FnOnce(RepoGonePayload) + Send + 'static,
+{
     let key = canonical.to_string_lossy().into_owned();
     #[cfg(test)]
     eprintln!("watch setup {repo_path}: resolve git directory");

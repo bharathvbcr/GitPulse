@@ -381,6 +381,7 @@ pub(crate) const REPLAY_SAFE_READS: &[&str] = &[
     "cmd_list_repo_files",
     "cmd_list_submodules",
     "cmd_list_tags",
+    "cmd_refresh_repo_bundle",
     "cmd_repo_operation",
     "cmd_reset_preview",
     "cmd_stash_list",

@@ -7,6 +7,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { get, writable } from "svelte/store";
 import { IpcError } from "../../ipc/invoke";
 import { createRepoStore, type InvokeFn } from "../repoStore";
+import { withBatchedRepoInvoke } from "./batchedInvokeShim";
 import { memoryStorage, savePersistedWorkspace, WORKSPACE_VERSION, type StorageLike } from "../../repos/persist";
 import { MAX_OPEN_TABS } from "../../repos/tabModel";
 import { cancelPrompt, completePrompt, promptState } from "../modalStore";
@@ -41,7 +42,7 @@ function makeStore(trusted: Set<string>, storage: StorageLike = memoryStorage())
     }
   };
   return createRepoStore({
-    invoke,
+    invoke: withBatchedRepoInvoke(invoke),
     storage,
     caseInsensitive: true,
     graph: { showRepo: () => {}, loadGraph: async () => {}, evict: () => {} },

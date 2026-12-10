@@ -2,6 +2,7 @@
 import { describe, expect, it } from "vitest";
 import { get, writable } from "svelte/store";
 import { createRepoStore, type BranchInfo, type InvokeFn } from "../repoStore";
+import { withBatchedRepoInvoke } from "./batchedInvokeShim";
 import { memoryStorage } from "../../repos/persist";
 import type { FilterState } from "../filterStore";
 
@@ -39,7 +40,7 @@ function makeStore(extra: (cmd: string, args?: Record<string, unknown>) => unkno
   };
   const filter = writable<FilterState>({ searchQuery: "", selectedBranch: null });
   const store = createRepoStore({
-    invoke, storage: memoryStorage(), caseInsensitive: true,
+    invoke: withBatchedRepoInvoke(invoke), storage: memoryStorage(), caseInsensitive: true,
     graph: { showRepo: () => {}, loadGraph: async () => {}, evict: () => {} },
     filter: { subscribe: filter.subscribe, setSearch: () => {}, selectBranch: () => {}, clear: () => {} },
   });

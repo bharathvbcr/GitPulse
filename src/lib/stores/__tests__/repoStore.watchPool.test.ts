@@ -3,9 +3,10 @@
  * native watch table: watches are pooled by recency (`repos/watchPool.ts`),
  * and the rest are parked until someone opens them.
  */
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import { get, writable } from "svelte/store";
 import { createRepoStore, type InvokeFn } from "../repoStore";
+import { withBatchedRepoInvoke } from "./batchedInvokeShim";
 import { memoryStorage, savePersistedWorkspace, WORKSPACE_VERSION, type StorageLike } from "../../repos/persist";
 import { MAX_OPEN_TABS } from "../../repos/tabModel";
 import { WATCH_POOL_SIZE } from "../../repos/watchPool";
@@ -52,7 +53,7 @@ function backend() {
 
 function makeStore(invoke: InvokeFn, storage: StorageLike = memoryStorage()) {
   return createRepoStore({
-    invoke,
+    invoke: withBatchedRepoInvoke(invoke),
     storage,
     caseInsensitive: true,
     graph: { showRepo: () => {}, loadGraph: async () => {}, evict: () => {} },
@@ -206,7 +207,7 @@ describe("restoring more repositories than the watch pool", () => {
     await store.restoreWorkspace();
     expect(get(store).openTabs).toHaveLength(total);
     expect(get(store).currentPath).toBe(repo(60));
-    expect(native.watched.size).toBe(WATCH_POOL_SIZE);
+    await vi.waitFor(() => expect(native.watched.size).toBe(WATCH_POOL_SIZE));
     expect(native.log.filter((line) => line.startsWith("watch "))).toHaveLength(WATCH_POOL_SIZE);
     // The active repository is the first one watched and the first one read.
     expect(native.log[0]).toBe(`watch ${repo(60)}`);
@@ -236,6 +237,9 @@ describe("a restore that replaces live sessions", () => {
     const store = makeStore(native.invoke, storage);
     for (let i = 0; i < WATCH_POOL_SIZE; i += 1) await store.openRepo(repo(i));
     await store.restoreWorkspace();
+    await vi.waitFor(() =>
+      expect(get(store).openTabs.filter((tab) => tab.watch === "watching")).toHaveLength(WATCH_POOL_SIZE),
+    );
     const live = get(store).openTabs.filter((tab) => tab.watch === "watching");
     expect(live).toHaveLength(WATCH_POOL_SIZE);
   });
@@ -259,6 +263,8 @@ describe("restore cost does not grow with the workspace", () => {
     let publishes = 0;
     const stop = store.subscribe(() => { publishes += 1; });
     await store.restoreWorkspace();
+    await vi.waitFor(() => expect(native.watched.size).toBe(WATCH_POOL_SIZE));
+    await vi.waitFor(() => expect(new Set(native.reads).size).toBe(WATCH_POOL_SIZE));
     stop();
     return { store, native, publishes };
   }

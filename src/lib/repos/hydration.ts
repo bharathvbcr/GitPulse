@@ -1,11 +1,15 @@
-import { parseTagList, type BranchInfo, type TagInfo } from "../branches/types";
-import { ipcErrorKind } from "../ipc/invoke";
-import type { InvokeFn } from "../stores/graphStore";
+import { parseTagList, type BranchInfo, type TagInfo, type TagList } from "../branches/types";
+import { ipcErrorKind, readIpcError, type IpcErrorKind } from "../ipc/invoke";
+import type {
+  CommitGraphBundleRequest,
+  CommitGraphPayload,
+  InvokeFn,
+} from "../stores/graphStore";
 import { describeError } from "../ui/copy/describeFailure";
 import type { RepoChange } from "./events";
 import type { OperationState, RepoOperation } from "./operation";
 import type { createSessionBook } from "./sessionBook";
-import { parseStashList, type StashEntry } from "./stash";
+import { parseStashList, type StashEntry, type StashList } from "./stash";
 import type {
   BranchStatsReport,
   FileStatus,
@@ -56,6 +60,58 @@ export interface MetadataFacetPayload {
 }
 
 export type HydrationFacet = "status" | "branches" | "metadata" | "all";
+
+/** Structured IPC error envelope returned inline in composite payloads. */
+export interface IpcError {
+  kind: IpcErrorKind;
+  message: string;
+  detail?: unknown;
+}
+
+/** Per-path outcome returned by `cmd_resolve_repos_batch` in input order. */
+export type ResolvedRepoBatchEntry =
+  | { Ok: ResolvedRepo }
+  | { Err: unknown };
+
+/** Wire shape of metadata probes bundled in composite snapshot commands. */
+export interface RepoMetadataBundle {
+  tags: TagList | null;
+  tags_failed: boolean;
+  operation: RepoOperation | null;
+  operation_probe_failed: boolean;
+  stash: StashList | null;
+  stash_failed: boolean;
+  fetched_at: number | null;
+}
+
+/** Wire shape of faceted snapshot data returned by composite backend commands. */
+export interface RepoSnapshotBundle {
+  statuses: FileStatus[] | null;
+  branches: BranchInfo[] | null;
+  metadata: RepoMetadataBundle | null;
+}
+
+/** Wire shape returned by `cmd_open_or_activate_repo`. */
+export interface OpenOrActivateRepoPayload {
+  watch_path: string | null;
+  watch_error: IpcError | null;
+  resolved: ResolvedRepo | null;
+  snapshot: RepoSnapshotBundle | null;
+}
+
+/** Wire shape returned by `cmd_refresh_repo_bundle`. */
+export interface RefreshRepoBundlePayload {
+  resolved: ResolvedRepo | null;
+  snapshot: RepoSnapshotBundle;
+  graph: CommitGraphPayload | null;
+  graph_error: IpcError | null;
+}
+
+export interface HydrateBundleOptions {
+  graph?: CommitGraphBundleRequest | null;
+  graphSignal?: AbortSignal;
+  onGraphResult?: (outcome: { Ok: CommitGraphPayload } | { Err: unknown }) => void;
+}
 
 export function facetForChange(change?: RepoChange | null): HydrationFacet {
   if (!change || !change.kinds || change.kinds.length === 0) return "all";
@@ -223,6 +279,84 @@ export function createHydrationController(deps: HydrationDeps) {
 
   async function resolvePath(path: string): Promise<ResolvedRepo> {
     return invokeFn<ResolvedRepo>("cmd_resolve_repo", { repoPath: path });
+  }
+
+  async function resolvePathsBatch(
+    paths: readonly string[],
+  ): Promise<ResolvedRepoBatchEntry[]> {
+    if (paths.length === 0) return [];
+    const entries = await invokeFn<ResolvedRepoBatchEntry[]>("cmd_resolve_repos_batch", {
+      repoPaths: [...paths],
+    });
+    return entries.map((entry) => {
+      if ("Ok" in entry) return entry;
+      return { Err: readIpcError(entry.Err) ?? entry.Err };
+    });
+  }
+
+  function metadataFromBundle(bundle: RepoMetadataBundle): MetadataFacetPayload {
+    const parsedTags = bundle.tags_failed
+      ? { tags: [] as TagInfo[], truncated: false, failed: true }
+      : parseTagList(bundle.tags);
+    const parsedStash = bundle.stash_failed
+      ? { entries: [] as StashEntry[], truncated: false, failed: true }
+      : { ...parseStashList(bundle.stash), failed: false };
+    return {
+      tags: parsedTags.tags,
+      tagsTruncated: parsedTags.truncated,
+      tagsFailed: parsedTags.failed,
+      operation: {
+        operation: bundle.operation_probe_failed ? null : (bundle.operation ?? null),
+        probeFailed: bundle.operation_probe_failed,
+      },
+      stashEntries: parsedStash.entries,
+      stashFailed: parsedStash.failed,
+      stashTruncated: parsedStash.truncated,
+      fetchedAt: typeof bundle.fetched_at === "number" ? bundle.fetched_at : null,
+    };
+  }
+
+  function branchFacetFromList(branches: BranchInfo[]): BranchGraphFacetPayload {
+    const currentBranch = branches.find((b) => b.is_current)?.name || null;
+    const defaultBranch =
+      branches.find((b) => b.is_default)?.name || currentBranch || "main";
+    return {
+      branches,
+      currentBranch,
+      defaultBranch,
+    };
+  }
+
+  function patchFromSnapshotBundle(
+    id: string,
+    facet: HydrationFacet,
+    bundle: RepoSnapshotBundle,
+  ): { patch: Partial<RepoSession>; drainVerified: boolean } {
+    let patch: Partial<RepoSession> = {};
+    let drainVerified = false;
+    if ((facet === "status" || facet === "all") && bundle.statuses !== null) {
+      patch = {
+        ...patch,
+        statuses: bundle.statuses,
+        statusPollFailures: 0,
+        statusUnavailableSince: null,
+      };
+    }
+    if ((facet === "branches" || facet === "all") && bundle.branches !== null) {
+      const branchData = branchFacetFromList(bundle.branches);
+      const live = deps.sessionById(id);
+      if (live) {
+        const carried = withCarriedChurn(id, live, branchData);
+        patch = { ...patch, ...carried.patch };
+        drainVerified = carried.drainVerified;
+      } else {
+        patch = { ...patch, ...branchData };
+      }
+    }
+    if ((facet === "metadata" || facet === "all") && bundle.metadata !== null) {
+      patch = { ...patch, ...metadataFromBundle(bundle.metadata) };
+    }
+    return { patch, drainVerified };
   }
 
   function resolvedFields(id: string, resolved: ResolvedRepo) {
@@ -572,32 +706,71 @@ export function createHydrationController(deps: HydrationDeps) {
     path: string,
     generation: number,
     facet: HydrationFacet = "all",
+    bundleOpts?: HydrateBundleOptions,
   ): Promise<void> {
     if (!deps.sessionById(id)) return;
     const run = (snapshotRuns.get(id) ?? 0) + 1;
     snapshotRuns.set(id, run);
     const pollsAtStart = statusPollApplied.get(id) ?? 0;
-    if (familyUnknown.has(id) && (facet === "all" || facet === "branches")) {
-      await learnFamily(id, path, generation);
-      if (snapshotRuns.get(id) !== run) return;
-    }
-    const previousStatus =
-      facet === "status" || facet === "all" ? statusControllers.get(id) : undefined;
-    const statusController =
-      facet === "status" || facet === "all" ? new AbortController() : undefined;
+    const wantsGraph = Boolean(bundleOpts?.graph);
+    const includeResolved = familyUnknown.has(id) && (facet === "all" || facet === "branches");
+    const useComposite =
+      wantsGraph ||
+      facet === "all" ||
+      facet === "metadata" ||
+      (facet === "branches" && includeResolved);
+
+    const needsController =
+      facet === "status" || facet === "all" || wantsGraph;
+    const previousStatus = needsController ? statusControllers.get(id) : undefined;
+    const statusController = needsController ? new AbortController() : undefined;
     if (statusController) {
       statusControllers.set(id, statusController);
+    }
+    const graphSignal = bundleOpts?.graphSignal;
+    const onGraphAbort = () => statusController?.abort();
+    if (graphSignal && statusController) {
+      if (graphSignal.aborted) statusController.abort();
+      else graphSignal.addEventListener("abort", onGraphAbort, { once: true });
     }
     try {
       let patch: Partial<RepoSession> = {};
       let drainVerified = false;
-      if (facet === "status") {
+      let resolvedPatch: Partial<RepoSession> | null = null;
+      let graphOutcome: { Ok: CommitGraphPayload } | { Err: unknown } | null = null;
+
+      if (useComposite) {
+        const pendingBundle = invokeFn<RefreshRepoBundlePayload>(
+          "cmd_refresh_repo_bundle",
+          {
+            repoPath: path,
+            facet,
+            includeResolved: includeResolved || undefined,
+            graph: bundleOpts?.graph ?? undefined,
+          },
+          statusController ? { signal: statusController.signal } : undefined,
+        );
+        previousStatus?.abort();
+        const bundle = await pendingBundle;
+        if (snapshotRuns.get(id) !== run) return;
+        if (bundle.resolved) {
+          resolvedPatch = resolvedFields(id, bundle.resolved);
+        }
+        const extracted = patchFromSnapshotBundle(id, facet, bundle.snapshot);
+        patch = extracted.patch;
+        drainVerified = extracted.drainVerified;
+        if (bundle.graph) {
+          graphOutcome = { Ok: bundle.graph };
+        } else if (bundle.graph_error) {
+          graphOutcome = { Err: readIpcError(bundle.graph_error) ?? bundle.graph_error };
+        }
+      } else if (facet === "status") {
         const pendingStatus = loadFileStatusFacet(path, statusController?.signal);
         previousStatus?.abort();
         const statusData = await pendingStatus;
         if (snapshotRuns.get(id) !== run) return;
         patch = statusData;
-      } else if (facet === "branches") {
+      } else {
         const branchData = await loadBranchGraphFacet(path);
         if (snapshotRuns.get(id) !== run) return;
         const live = deps.sessionById(id);
@@ -608,23 +781,6 @@ export function createHydrationController(deps: HydrationDeps) {
         } else {
           patch = branchData;
         }
-      } else if (facet === "metadata") {
-        const metaData = await loadMetadataFacet(path);
-        if (snapshotRuns.get(id) !== run) return;
-        patch = metaData;
-      } else {
-        const pendingSnapshot = loadSnapshot(path, statusController?.signal);
-        previousStatus?.abort();
-        const raw = await pendingSnapshot;
-        if (snapshotRuns.get(id) !== run) return;
-        const live = deps.sessionById(id);
-        if (live) {
-          const carried = withCarriedChurn(id, live, raw);
-          patch = carried.patch;
-          drainVerified = carried.drainVerified;
-        } else {
-          patch = raw;
-        }
       }
 
       // A poll that started after this read began and applied before it landed
@@ -632,6 +788,7 @@ export function createHydrationController(deps: HydrationDeps) {
       if ((statusPollApplied.get(id) ?? 0) !== pollsAtStart) patch = withoutStatuses(patch);
 
       deps.applyToSession(id, generation, {
+        ...(resolvedPatch ?? {}),
         ...patch,
         isLoading: false,
         error: null,
@@ -642,6 +799,10 @@ export function createHydrationController(deps: HydrationDeps) {
           ? { statusPollFailures: 0, statusUnavailableSince: null }
           : {}),
       });
+
+      if (graphOutcome && bundleOpts?.onGraphResult) {
+        bundleOpts.onGraphResult(graphOutcome);
+      }
 
       if (facet === "all" || facet === "branches") {
         const current = deps.sessionById(id);
@@ -670,6 +831,9 @@ export function createHydrationController(deps: HydrationDeps) {
       if (statusController?.signal.aborted || ipcErrorKind(err) === "read_cancelled") {
         return;
       }
+      if (bundleOpts?.graph && bundleOpts.onGraphResult) {
+        bundleOpts.onGraphResult({ Err: err });
+      }
       const message = describeError(err, "repo");
       deps.applyToSession(id, generation, {
         isLoading: false,
@@ -677,9 +841,133 @@ export function createHydrationController(deps: HydrationDeps) {
         ...(repositoryTrustRefused(err) ? { trustRequired: true } : {}),
       });
     } finally {
+      if (graphSignal) {
+        graphSignal.removeEventListener("abort", onGraphAbort);
+      }
       if (statusController && statusControllers.get(id) === statusController) {
         statusControllers.delete(id);
       }
+    }
+  }
+
+  /**
+   * Executes `cmd_open_or_activate_repo` in one IPC round trip and applies any
+   * returned snapshot through the same generation/cancellation guards as
+   * `hydrateFacet`.
+   */
+  async function openOrActivate(
+    id: string,
+    path: string,
+    generation: number,
+    opts: {
+      registerWatch: boolean;
+      watchScope?: "whole";
+      noteActivated: boolean;
+      includeSnapshot: boolean;
+      onWatchOutcome?: (outcome: { watch_path: string | null; watch_error: unknown | null }) => void;
+    },
+  ): Promise<void> {
+    const runCommand = async (): Promise<void> => {
+      if (!deps.sessionById(id)) return;
+      const run = opts.includeSnapshot ? (snapshotRuns.get(id) ?? 0) + 1 : null;
+      if (run !== null) snapshotRuns.set(id, run);
+      const pollsAtStart = statusPollApplied.get(id) ?? 0;
+      const includeResolved = opts.includeSnapshot && familyUnknown.has(id);
+      const previousStatus = opts.includeSnapshot ? statusControllers.get(id) : undefined;
+      const statusController = opts.includeSnapshot ? new AbortController() : undefined;
+      if (statusController) {
+        statusControllers.set(id, statusController);
+      }
+      try {
+        const pending = invokeFn<OpenOrActivateRepoPayload>(
+          "cmd_open_or_activate_repo",
+          {
+            repoPath: path,
+            watchScope: opts.watchScope,
+            registerWatch: opts.registerWatch,
+            noteActivated: opts.noteActivated,
+            includeSnapshot: opts.includeSnapshot,
+            includeResolved: includeResolved || undefined,
+          },
+          statusController ? { signal: statusController.signal } : undefined,
+        );
+        previousStatus?.abort();
+        const payload = await pending;
+        if (opts.onWatchOutcome && opts.registerWatch) {
+          opts.onWatchOutcome({
+            watch_path: payload.watch_path,
+            watch_error:
+              payload.watch_error != null
+                ? (readIpcError(payload.watch_error) ?? payload.watch_error)
+                : null,
+          });
+        }
+        if (!opts.includeSnapshot || !payload.snapshot) return;
+        if (run !== null && snapshotRuns.get(id) !== run) return;
+
+        const resolvedPatch = payload.resolved
+          ? resolvedFields(id, payload.resolved)
+          : null;
+        let { patch, drainVerified } = patchFromSnapshotBundle(id, "all", payload.snapshot);
+        if ((statusPollApplied.get(id) ?? 0) !== pollsAtStart) patch = withoutStatuses(patch);
+
+        deps.applyToSession(id, generation, {
+          ...(resolvedPatch ?? {}),
+          ...patch,
+          isLoading: false,
+          error: null,
+          trustRequired: false,
+          missing: false,
+          hasHydrated: true,
+          statusPollFailures: 0,
+          statusUnavailableSince: null,
+        });
+
+        const current = deps.sessionById(id);
+        if (current?.generation === generation) {
+          if (drainVerified && !statsInflight.has(id)) {
+            const comparedTo =
+              statsDrained.get(id)?.comparedTo ??
+              current.branches.find(
+                (b) => typeof b.compared_to === "string" && b.compared_to.length > 0,
+              )?.compared_to ??
+              null;
+            statsDrained.set(id, {
+              signature: branchTipSignature(current.branches),
+              comparedTo,
+            });
+          }
+          sessionBook.hydratedAt.set(id, now());
+          deps.onContentRevision(path, `${generation}:${run ?? 0}`);
+          void fetchBranchStats(id, path, generation);
+        }
+      } catch (err: unknown) {
+        if (run !== null && snapshotRuns.get(id) !== run) return;
+        if (statusController?.signal.aborted || ipcErrorKind(err) === "read_cancelled") {
+          return;
+        }
+        if (opts.onWatchOutcome && opts.registerWatch) {
+          opts.onWatchOutcome({ watch_path: null, watch_error: err });
+        }
+        if (opts.includeSnapshot) {
+          const message = describeError(err, "repo");
+          deps.applyToSession(id, generation, {
+            isLoading: false,
+            error: message,
+            ...(repositoryTrustRefused(err) ? { trustRequired: true } : {}),
+          });
+        }
+      } finally {
+        if (statusController && statusControllers.get(id) === statusController) {
+          statusControllers.delete(id);
+        }
+      }
+    };
+
+    if (opts.includeSnapshot) {
+      await sessionBook.hydrates.run(id, generation, runCommand);
+    } else {
+      await runCommand();
     }
   }
 
@@ -688,9 +976,10 @@ export function createHydrationController(deps: HydrationDeps) {
     path: string,
     generation: number,
     facet: HydrationFacet = "all",
+    bundleOpts?: HydrateBundleOptions,
   ): Promise<void> {
     return sessionBook.hydrates.run(id, generation, () =>
-      hydrateFacet(id, path, generation, facet),
+      hydrateFacet(id, path, generation, facet, bundleOpts),
     );
   }
 
@@ -701,6 +990,7 @@ export function createHydrationController(deps: HydrationDeps) {
     loadMetadataFacet,
     loadSnapshot,
     resolvePath,
+    resolvePathsBatch,
     resolvedFields,
     withCarriedChurn,
     learnFamily,
@@ -708,5 +998,6 @@ export function createHydrationController(deps: HydrationDeps) {
     fetchBranchStats,
     hydrateFacet,
     hydrate,
+    openOrActivate,
   };
 }

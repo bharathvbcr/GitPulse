@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest";
 import { get } from "svelte/store";
 import { createRepoStore, type InvokeFn } from "../repoStore";
+import { withBatchedRepoInvoke } from "./batchedInvokeShim";
 import type { BranchInfo } from "../../branches/types";
 import { memoryStorage } from "../../repos/persist";
 
@@ -46,7 +47,7 @@ function makeBranchHarness(config: BranchFixtureConfig) {
   const calls: Record<string, number> = {};
   let currentBranches = config.branches.map((b) => ({ ...b }));
 
-  const invoke: InvokeFn = async (cmd, args) => {
+  const invoke: InvokeFn = withBatchedRepoInvoke(async (cmd, args) => {
     calls[cmd] = (calls[cmd] ?? 0) + 1;
     const path = String(args?.repoPath ?? "/repo");
 
@@ -129,7 +130,7 @@ function makeBranchHarness(config: BranchFixtureConfig) {
       default:
         return null as never;
     }
-  };
+  });
 
   return {
     calls,

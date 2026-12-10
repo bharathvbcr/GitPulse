@@ -6,6 +6,7 @@ import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { get, writable } from "svelte/store";
 import { IpcError } from "../../ipc/invoke";
 import { createRepoStore, type InvokeFn } from "../repoStore";
+import { withBatchedRepoInvoke } from "./batchedInvokeShim";
 import { buildMenuState, menuActionEnabled } from "../../desktop/menuState";
 import type { FilterState } from "../filterStore";
 import { interfaceStore } from "../interfaceStore";
@@ -24,7 +25,7 @@ function commonDirFor(path: string): string {
 }
 
 function makeInvoke(overrides: Partial<Record<string, InvokeFn>> = {}): InvokeFn {
-  return async (cmd, args) => {
+  return withBatchedRepoInvoke(async (cmd, args) => {
     const override = overrides[cmd];
     if (override) return override(cmd, args);
     const path = String(args?.repoPath ?? "");
@@ -50,7 +51,7 @@ function makeInvoke(overrides: Partial<Record<string, InvokeFn>> = {}): InvokeFn
       default:
         throw new Error(`unexpected command ${cmd}`);
     }
-  };
+  });
 }
 
 function makeStore(invoke: InvokeFn = makeInvoke()) {
