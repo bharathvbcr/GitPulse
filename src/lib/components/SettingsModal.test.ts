@@ -13,16 +13,31 @@ import { VIEW_TABS } from "../repos/persist";
 import { viewNavItemFor } from "../views/viewNav";
 import { resetHostPlatformForTests } from "../stores/platformStore";
 import { MANVI_FOCUS_LIST } from "../ui/manviFocus";
+import { preloadMountForTests } from "./LazyMount.svelte";
+import { loadAwakeSettings } from "./settings/SystemSettingsPanel.svelte";
+
+await preloadMountForTests(loadAwakeSettings);
 
 const source = readFileSync(
   join(dirname(fileURLToPath(import.meta.url)), "SettingsModal.svelte"),
   "utf8",
 );
 
-// Appearance and Permissions rows moved out of the modal into their own components;
-// all three files stamp `data-setting` ids.
+// Panel subcomponents extracted from the modal all stamp `data-setting` ids.
 const appearanceSource = readFileSync(
   join(dirname(fileURLToPath(import.meta.url)), "AppearanceSettings.svelte"),
+  "utf8",
+);
+const workspaceSource = readFileSync(
+  join(dirname(fileURLToPath(import.meta.url)), "settings", "WorkspaceSettingsPanel.svelte"),
+  "utf8",
+);
+const systemSource = readFileSync(
+  join(dirname(fileURLToPath(import.meta.url)), "settings", "SystemSettingsPanel.svelte"),
+  "utf8",
+);
+const terminalSource = readFileSync(
+  join(dirname(fileURLToPath(import.meta.url)), "settings", "TerminalSettingsSection.svelte"),
   "utf8",
 );
 const permissionsSource = readFileSync(
@@ -34,6 +49,9 @@ const awakeSource = readFileSync(
   join(dirname(fileURLToPath(import.meta.url)), "AwakeSettings.svelte"),
   "utf8",
 );
+
+const allSources =
+  source + appearanceSource + workspaceSource + systemSource + permissionsSource + awakeSource;
 
 const appCss = readFileSync(
   join(dirname(fileURLToPath(import.meta.url)), "..", "..", "app.css"),
@@ -198,7 +216,7 @@ describe("SettingsModal layout options", () => {
   const body = open();
 
   it("offers the chrome the main window can drop", () => {
-    const layout = panel(body, "layout");
+    const layout = panel(body, "workspace");
     expect(layout).toContain('aria-label="Status bar detail"');
     expect(layout).toContain('aria-label="Diagnostics button visibility"');
     // Header button labels: Automatic follows the header's width, Icons only
@@ -218,14 +236,14 @@ describe("SettingsModal layout options", () => {
   it("says a hidden status bar still comes back for anything that needs attention", () => {
     // The setting would otherwise read as "never show me this again", which
     // is not what it does — and must not be what a user believes it does.
-    const layout = panel(body, "layout");
+    const layout = panel(body, "workspace");
     expect(layout).toContain("parked merge or rebase");
     expect(layout).toContain("unresolved");
     expect(layout).toContain("watcher");
   });
 
   it("offers every status-bar and diagnostics choice, with the defaults selected", () => {
-    const layout = panel(body, "layout");
+    const layout = panel(body, "workspace");
     for (const label of ["Full", "Compact", "Hidden", "Always", "When recorded", "Automatic", "Icons only"]) {
       expect(layout, `missing option ${label}`).toContain(`>${label}`);
     }
@@ -246,7 +264,7 @@ describe("SettingsModal view visibility", () => {
   const body = open();
 
   it("offers a checkbox for every registered view", () => {
-    const views = panel(body, "views");
+    const views = panel(body, "workspace");
     for (const tab of VIEW_TABS) {
       const label = viewNavItemFor(tab)?.label;
       expect(label, `no nav item for ${tab}`).toBeTruthy();
@@ -259,7 +277,7 @@ describe("SettingsModal view visibility", () => {
   });
 
   it("states that hiding a view is cosmetic, not a loss of access", () => {
-    const views = panel(body, "views");
+    const views = panel(body, "workspace");
     expect(views).toContain("command palette");
     expect(views).toContain("View menu");
     expect(views).toContain("Work reappears");
@@ -268,13 +286,13 @@ describe("SettingsModal view visibility", () => {
 
 describe("SettingsModal automatic GitHub alerts", () => {
   it("checks GitHub alerts on launch by default and names the gh CLI cost", () => {
-    const analysis = panel(open(), "analysis");
-    expect(analysis).toContain(
+    const code = panel(open(), "code");
+    expect(code).toContain(
       'aria-label="Automatically check GitHub Dependabot and code scanning alerts when a repository opens"',
     );
-    expect(analysis).toContain("On by default");
-    expect(analysis).toContain("GitHub CLI");
-    expect(analysis).toContain("Critical and high");
+    expect(code).toContain("On by default");
+    expect(code).toContain("GitHub CLI");
+    expect(code).toContain("Critical and high");
   });
 });
 
@@ -308,13 +326,13 @@ describe("SettingsModal automatic coverage toggle", () => {
   it("states the cost before the user turns it on", () => {
     // Running a repository's test suites and writing artifacts into its
     // working tree is not what a settings toggle is normally assumed to do.
-    // Scoped to the Analysis panel: the Updates panel also opens "Off by
+    // Scoped to the Code & Git panel: the System & Diagnostics panel also opens "Off by
     // default", and an unscoped assertion passed with this copy deleted.
-    const analysis = panel(open(), "analysis");
-    expect(analysis).not.toBe("");
-    expect(analysis).toContain("Off by default");
-    expect(analysis).toContain("writes coverage artifacts into the working tree");
-    expect(analysis).toContain("never reported as a clean result");
+    const code = panel(open(), "code");
+    expect(code).not.toBe("");
+    expect(code).toContain("Off by default");
+    expect(code).toContain("writes coverage artifacts into the working tree");
+    expect(code).toContain("never reported as a clean result");
   });
 });
 
@@ -375,7 +393,7 @@ describe("SettingsModal restore defaults", () => {
 
 describe("SettingsModal is wired to the search catalog", () => {
   /** Every `data-setting` id the template stamps on a control row. */
-  const stamped = [...(source + appearanceSource + permissionsSource + awakeSource).matchAll(/data-setting="([^"]+)"/g)].map((m) => m[1]);
+  const stamped = [...allSources.matchAll(/data-setting="([^"]+)"/g)].map((m) => m[1]);
 
   it("stamps each id exactly once, so a filter cannot half-hide a row", () => {
     expect(new Set(stamped).size).toBe(stamped.length);
@@ -388,6 +406,8 @@ describe("SettingsModal is wired to the search catalog", () => {
     // external-tools.
     expect(nestedSettings(source)).toEqual([]);
     expect(nestedSettings(appearanceSource)).toEqual([]);
+    expect(nestedSettings(workspaceSource)).toEqual([]);
+    expect(nestedSettings(systemSource)).toEqual([]);
     expect(nestedSettings(permissionsSource)).toEqual([]);
     expect(nestedSettings(awakeSource)).toEqual([]);
     expect(nestedSettings('<div data-setting="a"><div data-setting="b"></div></div>')).toEqual(["b in a"]);
@@ -435,7 +455,7 @@ describe("SettingsModal is wired to the search catalog", () => {
     for (const id of stamped) {
       if (soleControl.has(id)) continue;
       expect(
-        prose(source + appearanceSource + permissionsSource + awakeSource),
+        prose(allSources),
         `data-setting="${id}" is not gated on the filter`,
       ).toContain(`data-setting="${id}" hidden={!shown("${id}")}`);
     }
@@ -446,7 +466,7 @@ describe("SettingsModal is wired to the search catalog", () => {
     // that sets `display`, so a row with `flex` on it stayed on screen while
     // marked hidden. The action rows here carry `flex`; the filter is only as
     // honest as this rule, so assert the rule rather than counting the rows.
-    const flexRows = [...source.matchAll(/<div\b([^>]*data-setting="([^"]+)"[^>]*)>/g)]
+    const flexRows = [...allSources.matchAll(/<div\b([^>]*data-setting="([^"]+)"[^>]*)>/g)]
       .filter(([, attrs]) => /class="[^"]*\bflex\b/.test(attrs));
     expect(flexRows.length).toBeGreaterThan(0);
     expect(appCss.replace(/\s+/g, " ")).toContain("[hidden] { display: none !important; }");
@@ -482,7 +502,7 @@ describe("SettingsModal category rail keyboard support", () => {
   it("moves selection with the arrow keys, wrapping, plus Home and End", () => {
     const fn = source.slice(
       source.indexOf("function onRailKeydown"),
-      source.indexOf("/** Result of the most recent manual check"),
+      source.indexOf("let mcpInfo = $state"),
     );
     for (const key of ["ArrowDown", "ArrowUp", "Home", "End"]) {
       expect(fn, `no handling for ${key}`).toContain(key);
@@ -549,29 +569,33 @@ describe("SettingsModal appearance additions", () => {
 
 describe("SettingsModal diff and code panel", () => {
   const body = open();
-  const diff = panel(body, "diff");
+  const code = panel(body, "code");
+  const diffOpening = code.slice(
+    code.indexOf("Opening a diff"),
+    code.indexOf("Code display"),
+  );
 
   it("says these are defaults, not a lock on the toolbar", () => {
     // Otherwise the panel reads as "force every diff unified", which would be
     // a different and much worse setting.
-    expect(prose(diff)).toContain("opens");
-    expect(prose(diff)).toContain("toolbar");
+    expect(prose(diffOpening)).toContain("opens");
+    expect(prose(diffOpening)).toContain("toolbar");
   });
 
   it("offers the default layout, with unified selected", () => {
-    expect(diff).toContain('aria-label="Default diff layout"');
-    expect(diff).toContain(">Unified");
-    expect(diff).toContain(">Split");
+    expect(diffOpening).toContain('aria-label="Default diff layout"');
+    expect(diffOpening).toContain(">Unified");
+    expect(diffOpening).toContain(">Split");
   });
 
   it("offers wrap, syntax and whitespace defaults in their shipped states", () => {
-    expect(diff).toContain('aria-label="Open diffs with word wrap on"');
-    expect(diff).toContain('aria-label="Open diffs with syntax highlighting on"');
-    expect(diff).toContain(
+    expect(diffOpening).toContain('aria-label="Open diffs with word wrap on"');
+    expect(diffOpening).toContain('aria-label="Open diffs with syntax highlighting on"');
+    expect(diffOpening).toContain(
       'aria-label="Open repositories with whitespace-only changes ignored"',
     );
     // Wrap off, syntax on, whitespace off — one switch checked of the three.
-    const switches = diff.match(/role="switch"[^>]*aria-checked="(true|false)"/g) ?? [];
+    const switches = diffOpening.match(/role="switch"[^>]*aria-checked="(true|false)"/g) ?? [];
     expect(switches).toHaveLength(3);
     expect(switches.filter((s) => s.includes('"true"'))).toHaveLength(1);
   });
@@ -579,19 +603,19 @@ describe("SettingsModal diff and code panel", () => {
   it("names the wrap ceiling instead of letting the switch look unconditional", () => {
     // Wrapping is refused above WRAP_MAX_LINES in DiffViewer; a default that
     // silently does not apply is exactly the kind of quiet failure to avoid.
-    expect(prose(diff)).toContain("4,000 rows");
+    expect(prose(diffOpening)).toContain("4,000 rows");
   });
 
   it("says ignoring whitespace hides it from reading, never from the commit", () => {
-    expect(prose(diff)).toContain("real bytes");
+    expect(prose(diffOpening)).toContain("real bytes");
   });
 
   it("offers every tab width, with the CSS initial value selected", () => {
-    expect(diff).toContain('aria-label="Tab width"');
+    expect(code).toContain('aria-label="Tab width"');
     for (const width of TAB_WIDTHS) {
-      expect(diff, `missing tab width ${width}`).toContain(`>${width}`);
+      expect(code, `missing tab width ${width}`).toContain(`>${width}`);
     }
-    expect(prose(diff)).toContain("Display only");
+    expect(prose(code)).toContain("Display only");
   });
 });
 
@@ -800,36 +824,54 @@ describe("SettingsModal Privacy & Permissions panel", () => {
   });
 });
 
-describe("SettingsModal Updates panel", () => {
+describe("SettingsModal System & Diagnostics panel", () => {
   const body = open();
-  const updates = panel(body, "updates");
+  const system = panel(body, "system");
+  const agents = panel(body, "agents");
 
   it("renders installed version, build channel, and last-checked metadata without adding catalog-untracked data-setting rows", () => {
-    expect(updates).toContain("data-installed-version");
-    expect(updates).toContain("Last checked:");
-    expect(updates).toContain('data-setting="update-check"');
-    expect(updates).toContain('data-setting="update-betas"');
-    expect(updates).toContain('data-setting="update-now"');
+    expect(system).toContain("data-installed-version");
+    expect(system).toContain("Last checked:");
+    expect(system).toContain('data-setting="update-check"');
+    expect(system).toContain('data-setting="update-betas"');
+    expect(system).toContain('data-setting="update-now"');
+  });
+
+  it("moves importer, diagnostics, crash reports, and host load out of Agents into System & Diagnostics", () => {
+    for (const id of [
+      "workspace-importer",
+      "diagnostics-bundle",
+      "crash-reports",
+      "host-load",
+      "idle-memory",
+      "watch-scope",
+    ]) {
+      expect(system, `${id} missing from system`).toContain(`data-setting="${id}"`);
+      expect(agents, `${id} should not remain in agents`).not.toContain(`data-setting="${id}"`);
+    }
   });
 
   it("wires manual bypass, channel-change reset, failed releases-page fallback, skip action, and SHA-256 install guidance", () => {
-    expect(source).toContain("checkForAppUpdate({ manual: true })");
-    expect(source).toContain("if (activeUpdateChannel !== expectedChannel) return;");
-    expect(source).toContain("updateBusy = $derived(checkingUpdate || $updateCheckInFlight)");
-    expect(source).toContain("Open releases page");
-    expect(source).toContain("Skip this version");
-    expect(source).toContain("{#if updateOpenError}");
-    expect(source).toContain("describeInstallGuidance");
-    expect(source).toContain("formatChecksumsCommand");
-    expect(source).toContain("SHA256SUMS.txt");
+    expect(systemSource).toContain("checkForAppUpdate({ manual: true })");
+    expect(systemSource).toContain("if (activeUpdateChannel !== expectedChannel) return;");
+    expect(systemSource).toContain("updateBusy = $derived(checkingUpdate || $updateCheckInFlight)");
+    expect(systemSource).toContain("Open releases page");
+    expect(systemSource).toContain("Skip this version");
+    expect(systemSource).toContain("{#if updateOpenError}");
+    expect(systemSource).toContain("describeInstallGuidance");
+    expect(systemSource).toContain("formatChecksumsCommand");
+    expect(systemSource).toContain("SHA256SUMS.txt");
   });
 });
 
 describe("SettingsModal Keep Awake panel", () => {
-  it("mounts AwakeSettings under the awake section and gates all entries on macos", () => {
-    expect(source).toContain('entry.id === "awake"');
-    expect(source).toContain("<AwakeSettings");
-    const awakeEntries = SETTINGS_CATALOG.filter((entry) => entry.section === "awake");
+  it("lazily mounts AwakeSettings under System & Diagnostics and gates all entries on macos", () => {
+    expect(source).toContain('entry.id === "system"');
+    expect(systemSource).toContain("loadAwakeSettings");
+    expect(systemSource).toContain("<LazyMount");
+    const awakeEntries = SETTINGS_CATALOG.filter(
+      (entry) => entry.section === "system" && entry.id.startsWith("awake-"),
+    );
     expect(awakeEntries.length).toBeGreaterThanOrEqual(10);
     for (const entry of awakeEntries) {
       expect(entry.requires, entry.id).toBe("macos");
@@ -843,22 +885,50 @@ describe("SettingsModal Keep Awake panel", () => {
       liquid_glass: false,
       high_refresh: false,
     });
-    const awakePanel = panel(open(), "awake");
-    expect(awakePanel).toContain("Use on a stable, well-ventilated surface");
+    const systemPanel = panel(open(), "system");
+    expect(systemPanel).toContain("Use on a stable, well-ventilated surface");
     for (const entry of awakeEntries) {
-      expect(awakePanel).toContain(`data-setting="${entry.id}"`);
+      expect(systemPanel).toContain(`data-setting="${entry.id}"`);
     }
     resetHostPlatformForTests();
+  });
+});
+
+describe("SettingsModal consolidated Terminal and legacy deep links", () => {
+  it("removes duplicate Terminal controls from Appearance and unifies Terminal on switches and scrollback presets", () => {
+    expect(appearanceSource).not.toContain('data-group="terminal"');
+    expect(appearanceSource).not.toContain("TERMINAL_SCROLLBACK_OPTIONS");
+    expect(terminalSource).toContain("SettingToggle");
+    expect(terminalSource).toContain("SettingSegment");
+    expect(terminalSource).not.toContain("Checkbox");
+    expect(terminalSource).toContain("SCROLLBACK_OPTIONS");
+    expect(terminalSource).toContain("Dock &amp; default launcher");
+    expect(terminalSource).toContain("Typography &amp; scrollback");
+  });
+
+  it("resolves legacy section deep links via resolveSettingsSectionTarget", () => {
+    expect(source).toContain("resolveSettingsSectionTarget");
+    expect(source).toContain("openSectionRequest");
   });
 });
 
 describe("SettingsModal group pills and rail tooltips", () => {
   const body = open();
   const sectionOf = new Map(SETTINGS_CATALOG.map((entry) => [entry.id, entry.section]));
-  /** Each file's `data-setting` ids in source order; a page's rows all live in one file. */
+  /** Each file's `data-setting` ids in source order; AwakeSettings is inlined at its LazyMount site. */
   const stampedIn = (text: string) =>
     [...withoutComments(text).matchAll(/data-setting="([^"]+)"/g)].map((m) => m[1]);
-  const stampedOrder = [source, appearanceSource, permissionsSource, awakeSource].flatMap(stampedIn);
+  const systemSourceWithAwake = systemSource.replace(
+    /<LazyMount[\s\S]*?load=\{loadAwakeSettings\}[\s\S]*?\/>/,
+    awakeSource,
+  );
+  const stampedOrder = [
+    source,
+    appearanceSource,
+    workspaceSource,
+    systemSourceWithAwake,
+    permissionsSource,
+  ].flatMap(stampedIn);
 
   it.each(SETTINGS_SECTIONS.map((entry) => [entry.id] as const))(
     "walks %s's groups in the order the page draws its rows",
@@ -875,9 +945,10 @@ describe("SettingsModal group pills and rail tooltips", () => {
     const start = body.indexOf('data-settings-groups="appearance"');
     expect(start).toBeGreaterThan(-1);
     const nav = body.slice(start, body.indexOf("</nav>", start));
-    for (const label of ["Theme and wallpaper", "Type", "Density", "Terminal", "Interface"]) {
+    for (const label of ["Theme and wallpaper", "Type", "Density", "Interface"]) {
       expect(nav, label).toContain(asRendered(label));
     }
+    expect(nav).not.toContain("Terminal");
     expect(nav).toContain(asRendered("Type\n• Text size\n• Interface font\n• Code font"));
     // Outside the scroller, so it stays in view while the page scrolls.
     expect(start).toBeLessThan(body.indexOf("data-dialog-body"));
@@ -892,25 +963,31 @@ describe("SettingsModal group pills and rail tooltips", () => {
   });
 
   it("splits Terminal and Profiles into a row per card, each still lazily loaded", () => {
-    for (const [id, part] of [
-      ["terminal-dock", "dock"],
-      ["terminal-type", "type"],
-      ["terminal-input", "input"],
-      ["profiles-presets", "presets"],
-      ["profiles-portable", "portable"],
+    for (const [id, part, fileSource] of [
+      ["terminal-dock", "dock", source],
+      ["terminal-type", "type", source],
+      ["terminal-input", "input", source],
+      ["profiles-presets", "presets", workspaceSource],
+      ["profiles-portable", "portable", workspaceSource],
     ] as const) {
-      const row = source.slice(source.indexOf(`data-setting="${id}"`));
+      const row = fileSource.slice(fileSource.indexOf(`data-setting="${id}"`));
       expect(row.slice(0, row.indexOf("</div>")), id).toContain(`props={{ part: "${part}" }}`);
     }
     expect(SETTINGS_GROUPS.filter((group) => group.section === "terminal")).toHaveLength(3);
-    expect(SETTINGS_GROUPS.filter((group) => group.section === "profiles")).toHaveLength(2);
+    expect(
+      SETTINGS_GROUPS.filter(
+        (group) =>
+          group.section === "workspace" &&
+          (group.label === "Workspace presets" || group.label === "Export & import"),
+      ),
+    ).toHaveLength(2);
   });
 
   it("lists a page's groups and settings in its rail tab's tooltip", () => {
-    const tab = body.slice(body.indexOf('id="settings-tab-graph"'));
+    const tab = body.slice(body.indexOf('id="settings-tab-code"'));
     const tag = tab.slice(0, tab.indexOf(">"));
     expect(tag).toContain(
-      asRendered("Commit graph\nGraph: Graph width, Refs drawn\nAuthors: Author avatars, GitHub profile pictures"),
+      asRendered("Code & Git\nGraph: Graph width, Refs drawn\nAuthors: Author avatars, GitHub profile pictures"),
     );
   });
 

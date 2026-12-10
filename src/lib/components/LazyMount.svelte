@@ -61,13 +61,16 @@
     name: string;
     /** Spread onto the component once it resolves. */
     props?: Record<string, unknown>;
+    /** Set false to defer fetching the chunk until the host activates it. */
+    when?: boolean;
   }
 
-  let { load, name, props = {} }: Props = $props();
+  let { load, name, props = {}, when = true }: Props = $props();
 
   let view = $derived(resolved.get(load));
 
   $effect(() => {
+    if (!when) return;
     const loader = load;
     if (resolved.has(loader)) return;
     // Guarded like LazyView's: the caller can close and unmount before the

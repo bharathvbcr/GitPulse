@@ -240,7 +240,7 @@
   // unsaved-drafts registry, and registers its own quit flush.
   import "./lib/diff/conflictSession";
   import { flushPendingWrites } from "./lib/async/deferredWrite";
-  import { isSettingsSectionId, type SettingsSectionId } from "./lib/ui/settingsSections";
+  import { resolveSettingsSectionTarget, type SettingsSectionRequest } from "./lib/ui/settingsSections";
 
   const isPopoutMode =
     typeof window !== "undefined" && /[?&]popout=(diff|terminal)\b/.test(window.location.search);
@@ -248,7 +248,7 @@
   let isRebaseModalOpen = $state(false);
   let isCloneModalOpen = $state(false);
   let isSettingsModalOpen = $state(false);
-  let requestedSettingsSection = $state<SettingsSectionId | null>(null);
+  let requestedSettingsSection = $state<SettingsSectionRequest | null>(null);
   let isShortcutsOpen = $state(false);
   let isDiagnosticsOpen = $state(false);
 
@@ -288,7 +288,7 @@
   }
 
   /** Opens Settings directly to a section, waiting for the lazy chunk on first open. */
-  async function openSettingsSection(section: SettingsSectionId) {
+  async function openSettingsSection(section: SettingsSectionRequest) {
     requestedSettingsSection = section;
     isSettingsModalOpen = true;
     await loadSettingsModal();
@@ -832,8 +832,8 @@
 
     const openSettingsWithSection = (event: Event) => {
       const section = (event as CustomEvent<{ section?: unknown }>).detail?.section;
-      if (typeof section !== "string" || section.length === 0) return;
-      const typed = section as SettingsSectionId;
+      if (!resolveSettingsSectionTarget(section)) return;
+      const typed = section as SettingsSectionRequest;
       requestedSettingsSection = typed;
       if (!isSettingsModalOpen) {
         void openSettingsSection(typed);
@@ -1455,7 +1455,10 @@
     // section natively; route them through the one section-opening path so an
     // already-open modal switches too.
     const awakeOpenSettingsListenReady = listen<string>("awake-open-settings", (event) => {
-      void openSettingsSection(isSettingsSectionId(event.payload) ? event.payload : "awake");
+      const next = resolveSettingsSectionTarget(event.payload)
+        ? (event.payload as SettingsSectionRequest)
+        : "awake";
+      void openSettingsSection(next);
     }).then(
       (unlisten) => track(unlisten),
       (err) => diagnostics.warn("boot:awake-open-settings", err),

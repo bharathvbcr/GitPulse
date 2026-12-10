@@ -568,8 +568,11 @@
           check("the interactive shell is marked user only", agents.textContent.includes("Interactive shell") && agents.textContent.includes("User only"));
           // Choosing a resource profile saves it and then rereads the status, which is
           // what restarts the profile reread's backoff (`refreshAfterChange`).
-          const profileSelect = agents.querySelector('[data-testid="host-load-profile"]');
-          check("Agents carries the resource profile choice", !!profileSelect);
+          tab("system").click();
+          await wait(60);
+          const system = panel("system");
+          const profileSelect = system.querySelector('[data-testid="host-load-profile"]');
+          check("System & Diagnostics carries the resource profile choice", !!profileSelect);
           if (profileSelect) {
             window.__gpHostLoadCalls.length = 0;
             profileSelect.value = "compact";
@@ -582,6 +585,8 @@
             // The host-load card's checks below count saves from their own start.
             window.__gpHost.attempts.length = 0;
           }
+          tab("agents").click();
+          await wait(60);
           const externalHeadings =[...agents.querySelectorAll("h4")].filter((h) => h.textContent.trim() === "External CLIs");
           check("External CLIs renders exactly once", externalHeadings.length === 1);
           check("the model card lists the resolved local endpoint", document.getElementById("manvi-section-model").textContent.includes("llama3.2:3b"));
@@ -711,7 +716,9 @@
             await wait(100);
           };
 
-          check("Host load is a card on the Agents panel", await until(() => hostCard() && input("swap") && input("disk")));
+          tab("system").click();
+          await wait(120);
+          check("Host load is a card on the System & Diagnostics panel", await until(() => hostCard() && input("swap") && input("disk")));
           // Every input, at its starting value, with the unit and wording a reader sees.
           const EXPECT = [
             ["swap", "Swap used", "refuse", "0.5", "0.75", "x memory", "Slow background work at", "Refuse launches at"],
@@ -831,11 +838,15 @@
           check("choosing Off saves hook_mode off", lastSave().hook_mode === "off" && gateShown() === "Off");
           const readsBefore = H.reads;
           await remountWith({ key_saved: false, account: null, account_error: null });
+          tab("system").click();
+          await wait(120);
           check("after a remount the card was read again", await until(() => H.reads > readsBefore));
           check("after a remount the command gate shows the saved Off", await until(() => gateShown() === "Off"));
           check("after a remount the inputs show their saved values", await until(() => modeSelect("swap")?.value === "shed" && thresholdField("swap", "elevated_at")?.value === "0.4" && thresholdField("disk", "severe_at")?.value === "5" && modeSelect("battery")?.value === "shed"));
           await pickGate("Refuse");
           check("choosing Refuse again saves the default", lastSave().hook_mode === "enforce" && gateShown() === "Refuse");
+          tab("agents").click();
+          await wait(60);
 
           // Narrow width. The window cannot be narrower than 900 px
           // (tauri.conf.json minWidth), so the dialog is measured in a frame of
@@ -850,7 +861,7 @@
           document.body.appendChild(frame);
           check("the narrow frame boots the settings page", await until(() => frame.contentDocument?.title === "gp-settings ready", 15000));
           const inner = frame.contentDocument;
-          inner.getElementById("settings-tab-agents").click();
+          inner.getElementById("settings-tab-system").click();
           await until(() => inner.querySelector('[data-testid="host-load-input-disk"]'), 8000);
           await wait(300);
           const hostSection = inner.querySelector('[data-testid="host-load-settings"]').closest("section");
@@ -954,19 +965,23 @@
           body().scrollTop = 0;
           check("at the top of the page the first pill is current", await until(() => currentPill()?.textContent.includes("Agent defaults")), pillState());
           check("the pills read in page order", pills()[0]?.textContent.includes("Agent defaults") && pills().at(-1)?.textContent.includes("DevMap and Manvi"));
+          check("a rail tab's hover text lists the page's groups and settings", tab("code").title.includes("Authors: Author avatars, GitHub profile pictures"));
+          tab("system").click();
+          await wait(60);
           check("a pill's hover text lists the settings in its group", pill("Host load")?.title.includes("• Host load: swap used"));
-          check("a rail tab's hover text lists the page's groups and settings", tab("graph").title.includes("Authors: Author avatars, GitHub profile pictures"));
           body().scrollTop = 0;
           pill("Host load").click();
           await wait(400);
-          const hostRow = [...panel("agents").querySelectorAll("[data-setting]")].find((el) => el.dataset.setting === "host-load");
+          const hostRow = [...panel("system").querySelectorAll("[data-setting]")].find((el) => el.dataset.setting === "host-load");
           const hostGroupCard = hostRow?.closest(".gp-card");
-          check("a pill lands on its group's card, not on the dialog", Boolean(hostGroupCard) && panel("agents").contains(hostGroupCard));
+          check("a pill lands on its group's card, not on the dialog", Boolean(hostGroupCard) && panel("system").contains(hostGroupCard));
           check("a pill scrolls its group's card into view and focuses it", inView(hostGroupCard) && document.activeElement === hostGroupCard);
           check("a pill flashes the card it lands on, and only that one", hostGroupCard.classList.contains("gp-focus-flash") && document.querySelectorAll(".gp-focus-flash").length === 1);
           check("a pill's focus target is not a tab stop", hostGroupCard.tabIndex === -1);
           check("the pill you picked is the current one", currentPill() === pill("Host load"));
           check("the bar stays in view after the jump", inView(pillBar()));
+          tab("agents").click();
+          await wait(60);
           body().dispatchEvent(new WheelEvent("wheel", { deltaY: -1 }));
           body().scrollTop = 0;
           check("scrolling back to the top by hand makes the first pill current", await until(() => currentPill()?.textContent.includes("Agent defaults")), pillState());
@@ -987,24 +1002,23 @@
             && (manviTarget.contains(manviRow) || manviRow.contains(manviTarget)));
           check("the Manvi pill's target is in view and flashing", inView(manviTarget) && manviTarget.classList.contains("gp-focus-flash"));
           await typeSearch("swap");
-          check("a search that leaves one group on a page drops its bar", !panel("agents").hidden && pillBar() === null);
+          check("a search that leaves one group on a page drops its bar", !panel("system").hidden && pillBar() === null);
           await typeSearch("");
-          check("clearing the search brings the bar back", pills().length >= 5);
-          tab("updates").click();
+          tab("agents").click();
           await wait(60);
-          check("a page that is one group has no bar", !pillBar());
+          check("clearing the search brings the bar back", pills().length >= 5);
           tab("terminal").click();
           await wait(400);
-          check("Terminal has a pill per card", pills().map((b) => b.textContent.trim()).join("|") === "Dock & new tab|Font & scrollback|Input & rendering");
+          check("Terminal has a pill per card", pills().map((b) => b.textContent.trim()).join("|") === "Dock & launcher|Font & scrollback|Input & rendering");
           check("each Terminal card loads into its own row", await until(() => ["terminal-dock", "terminal-type", "terminal-input"].every((id) =>
             [...panel("terminal").querySelectorAll("[data-setting]")].find((el) => el.dataset.setting === id)?.querySelector(".gp-card"))));
           await typeSearch("voiceover");
           check("a search for one Terminal card shows only that card", !panel("terminal").hidden
             && [...panel("terminal").querySelectorAll("[data-setting]")].filter((el) => !el.hidden).map((el) => el.dataset.setting).join() === "terminal-input");
           await typeSearch("");
-          tab("profiles").click();
+          tab("workspace").click();
           await wait(400);
-          check("Profiles has a pill per card", pills().map((b) => b.textContent.trim()).join("|") === "Workspace presets|Export & import");
+          check("Workspace includes Profiles pills", pills().some((b) => b.textContent.trim() === "Workspace presets") && pills().some((b) => b.textContent.trim() === "Export & import"));
           tab("agents").click();
           await wait(60);
           await wait(1500);
