@@ -1,4 +1,5 @@
 use crate::analyzer::{DiffChurn, LanguageDetector, LanguageInfo, LocCounter};
+use crate::engine::blame_cache;
 use crate::engine::budget;
 use crate::engine::churn_store::{self, Churn, ZERO_CHURN};
 use crate::engine::commit_signature::{read_walk_signatures, CommitSignature, WalkSignatures};
@@ -504,7 +505,7 @@ pub struct PulseReport {
     pub duration_ms: u64,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct AuthorOwnership {
     pub author_name: String,
     pub author_email: String,
@@ -512,7 +513,7 @@ pub struct AuthorOwnership {
     pub percentage: f64,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct OrphanedFile {
     pub path: String,
     pub primary_author: String,
@@ -521,7 +522,7 @@ pub struct OrphanedFile {
     pub last_commit_timestamp: i64,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
 pub struct CodeAgeDistribution {
     pub fresh_lines: usize,
     pub recent_lines: usize,
@@ -640,6 +641,11 @@ pub struct GitReader;
 /// not kept: the next ask measures again. The same value in every build; a test
 /// that must not race the machine sets its own with [`with_deadline`].
 const OWNERSHIP_DEADLINE: Duration = Duration::from_secs(10);
+
+/// Maximum concurrent `git blame` workers for one ownership report. Capped
+/// well below `SPAWN_LIMIT_CEILING` (16) so active child processes stay bounded
+/// even when multiple repositories refresh together.
+const BLAME_SCAN_WORKERS: usize = 6;
 
 fn ownership_deadline() -> Duration {
     deadline_for(Bound::Ownership, OWNERSHIP_DEADLINE)
@@ -2613,6 +2619,21 @@ impl GitReader {
         max_files: Option<usize>,
         blame_cap: usize,
     ) -> Result<KnowledgeReport, CommandError> {
+        let now_secs = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_secs() as i64)
+            .unwrap_or(0);
+        Self::knowledge_report_at_with(repo_path, max_files, blame_cap, now_secs)
+    }
+
+    /// [`Self::knowledge_report_with`] with the current Unix timestamp injected
+    /// so tests can verify age recomputation and cold-vs-incremental equivalence.
+    fn knowledge_report_at_with(
+        repo_path: &str,
+        max_files: Option<usize>,
+        blame_cap: usize,
+        now_secs: i64,
+    ) -> Result<KnowledgeReport, CommandError> {
         let started = Instant::now();
         let repo = validate_repo_git_safe(repo_path)?;
         let cap = max_files.unwrap_or(128).clamp(1, 512);
@@ -2659,8 +2680,15 @@ impl GitReader {
         ];
         let stamp = ref_cache::stamp(&repo, &[]);
         let answered = ref_cache::through_stamped_coalesced(&repo, &key, stamp.as_ref(), || {
-            let (report, complete) =
-                Self::measure_ownership(&repo, &head, cap, blame_cap, started)?;
+            let (report, complete) = Self::measure_ownership(
+                &repo,
+                &head,
+                cap,
+                blame_cap,
+                mailmap.as_deref(),
+                now_secs,
+                started,
+            )?;
             let text = serde_json::to_string(&report)
                 .map_err(|e| format!("could not encode the ownership report: {e}"))?;
             Ok((text, complete && mailmap.is_some()))
@@ -2677,6 +2705,8 @@ impl GitReader {
         head: &str,
         cap: usize,
         blame_cap: usize,
+        mailmap: Option<&str>,
+        now_secs: i64,
         started: Instant,
     ) -> Result<(KnowledgeReport, bool), CommandError> {
         let stdout = git_text(repo, &["ls-tree", "-r", "-z", head])?;
@@ -2685,37 +2715,37 @@ impl GitReader {
         // it, and it is not a file this report missed.
         let submodules_skipped = entries.iter().filter(|e| e.mode == "160000").count();
 
-        let all_candidates: Vec<String> = entries
-            .into_iter()
-            .filter(|entry| entry.mode != "160000")
-            .map(|entry| entry.path)
-            .filter_map(|p| {
-                let ext = p.rsplit('.').next().unwrap_or("");
-                if matches!(
-                    ext,
-                    "png"
-                        | "jpg"
-                        | "jpeg"
-                        | "gif"
-                        | "svg"
-                        | "ico"
-                        | "lock"
-                        | "map"
-                        | "woff"
-                        | "woff2"
-                        | "ttf"
-                        | "eot"
-                        | "mp4"
-                        | "zip"
-                        | "tar"
-                        | "gz"
-                ) {
-                    None
-                } else {
-                    Some(p)
-                }
-            })
-            .collect();
+        let mut blob_oids: HashMap<String, String> = HashMap::new();
+        let mut all_candidates: Vec<String> = Vec::new();
+        for entry in entries {
+            if entry.mode == "160000" {
+                continue;
+            }
+            let ext = entry.path.rsplit('.').next().unwrap_or("");
+            if matches!(
+                ext,
+                "png"
+                    | "jpg"
+                    | "jpeg"
+                    | "gif"
+                    | "svg"
+                    | "ico"
+                    | "lock"
+                    | "map"
+                    | "woff"
+                    | "woff2"
+                    | "ttf"
+                    | "eot"
+                    | "mp4"
+                    | "zip"
+                    | "tar"
+                    | "gz"
+            ) {
+                continue;
+            }
+            blob_oids.insert(entry.path.clone(), entry.oid);
+            all_candidates.push(entry.path);
+        }
 
         let candidate_files = all_candidates.len();
         let truncated = candidate_files > cap;
@@ -2728,14 +2758,60 @@ impl GitReader {
         let sample = select_ownership_sample(all_candidates, &churn.by_path, cap);
         let selected_files = sample.files;
 
-        let now_secs = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map(|d| d.as_secs() as i64)
-            .unwrap_or(0);
+        let canonical_repo = repo.canonicalize().unwrap_or_else(|_| repo.to_path_buf());
+        let blame_cache_key = match (mailmap, ref_cache::blame_env_stamp(repo)) {
+            (Some(mailmap), Some(env_stamp)) => Some(blame_cache::RepoBlameKey {
+                blame_cap,
+                mailmap: mailmap.to_string(),
+                env_stamp,
+            }),
+            _ => None,
+        };
+        let mut reusable = match &blame_cache_key {
+            Some(key) => {
+                let prev = blame_cache::take(&canonical_repo);
+                reusable_blame_files(repo, head, key, prev, &blob_oids)
+            }
+            None => {
+                let _ = blame_cache::take(&canonical_repo);
+                HashMap::new()
+            }
+        };
 
-        let deadline = started + ownership_deadline();
+        let mut cached_by_slot: Vec<Option<blame_cache::FileBlameSummary>> =
+            Vec::with_capacity(selected_files.len());
+        let mut uncached_work: Vec<(usize, String, String)> = Vec::new();
+        for (slot, file_path) in selected_files.iter().enumerate() {
+            if let Some(summary) = reusable.remove(file_path) {
+                cached_by_slot.push(Some(summary));
+            } else {
+                cached_by_slot.push(None);
+                let oid = blob_oids.get(file_path).cloned().unwrap_or_default();
+                uncached_work.push((slot, file_path.clone(), oid));
+            }
+        }
+
+        let blame_started = Instant::now();
+        let limit = ownership_deadline();
+        let uncached_outcomes = blame_files_parallel(
+            repo,
+            head,
+            &uncached_work,
+            blame_cap,
+            blame_started,
+            limit,
+            ownership_blame_file_limit(),
+        );
+
+        let mut slot_outcomes: Vec<Option<BlameFileOutcome>> = cached_by_slot
+            .into_iter()
+            .map(|summary| summary.map(BlameFileOutcome::Cached))
+            .collect();
+        for ((slot, _, _), outcome) in uncached_work.into_iter().zip(uncached_outcomes) {
+            slot_outcomes[slot] = outcome;
+        }
+
         let mut author_lines: HashMap<(String, String), usize> = HashMap::new();
-        let mut author_last_seen: HashMap<String, i64> = HashMap::new();
         let mut line_ages_days: Vec<u32> = Vec::new();
         let mut age_dist = CodeAgeDistribution::default();
         let mut orphaned_files: Vec<OrphanedFile> = Vec::new();
@@ -2746,90 +2822,85 @@ impl GitReader {
         let mut scanned_lines = 0;
         let mut deadline_hit = false;
         let mut blame_failed = false;
+        let mut next_cache_files: HashMap<String, blame_cache::FileBlameSummary> =
+            HashMap::with_capacity(selected_files.len());
 
-        for file_path in selected_files {
-            if Instant::now() > deadline {
-                deadline_hit = true;
-                break;
-            }
-
-            let mut args = vec!["blame", "--porcelain", "-w"];
-            args.extend(mailmap_flag("blame"));
-            args.extend([head, "--", file_path.as_str()]);
-
-            let (stdout, cut) = match git_text_capped(repo, &args, blame_cap) {
-                Ok((out, incomplete)) => {
-                    blame_cut_short |= incomplete.is_some();
-                    (out, incomplete.is_some())
+        for (file_path, outcome) in selected_files.into_iter().zip(slot_outcomes) {
+            let summary = match outcome {
+                None => {
+                    deadline_hit = true;
+                    continue;
                 }
-                Err(_) => {
+                Some(BlameFileOutcome::Failed) => {
                     blame_failed = true;
                     continue;
                 }
+                Some(BlameFileOutcome::CutShort(summary)) => {
+                    blame_cut_short = true;
+                    summary
+                }
+                Some(BlameFileOutcome::Cached(summary))
+                | Some(BlameFileOutcome::Complete(summary)) => {
+                    next_cache_files.insert(file_path.clone(), summary.clone());
+                    summary
+                }
             };
 
-            // A prefix is kept as a lower bound (flagged above); anything else
-            // the parser refuses is a failed blame, never a partial one.
-            let Ok(lines) = parse_blame_porcelain(&stdout, cut) else {
-                blame_failed = true;
-                continue;
-            };
-            if lines.is_empty() {
+            if summary.total_lines == 0 {
                 continue;
             }
 
             scanned_files += 1;
-            scanned_lines += lines.len();
+            scanned_lines += summary.total_lines;
 
-            let mut file_author_lines: HashMap<(String, String), usize> = HashMap::new();
-            let mut file_latest_ts = 0i64;
+            for author in &summary.author_lines {
+                *author_lines
+                    .entry((author.author_name.clone(), author.author_email.clone()))
+                    .or_insert(0) += author.lines;
+            }
 
-            for line in lines {
-                let author_key = (line.author_name.clone(), line.author_email.clone());
-                *author_lines.entry(author_key.clone()).or_insert(0) += 1;
-                *file_author_lines.entry(author_key).or_insert(0) += 1;
-
-                let last = author_last_seen
-                    .entry(line.author_email.clone())
-                    .or_insert(0);
-                if line.timestamp > *last {
-                    *last = line.timestamp;
-                }
-                if line.timestamp > file_latest_ts {
-                    file_latest_ts = line.timestamp;
-                }
-
-                let age_days = ((now_secs.saturating_sub(line.timestamp)).max(0) / 86400) as u32;
-                line_ages_days.push(age_days);
-
-                age_dist.total_lines += 1;
+            for &(ts, count) in &summary.commit_timestamps {
+                let age_days = ((now_secs.saturating_sub(ts)).max(0) / 86400) as u32;
+                line_ages_days.resize(line_ages_days.len() + count, age_days);
+                age_dist.total_lines += count;
                 if age_days < 30 {
-                    age_dist.fresh_lines += 1;
+                    age_dist.fresh_lines += count;
                 } else if age_days < 90 {
-                    age_dist.recent_lines += 1;
+                    age_dist.recent_lines += count;
                 } else if age_days < 365 {
-                    age_dist.maturing_lines += 1;
+                    age_dist.maturing_lines += count;
                 } else if age_days < 730 {
-                    age_dist.legacy_lines += 1;
+                    age_dist.legacy_lines += count;
                 } else {
-                    age_dist.ancient_lines += 1;
+                    age_dist.ancient_lines += count;
                 }
             }
 
-            if let Some(((p_name, p_email), count)) =
-                file_author_lines.into_iter().max_by_key(|(_, c)| *c)
-            {
-                let days_since_commit = (now_secs.saturating_sub(file_latest_ts)) / 86400;
+            if let Some((p_name, p_email, count)) = &summary.primary_author {
+                let days_since_commit =
+                    (now_secs.saturating_sub(summary.latest_commit_timestamp)) / 86400;
                 if days_since_commit >= 180 {
                     orphaned_files.push(OrphanedFile {
                         path: file_path,
-                        primary_author: p_name,
-                        author_email: p_email,
-                        lines_count: count,
-                        last_commit_timestamp: file_latest_ts,
+                        primary_author: p_name.clone(),
+                        author_email: p_email.clone(),
+                        lines_count: *count,
+                        last_commit_timestamp: summary.latest_commit_timestamp,
                     });
                 }
             }
+        }
+
+        // Retain valid entries from the previous state that were outside this
+        // call's sample (e.g., an earlier max_files = 512 scan followed by 128).
+        for (path, summary) in reusable {
+            next_cache_files.entry(path).or_insert(summary);
+        }
+        if let Some(key) = blame_cache_key {
+            blame_cache::put(
+                canonical_repo,
+                blame_cache::RepoBlameState::new(key, head.to_string(), next_cache_files),
+            );
         }
 
         let mut primary_authors: Vec<AuthorOwnership> = author_lines
@@ -2849,7 +2920,12 @@ impl GitReader {
             })
             .collect();
 
-        primary_authors.sort_by_key(|a| std::cmp::Reverse(a.lines_owned));
+        primary_authors.sort_by(|a, b| {
+            b.lines_owned
+                .cmp(&a.lines_owned)
+                .then_with(|| a.author_email.cmp(&b.author_email))
+                .then_with(|| a.author_name.cmp(&b.author_name))
+        });
 
         let mut bus_factor = 0;
         let mut cumulative = 0;
@@ -2872,7 +2948,11 @@ impl GitReader {
             0
         };
 
-        orphaned_files.sort_by_key(|a| std::cmp::Reverse(a.lines_count));
+        orphaned_files.sort_by(|a, b| {
+            b.lines_count
+                .cmp(&a.lines_count)
+                .then_with(|| a.path.cmp(&b.path))
+        });
         orphaned_files.truncate(50);
 
         // A report ranked by a walk that failed is not what the next call
@@ -3231,6 +3311,258 @@ fn ownership_mailmap_inputs(repo: &Path) -> Option<String> {
         }
     }
     Some(inputs.join("\u{1}"))
+}
+
+enum BlameFileOutcome {
+    Cached(blame_cache::FileBlameSummary),
+    Complete(blame_cache::FileBlameSummary),
+    CutShort(blame_cache::FileBlameSummary),
+    Failed,
+}
+
+#[cfg(test)]
+thread_local! {
+    static OWNERSHIP_BLAME_FILE_LIMIT: std::cell::Cell<Option<usize>> =
+        const { std::cell::Cell::new(None) };
+}
+
+fn ownership_blame_file_limit() -> Option<usize> {
+    #[cfg(test)]
+    {
+        OWNERSHIP_BLAME_FILE_LIMIT.with(std::cell::Cell::get)
+    }
+    #[cfg(not(test))]
+    {
+        None
+    }
+}
+
+#[cfg(test)]
+fn with_ownership_blame_file_limit<T>(limit: usize, body: impl FnOnce() -> T) -> T {
+    let previous = OWNERSHIP_BLAME_FILE_LIMIT.with(|cell| cell.replace(Some(limit)));
+    let _restore = std::mem::DropGuard::new(previous, |prev| {
+        OWNERSHIP_BLAME_FILE_LIMIT.with(|cell| cell.set(prev));
+    });
+    body()
+}
+
+/// Filters `prev`'s cached per-file summaries down to those provably still
+/// valid for `head`:
+/// - Any key mismatch (`blame_cap`, mailmap, or config/replace/shallow/grafts)
+///   invalidates the entire cache.
+/// - Same `HEAD` reuses every cached file whose blob OID still matches.
+/// - Fast-forward `HEAD` advance (`git merge-base --is-ancestor`) reuses only
+///   paths absent from `git diff --name-only -z` whose blob OID still matches.
+/// - Non-fast-forward moves or diff failures invalidate the entire cache.
+fn reusable_blame_files(
+    repo: &Path,
+    head: &str,
+    current_key: &blame_cache::RepoBlameKey,
+    prev: Option<blame_cache::RepoBlameState>,
+    blob_oids: &HashMap<String, String>,
+) -> HashMap<String, blame_cache::FileBlameSummary> {
+    let Some(prev) = prev else {
+        return HashMap::new();
+    };
+    if &prev.key != current_key {
+        return HashMap::new();
+    }
+    if prev.head == head {
+        return prev
+            .files
+            .into_iter()
+            .filter(|(path, summary)| {
+                blob_oids
+                    .get(path)
+                    .is_some_and(|oid| oid == &summary.blob_oid)
+            })
+            .collect();
+    }
+
+    let is_ff = git_cli::git_captured(
+        repo,
+        &["merge-base", "--is-ancestor", prev.head.as_str(), head],
+    )
+    .is_ok_and(|run| run.success);
+    if !is_ff {
+        return HashMap::new();
+    }
+
+    let Ok((diff_out, None)) = git_text_capped(
+        repo,
+        &["diff", "--name-only", "-z", prev.head.as_str(), head],
+        budget::MAX_PULSE_BYTES,
+    ) else {
+        return HashMap::new();
+    };
+    let changed: HashSet<&str> = diff_out.split('\0').filter(|p| !p.is_empty()).collect();
+    prev.files
+        .into_iter()
+        .filter(|(path, summary)| {
+            !changed.contains(path.as_str())
+                && blob_oids
+                    .get(path)
+                    .is_some_and(|oid| oid == &summary.blob_oid)
+        })
+        .collect()
+}
+
+/// Blames `uncached` files across a bounded `std::thread::scope` worker pool
+/// (at most [`BLAME_SCAN_WORKERS`] threads), preserving caller `Admission` and
+/// `ReadCancel` via [`process::read_cancel::CallerScope`]. Results are returned
+/// in `uncached`'s order; `None` marks a file not reached before `limit`.
+fn blame_files_parallel(
+    repo: &Path,
+    head: &str,
+    uncached: &[(usize, String, String)],
+    blame_cap: usize,
+    started: Instant,
+    limit: Duration,
+    file_limit: Option<usize>,
+) -> Vec<Option<BlameFileOutcome>> {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    if uncached.is_empty() {
+        return Vec::new();
+    }
+    if limit.is_zero() || started.elapsed() >= limit {
+        return std::iter::repeat_with(|| None)
+            .take(uncached.len())
+            .collect();
+    }
+
+    let caller = process::read_cancel::CallerScope::capture();
+    let next = AtomicUsize::new(0);
+    let work = || {
+        let mut done = Vec::new();
+        while started.elapsed() < limit {
+            let index = next.fetch_add(1, Ordering::Relaxed);
+            if file_limit.is_some_and(|max| index >= max) {
+                break;
+            }
+            let Some((_, file_path, blob_oid)) = uncached.get(index) else {
+                break;
+            };
+            done.push((
+                index,
+                blame_one_file(repo, head, file_path, blob_oid, blame_cap),
+            ));
+        }
+        done
+    };
+
+    let workers = std::thread::available_parallelism()
+        .map_or(1, std::num::NonZeroUsize::get)
+        .min(BLAME_SCAN_WORKERS)
+        .min(uncached.len());
+
+    let batches: Vec<Vec<(usize, BlameFileOutcome)>> = std::thread::scope(|scope| {
+        let helpers: Vec<_> = (1..workers)
+            .filter_map(|_| {
+                let caller = caller.clone();
+                std::thread::Builder::new()
+                    .name("gitpulse-blame-scan".into())
+                    .spawn_scoped(scope, move || caller.run(work))
+                    .ok()
+            })
+            .collect();
+        let mut batches = vec![work()];
+        for helper in helpers {
+            batches.push(
+                helper
+                    .join()
+                    .unwrap_or_else(|panic| std::panic::resume_unwind(panic)),
+            );
+        }
+        batches
+    });
+
+    let mut outcomes: Vec<Option<BlameFileOutcome>> = std::iter::repeat_with(|| None)
+        .take(uncached.len())
+        .collect();
+    for (index, outcome) in batches.into_iter().flatten() {
+        outcomes[index] = Some(outcome);
+    }
+    outcomes
+}
+
+fn blame_one_file(
+    repo: &Path,
+    head: &str,
+    file_path: &str,
+    blob_oid: &str,
+    blame_cap: usize,
+) -> BlameFileOutcome {
+    let mut args = vec!["blame", "--porcelain", "-w"];
+    args.extend(mailmap_flag("blame"));
+    args.extend([head, "--", file_path]);
+
+    let (stdout, cut) = match git_text_capped(repo, &args, blame_cap) {
+        Ok((out, incomplete)) => (out, incomplete.is_some()),
+        Err(_) => return BlameFileOutcome::Failed,
+    };
+
+    // A prefix is kept as a lower bound (flagged above); anything else
+    // the parser refuses is a failed blame, never a partial one.
+    let Ok(lines) = parse_blame_porcelain(&stdout, cut) else {
+        return BlameFileOutcome::Failed;
+    };
+    let summary = summarize_blame_lines(blob_oid, lines);
+    if cut {
+        BlameFileOutcome::CutShort(summary)
+    } else {
+        BlameFileOutcome::Complete(summary)
+    }
+}
+
+fn summarize_blame_lines(blob_oid: &str, lines: Vec<BlameLine>) -> blame_cache::FileBlameSummary {
+    let total_lines = lines.len();
+    let mut file_author_lines: HashMap<(String, String), usize> = HashMap::new();
+    let mut ts_counts: HashMap<i64, usize> = HashMap::new();
+    let mut latest_commit_timestamp = 0i64;
+
+    for line in lines {
+        *file_author_lines
+            .entry((line.author_name, line.author_email))
+            .or_insert(0) += 1;
+        *ts_counts.entry(line.timestamp).or_insert(0) += 1;
+        if line.timestamp > latest_commit_timestamp {
+            latest_commit_timestamp = line.timestamp;
+        }
+    }
+
+    let mut author_lines: Vec<blame_cache::AuthorLineCount> = file_author_lines
+        .into_iter()
+        .map(
+            |((author_name, author_email), lines)| blame_cache::AuthorLineCount {
+                author_name,
+                author_email,
+                lines,
+            },
+        )
+        .collect();
+    author_lines.sort_by(|a, b| {
+        b.lines
+            .cmp(&a.lines)
+            .then_with(|| a.author_email.cmp(&b.author_email))
+            .then_with(|| a.author_name.cmp(&b.author_name))
+    });
+
+    let primary_author = author_lines
+        .first()
+        .map(|a| (a.author_name.clone(), a.author_email.clone(), a.lines));
+
+    let mut commit_timestamps: Vec<(i64, usize)> = ts_counts.into_iter().collect();
+    commit_timestamps.sort_unstable_by_key(|(ts, _)| *ts);
+
+    blame_cache::FileBlameSummary {
+        blob_oid: blob_oid.to_string(),
+        total_lines,
+        author_lines,
+        commit_timestamps,
+        latest_commit_timestamp,
+        primary_author,
+    }
 }
 
 /// Most renames one churn walk follows. A history with more moves than this
@@ -19126,6 +19458,439 @@ diff --git \"a/\\\"lead.txt\" \"b/\\\"lead.txt\"\nnew file mode 100644\nindex 0.
                     blame_spawns(&root) > cold,
                     "an unresolvable map is not kept"
                 );
+            });
+        }
+
+        fn assert_knowledge_reports_equivalent(a: &KnowledgeReport, b: &KnowledgeReport) {
+            assert_eq!(a.scanned_files, b.scanned_files, "scanned_files");
+            assert_eq!(a.candidate_files, b.candidate_files, "candidate_files");
+            assert_eq!(a.scanned_lines, b.scanned_lines, "scanned_lines");
+            assert_eq!(a.bus_factor, b.bus_factor, "bus_factor");
+            assert_eq!(a.primary_authors, b.primary_authors, "primary_authors");
+            assert_eq!(a.orphaned_files, b.orphaned_files, "orphaned_files");
+            assert_eq!(a.age_distribution, b.age_distribution, "age_distribution");
+            assert_eq!(a.half_life_days, b.half_life_days, "half_life_days");
+            assert_eq!(a.truncated, b.truncated, "truncated");
+            assert_eq!(a.areas, b.areas, "areas");
+            assert_eq!(a.areas_total, b.areas_total, "areas_total");
+            assert_eq!(
+                a.churn_window_capped, b.churn_window_capped,
+                "churn_window_capped"
+            );
+            assert_eq!(
+                a.churn_unavailable, b.churn_unavailable,
+                "churn_unavailable"
+            );
+            assert_eq!(
+                a.submodules_skipped, b.submodules_skipped,
+                "submodules_skipped"
+            );
+        }
+
+        fn commit_at_ts(dir: &Path, message: &str, author: &str, ts: i64) {
+            git_in(dir, &["add", "-A"]);
+            let date = format!("{ts} +0000");
+            let status = std::process::Command::new("git")
+                .args(["commit", "-q", "-m", message, "--author", author])
+                .env("GIT_AUTHOR_DATE", &date)
+                .env("GIT_COMMITTER_DATE", &date)
+                .current_dir(dir)
+                .status()
+                .expect("spawn git commit");
+            assert!(status.success(), "git commit failed");
+        }
+
+        /// An incremental post-commit scan after a fast-forward commit modifying
+        /// 3 files spawns `git blame` only for those 3 files, produces exact
+        /// numerical equivalence with a cold full scan, and dynamically
+        /// recomputes `age_distribution`, `half_life_days`, and the 180-day
+        /// `orphaned_files` threshold when `now_secs` advances.
+        #[test]
+        fn incremental_post_commit_scan_matches_cold_scan_and_recomputes_ages() {
+            unhurried(|| {
+                let dir = init_repo_with_remotes(&[], "main");
+                let t_old: i64 = 1_700_000_000;
+                let t_mid: i64 = t_old + 60 * 86400;
+                let t_now: i64 = t_old + 100 * 86400;
+
+                for n in 0..12 {
+                    write(dir.path(), &format!("src/f{n:02}.rs"), &lines(5, "seed"));
+                }
+                commit_at_ts(dir.path(), "feat: seed", "Alice <alice@example.com>", t_old);
+
+                let root = dir.path().canonicalize().unwrap();
+                let path = root.to_str().unwrap();
+
+                // Cold scan at HEAD 1 populates per-file blame_cache.
+                let first =
+                    GitReader::knowledge_report_at_with(path, None, budget::MAX_BLAME_BYTES, t_now)
+                        .expect("first");
+                assert_eq!(first.scanned_files, 12);
+                let after_first = blame_spawns(&root);
+                assert_eq!(after_first, 12);
+
+                // Fast-forward commit modifying 3 files.
+                for n in 0..3 {
+                    write(
+                        dir.path(),
+                        &format!("src/f{n:02}.rs"),
+                        &format!("{}let added_{n} = 1;\n", lines(5, "seed")),
+                    );
+                }
+                commit_at_ts(dir.path(), "feat: touch 3", "Bob <bob@example.com>", t_mid);
+
+                // Incremental scan should only blame the 3 changed files.
+                let incremental =
+                    GitReader::knowledge_report_at_with(path, None, budget::MAX_BLAME_BYTES, t_now)
+                        .expect("incremental");
+                let after_inc = blame_spawns(&root);
+                assert_eq!(
+                    after_inc - after_first,
+                    3,
+                    "only the 3 modified files should be blamed on fast-forward"
+                );
+
+                // Advance `now_secs` by +200 days: served entirely from blame_cache
+                // (0 new blames), yet age_distribution, half_life_days, and
+                // 180-day orphaned_files must recompute from cached timestamps.
+                let t_later = t_now + 200 * 86400;
+                let aged_cached = GitReader::knowledge_report_at_with(
+                    path,
+                    None,
+                    budget::MAX_BLAME_BYTES,
+                    t_later,
+                )
+                .expect("aged cached");
+                assert_eq!(
+                    blame_spawns(&root),
+                    after_inc,
+                    "same HEAD with blame_cache should spawn 0 blames"
+                );
+                assert!(
+                    aged_cached.half_life_days > incremental.half_life_days,
+                    "half_life_days must advance with now_secs: {} vs {}",
+                    aged_cached.half_life_days,
+                    incremental.half_life_days
+                );
+                assert_ne!(aged_cached.age_distribution, incremental.age_distribution);
+                assert!(
+                    aged_cached.orphaned_files.len() > incremental.orphaned_files.len(),
+                    "files crossing 180 days must appear in orphaned_files"
+                );
+
+                // Compare both t_now and t_later against fresh cold scans.
+                blame_cache::forget(&root);
+                let cold_now =
+                    GitReader::knowledge_report_at_with(path, None, budget::MAX_BLAME_BYTES, t_now)
+                        .expect("cold now");
+                assert_knowledge_reports_equivalent(&incremental, &cold_now);
+
+                blame_cache::forget(&root);
+                let cold_later = GitReader::knowledge_report_at_with(
+                    path,
+                    None,
+                    budget::MAX_BLAME_BYTES,
+                    t_later,
+                )
+                .expect("cold later");
+                assert_knowledge_reports_equivalent(&aged_cached, &cold_later);
+            });
+        }
+
+        /// Non-fast-forward HEAD resets must invalidate the per-file blame cache.
+        #[test]
+        fn non_fast_forward_head_reset_invalidates_blame_cache() {
+            unhurried(|| {
+                let dir = init_repo_with_remotes(&[], "main");
+                for n in 0..6 {
+                    write(dir.path(), &format!("src/f{n}.rs"), "fn v1() {}\n");
+                }
+                commit_as(dir.path(), "feat: v1", "A <a@example.com>");
+
+                write(dir.path(), "src/f0.rs", "fn v2() {}\n");
+                commit_as(dir.path(), "feat: v2", "B <b@example.com>");
+
+                let root = dir.path().canonicalize().unwrap();
+                let path = root.to_str().unwrap();
+
+                let r1 = GitReader::knowledge_report(path, None).expect("r1");
+                assert_eq!(r1.scanned_files, 6);
+                let after_first = blame_spawns(&root);
+                assert_eq!(after_first, 6);
+
+                // Non-fast-forward reset back to v1.
+                git_in(&root, &["reset", "--hard", "HEAD~1"]);
+                let r2 = GitReader::knowledge_report(path, None).expect("r2");
+                assert_eq!(r2.scanned_files, 6);
+                assert_eq!(
+                    blame_spawns(&root) - after_first,
+                    6,
+                    "non-fast-forward reset must invalidate all cached files"
+                );
+                assert_eq!(primary_emails(&r2), ["a@example.com"]);
+            });
+        }
+
+        /// Editing `.mailmap` invalidates the per-file blame cache even when
+        /// HEAD and file blobs are unchanged.
+        #[test]
+        fn mailmap_edit_invalidates_blame_cache() {
+            unhurried(|| {
+                let dir = init_repo_with_remotes(&[], "main");
+                for n in 0..4 {
+                    write(dir.path(), &format!("src/f{n}.rs"), "fn a() {}\n");
+                }
+                commit_as(dir.path(), "feat: seed", "Old <old@example.com>");
+
+                let root = dir.path().canonicalize().unwrap();
+                let path = root.to_str().unwrap();
+
+                let r1 = GitReader::knowledge_report(path, None).expect("r1");
+                assert_eq!(primary_emails(&r1), ["old@example.com"]);
+                let after_first = blame_spawns(&root);
+                assert_eq!(after_first, 4);
+
+                write(
+                    &root,
+                    ".mailmap",
+                    "New <new@example.com> <old@example.com>\n",
+                );
+                let r2 = GitReader::knowledge_report(path, None).expect("r2");
+                assert_eq!(primary_emails(&r2), ["new@example.com"]);
+                assert_eq!(
+                    blame_spawns(&root) - after_first,
+                    4,
+                    ".mailmap edit must invalidate all cached files"
+                );
+            });
+        }
+
+        /// Adding a `git replace` ref invalidates the per-file blame cache via
+        /// the replace-ref environment stamp.
+        #[test]
+        fn replace_ref_change_invalidates_blame_cache() {
+            unhurried(|| {
+                let dir = init_repo_with_remotes(&[], "main");
+                write(dir.path(), "src/a.rs", "fn a() {}\n");
+                write(dir.path(), "src/b.rs", "fn b() {}\n");
+                commit_as(dir.path(), "feat: orig", "Orig <orig@example.com>");
+
+                let root = dir.path().canonicalize().unwrap();
+                let path = root.to_str().unwrap();
+
+                let r1 = GitReader::knowledge_report(path, None).expect("r1");
+                assert_eq!(primary_emails(&r1), ["orig@example.com"]);
+                let after_first = blame_spawns(&root);
+                assert_eq!(after_first, 2);
+
+                let orig_commit = git_stdout(&root, &["rev-parse", "HEAD"]).trim().to_string();
+                let tree = git_stdout(&root, &["rev-parse", "HEAD^{tree}"])
+                    .trim()
+                    .to_string();
+                let out = std::process::Command::new("git")
+                    .args(["commit-tree", &tree, "-m", "replaced"])
+                    .env("GIT_AUTHOR_NAME", "Repl")
+                    .env("GIT_AUTHOR_EMAIL", "repl@example.com")
+                    .env("GIT_COMMITTER_NAME", "Repl")
+                    .env("GIT_COMMITTER_EMAIL", "repl@example.com")
+                    .current_dir(&root)
+                    .output()
+                    .expect("commit-tree");
+                assert!(out.status.success());
+                let repl_commit = String::from_utf8(out.stdout).unwrap().trim().to_string();
+                git_in(&root, &["replace", &orig_commit, &repl_commit]);
+
+                let r2 = GitReader::knowledge_report(path, None).expect("r2");
+                assert_eq!(
+                    blame_spawns(&root) - after_first,
+                    2,
+                    "replace ref change must invalidate cached files"
+                );
+                assert_eq!(primary_emails(&r2), ["repl@example.com"]);
+            });
+        }
+
+        /// A file whose blame output was cut short by `blame_cap` is never
+        /// stored in `blame_cache`, while complete files in the same pass are.
+        #[test]
+        fn per_file_blame_cap_truncation_is_never_cached() {
+            unhurried(|| {
+                let dir = init_repo_with_remotes(&[], "main");
+                write(dir.path(), "src/tiny_a.rs", "fn a() {}\n");
+                write(dir.path(), "src/tiny_b.rs", "fn b() {}\n");
+                write(dir.path(), "src/big.rs", &lines(80, "big"));
+                commit_as(dir.path(), "feat: seed", "A <a@example.com>");
+
+                let root = dir.path().canonicalize().unwrap();
+                let path = root.to_str().unwrap();
+
+                // 512 bytes fits the 1-line porcelain output of tiny_a/tiny_b
+                // but cuts short the 80-line porcelain output of big.rs.
+                let first = GitReader::knowledge_report_with(path, None, 512).expect("first");
+                assert!(first.truncated, "big.rs should be cut short: {first:?}");
+                let after_first = blame_spawns(&root);
+                assert_eq!(after_first, 3);
+
+                let second = GitReader::knowledge_report_with(path, None, 512).expect("second");
+                assert!(second.truncated);
+                assert_eq!(
+                    blame_spawns(&root) - after_first,
+                    1,
+                    "only the cut-short file should be re-blamed"
+                );
+            });
+        }
+
+        /// A deadline-interrupted scan saves completed per-file summaries and
+        /// finishes only the remaining files on the next call, converging to a
+        /// complete report kept in `ref_cache`.
+        #[test]
+        fn deadline_interrupted_scan_saves_summaries_and_converges_on_next_call() {
+            let _kept = ref_cache::retention();
+            eager_unhurried(|| {
+                let dir = init_repo_with_remotes(&[], "main");
+                for n in 0..8 {
+                    write(dir.path(), &format!("src/f{n}.rs"), "fn f() {}\n");
+                }
+                commit_as(dir.path(), "feat: seed", "A <a@example.com>");
+
+                let root = dir.path().canonicalize().unwrap();
+                let path = root.to_str().unwrap();
+
+                // Pass 1 stops after blaming 3 files (simulating deadline hit).
+                let pass1 = with_ownership_blame_file_limit(3, || {
+                    GitReader::knowledge_report(path, None).expect("pass1")
+                });
+                assert!(pass1.truncated, "{pass1:?}");
+                assert_eq!(pass1.scanned_files, 3, "{pass1:?}");
+                assert_eq!(blame_spawns(&root), 3);
+
+                // Pass 2 reuses the 3 cached summaries and blames only the remaining 5.
+                let pass2 = GitReader::knowledge_report(path, None).expect("pass2");
+                assert!(!pass2.truncated, "{pass2:?}");
+                assert_eq!(pass2.scanned_files, 8, "{pass2:?}");
+                assert_eq!(
+                    blame_spawns(&root),
+                    8,
+                    "3 from pass 1 + 5 remaining in pass 2"
+                );
+
+                // Pass 3 hits ref_cache directly (0 new blames).
+                let pass3 = GitReader::knowledge_report(path, None).expect("pass3");
+                assert_eq!(pass3.scanned_files, 8);
+                assert_eq!(
+                    blame_spawns(&root),
+                    8,
+                    "complete report is kept in ref_cache"
+                );
+            });
+        }
+
+        /// Measures cold 128-file latency, warm same-HEAD `ref_cache` latency,
+        /// post-commit 3-file incremental latency, and `max_files = 512`
+        /// convergence on a temporary clone of this repository.
+        #[test]
+        #[ignore = "benchmark: run with --ignored --nocapture"]
+        fn benchmark_gitpulse_head_knowledge_report() {
+            let _kept = ref_cache::retention();
+            let repo_root = Path::new(env!("CARGO_MANIFEST_DIR"))
+                .parent()
+                .expect("repo root");
+            let tmp = tempfile::TempDir::new().unwrap();
+            let clone_dir = tmp.path().join("gitpulse-bench");
+            let status = std::process::Command::new("git")
+                .args([
+                    "clone",
+                    "-q",
+                    repo_root.to_str().unwrap(),
+                    clone_dir.to_str().unwrap(),
+                ])
+                .status()
+                .expect("git clone");
+            assert!(status.success(), "git clone failed");
+            let root = clone_dir.canonicalize().unwrap();
+            crate::test_support::trust_repo(&root);
+            git_in(&root, &["config", "user.name", "Bench"]);
+            git_in(&root, &["config", "user.email", "bench@example.com"]);
+            let path = root.to_str().unwrap();
+
+            // 1. Cold 128-file scan under shipped 10s OWNERSHIP_DEADLINE.
+            ref_cache::eager(|| {
+                let t0 = Instant::now();
+                let cold = GitReader::knowledge_report(path, None).expect("cold 128");
+                let cold_ms = t0.elapsed().as_millis();
+                let cold_spawns = blame_spawns(&root);
+                eprintln!(
+                    "[BENCH] cold_128: scanned={}/{} lines={} spawns={} elapsed={}ms",
+                    cold.scanned_files,
+                    cold.candidate_files,
+                    cold.scanned_lines,
+                    cold_spawns,
+                    cold_ms
+                );
+                assert_eq!(
+                    cold.scanned_files, 128,
+                    "cold 128-file scan should complete within 10s deadline"
+                );
+
+                // 2. Warm same-HEAD ref_cache hit.
+                let t1 = Instant::now();
+                let warm = GitReader::knowledge_report(path, None).expect("warm 128");
+                let warm_us = t1.elapsed().as_micros();
+                let warm_spawns = blame_spawns(&root) - cold_spawns;
+                eprintln!(
+                    "[BENCH] warm_ref_cache_128: scanned={} spawns={} elapsed={}us",
+                    warm.scanned_files, warm_spawns, warm_us
+                );
+                assert_eq!(warm_spawns, 0);
+
+                // 3. Fast-forward commit modifying 3 files in the repository.
+                for rel in [
+                    "README.md",
+                    "AGENTS.md",
+                    "src-tauri/src/engine/ref_cache.rs",
+                ] {
+                    let full = root.join(rel);
+                    let mut text = std::fs::read_to_string(&full).unwrap();
+                    text.push_str("\n// bench touch\n");
+                    std::fs::write(&full, text).unwrap();
+                }
+                commit_as(
+                    &root,
+                    "chore: bench touch 3 files",
+                    "Bench <bench@example.com>",
+                );
+
+                let before_inc = blame_spawns(&root);
+                let t2 = Instant::now();
+                let inc = GitReader::knowledge_report(path, None).expect("incremental 128");
+                let inc_ms = t2.elapsed().as_millis();
+                let inc_spawns = blame_spawns(&root) - before_inc;
+                eprintln!(
+                    "[BENCH] post_commit_3_files_128: scanned={} spawns={} elapsed={}ms",
+                    inc.scanned_files, inc_spawns, inc_ms
+                );
+                assert_eq!(inc.scanned_files, 128);
+                assert!(
+                    inc_spawns <= 10,
+                    "expected only newly modified/ranked files blamed, got {inc_spawns}"
+                );
+
+                // 4. Large scan (max_files = 512) convergence under 10s deadline.
+                for pass in 1..=5 {
+                    let before = blame_spawns(&root);
+                    let t = Instant::now();
+                    let rep = GitReader::knowledge_report(path, Some(512)).expect("scan 512");
+                    let ms = t.elapsed().as_millis();
+                    let spawns = blame_spawns(&root) - before;
+                    eprintln!(
+                        "[BENCH] scan_512_pass_{pass}: scanned={}/512 spawns={} elapsed={}ms",
+                        rep.scanned_files, spawns, ms
+                    );
+                    if rep.scanned_files == 512 {
+                        break;
+                    }
+                }
             });
         }
 
