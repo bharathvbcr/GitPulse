@@ -50,7 +50,7 @@ describe("LanguageSegment", () => {
     // stays this component's own contract is which surfaces count as inside
     // — the trigger among them, or its own pointerdown would close the panel
     // a beat before its click reopened it — and that Escape closes it.
-    expect(source).toContain("use:popover={dismissal}");
+    expect(source).toContain("<PopoverDialog");
     expect(source).toContain("[data-language-panel], [data-language-trigger]");
     expect(source).toContain('escape: "bubble"');
     expect(source).toContain("resize: true");

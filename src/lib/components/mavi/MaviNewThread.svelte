@@ -59,10 +59,7 @@
   import { toastStore } from "../../stores/toastStore";
   import { runningAgents, terminalSessions } from "../../terminal/sessionRegistry";
   import { displayName, isCaseInsensitiveFs, sameRepo } from "../../repos/paths";
-  import { portal } from "../../dom/portal";
-  import { LAYERS } from "../../ui/layers";
-  import { popupEnter } from "../../ui/headerMotion";
-  import { popover, popoverExit, restoreFocusTo, type PopoverOptions } from "../../ui/popover";
+  import PopoverDialog from "../PopoverDialog.svelte";
   import { shortcutTextLabel } from "../../ui/platformCopy";
   import { hostPlatform } from "../../stores/platformStore";
   import Checkbox from "../Checkbox.svelte";
@@ -167,22 +164,6 @@
   let openPopover = $state<ToolbarPopover>(null);
   let agentTriggerEl: HTMLButtonElement | undefined = $state();
   let targetTriggerEl: HTMLButtonElement | undefined = $state();
-
-  function popoverConfig(kind: Exclude<ToolbarPopover, null>, anchorEl: HTMLElement | undefined): PopoverOptions {
-    return {
-      anchor: { kind: "element", element: anchorEl, gap: 6, align: "start" },
-      inset: 8,
-      dismiss: {
-        inside: `[data-mavi-start-pop="${uid}-${kind}"]`,
-        escape: "capture",
-        resize: true,
-      },
-      onDismiss: (reason) => {
-        if (openPopover === kind) openPopover = null;
-        if (reason === "escape") restoreFocusTo(anchorEl);
-      },
-    };
-  }
 
   function togglePopover(kind: Exclude<ToolbarPopover, null>) {
     openPopover = openPopover === kind ? null : kind;
@@ -847,18 +828,24 @@
             <ChevronDown size={11} class="text-textMuted" aria-hidden="true" />
           </button>
 
-          {#if openPopover === "agent"}
-            <div
-              use:portal={"body"}
-              use:popover={popoverConfig("agent", agentTriggerEl)}
-              in:popupEnter
-              out:popoverExit
-              data-mavi-start-pop={`${uid}-agent`}
-              class="mavi-start-popover fixed gp-menu w-72"
-              style:z-index={LAYERS.MENU}
-              role="dialog"
-              aria-label="Agent and model"
-            >
+          <PopoverDialog
+            bind:open={
+              () => openPopover === "agent",
+              (v) => {
+                if (!v && openPopover === "agent") openPopover = null;
+              }
+            }
+            label="Agent and model"
+            anchor={{ kind: "element", element: agentTriggerEl, gap: 6, align: "start" }}
+            inset={8}
+            dismiss={{
+              inside: `[data-mavi-start-pop="${uid}-agent"]`,
+              escape: "capture",
+              resize: true,
+            }}
+            dataAttrs={{ "data-mavi-start-pop": `${uid}-agent` }}
+            class="fixed gp-menu w-72 max-h-[min(72vh,26rem)] overflow-y-auto"
+          >
               <div class="p-2.5 flex flex-col gap-2.5">
                 <div class="gp-segmented w-full" data-size="sm" role="group" aria-label="Agent">
                   <button
@@ -966,8 +953,7 @@
                   {/if}
                 </div>
               </div>
-            </div>
-          {/if}
+          </PopoverDialog>
         </div>
 
         <!-- Target pill -->
@@ -997,18 +983,24 @@
             <ChevronDown size={11} class="text-textMuted" aria-hidden="true" />
           </button>
 
-          {#if openPopover === "target"}
-            <div
-              use:portal={"body"}
-              use:popover={popoverConfig("target", targetTriggerEl)}
-              in:popupEnter
-              out:popoverExit
-              data-mavi-start-pop={`${uid}-target`}
-              class="mavi-start-popover fixed gp-menu w-80"
-              style:z-index={LAYERS.MENU}
-              role="dialog"
-              aria-label="Where the agent runs"
-            >
+          <PopoverDialog
+            bind:open={
+              () => openPopover === "target",
+              (v) => {
+                if (!v && openPopover === "target") openPopover = null;
+              }
+            }
+            label="Where the agent runs"
+            anchor={{ kind: "element", element: targetTriggerEl, gap: 6, align: "start" }}
+            inset={8}
+            dismiss={{
+              inside: `[data-mavi-start-pop="${uid}-target"]`,
+              escape: "capture",
+              resize: true,
+            }}
+            dataAttrs={{ "data-mavi-start-pop": `${uid}-target` }}
+            class="fixed gp-menu w-80 max-h-[min(72vh,26rem)] overflow-y-auto"
+          >
               <div class="p-2.5 flex flex-col gap-2.5">
                 <div class="gp-segmented w-full" data-size="sm" role="group" aria-label="Target environment">
                   <button
@@ -1056,8 +1048,7 @@
                   <p class="text-meta text-textMuted">Configure host, directory, and connection check below the composer.</p>
                 {/if}
               </div>
-            </div>
-          {/if}
+          </PopoverDialog>
         </div>
 
         <!-- Mode pill (Claude Code native threads) -->
@@ -1276,10 +1267,6 @@
   .mavi-hero-input::placeholder {
     color: rgb(var(--c-text-faint));
     -webkit-text-fill-color: rgb(var(--c-text-faint));
-  }
-  .mavi-start-popover {
-    max-height: min(72vh, 26rem);
-    overflow-y: auto;
   }
   .mavi-ssh {
     container-type: inline-size;

@@ -19,11 +19,8 @@
     Sparkles,
   } from "@lucide/svelte";
   import { MAVI_MODES, MAVI_SSH_MODE_NOTE, maviModesFor, type MaviModeId } from "../../mavi/client";
-  import { portal } from "../../dom/portal";
-  import { LAYERS } from "../../ui/layers";
-  import { popupEnter } from "../../ui/headerMotion";
-  import { popover, popoverExit, restoreFocusTo, type PopoverOptions } from "../../ui/popover";
   import Checkbox from "../Checkbox.svelte";
+  import PopoverDialog from "../PopoverDialog.svelte";
 
   const MODE_ICONS: Record<MaviModeId, typeof Eye> = {
     inspect: Eye,
@@ -69,31 +66,19 @@
   let ModeIcon = $derived(MODE_ICONS[modeInfo.id]);
   let isBusy = $derived(busy || submitting);
 
-  let popoverOptions: PopoverOptions = $derived({
-    anchor: { kind: "element", element: triggerEl, gap: 6, place, align: "start" },
-    inset: 8,
-    revision: `${confirmingBypass}:${localError ?? ""}`,
-    dismiss: {
-      inside: `[data-mavi-mode-pop="${uid}"]`,
-      escape: "capture",
-      resize: true,
-    },
-    onDismiss: (reason) => {
-      if (isBusy) return;
-      close();
-      if (reason === "escape") restoreFocusTo(triggerEl);
-    },
-  });
-
   $effect(() => {
     if (disabled && open) close();
   });
 
-  function close() {
-    open = false;
+  function resetDraft() {
     confirmingBypass = false;
     bypassAck = false;
     localError = null;
+  }
+
+  function close() {
+    open = false;
+    resetDraft();
   }
 
   function toggle() {
@@ -112,7 +97,6 @@
     if (disabled || isBusy) return;
     if (next === mode) {
       close();
-      restoreFocusTo(triggerEl);
       return;
     }
     if (next === "bypass" && requireBypassAck) {
@@ -122,7 +106,6 @@
       return;
     }
     close();
-    restoreFocusTo(triggerEl);
     submitting = true;
     try {
       await onSelect(next, false);
@@ -140,7 +123,6 @@
     try {
       await onSelect("bypass", true);
       close();
-      restoreFocusTo(triggerEl);
     } catch (e) {
       localError = e instanceof Error ? e.message : String(e);
     } finally {
@@ -172,18 +154,22 @@
     <ChevronDown size={11} class="text-textMuted" aria-hidden="true" />
   </button>
 
-  {#if open}
-    <div
-      use:portal={"body"}
-      use:popover={popoverOptions}
-      in:popupEnter
-      out:popoverExit
-      data-mavi-mode-pop={uid}
-      class="mavi-mode-popover fixed gp-menu w-80"
-      style:z-index={LAYERS.MENU}
-      role="dialog"
-      aria-label="Permission mode"
-    >
+  <PopoverDialog
+    bind:open
+    label="Permission mode"
+    anchor={{ kind: "element", element: triggerEl, gap: 6, place, align: "start" }}
+    inset={8}
+    revision={`${confirmingBypass}:${localError ?? ""}`}
+    dismiss={{
+      inside: `[data-mavi-mode-pop="${uid}"]`,
+      escape: "capture",
+      resize: true,
+    }}
+    dismissable={!isBusy}
+    onclose={resetDraft}
+    dataAttrs={{ "data-mavi-mode-pop": uid }}
+    class="fixed gp-menu w-80 max-h-[min(72vh,26rem)] overflow-y-auto"
+  >
       {#if confirmingBypass}
         <div class="p-2.5 flex flex-col gap-2.5">
           <div class="gp-notice mx-0 flex flex-col gap-2" data-tone="danger">
@@ -260,13 +246,5 @@
           {/if}
         </div>
       {/if}
-    </div>
-  {/if}
+  </PopoverDialog>
 </div>
-
-<style>
-  .mavi-mode-popover {
-    max-height: min(72vh, 26rem);
-    overflow-y: auto;
-  }
-</style>

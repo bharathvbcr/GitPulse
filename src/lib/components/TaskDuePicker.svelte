@@ -18,18 +18,12 @@
    * to `parseQuickAddDue`: a shortcut chip, a typed phrase and `due:friday`
    * typed on the board all land on the same second.
    *
-   * Portaled and positioned the way the other nine anchored popovers in this
-   * app are (`shouldDismissOverlay` + `clampMenuPosition`), because
+   * Portaled, positioned, and focus-managed through `<PopoverDialog>`, because
    * `.sheet-body` is `overflow:auto` and would clip a popover positioned
-   * inside it. That dance has no shared owner yet; this is the tenth copy and
-   * should be the last before it gets one.
+   * inside it.
    */
-  import { onMount } from "svelte";
   import { CalendarDays, ChevronDown, ChevronLeft, ChevronRight, Clock, WandSparkles } from "@lucide/svelte";
-  import { portal } from "../dom/portal";
-  import { LAYERS } from "../ui/layers";
-  import { shouldDismissOverlay } from "../ui/dismiss";
-  import { clampMenuPosition } from "../branches/menuPosition";
+  import PopoverDialog from "./PopoverDialog.svelte";
   import {
     composeDue,
     DUE_SHORTCUTS,
@@ -61,8 +55,6 @@
 
   let open = $state(false);
   let triggerEl: HTMLButtonElement | undefined = $state();
-  let popupEl: HTMLDivElement | undefined = $state();
-  let pos = $state({ left: 0, top: 0 });
   let phrase = $state("");
   /**
    * The month on screen.
@@ -82,25 +74,18 @@
   const reading = $derived(readDuePhrase(phrase, value, now()));
   const readingLabel = $derived(reading === null ? "" : dueLabel(reading));
 
-  function close(options?: { restoreFocus?: boolean }) {
-    const opener = triggerEl;
-    open = false;
+  function resetDraft() {
     phrase = "";
     browsed = null;
-    if (options?.restoreFocus && opener?.isConnected) window.setTimeout(() => opener.focus(), 0);
   }
 
-  function fit(estimate?: { width: number; height: number }) {
-    if (!triggerEl) return;
-    const rect = triggerEl.getBoundingClientRect();
-    const width = popupEl?.offsetWidth || estimate?.width || 286;
-    const height = popupEl?.offsetHeight || estimate?.height || 360;
-    pos = clampMenuPosition(rect.left, rect.bottom + 6, width, height, window.innerWidth, window.innerHeight);
+  function close() {
+    open = false;
+    resetDraft();
   }
 
   function toggleOpen() {
     if (open) { close(); return; }
-    fit({ width: 286, height: 360 });
     open = true;
   }
 
@@ -136,44 +121,10 @@
 
   function clear() {
     onChange(null);
-    close({ restoreFocus: true });
+    close();
   }
 
-  $effect(() => { if (open && popupEl) fit(); });
   $effect(() => { if (disabled && open) close(); });
-
-  onMount(() => {
-    const onPointer = (event: PointerEvent) => {
-      if (!open) return;
-      if (shouldDismissOverlay(event.target, "[data-task-due-picker], [data-task-due-popup]")) close();
-    };
-    const onKey = (event: KeyboardEvent) => {
-      if (!open) return;
-      if (event.key === "Escape") {
-        // Capture phase, and stopped here: one Escape closes the popover, not
-        // the popover and the task sheet behind it.
-        event.preventDefault();
-        event.stopPropagation();
-        close({ restoreFocus: true });
-      }
-    };
-    const onScroll = (event: Event) => {
-      if (!open) return;
-      if (event.target instanceof Node && popupEl?.contains(event.target)) return;
-      close();
-    };
-    const onResize = () => close();
-    window.addEventListener("pointerdown", onPointer, true);
-    window.addEventListener("keydown", onKey, true);
-    window.addEventListener("scroll", onScroll, true);
-    window.addEventListener("resize", onResize);
-    return () => {
-      window.removeEventListener("pointerdown", onPointer, true);
-      window.removeEventListener("keydown", onKey, true);
-      window.removeEventListener("scroll", onScroll, true);
-      window.removeEventListener("resize", onResize);
-    };
-  });
 </script>
 
 <div class="due" data-task-due-picker>
@@ -197,17 +148,24 @@
   </button>
 </div>
 
-{#if open}
-  <div
-    bind:this={popupEl}
-    use:portal={"body"}
-    data-task-due-popup
-    data-testid="task-due-popup"
-    class="gp-menu due-popup"
-    style="left: {pos.left}px; top: {pos.top}px; z-index: {LAYERS.MENU}"
-    role="dialog"
-    aria-label="Pick a due date and time"
-  >
+<PopoverDialog
+  bind:open
+  label="Pick a due date and time"
+  anchor={{ kind: "element", element: triggerEl, gap: 6, place: "below", align: "start" }}
+  estimate={{ width: 286, height: 360 }}
+  revision={`${view.year}-${view.month}-${readingLabel}`}
+  dismiss={{
+    inside: "[data-task-due-picker], [data-task-due-popup]",
+    escape: "capture",
+    scroll: true,
+    resize: true,
+  }}
+  onclose={resetDraft}
+  dataAttrs={{ "data-task-due-popup": "" }}
+  testId="task-due-popup"
+  class="fixed gp-menu text-xs text-textPrimary"
+  style="width: min(286px, 92vw); padding: 10px;"
+>
     <div class="phrase-row">
       <WandSparkles size={12} class="shrink-0 text-textMuted" aria-hidden="true" />
       <input
@@ -272,8 +230,7 @@
         <button type="button" class="gp-btn" data-size="sm" onclick={() => pickWord(shortcut.word)}>{shortcut.label}</button>
       {/each}
     </div>
-  </div>
-{/if}
+</PopoverDialog>
 
 <style>
   .due{position:relative;min-width:0}
@@ -286,7 +243,6 @@
   .due-label{flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
   .due-relative{flex-shrink:0}
 
-  .due-popup{position:fixed;width:min(286px,92vw);padding:10px;font-size:var(--text-xs);color:rgb(var(--c-text))}
   .phrase-row{display:flex;align-items:center;gap:6px;border:1px solid var(--gp-edge);border-radius:var(--gp-r-sm);background:rgb(var(--c-bg) / 0.6);padding:5px 8px;margin-bottom:9px}
   .phrase{flex:1;min-width:0;border:0;background:none;color:inherit;font:inherit;font-size:var(--text-xs);outline:none}
   .phrase::placeholder{color:rgb(var(--c-text-muted) / 0.7)}

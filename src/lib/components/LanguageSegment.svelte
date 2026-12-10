@@ -5,9 +5,7 @@
   import { interfaceStore } from "../stores/interfaceStore";
   import { repoScope } from "../repos/repoScope.svelte";
   import LanguageLogo from "./LanguageLogo.svelte";
-  import { portal } from "../dom/portal";
-  import { LAYERS } from "../ui/layers";
-  import { popover, popoverExit } from "../ui/popover";
+  import PopoverDialog from "./PopoverDialog.svelte";
   import { locMetric } from "../metrics/repoMetrics";
   import type { MetricSnapshot } from "../metrics/freshness";
   import {
@@ -145,16 +143,18 @@
    * grows — and, unlike the raw `bottom:` this used to carry, it cannot grow
    * off the top of the window and put the head of the list out of reach.
    */
-  const dismissal = $derived({
-    anchor: { kind: "element" as const, element: triggerEl, gap: 6, place: "above" as const },
-    revision: mix.stats.length,
-    dismiss: {
-      inside: "[data-language-panel], [data-language-trigger]",
-      resize: true,
-      escape: "bubble" as const,
-    },
-    onDismiss: close,
+  const anchor = $derived({
+    kind: "element" as const,
+    element: triggerEl,
+    gap: 6,
+    place: "above" as const,
   });
+
+  const dismissal = {
+    inside: "[data-language-panel], [data-language-trigger]",
+    resize: true,
+    escape: "bubble" as const,
+  };
 </script>
 
 {#if mix.stats.length > 0 && mix.dominant}
@@ -202,16 +202,15 @@
   </span>
 {/if}
 
-{#if open}
-  <div
-    use:portal={"body"}
-    use:popover={dismissal} out:popoverExit
-    data-language-panel
-    role="dialog"
-    aria-label="Language breakdown"
-    class="fixed w-72 gp-menu gp-pop p-3 text-xs text-textPrimary"
-    style="z-index: {LAYERS.MENU}"
-  >
+<PopoverDialog
+  bind:open
+  label="Language breakdown"
+  {anchor}
+  revision={mix.stats.length}
+  dismiss={dismissal}
+  dataAttrs={{ "data-language-panel": "" }}
+  class="fixed w-72 gp-menu gp-pop p-3 text-xs text-textPrimary"
+>
     <!-- Mode selector: two options for code percentage -->
     <div
       role="radiogroup"
@@ -307,5 +306,4 @@
       <RefreshCw size={11} class={refreshing ? "animate-spin" : ""} />
       <span>{refreshing ? "Scanning…" : "Rescan"}</span>
     </button>
-  </div>
-{/if}
+</PopoverDialog>
