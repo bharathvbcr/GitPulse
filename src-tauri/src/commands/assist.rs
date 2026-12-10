@@ -405,6 +405,7 @@ mod assist_tests {
                 Err(crate::ai::ManviError {
                     code: "x".into(),
                     message: "x".into(),
+                    retryable: false,
                 })
             }),
         }

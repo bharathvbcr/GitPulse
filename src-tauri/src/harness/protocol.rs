@@ -85,6 +85,11 @@ pub struct HelloResult {
     pub withholds_provider_credentials: Option<bool>,
     #[serde(default)]
     pub withheld_provider_env: Option<Vec<String>>,
+    /// Whether this Manvi build emits canonical uppercase `E_*` wire codes
+    /// with policy-defined `retryable` flags across all handlers. `None` or
+    /// `Some(false)` means a build that predates canonical error negotiation.
+    #[serde(default)]
+    pub canonical_errors: Option<bool>,
 }
 
 /// One op's lane and the deadline Manvi enforces on it.
@@ -129,6 +134,12 @@ impl HelloResult {
                 reason: "this Manvi build does not report which managed adapters it has".into(),
             },
         }
+    }
+
+    /// Whether this server advertised canonical `E_*` error codes and
+    /// authoritative wire `retryable` flags.
+    pub fn uses_canonical_errors(&self) -> bool {
+        self.canonical_errors == Some(true)
     }
 }
 
@@ -191,6 +202,28 @@ mod managed_adapter_tests {
             codex_only.managed_adapter("claude"),
             both.managed_adapter("claude")
         );
+    }
+
+    #[test]
+    fn canonical_errors_capability_defaults_false_when_absent_and_honors_true() {
+        let legacy: HelloResult =
+            serde_json::from_str(r#"{"protocol":1,"ops":["hello"],"posture":"host"}"#).unwrap();
+        assert_eq!(legacy.canonical_errors, None);
+        assert!(!legacy.uses_canonical_errors());
+
+        let disabled: HelloResult = serde_json::from_str(
+            r#"{"protocol":1,"ops":["hello"],"posture":"host","canonical_errors":false}"#,
+        )
+        .unwrap();
+        assert_eq!(disabled.canonical_errors, Some(false));
+        assert!(!disabled.uses_canonical_errors());
+
+        let canonical: HelloResult = serde_json::from_str(
+            r#"{"protocol":1,"ops":["hello"],"posture":"host","canonical_errors":true}"#,
+        )
+        .unwrap();
+        assert_eq!(canonical.canonical_errors, Some(true));
+        assert!(canonical.uses_canonical_errors());
     }
 
     /// Hostile and malformed handshakes, because this field decides whether a

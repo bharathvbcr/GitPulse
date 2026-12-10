@@ -218,10 +218,13 @@ fn a_live_managed_run_is_reached_by_what_manvi_says_it_can_take() {
 #[test]
 fn a_manvi_that_cannot_take_follow_ups_is_said_to_be_that_and_a_failed_ask_is_said_to_be_unchecked()
 {
-    let old = managed_run::follow_up_answer(Err(WorkbenchError::new(
-        "unsupported_operation",
-        "not advertised",
-    )));
+    let old = managed_run::follow_up_answer(
+        Err(WorkbenchError::new(
+            "unsupported_operation",
+            "not advertised",
+        )),
+        false,
+    );
     let Route::Unavailable { reason } = decide(
         &run("managed", "claude", "running", "run-1"),
         never_listening,
@@ -235,10 +238,14 @@ fn a_manvi_that_cannot_take_follow_ups_is_said_to_be_that_and_a_failed_ask_is_sa
         "{reason}"
     );
 
-    let unprepared = managed_run::follow_up_answer(Err(WorkbenchError::new(
-        "E_CONTINUE_UNSUPPORTED",
-        "this run was prepared without max_continuations",
-    )));
+    let unprepared = managed_run::follow_up_answer(
+        Err(WorkbenchError::from_wire(
+            "E_CONTINUE_UNSUPPORTED",
+            "this run was prepared without max_continuations",
+            false,
+        )),
+        true,
+    );
     let Route::Unavailable { reason } = decide(
         &run("managed", "claude", "running", "run-1"),
         never_listening,
