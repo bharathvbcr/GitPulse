@@ -7,8 +7,8 @@ pub mod editor;
 pub mod exit;
 pub mod hibernate;
 pub mod identity_migration;
-#[cfg(target_os = "macos")]
 pub mod instance;
+pub mod ipc;
 #[cfg(target_os = "macos")]
 pub mod launch;
 pub mod launch_agent;
@@ -25,6 +25,8 @@ mod tray;
 #[cfg(target_os = "macos")]
 pub mod webcrash;
 pub mod webview_perf;
+#[cfg(any(windows, test))]
+pub(crate) mod win_pipe;
 
 pub use hibernate::{
     cmd_idle_memory_status, cmd_main_hibernate, cmd_main_ready, cmd_webview_idle_hint,
@@ -436,6 +438,8 @@ pub fn handle_run_event<R: Runtime>(app: &AppHandle<R>, event: &RunEvent) {
             // gone and take over, not hand its request to one that is leaving.
             #[cfg(target_os = "macos")]
             launch::shutdown();
+            #[cfg(not(target_os = "macos"))]
+            ipc::shutdown();
             if let Some(workbench) = app.try_state::<crate::workbench::WorkbenchState>() {
                 workbench.shutdown();
             }
@@ -519,7 +523,6 @@ pub fn launch_path(path: &str, cwd: &Path) -> std::path::PathBuf {
 /// What a launch handed over through [`instance`] asks of this one. Runs on
 /// the main thread: revealing changes the Dock policy, which AppKit only
 /// accepts there.
-#[cfg(target_os = "macos")]
 pub fn answer_forwarded(app: &AppHandle, request: instance::Request) {
     let handle = app.clone();
     let scheduled = app.run_on_main_thread(move || match request {
@@ -708,7 +711,6 @@ pub fn answer_forwarded(app: &AppHandle, request: instance::Request) {
 /// hosted terminal tab (`TerminalSession.svelte`), forwards a peer turn to a
 /// parked Managed run (`managed_run::deliver_peer_follow_up`), or spawns an
 /// unattended kickoff session (`gitpulse_kickoff_agent`).
-#[cfg(target_os = "macos")]
 pub fn serve_agent_deliver<R: tauri::Runtime>(
     app: &tauri::AppHandle<R>,
     request: &instance::Request,
@@ -1008,7 +1010,6 @@ pub fn serve_agent_deliver<R: tauri::Runtime>(
     }))
 }
 
-#[cfg(target_os = "macos")]
 #[allow(clippy::too_many_arguments)]
 fn serve_kickoff_spawn<R: tauri::Runtime>(
     app: &tauri::AppHandle<R>,
@@ -1184,7 +1185,6 @@ fn serve_kickoff_spawn<R: tauri::Runtime>(
 
 /// The peer-message envelope a managed run receives. The recipient's own peer id rides along as
 /// `to`, as it does for hook deliveries, so the run replies as itself instead of guessing.
-#[cfg(any(target_os = "macos", test))]
 fn managed_peer_xml(
     msg_id: &str,
     m: &crate::engine::agent_bus::AgentBusMessage,
@@ -1241,7 +1241,6 @@ pub fn is_main_ready<R: Runtime>(app: &AppHandle<R>) -> bool {
 /// mounted tab now. Nothing has been written to the PTY when this returns: the
 /// tab's pill (or its auto-wake) does that later, so the outcome says the wake
 /// is scheduled, or queued while the window is hibernated.
-#[cfg(target_os = "macos")]
 fn schedule_agy_banner_wake<R: Runtime>(
     app: &AppHandle<R>,
     peer: &crate::engine::agent_bus::PeerRecord,

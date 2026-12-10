@@ -554,12 +554,10 @@ pub(crate) fn install(app: &tauri::AppHandle) {
 /// It joins the same queue the delegate in this process feeds, so it gets the
 /// same identity checks and the same open-or-snooze handling as a click this
 /// process received itself.
-#[cfg(target_os = "macos")]
 pub(crate) fn forward(app: &tauri::AppHandle, native: String, snooze: bool) -> Result<(), String> {
     enqueue_response(&app.state::<WorkbenchState>(), native, snooze)
 }
 
-#[cfg(any(target_os = "macos", test))]
 fn enqueue_response(host: &WorkbenchState, native: String, snooze: bool) -> Result<(), String> {
     let coordinator = host
         .0

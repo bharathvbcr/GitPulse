@@ -3548,6 +3548,43 @@
     ],
     "type": "object"
   },
+  "waylode_turn_checkpoint_record": {
+    "additionalProperties": false,
+    "properties": {
+      "event": {
+        "description": "Turn boundary kind to record",
+        "enum": [
+          "turn_start",
+          "turn_end"
+        ],
+        "maxLength": 32,
+        "type": "string"
+      },
+      "label": {
+        "description": "Optional short label for the checkpoint (redacted and bounded) (at most 200 characters)",
+        "maxLength": 200,
+        "minLength": 1,
+        "type": "string"
+      },
+      "repo_path": {
+        "description": "Absolute path to a git repository (at most 4096 characters)",
+        "maxLength": 4096,
+        "minLength": 1,
+        "type": "string"
+      },
+      "session_id": {
+        "description": "Optional agent session or conversation identifier (at most 256 bytes, UTF-8)",
+        "maxLength": 256,
+        "minLength": 1,
+        "type": "string"
+      }
+    },
+    "required": [
+      "repo_path",
+      "event"
+    ],
+    "type": "object"
+  },
   "waylode_turn_checkpoints": {
     "additionalProperties": false,
     "properties": {

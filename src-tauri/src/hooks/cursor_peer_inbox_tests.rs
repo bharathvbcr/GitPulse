@@ -57,6 +57,13 @@ fn cursor_payload(event: &str, repo: &std::path::Path) -> Value {
             "is_background_agent": false,
             "composer_mode": "agent",
         }),
+        "beforeSubmitPrompt" => json!({
+            "prompt": "refactor the parser",
+        }),
+        "stop" => json!({
+            "status": "completed",
+            "loop_count": 1,
+        }),
         _ => json!({
             "tool_name": "Shell",
             "tool_input": { "command": "npm test" },
@@ -76,7 +83,7 @@ fn cursor_payload(event: &str, repo: &std::path::Path) -> Value {
 #[test]
 fn every_shipped_cursor_hook_runs_peer_inbox_and_a_cursor_payload_gets_additional_context() {
     let commands = shipped_commands();
-    assert_eq!(commands.len(), 2, "{commands:?}");
+    assert_eq!(commands.len(), 4, "{commands:?}");
     let serial = crate::test_support::env::env_serial();
     let dir = tempfile::tempdir().unwrap();
     let home = dir.path().join("home");
@@ -92,7 +99,16 @@ fn every_shipped_cursor_hook_runs_peer_inbox_and_a_cursor_payload_gets_additiona
 
     for (event, command) in commands {
         let words: Vec<&str> = command.split_whitespace().collect();
-        assert_eq!(words, ["waylode-hook", "peer-inbox"], "{event}: {command}");
+        let expected_subcommand = if event == "stop" {
+            "stop-or-notify"
+        } else {
+            "peer-inbox"
+        };
+        assert_eq!(
+            words,
+            ["waylode-hook", expected_subcommand],
+            "{event}: {command}"
+        );
         assert!(
             SUBCOMMANDS.contains(&words[1]),
             "{event}: waylode-hook does not know {}",
@@ -114,6 +130,35 @@ fn every_shipped_cursor_hook_runs_peer_inbox_and_a_cursor_payload_gets_additiona
             HostKind::Cursor,
             "{event}: the payload alone names the host"
         );
+        if event == "beforeSubmitPrompt" {
+            // Cursor's beforeSubmitPrompt cannot inject additional_context, so
+            // run_peer_inbox stays silent and leaves pending peer-inbox
+            // messages untouched for sessionStart/postToolUse.
+            let output = run_peer_inbox(&input);
+            assert!(
+                output.render_for_host_kind(input.host, &event).is_none(),
+                "{event}: beforeSubmitPrompt must stay silent"
+            );
+            assert_eq!(
+                mailbox.pending(SESSION),
+                1,
+                "{event}: beforeSubmitPrompt must not claim peer-inbox messages"
+            );
+            // Drain so the next event in the loop starts clean.
+            let _ = mailbox.try_claim_batch(SESSION, 8, SystemTime::now());
+            continue;
+        }
+        if event == "stop" {
+            let output = stop_continue_in(&mailbox, &input);
+            assert!(output.is_none(), "{event}: Cursor stop must not continue");
+            assert_eq!(
+                mailbox.pending(SESSION),
+                1,
+                "{event}: Cursor stop must not claim peer-inbox messages"
+            );
+            let _ = mailbox.try_claim_batch(SESSION, 8, SystemTime::now());
+            continue;
+        }
         let output = peer_inbox_in(&mailbox, &input);
         let rendered = output
             .render_for_host_kind(input.host, &event)

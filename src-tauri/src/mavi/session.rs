@@ -900,6 +900,18 @@ impl Session {
             std::thread::sleep(Duration::from_millis(50));
         }
         let (baseline, baseline_note) = turn_baseline(take_fingerprint(&self.target));
+        let checkpoint_session_id = {
+            let core = self.core.lock().unwrap_or_else(|p| p.into_inner());
+            core.conversation_id
+                .clone()
+                .unwrap_or_else(|| self.id.clone())
+        };
+        capture_mavi_checkpoint(
+            &self.target,
+            crate::engine::turn_checkpoint::TurnEvent::TurnStart,
+            Some(&checkpoint_session_id),
+            None,
+        );
         let turn = {
             let mut core = self.core.lock().unwrap_or_else(|p| p.into_inner());
             if matches!(
@@ -1686,9 +1698,65 @@ impl Session {
                     );
                 }
             }
+            let checkpoint_session_id = {
+                let core = me.core.lock().unwrap_or_else(|p| p.into_inner());
+                core.conversation_id
+                    .clone()
+                    .unwrap_or_else(|| me.id.clone())
+            };
+            capture_mavi_checkpoint(
+                &target,
+                crate::engine::turn_checkpoint::TurnEvent::TurnEnd,
+                Some(&checkpoint_session_id),
+                None,
+            );
             me.core.lock().unwrap_or_else(|p| p.into_inner()).finishing = false;
         });
     }
+}
+
+/// Captures an in-process turn checkpoint for a local Mavi thread, respecting
+/// `turn_checkpoints.enabled`, repository trust, `CaptureGuard`, and the ledger.
+/// `MaviTarget::Ssh` threads skip cleanly without running local Git commands.
+fn capture_mavi_checkpoint(
+    target: &MaviTarget,
+    event: crate::engine::turn_checkpoint::TurnEvent,
+    session_id: Option<&str>,
+    label: Option<&str>,
+) {
+    capture_mavi_checkpoint_with(target, event, session_id, label, &|| {
+        crate::tool_config::turn_checkpoint_settings().enabled
+    });
+}
+
+fn capture_mavi_checkpoint_with(
+    target: &MaviTarget,
+    event: crate::engine::turn_checkpoint::TurnEvent,
+    session_id: Option<&str>,
+    label: Option<&str>,
+    enabled: &dyn Fn() -> bool,
+) {
+    let MaviTarget::Local { root } = target else {
+        return;
+    };
+    if !enabled() {
+        return;
+    }
+    let Some(git_root) = crate::engine::git_cli::find_git_root(std::path::Path::new(root)) else {
+        return;
+    };
+    if crate::repository_trust::require(&git_root).is_err() {
+        return;
+    }
+    let result = crate::engine::turn_checkpoint::record_in_process_checkpoint_with(
+        &git_root, event, session_id, label, enabled,
+    );
+    log::debug!(
+        target: "mavi",
+        "mavi turn checkpoint ({}): {:?}",
+        event.as_str(),
+        result.outcome
+    );
 }
 
 /// What a turn starts from, given the fingerprint read before it: the
@@ -3326,5 +3394,81 @@ done
             Duration::from_secs(5),
             || { session.summary().phase == MaviPhase::Ended }
         ));
+    }
+
+    #[test]
+    fn mavi_local_checkpoint_capture_respects_enabled_trust_and_skips_ssh() {
+        use crate::engine::turn_checkpoint::{list_turn_checkpoints, TurnEvent};
+        use crate::procguard::LockedSpawn as _;
+
+        let dir = tempfile::tempdir().unwrap();
+        let repo = dir.path().join("repo");
+        std::fs::create_dir_all(&repo).unwrap();
+        let git_ok = |args: &[&str]| {
+            let status = std::process::Command::new("git")
+                .args(args)
+                .current_dir(&repo)
+                .status_locked()
+                .unwrap();
+            assert!(status.success(), "git {args:?}");
+        };
+        git_ok(&["init", "-q", "-b", "main"]);
+        git_ok(&["config", "user.name", "t"]);
+        git_ok(&["config", "user.email", "t@t"]);
+        git_ok(&["config", "commit.gpgsign", "false"]);
+        std::fs::write(repo.join("a.txt"), "initial\n").unwrap();
+        git_ok(&["add", "a.txt"]);
+        git_ok(&["commit", "-q", "-m", "init"]);
+        let root = std::fs::canonicalize(&repo).unwrap();
+        let target = MaviTarget::Local {
+            root: root.to_string_lossy().into_owned(),
+        };
+
+        // Untrusted repo: no checkpoints or ledger rows even when enabled.
+        capture_mavi_checkpoint_with(&target, TurnEvent::TurnStart, Some("mavi-1"), None, &|| {
+            true
+        });
+
+        // Trust repo to inspect refs, and verify the untrusted capture wrote nothing.
+        crate::test_support::trust_repo(&root);
+        assert!(list_turn_checkpoints(root.to_str().unwrap(), 10)
+            .unwrap()
+            .entries
+            .is_empty());
+
+        // Trusted repo, but disabled: no checkpoints or ledger rows.
+        capture_mavi_checkpoint_with(&target, TurnEvent::TurnStart, Some("mavi-1"), None, &|| {
+            false
+        });
+        assert!(list_turn_checkpoints(root.to_str().unwrap(), 10)
+            .unwrap()
+            .entries
+            .is_empty());
+
+        // Trusted + enabled: captures turn_start and turn_end across all local backends.
+        std::fs::write(root.join("a.txt"), "before turn\n").unwrap();
+        capture_mavi_checkpoint_with(&target, TurnEvent::TurnStart, Some("mavi-1"), None, &|| {
+            true
+        });
+        std::fs::write(root.join("a.txt"), "after turn\n").unwrap();
+        capture_mavi_checkpoint_with(&target, TurnEvent::TurnEnd, Some("mavi-1"), None, &|| true);
+
+        let listed = list_turn_checkpoints(root.to_str().unwrap(), 10).unwrap();
+        assert_eq!(listed.entries.len(), 2, "{:?}", listed.entries);
+        let events: Vec<_> = listed
+            .entries
+            .iter()
+            .filter_map(|e| e.event.as_deref())
+            .collect();
+        assert!(events.contains(&"turn_start"));
+        assert!(events.contains(&"turn_end"));
+
+        // MaviTarget::Ssh skips cleanly without touching local Git.
+        let ssh = MaviTarget::Ssh {
+            host: "example.invalid".into(),
+            dir: "/remote/repo".into(),
+        };
+        capture_mavi_checkpoint_with(&ssh, TurnEvent::TurnStart, Some("ssh-1"), None, &|| true);
+        capture_mavi_checkpoint_with(&ssh, TurnEvent::TurnEnd, Some("ssh-1"), None, &|| true);
     }
 }

@@ -102,31 +102,7 @@ pub fn establish() -> Launch {
                     .bundleIdentifier()
                     .map(|identifier| identifier.to_string());
                 super::identity_migration::run(own.as_deref(), SHIPPED_IDENTIFIER);
-                // Agent hooks' command verdicts, answered here instead of by a
-                // `manvi serve` each hook would start.
-                primary.attach_gate(std::sync::Arc::new(|cwd, command| {
-                    crate::hooks::serve_gate(cwd, command)
-                }));
-                // The collision scan every Edit/Write hook would otherwise run
-                // itself, remembered for a few seconds (`insights::collision_memo`).
-                primary.attach_collision(std::sync::Arc::new(|repo, path| {
-                    crate::hooks::serve_collision(repo, path)
-                }));
-                // The git facets of `gitpulse_insights`, which every agent
-                // session's MCP process would otherwise scan for itself.
-                primary.attach_insights(std::sync::Arc::new(|repo| {
-                    crate::hooks::serve_insights(repo)
-                }));
-                // App-side git operation log snapshots (`refs/gitpulse/ops/*`)
-                // requested over the mailbox by the decide-only command-gate hook.
-                primary.attach_op_recorder(std::sync::Arc::new(|request, received| {
-                    crate::engine::GitWriter::serve_op_record(request, received)
-                }));
-                // Turn checkpoints (`refs/gitpulse/turns/*`) requested by the
-                // decide-only hook at turn boundaries, when the user enabled them.
-                primary.attach_turn_checkpointer(std::sync::Arc::new(|request| {
-                    crate::engine::turn_checkpoint::serve_turn_checkpoint(request)
-                }));
+                super::ipc::attach_early_sinks(&primary);
                 let _ = PRIMARY.set(primary);
             }
             launch
@@ -170,36 +146,7 @@ pub fn establish() -> Launch {
 /// while this one was starting are delivered first.
 pub fn attach(app: &tauri::AppHandle) {
     if let Some(primary) = PRIMARY.get() {
-        let orchestrate_app = app.clone();
-        primary.attach_terminal_orchestrate(std::sync::Arc::new(move |call| {
-            use tauri::Manager as _;
-            let terminals = orchestrate_app.state::<crate::terminal::TerminalSessions>();
-            let ui =
-                crate::terminal::orchestrate::AppOrchestrateUiSink::new(orchestrate_app.clone());
-            crate::terminal::orchestrate::execute(&terminals, &ui, call)
-        }));
-        let forwarded = app.clone();
-        primary.attach(move |request| super::answer_forwarded(&forwarded, request));
-        let deliver_app = app.clone();
-        primary.attach_agent_deliver(std::sync::Arc::new(move |request| {
-            super::serve_agent_deliver(&deliver_app, request)
-        }));
-        primary.attach_awake_status(std::sync::Arc::new(super::awake::mailbox_status_json));
-        primary.attach_awake_session(std::sync::Arc::new(|request| match request {
-            super::instance::Request::AwakeSession {
-                action,
-                duration_secs,
-                auto_agents,
-                screen_awake,
-                ..
-            } => super::awake::mailbox_session_action(
-                action,
-                *duration_secs,
-                *auto_agents,
-                *screen_awake,
-            ),
-            _ => Err("not an awake session request".into()),
-        }));
+        super::ipc::attach_app_sinks(primary, app);
     }
 }
 

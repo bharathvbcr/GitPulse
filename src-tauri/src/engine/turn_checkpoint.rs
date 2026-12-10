@@ -74,8 +74,6 @@ use std::time::{Duration, Instant};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
-// Only the macOS handler resolves a request's cwd to its repository root.
-#[cfg(target_os = "macos")]
 use crate::engine::git_cli::find_git_root;
 use crate::engine::git_cli::{
     git_captured, git_captured_with_stdin, git_text_capped, git_with_index, resolve_git_common_dir,
@@ -1690,7 +1688,6 @@ pub fn restore_turn_checkpoint(
 /// git process runs, no ref is written and no ledger row is appended (the row
 /// needs the repository's address, which reads Git). Otherwise every attempt
 /// writes one ledger row naming its outcome; the reply carries the same result.
-#[cfg(target_os = "macos")]
 pub fn serve_turn_checkpoint(
     request: &crate::desktop::instance::Request,
 ) -> Result<serde_json::Value, String> {
@@ -1700,7 +1697,6 @@ pub fn serve_turn_checkpoint(
 }
 
 /// [`serve_turn_checkpoint`] with where the setting is read from passed in.
-#[cfg(target_os = "macos")]
 pub(crate) fn serve_turn_checkpoint_with(
     request: &crate::desktop::instance::Request,
     enabled: &dyn Fn() -> bool,
@@ -1716,30 +1712,50 @@ pub(crate) fn serve_turn_checkpoint_with(
         return Err("not a turn-checkpoint request".into());
     };
     let event = TurnEvent::parse(event).ok_or("unknown turn checkpoint event")?;
+    let result = record_in_process_checkpoint_with(
+        Path::new(cwd),
+        event,
+        session_id.as_deref(),
+        label.as_deref(),
+        enabled,
+    );
+    serde_json::to_value(&result).map_err(|e| e.to_string())
+}
+
+/// Captures a turn checkpoint directly inside the desktop app process (for
+/// example, at Mavi local turn boundaries or via `serve_turn_checkpoint`),
+/// respecting `turn_checkpoints.enabled`, repository trust, `CaptureGuard`,
+/// and recording the corresponding ledger row.
+pub(crate) fn record_in_process_checkpoint_with(
+    cwd: &Path,
+    event: TurnEvent,
+    session_id: Option<&str>,
+    label: Option<&str>,
+    enabled: &dyn Fn() -> bool,
+) -> CaptureResult {
     if !enabled() {
-        return serde_json::to_value(CaptureResult::bare(
+        return CaptureResult::bare(
             CaptureOutcome::Skipped,
             event,
             Some("turn checkpoints are off: turn_checkpoints.enabled is not set".into()),
-        ))
-        .map_err(|e| e.to_string());
+        );
     }
-    let root = find_git_root(Path::new(cwd))
+    let root = find_git_root(cwd)
         .map(|p| p.to_string_lossy().into_owned())
-        .unwrap_or_else(|| cwd.clone());
+        .unwrap_or_else(|| cwd.to_string_lossy().into_owned());
     let cfg = CaptureConfig::production();
     let result = capture_turn_checkpoint(
         &root,
         &CaptureRequest {
             event,
-            session_id: session_id.as_deref(),
-            label: label.as_deref(),
+            session_id,
+            label,
         },
         &cfg,
     );
     crate::ledger::record_turn_checkpoint_event(
         &root,
-        session_id.as_deref(),
+        session_id,
         result.event.as_str(),
         result.outcome.as_str(),
         result.reason.as_deref(),
@@ -1765,7 +1781,7 @@ pub(crate) fn serve_turn_checkpoint_with(
         }),
         cfg.now_ms,
     );
-    serde_json::to_value(&result).map_err(|e| e.to_string())
+    result
 }
 
 #[cfg(test)]

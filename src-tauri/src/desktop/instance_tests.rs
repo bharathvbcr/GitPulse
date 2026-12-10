@@ -262,6 +262,7 @@ fn requests_are_bounded_before_anything_acts_on_them() {
 /// What `gitpulse_browser_open` sends reaches the owner's sink as is, and an
 /// owner that does not know the request (a GitPulse built before browser
 /// sessions) refuses it with a reason rather than accepting it silently.
+#[cfg(target_os = "macos")]
 #[test]
 fn a_browse_request_reaches_the_owner_and_an_older_owner_refuses_it() {
     let dir = profile();
@@ -300,6 +301,7 @@ fn a_browse_request_reaches_the_owner_and_an_older_owner_refuses_it() {
     drop(owner);
 }
 
+#[cfg(target_os = "macos")]
 #[test]
 fn a_browse_request_with_no_app_running_says_so() {
     let dir = profile();

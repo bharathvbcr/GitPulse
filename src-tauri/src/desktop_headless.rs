@@ -16,8 +16,10 @@ pub mod actions;
 pub mod awake;
 #[path = "desktop/identity_migration.rs"]
 pub mod identity_migration;
-#[cfg(target_os = "macos")]
 #[path = "desktop/instance.rs"]
 pub mod instance;
 #[path = "desktop/launch_agent.rs"]
 pub mod launch_agent;
+#[cfg(any(windows, test))]
+#[path = "desktop/win_pipe.rs"]
+pub(crate) mod win_pipe;

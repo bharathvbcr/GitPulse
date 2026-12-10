@@ -6,9 +6,21 @@
         "timeout": 5
       }
     ],
+    "beforeSubmitPrompt": [
+      {
+        "command": "waylode-hook peer-inbox",
+        "timeout": 5
+      }
+    ],
     "postToolUse": [
       {
         "command": "waylode-hook peer-inbox",
+        "timeout": 5
+      }
+    ],
+    "stop": [
+      {
+        "command": "waylode-hook stop-or-notify",
         "timeout": 5
       }
     ]

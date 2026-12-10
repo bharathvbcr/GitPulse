@@ -276,6 +276,12 @@ impl AgentCliExt for IntegrationHost {
 const CLAUDE_PROFILE_NOTE: &str = "Connect runs `claude` with its default profile; if you start \
      Claude Code with CLAUDE_CONFIG_DIR, use Copy setup prompt from that session instead.";
 
+/// Standalone Codex CLI does not ship native prompt-submit hooks; surface the
+/// policy-gated MCP checkpoint boundary path alongside Mavi's automatic capture.
+pub(crate) const CODEX_CHECKPOINT_NOTE: &str = "Standalone Codex CLI has no native \
+     prompt-submit hooks; use the policy-gated `waylode_turn_checkpoint_record` MCP tool at turn \
+     boundaries (or run Codex inside Mavi for automatic in-process checkpoints).";
+
 fn shell_quote(arg: &str) -> String {
     if arg.is_empty() {
         return "''".to_string();
@@ -1811,6 +1817,10 @@ pub fn build_plan(env: &ConnectEnv) -> ConnectPlan {
                         detail.push(' ');
                         detail.push_str(CLAUDE_PROFILE_NOTE);
                     }
+                    if matches!(agent, IntegrationHost::Codex) {
+                        detail.push(' ');
+                        detail.push_str(CODEX_CHECKPOINT_NOTE);
+                    }
                     plan.actions.push(ConnectAction {
                         id: format!("register:{}", agent.key()),
                         kind: ConnectActionKind::Register,
@@ -2828,6 +2838,38 @@ mod cursor_antigravity_tests {
         assert_eq!(
             std::fs::read_to_string(home.join(".cursor/mcp.json")).unwrap(),
             "{not json"
+        );
+    }
+
+    #[test]
+    fn codex_register_action_surfaces_policy_gated_checkpoint_mcp_tool() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path().join("home");
+        let bundle = dir.path().join("Waylode.app/Contents/MacOS");
+        std::fs::create_dir_all(&home).unwrap();
+        std::fs::create_dir_all(&bundle).unwrap();
+        std::fs::write(bundle.join("waylode-mcp"), b"#!/bin/sh\n").unwrap();
+        std::fs::write(bundle.join("waylode-hook"), b"#!/bin/sh\n").unwrap();
+
+        let runner = NoopRunner;
+        let find_codex = |name: &str| {
+            if name == "codex" {
+                Some("/usr/local/bin/codex".to_string())
+            } else {
+                None
+            }
+        };
+        let e = make_env(home, &bundle, &runner, &find_codex);
+        let plan = build_plan(&e);
+        let codex = plan
+            .actions
+            .iter()
+            .find(|a| a.id == "register:codex")
+            .expect("register:codex action");
+        assert!(
+            codex.detail.contains("waylode_turn_checkpoint_record"),
+            "expected Codex action detail to document waylode_turn_checkpoint_record, got: {}",
+            codex.detail
         );
     }
 }

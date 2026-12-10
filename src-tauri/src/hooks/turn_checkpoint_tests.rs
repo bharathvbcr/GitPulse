@@ -369,3 +369,81 @@ fn a_disabled_setting_or_an_untrusted_repository_leaves_no_ref_and_no_ledger_row
         assert_eq!(w.ledger_rows(), 0);
     }
 }
+
+#[test]
+fn antigravity_fresh_pre_invocation_takes_turn_start_and_mid_turn_step_does_not() {
+    let w = wired(true, true);
+    std::fs::write(w.repo.join("agy.txt"), "step1\n").unwrap();
+
+    // Fresh user turn (invocation_num == 1) captures turn_start.
+    let fresh = HookInput {
+        host: super::super::HostKind::Antigravity,
+        is_agy: true,
+        invocation_num: Some(1),
+        ..w.input("PreInvocation")
+    };
+    let _ = super::super::run_peer_inbox(&fresh);
+    let taken = w.checkpoints();
+    assert_eq!(taken.len(), 1, "{taken:?}");
+    assert_eq!(taken[0].event.as_deref(), Some("turn_start"));
+    assert_eq!(w.ledger_rows(), 1);
+
+    // Mid-turn step (invocation_num == 2) must NOT capture a turn_start checkpoint.
+    std::fs::write(w.repo.join("agy.txt"), "step2\n").unwrap();
+    let mid_turn = HookInput {
+        host: super::super::HostKind::Antigravity,
+        is_agy: true,
+        invocation_num: Some(2),
+        ..w.input("PreInvocation")
+    };
+    let _ = super::super::run_peer_inbox(&mid_turn);
+    assert_eq!(w.checkpoints().len(), 1);
+    assert_eq!(w.ledger_rows(), 1);
+}
+
+#[test]
+fn cursor_before_submit_prompt_and_stop_capture_turn_boundaries() {
+    use crate::agent_mailbox::Mailbox;
+    let w = wired(true, true);
+    let root_str = w.repo.to_string_lossy().into_owned();
+    std::fs::write(w.repo.join("cursor.txt"), "before\n").unwrap();
+
+    // Cursor `beforeSubmitPrompt` carries `conversation_id` + `workspace_roots` (no `cwd`).
+    let start_payload = serde_json::json!({
+        "conversation_id": SESSION,
+        "hook_event_name": "beforeSubmitPrompt",
+        "cursor_version": "2.0.0",
+        "workspace_roots": [root_str],
+        "prompt": "update cursor.txt"
+    });
+    let start_input = HookInput::from_value(&start_payload);
+    assert!(start_input.is_cursor);
+    assert_eq!(start_input.session_id, SESSION);
+    assert_eq!(start_input.cwd, w.repo.to_string_lossy());
+
+    let out = super::super::run_peer_inbox(&start_input);
+    assert!(out.is_silent());
+    let taken = w.checkpoints();
+    assert_eq!(taken.len(), 1, "{taken:?}");
+    assert_eq!(taken[0].event.as_deref(), Some("turn_start"));
+
+    // Modify file during the turn, then fire Cursor `stop`.
+    std::fs::write(w.repo.join("cursor.txt"), "after\n").unwrap();
+    let stop_payload = serde_json::json!({
+        "conversation_id": SESSION,
+        "hook_event_name": "stop",
+        "cursor_version": "2.0.0",
+        "workspace_roots": [w.repo.to_string_lossy()],
+        "status": "completed",
+        "loop_count": 1
+    });
+    let stop_input = HookInput::from_value(&stop_payload);
+    let mailbox = Mailbox::at_default().unwrap();
+    assert!(super::super::stop_continue_in(&mailbox, &stop_input).is_none());
+    let taken = w.checkpoints();
+    assert_eq!(taken.len(), 2, "{taken:?}");
+    let events: Vec<_> = taken.iter().filter_map(|c| c.event.as_deref()).collect();
+    assert!(events.contains(&"turn_start"), "{taken:?}");
+    assert!(events.contains(&"turn_end"), "{taken:?}");
+    assert_eq!(w.ledger_rows(), 2);
+}
