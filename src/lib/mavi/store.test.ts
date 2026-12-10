@@ -875,4 +875,151 @@ describe("maviStore panes and shared context", () => {
     } as unknown as Parameters<typeof buildClientTranscript>[0];
     expect(buildClientTranscript(tl)).toBe("User: [shared context from “Other”] Carry on");
   });
+
+  it("evicts least-recently-used off-pane timelines on pane replacement and transparently replays on reopen", async () => {
+    const { MAX_OFF_PANE_TIMELINES } = await import("./store.svelte");
+    const store = await freshStore();
+    const keys: string[] = [];
+    for (let i = 0; i < MAX_OFF_PANE_TIMELINES + 3; i++) {
+      const k = await store.create({
+        target: { kind: "ssh", host: `lru-${i}`, dir: "~" },
+        mode: "ask",
+        firstMessage: `msg-${i}`,
+      });
+      const sid = store.record(k)!.sessionId!;
+      host.replays.set(sid, {
+        entries: [{ seq: 1, line: line({ type: "mavi_user", text: `replayed-${i}`, turn: 1 }) }],
+      });
+      keys.push(k);
+    }
+
+    // Active pane holds keys[last]; at most MAX_OFF_PANE_TIMELINES off-pane timelines stay loaded.
+    const activeKey = keys[keys.length - 1]!;
+    expect(store.openKey).toBe(activeKey);
+    expect(store.timelines[activeKey]).toBeDefined();
+    // Oldest two off-pane timelines were evicted.
+    expect(store.timelines[keys[0]!]).toBeUndefined();
+    expect(store.timelines[keys[1]!]).toBeUndefined();
+    const offPaneLoaded = keys.slice(0, -1).filter((k) => store.timelines[k] !== undefined);
+    expect(offPaneLoaded).toHaveLength(MAX_OFF_PANE_TIMELINES);
+
+    // Reopening an evicted thread replays from maviClient.events transparently.
+    await store.open(keys[0]!);
+    expect(store.timelines[keys[0]!]).toBeDefined();
+    expect(store.timelines[keys[0]!]!.items.some((i) => i.kind === "user" && i.text === "replayed-0")).toBe(true);
+  });
+
+  it("evicts off-pane timelines on closePane, clearPane, and shareContext while protecting shown and loading threads", async () => {
+    const { MAX_OFF_PANE_TIMELINES } = await import("./store.svelte");
+    const store = await freshStore();
+    const paneKeys: string[] = [];
+    // Fill 4 split panes (all protected while shown).
+    const first = await store.create({ target: local, mode: "ask", firstMessage: "p0" });
+    paneKeys.push(first);
+    for (let i = 1; i < MAX_PANES; i++) {
+      await store.split(null);
+      const k = await store.create({ target: { kind: "ssh", host: `p${i}`, dir: "~" }, mode: "ask", firstMessage: `p${i}` });
+      paneKeys.push(k);
+    }
+    // Create 2 more threads in pane 0 so 2 threads go off-pane while 4 panes stay occupied.
+    store.focusPane(store.panes[0]!.id);
+    const extra1 = await store.create({ target: { kind: "ssh", host: "e1", dir: "~" }, mode: "ask", firstMessage: "e1" });
+    const extra2 = await store.create({ target: { kind: "ssh", host: "e2", dir: "~" }, mode: "ask", firstMessage: "e2" });
+    // Currently shown: [extra2, paneKeys[1], paneKeys[2], paneKeys[3]].
+    // Off-pane: [paneKeys[0], extra1] (2 <= 4, all retained).
+    expect(store.timelines[paneKeys[0]!]).toBeDefined();
+    expect(store.timelines[extra1]).toBeDefined();
+
+    // Closing and clearing panes moves those threads off-pane and evicts past the cap.
+    store.closePane(store.panes[3]!.id);
+    store.closePane(store.panes[2]!.id);
+    store.clearPane(store.panes[1]!.id);
+    // Now shown: [extra2]; off-pane candidates were 5 -> oldest (paneKeys[0]) evicted.
+    expect(store.timelines[extra2]).toBeDefined();
+    expect(store.timelines[paneKeys[0]!]).toBeUndefined();
+
+    // Prepare an evicted thread's replay for shareContext (transcript mode).
+    const sid0 = store.record(paneKeys[0]!)!.sessionId!;
+    host.replays.set(sid0, {
+      entries: [{ seq: 1, line: line({ type: "mavi_user", text: "from evicted thread", turn: 1 }) }],
+    });
+    const shared = await store.shareContext(paneKeys[0]!, extra2, "transcript");
+    expect(shared.ok).toBe(true);
+    // shareContext loaded paneKeys[0] (MRU) and ran eviction so off-pane count stays capped.
+    const offPaneAfterShare = Object.keys(store.timelines).filter((k) => !store.paneShowing(k));
+    expect(offPaneAfterShare.length).toBeLessThanOrEqual(MAX_OFF_PANE_TIMELINES);
+    expect(store.timelines[paneKeys[0]!]).toBeDefined();
+  });
+
+  it("never evicts a thread currently replaying in #loading and handles sessionId === null cleanly on reopen", async () => {
+    const { MAX_OFF_PANE_TIMELINES } = await import("./store.svelte");
+    const { maviClient } = await import("./client");
+    const store = await freshStore();
+
+    // Create MAX_OFF_PANE_TIMELINES + 2 threads so thread 0 gets evicted.
+    const keys: string[] = [];
+    for (let i = 0; i < MAX_OFF_PANE_TIMELINES + 2; i++) {
+      keys.push(
+        await store.create({ target: { kind: "ssh", host: `load-${i}`, dir: "~" }, mode: "ask", firstMessage: `t-${i}` })
+      );
+    }
+    expect(store.timelines[keys[0]!]).toBeUndefined();
+
+    // Start replaying keys[0] via a deferred maviClient.events call, then switch away before it resolves.
+    let resolveEvents!: (val: { entries: MaviEntry[]; summary: MaviSummary }) => void;
+    vi.mocked(maviClient.events).mockImplementationOnce(
+      () =>
+        new Promise((resolve) => {
+          resolveEvents = resolve;
+        })
+    );
+    const loadingPromise = store.open(keys[0]!);
+    // While keys[0] is in #loading, replace the pane with another thread and clear panes.
+    await store.open(keys[keys.length - 1]!);
+    store.clearPane(store.panes[0]!.id);
+    // Resolve the deferred replay: it must still finish cleanly without throwing.
+    resolveEvents({
+      entries: [{ seq: 1, line: line({ type: "mavi_user", text: "slow replay", turn: 1 }) }],
+      summary: summary(store.record(keys[0]!)!.sessionId!),
+    });
+    await loadingPromise;
+
+    // A thread with sessionId === null that gets evicted recreates emptyThread() on reopen.
+    const nullKey = keys[1]!;
+    store.record(nullKey)!.sessionId = null;
+    delete store.timelines[nullKey];
+    await store.open(nullKey);
+    expect(store.timelines[nullKey]).toBeDefined();
+    expect(store.timelines[nullKey]!.items).toEqual([]);
+  });
+
+  it("keeps #announceFiles and threadStatus working when a thread timeline is evicted", async () => {
+    const { MAX_OFF_PANE_TIMELINES } = await import("./store.svelte");
+    const store = await freshStore();
+    const localKey = await store.create({ target: local, mode: "ask", firstMessage: "edit files" });
+    const localSession = store.record(localKey)!.sessionId!;
+
+    // Push localKey out of the off-pane LRU cache.
+    for (let i = 0; i < MAX_OFF_PANE_TIMELINES + 1; i++) {
+      await store.create({ target: { kind: "ssh", host: `other-${i}`, dir: "~" }, mode: "ask", firstMessage: `o-${i}` });
+    }
+    expect(store.timelines[localKey]).toBeUndefined();
+
+    // File-change announcements still fire for evicted threads.
+    const announced: string[] = [];
+    const unsub = store.onFileChanged((_rec, path) => announced.push(path));
+    host.entries!(localSession, [
+      { seq: 10, line: line({ type: "user", tool_use_result: { filePath: "/repo/src/app.ts" } }) },
+    ]);
+    unsub();
+    expect(announced).toContain("src/app.ts");
+    // Timeline remains evicted (not mutated back into memory).
+    expect(store.timelines[localKey]).toBeUndefined();
+
+    // threadStatus falls back to host MaviSummary when timeline is evicted.
+    host.status!(summary(localSession, { phase: "approval", pending: 1 }));
+    expect(store.status(store.record(localKey)!)).toBe("needs_you");
+    host.status!(summary(localSession, { phase: "working", pending: 0 }));
+    expect(store.status(store.record(localKey)!)).toBe("working");
+  });
 });
