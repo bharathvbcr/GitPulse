@@ -1402,6 +1402,27 @@
           ),
         track,
         onError: (step, err) => diagnostics.warn(`boot:${step}`, err),
+        scheduleIdleWarmup: () => {
+          if (listeners.disposed) return;
+          const warmupAbort = new AbortController();
+          const startWarmup = () => {
+            if (listeners.disposed || warmupAbort.signal.aborted) return;
+            void repoStore.warmParkedTabs({ signal: warmupAbort.signal });
+          };
+          if (typeof requestIdleCallback === "function") {
+            const idleId = requestIdleCallback(startWarmup);
+            track(() => {
+              warmupAbort.abort();
+              if (typeof cancelIdleCallback === "function") cancelIdleCallback(idleId);
+            });
+          } else {
+            const timerId = setTimeout(startWarmup, 0);
+            track(() => {
+              warmupAbort.abort();
+              clearTimeout(timerId);
+            });
+          }
+        },
       },
       [...$repoStore.recentRepos],
       shellHandlers,

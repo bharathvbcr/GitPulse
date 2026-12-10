@@ -577,10 +577,10 @@ export function createHydrationController(deps: HydrationDeps) {
     const run = (snapshotRuns.get(id) ?? 0) + 1;
     snapshotRuns.set(id, run);
     const pollsAtStart = statusPollApplied.get(id) ?? 0;
-    if (familyUnknown.has(id) && (facet === "all" || facet === "branches")) {
-      await learnFamily(id, path, generation);
-      if (snapshotRuns.get(id) !== run) return;
-    }
+    const learnFamilyPromise =
+      familyUnknown.has(id) && (facet === "all" || facet === "branches")
+        ? learnFamily(id, path, generation)
+        : null;
     const previousStatus =
       facet === "status" || facet === "all" ? statusControllers.get(id) : undefined;
     const statusController =
@@ -598,7 +598,10 @@ export function createHydrationController(deps: HydrationDeps) {
         if (snapshotRuns.get(id) !== run) return;
         patch = statusData;
       } else if (facet === "branches") {
-        const branchData = await loadBranchGraphFacet(path);
+        const [branchData] = await Promise.all([
+          loadBranchGraphFacet(path),
+          learnFamilyPromise,
+        ]);
         if (snapshotRuns.get(id) !== run) return;
         const live = deps.sessionById(id);
         if (live) {
@@ -615,7 +618,7 @@ export function createHydrationController(deps: HydrationDeps) {
       } else {
         const pendingSnapshot = loadSnapshot(path, statusController?.signal);
         previousStatus?.abort();
-        const raw = await pendingSnapshot;
+        const [raw] = await Promise.all([pendingSnapshot, learnFamilyPromise]);
         if (snapshotRuns.get(id) !== run) return;
         const live = deps.sessionById(id);
         if (live) {

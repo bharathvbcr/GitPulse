@@ -206,9 +206,21 @@ describe("restoring more repositories than the watch pool", () => {
     await store.restoreWorkspace();
     expect(get(store).openTabs).toHaveLength(total);
     expect(get(store).currentPath).toBe(repo(60));
+    // Active-first restore: only the active tab is watched and read at boot.
+    expect(native.watched.size).toBe(1);
+    expect(native.log).toEqual([`watch ${repo(60)}`]);
+    expect(native.reads).toEqual([repo(60)]);
+    const parkedAfterBoot = get(store).openTabs.filter((tab) => tab.watch === "parked");
+    expect(parkedAfterBoot).toHaveLength(total - 1);
+    for (const tab of parkedAfterBoot) {
+      expect(tab.isLoading).toBe(false);
+      expect(tab.countsKnown).toBe(false);
+    }
+
+    // Post-boot idle warm-up fills the rest of the watch pool up to WATCH_POOL_SIZE.
+    await store.warmParkedTabs();
     expect(native.watched.size).toBe(WATCH_POOL_SIZE);
     expect(native.log.filter((line) => line.startsWith("watch "))).toHaveLength(WATCH_POOL_SIZE);
-    // The active repository is the first one watched and the first one read.
     expect(native.log[0]).toBe(`watch ${repo(60)}`);
     expect(native.reads[0]).toBe(repo(60));
     expect(new Set(native.reads).size).toBe(WATCH_POOL_SIZE);
@@ -236,6 +248,8 @@ describe("a restore that replaces live sessions", () => {
     const store = makeStore(native.invoke, storage);
     for (let i = 0; i < WATCH_POOL_SIZE; i += 1) await store.openRepo(repo(i));
     await store.restoreWorkspace();
+    expect(get(store).openTabs.filter((tab) => tab.watch === "watching")).toHaveLength(1);
+    await store.warmParkedTabs();
     const live = get(store).openTabs.filter((tab) => tab.watch === "watching");
     expect(live).toHaveLength(WATCH_POOL_SIZE);
   });
@@ -270,8 +284,8 @@ describe("restore cost does not grow with the workspace", () => {
     const full = await restore(MAX_OPEN_TABS);
     expect(get(full.store).openTabs).toHaveLength(MAX_OPEN_TABS);
     expect(full.publishes).toBe(small.publishes);
-    expect(full.native.watched.size).toBe(WATCH_POOL_SIZE);
-    expect(new Set(full.native.reads).size).toBe(WATCH_POOL_SIZE);
+    expect(full.native.watched.size).toBe(1);
+    expect(new Set(full.native.reads).size).toBe(1);
   }, 30_000);
 
   it("refuses the tab after the last one, and names the bound", async () => {

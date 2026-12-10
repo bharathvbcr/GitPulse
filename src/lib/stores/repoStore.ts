@@ -532,15 +532,14 @@ export function createRepoStore(deps: RepoStoreDeps = {}) {
     applyToSession(session.id, generation, {
       isLoading: !session.hasHydrated,
     });
-    await hydration.hydrate(session.id, session.path, generation, facet);
-    const latest = internal.sessions[session.id];
-    if (
-      latest &&
+    const shouldLoadGraph =
       internal.workspace.activeId === session.id &&
-      (facet === "all" || facet === "branches")
-    ) {
-      void graph.loadGraph(latest.path, latest.searchQuery, latest.selectedBranch);
+      (facet === "all" || facet === "branches");
+    const hydratePromise = hydration.hydrate(session.id, session.path, generation, facet);
+    if (shouldLoadGraph) {
+      void graph.loadGraph(session.path, session.searchQuery, session.selectedBranch);
     }
+    await hydratePromise;
   }
 
   let mutationRunner!: ReturnType<typeof createMutationRunner>;

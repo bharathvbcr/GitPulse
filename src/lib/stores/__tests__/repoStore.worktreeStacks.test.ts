@@ -249,11 +249,16 @@ describe("a family learned after the first open", () => {
     await store.restoreWorkspace();
     expect(atFirstRead).not.toBeNull();
     expect(atFirstRead!.paths).toEqual([wt("a"), OTHER, MAIN]);
-    expect(atFirstRead!.families[0]).toBeTruthy();
-    expect(atFirstRead!.families[0]).toBe(atFirstRead!.families[2]);
-    expect(reads[0]).toBe(MAIN);
-    expect(new Set(reads)).toEqual(new Set([MAIN, wt("a"), OTHER]));
+    // Active tab resolves its family before the first git read; inactive tabs stay parked until activated or warmed.
+    expect(atFirstRead!.families[2]).toBeTruthy();
+    expect(atFirstRead!.families[0]).toBeNull();
+    expect(reads).toEqual([MAIN]);
     expect(get(store).openTabs.find((t) => t.isActive)?.path).toBe(MAIN);
+
+    // Warming parked tabs resolves inactive families and hydrates them.
+    await store.warmParkedTabs();
+    expect(familyOf(store, wt("a"))).toBe(familyOf(store, MAIN));
+    expect(new Set(reads)).toEqual(new Set([MAIN, wt("a"), OTHER]));
   });
 
   it("asks once per hydrate and never loops when the backend reports no family at all", async () => {

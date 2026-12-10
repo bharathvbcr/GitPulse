@@ -245,4 +245,26 @@ describe("runBootSequence", () => {
     expect(h2.log).toContain("unsub-native-shell");
     expect(h2.log).toContain("unlisten-repo-changed");
   });
+
+  it("invokes optional scheduleIdleWarmup only after repo-changed-listen completes and isolates throws", async () => {
+    const h = createHarness({
+      scheduleIdleWarmup: () => {
+        h.log.push("schedule-idle-warmup");
+      },
+    });
+    await runBootSequence(h.deps, [...RECENTS], {} as never);
+    expect(h.log.at(-1)).toBe("schedule-idle-warmup");
+    expect(h.log.indexOf("schedule-idle-warmup")).toBeGreaterThan(
+      h.log.indexOf("listen-repo-changed"),
+    );
+    expect(h.errors).toEqual([]);
+
+    const hThrow = createHarness({
+      scheduleIdleWarmup: () => {
+        throw new Error("warmup scheduling unavailable");
+      },
+    });
+    await expect(runBootSequence(hThrow.deps, [], {} as never)).resolves.toBeUndefined();
+    expect(hThrow.errors).toEqual([]);
+  });
 });
