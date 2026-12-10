@@ -882,11 +882,12 @@
       "repo": "devcouncil",
       "root_env": "GITPULSE_DEVCOUNCIL_ROOT",
       "path": "backend/contracts",
-      "commit": "50c59247868fa3ffa0a9958ffefe97ce8e29e918"
+      "commit": "42ac73ba327e44aa063750b12f86652a9249c911"
     },
     "files": {
-      "CHECKSUMS": "4a5ba9511a851e326e7eb34ab756d008540a07a52a1bb92ade8d2668d812f299",
-      "README.md": "bd7cd4031d4be6ae091b260078d55e17d471997481bf638fe9155480dade1251",
+      "CHECKSUMS": "d038f941127d57a1cd32f70ea17df651ef40cefadc08c49c8dbe0704fe9c6fd7",
+      "README.md": "f4148d1db765b8a77954c68c9063c8a290502b6e93f111f347dfb6378a9b2ae1",
+      "completeness.schema.json": "3ba12b9e77d285dfdd55af8f140cb162179ec20736a6a3679a86975188715b7f",
       "dcgrep.stdio.v1.schema.json": "6dd6dac9b6e80e59dcca47daeea39f133223483a83c96a015977c9b55d5ab8c9",
       "dcstore.stdio.v1.schema.json": "b727daeba1535360bbced043c1d7d7d52caf2e1a6fca75cb1a0157bc4998665c",
       "dcverify.stdio.v1.schema.json": "33fddf1ae640a76d108bc2a0dd576172c2be5ed4b2b00b60ae3ba0c9c8a6ed2c",

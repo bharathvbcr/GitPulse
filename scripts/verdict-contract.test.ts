@@ -37,6 +37,22 @@ describe("vendored contracts are unmodified", () => {
     expect(names).toEqual(onDisk);
   });
 
+  it("completeness.schema.json defines all required CompletenessEnvelope fields", () => {
+    const completenessSchema = JSON.parse(
+      readFileSync(contractsUrl("completeness.schema.json"), "utf8"),
+    );
+    expect(completenessSchema.additionalProperties).toBe(false);
+    expect([...completenessSchema.required].sort()).toEqual([
+      "call_blind_files",
+      "cap_truncation",
+      "graph_coverage_gaps",
+      "resolution",
+      "staleness",
+      "unmatched_targets",
+      "unresolved_namesakes",
+    ]);
+  });
+
   for (const line of recorded) {
     const [want, name] = line.split(/\s{2,}/);
     it(`${name} matches its recorded checksum`, () => {
