@@ -144,8 +144,8 @@
   // used to change nothing, and they are the rows hovered most. Text colour
   // stays with the caller (a selected tag reads in accent, a branch does not).
   function rowSurface(current: boolean, selected: boolean, keyboard: boolean): string {
-    if (current) return "bg-accent/15 ring-accent/40 hover:bg-accent/20 hover:ring-accent/60";
-    if (selected) return "bg-accent/10 ring-accent/20 hover:bg-accent/15 hover:ring-accent/40";
+    if (current) return "gp-surface-tint ring-accent/40 hover:bg-surfaceHover hover:ring-accent/60";
+    if (selected) return "gp-surface-tint ring-accent/20 hover:bg-surfaceHover hover:ring-accent/40";
     if (keyboard) return "bg-surfaceHover ring-border hover:ring-accent/30";
     return "ring-border/60 hover:bg-surfaceHover hover:ring-border";
   }

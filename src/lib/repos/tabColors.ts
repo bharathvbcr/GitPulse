@@ -34,16 +34,28 @@ export const TAB_COLOR_LABEL: Record<TabColor, string> = {
   pink: "Pink",
 };
 
-/** Solid ink for marks and swatches. Saturated enough to read on light and dark surfaces. */
+/** Solid ink for marks and swatches. Held to >= 4.5:1 against #ffffff for monogram tiles. */
 export const TAB_COLOR_INK: Record<TabColor, string> = {
   red: "#e11d48",
-  orange: "#ea580c",
-  amber: "#d97706",
-  green: "#059669",
-  teal: "#0d9488",
+  orange: "#c2410c",
+  amber: "#b45309",
+  green: "#047857",
+  teal: "#0f766e",
   blue: "#2563eb",
   violet: "#7c3aed",
   pink: "#db2777",
+};
+
+/** Lighter ink for icons and text painted directly over dark tab surfaces (>= 4.5:1 on dark surfaces). */
+export const TAB_COLOR_DARK_INK: Record<TabColor, string> = {
+  red: "#fb7185",
+  orange: "#fb923c",
+  amber: "#fbbf24",
+  green: "#34d399",
+  teal: "#2dd4bf",
+  blue: "#60a5fa",
+  violet: "#a78bfa",
+  pink: "#f472b6",
 };
 
 export interface GroupColor {
