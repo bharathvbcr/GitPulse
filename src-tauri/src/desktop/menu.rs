@@ -7,10 +7,27 @@ use tauri::{AppHandle, Runtime};
 
 /// File-menu accelerators for repository tabs. CmdOrCtrl+1–9 jump to a
 /// repository tab (`REPO_TAB_BINDINGS`); the views take a different chord.
-const CLOSE_REPO_TAB_ACCEL: &str = "CmdOrCtrl+Shift+W";
+///
+/// Off macOS, `Ctrl+Shift+W`, `Ctrl+Tab`, and `Ctrl+Shift+Tab` belong to the
+/// terminal tab strip (`src/lib/terminal/tabs.ts`). A static native menu
+/// accelerator intercepts those chords before WebView2 / WebKitGTK sees them,
+/// so they are macOS-only here; the items remain clickable in the File menu.
+#[cfg(target_os = "macos")]
+const CLOSE_REPO_TAB_ACCEL: Option<&str> = Some("CmdOrCtrl+Shift+W");
+#[cfg(not(target_os = "macos"))]
+const CLOSE_REPO_TAB_ACCEL: Option<&str> = None;
+
 const REOPEN_REPO_TAB_ACCEL: &str = "CmdOrCtrl+Shift+Y";
-const NEXT_REPO_TAB_ACCEL: &str = "Ctrl+Tab";
-const PREV_REPO_TAB_ACCEL: &str = "Ctrl+Shift+Tab";
+
+#[cfg(target_os = "macos")]
+const NEXT_REPO_TAB_ACCEL: Option<&str> = Some("Ctrl+Tab");
+#[cfg(not(target_os = "macos"))]
+const NEXT_REPO_TAB_ACCEL: Option<&str> = None;
+
+#[cfg(target_os = "macos")]
+const PREV_REPO_TAB_ACCEL: Option<&str> = Some("Ctrl+Shift+Tab");
+#[cfg(not(target_os = "macos"))]
+const PREV_REPO_TAB_ACCEL: Option<&str> = None;
 
 /// The Work view's accelerator (the other views take `VIEW_TAB_BINDINGS_*`).
 const WORK_ACCEL: &str = "F10";
@@ -24,13 +41,50 @@ const SETTINGS_ACCEL: &str = "CmdOrCtrl+,";
 /// key for "open the context menu", and `CommitRow` and `FileTreePanel` both
 /// implement it as exactly that — a native menu accelerator is consumed before
 /// the webview sees the keystroke, so binding Fleet to it took the only
-/// keyboard route to those context menus away. ⌘⇧F is free and sits beside
-/// ⌘F (Search Commits) rather than on top of a reserved chord.
+/// keyboard route to those context menus away. ⌘⇧F is free on macOS and sits
+/// beside ⌘F (Search Commits); off macOS, `Ctrl+Shift+F` belongs to terminal
+/// find (`src/lib/terminal/viewControls.ts`), so Fleet carries no static
+/// native accelerator there.
+#[cfg(target_os = "macos")]
 const FLEET_ACCEL: &str = "CmdOrCtrl+Shift+F";
 
 /// Agents accelerator. ⌘⇧A is free: the webview shortcut table does not
 /// claim it, and it sits beside Fleet rather than on a reserved chord.
 const AGENTS_ACCEL: &str = "CmdOrCtrl+Shift+A";
+
+/// Static accelerators that collide with shell plain-Control chords, terminal
+/// chords, or `DEFAULT_KEYS` (`agent.next_urgent`) off macOS. Kept unchanged
+/// on macOS; removed off macOS so keystrokes reach the focused terminal and
+/// webview without native menu interception.
+#[cfg(target_os = "macos")]
+const OPEN_ACCEL: Option<&str> = Some("CmdOrCtrl+O");
+#[cfg(not(target_os = "macos"))]
+const OPEN_ACCEL: Option<&str> = None;
+
+#[cfg(target_os = "macos")]
+const SEARCH_COMMITS_ACCEL: Option<&str> = Some("CmdOrCtrl+F");
+#[cfg(not(target_os = "macos"))]
+const SEARCH_COMMITS_ACCEL: Option<&str> = None;
+
+#[cfg(target_os = "macos")]
+const REFRESH_ACCEL: Option<&str> = Some("CmdOrCtrl+R");
+#[cfg(not(target_os = "macos"))]
+const REFRESH_ACCEL: Option<&str> = None;
+
+#[cfg(target_os = "macos")]
+const TOGGLE_THEME_ACCEL: Option<&str> = Some("CmdOrCtrl+Shift+T");
+#[cfg(not(target_os = "macos"))]
+const TOGGLE_THEME_ACCEL: Option<&str> = None;
+
+#[cfg(target_os = "macos")]
+const PUSH_ACCEL: Option<&str> = Some("CmdOrCtrl+Shift+U");
+#[cfg(not(target_os = "macos"))]
+const PUSH_ACCEL: Option<&str> = None;
+
+#[cfg(target_os = "macos")]
+const SHORTCUTS_ACCEL: Option<&str> = Some("CmdOrCtrl+/");
+#[cfg(not(target_os = "macos"))]
+const SHORTCUTS_ACCEL: Option<&str> = None;
 
 /// File-menu digit shortcuts: ⌘1–⌘8 select repository tab 1–8 and ⌘9 the last
 /// one, as a browser does. The same on every OS, and a native accelerator so it
@@ -251,7 +305,7 @@ pub fn build_native_menu<R: Runtime>(
         )?)?;
     }
 
-    let open_item = item(app, actions::OPEN, "Open Repository…", Some("CmdOrCtrl+O"))?;
+    let open_item = item(app, actions::OPEN, "Open Repository…", OPEN_ACCEL)?;
     let clone_item = item(
         app,
         actions::CLONE,
@@ -262,7 +316,7 @@ pub fn build_native_menu<R: Runtime>(
         app,
         actions::CLOSE_TAB,
         "Close Repository Tab",
-        Some(CLOSE_REPO_TAB_ACCEL),
+        CLOSE_REPO_TAB_ACCEL,
     )?;
     let reopen_tab_item = item(
         app,
@@ -274,13 +328,13 @@ pub fn build_native_menu<R: Runtime>(
         app,
         actions::NEXT_REPO_TAB,
         "Next Repository Tab",
-        Some(NEXT_REPO_TAB_ACCEL),
+        NEXT_REPO_TAB_ACCEL,
     )?;
     let prev_tab_item = item(
         app,
         actions::PREV_REPO_TAB,
         "Previous Repository Tab",
-        Some(PREV_REPO_TAB_ACCEL),
+        PREV_REPO_TAB_ACCEL,
     )?;
     // Built from REPO_TAB_BINDINGS for the same reason as the view items: the
     // table is the one place the digits are listed.
@@ -325,6 +379,7 @@ pub fn build_native_menu<R: Runtime>(
     }
     let file_menu = Submenu::with_items(app, "File", true, &file_refs)?;
 
+    #[cfg(target_os = "macos")]
     let edit_menu = Submenu::with_items(
         app,
         "Edit",
@@ -337,6 +392,28 @@ pub fn build_native_menu<R: Runtime>(
             &PredefinedMenuItem::copy(app, None)?,
             &PredefinedMenuItem::paste(app, None)?,
             &PredefinedMenuItem::select_all(app, None)?,
+        ],
+    )?;
+
+    // Off macOS, `PredefinedMenuItem` Edit items register native `Ctrl+Z`,
+    // `Ctrl+Y`, `Ctrl+X`, `Ctrl+C`, `Ctrl+V`, and `Ctrl+A` accelerators in the
+    // OS accelerator table, which intercepts shell control keys (like SIGINT on
+    // `Ctrl+C`) before the webview/terminal receives them. Plain menu items
+    // without static accelerators keep the Edit menu clickable while letting
+    // keystrokes reach the focused terminal or editor directly.
+    #[cfg(not(target_os = "macos"))]
+    let edit_menu = Submenu::with_items(
+        app,
+        "Edit",
+        true,
+        &[
+            &MenuItem::with_id(app, "edit-undo", "Undo", true, None::<&str>)?,
+            &MenuItem::with_id(app, "edit-redo", "Redo", true, None::<&str>)?,
+            &PredefinedMenuItem::separator(app)?,
+            &MenuItem::with_id(app, "edit-cut", "Cut", true, None::<&str>)?,
+            &MenuItem::with_id(app, "edit-copy", "Copy", true, None::<&str>)?,
+            &MenuItem::with_id(app, "edit-paste", "Paste", true, None::<&str>)?,
+            &MenuItem::with_id(app, "edit-select-all", "Select All", true, None::<&str>)?,
         ],
     )?;
 
@@ -356,7 +433,10 @@ pub fn build_native_menu<R: Runtime>(
         default_accelerator(actions::TAB_WORK),
     )?;
     let sep_one = PredefinedMenuItem::separator(app)?;
+    #[cfg(target_os = "macos")]
     let fleet_item = item(app, actions::FLEET, "Fleet", Some(FLEET_ACCEL))?;
+    #[cfg(not(target_os = "macos"))]
+    let fleet_item = item(app, actions::FLEET, "Fleet", None)?;
     let agents_item = item(app, actions::AGENTS, "Agents", Some(AGENTS_ACCEL))?;
     let terminal_item = item(app, actions::TERMINAL_DOCK, "Dock", Some("Ctrl+`"))?;
     let sep_two = PredefinedMenuItem::separator(app)?;
@@ -364,10 +444,10 @@ pub fn build_native_menu<R: Runtime>(
         app,
         actions::FOCUS_FILTER,
         "Search Commits…",
-        Some("CmdOrCtrl+F"),
+        SEARCH_COMMITS_ACCEL,
     )?;
     let palette_item = item(app, actions::PALETTE, "Command Palette…", None)?;
-    let refresh_item = item(app, actions::REFRESH, "Refresh", Some("CmdOrCtrl+R"))?;
+    let refresh_item = item(app, actions::REFRESH, "Refresh", REFRESH_ACCEL)?;
     let sep_three = PredefinedMenuItem::separator(app)?;
     let theme_system = item(app, actions::THEME_SYSTEM, "Use System Appearance", None)?;
     let theme_light = item(app, actions::THEME_LIGHT, "Light Appearance", None)?;
@@ -376,7 +456,7 @@ pub fn build_native_menu<R: Runtime>(
         app,
         actions::TOGGLE_THEME,
         "Toggle Dark / Light",
-        Some("CmdOrCtrl+Shift+T"),
+        TOGGLE_THEME_ACCEL,
     )?;
     let sep_four = PredefinedMenuItem::separator(app)?;
     let fullscreen = PredefinedMenuItem::fullscreen(app, None)?;
@@ -450,7 +530,7 @@ pub fn build_native_menu<R: Runtime>(
         &[
             &item(app, actions::FETCH, "Fetch", Some("CmdOrCtrl+Shift+K"))?,
             &item(app, actions::PULL, "Pull", Some("CmdOrCtrl+Shift+P"))?,
-            &item(app, actions::PUSH, "Push", Some("CmdOrCtrl+Shift+U"))?,
+            &item(app, actions::PUSH, "Push", PUSH_ACCEL)?,
             &PredefinedMenuItem::separator(app)?,
             &item(app, actions::STASH, "Stash Working Tree", None)?,
             &item(app, actions::STASH_POP, "Pop Stash", None)?,
@@ -488,6 +568,7 @@ pub fn build_native_menu<R: Runtime>(
         ],
     )?;
 
+    #[cfg(target_os = "macos")]
     let window_menu = Submenu::with_id_and_items(
         app,
         WINDOW_SUBMENU_ID,
@@ -495,6 +576,22 @@ pub fn build_native_menu<R: Runtime>(
         true,
         &[
             &PredefinedMenuItem::minimize(app, None)?,
+            &PredefinedMenuItem::maximize(app, None)?,
+            &PredefinedMenuItem::separator(app)?,
+            &PredefinedMenuItem::close_window(app, None)?,
+        ],
+    )?;
+
+    // Off macOS, `PredefinedMenuItem::minimize` binds `Ctrl+M`, which is Enter
+    // (`^M`) in a terminal. Use an accelerator-free menu item instead.
+    #[cfg(not(target_os = "macos"))]
+    let window_menu = Submenu::with_id_and_items(
+        app,
+        WINDOW_SUBMENU_ID,
+        "Window",
+        true,
+        &[
+            &MenuItem::with_id(app, "window-minimize", "Minimize", true, None::<&str>)?,
             &PredefinedMenuItem::maximize(app, None)?,
             &PredefinedMenuItem::separator(app)?,
             &PredefinedMenuItem::close_window(app, None)?,
@@ -515,7 +612,7 @@ pub fn build_native_menu<R: Runtime>(
                 app,
                 actions::SHORTCUTS,
                 "Keyboard Shortcuts…",
-                Some("CmdOrCtrl+/"),
+                SHORTCUTS_ACCEL,
             )?,
             &PredefinedMenuItem::separator(app)?,
             &item(app, actions::DIAGNOSTICS, "Diagnostics…", None)?,
@@ -743,17 +840,28 @@ mod tests {
     /// it, resolved. Inline literals elsewhere in the builder are covered by
     /// `scripts/view-menu-contract.test.ts`, which reads the whole file.
     fn bound_accelerators(macos: bool) -> Vec<(String, String)> {
+        #[cfg(target_os = "macos")]
+        let fleet_accel = Some(FLEET_ACCEL);
+        #[cfg(not(target_os = "macos"))]
+        let fleet_accel: Option<&str> = None;
+
         let mut all: Vec<(String, String)> = [
             ("close tab", CLOSE_REPO_TAB_ACCEL),
-            ("reopen tab", REOPEN_REPO_TAB_ACCEL),
+            ("reopen tab", Some(REOPEN_REPO_TAB_ACCEL)),
             ("next tab", NEXT_REPO_TAB_ACCEL),
             ("previous tab", PREV_REPO_TAB_ACCEL),
-            ("settings", SETTINGS_ACCEL),
-            ("fleet", FLEET_ACCEL),
-            ("agents", AGENTS_ACCEL),
+            ("settings", Some(SETTINGS_ACCEL)),
+            ("fleet", fleet_accel),
+            ("agents", Some(AGENTS_ACCEL)),
+            ("open", OPEN_ACCEL),
+            ("search commits", SEARCH_COMMITS_ACCEL),
+            ("refresh", REFRESH_ACCEL),
+            ("toggle theme", TOGGLE_THEME_ACCEL),
+            ("push", PUSH_ACCEL),
+            ("shortcuts", SHORTCUTS_ACCEL),
         ]
         .into_iter()
-        .map(|(owner, accel)| (owner.to_string(), resolved(accel, macos)))
+        .filter_map(|(owner, accel)| accel.map(|accel| (owner.to_string(), resolved(accel, macos))))
         .collect();
         all.extend(
             REPO_TAB_BINDINGS
@@ -774,16 +882,33 @@ mod tests {
     /// them.
     #[test]
     fn no_accelerator_claims_the_context_menu_key() {
-        assert_ne!(FLEET_ACCEL, "Shift+F10");
+        #[cfg(target_os = "macos")]
+        {
+            assert_ne!(FLEET_ACCEL, "Shift+F10");
+        }
+        #[cfg(target_os = "macos")]
+        let fleet_accel = Some(FLEET_ACCEL);
+        #[cfg(not(target_os = "macos"))]
+        let fleet_accel: Option<&str> = None;
+
         for accel in [
             CLOSE_REPO_TAB_ACCEL,
-            REOPEN_REPO_TAB_ACCEL,
+            Some(REOPEN_REPO_TAB_ACCEL),
             NEXT_REPO_TAB_ACCEL,
             PREV_REPO_TAB_ACCEL,
-            SETTINGS_ACCEL,
-            FLEET_ACCEL,
-            AGENTS_ACCEL,
-        ] {
+            Some(SETTINGS_ACCEL),
+            fleet_accel,
+            Some(AGENTS_ACCEL),
+            OPEN_ACCEL,
+            SEARCH_COMMITS_ACCEL,
+            REFRESH_ACCEL,
+            TOGGLE_THEME_ACCEL,
+            PUSH_ACCEL,
+            SHORTCUTS_ACCEL,
+        ]
+        .into_iter()
+        .flatten()
+        {
             assert!(
                 !accel.eq_ignore_ascii_case("Shift+F10"),
                 "{accel} takes the context-menu key"
@@ -803,12 +928,17 @@ mod tests {
 
     #[test]
     fn no_two_bound_accelerators_collide_on_any_host() {
+        let min_expected = if cfg!(target_os = "macos") {
+            13 + 9 + 3
+        } else {
+            3 + 9 + 3
+        };
         for macos in HOSTS {
             let all = bound_accelerators(macos);
             // A parser that resolved nothing would pass the check below while
             // examining nothing.
             assert!(
-                all.len() >= 7 + 9 + 3,
+                all.len() >= min_expected,
                 "only {} accelerators resolved",
                 all.len()
             );
@@ -883,18 +1013,30 @@ mod tests {
 
     #[test]
     fn repo_tab_accelerators_take_the_digits_and_nothing_else_does() {
-        assert_eq!(CLOSE_REPO_TAB_ACCEL, "CmdOrCtrl+Shift+W");
+        #[cfg(target_os = "macos")]
+        {
+            assert_eq!(CLOSE_REPO_TAB_ACCEL, Some("CmdOrCtrl+Shift+W"));
+            assert_eq!(NEXT_REPO_TAB_ACCEL, Some("Ctrl+Tab"));
+            assert_eq!(PREV_REPO_TAB_ACCEL, Some("Ctrl+Shift+Tab"));
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            assert_eq!(CLOSE_REPO_TAB_ACCEL, None);
+            assert_eq!(NEXT_REPO_TAB_ACCEL, None);
+            assert_eq!(PREV_REPO_TAB_ACCEL, None);
+        }
         assert_eq!(REOPEN_REPO_TAB_ACCEL, "CmdOrCtrl+Shift+Y");
-        assert_eq!(NEXT_REPO_TAB_ACCEL, "Ctrl+Tab");
-        assert_eq!(PREV_REPO_TAB_ACCEL, "Ctrl+Shift+Tab");
 
         // The other File-menu tab accelerators stay off the digits.
         for accel in [
             CLOSE_REPO_TAB_ACCEL,
-            REOPEN_REPO_TAB_ACCEL,
+            Some(REOPEN_REPO_TAB_ACCEL),
             NEXT_REPO_TAB_ACCEL,
             PREV_REPO_TAB_ACCEL,
-        ] {
+        ]
+        .into_iter()
+        .flatten()
+        {
             assert!(
                 !is_plain_digit_accelerator(accel),
                 "{accel} must not bind Cmd/Ctrl+1–9; those select repository tabs"
@@ -911,6 +1053,55 @@ mod tests {
         assert_eq!(ids, actions::REPO_TAB_IDS);
         for (id, _, _) in REPO_TAB_BINDINGS {
             assert!(NativeAction::parse(id).is_some(), "{id} has no action");
+        }
+    }
+
+    #[test]
+    fn platform_split_accelerators_avoid_shell_terminal_and_altgr_chords_off_macos() {
+        #[cfg(target_os = "macos")]
+        {
+            assert_eq!(OPEN_ACCEL, Some("CmdOrCtrl+O"));
+            assert_eq!(SEARCH_COMMITS_ACCEL, Some("CmdOrCtrl+F"));
+            assert_eq!(REFRESH_ACCEL, Some("CmdOrCtrl+R"));
+            assert_eq!(TOGGLE_THEME_ACCEL, Some("CmdOrCtrl+Shift+T"));
+            assert_eq!(FLEET_ACCEL, "CmdOrCtrl+Shift+F");
+            assert_eq!(PUSH_ACCEL, Some("CmdOrCtrl+Shift+U"));
+            assert_eq!(SHORTCUTS_ACCEL, Some("CmdOrCtrl+/"));
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            assert_eq!(OPEN_ACCEL, None);
+            assert_eq!(SEARCH_COMMITS_ACCEL, None);
+            assert_eq!(REFRESH_ACCEL, None);
+            assert_eq!(TOGGLE_THEME_ACCEL, None);
+            assert_eq!(PUSH_ACCEL, None);
+            assert_eq!(SHORTCUTS_ACCEL, None);
+
+            let forbidden = [
+                "ctrl+TAB",
+                "ctrl+shift+TAB",
+                "ctrl+shift+W",
+                "ctrl+shift+T",
+                "ctrl+shift+F",
+                "ctrl+shift+U",
+                "ctrl+/",
+            ];
+            for (owner, chord) in bound_accelerators(false) {
+                assert!(
+                    !(chord.contains("ctrl") && chord.contains("alt")),
+                    "{owner} ({chord}) uses AltGr off macOS"
+                );
+                assert!(
+                    !forbidden.contains(&chord.as_str()),
+                    "{owner} ({chord}) collides with a shell, terminal, or keymap chord off macOS"
+                );
+                if let Some(key) = chord.strip_prefix("ctrl+") {
+                    assert!(
+                        !(key.len() == 1 && key.chars().all(|c| c.is_ascii_alphabetic())),
+                        "{owner} ({chord}) binds plain Ctrl+<letter> off macOS"
+                    );
+                }
+            }
         }
     }
 

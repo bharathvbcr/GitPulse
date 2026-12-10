@@ -1,5 +1,8 @@
 import { readFileSync } from "node:fs";
 import { describe, expect, it } from "vitest";
+import { DEFAULT_KEYS } from "../src/lib/stores/keymapStore";
+import { terminalTabChord } from "../src/lib/terminal/tabs";
+import { terminalViewChord } from "../src/lib/terminal/viewControls";
 import { nativeTabMenuId, REGISTERED_VIEWS } from "../src/lib/views/viewRegistry";
 
 /**
@@ -155,7 +158,34 @@ type CfgBucket = "macos" | "not-macos" | "always";
 interface Accelerator {
   value: string;
   bucket: CfgBucket;
+  owner: string;
+  source: "custom" | "predefined";
 }
+
+/**
+ * Muda's built-in accelerators for `PredefinedMenuItem` constructors
+ * (`src-tauri/framework/muda/src/items/predefined.rs:L633-L693`).
+ */
+const PREDEFINED_ACCELERATORS: Record<string, { macos: string | null; other: string | null }> = {
+  copy: { macos: "Cmd+C", other: "Ctrl+C" },
+  cut: { macos: "Cmd+X", other: "Ctrl+X" },
+  paste: { macos: "Cmd+V", other: "Ctrl+V" },
+  paste_and_match_style: { macos: "Cmd+Alt+Shift+V", other: null },
+  undo: { macos: "Cmd+Z", other: "Ctrl+Z" },
+  redo: { macos: "Cmd+Shift+Z", other: "Ctrl+Y" },
+  select_all: { macos: "Cmd+A", other: "Ctrl+A" },
+  minimize: { macos: "Cmd+M", other: "Ctrl+M" },
+  maximize: { macos: null, other: null },
+  fullscreen: { macos: "Cmd+Ctrl+F", other: null },
+  hide: { macos: "Cmd+H", other: "Ctrl+H" },
+  hide_others: { macos: "Cmd+Alt+H", other: "Ctrl+Alt+H" },
+  show_all: { macos: null, other: null },
+  close_window: { macos: "Cmd+W", other: "Alt+F4" },
+  quit: { macos: "Cmd+Q", other: null },
+  about: { macos: null, other: null },
+  services: { macos: null, other: null },
+  separator: { macos: null, other: null },
+};
 
 /** Menu source with its `#[cfg(test)] mod tests` block removed. */
 function menuProduction(): string {
@@ -166,15 +196,39 @@ function menuProduction(): string {
 /**
  * Spans guarded by a platform cfg, as [start, end) offsets.
  *
- * An attribute guards the item or block that follows it, so the span runs to
- * the end of that statement — a brace-matched block when one opens before the
- * next `;`, otherwise the statement itself.
+ * An attribute guards the item, block, or slice element that follows it:
+ * - when the next non-whitespace token is `&` (an array/slice element inside
+ *   `&[...]`), the span ends at the top-level `,` terminating that element;
+ * - when a `{` opens before the next `;`, the span ends at its matching `}`;
+ * - otherwise, the span runs to the next `;`.
  */
 function platformSpans(source: string): Array<{ bucket: CfgBucket; start: number; end: number }> {
   const spans: Array<{ bucket: CfgBucket; start: number; end: number }> = [];
   for (const match of source.matchAll(/#\[cfg\((not\()?target_os = "macos"\)?\)\]/g)) {
     const bucket: CfgBucket = match[1] ? "not-macos" : "macos";
     const from = match.index + match[0].length;
+    let nextNonWs = from;
+    while (nextNonWs < source.length && /\s/.test(source[nextNonWs])) nextNonWs += 1;
+    if (source[nextNonWs] === "&") {
+      let depth = 0;
+      let end = source.length;
+      for (let cursor = nextNonWs; cursor < source.length; cursor += 1) {
+        const ch = source[cursor];
+        if (ch === "(" || ch === "[" || ch === "{") depth += 1;
+        else if (ch === ")" || ch === "]" || ch === "}") {
+          if (depth === 0) {
+            end = cursor;
+            break;
+          }
+          depth -= 1;
+        } else if (ch === "," && depth === 0) {
+          end = cursor;
+          break;
+        }
+      }
+      spans.push({ bucket, start: from, end });
+      continue;
+    }
     const brace = source.indexOf("{", from);
     const semi = source.indexOf(";", from);
     if (brace !== -1 && (semi === -1 || brace < semi)) {
@@ -196,6 +250,34 @@ function platformSpans(source: string): Array<{ bucket: CfgBucket; start: number
     }
   }
   return spans;
+}
+
+function resolveChord(value: string, macos: boolean): string {
+  const tokens = value.split("+");
+  const key = tokens.pop() ?? "";
+  const modifiers = tokens
+    .map((token) => {
+      const lower = token.toLowerCase();
+      if (lower === "cmdorctrl" || lower === "cmdorcontrol" || lower === "commandorcontrol" || lower === "commandorctrl") {
+        return macos ? "cmd" : "ctrl";
+      }
+      if (lower === "ctrl" || lower === "control") return "ctrl";
+      if (lower === "cmd" || lower === "command" || lower === "super" || lower === "meta") return "cmd";
+      if (lower === "alt" || lower === "option") return "alt";
+      return lower;
+    })
+    .sort();
+  return `${modifiers.join("+")}+${key.toUpperCase()}`;
+}
+
+function ownerForSomeMatch(source: string, matchIndex: number, constName?: string): string {
+  if (constName) return constName;
+  const preceding = source.slice(Math.max(0, matchIndex - 200), matchIndex);
+  const constDecl = /const\s+([A-Z0-9_]+)\s*:\s*Option<&str>\s*=\s*$/.exec(preceding);
+  if (constDecl) return constDecl[1];
+  const actionMatches = [...preceding.matchAll(/actions::([A-Z0-9_]+)/g)];
+  if (actionMatches.length > 0) return actionMatches[actionMatches.length - 1][1];
+  return "unknown";
 }
 
 function declaredAccelerators(): Accelerator[] {
@@ -220,7 +302,12 @@ function declaredAccelerators(): Accelerator[] {
     if (!value) continue;
     // Accelerators always name a key with a modifier or are a function key.
     if (!/^(CmdOrCtrl|Cmd|Ctrl|Alt|Shift|F\d)/.test(value)) continue;
-    found.push({ value, bucket: bucketAt(match.index) });
+    found.push({
+      value,
+      bucket: bucketAt(match.index),
+      owner: ownerForSomeMatch(source, match.index, match[2]),
+      source: "custom",
+    });
   }
   // Table rows — `(actions::ID, "Title", "ACCEL")` — carry the repository-tab
   // and view digits. The `Some(…)` scan above never saw them, so the view
@@ -233,25 +320,72 @@ function declaredAccelerators(): Accelerator[] {
       : table[1].endsWith("_OTHER")
         ? "not-macos"
         : "always";
-    for (const row of table[2].matchAll(/\(\s*actions::\w+\s*,\s*"[^"]+"\s*,\s*"([^"]+)"\s*\)/g)) {
-      found.push({ value: row[1], bucket });
+    for (const row of table[2].matchAll(/\(\s*actions::(\w+)\s*,\s*"[^"]+"\s*,\s*"([^"]+)"\s*\)/g)) {
+      found.push({ value: row[2], bucket, owner: row[1], source: "custom" });
+    }
+  }
+  // PredefinedMenuItem constructors carry OS-level accelerators inside muda
+  // (`muda/src/items/predefined.rs`). Track their effective per-platform
+  // bindings so off-macOS Edit/Window predefined chords cannot silently slip
+  // back into HACCEL / GtkAccelGroup.
+  for (const match of source.matchAll(/PredefinedMenuItem::(\w+)\s*\(/g)) {
+    const kind = match[1];
+    const spec = PREDEFINED_ACCELERATORS[kind];
+    if (!spec) {
+      throw new Error(`unmapped PredefinedMenuItem::${kind} in menu.rs — add it to PREDEFINED_ACCELERATORS`);
+    }
+    const bucket = bucketAt(match.index);
+    if (bucket !== "not-macos" && spec.macos) {
+      found.push({
+        value: spec.macos,
+        bucket: "macos",
+        owner: `PredefinedMenuItem::${kind}`,
+        source: "predefined",
+      });
+    }
+    if (bucket !== "macos" && spec.other) {
+      found.push({
+        value: spec.other,
+        bucket: "not-macos",
+        owner: `PredefinedMenuItem::${kind}`,
+        source: "predefined",
+      });
     }
   }
   return found;
 }
 
-describe("no two native menu items claim the same accelerator", () => {
-  const accelerators = declaredAccelerators();
+function keyEventFromResolvedChord(chord: string) {
+  const parts = chord.split("+");
+  const rawKey = parts.pop() ?? "";
+  const mods = new Set(parts);
+  const key = rawKey === "TAB" ? "Tab" : rawKey.length === 1 ? rawKey.toLowerCase() : rawKey;
+  return {
+    key,
+    ctrlKey: mods.has("ctrl"),
+    metaKey: mods.has("cmd"),
+    altKey: mods.has("alt"),
+    shiftKey: mods.has("shift"),
+  };
+}
 
-  it("finds the accelerators at all", () => {
+describe("no two native menu items claim the same accelerator", () => {
+  const allAccelerators = declaredAccelerators();
+  const accelerators = allAccelerators.filter((a) => a.source === "custom");
+
+  it("finds both custom and predefined accelerators", () => {
     // A parser that silently stopped matching would make the check below pass
     // while examining nothing.
-    expect(accelerators.length, "no accelerators parsed from menu.rs").toBeGreaterThanOrEqual(12);
+    expect(accelerators.length, "no custom accelerators parsed from menu.rs").toBeGreaterThanOrEqual(12);
     const values = accelerators.map((a) => a.value);
     expect(values, "the Open Repository accelerator went missing").toContain("CmdOrCtrl+O");
     expect(values, "a constant-declared accelerator was not resolved").toContain(
       "CmdOrCtrl+Shift+W",
     );
+    const predefined = allAccelerators.filter((a) => a.source === "predefined");
+    expect(predefined.length, "no PredefinedMenuItem accelerators parsed").toBeGreaterThanOrEqual(7);
+    expect(predefined.some((a) => a.owner === "PredefinedMenuItem::copy" && a.bucket === "macos")).toBe(true);
+    expect(predefined.some((a) => a.owner === "PredefinedMenuItem::minimize" && a.bucket === "macos")).toBe(true);
   });
 
   it("sees both sides of the deliberate platform split", () => {
@@ -296,28 +430,69 @@ describe("no two native menu items claim the same accelerator", () => {
   it("leaves no accelerator claimed twice on any host once CmdOrCtrl is resolved", () => {
     // `CmdOrCtrl+X` and `Ctrl+X` are different strings and one chord off macOS,
     // so the string comparison above cannot see that alias.
-    const resolve = (value: string, macos: boolean): string => {
-      const tokens = value.split("+");
-      const key = tokens.pop() ?? "";
-      const modifiers = tokens
-        .map((token) => {
-          const lower = token.toLowerCase();
-          if (lower === "cmdorctrl") return macos ? "cmd" : "ctrl";
-          if (lower === "ctrl" || lower === "control") return "ctrl";
-          if (lower === "cmd") return "cmd";
-          return lower;
-        })
-        .sort();
-      return `${modifiers.join("+")}+${key.toUpperCase()}`;
-    };
     for (const macos of [true, false]) {
       const seen = new Map<string, string>();
       for (const { value, bucket } of accelerators) {
         if (bucket === (macos ? "not-macos" : "macos")) continue;
-        const chord = resolve(value, macos);
+        const chord = resolveChord(value, macos);
         expect(seen.get(chord), `${value} and ${seen.get(chord)} are one chord (macOS: ${macos})`).toBeUndefined();
         seen.set(chord, value);
       }
     }
+  });
+
+  it("keeps off-macOS native bindings disjoint from shell, terminal, AltGr, and conflicting DEFAULT_KEYS chords", () => {
+    const offMacos = allAccelerators.filter((a) => a.bucket !== "macos");
+    expect(offMacos.length).toBeGreaterThanOrEqual(12);
+
+    // Native menu items that intentionally mirror the exact same global action
+    // in `DEFAULT_KEYS.global`. Any OTHER overlap with `DEFAULT_KEYS.global`
+    // (such as Repository Push vs `agent.next_urgent`) is a cross-action
+    // collision and must fail.
+    const SAME_ACTION_MIRRORS: Record<string, string> = {
+      SETTINGS_ACCEL: "settings.open",
+      AGENTS_ACCEL: "agents.open",
+      TERMINAL_DOCK: "terminal.dock",
+      ZOOM_IN: "zoom.in",
+      ZOOM_OUT: "zoom.out",
+      RESET_ZOOM: "zoom.reset",
+    };
+
+    const defaultKeysOffMacos = new Map<string, string>();
+    for (const [chord, action] of Object.entries(DEFAULT_KEYS.global)) {
+      if (!chord.includes("+")) continue;
+      defaultKeysOffMacos.set(resolveChord(chord, false), action);
+    }
+
+    const violations: string[] = [];
+    for (const entry of offMacos) {
+      const chord = resolveChord(entry.value, false);
+      if (/^ctrl\+[A-Z]$/.test(chord)) {
+        violations.push(`${entry.owner} (${entry.value} -> ${chord}) binds plain Ctrl+<letter> (shell control key)`);
+      }
+      if (chord === "ctrl+/") {
+        violations.push(`${entry.owner} (${entry.value} -> ${chord}) binds Ctrl+/ (shell undo ^_)`);
+      }
+      if (chord.includes("ctrl") && chord.includes("alt")) {
+        violations.push(`${entry.owner} (${entry.value} -> ${chord}) uses Ctrl+Alt (AltGr)`);
+      }
+      const event = keyEventFromResolvedChord(chord);
+      const tabChord = terminalTabChord(event);
+      if (tabChord !== null) {
+        violations.push(`${entry.owner} (${entry.value} -> ${chord}) collides with terminalTabChord (${tabChord})`);
+      }
+      const viewChord = terminalViewChord(event, "linux") ?? terminalViewChord(event, "windows");
+      if (viewChord !== null) {
+        violations.push(`${entry.owner} (${entry.value} -> ${chord}) collides with terminalViewChord (${viewChord})`);
+      }
+      const keymapAction = defaultKeysOffMacos.get(chord);
+      if (keymapAction && SAME_ACTION_MIRRORS[entry.owner] !== keymapAction) {
+        violations.push(
+          `${entry.owner} (${entry.value} -> ${chord}) collides with DEFAULT_KEYS.global (${keymapAction})`,
+        );
+      }
+    }
+
+    expect(violations, violations.join("\n")).toEqual([]);
   });
 });

@@ -104,6 +104,31 @@ pub fn handle_menu_event<R: Runtime>(app: &AppHandle<R>, id: &str) {
             _ => {}
         }
     }
+    #[cfg(not(target_os = "macos"))]
+    match id {
+        "window-minimize" => {
+            if let Some(window) = app.get_webview_window("main") {
+                let _ = window.minimize();
+            }
+            return;
+        }
+        "edit-undo" | "edit-redo" | "edit-cut" | "edit-copy" | "edit-paste" | "edit-select-all" => {
+            let command = match id {
+                "edit-undo" => "undo",
+                "edit-redo" => "redo",
+                "edit-cut" => "cut",
+                "edit-copy" => "copy",
+                "edit-paste" => "paste",
+                "edit-select-all" => "selectAll",
+                _ => unreachable!(),
+            };
+            if let Some(window) = app.get_webview_window("main") {
+                let _ = window.eval(format!("document.execCommand('{command}')"));
+            }
+            return;
+        }
+        _ => {}
+    }
     let Some(action) = NativeAction::parse(id) else {
         return;
     };
