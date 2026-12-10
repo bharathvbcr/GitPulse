@@ -295,6 +295,106 @@ describe("ControlPlaneClient state machine", () => {
       }
     }
   });
+
+  it("synchronizes session.pending_approval_ids on approval_created and approval_resolved across session_key and provider_session_id", () => {
+    const { client } = createHarness();
+    const claudeByKey: SessionSnapshot = {
+      ...makeAntigravityIdleSession(),
+      session_key: "cc-sess-1",
+      harness: "claude",
+      presence: "running",
+      fully_idle: false,
+      pending_approval_ids: [],
+    };
+    const codexByProvider: SessionSnapshot = {
+      ...makeAntigravityIdleSession(),
+      session_key: "codex:repo:42",
+      provider_session_id: "prov-codex-99",
+      harness: "codex",
+      presence: "running",
+      fully_idle: false,
+      pending_approval_ids: [],
+    };
+
+    client.applyEvent({
+      type: "inbox_snapshot",
+      host_epoch: 1,
+      seq: 10,
+      sessions: [claudeByKey, codexByProvider],
+      open_tickets: [],
+      probe_gaps: [],
+    });
+
+    // Ticket matching session_key
+    client.applyEvent({
+      type: "approval_created",
+      host_epoch: 1,
+      seq: 11,
+      ticket: makeTicket("tkt-key-1"),
+    });
+    // Re-delivery of same ticket must not duplicate pending_approval_ids
+    client.applyEvent({
+      type: "approval_created",
+      host_epoch: 1,
+      seq: 12,
+      ticket: makeTicket("tkt-key-1"),
+    });
+    // Ticket matching provider_session_id
+    client.applyEvent({
+      type: "approval_created",
+      host_epoch: 1,
+      seq: 13,
+      ticket: {
+        ...makeTicket("tkt-prov-1"),
+        session_id: "prov-codex-99",
+        harness: "codex",
+      },
+    });
+
+    const afterCreate = client.getState().sessions;
+    expect(afterCreate.find((s) => s.session_key === "cc-sess-1")?.pending_approval_ids).toEqual([
+      "tkt-key-1",
+    ]);
+    expect(
+      afterCreate.find((s) => s.session_key === "codex:repo:42")?.pending_approval_ids,
+    ).toEqual(["tkt-prov-1"]);
+
+    // Resolve first ticket -> removed from matching session only
+    client.applyEvent({
+      type: "approval_resolved",
+      host_epoch: 1,
+      seq: 14,
+      ticket_id: "tkt-key-1",
+      host_id: "host-1",
+      outcome: "applied",
+      resolved_at: 1_700_000_100,
+    });
+
+    const afterResolveOne = client.getState().sessions;
+    expect(
+      afterResolveOne.find((s) => s.session_key === "cc-sess-1")?.pending_approval_ids,
+    ).toEqual([]);
+    expect(
+      afterResolveOne.find((s) => s.session_key === "codex:repo:42")?.pending_approval_ids,
+    ).toEqual(["tkt-prov-1"]);
+
+    // Resolve second ticket -> removed from provider_session_id-matched session
+    client.applyEvent({
+      type: "approval_resolved",
+      host_epoch: 1,
+      seq: 15,
+      ticket_id: "tkt-prov-1",
+      host_id: "host-1",
+      outcome: "expired",
+      resolved_at: 1_700_000_200,
+    });
+
+    expect(
+      client
+        .getState()
+        .sessions.find((s) => s.session_key === "codex:repo:42")?.pending_approval_ids,
+    ).toEqual([]);
+  });
 });
 
 describe("C1: Fail-closed Noise IK E2EE + Ed25519 signing + HTTPS/WSS enforcement", () => {
