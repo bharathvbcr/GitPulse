@@ -6,7 +6,8 @@
   import { createListenerTracker } from "../dom/listenerTracker";
   import { LAYERS } from "../ui/layers";
   import { fade, scale } from "svelte/transition";
-  import { backdropFadeOut, cardScale, cardScaleOut } from "../ui/transitions";
+  import { backdropFade, backdropFadeOut, cardScale, cardScaleOut } from "../ui/transitions";
+  import { isDialogEscape } from "../keyboard/dialogEscape";
   import { trapFocus } from "../ui/focusTrap";
   import Logo from "./Logo.svelte";
   import type { Attention, NotificationDelivery, Repository, Task, WorkspaceCard } from "../workbench/client";
@@ -78,9 +79,11 @@
 </script>
 
 {#if current}
-  <div class="native-activation gp-card gp-glass shadow-float" style:z-index={LAYERS.MODAL} role="dialog" aria-modal="true" aria-label="Notification review" tabindex="-1" use:trapFocus in:scale={cardScale()} out:scale={cardScaleOut()}>
-    <div class="receipt"><div class="receipt-head"><span class="receipt-logo" aria-hidden="true"><Logo size={20} variant="badge" /></span><strong>{notice?.title || "Waylode activity"}</strong></div><p>{notice?.target_status === "current" ? "Opened from a desktop notification. Review and task acceptance remain your decision." : notice ? `This notification’s target is ${notice.target_status.replaceAll("_", " ")}. Available task details show the current saved version.` : "Resolving the saved notification…"}</p>{#if error}<p role="alert">{error}</p>{/if}{#if !task}<button type="button" class="gp-btn" onclick={close} disabled={busy}>Close notification</button>{/if}</div>
-    {#if Editor && task}<Editor value={task} {repositories} {workspaces} onSaved={(value) => { task = value; }} onClose={() => { void close(); }} />{/if}
+  <div class="gp-scrim bg-black/50" role="presentation" style:z-index={LAYERS.MODAL} in:fade={backdropFade()} out:fade={backdropFadeOut()}>
+    <div class="native-activation gp-card gp-glass shadow-float" role="dialog" aria-modal="true" aria-label="Notification review" tabindex="-1" onkeydown={(e) => { if (isDialogEscape(e) && !busy) { e.preventDefault(); e.stopPropagation(); void close(); } }} use:trapFocus in:scale={cardScale()} out:scale={cardScaleOut()}>
+      <div class="receipt"><div class="receipt-head"><span class="receipt-logo" aria-hidden="true"><Logo size={20} variant="badge" /></span><strong>{notice?.title || "Waylode activity"}</strong></div><p>{notice?.target_status === "current" ? "Opened from a desktop notification. Review and task acceptance remain your decision." : notice ? `This notification’s target is ${notice.target_status.replaceAll("_", " ")}. Available task details show the current saved version.` : "Resolving the saved notification…"}</p>{#if error}<p role="alert">{error}</p>{/if}{#if !task}<button type="button" class="gp-btn" onclick={close} disabled={busy}>Close notification</button>{/if}</div>
+      {#if Editor && task}<Editor value={task} {repositories} {workspaces} onSaved={(value) => { task = value; }} onClose={() => { void close(); }} />{/if}
+    </div>
   </div>
 {:else if error}<div class="activation-error gp-card shadow-float" style:z-index={LAYERS.MODAL} role="status" out:fade={backdropFadeOut()}><span class="receipt-logo" aria-hidden="true"><Logo size={16} variant="badge" /></span><span class="activation-error-body">{error}</span> <button type="button" class="gp-btn" onclick={() => { error = ""; }}>Dismiss</button></div>{/if}
 

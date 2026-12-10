@@ -7,6 +7,8 @@
   import { MERGE_MODES, mergeBlockedReason, mergeCandidates, mergeRef, type MergeRequest } from "../branches/mergeSelection";
   import HookRunNotice from "./HookRunNotice.svelte";
   import { trapFocus } from "../ui/focusTrap";
+  import { createScrimGuard } from "../ui/scrimGuard";
+  import { isDialogEscape } from "../keyboard/dialogEscape";
   import { portal } from "../dom/portal";
   import { LAYERS } from "../ui/layers";
   import { describeFailure } from "../ui/copy/describeFailure";
@@ -107,6 +109,8 @@
       busy = false;
     }
   }
+
+  const scrim = createScrimGuard(close);
 </script>
 
 <div
@@ -119,10 +123,11 @@
   tabindex="-1"
   in:fade|global={backdropFade()}
   out:fade|global={backdropFadeOut()}
-  class="gp-scrim bg-black/40 flex items-center justify-center p-4 gp-gpu"
+  class="gp-scrim bg-black/50 flex items-center justify-center p-4 gp-gpu"
   style="z-index: {LAYERS.MODAL}"
-  onclick={(event) => event.target === event.currentTarget && close()}
-  onkeydown={(event) => { if (event.key === "Escape") { event.preventDefault(); event.stopPropagation(); close(); } }}
+  onpointerdown={scrim.onpointerdown}
+  onclick={scrim.onclick}
+  onkeydown={(event) => { if (isDialogEscape(event)) { event.preventDefault(); event.stopPropagation(); close(); } }}
 >
   <div
     use:trapFocus={{ autofocus: false }}

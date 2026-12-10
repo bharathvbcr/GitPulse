@@ -21,6 +21,7 @@
   import { LAYERS } from "../../ui/layers";
   import { trapFocus } from "../../ui/focusTrap";
   import { backdropFade, backdropFadeOut, cardScale, cardScaleOut } from "../../ui/transitions";
+  import { isDialogEscape } from "../../keyboard/dialogEscape";
   import { formatError } from "../../ui/formatError";
   import { openExternal } from "../../desktop/openExternal";
   import Checkbox from "../Checkbox.svelte";
@@ -224,6 +225,14 @@
       role="dialog"
       aria-modal="true"
       aria-labelledby="forge-import-modal-title"
+      tabindex="-1"
+      onkeydown={(e) => {
+        if (isDialogEscape(e) && !busy) {
+          e.preventDefault();
+          e.stopPropagation();
+          onClose?.();
+        }
+      }}
       class="gp-card w-full max-w-3xl max-h-[85vh] flex flex-col bg-surface shadow-float overflow-hidden"
       in:scale={cardScale()}
       out:scale={cardScaleOut()}

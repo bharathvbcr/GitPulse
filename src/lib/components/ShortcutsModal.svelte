@@ -13,6 +13,7 @@
   import { fade, scale } from "svelte/transition";
   import { backdropFade, backdropFadeOut, cardScale, cardScaleOut } from "../ui/transitions";
   import { trapFocus } from "../ui/focusTrap";
+  import { createScrimGuard } from "../ui/scrimGuard";
   import { scrollEdgeFade } from "../ui/scrollEdgeFade";
   import { LAYERS } from "../ui/layers";
   import { Keyboard, X, Search, Layers, GitBranch, LayoutGrid, FileDiff, SquareTerminal } from "@lucide/svelte";
@@ -272,6 +273,8 @@
       window.removeEventListener("gitpulse:shortcuts", openHandler);
     };
   });
+
+  const scrim = createScrimGuard(close);
 </script>
 
 {#if isOpen}
@@ -280,7 +283,8 @@
     aria-modal="true"
     aria-label="Keyboard shortcuts"
     tabindex="-1"
-    onclick={(e) => e.target === e.currentTarget && close()}
+    onpointerdown={scrim.onpointerdown}
+    onclick={scrim.onclick}
     onkeydown={(e) => isDialogEscape(e) && close()}
     in:fade={backdropFade()}
     out:fade={backdropFadeOut()}
