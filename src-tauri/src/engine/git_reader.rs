@@ -100,6 +100,7 @@ pub struct BranchInfo {
     pub deletions: usize,
     pub files_changed: usize,
     pub compared_to: Option<String>,
+    pub worktree_path: Option<String>,
 }
 
 /// Wire shape for one branch's churn numbers from [`GitReader::branch_stats`].
@@ -760,6 +761,11 @@ impl GitReader {
                 .unwrap_or(0);
             let last_author = parts.get(6).unwrap_or(&"").trim().to_string();
             let last_summary = parts.get(7).unwrap_or(&"").trim().to_string();
+            let worktree_path = parts
+                .get(8)
+                .map(|s| s.trim())
+                .filter(|s| !s.is_empty())
+                .map(String::from);
 
             // Decided per row, like the tag listing: a field git did not fill
             // leaves this branch uncompared rather than zero-ahead. Unreachable
@@ -788,6 +794,7 @@ impl GitReader {
                 deletions: 0,
                 files_changed: 0,
                 compared_to: measured.and(default_short.clone()),
+                worktree_path,
             });
         }
 
@@ -4714,7 +4721,7 @@ fn branch_of_head_target(target: &str) -> Result<String, CommandError> {
 /// What a branch listing over `refs/heads/` and `refs/remotes/` reads.
 const BRANCH_NAMESPACES: &[&str] = &["refs/heads", "refs/remotes"];
 
-const BRANCH_LIST_FORMAT: &str ="%(HEAD)%00%(refname)%00%(objectname)%00%(upstream:track)%00%(upstream:short)%00%(committerdate:unix)%00%(authorname)%00%(contents:subject)";
+const BRANCH_LIST_FORMAT: &str = "%(HEAD)%00%(refname)%00%(objectname)%00%(upstream:track)%00%(upstream:short)%00%(committerdate:unix)%00%(authorname)%00%(contents:subject)%00%(worktreepath)";
 
 /// A ref listing that may measure every row against a base commit with
 /// `%(ahead-behind:<base>)`: what to run, over which ref files it is a function
@@ -10775,6 +10782,75 @@ diff --git a/mode.sh b/mode.sh\nold mode 100644\nnew mode 100755\n";
         assert!(GitReader::list_branches(path).unwrap().is_empty());
         let tags = GitReader::list_tags(path).unwrap();
         assert!(tags.tags.is_empty() && !tags.truncated);
+    }
+
+    #[test]
+    fn list_branches_populates_worktree_path_without_extra_subprocess() {
+        let dir = init_repo_with_remotes(&[], "main");
+        git_in(dir.path(), &["branch", "idle-branch"]);
+        let wt_parent = tempfile::TempDir::new().unwrap();
+        let wt_path = wt_parent.path().join("linked-wt");
+        git_in(
+            dir.path(),
+            &[
+                "worktree",
+                "add",
+                "-b",
+                "linked-branch",
+                wt_path.to_str().unwrap(),
+            ],
+        );
+        let repo_canon = dir.path().canonicalize().unwrap();
+        let wt_canon = wt_path.canonicalize().unwrap();
+
+        let before = process::spawn_log::spawns_in(&repo_canon)
+            .iter()
+            .filter(|argv| argv.iter().any(|a| a == "worktree"))
+            .count();
+
+        let branches = GitReader::list_branches(dir.path().to_str().unwrap()).unwrap();
+
+        let after = process::spawn_log::spawns_in(&repo_canon)
+            .iter()
+            .filter(|argv| argv.iter().any(|a| a == "worktree"))
+            .count();
+        assert_eq!(
+            after - before,
+            0,
+            "list_branches must not spawn git worktree"
+        );
+
+        let main = branches
+            .iter()
+            .find(|b| !b.is_remote && b.name == "main")
+            .unwrap();
+        assert!(main.is_current);
+        assert_eq!(
+            main.worktree_path
+                .as_deref()
+                .map(|p| std::path::Path::new(p).canonicalize().unwrap()),
+            Some(repo_canon)
+        );
+
+        let linked = branches
+            .iter()
+            .find(|b| !b.is_remote && b.name == "linked-branch")
+            .unwrap();
+        assert!(!linked.is_current);
+        assert_eq!(
+            linked
+                .worktree_path
+                .as_deref()
+                .map(|p| std::path::Path::new(p).canonicalize().unwrap()),
+            Some(wt_canon)
+        );
+
+        let idle = branches
+            .iter()
+            .find(|b| !b.is_remote && b.name == "idle-branch")
+            .unwrap();
+        assert!(!idle.is_current);
+        assert!(idle.worktree_path.is_none());
     }
 
     #[test]
