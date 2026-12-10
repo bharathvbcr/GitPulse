@@ -457,8 +457,9 @@ describe("annotated but unregistered commands", { timeout: 30_000 }, () => {
     // _run, _replay and _reset.
     // 565 with #978's five Patch Drawer commands: cmd_patch_preview_export,
     // _export_folder, _open_session, _close_session and _apply_session.
+    // 566 with cmd_manvi_cancel_action (Coverage run Stop / OS-level cancel).
     // This is the annotated-command count `bun run check:ipc` reports.
-    expect(found.size).toBe(565);
+    expect(found.size).toBe(566);
     expect(found.has("cmd_turn_checkpoint_settings")).toBe(true);
     expect(found.has("cmd_turn_checkpoint_settings_save")).toBe(true);
     for (const editCmd of [
@@ -478,6 +479,7 @@ describe("annotated but unregistered commands", { timeout: 30_000 }, () => {
     ]) {
       expect(found.has(rlCmd)).toBe(true);
     }
+    expect(found.has("cmd_manvi_cancel_action")).toBe(true);
     for (const isoCmd of [
       "cmd_isolation_probe_backends",
       "cmd_isolation_audit_devcontainer",

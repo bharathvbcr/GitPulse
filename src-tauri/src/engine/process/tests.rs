@@ -2129,6 +2129,101 @@ fn run_captured_runs_once_the_only_slot_is_released_mid_wait() {
     }
 }
 
+#[cfg(unix)]
+#[test]
+fn run_captured_observed_preserves_partial_stdout_and_stderr_on_timeout() {
+    let outcome = run_captured_observed(
+        "sh",
+        &[
+            "-c",
+            "printf 'compiling crate 1/10\\n'; printf 'warn: slow step\\n' >&2; sleep 10",
+        ],
+        None,
+        Duration::from_secs(1),
+        &[],
+        MAX_OUTPUT_BYTES,
+        &mut (),
+    )
+    .expect("timeout must return ObservedRunOutcome::TimedOut");
+
+    match outcome {
+        ObservedRunOutcome::TimedOut { timeout, captured } => {
+            assert_eq!(timeout, Duration::from_secs(1));
+            assert!(
+                captured.stdout_tail.contains("compiling crate 1/10"),
+                "expected partial stdout on timeout, got {:?}",
+                captured.stdout_tail
+            );
+            assert!(
+                captured.stderr_tail.contains("warn: slow step"),
+                "expected partial stderr on timeout, got {:?}",
+                captured.stderr_tail
+            );
+            assert!(captured.truncated);
+            assert!(captured.truncation_reason.is_some());
+        }
+        other => panic!("expected TimedOut with partial tails, got {other:?}"),
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn run_captured_observed_cancels_active_process_and_keeps_partial_output() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    struct FlagObserver {
+        flag: Arc<AtomicBool>,
+        seen_stdout: Arc<Mutex<Vec<u8>>>,
+    }
+    impl ProcessObserver for FlagObserver {
+        fn cancelled(&self) -> bool {
+            self.flag.load(Ordering::SeqCst)
+        }
+        fn output(&mut self, stream: OutputStream, bytes: &[u8]) {
+            if matches!(stream, OutputStream::Stdout) {
+                self.seen_stdout.lock().unwrap().extend_from_slice(bytes);
+                if self.seen_stdout.lock().unwrap().len() >= 10 {
+                    self.flag.store(true, Ordering::SeqCst);
+                }
+            }
+        }
+    }
+
+    let flag = Arc::new(AtomicBool::new(false));
+    let seen_stdout = Arc::new(Mutex::new(Vec::new()));
+    let mut observer = FlagObserver {
+        flag,
+        seen_stdout: Arc::clone(&seen_stdout),
+    };
+
+    let started = Instant::now();
+    let outcome = run_captured_observed(
+        "sh",
+        &["-c", "printf 'partial progress line\\n'; sleep 30"],
+        None,
+        Duration::from_secs(30),
+        &[],
+        MAX_OUTPUT_BYTES,
+        &mut observer,
+    )
+    .expect("cancellation must return ObservedRunOutcome::Cancelled");
+
+    assert!(
+        started.elapsed() < Duration::from_secs(10),
+        "cancellation must terminate child well before 30s sleep"
+    );
+    match outcome {
+        ObservedRunOutcome::Cancelled(captured) => {
+            assert!(
+                captured.stdout_tail.contains("partial progress line"),
+                "expected partial stdout on cancel, got {:?}",
+                captured.stdout_tail
+            );
+        }
+        other => panic!("expected Cancelled with partial tails, got {other:?}"),
+    }
+}
+
 #[test]
 fn capture_command_keeps_stdout_on_nonzero() {
     let output = capture_command(

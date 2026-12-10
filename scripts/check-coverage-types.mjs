@@ -58,6 +58,7 @@ export const TERMINAL_TS_SOURCE = path.join(REPO_ROOT, "src", "lib", "terminal",
  * had not been updated. It is now declared once and checked here.
  */
 export const TERMINAL_STRUCTS = Object.freeze([
+  "ManviActionOutputChunk",
   "TerminalRunResult",
   "TerminalSpawned",
   "TerminalExitPayload",

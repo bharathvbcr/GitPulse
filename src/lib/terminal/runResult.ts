@@ -11,11 +11,18 @@ import type { PolicyVerdict } from "../stores/harnessStore";
  * panel and be caught in none of them. `scripts/check-coverage-types.mjs`
  * checks this declaration against the Rust struct in both directions.
  */
+/** One throttled chunk of live stdout/stderr emitted by `cmd_manvi_run_action`. */
+export interface ManviActionOutputChunk {
+  stream: string;
+  text: string;
+}
+
 export interface TerminalRunResult {
   command: string;
   gated: boolean;
   policy?: PolicyVerdict | null;
   timed_out: boolean;
+  cancelled: boolean;
   exit_code: number | null;
   stdout_tail: string;
   stderr_tail: string;
@@ -32,7 +39,7 @@ export interface TerminalRunResult {
 
 /** A command succeeded only if it ran to completion and exited 0. */
 export function runPassed(res: TerminalRunResult): boolean {
-  return !res.timed_out && res.exit_code === 0;
+  return !res.timed_out && !res.cancelled && res.exit_code === 0;
 }
 
 function stream(value: unknown): string {
@@ -57,6 +64,7 @@ function formatDuration(ms: unknown): string {
  * the word "stderr:".
  */
 export function formatRunSummary(res: TerminalRunResult): string {
+  if (res.cancelled) return `Stopped after ${formatDuration(res.duration_ms)}.`;
   if (res.timed_out) return `Timed out after ${formatDuration(res.duration_ms)} and was killed.`;
   const err = stream(res.stderr_tail);
   const out = stream(res.stdout_tail);
@@ -170,7 +178,7 @@ export function formatRunDetail(res: TerminalRunResult): string {
   const err = stream(res.stderr_tail);
   const parts: string[] = [];
 
-  if (res.timed_out) parts.push(formatRunSummary(res));
+  if (res.cancelled || res.timed_out) parts.push(formatRunSummary(res));
 
   if (out && err) {
     // Both present: label them, because an unlabelled concatenation of two
@@ -180,6 +188,8 @@ export function formatRunDetail(res: TerminalRunResult): string {
     parts.push(err);
   } else if (out) {
     parts.push(out);
+  } else if (res.cancelled) {
+    parts.push("No output was captured before it was stopped.");
   } else if (!res.timed_out) {
     parts.push(
       runPassed(res)

@@ -107,7 +107,7 @@ import { adoptOutput, pushOutput, emitExit } from "./tauriMocks";
       const ipcLog = [], aiCalls = [];
       const knobs = { customReport: null, runHandler: null, aiHandler: null, detailHandler: null, contentHandler: null, scanDelay: 0 };
       const runResult = argv => {
-        const base = { command: argv.join(" "), gated: true, policy: null, timed_out: false, truncated: false, truncation_reason: null, duration_ms: 1200, stdout_tail: "", stderr_tail: "" };
+        const base = { command: argv.join(" "), gated: true, policy: null, timed_out: false, cancelled: false, truncated: false, truncation_reason: null, duration_ms: 1200, stdout_tail: "", stderr_tail: "" };
         if (argv[0] === "go") return { ...base, exit_code: 1, stdout_tail: GO_LINK_FAILURE };
         if (argv[0] === "cargo") return { ...base, exit_code: 101, stderr_tail: CARGO_MANIFEST_FAILURE };
         return { ...base, exit_code: 0, stdout_tail: "fixture run ok" };
@@ -239,6 +239,7 @@ import { adoptOutput, pushOutput, emitExit } from "./tauriMocks";
           case "cmd_manvi_run_action": runs.push(args); return new Promise((resolve, reject) => setTimeout(() => {
             try { resolve((knobs.runHandler ?? runResult)(args.args, args)); } catch (error) { reject(error); }
           }, runDelay));
+          case "cmd_manvi_cancel_action": return true;
           case "cmd_ai_coverage_report": aiCalls.push(args); if (knobs.aiHandler) return knobs.aiHandler(args); return { text: "1. Regenerate the JavaScript report: `npm run coverage`", reasoning: "", model: "fixture-model", base_url: "", context_window: 0, context_source: "fixture", prompt_tokens: 1, completion_tokens: 1, truncated: false, diff_truncated: false, diff_used_bytes: 0, diff_total_bytes: 0, budget: { planned_by_harness: false, before_tokens: 0, threshold_tokens: 0, insufficient: false, calibration_samples: 0 }, warnings: [] };
           case "cmd_get_file_coverage": if (knobs.detailHandler) return knobs.detailHandler(args); return { path: args.filePath, language: "TypeScript", color_hex: "#3178c6", lines: [...[1, 4, 5, 6, 7, 8, 9].map(line_no => ({ line_no, hits: 1 })), ...(mode === "redistributed" ? [45, 46, 60] : [2, 3, 60]).map(line_no => ({ line_no, hits: 0 }))], totals, truncated: false, lines_truncated: false, stale: mode === "stale" && args.filePath === "src/example.ts" };
           case "cmd_get_file_content": {

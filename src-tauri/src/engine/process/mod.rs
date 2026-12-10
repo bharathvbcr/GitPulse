@@ -116,15 +116,16 @@ pub use runner::{
     byte_tail, capture_command, capture_command_with_stdin, found_but_failed_detail,
     is_spawn_not_found, run_captured, run_command, run_command_in, run_command_in_env,
     run_command_in_with_stdin, run_person_launch, CapturedOutput, CapturedRun, Incomplete,
-    RunOptions, RunOutcome, DEFAULT_DRAIN_GRACE, DEFAULT_KILL_GRACE, DEFAULT_TIMEOUT,
-    MAX_DRAINED_OUTPUT_BYTES, MAX_OUTPUT_BYTES, NETWORK_TIMEOUT,
+    ObservedRunOutcome, PartialCapturedRun, RunOptions, RunOutcome, DEFAULT_DRAIN_GRACE,
+    DEFAULT_KILL_GRACE, DEFAULT_TIMEOUT, MAX_DRAINED_OUTPUT_BYTES, MAX_OUTPUT_BYTES,
+    NETWORK_TIMEOUT,
 };
 pub(crate) use runner::{
     capture_command_scrubbed, capture_command_with_env, classify_tool_probe, is_run_timeout,
     is_timed_out, last_process_failure, note_process_failure, process_failures, run_bounded,
-    run_bounded_capped, run_observed, spawn_streaming, text_from_bytes, time_exec_probe,
-    BoundedRun, ExecProbeRun, ExitFacts, KeepDeadlinePrefix, OutputStream, ProcessObserver,
-    RunError, StreamingChild, ToolProbe,
+    run_bounded_capped, run_captured_observed, run_observed, spawn_streaming, text_from_bytes,
+    time_exec_probe, BoundedRun, ExecProbeRun, ExitFacts, KeepDeadlinePrefix, OutputStream,
+    ProcessObserver, RunError, StreamingChild, ToolProbe,
 };
 #[cfg(test)]
 #[cfg_attr(not(unix), allow(unused_imports))]
