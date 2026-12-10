@@ -272,6 +272,14 @@ export default function PtyDrawerScreen() {
         </View>
       )}
 
+      {inputUnlocked && grant && (
+        <View style={styles.reasonBar}>
+          <Text style={styles.reasonText} numberOfLines={2}>
+            {`Audit ID: ${grant.audit_id}. Input auto-relocks on expiry, disconnect, or drawer close.`}
+          </Text>
+        </View>
+      )}
+
       {stepUpError && (
         <View style={styles.errorBar}>
           <Text style={styles.error} numberOfLines={2}>
