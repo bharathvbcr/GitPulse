@@ -575,4 +575,96 @@ describe("C1: Fail-closed Noise IK E2EE + Ed25519 signing + HTTPS/WSS enforcemen
     expect(rawSocketOpened).toBe(false);
     expect(closeReasons[0]).toBe("relay_auth_sign_failed");
   });
+
+  it("synchronizes session.pending_approval_ids on approval_created and approval_resolved events", () => {
+    const { client } = createHarness();
+    const claudeByKey: SessionSnapshot = {
+      ...makeAntigravityIdleSession(),
+      session_key: "cc-sess-1",
+      harness: "claude",
+      presence: "running",
+      fully_idle: false,
+      pending_approval_ids: [],
+    };
+    const codexByProvider: SessionSnapshot = {
+      ...makeAntigravityIdleSession(),
+      session_key: "codex:repo:2",
+      provider_session_id: "codex-provider-2",
+      harness: "codex",
+      presence: "running",
+      fully_idle: false,
+      pending_approval_ids: [],
+    };
+    const unrelated: SessionSnapshot = {
+      ...makeAntigravityIdleSession(),
+      session_key: "agy:repo:3",
+      pending_approval_ids: [],
+    };
+
+    client.applyEvent({
+      type: "inbox_snapshot",
+      host_epoch: 1,
+      seq: 1,
+      sessions: [claudeByKey, codexByProvider, unrelated],
+      open_tickets: [],
+      probe_gaps: [],
+    });
+
+    // Ticket matching session_key
+    client.applyEvent({
+      type: "approval_created",
+      host_epoch: 1,
+      seq: 2,
+      ticket: makeTicket("tkt-by-key"),
+    });
+    // Duplicate approval_created is idempotent
+    client.applyEvent({
+      type: "approval_created",
+      host_epoch: 1,
+      seq: 3,
+      ticket: makeTicket("tkt-by-key"),
+    });
+    // Ticket matching provider_session_id
+    client.applyEvent({
+      type: "approval_created",
+      host_epoch: 1,
+      seq: 4,
+      ticket: {
+        ...makeTicket("tkt-by-provider"),
+        session_id: "codex-provider-2",
+        harness: "codex",
+      },
+    });
+
+    const afterCreate = client.getState().sessions;
+    expect(afterCreate.find((s) => s.session_key === "cc-sess-1")?.pending_approval_ids).toEqual([
+      "tkt-by-key",
+    ]);
+    expect(
+      afterCreate.find((s) => s.session_key === "codex:repo:2")?.pending_approval_ids,
+    ).toEqual(["tkt-by-provider"]);
+    expect(afterCreate.find((s) => s.session_key === "agy:repo:3")?.pending_approval_ids).toEqual(
+      [],
+    );
+
+    // Resolving removes only the resolved ticket ID
+    client.applyEvent({
+      type: "approval_resolved",
+      host_epoch: 1,
+      seq: 5,
+      ticket_id: "tkt-by-key",
+      host_id: "host-1",
+      outcome: "applied",
+      applied_decision: "allow_once",
+      resolved_at: 1_700_000_100,
+    });
+
+    const afterResolve = client.getState().sessions;
+    expect(afterResolve.find((s) => s.session_key === "cc-sess-1")?.pending_approval_ids).toEqual(
+      [],
+    );
+    expect(
+      afterResolve.find((s) => s.session_key === "codex:repo:2")?.pending_approval_ids,
+    ).toEqual(["tkt-by-provider"]);
+  });
 });
