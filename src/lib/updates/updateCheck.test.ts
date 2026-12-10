@@ -1,4 +1,4 @@
-import { afterEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { get } from "svelte/store";
 import { APP_VERSION } from "../diagnostics/diagnostics";
 import * as invokeModule from "../ipc/invoke";
@@ -21,6 +21,10 @@ import {
   updateCheckInFlight,
   type UpdateCheck,
 } from "./updateCheck";
+
+beforeEach(() => {
+  interfaceStore.setIncludeBetaUpdates(false);
+});
 
 afterEach(() => {
   interfaceStore.setIncludeBetaUpdates(false);
@@ -176,6 +180,8 @@ describe("isBetaVersion, checksums, and install guidance", () => {
     );
     expect(win).toContain("Get-FileHash");
     expect(win).toContain("Waylode_1.2.3_x64-setup.exe");
+    expect(win).toContain("Waylode_1.2.3_SHA256SUMS.txt");
+    expect(win).toContain("-eq");
 
     expect(formatChecksumsCommand(result({ recommendedAsset: null }), "macos")).toBeNull();
     expect(formatChecksumsCommand(result({ updateAvailable: false }), "macos")).toBeNull();

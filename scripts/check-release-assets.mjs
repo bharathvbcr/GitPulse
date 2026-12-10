@@ -135,6 +135,7 @@ export function inspectBundles({ platform, version, paths }) {
 export function supplementNames(version) {
   return {
     checksums: `Waylode_${version}_SHA256SUMS.txt`,
+    checksumsSignature: `Waylode_${version}_SHA256SUMS.txt.sig`,
     spdx: `Waylode_${version}_sbom.spdx.json`,
     cargo: `Waylode_${version}_sbom.cargo.cdx.json`,
   };

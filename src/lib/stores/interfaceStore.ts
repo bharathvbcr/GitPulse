@@ -1,5 +1,7 @@
 import { writable } from "svelte/store";
 import { createDeferredWrite, flushOnPageHide } from "../async/deferredWrite";
+import { APP_VERSION } from "../diagnostics/diagnostics";
+import { isBetaVersion } from "../updates/version";
 import {
   clampTerminalFontSize,
   clampTerminalScrollback,
@@ -735,7 +737,7 @@ const DEFAULTS: InterfacePrefs = {
   lastUpdateCheckAt: 0,
   offerCrashReports: true,
   dismissedUpdateVersion: "",
-  includeBetaUpdates: false,
+  includeBetaUpdates: defaultIncludeBetaUpdates(),
   autoRunCoverage: false,
   autoScanGithubAlerts: true,
   bellAsksForReader: false,
@@ -754,6 +756,15 @@ const DEFAULTS: InterfacePrefs = {
   activeProfileId: null,
   savedProfiles: [],
 };
+
+/**
+ * Default value for `includeBetaUpdates`: beta builds (`X.Y.Z-beta.N`) default
+ * to checking the beta channel so testers receive prerelease hotfixes, while
+ * stable builds stay on stable unless opted in.
+ */
+export function defaultIncludeBetaUpdates(version: string = APP_VERSION): boolean {
+  return isBetaVersion(version);
+}
 
 const KNOWN_PREF_KEYS = new Set<string>(Object.keys(DEFAULTS));
 /** Retired or migrated keys that must never be resurrected in storage. */
@@ -1016,8 +1027,10 @@ function readPrefs(): InterfacePrefs {
       checkForUpdates: parsed.checkForUpdates === true,
       // The one opt-out here: only an explicit `false` turns the offer off.
       offerCrashReports: parsed.offerCrashReports !== false,
-      // Same rule: only an explicit `true` puts a user on the beta channel.
-      includeBetaUpdates: parsed.includeBetaUpdates === true,
+      // Default follows the running build's channel (true on `-beta.N`, false
+      // on stable) when unset; an explicit stored boolean (including `false`)
+      // is always honored.
+      includeBetaUpdates: bool(parsed.includeBetaUpdates, DEFAULTS.includeBetaUpdates),
       // Same rule, and it matters more here: this one runs the repository's
       // test suites and writes files into the working tree.
       autoRunCoverage: parsed.autoRunCoverage === true,

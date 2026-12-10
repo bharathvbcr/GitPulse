@@ -302,72 +302,134 @@ pub(super) fn network_probes() -> usize {
     NETWORK_PROBES.load(std::sync::atomic::Ordering::SeqCst)
 }
 
-/// Prefix of the line `curl_head_args` asks curl to print after the headers:
-/// the final response's status, after every redirect.
-const HEAD_STATUS_PREFIX: &str = "gitpulse-http-status:";
-
 /// Default timeout for a single HTTP HEAD probe.
 const DEFAULT_HEAD_TIMEOUT: Duration = Duration::from_secs(15);
 
-/// Maximum number of HTTPS redirects curl will follow on a HEAD or download.
+/// Maximum number of HTTPS redirects followed on release HTTP probes and fetches.
+const MAX_HTTP_REDIRECTS: usize = 5;
+
+/// Maximum seconds spent establishing a connection before failing.
+const MAX_HTTP_CONNECT_SECS: u64 = 10;
+
+/// Maximum number of HTTPS redirects curl will follow on a download.
 const MAX_CURL_REDIRS: &str = "5";
 
 /// Maximum seconds curl may spend establishing a connection before failing.
 const MAX_CURL_CONNECT_SECS: u64 = 10;
 
-/// No `-f`: with it a 404 exits with a code (56 on a HEAD to GitHub, measured
-/// 2026-10-17) that does not tell "the asset is not there" from "the server
-/// could not be asked". The status is read from `-w` instead.
-///
-/// `-q` MUST be the very first argument: curl ignores `~/.curlrc` only when
-/// `-q` is passed first, preventing ambient user config from injecting auth
-/// headers, proxies or protocol overrides into anonymous release probes.
-#[cfg(test)]
-fn curl_head_args(url: &str) -> Vec<String> {
-    curl_head_args_with_timeout(url, DEFAULT_HEAD_TIMEOUT)
+/// Builds the hardened in-process HTTP client for anonymous release probes and
+/// manifest fetches: `rustls` with the shared `ring` + OS root-store config,
+/// HTTPS-only transport (including every redirect hop), at most
+/// [`MAX_HTTP_REDIRECTS`] redirects, bounded connect and total timeouts, and
+/// no credential or ambient config headers.
+fn release_http_client(timeout: Duration) -> Result<reqwest::Client, CommandError> {
+    let tls = crate::remote::tunnel::relay_tls_client_config()
+        .map_err(|e| CommandError::from(format!("Cannot set up TLS for release requests: {e}")))?;
+    let connect_timeout = timeout.min(Duration::from_secs(MAX_HTTP_CONNECT_SECS));
+    reqwest::Client::builder()
+        .use_preconfigured_tls(rustls::ClientConfig::clone(&tls))
+        .https_only(true)
+        .redirect(reqwest::redirect::Policy::limited(MAX_HTTP_REDIRECTS))
+        .timeout(timeout)
+        .connect_timeout(connect_timeout)
+        .user_agent(concat!("Waylode/", env!("CARGO_PKG_VERSION")))
+        .build()
+        .map_err(|e| CommandError::from(format!("Failed to build release HTTP client: {e}")))
 }
 
-fn curl_head_args_with_timeout(url: &str, timeout: Duration) -> Vec<String> {
-    let max_secs = timeout.as_secs().max(1);
-    let connect_secs = max_secs.min(MAX_CURL_CONNECT_SECS);
-    let mut args: Vec<String> = ["-q", "-sI", "-L"].map(String::from).into();
-    args.extend(CURL_HTTPS_ONLY.map(String::from));
-    args.extend([
-        "--max-redirs".to_string(),
-        MAX_CURL_REDIRS.to_string(),
-        "--connect-timeout".to_string(),
-        connect_secs.to_string(),
-        "--max-time".to_string(),
-        max_secs.to_string(),
-        "-w".to_string(),
-        format!("\n{HEAD_STATUS_PREFIX}%{{http_code}}\n"),
-        url.to_string(),
-    ]);
-    args
+/// Runs an async HTTP operation from synchronous callers without panicking if
+/// already inside a multi-threaded or current-thread Tokio runtime.
+fn run_async<F, T>(fut: F) -> Result<T, CommandError>
+where
+    F: std::future::Future<Output = Result<T, CommandError>> + Send,
+    T: Send,
+{
+    if let Ok(handle) = tokio::runtime::Handle::try_current() {
+        if handle.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread {
+            return tokio::task::block_in_place(|| handle.block_on(fut));
+        }
+        return std::thread::scope(|scope| {
+            scope
+                .spawn(move || {
+                    let rt = tokio::runtime::Builder::new_current_thread()
+                        .enable_all()
+                        .build()
+                        .map_err(|e| {
+                            CommandError::from(format!("Cannot create async runtime: {e}"))
+                        })?;
+                    rt.block_on(fut)
+                })
+                .join()
+                .map_err(|_| CommandError::from("Release HTTP worker thread panicked"))?
+        });
+    }
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .map_err(|e| CommandError::from(format!("Cannot create async runtime: {e}")))?;
+    rt.block_on(fut)
 }
 
 /// What a HEAD answered: `Ok(true)` for a 2xx, `Ok(false)` only when the
 /// server said the thing is not there (404, 410), and `Err` for everything
 /// else. A DNS failure, a timeout, a 403 or a 5xx is a question that went
 /// unanswered, never evidence of absence.
-fn head_verdict(success: bool, stdout: &[u8]) -> Result<bool, String> {
-    let text = String::from_utf8_lossy(stdout);
-    let code = text
-        .lines()
-        .rev()
-        .find_map(|line| line.strip_prefix(HEAD_STATUS_PREFIX))
-        .map(str::trim)
-        .ok_or_else(|| "curl reported no HTTP status".to_string())?;
-    let status: u16 = code
-        .parse()
-        .map_err(|_| format!("curl reported an unreadable HTTP status '{code}'"))?;
-    match (success, status) {
-        (true, 200..=299) => Ok(true),
-        (true, 404 | 410) => Ok(false),
-        (_, 0) => Err("no HTTP response (name resolution, connection or deadline)".into()),
-        (false, _) => Err(format!("the request ended early after HTTP {status}")),
-        (true, _) => Err(format!("HTTP {status}")),
+fn head_status_verdict(status: u16) -> Result<bool, String> {
+    match status {
+        200..=299 => Ok(true),
+        404 | 410 => Ok(false),
+        _ => Err(format!("HTTP {status}")),
     }
+}
+
+fn http_head_with_client(client: &reqwest::Client, url: &str) -> Result<bool, CommandError> {
+    let parsed = reqwest::Url::parse(url)
+        .map_err(|e| CommandError::from(format!("invalid release URL: {e}")))?;
+    run_async(async move {
+        let resp = client
+            .head(parsed)
+            .send()
+            .await
+            .map_err(|e| CommandError::from(format!("HTTP HEAD failed: {e}")))?;
+        head_status_verdict(resp.status().as_u16()).map_err(CommandError::from)
+    })
+}
+
+fn http_get_bytes_with_client(
+    client: &reqwest::Client,
+    url: &str,
+    max_bytes: usize,
+) -> Result<Option<Vec<u8>>, CommandError> {
+    let parsed = reqwest::Url::parse(url)
+        .map_err(|e| CommandError::from(format!("invalid release URL: {e}")))?;
+    run_async(async move {
+        let mut resp = client
+            .get(parsed)
+            .send()
+            .await
+            .map_err(|e| CommandError::from(format!("HTTP GET failed: {e}")))?;
+        let status = resp.status().as_u16();
+        if matches!(status, 404 | 410) {
+            return Ok(None);
+        }
+        if !(200..=299).contains(&status) {
+            return Err(CommandError::from(format!("HTTP {status}")));
+        }
+        let mut buf = Vec::new();
+        while let Some(chunk) = resp
+            .chunk()
+            .await
+            .map_err(|e| CommandError::from(format!("Failed reading HTTP response stream: {e}")))?
+        {
+            if buf.len().saturating_add(chunk.len()) > max_bytes {
+                return Err(CommandError::from(format!(
+                    "HTTP response exceeded {max_bytes} byte safety cap"
+                )));
+            }
+            buf.extend_from_slice(&chunk);
+        }
+        Ok(Some(buf))
+    })
 }
 
 fn curl_download_args(url: &str, dest: &Path) -> Vec<String> {
@@ -400,19 +462,30 @@ pub(crate) fn http_head_ok_with_timeout(
     if timeout.is_zero() {
         return Err("HTTP HEAD deadline exhausted before probe could start".into());
     }
+    if !url.starts_with("https://") {
+        return Err("refusing non-HTTPS release probe URL".into());
+    }
     #[cfg(test)]
     NETWORK_PROBES.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-    let curl =
-        process::find_external_tool("curl").ok_or_else(|| "curl is not installed".to_string())?;
-    let mut cmd = Command::new(&curl);
-    cmd.args(curl_head_args_with_timeout(url, timeout));
-    let run = process::run_bounded_capped(cmd, "curl head", timeout, None, 64 * 1024)?;
-    // Refuse truncated header output loudly: if the response exceeded the
-    // 64 KiB capture cap, the `-w` status trailer may have been cut off.
-    let run = run.require_complete("curl head")?;
-    head_verdict(run.success, &run.stdout)
-        .map_err(|e| format!("{e} (curl exit {})", run.status_code))
-        .map_err(CommandError::from)
+    let client = release_http_client(timeout)?;
+    http_head_with_client(&client, url)
+}
+
+pub(crate) fn http_get_bytes_with_timeout(
+    url: &str,
+    timeout: Duration,
+    max_bytes: usize,
+) -> Result<Option<Vec<u8>>, CommandError> {
+    if timeout.is_zero() {
+        return Err("HTTP GET deadline exhausted before request could start".into());
+    }
+    if !url.starts_with("https://") {
+        return Err("refusing non-HTTPS release fetch URL".into());
+    }
+    #[cfg(test)]
+    NETWORK_PROBES.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    let client = release_http_client(timeout)?;
+    http_get_bytes_with_client(&client, url, max_bytes)
 }
 
 fn download_to(url: &str, dest: &Path) -> Result<(), CommandError> {
@@ -947,51 +1020,52 @@ mod tests {
     }
 
     #[test]
-    fn curl_is_confined_to_https_for_the_request_and_every_redirect() {
-        for args in [
-            curl_head_args("https://example.com/a"),
-            curl_download_args("https://example.com/a", Path::new("/tmp/a")),
-        ] {
-            // `-q` must be first so curl skips `~/.curlrc`.
-            assert_eq!(args.first().map(String::as_str), Some("-q"), "{args:?}");
-            let at = args.iter().position(|a| a == "--proto").expect("--proto");
-            assert_eq!(args[at + 1], "=https");
-            let at = args
-                .iter()
-                .position(|a| a == "--proto-redir")
-                .expect("--proto-redir");
-            assert_eq!(args[at + 1], "=https");
-            let at = args
-                .iter()
-                .position(|a| a == "--max-redirs")
-                .expect("--max-redirs");
-            assert_eq!(args[at + 1], MAX_CURL_REDIRS);
-            assert!(
-                args.iter().any(|a| a == "--connect-timeout"),
-                "expected --connect-timeout in {args:?}"
-            );
-        }
+    fn curl_download_is_confined_to_https_for_the_request_and_every_redirect() {
+        let args = curl_download_args("https://example.com/a", Path::new("/tmp/a"));
+        // `-q` must be first so curl skips `~/.curlrc`.
+        assert_eq!(args.first().map(String::as_str), Some("-q"), "{args:?}");
+        let at = args.iter().position(|a| a == "--proto").expect("--proto");
+        assert_eq!(args[at + 1], "=https");
+        let at = args
+            .iter()
+            .position(|a| a == "--proto-redir")
+            .expect("--proto-redir");
+        assert_eq!(args[at + 1], "=https");
+        let at = args
+            .iter()
+            .position(|a| a == "--max-redirs")
+            .expect("--max-redirs");
+        assert_eq!(args[at + 1], MAX_CURL_REDIRS);
+        assert!(
+            args.iter().any(|a| a == "--connect-timeout"),
+            "expected --connect-timeout in {args:?}"
+        );
     }
 
     #[test]
-    fn head_probe_respects_custom_timeout_and_refuses_zero_budget() {
-        let short = curl_head_args_with_timeout("https://example.com/a", Duration::from_secs(4));
-        let max_at = short
-            .iter()
-            .position(|a| a == "--max-time")
-            .expect("--max-time");
-        assert_eq!(short[max_at + 1], "4");
-        let conn_at = short
-            .iter()
-            .position(|a| a == "--connect-timeout")
-            .expect("--connect-timeout");
-        assert_eq!(short[conn_at + 1], "4");
+    fn release_http_client_builds_on_relay_tls_and_refuses_zero_budget_or_plain_http() {
+        release_http_client(Duration::from_secs(4))
+            .unwrap_or_else(|e| panic!("release HTTP client must build: {e:?}"));
 
         let before = network_probes();
         let err = http_head_ok_with_timeout("https://example.com/a", Duration::ZERO)
             .expect_err("zero budget must fail without probing");
         assert!(err.message().contains("deadline"), "{}", err.message());
         assert_eq!(network_probes(), before);
+
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind loopback");
+        listener.set_nonblocking(true).expect("nonblocking");
+        let plain_url = format!(
+            "http://{}/Waylode_1.0.0_SHA256SUMS.txt",
+            listener.local_addr().unwrap()
+        );
+        let err = http_head_ok_with_timeout(&plain_url, Duration::from_secs(2))
+            .expect_err("plain http URL must be refused");
+        assert!(err.message().contains("non-HTTPS"), "{}", err.message());
+        assert!(
+            matches!(listener.accept(), Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock),
+            "nothing may connect to a plain-http release URL"
+        );
     }
 
     /// The download used to hand `run_bounded_capped` the 256 MiB asset cap as
@@ -1017,60 +1091,104 @@ mod tests {
         assert_eq!(args[at + 1], DOWNLOAD_CAP.to_string());
     }
 
-    /// What curl printed for a HEAD, as `head_verdict` reads it: the headers,
-    /// then the status line `curl_head_args` asks for.
-    fn head_output(final_code: &str) -> Vec<u8> {
-        format!(
-            "HTTP/2 302 \r\nlocation: https://release-assets.example/a\r\n\r\nHTTP/2 {final_code} \r\n\r\n{HEAD_STATUS_PREFIX}{final_code}\n"
-        )
-        .into_bytes()
-    }
-
     #[test]
     fn a_head_is_published_only_on_a_2xx_and_absent_only_on_a_404() {
-        assert_eq!(head_verdict(true, &head_output("200")), Ok(true));
-        assert_eq!(head_verdict(true, &head_output("404")), Ok(false));
-        assert_eq!(head_verdict(true, &head_output("410")), Ok(false));
+        assert_eq!(head_status_verdict(200), Ok(true));
+        assert_eq!(head_status_verdict(204), Ok(true));
+        assert_eq!(head_status_verdict(404), Ok(false));
+        assert_eq!(head_status_verdict(410), Ok(false));
     }
 
     #[test]
     fn a_head_that_could_not_be_answered_is_an_error_not_an_absent_asset() {
-        // These used to read as Ok(false), "not published", and the update
-        // check then said "up to date" about a check that never happened.
-        for (success, out) in [
-            (true, head_output("503")),
-            (true, head_output("403")),
-            // Name resolution or connection failure: curl reports 000.
-            (false, head_output("000")),
-            // A deadline cut the transfer after a 200 arrived.
-            (false, head_output("200")),
-            // No status line at all.
-            (false, Vec::new()),
-            (true, b"garbage".to_vec()),
-        ] {
-            let verdict = head_verdict(success, &out);
-            assert!(
-                verdict.is_err(),
-                "{verdict:?} for {:?}",
-                String::from_utf8_lossy(&out)
-            );
+        // These must never read as Ok(false) ("not published") because the update
+        // check would then report "up to date" about a check that failed.
+        for status in [302, 403, 429, 500, 502, 503] {
+            let verdict = head_status_verdict(status);
+            assert!(verdict.is_err(), "{verdict:?} for HTTP {status}");
         }
     }
 
+    /// Spawns a single-request local HTTP test server that sends `raw_response`
+    /// after an optional delay, returning its loopback URL.
+    fn spawn_loopback_http(raw_response: &'static str, delay: Duration) -> String {
+        use std::io::{Read, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind loopback");
+        let addr = listener.local_addr().unwrap();
+        std::thread::spawn(move || {
+            if let Ok((mut stream, _)) = listener.accept() {
+                let mut buf = [0u8; 1024];
+                let _ = stream.read(&mut buf);
+                if !delay.is_zero() {
+                    std::thread::sleep(delay);
+                }
+                let _ = stream.write_all(raw_response.as_bytes());
+                let _ = stream.flush();
+            }
+        });
+        format!("http://{addr}/asset")
+    }
+
     #[test]
-    fn the_head_request_reports_its_status_instead_of_failing_on_it() {
-        let args = curl_head_args("https://example.com/a");
-        // `-f` turns a 404 into an exit code that a 5xx and a dropped
-        // connection share, which is how "absent" and "could not ask" merged.
-        assert!(
-            !args
-                .iter()
-                .any(|a| a.starts_with('-') && !a.starts_with("--") && a.contains('f')),
-            "{args:?}"
+    fn reqwest_head_and_get_handle_200_404_5xx_timeout_and_size_cap_without_curl() {
+        let tls = crate::remote::tunnel::relay_tls_client_config().expect("relay tls config");
+        let client = reqwest::Client::builder()
+            .use_preconfigured_tls(rustls::ClientConfig::clone(&tls))
+            .redirect(reqwest::redirect::Policy::limited(MAX_HTTP_REDIRECTS))
+            .timeout(Duration::from_secs(2))
+            .build()
+            .expect("test client");
+
+        let ok_url = spawn_loopback_http(
+            "HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+            Duration::ZERO,
         );
-        let at = args.iter().position(|a| a == "-w").expect("-w");
-        assert!(args[at + 1].contains(HEAD_STATUS_PREFIX));
-        assert!(args[at + 1].contains("%{http_code}"));
+        assert!(http_head_with_client(&client, &ok_url).unwrap());
+
+        let not_found_url = spawn_loopback_http(
+            "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+            Duration::ZERO,
+        );
+        assert!(!http_head_with_client(&client, &not_found_url).unwrap());
+
+        let server_err_url = spawn_loopback_http(
+            "HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+            Duration::ZERO,
+        );
+        let err = http_head_with_client(&client, &server_err_url).unwrap_err();
+        assert!(err.message().contains("503"), "{}", err.message());
+
+        let slow_client = reqwest::Client::builder()
+            .use_preconfigured_tls(rustls::ClientConfig::clone(&tls))
+            .timeout(Duration::from_millis(100))
+            .build()
+            .expect("slow client");
+        let slow_url = spawn_loopback_http(
+            "HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+            Duration::from_millis(500),
+        );
+        assert!(
+            http_head_with_client(&slow_client, &slow_url).is_err(),
+            "timed-out HEAD must fail closed"
+        );
+
+        let body_url = spawn_loopback_http(
+            "HTTP/1.1 200 OK\r\nContent-Length: 5\r\nConnection: close\r\n\r\nhello",
+            Duration::ZERO,
+        );
+        assert_eq!(
+            http_get_bytes_with_client(&client, &body_url, 16).unwrap(),
+            Some(b"hello".to_vec())
+        );
+
+        let oversized_url = spawn_loopback_http(
+            "HTTP/1.1 200 OK\r\nContent-Length: 10\r\nConnection: close\r\n\r\n0123456789",
+            Duration::ZERO,
+        );
+        assert!(
+            http_get_bytes_with_client(&client, &oversized_url, 4).is_err(),
+            "oversized GET body must fail closed"
+        );
     }
 
     #[test]

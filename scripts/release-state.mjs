@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 /** One owner for remote release identity, CI provenance, and draft finalization. */
 import { spawnSync } from "node:child_process";
-import { createHash } from "node:crypto";
+import { createHash, createPrivateKey, createPublicKey, sign as cryptoSign, verify as cryptoVerify } from "node:crypto";
 import { appendFileSync, closeSync, mkdirSync, mkdtempSync, openSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
@@ -335,6 +335,119 @@ export function verifyChecksumsManifest({ version, assets, manifestText }) {
   return parsed;
 }
 
+/**
+ * Pinned Ed25519 public key (32 raw bytes, standard base64) matching
+ * `RELEASE_MANIFEST_PUBLIC_KEY_BASE64` in `src-tauri/src/updates/mod.rs`.
+ * Paired with the `RELEASE_MANIFEST_SIGNING_KEY` GitHub Actions secret.
+ */
+export const RELEASE_MANIFEST_PUBLIC_KEY_BASE64 =
+  "MTONa7JhiG8/0Tb1PMXJxF8Qb6JsLoAmng1sZkEWRME=";
+
+const ED25519_SPKI_PREFIX = Buffer.from("302a300506032b6570032100", "hex");
+const ED25519_PKCS8_PREFIX = Buffer.from("302e020100300506032b657004220420", "hex");
+
+/**
+ * Parses an Ed25519 public key from standard base64 (32 raw bytes) or PEM SPKI.
+ *
+ * @param {string} publicKeyInput
+ */
+function parseEd25519PublicKey(publicKeyInput) {
+  if (typeof publicKeyInput !== "string" || publicKeyInput.trim() === "") {
+    throw new Error("Missing Ed25519 public key");
+  }
+  const trimmed = publicKeyInput.trim();
+  if (trimmed.startsWith("-----BEGIN ")) {
+    const key = createPublicKey(trimmed);
+    if (key.asymmetricKeyType !== "ed25519") {
+      throw new Error(`Expected an Ed25519 public key, got ${String(key.asymmetricKeyType)}`);
+    }
+    return key;
+  }
+  const raw = Buffer.from(trimmed, "base64");
+  if (raw.length !== 32 || raw.toString("base64") !== trimmed) {
+    throw new Error("Ed25519 public key must be 32 raw bytes in standard base64");
+  }
+  return createPublicKey({
+    key: Buffer.concat([ED25519_SPKI_PREFIX, raw]),
+    format: "der",
+    type: "spki",
+  });
+}
+
+/**
+ * Parses an Ed25519 private key from PEM PKCS#8 or a 32-byte raw seed in base64.
+ *
+ * @param {string} privateKeyInput
+ */
+function parseEd25519PrivateKey(privateKeyInput) {
+  if (typeof privateKeyInput !== "string" || privateKeyInput.trim() === "") {
+    throw new Error("Missing RELEASE_MANIFEST_SIGNING_KEY for Ed25519 manifest signing");
+  }
+  const trimmed = privateKeyInput.trim();
+  if (trimmed.startsWith("-----BEGIN ")) {
+    const key = createPrivateKey(trimmed);
+    if (key.asymmetricKeyType !== "ed25519") {
+      throw new Error(`Expected an Ed25519 private key, got ${String(key.asymmetricKeyType)}`);
+    }
+    return key;
+  }
+  const seed = Buffer.from(trimmed, "base64");
+  if (seed.length !== 32) {
+    throw new Error("Ed25519 signing key must be PEM PKCS#8 or a 32-byte base64 seed");
+  }
+  return createPrivateKey({
+    key: Buffer.concat([ED25519_PKCS8_PREFIX, seed]),
+    format: "der",
+    type: "pkcs8",
+  });
+}
+
+/**
+ * Signs `manifestText` (UTF-8 bytes of `Waylode_<version>_SHA256SUMS.txt`)
+ * with an Ed25519 private key and returns the canonical detached signature
+ * file contents (standard base64 + trailing LF).
+ *
+ * @param {string} manifestText
+ * @param {string} privateKeyInput
+ * @returns {string}
+ */
+export function signChecksumsManifest(manifestText, privateKeyInput) {
+  if (typeof manifestText !== "string" || manifestText.length === 0) {
+    throw new Error("Cannot sign an empty SHA256SUMS manifest");
+  }
+  const key = parseEd25519PrivateKey(privateKeyInput);
+  const signature = cryptoSign(null, Buffer.from(manifestText, "utf8"), key);
+  return `${signature.toString("base64")}\n`;
+}
+
+/**
+ * Verifies a detached Ed25519 signature (`Waylode_<version>_SHA256SUMS.txt.sig`)
+ * over the exact UTF-8 bytes of `Waylode_<version>_SHA256SUMS.txt`.
+ *
+ * @param {{ manifestText: string, signatureText: string, publicKeyBase64?: string }} input
+ */
+export function verifyChecksumsSignature({
+  manifestText,
+  signatureText,
+  publicKeyBase64 = RELEASE_MANIFEST_PUBLIC_KEY_BASE64,
+}) {
+  if (typeof manifestText !== "string" || manifestText.length === 0) {
+    throw new Error("SHA256SUMS manifest is empty");
+  }
+  if (typeof signatureText !== "string" || signatureText.trim() === "") {
+    throw new Error("SHA256SUMS signature is empty");
+  }
+  const trimmed = signatureText.trim();
+  const sigBytes = Buffer.from(trimmed, "base64");
+  if (sigBytes.length !== 64 || sigBytes.toString("base64") !== trimmed) {
+    throw new Error("SHA256SUMS signature must be a 64-byte Ed25519 signature in base64");
+  }
+  const publicKey = parseEd25519PublicKey(publicKeyBase64);
+  if (!cryptoVerify(null, Buffer.from(manifestText, "utf8"), publicKey, sigBytes)) {
+    throw new Error("SHA256SUMS manifest Ed25519 signature verification failed");
+  }
+}
+
 /** @param {string} file */
 function sha256File(file) {
   return createHash("sha256").update(readFileSync(file)).digest("hex");
@@ -354,12 +467,13 @@ function record(value) {
  * neither the network nor 7-Zip.
  *
  * @param {{stage: string, repo: string, tag: string, commit: string, releaseId?: string, notes?: string, sboms?: {spdx: string, cargo: string},
+ *   signingKey?: string, publicKey?: string,
  *   downloadDir?: string, binaries?: string[], fetchAsset?: AssetFetcher, inspect?: typeof inspectBundleContents,
  *   now?: () => number, bundleBudgetMs?: number}} options
  * @param {Runner} [run]
  */
 export function runReleaseStage(options, run = runCommand) {
-  const { stage, repo, tag, commit, releaseId, notes, sboms, downloadDir, binaries, fetchAsset = fetchReleaseAsset, inspect = inspectBundleContents, now = Date.now, bundleBudgetMs = BUNDLE_CHECK_BUDGET_MS } = options;
+  const { stage, repo, tag, commit, releaseId, notes, sboms, signingKey, publicKey = RELEASE_MANIFEST_PUBLIC_KEY_BASE64, downloadDir, binaries, fetchAsset = fetchReleaseAsset, inspect = inspectBundleContents, now = Date.now, bundleBudgetMs = BUNDLE_CHECK_BUDGET_MS } = options;
   if (!["prepare", "check", "attest", "finalize", "ready"].includes(stage)) throw new Error("Expected prepare, check, attest, finalize, or ready");
   if (!/^[A-Za-z0-9][A-Za-z0-9-]*\/[A-Za-z0-9_][A-Za-z0-9_.-]*$/.test(repo)) throw new Error("Invalid repository");
   const parsed = parseTag(tag);
@@ -654,14 +768,16 @@ export function runReleaseStage(options, run = runCommand) {
     const allAssets = assetDigests(release);
     const sumsAsset = allAssets.find(asset => asset.name === names.checksums);
     if (!sumsAsset) throw new Error(`Checksums manifest ${names.checksums} is not on the draft`);
-    const covered = allAssets.filter(asset => asset.name !== names.checksums);
+    const sumsSigAsset = allAssets.find(asset => asset.name === names.checksumsSignature);
+    if (!sumsSigAsset) throw new Error(`Checksums signature ${names.checksumsSignature} is not on the draft`);
+    const covered = allAssets.filter(asset => asset.name !== names.checksums && asset.name !== names.checksumsSignature);
     const expectedSums = formatChecksumsManifest(covered.map(asset => ({ name: asset.name, digest: asset.digest })));
     const expectedBytes = Buffer.byteLength(expectedSums, "utf8");
     const expectedDigest = `sha256:${createHash("sha256").update(expectedSums, "utf8").digest("hex")}`;
     if (sumsAsset.size !== expectedBytes || sumsAsset.digest !== expectedDigest) {
       throw new Error(`SHA256SUMS manifest ${names.checksums} does not match the current draft assets (expected ${expectedDigest}/${expectedBytes}B, got ${sumsAsset.digest}/${String(sumsAsset.size)}B)`);
     }
-    return { sumsAsset, allAssets };
+    return { sumsAsset, sumsSigAsset, allAssets };
   }
   /**
    * Downloads each bundled installer and `SHA256SUMS.txt` by asset ID, proves
@@ -673,7 +789,7 @@ export function runReleaseStage(options, run = runCommand) {
    * @param {Record<string, unknown>} release
    */
   function checkBundleContents(release) {
-    const { sumsAsset, allAssets } = verifyChecksumsMetadata(release);
+    const { sumsAsset, sumsSigAsset, allAssets } = verifyChecksumsMetadata(release);
     const byName = new Map(allAssets.map(asset => [asset.name, asset]));
     mkdirSync(String(downloadDir), {recursive: true});
     const work = mkdtempSync(path.join(String(downloadDir), "bundles-"));
@@ -695,6 +811,10 @@ export function runReleaseStage(options, run = runCommand) {
       const sumsSize = sumsAsset.size;
       if (typeof sumsSize !== "number" || !Number.isSafeInteger(sumsSize) || sumsSize <= 0 || sumsSize > MAX_ASSET_BYTES) {
         throw new Error(`SHA256SUMS manifest ${sumsAsset.name} has a size outside 1..${MAX_ASSET_BYTES}`);
+      }
+      const sumsSigSize = sumsSigAsset.size;
+      if (typeof sumsSigSize !== "number" || !Number.isSafeInteger(sumsSigSize) || sumsSigSize <= 0 || sumsSigSize > 1024) {
+        throw new Error(`SHA256SUMS signature ${sumsSigAsset.name} has a size outside 1..1024`);
       }
       const budget = createBudget({totalMs: bundleBudgetMs, now});
       for (const [done, {spec, id, size, digest}] of wanted.entries()) {
@@ -746,7 +866,31 @@ export function runReleaseStage(options, run = runCommand) {
       const sumsGot = statSync(sumsDest).size;
       if (sumsGot !== sumsSize) throw new Error(`SHA256SUMS manifest ${sumsAsset.name} downloaded ${sumsGot} bytes, expected ${sumsSize}`);
       if (`sha256:${sha256File(sumsDest)}` !== sumsAsset.digest) throw new Error(`SHA256SUMS manifest ${sumsAsset.name} does not match GitHub's SHA-256`);
-      const parsedSums = verifyChecksumsManifest({ version: releaseVersion, assets: allAssets, manifestText: readFileSync(sumsDest, "utf8") });
+      const manifestText = readFileSync(sumsDest, "utf8");
+      const parsedSums = verifyChecksumsManifest({ version: releaseVersion, assets: allAssets, manifestText });
+      // Download and cryptographically verify SHA256SUMS.txt.sig against the pinned Ed25519 key.
+      const sigDest = path.join(work, sumsSigAsset.name);
+      /** @type {number} */
+      let sigTimeoutMs;
+      try {
+        sigTimeoutMs = budget.callTimeout(DOWNLOAD_TIMEOUT_MS);
+      } catch (error) {
+        if (error instanceof BudgetExhausted) throw new Error("bundle check budget exhausted before SHA256SUMS signature verification");
+        throw error;
+      }
+      try {
+        fetchAsset({repo, asset: {id: sumsSigAsset.id, name: sumsSigAsset.name, size: sumsSigSize, digest: sumsSigAsset.digest}, dest: sigDest, timeoutMs: sigTimeoutMs});
+      } catch (error) {
+        try { budget.callTimeout(1); } catch (exhausted) {
+          if (exhausted instanceof BudgetExhausted) throw new Error("bundle check budget exhausted before SHA256SUMS signature verification");
+          throw exhausted;
+        }
+        throw error;
+      }
+      const sigGot = statSync(sigDest).size;
+      if (sigGot !== sumsSigSize) throw new Error(`SHA256SUMS signature ${sumsSigAsset.name} downloaded ${sigGot} bytes, expected ${sumsSigSize}`);
+      if (`sha256:${sha256File(sigDest)}` !== sumsSigAsset.digest) throw new Error(`SHA256SUMS signature ${sumsSigAsset.name} does not match GitHub's SHA-256`);
+      verifyChecksumsSignature({ manifestText, signatureText: readFileSync(sigDest, "utf8"), publicKeyBase64: publicKey });
       for (const [name, localDigest] of Object.entries(digests)) {
         if (parsedSums.get(name) !== localDigest) {
           throw new Error(`Downloaded bundle ${name} does not match ${sumsAsset.name}`);
@@ -758,6 +902,7 @@ export function runReleaseStage(options, run = runCommand) {
         if (`sha256:${sha256File(file)}` !== digests[name]) throw new Error(`Bundle ${name} changed while it was being inspected`);
       }
       if (`sha256:${sha256File(sumsDest)}` !== sumsAsset.digest) throw new Error(`SHA256SUMS manifest ${sumsAsset.name} changed while bundles were being inspected`);
+      if (`sha256:${sha256File(sigDest)}` !== sumsSigAsset.digest) throw new Error(`SHA256SUMS signature ${sumsSigAsset.name} changed while bundles were being inspected`);
       return result.coverage;
     } finally {
       rmSync(work, {recursive: true, force: true});
@@ -914,10 +1059,14 @@ export function runReleaseStage(options, run = runCommand) {
       ...installers.map(asset => ({ name: asset.name, digest: asset.digest })),
       ...[...local].map(([name, hash]) => ({ name, digest: `sha256:${hash}` })),
     ]);
+    const sumsSignature = signChecksumsManifest(sums, signingKey ?? "");
+    verifyChecksumsSignature({ manifestText: sums, signatureText: sumsSignature, publicKeyBase64: publicKey });
     local.set(names.checksums, sha256(sums));
+    local.set(names.checksumsSignature, sha256(sumsSignature));
     upload(release, names.spdx, sboms?.spdx ?? "", "application/spdx+json");
     upload(release, names.cargo, sboms?.cargo ?? "", "application/vnd.cyclonedx+json");
     upload(release, names.checksums, sums, "text/plain");
+    upload(release, names.checksumsSignature, sumsSignature, "text/plain");
     const confirmed = checkDraft(record(api(`releases/${releaseId}`)));
     // The full set, installers and supplements, must now be exact.
     assetSnapshot(confirmed);
@@ -1033,7 +1182,9 @@ export function main(argv = process.argv.slice(2)) {
       sboms = {spdx: readFileSync(spdx, "utf8"), cargo: readFileSync(cargo, "utf8")};
     }
     const result = runReleaseStage({stage: argv[0], repo, tag,
-      commit, releaseId: process.env.RELEASE_ID, notes, sboms, binaries, downloadDir: process.env.RELEASE_DOWNLOAD_DIR});
+      commit, releaseId: process.env.RELEASE_ID, notes, sboms,
+      signingKey: argv[0] === "attest" ? process.env.RELEASE_MANIFEST_SIGNING_KEY : undefined,
+      binaries, downloadDir: process.env.RELEASE_DOWNLOAD_DIR});
     if (process.env.GITHUB_OUTPUT && result.release_id) appendFileSync(process.env.GITHUB_OUTPUT, `release_id=${result.release_id}\n`);
     console.log(JSON.stringify(result));
     return 0;
