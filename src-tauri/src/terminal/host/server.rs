@@ -114,9 +114,28 @@ pub mod exit_code {
     pub const OCCUPIED: i32 = 3;
 }
 
-/// The one app connection.
+/// Which listener accepted a connection.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ListenerKind {
+    /// Private controller listener (`ptyd-v<N>.sock`).
+    ///
+    /// Known limitation: while this path remains discoverable on disk rather
+    /// than being passed via an inherited file descriptor, another same-UID
+    /// process could still connect to it directly. Full token-based controller
+    /// authentication is tracked as a follow-up.
+    Controller,
+    /// Dedicated read-only observer listener (`ptyd-v<N>-observer.sock`).
+    /// Connections accepted here are pinned to read-only observer mode and may
+    /// never run mutating PTY commands or retire the host.
+    Observer,
+}
+
+/// One connected peer (controller app or read-only observer).
 struct Conn {
     writer: Mutex<UnixStream>,
+    /// True for every peer accepted on the observer listener: permanently
+    /// restricted to read-only inspection commands.
+    pinned_observer: bool,
     /// Kept to shut the connection down from any thread, which ends its read
     /// loop as well.
     control: UnixStream,
@@ -124,9 +143,10 @@ struct Conn {
 }
 
 impl Conn {
-    fn new(stream: &UnixStream) -> std::io::Result<Self> {
+    fn new(stream: &UnixStream, kind: ListenerKind) -> std::io::Result<Self> {
         Ok(Self {
             writer: Mutex::new(stream.try_clone()?),
+            pinned_observer: kind == ListenerKind::Observer,
             control: stream.try_clone()?,
             closed: AtomicBool::new(false),
         })
@@ -562,6 +582,35 @@ impl Host {
     /// cheap bookkeeping inline, everything else on the control pool, so a
     /// close waiting out its hangup grace never holds up typing.
     fn dispatch(self: &Arc<Self>, conn: &Arc<Conn>, id: u64, request: Request, payload: Vec<u8>) {
+        if conn.pinned_observer {
+            match &request {
+                Request::List
+                | Request::Context { .. }
+                | Request::Foreground { .. }
+                | Request::ListeningPorts { .. }
+                | Request::Receipts
+                | Request::Transcript { .. }
+                | Request::Telemetry { .. }
+                | Request::OrchestrationSnapshot
+                | Request::Wakeups { .. }
+                | Request::Size { .. } => {}
+                Request::Hello { .. } | Request::Retire => {
+                    return conn.reply(
+                        id,
+                        Err("this connection has already introduced itself".into()),
+                    );
+                }
+                _ => {
+                    return conn.reply(
+                        id,
+                        Err(
+                            "observer socket connections are read-only and may not run mutating PTY commands"
+                                .into(),
+                        ),
+                    );
+                }
+            }
+        }
         match request {
             Request::Hello { .. } | Request::Retire => conn.reply(
                 id,
@@ -707,12 +756,17 @@ fn json(value: impl Serialize) -> Result<serde_json::Value, String> {
 }
 
 /// Serves one connection until it ends.
-fn serve_connection(host: Arc<Host>, stream: UnixStream, introducing: Introducing) {
+fn serve_connection(
+    host: Arc<Host>,
+    stream: UnixStream,
+    introducing: Introducing,
+    kind: ListenerKind,
+) {
     if let Err(error) = prepare(&stream) {
         log::warn!(target: "terminal_host", "a connection could not be set up: {error}");
         return;
     }
-    let conn = match Conn::new(&stream) {
+    let conn = match Conn::new(&stream, kind) {
         Ok(conn) => Arc::new(conn),
         Err(error) => {
             log::warn!(target: "terminal_host", "a connection could not be set up: {error}");
@@ -771,6 +825,26 @@ fn introduce(host: &Arc<Host>, conn: &Arc<Conn>, reader: &mut BufReader<UnixStre
     };
     match request {
         Request::Hello { protocol, build } => {
+            if conn.pinned_observer {
+                if host.retire.load(Ordering::Acquire) {
+                    conn.reply(id, Err(RETIRING.into()));
+                    return false;
+                }
+                conn.reply(
+                    id,
+                    json(Hello {
+                        protocol: PROTOCOL,
+                        build: crate::updates::CURRENT_VERSION.to_owned(),
+                        pid: std::process::id(),
+                        sessions: host.session_count(),
+                    }),
+                );
+                if protocol != PROTOCOL {
+                    log::warn!(target: "terminal_host", "an observer speaking protocol {protocol} (build {build}) was turned away; this host speaks {PROTOCOL}");
+                    return false;
+                }
+                return true;
+            }
             let mut state = host.link.wait_for_departing();
             if host.retire.load(Ordering::Acquire) {
                 drop(state);
@@ -808,6 +882,13 @@ fn introduce(host: &Arc<Host>, conn: &Arc<Conn>, reader: &mut BufReader<UnixStre
             true
         }
         Request::Retire => {
+            if conn.pinned_observer {
+                conn.reply(
+                    id,
+                    Err("observer socket connections may not retire the terminal host".into()),
+                );
+                return false;
+            }
             // Decided under the link lock, which a hello also takes before it
             // admits an app: either the app is connected and the retire is
             // refused, or the retire is set and the hello is.
@@ -913,6 +994,18 @@ fn serve_with(config: ServeConfig, engine: Engine, install_shutdown_hook: bool) 
             return exit_code::FAILED;
         }
     };
+    let observer_socket = config.dir.join(super::observer_socket_name(PROTOCOL));
+    let observer_listener = match crate::local_socket::bind_private(
+        &observer_socket,
+        "terminal host observer socket",
+    ) {
+        Ok(listener) => listener,
+        Err(error) => {
+            let _ = std::fs::remove_file(&socket);
+            eprintln!("waylode-ptyd: {error}");
+            return exit_code::FAILED;
+        }
+    };
     let wake = match crate::local_socket::Wake::new() {
         Ok(wake) => wake,
         Err(error) => {
@@ -973,46 +1066,61 @@ fn serve_with(config: ServeConfig, engine: Engine, install_shutdown_hook: bool) 
             break exit_code::IDLE;
         }
         let wait = accept_wait(idle_for, config.idle_exit);
-        let ready = crate::local_socket::wait_readable_or_woken_within(
+        let ready = crate::local_socket::wait_two_readable_or_woken_within(
             listener.as_raw_fd(),
+            observer_listener.as_raw_fd(),
             host.wake.reader_fd(),
             Some(wait),
         );
         if ready.woken {
             host.wake.drain();
         }
-        if !ready.listener {
+        if !ready.primary && !ready.secondary {
             continue;
         }
-        match crate::procguard::with_inheritance_lock(|| listener.accept()) {
-            Ok((stream, _)) => {
-                if crate::local_socket::peer_uid(&stream) != Some(own) {
-                    log::warn!(target: "terminal_host", "a connection from another user was refused");
-                    continue;
-                }
-                // Counted before the next look at the idle clock; if the thread
-                // cannot start, the closure drops the count with it.
-                let introducing = Introducing::begin(&host);
-                let host = host.clone();
-                if let Err(error) = crate::supervisor::spawn_one_of_many(
-                    "terminal-host-connection",
-                    "terminal host connection",
-                    move || serve_connection(host, stream, introducing),
-                ) {
-                    log::warn!(target: "terminal_host", "a connection could not be served: {error}");
-                }
+        let mut accept_failed = false;
+        for (is_ready, active_listener, kind) in [
+            (ready.primary, &listener, ListenerKind::Controller),
+            (ready.secondary, &observer_listener, ListenerKind::Observer),
+        ] {
+            if !is_ready {
+                continue;
             }
-            Err(error)
-                if matches!(
-                    error.kind(),
-                    std::io::ErrorKind::WouldBlock | std::io::ErrorKind::Interrupted
-                ) => {}
-            Err(error) => {
-                log::error!(target: "terminal_host", "the terminal host stopped accepting: {error}");
-                break exit_code::FAILED;
+            match crate::procguard::with_inheritance_lock(|| active_listener.accept()) {
+                Ok((stream, _)) => {
+                    if crate::local_socket::peer_uid(&stream) != Some(own) {
+                        log::warn!(target: "terminal_host", "a connection from another user was refused");
+                        continue;
+                    }
+                    // Counted before the next look at the idle clock; if the thread
+                    // cannot start, the closure drops the count with it.
+                    let introducing = Introducing::begin(&host);
+                    let host = host.clone();
+                    if let Err(error) = crate::supervisor::spawn_one_of_many(
+                        "terminal-host-connection",
+                        "terminal host connection",
+                        move || serve_connection(host, stream, introducing, kind),
+                    ) {
+                        log::warn!(target: "terminal_host", "a connection could not be served: {error}");
+                    }
+                }
+                Err(error)
+                    if matches!(
+                        error.kind(),
+                        std::io::ErrorKind::WouldBlock | std::io::ErrorKind::Interrupted
+                    ) => {}
+                Err(error) => {
+                    log::error!(target: "terminal_host", "the terminal host stopped accepting: {error}");
+                    accept_failed = true;
+                    break;
+                }
             }
         }
+        if accept_failed {
+            break exit_code::FAILED;
+        }
     };
+    drop(observer_listener);
     drop(listener);
     // The shutdown hook holds the host for the life of the process, so the
     // store is stopped here, not by a drop: what is queued is written first.
@@ -1022,6 +1130,7 @@ fn serve_with(config: ServeConfig, engine: Engine, install_shutdown_hook: bool) 
     // Only a socket, and only ours: a successor binding the path after this
     // host decided to go must keep it, and nothing but this host binds it
     // while the lock is held.
+    let _ = std::fs::remove_file(&observer_socket);
     let _ = std::fs::remove_file(&socket);
     code
 }
@@ -1496,5 +1605,105 @@ mod tests {
         payload.error = Some("PTY reader failed: x".into());
         mark_signalled(&mut payload, true);
         assert_eq!(payload.error.as_deref(), Some("PTY reader failed: x"));
+    }
+
+    /// Connections accepted on the dedicated observer socket are pinned to
+    /// read-only observer mode: Write, Resize, Spawn, and Kill are refused
+    /// while read-only List succeeds.
+    #[test]
+    fn observer_socket_rejects_mutating_commands_and_allows_list() {
+        use crate::terminal::host::proto::{write_frame, Envelope, Request};
+        use crate::terminal::{Place, SpawnRequest};
+        use std::time::Duration;
+
+        let host = start_host(Duration::from_secs(60), None);
+        let observer_socket = host
+            .socket
+            .parent()
+            .unwrap()
+            .join(crate::terminal::host::observer_socket_name(super::PROTOCOL));
+        assert!(
+            observer_socket.exists(),
+            "observer socket must be bound alongside controller socket"
+        );
+
+        let mut obs = std::os::unix::net::UnixStream::connect(&observer_socket).unwrap();
+        send_hello(&mut obs);
+        let hello = read_reply(&mut obs).expect("hello reply");
+        assert!(hello.get("ok").is_some(), "hello failed: {hello:?}");
+
+        let mut next_id = 2u64;
+        let mut send_req = |request: Request, payload: &[u8]| {
+            let id = next_id;
+            next_id += 1;
+            write_frame(&mut obs, &Envelope { id, request }, payload).unwrap();
+            read_reply(&mut obs).expect("reply")
+        };
+
+        let write_reply = send_req(
+            Request::Write {
+                session: "s-1".into(),
+            },
+            b"echo hi\n",
+        );
+        assert!(
+            write_reply.get("ok").is_none() && write_reply.get("error").is_some(),
+            "Write must be rejected on observer socket: {write_reply:?}"
+        );
+
+        let resize_reply = send_req(
+            Request::Resize {
+                session: "s-1".into(),
+                rows: 24,
+                cols: 80,
+            },
+            &[],
+        );
+        assert!(
+            resize_reply.get("ok").is_none() && resize_reply.get("error").is_some(),
+            "Resize must be rejected on observer socket: {resize_reply:?}"
+        );
+
+        let spawn_reply = send_req(
+            Request::Spawn {
+                request: SpawnRequest {
+                    session_id: "obs-spawn".into(),
+                    place: Place::Task { cwd: "/tmp".into() },
+                    rows: 24,
+                    cols: 80,
+                    program: Some("/bin/sh".into()),
+                    args: None,
+                    env: None,
+                    run_id: None,
+                    parent_session_id: None,
+                    child_launcher: None,
+                    child_title: None,
+                    token_hash_hex: None,
+                    isolation: None,
+                },
+            },
+            &[],
+        );
+        assert!(
+            spawn_reply.get("ok").is_none() && spawn_reply.get("error").is_some(),
+            "Spawn must be rejected on observer socket: {spawn_reply:?}"
+        );
+
+        let kill_reply = send_req(
+            Request::Kill {
+                session: "s-1".into(),
+            },
+            &[],
+        );
+        assert!(
+            kill_reply.get("ok").is_none() && kill_reply.get("error").is_some(),
+            "Kill must be rejected on observer socket: {kill_reply:?}"
+        );
+
+        let list_reply = send_req(Request::List, &[]);
+        assert!(
+            list_reply.get("ok").is_some() && list_reply.get("error").is_none(),
+            "List must succeed on observer socket: {list_reply:?}"
+        );
     }
 }

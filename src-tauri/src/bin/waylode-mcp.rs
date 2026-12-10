@@ -611,7 +611,11 @@ fn dispatch_with(
         // Without this a panic anywhere under a tool call takes the whole
         // process with it, and the client sees a dead server rather than a
         // failed call. `install_panic_hook` only logs; it does not unwind.
-        let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| mcp::run(ready)));
+        let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let config = mcp::ServerConfig::from_env()
+                .unwrap_or_else(|_| mcp::ServerConfig::legacy_full_compat());
+            mcp::run_with_config(ready, &config)
+        }));
         let response = match outcome {
             Ok(response) => response,
             Err(_) => panicked,

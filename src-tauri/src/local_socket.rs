@@ -282,6 +282,60 @@ pub fn wait_readable_or_woken_within(fd: RawFd, wake: RawFd, timeout: Option<Dur
     }
 }
 
+/// What [`wait_two_readable_or_woken_within`] found ready.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct DualReady {
+    /// The primary descriptor (`controller` listener) is readable.
+    pub primary: bool,
+    /// The secondary descriptor (`observer` listener) is readable.
+    pub secondary: bool,
+    /// Someone asked the waiter to look again.
+    pub woken: bool,
+}
+
+/// Blocks until either `primary`, `secondary`, or `wake` is readable, or until
+/// `timeout` elapses (`None` waits indefinitely).
+pub fn wait_two_readable_or_woken_within(
+    primary: RawFd,
+    secondary: RawFd,
+    wake: RawFd,
+    timeout: Option<Duration>,
+) -> DualReady {
+    let millis = timeout.map_or(-1, |t| {
+        i32::try_from(t.as_millis() + u128::from(t.subsec_nanos() % 1_000_000 != 0))
+            .unwrap_or(i32::MAX)
+    });
+    let mut descriptors = [
+        libc::pollfd {
+            fd: primary,
+            events: libc::POLLIN,
+            revents: 0,
+        },
+        libc::pollfd {
+            fd: secondary,
+            events: libc::POLLIN,
+            revents: 0,
+        },
+        libc::pollfd {
+            fd: wake,
+            events: libc::POLLIN,
+            revents: 0,
+        },
+    ];
+    // SAFETY: three initialised `pollfd`s describing descriptors this thread
+    // holds open for the duration of the call; -1 waits indefinitely.
+    let ready = unsafe { libc::poll(descriptors.as_mut_ptr(), 3, millis) };
+    if ready <= 0 {
+        return DualReady::default();
+    }
+    let any = libc::POLLIN | libc::POLLHUP | libc::POLLERR | libc::POLLNVAL;
+    DualReady {
+        primary: descriptors[0].revents & any != 0,
+        secondary: descriptors[1].revents & any != 0,
+        woken: descriptors[2].revents & any != 0,
+    }
+}
+
 /// The two ends of a wake pipe: how a thread blocked in
 /// [`wait_readable_or_woken`] is told to look again.
 ///
