@@ -3667,8 +3667,7 @@
       if (viewport) {
         for (const entry of entries) {
           if (entry.target === viewport) {
-            const nextHeight = Math.max(0, Math.round(entry.contentRect.height));
-            if (nextHeight !== panesViewportHeight) panesViewportHeight = nextHeight;
+            panesViewportHeight = Math.max(0, Math.round(entry.contentRect.height));
           }
         }
       }
