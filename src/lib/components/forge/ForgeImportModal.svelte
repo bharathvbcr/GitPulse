@@ -1,15 +1,34 @@
 <script lang="ts">
   import { fade, scale } from "svelte/transition";
-  import { Check, ExternalLink, GitPullRequest, Import, LoaderCircle, MessageSquarePlus, RefreshCw, X } from "@lucide/svelte";
   import {
+    Check,
+    ChevronDown,
+    ChevronUp,
+    ExternalLink,
+    GitPullRequest,
+    Import,
+    KeyRound,
+    LoaderCircle,
+    MessageSquarePlus,
+    RefreshCw,
+    Trash2,
+    X,
+  } from "@lucide/svelte";
+  import {
+    deleteForgeCredential,
     discoverForgeRemote,
     forgeKindLabel,
     forgePrNoun,
+    getForgeCredentialStatus,
     importJiraIssues,
     importLinearIssues,
     importTasksToWorkbench,
+    isCredentialAuthError,
     loadForgeContext,
     postForgeNote,
+    saveForgeCredential,
+    type ForgeCredentialProvider,
+    type ForgeCredentialStatus,
     type ForgeKind,
     type ForgeNoteReceipt,
     type ForgeRepoRef,
@@ -65,14 +84,168 @@
   let fetchedTasks = $state<WorkbenchImportedTask[]>([]);
   let selectedIds = $state<Set<string>>(new Set());
 
+  // Inline credential drawer state (never holds stored secrets — only status metadata + unsaved input)
+  let credStatus = $state<ForgeCredentialStatus | null>(null);
+  let credLoading = $state(false);
+  let credBusy = $state(false);
+  let credDrawerOpen = $state(false);
+  let tokenInput = $state("");
+  let credReqSeq = 0;
+  let lastCredKey = "";
+
+  const activeCredTarget = $derived.by(
+    (): {
+      provider: ForgeCredentialProvider;
+      host: string | null;
+      label: string;
+      placeholder: string;
+    } | null => {
+      if (activeTab === "forge") {
+        if (manualKind === "git_hub") return null;
+        const defaultHost = manualKind === "bitbucket" ? "bitbucket.org" : "gitlab.com";
+        const host = manualHost.trim() || defaultHost;
+        return {
+          provider: manualKind,
+          host,
+          label: `${forgeKindLabel(manualKind)} · ${host}`,
+          placeholder:
+            manualKind === "bitbucket"
+              ? "Paste Bitbucket token or user:app_password"
+              : "Paste GitLab personal access token",
+        };
+      }
+      if (trackerKind === "linear") {
+        return {
+          provider: "linear",
+          host: null,
+          label: "Linear",
+          placeholder: "Paste Linear API key",
+        };
+      }
+      const trimmedUrl = jiraBaseUrl.trim();
+      let jiraHost = trimmedUrl;
+      try {
+        if (trimmedUrl.includes("://")) {
+          jiraHost = new URL(trimmedUrl).host || trimmedUrl;
+        }
+      } catch {
+        // Keep raw value for display; backend validates on save/delete.
+      }
+      return {
+        provider: "jira",
+        host: trimmedUrl || null,
+        label: jiraHost ? `Jira · ${jiraHost}` : "Jira",
+        placeholder: "Paste Jira API token",
+      };
+    },
+  );
+
   $effect(() => {
     if (isOpen) {
       tabOverride = null;
       if ($currentRepoPath && !discovered) {
         void handleDiscover();
       }
+    } else {
+      lastCredKey = "";
+      tokenInput = "";
     }
   });
+
+  $effect(() => {
+    if (!isOpen) return;
+    const target = activeCredTarget;
+    if (!target) {
+      credStatus = null;
+      lastCredKey = "";
+      return;
+    }
+    const key = `${target.provider}:${target.host ?? ""}`;
+    if (key !== lastCredKey) {
+      lastCredKey = key;
+      tokenInput = "";
+      void refreshCredentialStatus(target.provider, target.host);
+    }
+  });
+
+  async function refreshCredentialStatus(provider: ForgeCredentialProvider, host: string | null) {
+    const seq = ++credReqSeq;
+    credLoading = true;
+    try {
+      const status = await getForgeCredentialStatus(provider, host);
+      if (seq === credReqSeq) {
+        credStatus = status;
+      }
+    } catch {
+      if (seq === credReqSeq) {
+        credStatus = null;
+      }
+    } finally {
+      if (seq === credReqSeq) {
+        credLoading = false;
+      }
+    }
+  }
+
+  function maybeExpandDrawerForError(message: string | null | undefined) {
+    if (isCredentialAuthError(message) && activeCredTarget) {
+      credDrawerOpen = true;
+      void refreshCredentialStatus(activeCredTarget.provider, activeCredTarget.host);
+    }
+  }
+
+  function firstForgeContextAuthError(ctx: GitHubContext | null): string | null {
+    if (!ctx) return null;
+    const candidates = [ctx.error, ctx.prs_error, ctx.issues_error, ctx.runs_error, ...ctx.warnings];
+    return candidates.find((msg) => isCredentialAuthError(msg)) ?? null;
+  }
+
+  async function handleSaveCredential(event: SubmitEvent) {
+    event.preventDefault();
+    const target = activeCredTarget;
+    if (!target || !tokenInput.trim()) return;
+    credBusy = true;
+    error = null;
+    notice = null;
+    try {
+      const saved = await saveForgeCredential(target.provider, target.host, tokenInput);
+      credStatus = saved;
+      tokenInput = "";
+      credDrawerOpen = false;
+      notice = `Saved token for ${saved.target_label} in OS keychain.`;
+    } catch (err) {
+      error = formatError(err);
+    } finally {
+      credBusy = false;
+    }
+  }
+
+  async function handleDeleteCredential() {
+    const target = activeCredTarget;
+    if (!target) return;
+    credBusy = true;
+    error = null;
+    notice = null;
+    try {
+      const next = await deleteForgeCredential(target.provider, target.host);
+      credStatus = next;
+      tokenInput = "";
+      credDrawerOpen = true;
+      notice = `Removed saved token for ${next.target_label}.`;
+    } catch (err) {
+      error = formatError(err);
+    } finally {
+      credBusy = false;
+    }
+  }
+
+  function handleForgeKindChange() {
+    if (manualKind === "bitbucket" && (manualHost.trim() === "" || manualHost.trim() === "gitlab.com")) {
+      manualHost = "bitbucket.org";
+    } else if (manualKind === "git_lab" && (manualHost.trim() === "" || manualHost.trim() === "bitbucket.org")) {
+      manualHost = "gitlab.com";
+    }
+  }
 
   function currentForgeRef(): ForgeRepoRef | null {
     if (manualFullPath.trim()) {
@@ -105,10 +278,18 @@
         if (found.kind !== "git_hub") {
           forgeContext = await loadForgeContext(found);
           selectedPrNumber = forgeContext.pull_requests[0]?.number ?? null;
+          const authErr = firstForgeContextAuthError(forgeContext);
+          if (forgeContext.error) {
+            error = forgeContext.error;
+          }
+          if (authErr) {
+            maybeExpandDrawerForError(authErr);
+          }
         }
       }
     } catch (err) {
       error = formatError(err);
+      maybeExpandDrawerForError(error);
     } finally {
       busy = false;
     }
@@ -126,9 +307,18 @@
     try {
       forgeContext = await loadForgeContext(ref);
       selectedPrNumber = forgeContext.pull_requests[0]?.number ?? null;
-      notice = `Loaded ${forgeContext.pull_requests.length} ${forgePrNoun(ref.kind)}(s) and ${forgeContext.workflow_runs.length} pipeline(s) from ${forgeKindLabel(ref.kind)}.`;
+      const authErr = firstForgeContextAuthError(forgeContext);
+      if (forgeContext.error) {
+        error = forgeContext.error;
+      } else {
+        notice = `Loaded ${forgeContext.pull_requests.length} ${forgePrNoun(ref.kind)}(s) and ${forgeContext.workflow_runs.length} pipeline(s) from ${forgeKindLabel(ref.kind)}.`;
+      }
+      if (authErr) {
+        maybeExpandDrawerForError(authErr);
+      }
     } catch (err) {
       error = formatError(err);
+      maybeExpandDrawerForError(error);
     } finally {
       busy = false;
     }
@@ -148,6 +338,7 @@
       notice = `Posted note #${receipt.id} on ${forgePrNoun(ref.kind)} !${selectedPrNumber}.`;
     } catch (err) {
       error = formatError(err);
+      maybeExpandDrawerForError(error);
     } finally {
       busy = false;
     }
@@ -172,6 +363,7 @@
       notice = `Fetched ${items.length} issue(s) from ${trackerKind === "linear" ? "Linear" : "Jira"}.`;
     } catch (err) {
       error = formatError(err);
+      maybeExpandDrawerForError(error);
     } finally {
       busy = false;
     }
@@ -211,6 +403,98 @@
     }
   }
 </script>
+
+{#snippet credentialStrip()}
+  {#if activeCredTarget}
+    <div
+      class="gp-card px-3 py-2 bg-background/60 flex flex-col gap-2"
+      data-testid="forge-cred-strip"
+    >
+      <div class="flex items-center justify-between gap-2 flex-wrap">
+        <div class="flex items-center gap-2 min-w-0">
+          <KeyRound size={12} class="text-textMuted shrink-0" />
+          <span class="text-xs font-medium text-textPrimary shrink-0">Access token</span>
+          <span class="text-micro text-textMuted font-mono truncate">{activeCredTarget.label}</span>
+          {#if credLoading}
+            <span class="gp-chip" data-tone="neutral" data-testid="forge-cred-status">Checking…</span>
+          {:else if credStatus?.source === "keychain"}
+            <span class="gp-chip" data-tone="ok" data-testid="forge-cred-status">Saved in OS keychain</span>
+          {:else if credStatus?.source === "env"}
+            <span class="gp-chip" data-tone="warn" data-testid="forge-cred-status">Using env var</span>
+          {:else}
+            <span class="gp-chip" data-tone="neutral" data-testid="forge-cred-status">No saved token</span>
+          {/if}
+        </div>
+        <div class="flex items-center gap-1.5 shrink-0">
+          {#if credStatus?.source === "keychain"}
+            <button
+              type="button"
+              class="gp-btn"
+              data-size="sm"
+              disabled={credBusy || busy}
+              onclick={() => void handleDeleteCredential()}
+              data-testid="forge-cred-remove-btn"
+            >
+              <Trash2 size={11} />
+              <span>Remove</span>
+            </button>
+          {/if}
+          <button
+            type="button"
+            class="gp-btn"
+            data-size="sm"
+            aria-expanded={credDrawerOpen}
+            onclick={() => (credDrawerOpen = !credDrawerOpen)}
+            data-testid="forge-cred-toggle-btn"
+          >
+            {#if credDrawerOpen}
+              <ChevronUp size={11} />
+              <span>Hide</span>
+            {:else}
+              <ChevronDown size={11} />
+              <span>{credStatus?.source === "keychain" ? "Replace" : "Configure"}</span>
+            {/if}
+          </button>
+        </div>
+      </div>
+
+      {#if credDrawerOpen}
+        <form
+          class="flex flex-col gap-1.5 pt-1"
+          onsubmit={handleSaveCredential}
+          data-testid="forge-cred-drawer"
+        >
+          <div class="flex items-center gap-2">
+            <input
+              type="password"
+              class="gp-field flex-1"
+              autocomplete="off"
+              spellcheck="false"
+              placeholder={activeCredTarget.placeholder}
+              bind:value={tokenInput}
+              aria-label={`Access token for ${activeCredTarget.label}`}
+              data-testid="forge-cred-input"
+            />
+            <button
+              type="submit"
+              class="gp-btn"
+              data-variant="primary"
+              data-size="sm"
+              disabled={credBusy || !tokenInput.trim()}
+              data-testid="forge-cred-save-btn"
+            >
+              {#if credBusy}<LoaderCircle size={11} class="animate-spin" />{/if}
+              <span>Save</span>
+            </button>
+          </div>
+          <p class="text-micro text-textMuted">
+            Stored in your OS keychain for {activeCredTarget.label}. Never returned to the UI after saving.
+          </p>
+        </form>
+      {/if}
+    </div>
+  {/if}
+{/snippet}
 
 {#if isOpen}
   <div
@@ -272,6 +556,7 @@
         {/if}
 
         {#if activeTab === "forge"}
+          {@render credentialStrip()}
           <div class="gp-card p-3 bg-background/60 flex flex-col gap-2">
             <div class="flex items-center justify-between gap-2 flex-wrap">
               <span class="gp-label">Forge target</span>
@@ -288,7 +573,7 @@
               </button>
             </div>
             <div class="grid grid-cols-1 sm:grid-cols-3 gap-2">
-              <select class="gp-select" bind:value={manualKind} aria-label="Forge kind">
+              <select class="gp-select" bind:value={manualKind} onchange={handleForgeKindChange} aria-label="Forge kind">
                 <option value="git_lab">GitLab</option>
                 <option value="bitbucket">Bitbucket</option>
                 <option value="git_hub">GitHub</option>
@@ -373,6 +658,7 @@
             </div>
           {/if}
         {:else}
+          {@render credentialStrip()}
           <div class="gp-card p-3 bg-background/60 flex flex-col gap-2">
             <div class="flex items-center justify-between gap-2 flex-wrap">
               <div class="gp-segmented" role="group" aria-label="Issue tracker">

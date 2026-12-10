@@ -14,6 +14,12 @@ describe("ForgeImportModal", () => {
     });
     expect(body).toContain('data-testid="forge-import-modal"');
     expect(body).toContain('aria-labelledby="forge-import-modal-title"');
+    expect(body).toContain('data-testid="forge-cred-strip"');
+    expect(body).toContain('data-testid="forge-cred-status"');
+    expect(body).toContain('data-testid="forge-cred-toggle-btn"');
+    expect(body).toContain("Access token");
+    expect(body).toContain("GitLab · gitlab.com");
+    expect(body).toContain("No saved token");
     expect(body).toContain('data-testid="forge-discover-btn"');
     expect(body).toContain('data-testid="forge-load-btn"');
     expect(body).toContain("GitLab");
@@ -24,6 +30,8 @@ describe("ForgeImportModal", () => {
     const { body } = render(ForgeImportModal, {
       props: { isOpen: true, initialTab: "trackers", repositoryId: "repo-1" },
     });
+    expect(body).toContain('data-testid="forge-cred-strip"');
+    expect(body).toContain('data-testid="forge-cred-toggle-btn"');
     expect(body).toContain('data-testid="tracker-fetch-btn"');
     expect(body).toContain('data-testid="linear-team-input"');
     expect(body).toContain("Linear");

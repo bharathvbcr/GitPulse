@@ -623,3 +623,35 @@ pub async fn cmd_tracker_import_jira(
     })
     .await
 }
+
+/// Check non-secret OS keychain / environment credential status for a forge or tracker.
+#[tauri::command(async)]
+pub async fn cmd_forge_credential_status(
+    provider: crate::github::forge::ForgeCredentialProvider,
+    host: Option<String>,
+) -> Result<crate::github::forge::ForgeCredentialStatus, IpcError> {
+    off_thread(move || crate::github::forge::credential_status(provider, host.as_deref())).await
+}
+
+/// Validate and save a forge or tracker token in the OS keychain without returning the secret.
+#[tauri::command(async)]
+pub async fn cmd_forge_credential_save(
+    provider: crate::github::forge::ForgeCredentialProvider,
+    host: Option<String>,
+    token: String,
+) -> Result<crate::github::forge::ForgeCredentialStatus, IpcError> {
+    off_thread(move || {
+        let secret = zeroize::Zeroizing::new(token);
+        crate::github::forge::save_credential(provider, host.as_deref(), secret.as_str())
+    })
+    .await
+}
+
+/// Remove a stored forge or tracker token from the OS keychain.
+#[tauri::command(async)]
+pub async fn cmd_forge_credential_delete(
+    provider: crate::github::forge::ForgeCredentialProvider,
+    host: Option<String>,
+) -> Result<crate::github::forge::ForgeCredentialStatus, IpcError> {
+    off_thread(move || crate::github::forge::delete_credential(provider, host.as_deref())).await
+}
