@@ -110,6 +110,7 @@
   import PageBody from "./PageBody.svelte";
   import { LIST_PREVIEW_ROWS, previewSlice } from "../ui/previewList";
   import type { SecretsReport } from "../secrets/types";
+  import type { EnvParityReport } from "../secrets/envParityTypes";
   import { vulnerabilityEmptyMessage, type SectionCount } from "../health/counts";
   import { withoutTrailingPeriod } from "../format";
   import { keyedList } from "../ui/eachKeys";
@@ -205,6 +206,7 @@
    * prompt. The section owns the scan; Health only reads what it shows.
    */
   let secretsReport = $state<SecretsReport | null>(null);
+  let envParityReport = $state<EnvParityReport | null>(null);
 
   /**
    * Which long lists the reader expanded. Every list opens on its first
@@ -923,6 +925,7 @@
       repoPath,
       agentAction === "deps" ? renderedReport() : null,
       agentAction === "secrets" ? secretsReport : null,
+      agentAction === "secrets" ? envParityReport : null,
     );
   });
 
@@ -1036,6 +1039,7 @@
         agentNotice = null;
         scanned.path = "";
         secretsReport = null;
+        envParityReport = null;
         report = null;
         reportPath = null;
         dependabot = null;
@@ -1279,7 +1283,7 @@
        is loading, failed or loaded. A remount between those states joins the
        Kingfisher scan already running rather than starting another. -->
   {#snippet secretsSection()}
-    <SecretsSection bind:report={secretsReport} tone={facetTone("secrets")} onagent={sendSecretsToAgent} />
+    <SecretsSection bind:report={secretsReport} bind:envParityReport={envParityReport} tone={facetTone("secrets")} onagent={sendSecretsToAgent} />
   {/snippet}
 
   <PageHeader title="Health">

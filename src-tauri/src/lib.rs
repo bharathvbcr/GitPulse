@@ -40,6 +40,7 @@ pub mod diff;
 pub mod docs;
 pub mod engine;
 pub mod env_compat;
+pub mod env_parity;
 pub mod firebase;
 mod fs_entry;
 pub mod github;
@@ -778,6 +779,10 @@ pub fn run() {
             cmd_get_file_coverage,
             cmd_scan_deps_health,
             cmd_scan_secrets,
+            cmd_scan_env_parity,
+            cmd_reveal_env_value,
+            cmd_update_env_entry,
+            cmd_sync_missing_env_keys,
             cmd_storage_scan,
             cmd_storage_stale_worktrees,
             cmd_commit_graph_write_plan,
