@@ -56,13 +56,37 @@ describe("focus is visible when the system paints the colours", () => {
     }
   });
 
-  it("draws no ring on a text box being typed in (owner decision 2026-11-11)", () => {
-    // A focused text box always matches :focus-visible, so the base ring drew
-    // a box inside every search pill while typing. The caret marks it; the
-    // forced-colours outline above still applies.
-    const base = block("  button:focus-visible");
-    expect(base).not.toMatch(/^\s*input:focus-visible,?$/m);
-    expect(base).not.toMatch(/^\s*textarea:focus-visible,?$/m);
+  it("keeps the global focus ring in @layer utilities and composes it over --gp-shadow-base", () => {
+    const focusRule = block("  button:focus-visible");
+    expect(focusRule).toContain("box-shadow: var(--ring-focus), var(--gp-shadow-base, 0 0 transparent);");
+
+    const baseLayer = block("@layer base {\n  /* UI scale");
+    expect(baseLayer).not.toContain("button:focus-visible");
+
+    const utilitiesWithFocus = css.slice(css.indexOf("@layer utilities {\n  /* Keyboard focus"));
+    expect(utilitiesWithFocus).toContain(focusRule);
+
+    for (const utility of [
+      "@utility gp-btn {",
+      "@utility gp-btn-primary {",
+      "@utility gp-btn-danger {",
+      "@utility gp-scroll-cue-pill {",
+      "@utility gp-seg-btn {",
+    ]) {
+      const body = block(utility);
+      expect(body, utility).toContain("--gp-shadow-base:");
+      expect(body, utility).toMatch(/box-shadow:\s*var\(--gp-shadow-base(?:,\s*0 0 transparent)?\);/);
+    }
+  });
+
+  it("leaves bare text inputs and textareas with the native platform focus indicator", () => {
+    // Operated controls wear --ring-focus and styled .gp-field inputs wear
+    // --field-focus-edge; bare inputs and textareas must not have outline: none
+    // stripped without a replacement (WCAG Failure F78).
+    const focusRule = block("  button:focus-visible");
+    expect(focusRule).not.toMatch(/^\s*input:focus-visible,?$/m);
+    expect(focusRule).not.toMatch(/^\s*textarea:focus-visible,?$/m);
+    expect(css).not.toMatch(/input:not\([^)]*\):focus-visible,\s*textarea:focus-visible\s*\{\s*outline:\s*none;/);
   });
 
   it("uses system colour keywords rather than theme tokens", () => {

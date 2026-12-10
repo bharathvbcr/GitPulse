@@ -141,7 +141,7 @@ export const SHIPPED_LADDER = {
     bg: [11, 14, 23],
     surface: [20, 26, 41],
     surfaceHover: [31, 39, 58],
-    border: [44, 54, 78],
+    border: [120, 132, 160],
     text: [233, 237, 248],
     textMuted: [148, 161, 190],
   },

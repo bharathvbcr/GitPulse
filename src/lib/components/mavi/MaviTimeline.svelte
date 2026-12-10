@@ -481,7 +481,7 @@
   <div class="sr-only" aria-live="polite">{announcement}</div>
   {#if showLatestPill}
     <button
-      class="mavi-latest gp-btn shadow-float"
+      class="mavi-latest gp-btn shadow-float [--gp-shadow-base:var(--shadow-float)]"
       data-variant="secondary"
       style:z-index={LAYERS.STICKY}
       onclick={jump}

@@ -354,7 +354,7 @@
       aria-label="Ask agent"
       disabled={Boolean(disabledReason)}
       title={disabledReason ?? "Ask Antigravity or Claude to quickly commit these changes"}
-      class="gp-btn h-full rounded-none px-2.5 shadow-none"
+      class="gp-btn h-full rounded-none px-2.5 [--gp-shadow-base:0_0_transparent]"
       data-variant="primary"
     >
       <Sparkles size={12} class="shrink-0" />

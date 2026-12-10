@@ -174,7 +174,7 @@ describe("gp-field-multi", () => {
 
   it("derives the field's focus edge from the accent in both themes, so a user-picked accent carries", () => {
     for (const theme of ["html.dark {", "html.light {"]) {
-      expect(blockOf(theme)).toMatch(/--field-focus-edge:\s*rgb\(var\(--c-accent\) \/ 0\.\d+\);/);
+      expect(blockOf(theme)).toMatch(/--field-focus-edge:\s*rgb\(var\(--c-accent\)\);/);
     }
   });
 

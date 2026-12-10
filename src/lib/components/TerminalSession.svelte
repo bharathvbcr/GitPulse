@@ -3964,7 +3964,7 @@
       {/if}
     </div>
     {#if scrolledBack}
-      <button type="button" class="gp-btn absolute bottom-3 right-5 text-meta! shadow-lg" data-size="sm" onclick={scrollToLatest}><ArrowDownToLine size={12} /> Latest output</button>
+      <button type="button" class="gp-btn absolute bottom-3 right-5 text-meta! [--gp-shadow-base:var(--shadow-pop)]" data-size="sm" onclick={scrollToLatest}><ArrowDownToLine size={12} /> Latest output</button>
     {/if}
     {#if peerInboxPending && launcher && !exited}
       <div
