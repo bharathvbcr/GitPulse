@@ -836,8 +836,31 @@ pub fn provision_worktree_devmap_zero_copy(
         ))
     })?;
 
-    let stack_lease = devmap_query::stacked::provision_stacked_worktree(&anchor, &worktree)
-        .map_err(|e| CommandError::from(format!("failed to acquire DevMap stack lease: {e}")))?;
+    let gc_policy = devmap_query::stacked::GcBasesPolicy::default();
+    let (stack_lease, gc_report) = devmap_query::stacked::provision_stacked_worktree_with_gc(
+        &anchor,
+        &worktree,
+        Some(&gc_policy),
+    )
+    .map_err(|e| CommandError::from(format!("failed to acquire DevMap stack lease: {e}")))?;
+    if let Some(report) = gc_report {
+        if !report.removed_generations.is_empty()
+            || report.removed_orphaned_donors > 0
+            || report.removed_stale_stages > 0
+            || report.reclaimed_bytes > 0
+        {
+            log::info!(
+                target: "codeintel",
+                "reclaimed {} bytes from DevMap base snapshots for {} (removed_generations={:?}, orphaned_donors={}, stale_stages={}, retained_bytes={})",
+                report.reclaimed_bytes,
+                anchor.display(),
+                report.removed_generations,
+                report.removed_orphaned_donors,
+                report.removed_stale_stages,
+                report.retained_bytes,
+            );
+        }
+    }
     let base_csr_candidate =
         devmap_extract::paths::csr_path_for_store(stack_lease.base_sqlite_path());
 
