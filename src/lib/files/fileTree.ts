@@ -44,19 +44,33 @@ export interface FileRow {
 
 const collator = new Intl.Collator(undefined, { numeric: true, sensitivity: "base" });
 
-/** True when `raw` is a safe repo-relative path (no absolute, drive, or `..`). */
-export function isValidRelativePath(raw: string): boolean {
-  if (typeof raw !== "string") return false;
-  const normalized = raw.replaceAll("\\", "/");
-  if (normalized.trim().length === 0) return false;
-  if (normalized.startsWith("/")) return false;
+/**
+ * Validates `raw` as a safe repo-relative path and returns its normalized
+ * segments in a single pass, or `null` if invalid.
+ */
+function parseValidRelativeSegments(raw: string): string[] | null {
+  if (typeof raw !== "string" || raw.length === 0) return null;
+  const normalized = raw.includes("\\") ? raw.replaceAll("\\", "/") : raw;
+  if (normalized.trim().length === 0) return null;
+  if (normalized.charCodeAt(0) === 47 /* '/' */) return null;
   // Windows drive letters ("C:/...") are absolute in spirit even after
   // slash normalization; git never emits them repo-relative, and accepting
   // one would fabricate a clickable "C:" dir that exists nowhere.
-  if (/^[a-zA-Z]:/.test(normalized)) return false;
+  if (normalized.length >= 2 && normalized.charCodeAt(1) === 58 /* ':' */) {
+    const first = normalized.charCodeAt(0);
+    if ((first >= 65 && first <= 90) || (first >= 97 && first <= 122)) return null;
+  }
   const segments = normalized.split("/");
-  if (segments.some((segment) => segment.length === 0)) return false;
-  return segments.every((segment) => segment !== "." && segment !== "..");
+  for (let i = 0; i < segments.length; i += 1) {
+    const segment = segments[i];
+    if (segment.length === 0 || segment === "." || segment === "..") return null;
+  }
+  return segments;
+}
+
+/** True when `raw` is a safe repo-relative path (no absolute, drive, or `..`). */
+export function isValidRelativePath(raw: string): boolean {
+  return parseValidRelativeSegments(raw) !== null;
 }
 
 let buildCount = 0;
@@ -93,8 +107,8 @@ export function buildFileTree(paths: readonly string[]): FileTree {
   }
 
   for (const raw of paths) {
-    if (!isValidRelativePath(raw)) continue;
-    const segments = raw.replaceAll("\\", "/").split("/");
+    const segments = parseValidRelativeSegments(raw);
+    if (!segments) continue;
     const fileName = segments[segments.length - 1];
     let cursor = root;
     for (let i = 0; i < segments.length - 1; i += 1) {
@@ -124,22 +138,34 @@ export function buildFileTree(paths: readonly string[]): FileTree {
     const { map, dir } = pending.pop()!;
     const childDirs: FileTreeDir[] = [];
     const childFiles: string[] = [];
+    const prefix = `${dir.path}/`;
     for (const [name, child] of map) {
       if (child instanceof Map) {
-        const nested: FileTreeDir = { name, path: `${dir.path}/${name}`, dirs: [], files: [] };
+        const nested: FileTreeDir = { name, path: `${prefix}${name}`, dirs: [], files: [] };
         childDirs.push(nested);
         pending.push({ map: child, dir: nested });
       } else {
-        childFiles.push(`${dir.path}/${name}`);
+        childFiles.push(name);
       }
     }
-    childDirs.sort((a, b) => collator.compare(a.name, b.name));
-    childFiles.sort(collator.compare);
+    if (childDirs.length > 1) {
+      childDirs.sort((a, b) => collator.compare(a.name, b.name));
+    }
+    if (childFiles.length > 1) {
+      childFiles.sort(collator.compare);
+    }
+    for (let i = 0; i < childFiles.length; i += 1) {
+      childFiles[i] = `${prefix}${childFiles[i]}`;
+    }
     dir.dirs = childDirs;
     dir.files = childFiles;
   }
-  rootDirs.sort((a, b) => collator.compare(a.name, b.name));
-  rootFiles.sort(collator.compare);
+  if (rootDirs.length > 1) {
+    rootDirs.sort((a, b) => collator.compare(a.name, b.name));
+  }
+  if (rootFiles.length > 1) {
+    rootFiles.sort(collator.compare);
+  }
 
   return { dirs: rootDirs, files: rootFiles };
 }
@@ -155,42 +181,72 @@ export function flattenFileTree(
 ): FileRow[] {
   const rows: FileRow[] = [];
 
+  const emitDir = (dir: FileTreeDir, depth: number): void => {
+    rows.push({ kind: "dir", key: `d:${dir.path}`, path: dir.path, name: dir.name, depth });
+    if (!isCollapsed(dir.path)) {
+      emitChildren(dir.dirs, dir.files, depth + 1);
+    }
+  };
+
+  const emitFile = (file: string, name: string, depth: number): void => {
+    rows.push({ kind: "file", key: `f:${file}`, path: file, name, depth });
+  };
+
   const emitChildren = (
     dirs: readonly FileTreeDir[],
     files: readonly string[],
     depth: number,
   ): void => {
-    type Child =
-      | { order: 0; name: string; dir: FileTreeDir }
-      | { order: 1; name: string; file: string };
-    const merged: Child[] = [
-      ...dirs.map((dir): Child => ({ order: 0, name: dir.name, dir })),
-      ...files.map((file): Child => ({
-        order: 1,
-        name: file.slice(file.lastIndexOf("/") + 1),
-        file,
-      })),
-    ];
-    merged.sort((a, b) => {
-      const byName = collator.compare(a.name, b.name);
-      return byName !== 0 ? byName : a.order - b.order;
-    });
+    const dirLen = dirs.length;
+    const fileLen = files.length;
 
-    for (const child of merged) {
-      if (child.order === 0) {
-        const dir = child.dir;
-        rows.push({ kind: "dir", key: `d:${dir.path}`, path: dir.path, name: dir.name, depth });
-        if (!isCollapsed(dir.path)) {
-          emitChildren(dir.dirs, dir.files, depth + 1);
-        }
+    if (dirLen === 0) {
+      for (let i = 0; i < fileLen; i += 1) {
+        const file = files[i];
+        emitFile(file, file.slice(file.lastIndexOf("/") + 1), depth);
+      }
+      return;
+    }
+
+    if (fileLen === 0) {
+      for (let i = 0; i < dirLen; i += 1) {
+        emitDir(dirs[i], depth);
+      }
+      return;
+    }
+
+    let d = 0;
+    let f = 0;
+    let file = files[0];
+    let fileName = file.slice(file.lastIndexOf("/") + 1);
+
+    while (d < dirLen && f < fileLen) {
+      const dir = dirs[d];
+      // Directories precede files on a zero collator tie.
+      if (collator.compare(dir.name, fileName) <= 0) {
+        emitDir(dir, depth);
+        d += 1;
       } else {
-        rows.push({
-          kind: "file",
-          key: `f:${child.file}`,
-          path: child.file,
-          name: child.name,
-          depth,
-        });
+        emitFile(file, fileName, depth);
+        f += 1;
+        if (f < fileLen) {
+          file = files[f];
+          fileName = file.slice(file.lastIndexOf("/") + 1);
+        }
+      }
+    }
+
+    while (d < dirLen) {
+      emitDir(dirs[d], depth);
+      d += 1;
+    }
+
+    while (f < fileLen) {
+      emitFile(file, fileName, depth);
+      f += 1;
+      if (f < fileLen) {
+        file = files[f];
+        fileName = file.slice(file.lastIndexOf("/") + 1);
       }
     }
   };

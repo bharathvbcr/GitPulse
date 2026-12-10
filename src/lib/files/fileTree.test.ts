@@ -114,6 +114,55 @@ describe("flattenFileTree", () => {
     // Root level: beta.txt < m. Inside m: alpha(dir) < zeta.txt(file).
     expect(rows.map((r) => r.name)).toEqual(["beta.txt", "m", "alpha", "x.txt", "zeta.txt"]);
   });
+
+  it("merges interleaved dirs and files with numeric collator order and dir-before-file ties", () => {
+    const paths = [
+      "file10.ts",
+      "file2.ts",
+      "dir10/a.ts",
+      "dir2/b.ts",
+      "Report",
+      "report/nested.txt",
+      "src/b.ts",
+      "src/a/c.ts",
+      "src/c.ts",
+      "src/d/e.ts",
+    ];
+    const tree = buildFileTree(paths);
+    const rows = flattenFileTree(tree, () => false);
+    expect(rows.map((r) => `${r.kind}:${r.path}`)).toEqual([
+      "dir:dir2",
+      "file:dir2/b.ts",
+      "dir:dir10",
+      "file:dir10/a.ts",
+      "file:file2.ts",
+      "file:file10.ts",
+      "dir:report",
+      "file:report/nested.txt",
+      "file:Report",
+      "dir:src",
+      "dir:src/a",
+      "file:src/a/c.ts",
+      "file:src/b.ts",
+      "file:src/c.ts",
+      "dir:src/d",
+      "file:src/d/e.ts",
+    ]);
+
+    // Identical JSON output regardless of input ordering.
+    const reversed = [...paths].reverse();
+    const reversedTree = buildFileTree(reversed);
+    expect(JSON.stringify(reversedTree)).toBe(JSON.stringify(tree));
+    expect(JSON.stringify(flattenFileTree(reversedTree, () => false))).toBe(JSON.stringify(rows));
+  });
+
+  it("handles file-only and dir-only nodes without changing output", () => {
+    const fileOnly = rowsOf(["z.ts", "a.ts", "m.ts"]);
+    expect(fileOnly.map((r) => r.path)).toEqual(["a.ts", "m.ts", "z.ts"]);
+
+    const dirOnly = rowsOf(["b/sub/x.ts", "a/sub/y.ts"], () => true);
+    expect(dirOnly.map((r) => `${r.kind}:${r.path}`)).toEqual(["dir:a", "dir:b"]);
+  });
 });
 
 describe("ancestorsOf", () => {

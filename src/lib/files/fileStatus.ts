@@ -161,11 +161,16 @@ interface ListedMembershipCache {
  */
 const listedMembershipCache = new WeakMap<readonly string[], ListedMembershipCache>();
 
-function getListedMembershipCache(listed: readonly string[]): ListedMembershipCache {
+function getListedMembershipCache(
+  listed: readonly string[],
+  prebuiltSet?: ReadonlySet<string>,
+): ListedMembershipCache {
   let entry = listedMembershipCache.get(listed);
   if (!entry) {
     entry = {
-      set: new Set(listed),
+      // A caller-supplied membership set is reused (never mutated) rather than
+      // rebuilding `new Set(listed)` for the same listing.
+      set: prebuiltSet ?? new Set(listed),
       lastExtraKey: "",
       lastMerged: null,
     };
@@ -177,17 +182,18 @@ function getListedMembershipCache(listed: readonly string[]): ListedMembershipCa
 export function mergeListedAndStatusPaths(
   listed: readonly string[],
   statusPaths: readonly string[],
+  listedSet?: ReadonlySet<string>,
 ): readonly string[] {
   // `listed` itself when nothing is added: the tree downstream is rebuilt
   // only when this array's identity changes, so a copy here would rebuild it
   // on every publish.
   if (statusPaths.length === 0) return listed;
-  const cache = getListedMembershipCache(listed);
-  const listedSet = cache.set;
+  const cache = getListedMembershipCache(listed, listedSet);
+  const base = listedSet ?? cache.set;
   let extra: string[] | null = null;
   let extraSeen: Set<string> | null = null;
   for (const path of statusPaths) {
-    if (listedSet.has(path)) continue;
+    if (base.has(path)) continue;
     if (extra === null) {
       extra = [path];
     } else {
@@ -305,6 +311,41 @@ export function sortFileRowsByChurn(
   for (let i = 0; i < zero.length; i += 1) result[out++] = zero[i];
   for (let i = 0; i < negative.length; i += 1) result[out++] = negative[i].row;
   return result;
+}
+
+/**
+ * Stable key of status paths absent from `listedSet`, sorted, deduplicated,
+ * and joined with NUL. Returning a primitive string lets reactive derivations
+ * keep the same merged array identity across status polls when the unlisted
+ * path set has not changed, skipping full tree rebuilds.
+ */
+export function unlistedStatusKey(
+  listedSet: ReadonlySet<string>,
+  statuses: readonly Pick<StatusLike, "path">[],
+): string {
+  if (statuses.length === 0) return "";
+  let extra: string[] | null = null;
+  let seen: Set<string> | null = null;
+  for (let i = 0; i < statuses.length; i += 1) {
+    const path = statuses[i].path;
+    if (listedSet.has(path)) continue;
+    if (!extra) {
+      extra = [path];
+    } else {
+      if (!seen) {
+        if (extra[0] === path) continue;
+        seen = new Set(extra);
+      } else if (seen.has(path)) {
+        continue;
+      }
+      seen.add(path);
+      extra.push(path);
+    }
+  }
+  if (!extra) return "";
+  if (extra.length === 1) return extra[0];
+  extra.sort();
+  return extra.join("\0");
 }
 
 /**

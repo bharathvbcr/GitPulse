@@ -13,6 +13,7 @@ import {
   statusBadgeLabel,
   summarizeStatuses,
   uniqueRowKeys,
+  unlistedStatusKey,
   type StatusLike,
 } from "./fileStatus";
 import { buildFileTree, fileTreeBuildCount, type FileRow } from "./fileTree";
@@ -109,6 +110,44 @@ describe("statusPathKey and mergeListedAndStatusPaths", () => {
       "gone.ts",
     ]);
     expect(mergeListedAndStatusPaths(["a.ts"], [])).toEqual(["a.ts"]);
+  });
+
+  it("reuses a prebuilt listedSet without mutating it and deduplicates extra status paths", () => {
+    const listed = ["a.ts", "b.ts"];
+    const listedSet = new Set(listed);
+
+    expect(mergeListedAndStatusPaths(listed, ["a.ts", "b.ts"], listedSet)).toBe(listed);
+    expect(
+      mergeListedAndStatusPaths(listed, ["b.ts", "gone.ts", "gone.ts", "other.ts", "other.ts"], listedSet),
+    ).toEqual(["a.ts", "b.ts", "gone.ts", "other.ts"]);
+    expect([...listedSet]).toEqual(["a.ts", "b.ts"]);
+  });
+
+  it("computes a stable unlistedStatusKey across churn, duplicates, and path reordering", () => {
+    const listedSet = new Set(["a.ts", "src/b.ts"]);
+    expect(unlistedStatusKey(listedSet, [])).toBe("");
+    expect(unlistedStatusKey(listedSet, [status({ path: "a.ts" }), status({ path: "src/b.ts" })])).toBe("");
+
+    const single = unlistedStatusKey(listedSet, [
+      status({ path: "a.ts", additions: 1 }),
+      status({ path: "gone.ts", status_code: " D" }),
+      status({ path: "gone.ts", status_code: " D", deletions: 5 }),
+    ]);
+    expect(single).toBe("gone.ts");
+
+    const first = unlistedStatusKey(listedSet, [
+      status({ path: "z/gone.ts", additions: 1 }),
+      status({ path: "a.ts", additions: 99 }),
+      status({ path: "m/new.ts", status_code: "??" }),
+      status({ path: "z/gone.ts", additions: 2 }),
+    ]);
+    const reorderedWithChurn = unlistedStatusKey(listedSet, [
+      status({ path: "m/new.ts", status_code: "M ", is_staged: true, additions: 12 }),
+      status({ path: "z/gone.ts", deletions: 42 }),
+      status({ path: "src/b.ts", additions: 3 }),
+    ]);
+    expect(first).toBe("m/new.ts\0z/gone.ts");
+    expect(reorderedWithChurn).toBe(first);
   });
 
   it("preserves merged identity and avoids tree rebuilds when unchanged status paths include an absent path", () => {

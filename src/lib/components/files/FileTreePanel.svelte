@@ -85,6 +85,7 @@
     statusMatchesScope,
     statusPathKey,
     summarizeStatuses,
+    unlistedStatusKey,
   } from "../../files/fileStatus";
   import { copyText } from "../../desktop/clipboard";
   import { openInDefaultApp, revealInFileManager } from "../../desktop/openInShell";
@@ -762,11 +763,19 @@
     });
   });
 
+  const listedFileSet = $derived(new Set(files));
+  const unlistedKey = $derived(unlistedStatusKey(listedFileSet, effectiveStatuses));
   let listedPaths = $derived.by(() =>
-    mergeListedAndStatusPaths(
-      files,
-      statusMembership ? statusMembership.split("\n") : [],
-    ),
+    // Both keys compare by value: an unchanged set of unlisted status paths
+    // returns `files` itself or the cached merged array, so a status poll
+    // does not rebuild the tree.
+    unlistedKey === ""
+      ? files
+      : mergeListedAndStatusPaths(
+          files,
+          statusMembership ? statusMembership.split("\n") : [],
+          listedFileSet,
+        ),
   );
 
   /**
