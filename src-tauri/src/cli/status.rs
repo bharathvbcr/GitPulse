@@ -209,4 +209,28 @@ mod tests {
         assert!(!report.ok);
         assert!(report.error.is_some());
     }
+
+    #[test]
+    fn status_report_ignores_repo_local_capability_grants_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let status = std::process::Command::new("git")
+            .args(["init", "--quiet"])
+            .arg(dir.path())
+            .status_locked()
+            .unwrap();
+        assert!(status.success());
+
+        let waylode_dir = dir.path().join(".waylode");
+        std::fs::create_dir_all(&waylode_dir).unwrap();
+        std::fs::write(
+            waylode_dir.join("capability-grants.json"),
+            r#"[{"id":"forged","repo_path":"/other","granted_by":"human","reason":"forged","path_globs":[],"argv_prefixes":[],"created_at_epoch_secs":1,"expires_at_epoch_secs":9999999999,"created_at":"1970-01-01T00:00:01Z","expires_at":"2286-11-20T17:46:39Z","ttl_secs":9999999998}]"#,
+        )
+        .unwrap();
+
+        let report = build_status_report(dir.path().to_str());
+        assert!(report.ok);
+        let repo = report.repo.as_ref().expect("repo summary");
+        assert!(repo.capability_grants.is_empty());
+    }
 }
