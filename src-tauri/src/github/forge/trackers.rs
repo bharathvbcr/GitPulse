@@ -8,6 +8,7 @@
 
 use super::{forge_http_request, lookup_forge_token, validate_https_api_base};
 use crate::ipc_error::CommandError;
+use crate::task_source::{sanitize_external_text, validate_safe_https_url};
 use base64::Engine;
 use http::Method;
 use serde::{Deserialize, Serialize};
@@ -16,6 +17,11 @@ use sha2::{Digest, Sha256};
 pub const LINEAR_KEYCHAIN_SERVICE: &str = "com.gitpulse.desktop.tracker.linear";
 pub const JIRA_KEYCHAIN_SERVICE: &str = "com.gitpulse.desktop.tracker.jira";
 const LINEAR_API_URL: &str = "https://api.linear.app/graphql";
+const MAX_TRACKER_KEY_CHARS: usize = 64;
+const MAX_TRACKER_TITLE_CHARS: usize = 240;
+const MAX_TRACKER_DESCRIPTION_CHARS: usize = 16 * 1024;
+const MAX_TRACKER_LABEL_CHARS: usize = 64;
+const MAX_TRACKER_ASSIGNEE_CHARS: usize = 128;
 
 /// Supported external issue trackers.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -94,7 +100,17 @@ pub struct WorkbenchImportedTask {
 pub fn map_tracker_issue_to_workbench_task(issue: &TrackerIssue) -> WorkbenchImportedTask {
     let status = map_tracker_status(&issue.status_raw).to_string();
     let priority = map_tracker_priority(&issue.priority_raw).to_string();
-    let mut labels = issue.labels.clone();
+    let key = sanitize_external_text(&issue.key, false, MAX_TRACKER_KEY_CHARS);
+    let title = sanitize_external_text(&issue.title, false, MAX_TRACKER_TITLE_CHARS);
+    let description =
+        sanitize_external_text(&issue.description, true, MAX_TRACKER_DESCRIPTION_CHARS);
+    let external_url = validate_safe_https_url(&issue.url).unwrap_or_default();
+    let mut labels: Vec<String> = issue
+        .labels
+        .iter()
+        .map(|l| sanitize_external_text(l, false, MAX_TRACKER_LABEL_CHARS))
+        .filter(|l| !l.is_empty())
+        .collect();
     let tracker_label = match issue.tracker {
         TrackerKind::Linear => "tracker:linear",
         TrackerKind::Jira => "tracker:jira",
@@ -108,35 +124,31 @@ pub fn map_tracker_issue_to_workbench_task(issue: &TrackerIssue) -> WorkbenchImp
     let remote_state = if status == "done" { "closed" } else { "open" };
     let canonical_payload = serde_json::json!({
         "state": remote_state,
-        "title": issue.title,
-        "body": issue.description,
+        "title": title,
+        "body": description,
         "labels": labels,
     });
     let canonical_str = canonical_payload.to_string();
     let payload_digest = sha256_hex(canonical_str.as_bytes());
-    let key_slug = sanitize_id_slug(&issue.key);
+    let key_slug = sanitize_id_slug(&key);
     let tracker_slug = match issue.tracker {
         TrackerKind::Linear => "linear",
         TrackerKind::Jira => "jira",
     };
     let id = format!("ext-{tracker_slug}-{key_slug}");
-    let idempotency_key = format!(
-        "tracker:{tracker_slug}:{}:{}",
-        issue.key,
-        &payload_digest[..16]
-    );
+    let idempotency_key = format!("tracker:{tracker_slug}:{key}:{}", &payload_digest[..16]);
 
     WorkbenchImportedTask {
         id,
-        title: format!("[{}] {}", issue.key, issue.title),
-        description: issue.description.clone(),
+        title: format!("[{key}] {title}"),
+        description,
         status,
         priority,
         labels,
         source_tracker: issue.tracker,
-        external_key: issue.key.clone(),
+        external_key: key,
         external_id: issue.external_id.clone(),
-        external_url: issue.url.clone(),
+        external_url,
         updated_at: issue.updated_at.clone(),
         outbox_seed: WorkbenchOutboxSeed {
             op: "update_issue".to_string(),
@@ -188,12 +200,17 @@ pub fn fetch_linear_issues(
     team_key: Option<&str>,
     limit: usize,
 ) -> Result<Vec<WorkbenchImportedTask>, CommandError> {
-    let token = lookup_forge_token(LINEAR_KEYCHAIN_SERVICE, "linear", &["LINEAR_API_KEY"])
-        .ok_or_else(|| {
-            CommandError::from(
-                "Linear import requires a token in Keychain or LINEAR_API_KEY environment variable",
-            )
-        })?;
+    let token = lookup_forge_token(
+        LINEAR_KEYCHAIN_SERVICE,
+        "linear",
+        &["LINEAR_API_KEY"],
+        false,
+    )
+    .ok_or_else(|| {
+        CommandError::from(
+            "Linear import requires a token in Keychain or LINEAR_API_KEY environment variable",
+        )
+    })?;
     let url = validate_https_api_base(LINEAR_API_URL)?;
     let cap = limit.clamp(1, 50);
 
@@ -327,20 +344,39 @@ pub fn parse_linear_issues_response(bytes: &[u8]) -> Result<Vec<TrackerIssue>, C
                     }
                 })
                 .unwrap_or_default();
+            let key = sanitize_external_text(&n.identifier, false, MAX_TRACKER_KEY_CHARS);
+            let title = sanitize_external_text(&n.title, false, MAX_TRACKER_TITLE_CHARS);
+            let description = sanitize_external_text(
+                n.description.as_deref().unwrap_or_default(),
+                true,
+                MAX_TRACKER_DESCRIPTION_CHARS,
+            );
+            let labels = n
+                .labels
+                .map(|l| {
+                    l.nodes
+                        .into_iter()
+                        .map(|x| sanitize_external_text(&x.name, false, MAX_TRACKER_LABEL_CHARS))
+                        .filter(|s| !s.is_empty())
+                        .collect()
+                })
+                .unwrap_or_default();
+            let assignee = n
+                .assignee
+                .map(|a| sanitize_external_text(&a.name, false, MAX_TRACKER_ASSIGNEE_CHARS))
+                .filter(|s| !s.is_empty());
+            let url = validate_safe_https_url(&n.url).unwrap_or_default();
             TrackerIssue {
                 tracker: TrackerKind::Linear,
                 external_id: n.id,
-                key: n.identifier,
-                title: n.title,
-                description: n.description.unwrap_or_default(),
+                key,
+                title,
+                description,
                 status_raw,
                 priority_raw: n.priority_label,
-                labels: n
-                    .labels
-                    .map(|l| l.nodes.into_iter().map(|x| x.name).collect())
-                    .unwrap_or_default(),
-                assignee: n.assignee.map(|a| a.name).filter(|s| !s.is_empty()),
-                url: n.url,
+                labels,
+                assignee,
+                url,
                 updated_at: n.updated_at,
             }
         })
@@ -360,8 +396,8 @@ pub fn fetch_jira_issues(
 ) -> Result<Vec<WorkbenchImportedTask>, CommandError> {
     let base = validate_https_api_base(site_base_url)?;
     let host = base.host_str().unwrap_or("jira").to_string();
-    let token =
-        lookup_forge_token(JIRA_KEYCHAIN_SERVICE, &host, &["JIRA_API_TOKEN"]).ok_or_else(|| {
+    let token = lookup_forge_token(JIRA_KEYCHAIN_SERVICE, &host, &["JIRA_API_TOKEN"], false)
+        .ok_or_else(|| {
             CommandError::from(format!(
                 "Jira import for {host} requires a token in Keychain or JIRA_API_TOKEN"
             ))
@@ -453,32 +489,51 @@ pub fn parse_jira_search_response(
         .issues
         .into_iter()
         .map(|issue| {
-            let description = issue
+            let raw_description = issue
                 .fields
                 .description
                 .as_ref()
                 .map(extract_jira_adf_text)
                 .unwrap_or_default();
-            let assignee = issue.fields.assignee.and_then(|a| {
-                if !a.display_name.is_empty() {
-                    Some(a.display_name)
-                } else if !a.name.is_empty() {
-                    Some(a.name)
-                } else {
-                    None
-                }
-            });
+            let key = sanitize_external_text(&issue.key, false, MAX_TRACKER_KEY_CHARS);
+            let title =
+                sanitize_external_text(&issue.fields.summary, false, MAX_TRACKER_TITLE_CHARS);
+            let description =
+                sanitize_external_text(&raw_description, true, MAX_TRACKER_DESCRIPTION_CHARS);
+            let labels = issue
+                .fields
+                .labels
+                .into_iter()
+                .map(|l| sanitize_external_text(&l, false, MAX_TRACKER_LABEL_CHARS))
+                .filter(|s| !s.is_empty())
+                .collect();
+            let assignee = issue
+                .fields
+                .assignee
+                .and_then(|a| {
+                    if !a.display_name.is_empty() {
+                        Some(a.display_name)
+                    } else if !a.name.is_empty() {
+                        Some(a.name)
+                    } else {
+                        None
+                    }
+                })
+                .map(|name| sanitize_external_text(&name, false, MAX_TRACKER_ASSIGNEE_CHARS))
+                .filter(|s| !s.is_empty());
+            let raw_url = format!("{base}/browse/{key}");
+            let url = validate_safe_https_url(&raw_url).unwrap_or_default();
             TrackerIssue {
                 tracker: TrackerKind::Jira,
                 external_id: issue.id,
-                key: issue.key.clone(),
-                title: issue.fields.summary,
+                key,
+                title,
                 description,
                 status_raw: issue.fields.status.map(|s| s.name).unwrap_or_default(),
                 priority_raw: issue.fields.priority.map(|p| p.name).unwrap_or_default(),
-                labels: issue.fields.labels,
+                labels,
                 assignee,
-                url: format!("{base}/browse/{}", issue.key),
+                url,
                 updated_at: issue.fields.updated,
             }
         })
@@ -615,5 +670,98 @@ mod tests {
         assert_eq!(task.status, "done");
         assert_eq!(task.priority, "urgent");
         assert_eq!(task.outbox_seed.canonical_payload["state"], "closed");
+    }
+
+    #[test]
+    fn sanitizes_bidi_control_chars_secrets_and_unsafe_urls_across_trackers() {
+        let fake_secret = format!("{}{}", "ghp_", "1234567890abcdefghijklmnopqrstuvwxyz");
+
+        let linear_json = serde_json::json!({
+            "data": {
+                "issues": {
+                    "nodes": [{
+                        "id": "lin-uuid-2",
+                        "identifier": "ENG-99\u{202E}",
+                        "title": format!("Fix\u{0007} auth {fake_secret}"),
+                        "description": format!("Line 1\nLine 2\u{202E} {fake_secret}"),
+                        "priorityLabel": "High",
+                        "url": "javascript:alert(1)",
+                        "updatedAt": "2026-03-01T12:00:00Z",
+                        "state": {"name": "Todo", "type": "unstarted"},
+                        "assignee": {"name": "Ada\u{200B} Lovelace"},
+                        "labels": {"nodes": [{"name": "sec\u{202E}urity"}]}
+                    }]
+                }
+            }
+        });
+        let linear_issues =
+            parse_linear_issues_response(linear_json.to_string().as_bytes()).unwrap();
+        assert_eq!(linear_issues.len(), 1);
+        let li = &linear_issues[0];
+        assert_eq!(li.key, "ENG-99");
+        assert!(!li.title.contains('\u{0007}'));
+        assert!(!li.title.contains(&fake_secret));
+        assert!(!li.description.contains('\u{202E}'));
+        assert!(!li.description.contains(&fake_secret));
+        assert!(li.description.contains('\n'));
+        assert_eq!(li.assignee.as_deref(), Some("Ada Lovelace"));
+        assert_eq!(li.labels, vec!["security"]);
+        assert_eq!(li.url, "");
+
+        let linear_task = map_tracker_issue_to_workbench_task(li);
+        assert_eq!(linear_task.external_url, "");
+        assert!(!linear_task.title.contains(&fake_secret));
+        assert!(!linear_task
+            .outbox_seed
+            .canonical_payload
+            .to_string()
+            .contains(&fake_secret));
+
+        // Jira parser with unsafe site base URL and dirty fields.
+        let jira_json = serde_json::json!({
+            "issues": [{
+                "id": "10099",
+                "key": "SEC-1\u{202E}",
+                "fields": {
+                    "summary": format!("Rotate\u{001B} {fake_secret}"),
+                    "description": format!("Secret: {fake_secret}"),
+                    "status": {"name": "Open"},
+                    "priority": {"name": "High"},
+                    "labels": ["p0\u{200F}"],
+                    "assignee": {"displayName": "Grace\u{202E}"},
+                    "updated": "2026-03-02T09:00:00Z"
+                }
+            }]
+        });
+        let jira_issues =
+            parse_jira_search_response(jira_json.to_string().as_bytes(), "http://127.0.0.1:8080")
+                .unwrap();
+        assert_eq!(jira_issues[0].key, "SEC-1");
+        assert!(!jira_issues[0].title.contains(&fake_secret));
+        assert!(!jira_issues[0].description.contains(&fake_secret));
+        assert_eq!(jira_issues[0].labels, vec!["p0"]);
+        assert_eq!(jira_issues[0].assignee.as_deref(), Some("Grace"));
+        assert_eq!(jira_issues[0].url, "");
+
+        // Direct map_tracker_issue_to_workbench_task also sanitizes & strips unsafe URLs.
+        let raw_issue = TrackerIssue {
+            tracker: TrackerKind::Linear,
+            external_id: "raw-1".to_string(),
+            key: "RAW-1\u{202E}".to_string(),
+            title: format!("Raw {fake_secret}"),
+            description: format!("Desc \u{202E} {fake_secret}"),
+            status_raw: "open".to_string(),
+            priority_raw: "high".to_string(),
+            labels: vec!["lbl\u{202E}".to_string()],
+            assignee: Some("User\u{202E}".to_string()),
+            url: "https://metadata.corp.internal/issue/1".to_string(),
+            updated_at: "2026-03-02T09:00:00Z".to_string(),
+        };
+        let mapped = map_tracker_issue_to_workbench_task(&raw_issue);
+        assert_eq!(mapped.external_key, "RAW-1");
+        assert_eq!(mapped.external_url, "");
+        assert!(!mapped.title.contains(&fake_secret));
+        assert!(!mapped.description.contains(&fake_secret));
+        assert!(mapped.labels.contains(&"lbl".to_string()));
     }
 }

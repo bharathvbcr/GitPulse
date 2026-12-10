@@ -571,24 +571,40 @@ pub async fn cmd_forge_load_context(
     off_thread(move || Ok(crate::github::forge::load_non_github_forge_context(&repo))).await
 }
 
-/// Post a note/comment on a GitLab MR or Bitbucket PR.
+/// Post a note/comment on a GitLab MR or Bitbucket PR, routed through the
+/// repository's discovered forge remote and the Manvi write gate.
 #[tauri::command(async)]
 pub async fn cmd_forge_post_note(
-    repo: crate::github::forge::ForgeRepoRef,
+    repo_path: String,
     pr_number: u64,
     body: String,
-) -> Result<crate::github::forge::ForgeNoteReceipt, IpcError> {
+) -> Result<Guarded<crate::github::forge::ForgeNoteReceipt>, IpcError> {
     off_thread(move || {
         use crate::github::forge::{
-            bitbucket::BitbucketProvider, gitlab::GitLabProvider, ForgeKind, ForgeProvider,
+            bitbucket::BitbucketProvider, discover_forge_remote, forge_post_note_argv,
+            gitlab::GitLabProvider, validate_forge_note_body, ForgeKind, ForgeProvider,
         };
-        match repo.kind {
-            ForgeKind::GitLab => GitLabProvider::new().post_note(&repo, pr_number, &body),
-            ForgeKind::Bitbucket => BitbucketProvider::new().post_note(&repo, pr_number, &body),
-            ForgeKind::GitHub => Err(CommandError::plain(
-                "Use GitHub CLI actions for GitHub pull requests.",
-            )),
-        }
+        validate_forge_note_body("Forge note", &body)?;
+        let remote = discover_forge_remote(&repo_path)?.ok_or_else(|| {
+            CommandError::plain("No Git forge remote configured for this repository.")
+        })?;
+        let argv_owned = forge_post_note_argv(&remote, pr_number)?;
+        let refs: Vec<&str> = argv_owned.iter().map(String::as_str).collect();
+        let policy = guard(&repo_path, &refs)?;
+        let output = match remote.kind {
+            ForgeKind::GitLab => {
+                GitLabProvider::for_discovered_remote().post_note(&remote, pr_number, &body)?
+            }
+            ForgeKind::Bitbucket => {
+                BitbucketProvider::for_discovered_remote().post_note(&remote, pr_number, &body)?
+            }
+            ForgeKind::GitHub => {
+                return Err(CommandError::plain(
+                    "Use GitHub CLI actions for GitHub pull requests.",
+                ));
+            }
+        };
+        Ok(Guarded { policy, output })
     })
     .await
 }

@@ -4,8 +4,10 @@
 //! with `GITLAB_TOKEN` / `GL_TOKEN` environment fallback. Zero proxy/relay coupling.
 
 use super::{
-    forge_http_request, lookup_forge_token, validate_https_api_base, ForgeIssue, ForgeKind,
-    ForgeNoteReceipt, ForgePipelineRun, ForgeProvider, ForgePullRequest, ForgeRepoRef,
+    configured_self_hosted_gitlab_hosts, forge_http_request, is_valid_forge_host,
+    is_valid_forge_segment, lookup_forge_token, validate_forge_note_body, validate_https_api_base,
+    ForgeIssue, ForgeKind, ForgeNoteReceipt, ForgePipelineRun, ForgeProvider, ForgePullRequest,
+    ForgeRepoRef,
 };
 use crate::ipc_error::CommandError;
 use http::Method;
@@ -17,11 +19,23 @@ const GITLAB_TOKEN_ENVS: &[&str] = &["GITLAB_TOKEN", "GL_TOKEN"];
 
 /// GitLab REST v4 [`ForgeProvider`] implementation supporting gitlab.com and self-hosted GitLab.
 #[derive(Debug, Default, Clone)]
-pub struct GitLabProvider;
+pub struct GitLabProvider {
+    trusted_remote: bool,
+}
 
 impl GitLabProvider {
     pub fn new() -> Self {
-        Self
+        Self {
+            trusted_remote: false,
+        }
+    }
+
+    /// Creates a provider for a repository discovered from local Git remotes,
+    /// allowing ambient env-var token fallback for that trusted self-hosted host.
+    pub fn for_discovered_remote() -> Self {
+        Self {
+            trusted_remote: true,
+        }
     }
 
     /// URL-encodes a GitLab project path (`group/subgroup/repo` -> `group%2Fsubgroup%2Frepo`).
@@ -43,18 +57,35 @@ impl GitLabProvider {
 
     /// Builds an SSRF-validated GitLab REST v4 URL for a project endpoint.
     pub fn project_endpoint(repo: &ForgeRepoRef, suffix: &str) -> Result<Url, CommandError> {
+        if !is_valid_forge_host(&repo.host) {
+            return Err(CommandError::from(format!(
+                "Invalid GitLab host '{}'",
+                repo.host
+            )));
+        }
+        let segments: Vec<&str> = repo.full_path.split('/').collect();
+        if segments.len() < 2 || !segments.iter().all(|s| is_valid_forge_segment(s)) {
+            return Err(CommandError::from(format!(
+                "Invalid GitLab project path '{}'",
+                repo.full_path
+            )));
+        }
         let encoded = Self::encode_project_path(&repo.full_path);
         let raw = format!("https://{}/api/v4/projects/{encoded}/{suffix}", repo.host);
         validate_https_api_base(&raw)
     }
 
-    fn auth_token(host: &str) -> Option<zeroize::Zeroizing<String>> {
-        lookup_forge_token(GITLAB_KEYCHAIN_SERVICE, host, GITLAB_TOKEN_ENVS)
+    fn auth_token(&self, host: &str) -> Option<zeroize::Zeroizing<String>> {
+        let allow_env = self.trusted_remote
+            || configured_self_hosted_gitlab_hosts()
+                .iter()
+                .any(|configured| configured.eq_ignore_ascii_case(host));
+        lookup_forge_token(GITLAB_KEYCHAIN_SERVICE, host, GITLAB_TOKEN_ENVS, allow_env)
     }
 
     fn get_json(&self, repo: &ForgeRepoRef, suffix: &str) -> Result<Vec<u8>, CommandError> {
         let url = Self::project_endpoint(repo, suffix)?;
-        let token = Self::auth_token(&repo.host);
+        let token = self.auth_token(&repo.host);
         let mut headers = Vec::new();
         if let Some(ref tok) = token {
             headers.push(("PRIVATE-TOKEN", tok.as_str(), true));
@@ -105,17 +136,19 @@ impl ForgeProvider for GitLabProvider {
         mr_iid: u64,
         body: &str,
     ) -> Result<ForgeNoteReceipt, CommandError> {
-        let trimmed = body.trim();
-        if trimmed.is_empty() {
-            return Err(CommandError::from("GitLab note body cannot be empty"));
+        let trimmed = validate_forge_note_body("GitLab note", body)?;
+        if dc_redact::contains_secret(trimmed) {
+            return Err(CommandError::from(
+                "GitLab note body appears to contain a secret or credential and was blocked",
+            ));
         }
-        let token = Self::auth_token(&repo.host).ok_or_else(|| {
+        let url = Self::project_endpoint(repo, &format!("merge_requests/{mr_iid}/notes"))?;
+        let token = self.auth_token(&repo.host).ok_or_else(|| {
             CommandError::from(format!(
                 "Posting a GitLab note to {} requires a token in Keychain or GITLAB_TOKEN",
                 repo.host
             ))
         })?;
-        let url = Self::project_endpoint(repo, &format!("merge_requests/{mr_iid}/notes"))?;
         let payload = serde_json::json!({ "body": trimmed });
         let headers = [("PRIVATE-TOKEN", token.as_str(), true)];
         let resp = forge_http_request(Method::POST, url, &headers, Some(&payload))?;
@@ -381,5 +414,62 @@ mod tests {
         let note = parse_gitlab_note(br#"{"id": 555, "body": "LGTM"}"#).unwrap();
         assert_eq!(note.id, "555");
         assert_eq!(note.body, "LGTM");
+    }
+
+    #[test]
+    fn rejects_invalid_gitlab_host_and_unsafe_note_payloads() {
+        let base = ForgeRepoRef {
+            kind: ForgeKind::GitLab,
+            host: "gitlab.com".to_string(),
+            owner: "acme".to_string(),
+            name: "app".to_string(),
+            full_path: "acme/app".to_string(),
+        };
+
+        for bad_host in [
+            "gitlab.com/evil",
+            "gitlab.com:8443",
+            "-gitlab.com",
+            "gitlab.corp.internal",
+            "",
+        ] {
+            let bad = ForgeRepoRef {
+                host: bad_host.to_string(),
+                ..base.clone()
+            };
+            assert!(
+                GitLabProvider::project_endpoint(&bad, "merge_requests").is_err(),
+                "invalid host '{bad_host}' must be rejected"
+            );
+        }
+
+        let provider = GitLabProvider::new();
+        let fake_secret = format!("{}{}", "ghp_", "1234567890abcdefghijklmnopqrstuvwxyz");
+        let secret_err = provider
+            .post_note(&base, 12, &format!("leaked {fake_secret}"))
+            .unwrap_err()
+            .into_message();
+        assert!(
+            secret_err.contains("secret"),
+            "expected secret rejection, got: {secret_err}"
+        );
+
+        let bidi_err = provider
+            .post_note(&base, 12, "review \u{202E}override")
+            .unwrap_err()
+            .into_message();
+        assert!(
+            bidi_err.contains("bidirectional"),
+            "expected bidi rejection, got: {bidi_err}"
+        );
+
+        let ctrl_err = provider
+            .post_note(&base, 12, "control\u{0007}bell")
+            .unwrap_err()
+            .into_message();
+        assert!(
+            ctrl_err.contains("control"),
+            "expected control-char rejection, got: {ctrl_err}"
+        );
     }
 }

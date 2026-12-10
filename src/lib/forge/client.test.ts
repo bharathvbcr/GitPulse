@@ -49,10 +49,14 @@ describe("forge/client — all 5 Wave-2 multi-forge & tracker IPCs", () => {
     await loadForgeContext(repo);
     expect(invokeMock).toHaveBeenLastCalledWith("cmd_forge_load_context", { repo });
 
-    invokeMock.mockResolvedValueOnce({ id: "note-1", url: null, body: "LGTM" });
-    await postForgeNote(repo, 42, "LGTM");
+    const guardedReceipt = {
+      policy: { status: "allow", checked: true },
+      output: { id: "note-1", url: null, body: "LGTM" },
+    };
+    invokeMock.mockResolvedValueOnce(guardedReceipt);
+    expect(await postForgeNote("/repo", 42, "LGTM")).toEqual(guardedReceipt);
     expect(invokeMock).toHaveBeenLastCalledWith("cmd_forge_post_note", {
-      repo,
+      repoPath: "/repo",
       prNumber: 42,
       body: "LGTM",
     });

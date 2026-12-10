@@ -95,6 +95,7 @@ describe("native mutation policy contract", () => {
       "cmd_unstage_file",
       "cmd_fetch",
       "cmd_stash_save",
+      "cmd_forge_post_note",
     ]) {
       expect(commands).toContain(name);
       expect(functionSource(name)).toContain("guard(");
