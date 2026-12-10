@@ -893,6 +893,44 @@ fn diff_output_is_bounded_and_redacted() {
     assert!(!diff.patch.contains(&secret()));
 }
 
+#[test]
+fn diff_redacts_multiline_pem_private_key_blocks() {
+    let cases = [
+        ("RSA", "rsa_cp_body_line_1", "rsa_cp_body_line_2"),
+        ("EC", "ec_cp_body_line_1", "ec_cp_body_line_2"),
+        (
+            "OPENSSH",
+            "openssh_cp_body_line_1",
+            "openssh_cp_body_line_2",
+        ),
+    ];
+    for (idx, (label, line1, line2)) in cases.iter().enumerate() {
+        let dir = init();
+        let rig = rig(41_000_000 + (idx as u64) * 1_000);
+        let pem = format!(
+            "-----BEGIN {label} PRIVATE KEY-----\n{line1}\n{line2}\n-----END {label} PRIVATE KEY-----\n"
+        );
+        std::fs::write(
+            dir.path().join("tracked.txt"),
+            format!("before\n{pem}after\n"),
+        )
+        .unwrap();
+        let taken = take(&dir, &rig.cfg);
+        let diff = diff_turn_checkpoint(&path_of(&dir), &taken.id.unwrap(), None).unwrap();
+        assert!(diff.redacted, "expected redacted=true for {label} PEM");
+        assert!(
+            !diff.patch.contains(line1) && !diff.patch.contains(line2),
+            "{label} PEM body leaked in checkpoint diff: {}",
+            diff.patch
+        );
+        assert!(
+            diff.patch.contains("<private key redacted>"),
+            "expected placeholder in checkpoint diff for {label} PEM: {}",
+            diff.patch
+        );
+    }
+}
+
 // ── adversarial worktrees ────────────────────────────────────────────────────
 
 #[cfg(unix)]

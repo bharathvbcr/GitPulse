@@ -72,44 +72,38 @@ pub struct ReplayBundle {
     pub truncated_fields: Vec<String>,
 }
 
-/// Scrubs a single text field through `dc_redact` first, then `ledger::redact::text`
-/// (contextual credentials like `Authorization: Bearer ...`, URL passwords, PEM
-/// blocks), returning `(scrubbed, dc_redact_hits)` and whether it was bounded.
+/// Scrubs a single text field through `ledger::redact::text_report` (contextual
+/// credentials including multiline PEM blocks, `Authorization: Bearer ...`, and
+/// URL passwords before `dc_redact` vendor tokens), returning `(scrubbed, hits)`
+/// and recording whether it was bounded.
 fn scrub_and_bound(
     raw: &str,
     field_name: &str,
     max_bytes: usize,
     truncated_fields: &mut Vec<String>,
 ) -> (String, usize) {
-    let report = dc_redact::redact_secrets_report(raw);
-    let hits = report.spans;
-    let contextual = crate::ledger::redact::text(&report.text);
-    let extra_hit = usize::from(contextual != report.text);
-    let final_text = if contextual.len() > max_bytes {
+    let report = crate::ledger::redact::text_report(raw);
+    let final_text = if report.text.len() > max_bytes {
         truncated_fields.push(field_name.to_string());
         let mut end = max_bytes;
-        while end > 0 && !contextual.is_char_boundary(end) {
+        while end > 0 && !report.text.is_char_boundary(end) {
             end -= 1;
         }
         format!(
             "{}\n... [truncated at {} bytes]",
-            &contextual[..end],
+            &report.text[..end],
             max_bytes
         )
     } else {
-        contextual
+        report.text
     };
-    (final_text, hits + extra_hit)
+    (final_text, report.hits)
 }
 
 fn scrub_short(raw: &str, hits: &mut usize) -> String {
-    let report = dc_redact::redact_secrets_report(raw);
-    *hits += report.spans;
-    let contextual = crate::ledger::redact::text(&report.text);
-    if contextual != report.text {
-        *hits += 1;
-    }
-    contextual
+    let report = crate::ledger::redact::text_report(raw);
+    *hits += report.hits;
+    report.text
 }
 
 /// Builds a deterministic, `dc_redact`-scrubbed [`ReplayBundle`] from `req`.

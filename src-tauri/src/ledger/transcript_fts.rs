@@ -125,10 +125,11 @@ pub fn fts_db_path(repo_path: &str) -> PathBuf {
         .join("transcript_fts.sqlite")
 }
 
-/// Scrubs text through `dc_redact` + `ledger::redact` before disk persistence.
+/// Scrubs text through `ledger::redact::text` (contextual redaction including
+/// multiline PEM blocks before `dc_redact` vendor-token redaction) before disk
+/// persistence.
 fn scrub_for_index(raw: &str) -> String {
-    let stage1 = dc_redact::redact_secrets(raw);
-    crate::ledger::redact::text(&stage1)
+    crate::ledger::redact::text(raw)
 }
 
 /// Strips ANSI/VT escape sequences and non-printable control characters from
@@ -322,8 +323,8 @@ impl TranscriptFtsStore {
     }
 
     /// Upserts a batch of [`ProvenanceDoc`] records in a single transaction,
-    /// scrubbing all text through `dc_redact`, and runs bounded `TRUNCATE` WAL
-    /// checkpointing afterwards.
+    /// scrubbing all text through `ledger::redact::text`, and runs bounded
+    /// `TRUNCATE` WAL checkpointing afterwards.
     pub fn index_docs(&mut self, docs: &[ProvenanceDoc]) -> Result<usize, String> {
         if docs.is_empty() {
             return Ok(0);
@@ -1874,5 +1875,55 @@ mod tests {
             hits[0].snippet.contains("[[verifier]]") || hits[0].snippet.contains("[[auth"),
             "expected [[...]] highlight in {hits:?}"
         );
+    }
+
+    #[test]
+    fn fts5_scrubs_multiline_pem_private_key_blocks() {
+        let mut store = TranscriptFtsStore::open_in_memory().expect("in-memory FTS5");
+        let cases = [
+            ("RSA", "rsa_fts_body_line_one", "rsa_fts_body_line_two"),
+            ("EC", "ec_fts_body_line_one", "ec_fts_body_line_two"),
+            (
+                "OPENSSH",
+                "openssh_fts_body_line_one",
+                "openssh_fts_body_line_two",
+            ),
+        ];
+        for (idx, (label, line1, line2)) in cases.iter().enumerate() {
+            let pem = format!(
+                "-----BEGIN {label} PRIVATE KEY-----\n{line1}\n{line2}\n-----END {label} PRIVATE KEY-----"
+            );
+            store
+                .index_docs(&[ProvenanceDoc {
+                    doc_id: format!("tx-pem-{idx}"),
+                    source_kind: "transcript".into(),
+                    session_id: "sess-pem".into(),
+                    file_path: Some("src/tls.rs".into()),
+                    timestamp: "2026-11-28T00:16:00.000Z".into(),
+                    body: format!("Rotated key in tls.rs:\n{pem}\ndone"),
+                }])
+                .unwrap();
+
+            let stored_body: String = store
+                .conn
+                .query_row(
+                    "SELECT body FROM fts_docs WHERE doc_id = ?1",
+                    params![format!("tx-pem-{idx}")],
+                    |row| row.get(0),
+                )
+                .unwrap();
+            assert!(
+                !stored_body.contains(line1) && !stored_body.contains(line2),
+                "{label} PEM body leaked into fts_docs: {stored_body}"
+            );
+            assert!(
+                stored_body.contains("<private key redacted>"),
+                "expected redaction marker for {label} PEM: {stored_body}"
+            );
+            assert!(
+                store.search(line1, 5).unwrap().is_empty(),
+                "{label} PEM body indexed in provenance_fts"
+            );
+        }
     }
 }

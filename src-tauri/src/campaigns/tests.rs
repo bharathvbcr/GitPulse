@@ -365,3 +365,54 @@ fn replay_bundle_is_deterministic_and_scrubs_secrets_with_dc_redact() {
     );
     assert!(!dc_redact::contains_secret(&serialized));
 }
+
+#[test]
+fn replay_bundle_scrubs_multiline_pem_blocks_and_counts_hits() {
+    let make_pem = |label: &str, l1: &str, l2: &str| {
+        format!(
+            "-----BEGIN {label} PRIVATE KEY-----\n{l1}\n{l2}\n-----END {label} PRIVATE KEY-----"
+        )
+    };
+    let rsa = make_pem("RSA", "rsa_bundle_body_1", "rsa_bundle_body_2");
+    let ec = make_pem("EC", "ec_bundle_body_1", "ec_bundle_body_2");
+    let openssh = make_pem("OPENSSH", "openssh_bundle_body_1", "openssh_bundle_body_2");
+
+    let bundle = export_replay_bundle(ReplayBundleRequest {
+        campaign_id: "camp-pem".into(),
+        node_id: "node-pem".into(),
+        task_id: "task-pem".into(),
+        prompt_spec: format!("Deploy key:\n{rsa}"),
+        base_commit_sha: "deadbeef".into(),
+        diff_patch: format!("+{}\n", ec.lines().collect::<Vec<_>>().join("\n+")),
+        verification_stdout: "ok".into(),
+        verification_stderr: format!("stderr:\n{openssh}"),
+        policy_verdicts: vec![PolicyVerdictEntry {
+            gate: "secrets".into(),
+            status: "blocked".into(),
+            reason: format!("short field:\n{rsa}"),
+        }],
+        tool_trace: vec![],
+        created_at_utc: "2026-11-28T02:00:00.000Z".into(),
+    });
+
+    assert!(
+        bundle.redaction_hits >= 4,
+        "expected >= 4 PEM redaction hits, got {}",
+        bundle.redaction_hits
+    );
+    let serialized = serde_json::to_string(&bundle).unwrap();
+    for secret_line in [
+        "rsa_bundle_body_1",
+        "rsa_bundle_body_2",
+        "ec_bundle_body_1",
+        "ec_bundle_body_2",
+        "openssh_bundle_body_1",
+        "openssh_bundle_body_2",
+    ] {
+        assert!(
+            !serialized.contains(secret_line),
+            "PEM body line leaked into replay bundle: {secret_line}"
+        );
+    }
+    assert!(serialized.contains("<private key redacted>"));
+}
