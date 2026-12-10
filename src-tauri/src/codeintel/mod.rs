@@ -362,7 +362,7 @@ fn open_local_store(repo: &Path) -> Result<Store, String> {
     let db_path = map_path(repo);
     if !db_path.exists() {
         return Err(format!(
-            "No devmap database at {}",
+            "No devmap database at {}; run `devmap build --manifest` to build the index",
             db_path.to_string_lossy()
         ));
     }
@@ -376,6 +376,9 @@ fn open_local_store(repo: &Path) -> Result<Store, String> {
     store
         .validate_repo_root(repo)
         .map_err(|error| error.to_string())?;
+    store.enable_lazy_source_verification_with_budget(
+        devmap_store::db::CLI_SOURCE_FRESHNESS_WALK_BUDGET,
+    );
     Ok(store)
 }
 
@@ -384,7 +387,7 @@ pub(super) fn open_local_indexed_store(repo: &Path) -> Result<Store, String> {
     match store.latest_generation_id() {
         Ok(Some(_)) => Ok(store),
         Ok(None) => Err(format!(
-            "No generation indexed in {}; the code map has not been built yet",
+            "No generation indexed in {}; the code map has not been built yet. Run `devmap build --manifest` to build the index",
             map_path(repo).to_string_lossy()
         )),
         Err(e) => Err(format!("Failed to read devmap generation: {e}")),
@@ -425,7 +428,7 @@ fn open_store_any(repo: &Path) -> Result<OpenedRepoStore, String> {
         }
     }
     Err(format!(
-        "No devmap database at {}",
+        "No devmap database at {}; run `devmap build --manifest` to build the index",
         map_path(repo).to_string_lossy()
     ))
 }
@@ -452,7 +455,7 @@ fn open_indexed_store_any(repo: &Path) -> Result<OpenedRepoStore, String> {
     match opened.store().latest_generation_id() {
         Ok(Some(_)) => Ok(opened),
         Ok(None) => Err(format!(
-            "No generation indexed in {}; the code map has not been built yet",
+            "No generation indexed in {}; the code map has not been built yet. Run `devmap build --manifest` to build the index",
             map_path(repo).to_string_lossy()
         )),
         Err(e) => Err(format!("Failed to read devmap generation: {e}")),
@@ -500,7 +503,7 @@ pub fn open_repo_csr_graph(repo_path: &str) -> Result<devmap_store::CsrGraphRead
     match reader_opt {
         Some(reader) => Ok(reader),
         None => Err(CommandError::from(format!(
-            "No generation indexed in {}; the code map has not been built yet",
+            "No generation indexed in {}; the code map has not been built yet. Run `devmap build --manifest` to build the index",
             devmap_db_path(repo_path).to_string_lossy()
         ))),
     }
@@ -2478,8 +2481,8 @@ pub fn affected_tests(
             match store.status(&db_str) {
                 Ok(summary) => summary
                     .freshness_reason()
-                    .map(|reason| (true, format!("code map is stale or degraded: {reason}"))),
-                Err(error) => Some((false, format!("code map freshness check failed: {error}"))),
+                    .map(|reason| format!("code map is stale or degraded: {reason}")),
+                Err(error) => Some(format!("code map freshness check failed: {error}")),
             }
         }
         OpenedRepoStore::Stacked {
@@ -2530,23 +2533,22 @@ pub fn affected_tests(
                     }
                 }
                 if let Some(reason) = combined_reason {
-                    Some((true, format!("code map is stale or degraded: {reason}")))
+                    Some(format!("code map is stale or degraded: {reason}"))
                 } else if wt_fresh != Some(true) || summary.analyzer_freshness != Some(true) {
-                    Some((
-                        true,
+                    Some(
                         "code map is stale or degraded: worktree source freshness could not be verified"
                             .to_string(),
-                    ))
+                    )
                 } else {
                     None
                 }
             }
-            Err(error) => Some((false, format!("code map freshness check failed: {error}"))),
+            Err(error) => Some(format!("code map freshness check failed: {error}")),
         },
     };
-    if let Some((available, reason)) = freshness_failure {
+    if let Some(reason) = freshness_failure {
         return CodeintelAffectedTests {
-            available,
+            available: false,
             reason: Some(reason.clone()),
             targets: targets.to_vec(),
             tests: CodeintelResponse::unavailable(reason.clone()),
@@ -3394,7 +3396,7 @@ pub fn preview(
     CodeintelPreview {
         available: false,
         reason: Some(
-            "preview requires the parse frontend; gitpulse-mcp is parser-free. \
+            "preview requires the parse frontend; waylode-mcp is parser-free. \
              Use `devmap preview` or the global `devmap mcp` server."
                 .into(),
         ),
@@ -5057,6 +5059,68 @@ pub(crate) mod tests {
     fn staleness_audit_query_envelopes_preserve_unknown_freshness() {
         let repo = repo_with_one_generation();
         let root = repo.path().to_str().unwrap();
+
+        // With bounded lazy source verification enabled in `open_local_store`,
+        // a fixture whose indexed files are missing on disk must never report
+        // `fresh: true` — it returns `fresh: false` when the walk completes
+        // within the budget, or `fresh: null` if the budget expires or the
+        // query is refused before verification.
+        let unqueued_responses = [
+            serde_json::to_value(search(root, "probe", None)).unwrap(),
+            serde_json::to_value(dependencies(root, "src/caller.rs", None)).unwrap(),
+            serde_json::to_value(impact(root, "probe_callee", None)).unwrap(),
+            serde_json::to_value(trace_between(root, "probe_caller", "probe_callee", None))
+                .unwrap(),
+            serde_json::to_value(search(root, "missing", None)).unwrap(),
+        ];
+        for response in unqueued_responses {
+            let freshness = response
+                .get("source_freshness")
+                .expect("query envelopes must carry source_freshness");
+            assert!(
+                freshness.is_object(),
+                "source_freshness must be a structured object: {response}"
+            );
+            assert!(
+                matches!(
+                    freshness.get("fresh"),
+                    Some(serde_json::Value::Bool(false) | serde_json::Value::Null)
+                ),
+                "missing indexed files must never certify fresh=true: {response}"
+            );
+            assert!(
+                freshness.get("reason").and_then(|v| v.as_str()).is_some(),
+                "stale or unverified freshness must carry a reason: {response}"
+            );
+        }
+
+        // Blank query refusal returns unverified (`fresh: null`) with a reason.
+        let blank = serde_json::to_value(search(root, " ", None)).unwrap();
+        let blank_freshness = blank
+            .get("source_freshness")
+            .expect("blank query envelope must carry source_freshness");
+        assert_eq!(
+            blank_freshness.get("fresh"),
+            Some(&serde_json::Value::Null),
+            "blank query refusal must preserve unverified freshness: {blank}"
+        );
+        assert!(
+            blank_freshness
+                .get("reason")
+                .and_then(|v| v.as_str())
+                .is_some(),
+            "unverified freshness must carry a reason: {blank}"
+        );
+
+        // When pending paths are queued, lazy verification cannot certify
+        // freshness and every query envelope must preserve `fresh: null` with a
+        // reason rather than fabricating a boolean verdict.
+        let store = Store::open(&map_path(repo.path())).expect("reopen fixture store");
+        store
+            .enqueue_pending_paths(&["src/caller.rs".to_string()])
+            .expect("enqueue pending path");
+        drop(store);
+
         let responses = [
             serde_json::to_value(search(root, "probe", None)).unwrap(),
             serde_json::to_value(dependencies(root, "src/caller.rs", None)).unwrap(),
@@ -5077,7 +5141,7 @@ pub(crate) mod tests {
             assert_eq!(
                 freshness.get("fresh"),
                 Some(&serde_json::Value::Null),
-                "query availability does not verify source freshness: {response}"
+                "unverified query availability must preserve fresh=null: {response}"
             );
             assert!(
                 freshness.get("reason").and_then(|v| v.as_str()).is_some(),
@@ -5492,6 +5556,10 @@ pub(crate) mod tests {
             WalkBounds::default(),
         );
         assert!(
+            !report.available,
+            "stale fail_closed affected_tests must set top-level available=false"
+        );
+        assert!(
             report.fail_closed,
             "a stale map must not produce a trusted affected-tests list"
         );
@@ -5505,6 +5573,53 @@ pub(crate) mod tests {
         assert!(
             report.tests.items.is_empty(),
             "must not return test paths from a stale map"
+        );
+    }
+
+    #[test]
+    fn missing_and_zero_generation_store_errors_include_build_command() {
+        let missing_repo = git_repo();
+        let missing_err = open_local_store(missing_repo.path())
+            .err()
+            .expect("missing store must error");
+        assert!(
+            missing_err.contains("devmap build --manifest"),
+            "missing store error must suggest devmap build --manifest: {missing_err}"
+        );
+
+        let empty_repo = repo_with_empty_store();
+        let empty_err = open_local_indexed_store(empty_repo.path())
+            .err()
+            .expect("0-generation store must error");
+        assert!(
+            empty_err.contains("devmap build --manifest"),
+            "0-generation store error must suggest devmap build --manifest: {empty_err}"
+        );
+    }
+
+    #[test]
+    fn open_local_store_enables_lazy_source_verification() {
+        let repo = repo_with_empty_store();
+        let store = open_local_store(repo.path()).expect("open local store");
+        assert!(
+            store.lazy_source_verification_enabled(),
+            "open_local_store must enable bounded lazy source verification"
+        );
+    }
+
+    #[test]
+    fn preview_refusal_names_waylode_mcp_not_gitpulse_mcp() {
+        let result = preview("/tmp/nonexistent", "src/lib.rs", "fn main() {}", None);
+        assert!(!result.available);
+        assert!(!result.delta_available);
+        let reason = result.reason.expect("preview refusal must state a reason");
+        assert!(
+            reason.contains("waylode-mcp"),
+            "preview refusal must name waylode-mcp: {reason}"
+        );
+        assert!(
+            !reason.contains("gitpulse-mcp"),
+            "preview refusal must not name legacy gitpulse-mcp: {reason}"
         );
     }
 
