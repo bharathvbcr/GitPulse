@@ -42,7 +42,7 @@ describe("visibleViewNav", () => {
 
   it("drops the hidden ones, keeping registry order for the rest", () => {
     const shown = shownTabs(["code", "insights"], "history");
-    expect(shown).toEqual(["work", "mavi", "history"]);
+    expect(shown).toEqual(["work", "history"]);
   });
 
   it("keeps showing the active view even when it is hidden", () => {
@@ -96,14 +96,13 @@ describe("sanitizeHiddenSections & visibleSectionsFor", () => {
   });
 
   it("hides non-active sections while pinning active and work:overview under conflicts", () => {
-    const shown = visibleSectionsFor("work", ["work:overview", "work:remote"], {
-      activeSection: "tasks",
+    const shown = visibleSectionsFor("work", ["work:overview"], {
+      activeSection: "remote",
       conflictedCount: 2,
     }).map((s) => s.id);
     expect(shown).toContain("overview");
-    expect(shown).toContain("tasks");
-    expect(shown).not.toContain("remote");
-    expect(pinnedSectionReason("work", "overview", { activeSection: "tasks", conflictedCount: 1 })).toBe("conflicts");
+    expect(shown).toContain("remote");
+    expect(pinnedSectionReason("work", "overview", { activeSection: "remote", conflictedCount: 1 })).toBe("conflicts");
   });
 
   it("removes disabled sections even if active", () => {
@@ -122,14 +121,12 @@ describe("sanitizeViewOrder & orderedViewNav", () => {
       "insights",
       "code",
       "work",
-      "mavi",
       "history",
     ]);
     expect(orderedViewNav(["insights", "code"]).map((v) => v.id)).toEqual([
       "insights",
       "code",
       "work",
-      "mavi",
       "history",
     ]);
   });

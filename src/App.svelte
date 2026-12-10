@@ -15,7 +15,7 @@
   import { graphStore } from "./lib/stores/graphStore";
   import { themeStore } from "./lib/stores/themeStore";
   import { filterStore } from "./lib/stores/filterStore";
-  import { interfaceStore } from "./lib/stores/interfaceStore";
+  import { interfaceStore, type GlobalSurface } from "./lib/stores/interfaceStore";
   import { eventMatchesBinding, resolveKeymap } from "./lib/keyboard/keymap";
   import { hostPlatform } from "./lib/stores/platformStore";
   import { toastStore } from "./lib/stores/toastStore";
@@ -48,6 +48,7 @@
   import { createLazyMenuCommands } from "./lib/desktop/menuCommandsLazy";
   import { repoWindowTitle, syncWindowChrome } from "./lib/desktop/windowChrome";
   import Logo from "./lib/components/Logo.svelte";
+  import ActivityRail from "./lib/components/ActivityRail.svelte";
   import HarnessBadge from "./lib/components/HarnessBadge.svelte";
   import Sidebar from "./lib/components/Sidebar.svelte";
   import RepoPaneRecovery from "./lib/components/RepoPaneRecovery.svelte";
@@ -153,7 +154,6 @@
   const loadTaskBoard = () => import("./lib/components/TaskBoard.svelte");
   const loadCodeView = () => import("./lib/components/CodeView.svelte");
   const loadHistoryView = () => import("./lib/components/HistoryView.svelte");
-  const loadMaviView = () => import("./lib/components/mavi/MaviView.svelte");
   const loadInsightsView = () => import("./lib/components/InsightsView.svelte");
   const loadPopoutShell = () => import("./lib/components/PopoutShell.svelte");
 
@@ -1124,9 +1124,8 @@
           case "view.work":
           case "view.code":
           case "view.history":
-          case "view.insights":
-          case "view.mavi": {
-            const tab = matched.id.slice("view.".length) as "work" | "code" | "history" | "insights" | "mavi";
+          case "view.insights": {
+            const tab = matched.id.slice("view.".length) as "work" | "code" | "history" | "insights";
             if ($repoStore.currentPath && !viewDisabled(tab, disabledFeatures)) {
               e.preventDefault();
               interfaceStore.setGlobalSurface("repository");
@@ -1772,9 +1771,28 @@
   {/snippet}
 
 <div
-  class="gp-shell h-screen w-screen flex flex-col bg-background text-textPrimary overflow-hidden font-sans relative"
+  class="gp-shell h-screen w-screen flex flex-row bg-background text-textPrimary overflow-hidden font-sans relative"
 >
   {#if !isPopoutMode}
+  {#if !$interfaceStore.zenMode}
+    <ActivityRail
+      settingsOpen={isSettingsModalOpen}
+      onSelectSurface={(surface: GlobalSurface) => {
+        isSettingsModalOpen = false;
+        requestedSettingsSection = null;
+        interfaceStore.setGlobalSurface(surface);
+      }}
+      onToggleSettings={() => {
+        if (isSettingsModalOpen) {
+          isSettingsModalOpen = false;
+          requestedSettingsSection = null;
+        } else {
+          isSettingsModalOpen = true;
+        }
+      }}
+    />
+  {/if}
+  <div class="flex flex-1 flex-col min-w-0 min-h-0 overflow-hidden relative">
   <!-- Top App Navigation Bar -->
   <svelte:boundary failed={paneFailed} onerror={(error) => paneCrashes.report("header", error)}>
     <!-- Row 1 of the header (HEADER_SPEC section 2): the title bar. The window
@@ -1846,7 +1864,7 @@
        Not rendered on the welcome screen. Under a global surface it stays
        mounted, inert, so the workspace never jumps. -->
   {#if !$interfaceStore.zenMode}
-    {#if $repoStore.currentPath}
+    {#if $repoStore.currentPath && !isSettingsModalOpen}
       <ViewBar {conflictedCount} />
     {/if}
   {/if}
@@ -1873,8 +1891,8 @@
   <SessionNotificationBridge />
   <MaviBridge />
 
-  <!-- The repository surface. Hidden, not unmounted, while Fleet is open. -->
-  <div class="flex-1 flex flex-col min-h-0" class:hidden={$interfaceStore.globalSurface !== "repository"}>
+  <!-- The repository surface. Hidden, not unmounted, while a global surface or Settings is open. -->
+  <div class="flex-1 flex flex-col min-h-0" class:hidden={isSettingsModalOpen || $interfaceStore.globalSurface !== "repository"}>
   {#if !$repoStore.currentPath}
     <!-- Welcome & Open Repository Screen -->
     <div class="gp-welcome flex-1 flex flex-col items-center justify-center p-8 bg-background select-none relative overflow-hidden">
@@ -1960,8 +1978,6 @@
                   loadGitHub={loadGitHubPanel}
                   loadStack={loadCodeStackViewer}
                 />
-              {:else if $repoStore.activeTab === "mavi"}
-                <LazyView load={loadMaviView} name="Mavi" />
               {:else if $repoStore.activeTab === "code"}
                 <LazyView
                   load={loadCodeView}
@@ -2063,20 +2079,20 @@
        (lazyLoaders' loadProductTour) only once it is open. -->
   <ProductTour onOpenRepository={() => repoStore.pickAndOpenRepo()}
     onSettings={() => (isSettingsModalOpen = true)} onTools={() => openSetupWizard("devmap", "explain")}
-    onTasks={() => interfaceStore.setTasksOpen(true)}
-    onView={(view) => { interfaceStore.setGlobalSurface("repository"); repoStore.setActiveTab(view); }}
-    onFleet={() => interfaceStore.setFleetOpen(true)}
-    onAgents={() => interfaceStore.setAgentsOpen(true)}
+    onTasks={() => { isSettingsModalOpen = false; interfaceStore.setTasksOpen(true); }}
+    onView={(view) => { isSettingsModalOpen = false; interfaceStore.setGlobalSurface("repository"); repoStore.setActiveTab(view); }}
+    onFleet={() => { isSettingsModalOpen = false; interfaceStore.setFleetOpen(true); }}
+    onAgents={() => { isSettingsModalOpen = false; interfaceStore.setAgentsOpen(true); }}
     onToggleTerminal={() => { if ($repoStore.currentPath) repoStore.toggleTerminal(); }}
     onPalette={openCommandPalette}
     onShortcuts={() => (isShortcutsOpen = true)}
     onPermissions={() => void openSettingsSection("permissions")}
     onAgentSettings={() => void openSettingsSection("agents")}
     repositoryPath={$repoStore.currentPath} activeView={$repoStore.activeTab}
-    repositoryVisible={$interfaceStore.globalSurface === "repository"}
-    tasksOpen={$interfaceStore.globalSurface === "tasks"} settingsOpen={isSettingsModalOpen}
-    {fleetOpen}
-    agentsOpen={$interfaceStore.globalSurface === "agents"}
+    repositoryVisible={!isSettingsModalOpen && $interfaceStore.globalSurface === "repository"}
+    tasksOpen={!isSettingsModalOpen && $interfaceStore.globalSurface === "tasks"} settingsOpen={isSettingsModalOpen}
+    fleetOpen={!isSettingsModalOpen && fleetOpen}
+    agentsOpen={!isSettingsModalOpen && $interfaceStore.globalSurface === "agents"}
     terminalOpen={terminalDockOpen} />
   {#if setupWizardMounted}
     <LazyMount load={loadSetupWizard} name="The setup wizard" />
@@ -2084,11 +2100,11 @@
 
   {#if tasksMounted && !surfaceDisabled("tasks", $featureStore.disabled)}
     <svelte:boundary failed={paneFailed} onerror={(error) => paneCrashes.report("tasks", error)}>
-      <div class="gp-workspace flex-1 flex flex-col min-h-0 bg-background gp-pane" class:hidden={$interfaceStore.globalSurface !== "tasks"} data-waylode-moddable="true" data-waylode-region="surface-tasks">
+      <div class="gp-workspace flex-1 flex flex-col min-h-0 bg-background gp-pane" class:hidden={isSettingsModalOpen || $interfaceStore.globalSurface !== "tasks"} data-waylode-moddable="true" data-waylode-region="surface-tasks">
         {#if tasksShed}
           <Skeleton variant="pane-shell" />
         {:else}
-          <LazyView load={loadTaskBoard} name="Tasks" props={{ active: $interfaceStore.globalSurface === "tasks", acceptsOpenRequests: true }} />
+          <LazyView load={loadTaskBoard} name="Tasks" props={{ active: !isSettingsModalOpen && $interfaceStore.globalSurface === "tasks", activeRepositoryPath: $repoStore.currentPath, acceptsOpenRequests: true }} />
         {/if}
       </div>
     </svelte:boundary>
@@ -2098,11 +2114,11 @@
     <!-- Workspace-scoped, so it survives repository switches; hidden rather
          than unmounted for the same reason the terminal is. -->
     <svelte:boundary failed={paneFailed} onerror={(error) => paneCrashes.report("fleet", error)}>
-      <div class="flex-1 flex flex-col min-h-0" class:hidden={!fleetOpen} data-waylode-moddable="true" data-waylode-region="surface-fleet">
+      <div class="flex-1 flex flex-col min-h-0" class:hidden={isSettingsModalOpen || !fleetOpen} data-waylode-moddable="true" data-waylode-region="surface-fleet">
         {#if fleetShed}
           <Skeleton variant="pane-shell" />
         {:else}
-          <LazyView load={loadFleetView} name="the Fleet dashboard" props={{ active: fleetOpen }} />
+          <LazyView load={loadFleetView} name="the Fleet dashboard" props={{ active: !isSettingsModalOpen && fleetOpen }} />
         {/if}
       </div>
     </svelte:boundary>
@@ -2110,12 +2126,20 @@
 
   {#if agentsMounted && !surfaceDisabled("agents", $featureStore.disabled)}
     <svelte:boundary failed={paneFailed} onerror={(error) => paneCrashes.report("agents", error)}>
-      <div class="gp-workspace flex-1 flex flex-col min-h-0 min-w-0 bg-background gp-pane" class:hidden={$interfaceStore.globalSurface !== "agents"} data-waylode-moddable="true" data-waylode-region="surface-agents">
+      <div class="gp-workspace flex-1 flex flex-col min-h-0 min-w-0 bg-background gp-pane" class:hidden={isSettingsModalOpen || $interfaceStore.globalSurface !== "agents"} data-waylode-moddable="true" data-waylode-region="surface-agents">
         {#if agentsShed}
           <Skeleton variant="pane-shell" />
         {:else}
           <LazyView load={loadAgentsView} name="Agents" />
         {/if}
+      </div>
+    </svelte:boundary>
+  {/if}
+
+  {#if settingsMounted && isSettingsModalOpen}
+    <svelte:boundary failed={paneFailed} onerror={(error) => paneCrashes.report("settings", error)}>
+      <div class="gp-workspace flex-1 flex flex-col min-h-0 min-w-0 bg-background gp-pane" data-waylode-moddable="true" data-waylode-region="surface-settings">
+        <LazyMount load={loadSettingsModal} name="Settings" props={{ isOpen: isSettingsModalOpen, embedded: true, requestedSection: requestedSettingsSection, onClose: () => { isSettingsModalOpen = false; requestedSettingsSection = null; } }} />
       </div>
     </svelte:boundary>
   {/if}
@@ -2133,9 +2157,6 @@
     {/if}
     {#if cloneMounted}
       <LazyMount load={loadCloneModal} name="The clone dialog" props={{ isOpen: isCloneModalOpen, onClose: () => (isCloneModalOpen = false) }} />
-    {/if}
-    {#if settingsMounted}
-      <LazyMount load={loadSettingsModal} name="Settings" props={{ isOpen: isSettingsModalOpen, requestedSection: requestedSettingsSection, onClose: () => { isSettingsModalOpen = false; requestedSettingsSection = null; } }} />
     {/if}
     {#if shortcutsMounted}
       <LazyMount load={loadShortcutsModal} name="The shortcuts sheet" props={{ isOpen: isShortcutsOpen, onClose: () => (isShortcutsOpen = false) }} />
@@ -2160,6 +2181,7 @@
     {/if}
   </svelte:boundary>
   <Splash />
+  </div>
   {:else}
     <LazyView load={loadPopoutShell} name="Detached Window" />
   {/if}

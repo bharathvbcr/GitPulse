@@ -27,25 +27,13 @@ describe("RepoTabBar", () => {
     expect(guard).toBeLessThan(handler.indexOf("onOpen?.()"));
   });
 
-  it("keeps global Tasks and Fleet reachable when no repositories are open", () => {
+  it("omits global surface tabs (moved to ActivityRail) and keeps Open reachable when no repositories are open", () => {
     const { body } = render(RepoTabBar);
-    expect(body).toContain('data-testid="tasks-tab-chip"');
-    expect(body).toContain('data-testid="fleet-tab-chip"');
+    expect(body).not.toContain('data-testid="tasks-tab-chip"');
+    expect(body).not.toContain('data-testid="fleet-tab-chip"');
+    expect(body).not.toContain('data-testid="agents-tab-chip"');
     expect(body).toContain('data-testid="open-repo-tab"');
     expect(body).toContain('title="Open repository"');
-  });
-
-  it("keeps Fleet before Agents before Tasks, each a tab named with its count", () => {
-    const { body } = render(RepoTabBar);
-    const fleet = body.indexOf('data-testid="fleet-tab-chip"');
-    const agents = body.indexOf('data-testid="agents-tab-chip"');
-    const tasks = body.indexOf('data-testid="tasks-tab-chip"');
-    expect(fleet).toBeGreaterThan(-1);
-    expect(agents).toBeGreaterThan(fleet);
-    expect(tasks).toBeGreaterThan(agents);
-    // Below 1100px the label gives way to icon plus badge, so the count must
-    // live in the name: the badge is aria-hidden.
-    expect(source).toContain("aria-label={surfaceCount > 0 ? `${spec.label}, ${surfaceCount} ${spec.countNoun ?? \"\"}`.trim() : spec.label}");
   });
 
   it("opens the recent-repositories menu aligned to the trigger's end edge", () => {
@@ -56,12 +44,12 @@ describe("RepoTabBar", () => {
     expect(placement).not.toContain('align: "start"');
   });
 
-  it("orders the title bar: the tablist, the drag zone, Open pinned right, then the workspace actions", () => {
+  it("orders the title bar: the repository tablist, the drag zone, Open pinned right, then the workspace actions", () => {
     // Open is the first control of the right-hand cluster, so its position is
     // fixed rather than following the last tab. The free space before it is
     // the window-drag zone (E3): the strip scrolls before that space shrinks
     // below 48px.
-    const tabs = source.indexOf('aria-label="Workspace"');
+    const tabs = source.indexOf('aria-label="Open repositories"');
     const zone = source.indexOf("data-drag-zone");
     const open = source.indexOf('data-testid="open-repo-tab"');
     const menu = source.indexOf('data-testid="open-repo-menu"');
@@ -75,8 +63,7 @@ describe("RepoTabBar", () => {
     expect(zoneTag).toContain("min-w-6");
     expect(zoneTag).toContain("flex-1");
     expect(zoneTag).toContain("data-tauri-drag-region");
-    // The gap is marked by the same hairline as the surfaces/repositories
-    // break, and the hairline takes no pointer events so the zone still drags.
+    // The gap is marked by a subtle hairline that takes no pointer events so the zone still drags.
     const rule = source.slice(source.indexOf("data-drag-zone>", zone), source.indexOf("</div>", zone));
     expect(rule).toMatch(/class="gp-separator pointer-events-none[^"]*"[^>]*data-drag-zone-rule/);
     const openTag = source.slice(source.lastIndexOf("<button", open), source.indexOf("\n    >", open));
@@ -84,51 +71,24 @@ describe("RepoTabBar", () => {
     expect(openTag).toContain("shrink-0");
   });
 
-  it("is one tablist, Workspace, holding the surfaces and the repositories with one roving stop", async () => {
+  it("is one repository-only tablist, Open repositories, with one roving stop", async () => {
     interfaceStore.setFleetOpen(false);
     await repoStore.openRepo("/repo/one-list", { allowBroken: true, activate: true });
     try {
       const { body } = render(RepoTabBar);
       expect(body.match(/role="tablist"/g)).toHaveLength(1);
-      expect(body).toContain('aria-label="Workspace"');
-      // The surfaces are tabs of that list, in Fleet, Agents, Tasks order.
+      expect(body).toContain('aria-label="Open repositories"');
       const tabs = [...body.matchAll(/<button\b[^>]*role="tab"[^>]*>/g)].map((match) => match[0]);
       const surfaces = tabs.filter((tag) => tag.includes("data-surface-tab"));
-      expect(surfaces.map((tag) => /data-surface-tab="(\w+)"/.exec(tag)?.[1])).toEqual(["fleet", "agents", "tasks"]);
-      // Exactly one tab is the roving stop: the active repository, with the
-      // repository surface showing.
+      expect(surfaces).toEqual([]);
+      // Exactly one tab is the roving stop: the active repository.
       expect(tabs.filter((tag) => tag.includes('tabindex="0"'))).toHaveLength(1);
       expect(tabs.filter((tag) => tag.includes('aria-selected="true"'))).toHaveLength(1);
       const stop = tabs.find((tag) => tag.includes('tabindex="0"')) ?? "";
       expect(stop).toContain("data-tab-id");
-      expect(surfaces.every((tag) => tag.includes('aria-selected="false"'))).toBe(true);
     } finally {
       await repoStore.closeActiveTab();
     }
-  });
-
-  it("moves the one selected tab and the roving stop onto the open surface", async () => {
-    await repoStore.openRepo("/repo/surface-stop", { allowBroken: true, activate: true });
-    interfaceStore.setTasksOpen(true);
-    try {
-      const { body } = render(RepoTabBar);
-      const tabs = [...body.matchAll(/<button\b[^>]*role="tab"[^>]*>/g)].map((match) => match[0]);
-      expect(tabs.filter((tag) => tag.includes('aria-selected="true"'))).toHaveLength(1);
-      const stops = tabs.filter((tag) => tag.includes('tabindex="0"'));
-      expect(stops).toHaveLength(1);
-      expect(stops[0]).toContain('data-surface-tab="tasks"');
-    } finally {
-      interfaceStore.setTasksOpen(false);
-      await repoStore.closeActiveTab();
-    }
-  });
-
-  it("makes Fleet the way in when nothing is selected", () => {
-    const { body } = render(RepoTabBar);
-    const tabs = [...body.matchAll(/<button\b[^>]*role="tab"[^>]*>/g)].map((match) => match[0]);
-    const stops = tabs.filter((tag) => tag.includes('tabindex="0"'));
-    expect(stops).toHaveLength(1);
-    expect(stops[0]).toContain('data-surface-tab="fleet"');
   });
 
   it("replaces the native title tooltip with the hover card, opened after the intent delay", () => {
@@ -179,39 +139,6 @@ describe("RepoTabBar", () => {
     expect(source).toContain('<ScrollCue target={scroller} axis="x" diffuse />');
   });
 
-  it("dismisses Fleet with the same close control Agents and Tasks use", () => {
-    interfaceStore.setFleetOpen(false);
-    expect(render(RepoTabBar).body).not.toContain('data-testid="fleet-tab-close"');
-
-    interfaceStore.setFleetOpen(true);
-    try {
-      const { body } = render(RepoTabBar);
-      expect(body).toContain('data-testid="fleet-tab-close"');
-      expect(body).toContain('aria-label="Close Fleet"');
-      // The close is the icon-button dialect, danger-toned: no palette class.
-      const close = /<button\b[^>]*data-testid="fleet-tab-close"[^>]*>/.exec(body)?.[0] ?? "";
-      expect(close).toContain('class="gp-icon-btn"');
-      expect(close).toContain('data-tone="danger"');
-      expect(close).not.toContain("rose");
-    } finally {
-      interfaceStore.setFleetOpen(false);
-    }
-
-    // One snippet draws all three surfaces, so Fleet's wiring is read at its
-    // call site and the close control's behaviour at the snippet.
-    const fleet = source.slice(
-      source.indexOf('id: "fleet"'),
-      source.indexOf('id: "agents"'),
-    );
-    expect(fleet).toContain("onselect: () => interfaceStore.toggleFleet()");
-    expect(fleet).toContain("onclose: () => interfaceStore.setFleetOpen(false)");
-    const snippet = source.slice(source.indexOf("{#snippet surfaceTab"), source.indexOf("{#snippet groupHead"));
-    expect(snippet.indexOf("onclick={spec.onselect}")).toBeLessThan(snippet.indexOf('data-testid="{spec.id}-tab-close"'));
-    expect(snippet).toContain("{#if spec.open}");
-    expect(snippet).toContain("event.stopPropagation()");
-    expect(snippet).toContain("spec.onclose()");
-  });
-
   it("renders tab bar when tabs are open", async () => {
     await repoStore.openRepo("/repo/my-project", { allowBroken: true, activate: true });
 
@@ -223,17 +150,14 @@ describe("RepoTabBar", () => {
     await repoStore.closeActiveTab();
   });
 
-  it("keeps Fleet, Tasks, Open, and Recents visible when autoHideRepoTabs hides the lone repository tab", async () => {
+  it("keeps Open and Recents visible when autoHideRepoTabs hides the lone repository tab", async () => {
     interfaceStore.setAutoHideRepoTabs(true);
     await repoStore.openRepo("/repo/alone-project", { allowBroken: true, activate: true });
 
     const { body } = render(RepoTabBar);
-    expect(body).toContain('data-testid="tasks-tab-chip"');
-    expect(body).toContain('data-testid="fleet-tab-chip"');
     expect(body).toContain('data-testid="open-repo-tab"');
     expect(body).toContain('title="Clone or open a recent repository"');
-    // The surfaces stay a tablist; only the repository strip goes away.
-    expect(body).toContain('aria-label="Workspace"');
+    expect(body).toContain('aria-label="Open repositories"');
     expect(body).not.toContain("data-repo-strip-scroller");
     expect(body).not.toContain("alone-project");
 

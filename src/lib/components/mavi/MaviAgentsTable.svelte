@@ -17,10 +17,16 @@
     rows,
     compact = false,
     columnVisible,
+    selectedKey = null,
+    onselect,
+    oncompose,
   }: {
     rows: readonly MaviAgentRow[];
     compact?: boolean;
     columnVisible: (key: "checkout" | "presence" | "attention" | "parallel" | "changes") => boolean;
+    selectedKey?: string | null;
+    onselect?: (key: string) => void;
+    oncompose?: () => void;
   } = $props();
 
   function attentionChipTone(status: ThreadStatus): "warn" | "danger" | "ok" {
@@ -48,7 +54,7 @@
       class="gp-btn ml-auto"
       data-size="sm"
       title="Start a new Mavi thread"
-      onclick={() => composeMaviThread()}
+      onclick={() => (oncompose ? oncompose() : composeMaviThread())}
     >
       <Plus size={11} aria-hidden="true" />
       <span>New Mavi thread</span>
@@ -73,7 +79,14 @@
       {#each rows as row (row.key)}
         {@const tone = statusTone(row.status)}
         {@const cellPad = compact ? "py-2" : "py-2.5"}
-        <tr class="hover:bg-surfaceHover/60" data-testid="agents-mavi-row" data-thread={row.key}>
+        {@const isSelected = selectedKey === row.key}
+        <tr
+          class="cursor-pointer transition-colors {isSelected ? 'bg-accent/10' : 'hover:bg-surfaceHover/60'}"
+          data-testid="agents-mavi-row"
+          data-thread={row.key}
+          data-selected={isSelected ? "true" : undefined}
+          onclick={() => (onselect ? onselect(row.key) : void showMaviThread(row.key))}
+        >
           <th scope="row" class="{cellPad} pl-4 pr-4 font-normal text-left align-top">
             <div class="flex items-center gap-2 min-w-0">
               <span class="mavi-status-dot shrink-0" class:animate-pulse={tone === "accent"} data-tone={tone} aria-hidden="true"></span>
@@ -92,7 +105,11 @@
                 data-size="sm"
                 aria-label="Open Mavi thread {row.title}"
                 title="Open this conversation in Mavi"
-                onclick={() => void showMaviThread(row.key)}
+                onclick={(e) => {
+                  e.stopPropagation();
+                  if (onselect) onselect(row.key);
+                  else void showMaviThread(row.key);
+                }}
               >
                 <ArrowUpRight size={11} aria-hidden="true" /> <span>Open</span>
               </button>

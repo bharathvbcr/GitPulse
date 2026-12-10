@@ -15,8 +15,7 @@ export type KeybindingActionId =
   | "view.work"
   | "view.code"
   | "view.history"
-  | "view.insights"
-  | "view.mavi";
+  | "view.insights";
 
 export interface KeybindingSpec {
   readonly id: KeybindingActionId;
@@ -50,7 +49,6 @@ export const KEYBINDING_SPECS: readonly KeybindingSpec[] = [
   { id: "view.code", label: "Open Code", category: "Views", defaultMac: "⌥⌘1", defaultOther: "Ctrl+Shift+1", feature: "view:code", nativeMenuId: "tab-code" },
   { id: "view.history", label: "Open History", category: "Views", defaultMac: "⌥⌘2", defaultOther: "Ctrl+Shift+2", feature: "view:history", nativeMenuId: "tab-history" },
   { id: "view.insights", label: "Open Insights", category: "Views", defaultMac: "⌥⌘3", defaultOther: "Ctrl+Shift+3", feature: "view:insights", nativeMenuId: "tab-insights" },
-  { id: "view.mavi", label: "Open Mavi", category: "Views", defaultMac: "⌥⌘4", defaultOther: "Ctrl+Shift+4", feature: "view:mavi", nativeMenuId: "tab-mavi" },
 ];
 
 export interface ParsedChord {

@@ -36,19 +36,12 @@ describe("ViewBar", () => {
     expect(refresh).toBeGreaterThan(terminal);
   });
 
-  it("puts the Agents pill nearest the content, before the Terminal pill", () => {
-    // Nothing has swept the plane in a test, so the repository reads as
-    // unknown: the pill shows "?" and says it was not read, never zero.
+  it("renders Agent Focus before the Terminal pill and omits the retired viewbar-agents chip", () => {
     const body = bar();
-    const agents = body.indexOf('data-testid="viewbar-agents"');
-    expect(agents).toBeGreaterThan(-1);
-    expect(agents).toBeLessThan(body.indexOf('data-testid="terminal-pill"'));
-    const tag = /<button\b[^>]*data-testid="viewbar-agents"[^>]*>/.exec(body)?.[0] ?? "";
-    expect(tag).toContain('data-agents-state="unknown"');
-    // The tooltip names the cause, not just the state.
-    expect(tag).toContain("not read");
-    expect(tag).toContain("has not covered this repository");
-    expect(tag).toContain('data-tone="unknown"');
+    expect(body).not.toContain('data-testid="viewbar-agents"');
+    const focus = body.indexOf('data-testid="agent-focus-toggle"');
+    expect(focus).toBeGreaterThan(-1);
+    expect(focus).toBeLessThan(body.indexOf('data-testid="terminal-pill"'));
   });
 
   it("opens the Agents surface narrowed to this repository", () => {
@@ -111,7 +104,7 @@ describe("ViewBar", () => {
 
   it("is not rendered by App on the welcome screen", () => {
     const app = readFileSync(new URL("../../App.svelte", import.meta.url), "utf8");
-    expect(app).toMatch(/\{#if \$repoStore\.currentPath\}\s*<ViewBar \{conflictedCount\} \/>\s*\{\/if\}/);
+    expect(app).toMatch(/\{#if \$repoStore\.currentPath(?:\s*&&\s*!isSettingsModalOpen)?\}\s*<ViewBar \{conflictedCount\} \/>\s*\{\/if\}/);
   });
 
   it("moves the uncommitted chip out of the switcher and into the trailing cluster", () => {
@@ -125,7 +118,7 @@ describe("ViewBar", () => {
   it("collapses its labels by container width, not window width", () => {
     // Container queries on the row itself (HEADER_SPEC section 4).
     expect(source).toContain("@container");
-    expect(source).toContain("@min-[1100px]:inline");
+    expect(source).toContain("@min-[1024px]:inline");
     expect(source).not.toMatch(/\b(sm|md|lg|xl):inline/);
   });
 
@@ -144,7 +137,7 @@ describe("ViewBar", () => {
     expect(scroll).toBeGreaterThan(-1);
   });
 
-  it("loads the glance as its own chunk on mount, after the drag spacer and before the Agents pill", () => {
+  it("loads the glance as its own chunk on mount, after the drag spacer and before Agent Focus", () => {
     // A static import would put it in the entry chunk, which has no room for
     // it (vite.config.ts MAX_PRODUCTION_CHUNK_BYTES).
     expect(source).not.toMatch(/^\s*import\s+ViewBarGlance\b/m);
@@ -152,7 +145,7 @@ describe("ViewBar", () => {
     expect(source).toContain('diagnostics.error("viewbar:glance", error)');
     const glanceAt = source.indexOf("<Glance onOpenAgents={openAgents} />");
     expect(glanceAt).toBeGreaterThan(source.indexOf('class="h-full min-w-12 flex-1"'));
-    expect(glanceAt).toBeLessThan(source.indexOf('data-testid="viewbar-agents"'));
+    expect(glanceAt).toBeLessThan(source.indexOf('data-testid="agent-focus-toggle"'));
   });
 
   it("has no accessibility compiler warnings", () => {

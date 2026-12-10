@@ -39,12 +39,12 @@ describe("focusModeStore drives the app layout", () => {
 
   it("enters Agent Focus: hides the secondary views and opens the dock on the preferred tab", () => {
     interfaceStore.setViewHidden("insights", true);
-    const next = focusModeStore.enter("mavi");
+    const next = focusModeStore.enter("work");
     expect(next.active).toBe(true);
     expect(focusModeStore.getState()).toEqual(next);
     expect(get(focusModeStore).active).toBe(true);
     expect([...get(interfaceStore).hiddenViews].sort()).toEqual(["code", "history", "insights"]);
-    expect(repo.setActiveTab).toHaveBeenLastCalledWith("mavi");
+    expect(repo.setActiveTab).toHaveBeenLastCalledWith("work");
     expect(repo.setTerminalOpen).toHaveBeenLastCalledWith(true);
   });
 

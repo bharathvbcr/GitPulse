@@ -35,7 +35,11 @@
     LayoutList,
     ListChecks,
     Loader2,
+    MessagesSquare,
+    PanelRightClose,
+    PanelRightOpen,
     Play,
+    Plus,
     RefreshCw,
     Rows3,
     Search,
@@ -82,7 +86,10 @@
   import { displayName, sameRepo } from "../repos/paths";
   import { maviStore } from "../mavi/store.svelte";
   import { maviAgentRows, maviHeadline } from "../mavi/agentsRows";
+  import { STATUS_LABEL, statusTone, targetLabel } from "../mavi/threads";
   import MaviAgentsTable from "./mavi/MaviAgentsTable.svelte";
+  import MaviPane, { type EndRequest } from "./mavi/MaviPane.svelte";
+  import MaviEndSessionDialog from "./mavi/MaviEndSessionDialog.svelte";
   import { createRegisteredRepositories, repositoryPaths, taskProbeFromBoard } from "../agents/tasks";
   import {
     AGENT_COLUMNS,
@@ -204,6 +211,39 @@
   let columnsAnchor = $state<HTMLElement | null>(null);
   let columnsToggleBtn = $state<HTMLButtonElement | null>(null);
   let trayCollapsed = $state(false);
+  let maviInspectorOpen = $state(true);
+  let maviPaneRef = $state<ReturnType<typeof MaviPane> | undefined>(undefined);
+  let maviEndDialogOpen = $state(false);
+  let maviEndDialogTarget = $state<EndRequest | null>(null);
+  let handledMaviCompose = 0;
+
+  $effect(() => {
+    if (!showing) return;
+    untrack(() => {
+      void maviStore.init().catch(() => {});
+    });
+  });
+
+  $effect(() => {
+    const req = maviStore.composeRequest;
+    if (!req || req.id === handledMaviCompose) return;
+    maviInspectorOpen = true;
+    const target = maviPaneRef;
+    if (!target) return;
+    handledMaviCompose = req.id;
+    target.compose(req);
+  });
+
+  function selectMaviThread(key: string) {
+    maviInspectorOpen = true;
+    void maviStore.open(key);
+    maviPaneRef?.resetView();
+  }
+
+  function startNewMaviThread() {
+    maviInspectorOpen = true;
+    void tick().then(() => maviPaneRef?.startFreshThread());
+  }
 
   const scoped = $derived(scopeToRepository(plane.roots, $agentsRepositoryScope, pathOpts));
   const filterCounts = $derived(countAgentFilters(scoped));
@@ -223,6 +263,15 @@
     }),
   );
   const maviRows = $derived(searchMaviRows(rawMaviRows, searchQuery));
+  const inspectedMaviKey = $derived(
+    maviStore.openKey ?? maviRows[0]?.key ?? maviStore.records[0]?.key ?? null,
+  );
+  const inspectedMaviRecord = $derived(
+    inspectedMaviKey ? maviStore.record(inspectedMaviKey) : undefined,
+  );
+  const inspectedMaviStatus = $derived(
+    inspectedMaviRecord ? maviStore.status(inspectedMaviRecord) : null,
+  );
   const groupMode = $derived($interfaceStore.agentsGroupByRepo);
   const effectiveGrouped = $derived(
     filter !== "attention" &&
@@ -771,11 +820,12 @@
 <svelte:window onkeydown={onWindowKey} onpointerdown={onWindowPointerDown} />
 
 <div
-  class="gp-workspace flex-1 flex flex-col min-h-0 min-w-0 bg-background"
+  class="gp-workspace flex-1 flex min-h-0 min-w-0 bg-background overflow-hidden"
   data-testid="agents-view"
   role="region"
   aria-label="Agents"
 >
+<div class="flex flex-1 flex-col min-h-0 min-w-0 overflow-hidden">
   <!-- The same header as every page (PageHeader): title and what it counts on
        the left; the view switch and actions on the right, where Tasks keeps
        Board/List. -->
@@ -810,6 +860,22 @@
           {/if}
         </button>
       </div>
+        <button
+          type="button"
+          class="gp-btn inline-flex items-center gap-1.5 {maviInspectorOpen ? 'text-accent bg-accent/10' : ''}"
+          data-size="sm"
+          data-testid="agents-mavi-inspector-toggle"
+          aria-pressed={maviInspectorOpen}
+          title={maviInspectorOpen ? "Hide Mavi Conversation panel" : "Show Mavi Conversation panel"}
+          onclick={() => (maviInspectorOpen = !maviInspectorOpen)}
+        >
+          {#if maviInspectorOpen}
+            <PanelRightClose size={12} aria-hidden="true" />
+          {:else}
+            <PanelRightOpen size={12} aria-hidden="true" />
+          {/if}
+          <span>Conversation</span>
+        </button>
         <button
           type="button"
           class="gp-btn" data-size="sm"
@@ -856,6 +922,18 @@
             <X size={10} />
           </button>
         </span>
+      {:else if $repoStore.currentPath}
+        <button
+          type="button"
+          class="gp-chip cursor-pointer"
+          data-tone="neutral"
+          data-testid="agents-scope-active-repo"
+          title="Filter agents and Mavi threads to {displayName($repoStore.currentPath)}"
+          onclick={() => setAgentsRepositoryScope($repoStore.currentPath)}
+        >
+          <RepoLogo path={$repoStore.currentPath} name={displayName($repoStore.currentPath)} size={12} />
+          <span>Filter: {displayName($repoStore.currentPath)}</span>
+        </button>
       {/if}
       <div class="relative min-w-64 flex-1 max-w-80" data-width-cap="toolbar search field">
         <Search size={12} class="pointer-events-none absolute left-2.5 top-1/2 -translate-y-1/2 text-textMuted" aria-hidden="true" />
@@ -1620,10 +1698,132 @@
       </table>
     {/if}
     {#if maviRows.length > 0}
-      <MaviAgentsTable rows={maviRows} {compact} {columnVisible} />
+      <MaviAgentsTable
+        rows={maviRows}
+        {compact}
+        {columnVisible}
+        selectedKey={inspectedMaviKey}
+        onselect={selectMaviThread}
+        oncompose={startNewMaviThread}
+      />
     {/if}
   </div>
   {/if}
+</div>
+
+{#if maviInspectorOpen}
+  <aside
+    class="flex h-full w-[340px] shrink-0 flex-col bg-surface/75 min-h-0 overflow-hidden"
+    aria-label="Mavi Conversation"
+    data-testid="agents-mavi-inspector"
+  >
+    <div class="flex shrink-0 items-center justify-between gap-2 bg-surface px-3.5 py-2.5">
+      <div class="min-w-0 flex-1">
+        <h2 class="m-0 text-xs font-semibold text-textPrimary truncate">Mavi Conversation</h2>
+        <p class="m-0 text-meta text-textMuted truncate">
+          {#if inspectedMaviRecord}
+            {inspectedMaviRecord.title} · {targetLabel(inspectedMaviRecord.target)}
+          {:else}
+            Coding agents as conversations
+          {/if}
+        </p>
+      </div>
+      <div class="flex items-center gap-1.5 shrink-0">
+        {#if inspectedMaviStatus}
+          {@const tone = statusTone(inspectedMaviStatus)}
+          <span
+            class="gp-chip"
+            data-tone={tone === "ok" ? "ok" : tone === "warn" ? "warn" : tone === "danger" ? "danger" : "accent"}
+          >
+            {STATUS_LABEL[inspectedMaviStatus]}
+          </span>
+        {/if}
+        <button
+          type="button"
+          class="gp-icon-btn"
+          data-size="sm"
+          data-testid="agents-mavi-new-thread"
+          title="New Mavi conversation"
+          aria-label="New Mavi conversation"
+          onclick={startNewMaviThread}
+        >
+          <Plus size={13} aria-hidden="true" />
+        </button>
+      </div>
+    </div>
+
+    <div class="flex flex-1 flex-col min-h-0 min-w-0 overflow-hidden">
+      {#if inspectedMaviKey || maviStore.composeRequest}
+        <MaviPane
+          bind:this={maviPaneRef}
+          paneId="agents-inspector"
+          threadKey={inspectedMaviKey}
+          focused={true}
+          paneCount={1}
+          showRailToggle={false}
+          railOpen={false}
+          changesOpen={false}
+          onFocus={() => {}}
+          onToggleRail={() => {}}
+          onSplit={() => {}}
+          onClose={() => {}}
+          onShowChanges={() => {}}
+          onToggleChanges={() => {}}
+          onShowFile={() => {}}
+          onShowTurn={() => {}}
+          onOpenCustomize={() => {}}
+          onRequestEnd={(req) => {
+            maviEndDialogTarget = req;
+            maviEndDialogOpen = true;
+          }}
+          onComposing={() => {}}
+        />
+      {:else}
+        <div class="flex flex-1 flex-col items-center justify-center gap-3 p-6 text-center">
+          <MessagesSquare size={24} class="text-textMuted" aria-hidden="true" />
+          <div class="space-y-1">
+            <p class="m-0 text-xs font-semibold text-textPrimary">No Mavi conversation selected</p>
+            <p class="m-0 text-meta text-textMuted leading-relaxed">
+              Start a conversation with a coding agent or select a Mavi thread to inspect live turns and permission requests.
+            </p>
+          </div>
+          <button
+            type="button"
+            class="gp-btn-primary"
+            data-size="sm"
+            onclick={startNewMaviThread}
+          >
+            <Plus size={12} aria-hidden="true" />
+            <span>New conversation</span>
+          </button>
+        </div>
+      {/if}
+    </div>
+  </aside>
+{/if}
+
+<MaviEndSessionDialog
+  open={maviEndDialogOpen}
+  title={maviEndDialogTarget?.title ?? ""}
+  working={maviEndDialogTarget?.working ?? false}
+  hasActivity={maviEndDialogTarget?.hasActivity ?? false}
+  onclose={() => {
+    maviEndDialogOpen = false;
+    maviEndDialogTarget = null;
+  }}
+  onConfirm={async () => {
+    const target = maviEndDialogTarget;
+    maviEndDialogOpen = false;
+    maviEndDialogTarget = null;
+    if (target) {
+      try {
+        await maviStore.stop(target.key);
+      } catch (error) {
+        toastStore.warning(`Couldn't end “${target.title}”: ${error instanceof Error ? error.message : String(error)}`);
+      }
+    }
+  }}
+/>
 </div>
 
 <style>

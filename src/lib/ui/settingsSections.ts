@@ -122,6 +122,64 @@ export const SETTINGS_SECTIONS: readonly SettingsSection[] = [
   },
 ];
 
+export type SettingsCategoryId =
+  | "workspace"
+  | "git"
+  | "agents"
+  | "extensions"
+  | "system";
+
+export interface SettingsCategory {
+  readonly id: SettingsCategoryId;
+  readonly label: string;
+  readonly summary: string;
+  readonly sections: readonly SettingsSectionId[];
+}
+
+/**
+ * Five structured top-level categories organizing all 16 legacy Settings
+ * sections without losing any preference control.
+ */
+export const SETTINGS_CATEGORIES: readonly SettingsCategory[] = [
+  {
+    id: "workspace",
+    label: "Workspace",
+    summary: "Appearance, window layout, visible views, and portable profiles.",
+    sections: ["appearance", "layout", "views", "profiles"],
+  },
+  {
+    id: "git",
+    label: "Code & Git",
+    summary: "Commit graph, diffs, code analysis, and repository hygiene.",
+    sections: ["graph", "diff", "analysis", "hygiene"],
+  },
+  {
+    id: "agents",
+    label: "Agents & Terminal",
+    summary: "Agent integrations, Manvi policy, local models, and terminal dock.",
+    sections: ["agents", "terminal"],
+  },
+  {
+    id: "extensions",
+    label: "Automation & Extensions",
+    summary: "Feature toggles, declarative mods, and custom keybindings.",
+    sections: ["features", "mods", "keybindings"],
+  },
+  {
+    id: "system",
+    label: "System & Privacy",
+    summary: "Permissions, keep-awake behavior, and application updates.",
+    sections: ["permissions", "awake", "updates"],
+  },
+];
+
+export function categoryForSection(id: SettingsSectionId): SettingsCategory {
+  return (
+    SETTINGS_CATEGORIES.find((cat) => cat.sections.includes(id)) ??
+    SETTINGS_CATEGORIES[0]
+  );
+}
+
 export function isSettingsSectionId(value: unknown): value is SettingsSectionId {
   return (
     typeof value === "string" &&

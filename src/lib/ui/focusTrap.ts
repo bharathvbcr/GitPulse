@@ -112,6 +112,8 @@ export interface TrapFocusOptions {
   autofocus?: boolean;
   /** Preferred initial-focus target; consulted only when autofocus is set. */
   initial?: () => HTMLElement | null;
+  /** When false, disables focus trapping and initial focus placement. Defaults to true. */
+  enabled?: boolean;
 }
 
 /**
@@ -133,7 +135,10 @@ export function trapFocus(node: HTMLElement, options: TrapFocusOptions = {}) {
     : null;
   let config = options;
 
+  const isEnabled = () => config.enabled ?? true;
+
   const placeInitialFocus = () => {
+    if (!isEnabled()) return;
     const shouldAutofocus = config.autofocus ?? true;
     if (!shouldAutofocus) return;
     const preferred = config.initial?.() ?? null;
@@ -149,6 +154,7 @@ export function trapFocus(node: HTMLElement, options: TrapFocusOptions = {}) {
   };
 
   function onKeyDown(event: KeyboardEvent) {
+    if (!isEnabled()) return;
     if (event.key !== "Tab" || event.altKey || event.ctrlKey || event.metaKey) {
       return;
     }
@@ -165,7 +171,7 @@ export function trapFocus(node: HTMLElement, options: TrapFocusOptions = {}) {
     },
     destroy() {
       node.removeEventListener("keydown", onKeyDown);
-      if (previous?.isConnected) previous.focus();
+      if (isEnabled() && previous?.isConnected) previous.focus();
     },
   };
 }

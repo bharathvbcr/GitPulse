@@ -4,6 +4,7 @@
   import { onMount, untrack } from "svelte";
   import { createAdaptiveTimer } from "../../runtime/adaptiveTimer";
   import { currentRepoPath, repoStore } from "../../stores/repoStore";
+  import { interfaceStore } from "../../stores/interfaceStore";
   import { currentHeadTip } from "../../stores/headTip";
   import { invoke } from "../../ipc/invoke";
   import {
@@ -101,7 +102,7 @@
   let agentByPath = $derived(new Map(agentEdits.map((e) => [e.path, e])));
 
   function openThread(key: string) {
-    repoStore.setActiveTab("mavi");
+    interfaceStore.setGlobalSurface("agents");
     void maviStore.open(key);
   }
 

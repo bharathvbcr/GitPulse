@@ -51,7 +51,7 @@ export const WORKSPACE_PRESETS: readonly WorkspacePresetSpec[] = [
     id: "pure-git",
     name: "Pure Git",
     summary: "Worktrees, commits, diffs, and Insights pulse without agent planes or AI policy chrome.",
-    disabledFeatures: ["view:mavi", "surface:agents"],
+    disabledFeatures: ["surface:agents"],
     prefsPatch: {
       hiddenViews: [],
       statusBarMode: "full",
@@ -64,7 +64,6 @@ export const WORKSPACE_PRESETS: readonly WorkspacePresetSpec[] = [
     name: "Minimal",
     summary: "Distraction-free Explorer and History graph with minimal status bar and background fetch paused.",
     disabledFeatures: [
-      "view:mavi",
       "view:insights",
       "surface:fleet",
       "surface:agents",
