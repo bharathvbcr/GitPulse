@@ -265,4 +265,12 @@ describe("CommitComposer", () => {
     }
     expect(effects[1]).toContain("getImpactLayeredMany(repo");
   });
+
+  it("supports empty-message amend and a Keep previous message toggle that locks the textarea", () => {
+    expect(source).toContain('data-testid="amend-keep-previous-message"');
+    expect(source).toContain("Keep previous message");
+    expect(source).toContain("disabled={isAmending && keepPreviousMessage}");
+    expect(source).toContain('const message = isAmending && keepPreviousMessage ? "" : commitMessage.trim();');
+    expect(source).toContain("if (!message && !isAmending) return;");
+  });
 });

@@ -30,7 +30,11 @@
 
 use crate::engine::git_cli::{git_text, validate_repo};
 use crate::engine::git_reader::symbolic_ref_target;
-use crate::engine::git_writer::repo_mutation_lock;
+use crate::engine::git_writer::{
+    combine_squash_messages, read_waylode_rebase_state, remove_waylode_rebase_state,
+    repo_mutation_lock, reworded_message, GitWriter, RebaseActionKind, RebaseStep,
+    WAYLODE_REBASE_STATE_FILE,
+};
 use crate::ipc_error::CommandError;
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
@@ -168,6 +172,7 @@ impl RepoOperation {
 const PROBE_ORDER: &[&str] = &[
     "rebase-merge",
     "rebase-apply",
+    WAYLODE_REBASE_STATE_FILE,
     "MERGE_HEAD",
     "SQUASH_MSG",
     "CHERRY_PICK_HEAD",
@@ -186,11 +191,12 @@ const PROBE_ORDER: &[&str] = &[
 // to its string, so a reorder fails the build instead of mis-reading state.
 const IDX_REBASE_MERGE: usize = 0;
 const IDX_REBASE_APPLY: usize = 1;
-const IDX_MERGE_HEAD: usize = 2;
-const IDX_SQUASH_MSG: usize = 3;
-const IDX_CHERRY_PICK_HEAD: usize = 4;
-const IDX_REVERT_HEAD: usize = 5;
-const IDX_SEQUENCER: usize = 6;
+const IDX_WAYLODE_REBASE: usize = 2;
+const IDX_MERGE_HEAD: usize = 3;
+const IDX_SQUASH_MSG: usize = 4;
+const IDX_CHERRY_PICK_HEAD: usize = 5;
+const IDX_REVERT_HEAD: usize = 6;
+const IDX_SEQUENCER: usize = 7;
 
 /// Reports the operation `repo`'s worktree is parked in, or `None` when it is
 /// idle.
@@ -203,6 +209,10 @@ pub fn detect(repo: &Path) -> Result<Option<RepoOperation>, CommandError> {
     let Some((kind, marker)) = classify(repo, &paths, &mut warnings)? else {
         return Ok(None);
     };
+
+    if marker == paths[IDX_WAYLODE_REBASE].as_path() {
+        return Ok(Some(detect_waylode_rebase(repo, &paths, warnings)));
+    }
 
     let (current_step, total_steps) = progress(kind, &paths, marker, &mut warnings);
     let head_ref = head_ref_for(repo, kind, &paths, &mut warnings);
@@ -221,6 +231,81 @@ pub fn detect(repo: &Path) -> Result<Option<RepoOperation>, CommandError> {
         available,
         warnings,
     }))
+}
+
+/// Builds a [`RepoOperation`] from `.git/waylode-rebase-state.json`.
+///
+/// If `CHERRY_PICK_HEAD` was cleared externally (or the state file is corrupt),
+/// surfaces a stale-state warning and restricts `available` to safe `Abort`.
+fn detect_waylode_rebase(
+    repo: &Path,
+    paths: &[PathBuf],
+    mut warnings: Vec<String>,
+) -> RepoOperation {
+    let (conflicted_paths, conflicted_total) = conflicted_files(repo, &mut warnings);
+    match read_waylode_rebase_state(repo) {
+        Ok(Some(state)) => {
+            let current_step = Some(state.completed_steps + 1);
+            let total_steps = Some(state.total_steps);
+            let head_ref = state.original_branch.clone();
+            let incoming_ref = describe_oid(repo, &state.current_step.commit_id);
+            let expects_cherry_pick_head = matches!(
+                state.current_step.action,
+                RebaseActionKind::Pick | RebaseActionKind::Reword(_)
+            );
+            let cherry_pick_head_exists = paths[IDX_CHERRY_PICK_HEAD].exists();
+            let is_stale = if expects_cherry_pick_head {
+                !cherry_pick_head_exists
+            } else {
+                // For `cherry-pick -n` (Squash/Fixup), git does not write
+                // CHERRY_PICK_HEAD; stale if both conflicts and staged changes
+                // were cleared externally.
+                conflicted_total == 0 && !squash_is_staged(repo, &mut warnings)
+            };
+
+            let available = if is_stale {
+                warnings.push(
+                    "Waylode rebase state is stale (CHERRY_PICK_HEAD was cleared externally). \
+                     Abort to safely restore your branch."
+                        .to_string(),
+                );
+                vec![OperationAction::Abort]
+            } else {
+                available_actions(OperationKind::Rebase, conflicted_total)
+            };
+
+            RepoOperation {
+                kind: OperationKind::Rebase,
+                current_step,
+                total_steps,
+                head_ref,
+                incoming_ref,
+                conflicted_paths,
+                conflicted_total,
+                available,
+                warnings,
+            }
+        }
+        Ok(None) | Err(_) => {
+            warnings.push(
+                "Waylode rebase state file is unreadable or corrupt. \
+                 Abort to safely clean up the rebase state."
+                    .to_string(),
+            );
+            let head_ref = head_ref_for(repo, OperationKind::Rebase, paths, &mut warnings);
+            RepoOperation {
+                kind: OperationKind::Rebase,
+                current_step: None,
+                total_steps: None,
+                head_ref,
+                incoming_ref: None,
+                conflicted_paths,
+                conflicted_total,
+                available: vec![OperationAction::Abort],
+                warnings,
+            }
+        }
+    }
 }
 
 /// Which operation `repo`'s worktree is parked in, and nothing else about it.
@@ -294,6 +379,7 @@ fn classify<'a>(
                     OperationKind::RebaseApply
                 }
             }
+            WAYLODE_REBASE_STATE_FILE => OperationKind::Rebase,
             "MERGE_HEAD" => OperationKind::Merge,
             // `SQUASH_MSG` outlives a squash that was committed with `-m` or
             // that staged nothing. It is a parked squash only while the index
@@ -781,10 +867,10 @@ pub fn action_argv(kind: OperationKind, action: OperationAction) -> Vec<&'static
 pub fn run_action_with<J, V>(
     repo_path: &str,
     action: OperationAction,
-    judge: J,
-) -> Result<(V, String), CommandError>
+    mut judge: J,
+) -> Result<(Vec<V>, String), CommandError>
 where
-    J: FnOnce(&[&str]) -> Result<V, CommandError>,
+    J: FnMut(&[&str]) -> Result<V, CommandError>,
 {
     let repo = validate_repo(repo_path)?;
     let lock = repo_mutation_lock(&repo);
@@ -829,20 +915,23 @@ where
         .into());
     }
 
+    // If this is a Waylode-managed interactive rebase (state file present and
+    // no native rebase-merge/rebase-apply ahead of it), drive the persisted
+    // sequencer with per-step policy gating.
+    let paths = resolve_control_paths(&repo)?;
+    if !paths[IDX_REBASE_MERGE].exists()
+        && !paths[IDX_REBASE_APPLY].exists()
+        && paths[IDX_WAYLODE_REBASE].exists()
+    {
+        return run_waylode_rebase_action(&repo, &paths, action, &mut judge);
+    }
+
     let argv = action_argv(operation.kind, action);
     // Judged inside the lock, from the same rendering that runs below. A
     // refusal returns before anything is executed.
     let verdict = judge(&argv)?;
     if action == OperationAction::Continue {
-        // An external editor can `git add` a file that still contains markers:
-        // stage zero alone does not establish a finished resolution. Ask Git
-        // to check the staged changes, including its configured marker width.
-        // Disable ordinary whitespace checks: resolution integrity must not
-        // introduce a formatting policy into an existing repository.
-        git_text(&repo, &[
-            "-c", "core.whitespace=-blank-at-eol,-blank-at-eof,-space-before-tab,-indent-with-non-tab,-tab-in-indent,cr-at-eol",
-            "diff", "--cached", "--check", "--no-ext-diff", "--no-color",
-        ]).map_err(|error| error.wrap(|error| format!("Cannot continue: the staged integrity check failed. Review the staged changes. {error}")))?;
+        check_staged_integrity(&repo)?;
     }
     // argv[0] is the program name the gate judges; git itself takes the rest.
     let args: Vec<&str> = argv[1..].to_vec();
@@ -851,7 +940,328 @@ where
     // `git_command` pins GIT_EDITOR to `true`; without that this call would
     // hang until the command timeout. See git_cli::git_command.
     let output = git_text(&repo, &args)?;
-    Ok((verdict, output))
+    Ok((vec![verdict], output))
+}
+
+fn check_staged_integrity(repo: &Path) -> Result<(), CommandError> {
+    // An external editor can `git add` a file that still contains markers:
+    // stage zero alone does not establish a finished resolution. Ask Git
+    // to check the staged changes, including its configured marker width.
+    // Disable ordinary whitespace checks: resolution integrity must not
+    // introduce a formatting policy into an existing repository.
+    git_text(
+        repo,
+        &[
+            "-c",
+            "core.whitespace=-blank-at-eol,-blank-at-eof,-space-before-tab,-indent-with-non-tab,-tab-in-indent,cr-at-eol",
+            "diff",
+            "--cached",
+            "--check",
+            "--no-ext-diff",
+            "--no-color",
+        ],
+    )
+    .map(|_| ())
+    .map_err(|error| {
+        error.wrap(|error| {
+            format!("Cannot continue: the staged integrity check failed. Review the staged changes. {error}")
+        })
+    })
+}
+
+fn rebase_amend_argv(message: &str) -> Vec<String> {
+    if message.is_empty() {
+        vec![
+            "git".into(),
+            "commit".into(),
+            "--amend".into(),
+            "--no-edit".into(),
+        ]
+    } else {
+        vec![
+            "git".into(),
+            "commit".into(),
+            "-m".into(),
+            message.into(),
+            "--amend".into(),
+        ]
+    }
+}
+
+/// Plans all mutating git commands for replaying `remaining_steps` and finishing
+/// (or rolling back) a Waylode-managed rebase, so every step is policy-gated
+/// before any git command executes.
+fn plan_remaining_rebase_commands(
+    repo: &Path,
+    steps: &[RebaseStep],
+    original_branch: Option<&str>,
+    original_head: &str,
+    mut current_head_msg: Option<String>,
+) -> Result<Vec<Vec<String>>, CommandError> {
+    let mut planned: Vec<Vec<String>> = Vec::new();
+    for step in steps {
+        match &step.action {
+            RebaseActionKind::Pick | RebaseActionKind::Reword(_) => {
+                planned.push(vec![
+                    "git".into(),
+                    "cherry-pick".into(),
+                    step.commit_id.clone(),
+                ]);
+            }
+            RebaseActionKind::Squash | RebaseActionKind::Fixup => {
+                planned.push(vec![
+                    "git".into(),
+                    "cherry-pick".into(),
+                    "-n".into(),
+                    step.commit_id.clone(),
+                ]);
+            }
+            RebaseActionKind::Drop => {}
+        }
+        match &step.action {
+            RebaseActionKind::Pick => {
+                current_head_msg = Some(git_text(
+                    repo,
+                    &["log", "-1", "--format=%B", &step.commit_id],
+                )?);
+            }
+            RebaseActionKind::Squash => {
+                let step_msg = git_text(repo, &["log", "-1", "--format=%B", &step.commit_id])?;
+                let combined =
+                    combine_squash_messages(current_head_msg.as_deref().unwrap_or(""), &step_msg);
+                current_head_msg = Some(combined.clone());
+                planned.push(rebase_amend_argv(&combined));
+            }
+            RebaseActionKind::Fixup => {
+                planned.push(rebase_amend_argv(""));
+            }
+            RebaseActionKind::Reword(new_msg) => {
+                let original = git_text(repo, &["log", "-1", "--format=%B", &step.commit_id])?;
+                let message = reworded_message(&original, new_msg);
+                current_head_msg = Some(message.clone());
+                planned.push(rebase_amend_argv(&message));
+            }
+            RebaseActionKind::Drop => {}
+        }
+    }
+
+    if let Some(branch) = original_branch {
+        planned.push(vec![
+            "git".into(),
+            "branch".into(),
+            "-f".into(),
+            branch.into(),
+            "HEAD".into(),
+        ]);
+        planned.push(vec!["git".into(), "checkout".into(), branch.into()]);
+    } else {
+        let _ = original_head;
+    }
+
+    Ok(planned)
+}
+
+fn run_waylode_rebase_action<J, V>(
+    repo: &Path,
+    paths: &[PathBuf],
+    action: OperationAction,
+    judge: &mut J,
+) -> Result<(Vec<V>, String), CommandError>
+where
+    J: FnMut(&[&str]) -> Result<V, CommandError>,
+{
+    let cherry_pick_head_exists = paths[IDX_CHERRY_PICK_HEAD].exists();
+    let state = match read_waylode_rebase_state(repo) {
+        Ok(Some(state)) => state,
+        Ok(None) | Err(_) => {
+            // Corrupt or missing state file: only Abort is allowed.
+            let mut verdicts = Vec::new();
+            if cherry_pick_head_exists {
+                let argv = ["git", "cherry-pick", "--abort"];
+                verdicts.push(judge(&argv)?);
+                let _ = git_text(repo, &argv[1..]);
+            }
+            remove_waylode_rebase_state(repo)?;
+            return Ok((verdicts, "Cleaned up stale rebase state.".into()));
+        }
+    };
+
+    let restore_target = state
+        .original_branch
+        .clone()
+        .unwrap_or_else(|| state.original_head.clone());
+
+    match action {
+        OperationAction::Abort => {
+            let mut planned: Vec<Vec<String>> = Vec::new();
+            if cherry_pick_head_exists {
+                planned.push(vec!["git".into(), "cherry-pick".into(), "--abort".into()]);
+            }
+            planned.push(vec![
+                "git".into(),
+                "checkout".into(),
+                "-f".into(),
+                restore_target.clone(),
+            ]);
+            let mut verdicts = Vec::with_capacity(planned.len());
+            for cmd in &planned {
+                let refs: Vec<&str> = cmd.iter().map(String::as_str).collect();
+                verdicts.push(judge(&refs)?);
+            }
+            if cherry_pick_head_exists {
+                let _ = git_text(repo, &["cherry-pick", "--abort"]);
+            }
+            git_text(repo, &["checkout", "-f", &restore_target])?;
+            remove_waylode_rebase_state(repo)?;
+            Ok((
+                verdicts,
+                format!("Aborted rebase and restored '{restore_target}'."),
+            ))
+        }
+        OperationAction::Skip => {
+            let mut planned: Vec<Vec<String>> = Vec::new();
+            if cherry_pick_head_exists {
+                planned.push(vec!["git".into(), "cherry-pick".into(), "--abort".into()]);
+            } else {
+                planned.push(vec![
+                    "git".into(),
+                    "reset".into(),
+                    "--hard".into(),
+                    "HEAD".into(),
+                ]);
+            }
+            let head_msg = git_text(repo, &["log", "-1", "--format=%B", "HEAD"]).ok();
+            planned.extend(plan_remaining_rebase_commands(
+                repo,
+                &state.remaining_steps,
+                state.original_branch.as_deref(),
+                &state.original_head,
+                head_msg,
+            )?);
+            let mut verdicts = Vec::with_capacity(planned.len());
+            for cmd in &planned {
+                let refs: Vec<&str> = cmd.iter().map(String::as_str).collect();
+                verdicts.push(judge(&refs)?);
+            }
+
+            if cherry_pick_head_exists {
+                git_text(repo, &["cherry-pick", "--abort"])?;
+            } else {
+                git_text(repo, &["reset", "--hard", "HEAD"])?;
+            }
+
+            if GitWriter::run_rebase_steps(
+                repo,
+                state.original_branch.as_deref(),
+                &state.original_head,
+                &state.onto_commit,
+                state.total_steps,
+                state.completed_steps + 1,
+                &state.remaining_steps,
+            )? {
+                GitWriter::finalize_rebase_branch(
+                    repo,
+                    state.original_branch.as_deref(),
+                    &state.original_head,
+                )?;
+                Ok((verdicts, "Skipped step and completed rebase.".into()))
+            } else {
+                Ok((
+                    verdicts,
+                    "Skipped step; rebase paused on next conflict.".into(),
+                ))
+            }
+        }
+        OperationAction::Continue => {
+            check_staged_integrity(repo)?;
+            let mut planned: Vec<Vec<String>> = Vec::new();
+            let next_head_msg: Option<String> = match &state.current_step.action {
+                RebaseActionKind::Pick => {
+                    planned.push(vec![
+                        "git".into(),
+                        "cherry-pick".into(),
+                        "--continue".into(),
+                        "--no-edit".into(),
+                    ]);
+                    git_text(
+                        repo,
+                        &["log", "-1", "--format=%B", &state.current_step.commit_id],
+                    )
+                    .ok()
+                }
+                RebaseActionKind::Reword(new_msg) => {
+                    planned.push(vec![
+                        "git".into(),
+                        "cherry-pick".into(),
+                        "--continue".into(),
+                        "--no-edit".into(),
+                    ]);
+                    let original = git_text(
+                        repo,
+                        &["log", "-1", "--format=%B", &state.current_step.commit_id],
+                    )?;
+                    let message = reworded_message(&original, new_msg);
+                    planned.push(rebase_amend_argv(&message));
+                    Some(message)
+                }
+                RebaseActionKind::Squash => {
+                    let head_msg = git_text(repo, &["log", "-1", "--format=%B", "HEAD"])?;
+                    let step_msg = git_text(
+                        repo,
+                        &["log", "-1", "--format=%B", &state.current_step.commit_id],
+                    )?;
+                    let combined = combine_squash_messages(&head_msg, &step_msg);
+                    planned.push(rebase_amend_argv(&combined));
+                    Some(combined)
+                }
+                RebaseActionKind::Fixup => {
+                    planned.push(rebase_amend_argv(""));
+                    git_text(repo, &["log", "-1", "--format=%B", "HEAD"]).ok()
+                }
+                RebaseActionKind::Drop => {
+                    git_text(repo, &["log", "-1", "--format=%B", "HEAD"]).ok()
+                }
+            };
+
+            planned.extend(plan_remaining_rebase_commands(
+                repo,
+                &state.remaining_steps,
+                state.original_branch.as_deref(),
+                &state.original_head,
+                next_head_msg,
+            )?);
+
+            let mut verdicts = Vec::with_capacity(planned.len());
+            for cmd in &planned {
+                let refs: Vec<&str> = cmd.iter().map(String::as_str).collect();
+                verdicts.push(judge(&refs)?);
+            }
+
+            GitWriter::complete_parked_rebase_step(repo, &state.current_step)?;
+
+            if GitWriter::run_rebase_steps(
+                repo,
+                state.original_branch.as_deref(),
+                &state.original_head,
+                &state.onto_commit,
+                state.total_steps,
+                state.completed_steps + 1,
+                &state.remaining_steps,
+            )? {
+                GitWriter::finalize_rebase_branch(
+                    repo,
+                    state.original_branch.as_deref(),
+                    &state.original_head,
+                )?;
+                Ok((verdicts, "Rebase completed.".into()))
+            } else {
+                Ok((
+                    verdicts,
+                    "Continued rebase; paused on next conflict.".into(),
+                ))
+            }
+        }
+    }
 }
 
 #[cfg(test)]
@@ -867,6 +1277,7 @@ mod tests {
         // progress — a silent wrong answer. This makes that a test failure.
         assert_eq!(PROBE_ORDER[IDX_REBASE_MERGE], "rebase-merge");
         assert_eq!(PROBE_ORDER[IDX_REBASE_APPLY], "rebase-apply");
+        assert_eq!(PROBE_ORDER[IDX_WAYLODE_REBASE], WAYLODE_REBASE_STATE_FILE);
         assert_eq!(PROBE_ORDER[IDX_MERGE_HEAD], "MERGE_HEAD");
         assert_eq!(PROBE_ORDER[IDX_SQUASH_MSG], "SQUASH_MSG");
         assert_eq!(PROBE_ORDER[IDX_CHERRY_PICK_HEAD], "CHERRY_PICK_HEAD");
@@ -1498,6 +1909,299 @@ mod tests {
         assert!(
             warnings[0].contains("cannot read the checked-out branch"),
             "{warnings:?}"
+        );
+    }
+
+    fn setup_conflicting_rebase_repo() -> (tempfile::TempDir, String, String, String, String) {
+        use crate::test_support::{git_in, git_repo};
+        let dir = git_repo();
+        let repo = dir.path();
+        std::fs::write(repo.join("shared.txt"), "base\n").unwrap();
+        git_in(repo, &["add", "shared.txt"]);
+        git_in(repo, &["commit", "-qm", "base"]);
+        let base = git_text(repo, &["rev-parse", "HEAD"])
+            .unwrap()
+            .trim()
+            .to_string();
+
+        std::fs::write(repo.join("shared.txt"), "commit 1\n").unwrap();
+        git_in(repo, &["add", "shared.txt"]);
+        git_in(repo, &["commit", "-qm", "commit 1"]);
+        let c1 = git_text(repo, &["rev-parse", "HEAD"])
+            .unwrap()
+            .trim()
+            .to_string();
+
+        std::fs::write(repo.join("shared.txt"), "commit 2\n").unwrap();
+        git_in(repo, &["add", "shared.txt"]);
+        git_in(repo, &["commit", "-qm", "commit 2"]);
+        let c2 = git_text(repo, &["rev-parse", "HEAD"])
+            .unwrap()
+            .trim()
+            .to_string();
+
+        std::fs::write(repo.join("other.txt"), "commit 3\n").unwrap();
+        git_in(repo, &["add", "other.txt"]);
+        git_in(repo, &["commit", "-qm", "commit 3"]);
+        let c3 = git_text(repo, &["rev-parse", "HEAD"])
+            .unwrap()
+            .trim()
+            .to_string();
+
+        (dir, base, c1, c2, c3)
+    }
+
+    #[test]
+    fn waylode_rebase_conflict_persists_state_and_resumes_on_continue() {
+        let (dir, base, c1, c2, c3) = setup_conflicting_rebase_repo();
+        let repo = dir.path();
+        let repo_str = repo.to_str().unwrap();
+
+        // Reordering c2 before c1 causes a conflict on shared.txt at step 1 (c2).
+        let steps = vec![
+            RebaseStep {
+                commit_id: c2.clone(),
+                action: RebaseActionKind::Pick,
+            },
+            RebaseStep {
+                commit_id: c1.clone(),
+                action: RebaseActionKind::Pick,
+            },
+            RebaseStep {
+                commit_id: c3.clone(),
+                action: RebaseActionKind::Pick,
+            },
+        ];
+
+        GitWriter::execute_rebase_sequence(repo_str, &base, &steps)
+            .expect("conflicting rebase should park instead of aborting");
+
+        let state_file = crate::engine::git_writer::waylode_rebase_state_path(repo).unwrap();
+        assert!(state_file.exists(), "waylode-rebase-state.json must exist");
+
+        let parked = detect(repo)
+            .unwrap()
+            .expect("detect must report parked rebase");
+        assert_eq!(parked.kind, OperationKind::Rebase);
+        assert_eq!(parked.current_step, Some(1));
+        assert_eq!(parked.total_steps, Some(3));
+        assert_eq!(parked.head_ref.as_deref(), Some("main"));
+        assert!(parked.has_conflicts());
+        assert!(!parked.allows(OperationAction::Continue));
+        assert!(parked.allows(OperationAction::Skip));
+        assert!(parked.allows(OperationAction::Abort));
+
+        // Resolve conflict on step 1 and stage.
+        std::fs::write(repo.join("shared.txt"), "resolved c2\n").unwrap();
+        crate::test_support::git_in(repo, &["add", "shared.txt"]);
+
+        let ready = detect(repo).unwrap().unwrap();
+        assert!(!ready.has_conflicts());
+        assert!(ready.allows(OperationAction::Continue));
+
+        let mut judged: Vec<Vec<String>> = Vec::new();
+        let (_verdicts, _msg) = run_action_with(repo_str, OperationAction::Continue, |argv| {
+            judged.push(argv.iter().map(|s| s.to_string()).collect());
+            Ok(())
+        })
+        .expect("continue should advance");
+        assert!(
+            judged
+                .iter()
+                .any(|cmd| cmd.get(1).map(String::as_str) == Some("cherry-pick")),
+            "continue must gate cherry-pick commands: {judged:?}"
+        );
+
+        // Step 2 (c1) will also conflict on shared.txt — resolve and continue again.
+        let parked2 = detect(repo)
+            .unwrap()
+            .expect("second conflict should re-park");
+        assert_eq!(parked2.current_step, Some(2));
+        assert_eq!(parked2.total_steps, Some(3));
+        std::fs::write(repo.join("shared.txt"), "resolved c2+c1\n").unwrap();
+        crate::test_support::git_in(repo, &["add", "shared.txt"]);
+
+        run_action_with(repo_str, OperationAction::Continue, |_| Ok(()))
+            .expect("final continue should complete rebase");
+
+        assert!(
+            !state_file.exists(),
+            "state file must be removed on completion"
+        );
+        assert!(
+            detect(repo).unwrap().is_none(),
+            "repo must be idle after completion"
+        );
+        let branch = git_text(repo, &["symbolic-ref", "--short", "HEAD"]).unwrap();
+        assert_eq!(branch.trim(), "main");
+        assert!(
+            repo.join("other.txt").exists(),
+            "step 3 (c3) must be applied"
+        );
+    }
+
+    #[test]
+    fn waylode_rebase_conflict_skip_and_abort() {
+        // Test Skip
+        let (dir, base, c1, c2, c3) = setup_conflicting_rebase_repo();
+        let repo = dir.path();
+        let repo_str = repo.to_str().unwrap();
+        let steps = vec![
+            RebaseStep {
+                commit_id: c2.clone(),
+                action: RebaseActionKind::Pick,
+            },
+            RebaseStep {
+                commit_id: c1.clone(),
+                action: RebaseActionKind::Pick,
+            },
+            RebaseStep {
+                commit_id: c3.clone(),
+                action: RebaseActionKind::Pick,
+            },
+        ];
+        GitWriter::execute_rebase_sequence(repo_str, &base, &steps).unwrap();
+        // Skipping c2 lets c1 and c3 apply cleanly onto base!
+        run_action_with(repo_str, OperationAction::Skip, |_| Ok(()))
+            .expect("skip should drop conflicting step and replay remaining steps");
+        assert!(detect(repo).unwrap().is_none());
+        assert_eq!(
+            std::fs::read_to_string(repo.join("shared.txt")).unwrap(),
+            "commit 1\n"
+        );
+        assert!(repo.join("other.txt").exists());
+
+        // Test Abort
+        let (dir2, base2, c1_2, c2_2, c3_2) = setup_conflicting_rebase_repo();
+        let repo2 = dir2.path();
+        let repo2_str = repo2.to_str().unwrap();
+        let orig_head = git_text(repo2, &["rev-parse", "HEAD"])
+            .unwrap()
+            .trim()
+            .to_string();
+        let steps2 = vec![
+            RebaseStep {
+                commit_id: c2_2,
+                action: RebaseActionKind::Pick,
+            },
+            RebaseStep {
+                commit_id: c1_2,
+                action: RebaseActionKind::Pick,
+            },
+            RebaseStep {
+                commit_id: c3_2,
+                action: RebaseActionKind::Pick,
+            },
+        ];
+        GitWriter::execute_rebase_sequence(repo2_str, &base2, &steps2).unwrap();
+        run_action_with(repo2_str, OperationAction::Abort, |_| Ok(()))
+            .expect("abort should unwind rebase");
+        assert!(detect(repo2).unwrap().is_none());
+        assert_eq!(
+            git_text(repo2, &["rev-parse", "HEAD"]).unwrap().trim(),
+            orig_head
+        );
+        assert_eq!(
+            git_text(repo2, &["symbolic-ref", "--short", "HEAD"])
+                .unwrap()
+                .trim(),
+            "main"
+        );
+    }
+
+    #[test]
+    fn waylode_rebase_stale_state_warns_and_offers_abort_only() {
+        let (dir, base, c1, c2, c3) = setup_conflicting_rebase_repo();
+        let repo = dir.path();
+        let repo_str = repo.to_str().unwrap();
+        let orig_head = git_text(repo, &["rev-parse", "HEAD"])
+            .unwrap()
+            .trim()
+            .to_string();
+        let steps = vec![
+            RebaseStep {
+                commit_id: c2,
+                action: RebaseActionKind::Pick,
+            },
+            RebaseStep {
+                commit_id: c1,
+                action: RebaseActionKind::Pick,
+            },
+            RebaseStep {
+                commit_id: c3,
+                action: RebaseActionKind::Pick,
+            },
+        ];
+        GitWriter::execute_rebase_sequence(repo_str, &base, &steps).unwrap();
+
+        // Simulate user externally clearing CHERRY_PICK_HEAD via terminal.
+        crate::test_support::git_in(repo, &["cherry-pick", "--abort"]);
+
+        let stale = detect(repo)
+            .unwrap()
+            .expect("stale waylode rebase state must still be detected");
+        assert_eq!(stale.kind, OperationKind::Rebase);
+        assert_eq!(stale.available, vec![OperationAction::Abort]);
+        assert!(
+            stale
+                .warnings
+                .iter()
+                .any(|w| w.to_lowercase().contains("stale")),
+            "expected stale-state warning, got: {:?}",
+            stale.warnings
+        );
+
+        // Safe abort cleans up the state file and restores original branch.
+        run_action_with(repo_str, OperationAction::Abort, |_| Ok(())).unwrap();
+        assert!(detect(repo).unwrap().is_none());
+        assert_eq!(
+            git_text(repo, &["rev-parse", "HEAD"]).unwrap().trim(),
+            orig_head
+        );
+    }
+
+    #[test]
+    fn waylode_rebase_state_is_isolated_per_linked_worktree() {
+        let (dir, base, c1, c2, c3) = setup_conflicting_rebase_repo();
+        let main_repo = dir.path();
+        let wt_parent = tempfile::tempdir().unwrap();
+        let wt_path = wt_parent.path().join("linked");
+        crate::test_support::git_in(
+            main_repo,
+            &[
+                "worktree",
+                "add",
+                "-q",
+                "-b",
+                "wt-branch",
+                wt_path.to_str().unwrap(),
+            ],
+        );
+        crate::test_support::trust_repo(&wt_path);
+
+        let steps = vec![
+            RebaseStep {
+                commit_id: c2,
+                action: RebaseActionKind::Pick,
+            },
+            RebaseStep {
+                commit_id: c1,
+                action: RebaseActionKind::Pick,
+            },
+            RebaseStep {
+                commit_id: c3,
+                action: RebaseActionKind::Pick,
+            },
+        ];
+        GitWriter::execute_rebase_sequence(wt_path.to_str().unwrap(), &base, &steps).unwrap();
+
+        assert!(
+            detect(&wt_path).unwrap().is_some(),
+            "linked worktree must see its own parked rebase"
+        );
+        assert!(
+            detect(main_repo).unwrap().is_none(),
+            "main worktree must NOT see linked worktree's rebase state"
         );
     }
 }

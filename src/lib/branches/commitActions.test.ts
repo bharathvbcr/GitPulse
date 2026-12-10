@@ -57,7 +57,7 @@ vi.mock("../stores/toastStore", () => ({
   },
 }));
 
-const { createBranchAt, resetKeepTo } = await import("./commitActions");
+const { createBranchAt, resetBranchTo, resetKeepTo } = await import("./commitActions");
 
 const OID = "a".repeat(40);
 const TARGET = "b".repeat(40);
@@ -171,5 +171,27 @@ describe("resetKeepTo", () => {
   it("never resets hard", async () => {
     await resetKeepTo(OID);
     expect(resetTo.mock.calls.every((call) => call[0] === "keep")).toBe(true);
+  });
+});
+
+describe("resetBranchTo", () => {
+  it("supports soft, mixed, keep, and hard modes", async () => {
+    for (const mode of ["soft", "mixed", "keep", "hard"] as const) {
+      resetTo.mockClear();
+      askConfirm.mockClear();
+      expect(await resetBranchTo(OID, mode, "HEAD@{1}")).toBe(true);
+      expect(resetTo).toHaveBeenCalledWith(mode, TARGET, { tabId: "tab-a", path: "/r/a" });
+      const confirm = askConfirm.mock.calls[0]![0] as { message: string; destructive: boolean };
+      expect(confirm.message).toContain(`git reset --${mode}`);
+    }
+  });
+
+  it("marks hard reset destructive even when no commits leave the branch", async () => {
+    preview = { ...preview, leaving: [], leaving_total: 0, unreachable_total: 0 };
+    expect(await resetBranchTo(OID, "hard")).toBe(true);
+    const confirm = askConfirm.mock.calls[0]![0] as { title: string; destructive: boolean; confirmLabel: string };
+    expect(confirm.destructive).toBe(true);
+    expect(confirm.title).toContain("Hard Reset");
+    expect(confirm.confirmLabel).toBe("Hard reset");
   });
 });

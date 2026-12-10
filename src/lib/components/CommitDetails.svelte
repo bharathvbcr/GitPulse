@@ -21,8 +21,12 @@
     Bug,
     GitBranchPlus,
     RotateCcw,
+    ChevronDown,
   } from "@lucide/svelte";
-  import { createBranchAt, resetKeepTo } from "../branches/commitActions";
+  import { createBranchAt, resetBranchTo, type ResetMode } from "../branches/commitActions";
+  import { LAYERS } from "../ui/layers";
+  import { portal } from "../dom/portal";
+  import { popover, popoverExit, type PopoverOptions } from "../ui/popover";
   import { historySelectionLabel, labelFor } from "../views/historyList";
   import {
     suspectsQuery,
@@ -390,6 +394,42 @@
   // The label comes from the separate one-commit verification the store runs
   // after the details land: the details themselves carry no verdict, so
   // `signature_check` is `undefined` while that runs and `null` if it failed.
+
+  const RESET_MODES: { mode: ResetMode; label: string; hint: string; danger?: boolean }[] = [
+    { mode: "soft", label: "Soft (--soft)", hint: "Keep index & working tree" },
+    { mode: "mixed", label: "Mixed (--mixed)", hint: "Reset index, keep working tree" },
+    { mode: "keep", label: "Keep (--keep)", hint: "Safe reset; preserves local changes" },
+    { mode: "hard", label: "Hard (--hard)", hint: "Discard all local changes", danger: true },
+  ];
+
+  let resetMenuOpen = $state(false);
+  let resetTriggerEl = $state<HTMLButtonElement | undefined>(undefined);
+  let resetMenuPos = $state({ x: 0, y: 0 });
+
+  const resetMenuPopover: PopoverOptions = {
+    onDismiss: () => {
+      resetMenuOpen = false;
+    },
+  };
+
+  function toggleResetMenu() {
+    if (resetMenuOpen) {
+      resetMenuOpen = false;
+      return;
+    }
+    const rect = resetTriggerEl?.getBoundingClientRect();
+    const width = 232;
+    const x = rect ? Math.max(8, Math.min(rect.right - width, window.innerWidth - width - 8)) : 16;
+    const y = rect ? Math.min(rect.bottom + 4, window.innerHeight - 180) : 16;
+    resetMenuPos = { x, y };
+    resetMenuOpen = true;
+  }
+
+  function handleResetMode(mode: ResetMode) {
+    resetMenuOpen = false;
+    if (!selectedCommit) return;
+    void resetBranchTo(selectedCommit.id, mode, actionLabel);
+  }
 </script>
 
 {#if selectedCommit}
@@ -498,13 +538,17 @@
           <GitBranchPlus size={13} /> Branch
         </button>
         <button
+          bind:this={resetTriggerEl}
           type="button"
           class="flex items-center gap-1 rounded px-1 py-0.5 text-textMuted hover:bg-surfaceHover hover:text-danger"
-          onclick={() => void resetKeepTo(selectedCommit.id, actionLabel)}
-          title="Reset the current branch here (keeps local changes)… — previews which commits would leave the branch first"
+          onclick={toggleResetMenu}
+          title="Reset the current branch to this commit (choose soft, mixed, keep, or hard)"
           aria-label="Reset the current branch to this commit"
+          aria-haspopup="menu"
+          aria-expanded={resetMenuOpen}
+          data-testid="commit-reset-menu-btn"
         >
-          <RotateCcw size={13} /> Reset
+          <RotateCcw size={13} /> Reset <ChevronDown size={11} />
         </button>
         <button
           type="button"
@@ -688,5 +732,35 @@
         {/if}
       </div>
     </div>
+  </div>
+{/if}
+
+{#if resetMenuOpen && selectedCommit}
+  <div
+    use:portal={"body"}
+    use:popover={resetMenuPopover}
+    out:popoverExit
+    class="fixed min-w-56 gp-menu gp-pop text-xs text-textPrimary focus:outline-hidden shadow-float"
+    style="left: {resetMenuPos.x}px; top: {resetMenuPos.y}px; z-index: {LAYERS.MENU};"
+    role="menu"
+    aria-label="Reset branch mode"
+    aria-orientation="vertical"
+    data-testid="commit-reset-menu"
+  >
+    {#each RESET_MODES as opt (opt.mode)}
+      {#if opt.danger}
+        <div class="gp-menu-sep" role="separator"></div>
+      {/if}
+      <button
+        type="button"
+        role="menuitem"
+        class="gp-menu-item flex-col! items-start! gap-0.5! {opt.danger ? 'text-danger!' : ''}"
+        data-testid="commit-reset-mode-{opt.mode}"
+        onclick={() => handleResetMode(opt.mode)}
+      >
+        <span class="font-medium">{opt.label}</span>
+        <span class="text-micro {opt.danger ? 'text-danger/80' : 'text-textMuted'}">{opt.hint}</span>
+      </button>
+    {/each}
   </div>
 {/if}

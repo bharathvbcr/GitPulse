@@ -277,6 +277,7 @@
     History,
     MessageSquare,
     MessageSquarePlus,
+    MoreHorizontal,
     AlertTriangle,
     Palette,
     PanelLeftOpen,
@@ -298,6 +299,9 @@
   import Checkbox from "./Checkbox.svelte";
   import Skeleton from "./Skeleton.svelte";
   import { LAYERS } from "../ui/layers";
+  import { portal } from "../dom/portal";
+  import { popover, popoverExit, type PopoverOptions } from "../ui/popover";
+  import { askConfirm } from "../stores/modalStore";
   import { describeFailure } from "../ui/copy/describeFailure";
   import LanguageLogo from "./LanguageLogo.svelte";
   import VirtualList from "./VirtualList.svelte";
@@ -2087,6 +2091,88 @@
     selectedLines = new Set();
   }
 
+  let hunkMenuState = $state<{ hunkIndex: number; x: number; y: number } | null>(null);
+  let selectionMenuState = $state<{ x: number; y: number } | null>(null);
+
+  const hunkMenuPopover: PopoverOptions = {
+    onDismiss: () => {
+      hunkMenuState = null;
+    },
+  };
+
+  const selectionMenuPopover: PopoverOptions = {
+    onDismiss: () => {
+      selectionMenuState = null;
+    },
+  };
+
+  function openHunkMenu(e: MouseEvent, hunkIndex: number) {
+    e.stopPropagation();
+    if (hunkMenuState?.hunkIndex === hunkIndex) {
+      hunkMenuState = null;
+      return;
+    }
+    const rect = (e.currentTarget as HTMLElement | null)?.getBoundingClientRect();
+    const width = 168;
+    const x = rect ? Math.max(8, Math.min(rect.right - width, window.innerWidth - width - 8)) : e.clientX;
+    const y = rect ? Math.min(rect.bottom + 4, window.innerHeight - 72) : e.clientY;
+    hunkMenuState = { hunkIndex, x, y };
+  }
+
+  function openSelectionMenu(e: MouseEvent) {
+    e.stopPropagation();
+    if (selectionMenuState) {
+      selectionMenuState = null;
+      return;
+    }
+    const rect = (e.currentTarget as HTMLElement | null)?.getBoundingClientRect();
+    const width = 180;
+    const x = rect ? Math.max(8, Math.min(rect.right - width, window.innerWidth - width - 8)) : e.clientX;
+    const y = rect ? Math.max(8, rect.top - 48) : e.clientY;
+    selectionMenuState = { x, y };
+  }
+
+  async function discardHunk(hunkIndex: number) {
+    hunkMenuState = null;
+    const path = $repoStore.selectedFilePath;
+    if (stagingBlocked || !path || isStaged) return;
+    const patch = buildFilePatchForHunk(lines, path, hunkIndex);
+    if (!patch) return;
+    const target = repoStore.captureTarget();
+    const confirmed = await askConfirm({
+      title: "Discard hunk",
+      message: `Discard this hunk from "${path}"? This cannot be undone.`,
+      confirmLabel: "Discard hunk",
+      destructive: true,
+    });
+    if (!confirmed) return;
+    const outcome = await repoStore.discardSelectivePatch(patch, target);
+    if (!reportFailure(outcome, "Couldn't discard the hunk")) return;
+    selectedLines = new Set();
+    toastStore.success("Discarded hunk");
+  }
+
+  async function discardSelected() {
+    selectionMenuState = null;
+    const path = $repoStore.selectedFilePath;
+    if (stagingBlocked || !path || isStaged || selectedLines.size === 0) return;
+    const count = selectedLines.size;
+    const patch = buildFilePatchFromLines(lines, path, selectedLines);
+    if (!patch) return;
+    const target = repoStore.captureTarget();
+    const confirmed = await askConfirm({
+      title: "Discard selected lines",
+      message: `Discard ${count} selected line${count === 1 ? "" : "s"} from "${path}"? This cannot be undone.`,
+      confirmLabel: "Discard selected",
+      destructive: true,
+    });
+    if (!confirmed) return;
+    const outcome = await repoStore.discardSelectivePatch(patch, target);
+    if (!reportFailure(outcome, "Couldn't discard the selected lines")) return;
+    selectedLines = new Set();
+    toastStore.success(`Discarded ${count} selected line${count === 1 ? "" : "s"}`);
+  }
+
   async function copyPatch(): Promise<void> {
     const text = $repoStore.selectedDiff;
     if (!text) return;
@@ -3242,12 +3328,78 @@
               <Check size={12} />
               <span>Stage selected ({selectedLines.size})</span>
             </button>
+            <button
+              type="button"
+              onclick={openSelectionMenu}
+              class="gp-btn"
+              data-size="sm"
+              disabled={stagingBlocked}
+              title={stagingBlockedReason || "More selection actions"}
+              aria-label="More selection actions"
+              aria-haspopup="menu"
+              aria-expanded={selectionMenuState !== null}
+              data-testid="diff-selection-more-btn"
+            >
+              <MoreHorizontal size={12} />
+              <span>More</span>
+            </button>
           {/if}
         {/if}
       </div>
     </div>
   {/if}
 </div>
+
+{#if hunkMenuState}
+  {@const activeHunk = hunkMenuState.hunkIndex}
+  <div
+    use:portal={"body"}
+    use:popover={hunkMenuPopover}
+    out:popoverExit
+    class="fixed min-w-40 gp-menu gp-pop text-xs text-textPrimary focus:outline-hidden shadow-float"
+    style="left: {hunkMenuState.x}px; top: {hunkMenuState.y}px; z-index: {LAYERS.MENU};"
+    role="menu"
+    aria-label="More hunk actions"
+    aria-orientation="vertical"
+    data-testid="diff-hunk-more-menu"
+  >
+    <button
+      type="button"
+      role="menuitem"
+      class="gp-menu-item text-danger!"
+      data-testid="diff-discard-hunk-btn"
+      onclick={() => void discardHunk(activeHunk)}
+    >
+      <Trash2 size={12} class="shrink-0" />
+      <span>Discard hunk</span>
+    </button>
+  </div>
+{/if}
+
+{#if selectionMenuState}
+  <div
+    use:portal={"body"}
+    use:popover={selectionMenuPopover}
+    out:popoverExit
+    class="fixed min-w-44 gp-menu gp-pop text-xs text-textPrimary focus:outline-hidden shadow-float"
+    style="left: {selectionMenuState.x}px; top: {selectionMenuState.y}px; z-index: {LAYERS.MENU};"
+    role="menu"
+    aria-label="More selection actions"
+    aria-orientation="vertical"
+    data-testid="diff-selection-more-menu"
+  >
+    <button
+      type="button"
+      role="menuitem"
+      class="gp-menu-item text-danger!"
+      data-testid="diff-discard-selected-btn"
+      onclick={() => void discardSelected()}
+    >
+      <Trash2 size={12} class="shrink-0" />
+      <span>Discard selected</span>
+    </button>
+  </div>
+{/if}
 
 <!-- ---------------------------------------------------------------------- -->
 <!-- Row snippets                                                            -->
@@ -3410,15 +3562,33 @@
           {/if}
         {/if}
         {#if isWorkingTreeFile}
-          <button
-            onclick={() => stageHunk(index)}
-            disabled={stagingBlocked}
-            title={stagingBlockedReason}
-            class="gp-btn ml-auto shrink-0 px-2! font-sans text-micro" data-size="sm"
-            data-variant="ghost"
-          >
-            {isStaged ? "Unstage hunk" : "Stage hunk"}
-          </button>
+          <span class="ml-auto flex shrink-0 items-center gap-1">
+            <button
+              onclick={() => stageHunk(index)}
+              disabled={stagingBlocked}
+              title={stagingBlockedReason}
+              class="gp-btn shrink-0 px-2! font-sans text-micro" data-size="sm"
+              data-variant="ghost"
+            >
+              {isStaged ? "Unstage hunk" : "Stage hunk"}
+            </button>
+            {#if !isStaged}
+              <button
+                type="button"
+                onclick={(e) => openHunkMenu(e, index)}
+                disabled={stagingBlocked}
+                title={stagingBlockedReason || "More hunk actions"}
+                aria-label="More hunk actions"
+                aria-haspopup="menu"
+                aria-expanded={hunkMenuState?.hunkIndex === index}
+                data-testid="diff-hunk-more-btn"
+                class="gp-btn shrink-0 px-1.5! font-sans text-micro" data-size="sm"
+                data-variant="ghost"
+              >
+                <MoreHorizontal size={12} />
+              </button>
+            {/if}
+          </span>
         {/if}
       </span>
     {:else if line.type === "meta" && line.content.startsWith("diff --git ")}
@@ -3621,15 +3791,33 @@
           {/if}
         {/if}
         {#if isWorkingTreeFile}
-          <button
-            onclick={() => stageHunk(row.index)}
-            disabled={stagingBlocked}
-            title={stagingBlockedReason}
-            class="gp-btn ml-auto shrink-0 px-2! font-sans text-micro" data-size="sm"
-            data-variant="ghost"
-          >
-            {isStaged ? "Unstage hunk" : "Stage hunk"}
-          </button>
+          <span class="ml-auto flex shrink-0 items-center gap-1">
+            <button
+              onclick={() => stageHunk(row.index)}
+              disabled={stagingBlocked}
+              title={stagingBlockedReason}
+              class="gp-btn shrink-0 px-2! font-sans text-micro" data-size="sm"
+              data-variant="ghost"
+            >
+              {isStaged ? "Unstage hunk" : "Stage hunk"}
+            </button>
+            {#if !isStaged}
+              <button
+                type="button"
+                onclick={(e) => openHunkMenu(e, row.index)}
+                disabled={stagingBlocked}
+                title={stagingBlockedReason || "More hunk actions"}
+                aria-label="More hunk actions"
+                aria-haspopup="menu"
+                aria-expanded={hunkMenuState?.hunkIndex === row.index}
+                data-testid="diff-hunk-more-btn"
+                class="gp-btn shrink-0 px-1.5! font-sans text-micro" data-size="sm"
+                data-variant="ghost"
+              >
+                <MoreHorizontal size={12} />
+              </button>
+            {/if}
+          </span>
         {/if}
       {:else if row.line.type === "binary"}
         <span class="shrink-0 rounded-sm bg-warn/20 px-1 font-sans text-micro">Binary</span>

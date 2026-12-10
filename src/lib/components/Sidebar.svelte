@@ -95,12 +95,15 @@
     GitBranch,
     GitGraph,
     Minus,
+    MoreHorizontal,
     PanelLeftClose,
     PanelLeftOpen,
     Pin,
     PinOff,
     Plus,
     Search,
+    Trash2,
+    UploadCloud,
   } from "@lucide/svelte";
   import ScrollCue from "./ScrollCue.svelte";
   import { interfaceStore } from "../stores/interfaceStore";
@@ -110,7 +113,11 @@
   import { slideDocked } from "../sidebar/dockedSlide";
   import { panelModes } from "../ui/panelMode";
   import { floatingPanelDismiss } from "../ui/panelDismiss";
-  import { popover, type PopoverOptions } from "../ui/popover";
+  import { popover, popoverExit, type PopoverOptions } from "../ui/popover";
+  import { portal } from "../dom/portal";
+  import { askConfirm } from "../stores/modalStore";
+  import { reportFailure } from "../stores/mutationOutcome";
+  import { toastStore } from "../stores/toastStore";
   import { springEasing } from "../ui/transitions";
 
   /* --- Mode, collapse and the slide ------------------------------------------ */
@@ -233,6 +240,85 @@
   const CHANGE_ROW_HEIGHT = 30;
   const MAX_LIST_ROWS = 14;
   const listHeight = (count: number) => Math.min(count, MAX_LIST_ROWS) * CHANGE_ROW_HEIGHT;
+
+  /* --- Secondary action popovers (Git actions + unstaged row overflow) ---- */
+
+  let gitActionsOpen = $state(false);
+  let gitActionsTriggerEl = $state<HTMLButtonElement | undefined>(undefined);
+  let gitActionsPos = $state({ x: 0, y: 0 });
+  const gitActionsPopover: PopoverOptions = {
+    onDismiss: () => {
+      gitActionsOpen = false;
+    },
+  };
+
+  function toggleGitActionsMenu() {
+    if (gitActionsOpen) {
+      gitActionsOpen = false;
+      return;
+    }
+    const rect = gitActionsTriggerEl?.getBoundingClientRect();
+    const width = 224;
+    const x = rect ? Math.max(8, Math.min(rect.right - width, window.innerWidth - width - 8)) : 16;
+    const y = rect ? Math.min(rect.bottom + 4, window.innerHeight - 100) : 16;
+    gitActionsPos = { x, y };
+    gitActionsOpen = true;
+  }
+
+  async function handleForcePushWithLease() {
+    gitActionsOpen = false;
+    const branch = $repoStore.currentBranch;
+    const target = repoStore.captureTarget();
+    const confirmed = await askConfirm({
+      title: "Force push (with lease)",
+      message:
+        `Force push ${branch ? `branch "${branch}"` : "the current branch"} using --force-with-lease --force-if-includes?\n\n` +
+        "This rewrites the remote branch history if the remote matches your last fetched state.",
+      confirmLabel: "Force push",
+      destructive: true,
+    });
+    if (!confirmed) return;
+    const outcome = await repoStore.push(undefined, undefined, true, target);
+    if (!reportFailure(outcome, "Couldn't force push")) return;
+    toastStore.success(`Force pushed ${branch ?? "branch"} (with lease)`);
+  }
+
+  let unstagedMenuPath = $state<string | null>(null);
+  let unstagedMenuPos = $state({ x: 0, y: 0 });
+  const unstagedRowPopover: PopoverOptions = {
+    onDismiss: () => {
+      unstagedMenuPath = null;
+    },
+  };
+
+  function openUnstagedRowMenu(e: MouseEvent, path: string) {
+    e.stopPropagation();
+    if (unstagedMenuPath === path) {
+      unstagedMenuPath = null;
+      return;
+    }
+    const rect = (e.currentTarget as HTMLElement | null)?.getBoundingClientRect();
+    const width = 180;
+    const x = rect ? Math.max(8, Math.min(rect.right - width, window.innerWidth - width - 8)) : e.clientX;
+    const y = rect ? Math.min(rect.bottom + 4, window.innerHeight - 72) : e.clientY;
+    unstagedMenuPos = { x, y };
+    unstagedMenuPath = path;
+  }
+
+  async function handleDiscardUnstagedFile(path: string) {
+    unstagedMenuPath = null;
+    const target = repoStore.captureTarget();
+    const confirmed = await askConfirm({
+      title: "Discard file changes",
+      message: `Discard all unstaged changes in "${path}"? This cannot be undone.`,
+      confirmLabel: "Discard file",
+      destructive: true,
+    });
+    if (!confirmed) return;
+    const outcome = await repoStore.discardChanges(path, target);
+    if (!reportFailure(outcome, "Couldn't discard changes")) return;
+    toastStore.success(`Discarded changes in ${path}`);
+  }
 
   /* --- Persisted shell + section state ------------------------------------ */
 
@@ -609,6 +695,19 @@
                 default
               </span>
             {/if}
+            <button
+              bind:this={gitActionsTriggerEl}
+              type="button"
+              onclick={toggleGitActionsMenu}
+              class="p-1 rounded-md text-textMuted hover:bg-surfaceHover hover:text-textPrimary transition-colors"
+              title="Git actions"
+              aria-label="Git actions"
+              aria-haspopup="menu"
+              aria-expanded={gitActionsOpen}
+              data-testid="sidebar-git-actions-btn"
+            >
+              <MoreHorizontal size={13} />
+            </button>
           </div>
         </div>
 
@@ -913,6 +1012,18 @@
                         >
                           <Plus size={12} />
                         </button>
+                        <button
+                          type="button"
+                          onclick={(e) => openUnstagedRowMenu(e, f.path)}
+                          title="More file actions"
+                          aria-label="More file actions for {f.path}"
+                          aria-haspopup="menu"
+                          aria-expanded={unstagedMenuPath === f.path}
+                          data-testid="sidebar-unstaged-row-menu"
+                          class="p-0.5 rounded-full opacity-0 group-hover:opacity-100 focus-visible:opacity-100 {unstagedMenuPath === f.path ? 'opacity-100' : ''} hover:bg-background hover:text-textPrimary shrink-0"
+                        >
+                          <MoreHorizontal size={12} />
+                        </button>
                       </div>
                     </div>
                   {/if}
@@ -1145,4 +1256,55 @@
       {@render rail()}
     {/if}
   </aside>
+{/if}
+
+{#if gitActionsOpen}
+  <div
+    use:portal={"body"}
+    use:popover={gitActionsPopover}
+    out:popoverExit
+    class="fixed min-w-52 gp-menu gp-pop text-xs text-textPrimary focus:outline-hidden shadow-float"
+    style="left: {gitActionsPos.x}px; top: {gitActionsPos.y}px; z-index: {LAYERS.MENU};"
+    role="menu"
+    aria-label="Git actions"
+    aria-orientation="vertical"
+    data-testid="sidebar-git-actions-menu"
+  >
+    <button
+      type="button"
+      role="menuitem"
+      class="gp-menu-item text-danger!"
+      data-testid="sidebar-force-push-btn"
+      onclick={() => void handleForcePushWithLease()}
+    >
+      <UploadCloud size={12} class="shrink-0" />
+      <span>Force push (with lease)</span>
+    </button>
+  </div>
+{/if}
+
+{#if unstagedMenuPath}
+  {@const activePath = unstagedMenuPath}
+  <div
+    use:portal={"body"}
+    use:popover={unstagedRowPopover}
+    out:popoverExit
+    class="fixed min-w-44 gp-menu gp-pop text-xs text-textPrimary focus:outline-hidden shadow-float"
+    style="left: {unstagedMenuPos.x}px; top: {unstagedMenuPos.y}px; z-index: {LAYERS.MENU};"
+    role="menu"
+    aria-label="Unstaged file actions"
+    aria-orientation="vertical"
+    data-testid="sidebar-unstaged-menu-popover"
+  >
+    <button
+      type="button"
+      role="menuitem"
+      class="gp-menu-item text-danger!"
+      data-testid="sidebar-discard-file-btn"
+      onclick={() => void handleDiscardUnstagedFile(activePath)}
+    >
+      <Trash2 size={12} class="shrink-0" />
+      <span>Discard file</span>
+    </button>
+  </div>
 {/if}

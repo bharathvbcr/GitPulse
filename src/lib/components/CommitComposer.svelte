@@ -65,6 +65,7 @@
   const commitDraft = repoStore.commitDraft;
   let commitMessage = $derived($commitDraft);
   let isAmending = $derived($repoStore.isAmending);
+  let keepPreviousMessage = $state(false);
   let includeUnstaged = $state(false);
   let isGenerating = $state(false);
   let generation = $state<AiGeneration | null>(null);
@@ -85,8 +86,12 @@
     quickCommit ? dirtyCount === 0 : stagedFiles.length === 0 && !isAmending,
   );
   let commitDisabled = $derived(
-    !commitMessage.trim() || conflictedCount > 0 || nothingToCommit,
+    (!isAmending && !commitMessage.trim()) || conflictedCount > 0 || nothingToCommit,
   );
+
+  $effect(() => {
+    if (!isAmending) keepPreviousMessage = false;
+  });
   let commitTitle = $derived(
     nothingToCommit
       ? AGENT_COMMIT_CLEAN
@@ -168,6 +173,7 @@
     () => $currentRepoPath,
     () => {
       includeUnstaged = false;
+      keepPreviousMessage = false;
       isGenerating = false;
       generation = null;
       aiError = null;
@@ -225,6 +231,7 @@
       return;
     }
     commitDraft.set("");
+    keepPreviousMessage = false;
     repoStore.setAmending(false);
     generation = null;
   }
@@ -235,10 +242,10 @@
    * (or could not read) and commits past it.
    */
   async function handleCommit(forceQuick = false, allowSecrets = false) {
-    const message = commitMessage.trim();
+    const message = isAmending && keepPreviousMessage ? "" : commitMessage.trim();
     const useQuick = (forceQuick || includeUnstaged) && !isAmending;
     lastAttemptQuick = useQuick;
-    if (!message) return;
+    if (!message && !isAmending) return;
     if (conflictedCount > 0) return;
     if (useQuick ? dirtyCount === 0 : stagedFiles.length === 0 && !isAmending) return;
     const epoch = tabScope.epoch;
@@ -442,11 +449,14 @@
     value={commitMessage}
     oninput={(e) => commitDraft.set((e.currentTarget as HTMLTextAreaElement).value)}
     onkeydown={onMessageKeydown}
+    disabled={isAmending && keepPreviousMessage}
     aria-label="Commit message"
     aria-describedby={keysId}
-    placeholder="Commit message (e.g. feat: add auth)…"
+    placeholder={isAmending && keepPreviousMessage
+      ? "Keeping previous commit message (--no-edit)"
+      : "Commit message (e.g. feat: add auth)…"}
     rows="3"
-    class="gp-field-multi w-full resize-none font-mono"
+    class="gp-field-multi w-full resize-none font-mono disabled:opacity-55 disabled:cursor-not-allowed"
   ></textarea>
   <span id={keysId} class="sr-only">Cmd/Ctrl Enter commits staged files. Cmd/Ctrl Shift Enter stages everything and commits.</span>
 
@@ -551,6 +561,20 @@
           onchange={(next) => repoStore.setAmending(next)}
         />
       </span>
+      {#if isAmending}
+        <button
+          type="button"
+          aria-pressed={keepPreviousMessage}
+          data-testid="amend-keep-previous-message"
+          onclick={() => (keepPreviousMessage = !keepPreviousMessage)}
+          class="gp-chip shrink-0 cursor-pointer transition-colors {keepPreviousMessage
+            ? 'bg-accent/15 text-accent border-accent/40'
+            : 'text-textMuted hover:text-textPrimary'}"
+          title="Keep the previous commit message unchanged (git commit --amend --no-edit)"
+        >
+          Keep previous message
+        </button>
+      {/if}
       <span
         class="shrink-0 whitespace-nowrap"
         title="Stage remaining files and commit them together (quick commit)"

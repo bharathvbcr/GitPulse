@@ -965,7 +965,7 @@ impl GitIdentity {
 /// The UI matches it to offer setting one; nothing else produces it.
 pub const IDENTITY_MISSING: &str = "Git does not know who you are";
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum RebaseActionKind {
     Pick,
     Squash,
@@ -974,10 +974,93 @@ pub enum RebaseActionKind {
     Reword(String),
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RebaseStep {
     pub commit_id: String,
     pub action: RebaseActionKind,
+}
+
+/// Filename of the persisted Waylode interactive-rebase journal inside the
+/// per-worktree git directory (`git rev-parse --git-dir`).
+pub const WAYLODE_REBASE_STATE_FILE: &str = "waylode-rebase-state.json";
+
+/// Persisted state of a Waylode-managed interactive rebase paused on conflict.
+///
+/// Stored inside the per-worktree private git directory so linked worktrees
+/// never collide, and read by `repo_op` to drive `Continue`, `Skip`, and
+/// `Abort` across app restarts.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WaylodeRebaseState {
+    pub original_branch: Option<String>,
+    pub original_head: String,
+    pub onto_commit: String,
+    pub total_steps: usize,
+    pub completed_steps: usize,
+    /// The step whose cherry-pick conflicted and is currently parked.
+    pub current_step: RebaseStep,
+    /// Steps remaining after `current_step`.
+    pub remaining_steps: Vec<RebaseStep>,
+}
+
+/// Combines the current `HEAD` commit message and a squashed commit's message
+/// into one message, preserving both separated by a blank line.
+pub(crate) fn combine_squash_messages(head_msg: &str, step_msg: &str) -> String {
+    let head_trimmed = head_msg.trim();
+    let step_trimmed = step_msg.trim();
+    match (head_trimmed.is_empty(), step_trimmed.is_empty()) {
+        (true, true) => String::new(),
+        (false, true) => head_trimmed.to_string(),
+        (true, false) => step_trimmed.to_string(),
+        (false, false) => format!("{head_trimmed}\n\n{step_trimmed}"),
+    }
+}
+
+/// Resolves `<private_git_dir>/waylode-rebase-state.json` for `repo`.
+pub(crate) fn waylode_rebase_state_path(
+    repo: &std::path::Path,
+) -> Result<std::path::PathBuf, CommandError> {
+    let (private_git_dir, _common) = crate::repository_trust::git_directories(repo)?;
+    Ok(private_git_dir.join(WAYLODE_REBASE_STATE_FILE))
+}
+
+/// Persists `state` atomically-enough into the per-worktree git directory.
+pub(crate) fn write_waylode_rebase_state(
+    repo: &std::path::Path,
+    state: &WaylodeRebaseState,
+) -> Result<(), CommandError> {
+    let path = waylode_rebase_state_path(repo)?;
+    let json = serde_json::to_string_pretty(state)
+        .map_err(|e| CommandError::from(format!("Failed to serialize rebase state: {e}")))?;
+    std::fs::write(&path, json)
+        .map_err(|e| CommandError::from(format!("Failed to write {}: {e}", path.display())))?;
+    Ok(())
+}
+
+/// Reads the persisted rebase state if present.
+pub(crate) fn read_waylode_rebase_state(
+    repo: &std::path::Path,
+) -> Result<Option<WaylodeRebaseState>, CommandError> {
+    let path = waylode_rebase_state_path(repo)?;
+    let raw = match std::fs::read_to_string(&path) {
+        Ok(raw) => raw,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(err) => {
+            return Err(format!("Failed to read {}: {err}", path.display()).into());
+        }
+    };
+    let parsed: WaylodeRebaseState = serde_json::from_str(&raw)
+        .map_err(|e| CommandError::from(format!("Failed to parse {}: {e}", path.display())))?;
+    Ok(Some(parsed))
+}
+
+/// Removes the persisted rebase state file if present.
+pub(crate) fn remove_waylode_rebase_state(repo: &std::path::Path) -> Result<(), CommandError> {
+    let path = waylode_rebase_state_path(repo)?;
+    match std::fs::remove_file(&path) {
+        Ok(()) => Ok(()),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(err) => Err(format!("Failed to remove {}: {err}", path.display()).into()),
+    }
 }
 
 pub struct GitWriter;
@@ -2204,6 +2287,19 @@ Unset the local override with `git config --local --unset-all user.name` and \
         ]
     }
 
+    /// Git's argv for `apply --reverse --unidiff-zero --recount -`: the line
+    /// selective working-tree discard both judges and executes.
+    pub fn discard_selective_patch_argv() -> Vec<&'static str> {
+        vec![
+            "git",
+            "apply",
+            "--reverse",
+            "--unidiff-zero",
+            "--recount",
+            "-",
+        ]
+    }
+
     /// Git's argv for creating a tag (annotated when `message` is given),
     /// validated like [`Self::create_branch_argv`].
     pub fn create_tag_argv(
@@ -2709,6 +2805,200 @@ Unset the local override with `git config --local --unset-all user.name` and \
         Ok(())
     }
 
+    /// Discards selected working-tree hunks or lines by applying a validated
+    /// discard patch in reverse (`git apply --reverse --unidiff-zero --recount -`).
+    pub fn discard_selective_patch(
+        repo_path: &str,
+        patch_content: &str,
+    ) -> Result<(), CommandError> {
+        let repo = validate_repo(repo_path)?;
+        let _repo_lock = repo_mutation_lock(&repo);
+        let _guard = _repo_lock
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let argv = Self::discard_selective_patch_argv();
+        git_with_stdin(&repo, &argv[1..], patch_content.as_bytes())?;
+        Ok(())
+    }
+
+    /// Replays `steps` onto the currently detached HEAD.
+    ///
+    /// Returns `Ok(true)` when all steps finished, or `Ok(false)` when a step's
+    /// cherry-pick hit a merge conflict and the remaining plan was persisted to
+    /// `.git/waylode-rebase-state.json` for `ConflictEditor` + `repo_op`.
+    /// Non-conflict failures return `Err` so the caller can roll back.
+    pub(crate) fn run_rebase_steps(
+        repo: &std::path::Path,
+        original_branch: Option<&str>,
+        original_head: &str,
+        onto_commit: &str,
+        total_steps: usize,
+        completed_offset: usize,
+        steps: &[RebaseStep],
+    ) -> Result<bool, CommandError> {
+        for (idx, step) in steps.iter().enumerate() {
+            let step_err = match &step.action {
+                RebaseActionKind::Pick => git_text(repo, &["cherry-pick", &step.commit_id])
+                    .map(|_| ())
+                    .map_err(|e| {
+                        e.wrap(|e| format!("Rebase step failed (pick {}): {}", step.commit_id, e))
+                    }),
+                RebaseActionKind::Squash => {
+                    match git_text(repo, &["cherry-pick", "-n", &step.commit_id]) {
+                        Ok(_) => {
+                            let head_msg = git_text(repo, &["log", "-1", "--format=%B", "HEAD"])?;
+                            let step_msg =
+                                git_text(repo, &["log", "-1", "--format=%B", &step.commit_id])?;
+                            let combined = combine_squash_messages(&head_msg, &step_msg);
+                            Self::commit_inner(repo, &combined, true).map(|_| ())
+                        }
+                        Err(e) => Err(e.wrap(|e| {
+                            format!("Rebase step failed (squash {}): {}", step.commit_id, e)
+                        })),
+                    }
+                }
+                RebaseActionKind::Fixup => {
+                    match git_text(repo, &["cherry-pick", "-n", &step.commit_id]) {
+                        Ok(_) => git_text(repo, &["commit", "--amend", "--no-edit"]).map(|_| ()),
+                        Err(e) => Err(e.wrap(|e| {
+                            format!("Rebase step failed (fixup {}): {}", step.commit_id, e)
+                        })),
+                    }
+                }
+                RebaseActionKind::Drop => Ok(()),
+                RebaseActionKind::Reword(new_msg) => {
+                    match git_text(repo, &["cherry-pick", &step.commit_id]) {
+                        Ok(_) => {
+                            // Amending with only the new subject would destroy the
+                            // commit body; rewrite the subject line in place.
+                            let original =
+                                git_text(repo, &["log", "-1", "--format=%B", &step.commit_id])?;
+                            let message = reworded_message(&original, new_msg);
+                            Self::commit_inner(repo, &message, true).map(|_| ())
+                        }
+                        Err(e) => Err(e.wrap(|e| {
+                            format!("Rebase step failed (reword {}): {}", step.commit_id, e)
+                        })),
+                    }
+                }
+            };
+
+            if let Err(err) = step_err {
+                // If the cherry-pick parked with unmerged paths (or CHERRY_PICK_HEAD),
+                // persist the remaining plan so the user can resolve conflicts and
+                // resume/skip/abort instead of losing progress.
+                let has_conflicts = crate::engine::repo_op::conflicted_paths(repo)
+                    .map(|(_, total)| total > 0)
+                    .unwrap_or(false);
+                let cherry_pick_head_exists = crate::repository_trust::git_directories(repo)
+                    .map(|(private, _)| private.join("CHERRY_PICK_HEAD").exists())
+                    .unwrap_or(false);
+                if has_conflicts || cherry_pick_head_exists {
+                    let state = WaylodeRebaseState {
+                        original_branch: original_branch.map(str::to_string),
+                        original_head: original_head.to_string(),
+                        onto_commit: onto_commit.to_string(),
+                        total_steps,
+                        completed_steps: completed_offset + idx,
+                        current_step: step.clone(),
+                        remaining_steps: steps[idx + 1..].to_vec(),
+                    };
+                    write_waylode_rebase_state(repo, &state)?;
+                    return Ok(false);
+                }
+                return Err(err);
+            }
+        }
+        Ok(true)
+    }
+
+    /// Completes the currently parked step after the user has resolved all
+    /// conflicts and staged the result.
+    pub(crate) fn complete_parked_rebase_step(
+        repo: &std::path::Path,
+        step: &RebaseStep,
+    ) -> Result<(), CommandError> {
+        match &step.action {
+            RebaseActionKind::Pick => {
+                git_text(repo, &["cherry-pick", "--continue", "--no-edit"])?;
+            }
+            RebaseActionKind::Reword(new_msg) => {
+                git_text(repo, &["cherry-pick", "--continue", "--no-edit"])?;
+                let original = git_text(repo, &["log", "-1", "--format=%B", &step.commit_id])?;
+                let message = reworded_message(&original, new_msg);
+                Self::commit_inner(repo, &message, true)?;
+            }
+            RebaseActionKind::Squash => {
+                let head_msg = git_text(repo, &["log", "-1", "--format=%B", "HEAD"])?;
+                let step_msg = git_text(repo, &["log", "-1", "--format=%B", &step.commit_id])?;
+                let combined = combine_squash_messages(&head_msg, &step_msg);
+                Self::commit_inner(repo, &combined, true)?;
+            }
+            RebaseActionKind::Fixup => {
+                git_text(repo, &["commit", "--amend", "--no-edit"])?;
+            }
+            RebaseActionKind::Drop => {}
+        }
+        Ok(())
+    }
+
+    /// Moves `original_branch` onto the replayed detached HEAD and checks it out,
+    /// removing the persisted rebase state file on success.
+    pub(crate) fn finalize_rebase_branch(
+        repo: &std::path::Path,
+        original_branch: Option<&str>,
+        original_head: &str,
+    ) -> Result<(), CommandError> {
+        let restore = |repo: &std::path::Path| -> Result<(), CommandError> {
+            if let Some(branch) = original_branch {
+                git_text(repo, &["checkout", "-f", branch]).map(|_| ())
+            } else {
+                git_text(repo, &["checkout", "-f", original_head]).map(|_| ())
+            }
+        };
+
+        if let Some(branch) = original_branch {
+            if let Err(e) = git_text(repo, &["branch", "-f", branch, "HEAD"]) {
+                let restore_result = restore(repo);
+                if let Err(restore_err) = &restore_result {
+                    log::warn!(
+                        target: "engine",
+                        "rebase recovery: checkout -f restore after failed 'branch -f' in {}: {}",
+                        repo.display(),
+                        restore_err.message()
+                    );
+                }
+                let _ = remove_waylode_rebase_state(repo);
+                return Err(e.wrap(|e| {
+                    combine_step_failure_with_recovery(
+                        e,
+                        None,
+                        &restore_result,
+                        original_branch,
+                        original_head,
+                    )
+                }));
+            }
+            // The rebase is durably applied once `branch -f` succeeded; only
+            // the working-tree checkout remains. Retry once, and if it still
+            // fails never claim total failure — name the true end-state so
+            // the user knows the branch DID move.
+            if let Err(checkout_err) = git_text(repo, &["checkout", branch]) {
+                if git_text(repo, &["checkout", branch]).is_err() {
+                    let _ = remove_waylode_rebase_state(repo);
+                    return Err(checkout_err.wrap(|checkout_err| {
+                        format!(
+                            "rebase was applied to '{branch}', but working-tree checkout failed: \
+                         {checkout_err}"
+                        )
+                    }));
+                }
+            }
+        }
+        remove_waylode_rebase_state(repo)?;
+        Ok(())
+    }
+
     pub fn execute_rebase_sequence(
         repo_path: &str,
         onto_commit: &str,
@@ -2759,121 +3049,54 @@ Unset the local override with `git config --local --unset-all user.name` and \
 
         git_text(&repo, &["checkout", "--detach", onto_commit])?;
 
-        let result = (|| -> Result<(), CommandError> {
-            for step in steps {
-                match &step.action {
-                    RebaseActionKind::Pick => {
-                        git_text(&repo, &["cherry-pick", &step.commit_id]).map_err(|e| {
-                            e.wrap(|e| {
-                                format!("Rebase step failed (pick {}): {}", step.commit_id, e)
-                            })
-                        })?;
-                    }
-                    RebaseActionKind::Squash => {
-                        git_text(&repo, &["cherry-pick", "-n", &step.commit_id]).map_err(|e| {
-                            e.wrap(|e| {
-                                format!("Rebase step failed (squash {}): {}", step.commit_id, e)
-                            })
-                        })?;
-                        Self::commit_inner(&repo, "", true)?;
-                    }
-                    RebaseActionKind::Fixup => {
-                        git_text(&repo, &["cherry-pick", "-n", &step.commit_id]).map_err(|e| {
-                            e.wrap(|e| {
-                                format!("Rebase step failed (fixup {}): {}", step.commit_id, e)
-                            })
-                        })?;
-                        git_text(&repo, &["commit", "--amend", "--no-edit"])?;
-                    }
-                    RebaseActionKind::Drop => {}
-                    RebaseActionKind::Reword(new_msg) => {
-                        git_text(&repo, &["cherry-pick", &step.commit_id]).map_err(|e| {
-                            e.wrap(|e| {
-                                format!("Rebase step failed (reword {}): {}", step.commit_id, e)
-                            })
-                        })?;
-                        // Amending with only the new subject would destroy the
-                        // commit body; rewrite the subject line in place.
-                        let original =
-                            git_text(&repo, &["log", "-1", "--format=%B", &step.commit_id])?;
-                        let message = reworded_message(&original, new_msg);
-                        Self::commit_inner(&repo, &message, true)?;
-                    }
+        match Self::run_rebase_steps(
+            &repo,
+            original_branch.as_deref(),
+            &original_head,
+            onto_commit,
+            steps.len(),
+            0,
+            steps,
+        ) {
+            Ok(true) => {
+                Self::finalize_rebase_branch(&repo, original_branch.as_deref(), &original_head)
+            }
+            Ok(false) => {
+                // Paused on conflict: `.git/waylode-rebase-state.json` is written and
+                // CHERRY_PICK_HEAD (or conflicted index) is left parked for ConflictEditor.
+                Ok(())
+            }
+            Err(e) => {
+                let abort_result = git_text(&repo, &["cherry-pick", "--abort"]).map(|_| ());
+                if let Err(abort_err) = &abort_result {
+                    log::warn!(
+                        target: "engine",
+                        "rebase recovery: cherry-pick --abort failed in {}: {}",
+                        repo.display(),
+                        abort_err.message()
+                    );
                 }
-            }
-            Ok(())
-        })();
-
-        if let Err(e) = result {
-            // git_text yields stdout on success; normalize to () so the
-            // composer only ever sees recovery outcomes.
-            let abort_result = git_text(&repo, &["cherry-pick", "--abort"]).map(|_| ());
-            if let Err(abort_err) = &abort_result {
-                log::warn!(
-                    target: "engine",
-                    "rebase recovery: cherry-pick --abort failed in {}: {}",
-                    repo.display(),
-                    abort_err.message()
-                );
-            }
-            let restore_result = restore(&repo);
-            if let Err(restore_err) = &restore_result {
-                log::warn!(
-                    target: "engine",
-                    "rebase recovery: checkout -f restore failed in {}: {}",
-                    repo.display(),
-                    restore_err.message()
-                );
-            }
-            return Err(e.wrap(|e| {
-                combine_step_failure_with_recovery(
-                    e,
-                    Some(&abort_result),
-                    &restore_result,
-                    original_branch.as_deref(),
-                    &original_head,
-                )
-            }));
-        }
-
-        if let Some(ref branch) = original_branch {
-            if let Err(e) = git_text(&repo, &["branch", "-f", branch, "HEAD"]) {
                 let restore_result = restore(&repo);
                 if let Err(restore_err) = &restore_result {
                     log::warn!(
                         target: "engine",
-                        "rebase recovery: checkout -f restore after failed 'branch -f' in {}: {}",
+                        "rebase recovery: checkout -f restore failed in {}: {}",
                         repo.display(),
                         restore_err.message()
                     );
                 }
-                // No cherry-pick was mid-flight here, so abort_result is None.
-                return Err(e.wrap(|e| {
+                let _ = remove_waylode_rebase_state(&repo);
+                Err(e.wrap(|e| {
                     combine_step_failure_with_recovery(
                         e,
-                        None,
+                        Some(&abort_result),
                         &restore_result,
                         original_branch.as_deref(),
                         &original_head,
                     )
-                }));
-            }
-            // The rebase is durably applied once `branch -f` succeeded; only
-            // the working-tree checkout remains. Retry once, and if it still
-            // fails never claim total failure — name the true end-state so
-            // the user knows the branch DID move.
-            if let Err(checkout_err) = git_text(&repo, &["checkout", branch]) {
-                if git_text(&repo, &["checkout", branch]).is_err() {
-                    return Err(checkout_err.wrap(|checkout_err| {
-                        format!(
-                            "rebase was applied to '{branch}', but working-tree checkout failed: \
-                         {checkout_err}"
-                        )
-                    }));
-                }
+                }))
             }
         }
-        Ok(())
     }
 
     /// A fetch nobody clicked: from the opt-in timer. Runs as background
@@ -8294,8 +8517,8 @@ mod tests {
 
         let msg = head_message(&dir);
         assert_eq!(
-            msg, "add feature A\n\nbody of A",
-            "squash must fold into the picked commit without replacing its message"
+            msg, "add feature A\n\nbody of A\n\nadd feature B",
+            "squash must combine both HEAD and squashed commit messages"
         );
     }
 
@@ -9307,7 +9530,7 @@ mod tests {
         ];
         GitWriter::execute_rebase_sequence(dir.path().to_str().unwrap(), &base, &steps)
             .expect("pick, drop, squash folds into the pick");
-        assert_eq!(head_message(&dir), "kept A");
+        assert_eq!(head_message(&dir), "kept A\n\nfolded C");
         let count = git_text(
             dir.path(),
             &["rev-list", "--count", &format!("{base}..HEAD")],

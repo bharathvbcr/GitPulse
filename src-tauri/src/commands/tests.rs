@@ -567,7 +567,7 @@ fn rebase_planned_commands_mirror_the_writer_sequence_on_a_branch() {
             vec!["git", "checkout", "--detach", &base],
             vec!["git", "cherry-pick", &c_a],
             vec!["git", "cherry-pick", "-n", &c_b],
-            vec!["git", "commit", "--amend", "--no-edit"],
+            vec!["git", "commit", "-m", "A\n\nB", "--amend"],
             vec!["git", "cherry-pick", "--abort"],
             vec!["git", "checkout", "-f", "main"],
             vec!["git", "branch", "-f", "main", "HEAD"],

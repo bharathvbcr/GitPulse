@@ -1,6 +1,21 @@
 import type { ResetPreview } from "./types";
 import { plural, shortHash } from "../format";
 
+export type ResetMode = "soft" | "mixed" | "keep" | "hard";
+
+function modeSummary(mode: ResetMode): string {
+  switch (mode) {
+    case "soft":
+      return "Index and working tree stay intact (git reset --soft); changes from moved commits remain staged.";
+    case "mixed":
+      return "Working tree stays intact and the index is reset to the target commit (git reset --mixed).";
+    case "hard":
+      return "WARNING: All staged and uncommitted changes in tracked files will be permanently discarded (git reset --hard).";
+    case "keep":
+      return "Uncommitted changes are kept (git reset --keep); git refuses the reset if one would be overwritten.";
+  }
+}
+
 /**
  * The confirmation a reset to a commit shows, built from what the backend read.
  *
@@ -13,6 +28,7 @@ export function describeResetPreview(
   preview: ResetPreview,
   /** What the commit is called where it was picked (a reflog selector); optional. */
   selector?: string,
+  mode: ResetMode = "keep",
 ): { title: string; message: string } {
   const subject = preview.branch ? `branch "${preview.branch}"` : "detached HEAD";
   const lines = [
@@ -40,12 +56,17 @@ export function describeResetPreview(
   if (!preview.branch) {
     lines.push("", "HEAD is detached, so no branch moves — only HEAD.");
   }
-  lines.push(
-    "",
-    "Uncommitted changes are kept (git reset --keep); git refuses the reset if one would be overwritten.",
-  );
+  lines.push("", modeSummary(mode));
+  const title =
+    mode === "hard"
+      ? preview.branch
+        ? "Hard Reset Branch Here"
+        : "Hard Reset Detached HEAD Here"
+      : preview.branch
+        ? "Reset Branch Here"
+        : "Move Detached HEAD Here";
   return {
-    title: preview.branch ? "Reset Branch Here" : "Move Detached HEAD Here",
+    title,
     message: lines.join("\n"),
   };
 }
