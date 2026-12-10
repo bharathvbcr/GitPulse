@@ -1271,7 +1271,7 @@
                       {/if}
                       <Checkbox
                         label="Run setup hooks (.gitpulse/hooks)"
-                        description="Runs approved post_create commands in the new worktree."
+                        description="Runs approved setup commands in the new worktree."
                         checked={runHooks}
                         onchange={(next) => {
                           runHooks = next;
@@ -1406,7 +1406,7 @@
 
   {#if localContainerBlocked}
     <p class="gp-notice text-meta w-full mx-0" data-tone="warn" role="status" data-testid="mavi-container-posture-notice">
-      Isolation posture is set to Container. Local Mavi threads cannot launch inside a container yet — open a containerized terminal lane for this repository instead.
+      Isolation is set to Container. Local Mavi threads cannot launch inside a container yet — open a containerized terminal for this repository instead.
     </p>
   {/if}
 
@@ -1414,6 +1414,15 @@
     <p class="gp-notice text-meta w-full mx-0" data-tone="warn" role="status">
       {activeHarness.label} is unavailable: {activeHarness.availabilityNote ?? "CLI not found on PATH."}
     </p>
+  {/if}
+
+  {#if hooksApprovalBlocked && openPopover !== "target" && hooksPreview && !hooksPreview.approved}
+    <div class="gp-notice text-meta w-full mx-0 flex flex-wrap items-center justify-between gap-2" data-tone="warn" role="status">
+      <span>Setup hooks in <span class="font-mono">{hooksPreview.file}</span> require approval before starting.</span>
+      <button type="button" class="gp-btn" data-size="sm" data-variant="primary" onclick={() => togglePopover("target")}>
+        Review &amp; approve hooks
+      </button>
+    </div>
   {/if}
 
   {#if where === "ssh" && supportsSsh}
@@ -1426,18 +1435,6 @@
         <span class="gp-chip text-micro" data-kind="label" data-tone="neutral">SSH</span>
       </div>
       {#if supportsAttachments && attachments.some((a) => a.kind !== "image")}
-  {#if hooksApprovalBlocked && openPopover !== "target" && hooksPreview && !hooksPreview.approved}
-    <div class="gp-notice text-meta w-full mx-0 flex flex-wrap items-center justify-between gap-2" data-tone="warn" role="status">
-      <span>Setup hooks in <span class="font-mono">{hooksPreview.file}</span> require approval before starting.</span>
-      <button type="button" class="gp-btn" data-size="sm" data-variant="primary" onclick={() => togglePopover("target")}>
-        Review &amp; approve hooks
-      </button>
-    </div>
-  {/if}
-
-  {#if where === "ssh" && agent === "claude"}
-    <div class="mavi-ssh w-full flex flex-col gap-2.5 px-1">
-      {#if attachments.some((a) => a.kind !== "image")}
         <p class="gp-notice text-meta w-full mx-0" data-tone="warn" role="status">
           Local file paths cannot be read directly on the remote SSH host; inline images still work.
         </p>
