@@ -8,12 +8,13 @@
  * repaired. The list is bounded so it cannot grow the preference blob, which is
  * saved whole on every change, without limit.
  */
+import { normalizeCustomTheme } from "./themeNormalize";
 import { validateTheme, type GitPulseTheme } from "./themeSchema";
 
 /** Most themes kept. A theme is a few hundred bytes; this bounds the blob at a few KB. */
 export const MAX_SAVED_THEMES = 24;
 
-/** Reads a stored list: validated, de-duplicated by name and appearance, bounded. */
+/** Reads a stored list: validated, normalized, de-duplicated by name and appearance, bounded. */
 export function readSavedThemes(raw: unknown): readonly GitPulseTheme[] {
   if (!Array.isArray(raw)) return [];
   const out: GitPulseTheme[] = [];
@@ -21,10 +22,12 @@ export function readSavedThemes(raw: unknown): readonly GitPulseTheme[] {
   for (const item of raw.slice(0, MAX_SAVED_THEMES * 2)) {
     const checked = validateTheme(item);
     if (!checked.ok) continue;
-    const key = savedThemeKey(checked.theme);
+    const normalized = normalizeCustomTheme(checked.theme);
+    if (!normalized.ok) continue;
+    const key = savedThemeKey(normalized.theme);
     if (seen.has(key)) continue;
     seen.add(key);
-    out.push(checked.theme);
+    out.push(normalized.theme);
     if (out.length === MAX_SAVED_THEMES) break;
   }
   return out;

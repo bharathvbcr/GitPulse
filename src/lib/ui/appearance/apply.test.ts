@@ -22,7 +22,7 @@ import {
 } from "./apply";
 import { setAccentOverride } from "../accents";
 import { contrastRatio, parseHex } from "../color/oklch";
-import { SHIPPED_LADDER, SYNTAX_KEYS } from "../color/derive";
+import { SHIPPED_LADDER, SYNTAX_KEYS, SYNTAX_MIN } from "../color/derive";
 import { TEXT_MIN } from "../color/guard";
 import { TRANSPARENCY_ATTRIBUTE, applyTransparency, setUserTransparencyReduced } from "../transparencyPreference";
 import { exportTheme } from "./themeSchema";
@@ -290,6 +290,36 @@ describe("imported theme", () => {
     expect(note?.tone).toBe("warn");
     expect(note?.text).toContain("Mid");
   });
+
+  it("falls back to derived syntax and omits unsafe ansi tokens for unnormalized modThemes", () => {
+    const mod = exportTheme({
+      name: "Unnormalized Mod",
+      appearance: "dark",
+      colors: { base: "#121622", accent: "#60a5fa" },
+      syntax: {
+        keyword: "#181d2b", // below SYNTAX_MIN on dark code backgrounds
+        string: "#7ee787", // passes SYNTAX_MIN on all 12 code backgrounds
+      },
+      ansi: {
+        red: "#1c1317", // below TEXT_MIN on dark base
+        brightWhite: "#f8fafc", // passes TEXT_MIN on dark base
+      },
+    });
+    if (!mod.ok) throw new Error("fixture theme invalid");
+    const plan = planAppearance(prefs(), { ...mac, modThemes: [mod.theme] });
+    // Unsafe syntax falls back to deriveTokens' rgb(...) token; safe syntax is applied.
+    expect(plan.vars["--c-syntax-keyword"]).toMatch(/^rgb\(\d+ \d+ \d+\)$/);
+    expect(plan.vars["--c-syntax-string"]).toBe("#7ee787");
+    const keywordMatch = /^rgb\((\d+) (\d+) (\d+)\)$/.exec(plan.vars["--c-syntax-keyword"]);
+    expect(keywordMatch).toBeTruthy();
+    const bgRgb = plan.vars["--c-bg"].split(" ").map(Number) as [number, number, number];
+    expect(
+      contrastRatio([Number(keywordMatch![1]), Number(keywordMatch![2]), Number(keywordMatch![3])], bgRgb),
+    ).toBeGreaterThanOrEqual(SYNTAX_MIN);
+    // Unsafe ANSI override is omitted so default derived ANSI tokens apply; safe ANSI is applied.
+    expect(plan.vars["--gp-ansi-red"]).toBeUndefined();
+    expect(plan.vars["--gp-ansi-bright-white"]).toBe("#f8fafc");
+  });
 });
 
 describe("writeAppearance", () => {
@@ -400,6 +430,30 @@ describe("sanitizeAppearance", () => {
     const ok = exportTheme({ name: "Ok", appearance: "light", colors: { base: "#f3f4fa", accent: "#3040af" } });
     if (!ok.ok) throw new Error("fixture invalid");
     expect(sanitizeAppearance({ customTheme: ok.theme }).customTheme?.name).toBe("Ok");
+  });
+
+  it("normalizes fixable stored themes and drops unfixable stored themes on read", () => {
+    const unsafe = exportTheme({
+      name: "Stored Unsafe",
+      appearance: "dark",
+      colors: { base: "#121622", accent: "#e5484d", danger: "#e5484d" },
+      syntax: { keyword: "#181d2b" },
+      ansi: { red: "#1c1317" },
+    });
+    const unfixable = exportTheme({
+      name: "Stored Broken",
+      appearance: "dark",
+      colors: { base: "#808080", accent: "#808080" },
+    });
+    if (!unsafe.ok || !unfixable.ok) throw new Error("fixture invalid");
+
+    const normalized = sanitizeAppearance({ customTheme: unsafe.theme }).customTheme;
+    expect(normalized).not.toBeNull();
+    expect(normalized?.colors.danger).not.toBe("#e5484d");
+    expect(normalized?.syntax?.keyword).not.toBe("#181d2b");
+    expect(normalized?.ansi?.red).not.toBe("#1c1317");
+
+    expect(sanitizeAppearance({ customTheme: unfixable.theme }).customTheme).toBeNull();
   });
 });
 

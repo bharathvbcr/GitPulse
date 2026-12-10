@@ -7,19 +7,23 @@
  * imported accents never masquerade as success, warning, danger, or info.
  */
 import { deriveTokens, SHIPPED_BASE_HEX, SHIPPED_CONTRAST, STATUS_HUES, type Appearance } from "../color/derive";
-import { ensureContrast, TEXT_MIN } from "../color/guard";
 import {
-  clampToGamut,
   formatHex,
-  normalizeHue,
-  oklchToRgb,
   relativeLuminance,
   rgbToOklch,
-  type Oklch,
   type Rgb,
 } from "../color/oklch";
+import {
+  MIN_STATUS_ACCENT_SEPARATION,
+  clearAndFitStatusColor,
+  clearHueFromAccent,
+  fitReadableColor,
+  signedHueDistance,
+} from "./themeNormalize";
 import { MAX_NAME_LENGTH, validateTheme } from "./themeSchema";
 import type { ThemeImport } from "./themeFile";
+
+export { MIN_STATUS_ACCENT_SEPARATION, clearHueFromAccent, signedHueDistance };
 
 export const MAX_VSCODE_JSON_BYTES = 512 * 1024;
 export const MAX_VSIX_BYTES = 2 * 1024 * 1024;
@@ -27,7 +31,6 @@ export const MAX_VSIX_ENTRIES = 256;
 export const MAX_VSIX_ENTRY_BYTES = 512 * 1024;
 export const MAX_VSCODE_COLOR_KEYS = 3000;
 export const MAX_INCLUDE_DEPTH = 4;
-export const MIN_STATUS_ACCENT_SEPARATION = 30;
 
 const ZIP_EOCD_SIG = 0x06054b50;
 const ZIP_CD_SIG = 0x02014b50;
@@ -41,7 +44,6 @@ const DEFAULT_ACCENT: Readonly<Record<Appearance, string>> = {
   dark: "#4f8cff",
   light: "#2563eb",
 };
-const ACHROMATIC_ACCENT_CHROMA = 0.04;
 
 export interface VsCodeThemeHints {
   readonly fallbackName?: string;
@@ -175,32 +177,6 @@ export function parseHexWithAlpha(raw: unknown, backdrop: Rgb): Rgb | null {
   ];
 }
 
-/**
- * Shortest angular distance in degrees between two hues in `[-180, 180)`.
- */
-export function signedHueDistance(fromHue: number, toHue: number): number {
-  const delta = normalizeHue(toHue - fromHue);
-  return delta >= 180 ? delta - 360 : delta;
-}
-
-/**
- * Rotates `statusHue` in OKLCH so it sits at least `minSeparation` degrees
- * away from vibrant accents (`accent.c >= 0.04`).
- */
-export function clearHueFromAccent(
-  statusHue: number,
-  accent: Oklch,
-  minSeparation = MIN_STATUS_ACCENT_SEPARATION,
-): number {
-  const normalized = normalizeHue(statusHue);
-  if (!Number.isFinite(accent.c) || accent.c < ACHROMATIC_ACCENT_CHROMA) return normalized;
-  const delta = signedHueDistance(accent.h, normalized);
-  if (Math.abs(delta) >= minSeparation) return normalized;
-  return delta >= 0
-    ? normalizeHue(accent.h + minSeparation)
-    : normalizeHue(accent.h - minSeparation);
-}
-
 function isPlainRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
 }
@@ -238,61 +214,6 @@ function inferAppearance(rawType: unknown, base: Rgb | undefined, hint?: Appeara
   if (hint) return hint;
   if (base) return relativeLuminance(base) >= 0.25 ? "light" : "dark";
   return "dark";
-}
-
-function fitReadableColor(candidate: Rgb, base: Rgb, appearance: Appearance): Rgb {
-  const direct = ensureContrast(candidate, base, TEXT_MIN);
-  if (direct.ok) return direct.color;
-  const lch = rgbToOklch(candidate);
-  const targetL = appearance === "dark" ? 0.78 : 0.45;
-  const shifted = oklchToRgb(clampToGamut({ l: targetL, c: lch.c, h: lch.h }));
-  const retried = ensureContrast(shifted, base, TEXT_MIN);
-  if (retried.ok) return retried.color;
-  const fallback = appearance === "dark" ? [233, 237, 248] : [34, 40, 62];
-  return [fallback[0], fallback[1], fallback[2]];
-}
-
-function clearAndFitStatusColor(
-  candidate: Rgb | undefined,
-  defaultHue: number,
-  accent: Oklch,
-  base: Rgb,
-  appearance: Appearance,
-): string {
-  const sourceLch: Oklch = candidate
-    ? rgbToOklch(candidate)
-    : {
-        l: appearance === "dark" ? 0.78 : 0.48,
-        c: appearance === "dark" ? 0.15 : 0.14,
-        h: defaultHue,
-      };
-  const safeHue = clearHueFromAccent(
-    sourceLch.c >= ACHROMATIC_ACCENT_CHROMA ? sourceLch.h : defaultHue,
-    accent,
-  );
-  const clearedRgb = oklchToRgb(
-    clampToGamut({
-      l: sourceLch.l,
-      c: Math.max(sourceLch.c, 0.11),
-      h: safeHue,
-    }),
-  );
-  let fitted = fitReadableColor(clearedRgb, base, appearance);
-  if (accent.c >= ACHROMATIC_ACCENT_CHROMA) {
-    const fittedDelta = signedHueDistance(accent.h, rgbToOklch(fitted).h);
-    if (Math.abs(fittedDelta) < MIN_STATUS_ACCENT_SEPARATION) {
-      const nudge = signedHueDistance(accent.h, safeHue) >= 0 ? 4 : -4;
-      const nudgedRgb = oklchToRgb(
-        clampToGamut({
-          l: sourceLch.l,
-          c: Math.max(sourceLch.c, 0.11),
-          h: normalizeHue(safeHue + nudge),
-        }),
-      );
-      fitted = fitReadableColor(nudgedRgb, base, appearance);
-    }
-  }
-  return formatHex(fitted);
 }
 
 function extractThemeNameFromFileName(fileName?: string): string | undefined {
@@ -482,10 +403,10 @@ export function importVsCodeThemeObject(
     if (!rederived.ok) {
       return { ok: false, reason: "The VS Code theme colors couldn't pass contrast checks.", errors: [] };
     }
-    return { ok: true, theme: rechecked.theme, ignoredKeys: [] };
+    return { ok: true, theme: rechecked.theme, ignoredKeys: [], adjustedPaths: [] };
   }
 
-  return { ok: true, theme: validated.theme, ignoredKeys: [] };
+  return { ok: true, theme: validated.theme, ignoredKeys: [], adjustedPaths: [] };
 }
 
 interface ZipEntry {
