@@ -536,8 +536,58 @@ describe("check:workflows", () => {
     expect([...devmapPins]).toHaveLength(1);
     expect([...manviPins]).toHaveLength(1);
 
-    // cargo-nextest version across all 7 ci.yml install sites and Containerfile.linux-test.
     const ci = readWf("ci.yml");
+
+    // The gusset job checks out DevCouncil at DEVMAP_REV (no separate DEVCOUNCIL_PIN)
+    // and pins GUSSET_PIN to a 40-char SHA matching Manvi's module-pins.txt when present.
+    const ciJobsBody = ci.slice(ci.search(/^jobs:\s*$/m));
+    const ciJobHeads = [...ciJobsBody.matchAll(/^ {2}([a-z0-9-]+):\s*$/gm)];
+    const ciJobs = new Map<string, string>();
+    ciJobHeads.forEach((head, i) =>
+      ciJobs.set(head[1], ciJobsBody.slice(head.index, ciJobHeads[i + 1]?.index ?? ciJobsBody.length)),
+    );
+
+    const gussetJob = ciJobs.get("gusset");
+    expect(gussetJob, "ci.yml missing gusset job").toBeDefined();
+    expect(gussetJob, "gusset job must not define a separate DEVCOUNCIL_PIN").not.toMatch(/^\s+DEVCOUNCIL_PIN:/m);
+    expect(gussetJob, "gusset job must check out DevCouncil at DEVMAP_REV").toMatch(
+      /repository:\s*bharathvbcr\/DevCouncil\n\s+ref:\s*\$\{\{\s*env\.DEVMAP_REV\s*\}\}/,
+    );
+    const gussetPin = /^\s+GUSSET_PIN:\s*([0-9a-f]{40})$/m.exec(gussetJob!)?.[1];
+    expect(gussetPin, "gusset job missing 40-char GUSSET_PIN").toBeDefined();
+    expect(gussetJob, "gusset job must check out gusset at GUSSET_PIN").toMatch(
+      /repository:\s*bharathvbcr\/gusset\n\s+ref:\s*\$\{\{\s*env\.GUSSET_PIN\s*\}\}/,
+    );
+
+    const repoRoot = fileURLToPath(new URL("..", import.meta.url));
+    const manviRoot = [
+      process.env.GITPULSE_MANVI_ROOT,
+      path.resolve(repoRoot, "..", "Manvi"),
+      path.resolve(repoRoot, "..", "..", "..", "..", "Manvi"),
+    ].find((root) => root && existsSync(path.join(root, "scripts", "module-pins.txt")));
+    if (manviRoot) {
+      const modulePins = readFileSync(path.join(manviRoot, "scripts", "module-pins.txt"), "utf8");
+      const manviGussetPin = /^gusset\t\S+\t([0-9a-f]{40})$/m.exec(modulePins)?.[1];
+      expect(manviGussetPin, "Manvi scripts/module-pins.txt missing 40-char gusset pin").toBeDefined();
+      expect(gussetPin, "ci.yml GUSSET_PIN must match Manvi/scripts/module-pins.txt").toBe(manviGussetPin);
+    }
+
+    // rust-test-linux runs serve-ops-contract.test.ts and check-workflows.test.ts
+    // against the MANVI_REV checkout via GITPULSE_MANVI_ROOT.
+    const linuxRustJob = ciJobs.get("rust-test-linux");
+    expect(linuxRustJob, "ci.yml missing rust-test-linux job").toBeDefined();
+    const manviCheckoutIdx = linuxRustJob!.indexOf("- name: Check out Manvi at MANVI_REV");
+    const manviRootIdx = linuxRustJob!.indexOf("GITPULSE_MANVI_ROOT: ${{ runner.temp }}/manvi-src/Manvi");
+    const serveOpsIdx = linuxRustJob!.indexOf("scripts/serve-ops-contract.test.ts");
+    expect(manviCheckoutIdx, "rust-test-linux checks out Manvi at MANVI_REV").toBeGreaterThan(-1);
+    expect(manviRootIdx, "rust-test-linux sets GITPULSE_MANVI_ROOT after checking out Manvi").toBeGreaterThan(
+      manviCheckoutIdx,
+    );
+    expect(serveOpsIdx, "rust-test-linux runs scripts/serve-ops-contract.test.ts with GITPULSE_MANVI_ROOT").toBeGreaterThan(
+      manviRootIdx,
+    );
+
+    // cargo-nextest version across all 7 ci.yml install sites and Containerfile.linux-test.
     const ciNextest = [...ci.matchAll(/tool:\s*cargo-nextest@(\d+\.\d+\.\d+)/g)].map((m) => m[1]);
     expect(ciNextest).toHaveLength(7);
     const cfNextest = /^ARG NEXTEST_VERSION=(\d+\.\d+\.\d+)$/m.exec(containerfile)?.[1];

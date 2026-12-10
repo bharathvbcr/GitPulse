@@ -1,5 +1,5 @@
 import { createHash } from "node:crypto";
-import { readFileSync } from "node:fs";
+import { readdirSync, readFileSync } from "node:fs";
 import { describe, expect, it } from "vitest";
 
 /**
@@ -29,7 +29,12 @@ describe("vendored contracts are unmodified", () => {
   const recorded = readFileSync(contractsUrl("CHECKSUMS"), "utf8").trim().split("\n");
 
   it("records a checksum for every tracked contract file", () => {
-    expect(recorded.length).toBe(5);
+    const onDisk = readdirSync(new URL("../contracts", import.meta.url), { withFileTypes: true })
+      .filter((entry) => entry.isFile() && !entry.name.startsWith(".") && entry.name !== "CHECKSUMS")
+      .map((entry) => entry.name)
+      .sort();
+    const names = recorded.map((line) => line.split(/\s{2,}/)[1]).sort();
+    expect(names).toEqual(onDisk);
   });
 
   for (const line of recorded) {
