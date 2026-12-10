@@ -117,8 +117,8 @@ cannot override your own permission rules, and a hook failure never blocks a too
 **Other guards.** The secret gate (`dc-redact`) scans commits and pushes that Waylode makes; it does not
 catch an agent's own raw `git commit`. Claude Code's gated git commands record pre-operation snapshots under
 `refs/gitpulse/ops/` (macOS only, best effort: a command is logged as unsnapshotted if the snapshot deadline is missed; Waylode's own UI git operations snapshot too), which you can restore with a checked undo from HEAD moves. Opt-in turn checkpoints
-under `refs/gitpulse/turns/` capture the working tree (macOS only; enabled only by hand-editing `turn_checkpoints.enabled` in `tools.json`, with no setting in the app): Claude Code at a turn's start and end,
-Antigravity at a turn's end only. Capture and the `waylode_turn_checkpoints` MCP tool are in beta.1 and `main`; the in-app list and diff are on `main`, not in beta.1; there is no restore button (undo goes through the `refs/gitpulse/ops/` snapshots). Signal Guard (Claude Code only) refuses an agent's `pkill` or `killall` pattern kill that would reach Waylode or an agent session.
+under `refs/gitpulse/turns/` capture the working tree (macOS only; off by default, toggleable in **Settings → Agents → Turn checkpoints** or from the Diff viewer **Turns** tab): Claude Code at a turn's start and end,
+Antigravity at a turn's end only. Capture and the `waylode_turn_checkpoints` MCP tool are in beta.1 and `main`; the in-app list, diff, and guarded restore (which records a pre-restore `refs/gitpulse/ops/` undo snapshot) are on `main`, not in beta.1. Signal Guard (Claude Code only) refuses an agent's `pkill` or `killall` pattern kill that would reach Waylode or an agent session.
 
 ![A commit from Waylode's composer blocked by the secret scan: nothing was committed, and the finding names the file and line](assets/guard-secret-blocked.webp)
 

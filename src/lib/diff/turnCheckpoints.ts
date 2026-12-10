@@ -1,7 +1,95 @@
 /**
  * IPC helpers and pure formatters for `refs/gitpulse/turns/` checkpoint browsing.
  */
+import { writable, type Readable } from "svelte/store";
 import { invoke } from "../ipc/invoke";
+
+/** Mirrors `TurnCheckpointSettings` in src-tauri/src/tool_config.rs. */
+export interface TurnCheckpointSettings {
+  enabled: boolean;
+}
+
+export interface TurnCheckpointSettingsState {
+  enabled: boolean;
+  loaded: boolean;
+}
+
+const DEFAULT_SETTINGS_STATE: TurnCheckpointSettingsState = {
+  enabled: false,
+  loaded: false,
+};
+
+const settingsWritable = writable<TurnCheckpointSettingsState>(DEFAULT_SETTINGS_STATE);
+let inFlightSettingsLoad: Promise<TurnCheckpointSettings> | null = null;
+
+/** Shared reactive view of `turn_checkpoints.enabled` so Settings and Diff Turns stay in sync. */
+export const turnCheckpointSettingsStore: Readable<TurnCheckpointSettingsState> = {
+  subscribe: settingsWritable.subscribe,
+};
+
+export async function getTurnCheckpointSettings(): Promise<TurnCheckpointSettings> {
+  return invoke<TurnCheckpointSettings>("cmd_turn_checkpoint_settings");
+}
+
+export async function saveTurnCheckpointSettings(
+  settings: TurnCheckpointSettings,
+): Promise<TurnCheckpointSettings> {
+  return invoke<TurnCheckpointSettings>("cmd_turn_checkpoint_settings_save", { settings });
+}
+
+/** Loads `turn_checkpoints` from `tools.json` and updates the shared store. */
+export async function loadTurnCheckpointSettings(): Promise<TurnCheckpointSettings> {
+  if (inFlightSettingsLoad) return inFlightSettingsLoad;
+  inFlightSettingsLoad = getTurnCheckpointSettings()
+    .then((saved) => {
+      const normalized: TurnCheckpointSettings = { enabled: Boolean(saved?.enabled) };
+      settingsWritable.set({ enabled: normalized.enabled, loaded: true });
+      return normalized;
+    })
+    .finally(() => {
+      inFlightSettingsLoad = null;
+    });
+  return inFlightSettingsLoad;
+}
+
+/** Persists `turn_checkpoints.enabled` to `tools.json` and updates the shared store. */
+export async function updateTurnCheckpointSettings(
+  enabled: boolean,
+): Promise<TurnCheckpointSettings> {
+  const saved = await saveTurnCheckpointSettings({ enabled });
+  const normalized: TurnCheckpointSettings = { enabled: Boolean(saved?.enabled) };
+  settingsWritable.set({ enabled: normalized.enabled, loaded: true });
+  return normalized;
+}
+
+/** Test seam: resets the shared turn-checkpoint settings store. */
+export function resetTurnCheckpointSettingsStoreForTests(
+  next: TurnCheckpointSettingsState = DEFAULT_SETTINGS_STATE,
+): void {
+  inFlightSettingsLoad = null;
+  settingsWritable.set(next);
+}
+
+/**
+ * Returns true when `cmd_restore_turn_checkpoint` refused because the worktree
+ * has uncommitted changes and requires explicit `force: true` confirmation.
+ */
+export function isDirtyWorktreeRestoreError(err: unknown): boolean {
+  const message =
+    typeof err === "string"
+      ? err
+      : err && typeof err === "object" && "message" in err && typeof err.message === "string"
+        ? err.message
+        : err instanceof Error
+          ? err.message
+          : String(err ?? "");
+  const lower = message.toLowerCase();
+  return (
+    lower.includes("uncommitted changes") ||
+    lower.includes("became dirty") ||
+    lower.includes("pass force=true")
+  );
+}
 
 /** Mirrors `Omissions` in src-tauri/src/engine/turn_checkpoint.rs: what a checkpoint left out. */
 export interface Omissions {
