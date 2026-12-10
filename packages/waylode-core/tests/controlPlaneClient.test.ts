@@ -393,4 +393,268 @@ describe("packages/waylode-core ControlPlaneClient", () => {
       }),
     ).toThrow(/text_sha256/);
   });
+
+  it("correlates steering_preview_req/resp and steering_confirm_req/resp RPCs with timeout and disconnect rejection", async () => {
+    const ws = new FakeSocket();
+    const timers = new FakeTimers();
+    const client = new ControlPlaneClient({
+      transport: {
+        async fetchJson() {
+          throw new Error("unused");
+        },
+        openWebSocket() {
+          return ws;
+        },
+      },
+      timers,
+      rpcTimeoutMs: 5_000,
+    });
+    client.connect();
+    ws.emitOpen();
+
+    // Correlated previewSteering -> resolves only on matching steering_preview_resp
+    const previewPromise = client.previewSteering({
+      request_id: "prev-1",
+      session_key: "sess-1",
+      text: "run tests",
+    });
+    expect(JSON.parse(ws.sent[0])).toEqual({
+      type: "steering_preview_req",
+      req: {
+        request_id: "prev-1",
+        session_key: "sess-1",
+        text: "run tests",
+      },
+    });
+    ws.emitEvent({
+      type: "steering_preview_resp",
+      resp: {
+        request_id: "prev-1",
+        session_key: "sess-1",
+        expect_route: "peer_inbox",
+        delivery_mode: "immediate",
+        confirm_token: "tok-1",
+      },
+    });
+    await expect(previewPromise).resolves.toEqual({
+      request_id: "prev-1",
+      session_key: "sess-1",
+      expect_route: "peer_inbox",
+      delivery_mode: "immediate",
+      confirm_token: "tok-1",
+    });
+
+    // Correlated confirmSteering -> resolves on matching steering_confirm_resp
+    const confirmPromise = client.confirmSteering({
+      request_id: "prev-1",
+      session_key: "sess-1",
+      expect_route: "peer_inbox",
+      text: "run tests",
+      confirm_token: "tok-1",
+      signed: {
+        host_id: "host-1",
+        session_key: "sess-1",
+        request_id: "prev-1",
+        expect_route: "peer_inbox",
+        text_sha256: "d".repeat(64),
+        issued_at: 1000,
+        expires_at: 1300,
+        nonce: "n-confirm-1",
+        device_id: "mob-1",
+        sig_p256_der_b64: "AAAA",
+      },
+    });
+    expect(JSON.parse(ws.sent[1])).toEqual({
+      type: "steering_confirm_req",
+      req: {
+        request_id: "prev-1",
+        session_key: "sess-1",
+        expect_route: "peer_inbox",
+        text: "run tests",
+        confirm_token: "tok-1",
+        signed: {
+          host_id: "host-1",
+          session_key: "sess-1",
+          request_id: "prev-1",
+          expect_route: "peer_inbox",
+          text_sha256: "d".repeat(64),
+          issued_at: 1000,
+          expires_at: 1300,
+          nonce: "n-confirm-1",
+          device_id: "mob-1",
+          sig_p256_der_b64: "AAAA",
+        },
+      },
+    });
+    ws.emitEvent({
+      type: "steering_confirm_resp",
+      resp: {
+        request_id: "prev-1",
+        session_key: "sess-1",
+        status: "delivered",
+        route_used: "peer_inbox",
+      },
+    });
+    await expect(confirmPromise).resolves.toEqual({
+      request_id: "prev-1",
+      session_key: "sess-1",
+      status: "delivered",
+      route_used: "peer_inbox",
+    });
+
+    // Timeout rejection
+    const timedOut = client.previewSteering({
+      request_id: "prev-timeout",
+      session_key: "sess-1",
+      text: "hello",
+    });
+    expect(timers.flushNext()).toBe(5_000);
+    await expect(timedOut).rejects.toThrow(/timed out/i);
+
+    // Disconnect rejection
+    const inFlightOnClose = client.confirmSteering({
+      request_id: "confirm-disconnect",
+      session_key: "sess-1",
+      expect_route: "peer_inbox",
+      text: "hello",
+    });
+    client.disconnect();
+    await expect(inFlightOnClose).rejects.toThrow(/disconnected/i);
+  });
+
+  it("tracks hostId, dispatches pty_output/pty_input, preserves cursor on non-cursor events, and handles revocation_list_update", () => {
+    const ws = new FakeSocket();
+    const ptyChunks: Array<{ session_key: string; chunk_seq: number; data_b64: string }> = [];
+    const revocationVersions: number[] = [];
+    const revokedReasons: string[] = [];
+
+    const client = new ControlPlaneClient({
+      deviceId: "mob-1",
+      transport: {
+        async fetchJson() {
+          throw new Error("unused");
+        },
+        openWebSocket() {
+          return ws;
+        },
+      },
+      callbacks: {
+        onPtyOutput: (chunk) => ptyChunks.push(chunk),
+        onRevocationListUpdate: (list) => revocationVersions.push(list.version),
+        onRevoked: (reason) => revokedReasons.push(reason),
+      },
+    });
+    client.connect();
+    ws.emitOpen();
+
+    // inbox_snapshot sets hostId and advances cursor
+    ws.emitEvent({
+      type: "inbox_snapshot",
+      host_id: "mac-studio-1",
+      host_epoch: 4,
+      seq: 20,
+      sessions: [sampleSession("sess-1")],
+      open_approvals: [],
+      generated_at_ms: 1_800_000_000_000,
+    });
+    expect(client.getState().hostId).toBe("mac-studio-1");
+    expect(client.getState().cursor).toEqual({ after_epoch: 4, after_seq: 20 });
+
+    // Non-cursor events (session_delta, approval_created, approval_resolved, steering_expired, ping, pong)
+    // MUST NOT corrupt or advance cursor.
+    ws.emitEvent({
+      type: "session_delta",
+      host_id: "mac-studio-2",
+      session: sampleSession("sess-2"),
+    });
+    expect(client.getState().hostId).toBe("mac-studio-2");
+    expect(client.getState().cursor).toEqual({ after_epoch: 4, after_seq: 20 });
+
+    ws.emitEvent({
+      type: "approval_created",
+      ticket: {
+        ticket_id: "tkt-2",
+        host_id: "mac-studio-2",
+        session_id: "sess-2",
+        dedup_key: `sess-2:${"e".repeat(64)}`,
+        harness: "claude",
+        channel: "presence_gated_hook",
+        tool_name: "Bash",
+        tool_input: { command: "ls" },
+        cwd: "/repo",
+        input_sha256: "e".repeat(64),
+        issued_at: 1000,
+        expires_at: 2000,
+      },
+    });
+    ws.emitEvent({
+      type: "approval_resolved",
+      resolved: {
+        ticket_id: "tkt-2",
+        host_id: "mac-studio-2",
+        outcome: "applied",
+        applied_decision: "allow_once",
+        resolved_at: 1005,
+      },
+    });
+    ws.emitEvent({
+      type: "steering_expired",
+      request_id: "steer-exp",
+      session_key: "sess-2",
+      expired_at: 1010,
+    });
+    ws.emitEvent({ type: "ping", ts_ms: 1_800_000_000_001 });
+    ws.emitEvent({ type: "pong", ts_ms: 1_800_000_000_002 });
+    expect(client.getState().cursor).toEqual({ after_epoch: 4, after_seq: 20 });
+
+    // pty_output dispatches data_b64 and sendPtyInput emits consent_grant_id
+    ws.emitEvent({
+      type: "pty_output",
+      session_key: "sess-1",
+      chunk_seq: 7,
+      data_b64: "aGVsbG8K",
+    });
+    expect(ptyChunks).toEqual([
+      { session_key: "sess-1", chunk_seq: 7, data_b64: "aGVsbG8K" },
+    ]);
+
+    client.sendPtyInput("sess-1", "grant-42", "bHMK");
+    expect(JSON.parse(ws.sent[0])).toEqual({
+      type: "pty_input",
+      session_key: "sess-1",
+      consent_grant_id: "grant-42",
+      data_b64: "bHMK",
+    });
+
+    // revocation_list_update without self -> stays connected
+    ws.emitEvent({
+      type: "revocation_list_update",
+      list: {
+        version: 2,
+        issued_at: 1000,
+        expires_at: 2000,
+        revoked_device_ids: ["other-dev"],
+        identity_sig_b64: "sig2==",
+      },
+    });
+    expect(revocationVersions).toEqual([2]);
+    expect(client.getState().connection).toBe("connected");
+    expect(client.getState().latestRevocationList?.version).toBe(2);
+
+    // revocation_list_update containing self -> immediate fail-closed eviction
+    ws.emitEvent({
+      type: "revocation_list_update",
+      list: {
+        version: 3,
+        issued_at: 1001,
+        expires_at: 2001,
+        revoked_device_ids: ["other-dev", "mob-1"],
+        identity_sig_b64: "sig3==",
+      },
+    });
+    expect(revocationVersions).toEqual([2, 3]);
+    expect(client.getState().connection).toBe("revoked");
+    expect(revokedReasons).toHaveLength(1);
+    expect(ws.closedWith).toEqual({ code: 1000, reason: "revoked" });
+  });
 });

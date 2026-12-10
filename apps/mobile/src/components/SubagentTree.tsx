@@ -1,8 +1,8 @@
 import { StyleSheet, Text, View } from "react-native";
-import type { SubagentSummary } from "../protocol/types";
+import type { MobileSubagentView } from "../protocol/types";
 import { colors, radii, spacing } from "../theme/tokens";
 
-export function SubagentTree({ subagents }: { subagents: readonly SubagentSummary[] }) {
+export function SubagentTree({ subagents }: { subagents: readonly MobileSubagentView[] }) {
   if (subagents.length === 0) {
     return null;
   }

@@ -57,6 +57,28 @@ export interface ControlPlaneContextValue {
   readonly resyncNow: () => void;
 }
 
+/**
+ * Resolves the authoritative desktop `host_id` for steering confirmation signing.
+ * Fails closed when neither a paired host nor an authoritative snapshot `host_id`
+ * is available — never falls back to a placeholder string.
+ */
+export function resolveAuthoritativeHostId(params: {
+  pairedHostId?: string | null;
+  snapshotHostId?: string | null;
+}): string {
+  const fromPaired = params.pairedHostId?.trim();
+  if (fromPaired) {
+    return fromPaired;
+  }
+  const fromSnapshot = params.snapshotHostId?.trim();
+  if (fromSnapshot) {
+    return fromSnapshot;
+  }
+  throw new Error(
+    "Fail-closed: Cannot sign steering confirmation without an authoritative paired or snapshot host_id.",
+  );
+}
+
 const ControlPlaneContext = createContext<ControlPlaneContextValue | null>(null);
 
 export function ControlPlaneProvider({
@@ -216,8 +238,12 @@ export function ControlPlaneProvider({
         preview: SteeringPreviewResp,
         text: string,
       ) {
+        const hostId = resolveAuthoritativeHostId({
+          pairedHostId: pairedHostRef.current?.hostId,
+          snapshotHostId: client.getState().hostId,
+        });
         const sheet = await WaylodeCrypto.presentSteeringConfirmSheet({
-          host_id: session.host_id ?? "local-host",
+          host_id: hostId,
           session_key: preview.session_key,
           request_id: preview.request_id,
           expect_route: preview.expect_route,

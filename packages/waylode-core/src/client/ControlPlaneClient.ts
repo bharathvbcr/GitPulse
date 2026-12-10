@@ -20,6 +20,7 @@ import {
   type ControlPlaneEvent,
   type SessionSnapshot,
   type SignedApprovalDecision,
+  type SignedRevocationList,
   type SteeringConfirmReq,
   type SteeringConfirmResp,
   type SteeringPreviewReq,
@@ -29,6 +30,7 @@ import {
 
 export const RECONNECT_MIN_MS = 250;
 export const RECONNECT_MAX_MS = 15_000;
+export const DEFAULT_RPC_TIMEOUT_MS = 15_000;
 export const WS_CLOSE_REVOKED = 4003;
 export const WS_CLOSE_GOING_AWAY = 1001;
 
@@ -85,12 +87,14 @@ export interface SteeringRecord {
 
 export interface ControlPlaneState {
   connection: ConnectionState;
+  hostId: string | null;
   cursor: CursorPosition;
   reconnectAttempt: number;
   lastResyncRequestId: string | null;
   sessions: ReadonlyMap<string, SessionSnapshot>;
   openApprovals: ReadonlyMap<string, ApprovalTicket>;
   steering: ReadonlyMap<string, SteeringRecord>;
+  latestRevocationList: SignedRevocationList | null;
   lastError: string | null;
 }
 
@@ -103,14 +107,29 @@ export interface ControlPlaneClientCallbacks {
     session_key: string;
     expired_at: number;
   }) => void;
+  onCursorGap?: (info: {
+    current_epoch: number;
+    oldest_available_seq: number;
+    latest_seq: number;
+  }) => void;
+  onPtyOutput?: (info: {
+    session_key: string;
+    chunk_seq: number;
+    data_b64: string;
+  }) => void;
+  onRevocationListUpdate?: (list: SignedRevocationList) => void;
   onRevoked?: (reason: string) => void;
 }
 
 export interface ControlPlaneClientOptions {
   transport: ControlPlaneTransport;
   role?: "client" | "host";
+  /** Optional local device identifier for self-revocation detection on `revocation_list_update`. */
+  deviceId?: string;
   initialCursor?: CursorPosition;
   callbacks?: ControlPlaneClientCallbacks;
+  /** Default timeout in milliseconds for correlated steering RPCs (defaults to `15_000`). */
+  rpcTimeoutMs?: number;
   /** Injectable PRNG in `[0, 1)` for deterministic jitter tests. */
   random?: () => number;
   timers?: TimerAdapter;
@@ -176,10 +195,18 @@ function defaultTimers(): TimerAdapter {
   };
 }
 
+interface PendingRpc<T> {
+  resolve: (value: T) => void;
+  reject: (err: Error) => void;
+  timer: unknown;
+}
+
 export class ControlPlaneClient {
   private readonly transport: ControlPlaneTransport;
   private readonly role: "client" | "host";
+  private readonly deviceId?: string;
   private readonly callbacks: ControlPlaneClientCallbacks;
+  private readonly rpcTimeoutMs: number;
   private readonly random: () => number;
   private readonly timers: TimerAdapter;
   private readonly authHeaders?: (
@@ -194,18 +221,25 @@ export class ControlPlaneClient {
   private idCounter = 0;
 
   private connection: ConnectionState = "disconnected";
+  private hostId: string | null = null;
   private cursor: CursorPosition;
   private reconnectAttempt = 0;
   private lastResyncRequestId: string | null = null;
   private sessions = new Map<string, SessionSnapshot>();
   private openApprovals = new Map<string, ApprovalTicket>();
   private steering = new Map<string, SteeringRecord>();
+  private latestRevocationList: SignedRevocationList | null = null;
   private lastError: string | null = null;
+
+  private pendingSteeringPreviews = new Map<string, PendingRpc<SteeringPreviewResp>>();
+  private pendingSteeringConfirms = new Map<string, PendingRpc<SteeringConfirmResp>>();
 
   constructor(options: ControlPlaneClientOptions) {
     this.transport = options.transport;
     this.role = options.role ?? "client";
+    this.deviceId = options.deviceId;
     this.callbacks = options.callbacks ?? {};
+    this.rpcTimeoutMs = options.rpcTimeoutMs ?? DEFAULT_RPC_TIMEOUT_MS;
     this.random = options.random ?? Math.random;
     this.timers = options.timers ?? defaultTimers();
     this.authHeaders = options.authHeaders;
@@ -224,12 +258,14 @@ export class ControlPlaneClient {
   public getState(): ControlPlaneState {
     return {
       connection: this.connection,
+      hostId: this.hostId,
       cursor: { ...this.cursor },
       reconnectAttempt: this.reconnectAttempt,
       lastResyncRequestId: this.lastResyncRequestId,
       sessions: new Map(this.sessions),
       openApprovals: new Map(this.openApprovals),
       steering: new Map(this.steering),
+      latestRevocationList: this.latestRevocationList,
       lastError: this.lastError,
     };
   }
@@ -244,12 +280,15 @@ export class ControlPlaneClient {
   public disconnect(): void {
     this.manuallyStopped = true;
     this.clearReconnectTimer();
+    this.rejectPendingRpcs("Client disconnected");
     if (this.ws) {
       const active = this.ws;
       this.ws = null;
       active.close(1000, "client_disconnect");
     }
-    this.connection = "disconnected";
+    if (this.connection !== "revoked") {
+      this.connection = "disconnected";
+    }
     this.emitState();
   }
 
@@ -285,14 +324,127 @@ export class ControlPlaneClient {
     this.sendEvent({ type: "approval_decide", decision });
   }
 
-  /** Step 1 of two-step confirm steering. */
+  /** Step 1 of two-step confirm steering (fire-and-forget). */
   public sendSteeringPreview(req: SteeringPreviewReq): void {
     this.sendEvent({ type: "steering_preview_req", req });
   }
 
-  /** Step 2 of two-step confirm steering. */
+  /** Step 2 of two-step confirm steering (fire-and-forget). */
   public sendSteeringConfirm(req: SteeringConfirmReq): void {
     this.sendEvent({ type: "steering_confirm_req", req });
+  }
+
+  /**
+   * Correlated RPC for step 1 of two-step steering (`steering_preview_req` -> `steering_preview_resp`).
+   * Rejects on timeout, disconnect, or duplicate in-flight `request_id`.
+   */
+  public previewSteering(
+    req: SteeringPreviewReq,
+    timeoutMs: number = this.rpcTimeoutMs,
+  ): Promise<SteeringPreviewResp> {
+    if (!req.request_id || req.request_id.trim().length === 0) {
+      return Promise.reject(
+        new Error("steering_preview_req requires a non-empty request_id"),
+      );
+    }
+    if (!this.ws) {
+      return Promise.reject(new Error("ControlPlaneClient is not connected"));
+    }
+    if (this.pendingSteeringPreviews.has(req.request_id)) {
+      return Promise.reject(
+        new Error(`Duplicate in-flight steering_preview_req: ${req.request_id}`),
+      );
+    }
+    return new Promise<SteeringPreviewResp>((resolve, reject) => {
+      const timer = this.timers.setTimeout(() => {
+        if (this.pendingSteeringPreviews.delete(req.request_id)) {
+          reject(
+            new Error(
+              `steering_preview_req timed out after ${timeoutMs}ms (request_id=${req.request_id})`,
+            ),
+          );
+        }
+      }, timeoutMs);
+
+      this.pendingSteeringPreviews.set(req.request_id, { resolve, reject, timer });
+      try {
+        this.sendEvent({ type: "steering_preview_req", req });
+      } catch (err) {
+        this.timers.clearTimeout(timer);
+        this.pendingSteeringPreviews.delete(req.request_id);
+        reject(err instanceof Error ? err : new Error(String(err)));
+      }
+    });
+  }
+
+  /**
+   * Correlated RPC for step 2 of two-step steering (`steering_confirm_req` -> `steering_confirm_resp`).
+   * Rejects on timeout, disconnect, invalid signature boundary, or duplicate in-flight `request_id`.
+   */
+  public confirmSteering(
+    req: SteeringConfirmReq,
+    timeoutMs: number = this.rpcTimeoutMs,
+  ): Promise<SteeringConfirmResp> {
+    if (!req.request_id || req.request_id.trim().length === 0) {
+      return Promise.reject(
+        new Error("steering_confirm_req requires a non-empty request_id"),
+      );
+    }
+    if (req.signed !== undefined) {
+      try {
+        assertCleanSignedSteeringConfirm(req.signed);
+      } catch (err) {
+        return Promise.reject(err instanceof Error ? err : new Error(String(err)));
+      }
+    }
+    if (!this.ws) {
+      return Promise.reject(new Error("ControlPlaneClient is not connected"));
+    }
+    if (this.pendingSteeringConfirms.has(req.request_id)) {
+      return Promise.reject(
+        new Error(`Duplicate in-flight steering_confirm_req: ${req.request_id}`),
+      );
+    }
+    return new Promise<SteeringConfirmResp>((resolve, reject) => {
+      const timer = this.timers.setTimeout(() => {
+        if (this.pendingSteeringConfirms.delete(req.request_id)) {
+          reject(
+            new Error(
+              `steering_confirm_req timed out after ${timeoutMs}ms (request_id=${req.request_id})`,
+            ),
+          );
+        }
+      }, timeoutMs);
+
+      this.pendingSteeringConfirms.set(req.request_id, { resolve, reject, timer });
+      try {
+        this.sendEvent({ type: "steering_confirm_req", req });
+      } catch (err) {
+        this.timers.clearTimeout(timer);
+        this.pendingSteeringConfirms.delete(req.request_id);
+        reject(err instanceof Error ? err : new Error(String(err)));
+      }
+    });
+  }
+
+  /** Sends opt-in PTY keyboard input carrying the Desktop-issued `consent_grant_id`. */
+  public sendPtyInput(
+    sessionKey: string,
+    consentGrantId: string,
+    dataB64: string,
+  ): void {
+    if (!sessionKey || sessionKey.trim().length === 0) {
+      throw new Error("pty_input requires a non-empty session_key");
+    }
+    if (!consentGrantId || consentGrantId.trim().length === 0) {
+      throw new Error("pty_input requires a non-empty consent_grant_id");
+    }
+    this.sendEvent({
+      type: "pty_input",
+      session_key: sessionKey,
+      consent_grant_id: consentGrantId,
+      data_b64: dataB64,
+    });
   }
 
   /** Requests a fresh authoritative `inbox_snapshot` from the host. */
@@ -318,6 +470,7 @@ export class ControlPlaneClient {
   public handleEvent(event: ControlPlaneEvent): void {
     switch (event.type) {
       case "inbox_snapshot": {
+        this.hostId = event.host_id;
         this.sessions.clear();
         for (const session of event.sessions) {
           this.sessions.set(session.session_key, session);
@@ -333,6 +486,7 @@ export class ControlPlaneClient {
         break;
       }
       case "session_delta": {
+        this.hostId = event.host_id;
         this.sessions.set(event.session.session_key, event.session);
         break;
       }
@@ -345,6 +499,15 @@ export class ControlPlaneClient {
         this.callbacks.onApprovalResolved?.(event.resolved);
         break;
       }
+      case "steering_preview_resp": {
+        const pending = this.pendingSteeringPreviews.get(event.resp.request_id);
+        if (pending) {
+          this.timers.clearTimeout(pending.timer);
+          this.pendingSteeringPreviews.delete(event.resp.request_id);
+          pending.resolve(event.resp);
+        }
+        break;
+      }
       case "steering_confirm_resp": {
         const r = event.resp;
         this.steering.set(r.request_id, {
@@ -355,6 +518,12 @@ export class ControlPlaneClient {
           expires_at: r.expires_at,
           reason: r.reason,
         });
+        const pending = this.pendingSteeringConfirms.get(r.request_id);
+        if (pending) {
+          this.timers.clearTimeout(pending.timer);
+          this.pendingSteeringConfirms.delete(r.request_id);
+          pending.resolve(r);
+        }
         break;
       }
       case "steering_expired": {
@@ -381,10 +550,38 @@ export class ControlPlaneClient {
           after_epoch: event.current_epoch,
           after_seq: event.latest_seq,
         };
+        this.callbacks.onCursorGap?.({
+          current_epoch: event.current_epoch,
+          oldest_available_seq: event.oldest_available_seq,
+          latest_seq: event.latest_seq,
+        });
         if (this.ws) {
           this.requestSnapshotResync();
         } else {
           this.connection = "resyncing";
+        }
+        break;
+      }
+      case "pty_output": {
+        this.callbacks.onPtyOutput?.({
+          session_key: event.session_key,
+          chunk_seq: event.chunk_seq,
+          data_b64: event.data_b64,
+        });
+        break;
+      }
+      case "revocation_list_update": {
+        this.latestRevocationList = event.list;
+        this.callbacks.onRevocationListUpdate?.(event.list);
+        if (
+          this.deviceId &&
+          event.list.revoked_device_ids.includes(this.deviceId)
+        ) {
+          this.transitionToRevoked(
+            `This device was revoked (SignedRevocationList v${event.list.version}).`,
+          );
+          this.callbacks.onEvent?.(event);
+          return;
         }
         break;
       }
@@ -439,13 +636,15 @@ export class ControlPlaneClient {
 
       if (code === WS_CLOSE_REVOKED) {
         // Device revoked or entitlement downgraded — fail closed, never reconnect.
-        this.connection = "revoked";
-        this.lastError = reason || "Device revoked or entitlement removed";
-        this.clearReconnectTimer();
-        this.callbacks.onRevoked?.(this.lastError);
-        this.emitState();
+        this.transitionToRevoked(
+          reason || "Device revoked or entitlement removed",
+        );
         return;
       }
+
+      this.rejectPendingRpcs(
+        `Connection closed (${code}${reason ? `: ${reason}` : ""})`,
+      );
 
       if (this.manuallyStopped) {
         this.connection = "disconnected";
@@ -455,6 +654,36 @@ export class ControlPlaneClient {
 
       this.scheduleReconnect();
     });
+  }
+
+  private transitionToRevoked(reason: string): void {
+    this.manuallyStopped = true;
+    this.clearReconnectTimer();
+    this.rejectPendingRpcs(`Device revoked: ${reason}`);
+    if (this.ws) {
+      const active = this.ws;
+      this.ws = null;
+      active.close(1000, "revoked");
+    }
+    this.openApprovals.clear();
+    this.connection = "revoked";
+    this.lastError = reason;
+    this.callbacks.onRevoked?.(reason);
+    this.emitState();
+  }
+
+  private rejectPendingRpcs(reason: string): void {
+    const err = new Error(reason);
+    for (const [, pending] of this.pendingSteeringPreviews) {
+      this.timers.clearTimeout(pending.timer);
+      pending.reject(err);
+    }
+    this.pendingSteeringPreviews.clear();
+    for (const [, pending] of this.pendingSteeringConfirms) {
+      this.timers.clearTimeout(pending.timer);
+      pending.reject(err);
+    }
+    this.pendingSteeringConfirms.clear();
   }
 
   private scheduleReconnect(): void {
