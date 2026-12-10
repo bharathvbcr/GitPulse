@@ -1,35 +1,38 @@
 #!/usr/bin/env bash
-# Install DevMap for a Claude Code cloud environment, an SSH host, or the dev
-# container. Idempotent. One owner of the pin: DEVMAP_REV in
+# Install DevMap and standalone Waylode CLI binaries (`waylode-mcp` and
+# `waylode-hook`) for a Claude Code cloud environment, an SSH host, or the dev
+# container. Idempotent. One owner of the DevMap pin: DEVMAP_REV in
 # .github/workflows/ci.yml (read from there, never copied into this file).
 #
-# DevMap is the only Waylode tool this can provide on Linux. `waylode-mcp`
-# (legacy `gitpulse-mcp`) has no published Linux build, so it is NOT installed
-# here; docs/CLOUD_SESSIONS.md describes building the headless one from source.
+# Waylode CLI binaries are downloaded from the version-matched GitHub Release
+# tarball (`waylode-cli_<version>_linux_<arch>.tar.gz`) and verified against
+# `Waylode_<version>_SHA256SUMS.txt`.
 #
-# Default exit status is 0 even when DevMap could not be installed (or anything
-# else went wrong), because a setup script that exits non-zero blocks the whole
-# cloud session. The outcome is the last line: "devmap: AVAILABLE ..." or
-# "devmap: UNAVAILABLE: <reason>". Only --strict (or DEVMAP_SETUP_STRICT=1)
-# turns UNAVAILABLE into exit 1.
+# Default exit status is 0 even when DevMap or Waylode CLI could not be
+# installed (or anything else went wrong), because a setup script that exits
+# non-zero blocks the whole cloud session. The outcome is the last line:
+# "devmap: AVAILABLE ..." or "devmap: UNAVAILABLE: <reason>". Only --strict
+# (or DEVMAP_SETUP_STRICT=1) turns UNAVAILABLE into exit 1.
 #
 #   scripts/cloud/setup.sh [--strict]
 #
-# Layout: as root (a cloud VM) devmap is a real 0755 copy in /usr/local/bin and
-# the stamp is in /usr/local/share/waylode-devmap (falling back to legacy
+# Layout: as root (a cloud VM) binaries are real 0755 copies in /usr/local/bin
+# and the stamps are in /usr/local/share/waylode-devmap (falling back to legacy
 # /usr/local/share/gitpulse-devmap for existing stamps), readable by the session
-# user. As a normal user it is $HOME/.local/bin and
+# user. As a normal user they are in $HOME/.local/bin and
 # $HOME/.local/share/waylode-devmap.
 #
 # Environment (all optional):
 #   DEVMAP_REV                  pinned commit; wins over ci.yml
-#   DEVMAP_BIN_DIR              where `devmap` lands
+#   DEVMAP_BIN_DIR              where `devmap`, `waylode-mcp`, and `waylode-hook` land
 #   DEVMAP_STATE_DIR            stamp + build scratch
 #   DEVMAP_SYSROOT              prefix for the root layout (tests)
 #   DEVMAP_INSTALL_TIMEOUT      seconds for the cargo build     (1800)
-#   DEVMAP_DOWNLOAD_TIMEOUT     seconds for fetching ci.yml     (120)
-#   WAYLODE_RAW_BASE            where ci.yml is fetched from when the script is
+#   DEVMAP_DOWNLOAD_TIMEOUT     seconds for downloads           (120)
+#   WAYLODE_RAW_BASE            where ci.yml/package.json are fetched from when the script is
 #                               pasted without the repo (fallback: GITPULSE_RAW_BASE)
+#   WAYLODE_CLI_VERSION         Waylode release version to install; wins over package.json
+#   WAYLODE_RELEASE_BASE        override release download URL base (tests/mirrors)
 set -Eeuo pipefail
 
 STRICT="${DEVMAP_SETUP_STRICT:-0}"
@@ -40,11 +43,11 @@ for arg in "$@"; do
   esac
 done
 
-NO_MCP="waylode-mcp (legacy gitpulse-mcp): no published Linux build; not installed by this script (a headless build from source is in docs/CLOUD_SESSIONS.md)"
+CLI_STATUS="waylode-cli: UNAVAILABLE: not attempted"
 
 # Last-line outcome. Never prints AVAILABLE for anything that was not verified.
 unavailable() {
-  echo "$NO_MCP"
+  echo "$CLI_STATUS"
   echo "devmap: UNAVAILABLE: $1"
   if [ "$STRICT" = 1 ]; then exit 1; fi
   exit 0
@@ -80,6 +83,7 @@ fi
 BIN_DIR="${DEVMAP_BIN_DIR:-$DEF_BIN}"
 STATE_DIR="${DEVMAP_STATE_DIR:-$DEF_STATE}"
 STAMP="$STATE_DIR/stamp"
+CLI_STAMP="$STATE_DIR/waylode-cli-stamp"
 LEGACY_STAMP="$LEGACY_STATE/stamp"
 
 # run_bounded SECONDS CMD...: kill CMD and its children when it overruns.
@@ -145,9 +149,127 @@ report_ok() { # $1 = how
   local ver
   ver="$("$BIN_DIR/devmap" --version 2>&1 | head -n 1 || true)"
   [ -n "$ver" ] || unavailable "installed binary failed to run --version"
-  echo "$NO_MCP"
+  echo "$CLI_STATUS"
   echo "devmap: AVAILABLE $ver at $BIN_DIR/devmap ($1)"
   exit 0
+}
+
+resolve_cli_version() {
+  local here pkg ver=""
+  if [ -n "${WAYLODE_CLI_VERSION:-}" ]; then
+    printf '%s\n' "${WAYLODE_CLI_VERSION#v}"
+    return
+  fi
+  here="$(cd "$(dirname "${BASH_SOURCE[0]:-$0}")" 2>/dev/null && pwd || true)"
+  pkg="$here/../../package.json"
+  if [ -n "$here" ] && [ -f "$pkg" ]; then
+    ver="$(sed -n 's/^[[:space:]]*"version":[[:space:]]*"\([^"]*\)"[[:space:]]*,\?[[:space:]]*$/\1/p' "$pkg" | head -n 1 || true)"
+  elif command -v curl >/dev/null 2>&1; then
+    ver="$(curl -fsSL --max-time "$DOWNLOAD_TIMEOUT" "$RAW_BASE/package.json" 2>/dev/null \
+      | sed -n 's/^[[:space:]]*"version":[[:space:]]*"\([^"]*\)"[[:space:]]*,\?[[:space:]]*$/\1/p' | head -n 1 || true)"
+  fi
+  printf '%s\n' "${ver#v}"
+}
+
+install_waylode_cli() {
+  local os arch cli_arch ver archive sums release_base tmpdir expected_sum actual_sum mcp_ver
+  os="$(uname -s 2>/dev/null || echo unknown)"
+  if [ "$os" != "Linux" ]; then
+    CLI_STATUS="waylode-cli: UNAVAILABLE: standalone Linux CLI installer skipped on $os"
+    return 0
+  fi
+  arch="$(uname -m 2>/dev/null || echo unknown)"
+  case "$arch" in
+    x86_64|amd64) cli_arch="x86_64" ;;
+    aarch64|arm64) cli_arch="aarch64" ;;
+    *)
+      CLI_STATUS="waylode-cli: UNAVAILABLE: unsupported Linux architecture $arch"
+      return 0
+      ;;
+  esac
+  ver="$(resolve_cli_version)"
+  if [ -z "$ver" ]; then
+    CLI_STATUS="waylode-cli: UNAVAILABLE: could not determine Waylode release version"
+    return 0
+  fi
+  if [ -x "$BIN_DIR/waylode-mcp" ] && [ -x "$BIN_DIR/waylode-hook" ] \
+    && [ -f "$CLI_STAMP" ] && [ "$(cat "$CLI_STAMP" 2>/dev/null || true)" = "release $ver $cli_arch" ] \
+    && "$BIN_DIR/waylode-mcp" --version >/dev/null 2>&1; then
+    mcp_ver="$("$BIN_DIR/waylode-mcp" --version 2>&1 | head -n 1 || true)"
+    CLI_STATUS="waylode-cli: AVAILABLE ${mcp_ver:-$ver} at $BIN_DIR/waylode-mcp and $BIN_DIR/waylode-hook (already installed at release v$ver $cli_arch)"
+    return 0
+  fi
+  if ! command -v curl >/dev/null 2>&1; then
+    CLI_STATUS="waylode-cli: UNAVAILABLE: curl not found"
+    return 0
+  fi
+  if ! command -v tar >/dev/null 2>&1; then
+    CLI_STATUS="waylode-cli: UNAVAILABLE: tar not found"
+    return 0
+  fi
+  if ! command -v sha256sum >/dev/null 2>&1 && ! command -v shasum >/dev/null 2>&1; then
+    CLI_STATUS="waylode-cli: UNAVAILABLE: sha256sum/shasum not found"
+    return 0
+  fi
+  if ! mkdir -p "$BIN_DIR" "$STATE_DIR" 2>/dev/null; then
+    CLI_STATUS="waylode-cli: UNAVAILABLE: cannot create $BIN_DIR or $STATE_DIR"
+    return 0
+  fi
+  archive="waylode-cli_${ver}_linux_${cli_arch}.tar.gz"
+  sums="Waylode_${ver}_SHA256SUMS.txt"
+  release_base="${WAYLODE_RELEASE_BASE:-https://github.com/bharathvbcr/GitPulse/releases/download/v${ver}}"
+  tmpdir="$(mktemp -d 2>/dev/null || true)"
+  if [ -z "$tmpdir" ]; then
+    CLI_STATUS="waylode-cli: UNAVAILABLE: cannot create temp directory"
+    return 0
+  fi
+  if ! curl -fsSL --max-time "$DOWNLOAD_TIMEOUT" -o "$tmpdir/$sums" "$release_base/$sums" 2>/dev/null; then
+    rm -rf "$tmpdir"
+    CLI_STATUS="waylode-cli: UNAVAILABLE: failed to download $sums from $release_base"
+    return 0
+  fi
+  if ! curl -fsSL --max-time "$DOWNLOAD_TIMEOUT" -o "$tmpdir/$archive" "$release_base/$archive" 2>/dev/null; then
+    rm -rf "$tmpdir"
+    CLI_STATUS="waylode-cli: UNAVAILABLE: failed to download $archive from $release_base"
+    return 0
+  fi
+  expected_sum="$(awk -v target="$archive" '$2 == target || $2 == "*" target { print $1; exit }' "$tmpdir/$sums")"
+  if [ -z "$expected_sum" ] || [ "${#expected_sum}" -ne 64 ]; then
+    rm -rf "$tmpdir"
+    CLI_STATUS="waylode-cli: UNAVAILABLE: $archive not found in $sums"
+    return 0
+  fi
+  if command -v sha256sum >/dev/null 2>&1; then
+    actual_sum="$(sha256sum "$tmpdir/$archive" | awk '{ print $1 }')"
+  else
+    actual_sum="$(shasum -a 256 "$tmpdir/$archive" | awk '{ print $1 }')"
+  fi
+  if [ "$actual_sum" != "$expected_sum" ]; then
+    rm -rf "$tmpdir"
+    CLI_STATUS="waylode-cli: UNAVAILABLE: SHA-256 mismatch for $archive"
+    return 0
+  fi
+  if ! tar -xzf "$tmpdir/$archive" -C "$tmpdir" waylode-mcp waylode-hook 2>/dev/null; then
+    rm -rf "$tmpdir"
+    CLI_STATUS="waylode-cli: UNAVAILABLE: failed to extract waylode-mcp and waylode-hook from $archive"
+    return 0
+  fi
+  if ! install -m 0755 "$tmpdir/waylode-mcp" "$BIN_DIR/waylode-mcp" 2>/dev/null \
+    || ! install -m 0755 "$tmpdir/waylode-hook" "$BIN_DIR/waylode-hook" 2>/dev/null; then
+    rm -rf "$tmpdir"
+    CLI_STATUS="waylode-cli: UNAVAILABLE: cannot install waylode-mcp/waylode-hook into $BIN_DIR"
+    return 0
+  fi
+  rm -rf "$tmpdir"
+  printf '%s\n' "release $ver $cli_arch" > "$CLI_STAMP" 2>/dev/null || true
+  chmod 0644 "$CLI_STAMP" 2>/dev/null || true
+  mcp_ver="$("$BIN_DIR/waylode-mcp" --version 2>&1 | head -n 1 || true)"
+  if [ -z "$mcp_ver" ]; then
+    CLI_STATUS="waylode-cli: UNAVAILABLE: installed waylode-mcp failed to run --version"
+    return 0
+  fi
+  CLI_STATUS="waylode-cli: AVAILABLE $mcp_ver at $BIN_DIR/waylode-mcp and $BIN_DIR/waylode-hook (verified $archive)"
+  return 0
 }
 
 existing_stamp() {
@@ -157,6 +279,8 @@ existing_stamp() {
     cat "$LEGACY_STAMP"
   fi
 }
+
+install_waylode_cli || true
 
 resolve_rev
 REV_OK=0

@@ -7,8 +7,10 @@ use std::sync::{mpsc, Arc, Mutex};
 use std::time::Duration;
 use tauri::{Emitter, Manager};
 
+#[path = "notifications/graft.rs"]
 mod graft;
 #[cfg(target_os = "macos")]
+#[path = "notifications/macos.rs"]
 mod macos;
 #[cfg(target_os = "macos")]
 use macos as platform;

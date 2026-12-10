@@ -6977,6 +6977,7 @@ dependencies = [
  "url",
  "vt100",
  "waylode-protocol",
+ "waylode-radar-core",
  "windows-sys 0.61.2",
  "wry",
  "zeroize",
@@ -6998,6 +6999,45 @@ dependencies = [
  "snow",
  "thiserror 2.0.20",
  "x25519-dalek",
+ "zeroize",
+]
+
+[[package]]
+name = "waylode-radar-core"
+version = "0.2.0-beta.2"
+dependencies = [
+ "base64 0.23.1",
+ "dc-glob",
+ "dc-redact",
+ "dc-regress",
+ "dc-regress-store",
+ "dc-store",
+ "devmap-extract",
+ "devmap-query",
+ "devmap-resolve",
+ "devmap-store",
+ "ed25519-dalek",
+ "futures-util",
+ "getrandom 0.4.3",
+ "gix",
+ "http",
+ "libc",
+ "log",
+ "notify",
+ "rayon",
+ "regex",
+ "reqwest",
+ "rusqlite",
+ "rustls",
+ "rustls-native-certs",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "tokio",
+ "tokio-tungstenite",
+ "url",
+ "waylode-protocol",
+ "windows-sys 0.61.2",
  "zeroize",
 ]
 

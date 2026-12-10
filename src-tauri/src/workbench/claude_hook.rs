@@ -437,6 +437,7 @@ pub(crate) fn merge_hooks(existing: Option<&Value>, addition: Value) -> Value {
 }
 
 #[cfg(all(test, unix))]
+#[path = "claude_hook/notify_tests.rs"]
 mod notify_tests;
 
 #[cfg(test)]

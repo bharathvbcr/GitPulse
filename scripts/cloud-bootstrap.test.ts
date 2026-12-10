@@ -418,7 +418,7 @@ describe.skipIf(process.platform === "win32")("scripts/cloud/setup.sh", () => {
     const last = r.stdout.trim().split("\n").at(-1) ?? "";
     expect(last).toMatch(/^devmap: UNAVAILABLE: cargo not found/);
     expect(r.stdout).not.toMatch(/devmap: AVAILABLE/);
-    expect(r.stdout).toMatch(/waylode-mcp \(legacy gitpulse-mcp\): no published Linux build; not installed by this script/);
+    expect(r.stdout).toMatch(/waylode-cli: UNAVAILABLE:/);
     expect(r.stdout).not.toMatch(/desktop-only trust/);
     expect(existsSync(path.join(s.home, "bin/devmap"))).toBe(false);
     expect(s.run(setup, ["--strict"], {}, false).status).toBe(1);
@@ -586,6 +586,55 @@ describe.skipIf(process.platform === "win32")("scripts/cloud/setup.sh", () => {
     const r = s.run(setup, [], { DEVMAP_INSTALL_TIMEOUT: "1" });
     expect(lastLine(r.stdout)).toMatch(/timed out after 1s/);
     expect(() => process.kill(Number(readFileSync(pidFile, "utf8").trim()), 0)).toThrow();
+  });
+
+  it("downloads, SHA-256 verifies, and installs waylode-mcp and waylode-hook from the Linux CLI tarball, and rejects tampered digests", () => {
+    const s = sandbox();
+    s.stub("cargo", cargoOk);
+    const releaseDir = path.join(s.dir, "release");
+    const stageDir = path.join(s.dir, "stage");
+    mkdirSync(releaseDir, { recursive: true });
+    mkdirSync(stageDir, { recursive: true });
+    const ver = "1.2.3";
+    const rawArch = spawnSync("uname", ["-m"], { encoding: "utf8" }).stdout.trim();
+    const cliArch = rawArch === "aarch64" || rawArch === "arm64" ? "aarch64" : "x86_64";
+    const archiveName = `waylode-cli_${ver}_linux_${cliArch}.tar.gz`;
+    const sumsName = `Waylode_${ver}_SHA256SUMS.txt`;
+    writeFileSync(path.join(stageDir, "waylode-mcp"), '#!/bin/bash\necho "waylode-mcp 1.2.3"\n');
+    writeFileSync(path.join(stageDir, "waylode-hook"), '#!/bin/bash\necho "waylode-hook 1.2.3"\n');
+    chmodSync(path.join(stageDir, "waylode-mcp"), 0o755);
+    chmodSync(path.join(stageDir, "waylode-hook"), 0o755);
+    const tarRes = spawnSync("tar", ["-czf", path.join(releaseDir, archiveName), "-C", stageDir, "waylode-mcp", "waylode-hook"]);
+    expect(tarRes.status).toBe(0);
+    const shaRes = spawnSync("sha256sum", [path.join(releaseDir, archiveName)], { encoding: "utf8" });
+    const digest = shaRes.stdout.trim().split(/\s+/)[0];
+    writeFileSync(path.join(releaseDir, sumsName), `${digest}  ${archiveName}\n`);
+
+    // Stub curl to serve files from releaseDir when URL starts with https://mock.release/
+    s.stub(
+      "curl",
+      `out=""\nurl=""\nwhile [ $# -gt 0 ]; do\n  case "$1" in\n    -o) out="$2"; shift 2 ;;\n    http*) url="$1"; shift ;;\n    *) shift ;;\n  esac\ndone\nname="$(basename "$url")"\nif [ -f "${releaseDir}/$name" ]; then\n  cp "${releaseDir}/$name" "$out"\n  exit 0\nfi\nexit 22`,
+    );
+
+    const r = s.run(setup, [], { WAYLODE_CLI_VERSION: ver, WAYLODE_RELEASE_BASE: "https://mock.release" });
+    expect(r.status).toBe(0);
+    expect(r.stdout).toMatch(/waylode-cli: AVAILABLE waylode-mcp 1\.2\.3/);
+    expect(existsSync(path.join(s.home, "bin/waylode-mcp"))).toBe(true);
+    expect(existsSync(path.join(s.home, "bin/waylode-hook"))).toBe(true);
+    expect(readFileSync(path.join(s.home, "state/waylode-cli-stamp"), "utf8").trim()).toBe(`release ${ver} ${cliArch}`);
+
+    // Tampered checksum must be rejected without overwriting binaries.
+    const s2 = sandbox();
+    s2.stub("cargo", cargoOk);
+    writeFileSync(path.join(releaseDir, sumsName), `${"0".repeat(64)}  ${archiveName}\n`);
+    s2.stub(
+      "curl",
+      `out=""\nurl=""\nwhile [ $# -gt 0 ]; do\n  case "$1" in\n    -o) out="$2"; shift 2 ;;\n    http*) url="$1"; shift ;;\n    *) shift ;;\n  esac\ndone\nname="$(basename "$url")"\nif [ -f "${releaseDir}/$name" ]; then\n  cp "${releaseDir}/$name" "$out"\n  exit 0\nfi\nexit 22`,
+    );
+    const r2 = s2.run(setup, [], { WAYLODE_CLI_VERSION: ver, WAYLODE_RELEASE_BASE: "https://mock.release" });
+    expect(r2.status).toBe(0);
+    expect(r2.stdout).toMatch(/waylode-cli: UNAVAILABLE: SHA-256 mismatch/);
+    expect(existsSync(path.join(s2.home, "bin/waylode-mcp"))).toBe(false);
   });
 
   it("the devcontainer setup calls the same installer", () => {

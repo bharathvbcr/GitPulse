@@ -172,6 +172,7 @@ jobs:
         with:
           workspaces: |
             src-tauri
+            crates/waylode-radar-core
             crates/waylode-worktree
             crates/waylode-gate-proxy
             src-tauri/crates/waylode-vt
@@ -292,6 +293,15 @@ jobs:
 
       - name: Rust Cargo Clippy
         run: cargo clippy --manifest-path src-tauri/Cargo.toml --locked --all-targets -- -D warnings
+
+      - name: Radar Core Crate Format Check
+        run: cargo fmt --manifest-path crates/waylode-radar-core/Cargo.toml -- --check
+
+      - name: Radar Core Crate Clippy
+        run: cargo clippy --manifest-path crates/waylode-radar-core/Cargo.toml --locked --all-targets -- -D warnings
+
+      - name: Radar Core Crate Tests
+        run: cargo test --manifest-path crates/waylode-radar-core/Cargo.toml --locked --no-fail-fast -- --test-threads=1
 
       - name: Worktree Crate Format Check
         run: cargo fmt --manifest-path crates/waylode-worktree/Cargo.toml -- --check
@@ -908,9 +918,152 @@ jobs:
           if-no-files-found: error
           retention-days: 7
 
+  # Standalone headless CLI archives (`waylode-mcp` + `waylode-hook`) built from
+  # `crates/waylode-radar-core` with zero Tauri, GTK, WebKit, syntect, markdev,
+  # or portable-pty dependencies. Maintains the ubuntu-22.04 glibc floor on Linux.
+  cli-release:
+    name: Build CLI (${{ matrix.runner }})
+    permissions:
+      contents: read
+    needs: [preflight]
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: 'ubuntu-22.04'
+            os_label: 'linux'
+            arch: 'x86_64'
+            ext: 'tar.gz'
+            limit: 45
+          - runner: 'ubuntu-22.04-arm'
+            os_label: 'linux'
+            arch: 'aarch64'
+            ext: 'tar.gz'
+            limit: 45
+          - runner: 'macos-latest'
+            os_label: 'macos'
+            arch: 'universal'
+            ext: 'tar.gz'
+            limit: 60
+          - runner: 'windows-latest'
+            os_label: 'windows'
+            arch: 'x64'
+            ext: 'zip'
+            limit: 45
+          - runner: 'windows-11-arm'
+            os_label: 'windows'
+            arch: 'arm64'
+            ext: 'zip'
+            limit: 45
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: ${{ matrix.limit }}
+    steps:
+      - name: Checkout Release Tag
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          ref: ${{ needs.preflight.outputs.commit }}
+          fetch-tags: true
+          persist-credentials: false
+
+      - name: Setup Rust Toolchain
+        uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable
+        with:
+          toolchain: '1.100.0'
+          targets: ${{ matrix.os_label == 'macos' && 'aarch64-apple-darwin,x86_64-apple-darwin' || '' }}
+
+      - name: Key the Rust cache to this runner image
+        shell: bash
+        run: echo "RUST_CACHE_PREFIX=${ImageOS:-unknown}-${ImageVersion:-unknown}-cli-gp3" >> "$GITHUB_ENV"
+
+      - name: Rust Cache
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          workspaces: crates/waylode-radar-core
+          prefix-key: ${{ env.RUST_CACHE_PREFIX }}
+          save-if: ${{ github.event_name == 'push' }}
+          cache-on-failure: true
+
+      - name: Build Standalone CLI Binaries (Linux & Windows)
+        if: matrix.os_label != 'macos'
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo build --release --locked --manifest-path crates/waylode-radar-core/Cargo.toml --bin waylode-mcp --bin waylode-hook
+
+      - name: Verify Zero GTK/WebKit Dynamic Links (Linux)
+        if: matrix.os_label == 'linux'
+        shell: bash
+        run: |
+          set -euo pipefail
+          for bin in crates/waylode-radar-core/target/release/waylode-mcp crates/waylode-radar-core/target/release/waylode-hook; do
+            echo "=== readelf -d $bin ==="
+            deps="$(readelf -d "$bin" | grep '(NEEDED)' || true)"
+            echo "$deps"
+            if echo "$deps" | grep -iE 'libgtk|libwebkit|libgdk|libjavascriptcoregtk|libappindicator|libayatana'; then
+              echo "::error::$bin links forbidden GUI library"
+              exit 1
+            fi
+          done
+
+      - name: Build Universal CLI Binaries (macOS)
+        if: matrix.os_label == 'macos'
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo build --release --locked --manifest-path crates/waylode-radar-core/Cargo.toml --target aarch64-apple-darwin --bin waylode-mcp --bin waylode-hook
+          cargo build --release --locked --manifest-path crates/waylode-radar-core/Cargo.toml --target x86_64-apple-darwin --bin waylode-mcp --bin waylode-hook
+          out="$RUNNER_TEMP/cli-stage"
+          mkdir -p "$out"
+          for bin in waylode-mcp waylode-hook; do
+            lipo -create \
+              "crates/waylode-radar-core/target/aarch64-apple-darwin/release/$bin" \
+              "crates/waylode-radar-core/target/x86_64-apple-darwin/release/$bin" \
+              -output "$out/$bin"
+            chmod 0755 "$out/$bin"
+            archs="$(lipo -archs "$out/$bin" | tr ' ' '\n' | sort | tr '\n' ' ' | sed 's/ $//')"
+            if [ "$archs" != "arm64 x86_64" ]; then
+              echo "::error::$bin is not universal ($archs)."
+              exit 1
+            fi
+          done
+
+      - name: Package Standalone CLI Archive
+        shell: bash
+        env:
+          OS_LABEL: ${{ matrix.os_label }}
+          ARCH: ${{ matrix.arch }}
+          EXT: ${{ matrix.ext }}
+        run: |
+          set -euo pipefail
+          version="${RELEASE_TAG#v}"
+          archive="waylode-cli_${version}_${OS_LABEL}_${ARCH}.${EXT}"
+          outDir="$RUNNER_TEMP/release-assets"
+          stage="$RUNNER_TEMP/cli-stage"
+          mkdir -p "$outDir" "$stage"
+          if [ "$OS_LABEL" = "linux" ]; then
+            install -m 0755 crates/waylode-radar-core/target/release/waylode-mcp "$stage/waylode-mcp"
+            install -m 0755 crates/waylode-radar-core/target/release/waylode-hook "$stage/waylode-hook"
+            tar -czf "$outDir/$archive" -C "$stage" waylode-mcp waylode-hook
+          elif [ "$OS_LABEL" = "macos" ]; then
+            tar -czf "$outDir/$archive" -C "$stage" waylode-mcp waylode-hook
+          else
+            cp crates/waylode-radar-core/target/release/waylode-mcp.exe "$stage/waylode-mcp.exe"
+            cp crates/waylode-radar-core/target/release/waylode-hook.exe "$stage/waylode-hook.exe"
+            (cd "$stage" && 7z a -tzip "$outDir/$archive" waylode-mcp.exe waylode-hook.exe)
+          fi
+          ls -lh "$outDir/$archive"
+
+      - name: Upload Built CLI Archive Artifact
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: release-assets-cli-${{ matrix.runner }}
+          path: ${{ runner.temp }}/release-assets
+          if-no-files-found: error
+          retention-days: 7
+
   publish:
     name: Publish Draft Installers
-    needs: [preflight, tests, prepare, release, macos-bundle]
+    needs: [preflight, tests, prepare, release, macos-bundle, cli-release]
     runs-on: ubuntu-latest
     timeout-minutes: 20
     # Holds contents: write solely to verify the prepared draft identity and
@@ -1012,7 +1165,7 @@ jobs:
   # uploads on a rerun and never touches an installer.
   attest:
     name: Checksums & SBOMs
-    needs: [preflight, tests, prepare, release, publish]
+    needs: [preflight, tests, prepare, release, cli-release, publish]
     runs-on: ubuntu-latest
     timeout-minutes: 20
     permissions:
@@ -1084,7 +1237,7 @@ jobs:
 
   verify:
     name: Verify Release Completeness
-    needs: [preflight, tests, prepare, release, macos-frontend, macos-arch, macos-bundle, publish, attest]
+    needs: [preflight, tests, prepare, release, macos-frontend, macos-arch, macos-bundle, cli-release, publish, attest]
     # Runs even when a platform leg failed — that is precisely the case this
     # job exists to report. Without it, `fail-fast: false` produces a draft
     # release that looks finished while silently missing a platform.
@@ -1117,6 +1270,7 @@ jobs:
           echo "macOS frontend job result: ${{ needs.macos-frontend.result }}"
           echo "macOS compile jobs aggregate result: ${{ needs.macos-arch.result }}"
           echo "macOS bundle job result: ${{ needs.macos-bundle.result }}"
+          echo "CLI release job aggregate result: ${{ needs.cli-release.result }}"
           echo "publish job result: ${{ needs.publish.result }}"
           echo "attest job result: ${{ needs.attest.result }}"
           if [ "${{ needs.preflight.result }}" != "success" ]; then
@@ -1137,6 +1291,10 @@ jobs:
           fi
           if [ "${{ needs.macos-frontend.result }}" != "success" ] || [ "${{ needs.macos-arch.result }}" != "success" ] || [ "${{ needs.macos-bundle.result }}" != "success" ]; then
             echo "::error::The macOS build did not finish (frontend ${{ needs.macos-frontend.result }}, compile ${{ needs.macos-arch.result }}, bundle ${{ needs.macos-bundle.result }}). The draft release for $RELEASE_TAG is INCOMPLETE — do not publish it."
+            exit 1
+          fi
+          if [ "${{ needs.cli-release.result }}" != "success" ]; then
+            echo "::error::At least one standalone CLI archive failed to build or stage. The draft release for $RELEASE_TAG is INCOMPLETE — do not publish it."
             exit 1
           fi
           if [ "${{ needs.publish.result }}" != "success" ]; then

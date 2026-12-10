@@ -931,7 +931,7 @@ fn running_out_of_time_prints_no_path_and_says_whether_git_had_started() {
 }
 
 fn manifest() -> serde_json::Value {
-    let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../plugins/waylode/hooks/hooks.json");
+    let path = crate::test_support::repo_root().join("plugins/waylode/hooks/hooks.json");
     serde_json::from_str(&fs::read_to_string(path).unwrap()).unwrap()
 }
 
@@ -959,8 +959,8 @@ fn the_plugin_registers_both_events_through_the_launcher_inside_the_deadline() {
             "{event}: {worst:?} >= {timeout}s"
         );
     }
-    assert!(Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("../plugins/waylode")
+    assert!(crate::test_support::repo_root()
+        .join("plugins/waylode")
         .join(LAUNCHER)
         .is_file());
 }
@@ -975,8 +975,8 @@ fn launch(
 ) -> std::process::Output {
     use crate::procguard::LockedSpawn;
     use std::io::Write;
-    let launcher = Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("../plugins/waylode")
+    let launcher = crate::test_support::repo_root()
+        .join("plugins/waylode")
         .join(LAUNCHER);
     let mut child = std::process::Command::new("sh")
         .arg(launcher)

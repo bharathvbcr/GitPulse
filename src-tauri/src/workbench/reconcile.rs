@@ -374,9 +374,7 @@ fn reconciler() -> String {
 }
 
 fn observe(state: &WorkbenchState, run: &Value, views: &HostedViews) -> Verdict {
-    let tracked = state
-        .terminals()
-        .map(|terminals| crate::terminal::tracks_run(terminals, run["id"].as_str().unwrap_or("")));
+    let tracked = state.tracks_run(run["id"].as_str().unwrap_or(""));
     let verdict = judge(
         run,
         tracked,

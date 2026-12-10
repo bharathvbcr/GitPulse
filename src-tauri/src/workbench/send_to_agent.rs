@@ -739,4 +739,5 @@ fn mailbox_error(error: MailboxError) -> WorkbenchError {
 }
 
 #[cfg(test)]
+#[path = "send_to_agent/tests.rs"]
 mod tests;

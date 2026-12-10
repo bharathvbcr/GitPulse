@@ -20,6 +20,7 @@ import { existsSync, readFileSync, renameSync, unlinkSync, writeFileSync } from 
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import {
+  APP_VERSIONED_CRATES,
   BETA_BUNDLE_TARGETS,
   CRATE_NAME,
   MARKETPLACE_MANIFESTS,
@@ -354,7 +355,15 @@ export function bumpReleaseVersion(options) {
 
   // 3. src-tauri/Cargo.toml & src-tauri/Cargo.lock
   plan(sources.cargoTomlPath, (src) => rewriteCargoTomlVersion(src, version));
-  plan(sources.cargoLockPath, (src) => rewriteCargoLockVersion(src, CRATE_NAME, version));
+  plan(sources.cargoLockPath, (src) => {
+    let next = rewriteCargoLockVersion(src, CRATE_NAME, version);
+    for (const crateName of APP_VERSIONED_CRATES) {
+      if (parseCargoLockVersion(next, crateName) !== null) {
+        next = rewriteCargoLockVersion(next, crateName, version);
+      }
+    }
+    return next;
+  });
 
   // 4. Companion crates under crates/<name>/ that track the app version: their
   // Cargo.lock records the app crate, or they are named in APP_VERSIONED_CRATES
@@ -370,6 +379,11 @@ export function bumpReleaseVersion(options) {
       if (parseCargoLockVersion(next, CRATE_NAME) !== null) next = rewriteCargoLockVersion(next, CRATE_NAME, version);
       if (companionName && companionName !== CRATE_NAME && parseCargoLockVersion(next, companionName) !== null) {
         next = rewriteCargoLockVersion(next, companionName, version);
+      }
+      for (const crateName of APP_VERSIONED_CRATES) {
+        if (crateName !== companionName && parseCargoLockVersion(next, crateName) !== null) {
+          next = rewriteCargoLockVersion(next, crateName, version);
+        }
       }
       return next;
     });

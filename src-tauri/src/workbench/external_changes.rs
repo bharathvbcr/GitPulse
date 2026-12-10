@@ -28,6 +28,7 @@
 //! and wakes about twice a minute instead of every two seconds.
 
 #[doc(hidden)]
+#[path = "external_changes/bench_seam.rs"]
 pub mod bench_seam;
 
 use super::store_probe::{ChangeProbe, FileId};

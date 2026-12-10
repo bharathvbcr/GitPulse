@@ -46,9 +46,13 @@ impl Drop for InsideLogger {
 /// to the app (the headless binaries link the library without its commands),
 /// so the half the commands use is unused there.
 #[cfg_attr(not(feature = "gui"), allow(dead_code))]
+#[path = "logging/crash.rs"]
 pub(crate) mod crash;
+#[path = "logging/forward.rs"]
 pub(crate) mod forward;
+#[path = "logging/performance.rs"]
 pub(crate) mod performance;
+#[path = "logging/retention.rs"]
 pub(crate) mod retention;
 
 pub use forward::{ForwardOutcome, FrontendLogEntry};

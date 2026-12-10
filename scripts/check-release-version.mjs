@@ -360,7 +360,7 @@ export function discoverCrateLocks(root) {
  * do not depend on the app crate, so their lock never records it and the
  * lock-based discovery cannot see them. Named here instead.
  */
-export const APP_VERSIONED_CRATES = Object.freeze(["waylode-gate-proxy"]);
+export const APP_VERSIONED_CRATES = Object.freeze(["waylode-gate-proxy", "waylode-radar-core"]);
 
 /**
  * Whether a `crates/<name>/` crate must track the app version: its lock
@@ -538,6 +538,23 @@ export function collectVersions(sources) {
   add(`src-tauri/Cargo.lock (${CRATE_NAME})`, sources.cargoLockPath, () =>
     parseCargoLockVersion(readFileSync(sources.cargoLockPath, "utf8"), CRATE_NAME),
   );
+  // Any APP_VERSIONED_CRATES that src-tauri depends on by path (e.g.
+  // `waylode-radar-core`) also appear in src-tauri/Cargo.lock and must stay in
+  // lockstep with the app version so `--locked` desktop builds never fail.
+  if (existsSync(sources.cargoLockPath)) {
+    try {
+      const appLockText = readFileSync(sources.cargoLockPath, "utf8");
+      for (const crateName of APP_VERSIONED_CRATES) {
+        if (parseCargoLockVersion(appLockText, crateName) !== null) {
+          add(`src-tauri/Cargo.lock (${crateName})`, sources.cargoLockPath, () =>
+            parseCargoLockVersion(appLockText, crateName),
+          );
+        }
+      }
+    } catch {
+      // Unreadable src-tauri/Cargo.lock is already reported above.
+    }
+  }
   // A crate under crates/ that depends on the app by path records the app's
   // version in its own lock, and `--locked` refuses to build it once that
   // copy lags. Its own `[package]` version and lock entry must also track the

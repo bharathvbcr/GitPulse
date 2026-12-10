@@ -2798,4 +2798,5 @@ fn read_message(path: &Path) -> Result<String, MailboxError> {
 }
 
 #[cfg(test)]
+#[path = "agent_mailbox/tests.rs"]
 mod tests;

@@ -429,6 +429,7 @@ pub fn park_when_idle_for(
 /// The report for this app's terminals: the sampler's last scan, the
 /// notifier's standing reports, each terminal's quiet time, the conversation
 /// ids the agents' hooks reported, and the build slots.
+#[cfg(feature = "gui")]
 pub fn report(state: &crate::terminal::TerminalSessions) -> IdleReport {
     let settings = crate::tool_config::host_load_idle();
     let procs = super::status().procs;
@@ -535,6 +536,7 @@ fn close_parked(
 /// Parks one session: the check, the native dialog, the check again, then the
 /// terminal is closed, its row is marked for reopening, and the ledger says so.
 /// Only ever called from a click (`cmd_host_load_park`).
+#[cfg(feature = "gui")]
 pub fn park_session(
     state: &crate::terminal::TerminalSessions,
     session_id: &str,

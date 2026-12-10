@@ -2075,12 +2075,17 @@ fn write_ledger(
 }
 
 #[cfg(test)]
+#[path = "governor/adv2.rs"]
 mod adv2;
 #[cfg(test)]
+#[path = "governor/exec_latency_tests.rs"]
 mod exec_latency_tests;
 #[cfg(test)]
+#[path = "governor/fill_tests.rs"]
 mod fill_tests;
 #[cfg(test)]
+#[path = "governor/tests.rs"]
 mod tests;
 #[cfg(test)]
+#[path = "governor/threshold_tests.rs"]
 mod threshold_tests;

@@ -13,47 +13,77 @@ use std::time::{Duration, Instant};
 #[cfg(feature = "gui")]
 use tauri::{Emitter, State};
 
+#[path = "workbench/agent_models.rs"]
 pub(crate) mod agent_models;
 #[doc(hidden)]
+#[path = "workbench/agent_worktree.rs"]
 pub mod agent_worktree;
+#[path = "workbench/agy_plugin.rs"]
 pub(crate) mod agy_plugin;
 #[doc(hidden)]
+#[path = "workbench/ci_watch.rs"]
 pub(crate) mod ci_watch;
+#[path = "workbench/claude_hook.rs"]
 pub(crate) mod claude_hook;
+#[path = "workbench/conversation.rs"]
 pub mod conversation;
 #[doc(hidden)]
 #[cfg(feature = "gui")]
+#[path = "workbench/external_changes.rs"]
 pub mod external_changes;
 #[cfg(not(feature = "gui"))]
 #[path = "workbench/external_changes_headless.rs"]
 pub mod external_changes;
+#[path = "workbench/github_sync.rs"]
 mod github_sync;
+#[path = "workbench/in_flight.rs"]
 mod in_flight;
+#[path = "workbench/intake.rs"]
 pub(crate) mod intake;
+#[path = "workbench/lineage.rs"]
 mod lineage;
+#[path = "workbench/managed_run.rs"]
 pub(crate) mod managed_run;
 #[cfg(feature = "gui")]
+#[path = "workbench/notifications.rs"]
 pub(crate) mod notifications;
 #[cfg(not(feature = "gui"))]
 #[path = "workbench/notifications_headless.rs"]
 pub(crate) mod notifications;
+#[path = "workbench/organize.rs"]
 mod organize;
+#[path = "workbench/process_birth.rs"]
 pub(crate) mod process_birth;
+#[path = "workbench/queue_driver.rs"]
 mod queue_driver;
+#[path = "workbench/rate_governor.rs"]
 pub(crate) mod rate_governor;
+#[path = "workbench/receipts.rs"]
 mod receipts;
+#[path = "workbench/reconcile.rs"]
 mod reconcile;
+#[path = "workbench/retention.rs"]
 pub(crate) mod retention;
+#[path = "workbench/review.rs"]
 pub mod review;
+#[path = "workbench/send_to_agent.rs"]
 mod send_to_agent;
+#[path = "workbench/store_probe.rs"]
 pub(crate) mod store_probe;
+#[path = "workbench/suggest.rs"]
 mod suggest;
+#[path = "workbench/terminal_command.rs"]
 pub mod terminal_command;
+#[path = "workbench/terminal_launch.rs"]
 mod terminal_launch;
 #[cfg(feature = "gui")]
+#[path = "workbench/terminal_run.rs"]
 pub(crate) mod terminal_run;
+#[path = "workbench/verification_driver.rs"]
 pub(crate) mod verification_driver;
+#[path = "workbench/verification_gate.rs"]
 pub(crate) mod verification_gate;
+#[path = "workbench/verify_status.rs"]
 pub(crate) mod verify_status;
 
 const MAX_IN_FLIGHT: usize = 8;
@@ -75,6 +105,8 @@ pub(crate) use dc_store::workbench::WORKBENCH_SCHEMA;
 
 /// Identity of the Manvi child environment. Changing it retires the worker.
 type WorkerFingerprint = Option<crate::harness::sidecar::ModelSelection>;
+/// Live-run predicate attached at startup by the desktop PTY registry.
+type RunTracker = Arc<dyn Fn(&str) -> bool + Send + Sync>;
 /// An open-file scan of a directory: `Ok` only when nothing is open in it.
 #[cfg(test)]
 type OpenFiles = fn(&std::path::Path) -> Result<(), String>;
@@ -154,9 +186,10 @@ struct Inner {
     /// reads the user's setting at each launch, so a change applies to the
     /// next launch without a restart.
     live_runs: Option<u32>,
-    /// The PTY registry, attached at startup. Run reconciliation reads it to
-    /// leave alone any run whose terminal this process still holds.
-    terminals: OnceLock<crate::terminal::TerminalSessions>,
+    /// Live-run predicate attached at startup by the desktop PTY registry.
+    /// Run reconciliation reads it to leave alone any run whose terminal this
+    /// process still holds.
+    run_tracker: OnceLock<RunTracker>,
 }
 
 #[derive(Clone, Default)]
@@ -184,13 +217,14 @@ impl Drop for Reservation {
 }
 
 impl WorkbenchState {
-    /// Gives run reconciliation the PTY registry. Set once at startup.
-    pub(crate) fn attach_terminals(&self, terminals: crate::terminal::TerminalSessions) {
-        let _ = self.0.terminals.set(terminals);
+    /// Gives run reconciliation a live-run check backed by the desktop PTY
+    /// registry. Set once at startup.
+    pub fn attach_run_tracker(&self, tracker: Arc<dyn Fn(&str) -> bool + Send + Sync>) {
+        let _ = self.0.run_tracker.set(tracker);
     }
 
-    fn terminals(&self) -> Option<&crate::terminal::TerminalSessions> {
-        self.0.terminals.get()
+    pub(crate) fn tracks_run(&self, run_id: &str) -> Option<bool> {
+        self.0.run_tracker.get().map(|tracker| tracker(run_id))
     }
 
     /// Whether anything has a file or working directory open under a path,

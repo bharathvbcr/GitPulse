@@ -258,10 +258,23 @@ impl ChangeAccumulator {
     }
 }
 
+/// Markdown extensions treated as vault notes (matches `markdev-vault`).
+const MARKDOWN_EXTENSIONS: &[&str] = &["md", "markdown", "mdown", "mdx", "mkd"];
+
+fn has_markdown_extension(path: &str) -> bool {
+    path.rsplit_once('.')
+        .map(|(_, ext)| {
+            MARKDOWN_EXTENSIONS
+                .iter()
+                .any(|known| ext.eq_ignore_ascii_case(known))
+        })
+        .unwrap_or(false)
+}
+
 /// See [`ChangeKind::Documents`]. Fails toward "may": an entry whose kind
 /// cannot be read and that has no extension is assumed to be a directory.
 fn may_hold_documents(path: &Path, relative: &Path) -> bool {
-    if markdev_vault::note::has_markdown_extension(&relative.to_string_lossy()) {
+    if has_markdown_extension(&relative.to_string_lossy()) {
         return true;
     }
     // Followed: a symlinked docs directory holds documents too.

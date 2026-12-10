@@ -103,6 +103,11 @@ export function sourceFiles(root) {
     true,
   );
   walk(
+    path.join(root, "crates", "waylode-radar-core"),
+    (name) => SOURCE_EXTENSIONS.has(path.extname(name)) || SOURCE_FILENAMES.has(name),
+    false,
+  );
+  walk(
     path.join(root, "plugins", "waylode"),
     (name) => PLUGIN_EMBED_EXTENSIONS.has(path.extname(name)) || PLUGIN_EMBED_FILENAMES.has(name),
     false,

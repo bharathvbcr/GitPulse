@@ -11475,10 +11475,9 @@ some-future-field whatever
         // `src/lib/work/agentWorktree.contract.test.ts`. Changing either
         // implementation on its own turns one of the two red, which is the
         // whole point of keeping the corpus outside both.
-        let raw = std::fs::read_to_string(concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/../src/lib/work/agentWorktree.cases.json"
-        ))
+        let raw = std::fs::read_to_string(
+            crate::test_support::repo_root().join("src/lib/work/agentWorktree.cases.json"),
+        )
         .expect("reading src/lib/work/agentWorktree.cases.json");
         let corpus: LayoutCorpus =
             serde_json::from_str(&raw).expect("parsing agentWorktree.cases.json");
@@ -11752,9 +11751,7 @@ some-future-field whatever
             !owner.contains(&needle),
             "the object-database owner builds a checkout merge"
         );
-        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-            .parent()
-            .expect("the crate lives in src-tauri");
+        let root = crate::test_support::repo_root();
         for rel in [
             "src/lib/workbench/waveLaunch.ts",
             "src/lib/workbench/attemptWorktree.ts",

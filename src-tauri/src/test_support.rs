@@ -8,9 +8,31 @@
 //! when only six of them are.
 
 use crate::procguard::LockedSpawn;
+#[path = "test_support/env.rs"]
 pub(crate) mod env;
 #[cfg(target_os = "macos")]
+#[path = "test_support/fsmonitor.rs"]
 pub(crate) mod fsmonitor;
+
+/// Absolute path to the repository root regardless of whether tests run from
+/// `src-tauri` (one level below root) or `crates/waylode-radar-core` (two
+/// levels below root).
+#[cfg(test)]
+pub(crate) fn repo_root() -> PathBuf {
+    let manifest = Path::new(env!("CARGO_MANIFEST_DIR"));
+    if manifest.join("../plugins").exists() {
+        manifest.join("..")
+    } else {
+        manifest.join("../..")
+    }
+}
+
+/// Absolute path to `src-tauri` regardless of whether tests run from
+/// `src-tauri` or `crates/waylode-radar-core`.
+#[cfg(test)]
+pub(crate) fn src_tauri_dir() -> PathBuf {
+    repo_root().join("src-tauri")
+}
 
 /// Converts a filesystem path to forward-slash POSIX notation so Git hooks and
 /// `diff.<driver>.textconv` scripts execute identically on Unix and Git for
@@ -681,15 +703,19 @@ pub(crate) fn platform_can_hold(rel: &str) -> bool {
 }
 
 #[cfg(test)]
+#[path = "test_support/pin_adversary_tests.rs"]
 mod pin_adversary_tests;
 
 #[cfg(test)]
+#[path = "test_support/config_value_tests.rs"]
 mod config_value_tests;
 
 #[cfg(all(test, target_os = "macos"))]
+#[path = "test_support/fsmonitor_tests.rs"]
 mod fsmonitor_tests;
 
 #[cfg(test)]
+#[path = "test_support/fs_time_tests.rs"]
 mod fs_time_tests;
 
 #[cfg(test)]
@@ -1510,6 +1536,7 @@ mod hermetic_canary {
         );
         // Every transcript source's root, each by its own name: a source
         // added later is listed here without anyone remembering to.
+        #[cfg(feature = "gui")]
         for (source, root) in crate::ingest::source_roots() {
             assert_under_root(&format!("ingest transcript root of {source}"), root);
         }

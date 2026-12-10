@@ -1023,9 +1023,6 @@ fn dropped_scope_this_process() -> String {
 /// would be a large change for a notification. Storing it here keeps the write
 /// path unchanged; when it is absent — in tests, and before setup runs — the
 /// append still happens and only the announcement is skipped.
-#[cfg(feature = "gui")]
-static APP: OnceLock<tauri::AppHandle> = OnceLock::new();
-
 /// What `ledger-appended` carries. The cursor is enough: a listener asks
 /// [`tail`] for everything after the one it last saw, so a dropped
 /// notification costs nothing and the payload can never be stale.
@@ -1035,32 +1032,14 @@ pub struct LedgerAppended {
     pub cursor: i64,
 }
 
-/// Installs the handle used to announce appends. Called once, from setup.
-#[cfg(feature = "gui")]
-pub fn set_app_handle(handle: tauri::AppHandle) {
-    let _ = APP.set(handle);
-}
-
-#[cfg(feature = "gui")]
 fn announce(repo_path: &str, cursor: i64) {
-    use tauri::Emitter;
-    if let Some(app) = APP.get() {
-        if let Err(e) = app.emit(
-            "ledger-appended",
-            LedgerAppended {
-                repo_path: repo_path.to_string(),
-                cursor,
-            },
-        ) {
-            // A failed announcement is a stale UI, not a lost event: the row is
-            // already durable, and the next tail picks it up.
-            log::warn!("ledger-appended emit failed: {e}");
-        }
+    if let Ok(payload) = serde_json::to_value(LedgerAppended {
+        repo_path: repo_path.to_string(),
+        cursor,
+    }) {
+        crate::events::emit_ledger("ledger-appended", payload);
     }
 }
-
-#[cfg(not(feature = "gui"))]
-fn announce(_repo_path: &str, _cursor: i64) {}
 
 /// One segment of an event action name: lowercase ASCII letters and digits,
 /// every other character folded to `_`.

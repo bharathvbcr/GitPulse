@@ -289,4 +289,5 @@ pub fn start() -> Option<ExecProbe> {
 }
 
 #[cfg(test)]
+#[path = "exec_probe/tests.rs"]
 mod tests;

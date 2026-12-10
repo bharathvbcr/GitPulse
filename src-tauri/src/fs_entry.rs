@@ -5,6 +5,7 @@ use std::io;
 use std::path::Path;
 
 #[cfg(unix)]
+#[path = "fs_entry/private_group.rs"]
 mod private_group;
 
 /// Strips an ASCII `suffix` from the end of `text`, comparing ASCII

@@ -511,7 +511,7 @@ describe("probeServerCommands", () => {
 
 describe("SERVER_COMMANDS", () => {
   it("is the CLI_COMMANDS waylode-mcp declares", async () => {
-    const source = await readFile(new URL("../src-tauri/src/bin/waylode-mcp.rs", import.meta.url), "utf8");
+    const source = await readFile(new URL("../crates/waylode-radar-core/src/cli_mcp.rs", import.meta.url), "utf8");
     const declared = /const CLI_COMMANDS: \[&str; \d+\] = \[([^\]]*)\];/.exec(source);
     expect(declared, "CLI_COMMANDS not found in waylode-mcp.rs").not.toBeNull();
     const names = [...(declared?.[1] ?? "").matchAll(/"([^"]+)"/g)].map((m) => m[1]).sort();

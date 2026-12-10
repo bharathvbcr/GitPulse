@@ -2177,6 +2177,23 @@ pub struct AgentLaunchOptions {
     pub resume_row_id: Option<String>,
 }
 
+/// Headless macOS fallback used by `mcp` when the desktop app is not running.
+#[cfg(all(target_os = "macos", not(test)))]
+pub(crate) fn run_headless_orchestrate(call: OrchestrateCall) -> Result<Value, String> {
+    static HEADLESS_SESSIONS: std::sync::OnceLock<
+        Result<crate::terminal::TerminalSessions, String>,
+    > = std::sync::OnceLock::new();
+    let sessions = HEADLESS_SESSIONS.get_or_init(|| {
+        let s = crate::terminal::TerminalSessions::from_settings();
+        s.connect_host()?;
+        Ok(s)
+    });
+    let state = sessions.as_ref().map_err(Clone::clone)?;
+    let ui = HeadlessOrchestrateUiSink;
+    let allow_shell_reads = crate::tool_config::agent_defaults().allows_agent_shell_reads();
+    execute_with_shell_reads(state, &ui, call, allow_shell_reads)
+}
+
 /// Wire request carried inside `desktop::instance::Request::TerminalOrchestrate`.
 ///
 /// `Spawn` carries every launch option inline, which is what makes the enum

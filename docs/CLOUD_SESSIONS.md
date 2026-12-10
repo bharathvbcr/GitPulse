@@ -128,26 +128,33 @@ The hook comes from the repository's committed `.claude/settings.json`, so the
 checkout on the host needs it, and Claude Code asks you to trust that folder
 first.
 
-## Headless host (build from source, unpublished)
+## Headless host (standalone CLI archives & source build)
 
 A host with no desktop (a Linux cloud VM or an SSH machine) can run the
-headless `waylode-mcp` and `waylode-hook`. This is a manual procedure: no Linux
-build is published (v0.2.0-beta.2 publishes `.deb` and `.AppImage` desktop installers, not a headless
-bundle), `scripts/cloud/setup.sh` does not
-install them, and nothing here is downloadable until the version-locked bundle
-(T-27) and its toolchain probe (T-45) exist. Run these as the user the agent
-sessions run as:
+headless `waylode-mcp` and `waylode-hook` binaries without installing the
+desktop bundle or any GTK/WebKit libraries.
 
-1. Build from a checkout of this repository, on the host or on one of the same
-   architecture:
-   `cargo build --release --locked --manifest-path src-tauri/Cargo.toml --no-default-features --bin waylode-hook --bin waylode-mcp --bin wayloded --bin waylode-ptyd`.
-   `--no-default-features` leaves out the desktop (the `gui` feature), so no
-   Tauri, GTK or WebKit is built. `bun run check:headless` compiles all four of them and runs in CI on
-   Linux. The last end-to-end run was on
-   2026-11-28, on an x86_64 Ubuntu 24.04 VM and in an arm64 container, before
-   `waylode-ptyd` joined the check (`specs/004-remote-agents-and-session-posture/research.md`).
+Every tagged release publishes standalone CLI archives verified against
+`Waylode_<version>_SHA256SUMS.txt`:
+
+- Linux: `waylode-cli_<version>_linux_x86_64.tar.gz`, `waylode-cli_<version>_linux_aarch64.tar.gz`
+- macOS: `waylode-cli_<version>_macos_universal.tar.gz`
+- Windows: `waylode-cli_<version>_windows_x64.zip`, `waylode-cli_<version>_windows_arm64.zip`
+
+`scripts/cloud/setup.sh` automatically downloads the architecture-matched Linux
+CLI archive, verifies its SHA-256 digest against `Waylode_<version>_SHA256SUMS.txt`,
+and installs `waylode-mcp` and `waylode-hook` alongside `devmap`.
+
+To install manually or build from source as the user the agent sessions run as:
+
+1. Either download and verify the release tarball for your architecture, or
+   build from a checkout of this repository using the lean desktop-free crate:
+   `cargo build --release --locked --manifest-path crates/waylode-radar-core/Cargo.toml --bin waylode-mcp --bin waylode-hook`
+   (or run `bun run mcp:install`, which installs both binaries from `crates/waylode-radar-core`).
+   `crates/waylode-radar-core` has zero Tauri, GTK, WebKit, `syntect`, `markdev-*`,
+   or `portable-pty` dependencies.
 2. Put `waylode-mcp` and `waylode-hook` on that user's `PATH`, for example
-   `install -m 0755 src-tauri/target/release/waylode-mcp ~/.local/bin/`.
+   `install -m 0755 crates/waylode-radar-core/target/release/waylode-mcp crates/waylode-radar-core/target/release/waylode-hook ~/.local/bin/`.
 3. Add the plugin with Claude Code's own commands, again as that user:
    `claude plugin marketplace add <checkout>` and
    `claude plugin install waylode@waylode`.
@@ -156,9 +163,9 @@ sessions run as:
    folder name (over ssh: `ssh -t <host> waylode-mcp trust <path>`).
    `waylode-mcp trust --folder <dir>` trusts every repository inside `<dir>`,
    including ones added later; `--list` shows each grant and who recorded it;
-   `--revoke <path>` removes one. `trust` exists only in this headless build:
-   the copy inside the desktop app says so and exits 1. Before any grant, a
-   repository whose own Git setup runs no program (an *inert* one) still
+   `--revoke <path>` removes one. `trust` exists only in the standalone/headless
+   build: the copy inside the desktop app says so and exits 1. Before any grant,
+   a repository whose own Git setup runs no program (an *inert* one) still
    answers Git and the read tools; the other tools refuse and name this
    command. [Security](SECURITY.md#explicit-repository-trust) says what the
    command can and cannot prove on a host where the agent runs as the same
@@ -171,14 +178,12 @@ the person runs it. `waylode-mcp --help` lists every form.
 
 ## Where `waylode-mcp` is not provided
 
-On a cloud session `waylode-mcp` is not provided at all, and on an SSH host it
-is provided only as above:
-
-- no Linux build is published, so `scripts/cloud/setup.sh` does not install it
-  and says so in its output, and
-- where it is built, it refuses repositories that are not approved, inside a
-  trusted folder, or inert. That grant is the person's: the desktop app on
-  macOS, `waylode-mcp trust` on a headless host.
+When `scripts/cloud/setup.sh` cannot reach GitHub Releases (for example, inside
+a network-restricted cloud VM) or on an unsupported architecture, it reports
+`waylode-cli: UNAVAILABLE: <reason>` and continues setting up `devmap`. Where
+`waylode-mcp` is installed, it still refuses repositories that are not approved,
+inside a trusted folder, or inert. That grant is the person's: the desktop app
+on macOS, or `waylode-mcp trust` on a headless host.
 
 ## Unverified
 

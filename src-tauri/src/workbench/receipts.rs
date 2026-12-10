@@ -303,10 +303,7 @@ pub(super) fn replay(state: &WorkbenchState, only: Option<&str>) -> usize {
             log::warn!(target: "workbench", "more than {MAX_RECEIPTS_PER_REPLAY} stored run receipts; the rest wait for the next pass");
             break;
         }
-        if state
-            .terminals()
-            .is_some_and(|terminals| crate::terminal::tracks_run(terminals, run_id))
-        {
+        if state.tracks_run(run_id) == Some(true) {
             continue;
         }
         let observed = match read(&entry.path()) {
