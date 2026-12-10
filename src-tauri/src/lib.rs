@@ -570,6 +570,7 @@ pub fn run() {
                 log::warn!(target: "leases", "build lease links not installed: could not start: {error}");
             }
             alerts::bridge::apply(tool_config::session_alerts().hook_bridge);
+            alerts::approval_broker::start_desktop_broker();
             workbench::agy_plugin::apply_from_settings();
             if !mods::is_safe_mode() {
                 if let Ok(root) = mods::mods_root_dir() {

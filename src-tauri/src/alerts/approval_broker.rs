@@ -40,6 +40,8 @@ use serde_json::Value;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering};
+#[cfg(unix)]
+use std::sync::OnceLock;
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use waylode_protocol::canonical as proto_canonical;
@@ -1524,6 +1526,129 @@ impl Drop for ApprovalBrokerServer {
     }
 }
 
+/* ── Desktop app broker lifecycle ────────────────────────────────────────── */
+
+#[cfg(unix)]
+struct DesktopBrokerHandle {
+    broker: Arc<ApprovalBroker>,
+    _server: ApprovalBrokerServer,
+}
+
+#[cfg(unix)]
+static DESKTOP_BROKER: OnceLock<Mutex<Option<DesktopBrokerHandle>>> = OnceLock::new();
+
+#[cfg(unix)]
+fn desktop_broker_slot() -> &'static Mutex<Option<DesktopBrokerHandle>> {
+    DESKTOP_BROKER.get_or_init(|| Mutex::new(None))
+}
+
+/// Starts the process-wide desktop [`ApprovalBrokerServer`] bound to
+/// `socket_path` and scoped to `config_dir/agent-mailbox`.
+///
+/// The broker uses the process-wide [`process_human_issuance_ledger`]
+/// (`human_ledger: None`), so every human-confirmed deposit made in this
+/// process through [`crate::agent_mailbox::Mailbox::at_default`] is
+/// automatically verifiable by out-of-process `waylode-hook deliver` calls.
+/// Idempotent: if a desktop broker is already running, returns it.
+#[cfg(unix)]
+pub(crate) fn start_desktop_broker_at(
+    config_dir: &Path,
+    socket_path: PathBuf,
+) -> Result<Arc<ApprovalBroker>, String> {
+    let mut guard = desktop_broker_slot()
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if let Some(existing) = guard.as_ref() {
+        return Ok(existing.broker.clone());
+    }
+    let mailbox_root = config_dir.join("agent-mailbox");
+    let host_id = format!("desktop-{}", std::process::id());
+    let broker = Arc::new(ApprovalBroker::new(
+        host_id,
+        mailbox_root,
+        default_presence_provider(),
+        Arc::new(TrustedApprovalKeyStore::new()),
+    ));
+    let server = ApprovalBrokerServer::bind_and_start(socket_path, broker.clone())?;
+    *guard = Some(DesktopBrokerHandle {
+        broker: broker.clone(),
+        _server: server,
+    });
+    Ok(broker)
+}
+
+/// Starts Waylode Desktop's local approval broker (`approval-broker.sock`) so
+/// cross-process `waylode-hook deliver` calls can verify `HumanConfirmed`
+/// mailbox envelopes against the desktop process's in-memory issuance ledger.
+///
+/// Idempotent. Logs a warning and leaves the app running if no configuration
+/// directory exists or the socket cannot be bound.
+pub fn start_desktop_broker() {
+    #[cfg(unix)]
+    {
+        let Some(config_dir) = crate::tool_config::default_config_dir() else {
+            log::warn!(
+                target: "alerts",
+                "no per-user config directory; approval broker is not running"
+            );
+            return;
+        };
+        let Some(socket_path) = default_socket_path() else {
+            log::warn!(
+                target: "alerts",
+                "could not resolve approval broker socket path; approval broker is not running"
+            );
+            return;
+        };
+        match start_desktop_broker_at(&config_dir, socket_path.clone()) {
+            Ok(_) => {
+                log::info!(
+                    target: "alerts",
+                    "approval broker listening on {}",
+                    socket_path.display()
+                );
+            }
+            Err(error) => {
+                log::warn!(
+                    target: "alerts",
+                    "approval broker did not start: {error}"
+                );
+            }
+        }
+    }
+}
+
+/// Returns the running desktop [`ApprovalBroker`], if started in this process.
+pub fn desktop_broker() -> Option<Arc<ApprovalBroker>> {
+    #[cfg(unix)]
+    {
+        let guard = DESKTOP_BROKER
+            .get()?
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard.as_ref().map(|h| h.broker.clone())
+    }
+    #[cfg(not(unix))]
+    {
+        None
+    }
+}
+
+/// Stops the desktop [`ApprovalBrokerServer`] and removes its socket file.
+/// Safe to call when no desktop broker was started.
+pub fn shutdown_desktop_broker() {
+    #[cfg(unix)]
+    {
+        if let Some(slot) = DESKTOP_BROKER.get() {
+            let handle = slot
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .take();
+            drop(handle);
+        }
+    }
+}
+
 #[cfg(unix)]
 fn accept_loop(
     listener: std::os::unix::net::UnixListener,
@@ -2498,5 +2623,67 @@ mod tests {
             }
         );
         assert!(broker.pending_tickets().is_empty());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn desktop_broker_lifecycle_verifies_process_mailbox_deposits_and_shuts_down() {
+        struct ShutdownGuard;
+        impl Drop for ShutdownGuard {
+            fn drop(&mut self) {
+                shutdown_desktop_broker();
+            }
+        }
+
+        let _serial = crate::test_support::env::env_serial();
+        shutdown_desktop_broker();
+        let _guard = ShutdownGuard;
+
+        let dir = tempfile::tempdir().unwrap();
+        let sock = dir.path().join(SOCKET_NAME);
+        let broker = start_desktop_broker_at(dir.path(), sock.clone()).expect("start broker");
+        assert!(desktop_broker().is_some());
+        assert!(sock.exists());
+
+        // Idempotent second call returns the same running broker without error.
+        let broker_again =
+            start_desktop_broker_at(dir.path(), sock.clone()).expect("idempotent start");
+        assert!(Arc::ptr_eq(&broker, &broker_again));
+
+        // A human-confirmed deposit into `<config_dir>/agent-mailbox` (the exact
+        // path `Mailbox::at_default()` uses) records into `process_human_issuance_ledger()`,
+        // so cross-process socket verification confirms it.
+        let mailbox = crate::agent_mailbox::Mailbox::new(dir.path().join("agent-mailbox"));
+        let session = "6f1c2a7e-0d4b-4c1e-9a55-3b0e8f2d9c11";
+        let body = "ship after tests pass";
+        mailbox
+            .deposit(session, "desktop-req-1", body, SystemTime::now())
+            .unwrap();
+
+        let digest = {
+            use sha2::{Digest, Sha256};
+            let mut h = Sha256::new();
+            h.update(body.as_bytes());
+            h.finalize()
+                .iter()
+                .map(|b| format!("{b:02x}"))
+                .collect::<String>()
+        };
+        assert_eq!(
+            query_human_issuance_via_socket(&sock, session, "desktop-req-1", &digest),
+            IssuanceAnswer::Verified
+        );
+        assert_eq!(
+            query_human_issuance_via_socket(&sock, session, "forged-req", &digest),
+            IssuanceAnswer::Refused
+        );
+
+        shutdown_desktop_broker();
+        assert!(desktop_broker().is_none());
+        assert!(!sock.exists());
+        assert_eq!(
+            query_human_issuance_via_socket(&sock, session, "desktop-req-1", &digest),
+            IssuanceAnswer::NoBroker
+        );
     }
 }
