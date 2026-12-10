@@ -166,6 +166,11 @@ describe("Opus M1: No lock-screen Approve action exists anywhere", () => {
       "Deny",
       "Deny & Stop",
     ]);
+    for (const action of APPROVAL_NOTIFICATION_ACTIONS) {
+      expect(action.options.opensAppToForeground).toBe(true);
+      expect(action.options.isAuthenticationRequired).toBe(true);
+      expect(action.options.isDestructive).toBe(true);
+    }
     expect(() => assertNoLockScreenApproveActions(NOTIFICATION_CATEGORIES)).not.toThrow();
 
     const plan = describePushExtensionsPlan();
@@ -207,7 +212,7 @@ describe("Opus M1: No lock-screen Approve action exists anywhere", () => {
     expect(swiftSrc).not.toMatch(/WAYLODE_ACTION_APPROVE|UNNotificationAction\(identifier:.*allow/i);
   });
 
-  it("Android WaylodeMessagingService.kt always posts visible notification, omits full-screen intent, and exposes Deny-only actions", () => {
+  it("Android WaylodeMessagingService.kt posts visible notification immediately without JNI/full-screen intent and routes Deny to foreground activity", () => {
     const ktService = fs.readFileSync(
       path.join(MOBILE_ROOT, "plugins/templates/android/WaylodeMessagingService.kt"),
       "utf8",
@@ -222,13 +227,18 @@ describe("Opus M1: No lock-screen Approve action exists anywhere", () => {
     expect(ktService).toContain('addAction(0, "Deny & Stop", denyStopPendingIntent)');
     expect(ktService).not.toMatch(/addAction\([^)]*Approve|addAction\([^)]*Allow/i);
     expect(ktService).not.toMatch(/\.setFullScreenIntent\s*\(/);
+    expect(ktService).not.toContain("runBlocking");
+    expect(ktService).not.toContain("WaylodeRustBridge");
+    expect(ktService).not.toContain("openPreviewWithStoredIdentityKey");
 
     expect(ktReceiver).toContain("ACTION_DENY");
     expect(ktReceiver).toContain("ACTION_DENY_AND_INTERRUPT");
+    expect(ktReceiver).toContain("context.startActivity(launchIntent)");
+    expect(ktReceiver).not.toContain("gitpulse_pending_denials");
     expect(ktReceiver).not.toMatch(/allow_once/i);
   });
 
-  it("withWaylodePushExtensions executes iOS NSE + Android FCM mods and enforces AndroidManifest hygiene", async () => {
+  it("withWaylodePushExtensions skips orphan iOS NSE copy, rewrites Android Kotlin package, and enforces AndroidManifest hygiene", async () => {
     const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), "gitpulse-nse-test-"));
     const iosRoot = path.join(tmpRoot, "ios");
     const androidRoot = path.join(tmpRoot, "android");
@@ -236,11 +246,12 @@ describe("Opus M1: No lock-screen Approve action exists anywhere", () => {
     fs.mkdirSync(androidRoot, { recursive: true });
 
     try {
+      const customAndroidPkg = "dev.example.waylode";
       const base = buildMobileAppConfig({});
       const modded = withWaylodePushExtensions(base, {
         appGroup: WAYLODE_IOS_APP_GROUP,
         nseBundleIdentifier: "com.gitpulse.mobile.NotificationService",
-        androidPackage: "com.gitpulse.mobile",
+        androidPackage: customAndroidPkg,
       }) as unknown as {
         mods?: {
           ios?: {
@@ -261,31 +272,29 @@ describe("Opus M1: No lock-screen Approve action exists anywhere", () => {
         };
       };
 
-      expect(typeof modded.mods?.ios?.dangerous).toBe("function");
+      // Unwired iOS NSE file copy is disabled so prebuild never emits orphan Swift files.
+      expect(modded.mods?.ios?.dangerous).toBeUndefined();
+      expect(fs.existsSync(path.join(iosRoot, "WaylodeNotificationService"))).toBe(false);
+
       expect(typeof modded.mods?.android?.dangerous).toBe("function");
       expect(typeof modded.mods?.android?.manifest).toBe("function");
-
-      await modded.mods!.ios!.dangerous!({
-        modRequest: { projectRoot: tmpRoot, platformProjectRoot: iosRoot },
-      });
-      const nseDir = path.join(iosRoot, "WaylodeNotificationService");
-      const renderedSwift = fs.readFileSync(path.join(nseDir, "NotificationService.swift"), "utf8");
-      const renderedPlist = fs.readFileSync(path.join(nseDir, "Info.plist"), "utf8");
-      const renderedEntitlements = fs.readFileSync(
-        path.join(nseDir, "WaylodeNotificationService.entitlements"),
-        "utf8",
-      );
-      expect(renderedSwift).toContain(`appGroup = "${WAYLODE_IOS_APP_GROUP}"`);
-      expect(renderedSwift).not.toContain("__APP_GROUP__");
-      expect(renderedPlist).toContain("com.gitpulse.mobile.NotificationService");
-      expect(renderedEntitlements).toContain(WAYLODE_IOS_APP_GROUP);
 
       await modded.mods!.android!.dangerous!({
         modRequest: { projectRoot: tmpRoot, platformProjectRoot: androidRoot },
       });
-      const pushDir = path.join(androidRoot, "app/src/main/java/com/gitpulse/mobile/push");
-      expect(fs.existsSync(path.join(pushDir, "WaylodeMessagingService.kt"))).toBe(true);
-      expect(fs.existsSync(path.join(pushDir, "WaylodeNotificationActionReceiver.kt"))).toBe(true);
+      const pushDir = path.join(androidRoot, "app/src/main/java/dev/example/waylode/push");
+      const renderedService = fs.readFileSync(
+        path.join(pushDir, "WaylodeMessagingService.kt"),
+        "utf8",
+      );
+      const renderedReceiver = fs.readFileSync(
+        path.join(pushDir, "WaylodeNotificationActionReceiver.kt"),
+        "utf8",
+      );
+      expect(renderedService).toMatch(/^package dev\.example\.waylode\.push$/m);
+      expect(renderedReceiver).toMatch(/^package dev\.example\.waylode\.push$/m);
+      expect(renderedService).not.toContain("package com.gitpulse.mobile.push");
+      expect(renderedReceiver).not.toContain("package com.gitpulse.mobile.push");
 
       const manifestRes = await modded.mods!.android!.manifest!({
         modResults: { manifest: { application: [{}] } },

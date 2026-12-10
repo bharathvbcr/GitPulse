@@ -24,8 +24,14 @@ import {
 } from "../protocol/types";
 import { registerApprovalNotificationPresentation, type ApprovalNotificationsModule } from "../notifications/approvalPresentation";
 import {
-  ACTION_DENY_AND_INTERRUPT_ID,
-  ACTION_DENY_ID,
+  executeForegroundDenyAction,
+  handleApprovalNotificationResponse,
+  parseAndroidDenyDeepLinkUrl,
+  registerDevicePushToken,
+  type NotificationResponseLike,
+  type PushNotificationsRuntime,
+} from "../notifications/pushRegistration";
+import {
   assertNoLockScreenApproveActions,
   NOTIFICATION_CATEGORIES,
 } from "../../plugins/with-nse";
@@ -128,61 +134,176 @@ export function ControlPlaneProvider({
     };
   }, []);
 
-  // Register lock-screen notification categories (Opus M1: Deny & Deny+Stop ONLY — NEVER Approve)
-  // expo-notifications 58 presents a foreground notification (banner, list, sound) with no
-  // handler at all, so an approval is not dropped on iOS. The handler installed below
-  // exists for ordering only: it holds that presentation until the categories are
-  // registered, so the alert never shows before its Deny actions exist.
+  // Request notification permissions, fetch APNs/FCM device token, and register with the relay
+  // via WaylodeCrypto.signRelayRequest once hardware device keys are initialized.
+  const registeredPushKeyRef = useRef<string | null>(null);
+  useEffect(() => {
+    const deviceId = deviceKeys?.device_id;
+    if (!deviceId || deviceId === "mobile-pending") {
+      return;
+    }
+    const registrationKey = `${relayWsBaseUrl}|${deviceId}`;
+    if (registeredPushKeyRef.current === registrationKey) {
+      return;
+    }
+
+    let active = true;
+    try {
+      // eslint-disable-next-line @typescript-eslint/no-require-imports
+      const Notifications = require("expo-notifications") as PushNotificationsRuntime;
+      let osPlatform: string | undefined;
+      try {
+        // eslint-disable-next-line @typescript-eslint/no-require-imports
+        const rn = require("react-native") as { Platform?: { OS?: string } };
+        osPlatform = rn.Platform?.OS;
+      } catch {
+        // Platform unavailable in non-RN test runtime
+      }
+
+      void registerDevicePushToken({
+        notifications: Notifications,
+        relayWsBaseUrl,
+        deviceId,
+        crypto: WaylodeCrypto,
+        osPlatform,
+      })
+        .then((res) => {
+          if (active && res.registered) {
+            registeredPushKeyRef.current = registrationKey;
+          }
+        })
+        .catch(() => {
+          // Non-fatal: retry on next mount or device key refresh
+        });
+    } catch {
+      // expo-notifications unavailable outside native mobile runtime
+    }
+
+    return () => {
+      active = false;
+    };
+  }, [deviceKeys?.device_id, relayWsBaseUrl]);
+
+  // Register lock-screen notification categories (Opus M1: Deny & Deny+Stop ONLY — NEVER Approve),
+  // handle warm & cold notification taps (deep link + inbox snapshot sync), and route
+  // foreground-assisted iOS & Android Deny actions to biometric P-256 signing.
   useEffect(() => {
     assertNoLockScreenApproveActions(NOTIFICATION_CATEGORIES);
     let subRemove: (() => void) | undefined;
+    let linkingRemove: (() => void) | undefined;
+    let active = true;
+    const handledResponseKeys = new Set<string>();
+    const handledDenyUrls = new Set<string>();
+
+    const navigateToPath = (targetPath: string) => {
+      try {
+        // eslint-disable-next-line @typescript-eslint/no-require-imports
+        const expoRouter = require("expo-router") as {
+          router?: { push?: (href: string) => void };
+        };
+        expoRouter.router?.push?.(targetPath);
+      } catch {
+        // expo-router unavailable outside app runtime
+      }
+    };
+
+    const actionTarget = {
+      requestInboxSnapshot: () => client.requestInboxSnapshot(),
+      submitApprovalDecision: (signed: Parameters<typeof client.submitApprovalDecision>[0]) =>
+        client.submitApprovalDecision(signed),
+      getOpenTickets: () => client.getState().openTickets,
+    };
+
+    const processNotificationResponse = (
+      response: NotificationResponseLike | null | undefined,
+      defaultActionId?: string,
+    ) => {
+      if (!active || !response) return;
+      const key = `${response.notification.request.identifier ?? ""}:${response.actionIdentifier}`;
+      if (handledResponseKeys.has(key)) return;
+      handledResponseKeys.add(key);
+
+      void handleApprovalNotificationResponse({
+        response,
+        defaultActionId,
+        target: actionTarget,
+        crypto: WaylodeCrypto,
+        navigate: navigateToPath,
+      }).catch(() => {
+        // Biometric cancelled or native module unavailable
+      });
+    };
+
+    const processDenyDeepLink = (url: string | null | undefined) => {
+      if (!active || !url || handledDenyUrls.has(url)) return;
+      const parsed = parseAndroidDenyDeepLinkUrl(url);
+      if (!parsed) return;
+      handledDenyUrls.add(url);
+
+      void executeForegroundDenyAction({
+        decision: parsed.decision,
+        ticketId: parsed.ticketId,
+        hostId: parsed.hostId,
+        inputSha256: parsed.inputSha256,
+        expiresAt: parsed.expiresAt,
+        target: actionTarget,
+        crypto: WaylodeCrypto,
+        navigate: navigateToPath,
+      }).catch(() => {
+        // Biometric cancelled or native module unavailable
+      });
+    };
 
     try {
       // eslint-disable-next-line @typescript-eslint/no-require-imports
-      const Notifications = require("expo-notifications") as ApprovalNotificationsModule & {
-        addNotificationResponseReceivedListener?: (
-          cb: (response: {
-            actionIdentifier: string;
-            notification: { request: { content: { data?: Record<string, unknown> } } };
-          }) => void,
-        ) => { remove: () => void };
-      };
+      const Notifications = require("expo-notifications") as ApprovalNotificationsModule &
+        PushNotificationsRuntime;
 
       void registerApprovalNotificationPresentation(Notifications, NOTIFICATION_CATEGORIES);
 
-      const subscription = Notifications.addNotificationResponseReceivedListener?.((response) => {
-        const actionId = response.actionIdentifier;
-        if (actionId !== ACTION_DENY_ID && actionId !== ACTION_DENY_AND_INTERRUPT_ID) {
-          return;
-        }
-        const data = response.notification.request.content.data ?? {};
-        const ticketId = typeof data.ticket_id === "string" ? data.ticket_id : "";
-        const hostId = typeof data.host_id === "string" ? data.host_id : "";
-        const inputSha256 = typeof data.input_sha256 === "string" ? data.input_sha256 : "";
-        const expiresAt =
-          typeof data.expires_at === "number"
-            ? data.expires_at
-            : Math.floor(Date.now() / 1000) + 300;
-        if (!ticketId || !hostId || !inputSha256) return;
+      // Cold-launch tap / action handling
+      void Notifications.getLastNotificationResponseAsync?.()
+        .then((lastResponse) => {
+          processNotificationResponse(lastResponse, Notifications.DEFAULT_ACTION_IDENTIFIER);
+        })
+        .catch(() => {});
 
-        const decision = actionId === ACTION_DENY_AND_INTERRUPT_ID ? "deny_and_interrupt" : "deny";
-        void WaylodeCrypto.signDenyWithoutApprove({
-          host_id: hostId,
-          ticket_id: ticketId,
-          input_sha256: inputSha256,
-          decision,
-          expires_at: expiresAt,
-        }).then((signed) => {
-          client.submitApprovalDecision(signed);
-        });
+      // Warm-launch tap / action handling
+      const subscription = Notifications.addNotificationResponseReceivedListener?.((response) => {
+        processNotificationResponse(response, Notifications.DEFAULT_ACTION_IDENTIFIER);
       });
       subRemove = () => subscription?.remove();
     } catch {
       // expo-notifications unavailable outside native mobile runtime
     }
 
+    // Android foreground-assisted Deny intents routed from WaylodeNotificationActionReceiver
+    try {
+      // eslint-disable-next-line @typescript-eslint/no-require-imports
+      const Linking = require("expo-linking") as {
+        getInitialURL?: () => Promise<string | null>;
+        addEventListener?: (
+          type: "url",
+          handler: (event: { url: string }) => void,
+        ) => { remove: () => void };
+      };
+      void Linking.getInitialURL?.()
+        .then((initialUrl) => {
+          processDenyDeepLink(initialUrl);
+        })
+        .catch(() => {});
+      const linkSub = Linking.addEventListener?.("url", (event) => {
+        processDenyDeepLink(event.url);
+      });
+      linkingRemove = () => linkSub?.remove();
+    } catch {
+      // expo-linking unavailable outside native mobile runtime
+    }
+
     return () => {
+      active = false;
       subRemove?.();
+      linkingRemove?.();
     };
   }, [client]);
 

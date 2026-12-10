@@ -36,9 +36,10 @@ use super::tunnel::{
     build_host_tunnel_url, read_remote_approval_state, run_host_tunnel_once, sign_relay_request,
     ApprovalChannel, ApprovalDecisionKind, ApprovalTicket, ControlPlaneEvent, FrameClass,
     HostNoiseManager, HostTunnelParams, NoiseHandshake, OuterFrame, ReconnectBackoff,
-    SignedApprovalDecision, SignedSteeringConfirm, StaticInboxSnapshotProvider,
-    SteeringIngressGate, SteeringIngressVerdict, TunnelSessionEnd, RECONNECT_BACKOFF_MAX,
-    RECONNECT_BACKOFF_MIN, WS_CLOSE_GOING_AWAY, WS_CLOSE_REVOKED_OR_DOWNGRADED,
+    RelayWireMessage, SignedApprovalDecision, SignedSteeringConfirm, StaticInboxSnapshotProvider,
+    SteeringIngressGate, SteeringIngressVerdict, TunnelSessionEnd, WakePushKind,
+    RECONNECT_BACKOFF_MAX, RECONNECT_BACKOFF_MIN, WS_CLOSE_GOING_AWAY,
+    WS_CLOSE_REVOKED_OR_DOWNGRADED,
 };
 use super::{run_relay_mode, run_relay_with_trust_anchor};
 use crate::daemon_lock;
@@ -864,6 +865,132 @@ async fn tunnel_returns_going_away_on_1001_and_keychain_locked_without_connectin
     let hdrs =
         sign_relay_request("host-1", &host_ed_seed, "GET", &uri, 1700000000000, &[]).unwrap();
     assert_eq!(hdrs.device_id, "host-1");
+}
+
+#[tokio::test]
+async fn tunnel_emits_metadata_free_wake_push_when_broker_opens_ticket() {
+    use crate::alerts::approval_broker::{
+        ApprovalBroker, MockPresenceProvider, MockRepoTrustChecker, RegisterApprovalRequest,
+        TrustedApprovalKeyStore, UserPresence,
+    };
+
+    let now = now_secs();
+    let (identity_seed, identity_pub, _, _, _, rev_cache) =
+        build_verified_mobile_fixture(now, vec![]);
+    let host_ed_seed = [0x51u8; 32];
+    let host_x_secret = [0x61u8; 32];
+
+    let keys = Arc::new(TrustedApprovalKeyStore::new());
+    keys.set_identity_pub_ed25519(identity_pub);
+    let rev_list = issue_revocation_list(&identity_seed, 1, now - 60, now + 3600, vec![]).unwrap();
+    keys.install_revocation_list(rev_list, now).unwrap();
+
+    let state_dir = tempfile::tempdir().unwrap();
+    let presence = Arc::new(MockPresenceProvider::new(UserPresence::Away));
+    let broker = Arc::new(
+        ApprovalBroker::new(
+            "host-mac-wake",
+            state_dir.path().join("mailbox"),
+            presence,
+            keys,
+        )
+        .with_repo_trust_checker(Arc::new(MockRepoTrustChecker::new(true)))
+        .with_hold_ceiling(Duration::from_secs(30))
+        .with_presence_poll_interval(Duration::from_millis(10)),
+    );
+    broker.set_remote_approval_active(true);
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let (connected_tx, connected_rx) = tokio::sync::oneshot::channel::<()>();
+    let (wake_tx, wake_rx) = tokio::sync::oneshot::channel::<String>();
+
+    let server_task = tokio::spawn(async move {
+        let (stream, _) = listener.accept().await.unwrap();
+        let ws = tokio_tungstenite::accept_async(stream).await.unwrap();
+        let (mut sink, mut source) = ws.split();
+        let _ = connected_tx.send(());
+        let msg = source.next().await.unwrap().unwrap();
+        if let Message::Text(text) = msg {
+            let _ = wake_tx.send(text.to_string());
+        }
+        let _ = sink
+            .send(Message::Close(Some(CloseFrame {
+                code: CloseCode::from(WS_CLOSE_GOING_AWAY),
+                reason: "done".into(),
+            })))
+            .await;
+    });
+
+    let trust = InMemoryTrustAnchor::unlocked(identity_pub, host_ed_seed, host_x_secret);
+    let rev_arc = Arc::new(Mutex::new(rev_cache));
+    let mgr_arc = Arc::new(Mutex::new(HostNoiseManager::new("host-mac-wake", 3)));
+    let (_shutdown_tx, shutdown_rx) = watch::channel(false);
+    let params = HostTunnelParams {
+        relay_url: format!("ws://{addr}"),
+        host_device_id: "host-mac-wake".into(),
+        state_dir: state_dir.path().to_path_buf(),
+        after_epoch: 3,
+        after_seq: 10,
+    };
+
+    let broker_for_waiter = broker.clone();
+    let waiter = tokio::spawn(async move {
+        connected_rx.await.unwrap();
+        // Give the tunnel loop a moment to enter select! after connect.
+        tokio::time::sleep(Duration::from_millis(25)).await;
+        let broker_bg = broker_for_waiter.clone();
+        std::thread::spawn(move || {
+            let _ = broker_bg.register_and_wait_in_process(
+                &RegisterApprovalRequest {
+                    session_id: "sess-wake-1".into(),
+                    tool_name: "Bash".into(),
+                    tool_input: json!({"command": "rm -rf /secret/repo"}),
+                    cwd: "/secret/repo".into(),
+                    tool_summary: "Bash: rm -rf /secret/repo".into(),
+                    wait_ms: Some(2_000),
+                },
+                || false,
+            );
+        });
+    });
+
+    let end = run_host_tunnel_once(
+        &params,
+        &trust,
+        &rev_arc,
+        &mgr_arc,
+        broker.as_ref(),
+        None,
+        None,
+        shutdown_rx,
+    )
+    .await;
+
+    broker.release_all_holds("test_done");
+    waiter.await.unwrap();
+    server_task.await.unwrap();
+    assert!(matches!(end, TunnelSessionEnd::GoingAway(_)));
+
+    let raw_wake = wake_rx.await.expect("expected WakePush frame on wire");
+    assert!(
+        !raw_wake.contains("rm -rf")
+            && !raw_wake.contains("secret")
+            && !raw_wake.contains("preview_ct_b64"),
+        "wake push must be completely metadata-free: {raw_wake}"
+    );
+    let parsed: RelayWireMessage = serde_json::from_str(&raw_wake).unwrap();
+    match parsed {
+        RelayWireMessage::WakePush(frame) => {
+            assert_eq!(frame.v, 1);
+            assert_eq!(frame.kind, WakePushKind::Approval);
+            assert_eq!(frame.host_device, "host-mac-wake");
+            assert_eq!(frame.stream_seq, 12); // after_seq(10) + initial snapshot(11) + wake(12)
+            assert!(frame.expires_at >= now);
+            assert_eq!(frame.preview_ct_b64, None);
+        }
+        other => panic!("expected RelayWireMessage::WakePush, got {other:?}"),
+    }
 }
 
 // ---------------------------------------------------------------------------

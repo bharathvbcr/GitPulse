@@ -838,6 +838,7 @@ pub struct ApprovalBroker {
     hold_ceiling: Duration,
     presence_poll_interval: Duration,
     book: Mutex<TicketBook>,
+    ticket_opened_tx: tokio::sync::broadcast::Sender<ApprovalTicketSummary>,
     forbidden_socket_op_rejections: AtomicU64,
 }
 
@@ -848,6 +849,7 @@ impl ApprovalBroker {
         presence: Arc<dyn PresenceProvider>,
         keys: Arc<TrustedApprovalKeyStore>,
     ) -> Self {
+        let (ticket_opened_tx, _) = tokio::sync::broadcast::channel(64);
         Self {
             host_id: host_id.into(),
             mailbox_root,
@@ -859,8 +861,17 @@ impl ApprovalBroker {
             hold_ceiling: DEFAULT_HOLD_CEILING,
             presence_poll_interval: DEFAULT_PRESENCE_POLL,
             book: Mutex::new(TicketBook::default()),
+            ticket_opened_tx,
             forbidden_socket_op_rejections: AtomicU64::new(0),
         }
+    }
+
+    /// Subscribes to newly opened approval tickets so the remote host tunnel can
+    /// emit a metadata-free `WakePushFrame` (`preview_ct_b64: None`) for each one.
+    pub fn subscribe_ticket_opened(
+        &self,
+    ) -> tokio::sync::broadcast::Receiver<ApprovalTicketSummary> {
+        self.ticket_opened_tx.subscribe()
     }
 
     #[cfg(test)]
@@ -1271,6 +1282,7 @@ impl ApprovalBroker {
             expires_at,
         };
 
+        let opened_summary = summary.clone();
         guard.by_dedup.insert(dkey, ticket_id.clone());
         guard.by_id.insert(
             ticket_id.clone(),
@@ -1282,6 +1294,8 @@ impl ApprovalBroker {
                 signal: signal.clone(),
             },
         );
+        drop(guard);
+        let _ = self.ticket_opened_tx.send(opened_summary);
         Ok((ticket_id, signal, deadline))
     }
 

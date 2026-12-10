@@ -5,6 +5,7 @@
 //! steering verification delegate directly to the single audited
 //! `waylode-protocol` crate (Opus R1/R2/R6, #20, #23, #31).
 
+use crate::alerts::approval_broker::{ApprovalBroker, ApprovalTicketSummary};
 use crate::remote::config::{KeychainStatus, REMOTE_APPROVAL_STATE_FILE};
 use crate::remote::pty_gate::{BoundedNonceSet, MAX_USED_NONCES};
 use crate::remote::revocations::{RevocationCache, TrustAnchorError, TrustAnchorProvider};
@@ -28,8 +29,8 @@ pub use waylode_protocol::crypto::{
 pub use waylode_protocol::wire::{
     ApprovalChannel, ApprovalDecisionKind, ApprovalOutcome, ApprovalResolvedEvent, ApprovalTicket,
     CapabilitySet, ControlPlaneEvent, DeviceCertificate, FrameClass, OuterFrame, SessionSnapshot,
-    SignedApprovalDecision, SignedSteeringConfirm, SubagentSummary, WakePushFrame, GPTF_VERSION,
-    MAX_CONTROL_FRAME_BYTES, MAX_PTY_FRAME_BYTES,
+    SignedApprovalDecision, SignedSteeringConfirm, SubagentSummary, WakePushFrame, WakePushKind,
+    GPTF_VERSION, MAX_CONTROL_FRAME_BYTES, MAX_PTY_FRAME_BYTES,
 };
 use waylode_protocol::ProtocolError;
 
@@ -580,12 +581,79 @@ impl ReconnectBackoff {
     }
 }
 
+/// Builds a metadata-free [`RelayWireMessage::WakePush`] for a newly opened
+/// approval ticket (`preview_ct_b64: None`, zero command/repo metadata on the wire).
+pub fn build_metadata_free_approval_wake(
+    host_device: impl Into<String>,
+    stream_seq: u64,
+    expires_at: i64,
+) -> RelayWireMessage {
+    RelayWireMessage::WakePush(WakePushFrame {
+        v: GPTF_VERSION,
+        kind: WakePushKind::Approval,
+        host_device: host_device.into(),
+        stream_seq,
+        expires_at,
+        preview_ct_b64: None,
+    })
+}
+
 /// Supplies current open approval tickets so the host can re-announce them on
-/// every connect/reconnect (`inbox_snapshot`, Opus R6).
+/// every connect/reconnect (`inbox_snapshot`, Opus R6), and optionally streams
+/// newly opened tickets so the tunnel can emit metadata-free wake pushes.
 pub trait InboxSnapshotProvider: Send + Sync {
     fn open_approvals(&self) -> Vec<ApprovalTicket>;
     fn sessions(&self) -> Vec<SessionSnapshot> {
         Vec::new()
+    }
+    /// Optional broadcast stream of newly opened approval tickets (e.g. from
+    /// [`ApprovalBroker`]). Each event triggers an outbound metadata-free
+    /// [`RelayWireMessage::WakePush`] with `preview_ct_b64: None`.
+    fn subscribe_ticket_opened(
+        &self,
+    ) -> Option<tokio::sync::broadcast::Receiver<ApprovalTicketSummary>> {
+        None
+    }
+}
+
+impl InboxSnapshotProvider for ApprovalBroker {
+    fn open_approvals(&self) -> Vec<ApprovalTicket> {
+        self.pending_tickets()
+            .into_iter()
+            .map(|summary| {
+                let tool_input =
+                    serde_json::from_str::<serde_json::Value>(&summary.canonical_input)
+                        .ok()
+                        .and_then(|v| v.get("tool_input").cloned())
+                        .unwrap_or(serde_json::Value::Null);
+                ApprovalTicket {
+                    ticket_id: summary.ticket_id,
+                    host_id: summary.host_id,
+                    session_id: summary.session_id,
+                    dedup_key: summary.dedup_key,
+                    harness: "claude".into(),
+                    channel: ApprovalChannel::PresenceGatedHook,
+                    tool_name: summary.tool_name,
+                    tool_input,
+                    cwd: summary.cwd,
+                    input_sha256: summary.input_sha256,
+                    summary: if summary.tool_summary.is_empty() {
+                        None
+                    } else {
+                        Some(summary.tool_summary)
+                    },
+                    repo_label: None,
+                    issued_at: summary.issued_at,
+                    expires_at: summary.expires_at,
+                }
+            })
+            .collect()
+    }
+
+    fn subscribe_ticket_opened(
+        &self,
+    ) -> Option<tokio::sync::broadcast::Receiver<ApprovalTicketSummary>> {
+        Some(ApprovalBroker::subscribe_ticket_opened(self))
     }
 }
 
@@ -781,7 +849,10 @@ pub async fn run_host_tunnel_once(
     );
 
     let (mut ws_sink, mut ws_source) = ws_stream.split();
-    let mut snapshot_seq: u64 = 0;
+    let mut snapshot_seq: u64 = params.after_seq;
+    // Subscribe before emitting the initial snapshot so tickets opened
+    // concurrently during connect are not missed.
+    let mut ticket_opened_rx = snapshot_provider.subscribe_ticket_opened();
 
     // Opus R6: Host is source of truth — emit full `inbox_snapshot` on every
     // connect/reconnect re-announcing all open approval tickets.
@@ -811,6 +882,34 @@ pub async fn run_host_tunnel_once(
                         },
                     );
                     return TunnelSessionEnd::Shutdown;
+                }
+            }
+            maybe_ticket = async {
+                match ticket_opened_rx.as_mut() {
+                    Some(rx) => loop {
+                        match rx.recv().await {
+                            Ok(ticket) => break Some(ticket),
+                            Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
+                            Err(tokio::sync::broadcast::error::RecvError::Closed) => break None,
+                        }
+                    },
+                    None => std::future::pending().await,
+                }
+            } => {
+                if let Some(ticket) = maybe_ticket {
+                    snapshot_seq += 1;
+                    let wake = build_metadata_free_approval_wake(
+                        params.host_device_id.clone(),
+                        snapshot_seq,
+                        ticket.expires_at,
+                    );
+                    if let Ok(json) = serde_json::to_string(&wake) {
+                        if let Err(e) = ws_sink.send(Message::Text(json.into())).await {
+                            return TunnelSessionEnd::TransportError(format!("ws send wake_push: {e}"));
+                        }
+                    }
+                } else {
+                    ticket_opened_rx = None;
                 }
             }
             maybe_out = async {
