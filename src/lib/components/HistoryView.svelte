@@ -8,6 +8,8 @@
   /** Named once: the tab and its panel must agree on the id. */
   const view = "history" as const;
   import { filterStore } from "../stores/filterStore";
+  import { readFilterTokens, upsertFilterToken } from "../filter/queryTokens";
+  import HistoryFilterControls from "./HistoryFilterControls.svelte";
   import {
     providePageSearchScope,
     registerPageSearch,
@@ -74,9 +76,15 @@
     return registerPageSearch("history:graph", {
       kind: "filter",
       label: "Filter commits",
-      placeholder: "Filter commits by message, author or path (author:alice, feat:)…",
+      placeholder: "Filter commits by message, author or path (author:\"Jane Doe\", since:, first-parent:true)…",
       query: () => $filterStore.searchQuery,
       setQuery: (next) => filterStore.setSearch(next),
+      caseSensitive: () => readFilterTokens($filterStore.searchQuery).caseSensitive,
+      setCaseSensitive: (next) =>
+        filterStore.setSearch(upsertFilterToken($filterStore.searchQuery, "case", next ? "sensitive" : null)),
+      regex: () => readFilterTokens($filterStore.searchQuery).regex,
+      setRegex: (next) =>
+        filterStore.setSearch(upsertFilterToken($filterStore.searchQuery, "regex", next ? "true" : null)),
       chip: () =>
         $filterStore.selectedBranch
           ? { label: $filterStore.selectedBranch, title: "Clear branch filter", clear: () => filterStore.selectBranch(null) }
@@ -110,6 +118,9 @@
         value={list}
         onselect={(next) => repoStore.setHistoryList(next)}
       />
+      {#if list === "commits"}
+        <HistoryFilterControls />
+      {/if}
     </ViewContextBar>
   {/if}
   <ViewSectionPanel {view} {section}>

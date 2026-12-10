@@ -71,7 +71,42 @@ export interface GraphFetchSchedulerOptions {
  * and a stray space never re-walks history.
  */
 export function normalizeGraphQuery(query: string): string {
-  return query.trim().split(/\s+/).filter(Boolean).join(" ");
+  let out = "";
+  let inQuotes = false;
+  let pendingSpace = false;
+
+  for (let i = 0; i < query.length; i += 1) {
+    const ch = query[i]!;
+    if (inQuotes) {
+      out += ch;
+      if (ch === "\\" && i + 1 < query.length) {
+        const next = query[i + 1]!;
+        if (next === '"' || next === "\\") {
+          out += next;
+          i += 1;
+        }
+      } else if (ch === '"') {
+        inQuotes = false;
+      }
+      continue;
+    }
+
+    if (/\s/.test(ch)) {
+      if (out.length > 0) pendingSpace = true;
+      continue;
+    }
+
+    if (pendingSpace) {
+      out += " ";
+      pendingSpace = false;
+    }
+    out += ch;
+    if (ch === '"') {
+      inQuotes = true;
+    }
+  }
+
+  return out;
 }
 
 /**

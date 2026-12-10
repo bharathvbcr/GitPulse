@@ -85,6 +85,15 @@ describe("normalizeGraphQuery", () => {
     expect(normalizeGraphQuery("")).toBe("");
     expect(normalizeGraphQuery("   ")).toBe("");
   });
+
+  it("preserves spaces inside quoted strings while collapsing outer whitespace", () => {
+    expect(
+      normalizeGraphQuery('  author:"Jane   Doe"   path:"docs/Release Notes.md"  '),
+    ).toBe('author:"Jane   Doe" path:"docs/Release Notes.md"');
+    expect(
+      normalizeGraphQuery('  grep:"say \\"hi  there\\""   first-parent:true '),
+    ).toBe('grep:"say \\"hi  there\\"" first-parent:true');
+  });
 });
 
 /**

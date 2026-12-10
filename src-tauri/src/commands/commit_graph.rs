@@ -312,6 +312,7 @@ pub async fn cmd_get_commit_graph(
     ref_scope: Option<RefScope>,
     request_id: Option<String>,
     known_token: Option<String>,
+    utc_offset_minutes: Option<i32>,
 ) -> Result<CommitGraphPayload, IpcError> {
     // Registered before the body is queued, so a cancel that arrives while
     // the walk waits for a pool thread still finds it. Only the history walk
@@ -329,6 +330,7 @@ pub async fn cmd_get_commit_graph(
             skip,
             ref_scope,
             known_token,
+            utc_offset_minutes,
         )
     })
     .await
@@ -398,8 +400,15 @@ pub(super) fn view_key(
     max_commits: usize,
     query: Option<&str>,
     ref_scope: RefScope,
+    utc_offset_minutes: Option<i32>,
 ) -> u64 {
-    hash_of((repo_path, max_commits, query, ref_scope == RefScope::All))
+    hash_of((
+        repo_path,
+        max_commits,
+        query,
+        ref_scope == RefScope::All,
+        utc_offset_minutes,
+    ))
 }
 
 /// The hash of the ref tips a page starts from, or `None` when the page cannot
@@ -523,6 +532,7 @@ pub(super) fn graph_stamp(repo_path: &str, ref_scope: RefScope) -> Option<u64> {
 
 /// [`cmd_get_commit_graph`] on the calling thread, so a test can pin the
 /// clock the stamps are judged by.
+#[allow(clippy::too_many_arguments)]
 pub(super) fn commit_graph_page(
     repo_path: String,
     max_commits: usize,
@@ -531,6 +541,7 @@ pub(super) fn commit_graph_page(
     skip: Option<usize>,
     ref_scope: Option<RefScope>,
     known_token: Option<String>,
+    utc_offset_minutes: Option<i32>,
 ) -> Result<CommitGraphPayload, CommandError> {
     {
         // One row over the cap: the extra row is the has_more probe and is
@@ -549,17 +560,38 @@ pub(super) fn commit_graph_page(
         // Two lists, not one: see [`GraphNotes`]. `warnings` is what someone
         // has to fix; `notices` is what this graph is honestly not drawing.
         let mut notes = GraphNotes::default();
-        // Parsing is pure string work, so it happens BEFORE the walk: a `path:`
-        // token has to reach git itself. Narrowing a full walk afterwards left
-        // every survivor naming parents that had been filtered out, and the
-        // lane solver drew the result as disconnected stubs; git's own
-        // path-limited log rewrites those parents to the nearest surviving
-        // ancestors and keeps the history connected.
+        // Parsing is pure string work, so it happens BEFORE the walk: git-native
+        // predicates (`path:`, `since:`, `until:`, `date:`, `author:`, `merges:`,
+        // `first-parent:`, `grep:`, `body:`, `pickaxe:`, `diff-regex:`, `signed:`)
+        // reach `git log` directly so git filters across full history and rewrites
+        // parents to keep survivors connected.
         let filter = query
             .as_deref()
             .map(CommitFilter::parse)
             .unwrap_or_default();
-        let path_filter = filter.path.clone();
+        let history_filter = match filter.to_history_filter_spec(utc_offset_minutes) {
+            Ok(spec) => spec,
+            Err(notice) => {
+                // Invalid regex or date syntax: surface a clear notice without
+                // crashing the walk or forcing an error banner that drops context.
+                return Ok(CommitGraphPayload {
+                    rows: Vec::new(),
+                    head_id: None,
+                    refs: Vec::new(),
+                    has_more: false,
+                    warnings: Vec::new(),
+                    notices: vec![notice],
+                    mainline_id: None,
+                    mainline_name: None,
+                    graph_token: None,
+                    unchanged: false,
+                    window_unchanged: false,
+                });
+            }
+        };
+        let active_history_filter = (history_filter.has_git_predicates()
+            || history_filter.include_signature)
+            .then_some(history_filter);
         // History is the long pole; HEAD and ref decorations are independent of
         // it, so they run concurrently instead of serializing three walks behind
         // one another on a large repository.
@@ -586,7 +618,13 @@ pub(super) fn commit_graph_page(
         } else {
             None
         };
-        let view = view_key(&repo_path, max_commits, query.as_deref(), ref_scope);
+        let view = view_key(
+            &repo_path,
+            max_commits,
+            query.as_deref(),
+            ref_scope,
+            utc_offset_minutes,
+        );
         // The probes run before the walk only for a token that can still hold
         // (same view, same stamp, unexpired): then the likeliest answer is
         // `unchanged` and a walk started beside the probes would be wasted. Any
@@ -613,7 +651,7 @@ pub(super) fn commit_graph_page(
                 skip.unwrap_or(0),
                 fetch_limit,
                 revision.as_deref(),
-                path_filter.as_deref(),
+                active_history_filter.as_ref(),
                 ref_scope,
             )
         };

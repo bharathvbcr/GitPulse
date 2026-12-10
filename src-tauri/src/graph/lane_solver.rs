@@ -11,6 +11,8 @@ pub struct RawCommitNode {
     pub author_name: String,
     pub author_email: String,
     pub summary: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub signature_status: Option<String>,
 }
 
 /// The parent id of a commit whose real parents are known to exist but were not
@@ -683,6 +685,7 @@ mod tests {
             author_name: "Developer".to_string(),
             author_email: "dev@example.com".to_string(),
             summary: format!("Commit {}", id),
+            signature_status: None,
         }
     }
 
