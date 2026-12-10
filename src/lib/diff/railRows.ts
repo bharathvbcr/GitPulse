@@ -22,7 +22,12 @@
  * window needs a flat list with a fixed row height.
  */
 
-import { buildFileTree, flattenFileTree, isValidRelativePath } from "../files/fileTree";
+import {
+  buildFileTree,
+  flattenFileTree,
+  isValidRelativePath,
+  type FileRow,
+} from "../files/fileTree";
 import { disambiguateLabels } from "../repos/paths";
 import { entryKey, type RailEntry } from "./fileRail";
 
@@ -172,10 +177,34 @@ function buildListRows(entries: readonly RailEntry[]): RailRow[] {
   }));
 }
 
-function buildTreeRows(
+export interface PreparedTreeRailEntries {
+  validPaths: string[];
+  byPath: Map<string, RailEntry[]>;
+  rejected: RailEntry[];
+  stats: Map<string, { files: number; additions: number; deletions: number }>;
+}
+
+/**
+ * Filters rail entries by the trimmed case-insensitive query.
+ * Shared by synchronous `buildRailRows` and async worker tree mode.
+ */
+export function filterRailEntries(
   entries: readonly RailEntry[],
-  isCollapsed: (dirPath: string) => boolean,
-): RailRow[] {
+  query: string,
+): readonly RailEntry[] {
+  const needle = query.trim().toLowerCase();
+  if (!needle) return entries;
+  return entries.filter((entry) => entryMatchesQuery(entry, needle));
+}
+
+/**
+ * Partitions entries into valid tree paths, rejected flat paths, and ancestor
+ * directory churn rollups so the tree build/flatten step can run either
+ * synchronously or inside the file-tree Web Worker.
+ */
+export function prepareTreeRailEntries(
+  entries: readonly RailEntry[],
+): PreparedTreeRailEntries {
   // Entries whose path the shared tree builder rejects (absolute, `..`, a
   // Windows drive) would vanish from a tree silently. They keep their own
   // flat rows at the root so the tree can never show fewer files than the
@@ -210,8 +239,23 @@ function buildTreeRows(
     }
   }
 
-  const tree = buildFileTree([...byPath.keys()]);
-  const flat = flattenFileTree(tree, isCollapsed);
+  return {
+    validPaths: [...byPath.keys()],
+    byPath,
+    rejected,
+    stats,
+  };
+}
+
+/**
+ * Maps flattened `FileRow`s (from either main-thread `flattenFileTree` or the
+ * Web Worker) onto `RailRow`s with directory stats and rejected root entries.
+ */
+export function assembleTreeRailRows(
+  flat: readonly FileRow[],
+  prepared: PreparedTreeRailEntries,
+): RailRow[] {
+  const { byPath, rejected, stats } = prepared;
   const rows: RailRow[] = [];
   const key = uniqueKeys();
   for (const row of flat) {
@@ -255,6 +299,16 @@ function buildTreeRows(
   return rows;
 }
 
+function buildTreeRows(
+  entries: readonly RailEntry[],
+  isCollapsed: (dirPath: string) => boolean,
+): RailRow[] {
+  const prepared = prepareTreeRailEntries(entries);
+  const tree = buildFileTree(prepared.validPaths);
+  const flat = flattenFileTree(tree, isCollapsed);
+  return assembleTreeRailRows(flat, prepared);
+}
+
 /**
  * Builds the rail's rows for the current mode and filter.
  *
@@ -264,10 +318,7 @@ function buildTreeRows(
  */
 export function buildRailRows(input: RailRowsInput): RailRowsResult {
   const total = input.entries.length;
-  const needle = input.query.trim().toLowerCase();
-  const entries = needle
-    ? input.entries.filter((entry) => entryMatchesQuery(entry, needle))
-    : input.entries;
+  const entries = filterRailEntries(input.entries, input.query);
   if (entries.length === 0) return { rows: [], matched: 0, total };
   const rows =
     input.mode === "tree"

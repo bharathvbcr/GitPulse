@@ -1,5 +1,5 @@
 <script lang="ts">
-  import { tick, untrack, type Snippet } from "svelte";
+  import { onDestroy, tick, untrack, type Snippet } from "svelte";
   import { densityStore } from "../../stores/densityStore";
   import { rowHeight } from "../../ui/density";
   import { currentRepoPath, repoStore, type FileStatus } from "../../stores/repoStore";
@@ -48,6 +48,10 @@
     parentDirectoryRowIndex,
     type FileRow,
   } from "../../files/fileTree";
+  import {
+    createFileTreeWorkerClient,
+    FILE_TREE_WORKER_THRESHOLD,
+  } from "../../files/fileTreeWorkerClient";
   import {
     classifyExplorerPathInput,
     filterPathsByFileQuery,
@@ -845,11 +849,57 @@
   // Flattened rows
   // The tree depends only on the listing; a folder toggle re-flattens it
   // without rebuilding it. `flattenFileTree` reads the tree, never mutates it.
-  let tree = $derived(buildFileTree(filteredPaths));
+  // Large listings (>= FILE_TREE_WORKER_THRESHOLD) offload build + flatten to a
+  // dedicated Web Worker with stale-request cancellation so the UI thread stays
+  // responsive; smaller listings stay synchronous with zero worker overhead.
+  const treeWorker = createFileTreeWorkerClient();
+  onDestroy(() => treeWorker.terminate());
+
+  let useTreeWorker = $derived(filteredPaths.length >= FILE_TREE_WORKER_THRESHOLD);
+  let syncTree = $derived(useTreeWorker ? null : buildFileTree(filteredPaths));
+  let syncFlattened = $derived<FileRow[]>(
+    syncTree
+      ? flattenFileTree(syncTree, (dirPath) =>
+          isFiltering ? false : collapsed[dirPath] === true,
+        )
+      : [],
+  );
+  let workerFlattened = $state<FileRow[] | null>(null);
+  /** Plain `let` (never $state) so tracking does not create a self-dependency. */
+  let lastWorkerPaths: readonly string[] | null = null;
+
+  $effect(() => {
+    if (!useTreeWorker) {
+      treeWorker.cancelPending();
+      lastWorkerPaths = null;
+      if (filteredPaths.length === 0) {
+        untrack(() => {
+          workerFlattened = null;
+        });
+      }
+      return;
+    }
+    const paths = filteredPaths;
+    const collapsedDirs = isFiltering
+      ? []
+      : Object.keys(collapsed).filter((dirPath) => collapsed[dirPath] === true);
+    const needsBuild = paths !== lastWorkerPaths;
+    if (needsBuild) lastWorkerPaths = paths;
+    const request = needsBuild
+      ? treeWorker.buildAndFlatten(paths, collapsedDirs)
+      : treeWorker.flatten(collapsedDirs);
+    void request.then((nextRows) => {
+      if (nextRows !== null) {
+        workerFlattened = nextRows;
+      }
+    });
+  });
+
+  let flattenedRows = $derived<FileRow[]>(
+    useTreeWorker ? (workerFlattened ?? []) : syncFlattened,
+  );
   let rows = $derived.by<FileRow[]>(() => {
-    const flattened = flattenFileTree(tree, (dirPath) =>
-      isFiltering ? false : collapsed[dirPath] === true,
-    );
+    const flattened = flattenedRows;
     if (sortOrder === "name-asc") return flattened;
     // Non-name sorts are flat file lists. Reset hierarchy metadata along with
     // removing directory rows so ARIA level and ArrowLeft remain truthful.
@@ -1853,7 +1903,7 @@
     }}
     onkeydown={handleKeydown}
   >
-    {#if isLoading && !hasLoaded}
+    {#if (isLoading && !hasLoaded) || (useTreeWorker && workerFlattened === null)}
       <div class="p-3 space-y-1 overflow-hidden h-full">
         <Skeleton variant="tree-row" count={14} />
       </div>
