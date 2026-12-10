@@ -651,7 +651,7 @@
         "src/platform_impl/gtk/edit_command.rs": "8d664cfea47b03247809d064dbad45201d08b3e587802b442b87cc50e892a7b1",
         "src/platform_impl/gtk/icon.rs": "71fbbf29f2aef2cbd6cebc093cf13a808d7d45dabfb883faa7198c43bb52e893",
         "src/platform_impl/gtk/mnemonic.rs": "adf07efb82783be5815a88c30d3dfb4f1d7a731612444bddf72f30bdf3628365",
-        "src/platform_impl/gtk/mod.rs": "a1d59d0a66ff14dfca4bfc18b141c7afe80404b6afadf178598544715294d726",
+        "src/platform_impl/gtk/mod.rs": "697745e8e68c9c3d92d9689ef360d75088c9f4ac7330cfea5274f93200af6d80",
         "src/platform_impl/gtk4/edit_command.rs": "8cfb3b3f10d69379bfdc1c64facb046a0c1c31fa228950a4b7ec6706700f427f",
         "src/platform_impl/gtk4/icon.rs": "1e4b1af16b51b8d7ec058b2d2487d2672b8e346cc45fce7cbcf8a44793e28bbc",
         "src/platform_impl/gtk4/icon_menu_item.rs": "27cd196ccbd0a544639951f513a205b64fa18550c55ed1780676f6a4cacdd651",
@@ -668,14 +668,23 @@
         "src/platform_impl/noop/mod.rs": "118c1c5f16b3e9f77f65e5007f53bf80db5fd9b98d9b1bcbaea2c3fcbf76f1a6",
         "src/platform_impl/windows/dark_menu_bar.rs": "08d40da47a1d83679b6517ec9128fdffc16093716f518f6aa3f5917f6933b410",
         "src/platform_impl/windows/icon.rs": "4561db3621f399c4f6ada903ee76c59c22b4772de710552b51d6e9f61f50365d",
-        "src/platform_impl/windows/mod.rs": "f8c3068533e2b912c31467838b49a99038608ef98820c6d1c23e7317fea152fd",
+        "src/platform_impl/windows/mod.rs": "5bdbd2f4719b055eb6c7cef4e6343b4f22bca59711c044dfb92a6293a67aef32",
         "src/platform_impl/windows/util.rs": "8f32688a9263591591c5b8d0e2cb7d58e15ee996fe50bb748f8a606944d598a0",
         "src/sealed.rs": "0a89e5cef401d5b194a6c725f0f15dec2c25f443a92fac0b78c4a9876f2b4c7b",
         "src/snapshot.rs": "cc28ca4e95bf565bad2a41be96f7187e8b1cf7b44dd1c915d8ca69c41c73bb7d",
         "src/state_cell.rs": "0d2b1e73c76c2e0f95bbde6dead1677e15229ff5b8e41dec8182b1a0bad52b29",
         "src/util.rs": "8618b65ec01548bcc8ee920eb2939251d2d9aaca25aeeb34ec40026687001540"
       },
-      "changes": {}
+      "changes": {
+        "src/platform_impl/gtk/mod.rs": {
+          "upstream": "a1d59d0a66ff14dfca4bfc18b141c7afe80404b6afadf178598544715294d726",
+          "patched": "697745e8e68c9c3d92d9689ef360d75088c9f4ac7330cfea5274f93200af6d80"
+        },
+        "src/platform_impl/windows/mod.rs": {
+          "upstream": "f8c3068533e2b912c31467838b49a99038608ef98820c6d1c23e7317fea152fd",
+          "patched": "5bdbd2f4719b055eb6c7cef4e6343b4f22bca59711c044dfb92a6293a67aef32"
+        }
+      }
     },
     {
       "name": "libappindicator-sys",
