@@ -1,0 +1,16 @@
+{
+  "ignores": [
+    {
+      "lockfile": "bun.lock",
+      "id": "GHSA-gcqx-w48m-w2h4",
+      "rationale": "deepmerge mergeObject() prototype poisoning (low): no patched version (4.3.1 is latest), only required in dev by @sveltejs/vite-plugin-svelte; absent from production dependencies and dist/.",
+      "revisitBy": "2027-01-15"
+    },
+    {
+      "lockfile": "bun.lock",
+      "id": "GHSA-fc5q-39xc-vjpf",
+      "rationale": "picomatch@4.0.7 ReDoS (high): no patched 4.0.x release yet, only required in dev by vite/vitest/tinyglobby/svelte-check; absent from production dependencies and dist/.",
+      "revisitBy": "2027-01-15"
+    }
+  ]
+}

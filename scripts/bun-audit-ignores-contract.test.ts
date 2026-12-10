@@ -1,88 +1,199 @@
 import { readFileSync } from "node:fs";
 import { describe, expect, it } from "vitest";
+import { buildBunAuditArgs, discoverLockfiles } from "./run-dependency-audits.mjs";
 
 /**
  * `bun audit --ignore=<GHSA>` accepts an advisory the dependency tree cannot
  * clear. An ignore with no reason and no end date is how a gate stops gating,
- * so each one has to be named by id, say why it is safe, and carry a
- * `revisit by YYYY-MM-DD` that has not passed. The same rule the coverage
- * exclusions follow (`scripts/coverage-exclusions-contract.test.ts`).
+ * so each entry in `scripts/bun-audit-ignores.json` must name its lockfile,
+ * carry a single GHSA id, explain why it is safe, and carry an active
+ * `revisitBy` ISO date (`YYYY-MM-DD`) that has not passed.
  *
- * The rule is a function over the workflow text so the self-test can show it
- * failing on the shapes it is for.
+ * The runner (`scripts/run-dependency-audits.mjs`) must never relax `bun audit`
+ * with `--audit-level`, `--prod`, or `--production`, and `.github/workflows/bun-audit.yml`
+ * must invoke the shared runner rather than hardcoding flags.
  */
 const read = (path: string) => readFileSync(new URL(`../${path}`, import.meta.url), "utf8");
 
-/** How far above an `--ignore` its explanation may sit, in lines. */
-const COMMENT_WINDOW = 14;
+const GHSA_ID = /^GHSA-[0-9a-z]{4}-[0-9a-z]{4}-[0-9a-z]{4}$/;
+const ISO_DATE = /^(\d{4})-(\d{2})-(\d{2})$/;
 
-export function ignoreProblems(workflow: string, today: Date): string[] {
+export interface BunAuditIgnoreEntry {
+  lockfile?: unknown;
+  id?: unknown;
+  rationale?: unknown;
+  revisitBy?: unknown;
+}
+
+export interface BunAuditPolicy {
+  ignores?: unknown;
+}
+
+function isValidCalendarDate(iso: string): boolean {
+  const match = ISO_DATE.exec(iso);
+  if (!match) return false;
+  const year = Number(match[1]);
+  const month = Number(match[2]);
+  const day = Number(match[3]);
+  const parsed = new Date(Date.UTC(year, month - 1, day));
+  return (
+    parsed.getUTCFullYear() === year &&
+    parsed.getUTCMonth() === month - 1 &&
+    parsed.getUTCDate() === day
+  );
+}
+
+export function policyIgnoreProblems(
+  policy: BunAuditPolicy,
+  today: Date,
+  trackedBunLockfiles?: readonly string[],
+): string[] {
   const problems: string[] = [];
-  const lines = workflow.split("\n");
-  lines.forEach((line, index) => {
-    if (!/\bbun audit\b/.test(line) || line.trimStart().startsWith("#")) return;
-    const flags = [...line.matchAll(/--(ignore|audit-level|prod|production)(?:=(\S+))?/g)];
-    for (const [, flag, value] of flags) {
-      if (flag === "audit-level") problems.push(`line ${index + 1}: --audit-level=${value} hides every advisory below that severity, not one named advisory`);
-      if (flag === "prod" || flag === "production") problems.push(`line ${index + 1}: --${flag} stops auditing the dev toolchain altogether`);
-      if (flag === "ignore" && !/^GHSA-[0-9a-z]{4}-[0-9a-z]{4}-[0-9a-z]{4}$/.test(value ?? "")) {
-        problems.push(`line ${index + 1}: --ignore=${value} is not a single GHSA id`);
-      }
+  if (!policy || typeof policy !== "object" || !Array.isArray(policy.ignores)) {
+    return ['scripts/bun-audit-ignores.json must be a JSON object with an "ignores" array'];
+  }
+
+  const seen = new Set<string>();
+  policy.ignores.forEach((raw: BunAuditIgnoreEntry, index: number) => {
+    const label = `entry #${index + 1}`;
+    if (!raw || typeof raw !== "object") {
+      problems.push(`${label}: must be an object`);
+      return;
     }
-    if (!flags.some(([, flag]) => flag === "ignore")) return;
-    const above = lines.slice(Math.max(0, index - COMMENT_WINDOW), index).filter((l) => l.trimStart().startsWith("#")).join("\n");
-    const date = /revisit by (\d{4}-\d{2}-\d{2})/.exec(above)?.[1];
-    if (!date) problems.push(`line ${index + 1}: an ignored advisory has no "revisit by YYYY-MM-DD" in the comment above it`);
-    else if (new Date(`${date}T23:59:59Z`) < today) problems.push(`line ${index + 1}: the ignore's review date ${date} has passed`);
-    for (const id of line.matchAll(/--ignore=(GHSA-\S+)/g)) {
-      if (!above.includes(id[1])) problems.push(`line ${index + 1}: the comment above never names ${id[1]}`);
+
+    const { lockfile, id, rationale, revisitBy } = raw;
+    if (typeof lockfile !== "string" || !lockfile.endsWith("bun.lock") || lockfile.startsWith("/")) {
+      problems.push(`${label}: lockfile "${String(lockfile)}" must be a repo-relative path ending in bun.lock`);
+    } else if (trackedBunLockfiles && !trackedBunLockfiles.includes(lockfile)) {
+      problems.push(`${label}: lockfile "${lockfile}" is not a tracked bun.lock file`);
+    }
+
+    if (typeof id !== "string" || !GHSA_ID.test(id)) {
+      problems.push(`${label}: id "${String(id)}" is not a single GHSA id`);
+    }
+
+    if (typeof lockfile === "string" && typeof id === "string") {
+      const key = `${lockfile}::${id}`;
+      if (seen.has(key)) problems.push(`${label}: duplicate ignore for ${lockfile} (${id})`);
+      seen.add(key);
+    }
+
+    if (typeof rationale !== "string" || rationale.trim().length < 10) {
+      problems.push(`${label}: rationale must explain why ignoring ${String(id)} is safe`);
+    }
+
+    if (typeof revisitBy !== "string" || !isValidCalendarDate(revisitBy)) {
+      problems.push(`${label}: revisitBy "${String(revisitBy)}" must be a valid YYYY-MM-DD ISO date`);
+    } else if (new Date(`${revisitBy}T23:59:59Z`) < today) {
+      problems.push(`${label}: revisitBy date ${revisitBy} for ${String(id)} has passed`);
     }
   });
+
+  return problems;
+}
+
+/**
+ * Strip `//` and block comments before checking source code for disallowed
+ * `bun audit` relaxation flags (`--audit-level`, `--prod`, `--production`).
+ */
+export function runnerRelaxationProblems(source: string): string[] {
+  const withoutComments = source
+    .replace(/\/\*[\s\S]*?\*\//g, "")
+    .replace(/\/\/.*$/gm, "");
+  const problems: string[] = [];
+  if (/--audit-level\b/.test(withoutComments)) {
+    problems.push("scripts/run-dependency-audits.mjs must not pass --audit-level (hides advisories below a severity floor)");
+  }
+  if (/--prod(?:uction)?\b/.test(withoutComments)) {
+    problems.push("scripts/run-dependency-audits.mjs must not pass --prod or --production (skips the dev toolchain)");
+  }
   return problems;
 }
 
 describe("bun audit ignores", () => {
+  const policy = JSON.parse(read("scripts/bun-audit-ignores.json")) as BunAuditPolicy;
+  const runnerSource = read("scripts/run-dependency-audits.mjs");
   const workflow = read(".github/workflows/bun-audit.yml");
+  const { bunLockfiles } = discoverLockfiles();
 
-  it("every ignored advisory is a single id, explained, and inside its review date", () => {
-    expect(ignoreProblems(workflow, new Date())).toEqual([]);
+  it("every ignored advisory in scripts/bun-audit-ignores.json is a single GHSA id, explained, tracked, and inside its revisitBy date", () => {
+    expect(policyIgnoreProblems(policy, new Date(), bunLockfiles)).toEqual([]);
   });
 
-  it("still audits: the job runs bun audit and the ignore is the only relaxation", () => {
-    const audits = workflow.split("\n").filter((l) => /^\s+run: bun audit\b/.test(l));
-    expect(audits).toHaveLength(1);
-    expect(audits[0]).toMatch(/^\s+run: bun audit(?: --ignore=GHSA-[0-9a-z-]+)+$/);
+  it("scripts/run-dependency-audits.mjs never passes --audit-level or --prod and only relaxes via scoped --ignore=GHSA-*", () => {
+    expect(runnerRelaxationProblems(runnerSource)).toEqual([]);
+    const ignores = (policy.ignores as Array<{ lockfile: string; id: string; rationale: string; revisitBy: string }>);
+    for (const lockfile of bunLockfiles) {
+      const args = buildBunAuditArgs(lockfile, ignores);
+      expect(args[0]).toBe("audit");
+      for (const flag of args.slice(1)) {
+        expect(flag).toMatch(/^--ignore=GHSA-[0-9a-z]{4}-[0-9a-z]{4}-[0-9a-z]{4}$/);
+      }
+    }
+  });
+
+  it(".github/workflows/bun-audit.yml invokes scripts/run-dependency-audits.mjs without inline relaxations", () => {
+    expect(workflow).toContain("node scripts/run-dependency-audits.mjs");
+    expect(workflow).not.toMatch(/--audit-level\b/);
+    expect(workflow).not.toMatch(/--prod(?:uction)?\b/);
   });
 
   describe("the rule fails on the shapes it is for", () => {
-    const withLine = (run: string, comment = "      # revisit by 2027-01-15; GHSA-gcqx-w48m-w2h4 is dev-only.") =>
-      `    steps:\n${comment}\n      - name: bun audit\n        run: ${run}\n`;
     const today = new Date("2026-11-16T00:00:00Z");
+    const validEntry = {
+      lockfile: "bun.lock",
+      id: "GHSA-gcqx-w48m-w2h4",
+      rationale: "deepmerge is dev-only via vite-plugin-svelte and has no patched release.",
+      revisitBy: "2027-01-15",
+    };
 
-    it("accepts a named, dated ignore", () => {
-      expect(ignoreProblems(withLine("bun audit --ignore=GHSA-gcqx-w48m-w2h4"), today)).toEqual([]);
+    it("accepts a named, explained, dated ignore", () => {
+      expect(policyIgnoreProblems({ ignores: [validEntry] }, today, ["bun.lock"])).toEqual([]);
     });
-    it("accepts two named ignores when both are explained and fails when one is unexplained", () => {
-      const both = "      # revisit by 2027-01-15; GHSA-gcqx-w48m-w2h4 and GHSA-fc5q-39xc-vjpf are dev-only.";
-      const cmd = "bun audit --ignore=GHSA-gcqx-w48m-w2h4 --ignore=GHSA-fc5q-39xc-vjpf";
-      expect(ignoreProblems(withLine(cmd, both), today)).toEqual([]);
-      expect(ignoreProblems(withLine(cmd), today).join("\n")).toContain("never names GHSA-fc5q-39xc-vjpf");
+
+    it("rejects an ignore with no revisitBy date or an invalid calendar date", () => {
+      expect(
+        policyIgnoreProblems({ ignores: [{ ...validEntry, revisitBy: undefined }] }, today).join("\n"),
+      ).toContain("valid YYYY-MM-DD");
+      expect(
+        policyIgnoreProblems({ ignores: [{ ...validEntry, revisitBy: "2027-02-30" }] }, today).join("\n"),
+      ).toContain("valid YYYY-MM-DD");
     });
-    it("an ignore with no review date", () => {
-      expect(ignoreProblems(withLine("bun audit --ignore=GHSA-gcqx-w48m-w2h4", "      # dev-only GHSA-gcqx-w48m-w2h4"), today).join("\n")).toContain("no \"revisit by");
+
+    it("rejects an ignore whose revisitBy date has passed", () => {
+      expect(
+        policyIgnoreProblems({ ignores: [{ ...validEntry, revisitBy: "2026-11-15" }] }, today).join("\n"),
+      ).toContain("has passed");
     });
-    it("an ignore whose review date has passed", () => {
-      expect(ignoreProblems(withLine("bun audit --ignore=GHSA-gcqx-w48m-w2h4", "      # revisit by 2026-11-15 GHSA-gcqx-w48m-w2h4"), today).join("\n")).toContain("has passed");
+
+    it("rejects an ignore with missing rationale", () => {
+      expect(
+        policyIgnoreProblems({ ignores: [{ ...validEntry, rationale: "" }] }, today).join("\n"),
+      ).toContain("rationale must explain");
     });
-    it("an ignore the comment never names", () => {
-      expect(ignoreProblems(withLine("bun audit --ignore=GHSA-aaaa-bbbb-cccc"), today).join("\n")).toContain("never names GHSA-aaaa-bbbb-cccc");
+
+    it("rejects something that is not a single GHSA id", () => {
+      expect(
+        policyIgnoreProblems({ ignores: [{ ...validEntry, id: "all" }] }, today).join("\n"),
+      ).toContain("not a single GHSA id");
     });
-    it("a blanket severity floor or a production-only audit", () => {
-      expect(ignoreProblems(withLine("bun audit --audit-level=moderate"), today).join("\n")).toContain("hides every advisory below");
-      expect(ignoreProblems(withLine("bun audit --prod"), today).join("\n")).toContain("dev toolchain");
+
+    it("rejects a lockfile that is not tracked", () => {
+      expect(
+        policyIgnoreProblems({ ignores: [{ ...validEntry, lockfile: "removed/bun.lock" }] }, today, ["bun.lock"]).join("\n"),
+      ).toContain("not a tracked bun.lock");
     });
-    it("something that is not one advisory id", () => {
-      expect(ignoreProblems(withLine("bun audit --ignore=all"), today).join("\n")).toContain("not a single GHSA id");
+
+    it("rejects duplicate lockfile + id entries", () => {
+      expect(
+        policyIgnoreProblems({ ignores: [validEntry, validEntry] }, today, ["bun.lock"]).join("\n"),
+      ).toContain("duplicate ignore");
+    });
+
+    it("rejects --audit-level, --prod, and --production in runner source", () => {
+      expect(runnerRelaxationProblems('const args = ["audit", "--audit-level=high"];').join("\n")).toContain("--audit-level");
+      expect(runnerRelaxationProblems('const args = ["audit", "--prod"];').join("\n")).toContain("--prod");
+      expect(runnerRelaxationProblems('const args = ["audit", "--production"];').join("\n")).toContain("--prod");
     });
   });
 });
