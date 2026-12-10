@@ -280,9 +280,14 @@ pub fn list_ref_decorations(repo_path: &str, scope: RefScope) -> Result<RefListi
     // A detached HEAD points at a commit no branch names; without this the
     // graph shows no "you are here" at all.
     if current_branch.is_empty() {
-        if let Ok(head) = with_spawn_source("graph.refs.detached_head", || {
-            git_text(&repo, &["rev-parse", "HEAD"])
-        }) {
+        let head = match crate::engine::git_reader::head_id_in_process(&repo) {
+            Ok(Some(oid)) => Ok(oid),
+            Ok(None) => with_spawn_source("graph.refs.detached_head", || {
+                git_text(&repo, &["rev-parse", "HEAD"])
+            }),
+            Err(err) => Err(err),
+        };
+        if let Ok(head) = head {
             let head = head.trim().to_string();
             if !head.is_empty() {
                 decorations.push(RefDecoration {

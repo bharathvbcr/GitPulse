@@ -725,6 +725,7 @@ pub(crate) fn revoke_in(root: &Path, path: &str) -> Result<(), CommandError> {
             }
         }
         if removed {
+            let _ = crate::engine::gix_pool::evict_all();
             log::info!(target: "trust", "trusted folder revoked: folder={path}");
             Ok(())
         } else {
