@@ -50,6 +50,7 @@
   import { openExternal as openExternalUrl } from "../desktop/openExternal";
   import PullRequestDetail from "./github/PullRequestDetail.svelte";
   import PullRequestCreate from "./github/PullRequestCreate.svelte";
+  import ForgeRequestDetail from "./forge/ForgeRequestDetail.svelte";
   import FreshnessBadge from "./FreshnessBadge.svelte";
   import FirebasePanel from "./FirebasePanel.svelte";
   import OutgoingCommitReview from "./OutgoingCommitReview.svelte";
@@ -81,8 +82,10 @@
   import { formatReleaseDate } from "../ops/model";
   import { pullRequestCreateUrl } from "../github/compareUrl";
   import {
+    checkoutForgeBranchInPlace,
     checkoutPullRequestInPlace,
     describePrWorktree,
+    openForgeBranchWorktree,
     openPullRequestWorktree,
     withVerdict,
   } from "../github/prActions";
@@ -113,12 +116,22 @@
   import { createAdaptiveTimer } from "../runtime/adaptiveTimer";
   import type { GitHubRunsReport } from "../github/types";
   import LazyMount from "./LazyMount.svelte";
-  import { discoverForgeRemote, forgeKindLabel, type ForgeRepoRef } from "../forge/client";
+  import {
+    discoverForgeRemote,
+    forgeKindLabel,
+    forgePipelinesUrl,
+    forgePrNoun,
+    forgePrPrefix,
+    loadForgePipelines,
+    type ForgeKind,
+    type ForgeRepoRef,
+  } from "../forge/client";
 
   const loadForgeImportModal = () => import("./forge/ForgeImportModal.svelte");
   let forgeModalOpen = $state(false);
   let forgeModalMounted = $state(false);
   let discoveredForge = $state<ForgeRepoRef | null>(null);
+  let discoveredForgeRepo = $state<string | null>(null);
   $effect(() => {
     if (forgeModalOpen) forgeModalMounted = true;
   });
@@ -126,11 +139,19 @@
     const repo = $currentRepoPath;
     if (!repo) {
       discoveredForge = null;
+      discoveredForgeRepo = null;
       return;
+    }
+    if (discoveredForgeRepo !== repo) {
+      discoveredForge = null;
+      discoveredForgeRepo = null;
     }
     void discoverForgeRemote(repo).then(
       (ref) => {
-        if ($currentRepoPath === repo) discoveredForge = ref;
+        if ($currentRepoPath === repo) {
+          discoveredForge = ref;
+          discoveredForgeRepo = repo;
+        }
       },
       () => {},
     );
@@ -141,6 +162,30 @@
   const [sendSelection, receiveSelection] = crossfade(liquidSelection());
 
   let ctx = $state<GitHubContext | null>(null);
+
+  const activeForgeKind = $derived<ForgeKind>(discoveredForge?.kind ?? ctx?.forge_kind ?? "git_hub");
+  const isGitHub = $derived(activeForgeKind === "git_hub");
+  const activeForgeLabel = $derived(forgeKindLabel(activeForgeKind));
+  const activePrPrefix = $derived(forgePrPrefix(activeForgeKind));
+  const activePrNoun = $derived(forgePrNoun(activeForgeKind));
+  const activePrNounLower = $derived(activeForgeKind === "git_lab" ? "merge request" : "pull request");
+  const activePrNounPluralLower = $derived(activeForgeKind === "git_lab" ? "merge requests" : "pull requests");
+  const activeForgeRef = $derived<ForgeRepoRef | null>(
+    discoveredForge
+      ?? (ctx && ctx.forge_kind && ctx.forge_kind !== "git_hub" && ctx.host && ctx.owner && ctx.repo
+        ? {
+            kind: ctx.forge_kind,
+            host: ctx.host,
+            owner: ctx.owner,
+            name: ctx.repo,
+            full_path: `${ctx.owner}/${ctx.repo}`,
+          }
+        : null),
+  );
+  const pipelinesUrl = $derived(ctx?.html_url ? forgePipelinesUrl(activeForgeKind, ctx.html_url) : "");
+  const isLocalOnlyRemoteError = $derived(
+    Boolean(ctx?.error && ctx.error.toLowerCase().includes("no github remote configured")),
+  );
 
   /**
    * Runs from the live poll, superseding the ones the full context carried.
@@ -167,6 +212,7 @@
       ctx?.html_url ?? "",
       $repoStore.defaultBranch ?? "main",
       $repoStore.currentBranch ?? "",
+      activeForgeKind,
     ),
   );
   let loading = $state(false);
@@ -339,7 +385,10 @@
    */
   async function pollRunsOnce(repo: string): Promise<boolean> {
     try {
-      const report = await invoke<GitHubRunsReport>("cmd_github_runs", { repoPath: repo });
+      const report =
+        !isGitHub && activeForgeRef
+          ? await loadForgePipelines(activeForgeRef)
+          : await invoke<GitHubRunsReport>("cmd_github_runs", { repoPath: repo });
       if ($repoStore.currentPath !== repo) return false;
       liveRuns = report;
       if (report.checked) {
@@ -550,6 +599,27 @@
     workflowsInflight?.cancel();
     const guard = createAsyncGuard();
     workflowsInflight = guard;
+    // GitHub Actions workflows only exist on GitHub repositories. Resolve the
+    // forge remote first when unknown so GitLab/Bitbucket repos never invoke
+    // `cmd_github_workflows`.
+    let forge = discoveredForgeRepo === repo ? discoveredForge : null;
+    if (!forge) {
+      try {
+        forge = await discoverForgeRemote(repo);
+        if (!guard.isLive()) return;
+        if ($currentRepoPath === repo) {
+          discoveredForge = forge;
+          discoveredForgeRepo = repo;
+        }
+      } catch {
+        forge = null;
+      }
+    }
+    if (forge && forge.kind !== "git_hub") {
+      workflows = null;
+      workflowsLoading = false;
+      return;
+    }
     workflowsLoading = true;
     try {
       const next = await invoke<WorkflowsReport>("cmd_github_workflows", { repoPath: repo });
@@ -746,33 +816,51 @@
     return `${base}${result.policy ? ` — ${verdictLabel(result.policy)}` : ""}`;
   }
 
-  async function openPrWorktree(number: number) {
+  async function openPrWorktree(number: number, headRef: string) {
     const repo = $repoStore.currentPath;
     if (!repo || prActionsLocked) return;
     openingWorktree.add(number);
     actionError = null;
     actionNotice = null;
     try {
-      const result = await openPullRequestWorktree(repo, number);
-      // No repoStore refresh: the checkout this panel shows did not change, and
-      // a refresh reloads its commit graph (the github-panel harness pins that).
-      if ($repoStore.currentPath !== repo) return;
-      actionNotice = withVerdict(describePrWorktree(result.output), result.policy);
+      if (isGitHub) {
+        const result = await openPullRequestWorktree(repo, number);
+        // No repoStore refresh: the checkout this panel shows did not change, and
+        // a refresh reloads its commit graph (the github-panel harness pins that).
+        if ($repoStore.currentPath !== repo) return;
+        actionNotice = withVerdict(describePrWorktree(result.output), result.policy);
+      } else {
+        const result = await openForgeBranchWorktree(
+          repo,
+          headRef,
+          number,
+          activeForgeKind === "git_lab" ? "mr" : "pr",
+        );
+        if ($repoStore.currentPath !== repo) return;
+        actionNotice = withVerdict(
+          `Opened worktree for ${headRef} at ${result.output.path}`,
+          result.policy,
+        );
+      }
     } catch (err: unknown) {
-      if ($repoStore.currentPath === repo) actionError = failure("open", "the pull request in a worktree", err);
+      if ($repoStore.currentPath === repo) {
+        actionError = failure("open", `the ${activePrNounLower} in a worktree`, err);
+      }
     } finally {
       openingWorktree.delete(number);
     }
   }
 
-  async function checkoutPr(number: number) {
+  async function checkoutPr(number: number, headRef: string) {
     const repo = $repoStore.currentPath;
     if (!repo || prActionsLocked) return;
     // Track per-id so concurrent checkouts cannot clobber each other's
     // spinner state; while any is running every button is disabled.
     checkingOut.add(number);
     try {
-      const result = await checkoutPullRequestInPlace(repo, number);
+      const result = isGitHub
+        ? await checkoutPullRequestInPlace(repo, number)
+        : await checkoutForgeBranchInPlace(repo, headRef);
       if ($repoStore.currentPath !== repo) return;
       await repoStore.refresh(repo);
       if ($repoStore.currentPath !== repo) return;
@@ -781,10 +869,13 @@
       // still showed the selection. The backend applies every query term,
       // so the reload answers exactly what the scheduler keys on.
       await graphStore.loadGraph(repo, $filterStore.searchQuery, $filterStore.selectedBranch);
-      actionNotice = withVerdict(result.output || `Checked out pull request #${number} in place.`, result.policy);
+      actionNotice = withVerdict(
+        result.output || `Checked out ${activePrNounLower} ${activePrPrefix}${number} in place.`,
+        result.policy,
+      );
     } catch (err: unknown) {
       if ($repoStore.currentPath === repo) {
-        repoStore.setError(failure("check out", `pull request #${number}`, err));
+        repoStore.setError(failure("check out", `${activePrNounLower} ${activePrPrefix}${number}`, err));
       }
     } finally {
       // Clear only this id unconditionally: this component remounts per repo
@@ -934,7 +1025,7 @@
             type="button"
             class="text-meta text-textMuted font-mono truncate hover:text-accent"
             onclick={() => ctx && openExternal(ctx.html_url)}
-            title="Open {ctx.owner}/{ctx.repo} on GitHub"
+            title="Open {ctx.owner}/{ctx.repo} on {activeForgeLabel}"
           >
             {ctx.owner}/{ctx.repo}
           </button>
@@ -957,17 +1048,17 @@
           type="button"
           class="gp-btn"
           onclick={() => prCreateUrl && openExternal(prCreateUrl)}
-          title="Open GitHub's new-pull-request form for {$repoStore.currentBranch} onto {$repoStore.defaultBranch ?? "main"}"
+          title="Open {activeForgeLabel}'s new-{activePrNounLower.replace(' ', '-')} form for {$repoStore.currentBranch} onto {$repoStore.defaultBranch ?? "main"}"
         >
           <span class="inline-flex items-center gap-1.5">
             <Plus size={13} />
-            New pull request
+            New {activePrNounLower}
           </span>
         </button>
       {/if}
-      {#if ctx?.html_url}
-        <button type="button" class="gp-btn" onclick={() => ctx && openExternal(`${ctx.html_url}/actions`)}>
-          Actions
+      {#if pipelinesUrl}
+        <button type="button" class="gp-btn" onclick={() => pipelinesUrl && openExternal(pipelinesUrl)}>
+          {isGitHub ? "Actions" : "Pipelines"}
         </button>
       {/if}
       <button type="button" class="gp-btn" onclick={runCiLocally} disabled={ciRunning}>
@@ -1000,21 +1091,6 @@
     {/snippet}
   </PageHeader>
   <PageBody>
-  {#if discoveredForge && discoveredForge.kind !== "git_hub"}
-    <div class="gp-notice flex items-center justify-between gap-2" data-tone="accent" data-testid="non-github-forge-banner">
-      <span class="text-meta">
-        Detected {forgeKindLabel(discoveredForge.kind)} remote <code class="font-mono">{discoveredForge.full_path}</code> on <code class="font-mono">{discoveredForge.host}</code>.
-      </span>
-      <button
-        type="button"
-        class="gp-btn"
-        data-size="sm"
-        onclick={() => (forgeModalOpen = true)}
-      >
-        Open {forgeKindLabel(discoveredForge.kind)} MRs
-      </button>
-    </div>
-  {/if}
   <!-- The local pipeline's own result. It used to be a full-width banner at
        the top of the page that pushed every listing down and could not be put
        away; it is a card the reader folds up or dismisses when done with it. -->
@@ -1118,30 +1194,9 @@
        with gh missing, signed out or rate limited. -->
   <OutgoingCommitReview />
 
-  {#if (loading && !ctx) || (workflowsLoading && !workflows)}
-    <div class="space-y-4">
-      <Skeleton variant="card" count={2} />
-      <div class="space-y-2 pt-2">
-        <Skeleton variant="text" count={4} height="2.5rem" />
-      </div>
-    </div>
-  {:else if ctx?.error}
-    <div class="gp-notice" data-tone="unknown" role="status">
-      <div class="min-w-0 flex-1">
-        <div>Couldn't read the remote.</div>
-        <div>{ctx.error}</div>
-        {#if ctx.html_url}
-          <div class="mt-2">
-            <button class="text-accent underline" onclick={() => ctx && openExternal(ctx.html_url)}>{ctx.html_url}</button>
-          </div>
-        {/if}
-      </div>
-      <button type="button" class="gp-btn shrink-0" data-size="sm" onclick={loadAll} disabled={loading || workflowsLoading}>Try again</button>
-    </div>
-  {:else if ctx}
-    <!-- The snippet below runs after the branch is left behind in the type
-         checker's eyes, so it reads the context through this binding. -->
-    {@const c = ctx}
+  <!-- Always render the two-column grid so FirebasePanel remains accessible in
+       the right rail across GitHub, GitLab, Bitbucket, and local-only repos. -->
+  {#if ctx && !ctx.error}
     {#if actionNotice || actionError}
       <div
         class="gp-notice flex-col! gap-0!"
@@ -1160,34 +1215,63 @@
         {/each}
       </div>
     {/if}
-    <!-- Two columns rather than a five-cell grid. The old layout put the
-         listings in one grid whose rows are as tall as their tallest cell, so
-         a repository with twenty pull requests left a screen of white space
-         beside a three-line releases card — and it separated Workflows from
-         the runs they produce by a row. The pull requests, which are what a
-         reader acts on, get the wide column; everything about CI sits
-         together in the rail. -->
-    <div class="grid grid-cols-1 @4xl:grid-cols-3 gap-5 items-start">
-      <div class="@4xl:col-span-2 space-y-5 min-w-0">
+  {/if}
+  <div class="grid grid-cols-1 @4xl:grid-cols-3 gap-5 items-start">
+    <div class="@4xl:col-span-2 space-y-5 min-w-0">
+      {#if (loading && !ctx) || (isGitHub && workflowsLoading && !workflows)}
+        <div class="space-y-4">
+          <Skeleton variant="card" count={2} />
+          <div class="space-y-2 pt-2">
+            <Skeleton variant="text" count={4} height="2.5rem" />
+          </div>
+        </div>
+      {:else if ctx?.error}
+        {#if isLocalOnlyRemoteError}
+          <div class="gp-card p-4 text-textMuted space-y-1.5" data-testid="local-only-remote-notice">
+            <div class="text-textPrimary font-medium">No remote forge configured</div>
+            <div class="text-meta">
+              This repository has no GitHub, GitLab, or Bitbucket remote. Outgoing commit checks, local CI, and Firebase deploys remain available.
+            </div>
+          </div>
+        {:else}
+          <div class="gp-notice" data-tone="unknown" role="status">
+            <div class="min-w-0 flex-1">
+              <div>Couldn't read the remote.</div>
+              <div>{ctx.error}</div>
+              {#if ctx.html_url}
+                <div class="mt-2">
+                  <button class="text-accent underline" onclick={() => ctx && openExternal(ctx.html_url)}>{ctx.html_url}</button>
+                </div>
+              {/if}
+            </div>
+            <button type="button" class="gp-btn shrink-0" data-size="sm" onclick={loadAll} disabled={loading || workflowsLoading}>Try again</button>
+          </div>
+        {/if}
+      {:else if ctx}
+        <!-- The snippet below runs after the branch is left behind in the type
+             checker's eyes, so it reads the context through this binding. -->
+        {@const c = ctx}
         <section>
           <div class="flex items-center justify-between gap-3 mb-2">
-            <h3 class="gp-label">Open pull requests</h3>
+            <h3 class="gp-label">Open {activePrNounPluralLower}</h3>
             <div class="flex items-center gap-2">
               {#if prFilterOn}
                 <span class="text-meta text-textMuted font-mono">
                   {visiblePrs.length} of {ctx.pull_requests.length}
                 </span>
               {/if}
-              <button
-                type="button"
-                class="gp-btn flex items-center gap-1"
-                data-size="sm"
-                aria-expanded={creatingPr}
-                onclick={() => (creatingPr = !creatingPr)}
-              ><Plus size={12} /> New pull request</button>
+              {#if isGitHub}
+                <button
+                  type="button"
+                  class="gp-btn flex items-center gap-1"
+                  data-size="sm"
+                  aria-expanded={creatingPr}
+                  onclick={() => (creatingPr = !creatingPr)}
+                ><Plus size={12} /> New pull request</button>
+              {/if}
             </div>
           </div>
-          {#if creatingPr && $repoStore.currentPath}
+          {#if isGitHub && creatingPr && $repoStore.currentPath}
             <PullRequestCreate
               repoPath={$repoStore.currentPath}
               slug="{ctx.owner}/{ctx.repo}"
@@ -1199,12 +1283,12 @@
           {/if}
           {#if ctx.prs_error && ctx.pull_requests.length === 0}
             <div class="gp-notice" data-tone="unknown" role="status">
-              Pull request listing unavailable: {ctx.prs_error}
+              {activeForgeKind === "git_lab" ? "Merge request" : "Pull request"} listing unavailable: {ctx.prs_error}
             </div>
           {:else if ctx.pull_requests.length === 0 && !ctx.prs_truncated}
-            <EmptyState icon={GitPullRequest} title="No open pull requests" compact />
+            <EmptyState icon={GitPullRequest} title="No open {activePrNounPluralLower}" compact />
           {:else if ctx.pull_requests.length === 0}
-            <EmptyState icon={GitPullRequest} title="No open pull requests shown" compact />
+            <EmptyState icon={GitPullRequest} title="No open {activePrNounPluralLower} shown" compact />
           {:else}
             <!-- Median rather than mean: one PR left open for a year should not
                  become the headline number for the queue. Drafts are excluded
@@ -1269,8 +1353,8 @@
                    pull requests, and must not borrow its wording. -->
               <EmptyState
                 icon={Search}
-                title="No pull request matches this filter"
-                hint="{ctx.pull_requests.length} open pull requests are loaded."
+                title="No {activePrNounLower} matches this filter"
+                hint="{ctx.pull_requests.length} open {activePrNounPluralLower} are loaded."
                 compact
                 action={{ label: "Clear filter", onClick: clearPrFilter }}
               />
@@ -1282,7 +1366,7 @@
                     <div class="min-w-0">
                       <div class="flex items-center gap-2 text-textPrimary font-medium flex-wrap">
                         <GitPullRequest size={14} class="text-accent shrink-0" />
-                        <span class="truncate">#{pr.number} {pr.title}</span>
+                        <span class="truncate">{activePrPrefix}{pr.number} {pr.title}</span>
                         <FreshnessBadge freshness={prHeadFreshness($freshnessStore.byRevision, pr)} />
                         {#if pr.is_draft}
                           <span class="gp-chip" data-tone="neutral">draft</span>
@@ -1290,7 +1374,9 @@
                       </div>
                       <div class="mt-1 text-meta text-textMuted font-mono">
                         {pr.head_ref} → {pr.base_ref}
-                        <span class="{ciClass(pr.ci_status)} ml-2">CI {pr.ci_status}</span>
+                        {#if pr.ci_status}
+                          <span class="{ciClass(pr.ci_status)} ml-2">CI {pr.ci_status}</span>
+                        {/if}
                         <span class="ml-2" title="Open for {formatAge(openHours(pr, velocityNow))}">
                           open {formatAge(openHours(pr, velocityNow))}
                         </span>
@@ -1298,7 +1384,7 @@
                           <span class="ml-2 text-ok" title="First review came {formatAge(hoursToFirstReview(pr))} after opening">
                             reviewed +{formatAge(hoursToFirstReview(pr))}
                           </span>
-                        {:else if !pr.is_draft}
+                        {:else if !pr.is_draft && isGitHub}
                           <span class="ml-2 text-warn" title="No review submitted yet">awaiting review</span>
                         {/if}
                       </div>
@@ -1309,60 +1395,70 @@
                         onclick={() => (expandedPr = expandedPr === pr.number ? null : pr.number)}
                         class="gp-icon-btn hover:text-accent"
                         aria-expanded={expandedPr === pr.number}
-                        title={expandedPr === pr.number ? "Hide details" : "Details, review and merge"}
-                        aria-label={`${expandedPr === pr.number ? "Hide" : "Show"} details for pull request #${pr.number}`}
+                        title={expandedPr === pr.number ? "Hide details" : (isGitHub ? "Details, review and merge" : "Diffstat and review note")}
+                        aria-label={`${expandedPr === pr.number ? "Hide" : "Show"} details for ${activePrNounLower} ${activePrPrefix}${pr.number}`}
                       >
                         {#if expandedPr === pr.number}<ChevronDown size={14} />{:else}<ChevronRight size={14} />{/if}
                       </button>
                       <button
                         type="button"
-                        onclick={() => void openPrWorktree(pr.number)}
-                        disabled={prActionsLocked}
+                        onclick={() => void openPrWorktree(pr.number, pr.head_ref)}
+                        disabled={prActionsLocked || (!isGitHub && !pr.head_ref)}
                         class="gp-icon-btn hover:text-accent disabled:opacity-40 disabled:cursor-not-allowed"
                         title={openingWorktree.has(pr.number) ? "Opening worktree…" : "Open in new worktree"}
-                        aria-label={openingWorktree.has(pr.number) ? `Opening pull request #${pr.number} in a worktree` : `Open pull request #${pr.number} in a new worktree`}
+                        aria-label={openingWorktree.has(pr.number) ? `Opening ${activePrNounLower} ${activePrPrefix}${pr.number} in a worktree` : `Open ${activePrNounLower} ${activePrPrefix}${pr.number} in a new worktree`}
                       >
                         <FolderGit2 size={14} />
                       </button>
                       <button
                         type="button"
-                        onclick={() => void checkoutPr(pr.number)}
-                        disabled={prActionsLocked}
+                        onclick={() => void checkoutPr(pr.number, pr.head_ref)}
+                        disabled={prActionsLocked || (!isGitHub && !pr.head_ref)}
                         class="gp-icon-btn hover:text-accent disabled:opacity-40 disabled:cursor-not-allowed"
                         title={checkingOut.has(pr.number) ? "Checking out…" : "Checkout in place"}
-                        aria-label={checkingOut.has(pr.number) ? `Checking out PR #${pr.number}` : `Checkout pull request #${pr.number} in place`}
+                        aria-label={checkingOut.has(pr.number) ? `Checking out ${activeForgeKind === "git_lab" ? "MR" : "PR"} ${activePrPrefix}${pr.number}` : `Checkout ${activePrNounLower} ${activePrPrefix}${pr.number} in place`}
                       >
                         <GitBranch size={14} />
                       </button>
-                      <button
-                        type="button"
-                        onclick={() => openExternal(pr.url)}
-                        class="gp-icon-btn"
-                        title="Open on GitHub"
-                        aria-label={`Open PR #${pr.number} on GitHub`}
-                      >
-                        <ExternalLink size={14} />
-                      </button>
+                      {#if pr.url}
+                        <button
+                          type="button"
+                          onclick={() => openExternal(pr.url)}
+                          class="gp-icon-btn"
+                          title="Open on {activeForgeLabel}"
+                          aria-label={`Open ${activeForgeKind === "git_lab" ? "MR" : "PR"} ${activePrPrefix}${pr.number} on ${activeForgeLabel}`}
+                        >
+                          <ExternalLink size={14} />
+                        </button>
+                      {/if}
                     </div>
                   </div>
                   {#if expandedPr === pr.number && $repoStore.currentPath}
-                    <PullRequestDetail
-                      repoPath={$repoStore.currentPath}
-                      number={pr.number}
-                      slug="{ctx.owner}/{ctx.repo}"
-                      locked={prActionsLocked}
-                      onChanged={(message) => void reloadThenNotice(message)}
-                      onCheckedOut={(message) => void checkedOutInPlace(message)}
-                      onWorktreeOpened={(message) => openedInWorktree(message)}
-                      onBusyChange={(busy) => (detailBusy = busy)}
-                    />
+                    {#if isGitHub}
+                      <PullRequestDetail
+                        repoPath={$repoStore.currentPath}
+                        number={pr.number}
+                        slug="{ctx.owner}/{ctx.repo}"
+                        locked={prActionsLocked}
+                        onChanged={(message) => void reloadThenNotice(message)}
+                        onCheckedOut={(message) => void checkedOutInPlace(message)}
+                        onWorktreeOpened={(message) => openedInWorktree(message)}
+                        onBusyChange={(busy) => (detailBusy = busy)}
+                      />
+                    {:else if activeForgeRef}
+                      <ForgeRequestDetail
+                        repo={activeForgeRef}
+                        {pr}
+                        onNotePosted={(message) => { actionError = null; actionNotice = message; }}
+                      />
+                    {/if}
                   {/if}
                   </div>
                 {/each}
               </div>
             {/if}
             {#if ctx.prs_truncated}
-              <div class="mt-2 text-warn text-meta">Showing {ctx.pull_requests.length} pull requests; more open PRs exist. This is not complete coverage.</div>
+              <div class="mt-2 text-warn text-meta">Showing {ctx.pull_requests.length} {activePrNounPluralLower}; more open {activeForgeKind === "git_lab" ? "MRs" : "PRs"} exist. This is not complete coverage.</div>
             {/if}
           {/if}
         </section>
@@ -1422,15 +1518,17 @@
                   </div>
                   <div class="flex items-center gap-1.5 shrink-0">
                     {@render rowAction(issue)}
-                    <button
-                      type="button"
-                      onclick={() => openExternal(issue.url)}
-                      class="gp-icon-btn shrink-0"
-                      title="Open on GitHub"
-                      aria-label={`Open issue #${issue.number} on GitHub`}
-                    >
-                      <ExternalLink size={14} />
-                    </button>
+                    {#if issue.url}
+                      <button
+                        type="button"
+                        onclick={() => openExternal(issue.url)}
+                        class="gp-icon-btn shrink-0"
+                        title="Open on {activeForgeLabel}"
+                        aria-label={`Open issue #${issue.number} on ${activeForgeLabel}`}
+                      >
+                        <ExternalLink size={14} />
+                      </button>
+                    {/if}
                   </div>
                 </div>
               {/each}
@@ -1442,11 +1540,14 @@
             {/snippet}
           </IssueTaskActions>
         </section>
-      </div>
+      {/if}
+    </div>
 
       <!-- The CI rail: what can be dispatched, what it produced, and what was
-           shipped. Workflows and their runs used to sit a grid row apart. -->
+           shipped. Workflows and Releases are GitHub-only; FirebasePanel always
+           mounts here so deploys stay accessible across all forges and local repos. -->
       <div class="space-y-5 min-w-0">
+        {#if ctx && !ctx.error && isGitHub}
         <section>
           <h3 class="gp-label mb-2">Workflows</h3>
           {#if workflows?.error}
@@ -1518,25 +1619,17 @@
             {/if}
           {/if}
         </section>
+        {/if}
 
         <!-- Deploys sit in the CI rail beside the workflows and releases that
-             produce them, rather than in a section of their own: a Firebase
-             section would be empty for every repository that does not deploy
-             to Firebase, which is the shape the Insights registry already
-             records as a mistake.
-
-             Above the runs and releases, not below them, because those two are
-             the rail's long listings and this is the only one that is a
-             destination. It used to sit last, which on a repository with
-             twenty runs and ten releases meant a section that loads fine was
-             unreachable without scrolling past everything that does not need
-             reading. Both listings now preview, and this sits above them
-             anyway: a reader who expands one should not lose their deploys. -->
+             produce them, decoupled from forge context so GitLab, Bitbucket,
+             and local-only repositories always retain Firebase access. -->
         <FirebasePanel repoPath={$repoStore.currentPath} />
 
+        {#if ctx && !ctx.error}
         <section>
           <div class="flex items-center justify-between gap-2 mb-2">
-            <h3 class="gp-label">Workflow runs</h3>
+            <h3 class="gp-label">{isGitHub ? "Workflow runs" : "Pipelines"}</h3>
             {#if $repoStore.currentBranch && runs.length > 0}
               <button
                 type="button"
@@ -1587,13 +1680,13 @@
           {#if visibleRuns.length > 0}
             <div class="mb-2 min-w-0">
               <DeliveryTimeline
-                title="Run duration and outcome"
+                title={isGitHub ? "Run duration and outcome" : "Pipeline duration and outcome"}
                 rows={runRows}
                 now={timelineNow}
                 checked={runsChecked}
                 truncated={runsTruncated}
                 error={runsError}
-                sampleNoun="runs"
+                sampleNoun={isGitHub ? "runs" : "pipelines"}
                 live={liveState}
                 onRescan={() => void loadAll()}
               />
@@ -1601,10 +1694,10 @@
           {/if}
           {#if ctx.runs_error && runs.length === 0}
             <div class="gp-notice" data-tone="unknown" role="status">
-              Run listing unavailable: {ctx.runs_error}
+              {isGitHub ? "Run" : "Pipeline"} listing unavailable: {ctx.runs_error}
             </div>
           {:else if runs.length === 0}
-            <EmptyState icon={Play} title="No recent Actions runs" compact />
+            <EmptyState icon={Play} title={isGitHub ? "No recent Actions runs" : "No recent pipelines"} compact />
           {:else if visibleRuns.length === 0}
             <EmptyState
               icon={Play}
@@ -1634,7 +1727,7 @@
                     </div>
                   </div>
                   <div class="flex items-center gap-1 shrink-0">
-                    {#if canCancelRun(run)}
+                    {#if isGitHub && canCancelRun(run)}
                       <button
                         type="button"
                         onclick={() => void cancelRun(run)}
@@ -1645,7 +1738,7 @@
                       >
                         <Square size={13} />
                       </button>
-                    {:else if canRerunRun(run)}
+                    {:else if isGitHub && canRerunRun(run)}
                       <button
                         type="button"
                         onclick={() => void rerunRun(run)}
@@ -1657,15 +1750,17 @@
                         <RotateCcw size={13} />
                       </button>
                     {/if}
-                    <button
-                      type="button"
-                      onclick={() => openExternal(run.url)}
-                      class="gp-icon-btn"
-                      title="Open workflow run"
-                      aria-label={`Open workflow run ${run.title || run.name}`}
-                    >
-                      <ExternalLink size={14} />
-                    </button>
+                    {#if run.url}
+                      <button
+                        type="button"
+                        onclick={() => openExternal(run.url)}
+                        class="gp-icon-btn"
+                        title={isGitHub ? "Open workflow run" : `Open pipeline on ${activeForgeLabel}`}
+                        aria-label={`Open ${isGitHub ? "workflow run" : "pipeline"} ${run.title || run.name}`}
+                      >
+                        <ExternalLink size={14} />
+                      </button>
+                    {/if}
                   </div>
                 </div>
               {/each}
@@ -1686,6 +1781,7 @@
           {/if}
         </section>
 
+        {#if isGitHub}
         <section>
           <div class="flex items-center justify-between gap-2 mb-2">
             <div class="flex items-center gap-2">
@@ -1774,9 +1870,10 @@
             onPublished={(message) => void reloadThenNotice(message)}
           />
         </section>
+        {/if}
+        {/if}
       </div>
     </div>
-  {/if}
   </PageBody>
   {#if forgeModalMounted}
     <LazyMount

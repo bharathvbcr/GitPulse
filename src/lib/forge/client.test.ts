@@ -8,12 +8,16 @@ vi.mock("../ipc/invoke", () => ({
 import {
   buildWorkbenchTaskFromImport,
   discoverForgeRemote,
+  fetchForgeDiffstat,
   forgeKindLabel,
+  forgePipelinesUrl,
   forgePrNoun,
+  forgePrPrefix,
   importJiraIssues,
   importLinearIssues,
   importTasksToWorkbench,
   loadForgeContext,
+  loadForgePipelines,
   postForgeNote,
   type ForgeRepoRef,
   type WorkbenchImportedTask,
@@ -30,6 +34,18 @@ describe("forge/client — all 5 Wave-2 multi-forge & tracker IPCs", () => {
     expect(forgeKindLabel("git_hub")).toBe("GitHub");
     expect(forgePrNoun("git_lab")).toBe("Merge Request");
     expect(forgePrNoun("bitbucket")).toBe("Pull Request");
+    expect(forgePrPrefix("git_lab")).toBe("!");
+    expect(forgePrPrefix("bitbucket")).toBe("#");
+    expect(forgePrPrefix("git_hub")).toBe("#");
+    expect(forgePipelinesUrl("git_lab", "https://gitlab.com/acme/app")).toBe(
+      "https://gitlab.com/acme/app/-/pipelines",
+    );
+    expect(forgePipelinesUrl("bitbucket", "https://bitbucket.org/acme/app/")).toBe(
+      "https://bitbucket.org/acme/app/pipelines",
+    );
+    expect(forgePipelinesUrl("git_hub", "https://github.com/acme/app")).toBe(
+      "https://github.com/acme/app/actions",
+    );
   });
 
   it("invokes discover, load_context, post_note, linear, and jira with exact Rust arg names", async () => {
@@ -56,6 +72,17 @@ describe("forge/client — all 5 Wave-2 multi-forge & tracker IPCs", () => {
       prNumber: 42,
       body: "LGTM",
     });
+
+    invokeMock.mockResolvedValueOnce([{ path: "src/lib.rs", status: "modified", lines_added: 5, lines_removed: 2 }]);
+    await fetchForgeDiffstat(repo, 42);
+    expect(invokeMock).toHaveBeenLastCalledWith("cmd_forge_diffstat", {
+      repo,
+      prNumber: 42,
+    });
+
+    invokeMock.mockResolvedValueOnce({ available: true, checked: true, runs: [] });
+    await loadForgePipelines(repo);
+    expect(invokeMock).toHaveBeenLastCalledWith("cmd_forge_pipelines", { repo });
 
     invokeMock.mockResolvedValueOnce([]);
     await importLinearIssues(" ENG ", 15);

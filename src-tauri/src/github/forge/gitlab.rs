@@ -4,8 +4,9 @@
 //! with `GITLAB_TOKEN` / `GL_TOKEN` environment fallback. Zero proxy/relay coupling.
 
 use super::{
-    forge_http_request, lookup_forge_token, validate_https_api_base, ForgeIssue, ForgeKind,
-    ForgeNoteReceipt, ForgePipelineRun, ForgeProvider, ForgePullRequest, ForgeRepoRef,
+    forge_http_request, lookup_forge_token, validate_https_api_base, ForgeDiffStatEntry,
+    ForgeIssue, ForgeKind, ForgeNoteReceipt, ForgePipelineRun, ForgeProvider, ForgePullRequest,
+    ForgeRepoRef,
 };
 use crate::ipc_error::CommandError;
 use http::Method;
@@ -73,6 +74,16 @@ impl GitLabProvider {
             )));
         }
         Ok(resp.body)
+    }
+
+    /// Fetches per-file diffstat for a GitLab merge request via `merge_requests/{iid}/changes`.
+    pub fn fetch_mr_diffstat(
+        &self,
+        repo: &ForgeRepoRef,
+        mr_iid: u64,
+    ) -> Result<Vec<ForgeDiffStatEntry>, CommandError> {
+        let body = self.get_json(repo, &format!("merge_requests/{mr_iid}/changes"))?;
+        parse_gitlab_mr_changes(&body)
     }
 }
 
@@ -203,6 +214,28 @@ struct GitLabNoteRaw {
     body: String,
 }
 
+#[derive(Debug, Deserialize)]
+struct GitLabMrChangeRaw {
+    #[serde(default)]
+    old_path: String,
+    #[serde(default)]
+    new_path: String,
+    #[serde(default)]
+    new_file: bool,
+    #[serde(default)]
+    renamed_file: bool,
+    #[serde(default)]
+    deleted_file: bool,
+    #[serde(default)]
+    diff: String,
+}
+
+#[derive(Debug, Deserialize)]
+struct GitLabMrChangesResponse {
+    #[serde(default)]
+    changes: Vec<GitLabMrChangeRaw>,
+}
+
 pub fn parse_gitlab_mrs(bytes: &[u8]) -> Result<Vec<ForgePullRequest>, CommandError> {
     let raw: Vec<GitLabMrRaw> = serde_json::from_slice(bytes)
         .map_err(|e| CommandError::from(format!("Invalid GitLab MR JSON: {e}")))?;
@@ -275,6 +308,54 @@ pub fn parse_gitlab_note(bytes: &[u8]) -> Result<ForgeNoteReceipt, CommandError>
         url: None,
         body: raw.body,
     })
+}
+
+pub fn parse_gitlab_mr_changes(bytes: &[u8]) -> Result<Vec<ForgeDiffStatEntry>, CommandError> {
+    let raw: GitLabMrChangesResponse = serde_json::from_slice(bytes)
+        .map_err(|e| CommandError::from(format!("Invalid GitLab MR changes JSON: {e}")))?;
+    Ok(raw
+        .changes
+        .into_iter()
+        .map(|change| {
+            let status = if change.new_file {
+                "added"
+            } else if change.deleted_file {
+                "removed"
+            } else if change.renamed_file {
+                "renamed"
+            } else {
+                "modified"
+            };
+            let path = if !change.new_path.is_empty() {
+                change.new_path
+            } else {
+                change.old_path
+            };
+            let (lines_added, lines_removed) = count_unified_diff_lines(&change.diff);
+            ForgeDiffStatEntry {
+                path,
+                status: status.to_string(),
+                lines_added,
+                lines_removed,
+            }
+        })
+        .collect())
+}
+
+fn count_unified_diff_lines(diff: &str) -> (u64, u64) {
+    let mut added = 0u64;
+    let mut removed = 0u64;
+    for line in diff.lines() {
+        if line.starts_with("+++") || line.starts_with("---") {
+            continue;
+        }
+        if line.starts_with('+') {
+            added += 1;
+        } else if line.starts_with('-') {
+            removed += 1;
+        }
+    }
+    (added, removed)
 }
 
 fn normalize_gitlab_mr_state(state: &str) -> String {
@@ -381,5 +462,24 @@ mod tests {
         let note = parse_gitlab_note(br#"{"id": 555, "body": "LGTM"}"#).unwrap();
         assert_eq!(note.id, "555");
         assert_eq!(note.body, "LGTM");
+
+        let changes = parse_gitlab_mr_changes(
+            br#"{"changes":[
+                {"old_path":"src/a.rs","new_path":"src/a.rs","new_file":false,"renamed_file":false,"deleted_file":false,"diff":"--- a/src/a.rs\n+++ b/src/a.rs\n@@ -1,2 +1,3 @@\n-old\n+new1\n+new2\n"},
+                {"old_path":"src/new.rs","new_path":"src/new.rs","new_file":true,"renamed_file":false,"deleted_file":false,"diff":"@@ -0,0 +1 @@\n+hello\n"},
+                {"old_path":"src/old.rs","new_path":"","new_file":false,"renamed_file":false,"deleted_file":true,"diff":"@@ -1 +0,0 @@\n-bye\n"}
+            ]}"#,
+        )
+        .unwrap();
+        assert_eq!(changes.len(), 3);
+        assert_eq!(changes[0].path, "src/a.rs");
+        assert_eq!(changes[0].status, "modified");
+        assert_eq!(changes[0].lines_added, 2);
+        assert_eq!(changes[0].lines_removed, 1);
+        assert_eq!(changes[1].status, "added");
+        assert_eq!(changes[1].lines_added, 1);
+        assert_eq!(changes[2].path, "src/old.rs");
+        assert_eq!(changes[2].status, "removed");
+        assert_eq!(changes[2].lines_removed, 1);
     }
 }

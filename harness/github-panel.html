@@ -41,7 +41,9 @@
       const C = "/fixture/gamma";
       const D = "/fixture/delta";
       const E = "/fixture/epsilon";
-      const BRANCH = { [A]: "feat/search", [B]: "main", [C]: "main", [D]: "main", [E]: "main" };
+      const GL = "/fixture/gitlab-app";
+      const LOCAL = "/fixture/local-only";
+      const BRANCH = { [A]: "feat/search", [B]: "main", [C]: "main", [D]: "main", [E]: "main", [GL]: "feat/unified-forge", [LOCAL]: "main" };
       // What the Outgoing commits card reads: A is two commits ahead of its upstream,
       // B and C are level with theirs, D tracks nothing (so its count is unknown).
       const TRACKING = {
@@ -50,6 +52,8 @@
         [C]: { upstream: "origin/main", ahead_count: 0, behind_count: 0 },
         [D]: { upstream: null, ahead_count: 0, behind_count: 0 },
         [E]: { upstream: "origin/main", ahead_count: 3, behind_count: 0 },
+        [GL]: { upstream: "origin/feat/unified-forge", ahead_count: 1, behind_count: 0 },
+        [LOCAL]: { upstream: null, ahead_count: 0, behind_count: 0 },
       };
       const branches = (path) => {
         const current = BRANCH[path];
@@ -129,6 +133,29 @@
       };
       // Never fetched before the failing read, and ahead of its upstream: the local check must show without gh.
       contexts[E] = { ...structuredClone(contexts[D]), owner: "acme", repo: "epsilon", html_url: "https://github.com/acme/epsilon", pull_requests: [] };
+      contexts[GL] = {
+        available: true, cli_present: false, forge_kind: "git_lab",
+        host: "gitlab.com", owner: "acme/platform", repo: "gitlab-app", html_url: "https://gitlab.com/acme/platform/gitlab-app",
+        pull_requests: [
+          pr(42, { title: "Unify forge context", head_ref: "feat/mr-42", base_ref: "main", url: "https://gitlab.com/acme/platform/gitlab-app/-/merge_requests/42" }),
+        ],
+        prs_truncated: false,
+        issues: [{ number: 19, title: "Support GitLab MR diffstats", state: "OPEN", url: "https://gitlab.com/acme/platform/gitlab-app/-/issues/19", labels: ["forge"], updated_at: iso(15), author: "ada" }],
+        issues_truncated: false, issues_error: null,
+        workflow_runs: [run(901, { name: "Pipeline", title: "pipeline #901", head_branch: "main", url: "https://gitlab.com/acme/platform/gitlab-app/-/pipelines/901" })],
+        runs_error: null, runs_truncated: false,
+        releases: [], releases_truncated: false, releases_error: null,
+        warnings: [], error: null,
+      };
+      contexts[LOCAL] = {
+        available: false, cli_present: false,
+        host: "", owner: "", repo: "", html_url: "",
+        pull_requests: [], prs_truncated: false,
+        issues: [], issues_truncated: false, issues_error: null,
+        workflow_runs: [], runs_error: null, runs_truncated: false,
+        releases: [], releases_truncated: false, releases_error: null,
+        warnings: [], error: "No GitHub remote configured",
+      };
       const workflowsFor = (path) => path === A
         ? { available: true, cli_present: true, truncated: true, error: null,
             workflows: Array.from({ length: 12 }, (_, i) => ({ id: i + 1, name: `Workflow ${i + 1}`, path: `.github/workflows/w${i + 1}.yml`, state: "active" })) }
@@ -164,8 +191,27 @@
         // imports; every fixture repository is on github.com, so it names GitHub.
         cmd_forge_discover: (a) => {
           const c = contexts[a.repoPath];
-          return c ? { kind: "git_hub", host: c.host, owner: c.owner, name: c.repo, full_path: `${c.owner}/${c.repo}` } : null;
+          if (!c || !c.owner) return null;
+          return { kind: c.forge_kind ?? "git_hub", host: c.host, owner: c.owner, name: c.repo, full_path: `${c.owner}/${c.repo}` };
         },
+        cmd_forge_diffstat: () => [
+          { path: "src/forge.rs", status: "modified", lines_added: 18, lines_removed: 4 },
+          { path: "src/panel.svelte", status: "added", lines_added: 42, lines_removed: 0 },
+        ],
+        cmd_forge_post_note: (a) => ({
+          id: "note-77",
+          url: `https://gitlab.com/acme/platform/gitlab-app/-/merge_requests/${a.prNumber}#note_77`,
+          body: a.body,
+        }),
+        cmd_forge_pipelines: () => ({
+          available: true, checked: true, cli_present: false,
+          owner: "acme/platform", repo: "gitlab-app",
+          runs: [run(902, { name: "Pipeline", title: "pipeline #902", head_branch: "main", url: "https://gitlab.com/acme/platform/gitlab-app/-/pipelines/902" })],
+          truncated: false, error: null, went_red: [],
+        }),
+        cmd_fetch: () => ({ policy: VERDICT, output: "Fetched origin" }),
+        cmd_checkout_branch: () => ({ policy: VERDICT, output: { checked_out: true } }),
+        cmd_add_worktree: (a) => ({ policy: VERDICT, output: { path: a.targetPath, branch: a.startPoint } }),
         cmd_get_status: () => [],
         cmd_list_tags: () => ({ tags: [], truncated: false }),
         cmd_repo_operation: () => null,
@@ -882,6 +928,53 @@
           await input($('input[aria-label="Release tag"]', releases()), "v3.0.2");
           check("a typed release message survives a tag edit, even one starting with Release", () =>
             $('input[aria-label="Release message"]', releases())?.value === "Release notes: login hotfix");
+
+          // ---- Unified forge (GitLab) + decoupled FirebasePanel (GitLab & local-only) ----
+          const wfCallsBeforeGitLab = count("cmd_github_workflows");
+          const ghCheckoutCallsBeforeGitLab = count("cmd_github_checkout_pr");
+          const ghWorktreeCallsBeforeGitLab = count("cmd_github_open_pr_worktree");
+          await repoStore.openRepo(GL, { activate: true });
+          await until(() => text().includes("Unify forge context"));
+          await settle();
+          check("GitLab renders Merge requests with ! prefix and Pipelines without GitHub-only sections", () =>
+            !!section("Open merge requests") &&
+            text().includes("!42") &&
+            !!section("Pipelines") &&
+            !section("Workflows") &&
+            !section("Releases") &&
+            !text().includes("non-github-forge-banner") &&
+            count("cmd_github_workflows") === wfCallsBeforeGitLab);
+          check("FirebasePanel stays mounted once on GitLab repositories", () =>
+            $$('[data-panel="firebase"]', stage).length === 1);
+          buttonLabelled("Show details for merge request !42").click();
+          await until(() => text().includes("src/forge.rs"));
+          check("expanding a GitLab MR loads per-file diffstats via cmd_forge_diffstat", () =>
+            text().includes("src/forge.rs") && text().includes("+18") && text().includes("-4") &&
+            count("cmd_forge_diffstat") > 0);
+          await input($('textarea[aria-label="Review note for !42"]', stage), "Looks clean from browser harness");
+          button("Post note").click();
+          await until(() => text().includes("Posted note #note-77"));
+          check("posting a review note on a GitLab MR invokes cmd_forge_post_note", () =>
+            lastArgs("cmd_forge_post_note")?.prNumber === 42 &&
+            lastArgs("cmd_forge_post_note")?.body === "Looks clean from browser harness");
+          buttonLabelled("Checkout merge request !42 in place").click();
+          await until(() => count("cmd_checkout_branch") > 0);
+          check("checking out a GitLab MR uses local git fetch + checkout without invoking gh", () =>
+            count("cmd_fetch") > 0 &&
+            lastArgs("cmd_checkout_branch")?.branchName === "feat/mr-42" &&
+            count("cmd_github_checkout_pr") === ghCheckoutCallsBeforeGitLab);
+          buttonLabelled("Open merge request !42 in a new worktree").click();
+          await until(() => count("cmd_add_worktree") > 0);
+          check("opening a GitLab MR worktree uses local git fetch + worktree without invoking gh", () =>
+            lastArgs("cmd_add_worktree")?.startPoint === "feat/mr-42" &&
+            count("cmd_github_open_pr_worktree") === ghWorktreeCallsBeforeGitLab);
+
+          await repoStore.openRepo(LOCAL, { activate: true });
+          await until(() => text().includes("No remote forge configured"));
+          await settle();
+          check("local-only repositories show a calm notice and still mount FirebasePanel once", () =>
+            text().includes("No remote forge configured") &&
+            $$('[data-panel="firebase"]', stage).length === 1);
 
           check("no window.open anywhere", () => windowOpens.length === 0);
           check("every IPC call had a fixture", () => unexpected.length === 0);

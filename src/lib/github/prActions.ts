@@ -83,6 +83,68 @@ export async function checkoutPullRequestInPlace(
   return result;
 }
 
+/**
+ * Checks out a non-GitHub (GitLab / Bitbucket) request branch in place via
+ * local `git fetch` + `git checkout`, without invoking `gh`.
+ */
+export async function checkoutForgeBranchInPlace(
+  repoPath: string,
+  headRef: string,
+): Promise<Guarded<string>> {
+  const branch = headRef.trim();
+  if (!branch) {
+    throw new Error("Request does not report a source branch name.");
+  }
+  const fetched = await invoke<Guarded<string>>("cmd_fetch", {
+    repoPath,
+    remote: null,
+  });
+  harnessStore.recordVerdict(fetched.policy, repoPath);
+  const checkedOut = await invoke<Guarded<unknown>>("cmd_checkout_branch", {
+    repoPath,
+    branchName: branch,
+  });
+  harnessStore.recordVerdict(checkedOut.policy, repoPath);
+  return {
+    policy: checkedOut.policy ?? fetched.policy,
+    output: `Checked out branch '${branch}' in place.`,
+  };
+}
+
+/**
+ * Opens a non-GitHub (GitLab / Bitbucket) request branch in a new linked
+ * worktree via local `git fetch` + `git worktree add`, without invoking `gh`.
+ */
+export async function openForgeBranchWorktree(
+  repoPath: string,
+  headRef: string,
+  number: number,
+  prefix: "mr" | "pr" = "pr",
+): Promise<Guarded<WorktreeCreated>> {
+  const branch = headRef.trim();
+  if (!branch) {
+    throw new Error("Request does not report a source branch name.");
+  }
+  const fetched = await invoke<Guarded<string>>("cmd_fetch", {
+    repoPath,
+    remote: null,
+  });
+  harnessStore.recordVerdict(fetched.policy, repoPath);
+  const basePath = repoPath.replace(/[\\/]+$/, "");
+  const targetPath = `${basePath}.${prefix}-${number}`;
+  const added = await invoke<Guarded<WorktreeCreated>>("cmd_add_worktree", {
+    repoPath,
+    targetPath,
+    newBranch: null,
+    startPoint: branch,
+    detach: false,
+    cowCaches: true,
+    runHooks: false,
+  });
+  harnessStore.recordVerdict(added.policy, repoPath);
+  return added;
+}
+
 export { withVerdict };
 
 /**

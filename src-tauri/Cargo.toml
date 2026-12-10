@@ -611,6 +611,10 @@ name = "desktop_menu_integration"
 required-features = ["gui"]
 
 [[test]]
+name = "forge_context_dispatch"
+required-features = ["gui"]
+
+[[test]]
 name = "graph_ref_scope"
 required-features = ["gui"]
 

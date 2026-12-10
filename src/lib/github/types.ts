@@ -1,4 +1,5 @@
 import type { IssueInfo, ReleaseInfo } from "../ops/model";
+import type { ForgeKind } from "../forge/client";
 
 export type { ReleaseInfo };
 
@@ -262,4 +263,6 @@ export interface GitHubContext extends GitHubContextBase {
   /** True when more open issues exist than the display cap kept. */
   issues_truncated: boolean;
   issues_error?: string | null;
+  /** Active forge provider when loaded via the unified forge dispatcher. */
+  forge_kind?: ForgeKind;
 }
