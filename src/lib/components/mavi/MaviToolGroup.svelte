@@ -14,6 +14,7 @@
 
   let {
     tools,
+    childrenByParent = {},
     summary,
     failed,
     running,
@@ -24,6 +25,7 @@
     onOpenFile,
   }: {
     tools: readonly ToolItem[];
+    childrenByParent?: Readonly<Record<string, readonly ToolItem[]>>;
     summary: string;
     failed: number;
     running: ToolItem | null;
@@ -34,10 +36,13 @@
     onOpenFile: (path: string) => void;
   } = $props();
 
+  const MAX_NESTING_DEPTH = 4;
+  const MAX_INPUT_CHARS = 3000;
+
   let userToggled = false;
   let expanded = $state(untrack(() => defaultExpanded));
-  let openCall = $state<string | null>(null);
-  let copiedCallId = $state<string | null>(null);
+  let openCalls = $state<Record<string, boolean>>({});
+  let copiedKey = $state<string | null>(null);
   let copyTimer: ReturnType<typeof setTimeout> | undefined;
 
   onDestroy(() => {
@@ -54,14 +59,33 @@
     expanded = !expanded;
   }
 
-  async function copyOutput(callId: string, text: string) {
+  function toggleCall(callId: string) {
+    openCalls[callId] = !openCalls[callId];
+  }
+
+  async function copySection(key: string, text: string) {
     if (!(await copyText(text))) return;
-    copiedCallId = callId;
+    copiedKey = key;
     if (copyTimer !== undefined) clearTimeout(copyTimer);
     copyTimer = setTimeout(() => {
-      copiedCallId = null;
+      copiedKey = null;
       copyTimer = undefined;
     }, 1600);
+  }
+
+  function formatInput(tool: ToolItem): string {
+    if (Object.keys(tool.input).length > 0) {
+      const serialized = JSON.stringify(tool.input, null, 2);
+      return serialized.length > MAX_INPUT_CHARS
+        ? `${serialized.slice(0, MAX_INPUT_CHARS)}\n…`
+        : serialized;
+    }
+    if (tool.partialInput) {
+      return tool.partialInput.length > MAX_INPUT_CHARS
+        ? `${tool.partialInput.slice(0, MAX_INPUT_CHARS)}\n…`
+        : tool.partialInput;
+    }
+    return tool.result ? "" : "{}";
   }
 
   function statusWord(tool: ToolItem): string {
@@ -79,6 +103,103 @@
     }
   }
 </script>
+
+{#snippet ioSection(copyKey: string, label: string, text: string)}
+  <div class="mavi-io-section">
+    <div class="mavi-io-label text-micro text-textMuted">{label}</div>
+    <div class="relative">
+      <pre class="mavi-output mavi-output-copyable font-mono text-meta select-text">{text}</pre>
+      <span class="mavi-copy-anchor">
+        <button
+          type="button"
+          class="gp-icon-btn bg-surface/90"
+          data-size="sm"
+          aria-label={copiedKey === copyKey ? `Copied ${label.toLowerCase()}` : `Copy ${label.toLowerCase()}`}
+          title={copiedKey === copyKey ? "Copied" : `Copy ${label.toLowerCase()}`}
+          onclick={() => copySection(copyKey, text)}
+        >
+          {#if copiedKey === copyKey}
+            <Check size={12} class="text-ok" aria-hidden="true" />
+          {:else}
+            <Copy size={12} aria-hidden="true" />
+          {/if}
+        </button>
+      </span>
+    </div>
+  </div>
+{/snippet}
+
+{#snippet renderCallList(list: readonly ToolItem[], depth: number, visited: readonly string[])}
+  <ul class={depth === 0 ? "mavi-calls mt-1.5 ml-4" : "mavi-calls mavi-subcalls mt-1.5"}>
+    {#each list as tool (tool.id)}
+      {#if !visited.includes(tool.id)}
+        {@const path = toolPath(tool)}
+        {@const statusText = statusWord(tool)}
+        {@const isOpen = !!openCalls[tool.id]}
+        {@const nextVisited = [...visited, tool.id]}
+        {@const children = depth < MAX_NESTING_DEPTH ? (childrenByParent[tool.id] ?? []).filter((c) => !nextVisited.includes(c.id)) : []}
+        <li>
+          <button
+            type="button"
+            class="mavi-call-row rounded flex items-center gap-2 w-full text-left text-meta"
+            aria-expanded={isOpen}
+            onclick={() => toggleCall(tool.id)}
+          >
+            <ChevronRight size={11} class="mavi-chevron shrink-0 text-faint {isOpen ? 'mavi-chevron-open' : ''}" aria-hidden="true" />
+            <span class="mavi-tool-name font-medium text-textPrimary shrink-0">{tool.name}</span>
+            <span class="truncate font-mono text-textMuted flex-1 min-w-0">{describeTool(tool, root)}</span>
+            {#if children.length > 0}
+              <span
+                class="gp-chip shrink-0"
+                data-kind="count"
+                title="{children.length} nested {children.length === 1 ? 'call' : 'calls'}"
+              >
+                {children.length} {children.length === 1 ? "call" : "calls"}
+              </span>
+            {/if}
+            {#if statusText}
+              <span
+                class="shrink-0 text-micro inline-flex items-center gap-1"
+                class:text-danger={tool.status === "error"}
+                class:text-warn={tool.status === "denied" || tool.status === "interrupted"}
+                class:text-accent={tool.status === "running"}
+                class:text-textMuted={tool.status === "ok"}
+              >
+                {#if tool.status === "denied"}<Ban size={10} aria-hidden="true" />{/if}
+                {statusText}
+              </span>
+            {/if}
+          </button>
+          {#if isOpen}
+            {@const inputText = formatInput(tool)}
+            {@const outputText = tool.result}
+            <div class="mavi-call-body">
+              {#if isEditTool(tool.name) && tool.patch}
+                <MaviHunks hunks={tool.patch} maxLines={200} />
+                {#if path}
+                  <button class="gp-btn mt-1.5" data-variant="ghost" onclick={() => onOpenFile(shortPath(path, root))}>Show in changes</button>
+                {/if}
+                {#if outputText}
+                  {@render ioSection(`${tool.id}:output`, "Output", outputText)}
+                {/if}
+              {:else}
+                {#if inputText}
+                  {@render ioSection(`${tool.id}:input`, "Input", inputText)}
+                {/if}
+                {#if outputText}
+                  {@render ioSection(`${tool.id}:output`, "Output", outputText)}
+                {/if}
+              {/if}
+              {#if children.length > 0}
+                {@render renderCallList(children, depth + 1, nextVisited)}
+              {/if}
+            </div>
+          {/if}
+        </li>
+      {/if}
+    {/each}
+  </ul>
+{/snippet}
 
 <div class="mavi-group">
   <button
@@ -113,66 +234,7 @@
     </div>
   {/if}
   {#if expanded}
-    <ul class="mavi-calls mt-1.5 ml-4">
-      {#each tools as tool (tool.id)}
-        {@const path = toolPath(tool)}
-        {@const statusText = statusWord(tool)}
-        <li>
-          <button
-            class="mavi-call-row rounded flex items-center gap-2 w-full text-left text-meta"
-            aria-expanded={openCall === tool.id}
-            onclick={() => (openCall = openCall === tool.id ? null : tool.id)}
-          >
-            <ChevronRight size={11} class="mavi-chevron shrink-0 text-faint {openCall === tool.id ? 'mavi-chevron-open' : ''}" aria-hidden="true" />
-            <span class="mavi-tool-name font-medium text-textPrimary shrink-0">{tool.name}</span>
-            <span class="truncate font-mono text-textMuted flex-1 min-w-0">{describeTool(tool, root)}</span>
-            {#if statusText}
-              <span
-                class="shrink-0 text-micro inline-flex items-center gap-1"
-                class:text-danger={tool.status === "error"}
-                class:text-warn={tool.status === "denied" || tool.status === "interrupted"}
-                class:text-accent={tool.status === "running"}
-                class:text-textMuted={tool.status === "ok"}
-              >
-                {#if tool.status === "denied"}<Ban size={10} aria-hidden="true" />{/if}
-                {statusText}
-              </span>
-            {/if}
-          </button>
-          {#if openCall === tool.id}
-            <div class="mavi-call-body">
-              {#if isEditTool(tool.name) && tool.patch}
-                <MaviHunks hunks={tool.patch} maxLines={200} />
-                {#if path}
-                  <button class="gp-btn mt-1.5" data-variant="ghost" onclick={() => onOpenFile(shortPath(path, root))}>Show in changes</button>
-                {/if}
-              {:else}
-                {@const outputText = tool.result || JSON.stringify(tool.input, null, 2).slice(0, 3000)}
-                <div class="relative">
-                  <pre class="mavi-output mavi-output-copyable font-mono text-meta select-text">{outputText}</pre>
-                  <span class="mavi-copy-anchor">
-                    <button
-                      type="button"
-                      class="gp-icon-btn bg-surface/90"
-                      data-size="sm"
-                      aria-label={copiedCallId === tool.id ? "Copied output" : "Copy output"}
-                      title={copiedCallId === tool.id ? "Copied" : "Copy output"}
-                      onclick={() => copyOutput(tool.id, outputText)}
-                    >
-                      {#if copiedCallId === tool.id}
-                        <Check size={12} class="text-ok" aria-hidden="true" />
-                      {:else}
-                        <Copy size={12} aria-hidden="true" />
-                      {/if}
-                    </button>
-                  </span>
-                </div>
-              {/if}
-            </div>
-          {/if}
-        </li>
-      {/each}
-    </ul>
+    {@render renderCallList(tools, 0, [])}
   {/if}
 </div>
 
@@ -203,6 +265,9 @@
     display: grid;
     gap: 2px;
   }
+  .mavi-subcalls {
+    margin-left: 2px;
+  }
   .mavi-call-row {
     padding: 3px 6px;
     transition: background-color var(--gp-dur-instant) var(--gp-ease-effect);
@@ -215,6 +280,16 @@
   }
   .mavi-call-body {
     margin: 4px 0 8px 18px;
+    display: grid;
+    gap: 6px;
+  }
+  .mavi-io-section {
+    display: grid;
+    gap: 3px;
+  }
+  .mavi-io-label {
+    font-weight: 500;
+    letter-spacing: 0.02em;
   }
   .mavi-output {
     max-height: 16rem;
