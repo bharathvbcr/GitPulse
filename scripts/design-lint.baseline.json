@@ -130,6 +130,11 @@
       "name": "form-control-label",
       "total": 0,
       "files": {}
+    },
+    "22": {
+      "name": "label-in-name",
+      "total": 0,
+      "files": {}
     }
   }
 }

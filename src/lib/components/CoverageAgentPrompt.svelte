@@ -8,6 +8,7 @@
   import { PROMPT_LAUNCHERS, terminalLaunchRequests, type PromptLauncher } from "../terminal/launchRequests";
   import { PROVIDER_LABELS } from "../workbench/taskHandoff";
   import { describeFailure, type FailureCopy } from "../ui/copy/describeFailure";
+  import { extendVisibleLabel } from "../ui/accessibleLabel";
   import { isCaseInsensitiveFs, sameRepo } from "../repos/paths";
   import Checkbox from "./Checkbox.svelte";
 
@@ -120,7 +121,7 @@
       class="gp-btn"
       data-variant="primary"
       data-size="sm"
-      aria-label={`Run in ${PROVIDER_LABELS[launcher]}`}
+      aria-label={extendVisibleLabel(actionLabel, `in ${PROVIDER_LABELS[launcher]}`)}
       title="Runs in Waylode’s terminal with this repository as the working directory"
       disabled={!repoPath || launching}
       onclick={() => void runAgent(launcher)}
@@ -134,7 +135,7 @@
       title="Copy the prompt for an agent session you already have open"
       disabled={!repoPath || copying}
       onclick={() => void copyPrompt()}
-      aria-label={copied ? "Agent prompt copied" : "Copy agent prompt"}
+      aria-label={copied ? extendVisibleLabel("Copied", "coverage agent prompt") : extendVisibleLabel("Copy prompt", "for coverage agent")}
     >
       {#if copying}<LoaderCircle size={12} class="animate-spin" />{:else if copied}<Check size={12} />{:else}<Clipboard size={12} />{/if}
       {copied ? "Copied" : "Copy prompt"}

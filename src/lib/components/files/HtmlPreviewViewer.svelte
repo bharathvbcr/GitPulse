@@ -1,5 +1,6 @@
 <script lang="ts">
   import { tick, untrack } from "svelte";
+  import { extendVisibleLabel } from "../../ui/accessibleLabel";
   import { get } from "svelte/store";
   import {
     Eye,
@@ -572,7 +573,7 @@
       type="button"
       onclick={() => setMode("split")}
       aria-pressed={viewMode === "split"}
-      aria-label="Code and Preview"
+      aria-label={extendVisibleLabel("Split", "— code and preview")}
       class={modeButtonClass}
       data-active={viewMode === "split"}
       data-testid="html-mode-split"
@@ -990,7 +991,7 @@
           <button
             type="button"
             onclick={handleCopySource}
-            aria-label="Copy HTML source"
+            aria-label={copiedSource ? extendVisibleLabel("Copied", "HTML source") : extendVisibleLabel("Copy", "HTML source")}
             title="Copy raw HTML source"
             class="gp-btn text-meta"
             data-size="sm"

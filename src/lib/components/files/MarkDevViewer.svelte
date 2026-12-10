@@ -21,6 +21,7 @@
   import { currentRepoPath, repoStore } from "../../stores/repoStore";
   import type { LineEnding } from "../../files/types";
   import { formatError } from "../../ui/formatError";
+  import { extendVisibleLabel } from "../../ui/accessibleLabel";
   import { describeError } from "../../ui/copy/describeFailure";
   import { copyText } from "../../desktop/clipboard";
   import {
@@ -544,7 +545,7 @@
       <button
         type="button"
         onclick={handleCopySource}
-        aria-label="Copy raw Markdown text"
+        aria-label={copiedSource ? extendVisibleLabel("Copied", "raw Markdown text") : extendVisibleLabel("Copy", "raw Markdown text")}
         class="gp-btn text-meta"
         data-size="sm"
         title="Copy raw Markdown text"

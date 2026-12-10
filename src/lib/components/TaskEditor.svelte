@@ -29,6 +29,7 @@
   import { crossfade } from "svelte/transition";
   import { isMacOS } from "../platform";
   import { LAYERS } from "../ui/layers";
+  import { extendVisibleLabel } from "../ui/accessibleLabel";
   import { scrollEdgeFade } from "../ui/scrollEdgeFade";
   import { liquidSelection } from "../ui/transitions";
 
@@ -105,6 +106,7 @@
   let notes = $state("");
   let logNotice = $state("");
   let copied = $state(false);
+  const copyAgentLabel = $derived(copying ? "Copying…" : copied ? "Copied" : "Copy for agent");
   let copiedTimer: ReturnType<typeof setTimeout> | undefined;
   let confirming = $state(false);
   let reloading = $state(false);
@@ -738,8 +740,8 @@
       <small>{dirty ? "Unsaved" : current ? `Revision ${current.revision}` : "Describe the work, then save."}</small>
     </div>
     <div class="header-actions">
-      <button type="button" class="gp-btn" onclick={() => void copyForAgent()} disabled={!copyable || copying || saving || enhancementBusy || pending !== null} aria-label="Copy task for an AI agent" title={copyable ? "Copy a packet an AI agent can paste" : "Add a title, description, notes, or logs first"}>
-        <Clipboard size={12} /> {copying ? "Copying…" : copied ? "Copied" : "Copy for agent"}
+      <button type="button" class="gp-btn" onclick={() => void copyForAgent()} disabled={!copyable || copying || saving || enhancementBusy || pending !== null} aria-label={extendVisibleLabel(copyAgentLabel, "task packet")} title={copyable ? "Copy a packet an AI agent can paste" : "Add a title, description, notes, or logs first"}>
+        <Clipboard size={12} /> {copyAgentLabel}
       </button>
       <button type="button" class="gp-icon-btn" onclick={close} disabled={enhancementWorking || saving || adding || reloading || confirming || pending !== null || pendingDelete !== null} aria-label="Close task details">✕</button>
     </div>
@@ -1071,7 +1073,7 @@
                 <div id="task-logs-body-{id}" data-testid="task-logs-body" hidden={!logsChrome.open}>
                   <div class="logs-head">
                     <p class="meta">Paste a stack trace or terminal dump. It is saved with the task so you can copy it or send it to an agent.</p>
-                    <button type="button" class="gp-btn" onclick={() => void copyLogs()} disabled={!hasLogs || copying || saving} aria-label="Copy raw logs">Copy logs</button>
+                    <button type="button" class="gp-btn" onclick={() => void copyLogs()} disabled={!hasLogs || copying || saving} aria-label={extendVisibleLabel("Copy logs", "as raw text")}>Copy logs</button>
                   </div>
                   <fieldset disabled={enhancementBusy}>
                     <label>Raw logs<textarea class="gp-field-multi logs-field" data-testid="task-logs" value={draft.logs ?? ""} rows="8" spellcheck="false" wrap="off" placeholder="Paste rustc, pytest, or terminal output. ANSI codes are stripped; the text is kept." oninput={(event) => setLogs(event.currentTarget.value)} onpaste={onLogsPaste}></textarea></label>

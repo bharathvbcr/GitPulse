@@ -50,7 +50,7 @@ function hits(rule: number, name: string, as?: string): Violation[] {
 const pad = (n: number) => String(n).padStart(2, "0");
 
 /** rule -> [positive count, svelte negative file exists] */
-const SVELTE_RULES: Record<number, number> = { 1: 6, 2: 5, 3: 7, 4: 6, 5: 3, 6: 4, 7: 5, 8: 4, 9: 6, 10: 6, 11: 4, 12: 5, 13: 5, 14: 12, 16: 3, 19: 5, 20: 2, 21: 5 };
+const SVELTE_RULES: Record<number, number> = { 1: 6, 2: 5, 3: 7, 4: 6, 5: 3, 6: 4, 7: 5, 8: 4, 9: 6, 10: 6, 11: 4, 12: 5, 13: 5, 14: 12, 16: 3, 19: 5, 20: 2, 21: 5, 22: 6 };
 
 describe("design-lint rules: one positive and one negative fixture each", () => {
   for (const [rule, expected] of Object.entries(SVELTE_RULES)) {
@@ -442,8 +442,8 @@ describe("design-lint precision: the tricky negatives, one by one", () => {
 });
 
 describe("design-lint registry", () => {
-  it("has one entry per rule 1-21, rule 14 being the single banned-terms entry", () => {
-    expect(RULES.map((r) => r.id)).toEqual([1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21]);
+  it("has one entry per rule 1-22, rule 14 being the single banned-terms entry", () => {
+    expect(RULES.map((r) => r.id)).toEqual([1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22]);
     for (const r of RULES) expect(Boolean(r.run) !== Boolean(r.runRepo), `rule ${r.id} has exactly one of run and runRepo`).toBe(true);
     expect(new Set(RULES.map((r) => r.name)).size).toBe(RULES.length);
     for (const r of RULES) expect(r.summary).not.toBe("");
@@ -503,6 +503,61 @@ describe("design-lint rule 19: page width cap", () => {
 
   it("does not treat a share of the parent, full or none as a cap", () => {
     expect(rule19('<PageHeader title="x" /><span class="max-w-full max-w-[40%] max-w-none max-w-[var(--w)]"></span>')).toEqual([]);
+  });
+});
+
+describe("design-lint rule 22: label-in-name", () => {
+  const rule22 = (src: string, file = "src/lib/components/Sample.svelte") => lintSource(file, src).filter((v) => v.rule === 22);
+
+  it("flags a button or role=button/option whose literal aria-label omits visible text", () => {
+    const found = rule22(
+      '<button type="button" class="gp-btn" aria-label="Turn checkpoints"><span>Turns</span></button>\n'
+      + '<div role="option" aria-label="Run command">Execute</div>',
+    );
+    expect(found).toHaveLength(2);
+    expect(found[0].line).toBe(1);
+    expect(found[0].message).toContain('visible label "Turns"');
+    expect(found[1].line).toBe(2);
+    expect(found[1].message).toContain('visible label "Execute"');
+  });
+
+  it("accepts a literal aria-label that contains the visible text case-insensitively", () => {
+    expect(rule22('<button type="button" class="gp-btn" aria-label="Turns — agent checkpoints"><span>Turns</span></button>')).toEqual([]);
+    expect(rule22('<button type="button" class="gp-btn" aria-label="Commit history"><span>History</span></button>')).toEqual([]);
+  });
+
+  it("flags unhidden <span> or <b> badge children inside a gp-icon-btn with aria-label", () => {
+    const found = rule22(
+      '<button type="button" class="gp-icon-btn relative" aria-label={badgedIconLabel("Inbox", n, "item")}>\n'
+      + '  <span class="gp-attention-badge">{n}</span>\n'
+      + '</button>',
+    );
+    expect(found).toHaveLength(1);
+    expect(found[0].line).toBe(2);
+    expect(found[0].message).toContain('aria-hidden="true"');
+  });
+
+  it("accepts badged gp-icon-btn when the badge span or b is aria-hidden=\"true\" or sr-only", () => {
+    expect(
+      rule22(
+        '<button type="button" class="gp-icon-btn relative" aria-label={badgedIconLabel("Inbox", n, "item")}>\n'
+        + '  <span class="gp-attention-badge" aria-hidden="true">{n}</span>\n'
+        + '</button>',
+      ),
+    ).toEqual([]);
+    expect(
+      rule22(
+        '<button type="button" class="gp-icon-btn relative" aria-label="Archive">\n'
+        + '  <b class="tally" aria-hidden="true">3</b>\n'
+        + '</button>',
+      ),
+    ).toEqual([]);
+  });
+
+  it("exempts pure symbol glyphs and short typographic icon glyphs on gp-icon-btn", () => {
+    expect(rule22('<button type="button" class="gp-icon-btn" aria-label="Close">✕</button>')).toEqual([]);
+    expect(rule22('<button type="button" aria-label="Previous">←</button>')).toEqual([]);
+    expect(rule22('<button type="button" class="gp-icon-btn" aria-label="Match case">Aa</button>')).toEqual([]);
   });
 });
 
