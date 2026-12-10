@@ -198,7 +198,7 @@ describe("ci:local mirrors the workflows it stands in for", () => {
     expect(outcomes.filter((o) => o.status === "failed").map((o) => o.gate.id)).toEqual(["design-lint"]);
   });
 
-  it("passes the flags that stop one failing test binary hiding the rest and tracks both sharded ci.yml and release.yml", () => {
+  it("passes the flags that stop one failing test binary hiding the rest and tracks sharded ci.yml", () => {
     // ci.yml spells out why: without --no-fail-fast cargo stops at the first
     // failing test binary, so the rest never run and the job reports one
     // failure when there may be several.
@@ -206,10 +206,9 @@ describe("ci:local mirrors the workflows it stands in for", () => {
     expect(commandLine(rust!)).toContain("--no-fail-fast");
     expect(commandLine(rust!)).toContain("--locked");
     const ci = workflow("ci.yml");
-    const release = workflow("release.yml");
     expect(ci).toContain("--no-fail-fast");
     for (const covered of rust?.covers ?? []) {
-      expect(ci.includes(covered) || release.includes(covered), `stale cargo-tests cover: ${covered}`).toBe(true);
+      expect(ci.includes(covered), `stale cargo-tests cover: ${covered}`).toBe(true);
     }
   });
 });

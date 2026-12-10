@@ -153,17 +153,16 @@ describe("release workflow contracts", () => {
     expect(writeGrants(jobWith("    permissions:\n      contents : write\n"))).toEqual(["unreadable: contents : write"]);
   });
 
-  it("runs every repository contract gate before any job that can write to the release", () => {
-    const tests = job("tests");
-    expect(tests).toContain("run: bun run check:ipc");
-    expect(tests).toContain("run: bun run check:types");
-    expect(tests).toContain("run: bun run check:brand-assets");
-    expect(tests).toContain("cargo fmt --manifest-path crates/waylode-worktree/Cargo.toml -- --check");
-    expect(tests).toContain("cargo clippy --manifest-path crates/waylode-worktree/Cargo.toml --locked --all-targets -- -D warnings");
-    expect(tests).toContain("cargo test --manifest-path crates/waylode-worktree/Cargo.toml --locked --no-fail-fast -- --test-threads=1");
-    expect(tests).toContain("cargo test --manifest-path src-tauri/Cargo.toml --locked --no-fail-fast -- --nocapture --test-threads=1");
+  it("runs preflight version/changelog gates and a fast read-only provenance gate instead of repeating serial tests", () => {
+    expect(job("tests")).toBe("");
+    const provenance = job("provenance");
+    expect(provenance).toContain("runs-on: ubuntu-latest");
+    expect(provenance).toContain("contents: read");
+    expect(provenance).toContain("actions: read");
+    expect(writeGrants(provenance)).toEqual([]);
+    expect(provenance).toContain("run: node scripts/release-state.mjs ready");
     // The version and changelog gates are all of preflight, the job every other
-    // job needs: a wrong version stops the run before a build or a test starts.
+    // job needs: a wrong version stops the run before provenance or any build starts.
     const preflight = job("preflight");
     expect(preflight).toContain("run: bun run check:release");
     expect(preflight).toContain("run: bun run release:notes");
@@ -172,36 +171,31 @@ describe("release workflow contracts", () => {
     expect(preflight).not.toContain("bun install");
   });
 
-  it("runs the tests beside the builds and lets no job write to the release before they pass", () => {
-    // Release run 47635513607: 86 minutes of pre-flight, then a 189-minute macOS
-    // build that had waited for it. Nothing the tests check is an input to a build.
-    expect(jobNames).toEqual(["preflight", "tests", "prepare", "release", "macos-frontend", "macos-arch", "macos-bundle", "publish", "attest", "verify"]);
+  it("gates builds and release writes on early provenance and keeps compile jobs read-only without tokens", () => {
+    expect(jobNames).toEqual(["preflight", "provenance", "prepare", "frontend", "release", "macos-arch", "macos-bundle", "publish", "attest", "verify"]);
     expect(needs("preflight")).toEqual([]);
-    expect(needs("tests")).toEqual(["preflight"]);
-    expect(needs("release")).toEqual(["preflight"]);
-    expect(needs("macos-frontend")).toEqual(["preflight"]);
-    expect(needs("macos-arch")).toEqual(["preflight", "macos-frontend"]);
+    expect(needs("provenance")).toEqual(["preflight"]);
+    expect(needs("prepare")).toEqual(["preflight", "provenance"]);
+    expect(needs("frontend")).toEqual(["preflight", "provenance"]);
+    expect(needs("release")).toEqual(["preflight", "provenance", "frontend"]);
+    expect(needs("macos-arch")).toEqual(["preflight", "provenance", "frontend"]);
     expect(needs("macos-bundle")).toEqual(["preflight", "macos-arch"]);
-    expect(needs("prepare")).toEqual(["preflight", "tests"]);
     // The workflow default is read-only, so a job with no permissions block cannot write.
     expect(workflowWriteGrants(workflow)).toEqual([]);
-    for (const name of jobNames) {
-      if (needs(name).includes("tests")) continue;
-      // preflight, the tests themselves and the builds: read-only, and no token.
+    for (const name of ["preflight", "provenance", "frontend", "release", "macos-arch", "macos-bundle"]) {
       const block = job(name);
-      expect(writeGrants(block), `${name} can write but does not wait for the tests`).toEqual([]);
-      expect(holdsToken(block), `${name} holds a token but does not wait for the tests`).toBe(false);
+      expect(writeGrants(block), `${name} must remain read-only`).toEqual([]);
+    }
+    for (const name of ["preflight", "frontend", "release", "macos-arch", "macos-bundle"]) {
+      const block = job(name);
+      expect(holdsToken(block), `${name} must not hold a GitHub token`).toBe(false);
     }
     for (const name of ["prepare", "publish", "attest", "verify"]) {
       expect(writeGrants(job(name)), name).toEqual(["contents: write"]);
       expect(needs(name), name).toContain("preflight");
-      expect(needs(name), name).toContain("tests");
+      expect(needs(name), name).toContain("provenance");
     }
-    // The tests run on the commit preflight identified (checked out by tag, then
-    // compared), and a failure is named in the verdict, which is written whatever
-    // happened.
-    // The macOS jobs run beside the tests too, and take the commit the same way.
-    for (const name of ["tests", "macos-frontend", "macos-arch", "macos-bundle"]) {
+    for (const name of ["provenance", "frontend", "macos-arch", "macos-bundle"]) {
       const block = job(name);
       expect(block, name).not.toContain("ref: ${{ needs.preflight.outputs.commit }}");
       // The comparison is the step right after the checkout: nothing from the checkout runs before it.
@@ -209,14 +203,13 @@ describe("release workflow contracts", () => {
     }
     const verify = job("verify");
     expect(verify).toContain("if: always()");
-    expect(verify).toContain('if [ "${{ needs.tests.result }}" != "success" ]; then');
-    // After a failed tests job, "Re-run failed jobs" publishes the installers the
-    // first attempt built. They have to outlive more than a day for that.
+    expect(verify).toContain('if [ "${{ needs.provenance.result }}" != "success" ]; then');
+    expect(verify).toContain('if [ "${{ needs.frontend.result }}" != "success" ]; then');
+    expect(job("frontend")).toContain("retention-days: 7");
     expect(job("release")).toContain("retention-days: 7");
     expect(job("macos-bundle")).toContain("retention-days: 7");
-    // publish and verify wait for the macOS installer as they wait for the matrix.
-    expect(needs("publish")).toEqual(["preflight", "tests", "prepare", "release", "macos-bundle"]);
-    for (const name of ["release", "macos-frontend", "macos-arch", "macos-bundle", "publish", "attest"]) {
+    expect(needs("publish")).toEqual(["preflight", "provenance", "prepare", "release", "macos-bundle"]);
+    for (const name of ["provenance", "frontend", "release", "macos-arch", "macos-bundle", "publish", "attest"]) {
       expect(needs("verify"), name).toContain(name);
       expect(verify, name).toContain(`needs.${name}.result }}" != "success"`);
     }
@@ -269,17 +262,17 @@ it("guards draft identity before uploads and verifies the notes round trip", () 
 });
 
 it("keeps compile jobs contents:read without tauri-action upload tokens and uploads into the prepared release id in publish", () => {
-  const release = workflow.slice(workflow.indexOf("\n  release:"), workflow.indexOf("\n  publish:"));
-  expect(release).toContain("contents: read");
-  expect(release).not.toContain("contents: write");
-  expect(release).not.toContain("GITHUB_TOKEN");
-  expect(release).not.toContain("releaseId:");
-  expect(release).not.toMatch(/^\s+tagName:/m);
-  expect(release).not.toMatch(/^\s+releaseCommitish:/m);
-  expect(release).toContain("uploadUpdaterJson: false");
+  const compileJobs = workflow.slice(workflow.indexOf("\n  frontend:"), workflow.indexOf("\n  publish:"));
+  expect(compileJobs).toContain("contents: read");
+  expect(compileJobs).not.toContain("contents: write");
+  expect(compileJobs).not.toContain("GITHUB_TOKEN");
+  expect(compileJobs).not.toContain("releaseId:");
+  expect(compileJobs).not.toMatch(/^\s+tagName:/m);
+  expect(compileJobs).not.toMatch(/^\s+releaseCommitish:/m);
+  expect(compileJobs).toContain("uploadUpdaterJson: false");
 
   const publish = workflow.slice(workflow.indexOf("\n  publish:"), workflow.indexOf("\n  attest:"));
-  expect(publish).toContain("needs: [preflight, tests, prepare, release, macos-bundle]");
+  expect(publish).toContain("needs: [preflight, provenance, prepare, release, macos-bundle]");
   expect(publish).toContain("contents: write");
   expect(publish).toContain("RELEASE_ID: ${{ needs.prepare.outputs.release_id }}");
   expect(publish).toContain("node scripts/release-state.mjs check");
@@ -299,10 +292,7 @@ it("runs the macOS universal build through the package tauri script so PATH shim
 
 
 it("supports hosted runners without an external devmap CLI and reports that absence", () => {
-  const line = workflow.split("\n").find(line => line.includes("run: bun run check:vendor-schema"));
-  expect(line).toBeDefined();
-  const extra = line?.split(" -- ")[1]?.trim().split(/\s+/) ?? [];
-  const result = spawnSync(process.execPath, [fileURLToPath(new URL("./check-vendor-schema.mjs", import.meta.url)), ...extra], {
+  const result = spawnSync(process.execPath, [fileURLToPath(new URL("./check-vendor-schema.mjs", import.meta.url)), "--allow-missing-cli"], {
     encoding: "utf8", env: {...process.env, PATH: "", Path: ""}, timeout: 5_000,
   });
   expect(result.status, result.stdout + result.stderr).toBe(0);
@@ -339,11 +329,11 @@ it("does not persist credentials from any checkout", () => {
 });
 
 it("does not run dependency scripts in compile jobs and splits contents:write into publish", () => {
-  const release = workflow.slice(workflow.indexOf("\n  release:"), workflow.indexOf("\n  publish:"));
-  expect(release).toContain("contents: read");
-  expect(release).not.toContain("contents: write");
-  expect(release).toContain("run: bun install --frozen-lockfile --ignore-scripts");
-  expect(release).not.toContain("run: bun install --frozen-lockfile\n");
+  const compileJobs = workflow.slice(workflow.indexOf("\n  frontend:"), workflow.indexOf("\n  publish:"));
+  expect(compileJobs).toContain("contents: read");
+  expect(compileJobs).not.toContain("contents: write");
+  expect(compileJobs).toContain("run: bun install --frozen-lockfile --ignore-scripts");
+  expect(compileJobs).not.toContain("run: bun install --frozen-lockfile\n");
 
   const publish = workflow.slice(workflow.indexOf("\n  publish:"), workflow.indexOf("\n  attest:"));
   expect(publish).toContain("contents: write");
@@ -484,7 +474,7 @@ it("tells whoever rolls a release back how to delete its tag, and what the pre-p
 
 it("attaches checksums and SBOMs after every installer is published and before finalize", () => {
   const attest = workflow.slice(workflow.indexOf("\n  attest:"), workflow.indexOf("\n  verify:"));
-  expect(attest).toContain("needs: [preflight, tests, prepare, release, publish]");
+  expect(attest).toContain("needs: [preflight, provenance, prepare, release, publish]");
   expect(attest).toContain("ref: ${{ needs.preflight.outputs.commit }}");
   expect(attest).toContain(
     "uses: anchore/sbom-action@dfcb83b97731532d72be422cbc51ee64adb6fd56 # v0.24.4",
@@ -493,29 +483,11 @@ it("attaches checksums and SBOMs after every installer is published and before f
   expect(attest).toContain("cargo cyclonedx --manifest-path src-tauri/Cargo.toml");
   expect(attest).toContain("run: node scripts/release-state.mjs attest");
   const verify = workflow.slice(workflow.indexOf("\n  verify:"));
-  expect(verify).toContain("needs: [preflight, tests, prepare, release, macos-frontend, macos-arch, macos-bundle, publish, attest]");
+  expect(verify).toContain("needs: [preflight, provenance, prepare, frontend, release, macos-arch, macos-bundle, publish, attest]");
   expect(verify).toContain('if [ "${{ needs.attest.result }}" != "success" ]; then');
 });
 
-it("gives the tests job headroom for the serial Rust suite and installs pinned devmap and manvi", () => {
-  const preflight = job("tests");
-  const timeout = Number(/timeout-minutes:\s*(\d+)/.exec(preflight)?.[1]);
-  expect(timeout).toBeGreaterThanOrEqual(90);
-  expect(preflight).toContain("cache-on-failure: true");
-  expect(preflight).toContain("run: bun run check:vendor-edits");
-  expect(preflight).toContain("run: bun run test:tz");
-  const installDevmap = preflight.indexOf("- name: Install devmap");
-  const strictSchema = preflight.indexOf("run: bun run check:vendor-schema\n");
-  const installManvi = preflight.indexOf("- name: Install manvi");
-  const rustTests = preflight.indexOf("- name: Rust Unit & Integration Tests");
-  expect(installDevmap).toBeGreaterThan(-1);
-  expect(strictSchema).toBeGreaterThan(installDevmap);
-  expect(installManvi).toBeGreaterThan(-1);
-  expect(rustTests).toBeGreaterThan(installDevmap);
-  expect(rustTests).toBeGreaterThan(installManvi);
-});
-
-it("gives every build matrix leg its own limit, and each macOS compile one that fits a cold single-codegen-unit build", () => {
+it("gives every build matrix leg its own limit, tunes macOS codegen-units, and raises macos-arch timeout to 210m", () => {
   // A shared 90-minute limit cancelled the v0.2.0-beta.2 macOS leg before its first
   // architecture pass finished; run 47635513607 then took 189m05s for the two passes in one job.
   const release = job("release");
@@ -536,34 +508,55 @@ it("gives every build matrix leg its own limit, and each macOS compile one that 
     expect(limit, `${platform} limit leaves under 25% over the slowest leg measured`).toBeGreaterThanOrEqual(Math.ceil(slowestOtherLegMinutes * 1.25));
     expect(limit, `${platform} limit exceeds the 360-minute hosted-job ceiling`).toBeLessThanOrEqual(360);
   }
-  // One architecture per job. Two probe runs (2026-12-06, macos-latest, Apple M1 (Virtual),
-  // cold): the compile jobs took 116.6 and 98.2 minutes in 47675613703, and 88.9 and 94.8
-  // in 47702893706.
-  const archLimit = Number(/^ {4}timeout-minutes: (\d+)$/m.exec(job("macos-arch"))?.[1]);
-  expect(archLimit).toBeGreaterThanOrEqual(Math.ceil(116.6 * 1.25));
+  // Cold single-CGU macOS compile reached 116.6 minutes in probe run 47675613703.
+  // Raising timeout-minutes to 210 leaves >= 80% headroom over 116.6m, while
+  // CARGO_PROFILE_RELEASE_CODEGEN_UNITS > 1 accelerates cold macOS compiles.
+  const arch = job("macos-arch");
+  const archLimit = Number(/^ {4}timeout-minutes: (\d+)$/m.exec(arch)?.[1]);
+  expect(archLimit).toBeGreaterThanOrEqual(210);
+  expect(archLimit).toBeGreaterThanOrEqual(Math.ceil(116.6 * 1.8));
   expect(archLimit).toBeLessThanOrEqual(360);
-  for (const name of ["macos-frontend", "macos-bundle"]) {
+  const cgu = Number(/CARGO_PROFILE_RELEASE_CODEGEN_UNITS:\s*["']?(\d+)["']?/.exec(arch)?.[1]);
+  expect(cgu, "macos-arch should raise codegen-units above 1 for faster cold compiles").toBeGreaterThan(1);
+  for (const name of ["frontend", "macos-bundle"]) {
     const limit = Number(/^ {4}timeout-minutes: (\d+)$/m.exec(job(name))?.[1]);
     expect(limit, name).toBeGreaterThanOrEqual(15);
     expect(limit, name).toBeLessThanOrEqual(60);
   }
 });
 
-it("builds macOS as one frontend, two compiles that embed it, and a bundle that compiles nothing", () => {
-  // A `--target universal-apple-darwin` build compiles the architectures one after the
-  // other in one job. Side by side they cost the slower one, but every `vite build` gets
-  // a fresh random build id (scripts/app-version.mjs), so two frontend builds would put a
-  // different frontend in each half of the app. The frontend is built once and shared.
+it("builds the frontend once on ubuntu-latest and shares the SHA-256 verified dist.tar across all six desktop targets", () => {
   expect(workflow).not.toContain("args: '--target universal-apple-darwin'");
+  expect(job("macos-frontend")).toBe("");
   const conf = JSON.parse(readFileSync(new URL("../src-tauri/tauri.conf.json", import.meta.url), "utf8"));
   // What the compile jobs turn off. If the hook is renamed or moved, this is the reminder.
   expect(conf.build.beforeBuildCommand).toBe("bun run build");
 
-  const frontend = job("macos-frontend");
-  expect(frontend).toContain("runs-on: macos-latest");
+  // Exactly one `bun run build` step in the entire release workflow, on ubuntu-latest.
+  expect(workflow.match(/^ {8}run: bun run build$/gm)).toHaveLength(1);
+
+  const frontend = job("frontend");
+  expect(frontend).toContain("runs-on: ubuntu-latest");
   expect(frontend.match(/^ {8}run: bun run build$/gm)).toHaveLength(1);
   expect(frontend).toContain("dist_sha256: ${{ steps.stage.outputs.sha256 }}");
-  expect(frontend).toContain("name: macos-frontend-dist");
+  expect(frontend).toContain("name: frontend-dist");
+
+  const release = job("release");
+  expect(release).not.toMatch(/bun run build$/m);
+  expect(release).toContain("DIST_SHA256: ${{ needs.frontend.outputs.dist_sha256 }}");
+  expect(release).toContain('if [ -z "$DIST_SHA256" ] || [ "$got" != "$DIST_SHA256" ]; then');
+  expect(release).toContain('tar -xf - < "$RUNNER_TEMP/frontend/dist.tar"');
+  expect(release).toContain('--config \'{"build":{"beforeBuildCommand":""}}\'');
+  expect(release).toContain('cmp -s "$RUNNER_TEMP/dist.before" "$RUNNER_TEMP/dist.after"');
+  const releaseOrder = [
+    "- name: Download The Frontend",
+    "- name: Unpack The Frontend",
+    "- name: Build Tauri Desktop Application",
+    "- name: Confirm The Build Did Not Rebuild The Frontend",
+    "- name: Stage Release Installers",
+  ].map(step => release.indexOf(step));
+  expect(releaseOrder.every(index => index > 0)).toBe(true);
+  expect([...releaseOrder].sort((a, b) => a - b)).toEqual(releaseOrder);
 
   const arch = job("macos-arch");
   expect(arch).toContain("triple: [aarch64-apple-darwin, x86_64-apple-darwin]");
@@ -571,8 +564,9 @@ it("builds macOS as one frontend, two compiles that embed it, and a bundle that 
   // The Rust cache of one architecture is no use to the other.
   expect(arch).toContain("key: ${{ matrix.triple }}");
   expect(arch).not.toMatch(/bun run build$/m);
-  expect(arch).toContain("DIST_SHA256: ${{ needs.macos-frontend.outputs.dist_sha256 }}");
+  expect(arch).toContain("DIST_SHA256: ${{ needs.frontend.outputs.dist_sha256 }}");
   expect(arch).toContain('if [ -z "$DIST_SHA256" ] || [ "$got" != "$DIST_SHA256" ]; then');
+  expect(arch).toContain('tar -xf - < "$RUNNER_TEMP/frontend/dist.tar"');
   const compile = 'bun tauri build --target "$TRIPLE" --no-bundle --config \'{"build":{"beforeBuildCommand":""}}\' -- --locked';
   expect(arch).toContain(compile);
   // The frontend is unpacked and fingerprinted before the compile and compared after it.
@@ -598,26 +592,14 @@ it("builds macOS as one frontend, two compiles that embed it, and a bundle that 
   // publish downloads: an intermediate one under release-assets-* would be
   // uploaded to the draft as if it were an installer.
   const uploaded = (name: string) => [...job(name).matchAll(/uses: actions\/upload-artifact@[^\n]*\n {8}with:\n {10}name: ([^\n]+)\n/g)].map(match => match[1]);
-  expect(uploaded("macos-frontend")).toEqual(["macos-frontend-dist"]);
+  expect(uploaded("frontend")).toEqual(["frontend-dist"]);
   expect(uploaded("macos-arch")).toEqual(["macos-bins-${{ matrix.triple }}"]);
   expect(uploaded("macos-bundle")).toEqual(["release-assets-macos-latest"]);
-  expect(arch).toContain(`          name: ${uploaded("macos-frontend")[0]}\n          path: \${{ runner.temp }}/frontend\n`);
+  expect(release).toContain(`          name: ${uploaded("frontend")[0]}\n          path: \${{ runner.temp }}/frontend\n`);
+  expect(arch).toContain(`          name: ${uploaded("frontend")[0]}\n          path: \${{ runner.temp }}/frontend\n`);
   expect(uploaded("macos-arch")[0].startsWith("macos-bins-")).toBe(true);
   expect(job("publish")).toContain("pattern: release-assets-*");
-  for (const name of [...uploaded("macos-frontend"), ...uploaded("macos-arch")]) expect(name.startsWith("release-assets-")).toBe(false);
-});
-
-it("gives the tests job at least 150 minutes, more than 25% over the longest run measured", () => {
-  // Release run 47562712800 (tag v0.2.0-beta.2): Pre-flight Checks took 99m57s against a
-  // 120-minute limit, 17% headroom. Its Rust Unit & Integration Tests step alone took 68m38s.
-  // Run 47635513607 took 85m48s. Those steps are the tests job now; the 9 seconds of
-  // identity, version and changelog gates stayed in preflight.
-  const preflight = job("tests");
-  const limit = Number(/^ {4}timeout-minutes:\s*(\d+)/m.exec(preflight)?.[1]);
-  const measuredMinutes = 99 + 57 / 60;
-  expect(limit).toBeGreaterThanOrEqual(150);
-  expect(limit).toBeGreaterThanOrEqual(Math.ceil(measuredMinutes * 1.25));
-  expect(limit).toBeLessThanOrEqual(360);
+  for (const name of [...uploaded("frontend"), ...uploaded("macos-arch")]) expect(name.startsWith("release-assets-")).toBe(false);
 });
 
 it("never lets a manual dispatch write the Rust cache from a tagged commit it built", () => {

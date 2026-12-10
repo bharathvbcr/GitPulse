@@ -30,10 +30,6 @@ permissions:
 
 env:
   RELEASE_TAG: ${{ inputs.tag || github.ref_name }}
-  # Keep in lockstep with ci.yml / coverage.yml / test-parallel.yml so preflight
-  # tests the exact devmap and manvi commits CI verifies.
-  DEVMAP_REV: 50c59247868fa3ffa0a9958ffefe97ce8e29e918
-  MANVI_REV: 1b32e25ad3fdc3a9ceb7100a345b0fa885d6526f
 
 jobs:
   # The checks every later job depends on, and nothing else: the checkout is the
@@ -97,29 +93,23 @@ jobs:
       - name: Changelog Has Notes For This Tag
         run: bun run release:notes -- --tag "$RELEASE_TAG"
 
-  # Every repository gate and the full test suites, on the tagged commit. This
-  # job runs beside the platform builds, not in front of them: nothing it checks
-  # is an input to a build, the build jobs hold no token and can write nowhere,
-  # and `prepare`, the first job that can write to the release, needs this job.
-  # So a failure here still stops the release before anything is uploaded; what
-  # it no longer does is hold the builds back. In release run 47635513607 this
-  # work took 86 minutes and the macOS build 189, one after the other.
-  tests:
-    name: Pre-flight Tests
+  # Fast read-only provenance gate: verifies green `push` runs for ci.yml,
+  # coverage.yml, and e2e-desktop.yml (including every required job/shard) on
+  # the exact preflight commit before any platform build or draft creation runs.
+  provenance:
+    name: Verify CI & E2E Provenance
     needs: [preflight]
     runs-on: ubuntu-latest
-    # Measured while these steps were part of preflight: 99m57s in run
-    # 47562712800 (2026-12-05), with the Rust Unit & Integration Tests step at
-    # 68m38s, and 85m48s in run 47635513607 (2026-12-06), with that step at
-    # 66m18s. 120 minutes left 17% headroom over the slower run; 180 leaves 80%.
-    # The limit is a ceiling, not a target.
-    timeout-minutes: 180
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      actions: read
+    env:
+      GH_REPO: ${{ github.repository }}
+      RELEASE_COMMIT: ${{ needs.preflight.outputs.commit }}
     steps:
-      # Checked out by tag name, exactly as these steps were when they were part
-      # of preflight, and then compared with the commit preflight identified, so
-      # a tag moved in between stops the job. (Checking out the commit output
-      # itself reads as an untrusted checkout to CodeQL's cache-poisoning query,
-      # the rule of alert 269; what runs here is what preflight ran before.)
+      # By tag, then compared with the commit preflight identified: avoids
+      # untrusted commit-output checkout while ensuring a tag move stops the job.
       - name: Checkout Release Tag
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
@@ -136,204 +126,26 @@ jobs:
           echo "Preflight commit : $PREFLIGHT_COMMIT"
           echo "Checked out      : $head"
           if [ "$head" != "$PREFLIGHT_COMMIT" ]; then
-            echo "::error::The tag moved after preflight — refusing to test a different commit."
+            echo "::error::The tag moved after preflight — refusing to verify a different commit."
             exit 1
           fi
 
-      # Bun installs and runs the package scripts; Vitest, Vite and
-      # svelte-check still execute on Node through their own shebangs.
       - name: Setup Node.js
         uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7
         with:
           node-version: 22
 
-      - name: Setup Bun
-        uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2
-        with:
-          bun-version-file: package.json
-
-      - name: Install System Dependencies (Linux)
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y libwebkit2gtk-4.1-dev libgtk-3-dev build-essential curl wget file libxdo-dev libssl-dev libayatana-appindicator3-dev librsvg2-dev pkg-config xvfb xauth dbus-x11
-
-      - name: Setup Rust Toolchain
-        uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable
-        with:
-          toolchain: '1.100.0'
-          components: clippy, rustfmt
-
-      - name: Key the Rust cache to this runner image
-        shell: bash
-        run: echo "RUST_CACHE_PREFIX=${ImageOS:-unknown}-${ImageVersion:-unknown}-gp3" >> "$GITHUB_ENV"
-
-      - name: Rust Cache
-        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
-        with:
-          workspaces: |
-            src-tauri
-            crates/waylode-worktree
-            crates/waylode-gate-proxy
-            src-tauri/crates/waylode-vt
-          prefix-key: ${{ env.RUST_CACHE_PREFIX }}
-          # A manual dispatch runs in the default branch's cache scope while building
-          # a tagged commit; only a tag push (cache scoped to its own ref) may save.
-          save-if: ${{ github.event_name == 'push' }}
-          cache-on-failure: true
-
-      - name: Install Frontend Dependencies
-        run: bun install --frozen-lockfile
-
-      # Hosted runners build the embedded reader; validate the vendored schema
-      # before building the pinned external devmap CLI below.
-      - name: Vendored Schema Gate
-        run: bun run check:vendor-schema -- --allow-missing-cli
-
-      - name: Vendored Crates Unedited
-        run: bun run check:vendor-edits
-
-      - name: IPC Command Contract Gate
-        run: bun run check:ipc
-
-      - name: IPC Wire Type Contract Gate
-        run: bun run check:types
-
-      - name: Brand Assets Parity Check
-        run: bun run check:brand-assets
-
-      # Repeat local build checks on the tag; prepare also requires successful
-      # cross-platform CI and coverage runs for this exact commit.
-      - name: Frontend Svelte Check
-        run: bun run check
-
-      - name: Frontend Unit Tests (Vitest)
-        run: bun run test
-
-      - name: Frontend Timezone & DST Tests (Vitest)
-        run: bun run test:tz
-
-      - name: Frontend Vite Build
-        run: bun run build
-
-      # The worktree-overlay and agent-bus radar tests drive the real `devmap`
-      # CLI; build from the pinned DEVMAP_REV and verify schema parity before
-      # running the Rust suite.
-      - name: Cache devmap
-        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with:
-          path: ~/.cache/gitpulse-ci/devmap
-          key: devmap-${{ runner.os }}-${{ runner.arch }}-${{ env.DEVMAP_REV }}
-
-      - name: Install devmap
-        shell: bash
-        run: |
-          set -euo pipefail
-          root="$HOME/.cache/gitpulse-ci/devmap"
-          if [ ! -x "$root/bin/devmap" ]; then
-            cargo install --git https://github.com/bharathvbcr/DevCouncil --rev "$DEVMAP_REV" devmap-cli --locked --root "$root"
-          fi
-          echo "$root/bin" >> "$GITHUB_PATH"
-          "$root/bin/devmap" --version
-
-      - name: Installed devmap matches the vendored schema
-        run: bun run check:vendor-schema
-
-      - name: Keep the verified devmap build
-        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with:
-          path: ~/.cache/gitpulse-ci/devmap
-          key: devmap-${{ runner.os }}-${{ runner.arch }}-${{ env.DEVMAP_REV }}
-
-      # Two lib tests drive a real `manvi` under its default gate; build from
-      # pinned MANVI_REV (reusing ci.yml's cache key) so preflight does not fail
-      # with "No MANVI harness is installed".
-      - name: Check out Manvi at MANVI_REV
-        shell: bash
-        run: |
-          set -euo pipefail
-          src="$RUNNER_TEMP/manvi-src/Manvi"
-          git clone --quiet --filter=blob:none https://github.com/bharathvbcr/Manvi.git "$src"
-          git -C "$src" checkout --quiet "$MANVI_REV"
-
-      - name: Setup Go for Manvi
-        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7
-        with:
-          go-version-file: ${{ runner.temp }}/manvi-src/Manvi/manvi/go.mod
-          cache: false
-
-      - name: Cache manvi
-        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with:
-          path: ~/.cache/gitpulse-ci/manvi
-          key: manvi-${{ runner.os }}-${{ runner.arch }}-${{ env.MANVI_REV }}
-
-      - name: Install manvi
-        shell: bash
-        run: |
-          set -euo pipefail
-          root="$HOME/.cache/gitpulse-ci/manvi"
-          exe=manvi
-          if [ ! -x "$root/bin/$exe" ]; then
-            src="$RUNNER_TEMP/manvi-src/Manvi"
-            bash "$src/scripts/fetch-modules.sh"
-            CGO_ENABLED=0 go -C "$src/manvi" build -trimpath -o "$root/bin/$exe" ./cmd/manvi
-          fi
-          echo "$root/bin" >> "$GITHUB_PATH"
-          "$root/bin/$exe" --version
-
-      - name: Keep the manvi build
-        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with:
-          path: ~/.cache/gitpulse-ci/manvi
-          key: manvi-${{ runner.os }}-${{ runner.arch }}-${{ env.MANVI_REV }}
-
-      - name: Rust Cargo Format Check
-        run: cargo fmt --manifest-path src-tauri/Cargo.toml --all -- --check
-
-      - name: Rust Cargo Clippy
-        run: cargo clippy --manifest-path src-tauri/Cargo.toml --locked --all-targets -- -D warnings
-
-      - name: Worktree Crate Format Check
-        run: cargo fmt --manifest-path crates/waylode-worktree/Cargo.toml -- --check
-
-      - name: Worktree Crate Clippy
-        run: cargo clippy --manifest-path crates/waylode-worktree/Cargo.toml --locked --all-targets -- -D warnings
-
-      - name: Worktree Crate Tests
-        run: cargo test --manifest-path crates/waylode-worktree/Cargo.toml --locked --no-fail-fast -- --test-threads=1
-
-      - name: Gate Proxy Crate Format Check
-        run: cargo fmt --manifest-path crates/waylode-gate-proxy/Cargo.toml -- --check
-
-      - name: Gate Proxy Crate Clippy
-        run: cargo clippy --manifest-path crates/waylode-gate-proxy/Cargo.toml --locked --all-targets -- -D warnings
-
-      - name: Gate Proxy Crate Tests
-        run: cargo test --manifest-path crates/waylode-gate-proxy/Cargo.toml --locked --no-fail-fast -- --test-threads=1
-
-      - name: Terminal State Crate Format Check
-        run: cargo fmt --manifest-path src-tauri/crates/waylode-vt/Cargo.toml -- --check
-
-      - name: Terminal State Crate Clippy
-        run: cargo clippy --manifest-path src-tauri/crates/waylode-vt/Cargo.toml --locked --all-targets -- -D warnings
-
-      - name: Terminal State Crate Tests
-        run: cargo test --manifest-path src-tauri/crates/waylode-vt/Cargo.toml --locked --no-fail-fast -- --test-threads=1
-
-      - name: Rust Unit & Integration Tests
-        # Match ci.yml: --locked refuses a lockfile the tree would rewrite,
-        # --no-fail-fast reports every failing binary rather than stopping at
-        # the first, --nocapture keeps panic text on the job log, and
-        # --test-threads=1 keeps sidecar hello and shebang fixtures inside
-        # their deadlines. Four-way fan-out still starves them locally.
-        run: xvfb-run -a dbus-run-session -- cargo test --manifest-path src-tauri/Cargo.toml --locked --no-fail-fast -- --nocapture --test-threads=1
+      - name: Require Green CI, Coverage, And Desktop E2E
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: node scripts/release-state.mjs ready
 
   prepare:
     name: Prepare Verified Draft
-    # The first job that can write to the release. It waits for the tests, and it
-    # is what every later write job needs, so nothing reaches the draft from a
-    # commit whose tests failed.
-    needs: [preflight, tests]
+    # The first job that can write to the release. It waits for provenance, and
+    # every later write job needs it, so nothing reaches the draft from an
+    # unverified commit.
+    needs: [preflight, provenance]
     runs-on: ubuntu-latest
     timeout-minutes: 10
     permissions:
@@ -358,15 +170,89 @@ jobs:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: node scripts/release-state.mjs prepare
 
+  # The frontend is built once on ubuntu-latest and shared across all six
+  # desktop targets (four `release` matrix legs and both `macos-arch` jobs).
+  # Every `vite build` stamps its output with a fresh random build id
+  # (scripts/app-version.mjs), so building once guarantees byte-identical
+  # frontend assets across every OS installer and avoids occupying a macos-latest
+  # runner (and its queue wait) for pure Node/Bun Vite bundling.
+  frontend:
+    name: Build Frontend (Shared)
+    permissions:
+      contents: read
+    needs: [preflight, provenance]
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    outputs:
+      dist_sha256: ${{ steps.stage.outputs.sha256 }}
+    steps:
+      # By tag, then compared with the commit preflight identified: see
+      # provenance for why the commit output is not checked out directly.
+      - name: Checkout Release Tag
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          ref: refs/tags/${{ env.RELEASE_TAG }}
+          fetch-tags: true
+          persist-credentials: false
+
+      - name: Confirm Checkout Is The Preflight Commit
+        env:
+          PREFLIGHT_COMMIT: ${{ needs.preflight.outputs.commit }}
+        run: |
+          set -euo pipefail
+          head=$(git rev-parse HEAD)
+          echo "Preflight commit : $PREFLIGHT_COMMIT"
+          echo "Checked out      : $head"
+          if [ "$head" != "$PREFLIGHT_COMMIT" ]; then
+            echo "::error::The tag moved after preflight — refusing to build a different commit."
+            exit 1
+          fi
+
+      - name: Setup Node.js
+        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7
+        with:
+          node-version: 22
+
+      - name: Setup Bun
+        uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2
+        with:
+          bun-version-file: package.json
+
+      - name: Install Frontend Dependencies
+        run: bun install --frozen-lockfile --ignore-scripts
+
+      - name: Build The Frontend Once
+        run: bun run build
+
+      # One tar, not a directory upload: every platform leg checks the exact
+      # same bytes against one digest, and an artifact upload skips dotfiles.
+      - name: Stage The Frontend
+        id: stage
+        run: |
+          set -euo pipefail
+          test -f dist/index.html
+          mkdir -p "$RUNNER_TEMP/frontend"
+          tar -cf "$RUNNER_TEMP/frontend/dist.tar" dist
+          sha=$(node -e 'const fs=require("node:fs"),c=require("node:crypto");console.log(c.createHash("sha256").update(fs.readFileSync(process.argv[1])).digest("hex"))' "$RUNNER_TEMP/frontend/dist.tar")
+          echo "sha256=$sha" >> "$GITHUB_OUTPUT"
+          echo "dist.tar: sha256 $sha, $(find dist -type f | wc -l | tr -d " ") files"
+
+      - name: Upload The Frontend
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: frontend-dist
+          path: ${{ runner.temp }}/frontend/dist.tar
+          if-no-files-found: error
+          retention-days: 7
+
   release:
     name: Build (${{ matrix.platform }})
     permissions:
       contents: read
-    # Starts as soon as the tag is identified, beside the tests. It needs
-    # neither them nor the draft: it holds no token, reads only the tagged
-    # commit, and leaves its installers as workflow artifacts. `publish` is
-    # the job that needs both this one and the tests.
-    needs: [preflight]
+    # Starts once provenance is verified and the shared frontend artifact is
+    # built. Holds no token, reads only the tagged commit and `frontend-dist`,
+    # and leaves its installers as workflow artifacts.
+    needs: [preflight, provenance, frontend]
     strategy:
       fail-fast: false
       matrix:
@@ -447,6 +333,37 @@ jobs:
       - name: Install Frontend Dependencies
         run: bun install --frozen-lockfile --ignore-scripts
 
+      - name: Download The Frontend
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: frontend-dist
+          path: ${{ runner.temp }}/frontend
+
+      # Unpack via stdin (`tar -xf - < ...`) so both GNU tar on Linux/Git Bash
+      # and Windows bsdtar read the archive without drive-letter colon or path
+      # separator issues, and verify the SHA-256 digest before and after build.
+      - name: Unpack The Frontend
+        shell: bash
+        env:
+          DIST_SHA256: ${{ needs.frontend.outputs.dist_sha256 }}
+        run: |
+          set -euo pipefail
+          got=$(node -e 'const fs=require("node:fs"),c=require("node:crypto");console.log(c.createHash("sha256").update(fs.readFileSync(process.argv[1])).digest("hex"))' "$RUNNER_TEMP/frontend/dist.tar")
+          echo "Frontend job : $DIST_SHA256"
+          echo "Downloaded   : $got"
+          if [ -z "$DIST_SHA256" ] || [ "$got" != "$DIST_SHA256" ]; then
+            echo "::error::The frontend this job downloaded is not the one the frontend job built."
+            exit 1
+          fi
+          if [ -e dist ]; then
+            echo "::error::dist/ already exists in a fresh checkout."
+            exit 1
+          fi
+          tar -xf - < "$RUNNER_TEMP/frontend/dist.tar"
+          test -f dist/index.html
+          node -e 'const fs=require("node:fs"),p=require("node:path"),c=require("node:crypto");const walk=d=>fs.readdirSync(d,{withFileTypes:true}).flatMap(e=>e.isDirectory()?walk(p.join(d,e.name)):e.isFile()?[p.join(d,e.name)]:[]);const lines=walk("dist").map(f=>`${c.createHash("sha256").update(fs.readFileSync(f)).digest("hex")}  ${f.split(p.sep).join("/")}`).sort();fs.writeFileSync(process.argv[1],lines.join("\n")+"\n","utf8");' "$RUNNER_TEMP/dist.before"
+          echo "dist: $(wc -l < "$RUNNER_TEMP/dist.before" | tr -d " ") files"
+
       # A beta (X.Y.Z-beta.N) ships no .rpm: RPM forbids `-` in a version, and
       # Tauri has no rpm-only version setting, so its bundler fails on one. The
       # Linux legs then bundle the deb and AppImage only. The rule lives in
@@ -482,9 +399,20 @@ jobs:
           # signing keypair (TAURI_SIGNING_PRIVATE_KEY) first.
           uploadUpdaterJson: false
           uploadUpdaterSignatures: false
-          # `--` hands the rest to cargo: the shipping build resolves exactly
-          # the committed Cargo.lock, not whatever it would resolve today.
-          args: ${{ matrix.args }} ${{ steps.bundle_args.outputs.args }} -- --locked
+          # `--config` disables beforeBuildCommand so the shared `dist/` unpacked
+          # above is embedded byte-for-byte. `--` hands `--locked` to cargo.
+          args: ${{ matrix.args }} --config '{"build":{"beforeBuildCommand":""}}' ${{ steps.bundle_args.outputs.args }} -- --locked
+
+      - name: Confirm The Build Did Not Rebuild The Frontend
+        shell: bash
+        run: |
+          set -euo pipefail
+          node -e 'const fs=require("node:fs"),p=require("node:path"),c=require("node:crypto");const walk=d=>fs.readdirSync(d,{withFileTypes:true}).flatMap(e=>e.isDirectory()?walk(p.join(d,e.name)):e.isFile()?[p.join(d,e.name)]:[]);const lines=walk("dist").map(f=>`${c.createHash("sha256").update(fs.readFileSync(f)).digest("hex")}  ${f.split(p.sep).join("/")}`).sort();fs.writeFileSync(process.argv[1],lines.join("\n")+"\n","utf8");' "$RUNNER_TEMP/dist.after"
+          if ! cmp -s "$RUNNER_TEMP/dist.before" "$RUNNER_TEMP/dist.after"; then
+            echo "::error::dist/ changed during the compile: this platform embeds a frontend of its own."
+            diff "$RUNNER_TEMP/dist.before" "$RUNNER_TEMP/dist.after" | head -20 || true
+            exit 1
+          fi
 
       - name: Installer Names Match The Release Manifest
         shell: bash
@@ -527,118 +455,40 @@ jobs:
           name: release-assets-${{ matrix.platform }}
           path: ${{ runner.temp }}/release-assets
           if-no-files-found: error
-          # A week, not a day. When the tests job fails, "Re-run failed jobs"
-          # re-runs it and the release jobs skipped behind it, and `publish`
-          # then downloads these artifacts from the first attempt: the builds
-          # are not repeated (checked on a stand-in workflow with this needs
-          # graph, run 47701378742). Once the artifacts expire, the builds
-          # have to be re-run as well.
+          # A week, not a day. When a downstream job fails, "Re-run failed jobs"
+          # re-runs it and `publish` downloads these artifacts from the first
+          # attempt without repeating the builds. Once the artifacts expire, the
+          # builds have to be re-run as well.
           retention-days: 7
 
-  # macOS is built as three jobs, not as a leg of the matrix above. One job
-  # building `--target universal-apple-darwin` compiles the two architectures
-  # one after the other: 189m05s in release run 47635513607. Compiled side by
-  # side they cost the slower of the two instead of the sum. Two probe runs on
-  # 2026-12-06 (macos-latest, Apple M1 (Virtual), 3 CPUs, cold): in 47675613703
-  # the two compile jobs took 116.6 and 98.2 minutes, and in 47702893706, which
-  # ran these three jobs as written here, 88.9 and 94.8 minutes, with 0.8 for
-  # the frontend job before them and 1.7 for the bundle job after. Runner speed
-  # varies that much between runs, so read it as "the slower architecture, not
-  # both", not as a number of minutes. Three jobs also wait for a macOS runner
-  # three times: in the second probe the compile jobs started 12 and 19 minutes
-  # after the frontend job ended, while other macOS jobs of this repository ran.
+  # macOS is built as two parallel architecture compile jobs (`macos-arch`) and
+  # a lightweight universal bundle job (`macos-bundle`). Both compile jobs embed
+  # the shared `frontend-dist` tarball built once on `ubuntu-latest` above,
+  # avoiding macOS runner queue waits for Vite bundling and guaranteeing the
+  # same frontend assets across every OS and architecture.
   #
-  # The frontend is built once and handed to both compiles. Every `vite build`
-  # stamps its output with a fresh random build id (scripts/app-version.mjs), so
-  # two builds give two sets of file names, and each architecture would embed
-  # its own frontend: the first probe did exactly that, and 254 of the 303
-  # embedded asset names differed between the two halves of one app.
-  macos-frontend:
-    name: Build Frontend (macOS)
-    permissions:
-      contents: read
-    needs: [preflight]
-    runs-on: macos-latest
-    timeout-minutes: 20
-    outputs:
-      dist_sha256: ${{ steps.stage.outputs.sha256 }}
-    steps:
-      # By tag, then compared with the commit preflight identified: see the
-      # tests job for why the commit output is not checked out directly.
-      - name: Checkout Release Tag
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
-        with:
-          ref: refs/tags/${{ env.RELEASE_TAG }}
-          fetch-tags: true
-          persist-credentials: false
-
-      - name: Confirm Checkout Is The Preflight Commit
-        env:
-          PREFLIGHT_COMMIT: ${{ needs.preflight.outputs.commit }}
-        run: |
-          set -euo pipefail
-          head=$(git rev-parse HEAD)
-          echo "Preflight commit : $PREFLIGHT_COMMIT"
-          echo "Checked out      : $head"
-          if [ "$head" != "$PREFLIGHT_COMMIT" ]; then
-            echo "::error::The tag moved after preflight — refusing to build a different commit."
-            exit 1
-          fi
-
-      - name: Setup Node.js
-        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7
-        with:
-          node-version: 22
-
-      - name: Setup Bun
-        uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2
-        with:
-          bun-version-file: package.json
-
-      - name: Install Frontend Dependencies
-        run: bun install --frozen-lockfile --ignore-scripts
-
-      - name: Build The Frontend Once
-        run: bun run build
-
-      # One tar, not a directory upload: both compiles then check the same
-      # bytes against one digest, and an artifact upload skips dotfiles.
-      - name: Stage The Frontend
-        id: stage
-        run: |
-          set -euo pipefail
-          test -f dist/index.html
-          mkdir -p "$RUNNER_TEMP/frontend"
-          COPYFILE_DISABLE=1 tar -cf "$RUNNER_TEMP/frontend/dist.tar" dist
-          sha=$(shasum -a 256 "$RUNNER_TEMP/frontend/dist.tar" | cut -d" " -f1)
-          echo "sha256=$sha" >> "$GITHUB_OUTPUT"
-          echo "dist.tar: sha256 $sha, $(find dist -type f | wc -l | tr -d " ") files"
-
-      - name: Upload The Frontend
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
-        with:
-          name: macos-frontend-dist
-          path: ${{ runner.temp }}/frontend/dist.tar
-          if-no-files-found: error
-          retention-days: 7
-
+  # Cold single-CGU builds on `macos-latest` reached 116.6 minutes in probe run
+  # 47675613703. Raising `CARGO_PROFILE_RELEASE_CODEGEN_UNITS=16` on macOS keeps
+  # `lto = "thin"` (verified by `scripts/check-ptyd-release.mjs` in
+  # `macos-bundle`) while unlocking parallel codegen (~44% faster based on the
+  # 2026-12-06 Cargo.toml measurement: 78m at 16 CGUs vs 139m at 1 CGU).
+  # `timeout-minutes: 210` leaves >= 80% headroom even over the 116.6m baseline.
   macos-arch:
     name: Compile macOS (${{ matrix.triple }})
     permissions:
       contents: read
-    needs: [preflight, macos-frontend]
+    needs: [preflight, provenance, frontend]
     strategy:
       fail-fast: false
       matrix:
         triple: [aarch64-apple-darwin, x86_64-apple-darwin]
     runs-on: macos-latest
-    # Cold, with the release profile's single codegen unit. The slowest of the
-    # four compile jobs in the two probe runs took 116.6 minutes; 150 is 29% above
-    # it. A ceiling, not a target.
-    timeout-minutes: 150
+    # >= 80% headroom over the 116.6m single-CGU cold baseline, plus parallel
+    # codegen-units=16 below to reduce actual compile duration.
+    timeout-minutes: 210
     steps:
-      # By tag, then compared with the commit preflight identified: see the
-      # tests job for why the commit output is not checked out directly.
+      # By tag, then compared with the commit preflight identified: see
+      # provenance for why the commit output is not checked out directly.
       - name: Checkout Release Tag
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
@@ -695,15 +545,15 @@ jobs:
       - name: Download The Frontend
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
-          name: macos-frontend-dist
+          name: frontend-dist
           path: ${{ runner.temp }}/frontend
 
       - name: Unpack The Frontend
         env:
-          DIST_SHA256: ${{ needs.macos-frontend.outputs.dist_sha256 }}
+          DIST_SHA256: ${{ needs.frontend.outputs.dist_sha256 }}
         run: |
           set -euo pipefail
-          got=$(shasum -a 256 "$RUNNER_TEMP/frontend/dist.tar" | cut -d" " -f1)
+          got=$(node -e 'const fs=require("node:fs"),c=require("node:crypto");console.log(c.createHash("sha256").update(fs.readFileSync(process.argv[1])).digest("hex"))' "$RUNNER_TEMP/frontend/dist.tar")
           echo "Frontend job : $DIST_SHA256"
           echo "Downloaded   : $got"
           if [ -z "$DIST_SHA256" ] || [ "$got" != "$DIST_SHA256" ]; then
@@ -714,8 +564,9 @@ jobs:
             echo "::error::dist/ already exists in a fresh checkout."
             exit 1
           fi
-          tar -xf "$RUNNER_TEMP/frontend/dist.tar"
-          find dist -type f -print0 | LC_ALL=C sort -z | xargs -0 shasum -a 256 > "$RUNNER_TEMP/dist.before"
+          tar -xf - < "$RUNNER_TEMP/frontend/dist.tar"
+          test -f dist/index.html
+          node -e 'const fs=require("node:fs"),p=require("node:path"),c=require("node:crypto");const walk=d=>fs.readdirSync(d,{withFileTypes:true}).flatMap(e=>e.isDirectory()?walk(p.join(d,e.name)):e.isFile()?[p.join(d,e.name)]:[]);const lines=walk("dist").map(f=>`${c.createHash("sha256").update(fs.readFileSync(f)).digest("hex")}  ${f.split(p.sep).join("/")}`).sort();fs.writeFileSync(process.argv[1],lines.join("\n")+"\n","utf8");' "$RUNNER_TEMP/dist.before"
           echo "dist: $(wc -l < "$RUNNER_TEMP/dist.before" | tr -d " ") files"
 
       # `bun tauri` is the package.json tauri script (scripts/tauri.mjs), as in
@@ -723,9 +574,13 @@ jobs:
       # patch turns off beforeBuildCommand (`bun run build`), so the frontend
       # unpacked above is the one embedded; without a dist/ the CLI refuses to
       # build at all. `--` hands `--locked` to cargo.
+      # Parallel codegen (`CARGO_PROFILE_RELEASE_CODEGEN_UNITS=16`) accelerates
+      # cold macOS builds while preserving `lto = "thin"` and `waylode-ptyd`
+      # symbol checks in `macos-bundle`.
       - name: Compile Every Binary For This Architecture
         env:
           TRIPLE: ${{ matrix.triple }}
+          CARGO_PROFILE_RELEASE_CODEGEN_UNITS: "16"
         run: |
           set -euo pipefail
           bun tauri build --target "$TRIPLE" --no-bundle --config '{"build":{"beforeBuildCommand":""}}' -- --locked
@@ -733,7 +588,7 @@ jobs:
       - name: Confirm The Build Did Not Rebuild The Frontend
         run: |
           set -euo pipefail
-          find dist -type f -print0 | LC_ALL=C sort -z | xargs -0 shasum -a 256 > "$RUNNER_TEMP/dist.after"
+          node -e 'const fs=require("node:fs"),p=require("node:path"),c=require("node:crypto");const walk=d=>fs.readdirSync(d,{withFileTypes:true}).flatMap(e=>e.isDirectory()?walk(p.join(d,e.name)):e.isFile()?[p.join(d,e.name)]:[]);const lines=walk("dist").map(f=>`${c.createHash("sha256").update(fs.readFileSync(f)).digest("hex")}  ${f.split(p.sep).join("/")}`).sort();fs.writeFileSync(process.argv[1],lines.join("\n")+"\n","utf8");' "$RUNNER_TEMP/dist.after"
           if ! cmp -s "$RUNNER_TEMP/dist.before" "$RUNNER_TEMP/dist.after"; then
             echo "::error::dist/ changed during the compile: this architecture embeds a frontend of its own."
             diff "$RUNNER_TEMP/dist.before" "$RUNNER_TEMP/dist.after" | head -20 || true
@@ -790,8 +645,8 @@ jobs:
     # 1.6 and 1.7 minutes in the two probe runs: nothing is compiled here.
     timeout-minutes: 30
     steps:
-      # By tag, then compared with the commit preflight identified: see the
-      # tests job for why the commit output is not checked out directly.
+      # By tag, then compared with the commit preflight identified: see
+      # provenance for why the commit output is not checked out directly.
       - name: Checkout Release Tag
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
@@ -910,7 +765,7 @@ jobs:
 
   publish:
     name: Publish Draft Installers
-    needs: [preflight, tests, prepare, release, macos-bundle]
+    needs: [preflight, provenance, prepare, release, macos-bundle]
     runs-on: ubuntu-latest
     timeout-minutes: 20
     # Holds contents: write solely to verify the prepared draft identity and
@@ -1012,7 +867,7 @@ jobs:
   # uploads on a rerun and never touches an installer.
   attest:
     name: Checksums & SBOMs
-    needs: [preflight, tests, prepare, release, publish]
+    needs: [preflight, provenance, prepare, release, publish]
     runs-on: ubuntu-latest
     timeout-minutes: 20
     permissions:
@@ -1084,7 +939,7 @@ jobs:
 
   verify:
     name: Verify Release Completeness
-    needs: [preflight, tests, prepare, release, macos-frontend, macos-arch, macos-bundle, publish, attest]
+    needs: [preflight, provenance, prepare, frontend, release, macos-arch, macos-bundle, publish, attest]
     # Runs even when a platform leg failed — that is precisely the case this
     # job exists to report. Without it, `fail-fast: false` produces a draft
     # release that looks finished while silently missing a platform.
@@ -1111,10 +966,10 @@ jobs:
         run: |
           set -euo pipefail
           echo "preflight job result: ${{ needs.preflight.result }}"
-          echo "tests job result: ${{ needs.tests.result }}"
+          echo "provenance job result: ${{ needs.provenance.result }}"
           echo "prepare job result: ${{ needs.prepare.result }}"
+          echo "frontend job result: ${{ needs.frontend.result }}"
           echo "release job aggregate result: ${{ needs.release.result }}"
-          echo "macOS frontend job result: ${{ needs.macos-frontend.result }}"
           echo "macOS compile jobs aggregate result: ${{ needs.macos-arch.result }}"
           echo "macOS bundle job result: ${{ needs.macos-bundle.result }}"
           echo "publish job result: ${{ needs.publish.result }}"
@@ -1123,20 +978,24 @@ jobs:
             echo "::error::Pre-flight checks concluded ${{ needs.preflight.result }}. No release was built for $RELEASE_TAG — do not publish it."
             exit 1
           fi
-          if [ "${{ needs.tests.result }}" != "success" ]; then
-            echo "::error::Pre-flight tests concluded ${{ needs.tests.result }}. This run uploaded nothing for $RELEASE_TAG — do not publish it."
+          if [ "${{ needs.provenance.result }}" != "success" ]; then
+            echo "::error::CI & E2E provenance checks concluded ${{ needs.provenance.result }}. This run built nothing for $RELEASE_TAG — do not publish it."
             exit 1
           fi
           if [ "${{ needs.prepare.result }}" != "success" ]; then
             echo "::error::Prepare step concluded ${{ needs.prepare.result }} (CI provenance or draft creation failed). The draft release for $RELEASE_TAG is INCOMPLETE — do not publish it."
             exit 1
           fi
+          if [ "${{ needs.frontend.result }}" != "success" ]; then
+            echo "::error::Shared frontend build concluded ${{ needs.frontend.result }}. The draft release for $RELEASE_TAG is INCOMPLETE — do not publish it."
+            exit 1
+          fi
           if [ "${{ needs.release.result }}" != "success" ]; then
             echo "::error::At least one platform failed to build or stage. The draft release for $RELEASE_TAG is INCOMPLETE — do not publish it."
             exit 1
           fi
-          if [ "${{ needs.macos-frontend.result }}" != "success" ] || [ "${{ needs.macos-arch.result }}" != "success" ] || [ "${{ needs.macos-bundle.result }}" != "success" ]; then
-            echo "::error::The macOS build did not finish (frontend ${{ needs.macos-frontend.result }}, compile ${{ needs.macos-arch.result }}, bundle ${{ needs.macos-bundle.result }}). The draft release for $RELEASE_TAG is INCOMPLETE — do not publish it."
+          if [ "${{ needs.macos-arch.result }}" != "success" ] || [ "${{ needs.macos-bundle.result }}" != "success" ]; then
+            echo "::error::The macOS build did not finish (compile ${{ needs.macos-arch.result }}, bundle ${{ needs.macos-bundle.result }}). The draft release for $RELEASE_TAG is INCOMPLETE — do not publish it."
             exit 1
           fi
           if [ "${{ needs.publish.result }}" != "success" ]; then

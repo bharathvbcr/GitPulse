@@ -756,6 +756,38 @@ export const RELEASE_GATE_ALLOWLIST = [
     reason:
       "Selects the Linux leg of the two-leg ARM matrix with startsWith(matrix.platform, 'ubuntu-'), a platform selector in a different spelling from the `==` form the rule accepts. The job itself is dispatch-only.",
   },
+  {
+    workflow: "e2e-desktop.yml",
+    job: "e2e-linux",
+    step: "Publish Linux E2E Summary",
+    key: "if",
+    reason:
+      "Uses `if: always()` solely to write the step summary after the Linux E2E steps finish, including on failure; it never skips a test gate or masks a failing job.",
+  },
+  {
+    workflow: "e2e-desktop.yml",
+    job: "e2e-linux",
+    step: "Upload Linux E2E Screenshots And Summaries",
+    key: "if",
+    reason:
+      "Uses `if: always()` solely to upload Linux E2E diagnostic screenshots and summaries even when a test step fails; it never skips a test gate or masks a failing job.",
+  },
+  {
+    workflow: "e2e-desktop.yml",
+    job: "e2e-windows",
+    step: "Publish Windows E2E Summary",
+    key: "if",
+    reason:
+      "Uses `if: always()` solely to write the step summary after the Windows E2E steps finish, including on failure; it never skips a test gate or masks a failing job.",
+  },
+  {
+    workflow: "e2e-desktop.yml",
+    job: "e2e-windows",
+    step: "Upload Windows E2E Screenshots And Summaries",
+    key: "if",
+    reason:
+      "Uses `if: always()` solely to upload Windows E2E diagnostic screenshots and summaries even when a test step fails; it never skips a test gate or masks a failing job.",
+  },
 ];
 
 const ALLOW_KEYS = new Set(["if", "continue-on-error", "needs", "matrix.exclude", "uses"]);
@@ -794,10 +826,23 @@ export function trustedWorkflowNames(source) {
       }),
     );
   }
+  const requiredMapMatch = /\bREQUIRED_WORKFLOW_JOBS\s*=\s*(?:Object\.freeze\(\s*)?\{([\s\S]*?)\n\}\)?\s*;/.exec(code);
+  /** @type {string[] | null} */
+  let requiredMapKeys = null;
+  if (requiredMapMatch) {
+    const keys = [...requiredMapMatch[1].matchAll(/^\s*(["'])([^"']+)\1\s*:/gm)].map((m) => checked(m[2]));
+    if (keys.length > 0) requiredMapKeys = keys;
+  }
+  for (const _match of code.matchAll(/for\s*\(\s*const\s+([A-Za-z_$][\w$]*)\s+of\s+Object\.keys\(\s*REQUIRED_WORKFLOW_JOBS\s*\)\s*\)\s*requireSuccessfulPushRun\(\s*\1\s*\)/g)) {
+    if (!requiredMapKeys) {
+      throw new Error("a requireSuccessfulPushRun call site iterates Object.keys(REQUIRED_WORKFLOW_JOBS), but REQUIRED_WORKFLOW_JOBS keys could not be read");
+    }
+    sites.push([...requiredMapKeys]);
+  }
   for (const match of code.matchAll(/(?<!function\s)\brequireSuccessfulPushRun\(\s*(["'])([^"']+)\1\s*\)/g)) sites.push([checked(match[2])]);
   if (mentions - definitions === 0) throw new Error("no call site of requireSuccessfulPushRun was found");
   if (sites.length !== mentions - definitions) {
-    throw new Error("a requireSuccessfulPushRun call site could not be read: it must be a literal call or a `for (const w of [\"a.yml\", ...])` loop");
+    throw new Error("a requireSuccessfulPushRun call site could not be read: it must be a literal call, a `for (const w of [\"a.yml\", ...])` loop, or `for (const w of Object.keys(REQUIRED_WORKFLOW_JOBS))`");
   }
   return { workflows: [...new Set(sites.flat())].sort(), sites };
 }
