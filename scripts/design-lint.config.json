@@ -63,16 +63,6 @@
     },
     {
       "rule": 3,
-      "file": "src/lib/components/RepoLogo.svelte",
-      "reason": "Repository initials sit over fixed saturated TAB_COLOR_INK tile backgrounds that require fixed white text in both themes."
-    },
-    {
-      "rule": 3,
-      "file": "src/lib/components/RepoLogoChoices.svelte",
-      "reason": "Repository initials choice swatch sits over fixed saturated TAB_COLOR_INK backgrounds that require fixed white text in both themes."
-    },
-    {
-      "rule": 3,
       "file": "src/lib/components/CommitRow.svelte",
       "reason": "AuthorAvatar initials sit over deterministic saturated avatar colors that require fixed white text in both themes."
     },

@@ -1050,8 +1050,6 @@ describe("the committed gate config", () => {
       "20:src/lib/components/NativeNotificationBridgeView.svelte",
       "3:src/lib/components/WallpaperSettings.svelte",
       "3:src/lib/components/Toggle.svelte",
-      "3:src/lib/components/RepoLogo.svelte",
-      "3:src/lib/components/RepoLogoChoices.svelte",
       "3:src/lib/components/CommitRow.svelte",
       "3:src/lib/components/CommitDetails.svelte",
       "3:src/lib/components/GraphNodeTooltip.svelte",
