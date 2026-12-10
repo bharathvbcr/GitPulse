@@ -3018,7 +3018,7 @@ pub struct PullRequestReviewThread {
     pub line: Option<u32>,
     pub original_line: Option<u32>,
     /// `"LEFT"` or `"RIGHT"`.
-    pub side: String,
+    pub side: PrReviewCommentSide,
     pub is_resolved: bool,
     pub is_outdated: bool,
     pub comments: Vec<PullRequestReviewComment>,
@@ -3184,8 +3184,8 @@ pub fn parse_pr_review_threads(
             continue;
         }
         let side = match node.diff_side.as_deref() {
-            Some("LEFT") => "LEFT".to_string(),
-            _ => "RIGHT".to_string(),
+            Some("LEFT") => PrReviewCommentSide::Left,
+            _ => PrReviewCommentSide::Right,
         };
         let comments = node
             .comments
@@ -5072,7 +5072,7 @@ mod tests {
         assert_eq!(parsed.threads.len(), 2);
         assert_eq!(parsed.threads[0].id, "PRRT_kwDOAA1");
         assert_eq!(parsed.threads[0].line, Some(87));
-        assert_eq!(parsed.threads[0].side, "RIGHT");
+        assert_eq!(parsed.threads[0].side, PrReviewCommentSide::Right);
         assert!(!parsed.threads[0].is_resolved);
         assert!(!parsed.threads[0].is_outdated);
         assert_eq!(parsed.threads[0].comments[0].author, "alexchen");
@@ -5081,7 +5081,7 @@ mod tests {
         assert_eq!(parsed.threads[1].id, "PRRT_kwDOAA2");
         assert_eq!(parsed.threads[1].line, None);
         assert_eq!(parsed.threads[1].original_line, Some(42));
-        assert_eq!(parsed.threads[1].side, "LEFT");
+        assert_eq!(parsed.threads[1].side, PrReviewCommentSide::Left);
         assert!(parsed.threads[1].is_resolved);
         assert!(parsed.threads[1].is_outdated);
         assert_eq!(parsed.threads[1].comments[0].author, "ghost");
