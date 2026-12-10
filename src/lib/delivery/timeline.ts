@@ -118,6 +118,7 @@ export function displayText(value: unknown): string {
   // Every Unicode line terminator, written as code-point escapes: U+2028 and
   // U+2029 are themselves line terminators in JavaScript source, so a literal
   // one inside this regex would end the literal and not compile.
+  // eslint-disable-next-line no-control-regex -- intentional control character matching
   const flattened = value.replace(/[\u000A\u000D\u2028\u2029]+/g, " ").trim();
   if (flattened.length <= MAX_LABEL_CHARS) return flattened;
   // Slice by code point, not by UTF-16 unit: cutting mid-surrogate produces a

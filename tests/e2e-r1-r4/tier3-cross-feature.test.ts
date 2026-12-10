@@ -60,7 +60,7 @@ import {
 } from "./helpers/fixtures";
 
 const LOGO_TRUNK_FRAGMENT = "M23.8 9.0A10.5";
-const RETIRED_LOGO_SHA256S = new Set([
+const _RETIRED_LOGO_SHA256S = new Set([
   "eb41940073257e695b51f513061f56446da9b4fdf995a6aa06d41387ea7e6ea1",
   "1cf0341b1cc7b556701b5bfb17c3ed02b2eba2e87863928b4de8e1cc7225fd3b",
 ]);

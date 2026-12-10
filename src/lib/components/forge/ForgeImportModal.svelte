@@ -178,6 +178,7 @@
   }
 
   function toggleTaskSelection(id: string) {
+    // eslint-disable-next-line svelte/prefer-svelte-reactivity -- local or immutable-clone collection
     const next = new Set(selectedIds);
     if (next.has(id)) next.delete(id);
     else next.add(id);

@@ -54,7 +54,7 @@ describe("background work shares one foreground rule", () => {
 
   it("live task surfaces pause on a hidden window through the loader's one rule, not on lost focus", () => {
     const liveLoader = read("workbench/liveLoader.ts");
-    expect(liveLoader).toMatch(/export function liveOnScreen\(\): boolean \{\n  return !readHiddenDocument\(\);/);
+    expect(liveLoader).toMatch(/export function liveOnScreen\(\): boolean \{\n {2}return !readHiddenDocument\(\);/);
     expect(liveLoader).toContain("const visible = liveOnScreen();");
     // Focus only decides whether a foreground event re-reads (`createLiveReturn`), never whether a surface runs.
     expect(liveLoader).toContain("if (returned(visible)) schedule();");

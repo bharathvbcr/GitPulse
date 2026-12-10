@@ -6,6 +6,7 @@ import { lookupGroupColor, type GroupColor, type TabColor } from "./tabColors";
 export const MAX_GROUP_NAME_LENGTH = 40;
 export const MAX_COLLAPSED_GROUPS = 64;
 
+// eslint-disable-next-line no-control-regex -- intentional control character matching
 const CONTROL_CHARS = /[\u0000-\u001F\u007F]/;
 
 /**

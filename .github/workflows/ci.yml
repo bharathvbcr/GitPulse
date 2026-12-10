@@ -125,6 +125,18 @@ jobs:
         if: ${{ !cancelled() }}
         run: bun run check:brand-assets
 
+      - name: Design Gate
+        if: ${{ !cancelled() }}
+        run: bun run design:gate
+
+      - name: Frontend Lint
+        if: ${{ !cancelled() }}
+        run: bun run lint
+
+      - name: Frontend Format Check
+        if: ${{ !cancelled() }}
+        run: bun run format:check
+
       - name: Frontend Svelte Check
         if: ${{ !cancelled() }}
         # V8 sizes its default heap from physical memory: ~4 GB on the Linux
@@ -186,6 +198,8 @@ jobs:
         run: |
           bun install --frozen-lockfile --cwd packages/waylode-core
           bun --cwd packages/waylode-core typecheck
+          bun --cwd packages/waylode-core lint
+          bun --cwd packages/waylode-core format:check
           bun --cwd packages/waylode-core test
 
       - name: Mobile App Typecheck & Tests (apps/mobile)
@@ -194,6 +208,8 @@ jobs:
         run: |
           bun install --frozen-lockfile --cwd apps/mobile
           bun --cwd apps/mobile typecheck
+          bun --cwd apps/mobile lint
+          bun --cwd apps/mobile format:check
           bun --cwd apps/mobile test
 
       # tier1-feature-coverage.test.ts invokes Cargo and assumes sibling local

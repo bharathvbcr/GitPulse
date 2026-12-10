@@ -4,6 +4,7 @@ export interface PathIdentityOptions {
   caseInsensitive: boolean;
 }
 
+// eslint-disable-next-line no-control-regex -- intentional control character matching
 const CONTROL = /[\u0000-\u001F\u007F]/;
 
 export function isCaseInsensitiveFs(): boolean {

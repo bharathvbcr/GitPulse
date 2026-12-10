@@ -73,6 +73,7 @@ export function formatRunSummary(res: TerminalRunResult): string {
 }
 
 const MAX_SUMMARY_CHARS = 400;
+// eslint-disable-next-line no-control-regex -- intentional control character matching
 const ANSI_ESCAPE = /\u001b\[[0-9;?]*[ -/]*[@-~]/g;
 
 function lines(text: string): string[] {

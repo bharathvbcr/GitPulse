@@ -94,7 +94,7 @@ export function shardProblems(ci: string, nextest: string): string[] {
   }
 
   // The completeness job never skips on its own: a skipped job reads as a pass to release-state.mjs.
-  if (/^    if:/m.test(complete)) problems.push("rust-test-complete has a job-level `if`, which can skip it and leave the run green");
+  if (/^ {4}if:/m.test(complete)) problems.push("rust-test-complete has a job-level `if`, which can skip it and leave the run green");
 
   // A `--no-run` line only builds, so it has no test threads to bound.
   for (const line of ci.split("\n").filter((l) => /\bcargo test --manifest-path src-tauri\/Cargo\.toml --locked/.test(l) && !/--no-run\b/.test(l))) {
@@ -115,7 +115,7 @@ export function shardProblems(ci: string, nextest: string): string[] {
   if (!/name: nextest-archive-macos\n\s+path: nextest-archive-macos\.tar\.zst\n\s+if-no-files-found: error/.test(macBuild)) {
     problems.push("rust-build-macos: does not upload nextest-archive-macos, failing when there is nothing to upload");
   }
-  if (!/\n    needs: rust-build-macos\n/.test(macShards)) problems.push("rust-test-macos: does not need rust-build-macos, so a shard can start before the suite is built");
+  if (!/\n {4}needs: rust-build-macos\n/.test(macShards)) problems.push("rust-test-macos: does not need rust-build-macos, so a shard can start before the suite is built");
   if (!/name: nextest-archive-macos\n/.test(macShards)) problems.push("rust-test-macos: does not download nextest-archive-macos");
   const macRunLine = macShards.split("\n").find((line) => /\bcargo nextest run\b/.test(line)) ?? "";
   if (!/--archive-file nextest-archive-macos\.tar\.zst --extract-to src-tauri\b/.test(macRunLine)) {
@@ -124,7 +124,7 @@ export function shardProblems(ci: string, nextest: string): string[] {
   if (/Swatinem\/rust-cache|\bcargo (test|build)\b/.test(macShards)) problems.push("rust-test-macos: a shard builds or restores a Rust cache, though it runs a prebuilt suite");
   // The build job is the one macOS job still building the whole suite; it keeps room past
   // the shards' 120 minutes in case a slow runner slows the stepwise build too.
-  const buildLimit = Number(/\n    timeout-minutes: (\d+)\n/.exec(macBuild)?.[1]);
+  const buildLimit = Number(/\n {4}timeout-minutes: (\d+)\n/.exec(macBuild)?.[1]);
   if (!(buildLimit > 120)) problems.push(`rust-build-macos: timeout-minutes is ${buildLimit}, no more than the 120 the one-shot shard builds ran out of`);
   const pin = (text: string) => /tool: cargo-nextest@(\d+\.\d+\.\d+)/.exec(text)?.[1];
   if (!pin(macBuild) || pin(macBuild) !== pin(macShards)) problems.push("rust-build-macos and rust-test-macos pin different cargo-nextest versions");
@@ -312,7 +312,7 @@ describe("ci shards contract", () => {
       has(broken(", rust-test-windows-extras", ""), "does not need both rust-test-windows and rust-test-windows-extras");
     });
     it("a macOS build that builds the lib and its test harness together", () => {
-      has(broken(/\n      - name: Build the library's unit tests first\n        run: [^\n]*\n/, "\n"), "no step builds the library's unit tests");
+      has(broken(/\n {6}- name: Build the library's unit tests first\n {8}run: [^\n]*\n/, "\n"), "no step builds the library's unit tests");
     });
     it("a pre-build that runs tests instead of only building", () => {
       has(broken("--locked --lib --no-run", "--locked --lib"), "lost `--test-threads=1`");

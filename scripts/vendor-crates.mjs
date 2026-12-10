@@ -544,7 +544,7 @@ export function resolveManifest(text, workspace) {
     const value = rawValue.trim();
 
     // `version.workspace = true` and friends.
-    const dotted = /^([A-Za-z0-9_\-]+)\.workspace$/.exec(key);
+    const dotted = /^([A-Za-z0-9_-]+)\.workspace$/.exec(key);
     if (dotted && value === "true") {
       const name = dotted[1];
       if (section === "package" && PACKAGE_KEYS.includes(name)) {

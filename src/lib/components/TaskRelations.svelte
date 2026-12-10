@@ -143,6 +143,7 @@
   );
 
   /** Ids already asked for, so a lookup in flight is not asked for again. Not state: nothing renders it. */
+  // eslint-disable-next-line svelte/prefer-svelte-reactivity -- local or immutable-clone collection
   const requested = new Set<string>();
   function name(id: string, title: string | null) {
     titles = { ...titles, [id]: title };
@@ -259,6 +260,7 @@
   }
 
   function mergeUniqueSubtasks(existing: readonly TaskCard[], added: readonly TaskCard[]): TaskCard[] {
+    // eslint-disable-next-line svelte/prefer-svelte-reactivity -- local or immutable-clone collection
     const byId = new Map<string, TaskCard>();
     for (const item of existing) byId.set(item.id, item);
     for (const item of added) byId.set(item.id, item);

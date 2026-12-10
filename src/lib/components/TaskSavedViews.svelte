@@ -36,7 +36,7 @@
   const views = $derived(boardPrefs($interfaceStore.taskBoards, board).views);
   const showing = $derived(views.find((view) => sameSnapshot(view, current)) ?? null);
   // A different board's draft name and message must not carry over.
-  $effect(() => { board; name = ""; message = ""; failed = false; });
+  $effect(() => { void board; name = ""; message = ""; failed = false; });
 
   let toggleEl: HTMLButtonElement | undefined = $state();
 

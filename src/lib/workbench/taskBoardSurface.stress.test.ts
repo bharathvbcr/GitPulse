@@ -86,6 +86,7 @@ describe("quick add under hostile input", () => {
   });
 
   it("produces a draft that is safe to send, or no draft at all", () => {
+    // eslint-disable-next-line no-control-regex -- intentional control character matching
     const control = /[\u0000-\u001f\u007f]/;
     for (const input of HOSTILE) {
       const parsed = parseQuickAdd(input, { repositories: [{ id: "r1", name: "GitPulse" }] });

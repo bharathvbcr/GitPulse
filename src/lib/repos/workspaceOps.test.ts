@@ -73,7 +73,7 @@ describe("runAcrossRepos", () => {
 
   it("never rejects, whatever the task throws", async () => {
     const report = await runAcrossRepos(targets(3), async () => {
-      // eslint-disable-next-line no-throw-literal
+       
       throw "a bare string";
     });
     expect(report.failed).toBe(3);

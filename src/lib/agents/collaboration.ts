@@ -322,6 +322,7 @@ export function buildInboxHandoffPrompt(
     `Coordinate progress and post updates on GitPulse inbox thread "${thread.thread_key}".`
   );
 
+  // eslint-disable-next-line no-control-regex -- intentional control character matching
   const joined = lines.join("\n").replace(/\u0000/g, "").trim();
   const encoder = new TextEncoder();
   if (encoder.encode(joined).length <= MAX_HANDOFF_PROMPT_BYTES) {

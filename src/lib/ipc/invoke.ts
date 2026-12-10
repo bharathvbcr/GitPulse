@@ -255,7 +255,8 @@ class Waiters extends Set<Interest> {
 
   /** The set that owns the request this one stands for. */
   private owner(): Waiters {
-    let at: Waiters = this;
+    let at: Waiters | null = this.into;
+    if (!at) return this;
     while (at.into) at = at.into;
     return at;
   }

@@ -49,6 +49,7 @@
   let errors = $state<Partial<Record<LauncherKind, string>>>({});
   let loaded = false;
   /** Launchers whose settings-only catalog was already read this mount. */
+  // eslint-disable-next-line svelte/prefer-svelte-reactivity -- local or immutable-clone collection
   const autoLoaded = new Set<LauncherKind>();
 
   const view = $derived($agentDefaultsStore);

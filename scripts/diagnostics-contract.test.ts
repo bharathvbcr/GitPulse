@@ -106,7 +106,7 @@ describe("the panic hook can actually record", () => {
   });
 
   it("keeps write_entry writing to the durable sink", () => {
-    const writeEntry = /fn write_entry\([\s\S]*?\n    }/.exec(production(LOGGING));
+    const writeEntry = /fn write_entry\([\s\S]*?\n {4}}/.exec(production(LOGGING));
     expect(writeEntry, "write_entry must be findable").toBeTruthy();
     expect(writeEntry?.[0], "entries must reach the file, not only the ring").toMatch(
       /sink\.write_line\(/,

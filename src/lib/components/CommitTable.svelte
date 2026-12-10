@@ -704,8 +704,8 @@
   }
 
   $effect(() => {
-    graphViewportWidth;
-    graphContentWidth;
+    void graphViewportWidth;
+    void graphContentWidth;
     const viewport = graphViewport;
     if (!viewport) return;
     // `graphViewport` is $state holding a DOM node. Svelte 5 proxies that
@@ -724,23 +724,23 @@
 
   const selectedCommitId = $derived($repoStore.selectedCommitId);
   $effect(() => {
-    filteredRows;
-    startIndex;
-    endIndex;
-    containerHeight;
-    graphContentWidth;
-    graphViewportWidth;
-    selectedCommitId;
-    currentId;
+    void filteredRows;
+    void startIndex;
+    void endIndex;
+    void containerHeight;
+    void graphContentWidth;
+    void graphViewportWidth;
+    void selectedCommitId;
+    void currentId;
     // The canvas ring must not wait on the async diff round-trip: selecting
     // updates graphStore synchronously, repoStore's selectedCommitId only after
     // the diff resolves (or never, when it fails). Both are dependencies.
-    $graphStore.selectedCommit;
-    $graphStore.headId;
-    $densityStore;
-    $interfaceStore.density;
-    $interfaceStore.showGraphAvatars;
-    $interfaceStore.graphWidthMode;
+    void $graphStore.selectedCommit;
+    void $graphStore.headId;
+    void $densityStore;
+    void $interfaceStore.density;
+    void $interfaceStore.showGraphAvatars;
+    void $interfaceStore.graphWidthMode;
     renderer.setGlobalDensity($interfaceStore.density);
     // Density flips change the gutter width and can shift layout around it;
     // the cached pointer rects must not survive the shift or hit-testing
@@ -838,8 +838,8 @@
   // throw away every cached graph tile on a dock resize or a surface switch.
   const graphAccent = $derived($interfaceStore.accent);
   $effect(() => {
-    $themeStore;
-    graphAccent;
+    void $themeStore;
+    void graphAccent;
     cachedTheme = null;
     gutterRect = null;
     rootRect = null;
@@ -854,8 +854,8 @@
   // preference write and throw away every cached graph tile.
   const showGithubAvatars = $derived($interfaceStore.showGithubAvatars);
   $effect(() => {
-    $githubAvatarsVersion;
-    showGithubAvatars;
+    void $githubAvatarsVersion;
+    void showGithubAvatars;
     graphCache.invalidate();
     schedulePaint();
   });

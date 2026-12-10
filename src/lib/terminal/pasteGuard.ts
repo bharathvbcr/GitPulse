@@ -16,6 +16,7 @@ export const PASTE_START = "\x1b[200~";
 export const PASTE_END = "\x1b[201~";
 
 /** C0 controls and DEL, minus tab and the line endings a paste legitimately carries. */
+// eslint-disable-next-line no-control-regex -- intentional control character matching
 const CONTROL = /[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]/g;
 
 export interface PastePlan {

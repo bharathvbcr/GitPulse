@@ -1043,7 +1043,7 @@
         aria-label="Path to the open file"
       >
         <div class="flex items-center gap-0.5 min-w-max py-0.5">
-        {#each pathSegments as seg, idx}
+        {#each pathSegments as seg, idx (idx)}
           {#if idx > 0}
             <ChevronRight size={10} class="shrink-0 text-faint" aria-hidden="true" />
           {/if}

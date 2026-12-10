@@ -143,7 +143,7 @@
             {@render row(r.item, r.index)}
           {/each}
         {:else}
-          {#each { length: win.end - win.start } as _, i}
+          {#each { length: win.end - win.start } as _, i (i)}
             {@render row(items?.[win.start + i], win.start + i)}
           {/each}
         {/if}
@@ -154,7 +154,7 @@
          browser does the layout. Scroll binding still works, so split panes
          stay in lockstep. -->
     <div class={contentWidth ? "w-max min-w-full" : "contents"}>
-      {#each { length: total } as _, i}
+      {#each { length: total } as _, i (i)}
         {@render row(items?.[i], i)}
       {/each}
     </div>

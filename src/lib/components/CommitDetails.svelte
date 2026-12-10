@@ -597,7 +597,7 @@
               <div class="text-micro text-textMuted">
                 <span class="font-mono">{explanation.model}</span> · {explanation.context_source}
               </div>
-              {#each explanation.warnings as warning}
+              {#each explanation.warnings as warning, _i (_i)}
                 <div class="text-micro text-warn flex items-start gap-1">
                   <AlertTriangle size={11} class="mt-px shrink-0" />
                   <span>{warning}</span>

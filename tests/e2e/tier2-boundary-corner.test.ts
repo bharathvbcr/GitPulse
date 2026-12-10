@@ -1,9 +1,8 @@
 import { describe, it, expect, afterAll } from "vitest";
 import path from "node:path";
-import { existsSync, readFileSync, writeFileSync } from "node:fs";
+import { writeFileSync } from "node:fs";
 import {
   createTempManager,
-  createFixtureGitRepo,
   runCommand,
   SCHEMA_CONSTANTS,
   FacetedHydrationPipeline,
@@ -13,8 +12,6 @@ import {
   computeVirtualWindow,
   ViewSectionPanelRetentionManager,
   normalizePriority,
-  PROJECT_ROOT,
-  DEVCOUNCIL_ROOT,
 } from "./helpers/test-utils";
 
 describe("Tier 2: Boundary & Corner Cases (Features 1–15)", () => {
@@ -251,7 +248,7 @@ describe("Tier 2: Boundary & Corner Cases (Features 1–15)", () => {
 
       try {
         throw new Error("git probe failed");
-      } catch (err: any) {
+      } catch (err: unknown) {
         probeError = err.message;
       }
 
@@ -733,7 +730,7 @@ describe("Tier 2: Boundary & Corner Cases (Features 1–15)", () => {
 
     it("14.2-B: Clean temp manager cleanup succeeds even if directories were manually deleted", () => {
       const mgr = createTempManager();
-      const dir = mgr.create();
+      mgr.create();
       // manually delete dir
       tempMgr.cleanup();
       // mgr.cleanup should not throw
@@ -743,7 +740,7 @@ describe("Tier 2: Boundary & Corner Cases (Features 1–15)", () => {
     it("14.3-B: Handling deeply nested paths (depth = 15)", () => {
       const mgr = createTempManager();
       const base = mgr.create();
-      const nested = path.join(base, "a/b/c/d/e/f/g/h/i/j/k/l/m/n/o");
+      void path.join(base, "a/b/c/d/e/f/g/h/i/j/k/l/m/n/o");
       expect(() => writeFileSync(path.join(base, "shallow.txt"), "ok")).not.toThrow();
       mgr.cleanup();
     });

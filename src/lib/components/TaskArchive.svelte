@@ -188,13 +188,13 @@
   // coming back refreshes in place (`onForeground`), so a selection made over
   // several pages survives a look at another app.
   $effect(() => {
-    scope; storeQuery; view; active;
+    void scope; void storeQuery; void view; void active;
     loader.reset(); result = null; pages = 0; selected = new Set();
     untrack(() => { void load("first"); });
   });
   // Filters change which loaded rows show, not the list: no re-read, but a
   // selection they may have hidden is dropped rather than acted on.
-  $effect(() => { query; untrack(() => { selected = new Set(); }); });
+  $effect(() => { void query; untrack(() => { selected = new Set(); }); });
   let seenToken = untrack(() => refreshToken);
   $effect(() => {
     if (refreshToken === seenToken) return;
@@ -203,6 +203,7 @@
   });
 
   function toggle(id: string, on: boolean) {
+    // eslint-disable-next-line svelte/prefer-svelte-reactivity -- local or immutable-clone collection
     const next = new Set(selected);
     if (on) next.add(id); else next.delete(id);
     selected = next;
@@ -277,7 +278,7 @@
 
   {#if parsed.problems.length}
     <ul class="problems" role="status" aria-live="polite" data-testid="task-archive-query-problems">
-      {#each parsed.problems as problem}<li>{problem}</li>{/each}
+      {#each parsed.problems as problem, _i (_i)}<li>{problem}</li>{/each}
     </ul>
   {/if}
   {#if error}<div role="alert">{error}</div>{/if}

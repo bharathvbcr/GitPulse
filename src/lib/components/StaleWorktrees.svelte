@@ -107,7 +107,7 @@
     {#if staleReport}
       <p class="text-textSecondary" data-testid="stale-coverage">Examined {staleReport.examined} of {staleReport.listed} linked worktrees · idle threshold {staleReport.idle_days} days</p>
       {#if unexamined > 0}<p class="gp-notice" data-tone="warn">{unexamined} linked worktrees were not examined, so this list is not complete.</p>{/if}
-      {#each staleReport.issues as issue}<p class="gp-notice break-all" data-tone="warn">{issue}</p>{/each}
+      {#each staleReport.issues as issue, _i (_i)}<p class="gp-notice break-all" data-tone="warn">{issue}</p>{/each}
       {#if staleReport.worktrees.length === 0}
         <p class="text-textMuted">No linked worktrees were examined.</p>
       {:else}

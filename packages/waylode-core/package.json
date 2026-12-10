@@ -17,7 +17,11 @@
   },
   "scripts": {
     "test": "vitest run",
-    "typecheck": "tsc --noEmit"
+    "typecheck": "tsc --noEmit",
+    "lint": "node ../../node_modules/eslint/bin/eslint.js --config ../../eslint.config.mjs --max-warnings 0 .",
+    "lint:fix": "node ../../node_modules/eslint/bin/eslint.js --config ../../eslint.config.mjs --fix --max-warnings 0 .",
+    "format": "node ../../node_modules/prettier/bin/prettier.cjs --config ../../.prettierrc.json --ignore-path ../../.prettierignore --write .",
+    "format:check": "node ../../node_modules/prettier/bin/prettier.cjs --config ../../.prettierrc.json --ignore-path ../../.prettierignore --check ."
   },
   "devDependencies": {
     "typescript": "~6.0.3",

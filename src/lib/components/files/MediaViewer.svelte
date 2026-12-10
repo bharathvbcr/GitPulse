@@ -301,7 +301,7 @@
           <span class="flex-1">00 01 02 03 04 05 06 07  08 09 0A 0B 0C 0D 0E 0F</span>
           <span class="w-36">Decoded ASCII</span>
         </div>
-        {#each hexRows as r}
+        {#each hexRows as r, _i (_i)}
           <div class="flex items-center gap-4 hover:bg-surface/60 transition-colors min-w-max">
             <span class="w-20 text-accent font-semibold select-none">{r.offset}</span>
             <span class="flex-1 text-textPrimary/90 tracking-wider">

@@ -247,7 +247,7 @@
                 >
                   {#if tokens.length > 0}
                     <span class="inline-flex items-center gap-0.5">
-                      {#each tokens as tok}<span class="gp-keycap text-micro!">{tok}</span>{/each}
+                      {#each tokens as tok, _i (_i)}<span class="gp-keycap text-micro!">{tok}</span>{/each}
                     </span>
                   {:else if entry.boundChord}
                     <span>{entry.boundChord}</span>

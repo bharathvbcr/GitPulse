@@ -122,7 +122,7 @@ describe("the frontend reaches the tuning apply from one place", () => {
     expect(component.slice(component.lastIndexOf("<button", at), at)).toContain('data-testid="tuning-apply-confirm"');
     expect(component).not.toMatch(/onMount|setTimeout|setInterval/);
     // The one effect follows the scan; it cannot start, confirm or open an apply.
-    const effects = [...component.matchAll(/\$effect\(\(\) => \{([\s\S]*?)\n  \}\);/g)];
+    const effects = [...component.matchAll(/\$effect\(\(\) => \{([\s\S]*?)\n {2}\}\);/g)];
     expect(effects).toHaveLength(1);
     expect(effects[0][1].trim()).toBe("flow.syncInFlight(!!advice?.apply_in_flight);");
   });

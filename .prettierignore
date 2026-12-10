@@ -1,0 +1,51 @@
+# Dependencies and build outputs
+node_modules/
+dist/
+dist-ssr/
+build/
+coverage/
+.vite/
+.svelte-kit/
+.cache/
+
+# Native / non-JS workspaces
+src-tauri/
+crates/
+go/
+apps/mobile/android/
+apps/mobile/ios/
+apps/mobile/.expo/
+
+# Lockfiles and generated metadata
+bun.lock
+**/bun.lock
+package-lock.json
+pnpm-lock.yaml
+yarn.lock
+.gitpulse/
+.devcouncil/
+.agents/
+.claude/
+.claude-plugin/
+.devcontainer/
+
+# Non-target asset and documentation trees
+brand/
+contracts/
+docs/
+plugins/
+protocols/
+public/
+scripts/fixtures/
+specs/
+wiki/
+
+# Non-JS/TS/Svelte/JSON file types
+*.md
+*.yml
+*.yaml
+*.html
+*.css
+*.svg
+*.min.js
+*.min.css

@@ -1258,6 +1258,7 @@ async function runSmoke(opts) {
         if (process.platform === "win32" && (code === "EBUSY" || code === "EPERM" || code === "ENOTEMPTY")) {
           console.warn(`Warning: could not fully remove E2E work root ${workRoot} (${code}); continuing.`);
         } else {
+          // eslint-disable-next-line no-unsafe-finally -- propagate non-Windows cleanup failure
           throw error;
         }
       }

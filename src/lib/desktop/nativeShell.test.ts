@@ -4,7 +4,7 @@ import { dispatchNativeMenu as _dispatchNativeMenu } from "./nativeActions";
 import { subscribeNativeShell, syncRecentMenu, takePendingOpen } from "./nativeShell";
 import { terminalDropZones } from "../terminal/dropZoneRegistry";
 
-type NativeListener = (event: any) => unknown;
+type NativeListener = (event: { payload: unknown }) => unknown;
 
 const dispatchNativeMenu = vi.mocked(_dispatchNativeMenu);
 const invokeMock = vi.fn();

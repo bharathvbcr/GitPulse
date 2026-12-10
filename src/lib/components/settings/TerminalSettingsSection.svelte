@@ -50,7 +50,12 @@
       <select
         class="gp-select text-xs"
         value={$interfaceStore.terminalLauncher}
-        onchange={(e) => interfaceStore.setTerminalLauncher((e.currentTarget as HTMLSelectElement).value as any)}
+        onchange={(e) =>
+          interfaceStore.setTerminalLauncher(
+            (e.currentTarget as HTMLSelectElement).value as Parameters<
+              typeof interfaceStore.setTerminalLauncher
+            >[0],
+          )}
       >
         {#each SESSION_TYPES as st (st.kind)}
           <option value={st.kind}>{st.label}</option>

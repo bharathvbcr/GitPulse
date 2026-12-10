@@ -76,6 +76,7 @@ export function normalizeSelection(selection: ModelSelection | null | undefined)
   const model = typeof selection.model === "string" ? selection.model.trim() : "";
   if (!base_url || !model) return null;
   if (base_url.length > 512 || model.length > 128) return null;
+  // eslint-disable-next-line no-control-regex -- intentional control character matching
   if (/[\u0000-\u001f\u007f]/.test(base_url + model)) return null;
   if (!LOOPBACK.test(base_url)) return null;
   return { base_url, model };

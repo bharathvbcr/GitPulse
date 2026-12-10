@@ -97,7 +97,7 @@ export function readCliSchema(bin = "devmap") {
           source: "doctor",
         };
       }
-    } catch (e) {
+    } catch {
       // Fall through to --version scrape.
     }
   }

@@ -121,6 +121,6 @@ export function functionBody(source: string, name: string): string {
   const start = source.search(new RegExp(`function ${name}\\(`));
   if (start === -1) throw new Error(`no function ${name}`);
   const rest = source.slice(start + 1);
-  const next = rest.search(/\n  (?:async )?function \w+\(|\n<\/script>/);
+  const next = rest.search(/\n {2}(?:async )?function \w+\(|\n<\/script>/);
   return next === -1 ? rest : rest.slice(0, next);
 }

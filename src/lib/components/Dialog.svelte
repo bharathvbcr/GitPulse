@@ -178,7 +178,6 @@
   <!-- Justified: the scrim is a pointer-only dismiss target. Keyboard users
        close the dialog with Escape on the card (role="dialog", which owns the
        key handler), so a key handler here would be a second, unreachable path. -->
-  <!-- svelte-ignore a11y_click_events_have_key_events, a11y_no_static_element_interactions -->
   <div
     role="presentation"
     data-dialog-scrim

@@ -211,7 +211,7 @@
   // Re-subscribe so preferred / ai.selected updates re-render.
   let harnessTick = $state(0);
   const liveSelection = $derived.by(() => {
-    harnessTick;
+    void harnessTick;
     return effectiveSelection(get(harnessStore));
   });
   const action = new EnhancementAction(undefined, () => liveSelection);
@@ -894,7 +894,7 @@
                reader cannot act on. -->
           {#if !applyBlock && acceptBlock && proposal.state === "ready"}<p class="warn" role="status">{acceptBlock}</p>{/if}
           {#if proposal.state === "ready" || proposal.state === "accepted" || proposal.state === "undone"}
-            {#each proposal.fields as field}
+            {#each proposal.fields as field, _i (_i)}
               <div class="field-review">
                 <div class="check" class:advanced-hidden={quick && !chooseFields} oninput={(event) => event.stopPropagation()} onchange={(event) => event.stopPropagation()}>
                   <!-- Both `input` and `change` are stopped, because a checkbox

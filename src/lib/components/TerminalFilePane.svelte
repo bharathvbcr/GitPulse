@@ -155,8 +155,10 @@
   let inflight: AsyncGuard | null = null;
 
   /** Documents this pane holds (the open file and its fallback), by store key. */
+  // eslint-disable-next-line svelte/prefer-svelte-reactivity -- local or immutable-clone collection
   const held = new Map<string, () => void>();
   /** Every file this pane has shown: the ones whose drafts closing it must answer for. */
+  // eslint-disable-next-line svelte/prefer-svelte-reactivity -- local or immutable-clone collection
   const visited = new Map<string, { repo: string; path: string }>();
   let paneRoot: HTMLDivElement | undefined = $state();
 
@@ -210,6 +212,7 @@
   // store keeps its text loaded and unloads it once no host shows it.
   $effect(() => {
     const repo = repoPath;
+    // eslint-disable-next-line svelte/prefer-svelte-reactivity -- local or immutable-clone collection
     const wanted = new Map<string, string>();
     for (const path of [filePath, fallbackPath]) {
       if (repo && path) wanted.set(documentKey(repo, path), path);
@@ -902,7 +905,7 @@
             </div>
           {:else}
             <div class="flex-1 min-h-0 overflow-auto font-mono text-meta leading-5">
-              {#each diffLines as row}
+              {#each diffLines as row, _i2 (_i2)}
                 {#if row.type === "hdr"}
                   <div class="px-2.5 py-0.5 bg-accent/10 text-accent select-text">
                     {row.content}
@@ -976,7 +979,7 @@
                 </span>
                 {#if quickLensCallers.length > 0}
                   <span class="text-textMuted shrink-0">· Callers ({quickLensTotalCallers}):</span>
-                  {#each quickLensCallers as caller}
+                  {#each quickLensCallers as caller, _i (_i)}
                     <button
                       type="button"
                       class="px-1.5 py-0.5 rounded bg-background/80 border border-border/65 font-mono text-textPrimary hover:border-accent/65 hover:text-accent shrink-0"

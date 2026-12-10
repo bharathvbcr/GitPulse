@@ -216,6 +216,7 @@
       });
     }
   });
+  // eslint-disable-next-line svelte/prefer-writable-derived -- synced from both store updates and modal open
   let themePreference = $state<ThemePreference>(themeStore.preference());
   // Only the very first open shows "Checking…"; later opens keep the last known
   // state while the read-back runs, so the toggle does not blink disabled.

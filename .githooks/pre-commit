@@ -38,3 +38,41 @@ author=$(git var GIT_AUTHOR_IDENT)
 committer=$(git var GIT_COMMITTER_IDENT)
 refuse_if_fixture author "$author"
 refuse_if_fixture committer "$committer"
+
+# Check formatting and linting on staged JS, TS, TSX, and Svelte files.
+repo_root=$(git rev-parse --show-toplevel 2>/dev/null || pwd)
+prettier_bin="$repo_root/node_modules/prettier/bin/prettier.cjs"
+eslint_bin="$repo_root/node_modules/eslint/bin/eslint.js"
+
+staged_files=()
+while IFS= read -r -d '' file; do
+  case "$file" in
+    *.js|*.mjs|*.cjs|*.ts|*.tsx|*.svelte)
+      if [[ -f "$repo_root/$file" ]]; then
+        staged_files+=("$file")
+      fi
+      ;;
+  esac
+done < <(git diff --cached --name-only -z --diff-filter=ACMR)
+
+if [[ ${#staged_files[@]} -gt 0 ]]; then
+  if [[ ! -f "$prettier_bin" || ! -f "$eslint_bin" ]]; then
+    echo "pre-commit: frontend lint/format dependencies are not installed." >&2
+    echo "Run 'bun install --frozen-lockfile' and retry, or bypass with 'git commit --no-verify'." >&2
+    exit 1
+  fi
+
+  if ! (cd "$repo_root" && node "$prettier_bin" --check --ignore-unknown "${staged_files[@]}"); then
+    echo "" >&2
+    echo "pre-commit: staged files failed Prettier formatting checks." >&2
+    echo "Run 'bun run format' (or 'bun run format:check') and re-stage the formatted files." >&2
+    exit 1
+  fi
+
+  if ! (cd "$repo_root" && node "$eslint_bin" --max-warnings 0 --no-warn-ignored "${staged_files[@]}"); then
+    echo "" >&2
+    echo "pre-commit: staged files failed ESLint checks." >&2
+    echo "Run 'bun run lint:fix' (or 'bun run lint') to resolve the reported issues." >&2
+    exit 1
+  fi
+fi

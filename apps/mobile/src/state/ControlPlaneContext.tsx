@@ -75,10 +75,13 @@ export function ControlPlaneProvider({
   const pairedHostRef = useRef<PairedRelayHost | null>(pairedHost);
   const hostEpochRef = useRef(0);
 
-  pairedHostRef.current = pairedHost;
+  useEffect(() => {
+    pairedHostRef.current = pairedHost;
+  }, [pairedHost]);
 
   const relayTransport = useMemo(
     () =>
+      // eslint-disable-next-line react-hooks/refs -- getters are invoked asynchronously by transport, never during render
       createNoiseRelayTransport({
         relayBaseUrl: relayWsBaseUrl,
         getDeviceId: () => deviceIdRef.current,

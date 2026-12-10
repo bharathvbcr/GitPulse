@@ -79,33 +79,33 @@ if [ "$1" = "--version" ]; then ${body}; fi
   for (const doctor of [true, false]) {
     const tag = doctor ? "doctor" : "version";
     it(`[${tag}] absent -> null`, async () => {
-      expect((readCliSchema(await bin(`echo "devmap 0.2.5 (store schema 27)"`, doctor)) as any).lease).toBeNull();
+      expect((readCliSchema(await bin(`echo "devmap 0.2.5 (store schema 27)"`, doctor)) as Record<string, unknown>).lease).toBeNull();
     });
     it(`[${tag}] '-1' -> null`, async () => {
-      expect((readCliSchema(await bin(`echo "devmap 0.2.5 (store schema 27, stack lease format -1)"`, doctor)) as any).lease).toBeNull();
+      expect((readCliSchema(await bin(`echo "devmap 0.2.5 (store schema 27, stack lease format -1)"`, doctor)) as Record<string, unknown>).lease).toBeNull();
     });
     it(`[${tag}] huge value never judged as a match`, async () => {
-      const c = readCliSchema(await bin(`echo "devmap 0.2.5 (store schema 27, stack lease format 99999999999999999999)"`, doctor)) as any;
+      const c = readCliSchema(await bin(`echo "devmap 0.2.5 (store schema 27, stack lease format 99999999999999999999)"`, doctor)) as Record<string, unknown>;
       expect(judge(owner, devmapReading({ ...c, extract: 94 })).verdict).not.toBe("match");
     });
     it(`[${tag}] CRLF / uppercase / extra spaces`, async () => {
-      expect((readCliSchema(await bin(`printf 'devmap (store schema 27, stack lease format 2)\\r\\n'`, doctor)) as any).lease).toBe(2);
-      expect((readCliSchema(await bin(`echo "devmap (store schema 27, STACK LEASE FORMAT 2)"`, doctor)) as any).lease).toBe(2);
-      expect((readCliSchema(await bin(`echo "devmap (store schema 27, stack lease format  2)"`, doctor)) as any).lease).toBeNull();
+      expect((readCliSchema(await bin(`printf 'devmap (store schema 27, stack lease format 2)\\r\\n'`, doctor)) as Record<string, unknown>).lease).toBe(2);
+      expect((readCliSchema(await bin(`echo "devmap (store schema 27, STACK LEASE FORMAT 2)"`, doctor)) as Record<string, unknown>).lease).toBe(2);
+      expect((readCliSchema(await bin(`echo "devmap (store schema 27, stack lease format  2)"`, doctor)) as Record<string, unknown>).lease).toBeNull();
     });
     it(`[${tag}] stderr-only -> null`, async () => {
-      expect((readCliSchema(await bin(`echo "stack lease format 2" >&2`, doctor)) as any).lease ?? null).toBeNull();
+      expect((readCliSchema(await bin(`echo "stack lease format 2" >&2`, doctor)) as Record<string, unknown>).lease ?? null).toBeNull();
     });
   }
   it("[doctor] nonzero exit with valid-looking line -> null", async () => {
-    expect((readCliSchema(await bin(`echo "stack lease format 2"; exit 3`)) as any).lease).toBeNull();
+    expect((readCliSchema(await bin(`echo "stack lease format 2"; exit 3`)) as Record<string, unknown>).lease).toBeNull();
   });
   it("[version] nonzero exit -> unavailable, no lease", async () => {
-    const c = readCliSchema(await bin(`echo "store schema 27 stack lease format 2"; exit 3`, false)) as any;
+    const c = readCliSchema(await bin(`echo "store schema 27 stack lease format 2"; exit 3`, false)) as Record<string, unknown>;
     expect(c.available).toBe(false);
   });
   it("missing bin -> unavailable, no throw", () => {
-    expect((readCliSchema("/nonexistent/devmap") as any).available).toBe(false);
+    expect((readCliSchema("/nonexistent/devmap") as Record<string, unknown>).available).toBe(false);
   });
   it("non-executable bin -> unavailable, no throw", async () => {
     const dir = await mkdtemp(path.join(tmpdir(), "adv-lease-"));
@@ -113,12 +113,12 @@ if [ "$1" = "--version" ]; then ${body}; fi
     const b = path.join(dir, "devmap");
     await writeFile(b, "#!/bin/sh\necho hi\n");
     await chmod(b, 0o644);
-    expect((readCliSchema(b) as any).available).toBe(false);
+    expect((readCliSchema(b) as Record<string, unknown>).available).toBe(false);
   });
   it("hang in --version is cut off", async () => {
     const b = await bin(`sleep 60`);
     const t = Date.now();
-    expect((readCliSchema(b) as any).lease).toBeNull();
+    expect((readCliSchema(b) as Record<string, unknown>).lease).toBeNull();
     expect(Date.now() - t).toBeLessThan(wallClockBudget(25_000));
   }, 40_000);
 });
@@ -159,7 +159,7 @@ if [ "$1" = "--version" ]; then ${body}; fi
     return b;
   }
   const field = async (line: string, doctor: boolean, key: "lease" | "extract") =>
-    (readCliSchema(await bin(`echo "${line}"`, doctor)) as any)[key];
+    (readCliSchema(await bin(`echo "${line}"`, doctor)) as Record<string, unknown>)[key];
   for (const doctor of [true, false]) {
     const tag = doctor ? "doctor" : "version";
     it(`[${tag}] 'format 2a' is not read as 2`, async () => {

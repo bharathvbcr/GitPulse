@@ -41,7 +41,9 @@ export interface ConsoleExecutionLike {
   error?: string;
 }
 
+// eslint-disable-next-line no-control-regex -- intentional control character matching
 const ANSI_CSI = /\u001b\[[0-9;?]*[ -/]*[@-~]/g;
+// eslint-disable-next-line no-control-regex -- intentional control character matching
 const ANSI_OSC = /\u001b\][^\u0007\u001b]*(?:\u0007|\u001b\\)/g;
 const URL_PATTERN = /\b[a-zA-Z][a-zA-Z0-9+.-]*:\/\/[^\s)"'<>]+/g;
 const NODE_INTERNAL_PATTERN = /\bnode:[^\s)"'<>]+/g;
@@ -125,7 +127,7 @@ export function extractFileReferences(output: string, limit = 8): ConsoleFileRef
     }
 
     // General path:line(:col)?
-    const colonRe = /(?:^|[\s(\["'])([A-Za-z0-9_@.+\\/-]+):(\d+)(?::\d+)?(?=$|[\s:)\],"'])/g;
+    const colonRe = /(?:^|[\s(["'])([A-Za-z0-9_@.+\\/-]+):(\d+)(?::\d+)?(?=$|[\s:)\],"'])/g;
     while ((m = colonRe.exec(line)) !== null) {
       pushRef(m[1], m[2]);
     }

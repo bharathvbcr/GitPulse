@@ -250,6 +250,7 @@
 
   function toggleBand(severity: string) {
     bandsTouched = true;
+    // eslint-disable-next-line svelte/prefer-svelte-reactivity -- local or immutable-clone collection
     const next = new Set(collapsedBands);
     if (next.has(severity)) next.delete(severity);
     else next.add(severity);

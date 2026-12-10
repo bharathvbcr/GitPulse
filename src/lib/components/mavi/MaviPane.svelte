@@ -476,6 +476,7 @@
   $effect(() => {
     void requestIds;
     if (typeof IntersectionObserver === "undefined") return;
+    // eslint-disable-next-line svelte/prefer-svelte-reactivity -- local or immutable-clone collection
     const seen = new Set<string>();
     let observer: IntersectionObserver | null = null;
     let cancelled = false;
@@ -562,7 +563,6 @@
 <svelte:window ondragend={resetMainDrag} ondrop={resetMainDrag} onblur={resetMainDrag} />
 
 <!-- Justified: the pane is an HTML5 dropzone for in-app Explorer file drags and browser file drops, and focuses itself on any pointer or keyboard entry so the rail and changes column follow the pane being worked in. -->
-<!-- svelte-ignore a11y_no_static_element_interactions -->
 <section
   class="mavi-main mavi-pane relative flex-1 flex flex-col min-w-0 min-h-0"
   class:mavi-pane-split={paneCount > 1}

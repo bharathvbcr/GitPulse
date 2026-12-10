@@ -96,7 +96,7 @@
   }
 
   $effect(() => {
-    active;
+    void active;
     const el = list?.querySelector("[data-active='true']");
     if (el instanceof HTMLElement) {
       el.scrollIntoView({ block: "nearest", inline: "nearest" });

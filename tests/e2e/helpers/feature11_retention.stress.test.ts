@@ -6,10 +6,6 @@ import { get, writable } from "svelte/store";
 import { createRepoPanelCache } from "../../../src/lib/panels/repoPanelCache";
 import {
   createRepoStore,
-  type BranchInfo,
-  type FileStatus,
-  type TagInfo,
-  type StashEntry,
 } from "../../../src/lib/stores/repoStore";
 import { memoryStorage } from "../../../src/lib/repos/persist";
 import {
@@ -52,7 +48,7 @@ function createTestRepoStore() {
   };
 
   return createRepoStore({
-    invoke: invoke as any,
+    invoke: invoke as never,
     storage: memoryStorage(),
     caseInsensitive: true,
     graph: { showRepo: () => {}, loadGraph: async () => {}, evict: () => {} },
@@ -246,7 +242,7 @@ describe("Part 2: Adversarial Stress-Testing of createRepoStore Tab Retention & 
     for (const repo of repos) {
       await store.openRepo(repo.path);
       store.selectFilePath(repo.file);
-      store.setViewSection(repo.section as any, repo.subview as any);
+      store.setViewSection(repo.section as never, repo.subview as never);
     }
 
     // Switch rapidly across tabs 40 times

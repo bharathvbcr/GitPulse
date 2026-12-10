@@ -1899,7 +1899,7 @@
             <!-- Case 1: DECIDE -->
             {#if currentAsk.ask_type === "decide" && currentAsk.options}
               <div class="decide-options">
-                {#each currentAsk.options as option, idx}
+                {#each currentAsk.options as option, idx (idx)}
                   {@const isRec =
                     currentAsk.recommendation === option ||
                     (typeof currentAsk.default_option === "number" && currentAsk.default_option === idx)}
@@ -1947,7 +1947,7 @@
                 </div>
               {/if}
               <div class="do-checklist">
-                {#each currentDoSteps as step, idx}
+                {#each currentDoSteps as step, idx (idx)}
                   <div class="checklist-item">
                     <span data-testid="do-step-{idx}">
                       <Checkbox

@@ -158,6 +158,7 @@
    * row would keep offering Merge and Discard on a directory that is gone.
    */
   let removedWorktrees = $state<ReadonlySet<string>>(new Set());
+  // eslint-disable-next-line svelte/prefer-svelte-reactivity -- local or immutable-clone collection
   const worktreeRemoved = (runId: string) => { removedWorktrees = new Set(removedWorktrees).add(runId); };
   let decisionRefresh = $state(0);
   let expandedForm = $state<boolean | null>(null);
@@ -209,6 +210,7 @@
   const capacityFull = $derived($terminalSessions.length >= $terminalSessionLimit);
   /** History and live reads joined by id; the newer revision of a run wins. */
   const allRuns = $derived.by(() => {
+    // eslint-disable-next-line svelte/prefer-svelte-reactivity -- local or immutable-clone collection
     const byId = new Map<string, TaskRun>();
     for (const run of [...runs, ...liveRuns]) {
       const seen = byId.get(run.id);

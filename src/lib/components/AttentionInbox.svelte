@@ -51,7 +51,7 @@
   $effect(() => {
     // Not `visible`: hiding the window pauses loads and showing it refreshes
     // in place (`connect`), instead of emptying the list under the reader.
-    scope; filter; active;
+    void scope; void filter; void active;
     loader.reset(); result = null;
     untrack(() => { void load(); });
   });

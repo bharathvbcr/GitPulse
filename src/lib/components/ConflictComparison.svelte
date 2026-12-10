@@ -25,7 +25,7 @@
       {#snippet source()}
         {#if content === "" && !(ours ? chunk.ours_crlf.length : chunk.theirs_crlf.length)}<pre class="empty-side">(No content on this side)</pre>
         {:else if rows}<div class="code-lines">{#each rows as row, index (index)}
-          <div class="code-line"><span class="line-number" aria-hidden="true">{index + 1}</span><code>{#each (ours ? row.ours : row.theirs) as part, partIndex (partIndex)}<span class:changed={part.kind !== "Equal"}>{part.text}</span>{/each}{"\n"}</code></div>
+          <div class="code-line"><span class="line-number" aria-hidden="true">{index + 1}</span><code>{#each (ours ? row.ours : row.theirs) as part, partIndex (partIndex)}<span class:changed={part.kind !== "Equal"}>{part.text}</span>{/each}&#10;</code></div>
         {/each}</div>
         {:else}<pre class="plain-code">{content}</pre>{/if}
       {/snippet}

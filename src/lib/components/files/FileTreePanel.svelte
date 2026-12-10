@@ -311,6 +311,7 @@
   const effectiveStatuses = $derived(isOverrideRepo || isBrowseFolder ? EMPTY_STATUSES : statuses);
 
   let statusMap = $derived.by(() => {
+    // eslint-disable-next-line svelte/prefer-svelte-reactivity -- local or immutable-clone collection
     const map = new Map<string, FileStatus>();
     for (const status of effectiveStatuses) {
       map.set(status.path, status);
@@ -637,6 +638,7 @@
 
   // Available extensions in current repo for quick filter chips
   let availableExts = $derived.by(() => {
+    // eslint-disable-next-line svelte/prefer-svelte-reactivity -- local or immutable-clone collection
     const counts = new Map<string, number>();
     for (const file of files) {
       const dot = file.lastIndexOf(".");

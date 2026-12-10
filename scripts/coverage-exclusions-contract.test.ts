@@ -56,7 +56,7 @@ describe("the coverage exclusion list", () => {
     // coverage/lcov.info missing and the floor gate reporting an invalid report
     // instead of a number (ft-5cdbd8ce). The failing test still fails the run.
     const source = readFileSync(CONFIG, "utf8");
-    const coverage = /coverage:\s*\{([\s\S]*?)\n    \},/.exec(source);
+    const coverage = /coverage:\s*\{([\s\S]*?)\n {4}\},/.exec(source);
     expect(coverage, "vitest.config.ts has no coverage block").not.toBeNull();
     expect(coverage![1]).toMatch(/^\s*reportOnFailure:\s*true,/m);
   });

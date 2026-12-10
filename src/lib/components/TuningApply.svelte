@@ -73,7 +73,7 @@
   >
     {#if current.phase === "idle" || current.phase === "previewing"}
       <div class="gp-label">Repository tuning</div>
-      {#each warnings as warning}
+      {#each warnings as warning, _i5 (_i5)}
         <p class="text-meta text-warn" data-testid="tuning-warning">{warning}</p>
       {/each}
       {#if offered}
@@ -121,17 +121,17 @@
                 data-testid="tuning-step-argv">{step.argv.join(" ")}</code
               >
               <ul class="text-meta text-textMuted">
-                {#each step.writes as write}
+                {#each step.writes as write, _i4 (_i4)}
                   <li data-testid="tuning-step-write">
                     Writes {write.what} to {SCOPE_LABEL[write.scope]}.
                   </li>
                 {/each}
               </ul>
-              {#each step.notes as note}
+              {#each step.notes as note, _i3 (_i3)}
                 <p class="text-meta text-warn" data-testid="tuning-step-note">{note}</p>
               {/each}
               <p class="text-meta text-textMuted">Undo:</p>
-              {#each step.undo as undo}
+              {#each step.undo as undo, _i2 (_i2)}
                 <code
                   class="block select-all font-mono text-meta text-textPrimary"
                   data-testid="tuning-step-undo">{undo.join(" ")}</code
@@ -187,7 +187,7 @@
           already running here.{:else}Finished in {current.outcome.elapsed_ms} ms.{/if}
       </p>
       <ul class="text-meta text-textMuted">
-        {#each current.outcome.results as result}
+        {#each current.outcome.results as result, _i (_i)}
           <li data-testid="tuning-result" data-status={result.status}>
             {result.status.replace("_", " ")}: {result.argv.length > 0 ? result.argv.join(" ") : result.change}{result.detail ? ` (${result.detail})` : ""}
           </li>

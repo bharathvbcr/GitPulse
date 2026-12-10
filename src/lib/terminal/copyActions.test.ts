@@ -108,7 +108,7 @@ describe("createSelectToCopyController", () => {
   });
 
   it("does not swallow drag state for non-primary mouse buttons", () => {
-    let selection = "double-clicked";
+    const selection = "double-clicked";
     const copy = vi.fn(async () => true);
     const controller = createSelectToCopyController({
       enabled: () => true,

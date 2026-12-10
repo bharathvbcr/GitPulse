@@ -783,7 +783,7 @@ describe("graphCache strip background fill", () => {
     // old 1-row texture would report coverage over an unpainted hole.
     const { factory, surfaces } = bgSurfaceFactory();
     const { painter: recPainter, requests } = recordingPainter();
-    let active = recPainter;
+    const active = recPainter;
     const cache = createGraphStaticCache((req) => active(req), factory, {
       stripCssHeight: 20,
     });
@@ -806,7 +806,7 @@ describe("graphCache strip background fill", () => {
   it("keeps a fully-covered strip cached across a totalRows grow", () => {
     const { factory } = bgSurfaceFactory();
     const { painter: recPainter, requests } = recordingPainter();
-    let active = recPainter;
+    const active = recPainter;
     const cache = createGraphStaticCache((req) => active(req), factory, {
       stripCssHeight: 20,
     });

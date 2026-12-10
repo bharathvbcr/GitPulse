@@ -46,7 +46,7 @@
     <div class="flex items-center justify-between gap-4">
       <div class="flex items-center gap-1.5 text-xs font-medium text-textPrimary">
         <span class="text-accent">Leader</span>
-        {#each leaderTokens as token}
+        {#each leaderTokens as token, _i (_i)}
           <kbd class="px-1.5 py-0.5 rounded bg-background border border-edge text-micro font-mono text-textPrimary">{token}</kbd>
         {/each}
       </div>

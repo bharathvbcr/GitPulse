@@ -164,7 +164,7 @@
     <div class="flex flex-col gap-2.5">
       <h4 class="gp-label">Primary code ownership</h4>
       <div class="flex flex-col gap-2">
-        {#each previewSlice(knowledge.primary_authors, authorsExpanded, LIST_PREVIEW_ROWS) as author}
+        {#each previewSlice(knowledge.primary_authors, authorsExpanded, LIST_PREVIEW_ROWS) as author, _i2 (_i2)}
           <div class="flex flex-col gap-1 p-2 rounded-lg bg-background">
             <div class="flex items-center justify-between text-xs">
               <div class="flex items-center gap-2">
@@ -207,7 +207,7 @@
               </tr>
             </thead>
             <tbody>
-              {#each previewSlice(knowledge.orphaned_files, orphansExpanded, LIST_PREVIEW_ROWS) as file}
+              {#each previewSlice(knowledge.orphaned_files, orphansExpanded, LIST_PREVIEW_ROWS) as file, _i (_i)}
                 <tr class="hover:bg-surfaceHover/50 font-mono text-meta">
                   <td class="py-1.5 px-3 truncate max-w-xs text-textPrimary" title={file.path}>{file.path}</td>
                   <td class="py-1.5 px-3 text-textMuted font-sans">{file.primary_author}</td>

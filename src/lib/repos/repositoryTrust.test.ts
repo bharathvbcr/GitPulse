@@ -224,6 +224,7 @@ describe("repository trust approval", () => {
       const hostile = `core.hooksPath \u001b[31m\u0007\u202eevil\n${"x".repeat(500)}`;
       const message = await messageFor({ ...main, not_inert: hostile });
       const line = message.split("\n").find(row => row.startsWith("Not allowed automatically:")) ?? "";
+      // eslint-disable-next-line no-control-regex -- intentional control character matching
       expect(line).not.toMatch(/[\u0000-\u001f\u007f-\u009f\u202a-\u202e]/);
       expect(Array.from(line).length).toBeLessThan(160);
       expect(plainReason(hostile).endsWith("\u2026")).toBe(true);

@@ -74,6 +74,16 @@ diff and query impact/affected tests for the changed symbols. Neither the
 index nor a skill replaces source review, regression tests, or the
 repository's required verification commands.
 
+### Local linting, formatting, and design gate
+
+Run these commands from the repository root before committing or opening a pull
+request (they are also enforced by CI and `bun run ci:local`):
+
+- `bun run lint` — run ESLint 9 (`--max-warnings 0`) across `src/`, `scripts/`, `harness/`, `tests/`, `packages/waylode-core/`, and `apps/mobile/` (use `bun run lint:fix` to auto-fix).
+- `bun run format:check` — verify Prettier formatting across all tracked JS, TS, TSX, Svelte 5, and JSON files.
+- `bun run format` — format files in place with Prettier (`prettier-plugin-svelte`).
+- `bun run design:gate` — run the strict `UI_RULES` design lint gate (`scripts/design-lint.mjs --strict`).
+
 Use these installed DevMap skills for code navigation:
 
 - General navigation: [.agents/skills/devmap/SKILL.md](.agents/skills/devmap/SKILL.md)

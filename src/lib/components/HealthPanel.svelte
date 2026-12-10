@@ -407,6 +407,7 @@
    * two conditional sections.
    */
   let renderedSections = $derived.by(() => {
+    // eslint-disable-next-line svelte/prefer-svelte-reactivity -- local or immutable-clone collection
     const ids = new Set<string>();
     if (!report) return ids;
     ids.add("summary");

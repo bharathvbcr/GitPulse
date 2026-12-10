@@ -117,7 +117,7 @@
             verification bypass flags, writes to credential paths — are refused here.
           </p>
           <div class="flex flex-wrap gap-1 pt-1">
-            {#each harness.ops as op}
+            {#each harness.ops as op, _i (_i)}
               <span class="gp-chip font-mono" data-tone="neutral" data-kind="label">{op}</span>
             {/each}
           </div>

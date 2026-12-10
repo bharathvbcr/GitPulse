@@ -25,6 +25,7 @@
       if (!nextOrder.includes(id)) nextOrder.push(id);
     }
 
+    // eslint-disable-next-line svelte/prefer-svelte-reactivity -- local or immutable-clone collection
     const hosted = new Set<string>();
     let idleKept = 0;
     for (const id of nextOrder) {
@@ -133,6 +134,7 @@
   const openTabs = $derived($repoStore.openTabs);
   const awaited = $derived.by(() => {
     const pathOpts = { caseInsensitive: isCaseInsensitiveFs() };
+    // eslint-disable-next-line svelte/prefer-svelte-reactivity -- local or immutable-clone collection
     const next = new Set(
       awaitedTabIds($repoStore.openTabs, $taskTerminalRequests, { caseInsensitive: isCaseInsensitiveFs() }),
     );
@@ -164,6 +166,7 @@
     const candidates = nextHostedTerminals(hostedIds, ids, activeTabId, open, awaited);
     const liveSessions = $terminalSessions;
     const options = { caseInsensitive: isCaseInsensitiveFs() };
+    // eslint-disable-next-line svelte/prefer-svelte-reactivity -- local or immutable-clone collection
     const pinned = new Set<string>(awaited);
     for (const [id, path] of entries) {
       if (

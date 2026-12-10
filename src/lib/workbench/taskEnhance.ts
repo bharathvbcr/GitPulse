@@ -331,6 +331,7 @@ export function createEnhancementInput(
   if (!requested.length) return null;
   const p = provider.trim();
   const m = model.trim();
+  // eslint-disable-next-line no-control-regex -- intentional control character matching
   if (!p || p.length > 128 || !m || m.length > 512 || /[\u0000-\u001f\u007f]/.test(p + m)) return null;
   if (!ids.id || !ids.requestId) return null;
   return {

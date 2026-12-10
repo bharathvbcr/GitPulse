@@ -115,7 +115,7 @@ describe("restore at scale", () => {
     // smallest honest figure for it (header).
     const ratio = large / Math.max(small, CPU_TICK_MS / BATCH);
     if (process.env.GITPULSE_PERF_REPORT) {
-      // eslint-disable-next-line no-console
+       
       console.log(`PERF restore 250=${small.toFixed(1)}ms 1000=${large.toFixed(1)}ms ratio=${ratio.toFixed(2)}`);
     }
     // Four times the repositories is linear at 4 and quadratic at 16. Windows

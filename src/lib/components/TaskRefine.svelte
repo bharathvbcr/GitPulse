@@ -80,6 +80,7 @@
 
   function toggle(part: RefinePart) {
     if (locked.includes(part)) return;
+    // eslint-disable-next-line svelte/prefer-svelte-reactivity -- local or immutable-clone collection
     const next = new Set(picked);
     if (!next.delete(part)) next.add(part);
     picked = next; held = null;
@@ -146,7 +147,7 @@
       <p class="grounding" data-testid="task-refine-grounding">
         {#if result.grounding.status === "grounded"}
           Grounded in the code index for {result.grounding.symbols.filter((s) => s.found).length} named symbol(s){result.grounding.index_fresh ? "" : " (index not fresh)"}.
-          {#each result.grounding.symbols.filter((s) => s.truncated || s.walk_incomplete) as symbol}
+          {#each result.grounding.symbols.filter((s) => s.truncated || s.walk_incomplete) as symbol, _i5 (_i5)}
             <span class="warn">{symbol.symbol}: answer incomplete.</span>
           {/each}
         {:else}
@@ -159,7 +160,7 @@
         <h4 class="gp-label">Acceptance criteria</h4>
         <Checkbox testId={partTestId("acceptance_criteria")} label="Add these to the task" description={locked.includes("acceptance_criteria") ? "Locked on this task." : ""} checked={chosen.includes("acceptance_criteria")} disabled={locked.includes("acceptance_criteria")} onchange={() => toggle("acceptance_criteria")} />
         <ul class="rows">
-          {#each diff.criteria as row}
+          {#each diff.criteria as row, _i4 (_i4)}
             <li class:present={row.state === "present"}>
               {#if row.state === "add"}<ins>+ {row.text}</ins>{:else}<span>{row.text} <em>(already on the task)</em></span>{/if}
               {#if row.cites.length > 0}<span class="cites">{row.cites.join(", ")}</span>{/if}
@@ -172,7 +173,7 @@
         <h4 class="gp-label">Possible duplicates</h4>
         <Checkbox testId={partTestId("duplicate_of")} label="Link these as the original" description={locked.includes("duplicate_of") ? "Locked on this task." : ""} checked={chosen.includes("duplicate_of")} disabled={locked.includes("duplicate_of")} onchange={() => toggle("duplicate_of")} />
         <ul class="rows">
-          {#each diff.duplicates as row}
+          {#each diff.duplicates as row, _i3 (_i3)}
             <li class:present={row.state === "present"}>
               {#if row.state === "add"}<ins>+ duplicate of {row.id}</ins> — {row.reason}{:else}<span>duplicate of {row.id} <em>(already linked)</em></span>{/if}
             </li>
@@ -184,7 +185,7 @@
         <h4 class="gp-label">Split into</h4>
         <Checkbox testId={partTestId("split_into")} label="Create these as new backlog tasks" description={locked.includes("split_into") ? "Locked on this task." : ""} checked={chosen.includes("split_into")} disabled={locked.includes("split_into")} onchange={() => toggle("split_into")} />
         <ul class="rows">
-          {#each diff.splits as part, index}
+          {#each diff.splits as part, index (index)}
             <li data-testid="task-refine-split-{index}">
               <strong>{part.title}</strong>
               <pre>{part.description}</pre>
@@ -200,7 +201,7 @@
         {#if held}
           <div class="held" role="alert" data-testid="task-refine-related">
             <p>Nothing was applied. Similar open work exists for {held.splits.length === 1 ? "a proposed split" : "some proposed splits"}:</p>
-            <ul>{#each held.splits as split}<li><strong>{split.title}</strong>: {split.related.map((r) => r.title).join("; ")}</li>{/each}</ul>
+            <ul>{#each held.splits as split, _i2 (_i2)}<li><strong>{split.title}</strong>: {split.related.map((r) => r.title).join("; ")}</li>{/each}</ul>
             <button type="button" class="gp-btn" data-testid="task-refine-apply-anyway" disabled={blocked} onclick={() => apply(held!.splits.flatMap((split) => split.related))}>They are separate: apply anyway</button>
           </div>
         {/if}
@@ -212,7 +213,7 @@
 
       {#if result.dropped.length > 0}
         <details class="dropped"><summary>{result.dropped.length} suggestion(s) were dropped</summary>
-          <ul>{#each result.dropped as drop}<li>{drop.kind}{drop.ref ? ` ${drop.ref}` : ""}: {drop.reason}</li>{/each}</ul>
+          <ul>{#each result.dropped as drop, _i (_i)}<li>{drop.kind}{drop.ref ? ` ${drop.ref}` : ""}: {drop.reason}</li>{/each}</ul>
         </details>
       {/if}
       <button type="button" class="gp-btn" data-testid="task-refine-dismiss" onclick={dismiss}>Dismiss</button>

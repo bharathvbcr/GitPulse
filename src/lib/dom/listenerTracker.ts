@@ -24,7 +24,7 @@ export interface ListenerTracker {
 }
 
 export function createListenerTracker(): ListenerTracker {
-  let fns: Array<() => void> = [];
+  const fns: Array<() => void> = [];
   let disposed = false;
   return {
     track(unlisten) {

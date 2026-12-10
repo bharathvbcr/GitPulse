@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import { Pressable, ScrollView, StyleSheet, Text, View } from "react-native";
 import { useLocalSearchParams, useRouter } from "expo-router";
 import type { NativeApprovalSheetOutcome } from "@waylode/crypto";
@@ -21,6 +21,12 @@ export default function ApprovalTicketScreen() {
   const { state, launchNativeApprovalSheet } = useControlPlane();
   const [outcome, setOutcome] = useState<NativeApprovalSheetOutcome | null>(null);
   const [busy, setBusy] = useState(false);
+  const [nowSec, setNowSec] = useState(() => Math.floor(Date.now() / 1000));
+
+  useEffect(() => {
+    const id = setInterval(() => setNowSec(Math.floor(Date.now() / 1000)), 1000);
+    return () => clearInterval(id);
+  }, []);
 
   const ticket = state.openTickets.find((t) => t.ticket_id === ticketId);
 
@@ -49,7 +55,7 @@ export default function ApprovalTicketScreen() {
     }
   };
 
-  const expiresInSec = Math.max(0, ticket.expires_at - Math.floor(Date.now() / 1000));
+  const expiresInSec = Math.max(0, ticket.expires_at - nowSec);
 
   return (
     <ScrollView style={styles.screen} contentContainerStyle={styles.content}>

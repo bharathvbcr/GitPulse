@@ -239,6 +239,7 @@
 
   // The changes column opens itself the first time a thread changes a file,
   // unless the reader closed it this run or turned off auto-open.
+  // eslint-disable-next-line svelte/prefer-svelte-reactivity -- local or immutable-clone collection
   let announced = new Set<string>();
   let hiddenByReader = false;
   $effect(() => {

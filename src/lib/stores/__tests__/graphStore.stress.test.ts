@@ -56,8 +56,6 @@ function row(id: string): VisualCommitRow {
     is_root: false,
   };
 }
-
-let payloadSeq = 0;
 function graphPayload(repoPath: string, tag: string, hasMore = true): CommitGraphPayload {
   payloadSeq += 1;
   void repoPath;

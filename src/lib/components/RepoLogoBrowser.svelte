@@ -122,7 +122,6 @@
 
   function close() {
     open = false;
-    // svelte-ignore state_referenced_locally
     // Justified: the element to refocus is read once, at close, on purpose;
     // the timeout below must not follow a prop that changes after onclose().
     const back = returnFocus;

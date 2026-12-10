@@ -1,11 +1,8 @@
 import { describe, it, expect, afterAll } from "vitest";
-import path from "node:path";
 import {
   createTempManager,
-  createFixtureGitRepo,
   FacetedHydrationPipeline,
   PerRepoBuildCoordinator,
-  CentralizedHeartbeatDispatcher,
   CondvarLedgerIngestSync,
   computeVirtualWindow,
   ViewSectionPanelRetentionManager,

@@ -1,12 +1,10 @@
-import { readFileSync, readdirSync } from "node:fs";
+import { readFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { describe, expect, it } from "vitest";
 import { compile } from "svelte/compiler";
 import { createRepoPanelCache, type RepoPanelCache } from "../../../src/lib/panels/repoPanelCache";
 import {
-  ViewSectionPanelRetentionManager,
-  type TabViewState,
 } from "./test-utils";
 
 const here = dirname(fileURLToPath(import.meta.url));
@@ -15,8 +13,8 @@ const componentsDir = join(here, "..", "..", "..", "src", "lib", "components");
 // ============================================================================
 // HELPER: Recursively search Svelte AST for specific node types
 // ============================================================================
-function findAstNodes(node: any, targetType: string): any[] {
-  const matches: any[] = [];
+function findAstNodes(node: Record<string, unknown> | null | undefined, targetType: string): Record<string, unknown>[] {
+  const matches: Record<string, unknown>[] = [];
   if (!node || typeof node !== "object") return matches;
   if (node.type === targetType) {
     matches.push(node);

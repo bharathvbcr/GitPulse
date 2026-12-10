@@ -79,7 +79,7 @@ describe("the frontend reaches the write from one place", () => {
     );
     expect(component).not.toMatch(/onMount|setTimeout|setInterval/);
     // The one effect follows the scan; it cannot start, confirm or open a write.
-    const effects = [...component.matchAll(/\$effect\(\(\) => \{([\s\S]*?)\n  \}\);/g)];
+    const effects = [...component.matchAll(/\$effect\(\(\) => \{([\s\S]*?)\n {2}\}\);/g)];
     expect(effects).toHaveLength(1);
     expect(effects[0][1].trim()).toBe("flow.syncInFlight(!!report?.write_in_flight);");
   });

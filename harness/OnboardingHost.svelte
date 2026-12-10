@@ -58,7 +58,7 @@
     <button class:hidden={$workspace.hideTargets} data-tour="repository" class="gp-btn" aria-label="Open repository" onclick={() => void openRepository()}>Open</button>
     {#if $workspace.path && !$workspace.hideTargets}
       <div data-tour="views" class="flex gap-2" role="tablist" aria-label="Workspace views">
-        {#each Object.values(VIEW_REGISTRY) as entry}
+        {#each Object.values(VIEW_REGISTRY) as entry, _i (_i)}
           <button role="tab" aria-selected={$workspace.view === entry.id} tabindex={$workspace.view === entry.id ? 0 : -1}
             class="gp-btn" onclick={() => view(entry.id)}>{entry.label}</button>
         {/each}

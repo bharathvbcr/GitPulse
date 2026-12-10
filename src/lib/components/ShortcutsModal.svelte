@@ -338,11 +338,11 @@
             </div>
 
             <div class="grid grid-cols-1 sm:grid-cols-2 gap-2">
-              {#each category.shortcuts as item}
+              {#each category.shortcuts as item, _i2 (_i2)}
                 <div class="flex items-center justify-between gap-3 p-2 rounded-xl bg-background/50 border border-edge hover:border-border transition-colors">
                   <span data-shortcut-description class="min-w-0 text-xs text-textMuted leading-snug text-pretty">{item.description}</span>
                   <div class="flex items-center gap-1 shrink-0">
-                    {#each item.keys as key}
+                    {#each item.keys as key, _i (_i)}
                       <kbd class="gp-keycap text-meta font-sans font-medium px-1.5 py-0.5">{key}</kbd>
                     {/each}
                   </div>

@@ -230,11 +230,12 @@ export function reviewDue(defaults: HygieneDefaults, now: number): boolean {
  * cannot undo a later meta escape (CodeQL `js/incomplete-sanitization`).
  */
 export function escapeGitignoreLiteral(value: string): string {
-  return value.replace(/\\/g, "\\\\").replace(/[!*?\[\]# ]/g, "\\$&");
+  return value.replace(/\\/g, "\\\\").replace(/[!*?[\]# ]/g, "\\$&");
 }
 
 /** One anchored literal directory rule, never a broad glob or an index edit. */
 export function ignoreRule(path: string): string | null {
+  // eslint-disable-next-line no-control-regex -- intentional control character matching
   if (!path || path.length > 4096 || /[\x00-\x1f\x7f\\]/.test(path) || path.split("/").some(p => !p || p === "." || p === ".." || p === ".git")) return null;
   return "/" + escapeGitignoreLiteral(path) + "/";
 }

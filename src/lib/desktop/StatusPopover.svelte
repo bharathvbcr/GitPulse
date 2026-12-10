@@ -397,7 +397,7 @@
           <h1>{card.headline}</h1>
         </div>
         <div class="metrics" aria-label="Working tree counts">
-          {#each metrics as metric}
+          {#each metrics as metric, _i5 (_i5)}
             <button class="metric" class:attention={metric.label === "Conflicts" && !!metric.value}
               class:zero={metric.value === 0} class:unknown={metric.value == null}
               disabled={!enabled(metric.action) || !metric.value}
@@ -444,14 +444,14 @@
             </div>
             {#if insights.length}
               <div class="insights" aria-label="Workspace insights">
-                {#each insights as insight}
+                {#each insights as insight, _i4 (_i4)}
                   <button class="gp-chip" data-tone={insight.tone === "warning" ? "warn" : insight.tone === "busy" ? "info" : "neutral"}
                     title={insight.text} disabled={!enabled(insight.id)} onclick={() => act(insight.id)}>{insight.text}</button>
                 {/each}
               </div>
             {/if}
             <div class="detail-rows">
-              {#each details as row}
+              {#each details as row, _i3 (_i3)}
                 <div>{#if row.label}<span>{row.label}</span>{/if}{row.value}</div>
               {/each}
             </div>
@@ -459,7 +459,7 @@
               <div class="shortcut-block">
                 <span class="group-label">Go</span>
                 <div class="shortcuts" aria-label="Go">
-                  {#each go as item}
+                  {#each go as item, _i2 (_i2)}
                     {@const Icon = shortcutIcon[item.id]}
                     <button class="shortcut" disabled={!enabled(item.id)} title={item.label} onclick={() => act(item.id)}>
                       {#if Icon}<Icon size={13} />{/if}<span>{item.label}</span>
@@ -472,7 +472,7 @@
               <div class="shortcut-block">
                 <span class="group-label">Tools</span>
                 <div class="shortcuts" aria-label="Tools">
-                  {#each tools as item}
+                  {#each tools as item, _i (_i)}
                     {@const Icon = shortcutIcon[item.id]}
                     <button class="shortcut" class:copied={copied === item.id} disabled={!enabled(item.id)}
                       title={item.label} onclick={() => act(item.id)}>

@@ -98,7 +98,7 @@
             {#if questions[item.id]?.length}
               {#each questions[item.id] as question (question.id)}
                 <label>{question.question}<textarea class="gp-field gp-field-multi" value={structured[item.id]?.[question.id] ?? ""} oninput={(event) => { structured[item.id] = {...structured[item.id], [question.id]:event.currentTarget.value}; }} maxlength="4096" rows="3"></textarea></label>
-                {#each question.options as option}
+                {#each question.options as option, _i (_i)}
                   <button class="gp-btn" type="button" title={option.description} onclick={() => { structured[item.id] = {...structured[item.id], [question.id]:option.label}; }}>{option.label}</button>
                 {/each}
               {/each}

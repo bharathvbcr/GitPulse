@@ -202,6 +202,7 @@
   }
 
   function toggleRepoCollapsed(key: string) {
+    // eslint-disable-next-line svelte/prefer-svelte-reactivity -- local or immutable-clone collection
     const next = new Set(collapsedGroupKeys);
     if (next.has(key)) next.delete(key);
     else next.add(key);

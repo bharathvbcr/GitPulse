@@ -604,7 +604,7 @@ describe("supply-chain pins (OpenSSF Scorecard: PinnedDependencies, BinaryArtifa
   it("every devcontainer download goes through the sha256-verified helper with a pinned digest", () => {
     const curls = setupSh.split("\n").filter((line) => /^\s*curl\s+-/.test(line));
     expect(curls).toHaveLength(1); // the body of fetch_pinned, nothing else
-    expect(setupSh).toMatch(/echo "\$2  \$DOWNLOAD_DIR\/\$3" \| sha256sum -c -/);
+    expect(setupSh).toMatch(/echo "\$2 {2}\$DOWNLOAD_DIR\/\$3" \| sha256sum -c -/);
     const digests = [...setupSh.matchAll(/^\s*(?:ACTIONLINT|BUN)_SHA256=(\S+)$/gm)].map((m) => m[1]);
     expect(digests).toHaveLength(4); // two tools x two architectures
     for (const digest of digests) expect(digest).toMatch(/^[0-9a-f]{64}$/);

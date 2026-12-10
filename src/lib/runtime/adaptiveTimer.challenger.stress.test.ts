@@ -16,8 +16,8 @@ describe("createAdaptiveTimer adversarial stress tests", () => {
     hasFocus: () => boolean;
   };
   let frame: EventTarget & {
-    setTimeout: (handler: TimerHandler, ms?: number) => any;
-    clearTimeout: (handle: any) => void;
+    setTimeout: (handler: TimerHandler, ms?: number) => ReturnType<typeof globalThis.setTimeout>;
+    clearTimeout: (handle: ReturnType<typeof globalThis.setTimeout>) => void;
   };
   let hasFocus = true;
 
@@ -30,8 +30,8 @@ describe("createAdaptiveTimer adversarial stress tests", () => {
       hasFocus: () => hasFocus,
     });
     frame = Object.assign(new EventTarget(), {
-      setTimeout: (handler: TimerHandler, ms?: number) => globalThis.setTimeout(handler, ms) as any,
-      clearTimeout: (handle: any) => globalThis.clearTimeout(handle),
+      setTimeout: (handler: TimerHandler, ms?: number) => globalThis.setTimeout(handler, ms),
+      clearTimeout: (handle: ReturnType<typeof globalThis.setTimeout>) => globalThis.clearTimeout(handle),
     });
     vi.stubGlobal("document", doc);
     vi.stubGlobal("window", frame);

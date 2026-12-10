@@ -264,7 +264,7 @@ describe("syntaxHighlight — losslessness", () => {
       ["const x = { a: [1, 2], b: `t${x}` }; // done", "typescript"],
       ["fn main() -> Result<(), String> { Ok(()) }", "rust"],
       ["SELECT a, b FROM t WHERE c = 'x';", "sql"],
-      ["<div class=\'a\' data-x=\'1\'>text</div>", "html"],
+      ["<div class='a' data-x='1'>text</div>", "html"],
       ["key: [1, 2] # comment", "yaml"],
       ["héllo = '日本語' # 👩‍👩‍👧‍👦", "toml"],
       ["a".repeat(5000), "typescript"],

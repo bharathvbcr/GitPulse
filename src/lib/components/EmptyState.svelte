@@ -6,11 +6,12 @@
    * language as the busy ones.
    */
   import { Loader2 } from "@lucide/svelte";
+  import type { Component } from "svelte";
 
   export interface EmptyStateAction {
     label: string;
     onClick: () => void;
-    icon?: any;
+    icon?: Component<{ size?: number; class?: string; "aria-hidden"?: boolean }>;
     variant?: "primary" | "secondary";
     /** The action cannot run now. Pair it with `title` so the reason is readable. */
     disabled?: boolean;

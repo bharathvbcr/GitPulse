@@ -1,5 +1,6 @@
 /** Convert a Git transport URL to a browser URL without credentials or transport-only options. */
 export function remoteWebsite(raw: string | null): string | null {
+  // eslint-disable-next-line no-control-regex -- intentional control character matching
   if (!raw || raw.length > 16384 || /[\s\u0000-\u001f\u007f]/.test(raw)) return null;
   let value = raw;
   if (!value.includes("://")) {

@@ -381,6 +381,7 @@
   });
 
   let matchesByLine = $derived.by(() => {
+    // eslint-disable-next-line svelte/prefer-svelte-reactivity -- local or immutable-clone collection
     const map = new Map<number, LineMatchRange[]>();
     if (!isSearchOpen || !debouncedQuery.trim()) return map;
     for (let i = 0; i < searchMatches.length; i += 1) {
@@ -1264,7 +1265,7 @@
                   {#if tokens.length === 0}
                     <span>&nbsp;</span>
                   {:else if spans}
-                    {#each spans as span}
+                    {#each spans as span, _i2 (_i2)}
                       <span
                         class="{tokenClass(span.type)} {span.match === 'active'
                           ? 'rounded-sm bg-warn text-onWarn'
@@ -1280,7 +1281,7 @@
                       </span>
                     {/each}
                   {:else}
-                    {#each tokens as token, tokIdx}
+                    {#each tokens as token, tokIdx (tokIdx)}
                       <!-- Justified: Cmd/Ctrl+click navigates to symbol definition without altering keyboard tab order on thousands of inline tokens. -->
                       <!-- svelte-ignore a11y_no_static_element_interactions -->
                       <!-- svelte-ignore a11y_click_events_have_key_events -->
@@ -1329,7 +1330,7 @@
         </div>
         {#if matchTicks.length > 0}
           <div class="pointer-events-none absolute inset-y-1 right-0.5 w-1.5" aria-hidden="true" data-find-overview>
-            {#each matchTicks as tick}
+            {#each matchTicks as tick, _i (_i)}
               <span
                 class="absolute inset-x-0 h-0.5 rounded-full {tick.active ? 'bg-warn' : 'bg-warn/45'}"
                 style:top="{tick.topPercent}%"
