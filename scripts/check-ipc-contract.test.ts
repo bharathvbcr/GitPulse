@@ -452,8 +452,9 @@ describe("annotated but unregistered commands", { timeout: 30_000 }, () => {
     // 552 with #627's cmd_host_load_cancel_launch (cancel a CLI/MCP ticket in
     // the cross-process launch lease pool; #627's enqueue command was not taken).
     // 553 with #960's cmd_mcp_inspector_stats (MCP inspector latency & per-tool stats).
+    // 555 with #964's cmd_spend_breaker_waive and cmd_spend_breaker_revoke_waiver.
     // This is the annotated-command count `bun run check:ipc` reports.
-    expect(found.size).toBe(553);
+    expect(found.size).toBe(555);
     expect(found.has("cmd_turn_checkpoint_settings")).toBe(true);
     expect(found.has("cmd_turn_checkpoint_settings_save")).toBe(true);
     for (const editCmd of [

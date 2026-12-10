@@ -3,9 +3,11 @@ import {
   computeLiveSpendHud,
   computeRunSpendBadge,
   formatCompactTokens,
+  formatRemainingWaiver,
   formatUsd,
   inferContextWindowTokens,
   type RunSpendSummary,
+  validateCapUsdInput,
   type SpendSummary,
 } from "./spendHud";
 
@@ -156,5 +158,66 @@ describe("spendHud", () => {
     });
     expect(tripped.alertLevel).toBe("tripped");
     expect(tripped.alertReason).toContain("$5.20");
+  });
+
+  it("surfaces waived state with soonest waiver expiry and validates cap bounds", () => {
+    const hud = computeLiveSpendHud({
+      summary: {
+        repo_path: "/repo",
+        period_ym: "2026-12",
+        pricing_source: "models.dev_baseline",
+        today_cost_usd: 26,
+        today_cost_nano_usd: 26_000_000_000,
+        today_input_tokens: 1000,
+        today_output_tokens: 500,
+        today_cache_read_tokens: 0,
+        today_cache_creation_tokens: 0,
+        month_cost_usd: 26,
+        month_cost_nano_usd: 26_000_000_000,
+        total_input_tokens: 1000,
+        total_output_tokens: 500,
+        total_cache_read_tokens: 0,
+        total_cache_creation_tokens: 0,
+        sessions: [],
+        breakers: { enabled: true, daily_cap_usd: 25, session_cap_usd: 5 },
+        breaker_status: {
+          armed: true,
+          tripped: false,
+          daily_tripped: false,
+          tripped_sessions: [],
+          waived: true,
+          daily_waived: true,
+          waived_sessions: [],
+          active_waivers: [
+            {
+              id: "wvr_late",
+              scope: "daily",
+              expires_at_utc: "2026-12-10T18:00:00.000Z",
+            },
+            {
+              id: "wvr_soon",
+              scope: "daily",
+              expires_at_utc: "2026-12-10T15:30:00.000Z",
+              reason: "finish migration",
+            },
+          ],
+          reason: "2 temporary spend waivers active.",
+        },
+      },
+    });
+    expect(hud.alertLevel).toBe("waived");
+    expect(hud.activeWaiverCount).toBe(2);
+    expect(hud.soonestWaiverExpiryUtc).toBe("2026-12-10T15:30:00.000Z");
+
+    const nowMs = Date.parse("2026-12-10T15:00:00.000Z");
+    expect(formatRemainingWaiver("2026-12-10T15:30:00.000Z", nowMs)).toBe("30m left");
+    expect(formatRemainingWaiver("2026-12-10T16:15:00.000Z", nowMs)).toBe("1h 15m left");
+    expect(formatRemainingWaiver("2026-12-10T14:59:00.000Z", nowMs)).toBe("expired");
+
+    expect(validateCapUsdInput("")).toEqual({ value: null, error: null });
+    expect(validateCapUsdInput("25.50")).toEqual({ value: 25.5, error: null });
+    expect(validateCapUsdInput("0").error).toContain("$0.01");
+    expect(validateCapUsdInput("-1").error).toContain("$0.01");
+    expect(validateCapUsdInput("200000").error).toContain("$100,000");
   });
 });

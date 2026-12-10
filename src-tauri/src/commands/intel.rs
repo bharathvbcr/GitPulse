@@ -567,8 +567,28 @@ pub async fn cmd_run_spend_summary(
 #[allow(dead_code)]
 pub async fn cmd_spend_breakers_save(
     config: crate::insights::spend::SpendBreakerConfig,
+    repo_path: Option<String>,
 ) -> Result<crate::insights::spend::SpendBreakerConfig, IpcError> {
-    off_thread(move || crate::insights::spend::save_breaker_config(config)).await
+    off_thread(move || crate::insights::spend::save_breaker_config(config, repo_path)).await
+}
+
+/// Grant a time-bounded or session-scoped temporary spend circuit-breaker waiver.
+#[tauri::command(async)]
+#[allow(dead_code)]
+pub async fn cmd_spend_breaker_waive(
+    request: crate::insights::spend::SpendBreakerWaiveRequest,
+) -> Result<crate::insights::spend::SpendBreakerConfig, IpcError> {
+    off_thread(move || crate::insights::spend::grant_breaker_waiver(request)).await
+}
+
+/// Revoke an active spend circuit-breaker waiver early and re-arm enforcement.
+#[tauri::command(async)]
+#[allow(dead_code)]
+pub async fn cmd_spend_breaker_revoke_waiver(
+    waiver_id: String,
+    repo_path: Option<String>,
+) -> Result<crate::insights::spend::SpendBreakerConfig, IpcError> {
+    off_thread(move || crate::insights::spend::revoke_breaker_waiver(waiver_id, repo_path)).await
 }
 
 /// List configured custom forge hosts and built-in forges with token status (never plaintext tokens).

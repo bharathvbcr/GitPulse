@@ -6,17 +6,26 @@
 //!   and sign-in-free (`requires_sign_in: false`, `paywalled: false`, zero network).
 
 use crate::ipc_error::CommandError;
-use crate::ledger::{query_readonly_page, visit_readonly_usage_events, EventQuery};
+use crate::ledger::{
+    append, query_readonly_page, visit_readonly_usage_events, ActorKind, Draft, EventQuery, Outcome,
+};
 use serde::de::{self, Deserializer, IgnoredAny, MapAccess, SeqAccess, Visitor};
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::io::{Read as _, Write as _};
 use std::path::{Path, PathBuf};
 
 pub const SPEND_BREAKERS_FILE: &str = "spend-breakers.json";
 pub const MODELS_PRICING_CACHE_FILE: &str = "models-pricing-cache.json";
+pub const SPEND_AUDIT_ACTION_UPDATED: &str = "spend.breaker_updated";
+pub const SPEND_AUDIT_ACTION_WAIVED: &str = "spend.breaker_waived";
+pub const SPEND_AUDIT_ACTION_REVOKED: &str = "spend.breaker_waiver_revoked";
 const MAX_CONFIG_BYTES: u64 = 64 * 1024;
+const MAX_WAIVER_REASON_CHARS: usize = 240;
+const MAX_WAIVER_ID_CHARS: usize = 128;
+const MAX_WAIVER_DURATION_MINUTES: u64 = 24 * 60;
+const MAX_RECENT_AUDIT_EVENTS: usize = 12;
 const MAX_PRICING_CACHE_BYTES: u64 = 256 * 1024;
 const MAX_USAGE_EVENTS_PER_PERIOD: usize = 500_000;
 const MAX_LEDGER_READ_BYTES: usize = 4 * 1024 * 1024;
@@ -411,6 +420,62 @@ pub fn nano_to_usd(nano: u64) -> f64 {
     (nano as f64) / NANO_PER_USD
 }
 
+/// Scope for a temporary spend circuit-breaker waiver.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SpendWaiverScope {
+    Daily,
+    Session,
+}
+
+/// Time-bounded or session-scoped temporary override persisted in `spend-breakers.json`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SpendBreakerWaiver {
+    pub id: String,
+    pub scope: SpendWaiverScope,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub temp_cap_delta_usd: Option<f64>,
+    pub expires_at_utc: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub created_at_utc: Option<String>,
+}
+
+/// Request payload for granting a temporary waiver via IPC.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SpendBreakerWaiveRequest {
+    #[serde(default)]
+    pub repo_path: Option<String>,
+    pub scope: SpendWaiverScope,
+    #[serde(default)]
+    pub session_id: Option<String>,
+    #[serde(default)]
+    pub duration_minutes: Option<u64>,
+    #[serde(default)]
+    pub until_end_of_utc_day: bool,
+    #[serde(default)]
+    pub temp_cap_delta_usd: Option<f64>,
+    #[serde(default)]
+    pub reason: Option<String>,
+}
+
+/// Summary of a recent spend breaker audit entry from the local repository ledger.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SpendBreakerAuditEvent {
+    pub id: i64,
+    pub ts_utc: String,
+    pub action: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub object: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub detail_json: Option<String>,
+}
+
 /// Configurable solo daily & per-session USD runaway circuit breakers (100% local & free in Primary).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct SpendBreakerConfig {
@@ -419,6 +484,8 @@ pub struct SpendBreakerConfig {
     pub daily_cap_usd: Option<f64>,
     #[serde(default)]
     pub session_cap_usd: Option<f64>,
+    #[serde(default)]
+    pub active_waivers: Vec<SpendBreakerWaiver>,
 }
 
 impl Default for SpendBreakerConfig {
@@ -427,8 +494,58 @@ impl Default for SpendBreakerConfig {
             enabled: true,
             daily_cap_usd: Some(25.0),
             session_cap_usd: Some(5.0),
+            active_waivers: Vec::new(),
         }
     }
+}
+
+fn validate_waiver(waiver: &SpendBreakerWaiver) -> Result<(), String> {
+    let id = waiver.id.trim();
+    if id.is_empty() || id.chars().count() > MAX_WAIVER_ID_CHARS {
+        return Err("Waiver id must be non-empty and at most 128 characters.".to_string());
+    }
+    if crate::ledger::ids::parse_event_time(&waiver.expires_at_utc).is_none() {
+        return Err("Waiver requires an explicit UTC ISO-8601 expiration timestamp.".to_string());
+    }
+    if waiver.scope == SpendWaiverScope::Session {
+        let valid_sid = waiver
+            .session_id
+            .as_deref()
+            .map(str::trim)
+            .is_some_and(|s| !s.is_empty() && s.chars().count() <= MAX_WAIVER_ID_CHARS);
+        if !valid_sid {
+            return Err("Session waiver requires a non-empty target session_id.".to_string());
+        }
+    }
+    if let Some(delta) = waiver.temp_cap_delta_usd {
+        if !delta.is_finite() || delta <= 0.0 || delta > MAX_CAP_USD {
+            return Err(format!(
+                "Temporary cap delta must be greater than $0.00 and at most ${MAX_CAP_USD:.0}."
+            ));
+        }
+    }
+    if let Some(reason) = waiver.reason.as_deref() {
+        if reason.chars().count() > MAX_WAIVER_REASON_CHARS {
+            return Err(format!(
+                "Waiver reason must be at most {MAX_WAIVER_REASON_CHARS} characters."
+            ));
+        }
+    }
+    Ok(())
+}
+
+pub fn prune_expired_waivers(
+    waivers: &[SpendBreakerWaiver],
+    now_ms: u64,
+) -> Vec<SpendBreakerWaiver> {
+    waivers
+        .iter()
+        .filter(|w| {
+            crate::ledger::ids::parse_event_time(&w.expires_at_utc)
+                .is_some_and(|exp_ms| exp_ms > now_ms)
+        })
+        .cloned()
+        .collect()
 }
 
 pub fn validate_breaker_config(cfg: &SpendBreakerConfig) -> Result<(), String> {
@@ -437,12 +554,15 @@ pub fn validate_breaker_config(cfg: &SpendBreakerConfig) -> Result<(), String> {
         ("Per-session USD cap", cfg.session_cap_usd),
     ] {
         if let Some(val) = cap {
-            if !val.is_finite() || val <= 0.0 || val > MAX_CAP_USD {
+            if !val.is_finite() || val < 0.01 || val > MAX_CAP_USD {
                 return Err(format!(
-                    "{label} must be greater than $0.00 and at most ${MAX_CAP_USD:.0}."
+                    "{label} must be between $0.01 and ${MAX_CAP_USD:.0}."
                 ));
             }
         }
+    }
+    for waiver in &cfg.active_waivers {
+        validate_waiver(waiver)?;
     }
     Ok(())
 }
@@ -475,12 +595,27 @@ pub fn save_breaker_config_in_dir(
     config_dir: &Path,
     cfg: &SpendBreakerConfig,
 ) -> Result<SpendBreakerConfig, String> {
-    validate_breaker_config(cfg)?;
+    save_breaker_config_at_in_dir(config_dir, cfg, crate::ledger::ids::now_millis())
+}
+
+pub fn save_breaker_config_at_in_dir(
+    config_dir: &Path,
+    cfg: &SpendBreakerConfig,
+    now_ms: u64,
+) -> Result<SpendBreakerConfig, String> {
+    let mut normalized = cfg.clone();
+    normalized.active_waivers = prune_expired_waivers(&normalized.active_waivers, now_ms);
+    validate_breaker_config(&normalized)?;
     let path = config_dir.join(SPEND_BREAKERS_FILE);
-    let bytes = serde_json::to_vec_pretty(cfg)
+    let bytes = serde_json::to_vec_pretty(&normalized)
         .map_err(|e| format!("Could not serialize {SPEND_BREAKERS_FILE}: {e}"))?;
+    if bytes.len() as u64 > MAX_CONFIG_BYTES {
+        return Err(format!(
+            "{SPEND_BREAKERS_FILE} exceeds the {MAX_CONFIG_BYTES} byte limit; revoke old waivers before adding more."
+        ));
+    }
     write_private_file_atomic(&path, &bytes, SPEND_BREAKERS_FILE)?;
-    Ok(cfg.clone())
+    Ok(normalized)
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -509,6 +644,16 @@ pub struct SpendBreakerStatus {
     pub tripped_sessions: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reason: Option<String>,
+    #[serde(default)]
+    pub waived: bool,
+    #[serde(default)]
+    pub daily_waived: bool,
+    #[serde(default)]
+    pub waived_sessions: Vec<String>,
+    #[serde(default)]
+    pub active_waivers: Vec<SpendBreakerWaiver>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub effective_daily_cap_usd: Option<f64>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -535,6 +680,8 @@ pub struct SpendSummary {
     pub sessions: Vec<SessionSpendRow>,
     pub breakers: SpendBreakerConfig,
     pub breaker_status: SpendBreakerStatus,
+    #[serde(default)]
+    pub recent_audit_events: Vec<SpendBreakerAuditEvent>,
 }
 
 /// Exact, age-independent spend summary for one agent run across its session IDs.
@@ -803,6 +950,22 @@ pub fn evaluate_breakers(
     today_cost_usd: f64,
     sessions: &[SessionSpendRow],
 ) -> SpendBreakerStatus {
+    evaluate_breakers_at(
+        breakers,
+        today_cost_usd,
+        sessions,
+        crate::ledger::ids::now_millis(),
+    )
+}
+
+/// Evaluates solo daily/session runaway circuit breakers at an explicit UTC millisecond timestamp.
+pub fn evaluate_breakers_at(
+    breakers: &SpendBreakerConfig,
+    today_cost_usd: f64,
+    sessions: &[SessionSpendRow],
+    now_ms: u64,
+) -> SpendBreakerStatus {
+    let active_waivers = prune_expired_waivers(&breakers.active_waivers, now_ms);
     if !breakers.enabled {
         return SpendBreakerStatus {
             armed: false,
@@ -810,27 +973,91 @@ pub fn evaluate_breakers(
             daily_tripped: false,
             tripped_sessions: Vec::new(),
             reason: None,
+            waived: false,
+            daily_waived: false,
+            waived_sessions: Vec::new(),
+            active_waivers,
+            effective_daily_cap_usd: breakers.daily_cap_usd,
         };
     }
-    let daily_tripped = breakers
+
+    let mut daily_snoozed = false;
+    let mut daily_delta_usd = 0.0_f64;
+    let mut snoozed_sessions: BTreeSet<String> = BTreeSet::new();
+    let mut session_deltas: BTreeMap<String, f64> = BTreeMap::new();
+
+    for waiver in &active_waivers {
+        match waiver.scope {
+            SpendWaiverScope::Daily => match waiver.temp_cap_delta_usd {
+                Some(delta) if delta.is_finite() && delta > 0.0 => {
+                    daily_delta_usd = (daily_delta_usd + delta).min(MAX_CAP_USD);
+                }
+                _ => {
+                    daily_snoozed = true;
+                }
+            },
+            SpendWaiverScope::Session => {
+                if let Some(sid) = waiver
+                    .session_id
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    match waiver.temp_cap_delta_usd {
+                        Some(delta) if delta.is_finite() && delta > 0.0 => {
+                            let entry = session_deltas.entry(sid.to_string()).or_insert(0.0);
+                            *entry = (*entry + delta).min(MAX_CAP_USD);
+                        }
+                        _ => {
+                            snoozed_sessions.insert(sid.to_string());
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    let effective_daily_cap_usd = breakers
         .daily_cap_usd
-        .is_some_and(|cap| cap > 0.0 && today_cost_usd >= cap);
+        .map(|base| (base + daily_delta_usd).min(MAX_CAP_USD));
+    let daily_waived = daily_snoozed || daily_delta_usd > 0.0;
+    let daily_tripped = if daily_snoozed {
+        false
+    } else {
+        effective_daily_cap_usd.is_some_and(|cap| cap > 0.0 && today_cost_usd >= cap)
+    };
+
+    let mut waived_session_set: BTreeSet<String> = snoozed_sessions.clone();
+    for sid in session_deltas.keys() {
+        waived_session_set.insert(sid.clone());
+    }
+    let waived_sessions: Vec<String> = waived_session_set.into_iter().collect();
+
     let tripped_sessions: Vec<String> = breakers
         .session_cap_usd
         .map(|cap| {
             sessions
                 .iter()
-                .filter(|s| cap > 0.0 && s.cost_usd >= cap)
+                .filter(|s| {
+                    if snoozed_sessions.contains(&s.session_id) {
+                        return false;
+                    }
+                    let delta = session_deltas.get(&s.session_id).copied().unwrap_or(0.0);
+                    let eff_cap = (cap + delta).min(MAX_CAP_USD);
+                    eff_cap > 0.0 && s.cost_usd >= eff_cap
+                })
                 .map(|s| s.session_id.clone())
                 .collect()
         })
         .unwrap_or_default();
+
     let tripped = daily_tripped || !tripped_sessions.is_empty();
+    let waived = !active_waivers.is_empty();
     let reason = if daily_tripped {
         Some(format!(
             "Daily AI spend cap reached (${:.2} / ${:.2}).",
             today_cost_usd,
-            breakers.daily_cap_usd.unwrap_or(0.0)
+            effective_daily_cap_usd.unwrap_or(0.0)
         ))
     } else if !tripped_sessions.is_empty() {
         Some(format!(
@@ -838,16 +1065,60 @@ pub fn evaluate_breakers(
             tripped_sessions.len(),
             breakers.session_cap_usd.unwrap_or(0.0)
         ))
+    } else if waived {
+        Some(format!(
+            "{} temporary spend waiver{} active.",
+            active_waivers.len(),
+            if active_waivers.len() == 1 { "" } else { "s" }
+        ))
     } else {
         None
     };
+
     SpendBreakerStatus {
         armed: true,
         tripped,
         daily_tripped,
         tripped_sessions,
         reason,
+        waived,
+        daily_waived,
+        waived_sessions,
+        active_waivers,
+        effective_daily_cap_usd,
     }
+}
+
+fn read_recent_audit_events(repo_str: &str) -> Vec<SpendBreakerAuditEvent> {
+    let mut collected: Vec<SpendBreakerAuditEvent> = Vec::new();
+    for action in [
+        SPEND_AUDIT_ACTION_WAIVED,
+        SPEND_AUDIT_ACTION_REVOKED,
+        SPEND_AUDIT_ACTION_UPDATED,
+    ] {
+        let query = EventQuery {
+            limit: MAX_RECENT_AUDIT_EVENTS as u32,
+            descending: true,
+            action: Some(action.to_string()),
+            ..Default::default()
+        };
+        let Ok(Some(page)) = query_readonly_page(repo_str, &query, MAX_LEDGER_READ_BYTES) else {
+            continue;
+        };
+        for ev in page.events {
+            collected.push(SpendBreakerAuditEvent {
+                id: ev.id,
+                ts_utc: ev.ts_utc,
+                action: ev.action,
+                session_id: ev.session_id,
+                object: ev.object,
+                detail_json: ev.detail_json,
+            });
+        }
+    }
+    collected.sort_by(|a, b| b.ts_utc.cmp(&a.ts_utc).then_with(|| b.id.cmp(&a.id)));
+    collected.truncate(MAX_RECENT_AUDIT_EVENTS);
+    collected
 }
 
 /// Computes local AI spend summary and circuit-breaker verdict from ingested
@@ -999,6 +1270,13 @@ pub fn spend_summary_in_dir(
 
     let today_cost_usd = nano_to_usd(today_nano);
     let breaker_status = evaluate_breakers(&breakers, today_cost_usd, &sessions);
+    for row in &mut sessions {
+        row.tripped = breaker_status
+            .tripped_sessions
+            .iter()
+            .any(|sid| sid == &row.session_id);
+    }
+    let recent_audit_events = read_recent_audit_events(&repo_str);
 
     Ok(SpendSummary {
         repo_path: repo_str,
@@ -1019,6 +1297,7 @@ pub fn spend_summary_in_dir(
         sessions,
         breakers,
         breaker_status,
+        recent_audit_events,
     })
 }
 
@@ -1187,7 +1466,7 @@ pub fn hook_refusal_in_dir(
             .reason
             .unwrap_or_else(|| "Daily AI spend cap reached.".to_string());
         return Some(format!(
-            "spend_breaker_tripped: {detail} Raise or disable the solo spend circuit breaker in Settings to resume."
+            "spend_breaker_tripped: {detail} Grant a temporary waiver from the Live Spend HUD or adjust caps in Settings to resume."
         ));
     }
     let sid = session_id.trim();
@@ -1199,7 +1478,7 @@ pub fn hook_refusal_in_dir(
             .any(|s| s == sid)
     {
         return Some(format!(
-            "spend_breaker_tripped: Session {sid} reached the ${:.2} per-session AI spend circuit breaker cap.",
+            "spend_breaker_tripped: Session {sid} reached the ${:.2} per-session AI spend circuit breaker cap. Waive this session from the Live Spend HUD or adjust caps in Settings to resume.",
             breakers.session_cap_usd.unwrap_or(0.0)
         ));
     }
@@ -1256,10 +1535,218 @@ pub fn run_spend_summary(
     run_spend_summary_in_dir(repo_path, session_ids, effective_config_dir().as_deref())
 }
 
-pub fn save_breaker_config(cfg: SpendBreakerConfig) -> Result<SpendBreakerConfig, CommandError> {
+fn append_spend_audit_event(
+    repo_path: Option<&str>,
+    action: &str,
+    session_id: Option<String>,
+    object: Option<String>,
+    detail: serde_json::Value,
+) -> Result<(), CommandError> {
+    let Some(raw) = repo_path.map(str::trim).filter(|s| !s.is_empty()) else {
+        return Ok(());
+    };
+    let resolved = crate::engine::git_cli::validate_repo(raw)?;
+    let repo_str = resolved.to_string_lossy().into_owned();
+    append(Draft {
+        repo_path: repo_str,
+        action: action.to_string(),
+        actor_kind: Some(ActorKind::Human),
+        actor_id: Some("solo-developer".to_string()),
+        session_id,
+        object,
+        outcome: Some(Outcome::Ok),
+        detail_json: Some(detail.to_string()),
+        ..Default::default()
+    })
+    .map_err(|e| {
+        CommandError::plain(format!("Could not append {action} ledger audit event: {e}"))
+    })?;
+    Ok(())
+}
+
+pub fn save_breaker_config_with_audit_in_dir(
+    config_dir: &Path,
+    cfg: &SpendBreakerConfig,
+    repo_path: Option<&str>,
+) -> Result<SpendBreakerConfig, CommandError> {
+    let saved = save_breaker_config_in_dir(config_dir, cfg).map_err(CommandError::plain)?;
+    append_spend_audit_event(
+        repo_path,
+        SPEND_AUDIT_ACTION_UPDATED,
+        None,
+        Some("spend-breakers".to_string()),
+        serde_json::json!({
+            "enabled": saved.enabled,
+            "daily_cap_usd": saved.daily_cap_usd,
+            "session_cap_usd": saved.session_cap_usd,
+            "active_waiver_count": saved.active_waivers.len(),
+        }),
+    )?;
+    Ok(saved)
+}
+
+pub fn grant_breaker_waiver_in_dir(
+    config_dir: &Path,
+    request: &SpendBreakerWaiveRequest,
+) -> Result<SpendBreakerConfig, CommandError> {
+    grant_breaker_waiver_at_in_dir(config_dir, request, crate::ledger::ids::now_millis())
+}
+
+pub fn grant_breaker_waiver_at_in_dir(
+    config_dir: &Path,
+    request: &SpendBreakerWaiveRequest,
+    now_ms: u64,
+) -> Result<SpendBreakerConfig, CommandError> {
+    let expires_ms = if request.until_end_of_utc_day {
+        let day_ms: u64 = 86_400_000;
+        ((now_ms / day_ms) + 1).saturating_mul(day_ms)
+    } else if let Some(mins) = request.duration_minutes {
+        if mins == 0 || mins > MAX_WAIVER_DURATION_MINUTES {
+            return Err(CommandError::plain(format!(
+                "Waiver duration must be between 1 and {MAX_WAIVER_DURATION_MINUTES} minutes."
+            )));
+        }
+        now_ms.saturating_add(mins.saturating_mul(60_000))
+    } else if request.scope == SpendWaiverScope::Session {
+        let day_ms: u64 = 86_400_000;
+        ((now_ms / day_ms) + 1).saturating_mul(day_ms)
+    } else {
+        return Err(CommandError::plain(
+            "Waiver requires an explicit duration or end-of-day expiration.",
+        ));
+    };
+
+    let session_id = request
+        .session_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    if request.scope == SpendWaiverScope::Session && session_id.is_none() {
+        return Err(CommandError::plain(
+            "Session waiver requires a target session_id.",
+        ));
+    }
+
+    let reason = request
+        .reason
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|s| s.chars().take(MAX_WAIVER_REASON_CHARS).collect::<String>());
+
+    let waiver = SpendBreakerWaiver {
+        id: format!("wvr_{}", crate::ledger::ids::ulid(now_ms)),
+        scope: request.scope,
+        session_id: session_id.clone(),
+        temp_cap_delta_usd: request.temp_cap_delta_usd,
+        expires_at_utc: crate::ledger::ids::iso8601_utc(expires_ms),
+        reason: reason.clone(),
+        created_at_utc: Some(crate::ledger::ids::iso8601_utc(now_ms)),
+    };
+    validate_waiver(&waiver).map_err(CommandError::plain)?;
+
+    let mut cfg = load_breaker_config_in_dir(Some(config_dir));
+    cfg.active_waivers = prune_expired_waivers(&cfg.active_waivers, now_ms);
+    cfg.active_waivers.push(waiver.clone());
+
+    let saved =
+        save_breaker_config_at_in_dir(config_dir, &cfg, now_ms).map_err(CommandError::plain)?;
+    append_spend_audit_event(
+        request.repo_path.as_deref(),
+        SPEND_AUDIT_ACTION_WAIVED,
+        session_id,
+        Some(waiver.id.clone()),
+        serde_json::json!({
+            "waiver_id": waiver.id,
+            "scope": waiver.scope,
+            "session_id": waiver.session_id,
+            "temp_cap_delta_usd": waiver.temp_cap_delta_usd,
+            "expires_at_utc": waiver.expires_at_utc,
+            "reason": waiver.reason,
+        }),
+    )?;
+    Ok(saved)
+}
+
+pub fn revoke_breaker_waiver_in_dir(
+    config_dir: &Path,
+    waiver_id: &str,
+    repo_path: Option<&str>,
+) -> Result<SpendBreakerConfig, CommandError> {
+    revoke_breaker_waiver_at_in_dir(
+        config_dir,
+        waiver_id,
+        repo_path,
+        crate::ledger::ids::now_millis(),
+    )
+}
+
+pub fn revoke_breaker_waiver_at_in_dir(
+    config_dir: &Path,
+    waiver_id: &str,
+    repo_path: Option<&str>,
+    now_ms: u64,
+) -> Result<SpendBreakerConfig, CommandError> {
+    let target = waiver_id.trim();
+    if target.is_empty() {
+        return Err(CommandError::plain("Waiver id must be non-empty."));
+    }
+    let mut cfg = load_breaker_config_in_dir(Some(config_dir));
+    let mut revoked: Option<SpendBreakerWaiver> = None;
+    cfg.active_waivers.retain(|w| {
+        if w.id == target && revoked.is_none() {
+            revoked = Some(w.clone());
+            false
+        } else {
+            true
+        }
+    });
+    let saved =
+        save_breaker_config_at_in_dir(config_dir, &cfg, now_ms).map_err(CommandError::plain)?;
+    if let Some(removed) = revoked {
+        append_spend_audit_event(
+            repo_path,
+            SPEND_AUDIT_ACTION_REVOKED,
+            removed.session_id.clone(),
+            Some(removed.id.clone()),
+            serde_json::json!({
+                "waiver_id": removed.id,
+                "scope": removed.scope,
+                "session_id": removed.session_id,
+                "temp_cap_delta_usd": removed.temp_cap_delta_usd,
+                "expires_at_utc": removed.expires_at_utc,
+                "reason": removed.reason,
+            }),
+        )?;
+    }
+    Ok(saved)
+}
+
+pub fn save_breaker_config(
+    cfg: SpendBreakerConfig,
+    repo_path: Option<String>,
+) -> Result<SpendBreakerConfig, CommandError> {
     let dir = effective_config_dir()
         .ok_or_else(|| CommandError::plain("Could not resolve configuration directory."))?;
-    save_breaker_config_in_dir(&dir, &cfg).map_err(CommandError::plain)
+    save_breaker_config_with_audit_in_dir(&dir, &cfg, repo_path.as_deref())
+}
+
+pub fn grant_breaker_waiver(
+    request: SpendBreakerWaiveRequest,
+) -> Result<SpendBreakerConfig, CommandError> {
+    let dir = effective_config_dir()
+        .ok_or_else(|| CommandError::plain("Could not resolve configuration directory."))?;
+    grant_breaker_waiver_in_dir(&dir, &request)
+}
+
+pub fn revoke_breaker_waiver(
+    waiver_id: String,
+    repo_path: Option<String>,
+) -> Result<SpendBreakerConfig, CommandError> {
+    let dir = effective_config_dir()
+        .ok_or_else(|| CommandError::plain("Could not resolve configuration directory."))?;
+    revoke_breaker_waiver_in_dir(&dir, &waiver_id, repo_path.as_deref())
 }
 
 #[cfg(test)]
@@ -1362,6 +1849,7 @@ mod tests {
                 enabled: true,
                 daily_cap_usd: Some(1.0),
                 session_cap_usd: Some(0.5),
+                active_waivers: Vec::new(),
             },
         )
         .unwrap();
@@ -1489,21 +1977,25 @@ mod tests {
                 enabled: true,
                 daily_cap_usd: Some(0.0),
                 session_cap_usd: None,
+                active_waivers: Vec::new(),
             },
             SpendBreakerConfig {
                 enabled: true,
                 daily_cap_usd: Some(-5.0),
                 session_cap_usd: None,
+                active_waivers: Vec::new(),
             },
             SpendBreakerConfig {
                 enabled: true,
                 daily_cap_usd: Some(f64::NAN),
                 session_cap_usd: None,
+                active_waivers: Vec::new(),
             },
             SpendBreakerConfig {
                 enabled: true,
                 daily_cap_usd: None,
                 session_cap_usd: Some(250_000.0),
+                active_waivers: Vec::new(),
             },
         ] {
             assert!(validate_breaker_config(&bad).is_err());
@@ -1825,6 +2317,7 @@ mod tests {
                 enabled: true,
                 daily_cap_usd: Some(25.0),
                 session_cap_usd: Some(1.0),
+                active_waivers: Vec::new(),
             },
         )
         .unwrap();
@@ -2011,5 +2504,181 @@ mod tests {
         assert_eq!(summary_other_day.today_output_tokens, 0);
         assert_eq!(summary_other_day.today_cost_nano_usd, 0);
         assert_eq!(summary_other_day.total_input_tokens, 115_000);
+    }
+
+    #[test]
+    fn waivers_unblock_hooks_log_ledger_events_revoke_and_prune_expired() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = tempfile::tempdir().unwrap();
+        crate::test_support::git_in(repo.path(), &["init", "-q"]);
+        crate::test_support::trust_repo(repo.path());
+        let repo_str = repo
+            .path()
+            .canonicalize()
+            .unwrap()
+            .to_string_lossy()
+            .into_owned();
+
+        // Save caps with audit trail
+        save_breaker_config_with_audit_in_dir(
+            dir.path(),
+            &SpendBreakerConfig {
+                enabled: true,
+                daily_cap_usd: Some(1.0),
+                session_cap_usd: Some(0.5),
+                active_waivers: Vec::new(),
+            },
+            Some(&repo_str),
+        )
+        .unwrap();
+
+        let (today, period) = utc_today_and_period();
+        append(Draft {
+            repo_path: repo_str.clone(),
+            action: "session.usage".into(),
+            actor_kind: Some(ActorKind::Agent),
+            actor_id: Some("claude".into()),
+            session_id: Some("sess-waive".into()),
+            outcome: Some(Outcome::Ok),
+            detail_json: Some(
+                serde_json::json!({
+                    "model": "claude-sonnet-4-6",
+                    "usage": {
+                        "input": 200_000,
+                        "output": 50_000,
+                        "cache_read": 0,
+                        "cache_creation": 0
+                    }
+                })
+                .to_string(),
+            ),
+            ..Default::default()
+        })
+        .unwrap();
+
+        // Both daily ($1.35 >= $1.00) and session ($1.35 >= $0.50) are tripped.
+        assert!(hook_refusal_in_dir(&repo_str, "sess-waive", Some(dir.path())).is_some());
+
+        // Grant a daily snooze for 30m.
+        let after_daily = grant_breaker_waiver_in_dir(
+            dir.path(),
+            &SpendBreakerWaiveRequest {
+                repo_path: Some(repo_str.clone()),
+                scope: SpendWaiverScope::Daily,
+                session_id: None,
+                duration_minutes: Some(30),
+                until_end_of_utc_day: false,
+                temp_cap_delta_usd: None,
+                reason: Some("finish migration".into()),
+            },
+        )
+        .unwrap();
+        assert_eq!(after_daily.active_waivers.len(), 1);
+        let daily_waiver_id = after_daily.active_waivers[0].id.clone();
+
+        // Session is still tripped until waived.
+        let still_refused = hook_refusal_in_dir(&repo_str, "sess-waive", Some(dir.path()))
+            .expect("session cap should still refuse before session waiver");
+        assert!(still_refused.contains("sess-waive"), "{still_refused}");
+
+        // Grant a session waiver.
+        let after_session = grant_breaker_waiver_in_dir(
+            dir.path(),
+            &SpendBreakerWaiveRequest {
+                repo_path: Some(repo_str.clone()),
+                scope: SpendWaiverScope::Session,
+                session_id: Some("sess-waive".into()),
+                duration_minutes: Some(60),
+                until_end_of_utc_day: false,
+                temp_cap_delta_usd: None,
+                reason: Some("unblock edit".into()),
+            },
+        )
+        .unwrap();
+        assert_eq!(after_session.active_waivers.len(), 2);
+
+        // Hook is now unblocked and summary reports waived=true, tripped=false.
+        assert!(hook_refusal_in_dir(&repo_str, "sess-waive", Some(dir.path())).is_none());
+        let waived_summary =
+            spend_summary_in_dir(&repo_str, Some(dir.path()), Some(&today), Some(&period)).unwrap();
+        assert!(!waived_summary.breaker_status.tripped);
+        assert!(waived_summary.breaker_status.waived);
+        assert!(waived_summary.breaker_status.daily_waived);
+        assert_eq!(
+            waived_summary.breaker_status.waived_sessions,
+            vec!["sess-waive"]
+        );
+        assert_eq!(waived_summary.breaker_status.active_waivers.len(), 2);
+
+        // Revoke the daily waiver -> daily breaker re-arms immediately!
+        let after_revoke =
+            revoke_breaker_waiver_in_dir(dir.path(), &daily_waiver_id, Some(&repo_str)).unwrap();
+        assert_eq!(after_revoke.active_waivers.len(), 1);
+        assert!(hook_refusal_in_dir(&repo_str, "sess-waive", Some(dir.path())).is_some());
+
+        // Verify all three audit event types were recorded in the repository ledger.
+        let final_summary =
+            spend_summary_in_dir(&repo_str, Some(dir.path()), Some(&today), Some(&period)).unwrap();
+        let actions: Vec<&str> = final_summary
+            .recent_audit_events
+            .iter()
+            .map(|e| e.action.as_str())
+            .collect();
+        assert!(actions.contains(&SPEND_AUDIT_ACTION_UPDATED), "{actions:?}");
+        assert!(actions.contains(&SPEND_AUDIT_ACTION_WAIVED), "{actions:?}");
+        assert!(actions.contains(&SPEND_AUDIT_ACTION_REVOKED), "{actions:?}");
+
+        // Expired waivers are ignored by evaluate_breakers_at and pruned on save.
+        let now_ms = crate::ledger::ids::now_millis();
+        let expired_waiver = SpendBreakerWaiver {
+            id: "wvr_expired".into(),
+            scope: SpendWaiverScope::Daily,
+            session_id: None,
+            temp_cap_delta_usd: None,
+            expires_at_utc: crate::ledger::ids::iso8601_utc(now_ms.saturating_sub(60_000)),
+            reason: None,
+            created_at_utc: None,
+        };
+        let cfg_with_expired = SpendBreakerConfig {
+            enabled: true,
+            daily_cap_usd: Some(1.0),
+            session_cap_usd: None,
+            active_waivers: vec![expired_waiver],
+        };
+        let status = evaluate_breakers_at(&cfg_with_expired, 2.0, &[], now_ms);
+        assert!(status.daily_tripped);
+        assert!(!status.waived);
+        assert!(status.active_waivers.is_empty());
+
+        let pruned = save_breaker_config_at_in_dir(dir.path(), &cfg_with_expired, now_ms).unwrap();
+        assert!(pruned.active_waivers.is_empty());
+    }
+
+    #[test]
+    fn daily_temp_cap_delta_raises_effective_cap_until_expiry() {
+        let now_ms = crate::ledger::ids::now_millis();
+        let cfg = SpendBreakerConfig {
+            enabled: true,
+            daily_cap_usd: Some(25.0),
+            session_cap_usd: None,
+            active_waivers: vec![SpendBreakerWaiver {
+                id: "wvr_bump".into(),
+                scope: SpendWaiverScope::Daily,
+                session_id: None,
+                temp_cap_delta_usd: Some(10.0),
+                expires_at_utc: crate::ledger::ids::iso8601_utc(now_ms + 3_600_000),
+                reason: Some("+$10 bump".into()),
+                created_at_utc: None,
+            }],
+        };
+        let under = evaluate_breakers_at(&cfg, 30.0, &[], now_ms);
+        assert!(!under.daily_tripped);
+        assert!(under.waived);
+        assert_eq!(under.effective_daily_cap_usd, Some(35.0));
+
+        let over = evaluate_breakers_at(&cfg, 36.0, &[], now_ms);
+        assert!(over.daily_tripped);
+        assert!(over.tripped);
+        assert_eq!(over.effective_daily_cap_usd, Some(35.0));
     }
 }

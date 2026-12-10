@@ -116,6 +116,7 @@
   import ManviConnection from "./ManviConnection.svelte";
   import LocalModelServers from "./LocalModelServers.svelte";
   import ManviStewardSettings from "./ManviStewardSettings.svelte";
+  import SpendBreakersSettings from "./SpendBreakersSettings.svelte";
   import { harnessStore } from "../stores/harnessStore";
   import {
     MANVI_FOCUS_TARGETS,
@@ -1886,6 +1887,14 @@
                   </div>
                   <div data-setting="agent-shell-reads" hidden={!shown("agent-shell-reads")}>
                     <AgentShellReadsSetting active={isOpen && activeSection === "agents"} />
+                  </div>
+                </section>
+                <section class="gp-card p-4 flex flex-col gap-3" hidden={!any(["spend-breakers"])}>
+                  <div data-setting="spend-breakers" hidden={!shown("spend-breakers")}>
+                    <SpendBreakersSettings
+                      active={isOpen && activeSection === "agents"}
+                      repoPath={$repoStore.currentPath}
+                    />
                   </div>
                 </section>
                 <section class="gp-card p-4 flex flex-col gap-3" hidden={!any(["session-alerts", "bell-asks"])}>

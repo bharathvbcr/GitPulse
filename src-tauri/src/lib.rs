@@ -1214,6 +1214,8 @@ pub fn run() {
             cmd_spend_summary,
             cmd_run_spend_summary,
             cmd_spend_breakers_save,
+            cmd_spend_breaker_waive,
+            cmd_spend_breaker_revoke_waiver,
             cmd_ai_status,
             cmd_manvi_use,
             cmd_manvi_steward_status,
