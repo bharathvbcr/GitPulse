@@ -1,4 +1,6 @@
 <script lang="ts">
+  import { tick } from "svelte";
+  import { ChevronDown, ChevronRight } from "@lucide/svelte";
   import {
     healthSection,
     healthSectionDomId,
@@ -6,6 +8,7 @@
   } from "../../health/sections";
   import { formatSectionCount, isBounded, type SectionCount } from "../../health/counts";
   import { toneLabel } from "../../health/format";
+  import { healthFocusRequest, takeHealthFocusFor } from "../../health/focusRequest";
   import { roleTone } from "./tone";
   import type { HealthTone } from "../../health/summary";
 
@@ -36,6 +39,12 @@
      * past on the way to a table that looks authoritative.
      */
     caveat = null,
+    /** Whether this section can collapse into a disclosure row. Defaults to the catalog's `defaultCollapsed`. */
+    collapsible,
+    /** Controlled/bindable open state when collapsible. Defaults to false for `defaultCollapsed` sections, true otherwise. */
+    open = $bindable<boolean | undefined>(undefined),
+    /** Optional scope qualifier badge (e.g. "Machine-wide"). Defaults to the catalog's `scopeBadge`. */
+    scopeBadge,
     /** Controls for this section, rendered opposite the heading. */
     actions,
     children,
@@ -44,6 +53,9 @@
     count?: SectionCount | null;
     tone?: HealthTone | null;
     caveat?: string | null;
+    collapsible?: boolean;
+    open?: boolean;
+    scopeBadge?: string | null;
     actions?: import("svelte").Snippet;
     children: import("svelte").Snippet;
   } = $props();
@@ -51,7 +63,39 @@
   const spec = $derived(healthSection(id));
   const domId = $derived(healthSectionDomId(id));
   const headingId = $derived(healthSectionHeadingId(id));
+  const bodyId = $derived(`${domId}-body`);
   const bounded = $derived(count ? isBounded(count) : false);
+  const isCollapsible = $derived(collapsible ?? Boolean(spec?.defaultCollapsed));
+  const resolvedScopeBadge = $derived(scopeBadge !== undefined ? scopeBadge : (spec?.scopeBadge ?? null));
+
+  let internalOpen = $state<boolean | null>(null);
+  const isOpen = $derived(
+    !isCollapsible ? true : (open ?? internalOpen ?? !spec?.defaultCollapsed),
+  );
+
+  let sectionEl = $state<HTMLElement | null>(null);
+
+  function setOpen(next: boolean): void {
+    if (open !== undefined) open = next;
+    else internalOpen = next;
+  }
+
+  function toggle(): void {
+    setOpen(!isOpen);
+  }
+
+  $effect(() => {
+    const req = $healthFocusRequest;
+    if (!req || req.sectionId !== id) return;
+    if (!takeHealthFocusFor(id)) return;
+    if (isCollapsible && !isOpen) setOpen(true);
+    void tick().then(() => {
+      const target = sectionEl ?? document.getElementById(domId);
+      if (!target) return;
+      target.scrollIntoView({ behavior: "smooth", block: "start" });
+      target.focus({ preventScroll: true });
+    });
+  });
 </script>
 
 {#if spec}
@@ -60,31 +104,69 @@
        and the next Tab resumes from the top of the page, which is the usual
        way an in-page jump is unusable without a mouse. -->
   <section
+    bind:this={sectionEl}
     id={domId}
     tabindex="-1"
     aria-labelledby={headingId}
     aria-describedby={`${headingId}-desc`}
     data-health-section={id}
-    class="scroll-mt-2 space-y-2 focus:outline-hidden"
+    data-collapsed={isCollapsible && !isOpen ? "true" : undefined}
+    class={isCollapsible && !isOpen
+      ? "scroll-mt-2 rounded-xl border border-edge bg-surface/60 px-3 py-2 focus:outline-hidden"
+      : "scroll-mt-2 space-y-2 focus:outline-hidden"}
   >
     <span id={`${headingId}-desc`} class="sr-only">{spec.summary}</span>
     <div class="flex items-center justify-between gap-3 flex-wrap">
       <h3 id={headingId} class="gp-label flex items-baseline gap-2">
-        <span>{spec.heading}</span>
-        {#if count}
-          <!-- The count and its disclosure are one string from one owner, so
-               a bounded section cannot print only what survived the bound. -->
-          <span class="font-mono {bounded ? 'text-warn' : 'text-textMuted'}">({formatSectionCount(count)})</span>
-        {/if}
-        {#if tone}
-          <span class="gp-chip self-center" data-kind="label" data-tone={roleTone(tone)}>{toneLabel(tone)}</span>
+        {#if isCollapsible}
+          <button
+            type="button"
+            class="inline-flex items-center gap-1.5 text-left cursor-pointer hover:text-textPrimary focus-visible:outline-2 focus-visible:outline-accent rounded"
+            aria-expanded={isOpen}
+            aria-controls={bodyId}
+            data-health-section-toggle={id}
+            onclick={toggle}
+          >
+            {#if isOpen}
+              <ChevronDown size={13} class="shrink-0 text-textMuted" aria-hidden="true" />
+            {:else}
+              <ChevronRight size={13} class="shrink-0 text-textMuted" aria-hidden="true" />
+            {/if}
+            <span>{spec.heading}</span>
+            {#if count}
+              <!-- The count and its disclosure are one string from one owner, so
+                   a bounded section cannot print only what survived the bound. -->
+              <span class="font-mono {bounded ? 'text-warn' : 'text-textMuted'}">({formatSectionCount(count)})</span>
+            {/if}
+            {#if tone}
+              <span class="gp-chip self-center" data-kind="label" data-tone={roleTone(tone)}>{toneLabel(tone)}</span>
+            {/if}
+            {#if resolvedScopeBadge}
+              <span class="gp-chip self-center" data-kind="label" data-tone="neutral" data-testid="health-scope-badge">{resolvedScopeBadge}</span>
+            {/if}
+          </button>
+        {:else}
+          <span>{spec.heading}</span>
+          {#if count}
+            <!-- The count and its disclosure are one string from one owner, so
+                 a bounded section cannot print only what survived the bound. -->
+            <span class="font-mono {bounded ? 'text-warn' : 'text-textMuted'}">({formatSectionCount(count)})</span>
+          {/if}
+          {#if tone}
+            <span class="gp-chip self-center" data-kind="label" data-tone={roleTone(tone)}>{toneLabel(tone)}</span>
+          {/if}
+          {#if resolvedScopeBadge}
+            <span class="gp-chip self-center" data-kind="label" data-tone="neutral" data-testid="health-scope-badge">{resolvedScopeBadge}</span>
+          {/if}
         {/if}
       </h3>
       {@render actions?.()}
     </div>
-    {#if caveat}
-      <p class="text-meta text-warn leading-relaxed">{caveat}</p>
-    {/if}
-    {@render children()}
+    <div id={bodyId} hidden={isCollapsible && !isOpen} class="space-y-2">
+      {#if caveat}
+        <p class="text-meta text-warn leading-relaxed">{caveat}</p>
+      {/if}
+      {@render children()}
+    </div>
   </section>
 {/if}

@@ -1,13 +1,20 @@
 <script lang="ts">
+  import { fade, fly } from "svelte/transition";
+  import { X } from "@lucide/svelte";
   import { repoStore } from "../stores/repoStore";
   import { activeSectionFor } from "../views/viewRegistry";
+  import { portal } from "../dom/portal";
+  import { trapFocus } from "../ui/focusTrap";
+  import { LAYERS } from "../ui/layers";
+  import { backdropFade, backdropFadeOut, CARD_IN_MS, CARD_OUT_MS } from "../ui/transitions";
+  import { motionDuration } from "../motion/easing";
+  import { closeInsightsInspector, insightsInspectorState } from "../insights/inspectorStore";
   import ViewSectionPanel from "./ViewSectionPanel.svelte";
 
   /** Named once: the tab and its panel must agree on the id. */
   const view = "insights" as const;
   import LazyView, { type ViewLoader } from "./LazyView.svelte";
   const loadSearchInspector: ViewLoader = () => import("./insights/InsightsSearchInspector.svelte");
-  let toolsMode = $state<"closed" | "fts" | "mcp">("closed");
 
   /**
    * Insights: what this repository is like, as opposed to what is happening
@@ -35,39 +42,18 @@
   } = $props();
 
   const section = $derived(activeSectionFor("insights", $repoStore.viewSections));
+
+  function onDrawerKeydown(event: KeyboardEvent) {
+    if (event.key === "Escape") {
+      event.preventDefault();
+      event.stopPropagation();
+      closeInsightsInspector();
+    }
+  }
 </script>
 
 <div class="flex-1 flex flex-col min-h-0">
-  <div class="shrink-0 px-4 py-1.5 flex items-center gap-2 bg-surface/40">
-    <span class="text-micro text-textMuted">Provenance &amp; MCP:</span>
-    <button
-      type="button"
-      class="gp-btn"
-      data-size="sm"
-      aria-pressed={toolsMode === "fts"}
-      data-testid="insights-fts-toggle"
-      onclick={() => (toolsMode = toolsMode === "fts" ? "closed" : "fts")}
-    >
-      Cross-Session FTS5 Search
-    </button>
-    <button
-      type="button"
-      class="gp-btn"
-      data-size="sm"
-      aria-pressed={toolsMode === "mcp"}
-      data-testid="insights-mcp-toggle"
-      onclick={() => (toolsMode = toolsMode === "mcp" ? "closed" : "mcp")}
-    >
-      Live MCP Inspector
-    </button>
-  </div>
-  {#if toolsMode !== "closed"}
-    <div class="shrink-0 p-3 bg-surface/60">
-      <LazyView load={loadSearchInspector} name="Search & MCP Inspector" props={{ initialTab: toolsMode }} />
-    </div>
-  {/if}
   <ViewSectionPanel {view} {section}>
-
     {#if section === "coverage"}
       <LazyView load={loadCoverage} name="Coverage" />
     {:else if section === "health"}
@@ -79,3 +65,53 @@
     {/if}
   </ViewSectionPanel>
 </div>
+
+{#if $insightsInspectorState.open}
+  <div
+    use:portal={"body"}
+    class="fixed inset-0 flex justify-end bg-black/40"
+    style="z-index: {LAYERS.MODAL}"
+    in:fade={backdropFade()}
+    out:fade={backdropFadeOut()}
+    role="presentation"
+    onclick={(event) => {
+      if (event.target === event.currentTarget) closeInsightsInspector();
+    }}
+  >
+    <div
+      use:trapFocus
+      role="dialog"
+      aria-modal="true"
+      aria-labelledby="insights-inspector-title"
+      data-testid="insights-inspector-drawer"
+      tabindex="-1"
+      onkeydown={onDrawerKeydown}
+      in:fly={{ x: 24, duration: motionDuration(CARD_IN_MS) }}
+      out:fly={{ x: 24, duration: motionDuration(CARD_OUT_MS) }}
+      class="flex h-full w-full max-w-2xl flex-col bg-background shadow-2xl focus:outline-hidden"
+    >
+      <div class="gp-header shrink-0 justify-between px-4">
+        <h2 id="insights-inspector-title" class="gp-surface-title">
+          Session Search &amp; MCP Inspector
+        </h2>
+        <button
+          type="button"
+          class="gp-icon-btn"
+          data-size="sm"
+          aria-label="Close Session Search & MCP Inspector"
+          data-testid="insights-inspector-close"
+          onclick={closeInsightsInspector}
+        >
+          <X size={14} aria-hidden="true" />
+        </button>
+      </div>
+      <div class="flex-1 overflow-y-auto p-4">
+        <LazyView
+          load={loadSearchInspector}
+          name="Session Search & MCP Inspector"
+          props={{ initialTab: $insightsInspectorState.tab }}
+        />
+      </div>
+    </div>
+  </div>
+{/if}

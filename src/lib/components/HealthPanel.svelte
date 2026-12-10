@@ -106,6 +106,7 @@
   import { describeFailure } from "../ui/copy/describeFailure";
   import EmptyState from "./EmptyState.svelte";
   import PageHeader from "./PageHeader.svelte";
+  import InsightsToolsMenu from "./insights/InsightsToolsMenu.svelte";
   import { summarizeHealth, type HealthSummary, type HealthTone } from "../health/summary";
   import PageBody from "./PageBody.svelte";
   import { LIST_PREVIEW_ROWS, previewSlice } from "../ui/previewList";
@@ -899,6 +900,7 @@
   let agentLauncher = $state<PromptLauncher>("claude");
   let agentAction = $state<HealthAgentAction>("deps");
   let agentLaunching = $state(false);
+  let agentBarOpen = $state(false);
   let agentPreviewOpen = $state(false);
   let agentCopied = $state(false);
   let agentError = $state<string | null>(null);
@@ -935,6 +937,7 @@
    */
   async function sendSecretsToAgent() {
     agentAction = "secrets";
+    agentBarOpen = true;
     agentPreviewOpen = true;
     await tick();
     agentRunButton?.focus();
@@ -1358,6 +1361,21 @@
           {/if}
         </button>
       {/if}
+      {#if $repoStore.currentPath}
+        <button
+          type="button"
+          class="gp-btn"
+          data-size="md"
+          aria-expanded={agentBarOpen}
+          aria-controls="health-agent-bar"
+          data-testid="health-agent-toggle"
+          onclick={() => (agentBarOpen = !agentBarOpen)}
+          title="Send a health task to a coding agent"
+        >
+          <Terminal size={13} />
+          Agent
+        </button>
+      {/if}
       <button
         type="button"
         onclick={() => scan()}
@@ -1368,6 +1386,7 @@
         <RefreshCw size={13} class={loading ? "animate-spin" : ""} />
         Scan local
       </button>
+      <InsightsToolsMenu />
     {/snippet}
   </PageHeader>
 
@@ -1375,8 +1394,9 @@
        clipping at 1280px and has no room for two selects and three buttons.
        No `<details>` and no `overflow-auto` here — the health harness finds
        the permission disclosure and the scroller by position. -->
-  {#if $repoStore.currentPath}
+  {#if $repoStore.currentPath && agentBarOpen}
     <div
+      id="health-agent-bar"
       role="group"
       aria-label="Send a health task to a coding agent"
       class="px-4 py-1.5 flex flex-wrap items-center gap-x-2 gap-y-1.5 shrink-0 text-meta"

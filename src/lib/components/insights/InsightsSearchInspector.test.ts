@@ -9,17 +9,30 @@ const here = dirname(fileURLToPath(import.meta.url));
 const source = readFileSync(join(here, "InsightsSearchInspector.svelte"), "utf8");
 
 describe("InsightsSearchInspector", () => {
-  it("renders Cross-Session FTS5 Search by default", () => {
+  it("renders Agent Session Search by default with plain-language labels", () => {
     const { body } = render(InsightsSearchInspector, { props: { initialTab: "fts" } });
     expect(body).toContain('data-testid="insights-search-inspector"');
     expect(body).toContain('data-testid="fts-search-input"');
     expect(body).toContain('data-testid="fts-search-btn"');
+    expect(body).toContain("Agent Session Search");
+    expect(body).toContain("MCP Call Inspector");
+    expect(body).not.toContain("FTS5");
+    expect(body).not.toContain("BM25");
+    expect(body).not.toContain("ring buffer");
   });
 
-  it("renders Live MCP Call Inspector controls when opened on mcp tab", () => {
+  it("renders MCP Call Inspector controls when opened on mcp tab", () => {
     const { body } = render(InsightsSearchInspector, { props: { initialTab: "mcp" } });
     expect(body).toContain('data-testid="mcp-inspector-filter"');
     expect(body).toContain('data-testid="mcp-inspector-refresh"');
+  });
+
+  it("uses plain-language copy instead of internal search/buffer terms", () => {
+    expect(source).not.toContain("Cross-Session FTS5 Search");
+    expect(source).not.toContain("BM25");
+    expect(source).not.toContain("ring buffer");
+    expect(source).toContain("Relevance");
+    expect(source).toContain("No recent MCP tool calls recorded yet.");
   });
 
   it("renders deadline_expired, walk_incomplete, and truncated badges safely without @html", () => {
