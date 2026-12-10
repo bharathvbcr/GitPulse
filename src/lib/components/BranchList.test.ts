@@ -399,7 +399,6 @@ describe("BranchList two-line branch rows", () => {
     // layout, from one snippet.
     expect((source.match(/\{@render branchNumbers\(/g) ?? []).length).toBe(2);
     expect((source.match(/\{@render branchIdentity\(/g) ?? []).length).toBe(2);
-    expect((source.match(/\{@render branchActions\(/g) ?? []).length).toBe(2);
     expect((source.match(/\{#snippet branchNumbers\(/g) ?? []).length).toBe(1);
     expect((source.match(/\{#snippet branchAge\(/g) ?? []).length).toBe(1);
     expect((source.match(/\{@render branchAge\(/g) ?? []).length).toBe(2);
@@ -449,17 +448,12 @@ describe("BranchList two-line branch rows", () => {
     expect(source).toContain("-webkit-mask-image: linear-gradient(to right, black calc(100% - 10px), transparent)");
   });
 
-  it("reserves the hover actions' width on line one only, so line two gets the full row", () => {
-    // The rail is absolutely positioned level with the name; pr-11 on line
-    // one is the space it sits in. Measured: 16px copy + 16px menu + 2px gap
-    // + 4px inset = 38px < 44px (the copy button is p-0.5 in the rail, 16px,
-    // so the rail ends above line two). Line two runs under nothing.
-    expect(source).toContain('<span class="w-full flex items-center gap-1.5 min-w-0 leading-none pr-11">');
+  it("reserves the status dots' width on line one only, so line two gets the full row", () => {
+    // Status dots sit absolutely positioned level with the name; pr-6 on line
+    // one reserves space for them while line two runs the full width of the row.
+    expect(source).toContain('<span class="w-full flex items-center gap-1.5 min-w-0 leading-none pr-6">');
     expect(source).toContain('"flex-1 min-w-0 flex items-center gap-1.5 text-left pr-1"');
-    expect(source).toContain('class="absolute right-1 top-[4px] h-4 flex items-center"');
-    // At rest the status dots hold the row's right edge; they yield to the
-    // actions on hover and focus rather than sitting beside them.
-    expect(source).toContain("group-hover:opacity-0 group-focus-within:opacity-0");
+    expect(source).toContain('class="absolute right-1.5 top-[4px] h-4 flex items-center gap-1 pointer-events-none"');
   });
 
   it("drops the stale chip only where the tinted age replaces it", () => {
@@ -570,17 +564,68 @@ describe("BranchList menu keyboard accessibility", () => {
     expect(source).not.toContain("function focusAdjacentToMenuOpener");
   });
 
-  it("declares popup semantics on the kebab trigger", () => {
-    expect(source).toContain('aria-haspopup="menu"');
-    expect(source).toMatch(/aria-expanded=\{menu\?\.branch/);
+  it("opens the context menu from the tree via keyboard shortcuts", () => {
+    const handler = functionBody(source, "handleKeydown");
+    expect(handler).toContain('e.key === "ContextMenu"');
+    expect(handler).toContain('e.key === "F10" && e.shiftKey');
+    expect(handler).toContain("openBranchMenu(e, row.branch, document.getElementById(treeItemId(row)))");
+    expect(handler).toContain("openTagMenu(e, row.tag, document.getElementById(treeItemId(row)))");
   });
 });
 
 describe("BranchList tree container a11y", () => {
-  it("labels the role=tree region while keeping the deliberate design comment", () => {
-    expect(source).toMatch(/role="tree"\s*aria-label="Branches"/s);
-    // The non-ARIA-tree rationale must survive the change.
-    expect(source).toContain("Deliberately NOT a strict ARIA tree");
+  it("scopes role=tree to the virtualized viewport inside a role=region landmark", () => {
+    expect(source).toMatch(/role="region"\s*aria-label="Branches"/s);
+    expect(source).toMatch(
+      /role="tree"\s*aria-label="Branch list"\s*aria-activedescendant=\{activeDescendantId\}\s*tabindex="0"/s,
+    );
+    expect(source).not.toContain("Deliberately NOT a strict ARIA tree");
+
+    const { body } = render(BranchList);
+    const regionAt = body.indexOf('role="region"');
+    const treeAt = body.indexOf('role="tree"');
+    const searchAt = body.indexOf('placeholder="Filter branches…"');
+    expect(regionAt).toBeGreaterThan(-1);
+    expect(treeAt).toBeGreaterThan(regionAt);
+    // Toolbar and search controls sit inside the outer region, outside role="tree".
+    expect(searchAt).toBeGreaterThan(regionAt);
+    expect(searchAt).toBeLessThan(treeAt);
+  });
+
+  it("renders all virtualized row snippets as valid role=treeitem nodes without nested buttons", () => {
+    const snippets = [
+      ["branchRow", "{#snippet branchRow(", "{#snippet tagRow("],
+      ["tagRow", "{#snippet tagRow(", "{#snippet folderHeader("],
+      ["folderHeader", "{#snippet folderHeader(", "{#snippet sectionHeader("],
+      ["sectionHeader", "{#snippet sectionHeader(", "<!-- Outer landmark"],
+    ] as const;
+    for (const [name, startMarker, endMarker] of snippets) {
+      const start = source.indexOf(startMarker);
+      const end = source.indexOf(endMarker, start);
+      expect(start, name).toBeGreaterThan(-1);
+      expect(end, name).toBeGreaterThan(start);
+      const snippet = source.slice(start, end);
+      expect(snippet, name).toContain('role="treeitem"');
+      expect(snippet, name).toContain('id={treeItemId(row)}');
+      expect(snippet, name).toContain('tabindex="-1"');
+      expect(snippet, name).toContain("aria-level={");
+      expect(snippet, name).toContain("aria-selected={");
+      // No nested interactive <button> inside a treeitem.
+      expect(snippet, name).not.toContain("<button");
+      if (name === "folderHeader" || name === "sectionHeader") {
+        expect(snippet, name).toContain("aria-expanded={!closed}");
+      }
+    }
+  });
+
+  it("only sets aria-activedescendant when the active row is mounted in the virtual window", () => {
+    expect(source).toContain(
+      "selectedIndex >= win.start && selectedIndex < win.end && selectedIndex < allRows.length",
+    );
+    // Escape inside the search input clears the filter even though role="tree" no longer wraps it.
+    const searchAt = source.indexOf('placeholder="Filter branches…"');
+    const searchInput = source.slice(source.lastIndexOf("<input", searchAt), searchAt);
+    expect(searchInput).toContain('e.key === "Escape"');
   });
 });
 
