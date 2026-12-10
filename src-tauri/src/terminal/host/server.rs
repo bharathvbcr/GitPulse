@@ -9,6 +9,7 @@
 //! keeps observer transcript subscriptions active, writes down every exit, and
 //! waits for a controller to come back.
 
+use super::cgroup::CgroupSupervisor;
 use super::proto::{
     self, ClientRole, Envelope, Hello, HostFrame, Request, Retired, TranscriptRangeRead,
     TranscriptSubscriptionAck, WireEnded, WireNotice, PROTOCOL,
@@ -876,6 +877,7 @@ fn mark_signalled(payload: &mut crate::terminal::TerminalExitPayload, signalled:
 struct HostEvents {
     link: Arc<Link>,
     receipts: Arc<Receipts>,
+    cgroups: Arc<CgroupSupervisor>,
     run_id: Option<String>,
     /// Set by the signal hook before it stops the sessions.
     signalled: Arc<AtomicBool>,
@@ -899,6 +901,7 @@ impl SessionEvents for HostEvents {
     }
 
     fn exit(&self, ended: SessionEnded) {
+        self.cgroups.cleanup_session(&ended.payload.id);
         let mut payload = ended.payload;
         mark_signalled(&mut payload, self.signalled.load(Ordering::SeqCst));
         let kill_origin = self
@@ -926,10 +929,22 @@ impl SessionEvents for HostEvents {
     }
 }
 
+/// Connections that received a granted `Request::Retire` reply and are kept
+/// open until the daemon finishes `transcripts.shutdown()`, unlinks its
+/// socket, drops `listener`, and releases `_lock`. Closing these streams is
+/// the EOF handoff signal to the retiring client.
+#[derive(Default)]
+struct RetireHold {
+    closed: bool,
+    conns: Vec<Arc<Conn>>,
+}
+
 struct Host {
     engine: Engine,
     link: Arc<Link>,
     receipts: Arc<Receipts>,
+    /// Per-terminal Linux delegated sub-cgroup supervisor (`memory.oom.group=0`).
+    cgroups: Arc<CgroupSupervisor>,
     /// Each session's saved output, or why the store could not be opened: a
     /// host that cannot keep transcripts still holds terminals, and says so
     /// when asked rather than answering as if it had looked.
@@ -941,6 +956,9 @@ struct Host {
     holds: Mutex<HashMap<String, (u64, engine::MasterHold)>>,
     /// Set by a granted `Retire`: the accept loop ends.
     retire: AtomicBool,
+    /// Granted `Retire` response connections held open until full teardown and
+    /// lock release complete.
+    retire_conns: Mutex<RetireHold>,
     /// Wakes the accept loop when `retire` is set, when an introduction ends
     /// and when an app leaves, which it would otherwise find only at its next
     /// look.
@@ -1007,6 +1025,7 @@ impl Host {
                 let events = Arc::new(HostEvents {
                     link: self.link.clone(),
                     receipts: self.receipts.clone(),
+                    cgroups: self.cgroups.clone(),
                     run_id: request.run_id.clone(),
                     signalled: self.signalled.clone(),
                     reaped_origins: self.reaped_origins.clone(),
@@ -1014,7 +1033,10 @@ impl Host {
                 match engine::start_unobserved(&self.engine, request, self.sink(), events) {
                     Ok(started) => {
                         let (process, process_error) = match started.process {
-                            Ok(process) => (Some(process), None),
+                            Ok(process) => {
+                                let _ = self.cgroups.attach_pid(&session, process.0);
+                                (Some(process), None)
+                            }
                             Err(error) => (None, Some(error)),
                         };
                         json(proto::SpawnReply {
@@ -1591,6 +1613,18 @@ fn json(value: impl Serialize) -> Result<serde_json::Value, String> {
     serde_json::to_value(value).map_err(|e| e.to_string())
 }
 
+/// Result of a connection's opening frame (`Hello` or `Retire`).
+enum IntroOutcome {
+    /// Admitted as the active app connection.
+    Admitted,
+    /// Refused or completed immediately; close the stream now.
+    Rejected,
+    /// Granted `Request::Retire`: the connection is held in `Host::retire_conns`
+    /// and will be closed by `serve_with` after transcripts flush, socket
+    /// unlink, listener drop, and lock release complete.
+    RetiredHold,
+}
+
 /// Serves one connection until it ends.
 fn serve_connection(host: Arc<Host>, stream: UnixStream, introducing: Introducing) {
     if let Err(error) = prepare(&stream) {
@@ -1606,12 +1640,20 @@ fn serve_connection(host: Arc<Host>, stream: UnixStream, introducing: Introducin
         }
     };
     let mut reader = BufReader::new(stream);
-    let introduced = introduce(&host, &conn, &mut reader);
+    let outcome = introduce(&host, &conn, &mut reader);
     drop(introducing);
-    if !introduced {
-        conn.flush_before_close();
-        conn.close();
-        return;
+    match outcome {
+        IntroOutcome::Admitted => {}
+        IntroOutcome::Rejected => {
+            conn.flush_before_close();
+            conn.close();
+            return;
+        }
+        IntroOutcome::RetiredHold => {
+            // Do not call `conn.close()`: `Host::retire_conns` owns the open
+            // descriptors and closes them after `_lock` is released.
+            return;
+        }
     }
     struct ActiveConn<'a>(&'a Host, &'a Arc<Conn>);
     impl Drop for ActiveConn<'_> {
@@ -1646,7 +1688,11 @@ pub(super) const RETIRING: &str = "This terminal host is retiring.";
 /// The first frame: `hello` (`Controller`), `hello_peer` (explicit `ClientRole`),
 /// or `retire`. Multi-client: concurrent controllers and observers are accepted
 /// without single-client refusal.
-fn introduce(host: &Arc<Host>, conn: &Arc<Conn>, reader: &mut BufReader<UnixStream>) -> bool {
+fn introduce(
+    host: &Arc<Host>,
+    conn: &Arc<Conn>,
+    reader: &mut BufReader<UnixStream>,
+) -> IntroOutcome {
     let _ = reader.get_ref().set_read_timeout(Some(HELLO_DEADLINE));
     let first = proto::read_frame(reader)
         .ok()
@@ -1654,41 +1700,69 @@ fn introduce(host: &Arc<Host>, conn: &Arc<Conn>, reader: &mut BufReader<UnixStre
         .and_then(|(header, _)| proto::decode::<Envelope>(&header).ok());
     let _ = reader.get_ref().set_read_timeout(None);
     let Some(Envelope { id, request }) = first else {
-        return false;
+        return IntroOutcome::Rejected;
     };
     match request {
-        Request::Hello { protocol, build } => finish_hello(
-            host,
-            conn,
-            id,
-            protocol,
-            &build,
-            ClientRole::Controller,
-            true,
-        ),
+        Request::Hello { protocol, build } => {
+            if finish_hello(
+                host,
+                conn,
+                id,
+                protocol,
+                &build,
+                ClientRole::Controller,
+                true,
+            ) {
+                IntroOutcome::Admitted
+            } else {
+                IntroOutcome::Rejected
+            }
+        }
         Request::HelloPeer {
             protocol,
             build,
             role,
-        } => finish_hello(host, conn, id, protocol, &build, role, false),
+        } => {
+            if finish_hello(host, conn, id, protocol, &build, role, false) {
+                IntroOutcome::Admitted
+            } else {
+                IntroOutcome::Rejected
+            }
+        }
         Request::Retire => {
             let state = host.link.wait_for_disconnecting();
             let sessions = host.session_count();
             let connected = state.disconnecting || !state.connections.is_empty();
             let retired = sessions == 0 && !connected;
             if retired {
+                // Hold `retire_conns` across setting `retire`, sending the
+                // reply, and registering `conn` so `serve_with` teardown cannot
+                // close the stream before the reply is written.
+                let mut hold = host
+                    .retire_conns
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner);
                 host.retire.store(true, Ordering::Release);
+                drop(state);
+                conn.reply(id, json(Retired { retired, sessions }));
+                if hold.closed {
+                    drop(hold);
+                    conn.flush_before_close();
+                    conn.close();
+                    return IntroOutcome::Rejected;
+                }
+                hold.conns.push(conn.clone());
+                drop(hold);
+                host.wake.notify();
+                return IntroOutcome::RetiredHold;
             }
             drop(state);
-            if retired {
-                host.wake.notify();
-            }
             conn.reply(id, json(Retired { retired, sessions }));
-            false
+            IntroOutcome::Rejected
         }
         _ => {
             conn.reply(id, Err("the first request must be hello".into()));
-            false
+            IntroOutcome::Rejected
         }
     }
 }
@@ -1803,10 +1877,11 @@ fn serve_with(config: ServeConfig, engine: Engine, install_shutdown_hook: bool) 
         eprintln!("waylode-ptyd: {error}");
         return exit_code::FAILED;
     }
-    let _lock = match crate::daemon_lock::acquire_named(
+    let _lock = match crate::daemon_lock::acquire_named_within(
         &config.dir,
         &super::lock_name(PROTOCOL),
         crate::updates::CURRENT_VERSION,
+        crate::daemon_lock::REPLACEMENT_RETRY_DEADLINE,
     ) {
         crate::daemon_lock::Acquire::Held(lock) => lock,
         crate::daemon_lock::Acquire::Occupied(owner) => {
@@ -1880,14 +1955,24 @@ fn serve_with(config: ServeConfig, engine: Engine, install_shutdown_hook: bool) 
             return exit_code::FAILED;
         }
     };
+    let cgroups = Arc::new(CgroupSupervisor::detect());
+    let swept_cgroups = cgroups.sweep_orphans();
+    if swept_cgroups > 0 {
+        log::info!(
+            target: "terminal_host",
+            "swept {swept_cgroups} orphaned terminal cgroup(s) on startup"
+        );
+    }
     let host = Arc::new(Host {
         engine,
         link,
         receipts,
+        cgroups: cgroups.clone(),
         transcripts,
         transcript_notifier,
         holds: Mutex::default(),
         retire: AtomicBool::new(false),
+        retire_conns: Mutex::default(),
         wake,
         signalled: Arc::new(AtomicBool::new(false)),
         reaped_origins: Arc::new(Mutex::new(HashMap::new())),
@@ -1910,7 +1995,12 @@ fn serve_with(config: ServeConfig, engine: Engine, install_shutdown_hook: bool) 
             }
         });
     }
-    log::info!(target: "terminal_host", "terminal host (protocol {PROTOCOL}, build {}) listening", crate::updates::CURRENT_VERSION);
+    log::info!(
+        target: "terminal_host",
+        "terminal host (protocol {PROTOCOL}, build {}) listening; cgroup isolation: {}",
+        crate::updates::CURRENT_VERSION,
+        cgroups.summary()
+    );
     // SAFETY: `getuid` reads this process's real user id and cannot fail.
     let own = unsafe { libc::getuid() };
     let mut clock = IdleClock {
@@ -1990,7 +2080,6 @@ fn serve_with(config: ServeConfig, engine: Engine, install_shutdown_hook: bool) 
             }
         }
     };
-    drop(listener);
     // The shutdown hook holds the host for the life of the process, so the
     // store and notifier are stopped here, not by a drop: what is queued is
     // written first.
@@ -2005,6 +2094,25 @@ fn serve_with(config: ServeConfig, engine: Engine, install_shutdown_hook: bool) 
     // host decided to go must keep it, and nothing but this host binds it
     // while the lock is held.
     let _ = std::fs::remove_file(&socket);
+    drop(listener);
+    drop(_lock);
+    // Signal retirement completion via EOF on all granted `Retire` connections
+    // only after transcripts have flushed, the socket is unlinked, the listener
+    // is dropped, and the daemon lock is released.
+    let retire_conns = {
+        let mut hold = host
+            .retire_conns
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        hold.closed = true;
+        std::mem::take(&mut hold.conns)
+    };
+    for conn in retire_conns {
+        // The `Retired` reply was queued on the connection's writer; make sure
+        // it reached the peer before the EOF that signals completion.
+        conn.flush_before_close();
+        conn.close();
+    }
     code
 }
 

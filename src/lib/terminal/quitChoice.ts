@@ -42,6 +42,8 @@ export interface TerminalBackendStatus {
   trouble: string[];
   /** Absent when the backend did not say, which is not "ended with the app". */
   managed?: ManagedHosting;
+  /** Active cgroup isolation summary on Linux (e.g. delegated cgroup v2 or skip reason). */
+  cgroup_isolation?: string;
 }
 
 export function parseManagedHosting(raw: unknown): ManagedHosting | null {
@@ -62,6 +64,9 @@ export function parseBackendStatus(raw: unknown): TerminalBackendStatus | null {
     const managed = parseManagedHosting(row.managed);
     if (!managed) return null;
     status.managed = managed;
+  }
+  if (typeof row.cgroup_isolation === "string" && row.cgroup_isolation.length > 0) {
+    status.cgroup_isolation = row.cgroup_isolation.slice(0, 300);
   }
   return status;
 }

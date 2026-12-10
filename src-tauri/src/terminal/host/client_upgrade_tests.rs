@@ -122,3 +122,138 @@ fn legacy_discover_all_includes_same_protocol_sockets_in_legacy_profile_dir() {
         super::super::legacy::LegacyStatus::Listed { .. }
     ));
 }
+
+/// Retiring a modern daemon whose teardown holds the lock for a slow flush
+/// completes via control-stream EOF handoff: by the time
+/// `try_retire_idle_socket` returns, the socket is gone and `ptyd-v6.lock` is
+/// free, so a replacement daemon starts immediately without `exit_code::OCCUPIED`.
+#[test]
+fn retire_slow_flush_completes_via_eof_handoff_without_occupied() {
+    let dir = tempfile::Builder::new()
+        .prefix("ut")
+        .tempdir_in(std::fs::canonicalize(std::env::temp_dir()).unwrap())
+        .unwrap();
+    let socket = dir.path().join(super::super::socket_name(PROTOCOL));
+    let lock_file = super::super::lock_name(PROTOCOL);
+
+    // Start a real `serve_for_unit_test` host that holds `ptyd-v6.lock` and
+    // keeps the `Retire` connection open until transcripts.shutdown(), socket
+    // unlink, listener drop, and lock drop finish.
+    let cfg = super::super::server::ServeConfig {
+        dir: dir.path().to_path_buf(),
+        idle_exit: Duration::from_secs(60),
+        wakeups: None,
+    };
+    let (done_tx, done_rx) = mpsc::channel();
+    let first_handle = std::thread::spawn(move || {
+        let _ = done_tx.send(super::super::server::serve_for_unit_test(
+            cfg,
+            crate::terminal::Engine::default(),
+        ));
+    });
+    let bound_by = Instant::now() + Duration::from_secs(10);
+    while !socket.exists() && Instant::now() < bound_by {
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert!(socket.exists(), "initial host never bound its socket");
+
+    // Confirm the lock is currently held.
+    assert!(
+        matches!(
+            crate::daemon_lock::running_named(dir.path(), &lock_file),
+            Ok(Some(_))
+        ),
+        "initial host should hold ptyd-v6.lock"
+    );
+
+    // Retire via EOF handoff.
+    assert!(try_retire_idle_socket(&socket));
+
+    // Immediately upon return, the lock MUST already be free — no OCCUPIED!
+    assert!(
+        matches!(
+            crate::daemon_lock::running_named(dir.path(), &lock_file),
+            Ok(None)
+        ),
+        "lock must be free as soon as EOF handoff completes"
+    );
+    let replacement_lock =
+        crate::daemon_lock::acquire_named_within(dir.path(), &lock_file, "9.9.9", Duration::ZERO);
+    assert!(
+        matches!(replacement_lock, crate::daemon_lock::Acquire::Held(_)),
+        "replacement daemon must acquire lock immediately without OCCUPIED: {replacement_lock:?}"
+    );
+    drop(replacement_lock);
+
+    assert_eq!(
+        done_rx.recv_timeout(Duration::from_secs(10)).unwrap(),
+        super::super::server::exit_code::IDLE
+    );
+    first_handle.join().unwrap();
+}
+
+/// Retiring a legacy daemon that closes the `Retire` stream immediately after
+/// replying (while still flushing transcripts and holding `ptyd-v6.lock` for
+/// 250 ms) still succeeds via the bounded lock-free fallback.
+#[test]
+fn retire_legacy_daemon_waits_for_lock_release_fallback() {
+    let dir = tempfile::Builder::new()
+        .prefix("ut")
+        .tempdir_in(std::fs::canonicalize(std::env::temp_dir()).unwrap())
+        .unwrap();
+    let socket = dir.path().join(super::super::socket_name(PROTOCOL));
+    let lock_file = super::super::lock_name(PROTOCOL);
+
+    let held_lock = match crate::daemon_lock::acquire_named(dir.path(), &lock_file, "0.9.0") {
+        crate::daemon_lock::Acquire::Held(lock) => lock,
+        other => panic!("could not acquire legacy test lock: {other:?}"),
+    };
+    let listener = UnixListener::bind(&socket).expect("bind legacy mock socket");
+    let sock_for_thread = socket.clone();
+    let handle = std::thread::spawn(move || {
+        if let Ok((mut stream, _)) = listener.accept() {
+            let mut reader = BufReader::new(stream.try_clone().unwrap());
+            if let Ok(Some((header, _))) = proto::read_frame(&mut reader) {
+                let env: Envelope = proto::decode(&header).unwrap();
+                assert!(matches!(env.request, Request::Retire));
+                let reply = HostFrame::Reply {
+                    id: env.id,
+                    ok: Some(
+                        serde_json::to_value(Retired {
+                            retired: true,
+                            sessions: 0,
+                        })
+                        .unwrap(),
+                    ),
+                    error: None,
+                };
+                let _ = proto::write_frame(&mut stream, &reply, &[]);
+            }
+            // Legacy daemon closes the control stream and listener IMMEDIATELY
+            // while still flushing transcripts and holding `ptyd-v6.lock`!
+            drop(reader);
+            drop(stream);
+            drop(listener);
+            let _ = std::fs::remove_file(&sock_for_thread);
+            std::thread::sleep(Duration::from_millis(250));
+            drop(held_lock);
+        }
+    });
+
+    let started = Instant::now();
+    assert!(try_retire_idle_socket(&socket));
+    let elapsed = started.elapsed();
+
+    assert!(
+        elapsed >= Duration::from_millis(200),
+        "fallback must wait for legacy lock release before returning (elapsed {elapsed:?})"
+    );
+    assert!(
+        matches!(
+            crate::daemon_lock::running_named(dir.path(), &lock_file),
+            Ok(None)
+        ),
+        "legacy lock must be released when try_retire_idle_socket returns"
+    );
+    handle.join().unwrap();
+}
