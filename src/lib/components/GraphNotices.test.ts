@@ -51,7 +51,7 @@ describe("GraphNotices", () => {
   it("offers the way out the notice names", () => {
     // The sentence says to change the ref scope; that control lives in
     // Settings, and the diagnostics log it used to land in cannot link there.
-    expect(source).toContain('new CustomEvent("gitpulse:settings")');
+    expect(source).toContain("dispatchWaylodeEvent(WAYLODE_EVENTS.settings)");
   });
 
   it("is mounted above the graph it describes", () => {

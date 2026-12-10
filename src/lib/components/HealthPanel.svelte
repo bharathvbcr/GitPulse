@@ -74,6 +74,7 @@
     Code,
   } from "@lucide/svelte";
   import { createAsyncGuard, type AsyncGuard } from "../async/guard";
+  import { dispatchWaylodeEvent, WAYLODE_EVENTS } from "../ui/windowEvents";
   import {
     harnessStore,
     aiReadiness,
@@ -1176,7 +1177,7 @@
         </button>
         <button
           type="button"
-          onclick={() => window.dispatchEvent(new CustomEvent("gitpulse:diagnostics"))}
+          onclick={() => dispatchWaylodeEvent(WAYLODE_EVENTS.diagnostics)}
           class="gp-btn"
           data-size="sm"
         >

@@ -26,6 +26,7 @@
   import { displayName } from "./lib/repos/paths";
   import { formatError, formatErrorRaw } from "./lib/ui/formatError";
   import { LAYERS } from "./lib/ui/layers";
+  import { onWaylodeEvent, WAYLODE_EVENTS } from "./lib/ui/windowEvents";
   import { diagnostics } from "./lib/diagnostics/diagnostics";
   import { formatDiagnosticFailure } from "./lib/diagnostics/diagnostics";
   import { INTERNAL_ERROR_COPY, mirrorUserFacingError } from "./lib/ui/copy/describeFailure";
@@ -793,8 +794,7 @@
     const openDiagnostics = () => {
       isDiagnosticsOpen = true;
     };
-    window.addEventListener("gitpulse:diagnostics", openDiagnostics);
-    track(() => window.removeEventListener("gitpulse:diagnostics", openDiagnostics));
+    track(onWaylodeEvent(WAYLODE_EVENTS.diagnostics, openDiagnostics));
 
     // Every feature assumes a git it can drive. Say so once, plainly, rather
     // than letting the first command fail with "no such program" or an
@@ -813,8 +813,7 @@
     const openShortcuts = () => {
       isShortcutsOpen = true;
     };
-    window.addEventListener("gitpulse:shortcuts", openShortcuts);
-    track(() => window.removeEventListener("gitpulse:shortcuts", openShortcuts));
+    track(onWaylodeEvent(WAYLODE_EVENTS.shortcuts, openShortcuts));
 
     // The status bar can request the palette before its lazy chunk exists.
     // After the first mount, the palette handles this event itself.
@@ -827,8 +826,7 @@
     const openSettings = () => {
       isSettingsModalOpen = true;
     };
-    window.addEventListener("gitpulse:settings", openSettings);
-    track(() => window.removeEventListener("gitpulse:settings", openSettings));
+    track(onWaylodeEvent(WAYLODE_EVENTS.settings, openSettings));
 
     const openSettingsWithSection = (event: Event) => {
       const section = (event as CustomEvent<{ section?: unknown }>).detail?.section;
@@ -841,8 +839,7 @@
     };
     window.addEventListener("waylode:open-settings", openSettingsWithSection);
     track(() => window.removeEventListener("waylode:open-settings", openSettingsWithSection));
-    window.addEventListener("gitpulse:branch-cleanup", openBranchCleanupDialog);
-    track(() => window.removeEventListener("gitpulse:branch-cleanup", openBranchCleanupDialog));
+    track(onWaylodeEvent(WAYLODE_EVENTS.branchCleanup, openBranchCleanupDialog));
     // The view bar's search runs the palette inline, outside this component:
     // its Clone and Rebase commands reach these dialogs by event.
     window.addEventListener("gitpulse:clone", openCloneDialog);

@@ -25,6 +25,7 @@
 
 <script lang="ts">
   import { EyeOff, ChevronDown, ChevronRight } from "@lucide/svelte";
+  import { dispatchWaylodeEvent, WAYLODE_EVENTS } from "../ui/windowEvents";
 
   /**
    * Completeness disclosures for a healthy graph load: history outside the
@@ -77,7 +78,7 @@
       {/if}
       <button
         class="gp-btn shrink-0" data-variant="ghost" data-size="sm"
-        onclick={() => window.dispatchEvent(new CustomEvent("gitpulse:settings"))}
+        onclick={() => dispatchWaylodeEvent(WAYLODE_EVENTS.settings)}
       >
         Settings
       </button>

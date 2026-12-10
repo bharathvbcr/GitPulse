@@ -1,5 +1,6 @@
 import { repoStore } from "../stores/repoStore";
 import { MANVI_FOCUS_TARGETS, requestManviFocus, type ManviFocusId } from "./manviFocus";
+import { dispatchWaylodeEvent, WAYLODE_EVENTS } from "./windowEvents";
 
 /**
  * Navigates to a Manvi card and asks its surface to scroll to it.
@@ -18,6 +19,6 @@ export function openManviFocus(id: ManviFocusId): void {
   if (destination.kind === "view") {
     repoStore.setActiveTab(destination.tab, destination.section);
   } else {
-    window.dispatchEvent(new CustomEvent("gitpulse:settings"));
+    dispatchWaylodeEvent(WAYLODE_EVENTS.settings);
   }
 }

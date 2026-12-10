@@ -24,6 +24,7 @@
   import { hostPlatform } from "../stores/platformStore";
   import { PALETTE_MODES } from "../palette/modes";
   import { shortcutKeyLabels, shortcutTextLabel } from "../ui/platformCopy";
+  import { onWaylodeEvent, WAYLODE_EVENTS } from "../ui/windowEvents";
 
   let {
     isOpen = $bindable(false),
@@ -265,11 +266,11 @@
     const openHandler = () => {
       isOpen = true;
     };
-    window.addEventListener("gitpulse:shortcuts", openHandler);
+    const offShortcuts = onWaylodeEvent(WAYLODE_EVENTS.shortcuts, openHandler);
 
     return () => {
       window.removeEventListener("keydown", handleKeyDown);
-      window.removeEventListener("gitpulse:shortcuts", openHandler);
+      offShortcuts();
     };
   });
 </script>

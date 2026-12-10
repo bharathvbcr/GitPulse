@@ -84,6 +84,7 @@
   } from "../work/projection";
   import type { CollisionRisk } from "../insights/types";
   import { formatError } from "../ui/formatError";
+  import { dispatchWaylodeEvent, WAYLODE_EVENTS } from "../ui/windowEvents";
   import { headline, kindTitle } from "../repos/operation";
   import { agentKind, agentKindsOn, agentSessionSlug } from "../work/agentWorktree";
   import {
@@ -385,7 +386,7 @@
   });
 
   function openMcpSettings() {
-    window.dispatchEvent(new CustomEvent("gitpulse:settings"));
+    dispatchWaylodeEvent(WAYLODE_EVENTS.settings);
   }
 
   /**

@@ -4,6 +4,7 @@
   import { hostPlatform } from "../stores/platformStore";
   import { shortcutTextLabel } from "../ui/platformCopy";
   import { LAYERS } from "../ui/layers";
+  import { dispatchWaylodeEvent, WAYLODE_EVENTS } from "../ui/windowEvents";
   import { graphStore } from "../stores/graphStore";
   import CommitCadence from "./CommitCadence.svelte";
   import HarnessBadge from "./HarnessBadge.svelte";
@@ -159,7 +160,7 @@
     if (onOpenShortcuts) {
       onOpenShortcuts();
     } else {
-      window.dispatchEvent(new CustomEvent("gitpulse:shortcuts"));
+      dispatchWaylodeEvent(WAYLODE_EVENTS.shortcuts);
     }
   }
 

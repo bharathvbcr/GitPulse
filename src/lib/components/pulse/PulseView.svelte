@@ -18,6 +18,7 @@
   import EmptyState from "../EmptyState.svelte";
   import Skeleton from "../Skeleton.svelte";
   import { describeFailure } from "../../ui/copy/describeFailure";
+  import { dispatchWaylodeEvent, WAYLODE_EVENTS } from "../../ui/windowEvents";
   import type { CoverageReport } from "../../coverage/types";
   import type { LanguageStatsReport } from "../../language/barStats";
   import { computeCommitWindow, computeHygiene } from "../../pulse/metrics";
@@ -415,7 +416,7 @@
             </button>
             <button
               type="button"
-              onclick={() => window.dispatchEvent(new CustomEvent("gitpulse:diagnostics"))}
+              onclick={() => dispatchWaylodeEvent(WAYLODE_EVENTS.diagnostics)}
               class="gp-btn"
               data-variant="secondary"
               data-size="sm"

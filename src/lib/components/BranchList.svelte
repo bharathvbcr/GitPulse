@@ -14,6 +14,7 @@
   import LazyMount from "./LazyMount.svelte";
   import { loadMergeBranchDialog } from "./lazyLoaders";
   import { focusAdjacentToMenuOpener } from "../ui/focusTrap";
+  import { dispatchWaylodeEvent, WAYLODE_EVENTS } from "../ui/windowEvents";
   import {
     branchLeafName,
     countFolder,
@@ -1317,7 +1318,7 @@
       </button>
       <button
         type="button"
-        onclick={() => window.dispatchEvent(new CustomEvent("gitpulse:branch-cleanup"))}
+        onclick={() => dispatchWaylodeEvent(WAYLODE_EVENTS.branchCleanup)}
         title="Clean stale branches (Deadbranch)"
         aria-label="Clean stale branches"
         class={headerActionClass}

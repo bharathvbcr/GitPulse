@@ -16,6 +16,7 @@
   import { formatError, formatErrorRaw } from "../ui/formatError";
   import { createAdaptiveTimer } from "../runtime/adaptiveTimer";
   import { readBackgroundDocument } from "../runtime/foreground";
+  import { dispatchWaylodeEvent, WAYLODE_EVENTS } from "../ui/windowEvents";
 
   let { report, onchanged }: { report: StorageReport; onchanged: () => Promise<void> } = $props();
   let defaults = $state<HygieneDefaults>({ ...DEFAULT_HYGIENE_DEFAULTS });
@@ -181,7 +182,7 @@
       type="button"
       class="gp-btn shrink-0"
       data-size="sm"
-      onclick={() => window.dispatchEvent(new CustomEvent("gitpulse:branch-cleanup"))}
+      onclick={() => dispatchWaylodeEvent(WAYLODE_EVENTS.branchCleanup)}
     >
       <Trash2 size={12} />
       <span>Clean branches…</span>

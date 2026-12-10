@@ -52,7 +52,7 @@ import {
 import { setUserTransparencyReduced } from "../transparencyPreference";
 import { DEFAULT_MONO_STACK, DEFAULT_UI_STACK, fontStack, normalizeFamily } from "./fonts";
 import { derivedPalette, measureFloor } from "./materialModel";
-import { ANSI_COLOR_KEYS, RADIUS_SCALE_RANGE, THEME_SYNTAX_KEYS, validateTheme, type AnsiColorKey, type GitPulseTheme } from "./themeSchema";
+import { ANSI_COLOR_KEYS, RADIUS_SCALE_RANGE, THEME_SYNTAX_KEYS, validateTheme, type AnsiColorKey, type WaylodeTheme } from "./themeSchema";
 import { backdropCssValue, builtinBackdropUrl, isBackdropId, isBuiltinBackdrop, type BackdropId } from "./backdrops";
 import {
   DEFAULT_BRAND_LOGO_PALETTE,
@@ -77,9 +77,9 @@ export interface AppearancePrefs {
   /** `#rrggbb`, or `""` for "use the preset". */
   readonly customAccent: string;
   /** An imported theme; kept for backward compatibility with single-slot callers. */
-  readonly customTheme: GitPulseTheme | null;
+  readonly customTheme: WaylodeTheme | null;
   /** Per-appearance custom themes so System Auto keeps custom themes in both modes. */
-  readonly customThemeByAppearance?: Readonly<Record<Appearance, GitPulseTheme | null>>;
+  readonly customThemeByAppearance?: Readonly<Record<Appearance, WaylodeTheme | null>>;
   /** A local family name, or `""` for the system font. */
   readonly fontUi: string;
   readonly fontMono: string;
@@ -114,7 +114,7 @@ export interface AppearancePrefs {
    */
   readonly wallpaperMotion: boolean;
   /** The reader's theme shelf. `customTheme` is the applied one; these are the ones kept. */
-  readonly savedThemes: readonly GitPulseTheme[];
+  readonly savedThemes: readonly WaylodeTheme[];
   /** Brand mark geometry rendered by `<Logo>`. */
   readonly logoStyle: BrandLogoStyle;
   /** Brand mark palette and `--brand-gradient` selection. */
@@ -197,7 +197,7 @@ function finite(value: unknown, fallback: number): number {
 }
 
 /** A stored theme is untrusted input like an imported one: it goes through the validator again. */
-function readTheme(value: unknown): GitPulseTheme | null {
+function readTheme(value: unknown): WaylodeTheme | null {
   if (value === null || value === undefined) return null;
   const checked = validateTheme(value);
   return checked.ok ? checked.theme : null;
@@ -225,7 +225,7 @@ export function sanitizeAppearance(raw: Readonly<Record<string, unknown>>): Appe
       : {};
   const darkTheme = readTheme(rawByApp.dark);
   const lightTheme = readTheme(rawByApp.light);
-  const customThemeByAppearance: Record<Appearance, GitPulseTheme | null> = {
+  const customThemeByAppearance: Record<Appearance, WaylodeTheme | null> = {
     dark: darkTheme?.appearance === "dark" ? darkTheme : singleTheme?.appearance === "dark" ? singleTheme : null,
     light: lightTheme?.appearance === "light" ? lightTheme : singleTheme?.appearance === "light" ? singleTheme : null,
   };
@@ -380,7 +380,7 @@ export interface AppearanceContext {
   /** The reader's own wallpaper; only read while `backdrop` is `custom`. */
   readonly customBackdrop?: CustomBackdrop;
   /** Ordered theme layers from enabled Tier 1+ Mods (lowest to highest priority). */
-  readonly modThemes?: readonly GitPulseTheme[];
+  readonly modThemes?: readonly WaylodeTheme[];
 }
 
 function ansiVarName(key: AnsiColorKey): string {
@@ -415,7 +415,7 @@ export const MANAGED_ATTRIBUTES: readonly string[] = [
   "data-backdrop-dim",
 ];
 
-function themeInputs(theme: GitPulseTheme, accent: string): DeriveInputs {
+function themeInputs(theme: WaylodeTheme, accent: string): DeriveInputs {
   const { colors } = theme;
   return {
     base: colors.base,

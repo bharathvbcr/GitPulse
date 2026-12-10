@@ -10,6 +10,7 @@ import { ipcErrorKind } from "../ipc/invoke";
 import { interfaceStore } from "../stores/interfaceStore";
 import { toastStore } from "../stores/toastStore";
 import { describeError } from "../ui/copy/describeFailure";
+import { dispatchWaylodeEvent, WAYLODE_EVENTS } from "../ui/windowEvents";
 import { openInEditor, type EditorPosition } from "./openInShell";
 
 /** Opens `relative` in the editor chosen in Settings, at `position` when given. */
@@ -32,7 +33,7 @@ export function reportEditorFailure(error: unknown): void {
     toastStore.error(message, {
       label: "Choose editor",
       onClick: () => {
-        window.dispatchEvent(new CustomEvent("gitpulse:settings"));
+        dispatchWaylodeEvent(WAYLODE_EVENTS.settings);
       },
     });
     return;
