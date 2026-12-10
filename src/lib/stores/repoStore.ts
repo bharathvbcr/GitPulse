@@ -107,6 +107,7 @@ import { createSessionBook } from "../repos/sessionBook";
 import { createCommitDraftStore } from "./commitDraftStore";
 import { flushOnPageHide } from "../async/deferredWrite";
 import type { FilePatch } from "../diff/patchBuilder";
+import type { RepoChange } from "../repos/events";
 import type { ReleasePublishResult } from "../ops/model";
 import {
   ACTIVATION_FRESH_MS,

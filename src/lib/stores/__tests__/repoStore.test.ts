@@ -4129,9 +4129,9 @@ describe("repoStore tag list honesty", () => {
           const repoPath = (args as { repoPath?: string } | undefined)?.repoPath;
           const offset = Number((args as { offset?: number } | undefined)?.offset ?? 0);
           if (repoPath === "/r/first" && offset > 0) {
-            return await new Promise((resolve) => {
+            return (await new Promise<unknown>((resolve) => {
               resolvePage = resolve;
-            });
+            })) as never;
           }
           if (repoPath === "/r/first") {
             return {
