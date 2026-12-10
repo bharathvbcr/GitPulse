@@ -2,6 +2,7 @@
  * IPC helpers and pure formatters for `refs/gitpulse/turns/` checkpoint browsing.
  */
 import { invoke } from "../ipc/invoke";
+import { formatError } from "../ui/formatError";
 
 /** Mirrors `Omissions` in src-tauri/src/engine/turn_checkpoint.rs: what a checkpoint left out. */
 export interface Omissions {
@@ -65,6 +66,36 @@ export interface TurnCheckpointRestore {
   op_snapshot_ref: string;
   op_snapshot_seq: number;
   forced: boolean;
+}
+
+/** Mirrors `TurnCheckpointSettingsView` in src-tauri/src/commands/app.rs. */
+export interface TurnCheckpointSettingsView {
+  enabled: boolean;
+  capture_supported: boolean;
+}
+
+export async function getTurnCheckpointSettings(): Promise<TurnCheckpointSettingsView> {
+  return invoke<TurnCheckpointSettingsView>("cmd_turn_checkpoint_settings");
+}
+
+export async function saveTurnCheckpointSettings(
+  enabled: boolean,
+): Promise<TurnCheckpointSettingsView> {
+  return invoke<TurnCheckpointSettingsView>("cmd_turn_checkpoint_settings_save", {
+    settings: { enabled },
+  });
+}
+
+const DIRTY_WORKTREE_RESTORE_RE =
+  /working tree (?:has uncommitted changes|became dirty)|pass force=true to overwrite/i;
+
+/**
+ * Returns true when `cmd_restore_turn_checkpoint` refused because the working
+ * tree has uncommitted local changes and requires an explicit `force: true`
+ * confirmation from the user.
+ */
+export function isDirtyWorktreeRestoreError(err: unknown): boolean {
+  return DIRTY_WORKTREE_RESTORE_RE.test(formatError(err));
 }
 
 export async function listTurnCheckpoints(

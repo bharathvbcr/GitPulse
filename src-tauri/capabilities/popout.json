@@ -285,6 +285,8 @@
     "allow-cmd-resolve-repo",
     "allow-cmd-restack",
     "allow-cmd-restore-turn-checkpoint",
+    "allow-cmd-turn-checkpoint-settings",
+    "allow-cmd-turn-checkpoint-settings-save",
     "allow-cmd-reveal-repository",
     "allow-cmd-reveal-worktree-path",
     "allow-cmd-revert",

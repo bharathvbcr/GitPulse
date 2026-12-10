@@ -11,8 +11,11 @@ import {
   filterTurnCheckpoints,
   formatOmissionSummary,
   formatRelativeTurnTime,
+  getTurnCheckpointSettings,
+  isDirtyWorktreeRestoreError,
   listTurnCheckpoints,
   restoreTurnCheckpoint,
+  saveTurnCheckpointSettings,
   totalOmittedFiles,
   type Omissions,
   type TurnCheckpointSummary,
@@ -80,6 +83,33 @@ describe("turnCheckpoints IPC wrappers", () => {
         },
       ],
     ]);
+  });
+
+  it("calls turn checkpoint settings get and save commands with exact parameter names", async () => {
+    invoke.mockClear();
+    await getTurnCheckpointSettings();
+    await saveTurnCheckpointSettings(true);
+    expect(invoke.mock.calls).toEqual([
+      ["cmd_turn_checkpoint_settings"],
+      ["cmd_turn_checkpoint_settings_save", { settings: { enabled: true } }],
+    ]);
+  });
+
+  it("detects dirty-worktree restore refusals without false positives", () => {
+    expect(
+      isDirtyWorktreeRestoreError(
+        new Error("working tree has uncommitted changes; pass force=true to overwrite them"),
+      ),
+    ).toBe(true);
+    expect(
+      isDirtyWorktreeRestoreError(
+        "working tree became dirty before restore; pass force=true to overwrite",
+      ),
+    ).toBe(true);
+    expect(isDirtyWorktreeRestoreError(new Error("cannot restore checkpoint into a bare repository"))).toBe(
+      false,
+    );
+    expect(isDirtyWorktreeRestoreError(new Error("checkpoint ref not found"))).toBe(false);
   });
 });
 

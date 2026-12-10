@@ -1061,6 +1061,8 @@ pub fn run() {
             cmd_host_load_admit_anyway,
             cmd_host_load_settings,
             cmd_host_load_settings_save,
+            cmd_turn_checkpoint_settings,
+            cmd_turn_checkpoint_settings_save,
             cmd_attempt_review,
             cmd_attempt_review_record,
             cmd_review_gate_save,

@@ -46,6 +46,23 @@ fn restore_turn_checkpoint_and_non_standard_ref_inventory_commands_work() {
         .iter()
         .any(|n| n.namespace == "refs/gitpulse" && n.count >= 1));
 
+    // Clean worktree restores without force and records a pre-restore op snapshot.
+    crate::test_support::git_in(repo, &["checkout", "--", "tracked.txt"]);
+    let clean_restored = tauri::async_runtime::block_on(cmd_restore_turn_checkpoint(
+        repo_str.clone(),
+        None,
+        cp_ref.clone(),
+        Some(false),
+    ))
+    .expect("cmd_restore_turn_checkpoint on clean worktree");
+    assert_eq!(clean_restored.checkpoint_ref, cp_ref);
+    assert!(!clean_restored.forced);
+    assert!(clean_restored.op_snapshot_seq >= 1);
+    assert_eq!(
+        std::fs::read_to_string(repo.join("tracked.txt")).unwrap(),
+        "v2-checkpoint\n"
+    );
+
     // Mutate tracked.txt further and verify restore refuses without force, then succeeds with force.
     std::fs::write(repo.join("tracked.txt"), "v3-dirty\n").unwrap();
     let refused = tauri::async_runtime::block_on(cmd_restore_turn_checkpoint(

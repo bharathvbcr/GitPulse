@@ -294,6 +294,20 @@
   const loadImageDiffViewer = () => import("./ImageDiffViewer.svelte");
   import type { ImageDiffCanvas } from "./ImageDiffViewer.svelte";
   const loadTurnCheckpointsPanel = () => import("./TurnCheckpointsPanel.svelte");
+
+  async function handleTurnCheckpointRestored() {
+    const repo = $repoStore.currentPath;
+    if (!repo) return;
+    await repoStore.refresh(repo);
+    if ($repoStore.currentPath !== repo) return;
+    if ($repoStore.selectionKind === "file" && $repoStore.selectedFilePath) {
+      const path = $repoStore.selectedFilePath;
+      const staged = $repoStore.selectedIsStaged;
+      if ($repoStore.statuses.some((s) => s.path === path && s.is_staged === staged)) {
+        void repoStore.selectFileDiff(path, staged);
+      }
+    }
+  }
   import EmptyState from "./EmptyState.svelte";
   import Checkbox from "./Checkbox.svelte";
   import Skeleton from "./Skeleton.svelte";
@@ -2904,7 +2918,7 @@
           <LazyMount
             load={loadTurnCheckpointsPanel}
             name="Agent turn checkpoints"
-            props={{ repoPath: $repoStore.currentPath }}
+            props={{ repoPath: $repoStore.currentPath, onRestored: handleTurnCheckpointRestored }}
           />
         {/snippet}
       </DiffFileRail>

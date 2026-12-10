@@ -505,6 +505,52 @@ pub async fn cmd_host_load_settings_save(
     .await
 }
 
+/// Wire shape for turn checkpoint settings returned to the frontend.
+///
+/// Carries the stored opt-in flag together with whether this platform supports
+/// automatic hook capture (`true` on macOS where the desktop instance socket
+/// serves hook requests). Non-macOS builds can still inspect existing
+/// checkpoints while honestly reporting that automatic capture requires macOS.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct TurnCheckpointSettingsView {
+    pub enabled: bool,
+    pub capture_supported: bool,
+}
+
+impl TurnCheckpointSettingsView {
+    fn from_settings(settings: crate::tool_config::TurnCheckpointSettings) -> Self {
+        Self {
+            enabled: settings.enabled,
+            capture_supported: cfg!(target_os = "macos"),
+        }
+    }
+}
+
+/// The stored turn-checkpoint capture setting and platform capture capability.
+#[tauri::command(async)]
+pub async fn cmd_turn_checkpoint_settings() -> Result<TurnCheckpointSettingsView, IpcError> {
+    off_thread(|| {
+        Ok(TurnCheckpointSettingsView::from_settings(
+            crate::tool_config::turn_checkpoint_settings(),
+        ))
+    })
+    .await
+}
+
+/// Persists the host-wide turn-checkpoint capture opt-in switch in `tools.json`.
+#[tauri::command(async)]
+pub async fn cmd_turn_checkpoint_settings_save(
+    settings: crate::tool_config::TurnCheckpointSettings,
+) -> Result<TurnCheckpointSettingsView, IpcError> {
+    off_thread(move || {
+        crate::tool_config::set_turn_checkpoint_settings(settings)?;
+        Ok(TurnCheckpointSettingsView::from_settings(
+            crate::tool_config::turn_checkpoint_settings(),
+        ))
+    })
+    .await
+}
+
 /// Current idle memory efficiency settings, as stored.
 #[tauri::command(async)]
 pub async fn cmd_idle_memory_settings() -> Result<crate::tool_config::IdleMemorySettings, IpcError>
@@ -808,4 +854,55 @@ pub async fn cmd_cleaner_run(
 pub async fn cmd_cleaner_cancel() -> Result<crate::storage::hygiene::global::CleanerState, IpcError>
 {
     off_thread(|| crate::storage::hygiene::global::service()?.cancel()).await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn turn_checkpoint_settings_commands_default_off_and_persist() {
+        let serial = crate::test_support::env::env_serial();
+        let dir = tempfile::TempDir::new().expect("tempdir");
+        let path = dir.path().join("tools.json");
+        let _env = crate::test_support::env::bind_env(&serial)
+            .set(crate::tool_config::TOOL_CONFIG_ENV, &path)
+            .invalidating(crate::tool_config::invalidate_cache);
+
+        let initial = tauri::async_runtime::block_on(cmd_turn_checkpoint_settings())
+            .expect("cmd_turn_checkpoint_settings initial");
+        assert!(
+            !initial.enabled,
+            "turn checkpoints must stay opt-in by default"
+        );
+        assert_eq!(initial.capture_supported, cfg!(target_os = "macos"));
+
+        let enabled = tauri::async_runtime::block_on(cmd_turn_checkpoint_settings_save(
+            crate::tool_config::TurnCheckpointSettings { enabled: true },
+        ))
+        .expect("cmd_turn_checkpoint_settings_save enable");
+        assert!(enabled.enabled);
+        assert_eq!(enabled.capture_supported, cfg!(target_os = "macos"));
+
+        crate::tool_config::invalidate_cache();
+        let reloaded = tauri::async_runtime::block_on(cmd_turn_checkpoint_settings())
+            .expect("cmd_turn_checkpoint_settings reload");
+        assert!(reloaded.enabled);
+
+        let raw: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&path).expect("read tools.json"))
+                .expect("parse tools.json");
+        assert_eq!(raw["turn_checkpoints"]["enabled"], true);
+
+        let disabled = tauri::async_runtime::block_on(cmd_turn_checkpoint_settings_save(
+            crate::tool_config::TurnCheckpointSettings { enabled: false },
+        ))
+        .expect("cmd_turn_checkpoint_settings_save disable");
+        assert!(!disabled.enabled);
+
+        crate::tool_config::invalidate_cache();
+        let reloaded_off = tauri::async_runtime::block_on(cmd_turn_checkpoint_settings())
+            .expect("cmd_turn_checkpoint_settings reload off");
+        assert!(!reloaded_off.enabled);
+    }
 }

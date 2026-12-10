@@ -1,26 +1,37 @@
 <script lang="ts">
-  import { ArrowLeft, Filter, History, RefreshCw, ShieldAlert } from "@lucide/svelte";
+  import { ArrowLeft, CheckCircle2, Filter, History, RefreshCw, ShieldAlert } from "@lucide/svelte";
+  import { onDestroy, onMount } from "svelte";
   import { createAsyncGuard, type AsyncGuard } from "../async/guard";
   import { describeError } from "../ui/copy/describeFailure";
   import { shortHash } from "../format";
+  import Toggle from "./Toggle.svelte";
   import UnifiedPatchView from "./UnifiedPatchView.svelte";
   import {
     diffTurnCheckpoint,
     filterTurnCheckpoints,
     formatOmissionSummary,
     formatRelativeTurnTime,
+    isDirtyWorktreeRestoreError,
     listTurnCheckpoints,
+    restoreTurnCheckpoint,
     totalOmittedFiles,
     type TurnCheckpointDiff,
     type TurnCheckpointList,
+    type TurnCheckpointRestore,
     type TurnCheckpointSummary,
   } from "../diff/turnCheckpoints";
+  import {
+    loadTurnCheckpointSettings,
+    setTurnCheckpointCaptureEnabled,
+    turnCheckpointSettingsStore,
+  } from "../stores/turnCheckpointSettingsStore";
 
   interface Props {
     repoPath: string | null;
+    onRestored?: (result: TurnCheckpointRestore) => void | Promise<void>;
   }
 
-  let { repoPath }: Props = $props();
+  let { repoPath, onRestored }: Props = $props();
 
   let listData = $state<TurnCheckpointList | null>(null);
   let loading = $state(false);
@@ -33,10 +44,33 @@
   let diffLoading = $state(false);
   let diffError = $state<string | null>(null);
 
+  let restoring = $state(false);
+  let confirmDirtyRestore = $state(false);
+  let restoreError = $state<string | null>(null);
+  let restoreSuccess = $state<TurnCheckpointRestore | null>(null);
+  let captureError = $state<string | null>(null);
+
   let listGuard: AsyncGuard | null = null;
   let diffGuard: AsyncGuard | null = null;
+  let restoreGuard: AsyncGuard | null = null;
+  let lastRepoPath: string | null | undefined = undefined;
 
+  const captureState = $derived($turnCheckpointSettingsStore);
+  const captureToggleDisabled = $derived(
+    captureState.saving || (!captureState.captureSupported && !captureState.enabled),
+  );
   const filtered = $derived(filterTurnCheckpoints(listData?.entries ?? [], query));
+  const hasCheckpoints = $derived((listData?.entries.length ?? 0) > 0);
+  const showSetupCard = $derived(
+    captureState.loaded && !captureState.enabled && !hasCheckpoints && !query.trim(),
+  );
+  const showListCaptureBar = $derived(
+    captureState.loaded && (captureState.enabled || hasCheckpoints),
+  );
+
+  onMount(() => {
+    void loadTurnCheckpointSettings();
+  });
 
   function previousIdFor(turnId: string): string | null {
     if (!listData) return null;
@@ -46,6 +80,24 @@
   }
 
   const previousTurnId = $derived(selected ? previousIdFor(selected.id) : null);
+
+  function resetRestoreState() {
+    restoreGuard?.cancel();
+    restoring = false;
+    confirmDirtyRestore = false;
+    restoreError = null;
+    restoreSuccess = null;
+  }
+
+  async function toggleCapture(next: boolean) {
+    if (next === captureState.enabled || captureToggleDisabled) return;
+    captureError = null;
+    try {
+      await setTurnCheckpointCaptureEnabled(next);
+    } catch (err) {
+      captureError = describeError(err, "settings");
+    }
+  }
 
   async function refresh() {
     if (!repoPath) {
@@ -62,6 +114,7 @@
       if (guard.isLive()) {
         listData = next;
         if (selected && !next.entries.some((entry) => entry.id === selected?.id)) {
+          resetRestoreState();
           selected = null;
           diffData = null;
         }
@@ -99,6 +152,7 @@
   }
 
   function selectTurn(entry: TurnCheckpointSummary) {
+    resetRestoreState();
     selected = entry;
     const hasPrev = previousIdFor(entry.id) !== null;
     againstPrevious = hasPrev;
@@ -113,6 +167,7 @@
 
   function backToList() {
     diffGuard?.cancel();
+    resetRestoreState();
     selected = null;
     diffData = null;
     diffError = null;
@@ -123,15 +178,52 @@
     void loadDiffForSelected(comparePrev);
   }
 
+  async function runRestore(force: boolean) {
+    const targetRepo = repoPath;
+    const targetTurn = selected;
+    if (!targetRepo || !targetTurn || restoring) return;
+
+    restoreGuard?.cancel();
+    const guard = createAsyncGuard();
+    restoreGuard = guard;
+    restoring = true;
+    restoreError = null;
+    restoreSuccess = null;
+    if (!force) confirmDirtyRestore = false;
+
+    try {
+      const result = await restoreTurnCheckpoint(targetRepo, targetTurn.ref_name, { force });
+      if (!guard.isLive() || repoPath !== targetRepo) return;
+      confirmDirtyRestore = false;
+      restoreSuccess = result;
+      await Promise.all([refresh(), Promise.resolve(onRestored?.(result))]);
+    } catch (err) {
+      if (!guard.isLive() || repoPath !== targetRepo) return;
+      if (!force && isDirtyWorktreeRestoreError(err)) {
+        confirmDirtyRestore = true;
+        restoreError = null;
+      } else {
+        confirmDirtyRestore = false;
+        restoreError = describeError(err, "diff");
+      }
+    } finally {
+      if (guard.isLive()) restoring = false;
+    }
+  }
+
   $effect(() => {
-    void repoPath;
+    const nextRepo = repoPath;
+    if (nextRepo === lastRepoPath) return;
+    lastRepoPath = nextRepo;
     backToList();
     listData = null;
     void refresh();
-    return () => {
-      listGuard?.cancel();
-      diffGuard?.cancel();
-    };
+  });
+
+  onDestroy(() => {
+    listGuard?.cancel();
+    diffGuard?.cancel();
+    restoreGuard?.cancel();
   });
 
   $effect(() => {
@@ -157,16 +249,30 @@
         <ArrowLeft size={11} />
         <span>Turns</span>
       </button>
-      <span class="font-mono text-micro text-textMuted truncate">
+      {#if captureState.loaded}
+        <div class="flex items-center gap-1.5 shrink-0">
+          <span class="text-micro text-textMuted">
+            {captureState.enabled ? "Capture on" : "Capture off"}
+          </span>
+          <Toggle
+            ariaLabel="Turn checkpoint capture"
+            checked={captureState.enabled}
+            disabled={captureToggleDisabled}
+            onchange={(next) => void toggleCapture(next)}
+          />
+        </div>
+      {/if}
+    </div>
+
+    <div class="flex-1 min-h-0 overflow-y-auto p-2 space-y-2.5">
+      <div class="inline-block max-w-full truncate rounded border border-border bg-surface/70 px-2 py-0.5 font-mono text-micro text-textMuted">
         {#if diffData}
           {shortHash(diffData.base_commit)} → {shortHash(diffData.commit)}
         {:else}
           {shortHash(selected.commit)}
         {/if}
-      </span>
-    </div>
+      </div>
 
-    <div class="flex-1 min-h-0 overflow-y-auto p-2 space-y-2">
       <div class="space-y-1">
         <div class="font-medium text-text break-words">{selected.label || selected.id}</div>
         <div class="flex flex-wrap items-center gap-x-2 gap-y-0.5 text-micro font-mono text-textMuted">
@@ -186,10 +292,10 @@
       </div>
 
       {#if previousTurnId && selected.parent !== null}
-        <div class="gp-segmented p-0.5! inline-flex" role="group" aria-label="Diff base">
+        <div class="gp-segmented p-0.5! inline-flex w-full" role="group" aria-label="Diff base">
           <button
             type="button"
-            class="gp-seg-btn px-1.5! text-micro"
+            class="gp-seg-btn flex-1 justify-center px-1.5! text-micro"
             aria-pressed={againstPrevious}
             data-active={againstPrevious ? "true" : "false"}
             onclick={() => setCompareMode(true)}
@@ -198,13 +304,85 @@
           </button>
           <button
             type="button"
-            class="gp-seg-btn px-1.5! text-micro"
+            class="gp-seg-btn flex-1 justify-center px-1.5! text-micro"
             aria-pressed={!againstPrevious}
             data-active={!againstPrevious ? "true" : "false"}
             onclick={() => setCompareMode(false)}
           >
             Since HEAD
           </button>
+        </div>
+      {/if}
+
+      <button
+        type="button"
+        class="gp-btn-primary w-full justify-center text-micro!"
+        data-testid="turn-checkpoint-restore-btn"
+        disabled={restoring}
+        onclick={() => void runRestore(false)}
+      >
+        {restoring ? "Restoring…" : "Restore checkpoint"}
+      </button>
+
+      {#if confirmDirtyRestore}
+        <div
+          class="rounded-lg border border-warn/65 bg-warn/10 p-2.5 space-y-2 text-micro"
+          data-testid="turn-checkpoint-dirty-confirm"
+          role="alert"
+        >
+          <div class="space-y-1">
+            <div class="font-semibold text-text">Uncommitted edits in worktree</div>
+            <p class="text-textMuted leading-relaxed">
+              Restoring overwrites local changes. Waylode saves an undo snapshot first.
+            </p>
+          </div>
+          <div class="flex items-center gap-1.5">
+            <button
+              type="button"
+              class="gp-btn-primary flex-1 justify-center text-micro!"
+              data-size="sm"
+              data-testid="turn-checkpoint-overwrite-btn"
+              disabled={restoring}
+              onclick={() => void runRestore(true)}
+            >
+              {restoring ? "Restoring…" : "Overwrite and restore"}
+            </button>
+            <button
+              type="button"
+              class="gp-btn text-micro!"
+              data-size="sm"
+              disabled={restoring}
+              onclick={() => (confirmDirtyRestore = false)}
+            >
+              Cancel
+            </button>
+          </div>
+        </div>
+      {/if}
+
+      {#if restoreSuccess}
+        <div
+          class="gp-notice text-micro flex items-start gap-1.5"
+          data-tone="ok"
+          data-testid="turn-checkpoint-restore-success"
+          role="status"
+        >
+          <CheckCircle2 size={13} class="text-ok shrink-0 mt-0.5" />
+          <span>
+            Restored checkpoint. Undo snapshot <code class="font-mono">#{restoreSuccess.op_snapshot_seq}</code> saved.
+          </span>
+        </div>
+      {/if}
+
+      {#if restoreError}
+        <div class="gp-notice text-micro" data-tone="danger" role="alert">
+          {restoreError}
+        </div>
+      {/if}
+
+      {#if captureError}
+        <div class="gp-notice text-micro" data-tone="danger" role="alert">
+          {captureError}
         </div>
       {/if}
 
@@ -244,6 +422,25 @@
       {/if}
     </div>
   {:else}
+    {#if showListCaptureBar}
+      <div class="shrink-0 flex items-center justify-between gap-2 px-2 py-1.5 bg-surface/40">
+        <span class="text-micro font-medium text-textMuted">
+          {captureState.enabled ? "Capture on" : "Capture off"}
+        </span>
+        <Toggle
+          ariaLabel="Turn checkpoint capture"
+          checked={captureState.enabled}
+          disabled={captureToggleDisabled}
+          onchange={(next) => void toggleCapture(next)}
+        />
+      </div>
+      {#if !captureState.captureSupported}
+        <div class="shrink-0 px-2 pb-1.5 text-micro text-textMuted bg-surface/40">
+          Automatic hook capture requires macOS; existing checkpoints can still be inspected and restored.
+        </div>
+      {/if}
+    {/if}
+
     <div class="shrink-0 flex items-center gap-1 px-2 py-1.5">
       <Filter size={11} class="shrink-0 text-textMuted" />
       <input
@@ -266,6 +463,12 @@
     </div>
 
     <div class="flex-1 min-h-0 overflow-y-auto p-1.5 space-y-1">
+      {#if captureError}
+        <div class="gp-notice m-1 text-micro" data-tone="danger" role="alert">
+          {captureError}
+        </div>
+      {/if}
+
       {#if loading && !listData}
         <div class="p-2 text-micro text-textMuted">Loading turn checkpoints…</div>
       {:else if loadError}
@@ -273,10 +476,40 @@
           <div>{loadError}</div>
           <button type="button" class="gp-btn" data-size="sm" onclick={() => void refresh()}>Try again</button>
         </div>
+      {:else if showSetupCard}
+        <div
+          class="m-1 rounded-lg border border-border bg-surface/60 p-3 space-y-2 text-micro"
+          data-testid="turn-checkpoints-setup-card"
+        >
+          <div class="flex items-center gap-1.5 font-medium text-text">
+            <History size={14} class="text-accent shrink-0" />
+            <span>Turn checkpoints are off</span>
+          </div>
+          <p class="text-textMuted leading-relaxed">
+            Capture is off by default for Claude Code and Antigravity hooks so Waylode never hashes
+            worktrees without your consent.
+          </p>
+          {#if captureState.captureSupported}
+            <button
+              type="button"
+              class="gp-btn-primary w-full justify-center text-micro!"
+              data-testid="turn-checkpoints-enable-btn"
+              disabled={captureState.saving}
+              onclick={() => void toggleCapture(true)}
+            >
+              {captureState.saving ? "Enabling…" : "Enable turn checkpoints"}
+            </button>
+          {:else}
+            <p class="text-textMuted leading-relaxed">
+              Automatic hook capture requires macOS. Any checkpoints already recorded in this
+              repository can still be inspected and restored here.
+            </p>
+          {/if}
+        </div>
       {:else if filtered.length === 0}
         <div class="flex flex-col items-center justify-center gap-1.5 p-4 text-center text-micro text-textMuted">
           <History size={16} />
-          <span>{listData?.entries.length ? "No turns match filter." : "No turn checkpoints recorded yet."}</span>
+          <span>{hasCheckpoints ? "No turns match filter." : "No turn checkpoints recorded yet."}</span>
           <span class="opacity-75">Agent turn snapshots appear under <code>refs/gitpulse/turns/</code>.</span>
         </div>
       {:else}

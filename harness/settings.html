@@ -335,6 +335,17 @@
             window.__gpHost.stored = structuredClone(args.settings);
             return structuredClone(window.__gpHost.stored);
           }
+          if (cmd === "cmd_turn_checkpoint_settings") {
+            window.__gpTurnCheckpoints = window.__gpTurnCheckpoints ?? { enabled: false, capture_supported: true };
+            return structuredClone(window.__gpTurnCheckpoints);
+          }
+          if (cmd === "cmd_turn_checkpoint_settings_save") {
+            window.__gpTurnCheckpoints = {
+              enabled: Boolean(args?.settings?.enabled),
+              capture_supported: window.__gpTurnCheckpoints?.capture_supported ?? true,
+            };
+            return structuredClone(window.__gpTurnCheckpoints);
+          }
           if (cmd === "cmd_host_load_status") {
             window.__gpHostLoadCalls.push("status");
             return structuredClone(hostLoadStatus);
