@@ -1,10 +1,11 @@
 import { readFileSync, readdirSync } from "node:fs";
 import { describe, expect, it } from "vitest";
 import { tokenClass } from "../files/syntaxHighlight";
+import { TAB_COLORS, TAB_COLOR_INK, TAB_COLOR_ON_INK } from "../repos/tabColors";
 import { ACCENTS } from "./accents";
 import { TEXT_MIN } from "./color/guard";
 import { SHIPPED_BASE_HEX, SHIPPED_CONTRAST, deriveTokens, type TokenKey } from "./color/derive";
-import { contrastRatio, formatHex, inSrgbGamut, oklchToRgb, type Rgb } from "./color/oklch";
+import { contrastRatio, formatHex, inSrgbGamut, oklchToRgb, parseHex, type Rgb } from "./color/oklch";
 
 const css = readFileSync(new URL("../../app.css", import.meta.url), "utf8");
 const lightCss = css.match(/html\.light\s*\{([\s\S]*?)\n\}/)?.[1] ?? "";
@@ -124,6 +125,20 @@ describe("foundation color roles meet the contrast guard in both themes", () => 
       }
     });
 
+    it("keeps muted-on-tint text at 4.5:1 on every surface and on 10% and 12% accent tints", () => {
+      const mutedOnTint = triplet(theme, "c-text-muted-on-tint");
+      const accent = triplet(theme, "c-accent");
+      for (const surface of surfaces) {
+        expect(contrastRatio(mutedOnTint, surface)).toBeGreaterThanOrEqual(TEXT_MIN);
+        for (const alpha of [0.1, 0.12] as const) {
+          expect(
+            contrastRatio(mutedOnTint, over(accent, surface, alpha)),
+            `${theme} muted-on-tint on ${alpha * 100}% accent over ${surface.join(" ")}`,
+          ).toBeGreaterThanOrEqual(TEXT_MIN);
+        }
+      }
+    });
+
     it.each([...ROLES, "accent"])("keeps the ink on a %s fill at 4.5:1", (role) => {
       expect(contrastRatio(triplet(theme, `c-on-${role}`), triplet(theme, `c-${role}`))).toBeGreaterThanOrEqual(TEXT_MIN);
     });
@@ -232,11 +247,21 @@ describe("foundation color roles meet the contrast guard in both themes", () => 
       );
       expect(result.ok).toBe(true);
       if (!result.ok) return;
-      const names = ["c-text-faint", "c-on-accent", ...ROLES.flatMap((role) => [`c-${role}`, `c-on-${role}`])];
+      const names = ["c-text-muted-on-tint", "c-text-faint", "c-on-accent", ...ROLES.flatMap((role) => [`c-${role}`, `c-on-${role}`])];
       for (const name of names) {
         // The key is built from a name this test wrote, so a typo fails as undefined.
         expect(triplet(theme, name).join(" "), `--${name}`).toBe(result.tokens[`--${name}` as TokenKey]);
       }
+    });
+  });
+
+  describe("repository badge ink contrast", () => {
+    it.each(TAB_COLORS)("keeps TAB_COLOR_ON_INK[%s] at 4.5:1 against TAB_COLOR_INK[%s]", (color) => {
+      const fill = parseHex(TAB_COLOR_INK[color]);
+      const ink = parseHex(TAB_COLOR_ON_INK[color]);
+      expect(fill, `invalid TAB_COLOR_INK[${color}]`).not.toBeNull();
+      expect(ink, `invalid TAB_COLOR_ON_INK[${color}]`).not.toBeNull();
+      expect(contrastRatio(ink!, fill!), `${color}: ${TAB_COLOR_ON_INK[color]} on ${TAB_COLOR_INK[color]}`).toBeGreaterThanOrEqual(TEXT_MIN);
     });
   });
 });

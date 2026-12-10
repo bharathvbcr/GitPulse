@@ -7,7 +7,7 @@
 <script lang="ts">
   import { logoInitials, monogramColor } from "../repos/repoLogo";
   import { logoSubject, repoLogos, tabForLogo, type LogoTab } from "../repos/repoLogos";
-  import { lookupGroupColor, normalizeTabColor, TAB_COLOR_INK, type TabColor } from "../repos/tabColors";
+  import { lookupGroupColor, normalizeTabColor, TAB_COLOR_INK, TAB_COLOR_ON_INK, type TabColor } from "../repos/tabColors";
   import { normalizeGroupName } from "../repos/tabGroups";
   import { repoStore } from "../stores/repoStore";
 
@@ -119,9 +119,10 @@
     ></span>
   {/if}
   <span
-    class="repo-logo-tile relative grid h-full w-full place-items-center overflow-hidden font-semibold leading-none text-white select-none {error ? 'ring-1 ring-danger' : ''}"
+    class="repo-logo-tile relative grid h-full w-full place-items-center overflow-hidden font-semibold leading-none select-none {error ? 'ring-1 ring-danger' : ''}"
     style:border-radius="{radius}px"
     style:background-color={showImage ? "transparent" : TAB_COLOR_INK[tile]}
+    style:color={showImage ? undefined : TAB_COLOR_ON_INK[tile]}
     style:font-size="{fontSize}px"
     data-logo-initials={initials}
     data-has-image={showImage ? "true" : undefined}

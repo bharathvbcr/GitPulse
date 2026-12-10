@@ -9,7 +9,7 @@
   import { logoInitials, monogramColor } from "../repos/repoLogo";
   import { logoSubject, repoLogos, type LogoTab } from "../repos/repoLogos";
   import type { LogoCandidate, LogoChoice } from "../repos/repoLogoStore";
-  import { TAB_COLOR_INK, type TabColor } from "../repos/tabColors";
+  import { TAB_COLOR_INK, TAB_COLOR_ON_INK, type TabColor } from "../repos/tabColors";
 
   /**
    * The tab menu's "Logo" row: the automatic pick, initials only, one of
@@ -99,8 +99,9 @@
       data-logo-choice="initials"
       aria-label={choice.kind === "initials" ? `Initials ${initials}, selected` : `Initials ${initials}`}
       title="Initials only"
-      class="grid size-6 place-items-center rounded-md text-micro font-semibold text-white {choice.kind === 'initials' ? 'ring-2 ring-textPrimary' : ''}"
+      class="grid size-6 place-items-center rounded-md text-micro font-semibold {choice.kind === 'initials' ? 'ring-2 ring-textPrimary' : ''}"
       style:background-color={TAB_COLOR_INK[tile]}
+      style:color={TAB_COLOR_ON_INK[tile]}
       onclick={() => pick({ kind: "initials" })}
     >{initials}</button>
     {#if subject.target.blocked}

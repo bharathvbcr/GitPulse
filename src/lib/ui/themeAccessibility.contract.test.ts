@@ -1,5 +1,8 @@
 import { readFileSync } from "node:fs";
 import { describe, expect, it } from "vitest";
+import { TAB_COLORS, TAB_COLOR_INK, TAB_COLOR_ON_INK } from "../repos/tabColors";
+import { TEXT_MIN } from "./color/guard";
+import { contrastRatio, parseHex, type Rgb } from "./color/oklch";
 
 const css = readFileSync(new URL("../../app.css", import.meta.url), "utf8");
 
@@ -75,6 +78,55 @@ describe("focus is visible when the system paints the colours", () => {
 
   it("thickens the ring for a stated contrast preference", () => {
     expect(block("@media (prefers-contrast: more)")).toContain("--ring-focus");
+  });
+
+  it("defers inline repository badge colors to system CanvasText in forced-colors mode", () => {
+    const forced = block("@media (forced-colors: active)");
+    expect(forced).toContain(".repo-logo-tile:not([data-has-image])");
+    expect(forced).toContain("color: CanvasText !important;");
+  });
+});
+
+describe("adaptive badge ink and muted-on-tint token meet WCAG AA contrast", () => {
+  const darkStart = css.indexOf("html.dark {");
+  const darkCss = css.slice(darkStart, css.indexOf("\n  }", darkStart));
+  const lightCss = css.match(/html\.light\s*\{([\s\S]*?)\n  \}/)?.[1] ?? "";
+  const blocks = { dark: darkCss, light: lightCss } as const;
+
+  function triplet(theme: "dark" | "light", name: string): Rgb {
+    const match = blocks[theme].match(new RegExp(`--${name}:\\s*(\\d+)\\s+(\\d+)\\s+(\\d+)`));
+    if (!match) throw new Error(`missing --${name} in ${theme}`);
+    return [Number(match[1]), Number(match[2]), Number(match[3])];
+  }
+
+  function over(fg: Rgb, bg: Rgb, alpha: number): Rgb {
+    return [
+      fg[0] * alpha + bg[0] * (1 - alpha),
+      fg[1] * alpha + bg[1] * (1 - alpha),
+      fg[2] * alpha + bg[2] * (1 - alpha),
+    ];
+  }
+
+  it.each(TAB_COLORS)("pairs TAB_COLOR_INK[%s] with >= 4.5:1 TAB_COLOR_ON_INK", (color) => {
+    const fill = parseHex(TAB_COLOR_INK[color]);
+    const ink = parseHex(TAB_COLOR_ON_INK[color]);
+    expect(fill).not.toBeNull();
+    expect(ink).not.toBeNull();
+    expect(contrastRatio(ink!, fill!)).toBeGreaterThanOrEqual(TEXT_MIN);
+  });
+
+  it.each(["dark", "light"] as const)("keeps --c-text-muted-on-tint >= 4.5:1 on 10% and 12% accent tints (%s)", (theme) => {
+    const ink = triplet(theme, "c-text-muted-on-tint");
+    const accent = triplet(theme, "c-accent");
+    for (const surfaceName of ["c-bg", "c-surface", "c-surface-hover"]) {
+      const surface = triplet(theme, surfaceName);
+      for (const alpha of [0.1, 0.12] as const) {
+        expect(
+          contrastRatio(ink, over(accent, surface, alpha)),
+          `${theme} ${surfaceName} @ ${alpha}`,
+        ).toBeGreaterThanOrEqual(TEXT_MIN);
+      }
+    }
   });
 });
 
