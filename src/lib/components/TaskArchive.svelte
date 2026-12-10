@@ -275,11 +275,13 @@
     {view === "archived" ? ARCHIVE_RULE : "Deleted tasks keep their history; Restore brings one back with its id, fields and archive state."}
   </p>
 
-  {#if parsed.problems.length}
-    <ul class="problems" role="status" aria-live="polite" data-testid="task-archive-query-problems">
-      {#each parsed.problems as problem}<li>{problem}</li>{/each}
-    </ul>
-  {/if}
+  <div role="status" aria-live="polite">
+    {#if parsed.problems.length}
+      <ul class="problems" data-testid="task-archive-query-problems">
+        {#each parsed.problems as problem}<li>{problem}</li>{/each}
+      </ul>
+    {/if}
+  </div>
   {#if error}<div role="alert">{error}</div>{/if}
   {#if notice}<p class="notice" role="status">{notice}</p>{/if}
 
