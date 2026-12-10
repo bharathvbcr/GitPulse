@@ -34,11 +34,14 @@
    */
   let {
     issues,
+    remoteName = null,
     onReported,
     children,
   }: {
     /** Every open issue the pane fetched, not the filtered rows. */
     issues: IssueInfo[];
+    /** Active GitHub remote name when multiple remotes are configured. */
+    remoteName?: string | null;
     /** An issue was filed; the pane re-reads GitHub so the new one shows up. */
     onReported: () => void;
     /** The issue block, given the per-issue control to draw in each row. */
@@ -95,7 +98,7 @@
     notice = null;
     try {
       const labels = issueLabels.split(",").map((label) => label.trim()).filter(Boolean);
-      const outcome = await repoStore.reportIssue(title, issueBody, labels);
+      const outcome = await repoStore.reportIssue(title, issueBody, labels, undefined, remoteName);
       if (!outcome.ok) {
         say(outcome.error ?? "Couldn't report the issue.", { tone: "danger" });
         return;

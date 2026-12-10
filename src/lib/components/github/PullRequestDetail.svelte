@@ -44,6 +44,7 @@
     repoPath,
     number,
     slug,
+    remoteName = null,
     locked = false,
     onChanged,
     onCheckedOut,
@@ -53,6 +54,7 @@
     repoPath: string;
     number: number;
     slug: string;
+    remoteName?: string | null;
     /** A list-row checkout or worktree open is already in flight. */
     locked?: boolean;
     /**
@@ -96,7 +98,11 @@
     inflight = guard;
     loadError = null;
     try {
-      const next = await invoke<PullRequestDetail>("cmd_github_pr_view", { repoPath, number });
+      const next = await invoke<PullRequestDetail>("cmd_github_pr_view", {
+        repoPath,
+        number,
+        ...(remoteName ? { remoteName } : {}),
+      });
       if (guard.isLive()) detail = next;
     } catch (error) {
       if (guard.isLive()) loadError = failure("load", `#${number}`, error);
@@ -105,6 +111,7 @@
 
   $effect(() => {
     void number;
+    void remoteName;
     void load();
     return () => inflight?.cancel();
   });
@@ -116,7 +123,7 @@
     busy = true;
     actionError = null;
     try {
-      const result = await confirmAndRunPrAction(repoPath, action, slug, { pr: detail });
+      const result = await confirmAndRunPrAction(repoPath, action, slug, { pr: detail, remoteName });
       if (!result) return;
       reviewBody = "";
       onChanged(`${result.output || done}${result.policy ? ` — ${verdictLabel(result.policy)}` : ""}`);
@@ -137,7 +144,7 @@
     busy = true;
     actionError = null;
     try {
-      const result = await checkoutPullRequestInPlace(repoPath, number);
+      const result = await checkoutPullRequestInPlace(repoPath, number, remoteName);
       onCheckedOut(withVerdict(result.output || `Checked out pull request #${number} in place.`, result.policy));
     } catch (error) {
       actionError = failure("check out", `#${number}`, error);
@@ -151,7 +158,7 @@
     busy = true;
     actionError = null;
     try {
-      const result = await openPullRequestWorktree(repoPath, number);
+      const result = await openPullRequestWorktree(repoPath, number, remoteName);
       (onWorktreeOpened ?? onChanged)(withVerdict(describePrWorktree(result.output), result.policy));
     } catch (error) {
       actionError = failure("open", `#${number} in a worktree`, error);
@@ -215,7 +222,7 @@
   }
 
   async function loadDiff(force = false) {
-    const key = `${repoPath}:${number}:${detail?.head_oid ?? ""}`;
+    const key = `${repoPath}:${remoteName ?? ""}:${number}:${detail?.head_oid ?? ""}`;
     if (!force && loadedDiffKey === key && diff !== null) return;
     diffGuard?.cancel();
     const guard = createAsyncGuard();
@@ -223,10 +230,14 @@
     diffLoading = true;
     diffError = null;
     try {
-      const next = await invoke<PullRequestDiff>("cmd_github_pr_diff", { repoPath, number });
+      const next = await invoke<PullRequestDiff>("cmd_github_pr_diff", {
+        repoPath,
+        number,
+        ...(remoteName ? { remoteName } : {}),
+      });
       if (guard.isLive()) {
         diff = next;
-        loadedDiffKey = `${repoPath}:${number}:${detail?.head_oid ?? ""}`;
+        loadedDiffKey = `${repoPath}:${remoteName ?? ""}:${number}:${detail?.head_oid ?? ""}`;
       }
     } catch (error) {
       if (guard.isLive()) diffError = failure("load", `#${number} files`, error);

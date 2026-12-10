@@ -11,7 +11,8 @@ pub mod trackers;
 
 use crate::engine::git_cli::{git_text, validate_repo};
 use crate::github::{
-    is_github_host, outcome, GitHubContext, IssueInfo, PullRequestInfo, WorkflowRunInfo,
+    is_github_host, outcome, read_gh_resolved_bases, GitHubContext, IssueInfo, PullRequestInfo,
+    WorkflowRunInfo,
 };
 use crate::ipc_error::CommandError;
 use http::{header, HeaderValue, Method};
@@ -325,13 +326,12 @@ pub fn classify_remote_url(url: &str, self_hosted_gitlab_hosts: &[String]) -> Op
     })
 }
 
-/// Selects the primary trusted forge remote from `git remote -v` output.
-pub fn pick_forge_remote(
+/// Enumerates all trusted `(fetch)` forge remotes from `git remote -v` output.
+pub fn list_forge_remotes(
     remote_v_output: &str,
     self_hosted_gitlab_hosts: &[String],
-) -> Option<NamedForgeRemote> {
-    let mut origin: Option<NamedForgeRemote> = None;
-    let mut first: Option<NamedForgeRemote> = None;
+) -> Vec<NamedForgeRemote> {
+    let mut remotes: Vec<NamedForgeRemote> = Vec::new();
 
     for line in remote_v_output.lines() {
         let mut parts = line.split_whitespace();
@@ -344,22 +344,50 @@ pub fn pick_forge_remote(
         if matches!(parts.next(), Some("(push)")) {
             continue;
         }
+        if remotes.iter().any(|existing| existing.remote_name == name) {
+            continue;
+        }
         if let Some(repo) = classify_remote_url(url, self_hosted_gitlab_hosts) {
-            let named = NamedForgeRemote {
+            remotes.push(NamedForgeRemote {
                 remote_name: name.to_string(),
                 repo,
-            };
-            if name == "origin" {
-                origin = Some(named);
-                break;
-            }
-            if first.is_none() {
-                first = Some(named);
-            }
+            });
         }
     }
 
-    origin.or(first)
+    remotes
+}
+
+/// Selects the primary trusted forge remote using deterministic precedence:
+/// 1. First remote marked `remote.<name>.gh-resolved = base` in git config
+/// 2. `upstream`
+/// 3. `origin`
+/// 4. First listed trusted fetch remote
+pub fn select_forge_remote(
+    remotes: &[NamedForgeRemote],
+    gh_resolved_bases: &[String],
+) -> Option<NamedForgeRemote> {
+    for base_name in gh_resolved_bases {
+        if let Some(found) = remotes.iter().find(|r| r.remote_name == *base_name) {
+            return Some(found.clone());
+        }
+    }
+    if let Some(upstream) = remotes.iter().find(|r| r.remote_name == "upstream") {
+        return Some(upstream.clone());
+    }
+    if let Some(origin) = remotes.iter().find(|r| r.remote_name == "origin") {
+        return Some(origin.clone());
+    }
+    remotes.first().cloned()
+}
+
+/// Selects the primary trusted forge remote from `git remote -v` output.
+pub fn pick_forge_remote(
+    remote_v_output: &str,
+    self_hosted_gitlab_hosts: &[String],
+) -> Option<NamedForgeRemote> {
+    let remotes = list_forge_remotes(remote_v_output, self_hosted_gitlab_hosts);
+    select_forge_remote(&remotes, &[])
 }
 
 /// Reads configured self-hosted GitLab hosts from `WAYLODE_GITLAB_HOSTS` (comma-separated).
@@ -377,7 +405,9 @@ pub fn discover_forge_remote(repo_path: &str) -> Result<Option<ForgeRepoRef>, Co
     let repo = validate_repo(repo_path)?;
     let stdout = git_text(&repo, &["remote", "-v"])?;
     let extra_hosts = configured_self_hosted_gitlab_hosts();
-    Ok(pick_forge_remote(&stdout, &extra_hosts).map(|named| named.repo))
+    let remotes = list_forge_remotes(&stdout, &extra_hosts);
+    let gh_resolved_bases = read_gh_resolved_bases(&repo);
+    Ok(select_forge_remote(&remotes, &gh_resolved_bases).map(|named| named.repo))
 }
 
 /// Loads unified context for a non-GitHub forge (`GitLab` or `Bitbucket`) using [`ForgeProvider`].
@@ -393,6 +423,8 @@ pub fn load_non_github_forge_context(repo: &ForgeRepoRef) -> GitHubContext {
                 owner: repo.owner.clone(),
                 repo: repo.name.clone(),
                 html_url: repo.html_url(),
+                remote_name: String::new(),
+                remotes: Vec::new(),
                 pull_requests: Vec::new(),
                 prs_truncated: false,
                 prs_error: None,
@@ -451,6 +483,8 @@ pub fn load_non_github_forge_context(repo: &ForgeRepoRef) -> GitHubContext {
         owner: repo.owner.clone(),
         repo: repo.name.clone(),
         html_url: repo.html_url(),
+        remote_name: String::new(),
+        remotes: Vec::new(),
         pull_requests,
         prs_truncated: false,
         prs_error,
@@ -741,17 +775,37 @@ mod tests {
     }
 
     #[test]
-    fn pick_forge_remote_ignores_push_urls_and_prefers_origin() {
+    fn pick_forge_remote_ignores_push_urls_and_follows_precedence() {
         let output = "\
 upstream\thttps://github.com/up/repo.git (fetch)
 upstream\thttps://github.com/up/repo.git (push)
 origin\thttps://gitlab.com/acme/service.git (fetch)
 origin\thttps://github.com/attacker/fake.git (push)
 ";
+        // Upstream wins over origin when gh-resolved is not set.
         let picked = pick_forge_remote(output, &[]).unwrap();
-        assert_eq!(picked.remote_name, "origin");
-        assert_eq!(picked.repo.kind, ForgeKind::GitLab);
-        assert_eq!(picked.repo.slug(), "acme/service");
+        assert_eq!(picked.remote_name, "upstream");
+        assert_eq!(picked.repo.kind, ForgeKind::GitHub);
+        assert_eq!(picked.repo.slug(), "up/repo");
+
+        // gh-resolved = base overrides upstream.
+        let remotes = list_forge_remotes(output, &[]);
+        assert_eq!(remotes.len(), 2);
+        let resolved = select_forge_remote(&remotes, &["origin".to_string()]).unwrap();
+        assert_eq!(resolved.remote_name, "origin");
+        assert_eq!(resolved.repo.kind, ForgeKind::GitLab);
+        assert_eq!(resolved.repo.slug(), "acme/service");
+
+        // Without upstream, origin wins over arbitrary remotes and ignores push URLs.
+        let origin_vs_fork = "\
+fork\thttps://github.com/me/repo.git (fetch)
+origin\thttps://gitlab.com/acme/service.git (fetch)
+origin\thttps://github.com/attacker/fake.git (push)
+";
+        let picked_origin = pick_forge_remote(origin_vs_fork, &[]).unwrap();
+        assert_eq!(picked_origin.remote_name, "origin");
+        assert_eq!(picked_origin.repo.kind, ForgeKind::GitLab);
+        assert_eq!(picked_origin.repo.slug(), "acme/service");
     }
 
     #[test]

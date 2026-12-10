@@ -56,12 +56,14 @@ function withVerdict(message: string, policy: PolicyVerdict | null | undefined):
 export async function openPullRequestWorktree(
   repoPath: string,
   number: number,
+  remoteName?: string | null,
 ): Promise<Guarded<PrWorktreeOpened>> {
   const result = await invoke<Guarded<PrWorktreeOpened>>("cmd_github_open_pr_worktree", {
     repoPath,
     number,
     cowCaches: true,
     runHooks: false,
+    ...(remoteName ? { remoteName } : {}),
   });
   harnessStore.recordVerdict(result.policy, repoPath);
   return result;
@@ -74,10 +76,12 @@ export async function openPullRequestWorktree(
 export async function checkoutPullRequestInPlace(
   repoPath: string,
   number: number,
+  remoteName?: string | null,
 ): Promise<Guarded<string>> {
   const result = await invoke<Guarded<string>>("cmd_github_checkout_pr", {
     repoPath,
     number,
+    ...(remoteName ? { remoteName } : {}),
   });
   harnessStore.recordVerdict(result.policy, repoPath);
   return result;
@@ -94,14 +98,18 @@ export async function confirmAndRunPrAction(
   repoPath: string,
   action: PrAction,
   slug: string,
-  context: { pr?: PullRequestDetail | null; headBranch?: string | null },
+  context: { pr?: PullRequestDetail | null; headBranch?: string | null; remoteName?: string | null },
 ): Promise<Guarded<string> | null> {
   const confirmation = describePrAction(action, slug, context);
   const confirmed = await askConfirm(confirmation);
   if (!confirmed) return null;
   const label = action.kind === "create" ? `pr create ${action.base}` : `pr ${action.kind} #${action.number}`;
   try {
-    const result = await invoke<Guarded<string>>("cmd_github_pr_action", { repoPath, action });
+    const result = await invoke<Guarded<string>>("cmd_github_pr_action", {
+      repoPath,
+      action,
+      ...(context.remoteName ? { remoteName: context.remoteName } : {}),
+    });
     harnessStore.recordVerdict(result.policy, repoPath);
     harnessStore.recordAction({ repoPath, kind: `pr-${action.kind}`, label, ok: true });
     return result;

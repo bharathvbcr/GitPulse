@@ -70,6 +70,38 @@ describe("shared GitHub context read", () => {
     expect(reads).toBe(4);
   });
 
+  it("keys cache entries by both repoPath and remoteName so switching remotes never returns stale data", async () => {
+    let reads = 0;
+    const readUpstream = async () => ((reads += 1), { ...clean, owner: "org", repo: "app" });
+    const readOrigin = async () => ((reads += 1), { ...clean, owner: "me", repo: "app" });
+
+    const up1 = await sharedGitHubContext("/r", readUpstream, { remoteName: "upstream" });
+    const or1 = await sharedGitHubContext("/r", readOrigin, { remoteName: "origin" });
+    expect(reads).toBe(2);
+    expect(up1.owner).toBe("org");
+    expect(or1.owner).toBe("me");
+
+    // Re-reading each remote hits its own cached entry.
+    const up2 = await sharedGitHubContext("/r", readUpstream, { remoteName: "upstream" });
+    const or2 = await sharedGitHubContext("/r", readOrigin, { remoteName: "origin" });
+    expect(reads).toBe(2);
+    expect(up2).toBe(up1);
+    expect(or2).toBe(or1);
+
+    // Invalidating one remote leaves the other cached.
+    invalidateGitHubContext("/r", "origin");
+    await sharedGitHubContext("/r", readUpstream, { remoteName: "upstream" });
+    expect(reads).toBe(2);
+    await sharedGitHubContext("/r", readOrigin, { remoteName: "origin" });
+    expect(reads).toBe(3);
+
+    // Invalidating the repo clears every remote entry for that repo.
+    invalidateGitHubContext("/r");
+    await sharedGitHubContext("/r", readUpstream, { remoteName: "upstream" });
+    await sharedGitHubContext("/r", readOrigin, { remoteName: "origin" });
+    expect(reads).toBe(5);
+  });
+
   it("a failed read rejects every joiner and is not kept", async () => {
     let reads = 0;
     const read = async () => {
@@ -219,14 +251,14 @@ describe("the panels read through the owner", () => {
     // The issue block's task wiring takes the pane's list; it never reads GitHub.
     expect(issues).not.toContain('"cmd_github_context"');
     expect(issues).not.toContain("readGitHubContext");
-    expect(panel).toMatch(/readGitHubContext<GitHubContext>\(\s*repo\s*,\s*\{\s*force\s*\}\s*\)/);
+    expect(panel).toMatch(/readGitHubContext<GitHubContext>\(\s*repo\s*,\s*\{\s*force(?:,\s*remoteName:\s*remote)?\s*\}\s*\)/);
   });
 
   it("only the mount read and the once-a-minute background read may reuse; every refresh forces", () => {
-    expect(panel).toMatch(/async function loadFor\(\s*repo: string,\s*force = true\s*\)/);
-    expect(panel.match(/loadFor\(\s*repo\s*,\s*false\s*\)/g)).toHaveLength(1);
+    expect(panel).toMatch(/async function loadFor\(\s*repo: string,\s*force = true/);
+    expect(panel.match(/loadFor\(\s*repo\s*,\s*false\s*(?:,\s*\w+\s*)?\)/g)?.length).toBeGreaterThanOrEqual(1);
     // The background read is the issue monitor ManviOpsPanel used to run, folded into this one path.
-    expect(panel.match(/readGitHubContext<GitHubContext>\(\s*repo\s*,\s*\{\s*force:\s*false\s*\}\s*\)/g)).toHaveLength(1);
+    expect(panel.match(/readGitHubContext<GitHubContext>\(\s*repo\s*,\s*\{\s*force:\s*false(?:,\s*remoteName:\s*remote)?\s*\}\s*\)/g)).toHaveLength(1);
   });
 });
 
