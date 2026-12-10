@@ -1123,6 +1123,9 @@ fn failed_attach_tracked_restores_viewed_state_and_allows_reattach() {
                                     shell: "sh".into(),
                                     cwd: "/".into(),
                                     isolation: None,
+                                    written_offset: None,
+                                    replayed_bytes: None,
+                                    delta_replayed: None,
                                 })
                                 .unwrap(),
                             ),
