@@ -7,6 +7,7 @@ import {
   handleMarkdownClick,
   handleMarkdownKeydown,
   MARKDOWN_ID_PREFIX,
+  prepareRenderedMarkdown,
   resolveMarkdownLink,
   type MarkdownClickContext,
   type MarkdownNote,
@@ -259,5 +260,249 @@ describe("footnote ids", () => {
     expect(source.indexOf("namespaceFootnotes(root);")).toBeLessThan(
       source.indexOf("element.id = `${MARKDOWN_ID_PREFIX}${element.id}`"),
     );
+  });
+});
+
+/**
+ * Minimal inert-DOM harness for exercising `prepareRenderedMarkdown` under
+ * Vitest's Node environment without pulling in a full DOM dependency.
+ */
+class MiniElement {
+  readonly kind = "element" as const;
+  tag: string;
+  attrs: Record<string, string>;
+  children: Array<MiniElement | MiniText> = [];
+  parent: MiniElement | null = null;
+  ownerDocument: Document;
+
+  constructor(tag: string, attrs: Record<string, string>, ownerDocument: Document) {
+    this.tag = tag.toLowerCase();
+    this.attrs = { ...attrs };
+    this.ownerDocument = ownerDocument;
+  }
+
+  get id(): string {
+    return this.attrs.id ?? "";
+  }
+  set id(value: string) {
+    this.attrs.id = value;
+  }
+
+  getAttribute(name: string): string | null {
+    return Object.prototype.hasOwnProperty.call(this.attrs, name) ? this.attrs[name] : null;
+  }
+
+  setAttribute(name: string, value: string): void {
+    this.attrs[name] = value;
+  }
+
+  hasAttribute(name: string): boolean {
+    return Object.prototype.hasOwnProperty.call(this.attrs, name);
+  }
+
+  appendChild(child: MiniElement | MiniText): void {
+    child.parent = this;
+    this.children.push(child);
+  }
+
+  remove(): void {
+    if (!this.parent) return;
+    this.parent.children = this.parent.children.filter((c) => c !== this);
+    this.parent = null;
+  }
+
+  matches(selector: string): boolean {
+    return selector.split(",").some((part) => {
+      const s = part.trim();
+      if (s === 'input[type="checkbox"]') return this.tag === "input" && this.attrs.type === "checkbox";
+      if (s === "[id]") return this.hasAttribute("id");
+      if (s === ".footnote-definition[id]") {
+        return this.hasAttribute("id") && (this.attrs.class ?? "").split(/\s+/).includes("footnote-definition");
+      }
+      if (s === 'a[href^="#"]') return this.tag === "a" && (this.attrs.href ?? "").startsWith("#");
+      if (s === "a[href]") return this.tag === "a" && this.hasAttribute("href");
+      return this.tag === s;
+    });
+  }
+
+  closest(selector: string): MiniElement | null {
+    let cur: MiniElement | null = this;
+    while (cur) {
+      if (cur.matches(selector)) return cur;
+      cur = cur.parent;
+    }
+    return null;
+  }
+
+  querySelectorAll(selector: string): MiniElement[] {
+    const out: MiniElement[] = [];
+    const walk = (node: MiniElement) => {
+      for (const child of node.children) {
+        if (child instanceof MiniElement) {
+          if (child.matches(selector)) out.push(child);
+          walk(child);
+        }
+      }
+    };
+    walk(this);
+    return out;
+  }
+
+  cloneNode(deep = false): MiniElement {
+    const copy = new MiniElement(this.tag, this.attrs, this.ownerDocument);
+    if (deep) {
+      for (const child of this.children) {
+        if (child instanceof MiniElement) copy.appendChild(child.cloneNode(true));
+        else copy.appendChild(new MiniText(child.text));
+      }
+    }
+    return copy;
+  }
+
+  get textContent(): string {
+    return this.children.map((c) => (c instanceof MiniElement ? c.textContent : c.text)).join("");
+  }
+
+  serialize(): string {
+    const attrStr = Object.entries(this.attrs)
+      .map(([k, v]) => ` ${k}="${v.replace(/&/g, "&amp;").replace(/"/g, "&quot;")}"`)
+      .join("");
+    if (this.tag === "input") return `<input${attrStr}>`;
+    const inner = this.children.map((c) => (c instanceof MiniElement ? c.serialize() : c.text)).join("");
+    return `<${this.tag}${attrStr}>${inner}</${this.tag}>`;
+  }
+}
+
+class MiniText {
+  readonly kind = "text" as const;
+  text: string;
+  parent: MiniElement | null = null;
+  constructor(text: string) {
+    this.text = text;
+  }
+}
+
+function parseMiniHtml(html: string, doc: Document): MiniElement {
+  const root = new MiniElement("#fragment", {}, doc);
+  const stack: MiniElement[] = [root];
+  const tokenRe = /<(\/?)([a-zA-Z0-9-]+)([^>]*?)(\/?)>|([^<]+)/g;
+  let match: RegExpExecArray | null;
+  while ((match = tokenRe.exec(html)) !== null) {
+    const [, closing, rawTag, rawAttrs, selfClosing, text] = match;
+    const parent = stack[stack.length - 1];
+    if (text !== undefined) {
+      parent.appendChild(new MiniText(text));
+      continue;
+    }
+    const tag = rawTag.toLowerCase();
+    if (closing) {
+      while (stack.length > 1 && stack[stack.length - 1].tag !== tag) stack.pop();
+      if (stack.length > 1) stack.pop();
+      continue;
+    }
+    const attrs: Record<string, string> = {};
+    const attrRe = /([a-zA-Z0-9:-]+)(?:\s*=\s*"([^"]*)")?/g;
+    let attrMatch: RegExpExecArray | null;
+    while ((attrMatch = attrRe.exec(rawAttrs)) !== null) {
+      const val = (attrMatch[2] ?? "").replace(/&quot;/g, '"').replace(/&amp;/g, "&");
+      attrs[attrMatch[1]] = val;
+    }
+    const el = new MiniElement(tag, attrs, doc);
+    parent.appendChild(el);
+    if (!selfClosing && tag !== "input") stack.push(el);
+  }
+  return root;
+}
+
+function createMiniDocument(): Document {
+  const doc = {
+    createElement(tag: string) {
+      if (tag === "template") {
+        let content = new MiniElement("#fragment", {}, doc as unknown as Document);
+        return {
+          get content() {
+            return content;
+          },
+          get innerHTML() {
+            return content.children.map((c) => (c instanceof MiniElement ? c.serialize() : c.text)).join("");
+          },
+          set innerHTML(html: string) {
+            content = parseMiniHtml(html, doc as unknown as Document);
+          },
+        };
+      }
+      return new MiniElement(tag, {}, doc as unknown as Document);
+    },
+  };
+  return doc as unknown as Document;
+}
+
+describe("prepareRenderedMarkdown task checkbox labeling", () => {
+  it("labels standard GFM task checkboxes from their list item text while keeping direct-child DOM", () => {
+    const doc = createMiniDocument();
+    const html =
+      '<ul><li><input disabled="" type="checkbox" checked=""/> Ship release notes</li>' +
+      '<li><input disabled="" type="checkbox"/> Run   axe-core\n  audit</li></ul>';
+    const out = prepareRenderedMarkdown(html, note, doc);
+    expect(out).toContain('<li><input disabled="" type="checkbox" checked="" aria-label="Ship release notes"> Ship release notes</li>');
+    expect(out).toContain('<li><input disabled="" type="checkbox" aria-label="Run axe-core audit"> Run   axe-core\n  audit</li>');
+  });
+
+  it("labels Obsidian custom data-task checkboxes from their task text", () => {
+    const doc = createMiniDocument();
+    const html =
+      '<ul><li><input disabled="" type="checkbox" checked="" data-task="/"/>\nIn progress task</li>' +
+      '<li><input disabled="" type="checkbox" checked="" data-task="?"/>\nNeeds review</li></ul>';
+    const out = prepareRenderedMarkdown(html, note, doc);
+    expect(out).toContain('data-task="/" aria-label="In progress task"');
+    expect(out).toContain('data-task="?" aria-label="Needs review"');
+  });
+
+  it("excludes nested ul and ol sublist text when labeling parent task items", () => {
+    const doc = createMiniDocument();
+    const html =
+      '<ul><li><input disabled="" type="checkbox"/> Parent task' +
+      '<ul><li><input disabled="" type="checkbox" checked=""/> Nested unordered child</li></ul>' +
+      '<ol><li>Nested ordered step</li></ol></li></ul>';
+    const out = prepareRenderedMarkdown(html, note, doc);
+    expect(out).toContain('<input disabled="" type="checkbox" aria-label="Parent task"> Parent task');
+    expect(out).toContain('<input disabled="" type="checkbox" checked="" aria-label="Nested unordered child"> Nested unordered child');
+  });
+
+  it("falls back to status-aware labels for empty task items and standalone checkboxes", () => {
+    const doc = createMiniDocument();
+    const html =
+      '<ul><li><input disabled="" type="checkbox"/></li>' +
+      '<li><input disabled="" type="checkbox" checked="" data-task="/"/>   </li></ul>' +
+      '<p><input disabled="" type="checkbox"/> Loose paragraph task</p>' +
+      '<div><input disabled="" type="checkbox"/></div>';
+    const out = prepareRenderedMarkdown(html, note, doc);
+    expect(out).toContain('<li><input disabled="" type="checkbox" aria-label="Task item"></li>');
+    expect(out).toContain('<li><input disabled="" type="checkbox" checked="" data-task="/" aria-label="Task item (/)">   </li>');
+    expect(out).toContain('<p><input disabled="" type="checkbox" aria-label="Loose paragraph task"> Loose paragraph task</p>');
+    expect(out).toContain('<div><input disabled="" type="checkbox" aria-label="Task item"></div>');
+  });
+
+  it("preserves existing aria-label, aria-labelledby, and ancestor label associations", () => {
+    const doc = createMiniDocument();
+    const html =
+      '<ul><li><input type="checkbox" aria-label="Explicit label"/> Ignored text</li>' +
+      '<li><input type="checkbox" aria-labelledby="t1"/> Ignored text</li>' +
+      '<li><label><input type="checkbox"/> Wrapped task</label></li></ul>';
+    const out = prepareRenderedMarkdown(html, note, doc);
+    expect(out).toContain('<input type="checkbox" aria-label="Explicit label">');
+    expect(out).toContain('<input type="checkbox" aria-labelledby="t1">');
+    expect(out).toContain('<label><input type="checkbox"> Wrapped task</label>');
+  });
+
+  it("is strictly idempotent across repeated invocations", () => {
+    const doc = createMiniDocument();
+    const html =
+      '<ul><li><input disabled="" type="checkbox" checked=""/> Ship release notes' +
+      '<ul><li><input disabled="" type="checkbox" data-task="!"/> Urgent subtask</li></ul></li>' +
+      '<li><input disabled="" type="checkbox" data-task="-"/></li></ul>';
+    const first = prepareRenderedMarkdown(html, note, doc);
+    const second = prepareRenderedMarkdown(first, note, doc);
+    expect(second).toBe(first);
   });
 });

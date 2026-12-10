@@ -33,6 +33,9 @@
     mode?: "all" | "editor" | "portability";
   } = $props();
 
+  const uid = $props.id();
+  const dotfilesConfigHeadingId = `${uid}-dotfiles-config-heading`;
+
   type EditableScope = "global" | "diff" | "terminal" | "tasks" | "leader";
   let activeScope = $state<EditableScope>("global");
   let recordingAction = $state<string | null>(null);
@@ -278,7 +281,7 @@
   <div class="flex flex-col gap-2.5">
       <div class="flex items-center justify-between gap-2 flex-wrap">
         <div>
-          <h3 class="gp-label">Dotfiles Config Export / Import</h3>
+          <h3 id={dotfilesConfigHeadingId} class="gp-label">Dotfiles Config Export / Import</h3>
           <p class="text-micro text-textMuted mt-0.5">
             Portable JSON for keybindings, editor preference/template, notification routing, and saved terminal split recipes.
           </p>
@@ -310,6 +313,7 @@
       <textarea
         class="gp-field-multi w-full min-h-24 font-mono text-micro"
         placeholder="Paste Waylode config JSON here to import…"
+        aria-labelledby={dotfilesConfigHeadingId}
         bind:value={importJsonText}
         data-testid="config-import-textarea"
       ></textarea>

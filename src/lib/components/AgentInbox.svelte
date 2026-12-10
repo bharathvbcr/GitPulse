@@ -1438,6 +1438,7 @@
         <textarea
           rows="2"
           placeholder="Choices, one per line (at least 2)…"
+          aria-label="Decision choices, one per line"
           bind:value={newAskOptionsText}
           class="gp-field gp-field-multi w-full mt-2"
         ></textarea>
@@ -1451,6 +1452,7 @@
         <textarea
           rows="3"
           placeholder="Checklist steps, one per line…"
+          aria-label="Checklist steps, one per line"
           bind:value={newAskStepsText}
           class="gp-field gp-field-multi w-full mt-2"
         ></textarea>
@@ -1512,6 +1514,7 @@
       <textarea
         rows="3"
         placeholder="Subtasks, one per line…"
+        aria-label="Subtasks, one per line"
         bind:value={breakdownSubtasksText}
         class="gp-field gp-field-multi w-full mt-2"
       ></textarea>
@@ -1985,6 +1988,7 @@
                 <textarea
                   rows="3"
                   placeholder="Type your answer for the agent…"
+                  aria-label="Answer for the agent"
                   bind:value={textAnswer}
                   class="gp-field gp-field-multi w-full mb-2"
                   data-testid="answer-input"
@@ -2132,6 +2136,7 @@
             <textarea
               rows="2"
               placeholder="Send message to thread…"
+              aria-label="Reply to thread"
               bind:value={replyText}
               class="gp-field gp-field-multi flex-1"
               onkeydown={(e) => {

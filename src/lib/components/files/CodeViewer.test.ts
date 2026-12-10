@@ -189,6 +189,28 @@ describe("CodeViewer", () => {
     expect(source).toContain("aria-readonly=");
   });
 
+  it("labels the inline edit textarea from filePath by default, falls back to Code editor, and honors editorLabel", () => {
+    const defaultRendered = render(CodeViewer, {
+      props: { filePath: "src/pages/index.html", content: "<h1>Hi</h1>\n", draftContent: "<h1>Edited</h1>\n" },
+    }).body;
+    expect(defaultRendered).toMatch(/<textarea[^>]*aria-label="Edit index\.html"/);
+
+    const customRendered = render(CodeViewer, {
+      props: {
+        filePath: "src/pages/index.html",
+        content: "<h1>Hi</h1>\n",
+        draftContent: "<h1>Edited</h1>\n",
+        editorLabel: "Edit HTML preview source",
+      },
+    }).body;
+    expect(customRendered).toMatch(/<textarea[^>]*aria-label="Edit HTML preview source"/);
+
+    const fallbackRendered = render(CodeViewer, {
+      props: { filePath: "", content: "hello\n", draftContent: "hello!\n" },
+    }).body;
+    expect(fallbackRendered).toMatch(/<textarea[^>]*aria-label="Code editor"/);
+  });
+
   describe("reveal requests", () => {
     const effect = source.slice(source.indexOf("const target = consumeReveal(path)") - 400);
 
