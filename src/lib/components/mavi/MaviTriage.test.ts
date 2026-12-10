@@ -53,12 +53,13 @@ describe("MaviApproval keyboard triage", () => {
     expect(body).toContain(denyKeys);
   });
 
-  it("guards keyboard answers behind Cmd/Ctrl chords in source", () => {
-    const source = readFileSync(new URL("./MaviApproval.svelte", import.meta.url), "utf8");
-    expect(source).toContain("const mod = event.metaKey || event.ctrlKey;");
-    expect(source).toContain("if (!mod || event.altKey || event.shiftKey) return;");
-    expect(source).toContain('void answer(denying ? "deny" : "allow");');
-    expect(source).toContain('event.key === "Backspace" || event.key === "Delete"');
+  it("guards keyboard answers behind Cmd/Ctrl chords in shared ApprovalRequestCard", () => {
+    const wrapperSource = readFileSync(new URL("./MaviApproval.svelte", import.meta.url), "utf8");
+    expect(wrapperSource).toContain("<ApprovalRequestCard");
+    const cardSource = readFileSync(new URL("../ApprovalRequestCard.svelte", import.meta.url), "utf8");
+    expect(cardSource).toContain("const mod = event.metaKey || event.ctrlKey;");
+    expect(cardSource).toContain("if (!mod || event.altKey || event.shiftKey) return;");
+    expect(cardSource).toContain('event.key === "Backspace" || event.key === "Delete"');
   });
 });
 

@@ -55,6 +55,7 @@
   let {
     thread,
     root,
+    remote = false,
     working,
     autoScroll = true,
     showThinking = true,
@@ -74,6 +75,7 @@
   }: {
     thread: ThreadState;
     root: string | null;
+    remote?: boolean;
     working: boolean;
     autoScroll?: boolean;
     showThinking?: boolean;
@@ -339,6 +341,7 @@
               <MaviApproval
                 tool={row.tool}
                 {root}
+                {remote}
                 bypass={thread.permissionMode === "bypassPermissions" || thread.permissionMode === "bypass"}
                 onAnswer={(decision, message) => onAnswer(row.tool.approval!.requestId, decision, message)}
               />
