@@ -402,10 +402,10 @@ fn running() -> &'static Mutex<HashSet<PathBuf>> {
 }
 
 /// Held for the length of one capture of one worktree.
-struct CaptureGuard(PathBuf);
+pub(crate) struct CaptureGuard(PathBuf);
 
 impl CaptureGuard {
-    fn try_acquire(worktree: &Path) -> Option<Self> {
+    pub(crate) fn try_acquire(worktree: &Path) -> Option<Self> {
         let mut set = running()
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -1682,17 +1682,29 @@ pub fn restore_turn_checkpoint(
     })
 }
 
-// ── the app-side handler ──────────────────────────────────────────────────────
+// ── the daemon-side handler ───────────────────────────────────────────────────
 
-/// Handles [`crate::desktop::instance::Request::RecordTurnCheckpoint`] inside
-/// the primary desktop process. The app owns the decision, not the hook: with
-/// `turn_checkpoints.enabled` off or unreadable the answer is `skipped`, and no
-/// git process runs, no ref is written and no ledger row is appended (the row
-/// needs the repository's address, which reads Git). Otherwise every attempt
-/// writes one ledger row naming its outcome; the reply carries the same result.
-#[cfg(target_os = "macos")]
+/// Handles a [`crate::checkpoint_daemon::TurnCheckpointRequest`] inside the
+/// standalone checkpoint daemon using `profile_dir/tools.json`.
+///
+/// The daemon owns the decision, not the caller: with `turn_checkpoints.enabled`
+/// off or unreadable, or for an untrusted repository, the answer is `skipped`
+/// and no git process runs, no ref is written, and no ledger row is appended.
+/// Otherwise every attempt writes one ledger row naming its outcome; the reply
+/// carries the same result.
+pub fn serve_turn_checkpoint_in(
+    profile_dir: &Path,
+    request: &crate::checkpoint_daemon::TurnCheckpointRequest,
+) -> Result<serde_json::Value, String> {
+    serve_turn_checkpoint_with(request, &|| {
+        crate::tool_config::turn_checkpoint_settings_in(profile_dir).enabled
+    })
+}
+
+/// Handles a [`crate::checkpoint_daemon::TurnCheckpointRequest`] using the
+/// default Waylode profile directory.
 pub fn serve_turn_checkpoint(
-    request: &crate::desktop::instance::Request,
+    request: &crate::checkpoint_daemon::TurnCheckpointRequest,
 ) -> Result<serde_json::Value, String> {
     serve_turn_checkpoint_with(request, &|| {
         crate::tool_config::turn_checkpoint_settings().enabled
@@ -1700,22 +1712,12 @@ pub fn serve_turn_checkpoint(
 }
 
 /// [`serve_turn_checkpoint`] with where the setting is read from passed in.
-#[cfg(target_os = "macos")]
 pub(crate) fn serve_turn_checkpoint_with(
-    request: &crate::desktop::instance::Request,
+    request: &crate::checkpoint_daemon::TurnCheckpointRequest,
     enabled: &dyn Fn() -> bool,
 ) -> Result<serde_json::Value, String> {
-    let crate::desktop::instance::Request::RecordTurnCheckpoint {
-        cwd,
-        session_id,
-        event,
-        label,
-        ..
-    } = request
-    else {
-        return Err("not a turn-checkpoint request".into());
-    };
-    let event = TurnEvent::parse(event).ok_or("unknown turn checkpoint event")?;
+    request.validate()?;
+    let event = TurnEvent::parse(&request.event).ok_or("unknown turn checkpoint event")?;
     if !enabled() {
         return serde_json::to_value(CaptureResult::bare(
             CaptureOutcome::Skipped,
@@ -1724,22 +1726,30 @@ pub(crate) fn serve_turn_checkpoint_with(
         ))
         .map_err(|e| e.to_string());
     }
-    let root = find_git_root(Path::new(cwd))
-        .map(|p| p.to_string_lossy().into_owned())
-        .unwrap_or_else(|| cwd.clone());
+    let root_path = crate::engine::find_git_root(Path::new(&request.cwd))
+        .unwrap_or_else(|| PathBuf::from(&request.cwd));
+    if crate::repository_trust::require(&root_path).is_err() {
+        return serde_json::to_value(CaptureResult::bare(
+            CaptureOutcome::Skipped,
+            event,
+            Some("repository is not trusted in Waylode".into()),
+        ))
+        .map_err(|e| e.to_string());
+    }
+    let root = root_path.to_string_lossy().into_owned();
     let cfg = CaptureConfig::production();
     let result = capture_turn_checkpoint(
         &root,
         &CaptureRequest {
             event,
-            session_id: session_id.as_deref(),
-            label: label.as_deref(),
+            session_id: request.session_id.as_deref(),
+            label: request.label.as_deref(),
         },
         &cfg,
     );
     crate::ledger::record_turn_checkpoint_event(
         &root,
-        session_id.as_deref(),
+        request.session_id.as_deref(),
         result.event.as_str(),
         result.outcome.as_str(),
         result.reason.as_deref(),

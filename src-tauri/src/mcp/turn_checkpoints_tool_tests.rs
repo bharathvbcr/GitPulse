@@ -144,3 +144,53 @@ fn the_arguments_are_bounded_at_the_wire() {
         );
     }
 }
+
+#[test]
+fn checkpoint_record_captures_through_daemon_and_lists_via_turn_checkpoints() {
+    let serial = crate::test_support::env::env_serial();
+    let home = tempfile::tempdir().unwrap();
+    let _env = crate::test_support::env::bind_env(&serial)
+        .set("HOME", home.path())
+        .set("XDG_CONFIG_HOME", home.path().join(".config"));
+
+    let profile = crate::tool_config::default_config_dir().expect("temp config dir");
+    std::fs::create_dir_all(&profile).unwrap();
+    std::fs::write(
+        profile.join("tools.json"),
+        r#"{"version":1,"turn_checkpoints":{"enabled":true}}"#,
+    )
+    .unwrap();
+    let _daemon = crate::checkpoint_daemon::server::spawn_in_process(
+        crate::checkpoint_daemon::server::ServeConfig::new(profile),
+    )
+    .expect("daemon starts");
+
+    let repo = git_repo();
+    let path = repo.path().to_str().unwrap().to_string();
+    write(repo.path(), "seed.txt", "seed\n");
+    git_in(repo.path(), &["add", "seed.txt"]);
+    git_in(repo.path(), &["commit", "-q", "-m", "seed"]);
+    write(repo.path(), "codex.txt", "from codex\n");
+
+    let recorded = handle_tool_call(
+        "waylode_checkpoint_record",
+        &json!({
+            "repo_path": path,
+            "event": "turn_end",
+            "session_id": "codex-sess-1",
+            "label": "finished codex turn"
+        }),
+    )
+    .expect("waylode_checkpoint_record call");
+    assert_eq!(recorded["ok"], true, "{recorded}");
+    assert_eq!(recorded["status"], "captured", "{recorded}");
+    assert_eq!(recorded["event"], "turn_end");
+
+    let listed =
+        handle_tool_call("waylode_turn_checkpoints", &json!({ "repo_path": path })).expect("list");
+    assert_eq!(listed["ok"], true, "{listed}");
+    assert_eq!(listed["total"], 1, "{listed}");
+    assert_eq!(listed["checkpoints"][0]["event"], "turn_end");
+    assert_eq!(listed["checkpoints"][0]["session_id"], "codex-sess-1");
+    assert_eq!(listed["checkpoints"][0]["label"], "finished codex turn");
+}

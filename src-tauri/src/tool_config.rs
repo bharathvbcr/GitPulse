@@ -3315,6 +3315,7 @@ use McpFamily::{Awake, Browser, Devmap, Insights, Tasks, Terminal, Worktrees};
 /// Tools by exact name, beyond the prefixes `mcp_tool_gate` matches.
 const TOOL_FAMILIES: &[(&str, &[McpFamily])] = &[
     ("waylode_land_proposals", &[Worktrees]),
+    ("waylode_checkpoint_record", &[Worktrees]),
     ("waylode_checkpoint_restore", &[Worktrees]),
     ("waylode_turn_checkpoints", &[Worktrees]),
     ("waylode_stack_restack", &[Worktrees]),
@@ -5110,6 +5111,7 @@ mod tests {
         for tool in [
             "waylode_kickoff_agent",
             "waylode_session_teardown",
+            "waylode_checkpoint_record",
             "waylode_checkpoint_restore",
             "waylode_stack_restack",
             "waylode_claim_transfer",

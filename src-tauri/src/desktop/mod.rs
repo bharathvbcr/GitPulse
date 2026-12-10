@@ -541,7 +541,6 @@ pub fn answer_forwarded(app: &AppHandle, request: instance::Request) {
         | instance::Request::TerminalOrchestrate { .. }
         | instance::Request::AgentDeliver { .. }
         | instance::Request::RecordGitOp { .. }
-        | instance::Request::RecordTurnCheckpoint { .. }
         | instance::Request::AwakeStatus { .. }
         | instance::Request::AwakeSession { .. } => {}
         // An agent's `gitpulse_browser_open`. The window opens the repository

@@ -82,7 +82,7 @@ use notify_outcome::send_unsupported as notify_send;
 pub use notify_outcome::{diagnostic, Diagnostic, HookError, SendError};
 pub mod signal_guard;
 mod split_notice;
-mod turn_checkpoint;
+pub mod turn_checkpoint;
 pub mod worktree;
 
 /// Wall-clock ceiling for the work behind one hook invocation.
@@ -220,7 +220,7 @@ pub fn read_for(
             PEER_INBOX_BUDGET,
         );
     }
-    if subcommand == "peer-inbox" {
+    if subcommand == "peer-inbox" || subcommand == "turn-checkpoint" {
         return notify_input::read_notify_input_within(
             reader,
             notify_input::MAX_READ_BYTES,
@@ -5631,7 +5631,7 @@ fn report_agent_touched_file(_input: &HookInput) {}
 /* ── Dispatch ─────────────────────────────────────────────────────────────── */
 
 /// Every subcommand `gitpulse-hook` answers to.
-pub const SUBCOMMANDS: [&str; 10] = [
+pub const SUBCOMMANDS: [&str; 11] = [
     "collision-guard",
     "command-gate",
     "session-brief",
@@ -5640,6 +5640,7 @@ pub const SUBCOMMANDS: [&str; 10] = [
     "peer-inbox",
     "stop-or-notify",
     "permission-bridge",
+    "turn-checkpoint",
     // `worktree::CREATE` and `worktree::REMOVE`, spelled out because
     // `plugin-contract.test.ts` reads this list as literals.
     "worktree-create",
@@ -5673,11 +5674,13 @@ fn summary(name: &str) -> &'static str {
         "peer-inbox" => "Hand the agent the messages its peer sessions left for it",
         "stop-or-notify" => "Stop: deliver a waiting message, else notify",
         "permission-bridge" => "PermissionRequest: route the prompt to the app's permission queue",
+        "turn-checkpoint" => "Turn boundary: record a turn checkpoint via the checkpoint daemon",
         "worktree-create" => {
             "WorktreeCreate: make the worktree and print its path (exit 75: use plain git)"
         }
         "worktree-remove" => "WorktreeRemove: remove the worktree",
         "lease" => "lease -- <program> [args]: run a build once a build slot is free",
+        "daemon" => "daemon [--dir <path>] [--idle-exit-ms <ms>]: run the checkpoint daemon",
         _ => "",
     }
 }
@@ -5693,11 +5696,11 @@ pub fn usage() -> String {
          Subcommands:\n",
     );
     // The lease wrapper is unix-only (`maybe_run` is compiled out elsewhere), so
-    // it is listed only where `waylode-hook lease` works. `identity()` still
-    // advertises it everywhere, as it always has.
+    // it is listed only where `waylode-hook lease` works. `daemon` works on all
+    // platforms. `identity()` advertises every mode everywhere.
     for name in SUBCOMMANDS
         .iter()
-        .chain(BINARY_MODES.iter().filter(|_| cfg!(unix)))
+        .chain(BINARY_MODES.iter().filter(|m| **m != "lease" || cfg!(unix)))
     {
         text.push_str(&format!("  {name:<18} {}\n", summary(name)));
     }
@@ -5733,11 +5736,12 @@ pub fn identity() -> String {
     )
 }
 
-/// What this binary does besides answer a hook: it is the build-lease wrapper
-/// (`gitpulse-hook lease -- cargo build`, `lease_wrapper`). Advertised on the
-/// `--version` line so `mcp:doctor` can tell a binary that has it from an older
-/// one, but not a hook subcommand: no host sends it and `dispatch` refuses it.
-pub const BINARY_MODES: [&str; 1] = ["lease"];
+/// What this binary does besides answer a hook: the build-lease wrapper
+/// (`waylode-hook lease -- cargo build`) and the standalone checkpoint daemon
+/// (`waylode-hook daemon`). Advertised on the `--version` line so `mcp:doctor`
+/// can tell a binary that has them from an older one, but not hook subcommands:
+/// no host sends them and `dispatch` refuses them.
+pub const BINARY_MODES: [&str; 2] = ["lease", "daemon"];
 
 /// Routes one parsed payload to its handler.
 ///
@@ -5758,6 +5762,7 @@ pub fn dispatch(
         "peer-inbox" => Ok(run_peer_inbox(input)),
         "stop-or-notify" => run_stop_or_notify(input),
         "permission-bridge" => permission_bridge::dispatch_fallback(input),
+        "turn-checkpoint" => Ok(run_turn_checkpoint(input)),
         // Not a JSON answer: the worktree events take a path on stdout and an
         // exit code, so the binary runs them through `worktree::run` before it
         // gets here.
@@ -6216,10 +6221,33 @@ pub fn run_peer_inbox(input: &HookInput) -> HookOutput {
         peer_inbox_in_default(&owned)
     });
     let output = split_notice::attach(output, input);
-    if input.hook_event_name == "UserPromptSubmit" {
+    if is_turn_start_boundary(input) {
         let _ = turn_checkpoint::at_turn_start(input);
     }
     output
+}
+
+/// Whether `input` marks the start of a fresh user turn: Claude's
+/// `UserPromptSubmit`, Cursor's `beforeSubmitPrompt`, or Antigravity's
+/// `PreInvocation` at step 1 (when not a stop-hook continuation).
+pub(crate) fn is_turn_start_boundary(input: &HookInput) -> bool {
+    match input.hook_event_name.as_str() {
+        "UserPromptSubmit" | "beforeSubmitPrompt" => true,
+        "PreInvocation" => input.invocation_num.unwrap_or(1) <= 1 && !input.continuation_active,
+        _ => false,
+    }
+}
+
+/// Standalone turn-boundary hook (`waylode-hook turn-checkpoint`), used by
+/// hosts such as Cursor (`beforeSubmitPrompt` / `stop`) whose turn-boundary
+/// hooks cannot inject `additional_context` and must stay silent.
+pub fn run_turn_checkpoint(input: &HookInput) -> HookOutput {
+    if is_turn_start_boundary(input) {
+        let _ = turn_checkpoint::at_turn_start(input);
+    } else if matches!(input.hook_event_name.as_str(), "Stop" | "stop") {
+        let _ = turn_checkpoint::at_turn_end(input);
+    }
+    HookOutput::silent()
 }
 
 fn trusted_hook_root(input: &HookInput) -> Option<PathBuf> {
@@ -13196,8 +13224,18 @@ done
         expected.extend(BINARY_MODES);
         assert_eq!(served, expected);
         assert!(served.contains(&"lease"), "the lease wrapper is advertised");
+        assert!(
+            served.contains(&"daemon"),
+            "the checkpoint daemon is advertised"
+        );
         #[cfg(unix)]
-        assert_eq!(BINARY_MODES, [lease_wrapper::SUBCOMMAND]);
+        assert_eq!(
+            BINARY_MODES,
+            [
+                lease_wrapper::SUBCOMMAND,
+                crate::checkpoint_daemon::cli::SUBCOMMAND
+            ]
+        );
         assert_eq!(VERSION, env!("CARGO_PKG_VERSION"));
     }
 
@@ -13206,7 +13244,7 @@ done
         let text = usage();
         for name in SUBCOMMANDS
             .iter()
-            .chain(BINARY_MODES.iter().filter(|_| cfg!(unix)))
+            .chain(BINARY_MODES.iter().filter(|m| **m != "lease" || cfg!(unix)))
         {
             let line = text
                 .lines()

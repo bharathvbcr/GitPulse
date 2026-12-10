@@ -900,6 +900,18 @@ impl Session {
             std::thread::sleep(Duration::from_millis(50));
         }
         let (baseline, baseline_note) = turn_baseline(take_fingerprint(&self.target));
+        let checkpoint_session_id = {
+            let core = self.core.lock().unwrap_or_else(|p| p.into_inner());
+            core.conversation_id
+                .clone()
+                .unwrap_or_else(|| self.id.clone())
+        };
+        record_mavi_turn_checkpoint(
+            &self.target,
+            &checkpoint_session_id,
+            crate::engine::turn_checkpoint::TurnEvent::TurnStart,
+            None,
+        );
         let turn = {
             let mut core = self.core.lock().unwrap_or_else(|p| p.into_inner());
             if matches!(
@@ -1667,8 +1679,20 @@ impl Session {
             return;
         };
         let target = self.target.clone();
+        let checkpoint_session_id = {
+            let core = self.core.lock().unwrap_or_else(|p| p.into_inner());
+            core.conversation_id
+                .clone()
+                .unwrap_or_else(|| self.id.clone())
+        };
         let me = Arc::clone(self);
         let _ = crate::supervisor::spawn_one_of_many("mavi-turn", SUBSYSTEM, move || {
+            record_mavi_turn_checkpoint(
+                &target,
+                &checkpoint_session_id,
+                crate::engine::turn_checkpoint::TurnEvent::TurnEnd,
+                None,
+            );
             match take_fingerprint(&target).and_then(|print| {
                 print.ok_or_else(|| "The directory is no longer in a Git repository.".to_string())
             }) {
@@ -1726,6 +1750,48 @@ fn take_fingerprint(target: &MaviTarget) -> Result<Option<Fingerprint>, String> 
     match target {
         MaviTarget::Local { root } => worktree::fingerprint(&PathBuf::from(root)).map(Some),
         MaviTarget::Ssh { host, dir } => super::ssh::remote_fingerprint(host, dir),
+    }
+}
+
+/// Routes a local Mavi thread's turn boundary (`turn_start` or `turn_end`)
+/// through the standalone checkpoint daemon. Remote SSH threads are skipped;
+/// disabled settings and untrusted repositories return immediately before
+/// touching the daemon.
+fn record_mavi_turn_checkpoint(
+    target: &MaviTarget,
+    session_id: &str,
+    event: crate::engine::turn_checkpoint::TurnEvent,
+    label: Option<String>,
+) {
+    let MaviTarget::Local { root } = target else {
+        return;
+    };
+    if !crate::tool_config::turn_checkpoint_settings().enabled {
+        return;
+    }
+    let Some(git_root) = crate::engine::git_cli::find_git_root(std::path::Path::new(root)) else {
+        return;
+    };
+    if crate::repository_trust::require(&git_root).is_err() {
+        return;
+    }
+    let req = crate::checkpoint_daemon::TurnCheckpointRequest {
+        cwd: git_root.to_string_lossy().into_owned(),
+        session_id: (!session_id.trim().is_empty()).then(|| session_id.to_string()),
+        event: event.as_str().to_string(),
+        label: label
+            .map(|l| crate::checkpoint_daemon::protocol::sanitize_label(&l, 1000))
+            .filter(|l| !l.is_empty()),
+    };
+    if let Err(err) = crate::checkpoint_daemon::client::record_turn_checkpoint_default(
+        &req,
+        crate::hooks::turn_checkpoint::TURN_CHECKPOINT_APP_DEADLINE,
+    ) {
+        log::debug!(
+            target: "mavi",
+            "mavi turn checkpoint ({}) not captured: {err}",
+            event.as_str()
+        );
     }
 }
 
