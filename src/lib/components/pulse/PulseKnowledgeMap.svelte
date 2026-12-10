@@ -6,7 +6,7 @@
   import { describeFailure } from "../../ui/copy/describeFailure";
   import ListPreviewToggle from "../ListPreviewToggle.svelte";
   import { LIST_PREVIEW_ROWS, previewSlice } from "../../ui/previewList";
-  import { Users, AlertTriangle, ShieldCheck, FileWarning, RefreshCw } from "@lucide/svelte";
+  import { Users, TriangleAlert, ShieldCheck, FileWarning, RefreshCw } from "@lucide/svelte";
 
   let {
     knowledge = null,
@@ -83,7 +83,7 @@
   {:else if error && !knowledge}
     {@const failure = describeFailure({ verb: "scan", object: "blame" }, error)}
     <div class="gp-notice" data-tone="unknown" role="status">
-      <AlertTriangle size={14} class="shrink-0 mt-px" style="color: var(--gp-notice-ink)" />
+      <TriangleAlert size={14} class="shrink-0 mt-px" style="color: var(--gp-notice-ink)" />
       <div class="min-w-0 flex-1">
         <p class="font-medium">{failure.headline} This is not a bus factor of zero.</p>
         <p class="font-mono text-meta text-textMuted wrap-break-word mt-1">{error}</p>
@@ -146,7 +146,7 @@
       <div class="p-3 rounded-lg bg-background flex flex-col justify-between">
         <div class="flex items-center justify-between text-textMuted text-xs">
           <span class="gp-label">Orphaned code</span>
-          <AlertTriangle size={14} class={knowledge.orphaned_files.length > 0 ? "text-warn" : "text-ok"} />
+          <TriangleAlert size={14} class={knowledge.orphaned_files.length > 0 ? "text-warn" : "text-ok"} />
         </div>
         <div class="flex items-baseline gap-2 mt-2">
           <span class="text-display font-semibold {knowledge.orphaned_files.length > 0 ? 'text-warn' : 'text-ok'}">

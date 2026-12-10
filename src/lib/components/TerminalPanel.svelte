@@ -51,7 +51,7 @@
   import {
     Trash2,
     Check,
-    AlertCircle,
+    CircleAlert,
     Shield,
     SquareTerminal,
     X,
@@ -81,7 +81,7 @@
     Radio,
     Bookmark,
     BookmarkPlus,
-    AlertTriangle,
+    TriangleAlert,
   } from "@lucide/svelte";
   import LiveSpendHud from "./LiveSpendHud.svelte";
   import {
@@ -7432,7 +7432,7 @@
           data-testid="terminal-broadcast-banner"
         >
           <span class="flex items-center gap-1.5 font-semibold">
-            <AlertTriangle size={12} class="shrink-0" />
+            <TriangleAlert size={12} class="shrink-0" />
             <span>BROADCAST INPUT ACTIVE — keystrokes go to {broadcastTargets.length} panes in this split group</span>
           </span>
           <button
@@ -7483,7 +7483,7 @@
       {/if}
       {#if sessionError}
         <div class="gp-notice flex items-start gap-1.5" data-tone="danger" role="alert" data-testid="terminal-session-error">
-          <AlertCircle size={13} class="shrink-0 mt-0.5" />
+          <CircleAlert size={13} class="shrink-0 mt-0.5" />
           <span class="flex-1" style="overflow-wrap:anywhere">{sessionError}</span>
           <button type="button" class="gp-icon-btn" data-size="sm" aria-label="Dismiss" onclick={() => (sessionError = null)}>✕</button>
         </div>

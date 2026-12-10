@@ -30,7 +30,7 @@
    * `score` is comparable only within one answer. It is rendered as a rank and
    * a bar relative to the top hit, never as a percentage or a probability.
    */
-  import { Bug, Loader2 } from "@lucide/svelte";
+  import { Bug, LoaderCircle } from "@lucide/svelte";
   import { currentRepoPath, repoStore } from "../stores/repoStore";
   import { graphStore } from "../stores/graphStore";
   import {
@@ -79,7 +79,7 @@
 
     {#if $suspectsQuery.loading}
       <div class="flex items-center gap-1.5 text-micro text-textMuted">
-        <Loader2 size={11} class="animate-spin" />
+        <LoaderCircle size={11} class="animate-spin" />
         <span>Walking the cone and blaming the lines it reaches…</span>
       </div>
     {/if}

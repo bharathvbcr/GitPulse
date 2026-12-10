@@ -10,7 +10,7 @@
    * than one that may be offered again at the next launch, and says so.
    */
   import { onMount } from "svelte";
-  import { AlertTriangle, X } from "@lucide/svelte";
+  import { TriangleAlert, X } from "@lucide/svelte";
   import { interfaceStore } from "../stores/interfaceStore";
   import { toastStore } from "../stores/toastStore";
   import { modStore } from "../mods/modStore";
@@ -241,7 +241,7 @@
     role="status"
     data-testid="crash-safe-mode-banner"
   >
-    <AlertTriangle size={16} class="text-warning shrink-0" />
+    <TriangleAlert size={16} class="text-warning shrink-0" />
     <span class="text-textMuted">{safeMode.reason ?? "Waylode started in safe mode after repeated crashes."}</span>
     <button type="button" class="gp-btn" data-size="sm" onclick={startNormally}>Start normally</button>
   </div>
@@ -278,7 +278,7 @@
       <div class="p-5 pb-3 flex items-start justify-between gap-3">
         <div>
           <h2 id="crash-report-title" class="flex items-center gap-2 text-base font-semibold">
-            <AlertTriangle size={18} class="text-accent" /> {crashHeadline(view.marker)}
+            <TriangleAlert size={18} class="text-accent" /> {crashHeadline(view.marker)}
           </h2>
           <p id="crash-report-description" class="mt-1.5 text-textMuted">{crashSummary(view.marker)}</p>
         </div>

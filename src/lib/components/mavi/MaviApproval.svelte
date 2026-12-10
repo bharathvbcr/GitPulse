@@ -11,7 +11,7 @@
    * screen reader starts at the request, but focus alone answers nothing.
    */
   import { onDestroy, tick } from "svelte";
-  import { ShieldQuestion, Check, X, Copy, LoaderCircle } from "@lucide/svelte";
+  import { ShieldQuestionMark, Check, X, Copy, LoaderCircle } from "@lucide/svelte";
   import type { ToolItem } from "../../mavi/types";
   import { hunksFromInput } from "../../mavi/changes";
   import { describeTool, isEditTool } from "../../mavi/rows";
@@ -141,7 +141,7 @@
   onkeydown={handleKeydown}
 >
   <header class="mavi-approval-head flex items-center gap-2 bg-warn/10 text-xs">
-    <ShieldQuestion size={14} class="text-warn shrink-0" aria-hidden="true" />
+    <ShieldQuestionMark size={14} class="text-warn shrink-0" aria-hidden="true" />
     <span class="font-medium text-textPrimary truncate">
       {tool.name === "Bash" ? "Run a command?" : isEditTool(tool.name) ? `${tool.name === "Write" ? "Write" : "Edit"} ${subject}?` : `Use ${tool.name}?`}
     </span>

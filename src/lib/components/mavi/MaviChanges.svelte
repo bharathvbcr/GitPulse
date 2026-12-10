@@ -12,7 +12,7 @@
    * shell or editor change was the agent's.
    */
   import { untrack } from "svelte";
-  import { FileCode2, FilePlus2, FileMinus2, ShieldQuestion, Ban, TriangleAlert, LoaderCircle, ExternalLink, GitCompareArrows, Pencil, PanelRightClose } from "@lucide/svelte";
+  import { FileCode2, FilePlus2, FileMinus2, ShieldQuestionMark, Ban, TriangleAlert, LoaderCircle, ExternalLink, GitCompareArrows, Pencil, PanelRightClose } from "@lucide/svelte";
   import { changedTurns, collectChanges, describeCode, parsePatch, type ChangeScope, type FileChange } from "../../mavi/changes";
   import { maviClient } from "../../mavi/client";
   import type { MaviHunk, ThreadState } from "../../mavi/types";
@@ -211,7 +211,7 @@
         <li class="mavi-file" class:mavi-file-open={open}>
           <button class="mavi-file-row flex items-center gap-2 w-full text-left" data-path={change.path} aria-expanded={open} onclick={() => toggle(change)}>
             {#if change.latestState === "proposed"}
-              <ShieldQuestion size={13} class="text-warn shrink-0" aria-hidden="true" />
+              <ShieldQuestionMark size={13} class="text-warn shrink-0" aria-hidden="true" />
             {:else if change.latestState === "applying"}
               <LoaderCircle size={13} class="text-accent shrink-0 animate-spin" aria-hidden="true" />
             {:else if change.latestState === "denied" || change.latestState === "not_applied"}

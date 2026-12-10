@@ -44,7 +44,7 @@
   import { currentRepoPath, repoStore } from "../../stores/repoStore";
   import {
     RefreshCw,
-    AlertTriangle,
+    TriangleAlert,
     LoaderCircle,
     ShieldCheck,
     Info,
@@ -429,7 +429,7 @@
     </div>
   {:else if errorMsg && !report}
     <div class="gp-notice" data-tone="danger" role="alert">
-      <AlertTriangle size={14} class="shrink-0 mt-0.5" style="color: var(--gp-notice-ink)" />
+      <TriangleAlert size={14} class="shrink-0 mt-0.5" style="color: var(--gp-notice-ink)" />
       <span class="select-text min-w-0 flex-1">
         <span class="font-medium">{SCAN_FAILED}</span>
         {errorMsg}
@@ -439,7 +439,7 @@
   {:else if report && headline}
     {#if errorMsg}
       <div class="gp-notice" data-tone="danger" role="alert">
-        <AlertTriangle size={14} class="shrink-0 mt-0.5" style="color: var(--gp-notice-ink)" />
+        <TriangleAlert size={14} class="shrink-0 mt-0.5" style="color: var(--gp-notice-ink)" />
         <span class="select-text min-w-0 flex-1">
           <span class="font-medium">{RESCAN_FAILED}</span>
           {errorMsg}
@@ -460,7 +460,7 @@
       {:else if headline.tone === "neutral"}
         <Info size={14} class="shrink-0 mt-0.5" style="color: var(--gp-notice-ink)" />
       {:else}
-        <AlertTriangle size={14} class="shrink-0 mt-0.5" style="color: var(--gp-notice-ink)" />
+        <TriangleAlert size={14} class="shrink-0 mt-0.5" style="color: var(--gp-notice-ink)" />
       {/if}
       <div class="space-y-1 min-w-0 flex-1">
         <p class="font-medium">

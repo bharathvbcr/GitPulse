@@ -31,10 +31,10 @@
     Trash2,
     ExternalLink,
     Lock,
-    Unlock,
+    LockOpen,
     Sparkles,
     Eraser,
-    AlertTriangle,
+    TriangleAlert,
     GitMerge,
     GitFork,
     Globe,
@@ -1262,7 +1262,7 @@
                 <Lock size={10} class="text-textMuted" />
               {/if}
               {#if wt.is_prunable}
-                <AlertTriangle size={10} class="text-warn" />
+                <TriangleAlert size={10} class="text-warn" />
               {/if}
             </span>
           </button>
@@ -1318,7 +1318,7 @@
                 class="p-0.5 rounded-full hover:bg-surfaceHover hover:text-accent"
               >
                 {#if wt.is_locked}
-                  <Unlock size={11} />
+                  <LockOpen size={11} />
                 {:else}
                   <Lock size={11} />
                 {/if}

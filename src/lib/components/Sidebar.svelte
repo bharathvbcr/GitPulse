@@ -82,14 +82,14 @@
     SIDEBAR_RESIZE_STEP,
   } from "../sidebar/metrics";
   import {
-    AlertTriangle,
+    TriangleAlert,
     Archive,
     ArrowDownToLine,
     ArrowUpFromLine,
-    CheckCircle2,
+    CircleCheck,
     ChevronDown,
     ChevronRight,
-    DownloadCloud,
+    CloudDownload,
     FolderGit2,
     FolderTree,
     GitBranch,
@@ -615,7 +615,7 @@
         <div class="space-y-1">
           {#if dirtyCount === 0}
             <div class="flex items-center gap-1.5 text-faint" title="No uncommitted changes">
-              <CheckCircle2 size={12} class="text-ok/80 shrink-0" />
+              <CircleCheck size={12} class="text-ok/80 shrink-0" />
               <span>Working tree clean</span>
             </div>
           {:else}
@@ -636,7 +636,7 @@
                     class="ml-auto flex items-center gap-1 shrink-0 text-micro font-mono font-semibold px-1 py-0 rounded-full bg-warn/15 text-warn border border-warn/35"
                     title={`${conflictedCount} file${conflictedCount === 1 ? "" : "s"} with merge conflicts`}
                   >
-                    <AlertTriangle size={10} class="shrink-0" />
+                    <TriangleAlert size={10} class="shrink-0" />
                     {conflictedCount} conflict{conflictedCount === 1 ? "" : "s"}
                   </span>
                 {/if}
@@ -673,7 +673,7 @@
             title="Fetch from remote"
             aria-label="Fetch from remote"
           >
-            <DownloadCloud size={13} class="shrink-0" />
+            <CloudDownload size={13} class="shrink-0" />
             <span class="@max-[279px]/actions:hidden">Fetch</span>
           </button>
           <button
@@ -1035,7 +1035,7 @@
           title="Fetch from remote"
           aria-label="Fetch from remote"
         >
-          <DownloadCloud size={14} />
+          <CloudDownload size={14} />
         </button>
         <button
           type="button"

@@ -13,7 +13,7 @@
    * contract tests tie to Rust — never written here.
    */
   import { onMount, type Snippet } from "svelte";
-  import { AlertTriangle } from "@lucide/svelte";
+  import { TriangleAlert } from "@lucide/svelte";
   import { agentDefaultsStore, loadAgentDefaults, saveAgentDefaults } from "../stores/agentDefaultsStore";
   import type { AgentDefaults } from "../terminal/agentDefaults";
   import { formatError } from "../ui/formatError";
@@ -118,7 +118,7 @@
   </p>
   {#if error}
     <div class="flex items-start gap-1.5 text-warn text-micro mt-1.5">
-      <AlertTriangle size={12} class="shrink-0 mt-px" />
+      <TriangleAlert size={12} class="shrink-0 mt-px" />
       <span data-testid={`${testid}-error`}>{error}</span>
     </div>
   {/if}

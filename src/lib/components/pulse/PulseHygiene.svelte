@@ -1,7 +1,7 @@
 <script lang="ts">
   import { computeHygiene } from "../../pulse/metrics";
   import type { PulseCommitSummary } from "../../pulse/types";
-  import { CheckCircle2, GitMerge, KeyRound, Scale, Users } from "@lucide/svelte";
+  import { CircleCheck, GitMerge, KeyRound, Scale, Users } from "@lucide/svelte";
 
   let {
     commits = [],
@@ -17,7 +17,7 @@
   <div class="gp-card p-3.5 flex flex-col justify-between">
     <div class="flex items-center justify-between mb-1">
       <span class="gp-label">Conventional</span>
-      <CheckCircle2 size={14} class="text-accent shrink-0" />
+      <CircleCheck size={14} class="text-accent shrink-0" />
     </div>
     <div class="flex items-baseline gap-1.5 mt-1">
       <span class="text-display font-semibold tracking-tight text-textPrimary">{hygiene.conventionalPercentage}%</span>
