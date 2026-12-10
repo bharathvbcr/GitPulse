@@ -254,5 +254,9 @@ describe("packages/waylode-core plane projection", () => {
     expect(root.children).toHaveLength(3);
     expect(root.rollup.subagents).toBe(3);
     expect(root.rollup.attention).toEqual(["needs-you", "error"]);
+    // Desktop PlaneSubagent only reports changedMs unless startedMs is supplied;
+    // started_at_ms stays 0 (unknown) rather than copying changedMs.
+    expect(root.activeSubagents[0].started_at_ms).toBe(0);
+    expect(root.activeSubagents[0].updated_at_ms).toBe(100);
   });
 });

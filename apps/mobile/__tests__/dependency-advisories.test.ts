@@ -73,6 +73,17 @@ describe("production advisory floors (bun audit --prod)", () => {
     }
   });
 
+  it("has no cross-spawn below 7.1.1 / 6.0.8 (CVE-2026-137197 / GHSA-w3gc-668g-rf8f)", () => {
+    // Fixed in 6.0.8 and 7.1.1.
+    const versions = locked.get("cross-spawn") ?? [];
+    expect(versions.length).toBeGreaterThan(0);
+    for (const v of versions) {
+      const major = Number(v.split(".")[0]);
+      const affected = major === 7 ? !atLeast(v, "7.1.1") : !atLeast(v, "6.0.8");
+      expect(affected, `cross-spawn@${v}`).toBe(false);
+    }
+  });
+
   it("has no glob in the affected 13.0.5 to 14.0.5 range (GHSA-qxr8-q827-836c)", () => {
     // The only patched release is 14.0.6 (no 13.x fix). glob 7.x sits below the
     // affected range and must stay there: it is what rimraf@3 and test-exclude pin.

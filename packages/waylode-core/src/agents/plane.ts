@@ -205,6 +205,7 @@ export interface PlaneSubagent {
   state: string;
   event: string | null;
   detail: string | null;
+  startedMs?: number | null;
   changedMs: number | null;
 }
 
@@ -709,13 +710,17 @@ function normalizeSubagent(
     typeof sub.changedMs === "number" && Number.isFinite(sub.changedMs)
       ? sub.changedMs
       : 0;
+  const startedMs =
+    typeof sub.startedMs === "number" && Number.isFinite(sub.startedMs)
+      ? sub.startedMs
+      : 0;
   return {
     agent_id: id,
     parent_session_id: terminal.sessionId || "",
     kind: clean(terminal.launcher ?? terminal.label, 40) || "agent",
     status,
     label: sub.detail ? clean(sub.detail, 240) : undefined,
-    started_at_ms: updatedMs,
+    started_at_ms: startedMs,
     updated_at_ms: updatedMs,
   };
 }
