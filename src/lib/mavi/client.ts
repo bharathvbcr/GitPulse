@@ -5,8 +5,10 @@
 import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 import { invoke } from "../ipc/invoke";
 import type {
+  FallbackHandoffRequest,
   MaviAttachmentInfo,
   MaviAttachmentInput,
+  MaviBackend,
   MaviConversationCheck,
   MaviEntry,
   MaviEventPayload,
@@ -15,11 +17,14 @@ import type {
   MaviReplay,
   MaviSummary,
   MaviWorkSummary,
+  ProviderQuotasSnapshot,
+  SchedulerControlRequest,
   SummarizeRequest,
 } from "./types";
 
 export const MAVI_EVENT = "mavi-event";
 export const MAVI_STATUS_EVENT = "mavi-status";
+export const MAVI_PROVIDER_QUOTAS_EVENT = "mavi-provider-quotas";
 
 /** Least authority first, as the shared policy table orders them. */
 export const MAVI_MODES = [
@@ -59,6 +64,8 @@ export interface StartRequest {
   resume?: string;
   /** The page's `ThreadRecord.key`: names the thread that owns terminal tabs its agent starts. */
   threadKey?: string;
+  backend?: MaviBackend;
+  launcherId?: string;
 }
 
 export type Probe = MaviProbe;
@@ -85,6 +92,11 @@ export const maviClient = {
   conversationCheck: (repoPath: string, conversationId: string) =>
     invoke<MaviConversationCheck>("cmd_mavi_conversation_check", { repoPath, conversationId }),
   summarize: (request: SummarizeRequest) => invoke<MaviWorkSummary>("cmd_mavi_summarize", { request }),
+  providerQuotas: () => invoke<ProviderQuotasSnapshot>("cmd_mavi_provider_quotas"),
+  fallbackHandoff: (request: FallbackHandoffRequest) =>
+    invoke<MaviSummary>("cmd_mavi_fallback_handoff", { request }),
+  schedulerControl: (request: SchedulerControlRequest) =>
+    invoke<ProviderQuotasSnapshot>("cmd_mavi_scheduler_control", { request }),
 };
 
 export function onMaviEvents(handler: (id: string, entries: MaviEntry[]) => void): Promise<UnlistenFn> {
@@ -93,4 +105,8 @@ export function onMaviEvents(handler: (id: string, entries: MaviEntry[]) => void
 
 export function onMaviStatus(handler: (summary: MaviSummary) => void): Promise<UnlistenFn> {
   return listen<MaviSummary>(MAVI_STATUS_EVENT, (event) => handler(event.payload));
+}
+
+export function onMaviProviderQuotas(handler: (snapshot: ProviderQuotasSnapshot) => void): Promise<UnlistenFn> {
+  return listen<ProviderQuotasSnapshot>(MAVI_PROVIDER_QUOTAS_EVENT, (event) => handler(event.payload));
 }

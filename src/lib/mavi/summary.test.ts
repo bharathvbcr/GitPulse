@@ -12,8 +12,25 @@ vi.mock("./client", () => ({
   MAVI_MODES: [],
   onMaviEvents: async () => () => {},
   onMaviStatus: async () => () => {},
+  onMaviProviderQuotas: async () => () => {},
   maviClient: {
     list: vi.fn(async () => []),
+    providerQuotas: vi.fn(async () => ({
+      nowMs: 1,
+      globalPaused: false,
+      degradedInMemory: false,
+      providers: [],
+      jobs: [],
+      policies: [],
+    })),
+    schedulerControl: vi.fn(async () => ({
+      nowMs: 1,
+      globalPaused: false,
+      degradedInMemory: false,
+      providers: [],
+      jobs: [],
+      policies: [],
+    })),
     start: vi.fn(async (req: { repoPath?: string; host?: string; dir?: string; mode: string; resume?: string }) => ({
       id: "s1",
       target: req.repoPath ? { kind: "local", root: req.repoPath } : { kind: "ssh", host: req.host ?? "h", dir: req.dir ?? "~" },

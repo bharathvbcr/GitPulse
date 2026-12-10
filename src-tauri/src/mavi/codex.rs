@@ -310,6 +310,35 @@ pub fn translate_codex_notification(notif: &CodexNotification) -> TranslatedCode
                 .unwrap_or("completed");
             let is_error = matches!(status, "failed" | "interrupted" | "cancelled");
             let subtype = if is_error { status } else { "success" };
+            let error_msg = params
+                .get("error")
+                .or_else(|| params.pointer("/turn/error"))
+                .and_then(|e| {
+                    e.as_str()
+                        .or_else(|| e.get("message").and_then(Value::as_str))
+                });
+            if is_error {
+                if let Some(msg) = error_msg {
+                    if let Some(hint) =
+                        crate::workbench::rate_governor::RateGovernor::detect_rate_limit_signal(msg)
+                    {
+                        let retry_after_ms = (!hint.is_zero())
+                            .then(|| u64::try_from(hint.as_millis()).unwrap_or(u64::MAX));
+                        out.lines.push(
+                            json!({
+                                "type": "rate_limit_event",
+                                "backend": "codex",
+                                "rate_limit_info": {
+                                    "status": "rejected",
+                                    "retry_after_ms": retry_after_ms,
+                                    "message": msg,
+                                }
+                            })
+                            .to_string(),
+                        );
+                    }
+                }
+            }
             let cost = extract_cost_usd(params);
             out.cost_usd = cost;
             let mut result_obj = json!({
@@ -318,10 +347,39 @@ pub fn translate_codex_notification(notif: &CodexNotification) -> TranslatedCode
                 "is_error": is_error,
                 "backend": "codex",
             });
+            if let Some(msg) = error_msg {
+                result_obj["error"] = json!(msg);
+            }
             if let Some(c) = cost {
                 result_obj["total_cost_usd"] = json!(c);
             }
             out.lines.push(result_obj.to_string());
+        }
+        "error" | "turn/error" | "codex/event/error" => {
+            let msg = params
+                .get("message")
+                .or_else(|| params.pointer("/error/message"))
+                .or_else(|| params.get("error"))
+                .and_then(Value::as_str)
+                .unwrap_or_default();
+            if let Some(hint) =
+                crate::workbench::rate_governor::RateGovernor::detect_rate_limit_signal(msg)
+            {
+                let retry_after_ms = (!hint.is_zero())
+                    .then(|| u64::try_from(hint.as_millis()).unwrap_or(u64::MAX));
+                out.lines.push(
+                    json!({
+                        "type": "rate_limit_event",
+                        "backend": "codex",
+                        "rate_limit_info": {
+                            "status": "rejected",
+                            "retry_after_ms": retry_after_ms,
+                            "message": msg,
+                        }
+                    })
+                    .to_string(),
+                );
+            }
         }
         _ => {}
     }

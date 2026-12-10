@@ -463,3 +463,50 @@ describe("mavi_mode", () => {
     expect(state.items).toHaveLength(countBefore);
   });
 });
+
+describe("rate limit events", () => {
+  it("populates state.rateLimit from rate_limit_event and mavi_rate_limit and clears it on a successful result", () => {
+    const state = emptyThread();
+    applyLine(state, JSON.stringify({
+      type: "rate_limit_event",
+      backend: "claude",
+      rate_limit_info: {
+        status: "rejected",
+        retry_after_ms: 120_000,
+        reset_at_ms: 1_750_000_120_000,
+        message: "Usage limit reached",
+      },
+    }), 1, 1_750_000_000_000);
+    expect(state.rateLimit).toMatchObject({
+      provider: "claude",
+      retryAfterMs: 120_000,
+      resetAtMs: 1_750_000_120_000,
+      message: "Usage limit reached",
+    });
+
+    applyLine(state, JSON.stringify({
+      type: "mavi_rate_limit",
+      provider: "codex",
+      retry_after_ms: 60_000,
+      reset_at_ms: 2_060_000,
+      message: "Too many requests",
+    }), 2, 2_000_000);
+    expect(state.rateLimit).toMatchObject({
+      provider: "codex",
+      retryAfterMs: 60_000,
+      resetAtMs: 2_060_000,
+      message: "Too many requests",
+    });
+
+    applyLine(state, JSON.stringify({
+      type: "result",
+      subtype: "success",
+      is_error: false,
+      result: "Done",
+      duration_ms: 500,
+      num_turns: 1,
+    }), 3, 2_061_000);
+    expect(state.rateLimit).toBeNull();
+  });
+});
+

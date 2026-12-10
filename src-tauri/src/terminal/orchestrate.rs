@@ -1070,6 +1070,14 @@ fn apply_screen_batch(inner: &Mutex<RegistryInner>, feed: &ScreenFeed, batch: &B
                 if let Ok(mut tel) = record.telemetry.0.lock() {
                     tel.last_output_ms = clock_ms();
                 }
+                if record.launcher != "shell" {
+                    let text = String::from_utf8_lossy(&batch.bytes);
+                    let _ = record_agent_output_rate_limit_scheduled(
+                        &record.launcher,
+                        &text,
+                        crate::workbench::provider_scheduler::ProviderScheduler::shared(),
+                    );
+                }
             }
             #[cfg(unix)]
             {
@@ -1694,7 +1702,8 @@ impl OrchestrationRegistry {
         drop(inner);
         drop(released_permit);
         if let Some(launcher) = succeeded_launcher {
-            crate::workbench::rate_governor::RateGovernor::shared().record_success(&launcher);
+            crate::workbench::provider_scheduler::ProviderScheduler::shared()
+                .record_success(&launcher);
         }
         self.changed.notify_all();
         emit_child_state(&self.child_emitter, announce);
@@ -3846,6 +3855,23 @@ fn acquire_agent_launch_permit(
         .acquire_within(launcher, timeout)
         .map(Some)
         .map_err(|wait| format!("swarm rate governor throttled {launcher} spawn: {wait}"))
+}
+
+fn record_agent_output_rate_limit_scheduled(
+    launcher: &str,
+    text: &str,
+    scheduler: &crate::workbench::provider_scheduler::ProviderScheduler,
+) -> Option<Duration> {
+    if launcher == "shell" {
+        return None;
+    }
+    let hint = crate::workbench::rate_governor::RateGovernor::detect_rate_limit_signal(text)?;
+    let excerpt = text.trim();
+    Some(scheduler.record_rate_limit(
+        launcher,
+        (!hint.is_zero()).then_some(hint),
+        (!excerpt.is_empty()).then_some(excerpt),
+    ))
 }
 
 #[cfg_attr(not(test), allow(dead_code))]

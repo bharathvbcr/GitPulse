@@ -72,6 +72,16 @@ pub enum MaviBackend {
     Acp,
 }
 
+impl MaviBackend {
+    pub fn as_provider_str(self) -> &'static str {
+        match self {
+            Self::Claude => "claude",
+            Self::Codex => "codex",
+            Self::Acp => "acp",
+        }
+    }
+}
+
 /// Where the agent runs.
 #[derive(Debug, Clone, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case", tag = "kind")]
@@ -1455,6 +1465,10 @@ impl Session {
                     }
                     .to_owned(),
                 );
+                if succeeded {
+                    crate::workbench::provider_scheduler::ProviderScheduler::shared()
+                        .record_success(self.backend.as_provider_str());
+                }
                 core.interrupting = false;
                 // The baseline leaves with the phase change, in one step, so a
                 // turn sent right after cannot replace it first.
@@ -1544,6 +1558,39 @@ impl Session {
                 {
                     confirmed_mode = Some(mapped.to_owned());
                 }
+            }
+            Signal::RateLimited {
+                retry_after_ms,
+                reset_at_ms,
+                message,
+            } => {
+                let now = now_ms();
+                let hint_ms = retry_after_ms.or_else(|| {
+                    reset_at_ms.and_then(|until| until.checked_sub(now)).filter(|ms| *ms > 0)
+                });
+                let hint = hint_ms.map(Duration::from_millis);
+                let provider = self.backend.as_provider_str();
+                let delay = crate::workbench::provider_scheduler::ProviderScheduler::shared()
+                    .record_rate_limit(provider, hint, message.as_deref());
+                let delay_ms = u64::try_from(delay.as_millis()).unwrap_or(u64::MAX);
+                let effective_reset_ms = reset_at_ms
+                    .filter(|until| *until > now)
+                    .unwrap_or_else(|| now.saturating_add(delay_ms));
+                let synthetic_line = wire::synthetic(
+                    "mavi_rate_limit",
+                    json!({
+                        "provider": provider,
+                        "retry_after_ms": delay_ms,
+                        "reset_at_ms": effective_reset_ms,
+                        "message": message,
+                    }),
+                );
+                let _ = Self::push(&mut core, synthetic_line, true);
+                if core.phase != MaviPhase::Ended {
+                    core.phase = MaviPhase::Idle;
+                }
+                core.last_turn = Some("failed".to_owned());
+                dirty = true;
             }
             Signal::None => {}
         }

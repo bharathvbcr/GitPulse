@@ -34,6 +34,7 @@
   import MaviChanges from "./MaviChanges.svelte";
   import MaviCustomizePopover from "./MaviCustomizePopover.svelte";
   import MaviEndSessionDialog from "./MaviEndSessionDialog.svelte";
+  import MaviQuotaStrip from "./MaviQuotaStrip.svelte";
 
   const RAIL_KEY = "gitpulse.mavi.rail";
   const CHANGES_KEY = "gitpulse.mavi.changes";
@@ -300,7 +301,7 @@
 </script>
 
 <div
-  class="mavi-view flex-1 flex min-h-0"
+  class="mavi-view flex-1 flex flex-col min-h-0"
   class:select-none={draggingRail || draggingChanges}
   data-testid="mavi-view"
   bind:this={viewEl}
@@ -309,6 +310,8 @@
   style:--mavi-row-gap={densityCss.rowGap}
   style:--mavi-bubble-pad={densityCss.bubblePad}
 >
+  <MaviQuotaStrip />
+  <div class="flex-1 flex min-h-0 min-w-0">
   {#if railOpen}
     <div class="mavi-rail-col relative shrink-0" style:width="{maviPrefs.railWidth}px">
       <MaviRail onNew={startFreshThread} onOpen={open} onOpenSplit={openInSplit} />
@@ -420,7 +423,7 @@
       {/key}
     </div>
   {/if}
-
+  </div>
 
   <MaviEndSessionDialog
     bind:open={endDialogOpen}

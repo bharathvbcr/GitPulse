@@ -936,6 +936,276 @@ pub async fn cmd_mavi_summarize(
     off_thread(move || summary::summarize(&state, &workbench, request)).await
 }
 
+/// Tauri event emitted whenever cross-provider quota state changes.
+pub const PROVIDER_QUOTAS_EVENT: &str = "mavi-provider-quotas";
+
+#[derive(Clone, Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+pub struct FallbackHandoffRequest {
+    #[serde(default)]
+    pub session_id: Option<String>,
+    #[serde(default)]
+    pub thread_key: Option<String>,
+    #[serde(default)]
+    pub repo_path: Option<String>,
+    #[serde(default)]
+    pub host: Option<String>,
+    #[serde(default)]
+    pub dir: Option<String>,
+    pub source_mode: String,
+    pub target_backend: MaviBackend,
+    #[serde(default)]
+    pub target_model: Option<String>,
+    #[serde(default)]
+    pub launcher_id: Option<String>,
+    #[serde(default)]
+    pub handoff_prompt: Option<String>,
+    #[serde(default)]
+    pub is_automatic: bool,
+}
+
+#[derive(Clone, Deserialize)]
+#[serde(tag = "action", rename_all = "snake_case")]
+pub enum SchedulerControlRequest {
+    PauseAll {
+        paused: bool,
+    },
+    PauseProvider {
+        provider: String,
+        paused: bool,
+    },
+    SetProviderCap {
+        provider: String,
+        #[serde(rename = "maxConcurrent")]
+        max_concurrent: usize,
+    },
+    SetAutoFallback {
+        #[serde(rename = "primaryBackend")]
+        primary_backend: String,
+        enabled: bool,
+    },
+    ScheduleResume {
+        #[serde(rename = "threadKey")]
+        thread_key: String,
+        #[serde(rename = "sessionId", default)]
+        session_id: Option<String>,
+        provider: String,
+        #[serde(default)]
+        model: Option<String>,
+        #[serde(rename = "worktreeRoot", default)]
+        worktree_root: Option<String>,
+        #[serde(rename = "resumeAtMs")]
+        resume_at_ms: u64,
+        #[serde(rename = "autoResume", default = "default_true")]
+        auto_resume: bool,
+        #[serde(rename = "lastError", default)]
+        last_error: Option<String>,
+    },
+    ToggleThreadAutoResume {
+        #[serde(rename = "threadKey")]
+        thread_key: String,
+        #[serde(rename = "autoResume")]
+        auto_resume: bool,
+    },
+    RetryNow {
+        #[serde(rename = "threadKey")]
+        thread_key: String,
+        provider: String,
+    },
+    CancelResume {
+        #[serde(rename = "threadKey")]
+        thread_key: String,
+    },
+}
+
+fn default_true() -> bool {
+    true
+}
+
+/// Returns the unified cross-provider quota snapshot (cooldowns, queued jobs,
+/// concurrency caps, and fallback policies).
+#[tauri::command(async)]
+pub async fn cmd_mavi_provider_quotas(
+) -> Result<crate::workbench::provider_scheduler::ProviderQuotasSnapshot, IpcError> {
+    off_thread(move || Ok(crate::workbench::provider_scheduler::ProviderScheduler::shared().snapshot())).await
+}
+
+/// Stops a rate-limited Mavi session cleanly and hands its worktree + context
+/// over to a healthy fallback backend/model.
+#[tauri::command(async)]
+pub async fn cmd_mavi_fallback_handoff(
+    app: tauri::AppHandle,
+    state: State<'_, MaviState>,
+    request: FallbackHandoffRequest,
+) -> Result<MaviSummary, IpcError> {
+    let state = state.inner().clone();
+    off_thread(move || fallback_handoff(&state, request, tauri_emit(app))).await
+}
+
+fn fallback_handoff(
+    state: &MaviState,
+    request: FallbackHandoffRequest,
+    emit: session::Emit,
+) -> Result<MaviSummary, CommandError> {
+    let scheduler = crate::workbench::provider_scheduler::ProviderScheduler::shared();
+    let is_remote = request.host.is_some();
+    let mapped = crate::workbench::provider_scheduler::map_permission_mode_for_fallback(
+        &request.source_mode,
+        request.target_backend.as_provider_str(),
+        is_remote,
+        request.is_automatic,
+    )
+    .map_err(CommandError::plain)?;
+
+    if request.target_backend == MaviBackend::Codex {
+        codex::codex_policy_for_mode(&mapped.mode, mapped.acknowledged)
+            .map_err(CommandError::plain)?;
+    }
+    if is_remote {
+        refuse_unattended_remote(&mapped.mode).map_err(CommandError::plain)?;
+    }
+
+    // Hold a per-worktree handoff lock so two concurrent fallback handoffs
+    // cannot race while stopping the previous process and launching the next.
+    let _handoff_guard = match request.repo_path.as_deref() {
+        Some(repo) => {
+            let root = worktree_root(repo).map_err(CommandError::plain)?;
+            let root_text = crate::engine::process::plain_path_text(&root.to_string_lossy());
+            Some(
+                scheduler
+                    .try_acquire_worktree_handoff(&root_text)
+                    .map_err(CommandError::plain)?,
+            )
+        }
+        None => None,
+    };
+
+    // Enforce one live local thread per worktree: stop the rate-limited process
+    // and wait for exit before spawning the replacement backend.
+    if let Some(old_id) = request
+        .session_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        if let Ok(existing) = state.get(old_id) {
+            if !existing.has_exited() {
+                existing.stop();
+                let deadline = std::time::Instant::now() + session::STOP_GRACE;
+                while std::time::Instant::now() < deadline && !existing.has_exited() {
+                    std::thread::sleep(Duration::from_millis(40));
+                }
+                if !existing.has_exited() {
+                    existing.kill_now();
+                    let kill_deadline = std::time::Instant::now() + Duration::from_secs(1);
+                    while std::time::Instant::now() < kill_deadline && !existing.has_exited() {
+                        std::thread::sleep(Duration::from_millis(25));
+                    }
+                }
+            }
+        }
+    }
+
+    if let Some(thread_key) = request.thread_key.as_deref().filter(|s| !s.trim().is_empty()) {
+        scheduler.cancel_resume(thread_key);
+    }
+
+    let start_req = StartRequest {
+        repo_path: request.repo_path,
+        host: request.host,
+        dir: request.dir,
+        mode: mapped.mode,
+        acknowledged: mapped.acknowledged,
+        model: request.target_model,
+        resume: None,
+        thread_key: request.thread_key,
+        backend: request.target_backend,
+        launcher_id: request.launcher_id,
+    };
+    let summary = start(state, start_req, emit)?;
+
+    if let Some(prompt) = request
+        .handoff_prompt
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        if let Ok(new_session) = state.get(&summary.id) {
+            let _ = new_session.send(prompt, &[]);
+        }
+    }
+
+    Ok(summary)
+}
+
+/// Controls persisted provider scheduler settings, concurrency caps, pause
+/// state, and thread auto-resume jobs.
+#[tauri::command(async)]
+pub async fn cmd_mavi_scheduler_control(
+    request: SchedulerControlRequest,
+) -> Result<crate::workbench::provider_scheduler::ProviderQuotasSnapshot, IpcError> {
+    off_thread(move || {
+        let scheduler = crate::workbench::provider_scheduler::ProviderScheduler::shared();
+        let snapshot = match request {
+            SchedulerControlRequest::PauseAll { paused } => {
+                scheduler.set_auto_resume_paused(None, paused)
+            }
+            SchedulerControlRequest::PauseProvider { provider, paused } => {
+                scheduler.set_auto_resume_paused(Some(&provider), paused)
+            }
+            SchedulerControlRequest::SetProviderCap {
+                provider,
+                max_concurrent,
+            } => scheduler.set_provider_cap(&provider, max_concurrent),
+            SchedulerControlRequest::SetAutoFallback {
+                primary_backend,
+                enabled,
+            } => scheduler.set_fallback_policy(&primary_backend, enabled, None),
+            SchedulerControlRequest::ScheduleResume {
+                thread_key,
+                session_id,
+                provider,
+                model,
+                worktree_root,
+                resume_at_ms,
+                auto_resume,
+                last_error,
+            } => {
+                let _ = scheduler.schedule_resume(
+                    crate::workbench::provider_scheduler::ScheduleResumeInput {
+                        thread_key,
+                        session_id,
+                        provider,
+                        model,
+                        worktree_root,
+                        resume_at_ms,
+                        auto_resume,
+                        max_attempts: None,
+                        last_error,
+                    },
+                );
+                scheduler.snapshot()
+            }
+            SchedulerControlRequest::ToggleThreadAutoResume {
+                thread_key,
+                auto_resume,
+            } => {
+                let _ = scheduler.set_thread_auto_resume(&thread_key, auto_resume);
+                scheduler.snapshot()
+            }
+            SchedulerControlRequest::RetryNow {
+                thread_key,
+                provider,
+            } => scheduler.retry_now(&thread_key, &provider),
+            SchedulerControlRequest::CancelResume { thread_key } => {
+                scheduler.cancel_resume(&thread_key)
+            }
+        };
+        Ok(snapshot)
+    })
+    .await
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

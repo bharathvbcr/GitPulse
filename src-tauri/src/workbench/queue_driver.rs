@@ -9,6 +9,7 @@
 //! sweeping expired queues so renderers cannot forge checkout paths, commits,
 //! or verification outcomes.
 
+use super::provider_scheduler::ProviderScheduler;
 use super::rate_governor::{RateGovernor, RateLimitWait, RatePermit};
 use super::verification_gate::{self, Gate};
 use super::{intake, is_record_id, query, terminal_launch, WorkbenchError, WorkbenchState};
@@ -48,7 +49,6 @@ pub(crate) fn governed_concurrency_limit(
         .clamp(MIN_QUEUE_CONCURRENCY, gov_cap))
 }
 
-#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn acquire_queue_dispatch_with(
     governor: &RateGovernor,
     provider: &str,
@@ -62,17 +62,17 @@ pub(crate) fn acquire_queue_dispatch(
     provider: &str,
     timeout: Duration,
 ) -> Result<RatePermit, RateLimitWait> {
-    acquire_queue_dispatch_with(RateGovernor::shared(), provider, timeout)
+    ProviderScheduler::shared().acquire_within(provider, timeout)
 }
 
 #[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn record_queue_rate_limit(provider: &str, retry_after: Option<Duration>) -> Duration {
-    RateGovernor::shared().record_rate_limit(provider, retry_after)
+    ProviderScheduler::shared().record_rate_limit(provider, retry_after, None)
 }
 
 #[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn record_queue_success(provider: &str) {
-    RateGovernor::shared().record_success(provider);
+    ProviderScheduler::shared().record_success(provider);
 }
 
 fn invalid(message: impl Into<String>) -> WorkbenchError {
@@ -258,9 +258,10 @@ pub(super) fn enqueue_host(
     }
 
     let mut payload = top;
+    let scheduler = ProviderScheduler::shared();
     let effective_limit = governed_concurrency_limit(
         payload.get("concurrency_limit").and_then(Value::as_i64),
-        RateGovernor::shared(),
+        scheduler.governor(),
         "default",
     )?;
     if payload.contains_key("concurrency_limit") {
@@ -268,7 +269,16 @@ pub(super) fn enqueue_host(
     }
     payload.insert("members".into(), Value::Array(prepared_members));
     let raw = Value::Object(payload).to_string();
-    state.with_store(|store| query(store, "queue.enqueue", &raw))
+    let outcome = state.with_store(|store| query(store, "queue.enqueue", &raw));
+    match &outcome {
+        Ok(_) => record_queue_success("default"),
+        Err(err) => {
+            if let Some(hint) = RateGovernor::detect_rate_limit_signal(&err.message) {
+                let _ = record_queue_rate_limit("default", (!hint.is_zero()).then_some(hint));
+            }
+        }
+    }
+    outcome
 }
 
 /// Host coordinator for `queue.verify_combined`.
