@@ -13,9 +13,13 @@ import {
   devmapReading,
   gitpulseToolNames,
   jarvisPin,
+  jsonBinaryReading,
+  jsonBinaryReadings,
   judge,
+  loadSchemaRegistry,
   manviPin,
   parseArgs,
+  parseSchemaManifest,
   pinReading,
   protocolManifestReading,
   readSchemas,
@@ -606,4 +610,132 @@ process.stdin.on("data", (c) => {
       expect(row.detail).toContain("devmap-extract 91, DevCouncil writes 94");
     },
   );
+});
+
+describe("manifest-driven schema registry and generic JSON binary probing", () => {
+  it("loads new schema keys dynamically from v1.json components without editing SCHEMAS", () => {
+    const root = mkdtempSync(path.join(tmpdir(), "waylode-dynamic-manifest-"));
+    tempDirs.push(root);
+    const v1 = path.join(root, "protocols", "schema-versions", "v1.json");
+    mkdirSync(path.dirname(v1), { recursive: true });
+    writeFileSync(
+      v1,
+      JSON.stringify({
+        devmap_store: { current_schema_version: 30, min_reader_schema_version: 30 },
+        dc_grep: { schema_version: 1, cache_schema: 4 },
+        custom_component: { format_version: 7 },
+        components: {
+          store: {
+            label: "devmap store",
+            manifest_path: ["devmap_store", "current_schema_version"],
+            file: "devmap-store/src/schema.rs",
+            constant: "CURRENT_SCHEMA_VERSION",
+          },
+          minReader: {
+            label: "devmap min reader",
+            manifest_path: ["devmap_store", "min_reader_schema_version"],
+            file: "devmap-store/src/schema.rs",
+            constant: "MIN_READER_SCHEMA_VERSION",
+          },
+          dcGrepCache: {
+            label: "dc-grep cache",
+            manifest_path: ["dc_grep", "cache_schema"],
+            file: "dc-grep/src/index.rs",
+            constant: "CACHE_SCHEMA",
+          },
+          customFormat: {
+            label: "custom format",
+            manifest_path: ["custom_component", "format_version"],
+            file: "custom/src/lib.rs",
+            constant: "FORMAT_VERSION",
+          },
+        },
+      }),
+    );
+
+    const registry = loadSchemaRegistry(root);
+    expect(Object.keys(registry)).toEqual(["store", "minReader", "dcGrepCache", "customFormat"]);
+
+    const reading = protocolManifestReading(root, registry);
+    expect(reading.keys).toEqual(["store", "minReader", "dcGrepCache", "customFormat"]);
+    expect(reading.schemas).toEqual({ store: 30, minReader: 30, dcGrepCache: 4, customFormat: 7 });
+
+    const ownerValues = { store: 30, minReader: 30, dcGrepCache: 4, customFormat: 7 };
+    expect(judge(ownerValues, reading, registry).verdict).toBe("match");
+    expect(judge({ ...ownerValues, customFormat: 8 }, reading, registry).verdict).toBe("stale");
+  });
+
+  it("falls back to legacy 5-key SCHEMAS when v1.json predates components", () => {
+    const legacy = parseSchemaManifest({
+      devmap_store: { current_schema_version: 30 },
+      dc_store: { schema_version: 11, workbench_schema: 17 },
+    });
+    expect(legacy).toBe(SCHEMAS);
+  });
+
+  it("probes dcstore, dcverify, and dcgrep generically from manifest probe definitions", () => {
+    const registry = parseSchemaManifest({
+      components: {
+        dcStore: {
+          label: "dc-store",
+          manifest_path: ["dc_store", "schema_version"],
+          file: "dc-store/src/lib.rs",
+          constant: "SCHEMA_VERSION",
+          probe: { binary: "dcstore", kind: "json_version", field: "schema_version" },
+        },
+        workbench: {
+          label: "workbench",
+          manifest_path: ["dc_store", "workbench_schema"],
+          file: "dc-store/src/workbench/mod.rs",
+          constant: "WORKBENCH_SCHEMA",
+          probe: { binary: "dcstore", kind: "json_version", field: "workbench_schema" },
+        },
+        dcVerify: {
+          label: "dc-verify",
+          manifest_path: ["dc_verify", "schema_version"],
+          file: "dc-verify/src/lib.rs",
+          constant: "SCHEMA_VERSION",
+          probe: { binary: "dcverify", kind: "json_version", field: "schema_version" },
+        },
+        dcGrep: {
+          label: "dc-grep",
+          manifest_path: ["dc_grep", "schema_version"],
+          file: "dc-grep/src/lib.rs",
+          constant: "SCHEMA_VERSION",
+          probe: { binary: "dcgrep", kind: "json_version", field: "schema_version" },
+        },
+      },
+    });
+
+    const outputs: Record<string, string> = {
+      "/bin/dcstore": JSON.stringify({ ok: true, id: "dcstore", schema_version: 11, workbench_schema: 17 }),
+      "/bin/dcverify": JSON.stringify({ ok: true, id: "dcverify", schema_version: 1 }),
+      "/bin/dcgrep": JSON.stringify({ ok: true, id: "dcgrep", schema_version: 2 }),
+    };
+    const resolve = (name: string) => `/bin/${name}`;
+    const run = ((bin: string) => ({ status: 0, stdout: `${outputs[bin]}\n`, stderr: "" }) as never) as never;
+
+    const readings = jsonBinaryReadings(registry, resolve, run);
+    expect(readings.map((r) => r.reader)).toEqual(["dcstore (PATH)", "dcverify (PATH)", "dcgrep (PATH)"]);
+
+    const expectedOwner = { dcStore: 11, workbench: 17, dcVerify: 1, dcGrep: 1 };
+    expect(judge(expectedOwner, readings[0], registry).verdict).toBe("match");
+    expect(judge(expectedOwner, readings[1], registry).verdict).toBe("match");
+    const staleGrep = judge(expectedOwner, readings[2], registry);
+    expect(staleGrep.verdict).toBe("stale");
+    expect(staleGrep.detail).toContain("dc-grep 2, DevCouncil writes 1");
+
+    // Missing field is unverifiable, absent binary is absent.
+    const missingField = jsonBinaryReading(
+      "dcstore",
+      [
+        { key: "dcStore", field: "schema_version" },
+        { key: "workbench", field: "workbench_schema" },
+      ],
+      () => "/bin/dcstore",
+      (() => ({ status: 0, stdout: JSON.stringify({ ok: true, workbench_schema: 17 }), stderr: "" }) as never) as never,
+    );
+    expect(judge(expectedOwner, missingField, registry).verdict).toBe("unverifiable");
+    expect(jsonBinaryReading("dcverify", [{ key: "dcVerify", field: "schema_version" }], () => null).absent).toBe("not on PATH");
+  });
 });

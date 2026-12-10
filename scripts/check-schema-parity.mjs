@@ -67,26 +67,123 @@ const DEFAULT_LEGACY_LABS_APP = "/Users/Shared/GitPulse-Labs/GitPulse-Labs.app";
 
 const REPO_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 
-/** The schemas DevCouncil owns: where each constant is declared, by key. */
-export const SCHEMAS = Object.freeze({
-  store: { label: "devmap store", constant: "CURRENT_SCHEMA_VERSION", file: "devmap-store/src/schema.rs" },
-  dcStore: { label: "dc-store", constant: "SCHEMA_VERSION", file: "dc-store/src/lib.rs" },
-  workbench: { label: "workbench", constant: "WORKBENCH_SCHEMA", file: "dc-store/src/workbench/mod.rs" },
-  extract: { label: "devmap-extract", constant: "EXTRACTION_SCHEMA_VERSION", file: "devmap-extract/src/cache.rs" },
-  lease: { label: "stack lease", constant: "STACK_FORMAT_VERSION", file: "devmap-query/src/stacked.rs" },
-});
-
-/** @typedef {keyof typeof SCHEMAS} SchemaKey */
-/** @typedef {Partial<Record<SchemaKey, number>>} Schemas */
-/** @typedef {"match" | "stale" | "unverifiable" | "absent"} Verdict */
 /**
+ * @typedef {{ binary: string, kind: string, field: string }} ProbeSpec
+ * @typedef {{ label: string, constant: string, file: string, manifestPath: readonly string[], probe?: ProbeSpec }} SchemaSpec
+ * @typedef {Record<string, SchemaSpec>} SchemaRegistry
+ * @typedef {string} SchemaKey
+ * @typedef {Record<string, number | undefined>} Schemas
+ * @typedef {"match" | "stale" | "unverifiable" | "absent"} Verdict
  * @typedef {{ reader: string, keys: SchemaKey[], schemas?: Schemas, error?: string, absent?: string, note?: string }} Reading
  * @typedef {{ reader: string, verdict: Verdict, detail: string }} Row
  */
 
+/**
+ * Fallback schema inventory for historical DevCouncil checkouts or test
+ * fixtures that predate `protocols/schema-versions/v1.json`'s `components`
+ * registry. Live runs load the full inventory dynamically via
+ * `loadSchemaRegistry(devcouncil)`.
+ */
+export const SCHEMAS = Object.freeze({
+  store: Object.freeze({
+    label: "devmap store",
+    constant: "CURRENT_SCHEMA_VERSION",
+    file: "devmap-store/src/schema.rs",
+    manifestPath: Object.freeze(["devmap_store", "current_schema_version"]),
+    probe: Object.freeze({ binary: "devmap", kind: "devmap", field: "expected" }),
+  }),
+  dcStore: Object.freeze({
+    label: "dc-store",
+    constant: "SCHEMA_VERSION",
+    file: "dc-store/src/lib.rs",
+    manifestPath: Object.freeze(["dc_store", "schema_version"]),
+    probe: Object.freeze({ binary: "dcstore", kind: "json_version", field: "schema_version" }),
+  }),
+  workbench: Object.freeze({
+    label: "workbench",
+    constant: "WORKBENCH_SCHEMA",
+    file: "dc-store/src/workbench/mod.rs",
+    manifestPath: Object.freeze(["dc_store", "workbench_schema"]),
+    probe: Object.freeze({ binary: "dcstore", kind: "json_version", field: "workbench_schema" }),
+  }),
+  extract: Object.freeze({
+    label: "devmap-extract",
+    constant: "EXTRACTION_SCHEMA_VERSION",
+    file: "devmap-extract/src/cache.rs",
+    manifestPath: Object.freeze(["devmap_formats", "extraction_schema_version"]),
+    probe: Object.freeze({ binary: "devmap", kind: "devmap", field: "extract" }),
+  }),
+  lease: Object.freeze({
+    label: "stack lease",
+    constant: "STACK_FORMAT_VERSION",
+    file: "devmap-query/src/stacked.rs",
+    manifestPath: Object.freeze(["devmap_formats", "stack_lease_format"]),
+    probe: Object.freeze({ binary: "devmap", kind: "devmap", field: "lease" }),
+  }),
+});
+
 const OWNER_PREFIX = "rust";
 const VENDORED_PREFIX = path.join("src-tauri", "vendored");
-const ALL_KEYS = /** @type {SchemaKey[]} */ (Object.keys(SCHEMAS));
+const SERVER_KEYS = /** @type {SchemaKey[]} */ (["store", "dcStore", "workbench", "extract", "lease"]);
+
+/**
+ * Builds a schema registry from a parsed `protocols/schema-versions/v1.json`
+ * document. Falls back to `SCHEMAS` when the document predates the additive
+ * `components` section.
+ *
+ * @param {any} doc
+ * @returns {SchemaRegistry}
+ */
+export function parseSchemaManifest(doc) {
+  const components = doc?.components;
+  if (!components || typeof components !== "object" || Array.isArray(components)) {
+    return SCHEMAS;
+  }
+  /** @type {SchemaRegistry} */
+  const registry = {};
+  for (const [key, raw] of Object.entries(components)) {
+    if (!raw || typeof raw !== "object") continue;
+    const { label, constant, file, manifest_path: manifestPath, probe } = /** @type {any} */ (raw);
+    if (
+      typeof label !== "string" || label.length === 0
+      || typeof constant !== "string" || constant.length === 0
+      || typeof file !== "string" || file.length === 0
+      || !Array.isArray(manifestPath) || manifestPath.length === 0
+      || !manifestPath.every((s) => typeof s === "string" && s.length > 0)
+    ) {
+      continue;
+    }
+    /** @type {SchemaSpec} */
+    const spec = { label, constant, file, manifestPath: Object.freeze([...manifestPath]) };
+    if (
+      probe && typeof probe === "object"
+      && typeof probe.binary === "string" && probe.binary.length > 0
+      && typeof probe.kind === "string" && probe.kind.length > 0
+      && typeof probe.field === "string" && probe.field.length > 0
+    ) {
+      spec.probe = Object.freeze({ binary: probe.binary, kind: probe.kind, field: probe.field });
+    }
+    registry[key] = Object.freeze(spec);
+  }
+  return Object.keys(registry).length > 0 ? Object.freeze(registry) : SCHEMAS;
+}
+
+/**
+ * Loads the schema registry from `<devcouncil>/protocols/schema-versions/v1.json`,
+ * falling back to `SCHEMAS` for older checkouts without `components`.
+ *
+ * @param {string} devcouncil
+ * @returns {SchemaRegistry}
+ */
+export function loadSchemaRegistry(devcouncil) {
+  const file = path.join(devcouncil, "protocols", "schema-versions", "v1.json");
+  if (!existsSync(file)) return SCHEMAS;
+  try {
+    return parseSchemaManifest(JSON.parse(readFileSync(file, "utf8")));
+  } catch {
+    return SCHEMAS;
+  }
+}
 
 /**
  * Rust source with its comments blanked: line comments (including doc
@@ -210,26 +307,27 @@ export function rustConstant(text, constant) {
  * stop the check rather than leave a key undefined.
  *
  * @param {(file: string) => string} read
- * @returns {Required<Schemas>}
+ * @param {SchemaRegistry} [registry]
+ * @returns {Record<string, number>}
  */
-export function readSchemas(read) {
-  /** @type {Schemas} */
+export function readSchemas(read, registry = SCHEMAS) {
+  /** @type {Record<string, number>} */
   const out = {};
-  for (const key of ALL_KEYS) {
-    const { constant, file } = SCHEMAS[key];
+  for (const [key, { constant, file }] of Object.entries(registry)) {
     const value = rustConstant(read(file), constant);
     if (value === null) throw new Error(`${constant} not found in ${file}`);
     out[key] = value;
   }
-  return /** @type {Required<Schemas>} */ (out);
+  return out;
 }
 
 /**
  * @param {string} root a checkout whose crates live under `prefix`
  * @param {string} prefix
+ * @param {SchemaRegistry} [registry]
  */
-function schemasInTree(root, prefix) {
-  return readSchemas((file) => readFileSync(path.join(root, prefix, file), "utf8"));
+function schemasInTree(root, prefix, registry = SCHEMAS) {
+  return readSchemas((file) => readFileSync(path.join(root, prefix, file), "utf8"), registry);
 }
 
 /**
@@ -246,17 +344,17 @@ function schemasInTree(root, prefix) {
  * @param {string} devcouncil
  * @param {string} rev
  * @param {typeof spawnSync} [run]
+ * @param {SchemaRegistry} [registry]
  * @returns {Schemas}
  */
-export function schemasAt(devcouncil, rev, run = spawnSync) {
+export function schemasAt(devcouncil, rev, run = spawnSync, registry = SCHEMAS) {
   const exists = run("git", ["cat-file", "-e", `${rev}^{commit}`], { cwd: devcouncil, encoding: "utf8", timeout: 15_000 });
   if (exists.error || exists.status !== 0) {
     throw new Error(`DevCouncil has no commit ${rev} here; fetch it to check this pin`);
   }
   /** @type {Schemas} */
   const out = {};
-  for (const key of ALL_KEYS) {
-    const { constant, file } = SCHEMAS[key];
+  for (const [key, { constant, file }] of Object.entries(registry)) {
     const shown = run("git", ["show", `${rev}:${OWNER_PREFIX}/${file}`], { cwd: devcouncil, encoding: "utf8", timeout: 15_000 });
     if (shown.error) throw new Error(`git show ${rev}:${OWNER_PREFIX}/${file} failed: ${shown.error.message}`);
     // A nonzero exit here means the path does not exist at that commit.
@@ -383,26 +481,28 @@ export function vendoredDevmapRev() {
 /**
  * The verdict for one reading against the owner's constants.
  *
- * @param {Required<Schemas>} owner
+ * @param {Record<string, number>} owner
  * @param {Reading} reading
+ * @param {SchemaRegistry} [registry]
  * @returns {Row}
  */
-export function judge(owner, reading) {
+export function judge(owner, reading, registry = SCHEMAS) {
   const { reader } = reading;
   if (reading.absent) return { reader, verdict: "absent", detail: reading.absent };
   if (reading.error) return { reader, verdict: "unverifiable", detail: reading.error };
+  const labelOf = (/** @type {SchemaKey} */ key) => (registry[key] ?? /** @type {SchemaRegistry} */ (SCHEMAS)[key])?.label ?? key;
   const schemas = reading.schemas ?? {};
   // A reading that is not a safe integer (NaN, a float) did not say; it is
   // never compared, so it cannot read as stale or as a match.
   const reported = (/** @type {SchemaKey} */ key) => Number.isSafeInteger(schemas[key]);
   const missing = reading.keys.filter((key) => !reported(key));
-  const unreported = missing.length > 0 ? `does not report ${missing.map((key) => SCHEMAS[key].label).join(", ")}` : "";
+  const unreported = missing.length > 0 ? `does not report ${missing.map(labelOf).join(", ")}` : "";
   // A known mismatch outranks an unknown: a reader that is provably behind on
   // one schema is stale whatever it failed to say about another.
   const differs = reading.keys.filter((key) => reported(key) && schemas[key] !== owner[key]);
   if (differs.length > 0) {
     const why = [
-      ...differs.map((key) => `${SCHEMAS[key].label} ${schemas[key]}, DevCouncil writes ${owner[key]}`),
+      ...differs.map((key) => `${labelOf(key)} ${schemas[key]}, DevCouncil writes ${owner[key]}`),
       ...(unreported ? [unreported] : []),
     ].join("; ");
     return { reader, verdict: "stale", detail: reading.note ? `${why} (${reading.note})` : why };
@@ -410,7 +510,7 @@ export function judge(owner, reading) {
   if (missing.length > 0) {
     return { reader, verdict: "unverifiable", detail: reading.note ? `${unreported} (${reading.note})` : unreported };
   }
-  const shown = reading.keys.map((key) => `${SCHEMAS[key].label} ${schemas[key]}`).join(", ");
+  const shown = reading.keys.map((key) => `${labelOf(key)} ${schemas[key]}`).join(", ");
   return { reader, verdict: "match", detail: reading.note ? `${shown} (${reading.note})` : shown };
 }
 
@@ -453,25 +553,27 @@ export function jarvisPin(lock) {
  * @param {string | null} checkout the consumer's checkout, or null when not found
  * @param {string} file the pin file, relative to the checkout
  * @param {(text: string) => string | null} parse
+ * @param {SchemaRegistry} [registry]
  * @returns {Reading}
  */
-export function pinReading(reader, devcouncil, head, checkout, file, parse) {
-  if (checkout === null) return { reader, keys: ALL_KEYS, absent: "no checkout found" };
+export function pinReading(reader, devcouncil, head, checkout, file, parse, registry = SCHEMAS) {
+  const keys = Object.keys(registry);
+  if (checkout === null) return { reader, keys, absent: "no checkout found" };
   const full = path.join(checkout, file);
-  if (!existsSync(full)) return { reader, keys: ALL_KEYS, error: `${full} is missing` };
+  if (!existsSync(full)) return { reader, keys, error: `${full} is missing` };
   let rev;
   try {
     rev = parse(readFileSync(full, "utf8"));
   } catch (err) {
-    return { reader, keys: ALL_KEYS, error: `${file} is unreadable: ${err instanceof Error ? err.message : String(err)}` };
+    return { reader, keys, error: `${file} is unreadable: ${err instanceof Error ? err.message : String(err)}` };
   }
-  if (rev === null) return { reader, keys: ALL_KEYS, error: `${file} names no DevCouncil commit` };
-  if (devcouncil === null) return { reader, keys: ALL_KEYS, error: "no DevCouncil checkout to read the pin from" };
+  if (rev === null) return { reader, keys, error: `${file} names no DevCouncil commit` };
+  if (devcouncil === null) return { reader, keys, error: "no DevCouncil checkout to read the pin from" };
   try {
     const note = rev === head ? `pins DevCouncil HEAD ${rev.slice(0, 8)}` : `pins ${rev.slice(0, 8)}, DevCouncil HEAD is ${head.slice(0, 8)}`;
-    return { reader, keys: ALL_KEYS, schemas: schemasAt(devcouncil, rev), note };
+    return { reader, keys, schemas: schemasAt(devcouncil, rev, spawnSync, registry), note };
   } catch (err) {
-    return { reader, keys: ALL_KEYS, error: err instanceof Error ? err.message : String(err) };
+    return { reader, keys, error: err instanceof Error ? err.message : String(err) };
   }
 }
 
@@ -499,24 +601,28 @@ export function contractRow(reader, copy, ownerCheckout) {
 }
 
 /**
- * Reads DevCouncil's `protocols/schema-versions/v1.json` manifest (including
- * `devmap_formats.extraction_schema_version` and `stack_lease_format`) so drift
- * between the Rust source constants and the shared protocol JSON is caught.
+ * Reads DevCouncil's `protocols/schema-versions/v1.json` manifest dynamically
+ * using every entry registered in `components` (or the legacy 5-key fallback
+ * for historical manifests without `components`).
  *
  * @param {string} devcouncil
+ * @param {SchemaRegistry} [registry]
  * @returns {Reading}
  */
-export function protocolManifestReading(devcouncil) {
+export function protocolManifestReading(devcouncil, registry) {
   const reader = "DevCouncil protocols/schema-versions/v1.json";
   const file = path.join(devcouncil, "protocols", "schema-versions", "v1.json");
-  if (!existsSync(file)) return { reader, keys: ALL_KEYS, absent: `${file} not present` };
+  const fallbackKeys = Object.keys(registry ?? SCHEMAS);
+  if (!existsSync(file)) return { reader, keys: fallbackKeys, absent: `${file} not present` };
   /** @type {any} */
   let doc;
   try {
     doc = JSON.parse(readFileSync(file, "utf8"));
   } catch (err) {
-    return { reader, keys: ALL_KEYS, error: `${file} is unreadable: ${err instanceof Error ? err.message : String(err)}` };
+    return { reader, keys: fallbackKeys, error: `${file} is unreadable: ${err instanceof Error ? err.message : String(err)}` };
   }
+  const effective = registry ?? parseSchemaManifest(doc);
+  const keys = Object.keys(effective);
   /** @type {Schemas} */
   const schemas = {};
   const toInt = (/** @type {unknown} */ v) => {
@@ -524,17 +630,13 @@ export function protocolManifestReading(devcouncil) {
     if (typeof v === "string" && /^\d+$/.test(v)) return Number(v);
     return undefined;
   };
-  const store = toInt(doc?.devmap_store?.current_schema_version);
-  const dcStore = toInt(doc?.dc_store?.schema_version);
-  const workbench = toInt(doc?.dc_store?.workbench_schema);
-  const extract = toInt(doc?.devmap_formats?.extraction_schema_version);
-  const lease = toInt(doc?.devmap_formats?.stack_lease_format);
-  if (store !== undefined) schemas.store = store;
-  if (dcStore !== undefined) schemas.dcStore = dcStore;
-  if (workbench !== undefined) schemas.workbench = workbench;
-  if (extract !== undefined) schemas.extract = extract;
-  if (lease !== undefined) schemas.lease = lease;
-  return { reader, keys: ALL_KEYS, schemas };
+  for (const [key, spec] of Object.entries(effective)) {
+    let cur = doc;
+    for (const segment of spec.manifestPath) cur = cur?.[segment];
+    const parsed = toInt(cur);
+    if (parsed !== undefined) schemas[key] = parsed;
+  }
+  return { reader, keys, schemas };
 }
 
 /**
@@ -551,9 +653,9 @@ export function protocolManifestReading(devcouncil) {
  * @returns {Promise<Reading>}
  */
 export async function serverReading(reader, bin, absent, timeoutMs, opts = {}) {
-  if (bin === null || !existsSync(bin)) return { reader, keys: ALL_KEYS, absent };
+  if (bin === null || !existsSync(bin)) return { reader, keys: SERVER_KEYS, absent };
   const probe = await probeServer(bin, timeoutMs, opts);
-  if (probe.error !== null && probe.storeSchema === null) return { reader, keys: ALL_KEYS, error: `${bin}: ${probe.error}` };
+  if (probe.error !== null && probe.storeSchema === null) return { reader, keys: SERVER_KEYS, error: `${bin}: ${probe.error}` };
   /** @type {Schemas} */
   const schemas = {};
   if (probe.storeSchema !== null) schemas.store = probe.storeSchema;
@@ -564,8 +666,8 @@ export async function serverReading(reader, bin, absent, timeoutMs, opts = {}) {
   // A binary built before the manifest named `stackLeaseFormatVersion` is
   // unverifiable for the lease format, never assumed to match.
   return schemas.lease === undefined
-    ? { reader, keys: ALL_KEYS, schemas, note: "the MCP server manifest does not name its stack lease format" }
-    : { reader, keys: ALL_KEYS, schemas };
+    ? { reader, keys: SERVER_KEYS, schemas, note: "the MCP server manifest does not name its stack lease format" }
+    : { reader, keys: SERVER_KEYS, schemas };
 }
 
 /** @param {string | null} a @param {string | null} b */
@@ -610,26 +712,68 @@ export function devmapReading(cli = resolveOnPath("devmap") === null ? null : re
 }
 
 /**
- * `dcstore --version` names the workbench schema it opens; it does not name
- * dc-store's own `SCHEMA_VERSION`, so that key is source parity only.
+ * Probes a JSON `--version` helper binary (`dcstore`, `dcverify`, `dcgrep`, ...)
+ * for every schema field declared under its `probe` entries in the manifest.
  *
+ * @param {string} binary
+ * @param {Array<{ key: SchemaKey, field: string }>} entries
+ * @param {(name: string) => string | null} [resolve]
+ * @param {typeof spawnSync} [run]
  * @returns {Reading}
  */
-function dcstoreReading() {
-  const reader = "dcstore (PATH)";
-  const bin = resolveOnPath("dcstore");
-  if (bin === null) return { reader, keys: ["workbench"], absent: "not on PATH" };
-  const out = spawnSync(bin, ["--version"], { encoding: "utf8", timeout: 15_000 });
-  if (out.error || out.status !== 0) return { reader, keys: ["workbench"], error: `${bin} --version failed: ${(out.stderr || out.error?.message || "").toString().trim()}` };
-  try {
-    const parsed = JSON.parse(String(out.stdout).trim().split("\n").pop() ?? "");
-    const workbench = parsed?.workbench_schema;
-    return typeof workbench === "number"
-      ? { reader, keys: ["workbench"], schemas: { workbench } }
-      : { reader, keys: ["workbench"], error: `${bin} --version names no workbench_schema` };
-  } catch {
-    return { reader, keys: ["workbench"], error: `${bin} --version is not JSON` };
+export function jsonBinaryReading(binary, entries, resolve = resolveOnPath, run = spawnSync) {
+  const reader = `${binary} (PATH)`;
+  const keys = entries.map((entry) => entry.key);
+  const bin = resolve(binary);
+  if (bin === null) return { reader, keys, absent: "not on PATH" };
+  const out = run(bin, ["--version"], { encoding: "utf8", timeout: 15_000 });
+  if (out.error || out.status !== 0) {
+    return {
+      reader,
+      keys,
+      error: `${bin} --version failed: ${(out.stderr || out.error?.message || "").toString().trim()}`,
+    };
   }
+  let parsed;
+  try {
+    const line = String(out.stdout ?? "").trim().split("\n").pop() ?? "";
+    parsed = JSON.parse(line);
+  } catch {
+    return { reader, keys, error: `${bin} --version is not JSON` };
+  }
+  /** @type {Schemas} */
+  const schemas = {};
+  for (const { key, field } of entries) {
+    const value = parsed?.[field];
+    if (typeof value === "number" && Number.isSafeInteger(value)) {
+      schemas[key] = value;
+    } else if (typeof value === "string" && /^\d+$/.test(value)) {
+      const asNum = Number(value);
+      if (Number.isSafeInteger(asNum)) schemas[key] = asNum;
+    }
+  }
+  return { reader, keys, schemas };
+}
+
+/**
+ * Builds one `Reading` per distinct binary declaring `probe.kind === "json_version"`
+ * in `registry`.
+ *
+ * @param {SchemaRegistry} registry
+ * @param {(name: string) => string | null} [resolve]
+ * @param {typeof spawnSync} [run]
+ * @returns {Reading[]}
+ */
+export function jsonBinaryReadings(registry, resolve = resolveOnPath, run = spawnSync) {
+  /** @type {Map<string, Array<{ key: SchemaKey, field: string }>>} */
+  const byBinary = new Map();
+  for (const [key, spec] of Object.entries(registry)) {
+    if (spec.probe?.kind !== "json_version") continue;
+    const list = byBinary.get(spec.probe.binary) ?? [];
+    list.push({ key, field: spec.probe.field });
+    byBinary.set(spec.probe.binary, list);
+  }
+  return [...byBinary.entries()].map(([binary, entries]) => jsonBinaryReading(binary, entries, resolve, run));
 }
 
 /** @param {string} devcouncil */
@@ -646,32 +790,43 @@ function checkout(name, override) {
 
 /**
  * @param {{ app: string, timeoutMs: number, env?: NodeJS.ProcessEnv }} options
- * @returns {Promise<{ owner: Required<Schemas> | null, ownerError: string | null, devcouncil: string | null, rows: Row[] }>}
+ * @returns {Promise<{ owner: Record<string, number> | null, ownerError: string | null, devcouncil: string | null, registry: SchemaRegistry, rows: Row[] }>}
  */
 export async function collect({ app, timeoutMs, env = process.env }) {
   const devcouncil = checkout("DevCouncil", env.WAYLODE_DEVCOUNCIL_ROOT ?? env.GITPULSE_DEVCOUNCIL_ROOT);
   if (devcouncil === null) {
-    return { owner: null, ownerError: "no DevCouncil checkout (set WAYLODE_DEVCOUNCIL_ROOT or GITPULSE_DEVCOUNCIL_ROOT)", devcouncil, rows: [] };
+    return { owner: null, ownerError: "no DevCouncil checkout (set WAYLODE_DEVCOUNCIL_ROOT or GITPULSE_DEVCOUNCIL_ROOT)", devcouncil, registry: SCHEMAS, rows: [] };
   }
-  /** @type {Required<Schemas>} */
+  const registry = loadSchemaRegistry(devcouncil);
+  /** @type {Record<string, number>} */
   let owner;
   try {
-    owner = schemasInTree(devcouncil, OWNER_PREFIX);
+    owner = schemasInTree(devcouncil, OWNER_PREFIX, registry);
   } catch (err) {
-    return { owner: null, ownerError: `DevCouncil's schema constants are unreadable: ${err instanceof Error ? err.message : String(err)}`, devcouncil, rows: [] };
+    return { owner: null, ownerError: `DevCouncil's schema constants are unreadable: ${err instanceof Error ? err.message : String(err)}`, devcouncil, registry, rows: [] };
   }
   const head = headOf(devcouncil);
+
+  /** @type {SchemaRegistry} */
+  const vendoredRegistry = {};
+  for (const [key, spec] of Object.entries(registry)) {
+    const crateDir = spec.file.split("/")[0];
+    if (crateDir && existsSync(path.join(REPO_ROOT, VENDORED_PREFIX, crateDir))) {
+      vendoredRegistry[key] = spec;
+    }
+  }
+  const vendoredKeys = Object.keys(vendoredRegistry);
 
   /** @type {Reading[]} */
   const readings = [];
   try {
-    readings.push({ reader: "Waylode vendored crates", keys: ALL_KEYS, schemas: schemasInTree(REPO_ROOT, VENDORED_PREFIX) });
+    readings.push({ reader: "Waylode vendored crates", keys: vendoredKeys, schemas: schemasInTree(REPO_ROOT, VENDORED_PREFIX, vendoredRegistry) });
   } catch (err) {
-    readings.push({ reader: "Waylode vendored crates", keys: ALL_KEYS, error: err instanceof Error ? err.message : String(err) });
+    readings.push({ reader: "Waylode vendored crates", keys: vendoredKeys, error: err instanceof Error ? err.message : String(err) });
   }
-  readings.push(protocolManifestReading(devcouncil));
+  readings.push(protocolManifestReading(devcouncil, registry));
   readings.push(devmapReading());
-  readings.push(dcstoreReading());
+  readings.push(...jsonBinaryReadings(registry));
   const waylodeOnPath = resolveOnPath(SERVER_BIN);
   readings.push(await serverReading(`${SERVER_BIN} (PATH)`, waylodeOnPath, "not on PATH", timeoutMs));
   const legacyOnPath = resolveOnPath(LEGACY_SERVER_BIN);
@@ -713,13 +868,13 @@ export async function collect({ app, timeoutMs, env = process.env }) {
     ));
   }
   const manvi = checkout("Manvi", env.WAYLODE_MANVI_ROOT ?? env.GITPULSE_MANVI_ROOT);
-  readings.push(pinReading("Manvi pin (scripts/module-pins.txt)", devcouncil, head, manvi, path.join("scripts", "module-pins.txt"), manviPin));
-  readings.push(pinReading("Jarvis pin (upstream.lock.json)", devcouncil, head, checkout("Jarvis", env.WAYLODE_JARVIS_ROOT ?? env.GITPULSE_JARVIS_ROOT), "upstream.lock.json", jarvisPin));
+  readings.push(pinReading("Manvi pin (scripts/module-pins.txt)", devcouncil, head, manvi, path.join("scripts", "module-pins.txt"), manviPin, registry));
+  readings.push(pinReading("Jarvis pin (upstream.lock.json)", devcouncil, head, checkout("Jarvis", env.WAYLODE_JARVIS_ROOT ?? env.GITPULSE_JARVIS_ROOT), "upstream.lock.json", jarvisPin, registry));
 
-  const rows = readings.map((reading) => judge(owner, reading));
+  const rows = readings.map((reading) => judge(owner, reading, registry));
   rows.push(contractRow("Waylode copy of Manvi's serve contract", path.join(REPO_ROOT, SERVE_CONTRACT), manvi));
   rows.push(toolNamesRowAt(devcouncil, vendoredDevmapRev()));
-  return { owner, ownerError: null, devcouncil, rows };
+  return { owner, ownerError: null, devcouncil, registry, rows };
 }
 
 export function usage() {
@@ -784,7 +939,7 @@ async function report(args) {
     console.log(JSON.stringify({ ok, owner: result.owner, devcouncil: result.devcouncil, rows: result.rows, summary }));
     return ok ? 0 : 1;
   }
-  const owner = ALL_KEYS.map((key) => `${SCHEMAS[key].label} ${result.owner?.[key]}`).join(", ");
+  const owner = Object.entries(result.registry).map(([key, spec]) => `${spec.label} ${result.owner?.[key]}`).join(", ");
   console.log(`DevCouncil writes ${owner} (${result.devcouncil})\n`);
   const width = Math.max(...result.rows.map((row) => row.reader.length));
   for (const row of result.rows) {
