@@ -123,6 +123,7 @@ impl FakeHost {
             dir: self.dir.path().to_path_buf(),
             binary: Some("/nonexistent/gitpulse-ptyd".into()),
             idle_exit: None,
+            detached_shell_ttl: None,
             log_dir: None,
         }
     }
@@ -182,6 +183,7 @@ impl FakeHost {
                 program: "sh".into(),
                 cwd: "/".into(),
                 run_id: None,
+                kill_origin: None,
             },
         };
         for writer in self.shared.writers.lock().unwrap().iter() {
@@ -797,6 +799,7 @@ fn the_check_does_not_start_a_host_or_leave_trouble_behind() {
         dir: dir.path().to_path_buf(),
         binary: Some("/nonexistent/gitpulse-ptyd".into()),
         idle_exit: None,
+        detached_shell_ttl: None,
         log_dir: None,
     });
 

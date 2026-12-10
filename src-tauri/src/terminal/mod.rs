@@ -693,6 +693,12 @@ struct SessionEntry {
     /// [`clock_ms`] when the reader last got output from the child: the
     /// session's own clock for "this terminal has been quiet for".
     last_output_ms: Arc<AtomicU64>,
+    /// Monotonic [`clock_ms`] + 1 when the session transitioned to detached, or
+    /// `0` while a view is attached.
+    detached_at_ms: Arc<AtomicU64>,
+    /// Synced from the app's session ledger so `waylode-ptyd` spares protected
+    /// sessions even while no app is connected.
+    protected: Arc<AtomicBool>,
 }
 
 struct ProxyThreadGuard(Mutex<Option<std::sync::mpsc::Sender<()>>>);
@@ -1466,6 +1472,7 @@ impl Default for TerminalSessions {
             dir: unit_dir.path().to_path_buf(),
             binary: None,
             idle_exit: Some(Duration::from_millis(500)),
+            detached_shell_ttl: None,
             log_dir: None,
         };
         let orchestration: Arc<orchestrate::OrchestrationRegistry> = Arc::default();
@@ -1484,6 +1491,9 @@ impl Default for TerminalSessions {
                 let serve_cfg = host::server::ServeConfig {
                     dir: cfg.dir.clone(),
                     idle_exit: cfg.idle_exit.unwrap_or(Duration::from_millis(500)),
+                    detached_shell_ttl: cfg
+                        .detached_shell_ttl
+                        .unwrap_or(host::server::DEFAULT_DETACHED_SHELL_TTL),
                     wakeups: None,
                 };
                 crate::supervisor::spawn_one_of_many(
@@ -1666,6 +1676,33 @@ impl TerminalSessions {
         self.session_ledger
             .begin_reconcile_retry()
             .then(|| self.reconcile_session_ledger())
+    }
+
+    /// Pushes one session's `protected` flag to the terminal host (or local
+    /// engine on non-Unix) so `waylode-ptyd` enforces protection even when no
+    /// app is connected.
+    pub fn sync_session_protected(&self, session_id: &str, protected: bool) {
+        #[cfg(unix)]
+        {
+            if let Err(error) = self.host.set_protected(session_id, protected) {
+                log::warn!(
+                    target: "terminal",
+                    "could not sync protected={protected} for session '{session_id}' to terminal host: {error}"
+                );
+            }
+        }
+        #[cfg(not(unix))]
+        {
+            engine_set_session_protected(&self.engine, session_id, protected);
+        }
+    }
+
+    /// Pushes every live session's `protected` flag from the session ledger to
+    /// the terminal host after connecting or reconnecting.
+    pub fn sync_protected_to_host(&self) {
+        for session_id in self.session_ledger.protected_terminal_ids() {
+            self.sync_session_protected(&session_id, true);
+        }
     }
 
     /// The hosted session's input lane. Windows runs sessions in process and
@@ -4389,14 +4426,20 @@ pub fn detach_all(state: &TerminalSessions) -> usize {
 }
 
 pub(in crate::terminal) fn engine_detach_all(engine: &Engine) -> usize {
-    let live: Vec<(Arc<OutputFlow>, Arc<Mutex<ring::Ring>>)> = engine
+    let live: Vec<_> = engine
         .lock_sessions()
         .values()
         .filter(|session| !session.dead.load(Ordering::Acquire))
-        .map(|session| (session.flow.clone(), session.ring.clone()))
+        .map(|session| {
+            (
+                session.flow.clone(),
+                session.ring.clone(),
+                session.detached_at_ms.clone(),
+            )
+        })
         .collect();
-    for (flow, ring) in &live {
-        let_go(flow, ring);
+    for (flow, ring, detached_at_ms) in &live {
+        let_go(flow, ring, detached_at_ms);
     }
     live.len()
 }
@@ -4408,24 +4451,28 @@ pub(in crate::terminal) fn engine_detach_all(engine: &Engine) -> usize {
 /// that lock, and only the detach wakes it. The mark is set only if the
 /// session is still detached once the lock is had, because a view may have
 /// taken it over in between.
-fn let_go(flow: &OutputFlow, ring: &Mutex<ring::Ring>) {
+fn let_go(flow: &OutputFlow, ring: &Mutex<ring::Ring>, detached_at_ms: &AtomicU64) {
     flow.detach();
-    unseen(flow, ring);
+    unseen(flow, ring, Some(detached_at_ms));
 }
 
 /// [`let_go`] for a view that still holds the session and is being replaced:
 /// its credit is kept as stale, because it can still repay it.
 fn take_from(flow: &OutputFlow, ring: &Mutex<ring::Ring>) {
     flow.abandon();
-    unseen(flow, ring);
+    unseen(flow, ring, None);
 }
 
-fn unseen(flow: &OutputFlow, ring: &Mutex<ring::Ring>) {
+fn unseen(flow: &OutputFlow, ring: &Mutex<ring::Ring>, detached_at_ms: Option<&AtomicU64>) {
     let mut ring = ring
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
     if flow.is_detached() {
         ring.detached();
+        if let Some(slot) = detached_at_ms {
+            let now = clock_ms().saturating_add(1);
+            let _ = slot.compare_exchange(0, now, Ordering::AcqRel, Ordering::Acquire);
+        }
     }
 }
 
@@ -4438,6 +4485,8 @@ struct Takeover {
     master: SharedMaster,
     spawned: TerminalSpawned,
     size_mark: Arc<ring::SizeMark>,
+    detached_at_ms: Arc<AtomicU64>,
+    dead: Arc<AtomicBool>,
 }
 
 impl Takeover {
@@ -4450,6 +4499,8 @@ impl Takeover {
             master: session.master.clone(),
             spawned: session.spawned.clone(),
             size_mark: session.size_mark.clone(),
+            detached_at_ms: session.detached_at_ms.clone(),
+            dead: session.dead.clone(),
         }
     }
 
@@ -4480,9 +4531,13 @@ impl Takeover {
                 .ring
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if self.dead.load(Ordering::Acquire) {
+                return Err(format!("Terminal session '{}' has ended", self.spawned.id));
+            }
             if !self.flow.attach() {
                 return Err("This terminal is already shown in a tab.".into());
             }
+            self.detached_at_ms.store(0, Ordering::Release);
             // The new view's channel, before anything is sent to it: the
             // replay and the repaint are what it is shown first.
             self.output.replace(output);
@@ -4558,15 +4613,15 @@ pub(in crate::terminal) fn engine_detach_session(
     engine: &Engine,
     session_id: &str,
 ) -> Result<bool, String> {
-    let Some((flow, ring)) = engine
+    let Some((flow, ring, detached_at_ms)) = engine
         .lock_sessions()
         .get(session_id)
         .filter(|s| !s.dead.load(Ordering::Acquire))
-        .map(|s| (s.flow.clone(), s.ring.clone()))
+        .map(|s| (s.flow.clone(), s.ring.clone(), s.detached_at_ms.clone()))
     else {
         return Ok(false);
     };
-    let_go(&flow, &ring);
+    let_go(&flow, &ring, &detached_at_ms);
     log::info!(target: "terminal", "terminal view went away; session detached and left running");
     Ok(true)
 }
@@ -5980,6 +6035,8 @@ fn start_session_with<O: SessionObserver + ?Sized + 'static>(
         container_lane: container_lane.clone(),
         os_sandbox_proxy: os_sandbox_proxy.clone(),
         last_output_ms: last_output_ms.clone(),
+        detached_at_ms: Arc::new(AtomicU64::new(0)),
+        protected: Arc::new(AtomicBool::new(false)),
     };
 
     {
@@ -6621,6 +6678,7 @@ fn start_session_with<O: SessionObserver + ?Sized + 'static>(
                         ended_by_gitpulse,
                         program: exit_program.clone(),
                         cwd: exit_cwd.clone(),
+                        kill_origin: None,
                     });
                 },
             );
@@ -7531,6 +7589,180 @@ pub(in crate::terminal) fn engine_acknowledge_output(
 /// Internal PTY engine entry points used directly by `host::server` (Unix)
 /// and by [`TerminalSessions`] on non-Unix platforms.
 #[cfg_attr(not(unix), allow(unused_imports))]
+pub(in crate::terminal) fn engine_set_session_protected(
+    engine: &Engine,
+    session_id: &str,
+    protected: bool,
+) -> bool {
+    let Some(flag) = engine
+        .lock_sessions()
+        .get(session_id)
+        .map(|s| s.protected.clone())
+    else {
+        return false;
+    };
+    flag.store(protected, Ordering::Release);
+    true
+}
+
+#[cfg(unix)]
+fn elapsed_since_detached_ms(detached_at_ms: u64, now_ms: u64) -> Option<u64> {
+    let started_ms = detached_at_ms.checked_sub(1)?;
+    Some(now_ms.saturating_sub(started_ms))
+}
+
+#[cfg(unix)]
+pub(in crate::terminal) fn engine_has_detached_sessions(engine: &Engine) -> bool {
+    engine
+        .lock_sessions()
+        .values()
+        .any(|s| !s.dead.load(Ordering::Acquire) && s.flow.is_detached())
+}
+
+/// Detached plain-shell sessions that have been both detached and quiet for at
+/// least `ttl` and are not agents, tracked task runs, or protected.
+///
+/// Process inspection (`engine_session_context`) happens afterwards per
+/// candidate outside the session-map lock so the accept loop and PTY readers
+/// never block.
+#[cfg(unix)]
+pub(in crate::terminal) fn engine_idle_reap_candidates(
+    engine: &Engine,
+    ttl: Duration,
+) -> Vec<String> {
+    let ttl_ms = u64::try_from(ttl.as_millis()).unwrap_or(u64::MAX);
+    let now_ms = clock_ms();
+    engine
+        .lock_sessions()
+        .iter()
+        .filter_map(|(id, s)| {
+            if s.dead.load(Ordering::Acquire) || s.closing.load(Ordering::SeqCst) > 0 {
+                return None;
+            }
+            if !s.flow.is_detached() {
+                return None;
+            }
+            if launcher_kind(&s.spawned.shell).is_some()
+                || s.child_launcher.is_some()
+                || s.tracked_run.is_some()
+                || s.protected.load(Ordering::Acquire)
+            {
+                return None;
+            }
+            let detached_for =
+                elapsed_since_detached_ms(s.detached_at_ms.load(Ordering::Acquire), now_ms)?;
+            let quiet_for = now_ms.saturating_sub(s.last_output_ms.load(Ordering::Relaxed));
+            (detached_for >= ttl_ms && quiet_for >= ttl_ms).then(|| id.clone())
+        })
+        .collect()
+}
+
+/// Fail-closed idle plain-shell reap for one candidate session.
+///
+/// Proves `busy == Some(false)` and `jobs == Some(false)` (and no foreground
+/// agent) via [`engine_session_context`], then serializes on the session's
+/// `ring` lock with [`Takeover::hand_to`] so a concurrent `attach` or
+/// `attach_tracked` cancels the reap immediately before any hangup is sent.
+#[cfg(unix)]
+pub(in crate::terminal) fn engine_try_reap_idle_shell(
+    engine: &Engine,
+    session_id: &str,
+    ttl: Duration,
+    on_claimed: impl FnOnce(),
+) -> Result<bool, String> {
+    let ctx = match engine_session_context(engine, session_id) {
+        Ok(ctx) => ctx,
+        Err(_) => return Ok(false),
+    };
+    // Fail closed on every ambiguity: only positively idle shells with no
+    // foreground command, no background/suspended jobs, and no foreground agent.
+    if ctx.busy != Some(false) || ctx.jobs != Some(false) || ctx.agent.is_some() {
+        return Ok(false);
+    }
+
+    let handles = {
+        let guard = engine.lock_sessions();
+        guard.get(session_id).map(|s| {
+            (
+                s.child.clone(),
+                s.master.clone(),
+                s.flow.clone(),
+                s.ring.clone(),
+                s.dead.clone(),
+                s.closing.clone(),
+                s.protected.clone(),
+                s.detached_at_ms.clone(),
+                s.last_output_ms.clone(),
+                launcher_kind(&s.spawned.shell).is_some()
+                    || s.child_launcher.is_some()
+                    || s.tracked_run.is_some(),
+            )
+        })
+    };
+    let Some((
+        child,
+        master,
+        flow,
+        ring,
+        dead,
+        closing,
+        protected,
+        detached_at_ms,
+        last_output_ms,
+        non_shell,
+    )) = handles
+    else {
+        return Ok(false);
+    };
+    if non_shell {
+        return Ok(false);
+    }
+
+    let ttl_ms = u64::try_from(ttl.as_millis()).unwrap_or(u64::MAX);
+    {
+        // Serialized with `Takeover::hand_to` (`attach` / `attach_tracked`) on
+        // the session's ring lock: if a view claimed the session before this
+        // point, `flow.is_detached()` is false and we abort immediately.
+        let _ring = ring
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let now_ms = clock_ms();
+        let detached_for =
+            elapsed_since_detached_ms(detached_at_ms.load(Ordering::Acquire), now_ms);
+        let quiet_for = now_ms.saturating_sub(last_output_ms.load(Ordering::Relaxed));
+        if dead.load(Ordering::Acquire)
+            || closing.load(Ordering::SeqCst) > 0
+            || !flow.is_detached()
+            || protected.load(Ordering::Acquire)
+            || detached_for.is_none_or(|ms| ms < ttl_ms)
+            || quiet_for < ttl_ms
+        {
+            return Ok(false);
+        }
+        dead.store(true, Ordering::SeqCst);
+        on_claimed();
+    }
+
+    log::info!(
+        target: "terminal",
+        "reaping detached idle plain shell '{session_id}' after {:?} TTL",
+        ttl
+    );
+    terminate_pty_child(&child, &master, &closing)?;
+    flow.stop();
+    let deadline = Instant::now() + Duration::from_secs(2);
+    loop {
+        if !engine.lock_sessions().contains_key(session_id) {
+            break;
+        }
+        if Instant::now() >= deadline {
+            return Err("Idle-reaped terminal process has not finished cleanup".into());
+        }
+        thread::sleep(Duration::from_millis(10));
+    }
+    Ok(true)
+}
+
 pub(in crate::terminal) mod engine {
     #[cfg(any(not(unix), test))]
     pub(in crate::terminal) use super::engine_start_session as start_session;
@@ -7545,12 +7777,16 @@ pub(in crate::terminal) mod engine {
         engine_session_listening_ports as session_listening_ports,
         engine_session_listening_ports_batch as session_listening_ports_batch,
         engine_set_background_sessions as set_background_sessions,
+        engine_set_session_protected as set_session_protected,
         engine_shutdown_sessions as shutdown_sessions, MasterHold,
     };
     #[cfg(unix)]
     pub(in crate::terminal) use super::{
+        engine_has_detached_sessions as has_detached_sessions,
         engine_hosted_session_snapshot as hosted_session_snapshot,
+        engine_idle_reap_candidates as idle_reap_candidates,
         engine_session_telemetry as session_telemetry, engine_start_unobserved as start_unobserved,
+        engine_try_reap_idle_shell as try_reap_idle_shell,
         engine_write_pty_bytes as write_pty_bytes,
     };
 }

@@ -860,6 +860,7 @@ pub async fn cmd_terminal_set_title(
                         .into(),
                 );
             }
+            state.sync_session_protected(&session_id, protected);
             if title.is_none() {
                 return Ok(flag_changed);
             }

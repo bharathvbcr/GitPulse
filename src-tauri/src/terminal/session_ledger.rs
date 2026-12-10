@@ -760,6 +760,29 @@ impl SessionLedger {
         self.brief(terminal_id).is_some_and(|brief| brief.protected)
     }
 
+    /// Terminal IDs of all live, unwithdrawn rows currently marked protected.
+    pub fn protected_terminal_ids(&self) -> Vec<String> {
+        let guard = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut seen = std::collections::HashSet::new();
+        let mut ids = Vec::new();
+        for entry in guard.entries.iter().rev() {
+            let Entry::Valid(row) = entry else { continue };
+            let Some(tid) = row.terminal_id.as_deref() else {
+                continue;
+            };
+            if !seen.insert(tid.to_owned()) {
+                continue;
+            }
+            if row.protected && !row.withdrawn && row.end_state == SessionEndState::Running {
+                ids.push(tid.to_owned());
+            }
+        }
+        ids
+    }
+
     /// Sets or clears the protected flag on the newest row for `terminal_id`.
     /// Returns whether the flag changed (false for an unknown session).
     pub fn set_protected(&self, terminal_id: &str, protected: bool) -> bool {
