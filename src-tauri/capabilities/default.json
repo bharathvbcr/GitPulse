@@ -399,6 +399,7 @@
     "allow-cmd-terminal-legacy-kill",
     "allow-cmd-terminal-legacy-transcript",
     "allow-cmd-terminal-listening-ports",
+    "allow-cmd-terminal-listening-ports-batch",
     "allow-cmd-terminal-local-hostnames",
     "allow-cmd-terminal-policy-preview",
     "allow-cmd-terminal-read-agent-artifact",

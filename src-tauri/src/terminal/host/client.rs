@@ -1134,6 +1134,36 @@ impl HostClient {
         )
     }
 
+    /// Reads live loopback TCP `LISTEN` ports for multiple sessions in one RPC
+    /// round trip, falling back cleanly to per-session `Request::ListeningPorts`
+    /// on protocol-6 hosts that do not implement `Request::ListeningPortsBatch`.
+    pub fn listening_ports_batch(
+        &self,
+        sessions: &[String],
+    ) -> Result<std::collections::HashMap<String, Vec<u16>>, String> {
+        if sessions.is_empty() {
+            return Ok(std::collections::HashMap::new());
+        }
+        match self.call::<std::collections::HashMap<String, Vec<u16>>>(
+            Request::ListeningPortsBatch {
+                sessions: sessions.to_vec(),
+            },
+            CALL_DEADLINE,
+        ) {
+            Ok(ports_by_session) => Ok(ports_by_session),
+            Err(_) => {
+                let mut fallback = std::collections::HashMap::with_capacity(sessions.len());
+                for session in sessions {
+                    if fallback.contains_key(session) {
+                        continue;
+                    }
+                    fallback.insert(session.clone(), self.listening_ports(session)?);
+                }
+                Ok(fallback)
+            }
+        }
+    }
+
     /// Reads `session`'s authoritative OSC 7 / 133 / 7501 + loopback telemetry
     /// from `gitpulse-ptyd`'s `SessionWatcher`.
     pub fn telemetry(

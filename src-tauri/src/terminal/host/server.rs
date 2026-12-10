@@ -501,6 +501,9 @@ impl Host {
             Request::ListeningPorts { session } => {
                 json(engine::session_listening_ports(&self.engine, &session)?)
             }
+            Request::ListeningPortsBatch { sessions } => json(
+                engine::session_listening_ports_batch(&self.engine, &sessions)?,
+            ),
             Request::Receipts => json(self.receipts.pending()),
             Request::Forget { session } => json(self.receipts.forget(&session)?),
             Request::Transcript {
