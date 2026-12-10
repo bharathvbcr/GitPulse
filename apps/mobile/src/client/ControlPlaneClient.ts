@@ -393,14 +393,12 @@ export class ControlPlaneClient {
   }
 
   async revokeDevice(deviceId: string): Promise<void> {
-    if (this.options.transport.revokeDevice) {
-      await this.options.transport.revokeDevice(deviceId);
-    } else {
-      this.sendControlFrame({
-        type: "device_revoke_req",
-        device_id: deviceId,
-      });
+    if (!this.options.transport.revokeDevice) {
+      throw new Error(
+        "Fail-closed: Transport does not implement authenticated DELETE /v1/devices/{id} revocation.",
+      );
     }
+    await this.options.transport.revokeDevice(deviceId);
     this.setState({
       pairedDevices: this.state.pairedDevices.map((d) =>
         d.device_id === deviceId ? { ...d, revoked: true } : d,

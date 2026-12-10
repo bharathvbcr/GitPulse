@@ -433,16 +433,20 @@ describe("C1: Fail-closed Noise IK E2EE + Ed25519 signing + HTTPS/WSS enforcemen
     expect(client.getState().connectionState).toBe("connecting");
 
     const initFrame = JSON.parse(rawSent[0]!) as Record<string, unknown>;
-    expect(initFrame.type).toBe("noise_ik_init");
+    expect(initFrame.v).toBe(1);
+    expect(initFrame.class).toBe("control");
+    expect(initFrame.seq).toBe(0);
     expect(initFrame.stream_id).toBe("mac-studio-1:7");
-    expect(initFrame.handshake_init_b64).toBe("noiseInitPayload==");
+    expect(initFrame.from_device).toBe("ios-dev-42");
+    expect(initFrame.to_devices).toEqual(["mac-studio-1"]);
+    expect(initFrame.ciphertext_b64).toBe("noiseInitPayload==");
 
     // Queued send before handshake completion must NOT emit plaintext JSON
     client.requestInboxSnapshot();
     await new Promise((r) => setTimeout(r, 10));
     expect(rawSent).toHaveLength(1);
 
-    // Complete Noise IK handshake
+    // Legacy custom noise_ik_resp must be rejected (only GPTF v1 OuterFrame is accepted)
     rawSocket!.onmessage?.({
       data: JSON.stringify({
         type: "noise_ik_resp",
@@ -450,10 +454,27 @@ describe("C1: Fail-closed Noise IK E2EE + Ed25519 signing + HTTPS/WSS enforcemen
         handshake_resp_b64: "noiseRespMsg2==",
       }),
     });
+    await new Promise((r) => setTimeout(r, 10));
+    expect(client.getState().connectionState).toBe("connecting");
+
+    // Complete Noise IK handshake via GPTF v1 OuterFrame (class: "control", seq: 0)
+    rawSocket!.onmessage?.({
+      data: JSON.stringify({
+        v: 1,
+        frame_id: "mac-studio-1:7:hs2",
+        stream_id: "mac-studio-1:7",
+        seq: 0,
+        from_device: "mac-studio-1",
+        to_devices: ["ios-dev-42"],
+        ttl_sec: 30,
+        class: "control",
+        ciphertext_b64: "noiseRespMsg2==",
+      }),
+    });
     await new Promise((r) => setTimeout(r, 20));
     expect(tunnelCalls).toContain("complete:noise-sess-99:noiseRespMsg2==");
     expect(client.getState().connectionState).toBe("connected");
-    // Outbound frames are strictly encrypted GPTF v1 OuterFrames (never raw JSON)
+    // Outbound frames are strictly encrypted GPTF v1 OuterFrames carrying canonical wire.rs payloads
     expect(rawSent.length).toBeGreaterThanOrEqual(2);
     for (const wireFrameRaw of rawSent.slice(1)) {
       expect(wireFrameRaw).not.toContain("snapshot_resync_req");
@@ -461,14 +482,18 @@ describe("C1: Fail-closed Noise IK E2EE + Ed25519 signing + HTTPS/WSS enforcemen
       expect(outer.v).toBe(1);
       expect(outer.stream_id).toBe("mac-studio-1:7");
       expect(String(outer.ciphertext_b64)).toMatch(/^enc\(/);
+      const innerB64 = String(outer.ciphertext_b64).replace(/^enc\(/, "").replace(/\)$/, "");
+      const inner = JSON.parse(base64ToUtf8(innerB64)) as Record<string, unknown>;
+      expect(inner.type).toBe("snapshot_resync_req");
+      expect(typeof inner.request_id).toBe("string");
+      expect(inner.after_epoch).toBeUndefined();
+      expect(inner.after_seq).toBeUndefined();
     }
 
     // Plaintext inbound control event must be rejected (never applied to state)
     rawSocket!.onmessage?.({
       data: JSON.stringify({
         type: "approval_created",
-        host_epoch: 7,
-        seq: 1,
         ticket: makeTicket("forged-plaintext"),
       }),
     });
@@ -478,8 +503,6 @@ describe("C1: Fail-closed Noise IK E2EE + Ed25519 signing + HTTPS/WSS enforcemen
     // Encrypted OuterFrame with mismatched stream_id must also be rejected
     const badStreamPlain = JSON.stringify({
       type: "approval_created",
-      host_epoch: 7,
-      seq: 1,
       ticket: makeTicket("wrong-stream"),
     });
     rawSocket!.onmessage?.({
@@ -498,11 +521,10 @@ describe("C1: Fail-closed Noise IK E2EE + Ed25519 signing + HTTPS/WSS enforcemen
     await new Promise((r) => setTimeout(r, 10));
     expect(client.getState().openTickets).toHaveLength(0);
 
-    // Valid encrypted OuterFrame decrypts & updates state
+    // Valid encrypted OuterFrame carrying canonical wire.rs approval_created decrypts,
+    // translates (attaching verified OuterFrame epoch/seq), and updates state
     const validPlain = JSON.stringify({
       type: "approval_created",
-      host_epoch: 7,
-      seq: 2,
       ticket: makeTicket("tkt-e2ee-ok"),
     });
     rawSocket!.onmessage?.({
@@ -520,6 +542,8 @@ describe("C1: Fail-closed Noise IK E2EE + Ed25519 signing + HTTPS/WSS enforcemen
     });
     await new Promise((r) => setTimeout(r, 15));
     expect(client.getState().openTickets.map((t) => t.ticket_id)).toEqual(["tkt-e2ee-ok"]);
+    expect(client.getState().hostEpoch).toBe(7);
+    expect(client.getState().lastSeq).toBe(2);
     expect(base64ToUtf8("dGVzdA==")).toBe("test");
   });
 
