@@ -747,7 +747,7 @@ pub(crate) fn build_container_spawn_spec(
     } else {
         SandboxOwner::OciContainer
     };
-    let limits = crate::sysload::container_lane_memory_budget(&policy.limits, 1);
+    let limits = policy.limits.sanitized();
     let norm_provider = provider
         .map(str::trim)
         .filter(|s| !s.is_empty())
@@ -4510,5 +4510,23 @@ mod hook_launch_tests {
             .unwrap();
             assert!(grok_spec.unwrap().owner.is_waylode_os_sandbox());
         }
+    }
+
+    #[test]
+    fn build_container_spawn_spec_forwards_sanitized_policy_limits() {
+        let dir = tempfile::tempdir().unwrap();
+        let policy = crate::isolation::policy::IsolationPolicy {
+            posture: crate::isolation::policy::IsolationPosture::Container,
+            limits: crate::isolation::policy::ResourceLimits {
+                memory_mib: 65536,
+                cpus: 16,
+                pids_limit: 1024,
+            },
+            ..Default::default()
+        };
+        let spec = super::build_container_spawn_spec(Some("claude"), dir.path(), &policy);
+        // Must forward sanitized policy limits verbatim so the terminal engine performs
+        // committed-pool admission budgeting once at launch time.
+        assert_eq!(spec.limits, policy.limits.sanitized());
     }
 }
