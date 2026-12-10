@@ -88,10 +88,16 @@
 //! and both say so in the log rather than being assumed: [`containment`]
 //! counts the children that could not be put in a job.
 //!
-//! Not held by a job: PTY children. `portable-pty` builds its own process
-//! attributes, so a terminal's tree relies on pseudoconsole teardown (the
-//! owner's ConPTY handles close with it, and console-attached clients end). A
-//! descendant that detached from that console survives a crash of the owner.
+//! Held by a stricter job: PTY children. On Windows, terminal sessions launch
+//! through the native ConPTY backend (`terminal::win_conpty`) using
+//! `CreateProcessW` with `EXTENDED_STARTUPINFO_PRESENT | CREATE_SUSPENDED`
+//! under [`with_inheritance_lock`]. Before `ResumeThread` runs,
+//! [`adopt_suspended_pty`] assigns the suspended shell process handle to a
+//! kill-on-close Job Object configured without `JOB_OBJECT_LIMIT_BREAKAWAY_OK`,
+//! so console-attached and detached descendants alike stay contained across
+//! session close and owner crashes, with zero race window at startup. As with
+//! [`spawn`], containment results are recorded in [`containment`] and fail open
+//! if an outer job forbids nesting.
 //!
 //! Both seams, [`spawn`] and [`LockedSpawn`], also start a console child of a
 //! process that has no console (the release app) with `CREATE_NO_WINDOW`, so
@@ -847,6 +853,88 @@ impl LockedSpawn for Command {
     fn status_locked(&mut self) -> io::Result<std::process::ExitStatus> {
         self.spawn_locked()?.wait()
     }
+}
+
+/// A Windows Job Object holding a PTY session's process tree (shell,
+/// console-attached descendants, and detached descendants).
+///
+/// Configured with `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE` and without
+/// `JOB_OBJECT_LIMIT_BREAKAWAY_OK` so detached descendants cannot escape
+/// containment. Dropping the last clone closes the handle, which ends every
+/// remaining process in the job; [`Self::terminate`] terminates them
+/// explicitly via `TerminateJobObject`.
+#[cfg(windows)]
+#[derive(Clone, Debug)]
+pub struct PtyJob(sys::PtyJobHandle);
+
+#[cfg(windows)]
+impl PtyJob {
+    /// Whether this PTY session is held by a live Job Object. `false` when an
+    /// outer job blocked nesting (fail-open) or after [`Self::terminate`] has
+    /// already closed the job.
+    pub fn is_contained(&self) -> bool {
+        self.0.is_contained()
+    }
+
+    /// Number of active processes currently assigned to this job, or `0` when
+    /// no job handle is held.
+    pub fn active_process_count(&self) -> io::Result<u32> {
+        self.0.active_process_count()
+    }
+
+    /// Whether any process is still active in this job.
+    pub fn has_active_processes(&self) -> io::Result<bool> {
+        Ok(self.active_process_count()? > 0)
+    }
+
+    /// Terminates every remaining process in the job via `TerminateJobObject`
+    /// and closes the job handle. Idempotent once terminated.
+    pub fn terminate(&self, exit_code: u32) -> io::Result<()> {
+        self.0.terminate(exit_code)
+    }
+}
+
+/// Assigns a suspended Windows PTY shell process handle to a kill-on-close Job
+/// Object (without `JOB_OBJECT_LIMIT_BREAKAWAY_OK`) and then resumes its main
+/// thread.
+///
+/// Matches the suspended-adopt pattern of [`spawn`]:
+/// * Containment fails open if an outer job forbids nesting and records the
+///   outcome in `LEDGER` ([`containment`]).
+/// * `ResumeThread` fails closed: if resuming fails, the suspended process is
+///   terminated and reaped immediately before returning an error.
+///
+/// # Safety
+///
+/// `process` and `thread` must be valid, live Windows process and main-thread
+/// handles for a child created with `CREATE_SUSPENDED`, owned by the caller
+/// for the duration of this call.
+#[cfg(windows)]
+pub unsafe fn adopt_suspended_pty(
+    process: windows_sys::Win32::Foundation::HANDLE,
+    thread: windows_sys::Win32::Foundation::HANDLE,
+    label: &str,
+) -> io::Result<PtyJob> {
+    // SAFETY: caller upholds that `process` and `thread` are valid, live
+    // handles to a suspended child process and its main thread.
+    unsafe { sys::adopt_suspended_pty(process, thread, label) }.map(PtyJob)
+}
+
+/// Terminates a live Windows process handle through procguard's guarded seam.
+///
+/// If the process has already exited, returns `Ok(())`.
+///
+/// # Safety
+///
+/// `process` must be a valid, live Windows process handle with
+/// `PROCESS_TERMINATE` and `PROCESS_SYNCHRONIZE` access.
+#[cfg(windows)]
+pub unsafe fn terminate_process_handle(
+    process: windows_sys::Win32::Foundation::HANDLE,
+    exit_code: u32,
+) -> io::Result<()> {
+    // SAFETY: caller upholds that `process` is a valid, live process handle.
+    unsafe { sys::terminate_process_handle(process, exit_code) }
 }
 
 /// Runs `program` with inherited stdio under the inheritance lock and returns
@@ -2561,18 +2649,22 @@ mod sys {
     use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
     use std::sync::{Condvar, Mutex, PoisonError};
     use std::time::Duration;
-    use windows_sys::Win32::Foundation::{CloseHandle, ERROR_ACCESS_DENIED, HANDLE, STILL_ACTIVE};
+    use windows_sys::Win32::Foundation::{
+        CloseHandle, ERROR_ACCESS_DENIED, HANDLE, STILL_ACTIVE, WAIT_OBJECT_0,
+    };
     use windows_sys::Win32::System::Console::{GetConsoleProcessList, SetConsoleCtrlHandler};
     use windows_sys::Win32::System::JobObjects::{
         AssignProcessToJobObject, CreateJobObjectW, IsProcessInJob,
-        JobObjectExtendedLimitInformation, QueryInformationJobObject, SetInformationJobObject,
-        JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JOB_OBJECT_LIMIT_BREAKAWAY_OK,
-        JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE, JOB_OBJECT_LIMIT_SILENT_BREAKAWAY_OK,
+        JobObjectBasicAccountingInformation, JobObjectExtendedLimitInformation,
+        QueryInformationJobObject, SetInformationJobObject, TerminateJobObject,
+        JOBOBJECT_BASIC_ACCOUNTING_INFORMATION, JOBOBJECT_EXTENDED_LIMIT_INFORMATION,
+        JOB_OBJECT_LIMIT_BREAKAWAY_OK, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
+        JOB_OBJECT_LIMIT_SILENT_BREAKAWAY_OK,
     };
     use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
     use windows_sys::Win32::System::Threading::{
-        GetCurrentProcess, GetExitCodeProcess, ResumeThread, CREATE_BREAKAWAY_FROM_JOB,
-        CREATE_SUSPENDED,
+        GetCurrentProcess, GetExitCodeProcess, ResumeThread, TerminateProcess, WaitForSingleObject,
+        CREATE_BREAKAWAY_FROM_JOB, CREATE_SUSPENDED, INFINITE,
     };
 
     /// `taskkill` without `/F` sends WM_CLOSE, which a console `git` never
@@ -2600,6 +2692,19 @@ mod sys {
         /// analogue of `setsid` on Unix. Never `SILENT_BREAKAWAY_OK`, which
         /// would hold the direct child and nothing it starts.
         fn new() -> io::Result<Job> {
+            Self::new_with_limits(
+                JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE | JOB_OBJECT_LIMIT_BREAKAWAY_OK,
+            )
+        }
+
+        /// An unnamed job nobody inherits, that kills on close and forbids
+        /// breakaway (`JOB_OBJECT_LIMIT_BREAKAWAY_OK` omitted), so detached
+        /// terminal descendants remain contained for the session's lifetime.
+        fn new_without_breakaway() -> io::Result<Job> {
+            Self::new_with_limits(JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE)
+        }
+
+        fn new_with_limits(flags: u32) -> io::Result<Job> {
             // SAFETY: null attributes and name ask for an unnamed job with
             // default security and a handle children do not inherit.
             let handle = unsafe { CreateJobObjectW(std::ptr::null(), std::ptr::null()) };
@@ -2611,8 +2716,45 @@ mod sys {
                 ));
             }
             let job = Job(handle);
-            job.set_limits(JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE | JOB_OBJECT_LIMIT_BREAKAWAY_OK)?;
+            job.set_limits(flags)?;
             Ok(job)
+        }
+
+        fn active_process_count(&self) -> io::Result<u32> {
+            // SAFETY: all-zero is a valid value of this plain-data struct.
+            let mut info: JOBOBJECT_BASIC_ACCOUNTING_INFORMATION = unsafe { std::mem::zeroed() };
+            // SAFETY: `self.0` is a live job handle owned by `self`, `info` is
+            // live, and its exact byte size is passed.
+            let ok = unsafe {
+                QueryInformationJobObject(
+                    self.0,
+                    JobObjectBasicAccountingInformation,
+                    std::ptr::addr_of_mut!(info).cast(),
+                    std::mem::size_of::<JOBOBJECT_BASIC_ACCOUNTING_INFORMATION>() as u32,
+                    std::ptr::null_mut(),
+                )
+            };
+            if ok == 0 {
+                let error = io::Error::last_os_error();
+                return Err(io::Error::new(
+                    error.kind(),
+                    format!("QueryInformationJobObject: {error}"),
+                ));
+            }
+            Ok(info.ActiveProcesses)
+        }
+
+        fn terminate(&self, exit_code: u32) -> io::Result<()> {
+            // SAFETY: `self.0` is a live job handle owned by `self`.
+            let ok = unsafe { TerminateJobObject(self.0, exit_code) };
+            if ok == 0 {
+                let error = io::Error::last_os_error();
+                return Err(io::Error::new(
+                    error.kind(),
+                    format!("TerminateJobObject: {error}"),
+                ));
+            }
+            Ok(())
         }
 
         fn set_limits(&self, flags: u32) -> io::Result<()> {
@@ -2683,6 +2825,48 @@ mod sys {
         /// A kill path: the close takes the whole tree.
         pub(super) fn kill(&self) {
             drop(super::lock(&self.0).take());
+        }
+    }
+
+    /// Shared handle to a PTY session's strict kill-on-close Job Object.
+    #[derive(Clone)]
+    pub(super) struct PtyJobHandle(std::sync::Arc<Mutex<Option<Job>>>);
+
+    impl std::fmt::Debug for PtyJobHandle {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.debug_struct("PtyJobHandle")
+                .field("contained", &self.is_contained())
+                .finish()
+        }
+    }
+
+    impl PtyJobHandle {
+        fn holding(job: Option<Job>) -> Self {
+            Self(std::sync::Arc::new(Mutex::new(job)))
+        }
+
+        pub(super) fn is_contained(&self) -> bool {
+            super::lock(&self.0).is_some()
+        }
+
+        pub(super) fn active_process_count(&self) -> io::Result<u32> {
+            let guard = super::lock(&self.0);
+            match guard.as_ref() {
+                Some(job) => job.active_process_count(),
+                None => Ok(0),
+            }
+        }
+
+        pub(super) fn terminate(&self, exit_code: u32) -> io::Result<()> {
+            let job = super::lock(&self.0).take();
+            match job {
+                Some(job) => {
+                    let result = job.terminate(exit_code);
+                    drop(job);
+                    result
+                }
+                None => Ok(()),
+            }
         }
     }
 
@@ -2804,12 +2988,21 @@ mod sys {
         Failed(String),
     }
 
-    /// Makes a job and puts the (suspended) child in it.
-    fn contain(child: &Child) -> Result<Job, NotContained> {
-        let job = Job::new().map_err(|error| NotContained::Failed(error.to_string()))?;
-        let process: HANDLE = child.as_raw_handle();
-        // SAFETY: both handles are live: the job was just made, and `child`
-        // owns its process handle.
+    /// Makes a job and puts the (suspended) process handle in it.
+    ///
+    /// # Safety
+    ///
+    /// `process` must be a valid, live Windows process handle owned by the
+    /// caller for the duration of this call.
+    unsafe fn contain_handle(process: HANDLE, allow_breakaway: bool) -> Result<Job, NotContained> {
+        let job = if allow_breakaway {
+            Job::new()
+        } else {
+            Job::new_without_breakaway()
+        }
+        .map_err(|error| NotContained::Failed(error.to_string()))?;
+        // SAFETY: both handles are live: `job` was just created and `process`
+        // is guaranteed live by the caller.
         if unsafe { AssignProcessToJobObject(job.0, process) } != 0 {
             return Ok(job);
         }
@@ -2828,6 +3021,87 @@ mod sys {
             "AssignProcessToJobObject: {error} (this process is probably inside a job that \
              does not allow nesting)"
         )))
+    }
+
+    /// Makes a job and puts the (suspended) child in it.
+    fn contain(child: &Child) -> Result<Job, NotContained> {
+        let process: HANDLE = child.as_raw_handle();
+        // SAFETY: `child` owns its live process handle for this call.
+        unsafe { contain_handle(process, true) }
+    }
+
+    /// Assigns a suspended PTY shell process handle to a kill-on-close Job
+    /// Object (without breakaway) and then resumes its main thread.
+    ///
+    /// # Safety
+    ///
+    /// `process` and `thread` must be valid, live handles for a child started
+    /// with `CREATE_SUSPENDED`.
+    pub(super) unsafe fn adopt_suspended_pty(
+        process: HANDLE,
+        thread: HANDLE,
+        label: &str,
+    ) -> io::Result<PtyJobHandle> {
+        // SAFETY: caller upholds that `process` is a valid, live handle.
+        let job = match unsafe { contain_handle(process, false) } {
+            Ok(job) => {
+                LEDGER.note_contained(label);
+                Some(job)
+            }
+            Err(NotContained::ChildGone(why)) => {
+                log::debug!(target: "procguard", "{label} is in no job: {why}");
+                None
+            }
+            Err(NotContained::Failed(why)) => {
+                LEDGER.note_uncontained(label, &why);
+                None
+            }
+        };
+        // SAFETY: caller upholds that `thread` is the live main thread handle
+        // of the suspended child process.
+        if unsafe { ResumeThread(thread) } == u32::MAX {
+            let error = io::Error::last_os_error();
+            // Terminate and reap immediately so a suspended child is never
+            // leaked on resume failure, matching `adopt`.
+            // SAFETY: `process` is live and owned by the caller.
+            let _ = unsafe { TerminateProcess(process, 1) };
+            drop(job);
+            // SAFETY: `process` is live; wait for termination to complete.
+            let _ = unsafe { WaitForSingleObject(process, INFINITE) };
+            return Err(io::Error::new(
+                error.kind(),
+                format!("{label} was started suspended and could not be resumed: {error}"),
+            ));
+        }
+        Ok(PtyJobHandle::holding(job))
+    }
+
+    /// Terminates a live Windows process handle, treating an already-exited
+    /// process as `Ok(())`.
+    ///
+    /// # Safety
+    ///
+    /// `process` must be a valid, live Windows process handle with
+    /// `PROCESS_TERMINATE` and `PROCESS_SYNCHRONIZE` access.
+    pub(super) unsafe fn terminate_process_handle(
+        process: HANDLE,
+        exit_code: u32,
+    ) -> io::Result<()> {
+        // SAFETY: `process` is live; polling with timeout 0 does not block.
+        if unsafe { WaitForSingleObject(process, 0) } == WAIT_OBJECT_0 {
+            return Ok(());
+        }
+        // SAFETY: `process` is a live process handle owned by the caller.
+        if unsafe { TerminateProcess(process, exit_code) } != 0 {
+            return Ok(());
+        }
+        let error = io::Error::last_os_error();
+        // If the process exited concurrently, treat that as success.
+        // SAFETY: `process` is live; polling with timeout 0 does not block.
+        if unsafe { WaitForSingleObject(process, 0) } == WAIT_OBJECT_0 {
+            return Ok(());
+        }
+        Err(error)
     }
 
     /// Puts an owned child in a job of its own and lets it run. Fails open on
