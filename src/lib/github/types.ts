@@ -55,6 +55,59 @@ export interface WorkflowRunInfo {
   event: string;
 }
 
+/** Pagination metadata attached to paginated forge/GitHub section payloads. */
+export interface PageMeta {
+  page: number;
+  per_page: number;
+  total_count?: number;
+  total_pages?: number;
+}
+
+/** Paginated pull requests payload returned by `cmd_github_prs_page`. */
+export interface GitHubPrsPage {
+  available: boolean;
+  cli_present: boolean;
+  owner: string;
+  repo: string;
+  pull_requests: PullRequestInfo[];
+  truncated: boolean;
+  page?: number;
+  per_page?: number;
+  total_count?: number;
+  total_pages?: number;
+  error: string | null;
+}
+
+/** Paginated issues payload returned by `cmd_github_issues_page`. */
+export interface GitHubIssuesPage {
+  available: boolean;
+  cli_present: boolean;
+  owner: string;
+  repo: string;
+  issues: IssueInfo[];
+  truncated: boolean;
+  page?: number;
+  per_page?: number;
+  total_count?: number;
+  total_pages?: number;
+  error: string | null;
+}
+
+/** Paginated releases payload returned by `cmd_github_releases_page`. */
+export interface GitHubReleasesPage {
+  available: boolean;
+  cli_present: boolean;
+  owner: string;
+  repo: string;
+  releases: ReleaseInfo[];
+  truncated: boolean;
+  page?: number;
+  per_page?: number;
+  total_count?: number;
+  total_pages?: number;
+  error: string | null;
+}
+
 /**
  * Wire shape of `cmd_github_runs` — the narrow listing behind the live poll.
  *
@@ -70,6 +123,10 @@ export interface GitHubRunsReport {
   repo: string;
   runs: WorkflowRunInfo[];
   truncated: boolean;
+  page?: number;
+  per_page?: number;
+  total_count?: number;
+  total_pages?: number;
   error: string | null;
   /**
    * Runs that finished red (`outcome: "failed"`) since the previous look at
@@ -96,6 +153,10 @@ export interface WorkflowsReport {
   cli_present: boolean;
   workflows: WorkflowInfo[];
   truncated: boolean;
+  page?: number;
+  per_page?: number;
+  total_count?: number;
+  total_pages?: number;
   error: string | null;
 }
 
@@ -169,12 +230,14 @@ export interface GitHubContextBase {
   workflow_runs: WorkflowRunInfo[];
   releases: ReleaseInfo[];
   releases_truncated?: boolean;
+  releases_pagination?: PageMeta;
   releases_error?: string | null;
   error?: string | null;
   /** Set when the workflow-run listing could not run or be parsed. */
   runs_error?: string | null;
   /** True when more workflow runs exist than the display cap kept. */
   runs_truncated?: boolean;
+  runs_pagination?: PageMeta;
   /**
    * Section-level degradations that did not fail the whole context (e.g. a
    * PR-listing parse failure). Empty while everything fetched cleanly.
@@ -256,10 +319,12 @@ export interface GitHubContext extends GitHubContextBase {
   pull_requests: PullRequestInfo[];
   /** True when more open PRs exist than the display cap kept. */
   prs_truncated?: boolean;
+  prs_pagination?: PageMeta;
   /** Set when the pull-request listing could not run or be parsed. */
   prs_error?: string | null;
   issues: IssueInfo[];
   /** True when more open issues exist than the display cap kept. */
   issues_truncated: boolean;
+  issues_pagination?: PageMeta;
   issues_error?: string | null;
 }

@@ -45,6 +45,16 @@ export interface WorkbenchImportedTask {
   outbox_seed: WorkbenchOutboxSeed;
 }
 
+/** Paginated result returned by `cmd_tracker_import_linear` / `cmd_tracker_import_jira`. */
+export interface TrackerImportPage {
+  items: WorkbenchImportedTask[];
+  page: number;
+  per_page: number;
+  total_count: number | null;
+  total_pages: number | null;
+  has_next_page: boolean;
+}
+
 export function forgeKindLabel(kind: ForgeKind): string {
   switch (kind) {
     case "git_lab":
@@ -65,8 +75,15 @@ export function discoverForgeRemote(repoPath: string): Promise<ForgeRepoRef | nu
   return invoke<ForgeRepoRef | null>("cmd_forge_discover", { repoPath });
 }
 
-export function loadForgeContext(repo: ForgeRepoRef): Promise<GitHubContext> {
-  return invoke<GitHubContext>("cmd_forge_load_context", { repo });
+export function loadForgeContext(
+  repo: ForgeRepoRef,
+  options?: { page?: number; perPage?: number },
+): Promise<GitHubContext> {
+  return invoke<GitHubContext>("cmd_forge_load_context", {
+    repo,
+    ...(options?.page !== undefined ? { page: options.page } : {}),
+    ...(options?.perPage !== undefined ? { perPage: options.perPage } : {}),
+  });
 }
 
 export function postForgeNote(
@@ -83,11 +100,15 @@ export function postForgeNote(
 
 export function importLinearIssues(
   teamKey: string | null | undefined,
-  limit = 20,
-): Promise<WorkbenchImportedTask[]> {
-  return invoke<WorkbenchImportedTask[]>("cmd_tracker_import_linear", {
+  limit = 50,
+  page?: number,
+  perPage?: number,
+): Promise<TrackerImportPage> {
+  return invoke<TrackerImportPage>("cmd_tracker_import_linear", {
     teamKey: teamKey?.trim() ? teamKey.trim() : null,
     limit,
+    ...(page !== undefined ? { page } : {}),
+    ...(perPage !== undefined ? { perPage } : {}),
   });
 }
 
@@ -96,12 +117,16 @@ export function importJiraIssues(params: {
   jql: string;
   email?: string | null;
   limit?: number;
-}): Promise<WorkbenchImportedTask[]> {
-  return invoke<WorkbenchImportedTask[]>("cmd_tracker_import_jira", {
+  page?: number;
+  perPage?: number;
+}): Promise<TrackerImportPage> {
+  return invoke<TrackerImportPage>("cmd_tracker_import_jira", {
     siteBaseUrl: params.siteBaseUrl.trim(),
     jql: params.jql.trim(),
     email: params.email?.trim() ? params.email.trim() : null,
-    limit: params.limit ?? 20,
+    limit: params.limit ?? params.perPage ?? 50,
+    ...(params.page !== undefined ? { page: params.page } : {}),
+    ...(params.perPage !== undefined ? { perPage: params.perPage } : {}),
   });
 }
 

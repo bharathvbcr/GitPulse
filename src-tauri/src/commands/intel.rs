@@ -567,8 +567,15 @@ pub async fn cmd_forge_discover(
 #[tauri::command(async)]
 pub async fn cmd_forge_load_context(
     repo: crate::github::forge::ForgeRepoRef,
+    page: Option<u32>,
+    per_page: Option<u32>,
 ) -> Result<crate::github::GitHubContext, IpcError> {
-    off_thread(move || Ok(crate::github::forge::load_non_github_forge_context(&repo))).await
+    off_thread(move || {
+        Ok(crate::github::forge::load_non_github_forge_context_page(
+            &repo, page, per_page,
+        ))
+    })
+    .await
 }
 
 /// Post a note/comment on a GitLab MR or Bitbucket PR.
@@ -597,10 +604,20 @@ pub async fn cmd_forge_post_note(
 #[tauri::command(async)]
 pub async fn cmd_tracker_import_linear(
     team_key: Option<String>,
-    limit: usize,
-) -> Result<Vec<crate::github::forge::trackers::WorkbenchImportedTask>, IpcError> {
+    limit: Option<usize>,
+    page: Option<u32>,
+    per_page: Option<u32>,
+) -> Result<crate::github::forge::trackers::TrackerImportPage, IpcError> {
     off_thread(move || {
-        crate::github::forge::trackers::fetch_linear_issues(team_key.as_deref(), limit)
+        let resolved_page = page.unwrap_or(1);
+        let resolved_per_page = per_page
+            .or_else(|| limit.map(|l| l.min(u32::MAX as usize) as u32))
+            .unwrap_or(crate::github::DEFAULT_PER_PAGE);
+        crate::github::forge::trackers::fetch_linear_issues_page(
+            team_key.as_deref(),
+            resolved_page,
+            resolved_per_page,
+        )
     })
     .await
 }
@@ -611,14 +628,21 @@ pub async fn cmd_tracker_import_jira(
     site_base_url: String,
     jql: String,
     email: Option<String>,
-    limit: usize,
-) -> Result<Vec<crate::github::forge::trackers::WorkbenchImportedTask>, IpcError> {
+    limit: Option<usize>,
+    page: Option<u32>,
+    per_page: Option<u32>,
+) -> Result<crate::github::forge::trackers::TrackerImportPage, IpcError> {
     off_thread(move || {
-        crate::github::forge::trackers::fetch_jira_issues(
+        let resolved_page = page.unwrap_or(1);
+        let resolved_per_page = per_page
+            .or_else(|| limit.map(|l| l.min(u32::MAX as usize) as u32))
+            .unwrap_or(crate::github::DEFAULT_PER_PAGE);
+        crate::github::forge::trackers::fetch_jira_issues_page(
             &site_base_url,
             &jql,
             email.as_deref(),
-            limit,
+            resolved_page,
+            resolved_per_page,
         )
     })
     .await

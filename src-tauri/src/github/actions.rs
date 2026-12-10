@@ -45,6 +45,14 @@ pub struct WorkflowsReport {
     pub workflows: Vec<WorkflowInfo>,
     pub truncated: bool,
     pub error: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub page: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub per_page: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub total_count: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub total_pages: Option<u64>,
 }
 
 impl WorkflowsReport {
@@ -55,8 +63,19 @@ impl WorkflowsReport {
             workflows: Vec::new(),
             truncated: false,
             error,
+            page: None,
+            per_page: None,
+            total_count: None,
+            total_pages: None,
         }
     }
+}
+
+#[derive(Debug, Deserialize)]
+struct RestWorkflowsEnvelope {
+    total_count: u64,
+    #[serde(default)]
+    workflows: Vec<GhWorkflow>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -71,6 +90,8 @@ struct GhWorkflow {
 }
 
 /// Leading argv for `gh workflow list`, before the repo-pinning flags.
+#[cfg(test)]
+#[allow(dead_code)]
 fn workflow_list_leading_args(fetch_limit: &str) -> Vec<String> {
     [
         "workflow",
@@ -83,6 +104,42 @@ fn workflow_list_leading_args(fetch_limit: &str) -> Vec<String> {
     .iter()
     .map(|arg| (*arg).to_string())
     .collect()
+}
+
+pub fn parse_rest_workflow_list(
+    stdout: &[u8],
+    page: u32,
+    per_page: u32,
+) -> Result<(Vec<WorkflowInfo>, bool, super::PageMeta), String> {
+    let envelope: RestWorkflowsEnvelope = serde_json::from_slice(stdout)
+        .map_err(|error| format!("could not parse gh workflow output: {error}"))?;
+    let total_count = Some(envelope.total_count);
+    let total_pages = super::compute_total_pages(total_count, per_page);
+    let truncated = total_pages.map(|tp| u64::from(page) < tp).unwrap_or(false);
+    let workflows = envelope
+        .workflows
+        .into_iter()
+        .map(|wf| WorkflowInfo {
+            id: wf.id,
+            name: if wf.name.trim().is_empty() {
+                workflow_file_label(&wf.path)
+            } else {
+                wf.name
+            },
+            path: wf.path,
+            state: wf.state,
+        })
+        .collect();
+    Ok((
+        workflows,
+        truncated,
+        super::PageMeta {
+            page,
+            per_page,
+            total_count,
+            total_pages,
+        },
+    ))
 }
 
 pub fn parse_workflow_list(
@@ -118,10 +175,19 @@ fn workflow_file_label(path: &str) -> String {
     path.rsplit('/').next().unwrap_or(path).to_string()
 }
 
-pub fn list_workflows(remote: &GitHubRepoRef) -> Result<(Vec<WorkflowInfo>, bool), CommandError> {
-    let fetch_limit = (WORKFLOW_DISPLAY_LIMIT + 1).to_string();
-    let mut args = workflow_list_leading_args(&fetch_limit);
-    args.extend(super::gh_repo_flags(remote));
+pub fn list_workflows_page(
+    remote: &GitHubRepoRef,
+    page: u32,
+    per_page: u32,
+) -> Result<(Vec<WorkflowInfo>, bool, super::PageMeta), CommandError> {
+    let page = page.max(1);
+    let per_page = per_page.clamp(1, super::MAX_PER_PAGE);
+    let endpoint = format!(
+        "repos/{}/{}/actions/workflows?per_page={per_page}&page={page}",
+        remote.owner, remote.name
+    );
+    let mut args = vec!["api".to_string(), endpoint];
+    args.extend(super::api_host_flags(remote));
     let refs: Vec<&str> = args.iter().map(String::as_str).collect();
     let stdout = capture_command("gh", &refs, None, GH_CALL_TIMEOUT, &[])?;
     if !stdout.success {
@@ -132,7 +198,12 @@ pub fn list_workflows(remote: &GitHubRepoRef) -> Result<(Vec<WorkflowInfo>, bool
             err.trim().to_string().into()
         });
     }
-    parse_workflow_list(&stdout.stdout, WORKFLOW_DISPLAY_LIMIT).map_err(CommandError::from)
+    parse_rest_workflow_list(&stdout.stdout, page, per_page).map_err(CommandError::from)
+}
+
+pub fn list_workflows(remote: &GitHubRepoRef) -> Result<(Vec<WorkflowInfo>, bool), CommandError> {
+    let (workflows, truncated, _) = list_workflows_page(remote, 1, WORKFLOW_DISPLAY_LIMIT as u32)?;
+    Ok((workflows, truncated))
 }
 
 /// Upper bound for a workflow selector passed to `gh workflow run`. Real
@@ -277,6 +348,17 @@ pub(crate) fn run_gh_in(repo_path: &str, args: &[String]) -> Result<String, Comm
 /// [`super::load_github_context`] does: every preventing condition comes back
 /// as an unavailable report with an explicit reason, never as "no workflows".
 pub fn load_workflows_report(repo_path: &str) -> WorkflowsReport {
+    load_workflows_report_page(repo_path, None, None)
+}
+
+/// Loads a specific page of Actions workflows with REST `total_count` metadata.
+pub fn load_workflows_report_page(
+    repo_path: &str,
+    page: Option<u32>,
+    per_page: Option<u32>,
+) -> WorkflowsReport {
+    let page_num = super::clamp_page(page);
+    let per_page_num = super::clamp_per_page(per_page, WORKFLOW_DISPLAY_LIMIT as u32);
     let gh = probe_gh_cli();
     let cli_present = gh_cli_reported_present(&gh);
     let remote = match discover_github_remote(repo_path) {
@@ -292,13 +374,17 @@ pub fn load_workflows_report(repo_path: &str) -> WorkflowsReport {
     if let Some(reason) = gh_unavailable_reason(&gh) {
         return WorkflowsReport::unavailable(cli_present, Some(reason));
     }
-    match list_workflows(&remote) {
-        Ok((workflows, truncated)) => WorkflowsReport {
+    match list_workflows_page(&remote, page_num, per_page_num) {
+        Ok((workflows, truncated, meta)) => WorkflowsReport {
             available: true,
             cli_present: true,
             workflows,
             truncated,
             error: None,
+            page: Some(meta.page),
+            per_page: Some(meta.per_page),
+            total_count: meta.total_count,
+            total_pages: meta.total_pages,
         },
         Err(e) => WorkflowsReport::unavailable(true, Some(e.into_message())),
     }
@@ -443,5 +529,27 @@ mod tests {
         ] {
             assert_eq!(argv.first().map(String::as_str), Some("gh"));
         }
+    }
+
+    #[test]
+    fn parse_rest_workflow_list_computes_total_pages_and_truncation() {
+        let json = br#"{
+            "total_count": 62,
+            "workflows": [
+                {"id": 1, "name": "CI", "path": ".github/workflows/ci.yml", "state": "active"},
+                {"id": 2, "name": "", "path": ".github/workflows/release.yml", "state": "active"}
+            ]
+        }"#;
+        let (items, truncated, meta) = parse_rest_workflow_list(json, 1, 50).unwrap();
+        assert_eq!(items.len(), 2);
+        assert_eq!(items[1].name, "release.yml");
+        assert!(truncated);
+        assert_eq!(meta.page, 1);
+        assert_eq!(meta.per_page, 50);
+        assert_eq!(meta.total_count, Some(62));
+        assert_eq!(meta.total_pages, Some(2));
+
+        let (_, truncated_last, _) = parse_rest_workflow_list(json, 2, 50).unwrap();
+        assert!(!truncated_last);
     }
 }

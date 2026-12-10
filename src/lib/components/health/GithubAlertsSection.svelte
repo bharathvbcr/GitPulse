@@ -2,6 +2,7 @@
   import HealthSection from "./HealthSection.svelte";
   import HealthTable from "./HealthTable.svelte";
   import ListPreviewToggle from "../ListPreviewToggle.svelte";
+  import PaginationBar from "../PaginationBar.svelte";
   import { healthSection } from "../../health/sections";
   import { describeFailure } from "../../ui/copy/describeFailure";
   import type { SectionCount } from "../../health/counts";
@@ -65,6 +66,11 @@
      */
     rowCount,
     expanded = $bindable(false),
+    loading = false,
+    fetchedAt = null,
+    onPageChange,
+    onPerPageChange,
+    onRefresh,
     columns,
     row,
   }: {
@@ -76,6 +82,11 @@
     noun: string;
     rowCount: number;
     expanded?: boolean;
+    loading?: boolean;
+    fetchedAt?: number | null;
+    onPageChange?: (page: number) => void;
+    onPerPageChange?: (perPage: number) => void;
+    onRefresh?: () => void;
     columns: readonly { label: string; width?: string; hideLabel?: boolean }[];
     row: import("svelte").Snippet;
   } = $props();
@@ -148,5 +159,20 @@
       {@render row()}
     </HealthTable>
     <ListPreviewToggle total={rowCount} {noun} bind:expanded />
+    {#if onPageChange}
+      <PaginationBar
+        page={report.page ?? 1}
+        perPage={report.per_page ?? 50}
+        totalCount={report.total_count ?? null}
+        totalPages={report.total_pages ?? null}
+        truncated={report.truncated}
+        {loading}
+        {fetchedAt}
+        label={noun}
+        {onPageChange}
+        {onPerPageChange}
+        {onRefresh}
+      />
+    {/if}
   {/if}
 </HealthSection>

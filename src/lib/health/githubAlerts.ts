@@ -31,16 +31,58 @@ export const GITHUB_CODE_SCANNING_COMMAND = "cmd_github_code_scanning_alerts";
 
 /** Injectable IPC seam so tests never touch the real bridge. */
 export interface GithubAlertsCommands {
-  dependabot: (repoPath: string) => Promise<DependabotReport>;
-  codeScanning: (repoPath: string) => Promise<CodeScanningReport>;
+  dependabot: (repoPath: string, page?: number, perPage?: number) => Promise<DependabotReport>;
+  codeScanning: (repoPath: string, page?: number, perPage?: number) => Promise<CodeScanningReport>;
 }
 
 const defaultCommands: GithubAlertsCommands = {
-  dependabot: async (repoPath) =>
-    parseDependabotReport(await invoke(GITHUB_DEPENDABOT_COMMAND, { repoPath })),
-  codeScanning: async (repoPath) =>
-    parseCodeScanningReport(await invoke(GITHUB_CODE_SCANNING_COMMAND, { repoPath })),
+  dependabot: async (repoPath, page, perPage) =>
+    parseDependabotReport(
+      await invoke(GITHUB_DEPENDABOT_COMMAND, {
+        repoPath,
+        ...(page !== undefined ? { page } : {}),
+        ...(perPage !== undefined ? { perPage } : {}),
+      }),
+    ),
+  codeScanning: async (repoPath, page, perPage) =>
+    parseCodeScanningReport(
+      await invoke(GITHUB_CODE_SCANNING_COMMAND, {
+        repoPath,
+        ...(page !== undefined ? { page } : {}),
+        ...(perPage !== undefined ? { perPage } : {}),
+      }),
+    ),
 };
+
+/** Loads a specific page of open Dependabot alerts without touching the other section. */
+export async function loadDependabotAlertsPage(
+  repoPath: string,
+  page: number,
+  perPage: number,
+  commands: GithubAlertsCommands = defaultCommands,
+): Promise<{ report: DependabotReport; requestFailed: boolean }> {
+  try {
+    const report = await commands.dependabot(repoPath, page, perPage);
+    return { report, requestFailed: false };
+  } catch (err) {
+    return { report: githubTransportFailure(formatError(err)), requestFailed: true };
+  }
+}
+
+/** Loads a specific page of open Code Scanning alerts without touching the other section. */
+export async function loadCodeScanningAlertsPage(
+  repoPath: string,
+  page: number,
+  perPage: number,
+  commands: GithubAlertsCommands = defaultCommands,
+): Promise<{ report: CodeScanningReport; requestFailed: boolean }> {
+  try {
+    const report = await commands.codeScanning(repoPath, page, perPage);
+    return { report, requestFailed: false };
+  } catch (err) {
+    return { report: codeScanningTransportFailure(formatError(err)), requestFailed: true };
+  }
+}
 
 /**
  * One Dependabot + code scanning fetch, including IPC failures folded into
