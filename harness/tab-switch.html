@@ -389,7 +389,7 @@
       // ---- where things are -----------------------------------------------------
       const sidebar = () => $("aside.gp-sidebar");
       const statusBar = () => $('footer[aria-label="Repository status bar"]');
-      const branchList = () => $('[role="tree"][aria-label="Branches"]');
+      const branchList = () => $('[role="region"][aria-label="Branches"]');
       const worktreesPanel = () => {
         const label = $$("span").find((el) => el.children.length === 0 && /^Worktrees \(\d+\)$/.test(text(el)));
         return label?.closest("div.flex")?.parentElement ?? null;

@@ -1257,17 +1257,19 @@
 <!--
   Deliberately NOT a strict ARIA tree: correct semantics need treeitem/group
   children with roving tabindex; faking it announces broken structure to
-  screen readers. Rows stay real buttons so native semantics carry instead.
+  screen readers. Rows stay real buttons inside a named region landmark so
+  native semantics carry instead.
 -->
-<!-- svelte-ignore a11y_no_noninteractive_tabindex a11y_no_static_element_interactions -->
-<!-- Justified: `tree` is a composite widget role, so it is *required* to be
-     focusable and to handle arrow keys (WAI-ARIA Authoring Practices, Tree
-     View). The rule models `tree` as non-interactive, which is wrong here;
-     removing the tabindex would make the branch list keyboard-unreachable. -->
+<!-- svelte-ignore a11y_no_noninteractive_tabindex -->
+<!-- svelte-ignore a11y_no_noninteractive_element_interactions -->
+<!-- Justified: `region` exposes a named landmark for the branch panel while
+     retaining tabindex="0" and onkeydown so arrow-key navigation and Escape
+     continue to work when the panel container itself is focused. -->
 <div
   class="flex flex-col h-full focus:outline-hidden"
-  role="tree"
+  role="region"
   aria-label="Branches"
+  data-branch-list
   tabindex="0"
   onkeydown={handleKeydown}
 >
