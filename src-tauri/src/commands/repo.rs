@@ -104,8 +104,14 @@ pub async fn cmd_watch_repo(
 #[tauri::command(async)]
 pub async fn cmd_unwatch_repo(
     state: State<'_, WatcherState>,
+    coverage_watcher: State<'_, crate::watcher::CoverageWatcherState>,
     repo_path: String,
 ) -> Result<(), IpcError> {
     let watcher_state = state.inner().clone();
-    off_thread(move || unwatch(&watcher_state, repo_path).map_err(CommandError::from)).await
+    let coverage_state = coverage_watcher.inner().clone();
+    off_thread(move || {
+        let _ = coverage_state.stop_watch(&repo_path);
+        unwatch(&watcher_state, repo_path).map_err(CommandError::from)
+    })
+    .await
 }

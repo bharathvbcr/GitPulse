@@ -10,4 +10,12 @@ describe("CoverageAgentPrompt", () => {
     expect(source).toContain("sameRepo(session.repoPath, repoPath, pathOptions)");
     expect(source).not.toMatch(/session\.repoPath === repoPath/);
   });
+
+  it("notifies the backend verification store on session start and exited transitions", () => {
+    expect(source).toContain("notifyCoverageSession(");
+    expect(source).toContain('session.status === "exited"');
+    expect(source).toContain("if (isExited) onRescan()");
+    expect(source).toContain("unsuccessfulScripts");
+    expect(source).toContain("latestDeltaSummary");
+  });
 });

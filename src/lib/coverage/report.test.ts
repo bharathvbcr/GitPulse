@@ -1101,3 +1101,59 @@ it("does not describe an unmeasured target file as measured zero coverage", () =
   expect(prompt).toContain("Coverage unmeasured (no line records)");
   expect(prompt).not.toContain("Measured snapshot: 0.0%");
 });
+
+describe("formatCoverageAgentPrompt diagnostics", () => {
+  it("includes unsuccessfulScripts, coverageFailureHint, and latestDeltaSummary within 16000 bytes", () => {
+    const prompt = formatCoverageAgentPrompt(
+      null,
+      "/repo",
+      [],
+      false,
+      undefined,
+      {
+        unsuccessfulScripts: [
+          {
+            label: "vitest run --coverage",
+            status: "failed",
+            detail: "MISSING DEPENDENCY  Cannot find dependency '@vitest/coverage-v8'\n" + "x".repeat(4000),
+          },
+          {
+            label: "go test ./...",
+            status: "no_data",
+            detail: "go: directory prefix . does not contain main module or its selected dependencies",
+          },
+        ],
+        latestDeltaSummary: "Latest verification (Session exited): 72.5% (145/200 lines), delta +4.5% (+9 lines).",
+      },
+    );
+    expect(prompt).toContain("RECENT COVERAGE RUNNER FAILURES");
+    expect(prompt).toContain("Command: vitest run --coverage");
+    expect(prompt).toContain("Vitest ran without a coverage provider");
+    expect(prompt).toContain("Command: go test ./...");
+    expect(prompt).toContain("Go was run from a directory without go.mod");
+    expect(prompt).toContain("LATEST VERIFICATION DELTA");
+    expect(prompt).toContain("delta +4.5% (+9 lines)");
+    expect(new TextEncoder().encode(prompt).length).toBeLessThanOrEqual(16000);
+  });
+
+  it("bounds massive runner failure outputs strictly within AGENT_PROMPT_MAX_BYTES", () => {
+    const hugeFailures = Array.from({ length: 12 }, (_, idx) => ({
+      label: `cargo llvm-cov --package pkg-${idx}`,
+      status: "failed" as const,
+      detail: `error[E0425]: cannot find value in pkg-${idx}\n` + "detail-line\n".repeat(1500),
+    }));
+    const prompt = formatCoverageAgentPrompt(
+      null,
+      "/repo",
+      [],
+      true,
+      undefined,
+      {
+        unsuccessfulScripts: hugeFailures,
+        latestDeltaSummary: "Changed files:\n" + "- src/file.rs: +1.0%\n".repeat(500),
+      },
+    );
+    expect(new TextEncoder().encode(prompt).length).toBeLessThanOrEqual(16000);
+  });
+});
+
