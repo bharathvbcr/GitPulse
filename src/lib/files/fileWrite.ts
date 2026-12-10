@@ -78,7 +78,9 @@ export function saveBase(
 export function withAncestors(files: readonly string[]): Set<string> {
   const listed = new Set<string>();
   for (const file of files) {
-    const parts = file.split("/");
+    const clean = file.endsWith("/") ? file.slice(0, -1) : file;
+    if (!clean) continue;
+    const parts = clean.split("/");
     for (let end = 1; end <= parts.length; end += 1) listed.add(parts.slice(0, end).join("/"));
   }
   return listed;

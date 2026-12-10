@@ -25,6 +25,7 @@ import { formatError } from "../ui/formatError";
 import type { Guarded } from "../stores/harnessStore";
 import { recordEditorDrafts } from "./editorDraftRegistry";
 import { getFolderFileBlob, isExplorerBrowseFolder } from "./explorerFolder";
+import { isAtOrUnder, remapPath } from "./fileOps";
 import { readFileWriteError, saveBase, UnbasedDraft } from "./fileWrite";
 import { editorFileSaveQueue, fileSaveKey } from "./serialSave";
 import type { FileBlob, SavedFile } from "./types";
@@ -120,7 +121,7 @@ export function documentKey(repo: string, path: string): string {
 const state = writable<ReadonlyMap<string, OpenDocument>>(new Map());
 let documents: ReadonlyMap<string, OpenDocument> = new Map();
 const holders = new Map<string, Set<string>>();
-const claims = new Map<string, { claimant: string; keys: Set<string> }>();
+const claims = new Map<string, { claimant: string; repo: string; paths: Set<string>; keys: Set<string> }>();
 /** The read whose answer a document will take; an older one is stale. */
 const latestRead = new Map<string, number>();
 const inflight = new Map<string, Promise<DocumentLoad>>();
@@ -231,8 +232,137 @@ export function holdDocument(repo: string, path: string, holder: string): () => 
  */
 export function claimDocuments(repo: string, claimant: string, paths: readonly string[]): void {
   const id = `${claimant}\0${repo}`;
-  if (paths.length === 0) claims.delete(id);
-  else claims.set(id, { claimant, keys: new Set(paths.map((path) => documentKey(repo, path))) });
+  if (paths.length === 0) {
+    claims.delete(id);
+    return;
+  }
+  const normalized = new Set(paths.map(normalizeDocumentPath));
+  claims.set(id, {
+    claimant,
+    repo,
+    paths: normalized,
+    keys: new Set([...normalized].map((path) => documentKey(repo, path))),
+  });
+}
+
+/**
+ * Moves loaded blobs, unsaved drafts, holders, and claims under `(repo, from)`
+ * to `(repo, to)` after a rename or move on disk. In-flight reads targeting old
+ * paths are invalidated so stale reads cannot overwrite the moved document.
+ */
+export function remapDocuments(repo: string, from: string, to: string): void {
+  const fromNorm = normalizeDocumentPath(from);
+  const toNorm = normalizeDocumentPath(to);
+  if (!repo || !fromNorm || !toNorm || fromNorm === toNorm) return;
+
+  let changed = false;
+  let draftTouched = false;
+  const next = new Map(documents);
+  const moved: Array<{ oldKey: string; newKey: string; doc: OpenDocument }> = [];
+
+  for (const [oldKey, doc] of documents) {
+    if (doc.repo !== repo || !isAtOrUnder(doc.path, fromNorm)) continue;
+    const nextPath = remapPath(doc.path, fromNorm, toNorm);
+    const newKey = documentKey(repo, nextPath);
+    const remappedDoc: OpenDocument = {
+      ...doc,
+      path: nextPath,
+      blob: doc.blob ? { ...doc.blob, path: nextPath } : null,
+    };
+    moved.push({ oldKey, newKey, doc: remappedDoc });
+    if (doc.draft) draftTouched = true;
+  }
+
+  for (const { oldKey } of moved) {
+    next.delete(oldKey);
+    latestRead.delete(oldKey);
+    inflight.delete(oldKey);
+  }
+  for (const { oldKey, newKey, doc } of moved) {
+    next.set(newKey, doc);
+    const oldHolders = holders.get(oldKey);
+    if (oldHolders) {
+      holders.delete(oldKey);
+      const targetHolders = holders.get(newKey) ?? new Set<string>();
+      for (const h of oldHolders) targetHolders.add(h);
+      holders.set(newKey, targetHolders);
+    }
+    changed = true;
+  }
+
+  for (const claim of claims.values()) {
+    if (claim.repo !== repo) continue;
+    let claimChanged = false;
+    const nextPaths = new Set<string>();
+    for (const p of claim.paths) {
+      if (isAtOrUnder(p, fromNorm)) {
+        nextPaths.add(remapPath(p, fromNorm, toNorm));
+        claimChanged = true;
+      } else {
+        nextPaths.add(p);
+      }
+    }
+    if (claimChanged) {
+      claim.paths = nextPaths;
+      claim.keys = new Set([...nextPaths].map((p) => documentKey(repo, p)));
+    }
+  }
+
+  if (changed) {
+    commit(next);
+    if (draftTouched) publishDrafts(repo);
+  }
+}
+
+/**
+ * Drops loaded blobs, unsaved drafts, holders, claims, and in-flight reads for
+ * `(repo, path)` and any descendants under `path/` after a confirmed delete.
+ * Republishes the repo's remaining drafts so the app-close guard never retains
+ * orphaned dirty paths.
+ */
+export function evictDocuments(repo: string, path: string): void {
+  const target = normalizeDocumentPath(path);
+  if (!repo || !target) return;
+
+  let changed = false;
+  let draftRemoved = false;
+  const next = new Map(documents);
+
+  for (const [key, doc] of documents) {
+    if (doc.repo !== repo || !isAtOrUnder(doc.path, target)) continue;
+    next.delete(key);
+    holders.delete(key);
+    latestRead.delete(key);
+    inflight.delete(key);
+    if (doc.draft) draftRemoved = true;
+    changed = true;
+  }
+
+  for (const [id, claim] of claims) {
+    if (claim.repo !== repo) continue;
+    let claimChanged = false;
+    const nextPaths = new Set<string>();
+    for (const p of claim.paths) {
+      if (isAtOrUnder(p, target)) {
+        claimChanged = true;
+      } else {
+        nextPaths.add(p);
+      }
+    }
+    if (claimChanged) {
+      if (nextPaths.size === 0) {
+        claims.delete(id);
+      } else {
+        claim.paths = nextPaths;
+        claim.keys = new Set([...nextPaths].map((p) => documentKey(repo, p)));
+      }
+    }
+  }
+
+  if (changed) {
+    commit(next);
+    if (draftRemoved) publishDrafts(repo);
+  }
 }
 
 /** True when a host other than `holder` shows this document, or has it open. */

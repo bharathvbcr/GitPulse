@@ -4,6 +4,8 @@
   import { rowHeight } from "../../ui/density";
   import { currentRepoPath, repoStore, type FileStatus } from "../../stores/repoStore";
   import { currentHeadTip } from "../../stores/headTip";
+  import { invoke } from "../../ipc/invoke";
+  import { evictDocuments, remapDocuments } from "../../files/openDocuments";
   import { listFolderFiles, listRepoFiles, peekRepoListing } from "../../files/repoListing";
   import {
     AlertCircle,
@@ -110,6 +112,8 @@
     repoPath = null,
     onSelectFile,
     onPinFile,
+    onPathMoved,
+    onPathDeleted,
     onOpenRepo,
     supportsBrowseFolder = false,
     selectedFile = null,
@@ -124,6 +128,10 @@
     repoPath?: string | null;
     onSelectFile?: (path: string) => void;
     onPinFile?: (path: string) => void;
+    /** Called after a file or folder is renamed/moved so hosts can remap open tabs and selections. */
+    onPathMoved?: (from: string, to: string, kind: "file" | "dir") => void;
+    /** Called after a file or folder is deleted so hosts can close affected tabs and selections. */
+    onPathDeleted?: (path: string, kind: "file" | "dir") => void;
     /** Optional callback for switching to another Git repository (e.g. pasted external repo path). */
     onOpenRepo?: (repoRoot: string, relativePath: string | null) => Promise<void> | void;
     /** True when the host opens files from `$explorerBrowseFolder` itself (e.g. FileViewer / SidebarExplorerPane). */
@@ -308,7 +316,41 @@
   // the same array does not notify, so everything below recomputes on a status
   // change and not on a file click, a loading flag or a background tab.
   const statuses = $derived($repoStore.statuses);
-  const effectiveStatuses = $derived(isOverrideRepo || isBrowseFolder ? EMPTY_STATUSES : statuses);
+  let overrideStatuses = $state.raw<readonly FileStatus[]>([]);
+  let overrideStatusGuard: AsyncGuard | null = null;
+
+  async function loadOverrideStatuses(repo: string) {
+    overrideStatusGuard?.cancel();
+    const guard = createAsyncGuard();
+    overrideStatusGuard = guard;
+    try {
+      const next = await invoke<FileStatus[]>("cmd_get_status", { repoPath: repo });
+      if (!guard.isLive()) return;
+      overrideStatuses = Array.isArray(next) ? next : EMPTY_STATUSES;
+    } catch {
+      if (!guard.isLive()) return;
+      overrideStatuses = EMPTY_STATUSES;
+    }
+  }
+
+  $effect(() => {
+    const repo = effectiveRepoPath;
+    const override = isOverrideRepo;
+    const folderMode = isBrowseFolder;
+    untrack(() => {
+      if (!override || folderMode || !repo) {
+        overrideStatusGuard?.cancel();
+        overrideStatusGuard = null;
+        overrideStatuses = EMPTY_STATUSES;
+        return;
+      }
+      void loadOverrideStatuses(repo);
+    });
+  });
+
+  const effectiveStatuses = $derived(
+    isBrowseFolder ? EMPTY_STATUSES : isOverrideRepo ? overrideStatuses : statuses,
+  );
 
   let statusMap = $derived.by(() => {
     const map = new Map<string, FileStatus>();
@@ -639,6 +681,7 @@
   let availableExts = $derived.by(() => {
     const counts = new Map<string, number>();
     for (const file of files) {
+      if (file.endsWith("/")) continue;
       const dot = file.lastIndexOf(".");
       if (dot > 0 && dot < file.length - 1) {
         const ext = file.slice(dot).toLowerCase();
@@ -716,6 +759,7 @@
   $effect(() => {
     return () => {
       inflight?.cancel();
+      overrideStatusGuard?.cancel();
       pathOpenGuard?.cancel();
     };
   });
@@ -1086,17 +1130,36 @@
   }
 
   // File operations
+  let draggedRow = $state<FileRow | null>(null);
+  let dropTargetDir = $state<string | null>(null);
+
+  function parentDirOf(path: string): string {
+    const idx = path.lastIndexOf("/");
+    return idx > 0 ? path.slice(0, idx) : "";
+  }
+
+  function canDropInto(source: FileRow | null, targetDir: string): boolean {
+    if (!source || isBrowseFolder) return false;
+    if (targetDir === parentDirOf(source.path)) return false;
+    if (source.kind === "dir" && targetDir !== "" && isAtOrUnder(targetDir, source.path)) {
+      return false;
+    }
+    return true;
+  }
+
   /**
-   * Asks for a name and creates the empty file `toPath(name)` through the
-   * create-only command, which never replaces anything. A name the listing
-   * already holds is refused in the dialog; one the listing has not shown but
-   * the disk has comes back `already_exists`, and the dialog reopens on the
-   * name that was typed with that refusal under it. Resolves the created
+   * Asks for a name and creates the empty file or directory `toPath(name)`
+   * through the create-only command, which never replaces anything. A name the
+   * listing already holds is refused in the dialog; one the listing has not
+   * shown but the disk has comes back `already_exists`, and the dialog reopens
+   * on the name that was typed with that refusal under it. Resolves the created
    * path, or null when cancelled or failed.
    */
   async function promptAndCreate(
     repo: string,
-    target: MutationTarget,
+    override: boolean,
+    target: MutationTarget | null,
+    kind: "file" | "dir",
     parentDir: string,
     prompt: { title: string; message: string; placeholder: string; confirmLabel: string },
     toPath: (name: string) => string,
@@ -1111,9 +1174,16 @@
         validate: (value) => newPathProblem(value, parentDir, withAncestors(listedPaths)),
       });
       if (!name?.trim()) return null;
-      if (repo !== $repoStore.currentPath) return null;
+      if (repo !== effectiveRepoPath) return null;
       const path = toPath(name.trim());
-      const outcome = await repoStore.createFile(path, target);
+      const outcome =
+        kind === "dir"
+          ? override
+            ? await repoStore.createDir(path, null, repo)
+            : await repoStore.createDir(path, target)
+          : override
+            ? await repoStore.createFile(path, null, repo)
+            : await repoStore.createFile(path, target);
       if (outcome.ok) return path;
       const typedError = readFileWriteError(outcome.cause);
       // `surfaced` false: the store judged it the expected refusal for this path.
@@ -1122,20 +1192,24 @@
         refusal = typedError.message;
         continue;
       }
-      reportFailure(outcome, "Couldn't create the file");
+      reportFailure(outcome, kind === "dir" ? "Couldn't create the folder" : "Couldn't create the file");
       return null;
     }
   }
 
   async function createNewFile(parentDir: string = "") {
     closeContextMenu();
-    const repo = $repoStore.currentPath;
+    if (isBrowseFolder) return;
+    const repo = effectiveRepoPath;
+    const override = isOverrideRepo;
     // The repository the prompt is raised for, held across it.
-    const target = repoStore.captureTarget();
-    if (!repo || !target) return;
+    const target = override ? null : repoStore.captureTarget();
+    if (!repo || (!override && !target)) return;
     const created = await promptAndCreate(
       repo,
+      override,
       target,
+      "file",
       parentDir,
       {
         title: "New file",
@@ -1147,18 +1221,23 @@
     );
     if (!created) return;
     await loadFiles(repo, true);
+    if (override) void loadOverrideStatuses(repo);
     chooseFile(created);
   }
 
   async function createNewFolder(parentDir: string = "") {
     closeContextMenu();
-    const repo = $repoStore.currentPath;
+    if (isBrowseFolder) return;
+    const repo = effectiveRepoPath;
+    const override = isOverrideRepo;
     // The repository the prompt is raised for, held across it.
-    const target = repoStore.captureTarget();
-    if (!repo || !target) return;
+    const target = override ? null : repoStore.captureTarget();
+    if (!repo || (!override && !target)) return;
     const created = await promptAndCreate(
       repo,
+      override,
       target,
+      "dir",
       parentDir,
       {
         title: "New folder",
@@ -1166,10 +1245,50 @@
         placeholder: "components",
         confirmLabel: "Create folder",
       },
-      (name) => (parentDir ? `${parentDir}/${name}/.gitkeep` : `${name}/.gitkeep`),
+      (name) => (parentDir ? `${parentDir}/${name}` : name),
     );
     if (!created) return;
     await loadFiles(repo, true);
+    if (override) void loadOverrideStatuses(repo);
+    openDirectoryInTree(created);
+  }
+
+  async function moveRowTo(
+    row: FileRow,
+    to: string,
+    repo: string,
+    override: boolean,
+    target: MutationTarget | null,
+  ) {
+    if (!to || to === row.path) return;
+    if (row.kind === "dir" && isAtOrUnder(to, row.path)) return;
+    const moved = override
+      ? await repoStore.movePath(row.path, to, null, repo)
+      : await repoStore.movePath(row.path, to, target);
+    if (!reportFailure(moved, "Couldn't move it")) return;
+    remapDocuments(repo, row.path, to);
+    // The mutation ran in the repository asked about; what follows reads the
+    // one in front.
+    if (repo !== effectiveRepoPath) return;
+    const selected = effectiveSelected;
+    onPathMoved?.(row.path, to, row.kind);
+    await loadFiles(repo, true);
+    if (override) void loadOverrideStatuses(repo);
+    if (row.kind === "file") chooseFile(to);
+    else if (selected && isAtOrUnder(selected, row.path)) chooseFile(remapPath(selected, row.path, to));
+  }
+
+  async function dropIntoDir(targetDir: string) {
+    const source = draggedRow;
+    draggedRow = null;
+    dropTargetDir = null;
+    if (!source || !canDropInto(source, targetDir)) return;
+    const repo = effectiveRepoPath;
+    const override = isOverrideRepo;
+    const target = override ? null : repoStore.captureTarget();
+    if (!repo || (!override && !target)) return;
+    const dest = targetDir ? `${targetDir}/${source.name}` : source.name;
+    await moveRowTo(source, dest, repo, override, target);
   }
 
   /**
@@ -1179,9 +1298,11 @@
    */
   async function movePath(row: FileRow) {
     closeContextMenu();
-    const repo = $repoStore.currentPath;
-    const target = repoStore.captureTarget();
-    if (!repo || !target) return;
+    if (isBrowseFolder) return;
+    const repo = effectiveRepoPath;
+    const override = isOverrideRepo;
+    const target = override ? null : repoStore.captureTarget();
+    if (!repo || (!override && !target)) return;
     const answer = await askText({
       title: row.kind === "dir" ? "Rename or move folder" : "Rename or move file",
       message: `New repository-relative path for ${row.path}`,
@@ -1190,15 +1311,7 @@
     });
     const to = answer?.trim().replace(/\/+$/, "");
     if (!to || to === row.path) return;
-    const moved = await repoStore.movePath(row.path, to, target);
-    if (!reportFailure(moved, "Couldn't move it")) return;
-    // The mutation ran in the repository asked about; what follows reads the
-    // one in front.
-    if (repo !== $repoStore.currentPath) return;
-    const selected = $repoStore.selectedFilePath;
-    await loadFiles(repo, true);
-    if (row.kind === "file") chooseFile(to);
-    else if (selected && isAtOrUnder(selected, row.path)) chooseFile(remapPath(selected, row.path, to));
+    await moveRowTo(row, to, repo, override, target);
   }
 
   /**
@@ -1208,11 +1321,13 @@
    */
   async function deletePath(row: FileRow) {
     closeContextMenu();
-    const repo = $repoStore.currentPath;
-    const target = repoStore.captureTarget();
-    if (!repo || !target) return;
+    if (isBrowseFolder) return;
+    const repo = effectiveRepoPath;
+    const override = isOverrideRepo;
+    const target = override ? null : repoStore.captureTarget();
+    if (!repo || (!override && !target)) return;
     const untracked = new Set(
-      $repoStore.statuses.filter((s) => isUntrackedStatusCode(s.status_code)).map((s) => s.path),
+      effectiveStatuses.filter((s) => isUntrackedStatusCode(s.status_code)).map((s) => s.path),
     );
     const confirmed = await askConfirm({
       title: row.kind === "dir" ? "Delete folder" : "Delete file",
@@ -1220,16 +1335,21 @@
       confirmLabel: "Delete",
       destructive: true,
     });
-    if (!confirmed || repo !== $repoStore.currentPath) return;
-    const deleted = await repoStore.deletePath(row.path, target);
+    if (!confirmed || repo !== effectiveRepoPath) return;
+    const deleted = override
+      ? await repoStore.deletePath(row.path, null, repo)
+      : await repoStore.deletePath(row.path, target);
     if (!reportFailure(deleted, "Couldn't delete it")) return;
-    if (repo !== $repoStore.currentPath) return;
+    evictDocuments(repo, row.path);
+    if (repo !== effectiveRepoPath) return;
     const outcome = deleted.output;
     const selected = $repoStore.selectedFilePath;
-    if (selected && isAtOrUnder(selected, row.path) && typeof onSelectFile !== "function") {
+    if (!override && selected && isAtOrUnder(selected, row.path)) {
       repoStore.selectFilePath(null);
     }
+    onPathDeleted?.(row.path, row.kind);
     await loadFiles(repo, true);
+    if (override) void loadOverrideStatuses(repo);
     if (outcome?.left_behind) {
       repoStore.setError(`${row.path} still holds ignored files, which Waylode does not delete.`);
     }
@@ -1325,7 +1445,13 @@
         return;
       }
     }
-    if (e.target instanceof HTMLInputElement && e.key !== "ArrowDown" && e.key !== "ArrowUp") {
+    if (
+      (e.target instanceof HTMLInputElement ||
+        e.target instanceof HTMLTextAreaElement ||
+        (e.target instanceof HTMLElement && e.target.isContentEditable)) &&
+      e.key !== "ArrowDown" &&
+      e.key !== "ArrowUp"
+    ) {
       return;
     }
     if (e.key === "ArrowDown") {
@@ -1344,6 +1470,16 @@
       if (selectedIndex >= 0 && selectedIndex < rows.length) {
         e.preventDefault();
         rowAction(rows[selectedIndex]);
+      }
+    } else if (e.key === "F2" && !e.ctrlKey && !e.metaKey && !e.altKey) {
+      if (!isBrowseFolder && selectedIndex >= 0 && selectedIndex < rows.length) {
+        e.preventDefault();
+        void movePath(rows[selectedIndex]);
+      }
+    } else if (e.key === "Delete" && !e.ctrlKey && !e.metaKey && !e.altKey) {
+      if (!isBrowseFolder && selectedIndex >= 0 && selectedIndex < rows.length) {
+        e.preventDefault();
+        void deletePath(rows[selectedIndex]);
       }
     } else if (e.key === "ArrowRight") {
       if (selectedIndex >= 0 && selectedIndex < rows.length) {
@@ -1848,10 +1984,27 @@
       ? treeItemId(rows[selectedIndex])
       : undefined}
     tabindex="0"
+    data-drop-target={dropTargetDir === "" ? "root" : undefined}
     onfocus={() => {
       if (selectedIndex < 0 && rows.length > 0) selectedIndex = 0;
     }}
     onkeydown={handleKeydown}
+    ondragover={(e) => {
+      if (!canDropInto(draggedRow, "")) return;
+      e.preventDefault();
+      if (e.dataTransfer) e.dataTransfer.dropEffect = "move";
+      dropTargetDir = "";
+    }}
+    ondragleave={(e) => {
+      if (e.currentTarget === e.target && dropTargetDir === "") {
+        dropTargetDir = null;
+      }
+    }}
+    ondrop={(e) => {
+      if (!canDropInto(draggedRow, "")) return;
+      e.preventDefault();
+      void dropIntoDir("");
+    }}
   >
     {#if isLoading && !hasLoaded}
       <div class="p-3 space-y-1 overflow-hidden h-full">
@@ -1906,17 +2059,39 @@
                 aria-posinset={index + 1}
                 aria-expanded={r.kind === "dir" ? !isCollapsed(r.path) : undefined}
                 ondragstart={(e) => {
+                  draggedRow = r;
                   const base = (effectiveRepoPath ?? "").replace(/[\\/]+$/, "");
                   const sep = base.includes("\\") ? "\\" : "/";
                   const fullPath = base ? `${base}${sep}${r.path}` : r.path;
                   e.dataTransfer?.setData("application/x-waylode-filepath", fullPath);
                   e.dataTransfer?.setData("text/plain", r.path);
-                  if (e.dataTransfer) e.dataTransfer.effectAllowed = "copy";
+                  if (e.dataTransfer) e.dataTransfer.effectAllowed = "copyMove";
                   terminalDropZones.beginInAppDrag([fullPath], r.kind === "file");
                 }}
+                ondragover={(e) => {
+                  if (r.kind !== "dir" || !canDropInto(draggedRow, r.path)) return;
+                  e.preventDefault();
+                  e.stopPropagation();
+                  if (e.dataTransfer) e.dataTransfer.dropEffect = "move";
+                  dropTargetDir = r.path;
+                }}
+                ondragleave={() => {
+                  if (r.kind === "dir" && dropTargetDir === r.path) {
+                    dropTargetDir = null;
+                  }
+                }}
+                ondrop={(e) => {
+                  if (r.kind !== "dir" || !canDropInto(draggedRow, r.path)) return;
+                  e.preventDefault();
+                  e.stopPropagation();
+                  void dropIntoDir(r.path);
+                }}
                 ondragend={() => {
+                  draggedRow = null;
+                  dropTargetDir = null;
                   terminalDropZones.endInAppDrag();
                 }}
+                data-drop-target={r.kind === "dir" && dropTargetDir === r.path ? "dir" : undefined}
                 onclick={() => rowAction(r)}
                 ondblclick={() => { if (r.kind === "file") pinFile(r.path); }}
                 onkeydown={(e) => { if (e.key === "Enter") rowAction(r); }}
@@ -1928,6 +2103,8 @@
                     ? 'bg-surfaceHover text-textPrimary'
                     : 'hover:bg-surfaceHover/70 text-textPrimary/90'} {isCursor && !isOpen
                   ? 'ring-1 ring-inset ring-accent/40'
+                  : ''} {r.kind === 'dir' && dropTargetDir === r.path
+                  ? 'ring-1 ring-inset ring-accent bg-accent/10'
                   : ''}"
                 title={r.path}
               >
