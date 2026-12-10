@@ -61,6 +61,10 @@ async function scratchRepo(prefix: string, initial = "0.4.0-beta.1") {
         version: initial,
         identifier: "dev.vbcr.waylode",
         bundle: {
+          macOS: {
+            signingIdentity: "-",
+            ...(betaNum ? { bundleVersion: `${core}.${betaNum}` } : {}),
+          },
           windows: {
             wix: {
               ...(betaNum ? { version: `${core}.${betaNum}` } : {}),
@@ -150,12 +154,15 @@ describe("bump-release-version", () => {
     const result = bumpReleaseVersion({ root: dir, version: "0.4.0-beta.2" });
     expect(result.ok).toBe(true);
     expect(result.channel).toBe("beta");
+    expect(result.macOSBundleVersion).toBe("0.4.0.2");
     expect(result.wixVersion).toBe("0.4.0.2");
     expect(result.bundleTargets).toEqual([...BETA_BUNDLE_TARGETS]);
     expect(result.docReferences).toEqual([{ file: "README.md", line: 1, tag: "v0.4.0-beta.1" }]);
 
     const tauri = JSON.parse(await readFile(path.join(dir, "src-tauri", "tauri.conf.json"), "utf8"));
     expect(tauri.version).toBe("0.4.0-beta.2");
+    expect(tauri.bundle.macOS.bundleVersion).toBe("0.4.0.2");
+    expect(tauri.bundle.macOS.signingIdentity).toBe("-");
     expect(tauri.bundle.windows.wix.version).toBe("0.4.0.2");
     expect(tauri.bundle.windows.wix.upgradeCode).toBe("b6ba8858-9476-58c2-a749-8f985b9a9d0a");
     expect(tauri.bundle.targets).toEqual([...BETA_BUNDLE_TARGETS]);
@@ -179,12 +186,15 @@ describe("bump-release-version", () => {
     });
     expect(result.ok).toBe(true);
     expect(result.channel).toBe("stable");
+    expect(result.macOSBundleVersion).toBeNull();
     expect(result.wixVersion).toBeNull();
     expect(result.bundleTargets).toBe("all");
     expect(result.updated).toContain("CHANGELOG.md");
 
     const tauri = JSON.parse(await readFile(path.join(dir, "src-tauri", "tauri.conf.json"), "utf8"));
     expect(tauri.version).toBe("0.4.0");
+    expect(tauri.bundle.macOS.bundleVersion).toBeUndefined();
+    expect(tauri.bundle.macOS.signingIdentity).toBe("-");
     expect(tauri.bundle.windows.wix.version).toBeUndefined();
     expect(tauri.bundle.windows.wix.upgradeCode).toBe("b6ba8858-9476-58c2-a749-8f985b9a9d0a");
     expect(tauri.bundle.targets).toBe("all");
@@ -199,10 +209,13 @@ describe("bump-release-version", () => {
     const dir = await scratchRepo("stable-to-beta", "0.4.0");
     const result = bumpReleaseVersion({ root: dir, version: "0.5.0-beta.1" });
     expect(result.ok).toBe(true);
+    expect(result.macOSBundleVersion).toBe("0.5.0.1");
     expect(result.wixVersion).toBe("0.5.0.1");
     expect(result.bundleTargets).toEqual([...BETA_BUNDLE_TARGETS]);
 
     const tauri = JSON.parse(await readFile(path.join(dir, "src-tauri", "tauri.conf.json"), "utf8"));
+    expect(tauri.bundle.macOS.bundleVersion).toBe("0.5.0.1");
+    expect(tauri.bundle.macOS.signingIdentity).toBe("-");
     expect(tauri.bundle.windows.wix.version).toBe("0.5.0.1");
     expect(tauri.bundle.windows.wix.upgradeCode).toBe("b6ba8858-9476-58c2-a749-8f985b9a9d0a");
     expect(tauri.bundle.targets).toEqual([...BETA_BUNDLE_TARGETS]);

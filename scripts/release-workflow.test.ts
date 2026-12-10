@@ -175,22 +175,37 @@ describe("release workflow contracts", () => {
   it("runs the tests beside the builds and lets no job write to the release before they pass", () => {
     // Release run 47635513607: 86 minutes of pre-flight, then a 189-minute macOS
     // build that had waited for it. Nothing the tests check is an input to a build.
-    expect(jobNames).toEqual(["preflight", "tests", "prepare", "release", "macos-frontend", "macos-arch", "macos-bundle", "publish", "attest", "verify"]);
+    expect(jobNames).toEqual([
+      "preflight",
+      "tests",
+      "prepare",
+      "release",
+      "windows-arch",
+      "windows-bundle",
+      "macos-frontend",
+      "macos-arch",
+      "macos-bundle",
+      "publish",
+      "attest",
+      "verify",
+    ]);
     expect(needs("preflight")).toEqual([]);
     expect(needs("tests")).toEqual(["preflight"]);
     expect(needs("release")).toEqual(["preflight"]);
+    expect(needs("windows-arch")).toEqual(["preflight"]);
+    expect(needs("windows-bundle")).toEqual(["preflight", "tests", "windows-arch"]);
     expect(needs("macos-frontend")).toEqual(["preflight"]);
     expect(needs("macos-arch")).toEqual(["preflight", "macos-frontend"]);
-    expect(needs("macos-bundle")).toEqual(["preflight", "macos-arch"]);
+    expect(needs("macos-bundle")).toEqual(["preflight", "tests", "macos-arch"]);
     expect(needs("prepare")).toEqual(["preflight", "tests"]);
     // The workflow default is read-only, so a job with no permissions block cannot write.
     expect(workflowWriteGrants(workflow)).toEqual([]);
     for (const name of jobNames) {
       if (needs(name).includes("tests")) continue;
-      // preflight, the tests themselves and the builds: read-only, and no token.
+      // preflight, the tests themselves and the compile jobs: read-only, and no token or signing secret.
       const block = job(name);
       expect(writeGrants(block), `${name} can write but does not wait for the tests`).toEqual([]);
-      expect(holdsToken(block), `${name} holds a token but does not wait for the tests`).toBe(false);
+      expect(holdsToken(block), `${name} holds a token or secret but does not wait for the tests`).toBe(false);
     }
     for (const name of ["prepare", "publish", "attest", "verify"]) {
       expect(writeGrants(job(name)), name).toEqual(["contents: write"]);
@@ -199,9 +214,8 @@ describe("release workflow contracts", () => {
     }
     // The tests run on the commit preflight identified (checked out by tag, then
     // compared), and a failure is named in the verdict, which is written whatever
-    // happened.
-    // The macOS jobs run beside the tests too, and take the commit the same way.
-    for (const name of ["tests", "macos-frontend", "macos-arch", "macos-bundle"]) {
+    // happened. The Windows and macOS split jobs take the commit the same way.
+    for (const name of ["tests", "windows-arch", "windows-bundle", "macos-frontend", "macos-arch", "macos-bundle"]) {
       const block = job(name);
       expect(block, name).not.toContain("ref: ${{ needs.preflight.outputs.commit }}");
       // The comparison is the step right after the checkout: nothing from the checkout runs before it.
@@ -213,10 +227,11 @@ describe("release workflow contracts", () => {
     // After a failed tests job, "Re-run failed jobs" publishes the installers the
     // first attempt built. They have to outlive more than a day for that.
     expect(job("release")).toContain("retention-days: 7");
+    expect(job("windows-bundle")).toContain("retention-days: 7");
     expect(job("macos-bundle")).toContain("retention-days: 7");
-    // publish and verify wait for the macOS installer as they wait for the matrix.
-    expect(needs("publish")).toEqual(["preflight", "tests", "prepare", "release", "macos-bundle"]);
-    for (const name of ["release", "macos-frontend", "macos-arch", "macos-bundle", "publish", "attest"]) {
+    // publish and verify wait for the signed Windows and macOS installers as they wait for Linux.
+    expect(needs("publish")).toEqual(["preflight", "tests", "prepare", "release", "windows-bundle", "macos-bundle"]);
+    for (const name of ["release", "windows-arch", "windows-bundle", "macos-frontend", "macos-arch", "macos-bundle", "publish", "attest"]) {
       expect(needs("verify"), name).toContain(name);
       expect(verify, name).toContain(`needs.${name}.result }}" != "success"`);
     }
@@ -279,7 +294,7 @@ it("keeps compile jobs contents:read without tauri-action upload tokens and uplo
   expect(release).toContain("uploadUpdaterJson: false");
 
   const publish = workflow.slice(workflow.indexOf("\n  publish:"), workflow.indexOf("\n  attest:"));
-  expect(publish).toContain("needs: [preflight, tests, prepare, release, macos-bundle]");
+  expect(publish).toContain("needs: [preflight, tests, prepare, release, windows-bundle, macos-bundle]");
   expect(publish).toContain("contents: write");
   expect(publish).toContain("RELEASE_ID: ${{ needs.prepare.outputs.release_id }}");
   expect(publish).toContain("node scripts/release-state.mjs check");
@@ -332,7 +347,7 @@ it("pins third-party actions to the commit their tag resolved to", () => {
 it("does not persist credentials from any checkout", () => {
   const steps = workflow.split(/\n(?= {6}- )/);
   const checkouts = steps.filter((step) => step.includes("uses: actions/checkout@"));
-  expect(checkouts).toHaveLength(10);
+  expect(checkouts).toHaveLength(12);
   for (const step of checkouts) {
     expect(step).toContain("persist-credentials: false");
   }
@@ -360,11 +375,19 @@ it("fails the release when any platform leg fails rather than publishing a parti
 
 it("builds Linux aarch64 and Windows arm64 on native runners with the Linux dependencies installed", () => {
   const release = job("release");
-  for (const platform of ["ubuntu-22.04", "ubuntu-22.04-arm", "windows-latest", "windows-11-arm"]) {
+  for (const platform of ["ubuntu-22.04", "ubuntu-22.04-arm"]) {
     expect(release).toContain(`- platform: '${platform}'`);
   }
-  // macOS is the macos-* jobs, and its installers still arrive under the leg's artifact name.
+  // Windows and macOS are split into compile + environment-gated signing jobs,
+  // and their installers still arrive under the leg's artifact name.
   expect(release).not.toContain("- platform: 'macos-latest'");
+  expect(release).not.toContain("- platform: 'windows-latest'");
+  expect(release).not.toContain("- platform: 'windows-11-arm'");
+  for (const platform of ["windows-latest", "windows-11-arm"]) {
+    expect(job("windows-arch")).toContain(`- platform: '${platform}'`);
+    expect(job("windows-bundle")).toContain(`- platform: '${platform}'`);
+  }
+  expect(job("windows-bundle")).toContain("name: release-assets-${{ matrix.platform }}");
   expect(job("macos-bundle")).toContain("name: release-assets-macos-latest");
   expect(release).toContain("if: startsWith(matrix.platform, 'ubuntu-')");
 });
@@ -493,7 +516,7 @@ it("attaches checksums and SBOMs after every installer is published and before f
   expect(attest).toContain("cargo cyclonedx --manifest-path src-tauri/Cargo.toml");
   expect(attest).toContain("run: node scripts/release-state.mjs attest");
   const verify = workflow.slice(workflow.indexOf("\n  verify:"));
-  expect(verify).toContain("needs: [preflight, tests, prepare, release, macos-frontend, macos-arch, macos-bundle, publish, attest]");
+  expect(verify).toContain("needs: [preflight, tests, prepare, release, windows-arch, windows-bundle, macos-frontend, macos-arch, macos-bundle, publish, attest]");
   expect(verify).toContain('if [ "${{ needs.attest.result }}" != "success" ]; then');
 });
 
@@ -520,7 +543,10 @@ it("gives every build matrix leg its own limit, and each macOS compile one that 
   // architecture pass finished; run 47635513607 then took 189m05s for the two passes in one job.
   const release = job("release");
   expect(release).toMatch(/^ {4}timeout-minutes: \$\{\{ matrix\.limit \}\}$/m);
-  const entries = release.split(/^ {10}- platform: /m).slice(1);
+  const entries = [
+    ...release.split(/^ {10}- platform: /m).slice(1),
+    ...job("windows-arch").split(/^ {10}- platform: /m).slice(1),
+  ];
   expect(entries.length).toBeGreaterThanOrEqual(4);
   const limits = new Map<string, number>();
   for (const entry of entries) {
@@ -542,11 +568,58 @@ it("gives every build matrix leg its own limit, and each macOS compile one that 
   const archLimit = Number(/^ {4}timeout-minutes: (\d+)$/m.exec(job("macos-arch"))?.[1]);
   expect(archLimit).toBeGreaterThanOrEqual(Math.ceil(116.6 * 1.25));
   expect(archLimit).toBeLessThanOrEqual(360);
-  for (const name of ["macos-frontend", "macos-bundle"]) {
+  for (const name of ["macos-frontend", "macos-bundle", "windows-bundle"]) {
     const limit = Number(/^ {4}timeout-minutes: (\d+)$/m.exec(job(name))?.[1]);
     expect(limit, name).toBeGreaterThanOrEqual(15);
     expect(limit, name).toBeLessThanOrEqual(60);
   }
+});
+
+it("gates macos-bundle and windows-bundle behind release-signing with checksum verification, signing, notarization, and cleanup", () => {
+  // Zero compilation jobs may reference Apple or Windows signing secrets.
+  for (const compileJob of ["release", "windows-arch", "macos-frontend", "macos-arch"]) {
+    const block = job(compileJob);
+    expect(block, compileJob).not.toContain("secrets.");
+    expect(block, compileJob).not.toContain("environment: release-signing");
+  }
+
+  // Both signing jobs are environment-gated, read-only, compile nothing, and clean up credentials in if: always().
+  const macBundle = job("macos-bundle");
+  expect(macBundle).toContain("environment: release-signing");
+  expect(writeGrants(macBundle)).toEqual([]);
+  expect(macBundle).not.toContain("cargo build");
+  expect(macBundle).toContain("shasum -a 256 -c bins.tar.sha256");
+  expect(macBundle).toContain('shasum -a 256 -c "$RUNNER_TEMP/bins/macos-bins-$triple/bins.sha256"');
+  expect(macBundle).toContain("APPLE_SIGNING_IDENTITY: ${{ secrets.APPLE_SIGNING_IDENTITY }}");
+  expect(macBundle).toContain("xcrun notarytool submit");
+  expect(macBundle).toContain("xcrun stapler staple");
+  expect(macBundle).toContain("codesign --verify --deep --strict");
+  expect(macBundle).toContain("spctl --assess --type execute");
+  expect(macBundle).toContain("xcrun stapler validate");
+  expect(macBundle).toContain("if: always()");
+  expect(macBundle).toContain("security delete-keychain");
+
+  const winArch = job("windows-arch");
+  expect(winArch).toContain('bun tauri build --target "$TARGET" --no-bundle -- --locked');
+  expect(winArch).toContain("bins.tar.sha256");
+  expect(winArch).toContain("bins.sha256");
+  expect(winArch).toContain("name: windows-bins-${{ matrix.platform }}");
+
+  const winBundle = job("windows-bundle");
+  expect(winBundle).toContain("environment: release-signing");
+  expect(writeGrants(winBundle)).toEqual([]);
+  expect(winBundle).not.toContain("cargo build");
+  expect(winBundle).not.toContain("tauri build");
+  expect(winBundle).toContain("bun install --frozen-lockfile --ignore-scripts");
+  expect(winBundle).not.toContain("bun install --frozen-lockfile\n");
+  expect(winBundle).toContain("sha256sum -c bins.tar.sha256");
+  expect(winBundle).toContain('sha256sum -c "$RUNNER_TEMP/bins/bins.sha256"');
+  expect(winBundle).toContain("scripts/windows-sign.mjs");
+  expect(winBundle).toContain('bun tauri bundle --target "$TARGET"');
+  expect(winBundle).toContain("verify /pa /v");
+  expect(winBundle).toContain("Get-AuthenticodeSignature");
+  expect(winBundle).toContain("if: always()");
+  expect(winBundle).toContain("hsm-client-cert.p12");
 });
 
 it("builds macOS as one frontend, two compiles that embed it, and a bundle that compiles nothing", () => {

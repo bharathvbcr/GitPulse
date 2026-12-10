@@ -60,9 +60,13 @@
   "bundle": {
     "active": true,
     "macOS": {
-      "signingIdentity": "-"
+      "signingIdentity": "-",
+      "bundleVersion": "0.2.0.2"
     },
     "windows": {
+      "digestAlgorithm": "sha256",
+      "timestampUrl": "http://timestamp.digicert.com",
+      "signCommand": "node scripts/windows-sign.mjs %1",
       "wix": {
         "version": "0.2.0.2",
         "upgradeCode": "b6ba8858-9476-58c2-a749-8f985b9a9d0a"
