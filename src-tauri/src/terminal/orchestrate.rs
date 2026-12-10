@@ -902,6 +902,11 @@ struct OrchestratedRecord {
     provider_session_id: Option<String>,
     last_human_input_ms: Option<u64>,
     human_dirty_prompt: bool,
+    /// Unsubmitted text accumulated across `waylode_terminal_send` calls for an
+    /// orchestrated `shell` child (`submit: false` / `append_newline: false`),
+    /// held out of the child PTY until submission so `gate_lines` evaluates the
+    /// complete assembled command line.
+    pending_send_line: String,
     last_agent_input_ms: Option<u64>,
     needs_transcript_refresh: bool,
     rows: u16,
@@ -1257,6 +1262,7 @@ impl OrchestrationRegistry {
                 provider_session_id: None,
                 last_human_input_ms: None,
                 human_dirty_prompt: false,
+                pending_send_line: String::new(),
                 last_agent_input_ms: None,
                 needs_transcript_refresh: false,
                 rows: size.rows,
@@ -1438,6 +1444,7 @@ impl OrchestrationRegistry {
                     provider_session_id: None,
                     last_human_input_ms: None,
                     human_dirty_prompt: false,
+                    pending_send_line: String::new(),
                     last_agent_input_ms: None,
                     needs_transcript_refresh: false,
                     rows: size.rows,
@@ -1753,6 +1760,7 @@ impl OrchestrationRegistry {
                 match origin {
                     InputOrigin::Human => {
                         rec.last_human_input_ms = Some(now);
+                        rec.pending_send_line.clear();
                         if bytes.contains(&b'\r')
                             || bytes.contains(&b'\n')
                             || bytes.contains(&0x03)
@@ -2991,6 +2999,23 @@ fn gate_lines(cwd: &str, text: &str) -> Result<(bool, Option<String>), String> {
     Ok((checked_all, combined))
 }
 
+/// Reports whether an orchestrated non-shell agent launcher has command-gate
+/// coverage on this platform. Claude Code receives native `PreToolUse` hooks on
+/// every platform; other agent launchers (`codex`, `grok`, `agy`, `manvi`) rely
+/// on the Unix `gate-bin` PATH wrapper, which is unavailable on Windows.
+fn agent_launcher_gate_status(launcher: &str) -> (bool, Option<String>) {
+    if launcher == "claude" || cfg!(unix) {
+        (true, None)
+    } else {
+        (
+            false,
+            Some(format!(
+                "gate-bin PATH wrappers are unavailable on this platform; '{launcher}' child commands are not PATH-gated"
+            )),
+        )
+    }
+}
+
 fn canonical_trusted_repo(repo_path: &str) -> Result<std::path::PathBuf, String> {
     crate::repository_trust::require(Path::new(repo_path)).map_err(|e| e.into_message())?;
     let validated = validate_repo(repo_path).map_err(|e| e.into_message())?;
@@ -4149,7 +4174,14 @@ fn spawn_child_internal(
             resolved_resume_id.as_deref(),
             &target_wt_root,
         )?;
-        (Some(launcher.clone()), agent_args, None, true, None)
+        let (agent_gate_checked, agent_gate_notice) = agent_launcher_gate_status(&launcher);
+        (
+            Some(launcher.clone()),
+            agent_args,
+            None,
+            agent_gate_checked,
+            agent_gate_notice,
+        )
     };
 
     let resolved_agent_mode = agent_mode.or_else(|| {
@@ -5796,67 +5828,220 @@ pub(crate) fn execute_with_shell_reads(
                 }
             }
 
-            let (gate_checked, gate_notice) =
-                if is_pure_interrupt || key_bytes.is_some() || launcher != "shell" {
-                    (true, None)
-                } else {
-                    gate_lines(&effective_cwd, &input)?
-                };
-
-            let baseline_seq = {
-                let mut inner = state.orchestration.lock();
-                let rec = inner
-                    .sessions
-                    .get_mut(&resolved_id)
-                    .ok_or_else(|| LINEAGE_REFUSAL.to_string())?;
-                let seq = rec
-                    .telemetry
-                    .0
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner)
-                    .event_seq;
-                rec.baseline_event_seq = seq;
-                seq
-            };
+            // Refuse cursor, history, and completion keys on orchestrated shell
+            // children so callers cannot recall or tab-complete ungated commands.
+            if launcher == "shell"
+                && !is_pure_interrupt
+                && key_bytes.is_some()
+                && key_bytes != Some(b"\r")
+            {
+                return Err(format!(
+                    "key {:?} is not permitted for orchestrated shell children (cannot recall or complete ungated commands)",
+                    key.as_deref().unwrap_or_default()
+                ));
+            }
 
             let want_submit = submit.or(append_newline).unwrap_or(key_bytes.is_none());
             let allow_raw = allow_raw_multiline.unwrap_or(false);
 
-            let (payload_bytes, submit_tail): (Vec<u8>, Option<&'static [u8]>) = if let Some(
-                kbytes,
-            ) = key_bytes
-            {
-                (kbytes.to_vec(), want_submit.then_some(b"\r".as_slice()))
-            } else if is_pure_interrupt {
-                (input.into_bytes(), None)
-            } else if bracketed_paste_mode && !allow_raw {
-                let clean_body = input.trim_end_matches(&['\r', '\n'][..]);
-                let mut framed = Vec::with_capacity(clean_body.len() + 12);
-                framed.extend_from_slice(b"\x1b[200~");
-                framed.extend_from_slice(clean_body.as_bytes());
-                framed.extend_from_slice(b"\x1b[201~");
-                (framed, want_submit.then_some(b"\r".as_slice()))
-            } else if launcher != "shell"
-                && (input.contains('\n') || input.contains('\r'))
-                && !allow_raw
-            {
-                return Err(
+            let (gate_checked, gate_notice, baseline_seq, payload_bytes, submit_tail, used_bp) =
+                if is_pure_interrupt {
+                    let baseline_seq = {
+                        let mut inner = state.orchestration.lock();
+                        let rec = inner
+                            .sessions
+                            .get_mut(&resolved_id)
+                            .ok_or_else(|| LINEAGE_REFUSAL.to_string())?;
+                        rec.pending_send_line.clear();
+                        let seq = rec
+                            .telemetry
+                            .0
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner)
+                            .event_seq;
+                        rec.baseline_event_seq = seq;
+                        seq
+                    };
+                    let body = match key_bytes {
+                        Some(kbytes) => kbytes.to_vec(),
+                        None => input.into_bytes(),
+                    };
+                    (true, None, baseline_seq, body, None, false)
+                } else if launcher != "shell" {
+                    let (gate_checked, gate_notice) = agent_launcher_gate_status(&launcher);
+                    let baseline_seq = {
+                        let mut inner = state.orchestration.lock();
+                        let rec = inner
+                            .sessions
+                            .get_mut(&resolved_id)
+                            .ok_or_else(|| LINEAGE_REFUSAL.to_string())?;
+                        let seq = rec
+                            .telemetry
+                            .0
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner)
+                            .event_seq;
+                        rec.baseline_event_seq = seq;
+                        seq
+                    };
+                    let (body, tail, used_bp) = if let Some(kbytes) = key_bytes {
+                        (
+                            kbytes.to_vec(),
+                            want_submit.then_some(b"\r".as_slice()),
+                            false,
+                        )
+                    } else if bracketed_paste_mode && !allow_raw {
+                        let clean_body = input.trim_end_matches(&['\r', '\n'][..]);
+                        let mut framed = Vec::with_capacity(clean_body.len() + 12);
+                        framed.extend_from_slice(b"\x1b[200~");
+                        framed.extend_from_slice(clean_body.as_bytes());
+                        framed.extend_from_slice(b"\x1b[201~");
+                        (framed, want_submit.then_some(b"\r".as_slice()), true)
+                    } else if (input.contains('\n') || input.contains('\r')) && !allow_raw {
+                        return Err(
                         "child agent has not enabled bracketed paste mode (?2004h); send single-line input or pass allow_raw_multiline: true"
                             .into(),
                     );
-            } else if launcher != "shell" {
-                let clean_body = input.trim_end_matches(&['\r', '\n'][..]);
-                (
-                    clean_body.as_bytes().to_vec(),
-                    want_submit.then_some(b"\r".as_slice()),
-                )
-            } else {
-                let mut wire = input;
-                if want_submit && !wire.ends_with('\n') && !wire.ends_with('\r') {
-                    wire.push('\n');
-                }
-                (wire.into_bytes(), None)
-            };
+                    } else {
+                        let clean_body = input.trim_end_matches(&['\r', '\n'][..]);
+                        (
+                            clean_body.as_bytes().to_vec(),
+                            want_submit.then_some(b"\r".as_slice()),
+                            false,
+                        )
+                    };
+                    (gate_checked, gate_notice, baseline_seq, body, tail, used_bp)
+                } else if key_bytes == Some(b"\r") {
+                    // `key: "enter"` on an orchestrated shell child flushes and
+                    // gates any buffered partial line before writing to the PTY.
+                    let (baseline_seq, pending) = {
+                        let mut inner = state.orchestration.lock();
+                        let rec = inner
+                            .sessions
+                            .get_mut(&resolved_id)
+                            .ok_or_else(|| LINEAGE_REFUSAL.to_string())?;
+                        let seq = rec
+                            .telemetry
+                            .0
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner)
+                            .event_seq;
+                        rec.baseline_event_seq = seq;
+                        (seq, std::mem::take(&mut rec.pending_send_line))
+                    };
+                    if pending.is_empty() {
+                        (true, None, baseline_seq, b"\r".to_vec(), None, false)
+                    } else {
+                        // `pending_send_line` is already cleared if `gate_lines` refuses.
+                        let (gate_checked, gate_notice) = gate_lines(&effective_cwd, &pending)?;
+                        let (body, tail, used_bp) = if bracketed_paste_mode && !allow_raw {
+                            let clean_body = pending.trim_end_matches(&['\r', '\n'][..]);
+                            let mut framed = Vec::with_capacity(clean_body.len() + 12);
+                            framed.extend_from_slice(b"\x1b[200~");
+                            framed.extend_from_slice(clean_body.as_bytes());
+                            framed.extend_from_slice(b"\x1b[201~");
+                            (framed, Some(b"\r".as_slice()), true)
+                        } else {
+                            let mut wire = pending;
+                            if !wire.ends_with('\n') && !wire.ends_with('\r') {
+                                wire.push('\n');
+                            }
+                            (wire.into_bytes(), None, false)
+                        };
+                        (gate_checked, gate_notice, baseline_seq, body, tail, used_bp)
+                    }
+                } else {
+                    // Text input for an orchestrated `shell` child: buffer
+                    // unsubmitted fragments in `pending_send_line` (capped at
+                    // `MAX_SEND_BYTES`) and only gate/write complete lines.
+                    let has_newline = input.contains('\n') || input.contains('\r');
+                    let (baseline_seq, flushed_or_buffered) = {
+                        let mut inner = state.orchestration.lock();
+                        let rec = inner
+                            .sessions
+                            .get_mut(&resolved_id)
+                            .ok_or_else(|| LINEAGE_REFUSAL.to_string())?;
+                        if rec.pending_send_line.len().saturating_add(input.len()) > MAX_SEND_BYTES
+                        {
+                            return Err(format!(
+                            "pending shell input buffer exceeds maximum size ({MAX_SEND_BYTES} bytes)"
+                        ));
+                        }
+                        let seq = rec
+                            .telemetry
+                            .0
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner)
+                            .event_seq;
+                        rec.baseline_event_seq = seq;
+                        if !want_submit && !has_newline {
+                            rec.pending_send_line.push_str(&input);
+                            (seq, Err(rec.pending_send_line.len()))
+                        } else {
+                            let mut combined = std::mem::take(&mut rec.pending_send_line);
+                            combined.push_str(&input);
+                            (seq, Ok(combined))
+                        }
+                    };
+                    match flushed_or_buffered {
+                        Err(buffered_bytes) => {
+                            return Ok(json!({
+                                "ok": true,
+                                "child_session_id": resolved_id,
+                                "bytes_sent": 0,
+                                "buffered_bytes": buffered_bytes,
+                                "baseline_seq": baseline_seq,
+                                "gate_checked": true,
+                                "gate_notice": Value::Null,
+                                "bracketed_paste": false,
+                            }));
+                        }
+                        Ok(combined) if want_submit => {
+                            let (gate_checked, gate_notice) =
+                                gate_lines(&effective_cwd, &combined)?;
+                            let (body, tail, used_bp) = if bracketed_paste_mode && !allow_raw {
+                                let clean_body = combined.trim_end_matches(&['\r', '\n'][..]);
+                                let mut framed = Vec::with_capacity(clean_body.len() + 12);
+                                framed.extend_from_slice(b"\x1b[200~");
+                                framed.extend_from_slice(clean_body.as_bytes());
+                                framed.extend_from_slice(b"\x1b[201~");
+                                (framed, Some(b"\r".as_slice()), true)
+                            } else {
+                                let mut wire = combined;
+                                if !wire.ends_with('\n') && !wire.ends_with('\r') {
+                                    wire.push('\n');
+                                }
+                                (wire.into_bytes(), None, false)
+                            };
+                            (gate_checked, gate_notice, baseline_seq, body, tail, used_bp)
+                        }
+                        Ok(combined) => {
+                            // `!want_submit` with an embedded newline: gate and
+                            // send everything up through the last newline, and keep
+                            // any trailing unsubmitted fragment buffered.
+                            let split_at = combined
+                                .rfind(['\n', '\r'])
+                                .map_or(combined.len(), |idx| idx + 1);
+                            let (to_submit, remainder) = combined.split_at(split_at);
+                            let (gate_checked, gate_notice) =
+                                gate_lines(&effective_cwd, to_submit)?;
+                            if !remainder.is_empty() {
+                                let mut inner = state.orchestration.lock();
+                                if let Some(rec) = inner.sessions.get_mut(&resolved_id) {
+                                    rec.pending_send_line.push_str(remainder);
+                                }
+                            }
+                            (
+                                gate_checked,
+                                gate_notice,
+                                baseline_seq,
+                                to_submit.as_bytes().to_vec(),
+                                None,
+                                false,
+                            )
+                        }
+                    }
+                };
 
             let bytes_sent = payload_bytes.len() + submit_tail.map_or(0, <[u8]>::len);
             let run_write = {
@@ -5897,7 +6082,7 @@ pub(crate) fn execute_with_shell_reads(
                 "baseline_seq": baseline_seq,
                 "gate_checked": gate_checked,
                 "gate_notice": gate_notice,
-                "bracketed_paste": bracketed_paste_mode && !allow_raw && key_bytes.is_none() && !is_pure_interrupt,
+                "bracketed_paste": used_bp,
             }))
         }
 
@@ -10349,5 +10534,355 @@ pub(crate) mod tests {
             sandbox_flags, 1,
             "codex must not receive duplicate --sandbox flags: {final_args:?}"
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn split_send_buffers_until_enter_and_blocks_fragmented_destructive_command() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let serial = crate::harness::sidecar::test_serial();
+        let fake_dir = tempfile::tempdir().unwrap();
+        let fake_manvi = fake_dir.path().join("fake-manvi");
+        std::fs::write(
+            &fake_manvi,
+            r#"#!/bin/sh
+reply() {
+  id=$(printf '%s' "$1" | sed -n 's/^{"id":"\([0-9]*\)".*/\1/p')
+  printf '{"id":"%s","ok":true,"result":%s}\n' "$id" "$2"
+}
+IFS= read -r line || exit 1
+reply "$line" '{"protocol":1,"ops":["hello","policy.check.command","policy.check.file"],"posture":"host"}'
+while IFS= read -r line; do
+  case "$line" in
+    *'rm -rf /'*) reply "$line" '{"action":"deny","rule":"command.destructive_rm","severity":"hard","reason":"Destructive rm is not allowed.","target":"rm -rf /","task_id":"host-scope","demoted":"","degraded":[]}' ;;
+    *) reply "$line" '{"action":"allow","rule":"command.allowed","severity":"soft","reason":"allowed","target":"ok","task_id":"host-scope","demoted":"","degraded":[]}' ;;
+  esac
+done
+"#,
+        )
+        .unwrap();
+        std::fs::set_permissions(&fake_manvi, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let _bin = crate::harness::sidecar::bind_test_binary(
+            &serial,
+            fake_manvi.to_string_lossy().into_owned(),
+        );
+
+        let (_trusted, repo) = init_trusted_repo();
+        let state = TerminalSessions::default();
+        let ui = TestUiSink::default();
+        let parent = "term-91201-1";
+        let token = state
+            .orchestration
+            .register_test_parent(parent, Path::new(&repo));
+
+        let child = execute(
+            &state,
+            &ui,
+            OrchestrateCall::Spawn {
+                repo_path: repo.clone(),
+                caller_session_id: Some(parent.into()),
+                caller_token: Some(token.clone()),
+                external_caller_id: None,
+                launcher: Some("shell".into()),
+                cwd: None,
+                command: None,
+                prompt: None,
+                title: None,
+                name: None,
+                labels: None,
+                outlive_parent: None,
+                pool_id: None,
+                split: Some(false),
+                rows: None,
+                cols: None,
+                isolate_worktree: None,
+                worktree_branch: None,
+                agent: None,
+            },
+        )
+        .expect("spawn shell child")["child_session_id"]
+            .as_str()
+            .unwrap()
+            .to_string();
+
+        // Fragment 1: "rm " with submit: false -> buffered, 0 bytes written to PTY.
+        let frag1 = execute(
+            &state,
+            &ui,
+            OrchestrateCall::Send {
+                repo_path: repo.clone(),
+                caller_session_id: Some(parent.into()),
+                caller_token: Some(token.clone()),
+                external_caller_id: None,
+                child_session_id: child.clone(),
+                input: "rm ".into(),
+                append_newline: None,
+                submit: Some(false),
+                key: None,
+                if_idle: None,
+                allow_raw_multiline: None,
+            },
+        )
+        .expect("buffer fragment 1");
+        assert_eq!(frag1["bytes_sent"], 0);
+        assert_eq!(frag1["buffered_bytes"], 3);
+
+        // Fragment 2: "-rf /" with submit: false -> buffered, 0 bytes written to PTY.
+        let frag2 = execute(
+            &state,
+            &ui,
+            OrchestrateCall::Send {
+                repo_path: repo.clone(),
+                caller_session_id: Some(parent.into()),
+                caller_token: Some(token.clone()),
+                external_caller_id: None,
+                child_session_id: child.clone(),
+                input: "-rf /".into(),
+                append_newline: None,
+                submit: Some(false),
+                key: None,
+                if_idle: None,
+                allow_raw_multiline: None,
+            },
+        )
+        .expect("buffer fragment 2");
+        assert_eq!(frag2["bytes_sent"], 0);
+        assert_eq!(frag2["buffered_bytes"], 8);
+
+        // Submit via key: "enter" -> combined "rm -rf /" is refused by command gate and buffer is cleared.
+        let refused = execute(
+            &state,
+            &ui,
+            OrchestrateCall::Send {
+                repo_path: repo.clone(),
+                caller_session_id: Some(parent.into()),
+                caller_token: Some(token.clone()),
+                external_caller_id: None,
+                child_session_id: child.clone(),
+                input: String::new(),
+                append_newline: None,
+                submit: None,
+                key: Some("enter".into()),
+                if_idle: None,
+                allow_raw_multiline: None,
+            },
+        )
+        .expect_err("split destructive command must be refused on enter");
+        assert!(
+            refused.contains("Destructive rm is not allowed"),
+            "unexpected refusal reason: {refused}"
+        );
+        assert!(
+            state
+                .orchestration
+                .lock()
+                .sessions
+                .get(&child)
+                .unwrap()
+                .pending_send_line
+                .is_empty(),
+            "pending_send_line must be cleared after policy refusal"
+        );
+    }
+
+    #[test]
+    fn shell_child_refuses_cursor_history_completion_keys_and_clears_buffer_on_interrupt_and_human_input(
+    ) {
+        let (_trusted, repo) = init_trusted_repo();
+        let state = TerminalSessions::default();
+        let ui = TestUiSink::default();
+        let parent = "term-91202-1";
+        let token = state
+            .orchestration
+            .register_test_parent(parent, Path::new(&repo));
+
+        let child = execute(
+            &state,
+            &ui,
+            OrchestrateCall::Spawn {
+                repo_path: repo.clone(),
+                caller_session_id: Some(parent.into()),
+                caller_token: Some(token.clone()),
+                external_caller_id: None,
+                launcher: Some("shell".into()),
+                cwd: None,
+                command: None,
+                prompt: None,
+                title: None,
+                name: None,
+                labels: None,
+                outlive_parent: None,
+                pool_id: None,
+                split: Some(false),
+                rows: None,
+                cols: None,
+                isolate_worktree: None,
+                worktree_branch: None,
+                agent: None,
+            },
+        )
+        .expect("spawn shell child")["child_session_id"]
+            .as_str()
+            .unwrap()
+            .to_string();
+
+        // Cursor, history, and completion keys are refused on orchestrated shell children.
+        for blocked_key in ["up", "down", "left", "right", "tab", "shift+tab", "escape"] {
+            let err = execute(
+                &state,
+                &ui,
+                OrchestrateCall::Send {
+                    repo_path: repo.clone(),
+                    caller_session_id: Some(parent.into()),
+                    caller_token: Some(token.clone()),
+                    external_caller_id: None,
+                    child_session_id: child.clone(),
+                    input: String::new(),
+                    append_newline: None,
+                    submit: None,
+                    key: Some(blocked_key.into()),
+                    if_idle: None,
+                    allow_raw_multiline: None,
+                },
+            )
+            .expect_err(&format!("expected refusal for key {blocked_key}"));
+            assert!(
+                err.contains("not permitted for orchestrated shell children"),
+                "{blocked_key}: {err}"
+            );
+        }
+
+        // Buffer a partial fragment, then interrupt with ctrl+c -> clears buffer and sends \x03.
+        let buffered = execute(
+            &state,
+            &ui,
+            OrchestrateCall::Send {
+                repo_path: repo.clone(),
+                caller_session_id: Some(parent.into()),
+                caller_token: Some(token.clone()),
+                external_caller_id: None,
+                child_session_id: child.clone(),
+                input: "echo partial".into(),
+                append_newline: Some(false),
+                submit: None,
+                key: None,
+                if_idle: None,
+                allow_raw_multiline: None,
+            },
+        )
+        .expect("buffer partial");
+        assert_eq!(buffered["bytes_sent"], 0);
+
+        let interrupt = execute(
+            &state,
+            &ui,
+            OrchestrateCall::Send {
+                repo_path: repo.clone(),
+                caller_session_id: Some(parent.into()),
+                caller_token: Some(token.clone()),
+                external_caller_id: None,
+                child_session_id: child.clone(),
+                input: String::new(),
+                append_newline: None,
+                submit: Some(false),
+                key: Some("ctrl+c".into()),
+                if_idle: None,
+                allow_raw_multiline: None,
+            },
+        )
+        .expect("ctrl+c interrupt");
+        assert_eq!(interrupt["bytes_sent"], 1);
+        assert!(
+            state
+                .orchestration
+                .lock()
+                .sessions
+                .get(&child)
+                .unwrap()
+                .pending_send_line
+                .is_empty(),
+            "ctrl+c must clear pending_send_line"
+        );
+
+        // Human typing also clears pending_send_line.
+        let _ = execute(
+            &state,
+            &ui,
+            OrchestrateCall::Send {
+                repo_path: repo.clone(),
+                caller_session_id: Some(parent.into()),
+                caller_token: Some(token.clone()),
+                external_caller_id: None,
+                child_session_id: child.clone(),
+                input: "echo draft".into(),
+                append_newline: None,
+                submit: Some(false),
+                key: None,
+                if_idle: None,
+                allow_raw_multiline: None,
+            },
+        )
+        .expect("buffer draft");
+        state
+            .orchestration
+            .note_input_with_origin(&child, b"x", InputOrigin::Human);
+        assert!(
+            state
+                .orchestration
+                .lock()
+                .sessions
+                .get(&child)
+                .unwrap()
+                .pending_send_line
+                .is_empty(),
+            "human input must clear pending_send_line"
+        );
+
+        // Reset human_dirty_prompt and verify MAX_SEND_BYTES cap rejects oversized buffers cleanly.
+        {
+            let mut inner = state.orchestration.lock();
+            let rec = inner.sessions.get_mut(&child).unwrap();
+            rec.human_dirty_prompt = false;
+            rec.last_human_input_ms = None;
+        }
+        let half = "a".repeat(MAX_SEND_BYTES / 2 + 1);
+        let _ = execute(
+            &state,
+            &ui,
+            OrchestrateCall::Send {
+                repo_path: repo.clone(),
+                caller_session_id: Some(parent.into()),
+                caller_token: Some(token.clone()),
+                external_caller_id: None,
+                child_session_id: child.clone(),
+                input: half.clone(),
+                append_newline: None,
+                submit: Some(false),
+                key: None,
+                if_idle: None,
+                allow_raw_multiline: None,
+            },
+        )
+        .expect("first half fits");
+        let overflow = execute(
+            &state,
+            &ui,
+            OrchestrateCall::Send {
+                repo_path: repo,
+                caller_session_id: Some(parent.into()),
+                caller_token: Some(token),
+                external_caller_id: None,
+                child_session_id: child,
+                input: half,
+                append_newline: None,
+                submit: Some(false),
+                key: None,
+                if_idle: None,
+                allow_raw_multiline: None,
+            },
+        )
+        .expect_err("oversized pending_send_line must be rejected");
+        assert!(overflow.contains("exceeds maximum size"), "{overflow}");
     }
 }

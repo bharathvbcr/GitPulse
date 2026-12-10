@@ -5490,6 +5490,24 @@ fn start_session_with<O: SessionObserver + ?Sized + 'static>(
                 None => cmd.env_remove(name),
             }
         }
+        // Prepend `gate-bin` ahead of `lease-bin` and system PATH for every
+        // agent launcher (`claude`, `codex`, `grok`, `agy`, `manvi`) so
+        // high-risk binaries route through `hooks::gate_child_command`. Plain
+        // user-opened shell tabs skip this block and remain ungated.
+        let path_after_lease = cmd
+            .get_env("PATH")
+            .map(std::ffi::OsStr::to_os_string)
+            .or_else(|| std::env::var_os("PATH"));
+        for (name, value) in crate::hooks::gate_env::launch_env(
+            config.as_deref(),
+            path_after_lease.as_deref(),
+            cfg!(unix),
+        ) {
+            match value {
+                Some(value) => cmd.env(name, value),
+                None => cmd.env_remove(name),
+            }
+        }
     }
     if let Some(observer) = &observer {
         observer.before_spawn(&session_id)?;

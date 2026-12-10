@@ -58,6 +58,9 @@ use crate::insights::{self, same_path, CollisionRisk, InsightsSnapshot};
 
 pub mod advisory_once;
 pub mod deliver;
+pub mod gate_env;
+#[cfg(unix)]
+pub mod gate_wrapper;
 mod heavy_commands;
 pub mod lease_env;
 #[cfg(unix)]
@@ -5678,6 +5681,7 @@ fn summary(name: &str) -> &'static str {
         }
         "worktree-remove" => "WorktreeRemove: remove the worktree",
         "lease" => "lease -- <program> [args]: run a build once a build slot is free",
+        "gate" => "gate -- <program> [args]: gate a high-risk command before running it",
         _ => "",
     }
 }
@@ -5734,10 +5738,12 @@ pub fn identity() -> String {
 }
 
 /// What this binary does besides answer a hook: it is the build-lease wrapper
-/// (`gitpulse-hook lease -- cargo build`, `lease_wrapper`). Advertised on the
-/// `--version` line so `mcp:doctor` can tell a binary that has it from an older
-/// one, but not a hook subcommand: no host sends it and `dispatch` refuses it.
-pub const BINARY_MODES: [&str; 1] = ["lease"];
+/// (`waylode-hook lease -- cargo build`, `lease_wrapper`) and the command-gate
+/// PATH wrapper (`waylode-hook gate -- git ...`, `gate_wrapper`). Advertised on
+/// the `--version` line so `mcp:doctor` can tell a binary that has them from an
+/// older one, but not hook subcommands: no host sends them and `dispatch`
+/// refuses them.
+pub const BINARY_MODES: [&str; 2] = ["lease", "gate"];
 
 /// Routes one parsed payload to its handler.
 ///
@@ -7280,12 +7286,16 @@ fn within_budget_typed<T: Send + 'static>(
     work: impl FnOnce() -> T + Send + 'static,
 ) -> Result<T, BudgetMiss> {
     let budget = clamp_to_total(budget, STARTED.get().copied());
+    #[cfg(test)]
+    let serial_held = crate::harness::sidecar::test_serial_held_here();
     let (tx, rx) = mpsc::channel();
     // A send onto a dropped receiver is an error, not a panic, so the worker
     // outliving our patience cannot take the process down with it.
     thread::Builder::new()
         .name("gitpulse-hook-check".into())
         .spawn(move || {
+            #[cfg(test)]
+            let _lent = crate::harness::sidecar::lend_test_serial(serial_held);
             #[cfg(test)]
             let started = crate::sysload::try_thread_cpu();
             let answer = work();
@@ -13196,8 +13206,12 @@ done
         expected.extend(BINARY_MODES);
         assert_eq!(served, expected);
         assert!(served.contains(&"lease"), "the lease wrapper is advertised");
+        assert!(served.contains(&"gate"), "the gate wrapper is advertised");
         #[cfg(unix)]
-        assert_eq!(BINARY_MODES, [lease_wrapper::SUBCOMMAND]);
+        assert_eq!(
+            BINARY_MODES,
+            [lease_wrapper::SUBCOMMAND, gate_wrapper::SUBCOMMAND]
+        );
         assert_eq!(VERSION, env!("CARGO_PKG_VERSION"));
     }
 

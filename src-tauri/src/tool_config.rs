@@ -2667,6 +2667,7 @@ fn is_volatile_profile_entry(rel_depth: usize, parent_name: Option<&str>, name: 
         return matches!(
             name,
             "lease-bin"
+                | "gate-bin"
                 | "spawn-budget.v2"
                 | "host-load.v1"
                 | "host-load.v1.json"
@@ -3001,7 +3002,7 @@ pub fn migrate_profile_in(
         moved?;
         return Ok(ProfileMigrationOutcome::Copied { files });
     }
-    for preserved_dir_name in ["bin", "lease-bin"] {
+    for preserved_dir_name in ["bin", "lease-bin", "gate-bin"] {
         let existing_dir = target_dir.join(preserved_dir_name);
         if existing_dir.is_dir() {
             let mut preserved = 0;

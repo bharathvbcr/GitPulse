@@ -76,7 +76,7 @@ fn cursor_payload(event: &str, repo: &std::path::Path) -> Value {
 #[test]
 fn every_shipped_cursor_hook_runs_peer_inbox_and_a_cursor_payload_gets_additional_context() {
     let commands = shipped_commands();
-    assert_eq!(commands.len(), 2, "{commands:?}");
+    assert_eq!(commands.len(), 3, "{commands:?}");
     let serial = crate::test_support::env::env_serial();
     let dir = tempfile::tempdir().unwrap();
     let home = dir.path().join("home");
@@ -90,8 +90,23 @@ fn every_shipped_cursor_hook_runs_peer_inbox_and_a_cursor_payload_gets_additiona
         .remove(crate::alerts::bridge::SESSION_ENV)
         .remove(AGENT_KIND_ENV);
 
+    let mut saw_pre_tool_use = false;
     for (event, command) in commands {
         let words: Vec<&str> = command.split_whitespace().collect();
+        if event == "preToolUse" {
+            saw_pre_tool_use = true;
+            assert_eq!(
+                words,
+                ["waylode-hook", "command-gate"],
+                "{event}: {command}"
+            );
+            assert!(
+                SUBCOMMANDS.contains(&words[1]),
+                "{event}: waylode-hook does not know {}",
+                words[1]
+            );
+            continue;
+        }
         assert_eq!(words, ["waylode-hook", "peer-inbox"], "{event}: {command}");
         assert!(
             SUBCOMMANDS.contains(&words[1]),
@@ -131,4 +146,52 @@ fn every_shipped_cursor_hook_runs_peer_inbox_and_a_cursor_payload_gets_additiona
             "{event}: the delivered message is claimed"
         );
     }
+    assert!(
+        saw_pre_tool_use,
+        "cursor-hooks.json must register preToolUse for waylode-hook command-gate"
+    );
+}
+
+#[test]
+fn cursor_pre_tool_use_renders_permission_deny_for_blocked_command() {
+    let dir = tempfile::tempdir().unwrap();
+    let repo = dir.path().join("repo");
+    std::fs::create_dir_all(&repo).unwrap();
+
+    let mut payload = cursor_payload("preToolUse", &repo);
+    payload["tool_input"] = json!({ "command": "git push --force origin main" });
+    let input = HookInput::from_value(&payload);
+    assert_eq!(input.host, HostKind::Cursor);
+    assert_eq!(input.command, "git push --force origin main");
+
+    let denied = HookOutput {
+        hook_specific_output: Some(HookSpecificOutput {
+            hook_event_name: PRE_TOOL_USE.to_string(),
+            permission_decision: Some(PermissionDecision::Deny),
+            permission_decision_reason: Some("Force pushes are not allowed.".into()),
+            additional_context: None,
+        }),
+        system_message: None,
+    };
+    let rendered = denied
+        .render_for_host_kind(input.host, "preToolUse")
+        .expect("Cursor deny response");
+    let parsed: Value = serde_json::from_str(&rendered).unwrap();
+    assert_eq!(parsed["permission"], "deny", "{parsed}");
+    assert!(
+        parsed["user_message"]
+            .as_str()
+            .is_some_and(|s| s.contains("Force pushes are not allowed.")),
+        "{parsed}"
+    );
+    assert!(
+        parsed["agent_message"]
+            .as_str()
+            .is_some_and(|s| s.contains("Force pushes are not allowed.")),
+        "{parsed}"
+    );
+    assert!(
+        parsed.get("hookSpecificOutput").is_none(),
+        "Cursor must receive top-level permission, not Claude hookSpecificOutput: {parsed}"
+    );
 }
