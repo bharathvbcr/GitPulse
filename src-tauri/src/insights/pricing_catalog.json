@@ -1,0 +1,331 @@
+{
+  "schema_version": 1,
+  "models": [
+    {
+      "model_id": "claude-fable-5-1",
+      "provider": "anthropic",
+      "rates": {
+        "input": 10000,
+        "output": 50000,
+        "cache_write": 12500,
+        "cache_write_1h": 20000,
+        "cache_read": 250
+      },
+      "reasoning_in_output": true,
+      "search_request": 10000000
+    },
+    {
+      "model_id": "claude-fable-5",
+      "provider": "anthropic",
+      "rates": {
+        "input": 10000,
+        "output": 50000,
+        "cache_write": 12500,
+        "cache_write_1h": 20000,
+        "cache_read": 1000
+      },
+      "reasoning_in_output": true,
+      "search_request": 10000000
+    },
+    {
+      "model_id": "claude-opus-5-5",
+      "provider": "anthropic",
+      "rates": {
+        "input": 4000,
+        "output": 20000,
+        "cache_write": 5000,
+        "cache_write_1h": 8000,
+        "cache_read": 200
+      },
+      "reasoning_in_output": true,
+      "search_request": 10000000
+    },
+    {
+      "model_id": "claude-opus-5",
+      "provider": "anthropic",
+      "rates": {
+        "input": 5000,
+        "output": 25000,
+        "cache_write": 6250,
+        "cache_write_1h": 10000,
+        "cache_read": 500
+      },
+      "reasoning_in_output": true,
+      "search_request": 10000000
+    },
+    {
+      "model_id": "claude-opus-4-8",
+      "provider": "anthropic",
+      "rates": {
+        "input": 5000,
+        "output": 25000,
+        "cache_write": 6250,
+        "cache_write_1h": 10000,
+        "cache_read": 500
+      },
+      "reasoning_in_output": true,
+      "search_request": 10000000
+    },
+    {
+      "model_id": "claude-sonnet-5-5",
+      "provider": "anthropic",
+      "rates": {
+        "input": 2000,
+        "output": 10000,
+        "cache_write": 2500,
+        "cache_write_1h": 4000,
+        "cache_read": 100
+      },
+      "reasoning_in_output": true,
+      "search_request": 10000000
+    },
+    {
+      "model_id": "claude-sonnet-5",
+      "provider": "anthropic",
+      "rates": {
+        "input": 2000,
+        "output": 10000,
+        "cache_write": 2500,
+        "cache_write_1h": 4000,
+        "cache_read": 200
+      },
+      "reasoning_in_output": true,
+      "search_request": 10000000
+    },
+    {
+      "model_id": "claude-haiku-5-5",
+      "provider": "anthropic",
+      "rates": {
+        "input": 100,
+        "output": 500,
+        "cache_write": 125,
+        "cache_write_1h": 200,
+        "cache_read": 10
+      },
+      "long_prompt_above": 100000,
+      "long_rates": {
+        "input": 500,
+        "output": 2500,
+        "cache_write": 625,
+        "cache_write_1h": 1000,
+        "cache_read": 50
+      },
+      "reasoning_in_output": true,
+      "search_request": 10000000
+    },
+    {
+      "model_id": "claude-haiku-4-5",
+      "provider": "anthropic",
+      "rates": {
+        "input": 1000,
+        "output": 5000,
+        "cache_write": 1250,
+        "cache_write_1h": 2000,
+        "cache_read": 100
+      },
+      "reasoning_in_output": true,
+      "search_request": 10000000
+    },
+    {
+      "model_id": "claude-opus-4-6",
+      "provider": "anthropic",
+      "rates": {
+        "input": 15000,
+        "output": 75000,
+        "cache_write": 18750,
+        "cache_write_1h": 30000,
+        "cache_read": 1500
+      },
+      "reasoning_in_output": true,
+      "search_request": 10000000
+    },
+    {
+      "model_id": "claude-opus-4",
+      "provider": "anthropic",
+      "rates": {
+        "input": 15000,
+        "output": 75000,
+        "cache_write": 18750,
+        "cache_write_1h": 30000,
+        "cache_read": 1500
+      },
+      "reasoning_in_output": true,
+      "search_request": 10000000
+    },
+    {
+      "model_id": "claude-sonnet-4-6",
+      "provider": "anthropic",
+      "rates": {
+        "input": 3000,
+        "output": 15000,
+        "cache_write": 3750,
+        "cache_write_1h": 6000,
+        "cache_read": 300
+      },
+      "reasoning_in_output": true,
+      "search_request": 10000000
+    },
+    {
+      "model_id": "claude-sonnet-4",
+      "provider": "anthropic",
+      "rates": {
+        "input": 3000,
+        "output": 15000,
+        "cache_write": 3750,
+        "cache_write_1h": 6000,
+        "cache_read": 300
+      },
+      "reasoning_in_output": true,
+      "search_request": 10000000
+    },
+    {
+      "model_id": "claude-3-7-sonnet",
+      "provider": "anthropic",
+      "rates": {
+        "input": 3000,
+        "output": 15000,
+        "cache_write": 3750,
+        "cache_write_1h": 6000,
+        "cache_read": 300
+      },
+      "reasoning_in_output": true,
+      "search_request": 10000000
+    },
+    {
+      "model_id": "claude-3-5-sonnet",
+      "provider": "anthropic",
+      "rates": {
+        "input": 3000,
+        "output": 15000,
+        "cache_write": 3750,
+        "cache_write_1h": 6000,
+        "cache_read": 300
+      },
+      "reasoning_in_output": true,
+      "search_request": 10000000
+    },
+    {
+      "model_id": "claude-3-5-haiku",
+      "provider": "anthropic",
+      "rates": {
+        "input": 800,
+        "output": 4000,
+        "cache_write": 1000,
+        "cache_write_1h": 1600,
+        "cache_read": 80
+      },
+      "reasoning_in_output": true,
+      "search_request": 10000000
+    },
+    {
+      "model_id": "gpt-5",
+      "provider": "openai",
+      "rates": {
+        "input": 2000,
+        "output": 8000,
+        "cache_write": 2000,
+        "cache_read": 500
+      },
+      "reasoning_in_output": true
+    },
+    {
+      "model_id": "gpt-4.1",
+      "provider": "openai",
+      "rates": {
+        "input": 2000,
+        "output": 8000,
+        "cache_write": 2000,
+        "cache_read": 500
+      },
+      "reasoning_in_output": true
+    },
+    {
+      "model_id": "gpt-4.1-mini",
+      "provider": "openai",
+      "rates": {
+        "input": 400,
+        "output": 1600,
+        "cache_write": 400,
+        "cache_read": 100
+      },
+      "reasoning_in_output": true
+    },
+    {
+      "model_id": "gpt-4o",
+      "provider": "openai",
+      "rates": {
+        "input": 2500,
+        "output": 10000,
+        "cache_write": 2500,
+        "cache_read": 1250
+      },
+      "reasoning_in_output": true
+    },
+    {
+      "model_id": "gpt-4o-mini",
+      "provider": "openai",
+      "rates": {
+        "input": 150,
+        "output": 600,
+        "cache_write": 150,
+        "cache_read": 75
+      },
+      "reasoning_in_output": true
+    },
+    {
+      "model_id": "o3",
+      "provider": "openai",
+      "rates": {
+        "input": 2000,
+        "output": 8000,
+        "cache_write": 2000,
+        "cache_read": 500
+      },
+      "reasoning_in_output": true
+    },
+    {
+      "model_id": "o4-mini",
+      "provider": "openai",
+      "rates": {
+        "input": 1100,
+        "output": 4400,
+        "cache_write": 1100,
+        "cache_read": 275
+      },
+      "reasoning_in_output": true
+    },
+    {
+      "model_id": "codex-mini",
+      "provider": "openai",
+      "rates": {
+        "input": 1500,
+        "output": 6000,
+        "cache_write": 1500,
+        "cache_read": 375
+      },
+      "reasoning_in_output": true
+    },
+    {
+      "model_id": "gemini-2.5-pro",
+      "provider": "google",
+      "rates": {
+        "input": 1250,
+        "output": 10000,
+        "cache_write": 1250,
+        "cache_read": 310
+      },
+      "reasoning_in_output": true
+    },
+    {
+      "model_id": "gemini-2.5-flash",
+      "provider": "google",
+      "rates": {
+        "input": 150,
+        "output": 600,
+        "cache_write": 150,
+        "cache_read": 38
+      },
+      "reasoning_in_output": true
+    }
+  ]
+}

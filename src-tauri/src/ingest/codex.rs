@@ -160,6 +160,7 @@ struct CodexParser {
     thread: String,
     cwd: String,
     version: String,
+    model: String,
     /// A resume could not recover the context it needs (the rollout's start was
     /// not read in full), so no call after it can be placed.
     lost: bool,
@@ -309,6 +310,13 @@ impl CodexParser {
         if let Some(cwd) = payload["cwd"].as_str() {
             self.cwd = cwd.to_string();
         }
+        if let Some(model) = payload["model"]
+            .as_str()
+            .map(str::trim)
+            .filter(|m| !m.is_empty())
+        {
+            self.model = model.to_string();
+        }
     }
 
     /// One model response's token counts, from a `token_usage_record` envelope.
@@ -337,6 +345,24 @@ impl CodexParser {
             return Parsed::skipped();
         }
         let cached = count("cached_input_tokens").unwrap_or(0);
+        let cache_creation = count("cache_write_input_tokens")
+            .or_else(|| count("cache_creation_input_tokens"))
+            .unwrap_or(0);
+        let cache_creation_1h = count("cache_write_1h_input_tokens")
+            .or_else(|| usage["cache_creation"]["ephemeral_1h_input_tokens"].as_u64())
+            .unwrap_or(0);
+        let reasoning = count("reasoning_output_tokens")
+            .or_else(|| count("reasoning_tokens"))
+            .unwrap_or(0);
+        let web_search_requests = count("web_search_requests")
+            .or_else(|| usage["server_tool_use"]["web_search_requests"].as_u64())
+            .unwrap_or(0);
+        let model = payload["model"]
+            .as_str()
+            .map(str::trim)
+            .filter(|m| !m.is_empty())
+            .map(str::to_string)
+            .or_else(|| (!self.model.is_empty()).then(|| self.model.clone()));
         Parsed {
             calls: vec![ToolCall {
                 session_id: self.thread.clone(),
@@ -345,11 +371,15 @@ impl CodexParser {
                 cwd: self.cwd.clone(),
                 tool: super::transcript::USAGE_TOOL.to_string(),
                 message_id: Some(response.to_string()),
+                model,
                 usage: Some(super::transcript::TokenUsage {
                     input: input.saturating_sub(cached),
                     output,
                     cache_read: cached,
-                    cache_creation: count("cache_write_input_tokens").unwrap_or(0),
+                    cache_creation,
+                    cache_creation_1h,
+                    reasoning,
+                    web_search_requests,
                 }),
                 ..ToolCall::default()
             }],
@@ -644,8 +674,35 @@ mod tests {
                 output: 1259,
                 cache_read: 5888,
                 cache_creation: 3,
+                cache_creation_1h: 0,
+                reasoning: 86,
+                web_search_requests: 0,
             })
         );
+    }
+
+    #[test]
+    fn codex_usage_captures_model_from_turn_context() {
+        let mut p = CodexParser::default();
+        p.parse(
+            r#"{"timestamp":"2026-09-01T12:00:00.000Z","type":"session_meta","payload":{"id":"T-model","cwd":"/repo"}}"#,
+        );
+        p.parse(
+            r#"{"timestamp":"2026-09-01T12:00:01.000Z","type":"turn_context","payload":{"cwd":"/repo","model":"gpt-5.3-codex"}}"#,
+        );
+        let parsed = p.parse(&token_record(
+            "resp_model_1",
+            r#"{"input_tokens":1000,"cached_input_tokens":200,"output_tokens":50,"reasoning_output_tokens":12}"#,
+        ));
+        assert_eq!(parsed.calls.len(), 1);
+        let call = &parsed.calls[0];
+        assert_eq!(call.action(), "session.usage");
+        assert_eq!(call.model.as_deref(), Some("gpt-5.3-codex"));
+        let usage = call.usage.expect("usage");
+        assert_eq!(usage.input, 800);
+        assert_eq!(usage.cache_read, 200);
+        assert_eq!(usage.output, 50);
+        assert_eq!(usage.reasoning, 12);
     }
 
     #[test]

@@ -1,0 +1,137 @@
+{
+  "schema_version": 1,
+  "cases": [
+    {
+      "name": "claude-fable-5-1 flat + 5m + 1h + search",
+      "model": "claude-fable-5-1",
+      "uncached_input": 1000,
+      "output": 500,
+      "cache_read": 2000,
+      "cache_write_5m": 400,
+      "cache_write_1h": 200,
+      "reasoning": 100,
+      "web_search_requests": 2,
+      "expected_nano_usd": 64500000
+    },
+    {
+      "name": "claude-fable-5 flat + cache read",
+      "model": "claude-fable-5",
+      "uncached_input": 500,
+      "output": 200,
+      "cache_read": 1000,
+      "cache_write_5m": 100,
+      "cache_write_1h": 0,
+      "reasoning": 50,
+      "web_search_requests": 0,
+      "expected_nano_usd": 17250000
+    },
+    {
+      "name": "deny-interrupt.jsonl:L158 claude-opus-5-5 1h cache write",
+      "model": "claude-opus-5-5",
+      "uncached_input": 8,
+      "output": 706,
+      "cache_read": 134014,
+      "cache_write_5m": 0,
+      "cache_write_1h": 24259,
+      "reasoning": 0,
+      "web_search_requests": 0,
+      "expected_nano_usd": 235026800
+    },
+    {
+      "name": "deny-interrupt.jsonl:L158 delta claude-opus-5-5",
+      "model": "claude-opus-5-5",
+      "uncached_input": 4,
+      "output": 542,
+      "cache_read": 53697,
+      "cache_write_5m": 0,
+      "cache_write_1h": 60,
+      "reasoning": 0,
+      "web_search_requests": 0,
+      "expected_nano_usd": 22075400
+    },
+    {
+      "name": "claude-opus-5 mixed cache TTLs + search",
+      "model": "claude-opus-5",
+      "uncached_input": 200,
+      "output": 100,
+      "cache_read": 1000,
+      "cache_write_5m": 80,
+      "cache_write_1h": 40,
+      "reasoning": 20,
+      "web_search_requests": 1,
+      "expected_nano_usd": 14900000
+    },
+    {
+      "name": "claude-opus-4-8 flat",
+      "model": "claude-opus-4-8",
+      "uncached_input": 300,
+      "output": 150,
+      "cache_read": 500,
+      "cache_write_5m": 200,
+      "cache_write_1h": 100,
+      "reasoning": 0,
+      "web_search_requests": 0,
+      "expected_nano_usd": 7750000
+    },
+    {
+      "name": "claude-sonnet-5-5 flat + 1h cache",
+      "model": "claude-sonnet-5-5",
+      "uncached_input": 1000,
+      "output": 400,
+      "cache_read": 5000,
+      "cache_write_5m": 200,
+      "cache_write_1h": 300,
+      "reasoning": 100,
+      "web_search_requests": 0,
+      "expected_nano_usd": 8200000
+    },
+    {
+      "name": "claude-sonnet-5 flat",
+      "model": "claude-sonnet-5",
+      "uncached_input": 1000,
+      "output": 400,
+      "cache_read": 5000,
+      "cache_write_5m": 200,
+      "cache_write_1h": 0,
+      "reasoning": 0,
+      "web_search_requests": 1,
+      "expected_nano_usd": 17500000
+    },
+    {
+      "name": "claude-haiku-5-5 at 100k threshold (short tier)",
+      "model": "claude-haiku-5-5",
+      "uncached_input": 10000,
+      "output": 1000,
+      "cache_read": 80000,
+      "cache_write_5m": 8000,
+      "cache_write_1h": 2000,
+      "reasoning": 200,
+      "web_search_requests": 0,
+      "expected_nano_usd": 3700000
+    },
+    {
+      "name": "claude-haiku-5-5 above 100k threshold (long tier)",
+      "model": "claude-haiku-5-5",
+      "uncached_input": 10001,
+      "output": 1000,
+      "cache_read": 80000,
+      "cache_write_5m": 8000,
+      "cache_write_1h": 2000,
+      "reasoning": 200,
+      "web_search_requests": 1,
+      "expected_nano_usd": 28500500
+    },
+    {
+      "name": "claude-haiku-4-5 flat",
+      "model": "claude-haiku-4-5",
+      "uncached_input": 1000,
+      "output": 500,
+      "cache_read": 4000,
+      "cache_write_5m": 400,
+      "cache_write_1h": 100,
+      "reasoning": 0,
+      "web_search_requests": 0,
+      "expected_nano_usd": 4600000
+    }
+  ]
+}

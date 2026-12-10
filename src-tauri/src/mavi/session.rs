@@ -143,11 +143,26 @@ struct PendingModeSwitch {
     tx: SummaryReply,
 }
 
+struct TurnSpendDelta {
+    session_id: String,
+    turn_index: u64,
+    cost_nano_usd: u64,
+    model: Option<String>,
+    input_tokens: u64,
+    output_tokens: u64,
+    cache_read_tokens: u64,
+    cache_creation_tokens: u64,
+    cache_creation_1h_tokens: u64,
+    web_search_requests: u64,
+    begun_message_ids: Vec<String>,
+}
+
 struct LineOutcome {
     entry: MaviEntry,
     mode_entry: Option<MaviEntry>,
     dirty: bool,
     turn_ended: Option<(Option<Fingerprint>, u32)>,
+    turn_spend_delta: Option<TurnSpendDelta>,
     mode_reply: Option<(SummaryReply, Result<MaviSummary, String>)>,
 }
 
@@ -1200,6 +1215,9 @@ impl Session {
                         batch.push(mode_entry);
                     }
                     status_dirty |= outcome.dirty;
+                    if let Some(delta) = outcome.turn_spend_delta {
+                        self.persist_turn_spend_delta(delta);
+                    }
                     if let Some((baseline, turn)) = outcome.turn_ended {
                         self.flush(&mut batch, &mut status_dirty);
                         self.finish_turn(baseline, turn);
@@ -1416,6 +1434,7 @@ impl Session {
         core.reconnecting = false;
         let mut dirty = false;
         let mut turn_ended = None;
+        let mut turn_spend_delta = None;
         let mut confirmed_mode: Option<String> = None;
         let mut pending_reply: Option<(SummaryReply, Result<(), String>)> = None;
         let mut mode_reply = None;
@@ -1466,8 +1485,26 @@ impl Session {
                     .as_ref()
                     .and_then(|v| v.get("total_cost_usd"))
                     .and_then(Value::as_f64)
+                    .filter(|c| c.is_finite() && *c >= 0.0)
                 {
+                    let prev_cost = core.cost_usd;
                     core.cost_usd = cost;
+                    let delta_usd = (cost - prev_cost).max(0.0);
+                    let delta_nano_usd = (delta_usd * 1_000_000_000.0).round() as u64;
+                    if delta_nano_usd > 0 {
+                        let session_id = core
+                            .conversation_id
+                            .clone()
+                            .filter(|s| !s.trim().is_empty())
+                            .unwrap_or_else(|| self.id.clone());
+                        turn_spend_delta = Some(Self::extract_turn_spend_delta(
+                            prepared.value.as_ref(),
+                            session_id,
+                            core.turn_ends,
+                            delta_nano_usd,
+                            self.model.as_deref(),
+                        ));
+                    }
                 }
                 dirty = true;
             }
@@ -1566,8 +1603,175 @@ impl Session {
             mode_entry,
             dirty,
             turn_ended,
+            turn_spend_delta,
             mode_reply,
         }
+    }
+
+    fn extract_turn_spend_delta(
+        value: Option<&Value>,
+        session_id: String,
+        turn_index: u64,
+        cost_nano_usd: u64,
+        fallback_model: Option<&str>,
+    ) -> TurnSpendDelta {
+        let mut model = fallback_model
+            .map(str::trim)
+            .filter(|m| !m.is_empty())
+            .map(str::to_string);
+        let mut input_tokens = 0u64;
+        let mut output_tokens = 0u64;
+        let mut cache_read_tokens = 0u64;
+        let mut cache_creation_tokens = 0u64;
+        let mut cache_creation_1h_tokens = 0u64;
+        let mut web_search_requests = 0u64;
+        let mut begun_message_ids = Vec::new();
+
+        if let Some(v) = value {
+            if let Some(ids) = v.get("begun_message_ids").and_then(Value::as_array) {
+                for id in ids {
+                    if let Some(s) = id.as_str().map(str::trim).filter(|s| !s.is_empty()) {
+                        begun_message_ids.push(s.to_string());
+                    }
+                }
+            }
+            // Prefer per-turn `model_usage_since_last_result`; fall back to
+            // cumulative `modelUsage` only on the first turn.
+            let per_model = v
+                .get("model_usage_since_last_result")
+                .and_then(Value::as_object)
+                .filter(|m| !m.is_empty())
+                .or_else(|| {
+                    (turn_index == 1)
+                        .then(|| v.get("modelUsage").and_then(Value::as_object))
+                        .flatten()
+                        .filter(|m| !m.is_empty())
+                });
+            if let Some(map) = per_model {
+                for (m_name, entry) in map {
+                    if model.is_none() || map.len() == 1 {
+                        let canonical = entry
+                            .get("canonicalModel")
+                            .and_then(Value::as_str)
+                            .unwrap_or(m_name.as_str())
+                            .trim();
+                        if !canonical.is_empty() {
+                            model = Some(canonical.to_string());
+                        }
+                    }
+                    input_tokens = input_tokens.saturating_add(
+                        entry
+                            .get("inputTokens")
+                            .and_then(Value::as_u64)
+                            .unwrap_or(0),
+                    );
+                    output_tokens = output_tokens.saturating_add(
+                        entry
+                            .get("outputTokens")
+                            .and_then(Value::as_u64)
+                            .unwrap_or(0),
+                    );
+                    cache_read_tokens = cache_read_tokens.saturating_add(
+                        entry
+                            .get("cacheReadInputTokens")
+                            .and_then(Value::as_u64)
+                            .unwrap_or(0),
+                    );
+                    cache_creation_tokens = cache_creation_tokens.saturating_add(
+                        entry
+                            .get("cacheCreationInputTokens")
+                            .and_then(Value::as_u64)
+                            .unwrap_or(0),
+                    );
+                    cache_creation_1h_tokens = cache_creation_1h_tokens.saturating_add(
+                        entry
+                            .get("cacheCreationEphemeral1hInputTokens")
+                            .and_then(Value::as_u64)
+                            .unwrap_or(0),
+                    );
+                    web_search_requests = web_search_requests.saturating_add(
+                        entry
+                            .get("webSearchRequests")
+                            .and_then(Value::as_u64)
+                            .unwrap_or(0),
+                    );
+                }
+            } else if let Some(u) = v.get("usage") {
+                input_tokens = u.get("input_tokens").and_then(Value::as_u64).unwrap_or(0);
+                output_tokens = u.get("output_tokens").and_then(Value::as_u64).unwrap_or(0);
+                cache_read_tokens = u
+                    .get("cache_read_input_tokens")
+                    .and_then(Value::as_u64)
+                    .unwrap_or(0);
+                cache_creation_tokens = u
+                    .get("cache_creation_input_tokens")
+                    .and_then(Value::as_u64)
+                    .unwrap_or(0);
+                cache_creation_1h_tokens = u
+                    .pointer("/cache_creation/ephemeral_1h_input_tokens")
+                    .and_then(Value::as_u64)
+                    .unwrap_or(0);
+                web_search_requests = u
+                    .pointer("/server_tool_use/web_search_requests")
+                    .and_then(Value::as_u64)
+                    .unwrap_or(0);
+            }
+        }
+
+        TurnSpendDelta {
+            session_id,
+            turn_index,
+            cost_nano_usd,
+            model,
+            input_tokens,
+            output_tokens,
+            cache_read_tokens,
+            cache_creation_tokens,
+            cache_creation_1h_tokens,
+            web_search_requests,
+            begun_message_ids,
+        }
+    }
+
+    fn persist_turn_spend_delta(&self, delta: TurnSpendDelta) {
+        let MaviTarget::Local { root } = &self.target else {
+            return;
+        };
+        let Ok(resolved) = crate::engine::git_cli::validate_repo(root) else {
+            return;
+        };
+        let repo_path = resolved.to_string_lossy().into_owned();
+        let mut detail = json!({
+            "source": "mavi_live",
+            "turn_index": delta.turn_index,
+            "cost_nano_usd": delta.cost_nano_usd,
+            "usage": {
+                "input": delta.input_tokens,
+                "output": delta.output_tokens,
+                "cache_read": delta.cache_read_tokens,
+                "cache_creation": delta.cache_creation_tokens,
+                "cache_creation_1h": delta.cache_creation_1h_tokens,
+                "web_search_requests": delta.web_search_requests,
+            }
+        });
+        if let Some(model) = &delta.model {
+            detail["model"] = json!(model);
+        }
+        if !delta.begun_message_ids.is_empty() {
+            detail["begun_message_ids"] = json!(delta.begun_message_ids);
+        }
+        let object = format!("mavi:{}:turn:{}", delta.session_id, delta.turn_index);
+        let _ = crate::ledger::append(crate::ledger::Draft {
+            repo_path,
+            action: crate::ingest::transcript::USAGE.to_string(),
+            object: Some(object),
+            session_id: Some(delta.session_id),
+            actor_kind: Some(crate::ledger::ActorKind::Agent),
+            actor_id: Some("mavi".to_string()),
+            outcome: Some(crate::ledger::Outcome::Ok),
+            detail_json: Some(detail.to_string()),
+            ..Default::default()
+        });
     }
 
     /// Updates touched files and background tasks from one line.

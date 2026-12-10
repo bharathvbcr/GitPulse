@@ -67,6 +67,9 @@ pub struct TokenUsage {
     pub output: u64,
     pub cache_read: u64,
     pub cache_creation: u64,
+    pub cache_creation_1h: u64,
+    pub reasoning: u64,
+    pub web_search_requests: u64,
 }
 
 /// Which transcript line a call came from, for the row's identity.
@@ -126,6 +129,17 @@ pub struct ToolCall {
     /// What a [`USAGE_TOOL`] row counted.
     #[serde(skip)]
     pub usage: Option<TokenUsage>,
+    /// Model identifier reported on a [`USAGE_TOOL`] row (e.g. `claude-opus-5-5`).
+    #[serde(skip)]
+    pub model: Option<String>,
+    /// Authoritative cost in nanodollars when reported directly by the source
+    /// (e.g. Manvi `ui.Event` `cost_nano_usd`).
+    #[serde(skip)]
+    pub cost_nano_usd: Option<u64>,
+    /// Number of unpriced steps reported by a Manvi `ui.Event` (non-zero means
+    /// `cost_nano_usd` is a lower bound rather than a complete bill).
+    #[serde(skip)]
+    pub unpriced_steps: u64,
     /// The call was moved to the background: its input said
     /// `run_in_background`, or its result was Claude Code's answer to a call
     /// that outlived its timeout (`toolUseResult.backgroundTaskId`). The result
@@ -640,7 +654,19 @@ struct UsageRecord<'a> {
 struct UsageMessage<'a> {
     #[serde(borrow)]
     id: Option<Cow<'a, str>>,
+    #[serde(borrow)]
+    model: Option<Cow<'a, str>>,
     usage: Option<UsageWire>,
+}
+
+#[derive(Deserialize)]
+struct CacheCreationWire {
+    ephemeral_1h_input_tokens: Option<u64>,
+}
+
+#[derive(Deserialize)]
+struct ServerToolUseWire {
+    web_search_requests: Option<u64>,
 }
 
 #[derive(Deserialize)]
@@ -649,16 +675,32 @@ struct UsageWire {
     output_tokens: Option<u64>,
     cache_read_input_tokens: Option<u64>,
     cache_creation_input_tokens: Option<u64>,
+    cache_creation: Option<CacheCreationWire>,
+    server_tool_use: Option<ServerToolUseWire>,
+    web_search_requests: Option<u64>,
 }
 
 impl UsageWire {
     /// `None` when the record counted nothing at all, which is not a response
     /// that used zero tokens.
     fn counts(&self) -> Option<TokenUsage> {
+        let cache_creation_1h = self
+            .cache_creation
+            .as_ref()
+            .and_then(|c| c.ephemeral_1h_input_tokens)
+            .unwrap_or(0);
+        let web_search_requests = self
+            .server_tool_use
+            .as_ref()
+            .and_then(|s| s.web_search_requests)
+            .or(self.web_search_requests)
+            .unwrap_or(0);
         if self.input_tokens.is_none()
             && self.output_tokens.is_none()
             && self.cache_read_input_tokens.is_none()
             && self.cache_creation_input_tokens.is_none()
+            && cache_creation_1h == 0
+            && web_search_requests == 0
         {
             return None;
         }
@@ -667,6 +709,9 @@ impl UsageWire {
             output: self.output_tokens.unwrap_or(0),
             cache_read: self.cache_read_input_tokens.unwrap_or(0),
             cache_creation: self.cache_creation_input_tokens.unwrap_or(0),
+            cache_creation_1h,
+            reasoning: 0,
+            web_search_requests,
         })
     }
 }
@@ -822,9 +867,27 @@ impl Reader {
                 cache_read_input_tokens: message["usage"]["cache_read_input_tokens"].as_u64(),
                 cache_creation_input_tokens: message["usage"]["cache_creation_input_tokens"]
                     .as_u64(),
+                cache_creation: message["usage"]["cache_creation"]
+                    .get("ephemeral_1h_input_tokens")
+                    .and_then(|v| v.as_u64())
+                    .map(|ephemeral_1h_input_tokens| CacheCreationWire {
+                        ephemeral_1h_input_tokens: Some(ephemeral_1h_input_tokens),
+                    }),
+                server_tool_use: message["usage"]["server_tool_use"]
+                    .get("web_search_requests")
+                    .and_then(|v| v.as_u64())
+                    .map(|web_search_requests| ServerToolUseWire {
+                        web_search_requests: Some(web_search_requests),
+                    }),
+                web_search_requests: message["usage"]["web_search_requests"].as_u64(),
             }
             .counts();
-            out.extend(self.note_usage(base, message["id"].as_str(), counts));
+            out.extend(self.note_usage(
+                base,
+                message["id"].as_str(),
+                message["model"].as_str(),
+                counts,
+            ));
         } else {
             let Ok(record) = serde_json::from_str::<UsageRecord<'_>>(line) else {
                 return LineOutcome::Unreadable;
@@ -852,6 +915,7 @@ impl Reader {
                     self.note_usage(
                         base,
                         message.and_then(|m| m.id.as_deref()),
+                        message.and_then(|m| m.model.as_deref()),
                         message
                             .and_then(|m| m.usage.as_ref())
                             .and_then(UsageWire::counts),
@@ -1049,14 +1113,22 @@ impl Reader {
         &mut self,
         base: ToolCall,
         message_id: Option<&str>,
+        model: Option<&str>,
         counts: Option<TokenUsage>,
     ) -> Vec<ToolCall> {
         let (Some(id), Some(counts)) = (message_id.filter(|id| !id.is_empty()), counts) else {
             return Vec::new();
         };
+        let model = model
+            .map(str::trim)
+            .filter(|m| !m.is_empty())
+            .map(str::to_string);
         if let Some(open) = &mut self.open_usage {
             if open.call.message_id.as_deref() == Some(id) {
                 open.call.usage = Some(counts);
+                if model.is_some() {
+                    open.call.model = model;
+                }
                 return Vec::new();
             }
         }
@@ -1068,6 +1140,7 @@ impl Reader {
             tool: USAGE_TOOL.to_string(),
             message_id: Some(id.to_string()),
             usage: Some(counts),
+            model,
             subagent_id: self.subagent_id.clone(),
             ..base
         };
@@ -2831,7 +2904,10 @@ mod reader_tests {
                 input: 3,
                 output: 42,
                 cache_read: 100,
-                cache_creation: 7
+                cache_creation: 7,
+                cache_creation_1h: 0,
+                reasoning: 0,
+                web_search_requests: 0,
             }
         );
         assert_eq!(closed[0].message_id.as_deref(), Some("m1"));
@@ -2919,5 +2995,53 @@ mod reader_tests {
         let shown = format!("{done:?}");
         assert!(!shown.contains("SYNTHETIC-OUTPUT"));
         assert!(!shown.contains("SYNTHETIC-REASONING"));
+    }
+
+    #[test]
+    fn claude_usage_captures_model_1h_cache_and_web_search_requests() {
+        // Mirrors deny-interrupt.jsonl:L158 plus web_search_requests.
+        let line = serde_json::json!({
+            "type": "assistant",
+            "sessionId": "S-opus",
+            "timestamp": "2026-11-23T06:00:00.000Z",
+            "cwd": "/repo",
+            "message": {
+                "id": "msg-opus-1",
+                "model": "claude-opus-5-5",
+                "content": [{"type": "text", "text": "ok"}],
+                "usage": {
+                    "input_tokens": 8,
+                    "output_tokens": 706,
+                    "cache_read_input_tokens": 134014,
+                    "cache_creation_input_tokens": 24259,
+                    "cache_creation": {
+                        "ephemeral_5m_input_tokens": 0,
+                        "ephemeral_1h_input_tokens": 24259
+                    },
+                    "server_tool_use": {
+                        "web_search_requests": 2
+                    }
+                }
+            }
+        })
+        .to_string();
+
+        let mut reader = Reader::new(None);
+        feed(&mut reader, 0, &line);
+        let rows: Vec<ToolCall> = reader
+            .finish(true)
+            .into_iter()
+            .filter(|c| c.tool == USAGE_TOOL)
+            .collect();
+        assert_eq!(rows.len(), 1);
+        let row = &rows[0];
+        assert_eq!(row.model.as_deref(), Some("claude-opus-5-5"));
+        let u = row.usage.expect("usage");
+        assert_eq!(u.input, 8);
+        assert_eq!(u.output, 706);
+        assert_eq!(u.cache_read, 134014);
+        assert_eq!(u.cache_creation, 24259);
+        assert_eq!(u.cache_creation_1h, 24259);
+        assert_eq!(u.web_search_requests, 2);
     }
 }

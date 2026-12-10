@@ -42,6 +42,7 @@
 mod codex;
 mod flight;
 mod lines;
+pub(crate) mod manvi;
 mod pass;
 mod source;
 pub mod transcript;
@@ -562,12 +563,28 @@ fn transcript_draft(
     }
     if let Some(usage) = call.usage {
         detail["message_id"] = call.message_id.clone().into();
-        detail["usage"] = serde_json::json!({
+        if let Some(model) = &call.model {
+            detail["model"] = model.clone().into();
+        }
+        let mut usage_obj = serde_json::json!({
             "input": usage.input,
             "output": usage.output,
             "cache_read": usage.cache_read,
             "cache_creation": usage.cache_creation,
+            "cache_creation_1h": usage.cache_creation_1h,
+            "web_search_requests": usage.web_search_requests,
         });
+        if usage.reasoning > 0 {
+            usage_obj["reasoning"] = usage.reasoning.into();
+        }
+        detail["usage"] = usage_obj;
+        if let Some(cost_nano_usd) = call.cost_nano_usd {
+            detail["cost_nano_usd"] = cost_nano_usd.into();
+        }
+        if call.unpriced_steps > 0 {
+            detail["unpriced_steps"] = call.unpriced_steps.into();
+            detail["is_lower_bound"] = true.into();
+        }
     } else if let Some(word) = call.result.word() {
         // What the result said, in words the column cannot say: the column has
         // no "unknown", so a call whose result was never read is `ok` there
