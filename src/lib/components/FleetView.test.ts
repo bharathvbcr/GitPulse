@@ -570,3 +570,37 @@ describe("FleetView agent sessions", () => {
     expect(agentKindsTitle([])).toBe("Show this repository in Agents.");
   });
 });
+
+describe("FleetView grid, virtualization, search, and popover contracts", () => {
+  it("uses a unified ARIA CSS Grid with keyed VirtualList and bound scrollTop", () => {
+    expect(source).toContain('role="grid"');
+    expect(source).toContain('role="columnheader"');
+    expect(source).toContain('role="gridcell"');
+    expect(source).toContain("gridTemplateColumns");
+    expect(source).toContain("key={(row) => row.path}");
+    expect(source).toContain("bind:scrollTop={virtualScrollTop}");
+    expect(source).not.toContain("table-fixed");
+  });
+
+  it("checks collapsed-band matches before the empty search state", () => {
+    const collapsedBranch = source.indexOf("visibleRows.length === 0 && matched.length > 0");
+    const emptySearchBranch = source.indexOf('visibleRows.length === 0 && query.trim() !== ""');
+    expect(collapsedBranch).toBeGreaterThan(-1);
+    expect(emptySearchBranch).toBeGreaterThan(collapsedBranch);
+  });
+
+  it("wires the Columns menu through use:popover, out:popoverExit, and restoreFocusTo", () => {
+    expect(source).toContain("use:popover={columnMenuPopover}");
+    expect(source).toContain("out:popoverExit");
+    expect(source).toContain("restoreFocusTo(columnToggleEl)");
+  });
+
+  it("expands collapsed bands in focusRow before focusing the row", () => {
+    const fnStart = source.indexOf("async function focusRow(path: string)");
+    expect(fnStart).toBeGreaterThan(-1);
+    const fnBody = source.slice(fnStart, fnStart + 600);
+    expect(fnBody).toContain("ordered.find");
+    expect(fnBody).toContain("collapsedBands");
+    expect(fnBody).toContain("await tick()");
+  });
+});

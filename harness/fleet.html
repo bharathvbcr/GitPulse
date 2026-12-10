@@ -52,6 +52,7 @@
       });
       /** The ledger, as cmd_fleet_record_metrics leaves it. */
       const ledger = {};
+      let provideCommits = false;
       const facet = (path) => ({
         repo_path: path, ok: true, error: "", worktrees_ok: true, worktrees_error: "", worktrees: 1,
         agents: {
@@ -60,7 +61,20 @@
           live: { ok: true, sessions: 0, kinds: [], worktrees: [] },
         },
         last_commit_ok: true, last_commit_epoch: nowEpoch - 3600,
-        commits_ok: false, commits_error: "git log refused", commits: null,
+        commits_ok: provideCommits,
+        commits_error: provideCommits ? "" : "git log refused",
+        commits: provideCommits
+          ? {
+              window_days: 30,
+              commits: path === ALPHA ? 12 : 1,
+              authors: 1,
+              active_days: 4,
+              recent: path === ALPHA ? 5 : 1,
+              prior: 2,
+              daily: [...new Array(29).fill(0), path === ALPHA ? 5 : 1],
+              capped: false,
+            }
+          : null,
         metrics_ok: true, metrics_error: "", metrics: ledger[path] ?? null,
       });
 
@@ -136,7 +150,7 @@
         transformCallback: (cb) => cb,
       };
 
-      const { mount, tick } = await import("svelte");
+      const { mount, unmount, tick } = await import("svelte");
       const { get } = await import("svelte/store");
       const { createChecks } = await import("./checks.ts");
       const { repoStore } = await import("../src/lib/stores/repoStore.ts");
@@ -160,10 +174,10 @@
       const rows = () => $$('[data-testid="fleet-row"]');
       const rowOf = (label) => rows().find((tr) => words($("[data-fleet-row]", tr)).startsWith(label));
       const rowLabels = () => rows().map((tr) => words($("[data-fleet-row] .font-medium", tr)));
-      const th = (label) => $$("thead th", view()).find((el) => words(el).replace(/[▲▼]/g, "").trim() === label);
+      const th = (label) => $$('[role="columnheader"]', view()).find((el) => words(el).replace(/[▲▼]/g, "").trim() === label);
       const headerButton = (label) => $("button", th(label));
-      const columnIndex = (label) => $$("thead th", view()).indexOf(th(label));
-      const cellOf = (label, column) => $$("td", rowOf(label))[columnIndex(column)];
+      const columnIndex = (label) => $$('[role="columnheader"]', view()).indexOf(th(label));
+      const cellOf = (label, column) => $$('[role="gridcell"]', rowOf(label))[columnIndex(column)];
       const totals = () => $('[data-testid="fleet-totals"]');
       const reading = (label) => $$(":scope > span", totals()).find((el) => words(el).startsWith(label.toUpperCase()) || words(el).startsWith(label));
       const button = (name) => $$("button", view()).find((el) => words(el) === name);
@@ -181,7 +195,7 @@
           interfaceStore.setGlobalSurface("fleet");
           for (const path of [ALPHA, BETA, DOT, OLD]) await repoStore.openRepo(path, { activate: path === ALPHA });
           await repoStore.closeTab(get(repoStore).openTabs.find((t) => t.path === OLD).id);
-          mount(FleetView, { target: $("#stage") });
+          let app = mount(FleetView, { target: $("#stage") });
           await until(() => count("cmd_fleet_snapshot") >= 1 && !!th("Repository"));
           await settle();
 
@@ -269,6 +283,19 @@
           check("…and says, by column and count, what hiding it costs", () =>
             words($('[data-testid="fleet-hidden-failures"]')).includes("Storage (1)"));
 
+          // ---- Columns menu dismisses on outside click and Escape --------------------
+          view().dispatchEvent(new PointerEvent("pointerdown", { bubbles: true, cancelable: true }));
+          await until(() => !$('[data-testid="fleet-columns-menu"]'));
+          check("clicking outside the Columns menu closes it", () => !$('[data-testid="fleet-columns-menu"]'));
+          $('[data-testid="fleet-columns-toggle"]').click();
+          await until(() => !!$('[data-testid="fleet-columns-menu"]'));
+          key(window, { key: "Escape" });
+          await until(() => !$('[data-testid="fleet-columns-menu"]'));
+          await settle();
+          check("Escape closes the Columns menu and restores focus to its trigger", () =>
+            !$('[data-testid="fleet-columns-menu"]') &&
+            document.activeElement === $('[data-testid="fleet-columns-toggle"]'));
+
           // ---- the page shortcuts belong to the view ---------------------------------
           const filterBox = () => $("#gitpulse-fleet-filter");
           key(window, { key: "/" });
@@ -310,6 +337,8 @@
           check("r re-runs the cheap sweep", () => count("cmd_fleet_snapshot") === sweeps + 1);
           check("each shortcut has a real control behind it", () =>
             !!filterBox() && !!button("Refresh") && $$("button[aria-expanded]", view()).some((el) => /Pulse/i.test(words(el))));
+          $('[data-testid="fleet-columns-toggle"]').click();
+          await settle();
           button("Show all columns").click();
           await settle();
           check("Show all columns brings the column and its failure back, and the notice goes", () =>
@@ -375,7 +404,7 @@
 
           // ---- removing a repository -------------------------------------------------------
           check("the actions column is named for assistive technology", () =>
-            $$("thead th", view()).at(-1).querySelector(".sr-only")?.textContent.trim() === "Actions");
+            $$('[role="columnheader"]', view()).at(-1).querySelector(".sr-only")?.textContent.trim() === "Actions");
           const removeOf = (label) => $('[data-testid="fleet-remove-repo"]', rowOf(label));
           check("an open row's remove says it closes the repository; a recent one's does not", () =>
             removeOf("beta").title === "Remove beta from Fleet (closes repository)" && removeOf("old-recent").title === "Remove old-recent from Fleet" &&
@@ -393,6 +422,112 @@
           removeOf("beta").click();
           await until(() => !rowOf("beta"));
           check("the remove button closes an open repository", () => !get(repoStore).openTabs.some((t) => t.path === BETA));
+
+          // ---- collapsed-band search & FleetPulse band expansion -----------------------
+          // Re-open beta (uncommitted) alongside alpha (clean) and remount on default severity sort.
+          await repoStore.openRepo(BETA, { activate: false });
+          provideCommits = true;
+          unmount(app);
+          app = mount(FleetView, { target: $("#stage") });
+          await until(() => !!$('[data-testid="fleet-band"]', view()) && !$('[data-testid="fleet-pulse-empty"]'));
+          await settle();
+          // Explicitly toggle Clean open then collapsed so bandsTouched is true and Clean is collapsed.
+          const cleanBandToggle = () => $('[data-testid="fleet-band"][data-severity="clean"] [data-testid="fleet-band-toggle"]', view());
+          if (cleanBandToggle()?.getAttribute("aria-expanded") === "true") {
+            cleanBandToggle().click();
+            await settle();
+          } else if (cleanBandToggle()) {
+            cleanBandToggle().click();
+            await settle();
+            cleanBandToggle().click();
+            await settle();
+          }
+          await search("alpha");
+          check("searching inside a collapsed band shows real match count and collapsed-band notice", () =>
+            words($('[data-testid="fleet-match-count"]', view())).includes("1 of 2 match") &&
+            words($('[data-testid="fleet-match-count"]', view())).includes("in collapsed") &&
+            words(view()).includes("Matches are in collapsed bands") &&
+            !words(view()).includes("Nothing matches that") &&
+            !!button("Expand all"));
+          button("Expand all").click();
+          await settle();
+          check("Expand all reveals the hidden search match", () => !!rowOf("alpha"));
+          await search("");
+          // Collapse Clean again, then click alpha in FleetPulse movers.
+          cleanBandToggle().click();
+          await settle();
+          check("Clean band is collapsed before FleetPulse jump", () =>
+            cleanBandToggle().getAttribute("aria-expanded") === "false" && !rowOf("alpha"));
+          const pulseAlphaBtn = $$('[data-testid="fleet-pulse"] button', view()).find((el) =>
+            words(el).startsWith("alpha "),
+          );
+          pulseAlphaBtn.click();
+          await settle();
+          check("clicking a collapsed repository in FleetPulse expands its band and focuses its row", () =>
+            cleanBandToggle().getAttribute("aria-expanded") === "true" &&
+            !!rowOf("alpha") &&
+            document.activeElement === $("[data-fleet-row]", rowOf("alpha")));
+
+          // ---- virtualized >35-repo grid alignment & keyed roving focus ----------------
+          const extraPaths = Array.from({ length: 36 }, (_, i) => `/fleet/repo-${String(i).padStart(2, "0")}`);
+          for (const path of extraPaths) await repoStore.openRepo(path, { activate: false });
+          await settle();
+          headerButton("Repository").click();
+          await settle();
+          const scroller = () => $('[role="grid"] .overflow-auto', view());
+          const headersAlignedWithRow = (rowEl) => {
+            const headers = $$('[role="columnheader"]', view());
+            const cells = $$('[role="gridcell"]', rowEl);
+            if (headers.length !== cells.length) return false;
+            return headers.every((h, i) => {
+              const hr = h.getBoundingClientRect();
+              const cr = cells[i].getBoundingClientRect();
+              return Math.abs(hr.left - cr.left) <= 2 && Math.abs(hr.width - cr.width) <= 2;
+            });
+          };
+          check("sorting >35 repositories renders bounded virtualized rows aligned with headers", () =>
+            rows().length > 0 &&
+            rows().length < 36 &&
+            headersAlignedWithRow(rows()[0]));
+          // Scroll down and verify alignment persists and later rows render.
+          scroller().scrollTop = 600;
+          scroller().dispatchEvent(new Event("scroll"));
+          await settle();
+          check("scrolling virtualized grid keeps cells aligned with column headers", () =>
+            rows().length > 0 &&
+            rows().length < 36 &&
+            headersAlignedWithRow(rows()[0]));
+          // Focus a virtualized row, toggle sort direction (reorder), verify roving focus stays on same repo.
+          scroller().scrollTop = 0;
+          scroller().dispatchEvent(new Event("scroll"));
+          await settle();
+          const targetRowEl = rowOf("alpha");
+          const targetBtn = $("[data-fleet-row]", targetRowEl);
+          targetBtn.focus();
+          await settle();
+          headerButton("Repository").click(); // reverse sort: alpha moves to the bottom
+          await settle();
+          check("reordering virtualized rows does not hand focus to an unrelated repository", () => {
+            const active = document.activeElement;
+            if (!active || !active.hasAttribute("data-fleet-row")) return true;
+            return words(active).startsWith("alpha");
+          });
+          // Pressing End on a focused virtualized row scrolls the last row into view and focuses it.
+          const firstVisibleBtn = $("[data-fleet-row]", rows()[0]);
+          firstVisibleBtn.focus();
+          key(firstVisibleBtn, { key: "End" });
+          await settle();
+          check("End key scrolls off-screen virtualized row into view and focuses it", () =>
+            document.activeElement?.getAttribute("data-fleet-row") === String(37));
+          // Removing a focused virtualized row does not shift focus to an unrelated repository.
+          const lastRepoLabel = words($(".font-medium", document.activeElement));
+          key(document.activeElement, { key: "Delete" });
+          await settle();
+          check("removing a focused virtualized row does not hand focus to another repository", () => {
+            const active = document.activeElement;
+            if (!active || !active.hasAttribute("data-fleet-row")) return true;
+            return words($(".font-medium", active)) === lastRepoLabel;
+          });
 
           check("no expensive scan ever ran except the ones asked for", () =>
             count("cmd_get_language_stats") === 2 && count("cmd_storage_scan") === 1 && count("cmd_scan_deps_health") === 0 && count("cmd_scan_coverage") === 0);
