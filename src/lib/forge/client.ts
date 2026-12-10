@@ -1,6 +1,7 @@
 import { invoke } from "../ipc/invoke";
 import type { GitHubContext } from "../github/types";
 import { taskWrite, type Task, type TaskDraft, type TaskStatus } from "../workbench/client";
+import type { IssueSnapshot, IssueSyncLink, linkGitHubIssue } from "../workbench/githubSync";
 
 /** Mirrors Rust `ForgeKind` (`#[serde(rename_all = "snake_case")]`). */
 export type ForgeKind = "git_hub" | "git_lab" | "bitbucket";
@@ -151,18 +152,74 @@ export function buildWorkbenchTaskFromImport(
   };
 }
 
+function originFromUrl(rawUrl: string | null | undefined): string | null {
+  if (!rawUrl) return null;
+  try {
+    return new URL(rawUrl).origin;
+  } catch {
+    return null;
+  }
+}
+
+export function buildTrackerSyncLinkInput(
+  imported: WorkbenchImportedTask,
+  taskId: string,
+  siteBaseUrl?: string | null,
+): Parameters<typeof linkGitHubIssue>[0] {
+  const canonical = imported.outbox_seed?.canonical_payload ?? {};
+  const rawState = typeof canonical.state === "string" ? canonical.state.toLowerCase() : "";
+  const state: "open" | "closed" =
+    rawState === "closed" || mapImportedStatusToWorkbench(imported.status) === "done"
+      ? "closed"
+      : "open";
+  const last_seen: IssueSnapshot = {
+    title: typeof canonical.title === "string" && canonical.title.trim() ? canonical.title : imported.title,
+    body: typeof canonical.body === "string" ? canonical.body : imported.description,
+    state,
+    labels: Array.isArray(canonical.labels)
+      ? canonical.labels.filter((l): l is string => typeof l === "string")
+      : [...imported.labels],
+    updated_at: imported.updated_at || null,
+  };
+  return {
+    task_id: taskId,
+    tracker_kind: imported.source_tracker,
+    external_key: imported.external_key,
+    external_id: imported.external_id,
+    site_base_url: siteBaseUrl?.trim() || originFromUrl(imported.external_url),
+    issue_url: imported.external_url || undefined,
+    outbound_opt_in: false,
+    last_seen,
+    outbox_seed: imported.outbox_seed as unknown as Record<string, unknown>,
+  };
+}
+
 export async function importTasksToWorkbench(
   items: readonly WorkbenchImportedTask[],
   repositoryId: string,
   putTaskFn: (input: Record<string, unknown>) => Promise<Task>,
   makeRequestId: () => string,
-): Promise<{ imported: Task[]; failed: Array<{ id: string; error: string }> }> {
+  options?: {
+    linkSyncFn?: typeof linkGitHubIssue;
+    siteBaseUrl?: string | null;
+  },
+): Promise<{
+  imported: Task[];
+  linked: IssueSyncLink[];
+  failed: Array<{ id: string; error: string }>;
+}> {
   const imported: Task[] = [];
+  const linked: IssueSyncLink[] = [];
   const failed: Array<{ id: string; error: string }> = [];
   for (const item of items) {
     try {
       const payload = buildWorkbenchTaskFromImport(item, repositoryId, makeRequestId());
-      imported.push(await putTaskFn(payload));
+      const saved = await putTaskFn(payload);
+      imported.push(saved);
+      if (options?.linkSyncFn) {
+        const linkInput = buildTrackerSyncLinkInput(item, saved.id, options.siteBaseUrl);
+        linked.push(await options.linkSyncFn(linkInput));
+      }
     } catch (err) {
       failed.push({
         id: item.id,
@@ -170,5 +227,5 @@ export async function importTasksToWorkbench(
       });
     }
   }
-  return { imported, failed };
+  return { imported, linked, failed };
 }

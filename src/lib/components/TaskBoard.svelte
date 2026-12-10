@@ -5,7 +5,7 @@
   import { createResizeObservation } from "../dom/observeResize";
   import { onMount, tick, untrack } from "svelte";
   import { invoke } from "../ipc/invoke";
-  import { AlertTriangle, Archive, ArrowDownWideNarrow, ArrowUpDown, Bot, Check, CircleAlert, CircleQuestionMark, ListFilter, ChevronDown, ChevronRight, ChevronUp, Clipboard, CornerDownRight, Ellipsis, Eye, EyeOff, FolderSync, Import, Inbox, LayoutGrid, List, Merge, PanelLeft, Plus, RefreshCw, Search, Sparkles, SquarePen, Trash2, Undo2, X } from "@lucide/svelte";
+  import { AlertTriangle, Archive, ArrowDownWideNarrow, ArrowLeftRight, ArrowUpDown, Bot, Check, CircleAlert, CircleQuestionMark, ListFilter, ChevronDown, ChevronRight, ChevronUp, Clipboard, CornerDownRight, Ellipsis, Eye, EyeOff, FolderSync, Import, Inbox, LayoutGrid, List, Merge, PanelLeft, Plus, RefreshCw, Search, Sparkles, SquarePen, Trash2, Undo2, X } from "@lucide/svelte";
   import { isMacOS } from "../platform";
   import { createListenerTracker } from "../dom/listenerTracker";
   import { createAdaptiveTimer } from "../runtime/adaptiveTimer";
@@ -106,14 +106,66 @@
   import LazyView, { type ViewLoader } from "./LazyView.svelte";
   import LazyMount from "./LazyMount.svelte";
   import { describeFailure, unknownState } from "../ui/copy/describeFailure";
+  import { listGitHubIssueSync, listOutboxEntries, type SyncTrackerKind } from "../workbench/githubSync";
+  import { issueSyncDrawerStore } from "../stores/issueSyncStore";
 
   const loadCampaignsMatrixPanel: ViewLoader = () => import("./campaigns/CampaignsMatrixPanel.svelte");
   const loadForgeImportModal = () => import("./forge/ForgeImportModal.svelte");
+  const loadTrackerSyncDrawer = () => import("./forge/TrackerSyncDrawer.svelte");
   let showCampaigns = $state(false);
   let forgeImportOpen = $state(false);
   let forgeImportMounted = $state(false);
+  let trackerSyncOpen = $state(false);
+  let trackerSyncMounted = $state(false);
+  let trackerSyncInitialTab = $state<"inbound" | "outbound">("inbound");
+  let trackerSyncInitialTracker = $state<"all" | SyncTrackerKind>("all");
+  let trackerSyncFocusTaskId = $state<string | null>(null);
+  let syncPendingProposals = $state(0);
+  let syncConflictCount = $state(0);
+  const syncBadgeTotal = $derived(syncPendingProposals + syncConflictCount);
+
+  async function refreshIssueSyncSummary() {
+    try {
+      const [syncPage, outboxPage] = await Promise.all([
+        listGitHubIssueSync({ only_pending: true, limit: 100 }),
+        listOutboxEntries({ limit: 100 }),
+      ]);
+      syncPendingProposals = syncPage.items.filter((item) => item.pending_proposal !== null).length;
+      syncConflictCount = outboxPage.items.filter(
+        (entry) => entry.state === "conflict" || entry.state === "outcome_unknown",
+      ).length;
+    } catch {
+      // Sync summary is non-blocking; leave counts unchanged if host is unavailable.
+    }
+  }
+
+  function openTrackerSyncDrawer(options: {
+    tab?: "inbound" | "outbound";
+    tracker?: "all" | SyncTrackerKind;
+    taskId?: string | null;
+  } = {}) {
+    trackerSyncInitialTab = options.tab ?? "inbound";
+    trackerSyncInitialTracker = options.tracker ?? "all";
+    trackerSyncFocusTaskId = options.taskId ?? null;
+    trackerSyncOpen = true;
+  }
+
   $effect(() => {
     if (forgeImportOpen) forgeImportMounted = true;
+  });
+  $effect(() => {
+    if (trackerSyncOpen) trackerSyncMounted = true;
+  });
+  $effect(() => {
+    const request = $issueSyncDrawerStore;
+    if (request) {
+      openTrackerSyncDrawer({
+        tab: request.tab,
+        tracker: request.tracker,
+        taskId: request.taskId ?? null,
+      });
+      issueSyncDrawerStore.clear();
+    }
   });
 
   let { repositoryPath = null, active = true, acceptsOpenRequests = false }: {
@@ -854,7 +906,11 @@
    * overwritten by an answer read before it.
    */
   async function loadBoard(target: Scope = scope, current: SearchPlan = plan, quiet = false): Promise<boolean> {
-    return (await readBoard(target, current, quiet)) === "applied";
+    const applied = (await readBoard(target, current, quiet)) === "applied";
+    if (applied) {
+      void refreshIssueSyncSummary();
+    }
+    return applied;
   }
   /**
    * `loadBoard`, saying why when it did not apply: the reader started something
@@ -3100,6 +3156,26 @@
           <TaskViewMenu disabled={!initialized} board={viewBoard} boardName={title} />
         </div>
         <div class="tool-group tool-group-end" role="group" aria-label="Manvi">
+          <button
+            type="button"
+            class="gp-btn"
+            data-testid="task-issue-sync-btn"
+            aria-pressed={trackerSyncOpen}
+            disabled={!initialized}
+            title={syncBadgeTotal > 0
+              ? `Issue Sync: ${syncPendingProposals} pending ${syncPendingProposals === 1 ? "proposal" : "proposals"}, ${syncConflictCount} ${syncConflictCount === 1 ? "conflict" : "conflicts"}`
+              : "Review inbound proposals and outbound sync queue for GitHub, Linear, and Jira"}
+            onclick={() => openTrackerSyncDrawer()}
+          >
+            <ArrowLeftRight size={12} />Issue Sync
+            {#if syncBadgeTotal > 0}
+              <span
+                class="gp-chip sync-summary-badge"
+                class:has-conflict={syncConflictCount > 0}
+                data-testid="task-issue-sync-badge"
+              >{syncBadgeTotal}</span>
+            {/if}
+          </button>
           <button type="button" class="gp-btn" data-testid="task-import-issues-btn" disabled={!initialized} title="Import Linear or Jira issues onto the Task Board" onclick={() => { forgeImportOpen = true; }}><Import size={12} />Import issues</button>
           <button type="button" class="gp-btn" data-testid="task-campaigns-toggle" aria-pressed={showCampaigns} disabled={!initialized} title="Campaign DAGs and Best-of-N Worktree Races" onclick={() => { showCampaigns = !showCampaigns; }}>Campaigns &amp; Races</button>
           <button type="button" class="gp-btn" data-testid="task-suggest-toggle" aria-pressed={showSuggest} aria-controls="task-suggest" disabled={!initialized} title="Ask Manvi which tasks to start next, ranked by priority, severity, due date and blockers" onclick={toggleSuggest}><Sparkles size={12} />Suggest next</button>
@@ -3642,7 +3718,30 @@
       initialTab: "trackers",
       repositoryId: scope.kind === "repository" ? scope.id : (repositories[0]?.id ?? null),
       onClose: () => (forgeImportOpen = false),
-      onImported: () => void loadBoard(),
+      onImported: () => {
+        void loadBoard();
+        void refreshIssueSyncSummary();
+      },
+    }}
+  />
+{/if}
+{#if trackerSyncMounted}
+  <LazyMount
+    load={loadTrackerSyncDrawer}
+    name="Issue Sync"
+    props={{
+      isOpen: trackerSyncOpen,
+      initialTab: trackerSyncInitialTab,
+      initialTracker: trackerSyncInitialTracker,
+      focusTaskId: trackerSyncFocusTaskId,
+      onClose: () => {
+        trackerSyncOpen = false;
+        void refreshIssueSyncSummary();
+      },
+      onMutated: () => {
+        void loadBoard();
+        void refreshIssueSyncSummary();
+      },
     }}
   />
 {/if}

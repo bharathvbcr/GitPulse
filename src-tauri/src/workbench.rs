@@ -727,11 +727,41 @@ impl WorkbenchState {
         if method == "queue.verify_combined" {
             return queue_driver::verify_combined(self, input);
         }
+        if method == "github_sync.link" {
+            return github_sync::link(self, input);
+        }
+        if method == "github_sync.get" {
+            return github_sync::get_sync(self, input);
+        }
+        if method == "github_sync.list" {
+            return github_sync::list_sync(self, input);
+        }
         if method == "github_sync.poll" {
             return github_sync::poll(self, input);
         }
+        if method == "github_sync.accept" {
+            return github_sync::accept(self, input);
+        }
+        if method == "github_sync.dismiss" {
+            return github_sync::dismiss(self, input);
+        }
+        if method == "outbox.preview" {
+            return github_sync::outbox_preview(self, input);
+        }
+        if method == "outbox.enqueue" {
+            return github_sync::outbox_enqueue(self, input);
+        }
+        if method == "outbox.get" {
+            return github_sync::outbox_get(self, input);
+        }
+        if method == "outbox.list" {
+            return github_sync::outbox_list(self, input);
+        }
         if method == "outbox.deliver" {
             return github_sync::deliver(self, input);
+        }
+        if method == "outbox.cancel" {
+            return github_sync::outbox_cancel(self, input);
         }
         if method == "runs.prepare_managed" {
             return terminal_launch::prepare_managed(self, input);

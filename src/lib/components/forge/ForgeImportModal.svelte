@@ -17,6 +17,7 @@
   } from "../../forge/client";
   import type { GitHubContext } from "../../github/types";
   import { newID, putTask, type Task } from "../../workbench/client";
+  import { linkGitHubIssue } from "../../workbench/githubSync";
   import { currentRepoPath } from "../../stores/repoStore";
   import { LAYERS } from "../../ui/layers";
   import { trapFocus } from "../../ui/focusTrap";
@@ -195,14 +196,23 @@
     error = null;
     notice = null;
     try {
-      const { imported, failed } = await importTasksToWorkbench(chosen, repositoryId, putTask, newID);
+      const { imported, linked, failed } = await importTasksToWorkbench(
+        chosen,
+        repositoryId,
+        putTask,
+        newID,
+        {
+          linkSyncFn: linkGitHubIssue,
+          siteBaseUrl: trackerKind === "jira" ? jiraBaseUrl : null,
+        },
+      );
       if (imported.length > 0) {
         onImported?.(imported);
       }
       if (failed.length > 0) {
         error = `Imported ${imported.length} issue(s); ${failed.length} failed (${failed[0]?.error}).`;
       } else {
-        notice = `Imported ${imported.length} issue(s) onto the Task Board.`;
+        notice = `Imported ${imported.length} issue(s) (${linked.length} sync-linked) onto the Task Board.`;
       }
     } catch (err) {
       error = formatError(err);

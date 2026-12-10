@@ -121,4 +121,10 @@ describe("IssueTaskActions task integration", () => {
     expect(source).toContain("<span>Try again</span>");
     expect(source).toContain("Task import paused");
   });
+
+  it("registers GitHub sync links on import and opens Issue Sync when remote updates are pending", () => {
+    expect(source).toContain("linkGitHubIssue");
+    expect(source).toContain("listGitHubIssueSync");
+    expect(source).toContain("issueSyncDrawerStore.requestOpen");
+  });
 });
