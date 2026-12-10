@@ -11,9 +11,11 @@
 import {
   clampToGamut,
   contrastRatio,
+  normalizeHue,
   oklchToRgb,
   relativeLuminance,
   rgbToOklch,
+  type Oklch,
   type Rgb,
 } from "./oklch";
 
@@ -21,6 +23,11 @@ import {
 export const TEXT_MIN = 4.5;
 /** WCAG 2.1 non-text contrast: edges, rings, chip fills. */
 export const NON_TEXT_MIN = 3.0;
+
+/** Minimum OKLCH hue separation in degrees between a vibrant accent and status colors. */
+export const MIN_STATUS_ACCENT_SEPARATION = 30;
+/** Chroma below which an accent is treated as achromatic and needs no status hue clearance. */
+export const ACHROMATIC_ACCENT_CHROMA = 0.04;
 
 /** Lightness the search stops at, as a fraction. */
 export const LIGHTNESS_FLOOR = 0.05;
@@ -92,3 +99,30 @@ export function ensureContrast(fg: Rgb, bgWorst: Rgb, min: number): GuardResult 
   }
   return { ok: false, ratio: last };
 }
+
+/**
+ * Shortest angular distance in degrees between two hues in `[-180, 180)`.
+ */
+export function signedHueDistance(fromHue: number, toHue: number): number {
+  const delta = normalizeHue(toHue - fromHue);
+  return delta >= 180 ? delta - 360 : delta;
+}
+
+/**
+ * Rotates `statusHue` in OKLCH so it sits at least `minSeparation` degrees
+ * away from vibrant accents (`accent.c >= ACHROMATIC_ACCENT_CHROMA`).
+ */
+export function clearHueFromAccent(
+  statusHue: number,
+  accent: Oklch,
+  minSeparation = MIN_STATUS_ACCENT_SEPARATION,
+): number {
+  const normalized = normalizeHue(statusHue);
+  if (!Number.isFinite(accent.c) || accent.c < ACHROMATIC_ACCENT_CHROMA) return normalized;
+  const delta = signedHueDistance(accent.h, normalized);
+  if (Math.abs(delta) >= minSeparation) return normalized;
+  return delta >= 0
+    ? normalizeHue(accent.h + minSeparation)
+    : normalizeHue(accent.h - minSeparation);
+}
+

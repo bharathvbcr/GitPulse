@@ -1,11 +1,15 @@
 import { describe, expect, it } from "vitest";
 import { ACCENTS } from "../accents";
 import {
+  ACHROMATIC_ACCENT_CHROMA,
   LIGHTNESS_CEILING,
   LIGHTNESS_FLOOR,
+  MIN_STATUS_ACCENT_SEPARATION,
   NON_TEXT_MIN,
   TEXT_MIN,
+  clearHueFromAccent,
   ensureContrast,
+  signedHueDistance,
 } from "./guard";
 import { contrastRatio, rgbToOklch, type Rgb } from "./oklch";
 
@@ -109,5 +113,29 @@ describe("ensureContrast", () => {
     expect(() => ensureContrast([0, 0, 0], [Number.POSITIVE_INFINITY, 0, 0], 4.5)).toThrow(RangeError);
     // @ts-expect-error a short tuple is not an RGB triplet
     expect(() => ensureContrast([0, 0], DARK_WORST, 4.5)).toThrow(RangeError);
+  });
+});
+
+describe("status hue clearance", () => {
+  it("exposes the 30-degree separation and 0.04 achromatic chroma thresholds", () => {
+    expect(MIN_STATUS_ACCENT_SEPARATION).toBe(30);
+    expect(ACHROMATIC_ACCENT_CHROMA).toBe(0.04);
+  });
+
+  it("computes shortest signed angular distance in [-180, 180)", () => {
+    expect(signedHueDistance(350, 10)).toBeCloseTo(20, 10);
+    expect(signedHueDistance(10, 350)).toBeCloseTo(-20, 10);
+    expect(signedHueDistance(0, 180)).toBeCloseTo(-180, 10);
+    expect(signedHueDistance(90, 90)).toBe(0);
+  });
+
+  it("rotates colliding status hues >= 30 degrees away from vibrant accents and leaves distant or achromatic accents alone", () => {
+    const vibrantRed = { l: 0.65, c: 0.18, h: 25 };
+    expect(clearHueFromAccent(30, vibrantRed)).toBeCloseTo(55, 10);
+    expect(clearHueFromAccent(15, vibrantRed)).toBeCloseTo(355, 10);
+    expect(clearHueFromAccent(150, vibrantRed)).toBe(150);
+
+    const neutral = { l: 0.7, c: 0.02, h: 25 };
+    expect(clearHueFromAccent(25, neutral)).toBe(25);
   });
 });

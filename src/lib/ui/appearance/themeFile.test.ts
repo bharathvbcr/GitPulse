@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest";
 import {
   MAX_THEME_FILE_BYTES,
+  describeAdjustedColors,
   exportCurrentTheme,
   importThemeText,
   themeFileName,
@@ -116,6 +117,76 @@ describe("importing an untrusted file", () => {
     const result = importThemeText(JSON.stringify({ ...good, colors: { base: "#14101f", accent: 7 } }));
     expect(result.ok).toBe(false);
     expect("theme" in result).toBe(false);
+  });
+
+  it("rejects a native theme whose palette fails deriveTokens with failing keys and ratios", () => {
+    const unfixable = {
+      schema: "waylode-theme/1",
+      name: "Midtone Unreadable",
+      appearance: "dark",
+      colors: { base: "#808080", accent: "#818181" },
+    };
+    const result = importThemeText(JSON.stringify(unfixable));
+    expect(result.ok).toBe(false);
+    if (result.ok) return;
+    expect(result.errors.length).toBeGreaterThan(0);
+    expect(result.errors.some((error) => error.path === "--c-accent")).toBe(true);
+    expect(result.reason).toContain("--c-text");
+    expect(result.reason).toMatch(/\d+\.\d+:1 of 4\.5:1/);
+  });
+
+  it("rejects a native theme with an unfixable ANSI or syntax color", () => {
+    const unfixableAnsi = {
+      schema: "waylode-theme/1",
+      name: "Black ANSI on Dark",
+      appearance: "dark",
+      colors: { base: "#0b0e17", accent: "#809eff" },
+      ansi: { black: "#000000" },
+    };
+    const result = importThemeText(JSON.stringify(unfixableAnsi));
+    expect(result.ok).toBe(false);
+    if (result.ok) return;
+    expect(result.errors.some((error) => error.path === "--gp-ansi-black")).toBe(true);
+    expect(result.reason).toContain("--gp-ansi-black");
+  });
+
+  it("accepts a native theme with adjustable syntax, ANSI, and colliding status colors without mutating the file", () => {
+    const file = {
+      schema: "waylode-theme/1",
+      name: "Adjustable Native",
+      appearance: "dark",
+      colors: {
+        base: "#0b0e17",
+        accent: "#ff5c6c",
+        danger: "#ff6670",
+      },
+      syntax: { keyword: "#4b4068" },
+      ansi: { blue: "#2e4170" },
+    };
+    const result = importThemeText(JSON.stringify(file));
+    expect(result.ok).toBe(true);
+    if (!result.ok) return;
+    // Original author values stay intact in the imported theme object.
+    expect(result.theme.colors.danger).toBe("#ff6670");
+    expect(result.theme.syntax?.keyword).toBe("#4b4068");
+    expect(result.theme.ansi?.blue).toBe("#2e4170");
+    expect(result.adjustedKeys).toContain("--c-danger");
+    expect(result.adjustedKeys).toContain("--c-syntax-keyword");
+    expect(result.adjustedKeys).toContain("--gp-ansi-blue");
+    expect(describeAdjustedColors(result.adjustedKeys)).toBe(
+      " Adjusted syntax, ANSI, and status colors for contrast and readability.",
+    );
+  });
+
+  it("formats describeAdjustedColors for empty, single, and pair categories", () => {
+    expect(describeAdjustedColors(undefined)).toBe("");
+    expect(describeAdjustedColors(["--c-accent"])).toBe("");
+    expect(describeAdjustedColors(["--c-syntax-keyword"])).toBe(
+      " Adjusted syntax colors for contrast and readability.",
+    );
+    expect(describeAdjustedColors(["--gp-ansi-red", "--c-warn"])).toBe(
+      " Adjusted ANSI and status colors for contrast and readability.",
+    );
   });
 });
 
