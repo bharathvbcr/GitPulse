@@ -580,10 +580,40 @@ export const SETTINGS_CATALOG: readonly SettingEntry[] = [
     keywords: "tests test suite coverage lcov cpu artifacts run",
   },
   {
+    id: "turn-checkpoints",
+    section: "agents",
+    label: "Turn checkpoints",
+    keywords: "turn checkpoints snapshot hooks restore diff tools.json turn_checkpoints enabled worktree boundary",
+  },
+  {
+    id: "agent-rules",
+    section: "agents",
+    label: "Repository rule files",
+    keywords: "rules claude.md agents.md cursor mdc devmap guides integration protected diff edit instructions",
+  },
+  {
     id: "mcp-plugin",
     section: "agents",
     label: "Agent plugin surface",
     keywords: "mcp codex plugin tools read-only agents claude grok antigravity agy protocol",
+  },
+  {
+    id: "mcp-families",
+    section: "agents",
+    label: "MCP tool families",
+    keywords: "mcp tool families gates devmap tasks terminal worktrees insights browser awake tools.json",
+  },
+  {
+    id: "mcp-servers",
+    section: "agents",
+    label: "Third-party MCP servers",
+    keywords: "mcp servers .mcp.json cursor claude codex import command args env third-party",
+  },
+  {
+    id: "mcp-prompts",
+    section: "agents",
+    label: "MCP prompts",
+    keywords: "mcp prompts templates built-in custom user library waylode_preflight handoff triage brief listChanged",
   },
   {
     id: "agent-isolation",

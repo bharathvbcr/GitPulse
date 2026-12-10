@@ -2132,6 +2132,13 @@ pub struct ToolConfig {
     pub notifications: NotificationPreferences,
     #[serde(default)]
     pub mcp: McpFamilySettings,
+    /// User-defined MCP prompt templates merged into `prompts/list`.
+    #[serde(
+        default,
+        deserialize_with = "lenient_user_prompts",
+        skip_serializing_if = "Vec::is_empty"
+    )]
+    pub mcp_prompts: Vec<UserMcpPrompt>,
     /// Lid-closed Keep Awake preferences. Absent or invalid entries fall back
     /// cleanly to safe defaults.
     #[serde(
@@ -2214,6 +2221,41 @@ fn bool_true() -> bool {
     true
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct UserPromptArgument {
+    pub name: String,
+    #[serde(default)]
+    pub description: String,
+    #[serde(default)]
+    pub required: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct UserMcpPrompt {
+    pub name: String,
+    #[serde(default)]
+    pub title: String,
+    #[serde(default)]
+    pub description: String,
+    pub template: String,
+    #[serde(default)]
+    pub arguments: Vec<UserPromptArgument>,
+}
+
+fn lenient_user_prompts<'de, D>(deserializer: D) -> Result<Vec<UserMcpPrompt>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let raw = serde_json::Value::deserialize(deserializer)?;
+    Ok(serde_json::from_value(raw).unwrap_or_else(|error| {
+        log::warn!(
+            target: "tool_config",
+            "ignoring unreadable mcp_prompts block: {error}"
+        );
+        Vec::new()
+    }))
+}
+
 impl Default for ToolConfig {
     fn default() -> Self {
         Self {
@@ -2245,6 +2287,7 @@ impl Default for ToolConfig {
             desktop_chrome: DesktopChromeSettings::default(),
             notifications: NotificationPreferences::default(),
             mcp: McpFamilySettings::default(),
+            mcp_prompts: Vec::new(),
             awake: crate::desktop::awake::model::AwakeConfig::default(),
             unknown: serde_json::Map::new(),
         }
@@ -4233,6 +4276,108 @@ pub fn set_turn_checkpoint_settings(next: TurnCheckpointSettings) -> Result<(), 
         cfg.turn_checkpoints = next;
         Ok(())
     })
+}
+
+/// Stored MCP tool-family gates (`mcp` in `tools.json`). Unreadable or missing
+/// files fall back to [`McpFamilySettings::default`], which keeps `awake` off.
+pub fn mcp_family_settings() -> McpFamilySettings {
+    load().map(|cfg| cfg.mcp).unwrap_or_default()
+}
+
+pub fn set_mcp_family_settings(next: McpFamilySettings) -> Result<(), String> {
+    update(|cfg| {
+        cfg.mcp = next;
+        Ok(())
+    })
+}
+
+/// Stored user-defined MCP prompts (`mcp_prompts` in `tools.json`).
+pub fn user_mcp_prompts() -> Vec<UserMcpPrompt> {
+    load().map(|cfg| cfg.mcp_prompts).unwrap_or_default()
+}
+
+const BUILTIN_PROMPT_SUFFIXES: &[&str] =
+    &["preflight", "collision_triage", "handoff", "session_brief"];
+
+fn is_valid_prompt_slug(s: &str) -> bool {
+    let mut chars = s.chars();
+    let Some(first) = chars.next() else {
+        return false;
+    };
+    if !first.is_ascii_alphanumeric() || s.len() > 64 {
+        return false;
+    }
+    chars.all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-' || c == '.')
+}
+
+pub fn set_user_mcp_prompts(prompts: Vec<UserMcpPrompt>) -> Result<Vec<UserMcpPrompt>, String> {
+    let mut seen_names = std::collections::HashSet::new();
+    let mut cleaned = Vec::with_capacity(prompts.len());
+    for prompt in prompts {
+        let name = prompt.name.trim().to_string();
+        if !is_valid_prompt_slug(&name) {
+            return Err(format!(
+                "Prompt name {name:?} must be 1-64 ASCII letters, digits, '_', '-' or '.' starting with a letter or digit."
+            ));
+        }
+        let lower = name.to_ascii_lowercase();
+        let collides_builtin = BUILTIN_PROMPT_SUFFIXES.iter().any(|suffix| {
+            lower == format!("waylode_{suffix}") || lower == format!("gitpulse_{suffix}")
+        });
+        if collides_builtin {
+            return Err(format!(
+                "Prompt name {name:?} conflicts with a built-in Waylode prompt."
+            ));
+        }
+        if !seen_names.insert(lower) {
+            return Err(format!("Duplicate prompt name {name:?}."));
+        }
+        let template = prompt.template.trim().to_string();
+        if template.is_empty() {
+            return Err(format!("Prompt {name:?} requires a non-empty template."));
+        }
+        let title = {
+            let trimmed = prompt.title.trim();
+            if trimmed.is_empty() {
+                name.clone()
+            } else {
+                trimmed.to_string()
+            }
+        };
+        let description = prompt.description.trim().to_string();
+        let mut seen_args = std::collections::HashSet::new();
+        let mut arguments = Vec::with_capacity(prompt.arguments.len());
+        for arg in prompt.arguments {
+            let arg_name = arg.name.trim().to_string();
+            if !is_valid_prompt_slug(&arg_name) {
+                return Err(format!(
+                    "Argument name {arg_name:?} on prompt {name:?} must be 1-64 ASCII letters, digits, '_', '-' or '.'."
+                ));
+            }
+            if !seen_args.insert(arg_name.clone()) {
+                return Err(format!(
+                    "Duplicate argument {arg_name:?} on prompt {name:?}."
+                ));
+            }
+            arguments.push(UserPromptArgument {
+                name: arg_name,
+                description: arg.description.trim().to_string(),
+                required: arg.required,
+            });
+        }
+        cleaned.push(UserMcpPrompt {
+            name,
+            title,
+            description,
+            template,
+            arguments,
+        });
+    }
+    update(|cfg| {
+        cfg.mcp_prompts = cleaned.clone();
+        Ok(())
+    })?;
+    Ok(cleaned)
 }
 
 /// Stores the switches and the thresholds. A threshold that fails validation

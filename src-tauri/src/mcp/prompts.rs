@@ -12,10 +12,12 @@
 //! the model reads the same document `resources/read` would return and the host
 //! can show the user exactly what was injected.
 
+use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
 use super::uri;
 use super::validate::Violation;
+use crate::tool_config::UserMcpPrompt;
 
 struct Argument {
     name: &'static str,
@@ -80,10 +82,45 @@ const CATALOG: &[Prompt] = &[
     },
 ];
 
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct BuiltinPromptArgumentInfo {
+    pub name: String,
+    pub description: String,
+    pub required: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct BuiltinPromptInfo {
+    pub name: String,
+    pub title: String,
+    pub description: String,
+    pub arguments: Vec<BuiltinPromptArgumentInfo>,
+    pub facets: Vec<String>,
+}
+
+pub fn builtin_prompts() -> Vec<BuiltinPromptInfo> {
+    CATALOG
+        .iter()
+        .map(|prompt| BuiltinPromptInfo {
+            name: prompt.name.to_string(),
+            title: prompt.title.to_string(),
+            description: prompt.description.to_string(),
+            arguments: prompt
+                .arguments
+                .iter()
+                .map(|arg| BuiltinPromptArgumentInfo {
+                    name: arg.name.to_string(),
+                    description: arg.description.to_string(),
+                    required: arg.required,
+                })
+                .collect(),
+            facets: prompt.facets.iter().map(|f| (*f).to_string()).collect(),
+        })
+        .collect()
+}
+
 pub fn capability() -> Value {
-    // No `listChanged`: this catalog is compiled in and cannot change while the
-    // process runs, so a client that subscribed would wait forever.
-    json!({})
+    json!({ "listChanged": true })
 }
 
 fn prompt_entry(name: &str, title: &str, description: &str, arguments: &[Argument]) -> Value {
@@ -92,6 +129,19 @@ fn prompt_entry(name: &str, title: &str, description: &str, arguments: &[Argumen
         "title": title,
         "description": description,
         "arguments": arguments.iter().map(|arg| json!({
+            "name": arg.name,
+            "description": arg.description,
+            "required": arg.required,
+        })).collect::<Vec<_>>(),
+    })
+}
+
+fn user_prompt_entry(prompt: &UserMcpPrompt) -> Value {
+    json!({
+        "name": prompt.name,
+        "title": if prompt.title.is_empty() { &prompt.name } else { &prompt.title },
+        "description": prompt.description,
+        "arguments": prompt.arguments.iter().map(|arg| json!({
             "name": arg.name,
             "description": arg.description,
             "required": arg.required,
@@ -128,20 +178,34 @@ pub fn list() -> Vec<Value> {
             }
         }
     }
+    for user_prompt in crate::tool_config::user_mcp_prompts() {
+        out.push(user_prompt_entry(&user_prompt));
+    }
     out
 }
 
-pub fn names() -> Vec<&'static str> {
-    CATALOG.iter().map(|p| p.name).collect()
+pub fn names() -> Vec<String> {
+    let mut out: Vec<String> = CATALOG.iter().map(|p| p.name.to_string()).collect();
+    for user_prompt in crate::tool_config::user_mcp_prompts() {
+        out.push(user_prompt.name);
+    }
+    out
 }
 
 /// Argument names a prompt accepts, for `completion/complete`.
-pub fn argument_names(prompt: &str) -> Vec<&'static str> {
+pub fn argument_names(prompt: &str) -> Vec<String> {
     let canonical = canonical_prompt_name(prompt);
-    CATALOG
-        .iter()
-        .find(|p| p.name == canonical.as_ref())
-        .map(|p| p.arguments.iter().map(|a| a.name).collect())
+    if let Some(builtin) = CATALOG.iter().find(|p| p.name == canonical.as_ref()) {
+        return builtin
+            .arguments
+            .iter()
+            .map(|a| a.name.to_string())
+            .collect();
+    }
+    crate::tool_config::user_mcp_prompts()
+        .into_iter()
+        .find(|p| p.name == prompt)
+        .map(|p| p.arguments.into_iter().map(|a| a.name).collect())
         .unwrap_or_default()
 }
 
@@ -160,18 +224,21 @@ impl PromptError {
     }
 }
 
-/// Resolve one prompt against live repository state.
+/// Resolve one prompt against live repository state or user prompt library.
 pub fn get(name: &str, arguments: &Value) -> Result<Value, PromptError> {
     let canonical = canonical_prompt_name(name);
-    let prompt = CATALOG
-        .iter()
-        .find(|p| p.name == canonical.as_ref())
-        .ok_or_else(|| {
-            PromptError::InvalidParams(format!(
-                "no prompt named {name:?}; known: [{}]",
-                names().join(", ")
-            ))
-        })?;
+    let Some(prompt) = CATALOG.iter().find(|p| p.name == canonical.as_ref()) else {
+        if let Some(user_prompt) = crate::tool_config::user_mcp_prompts()
+            .into_iter()
+            .find(|p| p.name == name)
+        {
+            return resolve_user_prompt(&user_prompt, arguments);
+        }
+        return Err(PromptError::InvalidParams(format!(
+            "no prompt named {name:?}; known: [{}]",
+            names().join(", ")
+        )));
+    };
 
     // Prompt arguments are always strings on the wire, so this is the same
     // required/unknown check the tool schemas get, expressed against the
@@ -251,6 +318,63 @@ pub fn get(name: &str, arguments: &Value) -> Result<Value, PromptError> {
     Ok(json!({
         "description": prompt.description,
         "messages": [{ "role": "user", "content": content }],
+    }))
+}
+
+fn resolve_user_prompt(prompt: &UserMcpPrompt, arguments: &Value) -> Result<Value, PromptError> {
+    let mut violations: Vec<Violation> = Vec::new();
+    let empty = serde_json::Map::new();
+    let provided = arguments.as_object().unwrap_or(&empty);
+    for argument in &prompt.arguments {
+        match provided.get(&argument.name) {
+            Some(Value::String(value)) if !value.trim().is_empty() => {}
+            Some(Value::String(_)) | None | Some(Value::Null) if argument.required => {
+                violations.push(Violation {
+                    path: argument.name.clone(),
+                    message: "required argument is missing or empty".into(),
+                });
+            }
+            Some(value) if !value.is_string() && !value.is_null() => violations.push(Violation {
+                path: argument.name.clone(),
+                message: format!("must be a string, got {value}"),
+            }),
+            _ => {}
+        }
+    }
+    let accepted: Vec<&str> = prompt.arguments.iter().map(|a| a.name.as_str()).collect();
+    for key in provided.keys() {
+        if !accepted.iter().any(|a| *a == key) {
+            violations.push(Violation {
+                path: key.clone(),
+                message: format!("unknown argument; accepted: [{}]", accepted.join(", ")),
+            });
+        }
+    }
+    if !violations.is_empty() {
+        return Err(PromptError::InvalidParams(
+            violations
+                .iter()
+                .map(Violation::render)
+                .collect::<Vec<_>>()
+                .join("; "),
+        ));
+    }
+
+    let mut rendered = prompt.template.clone();
+    for argument in &prompt.arguments {
+        let replacement = provided
+            .get(&argument.name)
+            .and_then(Value::as_str)
+            .unwrap_or_default();
+        rendered = rendered.replace(&format!("{{{{{}}}}}", argument.name), replacement);
+    }
+
+    Ok(json!({
+        "description": prompt.description,
+        "messages": [{
+            "role": "user",
+            "content": [{ "type": "text", "text": rendered }],
+        }],
     }))
 }
 
@@ -364,7 +488,7 @@ mod tests {
         let mut seen = std::collections::BTreeSet::new();
         for name in names() {
             assert!(name.starts_with("waylode_"), "{name} is not namespaced");
-            assert!(seen.insert(name), "{name} is listed twice");
+            assert!(seen.insert(name.clone()), "{name} is listed twice");
         }
     }
 
@@ -404,5 +528,57 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn capability_advertises_list_changed() {
+        assert_eq!(capability(), json!({ "listChanged": true }));
+    }
+
+    #[test]
+    fn user_prompts_merge_into_list_and_resolve_with_arguments() {
+        let serial = crate::test_support::env::env_serial();
+        let dir = tempfile::TempDir::new().unwrap();
+        let config_path = dir.path().join("tools.json");
+        let _env = crate::test_support::env::bind_env(&serial)
+            .set(crate::tool_config::TOOL_CONFIG_ENV, &config_path)
+            .invalidating(crate::tool_config::invalidate_cache);
+
+        crate::tool_config::set_user_mcp_prompts(vec![crate::tool_config::UserMcpPrompt {
+            name: "team_handoff".into(),
+            title: "Team Handoff".into(),
+            description: "Summarize branch state for the next shift".into(),
+            template: "Summarize {{branch}} for {{team}}.".into(),
+            arguments: vec![
+                crate::tool_config::UserPromptArgument {
+                    name: "branch".into(),
+                    description: "Branch name".into(),
+                    required: true,
+                },
+                crate::tool_config::UserPromptArgument {
+                    name: "team".into(),
+                    description: "Receiving team".into(),
+                    required: false,
+                },
+            ],
+        }])
+        .expect("save user prompt");
+
+        let listed = list();
+        assert!(listed.iter().any(|p| p["name"] == "team_handoff"));
+        assert!(listed.iter().any(|p| p["name"] == "waylode_preflight"));
+
+        let missing = get("team_handoff", &json!({})).expect_err("missing required branch");
+        assert!(missing.message().contains("branch"));
+
+        let resolved = get(
+            "team_handoff",
+            &json!({ "branch": "feat/auth", "team": "platform" }),
+        )
+        .expect("resolves user prompt");
+        assert_eq!(
+            resolved["messages"][0]["content"][0]["text"],
+            "Summarize feat/auth for platform."
+        );
     }
 }

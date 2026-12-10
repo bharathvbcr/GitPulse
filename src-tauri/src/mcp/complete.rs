@@ -72,6 +72,9 @@ pub fn complete(params: &Value) -> Result<Value, CompleteError> {
                 .and_then(Value::as_str)
                 .ok_or_else(|| CompleteError::InvalidParams("ref.uri must be a string".into()))?;
             template_arguments(uri)?
+                .into_iter()
+                .map(String::from)
+                .collect()
         }
         Some(other) => {
             return Err(CompleteError::InvalidParams(format!(
@@ -87,7 +90,7 @@ pub fn complete(params: &Value) -> Result<Value, CompleteError> {
 
     // An argument the reference does not have is the client's mistake, and
     // answering it with an empty list would look like "nothing matches".
-    if !accepted.contains(&argument_name) {
+    if !accepted.iter().any(|a| a == argument_name) {
         return Err(CompleteError::InvalidParams(format!(
             "no argument named {argument_name:?} on that reference; accepted: [{}]",
             accepted.join(", ")

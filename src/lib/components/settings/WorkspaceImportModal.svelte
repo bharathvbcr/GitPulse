@@ -1,10 +1,17 @@
 <script lang="ts">
   import { fade, scale } from "svelte/transition";
-  import { FolderGit2, Plug, RefreshCw, X } from "@lucide/svelte";
+  import { Check, Download, FolderGit2, Plug, RefreshCw, X } from "@lucide/svelte";
   import {
     previewWorkspaceImport,
+    type ImportedMcpEntry,
     type WorkspaceImportPreview,
   } from "../../settings/platformOps";
+  import {
+    listMcpServers,
+    mergeImportedMcpServer,
+    notifyMcpServersChanged,
+    saveMcpServers,
+  } from "../../settings/agentHub";
   import { repoStore } from "../../stores/repoStore";
   import { LAYERS } from "../../ui/layers";
   import { trapFocus } from "../../ui/focusTrap";
@@ -24,6 +31,9 @@
   let loading = $state(false);
   let error = $state<string | null>(null);
   let preview = $state<WorkspaceImportPreview | null>(null);
+  let importingMcp = $state<string | null>(null);
+  let importedMcps = $state<Set<string>>(new Set());
+  let mcpNotice = $state<string | null>(null);
 
   async function scan() {
     loading = true;
@@ -44,6 +54,30 @@
   async function openImportedRepo(path: string) {
     await repoStore.openRepo(path);
     onClose?.();
+  }
+
+  async function importDiscoveredMcp(entry: ImportedMcpEntry) {
+    const repoPath = $repoStore.currentPath;
+    if (!repoPath) {
+      error = "Open a repository first to import an MCP server into its .mcp.json.";
+      return;
+    }
+    const key = `${entry.source}:${entry.name}`;
+    importingMcp = key;
+    error = null;
+    mcpNotice = null;
+    try {
+      const current = await listMcpServers(repoPath);
+      const merged = mergeImportedMcpServer(current.servers, entry);
+      await saveMcpServers(repoPath, merged);
+      notifyMcpServersChanged();
+      importedMcps = new Set([...importedMcps, key]);
+      mcpNotice = `Imported "${entry.name}" into .mcp.json.`;
+    } catch (err) {
+      error = formatError(err);
+    } finally {
+      importingMcp = null;
+    }
   }
 </script>
 
@@ -148,11 +182,16 @@
 
           <div class="flex flex-col gap-1.5">
             <h3 class="gp-label">Discovered MCP Servers ({preview.mcp_servers.length})</h3>
+            {#if mcpNotice}
+              <div class="gp-notice text-micro" data-tone="ok" role="status">{mcpNotice}</div>
+            {/if}
             {#if preview.mcp_servers.length === 0}
               <p class="text-meta text-textMuted">No MCP server definitions discovered.</p>
             {:else}
               <ul class="flex flex-col gap-1 max-h-40 overflow-y-auto">
                 {#each preview.mcp_servers as mcp (`${mcp.source}:${mcp.name}`)}
+                  {@const mcpKey = `${mcp.source}:${mcp.name}`}
+                  {@const isImported = importedMcps.has(mcpKey)}
                   <li class="gp-card p-2 flex items-center justify-between gap-2 bg-background/40" data-testid="imported-mcp-row">
                     <div class="min-w-0">
                       <div class="text-xs font-medium text-textPrimary flex items-center gap-1.5">
@@ -164,6 +203,22 @@
                         {mcp.command} {mcp.args.join(" ")}
                       </div>
                     </div>
+                    <button
+                      type="button"
+                      class="gp-btn shrink-0"
+                      data-size="sm"
+                      disabled={importingMcp === mcpKey || !$repoStore.currentPath}
+                      onclick={() => void importDiscoveredMcp(mcp)}
+                      data-testid={`import-mcp-btn-${mcp.name}`}
+                    >
+                      {#if isImported}
+                        <Check size={10} />
+                        <span>Imported</span>
+                      {:else}
+                        <Download size={10} />
+                        <span>{importingMcp === mcpKey ? "Importing…" : "Import"}</span>
+                      {/if}
+                    </button>
                   </li>
                 {/each}
               </ul>

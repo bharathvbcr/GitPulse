@@ -496,6 +496,16 @@
     "allow-cmd-transcript-fts-search",
     "allow-cmd-mcp-inspector-recent",
     "allow-cmd-workspace-import-preview",
-    "allow-cmd-export-diagnostics-bundle"
+    "allow-cmd-export-diagnostics-bundle",
+    "allow-cmd-turn-checkpoint-settings",
+    "allow-cmd-turn-checkpoint-settings-save",
+    "allow-cmd-mcp-family-settings",
+    "allow-cmd-mcp-family-settings-save",
+    "allow-cmd-agent-rules-list",
+    "allow-cmd-agent-rules-save",
+    "allow-cmd-mcp-servers-list",
+    "allow-cmd-mcp-servers-save",
+    "allow-cmd-mcp-prompts-list",
+    "allow-cmd-mcp-prompts-save"
   ]
 }
