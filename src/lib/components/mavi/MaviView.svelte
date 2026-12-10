@@ -17,7 +17,9 @@
    */
   import { onMount } from "svelte";
   import { toastStore } from "../../stores/toastStore";
+  import { reportFailure } from "../../stores/mutationOutcome";
   import { MAX_MAVI_PANES, maviStore } from "../../mavi/store.svelte";
+  import { canRemoveThreadWorktree, removeOwnedThreadWorktree } from "../../mavi/worktreeCleanup";
   import { hasAnyChange } from "../../mavi/changes";
   import {
     MAVI_CHANGES_WIDTH_BOUNDS,
@@ -285,13 +287,27 @@
 
   async function confirmEndSession(
     key: string,
-    opts: { summarize: boolean; engine: MaviSummaryEngine; model: string },
+    opts: { summarize: boolean; engine: MaviSummaryEngine; model: string; removeWorktree: boolean },
   ) {
     try {
       await maviStore.stop(key);
     } catch (e) {
       toastStore.warning(`Couldn't end the agent: ${e instanceof Error ? e.message : String(e)}`);
       return;
+    }
+    if (opts.removeWorktree) {
+      const targetRecord = maviStore.record(key);
+      if (targetRecord && canRemoveThreadWorktree(targetRecord)) {
+        await maviStore.waitForEnd(key, 5000);
+        const removed = await removeOwnedThreadWorktree(targetRecord.worktree);
+        if (!removed.ok) {
+          if (removed.outcome) reportFailure(removed.outcome, "Couldn't remove the worktree");
+          else toastStore.warning(removed.error);
+          return;
+        }
+        maviStore.forget(key);
+        return;
+      }
     }
     if (opts.summarize) {
       void maviStore.summarize(key, { engine: opts.engine, model: opts.model });
@@ -427,6 +443,7 @@
     title={endDialogTarget?.title ?? ""}
     working={endDialogTarget?.working ?? false}
     hasActivity={endDialogTarget?.hasActivity ?? false}
+    ownedWorktree={endDialogTarget?.ownedWorktree ?? null}
     onConfirm={(opts) => {
       const target = endDialogTarget;
       endDialogTarget = null;

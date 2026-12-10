@@ -78,6 +78,39 @@ describe("thread records in storage", () => {
     writeThreadRecords(null, [record("a")]);
     writeThreadRecords({ getItem: () => null, setItem: () => { throw new Error("full"); } }, [record("a")]);
   });
+
+  it("round-trips worktree ownership and drops malformed worktree payloads defensively", () => {
+    const storage = new MemoryStorage();
+    const validWorktree = {
+      parentRepo: "/code/app",
+      worktreePath: "/code/app.wt-fix",
+      branch: "mavi/fix",
+      ownedByMavi: true,
+    };
+    writeThreadRecords(storage, [record("wt", { worktree: validWorktree })]);
+    const restored = readThreadRecords(storage);
+    expect(restored[0]?.worktree).toEqual(validWorktree);
+
+    storage.setItem(
+      THREADS_STORAGE_KEY,
+      JSON.stringify([
+        { key: "bad-wt-1", target: { kind: "local", root: "/r" }, worktree: "not-an-object" },
+        {
+          key: "bad-wt-2",
+          target: { kind: "local", root: "/r" },
+          worktree: { parentRepo: "/r", worktreePath: "/r.wt", branch: "mavi/x", ownedByMavi: "yes" },
+        },
+        {
+          key: "bad-wt-3",
+          target: { kind: "local", root: "/r" },
+          worktree: { parentRepo: " ", worktreePath: "/r.wt", branch: "mavi/x", ownedByMavi: true },
+        },
+      ]),
+    );
+    const parsed = readThreadRecords(storage);
+    expect(parsed.map((r) => r.key)).toEqual(["bad-wt-1", "bad-wt-2", "bad-wt-3"]);
+    for (const r of parsed) expect(r.worktree).toBeUndefined();
+  });
 });
 
 describe("labels", () => {

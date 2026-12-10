@@ -1,10 +1,13 @@
 <script lang="ts" module>
+  import type { ThreadWorktree } from "../../mavi/threads";
+
   /** What the page's end-agent dialog needs about the thread a pane asks to end. */
   export interface EndRequest {
     key: string;
     title: string;
     working: boolean;
     hasActivity: boolean;
+    ownedWorktree?: ThreadWorktree | null;
   }
 </script>
 
@@ -23,6 +26,8 @@
   import {
     ArrowRightLeft,
     Columns2,
+    GitBranch,
+    GitPullRequest,
     Laptop,
     MessagesSquare,
     PanelLeftClose,
@@ -30,6 +35,7 @@
     PanelRightOpen,
     Paperclip,
     Play,
+    RefreshCw,
     RotateCcw,
     Server,
     Sparkles,
@@ -37,6 +43,8 @@
     SquareTerminal,
     X,
   } from "@lucide/svelte";
+  import { pullRequestReads } from "../../github/pullRequestReads";
+  import { maviGitHubCache, projectThreadGitStatus, refreshMaviGitHubContext } from "../../mavi/gitStatus";
   import { bringBackToMavi, canContinueInTerminal, continueInTerminal, openShellHere, terminalHolding } from "../../mavi/handoff";
   import { focusTerminalSession } from "../../terminal/sessionFocus";
   import { terminalDropZones } from "../../terminal/dropZoneRegistry";
@@ -252,7 +260,13 @@
       hasChanges ||
       (summary?.turns ?? 0) > 0 ||
       (summary?.touched.length ?? 0) > 0;
-    onRequestEnd({ key: record.key, title: record.title, working, hasActivity });
+    onRequestEnd({
+      key: record.key,
+      title: record.title,
+      working,
+      hasActivity,
+      ownedWorktree: record.worktree?.ownedByMavi ? record.worktree : null,
+    });
   }
 
   function handleSlashAction(actionId: string) {
@@ -453,6 +467,7 @@
   let running = $derived(!!summary && summary.phase !== "ended");
   let approvals = $derived(thread ? openApprovals(thread) : []);
   let status = $derived(record ? maviStore.status(record) : null);
+  let gitStatus = $derived(projectThreadGitStatus(record, $pullRequestReads, $maviGitHubCache));
   let hasChanges = $derived(thread ? hasAnyChange(thread) : false);
   let changedFileCount = $derived(thread ? collectChanges(thread, root, { kind: "thread" }).length : 0);
   let canSummarizeEnded = $derived(
@@ -617,6 +632,62 @@
           <div class="mavi-meta flex items-center gap-1.5 text-micro text-textMuted min-w-0 whitespace-nowrap overflow-hidden">
             {#if record.target.kind === "ssh"}<Server size={10} aria-hidden="true" />{:else}<Laptop size={10} aria-hidden="true" />{/if}
             <span class="truncate font-mono min-w-0" title={record.target.kind === "ssh" ? `${record.target.host}:${record.target.dir}` : record.target.root}>{targetLabel(record.target)}</span>
+            {#if gitStatus.branch}
+              <span class="gp-chip shrink-0 font-mono" data-tone="neutral" data-testid="mavi-pane-branch" title={`Branch: ${gitStatus.branch}`}>
+                <GitBranch size={10} aria-hidden="true" />
+                <span class="truncate max-w-32">{gitStatus.branch}</span>
+              </span>
+              {#if gitStatus.pr}
+                <span
+                  class="gp-chip shrink-0 font-mono tabular-nums"
+                  data-tone={gitStatus.ciTone}
+                  data-testid="mavi-pane-pr"
+                  title={`${gitStatus.pr.is_draft ? "Draft PR" : "PR"} #${gitStatus.pr.number}: ${gitStatus.pr.title}`}
+                >
+                  <GitPullRequest size={10} aria-hidden="true" />
+                  <span>#{gitStatus.pr.number}</span>
+                </span>
+              {/if}
+              {#if gitStatus.ciLabel}
+                <span class="gp-chip shrink-0" data-tone={gitStatus.ciTone} data-testid="mavi-pane-ci">
+                  {gitStatus.ciLabel}
+                </span>
+              {/if}
+              {#if gitStatus.parentRepo && (gitStatus.cacheState === "unavailable" || gitStatus.cacheState === "stale" || gitStatus.cacheState === "error" || gitStatus.cacheState === "loading")}
+                <button
+                  type="button"
+                  class="gp-chip shrink-0 cursor-pointer"
+                  data-tone={gitStatus.cacheState === "error" ? "warn" : "neutral"}
+                  data-testid="mavi-pane-gh-refresh"
+                  disabled={gitStatus.cacheState === "loading"}
+                  title={gitStatus.error
+                    ? `GitHub status unavailable (${gitStatus.error}). Click to retry.`
+                    : gitStatus.cacheState === "stale"
+                      ? "Cached GitHub status is stale. Click to refresh."
+                      : "No cached GitHub read for this repository yet. Click to load PR and CI status."}
+                  onclick={() => {
+                    if (gitStatus.parentRepo) {
+                      void refreshMaviGitHubContext(gitStatus.parentRepo, {
+                        force: gitStatus.cacheState === "stale" || gitStatus.cacheState === "error",
+                      });
+                    }
+                  }}
+                >
+                  <RefreshCw size={10} class={gitStatus.cacheState === "loading" ? "animate-spin" : ""} aria-hidden="true" />
+                  <span>
+                    {#if gitStatus.cacheState === "loading"}
+                      Checking…
+                    {:else if gitStatus.cacheState === "stale"}
+                      Stale
+                    {:else if gitStatus.cacheState === "error"}
+                      GH unavailable
+                    {:else}
+                      Load PR/CI
+                    {/if}
+                  </span>
+                </button>
+              {/if}
+            {/if}
             {#if thread?.model}<span>· {thread.model}</span>{/if}
             {#if summary && summary.cost_usd > 0}<span>· ${summary.cost_usd.toFixed(2)}</span>{/if}
           </div>

@@ -7,6 +7,7 @@
    */
   import { onMount, tick, untrack } from "svelte";
   import {
+    ArrowUpRight,
     AtSign,
     Check,
     ChevronDown,
@@ -20,9 +21,11 @@
     Slash,
     TriangleAlert,
   } from "@lucide/svelte";
+  import { invoke } from "../../ipc/invoke";
   import { MAVI_SSH_MODES, maviClient, type MaviModeId, type Probe } from "../../mavi/client";
   import { maviStore } from "../../mavi/store.svelte";
   import { maviPrefs } from "../../mavi/prefs.svelte";
+  import type { ThreadWorktree } from "../../mavi/threads";
   import {
     MAX_MAVI_ATTACHMENTS,
     attachmentDraftFromInfo,
@@ -48,6 +51,7 @@
   import { isTauri } from "../../platform";
   import { terminalDropZones } from "../../terminal/dropZoneRegistry";
   import { currentRepoPath, repoStore } from "../../stores/repoStore";
+  import { interfaceStore } from "../../stores/interfaceStore";
   import { agentDefaults, agentDefaultsStore, saveAgentDefaults } from "../../stores/agentDefaultsStore";
   import { effectiveMode, modelChoiceOf } from "../../terminal/agentDefaults";
   import { agentModelCatalogs, loadAgentModels } from "../../terminal/agentModelCatalog";
@@ -55,7 +59,7 @@
   import { listRepoFiles } from "../../files/repoListing";
   import { planWorktree, slugFromMessage } from "../../mavi/worktreeStart";
   import { reportFailure } from "../../stores/mutationOutcome";
-  import { worktreeSetupNotices } from "../../branches/types";
+  import { worktreeSetupNotices, type WorktreeHooksPreview } from "../../branches/types";
   import { toastStore } from "../../stores/toastStore";
   import { runningAgents, terminalSessions } from "../../terminal/sessionRegistry";
   import { displayName, isCaseInsensitiveFs, sameRepo } from "../../repos/paths";
@@ -197,6 +201,56 @@
   let repoFiles = $state<readonly string[]>([]);
   let repoFilesLoading = $state(false);
   let loadedRepoFor = "";
+
+  // Repository setup hooks (.gitpulse/hooks.toml / .gitpulse/hooks.json) run
+  // shell commands controlled by the working tree, so they remain off until
+  // explicitly enabled AND already approved for this exact file content.
+  let runWorktreeHooks = $state(false);
+  let hooksPreview = $state<WorktreeHooksPreview | null>(null);
+  let hooksLoading = $state(false);
+  let hooksError = $state<string | null>(null);
+
+  $effect(() => {
+    const repo = $currentRepoPath;
+    if (where !== "local" || !newWorktree || !repo) {
+      hooksPreview = null;
+      hooksError = null;
+      hooksLoading = false;
+      runWorktreeHooks = false;
+      return;
+    }
+    let cancelled = false;
+    hooksPreview = null;
+    hooksError = null;
+    hooksLoading = true;
+    runWorktreeHooks = false;
+    void invoke<WorktreeHooksPreview | null>("cmd_preview_worktree_hooks", { repoPath: repo })
+      .then((preview) => {
+        if (cancelled) return;
+        hooksPreview = preview;
+        if (!preview?.approved) runWorktreeHooks = false;
+      })
+      .catch((err: unknown) => {
+        if (cancelled) return;
+        hooksError = err instanceof Error ? err.message : String(err);
+        runWorktreeHooks = false;
+      })
+      .finally(() => {
+        if (!cancelled) hooksLoading = false;
+      });
+    return () => {
+      cancelled = true;
+    };
+  });
+
+  function openWorktreesForHooks() {
+    openPopover = null;
+    interfaceStore.setGlobalSurface("repository");
+    if ($interfaceStore.zenMode) interfaceStore.setZenMode(false);
+    if (typeof window !== "undefined") {
+      window.dispatchEvent(new CustomEvent("gitpulse:review-worktree-hooks"));
+    }
+  }
 
   function ensureRepoFiles() {
     const repo = $currentRepoPath;
@@ -632,8 +686,9 @@
           await persistAgyModelDefault(model);
         }
         if (newWorktree) {
-          repoPath = await createWorktree(repoPath);
-          if (!repoPath) return;
+          const created = await createWorktree(repoPath);
+          if (!created) return;
+          repoPath = created.path;
           await repoStore.trustRepo(repoPath);
           await repoStore.openRepo(repoPath, { activate: true });
         }
@@ -649,9 +704,26 @@
       }
 
       let repoPath = $currentRepoPath;
-      if (where === "local" && newWorktree && repoPath) {
-        repoPath = await createWorktree(repoPath);
-        if (!repoPath) return;
+      let worktree: ThreadWorktree | undefined;
+      if (where === "local" && repoPath) {
+        if (newWorktree) {
+          const created = await createWorktree(repoPath);
+          if (!created) return;
+          repoPath = created.path;
+          worktree = {
+            parentRepo: created.parentRepo,
+            worktreePath: created.path,
+            branch: created.branch,
+            ownedByMavi: true,
+          };
+        } else if ($repoStore.currentBranch) {
+          worktree = {
+            parentRepo: repoPath,
+            worktreePath: repoPath,
+            branch: $repoStore.currentBranch,
+            ownedByMavi: false,
+          };
+        }
       }
       const key = await maviStore.create({
         target:
@@ -663,6 +735,7 @@
         model: model.trim() || undefined,
         firstMessage: finalMessage,
         attachments: attachments.length > 0 ? [...attachments] : undefined,
+        ...(worktree ? { worktree } : {}),
       });
       onStarted(key);
     } catch (e) {
@@ -672,13 +745,14 @@
     }
   }
 
-  /** Creates the sibling worktree; its path, or null after saying why not. */
-  async function createWorktree(repo: string): Promise<string | null> {
+  /** Creates the sibling worktree; its path, branch, and parent repo, or null after saying why not. */
+  async function createWorktree(repo: string): Promise<{ path: string; branch: string; parentRepo: string } | null> {
     const plan = planWorktree(repo, slugFromMessage(message || fallbackTitleForAttachments(attachments)));
     if (!plan) {
       error = "Couldn't work out where to put a sibling worktree for this repository.";
       return null;
     }
+    const shouldRunHooks = Boolean(runWorktreeHooks && hooksPreview?.approved);
     const outcome = await repoStore.addWorktree(
       {
         targetPath: plan.path,
@@ -686,7 +760,7 @@
         startPoint: null,
         detach: false,
         cowCaches: true,
-        runHooks: false,
+        runHooks: shouldRunHooks,
         zeroCopyDevmap: false,
         seedDevmap: true,
         sparsePaths: null,
@@ -700,7 +774,11 @@
       return null;
     }
     for (const notice of worktreeSetupNotices(outcome.output ?? {}, "create")) toastStore.warning(notice);
-    return outcome.output?.path ?? plan.path;
+    return {
+      path: outcome.output?.path ?? plan.path,
+      branch: outcome.output?.branch ?? plan.branch,
+      parentRepo: repo,
+    };
   }
 
   function onKeydown(event: KeyboardEvent) {
@@ -1049,6 +1127,43 @@
                       checked={newWorktree}
                       onchange={(next) => (newWorktree = next)}
                     />
+                    {#if newWorktree}
+                      {#if hooksLoading}
+                        <p class="text-micro text-textMuted px-1">Checking repository setup hooks…</p>
+                      {:else if hooksError}
+                        <p class="text-micro text-danger px-1" role="alert">Couldn't check setup hooks: {hooksError}</p>
+                      {:else if hooksPreview}
+                        <div class="rounded-lg bg-background/50 px-2.5 py-2 flex flex-col gap-2" data-testid="mavi-worktree-hooks">
+                          <Checkbox
+                            label="Run repository setup hooks"
+                            description={hooksPreview.approved
+                              ? `Approved (${hooksPreview.file}). Runs post_create commands when creating this worktree.`
+                              : `Unapproved (${hooksPreview.file}). Approve hooks in Worktrees before running them.`}
+                            checked={hooksPreview.approved ? runWorktreeHooks : false}
+                            disabled={!hooksPreview.approved}
+                            onchange={(next) => {
+                              if (hooksPreview?.approved) runWorktreeHooks = next;
+                            }}
+                          />
+                          {#if !hooksPreview.approved}
+                            <div class="gp-notice text-micro mx-0 flex flex-col gap-1.5" data-tone="warn" role="status" data-testid="mavi-worktree-hooks-unapproved">
+                              <span>Setup hooks in <code class="font-mono">{hooksPreview.file}</code> are not approved yet and will not run.</span>
+                              <button
+                                type="button"
+                                class="gp-btn self-start"
+                                data-variant="ghost"
+                                data-size="sm"
+                                data-testid="mavi-review-worktree-hooks"
+                                onclick={openWorktreesForHooks}
+                              >
+                                <ArrowUpRight size={11} aria-hidden="true" />
+                                <span>Review &amp; approve in Worktrees</span>
+                              </button>
+                            </div>
+                          {/if}
+                        </div>
+                      {/if}
+                    {/if}
                   {:else}
                     <p class="text-meta text-textMuted">Open a repository first.</p>
                   {/if}

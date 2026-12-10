@@ -14,6 +14,17 @@ import type { MaviPhase, MaviSummary, MaviTarget, ThreadState, ThreadWorkSummary
 export const THREADS_STORAGE_KEY = "gitpulse.mavi.threads.v1";
 export const MAX_THREAD_RECORDS = 60;
 
+export interface ThreadWorktree {
+  /** Parent repository path from which this worktree was created. */
+  readonly parentRepo: string;
+  /** Path of the worktree checkout itself. */
+  readonly worktreePath: string;
+  /** Branch name recorded when the thread started (e.g. `mavi/<slug>`). */
+  readonly branch: string;
+  /** True only when Mavi itself created this sibling worktree and may offer to remove it. */
+  readonly ownedByMavi: boolean;
+}
+
 export interface ThreadRecord {
   /** Stable across resumes; the host's session id changes on each start. */
   readonly key: string;
@@ -34,6 +45,30 @@ export interface ThreadRecord {
    */
   movedToTerminalAt: number | null;
   workSummary?: ThreadWorkSummary | null;
+  /** Worktree ownership and branch metadata recorded when the thread started. */
+  worktree?: ThreadWorktree;
+}
+
+function parseWorktree(value: unknown): ThreadWorktree | undefined {
+  if (!value || typeof value !== "object" || Array.isArray(value)) return undefined;
+  const w = value as Record<string, unknown>;
+  if (
+    typeof w.parentRepo !== "string" ||
+    !w.parentRepo.trim() ||
+    typeof w.worktreePath !== "string" ||
+    !w.worktreePath.trim() ||
+    typeof w.branch !== "string" ||
+    !w.branch.trim() ||
+    typeof w.ownedByMavi !== "boolean"
+  ) {
+    return undefined;
+  }
+  return {
+    parentRepo: w.parentRepo.slice(0, 1000),
+    worktreePath: w.worktreePath.slice(0, 1000),
+    branch: w.branch.slice(0, 300),
+    ownedByMavi: w.ownedByMavi,
+  };
 }
 
 function parseWorkSummary(value: unknown): ThreadWorkSummary | undefined {
@@ -81,6 +116,7 @@ export function readThreadRecords(storage: StorageLike | null): ThreadRecord[] {
       const r = item as Record<string, unknown>;
       if (typeof r.key !== "string" || !isTarget(r.target)) continue;
       const workSummary = parseWorkSummary(r.workSummary);
+      const worktree = parseWorktree(r.worktree);
       out.push({
         key: r.key,
         // Kept so a reloaded page reattaches to an agent that is still running;
@@ -97,6 +133,7 @@ export function readThreadRecords(storage: StorageLike | null): ThreadRecord[] {
         seenAt: typeof r.seenAt === "number" ? r.seenAt : 0,
         movedToTerminalAt: typeof r.movedToTerminalAt === "number" ? r.movedToTerminalAt : null,
         ...(workSummary ? { workSummary } : {}),
+        ...(worktree ? { worktree } : {}),
       });
       if (out.length >= MAX_THREAD_RECORDS) break;
     }
