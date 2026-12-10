@@ -2140,6 +2140,14 @@ pub struct ToolConfig {
         skip_serializing_if = "crate::desktop::awake::model::AwakeConfig::is_default"
     )]
     pub awake: crate::desktop::awake::model::AwakeConfig,
+    /// Self-hosted GitLab hostnames persisted from Settings or the Remote panel.
+    /// Merged with `WAYLODE_GITLAB_HOSTS` at runtime.
+    #[serde(
+        default,
+        deserialize_with = "lenient_gitlab_hosts",
+        skip_serializing_if = "Vec::is_empty"
+    )]
+    pub gitlab_hosts: Vec<String>,
     /// Top-level keys this build does not know, written back as they were
     /// read. Without this, saving any setting here would delete what a newer
     /// build stored, so moving between versions would quietly cost settings.
@@ -2246,6 +2254,7 @@ impl Default for ToolConfig {
             notifications: NotificationPreferences::default(),
             mcp: McpFamilySettings::default(),
             awake: crate::desktop::awake::model::AwakeConfig::default(),
+            gitlab_hosts: Vec::new(),
             unknown: serde_json::Map::new(),
         }
     }
@@ -4264,6 +4273,69 @@ pub fn set_lappi_settings(next: LappiSettings) -> Result<(), String> {
         cfg.lappi = next;
         Ok(())
     })
+}
+
+fn lenient_gitlab_hosts<'de, D>(deserializer: D) -> Result<Vec<String>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let value = serde_json::Value::deserialize(deserializer)?;
+    let Some(items) = value.as_array() else {
+        return Ok(Vec::new());
+    };
+    let mut out = Vec::new();
+    for item in items {
+        if let Some(raw) = item.as_str() {
+            let clean = raw.trim().to_ascii_lowercase();
+            if crate::github::forge::is_valid_forge_host(&clean)
+                && !out.iter().any(|existing: &String| existing == &clean)
+            {
+                out.push(clean);
+            }
+        }
+    }
+    Ok(out)
+}
+
+/// Persisted self-hosted GitLab hostnames from Waylode's settings file.
+pub fn gitlab_hosts() -> Vec<String> {
+    load().map(|cfg| cfg.gitlab_hosts).unwrap_or_default()
+}
+
+/// Normalizes, validates, deduplicates, and atomically persists self-hosted GitLab hostnames.
+pub fn set_gitlab_hosts(hosts: Vec<String>) -> Result<Vec<String>, String> {
+    let mut normalized = Vec::new();
+    for raw in hosts {
+        let host = raw
+            .trim()
+            .trim_start_matches("https://")
+            .trim_start_matches("http://")
+            .trim_end_matches('/')
+            .to_ascii_lowercase();
+        if host.is_empty() {
+            continue;
+        }
+        if !crate::github::forge::is_valid_forge_host(&host) {
+            return Err(format!("Invalid GitLab hostname '{raw}'"));
+        }
+        crate::github::forge::validate_https_api_base(&format!("https://{host}/api/v4"))
+            .map_err(|e| e.into_message())?;
+        if host == "gitlab.com" {
+            continue;
+        }
+        if !normalized.iter().any(|h: &String| h == &host) {
+            normalized.push(host);
+        }
+    }
+    if normalized.len() > 32 {
+        return Err("At most 32 self-hosted GitLab hosts may be configured".to_string());
+    }
+    let saved = normalized.clone();
+    update(|cfg| {
+        cfg.gitlab_hosts = normalized;
+        Ok(())
+    })?;
+    Ok(saved)
 }
 
 /// Stored idle memory efficiency mode (`balanced` by default).

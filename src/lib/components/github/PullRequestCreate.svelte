@@ -10,12 +10,14 @@
   import { describeFailure } from "../../ui/copy/describeFailure";
   import { verdictLabel } from "../../stores/harnessStore";
   import { confirmAndRunPrAction } from "../../github/prActions";
+  import { forgePrNoun, type ForgeKind } from "../../forge/client";
 
   let {
     repoPath,
     slug,
     headBranch,
     defaultBase,
+    forgeKind = "git_hub",
     onCreated,
     onCancel,
   }: {
@@ -24,9 +26,13 @@
     /** Null when HEAD is detached: there is nothing to open a PR from. */
     headBranch: string | null;
     defaultBase: string;
+    forgeKind?: ForgeKind;
     onCreated: (message: string) => void;
     onCancel: () => void;
   } = $props();
+
+  const noun = $derived(forgePrNoun(forgeKind));
+  const nounLower = $derived(noun.toLowerCase());
 
   let title = $state("");
   let body = $state("");
@@ -47,12 +53,12 @@
         repoPath,
         { kind: "create", title, body, base: base.trim(), draft },
         slug,
-        { headBranch },
+        { headBranch, forgeKind },
       );
       if (!result) return;
-      onCreated(`${result.output || "Pull request opened."}${result.policy ? ` — ${verdictLabel(result.policy)}` : ""}`);
+      onCreated(`${result.output || `${noun} opened.`}${result.policy ? ` — ${verdictLabel(result.policy)}` : ""}`);
     } catch (err) {
-      const copy = describeFailure({ verb: "open", object: "the pull request" }, err);
+      const copy = describeFailure({ verb: "open", object: `the ${nounLower}` }, err);
       error = copy.detail ? `${copy.headline} ${copy.detail}` : copy.headline;
     } finally {
       busy = false;
@@ -66,16 +72,16 @@
   onsubmit={(event) => { event.preventDefault(); void submit(); }}
 >
   {#if !headBranch}
-    <div class="text-warn">HEAD is detached. Check out a branch to open a pull request from it.</div>
+    <div class="text-warn">HEAD is detached. Check out a branch to open a {nounLower} from it.</div>
   {:else}
     <div class="text-meta text-textMuted font-mono">{headBranch} → <input class="gp-field inline-block w-40 text-meta!" data-size="sm" aria-label="Base branch" bind:value={base} disabled={busy} /></div>
-    <input class="gp-field w-full" placeholder="Title" aria-label="Pull request title" bind:value={title} disabled={busy} />
-    <textarea class="gp-field-multi w-full min-h-20 font-sans" placeholder="Description" aria-label="Pull request description" bind:value={body} disabled={busy}></textarea>
+    <input class="gp-field w-full" placeholder="Title" aria-label="{noun} title" bind:value={title} disabled={busy} />
+    <textarea class="gp-field-multi w-full min-h-20 font-sans" placeholder="Description" aria-label="{noun} description" bind:value={body} disabled={busy}></textarea>
     <div class="flex items-center gap-3">
       <label class="flex items-center gap-1.5 text-meta text-textMuted"><Checkbox ariaLabel="Draft" checked={draft} disabled={busy} onchange={(next) => (draft = next)} /> draft</label>
       <span class="flex-1"></span>
       <button type="button" class="gp-btn" data-size="sm" onclick={onCancel} disabled={busy}>Cancel</button>
-      <button type="submit" class="gp-btn" data-variant="primary" data-size="sm" disabled={!ready || busy}>Open pull request…</button>
+      <button type="submit" class="gp-btn" data-variant="primary" data-size="sm" disabled={!ready || busy}>Open {nounLower}…</button>
     </div>
   {/if}
   {#if error}<div class="gp-notice" data-tone="danger" role="alert">{error}</div>{/if}

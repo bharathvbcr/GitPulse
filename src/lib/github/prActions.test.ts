@@ -75,6 +75,27 @@ describe("describePrAction", () => {
     expect(review.message).toContain("Please add tests");
     expect(review.destructive).toBe(false);
   });
+
+  it("adapts confirmation titles, prefixes, and forge wording for GitLab merge requests", () => {
+    const create = describePrAction(
+      { kind: "create", title: "Add GitLab parity", body: "", base: "main", draft: false },
+      "acme/core/app",
+      { headBranch: "feat/gitlab", forgeKind: "git_lab" },
+    );
+    expect(create.title).toBe("Open Merge Request");
+    expect(create.message).toContain("Open a merge request from feat/gitlab into main?");
+    expect(create.message).toContain("published on GitLab (acme/core/app)");
+
+    const merge = describePrAction(
+      { kind: "merge", number: 7, method: "squash", delete_branch: true, head_oid: pr.head_oid },
+      "acme/core/app",
+      { pr, forgeKind: "git_lab" },
+    );
+    expect(merge.title).toBe("Merge Merge Request");
+    expect(merge.destructive).toBe(true);
+    expect(merge.message).toContain("Merge !7 Add search");
+    expect(merge.message).toContain("deleted on GitLab after merge");
+  });
 });
 
 const opened: PrWorktreeOpened = {

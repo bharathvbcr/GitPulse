@@ -36,6 +36,7 @@
   import { crossfade } from "svelte/transition";
   import { isMacOS } from "../../platform";
   import { liquidSelection } from "../../ui/transitions";
+  import { forgeKindLabel, forgePrNoun, forgePrPrefix, type ForgeKind } from "../../forge/client";
 
   const macos = isMacOS();
   const [sendSelection, receiveSelection] = crossfade(liquidSelection());
@@ -44,6 +45,7 @@
     repoPath,
     number,
     slug,
+    forgeKind = "git_hub",
     locked = false,
     onChanged,
     onCheckedOut,
@@ -53,6 +55,7 @@
     repoPath: string;
     number: number;
     slug: string;
+    forgeKind?: ForgeKind;
     /** A list-row checkout or worktree open is already in flight. */
     locked?: boolean;
     /**
@@ -69,6 +72,10 @@
     /** Tells the parent whether this row is mid-action, so the list rows lock too. */
     onBusyChange?: (busy: boolean) => void;
   } = $props();
+
+  const prefix = $derived(forgePrPrefix(forgeKind));
+  const forgeName = $derived(forgeKindLabel(forgeKind));
+  const prNounLower = $derived(forgePrNoun(forgeKind).toLowerCase());
 
   let detail = $state<PullRequestDetail | null>(null);
   let loadError = $state<string | null>(null);
@@ -99,7 +106,7 @@
       const next = await invoke<PullRequestDetail>("cmd_github_pr_view", { repoPath, number });
       if (guard.isLive()) detail = next;
     } catch (error) {
-      if (guard.isLive()) loadError = failure("load", `#${number}`, error);
+      if (guard.isLive()) loadError = failure("load", `${prefix}${number}`, error);
     }
   }
 
@@ -116,7 +123,7 @@
     busy = true;
     actionError = null;
     try {
-      const result = await confirmAndRunPrAction(repoPath, action, slug, { pr: detail });
+      const result = await confirmAndRunPrAction(repoPath, action, slug, { pr: detail, forgeKind });
       if (!result) return;
       reviewBody = "";
       onChanged(`${result.output || done}${result.policy ? ` — ${verdictLabel(result.policy)}` : ""}`);
@@ -125,7 +132,7 @@
       await load();
     } catch (error) {
       actionError = action.kind === "merge"
-        ? failure("merge", `#${number}`, error)
+        ? failure("merge", `${prefix}${number}`, error)
         : failure("submit", "the review", error);
     } finally {
       busy = false;
@@ -138,9 +145,9 @@
     actionError = null;
     try {
       const result = await checkoutPullRequestInPlace(repoPath, number);
-      onCheckedOut(withVerdict(result.output || `Checked out pull request #${number} in place.`, result.policy));
+      onCheckedOut(withVerdict(result.output || `Checked out ${prNounLower} ${prefix}${number} in place.`, result.policy));
     } catch (error) {
-      actionError = failure("check out", `#${number}`, error);
+      actionError = failure("check out", `${prefix}${number}`, error);
     } finally {
       busy = false;
     }
@@ -154,7 +161,7 @@
       const result = await openPullRequestWorktree(repoPath, number);
       (onWorktreeOpened ?? onChanged)(withVerdict(describePrWorktree(result.output), result.policy));
     } catch (error) {
-      actionError = failure("open", `#${number} in a worktree`, error);
+      actionError = failure("open", `${prefix}${number} in a worktree`, error);
     } finally {
       busy = false;
     }
@@ -168,7 +175,7 @@
     if (!detail) return;
     void run(
       { kind: "merge", number, method: mergeMethod, delete_branch: deleteBranch, head_oid: detail.head_oid },
-      `Merged #${number}.`,
+      `Merged ${prefix}${number}.`,
     );
   }
   let activeTab = $state<"overview" | "files">("overview");
@@ -367,7 +374,7 @@
           patch={diff.patch}
           truncated={diff.truncated}
           totalBytes={diff.total_bytes}
-          emptyMessage="No textual file changes in this pull request."
+          emptyMessage="No textual file changes in this {prNounLower}."
           comments={prComments}
           onAddComment={addPrComment}
           onRemoveComment={removePrComment}
@@ -377,7 +384,7 @@
       {#if detail.body.trim()}
       <div class="max-h-48 overflow-auto whitespace-pre-wrap text-textPrimary/90 font-sans leading-relaxed">{detail.body}</div>
       {#if detail.body_truncated}
-        <div class="text-meta text-warn">The description is longer than shown here; open it on GitHub for the rest.</div>
+        <div class="text-meta text-warn">The description is longer than shown here; open it on {forgeName} for the rest.</div>
       {/if}
     {:else}
       <div class="text-textMuted italic">No description.</div>
@@ -405,7 +412,7 @@
         <textarea
           class="gp-field-multi w-full min-h-16 font-sans"
           placeholder="Review comment (required to comment or request changes)"
-          aria-label="Review comment for #{number}"
+          aria-label="Review comment for {prefix}{number}"
           bind:value={reviewBody}
           disabled={busy || locked}
         ></textarea>
@@ -418,7 +425,7 @@
       <div class="flex flex-wrap items-center gap-2 pt-3">
         <label class="flex items-center gap-1.5 text-meta text-textMuted">
           Merge as
-          <select class="gp-select" bind:value={mergeMethod} disabled={busy || locked} aria-label="Merge method for #{number}">
+          <select class="gp-select" bind:value={mergeMethod} disabled={busy || locked} aria-label="Merge method for {prefix}{number}">
             <option value="squash">squash</option>
             <option value="merge">merge commit</option>
             <option value="rebase">rebase</option>

@@ -593,6 +593,37 @@ pub async fn cmd_forge_post_note(
     .await
 }
 
+/// Inspect configured GitLab hosts and write-only token presence (tokens are never returned).
+#[tauri::command(async)]
+pub async fn cmd_gitlab_settings() -> Result<crate::github::forge::GitLabSettingsView, IpcError> {
+    off_thread(move || Ok(crate::github::forge::gitlab_settings_view())).await
+}
+
+/// Persist self-hosted GitLab hostnames in app settings.
+#[tauri::command(async)]
+pub async fn cmd_gitlab_hosts_save(
+    hosts: Vec<String>,
+) -> Result<crate::github::forge::GitLabSettingsView, IpcError> {
+    off_thread(move || crate::github::forge::save_gitlab_hosts(hosts)).await
+}
+
+/// Store a GitLab personal access token in the OS keychain (write-only).
+#[tauri::command(async)]
+pub async fn cmd_gitlab_token_save(
+    host: String,
+    token: String,
+) -> Result<crate::github::forge::GitLabSettingsView, IpcError> {
+    off_thread(move || crate::github::forge::save_gitlab_token(&host, &token)).await
+}
+
+/// Remove a stored GitLab personal access token from the OS keychain.
+#[tauri::command(async)]
+pub async fn cmd_gitlab_token_remove(
+    host: String,
+) -> Result<crate::github::forge::GitLabSettingsView, IpcError> {
+    off_thread(move || crate::github::forge::remove_gitlab_token(&host)).await
+}
+
 /// Import issues from Linear GraphQL using local keychain or `LINEAR_API_KEY`.
 #[tauri::command(async)]
 pub async fn cmd_tracker_import_linear(

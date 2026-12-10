@@ -31,6 +31,22 @@ describe("pullRequestCreateUrl", () => {
     );
   });
 
+  it("builds GitLab merge request compare URLs including nested subgroups", () => {
+    expect(
+      pullRequestCreateUrl(
+        "https://gitlab.com/acme/platform/core/app/",
+        "main",
+        "feat/gitlab-parity",
+        "git_lab",
+      ),
+    ).toBe(
+      "https://gitlab.com/acme/platform/core/app/-/merge_requests/new?merge_request[source_branch]=feat%2Fgitlab-parity&merge_request[target_branch]=main",
+    );
+    expect(
+      pullRequestCreateUrl("https://git.corp.example/team/repo", "main", "main", "git_lab"),
+    ).toBeNull();
+  });
+
   it("returns null when the URL would name the wrong thing", () => {
     expect(pullRequestCreateUrl("", "main", "feat")).toBeNull();
     expect(pullRequestCreateUrl("https://github.com/acme/app", "main", "main")).toBeNull();
