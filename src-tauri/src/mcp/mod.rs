@@ -1590,11 +1590,21 @@ tool_args! {
             256,
         ),
         permission_mode: Option<String> = Spec::one_of(
-            "Permission mode for managed kickoff ('edit', 'auto_review', 'preapproved', 'ask', or 'inspect'; default 'edit')",
+            "Permission mode for kickoff spawn ('inspect', 'ask', 'edit', 'auto_review', or 'preapproved'; default 'ask' capped at the caller's own session mode)",
             KICKOFF_PERMISSION_MODES,
         ),
         isolate_worktree: Option<bool> = Spec::flag(
             "Provision or reuse an isolated worktree for the target branch before registering the lane and spawning (default true)",
+        ),
+        caller_session_id: Option<String> = Spec::bytes(
+            "Optional parent session id override; defaults to WAYLODE_TERMINAL_SESSION (or GITPULSE_TERMINAL_SESSION) from the environment",
+            1,
+            64,
+        ),
+        caller_token: Option<String> = Spec::bytes(
+            "Optional parent session capability token override; defaults to WAYLODE_SESSION_TOKEN (or GITPULSE_SESSION_TOKEN) from the environment",
+            1,
+            128,
         ),
     }
 }
@@ -4058,10 +4068,10 @@ fn build_tools() -> Vec<Value> {
             }),
             false,
         ),
-        mutating_tool(
+        destructive_tool(
             "waylode_kickoff_agent",
             "Kick off or delegate a task to another agent lane",
-            "Delegate a task or decomposed subtask to another agent (claude, agy, or codex), provisioning or reusing an isolated worktree for the target branch by default (isolate_worktree: true), moving the board task to in_progress if present, registering pre-edit lane claims with the isolated worktree_path, posting a handoff-shaped message thread (no handoff record), and optionally launching an unattended terminal or managed run (default permission_mode: 'edit')",
+            "Delegate a task or decomposed subtask to another agent (claude, agy, or codex), provisioning or reusing an isolated worktree for the target branch by default (isolate_worktree: true), moving the board task to in_progress if present, registering pre-edit lane claims with the isolated worktree_path, posting a handoff-shaped message thread (no handoff record), and optionally launching an authenticated terminal or managed run (default permission_mode: 'ask', capped at the caller's own mode)",
             KickoffAgentArgs::properties(),
             &KickoffAgentArgs::required(),
             json!({
@@ -4145,7 +4155,6 @@ fn build_tools() -> Vec<Value> {
                     "branch", "worktree_path", "run_id", "thread_key", "claim", "claim_conflicts", "message"
                 ]
             }),
-            false,
         ),
         mutating_tool(
             "waylode_agent_register",
@@ -6967,6 +6976,74 @@ pub(crate) fn handle_tool_call(requested: &str, arguments: &Value) -> Result<Val
             // a kickoff that is refused at the post must not leave them behind.
             crate::engine::agent_bus::require_agent_sender(&a.from_agent)
                 .map_err(CommandError::into_message)?;
+            a2a::require_caller_is(&a.repo_path, &a.from_agent)?;
+            let kickoff_caller_creds: Option<(String, String)> = {
+                let (sid, tok) = read_caller_env(|| {
+                    let sid = a
+                        .caller_session_id
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_owned)
+                        .or_else(|| {
+                            crate::env_compat::var_compat(
+                                crate::terminal::TERMINAL_SESSION_ENV,
+                                crate::terminal::LEGACY_TERMINAL_SESSION_ENV,
+                            )
+                            .map(|s| s.trim().to_owned())
+                            .filter(|s| !s.is_empty())
+                        })
+                        .or_else(|| {
+                            crate::env_compat::var_compat(
+                                crate::alerts::bridge::SESSION_ENV,
+                                crate::alerts::bridge::LEGACY_SESSION_ENV,
+                            )
+                            .map(|s| s.trim().to_owned())
+                            .filter(|s| !s.is_empty())
+                        });
+                    let tok = a
+                        .caller_token
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_owned)
+                        .or_else(|| {
+                            crate::env_compat::var_compat(
+                                crate::terminal::orchestrate::SESSION_TOKEN_ENV,
+                                crate::terminal::orchestrate::LEGACY_SESSION_TOKEN_ENV,
+                            )
+                            .map(|s| s.trim().to_owned())
+                            .filter(|s| !s.is_empty())
+                        });
+                    (sid, tok)
+                });
+                match (sid, tok) {
+                    (Some(sid), Some(tok)) => Some((sid, tok)),
+                    (Some(_), None) => {
+                        return Err(format!(
+                            "kickoff_auth_required: partial caller credentials: caller_session_id is set without {} / caller_token",
+                            crate::terminal::orchestrate::SESSION_TOKEN_ENV
+                        ));
+                    }
+                    (None, Some(_)) => {
+                        return Err(format!(
+                            "kickoff_auth_required: partial caller credentials: caller_token is set without {} / {} / caller_session_id",
+                            crate::terminal::TERMINAL_SESSION_ENV,
+                            crate::alerts::bridge::SESSION_ENV
+                        ));
+                    }
+                    (None, None) => {
+                        if a.spawn.is_some() {
+                            return Err(format!(
+                                "kickoff_auth_required: waylode_kickoff_agent with spawn requires authenticated caller_session_id and caller_token (or {} and {} in the environment)",
+                                crate::terminal::TERMINAL_SESSION_ENV,
+                                crate::terminal::orchestrate::SESSION_TOKEN_ENV
+                            ));
+                        }
+                        None
+                    }
+                }
+            };
             let provider = a.provider.as_deref().unwrap_or("claude");
             let branch = a
                 .branch
@@ -7132,6 +7209,9 @@ pub(crate) fn handle_tool_call(requested: &str, arguments: &Value) -> Result<Val
                     .clone()
                     .unwrap_or_else(|| format!("msg-{}", message.seq));
                 let spawn_target = worktree_path.as_deref().unwrap_or(&a.repo_path);
+                let (caller_sid, caller_tok) = kickoff_caller_creds.as_ref().ok_or_else(|| {
+                    "kickoff_auth_required: waylode_kickoff_agent with spawn requires authenticated caller credentials".to_string()
+                })?;
                 let outcome = a2a::dispatch_kickoff_spawn(
                     spawn_target,
                     mode,
@@ -7141,6 +7221,8 @@ pub(crate) fn handle_tool_call(requested: &str, arguments: &Value) -> Result<Val
                     &a.task_id,
                     &msg_id,
                     a.permission_mode.as_deref(),
+                    caller_sid,
+                    caller_tok,
                 )?;
                 if worktree_path.is_none() {
                     worktree_path = outcome.worktree_path;
@@ -9683,6 +9765,7 @@ mod tests {
                             | "waylode_worktree_merge_batch"
                             | "waylode_checkpoint_restore"
                             | "waylode_session_teardown"
+                            | "waylode_kickoff_agent"
                     ),
                     "{name} has the wrong destructiveHint"
                 );

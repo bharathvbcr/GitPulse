@@ -703,6 +703,93 @@ pub fn answer_forwarded(app: &AppHandle, request: instance::Request) {
     }
 }
 
+/// Strict privilege rank for requested kickoff worker permission modes:
+/// `inspect` < `ask` < `edit` < `auto_review` < `preapproved`.
+/// `bypass` and unknown modes are never valid kickoff targets.
+#[cfg(any(target_os = "macos", test))]
+pub(crate) fn kickoff_permission_rank(mode: &str) -> Option<u8> {
+    match mode {
+        "inspect" => Some(0),
+        "ask" => Some(1),
+        "edit" => Some(2),
+        "auto_review" => Some(3),
+        "preapproved" => Some(4),
+        _ => None,
+    }
+}
+
+/// Privilege rank for an authenticated caller session's own mode.
+#[cfg(any(target_os = "macos", test))]
+fn caller_permission_rank(mode: &str) -> Option<u8> {
+    match mode {
+        "bypass" => Some(5),
+        other => kickoff_permission_rank(other),
+    }
+}
+
+/// Parses the `peer_id` encoding carried by kickoff `AgentDeliver` requests:
+/// `"kickoff"` means omitted (inherit caller's mode capped at `"ask"`),
+/// `"kickoff:<mode>"` carries an explicit requested mode, and anything else is refused.
+#[cfg(any(target_os = "macos", test))]
+pub(crate) fn parse_kickoff_permission_mode(peer_id: &str) -> Result<Option<&str>, String> {
+    if peer_id == "kickoff" {
+        return Ok(None);
+    }
+    if let Some(mode) = peer_id.strip_prefix("kickoff:") {
+        let trimmed = mode.trim();
+        if trimmed.is_empty() {
+            return Err("invalid kickoff permission_mode: empty".to_string());
+        }
+        return Ok(Some(trimmed));
+    }
+    Err(format!(
+        "kickoff_permission_denied: invalid kickoff target '{peer_id}'"
+    ))
+}
+
+/// Enforces the monotonic permission-mode cap for unattended MCP kickoff spawns.
+///
+/// - Omitting `requested` inherits the caller's mode capped at `"ask"` (`"inspect"`
+///   stays `"inspect"`, higher modes default to `"ask"` rather than `"edit"`).
+/// - Requesting a mode above the caller's own session mode is rejected.
+/// - Requesting `"auto_review"` or `"preapproved"` is additionally refused unless
+///   the caller session itself holds at least that mode AND host policy explicitly
+///   permits delegated autonomous spawns (`allow_delegated_autonomous_kickoff`).
+#[cfg(any(target_os = "macos", test))]
+pub(crate) fn resolve_kickoff_permission_mode(
+    requested: Option<&str>,
+    caller_mode: &str,
+    policy_allows_autonomous: bool,
+) -> Result<&'static str, String> {
+    let caller_rank = caller_permission_rank(caller_mode).ok_or_else(|| {
+        format!("kickoff_permission_denied: caller session has unrecognized permission_mode '{caller_mode}'")
+    })?;
+    let Some(req) = requested else {
+        return Ok(if caller_rank == 0 { "inspect" } else { "ask" });
+    };
+    let req_rank = kickoff_permission_rank(req).ok_or_else(|| {
+        format!("kickoff_permission_denied: unsupported kickoff permission_mode '{req}'")
+    })?;
+    if req_rank > caller_rank {
+        return Err(format!(
+            "kickoff_permission_denied: requested permission_mode '{req}' exceeds caller session mode '{caller_mode}'"
+        ));
+    }
+    if matches!(req, "auto_review" | "preapproved") && !policy_allows_autonomous {
+        return Err(format!(
+            "kickoff_autonomous_denied: permission_mode '{req}' over unattended MCP kickoff requires host policy opt-in (\"mcp\": {{\"allow_delegated_autonomous_kickoff\": true}} in tools.json)"
+        ));
+    }
+    match req {
+        "inspect" => Ok("inspect"),
+        "ask" => Ok("ask"),
+        "edit" => Ok("edit"),
+        "auto_review" => Ok("auto_review"),
+        "preapproved" => Ok("preapproved"),
+        _ => unreachable!(),
+    }
+}
+
 /// Answers an MCP process's [`instance::Request::AgentDeliver`] within the 4s
 /// [`instance::HANDLER_TIMEOUT`]: re-verifies repository trust, wakes an idle
 /// hosted terminal tab (`TerminalSession.svelte`), forwards a peer turn to a
@@ -722,6 +809,8 @@ pub fn serve_agent_deliver<R: tauri::Runtime>(
         branch,
         prompt,
         task_id,
+        caller_session_id,
+        caller_token,
         ..
     } = request
     else {
@@ -730,12 +819,38 @@ pub fn serve_agent_deliver<R: tauri::Runtime>(
     crate::repository_trust::require(Path::new(repo)).map_err(|e| e.message().to_string())?;
 
     if let Some(mode) = spawn.as_deref() {
-        let permission_mode = peer_id.strip_prefix("kickoff:").filter(|m| {
-            matches!(
-                *m,
-                "edit" | "auto_review" | "preapproved" | "ask" | "inspect"
-            )
-        });
+        let (sid, tok) = match (
+            caller_session_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty()),
+            caller_token
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty()),
+        ) {
+            (Some(sid), Some(tok)) => (sid, tok),
+            _ => {
+                return Err(
+                    "kickoff_auth_required: kickoff spawn requires verified caller_session_id and caller_token"
+                        .to_string(),
+                );
+            }
+        };
+        let terminals = app
+            .try_state::<crate::terminal::TerminalSessions>()
+            .ok_or("kickoff_auth_required: terminal sessions state is unavailable")?;
+        let caller_recorded_mode = terminals
+            .inner()
+            .orchestration()
+            .verify_kickoff_caller(sid, tok, repo)?;
+        let caller_mode = caller_recorded_mode.as_deref().unwrap_or("ask");
+        let requested_mode = parse_kickoff_permission_mode(peer_id)?;
+        let effective_permission_mode = resolve_kickoff_permission_mode(
+            requested_mode,
+            caller_mode,
+            crate::tool_config::delegated_autonomous_kickoff_allowed(),
+        )?;
         return serve_kickoff_spawn(
             app,
             repo,
@@ -745,7 +860,7 @@ pub fn serve_agent_deliver<R: tauri::Runtime>(
             branch.as_deref(),
             prompt.as_deref(),
             task_id.as_deref(),
-            permission_mode,
+            effective_permission_mode,
         );
     }
 
@@ -1019,7 +1134,7 @@ fn serve_kickoff_spawn<R: tauri::Runtime>(
     branch: Option<&str>,
     prompt: Option<&str>,
     task_id: Option<&str>,
-    permission_mode: Option<&str>,
+    permission_mode: &str,
 ) -> Result<serde_json::Value, String> {
     let chosen_provider = provider.unwrap_or("claude");
     if !matches!(chosen_provider, "claude" | "agy" | "codex") {
@@ -1086,7 +1201,7 @@ fn serve_kickoff_spawn<R: tauri::Runtime>(
             let (resolved_task_id, source_revision, repo_id, repo_revision) = wb
                 .resolve_task_for_kickoff(repo, tid)
                 .map_err(|e| format!("{}: {}", e.code, e.message))?;
-            let chosen_permission = permission_mode.unwrap_or("edit");
+            let chosen_permission = permission_mode;
             // If `repo` is already an isolated linked worktree provisioned for `branch`,
             // run directly inside it; otherwise ask `runs.prepare_managed` to provision a
             // fresh isolated worktree (`worktree: true`) so managed workers never mutate main.
@@ -2475,6 +2590,8 @@ mod tests {
                 branch: None,
                 prompt: None,
                 task_id: None,
+                caller_session_id: None,
+                caller_token: None,
             };
             let ans = serve_agent_deliver(app.handle(), &req).expect("serve_agent_deliver");
             assert_eq!(
@@ -2803,6 +2920,8 @@ mod tests {
             branch: None,
             prompt: None,
             task_id: None,
+            caller_session_id: None,
+            caller_token: None,
         };
         let ans = serve_agent_deliver(app.handle(), &req).expect("serve_agent_deliver");
         assert_eq!(ans["delivery_outcome"], "awaiting_banner_confirm", "{ans}");
@@ -2818,5 +2937,162 @@ mod tests {
             &spawned.id,
             crate::terminal::KillOrigin::Unspecified,
         );
+    }
+
+    #[test]
+    fn kickoff_permission_mode_cap_enforces_strict_order_and_policy_opt_in() {
+        // Strict privilege order: inspect < ask < edit < auto_review < preapproved.
+        assert!(kickoff_permission_rank("inspect") < kickoff_permission_rank("ask"));
+        assert!(kickoff_permission_rank("ask") < kickoff_permission_rank("edit"));
+        assert!(kickoff_permission_rank("edit") < kickoff_permission_rank("auto_review"));
+        assert!(kickoff_permission_rank("auto_review") < kickoff_permission_rank("preapproved"));
+        assert_eq!(kickoff_permission_rank("bypass"), None);
+        assert_eq!(kickoff_permission_rank("unknown"), None);
+
+        // Omitting permission_mode inherits caller's mode capped at "ask" (never "edit").
+        assert_eq!(
+            resolve_kickoff_permission_mode(None, "inspect", false).unwrap(),
+            "inspect"
+        );
+        assert_eq!(
+            resolve_kickoff_permission_mode(None, "ask", false).unwrap(),
+            "ask"
+        );
+        assert_eq!(
+            resolve_kickoff_permission_mode(None, "edit", false).unwrap(),
+            "ask"
+        );
+        assert_eq!(
+            resolve_kickoff_permission_mode(None, "preapproved", true).unwrap(),
+            "ask"
+        );
+
+        // Inspect and ask callers cannot escalate to edit, auto_review, or preapproved.
+        for caller in ["inspect", "ask"] {
+            for requested in ["edit", "auto_review", "preapproved", "bypass"] {
+                let err = resolve_kickoff_permission_mode(Some(requested), caller, true)
+                    .expect_err("escalation must be refused");
+                assert!(
+                    err.contains("kickoff_permission_denied"),
+                    "caller={caller} requested={requested}: {err}"
+                );
+            }
+        }
+        // Inspect cannot even escalate to ask.
+        let err = resolve_kickoff_permission_mode(Some("ask"), "inspect", true)
+            .expect_err("inspect cannot spawn ask");
+        assert!(err.contains("kickoff_permission_denied"), "{err}");
+
+        // Edit caller can spawn inspect, ask, or edit, but not auto_review or preapproved.
+        assert_eq!(
+            resolve_kickoff_permission_mode(Some("inspect"), "edit", false).unwrap(),
+            "inspect"
+        );
+        assert_eq!(
+            resolve_kickoff_permission_mode(Some("ask"), "edit", false).unwrap(),
+            "ask"
+        );
+        assert_eq!(
+            resolve_kickoff_permission_mode(Some("edit"), "edit", false).unwrap(),
+            "edit"
+        );
+        for requested in ["auto_review", "preapproved"] {
+            let err = resolve_kickoff_permission_mode(Some(requested), "edit", true)
+                .expect_err("edit cannot escalate to autonomous mode");
+            assert!(err.contains("kickoff_permission_denied"), "{err}");
+        }
+
+        // auto_review and preapproved are refused without host policy opt-in even when
+        // the caller itself holds that mode.
+        for (caller, requested) in [
+            ("auto_review", "auto_review"),
+            ("preapproved", "auto_review"),
+            ("preapproved", "preapproved"),
+        ] {
+            let err = resolve_kickoff_permission_mode(Some(requested), caller, false)
+                .expect_err("autonomous kickoff must require policy opt-in");
+            assert!(err.contains("kickoff_autonomous_denied"), "{err}");
+            assert_eq!(
+                resolve_kickoff_permission_mode(Some(requested), caller, true).unwrap(),
+                requested
+            );
+        }
+
+        // auto_review caller still cannot escalate to preapproved even with policy opt-in.
+        let err = resolve_kickoff_permission_mode(Some("preapproved"), "auto_review", true)
+            .expect_err("auto_review cannot escalate to preapproved");
+        assert!(err.contains("kickoff_permission_denied"), "{err}");
+
+        // Unrecognized caller mode fails closed.
+        let err = resolve_kickoff_permission_mode(Some("inspect"), "bogus", true)
+            .expect_err("unrecognized caller mode must fail closed");
+        assert!(err.contains("kickoff_permission_denied"), "{err}");
+
+        // peer_id parser refuses bogus targets instead of falling back to edit.
+        assert_eq!(parse_kickoff_permission_mode("kickoff").unwrap(), None);
+        assert_eq!(
+            parse_kickoff_permission_mode("kickoff:ask").unwrap(),
+            Some("ask")
+        );
+        assert_eq!(
+            parse_kickoff_permission_mode("kickoff:bypass").unwrap(),
+            Some("bypass")
+        );
+        assert!(parse_kickoff_permission_mode("kickoff:").is_err());
+        assert!(parse_kickoff_permission_mode("not-kickoff").is_err());
+    }
+
+    #[test]
+    fn kickoff_caller_verification_fails_closed_for_unknown_exited_and_wrong_token_sessions() {
+        let dir = crate::test_support::git_repo();
+        let other_dir = crate::test_support::git_repo();
+        let repo = dir.path().to_str().unwrap();
+        let other_repo = other_dir.path().to_str().unwrap();
+
+        let registry = crate::terminal::orchestrate::OrchestrationRegistry::default();
+        let token = crate::terminal::orchestrate::mint_session_token().unwrap();
+        let wrong_token = crate::terminal::orchestrate::mint_session_token().unwrap();
+
+        registry
+            .register_session(
+                "term-42-1",
+                &token,
+                dir.path(),
+                dir.path(),
+                "claude",
+                24,
+                80,
+                crate::terminal::new_shared_telemetry(),
+                None,
+            )
+            .unwrap();
+        registry.set_session_permission_mode("term-42-1", Some("inspect"));
+
+        // Valid live caller returns its recorded permission_mode.
+        let mode = registry
+            .verify_kickoff_caller("term-42-1", &token, repo)
+            .expect("live caller verifies");
+        assert_eq!(mode.as_deref(), Some("inspect"));
+
+        // Unknown session fails closed.
+        assert!(registry
+            .verify_kickoff_caller("term-42-999", &token, repo)
+            .is_err());
+
+        // Wrong token fails closed.
+        assert!(registry
+            .verify_kickoff_caller("term-42-1", &wrong_token, repo)
+            .is_err());
+
+        // Cross-repo caller fails closed.
+        assert!(registry
+            .verify_kickoff_caller("term-42-1", &token, other_repo)
+            .is_err());
+
+        // Exited session fails closed.
+        registry.mark_ended("term-42-1", Some(0));
+        assert!(registry
+            .verify_kickoff_caller("term-42-1", &token, repo)
+            .is_err());
     }
 }

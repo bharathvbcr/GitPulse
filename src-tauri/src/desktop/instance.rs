@@ -224,6 +224,10 @@ pub enum Request {
         prompt: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         task_id: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        caller_session_id: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        caller_token: Option<String>,
     },
     /// Asks the app owner to snapshot `refs/heads`, `refs/tags`, and
     /// `git stash create` under `refs/gitpulse/ops/<n>` before a gated agent
@@ -460,6 +464,8 @@ impl Request {
                 branch,
                 prompt,
                 task_id,
+                caller_session_id,
+                caller_token,
             } => {
                 if id.is_empty() || id.len() > MAX_NATIVE_ID || id.chars().any(char::is_control) {
                     return Err("deliver request id is empty, too long or not printable".into());
@@ -512,6 +518,23 @@ impl Request {
                         || tid.chars().any(char::is_control)
                     {
                         return Err("deliver task_id is empty, too long or not printable".into());
+                    }
+                }
+                if let Some(sid) = caller_session_id.as_deref() {
+                    if sid.is_empty()
+                        || sid.len() > MAX_NATIVE_ID
+                        || sid.chars().any(char::is_control)
+                    {
+                        return Err(
+                            "deliver caller_session_id is empty, too long or not printable".into(),
+                        );
+                    }
+                }
+                if let Some(tok) = caller_token.as_deref() {
+                    if tok.is_empty() || tok.len() > 128 || tok.chars().any(char::is_control) {
+                        return Err(
+                            "deliver caller_token is empty, too long or not printable".into()
+                        );
                     }
                 }
                 Ok(())

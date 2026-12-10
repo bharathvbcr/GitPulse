@@ -2353,6 +2353,18 @@
         "minLength": 1,
         "type": "string"
       },
+      "caller_session_id": {
+        "description": "Optional parent session id override; defaults to WAYLODE_TERMINAL_SESSION (or GITPULSE_TERMINAL_SESSION) from the environment (at most 64 bytes, UTF-8)",
+        "maxLength": 64,
+        "minLength": 1,
+        "type": "string"
+      },
+      "caller_token": {
+        "description": "Optional parent session capability token override; defaults to WAYLODE_SESSION_TOKEN (or GITPULSE_SESSION_TOKEN) from the environment (at most 128 bytes, UTF-8)",
+        "maxLength": 128,
+        "minLength": 1,
+        "type": "string"
+      },
       "claimed_files": {
         "description": "Pre-edit file paths reserved for this worker lane (each item at most 512 bytes, UTF-8)",
         "items": {
@@ -2388,7 +2400,7 @@
         "type": "boolean"
       },
       "permission_mode": {
-        "description": "Permission mode for managed kickoff ('edit', 'auto_review', 'preapproved', 'ask', or 'inspect'; default 'edit')",
+        "description": "Permission mode for kickoff spawn ('inspect', 'ask', 'edit', 'auto_review', or 'preapproved'; default 'ask' capped at the caller's own session mode)",
         "enum": [
           "edit",
           "auto_review",

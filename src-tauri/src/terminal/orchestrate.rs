@@ -938,6 +938,7 @@ struct OrchestratedRecord {
     /// identity until the ledger does (spec 004 T-15).
     posture: Option<super::session_identity::SessionPosture>,
     isolation_posture: crate::isolation::policy::IsolationPosture,
+    permission_mode: Option<String>,
 }
 
 /// The app's telemetry scanner over the output it mirrors from the terminal
@@ -1275,6 +1276,7 @@ impl OrchestrationRegistry {
                 rate_permit: None,
                 posture: None,
                 isolation_posture: crate::isolation::policy::IsolationPosture::Native,
+                permission_mode: None,
             },
         );
         if track_screen {
@@ -1322,6 +1324,52 @@ impl OrchestrationRegistry {
         if let Some(rec) = inner.sessions.get_mut(session_id) {
             rec.isolation_posture = posture;
         }
+    }
+
+    pub(crate) fn set_session_permission_mode(&self, session_id: &str, mode: Option<&str>) {
+        let normalized = mode
+            .map(str::trim)
+            .filter(|m| !m.is_empty())
+            .map(str::to_owned);
+        let mut inner = self.lock();
+        if let Some(rec) = inner.sessions.get_mut(session_id) {
+            rec.permission_mode = normalized;
+        }
+    }
+
+    /// Verifies `(caller_session_id, caller_token)` against a live session in the
+    /// same repository family and returns its recorded `permission_mode`.
+    /// Fails closed if the session is unknown, ended, outside the repo family, or
+    /// presents a missing/mismatched token.
+    #[cfg(any(target_os = "macos", test))]
+    pub(crate) fn verify_kickoff_caller(
+        &self,
+        caller_session_id: &str,
+        caller_token: &str,
+        repo_path: &str,
+    ) -> Result<Option<String>, String> {
+        if !is_session_id(caller_session_id) {
+            return Err(CREDENTIAL_REFUSAL.to_string());
+        }
+        let provided = hash_token(caller_token)?;
+        let canonical_repo = std::fs::canonicalize(repo_path)
+            .unwrap_or_else(|_| std::path::PathBuf::from(repo_path))
+            .to_string_lossy()
+            .into_owned();
+        let inner = self.lock();
+        let Some(record) = inner.sessions.get(caller_session_id) else {
+            return Err(CREDENTIAL_REFUSAL.to_string());
+        };
+        if record.ended || !same_repo_family(&record.repo_path, &canonical_repo) {
+            return Err(CREDENTIAL_REFUSAL.to_string());
+        }
+        let Some(stored) = &record.token_hash else {
+            return Err(CREDENTIAL_REFUSAL.to_string());
+        };
+        if !ct_eq_32(stored, &provided) {
+            return Err(CREDENTIAL_REFUSAL.to_string());
+        }
+        Ok(record.permission_mode.clone())
     }
 
     #[cfg(test)]
@@ -1462,6 +1510,7 @@ impl OrchestrationRegistry {
                     rate_permit: None,
                     posture: None,
                     isolation_posture: snap.isolation_posture,
+                    permission_mode: None,
                 },
             );
         }
@@ -4213,7 +4262,10 @@ fn spawn_child_internal(
             pool_id: clean_pool_id.clone(),
             pool_token_hash,
         }),
-        crate::terminal::session_ledger::SpawnHints::default(),
+        crate::terminal::session_ledger::SpawnHints {
+            mode: resolved_agent_mode,
+            ..Default::default()
+        },
         child_isolation,
     )
     .map_err(|e| e.into_message())?;

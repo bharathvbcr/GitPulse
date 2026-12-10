@@ -2194,6 +2194,11 @@ pub struct McpFamilySettings {
     /// `tools.json` written before this family existed leaves it off too.
     #[serde(default)]
     pub awake: bool,
+    /// Whether unattended MCP kickoff (`waylode_kickoff_agent`) may delegate
+    /// autonomous permission modes (`auto_review`, `preapproved`) when the
+    /// calling session itself holds at least that mode. Off by default.
+    #[serde(default)]
+    pub allow_delegated_autonomous_kickoff: bool,
 }
 
 impl Default for McpFamilySettings {
@@ -2206,6 +2211,7 @@ impl Default for McpFamilySettings {
             insights: true,
             browser: true,
             awake: false,
+            allow_delegated_autonomous_kickoff: false,
         }
     }
 }
@@ -3508,6 +3514,13 @@ pub fn mcp_tool_refusal(tool_name: &str) -> Option<String> {
 /// the worktrees family's data, so it is withheld while the family is off.
 pub fn mcp_worktree_listing_allowed() -> bool {
     McpFamily::Worktrees.allowed(&load_or_default().mcp)
+}
+
+/// Whether host policy permits unattended MCP kickoff (`waylode_kickoff_agent`)
+/// to delegate autonomous permission modes (`auto_review`, `preapproved`) when
+/// the calling session itself holds at least that mode. Defaults to `false`.
+pub fn delegated_autonomous_kickoff_allowed() -> bool {
+    load_or_default().mcp.allow_delegated_autonomous_kickoff
 }
 
 /// [`mcp_tool_refusal`] for reading a resource facet.
