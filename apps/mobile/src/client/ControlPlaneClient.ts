@@ -142,7 +142,13 @@ export class ControlPlaneClient {
 
   private tunnel: EncryptedTunnelSocket | null = null;
   private listeners = new Set<(state: ControlPlaneState) => void>();
-  private ptyOutputListeners = new Set<(sessionKey: string, chunkB64: string) => void>();
+  private ptyOutputListeners = new Set<(sessionKey: string, dataB64: string) => void>();
+  private ptySnapshotListeners = new Set<
+    (
+      sessionKey: string,
+      snapshot: { data_b64: string; truncated: boolean; cols?: number; rows?: number },
+    ) => void
+  >();
   private reconnectAttempt = 0;
   private reconnectTimer: ReturnType<typeof setTimeout> | null = null;
   private closedByUser = false;
@@ -181,11 +187,34 @@ export class ControlPlaneClient {
     };
   }
 
-  subscribePtyOutput(listener: (sessionKey: string, chunkB64: string) => void): () => void {
+  subscribePtyOutput(listener: (sessionKey: string, dataB64: string) => void): () => void {
     this.ptyOutputListeners.add(listener);
     return () => {
       this.ptyOutputListeners.delete(listener);
     };
+  }
+
+  subscribePtySnapshot(
+    listener: (
+      sessionKey: string,
+      snapshot: { data_b64: string; truncated: boolean; cols?: number; rows?: number },
+    ) => void,
+  ): () => void {
+    this.ptySnapshotListeners.add(listener);
+    return () => {
+      this.ptySnapshotListeners.delete(listener);
+    };
+  }
+
+  /**
+   * Subscribes to live PTY output and requests bounded initial scrollback (`pty_snapshot`).
+   */
+  subscribePtySession(sessionKey: string, maxSnapshotBytes?: number): void {
+    this.sendControlFrame({
+      type: "pty_subscribe",
+      session_key: sessionKey,
+      ...(maxSnapshotBytes !== undefined ? { max_snapshot_bytes: maxSnapshotBytes } : {}),
+    });
   }
 
   connect(): void {
@@ -355,6 +384,27 @@ export class ControlPlaneClient {
   }
 
   /**
+   * Sends a session-scoped hardware P-256 `pty_unlock_session` frame to activate
+   * the Desktop consent window (Opus P0-7 / Review Board #23).
+   */
+  unlockPtySession(sessionKey: string, stepUp: SignedApprovalDecision): void {
+    assertValidSignedApprovalDecision(stepUp);
+    const grant = this.state.ptyGrants[sessionKey];
+    if (!grant || grant.session_key !== sessionKey || grant.device_id !== this.options.deviceId) {
+      throw new Error(
+        "SECURITY VIOLATION (Opus P0-7): pty_unlock_session refused without matching Desktop consent grant.",
+      );
+    }
+    const consentGrantId = grant.consent_grant_id ?? grant.audit_id;
+    this.sendControlFrame({
+      type: "pty_unlock_session",
+      session_key: sessionKey,
+      consent_grant_id: consentGrantId,
+      step_up: stepUp,
+    });
+  }
+
+  /**
    * Sends PTY input ONLY when Opus P0-7 Desktop time-boxed consent + local biometric step-up
    * are both valid. Fails closed otherwise.
    */
@@ -384,12 +434,48 @@ export class ControlPlaneClient {
         "SECURITY VIOLATION (Opus P0-7): pty_input refused because Desktop consent or biometric step-up is missing/expired.",
       );
     }
+    const consentGrantId = grant.consent_grant_id ?? grant.audit_id;
     this.sendControlFrame({
       type: "pty_input",
       session_key: sessionKey,
-      audit_id: grant.audit_id,
+      consent_grant_id: consentGrantId,
       data_b64: dataB64,
     });
+  }
+
+  /**
+   * Sends a `pty_resize` frame ONLY when the session is unlocked (never from read-only viewers,
+   * so passive mobile viewers cannot shrink active Desktop terminal dimensions).
+   */
+  sendPtyResize(
+    sessionKey: string,
+    cols: number,
+    rows: number,
+    biometricAttestedAtMs: number | null,
+  ): boolean {
+    if (!Number.isInteger(cols) || !Number.isInteger(rows) || cols <= 0 || rows <= 0) {
+      return false;
+    }
+    const grant = this.state.ptyGrants[sessionKey];
+    const unlocked = isPtyInputUnlocked({
+      grant,
+      sessionKey,
+      deviceId: this.options.deviceId,
+      biometricAttestedAtMs,
+      nowMs: this.now(),
+    });
+    if (!unlocked || !grant) {
+      return false;
+    }
+    const consentGrantId = grant.consent_grant_id ?? grant.audit_id;
+    this.sendControlFrame({
+      type: "pty_resize",
+      session_key: sessionKey,
+      consent_grant_id: consentGrantId,
+      cols,
+      rows,
+    });
+    return true;
   }
 
   async revokeDevice(deviceId: string): Promise<void> {
@@ -531,9 +617,21 @@ export class ControlPlaneClient {
         break;
       }
 
+      case "pty_snapshot": {
+        for (const listener of this.ptySnapshotListeners) {
+          listener(event.session_key, {
+            data_b64: event.data_b64,
+            truncated: Boolean(event.truncated),
+            cols: event.cols,
+            rows: event.rows,
+          });
+        }
+        break;
+      }
+
       case "pty_output": {
         for (const listener of this.ptyOutputListeners) {
-          listener(event.session_key, event.chunk_b64);
+          listener(event.session_key, event.data_b64);
         }
         break;
       }
@@ -574,6 +672,10 @@ export class ControlPlaneClient {
       case "steering_preview_resp":
       case "steering_confirm_resp":
       case "snapshot_resync_req":
+      case "pty_subscribe":
+      case "pty_unlock_session":
+      case "pty_input":
+      case "pty_resize":
       case "ping":
       case "pong":
         break;
