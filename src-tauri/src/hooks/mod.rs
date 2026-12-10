@@ -4330,11 +4330,49 @@ mod ref_guard {
 /// job on their own thread, because the sidecar's test serial guard is
 /// reentrant only on the thread that holds it — the budget's worker thread
 /// would wait on it until the budget expired.
+fn check_ledger_tamper_command(command: &str) -> Option<String> {
+    let lower = command.to_ascii_lowercase();
+    let targets_ledger = lower.contains(".devcouncil/ledger.sqlite")
+        || lower.contains(".devcouncil\\ledger.sqlite")
+        || lower.contains("ledger.sqlite-wal")
+        || lower.contains("ledger.sqlite-shm");
+    if !targets_ledger {
+        return None;
+    }
+    let destructive_or_sql = [
+        "rm ",
+        "rm\t",
+        "unlink ",
+        "shred ",
+        "truncate ",
+        "mv ",
+        "sqlite3",
+        "sqlcipher",
+        "python",
+        "> ",
+        ">>",
+        "dd ",
+        "chmod ",
+        "chown ",
+    ]
+    .iter()
+    .any(|kw| lower.contains(kw));
+    if destructive_or_sql {
+        return Some(
+            "Direct modification, deletion, or SQL access against .devcouncil/ledger.sqlite is denied; use the audit daemon API."
+                .to_string(),
+        );
+    }
+    None
+}
+
 fn command_gate_with(
     input: &HookInput,
     run: impl FnOnce(CommandJob) -> Option<ScopedVerdict>,
 ) -> HookOutput {
-    if let Some(reason) = ref_guard::check_bash_command(&input.command, 0) {
+    if let Some(reason) = ref_guard::check_bash_command(&input.command, 0)
+        .or_else(|| check_ledger_tamper_command(&input.command))
+    {
         return HookOutput {
             hook_specific_output: Some(decision(PRE_TOOL_USE, PermissionDecision::Deny, reason)),
             system_message: None,
@@ -7682,6 +7720,7 @@ mod tests {
                 catch_up_failures: 0,
                 history_only_bindings: 0,
                 history_only_bindings_unknown: false,
+                degraded: false,
                 error: String::new(),
                 error_code: String::new(),
                 freshness: Default::default(),

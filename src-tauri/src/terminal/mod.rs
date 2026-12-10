@@ -6492,6 +6492,9 @@ pub(crate) fn write_input_with_origin(
     data: &[u8],
     origin: InputOrigin,
 ) -> Result<(), String> {
+    if data.iter().any(|&b| b == b'\r' || b == b'\n') {
+        crate::ledger::audit_daemon::check_fail_closed_gate()?;
+    }
     #[cfg(unix)]
     {
         if data.len() > MAX_PTY_INPUT_BYTES {
@@ -6512,6 +6515,179 @@ pub(crate) fn write_input_with_origin(
             .note_input_with_origin(session_id, data, origin);
         Ok(())
     }
+}
+
+/// Bounded per-session line-buffered command capture for PTY audit logging.
+/// Handles basic line-editing controls (`BS`/`DEL`, `Ctrl-U`, `Ctrl-C`,
+/// `Ctrl-W`), ignores ANSI escape sequences, and flushes commands on `\r`/`\n`.
+const MAX_CAPTURE_LINE_BYTES: usize = 4096;
+
+#[derive(Default)]
+struct PtyLineBuffer {
+    bytes: Vec<u8>,
+    in_escape: bool,
+}
+
+impl PtyLineBuffer {
+    fn feed(&mut self, data: &[u8]) -> Vec<String> {
+        let mut commands = Vec::new();
+        for &b in data {
+            if self.in_escape {
+                // End CSI/escape sequence on final ASCII letter or '~'.
+                if (0x40..=0x7e).contains(&b) {
+                    self.in_escape = false;
+                }
+                continue;
+            }
+            match b {
+                0x1b => {
+                    self.in_escape = true;
+                }
+                b'\r' | b'\n' => {
+                    if !self.bytes.is_empty() {
+                        let raw = String::from_utf8_lossy(&self.bytes).trim().to_string();
+                        self.bytes.clear();
+                        if !raw.is_empty() {
+                            commands.push(raw);
+                        }
+                    }
+                }
+                0x08 | 0x7f => {
+                    self.bytes.pop();
+                }
+                0x03 | 0x15 => {
+                    // Ctrl-C / Ctrl-U cancels or clears the current line.
+                    self.bytes.clear();
+                }
+                0x17 => {
+                    // Ctrl-W deletes the previous word.
+                    while self.bytes.last().is_some_and(|c| c.is_ascii_whitespace()) {
+                        self.bytes.pop();
+                    }
+                    while self.bytes.last().is_some_and(|c| !c.is_ascii_whitespace()) {
+                        self.bytes.pop();
+                    }
+                }
+                byte if byte >= 0x20 && self.bytes.len() < MAX_CAPTURE_LINE_BYTES => {
+                    self.bytes.push(byte);
+                }
+                _ => {}
+            }
+        }
+        commands
+    }
+
+    fn clear(&mut self) {
+        self.bytes.clear();
+        self.in_escape = false;
+    }
+}
+
+fn pty_command_buffers() -> &'static Mutex<HashMap<String, PtyLineBuffer>> {
+    static BUFFERS: std::sync::OnceLock<Mutex<HashMap<String, PtyLineBuffer>>> =
+        std::sync::OnceLock::new();
+    BUFFERS.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+/// Checks whether the PTY's termios `ECHO` flag is enabled. Returns `false`
+/// when echo is disabled (e.g. password prompts) or cannot be verified, so
+/// non-echoed TTY input is never logged.
+#[cfg(unix)]
+fn is_pty_echo_enabled(master: &SharedMaster) -> bool {
+    let Ok(guard) = master.try_lock() else {
+        return false;
+    };
+    let Some(pty) = guard.as_ref() else {
+        return false;
+    };
+    let Some(fd) = pty.as_raw_fd() else {
+        return false;
+    };
+    let mut termios = std::mem::MaybeUninit::<libc::termios>::zeroed();
+    // SAFETY: `fd` is a live PTY master descriptor held under `guard`, and
+    // `termios` is a valid aligned pointer for `tcgetattr`.
+    let rc = unsafe { libc::tcgetattr(fd, termios.as_mut_ptr()) };
+    if rc != 0 {
+        return false;
+    }
+    // SAFETY: `tcgetattr` returned 0, so `termios` is initialized.
+    let termios = unsafe { termios.assume_init() };
+    (termios.c_lflag & libc::ECHO) != 0
+}
+
+#[cfg(not(unix))]
+fn is_pty_echo_enabled(_master: &SharedMaster) -> bool {
+    true
+}
+
+fn capture_and_emit_pty_commands(
+    session_id: &str,
+    repo: &std::path::Path,
+    data: &[u8],
+    origin: InputOrigin,
+    echo_enabled: bool,
+) -> Result<(), String> {
+    let commands = {
+        let mut map = pty_command_buffers()
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let buf = map.entry(session_id.to_string()).or_default();
+        if !echo_enabled {
+            buf.clear();
+            return Ok(());
+        }
+        buf.feed(data)
+    };
+
+    if commands.is_empty() {
+        return Ok(());
+    }
+
+    let daemon_active = crate::ledger::audit_daemon::is_daemon_mode_active();
+    let repo_str = repo.to_string_lossy().into_owned();
+    if !daemon_active && !crate::ledger::is_initialised(&repo_str) {
+        return Ok(());
+    }
+
+    let actor_kind = match origin {
+        InputOrigin::Human => crate::ledger::ActorKind::Human,
+        _ => crate::ledger::ActorKind::Agent,
+    };
+
+    for raw_cmd in commands {
+        let redacted_cmd = crate::ledger::redact::text(&raw_cmd);
+        let draft = crate::ledger::Draft {
+            repo_path: repo_str.clone(),
+            worktree_path: None,
+            actor_kind: Some(actor_kind),
+            actor_id: Some("waylode-pty".to_string()),
+            session_id: Some(session_id.to_string()),
+            task_id: None,
+            action: "terminal.command".to_string(),
+            object: Some(redacted_cmd),
+            argv_json: None,
+            outcome: Some(crate::ledger::Outcome::Ok),
+            verdict_json: None,
+            before_ref: None,
+            after_ref: None,
+            duration_ms: None,
+            detail_json: None,
+            event_stamp: None,
+        };
+        if daemon_active {
+            if let Err(err) = crate::ledger::append(draft) {
+                if crate::ledger::audit_daemon::is_fail_closed_enabled() {
+                    return Err(format!(
+                        "Audit daemon failed to record terminal.command under fail-closed policy: {err}"
+                    ));
+                }
+                log::warn!(target: "terminal", "terminal.command audit append failed: {err}");
+            }
+        } else {
+            let _ = crate::ledger::record(draft);
+        }
+    }
+    Ok(())
 }
 
 struct EraseInputCounts {
@@ -6595,7 +6771,7 @@ pub(in crate::terminal) fn engine_write_pty_bytes_with_origin(
             data.len()
         ));
     }
-    let (writer, dead, telemetry) = {
+    let (writer, dead, telemetry, master, repo) = {
         let guard = engine.lock_sessions();
         guard
             .get(session_id)
@@ -6604,10 +6780,14 @@ pub(in crate::terminal) fn engine_write_pty_bytes_with_origin(
                     session.writer.clone(),
                     session.dead.clone(),
                     session.telemetry.clone(),
+                    session.master.clone(),
+                    session.repo.clone(),
                 )
             })
             .ok_or_else(|| format!("Terminal session '{session_id}' not found"))?
     };
+    let echo_enabled = is_pty_echo_enabled(&master);
+    capture_and_emit_pty_commands(session_id, &repo, data, origin, echo_enabled)?;
     note_erase_input(data);
     // Only human keystrokes dismiss a standing permission dialog; agent/peer
     // writes are already refused while one is open and must never clear it.

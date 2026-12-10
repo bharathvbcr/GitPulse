@@ -30,6 +30,7 @@
 
 mod anchor;
 pub mod attribution;
+pub mod audit_daemon;
 pub mod bindings;
 mod blob_id;
 mod cap;
@@ -233,6 +234,15 @@ CREATE INDEX IF NOT EXISTS idx_land_identities_lookup
   ON land_identities(repo_path, target_ref, source_oid, id DESC);
 CREATE INDEX IF NOT EXISTS idx_land_identities_invocation
   ON land_identities(invocation_id) WHERE invocation_id IS NOT NULL;
+CREATE TABLE IF NOT EXISTS audit_export_cursors (
+  space_id      TEXT PRIMARY KEY,
+  last_event_id INTEGER NOT NULL DEFAULT 0,
+  last_ulid     TEXT,
+  last_ts_utc   TEXT,
+  head_seq      INTEGER NOT NULL DEFAULT 0,
+  head_sha256   TEXT NOT NULL,
+  updated_at    TEXT NOT NULL
+);
 "#;
 
 /// This build's event schema version, written into every row.
@@ -589,7 +599,7 @@ impl Outcome {
 
 /// An event on its way in. `id`, `ulid` and `ts_utc` are assigned by the
 /// writer, so a caller cannot accidentally forge a position in the sequence.
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct Draft {
     pub repo_path: String,
     pub worktree_path: Option<String>,
@@ -678,7 +688,7 @@ fn transcript_row_of(detail: &str) -> Option<String> {
 /// have it attributed to that window's task. `task_basis` and `task_id` on
 /// transcript rows are as trustworthy as the transcript itself: provenance, not
 /// an authority. Reflog rows take their time from git's own record.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct EventStamp {
     pub occurred_at: String,
     pub occurred_at_basis: String,
@@ -989,6 +999,10 @@ pub struct LedgerStatus {
     /// leaves this false. Omitted from the wire while false.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub history_only_bindings_unknown: bool,
+    /// True when the configured privilege-separated audit daemon is
+    /// unreachable or unhealthy. Omitted from the wire while false.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub degraded: bool,
     /// Empty when the ledger is usable; otherwise why not.
     pub error: String,
     pub error_code: String,
@@ -1005,6 +1019,8 @@ pub const STATE_RECORDING: &str = "recording";
 pub const STATE_READABLE: &str = "readable";
 /// [`LedgerStatus::recording_state`]: no ledger, or it could not be opened.
 pub const STATE_UNKNOWN: &str = "unknown";
+/// [`LedgerStatus::recording_state`]: configured audit daemon is unreachable.
+pub const STATE_DEGRADED: &str = "degraded";
 /// [`LedgerStatus::dropped_scope`]: the only scope a drop count has.
 pub const DROPPED_SCOPE: &str = "this_process";
 
@@ -2087,6 +2103,23 @@ pub fn append(draft: Draft) -> Result<i64, LedgerError> {
 /// refuses the second copy of each (`duplicate_reflog`). The ordinal means
 /// nothing to any other action.
 pub fn append_numbered(draft: Draft, ordinal: i64) -> Result<i64, LedgerError> {
+    if let Some(client) = audit_daemon::AuditClient::from_env() {
+        // Redact before transmission as well as inside the daemon prior to persistence.
+        let mut prepared_draft = draft.clone();
+        prepared_draft.object = prepared_draft.object.as_deref().map(redact::text);
+        prepared_draft.argv_json = prepared_draft.argv_json.as_deref().map(redact::text);
+        prepared_draft.detail_json = prepared_draft.detail_json.as_deref().map(redact::text);
+        let result = client.append(prepared_draft, ordinal);
+        match &result {
+            Ok(cursor) => announce(&draft.repo_path, *cursor),
+            Err(e) if e.code == "duplicate_reflog" => {}
+            Err(_) => {
+                record_dropped_append(&draft.repo_path);
+            }
+        }
+        return result;
+    }
+
     let mut event = prepare(&draft)?;
     if event.reflog_ordinal.is_some() {
         event.reflog_ordinal = Some(ordinal);
@@ -2914,6 +2947,12 @@ pub fn record_outcome(draft: Draft, ordinal: i64) -> Recorded {
 /// asks for what followed, and the answer is the same whether it has been
 /// listening for an hour or has just opened the app.
 pub fn tail(repo_path: &str, cursor: i64, limit: u32) -> Result<Vec<LedgerEvent>, LedgerError> {
+    if let Some(client) = audit_daemon::AuditClient::from_env() {
+        return Ok(client
+            .tail(repo_path, cursor, limit, false, None)?
+            .map(|(events, _)| events)
+            .unwrap_or_default());
+    }
     read_after(repo_path, cursor, limit, false, Access::Writable, None).map(|(events, _)| events)
 }
 
@@ -2930,6 +2969,12 @@ pub fn tail_newest(
     cursor: i64,
     limit: u32,
 ) -> Result<Vec<LedgerEvent>, LedgerError> {
+    if let Some(client) = audit_daemon::AuditClient::from_env() {
+        return Ok(client
+            .tail(repo_path, cursor, limit, true, None)?
+            .map(|(events, _)| events)
+            .unwrap_or_default());
+    }
     read_after(repo_path, cursor, limit, true, Access::Writable, None).map(|(events, _)| events)
 }
 
@@ -3326,7 +3371,7 @@ fn read_after(
 /// Rows are ordered by `id` (the cursor) and each filter is an equality or a
 /// lower bound on a column an index covers, so a filtered newest-first read
 /// seeks an index and stops at its limit rather than scanning history.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct EventQuery {
     /// Rows with an id greater than this.
     pub after: i64,
@@ -3486,6 +3531,7 @@ impl EventQuery {
 }
 
 /// One page of [`read_events`], in the query's own order.
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct EventPage {
     pub events: Vec<LedgerEvent>,
     /// Rows after the page's last one were left for the byte budget.
@@ -3503,6 +3549,9 @@ pub fn query_readonly_page(
     query: &EventQuery,
     max_bytes: usize,
 ) -> Result<Option<EventPage>, LedgerError> {
+    if let Some(client) = audit_daemon::AuditClient::from_env() {
+        return client.query(repo_path, query, Some(max_bytes));
+    }
     if !is_initialised(repo_path) {
         return Ok(None);
     }
@@ -4922,25 +4971,55 @@ pub fn prune_events(
     older_than_days: u32,
     keep_newest: i64,
 ) -> Result<usize, LedgerError> {
-    let keep_newest = keep_newest.max(1);
-    let age_ms = u64::from(older_than_days).saturating_mul(86_400_000);
-    let cutoff = ids::iso8601_utc(ids::now_millis().saturating_sub(age_ms));
+    if let Some(client) = audit_daemon::AuditClient::from_env() {
+        return client.prune_events(repo_path, older_than_days, keep_newest);
+    }
     with_conn(repo_path, |conn| {
-        let failed = |e: rusqlite::Error| LedgerError::new("prune_failed", e.to_string());
-        let tx = write_tx(conn).map_err(failed)?;
-        let deleted = tx
-            .execute(
-                "DELETE FROM events WHERE id IN (
-                     SELECT id FROM events
-                     WHERE ts_utc < ?1
-                       AND action NOT IN ('worktree.bind', 'worktree.unbind')
-                       AND id <= (SELECT COALESCE(MAX(id), 0) FROM events) - ?2
-                     ORDER BY id LIMIT ?3)",
-                params![cutoff, keep_newest, PRUNE_BATCH],
-            )
-            .map_err(failed)?;
-        tx.commit().map_err(failed)?;
-        Ok(deleted)
+        audit_daemon::prune_events_on_conn(conn, older_than_days, keep_newest, false)
+    })
+}
+
+/// Reads one Space's confirmed export cursor from the daemon (when active) or
+/// the local ledger metadata table.
+pub fn get_export_cursor(
+    repo_path: &str,
+    space_id: &str,
+) -> Result<Option<audit_daemon::ExportCursor>, LedgerError> {
+    if let Some(client) = audit_daemon::AuditClient::from_env() {
+        return client.get_export_cursor(repo_path, space_id);
+    }
+    if !is_initialised(repo_path) {
+        return Ok(None);
+    }
+    with_conn(repo_path, |conn| {
+        audit_daemon::get_export_cursor_on_conn(conn, space_id)
+    })
+}
+
+/// Lists all Space export cursors tracked for `repo_path`.
+pub fn list_export_cursors(
+    repo_path: &str,
+) -> Result<Vec<audit_daemon::ExportCursor>, LedgerError> {
+    if let Some(client) = audit_daemon::AuditClient::from_env() {
+        return client.list_export_cursors(repo_path);
+    }
+    if !is_initialised(repo_path) {
+        return Ok(Vec::new());
+    }
+    with_conn(repo_path, audit_daemon::list_export_cursors_on_conn)
+}
+
+/// Monotonically advances a Space's confirmed export cursor in the daemon (when
+/// active) or the local ledger metadata table.
+pub fn advance_export_cursor(
+    repo_path: &str,
+    cursor: audit_daemon::ExportCursor,
+) -> Result<audit_daemon::ExportCursor, LedgerError> {
+    if let Some(client) = audit_daemon::AuditClient::from_env() {
+        return client.advance_export_cursor(repo_path, cursor);
+    }
+    with_conn(repo_path, |conn| {
+        audit_daemon::advance_export_cursor_on_conn(conn, &cursor)
     })
 }
 
@@ -5178,6 +5257,9 @@ fn find_unconsolidated_legacy_source(
 /// Phase 3's reflog catch-up starts here: everything git recorded after this
 /// point happened while GitPulse was not watching.
 pub fn latest_cursor(repo_path: &str) -> Result<i64, LedgerError> {
+    if let Some(client) = audit_daemon::AuditClient::from_env() {
+        return client.latest_cursor(repo_path);
+    }
     with_conn(repo_path, |conn| {
         conn.query_row("SELECT COALESCE(MAX(id), 0) FROM events", [], |r| r.get(0))
             .map_err(|e| LedgerError::new("query_failed", e.to_string()))
@@ -5216,6 +5298,12 @@ pub fn status_readonly(repo_path: &str) -> LedgerStatus {
 /// process is recording. What the open did prove is `recording_state`
 /// (`readable`, or `unknown` when there is no ledger or it could not be opened).
 pub fn status_readonly_at(repo_path: &str, now_ms: u64) -> LedgerStatus {
+    if let Some(client) = audit_daemon::AuditClient::from_env() {
+        let mut status = client.status(repo_path, true);
+        status.dropped = dropped_appends(repo_path);
+        status.catch_up_failures = catch_up_failures(repo_path);
+        return status;
+    }
     let path = ledger_path(repo_path);
     let (readable, error, error_code) = if !is_initialised(repo_path) {
         (
@@ -5251,6 +5339,7 @@ pub fn status_readonly_at(repo_path: &str, now_ms: u64) -> LedgerStatus {
         },
         history_only_bindings: 0,
         history_only_bindings_unknown: false,
+        degraded: false,
         error,
         error_code,
         freshness: freshness_readonly_at(repo_path, now_ms),
@@ -5268,6 +5357,11 @@ pub fn tail_readonly(
     cursor: i64,
     limit: u32,
 ) -> Result<Option<Vec<LedgerEvent>>, LedgerError> {
+    if let Some(client) = audit_daemon::AuditClient::from_env() {
+        return Ok(client
+            .tail(repo_path, cursor, limit, false, None)?
+            .map(|(events, _)| events));
+    }
     if !is_initialised(repo_path) {
         return Ok(None);
     }
@@ -5290,6 +5384,9 @@ pub fn tail_readonly_page(
     limit: u32,
     max_bytes: usize,
 ) -> Result<Option<(Vec<LedgerEvent>, bool)>, LedgerError> {
+    if let Some(client) = audit_daemon::AuditClient::from_env() {
+        return client.tail(repo_path, cursor, limit, false, Some(max_bytes));
+    }
     if !is_initialised(repo_path) {
         return Ok(None);
     }
@@ -5318,6 +5415,12 @@ pub fn stored_object(raw: &str) -> String {
 }
 
 pub fn status(repo_path: &str) -> LedgerStatus {
+    if let Some(client) = audit_daemon::AuditClient::from_env() {
+        let mut status = client.status(repo_path, false);
+        status.dropped = dropped_appends(repo_path);
+        status.catch_up_failures = catch_up_failures(repo_path);
+        return status;
+    }
     let path = ledger_path(repo_path);
     let dropped = dropped_appends(repo_path);
     let catch_up_failures = catch_up_failures(repo_path);
@@ -5339,6 +5442,7 @@ pub fn status(repo_path: &str) -> LedgerStatus {
         catch_up_failures,
         history_only_bindings: 0,
         history_only_bindings_unknown: false,
+        degraded: false,
         error,
         error_code,
         freshness: Freshness::default(),

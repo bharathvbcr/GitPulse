@@ -1,0 +1,33 @@
+[Unit]
+Description=Waylode Privilege-Separated Audit Writer Daemon
+Documentation=https://github.com/bharathvbcr/GitPulse
+After=local-fs.target
+
+[Service]
+Type=simple
+User=_waylode_audit
+Group=_waylode_audit
+ExecStart=/usr/local/bin/waylode-auditd \
+  --socket /run/waylode-audit/audit.sock \
+  --storage-dir /var/lib/waylode-audit \
+  --socket-mode 0660
+EnvironmentFile=-/etc/waylode/auditd.env
+StateDirectory=waylode-audit
+StateDirectoryMode=0700
+RuntimeDirectory=waylode-audit
+RuntimeDirectoryMode=0750
+Restart=on-failure
+RestartSec=2
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectSystem=strict
+ProtectHome=read-only
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+RestrictNamespaces=yes
+LockPersonality=yes
+UMask=0077
+
+[Install]
+WantedBy=multi-user.target

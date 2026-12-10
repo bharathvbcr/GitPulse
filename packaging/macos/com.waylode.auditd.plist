@@ -1,0 +1,32 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>Label</key>
+  <string>com.waylode.auditd</string>
+  <key>ProgramArguments</key>
+  <array>
+    <string>/usr/local/bin/waylode-auditd</string>
+    <string>--socket</string>
+    <string>/var/run/waylode-audit/audit.sock</string>
+    <string>--storage-dir</string>
+    <string>/Library/Application Support/Waylode/audit</string>
+    <string>--socket-mode</string>
+    <string>0660</string>
+  </array>
+  <key>UserName</key>
+  <string>_waylode_audit</string>
+  <key>GroupName</key>
+  <string>_waylode_audit</string>
+  <key>Umask</key>
+  <integer>63</integer>
+  <key>RunAtLoad</key>
+  <true/>
+  <key>KeepAlive</key>
+  <true/>
+  <key>StandardOutPath</key>
+  <string>/var/log/waylode-auditd.log</string>
+  <key>StandardErrorPath</key>
+  <string>/var/log/waylode-auditd.err.log</string>
+</dict>
+</plist>

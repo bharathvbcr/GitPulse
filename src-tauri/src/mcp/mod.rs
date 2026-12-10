@@ -5705,12 +5705,105 @@ fn with_current_board_status<'a>(name: &str, arguments: &'a Value) -> std::borro
     std::borrow::Cow::Borrowed(arguments)
 }
 
+fn emit_mcp_tool_call_audit(
+    tool_name: &str,
+    arguments: &Value,
+    result: &Result<Value, String>,
+    duration_ms: i64,
+) -> Result<(), String> {
+    let daemon_active = crate::ledger::audit_daemon::is_daemon_mode_active();
+    let explicit_repo = arguments
+        .get("repo_path")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+
+    let repo_path = match explicit_repo {
+        Some(repo) => {
+            if !daemon_active && !crate::ledger::is_initialised(repo) {
+                return Ok(());
+            }
+            crate::ledger::bindings::repository_address(repo)
+                .map(|addr| addr.anchor)
+                .unwrap_or_else(|_| repo.to_string())
+        }
+        None if daemon_active => "waylode://mcp".to_string(),
+        None => return Ok(()),
+    };
+
+    let outcome = match result {
+        Ok(_) => crate::ledger::Outcome::Ok,
+        Err(msg)
+            if msg.contains("refused") || msg.contains("denied") || msg.contains("fail-closed") =>
+        {
+            crate::ledger::Outcome::Blocked
+        }
+        Err(_) => crate::ledger::Outcome::Failed,
+    };
+
+    let redacted_args = crate::ledger::redact::text(
+        &serde_json::to_string(arguments).unwrap_or_else(|_| "{}".to_string()),
+    );
+    let error_summary = result
+        .as_ref()
+        .err()
+        .map(|e| crate::ledger::redact::text(e));
+    let detail_json = serde_json::to_string(&json!({
+        "tool": tool_name,
+        "arguments": redacted_args,
+        "error": error_summary,
+    }))
+    .ok();
+
+    let draft = crate::ledger::Draft {
+        repo_path,
+        worktree_path: None,
+        actor_kind: Some(crate::ledger::ActorKind::Agent),
+        actor_id: Some("waylode-mcp".to_string()),
+        session_id: std::env::var("WAYLODE_SESSION_ID").ok(),
+        task_id: None,
+        action: "mcp.tool_call".to_string(),
+        object: Some(tool_name.to_string()),
+        argv_json: None,
+        outcome: Some(outcome),
+        verdict_json: None,
+        before_ref: None,
+        after_ref: None,
+        duration_ms: Some(duration_ms),
+        detail_json,
+        event_stamp: None,
+    };
+
+    if daemon_active {
+        if let Err(err) = crate::ledger::append(draft) {
+            if crate::ledger::audit_daemon::is_fail_closed_enabled() {
+                return Err(format!(
+                    "Audit daemon failed to record mcp.tool_call under fail-closed policy: {err}"
+                ));
+            }
+            log::warn!(target: "mcp", "mcp.tool_call audit append failed: {err}");
+        }
+    } else {
+        let _ = crate::ledger::record(draft);
+    }
+    Ok(())
+}
+
 pub(crate) fn handle_tool_call(requested: &str, arguments: &Value) -> Result<Value, String> {
     // Read an alias as the listed name before anything keys on it: schema
     // validation is skipped for a name the catalog does not list, so mapping
     // later would let an aliased call past it.
     let canonical = canonical_tool_name(requested);
     let name = canonical.as_ref();
+    crate::ledger::audit_daemon::check_fail_closed_gate()?;
+    let started = std::time::Instant::now();
+    let result = dispatch_tool_call(requested, name, arguments);
+    let duration_ms = i64::try_from(started.elapsed().as_millis()).unwrap_or(i64::MAX);
+    emit_mcp_tool_call_audit(name, arguments, &result, duration_ms)?;
+    result
+}
+
+fn dispatch_tool_call(requested: &str, name: &str, arguments: &Value) -> Result<Value, String> {
     if let Some(refusal) = crate::tool_config::mcp_tool_refusal(name) {
         return Err(refusal);
     }
