@@ -657,7 +657,9 @@ mod tests {
     assert_eq!(queued("main"), 1);
 
     // A 256-byte frame at threshold = 256 takes the fetch queue.
-    channel.send(InvokeResponseBody::Raw(vec![42; 256])).unwrap();
+    channel
+      .send(InvokeResponseBody::Raw(vec![42; 256]))
+      .unwrap();
     assert_eq!(queued("main"), 2);
 
     set_raw_direct_execute_threshold(prev);
