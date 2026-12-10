@@ -3,42 +3,66 @@ import { render } from "svelte/server";
 import CoachMark from "./CoachMark.svelte";
 import { resetHostPlatformForTests } from "../stores/platformStore";
 import { LAYERS } from "../ui/layers";
+import { productTour } from "../tools/productTour";
+import { closeSetupWizard, onboardingStore } from "../tools/onboardingStore";
 
 /**
  * A coach mark floats over the shell. It is mounted as the shell column's
  * last child, after the status bar, so if it ever sits in flow again it takes
  * its own height out of that column and pushes the status bar up while it
  * shows. The card owns its float, so a caller's placement classes
- * (`bottom-10 right-6`) only ever say where, never whether.
+ * (`top-14 right-6`) only ever say where, never whether.
  */
-function rootTag(): string {
+function renderMark(extraClass = "top-14 right-6"): string {
   resetHostPlatformForTests({ os: "macos", dock_hiding: true, browser_sessions: true, native_material: false, liquid_glass: false, high_refresh: false });
-  const body = render(CoachMark, {
+  return render(CoachMark, {
     props: {
       id: "coach-test-layer",
       title: "Command Palette",
       description: "Press ⌘K anytime to search files.",
       shortcut: "⌘K",
-      class: "bottom-10 right-6",
+      class: extraClass,
     },
   }).body;
+}
+
+function rootTag(): string {
+  const body = renderMark("top-14 right-6");
   const match = body.match(/<div[^>]*role="tooltip"[^>]*>/);
   expect(match, "the coach mark rendered").not.toBeNull();
   return match![0];
 }
 
-afterEach(() => resetHostPlatformForTests());
+afterEach(() => {
+  resetHostPlatformForTests();
+  productTour.closeForSession();
+  closeSetupWizard();
+});
 
 describe("coach mark layer", () => {
   it("floats out of the layout flow", () => {
     const tag = rootTag();
     expect(tag).toMatch(/class="[^"]*\bfixed\b/);
-    expect(tag).toContain("bottom-10 right-6");
+    expect(tag).toContain("top-14 right-6");
   });
 
   it("stacks on the tour layer, not a literal z class", () => {
     const tag = rootTag();
     expect(tag).toContain(`z-index: ${LAYERS.TOUR}`);
     expect(tag).not.toMatch(/\bz-\d+\b/);
+  });
+
+  it("renders without a pulsing icon", () => {
+    expect(renderMark()).not.toContain("animate-pulse");
+  });
+
+  it("stays hidden while ProductTour is open", () => {
+    productTour.open();
+    expect(renderMark()).not.toContain('role="tooltip"');
+  });
+
+  it("stays hidden while SetupWizard is open", () => {
+    onboardingStore.wizard.update((w) => ({ ...w, open: true }));
+    expect(renderMark()).not.toContain('role="tooltip"');
   });
 });
