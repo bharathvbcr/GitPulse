@@ -462,8 +462,13 @@ describe("annotated but unregistered commands", { timeout: 30_000 }, () => {
     // 569 with #1027's paginated reflog (cmd_get_reflog_page).
     // 571 with #1046's cmd_list_turn_checkpoint_files and cmd_diff_turn_checkpoint_file.
     // 572 with #1167's cmd_read_markdown_media (sandboxed local Markdown media).
+    // 575 with #1022's cmd_github_pr_timeline, cmd_github_run_jobs and
+    // cmd_github_job_log (PR timeline and CI job/step inspector).
     // This is the annotated-command count `bun run check:ipc` reports.
-    expect(found.size).toBe(572);
+    expect(found.size).toBe(575);
+    expect(found.has("cmd_github_pr_timeline")).toBe(true);
+    expect(found.has("cmd_github_run_jobs")).toBe(true);
+    expect(found.has("cmd_github_job_log")).toBe(true);
     expect(found.has("cmd_read_markdown_media")).toBe(true);
     expect(found.has("cmd_list_turn_checkpoint_files")).toBe(true);
     expect(found.has("cmd_diff_turn_checkpoint_file")).toBe(true);

@@ -38,12 +38,12 @@ describe("prOverview helpers", () => {
     expect(shouldExpandChecksByDefault([])).toBe(false);
     expect(
       shouldExpandChecksByDefault([
-        { name: "lint", workflow_name: "CI", status: "success", conclusion: "SUCCESS", url: "", run_id: 1 },
+        { name: "lint", workflow_name: "CI", status: "success", conclusion: "SUCCESS", url: "", run_id: 1, job_id: null },
       ]),
     ).toBe(false);
     expect(
       shouldExpandChecksByDefault([
-        { name: "test", workflow_name: "CI", status: "failure", conclusion: "FAILURE", url: "", run_id: 2 },
+        { name: "test", workflow_name: "CI", status: "failure", conclusion: "FAILURE", url: "", run_id: 2, job_id: null },
       ]),
     ).toBe(true);
   });

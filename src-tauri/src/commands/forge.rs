@@ -455,6 +455,41 @@ pub async fn cmd_github_pr_commit_diff(
     .await
 }
 
+/// Paginated pull request conversation timeline (comments, reviews, and pending
+/// review requests) via `gh api graphql`. Read-only and ungated.
+#[tauri::command(async)]
+pub async fn cmd_github_pr_timeline(
+    repo_path: String,
+    number: u64,
+    cursor: Option<String>,
+    per_page: Option<u32>,
+) -> Result<crate::github::PullRequestTimelinePage, IpcError> {
+    off_thread(move || {
+        crate::github::fetch_pull_request_timeline(&repo_path, number, cursor.as_deref(), per_page)
+    })
+    .await
+}
+
+/// Structured job and step breakdown for one workflow run (`gh run view <id> --json jobs`).
+/// Read-only and ungated.
+#[tauri::command(async)]
+pub async fn cmd_github_run_jobs(
+    repo_path: String,
+    run_id: u64,
+) -> Result<crate::github::actions::WorkflowRunJobs, IpcError> {
+    off_thread(move || crate::github::actions::fetch_run_jobs(&repo_path, run_id)).await
+}
+
+/// Bounded failure log for one workflow job (`gh run view --job <id> --log-failed`).
+/// Read-only and ungated.
+#[tauri::command(async)]
+pub async fn cmd_github_job_log(
+    repo_path: String,
+    job_id: u64,
+) -> Result<crate::github::actions::WorkflowJobLog, IpcError> {
+    off_thread(move || crate::github::actions::fetch_job_log(&repo_path, job_id)).await
+}
+
 /// Creates, reviews or merges a pull/merge request across any registered forge.
 /// Every mutation is judged by the command gate (`guard(&repo_path, &refs)`) before
 /// execution, and confirmed in the frontend first.
