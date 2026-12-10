@@ -756,6 +756,56 @@ export const RELEASE_GATE_ALLOWLIST = [
     reason:
       "Selects the Linux leg of the two-leg ARM matrix with startsWith(matrix.platform, 'ubuntu-'), a platform selector in a different spelling from the `==` form the rule accepts. The job itself is dispatch-only.",
   },
+  ...["rust-test-linux", "rust-test-windows", "rust-test-macos"].flatMap((job) => [
+    {
+      workflow: "ci.yml",
+      job,
+      step: "Check out Manvi at MANVI_REV",
+      key: "if",
+      reason:
+        "Skips cloning Manvi source when the pinned MANVI_REV binary cache hits; Install manvi still runs unconditionally and verifies the binary via --version.",
+    },
+    {
+      workflow: "ci.yml",
+      job,
+      step: "Setup Go for Manvi",
+      key: "if",
+      reason:
+        "Skips installing Go when the pinned MANVI_REV binary cache hits; Install manvi still runs unconditionally and verifies the binary via --version.",
+    },
+    {
+      workflow: "ci.yml",
+      job,
+      step: "Keep the manvi build",
+      key: "if",
+      reason:
+        "Skips saving the pinned MANVI_REV binary cache when it already hit; this step only persists a cache artifact and never gates tests.",
+    },
+  ]),
+  {
+    workflow: "coverage.yml",
+    job: "coverage",
+    step: "Check out Manvi at MANVI_REV",
+    key: "if",
+    reason:
+      "Skips cloning Manvi source when the pinned MANVI_REV binary cache hits; Install manvi still runs unconditionally and verifies the binary via --version.",
+  },
+  {
+    workflow: "coverage.yml",
+    job: "coverage",
+    step: "Setup Go for Manvi",
+    key: "if",
+    reason:
+      "Skips installing Go when the pinned MANVI_REV binary cache hits; Install manvi still runs unconditionally and verifies the binary via --version.",
+  },
+  {
+    workflow: "coverage.yml",
+    job: "coverage",
+    step: "Keep the manvi build",
+    key: "if",
+    reason:
+      "Skips saving the pinned MANVI_REV binary cache when it already hit; this step only persists a cache artifact and never gates tests.",
+  },
 ];
 
 const ALLOW_KEYS = new Set(["if", "continue-on-error", "needs", "matrix.exclude", "uses"]);

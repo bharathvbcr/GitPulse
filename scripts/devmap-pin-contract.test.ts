@@ -164,7 +164,7 @@ describe("devmap pin contract", () => {
       has(broken(/(rust-test-macos-extras:[\s\S]*?)- name: Install devmap/, "$1- name: Fetch devmap"), "runs the worktree crate's tests without installing devmap");
     });
     it("a cache that is saved only when the whole job passes", () => {
-      has(broken("uses: actions/cache/restore@", "uses: actions/cache@"), "saves only when the whole job succeeds");
+      has(broken(/(- name: Cache devmap\n\s+)uses: actions\/cache\/restore@/, "$1uses: actions/cache@"), "saves only when the whole job succeeds");
     });
     it("a build that is restored but never saved, or saved before it is checked", () => {
       has(broken(/\n {6}- name: Keep the verified devmap build\n[\s\S]*?\n\n/, "\n\n"), "never saves its devmap build");
