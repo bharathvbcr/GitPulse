@@ -46,6 +46,75 @@ class WaylodeCryptoModule : Module() {
             ensureOrCreateDeviceKeys()
         }
 
+        AsyncFunction("derivePairingSafetyCode") { hostX25519PubB64: String, mobileX25519PubB64: String ->
+            WaylodeRustBridge.nativeDerivePairingSafetyCode(hostX25519PubB64, mobileX25519PubB64)
+        }
+
+        AsyncFunction("pinPairedHost") { params: Map<String, Any?> ->
+            val hostId = params["host_id"] as? String ?: ""
+            val relayUrl = params["relay_url"] as? String ?: ""
+            val remoteCertJson = params["remote_cert_json"] as? String ?: ""
+            val identityPubB64 = params["account_identity_pub_ed25519_b64"] as? String ?: ""
+            val hostLabel = params["host_label"] as? String
+            val deviceCertJson = params["device_cert_json"] as? String
+            val pairedAtMs = (params["paired_at_ms"] as? Number)?.toLong() ?: System.currentTimeMillis()
+
+            require(hostId.isNotEmpty() && relayUrl.isNotEmpty() && remoteCertJson.isNotEmpty() && identityPubB64.isNotEmpty()) {
+                "Malformed pinPairedHost params"
+            }
+            val identityPubBytes = Base64.decode(identityPubB64, Base64.DEFAULT)
+            require(identityPubBytes.size == 32) {
+                "account_identity_pub_ed25519_b64 must decode to exactly 32 bytes"
+            }
+
+            val jsonObj = JSONObject().apply {
+                put("host_id", hostId)
+                put("relay_url", relayUrl)
+                put("remote_cert_json", remoteCertJson)
+                put("account_identity_pub_ed25519_b64", identityPubB64)
+                put("paired_at_ms", pairedAtMs)
+                if (!hostLabel.isNullOrEmpty()) put("host_label", hostLabel)
+                if (!deviceCertJson.isNullOrEmpty()) put("device_cert_json", deviceCertJson)
+            }
+
+            WaylodeRustBridge.pinPairedHost(reactContext, identityPubBytes, jsonObj.toString())
+
+            buildMap<String, Any> {
+                put("host_id", hostId)
+                put("relay_url", relayUrl)
+                put("remote_cert_json", remoteCertJson)
+                put("account_identity_pub_ed25519_b64", identityPubB64)
+                put("paired_at_ms", pairedAtMs)
+                if (!hostLabel.isNullOrEmpty()) put("host_label", hostLabel)
+                if (!deviceCertJson.isNullOrEmpty()) put("device_cert_json", deviceCertJson)
+            }
+        }
+
+        AsyncFunction("loadPairedHost") {
+            val rawJson = WaylodeRustBridge.loadPairedHostJson(reactContext) ?: return@AsyncFunction null
+            val obj = JSONObject(rawJson)
+            val storedPubB64 = obj.optString("account_identity_pub_ed25519_b64", "")
+            val pinnedPub = WaylodeRustBridge.loadPinnedAccountIdentityPub(reactContext)
+            if (storedPubB64.isEmpty() || !Base64.decode(storedPubB64, Base64.DEFAULT).contentEquals(pinnedPub)) {
+                return@AsyncFunction null
+            }
+            buildMap<String, Any> {
+                put("host_id", obj.getString("host_id"))
+                put("relay_url", obj.getString("relay_url"))
+                put("remote_cert_json", obj.getString("remote_cert_json"))
+                put("account_identity_pub_ed25519_b64", storedPubB64)
+                put("paired_at_ms", obj.optLong("paired_at_ms", 0L))
+                val hostLabel = obj.optString("host_label", "")
+                if (hostLabel.isNotEmpty()) put("host_label", hostLabel)
+                val deviceCertJson = obj.optString("device_cert_json", "")
+                if (deviceCertJson.isNotEmpty()) put("device_cert_json", deviceCertJson)
+            }
+        }
+
+        AsyncFunction("clearPairedHost") {
+            WaylodeRustBridge.clearPairedHost(reactContext)
+        }
+
         AsyncFunction("hashCanonical") { toolName: String, toolInputJson: String, cwd: String ->
             WaylodeRustBridge.nativeHashCanonical(toolName, toolInputJson, cwd)
         }

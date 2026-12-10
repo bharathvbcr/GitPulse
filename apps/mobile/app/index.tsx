@@ -9,7 +9,10 @@ import {
   type HarnessKind,
   type SessionSnapshot,
 } from "@/protocol/types";
-import { useControlPlane } from "@/state/ControlPlaneContext";
+import {
+  deriveRelayHeaderStatus,
+  useControlPlane,
+} from "@/state/ControlPlaneContext";
 import { colors, radii, spacing } from "@/theme/tokens";
 
 type InboxFilter = "all" | "approvals" | "attention" | "gaps" | HarnessKind;
@@ -27,8 +30,9 @@ const FILTERS: ReadonlyArray<{ id: InboxFilter; label: string }> = [
 
 export default function UnifiedInboxScreen() {
   const router = useRouter();
-  const { state, dismissBanner, resyncNow } = useControlPlane();
+  const { state, pairedHost, dismissBanner, resyncNow } = useControlPlane();
   const [filter, setFilter] = useState<InboxFilter>("all");
+  const headerStatus = deriveRelayHeaderStatus(pairedHost, state.connectionState);
 
   const filteredSessions = useMemo<readonly SessionSnapshot[]>(() => {
     if (filter === "all" || filter === "gaps") return state.sessions;
@@ -49,22 +53,28 @@ export default function UnifiedInboxScreen() {
       <View style={styles.topBar}>
         <View>
           <Text style={styles.connStatus}>
-            Relay: {state.connectionState.toUpperCase()}
+            Relay: {headerStatus}
             {state.resyncing ? " • RESYNCING" : ""}
           </Text>
           <Text style={styles.epochMeta}>
-            epoch {state.hostEpoch} • seq {state.lastSeq}
+            {pairedHost
+              ? `${pairedHost.hostLabel ?? pairedHost.hostId} • epoch ${state.hostEpoch} • seq ${state.lastSeq}`
+              : "No desktop host paired"}
           </Text>
         </View>
         <View style={styles.topActions}>
-          <Pressable style={styles.smallBtn} onPress={resyncNow}>
-            <Text style={styles.smallBtnText}>Resync</Text>
-          </Pressable>
+          {pairedHost && state.connectionState !== "revoked" && (
+            <Pressable style={styles.smallBtn} onPress={resyncNow}>
+              <Text style={styles.smallBtnText}>Resync</Text>
+            </Pressable>
+          )}
           <Pressable
             style={[styles.smallBtn, styles.accentBtn]}
             onPress={() => router.push("/pair")}
           >
-            <Text style={styles.smallBtnText}>Pair / Devices</Text>
+            <Text style={styles.smallBtnText}>
+              {pairedHost ? "Pair / Devices" : "Pair Desktop"}
+            </Text>
           </Pressable>
         </View>
       </View>
@@ -161,11 +171,21 @@ export default function UnifiedInboxScreen() {
         </Text>
         {filteredSessions.length === 0 ? (
           <View style={styles.emptyCard}>
-            <Text style={styles.emptyTitle}>No sessions match "{filter}"</Text>
+            <Text style={styles.emptyTitle}>
+              {pairedHost ? `No sessions match "${filter}"` : "No desktop host paired"}
+            </Text>
             <Text style={styles.emptySub}>
               Pair a desktop running `wayloded --relay` (Geek / Squad / Enterprise) to view
               live Claude, Antigravity, Codex, and Manvi sessions.
             </Text>
+            {!pairedHost && (
+              <Pressable
+                style={[styles.smallBtn, styles.accentBtn, styles.emptyCta]}
+                onPress={() => router.push("/pair")}
+              >
+                <Text style={styles.smallBtnText}>Pair Desktop Host</Text>
+              </Pressable>
+            )}
           </View>
         ) : (
           filteredSessions.map((session) => {
@@ -309,4 +329,5 @@ const styles = StyleSheet.create({
   },
   emptyTitle: { color: colors.text, fontSize: 15, fontWeight: "700" },
   emptySub: { color: colors.textMuted, fontSize: 13, marginTop: 4, lineHeight: 19 },
+  emptyCta: { alignSelf: "flex-start", marginTop: spacing.md },
 });

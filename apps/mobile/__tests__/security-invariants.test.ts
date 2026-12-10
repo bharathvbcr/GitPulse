@@ -66,6 +66,19 @@ function makeMockBinding(
         key_storage_backend: "ios_secure_enclave",
       };
     },
+    async derivePairingSafetyCode() {
+      return "482-910";
+    },
+    async pinPairedHost(params) {
+      return {
+        ...params,
+        paired_at_ms: params.paired_at_ms ?? 1_700_000_000_000,
+      };
+    },
+    async loadPairedHost() {
+      return null;
+    },
+    async clearPairedHost() {},
     async hashCanonical() {
       return "a".repeat(64);
     },
@@ -749,5 +762,41 @@ describe("Opus #23 P1: Steering authenticity via native biometric P-256 SignedSt
     expect(kotlinSheet).toContain("text = exactText");
     expect(kotlinSheet).toContain("BiometricPrompt.CryptoObject(signature)");
     expect(kotlinSheet).toContain('"text_sha256" to textSha256');
+  });
+
+  it("native Swift and Kotlin modules expose key pinning and reject silent Account IdentityKey overwrites", () => {
+    const swiftModule = fs.readFileSync(
+      path.join(MOBILE_ROOT, "modules/waylode-crypto/ios/WaylodeCryptoModule.swift"),
+      "utf8",
+    );
+    expect(swiftModule).toContain('AsyncFunction("derivePairingSafetyCode")');
+    expect(swiftModule).toContain('AsyncFunction("pinPairedHost")');
+    expect(swiftModule).toContain('AsyncFunction("loadPairedHost")');
+    expect(swiftModule).toContain('AsyncFunction("clearPairedHost")');
+    expect(swiftModule).toContain("pinnedAccountIdentityPubAccount");
+    expect(swiftModule).toContain("Account IdentityKey is already pinned");
+
+    const kotlinModule = fs.readFileSync(
+      path.join(
+        MOBILE_ROOT,
+        "modules/waylode-crypto/android/src/main/java/com/gitpulse/crypto/WaylodeCryptoModule.kt",
+      ),
+      "utf8",
+    );
+    expect(kotlinModule).toContain('AsyncFunction("derivePairingSafetyCode")');
+    expect(kotlinModule).toContain('AsyncFunction("pinPairedHost")');
+    expect(kotlinModule).toContain('AsyncFunction("loadPairedHost")');
+    expect(kotlinModule).toContain('AsyncFunction("clearPairedHost")');
+
+    const kotlinBridge = fs.readFileSync(
+      path.join(
+        MOBILE_ROOT,
+        "modules/waylode-crypto/android/src/main/java/com/gitpulse/crypto/WaylodeRustBridge.kt",
+      ),
+      "utf8",
+    );
+    expect(kotlinBridge).toContain("account_identity_pub_ed25519_v1");
+    expect(kotlinBridge).toContain("wrapIdentitySecret");
+    expect(kotlinBridge).toContain("Account IdentityKey is already pinned");
   });
 });

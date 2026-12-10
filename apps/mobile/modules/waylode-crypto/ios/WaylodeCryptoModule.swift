@@ -24,6 +24,7 @@ public final class WaylodeCryptoModule: Module {
     static let ed25519KeyAccount = "gitpulse.identity.ed25519.v1"
     static let x25519KeyAccount = "gitpulse.identity.x25519.v1"
     static let pinnedAccountIdentityPubAccount = "gitpulse.account.identity_pub_ed25519.v1"
+    static let pairedHostRecordAccount = "gitpulse.paired.host_record.v1"
     static let deviceIdAccount = "gitpulse.device.id.v1"
 
     public func definition() -> ModuleDefinition {
@@ -31,6 +32,25 @@ public final class WaylodeCryptoModule: Module {
 
         AsyncFunction("ensureDeviceKeys") { () throws -> [String: Any] in
             return try self.ensureOrCreateDeviceKeys()
+        }
+
+        AsyncFunction("derivePairingSafetyCode") { (hostX25519PubB64: String, mobileX25519PubB64: String) throws -> String in
+            return try WaylodeRustBridge.shared.derivePairingSafetyCode(
+                hostX25519PubB64: hostX25519PubB64,
+                mobileX25519PubB64: mobileX25519PubB64
+            )
+        }
+
+        AsyncFunction("pinPairedHost") { (params: [String: Any]) throws -> [String: Any] in
+            return try self.pinPairedHostRecord(params: params)
+        }
+
+        AsyncFunction("loadPairedHost") { () throws -> [String: Any]? in
+            return try self.loadPairedHostRecord()
+        }
+
+        AsyncFunction("clearPairedHost") { () throws in
+            try self.clearPairedHostRecord()
         }
 
         AsyncFunction("hashCanonical") { (toolName: String, toolInputJson: String, cwd: String) throws -> String in
@@ -444,6 +464,107 @@ public final class WaylodeCryptoModule: Module {
             ])
         }
         return data
+    }
+
+    private func saveSharedKeychainItem(account: String, data: Data) throws {
+        try deleteSharedKeychainItem(account: account)
+        let addQuery: [String: Any] = [
+            kSecClass as String: kSecClassGenericPassword,
+            kSecAttrService as String: Self.appGroup,
+            kSecAttrAccount as String: account,
+            kSecAttrAccessGroup as String: Self.appGroup,
+            kSecAttrAccessible as String: kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly,
+            kSecValueData as String: data,
+        ]
+        let status = SecItemAdd(addQuery as CFDictionary, nil)
+        guard status == errSecSuccess else {
+            throw NSError(domain: "WaylodeCrypto", code: Int(status), userInfo: [
+                NSLocalizedDescriptionKey: "Failed to save shared Keychain item for \(account) (OSStatus \(status))",
+            ])
+        }
+    }
+
+    private func deleteSharedKeychainItem(account: String) throws {
+        let deleteQuery: [String: Any] = [
+            kSecClass as String: kSecClassGenericPassword,
+            kSecAttrService as String: Self.appGroup,
+            kSecAttrAccount as String: account,
+            kSecAttrAccessGroup as String: Self.appGroup,
+        ]
+        let status = SecItemDelete(deleteQuery as CFDictionary)
+        guard status == errSecSuccess || status == errSecItemNotFound else {
+            throw NSError(domain: "WaylodeCrypto", code: Int(status), userInfo: [
+                NSLocalizedDescriptionKey: "Failed to delete shared Keychain item for \(account) (OSStatus \(status))",
+            ])
+        }
+    }
+
+    private func pinPairedHostRecord(params: [String: Any]) throws -> [String: Any] {
+        guard
+            let hostId = params["host_id"] as? String, !hostId.isEmpty,
+            let relayUrl = params["relay_url"] as? String, !relayUrl.isEmpty,
+            let remoteCertJson = params["remote_cert_json"] as? String, !remoteCertJson.isEmpty,
+            let identityPubB64 = params["account_identity_pub_ed25519_b64"] as? String,
+            let identityPubData = Data(base64Encoded: identityPubB64),
+            identityPubData.count == 32
+        else {
+            throw NSError(domain: "WaylodeCrypto", code: 2011, userInfo: [
+                NSLocalizedDescriptionKey: "Malformed pinPairedHost params or invalid 32-byte account_identity_pub_ed25519_b64",
+            ])
+        }
+
+        // Prevent silent trust-anchor hijacking: reject overwrite if an Account IdentityKey is already pinned.
+        if (try? loadSharedKeychainSecret(account: Self.pinnedAccountIdentityPubAccount)) != nil {
+            throw NSError(domain: "WaylodeCrypto", code: 2010, userInfo: [
+                NSLocalizedDescriptionKey: "Account IdentityKey is already pinned. Unpair the existing host via clearPairedHost before pinning a new host.",
+            ])
+        }
+
+        let pairedAtMs = (params["paired_at_ms"] as? NSNumber)?.int64Value ?? Int64(Date().timeIntervalSince1970 * 1000)
+        var record: [String: Any] = [
+            "host_id": hostId,
+            "relay_url": relayUrl,
+            "remote_cert_json": remoteCertJson,
+            "account_identity_pub_ed25519_b64": identityPubB64,
+            "paired_at_ms": pairedAtMs,
+        ]
+        if let hostLabel = params["host_label"] as? String, !hostLabel.isEmpty {
+            record["host_label"] = hostLabel
+        }
+        if let deviceCertJson = params["device_cert_json"] as? String, !deviceCertJson.isEmpty {
+            record["device_cert_json"] = deviceCertJson
+        }
+
+        let recordData = try JSONSerialization.data(withJSONObject: record, options: [])
+        try saveSharedKeychainItem(account: Self.pinnedAccountIdentityPubAccount, data: identityPubData)
+        do {
+            try saveSharedKeychainItem(account: Self.pairedHostRecordAccount, data: recordData)
+        } catch {
+            // Roll back pinned key if writing host record failed.
+            try? deleteSharedKeychainItem(account: Self.pinnedAccountIdentityPubAccount)
+            throw error
+        }
+        return record
+    }
+
+    private func loadPairedHostRecord() throws -> [String: Any]? {
+        guard
+            let identityPub = try? loadSharedKeychainSecret(account: Self.pinnedAccountIdentityPubAccount),
+            identityPub.count == 32,
+            let recordData = try? loadSharedKeychainSecret(account: Self.pairedHostRecordAccount),
+            let parsed = try JSONSerialization.jsonObject(with: recordData) as? [String: Any],
+            let storedPubB64 = parsed["account_identity_pub_ed25519_b64"] as? String,
+            let storedPub = Data(base64Encoded: storedPubB64),
+            storedPub == identityPub
+        else {
+            return nil
+        }
+        return parsed
+    }
+
+    private func clearPairedHostRecord() throws {
+        try deleteSharedKeychainItem(account: Self.pinnedAccountIdentityPubAccount)
+        try deleteSharedKeychainItem(account: Self.pairedHostRecordAccount)
     }
 
     private func ensureDeviceId() throws -> String {

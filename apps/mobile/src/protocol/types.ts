@@ -476,15 +476,58 @@ const PAIRING_TOKEN_RE = /^[A-Za-z0-9_-]{22,128}$/;
 const X25519_PUB_B64_RE = /^[A-Za-z0-9+/]{42}[AEIMQUYcgkosw048]=$/;
 const SAFETY_CODE_RE = /^\d{3}-\d{3}$/;
 
+export interface ParsePairingQrOptions {
+  /**
+   * Safety code derived locally in Rust from `(host_x25519_pub_b64, mobile_x25519_pub_b64)`
+   * via `WaylodeCrypto.derivePairingSafetyCode`.
+   */
+  readonly derivedSafetyCode?: string;
+  /**
+   * Safety code confirmed by the user. When provided, `parsePairingQrPayload` fails closed
+   * unless `derivedSafetyCode` is also provided and matches `confirmedSafetyCode`.
+   */
+  readonly confirmedSafetyCode?: string;
+}
+
+/**
+ * Fail-closed check that the user-confirmed safety code matches the locally derived
+ * Rust safety code (`DDD-DDD`).
+ */
+export function assertPairingSafetyCodeMatch(
+  derivedSafetyCode: string,
+  confirmedSafetyCode: string,
+): void {
+  if (!SAFETY_CODE_RE.test(derivedSafetyCode)) {
+    throw new Error(
+      'Invalid pairing QR payload: locally derived "safety_code" must look like 123-456.',
+    );
+  }
+  if (!SAFETY_CODE_RE.test(confirmedSafetyCode)) {
+    throw new Error(
+      'Invalid pairing QR payload: confirmed "safety_code" must look like 123-456.',
+    );
+  }
+  if (derivedSafetyCode !== confirmedSafetyCode) {
+    throw new Error(
+      `Invalid pairing QR payload: confirmed "safety_code" (${confirmedSafetyCode}) does not match locally derived code (${derivedSafetyCode}).`,
+    );
+  }
+}
+
 /**
  * Validates and parses a QR pairing payload scanned on Pair screen.
  *
- * SECURITY: pairing must not be wired to enrollment until the phone derives the
- * safety code itself from the host key (host_x25519_pub_b64). Today safety_code
- * is read from the same untrusted payload, so showing it proves nothing.
- * `nowMs` is injectable for tests.
+ * SECURITY: Never display or enroll using the untrusted `safety_code` field from QR JSON alone.
+ * Callers MUST derive the safety code locally via `WaylodeCrypto.derivePairingSafetyCode`
+ * from `(host_x25519_pub_b64, deviceKeys.x25519_pub_b64)` and verify it against what the user
+ * confirms (either via `options.derivedSafetyCode` + `options.confirmedSafetyCode` or
+ * `assertPairingSafetyCodeMatch`). `nowMs` is injectable for tests.
  */
-export function parsePairingQrPayload(raw: string, nowMs: number = Date.now()): PairingQrPayload {
+export function parsePairingQrPayload(
+  raw: string,
+  nowMs: number = Date.now(),
+  options?: ParsePairingQrOptions,
+): PairingQrPayload {
   let parsed: unknown;
   try {
     parsed = JSON.parse(raw);
@@ -543,5 +586,27 @@ export function parsePairingQrPayload(raw: string, nowMs: number = Date.now()): 
   if (exp > nowMs + PAIRING_QR_MAX_TTL_MS) {
     throw invalid("expires_at_ms", "is more than 10 minutes in the future");
   }
-  return obj as unknown as PairingQrPayload;
+
+  if (options?.confirmedSafetyCode !== undefined) {
+    if (!options.derivedSafetyCode) {
+      throw invalid(
+        "safety_code",
+        "cannot be confirmed without a locally derived safety code",
+      );
+    }
+    assertPairingSafetyCodeMatch(options.derivedSafetyCode, options.confirmedSafetyCode);
+  } else if (options?.derivedSafetyCode !== undefined) {
+    if (!SAFETY_CODE_RE.test(options.derivedSafetyCode)) {
+      throw invalid("safety_code", "locally derived code must look like 123-456");
+    }
+  }
+
+  const result = obj as unknown as PairingQrPayload;
+  if (options?.derivedSafetyCode !== undefined) {
+    return {
+      ...result,
+      safety_code: options.derivedSafetyCode,
+    };
+  }
+  return result;
 }

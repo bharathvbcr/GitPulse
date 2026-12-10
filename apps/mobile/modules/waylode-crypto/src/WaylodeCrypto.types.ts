@@ -162,8 +162,38 @@ export interface BiometricStepUpResult {
   readonly error_message?: string;
 }
 
+/**
+ * Verified paired desktop host record persisted alongside the pinned 32-byte Account
+ * IdentityKey Ed25519 public key in iOS shared App Group Keychain / Android AES-GCM storage.
+ * Public-only metadata — zero private key material (Opus M2).
+ */
+export interface PinnedPairedHostRecord {
+  readonly host_id: string;
+  readonly host_label?: string;
+  readonly relay_url: string;
+  readonly remote_cert_json: string;
+  readonly device_cert_json?: string;
+  readonly account_identity_pub_ed25519_b64: string;
+  readonly paired_at_ms: number;
+}
+
+export interface PinPairedHostParams {
+  readonly host_id: string;
+  readonly host_label?: string;
+  readonly relay_url: string;
+  readonly remote_cert_json: string;
+  readonly device_cert_json?: string;
+  /** Standard base64 of the 32-byte Account IdentityKey Ed25519 public key. */
+  readonly account_identity_pub_ed25519_b64: string;
+  readonly paired_at_ms?: number;
+}
+
 export interface NativeWaylodeCryptoBinding {
   ensureDeviceKeys(): Promise<DevicePublicKeys>;
+  derivePairingSafetyCode(hostX25519PubB64: string, mobileX25519PubB64: string): Promise<string>;
+  pinPairedHost(params: PinPairedHostParams): Promise<PinnedPairedHostRecord>;
+  loadPairedHost(): Promise<PinnedPairedHostRecord | null>;
+  clearPairedHost(): Promise<void>;
   hashCanonical(toolName: string, toolInputJson: string, cwd: string): Promise<string>;
   renderCanonicalToolInput(toolName: string, toolInputJson: string, cwd: string): Promise<string>;
   signRelayRequest(

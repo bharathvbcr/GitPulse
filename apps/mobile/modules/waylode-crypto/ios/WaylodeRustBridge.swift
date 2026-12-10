@@ -39,6 +39,17 @@ final class WaylodeRustBridge {
         #endif
     }
 
+    func derivePairingSafetyCode(hostX25519PubB64: String, mobileX25519PubB64: String) throws -> String {
+        #if canImport(WaylodeProtocol)
+        return try WaylodeProtocol.derivePairingSafetyCode(
+            hostX25519PubB64: hostX25519PubB64,
+            mobileX25519PubB64: mobileX25519PubB64
+        )
+        #else
+        throw BridgeError.frameworkUnavailable("derive_pairing_safety_code")
+        #endif
+    }
+
     func renderCanonicalToolInput(toolName: String, toolInputJson: String, cwd: String) throws -> String {
         #if canImport(WaylodeProtocol)
         return try WaylodeProtocol.renderCanonicalToolInput(

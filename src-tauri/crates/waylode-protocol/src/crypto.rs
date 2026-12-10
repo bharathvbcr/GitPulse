@@ -56,6 +56,9 @@ const DOMAIN_DEVICE_CERT_V2: &[u8] = b"gitpulse-protocol/v2/device-cert\0";
 /// Domain prefix for `SignedRevocationList` IdentityKey signatures.
 pub const DOMAIN_REVOCATION_LIST: &[u8] = b"gitpulse-protocol/v1/revocation-list\0";
 
+/// Domain prefix for 6-digit pairing safety-code derivation (`host_x25519_pub || mobile_x25519_pub`).
+pub const DOMAIN_PAIRING_SAFETY_CODE: &[u8] = b"gitpulse-pairing-safety-code/v1\0";
+
 /// Domain prefix + magic for `<= 2 KiB` NSE wake `preview_ct` blobs.
 const PREVIEW_MAGIC: &[u8; 4] = b"GPPV";
 const PREVIEW_VERSION: u8 = 1;
@@ -1516,6 +1519,22 @@ pub fn x25519_public_from_secret(secret: &[u8; 32]) -> [u8; 32] {
 /// Helper to derive an Ed25519 public key from a 32-byte secret seed.
 pub fn ed25519_public_from_secret(secret: &[u8; 32]) -> [u8; 32] {
     EdSigningKey::from_bytes(secret).verifying_key().to_bytes()
+}
+
+/// Derives a deterministic 6-digit pairing safety code (`DDD-DDD`) from a
+/// domain-separated SHA-256 hash of `host_x25519_pub` and `mobile_x25519_pub`.
+pub fn derive_pairing_safety_code(
+    host_x25519_pub: &[u8; 32],
+    mobile_x25519_pub: &[u8; 32],
+) -> String {
+    let mut hasher = Sha256::new();
+    hasher.update(DOMAIN_PAIRING_SAFETY_CODE);
+    hasher.update(host_x25519_pub);
+    hasher.update(mobile_x25519_pub);
+    let digest = hasher.finalize();
+    let raw = u32::from_be_bytes([digest[0], digest[1], digest[2], digest[3]]);
+    let code = raw % 1_000_000;
+    format!("{:03}-{:03}", code / 1_000, code % 1_000)
 }
 
 pub(crate) fn decode_fixed_b64<const N: usize>(b64: &str, field: &str) -> Result<[u8; N]> {
