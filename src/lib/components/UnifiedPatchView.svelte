@@ -43,7 +43,7 @@
   } from "../diff/unifiedPatchRows";
   import type { AddReviewCommentInput, ReviewComment, ReviewCommentSide } from "../diff/reviewComments";
   import type { UnifiedDiffLine } from "../diff/unifiedPatch";
-  import type { PullRequestReviewThread } from "../github/types";
+  import type { PendingReviewComment, PullRequestReviewThread } from "../github/types";
   import { formatRelativeTime } from "../format";
   import VirtualList from "./VirtualList.svelte";
 
@@ -79,6 +79,20 @@
     onLoadMoreFiles?: () => void;
     maxFilesNotice?: string | null;
     loadFileLines?: (filePath: string) => Promise<readonly string[] | null>;
+    /** The viewer's synced GitHub PENDING draft review comments for this PR. */
+    pendingComments?: readonly PendingReviewComment[];
+    /** Whether the composer may add comments to the GitHub pending review (e.g. PR is open). */
+    canGithubReview?: boolean;
+    /** Pending comment IDs currently syncing with GitHub. */
+    syncingIds?: readonly string[];
+    onAddGithubComment?: (input: {
+      filePath: string;
+      line: number;
+      side: ReviewCommentSide;
+      body: string;
+    }) => Promise<boolean> | void;
+    onEditPendingComment?: (commentId: string, body: string) => Promise<boolean> | void;
+    onDeletePendingComment?: (commentId: string) => Promise<boolean> | void;
   }
 
   let {
@@ -113,7 +127,81 @@
     onLoadMoreFiles,
     maxFilesNotice = null,
     loadFileLines,
+    pendingComments = [],
+    canGithubReview = false,
+    syncingIds = [],
+    onAddGithubComment,
+    onEditPendingComment,
+    onDeletePendingComment,
   }: Props = $props();
+
+  const githubComposerEnabled = $derived(Boolean(onAddGithubComment && canGithubReview));
+  const canOpenLineComposer = $derived(Boolean(onAddComment || githubComposerEnabled));
+  let submittingGithubDraft = $state(false);
+  let editingPendingId = $state<string | null>(null);
+  let editingPendingBody = $state("");
+
+  function isSyncing(id: string): boolean {
+    return syncingIds.includes(id);
+  }
+
+  /** Index pending comments by `path:old|new:line` for O(1) row emission. */
+  const pendingByLine = $derived.by(() => {
+    const byLine = new Map<string, PendingReviewComment[]>();
+    for (const comment of pendingComments) {
+      const line = comment.line ?? comment.original_line;
+      if (line === null || line === undefined) continue;
+      const side = comment.side === "old" ? "old" : "new";
+      const key = `${comment.path}:${side}:${line}`;
+      const list = byLine.get(key) ?? [];
+      list.push(comment);
+      byLine.set(key, list);
+    }
+    return byLine;
+  });
+
+  function pendingForDiffLine(filePath: string, line: UnifiedDiffLine): readonly PendingReviewComment[] {
+    if (pendingByLine.size === 0) return [];
+    if (line.kind === "del") {
+      return line.oldLine ? (pendingByLine.get(`${filePath}:old:${line.oldLine}`) ?? []) : [];
+    }
+    if (line.kind === "add" || line.kind === "ctx") {
+      return line.newLine ? (pendingByLine.get(`${filePath}:new:${line.newLine}`) ?? []) : [];
+    }
+    return [];
+  }
+
+  /** Adds the draft (single line) to the viewer's GitHub pending review. */
+  async function submitDraftToGithub() {
+    if (!draftAnchor || !onAddGithubComment || !canGithubReview || submittingGithubDraft) return;
+    const body = draftNote.trim();
+    if (!body) return;
+    submittingGithubDraft = true;
+    try {
+      const ok = await onAddGithubComment({
+        filePath: draftAnchor.filePath,
+        line: draftAnchor.endLine,
+        side: draftAnchor.side,
+        body,
+      });
+      if (ok !== false) {
+        draftAnchor = null;
+        draftNote = "";
+      }
+    } finally {
+      submittingGithubDraft = false;
+    }
+  }
+
+  async function saveEditedPendingComment(commentId: string) {
+    const body = editingPendingBody.trim();
+    if (!onEditPendingComment || !body) return;
+    const ok = await onEditPendingComment(commentId, body);
+    if (ok !== false) {
+      editingPendingId = null;
+      editingPendingBody = "";
+    }
+  }
 
   const activeRepoPath = $derived(repoPath ?? $currentRepoPath ?? "");
 
@@ -249,7 +337,7 @@
     lineIdx: number,
     shiftKey: boolean,
   ) {
-    if (!onAddComment) return;
+    if (!onAddComment && !githubComposerEnabled) return;
     const currentPos: UnifiedLinePosition = { hunkIdx, lineIdx };
     const fromPos =
       shiftKey && lastClickedLine?.fileKey === fileKey
@@ -747,6 +835,7 @@
       lineChunkSize: LINE_CHUNK_SIZE,
       threadsForLine: threadsForDiffLine,
       threadCountForFile,
+      pendingForLine: pendingForDiffLine,
       contextExpansion: canExpandContext,
     }),
   );
@@ -1075,7 +1164,7 @@
                           : 'text-textMuted'}"
               data-testid="unified-diff-line"
             >
-              {#if onAddComment && item.lineNum > 0 && line.kind !== "meta"}
+              {#if canOpenLineComposer && item.lineNum > 0 && line.kind !== "meta"}
                 <button
                   type="button"
                   class="w-5 shrink-0 flex items-center justify-center opacity-0 group-hover:opacity-100 focus:opacity-100 text-accent hover:bg-accent/15"
@@ -1090,7 +1179,7 @@
                   <MessageSquarePlus size={11} />
                 </button>
               {/if}
-              {#if onAddComment && item.lineNum > 0 && line.kind !== "meta"}
+              {#if canOpenLineComposer && item.lineNum > 0 && line.kind !== "meta"}
                 <button
                   type="button"
                   class="w-10 shrink-0 px-1.5 text-right select-none opacity-60 hover:opacity-100 tabular-nums"
@@ -1282,6 +1371,93 @@
                 </div>
               {/if}
             </div>
+          {:else if item.kind === "pending-comment"}
+            {@const pc = item.comment}
+            <div
+              class="mx-4 my-1.5 max-w-3xl rounded-lg border border-warn/35 bg-surface px-2.5 py-2 font-sans text-micro text-textPrimary space-y-1.5"
+              data-testid="unified-pending-comment"
+            >
+              <div class="flex flex-wrap items-center justify-between gap-2">
+                <div class="flex items-center gap-1.5 min-w-0">
+                  <span class="gp-chip" data-tone="warn">Pending</span>
+                  <span class="font-medium text-textPrimary">@{pc.author || "you"}</span>
+                  <span class="text-textMuted">· draft on GitHub, published when the review is submitted</span>
+                </div>
+                {#if editingPendingId !== pc.id}
+                  <div class="flex items-center gap-1 shrink-0">
+                    {#if onEditPendingComment}
+                      <button
+                        type="button"
+                        class="gp-icon-btn text-textMuted hover:text-accent"
+                        data-size="sm"
+                        aria-label="Edit pending review comment"
+                        disabled={isSyncing(pc.id)}
+                        data-testid="pending-comment-edit-btn"
+                        onclick={() => {
+                          editingPendingId = pc.id;
+                          editingPendingBody = pc.body;
+                        }}
+                      >
+                        <Pencil size={11} />
+                      </button>
+                    {/if}
+                    {#if onDeletePendingComment}
+                      <button
+                        type="button"
+                        class="gp-icon-btn text-textMuted hover:text-danger"
+                        data-size="sm"
+                        aria-label="Delete pending review comment"
+                        disabled={isSyncing(pc.id)}
+                        data-testid="pending-comment-delete-btn"
+                        onclick={() => void onDeletePendingComment?.(pc.id)}
+                      >
+                        <Trash size={11} />
+                      </button>
+                    {/if}
+                  </div>
+                {/if}
+              </div>
+              {#if editingPendingId === pc.id}
+                <div class="space-y-1.5">
+                  <textarea
+                    class="gp-field-multi w-full min-h-12 text-xs"
+                    aria-label="Edit pending review comment"
+                    bind:value={editingPendingBody}
+                    onkeydown={(e) => {
+                      if ((e.metaKey || e.ctrlKey) && e.key === "Enter") {
+                        e.preventDefault();
+                        void saveEditedPendingComment(pc.id);
+                      } else if (e.key === "Escape") {
+                        e.preventDefault();
+                        editingPendingId = null;
+                      }
+                    }}
+                  ></textarea>
+                  <div class="flex items-center justify-end gap-1.5">
+                    <button
+                      type="button"
+                      class="gp-btn"
+                      data-size="sm"
+                      data-variant="ghost"
+                      onclick={() => {
+                        editingPendingId = null;
+                        editingPendingBody = "";
+                      }}
+                    >Cancel</button>
+                    <button
+                      type="button"
+                      class="gp-btn"
+                      data-size="sm"
+                      data-variant="primary"
+                      disabled={!editingPendingBody.trim() || isSyncing(pc.id)}
+                      onclick={() => void saveEditedPendingComment(pc.id)}
+                    >Save</button>
+                  </div>
+                </div>
+              {:else}
+                <p class="whitespace-pre-wrap break-words text-textPrimary/90 {isSyncing(pc.id) ? 'opacity-60' : ''}">{pc.body}</p>
+              {/if}
+            </div>
           {:else if item.kind === "comment-composer"}
             <div class="mx-4 my-1 rounded border border-accent/35 bg-surface p-2 font-sans space-y-1.5" data-testid="unified-comment-composer">
               <div class="flex items-center justify-between gap-2 text-micro font-mono text-textMuted">
@@ -1308,8 +1484,23 @@
                 }}
               ></textarea>
               <div class="flex items-center justify-end gap-1.5">
-                <button type="button" class="gp-btn" data-size="sm" data-variant="ghost" onclick={() => (draftAnchor = null)}>Cancel</button>
-                <button type="button" class="gp-btn" data-size="sm" data-variant="primary" disabled={!draftNote.trim()} onclick={submitDraftComment}>Add comment</button>
+                <button type="button" class="gp-btn" data-size="sm" data-variant="ghost" disabled={submittingGithubDraft} onclick={() => (draftAnchor = null)}>Cancel</button>
+                {#if githubComposerEnabled && item.anchor.startLine === item.anchor.endLine}
+                  <button
+                    type="button"
+                    class="gp-btn"
+                    data-size="sm"
+                    disabled={!draftNote.trim() || submittingGithubDraft}
+                    title="Save as a Pending draft comment on your GitHub review"
+                    data-testid="composer-submit-github"
+                    onclick={() => void submitDraftToGithub()}
+                  >
+                    {pendingComments.length > 0 ? "Add to GitHub pending review" : "Start GitHub pending review"}
+                  </button>
+                {/if}
+                {#if onAddComment}
+                  <button type="button" class="gp-btn" data-size="sm" data-variant="primary" disabled={!draftNote.trim() || submittingGithubDraft} onclick={submitDraftComment}>Add comment</button>
+                {/if}
               </div>
             </div>
           {:else if item.kind === "file-expand-lines"}

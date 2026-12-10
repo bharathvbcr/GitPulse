@@ -446,8 +446,10 @@ describe("annotated but unregistered commands", { timeout: 30_000 }, () => {
     // 481 with cmd_runner_discover_hosts (SSH config and Tailscale host discovery).
     // 548 after merging integration lane pairD on top of 515: the scanner over the
     // combined crate reports 548.
+    // 550 with #181's GitHub pending-review commands: cmd_github_pr_review_state
+    // and cmd_github_pr_review_mutation.
     // This is the annotated-command count `bun run check:ipc` reports.
-    expect(found.size).toBe(548);
+    expect(found.size).toBe(550);
     expect(found.has("cmd_turn_checkpoint_settings")).toBe(true);
     expect(found.has("cmd_turn_checkpoint_settings_save")).toBe(true);
     for (const editCmd of [

@@ -11,6 +11,7 @@ pub mod check_runs;
 pub mod ci_watch_playbook;
 pub mod forge;
 pub mod outcome;
+pub mod pr_review;
 pub mod pr_worktree;
 pub mod presence_join;
 pub mod snapshot;
@@ -19,6 +20,11 @@ pub use check_runs::{
     CheckAnnotationLevel, CheckRunAction, CheckRunAnnotation, CheckRunConclusion, CheckRunOutput,
     CheckRunPublisher, CheckRunResponse, CheckRunStatus, CreateCheckRunRequest,
     GitHubCheckRunsClient, InstallationTokenPermissions, UpdateCheckRunRequest,
+};
+pub use pr_review::{
+    fetch_pull_request_review_state, pr_review_mutation_argv, run_pr_review_mutation,
+    PendingPullRequestReview, PendingReviewComment, PrReviewMutation, PrReviewMutationResult,
+    PullRequestReviewState,
 };
 /// Used by the crash report's commands, which only the app registers.
 #[cfg_attr(not(feature = "gui"), allow(dead_code))]

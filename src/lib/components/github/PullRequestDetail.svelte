@@ -15,7 +15,7 @@
   import Skeleton from "../Skeleton.svelte";
   import { createAsyncGuard, type AsyncGuard } from "../../async/guard";
   import { harnessStore, verdictLabel } from "../../stores/harnessStore";
-  import { ShieldCheck } from "@lucide/svelte";
+  import { PanelRightOpen, ShieldCheck } from "@lucide/svelte";
   import PreReviewRail from "../PreReviewRail.svelte";
   import {
     promoteFindingToReviewComment,
@@ -58,6 +58,12 @@
     type UnifiedPatchFile,
   } from "../../diff/unifiedPatch";
   import ReviewCommentsDrawer from "../ReviewCommentsDrawer.svelte";
+  import ReviewInspectorRail from "./ReviewInspectorRail.svelte";
+  import {
+    createPrReviewSession,
+    type PrReviewSession,
+    type PrReviewSessionState,
+  } from "../../github/prReviewSession";
   import {
     dispatchReviewCommentsToAgent,
     partitionReviewCommentsForAgent,
@@ -394,6 +400,36 @@
       : null,
   );
 
+  // Viewer-owned GitHub PENDING draft review (#181), synced through
+  // cmd_github_pr_review_state / cmd_github_pr_review_mutation. Published
+  // threads stay on `reviewThreads` above (cmd_github_pr_review_threads).
+  let inspectorOpen = $state(true);
+  const showInspector = $derived(resolvedKind === "git_hub" && inspectorOpen);
+
+  const reviewSession = $derived<PrReviewSession>(createPrReviewSession({ repoPath, number, slug }));
+  let reviewState = $state<PrReviewSessionState>({
+    phase: "idle",
+    pullRequestId: "",
+    remoteHeadOid: "",
+    expectedHeadOid: "",
+    headDrifted: false,
+    viewerLogin: "",
+    pendingReview: null,
+    error: null,
+    syncingIds: [],
+  });
+
+  $effect(() => {
+    const session = reviewSession;
+    const unsubscribe = session.subscribe((next) => {
+      reviewState = next;
+    });
+    return () => {
+      unsubscribe();
+      session.reset();
+    };
+  });
+
   const reviewScopeKey = $derived(`pr:${repoPath}:${number}:${detail?.head_oid ?? ""}`);
   const prComments = $derived($reviewCommentsStore[reviewScopeKey] ?? []);
   const prCommentBatches = $derived(
@@ -486,6 +522,50 @@
 
   function removePrComment(id: string) {
     reviewCommentsStore.remove(reviewScopeKey, id);
+  }
+
+  function jumpToDiffLine(filePath: string, line: number, side: "old" | "new" = "new") {
+    void patchView?.jumpToComment({ filePath, startLine: line, side });
+  }
+
+  /** Pending GitHub review comments are a GitHub-only feature (gh api graphql). */
+  function loadPendingReview() {
+    if (resolvedKind !== "git_hub") return;
+    void reviewSession.load(detail?.head_oid ?? "");
+  }
+
+  async function handleSubmitPendingReview(verdict: PrReviewVerdict, body: string) {
+    if (busy || locked) return;
+    busy = true;
+    actionError = null;
+    try {
+      const outcome = await reviewSession.submitPendingReview(verdict, body, { pr: detail });
+      if (outcome.submitted) {
+        onChanged(outcome.message || "Submitted pending review.");
+        await Promise.all([load(), loadReviewThreads(true)]);
+      }
+    } catch (error) {
+      actionError = describeFailureText({ verb: "submit", object: "the pending review" }, error);
+    } finally {
+      busy = false;
+    }
+  }
+
+  async function handleDiscardPendingReview() {
+    if (busy || locked) return;
+    busy = true;
+    actionError = null;
+    try {
+      const outcome = await reviewSession.discardPendingReview({ pr: detail });
+      if (outcome.discarded) {
+        toastStore.success(outcome.message || "Discarded pending review.");
+        await load();
+      }
+    } catch (error) {
+      actionError = describeFailureText({ verb: "discard", object: "the pending review" }, error);
+    } finally {
+      busy = false;
+    }
   }
 
   async function publishInlineReview() {
@@ -793,6 +873,7 @@
     if (tab === "files") {
       void loadDiff();
       void loadReviewThreads();
+      loadPendingReview();
     }
   }
 
@@ -829,10 +910,17 @@
   });
 
   $effect(() => {
+    if (detail?.head_oid) {
+      reviewSession.setExpectedHeadOid(detail.head_oid);
+    }
+  });
+
+  $effect(() => {
     const key = `${repoPath}:${number}:${detail?.head_oid ?? ""}`;
     const diffKey = `${repoPath}:${remoteName ?? ""}:${number}:${detail?.head_oid ?? ""}`;
     if (activeTab === "files" && detail && loadedDiffKey !== "" && loadedDiffKey !== diffKey && !diffLoading && !diffError) {
       void loadDiff();
+      loadPendingReview();
     }
     if (activeTab === "files" && detail && loadedThreadsKey !== "" && loadedThreadsKey !== key && !threadsLoading && !threadsError) {
       void loadReviewThreads();
@@ -940,6 +1028,20 @@
               onclick={() => (preReviewRailOpen = true)}
             >
               Pre-review findings ({visiblePrFindings.length})
+            </button>
+          {/if}
+          {#if resolvedKind === "git_hub" && !inspectorOpen}
+            <button
+              type="button"
+              class="gp-btn"
+              data-size="sm"
+              data-testid="review-inspector-expand-btn"
+              onclick={() => (inspectorOpen = true)}
+            >
+              <PanelRightOpen size={12} />
+              <span>
+                Review Inspector{#if (reviewState.pendingReview?.comments.length ?? 0) > 0} ({reviewState.pendingReview?.comments.length} pending){/if}
+              </span>
             </button>
           {/if}
         </div>
@@ -1051,7 +1153,7 @@
             </div>
           </div>
         {/if}
-        <div class={preReviewRailOpen ? "grid grid-cols-1 lg:grid-cols-[minmax(0,1fr)_20rem] gap-2 items-start" : ""}>
+        <div class={preReviewRailOpen || showInspector ? "grid grid-cols-1 lg:grid-cols-[minmax(0,1fr)_20rem] gap-2 items-start" : ""}>
           <div class="min-w-0">
             <UnifiedPatchView
               bind:this={patchView}
@@ -1083,8 +1185,41 @@
               {promotedFindingIds}
               onPromoteFinding={promotePrFinding}
               onDismissFinding={dismissPrFinding}
+              pendingComments={resolvedKind === "git_hub" ? (reviewState.pendingReview?.comments ?? []) : []}
+              canGithubReview={resolvedKind === "git_hub" && open}
+              syncingIds={reviewState.syncingIds}
+              onAddGithubComment={resolvedKind === "git_hub"
+                ? (input) =>
+                    reviewSession.addPendingComment({
+                      path: input.filePath,
+                      line: input.line,
+                      side: input.side,
+                      body: input.body,
+                    })
+                : undefined}
+              onEditPendingComment={(commentId, body) => reviewSession.editPendingComment(commentId, body)}
+              onDeletePendingComment={(commentId) => reviewSession.deletePendingComment(commentId)}
             />
           </div>
+          {#if showInspector || preReviewRailOpen}
+          <div class="min-w-0 space-y-2">
+          {#if showInspector}
+            <ReviewInspectorRail
+              {number}
+              state={reviewState}
+              threads={reviewThreads}
+              {threadsLoading}
+              {open}
+              busy={busy || locked}
+              onJumpToLine={(filePath, line) => jumpToDiffLine(filePath, line)}
+              onSubmitPendingReview={handleSubmitPendingReview}
+              onDiscardPendingReview={handleDiscardPendingReview}
+              onRefresh={async () => {
+                await Promise.all([loadReviewThreads(true), reviewSession.load(detail?.head_oid ?? "")]);
+              }}
+              onCollapse={() => (inspectorOpen = false)}
+            />
+          {/if}
           {#if preReviewRailOpen}
             <div class="max-h-128 overflow-hidden rounded-lg border border-edge">
               <PreReviewRail
@@ -1101,6 +1236,8 @@
                 onRetry={() => void runPrPreReview()}
               />
             </div>
+          {/if}
+          </div>
           {/if}
         </div>
       {/if}

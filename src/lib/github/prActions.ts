@@ -1,6 +1,9 @@
 import type {
   PrAction,
+  PrPendingReviewAction,
   PrReviewInlineComment,
+  PrReviewMutation,
+  PrReviewMutationResult,
   PrThreadAction,
   PullRequestDetail,
 } from "./types";
@@ -113,6 +116,8 @@ export function reviewCommentsToInlinePayload(
   });
 }
 
+export type ConfirmablePrAction = PrAction | PrPendingReviewAction;
+
 /**
  * Replies to, resolves, or unresolves an existing GitHub pull request review
  * thread through the command gate. Records the policy verdict and action once.
@@ -143,7 +148,7 @@ export async function runPrThreadAction(
  */
 export async function confirmAndRunPrAction(
   repoPath: string,
-  action: PrAction,
+  action: ConfirmablePrAction,
   slug: string,
   context: {
     pr?: PullRequestDetail | null;
@@ -158,6 +163,27 @@ export async function confirmAndRunPrAction(
   const prefix = context.forgeKind ? forgePrPrefix(context.forgeKind) : "#";
   const label = action.kind === "create" ? `pr create ${action.base}` : `pr ${action.kind} ${prefix}${action.number}`;
   try {
+    if (action.kind === "submit_pending_review" || action.kind === "discard_pending_review") {
+      const mutation: PrReviewMutation =
+        action.kind === "submit_pending_review"
+          ? {
+              kind: "submit_pending_review",
+              review_id: action.review_id,
+              verdict: action.verdict,
+              body: action.body,
+            }
+          : {
+              kind: "discard_pending_review",
+              review_id: action.review_id,
+            };
+      const result = await invoke<Guarded<PrReviewMutationResult>>("cmd_github_pr_review_mutation", {
+        repoPath,
+        mutation,
+      });
+      harnessStore.recordVerdict(result.policy, repoPath);
+      harnessStore.recordAction({ repoPath, kind: `pr-${action.kind}`, label, ok: true });
+      return { policy: result.policy, output: result.output.message };
+    }
     const result = await invoke<Guarded<string>>(
       "cmd_github_pr_action",
       context.remoteName
@@ -207,7 +233,7 @@ const METHOD_LABEL = {
  * merge is pinned to.
  */
 export function describePrAction(
-  action: PrAction,
+  action: ConfirmablePrAction,
   slug: string,
   context: {
     pr?: PullRequestDetail | null;
@@ -283,6 +309,34 @@ export function describePrAction(
         ].join("\n\n"),
         confirmLabel: action.verdict === "approve" ? "Approve" : "Submit Review",
         destructive: false,
+      };
+    }
+    case "submit_pending_review": {
+      const subject = context.pr ? `#${action.number} ${context.pr.title}` : `#${action.number}`;
+      const countLine = `${action.pending_count} pending inline comment${action.pending_count === 1 ? "" : "s"} will be published with this review.`;
+      return {
+        title: action.verdict === "approve" ? "Submit Pending Approval" : "Submit Pending Review",
+        message: [
+          `${VERDICT_LABEL[action.verdict]} ${subject}?`,
+          countLine,
+          action.body.trim() ? `Review summary:\n${action.body.trim()}` : "No summary comment.",
+          published,
+        ].join("\n\n"),
+        confirmLabel: action.verdict === "approve" ? "Approve & Submit" : "Submit Review",
+        destructive: false,
+      };
+    }
+    case "discard_pending_review": {
+      const subject = context.pr ? `#${action.number} ${context.pr.title}` : `#${action.number}`;
+      const countLine =
+        action.pending_count > 0
+          ? `This deletes ${action.pending_count} pending draft comment${action.pending_count === 1 ? "" : "s"} on GitHub (${slug}) and cannot be undone.`
+          : `This deletes your empty pending review on GitHub (${slug}).`;
+      return {
+        title: "Discard Pending Review",
+        message: [`Discard your pending review on ${subject}?`, countLine].join("\n\n"),
+        confirmLabel: "Discard Pending Review",
+        destructive: true,
       };
     }
     case "merge": {

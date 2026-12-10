@@ -13,7 +13,7 @@ import type {
   UnifiedPatchFile,
 } from "./unifiedPatch";
 import type { ReviewComment, ReviewCommentSide } from "./reviewComments";
-import type { PullRequestReviewThread } from "../github/types";
+import type { PendingReviewComment, PullRequestReviewThread } from "../github/types";
 
 export const SOFT_LINE_LIMIT = 400;
 export const LINE_CHUNK_SIZE = 400;
@@ -134,6 +134,12 @@ export type PatchDisplayRow =
       thread: PullRequestReviewThread;
     }
   | {
+      kind: "pending-comment";
+      key: string;
+      fileKey: string;
+      comment: PendingReviewComment;
+    }
+  | {
       kind: "comment-composer";
       key: string;
       fileKey: string;
@@ -171,6 +177,8 @@ export interface FlattenPatchRowsOptions {
   threadsForLine?: (filePath: string, line: UnifiedDiffLine) => readonly PullRequestReviewThread[];
   /** Anchored GitHub review thread count per file, added to the header badge. */
   threadCountForFile?: (filePath: string) => number;
+  /** The viewer's GitHub PENDING draft review comments anchored to a diff line. */
+  pendingForLine?: (filePath: string, line: UnifiedDiffLine) => readonly PendingReviewComment[];
   /** Render hunk-header context-expansion controls (needs a `loadFileLines` source). */
   contextExpansion?: boolean;
 }
@@ -194,6 +202,7 @@ export function flattenPatchDisplayRows(options: FlattenPatchRowsOptions): Patch
     lineChunkSize = LINE_CHUNK_SIZE,
     threadsForLine,
     threadCountForFile,
+    pendingForLine,
     contextExpansion = false,
   } = options;
 
@@ -340,6 +349,17 @@ export function flattenPatchDisplayRows(options: FlattenPatchRowsOptions): Patch
               key: `rt:${rowKey}:${thread.id}`,
               fileKey: key,
               thread,
+            });
+          }
+        }
+
+        if (pendingForLine) {
+          for (const pending of pendingForLine(file.path, line)) {
+            rows.push({
+              kind: "pending-comment",
+              key: `pc:${rowKey}:${pending.id}`,
+              fileKey: key,
+              comment: pending,
             });
           }
         }

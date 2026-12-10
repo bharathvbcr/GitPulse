@@ -228,6 +228,8 @@
     "allow-cmd-github-pr-diff",
     "allow-cmd-github-pr-file-patch",
     "allow-cmd-github-pr-files",
+    "allow-cmd-github-pr-review-mutation",
+    "allow-cmd-github-pr-review-state",
     "allow-cmd-github-pr-review-threads",
     "allow-cmd-github-pr-thread-action",
     "allow-cmd-github-pr-view",

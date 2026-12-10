@@ -375,6 +375,72 @@ export interface PullRequestFilePatch {
   total_bytes: number;
 }
 
+/** Mirrors `PendingReviewComment` in src-tauri/src/github/pr_review.rs. */
+export interface PendingReviewComment {
+  id: string;
+  body: string;
+  author: string;
+  created_at: string;
+  updated_at: string;
+  url: string;
+  state: string;
+  path: string;
+  line: number | null;
+  original_line: number | null;
+  start_line: number | null;
+  /** Diff side normalized to `old` (LEFT) or `new` (RIGHT). */
+  side: string;
+  outdated: boolean;
+  viewer_did_author: boolean;
+  review_id: string | null;
+  reply_to_id: string | null;
+}
+
+/** Mirrors `PendingPullRequestReview` in src-tauri/src/github/pr_review.rs. */
+export interface PendingPullRequestReview {
+  id: string;
+  body: string;
+  commit_oid: string;
+  author: string;
+  comments: PendingReviewComment[];
+}
+
+/** Mirrors `PullRequestReviewState` in src-tauri/src/github/pr_review.rs. */
+export interface PullRequestReviewState {
+  pull_request_id: string;
+  head_oid: string;
+  viewer_login: string;
+  pending_review: PendingPullRequestReview | null;
+}
+
+/** Mirrors `PrReviewMutation` in src-tauri/src/github/pr_review.rs. */
+export type PrReviewMutation =
+  | { kind: "start_pending_review"; pull_request_id: string; commit_oid: string | null; body: string }
+  | {
+      kind: "add_pending_thread";
+      pull_request_id: string;
+      review_id: string;
+      path: string;
+      line: number;
+      side: string;
+      body: string;
+    }
+  | { kind: "update_pending_comment"; comment_id: string; body: string }
+  | { kind: "delete_pending_comment"; comment_id: string }
+  | { kind: "submit_pending_review"; review_id: string; verdict: PrReviewVerdict; body: string }
+  | { kind: "discard_pending_review"; review_id: string };
+
+/** Mirrors `PrReviewMutationResult` in src-tauri/src/github/pr_review.rs. */
+export interface PrReviewMutationResult {
+  review_id: string | null;
+  thread_id: string | null;
+  comment_id: string | null;
+  is_resolved: boolean | null;
+  body: string | null;
+  state: string | null;
+  message: string;
+}
+
 export type PrReviewVerdict = "approve" | "request_changes" | "comment";
 export type PrMergeMethod = "merge" | "squash" | "rebase";
 
@@ -391,6 +457,23 @@ export type PrAction =
       comments?: PrReviewInlineComment[];
     }
   | { kind: "merge"; number: number; method: PrMergeMethod; delete_branch: boolean; head_oid: string };
+
+/** Pending-review lifecycle actions routed through `confirmAndRunPrAction`. */
+export type PrPendingReviewAction =
+  | {
+      kind: "submit_pending_review";
+      number: number;
+      review_id: string;
+      verdict: PrReviewVerdict;
+      body: string;
+      pending_count: number;
+    }
+  | {
+      kind: "discard_pending_review";
+      number: number;
+      review_id: string;
+      pending_count: number;
+    };
 
 /**
  * The full GitHub context payload. Kept for backward compatibility and
