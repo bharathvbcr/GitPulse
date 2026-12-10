@@ -33,11 +33,12 @@
     getProvisionStatus,
     getRunnerStatus,
     grantRunnerApproval,
-    isValidHostPublicKeyFormat,
+    isProxyScanRefusal,
     listRunnerApprovals,
     parseBudgetCapCents,
     parseHourlyEstimateCents,
     parseWholeNumber,
+    prepareAddRunnerInput,
     probeNotice,
     removeRunnerMacSigninToken,
     revokeRunnerApproval,
@@ -58,6 +59,7 @@
     type CloudVmView,
     type CloudVmsConfigInput,
     type CloudVmsConfigView,
+    type HostKeyMode,
     type ProvisionBudgetView,
     type RunnerLauncher,
     type RunnerPermissionMode,
@@ -70,7 +72,13 @@
   import { currentRepoPath } from "../../stores/repoStore";
   import { formatError } from "../../ui/formatError";
 
-  let { active = true }: { active?: boolean } = $props();
+  let {
+    active = true,
+    initialHostKeyMode = "auto",
+  }: {
+    active?: boolean;
+    initialHostKeyMode?: HostKeyMode;
+  } = $props();
 
   let status = $state<RunnerStatus | null>(null);
   let runners = $state<RunnerView[]>([]);
@@ -86,9 +94,28 @@
   let busyId = $state<string | null>(null);
 
   // Add runner form
+  const HOST_KEY_MODE_OPTIONS: readonly { value: HostKeyMode; label: string; testId: string }[] = [
+    { value: "auto", label: "Auto-verify", testId: "runner-mode-auto" },
+    { value: "key", label: "Paste host key", testId: "runner-mode-key" },
+    { value: "ca", label: "Host CA pin", testId: "runner-mode-ca" },
+  ];
+  const HOST_KEY_MODE_HELP: Record<HostKeyMode, string> = {
+    auto: "Checks your known hosts first; new direct hosts prompt for native SHA256 confirmation (no TOFU).",
+    key: "Pins a pasted host key (<type> <base64> or <host> <type> <base64>) after native confirmation (no TOFU).",
+    ca: "Pins a literal-host @cert-authority CA after native confirmation (no wildcards, no TOFU).",
+  };
+  let selectedHostKeyMode = $state<HostKeyMode | null>(null);
+  const hostKeyMode = $derived(selectedHostKeyMode ?? initialHostKeyMode);
   let newAlias = $state("");
   let newLabel = $state("");
   let newHostKey = $state("");
+  let newHostCa = $state("");
+  const showProxySwitchAction = $derived(hostKeyMode === "auto" && isProxyScanRefusal(error));
+
+  function selectHostKeyMode(mode: HostKeyMode) {
+    selectedHostKeyMode = mode;
+    error = null;
+  }
 
   // Start session form
   let startRunnerId = $state("");
@@ -166,25 +193,37 @@
 
   async function handleAddRunner(event: SubmitEvent) {
     event.preventDefault();
-    if (!newAlias.trim()) {
-      error = "Enter an ~/.ssh/config Host alias.";
-      return;
-    }
-    if (!isValidHostPublicKeyFormat(newHostKey)) {
-      error = "A pinned SSH host public key (<type> <base64>) is required — Waylode never trusts on first connection (no TOFU).";
+    const prepared = prepareAddRunnerInput({
+      alias: newAlias,
+      label: newLabel,
+      mode: hostKeyMode,
+      hostKey: newHostKey,
+      hostCaLine: newHostCa,
+    });
+    if (!prepared.ok) {
+      error = prepared.error;
       return;
     }
     busyId = "add-runner";
     error = null;
     notice = null;
     try {
-      const added = await addRunner(newAlias, newLabel || null, newHostKey);
+      const added = await addRunner(
+        prepared.alias,
+        prepared.label,
+        prepared.hostPublicKey,
+        prepared.hostCaLine,
+      );
       runners = [...runners, added];
       if (!startRunnerId) startRunnerId = added.id;
       newAlias = "";
       newLabel = "";
       newHostKey = "";
-      notice = `Added SSH runner "${added.label}" with pinned host key.`;
+      newHostCa = "";
+      notice =
+        hostKeyMode === "ca"
+          ? `Added SSH runner "${added.label}" with pinned host CA.`
+          : `Added SSH runner "${added.label}" with verified host key.`;
     } catch (err) {
       error = formatError(err);
     } finally {
@@ -529,19 +568,64 @@
             aria-label="Runner label"
           />
         </div>
-        <input
-          type="text"
-          class="gp-field font-mono text-micro"
-          placeholder="Pinned host public key (e.g. ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAA…)"
-          bind:value={newHostKey}
-          aria-label="Pinned SSH host public key"
-          data-testid="runner-hostkey-input"
-        />
+        <div
+          class="gp-segmented w-fit"
+          role="group"
+          aria-label="Host key verification mode"
+          data-size="sm"
+          data-testid="runner-hostkey-mode"
+        >
+          {#each HOST_KEY_MODE_OPTIONS as opt (opt.value)}
+            <button
+              type="button"
+              class="gp-seg-btn"
+              aria-pressed={hostKeyMode === opt.value}
+              data-active={hostKeyMode === opt.value ? "true" : "false"}
+              onclick={() => selectHostKeyMode(opt.value)}
+              data-testid={opt.testId}
+            >
+              {opt.label}
+            </button>
+          {/each}
+        </div>
+        {#if hostKeyMode === "key"}
+          <input
+            type="text"
+            class="gp-field font-mono text-micro"
+            placeholder="Pinned host public key (e.g. ssh-ed25519 AAAAC3Nza… or host ssh-ed25519 AAAAC3Nza…)"
+            bind:value={newHostKey}
+            aria-label="Pinned SSH host public key"
+            data-testid="runner-hostkey-input"
+          />
+        {:else if hostKeyMode === "ca"}
+          <input
+            type="text"
+            class="gp-field font-mono text-micro"
+            placeholder="Host CA line (e.g. @cert-authority devbox ssh-ed25519 AAAAC3Nza…)"
+            bind:value={newHostCa}
+            aria-label="Pinned SSH host certificate authority line"
+            data-testid="runner-hostca-input"
+          />
+        {/if}
+        {#if showProxySwitchAction}
+          <div class="flex items-center justify-between gap-2 text-micro text-textMuted" data-testid="runner-proxy-fallback">
+            <span>This host uses ProxyJump or ProxyCommand and cannot be scanned directly.</span>
+            <button
+              type="button"
+              class="gp-btn shrink-0"
+              data-size="sm"
+              onclick={() => selectHostKeyMode("key")}
+              data-testid="runner-switch-to-paste-key"
+            >
+              Switch to Paste host key
+            </button>
+          </div>
+        {/if}
         <div class="flex items-center justify-between gap-2">
-          <span class="text-micro text-textMuted">Out-of-band host key required (no TOFU).</span>
+          <span class="text-micro text-textMuted" data-testid="runner-hostkey-help">{HOST_KEY_MODE_HELP[hostKeyMode]}</span>
           <button
             type="submit"
-            class="gp-btn"
+            class="gp-btn shrink-0"
             data-variant="primary"
             data-size="sm"
             disabled={busyId === "add-runner"}
