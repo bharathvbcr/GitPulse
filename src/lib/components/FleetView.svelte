@@ -12,7 +12,7 @@
   /** The kinds behind that count, named the way the Worktrees panel names them. */
   export function agentKindsTitle(kinds: readonly string[]): string {
     const named = kinds.map(agentKindLabel).filter(Boolean);
-    return named.length ? `Agent checkouts: ${named.join(", ")}. Show them in Agents.` : "Show this repository in Agents.";
+    return named.length ? `Agent checkouts: ${named.join(", ")}. Show them in All Agents.` : "Show this repository in All Agents.";
   }
 
   /** Which rows the grid shows. */

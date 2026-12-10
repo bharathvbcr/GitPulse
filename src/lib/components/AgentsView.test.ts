@@ -597,5 +597,13 @@ describe("AgentsView F11 attention UX and SSR rendering", () => {
     interfaceStore.setAgentsGroupByRepo("invalid" as never);
     expect(get(interfaceStore).agentsGroupByRepo).toBe("auto");
   });
+
+  it("renders an Open Agent Chat button in the header actions wired to Agent Chat", () => {
+    const html = render(AgentsView).body;
+    expect(html).toContain('data-testid="agents-open-agent-chat"');
+    expect(html).toContain("Open Agent Chat");
+    expect(source).toContain('repoStore.setActiveTab("mavi")');
+    expect(source).toContain('interfaceStore.setGlobalSurface("repository")');
+  });
 });
 

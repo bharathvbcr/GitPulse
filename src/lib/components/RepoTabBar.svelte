@@ -1771,8 +1771,8 @@
       {@render surfaceTab({
         id: "fleet",
         open: fleetOpen,
-        label: "Fleet",
-        title: "Fleet — every open repository at a glance: changes, sync, worktrees, agents and, on demand, size and health.",
+        label: "Workspace Fleet",
+        title: "Workspace Fleet — every open repository at a glance: changes, sync, worktrees, agents and, on demand, size and health.",
         icon: LayoutGrid,
         onselect: () => interfaceStore.toggleFleet(),
         onclose: () => interfaceStore.setFleetOpen(false),
@@ -1783,8 +1783,8 @@
       {@render surfaceTab({
         id: "agents",
         open: agentsOpen,
-        label: "Agents",
-        title: "Agents — checkouts on disk, processes this window started, and runs that need you. A checkout is not a running process.",
+        label: "All Agents",
+        title: "All Agents — checkouts on disk, processes this window started, and runs that need you. A checkout is not a running process.",
         icon: Bot,
         onselect: () => interfaceStore.setAgentsOpen(true),
         onclose: () => interfaceStore.setAgentsOpen(false),
@@ -1798,8 +1798,8 @@
       {@render surfaceTab({
         id: "tasks",
         open: tasksOpen,
-        label: "Tasks",
-        title: "Tasks — global, workspace and repository Kanban boards",
+        label: "All Tasks",
+        title: "All Tasks — global, workspace and repository Kanban boards",
         icon: ListChecks,
         onselect: () => interfaceStore.setTasksOpen(true),
         onclose: () => interfaceStore.setTasksOpen(false),
