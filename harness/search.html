@@ -109,6 +109,18 @@
           check("each match highlights the matched text inline", () =>
             matches()[0].querySelector("span.bg-warn\\/30")?.textContent === "needle");
           check("a clipped line says it was clipped", () => matches()[2].textContent.trim().endsWith("…"));
+          check("file header and match buttons meet the 24px minimum target height with vertical separation", () => {
+            const sections = [...document.querySelectorAll("[data-content-search] section")];
+            if (sections.length < 2) return false;
+            return sections.every(sec => {
+              const btns = [...sec.querySelectorAll(":scope > button")];
+              if (btns.length < 2) return false;
+              const rects = btns.map(b => b.getBoundingClientRect());
+              const tallEnough = rects.every(r => r.height >= 24);
+              const separated = rects.slice(1).every((r, i) => r.top - rects[i].bottom >= 1.5);
+              return tallEnough && separated;
+            });
+          });
 
           // --- options --------------------------------------------------------
           toggle("regex").click(); toggle("match case").click(); await tick();
