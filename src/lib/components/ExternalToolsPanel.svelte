@@ -7,7 +7,7 @@
    * path answered or what command runs.
    */
   import { onMount } from "svelte";
-  import { Download, RefreshCw, X } from "@lucide/svelte";
+  import { ChevronRight, Download, RefreshCw, X } from "@lucide/svelte";
   import { formatError } from "../ui/formatError";
   import {
     cancelExternalToolInstall,
@@ -40,6 +40,7 @@
   let loadError = $state<string | null>(null);
   let installing = $state<ExternalTool | null>(null);
   let lastOutcome = $state<InstallOutcome | null>(null);
+  let expandedOverride = $state<Record<string, boolean>>({});
 
   const rows = $derived.by((): ToolStatus[] => {
     if (!status) return [];
@@ -121,6 +122,8 @@
     <p class="text-textMuted text-micro">Checking installed tools…</p>
   {:else}
     {#each rows as row, i (`${row.tool}#${i}`)}
+      {@const isBundled = row.installed && row.lookup === "bundled"}
+      {@const overrideOpen = Boolean(expandedOverride[row.tool])}
       <div
         class="rounded-xl border border-edge bg-background/60 {compact
           ? 'p-2'
@@ -128,11 +131,16 @@
       >
         <div class="flex items-start gap-2">
           <div class="min-w-0 flex-1">
-            <div class="flex items-center gap-1.5 text-textPrimary text-meta font-medium font-mono">
+            <div class="flex flex-wrap items-center gap-1.5 text-textPrimary text-meta font-medium font-mono">
               {#if row.tool === "manvi"}
                 <BrandMark mark="manvi" size={14} class="shrink-0" />
               {/if}
               <span>{row.tool}</span>
+              {#if isBundled}
+                <span class="gp-chip text-micro font-sans" data-tone="ok" data-kind="label">
+                  Bundled · Ready
+                </span>
+              {/if}
             </div>
             <div class="text-textMuted text-micro font-mono break-all leading-snug">
               {toolStatusSummary(row)}
@@ -142,7 +150,7 @@
                 Source: {row.source_checkout}
               </div>
             {/if}
-            {#if !row.install_ready && row.install_block}
+            {#if !row.installed && !row.install_ready && row.install_block}
               <div class="text-warn text-micro mt-0.5">
                 {row.install_block}
               </div>
@@ -152,9 +160,9 @@
             <button
               type="button"
               class="gp-btn px-2! text-micro" data-size="sm"
-              onclick={() => openSetupWizard(row.tool, "explain")}
+              onclick={() => openSetupWizard(row.tool, isBundled ? "connect" : "explain")}
             >
-              Setup
+              {isBundled ? "Connect agent" : "Setup"}
             </button>
             {#if installing === row.tool}
               <button
@@ -173,31 +181,82 @@
               >
                 {row.disabled ? "Enable" : "Disable"}
               </button>
-              <button
-                type="button"
-                class="gp-btn px-2! text-micro" data-size="sm"
-                onclick={() => void uninstall(row.tool)}
-              >
-                Uninstall
-              </button>
-              <button
-                type="button"
-                class="gp-btn px-2! text-micro inline-flex items-center gap-1" data-size="sm"
-                disabled={!row.install_ready || installing !== null || row.disabled === true}
-                title={row.install_command}
-                onclick={() => void runInstall(row.tool)}
-              >
-                {#if row.installed}
-                  <RefreshCw size={10} />
-                {:else}
-                  <Download size={10} />
-                {/if}
-                {installButtonLabel(row)}
-              </button>
+              {#if !isBundled}
+                <button
+                  type="button"
+                  class="gp-btn px-2! text-micro" data-size="sm"
+                  onclick={() => void uninstall(row.tool)}
+                >
+                  Uninstall
+                </button>
+                <button
+                  type="button"
+                  class="gp-btn px-2! text-micro inline-flex items-center gap-1" data-size="sm"
+                  disabled={!row.install_ready || installing !== null || row.disabled === true}
+                  title={row.install_command}
+                  onclick={() => void runInstall(row.tool)}
+                >
+                  {#if row.installed}
+                    <RefreshCw size={10} />
+                  {:else}
+                    <Download size={10} />
+                  {/if}
+                  {installButtonLabel(row)}
+                </button>
+              {/if}
             {/if}
           </div>
         </div>
-        {#if !compact}
+        {#if isBundled}
+          <div class="pt-0.5">
+            <button
+              type="button"
+              class="inline-flex items-center gap-1 text-micro text-textMuted hover:text-textPrimary transition-colors"
+              aria-expanded={overrideOpen}
+              onclick={() => (expandedOverride = { ...expandedOverride, [row.tool]: !overrideOpen })}
+            >
+              <ChevronRight
+                size={12}
+                class="transition-transform {overrideOpen ? 'rotate-90' : ''}"
+              />
+              <span>Advanced override</span>
+            </button>
+            {#if overrideOpen}
+              <div class="mt-1.5 rounded-lg border border-edge bg-surfaceHover/25 p-2 space-y-1.5">
+                <div class="flex flex-wrap items-center justify-between gap-1.5">
+                  <span class="text-micro text-textMuted">
+                    Build from source or configure a custom binary path.
+                  </span>
+                  <div class="flex items-center gap-1">
+                    <button
+                      type="button"
+                      class="gp-btn px-2! text-micro" data-size="sm"
+                      onclick={() => openSetupWizard(row.tool, "source")}
+                    >
+                      Source setup
+                    </button>
+                    <button
+                      type="button"
+                      class="gp-btn px-2! text-micro inline-flex items-center gap-1" data-size="sm"
+                      disabled={!row.install_ready || installing !== null || row.disabled === true}
+                      title={row.install_command}
+                      onclick={() => void runInstall(row.tool)}
+                    >
+                      <RefreshCw size={10} />
+                      {installButtonLabel(row)}
+                    </button>
+                  </div>
+                </div>
+                {#if !row.install_ready && row.install_block}
+                  <div class="text-warn text-micro">{row.install_block}</div>
+                {/if}
+                <p class="text-textMuted text-micro font-mono break-all leading-snug opacity-80">
+                  {row.install_command}
+                </p>
+              </div>
+            {/if}
+          </div>
+        {:else if !compact}
           <p class="text-textMuted text-micro font-mono break-all leading-snug opacity-80">
             {row.install_command}
           </p>

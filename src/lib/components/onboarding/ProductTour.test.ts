@@ -45,4 +45,11 @@ describe("ProductTour scroll edge", () => {
     expect(source).toContain("runInstallStack");
     expect(source).toContain("Install DevCouncil &amp; Manvi");
   });
+
+  it("shows Bundled · Ready status and Connect agent CTA when sidecars are bundled", () => {
+    expect(source).toContain("Bundled · Ready");
+    expect(source).toContain("Optional tools included with Waylode");
+    expect(source).toContain("Connect agent");
+    expect(source).toContain("Advanced override…");
+  });
 });

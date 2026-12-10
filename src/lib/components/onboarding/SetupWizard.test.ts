@@ -84,4 +84,13 @@ describe("SetupWizard dialog accessibility", () => {
     expect(source).toContain('$wizard.preset !== "all"');
     expect(source).toContain("Install DevCouncil & Manvi");
   });
+
+  it("shows bundled ready status, Connect agent CTA, and collapsed Advanced override when sidecars are bundled", () => {
+    expect(source).toContain("Bundled · Ready");
+    expect(source).toContain("Optional tools included with Waylode");
+    expect(source).toContain('"setup-bundled-banner"');
+    expect(source).toContain('data-testid="setup-connect-agent"');
+    expect(source).toContain('data-testid="setup-advanced-override"');
+    expect(source).toContain("Advanced: use custom binary or local source checkout");
+  });
 });

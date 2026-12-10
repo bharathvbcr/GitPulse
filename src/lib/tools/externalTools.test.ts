@@ -86,6 +86,19 @@ describe("toolStatusSummary", () => {
     ).toContain("saved config");
   });
 
+  it("labels a bundled sidecar lookup", () => {
+    expect(
+      toolStatusSummary(
+        status({
+          installed: true,
+          path: "/Applications/Waylode.app/Contents/MacOS/devmap",
+          lookup: "bundled",
+          version: "devmap 0.1.0",
+        }),
+      ),
+    ).toContain("(bundled)");
+  });
+
   it("surfaces stale config rather than silent drop", () => {
     expect(
       toolStatusSummary(
