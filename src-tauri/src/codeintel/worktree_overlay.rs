@@ -28,7 +28,7 @@ use crate::ipc_error::CommandError;
 use devmap_query::WorktreeOverlay;
 use devmap_store::{IncrementalDigestEngine, Store};
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::fs;
 use std::io::Read;
 use std::path::{Component, Path, PathBuf};
@@ -219,11 +219,14 @@ fn strip_comments_preserving_identifiers(source: &str) -> String {
     out
 }
 
+fn is_ident_char(c: char) -> bool {
+    c.is_alphanumeric() || c == '_'
+}
+
 fn contains_identifier_token(code_without_comments: &str, ident: &str) -> bool {
     if ident.is_empty() {
         return false;
     }
-    let is_ident_char = |c: char| c.is_alphanumeric() || c == '_';
     let mut offset = 0;
     while let Some(pos) = code_without_comments[offset..].find(ident) {
         let start = offset + pos;
@@ -242,6 +245,54 @@ fn contains_identifier_token(code_without_comments: &str, ident: &str) -> bool {
         offset = start + ident.chars().next().map_or(1, char::len_utf8);
     }
     false
+}
+
+fn partition_cone_identifiers<'a, I>(identifiers: I) -> (HashSet<&'a str>, Vec<&'a str>)
+where
+    I: IntoIterator<Item = &'a str>,
+{
+    let mut pure_identifiers = HashSet::new();
+    let mut fallback_identifiers = Vec::new();
+    for ident in identifiers {
+        if ident.is_empty() {
+            continue;
+        }
+        if ident.chars().all(is_ident_char) {
+            pure_identifiers.insert(ident);
+        } else {
+            fallback_identifiers.push(ident);
+        }
+    }
+    (pure_identifiers, fallback_identifiers)
+}
+
+fn contains_any_identifier_token(
+    code_without_comments: &str,
+    pure_identifiers: &HashSet<&str>,
+    fallback_identifiers: &[&str],
+) -> bool {
+    if !pure_identifiers.is_empty() {
+        let mut run_start: Option<usize> = None;
+        for (idx, ch) in code_without_comments.char_indices() {
+            if is_ident_char(ch) {
+                if run_start.is_none() {
+                    run_start = Some(idx);
+                }
+            } else if let Some(start) = run_start.take() {
+                if pure_identifiers.contains(&code_without_comments[start..idx]) {
+                    return true;
+                }
+            }
+        }
+        if let Some(start) = run_start {
+            if pure_identifiers.contains(&code_without_comments[start..]) {
+                return true;
+            }
+        }
+    }
+    fallback_identifiers
+        .iter()
+        .any(|ident| contains_identifier_token(code_without_comments, ident))
 }
 
 fn materialize_csr_from_store(store: &Store, target_csr: &Path) -> bool {
@@ -1580,6 +1631,8 @@ pub(super) fn verify_zero_copy_affected_tests_disjoint_from_deltas(
     if cone_identifiers.is_empty() {
         return false;
     }
+    let (pure_identifiers, fallback_identifiers) =
+        partition_cone_identifiers(cone_identifiers.iter().map(String::as_str));
 
     for rel_path in &modified_paths {
         if cone_paths.contains(rel_path.as_str()) {
@@ -1614,10 +1667,7 @@ pub(super) fn verify_zero_copy_affected_tests_disjoint_from_deltas(
             {
                 return false;
             }
-            if cone_identifiers
-                .iter()
-                .any(|ident| contains_identifier_token(&cleaned, ident))
-            {
+            if contains_any_identifier_token(&cleaned, &pure_identifiers, &fallback_identifiers) {
                 return false;
             }
         }
@@ -3715,6 +3765,152 @@ mod tests {
         assert!(
             csr_err.message().contains("CSR") || csr_err.message().contains("sha256"),
             "unexpected CSR verification error: {csr_err:?}"
+        );
+    }
+
+    #[test]
+    fn contains_any_identifier_token_matches_legacy_scan_semantics() {
+        let cases: &[(&str, &[&str], bool)] = &[
+            // Exact ASCII match at start, middle, and end-of-string.
+            ("probe_callee()", &["probe_callee"], true),
+            ("let x = probe_callee;", &["probe_callee"], true),
+            ("let x = probe_callee", &["probe_callee"], true),
+            // Prefix and suffix non-matches must not falsely match.
+            ("my_probe_callee()", &["probe_callee"], false),
+            ("probe_callee_v2()", &["probe_callee"], false),
+            ("xprobe_calleey", &["probe_callee"], false),
+            ("alpha123 + beta", &["alpha", "123"], false),
+            // Unicode identifiers (multi-byte UTF-8) including end-of-string flush.
+            ("let café_val = 42;", &["café_val"], true),
+            ("let x = αβγ_1", &["αβγ_1"], true),
+            ("let x = αβγ_12", &["αβγ_1"], false),
+            ("let x = π_αβγ_1", &["αβγ_1"], false),
+            // Empty identifiers and empty buffers.
+            ("", &["probe_callee", "my-module"], false),
+            ("probe_callee()", &[""], false),
+            ("probe_callee()", &["", "other_ident"], false),
+            // Punctuated file stems (e.g. kebab-case `my-module`) routed via fallback.
+            ("import x from './my-module';", &["my-module"], true),
+            ("import x from './my-module-extra';", &["my-module"], true),
+            ("import x from './super_my-module';", &["my-module"], false),
+            ("import x from './my-module2';", &["my-module"], false),
+            // Mixed pure + punctuated sets.
+            (
+                "const v = unrelated_fn(); import './my-module';",
+                &["probe_callee", "café", "my-module"],
+                true,
+            ),
+            (
+                "const v = unrelated_fn(); import './other-module';",
+                &["probe_callee", "café", "my-module"],
+                false,
+            ),
+            // Comment-stripped source text: identifier only in comments must not match.
+            (
+                "// probe_callee\n/* my-module */\n# café_val\npub fn clean() { 1 }\n",
+                &["probe_callee", "my-module", "café_val"],
+                false,
+            ),
+            (
+                "// unrelated\npub fn caller() { probe_callee(); }\n",
+                &["probe_callee", "my-module"],
+                true,
+            ),
+        ];
+
+        for &(raw_src, idents, expected) in cases {
+            let cleaned = strip_comments_preserving_identifiers(raw_src);
+            let legacy = idents
+                .iter()
+                .any(|ident| contains_identifier_token(&cleaned, ident));
+            let (pure, fallback) = partition_cone_identifiers(idents.iter().copied());
+            let fast = contains_any_identifier_token(&cleaned, &pure, &fallback);
+            assert_eq!(
+                fast, expected,
+                "single-pass mismatch for src={raw_src:?}, idents={idents:?}"
+            );
+            assert_eq!(
+                fast, legacy,
+                "single-pass diverged from legacy loop for src={raw_src:?}, idents={idents:?}"
+            );
+        }
+    }
+
+    fn build_disjoint_source_buffer(target_bytes: usize, file_idx: usize) -> String {
+        let mut buf = String::with_capacity(target_bytes + 128);
+        let mut line = 0usize;
+        while buf.len() < target_bytes {
+            use std::fmt::Write;
+            let _ = writeln!(
+                buf,
+                "pub fn unrelated_f{file_idx}_{line}(arg_{line}: usize) -> usize {{ arg_{line}.wrapping_add({line}) }}"
+            );
+            line += 1;
+        }
+        buf
+    }
+
+    #[test]
+    fn contains_any_identifier_token_scales_linearly_on_large_disjoint_input() {
+        let cone_identifiers: Vec<String> = (0..500)
+            .map(|i| format!("cone_target_symbol_{i:04}"))
+            .collect();
+        let (pure, fallback) =
+            partition_cone_identifiers(cone_identifiers.iter().map(String::as_str));
+        assert_eq!(pure.len(), 500);
+        assert!(fallback.is_empty());
+
+        let buf = build_disjoint_source_buffer(50 * 1024, 0);
+        assert!(buf.len() >= 50 * 1024);
+
+        let start = Instant::now();
+        let matched = contains_any_identifier_token(&buf, &pure, &fallback);
+        let elapsed = start.elapsed();
+
+        assert!(!matched, "disjoint buffer must not match cone identifiers");
+        assert!(
+            elapsed.as_secs() < 2,
+            "single-pass scan over 50 KiB buffer and 500 identifiers should finish well under 2s, took {elapsed:?}"
+        );
+    }
+
+    #[test]
+    fn bench_contains_any_identifier_token_vs_legacy_disjoint_50x50kib_x_500() {
+        let cone_identifiers: Vec<String> = (0..500)
+            .map(|i| format!("cone_target_symbol_{i:04}"))
+            .collect();
+        let buffers: Vec<String> = (0..50)
+            .map(|idx| build_disjoint_source_buffer(50 * 1024, idx))
+            .collect();
+
+        let legacy_start = Instant::now();
+        let mut legacy_hits = 0usize;
+        for buf in &buffers {
+            if cone_identifiers
+                .iter()
+                .any(|ident| contains_identifier_token(buf, ident))
+            {
+                legacy_hits += 1;
+            }
+        }
+        let legacy_ms = legacy_start.elapsed().as_secs_f64() * 1000.0;
+
+        let (pure, fallback) =
+            partition_cone_identifiers(cone_identifiers.iter().map(String::as_str));
+        let fast_start = Instant::now();
+        let mut fast_hits = 0usize;
+        for buf in &buffers {
+            if contains_any_identifier_token(buf, &pure, &fallback) {
+                fast_hits += 1;
+            }
+        }
+        let fast_ms = fast_start.elapsed().as_secs_f64() * 1000.0;
+
+        assert_eq!(legacy_hits, 0);
+        assert_eq!(fast_hits, 0);
+        eprintln!(
+            "[bench worktree_overlay] 50 x 50KiB disjoint buffers x 500 idents: legacy={legacy_ms:.2}ms, single_pass={fast_ms:.2}ms, speedup={:.1}x",
+            legacy_ms / fast_ms.max(0.001)
         );
     }
 }
