@@ -3,8 +3,10 @@
 //! Allows teams and workflows to configure lifecycle steps in `.gitpulse/hooks.toml`
 //! (or `.gitpulse/hooks.json`):
 //! - `post_create`: Run setup commands (e.g. `npm ci`, database seeding) in newly created worktrees.
+//! - `pre_remove`: Run teardown/cleanup commands in a worktree before its directory is deleted.
 //! - `pre_merge`: Run checks/tests prior to merging a worktree into main.
-//! - `post_merge`: Run teardown/cleanup actions.
+//! - `post_merge`: Run teardown/cleanup actions after merging.
+//! - `run`: Run the project or dev server inside a worktree with an allocated local port.
 //!
 //! # Security
 //! The file lives in the working tree, so whoever can write the tree (a pulled
@@ -25,9 +27,14 @@
 
 use crate::ipc_error::CommandError;
 use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
 use std::fs;
+use std::net::TcpListener;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::atomic::{AtomicU64, Ordering};
+
+static TEMP_WRITE_SEQ: AtomicU64 = AtomicU64::new(0);
 
 /// Largest hooks file read. The whole file is shown to the approver and kept
 /// as the approval, so it is bounded.
@@ -47,20 +54,52 @@ pub struct WorktreeHooksConfig {
     #[serde(default)]
     pub post_create: Vec<String>,
     #[serde(default)]
+    pub pre_remove: Vec<String>,
+    #[serde(default)]
     pub pre_merge: Vec<String>,
     #[serde(default)]
     pub post_merge: Vec<String>,
+    #[serde(default)]
+    pub run: Vec<String>,
 }
 
 impl WorktreeHooksConfig {
     fn commands(&self, hook_name: &str) -> Result<&[String], CommandError> {
         match hook_name {
             "post_create" => Ok(&self.post_create),
+            "pre_remove" => Ok(&self.pre_remove),
             "pre_merge" => Ok(&self.pre_merge),
             "post_merge" => Ok(&self.post_merge),
+            "run" => Ok(&self.run),
             other => Err(format!("Unknown worktree hook '{other}'").into()),
         }
     }
+
+    fn all_lists(&self) -> [&[String]; 5] {
+        [
+            &self.post_create,
+            &self.pre_remove,
+            &self.pre_merge,
+            &self.post_merge,
+            &self.run,
+        ]
+    }
+}
+
+fn validate_hooks_config(config: &WorktreeHooksConfig, file: &str) -> Result<(), CommandError> {
+    for list in config.all_lists() {
+        if list.len() > MAX_HOOK_COMMANDS
+            || list
+                .iter()
+                .any(|c| c.chars().count() > MAX_HOOK_COMMAND_CHARS || c.contains('\0'))
+        {
+            return Err(format!(
+                "Invalid {file}: a hook lists more than {MAX_HOOK_COMMANDS} commands, a command over {MAX_HOOK_COMMAND_CHARS} characters, or a NUL byte"
+            )
+            .into());
+        }
+    }
+    Ok(())
 }
 
 /// Result of executing a lifecycle hook.
@@ -138,17 +177,7 @@ fn read_hooks_file(repo_root: &Path) -> Result<Option<LoadedHooks>, CommandError
             parse_simple_toml_hooks(&content)
         }
         .map_err(|e| e.wrap(|e| format!("Invalid .gitpulse/{file}: {e}")))?;
-        for list in [&config.post_create, &config.pre_merge, &config.post_merge] {
-            if list.len() > MAX_HOOK_COMMANDS
-                || list
-                    .iter()
-                    .any(|c| c.chars().count() > MAX_HOOK_COMMAND_CHARS)
-            {
-                return Err(format!(
-                    "Invalid .gitpulse/{file}: a hook lists more than {MAX_HOOK_COMMANDS} commands or a command over {MAX_HOOK_COMMAND_CHARS} characters"
-                ).into());
-            }
-        }
+        validate_hooks_config(&config, &format!(".gitpulse/{file}"))?;
         return Ok(Some(LoadedHooks {
             file: if is_json {
                 ".gitpulse/hooks.json"
@@ -201,15 +230,20 @@ fn parse_simple_toml_hooks(content: &str) -> Result<WorktreeHooksConfig, Command
             return Err(format!("line {}: expected key = value", index + 1).into());
         };
         let key = key.trim();
-        if !matches!(key, "post_create" | "pre_merge" | "post_merge") {
+        if !matches!(
+            key,
+            "post_create" | "pre_remove" | "pre_merge" | "post_merge" | "run"
+        ) {
             continue;
         }
         let items = parse_toml_strings(val.trim())
             .map_err(|e| e.wrap(|e| format!("line {}: {key}: {e}", index + 1)))?;
         match key {
             "post_create" => cfg.post_create = items,
+            "pre_remove" => cfg.pre_remove = items,
             "pre_merge" => cfg.pre_merge = items,
-            _ => cfg.post_merge = items,
+            "post_merge" => cfg.post_merge = items,
+            _ => cfg.run = items,
         }
     }
 
@@ -393,6 +427,215 @@ fn approve_in(store: &Path, repo_root: &Path, shown: &str) -> Result<(), Command
     fs::rename(&staged, &path)
         .map_err(|e| format!("Cannot record hook approval: {e}"))
         .map_err(CommandError::from)
+}
+
+#[derive(Serialize)]
+struct WorktreeHooksEnvelope<'a> {
+    worktree: &'a WorktreeHooksConfig,
+}
+
+fn clean_command_list(list: &[String]) -> Vec<String> {
+    list.iter()
+        .map(|cmd| cmd.trim().to_string())
+        .filter(|cmd| !cmd.is_empty())
+        .collect()
+}
+
+/// Atomically writes `.gitpulse/hooks.json` in `repo_root` after validating
+/// repository trust and all size/command limits.
+///
+/// Deliberately NEVER approves the saved hooks file: the user must explicitly
+/// review and approve the exact saved bytes via [`approve_worktree_hooks`].
+pub fn save_worktree_hooks(
+    repo_root: &Path,
+    config: &WorktreeHooksConfig,
+) -> Result<WorktreeHooksPreview, CommandError> {
+    save_worktree_hooks_in(&approval_store()?, repo_root, config)
+}
+
+fn save_worktree_hooks_in(
+    store: &Path,
+    repo_root: &Path,
+    config: &WorktreeHooksConfig,
+) -> Result<WorktreeHooksPreview, CommandError> {
+    crate::repository_trust::require(repo_root)?;
+    let normalized = WorktreeHooksConfig {
+        post_create: clean_command_list(&config.post_create),
+        pre_remove: clean_command_list(&config.pre_remove),
+        pre_merge: clean_command_list(&config.pre_merge),
+        post_merge: clean_command_list(&config.post_merge),
+        run: clean_command_list(&config.run),
+    };
+    validate_hooks_config(&normalized, ".gitpulse/hooks.json")?;
+
+    let mut content = serde_json::to_string_pretty(&WorktreeHooksEnvelope {
+        worktree: &normalized,
+    })
+    .map_err(|e| format!("Cannot serialize .gitpulse/hooks.json: {e}"))?;
+    content.push('\n');
+    if content.len() as u64 > MAX_HOOKS_FILE_BYTES {
+        return Err(format!(
+            "Refusing .gitpulse/hooks.json: {} bytes is over the {MAX_HOOKS_FILE_BYTES} byte limit",
+            content.len()
+        )
+        .into());
+    }
+
+    let dir = repo_root.join(".gitpulse");
+    match fs::symlink_metadata(&dir) {
+        Ok(meta) => {
+            if !meta.file_type().is_dir() {
+                return Err("Refusing .gitpulse: it is not a real directory".into());
+            }
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            fs::create_dir(&dir).map_err(|e| format!("Cannot create .gitpulse directory: {e}"))?;
+        }
+        Err(e) => return Err(format!("Cannot inspect .gitpulse directory: {e}").into()),
+    }
+
+    let target = dir.join("hooks.json");
+    match fs::symlink_metadata(&target) {
+        Ok(meta) if !meta.file_type().is_file() => {
+            return Err("Refusing .gitpulse/hooks.json: it is not a regular file".into());
+        }
+        Ok(_) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => return Err(format!("Cannot inspect .gitpulse/hooks.json: {e}").into()),
+    }
+
+    let seq = TEMP_WRITE_SEQ.fetch_add(1, Ordering::Relaxed);
+    let tmp = dir.join(format!(".hooks.json.{}.{seq}.tmp", std::process::id()));
+    fs::write(&tmp, &content).map_err(|e| format!("Cannot write .gitpulse/hooks.json: {e}"))?;
+    if let Err(e) = fs::rename(&tmp, &target) {
+        let _ = fs::remove_file(&tmp);
+        return Err(format!("Cannot replace .gitpulse/hooks.json: {e}").into());
+    }
+
+    preview_in(store, repo_root)?
+        .ok_or_else(|| CommandError::plain("Saved .gitpulse/hooks.json could not be read back"))
+}
+
+/// Approved, gate-checked execution plan for a worktree's `run` action.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WorktreeRunPlan {
+    pub file: String,
+    pub commands: Vec<String>,
+    pub program: String,
+    pub args: Vec<String>,
+    pub port: u16,
+    pub env: HashMap<String, String>,
+}
+
+fn allocate_free_local_port() -> Result<u16, CommandError> {
+    let listener = TcpListener::bind("127.0.0.1:0")
+        .map_err(|e| format!("Cannot allocate a free local port for worktree run action: {e}"))?;
+    let port = listener
+        .local_addr()
+        .map_err(|e| format!("Cannot inspect allocated local port: {e}"))?
+        .port();
+    drop(listener);
+    Ok(port)
+}
+
+/// Validates repository trust, exact-content hook approval, and the harness
+/// command gate for the repository's `run` commands, then allocates a free
+/// local port (`WAYLODE_PORT` / `GITPULSE_PORT`) and returns the launch plan.
+pub fn prepare_worktree_run_action(
+    repo_root: &Path,
+    worktree_dir: &Path,
+    branch: Option<&str>,
+) -> Result<WorktreeRunPlan, CommandError> {
+    prepare_worktree_run_action_with(
+        &approval_store()?,
+        repo_root,
+        worktree_dir,
+        branch,
+        &|repo, argv| crate::harness::guard_command(repo, argv).map(|_| ()),
+    )
+}
+
+fn prepare_worktree_run_action_with(
+    store: &Path,
+    repo_root: &Path,
+    worktree_dir: &Path,
+    branch: Option<&str>,
+    gate: HookGate<'_>,
+) -> Result<WorktreeRunPlan, CommandError> {
+    // Untrusted repositories must never run worktree actions.
+    crate::repository_trust::require(repo_root)?;
+    crate::repository_trust::require(worktree_dir)?;
+
+    let Some(loaded) = read_hooks_file(repo_root)? else {
+        return Err(
+            "This repository has no .gitpulse/hooks file with a run script configured."
+                .to_string()
+                .into(),
+        );
+    };
+    let commands: Vec<String> = loaded
+        .config
+        .commands("run")?
+        .iter()
+        .map(|c| c.trim().to_string())
+        .filter(|c| !c.is_empty())
+        .collect();
+    if commands.is_empty() {
+        return Err(format!(
+            "{} has no `run` commands configured. Open Worktree Setup to add one.",
+            loaded.file
+        )
+        .into());
+    }
+    if !is_approved(store, repo_root, &loaded)? {
+        return Err(format!(
+            "{} lists run commands that have not been approved, so nothing was started. Review and approve the file in Worktree Setup.",
+            loaded.file
+        )
+        .into());
+    }
+
+    let repo_text = repo_root
+        .to_str()
+        .ok_or("Repository path is not UTF-8")?
+        .to_string();
+    let wt_text = worktree_dir
+        .to_str()
+        .ok_or("Worktree path is not UTF-8")?
+        .to_string();
+
+    let program_spec: &[&str] = if cfg!(target_os = "windows") {
+        &["cmd", "/C"]
+    } else {
+        &["sh", "-c"]
+    };
+    for command in &commands {
+        let argv = [program_spec[0], program_spec[1], command.as_str()];
+        gate(&repo_text, &argv)
+            .map_err(|e| format!("Hook 'run' command '{command}' was refused: {e}"))?;
+    }
+
+    let port = allocate_free_local_port()?;
+    let port_text = port.to_string();
+    let mut env = HashMap::new();
+    env.insert("WAYLODE_PORT".to_string(), port_text.clone());
+    env.insert("GITPULSE_PORT".to_string(), port_text);
+    env.insert("WAYLODE_WORKTREE_PATH".to_string(), wt_text.clone());
+    env.insert("GITPULSE_WORKTREE_PATH".to_string(), wt_text);
+    if let Some(branch_name) = branch.map(str::trim).filter(|b| !b.is_empty()) {
+        env.insert("WAYLODE_BRANCH".to_string(), branch_name.to_string());
+        env.insert("GITPULSE_BRANCH".to_string(), branch_name.to_string());
+    }
+
+    let script = commands.join(" && ");
+    Ok(WorktreeRunPlan {
+        file: loaded.file.to_string(),
+        commands,
+        program: program_spec[0].to_string(),
+        args: vec![program_spec[1].to_string(), script],
+        port,
+        env,
+    })
 }
 
 /// The command gate as hooks are handed it: the repository and the argv
@@ -858,14 +1101,141 @@ mod tests {
         let toml_content = r#"
 [worktree]
 post_create = ["echo post_create_done"]
+pre_remove = ["echo pre_remove_done"]
 pre_merge = ["echo pre_merge_done"]
 post_merge = []
+run = ["npm run dev -- --port $WAYLODE_PORT"]
 "#;
         fs::write(dot_gitpulse.join("hooks.toml"), toml_content).unwrap();
 
         let loaded = read_hooks_file(temp.path()).unwrap().unwrap().config;
         assert_eq!(loaded.post_create, vec!["echo post_create_done"]);
+        assert_eq!(loaded.pre_remove, vec!["echo pre_remove_done"]);
         assert_eq!(loaded.pre_merge, vec!["echo pre_merge_done"]);
         assert!(loaded.post_merge.is_empty());
+        assert_eq!(loaded.run, vec!["npm run dev -- --port $WAYLODE_PORT"]);
+    }
+
+    #[test]
+    fn json_parses_pre_remove_and_run_hooks() {
+        let parsed = parse_json_hooks(
+            r#"{"worktree":{"post_create":["npm ci"],"pre_remove":["docker compose down"],"run":["npm run dev"]}}"#,
+        )
+        .unwrap();
+        assert_eq!(parsed.post_create, vec!["npm ci"]);
+        assert_eq!(parsed.pre_remove, vec!["docker compose down"]);
+        assert_eq!(parsed.run, vec!["npm run dev"]);
+        assert_eq!(
+            parsed.commands("pre_remove").unwrap(),
+            &["docker compose down"]
+        );
+        assert_eq!(parsed.commands("run").unwrap(), &["npm run dev"]);
+    }
+
+    #[test]
+    fn save_worktree_hooks_writes_atomically_and_never_auto_approves() {
+        let repo = crate::test_support::git_repo();
+        let store = tempdir().unwrap();
+        let cfg = WorktreeHooksConfig {
+            post_create: vec!["  npm ci  ".to_string(), "".to_string()],
+            pre_remove: vec!["rm -rf .cache".to_string()],
+            pre_merge: vec![],
+            post_merge: vec![],
+            run: vec!["npm run dev".to_string()],
+        };
+        let preview = save_worktree_hooks_in(store.path(), repo.path(), &cfg).unwrap();
+        assert_eq!(preview.file, ".gitpulse/hooks.json");
+        assert!(
+            !preview.approved,
+            "saving hooks must never bypass explicit approval"
+        );
+        assert_eq!(preview.config.post_create, vec!["npm ci"]);
+        assert_eq!(preview.config.pre_remove, vec!["rm -rf .cache"]);
+        assert_eq!(preview.config.run, vec!["npm run dev"]);
+
+        approve_in(store.path(), repo.path(), &preview.content).unwrap();
+        assert!(is_approved_for_test(store.path(), repo.path()));
+
+        // Saving a modified config invalidates approval until re-approved.
+        let mut edited = cfg;
+        edited.run.push("echo started".to_string());
+        let after_edit = save_worktree_hooks_in(store.path(), repo.path(), &edited).unwrap();
+        assert!(!after_edit.approved);
+    }
+
+    #[test]
+    fn save_worktree_hooks_enforces_command_limits() {
+        let repo = crate::test_support::git_repo();
+        let store = tempdir().unwrap();
+        let too_many = WorktreeHooksConfig {
+            run: (0..=MAX_HOOK_COMMANDS)
+                .map(|i| format!("echo {i}"))
+                .collect(),
+            ..Default::default()
+        };
+        let err = save_worktree_hooks_in(store.path(), repo.path(), &too_many).unwrap_err();
+        assert!(err.contains("more than"), "{err}", err = err.message());
+    }
+
+    #[test]
+    fn prepare_run_action_enforces_approval_gate_and_sets_port_env() {
+        let repo = crate::test_support::git_repo();
+        let store = tempdir().unwrap();
+        let content = r#"{"worktree":{"run":["npm run dev"]}}"#;
+        write_hooks(repo.path(), "hooks.json", content);
+
+        // Unapproved must be refused.
+        let err = prepare_worktree_run_action_with(
+            store.path(),
+            repo.path(),
+            repo.path(),
+            Some("feat/test"),
+            &allow,
+        )
+        .unwrap_err();
+        assert!(
+            err.contains("not been approved"),
+            "{err}",
+            err = err.message()
+        );
+
+        // Approve exact content -> gate still runs and can refuse.
+        approve_in(store.path(), repo.path(), content).unwrap();
+        let refuse = |_: &str, _: &[&str]| Err("blocked by policy".to_string());
+        let err = prepare_worktree_run_action_with(
+            store.path(),
+            repo.path(),
+            repo.path(),
+            Some("feat/test"),
+            &refuse,
+        )
+        .unwrap_err();
+        assert!(
+            err.contains("blocked by policy"),
+            "{err}",
+            err = err.message()
+        );
+
+        // Approved + gate allowed -> allocates free port & populates env.
+        let plan = prepare_worktree_run_action_with(
+            store.path(),
+            repo.path(),
+            repo.path(),
+            Some("feat/test"),
+            &allow,
+        )
+        .unwrap();
+        assert!(plan.port > 0);
+        assert_eq!(plan.env.get("WAYLODE_PORT"), Some(&plan.port.to_string()));
+        assert_eq!(plan.env.get("GITPULSE_PORT"), Some(&plan.port.to_string()));
+        assert_eq!(
+            plan.env.get("WAYLODE_WORKTREE_PATH").map(String::as_str),
+            repo.path().to_str()
+        );
+        assert_eq!(
+            plan.env.get("WAYLODE_BRANCH").map(String::as_str),
+            Some("feat/test")
+        );
+        assert_eq!(plan.commands, vec!["npm run dev"]);
     }
 }

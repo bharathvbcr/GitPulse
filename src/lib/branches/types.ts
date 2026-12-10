@@ -322,6 +322,10 @@ export interface WorktreeRemoval {
   cleanup_error?: string | null;
   /** As on {@link MergeTeardownResult.sweep_problems}. */
   sweep_problems?: string[];
+  /** A `pre_remove` hook failed, timed out, or was refused. */
+  hook_error?: string | null;
+  /** `pre_remove` hooks were configured but the repository's hooks file was not approved, so none ran. */
+  hook_notice?: string | null;
 }
 
 /**
@@ -355,8 +359,25 @@ export type HeldReason = "checkout_dirty" | "checkout_unreadable" | "checkout_lo
 /** `engine::worktree_hooks::WorktreeHooksConfig`. */
 export interface WorktreeHooksConfig {
   post_create: string[];
+  pre_remove: string[];
   pre_merge: string[];
   post_merge: string[];
+  run: string[];
+}
+
+/** `engine::cow_clone::worktree_include::WorktreeIncludeFile`. */
+export interface WorktreeIncludeFile {
+  exists: boolean;
+  content: string;
+}
+
+/** `commands::worktrees::WorktreeRunLaunched`. */
+export interface WorktreeRunLaunched {
+  session_id: string;
+  port: number;
+  worktree_path: string;
+  commands: string[];
+  file: string;
 }
 
 /**
@@ -444,9 +465,13 @@ export function worktreeSetupNotices(
   if (done.cache_error) notices.push(`The worktree was created, but its build caches were not copied: ${done.cache_error}`);
   if (when === "create" && done.clone_budget) notices.push(done.clone_budget);
   if (done.hook_error) {
-    notices.push(when === "create"
-      ? `The worktree was created, but its post-create hook did not finish, so it may not be set up: ${done.hook_error}`
-      : `The merge and teardown finished, but the post-merge hook did not: ${done.hook_error}`);
+    notices.push(
+      when === "create"
+        ? `The worktree was created, but its post-create hook did not finish, so it may not be set up: ${done.hook_error}`
+        : when === "remove"
+          ? `The worktree was removed, but its pre-remove hook did not finish: ${done.hook_error}`
+          : `The merge and teardown finished, but the post-merge hook did not: ${done.hook_error}`,
+    );
   }
   if (done.hook_notice) notices.push(done.hook_notice);
   if (when === "merge" && done.checkout_note) notices.push(done.checkout_note);

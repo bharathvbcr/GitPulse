@@ -74,7 +74,11 @@ interface LaunchRequest {
    * request, open a tab and report capacity refusals, and `agentPromptArgs`
    * already returns "no arguments" for a promptless launch of any kind.
    */
-  launcher: TabKind | "reference";
+  launcher: TabKind | "reference" | "attach";
+  /** Existing backend PTY session ID to adopt via `cmd_terminal_attach` (`requestAttach`). */
+  attachSessionId?: string;
+  /** Target checkout path bound to an adopted session (`requestAttach`). */
+  attachCheckout?: string;
   /**
    * Text to type into the panel's recipient session (`requestReference`), not
    * a session to open. The panel's own checkout is `repoPath`; `referenceCheckout`
@@ -304,6 +308,31 @@ export function createTerminalLaunchRequests(deps: LaunchRequestDeps = {}) {
         { repoPath, launcher: "reference", reference, referenceCheckout: checkout },
         signal,
         "The terminal did not take the text in time. Open a terminal session and send it again.",
+      );
+    },
+    /**
+     * Adopts an already-spawned backend PTY session (e.g. a worktree `run` action)
+     * into a dedicated terminal tab bound to `options.checkout`.
+     */
+    async requestAttach(
+      repoPath: string,
+      sessionId: string,
+      options?: { name?: string; checkout?: string },
+      signal?: AbortSignal,
+    ): Promise<void> {
+      const cleanSession = sessionId.trim();
+      if (!cleanSession) throw new Error("An attach request requires a session id");
+      const trimmedName = options?.name?.trim();
+      const trimmedCheckout = options?.checkout?.trim();
+      return enqueue(
+        {
+          repoPath,
+          launcher: "attach",
+          attachSessionId: cleanSession,
+          ...(trimmedName ? { name: trimmedName } : {}),
+          ...(trimmedCheckout ? { attachCheckout: trimmedCheckout } : {}),
+        },
+        signal,
       );
     },
     /** Whether a launch is waiting to be claimed; a caller with its own queue waits for this. */

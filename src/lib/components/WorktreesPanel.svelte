@@ -7,6 +7,7 @@
    * because LazyView keys its cache on the loader's identity.
    */
   const loadBranchNameSuggestion: ViewLoader = () => import("./BranchNameSuggestion.svelte");
+  const loadWorktreeSetupModal: ViewLoader = () => import("./WorktreeSetupModal.svelte");
 </script>
 
 <script lang="ts">
@@ -42,7 +43,15 @@
     ChevronLeft,
     ChevronRight,
     Layers,
+    Play,
+    SlidersHorizontal,
   } from "@lucide/svelte";
+  import {
+    launchWorktreeRunAction,
+    notifyWorktreeSetupNotices,
+    worktreeSetupRequests,
+    type WorktreeSetupTab,
+  } from "../worktrees/setupRequests";
   import {
     buildBatchMergeLanes,
     dirtyReviewQueue,
@@ -111,19 +120,46 @@
   let hooksPreview = $state<WorktreeHooksPreview | null>(null);
   let hooksError = $state<string | null>(null);
   let hooksBusy = $state(false);
+  let setupModalOpen = $state(false);
+  let setupModalTab = $state<WorktreeSetupTab>("scripts");
+  let runningWorktreePath = $state<string | null>(null);
 
-  async function readHooksPreview() {
+  function showWorktreeSetup(tab: WorktreeSetupTab = "scripts") {
+    setupModalTab = tab;
+    setupModalOpen = true;
+  }
+
+  $effect(() => {
+    const req = $worktreeSetupRequests;
+    const repo = $currentRepoPath;
+    if (!req || !repo) return;
+    if (!sameRepo(req.repoPath, repo, { caseInsensitive: isCaseInsensitiveFs() })) return;
+    untrack(() => {
+      showWorktreeSetup(req.tab);
+      worktreeSetupRequests.close();
+    });
+  });
+
+  $effect(() => {
+    if (!showAddForm) return;
+    untrack(() => void readHooksPreview(true));
+  });
+
+  async function readHooksPreview(syncDefault = false) {
     const repo = $repoStore.currentPath;
     // A tab switch ends this read's claim on the consent state: its finally
     // must not clear the busy flag of whatever the next repository started.
     const epoch = tabScope.epoch;
     hooksPreview = null;
     hooksError = null;
-    if (!repo || !runHooks) return;
+    if (!repo || (!showAddForm && !runHooks)) return;
     hooksBusy = true;
     try {
       const preview = await invoke<WorktreeHooksPreview | null>("cmd_preview_worktree_hooks", { repoPath: repo });
-      if ($repoStore.currentPath === repo) hooksPreview = preview;
+      if ($repoStore.currentPath === repo) {
+        hooksPreview = preview;
+        if (syncDefault) runHooks = preview?.approved === true;
+      }
     } catch (err: unknown) {
       if ($repoStore.currentPath === repo) hooksError = reportPanelError("worktrees", err);
     } finally {
@@ -147,6 +183,19 @@
       if (tabScope.isCurrent(epoch)) hooksBusy = false;
     }
     if (tabScope.isCurrent(epoch)) await readHooksPreview();
+    if (tabScope.isCurrent(epoch) && hooksPreview?.approved) runHooks = true;
+  }
+
+  async function runWorktree(wt: WorktreeInfo) {
+    const repo = $repoStore.currentPath;
+    if (!repo || runningWorktreePath === wt.path) return;
+    const epoch = tabScope.epoch;
+    runningWorktreePath = wt.path;
+    try {
+      await launchWorktreeRunAction(repo, wt.path, wt.name);
+    } finally {
+      if (tabScope.isCurrent(epoch) && runningWorktreePath === wt.path) runningWorktreePath = null;
+    }
   }
   let mergeConfirmPath = $state<string | null>(null);
   let mergingPath = $state<string | null>(null);
@@ -267,6 +316,8 @@
       hooksPreview = null;
       hooksError = null;
       hooksBusy = false;
+      setupModalOpen = false;
+      runningWorktreePath = null;
       forkTarget = null;
       if (forkTimer !== null) clearTimeout(forkTimer);
       forkTimer = null;
@@ -501,7 +552,7 @@
       if (!outcome.ok) return showFailure(outcome, "Couldn't create the worktree", epoch);
       // Created, but not everything it was asked to do happened. Said now,
       // while the reader still knows which worktree they just made.
-      for (const notice of worktreeSetupNotices(outcome.output ?? {}, "create")) toastStore.warning(notice);
+      notifyWorktreeSetupNotices(outcome.output ?? {}, "create", target.path);
       if (!repoStore.targetIsActive(target)) return;
       newPath = "";
       newBranch = "";
@@ -571,7 +622,7 @@
     const outcome = await repoStore.removeWorktree(targetPath, force, target, true);
     if (!outcome.ok) return showFailure(outcome, "Couldn't remove the worktree", epoch);
     // The worktree is gone; files that could not be deleted after it are a notice, not a failure.
-    for (const notice of worktreeSetupNotices(outcome.output ?? {}, "remove")) toastStore.warning(notice);
+    notifyWorktreeSetupNotices(outcome.output ?? {}, "remove", target.path);
     // T-F09: a tab on the removed directory is stranded on a deleted path,
     // active or not. Only the active one used to close; a background tab
     // stayed open, held a tab slot, and was re-reported by every workspace
@@ -997,6 +1048,15 @@
     </span>
     <div class="flex items-center gap-1">
       <button
+        onclick={() => showWorktreeSetup("scripts")}
+        title="Configure worktree lifecycle hooks and .worktreeinclude"
+        aria-label="Worktree Setup"
+        data-testid="worktree-setup-open"
+        class="p-0.5 rounded-full hover:bg-surfaceHover hover:text-accent transition-colors"
+      >
+        <SlidersHorizontal size={11} />
+      </button>
+      <button
         onclick={prune}
         title="Prune stale worktree metadata"
         aria-label="Prune stale worktree metadata"
@@ -1065,29 +1125,62 @@
         checked={runHooks}
         onchange={(next) => {
           runHooks = next;
-          readHooksPreview();
+          void readHooksPreview(false);
         }}
       />
-      {#if runHooks}
+      {#if runHooks || Boolean(hooksPreview && !hooksPreview.approved)}
         <div class="rounded-xl bg-surface p-1.5 text-micro text-textMuted" data-testid="worktree-hooks-consent">
           {#if hooksError}
             <p class="text-danger">{hooksError}</p>
           {:else if hooksBusy && !hooksPreview}
             <p>Reading the hooks file…</p>
           {:else if !hooksPreview}
-            <p>This repository has no hooks file.</p>
+            <div class="flex items-center justify-between gap-2">
+              <p>This repository has no hooks file.</p>
+              <button
+                type="button"
+                class="gp-btn shrink-0"
+                data-variant="ghost"
+                data-size="sm"
+                onclick={() => showWorktreeSetup("scripts")}
+              >
+                Set up hooks…
+              </button>
+            </div>
           {:else}
             <p>
               {hooksPreview.file} runs these as shell commands in the new worktree and when merging:
             </p>
             <pre class="mt-1 max-h-32 overflow-auto whitespace-pre-wrap font-mono text-textPrimary">{hooksPreview.content}</pre>
             {#if hooksPreview.approved}
-              <p class="mt-1">Approved. Editing the file asks again.</p>
+              <div class="mt-1 flex items-center justify-between gap-2">
+                <p>Approved. Editing the file asks again.</p>
+                <button
+                  type="button"
+                  class="gp-btn shrink-0"
+                  data-variant="ghost"
+                  data-size="sm"
+                  onclick={() => showWorktreeSetup("scripts")}
+                >
+                  Edit…
+                </button>
+              </div>
             {:else}
               <p class="mt-1">Not approved: nothing runs until you approve exactly this text.</p>
-              <button type="button" class="gp-btn mt-1" data-variant="primary" data-size="sm" disabled={hooksBusy} onclick={approveHooks}>
-                Approve these hooks
-              </button>
+              <div class="mt-1 flex items-center gap-1.5">
+                <button type="button" class="gp-btn" data-variant="primary" data-size="sm" disabled={hooksBusy} onclick={approveHooks}>
+                  Approve these hooks
+                </button>
+                <button
+                  type="button"
+                  class="gp-btn"
+                  data-variant="ghost"
+                  data-size="sm"
+                  onclick={() => showWorktreeSetup("scripts")}
+                >
+                  Edit…
+                </button>
+              </div>
             {/if}
           {/if}
         </div>
@@ -1273,6 +1366,16 @@
                clicks while hidden; Tab still reaches it, which is what shows
                it to a keyboard. -->
           <div class="absolute right-0 top-1/2 -translate-y-1/2 flex items-center gap-0.5 rounded-full bg-surfaceHover pl-1 opacity-0 pointer-events-none group-hover:opacity-100 group-hover:pointer-events-auto group-focus-within:opacity-100 group-focus-within:pointer-events-auto">
+            <button
+              onclick={() => void runWorktree(wt)}
+              disabled={runningWorktreePath === wt.path}
+              title={runningWorktreePath === wt.path ? "Starting run script…" : "Run worktree script (.gitpulse/hooks run)"}
+              aria-label="Run {wt.name}"
+              data-testid="worktree-run"
+              class="p-0.5 rounded-full {runningWorktreePath === wt.path ? 'opacity-50 cursor-not-allowed' : 'hover:bg-surfaceHover hover:text-ok'}"
+            >
+              <Play size={11} />
+            </button>
             <button
               onclick={() => open(wt)}
               title={hasOpenTab(wt) ? "Show tab" : "Open"}
@@ -1573,5 +1676,21 @@
         </div>
       {/each}
     </div>
+  {/if}
+
+  {#if setupModalOpen && $repoStore.currentPath}
+    <LazyView
+      load={loadWorktreeSetupModal}
+      name="Worktree Setup"
+      props={{
+        open: setupModalOpen,
+        repoPath: $repoStore.currentPath,
+        initialTab: setupModalTab,
+        onclose: () => (setupModalOpen = false),
+        onchanged: () => {
+          if (showAddForm) void readHooksPreview(false);
+        },
+      }}
+    />
   {/if}
 </div>
