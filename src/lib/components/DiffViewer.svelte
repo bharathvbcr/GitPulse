@@ -3756,6 +3756,7 @@
               repoPath: $repoStore.currentPath,
               onOpenTimeline: openTimelineDrawer,
               onRestored: handleTurnCheckpointRestored,
+              onCompare: compareCommits,
             }}
           />
         {/snippet}

@@ -460,8 +460,11 @@ describe("annotated but unregistered commands", { timeout: 30_000 }, () => {
     // 566 with #1016's cmd_github_pr_commit_diff (per-commit diff in PR Files tab).
     // 567 with #1021's cmd_terminal_supervision_replay (supervision replay buffer).
     // 569 with #1027's paginated reflog (cmd_get_reflog_page).
+    // 571 with #1046's cmd_list_turn_checkpoint_files and cmd_diff_turn_checkpoint_file.
     // This is the annotated-command count `bun run check:ipc` reports.
-    expect(found.size).toBe(569);
+    expect(found.size).toBe(571);
+    expect(found.has("cmd_list_turn_checkpoint_files")).toBe(true);
+    expect(found.has("cmd_diff_turn_checkpoint_file")).toBe(true);
     expect(found.has("cmd_get_reflog_page")).toBe(true);
     expect(found.has("cmd_terminal_supervision_replay")).toBe(true);
     expect(found.has("cmd_github_pr_commit_diff")).toBe(true);

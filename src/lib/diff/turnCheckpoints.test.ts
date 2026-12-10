@@ -9,6 +9,7 @@ vi.mock("../ipc/invoke", () => ({ invoke }));
 import {
   canApplyTurnCheckpointRewind,
   diffTurnCheckpoint,
+  diffTurnCheckpointFile,
   executeTurnCheckpointRestore,
   filterTurnCheckpoints,
   formatCheckpointScopeLabel,
@@ -18,6 +19,7 @@ import {
   getTurnCheckpointSettings,
   groupTurnsBySession,
   isDirtyWorktreeRestoreError,
+  listTurnCheckpointFiles,
   listTurnCheckpoints,
   nextTurnIndexForKey,
   repoDisplayNameFromCommonDir,
@@ -352,6 +354,31 @@ describe("turnCheckpoints rewind helpers", () => {
     expect(canApplyTurnCheckpointRewind({ ...cleanPreview, dirty: true }, true)).toBe(true);
     expect(canApplyTurnCheckpointRewind({ ...cleanPreview, parked_op: "rebase" }, true)).toBe(false);
     expect(canApplyTurnCheckpointRewind(cleanPreview, true, true)).toBe(false);
+  });
+
+  it("calls per-file list and diff commands with exact parameter names", async () => {
+    invoke.mockClear();
+    await listTurnCheckpointFiles("/tmp/repo", "turn-002", "turn-001");
+    await diffTurnCheckpointFile("/tmp/repo", "turn-002", "src/new.ts", {
+      against: "turn-001",
+      oldPath: "src/old.ts",
+    });
+    expect(invoke.mock.calls).toEqual([
+      [
+        "cmd_list_turn_checkpoint_files",
+        { repoPath: "/tmp/repo", id: "turn-002", against: "turn-001" },
+      ],
+      [
+        "cmd_diff_turn_checkpoint_file",
+        {
+          repoPath: "/tmp/repo",
+          id: "turn-002",
+          against: "turn-001",
+          filePath: "src/new.ts",
+          oldPath: "src/old.ts",
+        },
+      ],
+    ]);
   });
 });
 
