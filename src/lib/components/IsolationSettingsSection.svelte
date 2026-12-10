@@ -17,6 +17,10 @@
     EgressMode,
     IsolationPosture,
   } from "../isolation/types";
+  import {
+    getSurfaceEnforcementRows,
+    type SurfaceEnforcementStatus,
+  } from "../isolation/surfaceEnforcement";
 
   let {
     active = true,
@@ -31,6 +35,20 @@
   let showAuditLog = $state(false);
 
   const view = $derived($isolationStore);
+  const surfaceRows = $derived(getSurfaceEnforcementRows(view.policy, view.floor));
+
+  function surfaceBadgeClass(status: SurfaceEnforcementStatus): string {
+    switch (status) {
+      case "sandboxed":
+        return "bg-accent/15 text-accent border-accent/35";
+      case "blocked":
+        return "bg-danger/15 text-danger border-danger/35";
+      case "limited":
+        return "bg-warn/15 text-warn border-warn/35";
+      default:
+        return "bg-surfaceHover text-textMuted border-border";
+    }
+  }
 
   const POSTURE_OPTIONS: readonly {
     value: IsolationPosture;
@@ -213,6 +231,37 @@
       {/each}
     </div>
   {/if}
+
+  <div
+    class="rounded border border-border bg-background/40 px-2.5 py-2 flex flex-col gap-1.5"
+    data-testid="isolation-surface-matrix"
+  >
+    <div class="flex items-center justify-between gap-2">
+      <span class="text-meta font-medium text-textMain">Surface enforcement</span>
+      <span class="text-micro text-textMuted">
+        Effective isolation: <span class="font-mono text-textMain">{view.policy.posture}</span>
+      </span>
+    </div>
+    <div class="flex flex-col gap-1">
+      {#each surfaceRows as row (row.id)}
+        <div
+          class="flex items-start justify-between gap-2 text-micro leading-snug py-0.5"
+          data-testid={`isolation-surface-${row.id}`}
+          data-status={row.status}
+        >
+          <div class="min-w-0 flex-1">
+            <span class="font-medium text-textMain">{row.surface}:</span>
+            <span class="text-textMuted ml-1">{row.detail}</span>
+          </div>
+          <span
+            class="inline-flex items-center rounded px-1.5 py-0.5 text-micro font-medium border shrink-0 {surfaceBadgeClass(row.status)}"
+          >
+            {row.badge}
+          </span>
+        </div>
+      {/each}
+    </div>
+  </div>
 
   {#if view.policy.posture !== "native"}
     <div class="flex flex-col gap-2 pt-2">

@@ -48,6 +48,12 @@
   import { isTauri } from "../../platform";
   import { terminalDropZones } from "../../terminal/dropZoneRegistry";
   import { currentRepoPath, repoStore } from "../../stores/repoStore";
+  import { isolationStore, loadIsolationState } from "../../stores/isolationStore";
+  import {
+    isBypassBlockedByPosture,
+    isLocalMaviBlockedByPosture,
+    isSshBlockedByFloor,
+  } from "../../isolation/surfaceEnforcement";
   import { agentDefaults, agentDefaultsStore, saveAgentDefaults } from "../../stores/agentDefaultsStore";
   import { effectiveMode, modelChoiceOf } from "../../terminal/agentDefaults";
   import { agentModelCatalogs, loadAgentModels } from "../../terminal/agentModelCatalog";
@@ -138,12 +144,29 @@
   let probing = $state(false);
   let mode = $state<MaviModeId>(seededMode());
   let acknowledged = $state(false);
+  let effectivePosture = $derived($isolationStore.policy.posture);
+  let activeFloorPosture = $derived($isolationStore.floor?.min_posture ?? null);
+  let sshBlockedByFloor = $derived(isSshBlockedByFloor($isolationStore.floor));
+  let localMaviBlockedByContainer = $derived(isLocalMaviBlockedByPosture(effectivePosture));
+  let bypassBlockedByIsolation = $derived(isBypassBlockedByPosture(effectivePosture));
+  $effect(() => {
+    if (sshBlockedByFloor && where === "ssh") {
+      where = "local";
+    }
+  });
+  $effect(() => {
+    if (bypassBlockedByIsolation && mode === "bypass") {
+      mode = "ask";
+      acknowledged = false;
+    }
+  });
   // A remote thread offers only the remote modes (spec 004 T-06): moving to
   // ssh with an unattended mode chosen falls back to Ask first, and drops a
   // bypass acknowledgement given for this Mac.
   // The mode picker offers only the remote modes while `where` is ssh, so the
   // one way to hold a refused mode over ssh is this move.
   function chooseSsh() {
+    if (sshBlockedByFloor) return;
     where = "ssh";
     if (!MAVI_SSH_MODES.includes(mode)) {
       mode = "ask";
@@ -326,6 +349,7 @@
   }
 
   onMount(() => {
+    void loadIsolationState($currentRepoPath);
     void maviClient.sshHosts().then((list) => (hosts = list)).catch(() => (hosts = []));
     if (message) fit();
     if (typeof document !== "undefined" && !document.querySelector("[data-dialog-scrim]")) {
@@ -347,8 +371,11 @@
     (message.trim().length > 0 || attachments.length > 0) &&
       (agent === "agy"
         ? !!$currentRepoPath
-        : (mode !== "bypass" || acknowledged) &&
-          (where === "local" ? !!$currentRepoPath : host.trim().length > 0 && dir.trim().length > 0 && probeOk)),
+        : !(bypassBlockedByIsolation && mode === "bypass") &&
+          (mode !== "bypass" || acknowledged) &&
+          (where === "local"
+            ? !!$currentRepoPath && !localMaviBlockedByContainer
+            : !sshBlockedByFloor && host.trim().length > 0 && dir.trim().length > 0 && probeOk)),
   );
 
   $effect(() => {
@@ -1026,14 +1053,25 @@
                     class="gp-seg-btn flex-1 inline-flex items-center justify-center gap-1.5"
                     data-active={where === "ssh"}
                     aria-pressed={where === "ssh"}
-                    disabled={agent === "agy"}
-                    title={agent === "agy" ? "Antigravity sessions run locally in the terminal dock" : "Run on an SSH host"}
+                    disabled={agent === "agy" || sshBlockedByFloor}
+                    data-testid="mavi-target-ssh-btn"
+                    title={agent === "agy"
+                      ? "Antigravity sessions run locally in the terminal dock"
+                      : sshBlockedByFloor
+                        ? `Remote SSH threads are blocked fail-closed by the active ${activeFloorPosture} isolation floor and require Native isolation or a future supervised backend.`
+                        : "Run on an SSH host"}
                     onclick={chooseSsh}
                   >
                     <Server size={12} aria-hidden="true" />
                     <span>SSH host</span>
                   </button>
                 </div>
+
+                {#if sshBlockedByFloor}
+                  <p class="text-micro text-warn leading-snug" data-testid="mavi-ssh-floor-blocked-note">
+                    Remote SSH threads are disabled by the active <span class="font-mono">{activeFloorPosture}</span> enterprise isolation floor (requires Native isolation or a supervised backend).
+                  </p>
+                {/if}
 
                 {#if where === "local"}
                   {#if $currentRepoPath}
@@ -1067,6 +1105,8 @@
             place="below"
             requireBypassAck={false}
             remote={where === "ssh"}
+            disallowBypass={bypassBlockedByIsolation}
+            disallowBypassReason={`Bypass mode is disabled under ${effectivePosture} runtime isolation.`}
             testId="mavi-start-mode-pill"
             onSelect={(next) => {
               openPopover = null;
@@ -1139,6 +1179,12 @@
 
   {#if error}
     <p class="gp-notice gp-notice-error text-meta w-full mx-0" role="alert">{error}</p>
+  {/if}
+
+  {#if agent === "claude" && where === "local" && localMaviBlockedByContainer}
+    <p class="gp-notice text-meta w-full mx-0" data-tone="warn" role="status" data-testid="mavi-container-blocked-notice">
+      Local Mavi threads are blocked fail-closed under <span class="font-mono">container</span> runtime isolation. Use a containerized terminal or switch runtime isolation to Contained or Native.
+    </p>
   {/if}
 
   {#if where === "ssh" && agent === "claude"}

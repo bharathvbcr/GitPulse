@@ -41,6 +41,8 @@
     place = "below",
     requireBypassAck = false,
     remote = false,
+    disallowBypass = false,
+    disallowBypassReason = "Bypass mode is disabled under Contained or Container runtime isolation.",
     testId,
     onSelect,
   }: {
@@ -51,6 +53,9 @@
     requireBypassAck?: boolean;
     /** The thread runs over ssh: only the modes a remote thread may use are offered. */
     remote?: boolean;
+    /** Runtime isolation posture forbids `bypass` mode. */
+    disallowBypass?: boolean;
+    disallowBypassReason?: string;
     testId?: string;
     onSelect: (mode: MaviModeId, acknowledged: boolean) => void | Promise<void>;
   } = $props();
@@ -110,6 +115,7 @@
 
   async function pick(next: MaviModeId) {
     if (disabled || isBusy) return;
+    if (next === "bypass" && disallowBypass) return;
     if (next === mode) {
       close();
       restoreFocusTo(triggerEl);
@@ -234,11 +240,16 @@
         <div class="p-1.5 flex flex-col gap-0.5">
           {#each modes as m (m.id)}
             {@const Icon = MODE_ICONS[m.id]}
+            {@const optionDisabled = disallowBypass && m.id === "bypass"}
             <button
               type="button"
               class="gp-menu-item items-start py-2"
               class:bg-surfaceHover={modeInfo.id === m.id}
+              class:opacity-50={optionDisabled}
+              class:cursor-not-allowed={optionDisabled}
               data-mode={m.id}
+              disabled={optionDisabled}
+              title={optionDisabled ? disallowBypassReason : undefined}
               onclick={() => void pick(m.id)}
             >
               <Icon
@@ -248,7 +259,9 @@
               />
               <span class="min-w-0 flex-1 flex flex-col gap-0.5">
                 <span class="text-xs font-medium {m.id === 'bypass' ? 'text-danger' : 'text-textPrimary'}">{m.label}</span>
-                <span class="text-micro text-textMuted leading-snug">{m.hint}</span>
+                <span class="text-micro text-textMuted leading-snug">
+                  {optionDisabled ? disallowBypassReason : m.hint}
+                </span>
               </span>
               {#if modeInfo.id === m.id}
                 <Check size={12} class="mt-0.5 text-accent shrink-0" aria-hidden="true" />

@@ -13,6 +13,8 @@
   import { tick } from "svelte";
   import { ArrowUp, Paperclip, Square, X, ShieldAlert } from "@lucide/svelte";
   import { hostPlatform } from "../../stores/platformStore";
+  import { isolationStore } from "../../stores/isolationStore";
+  import { isBypassBlockedByPosture } from "../../isolation/surfaceEnforcement";
   import { isTauri } from "../../platform";
   import { shortcutTextLabel } from "../../ui/platformCopy";
   import { listRepoFiles, peekRepoListing } from "../../files/repoListing";
@@ -647,6 +649,8 @@
               place="above"
               requireBypassAck={true}
               {remote}
+              disallowBypass={isBypassBlockedByPosture($isolationStore.policy.posture)}
+              disallowBypassReason={`Bypass mode is disabled under ${$isolationStore.policy.posture} runtime isolation.`}
               {disabled}
               busy={changingMode}
               testId="mavi-composer-mode-pill"
