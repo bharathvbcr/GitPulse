@@ -47,6 +47,13 @@ const HANDOFF_GRACE: Duration = Duration::from_millis(250);
 /// The default for how long a host with no app and no sessions waits before it
 /// exits.
 pub const DEFAULT_IDLE_EXIT: Duration = Duration::from_secs(30);
+/// The default for how long a detached, provably idle plain shell survives
+/// before `waylode-ptyd` reaps it.
+pub const DEFAULT_DETACHED_SHELL_TTL: Duration = Duration::from_secs(15 * 60);
+/// Minimum configurable detached shell TTL via CLI flags.
+pub const MIN_DETACHED_SHELL_TTL: Duration = Duration::from_secs(1);
+/// Maximum configurable detached shell TTL via CLI flags (24 hours).
+pub const MAX_DETACHED_SHELL_TTL: Duration = Duration::from_secs(24 * 60 * 60);
 /// Socket send buffer asked for: a few output messages, so a burst does not
 /// make the reader wait on the app's read loop for each one.
 const SEND_BUFFER_BYTES: libc::c_int = 1024 * 1024;
@@ -57,6 +64,9 @@ pub struct ServeConfig {
     /// The host directory: socket, lock and receipts.
     pub dir: PathBuf,
     pub idle_exit: Duration,
+    /// How long a detached, provably idle plain shell may sit before being
+    /// reaped.
+    pub detached_shell_ttl: Duration,
     /// When set, counts every time the accept loop wakes, so a test can say
     /// what an idle host costs. The binary passes `None`.
     pub wakeups: Option<Arc<AtomicU64>>,
@@ -67,18 +77,36 @@ pub struct ServeConfig {
 /// ending does not, so this is the most the idle clock can start late; a host
 /// about to be idle anyway looks sooner (`accept_wait`).
 const ACTIVE_LOOK: Duration = Duration::from_secs(2);
+/// Upper bound on how long the host waits between detached idle-shell reaper
+/// passes when at least one detached session exists.
+const MAX_REAP_SWEEP: Duration = Duration::from_secs(30);
+/// Lower bound on how frequently the reaper sweep runs.
+const MIN_REAP_SWEEP: Duration = Duration::from_millis(50);
+
+fn reap_sweep_interval(ttl: Duration) -> Duration {
+    (ttl / 4).clamp(MIN_REAP_SWEEP, MAX_REAP_SWEEP)
+}
 
 /// How long the accept loop sleeps. An idle host sleeps until it is due to
 /// exit, and wakes for nothing else but a connection, a granted retire, an
 /// introduction ending (`Introducing`'s drop, a failed hello included) or an
 /// app leaving (`disconnected`); one that is not idle looks again after
-/// `ACTIVE_LOOK`, or half its idle limit if that is shorter.
-fn accept_wait(idle_for: Option<Duration>, idle_exit: Duration) -> Duration {
-    match idle_for {
+/// `ACTIVE_LOOK`, or half its idle limit if that is shorter, or sooner if a
+/// detached-shell reaper sweep is due (`reap_in`).
+fn accept_wait(
+    idle_for: Option<Duration>,
+    idle_exit: Duration,
+    reap_in: Option<Duration>,
+) -> Duration {
+    let base = match idle_for {
         Some(idle_for) => idle_exit.saturating_sub(idle_for),
         None => ACTIVE_LOOK.min(idle_exit / 2),
-    }
-    .max(Duration::from_millis(10))
+    };
+    let bounded = match reap_in {
+        Some(reap_in) => base.min(reap_in),
+        None => base,
+    };
+    bounded.max(Duration::from_millis(10))
 }
 
 /// How long the host has been idle, kept from lap to lap of the accept loop.
@@ -335,6 +363,9 @@ struct HostEvents {
     run_id: Option<String>,
     /// Set by the signal hook before it stops the sessions.
     signalled: Arc<AtomicBool>,
+    /// Kill origins recorded by host-initiated closes (such as `IdleReaper`),
+    /// consumed when the session's exit receipt is written.
+    reaped_origins: Arc<Mutex<HashMap<String, crate::terminal::KillOrigin>>>,
 }
 
 impl SessionEvents for HostEvents {
@@ -354,12 +385,19 @@ impl SessionEvents for HostEvents {
     fn exit(&self, ended: SessionEnded) {
         let mut payload = ended.payload;
         mark_signalled(&mut payload, self.signalled.load(Ordering::SeqCst));
+        let kill_origin = self
+            .reaped_origins
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .remove(&payload.id)
+            .or(ended.kill_origin);
         let ended = WireEnded {
             payload,
             ended_by_gitpulse: ended.ended_by_gitpulse,
             program: ended.program,
             cwd: ended.cwd,
             run_id: self.run_id.clone(),
+            kill_origin,
         };
         // On disk before anyone is told: an app that misses the frame (none
         // is connected, or it dies reading it) learns of it at its next start.
@@ -392,6 +430,12 @@ struct Host {
     /// Set by the signal hook before it stops every session, so their exits
     /// say the system stopped them ([`HOST_SIGNALLED`]).
     signalled: Arc<AtomicBool>,
+    /// Origins of host-initiated reaps (keyed by session id), read by
+    /// `HostEvents::exit` when writing the durable exit receipt.
+    reaped_origins: Arc<Mutex<HashMap<String, crate::terminal::KillOrigin>>>,
+    /// Ensures at most one idle-shell reaper pass runs on the control pool at
+    /// a time.
+    reap_in_flight: AtomicBool,
 }
 
 impl Host {
@@ -443,6 +487,7 @@ impl Host {
                     receipts: self.receipts.clone(),
                     run_id: request.run_id.clone(),
                     signalled: self.signalled.clone(),
+                    reaped_origins: self.reaped_origins.clone(),
                 });
                 match engine::start_unobserved(&self.engine, request, self.sink(), events) {
                     Ok(started) => {
@@ -553,6 +598,7 @@ impl Host {
             | Request::Resize { .. }
             | Request::Ack { .. }
             | Request::Background { .. }
+            | Request::SetProtected { .. }
             | Request::Limit { .. }
             | Request::Stall { .. } => Err("not a control request".into()),
         }
@@ -580,6 +626,10 @@ impl Host {
             Request::Background { sessions } => {
                 engine::set_background_sessions(&self.engine, &sessions);
                 conn.reply(id, json(()));
+            }
+            Request::SetProtected { session, protected } => {
+                let updated = engine::set_session_protected(&self.engine, &session, protected);
+                conn.reply(id, json(updated));
             }
             Request::Limit { limit } => {
                 self.engine.set_session_limit(limit);
@@ -682,6 +732,80 @@ impl Host {
             hold.release();
         }
         log::info!(target: "terminal_host", "the app disconnected; {detached} session(s) left running");
+    }
+
+    /// Schedules one non-blocking detached idle-shell reaper pass on the
+    /// control pool when no pass is already in flight.
+    fn spawn_idle_reaper_pass(self: &Arc<Self>, ttl: Duration) {
+        if self
+            .reap_in_flight
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .is_err()
+        {
+            return;
+        }
+        let host = self.clone();
+        let queued = self.engine.control.spawn("host_idle_reaper", move || {
+            struct ClearInFlight(Arc<Host>, bool);
+            impl Drop for ClearInFlight {
+                fn drop(&mut self) {
+                    self.0.reap_in_flight.store(false, Ordering::Release);
+                    if self.1 {
+                        // Wake the accept loop immediately so an idle host
+                        // starts its exit clock as soon as the last session
+                        // has been reaped.
+                        self.0.wake.notify();
+                    }
+                }
+            }
+            let mut guard = ClearInFlight(host.clone(), false);
+            let candidates = engine::idle_reap_candidates(&host.engine, ttl);
+            let mut reaped_any = false;
+            for session_id in candidates {
+                let reaped_origins = host.reaped_origins.clone();
+                let sid_for_origin = session_id.clone();
+                match engine::try_reap_idle_shell(&host.engine, &session_id, ttl, move || {
+                    reaped_origins
+                        .lock()
+                        .unwrap_or_else(PoisonError::into_inner)
+                        .insert(sid_for_origin, crate::terminal::KillOrigin::IdleReaper);
+                }) {
+                    Ok(true) => {
+                        reaped_any = true;
+                        log::info!(
+                            target: "terminal_host",
+                            "idle reaper closed detached plain shell '{session_id}'"
+                        );
+                    }
+                    Ok(false) => {}
+                    Err(error) => {
+                        log::warn!(
+                            target: "terminal_host",
+                            "idle reaper could not finish closing '{session_id}': {error}"
+                        );
+                    }
+                }
+            }
+            if reaped_any {
+                if let Ok(transcripts) = &host.transcripts {
+                    if !transcripts.flush(Duration::from_secs(3)) {
+                        log::warn!(
+                            target: "terminal_host",
+                            "saved output was still being written after idle shell reap"
+                        );
+                    }
+                }
+                guard.1 = true;
+            }
+            Ok(())
+        });
+        if let Err(error) = queued {
+            self.reap_in_flight.store(false, Ordering::Release);
+            log::debug!(
+                target: "terminal_host",
+                "idle reaper sweep skipped because control pool was busy: {error}"
+            );
+        }
     }
 }
 
@@ -929,6 +1053,8 @@ fn serve_with(config: ServeConfig, engine: Engine, install_shutdown_hook: bool) 
         retire: AtomicBool::new(false),
         wake,
         signalled: Arc::new(AtomicBool::new(false)),
+        reaped_origins: Arc::new(Mutex::new(HashMap::new())),
+        reap_in_flight: AtomicBool::new(false),
     });
     if install_shutdown_hook {
         let host = host.clone();
@@ -954,6 +1080,8 @@ fn serve_with(config: ServeConfig, engine: Engine, install_shutdown_hook: bool) 
         since: Some(Instant::now()),
         visits_seen: 0,
     };
+    let sweep_every = reap_sweep_interval(config.detached_shell_ttl);
+    let mut last_reap_sweep: Option<Instant> = None;
     let code = loop {
         if let Some(wakeups) = &config.wakeups {
             wakeups.fetch_add(1, Ordering::Relaxed);
@@ -962,17 +1090,29 @@ fn serve_with(config: ServeConfig, engine: Engine, install_shutdown_hook: bool) 
             log::info!(target: "terminal_host", "retired by a newer app");
             break exit_code::IDLE;
         }
+        let now = Instant::now();
+        let reap_in = if engine::has_detached_sessions(&host.engine) {
+            let due = last_reap_sweep
+                .map(|last| sweep_every.saturating_sub(now.saturating_duration_since(last)))
+                .unwrap_or(Duration::ZERO);
+            if due.is_zero() {
+                last_reap_sweep = Some(now);
+                host.spawn_idle_reaper_pass(config.detached_shell_ttl);
+                Some(sweep_every)
+            } else {
+                Some(due)
+            }
+        } else {
+            last_reap_sweep = None;
+            None
+        };
         let idle = host.link.is_idle() && host.session_count() == 0;
-        let idle_for = clock.look(
-            host.link.visits.load(Ordering::Acquire),
-            idle,
-            Instant::now(),
-        );
+        let idle_for = clock.look(host.link.visits.load(Ordering::Acquire), idle, now);
         if idle_for.is_some_and(|idle_for| idle_for >= config.idle_exit) {
             log::info!(target: "terminal_host", "no app and no sessions for {:?}; exiting", config.idle_exit);
             break exit_code::IDLE;
         }
-        let wait = accept_wait(idle_for, config.idle_exit);
+        let wait = accept_wait(idle_for, config.idle_exit, reap_in);
         let ready = crate::local_socket::wait_readable_or_woken_within(
             listener.as_raw_fd(),
             host.wake.reader_fd(),
@@ -1113,6 +1253,7 @@ mod tests {
         let config = super::ServeConfig {
             dir: dir.path().to_path_buf(),
             idle_exit: Duration::from_millis(1500),
+            detached_shell_ttl: super::DEFAULT_DETACHED_SHELL_TTL,
             wakeups: Some(wakeups.clone()),
         };
         let (done, exited) = mpsc::channel();
@@ -1153,6 +1294,7 @@ mod tests {
         let config = super::ServeConfig {
             dir: dir.path().to_path_buf(),
             idle_exit,
+            detached_shell_ttl: super::DEFAULT_DETACHED_SHELL_TTL,
             wakeups: None,
         };
         let (done, exited) = mpsc::channel();
@@ -1269,19 +1411,32 @@ mod tests {
         use std::time::Duration;
         let limit = Duration::from_secs(30);
         assert_eq!(
-            super::accept_wait(Some(Duration::from_secs(10)), limit),
+            super::accept_wait(Some(Duration::from_secs(10)), limit, None),
             Duration::from_secs(20)
         );
         assert_eq!(
-            super::accept_wait(Some(limit + Duration::from_secs(1)), limit),
+            super::accept_wait(Some(limit + Duration::from_secs(1)), limit, None),
             Duration::from_millis(10),
             "an exit already due is not waited for"
         );
-        assert_eq!(super::accept_wait(None, limit), Duration::from_secs(2));
         assert_eq!(
-            super::accept_wait(None, Duration::from_millis(500)),
+            super::accept_wait(None, limit, None),
+            Duration::from_secs(2)
+        );
+        assert_eq!(
+            super::accept_wait(None, Duration::from_millis(500), None),
             Duration::from_millis(250),
             "a short limit is looked at within half of it"
+        );
+        assert_eq!(
+            super::accept_wait(None, limit, Some(Duration::from_millis(300))),
+            Duration::from_millis(300),
+            "a nearer reaper pass bounds the active wait"
+        );
+        assert_eq!(
+            super::accept_wait(None, limit, Some(Duration::ZERO)),
+            Duration::from_millis(10),
+            "a due reaper pass is not waited for"
         );
     }
 
@@ -1304,6 +1459,7 @@ mod tests {
         let config = super::ServeConfig {
             dir: dir.path().to_path_buf(),
             idle_exit: Duration::from_secs(120),
+            detached_shell_ttl: super::DEFAULT_DETACHED_SHELL_TTL,
             wakeups: None,
         };
         let (done, exited) = mpsc::channel();
@@ -1368,6 +1524,7 @@ mod tests {
         let config = super::ServeConfig {
             dir: dir.path().to_path_buf(),
             idle_exit,
+            detached_shell_ttl: super::DEFAULT_DETACHED_SHELL_TTL,
             wakeups,
         };
         let (done, exited) = std::sync::mpsc::channel();
@@ -1496,5 +1653,522 @@ mod tests {
         payload.error = Some("PTY reader failed: x".into());
         mark_signalled(&mut payload, true);
         assert_eq!(payload.error.as_deref(), Some("PTY reader failed: x"));
+    }
+
+    fn start_host_with_ttl(
+        idle_exit: std::time::Duration,
+        detached_shell_ttl: std::time::Duration,
+    ) -> TestHost {
+        use crate::test_support::env::wait_until;
+        use std::time::Duration;
+        let dir = tempfile::Builder::new()
+            .prefix("ut")
+            .tempdir_in(std::fs::canonicalize(std::env::temp_dir()).unwrap())
+            .unwrap();
+        let config = super::ServeConfig {
+            dir: dir.path().to_path_buf(),
+            idle_exit,
+            detached_shell_ttl,
+            wakeups: None,
+        };
+        let (done, exited) = std::sync::mpsc::channel();
+        crate::supervisor::spawn_one_of_many(
+            "unit-reaper-ptyd",
+            "unit test reaper host",
+            move || {
+                let _ = done.send(super::serve_for_unit_test(
+                    config,
+                    crate::terminal::Engine::default(),
+                ));
+            },
+        )
+        .unwrap();
+        let socket = dir
+            .path()
+            .join(crate::terminal::host::socket_name(super::PROTOCOL));
+        assert!(
+            wait_until(Duration::from_secs(10), || socket.exists()),
+            "the host never bound its socket"
+        );
+        TestHost {
+            _dir: dir,
+            socket,
+            exited,
+        }
+    }
+
+    fn temp_git_repo() -> tempfile::TempDir {
+        let repo = tempfile::tempdir().unwrap();
+        let status = std::process::Command::new("git")
+            .args(["init", "-q"])
+            .current_dir(repo.path())
+            .status()
+            .expect("git init must succeed");
+        assert!(status.success(), "git init failed");
+        crate::test_support::trust_repo(repo.path());
+        repo
+    }
+
+    /// Sends one request and reads frames until the matching reply arrives,
+    /// skipping asynchronous host notifications (`Output`, `Exit`, etc.).
+    fn rpc(
+        stream: &mut std::os::unix::net::UnixStream,
+        id: u64,
+        request: crate::terminal::host::proto::Request,
+        payload: &[u8],
+    ) -> serde_json::Value {
+        use crate::terminal::host::proto::{decode, read_frame, write_frame, Envelope};
+        write_frame(stream, &Envelope { id, request }, payload).unwrap();
+        loop {
+            let (raw, _) = read_frame(stream)
+                .expect("read_frame failed")
+                .expect("host closed socket before replying");
+            let val = decode::<serde_json::Value>(&raw).unwrap();
+            if val.get("id").and_then(|v| v.as_u64()) == Some(id) {
+                return val;
+            }
+        }
+    }
+
+    fn plain_shell_request(
+        session_id: &str,
+        repo: &std::path::Path,
+        run_id: Option<&str>,
+        child_launcher: Option<&str>,
+    ) -> crate::terminal::SpawnRequest {
+        crate::terminal::SpawnRequest {
+            session_id: session_id.to_owned(),
+            place: crate::terminal::Place::Repo {
+                repo_path: repo.to_string_lossy().into_owned(),
+                start_dir: None,
+            },
+            rows: 24,
+            cols: 80,
+            program: Some("/bin/sh".into()),
+            args: None,
+            env: None,
+            run_id: run_id.map(str::to_owned),
+            parent_session_id: None,
+            child_launcher: child_launcher.map(str::to_owned),
+            child_title: None,
+            token_hash_hex: None,
+            isolation: None,
+        }
+    }
+
+    fn listed_ids(reply: &serde_json::Value) -> Vec<String> {
+        reply
+            .pointer("/ok")
+            .and_then(|v| v.as_array())
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(|item| item.get("id").and_then(|s| s.as_str()).map(str::to_owned))
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
+    /// A detached plain shell sitting idle past `detached_shell_ttl` is reaped
+    /// with a durable `KillOrigin::IdleReaper` receipt, allowing the host to
+    /// exit via `idle_exit` once no sessions remain.
+    #[test]
+    fn detached_idle_plain_shell_is_reaped_with_idle_reaper_receipt_and_host_exits() {
+        use crate::terminal::host::proto::Request;
+        use crate::terminal::host::receipts::Receipts;
+        use crate::terminal::KillOrigin;
+        use std::time::Duration;
+
+        let repo = temp_git_repo();
+        let host = start_host_with_ttl(Duration::from_millis(800), Duration::from_millis(1000));
+        {
+            let mut stream = std::os::unix::net::UnixStream::connect(&host.socket).unwrap();
+            let hello = rpc(
+                &mut stream,
+                1,
+                Request::Hello {
+                    protocol: super::PROTOCOL,
+                    build: crate::updates::CURRENT_VERSION.to_owned(),
+                },
+                &[],
+            );
+            assert!(hello.get("ok").is_some(), "hello failed: {hello}");
+
+            let spawned = rpc(
+                &mut stream,
+                2,
+                Request::Spawn {
+                    request: plain_shell_request("term-9001-1", repo.path(), None, None),
+                },
+                &[],
+            );
+            assert!(spawned.get("ok").is_some(), "spawn failed: {spawned}");
+
+            // Give the shell a moment to settle into its prompt before detaching.
+            std::thread::sleep(Duration::from_millis(200));
+
+            let detached = rpc(
+                &mut stream,
+                3,
+                Request::Detach {
+                    session: "term-9001-1".into(),
+                },
+                &[],
+            );
+            assert!(detached.get("ok").is_some(), "detach failed: {detached}");
+        }
+
+        // With the app disconnected and the idle shell reaped after TTL, the
+        // host should exit cleanly via `idle_exit`.
+        let code = host
+            .exited
+            .recv_timeout(Duration::from_secs(15))
+            .expect("host did not reap idle detached shell and idle-exit");
+        assert_eq!(code, super::exit_code::IDLE);
+
+        // Durable receipt must carry `KillOrigin::IdleReaper`.
+        let receipts =
+            Receipts::open(host._dir.path().join(crate::terminal::host::RECEIPTS_DIR)).unwrap();
+        let drained = receipts.pending();
+        let receipt = drained
+            .iter()
+            .find(|r| r.payload.id == "term-9001-1")
+            .expect("expected durable exit receipt for reaped idle shell");
+        assert!(receipt.ended_by_gitpulse);
+        assert_eq!(receipt.kill_origin, Some(KillOrigin::IdleReaper));
+    }
+
+    /// A detached plain shell running either a foreground command or a
+    /// background job is never reaped.
+    #[test]
+    fn detached_shell_with_foreground_or_background_job_is_not_reaped() {
+        use crate::terminal::host::proto::Request;
+        use crate::test_support::env::wait_until;
+        use std::time::Duration;
+
+        let repo = temp_git_repo();
+        let host = start_host_with_ttl(Duration::from_secs(60), Duration::from_millis(1000));
+        let mut stream = std::os::unix::net::UnixStream::connect(&host.socket).unwrap();
+        let mut req_id = 1u64;
+        let mut next = || {
+            let id = req_id;
+            req_id += 1;
+            id
+        };
+
+        assert!(rpc(
+            &mut stream,
+            next(),
+            Request::Hello {
+                protocol: super::PROTOCOL,
+                build: crate::updates::CURRENT_VERSION.to_owned(),
+            },
+            &[],
+        )
+        .get("ok")
+        .is_some());
+
+        for id in ["term-9002-1", "term-9002-2"] {
+            let reply = rpc(
+                &mut stream,
+                next(),
+                Request::Spawn {
+                    request: plain_shell_request(id, repo.path(), None, None),
+                },
+                &[],
+            );
+            assert!(reply.get("ok").is_some(), "spawn {id} failed: {reply}");
+        }
+
+        // Start a foreground command in term-9002-1 and a background job in term-9002-2.
+        assert!(rpc(
+            &mut stream,
+            next(),
+            Request::Write {
+                session: "term-9002-1".into(),
+            },
+            b"sleep 30\n",
+        )
+        .get("ok")
+        .is_some());
+        assert!(rpc(
+            &mut stream,
+            next(),
+            Request::Write {
+                session: "term-9002-2".into(),
+            },
+            b"sleep 30 &\n",
+        )
+        .get("ok")
+        .is_some());
+
+        // Wait until process inspection observes busy/jobs before detaching.
+        assert!(
+            wait_until(Duration::from_secs(5), || {
+                let fg = rpc(
+                    &mut stream,
+                    next(),
+                    Request::Context {
+                        session: "term-9002-1".into(),
+                    },
+                    &[],
+                );
+                let bg = rpc(
+                    &mut stream,
+                    next(),
+                    Request::Context {
+                        session: "term-9002-2".into(),
+                    },
+                    &[],
+                );
+                fg.pointer("/ok/busy") == Some(&serde_json::Value::Bool(true))
+                    && bg.pointer("/ok/jobs") == Some(&serde_json::Value::Bool(true))
+            }),
+            "expected OS context probe to detect foreground command and background job"
+        );
+
+        for id in ["term-9002-1", "term-9002-2"] {
+            assert!(rpc(
+                &mut stream,
+                next(),
+                Request::Detach { session: id.into() },
+                &[],
+            )
+            .get("ok")
+            .is_some());
+        }
+
+        // Wait well past 2x TTL and verify both shells remain alive.
+        std::thread::sleep(Duration::from_millis(2400));
+        let listed = listed_ids(&rpc(&mut stream, next(), Request::List, &[]));
+        assert!(
+            listed.contains(&"term-9002-1".to_owned()),
+            "foreground command shell was wrongly reaped: {listed:?}"
+        );
+        assert!(
+            listed.contains(&"term-9002-2".to_owned()),
+            "background job shell was wrongly reaped: {listed:?}"
+        );
+
+        let _ = rpc(&mut stream, next(), Request::StopAll, &[]);
+    }
+
+    /// Detached agent sessions, tracked task runs, and protected plain shells
+    /// are never reaped; unprotecting a plain shell allows it to be reaped.
+    #[test]
+    fn detached_agent_tracked_and_protected_shells_are_spared() {
+        use crate::terminal::host::proto::Request;
+        use crate::terminal::KillOrigin;
+        use crate::test_support::env::wait_until;
+        use std::time::Duration;
+
+        let repo = temp_git_repo();
+        let host = start_host_with_ttl(Duration::from_secs(60), Duration::from_millis(1000));
+        let mut stream = std::os::unix::net::UnixStream::connect(&host.socket).unwrap();
+        let mut req_id = 1u64;
+        let mut next = || {
+            let id = req_id;
+            req_id += 1;
+            id
+        };
+
+        assert!(rpc(
+            &mut stream,
+            next(),
+            Request::Hello {
+                protocol: super::PROTOCOL,
+                build: crate::updates::CURRENT_VERSION.to_owned(),
+            },
+            &[],
+        )
+        .get("ok")
+        .is_some());
+
+        assert!(rpc(
+            &mut stream,
+            next(),
+            Request::Spawn {
+                request: plain_shell_request("term-9003-1", repo.path(), None, Some("claude")),
+            },
+            &[],
+        )
+        .get("ok")
+        .is_some());
+        assert!(rpc(
+            &mut stream,
+            next(),
+            Request::Spawn {
+                request: plain_shell_request("term-9003-2", repo.path(), Some("run-42"), None),
+            },
+            &[],
+        )
+        .get("ok")
+        .is_some());
+        assert!(rpc(
+            &mut stream,
+            next(),
+            Request::Spawn {
+                request: plain_shell_request("term-9003-3", repo.path(), None, None),
+            },
+            &[],
+        )
+        .get("ok")
+        .is_some());
+
+        assert!(rpc(
+            &mut stream,
+            next(),
+            Request::SetProtected {
+                session: "term-9003-3".into(),
+                protected: true,
+            },
+            &[],
+        )
+        .get("ok")
+        .is_some());
+
+        std::thread::sleep(Duration::from_millis(200));
+        for id in ["term-9003-1", "term-9003-2", "term-9003-3"] {
+            assert!(rpc(
+                &mut stream,
+                next(),
+                Request::Detach { session: id.into() },
+                &[],
+            )
+            .get("ok")
+            .is_some());
+        }
+
+        // Wait past 2x TTL: all three must remain alive.
+        std::thread::sleep(Duration::from_millis(2400));
+        let listed = listed_ids(&rpc(&mut stream, next(), Request::List, &[]));
+        assert!(
+            listed.contains(&"term-9003-1".to_owned()),
+            "agent session was wrongly reaped: {listed:?}"
+        );
+        assert!(
+            listed.contains(&"term-9003-2".to_owned()),
+            "tracked task run was wrongly reaped: {listed:?}"
+        );
+        assert!(
+            listed.contains(&"term-9003-3".to_owned()),
+            "protected plain shell was wrongly reaped: {listed:?}"
+        );
+
+        // Unprotecting the plain shell makes it eligible for reaping.
+        assert!(rpc(
+            &mut stream,
+            next(),
+            Request::SetProtected {
+                session: "term-9003-3".into(),
+                protected: false,
+            },
+            &[],
+        )
+        .get("ok")
+        .is_some());
+
+        assert!(
+            wait_until(Duration::from_secs(10), || {
+                let ids = listed_ids(&rpc(&mut stream, next(), Request::List, &[]));
+                !ids.contains(&"term-9003-3".to_owned())
+            }),
+            "unprotected idle plain shell was not reaped"
+        );
+
+        let receipts = rpc(&mut stream, next(), Request::Receipts, &[]);
+        let found = receipts
+            .pointer("/ok")
+            .and_then(|v| v.as_array())
+            .and_then(|arr| {
+                arr.iter().find(|r| {
+                    r.pointer("/payload/id").and_then(|s| s.as_str()) == Some("term-9003-3")
+                })
+            })
+            .cloned()
+            .expect("expected receipt for reaped unprotected shell");
+        assert_eq!(
+            found.get("kill_origin"),
+            Some(&serde_json::to_value(KillOrigin::IdleReaper).unwrap())
+        );
+
+        let _ = rpc(&mut stream, next(), Request::StopAll, &[]);
+    }
+
+    /// Re-attaching a detached plain shell clears its detach timestamp and
+    /// prevents it from being reaped.
+    #[test]
+    fn reattaching_detached_plain_shell_cancels_reaping() {
+        use crate::terminal::host::proto::Request;
+        use std::time::Duration;
+
+        let repo = temp_git_repo();
+        let host = start_host_with_ttl(Duration::from_secs(60), Duration::from_millis(1200));
+        let mut stream = std::os::unix::net::UnixStream::connect(&host.socket).unwrap();
+        let mut req_id = 1u64;
+        let mut next = || {
+            let id = req_id;
+            req_id += 1;
+            id
+        };
+
+        assert!(rpc(
+            &mut stream,
+            next(),
+            Request::Hello {
+                protocol: super::PROTOCOL,
+                build: crate::updates::CURRENT_VERSION.to_owned(),
+            },
+            &[],
+        )
+        .get("ok")
+        .is_some());
+
+        assert!(rpc(
+            &mut stream,
+            next(),
+            Request::Spawn {
+                request: plain_shell_request("term-9004-1", repo.path(), None, None),
+            },
+            &[],
+        )
+        .get("ok")
+        .is_some());
+
+        std::thread::sleep(Duration::from_millis(150));
+        assert!(rpc(
+            &mut stream,
+            next(),
+            Request::Detach {
+                session: "term-9004-1".into(),
+            },
+            &[],
+        )
+        .get("ok")
+        .is_some());
+
+        // Re-attach before TTL expires.
+        std::thread::sleep(Duration::from_millis(400));
+        assert!(rpc(
+            &mut stream,
+            next(),
+            Request::Attach {
+                session: "term-9004-1".into(),
+                rows: 24,
+                cols: 80,
+            },
+            &[],
+        )
+        .get("ok")
+        .is_some());
+
+        // Wait well past the original detach TTL: session must remain alive.
+        std::thread::sleep(Duration::from_millis(2000));
+        let listed = listed_ids(&rpc(&mut stream, next(), Request::List, &[]));
+        assert!(
+            listed.contains(&"term-9004-1".to_owned()),
+            "re-attached shell was wrongly reaped: {listed:?}"
+        );
+
+        let _ = rpc(&mut stream, next(), Request::StopAll, &[]);
     }
 }

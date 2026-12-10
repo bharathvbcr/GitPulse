@@ -25,7 +25,10 @@ use std::io::{self, Read, Write};
 /// so its sessions cannot say "waiting on you": it is another protocol's host.
 /// 6 added `SpawnRequest.isolation` (`Option<IsolationSpawnSpec>`) for runtime
 /// isolation postures (`Native` / `Contained` / `Container`).
-pub const PROTOCOL: u32 = 6;
+/// 7 added `Request::SetProtected` and `WireEnded.kill_origin` so `waylode-ptyd`
+/// enforces protection during detached idle-shell reaping and attributes reaped
+/// exits durably across restarts.
+pub const PROTOCOL: u32 = 7;
 
 /// Longest JSON header accepted. A spawn request (argv and environment are
 /// bounded at 128 KiB each by `validate_pty_options`) is the largest a caller
@@ -157,6 +160,11 @@ pub enum Request {
     /// Returns orchestration lineage, session token hashes (RAM-only), telemetry,
     /// and `AgentSessionMeta` for live sessions held by `gitpulse-ptyd`.
     OrchestrationSnapshot,
+    /// Syncs whether `session` is protected from automated reaping in the host.
+    SetProtected {
+        session: String,
+        protected: bool,
+    },
 }
 
 /// A request with the id its reply will carry.
@@ -334,6 +342,11 @@ pub struct WireEnded {
     /// The task run the session belonged to, so an exit the app hears about
     /// after a restart can still be filed under it.
     pub run_id: Option<String>,
+    /// Origin set by the host when it closed the session itself (for example,
+    /// [`crate::terminal::KillOrigin::IdleReaper`]). Left off the wire and
+    /// receipt JSON when absent.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kill_origin: Option<crate::terminal::KillOrigin>,
 }
 
 /// Answer to [`Request::Spawn`]: the session, and the identity of the process
@@ -520,7 +533,7 @@ mod tests {
     /// named for the protocol.
     #[test]
     fn the_transcript_request_has_a_pinned_shape_and_lives_on_protocol_three() {
-        assert_eq!(PROTOCOL, 6);
+        assert_eq!(PROTOCOL, 7);
         assert_ne!(
             crate::terminal::host::socket_name(PROTOCOL),
             crate::terminal::host::socket_name(3)

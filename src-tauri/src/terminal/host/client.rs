@@ -110,6 +110,9 @@ pub struct HostConfig {
     pub binary: Option<PathBuf>,
     /// Passed to a host this app starts; `None` is the host's default.
     pub idle_exit: Option<Duration>,
+    /// Passed to a host this app starts as `--detached-shell-ttl-ms`; `None`
+    /// uses the host's 15-minute default.
+    pub detached_shell_ttl: Option<Duration>,
     /// Where a host this app starts writes its durable log
     /// (`logging::LOG_DIR_ENV`). `None` is the user's log directory, as for
     /// every other GitPulse binary; a test names its own, so a test host
@@ -124,6 +127,7 @@ impl HostConfig {
             dir: super::default_dir().ok_or("Application config directory unavailable")?,
             binary: None,
             idle_exit: None,
+            detached_shell_ttl: None,
             log_dir: None,
         })
     }
@@ -625,6 +629,7 @@ impl HostClient {
                     dir: PathBuf::new(),
                     binary: None,
                     idle_exit: None,
+                    detached_shell_ttl: None,
                     log_dir: None,
                 },
                 vouched: Mutex::default(),
@@ -1426,6 +1431,18 @@ impl HostClient {
         }
     }
 
+    /// Syncs a session's `protected` flag to the terminal host so the host
+    /// spares it from detached idle-shell reaping even when no app is connected.
+    pub fn set_protected(&self, session: &str, protected: bool) -> Result<bool, String> {
+        self.call(
+            Request::SetProtected {
+                session: session.to_owned(),
+                protected,
+            },
+            CALL_DEADLINE,
+        )
+    }
+
     /// Sessions this app holds a proxy for.
     pub fn known_sessions(&self) -> usize {
         lock(&self.inner.proxies).len()
@@ -1874,6 +1891,7 @@ impl Inner {
                 program: String::new(),
                 cwd: String::new(),
                 run_id,
+                kill_origin: None,
             });
         }
         for id in reattach {
@@ -2086,6 +2104,7 @@ impl Inner {
                     ended_by_gitpulse: ended.ended_by_gitpulse,
                     program: ended.program,
                     cwd: ended.cwd,
+                    kill_origin: ended.kill_origin,
                 }),
                 None => {
                     log::warn!(target: "terminal", "a terminal exit had nowhere to be announced")
@@ -2371,6 +2390,11 @@ impl Inner {
             command
                 .arg("--idle-exit-ms")
                 .arg(idle.as_millis().to_string());
+        }
+        if let Some(ttl) = self.config.detached_shell_ttl {
+            command
+                .arg("--detached-shell-ttl-ms")
+                .arg(ttl.as_millis().to_string());
         }
         command
             .stdin(std::process::Stdio::null())

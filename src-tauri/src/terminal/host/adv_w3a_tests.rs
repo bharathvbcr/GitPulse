@@ -22,6 +22,7 @@ fn exit_of(id: &str, exit_code: Option<i32>) -> WireEnded {
         program: "sh".into(),
         cwd: "/".into(),
         run_id: None,
+        kill_origin: None,
     }
 }
 

@@ -901,3 +901,116 @@ describe("a start the backend refuses because the repository is not trusted", ()
     }
   });
 });
+
+describe("leave() listener cleanup when options.keep fails", () => {
+  it("unsubscribes the view output listener when options.keep returns null and keeps a stoppable exit-only slot", async () => {
+    const f = fixture({}, createSessionRegistry(), "tab-null", false, {
+      keep: vi.fn(async () => null),
+    });
+    await f.owner.start();
+    f.hooks.output.mockClear();
+    f.owner.dispose();
+    await flush();
+
+    expect(f.transport.detach).toHaveBeenCalledWith("native-a");
+    // Full view subscription was unsubscribed right after detach.
+    expect(f.unsubscribe).toHaveBeenCalledTimes(1);
+    // Subsequent output does not reach the disposed view's hooks.output.
+    f.output("after-detach");
+    expect(f.hooks.output).not.toHaveBeenCalled();
+    // Fallback registry slot stays listed and stoppable until the process exits.
+    expect(get(f.registry)).toHaveLength(1);
+    expect(get(f.registry)[0]?.status).toBe("Still running — its tab was closed");
+
+    f.exit();
+    expect(get(f.registry)).toHaveLength(0);
+    // Exit-only watcher was also unsubscribed on process exit.
+    expect(f.unsubscribe).toHaveBeenCalledTimes(2);
+  });
+
+  it("unsubscribes the view output listener when options.keep throws or adopt throws", async () => {
+    for (const keep of [
+      vi.fn(async () => { throw new Error("cmd_terminal_sessions failed"); }),
+      vi.fn(async () => () => { throw new Error("adopter failed"); }),
+    ]) {
+      const f = fixture({}, createSessionRegistry(), "tab-err", false, { keep });
+      await f.owner.start();
+      f.hooks.output.mockClear();
+      f.owner.dispose();
+      await flush();
+
+      expect(f.transport.detach).toHaveBeenCalledWith("native-a");
+      expect(f.unsubscribe).toHaveBeenCalledTimes(1);
+      f.output("ignored-after-detach");
+      expect(f.hooks.output).not.toHaveBeenCalled();
+      expect(get(f.registry)).toHaveLength(1);
+
+      f.exit();
+      expect(get(f.registry)).toHaveLength(0);
+      expect(f.unsubscribe).toHaveBeenCalledTimes(2);
+    }
+  });
+
+  it("does not accumulate duplicate bus.subscribe listeners across repeated unmounts when options.keep fails", async () => {
+    const registry = createSessionRegistry();
+    const active = new Map<string, PtySessionHandlers>();
+    const subscribe = vi.fn((sessionId: string, h: PtySessionHandlers) => {
+      active.set(sessionId, h);
+      return () => {
+        if (active.get(sessionId) === h) active.delete(sessionId);
+      };
+    });
+    const bus = {
+      prepare: async () => () => {},
+      pendingCount: () => 0,
+      openOutput: () => ({ channel: {}, bind: () => {}, release: () => {} }),
+      subscribe,
+    };
+
+    const hooksList: Array<ReturnType<typeof vi.fn>> = [];
+    for (let i = 0; i < 5; i++) {
+      const output = vi.fn();
+      hooksList.push(output);
+      const owner = createSessionLifecycle({
+        key: `tab-repeat-${i}`,
+        repoPath: "/repo",
+        label: "Shell",
+        registry,
+        bus,
+        keep: async () => null,
+        transport: {
+          spawn: async () => ({ id: `native-r-${i}`, shell: "/bin/sh", cwd: "/repo" }),
+          write: async () => {},
+          resize: async () => {},
+          kill: async () => {},
+          detach: async () => true,
+        },
+        hooks: { state: vi.fn(), started: vi.fn(), output, exit: vi.fn(), reset: vi.fn(), warning: vi.fn() },
+      });
+      await owner.start();
+      owner.dispose();
+      await flush();
+    }
+
+    // Only one lightweight exit-only watcher per live detached session; no output reaches disposed views.
+    expect(active.size).toBe(5);
+    for (let i = 0; i < 5; i++) {
+      active.get(`native-r-${i}`)?.onOutput(new TextEncoder().encode("post-detach"));
+      expect(hooksList[i]).not.toHaveBeenCalled();
+    }
+    // Exiting all five sessions tears down every watcher and releases every slot.
+    for (let i = 0; i < 5; i++) {
+      active.get(`native-r-${i}`)?.onExit({
+        id: `native-r-${i}`,
+        exit_code: 0,
+        signal: "",
+        error: null,
+        reaped: true,
+        ended_by_gitpulse: false,
+      });
+    }
+    expect(active.size).toBe(0);
+    expect(get(registry)).toHaveLength(0);
+  });
+});
+
