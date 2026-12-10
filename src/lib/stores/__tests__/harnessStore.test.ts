@@ -1092,6 +1092,31 @@ describe("AI endpoint consent, shared and stale", () => {
     expect(Array.from(long)).toHaveLength(121);
     expect(long.endsWith("…")).toBe(true);
   });
+
+  it("catchUp omits force by default and forwards force=true on manual refresh", async () => {
+    const calls: Array<{ repoPath: unknown; force: unknown }> = [];
+    const store = createHarnessStore({
+      invoke: (async (cmd: string, args?: Record<string, unknown>) => {
+        if (cmd === "cmd_catch_up") {
+          calls.push({ repoPath: args?.repoPath, force: args?.force });
+          return caughtUp();
+        }
+        if (cmd === "cmd_ledger_status") {
+          return recording(String(args?.repoPath ?? ""));
+        }
+        if (cmd === "cmd_ledger_tail") return [];
+        throw new Error(`unexpected ${cmd}`);
+      }) as <T>(cmd: string, args?: Record<string, unknown>) => Promise<T>,
+    });
+
+    await store.catchUp("/repos/alpha");
+    await store.catchUp("/repos/alpha", { force: true });
+
+    expect(calls).toEqual([
+      { repoPath: "/repos/alpha", force: undefined },
+      { repoPath: "/repos/alpha", force: true },
+    ]);
+  });
 });
 
 describe("governance summary and centralized grant polling", () => {

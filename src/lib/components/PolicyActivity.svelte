@@ -1,5 +1,6 @@
 <script lang="ts">
   import { untrack } from "svelte";
+  import { beginGeneration } from "../async/guard";
   import { validateCapabilityGrantForm } from "../mavi/approvalGuard";
   import {
     deriveGovernanceSummary,
@@ -56,17 +57,8 @@
   let adopting = $state(false);
   let adoptError = $state<string | null>(null);
   let refreshingActivity = $state(false);
-
-  async function refreshActivity() {
-    const repo = $currentRepoPath;
-    if (!repo || refreshingActivity) return;
-    refreshingActivity = true;
-    try {
-      await harnessStore.catchUp(repo, { force: true });
-    } finally {
-      refreshingActivity = false;
-    }
-  }
+  let activityRefreshError = $state<string | null>(null);
+  const activityRefreshRequests = beginGeneration();
 
   let harnessError = $derived($harnessStore.error);
   // Newest first: the question the journal answers is "what just happened".
@@ -95,6 +87,48 @@
       adopting = false;
     }
   }
+
+  /**
+   * Runs a forced catch-up pass on demand so recent agent turns appear in the
+   * journal without waiting for the 60-second coalescing interval.
+   */
+  async function refreshActivity() {
+    const repo = $currentRepoPath;
+    if (!repo || refreshingActivity) return;
+    const generation = activityRefreshRequests.next();
+    refreshingActivity = true;
+    activityRefreshError = null;
+    try {
+      const summary = await harnessStore.catchUp(repo, { force: true });
+      if (!activityRefreshRequests.isCurrent(generation) || $currentRepoPath !== repo) return;
+      const errorText = summary?.error || (summary === null ? $harnessStore.catchUp?.error : "");
+      if (errorText) {
+        activityRefreshError = describeFailureText(
+          { verb: "refresh", object: "the activity journal" },
+          redactDiagnosticText(errorText),
+        );
+      }
+    } catch (error: unknown) {
+      if (!activityRefreshRequests.isCurrent(generation) || $currentRepoPath !== repo) return;
+      activityRefreshError = describeFailureText(
+        { verb: "refresh", object: "the activity journal" },
+        redactDiagnosticText(formatError(error)),
+      );
+    } finally {
+      if (activityRefreshRequests.isCurrent(generation)) {
+        refreshingActivity = false;
+      }
+    }
+  }
+
+  $effect(() => {
+    void $currentRepoPath;
+    untrack(() => {
+      activityRefreshRequests.next();
+      refreshingActivity = false;
+      activityRefreshError = null;
+    });
+  });
 
   /**
    * The harness's grant ledger, projected from `harnessStore.ts` so the app
@@ -733,6 +767,11 @@
             {/if}
           </div>
         </div>
+        {#if activityRefreshError}
+          <div class="gp-notice" data-tone="danger" role="alert" data-testid="policy-activity-refresh-error">
+            {activityRefreshError}
+          </div>
+        {/if}
         <div class="grid gap-2 @2xl:grid-cols-2" aria-label="Activity history status">
           {#each activityHistory as status, i (`${status.label}#${i}`)}
             <div class="gp-notice" data-tone={NOTICE_TONE[status.tone]} role="status">

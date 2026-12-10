@@ -1125,15 +1125,18 @@ pub fn build_fts5_or_fallback_query(raw: &str) -> Option<String> {
     }
 }
 
-/// Helper opening an existing or fresh FTS5 store for `repo_path`, syncing
-/// recent ledger, saved terminal transcript, and turn-checkpoint entries,
-/// and executing `query`.
+/// Helper opening an existing or fresh FTS5 store for `repo_path`, running a
+/// bounded, fresh coalesced catch-up pass when the repository is trusted,
+/// syncing recent ledger, saved terminal transcript, and turn-checkpoint
+/// entries, and executing `query`.
 pub fn search_repo_provenance(
     repo_path: &str,
     query: &str,
     limit: usize,
 ) -> Result<Vec<TranscriptFtsHit>, String> {
-    let _ = crate::ingest::catch_up_coalesced_fresh(repo_path);
+    if crate::repository_trust::require(Path::new(repo_path)).is_ok() {
+        let _ = crate::ingest::catch_up_coalesced_fresh(repo_path);
+    }
     let db = fts_db_path(repo_path);
     let mut store = TranscriptFtsStore::open(&db)?;
     let _ = store.sync_repo_sources(repo_path);
@@ -2087,6 +2090,93 @@ mod tests {
         assert!(
             cursor_hits.iter().any(|h| h.session_id == "fts-cursor-1"),
             "expected Cursor hit in {cursor_hits:?}"
+        );
+    }
+
+    fn write_claude_transcript(
+        dir: &std::path::Path,
+        repo: &str,
+        session: &str,
+        ts: &str,
+        file: &str,
+    ) {
+        let slug = dir.join("project-slug");
+        std::fs::create_dir_all(&slug).unwrap();
+        let line = serde_json::json!({
+            "type": "assistant",
+            "sessionId": session,
+            "timestamp": ts,
+            "version": "2.1.241",
+            "cwd": repo,
+            "gitBranch": "main",
+            "message": { "content": [
+                { "type": "tool_use", "name": "Edit", "input": { "file_path": file } }
+            ]}
+        })
+        .to_string();
+        std::fs::write(slug.join(format!("{session}.jsonl")), line + "\n").unwrap();
+    }
+
+    #[test]
+    fn search_repo_provenance_runs_catch_up_for_trusted_repo_and_indexes_transcripts() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = dir.path().canonicalize().unwrap();
+        let repo_str = repo.to_string_lossy().into_owned();
+        crate::test_support::git_in(&repo, &["init", "-b", "main"]);
+        std::fs::write(repo.join("seed.txt"), "seed\n").unwrap();
+        crate::test_support::git_in(&repo, &["add", "seed.txt"]);
+        crate::test_support::git_in(&repo, &["commit", "-m", "seed"]);
+        crate::test_support::trust_repo(&repo);
+
+        let corpus = tempfile::tempdir().unwrap();
+        let edited_file = repo.join("src/oauth_refresh.rs");
+        write_claude_transcript(
+            corpus.path(),
+            &repo_str,
+            "sess-search-catchup",
+            "2026-12-01T10:00:00Z",
+            edited_file.to_str().unwrap(),
+        );
+
+        let hits = crate::ingest::test_transcript_root::with(corpus.path(), || {
+            search_repo_provenance(&repo_str, "oauth_refresh.rs", 10)
+        })
+        .unwrap();
+        assert!(
+            hits.iter().any(|h| h.session_id == "sess-search-catchup"),
+            "expected search-time catch-up to ingest transcript, got {hits:?}"
+        );
+    }
+
+    #[test]
+    fn search_repo_provenance_skips_catch_up_for_untrusted_repo() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = dir.path().canonicalize().unwrap();
+        let repo_str = repo.to_string_lossy().into_owned();
+        crate::test_support::git_in(&repo, &["init", "-b", "main"]);
+        std::fs::write(repo.join("seed.txt"), "seed\n").unwrap();
+        crate::test_support::git_in(&repo, &["add", "seed.txt"]);
+        crate::test_support::git_in(&repo, &["commit", "-m", "seed"]);
+        crate::test_support::name_a_program(&repo);
+        let _ = crate::repository_trust::revoke(&repo_str);
+
+        let corpus = tempfile::tempdir().unwrap();
+        let edited_file = repo.join("src/untrusted_secret.rs");
+        write_claude_transcript(
+            corpus.path(),
+            &repo_str,
+            "sess-untrusted",
+            "2026-12-01T10:05:00Z",
+            edited_file.to_str().unwrap(),
+        );
+
+        let hits = crate::ingest::test_transcript_root::with(corpus.path(), || {
+            search_repo_provenance(&repo_str, "untrusted_secret.rs", 10)
+        })
+        .unwrap();
+        assert!(
+            hits.is_empty(),
+            "untrusted repo must not trigger catch-up during search, got {hits:?}"
         );
     }
 }

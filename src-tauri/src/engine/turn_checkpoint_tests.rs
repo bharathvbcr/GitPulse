@@ -1704,3 +1704,48 @@ fn restore_turn_checkpoint_files_restores_only_selected_paths_and_validates_boun
     );
     assert!(!root.join("src/added_later.txt").exists());
 }
+
+#[test]
+fn turn_end_triggers_catch_up_only_for_trusted_repos() {
+    let dir = init();
+    let root = std::fs::canonicalize(dir.path()).unwrap();
+    let root_str = root.to_string_lossy().into_owned();
+    crate::test_support::trust_repo(&root);
+
+    let mut triggered = Vec::new();
+    // TurnStart never triggers catch-up.
+    assert!(!maybe_trigger_turn_end_catch_up_with(
+        TurnEvent::TurnStart,
+        &root_str,
+        |path| {
+            triggered.push(path.to_string());
+            true
+        }
+    ));
+    assert!(triggered.is_empty());
+
+    // TurnEnd triggers catch-up for a trusted repo.
+    assert!(maybe_trigger_turn_end_catch_up_with(
+        TurnEvent::TurnEnd,
+        &root_str,
+        |path| {
+            triggered.push(path.to_string());
+            true
+        }
+    ));
+    assert_eq!(triggered, vec![root_str.clone()]);
+
+    // Untrusted repo never triggers catch-up even on TurnEnd.
+    crate::test_support::name_a_program(&root);
+    let _ = crate::repository_trust::revoke(&root_str);
+    triggered.clear();
+    assert!(!maybe_trigger_turn_end_catch_up_with(
+        TurnEvent::TurnEnd,
+        &root_str,
+        |path| {
+            triggered.push(path.to_string());
+            true
+        }
+    ));
+    assert!(triggered.is_empty());
+}

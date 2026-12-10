@@ -62,4 +62,12 @@ describe("InsightsSearchInspector", () => {
     expect(source).toContain('data-testid="mcp-inspector-error-detail"');
     expect(source).toContain("{entry.error}");
   });
+
+  it("renders a manual Refresh button on the FTS5 tab that runs forced catch-up", () => {
+    const { body } = render(InsightsSearchInspector, { props: { initialTab: "fts" } });
+    expect(body).toContain('data-testid="fts-refresh-btn"');
+    expect(body).toContain("Refresh");
+    expect(source).toContain("harnessStore.catchUp(repo, { force: true })");
+    expect(source).toContain('ftsRefreshing ? "Refreshing…" : "Refresh"');
+  });
 });

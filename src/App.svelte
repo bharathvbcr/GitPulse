@@ -1934,13 +1934,27 @@
   // same tick as every $harnessStore subscriber — the shape that becomes
   // effect_update_depth_exceeded once any of those writes repoStore. Only a
   // genuine path change, or trust arriving for it, may switch.
+  const CATCH_UP_INTERVAL_MS = 60_000;
+
   $effect(() => {
     const path = $currentRepoPath;
     if (trustRequired) return;
+    let disposeTimer: (() => void) | null = null;
     untrack(() => {
       harnessStore.activateRepository(path);
-      if (path) void harnessStore.catchUp(path);
+      if (path) {
+        void harnessStore.catchUp(path);
+        // Foreground-only adaptive catch-up: pauses when hidden/minimized,
+        // stretches under event-loop lag, and fires at most once on return to
+        // the foreground (coalesced by the backend gate's 60s interval).
+        disposeTimer = createAdaptiveTimer(() => {
+          void harnessStore.catchUp(path);
+        }, CATCH_UP_INTERVAL_MS);
+      }
     });
+    return () => {
+      disposeTimer?.();
+    };
   });
 
   $effect(() => {

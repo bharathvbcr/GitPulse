@@ -185,12 +185,20 @@
     ftsRefreshing = true;
     ftsError = null;
     try {
-      await harnessStore.catchUp(repo, { force: true });
+      const summary = await harnessStore.catchUp(repo, { force: true });
+      if ($currentRepoPath !== repo) return;
+      const errorText = summary?.error || (summary === null ? $harnessStore.catchUp?.error : "");
       const trimmed = query.trim();
       if (trimmed) {
         await runFtsSearch(trimmed);
       }
+      // Report a catch-up that ran but failed after the search, which resets
+      // `ftsError` itself.
+      if (errorText) {
+        ftsError = errorText;
+      }
     } catch (err) {
+      if ($currentRepoPath !== repo) return;
       ftsError = formatError(err);
     } finally {
       ftsRefreshing = false;
@@ -368,7 +376,7 @@
         class="gp-btn"
         data-variant="primary"
         data-size="sm"
-        disabled={ftsLoading || !canSearch}
+        disabled={ftsLoading || ftsRefreshing || !canSearch}
         data-testid="fts-search-btn"
       >
         <Search size={11} />

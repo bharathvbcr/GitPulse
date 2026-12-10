@@ -266,4 +266,13 @@ describe("PolicyActivity journal", () => {
     expect(source).toContain("copyText(lines.join(");
     expect(source).toContain("harnessStore.clearActions()");
   });
+
+  it("exposes a manual Refresh control that runs forced catch-up with loading and error states", () => {
+    const { body } = render(PolicyActivity, { props: { open: true } });
+    expect(body).toContain('data-testid="policy-activity-refresh"');
+    expect(body).toContain("Refresh");
+    expect(source).toContain("harnessStore.catchUp(repo, { force: true })");
+    expect(source).toContain('refreshingActivity ? "Refreshing…" : "Refresh"');
+    expect(source).toContain('data-testid="policy-activity-refresh-error"');
+  });
 });
