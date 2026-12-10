@@ -7,6 +7,8 @@
 //! Windows uses `HKCU\Software\Microsoft\Windows\CurrentVersion\Run\Waylode`,
 //! and Linux uses `~/.config/autostart/Waylode.desktop`.
 
+#[cfg(any(target_os = "macos", test))]
+use crate::ipc_error::CommandError;
 use std::path::Path;
 #[cfg(not(target_os = "windows"))]
 use std::path::PathBuf;
@@ -157,6 +159,210 @@ pub fn inspect(plist: &Path, current: &Path) -> Result<Registration, String> {
         });
     }
     Ok(classify(Some(&text), current))
+}
+
+/// Descriptor for a Waylode-managed per-user macOS LaunchAgent (`StartInterval` 60,
+/// `RunAtLoad`, `ProcessType = Background`).
+#[cfg_attr(not(any(target_os = "macos", test)), allow(dead_code))]
+pub(crate) struct ManagedAgentSpec {
+    pub label: &'static str,
+    /// Accepted ownership marker comments; the first entry is written by [`render_plist`].
+    pub owner_markers: &'static [&'static str],
+    pub cli_arg: &'static str,
+    pub reject_translocated: bool,
+    pub bundle_required_error: &'static str,
+    pub not_bounded_regular_file_error: &'static str,
+    pub not_owned_error: &'static str,
+    pub foreign_service_error: &'static str,
+    pub bootout_failed_error: &'static str,
+    pub bootstrap_failed_error: &'static str,
+    pub changed_during_removal_error: &'static str,
+}
+
+/// Validates that `path` points to a regular executable inside an installed macOS `.app`
+/// bundle (optionally rejecting Gatekeeper App Translocation paths).
+#[cfg(any(target_os = "macos", test))]
+pub(crate) fn validate_app_executable<'a>(
+    path: &'a Path,
+    spec: &ManagedAgentSpec,
+) -> Result<&'a str, CommandError> {
+    let text = path.to_str().ok_or("Application path is not UTF-8")?;
+    if !path.is_absolute()
+        || text.len() > 4096
+        || text.chars().any(char::is_control)
+        || (spec.reject_translocated && is_translocated(path))
+        || !path.parent().is_some_and(|p| p.ends_with("Contents/MacOS"))
+        || !path
+            .parent()
+            .and_then(Path::parent)
+            .and_then(Path::parent)
+            .is_some_and(|p| p.extension().is_some_and(|e| e == "app"))
+    {
+        return Err(spec.bundle_required_error.into());
+    }
+    crate::storage::hygiene::tree::no_symlinks(path)?;
+    if !std::fs::metadata(path)
+        .map_err(|e| e.to_string())?
+        .is_file()
+    {
+        return Err("Application executable is not a regular file".into());
+    }
+    Ok(text)
+}
+
+/// Builds the `launchd` property list XML for a managed LaunchAgent described by `spec`.
+pub(crate) fn render_plist(executable: &str, spec: &ManagedAgentSpec) -> String {
+    let owner = spec.owner_markers.first().copied().unwrap_or("");
+    let escaped = executable
+        .replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+        .replace('"', "&quot;")
+        .replace('\'', "&apos;");
+    format!(
+        "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n\
+         {owner}\n\
+         <plist version=\"1.0\"><dict>\n\
+         <key>Label</key><string>{label}</string>\n\
+         <key>ProgramArguments</key><array><string>{escaped}</string><string>{cli_arg}</string></array>\n\
+         <key>StartInterval</key><integer>60</integer>\n\
+         <key>RunAtLoad</key><true/>\n\
+         <key>ProcessType</key><string>Background</string>\n\
+         </dict></plist>\n",
+        label = spec.label,
+        cli_arg = spec.cli_arg,
+    )
+}
+
+/// Returns `Ok(false)` if `path` does not exist, `Ok(true)` if it is a bounded regular file
+/// without symlinks bearing one of `spec.owner_markers` and `<string>{label}</string>`, or
+/// an error if it is foreign, oversized, or symlinked.
+#[cfg(any(target_os = "macos", test))]
+pub(crate) fn is_owned_plist(
+    path: &Path,
+    label: &str,
+    spec: &ManagedAgentSpec,
+) -> Result<bool, CommandError> {
+    match std::fs::symlink_metadata(path) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(e) => Err(e.to_string().into()),
+        Ok(meta) => {
+            if !meta.is_file() || meta.len() > MAX_PLIST {
+                return Err(spec.not_bounded_regular_file_error.into());
+            }
+            crate::storage::hygiene::tree::no_symlinks(path)?;
+            use std::io::Read;
+            let mut text = String::new();
+            std::fs::File::open(path)
+                .map_err(|e| e.to_string())?
+                .take(MAX_PLIST + 1)
+                .read_to_string(&mut text)
+                .map_err(|e| e.to_string())?;
+            let has_owner = spec
+                .owner_markers
+                .iter()
+                .any(|marker| text.contains(marker));
+            if text.len() as u64 > MAX_PLIST
+                || !has_owner
+                || !text.contains(&format!("<string>{label}</string>"))
+            {
+                return Err(spec.not_owned_error.into());
+            }
+            Ok(true)
+        }
+    }
+}
+
+/// Resolves `~/Library/LaunchAgents/{label}.plist`, verifying that `$HOME` is absolute
+/// and contains no symlinks.
+#[cfg(target_os = "macos")]
+pub(crate) fn plist_location(label: &str) -> Result<PathBuf, CommandError> {
+    let home = std::env::var_os("HOME").ok_or("Home directory unavailable")?;
+    let home = PathBuf::from(home);
+    if !home.is_absolute() {
+        return Err("Home directory must be absolute".into());
+    }
+    crate::storage::hygiene::tree::no_symlinks(&home)?;
+    Ok(home
+        .join("Library/LaunchAgents")
+        .join(format!("{label}.plist")))
+}
+
+/// Runs `/bin/launchctl` with a 5-second timeout. Returns `Ok(false)` when `print`
+/// reports `"Could not find service"`, and surfaces all other failures as errors.
+#[cfg(target_os = "macos")]
+pub(crate) fn run_launchctl(args: &[&str]) -> Result<bool, CommandError> {
+    let output = crate::engine::process::capture_command(
+        "/bin/launchctl",
+        args,
+        None,
+        std::time::Duration::from_secs(5),
+        &[],
+    )?;
+    if output.success {
+        return Ok(true);
+    }
+    // launchctl identifies an absent service explicitly. Other failures
+    // (permissions, invalid GUI domain, timeout) remain errors.
+    if args.first() == Some(&"print") && output.stderr_text().contains("Could not find service") {
+        return Ok(false);
+    }
+    Err(format!(
+        "launchctl failed: {}",
+        output.stderr_text().chars().take(1024).collect::<String>()
+    )
+    .into())
+}
+
+/// Installs/reloads (`document = Some(...)`) or unloads/removes (`document = None`) a
+/// managed LaunchAgent at `path`, preserving foreign files/services and rejecting symlinks.
+#[cfg(any(target_os = "macos", test))]
+pub(crate) fn configure_managed_agent_at(
+    path: &Path,
+    document: Option<&str>,
+    domain: &str,
+    spec: &ManagedAgentSpec,
+    mut launch: impl FnMut(&[&str]) -> Result<bool, CommandError>,
+) -> Result<(), CommandError> {
+    let exists = is_owned_plist(path, spec.label, spec)?;
+    if !exists && document.is_none() {
+        return Ok(());
+    }
+    let parent = path.parent().ok_or("Missing LaunchAgent directory")?;
+    for ancestor in parent.ancestors() {
+        if ancestor.try_exists().map_err(|e| e.to_string())? {
+            crate::storage::hygiene::tree::no_symlinks(ancestor)?;
+            break;
+        }
+    }
+    std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+    crate::storage::hygiene::tree::no_symlinks(parent)?;
+
+    let target = format!("{domain}/{}", spec.label);
+    if launch(&["print", &target])? {
+        if !exists {
+            return Err(spec.foreign_service_error.into());
+        }
+        if !launch(&["bootout", &target])? {
+            return Err(spec.bootout_failed_error.into());
+        }
+    }
+    if let Some(document) = document {
+        devmap_query::write_atomic(path, document.as_bytes()).map_err(|e| e.to_string())?;
+        if !launch(&[
+            "bootstrap",
+            domain,
+            path.to_str().ok_or("Invalid LaunchAgent path")?,
+        ])? {
+            return Err(spec.bootstrap_failed_error.into());
+        }
+    } else {
+        if !is_owned_plist(path, spec.label, spec)? {
+            return Err(spec.changed_during_removal_error.into());
+        }
+        std::fs::remove_file(path).map_err(|e| e.to_string())?;
+    }
+    Ok(())
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1391,6 +1597,194 @@ mod tests {
                 disabled,
                 "{stdout:?}"
             );
+        }
+    }
+
+    const TEST_SPEC_STRICT: ManagedAgentSpec = ManagedAgentSpec {
+        label: "dev.vbcr.waylode.test",
+        owner_markers: &["<!-- Waylode test v1 -->"],
+        cli_arg: "--test-agent",
+        reject_translocated: true,
+        bundle_required_error: "strict bundle required",
+        not_bounded_regular_file_error: "not a bounded regular file",
+        not_owned_error: "not owned",
+        foreign_service_error: "foreign service detected",
+        bootout_failed_error: "bootout failed",
+        bootstrap_failed_error: "bootstrap failed",
+        changed_during_removal_error: "changed during removal",
+    };
+
+    const TEST_SPEC_MULTI_OWNER: ManagedAgentSpec = ManagedAgentSpec {
+        label: "dev.vbcr.waylode.multi",
+        owner_markers: &["<!-- Waylode multi v1 -->", "<!-- GitPulse multi v1 -->"],
+        cli_arg: "--multi-agent",
+        reject_translocated: false,
+        bundle_required_error: "multi bundle required",
+        not_bounded_regular_file_error: "not a bounded regular file",
+        not_owned_error: "not owned",
+        foreign_service_error: "foreign service detected",
+        bootout_failed_error: "bootout failed",
+        bootstrap_failed_error: "bootstrap failed",
+        changed_during_removal_error: "changed during removal",
+    };
+
+    #[test]
+    fn validate_app_executable_respects_reject_translocated_flag() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = crate::engine::process::canonicalize_plain(dir.path()).unwrap();
+
+        let regular_exe = root.join("Waylode.app/Contents/MacOS/waylode");
+        std::fs::create_dir_all(regular_exe.parent().unwrap()).unwrap();
+        std::fs::write(&regular_exe, b"bin").unwrap();
+        assert_eq!(
+            validate_app_executable(&regular_exe, &TEST_SPEC_STRICT).unwrap(),
+            regular_exe.to_str().unwrap()
+        );
+        assert_eq!(
+            validate_app_executable(&regular_exe, &TEST_SPEC_MULTI_OWNER).unwrap(),
+            regular_exe.to_str().unwrap()
+        );
+
+        let translocated_exe =
+            root.join("AppTranslocation/ABC/d/Waylode.app/Contents/MacOS/waylode");
+        std::fs::create_dir_all(translocated_exe.parent().unwrap()).unwrap();
+        std::fs::write(&translocated_exe, b"bin").unwrap();
+        assert_eq!(
+            validate_app_executable(&translocated_exe, &TEST_SPEC_STRICT)
+                .unwrap_err()
+                .message(),
+            "strict bundle required"
+        );
+        assert_eq!(
+            validate_app_executable(&translocated_exe, &TEST_SPEC_MULTI_OWNER).unwrap(),
+            translocated_exe.to_str().unwrap()
+        );
+
+        let non_bundle = root.join("waylode");
+        std::fs::write(&non_bundle, b"bin").unwrap();
+        assert_eq!(
+            validate_app_executable(&non_bundle, &TEST_SPEC_MULTI_OWNER)
+                .unwrap_err()
+                .message(),
+            "multi bundle required"
+        );
+    }
+
+    #[test]
+    fn is_owned_plist_supports_multiple_markers_and_enforces_16kib_bound() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = crate::engine::process::canonicalize_plain(dir.path()).unwrap();
+
+        let absent = root.join("absent.plist");
+        assert!(
+            !is_owned_plist(&absent, TEST_SPEC_MULTI_OWNER.label, &TEST_SPEC_MULTI_OWNER).unwrap()
+        );
+
+        let current = root.join("current.plist");
+        let doc = render_plist(
+            "/Applications/Waylode.app/Contents/MacOS/waylode",
+            &TEST_SPEC_MULTI_OWNER,
+        );
+        std::fs::write(&current, &doc).unwrap();
+        assert!(is_owned_plist(
+            &current,
+            TEST_SPEC_MULTI_OWNER.label,
+            &TEST_SPEC_MULTI_OWNER
+        )
+        .unwrap());
+
+        let legacy = root.join("legacy.plist");
+        let legacy_doc = doc
+            .replace(
+                TEST_SPEC_MULTI_OWNER.owner_markers[0],
+                TEST_SPEC_MULTI_OWNER.owner_markers[1],
+            )
+            .replace(TEST_SPEC_MULTI_OWNER.label, "com.gitpulse.legacy");
+        std::fs::write(&legacy, &legacy_doc).unwrap();
+        assert!(is_owned_plist(&legacy, "com.gitpulse.legacy", &TEST_SPEC_MULTI_OWNER).unwrap());
+        assert_eq!(
+            is_owned_plist(&legacy, TEST_SPEC_MULTI_OWNER.label, &TEST_SPEC_MULTI_OWNER)
+                .unwrap_err()
+                .message(),
+            "not owned"
+        );
+
+        // Exact 16 KiB owned plist is accepted; 16 KiB + 1 byte is rejected.
+        let exact_limit = root.join("exact.plist");
+        let padding = " ".repeat(MAX_PLIST as usize - doc.len());
+        std::fs::write(&exact_limit, format!("{doc}{padding}")).unwrap();
+        assert_eq!(std::fs::metadata(&exact_limit).unwrap().len(), MAX_PLIST);
+        assert!(is_owned_plist(
+            &exact_limit,
+            TEST_SPEC_MULTI_OWNER.label,
+            &TEST_SPEC_MULTI_OWNER
+        )
+        .unwrap());
+
+        let oversized = root.join("oversized.plist");
+        std::fs::write(&oversized, format!("{doc}{padding} ")).unwrap();
+        assert_eq!(std::fs::metadata(&oversized).unwrap().len(), MAX_PLIST + 1);
+        assert_eq!(
+            is_owned_plist(
+                &oversized,
+                TEST_SPEC_MULTI_OWNER.label,
+                &TEST_SPEC_MULTI_OWNER
+            )
+            .unwrap_err()
+            .message(),
+            "not a bounded regular file"
+        );
+    }
+
+    #[test]
+    fn configure_managed_agent_at_guards_foreign_services_and_symlinks() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = crate::engine::process::canonicalize_plain(dir.path()).unwrap();
+        let doc = render_plist(
+            "/Applications/Waylode.app/Contents/MacOS/waylode",
+            &TEST_SPEC_STRICT,
+        );
+
+        // Loaded foreign service with no owned file on disk must be preserved without writing.
+        let path = root.join("LaunchAgents/test.plist");
+        let err =
+            configure_managed_agent_at(&path, Some(&doc), "gui/1", &TEST_SPEC_STRICT, |args| {
+                assert_eq!(args[0], "print");
+                Ok(true)
+            })
+            .unwrap_err();
+        assert_eq!(err.message(), "foreign service detected");
+        assert!(!path.exists());
+
+        #[cfg(unix)]
+        {
+            // Symlinked plist path is rejected before launchctl is invoked.
+            let target = root.join("target.plist");
+            std::fs::write(&target, &doc).unwrap();
+            let link_plist = root.join("link.plist");
+            std::os::unix::fs::symlink(&target, &link_plist).unwrap();
+            assert_eq!(
+                is_owned_plist(&link_plist, TEST_SPEC_STRICT.label, &TEST_SPEC_STRICT)
+                    .unwrap_err()
+                    .message(),
+                "not a bounded regular file"
+            );
+
+            // Symlinked parent ancestor is rejected before creating directories or invoking launchctl.
+            let real_dir = root.join("real_agents");
+            std::fs::create_dir_all(&real_dir).unwrap();
+            let link_dir = root.join("link_agents");
+            std::os::unix::fs::symlink(&real_dir, &link_dir).unwrap();
+            let nested = link_dir.join("sub/test.plist");
+            assert!(configure_managed_agent_at(
+                &nested,
+                Some(&doc),
+                "gui/1",
+                &TEST_SPEC_STRICT,
+                |_| { panic!("symlink ancestor must fail before launchctl") }
+            )
+            .is_err());
+            assert!(!real_dir.join("sub").exists());
         }
     }
 }
