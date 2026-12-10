@@ -16,6 +16,8 @@ export interface CoverageFamilyStatus {
   tool_ready: boolean;
   tool_detail: string;
   duration_hint: string;
+  discovered_threshold?: number;
+  discovered_threshold_source?: string;
 }
 
 export interface CoverageArtifact {
@@ -98,4 +100,8 @@ export interface CoverageReport {
   go_modules?: string[];
   /** Whether a bound cut the module search short; a partial list means partial coverage. */
   go_modules_partial?: boolean;
+  /** Repository-level line-coverage floor discovered from local config files. */
+  discovered_threshold?: number;
+  /** Repository-relative path of the config file that supplied `discovered_threshold`. */
+  discovered_threshold_source?: string;
 }

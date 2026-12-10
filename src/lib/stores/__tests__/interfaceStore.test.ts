@@ -487,6 +487,23 @@ describe("interfaceStore", () => {
     expect(get(interfaceStore).autoRunCoverage).toBe(false);
   });
 
+  it("stores, clamps, and resets workspace and per-repository coverage thresholds", () => {
+    expect(get(interfaceStore).coverageDefaultThresholds).toEqual({ pass: 80, warn: 50 });
+    expect(get(interfaceStore).coverageRepoThresholds).toEqual({});
+
+    interfaceStore.setCoverageDefaultThresholds({ pass: 110, warn: -5 });
+    expect(get(interfaceStore).coverageDefaultThresholds).toEqual({ pass: 100, warn: 0 });
+
+    interfaceStore.setCoverageRepoThreshold("/Users/dev/GitPulse/", { pass: 92, warn: 98 });
+    expect(get(interfaceStore).coverageRepoThresholds["/Users/dev/GitPulse"]).toEqual({
+      pass: 92,
+      warn: 92,
+    });
+
+    interfaceStore.setCoverageRepoThreshold("/users/dev/gitpulse", null);
+    expect(get(interfaceStore).coverageRepoThresholds).toEqual({});
+  });
+
   it("refuses to opt a user in from a corrupt stored value", async () => {
     // Anything other than an explicit `true` leaves it off: a partially
     // written blob must not start test suites on the next launch. Prefs are

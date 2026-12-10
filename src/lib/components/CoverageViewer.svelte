@@ -37,10 +37,12 @@
     X,
     Bug,
     TriangleAlert,
+    Target,
   } from "@lucide/svelte";
   import { createAsyncGuard, type AsyncGuard } from "../async/guard";
   import { formatError, isMissingFileError } from "../ui/formatError";
   import { describeFailure, type FailureCopy } from "../ui/copy/describeFailure";
+  import { LAYERS } from "../ui/layers";
   import { shortcutTextLabel } from "../ui/platformCopy";
   import { hostPlatform } from "../stores/platformStore";
   import { diagnostics } from "../diagnostics/diagnostics";
@@ -51,6 +53,14 @@
     coverageHitClass,
     formatCoveragePercent,
   } from "../coverage/format";
+  import {
+    findRepoThresholdOverride,
+    formatThresholdPercent,
+    resolveCoverageReportThresholds,
+    resolveFamilyThreshold,
+    resolveFileThreshold,
+    resolveOverallThreshold,
+  } from "../coverage/thresholds";
   import { buildHitMap, fetchFileCoverage, hitBadgeClass } from "../coverage/fileCoverage";
   import {
     buildCoverageIssueDraft,
@@ -135,8 +145,123 @@
   $effect(() => {
     void artifactsRepo;
     artifactsExpanded = false;
+    thresholdPopoverOpen = false;
   });
-  const visibleFiles = $derived.by(() => filterCoverageFiles(report?.files ?? [], fileQuery, languageFilter, coverageFilter, fileSort));
+
+  // Reactive threshold resolution: updates immediately when overrides or workspace defaults change without a rescan.
+  const thresholdPrefs = $derived({
+    coverageDefaultThresholds: $interfaceStore.coverageDefaultThresholds,
+    coverageRepoThresholds: $interfaceStore.coverageRepoThresholds,
+  });
+  const activeRepoOverride = $derived(
+    findRepoThresholdOverride($repoStore.currentPath, $interfaceStore.coverageRepoThresholds),
+  );
+  const overallThreshold = $derived(
+    resolveOverallThreshold(report, $repoStore.currentPath, thresholdPrefs),
+  );
+  const resolvedThresholds = $derived(
+    resolveCoverageReportThresholds(report, $repoStore.currentPath, thresholdPrefs),
+  );
+  const discoveredFamilySummary = $derived.by(() => {
+    if (!report || activeRepoOverride) return [];
+    const seen = new Set<string>();
+    const items: Array<{ label: string; pass: number; source: string }> = [];
+    for (const fam of report.families) {
+      if (typeof fam.discovered_threshold !== "number" || !Number.isFinite(fam.discovered_threshold)) continue;
+      if (seen.has(fam.family)) continue;
+      seen.add(fam.family);
+      const label = fam.languages[0] ?? fam.family;
+      items.push({
+        label,
+        pass: fam.discovered_threshold,
+        source: fam.discovered_threshold_source ?? "discovered config",
+      });
+    }
+    return items;
+  });
+  const targetBadgeText = $derived.by(() => {
+    if (activeRepoOverride) {
+      return `Target: ${formatThresholdPercent(activeRepoOverride.pass)} (override)`;
+    }
+    if (discoveredFamilySummary.length > 1) {
+      return `Target: ${discoveredFamilySummary.map((item) => `${formatThresholdPercent(item.pass)} ${item.label}`).join(" · ")}`;
+    }
+    if (discoveredFamilySummary.length === 1) {
+      return `Target: ${formatThresholdPercent(discoveredFamilySummary[0].pass)}`;
+    }
+    return `Target: ${formatThresholdPercent(overallThreshold.pass)}`;
+  });
+  const targetBadgeTitle = $derived.by(() => {
+    if (activeRepoOverride) {
+      return `Repository override: ${formatThresholdPercent(activeRepoOverride.pass)} pass / ${formatThresholdPercent(activeRepoOverride.warn)} warn. Click to edit or reset.`;
+    }
+    if (discoveredFamilySummary.length > 0) {
+      const lines = discoveredFamilySummary.map(
+        (item) => `${item.label}: ${formatThresholdPercent(item.pass)} (${item.source})`,
+      );
+      return `${lines.join(" · ")}. Click to override for this repository.`;
+    }
+    return `${overallThreshold.sourceLabel}: ${formatThresholdPercent(overallThreshold.pass)} pass / ${formatThresholdPercent(overallThreshold.warn)} warn. Click to override for this repository.`;
+  });
+  const belowTargetLabel = $derived.by(() => {
+    if (languageFilter) {
+      const langTarget = resolveFamilyThreshold(report, languageFilter, $repoStore.currentPath, thresholdPrefs);
+      return `Below target (${formatThresholdPercent(langTarget.pass)})`;
+    }
+    if (activeRepoOverride) {
+      return `Below target (${formatThresholdPercent(activeRepoOverride.pass)})`;
+    }
+    if (discoveredFamilySummary.length > 1) {
+      const values = discoveredFamilySummary.map((item) => item.pass);
+      const min = Math.min(...values);
+      const max = Math.max(...values);
+      if (min !== max) {
+        return `Below target (${formatThresholdPercent(min)}–${formatThresholdPercent(max)})`;
+      }
+    }
+    return `Below target (${formatThresholdPercent(overallThreshold.pass)})`;
+  });
+
+  let thresholdPopoverOpen = $state(false);
+  let draftPass = $state("80");
+  let draftWarn = $state("50");
+
+  function openThresholdPopover() {
+    if (thresholdPopoverOpen) {
+      thresholdPopoverOpen = false;
+      return;
+    }
+    draftPass = String(activeRepoOverride?.pass ?? overallThreshold.pass);
+    draftWarn = String(activeRepoOverride?.warn ?? overallThreshold.warn);
+    thresholdPopoverOpen = true;
+  }
+
+  function saveThresholdOverride() {
+    const repo = $repoStore.currentPath;
+    if (!repo) return;
+    const pass = Number(draftPass);
+    const warn = Number(draftWarn);
+    interfaceStore.setCoverageRepoThreshold(repo, { pass, warn });
+    thresholdPopoverOpen = false;
+  }
+
+  function resetThresholdOverride() {
+    const repo = $repoStore.currentPath;
+    if (!repo) return;
+    interfaceStore.setCoverageRepoThreshold(repo, null);
+    thresholdPopoverOpen = false;
+  }
+
+  const visibleFiles = $derived.by(() =>
+    filterCoverageFiles(
+      report?.files ?? [],
+      fileQuery,
+      languageFilter,
+      coverageFilter,
+      fileSort,
+      (file) => resolveFileThreshold(file, report, $repoStore.currentPath, thresholdPrefs).pass,
+    ),
+  );
   const filterLanguages = $derived.by(() => [...new Set(report?.files.map(file => file.language) ?? [])].sort());
   const selectedFile = $derived.by(() => report?.files.find(file => file.path.toLowerCase() === selectedPath?.toLowerCase()));
   const missedBlocks = $derived(isLoadingFile || !fileLoaded || fileError ? [] : missedLineBlocks(hitMap, sourceLines.length));
@@ -303,7 +428,7 @@
     const current = report;
     const repo = $repoStore.currentPath;
     if (!current || !repo) return;
-    if (await copyText(formatCoverageReport(current, repo, coverageExclusions))) {
+    if (await copyText(formatCoverageReport(current, repo, coverageExclusions, resolvedThresholds))) {
       // A copy can settle after a repo switch. The clipboard write already
       // happened, but stale success feedback must not leak into the new repo.
       if ($repoStore.currentPath !== repo || report !== current) return;
@@ -622,7 +747,7 @@
       // the omission into every recommendation it makes.
       const next = await harnessStore.coverageReport(
         repo,
-        formatCoverageReport(current, repo, coverageExclusions),
+        formatCoverageReport(current, repo, coverageExclusions, resolvedThresholds),
       );
       generationCompleted = true;
       harnessStore.recordAction({
@@ -1487,7 +1612,7 @@
         <div class="flex items-baseline gap-2 shrink-0">
           <span
             class="text-sm font-semibold tabular-nums"
-            style="color: {coverageBarColor(report.overall.percentage)}"
+            style="color: {coverageBarColor(report.overall.percentage, overallThreshold.pass, overallThreshold.warn)}"
           >{formatCoveragePercent(report.overall.percentage)}</span>
           <span class="text-textMuted tabular-nums">
             {report.overall.lines_hit.toLocaleString()} / {report.overall.lines_found.toLocaleString()} lines
@@ -1525,6 +1650,112 @@
           class="text-meta text-faint shrink-0"
           title="The scanner does not receive artifact generation timestamps or test outcomes, so it cannot say how old a report on disk is."
         >Artifact age unknown</span>
+      {/if}
+      {#if $repoStore.currentPath}
+        <div class="relative shrink-0">
+          <button
+            type="button"
+            data-coverage-threshold-trigger
+            class="gp-chip cursor-pointer hover:text-textPrimary shrink-0"
+            data-tone={activeRepoOverride ? "accent" : "neutral"}
+            aria-expanded={thresholdPopoverOpen}
+            aria-haspopup="dialog"
+            title={targetBadgeTitle}
+            onclick={openThresholdPopover}
+          >
+            <Target size={11} class="shrink-0" />
+            <span>{targetBadgeText}</span>
+          </button>
+          {#if thresholdPopoverOpen}
+            <div
+              role="dialog"
+              tabindex="-1"
+              aria-label="Coverage threshold settings"
+              data-coverage-threshold-popover
+              class="gp-card absolute left-0 top-full mt-1.5 w-72 p-3 shadow-lg flex flex-col gap-2.5 font-sans"
+              style="z-index: {LAYERS.MENU};"
+              onkeydown={(e) => {
+                if (e.key === "Escape") {
+                  e.stopPropagation();
+                  thresholdPopoverOpen = false;
+                }
+              }}
+            >
+              <div class="flex items-center justify-between gap-2">
+                <span class="gp-label">Coverage target</span>
+                <button
+                  type="button"
+                  class="gp-icon-btn"
+                  data-size="sm"
+                  aria-label="Close threshold settings"
+                  onclick={() => (thresholdPopoverOpen = false)}
+                >
+                  <X size={11} />
+                </button>
+              </div>
+              <div class="text-micro text-textMuted space-y-0.5">
+                {#if activeRepoOverride}
+                  <div>Active: <span class="text-textPrimary font-medium">Repository override</span></div>
+                {:else if discoveredFamilySummary.length > 0}
+                  {#each discoveredFamilySummary as item (item.label)}
+                    <div class="truncate" title={`${item.label}: ${formatThresholdPercent(item.pass)} from ${item.source}`}>
+                      {item.label}: <span class="text-textPrimary font-medium tabular-nums">{formatThresholdPercent(item.pass)}</span>
+                      <span class="text-faint font-mono"> ({item.source})</span>
+                    </div>
+                  {/each}
+                {:else}
+                  <div>Source: <span class="text-textPrimary">{overallThreshold.sourceLabel}</span></div>
+                {/if}
+              </div>
+              <div class="grid grid-cols-2 gap-2">
+                <label class="flex flex-col gap-1 text-micro">
+                  <span class="text-textMuted">Pass (%)</span>
+                  <input
+                    type="number"
+                    min="0"
+                    max="100"
+                    step="1"
+                    aria-label="Repository pass threshold percentage"
+                    class="gp-field w-full tabular-nums"
+                    bind:value={draftPass}
+                  />
+                </label>
+                <label class="flex flex-col gap-1 text-micro">
+                  <span class="text-textMuted">Warn (%)</span>
+                  <input
+                    type="number"
+                    min="0"
+                    max="100"
+                    step="1"
+                    aria-label="Repository warn threshold percentage"
+                    class="gp-field w-full tabular-nums"
+                    bind:value={draftWarn}
+                  />
+                </label>
+              </div>
+              <div class="flex items-center justify-between gap-2 pt-1">
+                {#if activeRepoOverride}
+                  <button
+                    type="button"
+                    class="gp-btn"
+                    data-variant="ghost"
+                    data-size="sm"
+                    onclick={resetThresholdOverride}
+                  >Reset override</button>
+                {:else}
+                  <span></span>
+                {/if}
+                <button
+                  type="button"
+                  class="gp-btn"
+                  data-variant="primary"
+                  data-size="sm"
+                  onclick={saveThresholdOverride}
+                >Save override</button>
+              </div>
+            </div>
+          {/if}
+        </div>
       {/if}
       {#if scanError}<button type="button" class="gp-btn shrink-0" data-size="sm" disabled={isScanning} onclick={rescan}>Try again</button>{/if}
     {/snippet}
@@ -1809,19 +2040,26 @@
            80.2% Go paint near-identical fills: the one comparison this row
            exists to support was the one it could not be read for. -->
       {#each report.languages as lang (lang.language)}
-        <div class="shrink-0 w-44" title="{lang.language}: {lang.lines_hit.toLocaleString()} of {lang.lines_found.toLocaleString()} lines across {lang.files} {lang.files === 1 ? 'file' : 'files'}">
+        {@const langThreshold = resolveFamilyThreshold(report, lang.language, $repoStore.currentPath, thresholdPrefs)}
+        <div class="shrink-0 w-44" title="{lang.language}: {lang.lines_hit.toLocaleString()} of {lang.lines_found.toLocaleString()} lines across {lang.files} {lang.files === 1 ? 'file' : 'files'} · target {formatThresholdPercent(langThreshold.pass)} ({langThreshold.sourceLabel})">
           <div class="flex items-center justify-between gap-2 mb-1">
             <span class="flex items-center gap-1.5 min-w-0">
               <span class="w-2 h-2 rounded-full shrink-0" style="background-color: {lang.color_hex}"></span>
               <span class="truncate text-textPrimary/80">{lang.language}</span>
               <span class="text-micro text-faint shrink-0">{lang.files}</span>
             </span>
-            <span class="tabular-nums shrink-0" style="color: {coverageBarColor(lang.percentage)}">{formatCoveragePercent(lang.percentage)}</span>
+            <span class="tabular-nums shrink-0" style="color: {coverageBarColor(lang.percentage, langThreshold.pass, langThreshold.warn)}">{formatCoveragePercent(lang.percentage)}</span>
           </div>
-          <div data-coverage-bar={lang.language} class="h-1.5 rounded-full bg-surfaceHover overflow-hidden">
+          <div data-coverage-bar={lang.language} class="relative h-1.5 rounded-full bg-surfaceHover">
             <div
               class="h-full rounded-full"
-              style="width: {Math.min(100, Math.max(0, lang.percentage))}%; background-color: {coverageBarColor(lang.percentage)};"
+              style="width: {Math.min(100, Math.max(0, lang.percentage))}%; background-color: {coverageBarColor(lang.percentage, langThreshold.pass, langThreshold.warn)};"
+            ></div>
+            <div
+              data-coverage-target-tick={lang.language}
+              class="absolute top-[-2px] bottom-[-2px] w-0.5 rounded-full bg-textPrimary/70 pointer-events-none"
+              style="left: {Math.min(100, Math.max(0, langThreshold.pass))}%;"
+              title={`Target: ${formatThresholdPercent(langThreshold.pass)} (${langThreshold.sourceLabel})`}
             ></div>
           </div>
         </div>
@@ -1836,7 +2074,7 @@
        measurement down the page. -->
   {#key $repoStore.currentPath}
     <CoverageAgentPrompt repoPath={$repoStore.currentPath} {report} exclusions={coverageExclusions} scanFailed={scanError !== null}
-      onRescan={rescan} scanning={isScanning} bind:selectedScope
+      onRescan={rescan} scanning={isScanning} bind:selectedScope thresholds={resolvedThresholds}
       focus={selectedFile ? { file: selectedFile, blocks: missedBlocks, detailAvailable: !isLoadingFile && fileLoaded && !fileError, partial: linesTruncated || scanTruncated || report?.truncated === true } : undefined} />
   {/key}
 
@@ -1856,7 +2094,7 @@
               <option value="">All languages</option>{#each filterLanguages as language}<option value={language}>{language}</option>{/each}
             </select>
             <select aria-label="Filter coverage gaps" bind:value={coverageFilter} class="gp-select flex-1 min-w-0">
-              <option value="all">All files</option><option value="missed">With missed lines</option><option value="below80">Below 80%</option>
+              <option value="all">All files</option><option value="missed">With missed lines</option><option value="below_threshold">{belowTargetLabel}</option>
             </select>
           </div>
           <select aria-label="Sort coverage files" bind:value={fileSort} class="gp-select w-full">
@@ -1876,6 +2114,7 @@
           {#snippet row(file)}
             {#if file}
               {@const label = pathLabel(file.path)}
+              {@const fileThreshold = resolveFileThreshold(file, report, $repoStore.currentPath, thresholdPrefs)}
               <button
                 type="button"
                 onclick={() => selectFile(file.path)}
@@ -1890,7 +2129,7 @@
                       >{label.dir}</span
                     >{/if}</span
                 >
-                <span class="tabular-nums shrink-0" title={`${Math.max(0, file.lines_found - file.lines_hit)} missed lines`} style="color: {coverageBarColor(file.percentage)}">{file.lines_found > 0 ? formatCoveragePercent(file.percentage) : "—"}</span>
+                <span class="tabular-nums shrink-0" title={`${Math.max(0, file.lines_found - file.lines_hit)} missed lines · target ${formatThresholdPercent(fileThreshold.pass)}`} style="color: {coverageBarColor(file.percentage, fileThreshold.pass, fileThreshold.warn)}">{file.lines_found > 0 ? formatCoveragePercent(file.percentage) : "—"}</span>
               </button>
             {/if}
           {/snippet}

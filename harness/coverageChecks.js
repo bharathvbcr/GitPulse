@@ -689,6 +689,64 @@ export async function runCoverageChecks(ctx) {
     await settle();
     setRunDelay(0);
     ok("and it is available again once the run settles", () => !issueButton().disabled);
+
+    // ---- Discovered coverage thresholds and inline override ------------------
+    resetKnobs();
+    setMode("custom");
+    knobs.customReport = () => ({
+      ...empty([
+        family("javascript", "JavaScript", {
+          found: true,
+          discovered_threshold: 90,
+          discovered_threshold_source: "vitest.config.ts",
+        }),
+        family("rust", "Rust", {
+          found: true,
+          discovered_threshold: 80,
+          discovered_threshold_source: "scripts/check-coverage-floor.mjs",
+        }),
+      ]),
+      discovered_threshold: 90,
+      discovered_threshold_source: "vitest.config.ts",
+      files: [
+        { path: "src/app.ts", language: "TypeScript", color_hex: "#3178c6", lines_found: 100, lines_hit: 85, percentage: 85 },
+        { path: "src/core.rs", language: "Rust", color_hex: "#dea584", lines_found: 100, lines_hit: 82, percentage: 82 },
+      ],
+      languages: [
+        { language: "TypeScript", color_hex: "#3178c6", files: 1, lines_found: 100, lines_hit: 85, percentage: 85 },
+        { language: "Rust", color_hex: "#dea584", files: 1, lines_found: 100, lines_hit: 82, percentage: 82 },
+      ],
+      artifacts: [
+        { path: "coverage/lcov.info", format: "lcov", family: "javascript", skipped: false, totals: { lines_found: 100, lines_hit: 85, percentage: 85 } },
+      ],
+      overall: { lines_found: 200, lines_hit: 167, percentage: 83.5 },
+    });
+    interfaceStore.setCoverageRepoThreshold(REPO, null);
+    button("Rescan coverage artifacts").click();
+    await until(() => header().includes("83.5%") && idle());
+    const trigger = () => document.querySelector("[data-coverage-threshold-trigger]");
+    const tsTick = () => document.querySelector('[data-coverage-target-tick="TypeScript"]');
+    const rustTick = () => document.querySelector('[data-coverage-target-tick="Rust"]');
+    ok("discovered thresholds appear on the header badge and language target ticks",
+      () => flat(trigger()).includes("90%") && tsTick()?.style.left === "90%" && rustTick()?.style.left === "80%",
+      () => [flat(trigger()), tsTick()?.style.left, rustTick()?.style.left]);
+    const scansBeforeOverride = scans();
+    trigger().click(); await tick();
+    ok("clicking the target chip opens the inline threshold popover",
+      () => !!document.querySelector("[data-coverage-threshold-popover]"));
+    const passInput = document.querySelector('input[aria-label="Repository pass threshold percentage"]');
+    passInput.value = "70";
+    passInput.dispatchEvent(new Event("input", { bubbles: true }));
+    byText("Save override").click(); await tick();
+    ok("applying a per-repository override updates badge and ticks reactively without rescanning",
+      () => flat(trigger()).includes("70%") && tsTick()?.style.left === "70%" && scans() === scansBeforeOverride,
+      () => [flat(trigger()), tsTick()?.style.left, scans() - scansBeforeOverride]);
+    trigger().click(); await tick();
+    byText("Reset override").click(); await tick();
+    ok("resetting the override restores the discovered target without rescanning",
+      () => flat(trigger()).includes("90%") && tsTick()?.style.left === "90%" && scans() === scansBeforeOverride,
+      () => [flat(trigger()), tsTick()?.style.left, scans() - scansBeforeOverride]);
+    interfaceStore.setCoverageRepoThreshold(REPO, null);
   } finally {
     // Leaves the page for the checks that follow in coverage.html.
   }

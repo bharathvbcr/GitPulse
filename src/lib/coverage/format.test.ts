@@ -30,6 +30,19 @@ describe("coverage format helpers", () => {
     expect(coverageBarColor(120)).toBe("#34d399");
   });
 
+  it("respects custom pass and warn thresholds and clamps invalid bounds", () => {
+    // 85% fails a 90% pass floor and renders amber instead of green
+    expect(coverageBarColor(85, 90, 50)).toBe("#fbbf24");
+    expect(coverageBarColor(90, 90, 50)).toBe("#34d399");
+    expect(coverageBarColor(49.9, 90, 50)).toBe("#f87171");
+    // warn > pass clamps warn to pass
+    expect(coverageBarColor(60, 60, 75)).toBe("#34d399");
+    expect(coverageBarColor(59.9, 60, 75)).toBe("#f87171");
+    // non-finite thresholds fall back to 80 / 50
+    expect(coverageBarColor(80, Number.NaN, Number.POSITIVE_INFINITY)).toBe("#34d399");
+    expect(coverageBarColor(60, Number.NaN, Number.POSITIVE_INFINITY)).toBe("#fbbf24");
+  });
+
   it("classifies non-finite and negative hit counts as unknown", () => {
     expect(coverageHitClass(Number.NaN)).toBe("");
     expect(coverageHitClass(Number.POSITIVE_INFINITY)).toBe("");

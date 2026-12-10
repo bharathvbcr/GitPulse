@@ -3,6 +3,12 @@
   import { fade, scale } from "svelte/transition";
   import { themeStore, type ThemePreference } from "../stores/themeStore";
   import { interfaceStore, type StatusBarWidgetId } from "../stores/interfaceStore";
+  import {
+    FALLBACK_COVERAGE_THRESHOLDS,
+    findRepoThresholdOverride,
+    formatThresholdPercent,
+    normalizeThresholdRepoKey,
+  } from "../coverage/thresholds";
   import LazyMount from "./LazyMount.svelte";
   import { REGISTERED_VIEWS } from "../views/viewRegistry";
   import type { GlobalSurfaceName } from "../features/catalog";
@@ -1692,6 +1698,7 @@
                   </section>
                 </div>
               {:else if entry.id === "analysis"}
+                <div class="flex flex-col gap-4">
                 <section
                   class="gp-card p-4 flex flex-col gap-1"
                   hidden={!any(["auto-github-alerts", "auto-coverage"])}
@@ -1716,6 +1723,158 @@
                     />
                   </div>
                 </section>
+                <section
+                  class="gp-card p-4 flex flex-col gap-3"
+                  hidden={!any(["coverage-thresholds"])}
+                >
+                  <div data-setting="coverage-thresholds" hidden={!shown("coverage-thresholds")} class="flex flex-col gap-3">
+                    <div>
+                      <h3 class="gp-label mb-1">Coverage thresholds</h3>
+                      <p class="text-meta text-textMuted">
+                        Waylode automatically discovers line-coverage floors from local configs (vitest, jest, package.json, pyproject.toml, .coveragerc, check-coverage-floor.mjs). Precedence: per-repository override, discovered config, workspace default, then 80% / 50%.
+                      </p>
+                    </div>
+                    <div class="flex flex-wrap items-end gap-3">
+                      <label class="flex flex-col gap-1 text-meta">
+                        <span class="text-textMuted">Workspace pass (%)</span>
+                        <input
+                          type="number"
+                          min="0"
+                          max="100"
+                          step="1"
+                          aria-label="Workspace default pass coverage threshold"
+                          class="gp-field w-24 tabular-nums"
+                          value={$interfaceStore.coverageDefaultThresholds.pass}
+                          onchange={(e) => {
+                            const pass = Number((e.currentTarget as HTMLInputElement).value);
+                            interfaceStore.setCoverageDefaultThresholds({
+                              pass,
+                              warn: $interfaceStore.coverageDefaultThresholds.warn,
+                            });
+                          }}
+                        />
+                      </label>
+                      <label class="flex flex-col gap-1 text-meta">
+                        <span class="text-textMuted">Workspace warn (%)</span>
+                        <input
+                          type="number"
+                          min="0"
+                          max="100"
+                          step="1"
+                          aria-label="Workspace default warn coverage threshold"
+                          class="gp-field w-24 tabular-nums"
+                          value={$interfaceStore.coverageDefaultThresholds.warn}
+                          onchange={(e) => {
+                            const warn = Number((e.currentTarget as HTMLInputElement).value);
+                            interfaceStore.setCoverageDefaultThresholds({
+                              pass: $interfaceStore.coverageDefaultThresholds.pass,
+                              warn,
+                            });
+                          }}
+                        />
+                      </label>
+                      {#if $interfaceStore.coverageDefaultThresholds.pass !== FALLBACK_COVERAGE_THRESHOLDS.pass || $interfaceStore.coverageDefaultThresholds.warn !== FALLBACK_COVERAGE_THRESHOLDS.warn}
+                        <button
+                          type="button"
+                          class="gp-btn"
+                          data-size="sm"
+                          onclick={() => interfaceStore.setCoverageDefaultThresholds({ ...FALLBACK_COVERAGE_THRESHOLDS })}
+                        >Reset workspace defaults</button>
+                      {/if}
+                    </div>
+                    {#if $repoStore.currentPath}
+                      {@const activeRepoPath = $repoStore.currentPath}
+                      {@const currentOverride = findRepoThresholdOverride(activeRepoPath, $interfaceStore.coverageRepoThresholds)}
+                      <div class="pt-2 flex flex-col gap-2">
+                        <div class="flex items-center justify-between gap-2">
+                          <span class="text-meta font-medium text-textPrimary truncate" title={activeRepoPath}>
+                            Current repository override
+                          </span>
+                          {#if currentOverride}
+                            <button
+                              type="button"
+                              class="gp-btn"
+                              data-variant="ghost"
+                              data-size="sm"
+                              onclick={() => interfaceStore.setCoverageRepoThreshold(activeRepoPath, null)}
+                            >Reset to discovered</button>
+                          {/if}
+                        </div>
+                        <div class="flex flex-wrap items-end gap-3">
+                          <label class="flex flex-col gap-1 text-meta">
+                            <span class="text-textMuted">Repository pass (%)</span>
+                            <input
+                              type="number"
+                              min="0"
+                              max="100"
+                              step="1"
+                              aria-label="Current repository pass coverage threshold"
+                              class="gp-field w-24 tabular-nums"
+                              value={currentOverride?.pass ?? $interfaceStore.coverageDefaultThresholds.pass}
+                              onchange={(e) => {
+                                const pass = Number((e.currentTarget as HTMLInputElement).value);
+                                interfaceStore.setCoverageRepoThreshold(activeRepoPath, {
+                                  pass,
+                                  warn: currentOverride?.warn ?? $interfaceStore.coverageDefaultThresholds.warn,
+                                });
+                              }}
+                            />
+                          </label>
+                          <label class="flex flex-col gap-1 text-meta">
+                            <span class="text-textMuted">Repository warn (%)</span>
+                            <input
+                              type="number"
+                              min="0"
+                              max="100"
+                              step="1"
+                              aria-label="Current repository warn coverage threshold"
+                              class="gp-field w-24 tabular-nums"
+                              value={currentOverride?.warn ?? $interfaceStore.coverageDefaultThresholds.warn}
+                              onchange={(e) => {
+                                const warn = Number((e.currentTarget as HTMLInputElement).value);
+                                interfaceStore.setCoverageRepoThreshold(activeRepoPath, {
+                                  pass: currentOverride?.pass ?? $interfaceStore.coverageDefaultThresholds.pass,
+                                  warn,
+                                });
+                              }}
+                            />
+                          </label>
+                          {#if !currentOverride}
+                            <button
+                              type="button"
+                              class="gp-btn"
+                              data-size="sm"
+                              onclick={() => interfaceStore.setCoverageRepoThreshold(activeRepoPath, { ...$interfaceStore.coverageDefaultThresholds })}
+                            >Override this repository</button>
+                          {/if}
+                        </div>
+                      </div>
+                    {/if}
+                    {#if Object.keys($interfaceStore.coverageRepoThresholds).length > 0}
+                      <div class="pt-2 flex flex-col gap-1.5">
+                        <span class="gp-label">Saved repository overrides</span>
+                        {#each Object.entries($interfaceStore.coverageRepoThresholds) as [repoKey, cfg] (repoKey)}
+                          <div class="flex items-center justify-between gap-2 text-meta">
+                            <span class="font-mono text-textMuted truncate" title={repoKey}>{normalizeThresholdRepoKey(repoKey)}</span>
+                            <div class="flex items-center gap-2 shrink-0">
+                              <span class="tabular-nums text-textPrimary">
+                                {formatThresholdPercent(cfg.pass)} / {formatThresholdPercent(cfg.warn)}
+                              </span>
+                              <button
+                                type="button"
+                                class="gp-btn"
+                                data-variant="ghost"
+                                data-size="sm"
+                                onclick={() => interfaceStore.setCoverageRepoThreshold(repoKey, null)}
+                              >Remove</button>
+                            </div>
+                          </div>
+                        {/each}
+                      </div>
+                    {/if}
+                  </div>
+                </section>
+                </div>
               {:else if entry.id === "keybindings"}
                 <div class="flex flex-col gap-4">
                   <section class="gp-card p-4 flex flex-col gap-3" hidden={!any(["keybindings-editor"])}>

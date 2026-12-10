@@ -1101,3 +1101,61 @@ it("does not describe an unmeasured target file as measured zero coverage", () =
   expect(prompt).toContain("Coverage unmeasured (no line records)");
   expect(prompt).not.toContain("Measured snapshot: 0.0%");
 });
+
+describe("formatCoverageReport & formatCoverageAgentPrompt: active thresholds", () => {
+  it("includes discovered targets and their config sources automatically", () => {
+    const report: CoverageReport = {
+      ...representativeReport(),
+      discovered_threshold: 90,
+      discovered_threshold_source: "vitest.config.ts",
+      families: [
+        family({
+          family: "javascript",
+          languages: ["TypeScript"],
+          discovered_threshold: 90,
+          discovered_threshold_source: "vitest.config.ts",
+        }),
+        family({
+          family: "rust",
+          languages: ["Rust"],
+          discovered_threshold: 80,
+          discovered_threshold_source: "scripts/check-coverage-floor.mjs",
+        }),
+      ],
+    };
+    const text = formatCoverageReport(report, "/repo");
+    expect(text).toContain("TARGETS");
+    expect(text).toContain("Overall: 90% pass / 50% warn (vitest.config.ts)");
+    expect(text).toContain("- javascript: 90% (vitest.config.ts)");
+    expect(text).toContain("- rust: 80% (scripts/check-coverage-floor.mjs)");
+
+    const prompt = formatCoverageAgentPrompt(report, "/repo");
+    expect(prompt).toContain("TARGETS");
+    expect(prompt).toContain("Overall: 90% pass / 50% warn (vitest.config.ts)");
+  });
+
+  it("includes explicit repository overrides in exported reports and agent prompts", () => {
+    const thresholds = {
+      overall: {
+        pass: 95,
+        warn: 70,
+        sourceKind: "repo_override" as const,
+        sourceLabel: "Repository override",
+      },
+      families: {
+        javascript: {
+          pass: 95,
+          warn: 70,
+          sourceKind: "repo_override" as const,
+          sourceLabel: "Repository override",
+        },
+      },
+    };
+    const text = formatCoverageReport(representativeReport(), "/repo", [], thresholds);
+    expect(text).toContain("Overall: 95% pass / 70% warn (Repository override)");
+    expect(text).toContain("- javascript: 95% (Repository override)");
+
+    const prompt = formatCoverageAgentPrompt(null, "/repo", [], false, undefined, thresholds);
+    expect(prompt).toContain("Active coverage target: 95% pass / 70% warn (Repository override).");
+  });
+});

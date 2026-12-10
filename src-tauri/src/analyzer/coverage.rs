@@ -214,6 +214,13 @@ pub struct CoverageFamilyStatus {
     pub tool_detail: String,
     /// Honest bound for the UI so a multi-minute generate is not a hang.
     pub duration_hint: String,
+    /// Line-coverage floor statically discovered from repository config files
+    /// (e.g. `vitest.config.ts`, `pyproject.toml`, `scripts/check-coverage-floor.mjs`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub discovered_threshold: Option<f64>,
+    /// Repository-relative path of the config file that supplied `discovered_threshold`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub discovered_threshold_source: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -328,6 +335,13 @@ pub struct CoverageReport {
     /// means partial coverage, so it is never left implicit.
     #[serde(default)]
     pub go_modules_partial: bool,
+    /// Repository-level line-coverage floor statically discovered from local
+    /// test/coverage config files. `serde(default)` keeps older cached reports loadable.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub discovered_threshold: Option<f64>,
+    /// Repository-relative path of the config file that supplied `discovered_threshold`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub discovered_threshold_source: Option<String>,
 }
 
 /// Aggregated coverage for one detected language across every artifact that
@@ -552,6 +566,8 @@ impl CoverageScanner {
                     limit_notices: Vec::new(),
                     go_modules: Vec::new(),
                     go_modules_partial: false,
+                    discovered_threshold: None,
+                    discovered_threshold_source: None,
                 },
                 Arc::new(HashMap::new()),
             ));
@@ -658,6 +674,7 @@ impl CoverageScanner {
                 &mut report.families,
                 CoverageCommandLayout::from_scan(&detected),
             );
+            apply_discovered_thresholds(&repo, &mut report);
             return Ok((report, maps));
         }
 
@@ -918,7 +935,7 @@ impl CoverageScanner {
                 (Vec::new(), false)
             };
 
-        let report = CoverageReport {
+        let mut report = CoverageReport {
             families: family_list,
             languages,
             artifacts,
@@ -928,7 +945,10 @@ impl CoverageScanner {
             limit_notices,
             go_modules,
             go_modules_partial,
+            discovered_threshold: None,
+            discovered_threshold_source: None,
         };
+        apply_discovered_thresholds(&repo, &mut report);
 
         // A scan the deadline cut is a sample of what the artifacts hold;
         // serving it again for the same fingerprint would make the next scan
@@ -2792,6 +2812,558 @@ fn fill_suggested_commands(
     }
 }
 
+/// Bound on any config file read during static coverage-threshold discovery.
+/// Never executes JavaScript, TypeScript, or Python config files.
+const MAX_THRESHOLD_CONFIG_BYTES: u64 = 256 * 1024;
+
+fn valid_discovered_threshold(value: f64) -> Option<f64> {
+    if value.is_finite() && (0.0..=100.0).contains(&value) {
+        Some((value * 10.0).round() / 10.0)
+    } else {
+        None
+    }
+}
+
+fn read_threshold_config_text(repo: &Path, rel: &str) -> Option<String> {
+    let joined = sandbox_join_canonical(repo, rel).ok()?;
+    let bytes = read_capped(&joined, MAX_THRESHOLD_CONFIG_BYTES).ok()?;
+    String::from_utf8(bytes).ok()
+}
+
+/// Strip `//` line comments and `/* ... */` block comments from JS/TS source
+/// while preserving string literals so commented-out thresholds are ignored.
+fn strip_js_comments(source: &str) -> String {
+    let bytes = source.as_bytes();
+    let len = bytes.len();
+    let mut out = String::with_capacity(len);
+    let mut i = 0usize;
+    let mut quote: Option<u8> = None;
+    while i < len {
+        let b = bytes[i];
+        if let Some(q) = quote {
+            out.push(b as char);
+            if b == b'\\' && i + 1 < len {
+                i += 1;
+                out.push(bytes[i] as char);
+            } else if b == q {
+                quote = None;
+            }
+            i += 1;
+            continue;
+        }
+        if b == b'\'' || b == b'"' || b == b'`' {
+            quote = Some(b);
+            out.push(b as char);
+            i += 1;
+            continue;
+        }
+        if b == b'/' && i + 1 < len && bytes[i + 1] == b'/' {
+            i += 2;
+            while i < len && bytes[i] != b'\n' {
+                i += 1;
+            }
+            continue;
+        }
+        if b == b'/' && i + 1 < len && bytes[i + 1] == b'*' {
+            i += 2;
+            while i + 1 < len && !(bytes[i] == b'*' && bytes[i + 1] == b'/') {
+                if bytes[i] == b'\n' {
+                    out.push('\n');
+                }
+                i += 1;
+            }
+            i = (i + 2).min(len);
+            continue;
+        }
+        out.push(b as char);
+        i += 1;
+    }
+    out
+}
+
+fn is_js_ident_char(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || b == b'_' || b == b'$'
+}
+
+/// Finds a JS/TS object literal block assigned to `key` (via `:` or `=`),
+/// skipping optional `Object.freeze(` wrappers, and returns the slice inside `{ ... }`.
+fn extract_js_object_block<'a>(text: &'a str, key: &str) -> Option<&'a str> {
+    let bytes = text.as_bytes();
+    let key_bytes = key.as_bytes();
+    let mut search_from = 0usize;
+    while search_from < bytes.len() {
+        let rel_pos = text[search_from..].find(key)?;
+        let pos = search_from + rel_pos;
+        let end = pos + key_bytes.len();
+        search_from = end;
+
+        // Check word boundary / quote boundary around key.
+        let prev = pos.checked_sub(1).map(|idx| bytes[idx]);
+        let next = bytes.get(end).copied();
+        let quoted_match = matches!(prev, Some(b'"' | b'\'')) && prev == next;
+        let ident_match = prev.is_none_or(|b| !is_js_ident_char(b))
+            && next.is_none_or(|b| !is_js_ident_char(b));
+        if !quoted_match && !ident_match {
+            continue;
+        }
+
+        let mut cursor = if quoted_match { end + 1 } else { end };
+        while cursor < bytes.len() && bytes[cursor].is_ascii_whitespace() {
+            cursor += 1;
+        }
+        if cursor >= bytes.len() || (bytes[cursor] != b':' && bytes[cursor] != b'=') {
+            continue;
+        }
+        cursor += 1;
+        while cursor < bytes.len() && bytes[cursor].is_ascii_whitespace() {
+            cursor += 1;
+        }
+        if text[cursor..].starts_with("Object.freeze") {
+            cursor += "Object.freeze".len();
+            while cursor < bytes.len() && bytes[cursor].is_ascii_whitespace() {
+                cursor += 1;
+            }
+            if cursor < bytes.len() && bytes[cursor] == b'(' {
+                cursor += 1;
+                while cursor < bytes.len() && bytes[cursor].is_ascii_whitespace() {
+                    cursor += 1;
+                }
+            }
+        }
+        if cursor >= bytes.len() || bytes[cursor] != b'{' {
+            continue;
+        }
+        let open = cursor;
+        let mut depth = 0usize;
+        let mut quote: Option<u8> = None;
+        let mut i = open;
+        while i < bytes.len() {
+            let b = bytes[i];
+            if let Some(q) = quote {
+                if b == b'\\' && i + 1 < bytes.len() {
+                    i += 2;
+                    continue;
+                }
+                if b == q {
+                    quote = None;
+                }
+                i += 1;
+                continue;
+            }
+            match b {
+                b'\'' | b'"' | b'`' => quote = Some(b),
+                b'{' => depth += 1,
+                b'}' => {
+                    depth = depth.saturating_sub(1);
+                    if depth == 0 {
+                        return Some(&text[open + 1..i]);
+                    }
+                }
+                _ => {}
+            }
+            i += 1;
+        }
+    }
+    None
+}
+
+/// Extracts a top-level numeric field (e.g. `lines: 90` or `"lines": 85.5`) from
+/// a JS/TS object literal body, ignoring nested blocks.
+fn extract_js_numeric_field(block: &str, key: &str) -> Option<f64> {
+    let bytes = block.as_bytes();
+    let key_bytes = key.as_bytes();
+    let mut depth = 0usize;
+    let mut quote: Option<u8> = None;
+    let mut i = 0usize;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if let Some(q) = quote {
+            if b == b'\\' && i + 1 < bytes.len() {
+                i += 2;
+                continue;
+            }
+            if b == q {
+                quote = None;
+            }
+            i += 1;
+            continue;
+        }
+        match b {
+            b'{' | b'[' | b'(' => {
+                depth += 1;
+                i += 1;
+                continue;
+            }
+            b'}' | b']' | b')' => {
+                depth = depth.saturating_sub(1);
+                i += 1;
+                continue;
+            }
+            _ => {}
+        }
+        if depth == 0 {
+            let matched_end = if (b == b'"' || b == b'\'')
+                && i + 1 + key_bytes.len() < bytes.len()
+                && &bytes[i + 1..i + 1 + key_bytes.len()] == key_bytes
+                && bytes[i + 1 + key_bytes.len()] == b
+            {
+                Some(i + 2 + key_bytes.len())
+            } else if i + key_bytes.len() <= bytes.len()
+                && &bytes[i..i + key_bytes.len()] == key_bytes
+                && i.checked_sub(1).is_none_or(|p| !is_js_ident_char(bytes[p]))
+                && bytes
+                    .get(i + key_bytes.len())
+                    .is_none_or(|n| !is_js_ident_char(*n))
+            {
+                Some(i + key_bytes.len())
+            } else {
+                None
+            };
+            if let Some(mut cursor) = matched_end {
+                while cursor < bytes.len() && bytes[cursor].is_ascii_whitespace() {
+                    cursor += 1;
+                }
+                if cursor < bytes.len() && bytes[cursor] == b':' {
+                    cursor += 1;
+                    while cursor < bytes.len() && bytes[cursor].is_ascii_whitespace() {
+                        cursor += 1;
+                    }
+                    let num_start = cursor;
+                    if cursor < bytes.len() && (bytes[cursor] == b'-' || bytes[cursor] == b'+') {
+                        cursor += 1;
+                    }
+                    let mut seen_digit = false;
+                    let mut seen_dot = false;
+                    while cursor < bytes.len() {
+                        let ch = bytes[cursor];
+                        if ch.is_ascii_digit() {
+                            seen_digit = true;
+                            cursor += 1;
+                        } else if ch == b'.' && !seen_dot {
+                            seen_dot = true;
+                            cursor += 1;
+                        } else {
+                            break;
+                        }
+                    }
+                    if seen_digit {
+                        if let Ok(parsed) = block[num_start..cursor].parse::<f64>() {
+                            return valid_discovered_threshold(parsed);
+                        }
+                    }
+                }
+            }
+        }
+        if b == b'\'' || b == b'"' || b == b'`' {
+            quote = Some(b);
+        }
+        i += 1;
+    }
+    None
+}
+
+fn parse_vitest_threshold(source: &str) -> Option<f64> {
+    let stripped = strip_js_comments(source);
+    if let Some(coverage) = extract_js_object_block(&stripped, "coverage") {
+        if let Some(thresholds) = extract_js_object_block(coverage, "thresholds") {
+            if let Some(global) = extract_js_object_block(thresholds, "global") {
+                if let Some(v) = extract_js_numeric_field(global, "lines") {
+                    return Some(v);
+                }
+            }
+            if let Some(v) = extract_js_numeric_field(thresholds, "lines") {
+                return Some(v);
+            }
+        }
+        if let Some(v) = extract_js_numeric_field(coverage, "lines") {
+            return Some(v);
+        }
+    }
+    None
+}
+
+fn parse_jest_threshold(source: &str, is_json: bool) -> Option<f64> {
+    if is_json {
+        if let Ok(val) = serde_json::from_str::<serde_json::Value>(source) {
+            if let Some(v) = val
+                .pointer("/coverageThreshold/global/lines")
+                .and_then(|n| n.as_f64())
+                .and_then(valid_discovered_threshold)
+            {
+                return Some(v);
+            }
+        }
+    }
+    let stripped = strip_js_comments(source);
+    let ct = extract_js_object_block(&stripped, "coverageThreshold")?;
+    if let Some(global) = extract_js_object_block(ct, "global") {
+        if let Some(v) = extract_js_numeric_field(global, "lines") {
+            return Some(v);
+        }
+    }
+    extract_js_numeric_field(ct, "lines")
+}
+
+fn parse_package_json_threshold(source: &str) -> Option<f64> {
+    let val: serde_json::Value = serde_json::from_str(source).ok()?;
+    for ptr in [
+        "/jest/coverageThreshold/global/lines",
+        "/nyc/lines",
+        "/c8/lines",
+    ] {
+        if let Some(v) = val
+            .pointer(ptr)
+            .and_then(|n| n.as_f64())
+            .and_then(valid_discovered_threshold)
+        {
+            return Some(v);
+        }
+    }
+    None
+}
+
+fn parse_numeric_prefix(raw: &str) -> Option<f64> {
+    let trimmed = raw.trim().trim_matches(|c| c == '"' || c == '\'');
+    let mut end = 0usize;
+    let bytes = trimmed.as_bytes();
+    if end < bytes.len() && (bytes[end] == b'-' || bytes[end] == b'+') {
+        end += 1;
+    }
+    let mut seen_digit = false;
+    let mut seen_dot = false;
+    while end < bytes.len() {
+        let b = bytes[end];
+        if b.is_ascii_digit() {
+            seen_digit = true;
+            end += 1;
+        } else if b == b'.' && !seen_dot {
+            seen_dot = true;
+            end += 1;
+        } else {
+            break;
+        }
+    }
+    if !seen_digit {
+        return None;
+    }
+    trimmed[..end]
+        .parse::<f64>()
+        .ok()
+        .and_then(valid_discovered_threshold)
+}
+
+fn parse_cov_fail_under_flag(line: &str) -> Option<f64> {
+    let idx = line.find("--cov-fail-under")?;
+    let rest = &line[idx + "--cov-fail-under".len()..];
+    let rest = rest.strip_prefix('=').unwrap_or(rest).trim_start();
+    parse_numeric_prefix(rest)
+}
+
+fn parse_pyproject_toml_threshold(source: &str) -> Option<f64> {
+    let mut section = String::new();
+    let mut pytest_fallback: Option<f64> = None;
+    for raw_line in source.lines() {
+        let line = raw_line.split('#').next().unwrap_or("").trim();
+        if line.is_empty() {
+            continue;
+        }
+        if line.starts_with('[') && line.ends_with(']') {
+            section = line[1..line.len() - 1].trim().to_string();
+            continue;
+        }
+        if section == "tool.coverage.report" {
+            if let Some((key, val)) = line.split_once('=') {
+                if key.trim() == "fail_under" {
+                    if let Some(parsed) = parse_numeric_prefix(val) {
+                        return Some(parsed);
+                    }
+                }
+            }
+        } else if section == "tool.pytest.ini_options" && pytest_fallback.is_none() {
+            if let Some(parsed) = parse_cov_fail_under_flag(line) {
+                pytest_fallback = Some(parsed);
+            }
+        }
+    }
+    pytest_fallback
+}
+
+fn parse_coveragerc_threshold(source: &str) -> Option<f64> {
+    let mut in_report = false;
+    for raw_line in source.lines() {
+        let line = raw_line
+            .split('#')
+            .next()
+            .unwrap_or("")
+            .split(';')
+            .next()
+            .unwrap_or("")
+            .trim();
+        if line.is_empty() {
+            continue;
+        }
+        if line.starts_with('[') && line.ends_with(']') {
+            let header = line[1..line.len() - 1].trim();
+            in_report = header == "report" || header == "coverage:report";
+            continue;
+        }
+        if in_report {
+            let pair = line.split_once('=').or_else(|| line.split_once(':'));
+            if let Some((key, val)) = pair {
+                if key.trim() == "fail_under" {
+                    if let Some(parsed) = parse_numeric_prefix(val) {
+                        return Some(parsed);
+                    }
+                }
+            }
+        }
+    }
+    None
+}
+
+fn parse_check_coverage_floor_thresholds(source: &str) -> Vec<(&'static str, f64)> {
+    let stripped = strip_js_comments(source);
+    let Some(block) = extract_js_object_block(&stripped, "DEFAULT_THRESHOLDS") else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    if let Some(frontend) = extract_js_object_block(block, "frontend") {
+        if let Some(lines) = extract_js_numeric_field(frontend, "lines") {
+            out.push(("javascript", lines));
+        }
+    }
+    if let Some(rust) = extract_js_object_block(block, "rust") {
+        if let Some(lines) = extract_js_numeric_field(rust, "lines") {
+            out.push(("rust", lines));
+        }
+    }
+    out
+}
+
+/// Statically discovers per-family line coverage thresholds from standard
+/// repository configuration files without executing any user code.
+fn discover_repo_thresholds(repo: &Path) -> BTreeMap<String, (f64, String)> {
+    let mut discovered: BTreeMap<String, (f64, String)> = BTreeMap::new();
+
+    // 1. Vitest configs (JavaScript / TypeScript)
+    for rel in [
+        "vitest.config.ts",
+        "vitest.config.mts",
+        "vitest.config.cts",
+        "vitest.config.js",
+        "vitest.config.mjs",
+        "vitest.config.cjs",
+    ] {
+        if discovered.contains_key("javascript") {
+            break;
+        }
+        if let Some(text) = read_threshold_config_text(repo, rel) {
+            if let Some(val) = parse_vitest_threshold(&text) {
+                discovered.insert("javascript".into(), (val, rel.into()));
+            }
+        }
+    }
+
+    // 2. Jest configs (JavaScript / TypeScript)
+    for rel in [
+        "jest.config.ts",
+        "jest.config.mts",
+        "jest.config.cts",
+        "jest.config.js",
+        "jest.config.mjs",
+        "jest.config.cjs",
+        "jest.config.json",
+    ] {
+        if discovered.contains_key("javascript") {
+            break;
+        }
+        if let Some(text) = read_threshold_config_text(repo, rel) {
+            if let Some(val) = parse_jest_threshold(&text, rel.ends_with(".json")) {
+                discovered.insert("javascript".into(), (val, rel.into()));
+            }
+        }
+    }
+
+    // 3. package.json (jest / nyc / c8)
+    if !discovered.contains_key("javascript") {
+        if let Some(text) = read_threshold_config_text(repo, "package.json") {
+            if let Some(val) = parse_package_json_threshold(&text) {
+                discovered.insert("javascript".into(), (val, "package.json".into()));
+            }
+        }
+    }
+
+    // 4. Python configs (pyproject.toml -> .coveragerc)
+    if let Some(text) = read_threshold_config_text(repo, "pyproject.toml") {
+        if let Some(val) = parse_pyproject_toml_threshold(&text) {
+            discovered.insert("python".into(), (val, "pyproject.toml".into()));
+        }
+    }
+    if !discovered.contains_key("python") {
+        if let Some(text) = read_threshold_config_text(repo, ".coveragerc") {
+            if let Some(val) = parse_coveragerc_threshold(&text) {
+                discovered.insert("python".into(), (val, ".coveragerc".into()));
+            }
+        }
+    }
+
+    // 5. scripts/check-coverage-floor.mjs (frontend fallback + Rust floor)
+    if let Some(text) = read_threshold_config_text(repo, "scripts/check-coverage-floor.mjs") {
+        for (family, val) in parse_check_coverage_floor_thresholds(&text) {
+            discovered
+                .entry(family.into())
+                .or_insert_with(|| (val, "scripts/check-coverage-floor.mjs".into()));
+        }
+    }
+
+    discovered
+}
+
+fn apply_discovered_thresholds(repo: &Path, report: &mut CoverageReport) {
+    let discovered = discover_repo_thresholds(repo);
+    let mut best_overall: Option<(f64, String)> = None;
+
+    for status in report.families.iter_mut() {
+        if let Some((val, source)) = discovered.get(&status.family) {
+            status.discovered_threshold = Some(*val);
+            status.discovered_threshold_source = Some(source.clone());
+            let replace = match &best_overall {
+                None => true,
+                Some((cur, _)) => *val > *cur,
+            };
+            if replace {
+                best_overall = Some((*val, source.clone()));
+            }
+        } else {
+            status.discovered_threshold = None;
+            status.discovered_threshold_source = None;
+        }
+    }
+
+    if best_overall.is_none() {
+        for (val, source) in discovered.values() {
+            let replace = match &best_overall {
+                None => true,
+                Some((cur, _)) => *val > *cur,
+            };
+            if replace {
+                best_overall = Some((*val, source.clone()));
+            }
+        }
+    }
+
+    match best_overall {
+        Some((val, source)) => {
+            report.discovered_threshold = Some(val);
+            report.discovered_threshold_source = Some(source);
+        }
+        None => {
+            report.discovered_threshold = None;
+            report.discovered_threshold_source = None;
+        }
+    }
+}
+
 /// Output of [`detect_families`]: seeded families, cargo/Go module dirs, and
 /// whether the `ls-files` listing was cut short (git's 64 MB cap or
 /// [`LISTING_ENTRY_CAP`] entries).
@@ -2928,6 +3500,8 @@ fn detect_families(repo: &Path) -> Result<FamilyScan, CommandError> {
                 tool_ready: true,
                 tool_detail: String::new(),
                 duration_hint: String::new(),
+                discovered_threshold: None,
+                discovered_threshold_source: None,
             }
         });
         let label = if family == "rust" { "Rust" } else { info.name };
@@ -4926,6 +5500,8 @@ mod tests {
                 tool_ready: true,
                 tool_detail: String::new(),
                 duration_hint: String::new(),
+                discovered_threshold: None,
+                discovered_threshold_source: None,
             },
         );
         let cands = collect_candidates(&families, &[], &[], &[]);
@@ -4951,6 +5527,8 @@ mod tests {
                 tool_ready: true,
                 tool_detail: String::new(),
                 duration_hint: String::new(),
+                discovered_threshold: None,
+                discovered_threshold_source: None,
             },
         );
         let cands = collect_candidates(&families, &[], &[], &[]);
@@ -8921,5 +9499,171 @@ mod mapping_tests {
             "{:?}",
             report.limit_notices
         );
+    }
+
+    #[test]
+    fn discovers_vitest_and_check_coverage_floor_thresholds() {
+        let repo = git_repo();
+        write(repo.path(), "src/app.ts", "export const x = 1;\n");
+        write(repo.path(), "src/lib.rs", "pub fn x() -> i32 { 1 }\n");
+        write(
+            repo.path(),
+            "vitest.config.ts",
+            r#"
+            export default defineConfig({
+              test: {
+                coverage: {
+                  // lines: 50,
+                  thresholds: {
+                    lines: 90,
+                    branches: 85,
+                  },
+                },
+              },
+            });
+            "#,
+        );
+        write(
+            repo.path(),
+            "scripts/check-coverage-floor.mjs",
+            r#"
+            export const DEFAULT_THRESHOLDS = Object.freeze({
+              frontend: Object.freeze({ lines: 90, branches: 85 }),
+              rust: Object.freeze({ lines: 80 }),
+            });
+            "#,
+        );
+        let report = CoverageScanner::scan(repo.path().to_str().unwrap()).unwrap();
+        let js = report
+            .families
+            .iter()
+            .find(|f| f.family == "javascript")
+            .expect("javascript family");
+        let rust = report
+            .families
+            .iter()
+            .find(|f| f.family == "rust")
+            .expect("rust family");
+        assert_eq!(js.discovered_threshold, Some(90.0));
+        assert_eq!(
+            js.discovered_threshold_source.as_deref(),
+            Some("vitest.config.ts")
+        );
+        assert_eq!(rust.discovered_threshold, Some(80.0));
+        assert_eq!(
+            rust.discovered_threshold_source.as_deref(),
+            Some("scripts/check-coverage-floor.mjs")
+        );
+        assert_eq!(report.discovered_threshold, Some(90.0));
+        assert_eq!(
+            report.discovered_threshold_source.as_deref(),
+            Some("vitest.config.ts")
+        );
+    }
+
+    #[test]
+    fn discovers_jest_package_json_pyproject_and_coveragerc_thresholds() {
+        // jest.config.js
+        let jest_repo = git_repo();
+        write(jest_repo.path(), "src/index.js", "module.exports = 1;\n");
+        write(
+            jest_repo.path(),
+            "jest.config.js",
+            "module.exports = { coverageThreshold: { global: { lines: 82.5 } } };\n",
+        );
+        let discovered = discover_repo_thresholds(jest_repo.path());
+        assert_eq!(
+            discovered.get("javascript"),
+            Some(&(82.5, "jest.config.js".into()))
+        );
+
+        // package.json nyc
+        let pkg_repo = git_repo();
+        write(
+            pkg_repo.path(),
+            "package.json",
+            r#"{ "nyc": { "lines": 75 } }"#,
+        );
+        let discovered = discover_repo_thresholds(pkg_repo.path());
+        assert_eq!(
+            discovered.get("javascript"),
+            Some(&(75.0, "package.json".into()))
+        );
+
+        // pyproject.toml [tool.coverage.report]
+        let py_repo = git_repo();
+        write(
+            py_repo.path(),
+            "pyproject.toml",
+            "[tool.coverage.report]\nfail_under = 88\n",
+        );
+        let discovered = discover_repo_thresholds(py_repo.path());
+        assert_eq!(
+            discovered.get("python"),
+            Some(&(88.0, "pyproject.toml".into()))
+        );
+
+        // .coveragerc
+        let rc_repo = git_repo();
+        write(rc_repo.path(), ".coveragerc", "[report]\nfail_under = 72.5\n");
+        let discovered = discover_repo_thresholds(rc_repo.path());
+        assert_eq!(
+            discovered.get("python"),
+            Some(&(72.5, ".coveragerc".into()))
+        );
+    }
+
+    #[test]
+    fn rejects_out_of_range_and_oversized_threshold_configs() {
+        let repo = git_repo();
+        write(
+            repo.path(),
+            "vitest.config.ts",
+            "export default { test: { coverage: { thresholds: { lines: 150 } } } };\n",
+        );
+        write(
+            repo.path(),
+            "pyproject.toml",
+            "[tool.coverage.report]\nfail_under = -5\n",
+        );
+        assert!(discover_repo_thresholds(repo.path()).is_empty());
+
+        let big_repo = git_repo();
+        let padding = " ".repeat(MAX_THRESHOLD_CONFIG_BYTES as usize + 64);
+        write(
+            big_repo.path(),
+            "vitest.config.ts",
+            &format!("{padding}export default {{ test: {{ coverage: {{ thresholds: {{ lines: 90 }} }} }} }};"),
+        );
+        assert!(discover_repo_thresholds(big_repo.path()).is_empty());
+    }
+
+    #[test]
+    fn older_cached_coverage_report_without_thresholds_deserializes_cleanly() {
+        let legacy_json = r##"{
+            "families": [{
+                "family": "javascript",
+                "languages": ["TypeScript"],
+                "color_hex": "#3178c6",
+                "expected_formats": ["lcov"],
+                "expected_paths": ["coverage/lcov.info"],
+                "found": true,
+                "suggested_commands": [],
+                "setup_commands": [],
+                "tool_ready": true,
+                "tool_detail": "",
+                "duration_hint": ""
+            }],
+            "languages": [],
+            "artifacts": [],
+            "files": [],
+            "overall": { "lines_found": 10, "lines_hit": 9, "percentage": 90.0 },
+            "truncated": false
+        }"##;
+        let parsed: CoverageReport = serde_json::from_str(legacy_json).expect("legacy json");
+        assert_eq!(parsed.discovered_threshold, None);
+        assert_eq!(parsed.discovered_threshold_source, None);
+        assert_eq!(parsed.families[0].discovered_threshold, None);
+        assert_eq!(parsed.families[0].discovered_threshold_source, None);
     }
 }

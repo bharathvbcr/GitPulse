@@ -59,6 +59,12 @@ import { hostPlatform } from "./platformStore";
 import { isAgentFilter, type AgentFilter } from "../agents/plane";
 import { isAgentGroupMode, type AgentGroupMode } from "../agents/viewModel";
 import {
+  FALLBACK_COVERAGE_THRESHOLDS,
+  normalizeThresholdRepoKey,
+  sanitizeCoverageThresholds,
+  type CoverageThresholdConfig,
+} from "../coverage/thresholds";
+import {
   DEFAULT_TAB_WIDTH,
   isDiffLayout,
   isTabWidth,
@@ -449,6 +455,16 @@ export interface InterfacePrefs extends AppearancePrefs {
    */
   autoRunCoverage: boolean;
   /**
+   * Workspace-wide fallback coverage pass/warn percentages used when a
+   * repository has no per-repo override and no statically discovered config.
+   */
+  coverageDefaultThresholds: CoverageThresholdConfig;
+  /**
+   * Per-repository coverage threshold overrides keyed by normalized repo path.
+   * Takes highest precedence over discovered config files and workspace defaults.
+   */
+  coverageRepoThresholds: Record<string, CoverageThresholdConfig>;
+  /**
    * Automatic GitHub Dependabot and code scanning fetch when a repository
    * opens. On by default: the same `gh` CLI path the Health panel already
    * uses. Critical and high findings toast; a check that did not run does
@@ -737,6 +753,8 @@ const DEFAULTS: InterfacePrefs = {
   dismissedUpdateVersion: "",
   includeBetaUpdates: false,
   autoRunCoverage: false,
+  coverageDefaultThresholds: { ...FALLBACK_COVERAGE_THRESHOLDS },
+  coverageRepoThresholds: {},
   autoScanGithubAlerts: true,
   bellAsksForReader: false,
   bellAsksForReaderRev: BELL_ASKS_FOR_READER_REV,
@@ -783,6 +801,26 @@ function sanitizeCoachMarks(value: unknown): Record<string, boolean> {
   return out;
 }
 
+const MAX_COVERAGE_REPO_OVERRIDES = 256;
+
+function sanitizeCoverageRepoThresholds(
+  value: unknown,
+): Record<string, CoverageThresholdConfig> {
+  if (!value || typeof value !== "object" || Array.isArray(value)) return {};
+  const out: Record<string, CoverageThresholdConfig> = {};
+  let count = 0;
+  for (const [key, entry] of Object.entries(value as Record<string, unknown>)) {
+    if (UNSAFE_OBJECT_KEYS.has(key)) continue;
+    const normalized = normalizeThresholdRepoKey(key);
+    if (!normalized || UNSAFE_OBJECT_KEYS.has(normalized)) continue;
+    if (!entry || typeof entry !== "object" || Array.isArray(entry)) continue;
+    out[normalized] = sanitizeCoverageThresholds(entry);
+    count += 1;
+    if (count >= MAX_COVERAGE_REPO_OVERRIDES) break;
+  }
+  return out;
+}
+
 /**
  * A copy no caller can use to mutate DEFAULTS. The nested array and record
  * survive a spread by reference, so `{ ...DEFAULTS }` alone would hand every
@@ -806,6 +844,8 @@ function freshDefaults(): InterfacePrefs {
     taskBoards: {},
     taskHandoff: { ...DEFAULTS.taskHandoff },
     seenCoachMarks: { ...DEFAULTS.seenCoachMarks },
+    coverageDefaultThresholds: { ...FALLBACK_COVERAGE_THRESHOLDS },
+    coverageRepoThresholds: {},
   };
 }
 
@@ -1021,6 +1061,8 @@ function readPrefs(): InterfacePrefs {
       // Same rule, and it matters more here: this one runs the repository's
       // test suites and writes files into the working tree.
       autoRunCoverage: parsed.autoRunCoverage === true,
+      coverageDefaultThresholds: sanitizeCoverageThresholds(parsed.coverageDefaultThresholds),
+      coverageRepoThresholds: sanitizeCoverageRepoThresholds(parsed.coverageRepoThresholds),
       // Missing key follows the default (on). Only an explicit false
       // disables launch scans; a corrupt value does not quietly opt out
       // of a check the Health panel still offers by hand.
@@ -1268,6 +1310,41 @@ function createInterfaceStore() {
     zoomOut: () => patch((prefs) => ({ uiFontScale: clampScale(prefs.uiFontScale - 0.05) })),
     resetZoom: () => patch({ uiFontScale: DEFAULTS.uiFontScale }),
     setAutoRunCoverage: (enabled: boolean) => patch({ autoRunCoverage: enabled }),
+    setCoverageDefaultThresholds: (thresholds: CoverageThresholdConfig) =>
+      patch({ coverageDefaultThresholds: sanitizeCoverageThresholds(thresholds) }),
+    setCoverageRepoThreshold: (
+      repoPath: string,
+      thresholds: CoverageThresholdConfig | null,
+    ) =>
+      patch((prefs) => {
+        const normalized = normalizeThresholdRepoKey(repoPath);
+        if (!normalized || UNSAFE_OBJECT_KEYS.has(normalized)) return {};
+        const next = { ...prefs.coverageRepoThresholds };
+        // Remove any legacy/casing variants of the same repo path.
+        const lower = normalized.toLowerCase();
+        for (const existingKey of Object.keys(next)) {
+          if (normalizeThresholdRepoKey(existingKey).toLowerCase() === lower) {
+            delete next[existingKey];
+          }
+        }
+        if (thresholds !== null) {
+          next[normalized] = sanitizeCoverageThresholds(thresholds);
+        }
+        return { coverageRepoThresholds: next };
+      }),
+    resetCoverageRepoThreshold: (repoPath: string) =>
+      patch((prefs) => {
+        const normalized = normalizeThresholdRepoKey(repoPath);
+        if (!normalized) return {};
+        const next = { ...prefs.coverageRepoThresholds };
+        const lower = normalized.toLowerCase();
+        for (const existingKey of Object.keys(next)) {
+          if (normalizeThresholdRepoKey(existingKey).toLowerCase() === lower) {
+            delete next[existingKey];
+          }
+        }
+        return { coverageRepoThresholds: next };
+      }),
     setAutoScanGithubAlerts: (enabled: boolean) =>
       patch({ autoScanGithubAlerts: enabled }),
     setGlobalSurface: (globalSurface: GlobalSurface) => patch({ globalSurface }),

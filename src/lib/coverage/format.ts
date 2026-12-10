@@ -1,7 +1,18 @@
-export function coverageBarColor(percentage: number): string {
+export function coverageBarColor(
+  percentage: number,
+  passThreshold = 80,
+  warnThreshold = 50,
+): string {
   const pct = Number.isFinite(percentage) && percentage >= 0 ? percentage : 0;
-  if (pct >= 80) return "#34d399";
-  if (pct >= 50) return "#fbbf24";
+  const pass = Number.isFinite(passThreshold)
+    ? Math.min(100, Math.max(0, passThreshold))
+    : 80;
+  const rawWarn = Number.isFinite(warnThreshold)
+    ? Math.min(100, Math.max(0, warnThreshold))
+    : 50;
+  const warn = Math.min(rawWarn, pass);
+  if (pct >= pass) return "#34d399";
+  if (pct >= warn) return "#fbbf24";
   return "#f87171";
 }
 

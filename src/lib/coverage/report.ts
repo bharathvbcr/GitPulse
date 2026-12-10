@@ -1,5 +1,10 @@
 import { formatCoveragePercent } from "./format";
 import { coverageCommandsAreCumulative } from "./scripts";
+import {
+  formatThresholdPercent,
+  resolveCoverageReportThresholds,
+  type CoverageReportThresholds,
+} from "./thresholds";
 import { observedTotal } from "../scan/limits";
 import { boundAgentPrompt, clipUtf8, safeText } from "../terminal/agentPromptText";
 import type {
@@ -120,10 +125,49 @@ function safeExclusions(
   return clean;
 }
 
+function formatTargetSection(
+  report: Partial<CoverageReport>,
+  thresholds?: CoverageReportThresholds,
+): string[] {
+  const hasDiscoveredOnReport =
+    typeof report.discovered_threshold === "number" &&
+    Number.isFinite(report.discovered_threshold) &&
+    report.discovered_threshold >= 0 &&
+    report.discovered_threshold <= 100;
+  const familyRows = safeList(report.families).filter(
+    (f): f is CoverageFamilyStatus => Boolean(f && typeof f === "object"),
+  );
+  const hasDiscoveredOnFamily = familyRows.some(
+    (f) =>
+      typeof f.discovered_threshold === "number" &&
+      Number.isFinite(f.discovered_threshold) &&
+      f.discovered_threshold >= 0 &&
+      f.discovered_threshold <= 100,
+  );
+  if (!thresholds && !hasDiscoveredOnReport && !hasDiscoveredOnFamily) {
+    return [];
+  }
+  const resolved =
+    thresholds ?? resolveCoverageReportThresholds(report as CoverageReport, null);
+  const lines: string[] = ["", "TARGETS"];
+  lines.push(
+    `- Overall: ${formatThresholdPercent(resolved.overall.pass)} pass / ${formatThresholdPercent(resolved.overall.warn)} warn (${safeText(resolved.overall.sourceLabel)})`,
+  );
+  const familyEntries = Object.entries(resolved.families ?? {});
+  for (const [family, target] of familyEntries) {
+    if (!target) continue;
+    lines.push(
+      `- ${safeText(family)}: ${formatThresholdPercent(target.pass)} (${safeText(target.sourceLabel)})`,
+    );
+  }
+  return lines;
+}
+
 export function formatCoverageReport(
   report: CoverageReport,
   repoPath: string,
   exclusions: readonly CoverageExclusionNotice[] = [],
+  thresholds?: CoverageReportThresholds,
 ): string {
   const data = (report ?? {}) as Partial<CoverageReport>;
   const languageRows = safeList(data.languages);
@@ -168,6 +212,7 @@ export function formatCoverageReport(
   }
   if (marks.length > 0) overall += ` [RECOVERED RUN — ${marks.join("; ")}]`;
   out.push("", "OVERALL", overall);
+  out.push(...formatTargetSection(data, thresholds));
 
   if (recovered.length > 0) {
     out.push("", "RECOVERED RUNS (the totals above do not cover the following)");
@@ -346,6 +391,7 @@ export function formatCoverageAgentPrompt(
   exclusions: readonly CoverageExclusionNotice[] = [],
   scanFailed = false,
   focus?: CoverageAgentFocus,
+  thresholds?: CoverageReportThresholds,
 ): string {
   const instructions = [
     focus ? "Improve test coverage for the selected file, then generate artifacts that Waylode can read." : "Generate test coverage artifacts that Waylode can read for this repository.",
@@ -379,7 +425,11 @@ export function formatCoverageAgentPrompt(
       `paths ${safeStrings(family.expected_paths).join(", ") || "unknown — inspect the test configuration"}`),
     ...(families.length ? [] : ["No language plan is available. Discover languages from source and manifests before choosing a compatible exporter."]),
     "",
-    report ? formatCoverageReport(report, repoPath, exclusions) : "No scan snapshot is available. Coverage is unmeasured.",
+    report
+      ? formatCoverageReport(report, repoPath, exclusions, thresholds)
+      : thresholds
+        ? `No scan snapshot is available. Coverage is unmeasured.\nActive coverage target: ${formatThresholdPercent(thresholds.overall.pass)} pass / ${formatThresholdPercent(thresholds.overall.warn)} warn (${safeText(thresholds.overall.sourceLabel)}).`
+        : "No scan snapshot is available. Coverage is unmeasured.",
   ].join("\n");
   return boundAgentPrompt(instructions, context,
     "\n\n[Waylode context clipped; inspect the repository for the remaining languages, paths and coverage details.]");
