@@ -191,7 +191,7 @@ function bundleDeps(fault: {corrupt?: string; short?: string; fail?: string; ord
       inspected.push(request);
       fault.order?.push("inspect");
       if (fault.swapDuringInspect) writeFileSync(String(Object.values(request.files)[0]), "swapped");
-      return fault.verdict ?? {ok: true, invalid: false, violations: [], opened: Object.keys(request.files), coverage: "opened 7 of 12 installers; AppImage, dmg and rpm are not opened"};
+      return fault.verdict ?? {ok: true, invalid: false, violations: [], opened: Object.keys(request.files), coverage: "opened 9 of 14 installers; AppImage, dmg and rpm are not opened"};
     },
   };
 }
@@ -571,7 +571,7 @@ describe("remote release lifecycle", () => {
     expect(deps.fetched.sort()).toEqual([...bundleSpecs("1.2.3").map(spec => spec.asset), checksumsAssetName].sort());
     expect(order).toEqual(["inspect", "patch"]);
     expect(deps.inspected[0].binaries).toEqual(binaries);
-    expect(result.bundles).toBe("opened 7 of 12 installers; AppImage, dmg and rpm are not opened");
+    expect(result.bundles).toBe("opened 9 of 14 installers; AppImage, dmg and rpm are not opened");
     expect(existsSync(deps.downloadDir) && readdirSync(deps.downloadDir)).toEqual([]);
   });
   it("refuses stale or tampered SHA256SUMS.txt metadata before downloading any installer, and refuses corrupted SHA256SUMS.txt bytes on download", () => {
@@ -618,7 +618,7 @@ describe("remote release lifecycle", () => {
       },
     };
     const request = {...finalize, ...slow, now: () => clock, bundleBudgetMs: 700_000};
-    expect(() => runReleaseStage(request, run)).toThrow("bundle check budget exhausted after 4 of 7 bundles");
+    expect(() => runReleaseStage(request, run)).toThrow("bundle check budget exhausted after 4 of 9 bundles");
     // 700 s: three full 120 s caps, then the 4th gets the 100 s left, and the 5th starts with none.
     expect(timeouts).toEqual([120_000, 120_000, 120_000, 100_000]);
     expect(patches).toHaveLength(0);
@@ -631,7 +631,7 @@ describe("remote release lifecycle", () => {
     const deps = bundleDeps();
     const killed = {...deps, fetchAsset: () => { clock += 130_000; throw new Error("Download of x failed: spawnSync gh ETIMEDOUT"); }};
     expect(() => runReleaseStage({...finalize, ...killed, now: () => clock, bundleBudgetMs: 130_000}, run))
-      .toThrow("bundle check budget exhausted after 0 of 7 bundles");
+      .toThrow("bundle check budget exhausted after 0 of 9 bundles");
   });
   it("hands the same budget to the inspection, and surfaces its exhaustion as a refusal", () => {
     let clock = 0;
@@ -925,7 +925,7 @@ describe("attest stage", () => {
     expect(lines).toContain(`${stubDigest("Waylode_1.2.3_arm64_en-US.msi").slice("sha256:".length)}  Waylode_1.2.3_arm64_en-US.msi`);
     expect(lines).toContain(`${sha(sboms.spdx)}  ${names.spdx}`);
     expect(lines).toContain(`${sha(sboms.cargo)}  ${names.cargo}`);
-    expect(lines.every(line => /^[a-f0-9]{64} {2}Waylode[-_]1\.2\.3[-_]/.test(line))).toBe(true);
+    expect(lines.every(line => /^[a-f0-9]{64} {2}(?:Waylode|waylode-cli)[-_]1\.2\.3[-_]/.test(line))).toBe(true);
     expect([...lines].sort((a, b) => compareCodePoints(a.slice(66), b.slice(66)))).toEqual(lines);
   });
 
@@ -946,7 +946,7 @@ describe("attest stage", () => {
     expect(() => parseChecksumsManifest(`${hexA}  a\n${hexB}  a\n`)).toThrow(/duplicate entry/);
 
     const fullDraft = draft();
-    expect(verifyChecksumsManifest({version: "1.2.3", assets: fullDraft.assets, manifestText: canonicalSumsBytes.toString("utf8")}).size).toBe(14);
+    expect(verifyChecksumsManifest({version: "1.2.3", assets: fullDraft.assets, manifestText: canonicalSumsBytes.toString("utf8")}).size).toBe(16);
     // Reversed line order fails canonical format check.
     const reversed = `${canonicalSumsBytes.toString("utf8").trimEnd().split("\n").reverse().join("\n")}\n`;
     expect(() => verifyChecksumsManifest({version: "1.2.3", assets: fullDraft.assets, manifestText: reversed})).toThrow(/canonical sorted format/);
