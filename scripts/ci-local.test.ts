@@ -134,6 +134,7 @@ describe("ci:local mirrors the workflows it stands in for", () => {
       "crates/waylode-worktree/Cargo.toml",
       "crates/waylode-gate-proxy/Cargo.toml",
       "src-tauri/crates/waylode-vt/Cargo.toml",
+      "src-tauri/crates/waylode-protocol/Cargo.toml",
     ];
     for (const line of cargo) {
       expect(manifests.some((manifest) => line.includes(manifest))).toBe(true);
@@ -163,6 +164,23 @@ describe("ci:local mirrors the workflows it stands in for", () => {
       }
     },
   );
+
+  it("tests src-tauri/crates/waylode-protocol with --locked and --no-fail-fast, matching ci.yml and release.yml", () => {
+    const manifest = "src-tauri/crates/waylode-protocol/Cargo.toml";
+    const gate = GATES.find((g) => g.id === "protocol-tests");
+    expect(gate).toBeDefined();
+    const cmd = commandLine(gate!);
+    expect(cmd).toContain(`--manifest-path ${manifest}`);
+    expect(cmd).toContain("--locked");
+    expect(cmd).toContain("--no-fail-fast");
+    expect(gate!.covers?.length).toBeGreaterThan(0);
+    const ci = workflow("ci.yml");
+    const release = workflow("release.yml");
+    for (const covered of gate!.covers ?? []) {
+      expect(ci).toContain(covered);
+      expect(release).toContain(covered);
+    }
+  });
 
   it("runs the WKWebView sweep CI runs, and only where it can", () => {
     expect(workflow("ci.yml")).toContain("bun run test:webkit:all");
