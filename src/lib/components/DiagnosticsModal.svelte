@@ -83,6 +83,7 @@
     cardScale,
     cardScaleOut,
   } from "../ui/transitions";
+  import { disclosureTriggerAttrs } from "../ui/disclosure";
   import { trapFocus } from "../ui/focusTrap";
   import { scrollEdgeFade } from "../ui/scrollEdgeFade";
   import { LAYERS } from "../ui/layers";
@@ -751,8 +752,7 @@
                 <button
                   type="button"
                   class="flex flex-1 min-w-0 items-center gap-2 text-left cursor-pointer"
-                  aria-expanded={open}
-                  aria-controls={`diagnostic-occurrences-${groupDomId(group.key)}`}
+                  {...disclosureTriggerAttrs({ open, controls: `diagnostic-occurrences-${groupDomId(group.key)}` })}
                   title={open ? "Hide each occurrence" : "Show each occurrence"}
                   onclick={() => (expanded = { ...expanded, [group.key]: !open })}
                 >

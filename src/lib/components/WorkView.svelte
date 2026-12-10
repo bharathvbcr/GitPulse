@@ -44,6 +44,7 @@
   import { tick, untrack } from "svelte";
   import { currentRepoPath, repoStore } from "../stores/repoStore";
   import { openExternal } from "../desktop/openExternal";
+  import { disclosureTriggerAttrs } from "../ui/disclosure";
   import {
     AlertTriangle,
     ArrowDown,
@@ -574,8 +575,7 @@
       class="gp-btn shrink-0"
       data-testid="overview-conflicts-btn"
       disabled={!$repoStore.currentPath || $repoStore.isBare}
-      aria-expanded={canOpenConflicts ? conflictsOpen : undefined}
-      aria-controls={canOpenConflicts && conflictsOpen ? WORK_CONFLICTS_ID : undefined}
+      {...disclosureTriggerAttrs({ open: canOpenConflicts ? conflictsOpen : undefined, controls: WORK_CONFLICTS_ID })}
       aria-label={conflictsBtn[1]}
       title={conflictsBtn[2]}
       onclick={showConflicts}

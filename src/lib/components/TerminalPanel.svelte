@@ -307,6 +307,7 @@
   import { LAYERS } from "../ui/layers";
   import { createMoveCoalescer } from "../terminal/fitSchedule";
   import { popover, restoreFocusTo, popoverExit } from "../ui/popover";
+  import { disclosureTriggerAttrs } from "../ui/disclosure";
 
   /** The shared wire shape; aliased for this panel's existing call sites. */
   type TerminalRunResponse = TerminalRunResult;
@@ -6268,9 +6269,7 @@
             type="button"
             class="gp-btn max-w-32 truncate" data-size="sm"
             aria-label="New session type"
-            aria-haspopup="listbox"
-            aria-expanded={launcherMenuOpen}
-            aria-controls="terminal-launcher-menu"
+            {...disclosureTriggerAttrs({ open: launcherMenuOpen, controls: "terminal-launcher-menu", haspopup: "listbox" })}
             title="Choose what the next session or tab opens"
             onclick={() => launcherMenuOpen ? closeChrome() : openLauncherMenu()}
           >

@@ -34,6 +34,7 @@
   import { stepSearchIndex, TERMINAL_SEARCH_QUERY_LIMIT } from "../terminal/tabSearch";
   import { launcherLabel, offeredSessionKind, sessionTypesFor, type SessionKind } from "../terminal/tabs";
   import { popover, restoreFocusTo, popoverExit } from "../ui/popover";
+  import { disclosureTriggerAttrs } from "../ui/disclosure";
   import LauncherIcon from "./LauncherIcon.svelte";
   import RepoLogo from "./RepoLogo.svelte";
 
@@ -582,8 +583,7 @@
       data-testid="terminal-pill-search"
       aria-label="Search terminals, agents, or repositories"
       aria-autocomplete="list"
-      aria-expanded={isSearching}
-      aria-controls={isSearching ? "terminal-pill-results" : undefined}
+      {...disclosureTriggerAttrs({ open: isSearching, controls: "terminal-pill-results" })}
       aria-activedescendant={isSearching ? activeOptionId : undefined}
       placeholder="Search agents, repositories, or new session…"
       bind:value={searchQuery}

@@ -21,6 +21,7 @@
     type TagCleanupPlan,
   } from "../ops/model";
   import { manviSectionId } from "../ui/manviFocus";
+  import { disclosureTriggerAttrs } from "../ui/disclosure";
 
   /**
    * Branch and tag cleanup, as a disclosure on Work → Overview.
@@ -280,8 +281,7 @@
     type="button"
     class="flex w-full items-center gap-1.5 rounded-xl border border-edge px-3 py-2 text-meta font-medium text-textMuted hover:bg-surfaceHover"
     onclick={() => (open = !open)}
-    aria-expanded={open}
-    aria-controls="branch-tag-cleanup-body"
+    {...disclosureTriggerAttrs({ open, controls: "branch-tag-cleanup-body" })}
   >
     <ChevronRight size={13} class="shrink-0 transition-transform {open ? 'rotate-90' : ''}" />
     Branch and tag cleanup

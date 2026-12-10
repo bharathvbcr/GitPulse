@@ -271,8 +271,8 @@ describe("WorkView", () => {
     expect(headerActionStart).toBeGreaterThan(-1);
     expect(source.indexOf("{#if $repoStore.currentPath}")).toBeGreaterThan(headerActionStart);
     const headerButtonTag = source.slice(source.lastIndexOf("<button", headerActionStart), source.indexOf(">", headerActionStart) + 1);
-    expect(headerButtonTag).toContain("aria-expanded=");
-    expect(headerButtonTag).toContain("aria-controls=");
+    expect(headerButtonTag).toContain("disclosureTriggerAttrs(");
+    expect(headerButtonTag).toContain("WORK_CONFLICTS_ID");
     expect(headerButtonTag).toContain("aria-label=");
     expect(headerButtonTag).toContain("disabled={!$repoStore.currentPath || $repoStore.isBare}");
 

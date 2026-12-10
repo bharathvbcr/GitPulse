@@ -2,6 +2,7 @@
   import { repoStore } from "../stores/repoStore";
   import { hostPlatform } from "../stores/platformStore";
   import { shortcutTextLabel } from "../ui/platformCopy";
+  import { disclosureTriggerAttrs } from "../ui/disclosure";
   import { PanelBottom } from "@lucide/svelte";
   import { onDestroy, untrack } from "svelte";
   import type { LeaseWaiter } from "../stores/hostLoadStore";
@@ -203,8 +204,7 @@
       {@attach trackPill}
       data-testid="terminal-pill"
       aria-pressed={$repoStore.terminalOpen}
-      aria-expanded={menuOpen}
-      aria-controls="terminal-pill-menu"
+      {...disclosureTriggerAttrs({ open: menuOpen, controls: "terminal-pill-menu" })}
       aria-label={pillLabel}
       onclick={toggleDock}
       onkeydown={onPillKeydown}

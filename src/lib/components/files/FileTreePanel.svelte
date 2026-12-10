@@ -2,6 +2,7 @@
   import { tick, untrack, type Snippet } from "svelte";
   import { densityStore } from "../../stores/densityStore";
   import { rowHeight } from "../../ui/density";
+  import { disclosureTriggerAttrs } from "../../ui/disclosure";
   import { currentRepoPath, repoStore, type FileStatus } from "../../stores/repoStore";
   import { currentHeadTip } from "../../stores/headTip";
   import { listFolderFiles, listRepoFiles, peekRepoListing } from "../../files/repoListing";
@@ -1533,8 +1534,7 @@
       <button
         type="button"
         onclick={() => (filtersPinned = !filtersOpen)}
-        aria-expanded={filtersOpen}
-        aria-controls="file-tree-filters"
+        {...disclosureTriggerAttrs({ open: filtersOpen, controls: "file-tree-filters" })}
         title="Sort and file-type filters"
         aria-label="Sort and file-type filters"
         class="gp-icon-btn {filtersOpen ? 'text-accent bg-accent/15' : ''}"

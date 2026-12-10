@@ -58,6 +58,7 @@
     type AutoScanBackoff,
   } from "../runtime/autoScan";
   import { openExternal as openExternalUrl } from "../desktop/openExternal";
+  import { disclosureTriggerAttrs } from "../ui/disclosure";
   import {
     ShieldAlert,
     RefreshCw,
@@ -1419,8 +1420,7 @@
         type="button"
         class="gp-btn ml-auto shrink-0"
         data-size="sm"
-        aria-expanded={agentPreviewOpen}
-        aria-controls="health-agent-prompt-preview"
+        {...disclosureTriggerAttrs({ open: agentPreviewOpen, controls: "health-agent-prompt-preview" })}
         onclick={() => (agentPreviewOpen = !agentPreviewOpen)}
       >
         Preview prompt

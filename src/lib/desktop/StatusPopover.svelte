@@ -9,6 +9,7 @@
   import { formatFetchAge, statusDetailRows, statusInsights, statusKeyAction, statusShortcuts } from "./menuState";
   import { formatRemainingSecs } from "../awake/format";
   import { createAdaptiveTimer } from "../runtime/adaptiveTimer";
+  import { disclosureTriggerAttrs } from "../ui/disclosure";
   let { snapshot, error = null, pending = false, material = "opaque", onaction }: {
     snapshot: MenuState | null; error?: string | null; pending?: boolean;
     material?: "opaque" | "preview" | "native";
@@ -422,7 +423,7 @@
           onclick={() => act(snapshot.traySummary.id)}>
           {card.primaryLabel}<ArrowUpRight size={15} />
         </button>
-        <button class="disclosure" data-testid="status-details-toggle" aria-expanded={expanded} aria-controls="status-details" onclick={() => expanded = !expanded}>
+        <button class="disclosure" data-testid="status-details-toggle" {...disclosureTriggerAttrs({ open: expanded, controls: "status-details" })} onclick={() => expanded = !expanded}>
           <span><ChevronRight size={13} class={expanded ? "expanded" : ""} />Details</span>
           <span class="live" class:degraded={card.watchStatus === "degraded"}>
             <span></span>{card.watchStatus === "watching" ? "Live" : card.watchStatus === "degraded" ? "Not live" : "Connecting"}

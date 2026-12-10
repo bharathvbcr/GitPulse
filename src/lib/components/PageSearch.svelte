@@ -39,6 +39,7 @@
   import { diagnostics } from "../diagnostics/diagnostics";
   import { hostPlatform } from "../stores/platformStore";
   import { shortcutTextLabel } from "../ui/platformCopy";
+  import { disclosureTriggerAttrs } from "../ui/disclosure";
   import { activeSectionFor } from "../views/viewRegistry";
   import { FOCUS_PAGE_SEARCH_EVENT, FOCUS_SUSPECTS_SYMPTOM_EVENT } from "../views/commitFilter";
   import { MAX_QUERY_LENGTH } from "../palette/modes";
@@ -189,8 +190,7 @@
     spellcheck="false"
     role="combobox"
     aria-label={label}
-    aria-expanded={cardOpen}
-    aria-controls={cardOpen ? "page-palette-listbox" : undefined}
+    {...disclosureTriggerAttrs({ open: cardOpen, controls: "page-palette-listbox" })}
     aria-autocomplete="list"
     aria-activedescendant={cardOpen ? activeOption : undefined}
     placeholder={inPalette ? copy.placeholder : provider?.placeholder}

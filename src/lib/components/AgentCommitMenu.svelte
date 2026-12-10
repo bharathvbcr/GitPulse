@@ -24,6 +24,7 @@
   import { copyText } from "../desktop/clipboard";
   import { portal } from "../dom/portal";
   import { popover, restoreFocusTo, type DismissReason, type PopoverOptions, popoverExit } from "../ui/popover";
+  import { disclosureTriggerAttrs } from "../ui/disclosure";
   import { LAYERS } from "../ui/layers";
   import { describeFailure } from "../ui/copy/describeFailure";
   import SettingSegment from "./SettingSegment.svelte";
@@ -348,9 +349,7 @@
       bind:this={triggerEl}
       type="button"
       onclick={toggle}
-      aria-expanded={open}
-      aria-haspopup="dialog"
-      aria-controls={open ? panelId : undefined}
+      {...disclosureTriggerAttrs({ open, controls: panelId, haspopup: "dialog" })}
       aria-label="Ask agent"
       disabled={Boolean(disabledReason)}
       title={disabledReason ?? "Ask Antigravity or Claude to quickly commit these changes"}
@@ -364,9 +363,7 @@
       bind:this={triggerEl}
       type="button"
       onclick={toggle}
-      aria-expanded={open}
-      aria-haspopup="dialog"
-      aria-controls={open ? panelId : undefined}
+      {...disclosureTriggerAttrs({ open, controls: panelId, haspopup: "dialog" })}
       disabled={Boolean(disabledReason)}
       title={disabledReason ?? "Ask Antigravity or Claude to quickly commit these changes"}
       aria-label={iconOnly ? "Ask agent" : undefined}
@@ -381,9 +378,7 @@
       bind:this={triggerEl}
       type="button"
       onclick={toggle}
-      aria-expanded={open}
-      aria-haspopup="dialog"
-      aria-controls={open ? panelId : undefined}
+      {...disclosureTriggerAttrs({ open, controls: panelId, haspopup: "dialog" })}
       disabled={Boolean(disabledReason)}
       title={disabledReason ?? "Ask Antigravity or Claude to review changes and commit"}
       class="gp-btn text-textMuted hover:text-textPrimary"

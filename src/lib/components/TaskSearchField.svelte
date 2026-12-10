@@ -11,6 +11,7 @@
    */
   import { Search } from "@lucide/svelte";
   import { LAYERS } from "../ui/layers";
+  import { disclosureTriggerAttrs } from "../ui/disclosure";
   import { MAX_QUERY_TEXT, replaceToken, suggest, tokenAtCaret, type QuerySuggestion, type SuggestionSources } from "../workbench/taskQuery";
 
   let { id, value = $bindable(""), sources, busy = false, describedby, title }: {
@@ -88,8 +89,7 @@
     role="combobox"
     aria-label="Search tasks"
     aria-autocomplete="list"
-    aria-expanded={open}
-    aria-controls={listId}
+    {...disclosureTriggerAttrs({ open, controls: listId })}
     aria-activedescendant={open && active >= 0 ? `${listId}-${active}` : undefined}
     aria-describedby={describedby}
     aria-busy={busy}
