@@ -269,6 +269,12 @@ pub struct CodeintelStatus {
     pub total_symbols: Option<u32>,
     pub total_edges: Option<u32>,
     pub reason: Option<String>,
+    #[serde(default)]
+    pub coverage_gaps: Option<serde_json::Value>,
+    #[serde(default)]
+    pub quarantined_count: Option<usize>,
+    #[serde(default)]
+    pub resolution_rate: Option<serde_json::Value>,
 }
 
 /// Locates the code intelligence SQLite database for a repository.
@@ -1153,7 +1159,63 @@ fn status_unavailable(db_path: String, reason: String) -> CodeintelStatus {
         total_symbols: None,
         total_edges: None,
         reason: Some(reason),
+        coverage_gaps: None,
+        quarantined_count: None,
+        resolution_rate: None,
     }
+}
+
+/// Renders the ten `StoreStatus::coverage_gaps` categories in the exact shape
+/// `devmap-serve` emits from `protocol::coverage_gaps_json`.
+fn coverage_gaps_json(status: &devmap_store::StoreStatus) -> serde_json::Value {
+    let sample = |gap: &devmap_store::CoverageGapSample| {
+        serde_json::json!({
+            "total": gap.total,
+            "shown": gap.shown.len(),
+            "truncated": gap.truncated(),
+            "paths": gap.shown.iter().map(|row| serde_json::json!({
+                "path": row.path,
+                "reason": row.reason,
+            })).collect::<Vec<_>>(),
+        })
+    };
+    let over_limit = {
+        let gap = &status.coverage_gaps.over_limit;
+        serde_json::json!({
+            "total": gap.total,
+            "shown": gap.shown.len(),
+            "truncated": gap.truncated(),
+            "paths": gap.shown.iter().map(|row| {
+                let sizes = devmap_extract::model::DiscoverySkipReason::parse_over_limit(&row.reason);
+                serde_json::json!({
+                    "path": row.path,
+                    "reason": row.reason,
+                    "bytes": sizes.map(|(bytes, _)| bytes),
+                    "limit": sizes.map(|(_, limit)| limit),
+                })
+            }).collect::<Vec<_>>(),
+        })
+    };
+    serde_json::json!({
+        "discovery_refused": sample(&status.coverage_gaps.discovery_refused),
+        "parse_failed": sample(&status.coverage_gaps.parse_failed),
+        "pattern_recovered": sample(&status.coverage_gaps.pattern_recovered),
+        "call_blind": sample(&status.coverage_gaps.call_blind),
+        "import_blind": sample(&status.coverage_gaps.import_blind),
+        "not_parsed": sample(&status.coverage_gaps.not_parsed),
+        "partial_parse": sample(&status.coverage_gaps.partial_parse),
+        "resolution_budget": sample(&status.coverage_gaps.resolution_budget),
+        "over_limit": over_limit,
+        "excluded_by_policy": sample(&status.coverage_gaps.excluded_by_policy),
+    })
+}
+
+fn latest_resolution_rate_json(store: &Store) -> Option<serde_json::Value> {
+    store
+        .latest_resolution_rate()
+        .ok()
+        .flatten()
+        .and_then(|rate| serde_json::to_value(rate).ok())
 }
 
 fn evaluate_zero_copy_status(
@@ -1244,6 +1306,9 @@ pub fn status(repo_path: &str) -> CodeintelStatus {
                 total_symbols: u32::try_from(summary.node_count).ok(),
                 total_edges: u32::try_from(summary.edge_count).ok(),
                 reason: None,
+                coverage_gaps: Some(coverage_gaps_json(&summary)),
+                quarantined_count: Some(summary.quarantined_count),
+                resolution_rate: latest_resolution_rate_json(&store),
             }
         }
         OpenedRepoStore::Stacked {
@@ -1284,6 +1349,9 @@ pub fn status(repo_path: &str) -> CodeintelStatus {
                 total_symbols: u32::try_from(summary.node_count).ok(),
                 total_edges: u32::try_from(summary.edge_count).ok(),
                 reason: None,
+                coverage_gaps: Some(coverage_gaps_json(&summary)),
+                quarantined_count: Some(summary.quarantined_count),
+                resolution_rate: latest_resolution_rate_json(&store),
             }
         }
     }
@@ -5417,6 +5485,88 @@ pub(crate) mod tests {
             "total_symbols was hardcoded None, so the hook renderer's \
              'N symbols across M files' always said zero"
         );
+    }
+
+    #[test]
+    fn status_exposes_all_ten_coverage_gaps_quarantined_count_and_resolution_rate() {
+        let repo = repo_with_one_generation();
+        let root = repo.path().to_string_lossy().to_string();
+
+        // Seed a persisted resolution_rate on the latest generation so we
+        // verify status reads and forwards it verbatim.
+        let conn = rusqlite::Connection::open(map_path(repo.path())).expect("open fixture db");
+        conn.execute(
+            "UPDATE generations SET analysis_json = ?1 WHERE id = 1",
+            [serde_json::json!({
+                "resolution_rate": {
+                    "resolved_sites": 8,
+                    "unresolved_sites": 2,
+                    "explained_sites": 1,
+                    "gross_permille": 800,
+                    "net_permille": 889,
+                    "by_language": {}
+                }
+            })
+            .to_string()],
+        )
+        .expect("seed resolution_rate");
+        conn.close().expect("close fixture db");
+
+        let stat = status(&root);
+        assert!(stat.available, "status refused: {:?}", stat.reason);
+        assert_eq!(stat.quarantined_count, Some(0));
+
+        let gaps = stat
+            .coverage_gaps
+            .as_ref()
+            .expect("coverage_gaps must be populated");
+        for key in [
+            "discovery_refused",
+            "parse_failed",
+            "pattern_recovered",
+            "call_blind",
+            "import_blind",
+            "not_parsed",
+            "partial_parse",
+            "resolution_budget",
+            "over_limit",
+            "excluded_by_policy",
+        ] {
+            let bucket = &gaps[key];
+            assert!(bucket.is_object(), "missing coverage_gaps.{key}: {gaps}");
+            assert!(bucket["total"].is_u64(), "missing total on {key}: {bucket}");
+            assert!(bucket["shown"].is_u64(), "missing shown on {key}: {bucket}");
+            assert!(
+                bucket["truncated"].is_boolean(),
+                "missing truncated on {key}: {bucket}"
+            );
+            assert!(
+                bucket["paths"].is_array(),
+                "missing paths on {key}: {bucket}"
+            );
+        }
+
+        let rate = stat
+            .resolution_rate
+            .as_ref()
+            .expect("resolution_rate must be populated when persisted");
+        assert_eq!(rate["resolved_sites"], 8);
+        assert_eq!(rate["unresolved_sites"], 2);
+
+        // Legacy serialized payloads omitting the new fields must still deserialize.
+        let legacy: CodeintelStatus = serde_json::from_value(serde_json::json!({
+            "available": true,
+            "db_path": "/tmp/devmap.sqlite",
+            "generation_id": 1,
+            "total_files": 1,
+            "total_symbols": 2,
+            "total_edges": 1,
+            "reason": null
+        }))
+        .expect("legacy CodeintelStatus JSON must deserialize cleanly");
+        assert!(legacy.coverage_gaps.is_none());
+        assert!(legacy.quarantined_count.is_none());
+        assert!(legacy.resolution_rate.is_none());
     }
 
     /// The file count falls back rather than attributing another build's number.
