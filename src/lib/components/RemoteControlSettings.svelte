@@ -103,7 +103,8 @@
         ptySessionId = next.active_sessions[0].session_id;
       }
       if (!ptyMobileDeviceId) {
-        const firstActive = next.paired_devices.find((d) => !d.revoked);
+        const now = Math.floor(Date.now() / 1000);
+        const firstActive = next.paired_devices.find((d) => !d.revoked && d.expires_at > now);
         if (firstActive) ptyMobileDeviceId = firstActive.device_id;
       }
     } catch (err) {
@@ -264,12 +265,14 @@
   );
 
   const keychainLabel = $derived(
-    snapshot?.keychain_status === "unlocked"
+    snapshot?.keychain_status.state === "unlocked"
       ? "Unlocked"
-      : snapshot?.keychain_status === "locked"
+      : snapshot?.keychain_status.state === "keychain_locked"
         ? "Locked"
         : "Unavailable",
   );
+
+  const canSaveConfig = $derived(!busy && (!isTauri() || snapshot !== null));
 </script>
 
 <div class="space-y-4">
@@ -435,7 +438,7 @@
           <button
             type="button"
             class="gp-btn gp-btn-primary text-xs"
-            disabled={busy}
+            disabled={!canSaveConfig}
             onclick={() => void handleSaveConfig()}
           >
             Save Configuration
@@ -462,7 +465,7 @@
         </div>
         <div class="flex items-center gap-2 text-[11px]">
           <span
-            class="inline-flex items-center gap-1 px-2 py-0.5 rounded-full {snapshot?.keychain_status === 'unlocked'
+            class="inline-flex items-center gap-1 px-2 py-0.5 rounded-full {snapshot?.keychain_status.state === 'unlocked'
               ? 'bg-[var(--gp-success)]/15 text-[var(--gp-success)]'
               : 'bg-[var(--gp-warning)]/15 text-[var(--gp-warning)]'}"
           >
@@ -660,6 +663,10 @@
                       <span class="text-[10px] px-1.5 py-0.5 rounded bg-[var(--gp-danger)]/15 text-[var(--gp-danger)]">
                         Revoked
                       </span>
+                    {:else if device.expires_at <= nowSecs}
+                      <span class="text-[10px] px-1.5 py-0.5 rounded bg-[var(--gp-warning)]/15 text-[var(--gp-warning)]">
+                        Expired
+                      </span>
                     {/if}
                   </div>
                   <div class="text-[11px] font-mono text-[var(--gp-text-muted)] truncate">
@@ -729,7 +736,7 @@
             disabled={busy}
           />
           <datalist id="remote-paired-device-ids">
-            {#each (snapshot?.paired_devices ?? []).filter((d) => !d.revoked) as dev (dev.device_id)}
+            {#each (snapshot?.paired_devices ?? []).filter((d) => !d.revoked && d.expires_at > nowSecs) as dev (dev.device_id)}
               <option value={dev.device_id}>{dev.name}</option>
             {/each}
           </datalist>

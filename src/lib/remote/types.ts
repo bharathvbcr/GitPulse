@@ -5,7 +5,10 @@
 
 export type RemoteTier = "free" | "pro" | "team" | "enterprise";
 
-export type KeychainStatus = "unlocked" | "locked" | "unavailable";
+export type KeychainStatus =
+  | { state: "unlocked"; access_group: string }
+  | { state: "keychain_locked"; reason: string }
+  | { state: "unavailable"; reason: string };
 
 export type RemoteApprovalState =
   | { state: "active"; updated_at_ms: number }
@@ -97,9 +100,9 @@ export function defaultRemoteControlConfig(): RemoteControlConfig {
     version: 1,
     tier: "free",
     remote_control_enabled: false,
-    relay_url: "wss://relay.waylode.dev",
+    relay_url: null,
     pty_input_entitled: false,
-    keychain_access_group: "dev.waylode.remote",
+    keychain_access_group: "com.gitpulse.desktop.shared",
     org_policy_bundle: null,
     workspace_roots: [],
     allow_insecure_loopback: false,

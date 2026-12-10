@@ -1960,15 +1960,46 @@ fn pairing_qr_payload_matches_mobile_v1_contract() {
         .chars()
         .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_'));
 
-    // Safety code: NNN-NNN
+    // Safety code: NNN-NNN deterministically derived from SHA-256(domain || host_x25519 || pairing_token).
     let sc = payload.safety_code.as_bytes();
     assert_eq!(sc.len(), 7);
     assert!(sc[0..3].iter().all(|b| b.is_ascii_digit()));
     assert_eq!(sc[3], b'-');
     assert!(sc[4..7].iter().all(|b| b.is_ascii_digit()));
 
+    {
+        use sha2::{Digest, Sha256};
+        let mut hasher = Sha256::new();
+        hasher.update(b"waylode-pairing-safety-code/v1\0");
+        hasher.update(&decoded_pub);
+        hasher.update(payload.pairing_token.as_bytes());
+        let digest = hasher.finalize();
+        let expected_num =
+            u32::from_be_bytes([digest[0], digest[1], digest[2], digest[3]]) % 1_000_000;
+        let expected_code = format!("{:03}-{:03}", expected_num / 1000, expected_num % 1000);
+        assert_eq!(payload.safety_code, expected_code);
+    }
+
     assert!(payload.expires_at_ms > now_ms);
     assert!(payload.expires_at_ms <= now_ms + 10 * 60 * 1000);
+}
+
+#[test]
+fn relay_http_base_url_enforces_tls_for_non_loopback_hosts() {
+    assert_eq!(
+        super::relay_http_base_url("wss://relay.gitpulse.dev/v1/host/ws").unwrap(),
+        "https://relay.gitpulse.dev"
+    );
+    let loopback_url = format!("{}://127.0.0.1:8080/v1/host/ws", "ws");
+    assert_eq!(
+        super::relay_http_base_url(&loopback_url).unwrap(),
+        "http://127.0.0.1:8080"
+    );
+    let remote_insecure_url = format!("{}://relay.example.com/v1/host/ws", "ws");
+    assert!(
+        super::relay_http_base_url(&remote_insecure_url).is_err(),
+        "non-loopback cleartext ws must be rejected"
+    );
 }
 
 #[test]
@@ -2018,6 +2049,58 @@ fn pair_and_revoke_device_increments_revocation_version_and_marks_revoked() {
         .update(rev_list, now)
         .expect("signed revocation list must verify");
     assert!(rev_cache.is_revoked("mob_iphone_99"));
+
+    // Re-pairing a previously revoked device_id must be rejected.
+    let repair_err = super::commands::pair_device_with_identity_seed(
+        dir.path(),
+        &identity_seed,
+        &super::commands::PairMobileDeviceRequest {
+            device_id: "mob_iphone_99".into(),
+            name: "Reused iPhone".into(),
+            x25519_pub_b64: base64::engine::general_purpose::STANDARD.encode([0x22u8; 32]),
+            ed25519_pub_b64: base64::engine::general_purpose::STANDARD.encode([0x33u8; 32]),
+            approval_pub_p256_b64: None,
+            ttl_days: Some(30),
+        },
+        now + 1,
+    );
+    assert!(
+        repair_err.is_err(),
+        "re-pairing a revoked device_id must fail"
+    );
+
+    // Revoking a second device increments version to 2 and preserves the first revocation.
+    let rev_list_2 = super::commands::revoke_device_with_identity_seed(
+        dir.path(),
+        &identity_seed,
+        "mob_ipad_100",
+        now + 2,
+    )
+    .expect("second revoke_device_with_identity_seed");
+    assert_eq!(rev_list_2.version, 2);
+    assert!(rev_list_2
+        .revoked_device_ids
+        .contains(&"mob_iphone_99".to_string()));
+    assert!(rev_list_2
+        .revoked_device_ids
+        .contains(&"mob_ipad_100".to_string()));
+
+    // Corrupt persisted revocation list must error rather than being overwritten.
+    std::fs::write(
+        dir.path().join(super::commands::REVOCATION_LIST_FILE),
+        b"{not-valid-json",
+    )
+    .expect("write corrupt revocation file");
+    assert!(
+        super::commands::revoke_device_with_identity_seed(
+            dir.path(),
+            &identity_seed,
+            "mob_ipad_101",
+            now + 3,
+        )
+        .is_err(),
+        "corrupt revocation list must propagate error instead of overwriting"
+    );
 }
 
 #[test]

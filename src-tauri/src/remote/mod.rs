@@ -146,14 +146,26 @@ impl InboxSnapshotProvider for DaemonInboxSnapshotProvider {
     }
 }
 
-/// Converts a `wss://` (or test `ws://`) relay URL to its corresponding HTTPS
-/// (or HTTP) base URL for `/v1/identity/revocations` refreshes.
+/// Converts a `wss://` (or loopback-only test `ws`) relay URL to its corresponding
+/// HTTPS (or loopback HTTP) base URL for `/v1/identity/revocations` refreshes.
 pub(crate) fn relay_http_base_url(relay_ws_url: &str) -> Result<String, String> {
     let mut parsed =
         url::Url::parse(relay_ws_url).map_err(|e| format!("invalid relay_url: {e}"))?;
     let next_scheme = match parsed.scheme() {
         "wss" => "https",
-        "ws" => "http",
+        "ws" => {
+            let is_loopback = matches!(
+                parsed.host_str(),
+                Some("localhost" | "127.0.0.1" | "::1" | "[::1]")
+            );
+            if !is_loopback {
+                return Err(
+                    "insecure cleartext ws scheme is only permitted for loopback test hosts"
+                        .to_string(),
+                );
+            }
+            "http"
+        }
         other => return Err(format!("unsupported relay scheme {other}")),
     };
     parsed
@@ -786,23 +798,49 @@ pub fn run_relay_with_trust_anchor(
                                                 applied = true;
                                             }
                                         }
+                                        let mut resolve_error: Option<String> = None;
                                         if !applied {
                                             let cp = router_cp
                                                 .lock()
                                                 .unwrap_or_else(std::sync::PoisonError::into_inner)
                                                 .clone();
-                                            if let Some(service) = cp {
-                                                let _ = service.resolve_approval_signed(&decision);
+                                            match cp {
+                                                Some(service) => {
+                                                    match service.resolve_approval_signed(&decision)
+                                                    {
+                                                        Ok(_) => applied = true,
+                                                        Err(err) => {
+                                                            resolve_error = Some(err.to_string());
+                                                        }
+                                                    }
+                                                }
+                                                None => {
+                                                    resolve_error = Some(
+                                                        "control-plane service unavailable".into(),
+                                                    );
+                                                }
                                             }
                                         }
-                                        ApprovalResolvedEvent {
-                                            ticket_id: decision.ticket_id.clone(),
-                                            host_id: router_host_id.clone(),
-                                            outcome: ApprovalOutcome::Applied,
-                                            applied_decision: Some(kind),
-                                            resolved_by: Some(from_device.clone()),
-                                            reason: None,
-                                            resolved_at: now,
+                                        if applied {
+                                            ApprovalResolvedEvent {
+                                                ticket_id: decision.ticket_id.clone(),
+                                                host_id: router_host_id.clone(),
+                                                outcome: ApprovalOutcome::Applied,
+                                                applied_decision: Some(kind),
+                                                resolved_by: Some(from_device.clone()),
+                                                reason: None,
+                                                resolved_at: now,
+                                            }
+                                        } else {
+                                            ApprovalResolvedEvent {
+                                                ticket_id: decision.ticket_id.clone(),
+                                                host_id: router_host_id.clone(),
+                                                outcome: ApprovalOutcome::Rejected,
+                                                applied_decision: None,
+                                                resolved_by: Some(from_device.clone()),
+                                                reason: resolve_error,
+                                                resolved_at: now,
+                                            }
                                         }
                                     }
                                     Err(err) => ApprovalResolvedEvent {
@@ -1014,7 +1052,14 @@ pub fn run_relay_with_trust_anchor(
                         let _ = service.set_remote_approval_active(false);
                         let _ = service.release_all_holds("daemon_shutdown");
                     }
-                    TunnelSessionEnd::GoingAway(_) | TunnelSessionEnd::TransportError(_) => {}
+                    TunnelSessionEnd::GoingAway(reason) => {
+                        let _ = service.set_remote_approval_active(false);
+                        let _ = service.release_all_holds(&format!("relay_going_away: {reason}"));
+                    }
+                    TunnelSessionEnd::TransportError(reason) => {
+                        let _ = service.set_remote_approval_active(false);
+                        let _ = service.release_all_holds(&format!("relay_disconnected: {reason}"));
+                    }
                 }
             }
         },

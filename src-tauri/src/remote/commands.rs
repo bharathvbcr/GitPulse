@@ -154,17 +154,27 @@ pub fn derive_host_id() -> String {
     }
 }
 
+/// Process-wide lock serializing read-modify-write mutations to remote-control
+/// JSON files (`remote-control.json`, `remote-paired-devices.json`,
+/// `remote-revocations.json`) so concurrent IPC calls never clobber each other.
+fn remote_state_lock() -> &'static Mutex<()> {
+    static LOCK: OnceLock<Mutex<()>> = OnceLock::new();
+    LOCK.get_or_init(|| Mutex::new(()))
+}
+
 /// Atomically writes a private `0600` JSON file inside `config_dir`.
 fn write_private_json<T: Serialize>(
     config_dir: &Path,
     filename: &str,
     value: &T,
 ) -> Result<PathBuf, String> {
+    static TMP_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     crate::fs_entry::ensure_private_dir(config_dir)?;
     let bytes =
         serde_json::to_vec_pretty(value).map_err(|e| format!("serialize {filename}: {e}"))?;
     let target = config_dir.join(filename);
-    let tmp = config_dir.join(format!("{filename}.tmp.{}", std::process::id()));
+    let seq = TMP_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let tmp = config_dir.join(format!("{filename}.tmp.{}.{seq}", std::process::id()));
     let _ = std::fs::remove_file(&tmp);
     let mut opts = std::fs::OpenOptions::new();
     opts.write(true).create_new(true);
@@ -189,20 +199,46 @@ fn write_private_json<T: Serialize>(
     Ok(target)
 }
 
+/// Strictly loads paired device records, returning `Ok(vec![])` only when the
+/// file does not exist and propagating read/parse errors so corrupt state is
+/// never silently overwritten.
+pub fn try_load_paired_devices(config_dir: &Path) -> Result<Vec<PairedDeviceRecord>, String> {
+    let path = config_dir.join(PAIRED_DEVICES_FILE);
+    let raw = match std::fs::read_to_string(&path) {
+        Ok(raw) => raw,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(e) => return Err(format!("read {}: {e}", path.display())),
+    };
+    serde_json::from_str(&raw).map_err(|e| format!("parse {}: {e}", path.display()))
+}
+
 /// Loads paired device records from `config_dir/remote-paired-devices.json`.
 pub fn load_paired_devices(config_dir: &Path) -> Vec<PairedDeviceRecord> {
-    let path = config_dir.join(PAIRED_DEVICES_FILE);
-    let Ok(raw) = std::fs::read_to_string(&path) else {
-        return Vec::new();
+    try_load_paired_devices(config_dir).unwrap_or_default()
+}
+
+/// Strictly loads persisted `SignedRevocationList`, returning `Ok(None)` only
+/// when the file does not exist and propagating read/parse errors so corrupt
+/// state is never silently overwritten.
+pub fn try_load_persisted_revocation_list(
+    config_dir: &Path,
+) -> Result<Option<SignedRevocationList>, String> {
+    let path = config_dir.join(REVOCATION_LIST_FILE);
+    let raw = match std::fs::read_to_string(&path) {
+        Ok(raw) => raw,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(format!("read {}: {e}", path.display())),
     };
-    serde_json::from_str(&raw).unwrap_or_default()
+    let parsed: SignedRevocationList =
+        serde_json::from_str(&raw).map_err(|e| format!("parse {}: {e}", path.display()))?;
+    Ok(Some(parsed))
 }
 
 /// Loads persisted `SignedRevocationList` from `config_dir/remote-revocations.json`.
 pub fn load_persisted_revocation_list(config_dir: &Path) -> Option<SignedRevocationList> {
-    let path = config_dir.join(REVOCATION_LIST_FILE);
-    let raw = std::fs::read_to_string(&path).ok()?;
-    serde_json::from_str(&raw).ok()
+    try_load_persisted_revocation_list(config_dir)
+        .ok()
+        .flatten()
 }
 
 /// Builds a `v: 1` pairing QR payload accepted by `parsePairingQrPayload`.
@@ -369,7 +405,18 @@ pub fn save_remote_config_in_dir(
         cfg.keychain_access_group =
             crate::remote::config::DEFAULT_KEYCHAIN_ACCESS_GROUP.to_string();
     }
-    cfg.save_to_dir(config_dir)?;
+    {
+        let _guard = remote_state_lock()
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        cfg.save_to_dir(config_dir)?;
+    }
+    if cfg.tier == Tier::Free || !cfg.remote_control_enabled {
+        let lock_dir = config_dir.join("wayloded");
+        if relay_running(&lock_dir).ok().flatten().is_some() {
+            return stop_relay_sidecar_in_dir(config_dir);
+        }
+    }
     remote_status_in_dir(config_dir)
 }
 
@@ -398,7 +445,7 @@ pub fn provision_trust_anchors_in_dir(
         .map_err(|e| e.to_string())?;
 
     // Initialize version-1 empty SignedRevocationList if none exists yet.
-    if load_persisted_revocation_list(config_dir).is_none() {
+    if try_load_persisted_revocation_list(config_dir)?.is_none() {
         let now = now_unix_secs();
         if let Ok(list) = issue_revocation_list(&identity_seed, 1, now, now + 24 * 3600, Vec::new())
         {
@@ -466,31 +513,45 @@ pub fn pair_device_with_identity_seed(
     };
 
     let ttl_days = i64::from(req.ttl_days.unwrap_or(30).clamp(1, 30));
-    let cert = issue_device_certificate(
-        identity_seed,
-        req.device_id.trim(),
-        DeviceKind::Mobile,
-        req.name.trim(),
-        &ed_pub,
-        &x_pub,
-        p256_bytes.as_deref(),
-        now_secs,
-        now_secs + ttl_days * 24 * 3600,
-    )
-    .map_err(|e| e.to_string())?;
+    let cert = {
+        let _guard = remote_state_lock()
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let device_id = req.device_id.trim();
+        if let Some(rev) = try_load_persisted_revocation_list(config_dir)? {
+            if rev.revoked_device_ids.iter().any(|id| id == device_id) {
+                return Err(format!(
+                    "device_id '{device_id}' was previously revoked; generate a new device_id to re-pair"
+                ));
+            }
+        }
+        let cert = issue_device_certificate(
+            identity_seed,
+            device_id,
+            DeviceKind::Mobile,
+            req.name.trim(),
+            &ed_pub,
+            &x_pub,
+            p256_bytes.as_deref(),
+            now_secs,
+            now_secs + ttl_days * 24 * 3600,
+        )
+        .map_err(|e| e.to_string())?;
 
-    let mut devices = load_paired_devices(config_dir);
-    devices.retain(|d| d.device_id != cert.device_id);
-    devices.push(PairedDeviceRecord {
-        device_id: cert.device_id.clone(),
-        name: cert.name.clone(),
-        kind: cert.kind,
-        created_at: cert.created_at,
-        expires_at: cert.expires_at,
-        revoked: false,
-        certificate: cert.clone(),
-    });
-    write_private_json(config_dir, PAIRED_DEVICES_FILE, &devices)?;
+        let mut devices = try_load_paired_devices(config_dir)?;
+        devices.retain(|d| d.device_id != cert.device_id);
+        devices.push(PairedDeviceRecord {
+            device_id: cert.device_id.clone(),
+            name: cert.name.clone(),
+            kind: cert.kind,
+            created_at: cert.created_at,
+            expires_at: cert.expires_at,
+            revoked: false,
+            certificate: cert.clone(),
+        });
+        write_private_json(config_dir, PAIRED_DEVICES_FILE, &devices)?;
+        cert
+    };
 
     // Best-effort notify running relay daemon so it accepts the new mobile cert immediately.
     let _ = send_control_request(
@@ -515,33 +576,39 @@ pub fn revoke_device_with_identity_seed(
     if device_id.is_empty() {
         return Err("device_id must not be empty".into());
     }
-    let prior = load_persisted_revocation_list(config_dir);
-    let next_version = prior.as_ref().map_or(1, |l| l.version.saturating_add(1));
-    let mut revoked_ids = prior.map(|l| l.revoked_device_ids).unwrap_or_default();
-    if !revoked_ids.iter().any(|id| id == device_id) {
-        revoked_ids.push(device_id.to_string());
-    }
-    revoked_ids.sort();
-    revoked_ids.dedup();
-
-    let list = issue_revocation_list(
-        identity_seed,
-        next_version,
-        now_secs,
-        now_secs + 24 * 3600,
-        revoked_ids,
-    )
-    .map_err(|e| e.to_string())?;
-
-    write_private_json(config_dir, REVOCATION_LIST_FILE, &list)?;
-
-    let mut devices = load_paired_devices(config_dir);
-    for dev in &mut devices {
-        if dev.device_id == device_id {
-            dev.revoked = true;
+    let list = {
+        let _guard = remote_state_lock()
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let prior = try_load_persisted_revocation_list(config_dir)?;
+        let next_version = prior.as_ref().map_or(1, |l| l.version.saturating_add(1));
+        let mut revoked_ids = prior.map(|l| l.revoked_device_ids).unwrap_or_default();
+        if !revoked_ids.iter().any(|id| id == device_id) {
+            revoked_ids.push(device_id.to_string());
         }
-    }
-    write_private_json(config_dir, PAIRED_DEVICES_FILE, &devices)?;
+        revoked_ids.sort();
+        revoked_ids.dedup();
+
+        let list = issue_revocation_list(
+            identity_seed,
+            next_version,
+            now_secs,
+            now_secs + 24 * 3600,
+            revoked_ids,
+        )
+        .map_err(|e| e.to_string())?;
+
+        write_private_json(config_dir, REVOCATION_LIST_FILE, &list)?;
+
+        let mut devices = try_load_paired_devices(config_dir)?;
+        for dev in &mut devices {
+            if dev.device_id == device_id {
+                dev.revoked = true;
+            }
+        }
+        write_private_json(config_dir, PAIRED_DEVICES_FILE, &devices)?;
+        list
+    };
 
     // Also revoke any in-process fallback PTY consents for this device.
     in_process_pty_gate()
@@ -678,15 +745,29 @@ pub fn start_relay_sidecar_in_dir(
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null());
-    cmd.spawn_locked()
+    let mut child = cmd
+        .spawn_locked()
         .map_err(|e| format!("failed to spawn {} --relay: {e}", bin.display()))?;
 
     // Wait briefly for the daemon to acquire wayloded-relay.lock.
+    let mut started = false;
     for _ in 0..20 {
         if relay_running(&lock_dir).ok().flatten().is_some() {
+            started = true;
             break;
         }
+        if let Ok(Some(status)) = child.try_wait() {
+            return Err(format!(
+                "wayloded --relay exited during startup ({status}); check configuration and OS keychain trust anchors"
+            ));
+        }
         std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+    if !started && relay_running(&lock_dir).ok().flatten().is_none() {
+        return Err(
+            "wayloded --relay did not acquire its relay lock during startup; check logs and OS keychain status"
+                .into(),
+        );
     }
     remote_status_in_dir(config_dir)
 }

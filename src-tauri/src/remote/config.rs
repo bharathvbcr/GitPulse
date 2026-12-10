@@ -338,8 +338,13 @@ impl RemoteControlConfig {
                 MAX_REMOTE_CONFIG_BYTES
             ));
         }
+        static SAVE_TMP_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let seq = SAVE_TMP_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let target = config_dir.join(REMOTE_CONFIG_FILE);
-        let tmp = config_dir.join(format!("{REMOTE_CONFIG_FILE}.tmp.{}", std::process::id()));
+        let tmp = config_dir.join(format!(
+            "{REMOTE_CONFIG_FILE}.tmp.{}.{seq}",
+            std::process::id()
+        ));
         match std::fs::remove_file(&tmp) {
             Ok(()) => {}
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
