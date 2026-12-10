@@ -152,6 +152,27 @@ describe("universal-build codesign shim", () => {
       expect(recorded[0]).toContain("-d");
     });
 
+    it("forwards Developer ID identity, Hardened Runtime, and secure timestamp flags to every sibling helper", () => {
+      const identity = "Developer ID Application: Waylode (TEAM123456)";
+      const recorded = withRecorder((dir, env) => {
+        writeSiblingBins(dir, declaredBinaries);
+        execFileSync(
+          shimPath,
+          ["--force", "--options", "runtime", "--timestamp", "--sign", identity, join(dir, MAIN_BINARY)],
+          { env: { ...process.env, ...env } },
+        );
+        return readFileSync(env.RECORD as string, "utf8").trim().split("\n");
+      });
+
+      expect(recorded).toHaveLength(declaredBinaries.length);
+      for (const line of recorded) {
+        expect(line).toContain("--options runtime");
+        expect(line).toContain("--timestamp");
+        expect(line).toContain(identity);
+      }
+      expect(recorded.at(-1)?.endsWith(`/${MAIN_BINARY}`)).toBe(true);
+    });
+
     it("skips a helper that is not in the directory rather than inventing a file", () => {
       const recorded = withRecorder((dir, env) => {
         writeFileSync(join(dir, MAIN_BINARY), "");

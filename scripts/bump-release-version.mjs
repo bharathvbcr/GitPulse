@@ -6,7 +6,7 @@
  *
  * Updates:
  *   - package.json (`version`)
- *   - src-tauri/tauri.conf.json (`version`, `bundle.windows.wix.version`, `bundle.targets`)
+ *   - src-tauri/tauri.conf.json (`version`, `bundle.macOS.bundleVersion`, `bundle.windows.wix.version`, `bundle.targets`)
  *   - src-tauri/Cargo.toml (`[package].version`)
  *   - src-tauri/Cargo.lock (`waylode` entry)
  *   - crates/<name>/Cargo.toml & Cargo.lock for companion crates that depend on `waylode`, plus APP_VERSIONED_CRATES
@@ -29,6 +29,7 @@ import {
   defaultSources,
   discoverCrateLocks,
   discoverPluginPackages,
+  macOSBundleVersion,
   msiVersion,
   parseCargoLockVersion,
   parseCargoTomlName,
@@ -320,7 +321,7 @@ export function bumpReleaseVersion(options) {
     }),
   );
 
-  // 2. src-tauri/tauri.conf.json (version + bundle.windows.wix.version + bundle.targets)
+  // 2. src-tauri/tauri.conf.json (version + bundle.macOS.bundleVersion + bundle.windows.wix.version + bundle.targets)
   plan(sources.tauriConfPath, (src) =>
     rewriteJson(src, (doc) => {
       doc.version = version;
@@ -329,6 +330,18 @@ export function bumpReleaseVersion(options) {
       }
       const bundle = /** @type {Record<string, unknown>} */ (doc.bundle);
       bundle.targets = isBeta ? [...BETA_BUNDLE_TARGETS] : "all";
+      const expectedMacOS = macOSBundleVersion(version);
+      if (expectedMacOS !== null) {
+        if (!bundle.macOS || typeof bundle.macOS !== "object" || Array.isArray(bundle.macOS)) {
+          bundle.macOS = {};
+        }
+        const macOS = /** @type {Record<string, unknown>} */ (bundle.macOS);
+        macOS.bundleVersion = expectedMacOS;
+      } else if (bundle.macOS && typeof bundle.macOS === "object" && !Array.isArray(bundle.macOS)) {
+        const macOS = /** @type {Record<string, unknown>} */ (bundle.macOS);
+        delete macOS.bundleVersion;
+        if (Object.keys(macOS).length === 0) delete bundle.macOS;
+      }
       const expectedWix = msiVersion(version);
       if (expectedWix !== null) {
         if (!bundle.windows || typeof bundle.windows !== "object" || Array.isArray(bundle.windows)) {
@@ -468,6 +481,7 @@ export function bumpReleaseVersion(options) {
     version,
     tag: `v${version}`,
     channel: isBeta ? "beta" : "stable",
+    macOSBundleVersion: macOSBundleVersion(version),
     wixVersion: msiVersion(version),
     bundleTargets: isBeta ? [...BETA_BUNDLE_TARGETS] : "all",
     dryRun,
@@ -534,6 +548,7 @@ export function formatReport(result) {
   const lines = [`Release version bump (${mode}: ${result.version ?? "<invalid>"})`, ""];
   if (result.ok) {
     lines.push(`  channel        : ${result.channel}`);
+    lines.push(`  macOS.bundleVer: ${result.macOSBundleVersion ?? "<removed (stable)>"}`);
     lines.push(`  wix.version    : ${result.wixVersion ?? "<removed (stable)>"}`);
     lines.push(`  bundle.targets : ${JSON.stringify(result.bundleTargets)}`);
     lines.push("", `  ${result.dryRun ? "would update" : "updated"} (${result.updated.length}):`);
