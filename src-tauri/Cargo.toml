@@ -105,6 +105,9 @@ sha2 = "0.10"
 # Shared audited protocol, canonical JSON/SHA-256 hashing, DeviceCertificate +
 # SignedRevocationList verification, and P-256 hardware approval verification.
 waylode-protocol = { path = "crates/waylode-protocol" }
+# Server-side VT screen state and ANSI snapshot serializer for waylode-ptyd
+# (and the non-Unix in-process engine).
+waylode-vt = { path = "crates/waylode-vt" }
 rayon = "1.12"
 # The async runtime `pools::install_async_runtime` builds and hands to tauri.
 # Pinned to the version already resolved in Cargo.lock (the framework's own

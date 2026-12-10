@@ -13,10 +13,10 @@ fn manifest_dir() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR"))
 }
 
-/// The resolved version of the only `vte` package in Cargo.lock.
-fn locked_vte_version() -> String {
-    let lock = std::fs::read_to_string(manifest_dir().join("Cargo.lock"))
-        .unwrap_or_else(|e| panic!("cannot read Cargo.lock: {e}"));
+/// The resolved version of the only `vte` package in `lock_path`.
+fn locked_vte_version_in(lock_path: &Path) -> String {
+    let lock = std::fs::read_to_string(lock_path)
+        .unwrap_or_else(|e| panic!("cannot read {}: {e}", lock_path.display()));
     let versions: Vec<String> = lock
         .split("[[package]]")
         .filter(|block| block.lines().any(|l| l.trim() == "name = \"vte\""))
@@ -34,9 +34,31 @@ fn locked_vte_version() -> String {
     assert_eq!(
         versions.len(),
         1,
-        "expected exactly one vte in Cargo.lock, found {versions:?}"
+        "expected exactly one vte in {}, found {versions:?}",
+        lock_path.display()
     );
     versions[0].clone()
+}
+
+/// The resolved version of the only `vte` package in Cargo.lock, verified to
+/// match `src-tauri/Cargo.lock` when present.
+fn locked_vte_version() -> String {
+    let own = locked_vte_version_in(&manifest_dir().join("Cargo.lock"));
+    if let Some(app_lock) = manifest_dir()
+        .parent()
+        .and_then(Path::parent)
+        .map(|p| p.join("Cargo.lock"))
+        .filter(|p| p.is_file())
+    {
+        let app_vte = locked_vte_version_in(&app_lock);
+        assert_eq!(
+            own,
+            app_vte,
+            "waylode-vt/Cargo.lock resolves vte {own}, but {} resolves vte {app_vte}",
+            app_lock.display()
+        );
+    }
+    own
 }
 
 fn cargo_homes() -> Vec<PathBuf> {

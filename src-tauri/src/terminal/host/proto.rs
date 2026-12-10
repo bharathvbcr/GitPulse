@@ -25,7 +25,10 @@ use std::io::{self, Read, Write};
 /// so its sessions cannot say "waiting on you": it is another protocol's host.
 /// 6 added `SpawnRequest.isolation` (`Option<IsolationSpawnSpec>`) for runtime
 /// isolation postures (`Native` / `Contained` / `Container`).
-pub const PROTOCOL: u32 = 6;
+/// 7 added chunked server-side `waylode-vt` attach snapshots
+/// (`HostFrame::AttachSnapshot`) with flow-controlled acknowledgements
+/// (`Request::SnapshotAck`).
+pub const PROTOCOL: u32 = 7;
 
 /// Longest JSON header accepted. A spawn request (argv and environment are
 /// bounded at 128 KiB each by `validate_pty_options`) is the largest a caller
@@ -69,6 +72,12 @@ pub enum Request {
     /// The view painted `bytes` of `session`'s output. Answered inline, with
     /// the window's refusal when it owes nothing that large.
     Ack {
+        session: String,
+        bytes: usize,
+    },
+    /// The app received `bytes` of `session`'s chunked attach snapshot,
+    /// releasing credit in the host's decoupled snapshot flow window.
+    SnapshotAck {
         session: String,
         bytes: usize,
     },
@@ -182,6 +191,14 @@ pub enum HostFrame {
     /// The payload is output for `session`'s current view.
     Output {
         session: String,
+    },
+    /// One chunk (`<= MAX_PAYLOAD_BYTES`) of `session`'s serialized `waylode-vt`
+    /// attach snapshot. `seq` is 0-based and monotonically increasing; `done`
+    /// marks the final chunk of the snapshot before live output resumes.
+    AttachSnapshot {
+        session: String,
+        seq: u32,
+        done: bool,
     },
     /// `session` will send nothing more; its exit follows.
     End {
@@ -520,7 +537,7 @@ mod tests {
     /// named for the protocol.
     #[test]
     fn the_transcript_request_has_a_pinned_shape_and_lives_on_protocol_three() {
-        assert_eq!(PROTOCOL, 6);
+        assert_eq!(PROTOCOL, 7);
         assert_ne!(
             crate::terminal::host::socket_name(PROTOCOL),
             crate::terminal::host::socket_name(3)
@@ -798,5 +815,35 @@ mod tests {
         .unwrap();
         let back_iso: Envelope = serde_json::from_str(&wire_iso).unwrap();
         assert_eq!(back_iso.request, Request::Spawn { request: req_iso });
+    }
+
+    #[test]
+    fn protocol_seven_attach_snapshot_and_ack_round_trip() {
+        let mut wire = Vec::new();
+        let snap = HostFrame::AttachSnapshot {
+            session: "term-1-a".into(),
+            seq: 2,
+            done: true,
+        };
+        let payload = b"\x1b[0mhello\r\n";
+        write_frame(&mut wire, &snap, payload).unwrap();
+        let ack = Envelope {
+            id: 42,
+            request: Request::SnapshotAck {
+                session: "term-1-a".into(),
+                bytes: payload.len(),
+            },
+        };
+        write_frame(&mut wire, &ack, b"").unwrap();
+
+        let mut input = wire.as_slice();
+        let (header, got_payload) = read_frame(&mut input).unwrap().unwrap();
+        assert_eq!(decode::<HostFrame>(&header).unwrap(), snap);
+        assert_eq!(got_payload, payload);
+
+        let (header, got_payload) = read_frame(&mut input).unwrap().unwrap();
+        assert_eq!(decode::<Envelope>(&header).unwrap(), ack);
+        assert!(got_payload.is_empty());
+        assert!(read_frame(&mut input).unwrap().is_none());
     }
 }
