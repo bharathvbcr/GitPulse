@@ -659,7 +659,10 @@ const DIRTY_SCAN_FAN_OUT: usize = 4;
 
 use crate::engine::cow_clone::clone_ignored_caches;
 use crate::engine::portless::{detect_worktree_routes, PortlessSnapshot, WorktreeRouteInfo};
-use crate::engine::worktree_hooks::run_repo_hooks;
+use crate::engine::worktree_hooks::{
+    allocate_worktree_port_block, build_worktree_hook_env, release_worktree_port_block,
+    run_repo_hooks,
+};
 
 /// Diff stats for uncommitted changes in a worktree (`HEAD±`).
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
@@ -710,6 +713,12 @@ pub struct WorktreeInfo {
     /// an absent count never reads the same as a clean one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub scan_note: Option<String>,
+    /// Start of this worktree's allocated 10-port block (`WAYLODE_PORT`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub port_start: Option<u16>,
+    /// End of this worktree's allocated 10-port block (`WAYLODE_PORT_END`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub port_end: Option<u16>,
     /// The paths the same `git status` read that produced `dirty_files`
     /// returned, so a caller that wants both does not read twice. Never
     /// crosses IPC: it is a hand-off between Rust callers, not part of the
@@ -3157,6 +3166,11 @@ where
 }
 
 fn info_from(idx: usize, entry: ParsedWorktree, scan: WorktreeScan) -> WorktreeInfo {
+    let lease = if entry.is_bare {
+        None
+    } else {
+        Some(allocate_worktree_port_block(Path::new(&entry.path)))
+    };
     WorktreeInfo {
         name: display_name(&entry.path),
         is_main: idx == 0,
@@ -3165,6 +3179,8 @@ fn info_from(idx: usize, entry: ParsedWorktree, scan: WorktreeScan) -> WorktreeI
         main_divergence: scan.divergence,
         active_routes: scan.routes,
         scan_note: scan.note,
+        port_start: lease.map(|l| l.port_start),
+        port_end: lease.map(|l| l.port_end),
         status_read: scan.status_read,
         path: entry.path,
         head: entry.head,
@@ -4756,18 +4772,14 @@ pub fn add_worktree_configured(
         };
         if run_hooks {
             let repo = validate_repo(repo_path)?;
-            let branch_name = new_branch.unwrap_or("");
-            match run_repo_hooks(
-                &repo,
-                Path::new(&created.path),
-                "post_create",
-                &[
-                    ("WAYLODE_BRANCH", branch_name),
-                    ("WAYLODE_WORKTREE_PATH", &created.path),
-                    ("GITPULSE_BRANCH", branch_name),
-                    ("GITPULSE_WORKTREE_PATH", &created.path),
-                ],
-            ) {
+            let wt_dir = Path::new(&created.path);
+            let lease = allocate_worktree_port_block(wt_dir);
+            let env_owned = build_worktree_hook_env(&repo, wt_dir, new_branch, None, lease);
+            let env_refs: Vec<(&str, &str)> = env_owned
+                .iter()
+                .map(|(k, v)| (k.as_str(), v.as_str()))
+                .collect();
+            match run_repo_hooks(&repo, wt_dir, "post_create", &env_refs) {
                 Ok(outcome) => created.hook_notice = outcome.skipped,
                 Err(e) => created.hook_error = Some(e.into_message()),
             }
@@ -4936,20 +4948,15 @@ pub fn add_worktree_with_devmap(
         created.cache_error = report.error();
         created.low_disk = report.low_disk;
     }
+    let lease = allocate_worktree_port_block(target);
     if run_hooks {
         let repo = validate_repo(repo_path)?;
-        let branch_name = new_branch.unwrap_or("");
-        match run_repo_hooks(
-            &repo,
-            target,
-            "post_create",
-            &[
-                ("WAYLODE_BRANCH", branch_name),
-                ("WAYLODE_WORKTREE_PATH", &created.path),
-                ("GITPULSE_BRANCH", branch_name),
-                ("GITPULSE_WORKTREE_PATH", &created.path),
-            ],
-        ) {
+        let env_owned = build_worktree_hook_env(&repo, target, new_branch, None, lease);
+        let env_refs: Vec<(&str, &str)> = env_owned
+            .iter()
+            .map(|(k, v)| (k.as_str(), v.as_str()))
+            .collect();
+        match run_repo_hooks(&repo, target, "post_create", &env_refs) {
             Ok(outcome) => created.hook_notice = outcome.skipped,
             Err(e) => created.hook_error = Some(e.into_message()),
         }
@@ -5783,20 +5790,14 @@ pub(crate) fn merge_and_teardown_configured(
 
     // 2. Pre-merge hooks
     let mut hook_notices: Vec<String> = Vec::new();
-    hook_notices.extend(
-        run_repo_hooks(
-            &repo,
-            &worktree,
-            "pre_merge",
-            &[
-                ("WAYLODE_BRANCH", &branch),
-                ("WAYLODE_WORKTREE_PATH", &worktree.to_string_lossy()),
-                ("GITPULSE_BRANCH", &branch),
-                ("GITPULSE_WORKTREE_PATH", &worktree.to_string_lossy()),
-            ],
-        )?
-        .skipped,
-    );
+    let merge_lease = allocate_worktree_port_block(&worktree);
+    let pre_merge_env =
+        build_worktree_hook_env(&repo, &worktree, Some(&branch), Some(target), merge_lease);
+    let pre_merge_refs: Vec<(&str, &str)> = pre_merge_env
+        .iter()
+        .map(|(k, v)| (k.as_str(), v.as_str()))
+        .collect();
+    hook_notices.extend(run_repo_hooks(&repo, &worktree, "pre_merge", &pre_merge_refs)?.skipped);
 
     // A seeded background index refresh may still be writing into the lane.
     // Held after the pre-merge hooks, which run in the lane and may themselves
@@ -5957,19 +5958,18 @@ pub(crate) fn merge_and_teardown_configured(
 
     // 7. Post-merge hooks
     let mut hook_error = None;
-    match run_repo_hooks(
-        &repo,
-        &repo,
-        "post_merge",
-        &[
-            ("WAYLODE_BRANCH", &branch),
-            ("WAYLODE_TARGET_BRANCH", target),
-            ("GITPULSE_BRANCH", &branch),
-            ("GITPULSE_TARGET_BRANCH", target),
-        ],
-    ) {
+    let post_merge_env =
+        build_worktree_hook_env(&repo, &worktree, Some(&branch), Some(target), merge_lease);
+    let post_merge_refs: Vec<(&str, &str)> = post_merge_env
+        .iter()
+        .map(|(k, v)| (k.as_str(), v.as_str()))
+        .collect();
+    match run_repo_hooks(&repo, &repo, "post_merge", &post_merge_refs) {
         Ok(outcome) => hook_notices.extend(outcome.skipped),
         Err(e) => hook_error = Some(e.into_message()),
+    }
+    if worktree_removed {
+        release_worktree_port_block(&worktree);
     }
 
     Ok(MergeTeardownResult {
@@ -7748,6 +7748,12 @@ pub struct WorktreeRemoval {
     /// [`MergeTeardownResult::sweep_problems`].
     #[serde(default)]
     pub sweep_problems: Vec<String>,
+    /// A `pre_remove` hook failed during a forced removal.
+    #[serde(default)]
+    pub hook_error: Option<String>,
+    /// `pre_remove` hooks were listed in `.gitpulse/hooks` but not approved, so none ran.
+    #[serde(default)]
+    pub hook_notice: Option<String>,
 }
 
 /// Removes a linked worktree. Git refuses the main worktree itself.
@@ -7806,9 +7812,12 @@ pub fn remove_worktree_with(
                 Some(Path::new(&plain_path_text(target_path))),
                 None,
             );
+            release_worktree_port_block(Path::new(&plain_path_text(target_path)));
             return Ok(WorktreeRemoval {
                 cleanup_error: None,
                 sweep_problems,
+                hook_error: None,
+                hook_notice: None,
             });
         }
         let target = validate_repo(target_path)?;
@@ -7822,9 +7831,12 @@ pub fn remove_worktree_with(
         Some(Path::new(&plain_path_text(target_path))),
         None,
     );
+    release_worktree_port_block(Path::new(&plain_path_text(target_path)));
     Ok(WorktreeRemoval {
         cleanup_error: finish_teardown(aside, delete_aside),
         sweep_problems,
+        hook_error: None,
+        hook_notice: None,
     })
 }
 

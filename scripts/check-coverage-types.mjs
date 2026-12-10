@@ -197,7 +197,8 @@ export const CONTRACTS = Object.freeze([
   { label: "pr-worktree", rustPath: rust("github", "pr_worktree.rs"), tsPath: ts("github", "prActions.ts"), structs: ["PrWorktreeOpened"] },
   // The hooks file as the approval dialog shows it: `approved` decides whether
   // the panel offers to approve, so a renamed field would read as unapproved.
-  { label: "worktree-hooks", rustPath: rust("engine", "worktree_hooks.rs"), tsPath: ts("branches", "types.ts"), structs: ["WorktreeHooksPreview", "WorktreeHooksConfig"] },
+  { label: "worktree-hooks", rustPath: rust("engine", "worktree_hooks.rs"), tsPath: ts("branches", "types.ts"), structs: ["WorktreeHooksPreview", "WorktreeHooksConfig", "HookPhaseOverrides", "WorktreeRunAction", "HookExecutionResult", "WorktreeHooksImportDraft", "WorktreeIncludeDocument"] },
+  { label: "worktree-include-scan", rustPath: rust("leak_scan", "worktree_include.rs"), tsPath: ts("branches", "types.ts"), structs: ["WorktreeIncludeWarning", "WorktreeIncludeScan"] },
   // A commit refused for want of an identity offers to set one from these;
   // a renamed field would prefill nothing and look like "no identity".
   { label: "git-identity", rustPath: rust("engine", "git_writer.rs"), tsPath: ts("repos", "gitPreflight.ts"), structs: ["GitIdentity"] },

@@ -14,7 +14,7 @@
   import { describeError } from "../ui/copy/describeFailure";
   import Checkbox from "./Checkbox.svelte";
   import Skeleton from "./Skeleton.svelte";
-  import { worktreeSetupNotices, type WorktreeHooksPreview, type WorktreeInfo, type WorktreeRouteInfo } from "../branches/types";
+  import { worktreeSetupNotices, type HookExecutionResult, type WorktreeHooksPreview, type WorktreeInfo, type WorktreeRouteInfo, type WorktreeRunAction } from "../branches/types";
   import { toastStore } from "../stores/toastStore";
   import type { TaskScope, TaskView } from "../tasks/types";
   import { loadWorktreeTasks } from "../tasks/bindings";
@@ -42,6 +42,8 @@
     ChevronLeft,
     ChevronRight,
     Layers,
+    Play,
+    Settings,
   } from "@lucide/svelte";
   import {
     buildBatchMergeLanes,
@@ -111,6 +113,65 @@
   let hooksPreview = $state<WorktreeHooksPreview | null>(null);
   let hooksError = $state<string | null>(null);
   let hooksBusy = $state(false);
+  let availableRunActions = $state<WorktreeRunAction[]>([]);
+  let runningActionPath = $state<string | null>(null);
+
+  function configureWorktreeEnv() {
+    window.dispatchEvent(
+      new CustomEvent("waylode:open-settings", { detail: { section: "worktree_env" } }),
+    );
+  }
+
+  async function refreshAvailableRunActions(repo: string, epoch: number) {
+    try {
+      const preview = await invoke<WorktreeHooksPreview | null>("cmd_preview_worktree_hooks", {
+        repoPath: repo,
+      });
+      if (!tabScope.isCurrent(epoch) || $repoStore.currentPath !== repo) return;
+      const seen = new Set<string>();
+      const actions: WorktreeRunAction[] = [];
+      for (const a of preview?.local_config?.run_actions ?? []) {
+        if (!seen.has(a.id)) {
+          seen.add(a.id);
+          actions.push(a);
+        }
+      }
+      for (const a of preview?.config?.run_actions ?? []) {
+        if (!seen.has(a.id)) {
+          seen.add(a.id);
+          actions.push(a);
+        }
+      }
+      availableRunActions = actions;
+    } catch {
+      if (tabScope.isCurrent(epoch)) availableRunActions = [];
+    }
+  }
+
+  async function runWorktreeAction(wt: WorktreeInfo) {
+    const repo = $repoStore.currentPath;
+    if (!repo) return;
+    const action = availableRunActions[0];
+    if (!action) {
+      configureWorktreeEnv();
+      return;
+    }
+    if (runningActionPath === wt.path) return;
+    runningActionPath = wt.path;
+    try {
+      const result = await invoke<HookExecutionResult>("cmd_run_worktree_action", {
+        repoPath: repo,
+        worktreePath: wt.path,
+        actionId: action.id,
+        branch: wt.branch,
+      });
+      toastStore.info(`${action.label} finished in ${wt.name} (${result.duration_ms}ms)`);
+    } catch (err: unknown) {
+      toastStore.error(describeError(err, `run action ${action.label}`));
+    } finally {
+      if (runningActionPath === wt.path) runningActionPath = null;
+    }
+  }
 
   async function readHooksPreview() {
     const repo = $repoStore.currentPath;
@@ -267,6 +328,8 @@
       hooksPreview = null;
       hooksError = null;
       hooksBusy = false;
+      availableRunActions = [];
+      runningActionPath = null;
       forkTarget = null;
       if (forkTimer !== null) clearTimeout(forkTimer);
       forkTimer = null;
@@ -287,6 +350,7 @@
     inflight = guard;
     isLoading = true;
     error = null;
+    void refreshAvailableRunActions(repo, tabScope.epoch);
     try {
       // The rows render diff stats, divergence from the default branch and dev-server
       // routes, which only the full scan measures; a listing that does not
@@ -997,6 +1061,15 @@
     </span>
     <div class="flex items-center gap-1">
       <button
+        onclick={configureWorktreeEnv}
+        title="Configure worktree environment"
+        aria-label="Configure worktree environment"
+        data-testid="worktrees-configure-env"
+        class="p-0.5 rounded-full hover:bg-surfaceHover hover:text-accent transition-colors"
+      >
+        <Settings size={11} />
+      </button>
+      <button
         onclick={prune}
         title="Prune stale worktree metadata"
         aria-label="Prune stale worktree metadata"
@@ -1074,7 +1147,7 @@
             <p class="text-danger">{hooksError}</p>
           {:else if hooksBusy && !hooksPreview}
             <p>Reading the hooks file…</p>
-          {:else if !hooksPreview}
+          {:else if !hooksPreview || !hooksPreview.file}
             <p>This repository has no hooks file.</p>
           {:else}
             <p>
@@ -1274,6 +1347,16 @@
                it to a keyboard. -->
           <div class="absolute right-0 top-1/2 -translate-y-1/2 flex items-center gap-0.5 rounded-full bg-surfaceHover pl-1 opacity-0 pointer-events-none group-hover:opacity-100 group-hover:pointer-events-auto group-focus-within:opacity-100 group-focus-within:pointer-events-auto">
             <button
+              onclick={() => void runWorktreeAction(wt)}
+              disabled={runningActionPath === wt.path}
+              title={availableRunActions.length > 0 ? `Run ${availableRunActions[0].label} in ${wt.name}` : "Configure a Run action in Worktree Environment settings"}
+              aria-label={availableRunActions.length > 0 ? `Run ${availableRunActions[0].label} in ${wt.name}` : `Configure Run action for ${wt.name}`}
+              data-testid="worktree-run-action"
+              class="p-0.5 rounded-full {runningActionPath === wt.path ? 'opacity-50 cursor-not-allowed text-accent' : 'hover:bg-surfaceHover hover:text-accent'}"
+            >
+              <Play size={11} class={runningActionPath === wt.path ? "animate-pulse" : ""} />
+            </button>
+            <button
               onclick={() => open(wt)}
               title={hasOpenTab(wt) ? "Show tab" : "Open"}
               aria-label={hasOpenTab(wt) ? `Show the open tab for ${wt.name}` : `Open ${wt.name}`}
@@ -1386,6 +1469,15 @@
             {/if}
             {#if wt.is_bare}
               <span class="gp-chip shrink-0" data-tone="neutral" data-kind="count">bare</span>
+            {/if}
+            {#if wt.port_start != null}
+              <span
+                class="gp-chip shrink-0 font-mono"
+                data-tone="neutral"
+                data-kind="count"
+                data-testid="worktree-port-label"
+                title="Allocated port block: {wt.port_start}–{wt.port_end ?? wt.port_start + 9} (WAYLODE_PORT)"
+              >:{wt.port_start}</span>
             {/if}
             <span
               class="truncate text-micro font-mono text-textMuted"

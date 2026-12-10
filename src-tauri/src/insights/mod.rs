@@ -2720,6 +2720,8 @@ fn unlisted_info(target: &str) -> WorktreeInfo {
         main_divergence: None,
         active_routes: Vec::new(),
         scan_note: None,
+        port_start: None,
+        port_end: None,
         status_read: worktree::StatusRead::NotRead,
     }
 }
@@ -3539,6 +3541,8 @@ mod tests {
             main_divergence: None,
             active_routes: Vec::new(),
             scan_note: None,
+            port_start: None,
+            port_end: None,
             status_read: worktree::StatusRead::NotRead,
         }
     }
@@ -5345,6 +5349,8 @@ mod tests {
             main_divergence: None,
             active_routes: Vec::new(),
             scan_note: None,
+            port_start: None,
+            port_end: None,
             status_read: worktree::StatusRead::NotRead,
         };
         let items: Vec<WorktreeSummary> = [

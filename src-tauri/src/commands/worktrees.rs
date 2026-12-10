@@ -273,6 +273,100 @@ pub async fn cmd_approve_worktree_hooks(
     .await
 }
 
+/// Saves shared `.gitpulse/hooks.json` in `repo_path` without granting approval.
+#[tauri::command(async)]
+pub async fn cmd_save_worktree_hooks(
+    repo_path: String,
+    config: crate::engine::worktree_hooks::WorktreeHooksConfig,
+) -> Result<crate::engine::worktree_hooks::WorktreeHooksPreview, IpcError> {
+    off_thread(move || {
+        let repo = crate::engine::git_cli::validate_repo(&repo_path)?;
+        crate::engine::save_worktree_hooks(&repo, config)
+    })
+    .await
+}
+
+/// Saves untracked per-repository local hook overrides under Waylode's config directory.
+#[tauri::command(async)]
+pub async fn cmd_save_local_worktree_hooks(
+    repo_path: String,
+    config: crate::engine::worktree_hooks::WorktreeHooksConfig,
+) -> Result<crate::engine::worktree_hooks::WorktreeHooksConfig, IpcError> {
+    off_thread(move || {
+        let repo = crate::engine::git_cli::validate_repo(&repo_path)?;
+        crate::engine::save_local_worktree_hooks(&repo, config)
+    })
+    .await
+}
+
+/// Read-only importer for `conductor.json` or `.conductor/settings.toml`.
+/// Returns an editable draft without writing files or granting approval.
+#[tauri::command(async)]
+pub async fn cmd_import_conductor_hooks(
+    repo_path: String,
+) -> Result<crate::engine::worktree_hooks::WorktreeHooksImportDraft, IpcError> {
+    off_thread(move || {
+        let repo = crate::engine::git_cli::validate_repo(&repo_path)?;
+        crate::engine::import_conductor_hooks(&repo)
+    })
+    .await
+}
+
+/// Read-only heuristic detector inspecting `package.json`, `Cargo.toml`, and `Makefile`.
+/// Returns an editable draft without writing files or granting approval.
+#[tauri::command(async)]
+pub async fn cmd_detect_worktree_scripts(
+    repo_path: String,
+) -> Result<crate::engine::worktree_hooks::WorktreeHooksImportDraft, IpcError> {
+    off_thread(move || {
+        let repo = crate::engine::git_cli::validate_repo(&repo_path)?;
+        crate::engine::detect_worktree_scripts(&repo)
+    })
+    .await
+}
+
+/// Reads `<repo_path>/.worktreeinclude` together with its live secret-copy scan report.
+#[tauri::command(async)]
+pub async fn cmd_read_worktree_include(
+    repo_path: String,
+) -> Result<crate::engine::worktree_hooks::WorktreeIncludeDocument, IpcError> {
+    off_thread(move || {
+        let repo = crate::engine::git_cli::validate_repo(&repo_path)?;
+        crate::engine::read_worktree_include(&repo)
+    })
+    .await
+}
+
+/// Saves `<repo_path>/.worktreeinclude` and returns the updated secret-copy scan report.
+#[tauri::command(async)]
+pub async fn cmd_save_worktree_include(
+    repo_path: String,
+    content: String,
+) -> Result<crate::engine::worktree_hooks::WorktreeIncludeDocument, IpcError> {
+    off_thread(move || {
+        let repo = crate::engine::git_cli::validate_repo(&repo_path)?;
+        crate::engine::save_worktree_include(&repo, &content)
+    })
+    .await
+}
+
+/// Executes a configured Run action inside `worktree_path` with full trust, approval,
+/// command-gate, timeout, and isolated 10-port block env injection.
+#[tauri::command(async)]
+pub async fn cmd_run_worktree_action(
+    repo_path: String,
+    worktree_path: String,
+    action_id: String,
+    branch: Option<String>,
+) -> Result<crate::engine::worktree_hooks::HookExecutionResult, IpcError> {
+    off_thread(move || {
+        let repo = crate::engine::git_cli::validate_repo(&repo_path)?;
+        let wt = crate::engine::git_cli::validate_repo(&worktree_path)?;
+        crate::engine::run_worktree_action(&repo, &wt, &action_id, branch.as_deref())
+    })
+    .await
+}
+
 /// Removes a linked worktree, gated like every other destructive write.
 #[tauri::command(async)]
 pub async fn cmd_remove_worktree(
@@ -314,7 +408,45 @@ pub(crate) fn remove_worktree_guarded(
     let argv_owned = crate::engine::worktree::remove_worktree_argv(target_path, force);
     let refs: Vec<&str> = argv_owned.iter().map(String::as_str).collect();
     let policy = gate(repo_path, &refs)?;
-    let output = crate::engine::worktree::remove_worktree(repo_path, target_path, force)?;
+
+    let mut hook_error = None;
+    let mut hook_notice = None;
+    let target_dir = std::path::Path::new(target_path);
+    if target_dir.is_dir() {
+        let repo = crate::engine::git_cli::validate_repo(repo_path)?;
+        let lease = crate::engine::worktree_hooks::allocate_worktree_port_block(target_dir);
+        let branch =
+            crate::engine::git_cli::git_text(target_dir, &["rev-parse", "--abbrev-ref", "HEAD"])
+                .ok()
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty() && s != "HEAD");
+        let env_owned = crate::engine::worktree_hooks::build_worktree_hook_env(
+            &repo,
+            target_dir,
+            branch.as_deref(),
+            None,
+            lease,
+        );
+        let env_refs: Vec<(&str, &str)> = env_owned
+            .iter()
+            .map(|(k, v)| (k.as_str(), v.as_str()))
+            .collect();
+        match crate::engine::worktree_hooks::run_repo_hooks(
+            &repo,
+            target_dir,
+            "pre_remove",
+            &env_refs,
+        ) {
+            Ok(outcome) => hook_notice = outcome.skipped,
+            Err(e) if !force => return Err(e),
+            Err(e) => hook_error = Some(e.into_message()),
+        }
+    }
+
+    let mut output = crate::engine::worktree::remove_worktree(repo_path, target_path, force)?;
+    output.hook_error = hook_error;
+    output.hook_notice = hook_notice;
+    crate::engine::worktree_hooks::release_worktree_port_block(target_dir);
     Ok(Guarded { policy, output })
 }
 

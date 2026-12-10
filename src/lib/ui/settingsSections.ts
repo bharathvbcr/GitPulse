@@ -23,6 +23,7 @@ export const SETTINGS_SECTION_IDS = [
   "agents",
   "permissions",
   "hygiene",
+  "worktree_env",
   "awake",
   "updates",
 ] as const;
@@ -109,6 +110,12 @@ export const SETTINGS_SECTIONS: readonly SettingsSection[] = [
     label: "Repository hygiene",
     summary:
       "Defaults every repository inherits, and the scheduled cleaner's own roots, limits and history.",
+  },
+  {
+    id: "worktree_env",
+    label: "Worktree Environment",
+    summary:
+      "Lifecycle scripts, OS overrides, local overrides, Run actions, .worktreeinclude, and port allocation.",
   },
   {
     id: "awake",
