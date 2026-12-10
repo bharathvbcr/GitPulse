@@ -62,6 +62,7 @@
   let expandedFiles = $state<Record<string, boolean>>({});
   let filePatches = $state<Record<string, FilePatchState>>({});
   let restoreState = $state<TurnRestoreState>({ phase: "idle" });
+  let restoreInFlight = $state(false);
 
   let listGuard: AsyncGuard | null = null;
   let filesGuard: AsyncGuard | null = null;
@@ -95,6 +96,7 @@
   }
 
   function resetFileState() {
+    filesGuard?.cancel();
     cancelFilePatchGuards();
     fileListData = null;
     filesError = null;
@@ -233,27 +235,38 @@
   }
 
   function requestRestore() {
+    if (restoreInFlight) return;
     restoreState = { phase: "confirm" };
   }
 
   function cancelRestore() {
+    if (restoreInFlight) return;
     restoreState = { phase: "idle" };
   }
 
   async function confirmRestore(force: boolean) {
-    if (!repoPath || !selected) return;
+    if (restoreInFlight || !repoPath || !selected) return;
+    const initiatingRepo = repoPath;
+    const initiatingRef = selected.ref_name;
+    restoreInFlight = true;
     restoreState = { phase: "restoring", forced: force };
-    const next = await executeTurnRestoreAttempt(
-      repoPath,
-      selected.ref_name,
-      force,
-      (err) => describeError(err, "history"),
-      restoreTurnCheckpoint,
-    );
-    restoreState = next;
-    if (next.phase === "success") {
-      await onRestored?.(next.result);
-      void refresh();
+    try {
+      const next = await executeTurnRestoreAttempt(
+        initiatingRepo,
+        initiatingRef,
+        force,
+        (err) => describeError(err, "history"),
+        restoreTurnCheckpoint,
+      );
+      if (repoPath === initiatingRepo && selected?.ref_name === initiatingRef) {
+        restoreState = next;
+      }
+      if (next.phase === "success" && repoPath === initiatingRepo) {
+        await onRestored?.(next.result);
+        void refresh();
+      }
+    } finally {
+      restoreInFlight = false;
     }
   }
 
@@ -367,7 +380,7 @@
             type="button"
             class="gp-btn text-micro!"
             data-size="sm"
-            disabled={restoreState.phase === "restoring"}
+            disabled={restoreInFlight || restoreState.phase === "restoring"}
             onclick={requestRestore}
           >
             <RotateCcw size={11} />

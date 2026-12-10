@@ -1309,7 +1309,12 @@ struct NumstatRow {
 
 fn parse_numstat_z(text: &str) -> Vec<NumstatRow> {
     let mut rows = Vec::new();
-    let mut tokens = text.split('\0');
+    // Git terminates every `-z` record with NUL; discard any trailing bytes
+    // after the last NUL so capped output cannot produce phantom partial paths.
+    let Some((complete, _)) = text.rsplit_once('\0') else {
+        return rows;
+    };
+    let mut tokens = complete.split('\0');
     while let Some(head) = tokens.next() {
         let head = head.trim_start_matches('\n');
         let mut fields = head.splitn(3, '\t');
@@ -1328,7 +1333,6 @@ fn parse_numstat_z(text: &str) -> Vec<NumstatRow> {
                 (Some(old), Some(new)) if !old.is_empty() && !new.is_empty() => {
                     (Some(old.to_string()), new.to_string())
                 }
-                (Some(only), _) if !only.is_empty() => (None, only.to_string()),
                 _ => continue,
             }
         } else {
@@ -1347,7 +1351,10 @@ fn parse_numstat_z(text: &str) -> Vec<NumstatRow> {
 
 fn parse_name_status_z(text: &str) -> Vec<(String, Option<String>, String)> {
     let mut out = Vec::new();
-    let mut tokens = text.split('\0');
+    let Some((complete, _)) = text.rsplit_once('\0') else {
+        return out;
+    };
+    let mut tokens = complete.split('\0');
     while let Some(raw_status) = tokens.next() {
         let raw_status = raw_status.trim_start_matches('\n');
         if raw_status.is_empty() {
@@ -1739,6 +1746,16 @@ pub fn diff_turn_checkpoint_file(
                     truncated = paired_truncated;
                 }
             }
+        }
+    }
+
+    // Drop any incomplete trailing line when capped at MAX_DIFF_BYTES so a
+    // secret straddling the cutoff cannot leak an unredacted prefix fragment.
+    if truncated {
+        if let Some(last_nl) = patch.rfind('\n') {
+            patch.truncate(last_nl + 1);
+        } else {
+            patch.clear();
         }
     }
 
