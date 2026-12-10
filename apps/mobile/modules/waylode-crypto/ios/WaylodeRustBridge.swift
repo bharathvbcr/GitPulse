@@ -58,7 +58,8 @@ final class WaylodeRustBridge {
         decision: String,
         nonce: String,
         issuedAt: Int64,
-        expiresAt: Int64
+        expiresAt: Int64,
+        stepUpVerified: Bool
     ) throws -> Data {
         #if canImport(WaylodeProtocol)
         return try WaylodeProtocol.buildApprovalSigningBytes(
@@ -68,7 +69,8 @@ final class WaylodeRustBridge {
             decision: decision,
             nonce: nonce,
             issuedAt: issuedAt,
-            expiresAt: expiresAt
+            expiresAt: expiresAt,
+            stepUpVerified: stepUpVerified
         )
         #else
         throw BridgeError.frameworkUnavailable("build_approval_signing_bytes")

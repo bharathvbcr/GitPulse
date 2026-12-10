@@ -647,7 +647,7 @@ impl RevocationCache {
     }
 }
 
-/// Converts a relay base URL (`wss://...`, `https://...`, or loopback `ws://`/`http://`)
+/// Converts a relay base URL (`wss://...`, `https://...`, or loopback `ws`/`http`)
 /// into the full `GET /v1/identity/revocations` URL, failing closed on cleartext
 /// non-loopback endpoints.
 pub fn build_revocations_url(relay_base_url: &str) -> Result<String, String> {
@@ -733,7 +733,7 @@ impl RevocationRefreshClient {
             req = req.header(name, value);
         }
 
-        let resp = req
+        let mut resp = req
             .send()
             .await
             .map_err(|e| format!("fetch {REVOCATIONS_REQUEST_URI}: {e}"))?;
@@ -745,16 +745,30 @@ impl RevocationRefreshClient {
             ));
         }
 
-        let bytes = resp
-            .bytes()
+        if let Some(content_len) = resp.content_length() {
+            if content_len > MAX_REVOCATION_RESPONSE_BYTES as u64 {
+                return Err(format!(
+                    "revocation response {content_len} bytes exceeds {MAX_REVOCATION_RESPONSE_BYTES} byte cap"
+                ));
+            }
+        }
+
+        let initial_cap = resp
+            .content_length()
+            .map(|n| (n as usize).min(MAX_REVOCATION_RESPONSE_BYTES))
+            .unwrap_or(0);
+        let mut bytes = Vec::with_capacity(initial_cap);
+        while let Some(chunk) = resp
+            .chunk()
             .await
-            .map_err(|e| format!("read {REVOCATIONS_REQUEST_URI} body: {e}"))?;
-        if bytes.len() > MAX_REVOCATION_RESPONSE_BYTES {
-            return Err(format!(
-                "revocation response {} bytes exceeds {} byte cap",
-                bytes.len(),
-                MAX_REVOCATION_RESPONSE_BYTES
-            ));
+            .map_err(|e| format!("read {REVOCATIONS_REQUEST_URI} body: {e}"))?
+        {
+            if bytes.len().saturating_add(chunk.len()) > MAX_REVOCATION_RESPONSE_BYTES {
+                return Err(format!(
+                    "revocation response exceeds {MAX_REVOCATION_RESPONSE_BYTES} byte cap"
+                ));
+            }
+            bytes.extend_from_slice(&chunk);
         }
         serde_json::from_slice::<SignedRevocationList>(&bytes)
             .map_err(|e| format!("parse SignedRevocationList: {e}"))

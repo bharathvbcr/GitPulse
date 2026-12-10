@@ -205,6 +205,7 @@ class WaylodeCryptoModule : Module() {
             val issuedAt = System.currentTimeMillis() / 1000L
             val deviceId = ensureDeviceId()
 
+            val stepUpVerified = false
             val signingBytes = WaylodeRustBridge.nativeBuildApprovalSigningBytes(
                 hostId = hostId,
                 ticketId = ticketId,
@@ -213,6 +214,7 @@ class WaylodeCryptoModule : Module() {
                 nonce = nonce,
                 issuedAt = issuedAt,
                 expiresAt = expiresAt,
+                stepUpVerified = stepUpVerified,
             )
 
             activity.runOnUiThread {
@@ -236,6 +238,7 @@ class WaylodeCryptoModule : Module() {
                                         "nonce" to nonce,
                                         "issued_at" to issuedAt,
                                         "expires_at" to expiresAt,
+                                        "step_up_verified" to stepUpVerified,
                                         "device_id" to deviceId,
                                         "sig_p256_der_b64" to Base64.encodeToString(sigDer, Base64.NO_WRAP),
                                     ),

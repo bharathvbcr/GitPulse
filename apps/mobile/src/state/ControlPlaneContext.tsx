@@ -59,8 +59,8 @@ export interface ControlPlaneContextValue {
 
 const ControlPlaneContext = createContext<ControlPlaneContextValue | null>(null);
 
-const REVOCATION_VERSION_STORAGE_KEY = "waylode.revocation.min_version";
-let inMemoryMinRevocationVersion = 0;
+const REVOCATION_VERSION_STORAGE_KEY_PREFIX = "waylode.revocation.min_version";
+const inMemoryMinRevocationVersionByScope = new Map<string, number>();
 
 interface SecureStoreLike {
   getItemAsync?: (key: string) => Promise<string | null>;
@@ -76,34 +76,45 @@ function getOptionalSecureStore(): SecureStoreLike | null {
   }
 }
 
-async function readPersistedMinRevocationVersion(): Promise<number> {
-  try {
-    const store = getOptionalSecureStore();
-    const raw = await store?.getItemAsync?.(REVOCATION_VERSION_STORAGE_KEY);
-    if (typeof raw === "string") {
-      const parsed = Number.parseInt(raw, 10);
-      if (Number.isFinite(parsed) && parsed > inMemoryMinRevocationVersion) {
-        inMemoryMinRevocationVersion = parsed;
-      }
-    }
-  } catch {
-    // Fail-safe: keep highest observed version in memory if secure storage read throws.
-  }
-  return inMemoryMinRevocationVersion;
+function revocationVersionStorageKey(scopeId?: string): string {
+  const normalized = (scopeId ?? "default").replace(/[^a-zA-Z0-9._-]/g, "_");
+  return `${REVOCATION_VERSION_STORAGE_KEY_PREFIX}.${normalized}`;
 }
 
-async function writePersistedMinRevocationVersion(version: number): Promise<void> {
-  if (!Number.isFinite(version) || version <= inMemoryMinRevocationVersion) {
+async function readPersistedMinRevocationVersion(scopeId?: string): Promise<number> {
+  const key = revocationVersionStorageKey(scopeId);
+  const current = inMemoryMinRevocationVersionByScope.get(key) ?? 0;
+  const store = getOptionalSecureStore();
+  if (store?.getItemAsync) {
+    // Fail closed if durable storage throws so setup does not fall back to an in-memory floor.
+    const raw = await store.getItemAsync(key);
+    if (typeof raw === "string") {
+      const parsed = Number.parseInt(raw, 10);
+      if (Number.isFinite(parsed) && parsed > current) {
+        inMemoryMinRevocationVersionByScope.set(key, parsed);
+        return parsed;
+      }
+    }
+  }
+  return current;
+}
+
+async function writePersistedMinRevocationVersion(
+  version: number,
+  scopeId?: string,
+): Promise<void> {
+  const key = revocationVersionStorageKey(scopeId);
+  const current = inMemoryMinRevocationVersionByScope.get(key) ?? 0;
+  if (!Number.isFinite(version) || version <= current) {
     return;
   }
   const next = Math.floor(version);
-  inMemoryMinRevocationVersion = next;
-  try {
-    const store = getOptionalSecureStore();
-    await store?.setItemAsync?.(REVOCATION_VERSION_STORAGE_KEY, String(next));
-  } catch {
-    // Keep updated in-memory floor even if secure storage write is unavailable.
+  const store = getOptionalSecureStore();
+  if (store?.setItemAsync) {
+    // Persist durably BEFORE advancing the in-memory floor; propagate errors fail-closed.
+    await store.setItemAsync(key, String(next));
   }
+  inMemoryMinRevocationVersionByScope.set(key, next);
 }
 
 export function ControlPlaneProvider({

@@ -1093,6 +1093,32 @@ fn pty_input_is_denied_by_default_and_requires_consent_plus_p256_step_up_plus_au
         Err(PtyGateDenial::ProtocolVerificationFailed(_))
     ));
 
+    // Validly signed AllowOnce with step_up_verified=false MUST be rejected under StepUp policy.
+    let mut unverified_step_up = sign_approval_decision_software(
+        &mob_p256_secret,
+        "mob-iphone-1",
+        "host-1",
+        &consent.token_id,
+        &payload_hash,
+        ApprovalDecisionKind::AllowOnce,
+        "n3b",
+        now - 5,
+        now + 30,
+        false,
+    )
+    .unwrap();
+    unverified_step_up.step_up_verified = false;
+    let no_step_up_req = SignedPtyInputRequest {
+        session_id: "sess-1".into(),
+        consent_token_id: consent.token_id.clone(),
+        payload_b64: payload_b64.clone(),
+        step_up: unverified_step_up,
+    };
+    assert_eq!(
+        gate.authorize_input(&no_step_up_req, &mob_cert, &rev_cache, now),
+        Err(PtyGateDenial::StepUpVerificationRequired)
+    );
+
     let valid_req = make_signed_req(&consent.token_id, "sess-1", "n4", false);
     let bytes = gate
         .authorize_input(&valid_req, &mob_cert, &rev_cache, now)
@@ -1111,9 +1137,10 @@ fn pty_input_is_denied_by_default_and_requires_consent_plus_p256_step_up_plus_au
     );
 
     let audits = gate.audit_entries();
-    assert_eq!(audits.len(), 5);
-    assert!(audits[2].allowed);
-    assert!(!audits[3].allowed);
+    assert_eq!(audits.len(), 6);
+    assert!(!audits[2].allowed);
+    assert!(audits[3].allowed);
+    assert!(!audits[4].allowed);
 
     let mut buf = LossyPtyStreamBuffer::new(2);
     let big = vec![b'X'; MAX_PTY_CHUNK_BYTES * 3];
@@ -1976,6 +2003,8 @@ async fn live_tunnel_evicts_revoked_mobile_after_periodic_refresh_without_restar
     let addr = listener.local_addr().unwrap();
 
     let (refresh_done_tx, refresh_done_rx) = tokio::sync::oneshot::channel::<()>();
+    let (send_ping2_tx, send_ping2_rx) = tokio::sync::oneshot::channel::<()>();
+    let (ping2_sent_tx, ping2_sent_rx) = tokio::sync::oneshot::channel::<()>();
     let (shutdown_tx, shutdown_rx) = watch::channel(false);
 
     let server_task = tokio::spawn(async move {
@@ -2083,8 +2112,12 @@ async fn live_tunnel_evicts_revoked_mobile_after_periodic_refresh_without_restar
         refresh_count_after_ws += 1;
         assert_eq!(refresh_count_after_ws, 1);
 
-        // Give the host loop a moment to apply v2 and evict mob-iphone-1.
-        tokio::time::sleep(Duration::from_millis(60)).await;
+        // Notify driver that v2 refresh was served so it can assert refresh-time
+        // eviction BEFORE Ping #2 is even sent on the WebSocket.
+        if let Some(tx) = refresh_done_tx.take() {
+            let _ = tx.send(());
+        }
+        send_ping2_rx.await.unwrap();
 
         // Send Ping #2 from the NOW-REVOKED mob-iphone-1 on the SAME WebSocket!
         let ping2 = ControlPlaneEvent::Ping { ts_ms: 2002 };
@@ -2110,9 +2143,7 @@ async fn live_tunnel_evicts_revoked_mobile_after_periodic_refresh_without_restar
             .await
             .unwrap();
 
-        if let Some(tx) = refresh_done_tx.take() {
-            let _ = tx.send(());
-        }
+        let _ = ping2_sent_tx.send(());
         // Keep WS open until host shuts down cleanly.
         let _ = ws_src.next().await;
     });
@@ -2145,6 +2176,7 @@ async fn live_tunnel_evicts_revoked_mobile_after_periodic_refresh_without_restar
         Duration::from_secs(30),
     );
 
+    let mgr_for_driver = Arc::clone(&mgr_arc);
     let driver = tokio::spawn(async move {
         // Ping #1 must arrive before revocation.
         let (from, ev) = tokio::time::timeout(Duration::from_secs(3), inbound_rx.recv())
@@ -2154,8 +2186,25 @@ async fn live_tunnel_evicts_revoked_mobile_after_periodic_refresh_without_restar
         assert_eq!(from, "mob-iphone-1");
         assert_eq!(ev, ControlPlaneEvent::Ping { ts_ms: 1001 });
 
-        // Wait until v2 refresh and Ping #2 have been sent on the same WS.
+        // Wait until v2 refresh has been served, then assert refresh-time eviction
+        // happened BEFORE Ping #2 is ever transmitted!
         refresh_done_rx.await.unwrap();
+        let evicted_before_ping2 = tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                if !mgr_for_driver.lock().unwrap().has_session("mob-iphone-1") {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await;
+        assert!(
+            evicted_before_ping2.is_ok(),
+            "mob-iphone-1 session must be evicted immediately on periodic refresh before Ping #2"
+        );
+
+        let _ = send_ping2_tx.send(());
+        ping2_sent_rx.await.unwrap();
         // Ping #2 MUST NOT arrive because mob-iphone-1 was evicted live!
         let second = tokio::time::timeout(Duration::from_millis(120), inbound_rx.recv()).await;
         assert!(
@@ -2240,10 +2289,7 @@ async fn open_from_mobile_and_live_tunnel_fail_closed_with_revocation_stale_once
     );
 
     // 2. Live tunnel loop test: starts fresh, then cache expires while refresh fails ->
-    //    must write ReleasedToNative and return TunnelSessionEnd::RevocationStale.
-    let mut short_ttl_cache = RevocationCache::new(identity_pub, Duration::from_secs(1));
-    short_ttl_cache.update(list, now).unwrap();
-
+    //    must send WS Close, write ReleasedToNative, and return TunnelSessionEnd::RevocationStale.
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     let srv = tokio::spawn(async move {
@@ -2260,12 +2306,23 @@ async fn open_from_mobile_and_live_tunnel_fail_closed_with_revocation_stale_once
         let (stream, _) = listener.accept().await.unwrap();
         let mut ws = tokio_tungstenite::accept_async(stream).await.unwrap();
         let _ = ws.next().await; // initial inbox_snapshot
-                                 // Wait for host to send WS Close upon RevocationStale.
-        let _ = tokio::time::timeout(Duration::from_secs(5), ws.next()).await;
+                                 // Assert host explicitly sends a WebSocket Close frame upon RevocationStale.
+        let close_msg = tokio::time::timeout(Duration::from_secs(5), ws.next())
+            .await
+            .expect("timed out waiting for WS Close on RevocationStale")
+            .expect("WS stream ended without Close frame")
+            .expect("WS read error waiting for Close frame");
+        assert!(
+            matches!(close_msg, Message::Close(_)),
+            "expected explicit Message::Close on RevocationStale, got {close_msg:?}"
+        );
     });
 
     let state_dir = tempfile::tempdir().unwrap();
     let trust = InMemoryTrustAnchor::unlocked(identity_pub, host_ed_seed, host_x_secret);
+    // Use a 2s TTL initialized right before tunnel startup so setup never races expiry.
+    let mut short_ttl_cache = RevocationCache::new(identity_pub, Duration::from_secs(2));
+    short_ttl_cache.update(list, now_secs()).unwrap();
     let rev_arc = Arc::new(Mutex::new(short_ttl_cache));
     let mgr_arc = Arc::new(Mutex::new(host_mgr));
     let snap = StaticInboxSnapshotProvider::default();
@@ -2400,10 +2457,13 @@ fn broadcast_event_rejects_oversized_without_incrementing_send_seq_and_snapshot_
         "expected multiple chunks for >64KiB payload, got {}",
         chunks.len()
     );
-    assert_eq!(chunk_seq, chunks.len() as u64);
+    assert_eq!(
+        chunk_seq, 1,
+        "only the leading InboxSnapshot consumes a snapshot_seq; overflow uses delta/created events"
+    );
 
     let mut reconstructed_ids = Vec::new();
-    for chunk in &chunks {
+    for (idx, chunk) in chunks.iter().enumerate() {
         let frames = host_mgr
             .broadcast_event(FrameClass::Control, 300, chunk)
             .expect("each bounded chunk must encrypt within MAX_CONTROL_FRAME_BYTES");
@@ -2415,11 +2475,22 @@ fn broadcast_event_rejects_oversized_without_incrementing_send_seq_and_snapshot_
         let plain = mob_session.decrypt(&wire_ct).unwrap();
         match serde_json::from_slice::<ControlPlaneEvent>(&plain).unwrap() {
             ControlPlaneEvent::InboxSnapshot { open_approvals, .. } => {
+                assert_eq!(
+                    idx, 0,
+                    "only the leading frame may be InboxSnapshot so clients do not overwrite earlier entries"
+                );
                 for t in open_approvals {
                     reconstructed_ids.push(t.ticket_id);
                 }
             }
-            other => panic!("expected InboxSnapshot, got {other:?}"),
+            ControlPlaneEvent::ApprovalCreated { ticket } => {
+                assert!(
+                    idx > 0,
+                    "overflow ApprovalCreated must follow leading InboxSnapshot"
+                );
+                reconstructed_ids.push(ticket.ticket_id);
+            }
+            other => panic!("expected InboxSnapshot or ApprovalCreated, got {other:?}"),
         }
     }
     let expected_ids: Vec<String> = huge_tickets.iter().map(|t| t.ticket_id.clone()).collect();

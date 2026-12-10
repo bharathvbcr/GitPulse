@@ -143,6 +143,8 @@ object WaylodeApprovalSheetPresenter {
             }
 
             val nonce = UUID.randomUUID().toString()
+            // StrongBox BiometricPrompt gates `unlocked.sign()` below.
+            val stepUpVerified = true
             val signingBytes = WaylodeRustBridge.nativeBuildApprovalSigningBytes(
                 hostId = hostId,
                 ticketId = ticketId,
@@ -151,6 +153,7 @@ object WaylodeApprovalSheetPresenter {
                 nonce = nonce,
                 issuedAt = issuedAt,
                 expiresAt = expiresAtSecs,
+                stepUpVerified = stepUpVerified,
             )
 
             val signature = prepareSignature()
@@ -177,6 +180,7 @@ object WaylodeApprovalSheetPresenter {
                                         "nonce" to nonce,
                                         "issued_at" to issuedAt,
                                         "expires_at" to expiresAtSecs,
+                                        "step_up_verified" to stepUpVerified,
                                         "device_id" to deviceId,
                                         "sig_p256_der_b64" to Base64.encodeToString(sigDer, Base64.NO_WRAP),
                                     ),

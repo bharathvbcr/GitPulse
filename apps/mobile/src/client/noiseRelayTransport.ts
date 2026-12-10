@@ -49,14 +49,16 @@ export interface NoiseRelayTransportOptions {
   readonly getHostEpoch: () => number;
   /**
    * Reads the device's persisted high-water `SignedRevocationList.version`
-   * from secure storage so `verify_revocation_list` rejects rollbacks.
+   * (scoped by paired host ID) from secure storage so `verify_revocation_list`
+   * rejects rollbacks.
    */
-  readonly getMinRevocationVersion?: () => number | Promise<number>;
+  readonly getMinRevocationVersion?: (scopeId?: string) => number | Promise<number>;
   /**
-   * Persists a newly verified `SignedRevocationList.version` to secure storage.
-   * Called strictly after `crypto.tunnelInitiatorNew` verification succeeds.
+   * Persists a newly verified `SignedRevocationList.version` (scoped by paired
+   * host ID) to secure storage. Called strictly after `crypto.tunnelInitiatorNew`
+   * verification succeeds.
    */
-  readonly setMinRevocationVersion?: (version: number) => void | Promise<void>;
+  readonly setMinRevocationVersion?: (version: number, scopeId?: string) => void | Promise<void>;
   readonly createRawSocket?: (
     url: string,
     headers: Record<string, string>,
@@ -280,27 +282,40 @@ export function createNoiseRelayTransport(
   const now = options.now ?? (() => Date.now());
   const httpBase = toHttpBaseUrl(options.relayBaseUrl);
   const wsOrigin = toWsOrigin(options.relayBaseUrl);
-  let highWaterRevocationVersion = 0;
+  const highWaterRevocationVersionByScope = new Map<string, number>();
+  let revocationSetupQueue: Promise<void> = Promise.resolve();
 
-  async function loadMinRevocationVersion(): Promise<number> {
-    if (options.getMinRevocationVersion) {
-      const persisted = await options.getMinRevocationVersion();
-      if (typeof persisted === "number" && Number.isFinite(persisted) && persisted > highWaterRevocationVersion) {
-        highWaterRevocationVersion = Math.floor(persisted);
-      }
-    }
-    return highWaterRevocationVersion;
+  function runSerializedRevocationSetup<T>(fn: () => Promise<T>): Promise<T> {
+    const next = revocationSetupQueue.then(fn, fn);
+    revocationSetupQueue = next.then(
+      () => undefined,
+      () => undefined,
+    );
+    return next;
   }
 
-  async function saveMinRevocationVersion(version: number): Promise<void> {
-    if (!Number.isFinite(version) || version <= highWaterRevocationVersion) {
+  async function loadMinRevocationVersion(scopeId: string): Promise<number> {
+    let current = highWaterRevocationVersionByScope.get(scopeId) ?? 0;
+    if (options.getMinRevocationVersion) {
+      const persisted = await options.getMinRevocationVersion(scopeId);
+      if (typeof persisted === "number" && Number.isFinite(persisted) && persisted > current) {
+        current = Math.floor(persisted);
+        highWaterRevocationVersionByScope.set(scopeId, current);
+      }
+    }
+    return current;
+  }
+
+  async function saveMinRevocationVersion(scopeId: string, version: number): Promise<void> {
+    const current = highWaterRevocationVersionByScope.get(scopeId) ?? 0;
+    if (!Number.isFinite(version) || version <= current) {
       return;
     }
     const next = Math.floor(version);
-    highWaterRevocationVersion = next;
     if (options.setMinRevocationVersion) {
-      await options.setMinRevocationVersion(next);
+      await options.setMinRevocationVersion(next, scopeId);
     }
+    highWaterRevocationVersionByScope.set(scopeId, next);
   }
 
   async function fetchJson<TResponse>(
@@ -505,21 +520,38 @@ export function createNoiseRelayTransport(
               );
             }
 
-            const minRevocationVersion = await loadMinRevocationVersion();
             const hostEpoch = options.getHostEpoch();
             const streamId = `${activeHost.hostId}:${hostEpoch}`;
-            const init = await crypto.tunnelInitiatorNew({
-              remote_cert_json: activeHost.remoteCertJson,
-              revocations_json: JSON.stringify(revocations),
-              min_revocation_version: minRevocationVersion,
-              now_sec: Math.floor(now() / 1000),
-              stream_id: streamId,
-              host_epoch: hostEpoch,
+            const init = await runSerializedRevocationSetup(async () => {
+              if (closed) {
+                return null;
+              }
+              const minRevocationVersion = await loadMinRevocationVersion(activeHost.hostId);
+              if (closed) {
+                return null;
+              }
+              const created = await crypto.tunnelInitiatorNew({
+                remote_cert_json: activeHost.remoteCertJson,
+                revocations_json: JSON.stringify(revocations),
+                min_revocation_version: minRevocationVersion,
+                now_sec: Math.floor(now() / 1000),
+                stream_id: streamId,
+                host_epoch: hostEpoch,
+              });
+              assertNoRawKeyMaterial(created, "tunnelInitiatorNew");
+              if (closed) {
+                void crypto.tunnelClose(created.session_id).catch(() => {});
+                return null;
+              }
+              // Track session_id before awaiting durable persistence so close() cleans it up.
+              tunnelSessionId = created.session_id;
+              await saveMinRevocationVersion(activeHost.hostId, revocations.version);
+              return created;
             });
-            assertNoRawKeyMaterial(init, "tunnelInitiatorNew");
-            await saveMinRevocationVersion(revocations.version);
+            if (!init || closed) {
+              return;
+            }
 
-            tunnelSessionId = init.session_id;
             activeStreamId = streamId;
             activeHostId = activeHost.hostId;
             tunnelReady = false;

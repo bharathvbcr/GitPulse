@@ -258,6 +258,8 @@ private final class NativeApprovalViewController: UIViewController {
                 return
             }
 
+            // Secure Enclave biometric authentication gates `signer(signingBytes)`.
+            let stepUpVerified = true
             let signingBytes = try WaylodeRustBridge.shared.buildApprovalSigningBytes(
                 hostId: hostId,
                 ticketId: ticketId,
@@ -265,7 +267,8 @@ private final class NativeApprovalViewController: UIViewController {
                 decision: decision,
                 nonce: nonce,
                 issuedAt: issuedAt,
-                expiresAt: expiresAtSecs
+                expiresAt: expiresAtSecs,
+                stepUpVerified: stepUpVerified
             )
             let signatureDer = try signer(signingBytes)
             finish([
@@ -279,6 +282,7 @@ private final class NativeApprovalViewController: UIViewController {
                     "nonce": nonce,
                     "issued_at": issuedAt,
                     "expires_at": expiresAtSecs,
+                    "step_up_verified": stepUpVerified,
                     "device_id": deviceId,
                     "sig_p256_der_b64": signatureDer.base64EncodedString(),
                 ],

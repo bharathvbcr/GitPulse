@@ -315,6 +315,36 @@ pub fn read_remote_approval_state(state_dir: &Path) -> Result<RemoteApprovalStat
     }
 }
 
+/// Persists `RemoteApprovalState::ReleasedToNative` fail-closed. If writing the
+/// replacement state fails, attempts to remove any prior `remote-approval.state`
+/// file so hold consumers observe a missing file (which fails closed as
+/// `ReleasedToNative`) rather than a stale `Active` state.
+fn release_remote_approval_state_fail_closed(state_dir: &Path, reason: &str) {
+    if let Err(err) = write_remote_approval_state(
+        state_dir,
+        &RemoteApprovalState::ReleasedToNative {
+            reason: reason.to_string(),
+            updated_at_ms: now_unix_ms(),
+        },
+    ) {
+        log::error!(
+            target: "wayloded",
+            "failed to persist ReleasedToNative ({reason}) in {}: {err}; removing stale state file to fail closed",
+            state_dir.display()
+        );
+        let path = state_dir.join(REMOTE_APPROVAL_STATE_FILE);
+        if let Err(rm_err) = std::fs::remove_file(&path) {
+            if rm_err.kind() != std::io::ErrorKind::NotFound {
+                log::error!(
+                    target: "wayloded",
+                    "failed to remove stale state file {}: {rm_err}",
+                    path.display()
+                );
+            }
+        }
+    }
+}
+
 /// Builds `/v1/tunnel/ws?role=host&after_epoch=...&after_seq=...` and full WS URL.
 pub fn build_host_tunnel_url(
     base_relay_url: &str,
@@ -399,6 +429,11 @@ impl HostNoiseManager {
         let session = hs.into_transport()?;
         self.sessions.insert(cert.device_id.clone(), session);
         Ok(msg2)
+    }
+
+    /// Returns whether `device_id` currently has an active Noise session.
+    pub fn has_session(&self, device_id: &str) -> bool {
+        self.sessions.contains_key(device_id)
     }
 
     /// Drops any session whose device ID appears in `revocations`.
@@ -841,13 +876,7 @@ pub async fn run_host_tunnel_once_with_intervals(
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         if guard.should_bypass_remote_holds(now_secs) {
             drop(guard);
-            let _ = write_remote_approval_state(
-                &params.state_dir,
-                &RemoteApprovalState::ReleasedToNative {
-                    reason: "revocation_list_stale".into(),
-                    updated_at_ms: now_unix_ms(),
-                },
-            );
+            release_remote_approval_state_fail_closed(&params.state_dir, "revocation_list_stale");
             return TunnelSessionEnd::RevocationStale;
         }
         guard.current_version()
@@ -941,49 +970,116 @@ pub async fn run_host_tunnel_once_with_intervals(
     );
     staleness_ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
 
+    struct AbortOnDrop<T>(Option<tokio::task::JoinHandle<T>>);
+    impl<T> Drop for AbortOnDrop<T> {
+        fn drop(&mut self) {
+            if let Some(handle) = self.0.take() {
+                handle.abort();
+            }
+        }
+    }
+    let mut in_flight_refresh: AbortOnDrop<
+        Result<waylode_protocol::wire::SignedRevocationList, String>,
+    > = AbortOnDrop(None);
+
     loop {
         tokio::select! {
             _ = shutdown.changed() => {
                 if *shutdown.borrow() {
                     let _ = ws_sink.send(Message::Close(None)).await;
-                    let _ = write_remote_approval_state(
-                        &params.state_dir,
-                        &RemoteApprovalState::ReleasedToNative {
-                            reason: "daemon_shutdown".into(),
-                            updated_at_ms: now_unix_ms(),
-                        },
-                    );
+                    release_remote_approval_state_fail_closed(&params.state_dir, "daemon_shutdown");
                     return TunnelSessionEnd::Shutdown;
                 }
             }
             _ = refresh_ticker.tick() => {
-                if let Some(client) = &refresh_client {
-                    match refresh_revocations_and_evict(
-                        client,
-                        &params.host_device_id,
-                        &seed,
-                        revocations,
-                        noise_mgr,
-                    )
-                    .await
-                    {
-                        Ok(updated_version) => {
-                            let _ = write_remote_approval_state(
+                if in_flight_refresh.0.is_none() {
+                    if let Some(client) = refresh_client.clone() {
+                        let host_id = params.host_device_id.clone();
+                        let refresh_seed = seed.clone();
+                        in_flight_refresh.0 = Some(tokio::spawn(async move {
+                            client
+                                .fetch_signed_list(&host_id, &refresh_seed, now_unix_ms())
+                                .await
+                        }));
+                    } else {
+                        let is_stale = revocations
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner)
+                            .is_stale(now_unix_secs());
+                        if is_stale {
+                            let _ = ws_sink.send(Message::Close(None)).await;
+                            release_remote_approval_state_fail_closed(
                                 &params.state_dir,
-                                &RemoteApprovalState::Active {
-                                    host_device: params.host_device_id.clone(),
-                                    host_epoch,
-                                    revocation_version: updated_version,
-                                    updated_at_ms: now_unix_ms(),
-                                },
+                                "revocation_list_stale",
                             );
+                            return TunnelSessionEnd::RevocationStale;
                         }
-                        Err(err) => {
-                            log::warn!(
-                                target: "wayloded",
-                                "periodic revocation refresh failed: {err}"
-                            );
+                    }
+                }
+            }
+            refresh_join = async {
+                match in_flight_refresh.0.as_mut() {
+                    Some(handle) => handle.await,
+                    None => std::future::pending().await,
+                }
+            } => {
+                in_flight_refresh.0 = None;
+                match refresh_join {
+                    Ok(Ok(signed_list)) => {
+                        let now_s = now_unix_secs();
+                        let update_result = {
+                            let mut rev = revocations
+                                .lock()
+                                .unwrap_or_else(std::sync::PoisonError::into_inner);
+                            match rev.update(signed_list, now_s) {
+                                Ok(()) => {
+                                    let evicted = noise_mgr
+                                        .lock()
+                                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                                        .evict_revoked(&rev);
+                                    if !evicted.is_empty() {
+                                        log::info!(
+                                            target: "wayloded",
+                                            "evicted {} revoked mobile session(s) after live revocation refresh",
+                                            evicted.len()
+                                        );
+                                    }
+                                    Ok(rev.current_version())
+                                }
+                                Err(err) => Err(format!("verify/apply revocation list: {err}")),
+                            }
+                        };
+                        match update_result {
+                            Ok(updated_version) => {
+                                let _ = write_remote_approval_state(
+                                    &params.state_dir,
+                                    &RemoteApprovalState::Active {
+                                        host_device: params.host_device_id.clone(),
+                                        host_epoch,
+                                        revocation_version: updated_version,
+                                        updated_at_ms: now_unix_ms(),
+                                    },
+                                );
+                            }
+                            Err(err) => {
+                                log::warn!(
+                                    target: "wayloded",
+                                    "periodic revocation refresh failed: {err}"
+                                );
+                            }
                         }
+                    }
+                    Ok(Err(err)) => {
+                        log::warn!(
+                            target: "wayloded",
+                            "periodic revocation refresh failed: {err}"
+                        );
+                    }
+                    Err(join_err) => {
+                        log::warn!(
+                            target: "wayloded",
+                            "periodic revocation refresh task panicked/cancelled: {join_err}"
+                        );
                     }
                 }
                 let is_stale = revocations
@@ -992,12 +1088,9 @@ pub async fn run_host_tunnel_once_with_intervals(
                     .is_stale(now_unix_secs());
                 if is_stale {
                     let _ = ws_sink.send(Message::Close(None)).await;
-                    let _ = write_remote_approval_state(
+                    release_remote_approval_state_fail_closed(
                         &params.state_dir,
-                        &RemoteApprovalState::ReleasedToNative {
-                            reason: "revocation_list_stale".into(),
-                            updated_at_ms: now_unix_ms(),
-                        },
+                        "revocation_list_stale",
                     );
                     return TunnelSessionEnd::RevocationStale;
                 }
@@ -1009,12 +1102,9 @@ pub async fn run_host_tunnel_once_with_intervals(
                     .is_stale(now_unix_secs());
                 if is_stale {
                     let _ = ws_sink.send(Message::Close(None)).await;
-                    let _ = write_remote_approval_state(
+                    release_remote_approval_state_fail_closed(
                         &params.state_dir,
-                        &RemoteApprovalState::ReleasedToNative {
-                            reason: "revocation_list_stale".into(),
-                            updated_at_ms: now_unix_ms(),
-                        },
+                        "revocation_list_stale",
                     );
                     return TunnelSessionEnd::RevocationStale;
                 }
@@ -1105,12 +1195,9 @@ pub async fn run_host_tunnel_once_with_intervals(
                                     };
                                     if cache_stale {
                                         let _ = ws_sink.send(Message::Close(None)).await;
-                                        let _ = write_remote_approval_state(
+                                        release_remote_approval_state_fail_closed(
                                             &params.state_dir,
-                                            &RemoteApprovalState::ReleasedToNative {
-                                                reason: "revocation_list_stale".into(),
-                                                updated_at_ms: now_unix_ms(),
-                                            },
+                                            "revocation_list_stale",
                                         );
                                         return TunnelSessionEnd::RevocationStale;
                                     }
@@ -1141,9 +1228,14 @@ pub async fn run_host_tunnel_once_with_intervals(
     }
 }
 
-/// Partitions `sessions` and `open_approvals` into one or more
-/// `ControlPlaneEvent::InboxSnapshot` chunks whose encrypted wire size fits
-/// within `MAX_CONTROL_FRAME_BYTES`.
+/// Partitions `sessions` and `open_approvals` into an initial
+/// `ControlPlaneEvent::InboxSnapshot` followed by incremental `SessionDelta`
+/// and `ApprovalCreated` events whenever the full snapshot would exceed
+/// `MAX_CONTROL_FRAME_BYTES`.
+///
+/// Using a single leading `InboxSnapshot` ensures mobile clients clear stale
+/// state once and accumulate overflow entries rather than erasing earlier
+/// chunks on subsequent `InboxSnapshot` frames.
 pub(crate) fn build_inbox_snapshot_chunks(
     host_device_id: &str,
     host_epoch: u64,
@@ -1153,9 +1245,13 @@ pub(crate) fn build_inbox_snapshot_chunks(
     generated_at_ms: i64,
 ) -> Result<Vec<ControlPlaneEvent>, ProtocolError> {
     let max_plain = MAX_CONTROL_FRAME_BYTES.saturating_sub(NOISE_WIRE_OVERHEAD_BYTES);
-    let fits = |s: &[SessionSnapshot],
-                a: &[ApprovalTicket],
-                candidate_seq: u64|
+    let event_fits = |ev: &ControlPlaneEvent| -> Result<bool, ProtocolError> {
+        let bytes = serde_json::to_vec(ev).map_err(|e| ProtocolError::Json(e.to_string()))?;
+        Ok(bytes.len() <= max_plain)
+    };
+    let snapshot_fits = |s: &[SessionSnapshot],
+                         a: &[ApprovalTicket],
+                         candidate_seq: u64|
      -> Result<bool, ProtocolError> {
         let candidate = ControlPlaneEvent::InboxSnapshot {
             host_id: host_device_id.to_string(),
@@ -1165,14 +1261,12 @@ pub(crate) fn build_inbox_snapshot_chunks(
             open_approvals: a.to_vec(),
             generated_at_ms,
         };
-        let bytes =
-            serde_json::to_vec(&candidate).map_err(|e| ProtocolError::Json(e.to_string()))?;
-        Ok(bytes.len() <= max_plain)
+        event_fits(&candidate)
     };
 
     // Fast path: everything fits in a single snapshot frame.
     let first_seq = *seq + 1;
-    if fits(&sessions, &open_approvals, first_seq)? {
+    if snapshot_fits(&sessions, &open_approvals, first_seq)? {
         *seq = first_seq;
         return Ok(vec![ControlPlaneEvent::InboxSnapshot {
             host_id: host_device_id.to_string(),
@@ -1184,77 +1278,72 @@ pub(crate) fn build_inbox_snapshot_chunks(
         }]);
     }
 
-    let mut chunks = Vec::new();
-    let mut cur_sessions: Vec<SessionSnapshot> = Vec::new();
-    let mut cur_approvals: Vec<ApprovalTicket> = Vec::new();
-
+    let mut head_sessions: Vec<SessionSnapshot> = Vec::new();
+    let mut overflow_sessions: Vec<SessionSnapshot> = Vec::new();
+    let mut sessions_full = false;
     for session in sessions {
-        cur_sessions.push(session);
-        if !fits(&cur_sessions, &cur_approvals, *seq + 1)? {
-            let overflow = cur_sessions.pop().expect("just pushed");
-            if cur_sessions.is_empty() && cur_approvals.is_empty() {
-                return Err(ProtocolError::TooLarge(format!(
-                    "single SessionSnapshot exceeds MAX_CONTROL_FRAME_BYTES ({MAX_CONTROL_FRAME_BYTES})"
-                )));
+        if !sessions_full {
+            head_sessions.push(session);
+            if !snapshot_fits(&head_sessions, &[], first_seq)? {
+                let overflow = head_sessions.pop().expect("just pushed");
+                overflow_sessions.push(overflow);
+                sessions_full = true;
             }
-            *seq += 1;
-            chunks.push(ControlPlaneEvent::InboxSnapshot {
-                host_id: host_device_id.to_string(),
-                host_epoch,
-                seq: *seq,
-                sessions: std::mem::take(&mut cur_sessions),
-                open_approvals: std::mem::take(&mut cur_approvals),
-                generated_at_ms,
-            });
-            cur_sessions.push(overflow);
-            if !fits(&cur_sessions, &cur_approvals, *seq + 1)? {
-                return Err(ProtocolError::TooLarge(format!(
-                    "single SessionSnapshot exceeds MAX_CONTROL_FRAME_BYTES ({MAX_CONTROL_FRAME_BYTES})"
-                )));
-            }
+        } else {
+            overflow_sessions.push(session);
         }
     }
 
+    let mut head_approvals: Vec<ApprovalTicket> = Vec::new();
+    let mut overflow_approvals: Vec<ApprovalTicket> = Vec::new();
+    let mut approvals_full = false;
     for ticket in open_approvals {
-        cur_approvals.push(ticket);
-        if !fits(&cur_sessions, &cur_approvals, *seq + 1)? {
-            let overflow = cur_approvals.pop().expect("just pushed");
-            if cur_sessions.is_empty() && cur_approvals.is_empty() {
-                return Err(ProtocolError::TooLarge(format!(
-                    "single ApprovalTicket exceeds MAX_CONTROL_FRAME_BYTES ({MAX_CONTROL_FRAME_BYTES})"
-                )));
+        if !approvals_full {
+            head_approvals.push(ticket);
+            if !snapshot_fits(&head_sessions, &head_approvals, first_seq)? {
+                let overflow = head_approvals.pop().expect("just pushed");
+                overflow_approvals.push(overflow);
+                approvals_full = true;
             }
-            *seq += 1;
-            chunks.push(ControlPlaneEvent::InboxSnapshot {
-                host_id: host_device_id.to_string(),
-                host_epoch,
-                seq: *seq,
-                sessions: std::mem::take(&mut cur_sessions),
-                open_approvals: std::mem::take(&mut cur_approvals),
-                generated_at_ms,
-            });
-            cur_approvals.push(overflow);
-            if !fits(&cur_sessions, &cur_approvals, *seq + 1)? {
-                return Err(ProtocolError::TooLarge(format!(
-                    "single ApprovalTicket exceeds MAX_CONTROL_FRAME_BYTES ({MAX_CONTROL_FRAME_BYTES})"
-                )));
-            }
+        } else {
+            overflow_approvals.push(ticket);
         }
     }
 
-    if !cur_sessions.is_empty() || !cur_approvals.is_empty() || chunks.is_empty() {
-        *seq += 1;
-        chunks.push(ControlPlaneEvent::InboxSnapshot {
+    *seq = first_seq;
+    let mut events = vec![ControlPlaneEvent::InboxSnapshot {
+        host_id: host_device_id.to_string(),
+        host_epoch,
+        seq: first_seq,
+        sessions: head_sessions,
+        open_approvals: head_approvals,
+        generated_at_ms,
+    }];
+
+    for session in overflow_sessions {
+        let delta = ControlPlaneEvent::SessionDelta {
             host_id: host_device_id.to_string(),
-            host_epoch,
-            seq: *seq,
-            sessions: cur_sessions,
-            open_approvals: cur_approvals,
-            generated_at_ms,
-        });
+            session,
+        };
+        if !event_fits(&delta)? {
+            return Err(ProtocolError::TooLarge(format!(
+                "single SessionSnapshot exceeds MAX_CONTROL_FRAME_BYTES ({MAX_CONTROL_FRAME_BYTES})"
+            )));
+        }
+        events.push(delta);
     }
 
-    Ok(chunks)
+    for ticket in overflow_approvals {
+        let created = ControlPlaneEvent::ApprovalCreated { ticket };
+        if !event_fits(&created)? {
+            return Err(ProtocolError::TooLarge(format!(
+                "single ApprovalTicket exceeds MAX_CONTROL_FRAME_BYTES ({MAX_CONTROL_FRAME_BYTES})"
+            )));
+        }
+        events.push(created);
+    }
+
+    Ok(events)
 }
 
 async fn emit_inbox_snapshot<S, E>(

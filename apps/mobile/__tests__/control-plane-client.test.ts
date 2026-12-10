@@ -581,6 +581,7 @@ describe("C1: Fail-closed Noise IK E2EE + Ed25519 signing + HTTPS/WSS enforcemen
     const setCalls: number[] = [];
     const passedMinVersions: number[] = [];
     let serverRevVersion = 4; // Lower than persisted watermark (rollback attack!)
+    let serverSig = "validSig==";
     let rawSocket: RawCarrierSocketLike | null = null;
     const closeReasons: string[] = [];
     const errors: unknown[] = [];
@@ -607,7 +608,7 @@ describe("C1: Fail-closed Noise IK E2EE + Ed25519 signing + HTTPS/WSS enforcemen
             issued_at: 1700000000,
             expires_at: 1900000000,
             revoked_device_ids: [],
-            identity_sig_b64: "validSig==",
+            identity_sig_b64: serverSig,
           };
         },
       }),
@@ -633,7 +634,13 @@ describe("C1: Fail-closed Noise IK E2EE + Ed25519 signing + HTTPS/WSS enforcemen
         },
         async tunnelInitiatorNew(params) {
           passedMinVersions.push(params.min_revocation_version);
-          const list = JSON.parse(params.revocations_json) as { version: number };
+          const list = JSON.parse(params.revocations_json) as {
+            version: number;
+            identity_sig_b64: string;
+          };
+          if (list.identity_sig_b64 !== "validSig==") {
+            throw new Error(`InvalidSignature: rejected list version ${list.version}`);
+          }
           if (list.version < params.min_revocation_version) {
             throw new Error(
               `RevocationRollback: got ${list.version}, min ${params.min_revocation_version}`,
@@ -668,14 +675,30 @@ describe("C1: Fail-closed Noise IK E2EE + Ed25519 signing + HTTPS/WSS enforcemen
     expect(setCalls).toEqual([]);
     expect(persistedMinVersion).toBe(5);
 
-    // 2. Relay serves newer version 8 -> passes min_revocation_version=5 and persists 8 ONLY after verification.
-    serverRevVersion = 8;
-    const sock2 = transport.connectEncrypted("/v1/tunnel/ws?role=client");
+    // 2. Relay serves newer version 9 (> watermark 5) with INVALID signature -> must NOT persist 9!
+    serverRevVersion = 9;
+    serverSig = "forgedSig==";
+    const sockInvalid = transport.connectEncrypted("/v1/tunnel/ws?role=client");
+    sockInvalid.onclose = (ev) => closeReasons.push(ev.reason ?? "");
+    sockInvalid.onerror = (err) => errors.push(err);
     await new Promise((r) => setTimeout(r, 15));
     rawSocket!.onopen?.();
     await new Promise((r) => setTimeout(r, 20));
 
     expect(passedMinVersions).toEqual([5, 5]);
+    expect(String(errors[1])).toContain("InvalidSignature");
+    expect(setCalls).toEqual([]);
+    expect(persistedMinVersion).toBe(5);
+
+    // 3. Relay serves validly signed newer version 8 -> passes min_revocation_version=5 and persists 8 ONLY after verification.
+    serverRevVersion = 8;
+    serverSig = "validSig==";
+    const sock2 = transport.connectEncrypted("/v1/tunnel/ws?role=client");
+    await new Promise((r) => setTimeout(r, 15));
+    rawSocket!.onopen?.();
+    await new Promise((r) => setTimeout(r, 20));
+
+    expect(passedMinVersions).toEqual([5, 5, 5]);
     expect(setCalls).toEqual([8]);
     expect(persistedMinVersion).toBe(8);
     sock2.close();
