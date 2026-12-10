@@ -4,7 +4,7 @@
     Cloud,
     Compass,
     GitBranch,
-    GitCommit,
+    GitCommitHorizontal,
     GitMerge,
     Tag,
   } from "@lucide/svelte";
@@ -112,7 +112,7 @@
       {#if row.is_merge}
         <GitMerge size={14} />
       {:else}
-        <GitCommit size={14} />
+        <GitCommitHorizontal size={14} />
       {/if}
     </div>
     <div class="min-w-0 flex-1">
@@ -174,7 +174,7 @@
   {#if missingParents.length > 0}
     <!-- The stub's meaning, in words: which parent is missing and why. -->
     <div class="flex items-center gap-2 bg-background px-3 py-2 text-meta" data-testid="dangling-strip">
-      <GitCommit size={11} class="shrink-0 text-textMuted" />
+      <GitCommitHorizontal size={11} class="shrink-0 text-textMuted" />
       <span class="min-w-0 text-textPrimary [overflow-wrap:anywhere]">
         Parent <span class="font-mono text-textMuted">{missingParents[0].slice(0, 7)}</span>
         {missingParents.length > 1 ? `and ${missingParents.length - 1} more are` : "is"} outside the loaded history{hasMore ? " · load older history to follow it" : ""}
@@ -257,7 +257,7 @@
       <span class="text-textMuted"> · {formatTimestamp(row.timestamp)}</span>
     </dd>
 
-    <dt class="flex items-center gap-1 text-textMuted"><GitCommit size={11} /> Parents</dt>
+    <dt class="flex items-center gap-1 text-textMuted"><GitCommitHorizontal size={11} /> Parents</dt>
     <dd class="text-right">{row.parent_ids.length} {row.parent_ids.length === 1 ? "parent" : "parents"}</dd>
   </dl>
   {@render children?.()}

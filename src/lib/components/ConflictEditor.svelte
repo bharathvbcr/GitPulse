@@ -117,7 +117,7 @@
   import { tick, untrack } from "svelte";
   import { invoke } from "../ipc/invoke";
   import { harnessStore, type Guarded } from "../stores/harnessStore";
-  import { Check, GitMerge, AlertTriangle, ChevronUp, ChevronDown, FileCode2, Search, RotateCcw, Loader2 } from "@lucide/svelte";
+  import { Check, GitMerge, TriangleAlert, ChevronUp, ChevronDown, FileCode2, Search, RotateCcw, LoaderCircle } from "@lucide/svelte";
   import EmptyState from "./EmptyState.svelte";
   import Skeleton from "./Skeleton.svelte";
   import { LAYERS } from "../ui/layers";
@@ -763,12 +763,12 @@
           <button class="gp-btn" data-variant="ghost" data-size="sm" disabled={isSaving || isLoading} onclick={() => retryRevision += 1} title="Re-read and compare the source; retains previous drafts">Refresh source</button>
           <button onclick={saveResolved} disabled={!canSave}
             class="gp-btn shrink-0" data-variant="success" data-size="md" title={hasUnresolved ? "Resolve every block in this file before saving" : "Write the resolved file and stage it"}>
-            {#if isSaving}<Loader2 size={14} class="animate-spin" />{:else}<Check size={14} />{/if}
+            {#if isSaving}<LoaderCircle size={14} class="animate-spin" />{:else}<Check size={14} />{/if}
             {isSaving ? "Saving & staging…" : pendingStage ? "Stage file again" : wholeChoice === "WorkingTree" ? "Stage working file" : "Save & stage file"}
           </button>
         </div>
-        {#if saveError}<div class="error-notice" role="alert"><AlertTriangle size={14} /><span>{saveError}</span></div>{/if}
-        {#if sourceNotice}<div class="source-notice" role="status"><AlertTriangle size={14} /><span>{sourceNotice}</span></div>{/if}
+        {#if saveError}<div class="error-notice" role="alert"><TriangleAlert size={14} /><span>{saveError}</span></div>{/if}
+        {#if sourceNotice}<div class="source-notice" role="status"><TriangleAlert size={14} /><span>{sourceNotice}</span></div>{/if}
         {#if draft && !isLoading && !loadError}
           <div class="whole-file-actions">
             {#if hasResolution(draft)}<button class="gp-btn" data-variant="ghost" data-size="sm" onclick={() => draft && copyRecovery({ snapshot: draft.snapshot, state: draft.state })}>Copy current draft</button>{/if}
@@ -794,7 +794,7 @@
         {#if isLoading}
           <div class="editor-state" role="status"><Skeleton variant="code-lines" count={6} class="max-w-md" /><h3>Loading conflicts…</h3><p>Reading the selected file.</p></div>
         {:else if loadError}
-          <div class="editor-state" role="alert"><AlertTriangle size={24} /><h3>Couldn't load this file</h3><p>{loadError}</p><button class="gp-btn" data-size="md" onclick={() => retryRevision += 1}><RotateCcw size={13} />Try again</button></div>
+          <div class="editor-state" role="alert"><TriangleAlert size={24} /><h3>Couldn't load this file</h3><p>{loadError}</p><button class="gp-btn" data-size="md" onclick={() => retryRevision += 1}><RotateCcw size={13} />Try again</button></div>
         {:else if parsedDoc}
           <div class="resolution-toolbar">
             <div class="progress-copy" role="status"><span class:all-resolved={!hasUnresolved}>{resolvedCount} / {chunks.length} resolved</span><progress max={Math.max(1, chunks.length)} value={resolvedCount} aria-label="Conflicts resolved in this file"></progress></div>

@@ -32,9 +32,9 @@
     Package,
     Archive,
     RefreshCw,
-    AlertTriangle,
+    TriangleAlert,
     ShieldAlert,
-    Loader2,
+    LoaderCircle,
     Plus,
     Trash2,
     Download,
@@ -424,7 +424,7 @@
           </select>
         </label>
         <button type="button" class="gp-btn" data-size="sm" disabled={busy !== null || !$repoStore.currentBranch} onclick={() => void pull()}>
-          {#if busy === "pull"}<Loader2 size={11} class="animate-spin" />{:else}<Download size={11} />{/if} Pull
+          {#if busy === "pull"}<LoaderCircle size={11} class="animate-spin" />{:else}<Download size={11} />{/if} Pull
         </button>
         <span class="flex-1"></span>
         <span title="Off by default. Fetches this repository in the background; background tabs are fetched less often, and nothing runs while the window is hidden or the app is busy.">
@@ -440,7 +440,7 @@
 
       {#if remotesTruncated}
         <p class="mb-2 flex items-start gap-1.5 text-meta text-warn">
-          <AlertTriangle size={11} class="mt-0.5 shrink-0" />
+          <TriangleAlert size={11} class="mt-0.5 shrink-0" />
           <span>Showing {remotes.length} remotes. More exist in .git/config and are not listed.</span>
         </p>
       {/if}
@@ -478,7 +478,7 @@
                 <!-- Either a deliberate fork workflow or work going to the
                      wrong repository; both are invisible if collapsed. -->
                 <p class="mt-1 flex items-start gap-1.5 text-meta text-warn">
-                  <AlertTriangle size={11} class="mt-0.5 shrink-0" />
+                  <TriangleAlert size={11} class="mt-0.5 shrink-0" />
                   <span class="min-w-0 break-all">
                     Pushes go elsewhere: <span class="font-mono">{remote.push_url}</span>
                   </span>
@@ -632,7 +632,7 @@
             placeholder="https://github.com/owner/repo.git"
           />
           <button type="submit" class="gp-btn" data-variant="primary" data-size="sm" disabled={busy !== null}>
-            {#if busy === "remote-add"}<Loader2 size={11} class="animate-spin" />{/if}
+            {#if busy === "remote-add"}<LoaderCircle size={11} class="animate-spin" />{/if}
             <Plus size={11} />
             Add remote
           </button>
@@ -662,7 +662,7 @@
               onclick={() =>
                 activateSubmodule({ kind: "sync", path: null, recursive: true })}
             >
-              {#if busy === "submodule-sync-all"}<Loader2 size={11} class="animate-spin" />{/if}
+              {#if busy === "submodule-sync-all"}<LoaderCircle size={11} class="animate-spin" />{/if}
               <span>Sync URLs</span>
             </button>
           {/if}
@@ -674,7 +674,7 @@
               onclick={() =>
                 activateSubmodule({ kind: "update", path: null, recursive: true })}
             >
-              {#if busy === "submodule-update-all"}<Loader2 size={11} class="animate-spin" />{/if}
+              {#if busy === "submodule-update-all"}<LoaderCircle size={11} class="animate-spin" />{/if}
               <span>Initialize {initializable.length}</span>
             </button>
           {/if}
@@ -683,7 +683,7 @@
 
       {#if submodulesTruncated}
         <p class="mb-2 flex items-start gap-1.5 text-meta text-warn">
-          <AlertTriangle size={11} class="mt-0.5 shrink-0" />
+          <TriangleAlert size={11} class="mt-0.5 shrink-0" />
           <span>Showing {submodules.length} submodules. More exist and are not listed.</span>
         </p>
       {/if}
@@ -824,7 +824,7 @@
         <!-- An unreadable stack must not render as an empty one: a forgotten
              stash is work that exists nowhere else. -->
         <p class="flex items-start gap-1.5 text-meta text-warn">
-          <AlertTriangle size={11} class="mt-0.5 shrink-0" />
+          <TriangleAlert size={11} class="mt-0.5 shrink-0" />
           <span>The stash list couldn't be read, so this may not be complete.</span>
         </p>
       {:else if stashEntries.length === 0}
@@ -852,7 +852,7 @@
                       // separated from its index.
                       activateStash(entry, action)}
                   >
-                    {#if busy === key}<Loader2 size={11} class="animate-spin" />{/if}
+                    {#if busy === key}<LoaderCircle size={11} class="animate-spin" />{/if}
                     <span>{isArmed ? `Confirm: ${stashActionLabel(action)}` : stashActionLabel(action)}</span>
                   </button>
                 {/each}

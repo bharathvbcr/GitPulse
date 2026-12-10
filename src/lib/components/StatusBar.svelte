@@ -10,13 +10,13 @@
   import {
     GitBranch,
     RefreshCw,
-    AlertTriangle,
+    TriangleAlert,
     FileDiff,
     ArrowUp,
     ArrowDown,
-    CheckCircle2,
+    CircleCheck,
     GitMerge,
-    HelpCircle,
+    CircleQuestionMark,
     Bell,
     BellOff,
   } from "@lucide/svelte";
@@ -222,7 +222,7 @@
         role="status"
         data-testid="status-unavailable"
       >
-        <AlertTriangle size={11} class="shrink-0" />
+        <TriangleAlert size={11} class="shrink-0" />
         <span>Status unavailable</span>
       </span>
     {/if}
@@ -238,7 +238,7 @@
         title={operationTip}
       >
         {#if operationState.probeFailed}
-          <HelpCircle size={11} class="shrink-0" />
+          <CircleQuestionMark size={11} class="shrink-0" />
         {:else}
           <GitMerge size={11} class="shrink-0" />
         {/if}
@@ -289,7 +289,7 @@
       </button>
     {:else if detail === "full"}
       <span class="inline-flex items-center gap-1 text-faint">
-        <CheckCircle2 size={11} class="text-ok/80" />
+        <CircleCheck size={11} class="text-ok/80" />
         <span>Clean</span>
       </span>
     {/if}
@@ -302,7 +302,7 @@
         class="inline-flex items-center gap-1 font-semibold text-danger hover:brightness-110 transition-colors animate-pulse"
         title="{conflictedCount} unresolved conflict{conflictedCount === 1 ? '' : 's'}"
       >
-        <AlertTriangle size={12} class="shrink-0" />
+        <TriangleAlert size={12} class="shrink-0" />
         <span>{conflictedCount} conflict{conflictedCount === 1 ? '' : 's'}</span>
       </button>
     {/if}

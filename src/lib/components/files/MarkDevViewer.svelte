@@ -4,7 +4,7 @@
   import {
     Eye,
     Code,
-    Columns,
+    Columns2,
     Rows2,
     ExternalLink,
     Copy,
@@ -13,7 +13,7 @@
     BookOpen,
     Clock,
     Sparkles,
-    WrapText,
+    TextWrap,
   } from "@lucide/svelte";
   import { observeResize } from "../../dom/observeResize";
   import { resolveMarkDevLayout } from "../../files/markdevLayout";
@@ -401,7 +401,7 @@
       {#if layout.splitDirection === "vertical"}
         <Rows2 size={12} />
       {:else}
-        <Columns size={12} />
+        <Columns2 size={12} />
       {/if}
       <span class={modeLabelClass}>Split</span>
     </button>
@@ -537,7 +537,7 @@
           data-size="sm"
           title="Toggle word wrap"
         >
-          <WrapText size={12} />
+          <TextWrap size={12} />
         </button>
       {/if}
 

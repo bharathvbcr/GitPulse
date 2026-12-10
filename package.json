@@ -45,6 +45,7 @@
     "check:vendor-schema": "node scripts/check-vendor-schema.mjs",
     "check:schema-parity": "node scripts/check-schema-parity.mjs",
     "check:brand-assets": "node scripts/generate-brand-assets.mjs --check",
+    "check:icons": "node scripts/check-lucide-imports.mjs",
     "check:fixture-authors": "bash .githooks/lib/fixture-commits.sh",
     "mcp:install": "cargo install --path src-tauri --bin waylode-mcp --bin waylode-hook --locked --force && node scripts/record-install.mjs",
     "mcp:doctor": "node scripts/check-mcp-install.mjs",

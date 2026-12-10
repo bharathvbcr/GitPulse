@@ -73,7 +73,7 @@
   import { deferredStripText, isStatusDeferred } from "../codeintel/indexDeferral";
   import { bindHorizontalWheel, scrollChildIntoHorizontalView } from "../dom/overflowHint";
   import { focusTabAt, handleTablistKeydown, panelId, tabId, tabProps } from "../dom/tablist";
-  import { Loader2, Network } from "@lucide/svelte";
+  import { LoaderCircle, Network } from "@lucide/svelte";
   import EmptyState from "./EmptyState.svelte";
   import { isMacOS } from "../platform";
   import { liquidSelection } from "../ui/transitions";
@@ -1058,7 +1058,7 @@
         onclick={() => void runBuild("refresh")}
       >
         {#if building && buildKind === "refresh"}
-          <Loader2 size={12} class="animate-spin inline-block align-[-2px]" aria-hidden="true" /> Refreshing…
+          <LoaderCircle size={12} class="animate-spin inline-block align-[-2px]" aria-hidden="true" /> Refreshing…
         {:else}
           Refresh index
         {/if}
@@ -1072,7 +1072,7 @@
         onclick={() => void runBuild("build")}
       >
         {#if building && buildKind === "build"}
-          <Loader2 size={12} class="animate-spin inline-block align-[-2px]" aria-hidden="true" /> Building…
+          <LoaderCircle size={12} class="animate-spin inline-block align-[-2px]" aria-hidden="true" /> Building…
         {:else}
           Build index
         {/if}
@@ -1350,7 +1350,7 @@
       <div class="flex-1 flex flex-col items-center justify-center gap-2 p-6 text-center" role="status">
         <p class="text-sm text-textPrimary">Building the code map</p>
         <p class="text-meta text-textMuted flex items-center gap-1.5" aria-busy="true" data-testid="map-index-progress">
-          <Loader2 size={12} class="animate-spin" aria-hidden="true" />
+          <LoaderCircle size={12} class="animate-spin" aria-hidden="true" />
           {indexActivity}
         </p>
       </div>

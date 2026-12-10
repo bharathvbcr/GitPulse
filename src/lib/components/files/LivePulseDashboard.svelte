@@ -12,10 +12,10 @@
     Check,
     Undo2,
     Layers,
-    GitCommit,
+    GitCommitHorizontal,
     FileText,
     Clock,
-    CheckCircle2,
+    CircleCheck,
     Flame,
     PanelRightClose,
     MessagesSquare,
@@ -346,7 +346,7 @@
               onclick={() => void promptQuickCommit()}
               class="gp-btn flex-1 justify-center" data-variant="primary" data-size="sm"
             >
-              <GitCommit size={11} />
+              <GitCommitHorizontal size={11} />
               <span>Commit</span>
             </button>
           {/if}
@@ -386,7 +386,7 @@
 
       {#if statuses.length === 0}
         <div class="p-4 rounded-xl border border-edgeSoft bg-surface/30 text-center text-textMuted text-xs flex flex-col items-center gap-1.5">
-          <CheckCircle2 size={16} class="text-ok" />
+          <CircleCheck size={16} class="text-ok" />
           <span class="font-medium text-textPrimary">Working tree clean</span>
           <span class="text-micro text-textMuted">No pending or uncommitted modifications</span>
         </div>
@@ -526,7 +526,7 @@
               onclick={() => { repoStore.selectFilePath(selectedFile); repoStore.setActiveTab('code', 'blame'); }}
               class="gp-btn flex-1 justify-center" data-size="sm"
             >
-              <GitCommit size={11} class="text-accent" />
+              <GitCommitHorizontal size={11} class="text-accent" />
               <span>Blame</span>
             </button>
           </div>
