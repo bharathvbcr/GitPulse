@@ -261,7 +261,19 @@ impl ChangeAccumulator {
 /// See [`ChangeKind::Documents`]. Fails toward "may": an entry whose kind
 /// cannot be read and that has no extension is assumed to be a directory.
 fn may_hold_documents(path: &Path, relative: &Path) -> bool {
-    if markdev_vault::note::has_markdown_extension(&relative.to_string_lossy()) {
+    #[cfg(feature = "gui")]
+    let is_md = markdev_vault::note::has_markdown_extension(&relative.to_string_lossy());
+    #[cfg(not(feature = "gui"))]
+    let is_md = relative
+        .extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|ext| {
+            matches!(
+                ext.to_ascii_lowercase().as_str(),
+                "md" | "markdown" | "mdown" | "mkd" | "mkdn" | "mdx"
+            )
+        });
+    if is_md {
         return true;
     }
     // Followed: a symlinked docs directory holds documents too.

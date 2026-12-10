@@ -53,6 +53,8 @@
       - any-glob-to-any-file:
           - "package.json"
           - "bun.lock"
+          - "Cargo.toml"
+          - "Cargo.lock"
+          - "crates/**/Cargo.toml"
           - "src-tauri/Cargo.toml"
-          - "src-tauri/Cargo.lock"
           - "src-tauri/deny.toml"

@@ -58,7 +58,7 @@ pub fn degraded() -> Vec<Degraded> {
     records().clone()
 }
 
-pub(crate) fn payload_text(payload: &(dyn std::any::Any + Send)) -> String {
+pub fn payload_text(payload: &(dyn std::any::Any + Send)) -> String {
     let text = payload
         .downcast_ref::<&str>()
         .map(|s| (*s).to_owned())
@@ -271,12 +271,6 @@ fn spawn_once_recovering(
             Err(payload) => record_with(subsystem, payload.as_ref(), true),
         }
     })
-}
-
-/// The Tauri command the diagnostics view reads.
-#[cfg_attr(feature = "gui", tauri::command)]
-pub fn cmd_degraded_subsystems() -> Vec<Degraded> {
-    degraded()
 }
 
 #[cfg(test)]

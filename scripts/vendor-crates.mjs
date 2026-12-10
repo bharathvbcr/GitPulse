@@ -504,14 +504,19 @@ export function resolveManifest(text, workspace) {
   const lines = text.split("\n");
   for (const line of lines) {
     const trimmed = line.trim();
-    const header = /^\[([^\]]+)\]$/.exec(trimmed);
+    const header = /^(\[\[?)([^\]]+)\]\]?$/.exec(trimmed);
 
     if (header) {
-      section = header[1];
-      // dev-dependencies are dropped with `tests/`; see the module comment.
-      dropping = section === "dev-dependencies";
+      const isArrayTable = header[1] === "[[";
+      section = header[2];
+      // dev-dependencies and explicit [[test]]/[[example]]/[[bench]] targets are
+      // dropped with `tests/` and `examples/`; see the module comment.
+      dropping =
+        section === "dev-dependencies" ||
+        (isArrayTable && (section === "test" || section === "example" || section === "bench"));
       if (dropping) {
-        rewrites.push("dropped [dev-dependencies]");
+        const label = isArrayTable ? `dropped [[${section}]]` : `dropped [${section}]`;
+        if (!rewrites.includes(label)) rewrites.push(label);
         continue;
       }
       if (section === "lints") {
@@ -533,6 +538,26 @@ export function resolveManifest(text, workspace) {
     }
 
     if (dropping) continue;
+
+    if (section === "features" && trimmed === 'default = ["parse"]') {
+      out.push("default = []");
+      rewrites.push('changed [features].default from ["parse"] to []');
+      continue;
+    }
+    if (section === "features" && /^parse\s*=\s*\[/.test(trimmed)) {
+      // GitPulse links devmap-* with default-features = false and never enables
+      // `parse`; leaving tree-sitter 0.25 grammars in the workspace manifest
+      // conflicts with markdev-highlight's tree-sitter 0.26 (`links = "tree-sitter"`).
+      out.push("parse = []");
+      rewrites.push("cleared [features].parse (unused tree-sitter 0.25 grammars)");
+      if (!trimmed.endsWith("]")) dropping = true;
+      continue;
+    }
+    if (isDependencySection(section) && /^tree-sitter(?:-[A-Za-z0-9_-]+)?\s*=.*optional\s*=\s*true/.test(trimmed)) {
+      const label = "dropped optional tree-sitter* deps (unused parse feature)";
+      if (!rewrites.includes(label)) rewrites.push(label);
+      continue;
+    }
     if (section === "lints") continue; // its body was replaced above
 
     const pair = /^([A-Za-z0-9_.\-"]+)\s*=\s*(.*)$/.exec(trimmed);

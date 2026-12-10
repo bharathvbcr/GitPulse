@@ -591,8 +591,8 @@ it("builds macOS as one frontend, two compiles that embed it, and a bundle that 
   expect(bundle).toContain('*) echo "::error::$file is not universal ($archs)."; exit 1 ;;');
   expect(bundle).toContain("bun tauri bundle --target universal-apple-darwin");
   expect(bundle).not.toContain("tauri build");
-  expect(bundle).toContain("node scripts/check-release-assets.mjs --app src-tauri/target/universal-apple-darwin/release/bundle/macos/Waylode.app --universal");
-  expect(bundle).toContain("node scripts/check-ptyd-release.mjs --binary src-tauri/target/universal-apple-darwin/release/waylode-ptyd");
+  expect(bundle).toContain("node scripts/check-release-assets.mjs --app target/universal-apple-darwin/release/bundle/macos/Waylode.app --universal");
+  expect(bundle).toContain("node scripts/check-ptyd-release.mjs --binary target/universal-apple-darwin/release/waylode-ptyd");
   // The names are read from the upload steps, and each download asks for what
   // the job before it uploaded. Only the bundle job's artifact matches what
   // publish downloads: an intermediate one under release-assets-* would be
@@ -640,8 +640,8 @@ it("verifies per-leg installer names, macOS app bundle integrity, release waylod
   expect(release).toContain("cache-on-failure: true");
   expect(job("macos-arch")).toContain("cache-on-failure: true");
   expect(release).toContain("node scripts/check-release-assets.mjs --bundles");
-  expect(job("macos-bundle")).toContain("node scripts/check-release-assets.mjs --app src-tauri/target/universal-apple-darwin/release/bundle/macos/Waylode.app --universal");
-  expect(release).toContain("node scripts/check-ptyd-release.mjs --binary src-tauri/target/release/waylode-ptyd");
+  expect(job("macos-bundle")).toContain("node scripts/check-release-assets.mjs --app target/universal-apple-darwin/release/bundle/macos/Waylode.app --universal");
+  expect(release).toContain("node scripts/check-ptyd-release.mjs --binary target/release/waylode-ptyd");
   const verify = workflow.slice(workflow.indexOf("\n  verify:"));
   expect(verify).toContain("needs.preflight.result");
   expect(verify).toContain("needs.prepare.result");

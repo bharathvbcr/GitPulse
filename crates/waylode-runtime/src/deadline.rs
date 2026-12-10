@@ -135,7 +135,7 @@ impl<S: Timed + Write> Write for DeadlineStream<S> {
 /// How long one analyzer command may run, and — by the card's decision — how
 /// long one whole dependency or coverage scan may run. The scan deadline is
 /// this one number, not a second product budget.
-pub(crate) const AUDIT_TIMEOUT: Duration = Duration::from_secs(90);
+pub const AUDIT_TIMEOUT: Duration = Duration::from_secs(90);
 
 /// One wall-clock deadline for a scan made of many small pieces of work
 /// (auditors, artifacts, source reads).

@@ -1,0 +1,19 @@
+[package]
+name = "waylode-runtime"
+version = "0.2.0-beta.2"
+edition = "2021"
+rust-version = "1.100"
+description = "Shared runtime primitives for Waylode binaries: limits, env compatibility, thread supervision, bounded output, NDJSON framing, LRU cache, singleflight, deadlines, and Unix private-mode helpers"
+license = "MIT OR Apache-2.0"
+publish = false
+
+[lib]
+name = "waylode_runtime"
+path = "src/lib.rs"
+
+[dependencies]
+log = "0.4"
+serde = { version = "1.0", features = ["derive"] }
+
+[target.'cfg(unix)'.dev-dependencies]
+libc = "0.2"

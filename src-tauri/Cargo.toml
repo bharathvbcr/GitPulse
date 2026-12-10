@@ -26,6 +26,10 @@ gui = [
     "dep:tauri-plugin-single-instance",
     "dep:rfd",
     "dep:wry",
+    "dep:markdev-html",
+    "dep:markdev-highlight",
+    "dep:markdev-vault",
+    "dep:syntect",
 ]
 
 [lib]
@@ -100,8 +104,11 @@ tauri-plugin-opener = { version = "2.7.2", optional = true }
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
 # Hashes a transcript row's identity into its ulid (ledger::ids::identity_ulid).
-# Already in the lock through other crates, so it adds no package.
-sha2 = "0.10"
+# Aligned with waylode-protocol on sha2 0.11.
+sha2 = "0.11"
+# Shared runtime primitives (limits, env_compat, supervisor, output, ndjson,
+# lru_map, singleflight, deadline, secitem).
+waylode-runtime = { path = "../crates/waylode-runtime" }
 # Shared audited protocol, canonical JSON/SHA-256 hashing, DeviceCertificate +
 # SignedRevocationList verification, and P-256 hardware approval verification.
 waylode-protocol = { path = "crates/waylode-protocol" }
@@ -206,12 +213,12 @@ dc-regress-store = { path = "vendored/dc-regress-store" }
 # (`markdev-highlight`), and the docs vault (`markdev-vault`). The parse model
 # (`markdev-md`) is vendored for the renderer and the vault; nothing here
 # calls it directly.
-markdev-html = { path = "vendored/markdev-html", default-features = false }
-markdev-highlight = { path = "vendored/markdev-highlight" }
-markdev-vault = { path = "vendored/markdev-vault" }
+markdev-html = { path = "vendored/markdev-html", default-features = false, optional = true }
+markdev-highlight = { path = "vendored/markdev-highlight", optional = true }
+markdev-vault = { path = "vendored/markdev-vault", optional = true }
 # Fallback syntax highlighting for 100+ languages beyond markdev-highlight's six
 # Tree-sitter grammars. Pure-Rust fancy-regex avoids C oniguruma build deps.
-syntect = { version = "5.2", default-features = false, features = ["default-syntaxes", "regex-fancy"] }
+syntect = { version = "5.2", default-features = false, features = ["default-syntaxes", "regex-fancy"], optional = true }
 # Parse Codex code-mode rollouts (`src/ingest/codex/js.rs`). Same versions
 # markdev-highlight already resolves (Cargo.lock: 0.26.13 / 0.25.0); tree-sitter
 # is a `links` crate, so these must move with it.
@@ -532,65 +539,6 @@ test = false
 name = "notify_stdin_bench"
 harness = false
 test = false
-
-[profile.dev]
-# File:line debug info only: backtraces and lldb breakpoints keep working, but
-# lldb cannot print locals or types. Measured on an 18-core Apple silicon Mac
-# (2026-11-03, private targets, edits interleaved): cold `--all-targets` build
-# 131 s -> 110 s (one run each), edit-then-`cargo build` 12.4 s -> 11.1 s and
-# edit-then-`cargo test --no-run` 32.4 s -> 30.5 s (min of 5, faster in 5/5
-# pairs), target dir 14.3 GB -> 11.1 GB. For a debugging session that needs
-# locals: `CARGO_PROFILE_DEV_DEBUG=full cargo build`. The test profile inherits
-# this. `split-debuginfo` is left alone: Cargo already defaults to `unpacked`
-# on macOS.
-debug = "line-tables-only"
-
-[profile.release]
-# Thin LTO: cross-crate optimization at a fraction of fat-LTO link time.
-lto = "thin"
-# Strip DWARF, keep the symbol table. `true` strips both, which left every
-# frame of a shipped panic's backtrace as a bare address — a stack trace that
-# names nothing is not a stack trace. "debuginfo" drops the bulk (the debug
-# info) and keeps the names the panic hook's capture is written to produce.
-strip = "debuginfo"
-# One codegen unit: LLVM sees each crate whole, so it inlines and drops dead
-# code across what were 16 partitions — a smaller, faster binary for the
-# shipped build. It costs release compile time: measured 2026-12-06 on the
-# macOS release runner (cold), the universal build took about 139 minutes at one
-# unit against 78 at 16, and release.yml's macOS limit is sized for it. Not
-# `panic = "abort"`: workbench/managed_run.rs and in_flight.rs `catch_unwind`.
-codegen-units = 1
-
-# urlpattern 0.3 (unic-ucd-ident and friends, RUSTSEC-2025-0075/0080/0081/0098/0100)
-# is still what crates.io tauri-utils 2.9.3 declares. urlpattern 0.6 dropped those
-# crates and was merged into Tauri `dev` as PR #15660 (2026-07-06) but has not
-# shipped as tauri-utils 2.10 / tauri 2.12. Patch the parent crate from that
-# unpublished line rather than spoofing a leaf version.
-#
-# GTK3 0.19 uses maintained GLib 0.22 and removes proc-macro-error. Carry the
-# consumer port until Tauri/WRY/TAO adopt that line. Keep a single Runtime trait
-# and a single GTK/GLib native links graph for the app and registry plugins.
-# javascriptcore-rs 2.0 published the GLib 0.22 line, so it comes from crates.io.
-# These are source patches, not republished crates or advisory exclusions.
-[patch.crates-io]
-tauri-build = { git = "https://github.com/tauri-apps/tauri", rev = "9379ff12ec0d87b969bb3e845acc5e34f19f5b31" }
-tauri-codegen = { git = "https://github.com/tauri-apps/tauri", rev = "9379ff12ec0d87b969bb3e845acc5e34f19f5b31" }
-tauri-macros = { git = "https://github.com/tauri-apps/tauri", rev = "9379ff12ec0d87b969bb3e845acc5e34f19f5b31" }
-tauri-plugin = { git = "https://github.com/tauri-apps/tauri", rev = "9379ff12ec0d87b969bb3e845acc5e34f19f5b31" }
-tauri-utils = { git = "https://github.com/tauri-apps/tauri", rev = "9379ff12ec0d87b969bb3e845acc5e34f19f5b31" }
-libappindicator-sys = { path = "framework/libappindicator-sys" }
-muda = { path = "framework/muda" }
-notify = { path = "framework/notify" }
-tao = { path = "framework/tao" }
-tauri = { path = "framework/tauri" }
-tauri-runtime = { path = "framework/tauri-runtime" }
-tauri-runtime-wry = { path = "framework/tauri-runtime-wry" }
-wry = { path = "framework/wry" }
-
-[patch."https://github.com/tauri-apps/tauri"]
-tauri = { path = "framework/tauri" }
-tauri-runtime = { path = "framework/tauri-runtime" }
-tauri-runtime-wry = { path = "framework/tauri-runtime-wry" }
 
 [[bench]]
 name = "worktree_create"

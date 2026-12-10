@@ -68,7 +68,7 @@ pub fn is_truthy_compat(primary: &str, legacy: &str) -> bool {
 mod tests {
     use super::*;
 
-    use crate::test_support::env::{bind_env, env_serial};
+    use crate::test_util::{bind_env, env_serial};
 
     fn os(v: &str) -> Option<OsString> {
         Some(OsString::from(v))

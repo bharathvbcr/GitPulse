@@ -170,10 +170,7 @@ jobs:
       - name: Rust Cache
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
-          workspaces: |
-            src-tauri
-            crates/waylode-worktree
-            crates/waylode-gate-proxy
+          workspaces: .
             src-tauri/crates/waylode-vt
           prefix-key: ${{ env.RUST_CACHE_PREFIX }}
           # A manual dispatch runs in the default branch's cache scope while building
@@ -292,6 +289,15 @@ jobs:
 
       - name: Rust Cargo Clippy
         run: cargo clippy --manifest-path src-tauri/Cargo.toml --locked --all-targets -- -D warnings
+
+      - name: Runtime Crate Format Check
+        run: cargo fmt --manifest-path crates/waylode-runtime/Cargo.toml -- --check
+
+      - name: Runtime Crate Clippy
+        run: cargo clippy --manifest-path crates/waylode-runtime/Cargo.toml --locked --all-targets -- -D warnings
+
+      - name: Runtime Crate Tests
+        run: cargo test --manifest-path crates/waylode-runtime/Cargo.toml --locked --no-fail-fast -- --test-threads=1
 
       - name: Worktree Crate Format Check
         run: cargo fmt --manifest-path crates/waylode-worktree/Cargo.toml -- --check
@@ -437,7 +443,7 @@ jobs:
       - name: Rust Cache
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
-          workspaces: src-tauri
+          workspaces: .
           prefix-key: ${{ env.RUST_CACHE_PREFIX }}
           # A manual dispatch runs in the default branch's cache scope while building
           # a tagged commit; only a tag push (cache scoped to its own ref) may save.
@@ -497,7 +503,7 @@ jobs:
       - name: Verify waylode-ptyd Release Symbols
         if: ${{ startsWith(matrix.platform, 'ubuntu-') }}
         shell: bash
-        run: node scripts/check-ptyd-release.mjs --binary src-tauri/target/release/waylode-ptyd
+        run: node scripts/check-ptyd-release.mjs --binary target/release/waylode-ptyd
 
       - name: Stage Release Installers
         shell: bash
@@ -682,7 +688,7 @@ jobs:
       - name: Rust Cache
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
-          workspaces: src-tauri
+          workspaces: .
           prefix-key: ${{ env.RUST_CACHE_PREFIX }}
           key: ${{ matrix.triple }}
           # See the build matrix: only a tag push may save.
@@ -843,13 +849,13 @@ jobs:
         run: |
           set -euo pipefail
           for triple in aarch64-apple-darwin x86_64-apple-darwin; do
-            mkdir -p "src-tauri/target/$triple/release"
-            tar -xf "$RUNNER_TEMP/bins/macos-bins-$triple/bins.tar" -C "src-tauri/target/$triple/release"
+            mkdir -p "target/$triple/release"
+            tar -xf "$RUNNER_TEMP/bins/macos-bins-$triple/bins.tar" -C "target/$triple/release"
           done
           main=$(node -p 'JSON.parse(require("node:fs").readFileSync("src-tauri/tauri.conf.json","utf8")).mainBinaryName')
-          out=src-tauri/target/universal-apple-darwin/release
+          out=target/universal-apple-darwin/release
           mkdir -p "$out"
-          scripts/bin/lipo -create -output "$out/$main" "src-tauri/target/aarch64-apple-darwin/release/$main" "src-tauri/target/x86_64-apple-darwin/release/$main"
+          scripts/bin/lipo -create -output "$out/$main" "target/aarch64-apple-darwin/release/$main" "target/x86_64-apple-darwin/release/$main"
           for file in "$out"/*; do
             [ -f "$file" ] || continue
             archs=$(lipo -archs "$file")
@@ -871,12 +877,12 @@ jobs:
           bun tauri bundle --target universal-apple-darwin ${extra[@]+"${extra[@]}"}
 
       - name: Inspect macOS Universal App Bundle
-        run: node scripts/check-release-assets.mjs --app src-tauri/target/universal-apple-darwin/release/bundle/macos/Waylode.app --universal
+        run: node scripts/check-release-assets.mjs --app target/universal-apple-darwin/release/bundle/macos/Waylode.app --universal
 
       # Prove LTO did not leak window-runtime symbols (RunObserver, tauri_runtime_wry)
       # into the release terminal daemon binary.
       - name: Verify waylode-ptyd Release Symbols
-        run: node scripts/check-ptyd-release.mjs --binary src-tauri/target/universal-apple-darwin/release/waylode-ptyd
+        run: node scripts/check-ptyd-release.mjs --binary target/universal-apple-darwin/release/waylode-ptyd
 
       - name: Stage Release Installers
         run: |
@@ -887,10 +893,10 @@ jobs:
           const outDir = path.join(process.env.RUNNER_TEMP, "release-assets");
           fs.mkdirSync(outDir, { recursive: true });
           const version = JSON.parse(fs.readFileSync("src-tauri/tauri.conf.json", "utf8")).version;
-          const dmg = path.join("src-tauri/target/universal-apple-darwin/release/bundle/dmg", `Waylode_${version}_universal.dmg`);
+          const dmg = path.join("target/universal-apple-darwin/release/bundle/dmg", `Waylode_${version}_universal.dmg`);
           if (!fs.existsSync(dmg)) throw new Error(`Missing macOS DMG: ${dmg}`);
           fs.copyFileSync(dmg, path.join(outDir, path.basename(dmg)));
-          const macosBundleDir = "src-tauri/target/universal-apple-darwin/release/bundle/macos";
+          const macosBundleDir = "target/universal-apple-darwin/release/bundle/macos";
           const appTar = path.join(outDir, `Waylode_${version}_universal.app.tar.gz`);
           execFileSync("tar", ["-czf", appTar, "-C", macosBundleDir, "Waylode.app"], {
             stdio: "inherit",
@@ -1072,7 +1078,7 @@ jobs:
         run: |
           set -euo pipefail
           cargo cyclonedx --manifest-path src-tauri/Cargo.toml --format json --spec-version 1.5 --target all --override-filename waylode.cargo.cdx
-          git diff --exit-code -- src-tauri/Cargo.lock
+          git diff --exit-code -- Cargo.lock
           mv src-tauri/waylode.cargo.cdx.json "$RUNNER_TEMP/sbom.cargo.cdx.json"
 
       - name: Upload Checksums And SBOMs To The Draft

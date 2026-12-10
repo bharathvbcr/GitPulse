@@ -118,8 +118,8 @@ export function shardProblems(ci: string, nextest: string): string[] {
   if (!/\n    needs: rust-build-macos\n/.test(macShards)) problems.push("rust-test-macos: does not need rust-build-macos, so a shard can start before the suite is built");
   if (!/name: nextest-archive-macos\n/.test(macShards)) problems.push("rust-test-macos: does not download nextest-archive-macos");
   const macRunLine = macShards.split("\n").find((line) => /\bcargo nextest run\b/.test(line)) ?? "";
-  if (!/--archive-file nextest-archive-macos\.tar\.zst --extract-to src-tauri\b/.test(macRunLine)) {
-    problems.push("rust-test-macos: the nextest run does not run the archive extracted at src-tauri/target, where its compile-time binary paths point");
+  if (!/--archive-file nextest-archive-macos\.tar\.zst --extract-to \.\b/.test(macRunLine) && !/--archive-file nextest-archive-macos\.tar\.zst --extract-to \.(?:\s|$)/.test(macRunLine)) {
+    problems.push("rust-test-macos: the nextest run does not run the archive extracted at target, where its compile-time binary paths point");
   }
   if (/Swatinem\/rust-cache|\bcargo (test|build)\b/.test(macShards)) problems.push("rust-test-macos: a shard builds or restores a Rust cache, though it runs a prebuilt suite");
   // The build job is the one macOS job still building the whole suite; it keeps room past
@@ -321,10 +321,10 @@ describe("ci shards contract", () => {
       has(broken("    needs: rust-build-macos\n", ""), "does not need rust-build-macos");
     });
     it("a macOS shard that builds its own suite again", () => {
-      has(broken("--archive-file nextest-archive-macos.tar.zst --extract-to src-tauri --extract-overwrite ", "--manifest-path src-tauri/Cargo.toml --locked "), "does not run the archive");
+      has(broken("--archive-file nextest-archive-macos.tar.zst --extract-to . --extract-overwrite ", "--manifest-path src-tauri/Cargo.toml --locked "), "does not run the archive");
     });
     it("a macOS archive extracted away from where its binary paths point", () => {
-      has(broken("--extract-to src-tauri ", ""), "extracted at src-tauri/target");
+      has(broken("--extract-to . ", ""), "extracted at target");
     });
     it("a macOS build held to the limit the one-shot builds ran out of", () => {
       has(broken("    timeout-minutes: 180\n", "    timeout-minutes: 120\n"), "no more than the 120");

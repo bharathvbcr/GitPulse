@@ -182,6 +182,7 @@ impl Presence {
 /// Start the watcher. A thread that fails to start costs live updates only:
 /// focus and reload still refresh, so this logs rather than failing setup.
 pub(crate) fn install(app: &tauri::AppHandle) {
+    super::register_external_changes_wake(wake);
     let host = app.state::<WorkbenchState>().inner().clone();
     let app = app.clone();
     if let Err(error) = crate::supervisor::spawn_service("workbench-external-changes", move || {

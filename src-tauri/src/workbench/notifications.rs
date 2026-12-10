@@ -268,6 +268,16 @@ impl Coordinator {
     }
 }
 
+impl super::NativeNotificationCoordinator for Coordinator {
+    fn wake(&self) {
+        Coordinator::wake(self);
+    }
+
+    fn as_any(&self) -> &dyn std::any::Any {
+        self
+    }
+}
+
 fn decoded<T: serde::de::DeserializeOwned>(value: &Value) -> Result<T, WorkbenchError> {
     serde_json::from_value(value.clone())
         .map_err(|_| WorkbenchError::new("protocol_error", "Invalid native notification record."))
@@ -520,7 +530,7 @@ pub(crate) fn install(app: &tauri::AppHandle) {
         sender: sender.clone(),
         status: status.clone(),
     };
-    if host.0.notifications.set(coordinator).is_err() {
+    if host.0.notifications.set(Arc::new(coordinator)).is_err() {
         return;
     }
     let installed = platform::install(sender, status.clone());
@@ -565,6 +575,7 @@ fn enqueue_response(host: &WorkbenchState, native: String, snooze: bool) -> Resu
         .0
         .notifications
         .get()
+        .and_then(|c| c.as_any().downcast_ref::<Coordinator>())
         .ok_or("native notifications are not installed in this process")?;
     let event = if native == RELIEF_SETTINGS_ID {
         // A relief banner's Settings, answered by another launch: it opens
@@ -1092,12 +1103,17 @@ pub(super) fn native_request(
             "Unknown native notification method.",
         ));
     }
-    let coordinator = host.0.notifications.get().ok_or_else(|| {
-        WorkbenchError::new(
-            "unsupported",
-            "Native notifications require the desktop application.",
-        )
-    })?;
+    let coordinator = host
+        .0
+        .notifications
+        .get()
+        .and_then(|c| c.as_any().downcast_ref::<Coordinator>())
+        .ok_or_else(|| {
+            WorkbenchError::new(
+                "unsupported",
+                "Native notifications require the desktop application.",
+            )
+        })?;
     let available = coordinator
         .status
         .lock()
@@ -1230,7 +1246,7 @@ mod tests {
             sender,
             status: Arc::new(Mutex::new(Status::default())),
         };
-        assert!(host.0.notifications.set(coordinator).is_ok());
+        assert!(host.0.notifications.set(Arc::new(coordinator)).is_ok());
         enqueue_response(&host, "open-me".into(), false).unwrap();
         assert!(matches!(receiver.try_recv(), Ok(Event::Activate(n)) if n == "open-me"));
         enqueue_response(&host, "later".into(), true).unwrap();

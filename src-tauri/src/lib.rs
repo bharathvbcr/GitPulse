@@ -28,17 +28,14 @@ pub mod commands;
 pub(crate) mod coverage_toolchain;
 pub mod daemon;
 pub mod daemon_lock;
-pub(crate) mod deadline;
-#[cfg(feature = "gui")]
-pub mod desktop;
-#[cfg(not(feature = "gui"))]
-#[path = "desktop_headless.rs"]
+pub(crate) use waylode_runtime::deadline;
 pub mod desktop;
 pub mod devmap;
 pub mod diff;
+#[cfg(feature = "gui")]
 pub mod docs;
 pub mod engine;
-pub mod env_compat;
+pub use waylode_runtime::env_compat;
 pub mod firebase;
 mod fs_entry;
 pub mod github;
@@ -58,12 +55,13 @@ pub mod isolation;
 pub mod lappi;
 pub mod leak_scan;
 pub mod ledger;
-pub mod limits;
+pub use waylode_runtime::limits;
 pub mod listeners;
 #[cfg(unix)]
 pub mod local_socket;
 pub mod logging;
-pub mod lru_map;
+pub use waylode_runtime::lru_map;
+#[cfg(feature = "gui")]
 pub mod markdown;
 #[cfg(feature = "gui")]
 pub mod mavi;
@@ -75,9 +73,9 @@ pub mod mcp;
 pub mod mods;
 #[cfg(feature = "gui")]
 pub mod native_rendering;
-pub mod ndjson;
+pub use waylode_runtime::ndjson;
 pub mod ops;
-pub mod output;
+pub use waylode_runtime::output;
 mod pools;
 // Linux only: the group-of-one rule it exercises is applied there only, and it
 // reads /etc/passwd and /etc/group. Its oracle's own tests run on every unix.
@@ -90,10 +88,20 @@ pub(crate) mod rt;
 pub mod runner;
 pub(crate) mod secitem;
 pub mod secrets;
-pub mod singleflight;
+pub use waylode_runtime::singleflight;
 pub mod stack;
 pub mod storage;
-pub mod supervisor;
+pub mod supervisor {
+    pub use waylode_runtime::supervisor::*;
+
+    /// The Tauri command the diagnostics view reads.
+    #[cfg(feature = "gui")]
+    #[tauri::command]
+    pub fn cmd_degraded_subsystems() -> Vec<Degraded> {
+        degraded()
+    }
+}
+#[cfg(feature = "gui")]
 pub mod syntax;
 pub mod sysload;
 pub mod task_source;
