@@ -23,7 +23,14 @@ const store = writable<ReadonlyMap<string, PullRequestRead>>(new Map());
 
 export const pullRequestReads: Readable<ReadonlyMap<string, PullRequestRead>> = { subscribe: store.subscribe };
 
-export function notePullRequests(repoPath: string, context: GitHubContext, at: number = Date.now()): void {
+/**
+ * Only the fields every context shape shares are read, so both the GitHub
+ * context (`cmd_github_context`) and the forge-agnostic Remote context
+ * (`cmd_remote_context`) can be recorded.
+ */
+export type PullRequestReadSource = Pick<GitHubContext, "available" | "error" | "prs_error" | "pull_requests">;
+
+export function notePullRequests(repoPath: string, context: PullRequestReadSource, at: number = Date.now()): void {
   if (!repoPath || !context.available || context.error || context.prs_error) return;
   store.update((current) => {
     const next = new Map(current);
