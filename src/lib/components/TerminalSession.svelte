@@ -898,13 +898,21 @@
       term.options.fontFamily = nextFont;
     }
     const next = termTheme();
-    if (sameTheme(appliedTheme, next)) {
-      if (fontChanged) gpu?.clearAtlas();
-      return;
+    const themeChanged = !sameTheme(appliedTheme, next);
+    if (themeChanged) {
+      appliedTheme = next;
+      const allowTransparency = isTranslucentHexColor(next.background);
+      if (term.options.allowTransparency !== allowTransparency) {
+        term.options.allowTransparency = allowTransparency;
+      }
+      term.options.theme = next;
     }
-    appliedTheme = next;
-    term.options.theme = next;
-    gpu?.clearAtlas();
+    if (themeChanged || fontChanged) {
+      gpu?.clearAtlas();
+    }
+    if (fontChanged) {
+      refitAfterMetricsChange("font");
+    }
   }
 
   /**
@@ -1444,11 +1452,12 @@
       cursorBlink: true,
       convertEol: false,
       theme: termTheme(),
-      // Required before `open()` for a non-opaque background, and not
-      // changeable afterwards. Its documented cost falls on the texture-atlas
-      // renderer, which an on-screen session now uses (`gpuRenderer.ts`); the
-      // DOM renderer a hidden or lost session falls back to draws the
-      // background as a plain CSS colour.
+      // Enabled only when the surface is non-opaque; `@xterm/xterm` 6.1
+      // supports updating `allowTransparency` dynamically after `open()`, so
+      // `applyTheme` keeps it in sync on live theme changes. Its documented
+      // cost falls on the texture-atlas renderer, which an on-screen session
+      // now uses (`gpuRenderer.ts`); the DOM renderer a hidden or lost session
+      // falls back to draws the background as a plain CSS colour.
       allowTransparency: isTranslucentHexColor(termTheme().background),
       scrollback: sessionScrollback(),
       // Wheel feel: see `terminal/scrollFeel.ts` and docs/PERFORMANCE.md (2026-11-06).
