@@ -15,17 +15,22 @@ interface RepoFacts {
   stashFailed: boolean;
   fetchedAt: number | null;
 }
-const { repo, plane } = await vi.hoisted(async () => {
+const { repo, plane, activeGroups } = await vi.hoisted(async () => {
   const { writable } = await import("svelte/store");
   const facts: RepoFacts = {
     currentPath: "/r/glance", currentBranch: "feat/cache", stashEntries: [], stashTruncated: false, stashFailed: false, fetchedAt: null,
   };
   const probes: { probes: unknown[]; scanning: boolean; readAt: number | null } = { probes: [], scanning: false, readAt: null };
-  return { repo: writable(facts), plane: writable(probes) };
+  return { repo: writable(facts), plane: writable(probes), activeGroups: writable<ReadonlySet<string>>(new Set()) };
 });
 
 vi.mock("../stores/repoStore", () => ({
-  repoStore: { subscribe: repo.subscribe, setActiveTab: vi.fn(), fetch: vi.fn() },
+  repoStore: {
+    subscribe: repo.subscribe,
+    activeActionGroups: { subscribe: activeGroups.subscribe },
+    setActiveTab: vi.fn(),
+    fetch: vi.fn(),
+  },
 }));
 vi.mock("../agents/store", () => ({ agentPlaneStore: { subscribe: plane.subscribe } }));
 
@@ -46,6 +51,7 @@ function context(prs: GitHubContext["pull_requests"]): GitHubContext {
 beforeEach(() => {
   repo.update((s) => ({ ...s, currentPath: "/r/glance", currentBranch: "feat/cache", stashEntries: [], stashTruncated: false, stashFailed: false, fetchedAt: null }));
   plane.set({ probes: [], scanning: false, readAt: null });
+  activeGroups.set(new Set());
 });
 
 describe("ViewBarGlance", () => {
@@ -76,6 +82,17 @@ describe("ViewBarGlance", () => {
     expect(chip(body, "fetch")).toMatch(/^<button/);
     expect(chip(body, "fetch")).toContain('aria-label="Last fetched 3h ago. Fetch now"');
     expect(source).toContain("onclick={() => void repoStore.fetch()}");
+  });
+
+  it("disables the fetch chip with aria-busy and a spinning loader while fetch is active", () => {
+    repo.update((s) => ({ ...s, fetchedAt: Date.now() - 3 * 3_600_000 }));
+    activeGroups.set(new Set(["fetch"]));
+    const body = glance();
+    const fetchTag = chip(body, "fetch");
+    expect(fetchTag).toContain("disabled");
+    expect(fetchTag).toContain('aria-busy="true"');
+    expect(fetchTag).toContain('aria-label="Fetching from remote…"');
+    expect(body).toContain("animate-spin");
   });
 
   it("shows the branch's pull request from a panel's earlier read, and none for another branch or repository", () => {

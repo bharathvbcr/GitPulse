@@ -5347,6 +5347,133 @@ describe("repoStore per-path mutation queue", () => {
     expect(await queued).toMatchObject({ ok: false, refused: true });
     expect(calls).toEqual([]);
   });
+
+  it("deduplicates concurrent same-group mutations on the same repository without queueing them", async () => {
+    const cases: Array<{
+      name: string;
+      cmd: string;
+      run: (s: ReturnType<typeof makeStore>["store"]) => Promise<unknown>;
+    }> = [
+      { name: "commit", cmd: "cmd_commit", run: (s) => s.commit("feat: x") },
+      { name: "fetch", cmd: "cmd_fetch", run: (s) => s.fetch() },
+      { name: "pull", cmd: "cmd_pull", run: (s) => s.pull() },
+      { name: "push", cmd: "cmd_push", run: (s) => s.push() },
+      { name: "stash", cmd: "cmd_stash_save", run: (s) => s.stashSave() },
+    ];
+    for (const tc of cases) {
+      const hold = deferred<unknown>();
+      let calls = 0;
+      const { store } = makeStore(
+        makeInvoke({
+          [tc.cmd]: async () => {
+            calls += 1;
+            return hold.promise as never;
+          },
+        }),
+      );
+      await store.openRepo("/r/a");
+      const first = tc.run(store);
+      const second = await tc.run(store);
+      expect(second, tc.name).toEqual({ ok: false, refused: true, surfaced: false });
+      expect(calls, tc.name).toBe(1);
+      expect(get(store.activeActionGroups).has(tc.name as never), tc.name).toBe(true);
+      hold.resolve(undefined);
+      expect(await first, tc.name).toMatchObject({ ok: true });
+      expect(get(store.activeActionGroups).has(tc.name as never), tc.name).toBe(false);
+    }
+  });
+
+  it("shares the commit single-flight group between commit and quickCommit", async () => {
+    const hold = deferred<unknown>();
+    let quickCalls = 0;
+    const { store } = makeStore(
+      makeInvoke({
+        cmd_commit: async () => hold.promise as never,
+        cmd_quick_commit: async () => {
+          quickCalls += 1;
+          return undefined as never;
+        },
+      }),
+    );
+    await store.openRepo("/r/a");
+    const first = store.commit("m1");
+    const second = await store.quickCommit("m2");
+    expect(second).toEqual({ ok: false, refused: true, surfaced: false });
+    expect(quickCalls).toBe(0);
+    hold.resolve(undefined);
+    await first;
+  });
+
+  it("reports activeActionGroups only for the currently active repository", async () => {
+    const hold = deferred<unknown>();
+    const { store } = makeStore(
+      makeInvoke({
+        cmd_fetch: async () => hold.promise as never,
+      }),
+    );
+    await store.openRepo("/r/a");
+    const pending = store.fetch();
+    expect(get(store.activeActionGroups).has("fetch")).toBe(true);
+    await store.openRepo("/r/b");
+    expect(get(store.activeActionGroups).has("fetch")).toBe(false);
+    hold.resolve(undefined);
+    await pending;
+  });
+
+  it("rejects clean-tree stashSave with a clear message without calling cmd_stash_save or refreshing", async () => {
+    let stashCalls = 0;
+    let statusCalls = 0;
+    const { store } = makeStore(
+      makeInvoke({
+        cmd_get_status: async () => {
+          statusCalls += 1;
+          return [] as never;
+        },
+        cmd_stash_save: async () => {
+          stashCalls += 1;
+          return undefined as never;
+        },
+      }),
+    );
+    await store.openRepo("/r/clean");
+    const statusesBefore = statusCalls;
+    const outcome = await store.stashSave();
+    expect(outcome).toEqual({
+      ok: false,
+      error: "No local changes to stash.",
+      surfaced: false,
+    });
+    expect(stashCalls).toBe(0);
+    expect(statusCalls).toBe(statusesBefore);
+  });
+
+  it("skips background auto-fetch while a manual fetch is already running on the same repository", async () => {
+    vi.useFakeTimers();
+    try {
+      const hold = deferred<unknown>();
+      let autoFetchCalls = 0;
+      const { store } = makeStore(
+        makeInvoke({
+          cmd_fetch: async () => hold.promise as never,
+          cmd_auto_fetch: async () => {
+            autoFetchCalls += 1;
+            return { output: { status: "fetched" } } as never;
+          },
+        }),
+      );
+      await store.openRepo("/r/a");
+      store.setAutoFetch("/r/a", { enabled: true, minutes: 5 });
+      const stop = store.startAutoFetch();
+      const manual = store.fetch();
+      await vi.advanceTimersByTimeAsync(60_000);
+      expect(autoFetchCalls).toBe(0);
+      hold.resolve(undefined);
+      await manual;
+      stop();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
 });
 
 describe("repoStore echo replay and queue release", () => {

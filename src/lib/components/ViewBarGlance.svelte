@@ -15,7 +15,7 @@
    */
   import { onMount } from "svelte";
   import { createAdaptiveTimer } from "../runtime/adaptiveTimer";
-  import { Archive, CloudDownload, GitPullRequest, Layers } from "@lucide/svelte";
+  import { Archive, CloudDownload, GitPullRequest, Layers, Loader } from "@lucide/svelte";
   import { repoStore } from "../stores/repoStore";
   import { agentPlaneStore } from "../agents/store";
   import { probeFor } from "../agents/repoAttention";
@@ -40,6 +40,8 @@
   let now = $state(Date.now());
 
   const repoPath = $derived($repoStore.currentPath ?? "");
+  const activeActionGroups = repoStore.activeActionGroups;
+  const isFetching = $derived($activeActionGroups.has("fetch"));
   // The Agents sweep's own probes and the time it finished: the same read
   // the Agents pill shows, dated, since nothing polls it.
   const overlap = $derived(
@@ -147,14 +149,20 @@
   {#if fetched}
     <button
       type="button"
-      class="gp-chip shrink-0 cursor-pointer"
+      class="gp-chip shrink-0 cursor-pointer disabled:cursor-not-allowed"
       data-tone={fetched.tone}
       data-glance="fetch"
-      aria-label={fetched.label}
-      title={fetched.label}
+      disabled={isFetching}
+      aria-busy={isFetching ? "true" : undefined}
+      aria-label={isFetching ? "Fetching from remote…" : fetched.label}
+      title={isFetching ? "Fetching from remote…" : fetched.label}
       onclick={() => void repoStore.fetch()}
     >
-      <CloudDownload size={12} aria-hidden="true" />
+      {#if isFetching}
+        <Loader size={12} class="animate-spin" aria-hidden="true" />
+      {:else}
+        <CloudDownload size={12} aria-hidden="true" />
+      {/if}
       <span class="font-mono tabular-nums" aria-hidden="true">{fetched.text}</span>
     </button>
   {/if}

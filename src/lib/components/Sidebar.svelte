@@ -313,18 +313,6 @@
 
   const loadSidebarExplorer = () => import("./SidebarExplorerPane.svelte");
   const loadSidebarGraph = () => import("./SidebarGraphPane.svelte");
-  const mutationActivity = repoStore.mutationActivity;
-  let activeMutations = $derived(
-    $currentRepoPath ? ($mutationActivity[$currentRepoPath] ?? []) : [],
-  );
-  let isFetching = $derived(activeMutations.includes("fetch"));
-  let isPulling = $derived(
-    activeMutations.includes("pull") || activeMutations.includes("pull-rebase"),
-  );
-  let isPushing = $derived(
-    activeMutations.includes("push") || activeMutations.includes("push-force"),
-  );
-  let isStashing = $derived(activeMutations.includes("stash"));
   let sidebarView = $derived<SidebarView>($sidebarNavStore.view);
   let explorerMounted = $state($sidebarNavStore.view === "files");
 
@@ -501,10 +489,23 @@
   // publish, so the file lists below are not rebuilt by a click elsewhere.
   const statusesStore = repoStore.statuses;
   const branchesStore = repoStore.branches;
+  const activeActionGroups = repoStore.activeActionGroups;
+  let isFetching = $derived($activeActionGroups.has("fetch"));
+  let isPulling = $derived($activeActionGroups.has("pull"));
+  let isPushing = $derived($activeActionGroups.has("push"));
+  let isStashing = $derived($activeActionGroups.has("stash"));
   let statuses = $derived($statusesStore);
   // One pass over the statuses for the counts and the change bar's segments.
   let statusSummary = $derived(summarizeStatuses(statuses));
   let dirtyCount = $derived(statusSummary.dirty);
+  let stashDisabled = $derived($repoStore.isLoading || isStashing || dirtyCount === 0);
+  let stashTitle = $derived(
+    isStashing
+      ? "Stashing changes…"
+      : dirtyCount === 0
+        ? "No local changes to stash"
+        : "Stash changes",
+  );
   let totalAdditions = $derived(statusSummary.additions);
   let totalDeletions = $derived(statusSummary.deletions);
   let conflictedCount = $derived(statusSummary.conflicted);
@@ -911,9 +912,9 @@
             type="button"
             class="gp-btn min-w-0 flex-1 justify-center gap-1 px-1.5! hover:text-accent disabled:cursor-not-allowed" data-size="sm"
             onclick={() => void repoStore.stashSave()}
-            disabled={$repoStore.isLoading || isStashing}
+            disabled={stashDisabled}
             aria-busy={isStashing}
-            title={isStashing ? "Stashing…" : "Stash changes"}
+            title={stashTitle}
             aria-label="Stash changes"
           >
             {#if isStashing}
@@ -1268,7 +1269,7 @@
         {/if}
         <button
           type="button"
-          class="gp-icon-btn hover:text-accent"
+          class="gp-icon-btn hover:text-accent disabled:cursor-not-allowed"
           onclick={() => void repoStore.fetch()}
           disabled={$repoStore.isLoading || isFetching}
           aria-busy={isFetching}
@@ -1283,7 +1284,7 @@
         </button>
         <button
           type="button"
-          class="gp-icon-btn hover:text-accent"
+          class="gp-icon-btn hover:text-accent disabled:cursor-not-allowed"
           onclick={() => void repoStore.pull()}
           disabled={$repoStore.isLoading || isPulling}
           aria-busy={isPulling}

@@ -98,11 +98,8 @@
   /** Whether the last commit attempt was a commit-all, so "Commit anyway" repeats that one. */
   let lastAttemptQuick = false;
   let isCommitting = $state(false);
-  const mutationActivity = repoStore.mutationActivity;
-  let commitActivityBusy = $derived(
-    Boolean($currentRepoPath && ($mutationActivity[$currentRepoPath] ?? []).includes("commit")),
-  );
-  let commitBusy = $derived(isCommitting || commitActivityBusy);
+  const activeActionGroups = repoStore.activeActionGroups;
+  let commitBusy = $derived(isCommitting || $activeActionGroups.has("commit"));
   let lastVerdict = $state<PolicyVerdict | null>(null);
 
   let quickCommit = $derived(includeUnstaged && !isAmending);
@@ -355,7 +352,7 @@
   }
 
   async function finishCommit(
-    outcome: { ok: boolean; error?: string; cause?: unknown; policy?: PolicyVerdict | null },
+    outcome: { ok: boolean; error?: string; cause?: unknown; policy?: PolicyVerdict | null; refused?: boolean },
     epoch: number,
   ) {
     // The commit ran against the repository it was started in. When the person
@@ -364,6 +361,7 @@
     if (!tabScope.isCurrent(epoch)) return;
     lastVerdict = outcome.policy ?? null;
     if (!outcome.ok) {
+      if (outcome.refused && !outcome.error) return;
       // A refused commit keeps its message: the user has to change the action,
       // not retype the description of it.
       commitError = {
@@ -646,7 +644,7 @@
        it like any commit error. -->
   {#if commitError?.kind === "secret_scan_blocked"}
     {@const approval = commitError.overrideApproval}
-    <div data-secret-scan-blocked class="flex flex-col gap-1.5">
+    <div role="alert" data-secret-scan-blocked class="flex flex-col gap-1.5">
       <div class="text-micro text-danger whitespace-pre-wrap font-mono leading-relaxed">{commitError.message}</div>
       <div class="flex items-center gap-1.5">
         {#if approval}
@@ -679,7 +677,7 @@
       onDismiss={() => { commitError = null; void focusMessage(); }}
     />
   {:else if commitError}
-    <div class="text-micro text-danger whitespace-pre-wrap font-mono leading-relaxed">{commitError.message}</div>
+    <div role="alert" class="text-micro text-danger whitespace-pre-wrap font-mono leading-relaxed">{commitError.message}</div>
   {:else if lastVerdict}
     <div
       class="text-micro flex flex-col gap-0.5 {lastVerdict.status === 'unchecked'

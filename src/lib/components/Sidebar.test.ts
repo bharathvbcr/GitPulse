@@ -261,22 +261,23 @@ describe("Sidebar repo pulse strip", () => {
 });
 
 describe("Sidebar quick actions", () => {
-  it("wires fetch/pull/push/stash as fire-and-forget actions disabled while loading or mutating", () => {
+  it("wires fetch/pull/push/stash with per-action busy state, aria-busy, and clean-tree stash guard", () => {
     expect(source).toContain("void repoStore.fetch()");
     expect(source).toContain("void repoStore.pull()");
     expect(source).toContain("void repoStore.push()");
     expect(source).toContain("void repoStore.stashSave()");
-    expect(source).toContain("const mutationActivity = repoStore.mutationActivity;");
-    expect(source).toContain("$currentRepoPath ? ($mutationActivity[$currentRepoPath] ?? []) : []");
-    expect(source).toContain('activeMutations.includes("fetch")');
-    expect(source).toContain('activeMutations.includes("pull") || activeMutations.includes("pull-rebase")');
-    expect(source).toContain('activeMutations.includes("push") || activeMutations.includes("push-force")');
-    expect(source).toContain('activeMutations.includes("stash")');
+    expect(source).toContain("const activeActionGroups = repoStore.activeActionGroups;");
+    expect(source).toContain('let isFetching = $derived($activeActionGroups.has("fetch"));');
+    expect(source).toContain('let isPulling = $derived($activeActionGroups.has("pull"));');
+    expect(source).toContain('let isPushing = $derived($activeActionGroups.has("push"));');
+    expect(source).toContain('let isStashing = $derived($activeActionGroups.has("stash"));');
     expect((source.match(/disabled=\{\$repoStore\.isLoading \|\| isFetching\}/g) ?? []).length).toBe(2);
     expect((source.match(/disabled=\{\$repoStore\.isLoading \|\| isPulling\}/g) ?? []).length).toBe(2);
     // Expanded Push, its Force-push menu trigger, and the collapsed rail Push.
     expect((source.match(/disabled=\{\$repoStore\.isLoading \|\| isPushing\}/g) ?? []).length).toBe(3);
-    expect((source.match(/disabled=\{\$repoStore\.isLoading \|\| isStashing\}/g) ?? []).length).toBe(1);
+    expect(source).toContain("let stashDisabled = $derived($repoStore.isLoading || isStashing || dirtyCount === 0);");
+    expect(source).toContain("disabled={stashDisabled}");
+    expect(source).toContain("No local changes to stash");
     expect(source).toContain('aria-label="Fetch from remote"');
     expect(source).toContain('aria-label="Pull from upstream"');
     expect(source).toContain('aria-label="Push to upstream"');
@@ -301,7 +302,7 @@ describe("Sidebar quick actions", () => {
     expect(row).toContain('title={isFetching ? "Fetching…" : "Fetch from remote"}');
     expect(row).toContain('title={isPulling ? "Pulling…" : "Pull from upstream"}');
     expect(row).toContain('title={isPushing ? "Pushing…" : "Push to upstream"}');
-    expect(row).toContain('title={isStashing ? "Stashing…" : "Stash changes"}');
+    expect(row).toContain("title={stashTitle}");
     expect(row).toContain("aria-busy={isFetching}");
     expect(row).toContain("aria-busy={isPulling}");
     expect(row).toContain("aria-busy={isPushing}");
@@ -311,6 +312,7 @@ describe("Sidebar quick actions", () => {
     expect(row).toContain('aria-label="Pull from upstream"');
     expect(row).toContain('aria-label="Push to upstream"');
     expect(row).toContain('aria-label="Stash changes"');
+    expect(row).toContain("animate-spin");
     // The row's own width, not the collapsed rail, hides the words together.
     expect(row).toContain("@max-[279px]/actions:hidden");
     expect(row.match(/@max-\[279px\]\/actions:hidden/g)?.length).toBe(4);

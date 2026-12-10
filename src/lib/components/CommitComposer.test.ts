@@ -43,11 +43,16 @@ describe("CommitComposer", () => {
     expect(source).not.toContain('aria-describedby="commit-message-keys"');
   });
 
-  it("announces an AI-generation error but leaves the commit error to the toast", () => {
+  it("announces AI-generation and both commitError blocks with role=\"alert\"", () => {
     const ai = source.slice(source.indexOf("{#if aiError}"));
     expect(ai.slice(0, ai.indexOf("{/if}"))).toContain('<div role="alert"');
+    const secretBlock = source.slice(
+      source.indexOf('{#if commitError?.kind === "secret_scan_blocked"}'),
+      source.indexOf('{:else if commitError?.kind === "identity_missing"}'),
+    );
+    expect(secretBlock).toContain('role="alert"');
     const commit = source.slice(source.indexOf("{:else if commitError}"));
-    expect(commit.slice(0, commit.indexOf("{:else if lastVerdict}"))).not.toContain("role=");
+    expect(commit.slice(0, commit.indexOf("{:else if lastVerdict}"))).toContain('role="alert"');
   });
 
   it("returns focus to the message box when the identity prompt goes away", () => {
@@ -384,9 +389,8 @@ describe("CommitComposer", () => {
   });
 
   it("guards commit triggers and renders busy feedback while committing", () => {
-    expect(source).toContain("const mutationActivity = repoStore.mutationActivity;");
-    expect(source).toContain('($mutationActivity[$currentRepoPath] ?? []).includes("commit")');
-    expect(source).toContain("let commitBusy = $derived(isCommitting || commitActivityBusy);");
+    expect(source).toContain("const activeActionGroups = repoStore.activeActionGroups;");
+    expect(source).toContain('let commitBusy = $derived(isCommitting || $activeActionGroups.has("commit"));');
     expect(source).toContain("commitBusy || (!commitMessage.trim() && !isAmending) || conflictedCount > 0 || nothingToCommit");
 
     const handleCommitFn = source.slice(
