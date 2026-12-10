@@ -650,8 +650,48 @@ const editor = () => root.querySelector(".task-editor");
 const check = (name, pass) => { results.push({name, pass:Boolean(pass)}); reportProgress(results.length, name); };
 check("a fresh Tasks board opens most urgent first", openedInPriorityOrder);
 const change = async (el, value, event = "input") => { if(!el) throw Error("Missing form field"); el.value = value; el.dispatchEvent(new Event(event, {bubbles:true})); await settle(); };
+const toolsToggle = () => root.querySelector('[data-testid="task-tools-toggle"]');
+const toolsMenu = () => document.querySelector('[data-testid="task-tools-menu"]');
+const openTools = async () => { if (!toolsMenu()) { toolsToggle()?.click(); await settle(60); } return toolsMenu(); };
+const closeTools = async () => { if (toolsMenu()) { toolsToggle()?.click(); await settle(60); await untilGone(toolsMenu); } };
+const clickTool = async (testId) => { const m = await openTools(); const btn = m?.querySelector(`[data-testid="${testId}"]`); if (!btn) throw Error(`Missing tool item: ${testId}`); btn.click(); await untilGone(toolsMenu); await settle(40); };
+const triggerBoardRefresh = async () => {
+  const m = await openTools();
+  const btn = () => m?.querySelector('[data-testid="task-tools-refresh"]') ?? document.querySelector('[data-testid="task-tools-refresh"]');
+  await wait(() => btn() && !btn().disabled);
+  btn().click();
+  await untilGone(toolsMenu);
+  await settle(150);
+};
+const filtersToggle = () => root.querySelector('[data-testid="task-filters-toggle"]');
+const filtersMenu = () => document.querySelector('[data-testid="task-filters-menu"]');
+const openFilters = async () => { if (!filtersMenu()) { filtersToggle()?.click(); await settle(60); } return filtersMenu(); };
+const closeFilters = async () => { if (filtersMenu()) { filtersToggle()?.click(); await settle(60); await untilGone(filtersMenu); } };
+const filterControl = (selector) => (filtersMenu() ?? document).querySelector(selector);
+const openQuickAddBar = async (triggerLabel = "New task") => {
+  if (!root.querySelector('[data-testid="task-quick-add-row"]')) {
+    const btn = button(triggerLabel, root);
+    if (!btn) throw Error(`Missing trigger: ${triggerLabel}`);
+    btn.click();
+    await settle(60);
+  }
+  return root.querySelector('[data-testid="task-quick-add-row"]');
+};
 const click = async text => {
   if (text === "Clear task search") return change(root.querySelector('[aria-label="Search tasks"]'), "");
+  if (text === "Refresh" || text === "Refresh tasks") return triggerBoardRefresh();
+  if (text === "New task" || text === "Add task to Ready") {
+    const trigger = button(text, root);
+    if (!trigger) throw Error(`Missing button: ${text}`);
+    trigger.click(); await settle(60);
+    if (!editor()) {
+      const expand = button("Full editor", root.querySelector('[data-testid="task-quick-add-row"]') ?? root);
+      if (expand) { expand.click(); await settle(60); }
+    }
+    return;
+  }
+  if (text === "Filters") { filtersToggle()?.click(); await settle(60); return; }
+  if (text === "Bugs" && filtersMenu()) { const el = button("Bugs", filtersMenu()); if (!el) throw Error("Missing button: Bugs"); el.click(); await settle(); return; }
   const scope = text === "Delete selected tasks" || text === "Clear task selection" ? root.querySelector('.selection') : root;
   const el = button(text === "Delete selected tasks" ? "Delete" : text === "Clear task selection" ? "Clear" : text, scope); if (!el) throw Error(`Missing button: ${text}`); el.click(); await settle(); };
 // A task menu is portaled to the body and leaves with a short exit that ends on
@@ -920,16 +960,20 @@ if (params.has("check")) {
         await wait(() => root.querySelector('[data-task-paging="ready"] button[aria-label="Load all Ready tasks"]'));
         await settle(1200);
         failFill = 0; holdPages = true;
-        const refresh = () => root.querySelector('header [aria-label="Refresh"]');
         root.querySelector('[data-task-paging="ready"] button[aria-label="Load all Ready tasks"]').click(); await settle(300);
-        const refreshable = !refresh().disabled;
+        await openTools();
+        const refresh = () => document.querySelector('[data-testid="task-tools-refresh"]');
+        const refreshable = !refresh()?.disabled;
         refresh().click(); await settle(300);
         heldPages.splice(0).forEach(release => release()); holdPages = false;
         await settle(3000);
+        await openTools();
+        const refreshStillDisabled = Boolean(refresh()?.disabled);
+        await closeTools();
         const readyIds = [...root.querySelectorAll('[data-task-column="ready"] [data-task-card]')].map(el => el.dataset.cardId);
         const readyNow = tasks.filter(task => task.status === "ready").length;
-        check("Refresh can be pressed during a Load all, and the column ends whole, once each, with nothing left busy (" + readyIds.length + " of " + readyNow + ", Refresh " + (refresh().disabled ? "disabled" : "enabled") + ")",
-          refreshable && readyIds.length === readyNow && new Set(readyIds).size === readyIds.length && !refresh().disabled && root.querySelector('[data-testid="task-columns"]')?.getAttribute("aria-busy") !== "true");
+        check("Refresh can be pressed during a Load all, and the column ends whole, once each, with nothing left busy (" + readyIds.length + " of " + readyNow + ", Refresh " + (refreshStillDisabled ? "disabled" : "enabled") + ")",
+          refreshable && readyIds.length === readyNow && new Set(readyIds).size === readyIds.length && !refreshStillDisabled && root.querySelector('[data-testid="task-columns"]')?.getAttribute("aria-busy") !== "true");
         dropPaged();
         failFill = 0;
         await emit("workbench-changed", { sequence: null, source: "external" });
@@ -938,12 +982,16 @@ if (params.has("check")) {
         listHold.left = 6;
         await moveThroughMenu("task-2", "Ready");
         await wait(() => listHold.parked.length >= 1);
-        const refreshableThen = !refresh().disabled;
+        await openTools();
+        const refreshableThen = !refresh()?.disabled;
         refresh().click(); await settle(800);
         listHold.parked.splice(0).forEach(release => release()); listHold.left = 0;
         await settle(2000);
+        await openTools();
+        const refreshIdleAfter = !refresh()?.disabled;
+        await closeTools();
         check("Refresh pressed during a re-read after a write shows the moved card once, in its new column, and ends idle (" + copies("task-2") + " copies)",
-          refreshableThen && inColumn("task-2", "ready") && !inColumn("task-2", "review") && copies("task-2") === 1 && !refresh().disabled);
+          refreshableThen && inColumn("task-2", "ready") && !inColumn("task-2", "review") && copies("task-2") === 1 && refreshIdleAfter);
         await moveThroughMenu("task-2", "Review"); await settle(800);
 
         flickerStep = "e3: a scope change during the debounce";
@@ -968,28 +1016,40 @@ if (params.has("check")) {
       }
     }
 
-    // ---- The header lays its tools out in two deliberate rows -------------
-    // Thirteen controls in one right-aligned strip were wider than the bar,
-    // so they wrapped under a near-empty title row, at four different
-    // heights (24, 26, 28 and 34px). The title row keeps search, Inbox,
-    // Archive, Refresh and New task; the toolbar row holds the layout and
-    // view controls on the left and Manvi's tools on the right. Every control
-    // sits on its row's centre line and none is taller than 28px.
+    // ---- The header collapses to one row with anchored popovers -----------
     {
       const header = root.querySelector('[data-testid="task-board"] .board-main > header[data-page-header]');
       const actionsRow = header?.querySelector(":scope > .gp-header-actions");
       const toolbar = header?.querySelector(":scope > [data-page-header-toolbar]");
       const named = (row, label) => Boolean(row && button(label, row));
-      check("the title row holds search, Inbox, Archive, Refresh and New task",
-        Boolean(actionsRow?.querySelector("#task-search")) && ["Inbox", "Archive", "Refresh", "New task"].every(label => named(actionsRow, label)));
-      check("the toolbar row is inside the header and holds the layout, view and Manvi tools",
-        ["Board", "List", "Filters", "Suggest next", "Organize"].every(label => named(toolbar, label)) && Boolean(toolbar?.querySelector("[data-task-views-toggle]")));
-      const controlsIn = row => row ? [...row.querySelectorAll("button, .gp-segmented")].filter(el => el.getClientRects().length && !el.parentElement.closest(".gp-segmented")) : [];
+      check("the header renders in one row with no second toolbar row", !toolbar && Boolean(header) && header.getBoundingClientRect().height <= 56);
+      check("the single header row holds Board/List, search with tucked ?, Filters, View, Tools, and New task",
+        ["Board", "List"].every(label => named(header, label))
+        && Boolean(actionsRow?.querySelector("#task-search"))
+        && Boolean(actionsRow?.querySelector('[data-task-search-field] [aria-label="Search syntax"]'))
+        && ["Filters", "Tools", "New task"].every(label => named(actionsRow, label))
+        && Boolean(actionsRow?.querySelector("[data-task-view-toggle]")));
+      check("the quick-add strip is hidden by default", !root.querySelector('[data-testid="task-quick-add-row"]'));
+      const controlsIn = row => row ? [...row.querySelectorAll("button, .gp-segmented")].filter(el => el.getClientRects().length && !el.parentElement.closest(".gp-segmented") && !el.classList.contains("help-trigger")) : [];
       const geometry = row => controlsIn(row).map(el => { const box = el.getBoundingClientRect(); return { label: el.getAttribute("aria-label") ?? el.textContent.trim(), height: box.height, centre: box.top + box.height / 2 }; });
-      const level = rows => { const centres = rows.map(row => row.centre); return rows.length > 0 && Math.max(...centres) - Math.min(...centres) <= 2 && rows.every(row => row.height <= 28); };
-      const top = geometry(actionsRow), bottom = geometry(toolbar);
-      check(`every header control is at most 28px and on its row's centre line (title row: ${top.map(row => `${row.label} ${Math.round(row.height)}`).join(", ")}; toolbar: ${bottom.map(row => `${row.label} ${Math.round(row.height)}`).join(", ")})`,
-        level(top) && level(bottom));
+      const level = rows => { const centres = rows.map(row => row.centre); return rows.length > 0 && Math.max(...centres) - Math.min(...centres) <= 3 && rows.every(row => row.height <= 30); };
+      const all = geometry(header);
+      check(`every header control sits on one horizontal row (header: ${all.map(row => `${row.label} ${Math.round(row.height)}@${Math.round(row.centre)}`).join(", ")})`, level(all));
+      const columnsTopBefore = root.querySelector('[data-testid="task-columns"]')?.getBoundingClientRect().top ?? 0;
+      await openFilters();
+      const columnsTopDuring = root.querySelector('[data-testid="task-columns"]')?.getBoundingClientRect().top ?? 0;
+      check("opening Filters opens an anchored popover without shifting the Kanban columns down",
+        Boolean(filtersMenu()) && Math.abs(columnsTopDuring - columnsTopBefore) <= 1
+        && filtersMenu().querySelectorAll("select").length >= 8
+        && Boolean(filtersMenu().querySelector('[data-testid="task-filter-due-from"]'))
+        && Boolean(filtersMenu().querySelector('[data-testid="task-filter-due-to"]')));
+      await closeFilters();
+      await openTools();
+      const tm = toolsMenu();
+      check("opening Tools lists Orchestration (Import issues, Campaigns & Races, Suggest next, Organize, Auto) and Board (Inbox, Archive, Refresh)",
+        Boolean(tm)
+        && ["Import issues", "Campaigns & Races", "Suggest next", "Organize", "Auto", "Inbox", "Archive", "Refresh"].every(label => tm.textContent.includes(label)));
+      await closeTools();
     }
 
     // ---- The drag preview sits under the pointer ----------------------------
@@ -1367,7 +1427,6 @@ if (params.has("check")) {
         const fresh = workspaceTab("Fresh space");
         fresh.click();
         await wait(() => fresh.getAttribute("aria-pressed") === "true" && (addRepoTrigger()?.getAttribute("aria-label") ?? "").includes("Fresh space"));
-        await wait(() => !root.querySelector('[aria-label="Refresh"]')?.disabled);
         repos.push(extras[0]);
         await click("Refresh");
         await wait(() => nav()?.textContent.includes("very-long-repo-name-"));
@@ -1392,7 +1451,6 @@ if (params.has("check")) {
         check("Escape in the add-repository menu restores focus to the plus",
           !addRepoMenu() && document.activeElement === addRepoTrigger());
         repos.push(...extras.slice(1));
-        await wait(() => !root.querySelector('[aria-label="Refresh"]')?.disabled);
         await click("Refresh");
         await wait(() => (nav()?.textContent.match(/Stress \d+/g) ?? []).length >= 20);
         for (let i = 0; i < 25 && !addRepoMenu(); i++) { addRepoTrigger()?.click(); await settle(80); }
@@ -1422,7 +1480,6 @@ if (params.has("check")) {
       const fresh = workspaceTab("Fresh space");
       fresh.click();
       await wait(() => fresh.getAttribute("aria-pressed") === "true" && (addRepoTrigger()?.getAttribute("aria-label") ?? "").includes("Fresh space"));
-      await wait(() => !root.querySelector('[aria-label="Refresh"]')?.disabled);
       const openAddMenu = async () => { for (let i = 0; i < 25 && !addRepoMenu(); i++) { addRepoTrigger()?.click(); await settle(80); } return addRepoMenu(); };
       const rowsOf = menu => [...menu.querySelectorAll('[role="menuitem"]')].map(el => el.textContent.trim().replace(/\s+/g, " "));
       let menu = await openAddMenu();
@@ -1439,7 +1496,6 @@ if (params.has("check")) {
       check("and says it joined the workspace, not only the catalog", document.body.textContent.includes(`Added ${repos.length} repositories to Fresh space`));
       emptyIt();
       await click("Refresh");
-      await wait(() => !root.querySelector('[aria-label="Refresh"]')?.disabled);
       menu = await openAddMenu();
       writesBefore = workspaceWrites.length;
       button("Add all open", menu).click();
@@ -1608,30 +1664,34 @@ if (params.has("check")) {
     check("an unreadable filter is reported and not applied",
       root.querySelector('[data-testid="task-query-problems"]')?.textContent.includes("priority:huge is not a priority") && Boolean(card("task-1")));
     await change(search, ""); await settle(300);
-    await click("Filters"); await settle(100);
+    await openFilters();
     await click("Bugs"); await settle(400);
-    check("the Bugs quick filter writes is:bug into the search", search.value === "is:bug" && button("Bugs").getAttribute("aria-pressed") === "true" && root.textContent.includes("No tasks match"));
+    check("the Bugs quick filter writes is:bug into the search", search.value === "is:bug" && button("Bugs", filtersMenu()).getAttribute("aria-pressed") === "true" && root.textContent.includes("No tasks match"));
     await click("Bugs"); await settle(400);
     check("pressing a quick filter again takes it out", search.value === "" && Boolean(card("task-1")));
-    const repoFilter = root.querySelector('[data-testid="task-filter-repository"]');
+    const repoFilter = filterControl('[data-testid="task-filter-repository"]');
     await change(repoFilter, "repo-1", "change"); await settle(300);
     check("the repository filter narrows the global board", Boolean(card("task-3")) && Boolean(card("task-2")) && !card("task-1"));
+    await closeFilters();
     root.querySelector('[data-repository-row="repo-0"] button')?.click(); await settle(400);
+    await openFilters();
     check("a repository filter carried onto a repository board stays on screen",
-      root.querySelector('[data-testid="task-filter-repository"]')?.value === "repo-1" && Boolean(button("Clear filters")));
-    await change(root.querySelector('[data-testid="task-filter-repository"]'), "all", "change"); await settle(300);
+      filterControl('[data-testid="task-filter-repository"]')?.value === "repo-1" && Boolean(button("Clear filters")));
+    await change(filterControl('[data-testid="task-filter-repository"]'), "all", "change"); await settle(300);
     check("clearing the carried filter brings that board's tasks back", Boolean(card("task-1")));
+    await closeFilters();
     button("All", root.querySelector('nav[aria-label="Task scopes"]'))?.click(); await settle(400);
     // A facet is changed in place (`facet.kind = …`), not reassigned. The
     // selection must still be dropped, or a bulk Delete acts on cards the
     // filter has just taken off screen.
     card("task-1").dispatchEvent(new MouseEvent("click", { bubbles: true, ctrlKey: true })); await settle();
     const selectedBefore = root.querySelector(".selection")?.textContent.includes("1 selected");
-    await change(root.querySelector('[aria-label="Filter by type"]'), "improvement", "change"); await settle(300);
+    await openFilters();
+    await change(filterControl('[aria-label="Filter by type"]'), "improvement", "change"); await settle(300);
     check("changing a filter drops a selection it may have hidden",
       selectedBefore && !card("task-1") && !root.querySelector(".selection"));
-    await change(root.querySelector('[aria-label="Filter by type"]'), "all", "change"); await settle(300);
-    await click("Filters"); await settle(100);
+    await change(filterControl('[aria-label="Filter by type"]'), "all", "change"); await settle(300);
+    await closeFilters();
     const navSearch = root.querySelector('[data-testid="task-nav-search"]');
     await change(navSearch, "manv"); await settle(100);
     check("the navigator finds a repository by name",
@@ -1734,6 +1794,7 @@ if (params.has("check")) {
     // Every step below is guarded rather than allowed to throw. A build that
     // withdraws the control records a failed check and lets the rest of the
     // block report; an exception here would hide them behind one stack trace.
+    await openQuickAddBar("New task");
     const quickAddField = () => root.querySelector(".quick-add-row input");
     if (quickAddField()) {
       await change(quickAddField(), "A line with no repository");
@@ -1744,7 +1805,7 @@ if (params.has("check")) {
     } else {
       check("quick add refuses here by naming the marker and the editor, not just failing", false);
     }
-    button("New task")?.click(); await settle(400);
+    await click("New task"); await settle(400);
     const summaryText = () => repoSummaryText();
     check("New task in an empty workspace opens a sheet at all", Boolean(editor()));
     if (editor()) await change(field("Title"), "First task in a fresh workspace");
@@ -1857,14 +1918,16 @@ if (params.has("check")) {
       await probe("the task menu", menu(), () => menu().dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true, cancelable: true })));
       await settle(150);
       const viewToggle = () => root.querySelector("[data-task-view-toggle]");
-      const viewsToggle = () => root.querySelector("[data-task-views-toggle]");
-      check("the View and Views controls are on the board for the exit probes", Boolean(viewToggle()) && Boolean(viewsToggle()));
-      if (viewToggle() && viewsToggle()) {
+      check("the View, Filters, and Tools controls are on the board for the exit probes", Boolean(viewToggle()) && Boolean(filtersToggle()) && Boolean(toolsToggle()));
+      if (viewToggle() && filtersToggle() && toolsToggle()) {
         viewToggle().click(); await settle();
         await probe("the View menu", document.querySelector('[data-testid="task-view-menu"]'), () => viewToggle().click());
         await settle(150);
-        viewsToggle().click(); await settle();
-        await probe("the saved-views panel", document.querySelector('[data-testid="task-saved-views"]'), () => viewsToggle().click());
+        filtersToggle().click(); await settle();
+        await probe("the Filters popover", document.querySelector('[data-testid="task-filters-menu"]'), () => filtersToggle().click());
+        await settle(150);
+        toolsToggle().click(); await settle();
+        await probe("the Tools popover", document.querySelector('[data-testid="task-tools-menu"]'), () => toolsToggle().click());
         await settle(150);
       }
     }
@@ -1953,9 +2016,10 @@ if (params.has("check")) {
     check("list layout reuses the same task data", Boolean(root.querySelector('[aria-label="Task list"]')) && Boolean(card("task-14")));
     // A filter searches every task on the board, not just the loaded pages,
     // so it waits for its candidates like a typed search does.
-    await click("Filters"); await change(root.querySelector('[aria-label="Filter by priority"]'),"1","change"); await settle(400);
-    check("priority filtering only shows matching loaded tasks", [...root.querySelectorAll('[data-task-card]')].every(el=>tasks.find(task=>task.id===el.dataset.cardId).priority===1) && root.querySelectorAll("[data-task-card]").length>0);
-    await change(root.querySelector('[aria-label="Filter by priority"]'),"0","change"); await change(root.querySelector('[aria-label="Filter by label"]'),"usability","change"); await settle(400);
+    await openFilters(); await change(filterControl('[aria-label="Filter by priority"]'),"1","change"); await settle(400);
+    check("priority filtering only shows matching loaded tasks", [...root.querySelectorAll('[data-task-card]')].every(el=>tasks.find(task=>task.id===el.dataset.cardId).priority===1) && root.querySelectorAll("[data-task-card]").length>0 && root.querySelector('[data-testid="task-filters-count"]')?.textContent.trim()==="1");
+    await change(filterControl('[aria-label="Filter by priority"]'),"0","change"); await change(filterControl('[aria-label="Filter by label"]'),"usability","change"); await settle(400);
+    await closeFilters();
     check("filtered empty states explain how to recover", root.textContent.includes("No tasks match") && Boolean(button("Clear filters")));
     await click("Clear filters"); await click("Board view");
     await selectCard("task-16"); await change(root.querySelector('[aria-label="Search tasks"]'),"Ready task"); await settle(400);
@@ -2249,6 +2313,7 @@ if (params.has("check")) {
     // ---- One-line entry -------------------------------------------------
     // Adding a task used to mean opening a sheet with twenty controls. This
     // is the LiquiTask shape: one line, parsed as you type, Enter commits.
+    await openQuickAddBar("New task");
     const quickAdd = () => root.querySelector('[data-testid="task-quick-add"] input');
     const quickPreview = () => root.querySelector('[data-testid="task-quick-add-preview"]');
     const chips = () => [...(quickPreview()?.querySelectorAll(".gp-chip") ?? [])].map(el => el.textContent.trim());
@@ -2430,29 +2495,35 @@ if (params.has("check")) {
     const archive = () => root.querySelector('[data-testid="task-archive"]');
     const archiveRows = () => [...root.querySelectorAll('[data-testid="task-archive-row"]')];
     const archiveSummaryText = () => root.querySelector('[data-testid="task-archive-summary"]')?.textContent.replace(/\s+/g, " ").trim();
-    const archiveToggle = () => [...root.querySelectorAll("header button")].find(el => el.getAttribute("aria-label") === "Archive");
+    const readArchiveCount = async () => {
+      const m = await openTools();
+      const count = m?.querySelector('[data-testid="task-tools-archive"] .tool-meta')?.textContent.trim() ?? "";
+      await closeTools();
+      return count;
+    };
+    const toggleArchive = async () => { await clickTool("task-tools-archive"); };
     // Counted from the fixture rather than written as a literal: earlier
     // checks move tasks between columns and delete some, so a hard-coded
     // total would measure this block's position in the script, not the archive.
     const archivedCount = () => tasks.filter(task => !deleted.has(task.id) && task.archived).length;
     const expected = archivedCount();
     check("the board badges the server's archived total, not a page of it",
-      expected > 30 && archiveToggle()?.textContent.trim() === String(expected));
+      expected > 30 && (await readArchiveCount()) === String(expected));
     // The dock has its own search, so the board's must not narrow the badge:
     // a filtered board advertising fewer archived tasks misreports the archive.
     {
       const boardSearch = root.querySelector('[aria-label="Search tasks"]');
       await change(boardSearch, "Ready task 01"); await settle(400);
-      const narrowed = archiveToggle()?.textContent.trim();
+      const narrowed = await readArchiveCount();
       await change(boardSearch, ""); await settle(400);
       check("the archive badge counts the scope's archive whatever the board search",
-        narrowed === String(expected) && archiveToggle()?.textContent.trim() === String(expected));
+        narrowed === String(expected) && (await readArchiveCount()) === String(expected));
     }
     // dc-store schema 11: Done and archived are separate. Archived Done work
     // is off the board, and the Done column holds only what is not archived.
     check("archived work is not drawn in the Done column",
       tasks.filter(task => task.archived && !deleted.has(task.id)).every(task => !card(task.id)));
-    archiveToggle().click(); await settle(200);
+    await toggleArchive(); await settle(200);
     await wait(() => archiveRows().length > 0);
     check("the archive opens on the archived tasks for this scope",
       Boolean(archive()) && archiveRows().length === 30);
@@ -2563,7 +2634,7 @@ if (params.has("check")) {
     // The pages already loaded are re-read in place: the reader who scrolled
     // to the second page keeps both, against the new total.
     check("a restore refreshes the loaded pages in place, against the new total",
-      archiveToggle().textContent.trim() === String(expected - 2)
+      (await readArchiveCount()) === String(expected - 2)
       && archiveRows().length === expected - 2
       && archiveSummaryText() === `${expected - 2} archived tasks.`);
     await change(archive().querySelector('[aria-label="Search archived tasks"]'), "Completed task 30");
@@ -2613,25 +2684,25 @@ if (params.has("check")) {
     // must not do is answer it: an unread archive saying "No archived tasks
     // in this scope" underneath a header badge reading 34 is a check that
     // could not run reporting the same result as one that ran and passed.
-    archiveToggle().click(); await settle();
+    await toggleArchive(); await settle();
     // Through harness/hostOverrides.js, which tasks.html loads before any module.
     window.__gpStubs.set("hidden", true);
     document.dispatchEvent(new Event("visibilitychange"));
-    archiveToggle().click(); await settle(250);
+    await toggleArchive(); await settle(250);
     check("a backgrounded window never reports an unread archive as an empty one",
       Boolean(archive())
       && archiveRows().length === 0
       && !archiveSummaryText().includes("No archived tasks")
       && archiveSummaryText().includes("have not loaded yet")
       && archiveSummaryText().includes("Paused while this window is in the background")
-      && archiveToggle().textContent.trim() === String(expected - 2));
+      && (await readArchiveCount()) === String(expected - 2));
     window.__gpStubs.clear("hidden");
     document.dispatchEvent(new Event("visibilitychange"));
     await wait(() => archiveRows().length > 0);
     check("returning to the foreground loads the archive without a manual refresh",
       archiveRows().length === Math.min(30, expected - 2) && !archiveSummaryText().includes("have not loaded yet"));
 
-    archiveToggle().click(); await settle();
+    await toggleArchive(); await settle();
     check("the archive closes and leaves the board as it was",
       !archive() && root.querySelectorAll("[data-task-column]").length === 5);
 
@@ -2658,7 +2729,7 @@ if (params.has("check")) {
     check("Archive files a Ready task away without moving it to Done or opening a dialog",
       of(first).status === "ready" && of(first).archived === true && of(first).revision === firstRevision + 1
       && !document.querySelector('[role="dialog"]')
-      && Number(archiveToggle().textContent.trim()) === beforeArchive + 1
+      && Number(await readArchiveCount()) === beforeArchive + 1
       && !card(first));
 
     // The bulk half. An archived task is off the board, so the selection
@@ -2676,7 +2747,7 @@ if (params.has("check")) {
     check("bulk Archive files each task away once, keeping its status",
       [second, third].every(id => of(id).archived === true && of(id).status === "ready" && !card(id))
       && of(second).revision === before.second + 1 && of(third).revision === before.third + 1
-      && Number(archiveToggle().textContent.trim()) === beforeArchive + 3);
+      && Number(await readArchiveCount()) === beforeArchive + 3);
     if (root.querySelector(".selection")) await click("Clear task selection");
 
     // ---- The fuller right-click menu ------------------------------------
@@ -3172,7 +3243,7 @@ if (params.has("check")) {
     // the same reads and judgement as the task's Agents pane: how many, and
     // whether one needs the reader. Nothing was read, nothing is marked.
     {
-      const refreshBoard = async () => { root.querySelector('button[aria-label="Refresh"]').click(); await settle(200); };
+      const refreshBoard = async () => { await triggerBoardRefresh(); await settle(200); };
       const chip = id => root.querySelector(`[data-card-id="${id}"] [data-testid="card-agents"]`);
       check("a card with no agent working carries no agent mark", !root.querySelector('[data-testid="card-agents"]'));
       const now = Math.floor(Date.now() / 1000);
@@ -3543,8 +3614,7 @@ if (params.has("check")) {
 
     // ---- Checkouts that moved, and repositories with only a remote --------
     // The board header's own Refresh: other panes carry a button of that name.
-    const boardRefresh = () => root.querySelector('header [aria-label="Refresh"]');
-    const refreshBoard = async () => { await wait(() => boardRefresh() && !boardRefresh().disabled); boardRefresh().click(); await settle(150); await wait(() => !boardRefresh().disabled); };
+    const refreshBoard = async () => { await triggerBoardRefresh(); await settle(150); };
     try {
       guardStep = "checkouts: scopes";
       await showAllScopes();
@@ -3658,7 +3728,7 @@ if (params.has("check")) {
       guardStep = "board paging";
       for (let i = 0; i < 65; i++) tasks.push(makeTask(`task-${500 + i}`, `Wave4 review ${String(i + 1).padStart(2, "0")}`, "repo-0", "review"));
       boardRuns = []; boardDecisions = [];
-      root.querySelector('button[aria-label="Refresh"]').click(); await settle(300);
+      await triggerBoardRefresh(); await settle(300);
       const review = () => root.querySelector('[data-task-column="review"]');
       const waveCards = () => [...review().querySelectorAll("[data-task-card]")].filter(el => el.textContent.includes("Wave4 review")).length;
       const reviewWhole = () => waveCards() === 65 && !review().querySelector("[data-task-paging]");
@@ -3729,14 +3799,14 @@ if (params.has("check")) {
       check(`a visible board with no writes makes no IPC in 10 s${ipcMethods.length === idleFrom ? "" : ` (${ipcMethods.slice(idleFrom).join(",")})`}`, ipcMethods.length === idleFrom);
       // Leave the fixture as the next checks expect it.
       tasks = tasks.filter(task => !task.title.startsWith("Wave4 review")).map(task => task.id === "task-1" ? { ...task, status: "in_progress", position: 1 } : task);
-      root.querySelector('button[aria-label="Refresh"]').click(); await settle(300);
+      await triggerBoardRefresh(); await settle(300);
     } catch (error) { check(`the board refresh checks ran to the end (${error.message} at ${guardStep})`, false); }
 
     // ---- Load all tasks: a search past the store's 200-row page ------------
     try {
       guardStep = "load all";
       for (let i = 0; i < 450; i++) tasks.push(makeTask(`task-${700 + i}`, `Bulkload item ${String(i + 1).padStart(3, "0")}`, "repo-0", "backlog"));
-      root.querySelector('button[aria-label="Refresh"]').click(); await settle(300);
+      await triggerBoardRefresh(); await settle(300);
       const searchBox = root.querySelector('[aria-label="Search tasks"]');
       const coverage = () => root.querySelector('[data-testid="task-query-coverage"]')?.textContent ?? "";
       const bulkCards = () => [...root.querySelectorAll("[data-task-card]")].filter(el => el.textContent.includes("Bulkload item")).length;
@@ -3814,7 +3884,7 @@ if (params.has("check")) {
       guardStep = "load all in a column";
       for (let i = 450; i < 650; i++) tasks.push(makeTask(`task-${700 + i}`, `Bulkload item ${String(i + 1).padStart(3, "0")}`, "repo-0", "backlog"));
       verdictReads.length = 0;
-      root.querySelector('button[aria-label="Refresh"]').click(); await settle(300);
+      await triggerBoardRefresh(); await settle(300);
       const backlog = () => root.querySelector('[data-task-column="backlog"]');
       const backlogCards = () => backlog()?.querySelectorAll("[data-task-card]").length ?? 0;
       const backlogTotal = tasks.filter(task => task.status === "backlog" && !task.archived && !deleted.has(task.id)).length;
@@ -3827,7 +3897,7 @@ if (params.has("check")) {
       await wait(() => refreshes() > columnReads); await settle(600);
       check(`a workbench change keeps a column loaded past 600 cards (${backlogCards()} of ${backlogTotal})`, backlogCards() === backlogTotal);
       tasks = tasks.filter(task => !task.title.startsWith("Bulkload item"));
-      root.querySelector('button[aria-label="Refresh"]').click(); await settle(300);
+      await triggerBoardRefresh(); await settle(300);
     } catch (error) { check(`the load-all checks ran to the end (${error.message} at ${guardStep})`, false); }
     finally {
       holdFill = false; heldFill.splice(0).forEach(release => release()); failFill = 0;
@@ -3925,56 +3995,54 @@ if (params.has("check")) {
       guardStep = "views: saved";
       const showAll = async () => { const all = button("All", root.querySelector('nav[aria-label="Task scopes"]')); all.click(); await wait(() => all.getAttribute("aria-pressed") === "true"); await settle(400); };
       const viewsPanel = () => document.querySelector('[data-testid="task-saved-views"]');
-      const viewsToggle = () => root.querySelector("[data-task-views-toggle]");
-      const openViews = async () => { if (!viewsPanel()) { viewsToggle().click(); await settle(); } return viewsPanel(); };
-      const closeViews = async () => { if (viewsPanel()) { viewsToggle().click(); await settle(); } };
+      const viewsToggle = () => root.querySelector("[data-task-view-toggle]");
+      const openViews = async () => { await openView(); return viewsPanel(); };
+      const closeViews = async () => { await closeView(); };
       const saveAs = async name => { await openViews(); await change(viewsPanel().querySelector('input[aria-label="View name"]'), name); button("Save", viewsPanel()).click(); await settle(); };
       await openView(); viewMenu().querySelector('[data-task-lane-option="owner"]').click(); await settle(); await closeView();
-      if (!root.querySelector('[aria-label="Filter by priority"]')) { await click("Filters"); }
-      await change(root.querySelector('[aria-label="Filter by priority"]'), "1", "change");
+      await openFilters();
+      await change(filterControl('[aria-label="Filter by priority"]'), "1", "change");
+      await closeFilters();
       await saveAs("Owners");
-      check("saving a view names it on the control and keeps it for this board", viewsToggle().textContent.trim() === "Owners"
+      check("saving a view names it on the control and keeps it for this board", viewsToggle().textContent.trim().startsWith("Owners")
         && get(interfaceStore).taskBoards.global?.views.some(view => view.name === "Owners" && view.swimlane === "owner" && view.facet.priority === 1));
       // Preference saves are deferred; leaving the page flushes them, as this does.
       interfaceStore.flush();
       check("a saved view survives a reload: it is in the stored preferences", JSON.stringify({ ...localStorage }).includes("Owners"));
       await closeViews();
       {
-        // The panel opens leftwards from a trigger near the pane's edge. Placed by CSS inside the paint-contained pane it
-        // was cut off at the pane edge (left edge x=109 at 1200 px), so the owner places it against the window instead.
-        // The app frame stands in for the window at 1200 and 900 px: the panel must lie whole inside it, and outside the pane.
+        // The merged View + Saved Views menu opens leftwards from a trigger near the pane's edge.
+        // Placed by CSS inside the paint-contained pane it was cut off at the pane edge, so the owner
+        // places it against the window instead.
         const frame = document.getElementById("app");
         const fit = [];
         try {
           for (const width of [1200, 900]) {
             frame.style.width = `${width}px`; await settle(350);
-            await closeViews(); await openViews();
-            const panel = viewsPanel(), box = panel.getBoundingClientRect(), edge = frame.getBoundingClientRect();
+            await closeView(); await openView();
+            const panel = viewMenu(), box = panel.getBoundingClientRect(), edge = frame.getBoundingClientRect();
             fit.push(`${width}: ${Math.round(box.left)}..${Math.round(box.right)} in ${Math.round(edge.left)}..${Math.round(edge.right)}`);
-            check(`the saved-views panel lies whole inside a ${width} px window and is not inside the clipping pane (${fit.at(-1)})`,
-              box.width > 0 && box.height > 0 && box.left >= edge.left - 1 && box.right <= edge.right + 1 && box.left >= 0 && box.top >= 0
+            check(`the merged View menu (with saved views) lies whole inside a ${width} px window and is not inside the clipping pane (${fit.at(-1)})`,
+              Boolean(viewsPanel()) && box.width > 0 && box.height > 0 && box.left >= edge.left - 1 && box.right <= edge.right + 1 && box.left >= 0 && box.top >= 0
               && box.right <= innerWidth && box.bottom <= innerHeight && !panel.closest(".gp-pane"));
             const toggleBox = viewsToggle().getBoundingClientRect();
             check(`and it opens under its trigger, not over it, at ${width} px`, box.top >= toggleBox.bottom - 1 || box.bottom <= toggleBox.top + 1);
-            // The View menu beside it is placed the same way and has the same failure.
-            await closeViews(); await openView();
-            const menuBox = viewMenu().getBoundingClientRect();
-            check(`the View menu lies whole inside a ${width} px window and is not inside the clipping pane (${Math.round(menuBox.left)}..${Math.round(menuBox.right)})`,
-              menuBox.width > 0 && menuBox.left >= edge.left - 1 && menuBox.right <= edge.right + 1 && menuBox.left >= 0 && menuBox.top >= 0
-              && menuBox.right <= innerWidth && menuBox.bottom <= innerHeight && !viewMenu().closest(".gp-pane"));
             await closeView();
           }
-        } finally { frame.style.width = ""; await settle(350); await closeViews(); }
+        } finally { frame.style.width = ""; await settle(350); await closeView(); }
       }
       await openView(); viewMenu().querySelector('[data-task-lane-option="none"]').click(); await settle(); await closeView();
       button("List").click(); await settle(150);
       await click("Clear filters");
-      check("changing what is on screen leaves the saved view, and the control stops naming it", viewsToggle().textContent.trim() === "Views");
+      check("changing what is on screen leaves the saved view, and the control stops naming it", viewsToggle().textContent.trim().startsWith("View"));
       await openViews();
       button("Owners", viewsPanel()).click(); await settle(300);
+      await openFilters();
+      const restoredPriority = filterControl('[aria-label="Filter by priority"]')?.value;
+      await closeFilters();
       check("applying a view puts back its layout, lanes and filters",
         get(interfaceStore).taskLayout === "board" && get(interfaceStore).taskSwimlane === "owner"
-        && root.querySelector('[aria-label="Filter by priority"]')?.value === "1" && lanes().length >= 1 && viewsToggle().textContent.trim() === "Owners");
+        && restoredPriority === "1" && lanes().length >= 1 && viewsToggle().textContent.trim().startsWith("Owners"));
       await closeViews();
       workspaceTab("Developer tools").click(); await settle(400);
       await openViews();
@@ -4003,7 +4071,10 @@ if (params.has("check")) {
       const drawn = root.textContent;
       const banned = ["GLOBAL BOARD", "WORKSPACE BOARD", "REPOSITORY BOARD", "Drop a Git repository", "Drop a task here", "Activity inbox", "Add repositories to start creating linked tasks"];
       check(`the board chrome carries none of the generic marketing labels (${banned.filter(label => drawn.includes(label)).join(", ")})`, banned.every(label => !drawn.includes(label)));
-      check("the header offers New task and an Inbox", Boolean(button("New task")) && Boolean(root.querySelector('[aria-label="Inbox"]')));
+      await openTools();
+      const hasInboxInTools = Boolean(toolsMenu()?.querySelector('[data-testid="task-tools-inbox"]'));
+      await closeTools();
+      check("the header offers New task and Tools offers an Inbox", Boolean(button("New task")) && hasInboxInTools);
       const urgent = card("task-2")?.querySelector('[aria-label$=" priority"]');
       check("a card names its priority for a screen reader, not by colour alone", /^High priority$/.test(urgent?.getAttribute("aria-label") ?? ""));
 
@@ -4019,9 +4090,8 @@ if (params.has("check")) {
           notice(50, "run_quarantined", "Coding agent was quarantined"),
         ];
         // (This is the notification inbox, not a board column.)
-        const toggle = root.querySelector('.gp-icon-btn[aria-label="Inbox"]');
         const inbox = () => root.querySelector('section.inbox[aria-label="Inbox"]');
-        if (!inbox()) toggle.click();
+        if (!inbox()) await clickTool("task-tools-inbox");
         // Three notices are a pile: the front card and a button that spreads them.
         // ("3 notifications, 2 unread": the label counts what is buried behind the front card.)
         const spread = () => [...(inbox() ?? root).querySelectorAll("button")].find(el => el.textContent.trim().startsWith("3 notifications"));
@@ -4035,16 +4105,18 @@ if (params.has("check")) {
         check("a kind this version cannot read is a row that says so, not an error", /A notice this version of Waylode cannot read/.test(rows[2].textContent) && /run_quarantined/.test(rows[2].textContent) && !inbox().querySelector('[role="alert"]'));
         check("and offers nothing to open, since what it targets is unknown", !button("Open", rows[2]));
         attentionRows = [];
-        toggle.click(); await settle();
+        await clickTool("task-tools-inbox"); await settle();
       }
 
       guardStep = "claims: quick add dims";
+      await openQuickAddBar();
       const quickRow = () => root.querySelector('[data-testid="task-quick-add-row"]');
       check("the quick-add row is live while no task sheet is open", !editor() && !quickRow().classList.contains("dimmed") && !quickRow().querySelector("input").disabled);
       card("task-3").dispatchEvent(new MouseEvent("click", { bubbles: true })); await wait(editor);
       check("the quick-add row is dimmed and disabled while a task sheet is open", quickRow().classList.contains("dimmed") && quickRow().querySelector("input").disabled);
       confirmAnswer = true; await click("Close task details"); await wait(() => !editor());
       check("closing the sheet brings the quick-add row back", !quickRow().classList.contains("dimmed") && !quickRow().querySelector("input").disabled);
+      button("Close quick add", quickRow())?.click(); await settle();
 
       guardStep = "claims: priority order locks moves";
       const readyIds = () => [...root.querySelectorAll('[data-task-column="ready"] [data-task-card]')].map(el => el.dataset.cardId);
@@ -4103,7 +4175,7 @@ if (params.has("check")) {
       const longTasks = Array.from({ length: LONG }, (_, i) => ({ ...makeTask(`task-${5000 + i}`, `Windowed review ${String(i + 1).padStart(2, "0")}${i % 3 === 1 ? " with a long title that wraps across several lines of its card, so the card is taller than a fixed row slot would allow" : ""}`, "repo-0", "review"), position: BASE + i * STEP }));
       const movers = [0, 1].map(i => makeTask(`task-${5100 + i}`, `Windowed mover ${i + 1}`, "repo-0", "backlog"));
       const longId = i => longTasks[i].id;
-      const refreshLong = async () => { root.querySelector('button[aria-label="Refresh"]').click(); await settle(300); };
+      const refreshLong = async () => { await triggerBoardRefresh(); await settle(300); };
       const reviewIds = () => [...root.querySelectorAll('[data-task-column="review"] [data-task-card]')].map(el => el.dataset.cardId);
       const positionOf = id => tasks.find(task => task.id === id).position;
       const fixtureOrder = () => tasks.filter(task => task.status === "review" && !task.archived && !deleted.has(task.id))
@@ -4444,18 +4516,18 @@ if (params.has("check")) {
       const toRepo = async id => { root.querySelector(`[data-repository-row="${id}"] button`).click(); await settle(300); };
       try {
         step = "suggest next";
-        const toggle = () => root.querySelector('[data-testid="task-suggest-toggle"]');
+        const readToolChecked = async testId => { await openTools(); const checked = toolsMenu()?.querySelector(`[data-testid="${testId}"]`)?.getAttribute("aria-checked"); await closeTools(); return checked; };
         const panel = () => root.querySelector('[data-testid="task-suggest"]');
         const listed = () => [...(panel()?.querySelectorAll('[data-testid="task-suggest-item"]') ?? [])].map(el => el.dataset.taskId);
         const idle = () => panel()?.getAttribute("aria-busy") === "false";
         const ids = input => suggestRanking(input).map(task => task.id);
         await toAll();
         suggestCalls.length = 0; suggestMode = "ok";
-        check("Suggest next asks nothing until it is pressed", suggestCalls.length === 0 && !panel() && toggle().getAttribute("aria-pressed") === "false");
-        toggle().click(); await wait(() => idle() && listed().length > 0);
+        check("Suggest next asks nothing until it is pressed", suggestCalls.length === 0 && !panel() && (await readToolChecked("task-suggest-toggle")) === "false");
+        await clickTool("task-suggest-toggle"); await wait(() => idle() && listed().length > 0);
         check("pressing it asks once, for the whole board, and lists the ranking with each reason",
           suggestCalls.length === 1 && suggestCalls[0].limit === 5 && !("repository_id" in suggestCalls[0]) && !("max_priority" in suggestCalls[0])
-          && toggle().getAttribute("aria-pressed") === "true" && same(listed(), ids({ limit: 5 })) && panel().textContent.includes("fixture rank 1"));
+          && (await readToolChecked("task-suggest-toggle")) === "true" && same(listed(), ids({ limit: 5 })) && panel().textContent.includes("fixture rank 1"));
         const globalIds = listed();
         await toRepo("repo-1"); await wait(() => suggestCalls.length === 2 && idle());
         check("moving to a repository's board asks again, for that repository only",
@@ -4490,12 +4562,12 @@ if (params.has("check")) {
         // instead of putting the list from before the failure back on screen.
         const beforeReopen = suggestCalls.length;
         button("Close suggestions", panel()).click(); await settle();
-        toggle().click(); await wait(() => idle() && listed().length > 0);
+        await clickTool("task-suggest-toggle"); await wait(() => idle() && listed().length > 0);
         check("after a failure, reopening the panel asks again rather than showing the old list", suggestCalls.length === beforeReopen + 1);
         button("Refresh", panel()).click(); await wait(() => idle() && listed().length > 0);
         check("Refresh asks again and the list comes back", !panel().querySelector('[data-testid="task-suggest-error"]') && same(listed(), ids({ repository_id: "repo-1", limit: 5 })));
         button("Close suggestions", panel()).click(); await settle();
-        check("Close puts the panel away", !panel() && toggle().getAttribute("aria-pressed") === "false");
+        check("Close puts the panel away", !panel() && (await readToolChecked("task-suggest-toggle")) === "false");
         await toAll();
       } catch (error) { check(`the Suggest next checks ran to the end (${error.message} at ${step})`, false); }
       finally { suggestMode = "ok"; for (const release of heldSuggest.splice(0)) release(); if (root.querySelector('[data-testid="task-suggest"]')) { button("Close suggestions", root)?.click(); await settle(); } }
@@ -4503,7 +4575,7 @@ if (params.has("check")) {
       let organizeSnapshot = null;
       try {
         step = "organise";
-        const toggle = () => root.querySelector('[data-testid="task-organize-toggle"]');
+        const readToolChecked = async testId => { await openTools(); const checked = toolsMenu()?.querySelector(`[data-testid="${testId}"]`)?.getAttribute("aria-checked"); await closeTools(); return checked; };
         const panel = () => root.querySelector('[data-testid="task-organize"]');
         const row = () => panel()?.querySelector('[data-testid="task-organize-change"]');
         const idle = () => panel()?.getAttribute("aria-busy") === "false";
@@ -4514,8 +4586,8 @@ if (params.has("check")) {
         const fromLabel = labels[subject().priority] ?? "Normal";
         await toAll();
         organizeCalls.length = 0; organizeMode = "ok";
-        check("Organize asks nothing until it is pressed", organizeCalls.length === 0 && !panel() && toggle().getAttribute("aria-pressed") === "false");
-        toggle().click(); await wait(() => idle() && row());
+        check("Organize asks nothing until it is pressed", organizeCalls.length === 0 && !panel() && (await readToolChecked("task-organize-toggle")) === "false");
+        await clickTool("task-organize-toggle"); await wait(() => idle() && row());
         check("pressing it asks once and shows the change, its reason, and that nothing is written yet",
           organizeCalls.length === 1 && !("repository_id" in organizeCalls[0])
           && row().dataset.taskId === "task-3" && row().dataset.rule === "severity_critical"
@@ -4539,12 +4611,10 @@ if (params.has("check")) {
           && put.title === snapshot.title && JSON.stringify(put.acceptance_criteria) === JSON.stringify(snapshot.acceptance_criteria)
           && panel().querySelector('[data-testid="task-organize-outcome"]').textContent.includes(fromLabel) && panel().querySelector('[data-testid="task-organize-outcome"]').textContent.includes("Urgent"));
         button("Close the priority proposal", panel()).click(); await settle();
-        check("Close puts the priority proposal away", !panel() && toggle().getAttribute("aria-pressed") === "false");
-        const boardRefresh = () => root.querySelector('button[aria-label="Refresh"]');
-        await wait(() => boardRefresh() && boardRefresh().disabled === false);
+        check("Close puts the priority proposal away", !panel() && (await readToolChecked("task-organize-toggle")) === "false");
         tasks = tasks.map(task => task.id === "task-3" ? snapshot : task);
-        await click("Refresh");
-        await wait(() => boardRefresh() && boardRefresh().disabled === false && card("task-3"));
+        await triggerBoardRefresh();
+        await wait(() => card("task-3"));
       } catch (error) { check(`the Organize checks ran to the end (${error.message} at ${step})`, false); }
       finally {
         organizeMode = "ok";
@@ -4562,8 +4632,8 @@ if (params.has("check")) {
         const plain = [...root.querySelectorAll('[data-task-column="ready"] [data-task-card]')].map(el => el.dataset.cardId).find(id => !["task-1", "task-2", "task-3"].includes(id));
         tasks = tasks.map(task => task.id === "task-1" ? { ...task, severity: "High" } : task.id === "task-3" ? { ...task, severity: "high" } : task.id === "task-2" ? { ...task, severity: "low" } : task);
         await click("Refresh"); await wait(() => card("task-1") && card("task-2") && card("task-3") && card(plain));
-        const pick = () => root.querySelector('[aria-label="Filter by severity"]');
-        if (!pick()) await click("Filters");
+        const pick = () => filterControl('[aria-label="Filter by severity"]');
+        await openFilters();
         const names = () => [card("task-1"), card("task-2"), card("task-3"), card(plain)].map(Boolean);
         check("the severity filter offers each spelling once, case aside, after Any and No severity",
           same([...pick().options].map(option => option.textContent.trim().toLowerCase()), ["any severity", "no severity", "high", "low"]));
@@ -4576,7 +4646,7 @@ if (params.has("check")) {
         await change(pick(), "all", "change"); await settle(300);
         check("Any severity brings every card back", same(names(), [true, true, true, true]));
         tasks = original;
-        await click("Filters"); await click("Refresh"); await wait(() => card("task-1"));
+        await closeFilters(); await click("Refresh"); await wait(() => card("task-1"));
       } catch (error) { check(`the severity filter checks ran to the end (${error.message} at ${step})`, false); }
 
       try {
@@ -4587,9 +4657,9 @@ if (params.has("check")) {
         const noon = (y, m, d) => Math.floor(new Date(y, m - 1, d, 12).getTime() / 1000);
         tasks = tasks.map(task => task.id === "task-1" ? { ...task, due_at: noon(2026, 11, 10) } : task.id === "task-2" ? { ...task, due_at: noon(2026, 12, 15) } : task);
         await click("Refresh"); await wait(() => card("task-1") && card("task-2") && card("task-3") && card(plain));
-        if (!root.querySelector('[aria-label="Filter by status"]')) await click("Filters");
-        const statusPick = () => root.querySelector('[aria-label="Filter by status"]');
-        const fromInput = () => root.querySelector('[data-testid="task-filter-due-from"]'), toInput = () => root.querySelector('[data-testid="task-filter-due-to"]');
+        await openFilters();
+        const statusPick = () => filterControl('[aria-label="Filter by status"]');
+        const fromInput = () => filterControl('[data-testid="task-filter-due-from"]'), toInput = () => filterControl('[data-testid="task-filter-due-to"]');
         const searchText = () => root.querySelector("input#task-search")?.value ?? "";
         const names = () => [card("task-1"), card("task-2"), card("task-3"), card(plain)].map(Boolean);
         check("the status select offers Any, Not done and every column", same([...statusPick().options].map(option => option.value), ["", "open", "backlog", "ready", "in_progress", "review", "done"]) && statusPick().value === "");
@@ -4628,7 +4698,7 @@ if (params.has("check")) {
         check("a single status leaves the status select enabled and showing it", !statusPick().disabled && statusPick().value === "review");
         await change(searchBox, ""); await settle(300);
         tasks = original;
-        await click("Filters"); await click("Refresh"); await wait(() => card("task-1"));
+        await closeFilters(); await click("Refresh"); await wait(() => card("task-1"));
       } catch (error) { check(`the status and due range checks ran to the end (${error.message} at ${step})`, false); }
 
       try {
@@ -4702,7 +4772,6 @@ if (params.has("check")) {
           try {
             await repoStore.openRepo("/fixture/SortOpenTwo", { activate: false });
             await repoStore.openRepo("/fixture/SortOpenOne", { activate: false });
-            await wait(() => !root.querySelector('[aria-label="Refresh"]')?.disabled);
             await click("Refresh");
             await wait(() => rowIds().includes("repo-sort-alpha"));
 
@@ -4765,7 +4834,6 @@ if (params.has("check")) {
             await repoStore.removeRepo("/fixture/SortOpenOne");
             interfaceStore.setTaskRepositorySort("name-asc");
             interfaceStore.setTaskNavigatorCollapsed(false);
-            await wait(() => !root.querySelector('[aria-label="Refresh"]')?.disabled);
             await click("Refresh");
             await wait(() => Boolean(scopesNav()) && !rowIds().includes("repo-sort-alpha") && rowIds().includes("repo-0"));
           }

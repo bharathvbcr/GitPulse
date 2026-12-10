@@ -7,28 +7,41 @@
    * same `role="switch"` rows, same "Show all" escape hatch — because these
    * are the same kind of choice and a reader should not have to learn two.
    */
-  import { Settings2, Square, SquareCheck } from "@lucide/svelte";
+  import { Settings2, Square, SquareCheck, X } from "@lucide/svelte";
   import { interfaceStore } from "../stores/interfaceStore";
   import { portal } from "../dom/portal";
   import { popover, restoreFocusTo, popoverExit } from "../ui/popover";
   import { LAYERS } from "../ui/layers";
   import { STATUSES, STATUS_LABELS } from "../workbench/vocabulary";
   import { TASK_CARD_FIELDS, TASK_CARD_FIELD_LABELS, canHideStatus } from "../ui/taskView";
-  import { MAX_WIP_LIMIT, SWIMLANES, SWIMLANE_LABELS, TASK_ORDERS, TASK_ORDER_LABELS, boardPrefs, effectiveSwimlane, sanitizeWipLimit } from "../ui/taskBoardViews";
+  import { MAX_VIEW_NAME, MAX_WIP_LIMIT, SWIMLANES, SWIMLANE_LABELS, TASK_ORDERS, TASK_ORDER_LABELS, boardPrefs, effectiveSwimlane, sameSnapshot, sanitizeWipLimit, type SavedTaskView, type TaskViewSnapshot } from "../ui/taskBoardViews";
+  import { newID } from "../workbench/client";
 
-  let { disabled = false, board, boardName }: {
+  let { disabled = false, board, boardName, current, onApply }: {
     disabled?: boolean;
-    /** `boardKey` of the board on screen: limits belong to one board, not to every board. */
+    /** `boardKey` of the board on screen: limits and saved views belong to one board, not to every board. */
     board: string;
     boardName: string;
+    /** What the board is showing now, which Save stores. */
+    current?: TaskViewSnapshot;
+    onApply?: (view: SavedTaskView) => void;
   } = $props();
-  const limits = $derived(boardPrefs($interfaceStore.taskBoards, board).wip);
+  const prefs = $derived(boardPrefs($interfaceStore.taskBoards, board));
+  const limits = $derived(prefs.wip);
+  const views = $derived(prefs.views);
+  const showing = $derived(current ? views.find((view) => sameSnapshot(view, current)) ?? null : null);
   const lane = $derived($interfaceStore.taskSwimlane);
   const order = $derived($interfaceStore.taskOrder);
   const laneIgnored = $derived(lane !== "none" && effectiveSwimlane($interfaceStore.taskLayout, lane) === "none");
 
   let open = $state(false);
+  let name = $state("");
+  let message = $state("");
+  let failed = $state(false);
   let toggleEl: HTMLButtonElement | undefined = $state();
+
+  // A different board's draft name and message must not carry over.
+  $effect(() => { board; name = ""; message = ""; failed = false; });
 
   const hidden = $derived(new Set($interfaceStore.taskHiddenColumns));
   const fields = $derived(new Set($interfaceStore.taskCardFields));
@@ -44,12 +57,32 @@
       order !== "priority",
   );
 
+  function save(event: SubmitEvent) {
+    event.preventDefault();
+    if (!current) return;
+    const result = interfaceStore.saveTaskView(board, name, current, newID);
+    failed = !result.ok;
+    if (!result.ok) { message = result.reason; return; }
+    message = result.replaced ? `Updated “${result.view.name}”.` : `Saved “${result.view.name}”.`;
+    name = "";
+  }
+  function apply(view: SavedTaskView) {
+    onApply?.(view);
+    failed = false;
+    message = `Showing “${view.name}”.`;
+  }
+  function remove(view: SavedTaskView) {
+    interfaceStore.deleteTaskView(board, view.id);
+    failed = false;
+    message = `Deleted “${view.name}”.`;
+  }
+
   /**
    * Placed and dismissed by the shared popover owner: portaled to the body
    * (the board's `.gp-pane` is paint-contained and would clip an `absolute`
    * panel at its edge), anchored under its trigger, right-aligned, and
-   * clamped to the window. The panel grows and shrinks with the columns and
-   * chips it lists, so a count of what is shown re-places it.
+   * clamped to the window. The panel grows and shrinks with the saved views,
+   * columns and chips it lists, so a count of what is shown re-places it.
    *
    * Escape bubbles rather than capturing — nothing behind the board menu also
    * closes on Escape, so there is nothing to stop propagation from.
@@ -57,7 +90,7 @@
   const dismissal = $derived({
     anchor: { kind: "element" as const, element: toggleEl, gap: 4, align: "end" as const },
     inset: 8,
-    revision: `${hidden.size}|${fields.size}|${lane}|${order}`,
+    revision: `${views.length}|${message}|${hidden.size}|${fields.size}|${lane}|${order}`,
     dismiss: { inside: "[data-task-view-menu]", escape: "bubble" as const, resize: true },
     onDismiss: (reason: string) => {
       open = false;
@@ -79,23 +112,41 @@
     aria-haspopup="true"
     {disabled}
     onclick={() => { open = !open; }}
-    title="Choose the board layout, how tightly it packs, which columns it shows and what each card carries."
+    title="Saved views, card density, ordering, grouping, visible columns and card fields."
   >
     <Settings2 size={12} />
-    <span>View</span>
-    {#if customized}<span class="tabular-nums text-textMuted">{STATUSES.length - hidden.size}/{STATUSES.length}</span>{/if}
+    <span>{showing ? showing.name : "View"}</span>
+    <span class="tabular-nums text-textMuted">{STATUSES.length - hidden.size}/{STATUSES.length}</span>
   </button>
   {#if open}
     <div
       use:portal={"body"}
       use:popover={dismissal} out:popoverExit
       data-task-view-menu
-      class="view-panel fixed gp-menu gp-pop p-2 w-56 flex flex-col gap-0.5"
+      class="view-panel fixed gp-menu gp-pop p-2 w-64 flex flex-col gap-0.5"
       style="z-index: {LAYERS.MENU}"
       role="group"
       aria-label="Board view"
       data-testid="task-view-menu"
     >
+      {#if current && onApply}
+        <section class="saved-section" aria-label={`Saved views for ${boardName}`} data-testid="task-saved-views">
+          <p class="gp-label px-1.5 pb-1">Views on {boardName}</p>
+          {#if views.length === 0}<p class="note">None yet. Arrange the board, then save it here by name.</p>{/if}
+          {#each views as view (view.id)}
+            <div class="view-row" data-task-view={view.id}>
+              <button type="button" class="apply" aria-pressed={showing?.id === view.id} onclick={() => apply(view)}>{view.name}</button>
+              <button type="button" class="gp-icon-btn" aria-label={`Delete view ${view.name}`} onclick={() => remove(view)}><X size={11} /></button>
+            </div>
+          {/each}
+          <form class="save" onsubmit={save}>
+            <input class="gp-field" data-size="sm" aria-label="View name" placeholder="Name this view" maxlength={MAX_VIEW_NAME} bind:value={name} />
+            <button type="submit" class="gp-btn">Save</button>
+          </form>
+          {#if message}<p class="note" role="status" class:failed>{message}</p>{/if}
+        </section>
+        <div class="gp-menu-sep" role="separator"></div>
+      {/if}
       <button
         type="button"
         class="row"
@@ -227,6 +278,15 @@
   /* Lanes and limits made the panel taller than a short window; it scrolls rather than run off it. */
   .view-panel{max-height:min(70vh,36rem);overflow:hidden auto}
   .note{margin:0;padding:0 6px 4px;font-size:var(--text-micro);line-height:1.35;color:rgb(var(--c-text-muted))}
+  .note.failed{color:rgb(var(--c-danger))}
+  .saved-section{display:flex;flex-direction:column;gap:2px}
+  .view-row{display:flex;align-items:center;gap:4px}
+  .apply{flex:1;min-width:0;text-align:left;padding:4px 6px;border-radius:var(--gp-r-sm);font-size:var(--text-meta);overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+  .apply:hover{background:rgb(var(--c-surface-hover) / 0.7)}
+  .apply[aria-pressed="true"]{color:rgb(var(--c-accent));font-weight:600}
+  .apply:focus-visible{outline:2px solid rgb(var(--c-accent));outline-offset:-1px}
+  .save{display:flex;gap:4px;padding:4px 0 2px}
+  .save input{flex:1;min-width:0;font-size:var(--text-meta)}
   .limit{display:flex;align-items:center;gap:8px;padding:2px 6px;font-size:var(--text-meta)}
   .limit input{width:4.5rem;font-size:var(--text-meta)}
   .row:disabled:hover{background:transparent}

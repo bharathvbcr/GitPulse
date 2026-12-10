@@ -9,8 +9,8 @@
   import { automaticQueueCount, automaticUpdates, enhancementConfiguration, explainError, getAutomation, newID, putAutomation, wakeAutomatic, watchAutomatic, WorkbenchError, type AutomationSettings } from "../workbench/client";
   import { bindForegroundChanges, readBackgroundDocument } from "../runtime/foreground";
 
-  let { active = true, compact = false }: { active?: boolean; compact?: boolean } = $props();
-  let opened = $state(false), loading = $state(false), saving = $state(false), visible = $state(!readBackgroundDocument());
+  let { active = true, compact = false, showTrigger = true, opened = $bindable(false) }: { active?: boolean; compact?: boolean; showTrigger?: boolean; opened?: boolean } = $props();
+  let loading = $state(false), saving = $state(false), visible = $state(!readBackgroundDocument());
   let settings = $state<AutomationSettings | null>(null), error = $state(""), note = $state("");
   let enabled = $state(true), override = $state(false), provider = $state(""), model = $state("");
   let configured = $state(""), queued = $state<number | null>(null);
@@ -29,7 +29,7 @@
       if (compact && active && opened && event.target instanceof Node && !container?.contains(event.target)) dismiss(false);
     };
     const escape = (event: KeyboardEvent) => {
-      if (compact && active && opened && event.key === "Escape" && !pending && !saving) {
+      if ((compact || !showTrigger) && active && opened && event.key === "Escape" && !pending && !saving) {
         event.preventDefault(); event.stopPropagation(); dismiss(true);
       }
     };
@@ -44,6 +44,7 @@
   });
   $effect(() => { if (active) void wakeAutomatic(); });
   $effect(() => { if (active && visible) return watchAutomatic(); });
+  $effect(() => { if (opened && !settings && !loading && !saving && !pending) void load(); });
   async function queueCount() {
     try { const count = await automaticQueueCount(); if (!disposed) queued = count; }
     catch (cause) { if (!disposed) { queued = null; error = explainError(cause); } }
@@ -89,18 +90,21 @@
   }
 </script>
 
+{#if showTrigger || opened}
 <section bind:this={container} class="automation" class:compact aria-label="Automatic Manvi suggestions">
-  <div class="summary">
-    <button bind:this={trigger} type="button" class="gp-btn" data-size={compact ? "sm" : "md"} aria-expanded={opened} aria-controls={settingsID} disabled={saving || pending !== null} onclick={toggle}>{compact ? "Auto" : "Automatic suggestions"} <span>{$automaticUpdates.error ? "Unavailable" : status ? labels[status.state] : "Checking…"}</span></button>
-    {#if $automaticUpdates.error || status?.state === "paused" || status?.state === "stopped"}<button type="button" class="gp-btn" data-size="sm" onclick={() => wakeAutomatic()}>Resume</button>{/if}
-  </div>
+  {#if showTrigger}
+    <div class="summary">
+      <button bind:this={trigger} type="button" class="gp-btn" data-size={compact ? "sm" : "md"} aria-expanded={opened} aria-controls={settingsID} disabled={saving || pending !== null} onclick={toggle}>{compact ? "Auto" : "Automatic suggestions"} <span>{$automaticUpdates.error ? "Unavailable" : status ? labels[status.state] : "Checking…"}</span></button>
+      {#if $automaticUpdates.error || status?.state === "paused" || status?.state === "stopped"}<button type="button" class="gp-btn" data-size="sm" onclick={() => wakeAutomatic()}>Resume</button>{/if}
+    </div>
+  {/if}
   {#if (!compact || opened) && $automaticUpdates.error}<p role="alert">Tasks remain saved. Automatic suggestions couldn't start: {$automaticUpdates.error}</p>{/if}
   {#if (!compact || opened) && status?.reason}<p role="status">{status.reason}</p>{/if}
   {#if opened}
     <div id={settingsID} class="settings" class:gp-card={compact} class:shadow-float={compact}
       style={compact ? `z-index: ${LAYERS.MENU}` : undefined}
       in:scale={cardScale()} out:scale={cardScaleOut()}>
-      {#if compact}<div class="settings-heading"><strong>Automatic suggestions</strong><button class="gp-icon-btn" type="button" aria-label="Close automatic settings" data-size="sm" disabled={saving || pending !== null} onclick={() => dismiss(true)}><X size={12} aria-hidden="true" /></button></div>{/if}
+      {#if compact || !showTrigger}<div class="settings-heading"><strong>Automatic suggestions</strong><button class="gp-icon-btn" type="button" aria-label="Close automatic settings" data-size="sm" disabled={saving || pending !== null} onclick={() => dismiss(true)}><X size={12} aria-hidden="true" /></button></div>{/if}
       <p>Applies to this Waylode profile across all workspaces and repositories. Saved title and description changes are queued after one second; moving cards does not generate suggestions.</p>
       {#if loading}<div role="status" aria-label="Loading settings"><Skeleton variant="text" count={2} /></div>{/if}
       {#if settings}
@@ -120,6 +124,7 @@
     </div>
   {/if}
 </section>
+{/if}
 
 <style>
   .automation{padding:8px 24px;font-size: var(--text-xs);position:relative}

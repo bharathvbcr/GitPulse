@@ -9,11 +9,11 @@
    * completion, Escape closes the list, then clears the text, then leaves the
    * box. Nothing here fetches: the board decides what a search loads.
    */
-  import { Search } from "@lucide/svelte";
+  import { CircleQuestionMark, Search } from "@lucide/svelte";
   import { LAYERS } from "../ui/layers";
   import { MAX_QUERY_TEXT, replaceToken, suggest, tokenAtCaret, type QuerySuggestion, type SuggestionSources } from "../workbench/taskQuery";
 
-  let { id, value = $bindable(""), sources, busy = false, describedby, title }: {
+  let { id, value = $bindable(""), sources, busy = false, describedby, title, helpOpen = false, helpControls, onToggleHelp }: {
     id: string;
     value: string;
     sources: SuggestionSources;
@@ -22,6 +22,12 @@
     /** The id of the board's own description of the syntax. */
     describedby: string;
     title: string;
+    /** Whether the search syntax help panel is currently open. */
+    helpOpen?: boolean;
+    /** The id of the search syntax help panel controlled by the trailing `?` button. */
+    helpControls?: string;
+    /** Toggles the search syntax help panel when the trailing `?` button is clicked. */
+    onToggleHelp?: () => void;
   } = $props();
 
   let input: HTMLInputElement | undefined = $state();
@@ -79,11 +85,11 @@
 </script>
 
 <div class="field" data-task-search-field>
-  <Search size={12} aria-hidden="true" />
+  <span class="leading-icon" aria-hidden="true"><Search size={12} /></span>
   <input
     bind:this={input}
     {id}
-    class="gp-field"
+    class={["gp-field pl-7!", onToggleHelp && "pr-7!"]}
     type="search"
     role="combobox"
     aria-label="Search tasks"
@@ -106,6 +112,17 @@
     onblur={() => { focused = false; }}
     {onkeydown}
   />
+  {#if onToggleHelp}
+    <button
+      type="button"
+      class="help-trigger"
+      aria-pressed={helpOpen}
+      aria-controls={helpControls}
+      aria-label="Search syntax"
+      title="Search syntax"
+      onclick={onToggleHelp}
+    ><CircleQuestionMark size={12} /></button>
+  {/if}
   {#if open}
     <ul id={listId} class="list gp-menu gp-pop" role="listbox" aria-label="Search completions" style="z-index: {LAYERS.MENU}">
       {#each options as option, index (option.insert)}
@@ -125,9 +142,13 @@
 </div>
 
 <style>
-  .field{position:relative;display:flex;align-items:center;gap:6px;color:rgb(var(--c-text-muted))}
-  .field input{width:200px}
-  .list{position:absolute;top:calc(100% + 4px);left:18px;min-width:220px;max-width:320px;margin:0;padding:4px;list-style:none}
+  .field{position:relative;display:flex;align-items:center;color:rgb(var(--c-text-muted))}
+  .leading-icon{position:absolute;left:8px;top:50%;transform:translateY(-50%);display:inline-flex;align-items:center;pointer-events:none;color:rgb(var(--c-text-muted))}
+  .field input{width:210px}
+  .help-trigger{position:absolute;right:4px;top:50%;transform:translateY(-50%);display:inline-flex;align-items:center;justify-content:center;width:18px;height:18px;border-radius:var(--gp-r-full);color:rgb(var(--c-text-muted));cursor:pointer}
+  .help-trigger:hover,.help-trigger[aria-pressed="true"]{color:rgb(var(--c-text));background:rgb(var(--c-surface-hover) / 0.8)}
+  .help-trigger:focus-visible{outline:2px solid rgb(var(--c-accent));outline-offset:1px}
+  .list{position:absolute;top:calc(100% + 4px);left:0;min-width:220px;max-width:320px;margin:0;padding:4px;list-style:none}
   .list li{display:flex;justify-content:space-between;gap:12px;padding:4px 6px;border-radius:var(--gp-r-sm);font-size:var(--text-meta);cursor:pointer;color:rgb(var(--c-text))}
   .list li:hover,.list li.active{background:rgb(var(--c-surface-hover) / 0.8)}
   .list li.active{outline:1px solid rgb(var(--c-accent))}

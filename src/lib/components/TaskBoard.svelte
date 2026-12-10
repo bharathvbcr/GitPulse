@@ -5,7 +5,7 @@
   import { createResizeObservation } from "../dom/observeResize";
   import { onMount, tick, untrack } from "svelte";
   import { invoke } from "../ipc/invoke";
-  import { AlertTriangle, Archive, ArrowDownWideNarrow, ArrowUpDown, Bot, Check, CircleAlert, CircleQuestionMark, ListFilter, ChevronDown, ChevronRight, ChevronUp, Clipboard, CornerDownRight, Ellipsis, Eye, EyeOff, FolderSync, Import, Inbox, LayoutGrid, List, Merge, PanelLeft, Plus, RefreshCw, Search, Sparkles, SquarePen, Trash2, Undo2, X } from "@lucide/svelte";
+  import { AlertTriangle, Archive, ArrowDownWideNarrow, ArrowUpDown, Bot, Check, CircleAlert, Flag, ListFilter, ChevronDown, ChevronRight, ChevronUp, Clipboard, CornerDownRight, Ellipsis, Eye, EyeOff, FolderSync, Import, Inbox, LayoutGrid, List, Merge, PanelLeft, Plus, RefreshCw, Search, Sparkles, SquarePen, Trash2, Undo2, Wrench, X, Zap } from "@lucide/svelte";
   import { isMacOS } from "../platform";
   import { createListenerTracker } from "../dom/listenerTracker";
   import { createAdaptiveTimer } from "../runtime/adaptiveTimer";
@@ -22,7 +22,7 @@
   import { createBusyGrace } from "../workbench/busyGrace";
   import { cardFace, dragExceeded, grabPoint, type GrabPoint, insertIndexFromY, insertionNeighbors, insertionPosition, neighborStatus, parseColumnStatus, shouldCommitMove } from "../workbench/boardDrag";
   import {
-    explainError, getTask, getTaskBrief, getWorkspace, listAttention, listRepositories, listTasks, listWorkspaces, newID, organizeTasks, putTask, registerRepository, restoreDeletedTask, suggestTasks, WorkbenchError,
+    automaticUpdates, explainError, getTask, getTaskBrief, getWorkspace, listAttention, listRepositories, listTasks, listWorkspaces, newID, organizeTasks, putTask, registerRepository, restoreDeletedTask, suggestTasks, WorkbenchError,
     NAVIGATOR_PAGE_SIZE, STATUSES, subscribeWorkbenchChanges, STATUS_LABELS, TASK_PAGE_SIZE, taskDraft, taskWrite,
     type Page, type Repository, type Scope, type Task, type TaskCard, type TaskDraft, type TaskListFilter, type TaskOrganization, type TaskStatus, type TaskSuggestions, type Workspace, type WorkspaceCard,
   } from "../workbench/client";
@@ -44,13 +44,12 @@
   import { CANDIDATE_PAGE, MAX_CANDIDATES, bucketByStatus, canLoadMore, candidatesComplete, describeSearch, nextCandidates, planSearch, readAllCandidates, reloadCandidates, type CandidateRead, type CandidateSet, type SearchPlan } from "../workbench/taskSearchPlan";
   import PageHeader from "./PageHeader.svelte";
   import TaskSearchField from "./TaskSearchField.svelte";
-  import { applyOrganizedPriority, cardChrome, cardMatchesFacet, collectFacetOptions, emptyFacet, facetActive, allLoadedCards, priorityLabel, priorityOrderNote, reorderPlan, partitionLanes, listRows, sortByPriority, type TaskFacet, type TaskLane } from "../workbench/taskOrganize";
+  import { applyOrganizedPriority, cardChrome, cardMatchesFacet, collectFacetOptions, emptyFacet, facetActive, normalizePriority, allLoadedCards, priorityLabel, priorityOrderNote, reorderPlan, partitionLanes, listRows, sortByPriority, type TaskFacet, type TaskLane } from "../workbench/taskOrganize";
   import { plural } from "../format";
   import { archiveAction, archivable, archiveControl, archiveRefusal, archiveSkipped, archiveState } from "../workbench/taskArchive";
   import { interfaceStore } from "../stores/interfaceStore";
   import { hiddenColumnReport, visibleBoardStatuses } from "../ui/taskView";
   import { boardKey as viewBoardKey, boardPrefs, effectiveSwimlane, wipState, type SavedTaskView, type TaskViewSnapshot } from "../ui/taskBoardViews";
-  import TaskSavedViews from "./TaskSavedViews.svelte";
   import TaskSuggestPanel from "./TaskSuggestPanel.svelte";
   import TaskOrganizePanel from "./TaskOrganizePanel.svelte";
   import { createSuggestWatch, suggestSignature } from "../workbench/suggestFreshness";
@@ -316,7 +315,49 @@
    */
   let enhanceStart = $state(0);
   let showFilters = $state(false);
+  let showTools = $state(false);
+  let showAuto = $state(false);
   let showSearchHelp = $state(false);
+  let filtersToggleEl: HTMLButtonElement | undefined = $state();
+  let toolsToggleEl: HTMLButtonElement | undefined = $state();
+  const AUTO_STATUS_LABELS: Record<string, string> = {
+    not_started: "Not started",
+    checking: "Checking…",
+    idle: "Idle",
+    disabled: "Off",
+    waiting: "Waiting",
+    generating: "Generating",
+    stopping: "Stopping",
+    paused: "Paused",
+    stopped: "Stopped",
+  };
+  const autoStatusLabel = $derived(
+    $automaticUpdates.error
+      ? "Unavailable"
+      : $automaticUpdates.status
+        ? (AUTO_STATUS_LABELS[$automaticUpdates.status.state] ?? $automaticUpdates.status.state)
+        : "Checking…",
+  );
+  const filtersDismissal = $derived({
+    anchor: { kind: "element" as const, element: filtersToggleEl, gap: 4, align: "end" as const },
+    inset: 8,
+    revision: `${facetRepositories.length}|${filtering}|${statusControl ?? ""}|${rangeEnds[0]}|${rangeEnds[1]}`,
+    dismiss: { inside: "[data-task-filters-menu]", escape: "bubble" as const, resize: true },
+    onDismiss: (reason: string) => {
+      showFilters = false;
+      if (reason === "escape") restoreFocusTo(filtersToggleEl);
+    },
+  });
+  const toolsDismissal = $derived({
+    anchor: { kind: "element" as const, element: toolsToggleEl, gap: 4, align: "end" as const },
+    inset: 8,
+    revision: `${unread}|${archivedCount}|${autoStatusLabel}|${showCampaigns}|${showSuggest}|${showOrganize}|${showInbox}|${showArchive}|${showAuto}`,
+    dismiss: { inside: "[data-task-tools-menu]", escape: "bubble" as const, resize: true },
+    onDismiss: (reason: string) => {
+      showTools = false;
+      if (reason === "escape") restoreFocusTo(toolsToggleEl);
+    },
+  });
   /** One-click filters; each is a search filter, so a saved view keeps it and a chip removes it. */
   const QUICK_FILTERS = [
     { label: "Bugs", filter: "is:bug" },
@@ -328,7 +369,14 @@
     { label: "Open", filter: "status:open" },
   ] as const;
   let quickAdding = $state(false);
+  let quickAddStatus = $state<TaskStatus | null>(null);
   let quickAddEl = $state<{ focus: () => void }>();
+  function openQuickAdd(status: TaskStatus = "backlog") {
+    if (taskTabs.tabs.length > 0 || workspaceEditor) { void createTask(status); return; }
+    if (!creation.allowed) { error = creation.blocked ?? "This scope cannot hold a new task."; return; }
+    quickAddStatus = status;
+    void tick().then(() => quickAddEl?.focus());
+  }
   let handoff = $state<{ card: TaskCard; settings: HandoffSettings } | null>(null);
   let now = $state(Math.floor(Date.now() / 1000));
   let boardEl: HTMLDivElement | undefined = $state();
@@ -527,6 +575,27 @@
     .map((id) => ({ id, name: repositoryById.get(id)?.name ?? id }))
     .sort((a, b) => a.name.localeCompare(b.name)));
   const filtering = $derived(facetActive(facet) || search.trim().length > 0);
+  const activeFacetChips = $derived.by(() => {
+    const chips: { key: string; label: string; clear: () => void }[] = [];
+    const prio = normalizePriority(facet.priority);
+    if (prio !== "all") chips.push({ key: "priority", label: `Priority: ${priorityLabel(prio)}`, clear: () => { facet.priority = "all"; } });
+    if (facet.kind !== "all") chips.push({ key: "kind", label: `Type: ${facet.kind}`, clear: () => { facet.kind = "all"; } });
+    if (facet.owner !== "all") chips.push({ key: "owner", label: `Owner: ${facet.owner || "Unassigned"}`, clear: () => { facet.owner = "all"; } });
+    if (facet.label !== "all") chips.push({ key: "label", label: `Label: ${facet.label}`, clear: () => { facet.label = "all"; } });
+    if (facet.severity !== "all") chips.push({ key: "severity", label: `Severity: ${facet.severity || "None"}`, clear: () => { facet.severity = "all"; } });
+    if (facet.due !== "all") {
+      const dueLabels: Record<string, string> = { overdue: "Overdue", soon: "Due soon", none: "No due date" };
+      chips.push({ key: "due", label: `Due: ${dueLabels[facet.due] ?? facet.due}`, clear: () => { facet.due = "all"; } });
+    }
+    if (facet.repository !== "all") {
+      const name = repositoryById.get(facet.repository)?.name ?? facet.repository;
+      chips.push({ key: "repository", label: `Repo: ${name}`, clear: () => { facet.repository = "all"; } });
+    }
+    return chips;
+  });
+  const activeFacetCount = $derived(
+    activeFacetChips.length + (statusControl !== "" ? 1 : 0) + (rangeControl !== "" ? 1 : 0),
+  );
   // Layout, density, hidden columns and card chips are reader preferences the
   // profile remembers; the header and the View menu write them back.
   const layout = $derived($interfaceStore.taskLayout);
@@ -721,7 +790,6 @@
     interfaceStore.applyTaskView(view);
     facet = { ...view.facet };
     search = view.search;
-    if (facetActive(view.facet)) showFilters = true;
     announce = `Showing the saved view ${view.name}`;
   }
   function repoName(id: string) { return repositories.find((repo) => repo.id === id)?.name; }
@@ -2140,12 +2208,10 @@
       void createTask();
       return;
     }
-    // Only claim the key when there is somewhere to put the cursor. A profile
-    // with no repositories draws no quick-add field, and swallowing `a` there
-    // would make the board eat a keystroke and do nothing with it.
-    if (e.key === "a" && !e.metaKey && !e.ctrlKey && !e.altKey && quickAddEl) {
+    // Only claim the key when this scope accepts a new task.
+    if (e.key === "a" && !e.metaKey && !e.ctrlKey && !e.altKey && creation.allowed) {
       e.preventDefault();
-      quickAddEl.focus();
+      openQuickAdd("backlog");
       return;
     }
     if ((e.metaKey || e.ctrlKey) && e.shiftKey && e.key.toLowerCase() === "c" && selected.size > 0) {
@@ -2706,7 +2772,7 @@
          showing thirty of forty is over a limit of thirty-five. -->
     <span data-testid="task-column-count" title={searching ? `${columnCount(status)} matching in ${STATUS_LABELS[status]}` : limit ? `${columns[status]?.total ?? 0} of a work-in-progress limit of ${limit}` : undefined}>{columns[status] && !(provisional && !searching) ? columnCount(status) : "—"}{#if limit && !searching}<span class="limit">/{limit}</span>{/if}</span>
     {#if wip === "over"}<span class="gp-chip over-badge" data-kind="label" data-tone="danger" data-testid="task-column-over">Over limit<span class="sr-only">: {STATUS_LABELS[status]} holds {columns[status]?.total ?? 0} tasks against a limit of {limit}</span></span>{/if}
-    <button type="button" class="gp-icon-btn" aria-label={`New task in ${STATUS_LABELS[status]}`} title={creation.blocked ?? creation.caveat ?? `New task in ${STATUS_LABELS[status]}`} disabled={!creation.allowed} onclick={() => void createTask(status)}><Plus size={11} /></button>
+    <button type="button" class="gp-icon-btn" aria-label={`New task in ${STATUS_LABELS[status]}`} title={creation.blocked ?? creation.caveat ?? `New task in ${STATUS_LABELS[status]}`} disabled={!creation.allowed} onclick={() => openQuickAdd(status)}><Plus size={11} /></button>
   </span>
 {/snippet}
 {#snippet boardCard(card: TaskCard, status: TaskStatus)}
@@ -3047,33 +3113,227 @@
         <!-- A repository's board has no navigator, so this is its one way to
              the boards for every task and for its workspaces. -->
         {#if repositoryPath}<button type="button" class="gp-btn" data-variant="ghost" data-size="sm" data-testid="task-board-all" title="Open the Tasks board for every repository and workspace" onclick={() => interfaceStore.setGlobalSurface("tasks")}>All tasks</button>{/if}
+        <div class="gp-segmented layout-switch" class:gp-liquid-tabs={macos} role="group" aria-label="Task layout">
+          <!-- inline-flex: an icon is a block-level svg, so without it the
+               label wrapped under the icon and doubled the header's height. -->
+          <button type="button" class="gp-seg-btn inline-flex items-center gap-1.5" data-active={layout === "board"} aria-pressed={layout === "board"} onclick={() => interfaceStore.setTaskLayout("board")}><LayoutGrid size={12} /> Board</button>
+          <button type="button" class="gp-seg-btn inline-flex items-center gap-1.5" data-active={layout === "list"} aria-pressed={layout === "list"} onclick={() => interfaceStore.setTaskLayout("list")}><List size={12} /> List</button>
+        </div>
       {/snippet}
       {#snippet actions()}
-        <!-- Two rows, laid out on purpose. The title row: find a task, the
-             board's own housekeeping (Inbox, Archive, Refresh), and New task.
-             The toolbar row: how the board is drawn on the left, Manvi's
-             tools on the right. Each group wraps as a unit, never button by
-             button. -->
-        <div class="search"><TaskSearchField id="task-search" bind:value={search} sources={suggestionSources} busy={blank && searching} describedby="task-search-hint" title="Words are ranked over every task on this board — titles, labels, type, owner and repository, with word forms, related words and close spellings — and the store searches descriptions. is:bug, priority:high, repository:name, owner:, label:, status:, due:, severity: filter. OR between words, quotes for a phrase, commas for any of several values, a leading - excludes." /></div>
+        <div class="search">
+          <TaskSearchField
+            id="task-search"
+            bind:value={search}
+            sources={suggestionSources}
+            busy={blank && searching}
+            describedby="task-search-hint"
+            title="Words are ranked over every task on this board — titles, labels, type, owner and repository, with word forms, related words and close spellings — and the store searches descriptions. is:bug, priority:high, repository:name, owner:, label:, status:, due:, severity: filter. OR between words, quotes for a phrase, commas for any of several values, a leading - excludes."
+            helpOpen={showSearchHelp}
+            helpControls="task-search-help"
+            onToggleHelp={() => { showSearchHelp = !showSearchHelp; }}
+          />
+        </div>
         <span id="task-search-hint" class="sr-only">Words are ranked over every task on this board, including related words and close spellings. Filters such as is:bug, priority:high or repository:name narrow it; a comma list is any of its values; OR between words is either; quote a phrase; a leading minus excludes.</span>
-        <button type="button" class="gp-icon-btn" aria-pressed={showSearchHelp} aria-controls="task-search-help" aria-label="Search syntax" title="Search syntax" onclick={() => { showSearchHelp = !showSearchHelp; }}><CircleQuestionMark size={13} /></button>
-        <span class="tool-sep" aria-hidden="true"></span>
-        {#if initialized}
-          <!-- Unread is a call for attention, so it is a corner badge on the
-               icon; the archived total is only a size, so it reads as muted
-               text beside the icon. Both stay the button's whole text. -->
-          <button type="button" class="gp-icon-btn relative" aria-pressed={showInbox} aria-label="Inbox" title={unreadError ? `Notifications unavailable: ${unreadError}` : "Inbox"} onclick={() => { showInbox = !showInbox; }}>
-            <Inbox size={13} />
-            {#if !unreadError && unread > 0}<span class="gp-attention-badge bg-accent text-onAccent!">{unread}</span>{/if}
+        <div class="relative" data-task-filters-menu>
+          <button
+            bind:this={filtersToggleEl}
+            type="button"
+            class="gp-btn"
+            data-testid="task-filters-toggle"
+            aria-expanded={showFilters}
+            aria-haspopup="true"
+            aria-pressed={showFilters || activeFacetCount > 0}
+            disabled={!initialized}
+            onclick={() => { showFilters = !showFilters; }}
+          >
+            <ListFilter size={12} />
+            <span>Filters</span>
+            {#if activeFacetCount > 0}<span class="filter-badge tabular-nums" data-testid="task-filters-count">{activeFacetCount}</span>{/if}
           </button>
-          <button type="button" class="gp-icon-btn" aria-pressed={showArchive} aria-controls="task-archive-dock" aria-label="Archive" title="Archive — tasks filed away from this board, and deleted tasks to restore" onclick={() => { showArchive = !showArchive; }}>
-            <Archive size={13} />
-            {#if archivedCount > 0}<span class="tally">{archivedCount}</span>{/if}
+          {#if initialized && showFilters}
+            <div
+              use:portal={"body"}
+              use:popover={filtersDismissal} out:popoverExit
+              data-task-filters-menu
+              class="filters-panel fixed gp-menu gp-pop p-3 flex flex-col gap-2.5"
+              style="z-index: {LAYERS.MENU}"
+              role="group"
+              aria-label="Organize tasks"
+              data-testid="task-filters-menu"
+            >
+              <div class="filter-grid">
+                <label class="filter-field">
+                  <span class="gp-label">Priority</span>
+                  <select class="gp-select" aria-label="Filter by priority" bind:value={facet.priority}>
+                    <option value="all">All priorities</option>
+                    <option value={0}>Urgent</option>
+                    <option value={1}>High</option>
+                    <option value={2}>Normal</option>
+                    <option value={3}>Low</option>
+                  </select>
+                </label>
+                <label class="filter-field">
+                  <span class="gp-label">Type</span>
+                  <select class="gp-select" aria-label="Filter by type" bind:value={facet.kind}>
+                    <option value="all">All types</option>
+                    {#each facetOptions.kinds as kind}<option value={kind}>{kind}</option>{/each}
+                  </select>
+                </label>
+                <label class="filter-field">
+                  <span class="gp-label">Owner</span>
+                  <select class="gp-select" aria-label="Filter by owner" bind:value={facet.owner}>
+                    <option value="all">All owners</option>
+                    <option value="">Unassigned</option>
+                    {#each facetOptions.owners as owner}<option value={owner}>{owner}</option>{/each}
+                  </select>
+                </label>
+                <label class="filter-field">
+                  <span class="gp-label">Label</span>
+                  <select class="gp-select" aria-label="Filter by label" bind:value={facet.label}>
+                    <option value="all">All labels</option>
+                    {#each facetOptions.labels as label}<option value={label}>{label}</option>{/each}
+                  </select>
+                </label>
+                <label class="filter-field">
+                  <span class="gp-label">Severity</span>
+                  <select class="gp-select" aria-label="Filter by severity" bind:value={facet.severity}>
+                    <option value="all">Any severity</option>
+                    <option value="">No severity</option>
+                    {#each facetOptions.severities as severity}<option value={severity}>{severity}</option>{/each}
+                  </select>
+                </label>
+                <label class="filter-field">
+                  <span class="gp-label">Due date</span>
+                  <select class="gp-select" aria-label="Filter by due date" bind:value={facet.due}>
+                    <option value="all">Any due date</option>
+                    <option value="overdue">Overdue</option>
+                    <option value="soon">Due soon</option>
+                    <option value="none">No due date</option>
+                  </select>
+                </label>
+                <label class="filter-field">
+                  <span class="gp-label">Status</span>
+                  <select class="gp-select" aria-label="Filter by status" data-testid="task-filter-status" value={statusControl ?? "several"} disabled={statusControl === null}
+                    title={statusControl === null ? "The search holds several statuses or an exclusion; change them there." : undefined}
+                    onchange={(event) => { search = setQueryControl(search, "status", event.currentTarget.value ? `status:${event.currentTarget.value}` : ""); }}>
+                    <option value="">Any status</option>
+                    <option value="open">Not done</option>
+                    {#each STATUSES as status}<option value={status}>{STATUS_LABELS[status]}</option>{/each}
+                    {#if statusControl === null}<option value="several" disabled>Several, set in the search</option>{/if}
+                  </select>
+                </label>
+                <!-- A repository's own board already shows only its tasks, so the
+                     select is offered there only while a filter carried over from
+                     another board is still on — never as an invisible constraint. -->
+                {#if (scope.kind !== "repository" && facetRepositories.length) || facet.repository !== "all"}
+                  <label class="filter-field">
+                    <span class="gp-label">Repository</span>
+                    <select class="gp-select" aria-label="Filter by repository" data-testid="task-filter-repository" bind:value={facet.repository}>
+                      <option value="all">All repositories</option>
+                      {#each facetRepositories as repo (repo.id)}<option value={repo.id}>{repo.name}</option>{/each}
+                    </select>
+                  </label>
+                {/if}
+              </div>
+              <div class="filter-field">
+                <span class="gp-label">Due range</span>
+                <div class="range" title={rangeControl === null ? "The search holds several date ranges; change them there." : "Tasks due on or between these days"}>
+                  <input class="gp-field" type="date" aria-label="Due on or after" data-testid="task-filter-due-from" value={rangeEnds[0]} max={rangeEnds[1] || undefined} disabled={rangeControl === null}
+                    onchange={(event) => setDueRange(event.currentTarget.value, rangeEnds[1])} />
+                  <span class="text-meta text-textMuted">to</span>
+                  <input class="gp-field" type="date" aria-label="Due on or before" data-testid="task-filter-due-to" value={rangeEnds[1]} min={rangeEnds[0] || undefined} disabled={rangeControl === null}
+                    onchange={(event) => setDueRange(rangeEnds[0], event.currentTarget.value)} />
+                </div>
+              </div>
+              <div class="gp-menu-sep" role="separator"></div>
+              <div class="quick-filters" role="group" aria-label="Quick filters">
+                {#each QUICK_FILTERS as quick (quick.filter)}
+                  {@const on = queryHas(parsedQuery, quick.filter)}
+                  <button type="button" class="gp-btn quick" data-size="sm" aria-pressed={on} data-active={on} title={on ? `Remove ${quick.filter}` : `Add ${quick.filter} to the search`} onclick={() => { search = toggleQueryTerm(search, quick.filter); }}>{quick.label}</button>
+                {/each}
+              </div>
+              {#if filtering}
+                <div class="filter-actions">
+                  <button type="button" class="gp-btn" data-size="sm" onclick={() => { facet = emptyFacet(); search = ""; }}>Clear filters</button>
+                </div>
+              {/if}
+            </div>
+          {/if}
+        </div>
+        <TaskViewMenu disabled={!initialized} board={viewBoard} boardName={title} current={viewSnapshot} onApply={applyView} />
+        <div class="relative" data-task-tools-menu>
+          <button
+            bind:this={toolsToggleEl}
+            type="button"
+            class="gp-btn relative"
+            data-testid="task-tools-toggle"
+            aria-expanded={showTools}
+            aria-haspopup="menu"
+            onclick={() => { showTools = !showTools; }}
+            title="Orchestration and board tools"
+          >
+            <Wrench size={12} />
+            <span>Tools</span>
+            <ChevronDown size={11} class="text-textMuted" />
+            {#if initialized && !unreadError && unread > 0}<span class="tools-dot" aria-hidden="true"></span>{/if}
           </button>
-        {/if}
-        <button type="button" class="gp-icon-btn" aria-label="Refresh" title="Refresh" onclick={() => { void boardAgents.refresh(); checkoutToken++; void explicitRefresh(); }} disabled={refreshing || blank || (!initialized && loading)}><RefreshCw size={13} /></button>
-        <span class="tool-sep" aria-hidden="true"></span>
-        <button type="button" class="gp-btn" data-variant="primary" onclick={() => void createTask()} disabled={!creation.allowed} title={creation.blocked ?? creation.caveat ?? "New task"} aria-label="New task"><Plus size={12} />New task</button>
+          {#if showTools}
+            <div
+              use:portal={"body"}
+              use:popover={toolsDismissal} out:popoverExit
+              data-task-tools-menu
+              class="tools-panel fixed gp-menu gp-pop p-2 w-60 flex flex-col gap-0.5"
+              style="z-index: {LAYERS.MENU}"
+              role="menu"
+              aria-label="Board tools"
+              data-testid="task-tools-menu"
+            >
+              <p class="gp-label px-2 pt-1 pb-1">Orchestration</p>
+              <button type="button" class="tool-row" role="menuitem" data-testid="task-import-issues-btn" disabled={!initialized} title="Import Linear or Jira issues onto the Task Board" onclick={() => { showTools = false; forgeImportOpen = true; }}>
+                <Import size={13} class="text-textMuted shrink-0" />
+                <span class="flex-1">Import issues</span>
+              </button>
+              <button type="button" class="tool-row" role="menuitemcheckbox" data-testid="task-campaigns-toggle" aria-checked={showCampaigns} disabled={!initialized} title="Campaign DAGs and Best-of-N Worktree Races" onclick={() => { showTools = false; showCampaigns = !showCampaigns; }}>
+                <Flag size={13} class="text-textMuted shrink-0" />
+                <span class="flex-1">Campaigns &amp; Races</span>
+                {#if showCampaigns}<span class="tool-meta text-accent">Open</span>{/if}
+              </button>
+              <button type="button" class="tool-row" role="menuitemcheckbox" data-testid="task-suggest-toggle" aria-checked={showSuggest} aria-controls="task-suggest" disabled={!initialized} title="Ask Manvi which tasks to start next, ranked by priority, severity, due date and blockers" onclick={() => { showTools = false; toggleSuggest(); }}>
+                <Sparkles size={13} class="text-textMuted shrink-0" />
+                <span class="flex-1">Suggest next</span>
+                {#if showSuggest}<span class="tool-meta text-accent">Open</span>{/if}
+              </button>
+              <button type="button" class="tool-row" role="menuitemcheckbox" data-testid="task-organize-toggle" aria-checked={showOrganize} aria-controls="task-organize" disabled={!initialized} title="Ask Manvi for a reviewable priority proposal. Nothing changes until you accept a row." onclick={() => { showTools = false; toggleOrganize(); }}>
+                <ArrowDownWideNarrow size={13} class="text-textMuted shrink-0" />
+                <span class="flex-1">Organize</span>
+                {#if showOrganize}<span class="tool-meta text-accent">Open</span>{/if}
+              </button>
+              <button type="button" class="tool-row" role="menuitemcheckbox" data-testid="task-tools-auto" aria-checked={showAuto} disabled={!initialized} title="Automatic Manvi suggestions settings" onclick={() => { showTools = false; showAuto = !showAuto; }}>
+                <Zap size={13} class="text-textMuted shrink-0" />
+                <span class="flex-1">Auto</span>
+                <span class="tool-meta">{autoStatusLabel}</span>
+              </button>
+              <div class="gp-menu-sep" role="separator"></div>
+              <p class="gp-label px-2 pt-1 pb-1">Board</p>
+              <button type="button" class="tool-row" role="menuitemcheckbox" data-testid="task-tools-inbox" aria-checked={showInbox} aria-label="Inbox" disabled={!initialized} title={unreadError ? `Notifications unavailable: ${unreadError}` : "Inbox"} onclick={() => { showTools = false; showInbox = !showInbox; }}>
+                <Inbox size={13} class="text-textMuted shrink-0" />
+                <span class="flex-1">Inbox</span>
+                {#if initialized && !unreadError && unread > 0}<span class="gp-chip" data-kind="label" data-tone="accent">{unread}</span>{/if}
+              </button>
+              <button type="button" class="tool-row" role="menuitemcheckbox" data-testid="task-tools-archive" aria-checked={showArchive} aria-controls="task-archive-dock" aria-label="Archive" disabled={!initialized} title="Archive — tasks filed away from this board, and deleted tasks to restore" onclick={() => { showTools = false; showArchive = !showArchive; }}>
+                <Archive size={13} class="text-textMuted shrink-0" />
+                <span class="flex-1">Archive</span>
+                {#if initialized && archivedCount > 0}<span class="tool-meta tabular-nums">{archivedCount}</span>{/if}
+              </button>
+              <button type="button" class="tool-row" role="menuitem" data-testid="task-tools-refresh" aria-label="Refresh" title="Refresh" disabled={refreshing || blank || (!initialized && loading)} onclick={() => { showTools = false; void boardAgents.refresh(); checkoutToken++; void explicitRefresh(); }}>
+                <RefreshCw size={13} class="text-textMuted shrink-0" />
+                <span class="flex-1">Refresh</span>
+              </button>
+            </div>
+          {/if}
+        </div>
+        <button type="button" class="gp-btn" data-variant="primary" onclick={() => openQuickAdd("backlog")} disabled={!creation.allowed} title={creation.blocked ?? creation.caveat ?? "New task"} aria-label="New task"><Plus size={12} />New task</button>
         <!-- A disabled New task always says why, and a caveat says what the
              sheet will ask for. This used to render only for a profile with no
              repositories at all, so an empty workspace left the button dead
@@ -3086,88 +3346,8 @@
           {/if}
         {/if}
       {/snippet}
-      {#snippet toolbar()}
-        <div class="tool-group" role="group" aria-label="Board display">
-          <div class="gp-segmented layout-switch" class:gp-liquid-tabs={macos} role="group" aria-label="Task layout">
-            <!-- inline-flex: an icon is a block-level svg, so without it the
-                 label wrapped under the icon and doubled the header's height. -->
-            <button type="button" class="gp-seg-btn inline-flex items-center gap-1.5" data-active={layout === "board"} aria-pressed={layout === "board"} onclick={() => interfaceStore.setTaskLayout("board")}><LayoutGrid size={12} /> Board</button>
-            <button type="button" class="gp-seg-btn inline-flex items-center gap-1.5" data-active={layout === "list"} aria-pressed={layout === "list"} onclick={() => interfaceStore.setTaskLayout("list")}><List size={12} /> List</button>
-          </div>
-          <span class="tool-sep" aria-hidden="true"></span>
-          <button type="button" class="gp-btn" aria-pressed={showFilters || filtering} onclick={() => { showFilters = !showFilters; }}><ListFilter size={12} />Filters</button>
-          <TaskSavedViews disabled={!initialized} board={viewBoard} boardName={title} current={viewSnapshot} onApply={applyView} />
-          <TaskViewMenu disabled={!initialized} board={viewBoard} boardName={title} />
-        </div>
-        <div class="tool-group tool-group-end" role="group" aria-label="Manvi">
-          <button type="button" class="gp-btn" data-testid="task-import-issues-btn" disabled={!initialized} title="Import Linear or Jira issues onto the Task Board" onclick={() => { forgeImportOpen = true; }}><Import size={12} />Import issues</button>
-          <button type="button" class="gp-btn" data-testid="task-campaigns-toggle" aria-pressed={showCampaigns} disabled={!initialized} title="Campaign DAGs and Best-of-N Worktree Races" onclick={() => { showCampaigns = !showCampaigns; }}>Campaigns &amp; Races</button>
-          <button type="button" class="gp-btn" data-testid="task-suggest-toggle" aria-pressed={showSuggest} aria-controls="task-suggest" disabled={!initialized} title="Ask Manvi which tasks to start next, ranked by priority, severity, due date and blockers" onclick={toggleSuggest}><Sparkles size={12} />Suggest next</button>
-          <button type="button" class="gp-btn" data-testid="task-organize-toggle" aria-pressed={showOrganize} aria-controls="task-organize" disabled={!initialized} title="Ask Manvi for a reviewable priority proposal. Nothing changes until you accept a row." onclick={toggleOrganize}><ArrowDownWideNarrow size={12} />Organize</button>
-          {#if initialized}<AutomaticEnhancements {active} compact />{/if}
-        </div>
-      {/snippet}
     </PageHeader>
-    {#if initialized && (showFilters || filtering)}
-      <div class="facets" aria-label="Organize tasks">
-        <select class="gp-select" aria-label="Filter by priority" bind:value={facet.priority}>
-          <option value="all">All priorities</option>
-          <option value={0}>Urgent</option>
-          <option value={1}>High</option>
-          <option value={2}>Normal</option>
-          <option value={3}>Low</option>
-        </select>
-        <select class="gp-select" aria-label="Filter by type" bind:value={facet.kind}>
-          <option value="all">All types</option>
-          {#each facetOptions.kinds as kind}<option value={kind}>{kind}</option>{/each}
-        </select>
-        <select class="gp-select" aria-label="Filter by owner" bind:value={facet.owner}>
-          <option value="all">All owners</option>
-          <option value="">Unassigned</option>
-          {#each facetOptions.owners as owner}<option value={owner}>{owner}</option>{/each}
-        </select>
-        <select class="gp-select" aria-label="Filter by label" bind:value={facet.label}>
-          <option value="all">All labels</option>
-          {#each facetOptions.labels as label}<option value={label}>{label}</option>{/each}
-        </select>
-        <select class="gp-select" aria-label="Filter by severity" bind:value={facet.severity}>
-          <option value="all">Any severity</option>
-          <option value="">No severity</option>
-          {#each facetOptions.severities as severity}<option value={severity}>{severity}</option>{/each}
-        </select>
-        <select class="gp-select" aria-label="Filter by due date" bind:value={facet.due}>
-          <option value="all">Any due date</option>
-          <option value="overdue">Overdue</option>
-          <option value="soon">Due soon</option>
-          <option value="none">No due date</option>
-        </select>
-        <select class="gp-select" aria-label="Filter by status" data-testid="task-filter-status" value={statusControl ?? "several"} disabled={statusControl === null}
-          title={statusControl === null ? "The search holds several statuses or an exclusion; change them there." : undefined}
-          onchange={(event) => { search = setQueryControl(search, "status", event.currentTarget.value ? `status:${event.currentTarget.value}` : ""); }}>
-          <option value="">Any status</option>
-          <option value="open">Not done</option>
-          {#each STATUSES as status}<option value={status}>{STATUS_LABELS[status]}</option>{/each}
-          {#if statusControl === null}<option value="several" disabled>Several, set in the search</option>{/if}
-        </select>
-        <label class="range" title={rangeControl === null ? "The search holds several date ranges; change them there." : "Tasks due on or between these days"}>Due
-          <input class="gp-field" type="date" aria-label="Due on or after" data-testid="task-filter-due-from" value={rangeEnds[0]} max={rangeEnds[1] || undefined} disabled={rangeControl === null}
-            onchange={(event) => setDueRange(event.currentTarget.value, rangeEnds[1])} />
-          to
-          <input class="gp-field" type="date" aria-label="Due on or before" data-testid="task-filter-due-to" value={rangeEnds[1]} min={rangeEnds[0] || undefined} disabled={rangeControl === null}
-            onchange={(event) => setDueRange(rangeEnds[0], event.currentTarget.value)} />
-        </label>
-        <!-- A repository's own board already shows only its tasks, so the
-             select is offered there only while a filter carried over from
-             another board is still on — never as an invisible constraint. -->
-        {#if (scope.kind !== "repository" && facetRepositories.length) || facet.repository !== "all"}
-          <select class="gp-select" aria-label="Filter by repository" data-testid="task-filter-repository" bind:value={facet.repository}>
-            <option value="all">All repositories</option>
-            {#each facetRepositories as repo (repo.id)}<option value={repo.id}>{repo.name}</option>{/each}
-          </select>
-        {/if}
-        {#if filtering}<button type="button" class="gp-btn" onclick={() => { facet = emptyFacet(); search = ""; }}>Clear filters</button>{/if}
-      </div>
-    {/if}
+    {#if initialized}<AutomaticEnhancements {active} showTrigger={false} bind:opened={showAuto} />{/if}
     {#if initialized && showSuggest}
       <TaskSuggestPanel
         result={suggestion} loading={suggestLoading} error={suggestError} priority={suggestPriority}
@@ -3190,20 +3370,20 @@
         />
       {/key}
     {/if}
-    {#if initialized && (showFilters || filtering || showSearchHelp)}
+    {#if initialized && (filtering || showSearchHelp)}
       <div class="query-bar" data-testid="task-query-bar">
-        <div class="quick-filters" role="group" aria-label="Quick filters">
-          {#each QUICK_FILTERS as quick (quick.filter)}
-            {@const on = queryHas(parsedQuery, quick.filter)}
-            <button type="button" class="gp-btn quick" data-size="sm" aria-pressed={on} data-active={on} title={on ? `Remove ${quick.filter}` : `Add ${quick.filter} to the search`} onclick={() => { search = toggleQueryTerm(search, quick.filter); }}>{quick.label}</button>
-          {/each}
-        </div>
-        {#if parsedQuery.terms.length}
+        {#if activeFacetChips.length || parsedQuery.terms.length}
           <ul class="query-chips" aria-label="Search filters">
+            {#each activeFacetChips as chip (chip.key)}
+              <li class="gp-chip" data-kind="removable" data-testid={`task-facet-chip-${chip.key}`}><span>{chip.label}</span><button type="button" class="gp-icon-btn" data-size="sm" aria-label={`Remove filter ${chip.label}`} onclick={chip.clear}><X size={10} /></button></li>
+            {/each}
             {#each queryChips(parsedQuery) as term (`${term.start}:${term.raw}`)}
               <li class="gp-chip query-term" data-kind="removable" class:negated={term.negated}><span>{term.raw}</span><button type="button" class="gp-icon-btn" data-size="sm" aria-label={`Remove filter ${term.raw}`} onclick={() => { search = removeQueryTerm(search, term); }}><X size={10} /></button></li>
             {/each}
           </ul>
+        {/if}
+        {#if filtering}
+          <button type="button" class="gp-btn" data-size="sm" onclick={() => { facet = emptyFacet(); search = ""; }}>Clear filters</button>
         {/if}
         {#if searchReport}
           <!-- What the search read, matched and ranked. A partial answer says
@@ -3241,7 +3421,7 @@
         {/if}
       </div>
     {/if}
-    {#if creation.allowed}
+    {#if creation.allowed && quickAddStatus !== null}
       <div
         class="quick-add-row"
         class:dimmed={taskTabs.tabs.length > 0}
@@ -3253,11 +3433,12 @@
           busy={quickAdding}
           disabled={busy || taskTabs.tabs.length > 0}
           compact={compact}
-          placeholder="Add a task — try: Fix retry loop !1 #ci @ada due:friday"
+          placeholder={`Add a task to ${STATUS_LABELS[quickAddStatus]} — try: Fix retry loop !1 #ci @ada due:friday`}
           mode={$interfaceStore.taskQuickAddAssist ? "assist" : "manual"}
           onMode={(next) => interfaceStore.setTaskQuickAddAssist(next === "assist")}
-          onSubmit={(parsed, mode) => createFromQuickAdd(parsed, "backlog", mode)}
-          onExpand={(parsed) => void expandQuickAdd(parsed)}
+          onSubmit={(parsed, mode) => createFromQuickAdd(parsed, quickAddStatus ?? "backlog", mode)}
+          onExpand={(parsed) => { const target = quickAddStatus ?? "backlog"; quickAddStatus = null; void expandQuickAdd(parsed, target); }}
+          onDismiss={() => { quickAddStatus = null; }}
         />
       </div>
     {/if}
@@ -3700,21 +3881,28 @@
   .archive-pick{padding:0 8px}
   .board-main{flex:1;min-width:0;display:flex;flex-direction:column;overflow:hidden}
   /* The header is the shared PageHeader, so every page reads as one chrome. */
-  .facets,.selection,.undo-strip{display:flex;gap:6px;align-items:center;flex-wrap:wrap}
-  .facets,.selection{padding:8px 14px}
-  .facets .range{display:inline-flex;align-items:center;gap:6px;font-size:var(--text-xs)}
+  .selection,.undo-strip{display:flex;gap:6px;align-items:center;flex-wrap:wrap}
+  .selection{padding:8px 14px}
   .selection,.undo-strip{margin:8px 14px 0;padding:8px 10px;border-radius:var(--gp-r-md)}
   .undo-strip>span{flex:1;min-width:0;font-size:var(--text-xs)}
   button,input,select{font-size:var(--text-xs)}
   button:disabled{opacity:.5}
   .hint{font-size:var(--text-meta);color:rgb(var(--c-text-muted));max-width:100%;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
-  /* The header's tool groups. A group never splits across lines; the
-     toolbar wraps whole groups, and Manvi's group keeps to the right edge. */
-  .tool-group{display:flex;align-items:center;gap:var(--gp-space-1);flex-wrap:nowrap;min-width:0}
-  .tool-group-end{margin-left:auto}
-  .tool-sep{width:1px;height:16px;margin-inline:2px;flex-shrink:0;background:rgb(var(--c-border) / .7)}
-  /* The archived total: muted text beside the icon, on the same 24px pill. */
-  .tally{margin-left:3px;font-size:var(--text-micro);font-variant-numeric:tabular-nums;line-height:1}
+  .filter-badge{display:inline-flex;align-items:center;justify-content:center;min-width:15px;height:15px;padding:0 4px;border-radius:var(--gp-r-full);font-size:var(--text-micro);font-weight:600;background:rgb(var(--c-accent) / 0.2);color:rgb(var(--c-accent))}
+  .filters-panel{width:min(26rem,calc(100vw - 16px));max-height:min(76vh,36rem);overflow:hidden auto}
+  .filter-grid{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:8px}
+  .filter-field{display:flex;flex-direction:column;gap:3px;min-width:0}
+  .filter-field select{width:100%;min-width:0}
+  .filters-panel .range{display:flex;align-items:center;gap:6px;font-size:var(--text-xs)}
+  .filters-panel .range input{flex:1;min-width:0}
+  .filter-actions{display:flex;justify-content:flex-end}
+  .tools-panel{max-height:min(76vh,32rem);overflow:hidden auto}
+  .tool-row{display:flex;align-items:center;gap:8px;width:100%;padding:5px 8px;border-radius:var(--gp-r-sm);font-size:var(--text-meta);text-align:left;color:rgb(var(--c-text))}
+  .tool-row:hover:not(:disabled){background:rgb(var(--c-surface-hover) / 0.7)}
+  .tool-row:focus-visible{outline:2px solid rgb(var(--c-accent));outline-offset:-1px}
+  .tool-row:disabled{opacity:.5;cursor:default}
+  .tool-meta{font-size:var(--text-micro);color:rgb(var(--c-text-muted))}
+  .tools-dot{position:absolute;top:2px;right:2px;width:6px;height:6px;border-radius:var(--gp-r-full);background:rgb(var(--c-accent))}
   /* The shared macOS liquid track is a 34px view switcher; inside a toolbar
      row of 24px buttons it is one size too large. Same track, compact. */
   /* 24px segments in a 1px track inside its 1px edge: 28px overall. */

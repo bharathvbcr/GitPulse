@@ -36,6 +36,7 @@
     onMode,
     onSubmit,
     onExpand,
+    onDismiss,
   }: {
     repositories?: readonly QuickAddRepository[];
     placeholder?: string;
@@ -49,6 +50,8 @@
     onSubmit: (parsed: QuickAddResult, mode: QuickAddMode) => Promise<boolean>;
     /** Hand the typed line to the full editor instead of saving it. */
     onExpand?: (parsed: QuickAddResult) => void;
+    /** Dismiss the on-demand quick-add bar when Escape is pressed on an empty field or Close is clicked. */
+    onDismiss?: () => void;
   } = $props();
 
   let text = $state("");
@@ -86,12 +89,18 @@
       else void submit();
       return;
     }
-    if (event.key === "Escape" && text) {
-      // Stopped here so Escape clears the field rather than reaching the
-      // board, where it would drop the selection instead.
-      event.preventDefault();
-      event.stopPropagation();
-      text = "";
+    if (event.key === "Escape") {
+      if (text) {
+        // Stopped here so Escape clears the field rather than reaching the
+        // board, where it would drop the selection instead.
+        event.preventDefault();
+        event.stopPropagation();
+        text = "";
+      } else if (onDismiss) {
+        event.preventDefault();
+        event.stopPropagation();
+        onDismiss();
+      }
     }
   }
 
@@ -158,6 +167,12 @@
       {#if mode === "assist"}<Sparkles size={11} />{/if}
       {busy ? "Adding…" : mode === "assist" ? "Add & draft" : "Add"}<CornerDownLeft size={11} />
     </button>
+    {#if onExpand}
+      <button type="button" class="gp-btn" data-variant="ghost" data-size="sm" {disabled} title="Open full task editor (Shift+Enter)" onclick={() => onExpand?.(parsed)}>Full editor</button>
+    {/if}
+    {#if onDismiss}
+      <button type="button" class="gp-icon-btn" aria-label="Close quick add" title="Close quick add (Escape)" onclick={() => onDismiss?.()}><X size={12} /></button>
+    {/if}
   </div>
 
   {#if showPreview}
