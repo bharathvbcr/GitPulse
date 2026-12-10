@@ -1943,6 +1943,20 @@ fn sidecar_command(
             command.env("PATH", child_path);
         }
     }
+    // Hand Manvi prebuilt analysis binaries installed in Waylode's app_bin_dir()
+    // when the user has not explicitly overridden them, so Manvi finds dcverify
+    // and dcgrep without manual PATH edits. (dcstore is passed as
+    // MANVI_STORE_BINARY by attach_workbench after schema verification.)
+    for (id, env_key) in [
+        ("dcverify", "MANVI_VERIFY_BINARY"),
+        ("dcgrep", "MANVI_GREP_BINARY"),
+    ] {
+        if std::env::var_os(env_key).is_none_or(|v| v.is_empty()) {
+            if let Some(path) = crate::tool_install::components::find_in_app_bin_dir(id) {
+                command.env(env_key, path);
+            }
+        }
+    }
     // Always pin or clear model env. An ambient shell `MANVI_*` would otherwise
     // leak into a GUI-launched child and contradict the Local model servers card.
     match selection {

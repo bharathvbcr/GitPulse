@@ -329,6 +329,8 @@ export async function runInstallStack(
     const currentSuite = get(suite) ?? (await refreshSuiteStatus());
     const needDevcouncil = needsDevcouncilComponents(currentStatus, currentSuite, preset);
     const needManvi = !currentStatus?.manvi?.installed;
+    const canInstallDevcouncil = needDevcouncil && (currentStatus?.devmap?.install_ready ?? true);
+    const canInstallManvi = needManvi && (currentStatus?.manvi?.install_ready ?? true);
 
     if (!needDevcouncil && !needManvi) {
       await runVerify("devmap");
@@ -368,7 +370,7 @@ export async function runInstallStack(
       return true;
     };
 
-    if (needDevcouncil) {
+    if (canInstallDevcouncil) {
       const label =
         preset === "analysis"
           ? "Installing DevCouncil Analysis suite (DevMap, dcstore, dcverify, dcgrep)…"
@@ -378,7 +380,7 @@ export async function runInstallStack(
       }
     }
 
-    if (needManvi) {
+    if (canInstallManvi) {
       if (!(await installOne("manvi", "Installing Manvi (manvi)…"))) {
         return false;
       }

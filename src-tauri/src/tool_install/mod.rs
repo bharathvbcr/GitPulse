@@ -1478,6 +1478,35 @@ fn install_analysis_suite(preferred: Option<InstallRung>) -> InstallOutcome {
     let mut source_used: Option<String> = None;
 
     if rung == InstallRung::PrebuiltRelease {
+        if release::prebuilt_covers_analysis_suite() {
+            let mut outcome = install_prebuilt_rung(ExternalTool::Devmap);
+            if !outcome.ok {
+                return outcome;
+            }
+            tool_capability::invalidate_all();
+            let suite = components::suite_status();
+            let missing_details: Vec<String> = suite
+                .components
+                .iter()
+                .filter(|c| {
+                    matches!(c.id.as_str(), "dcstore" | "dcverify" | "dcgrep") && !c.installed
+                })
+                .map(|c| {
+                    c.reason
+                        .clone()
+                        .unwrap_or_else(|| format!("{} is not installed", c.id))
+                })
+                .collect();
+            if !missing_details.is_empty() {
+                outcome.ok = false;
+                let joined = missing_details.join("; ");
+                outcome.reason = Some(match outcome.reason.take() {
+                    Some(prev) => format!("{prev}; {joined}"),
+                    None => joined,
+                });
+            }
+            return outcome;
+        }
         emit_progress(
             ExternalTool::Devmap,
             "installing 1/4: devmap (prebuilt release)…",
@@ -1820,9 +1849,13 @@ fn install_prebuilt_rung(tool: ExternalTool) -> InstallOutcome {
         "downloading prebuilt release…",
         Some(InstallRung::PrebuiltRelease),
     );
-    let installed = release::install_prebuilt(tool).and_then(|path| {
-        tool_config::set_binary(tool, &path.display().to_string())
-            .map(|()| path)
+    let installed = release::install_prebuilt_with_progress(tool, |line| {
+        emit_progress(tool, line, Some(InstallRung::PrebuiltRelease));
+    })
+    .and_then(|_| {
+        let primary = release::app_bin_dir()?.join(release::binary_name(tool));
+        tool_config::set_binary(tool, &primary.display().to_string())
+            .map(|()| primary)
             .map_err(|e| {
                 CommandError::from(format!(
                     "{} installed but its path could not be saved: {e}",
@@ -3449,5 +3482,41 @@ esac"#,
         assert_eq!(devmap, DevcouncilInstallPreset::Devmap);
         assert_eq!(analysis, DevcouncilInstallPreset::Analysis);
         assert_eq!(serde_json::to_string(&analysis).unwrap(), "\"analysis\"");
+    }
+
+    #[test]
+    fn clean_host_without_compilers_is_install_ready_via_prebuilt_release() {
+        let _lock = crate::harness::sidecar::test_serial();
+        let _cfg_env = crate::test_support::env::env_serial();
+        let dir = TempDir::new().unwrap();
+        let cfg_path = dir.path().join("tools.json");
+        let _env = crate::test_support::env::bind_env(&_cfg_env)
+            .set(crate::tool_config::TOOL_CONFIG_ENV, &cfg_path)
+            .set("PATH", "")
+            .remove("WAYLODE_DEVMAP_BIN")
+            .remove("GITPULSE_DEVMAP_BIN")
+            .remove("WAYLODE_MANVI_BIN")
+            .remove("GITPULSE_MANVI_BIN")
+            .invalidating(crate::tool_config::invalidate_cache)
+            .invalidating(tool_capability::invalidate_all);
+
+        let devmap = resolve_status(ExternalTool::Devmap);
+        assert!(
+            devmap.install_ready,
+            "devmap must be install_ready without cargo/cc: {devmap:?}"
+        );
+        assert_eq!(devmap.selected_rung, Some(InstallRung::PrebuiltRelease));
+        assert!(release::prebuilt_covers_analysis_suite());
+
+        let manvi = resolve_status(ExternalTool::Manvi);
+        if cfg!(windows) {
+            assert_ne!(manvi.selected_rung, Some(InstallRung::PrebuiltRelease));
+        } else {
+            assert!(
+                manvi.install_ready,
+                "manvi must be install_ready without go on unix: {manvi:?}"
+            );
+            assert_eq!(manvi.selected_rung, Some(InstallRung::PrebuiltRelease));
+        }
     }
 }

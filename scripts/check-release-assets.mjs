@@ -141,13 +141,56 @@ export function supplementNames(version) {
 }
 
 /**
- * The complete published set: every installer plus every supplement.
+ * Checksum-pinned prebuilt tool suite archives built by `prebuilt-tools` in
+ * `.github/workflows/release.yml` from `DEVMAP_REV` and `MANVI_REV`:
+ * - Five `devcouncil-analysis` archives (macOS arm64/x64, Linux x64/arm64, Windows x64),
+ *   each carrying `devmap`, `dcstore`, `dcverify`, and `dcgrep`.
+ * - Four `manvi` archives (macOS arm64/x64, Linux x64/arm64; Windows is unsupported due
+ *   to `syscall::O_NOFOLLOW`).
+ *
+ * @param {string} version
+ * @returns {string[]}
+ */
+export function expectedToolArchiveNames(version) {
+  const devcouncilTargets = [
+    "aarch64-apple-darwin",
+    "x86_64-apple-darwin",
+    "x86_64-unknown-linux-gnu",
+    "aarch64-unknown-linux-gnu",
+    "x86_64-pc-windows-msvc",
+  ];
+  const manviTargets = [
+    "aarch64-apple-darwin",
+    "x86_64-apple-darwin",
+    "x86_64-unknown-linux-gnu",
+    "aarch64-unknown-linux-gnu",
+  ];
+  return [
+    ...devcouncilTargets.map((target) => `devcouncil-analysis-v${version}-${target}.tar.gz`),
+    ...manviTargets.map((target) => `manvi-v${version}-${target}.tar.gz`),
+  ].sort();
+}
+
+/**
+ * Every asset uploaded by the `publish` job before `attest` adds checksums and
+ * SBOMs: all desktop installers plus all prebuilt tool suite archives.
+ *
+ * @param {string} version
+ * @returns {string[]}
+ */
+export function expectedPublishAssetNames(version) {
+  return [...expectedInstallerNames(version), ...expectedToolArchiveNames(version)].sort();
+}
+
+/**
+ * The complete published set: every installer, every prebuilt tool archive,
+ * plus every supplement.
  *
  * @param {string} version
  * @returns {string[]}
  */
 export function expectedAssetNames(version) {
-  return [...expectedInstallerNames(version), ...Object.values(supplementNames(version))].sort();
+  return [...expectedPublishAssetNames(version), ...Object.values(supplementNames(version))].sort();
 }
 
 /** @param {unknown} error */

@@ -319,7 +319,16 @@ AppImage executable and run it. Then open Waylode and choose a repository. See
 
 ### Setting up DevCouncil and Manvi
 
-Open **Help → Set Up Optional Tools** (or **Settings → Agents → Setup**) to run the guided setup wizard, or install from a terminal:
+#### One-click prebuilt setup (recommended)
+
+Open **Help → Set Up Optional Tools** (or **Settings → Agents → Setup**) and click **Install DevCouncil & Manvi**. Waylode downloads checksum-pinned prebuilt archives for your platform, verifies each archive's SHA-256 digest before extracting, and installs `devmap`, `dcstore`, `dcverify`, `dcgrep`, and `manvi` into Waylode's managed `bin/` directory — no Rust, Go, or C compiler required.
+
+- **Supported prebuilt platforms:** macOS (Apple Silicon & Intel) and Linux (`x86_64` & `aarch64`) for the full DevCouncil analysis suite and `manvi`; Windows (`x86_64`) for the DevCouncil analysis suite (`manvi` does not ship a native Windows prebuilt yet).
+- **Automatic discovery:** Waylode resolves `devmap`, `dcstore`, `dcverify`, `dcgrep`, and `manvi` directly from its managed `bin/` directory without requiring manual `PATH` edits.
+
+#### Manual build from source
+
+If you prefer to compile from source (or are on a platform without a prebuilt archive), expand **Advanced build options** in the setup wizard or run from a terminal:
 
 - **DevMap only (Cargo, no local clone required):**
   ```sh
@@ -337,7 +346,7 @@ Open **Help → Set Up Optional Tools** (or **Settings → Agents → Setup**) t
   manvi doctor
   ```
 
-Waylode resolves `devmap` and `manvi` from `WAYLODE_DEVMAP_BIN` / `WAYLODE_MANVI_BIN` (and legacy `GITPULSE_*_BIN`), saved tool configuration, `~/.local/bin`, `~/.cargo/bin`, `~/go/bin`, and `PATH`. Tool installation is separate from GitHub authentication and provider setup.
+Waylode resolves `devmap`, `dcstore`, `dcverify`, `dcgrep`, and `manvi` from `WAYLODE_DEVMAP_BIN` / `WAYLODE_MANVI_BIN` (and legacy `GITPULSE_*_BIN`), saved tool configuration, its managed `bin/` directory, `~/.local/bin`, `~/.cargo/bin`, `~/go/bin`, and `PATH`. Tool installation is separate from GitHub authentication and provider setup.
 
 A missing tool is reported as unavailable. A missing policy check is **unchecked**,
 not a successful policy verdict. See [Module integration](MODULE_INTEGRATION.md)

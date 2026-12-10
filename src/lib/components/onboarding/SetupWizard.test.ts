@@ -84,4 +84,13 @@ describe("SetupWizard dialog accessibility", () => {
     expect(source).toContain('$wizard.preset !== "all"');
     expect(source).toContain("Install DevCouncil & Manvi");
   });
+
+  it("gates compiler prerequisites and shell commands behind collapsible Advanced build options when prebuilts exist", () => {
+    expect(source).toContain("prebuilt_release");
+    expect(source).toContain('data-testid="prebuilt-ready-chip"');
+    expect(source).toContain('data-testid="setup-install-progress"');
+    expect(source).toContain('data-testid="windows-manvi-notice"');
+    expect(source).toContain('data-testid="advanced-build-options"');
+    expect(source).toContain("Advanced build options");
+  });
 });

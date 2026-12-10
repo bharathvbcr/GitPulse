@@ -7,7 +7,7 @@ import { tmpdir } from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { parseTag } from "./check-release-version.mjs";
-import { BudgetExhausted, bundleSpecs, createBudget, declaredBinaryNames, expectedInstallerNames, inspectBundleContents, inspectReleaseAssets, supplementNames } from "./check-release-assets.mjs";
+import { BudgetExhausted, bundleSpecs, createBudget, declaredBinaryNames, expectedPublishAssetNames, inspectBundleContents, inspectReleaseAssets, supplementNames } from "./check-release-assets.mjs";
 import { extractNotes } from "./release-notes.mjs";
 import { formatUsage, wantsHelp } from "./usage.mjs";
 
@@ -307,7 +307,7 @@ export function parseChecksumsManifest(text) {
  */
 export function verifyChecksumsManifest({ version, assets, manifestText }) {
   const names = supplementNames(version);
-  const expectedCovered = [...expectedInstallerNames(version), names.spdx, names.cargo].sort(compareCodePoints);
+  const expectedCovered = [...expectedPublishAssetNames(version), names.spdx, names.cargo].sort(compareCodePoints);
   const byName = new Map(assets.map(asset => [asset.name, asset.digest.toLowerCase()]));
   const parsed = parseChecksumsManifest(manifestText);
   const missing = expectedCovered.filter(name => !parsed.has(name));
@@ -891,7 +891,7 @@ export function runReleaseStage(options, run = runCommand) {
         throw new Error(`Installer ${asset.name} has invalid size (${String(asset.size)})`);
       }
     }
-    const wanted = expectedInstallerNames(version);
+    const wanted = expectedPublishAssetNames(version);
     const present = installers.map(asset => asset.name);
     const seenInstallers = new Set();
     /** @type {string[]} */

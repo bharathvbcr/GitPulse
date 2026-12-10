@@ -108,9 +108,32 @@
     Boolean($status?.devmap?.installed && $status?.manvi?.installed && analysisComplete),
   );
   const bestRung = $derived(bestInstallRung($ladder));
+  const devmapPrebuiltAvailable = $derived(
+    Boolean($status?.devmap?.ladder?.some((r) => r.rung === "prebuilt_release" && r.available)),
+  );
+  const manviPrebuiltAvailable = $derived(
+    Boolean($status?.manvi?.ladder?.some((r) => r.rung === "prebuilt_release" && r.available)),
+  );
+  const selectedPrebuiltAvailable = $derived(
+    Boolean(
+      $ladder?.rungs.some((r) => r.rung === "prebuilt_release" && r.available) ||
+        ($wizard.tool === "devmap" ? devmapPrebuiltAvailable : manviPrebuiltAvailable),
+    ),
+  );
+  const prebuiltAvailable = $derived(devmapPrebuiltAvailable || manviPrebuiltAvailable);
+  const windowsManviUnavailable = $derived(
+    isWindows && !$status?.manvi?.installed && !manviPrebuiltAvailable,
+  );
   const anyMissingInstallReady = $derived(
-    (!analysisComplete && ($status?.devmap?.install_ready ?? true)) ||
-      (!$status?.manvi?.installed && ($status?.manvi?.install_ready ?? true)),
+    (!analysisComplete && (($status?.devmap?.install_ready ?? true) || devmapPrebuiltAvailable)) ||
+      (!$status?.manvi?.installed && (($status?.manvi?.install_ready ?? true) || manviPrebuiltAvailable)),
+  );
+  const installBinaries = $derived(
+    $installing === "manvi"
+      ? ["manvi"]
+      : $installing === "devmap"
+        ? ["devmap", "dcstore", "dcverify", "dcgrep"]
+        : [],
   );
   const stepIndex = $derived(steps.findIndex((s) => s.id === $wizard.step));
   const otherTool = $derived<ExternalTool>($wizard.tool === "devmap" ? "manvi" : "devmap");
@@ -207,6 +230,124 @@
       </button>
     </div>
   </div>
+{/snippet}
+
+{#snippet preflightRequirements()}
+  {#if $preflight}
+    <ul class="space-y-2">
+      {#each $preflight.requirements as req, i (`${req.name}#${i}`)}
+        {@const remediation = PREREQ_REMEDIATION[req.name]}
+        <li class="rounded-xl border border-edge bg-background/50 px-3.5 py-2.5 text-meta">
+          <div class="flex items-start gap-2">
+            <span class="mt-0.5 font-mono font-semibold {req.satisfies ? 'text-ok' : 'text-warn'}">
+              {req.satisfies ? "✓" : "✗"}
+            </span>
+            <div class="min-w-0 flex-1 space-y-1">
+              <div class="flex flex-wrap items-center gap-x-2 gap-y-0.5 font-mono">
+                <span class="font-medium text-textPrimary">{remediation?.label ?? req.name}</span>
+                {#if req.version}<span class="text-textMuted">· {req.version}</span>{/if}
+              </div>
+              {#if req.path}
+                <div class="font-mono text-micro text-textMuted break-all opacity-80">{req.path}</div>
+              {/if}
+              {#if req.note}
+                <div class="text-textMuted leading-snug">{req.note}</div>
+              {/if}
+              {#if !req.satisfies && remediation}
+                <div class="pt-1 space-y-1">
+                  <p class="text-micro text-textSecondary">{remediation.installHint}</p>
+                  {#if remediation.command}
+                    <div class="flex items-center gap-2 rounded-lg bg-surfaceHover/50 px-2.5 py-1.5">
+                      <code class="font-mono text-micro text-textPrimary flex-1 break-all">{remediation.command}</code>
+                      <button
+                        type="button"
+                        class="gp-btn shrink-0 inline-flex items-center gap-1"
+                        data-size="sm"
+                        onclick={() => void copyQuick(`prereq:${req.name}`, remediation.command ?? "")}
+                      >
+                        <Clipboard size={10} />
+                        {copiedQuick === `prereq:${req.name}` ? "Copied" : "Copy"}
+                      </button>
+                    </div>
+                  {/if}
+                </div>
+              {/if}
+            </div>
+          </div>
+        </li>
+      {/each}
+    </ul>
+  {/if}
+{/snippet}
+
+{#snippet manualShellOptions()}
+  {#if installSpec}
+    <div class="space-y-2">
+      <div class="flex items-center justify-between gap-2">
+        <span class="font-medium text-textPrimary text-meta">
+          {#if $wizard.tool === "devmap" && $wizard.preset === "all"}
+            Terminal install (Full DevCouncil)
+          {:else}
+            Shell / terminal alternative
+          {/if}
+        </span>
+        <span class="text-micro text-textMuted">
+          {$wizard.tool === "devmap" && $wizard.preset === "all"
+            ? "Runs via Terminal / script"
+            : "Optional manual command"}
+        </span>
+      </div>
+      {#if installSpec.note}
+        <div class="gp-notice" data-tone="warn">
+          <AlertTriangle size={14} class="mt-0.5 shrink-0" style="color: var(--gp-notice-ink)" />
+          <div class="space-y-1.5 text-micro">
+            <p>{installSpec.note}</p>
+            <button type="button" class="gp-btn" data-size="sm" onclick={() => setWizardStep("source")}>
+              Go to Source step
+            </button>
+          </div>
+        </div>
+      {:else if installSpec.command}
+        <p class="font-mono text-micro text-textPrimary bg-surfaceHover/50 rounded-lg px-2.5 py-2 break-all leading-snug">
+          {installSpec.command}
+        </p>
+      {/if}
+      <div class="flex flex-wrap gap-2">
+        <button
+          type="button"
+          class="gp-btn text-meta inline-flex items-center gap-1"
+          disabled={!installSpec.runnable}
+          title={installSpec.runnable ? "Copy the install command" : "No single shell command available for this option"}
+          onclick={() => void copyInstallCommand()}
+        >
+          <Clipboard size={12} />
+          Copy command
+        </button>
+        {#if repoPath}
+          <button
+            type="button"
+            class="gp-btn text-meta inline-flex items-center gap-1"
+            disabled={!installSpec.runnable}
+            title={installSpec.runnable
+              ? installSpec.label
+              : "No single shell command available for this option"}
+            onclick={() => runInstallInTerminal()}
+          >
+            <Terminal size={12} />
+            Run in terminal
+          </button>
+        {/if}
+      </div>
+      {#if !repoPath}
+        <p class="text-meta text-textMuted" data-testid="no-repo-terminal-note">
+          The Console runs in a repository, so Run in terminal appears once one is open. Copy the command and paste it into any terminal now.
+        </p>
+      {/if}
+      {#if copyNote}
+        <p class="text-meta text-textMuted" role="status">{copyNote}</p>
+      {/if}
+    </div>
+  {/if}
 {/snippet}
 
 {#if $wizard.open}
@@ -333,10 +474,19 @@
               <div>
                 <div class="text-meta font-semibold text-textPrimary">Quick install — DevCouncil &amp; Manvi</div>
                 <p class="text-micro text-textMuted">
-                  Install the DevCouncil Analysis suite (DevMap, dcstore, dcverify, dcgrep) and Manvi in one click.
+                  {#if prebuiltAvailable}
+                    Download checksum-verified prebuilt binaries for DevCouncil (DevMap, dcstore, dcverify, dcgrep){manviPrebuiltAvailable ? " and Manvi" : ""} in one click — no Rust, Go, or C compiler required.
+                  {:else}
+                    Install the DevCouncil Analysis suite (DevMap, dcstore, dcverify, dcgrep) and Manvi in one click.
+                  {/if}
                 </p>
               </div>
               <div class="flex items-center gap-1.5">
+                {#if prebuiltAvailable}
+                  <span class="gp-chip text-micro" data-tone="ok" data-kind="label" data-testid="prebuilt-ready-chip">
+                    Prebuilt release ready
+                  </span>
+                {/if}
                 {#if $suite}
                   <span class="gp-chip text-micro" data-tone={analysisComplete ? "ok" : "warn"} data-kind="label">
                     Analysis {analysisReadyCount}/4
@@ -351,7 +501,7 @@
             </div>
 
             {#if $installing !== null}
-              <div class="space-y-1.5">
+              <div class="space-y-2" data-testid="setup-install-progress">
                 <div class="flex items-center justify-between gap-2">
                   <span class="text-meta text-textPrimary font-medium">
                     {$stackInstall.currentLabel ?? `Installing ${$installing}…`}
@@ -360,6 +510,20 @@
                     Cancel
                   </button>
                 </div>
+                {#if installBinaries.length > 0}
+                  <div class="flex flex-wrap items-center gap-1.5">
+                    {#each installBinaries as bin (bin)}
+                      {@const done = Boolean($progressLine?.includes(`installed ${bin}`))}
+                      <span
+                        class="gp-chip font-mono text-micro"
+                        data-tone={done ? "ok" : "neutral"}
+                        data-kind="label"
+                      >
+                        {bin}
+                      </span>
+                    {/each}
+                  </div>
+                {/if}
                 {#if $progressLine}
                   <p class="font-mono text-micro text-textMuted truncate">{$progressLine}</p>
                 {/if}
@@ -387,10 +551,20 @@
                     ? "Install DevCouncil & Manvi"
                     : "Install missing components"}
                 </button>
-                <button type="button" class="gp-btn text-meta" onclick={() => setWizardStep("preflight")}>
-                  Check prerequisites
-                </button>
+                {#if !prebuiltAvailable}
+                  <button type="button" class="gp-btn text-meta" onclick={() => setWizardStep("preflight")}>
+                    Check prerequisites
+                  </button>
+                {/if}
               </div>
+              {#if windowsManviUnavailable}
+                <div class="gp-notice" data-tone="warn" role="status" data-testid="windows-manvi-notice">
+                  <AlertTriangle size={14} class="mt-0.5 shrink-0" style="color: var(--gp-notice-ink)" />
+                  <p class="text-micro">
+                    Manvi does not ship a native Windows prebuilt yet. One-click install still installs the full DevCouncil analysis suite (DevMap, dcstore, dcverify, dcgrep).
+                  </p>
+                </div>
+              {/if}
               {#if $status && !anyMissingInstallReady}
                 <p class="text-warn text-micro">
                   Install Rust/Cargo or Go first in Check prerequisites, or copy a shell command in the Install step.
@@ -474,13 +648,29 @@
               </p>
             </div>
           </div>
-          <div class="rounded-xl border border-edge/65 bg-surfaceHover/30 px-3.5 py-2.5 space-y-1 text-meta text-textMuted">
-            <p>All binaries are native Go/Rust — there is no Python/uv path. Install order: PATH → prebuilt release → Cargo / Go toolchain → local checkout.</p>
-            <p>Ensure <span class="font-mono">~/.local/bin</span>, <span class="font-mono">~/.cargo/bin</span>, and <span class="font-mono">~/go/bin</span> are on your shell <span class="font-mono">PATH</span>.</p>
-            {#if bundleInstallTip($hostPlatform.os)}
-              <p>{bundleInstallTip($hostPlatform.os)}</p>
-            {/if}
-          </div>
+          {#if prebuiltAvailable}
+            <details class="rounded-xl border border-edge/65 bg-surfaceHover/30 px-3.5 py-2.5 text-meta text-textMuted" data-testid="advanced-build-options">
+              <summary class="cursor-pointer font-medium text-textSecondary">Advanced build options</summary>
+              <div class="mt-2 space-y-2">
+                <p>All binaries are native Go/Rust — there is no Python/uv path. Install order: PATH → prebuilt release → Cargo / Go toolchain → local checkout.</p>
+                <p>Prebuilt binaries install into Waylode's managed <span class="font-mono">bin/</span> directory automatically without manual <span class="font-mono">PATH</span> edits. Source builds use <span class="font-mono">~/.local/bin</span>, <span class="font-mono">~/.cargo/bin</span>, and <span class="font-mono">~/go/bin</span>.</p>
+                {#if bundleInstallTip($hostPlatform.os)}
+                  <p>{bundleInstallTip($hostPlatform.os)}</p>
+                {/if}
+                <button type="button" class="gp-btn text-meta" data-size="sm" onclick={() => setWizardStep("preflight")}>
+                  Check prerequisites
+                </button>
+              </div>
+            </details>
+          {:else}
+            <div class="rounded-xl border border-edge/65 bg-surfaceHover/30 px-3.5 py-2.5 space-y-1 text-meta text-textMuted">
+              <p>All binaries are native Go/Rust — there is no Python/uv path. Install order: PATH → prebuilt release → Cargo / Go toolchain → local checkout.</p>
+              <p>Ensure <span class="font-mono">~/.local/bin</span>, <span class="font-mono">~/.cargo/bin</span>, and <span class="font-mono">~/go/bin</span> are on your shell <span class="font-mono">PATH</span>.</p>
+              {#if bundleInstallTip($hostPlatform.os)}
+                <p>{bundleInstallTip($hostPlatform.os)}</p>
+              {/if}
+            </div>
+          {/if}
 
         {:else if $wizard.step === "source"}
           <div class="rounded-xl border border-edge bg-background/50 px-3.5 py-3 space-y-2">
@@ -515,49 +705,24 @@
         {:else if $wizard.step === "preflight"}
           {#if $preflight}
             <p class="text-meta text-textMuted leading-relaxed">{$preflight.estimate}</p>
-            <ul class="space-y-2">
-              {#each $preflight.requirements as req, i (`${req.name}#${i}`)}
-                {@const remediation = PREREQ_REMEDIATION[req.name]}
-                <li class="rounded-xl border border-edge bg-background/50 px-3.5 py-2.5 text-meta">
-                  <div class="flex items-start gap-2">
-                    <span class="mt-0.5 font-mono font-semibold {req.satisfies ? 'text-ok' : 'text-warn'}">
-                      {req.satisfies ? "✓" : "✗"}
-                    </span>
-                    <div class="min-w-0 flex-1 space-y-1">
-                      <div class="flex flex-wrap items-center gap-x-2 gap-y-0.5 font-mono">
-                        <span class="font-medium text-textPrimary">{remediation?.label ?? req.name}</span>
-                        {#if req.version}<span class="text-textMuted">· {req.version}</span>{/if}
-                      </div>
-                      {#if req.path}
-                        <div class="font-mono text-micro text-textMuted break-all opacity-80">{req.path}</div>
-                      {/if}
-                      {#if req.note}
-                        <div class="text-textMuted leading-snug">{req.note}</div>
-                      {/if}
-                      {#if !req.satisfies && remediation}
-                        <div class="pt-1 space-y-1">
-                          <p class="text-micro text-textSecondary">{remediation.installHint}</p>
-                          {#if remediation.command}
-                            <div class="flex items-center gap-2 rounded-lg bg-surfaceHover/50 px-2.5 py-1.5">
-                              <code class="font-mono text-micro text-textPrimary flex-1 break-all">{remediation.command}</code>
-                              <button
-                                type="button"
-                                class="gp-btn shrink-0 inline-flex items-center gap-1"
-                                data-size="sm"
-                                onclick={() => void copyQuick(`prereq:${req.name}`, remediation.command ?? "")}
-                              >
-                                <Clipboard size={10} />
-                                {copiedQuick === `prereq:${req.name}` ? "Copied" : "Copy"}
-                              </button>
-                            </div>
-                          {/if}
-                        </div>
-                      {/if}
-                    </div>
-                  </div>
-                </li>
-              {/each}
-            </ul>
+            {#if selectedPrebuiltAvailable}
+              <div class="gp-notice" data-tone="ok" role="status">
+                <Check size={14} class="mt-0.5 shrink-0" style="color: var(--gp-notice-ink)" />
+                <p class="text-meta">
+                  A checksum-verified prebuilt release is available for this platform — Rust, Go, and C compilers are not required.
+                </p>
+              </div>
+              <details class="rounded-xl border border-edge bg-background/50 p-3 space-y-2.5" data-testid="advanced-build-options">
+                <summary class="cursor-pointer font-medium text-textPrimary text-meta">
+                  Advanced build options (source build prerequisites)
+                </summary>
+                <div class="pt-2">
+                  {@render preflightRequirements()}
+                </div>
+              </details>
+            {:else}
+              {@render preflightRequirements()}
+            {/if}
           {:else if $loadError}
             {@render readFailure()}
           {:else}
@@ -679,71 +844,18 @@
           {/if}
 
           {#if installSpec}
-            <div class="rounded-xl border border-edge bg-background/50 p-3 space-y-2">
-              <div class="flex items-center justify-between gap-2">
-                <span class="font-medium text-textPrimary text-meta">
-                  {#if $wizard.tool === "devmap" && $wizard.preset === "all"}
-                    Terminal install (Full DevCouncil)
-                  {:else}
-                    Shell / terminal alternative
-                  {/if}
-                </span>
-                <span class="text-micro text-textMuted">
-                  {$wizard.tool === "devmap" && $wizard.preset === "all"
-                    ? "Runs via Terminal / script"
-                    : "Optional manual command"}
-                </span>
-              </div>
-              {#if installSpec.note}
-                <div class="gp-notice" data-tone="warn">
-                  <AlertTriangle size={14} class="mt-0.5 shrink-0" style="color: var(--gp-notice-ink)" />
-                  <div class="space-y-1.5 text-micro">
-                    <p>{installSpec.note}</p>
-                    <button type="button" class="gp-btn" data-size="sm" onclick={() => setWizardStep("source")}>
-                      Go to Source step
-                    </button>
-                  </div>
+            {#if selectedPrebuiltAvailable && !($wizard.tool === "devmap" && $wizard.preset === "all")}
+              <details class="rounded-xl border border-edge bg-background/50 p-3 space-y-2" data-testid="advanced-build-options">
+                <summary class="cursor-pointer font-medium text-textPrimary text-meta">Advanced build options</summary>
+                <div class="pt-2">
+                  {@render manualShellOptions()}
                 </div>
-              {:else if installSpec.command}
-                <p class="font-mono text-micro text-textPrimary bg-surfaceHover/50 rounded-lg px-2.5 py-2 break-all leading-snug">
-                  {installSpec.command}
-                </p>
-              {/if}
-              <div class="flex flex-wrap gap-2">
-                <button
-                  type="button"
-                  class="gp-btn text-meta inline-flex items-center gap-1"
-                  disabled={!installSpec.runnable}
-                  title={installSpec.runnable ? "Copy the install command" : "No single shell command available for this option"}
-                  onclick={() => void copyInstallCommand()}
-                >
-                  <Clipboard size={12} />
-                  Copy command
-                </button>
-                {#if repoPath}
-                  <button
-                    type="button"
-                    class="gp-btn text-meta inline-flex items-center gap-1"
-                    disabled={!installSpec.runnable}
-                    title={installSpec.runnable
-                      ? installSpec.label
-                      : "No single shell command available for this option"}
-                    onclick={() => runInstallInTerminal()}
-                  >
-                    <Terminal size={12} />
-                    Run in terminal
-                  </button>
-                {/if}
+              </details>
+            {:else}
+              <div class="rounded-xl border border-edge bg-background/50 p-3 space-y-2">
+                {@render manualShellOptions()}
               </div>
-              {#if !repoPath}
-                <p class="text-meta text-textMuted" data-testid="no-repo-terminal-note">
-                  The Console runs in a repository, so Run in terminal appears once one is open. Copy the command and paste it into any terminal now.
-                </p>
-              {/if}
-              {#if copyNote}
-                <p class="text-meta text-textMuted" role="status">{copyNote}</p>
-              {/if}
-            </div>
+            {/if}
           {/if}
 
         {:else if $wizard.step === "verify"}
