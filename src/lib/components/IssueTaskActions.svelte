@@ -21,6 +21,7 @@
     listAllRepositoryTasks,
     TASK_CATALOG_UNREAD_MESSAGE,
   } from "../workbench/issueTask";
+  import { requestTaskScope } from "../workbench/taskOpen";
 
   /**
    * The issue-to-task half of the Remote pane's Open issues block: report an
@@ -84,7 +85,7 @@
   }
 
   function openTasksView() {
-    repoStore.setViewSection("work", "tasks");
+    requestTaskScope($repoStore.currentPath);
   }
 
   async function reportIssue() {

@@ -4,6 +4,7 @@ import {
   chordToTauriAccelerator,
   eventMatchesBinding,
   eventMatchesChord,
+  findMigratedOverrideConflicts,
   parseChord,
   resolveKeymap,
 } from "./keymap";
@@ -96,7 +97,38 @@ describe("rebinding is judged in one place", () => {
     const second = judge("zen.toggle", "⌃J", { "dock.toggle": "⌃J" });
     expect(second).toEqual({ ok: false, reason: "already used by dock.toggle" });
     // A default chord counts too: Fleet's default is taken until Fleet moves.
-    expect(judge("zen.toggle", "⌘⇧F").ok).toBe(false);
+    expect(judge("zen.toggle", "⌘⇧L").ok).toBe(false);
+    // And Tasks's default is taken until Tasks moves.
+    expect(judge("zen.toggle", "⌘⇧T").ok).toBe(false);
+  });
+
+  it("matches header order (Work=1..Insights=5) and binds Tasks and Fleet without conflicts", () => {
+    const mac = Object.fromEntries(resolveKeymap({}, "macos").map((b) => [b.id, b.chord]));
+    expect(mac["view.work"]).toBe("⌥⌘1");
+    expect(mac["view.mavi"]).toBe("⌥⌘2");
+    expect(mac["view.code"]).toBe("⌥⌘3");
+    expect(mac["view.history"]).toBe("⌥⌘4");
+    expect(mac["view.insights"]).toBe("⌥⌘5");
+    expect(mac["surface.tasks"]).toBe("⌘⇧T");
+    expect(mac["surface.fleet"]).toBe("⌘⇧L");
+
+    const lin = Object.fromEntries(resolveKeymap({}, "linux").map((b) => [b.id, b.chord]));
+    expect(lin["view.work"]).toBe("Ctrl+Shift+1");
+    expect(lin["view.mavi"]).toBe("Ctrl+Shift+2");
+    expect(lin["view.code"]).toBe("Ctrl+Shift+3");
+    expect(lin["view.history"]).toBe("Ctrl+Shift+4");
+    expect(lin["view.insights"]).toBe("Ctrl+Shift+5");
+    expect(lin["surface.tasks"]).toBe("Ctrl+Shift+T");
+    expect(lin["surface.fleet"]).toBe("Ctrl+Shift+L");
+  });
+
+  it("detects migrated user overrides that collide with the new defaults", () => {
+    const conflicts = findMigratedOverrideConflicts({ "zen.toggle": "⌘⇧T" }, "macos");
+    expect(conflicts).toHaveLength(1);
+    expect(conflicts[0]).toMatchObject({
+      actionId: "zen.toggle",
+      reason: "already used by surface.tasks",
+    });
   });
 
   it("an action that fires while typing needs Cmd or Ctrl", () => {

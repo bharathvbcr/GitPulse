@@ -44,7 +44,7 @@
 </script>
 
 <script lang="ts">
-  import { onDestroy, tick, untrack } from "svelte";
+  import { onDestroy, onMount, tick, untrack } from "svelte";
   import { currentRepoPath, repoStore } from "../stores/repoStore";
   import { interfaceStore } from "../stores/interfaceStore";
   import { invoke } from "../ipc/invoke";
@@ -115,13 +115,22 @@
   import { keyedList } from "../ui/eachKeys";
   import HealthSection from "./health/HealthSection.svelte";
   import HealthTable from "./health/HealthTable.svelte";
-  import HostLoadSection from "./health/HostLoadSection.svelte";
   import HealthSummaryCard from "./health/HealthSummaryCard.svelte";
   import GithubAlertsSection from "./health/GithubAlertsSection.svelte";
   import AlertLinkButton from "./health/AlertLinkButton.svelte";
-  import TerminalIncidentsSection from "./health/TerminalIncidentsSection.svelte";
-  import HostReliefSection from "./health/HostReliefSection.svelte";
   import SecretsSection from "./health/SecretsSection.svelte";
+  import { HEALTH_SECTION_IDS } from "../health/sections";
+  import { hostLoadStatus, hostPressure } from "../stores/hostLoadStore";
+  import {
+    loadTerminalIncidents,
+    mergeIncident,
+    sessionLedgerStore,
+    subscribeSessionLedger,
+    watchTerminalIncidents,
+  } from "../health/terminalIncidents";
+  import type { TerminalIncident } from "../terminal/incident";
+  import { createListenerTracker } from "../dom/listenerTracker";
+  import { openHostDiagnostics } from "../fleet/fleetSection";
   import ListPreviewToggle from "./ListPreviewToggle.svelte";
   import { runManviAction } from "../terminal/manviAction";
   import { formatError } from "../ui/formatError";
@@ -406,22 +415,49 @@
    * nothing" and "never looked" identical — so this is the report plus the
    * two conditional sections.
    */
+  let hostTerminalIncidents = $state<TerminalIncident[]>([]);
+
+  let hostPressureAlert = $derived(
+    $hostPressure === "warn" ||
+      $hostPressure === "critical" ||
+      Boolean($hostLoadStatus?.governor?.refusing),
+  );
+  let hostTerminalKillsCount = $derived(
+    hostTerminalIncidents.length + ($sessionLedgerStore.reopenable_count ?? 0),
+  );
+  let hasWorkspaceDiagnosticsAlert = $derived(hostPressureAlert || hostTerminalKillsCount > 0);
+  let workspaceDiagnosticsTone = $derived<"danger" | "warn">(
+    $hostPressure === "critical" ||
+      Boolean($hostLoadStatus?.governor?.refusing) ||
+      hostTerminalIncidents.length > 0
+      ? "danger"
+      : "warn",
+  );
+
+  onMount(() => {
+    const listeners = createListenerTracker();
+    listeners.track(
+      watchTerminalIncidents((incident) => {
+        hostTerminalIncidents = mergeIncident(hostTerminalIncidents, incident);
+      }),
+    );
+    listeners.track(subscribeSessionLedger());
+    void loadTerminalIncidents()
+      .then((rows) => {
+        hostTerminalIncidents = rows;
+      })
+      .catch(() => {
+        // Non-fatal: the compact workspace alert banner only surfaces readings
+        // that could be read; full error reporting lives in Fleet -> Host Diagnostics.
+      });
+    return () => listeners.dispose();
+  });
+
   let renderedSections = $derived.by(() => {
     const ids = new Set<string>();
     if (!report) return ids;
-    ids.add("summary");
-    if (plan || fixing) ids.add("plan");
-    for (const id of [
-      "vulnerabilities",
-      "dependabot",
-      "code-scanning",
-      "secrets",
-      "issues",
-      "outdated",
-      "packages",
-      "code-graph",
-      "dead-code",
-    ]) {
+    for (const id of HEALTH_SECTION_IDS) {
+      if (id === "plan" && !plan && !fixing) continue;
       ids.add(id);
     }
     return ids;
@@ -1496,6 +1532,37 @@
   {/snippet}
 
   <PageBody>
+    {#if hasWorkspaceDiagnosticsAlert}
+      <div
+        role="status"
+        class="gp-notice items-center gap-3"
+        data-tone={workspaceDiagnosticsTone}
+        data-testid="health-host-diagnostics-banner"
+      >
+        <AlertTriangle size={14} class="shrink-0" style="color: var(--gp-notice-ink)" />
+        <div class="min-w-0 flex-1 text-meta">
+          {#if hostPressureAlert && hostTerminalKillsCount > 0}
+            Host memory pressure ({$hostPressure === "unavailable" ? "active" : $hostPressure}) and {hostTerminalKillsCount} terminal {hostTerminalKillsCount === 1 ? "incident" : "incidents"} detected on this machine.
+          {:else if hostPressureAlert}
+            Host memory pressure ({$hostPressure === "unavailable" ? "active" : $hostPressure}) is elevated on this machine.
+          {:else}
+            {hostTerminalKillsCount} terminal {hostTerminalKillsCount === 1 ? "incident" : "incidents"} recorded on this machine.
+          {/if}
+        </div>
+        <button
+          type="button"
+          class="gp-btn shrink-0"
+          data-size="sm"
+          data-testid="health-open-host-diagnostics"
+          onclick={() =>
+            openHostDiagnostics(
+              hostTerminalKillsCount > 0 && !hostPressureAlert ? "terminal-incidents" : "host-load",
+            )}
+        >
+          Open Host Diagnostics
+        </button>
+      </div>
+    {/if}
     {#if !shownReport}
       {@render githubFreshness()}
     {/if}
@@ -2035,16 +2102,6 @@
             <div class="min-w-0 flex-1">No dead-code result for this repository yet.</div>
           </div>
         {/if}
-      </HealthSection>
-
-      <TerminalIncidentsSection />
-
-      <!-- Machine-wide, not this repository's: the same readings under every
-           repository's Health. Last, because it is context for the findings
-           above rather than one of them. -->
-      <HealthSection id="host-load">
-        <HostLoadSection />
-        <HostReliefSection />
       </HealthSection>
     {:else}
       <EmptyState icon={FolderOpen} title="Open a repository to scan dependency health" />

@@ -15,9 +15,15 @@ import { derived, get, writable, type Readable } from "svelte/store";
 
 /** The view bar width at which it has room for the context content. */
 export const FOLD_MIN_WIDTH = 1600;
+/** Container width below which ViewSectionTabs collapses overflow tabs into a labeled More menu. */
+export const SECTION_OVERFLOW_MIN_WIDTH = 768;
 
 const slot = writable<HTMLElement | null>(null);
 const wide = writable(false);
+const measuredWidth = writable<number | null>(null);
+
+/** The view bar's latest measured inline width in px, or null before measurement. */
+export const viewBarWidth: Readable<number | null> = { subscribe: measuredWidth.subscribe };
 
 /** The element the view bar offers, or null when it is not on screen. */
 export const contextSlot: Readable<HTMLElement | null> = { subscribe: slot.subscribe };
@@ -36,11 +42,13 @@ export function registerContextSlot(node: HTMLElement): () => void {
     if (get(slot) !== node) return;
     slot.set(null);
     wide.set(false);
+    measuredWidth.set(null);
   };
 }
 
 /** Called by the view bar with its measured inline size. */
 export function reportViewBarWidth(width: number): void {
+  measuredWidth.set(width);
   wide.set(width >= FOLD_MIN_WIDTH);
 }
 

@@ -12,11 +12,12 @@ export type KeybindingActionId =
   | "zen.toggle"
   | "surface.fleet"
   | "surface.agents"
+  | "surface.tasks"
   | "view.work"
+  | "view.mavi"
   | "view.code"
   | "view.history"
-  | "view.insights"
-  | "view.mavi";
+  | "view.insights";
 
 export interface KeybindingSpec {
   readonly id: KeybindingActionId;
@@ -44,13 +45,14 @@ export const KEYBINDING_SPECS: readonly KeybindingSpec[] = [
   { id: "zoom.out", label: "Zoom Out", category: "Appearance", defaultMac: "⌘-", defaultOther: "Ctrl+-", allowInInput: true },
   { id: "zoom.reset", label: "Actual Size (Reset Zoom)", category: "Appearance", defaultMac: "⌘0", defaultOther: "Ctrl+0", allowInInput: true },
   { id: "zen.toggle", label: "Toggle Zen Mode", category: "Appearance", defaultMac: "⌥⇧Z", defaultOther: "Alt+Shift+Z" },
-  { id: "surface.fleet", label: "Open Fleet", category: "Views", defaultMac: "⌘⇧F", defaultOther: "Ctrl+Shift+F", feature: "surface:fleet" },
+  { id: "surface.fleet", label: "Open Fleet", category: "Views", defaultMac: "⌘⇧L", defaultOther: "Ctrl+Shift+L", feature: "surface:fleet" },
   { id: "surface.agents", label: "Open Agents", category: "Views", defaultMac: "⌘⇧A", defaultOther: "Ctrl+Shift+A", feature: "surface:agents" },
-  { id: "view.work", label: "Open Work", category: "Views", defaultMac: "F10", defaultOther: "F10", feature: "view:work", nativeMenuId: "tab-work" },
-  { id: "view.code", label: "Open Code", category: "Views", defaultMac: "⌥⌘1", defaultOther: "Ctrl+Shift+1", feature: "view:code", nativeMenuId: "tab-code" },
-  { id: "view.history", label: "Open History", category: "Views", defaultMac: "⌥⌘2", defaultOther: "Ctrl+Shift+2", feature: "view:history", nativeMenuId: "tab-history" },
-  { id: "view.insights", label: "Open Insights", category: "Views", defaultMac: "⌥⌘3", defaultOther: "Ctrl+Shift+3", feature: "view:insights", nativeMenuId: "tab-insights" },
-  { id: "view.mavi", label: "Open Mavi", category: "Views", defaultMac: "⌥⌘4", defaultOther: "Ctrl+Shift+4", feature: "view:mavi", nativeMenuId: "tab-mavi" },
+  { id: "surface.tasks", label: "Open Tasks", category: "Views", defaultMac: "⌘⇧T", defaultOther: "Ctrl+Shift+T", feature: "surface:tasks" },
+  { id: "view.work", label: "Open Work", category: "Views", defaultMac: "⌥⌘1", defaultOther: "Ctrl+Shift+1", feature: "view:work", nativeMenuId: "tab-work" },
+  { id: "view.mavi", label: "Open Mavi", category: "Views", defaultMac: "⌥⌘2", defaultOther: "Ctrl+Shift+2", feature: "view:mavi", nativeMenuId: "tab-mavi" },
+  { id: "view.code", label: "Open Code", category: "Views", defaultMac: "⌥⌘3", defaultOther: "Ctrl+Shift+3", feature: "view:code", nativeMenuId: "tab-code" },
+  { id: "view.history", label: "Open History", category: "Views", defaultMac: "⌥⌘4", defaultOther: "Ctrl+Shift+4", feature: "view:history", nativeMenuId: "tab-history" },
+  { id: "view.insights", label: "Open Insights", category: "Views", defaultMac: "⌥⌘5", defaultOther: "Ctrl+Shift+5", feature: "view:insights", nativeMenuId: "tab-insights" },
 ];
 
 export interface ParsedChord {
@@ -392,4 +394,19 @@ export function resolveKeymap(
       overridden: Boolean(parsed),
     };
   });
+}
+
+/**
+ * Returns saved custom overrides in `keymapOverrides` that now conflict with a
+ * default or another binding after a default-shortcut migration. Overrides are
+ * preserved in storage; callers use this to display a one-time notice.
+ */
+export function findMigratedOverrideConflicts(
+  overrides: Readonly<Record<string, string>>,
+  os: HostOS,
+): RejectedKeybinding[] {
+  const { rejected } = acceptedKeymapOverrides(overrides, os);
+  return rejected.filter(
+    (entry) => entry.reason.startsWith("already used by ") || entry.reason.startsWith("reserved for "),
+  );
 }

@@ -43,11 +43,14 @@ describe("ViewTabBar has no menu left to dismiss", () => {
     expect(source).toContain('inside: "[data-view-group], [data-view-flyout]"');
   });
 
-  it("opens nothing on click but a view or a section", () => {
+  it("opens nothing on mouse click but a view or a section, while exposing keyboard and touch flyouts", () => {
     expect(source).not.toContain('role="menu"');
     expect(source).not.toContain('role="menuitem"');
-    // A view pill's click navigates; only hover opens the flyout.
-    expect(source).toContain("onclick={() => selectTab(item.id)}");
+    // A view pill's click navigates (touch taps on inactive views open the section flyout).
+    expect(source).toContain("onclick={(event) => onViewClick(event, item, active, hasSections)}");
+    expect(source).toContain('event.key === "ArrowDown"');
+    expect(source).toContain('event.key === "Escape"');
+    expect(source).toContain('lastPointerType === "touch"');
     expect(source).not.toMatch(/onclick=\{\(\) => \(?flyoutView =/);
   });
 

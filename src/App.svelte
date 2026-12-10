@@ -16,7 +16,7 @@
   import { themeStore } from "./lib/stores/themeStore";
   import { filterStore } from "./lib/stores/filterStore";
   import { interfaceStore } from "./lib/stores/interfaceStore";
-  import { eventMatchesBinding, resolveKeymap } from "./lib/keyboard/keymap";
+  import { eventMatchesBinding, findMigratedOverrideConflicts, resolveKeymap } from "./lib/keyboard/keymap";
   import { hostPlatform } from "./lib/stores/platformStore";
   import { toastStore } from "./lib/stores/toastStore";
   import { watchIncidents } from "./lib/terminal/incidentWatch";
@@ -699,6 +699,25 @@
 
   onMount(() => {
     applyPlatformClass();
+    // Preserve existing user overrides when default shortcuts migrate; show a
+    // one-time notice if any saved custom binding now conflicts with a default.
+    try {
+      const MIGRATION_NOTICE_KEY = "gitpulse_keymap_migration_notice_v1";
+      if (typeof localStorage !== "undefined" && !localStorage.getItem(MIGRATION_NOTICE_KEY)) {
+        const conflicts = findMigratedOverrideConflicts(
+          get(interfaceStore).keymapOverrides,
+          get(hostPlatform).os,
+        );
+        if (conflicts.length > 0) {
+          localStorage.setItem(MIGRATION_NOTICE_KEY, "1");
+          toastStore.warning(
+            `${conflicts.length} custom shortcut${conflicts.length === 1 ? "" : "s"} conflict with updated defaults. Open Keyboard Shortcuts to review.`,
+          );
+        }
+      }
+    } catch {
+      // Ignore restricted storage in synthetic hosts.
+    }
     // HMR/unmount can tear the component down while the async subscription
     // chain is still awaiting; listeners tracked after dispose unlisten
     // immediately instead of leaking past the component.
@@ -1120,6 +1139,10 @@
           case "surface.agents":
             e.preventDefault();
             interfaceStore.setAgentsOpen(true);
+            return;
+          case "surface.tasks":
+            e.preventDefault();
+            interfaceStore.setTasksOpen(true);
             return;
           case "view.work":
           case "view.code":

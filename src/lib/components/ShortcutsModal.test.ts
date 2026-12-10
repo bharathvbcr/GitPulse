@@ -20,12 +20,16 @@ describe("ShortcutsModal", () => {
     expect(body).toContain("Open Command Palette");
   });
 
-  it("documents the same Open, Clone, and Work accelerators the native menu binds", () => {
+  it("documents the same Open, Clone, Work, Fleet, and Tasks accelerators the native menu binds", () => {
     const { body } = render(ShortcutsModal, { props: { isOpen: true } });
     expect(body).toContain("Open Repository…");
     expect(body).toContain("Clone repository…");
     expect(body).toContain("Open Work");
-    expect(body).toContain("F10");
+    expect(body).toContain("Ctrl+Shift+1");
+    expect(body).toContain("Open Fleet");
+    expect(body).toContain("Ctrl+Shift+L");
+    expect(body).toContain("Open Tasks");
+    expect(body).toContain("Ctrl+Shift+T");
     // Native File menu binds CmdOrCtrl+O and CmdOrCtrl+Shift+O; the sheet
     // used to list only ⌘T, so asking for help hid the chords the menu uses.
     expect(body).toContain("O");

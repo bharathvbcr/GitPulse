@@ -12,21 +12,14 @@ const REOPEN_REPO_TAB_ACCEL: &str = "CmdOrCtrl+Shift+Y";
 const NEXT_REPO_TAB_ACCEL: &str = "Ctrl+Tab";
 const PREV_REPO_TAB_ACCEL: &str = "Ctrl+Shift+Tab";
 
-/// The Work view's accelerator (the other views take `VIEW_TAB_BINDINGS_*`).
-const WORK_ACCEL: &str = "F10";
-
 /// App-menu Settings accelerator. The comma is the platform-standard ⌘, binding.
 const SETTINGS_ACCEL: &str = "CmdOrCtrl+,";
 
 /// Fleet accelerator.
 ///
-/// Deliberately NOT Shift+F10, which it used to be. Shift+F10 is the platform
-/// key for "open the context menu", and `CommitRow` and `FileTreePanel` both
-/// implement it as exactly that — a native menu accelerator is consumed before
-/// the webview sees the keystroke, so binding Fleet to it took the only
-/// keyboard route to those context menus away. ⌘⇧F is free and sits beside
-/// ⌘F (Search Commits) rather than on top of a reserved chord.
-const FLEET_ACCEL: &str = "CmdOrCtrl+Shift+F";
+/// Deliberately NOT Shift+F10, which is the platform context-menu key.
+/// Moved to CmdOrCtrl+Shift+L so CmdOrCtrl+Shift+F remains free for global search.
+const FLEET_ACCEL: &str = "CmdOrCtrl+Shift+L";
 
 /// Agents accelerator. ⌘⇧A is free: the webview shortcut table does not
 /// claim it, and it sits beside Fleet rather than on a reserved chord.
@@ -49,26 +42,27 @@ const REPO_TAB_BINDINGS: &[(&str, &str, &str)] = &[
 ];
 const _: () = assert!(REPO_TAB_BINDINGS.len() == 9);
 
-/// View-menu digit shortcuts on macOS: ⌥⌘1–4. Never ⌘⇧3, ⌘⇧4 or ⌘⇧5, which
-/// are the system screenshot shortcuts, and never plain ⌥1–3, which are the
-/// section chords the webview owns.
+/// View-menu digit shortcuts on macOS: ⌥⌘1–5, matching VIEW_REGISTRY header order.
+/// Never ⌘⇧3, ⌘⇧4 or ⌘⇧5, which are the system screenshot shortcuts, and never
+/// plain ⌥1–5, which are the section chords the webview owns.
 const VIEW_TAB_BINDINGS_MACOS: &[(&str, &str, &str)] = &[
-    (actions::TAB_CODE, "Code", "CmdOrCtrl+Alt+1"),
-    (actions::TAB_HISTORY, "History", "CmdOrCtrl+Alt+2"),
-    (actions::TAB_INSIGHTS, "Insights", "CmdOrCtrl+Alt+3"),
-    (actions::TAB_MAVI, "Mavi", "CmdOrCtrl+Alt+4"),
+    (actions::TAB_WORK, "Work", "CmdOrCtrl+Alt+1"),
+    (actions::TAB_MAVI, "Mavi", "CmdOrCtrl+Alt+2"),
+    (actions::TAB_CODE, "Code", "CmdOrCtrl+Alt+3"),
+    (actions::TAB_HISTORY, "History", "CmdOrCtrl+Alt+4"),
+    (actions::TAB_INSIGHTS, "Insights", "CmdOrCtrl+Alt+5"),
 ];
 
-/// View-menu digit shortcuts on Windows and Linux: Ctrl+Shift+1–4. Not
-/// Ctrl+Alt+digit, which is AltGr on many keyboard layouts and so types a
-/// character instead of reaching the menu; not Alt+digit, which the webview
-/// owns for sections. Ctrl+Shift is also the off-macOS convention the
-/// terminal's own find and text-size chords use.
+/// View-menu digit shortcuts on Windows and Linux: Ctrl+Shift+1–5, matching
+/// VIEW_REGISTRY header order. Not Ctrl+Alt+digit, which is AltGr on many
+/// keyboard layouts and so types a character instead of reaching the menu; not
+/// Alt+digit, which the webview owns for sections.
 const VIEW_TAB_BINDINGS_OTHER: &[(&str, &str, &str)] = &[
-    (actions::TAB_CODE, "Code", "Ctrl+Shift+1"),
-    (actions::TAB_HISTORY, "History", "Ctrl+Shift+2"),
-    (actions::TAB_INSIGHTS, "Insights", "Ctrl+Shift+3"),
-    (actions::TAB_MAVI, "Mavi", "Ctrl+Shift+4"),
+    (actions::TAB_WORK, "Work", "Ctrl+Shift+1"),
+    (actions::TAB_MAVI, "Mavi", "Ctrl+Shift+2"),
+    (actions::TAB_CODE, "Code", "Ctrl+Shift+3"),
+    (actions::TAB_HISTORY, "History", "Ctrl+Shift+4"),
+    (actions::TAB_INSIGHTS, "Insights", "Ctrl+Shift+5"),
 ];
 
 /// Nine digits are available; consolidation frees them as views merge, and
@@ -91,9 +85,6 @@ fn view_tab_bindings() -> &'static [(&'static str, &'static str, &'static str)] 
 /// The accelerator a menu item is built with, for the items a person can
 /// rebind (the view tabs); `None` for every other item.
 fn default_accelerator(id: &str) -> Option<&'static str> {
-    if id == actions::TAB_WORK {
-        return Some(WORK_ACCEL);
-    }
     view_tab_bindings()
         .iter()
         .find(|(tab, _, _)| *tab == id)
@@ -349,12 +340,6 @@ pub fn build_native_menu<R: Runtime>(
         .map(|(id, title, accel)| item(app, id, title, Some(accel)))
         .collect::<tauri::Result<_>>()?;
 
-    let work_item = item(
-        app,
-        actions::TAB_WORK,
-        "Work",
-        default_accelerator(actions::TAB_WORK),
-    )?;
     let sep_one = PredefinedMenuItem::separator(app)?;
     let fleet_item = item(app, actions::FLEET, "Fleet", Some(FLEET_ACCEL))?;
     let agents_item = item(app, actions::AGENTS, "Agents", Some(AGENTS_ACCEL))?;
@@ -376,7 +361,7 @@ pub fn build_native_menu<R: Runtime>(
         app,
         actions::TOGGLE_THEME,
         "Toggle Dark / Light",
-        Some("CmdOrCtrl+Shift+T"),
+        None,
     )?;
     let sep_four = PredefinedMenuItem::separator(app)?;
     let fullscreen = PredefinedMenuItem::fullscreen(app, None)?;
@@ -389,11 +374,6 @@ pub fn build_native_menu<R: Runtime>(
     for entry in &view_tab_items {
         view_items.push(entry);
     }
-    // Work is the projection of everything else — tasks, worktrees, pull
-    // requests, runs and verdicts on one screen. It takes F10 rather than a
-    // digit: the digits are spoken for, and renumbering them to make room
-    // would break muscle memory for the sake of ordering.
-    view_items.push(&work_item);
     view_items.push(&sep_one);
     // Neither Fleet nor the terminal is a repository view. Fleet shows every
     // open repository at once; the terminal is a dock beneath whichever view
@@ -656,7 +636,7 @@ mod tests {
         }
         assert_eq!(
             accelerator_to_apply(actions::TAB_WORK, &overrides),
-            Some("F10")
+            default_accelerator(actions::TAB_WORK)
         );
 
         overrides.insert(actions::TAB_CODE.to_string(), "Ctrl+Alt+J".to_string());
@@ -929,8 +909,8 @@ mod tests {
                 .collect();
             let expected: Vec<String> = (1..=table.len()).map(|digit| digit.to_string()).collect();
             assert_eq!(digits, expected, "macos: {macos}");
-            assert_eq!(table[0].0, actions::TAB_CODE);
-            assert_eq!(table[1].0, actions::TAB_HISTORY);
+            assert_eq!(table[0].0, actions::TAB_WORK);
+            assert_eq!(table[1].0, actions::TAB_MAVI);
             // Retired views must not linger in the binding list: a menu item
             // for a view the frontend cannot resolve is inert, and looks like a
             // bug in the app rather than a stale table here.
