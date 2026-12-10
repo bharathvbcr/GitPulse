@@ -22,6 +22,10 @@
       {
         "command": "waylode-hook peer-inbox",
         "timeout": 5
+      },
+      {
+        "command": "waylode-hook notify tool_finished",
+        "timeout": 5
       }
     ]
   }

@@ -12640,4 +12640,42 @@ mod tests {
         assert!(!cursor_ide.ungated);
         assert_eq!(cursor_ide.gating_label.as_deref(), Some("hook_gated"));
     }
+
+    #[test]
+    fn filter_live_lanes_with_peers_keeps_post_ttl_codex_cursor_and_manvi_lanes_alive_via_sid_live()
+    {
+        let wt_dir = tempfile::tempdir().unwrap();
+        let wt_path = wt_dir.path().to_string_lossy().into_owned();
+        let now_ms = 1_000_000u64;
+        let expired_at = now_ms - 10_000;
+        let make_lane = |agent_id: &str, sid: &str| AgentLaneClaim {
+            agent_id: agent_id.to_string(),
+            branch: "feat/test".to_string(),
+            worktree_path: Some(wt_path.clone()),
+            sparse_cone: Vec::new(),
+            claimed_files: vec!["src/lib.rs".to_string()],
+            claimed_symbols: Vec::new(),
+            updated_at_ms: expired_at,
+            expires_at_ms: Some(expired_at),
+            owner_pid: None,
+            owner_proc_start_ns: None,
+            owner_proc_identity: None,
+            session_id: Some(sid.to_string()),
+        };
+        let lanes = vec![
+            make_lane("codex-lane", "codex-sid-1"),
+            make_lane("cursor-lane", "cursor-sid-1"),
+            make_lane("manvi-lane", "manvi-sid-1"),
+            make_lane("dead-lane", "codex-sid-gone"),
+        ];
+        let live_sids: HashSet<String> = ["codex-sid-1", "cursor-sid-1", "manvi-sid-1"]
+            .into_iter()
+            .map(str::to_string)
+            .collect();
+        let filtered = filter_live_lanes_with_peers(lanes, &[], now_ms, &move |_| {
+            (live_sids.clone(), HashSet::new())
+        });
+        let kept: Vec<&str> = filtered.iter().map(|l| l.agent_id.as_str()).collect();
+        assert_eq!(kept, vec!["codex-lane", "cursor-lane", "manvi-lane"]);
+    }
 }
