@@ -336,6 +336,38 @@ describe("repoStore LRU session retention and idle shedding", () => {
     expect(store.commitDraft.read(activeId)).toBe("wip commit message");
   });
 
+  it("deep shed keeps the payload of a session held by an in-flight Git mutation", async () => {
+    let releaseCommit: () => void = () => {};
+    let markCommitStarted: () => void = () => {};
+    const commitStarted = new Promise<void>((resolve) => {
+      markCommitStarted = resolve;
+    });
+    const { invoke } = makeInvoke({
+      cmd_commit: () =>
+        new Promise<null>((resolve) => {
+          markCommitStarted();
+          releaseCommit = () => resolve(null);
+        }),
+    });
+    const store = createRepoStore(makeDeps(invoke, 4));
+
+    await store.openRepo("/work/repo-a");
+    expect(store.retainedSessions()).toBe(1);
+
+    const pendingCommit = store.commit("wip");
+    await commitStarted;
+
+    expect(store.shedAllPayloads()).toBe(0);
+    expect(store.retainedSessions()).toBe(1);
+    expect(get(store).statuses.length).toBeGreaterThan(0);
+
+    releaseCommit();
+    await pendingCommit;
+
+    expect(store.shedAllPayloads()).toBe(1);
+    expect(store.retainedSessions()).toBe(0);
+  });
+
   it("ignores non-finite session cache limits and clamps values below 1 to 1", async () => {
     const { invoke } = makeInvoke();
     const store = createRepoStore(makeDeps(invoke, 4));

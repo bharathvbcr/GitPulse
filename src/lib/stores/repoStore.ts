@@ -940,13 +940,19 @@ export function createRepoStore(deps: RepoStoreDeps = {}) {
      * Clears heavy payloads (`selectedDiff`, `statuses`, `branches`, `tags`,
      * `stashEntries`) across every open session — including the active tab —
      * during deep idle shedding while preserving lightweight UI and selection
-     * state so waking reloads cleanly.
+     * state so waking reloads cleanly. A session whose path is held by an
+     * in-flight Git mutation keeps its payload, so the mutation's own refresh
+     * is not raced by a shed (and a later rehydrate) mid-operation.
      */
     shedAllPayloads: (): number => {
-      viewNav.supersedeDiffSelection();
+      const active = activeSession();
+      if (!active || !mutationRunner.holdsPath(active.path)) {
+        viewNav.supersedeDiffSelection();
+      }
       let shed = 0;
       for (const [id, session] of Object.entries(internal.sessions)) {
         if (!hasSessionPayload(session)) continue;
+        if (mutationRunner.holdsPath(session.path)) continue;
         hydration.cancelStatus(id);
         sessionBook.hydratedAt.delete(id);
         sessionBook.statsDrained.delete(id);
