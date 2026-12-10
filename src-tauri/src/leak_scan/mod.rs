@@ -17,6 +17,7 @@
 //! non-ignored file on disk, the Health panel's Secrets scan) are the places
 //! that run git.
 
+pub mod history;
 pub mod range;
 pub mod staged;
 pub mod worktree;

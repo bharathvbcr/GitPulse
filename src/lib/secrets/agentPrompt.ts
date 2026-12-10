@@ -1,4 +1,5 @@
 import { AGENT_CONTEXT_CLIP_NOTE, boundAgentPrompt, safeBlock, safeText } from "../terminal/agentPromptText";
+import { plural } from "../format";
 import { LOCATION_COPY, capNote, engineLabel, groupSizes, verdict } from "./summary";
 import type { SecretsReport } from "./types";
 import type { EnvParityReport } from "./envParityTypes";
@@ -30,6 +31,17 @@ export function formatEnvParitySnapshot(envParity: EnvParityReport): string {
   return lines.join("\n");
 }
 
+function describeScanScope(report: SecretsReport): string {
+  const parts = ["working tree (tracked and non-ignored files)"];
+  if (report.ignored_scanned) {
+    parts.push("non-bulk ignored files");
+  }
+  if (report.history_scanned) {
+    parts.push(`commit history (${plural(report.commits_scanned, "commit")} scanned)`);
+  }
+  return parts.join(" + ");
+}
+
 /**
  * The scan Health is showing, as plain lines for an agent prompt.
  *
@@ -50,6 +62,7 @@ export function formatSecretsScanSnapshot(report: SecretsReport): string {
     `Verdict: ${safeText(headline.title)}`,
     ...(headline.detail ? [safeText(headline.detail)] : []),
     `Completeness: ${safeText(report.completeness)}`,
+    `Scope: ${safeText(describeScanScope(report))}`,
     ...(report.engine ? [`Engine: ${safeText(engineLabel(report))}`] : []),
   ];
   const cap = capNote(report);

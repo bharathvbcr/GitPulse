@@ -36,15 +36,36 @@
    */
   const inflightScans = createScanJoin<SecretsReport>();
 
-  // A click on Rescan also asks Kingfisher for a second opinion, which is a
-  // different request from the automatic in-process scan, so it is joined
-  // under its own key: a click must not attach itself to an automatic scan
-  // that never starts Kingfisher.
-  const SECOND_OPINION_KEY = "\0second-opinion";
+  // Scans with different scopes (second opinion, commit history, ignored files)
+  // are distinct requests and must not coalesce into the automatic working-tree
+  // scan or into each other. The automatic scan stays keyed by `repoPath`.
+  function scanKey(
+    repoPath: string,
+    secondOpinion: boolean,
+    includeHistory: boolean,
+    includeIgnored: boolean,
+  ): string {
+    if (!secondOpinion && !includeHistory && !includeIgnored) return repoPath;
+    return `${repoPath}\0${secondOpinion ? "so" : ""}:${includeHistory ? "hist" : ""}:${includeIgnored ? "ign" : ""}`;
+  }
 
-  function scanRepository(repoPath: string, secondOpinion: boolean): Promise<SecretsReport> {
-    return inflightScans.run(secondOpinion ? repoPath + SECOND_OPINION_KEY : repoPath, () =>
-      invoke<unknown>("cmd_scan_secrets", secondOpinion ? { repoPath, secondOpinion: true } : { repoPath }).then((payload) => {
+  function scanRepository(
+    repoPath: string,
+    secondOpinion: boolean,
+    includeHistory: boolean,
+    includeIgnored: boolean,
+  ): Promise<SecretsReport> {
+    const args: {
+      repoPath: string;
+      secondOpinion?: boolean;
+      includeHistory?: boolean;
+      includeIgnored?: boolean;
+    } = { repoPath };
+    if (secondOpinion) args.secondOpinion = true;
+    if (includeHistory) args.includeHistory = true;
+    if (includeIgnored) args.includeIgnored = true;
+    return inflightScans.run(scanKey(repoPath, secondOpinion, includeHistory, includeIgnored), () =>
+      invoke<unknown>("cmd_scan_secrets", args).then((payload) => {
         const next = parseSecretsReport(payload);
         if (shouldCache(secretsCache.get(repoPath), next)) secretsCache.set(repoPath, next);
         return next;
@@ -164,6 +185,8 @@
   let envLoading = $state(false);
   let envError = $state<string | null>(null);
   let inspectedEnvKey = $state<string | null>(null);
+  let includeHistory = $state(false);
+  let includeIgnored = $state(false);
   let nowMs = $state(Date.now());
   let failureCopied = $state(false);
   let copiedTimer: ReturnType<typeof setTimeout> | undefined;
@@ -232,8 +255,16 @@
     pending = false;
   }
 
-  /** `secondOpinion` is true only for a click: an automatic scan never starts Kingfisher. */
-  async function scan(path?: string, secondOpinion = false) {
+  /**
+   * `secondOpinion`, `history`, and `ignored` are enabled only by explicit user
+   * selection on Rescan: an automatic scan runs only the fast working-tree scan.
+   */
+  async function scan(
+    path?: string,
+    secondOpinion = false,
+    history = false,
+    ignored = false,
+  ) {
     const repoPath = path ?? $repoStore.currentPath;
     if (!repoPath) return;
     if (secondOpinion) void scanEnvParity(repoPath);
@@ -246,7 +277,7 @@
     held = null;
     const failureKey = `secrets:${repoPath}`;
     try {
-      const next = await scanRepository(repoPath, secondOpinion);
+      const next = await scanRepository(repoPath, secondOpinion, history, ignored);
       if (!next.ok) recordFailure(scanFailureCopy(next));
       // Per repository, not per pane: it must be recorded even when this pane
       // was left before the scan returned. A scan a newer one replaced is
@@ -278,6 +309,8 @@
     const path = currentPath;
     filter = "all";
     expanded = false;
+    includeHistory = false;
+    includeIgnored = false;
     if (!path) {
       report = null;
       errorMsg = null;
@@ -494,12 +527,36 @@
           Fix with agent
         </button>
       {/if}
+      <label
+        class="inline-flex items-center gap-1 text-meta text-textMuted cursor-pointer select-none"
+        title="Also scan local Git commit history (HEAD, branches, tags) on Rescan"
+      >
+        <input
+          type="checkbox"
+          bind:checked={includeHistory}
+          disabled={loading || !$repoStore.currentPath}
+          data-testid="secrets-opt-history"
+        />
+        <span>History</span>
+      </label>
+      <label
+        class="inline-flex items-center gap-1 text-meta text-textMuted cursor-pointer select-none"
+        title="Also scan non-bulk gitignored files (such as .env) on Rescan, skipping node_modules, target, and tmp"
+      >
+        <input
+          type="checkbox"
+          bind:checked={includeIgnored}
+          disabled={loading || !$repoStore.currentPath}
+          data-testid="secrets-opt-ignored"
+        />
+        <span>Ignored files</span>
+      </label>
       <button
         type="button"
         class="gp-btn"
         data-size="sm"
-        onclick={() => scan(undefined, true)}
-        title="Rescan the working tree, then ask Kingfisher (when installed) for a second opinion"
+        onclick={() => scan(undefined, true, includeHistory, includeIgnored)}
+        title="Rescan the working tree (plus any selected History or Ignored files scope), then ask Kingfisher (when installed) for a second opinion"
         disabled={loading || !$repoStore.currentPath}
         aria-label="Rescan secrets"
       >
@@ -639,7 +696,7 @@
             </td>
             <td class="px-3 py-1.5 text-textMuted capitalize">{finding.confidence || "—"}</td>
             <td class="px-2 py-1.5 text-right">
-              {#if finding.location !== "outside"}
+              {#if finding.location !== "outside" && finding.location !== "history"}
                 <button
                   type="button"
                   class="gp-icon-btn"
