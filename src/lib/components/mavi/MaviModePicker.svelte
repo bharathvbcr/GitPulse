@@ -19,6 +19,12 @@
     Sparkles,
   } from "@lucide/svelte";
   import { MAVI_MODES, MAVI_SSH_MODE_NOTE, maviModesFor, type MaviModeId } from "../../mavi/client";
+  import { deriveGovernanceSummary, harnessStore } from "../../stores/harnessStore";
+  import {
+    harnessPermissionMode,
+    harnessPermissionSummary,
+    harnessPosturePresentation,
+  } from "../../harness/availability";
   import { portal } from "../../dom/portal";
   import { LAYERS } from "../../ui/layers";
   import { popupEnter } from "../../ui/headerMotion";
@@ -36,6 +42,7 @@
 
   let {
     mode,
+    open = $bindable(false),
     disabled = false,
     busy = false,
     place = "below",
@@ -45,6 +52,7 @@
     onSelect,
   }: {
     mode: MaviModeId;
+    open?: boolean;
     disabled?: boolean;
     busy?: boolean;
     place?: "above" | "below";
@@ -57,7 +65,6 @@
 
   const uid = $props.id();
 
-  let open = $state(false);
   let triggerEl: HTMLButtonElement | undefined = $state();
   let confirmingBypass = $state(false);
   let bypassAck = $state(false);
@@ -68,6 +75,10 @@
   let modes = $derived(maviModesFor(remote));
   let ModeIcon = $derived(MODE_ICONS[modeInfo.id]);
   let isBusy = $derived(busy || submitting);
+  let harness = $derived($harnessStore.harness);
+  let permissionMode = $derived(harnessPermissionMode(harness));
+  let posture = $derived(harnessPosturePresentation(harness?.posture));
+  let governance = $derived(deriveGovernanceSummary($harnessStore));
 
   let popoverOptions: PopoverOptions = $derived({
     anchor: { kind: "element", element: triggerEl, gap: 6, place, align: "start" },
@@ -258,6 +269,44 @@
           {#if remote}
             <p class="px-2 pt-1 pb-0.5 text-micro text-textMuted leading-snug" data-testid="mavi-mode-remote-note">{MAVI_SSH_MODE_NOTE}</p>
           {/if}
+          <span class="gp-menu-sep my-1" role="separator"></span>
+          <div class="px-2 py-1.5 flex flex-col gap-1" data-testid="mavi-mode-policy-footer">
+            <div class="flex items-center justify-between gap-2">
+              <span class="gp-label">Manvi policy gate</span>
+              {#if posture}
+                <span class="gp-chip font-mono" data-kind="label" data-tone={posture.tone}>{posture.badge}</span>
+              {:else if permissionMode === "blocked"}
+                <span class="gp-chip font-mono" data-kind="label" data-tone="danger">Blocked</span>
+              {:else if permissionMode === "unguarded"}
+                <span class="gp-chip font-mono" data-kind="label" data-tone="warn">Not installed</span>
+              {:else}
+                <span class="gp-chip font-mono" data-kind="label" data-tone="unknown">Not checked</span>
+              {/if}
+            </div>
+            <p class="text-micro text-textMuted leading-snug">
+              {#if posture}
+                {posture.description}
+              {:else}
+                {harnessPermissionSummary(harness)}
+              {/if}
+            </p>
+            <div class="flex flex-wrap items-center gap-1.5 text-micro">
+              <span class={governance.activeGrantCount > 0 ? "font-medium text-warn" : "text-textMuted"}>
+                {governance.activeGrantCount > 0
+                  ? `${governance.activeGrantCount} active ${governance.activeGrantCount === 1 ? "grant" : "grants"}`
+                  : "No active grants"}
+              </span>
+              {#if governance.degradedChecks.length > 0}
+                <span class="text-warn">· Degraded: {governance.degradedChecks.join(", ")}</span>
+              {/if}
+              {#if governance.refusedLedgerError}
+                <span class="text-warn">· Grant ledger has refused entries</span>
+              {/if}
+            </div>
+            <p class="text-micro text-textMuted leading-snug opacity-85">
+              Thread mode controls agent prompts; Manvi policy gates apply independently.
+            </p>
+          </div>
         </div>
       {/if}
     </div>

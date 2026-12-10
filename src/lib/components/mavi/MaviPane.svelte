@@ -32,11 +32,15 @@
     Play,
     RotateCcw,
     Server,
+    ShieldAlert,
     Sparkles,
     Square,
     SquareTerminal,
     X,
   } from "@lucide/svelte";
+  import { deriveGovernanceSummary, harnessStore } from "../../stores/harnessStore";
+  import { manviFocusHint } from "../../ui/manviFocus";
+  import { openManviFocus } from "../../ui/openManviFocus";
   import { bringBackToMavi, canContinueInTerminal, continueInTerminal, openShellHere, terminalHolding } from "../../mavi/handoff";
   import { focusTerminalSession } from "../../terminal/sessionFocus";
   import { terminalDropZones } from "../../terminal/dropZoneRegistry";
@@ -117,6 +121,12 @@
   let resumeError = $state<string | null>(null);
   let resuming = $state(false);
   let pendingHandoff = $state<{ agent: "claude" | "agy"; model: string | null } | null>(null);
+  let governance = $derived(deriveGovernanceSummary($harnessStore));
+  let governanceTitle = $derived(
+    `Manvi policy: ${governance.summary}\n${
+      $currentRepoPath ? manviFocusHint("activity") : "Open a repository to see its policy activity."
+    }`,
+  );
 
   let paneEl: HTMLElement | undefined = $state();
   let newThreadRef: ReturnType<typeof MaviNewThread> | undefined = $state();
@@ -657,6 +667,32 @@
         <div class="flex-1 text-xs font-medium text-textPrimary">Mavi</div>
       {/if}
       <div class="flex items-center gap-1.5 shrink-0">
+        {#if governance.hasWarning}
+          <button
+            type="button"
+            class="gp-chip shrink-0 gap-1 enabled:cursor-pointer disabled:cursor-default"
+            data-tone={governance.tone === "danger" ? "danger" : "warn"}
+            data-testid="mavi-governance-indicator"
+            disabled={!$currentRepoPath}
+            title={governanceTitle}
+            aria-label={`Manvi policy warning: ${governance.summary}`}
+            onclick={() => { if ($currentRepoPath) openManviFocus("activity"); }}
+          >
+            <ShieldAlert size={11} class="shrink-0" aria-hidden="true" />
+            {#if governance.postureBadge}
+              <span class="font-mono text-micro font-semibold">{governance.postureBadge}</span>
+            {/if}
+            {#if governance.activeGrantCount > 0}
+              <span class="font-mono text-micro">{governance.activeGrantCount} {governance.activeGrantCount === 1 ? "grant" : "grants"}</span>
+            {/if}
+            {#if governance.degradedChecks.length > 0}
+              <span class="font-mono text-micro">{governance.degradedChecks.length} degraded</span>
+            {/if}
+            {#if governance.refusedLedgerError}
+              <span class="font-mono text-micro">Refused ledger</span>
+            {/if}
+          </button>
+        {/if}
         {#if focused && !changesOpen && record && !showNew}
           {#if changedFileCount > 0}
             <button

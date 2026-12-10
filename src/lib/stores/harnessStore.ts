@@ -29,6 +29,20 @@ import {
   mergeActionEntries,
   type AgentActionEntry,
 } from "../agents/activity";
+import {
+  harnessPosturePresentation,
+  type PosturePresentation,
+} from "../harness/availability";
+import type { GrantView } from "../grants/types";
+import { activeGrants as selectActiveGrants } from "../grants/model";
+import { createAdaptiveTimer } from "../runtime/adaptiveTimer";
+import {
+  createRepositoryRefreshTimer,
+  type RefreshTimerScheduler,
+} from "../runtime/repositoryRefreshTimer";
+import { formatError } from "../ui/formatError";
+import { describeFailure } from "../ui/copy/describeFailure";
+import { redactDiagnosticText } from "../diagnostics/diagnostics";
 
 /**
  * A policy decision from the MANVI harness.
@@ -281,6 +295,121 @@ export function describeAiTarget(readiness: AiReadiness): string {
     : `${readiness.model || "the local model"} (local model, via Manvi)`;
 }
 
+export type GovernanceTone = "ok" | "warn" | "danger" | "unknown";
+
+/**
+ * Unified governance truth shared by global chrome, Settings, Overview, and
+ * Mavi panes. Mirrors `StrictSummary` in `manvi/ui/tui/statusbar.go`: a run
+ * with a relaxed posture, degraded or demoted checks, active override grants,
+ * or refused grant ledger entries never renders as strictly clean.
+ */
+export interface GovernanceSummary {
+  /** True only when posture is strict, no checks are degraded/demoted, no active grants, and no refused ledger error. */
+  readonly strict: boolean;
+  /** Human-readable reasons why `strict` is false; empty when strict. */
+  readonly reasons: readonly string[];
+  /** Joined non-strict summary (`reasons.join("; ")`), empty when strict. */
+  readonly summary: string;
+  /** Shared posture presentation from `availability.ts`, or null when absent. */
+  readonly posture: PosturePresentation | null;
+  /** Normalized short posture badge (e.g. "Strict", "Host", "Dev", "YOLO"), or null. */
+  readonly postureBadge: string | null;
+  /** Degraded checks from the latest verdict. */
+  readonly degradedChecks: readonly string[];
+  /** Non-empty demotion reason from the latest verdict. */
+  readonly demoted: string;
+  /** Number of currently active grants in the active repository. */
+  readonly activeGrantCount: number;
+  /** Total grant records in the active repository's ledger snapshot. */
+  readonly totalGrantCount: number;
+  /** Non-empty refused grant ledger error (`grants.error`), or null. */
+  readonly refusedLedgerError: string | null;
+  /** IPC failure while reading the grant ledger, or null. */
+  readonly grantsLoadError: string | null;
+  /** True when any non-strict condition, degraded/demoted check, active grant, or refused ledger exists. */
+  readonly hasWarning: boolean;
+  /** Severity tone for governance indicators. */
+  readonly tone: GovernanceTone;
+}
+
+/**
+ * Pure derivation of [`GovernanceSummary`] from harness, verdict, and grant state.
+ * Mirrors `Status.StrictSummary` in `manvi/ui/tui/statusbar.go`.
+ */
+export function deriveGovernanceSummary(
+  state: Pick<
+    HarnessState,
+    "harness" | "lastVerdict" | "grants" | "grantsLoadError" | "grantClock"
+  >,
+): GovernanceSummary {
+  const posture = harnessPosturePresentation(state.harness?.posture);
+  const verdict = state.lastVerdict;
+  const degradedChecks = (verdict?.degraded ?? []).filter(Boolean);
+  const demoted = (verdict?.demoted ?? "").trim();
+  const grants = state.grants;
+  const activeGrantCount = selectActiveGrants(
+    grants?.grants ?? [],
+    state.grantClock,
+  ).length;
+  const totalGrantCount = grants?.grants.length ?? 0;
+  const refusedLedgerError = (grants?.error ?? "").trim() || null;
+  const grantsLoadError = state.grantsLoadError ?? null;
+
+  const reasons: string[] = [];
+  if (posture?.relaxed && posture.nonStrictReason) {
+    reasons.push(posture.nonStrictReason);
+  }
+  if (degradedChecks.length > 0) {
+    reasons.push(
+      `${degradedChecks.length} check${degradedChecks.length === 1 ? "" : "s"} couldn't run (${degradedChecks.join(", ")})`,
+    );
+  } else if (verdict?.status === "degraded") {
+    reasons.push("policy check degraded");
+  }
+  if (demoted) {
+    reasons.push(`demoted: ${demoted}`);
+  } else if (verdict?.status === "demoted") {
+    reasons.push("soft rule demoted");
+  }
+  if (activeGrantCount > 0) {
+    reasons.push(
+      `${activeGrantCount} active override${activeGrantCount === 1 ? "" : "s"}`,
+    );
+  } else if (verdict?.status === "granted" || Boolean(verdict?.grant_id)) {
+    reasons.push("override applied on last action");
+  }
+  if (refusedLedgerError) {
+    reasons.push("grant ledger has refused entries");
+  }
+
+  const strict = reasons.length === 0;
+  const hasWarning = !strict;
+  const tone: GovernanceTone =
+    posture?.tone === "danger"
+      ? "danger"
+      : hasWarning
+        ? "warn"
+        : state.harness === null
+          ? "unknown"
+          : "ok";
+
+  return {
+    strict,
+    reasons,
+    summary: reasons.join("; "),
+    posture,
+    postureBadge: posture?.badge ?? null,
+    degradedChecks,
+    demoted,
+    activeGrantCount,
+    totalGrantCount,
+    refusedLedgerError,
+    grantsLoadError,
+    hasWarning,
+    tone,
+  };
+}
+
 export interface HarnessState {
   harness: HarnessStatus | null;
   ai: AiStatus | null;
@@ -328,15 +457,35 @@ export interface HarnessState {
    * happened. Without this the two are the same picture.
    */
   ledger: LedgerStatus | null;
+  /** Grant ledger snapshot for the active repository, or null before loaded. */
+  grants: GrantView | null;
+  /** Canonical repository path `grants` was loaded for, or null. */
+  grantsRepo: string | null;
+  /** True while the active repository's grant ledger is loading for the first time. */
+  grantsLoading: boolean;
+  /** IPC failure message from reading the grant ledger, if any. */
+  grantsLoadError: string | null;
+  /** Timestamp (ms) of the last grant evaluation tick, for active-grant expiry. */
+  grantClock: number;
 }
 
 const STORAGE_KEY_MODEL = "gitpulse_ai_model";
 /** Where GitPulse once kept its own copy of the Claude choice; Manvi's config owns it now. */
 const RETIRED_KEY_MANVI_CLAUDE = "gitpulse_manvi_claude_model";
+const GRANTS_REFRESH_INTERVAL_MS = 10_000;
 
 type RepositoryProjectionState = Pick<
   HarnessState,
-  "lastVerdict" | "actions" | "ledgerCursor" | "catchUp" | "ledger"
+  | "lastVerdict"
+  | "actions"
+  | "ledgerCursor"
+  | "catchUp"
+  | "ledger"
+  | "grants"
+  | "grantsRepo"
+  | "grantsLoading"
+  | "grantsLoadError"
+  | "grantClock"
 >;
 
 interface LedgerBucket extends RepositoryProjectionState {
@@ -348,6 +497,8 @@ interface LedgerBucket extends RepositoryProjectionState {
   generation: number;
   /** Independent because catch-up writes trigger their own tail notifications. */
   catchUpGeneration: number;
+  /** Invalidates late grant ledger responses so repo A never leaks into repo B. */
+  grantGeneration: number;
 }
 
 interface LedgerRun {
@@ -359,17 +510,23 @@ interface LedgerRun {
 const UNSCOPED_REPOSITORY = "unscoped";
 const LEDGER_PATH_SUFFIX = "/.devcouncil/ledger.sqlite";
 
-function emptyLedgerBucket(repoPath: string): LedgerBucket {
+function emptyLedgerBucket(repoPath: string, now = Date.now()): LedgerBucket {
   return {
     repoPath,
     verdictGeneration: 0,
     generation: 0,
     catchUpGeneration: 0,
+    grantGeneration: 0,
     lastVerdict: null,
     actions: [],
     ledgerCursor: 0,
     catchUp: null,
     ledger: null,
+    grants: null,
+    grantsRepo: null,
+    grantsLoading: false,
+    grantsLoadError: null,
+    grantClock: now,
   };
 }
 
@@ -380,6 +537,11 @@ function ledgerProjection(bucket: LedgerBucket): RepositoryProjectionState {
     ledgerCursor: bucket.ledgerCursor,
     catchUp: bucket.catchUp,
     ledger: bucket.ledger,
+    grants: bucket.grants,
+    grantsRepo: bucket.grantsRepo,
+    grantsLoading: bucket.grantsLoading,
+    grantsLoadError: bucket.grantsLoadError,
+    grantClock: bucket.grantClock,
   };
 }
 
@@ -464,6 +626,10 @@ export interface HarnessStoreDeps {
   invoke?: <T>(cmd: string, args?: Record<string, unknown>) => Promise<T>;
   /** Asks the user a yes/no question. Defaults to the in-app confirm dialog. */
   confirm?: (options: Omit<ConfirmPromptOptions, "mode">) => Promise<boolean>;
+  /** Optional scheduler seam for repository grant polling; defaults to createAdaptiveTimer. */
+  grantScheduler?: RefreshTimerScheduler;
+  /** Optional clock seam for grant expiry evaluation; defaults to Date.now. */
+  now?: () => number;
 }
 
 /** A model server the backend found but the user has not chosen. */
@@ -520,6 +686,7 @@ export function unconfirmedEndpoint(
 export function createHarnessStore(deps: HarnessStoreDeps = {}) {
   const invokeFn = deps.invoke ?? invoke;
   const confirmFn = deps.confirm ?? askConfirm;
+  const nowFn = deps.now ?? Date.now;
   try {
     localStorage.removeItem(RETIRED_KEY_MANVI_CLAUDE);
   } catch {
@@ -530,13 +697,14 @@ export function createHarnessStore(deps: HarnessStoreDeps = {}) {
   };
   const ledgerBuckets = new Map<string, LedgerBucket>();
   const repositoryAliases = new Map<string, string>();
-  ledgerBuckets.set(UNSCOPED_REPOSITORY, emptyLedgerBucket(""));
+  ledgerBuckets.set(UNSCOPED_REPOSITORY, emptyLedgerBucket("", nowFn()));
   let activeRepositoryKey = UNSCOPED_REPOSITORY;
   // Globally ordered so two not-yet-resolved spellings of the same repository
   // cannot both carry an apparently-current per-bucket token when they merge.
   let nextLedgerGeneration = 0;
   let nextCatchUpGeneration = 0;
   let nextVerdictGeneration = 0;
+  let nextGrantGeneration = 0;
   const { subscribe, update } = writable<HarnessState>({
     harness: null,
     ai: null,
@@ -549,6 +717,11 @@ export function createHarnessStore(deps: HarnessStoreDeps = {}) {
     ledgerCursor: 0,
     catchUp: null,
     ledger: null,
+    grants: null,
+    grantsRepo: null,
+    grantsLoading: false,
+    grantsLoadError: null,
+    grantClock: nowFn(),
   });
 
   /**
@@ -649,6 +822,8 @@ export function createHarnessStore(deps: HarnessStoreDeps = {}) {
       source.catchUpGeneration >= target.catchUpGeneration;
     const sourceVerdictIsNewer =
       source.verdictGeneration >= target.verdictGeneration;
+    const sourceGrantIsNewer =
+      source.grantGeneration >= target.grantGeneration;
     const merged: LedgerBucket = {
       repoPath: canonicalPath,
       verdictGeneration: Math.max(
@@ -659,6 +834,10 @@ export function createHarnessStore(deps: HarnessStoreDeps = {}) {
       catchUpGeneration: Math.max(
         source.catchUpGeneration,
         target.catchUpGeneration,
+      ),
+      grantGeneration: Math.max(
+        source.grantGeneration,
+        target.grantGeneration,
       ),
       actions: mergeActionEntries(
         target.actions,
@@ -673,6 +852,17 @@ export function createHarnessStore(deps: HarnessStoreDeps = {}) {
         ? source.lastVerdict
         : target.lastVerdict,
       ledger: sourceLedgerIsNewer ? status : target.ledger,
+      grants: sourceGrantIsNewer ? source.grants : target.grants,
+      grantsRepo: sourceGrantIsNewer
+        ? (source.grantsRepo ? canonicalPath : null)
+        : (target.grantsRepo ? canonicalPath : null),
+      grantsLoading: sourceGrantIsNewer
+        ? source.grantsLoading
+        : target.grantsLoading,
+      grantsLoadError: sourceGrantIsNewer
+        ? source.grantsLoadError
+        : target.grantsLoadError,
+      grantClock: Math.max(source.grantClock, target.grantClock),
     };
 
     repositoryAliases.set(run.key, canonicalKey);
@@ -754,8 +944,109 @@ export function createHarnessStore(deps: HarnessStoreDeps = {}) {
     return true;
   }
 
+  function formatGrantsFailure(cause: unknown): string {
+    const copy = describeFailure(
+      { verb: "refresh", object: "grant history" },
+      redactDiagnosticText(formatError(cause)),
+    );
+    return copy.detail ? `${copy.headline} ${copy.detail}` : copy.headline;
+  }
+
+  function isCurrentGrantRun(run: LedgerRun): boolean {
+    const key = resolvedRepositoryKey(run.key);
+    return ledgerBuckets.get(key)?.grantGeneration === run.generation;
+  }
+
+  function mutateGrantBucket(
+    run: LedgerRun,
+    mutate: (bucket: LedgerBucket) => LedgerBucket,
+  ): boolean {
+    const key = resolvedRepositoryKey(run.key);
+    const current = ledgerBuckets.get(key);
+    if (!current || current.grantGeneration !== run.generation) return false;
+    const next = mutate(current);
+    ledgerBuckets.set(key, next);
+    publishBucket(key, next);
+    return true;
+  }
+
+  async function refreshGrants(
+    repoPath?: string,
+    showLoading?: boolean,
+  ): Promise<GrantView | null> {
+    const targetPath =
+      repoPath ?? ledgerBuckets.get(activeRepositoryKey)?.repoPath ?? "";
+    if (!targetPath) return null;
+    const { key, bucket } = bucketFor(targetPath);
+    const shouldShowLoading =
+      showLoading ?? bucket.grantsRepo !== bucket.repoPath;
+    const generation = ++nextGrantGeneration;
+    const run: LedgerRun = { key, repoPath: bucket.repoPath, generation };
+    const startingBucket: LedgerBucket = {
+      ...bucket,
+      grantGeneration: generation,
+      // Never show A's authority state under B while B's ledger is loading.
+      ...(shouldShowLoading
+        ? {
+            grants: null,
+            grantsLoadError: null,
+            grantsLoading: true,
+          }
+        : {}),
+    };
+    ledgerBuckets.set(key, startingBucket);
+    publishBucket(key, startingBucket);
+
+    try {
+      const view = await invokeFn<GrantView>("cmd_grants_view", {
+        repoPath: run.repoPath,
+      });
+      if (!isCurrentGrantRun(run)) return null;
+      const clock = nowFn();
+      mutateGrantBucket(run, (current) => ({
+        ...current,
+        grants: view,
+        grantsRepo: current.repoPath,
+        grantsLoadError: null,
+        grantsLoading: false,
+        grantClock: clock,
+      }));
+      return view;
+    } catch (error: unknown) {
+      if (!isCurrentGrantRun(run)) return null;
+      const loadError = formatGrantsFailure(error);
+      const clock = nowFn();
+      mutateGrantBucket(run, (current) => ({
+        ...current,
+        grants: shouldShowLoading ? null : current.grants,
+        grantsLoadError: loadError,
+        grantsLoading: false,
+        grantClock: clock,
+      }));
+      return null;
+    }
+  }
+
+  const grantRefreshTimer = createRepositoryRefreshTimer(
+    GRANTS_REFRESH_INTERVAL_MS,
+    (repo) => {
+      const key = repositoryAddress(repo).key;
+      if (key !== activeRepositoryKey) return;
+      const clock = nowFn();
+      mutateBucket(key, (bucket) => ({ ...bucket, grantClock: clock }));
+      void refreshGrants(repo, false);
+    },
+    deps.grantScheduler ?? {
+      // Visibility-aware so a hidden window pauses background grant polling
+      // and catches up automatically when foregrounded.
+      setInterval: (callback, delayMs) => createAdaptiveTimer(callback, delayMs),
+      clearInterval: (handle) => (handle as () => void)(),
+    },
+  );
+
   function activateRepository(repoPath: string | null): void {
     if (!repoPath) {
+      grantRefreshTimer.update(null);
       if (activeRepositoryKey === UNSCOPED_REPOSITORY) return;
       activeRepositoryKey = UNSCOPED_REPOSITORY;
       publishBucket(
@@ -773,7 +1064,11 @@ export function createHarnessStore(deps: HarnessStoreDeps = {}) {
     // becomes effect_update_depth_exceeded.
     if (key === activeRepositoryKey) return;
     activeRepositoryKey = key;
-    publishBucket(key, bucket);
+    grantRefreshTimer.update(bucket.repoPath);
+    // refreshGrants synchronously publishes the switched bucket (with loading
+    // state when grants have not been loaded for this repo), so subscribers
+    // receive one synchronous publication per repository switch.
+    void refreshGrants(bucket.repoPath, bucket.grantsRepo !== bucket.repoPath);
   }
 
   function currentPreferred(): AiSelection | null {
@@ -1038,6 +1333,12 @@ export function createHarnessStore(deps: HarnessStoreDeps = {}) {
 
     /** Projects only this canonical repository's ledger bucket into the UI. */
     activateRepository,
+
+    /** Refreshes the grant ledger for the given or active repository. */
+    refreshGrants,
+
+    /** Stops the background grant polling timer (primarily for tests/teardown). */
+    disposeGrantsTimer: () => grantRefreshTimer.dispose(),
 
     /** Handshakes the sidecar and sweeps for local model servers. */
     refresh: async () => {
@@ -1340,6 +1641,9 @@ export const harnessStore = createHarnessStore();
 
 /** The one readiness every AI control reads (see [`deriveAiReadiness`]). */
 export const aiReadiness = derived(harnessStore, deriveAiReadiness);
+
+/** The unified governance summary shared across global chrome, Overview, Settings, and Mavi panes. */
+export const governanceSummary = derived(harnessStore, deriveGovernanceSummary);
 
 /** How a verdict is labelled in the UI. */
 export function verdictLabel(verdict: PolicyVerdict): string {

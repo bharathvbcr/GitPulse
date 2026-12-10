@@ -3,10 +3,13 @@
  * entry, each with its own thread, header controls that only make sense with
  * more than one pane, and the pending shared context beside its composer.
  */
-import { describe, expect, it, beforeEach } from "vitest";
+import { afterEach, describe, expect, it, beforeEach, vi } from "vitest";
 import { render } from "svelte/server";
+import { get, writable } from "svelte/store";
 import MaviView from "./MaviView.svelte";
+import MaviModePicker from "./MaviModePicker.svelte";
 import MaviSharedContextBar from "./MaviSharedContextBar.svelte";
+import { harnessStore, type HarnessState } from "../../stores/harnessStore";
 import { maviStore } from "../../mavi/store.svelte";
 import { emptyThread } from "../../mavi/reduce";
 import type { ThreadRecord } from "../../mavi/threads";
@@ -108,5 +111,92 @@ describe("MaviView split panes", () => {
     expect(html).toContain("work summary from “Map the parser”");
     expect(html).toContain("Tokenizer is the hot spot.");
     expect(render(MaviSharedContextBar, { props: { threadKey: "a" } }).body).not.toContain("Goes with your next message");
+  });
+});
+
+describe("Mavi governance visibility", () => {
+  const NOW = Date.parse("2026-12-09T12:00:00Z");
+
+  afterEach(() => {
+    vi.restoreAllMocks();
+  });
+
+  function mockHarness(overrides: Partial<HarnessState>) {
+    const state = writable({ ...get(harnessStore), grantClock: NOW, ...overrides });
+    vi.spyOn(harnessStore, "subscribe").mockImplementation(state.subscribe);
+  }
+
+  it("renders a compact governance warning strip in MaviPane header when Manvi is non-strict or has active grants", () => {
+    maviStore.panes = [{ id: "p1", key: "a" }];
+    maviStore.focusedPaneId = "p1";
+
+    mockHarness({
+      harness: { available: true, binary: "manvi", protocol: 1, posture: "strict", ops: [], error: "", error_code: "" },
+      grants: { available: true, path: "/repo/.devcouncil/grants.jsonl", grants: [], error: "" },
+    });
+    expect(render(MaviView).body).not.toContain('data-testid="mavi-governance-indicator"');
+
+    vi.restoreAllMocks();
+    mockHarness({
+      harness: { available: true, binary: "manvi", protocol: 1, posture: "host", ops: [], error: "", error_code: "" },
+      grants: {
+        available: true,
+        path: "/repo/.devcouncil/grants.jsonl",
+        grants: [
+          {
+            id: "g-1",
+            grantor: { authority: "human", id: "op" },
+            reason: "waiver",
+            scope: { task_id: "", rules: ["plan-scope"], paths: ["src/a.ts"], once: false },
+            issued_at: "2026-12-09T11:00:00Z",
+            expires_at: "2026-12-09T13:00:00Z",
+            consumed: false,
+          },
+        ],
+        error: "",
+      },
+    });
+    const html = render(MaviView).body;
+    expect(html).toContain('data-testid="mavi-governance-indicator"');
+    expect(html).toContain(">Host<");
+    expect(html).toContain("1 grant");
+  });
+
+  it("displays read-only Manvi posture, degraded checks, and grant summary in MaviModePicker popover footer", () => {
+    mockHarness({
+      harness: { available: true, binary: "manvi", protocol: 1, posture: "dev", ops: [], error: "", error_code: "" },
+      lastVerdict: {
+        status: "degraded",
+        checked: true,
+        target: "git commit",
+        rule: "",
+        severity: "",
+        reason: "",
+        demoted: "",
+        grant_id: "",
+        granted_by: "",
+        widened: "",
+        degraded: ["secrets-scan"],
+        task_id: "",
+        detail: "",
+        detail_code: "",
+      },
+      grants: {
+        available: true,
+        path: "/repo/.devcouncil/grants.jsonl",
+        grants: [],
+        error: "line 1: refused",
+      },
+    });
+    const html = render(MaviModePicker, {
+      props: { mode: "ask", open: true, onSelect: () => {} },
+    }).body;
+    expect(html).toContain('data-testid="mavi-mode-policy-footer"');
+    expect(html).toContain("Manvi policy gate");
+    expect(html).toContain(">Dev<");
+    expect(html).toContain("Soft rules advisory (hard rules still apply)");
+    expect(html).toContain("Degraded: secrets-scan");
+    expect(html).toContain("Grant ledger has refused entries");
+    expect(html).toContain("Thread mode controls agent prompts; Manvi policy gates apply independently.");
   });
 });
