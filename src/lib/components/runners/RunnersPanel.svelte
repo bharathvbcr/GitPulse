@@ -2,6 +2,7 @@
   import { onMount } from "svelte";
   import {
     Cloud,
+    Compass,
     Cpu,
     Download,
     HardDrive,
@@ -18,6 +19,7 @@
   import RunnerApprovals from "./RunnerApprovals.svelte";
   import RunnerProbeFindings from "./RunnerProbeFindings.svelte";
   import BringBackReview from "./BringBackReview.svelte";
+  import HostDiscoveryDrawer from "./HostDiscoveryDrawer.svelte";
   import UngatedChip from "./UngatedChip.svelte";
   import {
     VM_SIZES,
@@ -89,6 +91,15 @@
   let newAlias = $state("");
   let newLabel = $state("");
   let newHostKey = $state("");
+  let discoveryOpen = $state(false);
+
+  function handleDiscoveredHostSelect(alias: string, label: string) {
+    newAlias = alias;
+    if (!newLabel.trim()) {
+      newLabel = label;
+    }
+    error = null;
+  }
 
   // Start session form
   let startRunnerId = $state("");
@@ -537,19 +548,31 @@
           aria-label="Pinned SSH host public key"
           data-testid="runner-hostkey-input"
         />
-        <div class="flex items-center justify-between gap-2">
+        <div class="flex items-center justify-between gap-2 flex-wrap">
           <span class="text-micro text-textMuted">Out-of-band host key required (no TOFU).</span>
-          <button
-            type="submit"
-            class="gp-btn"
-            data-variant="primary"
-            data-size="sm"
-            disabled={busyId === "add-runner"}
-            data-testid="runner-add-btn"
-          >
-            <Plus size={11} />
-            <span>Add runner</span>
-          </button>
+          <div class="flex items-center gap-1.5">
+            <button
+              type="button"
+              class="gp-btn"
+              data-size="sm"
+              onclick={() => (discoveryOpen = true)}
+              data-testid="runner-discover-btn"
+            >
+              <Compass size={11} />
+              <span>Discover hosts</span>
+            </button>
+            <button
+              type="submit"
+              class="gp-btn"
+              data-variant="primary"
+              data-size="sm"
+              disabled={busyId === "add-runner"}
+              data-testid="runner-add-btn"
+            >
+              <Plus size={11} />
+              <span>Add runner</span>
+            </button>
+          </div>
         </div>
       </form>
 
@@ -867,4 +890,10 @@
   {#if lastBringBack}
     <BringBackReview review={lastBringBack} />
   {/if}
+
+  <HostDiscoveryDrawer
+    isOpen={discoveryOpen}
+    onClose={() => (discoveryOpen = false)}
+    onSelect={handleDiscoveredHostSelect}
+  />
 </section>

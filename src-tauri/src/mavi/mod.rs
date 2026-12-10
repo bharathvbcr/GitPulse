@@ -912,10 +912,15 @@ pub async fn cmd_mavi_conversation_check(
     .await
 }
 
-/// The concrete hosts in `~/.ssh/config`.
+/// The concrete hosts in `~/.ssh/config` (following OpenSSH `Include` directives).
 #[tauri::command(async)]
 pub async fn cmd_mavi_ssh_hosts() -> Result<Vec<String>, IpcError> {
-    off_thread(move || Ok(ssh::list_hosts())).await
+    off_thread(move || {
+        Ok(crate::runner::transport::config_parse::list_user_ssh_hosts(
+            None,
+        ))
+    })
+    .await
 }
 
 /// Whether Mavi can run in `dir` on `host`, as a typed answer.
