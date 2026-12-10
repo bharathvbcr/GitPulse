@@ -265,11 +265,11 @@
     const openHandler = () => {
       isOpen = true;
     };
-    window.addEventListener("gitpulse:shortcuts", openHandler);
+    window.addEventListener("waylode:shortcuts", openHandler);
 
     return () => {
       window.removeEventListener("keydown", handleKeyDown);
-      window.removeEventListener("gitpulse:shortcuts", openHandler);
+      window.removeEventListener("waylode:shortcuts", openHandler);
     };
   });
 </script>

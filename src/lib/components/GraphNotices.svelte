@@ -77,7 +77,7 @@
       {/if}
       <button
         class="gp-btn shrink-0" data-variant="ghost" data-size="sm"
-        onclick={() => window.dispatchEvent(new CustomEvent("gitpulse:settings"))}
+        onclick={() => window.dispatchEvent(new CustomEvent("waylode:settings"))}
       >
         Settings
       </button>

@@ -1317,7 +1317,7 @@
       </button>
       <button
         type="button"
-        onclick={() => window.dispatchEvent(new CustomEvent("gitpulse:branch-cleanup"))}
+        onclick={() => window.dispatchEvent(new CustomEvent("waylode:branch-cleanup"))}
         title="Clean stale branches (Deadbranch)"
         aria-label="Clean stale branches"
         class={headerActionClass}
