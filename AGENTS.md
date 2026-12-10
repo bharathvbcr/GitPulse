@@ -45,9 +45,13 @@ workspace tabs.
 - Use `devmap_affected_tests` / `devmap affected <target> --json` for candidate
   tests. Read `truncated`, `shown`, `total`, and `walk_incomplete`; partial
   results never justify skipping the full required checks.
-- Prefer the full `devmap_*` tool set on `waylode-mcp` (status, search,
-  dependencies, impact, trace, neighbors, dead_symbols, clones, preview,
-  explore, affected_tests), or pair `devmap mcp` with `WAYLODE_MCP_NO_DEVMAP=1`.
+- `waylode-mcp` serves a 12-tool `devmap_*` subset (`devmap_status`,
+  `devmap_search`, `devmap_ask_evidence`, `devmap_dependencies`,
+  `devmap_impact`, `devmap_trace`, `devmap_neighbors`, `devmap_dead_symbols`,
+  `devmap_clones`, `devmap_preview`, `devmap_explore`, `devmap_affected_tests`);
+  for the remaining 12 upstream tools (or `layers: true` on `devmap_impact`),
+  use the `devmap` CLI, `waylode_codeintel_blast` / `waylode_codeintel_suspects`
+  where available, or pair standalone `devmap mcp` with `WAYLODE_MCP_NO_DEVMAP=1`.
   Preview needs the parse frontend: when `waylode-mcp` reports it unavailable,
   use `devmap preview` or the global `devmap mcp` server.
 - If DevMap is unavailable or stale, state the reason and use source inspection
