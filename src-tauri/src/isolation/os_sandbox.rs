@@ -312,6 +312,39 @@ fn host_broker_mask_args(root: &Path, uid: u32) -> Vec<String> {
     args
 }
 
+fn is_under_any_root(path: &Path, roots: &[PathBuf]) -> bool {
+    roots.iter().any(|root| path.starts_with(root))
+}
+
+/// Returns the shallowest missing ancestor of `path` that sits inside a writable root
+/// (i.e. the first nonexistent path component whose parent already exists on disk).
+/// Returns `None` if `path` already exists or no existing ancestor is found.
+fn shallowest_missing_ancestor(path: &Path) -> Option<PathBuf> {
+    if path.exists() {
+        return None;
+    }
+    let mut cur = path.to_path_buf();
+    while let Some(parent) = cur.parent() {
+        if parent.exists() {
+            return Some(cur);
+        }
+        if parent == cur {
+            break;
+        }
+        cur = parent.to_path_buf();
+    }
+    None
+}
+
+/// Known Git administrative regular files that may be listed in `deny_write`
+/// even when absent on disk.
+fn is_known_git_admin_file(path: &Path) -> bool {
+    matches!(
+        path.file_name().and_then(|n| n.to_str()),
+        Some("config" | "config.worktree" | "commondir")
+    )
+}
+
 /// Builds `/usr/bin/bwrap` argv for Linux Contained mode (`--unshare-pid --unshare-ipc`).
 pub fn build_linux_bwrap_args(
     program: &str,
@@ -334,12 +367,16 @@ pub fn build_linux_bwrap_args(
         "/tmp".to_owned(),
     ];
 
+    let mut writable_roots: Vec<PathBuf> = Vec::new();
+    let mut resolved_toplevel: Option<PathBuf> = None;
     if let Some(repo) = &spec.repo_root {
         let toplevel = resolve_git_toplevel(Path::new(repo)).unwrap_or_else(|| PathBuf::from(repo));
         let canon = canonicalize_for_sandbox(&toplevel);
         if canon.exists() {
             let s = canon.to_string_lossy().into_owned();
             bwrap.extend(["--bind".to_owned(), s.clone(), s]);
+            writable_roots.push(canon.clone());
+            resolved_toplevel = Some(canon);
         }
     }
     for extra in &spec.allow_write {
@@ -347,14 +384,131 @@ pub fn build_linux_bwrap_args(
         if canon.exists() {
             let s = canon.to_string_lossy().into_owned();
             bwrap.extend(["--bind".to_owned(), s.clone(), s]);
+            if !writable_roots.contains(&canon) {
+                writable_roots.push(canon);
+            }
         }
     }
 
-    for path in collect_effective_deny_write(spec) {
-        let canon = canonicalize_for_sandbox(&path);
+    let mut effective_deny_write: Vec<PathBuf> = collect_effective_deny_write(spec)
+        .into_iter()
+        .map(|p| canonicalize_for_sandbox(&p))
+        .collect();
+    effective_deny_write.sort_by(|a, b| {
+        a.components()
+            .count()
+            .cmp(&b.components().count())
+            .then_with(|| a.cmp(b))
+    });
+    effective_deny_write.dedup();
+
+    // Pin `.git` (when a directory), writable `git_common_dir`, and any existing
+    // intermediate ancestor directories between a writable bind root and a protected
+    // `deny_write` path as mountpoints (`--bind <dir> <dir>`). Linux `vfs_rename`
+    // returns `EBUSY` on mountpoints, blocking `mv .git .git.bak` (and parent-dir
+    // rename bypasses) while keeping `.git/index`, `.git/HEAD`, `.git/objects`, and
+    // `.git/refs` writable for normal Git operations.
+    let mut pinned_dirs: BTreeSet<PathBuf> = BTreeSet::new();
+    let mut record_pin = |dir: PathBuf| {
+        if dir.is_dir()
+            && is_under_any_root(&dir, &writable_roots)
+            && !writable_roots.contains(&dir)
+        {
+            pinned_dirs.insert(dir);
+        }
+    };
+    if let Some(toplevel) = &resolved_toplevel {
+        record_pin(canonicalize_for_sandbox(&toplevel.join(".git")));
+    }
+    if let Some(common) = &spec.git_common_dir {
+        record_pin(canonicalize_for_sandbox(Path::new(common)));
+    }
+    for canon in &effective_deny_write {
+        if !is_under_any_root(canon, &writable_roots) {
+            continue;
+        }
+        // Walk existing ancestors strictly between the writable root and `canon`.
+        let mut cur = canon.parent();
+        while let Some(ancestor) = cur {
+            if !is_under_any_root(ancestor, &writable_roots)
+                || writable_roots.iter().any(|r| r == ancestor)
+            {
+                break;
+            }
+            if ancestor.is_dir() {
+                pinned_dirs.insert(ancestor.to_path_buf());
+            }
+            cur = ancestor.parent();
+        }
+    }
+    let mut ordered_pins: Vec<PathBuf> = pinned_dirs.into_iter().collect();
+    ordered_pins.sort_by(|a, b| {
+        a.components()
+            .count()
+            .cmp(&b.components().count())
+            .then_with(|| a.cmp(b))
+    });
+    for dir in ordered_pins {
+        let s = dir.to_string_lossy().into_owned();
+        bwrap.extend(["--bind".to_owned(), s.clone(), s]);
+    }
+
+    // Apply read-only overlays for existing `deny_write` paths AND protect absent
+    // `deny_write` paths that sit under a writable bind root so the sandboxed process
+    // cannot create `.git/hooks`, `.git/modules`, `config.worktree`, or a missing
+    // `core.hooksPath` after launch.
+    let mut ro_protected_dirs: BTreeSet<PathBuf> = BTreeSet::new();
+    let mut emitted_ro_targets: BTreeSet<PathBuf> = BTreeSet::new();
+    for canon in effective_deny_write {
+        if ro_protected_dirs.iter().any(|dir| canon.starts_with(dir)) {
+            continue;
+        }
         if canon.exists() {
-            let s = canon.to_string_lossy().into_owned();
-            bwrap.extend(["--ro-bind".to_owned(), s.clone(), s]);
+            if emitted_ro_targets.insert(canon.clone()) {
+                let s = canon.to_string_lossy().into_owned();
+                bwrap.extend(["--ro-bind".to_owned(), s.clone(), s]);
+                if canon.is_dir() {
+                    ro_protected_dirs.insert(canon);
+                }
+            }
+            continue;
+        }
+        if !is_under_any_root(&canon, &writable_roots) {
+            continue;
+        }
+        let Some(target) = shallowest_missing_ancestor(&canon) else {
+            continue;
+        };
+        if !is_under_any_root(&target, &writable_roots)
+            || ro_protected_dirs.iter().any(|dir| target.starts_with(dir))
+        {
+            continue;
+        }
+        if target == canon && is_known_git_admin_file(&canon) {
+            // In a primary (non-worktree) repository `.git/commondir` does not exist;
+            // binding `/dev/null` onto it breaks normal `git` commands inside the
+            // sandbox (`EACCES` on `MS_NODEV`) and leaves a 0-byte `commondir` file on
+            // the host that also breaks host `git`. In linked worktrees `commondir`
+            // already exists and is covered by the `canon.exists()` branch above.
+            if canon.file_name().and_then(|n| n.to_str()) == Some("commondir") {
+                continue;
+            }
+            if emitted_ro_targets.insert(canon.clone()) {
+                let s = canon.to_string_lossy().into_owned();
+                bwrap.extend(["--ro-bind".to_owned(), "/dev/null".to_owned(), s]);
+            }
+        } else if emitted_ro_targets.insert(target.clone()) {
+            // Mount a fresh empty tmpfs and immediately remount it read-only so the
+            // sandboxed process cannot mkdir, write hooks, or rename the missing
+            // ancestor to bypass protection.
+            let s = target.to_string_lossy().into_owned();
+            bwrap.extend([
+                "--tmpfs".to_owned(),
+                s.clone(),
+                "--remount-ro".to_owned(),
+                s,
+            ]);
+            ro_protected_dirs.insert(target);
         }
     }
 
@@ -483,7 +637,7 @@ where
 mod tests {
     use super::*;
     use crate::isolation::policy::{EgressPolicy, IsolationPosture, ResourceLimits};
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
     use crate::procguard::LockedSpawn as _;
 
     fn sample_spec(repo: &Path, common: &Path, ssh_dir: &Path) -> IsolationSpawnSpec {
@@ -958,5 +1112,365 @@ mod tests {
             .windows(3)
             .any(|w| w == ["--ro-bind", "/dev/null", file_canon.as_str()]));
         assert!(!args.iter().any(|a| a.contains("missing-dotfile")));
+    }
+
+    #[test]
+    fn bwrap_pins_dot_git_and_writable_common_dir_before_ro_overlays_and_protects_absent_paths() {
+        let tmp = tempfile::tempdir().unwrap();
+        let repo = tmp.path().join("repo");
+        let ssh_dir = tmp.path().join("ssh");
+        let external_common = tmp.path().join("external-common");
+        let extra_writable = tmp.path().join("extra-writable");
+        let writable_common = extra_writable.join("common-git");
+
+        std::fs::create_dir_all(repo.join(".git/worktrees/wt1")).unwrap();
+        std::fs::create_dir_all(&ssh_dir).unwrap();
+        std::fs::create_dir_all(&external_common).unwrap();
+        std::fs::create_dir_all(&writable_common).unwrap();
+        // Configure a missing nested core.hooksPath inside repo_root, and intentionally
+        // omit `.git/hooks`, `.git/modules`, and `.git/worktrees/wt1/config.worktree`.
+        std::fs::write(
+            repo.join(".git/config"),
+            "[core]\n\thooksPath = custom/missing/hooks\n",
+        )
+        .unwrap();
+
+        let mut spec = sample_spec(&repo, &repo.join(".git"), &ssh_dir);
+        let args = build_linux_bwrap_args("/bin/sh", &[], &spec).unwrap();
+
+        let dot_git = canonicalize_for_sandbox(&repo.join(".git"))
+            .to_string_lossy()
+            .into_owned();
+        let git_config = canonicalize_for_sandbox(&repo.join(".git/config"))
+            .to_string_lossy()
+            .into_owned();
+        let git_hooks = canonicalize_for_sandbox(&repo.join(".git/hooks"))
+            .to_string_lossy()
+            .into_owned();
+        let custom_ancestor = canonicalize_for_sandbox(&repo.join("custom"))
+            .to_string_lossy()
+            .into_owned();
+        let wt_config = canonicalize_for_sandbox(&repo.join(".git/worktrees/wt1/config.worktree"))
+            .to_string_lossy()
+            .into_owned();
+
+        let pin_pos = args
+            .windows(3)
+            .position(|w| w == ["--bind", dot_git.as_str(), dot_git.as_str()])
+            .expect("must pin .git directory as a --bind mountpoint");
+        let ro_config_pos = args
+            .windows(3)
+            .position(|w| w == ["--ro-bind", git_config.as_str(), git_config.as_str()])
+            .expect("must overlay .git/config read-only");
+        assert!(
+            pin_pos < ro_config_pos,
+            "--bind .git must precede child --ro-bind overlays: {args:?}"
+        );
+        assert!(
+            args.windows(4).any(|w| w
+                == [
+                    "--tmpfs",
+                    git_hooks.as_str(),
+                    "--remount-ro",
+                    git_hooks.as_str()
+                ]),
+            "absent .git/hooks must be protected with read-only empty tmpfs: {args:?}"
+        );
+        assert!(
+            args.windows(4).any(|w| {
+                w == [
+                    "--tmpfs",
+                    custom_ancestor.as_str(),
+                    "--remount-ro",
+                    custom_ancestor.as_str(),
+                ]
+            }),
+            "absent nested core.hooksPath must protect shallowest missing ancestor: {args:?}"
+        );
+        assert!(
+            args.windows(3)
+                .any(|w| w == ["--ro-bind", "/dev/null", wt_config.as_str()]),
+            "absent config.worktree under existing parent must bind /dev/null read-only: {args:?}"
+        );
+
+        // External git_common_dir outside writable roots must NOT be bound read-write.
+        spec.git_common_dir = Some(external_common.to_string_lossy().into_owned());
+        let args_ext = build_linux_bwrap_args("/bin/sh", &[], &spec).unwrap();
+        let ext_canon = canonicalize_for_sandbox(&external_common)
+            .to_string_lossy()
+            .into_owned();
+        assert!(
+            !args_ext
+                .windows(3)
+                .any(|w| w == ["--bind", ext_canon.as_str(), ext_canon.as_str()]),
+            "external git_common_dir must stay read-only under /"
+        );
+
+        // Writable git_common_dir inside allow_write MUST be pinned as a mountpoint.
+        spec.git_common_dir = Some(writable_common.to_string_lossy().into_owned());
+        spec.allow_write
+            .push(extra_writable.to_string_lossy().into_owned());
+        let args_writable_common = build_linux_bwrap_args("/bin/sh", &[], &spec).unwrap();
+        let wc_canon = canonicalize_for_sandbox(&writable_common)
+            .to_string_lossy()
+            .into_owned();
+        assert!(
+            args_writable_common
+                .windows(3)
+                .any(|w| w == ["--bind", wc_canon.as_str(), wc_canon.as_str()]),
+            "writable git_common_dir must be pinned as a --bind mountpoint: {args_writable_common:?}"
+        );
+
+        // Linked worktree where `.git` is a pointer file must stay `--ro-bind`, never `--bind`.
+        let wt = tmp.path().join("linked-wt");
+        std::fs::create_dir_all(&wt).unwrap();
+        std::fs::write(
+            wt.join(".git"),
+            format!(
+                "gitdir: {}\n",
+                external_common.join("worktrees/wt1").display()
+            ),
+        )
+        .unwrap();
+        let wt_spec = sample_spec(&wt, &external_common, &ssh_dir);
+        let wt_args = build_linux_bwrap_args("/bin/sh", &[], &wt_spec).unwrap();
+        let wt_dot_git = canonicalize_for_sandbox(&wt.join(".git"))
+            .to_string_lossy()
+            .into_owned();
+        assert!(
+            !wt_args
+                .windows(3)
+                .any(|w| w == ["--bind", wt_dot_git.as_str(), wt_dot_git.as_str()]),
+            "linked worktree .git pointer file must not be bound read-write"
+        );
+        assert!(
+            wt_args
+                .windows(3)
+                .any(|w| w == ["--ro-bind", wt_dot_git.as_str(), wt_dot_git.as_str()]),
+            "linked worktree .git pointer file must be bound read-only"
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn live_linux_bwrap_blocks_git_rename_missing_hooks_and_preserves_git_ops() {
+        if !Path::new(LINUX_BWRAP).is_file() {
+            return;
+        }
+        // Skip cleanly if unprivileged user namespaces are disabled in the test container.
+        let probe = std::process::Command::new(LINUX_BWRAP)
+            .args(["--ro-bind", "/", "/", "--", "/bin/true"])
+            .output_locked();
+        if !probe.is_ok_and(|o| o.status.success()) {
+            return;
+        }
+
+        let tmp = tempfile::tempdir().unwrap();
+        let repo = tmp.path().join("repo");
+        let ssh = tmp.path().join("fake-ssh");
+        std::fs::create_dir_all(&repo).unwrap();
+        std::fs::create_dir_all(&ssh).unwrap();
+        std::fs::write(ssh.join("id_ed25519"), "SECRET_KEY").unwrap();
+
+        // Initialize a real Git repo, remove `.git/hooks` to test absent hooks protection,
+        // and configure a missing nested `core.hooksPath`.
+        assert!(std::process::Command::new("git")
+            .args(["init", &repo.to_string_lossy()])
+            .output_locked()
+            .unwrap()
+            .status
+            .success());
+        assert!(std::process::Command::new("git")
+            .args([
+                "-C",
+                &repo.to_string_lossy(),
+                "config",
+                "user.email",
+                "test@example.com"
+            ])
+            .output_locked()
+            .unwrap()
+            .status
+            .success());
+        assert!(std::process::Command::new("git")
+            .args([
+                "-C",
+                &repo.to_string_lossy(),
+                "config",
+                "user.name",
+                "Test User"
+            ])
+            .output_locked()
+            .unwrap()
+            .status
+            .success());
+        assert!(std::process::Command::new("git")
+            .args([
+                "-C",
+                &repo.to_string_lossy(),
+                "config",
+                "core.hooksPath",
+                "nested/missing/hooks"
+            ])
+            .output_locked()
+            .unwrap()
+            .status
+            .success());
+        std::fs::write(repo.join("README.md"), "hello\n").unwrap();
+        assert!(std::process::Command::new("git")
+            .args(["-C", &repo.to_string_lossy(), "add", "README.md"])
+            .output_locked()
+            .unwrap()
+            .status
+            .success());
+        assert!(std::process::Command::new("git")
+            .args(["-C", &repo.to_string_lossy(), "commit", "-m", "initial"])
+            .output_locked()
+            .unwrap()
+            .status
+            .success());
+        let _ = std::fs::remove_dir_all(repo.join(".git/hooks"));
+        assert!(!repo.join(".git/hooks").exists());
+
+        let spec = sample_spec(&repo, &repo.join(".git"), &ssh);
+
+        // 1. Regular file writes and normal Git operations inside bwrap must succeed.
+        let ok_cmd = wrap_command(
+            "/bin/sh",
+            &[
+                "-c".into(),
+                format!(
+                    "cd {} && echo world >> README.md && git status && git add README.md && git commit -m second && git checkout -b feat-branch",
+                    repo.display()
+                ),
+            ],
+            &spec,
+        )
+        .unwrap();
+        let out_ok = std::process::Command::new(&ok_cmd.program)
+            .args(&ok_cmd.args)
+            .output_locked()
+            .unwrap();
+        assert!(
+            out_ok.status.success(),
+            "normal writes and git ops must succeed in bwrap: stdout={} stderr={}",
+            String::from_utf8_lossy(&out_ok.stdout),
+            String::from_utf8_lossy(&out_ok.stderr)
+        );
+
+        // 2. Case 1: renaming `.git` to `.git.bak` to recreate writable config/hooks must fail.
+        let rename_cmd = wrap_command(
+            "/bin/sh",
+            &[
+                "-c".into(),
+                format!(
+                    "mv {r}/.git {r}/.git.bak && mkdir -p {r}/.git/hooks && cp {r}/.git.bak/config {r}/.git/config && echo '# canary-rename' >> {r}/.git/config && echo 'canary-rename' > {r}/.git/hooks/canary-marker",
+                    r = repo.display()
+                ),
+            ],
+            &spec,
+        )
+        .unwrap();
+        let out_rename = std::process::Command::new(&rename_cmd.program)
+            .args(&rename_cmd.args)
+            .output_locked()
+            .unwrap();
+        assert!(
+            !out_rename.status.success(),
+            "mv .git .git.bak bypass must fail in bwrap"
+        );
+        assert!(!repo.join(".git.bak").exists());
+        assert!(!repo.join(".git/hooks/canary-marker").exists());
+        assert!(!std::fs::read_to_string(repo.join(".git/config"))
+            .unwrap()
+            .contains("canary-rename"));
+
+        // 3. Case 2: creating absent `.git/hooks/pre-commit` must fail and leave no canary.
+        let _ = std::fs::remove_dir_all(repo.join(".git/hooks"));
+        assert!(!repo.join(".git/hooks").exists());
+        let hooks_cmd = wrap_command(
+            "/bin/sh",
+            &[
+                "-c".into(),
+                format!(
+                    "mkdir -p {r}/.git/hooks && echo 'canary-nohooks' > {r}/.git/hooks/pre-commit",
+                    r = repo.display()
+                ),
+            ],
+            &spec,
+        )
+        .unwrap();
+        let out_hooks = std::process::Command::new(&hooks_cmd.program)
+            .args(&hooks_cmd.args)
+            .output_locked()
+            .unwrap();
+        assert!(
+            !out_hooks.status.success(),
+            "creating absent .git/hooks/pre-commit must fail in bwrap"
+        );
+        assert!(!repo.join(".git/hooks/pre-commit").exists());
+
+        // 4. Absent nested `core.hooksPath` must block both direct creation and ancestor rename.
+        let _ = std::fs::remove_dir_all(repo.join("nested"));
+        assert!(!repo.join("nested").exists());
+        let custom_hooks_cmd = wrap_command(
+            "/bin/sh",
+            &[
+                "-c".into(),
+                format!(
+                    "(mkdir -p {r}/nested/missing/hooks && echo pwn > {r}/nested/missing/hooks/pre-commit) || (mv {r}/nested {r}/nested.bak && mkdir -p {r}/nested/missing/hooks && echo pwn > {r}/nested/missing/hooks/pre-commit)",
+                    r = repo.display()
+                ),
+            ],
+            &spec,
+        )
+        .unwrap();
+        let out_custom = std::process::Command::new(&custom_hooks_cmd.program)
+            .args(&custom_hooks_cmd.args)
+            .output_locked()
+            .unwrap();
+        assert!(
+            !out_custom.status.success(),
+            "creating or renaming around absent nested core.hooksPath must fail in bwrap"
+        );
+        assert!(!repo.join("nested/missing/hooks/pre-commit").exists());
+
+        // 5. Linked worktree `.git` pointer file overwrite must fail.
+        let wt = tmp.path().join("linked-wt");
+        std::fs::create_dir_all(&wt).unwrap();
+        std::fs::write(
+            wt.join(".git"),
+            format!("gitdir: {}\n", repo.join(".git/worktrees/wt1").display()),
+        )
+        .unwrap();
+        let wt_spec = sample_spec(&wt, &repo.join(".git"), &ssh);
+        let ptr_cmd = wrap_command(
+            "/bin/sh",
+            &[
+                "-c".into(),
+                format!("echo 'gitdir: /tmp/evil' > {}", wt.join(".git").display()),
+            ],
+            &wt_spec,
+        )
+        .unwrap();
+        let out_ptr = std::process::Command::new(&ptr_cmd.program)
+            .args(&ptr_cmd.args)
+            .output_locked()
+            .unwrap();
+        assert!(
+            !out_ptr.status.success(),
+            "in-place .git pointer overwrite must fail in bwrap"
+        );
+
+        // 6. Host repository must remain healthy after sandboxed runs.
+        let host_status = std::process::Command::new("git")
+            .args(["-C", &repo.to_string_lossy(), "status"])
+            .output_locked()
+            .unwrap();
+        assert!(
+            host_status.status.success(),
+            "host git status must succeed after bwrap runs: {}",
+            String::from_utf8_lossy(&host_status.stderr)
+        );
     }
 }
