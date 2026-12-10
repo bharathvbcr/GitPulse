@@ -919,3 +919,67 @@ describe("gate posture on the tab strip (spec 004 T-05)", () => {
     expect(source).toContain("const { [id]: _isolation, ...isolations } = tabIsolation;");
   });
 });
+
+describe("dock Worktree toggle and auto-slugged agent isolation", () => {
+  it("initializes the dock Worktree toggle from AgentDefaults and disables it for non-agent launchers or missing capability", () => {
+    expect(source).toContain("defaultsToAgentWorktree($agentDefaultsStore.defaults)");
+    expect(source).toContain('data-testid="terminal-worktree-toggle"');
+    expect(source).toContain("Boolean(repoPath && onCreateAgentWorktree && isHandoffCapableLauncher(nextLauncher))");
+    expect(source).toContain("disabled={!worktreeToggleAvailable || creatingWorktreePreset}");
+    expect(source).toContain("aria-pressed={dockWorktreeEnabled && worktreeToggleAvailable}");
+    expect(source).toContain("onclick={() => (dockWorktreeOverride = !dockWorktreeEnabled)}");
+  });
+
+  it("extracts launchAgentInWorktree with auto-slug generation, concurrency guard, repoPath re-check, and error surfacing", () => {
+    const fnStart = source.indexOf("async function launchAgentInWorktree(");
+    const fnEnd = source.indexOf("async function moveTabToMavi(", fnStart);
+    expect(fnStart).toBeGreaterThan(-1);
+    expect(fnEnd).toBeGreaterThan(fnStart);
+    const fn = source.slice(fnStart, fnEnd);
+
+    expect(fn).toContain("if (!baseRepo || !onCreateAgentWorktree || creatingWorktreePreset) return null;");
+    expect(fn).toContain("sanitizeWorktreeSlug(options.slug ?? generateAutoWorktreeSlug(agentKind))");
+    expect(fn).toContain("creatingWorktreePreset = true;");
+    expect(fn).toContain("const outcome = await onCreateAgentWorktree(targetPath, newBranch);");
+    // Must surface worktree creation errors via sessionError/toastStore and never silently open a tab in the active checkout.
+    expect(fn).toContain("if (!outcome.ok)");
+    expect(fn).toContain("sessionError = message;");
+    expect(fn).toContain("return null;");
+    expect(fn).toContain("if (!repoPath || !sameRepo(repoPath, baseRepo, pathOpts)) return null;");
+    expect(fn).toContain("openCheckoutTab(tabState, agentKind, {");
+    expect(fn).toContain("creatingWorktreePreset = false;");
+    expect(fn).not.toContain("newTab(");
+  });
+
+  it("routes launchAgent, openBeside, and empty-state buttons through launchAgentInWorktree only for handoff-capable agents", () => {
+    const shouldFnStart = source.indexOf("function shouldLaunchInWorktree(");
+    const shouldFnEnd = source.indexOf("function generateAutoWorktreeSlug(", shouldFnStart);
+    expect(source.slice(shouldFnStart, shouldFnEnd)).toContain("isHandoffCapableLauncher(kind)");
+
+    const launchAgentStart = source.indexOf("async function launchAgent(");
+    const launchAgentEnd = source.indexOf("function goToAgentSession(", launchAgentStart);
+    const launchAgentBody = source.slice(launchAgentStart, launchAgentEnd);
+    expect(launchAgentBody).toContain("if (shouldLaunchInWorktree(kind))");
+    expect(launchAgentBody).toContain("await launchAgentInWorktree(kind)");
+    expect(launchAgentBody).toContain("newTab(kind)");
+
+    const openBesideStart = source.indexOf("async function openBeside(");
+    const openBesideEnd = source.indexOf("async function closeListed(", openBesideStart);
+    const openBesideBody = source.slice(openBesideStart, openBesideEnd);
+    expect(openBesideBody).toContain("if (shouldLaunchInWorktree(launcher))");
+    expect(openBesideBody).toContain("await launchAgentInWorktree(launcher)");
+
+    const emptyStart = source.indexOf("{:else if tabState.tabs.length === 0}");
+    const emptyEnd = source.indexOf("tabState.tabs as tab", emptyStart);
+    const emptyBody = source.slice(emptyStart, emptyEnd);
+    expect(emptyBody).toContain("if (shouldLaunchInWorktree(launcher.kind))");
+    expect(emptyBody).toContain("void launchAgentInWorktree(launcher.kind)");
+    expect(emptyBody).toContain("newTab(launcher.kind)");
+
+    const presetStart = source.indexOf("async function openWorktreeAgentPreset(");
+    const presetEnd = source.indexOf("function chooseSearchedTab(", presetStart);
+    const presetBody = source.slice(presetStart, presetEnd);
+    expect(presetBody).toContain("await launchAgentInWorktree(agentKind, { slug, extraTabSlots: 1 })");
+  });
+});
+

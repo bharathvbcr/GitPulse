@@ -124,6 +124,12 @@ export interface AgentDefaults {
    */
   allow_agent_shell_reads?: boolean;
   /**
+   * Whether plain dock agent launches start in a fresh sibling Git worktree by
+   * default. Off by default (`false`) and stored as absence when off; shell,
+   * file, and browser tabs stay in the active checkout.
+   */
+  default_agent_worktree?: boolean;
+  /**
    * Which model each agent CLI starts with, by launcher. Absent means the
    * CLI's own choice; an entry is never stored empty. Names and levels only —
    * which flag carries them is `model_control` in `terminal_command.rs`.
@@ -340,6 +346,7 @@ export function sanitizeAgentDefaults(
   if (isTerminalSessionLimit(raw.max_terminal_sessions)) sanitized.max_terminal_sessions = raw.max_terminal_sessions;
   if (typeof raw.keep_terminals_running === "boolean") sanitized.keep_terminals_running = raw.keep_terminals_running;
   if (typeof raw.allow_agent_shell_reads === "boolean") sanitized.allow_agent_shell_reads = raw.allow_agent_shell_reads;
+  if (typeof raw.default_agent_worktree === "boolean") sanitized.default_agent_worktree = raw.default_agent_worktree;
   const sources = canonicalSettingSources(raw.claude_setting_sources);
   if (sources) sanitized.claude_setting_sources = sources;
   for (const slot of ["models", "commit_models"] as const) {
@@ -425,4 +432,22 @@ export function withAllowAgentShellReads(defaults: AgentDefaults, allow: boolean
   const rest: AgentDefaults = { ...defaults };
   delete rest.allow_agent_shell_reads;
   return allow ? { ...rest, allow_agent_shell_reads: true } : rest;
+}
+
+/**
+ * Whether plain dock agent launches default to starting in a fresh sibling Git
+ * worktree. Absent means off (`false`).
+ */
+export function defaultsToAgentWorktree(defaults: AgentDefaults): boolean {
+  return defaults.default_agent_worktree === true;
+}
+
+/**
+ * Returns `defaults` with `default_agent_worktree` updated so the default off
+ * state (`false`) is stored as absence and `true` opts in explicitly.
+ */
+export function withDefaultAgentWorktree(defaults: AgentDefaults, isolate: boolean): AgentDefaults {
+  const rest: AgentDefaults = { ...defaults };
+  delete rest.default_agent_worktree;
+  return isolate ? { ...rest, default_agent_worktree: true } : rest;
 }

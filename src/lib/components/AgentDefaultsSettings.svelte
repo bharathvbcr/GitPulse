@@ -22,11 +22,14 @@
   import {
     BYPASS_MODE,
     PERMISSION_LABELS,
+    defaultsToAgentWorktree,
     isPermissionMode,
+    withDefaultAgentWorktree,
     type PermissionMode,
   } from "../terminal/agentDefaults";
   import { launcherLabel, type LauncherKind } from "../terminal/tabs";
   import { formatError } from "../ui/formatError";
+  import Checkbox from "./Checkbox.svelte";
 
   let { active = true }: { active?: boolean } = $props();
 
@@ -75,6 +78,20 @@
 
   const chosen = (launcher: LauncherKind): PermissionMode | "" =>
     view.defaults.permission[launcher] ?? INHERIT;
+  const worktreeDefault = $derived(defaultsToAgentWorktree(view.defaults));
+
+  async function chooseWorktreeDefault(next: boolean) {
+    if (next === worktreeDefault) return;
+    busy = true;
+    error = "";
+    try {
+      await saveAgentDefaults(withDefaultAgentWorktree(view.defaults, next));
+    } catch (err) {
+      error = formatError(err);
+    } finally {
+      busy = false;
+    }
+  }
 
   /**
    * Launchers whose stored default turns permission checks off. Listed rather
@@ -99,6 +116,18 @@
       <span data-testid="agent-defaults-error">{error}</span>
     </div>
   {/if}
+
+  <div class="mb-2.5">
+    <Checkbox
+      id="gp-agent-default-worktree"
+      testId="agent-default-worktree"
+      label="Isolate new dock agent sessions in a Git worktree"
+      description="Applies to plain dock agent launches, starting each in a fresh sibling worktree. Shell, file, and browser tabs stay in the active checkout."
+      checked={worktreeDefault}
+      disabled={busy}
+      onchange={(next) => void chooseWorktreeDefault(next)}
+    />
+  </div>
 
   <div class="space-y-1.5">
     {#each view.launchers as launcher (launcher)}
