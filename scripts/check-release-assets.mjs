@@ -76,9 +76,10 @@ export const PLATFORM_INSTALLERS = Object.freeze({
 /**
  * Extra `tauri build` arguments for one release runner at `version`: on a
  * Linux leg building a beta, `--bundles deb,appimage`, so the bundler skips
- * the rpm it cannot build (see {@link rpmFor}); otherwise none, and
- * `bundle > targets: "all"` applies. release.yml and ci.yml's arm-bundle job
- * read this through `--bundle-args`, so the targets bundled and the names
+ * the rpm it cannot build (see {@link rpmFor}); on a stable Linux leg,
+ * `--bundles deb,appimage,rpm` so all three Linux formats are explicitly
+ * built; otherwise none. release.yml and ci.yml's arm-bundle job read this
+ * through `--bundle-args`, so the targets bundled and the names
  * {@link PLATFORM_INSTALLERS} expects come from one rule.
  *
  * @param {string} platform
@@ -87,7 +88,10 @@ export const PLATFORM_INSTALLERS = Object.freeze({
  */
 export function bundleArgs(platform, version) {
   if (!Object.hasOwn(PLATFORM_INSTALLERS, platform)) throw new Error(`unknown release platform ${JSON.stringify(platform)}`);
-  return platform.startsWith("ubuntu-") && isPrerelease(version) ? ["--bundles", "deb,appimage"] : [];
+  if (platform.startsWith("ubuntu-")) {
+    return ["--bundles", isPrerelease(version) ? "deb,appimage" : "deb,appimage,rpm"];
+  }
+  return [];
 }
 
 /**
@@ -828,6 +832,26 @@ function judgeElf(arch) {
 }
 
 /**
+ * Checks an ELF executable on disk without loading the whole binary into memory.
+ *
+ * @param {string} filePath
+ * @param {"x64" | "arm64"} arch
+ * @returns {string | null}
+ */
+function judgeElfFile(filePath, arch) {
+  const fd = openSync(filePath, "r");
+  try {
+    const head = Buffer.alloc(20);
+    const bytesRead = readSync(fd, head, 0, 20, 0);
+    const ok = bytesRead >= 20 && head.readUInt32BE(0) === 0x7f454c46 && head[4] === 2 && head[5] === 1 &&
+      head.readUInt16LE(18) === ELF_MACHINE[arch];
+    return ok ? null : "wrong-arch";
+  } finally {
+    closeSync(fd);
+  }
+}
+
+/**
  * Reads the PE machine of a file on disk without loading it.
  *
  * @param {string} file
@@ -883,10 +907,13 @@ export function credentialFreeEnv(env) {
  * @param {{ format: "msi" | "nsis", maxBytes?: number, budget?: Budget }} options
  */
 export function extractWithSevenZip(archive, outDir, { format, maxBytes = MAX_UNPACKED_BYTES, budget }) {
+  const sevenZipBin = process.platform === "win32" && existsSync("C:\\Program Files\\7-Zip\\7z.exe")
+    ? "C:\\Program Files\\7-Zip\\7z.exe"
+    : "7z";
   /** @param {string[]} args @param {import("node:child_process").SpawnSyncOptionsWithStringEncoding} spawnOptions */
   const sevenZip = (args, spawnOptions) => {
     const timeout = budget ? budget.callTimeout(EXTRACT_TIMEOUT_MS) : EXTRACT_TIMEOUT_MS;
-    const result = spawnSync("7z", args, { ...spawnOptions, env: credentialFreeEnv(process.env), timeout });
+    const result = spawnSync(sevenZipBin, args, { ...spawnOptions, env: credentialFreeEnv(process.env), timeout });
     if (result.error) {
       if (timeout < EXTRACT_TIMEOUT_MS && /** @type {NodeJS.ErrnoException} */ (result.error).code === "ETIMEDOUT") throw new BudgetExhausted();
       throw new UnreadableBundle(`7z could not run: ${result.error.message}`);
@@ -1117,6 +1144,377 @@ function inspectWindowsInstaller(archive, format, arch, binaries, workDir, extra
 }
 
 /**
+ * Extracts a Linux `.rpm` package using `rpm2cpio` and `cpio`, checking the
+ * cpio listing for path traversal (`..`) before extracting into `outDir`.
+ *
+ * @param {string} archive
+ * @param {string} outDir
+ * @param {{ maxBytes?: number, budget?: Budget }} [options]
+ */
+export function extractRpmWithCpio(archive, outDir, { maxBytes = MAX_UNPACKED_BYTES, budget } = {}) {
+  const cpioDir = mkdtempSync(path.join(tmpdir(), "waylode-rpm-cpio-"));
+  const cpioPath = path.join(cpioDir, "payload.cpio");
+  try {
+    const rpmTimeout = budget ? budget.callTimeout(EXTRACT_TIMEOUT_MS) : EXTRACT_TIMEOUT_MS;
+    const outFd = openSync(cpioPath, "wx", 0o600);
+    let rpmRes;
+    try {
+      rpmRes = spawnSync("rpm2cpio", [archive], {
+        stdio: ["ignore", outFd, "pipe"],
+        encoding: "utf8",
+        env: credentialFreeEnv(process.env),
+        timeout: rpmTimeout,
+        maxBuffer: 1024 * 1024,
+      });
+    } finally {
+      closeSync(outFd);
+    }
+    if (rpmRes.error) {
+      if (rpmTimeout < EXTRACT_TIMEOUT_MS && /** @type {NodeJS.ErrnoException} */ (rpmRes.error).code === "ETIMEDOUT") throw new BudgetExhausted();
+      throw new UnreadableBundle(`rpm2cpio could not run: ${rpmRes.error.message}`);
+    }
+    if (rpmRes.status !== 0) {
+      throw new UnreadableBundle(`rpm2cpio exited ${rpmRes.status}: ${(rpmRes.stderr ?? "").trim().slice(0, 300)}`);
+    }
+    const cpioSize = statSync(cpioPath).size;
+    if (cpioSize === 0 || cpioSize > maxBytes) {
+      throw new UnreadableBundle(`rpm cpio payload size ${cpioSize} is outside 1..${maxBytes}`);
+    }
+
+    const listTimeout = budget ? budget.callTimeout(EXTRACT_TIMEOUT_MS) : EXTRACT_TIMEOUT_MS;
+    const listFd = openSync(cpioPath, "r");
+    let listRes;
+    try {
+      listRes = spawnSync("cpio", ["-t", "--quiet"], {
+        stdio: [listFd, "pipe", "pipe"],
+        encoding: "utf8",
+        env: credentialFreeEnv(process.env),
+        timeout: listTimeout,
+        maxBuffer: 16 * 1024 * 1024,
+      });
+    } finally {
+      closeSync(listFd);
+    }
+    if (listRes.error) {
+      if (listTimeout < EXTRACT_TIMEOUT_MS && /** @type {NodeJS.ErrnoException} */ (listRes.error).code === "ETIMEDOUT") throw new BudgetExhausted();
+      throw new UnreadableBundle(`cpio could not run: ${listRes.error.message}`);
+    }
+    if (listRes.status !== 0) {
+      throw new UnreadableBundle(`cpio -t exited ${listRes.status}: ${(listRes.stderr ?? "").trim().slice(0, 300)}`);
+    }
+    const listedPaths = (listRes.stdout ?? "").split(/\r?\n/).filter((line) => line.length > 0);
+    if (listedPaths.length === 0) throw new UnreadableBundle("rpm cpio listing has no entries");
+    if (listedPaths.length > MAX_ARCHIVE_ENTRIES) throw new UnreadableBundle("rpm lists too many files");
+    for (const entryPath of listedPaths) {
+      if (entryPath.split(/[\\/]/).includes("..")) {
+        throw new UnreadableBundle(`rpm holds a path that leaves the output directory: ${entryPath}`);
+      }
+    }
+
+    const extractTimeout = budget ? budget.callTimeout(EXTRACT_TIMEOUT_MS) : EXTRACT_TIMEOUT_MS;
+    const inFd = openSync(cpioPath, "r");
+    let extractRes;
+    try {
+      extractRes = spawnSync("cpio", ["-idmu", "--quiet", "--no-absolute-filenames"], {
+        cwd: outDir,
+        stdio: [inFd, "ignore", "pipe"],
+        encoding: "utf8",
+        env: credentialFreeEnv(process.env),
+        timeout: extractTimeout,
+        maxBuffer: 1024 * 1024,
+      });
+    } finally {
+      closeSync(inFd);
+    }
+    if (extractRes.error) {
+      if (extractTimeout < EXTRACT_TIMEOUT_MS && /** @type {NodeJS.ErrnoException} */ (extractRes.error).code === "ETIMEDOUT") throw new BudgetExhausted();
+      throw new UnreadableBundle(`cpio could not run: ${extractRes.error.message}`);
+    }
+    if (extractRes.status !== 0) {
+      throw new UnreadableBundle(`cpio exited ${extractRes.status}: ${(extractRes.stderr ?? "").trim().slice(0, 300)}`);
+    }
+  } finally {
+    rmSync(cpioDir, { recursive: true, force: true });
+  }
+}
+
+/**
+ * Extracts a Linux `.AppImage` natively without FUSE by invoking
+ * `--appimage-extract` with `APPIMAGE_EXTRACT_AND_RUN=1` in `outDir`.
+ * Returns the extracted `squashfs-root` directory path.
+ *
+ * @param {string} archive
+ * @param {string} outDir
+ * @param {{ budget?: Budget }} [options]
+ * @returns {string}
+ */
+export function extractAppImageNative(archive, outDir, { budget } = {}) {
+  const resolved = path.resolve(archive);
+  const timeout = budget ? budget.callTimeout(EXTRACT_TIMEOUT_MS) : EXTRACT_TIMEOUT_MS;
+  const result = spawnSync(resolved, ["--appimage-extract"], {
+    cwd: outDir,
+    stdio: ["ignore", "ignore", "pipe"],
+    encoding: "utf8",
+    env: { ...credentialFreeEnv(process.env), APPIMAGE_EXTRACT_AND_RUN: "1" },
+    timeout,
+    maxBuffer: 1024 * 1024,
+  });
+  if (result.error) {
+    if (timeout < EXTRACT_TIMEOUT_MS && /** @type {NodeJS.ErrnoException} */ (result.error).code === "ETIMEDOUT") throw new BudgetExhausted();
+    throw new UnreadableBundle(`AppImage --appimage-extract could not run: ${result.error.message}`);
+  }
+  if (result.status !== 0) {
+    throw new UnreadableBundle(`AppImage --appimage-extract exited ${result.status}: ${(result.stderr ?? "").trim().slice(0, 300)}`);
+  }
+  const squashfsRoot = path.join(outDir, "squashfs-root");
+  if (!existsSync(squashfsRoot)) {
+    throw new UnreadableBundle("AppImage --appimage-extract produced no squashfs-root directory");
+  }
+  return squashfsRoot;
+}
+
+/**
+ * Inspects an extracted Linux root directory (from `.rpm` or `.AppImage`) for
+ * every declared binary under `usr/bin/`, matching ELF architecture, and no
+ * source maps.
+ *
+ * @param {string} extractedRoot
+ * @param {"x64" | "arm64"} arch
+ * @param {string[]} binaries
+ * @param {number} maxBytes
+ * @param {string} subject
+ * @returns {string[]}
+ */
+function inspectLinuxExtractedRoot(extractedRoot, arch, binaries, maxBytes, subject) {
+  const root = path.resolve(extractedRoot);
+  const rootStat = lstatSync(root);
+  if (rootStat.isSymbolicLink() || !rootStat.isDirectory()) {
+    throw new UnreadableBundle(`${subject} root is not a directory`);
+  }
+  const entries = walkExtracted(root, `${subject} unpacks to too many files`);
+  checkExtractedBoundsAndLinks(entries, root, maxBytes, subject);
+  const byRel = new Map(entries.map((entry) => [path.relative(root, entry.full).split(path.sep).join("/"), entry]));
+  /** @type {string[]} */
+  const violations = [];
+  for (const parentRel of ["usr", "usr/bin"]) {
+    const parent = byRel.get(parentRel);
+    if (!parent) { violations.push(`missing: ${parentRel}`); continue; }
+    if (!parent.dir) {
+      const kind = parent.symlink ? "symlink" : parent.hardlink ? "hardlink" : parent.regular ? "file" : "other";
+      violations.push(`${kind}-parent: ${parentRel} is not a directory`);
+    }
+  }
+  for (const binary of binaries) {
+    const entry = byRel.get(`usr/bin/${binary}`);
+    if (!entry) violations.push(`missing: ${binary}`);
+    else if (entry.symlink) violations.push(`symlink: ${binary}`);
+    else if (entry.hardlink) violations.push(`hardlink: ${binary}`);
+    else if (!entry.regular) violations.push(`not-regular: ${binary}`);
+    else if (entry.size === 0) violations.push(`empty: ${binary}`);
+    else if ((entry.mode & 0o111) === 0) violations.push(`not-executable: ${binary}`);
+    else {
+      const problem = judgeElfFile(entry.full, arch);
+      if (problem) violations.push(`${problem}: ${binary}`);
+    }
+  }
+  violations.push(...judgeExtractedSourceMaps(entries, root));
+  return violations;
+}
+
+/**
+ * Inspects a `.deb` package on disk.
+ *
+ * @param {string} file
+ * @param {string} version
+ * @param {"x64" | "arm64"} arch
+ * @param {string[]} binaries
+ * @param {number} maxUnpackedBytes
+ * @returns {string[]}
+ */
+function inspectDebInstaller(file, version, arch, binaries, maxUnpackedBytes) {
+  const archive = readFileSync(file);
+  const { data: packedData, control: packedControl } = readDebMembers(archive);
+  const entries = readTar(gunzipSync(packedData, { maxOutputLength: maxUnpackedBytes }));
+  const controlEntries = readTar(gunzipSync(packedControl, { maxOutputLength: Math.min(maxUnpackedBytes, 16 * 1024 * 1024) }));
+  const wanted = binaries.map((binary) => `usr/bin/${binary}`);
+  const found = [
+    ...unsafeTarPaths(entries),
+    ...unsafeTarPaths(controlEntries),
+    ...judgeTarParents(entries, wanted),
+    ...judgeTarSourceMaps(entries),
+    ...judgeDebControl(controlEntries, version, arch),
+  ];
+  for (const [index, binary] of binaries.entries()) {
+    found.push(...judgeTarBinary(entries, wanted[index], binary, judgeElf(arch)));
+  }
+  return found;
+}
+
+/**
+ * @typedef {(archive: string, outDir: string, options: { maxBytes: number, budget?: Budget }) => void} RpmExtractor
+ * @typedef {(archive: string, outDir: string, options: { budget?: Budget }) => string} AppImageExtractor
+ * @typedef {(appPath: string, options?: { budget?: Budget }) => string | null} CodesignVerifier
+ * @typedef {(dmgPath: string, mountPoint: string, options?: { budget?: Budget }) => void} DmgMounter
+ * @typedef {(mountPoint: string) => void} DmgUnmounter
+ */
+
+/**
+ * Verifies a macOS `.app` bundle's signature using `codesign --verify --deep --strict`.
+ *
+ * @type {CodesignVerifier}
+ */
+export function verifyAppSignature(appPath, { budget } = {}) {
+  const timeout = budget ? budget.callTimeout(EXTRACT_TIMEOUT_MS) : EXTRACT_TIMEOUT_MS;
+  const result = spawnSync("codesign", ["--verify", "--deep", "--strict", appPath], {
+    encoding: "utf8",
+    env: credentialFreeEnv(process.env),
+    timeout,
+    maxBuffer: 1024 * 1024,
+  });
+  if (result.error) {
+    if (timeout < EXTRACT_TIMEOUT_MS && /** @type {NodeJS.ErrnoException} */ (result.error).code === "ETIMEDOUT") throw new BudgetExhausted();
+    throw new UnreadableBundle(`codesign could not run: ${result.error.message}`);
+  }
+  if (result.status !== 0) {
+    const detail = (result.stderr || result.stdout || "").trim().slice(0, 300);
+    return `codesign-verify: ${detail || `codesign exited ${result.status}`}`;
+  }
+  return null;
+}
+
+/**
+ * Mounts a macOS `.dmg` read-only at `mountPoint` via `hdiutil attach`.
+ *
+ * @type {DmgMounter}
+ */
+export function mountDmgWithHdiutil(dmgPath, mountPoint, { budget } = {}) {
+  const timeout = budget ? budget.callTimeout(EXTRACT_TIMEOUT_MS) : EXTRACT_TIMEOUT_MS;
+  const result = spawnSync("hdiutil", ["attach", dmgPath, "-readonly", "-nobrowse", "-mountpoint", mountPoint], {
+    encoding: "utf8",
+    env: credentialFreeEnv(process.env),
+    timeout,
+    maxBuffer: 1024 * 1024,
+  });
+  if (result.error) {
+    if (timeout < EXTRACT_TIMEOUT_MS && /** @type {NodeJS.ErrnoException} */ (result.error).code === "ETIMEDOUT") throw new BudgetExhausted();
+    throw new UnreadableBundle(`hdiutil attach could not run: ${result.error.message}`);
+  }
+  if (result.status !== 0) {
+    throw new UnreadableBundle(`hdiutil attach exited ${result.status}: ${(result.stderr || result.stdout || "").trim().slice(0, 300)}`);
+  }
+}
+
+/**
+ * Detaches a mounted macOS `.dmg` volume, falling back to `-force`.
+ *
+ * @type {DmgUnmounter}
+ */
+export function unmountDmgWithHdiutil(mountPoint) {
+  const first = spawnSync("hdiutil", ["detach", mountPoint, "-quiet"], {
+    encoding: "utf8",
+    env: credentialFreeEnv(process.env),
+    timeout: 30_000,
+  });
+  if (!first.error && first.status === 0) return;
+  spawnSync("hdiutil", ["detach", mountPoint, "-force", "-quiet"], {
+    encoding: "utf8",
+    env: credentialFreeEnv(process.env),
+    timeout: 30_000,
+  });
+}
+
+/**
+ * Inspects a Linux `.rpm` installer by extracting via `rpm2cpio` + `cpio`.
+ *
+ * @param {string} archive
+ * @param {"x64" | "arm64"} arch
+ * @param {string[]} binaries
+ * @param {string} workDir
+ * @param {RpmExtractor} extractRpm
+ * @param {number} maxBytes
+ * @param {Budget | undefined} budget
+ * @returns {string[]}
+ */
+function inspectRpmInstaller(archive, arch, binaries, workDir, extractRpm, maxBytes, budget) {
+  const outDir = mkdtempSync(path.join(workDir, "rpm-"));
+  try {
+    extractRpm(archive, outDir, { maxBytes, budget });
+    return inspectLinuxExtractedRoot(outDir, arch, binaries, maxBytes, "rpm extraction");
+  } finally {
+    rmSync(outDir, { recursive: true, force: true });
+  }
+}
+
+/**
+ * Inspects a Linux `.AppImage` installer by extracting natively via `--appimage-extract`.
+ *
+ * @param {string} archive
+ * @param {"x64" | "arm64"} arch
+ * @param {string[]} binaries
+ * @param {string} workDir
+ * @param {AppImageExtractor} extractAppImage
+ * @param {number} maxBytes
+ * @param {Budget | undefined} budget
+ * @returns {string[]}
+ */
+function inspectAppImageInstaller(archive, arch, binaries, workDir, extractAppImage, maxBytes, budget) {
+  const outDir = mkdtempSync(path.join(workDir, "appimage-"));
+  try {
+    const extractedRoot = extractAppImage(archive, outDir, { budget });
+    return inspectLinuxExtractedRoot(extractedRoot, arch, binaries, maxBytes, "AppImage extraction");
+  } finally {
+    rmSync(outDir, { recursive: true, force: true });
+  }
+}
+
+/**
+ * Inspects a macOS `.dmg` installer by mounting it read-only, inspecting
+ * `Waylode.app` inside (including `codesign --verify --deep --strict`), and
+ * always detaching the volume in `finally`.
+ *
+ * @param {string} archive
+ * @param {{ version: string, expectedIdentifier: string, binaries: string[], workDir: string, mountDmg: DmgMounter, unmountDmg: DmgUnmounter, verifyCodesign: CodesignVerifier, maxUnpackedBytes: number, budget?: Budget }} options
+ * @returns {string[]}
+ */
+function inspectDmgInstaller(archive, {
+  version,
+  expectedIdentifier,
+  binaries,
+  workDir,
+  mountDmg,
+  unmountDmg,
+  verifyCodesign,
+  maxUnpackedBytes,
+  budget,
+}) {
+  const mountPoint = mkdtempSync(path.join(workDir, "dmg-mount-"));
+  let mounted = false;
+  try {
+    mountDmg(archive, mountPoint, { budget });
+    mounted = true;
+    const appInDmg = path.join(mountPoint, "Waylode.app");
+    const result = inspectAppBundle({
+      appPath: appInDmg,
+      binaries,
+      universal: true,
+      maxUnpackedBytes,
+      expectedVersion: version,
+      expectedIdentifier,
+      verifySignature: true,
+      verifyCodesign,
+      budget,
+    });
+    if (result.invalid) throw new UnreadableBundle(result.violations.join("; "));
+    return result.violations;
+  } finally {
+    if (mounted) {
+      try { unmountDmg(mountPoint); } catch { /* best-effort detach */ }
+    }
+    rmSync(mountPoint, { recursive: true, force: true });
+  }
+}
+
+/**
  * @typedef {(archive: string, outDir: string, options: { format: "msi" | "nsis", maxBytes: number, budget?: Budget }) => void} Extractor
  */
 
@@ -1195,23 +1593,10 @@ export function inspectBundleContents({ version, binaries, files, workDir, extra
         /** @type {string[]} */
         let found;
         if (spec.format === "app-tar" || spec.format === "deb") {
-          const archive = readFileSync(file);
           if (spec.format === "deb") {
-            const { data: packedData, control: packedControl } = readDebMembers(archive);
-            const entries = readTar(gunzipSync(packedData, { maxOutputLength: maxUnpackedBytes }));
-            const controlEntries = readTar(gunzipSync(packedControl, { maxOutputLength: Math.min(maxUnpackedBytes, 16 * 1024 * 1024) }));
-            const wanted = binaries.map((binary) => `usr/bin/${binary}`);
-            found = [
-              ...unsafeTarPaths(entries),
-              ...unsafeTarPaths(controlEntries),
-              ...judgeTarParents(entries, wanted),
-              ...judgeTarSourceMaps(entries),
-              ...judgeDebControl(controlEntries, version, /** @type {"x64" | "arm64"} */ (spec.arch)),
-            ];
-            for (const [index, binary] of binaries.entries()) {
-              found.push(...judgeTarBinary(entries, wanted[index], binary, judgeElf(/** @type {"x64" | "arm64"} */ (spec.arch))));
-            }
+            found = inspectDebInstaller(file, version, /** @type {"x64" | "arm64"} */ (spec.arch), binaries, maxUnpackedBytes);
           } else {
+            const archive = readFileSync(file);
             const entries = readTar(gunzipSync(archive, { maxOutputLength: maxUnpackedBytes }));
             const wanted = binaries.map((binary) => `Waylode.app/Contents/MacOS/${binary}`);
             found = [
@@ -1247,10 +1632,11 @@ export function inspectBundleContents({ version, binaries, files, workDir, extra
 /**
  * Inspects a built macOS `.app` directory on disk: requires `Contents/Info.plist`
  * (and verifies `CFBundleShortVersionString` / `CFBundleIdentifier` when provided),
- * every declared `[[bin]]` as an executable Mach-O under `Contents/MacOS/`, and no
- * `.map` files or `sourceMappingURL` references anywhere inside the bundle.
+ * every declared `[[bin]]` as an executable Mach-O under `Contents/MacOS/`, no
+ * `.map` files or `sourceMappingURL` references anywhere inside the bundle, and
+ * optionally runs `codesign --verify --deep --strict`.
  *
- * @param {{ appPath: string, binaries: string[], universal?: boolean, maxUnpackedBytes?: number, expectedVersion?: string, expectedIdentifier?: string }} input
+ * @param {{ appPath: string, binaries: string[], universal?: boolean, maxUnpackedBytes?: number, expectedVersion?: string, expectedIdentifier?: string, verifySignature?: boolean, verifyCodesign?: CodesignVerifier, budget?: Budget }} input
  * @returns {{ ok: boolean, invalid: boolean, violations: string[] }}
  */
 export function inspectAppBundle({
@@ -1260,6 +1646,9 @@ export function inspectAppBundle({
   maxUnpackedBytes = MAX_UNPACKED_BYTES,
   expectedVersion,
   expectedIdentifier,
+  verifySignature = false,
+  verifyCodesign = verifyAppSignature,
+  budget,
 }) {
   validateBinaries(binaries);
   if (typeof appPath !== "string" || appPath.trim() === "") throw new Error("appPath must be a non-empty string");
@@ -1306,20 +1695,174 @@ export function inspectAppBundle({
       }
     }
     violations.push(...judgeExtractedSourceMaps(entries, root));
+    if (verifySignature) {
+      const sigProblem = verifyCodesign(root, { budget });
+      if (sigProblem) violations.push(sigProblem);
+    }
     return { ok: violations.length === 0, invalid: false, violations };
   } catch (error) {
     return { ok: false, invalid: true, violations: [`cannot be opened: ${errorMessage(error)}`] };
   }
 }
 
+/**
+ * Inspects every locally built installer for one release runner before staging
+ * or upload:
+ * - Linux (`ubuntu-22.04`, `ubuntu-22.04-arm`): `.deb`, `.AppImage`, and `.rpm` (on stable)
+ * - Windows (`windows-latest`, `windows-11-arm`): `.msi` and `-setup.exe`
+ * - macOS (`macos-latest`): `Waylode.app` and the mounted `.dmg` with `codesign --verify --deep --strict`
+ *
+ * @param {{ platform: string, version: string, binaries: string[], paths?: unknown, appPath?: string, expectedIdentifier?: string, workDir?: string, extract?: Extractor, extractRpm?: RpmExtractor, extractAppImage?: AppImageExtractor, mountDmg?: DmgMounter, unmountDmg?: DmgUnmounter, verifyCodesign?: CodesignVerifier, maxUnpackedBytes?: number, budget?: Budget }} input
+ * @returns {{ ok: boolean, invalid: boolean, violations: string[], inspected: string[] }}
+ */
+export function inspectLocalPlatformInstallers({
+  platform,
+  version,
+  binaries,
+  paths,
+  appPath,
+  expectedIdentifier = EXPECTED_BUNDLE_IDENTIFIER,
+  workDir,
+  extract = extractWithSevenZip,
+  extractRpm = extractRpmWithCpio,
+  extractAppImage = extractAppImageNative,
+  mountDmg = mountDmgWithHdiutil,
+  unmountDmg = unmountDmgWithHdiutil,
+  verifyCodesign = verifyAppSignature,
+  maxUnpackedBytes = MAX_UNPACKED_BYTES,
+  budget,
+}) {
+  if (!Object.hasOwn(PLATFORM_INSTALLERS, platform)) throw new Error(`unknown release platform ${JSON.stringify(platform)}`);
+  validateBinaries(binaries);
+  if (new Set(binaries.map(msiFileId)).size !== binaries.length) throw new Error("two binaries share one MSI file id");
+
+  const root = workDir ?? mkdtempSync(path.join(tmpdir(), "local-bundle-check-"));
+  /** @type {string[]} */
+  const violations = [];
+  /** @type {string[]} */
+  const inspected = [];
+  let invalid = false;
+
+  try {
+    if (platform.startsWith("macos-")) {
+      const pathList = Array.isArray(paths) ? paths.filter((entry) => typeof entry === "string" && entry !== "") : [];
+      const resolvedApp = appPath ?? pathList.find((entry) => entry.replace(/\\/g, "/").endsWith(".app"));
+      const expectedDmg = `Waylode_${version}_universal.dmg`;
+      const resolvedDmg = pathList.find((entry) => path.basename(entry.replace(/\\/g, "/")) === expectedDmg);
+      if (!resolvedApp) {
+        violations.push("missing: Waylode.app was not provided for inspection");
+      } else {
+        const appResult = inspectAppBundle({
+          appPath: resolvedApp,
+          binaries,
+          universal: true,
+          maxUnpackedBytes,
+          expectedVersion: version,
+          expectedIdentifier,
+          verifySignature: true,
+          verifyCodesign,
+          budget,
+        });
+        if (appResult.invalid) {
+          invalid = true;
+          violations.push(...appResult.violations.map((v) => `Waylode.app: ${v}`));
+        } else {
+          inspected.push("Waylode.app");
+          violations.push(...appResult.violations.map((v) => `Waylode.app: ${v}`));
+        }
+      }
+      if (!resolvedDmg) {
+        violations.push(`missing: ${expectedDmg} was not provided for inspection`);
+      } else {
+        try {
+          const size = statSync(resolvedDmg).size;
+          if (size === 0 || size > MAX_BUNDLE_BYTES) throw new UnreadableBundle(`bundle size ${size} is outside 1..${MAX_BUNDLE_BYTES}`);
+          const found = inspectDmgInstaller(resolvedDmg, {
+            version,
+            expectedIdentifier,
+            binaries,
+            workDir: root,
+            mountDmg,
+            unmountDmg,
+            verifyCodesign,
+            maxUnpackedBytes,
+            budget,
+          });
+          inspected.push(expectedDmg);
+          violations.push(...found.map((v) => `${expectedDmg}: ${v}`));
+        } catch (error) {
+          invalid = true;
+          violations.push(`${expectedDmg}: cannot be opened: ${errorMessage(error)}`);
+        }
+      }
+      return { ok: !invalid && violations.length === 0, invalid, violations, inspected };
+    }
+
+    const manifestCheck = inspectBundles({ platform, version, paths });
+    if (!manifestCheck.ok) {
+      return { ok: false, invalid: false, violations: manifestCheck.violations, inspected };
+    }
+
+    const installerRe = /\.(?:rpm|deb|AppImage|msi|exe)$/;
+    /** @type {Map<string, string>} */
+    const byName = new Map();
+    for (const rawPath of /** @type {string[]} */ (paths)) {
+      const name = path.basename(rawPath.replace(/\\/g, "/"));
+      if (installerRe.test(name)) byName.set(name, rawPath);
+    }
+
+    /** @type {"x64" | "arm64"} */
+    const arch = platform.endsWith("-arm") ? "arm64" : "x64";
+    for (const asset of manifestCheck.expected) {
+      const file = byName.get(asset);
+      if (!file) { violations.push(`missing: ${asset} was not provided for inspection`); continue; }
+      try {
+        const size = statSync(file).size;
+        if (size === 0 || size > MAX_BUNDLE_BYTES) throw new UnreadableBundle(`bundle size ${size} is outside 1..${MAX_BUNDLE_BYTES}`);
+        /** @type {string[]} */
+        let found;
+        if (asset.endsWith(".deb")) {
+          found = inspectDebInstaller(file, version, arch, binaries, maxUnpackedBytes);
+        } else if (asset.endsWith(".rpm")) {
+          found = inspectRpmInstaller(file, arch, binaries, root, extractRpm, maxUnpackedBytes, budget);
+        } else if (asset.endsWith(".AppImage")) {
+          found = inspectAppImageInstaller(file, arch, binaries, root, extractAppImage, maxUnpackedBytes, budget);
+        } else if (asset.endsWith(".msi")) {
+          found = inspectWindowsInstaller(file, "msi", arch, binaries, root, extract, maxUnpackedBytes, budget);
+        } else if (asset.endsWith("-setup.exe")) {
+          found = inspectWindowsInstaller(file, "nsis", arch, binaries, root, extract, maxUnpackedBytes, budget);
+        } else {
+          throw new UnreadableBundle(`unsupported installer format: ${asset}`);
+        }
+        inspected.push(asset);
+        violations.push(...found.map((v) => `${asset}: ${v}`));
+      } catch (error) {
+        invalid = true;
+        if (error instanceof BudgetExhausted) {
+          violations.push(`bundle check budget exhausted after ${inspected.length} of ${manifestCheck.expected.length} bundles`);
+          break;
+        }
+        violations.push(`${asset}: cannot be opened: ${errorMessage(error)}`);
+      }
+    }
+    return { ok: !invalid && violations.length === 0, invalid, violations, inspected };
+  } finally {
+    if (!workDir) rmSync(root, { recursive: true, force: true });
+  }
+}
+
 /** @param {string[]} argv */
 function parseArgs(argv) {
-  /** @type {{ tag: string | null, jsonPath: string | null, bundles: string | null, platform: string | null, contents: string | null, app: string | null, universal: boolean, bundleArgs: string | null }} */
-  const options = { tag: null, jsonPath: null, bundles: null, platform: null, contents: null, app: null, universal: false, bundleArgs: null };
+  /** @type {{ tag: string | null, jsonPath: string | null, bundles: string | null, inspectLocal: string | null, platform: string | null, contents: string | null, app: string | null, universal: boolean, verifySignature: boolean, bundleArgs: string | null }} */
+  const options = { tag: null, jsonPath: null, bundles: null, inspectLocal: null, platform: null, contents: null, app: null, universal: false, verifySignature: false, bundleArgs: null };
   for (let index = 0; index < argv.length; index += 1) {
     const flag = argv[index];
     if (flag === "--universal") {
       options.universal = true;
+      continue;
+    }
+    if (flag === "--verify-signature") {
+      options.verifySignature = true;
       continue;
     }
     const value = argv[index + 1];
@@ -1327,6 +1870,7 @@ function parseArgs(argv) {
     if (flag === "--tag") options.tag = value;
     else if (flag === "--json") options.jsonPath = path.resolve(value);
     else if (flag === "--bundles") options.bundles = value;
+    else if (flag === "--inspect-local") options.inspectLocal = value;
     else if (flag === "--platform") options.platform = value;
     else if (flag === "--contents") options.contents = path.resolve(value);
     else if (flag === "--app") options.app = path.resolve(value);
@@ -1335,21 +1879,27 @@ function parseArgs(argv) {
     index += 1;
   }
   if (options.bundleArgs !== null) {
-    if (options.tag || options.jsonPath || options.bundles || options.platform || options.contents || options.app || options.universal) {
+    if (options.tag || options.jsonPath || options.bundles || options.inspectLocal || options.platform || options.contents || options.app || options.universal || options.verifySignature) {
       throw new Error("--bundle-args cannot be combined with another option");
     }
     return options;
   }
   if (options.app !== null) {
-    if (options.tag || options.jsonPath || options.bundles || options.platform || options.contents) {
-      throw new Error("--app cannot be combined with --tag, --json, --bundles, --platform or --contents");
+    if (options.tag || options.jsonPath || options.bundles || options.inspectLocal || options.platform || options.contents) {
+      throw new Error("--app cannot be combined with --tag, --json, --bundles, --inspect-local, --platform or --contents");
     }
     return options;
   }
   if (options.universal) throw new Error("--universal requires --app");
+  if (options.verifySignature) throw new Error("--verify-signature requires --app");
   if (options.contents !== null) {
     if (!options.tag) throw new Error("--contents needs --tag");
-    if (options.jsonPath || options.bundles || options.platform) throw new Error("--contents cannot be combined with --json, --bundles or --platform");
+    if (options.jsonPath || options.bundles || options.inspectLocal || options.platform) throw new Error("--contents cannot be combined with --json, --bundles, --inspect-local or --platform");
+    return options;
+  }
+  if (options.inspectLocal !== null) {
+    if (!options.platform) throw new Error("--inspect-local and --platform are required together");
+    if (options.tag || options.jsonPath || options.bundles) throw new Error("--inspect-local cannot be combined with --tag, --json or --bundles");
     return options;
   }
   if (options.bundles !== null || options.platform !== null) {
@@ -1385,9 +1935,10 @@ export function usage() {
       { flag: "--tag <tag>".replace(/^"|"$/g, ""), description: "release tag being verified" },
       { flag: "--json <path>".replace(/^"|"$/g, ""), description: "path to the release JSON from the GitHub API" },
       { flag: "--bundles <json> --platform <label>", description: "instead: check one runner's tauri-action artifactPaths against the installers it must upload, at the src-tauri/tauri.conf.json version" },
+      { flag: "--inspect-local <json> --platform <label>", description: "instead: natively inspect every installer produced by one runner (.deb/.AppImage/.rpm on Linux, .msi/-setup.exe on Windows, Waylode.app+.dmg on macOS)" },
       { flag: "--contents <dir> --tag <tag>", description: "instead: open the macOS archive, debs, MSIs and NSIS installers in <dir> and require every src-tauri/Cargo.toml [[bin]] inside with no source maps (needs 7z; the dmg, rpm and AppImage are not opened)" },
-      { flag: "--app <path> [--universal]", description: "instead: inspect a built macOS .app bundle directory on disk for every src-tauri/Cargo.toml [[bin]] and no source maps" },
-      { flag: "--bundle-args <label>", description: "instead: print the extra `tauri build` arguments that release runner needs at the src-tauri/tauri.conf.json version (`--bundles deb,appimage` on a Linux leg building a beta, which ships no rpm; otherwise nothing)" },
+      { flag: "--app <path> [--universal] [--verify-signature]", description: "instead: inspect a built macOS .app bundle directory on disk for every src-tauri/Cargo.toml [[bin]], no source maps, and optionally codesign --verify --deep --strict" },
+      { flag: "--bundle-args <label>", description: "instead: print the extra `tauri build` arguments that release runner needs at the src-tauri/tauri.conf.json version (`--bundles deb,appimage` on beta Linux legs, `--bundles deb,appimage,rpm` on stable Linux legs; otherwise nothing)" },
       { flag: "--help, -h".replace(/^"|"$/g, ""), description: "print this message and exit 0" }
     ],
     exits: "0 every expected asset is present · 1 one is missing, lacks a binary or ships source maps · 2 the check could not run",
@@ -1414,11 +1965,29 @@ export function main(argv = process.argv.slice(2)) {
         universal: options.universal,
         expectedVersion,
         expectedIdentifier,
+        verifySignature: options.verifySignature,
       });
       for (const violation of result.violations) console.error(`FAIL: app bundle ${violation}`);
       if (result.invalid) return 2;
       if (!result.ok) return 1;
       console.log(`OK: ${path.basename(options.app)} holds every declared binary and no source maps`);
+      return 0;
+    }
+    if (options.inspectLocal && options.platform) {
+      const cargo = readFileSync(path.join(REPO_ROOT, "src-tauri", "Cargo.toml"), "utf8");
+      const { version, identifier } = tauriConfMeta();
+      const result = inspectLocalPlatformInstallers({
+        platform: options.platform,
+        version,
+        binaries: declaredBinaryNames(cargo),
+        paths: JSON.parse(options.inspectLocal),
+        expectedIdentifier: identifier,
+      });
+      for (const name of result.inspected) console.log(`  inspected: ${name}`);
+      for (const violation of result.violations) console.error(`FAIL: ${options.platform} installer ${violation}`);
+      if (result.invalid) return 2;
+      if (!result.ok) return 1;
+      console.log(`OK: ${options.platform} inspected ${result.inspected.length} installer(s) with every declared binary and no source maps`);
       return 0;
     }
     if (options.contents) {

@@ -369,43 +369,75 @@ it("builds Linux aarch64 and Windows arm64 on native runners with the Linux depe
   expect(release).toContain("if: startsWith(matrix.platform, 'ubuntu-')");
 });
 
-it("opens the bundled installers in verify, with the tools the runner image already has", () => {
+it("verifies supplements and manifest completeness in verify without re-unpacking installers on ubuntu-latest", () => {
   const verify = workflow.slice(workflow.indexOf("\n  verify:"));
   const finalize = verify.indexOf("node scripts/release-state.mjs finalize");
   expect(finalize).toBeGreaterThan(0);
-  // finalize refuses to run without a download directory, so it must be set
-  // in the same step; and ten minutes was sized before seven downloads.
-  const step = verify.slice(verify.lastIndexOf("      - name:", finalize), finalize);
-  expect(step).toContain("RELEASE_DOWNLOAD_DIR: ${{ runner.temp }}/bundles");
-  expect(verify).toContain("timeout-minutes: 25");
-  expect(verify).not.toContain("timeout-minutes: 10");
-  // 7-Zip opens MSI and NSIS; it ships on the image (p7zip-full pulls in
-  // 7zip), so nothing is installed and a missing tool fails by name.
+  expect(verify).toContain("timeout-minutes: 15");
+  expect(verify).not.toContain("RELEASE_DOWNLOAD_DIR");
   expect(verify).not.toMatch(/apt-get|apt install|msitools/);
-  // One `command -v` per tool: `command -v a b` exits 0 when only one is found.
-  expect(verify.slice(0, finalize)).toMatch(/command -v 7z\n\s+command -v gh\n/);
-  expect(verify).toContain("The dmg, both rpms and both AppImages are not opened.");
+  expect(verify.slice(0, finalize)).toMatch(/command -v gh\n/);
+  expect(verify.slice(0, finalize)).not.toContain("command -v 7z");
+  expect(verify).not.toContain("The dmg, both rpms and both AppImages are not opened.");
   // A beta ships no rpm (scripts/check-release-assets.mjs bundleArgs), and the
-  // summary says so rather than claiming twelve installers and two rpms.
+  // summary says so rather than claiming twelve installers.
   expect(verify).toContain('if [[ "$RELEASE_TAG" == *-beta.* ]]; then');
   expect(verify).toContain("All ten installers (a beta ships no .rpm)");
-  expect(verify).toContain("The dmg and both AppImages are not opened.");
-  // The names it requires come from Cargo.toml, not from this workflow.
-  expect(verify).not.toContain("waylode-hook");
-  expect(stateScript).toContain('declaredBinaryNames(readFileSync(path.join(REPO_ROOT, "src-tauri", "Cargo.toml")');
-  expect(stateScript).toContain("downloadDir: process.env.RELEASE_DOWNLOAD_DIR");
+  expect(verify).toContain("SHA256SUMS.txt and both SBOMs were downloaded and verified against every asset digest");
+});
+
+it("inspects built installers natively on every build runner before staging, and reuses the check in CI arm-bundle", () => {
+  const release = job("release");
+  expect(release).toContain("rpm2cpio cpio");
+  const manifestIdx = release.indexOf("- name: Installer Names Match The Release Manifest");
+  const inspectIdx = release.indexOf("- name: Inspect Built Installers");
+  const stageIdx = release.indexOf("- name: Stage Release Installers");
+  expect(manifestIdx).toBeGreaterThan(0);
+  expect(inspectIdx).toBeGreaterThan(manifestIdx);
+  expect(stageIdx).toBeGreaterThan(inspectIdx);
+  expect(release).toContain('node scripts/check-release-assets.mjs --inspect-local "$ARTIFACT_PATHS" --platform "${{ matrix.platform }}"');
+
+  const macBundle = job("macos-bundle");
+  const appInspectIdx = macBundle.indexOf("- name: Inspect macOS Universal App Bundle");
+  const dmgInspectIdx = macBundle.indexOf("- name: Inspect macOS Universal DMG");
+  const macStageIdx = macBundle.indexOf("- name: Stage Release Installers");
+  expect(appInspectIdx).toBeGreaterThan(0);
+  expect(dmgInspectIdx).toBeGreaterThan(appInspectIdx);
+  expect(macStageIdx).toBeGreaterThan(dmgInspectIdx);
+  expect(macBundle).toContain(
+    "node scripts/check-release-assets.mjs --app src-tauri/target/universal-apple-darwin/release/bundle/macos/Waylode.app --universal --verify-signature",
+  );
+  const dmgStep = macBundle.slice(dmgInspectIdx, macStageIdx);
+  expect(dmgStep).toContain("trap cleanup EXIT");
+  expect(dmgStep).toContain("hdiutil attach");
+  expect(dmgStep).toContain("hdiutil detach");
+  expect(dmgStep).toContain('node scripts/check-release-assets.mjs --app "$mount_dir/Waylode.app" --universal --verify-signature');
+
+  const ciWorkflow = readFileSync(new URL("../.github/workflows/ci.yml", import.meta.url), "utf8");
+  const armBundle = ciWorkflow.slice(ciWorkflow.indexOf("\n  arm-bundle:"));
+  expect(armBundle).toContain("rpm2cpio cpio");
+  const ciManifestIdx = armBundle.indexOf("- name: Installer Names Match The Release Manifest");
+  const ciInspectIdx = armBundle.indexOf("- name: Inspect Built Installers");
+  expect(ciManifestIdx).toBeGreaterThan(0);
+  expect(ciInspectIdx).toBeGreaterThan(ciManifestIdx);
+  expect(armBundle).toContain('node scripts/check-release-assets.mjs --inspect-local "$ARTIFACT_PATHS" --platform "${{ matrix.platform }}"');
 });
 
 /**
  * The `gh` and `git` calls `finalize` makes through its runner, counted by
- * running it against a fake one with the download and the inspection stubbed:
+ * running it against a fake one with the supplement download stubbed:
  * the check's own budget is spent elsewhere, so these are the calls that sit
  * around it and each can take COMMAND_TIMEOUT_MS.
  */
 function boundedCallsInFinalize(): number {
   const commit = "a".repeat(40);
-  const checksumsName = supplementNames("1.2.3").checksums;
-  const rawBytes = (name: string) => Buffer.from(`bytes:${name}`);
+  const supplements = supplementNames("1.2.3");
+  const checksumsName = supplements.checksums;
+  const rawBytes = (name: string) => {
+    if (name === supplements.spdx) return Buffer.from(JSON.stringify({ spdxVersion: "SPDX-2.3", packages: [] }), "utf8");
+    if (name === supplements.cargo) return Buffer.from(JSON.stringify({ bomFormat: "CycloneDX", components: [] }), "utf8");
+    return Buffer.from(`bytes:${name}`);
+  };
   const rawDigest = (name: string) => `sha256:${createHash("sha256").update(rawBytes(name)).digest("hex")}`;
   const sumsBytes = Buffer.from(
     formatChecksumsManifest(
@@ -433,9 +465,7 @@ function boundedCallsInFinalize(): number {
   try {
     const result = runReleaseStage({
       stage: "finalize", repo: "owner/repo", tag: "v1.2.3", commit, releaseId: "42", notes: "notes", downloadDir,
-      binaries: ["waylode", "waylode-hook", "waylode-mcp", "waylode-ptyd", "wayloded"],
       fetchAsset: ({asset, dest}) => writeFileSync(dest, stubBytes(asset.name)),
-      inspect: ({files}) => ({ok: true, invalid: false, violations: [], opened: Object.keys(files), coverage: "opened 7 of 12 installers"}),
     }, run);
     expect(result.stage).toBe("finalize");
   } finally {
@@ -444,18 +474,18 @@ function boundedCallsInFinalize(): number {
   return calls;
 }
 
-it("sizes the bundle-check budget so it and the rest of the verify job fit inside timeout-minutes", () => {
+it("sizes the verify download budget so it and the rest of the verify job fit inside timeout-minutes", () => {
   const verify = workflow.slice(workflow.indexOf("\n  verify:"));
   const limit = Number(/timeout-minutes:\s*(\d+)/.exec(verify)?.[1]);
   expect(limit).toBeGreaterThan(0);
-  // The job spends, besides the budget: 3 min of checkout, setup-node and the
+  // The job spends, besides the budget: 1 min of checkout, setup-node and the
   // tool check (an allowance, not measured), and COMMAND_TIMEOUT_MS for each
   // bounded call finalize makes. The call count is measured, so a new call
   // fails this until the budget or the allowance is revisited.
   const calls = boundedCallsInFinalize();
   expect(calls).toBeGreaterThan(0);
   const budgetMinutes = BUNDLE_CHECK_BUDGET_MS / 60_000;
-  const setupMinutes = 3;
+  const setupMinutes = 1;
   const callMinutes = (calls * COMMAND_TIMEOUT_MS) / 60_000;
   const total = budgetMinutes + setupMinutes + callMinutes;
   expect(limit - total, `${budgetMinutes} + ${setupMinutes} + ${callMinutes} = ${total} min of ${limit}`).toBeGreaterThanOrEqual(2);

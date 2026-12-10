@@ -152,14 +152,45 @@ describe("universal-build codesign shim", () => {
       expect(recorded[0]).toContain("-d");
     });
 
-    it("skips a helper that is not in the directory rather than inventing a file", () => {
-      const recorded = withRecorder((dir, env) => {
+    it("fails non-zero without signing the main binary when a declared helper is missing", () => {
+      const outcome = withRecorder((dir, env) => {
         writeFileSync(join(dir, MAIN_BINARY), "");
-        execFileSync(shimPath, signArgs(join(dir, MAIN_BINARY)), { env: { ...process.env, ...env } });
-        return readFileSync(env.RECORD as string, "utf8").trim().split("\n");
+        const result = spawnSync(shimPath, signArgs(join(dir, MAIN_BINARY)), {
+          encoding: "utf8",
+          env: { ...process.env, ...env },
+        });
+        const recorded = existsSync(env.RECORD as string)
+          ? readFileSync(env.RECORD as string, "utf8").trim().split("\n").filter(Boolean)
+          : [];
+        const createdHelpers = helpers.filter((helper) => existsSync(join(dir, helper)));
+        return { result, recorded, createdHelpers };
       });
-      expect(recorded).toHaveLength(1);
-      expect(recorded[0].endsWith(`/${MAIN_BINARY}`) || recorded[0].endsWith(` ${MAIN_BINARY}`)).toBe(true);
+      expect(outcome.result.status).not.toBe(0);
+      for (const helper of helpers) {
+        expect(outcome.result.stderr).toContain(`missing declared nested helper:`);
+        expect(outcome.result.stderr).toContain(`/${helper}`);
+      }
+      expect(outcome.recorded).toEqual([]);
+      expect(outcome.createdHelpers).toEqual([]);
+    });
+
+    it("fails non-zero when only one declared helper is missing and does not sign the main binary", () => {
+      const missingHelper = helpers[0];
+      const outcome = withRecorder((dir, env) => {
+        writeSiblingBins(dir, declaredBinaries.filter((name) => name !== missingHelper));
+        const result = spawnSync(shimPath, signArgs(join(dir, MAIN_BINARY)), {
+          encoding: "utf8",
+          env: { ...process.env, ...env },
+        });
+        const recorded = existsSync(env.RECORD as string)
+          ? readFileSync(env.RECORD as string, "utf8").trim().split("\n").filter(Boolean)
+          : [];
+        return { result, recorded };
+      });
+      expect(outcome.result.status).not.toBe(0);
+      expect(outcome.result.stderr).toContain(`missing declared nested helper:`);
+      expect(outcome.result.stderr).toContain(`/${missingHelper}`);
+      expect(outcome.recorded.some((line) => line.endsWith(`/${MAIN_BINARY}`) || line.endsWith(` ${MAIN_BINARY}`))).toBe(false);
     });
   });
 

@@ -7,7 +7,7 @@ import { tmpdir } from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { parseTag } from "./check-release-version.mjs";
-import { BudgetExhausted, bundleSpecs, createBudget, declaredBinaryNames, expectedInstallerNames, inspectBundleContents, inspectReleaseAssets, supplementNames } from "./check-release-assets.mjs";
+import { BudgetExhausted, createBudget, expectedInstallerNames, inspectReleaseAssets, supplementNames } from "./check-release-assets.mjs";
 import { extractNotes } from "./release-notes.mjs";
 import { formatUsage, wantsHelp } from "./usage.mjs";
 
@@ -104,24 +104,24 @@ export function isPermanentDownloadFailure(detail, errorCode) {
 }
 
 /**
- * One deadline for the whole bundle check (seven downloads plus every 7z
- * call). Each call gets min(its own cap, what is left), so the check refuses by
- * name instead of the job being killed. release.yml's verify job has
- * `timeout-minutes: 25` (1500 s), and around this check the job spends, at
+ * One deadline for the verify supplement downloads (`SHA256SUMS.txt` and both
+ * SBOMs). Each download gets min(its own cap, what is left), so the check
+ * refuses by name instead of the job being killed. release.yml's verify job has
+ * `timeout-minutes: 15` (900 s), and around this check the job spends, at
  * worst:
- *   3 min  checkout, setup-node and the tool check;
+ *   1 min  checkout, setup-node and the tool check;
  *   10 min the ten bounded `gh`/`git` calls finalize makes outside the check,
  *          each capped at COMMAND_TIMEOUT_MS (60 s) by `runCommand`: three tag
  *          checks (each a `git rev-parse` and a `git ls-remote`) and four
  *          GitHub API calls (the draft read, the read before the PATCH, the
  *          PATCH and the confirming read).
- * 10 min + 3 min + 10 min = 23 min, which leaves 2 min of margin inside 25.
- * Hashing and gunzip are CPU work of a few seconds and are not drawn from it.
- * release-workflow.test.ts counts those calls by running finalize against a
- * fake runner and re-derives this sum from the workflow file, so adding a
- * call fails it until the budget or this comment is revisited.
+ * 2 min + 1 min + 10 min = 13 min, which leaves 2 min of margin inside 15.
+ * Hashing and JSON validation are CPU work of a few seconds and are not drawn
+ * from it. release-workflow.test.ts counts those calls by running finalize
+ * against a fake runner and re-derives this sum from the workflow file, so
+ * adding a call fails it until the budget or this comment is revisited.
  */
-export const BUNDLE_CHECK_BUDGET_MS = 10 * 60 * 1000;
+export const BUNDLE_CHECK_BUDGET_MS = 2 * 60 * 1000;
 
 /**
  * @typedef {{id: number, name: string, size: number, digest: string}} DraftAsset
@@ -348,18 +348,19 @@ function record(value) {
 
 /**
  * `sboms` carries the two SBOM documents the attest stage uploads, as text.
- * `finalize` downloads the bundled installers into `downloadDir` and opens them
- * for every name in `binaries`; it refuses to run without either. `fetchAsset`
- * and `inspect` are the download and the inspection, injectable so a test needs
- * neither the network nor 7-Zip.
+ * `finalize` validates release manifest completeness, downloads `SHA256SUMS.txt`
+ * and both SBOMs to verify their SHA-256 digests and structural validity, and
+ * applies the changelog notes without re-unpacking installers (every installer
+ * is verified natively on its build runner before staging). `fetchAsset` is
+ * injectable so tests need no network access.
  *
  * @param {{stage: string, repo: string, tag: string, commit: string, releaseId?: string, notes?: string, sboms?: {spdx: string, cargo: string},
- *   downloadDir?: string, binaries?: string[], fetchAsset?: AssetFetcher, inspect?: typeof inspectBundleContents,
+ *   downloadDir?: string, fetchAsset?: AssetFetcher,
  *   now?: () => number, bundleBudgetMs?: number}} options
  * @param {Runner} [run]
  */
 export function runReleaseStage(options, run = runCommand) {
-  const { stage, repo, tag, commit, releaseId, notes, sboms, downloadDir, binaries, fetchAsset = fetchReleaseAsset, inspect = inspectBundleContents, now = Date.now, bundleBudgetMs = BUNDLE_CHECK_BUDGET_MS } = options;
+  const { stage, repo, tag, commit, releaseId, notes, sboms, downloadDir, fetchAsset = fetchReleaseAsset, now = Date.now, bundleBudgetMs = BUNDLE_CHECK_BUDGET_MS } = options;
   if (!["prepare", "check", "attest", "finalize", "ready"].includes(stage)) throw new Error("Expected prepare, check, attest, finalize, or ready");
   if (!/^[A-Za-z0-9][A-Za-z0-9-]*\/[A-Za-z0-9_][A-Za-z0-9_.-]*$/.test(repo)) throw new Error("Invalid repository");
   const parsed = parseTag(tag);
@@ -371,8 +372,6 @@ export function runReleaseStage(options, run = runCommand) {
   if (!/^[a-f0-9]{40}$/.test(commit)) throw new Error("Expected the full preflight commit SHA");
   if (stage !== "prepare" && stage !== "ready" && !/^[1-9]\d*$/.test(releaseId ?? "")) throw new Error("Expected the prepared release ID");
   if (stage === "finalize" && (!notes || Buffer.byteLength(notes) > 125_000)) throw new Error("Missing or oversized release notes");
-  if (stage === "finalize" && (typeof downloadDir !== "string" || downloadDir === "")) throw new Error("finalize needs RELEASE_DOWNLOAD_DIR to open the bundles");
-  if (stage === "finalize" && (!Array.isArray(binaries) || binaries.length === 0)) throw new Error("finalize needs the declared [[bin]] names to look for");
   if (stage === "attest") validateSbomDocuments(sboms);
   const base = `repos/${repo}`;
   /** @param {string} endpoint @param {string} [method] @param {Record<string, unknown>} [body] @param {boolean} [allowMissing] */
@@ -664,103 +663,73 @@ export function runReleaseStage(options, run = runCommand) {
     return { sumsAsset, allAssets };
   }
   /**
-   * Downloads each bundled installer and `SHA256SUMS.txt` by asset ID, proves
-   * the bytes are the ones GitHub holds (size and SHA-256 from the draft's
-   * metadata) before opening them, verifies `SHA256SUMS.txt` parses cleanly and
-   * agrees with every draft asset and downloaded installer, requires every
-   * declared binary inside each bundle, and proves the files did not change
-   * while being read. Returns the coverage statement.
+   * Downloads `SHA256SUMS.txt` and both SBOMs by asset ID, proves their bytes
+   * match GitHub's size and SHA-256 metadata, verifies `SHA256SUMS.txt` covers
+   * every expected installer and SBOM with matching digests, and validates both
+   * SBOM JSON payloads. Installers are verified natively on their build runners
+   * prior to staging and are not re-downloaded or unpacked here.
+   *
    * @param {Record<string, unknown>} release
    */
-  function checkBundleContents(release) {
+  function verifySupplements(release) {
     const { sumsAsset, allAssets } = verifyChecksumsMetadata(release);
+    const names = supplementNames(releaseVersion);
     const byName = new Map(allAssets.map(asset => [asset.name, asset]));
-    mkdirSync(String(downloadDir), {recursive: true});
-    const work = mkdtempSync(path.join(String(downloadDir), "bundles-"));
+    const spdxAsset = byName.get(names.spdx);
+    const cargoAsset = byName.get(names.cargo);
+    if (!spdxAsset) throw new Error(`SPDX SBOM ${names.spdx} is not on the draft`);
+    if (!cargoAsset) throw new Error(`CycloneDX SBOM ${names.cargo} is not on the draft`);
+
+    const toFetch = [sumsAsset, spdxAsset, cargoAsset];
+    for (const asset of toFetch) {
+      if (typeof asset.size !== "number" || !Number.isSafeInteger(asset.size) || asset.size <= 0 || asset.size > MAX_ASSET_BYTES) {
+        throw new Error(`Supplement ${asset.name} has a size outside 1..${MAX_ASSET_BYTES}`);
+      }
+    }
+
+    const baseDir = typeof downloadDir === "string" && downloadDir !== "" ? downloadDir : tmpdir();
+    mkdirSync(baseDir, { recursive: true });
+    const work = mkdtempSync(path.join(baseDir, "verify-"));
     try {
+      const budget = createBudget({ totalMs: bundleBudgetMs, now });
       /** @type {Record<string, string>} */
       const files = {};
-      /** @type {Record<string, string>} */
-      const digests = {};
-      // Every size is judged before the first byte is fetched.
-      const wanted = bundleSpecs(releaseVersion).map(spec => {
-        const asset = byName.get(spec.asset);
-        if (!asset) throw new Error(`Bundle ${spec.asset} is not on the draft`);
-        const {id, size, digest} = asset;
-        if (typeof size !== "number" || !Number.isSafeInteger(size) || size <= 0 || size > MAX_ASSET_BYTES) {
-          throw new Error(`Bundle ${spec.asset} has a size outside 1..${MAX_ASSET_BYTES}`);
-        }
-        return {spec, id, size, digest};
-      });
-      const sumsSize = sumsAsset.size;
-      if (typeof sumsSize !== "number" || !Number.isSafeInteger(sumsSize) || sumsSize <= 0 || sumsSize > MAX_ASSET_BYTES) {
-        throw new Error(`SHA256SUMS manifest ${sumsAsset.name} has a size outside 1..${MAX_ASSET_BYTES}`);
-      }
-      const budget = createBudget({totalMs: bundleBudgetMs, now});
-      for (const [done, {spec, id, size, digest}] of wanted.entries()) {
-        const dest = path.join(work, spec.asset);
+      for (const [done, asset] of toFetch.entries()) {
+        const dest = path.join(work, asset.name);
         /** @type {number} */
         let timeoutMs;
         try {
           timeoutMs = budget.callTimeout(DOWNLOAD_TIMEOUT_MS);
         } catch (error) {
-          if (error instanceof BudgetExhausted) throw new Error(`bundle check budget exhausted after ${done} of ${wanted.length} bundles`);
+          if (error instanceof BudgetExhausted) throw new Error(`verify download budget exhausted after ${done} of ${toFetch.length} supplements`);
           throw error;
         }
         try {
-          fetchAsset({repo, asset: {id, name: spec.asset, size, digest}, dest, timeoutMs});
+          fetchAsset({ repo, asset: { id: asset.id, name: asset.name, size: Number(asset.size), digest: asset.digest }, dest, timeoutMs });
         } catch (error) {
-          // A download killed by the clamped limit is the budget running out.
           try { budget.callTimeout(1); } catch (exhausted) {
-            if (exhausted instanceof BudgetExhausted) throw new Error(`bundle check budget exhausted after ${done} of ${wanted.length} bundles`);
+            if (exhausted instanceof BudgetExhausted) throw new Error(`verify download budget exhausted after ${done} of ${toFetch.length} supplements`);
             throw exhausted;
           }
           throw error;
         }
         const got = statSync(dest).size;
-        if (got !== size) throw new Error(`Bundle ${spec.asset} downloaded ${got} bytes, expected ${size}`);
-        if (`sha256:${sha256File(dest)}` !== digest) throw new Error(`Bundle ${spec.asset} does not match GitHub's SHA-256`);
-        files[spec.asset] = dest;
-        digests[spec.asset] = digest;
+        if (got !== asset.size) throw new Error(`Supplement ${asset.name} downloaded ${got} bytes, expected ${String(asset.size)}`);
+        if (`sha256:${sha256File(dest)}` !== asset.digest) throw new Error(`Supplement ${asset.name} does not match GitHub's SHA-256`);
+        files[asset.name] = dest;
       }
-      // Download and parse SHA256SUMS.txt directly so verify independently proves
-      // the stored manifest bytes match every asset and every locally hashed bundle.
-      const sumsDest = path.join(work, sumsAsset.name);
-      /** @type {number} */
-      let sumsTimeoutMs;
-      try {
-        sumsTimeoutMs = budget.callTimeout(DOWNLOAD_TIMEOUT_MS);
-      } catch (error) {
-        if (error instanceof BudgetExhausted) throw new Error("bundle check budget exhausted before SHA256SUMS verification");
-        throw error;
-      }
-      try {
-        fetchAsset({repo, asset: {id: sumsAsset.id, name: sumsAsset.name, size: sumsSize, digest: sumsAsset.digest}, dest: sumsDest, timeoutMs: sumsTimeoutMs});
-      } catch (error) {
-        try { budget.callTimeout(1); } catch (exhausted) {
-          if (exhausted instanceof BudgetExhausted) throw new Error("bundle check budget exhausted before SHA256SUMS verification");
-          throw exhausted;
-        }
-        throw error;
-      }
-      const sumsGot = statSync(sumsDest).size;
-      if (sumsGot !== sumsSize) throw new Error(`SHA256SUMS manifest ${sumsAsset.name} downloaded ${sumsGot} bytes, expected ${sumsSize}`);
-      if (`sha256:${sha256File(sumsDest)}` !== sumsAsset.digest) throw new Error(`SHA256SUMS manifest ${sumsAsset.name} does not match GitHub's SHA-256`);
-      const parsedSums = verifyChecksumsManifest({ version: releaseVersion, assets: allAssets, manifestText: readFileSync(sumsDest, "utf8") });
-      for (const [name, localDigest] of Object.entries(digests)) {
-        if (parsedSums.get(name) !== localDigest) {
-          throw new Error(`Downloaded bundle ${name} does not match ${sumsAsset.name}`);
+      verifyChecksumsManifest({ version: releaseVersion, assets: allAssets, manifestText: readFileSync(files[sumsAsset.name], "utf8") });
+      validateSbomDocuments({
+        spdx: readFileSync(files[spdxAsset.name], "utf8"),
+        cargo: readFileSync(files[cargoAsset.name], "utf8"),
+      });
+      for (const asset of toFetch) {
+        if (`sha256:${sha256File(files[asset.name])}` !== asset.digest) {
+          throw new Error(`Supplement ${asset.name} changed while it was being verified`);
         }
       }
-      const result = inspect({version: releaseVersion, binaries: binaries ?? [], files, workDir: work, budget});
-      if (!result.ok) throw new Error(`Bundle contents are wrong: ${result.violations.join("; ")} (${result.coverage})`);
-      for (const [name, file] of Object.entries(files)) {
-        if (`sha256:${sha256File(file)}` !== digests[name]) throw new Error(`Bundle ${name} changed while it was being inspected`);
-      }
-      if (`sha256:${sha256File(sumsDest)}` !== sumsAsset.digest) throw new Error(`SHA256SUMS manifest ${sumsAsset.name} changed while bundles were being inspected`);
-      return result.coverage;
     } finally {
-      rmSync(work, {recursive: true, force: true});
+      rmSync(work, { recursive: true, force: true });
     }
   }
   /**
@@ -930,13 +899,11 @@ export function runReleaseStage(options, run = runCommand) {
     }
     checkTag();
   }
-  /** @type {string | undefined} */
-  let coverage;
   if (stage === "finalize") {
     const assets = assetSnapshot(release);
     verifyChecksumsMetadata(release);
     checkTag();
-    coverage = checkBundleContents(release);
+    verifySupplements(release);
     checkDraft(record(api(`releases/${releaseId}`)));
     checkDraft(record(api(`releases/${releaseId}`, "PATCH", { tag_name: tag, name: `Waylode ${tag}`, body: notes })));
     const confirmed = checkDraft(record(api(`releases/${releaseId}`)));
@@ -951,7 +918,7 @@ export function runReleaseStage(options, run = runCommand) {
     if (assetSnapshot(confirmed) !== assets) throw new Error("Release assets changed during finalization");
     checkTag();
   }
-  return { release_id: String(release.id), commit, tag, stage, ...(coverage ? { bundles: coverage } : {}) };
+  return { release_id: String(release.id), commit, tag, stage };
 }
 
 /**
@@ -1008,7 +975,7 @@ export function resolveReleaseContext(env = process.env, run = runCommand) {
 export function main(argv = process.argv.slice(2)) {
   if (wantsHelp(argv)) {
     console.log(formatUsage({name: "release-state", summary: "Verify remote release provenance and manage its draft lifecycle.",
-      flags: [{flag: "prepare|check|attest|finalize|ready", description: "stage to run; uses GH_REPO, RELEASE_TAG, RELEASE_COMMIT and RELEASE_ID. attest also reads the SBOM files named by RELEASE_SBOM_SPDX and RELEASE_SBOM_CARGO. finalize also downloads the bundled installers into RELEASE_DOWNLOAD_DIR and opens them (needs gh and 7z). ready checks CI without mutating the draft or requiring the tag to already point here"}],
+      flags: [{flag: "prepare|check|attest|finalize|ready", description: "stage to run; uses GH_REPO, RELEASE_TAG, RELEASE_COMMIT and RELEASE_ID. attest also reads the SBOM files named by RELEASE_SBOM_SPDX and RELEASE_SBOM_CARGO. finalize verifies the release manifest, SHA256SUMS.txt, both SBOMs, and changelog notes (needs gh). ready checks CI without mutating the draft or requiring the tag to already point here"}],
       exits: "0 stage verified; 1 release refused or verification unavailable"}));
     return 0;
   }
@@ -1021,10 +988,6 @@ export function main(argv = process.argv.slice(2)) {
       if (!section.found) throw new Error("Changelog has no notes for release tag");
       notes = section.body;
     }
-    let binaries;
-    if (argv[0] === "finalize") {
-      binaries = declaredBinaryNames(readFileSync(path.join(REPO_ROOT, "src-tauri", "Cargo.toml"), "utf8"));
-    }
     let sboms;
     if (argv[0] === "attest") {
       const spdx = process.env.RELEASE_SBOM_SPDX;
@@ -1033,7 +996,7 @@ export function main(argv = process.argv.slice(2)) {
       sboms = {spdx: readFileSync(spdx, "utf8"), cargo: readFileSync(cargo, "utf8")};
     }
     const result = runReleaseStage({stage: argv[0], repo, tag,
-      commit, releaseId: process.env.RELEASE_ID, notes, sboms, binaries, downloadDir: process.env.RELEASE_DOWNLOAD_DIR});
+      commit, releaseId: process.env.RELEASE_ID, notes, sboms, downloadDir: process.env.RELEASE_DOWNLOAD_DIR});
     if (process.env.GITHUB_OUTPUT && result.release_id) appendFileSync(process.env.GITHUB_OUTPUT, `release_id=${result.release_id}\n`);
     console.log(JSON.stringify(result));
     return 0;

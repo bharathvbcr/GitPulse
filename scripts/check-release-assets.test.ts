@@ -16,12 +16,15 @@ import {
   createBudget,
   credentialFreeEnv,
   declaredBinaryNames,
+  extractAppImageNative,
+  extractRpmWithCpio,
   extractWithSevenZip,
   expectedAssetNames,
   expectedInstallerNames,
   inspectAppBundle,
   inspectBundleContents,
   inspectBundles,
+  inspectLocalPlatformInstallers,
   inspectReleaseAssets,
   supplementNames,
 } from "./check-release-assets.mjs";
@@ -264,16 +267,19 @@ describe("a beta ships no rpm", () => {
     expect(result.violations.sort()).toEqual(["missing: Waylode-0.2.0-1.aarch64.rpm", "missing: Waylode-0.2.0-1.x86_64.rpm"]);
   });
 
-  it("bundles a beta's Linux legs as deb and AppImage only, and leaves every other leg and every stable release to the config's targets", () => {
+  it("bundles Linux legs as deb+AppImage on beta and deb+AppImage+rpm on stable, and leaves other platforms to the config's targets", () => {
     for (const platform of ["ubuntu-22.04", "ubuntu-22.04-arm"]) {
       expect(bundleArgs(platform, beta)).toEqual(["--bundles", "deb,appimage"]);
-      expect(bundleArgs(platform, "0.2.0")).toEqual([]);
+      expect(bundleArgs(platform, "0.2.0")).toEqual(["--bundles", "deb,appimage,rpm"]);
       // The formats selected are exactly the ones the manifest expects.
-      const formats = PLATFORM_INSTALLERS[platform](beta).map((name) => name.slice(name.lastIndexOf(".") + 1).toLowerCase()).sort();
-      expect(formats).toEqual(bundleArgs(platform, beta)[1].split(",").sort());
+      const betaFormats = PLATFORM_INSTALLERS[platform](beta).map((name) => name.slice(name.lastIndexOf(".") + 1).toLowerCase()).sort();
+      expect(betaFormats).toEqual(bundleArgs(platform, beta)[1].split(",").sort());
+      const stableFormats = PLATFORM_INSTALLERS[platform]("0.2.0").map((name) => name.slice(name.lastIndexOf(".") + 1).toLowerCase()).sort();
+      expect(stableFormats).toEqual(bundleArgs(platform, "0.2.0")[1].split(",").sort());
     }
     for (const platform of ["macos-latest", "windows-latest", "windows-11-arm"]) {
       expect(bundleArgs(platform, beta)).toEqual([]);
+      expect(bundleArgs(platform, "0.2.0")).toEqual([]);
     }
     expect(() => bundleArgs("solaris", beta)).toThrow(/unknown release platform/);
   });
@@ -1427,5 +1433,317 @@ describe.skipIf(process.platform === "win32")("app bundle on disk", () => {
 
     const universalOnlyErr = await execFileAsync(process.execPath, [scriptPath, "--universal"]).catch((error) => error);
     expect(universalOnlyErr.code).toBe(2);
+
+    const verifySigOnlyErr = await execFileAsync(process.execPath, [scriptPath, "--verify-signature"]).catch((error) => error);
+    expect(verifySigOnlyErr.code).toBe(2);
+  });
+
+  it("verifies code signature on Waylode.app when verifySignature is requested", () => {
+    const cleanApp = makeApp();
+    let seenApp = "";
+    const ok = inspectAppBundle({
+      appPath: cleanApp,
+      binaries: BINS,
+      verifySignature: true,
+      verifyCodesign: (appPath) => {
+        seenApp = appPath;
+        return null;
+      },
+    });
+    expect(ok).toEqual({ ok: true, invalid: false, violations: [] });
+    expect(seenApp).toBe(cleanApp);
+
+    const badSig = inspectAppBundle({
+      appPath: cleanApp,
+      binaries: BINS,
+      verifySignature: true,
+      verifyCodesign: () => "codesign-verify: a sealed resource is missing or invalid",
+    });
+    expect(badSig.ok).toBe(false);
+    expect(badSig.invalid).toBe(false);
+    expect(badSig.violations).toEqual(["codesign-verify: a sealed resource is missing or invalid"]);
+
+    const missingTool = inspectAppBundle({
+      appPath: cleanApp,
+      binaries: BINS,
+      verifySignature: true,
+      verifyCodesign: () => {
+        throw new Error("codesign could not run: ENOENT");
+      },
+    });
+    expect(missingTool.ok).toBe(false);
+    expect(missingTool.invalid).toBe(true);
+    expect(missingTool.violations[0]).toContain("codesign could not run: ENOENT");
+  });
+});
+
+describe("inspectLocalPlatformInstallers", () => {
+  function writeLinuxTree(root: string, archMachine: number, mutate?: (usrBin: string, rootDir: string) => void) {
+    const usrBin = path.join(root, "usr", "bin");
+    mkdirSync(usrBin, { recursive: true });
+    for (const bin of BINS) {
+      writeFileSync(path.join(usrBin, bin), elf(archMachine), { mode: 0o755 });
+    }
+    mutate?.(usrBin, root);
+  }
+
+  function makeLinuxDeb(version: string, debArch: string, archMachine: number) {
+    return debOf(
+      "data.tar.gz",
+      gzipSync(tarball(...BINS.map((bin) => tarEntry(`./usr/bin/${bin}`, elf(archMachine))))),
+      debControl(version, debArch),
+    );
+  }
+
+  it("inspects .deb, .rpm, and .AppImage on stable Linux runners (x64 and arm64)", () => {
+    const dir = mkdtempSync(path.join(tmpdir(), "waylode-local-linux-"));
+    tempDirs.push(dir);
+    const debPath = path.join(dir, `Waylode_${VERSION}_amd64.deb`);
+    const rpmPath = path.join(dir, `Waylode-${VERSION}-1.x86_64.rpm`);
+    const appImagePath = path.join(dir, `Waylode_${VERSION}_amd64.AppImage`);
+    writeFileSync(debPath, makeLinuxDeb(VERSION, "amd64", 0x3e));
+    writeFileSync(rpmPath, "rpm-stub");
+    writeFileSync(appImagePath, "appimage-stub");
+
+    const rpmExtracted: string[] = [];
+    const appImageExtracted: string[] = [];
+    const result = inspectLocalPlatformInstallers({
+      platform: "ubuntu-22.04",
+      version: VERSION,
+      binaries: BINS,
+      paths: [debPath, rpmPath, appImagePath],
+      extractRpm: (archive, dest) => {
+        rpmExtracted.push(path.basename(archive));
+        writeLinuxTree(dest, 0x3e);
+      },
+      extractAppImage: (archive, dest) => {
+        appImageExtracted.push(path.basename(archive));
+        writeLinuxTree(dest, 0x3e);
+        return dest;
+      },
+    });
+    expect(result.ok).toBe(true);
+    expect(result.invalid).toBe(false);
+    expect(result.violations).toEqual([]);
+    expect(result.inspected.sort()).toEqual([
+      `Waylode-${VERSION}-1.x86_64.rpm`,
+      `Waylode_${VERSION}_amd64.AppImage`,
+      `Waylode_${VERSION}_amd64.deb`,
+    ]);
+    expect(rpmExtracted).toEqual([`Waylode-${VERSION}-1.x86_64.rpm`]);
+    expect(appImageExtracted).toEqual([`Waylode_${VERSION}_amd64.AppImage`]);
+  });
+
+  it("inspects only .deb and .AppImage on beta Linux runners and rejects missing/wrong-arch/sourcemap defects in .rpm and .AppImage", () => {
+    const dir = mkdtempSync(path.join(tmpdir(), "waylode-local-linux-beta-"));
+    tempDirs.push(dir);
+    const beta = "0.2.0-beta.2";
+    const debPath = path.join(dir, `Waylode_${beta}_arm64.deb`);
+    const appImagePath = path.join(dir, `Waylode_${beta}_aarch64.AppImage`);
+    writeFileSync(debPath, makeLinuxDeb(beta, "arm64", 0xb7));
+    writeFileSync(appImagePath, "appimage-stub");
+
+    const betaOk = inspectLocalPlatformInstallers({
+      platform: "ubuntu-22.04-arm",
+      version: beta,
+      binaries: BINS,
+      paths: [debPath, appImagePath],
+      extractAppImage: (_archive, dest) => {
+        writeLinuxTree(dest, 0xb7);
+        return dest;
+      },
+    });
+    expect(betaOk.ok).toBe(true);
+    expect(betaOk.inspected.sort()).toEqual([
+      `Waylode_${beta}_aarch64.AppImage`,
+      `Waylode_${beta}_arm64.deb`,
+    ]);
+
+    // Defect check on stable ARM: missing binary in rpm, wrong arch + sourcemap in AppImage
+    const debStable = path.join(dir, `Waylode_${VERSION}_arm64.deb`);
+    const rpmStable = path.join(dir, `Waylode-${VERSION}-1.aarch64.rpm`);
+    const appImageStable = path.join(dir, `Waylode_${VERSION}_aarch64.AppImage`);
+    writeFileSync(debStable, makeLinuxDeb(VERSION, "arm64", 0xb7));
+    writeFileSync(rpmStable, "rpm-stub");
+    writeFileSync(appImageStable, "appimage-stub");
+
+    const failed = inspectLocalPlatformInstallers({
+      platform: "ubuntu-22.04-arm",
+      version: VERSION,
+      binaries: BINS,
+      paths: [debStable, rpmStable, appImageStable],
+      extractRpm: (_archive, dest) =>
+        writeLinuxTree(dest, 0xb7, (usrBin) => {
+          rmSync(path.join(usrBin, "waylode-hook"));
+        }),
+      extractAppImage: (_archive, dest) => {
+        writeLinuxTree(dest, 0xb7, (usrBin, rootDir) => {
+          writeFileSync(path.join(usrBin, "wayloded"), elf(0x3e), { mode: 0o755 });
+          writeFileSync(path.join(rootDir, "usr", "leak.js.map"), "{}");
+        });
+        return dest;
+      },
+    });
+    expect(failed.ok).toBe(false);
+    expect(failed.invalid).toBe(false);
+    expect(failed.violations).toEqual([
+      `Waylode-${VERSION}-1.aarch64.rpm: missing: waylode-hook`,
+      `Waylode_${VERSION}_aarch64.AppImage: wrong-arch: wayloded`,
+      `Waylode_${VERSION}_aarch64.AppImage: sourcemap: usr/leak.js.map`,
+    ]);
+  });
+
+  it("inspects .msi and -setup.exe on Windows runners (x64 and arm64)", () => {
+    const dir = mkdtempSync(path.join(tmpdir(), "waylode-local-win-"));
+    tempDirs.push(dir);
+    const msiPath = path.join(dir, `Waylode_${VERSION}_x64_en-US.msi`);
+    const nsisPath = path.join(dir, `Waylode_${VERSION}_x64-setup.exe`);
+    writeFileSync(msiPath, "msi-stub");
+    writeFileSync(nsisPath, "nsis-stub");
+
+    const ok = inspectLocalPlatformInstallers({
+      platform: "windows-latest",
+      version: VERSION,
+      binaries: BINS,
+      paths: [msiPath, nsisPath],
+      extract: (archive, dest) => {
+        if (archive.endsWith(".msi")) {
+          for (const bin of BINS) {
+            writeFileSync(path.join(dest, bin === "waylode" ? "Path" : `Bin_${bin.replaceAll("-", "_")}`), pe(0x8664));
+          }
+        } else {
+          for (const bin of BINS) {
+            writeFileSync(path.join(dest, `${bin}.exe`), pe(0x8664));
+          }
+        }
+      },
+    });
+    expect(ok.ok).toBe(true);
+    expect(ok.inspected.sort()).toEqual([
+      `Waylode_${VERSION}_x64-setup.exe`,
+      `Waylode_${VERSION}_x64_en-US.msi`,
+    ]);
+  });
+
+  it("inspects macOS Waylode.app and mounted .dmg with codesign verification, always detaching the DMG even on failure", () => {
+    const dir = mkdtempSync(path.join(tmpdir(), "waylode-local-mac-"));
+    tempDirs.push(dir);
+    const dmgPath = path.join(dir, `Waylode_${VERSION}_universal.dmg`);
+    writeFileSync(dmgPath, "dmg-stub");
+
+    function populateApp(parentDir: string, mutate?: (appDir: string) => void) {
+      const appDir = path.join(parentDir, "Waylode.app");
+      mkdirSync(path.join(appDir, "Contents", "MacOS"), { recursive: true });
+      writeFileSync(
+        path.join(appDir, "Contents", "Info.plist"),
+        infoPlist(VERSION),
+      );
+      for (const bin of BINS) {
+        writeFileSync(path.join(appDir, "Contents", "MacOS", bin), universal(), { mode: 0o755 });
+      }
+      mutate?.(appDir);
+      return appDir;
+    }
+
+    const appPath = populateApp(dir);
+    const unmounted: string[] = [];
+    const ok = inspectLocalPlatformInstallers({
+      platform: "macos-latest",
+      version: VERSION,
+      binaries: BINS,
+      appPath,
+      paths: [dmgPath],
+      mountDmg: (_dmg, mountDir) => populateApp(mountDir),
+      unmountDmg: (mountDir) => unmounted.push(mountDir),
+      verifyCodesign: () => null,
+    });
+    expect(ok.violations).toEqual([]);
+    expect(ok.ok).toBe(true);
+    expect(ok.inspected.sort()).toEqual([
+      "Waylode.app",
+      `Waylode_${VERSION}_universal.dmg`,
+    ]);
+    expect(unmounted).toHaveLength(1);
+
+    const unmountedOnFail: string[] = [];
+    const badSig = inspectLocalPlatformInstallers({
+      platform: "macos-latest",
+      version: VERSION,
+      binaries: BINS,
+      appPath,
+      paths: [dmgPath],
+      mountDmg: (_dmg, mountDir) => populateApp(mountDir),
+      unmountDmg: (mountDir) => unmountedOnFail.push(mountDir),
+      verifyCodesign: (target) => (target === appPath ? null : "codesign-verify: invalid signature"),
+    });
+    expect(badSig.ok).toBe(false);
+    expect(badSig.violations).toEqual([`Waylode_${VERSION}_universal.dmg: codesign-verify: invalid signature`]);
+    expect(unmountedOnFail).toHaveLength(1);
+  });
+
+  it("extractRpmWithCpio refuses path traversal entries from cpio -t and extracts valid archives", () => {
+    if (process.platform === "win32") return;
+    const dir = mkdtempSync(path.join(tmpdir(), "waylode-rpm-stub-"));
+    tempDirs.push(dir);
+    const binDir = path.join(dir, "bin");
+    mkdirSync(binDir, { recursive: true });
+    writeFileSync(path.join(binDir, "rpm2cpio"), "#!/bin/sh\nprintf 'cpio-stream'\n", { mode: 0o755 });
+
+    // 1. Traversal entry in cpio -t must fail closed before extraction.
+    writeFileSync(
+      path.join(binDir, "cpio"),
+      '#!/bin/sh\nif [ "$1" = "-t" ]; then printf "../evil\\n"; exit 0; fi\nexit 0\n',
+      { mode: 0o755 },
+    );
+    const destTraversal = path.join(dir, "out-traversal");
+    mkdirSync(destTraversal, { recursive: true });
+    const origPath = process.env.PATH ?? "";
+    process.env.PATH = `${binDir}:${origPath}`;
+    try {
+      expect(() => extractRpmWithCpio(path.join(dir, "a.rpm"), destTraversal)).toThrow(/leaves the output directory/);
+
+      // 2. Valid listing and extraction succeeds.
+      writeFileSync(
+        path.join(binDir, "cpio"),
+        '#!/bin/sh\nif [ "$1" = "-t" ]; then printf "./usr/bin/waylode\\n"; exit 0; fi\nmkdir -p usr/bin && printf "ok" > usr/bin/waylode\n',
+        { mode: 0o755 },
+      );
+      const destOk = path.join(dir, "out-ok");
+      mkdirSync(destOk, { recursive: true });
+      extractRpmWithCpio(path.join(dir, "a.rpm"), destOk);
+      expect(readFileSync(path.join(destOk, "usr", "bin", "waylode"), "utf8")).toBe("ok");
+    } finally {
+      process.env.PATH = origPath;
+    }
+  });
+
+  it("extractAppImageNative runs with APPIMAGE_EXTRACT_AND_RUN=1 and returns squashfs-root", () => {
+    if (process.platform === "win32") return;
+    const dir = mkdtempSync(path.join(tmpdir(), "waylode-appimage-stub-"));
+    tempDirs.push(dir);
+    const appImage = path.join(dir, "Waylode.AppImage");
+    writeFileSync(
+      appImage,
+      [
+        "#!/bin/sh",
+        'if [ "$APPIMAGE_EXTRACT_AND_RUN" != "1" ]; then echo "missing env" >&2; exit 2; fi',
+        'if [ "$1" != "--appimage-extract" ]; then echo "missing flag" >&2; exit 3; fi',
+        "mkdir -p squashfs-root/usr/bin",
+        'printf "ok" > squashfs-root/usr/bin/waylode',
+      ].join("\n"),
+      { mode: 0o755 },
+    );
+    const dest = path.join(dir, "extract");
+    mkdirSync(dest, { recursive: true });
+    const root = extractAppImageNative(appImage, dest);
+    expect(root).toBe(path.join(dest, "squashfs-root"));
+    expect(readFileSync(path.join(root, "usr", "bin", "waylode"), "utf8")).toBe("ok");
+  });
+
+  it("rejects invalid --inspect-local CLI invocations with exit code 2", async () => {
+    const missingPlatform = await execFileAsync(process.execPath, [scriptPath, "--inspect-local", "[]"]).catch((error) => error);
+    expect(missingPlatform.code).toBe(2);
+    const badJson = await execFileAsync(process.execPath, [scriptPath, "--inspect-local", "{bad", "--platform", "ubuntu-22.04"]).catch((error) => error);
+    expect(badJson.code).toBe(2);
   });
 });

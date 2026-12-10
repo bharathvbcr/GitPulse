@@ -411,7 +411,7 @@ jobs:
         if: startsWith(matrix.platform, 'ubuntu-')
         run: |
           sudo apt-get update
-          sudo apt-get install -y libwebkit2gtk-4.1-dev libgtk-3-dev build-essential curl wget file libxdo-dev libssl-dev libayatana-appindicator3-dev librsvg2-dev pkg-config
+          sudo apt-get install -y libwebkit2gtk-4.1-dev libgtk-3-dev build-essential curl wget file libxdo-dev libssl-dev libayatana-appindicator3-dev librsvg2-dev pkg-config rpm2cpio cpio
 
       # tauri-action finds bun.lock and runs `bun tauri`, i.e. the package.json
       # tauri script; that script and the tauri CLI it starts run on Node.
@@ -491,6 +491,12 @@ jobs:
         env:
           ARTIFACT_PATHS: ${{ steps.tauri.outputs.artifactPaths }}
         run: node scripts/check-release-assets.mjs --bundles "$ARTIFACT_PATHS" --platform "${{ matrix.platform }}"
+
+      - name: Inspect Built Installers
+        shell: bash
+        env:
+          ARTIFACT_PATHS: ${{ steps.tauri.outputs.artifactPaths }}
+        run: node scripts/check-release-assets.mjs --inspect-local "$ARTIFACT_PATHS" --platform "${{ matrix.platform }}"
 
       # Prove LTO did not leak window-runtime symbols (RunObserver, tauri_runtime_wry)
       # into the release terminal daemon binary on the Linux legs.
@@ -871,7 +877,27 @@ jobs:
           bun tauri bundle --target universal-apple-darwin ${extra[@]+"${extra[@]}"}
 
       - name: Inspect macOS Universal App Bundle
-        run: node scripts/check-release-assets.mjs --app src-tauri/target/universal-apple-darwin/release/bundle/macos/Waylode.app --universal
+        run: node scripts/check-release-assets.mjs --app src-tauri/target/universal-apple-darwin/release/bundle/macos/Waylode.app --universal --verify-signature
+
+      - name: Inspect macOS Universal DMG
+        run: |
+          set -euo pipefail
+          version=$(node -p 'JSON.parse(require("node:fs").readFileSync("src-tauri/tauri.conf.json","utf8")).version')
+          dmg="src-tauri/target/universal-apple-darwin/release/bundle/dmg/Waylode_${version}_universal.dmg"
+          if [ ! -f "$dmg" ]; then
+            echo "::error::Missing macOS DMG: $dmg"
+            exit 1
+          fi
+          mount_dir=$(mktemp -d "${RUNNER_TEMP:-/tmp}/waylode-dmg-mount.XXXXXX")
+          cleanup() {
+            if mount | grep -Fq "on ${mount_dir} "; then
+              hdiutil detach "$mount_dir" -quiet || hdiutil detach "$mount_dir" -force -quiet || true
+            fi
+            rm -rf "$mount_dir"
+          }
+          trap cleanup EXIT
+          hdiutil attach "$dmg" -readonly -nobrowse -mountpoint "$mount_dir"
+          node scripts/check-release-assets.mjs --app "$mount_dir/Waylode.app" --universal --verify-signature
 
       # Prove LTO did not leak window-runtime symbols (RunObserver, tauri_runtime_wry)
       # into the release terminal daemon binary.
@@ -1090,14 +1116,13 @@ jobs:
     # release that looks finished while silently missing a platform.
     if: always()
     runs-on: ubuntu-latest
-    # Seven bundles are downloaded and opened before the notes are written.
-    # That check has one 10-minute budget (BUNDLE_CHECK_BUDGET_MS in
-    # scripts/release-state.mjs) and refuses by name when it runs out; with
-    # 3 minutes of setup and
-    # 10 minutes for the 10 bounded gh/git calls finalize makes around it, it
-    # fits here with 2 minutes to spare (release-workflow.test.ts counts the
-    # calls). Ten minutes was sized for the metadata check.
-    timeout-minutes: 25
+    # Every installer was inspected natively on its build runner before staging.
+    # This job downloads SHA256SUMS.txt and both SBOMs inside a 2-minute budget
+    # (BUNDLE_CHECK_BUDGET_MS in scripts/release-state.mjs), plus 1 minute of
+    # setup and 10 minutes for the 10 bounded gh/git calls finalize makes around
+    # it, fitting here with 2 minutes to spare (release-workflow.test.ts counts
+    # the calls).
+    timeout-minutes: 15
     permissions:
       # `contents: write` is the *minimum* that works here, not a convenience:
       # the REST releases API only lists draft releases for callers with push
@@ -1159,14 +1184,9 @@ jobs:
         with:
           node-version: 22
 
-      # The bundle check opens MSI and NSIS installers with 7-Zip, which the
-      # ubuntu-24.04 image ships (p7zip-full, a transitional package that
-      # pulls in 7zip). Nothing is installed here: a missing tool must fail
-      # this step by name, not be papered over.
-      - name: Confirm Bundle Inspection Tools
+      - name: Confirm Verification Tools
         run: |
           set -euo pipefail
-          command -v 7z
           command -v gh
 
       - name: Verify Draft Assets And Apply Changelog Notes
@@ -1175,22 +1195,19 @@ jobs:
           GH_REPO: ${{ github.repository }}
           RELEASE_COMMIT: ${{ needs.preflight.outputs.commit }}
           RELEASE_ID: ${{ needs.prepare.outputs.release_id }}
-          RELEASE_DOWNLOAD_DIR: ${{ runner.temp }}/bundles
         run: |
           set -euo pipefail
           node scripts/release-state.mjs finalize
           # A beta ships no rpm (see "Bundle Targets For This Version").
           if [[ "$RELEASE_TAG" == *-beta.* ]]; then
             installers="All ten installers (a beta ships no .rpm)"
-            unopened="The dmg and both AppImages are not opened."
           else
             installers="All twelve installers"
-            unopened="The dmg, both rpms and both AppImages are not opened."
           fi
           {
             echo "### Release $RELEASE_TAG — draft verified"
             echo
-            echo "$installers, both SBOMs and the canonical SHA-256 manifest have uploaded with matching SHA-256 metadata; SHA256SUMS.txt was downloaded and verified against every asset digest, and the tag, commit, draft ID, and changelog notes agree."
-            echo "Seven installers were downloaded, matched to GitHub's SHA-256 and SHA256SUMS.txt, and opened: the macOS app archive, both debs, both MSIs and both NSIS installers each hold every [[bin]] in src-tauri/Cargo.toml for their architecture and carry no source maps. $unopened"
+            echo "$installers, both SBOMs and the canonical SHA-256 manifest have uploaded with matching SHA-256 metadata; SHA256SUMS.txt and both SBOMs were downloaded and verified against every asset digest, and the tag, commit, draft ID, and changelog notes agree."
+            echo "Every installer format was inspected natively on its build runner before staging (.deb, .AppImage, and .rpm on Linux; .msi and -setup.exe on Windows; Waylode.app and mounted .dmg with codesign --verify --deep --strict on macOS) for every [[bin]] in src-tauri/Cargo.toml, matching architecture, and no source maps."
             echo "The release remains a **draft** for manual publication."
           } >> "$GITHUB_STEP_SUMMARY"
