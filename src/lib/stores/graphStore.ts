@@ -953,6 +953,7 @@ export function createGraphStore(
               revision: revision || null,
               refScope,
               knownToken,
+              utcOffsetMinutes: -new Date().getTimezoneOffset(),
             },
             { signal: controller.signal },
           );

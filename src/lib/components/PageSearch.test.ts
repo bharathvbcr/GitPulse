@@ -76,6 +76,29 @@ describe("PageSearch", () => {
     }
   });
 
+  it("renders Aa and .* toggles for a filter provider that exposes case and regex modes", () => {
+    const dispose = registerPageSearch(currentScope(), {
+      kind: "filter",
+      label: "Filter commits",
+      placeholder: "Filter commits",
+      query: () => "regex:true case:sensitive",
+      setQuery: () => {},
+      caseSensitive: () => true,
+      setCaseSensitive: () => {},
+      regex: () => true,
+      setRegex: () => {},
+    });
+    try {
+      const { body } = render(PageSearch);
+      expect(body).toContain('data-page-search="filter"');
+      expect(body).toMatch(/aria-pressed="true"[^>]*title="Match case \(case:sensitive\)"/);
+      expect(body).toMatch(/aria-pressed="true"[^>]*title="Regular expression \(regex:true\)"/);
+      expect(body).not.toContain('aria-label="Next match"');
+    } finally {
+      dispose();
+    }
+  });
+
   it("becomes a find in a diff or a file: count, case, pattern, previous and next", () => {
     const dispose = registerPageSearch(currentScope(), findProvider("needle"));
     try {

@@ -1,4 +1,6 @@
-use crate::analyzer::{DiffChurn, LanguageDetector, LanguageInfo, LocCounter};
+use crate::analyzer::{
+    DiffChurn, HistoryFilterSpec, LanguageDetector, LanguageInfo, LocCounter, MergeFilter,
+};
 use crate::engine::blame_cache;
 use crate::engine::budget;
 use crate::engine::churn_store::{self, Churn, ZERO_CHURN};
@@ -1287,7 +1289,7 @@ impl GitReader {
         skip: usize,
         max_count: usize,
         revision: Option<&str>,
-        path: Option<&str>,
+        filter: Option<&HistoryFilterSpec>,
         scope: RefScope,
     ) -> Result<Vec<RawCommitNode>, CommandError> {
         let repo = validate_repo_git_safe(repo_path)?;
@@ -1296,6 +1298,7 @@ impl GitReader {
         // History reads Git objects, not today's filesystem. A historical
         // file may now be a dangling link or live below a replaced directory.
         // Lexical confinement and a literal pathspec bound the object query.
+        let path = filter.and_then(|f| f.path.as_deref());
         let spec = match path {
             Some(file_path) => {
                 sandbox_join(&repo, file_path)?;
@@ -1329,6 +1332,7 @@ impl GitReader {
                 count,
                 revision,
                 spec.as_deref(),
+                filter,
                 scope,
                 &run,
             )?
@@ -1362,6 +1366,7 @@ impl GitReader {
                     wire,
                     revision,
                     spec.as_deref(),
+                    filter,
                     scope,
                     &run,
                 )?;
@@ -1384,16 +1389,18 @@ impl GitReader {
 
     /// One `git log` page: `count` commits after `skip`, parsed. Each distinct
     /// (skip, count) is its own kept answer in [`ref_cache`].
+    #[allow(clippy::too_many_arguments)]
     fn history_chunk(
         repo: &Path,
         skip: usize,
         count: usize,
         revision: Option<&str>,
         spec: Option<&str>,
+        filter: Option<&HistoryFilterSpec>,
         scope: RefScope,
         run: &ChunkRun<'_>,
     ) -> Result<Vec<RawCommitNode>, CommandError> {
-        let argv = history_log_args(skip, count, revision, spec, scope)?;
+        let argv = history_log_args(skip, count, revision, spec, filter, scope)?;
         let args: Vec<&str> = argv.iter().map(String::as_str).collect();
         // The graph, the history list and the AI context ask for the same
         // page at once after a change; queued identical walks share a child.
@@ -1409,7 +1416,7 @@ impl GitReader {
                 // one walk from here to the window's last chunk answers all.
                 let wire = run.chunk.saturating_add(1);
                 let rows = run.last_start + wire - skip;
-                let long = history_log_args(skip, rows, revision, spec, scope)?;
+                let long = history_log_args(skip, rows, revision, spec, filter, scope)?;
                 let long: Vec<&str> = long.iter().map(String::as_str).collect();
                 let (text, cut) = git_cli::git_text_capped_shared(repo, &long, history_walk_cap())?;
                 let mut pieces =
@@ -6490,6 +6497,7 @@ fn history_log_args(
     count: usize,
     revision: Option<&str>,
     spec: Option<&str>,
+    filter: Option<&HistoryFilterSpec>,
     scope: RefScope,
 ) -> Result<Vec<String>, CommandError> {
     let mut args: Vec<String> = Vec::new();
@@ -6504,11 +6512,82 @@ fn history_log_args(
         format!("--skip={skip}"),
         "--topo-order".to_string(),
     ]);
-    if spec.is_some() {
+    let has_predicates =
+        spec.is_some() || filter.is_some_and(HistoryFilterSpec::has_git_predicates);
+    if has_predicates {
         // Parent rewriting only. `--parents` prepends parent oids to the
         // DEFAULT log line; with a custom `--format` it adds no fields, so
         // the record layout below is untouched.
         args.push("--parents".to_string());
+    }
+    if let Some(f) = filter {
+        if let Some(ref since) = f.since {
+            if since.contains('\0') || since.trim_start().starts_with('-') {
+                return Err(format!("invalid since filter value: '{since}'").into());
+            }
+            // `--since-as-filter`, not plain `--since`: plain `--since` ends
+            // the walk at the first commit with an old committer date, so a
+            // rebased or imported commit would hide every older in-window
+            // one. The caller checks the git version first.
+            args.push(format!("--since-as-filter={since}"));
+        }
+        if let Some(ref until) = f.until {
+            if until.contains('\0') || until.trim_start().starts_with('-') {
+                return Err(format!("invalid until filter value: '{until}'").into());
+            }
+            args.push(format!("--until={until}"));
+        }
+        if f.first_parent {
+            args.push("--first-parent".to_string());
+        }
+        match f.merges {
+            Some(MergeFilter::Only) => args.push("--merges".to_string()),
+            Some(MergeFilter::No) => args.push("--no-merges".to_string()),
+            None => {}
+        }
+        let has_pattern_flag = f.author.is_some() || !f.grep.is_empty();
+        let has_any_text_matcher =
+            has_pattern_flag || f.pickaxe.is_some() || f.diff_regex.is_some();
+        if has_pattern_flag {
+            args.push(if f.regex {
+                "--extended-regexp".to_string()
+            } else {
+                "--fixed-strings".to_string()
+            });
+        }
+        if has_any_text_matcher && !f.case_sensitive {
+            args.push("--regexp-ignore-case".to_string());
+        }
+        if let Some(ref author) = f.author {
+            if author.contains('\0') {
+                return Err("invalid author filter: NUL byte is not allowed".into());
+            }
+            args.push(format!("--author={author}"));
+        }
+        if f.grep.len() > 1 {
+            args.push("--all-match".to_string());
+        }
+        for pattern in &f.grep {
+            if pattern.contains('\0') {
+                return Err("invalid grep filter: NUL byte is not allowed".into());
+            }
+            args.push(format!("--grep={pattern}"));
+        }
+        if let Some(ref pickaxe) = f.pickaxe {
+            if pickaxe.contains('\0') {
+                return Err("invalid pickaxe filter: NUL byte is not allowed".into());
+            }
+            if f.regex {
+                args.push("--pickaxe-regex".to_string());
+            }
+            args.push(format!("-S{pickaxe}"));
+        }
+        if let Some(ref diff_regex) = f.diff_regex {
+            if diff_regex.contains('\0') {
+                return Err("invalid diff-regex filter: NUL byte is not allowed".into());
+            }
+            args.push(format!("-G{diff_regex}"));
+        }
     }
     // Subjects may legally contain any byte except NUL, so the RECORD
     // terminator is %x00 — a hostile subject can no longer split the
@@ -10029,6 +10108,81 @@ mod tests {
         assert_eq!(node.author_name, "Full Name");
         assert_eq!(node.author_email, "n@e.com");
         assert_eq!(node.summary, "feat: half\x01 embedded");
+    }
+
+    #[test]
+    fn history_log_args_pushes_git_native_filter_flags() {
+        let plain = history_log_args(0, 50, None, None, None, RefScope::Named).unwrap();
+        assert!(!plain.iter().any(|a| a == "--parents"));
+        assert!(plain
+            .iter()
+            .any(|a| a == "--format=format:%H%x01%P%x01%ct%x01%s%x01%an%x01%ae%x00"));
+
+        let filter = HistoryFilterSpec {
+            path: Some("docs/Release Notes.md".to_string()),
+            author: Some("Jane Doe".to_string()),
+            since: Some("2026-11-01T00:00:00-08:00".to_string()),
+            until: Some("2026-11-30T23:59:59-08:00".to_string()),
+            first_parent: true,
+            merges: Some(MergeFilter::No),
+            grep: vec!["issue-42".to_string(), "root cause".to_string()],
+            pickaxe: Some("parse_token".to_string()),
+            diff_regex: Some(r"fn\s+parse".to_string()),
+            regex: true,
+            case_sensitive: false,
+        };
+        let args = history_log_args(
+            0,
+            50,
+            Some("main"),
+            Some(":(literal)docs/Release Notes.md"),
+            Some(&filter),
+            RefScope::Named,
+        )
+        .unwrap();
+        assert!(args.iter().any(|a| a == "--parents"));
+        assert!(args
+            .iter()
+            .any(|a| a == "--since-as-filter=2026-11-01T00:00:00-08:00"));
+        assert!(args
+            .iter()
+            .any(|a| a == "--until=2026-11-30T23:59:59-08:00"));
+        assert!(args.iter().any(|a| a == "--first-parent"));
+        assert!(args.iter().any(|a| a == "--no-merges"));
+        assert!(args.iter().any(|a| a == "--extended-regexp"));
+        assert!(args.iter().any(|a| a == "--regexp-ignore-case"));
+        assert!(args.iter().any(|a| a == "--author=Jane Doe"));
+        assert!(args.iter().any(|a| a == "--all-match"));
+        assert!(args.iter().any(|a| a == "--grep=issue-42"));
+        assert!(args.iter().any(|a| a == "--grep=root cause"));
+        assert!(args.iter().any(|a| a == "--pickaxe-regex"));
+        assert!(args.iter().any(|a| a == "-Sparse_token"));
+        assert!(args.iter().any(|a| a == r"-Gfn\s+parse"));
+        // The walk never runs the signature verifier (see
+        // `no_format_string_outside_the_one_commit_verify_runs_the_verifier`).
+        assert!(args
+            .iter()
+            .any(|a| a == "--format=format:%H%x01%P%x01%ct%x01%s%x01%an%x01%ae%x00"));
+        let sep = args
+            .iter()
+            .position(|a| a == "--")
+            .expect("pathspec separator");
+        assert_eq!(args[sep + 1], ":(literal)docs/Release Notes.md");
+    }
+
+    #[test]
+    fn history_log_args_rejects_leading_dash_in_since_and_until() {
+        let bad_since = HistoryFilterSpec {
+            since: Some("--exec=evil".to_string()),
+            ..Default::default()
+        };
+        assert!(history_log_args(0, 10, None, None, Some(&bad_since), RefScope::Named).is_err());
+
+        let bad_until = HistoryFilterSpec {
+            until: Some("-n1".to_string()),
+            ..Default::default()
+        };
+        assert!(history_log_args(0, 10, None, None, Some(&bad_until), RefScope::Named).is_err());
     }
 
     /// Regression (probe at the ceiling): the `-n` bound must admit MAX+1 so
@@ -16088,6 +16242,10 @@ __GP_PULSE__\0def456\0abc123\x001700000100\0second\0Ada\0ada@example.com\0\0\
         let repo = dir.path().canonicalize().unwrap();
         let path = repo.to_str().unwrap();
         let rows = |chunk: usize| {
+            let filter = HistoryFilterSpec {
+                path: Some("a.txt".to_string()),
+                ..Default::default()
+            };
             with_history_chunk(chunk, || {
                 eager_unhurried(|| {
                     GitReader::read_commit_history_paged(
@@ -16095,7 +16253,7 @@ __GP_PULSE__\0def456\0abc123\x001700000100\0second\0Ada\0ada@example.com\0\0\
                         0,
                         8,
                         None,
-                        Some("a.txt"),
+                        Some(&filter),
                         RefScope::Named,
                     )
                 })

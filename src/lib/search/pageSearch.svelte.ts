@@ -47,6 +47,12 @@ export interface FilterProvider extends ProviderBase {
   kind: "filter";
   /** A second narrowing shown in the field (History's branch), with its own clear. */
   chip?(): { label: string; title: string; clear(): void } | null;
+  /** Optional case-sensitivity toggle (`Aa`), backed by `case:sensitive` in the query. */
+  caseSensitive?(): boolean;
+  setCaseSensitive?(next: boolean): void;
+  /** Optional regular-expression toggle (`.*`), backed by `regex:true` in the query. */
+  regex?(): boolean;
+  setRegex?(next: boolean): void;
 }
 
 export interface FindProvider extends ProviderBase {

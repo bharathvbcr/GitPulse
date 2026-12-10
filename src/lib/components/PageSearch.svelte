@@ -212,6 +212,15 @@
     <button type="button" class="gp-seg-btn shrink-0 px-1.5! font-mono text-micro" data-active={find.regex()} aria-pressed={find.regex()} onclick={() => find.setRegex(!find.regex())} title="Regular expression">.*</button>
     <button type="button" class="gp-icon-btn shrink-0" disabled={!find.status().hasMatches} onclick={() => find.step(-1)} title="Previous match (Shift+Enter)" aria-label="Previous match"><ChevronUp size={13} /></button>
     <button type="button" class="gp-icon-btn shrink-0" disabled={!find.status().hasMatches} onclick={() => find.step(1)} title="Next match (Enter)" aria-label="Next match"><ChevronDown size={13} /></button>
+  {:else if filter}
+    {#if filter.caseSensitive && filter.setCaseSensitive}
+      {@const cs = filter.caseSensitive()}
+      <button type="button" class="gp-seg-btn shrink-0 px-1.5! text-micro" data-active={cs} aria-pressed={cs} onclick={() => filter.setCaseSensitive?.(!cs)} title="Match case (case:sensitive)">Aa</button>
+    {/if}
+    {#if filter.regex && filter.setRegex}
+      {@const rx = filter.regex()}
+      <button type="button" class="gp-seg-btn shrink-0 px-1.5! font-mono text-micro" data-active={rx} aria-pressed={rx} onclick={() => filter.setRegex?.(!rx)} title="Regular expression (regex:true)">.*</button>
+    {/if}
   {/if}
   {#if value}
     <button type="button" class="gp-icon-btn shrink-0" onclick={clear} title="Clear" aria-label="Clear search"><X size={13} /></button>
