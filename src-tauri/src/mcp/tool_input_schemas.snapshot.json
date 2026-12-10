@@ -2879,6 +2879,10 @@
         "minLength": 1,
         "type": "string"
       },
+      "include_remotes": {
+        "description": "Include a capped preview of remote-tracking branches (default false)",
+        "type": "boolean"
+      },
       "repo_path": {
         "description": "Absolute path to a git repository (at most 4096 characters)",
         "maxLength": 4096,

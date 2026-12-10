@@ -639,6 +639,81 @@ pub(crate) fn served_document(snapshot: &crate::insights::InsightsSnapshot, age_
     document
 }
 
+/// Maximum number of remote-tracking branches returned inline in status and
+/// stack summaries so payloads stay well below [`MAX_DOCUMENT_BYTES`].
+pub(crate) const REMOTE_BRANCH_CAP: usize = 64;
+
+/// Sort remote-tracking branches newest-first (by `last_commit_timestamp`),
+/// breaking ties alphabetically by name for deterministic previews.
+pub(crate) fn sort_remote_branches(branches: &mut [&crate::engine::git_reader::BranchInfo]) {
+    branches.sort_by(|a, b| {
+        b.last_commit_timestamp
+            .cmp(&a.last_commit_timestamp)
+            .then_with(|| a.name.cmp(&b.name))
+    });
+}
+
+/// Compact wire summary for one remote-tracking branch.
+pub(crate) fn remote_branch_summary(branch: &crate::engine::git_reader::BranchInfo) -> Value {
+    json!({
+        "name": branch.name,
+        "remote_name": branch.remote_name,
+        "tip_commit_id": branch.tip_commit_id,
+        "last_commit_timestamp": branch.last_commit_timestamp,
+        "last_author": branch.last_author,
+        "last_summary": branch.last_summary,
+        "commits_ahead_of_base": branch.commits_ahead_of_base,
+        "commits_behind_base": branch.commits_behind_base,
+    })
+}
+
+/// Repository ref inventory for [`status_document`]. Fails independently like
+/// the `worktrees` facet so a Git ref read error never blocks the rest of the
+/// status response.
+fn refs_facet(repo: &str) -> Value {
+    let result = (|| -> Result<Value, crate::ipc_error::CommandError> {
+        let validated = crate::engine::git_cli::validate_repo_git_safe(repo)?;
+        let branches = crate::engine::GitReader::list_branches(repo)?;
+        let tag_list = crate::engine::GitReader::list_tags(repo)?;
+        let configured_remotes = crate::engine::git_reader::configured_remote_names(&validated);
+
+        let local_branch_count = branches.iter().filter(|b| !b.is_remote).count();
+        let mut remotes: Vec<_> = branches.iter().filter(|b| b.is_remote).collect();
+        let remote_branch_count = remotes.len();
+        sort_remote_branches(&mut remotes);
+
+        let remote_branches: Vec<Value> = remotes
+            .into_iter()
+            .take(REMOTE_BRANCH_CAP)
+            .map(remote_branch_summary)
+            .collect();
+
+        Ok(json!({
+            "ok": true,
+            "local_branch_count": local_branch_count,
+            "remote_branch_count": remote_branch_count,
+            "tag_count": tag_list.tags.len(),
+            "configured_remotes": configured_remotes,
+            "truncated": remote_branch_count > REMOTE_BRANCH_CAP || tag_list.truncated,
+            "remote_branches": remote_branches,
+        }))
+    })();
+
+    match result {
+        Ok(value) => value,
+        Err(error) => json!({
+            "ok": false,
+            "error": error.message(),
+            "local_branch_count": 0,
+            "remote_branch_count": 0,
+            "tag_count": 0,
+            "configured_remotes": [],
+            "truncated": false,
+            "remote_branches": [],
+        }),
+    }
+}
+
 /// The composed repository status document.
 ///
 /// The tool dispatch calls this too — it is the one shape that genuinely had
@@ -692,11 +767,13 @@ pub fn status_document(repo: &str) -> Result<Value, String> {
             "items": [],
         }),
     };
+    let refs = refs_facet(repo);
     Ok(json!({
         "repo_path": repo,
         "ledger": ledger_status,
         "codeintel": codeintel_status,
         "worktrees": worktrees,
+        "refs": refs,
         "features": features_facet(),
     }))
 }
@@ -1315,5 +1392,139 @@ mod tests {
             "{fallback}"
         );
         assert_eq!(fallback["worktrees"]["ok"], true, "{fallback}");
+    }
+
+    #[test]
+    fn status_document_reports_refs_counts_configured_remotes_and_truncation() {
+        let (dir, repo) = trusted_repo();
+        crate::engine::git_cli::git_text(
+            dir.path(),
+            &[
+                "-c",
+                "user.name=Test",
+                "-c",
+                "user.email=test@example.com",
+                "commit",
+                "--allow-empty",
+                "-m",
+                "init",
+            ],
+        )
+        .expect("initial commit");
+        let head = crate::engine::git_cli::git_text(dir.path(), &["rev-parse", "HEAD"])
+            .expect("HEAD oid")
+            .trim()
+            .to_string();
+        crate::engine::git_cli::git_text(
+            dir.path(),
+            &[
+                "remote",
+                "add",
+                "origin",
+                "https://example.invalid/repo.git",
+            ],
+        )
+        .expect("add remote");
+        crate::engine::git_cli::git_text(dir.path(), &["branch", "feature/alpha"])
+            .expect("create local branch");
+        crate::engine::git_cli::git_text(dir.path(), &["tag", "v1.0.0"]).expect("tag 1");
+        crate::engine::git_cli::git_text(dir.path(), &["tag", "v1.1.0"]).expect("tag 2");
+
+        // Create 66 remote-tracking refs (> REMOTE_BRANCH_CAP = 64) via one update-ref stdin batch.
+        let mut batch = String::new();
+        for i in 0..66 {
+            batch.push_str(&format!(
+                "update refs/remotes/origin/remote-{i:02} {head}\n"
+            ));
+        }
+        let mut child = std::process::Command::new("git")
+            .arg("-C")
+            .arg(dir.path())
+            .args(["update-ref", "--stdin"])
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+            .expect("spawn git update-ref");
+        {
+            use std::io::Write;
+            child
+                .stdin
+                .as_mut()
+                .expect("stdin")
+                .write_all(batch.as_bytes())
+                .expect("write update-ref batch");
+        }
+        let out = child.wait_with_output().expect("wait git update-ref");
+        assert!(
+            out.status.success(),
+            "update-ref failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+
+        let status = status_document(&repo).expect("status_document");
+        let refs = &status["refs"];
+        assert_eq!(refs["ok"], true, "{refs}");
+        assert!(refs.get("error").is_none(), "{refs}");
+        assert_eq!(refs["local_branch_count"], 2, "{refs}");
+        assert_eq!(refs["remote_branch_count"], 66, "{refs}");
+        assert_eq!(refs["tag_count"], 2, "{refs}");
+        assert_eq!(refs["configured_remotes"], json!(["origin"]), "{refs}");
+        assert_eq!(refs["truncated"], true, "{refs}");
+        let preview = refs["remote_branches"].as_array().expect("remote_branches");
+        assert_eq!(preview.len(), REMOTE_BRANCH_CAP, "{refs}");
+        assert_eq!(preview[0]["remote_name"], "origin", "{preview:?}");
+        assert_eq!(preview[0]["tip_commit_id"], head, "{preview:?}");
+
+        // Verify the waylode://status resource returns the same refs facet.
+        let via_facet = repo_facet("status", &repo).expect("repo_facet status");
+        assert_eq!(via_facet["refs"]["remote_branch_count"], 66, "{via_facet}");
+        assert_eq!(via_facet["refs"]["truncated"], true, "{via_facet}");
+    }
+
+    #[test]
+    fn status_document_degrades_refs_facet_when_git_ref_scan_fails() {
+        let (dir, repo) = trusted_repo();
+        crate::engine::git_cli::git_text(
+            dir.path(),
+            &[
+                "-c",
+                "user.name=Test",
+                "-c",
+                "user.email=test@example.com",
+                "commit",
+                "--allow-empty",
+                "-m",
+                "init",
+            ],
+        )
+        .expect("initial commit");
+        // Point a loose tag ref at a missing object OID so GitReader::list_tags
+        // fails while repository_status_readonly, worktrees, codeintel, and
+        // features stay healthy.
+        let tags_dir = dir.path().join(".git").join("refs").join("tags");
+        std::fs::create_dir_all(&tags_dir).expect("refs/tags dir");
+        std::fs::write(
+            tags_dir.join("broken"),
+            "0000000000000000000000000000000000000001\n",
+        )
+        .expect("dangling tag ref");
+
+        let status = status_document(&repo).expect("status_document must not fail whole");
+        let refs = &status["refs"];
+        assert_eq!(refs["ok"], false, "{refs}");
+        assert!(
+            !refs["error"].as_str().unwrap_or_default().is_empty(),
+            "failing ref scan must report an error message: {refs}"
+        );
+        assert_eq!(refs["local_branch_count"], 0, "{refs}");
+        assert_eq!(refs["remote_branch_count"], 0, "{refs}");
+        assert_eq!(refs["tag_count"], 0, "{refs}");
+        assert_eq!(refs["truncated"], false, "{refs}");
+        assert_eq!(refs["remote_branches"], json!([]), "{refs}");
+        assert!(status["ledger"].is_object(), "{status}");
+        assert!(status["codeintel"].is_object(), "{status}");
+        assert!(status["worktrees"].is_object(), "{status}");
+        assert!(status["features"].is_object(), "{status}");
     }
 }
