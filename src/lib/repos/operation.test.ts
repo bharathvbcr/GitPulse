@@ -94,6 +94,24 @@ describe("labels", () => {
     expect(actionLabel("Merge", "continue")).toBe("Commit the merge");
     expect(actionLabel("Rebase", "continue")).toBe("Continue rebase");
   });
+
+  it("prompts for working-tree changes when a persisted rebase is paused on Edit", () => {
+    const editOp = op({
+      kind: "Rebase",
+      current_step: 2,
+      total_steps: 5,
+      conflicted_total: 0,
+      available: ["abort", "continue"],
+      pause_kind: "Edit",
+    });
+    expect(nextStep(editOp)).toMatch(/edit this commit/i);
+    expect(
+      operationStatesEqual(
+        { operation: editOp, probeFailed: false },
+        { operation: { ...editOp, pause_kind: "Conflict" }, probeFailed: false },
+      ),
+    ).toBe(false);
+  });
 });
 
 describe("progressLabel", () => {

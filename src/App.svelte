@@ -241,11 +241,13 @@
   import "./lib/diff/conflictSession";
   import { flushPendingWrites } from "./lib/async/deferredWrite";
   import { isSettingsSectionId, type SettingsSectionId } from "./lib/ui/settingsSections";
+  import type { RebaseLaunchRequest } from "./lib/rebase/planner";
 
   const isPopoutMode =
     typeof window !== "undefined" && /[?&]popout=(diff|terminal)\b/.test(window.location.search);
 
   let isRebaseModalOpen = $state(false);
+  let rebaseLaunchRequest = $state<RebaseLaunchRequest | null>(null);
   let isCloneModalOpen = $state(false);
   let isSettingsModalOpen = $state(false);
   let requestedSettingsSection = $state<SettingsSectionId | null>(null);
@@ -278,7 +280,16 @@
   let paletteOpenSignal = $state(0);
 
   function openCloneDialog() { isCloneModalOpen = true; }
-  function openRebaseDialog() { isRebaseModalOpen = true; }
+  function openRebaseDialog(arg?: Event | RebaseLaunchRequest) {
+    if (arg && typeof CustomEvent !== "undefined" && arg instanceof CustomEvent && arg.detail && typeof arg.detail === "object") {
+      rebaseLaunchRequest = arg.detail as RebaseLaunchRequest;
+    } else if (arg && (typeof Event === "undefined" || !(arg instanceof Event))) {
+      rebaseLaunchRequest = arg as RebaseLaunchRequest;
+    } else {
+      rebaseLaunchRequest = null;
+    }
+    isRebaseModalOpen = true;
+  }
   function openBranchCleanupDialog() { isBranchCleanupOpen = true; }
 
   /** Arms the palette chunk and asks it to open once it is there. */
@@ -2129,7 +2140,7 @@
        down the log that records it. -->
   <svelte:boundary failed={paneFailed} onerror={(error) => paneCrashes.report("overlays", error)}>
     {#if rebaseMounted}
-      <LazyMount load={loadRebaseModal} name="The rebase planner" props={{ isOpen: isRebaseModalOpen, onClose: () => (isRebaseModalOpen = false) }} />
+      <LazyMount load={loadRebaseModal} name="The rebase planner" props={{ isOpen: isRebaseModalOpen, launchRequest: rebaseLaunchRequest, onClose: () => { isRebaseModalOpen = false; rebaseLaunchRequest = null; } }} />
     {/if}
     {#if cloneMounted}
       <LazyMount load={loadCloneModal} name="The clone dialog" props={{ isOpen: isCloneModalOpen, onClose: () => (isCloneModalOpen = false) }} />

@@ -144,6 +144,10 @@ pub struct RepoOperation {
     /// never allowed to read as an honest empty one.
     #[serde(default)]
     pub warnings: Vec<String>,
+    /// Why a persisted GitPulse interactive rebase is paused (`Conflict` or
+    /// `Edit`). `None` for native git operations.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pause_kind: Option<crate::engine::rebase_state::RebasePauseKind>,
 }
 
 impl RepoOperation {
@@ -168,6 +172,7 @@ impl RepoOperation {
 const PROBE_ORDER: &[&str] = &[
     "rebase-merge",
     "rebase-apply",
+    crate::engine::rebase_state::REBASE_STATE_FILENAME,
     "MERGE_HEAD",
     "SQUASH_MSG",
     "CHERRY_PICK_HEAD",
@@ -186,11 +191,12 @@ const PROBE_ORDER: &[&str] = &[
 // to its string, so a reorder fails the build instead of mis-reading state.
 const IDX_REBASE_MERGE: usize = 0;
 const IDX_REBASE_APPLY: usize = 1;
-const IDX_MERGE_HEAD: usize = 2;
-const IDX_SQUASH_MSG: usize = 3;
-const IDX_CHERRY_PICK_HEAD: usize = 4;
-const IDX_REVERT_HEAD: usize = 5;
-const IDX_SEQUENCER: usize = 6;
+const IDX_GITPULSE_REBASE: usize = 2;
+const IDX_MERGE_HEAD: usize = 3;
+const IDX_SQUASH_MSG: usize = 4;
+const IDX_CHERRY_PICK_HEAD: usize = 5;
+const IDX_REVERT_HEAD: usize = 6;
+const IDX_SEQUENCER: usize = 7;
 
 /// Reports the operation `repo`'s worktree is parked in, or `None` when it is
 /// idle.
@@ -203,6 +209,77 @@ pub fn detect(repo: &Path) -> Result<Option<RepoOperation>, CommandError> {
     let Some((kind, marker)) = classify(repo, &paths, &mut warnings)? else {
         return Ok(None);
     };
+
+    if marker == paths[IDX_GITPULSE_REBASE].as_path() {
+        let (conflicted_paths, conflicted_total) = conflicted_files(repo, &mut warnings);
+        match crate::engine::rebase_state::load_state_from_path(marker) {
+            Ok(Some(state)) => {
+                let current_step = if state.current_index < state.steps.len() {
+                    Some(state.current_index + 1)
+                } else {
+                    None
+                };
+                let total_steps = Some(state.steps.len());
+                let head_ref = state.original_branch.clone();
+                let incoming_ref = state
+                    .current_step()
+                    .and_then(|s| describe_oid(repo, &s.commit_id))
+                    .or_else(|| describe_oid(repo, &state.onto_commit));
+                let pause_kind = Some(state.pause_kind);
+
+                let stale_reason = match crate::engine::rebase_state::check_stale_state(repo, &state)
+                {
+                    Ok(reason) => reason,
+                    Err(err) => Some(format!(
+                        "Could not verify persisted rebase state ({}); abort the rebase to restore safely.",
+                        err.message()
+                    )),
+                };
+                let available = if let Some(reason) = stale_reason {
+                    warnings.push(reason);
+                    vec![OperationAction::Abort]
+                } else if state.pause_kind == crate::engine::rebase_state::RebasePauseKind::Edit
+                    && conflicted_total == 0
+                {
+                    vec![OperationAction::Abort, OperationAction::Continue]
+                } else {
+                    available_actions(kind, conflicted_total)
+                };
+
+                return Ok(Some(RepoOperation {
+                    kind,
+                    current_step,
+                    total_steps,
+                    head_ref,
+                    incoming_ref,
+                    conflicted_paths,
+                    conflicted_total,
+                    available,
+                    warnings,
+                    pause_kind,
+                }));
+            }
+            Ok(None) => return Ok(None),
+            Err(err) => {
+                warnings.push(format!(
+                    "Saved rebase state could not be read ({}); abort the rebase to clean up.",
+                    err.message()
+                ));
+                return Ok(Some(RepoOperation {
+                    kind,
+                    current_step: None,
+                    total_steps: None,
+                    head_ref: head_ref_for(repo, kind, &paths, &mut warnings),
+                    incoming_ref: None,
+                    conflicted_paths,
+                    conflicted_total,
+                    available: vec![OperationAction::Abort],
+                    warnings,
+                    pause_kind: None,
+                }));
+            }
+        }
+    }
 
     let (current_step, total_steps) = progress(kind, &paths, marker, &mut warnings);
     let head_ref = head_ref_for(repo, kind, &paths, &mut warnings);
@@ -220,6 +297,7 @@ pub fn detect(repo: &Path) -> Result<Option<RepoOperation>, CommandError> {
         conflicted_total,
         available,
         warnings,
+        pause_kind: None,
     }))
 }
 
@@ -273,6 +351,7 @@ fn classify<'a>(
         }
         let kind = match *probe {
             "rebase-merge" => OperationKind::Rebase,
+            crate::engine::rebase_state::REBASE_STATE_FILENAME => OperationKind::Rebase,
             // `rebase-apply/` is shared by the apply-backend rebase and by
             // `git am`. git tells them apart by which marker the directory
             // carries; guessing wrong offers `git rebase --abort` for a
@@ -781,10 +860,10 @@ pub fn action_argv(kind: OperationKind, action: OperationAction) -> Vec<&'static
 pub fn run_action_with<J, V>(
     repo_path: &str,
     action: OperationAction,
-    judge: J,
+    mut judge: J,
 ) -> Result<(V, String), CommandError>
 where
-    J: FnOnce(&[&str]) -> Result<V, CommandError>,
+    J: FnMut(&[&str]) -> Result<V, CommandError>,
 {
     let repo = validate_repo(repo_path)?;
     let lock = repo_mutation_lock(&repo);
@@ -829,6 +908,76 @@ where
         .into());
     }
 
+    // Persisted GitPulse interactive rebase sessions live in the per-worktree
+    // git directory and are resumed through GitWriter's cherry-pick replay loop
+    // so every mutating git command passes through `judge` under this lock.
+    let state_path = crate::engine::rebase_state::state_file_path(&repo)?;
+    if state_path.exists() {
+        if action == OperationAction::Continue {
+            git_text(
+                &repo,
+                &[
+                    "-c",
+                    "core.whitespace=-blank-at-eol,-blank-at-eof,-space-before-tab,-indent-with-non-tab,-tab-in-indent,cr-at-eol",
+                    "diff",
+                    "--cached",
+                    "--check",
+                    "--no-ext-diff",
+                    "--no-color",
+                ],
+            )
+            .map_err(|error| {
+                error.wrap(|error| {
+                    format!(
+                        "Cannot continue: the staged integrity check failed. Review the staged changes. {error}"
+                    )
+                })
+            })?;
+        }
+
+        let mut last_verdict: Option<V> = None;
+        let mut gate = |argv: &[&str]| -> Result<(), CommandError> {
+            last_verdict = Some(judge(argv)?);
+            Ok(())
+        };
+
+        let output = match action {
+            OperationAction::Abort => {
+                let state = crate::engine::rebase_state::load_state(&repo)
+                    .ok()
+                    .flatten();
+                crate::engine::git_writer::GitWriter::abort_persisted_rebase_locked(
+                    &repo,
+                    state.as_ref(),
+                    &mut gate,
+                )?
+            }
+            OperationAction::Continue => {
+                let mut state = crate::engine::rebase_state::load_state(&repo)?
+                    .ok_or_else(|| CommandError::from("No persisted rebase state found"))?;
+                crate::engine::git_writer::GitWriter::continue_persisted_rebase_locked(
+                    &repo, &mut state, &mut gate,
+                )?
+            }
+            OperationAction::Skip => {
+                let mut state = crate::engine::rebase_state::load_state(&repo)?
+                    .ok_or_else(|| CommandError::from("No persisted rebase state found"))?;
+                crate::engine::git_writer::GitWriter::skip_persisted_rebase_locked(
+                    &repo, &mut state, &mut gate,
+                )?
+            }
+        };
+
+        let verdict = match last_verdict {
+            Some(v) => v,
+            None => {
+                let fallback = action_argv(operation.kind, action);
+                judge(&fallback)?
+            }
+        };
+        return Ok((verdict, output));
+    }
+
     let argv = action_argv(operation.kind, action);
     // Judged inside the lock, from the same rendering that runs below. A
     // refusal returns before anything is executed.
@@ -867,6 +1016,10 @@ mod tests {
         // progress — a silent wrong answer. This makes that a test failure.
         assert_eq!(PROBE_ORDER[IDX_REBASE_MERGE], "rebase-merge");
         assert_eq!(PROBE_ORDER[IDX_REBASE_APPLY], "rebase-apply");
+        assert_eq!(
+            PROBE_ORDER[IDX_GITPULSE_REBASE],
+            crate::engine::rebase_state::REBASE_STATE_FILENAME
+        );
         assert_eq!(PROBE_ORDER[IDX_MERGE_HEAD], "MERGE_HEAD");
         assert_eq!(PROBE_ORDER[IDX_SQUASH_MSG], "SQUASH_MSG");
         assert_eq!(PROBE_ORDER[IDX_CHERRY_PICK_HEAD], "CHERRY_PICK_HEAD");

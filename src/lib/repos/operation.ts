@@ -30,6 +30,9 @@ export type OperationKind =
 /** Mirrors the Rust `OperationAction` under `rename_all = "lowercase"`. */
 export type OperationAction = "abort" | "continue" | "skip";
 
+/** Mirrors the Rust `RebasePauseKind` for persisted GitPulse rebases. */
+export type RebasePauseKind = "Conflict" | "Edit";
+
 /** Wire shape of `cmd_repo_operation`; snake_case like every other command. */
 export interface RepoOperation {
   kind: OperationKind;
@@ -41,6 +44,7 @@ export interface RepoOperation {
   conflicted_total: number;
   available: OperationAction[];
   warnings?: string[];
+  pause_kind?: RebasePauseKind;
 }
 
 /**
@@ -148,6 +152,9 @@ export function nextStep(op: RepoOperation): string {
     return `Resolve ${files} in ${describeDestination("work", "overview")}, stage the result, then continue.`;
   }
   if (op.available.includes("continue")) {
+    if (op.pause_kind === "Edit") {
+      return "Paused to edit this commit — make your changes, amend or stage them, then continue.";
+    }
     return "All conflicts are resolved — continue to finish the operation.";
   }
   // No conflicts and no continue offered: git is waiting on something this
@@ -297,6 +304,7 @@ export function operationStatesEqual(a: OperationState, b: OperationState): bool
     left.head_ref === right.head_ref &&
     left.incoming_ref === right.incoming_ref &&
     left.conflicted_total === right.conflicted_total &&
+    (left.pause_kind ?? null) === (right.pause_kind ?? null) &&
     stringListsEqual(left.conflicted_paths, right.conflicted_paths) &&
     stringListsEqual(left.available, right.available) &&
     stringListsEqual(left.warnings ?? [], right.warnings ?? [])

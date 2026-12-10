@@ -322,10 +322,13 @@ pub async fn cmd_repo_operation_action(
         // would let a concurrent abort change the operation in between, so the
         // gate would approve `git rebase --abort` while a cherry-pick abort is
         // what actually ran.
-        let (policy, output) =
-            crate::engine::repo_op::run_action_with(&repo_path, action, |argv| {
-                guard(&repo_path, argv).map_err(CommandError::from)
-            })?;
+        let fold = VerdictFold::default();
+        let (_, output) = crate::engine::repo_op::run_action_with(&repo_path, action, |argv| {
+            let verdict = guard(&repo_path, argv).map_err(CommandError::from)?;
+            fold.record(verdict);
+            Ok(())
+        })?;
+        let policy = fold.finish().unwrap_or_else(no_git_verdict);
         Ok(Guarded { policy, output })
     })
     .await

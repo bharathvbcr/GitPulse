@@ -258,6 +258,7 @@
     "allow-cmd-list-branches",
     "allow-cmd-list-folder-files",
     "allow-cmd-list-op-snapshots",
+    "allow-cmd-list-rebase-range",
     "allow-cmd-list-remotes",
     "allow-cmd-list-repo-files",
     "allow-cmd-list-submodules",

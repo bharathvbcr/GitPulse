@@ -25,6 +25,7 @@ pub mod object_quarantine;
 pub mod portless;
 pub mod process;
 pub mod provenance;
+pub mod rebase_state;
 pub mod ref_cache;
 pub mod remotes;
 pub mod repo_op;
@@ -70,9 +71,10 @@ pub use git_reader::{
 };
 pub use git_writer::{
     GitWriter, OpRefEntry, OpSnapshotList, OpSnapshotSummary, OpUndoExpectation, OpUndoOutcome,
-    OpUndoPlan, RebaseActionKind, RebaseStep, ResetMode,
+    OpUndoPlan, RebaseActionKind, RebaseRangeCommit, RebaseStep, ResetMode,
 };
 pub use provenance::{ProvenanceFreshness, SessionEpisodeNote, VerificationNote};
+pub use rebase_state::RebasePauseKind;
 pub use remotes::{RemoteChange, RemoteInfo, RemoteList};
 pub use repo_op::{OperationAction, OperationKind, RepoOperation};
 pub use stash::{StashAction, StashEntry};
