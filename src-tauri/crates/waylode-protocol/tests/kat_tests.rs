@@ -1432,3 +1432,312 @@ fn kat_cross_language_vector_files_match_byte_for_byte() {
     .unwrap();
     assert_eq!(re_signed, signed_steer);
 }
+
+#[test]
+fn kat_spend_telemetry_stop_kill_all_breakers_and_spend_alert() {
+    use waylode_protocol::crypto::{
+        sign_breaker_policy_update_req_software, sign_emergency_stop_all_req_software,
+        sign_session_stop_req_software, verify_breaker_policy_update_req,
+        verify_emergency_stop_all_req, verify_session_stop_req,
+    };
+    use waylode_protocol::wire::{
+        BreakerPolicyUpdateAckPayload, EmergencyStopAllAckPayload, SessionSpendTelemetry,
+        SessionStopAckPayload, SessionStopResult, SignedBreakerPolicyUpdateReq,
+        SignedEmergencyStopAllReq, SignedSessionStopReq, SpendBreakerConfigWire,
+        SpendBreakerStatusWire, SpendTelemetrySnapshot, StopOutcome,
+    };
+
+    let id_pub = ed25519_public_from_secret(&IDENTITY_SEED);
+    let mob_ed_pub = ed25519_public_from_secret(&MOBILE_ED_SEED);
+    let mob_x_pub = x25519_public_from_secret(&MOBILE_X_SECRET);
+    let mob_p256_pub = p256_compressed_pub(&MOBILE_P256_SECRET);
+
+    let mob_cert = issue_device_certificate(
+        &IDENTITY_SEED,
+        "dev_mobile_01",
+        DeviceKind::Mobile,
+        "iPhone",
+        &mob_ed_pub,
+        &mob_x_pub,
+        Some(&mob_p256_pub),
+        NOW - 60,
+        NOW + 3600,
+    )
+    .unwrap();
+    let rev_list = issue_revocation_list(&IDENTITY_SEED, 1, NOW - 60, NOW + 3600, vec![]).unwrap();
+    let revoked_list = issue_revocation_list(
+        &IDENTITY_SEED,
+        2,
+        NOW - 60,
+        NOW + 3600,
+        vec!["dev_mobile_01".to_string()],
+    )
+    .unwrap();
+
+    // 1. WakePushKind::SpendAlert wire format
+    let wake = WakePushFrame {
+        v: GPTF_VERSION,
+        kind: WakePushKind::SpendAlert,
+        host_device: "dev_host_01".to_string(),
+        stream_seq: 99,
+        expires_at: NOW + 600,
+        preview_ct_b64: None,
+    };
+    let wake_val = serde_json::to_value(&wake).unwrap();
+    assert_eq!(wake_val["kind"], "spend_alert");
+    assert_eq!(
+        serde_json::from_value::<WakePushFrame>(wake_val).unwrap(),
+        wake
+    );
+
+    // 2. SignedSessionStopReq verification, tamper, expiry, revocation, and deny_unknown_fields
+    let stop_req = sign_session_stop_req_software(
+        &MOBILE_P256_SECRET,
+        "dev_mobile_01",
+        "dev_host_01",
+        "req_stop_1",
+        "mavi:sess-1",
+        Some("runaway loop"),
+        "nonce_stop_1",
+        NOW - 10,
+        NOW + 120,
+    )
+    .unwrap();
+    verify_session_stop_req(
+        &stop_req,
+        &mob_cert,
+        &id_pub,
+        "dev_host_01",
+        RevocationPolicy::Enforced {
+            list: &rev_list,
+            min_version: 1,
+        },
+        NOW,
+    )
+    .expect("valid session stop req");
+
+    let mut tampered_stop = stop_req.clone();
+    tampered_stop.session_key = "mavi:sess-2".to_string();
+    assert!(matches!(
+        verify_session_stop_req(
+            &tampered_stop,
+            &mob_cert,
+            &id_pub,
+            "dev_host_01",
+            RevocationPolicy::Enforced {
+                list: &rev_list,
+                min_version: 1,
+            },
+            NOW,
+        ),
+        Err(ProtocolError::BadSignature(_))
+    ));
+    assert!(matches!(
+        verify_session_stop_req(
+            &stop_req,
+            &mob_cert,
+            &id_pub,
+            "dev_host_01",
+            RevocationPolicy::Enforced {
+                list: &revoked_list,
+                min_version: 2,
+            },
+            NOW,
+        ),
+        Err(ProtocolError::Revoked(_))
+    ));
+    let mut smuggled_stop = serde_json::to_value(&stop_req).unwrap();
+    smuggled_stop
+        .as_object_mut()
+        .unwrap()
+        .insert("pty_input".to_string(), json!(true));
+    assert!(serde_json::from_value::<SignedSessionStopReq>(smuggled_stop).is_err());
+
+    // 3. SignedEmergencyStopAllReq verification, expiry, and deny_unknown_fields
+    let kill_req = sign_emergency_stop_all_req_software(
+        &MOBILE_P256_SECRET,
+        "dev_mobile_01",
+        "dev_host_01",
+        "req_kill_1",
+        Some("daily breaker tripped"),
+        "nonce_kill_1",
+        NOW - 10,
+        NOW + 120,
+    )
+    .unwrap();
+    verify_emergency_stop_all_req(
+        &kill_req,
+        &mob_cert,
+        &id_pub,
+        "dev_host_01",
+        RevocationPolicy::Enforced {
+            list: &rev_list,
+            min_version: 1,
+        },
+        NOW,
+    )
+    .expect("valid kill-all req");
+    assert!(matches!(
+        verify_emergency_stop_all_req(
+            &kill_req,
+            &mob_cert,
+            &id_pub,
+            "dev_host_01",
+            RevocationPolicy::Enforced {
+                list: &rev_list,
+                min_version: 1,
+            },
+            NOW + 300,
+        ),
+        Err(ProtocolError::Expired(_))
+    ));
+    let mut smuggled_kill = serde_json::to_value(&kill_req).unwrap();
+    smuggled_kill
+        .as_object_mut()
+        .unwrap()
+        .insert("extra".to_string(), json!(1));
+    assert!(serde_json::from_value::<SignedEmergencyStopAllReq>(smuggled_kill).is_err());
+
+    // 4. SignedBreakerPolicyUpdateReq verification, tamper, and deny_unknown_fields
+    let policy_req = sign_breaker_policy_update_req_software(
+        &MOBILE_P256_SECRET,
+        "dev_mobile_01",
+        "dev_host_01",
+        "req_pol_1",
+        true,
+        Some(50_000_000_000),
+        Some(10_000_000_000),
+        "nonce_pol_1",
+        NOW - 10,
+        NOW + 120,
+    )
+    .unwrap();
+    verify_breaker_policy_update_req(
+        &policy_req,
+        &mob_cert,
+        &id_pub,
+        "dev_host_01",
+        RevocationPolicy::Enforced {
+            list: &rev_list,
+            min_version: 1,
+        },
+        NOW,
+    )
+    .expect("valid breaker policy req");
+    let mut tampered_policy = policy_req.clone();
+    tampered_policy.daily_cap_nano_usd = Some(99_000_000_000);
+    assert!(matches!(
+        verify_breaker_policy_update_req(
+            &tampered_policy,
+            &mob_cert,
+            &id_pub,
+            "dev_host_01",
+            RevocationPolicy::Enforced {
+                list: &rev_list,
+                min_version: 1,
+            },
+            NOW,
+        ),
+        Err(ProtocolError::BadSignature(_))
+    ));
+    let mut smuggled_pol = serde_json::to_value(&policy_req).unwrap();
+    smuggled_pol
+        .as_object_mut()
+        .unwrap()
+        .insert("bypass".to_string(), json!(true));
+    assert!(serde_json::from_value::<SignedBreakerPolicyUpdateReq>(smuggled_pol).is_err());
+
+    // 5. ControlPlaneEvent round-trip for all 7 new variants
+    let breakers = SpendBreakerConfigWire {
+        enabled: true,
+        daily_cap_nano_usd: Some(50_000_000_000),
+        session_cap_nano_usd: Some(10_000_000_000),
+    };
+    let breaker_status = SpendBreakerStatusWire {
+        armed: true,
+        tripped: false,
+        daily_tripped: false,
+        tripped_sessions: vec![],
+        reason: None,
+    };
+    let events = vec![
+        ControlPlaneEvent::SpendTelemetryUpdate {
+            host_epoch: 1,
+            seq: 7,
+            telemetry: SpendTelemetrySnapshot {
+                host_id: "dev_host_01".to_string(),
+                period_ym: "2026-12".to_string(),
+                pricing_source: "embedded".to_string(),
+                today_cost_nano_usd: 12_500_000_000,
+                month_cost_nano_usd: 42_000_000_000,
+                host_burn_rate_nano_usd_per_hour: 3_000_000_000,
+                total_input_tokens: 100_000,
+                total_output_tokens: 25_000,
+                total_cache_read_tokens: 50_000,
+                total_cache_creation_tokens: 10_000,
+                sessions: vec![SessionSpendTelemetry {
+                    session_id: "mavi:sess-1".to_string(),
+                    agent_kind: "claude".to_string(),
+                    model: "claude-sonnet-4-6".to_string(),
+                    input_tokens: 100_000,
+                    output_tokens: 25_000,
+                    cache_read_tokens: 50_000,
+                    cache_creation_tokens: 10_000,
+                    cost_nano_usd: 12_500_000_000,
+                    burn_rate_nano_usd_per_hour: 3_000_000_000,
+                    tripped: false,
+                }],
+                breakers: breakers.clone(),
+                breaker_status: breaker_status.clone(),
+                generated_at_ms: NOW * 1000,
+            },
+        },
+        ControlPlaneEvent::SessionStopReq { req: stop_req },
+        ControlPlaneEvent::SessionStopAck {
+            ack: SessionStopAckPayload {
+                request_id: "req_stop_1".to_string(),
+                host_id: "dev_host_01".to_string(),
+                result: SessionStopResult {
+                    session_key: "mavi:sess-1".to_string(),
+                    harness: "mavi".to_string(),
+                    outcome: StopOutcome::Stopped,
+                    detail: None,
+                },
+                resolved_at: NOW,
+            },
+        },
+        ControlPlaneEvent::EmergencyStopAllReq { req: kill_req },
+        ControlPlaneEvent::EmergencyStopAllAck {
+            ack: EmergencyStopAllAckPayload {
+                request_id: "req_kill_1".to_string(),
+                host_id: "dev_host_01".to_string(),
+                accepted: true,
+                results: vec![SessionStopResult {
+                    session_key: "codex:thr-1".to_string(),
+                    harness: "codex".to_string(),
+                    outcome: StopOutcome::Stopped,
+                    detail: None,
+                }],
+                reason: None,
+                resolved_at: NOW,
+            },
+        },
+        ControlPlaneEvent::BreakerPolicyUpdateReq { req: policy_req },
+        ControlPlaneEvent::BreakerPolicyUpdateAck {
+            ack: BreakerPolicyUpdateAckPayload {
+                request_id: "req_pol_1".to_string(),
+                host_id: "dev_host_01".to_string(),
+                accepted: true,
+                breakers: Some(breakers),
+                breaker_status: Some(breaker_status),
+                reason: None,
+                resolved_at: NOW,
+            },
+        },
+    ];
+    for ev in events {
+        let raw = serde_json::to_vec(&ev).unwrap();
+        let decoded: ControlPlaneEvent = serde_json::from_slice(&raw).unwrap();
+        assert_eq!(decoded, ev);
+    }
+}

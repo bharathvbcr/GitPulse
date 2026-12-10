@@ -1,11 +1,14 @@
 import { useMemo, useState } from "react";
 import { Pressable, ScrollView, StyleSheet, Text, View } from "react-native";
 import { useRouter } from "expo-router";
+import { BudgetKillSwitchBar } from "@/components/BudgetKillSwitchBar";
 import { CapabilityBadge } from "@/components/CapabilityBadge";
 import { ProbeGapCard } from "@/components/ProbeGapCard";
+import { SpendBreakersSheet } from "@/components/SpendBreakersSheet";
 import { SubagentTree } from "@/components/SubagentTree";
 import {
   deriveCapabilityBadges,
+  formatNanoUsd,
   type HarnessKind,
   type SessionSnapshot,
 } from "@/protocol/types";
@@ -27,8 +30,23 @@ const FILTERS: ReadonlyArray<{ id: InboxFilter; label: string }> = [
 
 export default function UnifiedInboxScreen() {
   const router = useRouter();
-  const { state, dismissBanner, resyncNow } = useControlPlane();
+  const {
+    state,
+    dismissBanner,
+    resyncNow,
+    launchNativeEmergencyStopAllSheet,
+    launchNativeBreakerPolicySheet,
+  } = useControlPlane();
   const [filter, setFilter] = useState<InboxFilter>("all");
+  const [breakersSheetOpen, setBreakersSheetOpen] = useState(false);
+
+  const spendBySession = useMemo(() => {
+    const map = new Map<string, { cost_nano_usd: number; burn_rate_nano_usd_per_hour: number; tripped: boolean }>();
+    for (const row of state.spendSummary?.sessions ?? []) {
+      map.set(row.session_id, row);
+    }
+    return map;
+  }, [state.spendSummary]);
 
   const filteredSessions = useMemo<readonly SessionSnapshot[]>(() => {
     if (filter === "all" || filter === "gaps") return state.sessions;
@@ -68,6 +86,18 @@ export default function UnifiedInboxScreen() {
           </Pressable>
         </View>
       </View>
+
+      {/* Host-Wide Budget & Emergency Kill Switch Bar */}
+      <BudgetKillSwitchBar
+        spendSummary={state.spendSummary}
+        breakerConfig={state.breakerConfig}
+        lastEmergencyStopAck={state.lastEmergencyStopAck}
+        activeSessionCount={state.sessions.length}
+        onOpenBreakers={() => setBreakersSheetOpen(true)}
+        onEmergencyStopAll={async () => {
+          await launchNativeEmergencyStopAllSheet("Emergency kill-all from Unified Inbox");
+        }}
+      />
 
       {/* Banners (not_applied late decisions, steering_expired, cursor_gap, revoked) */}
       {state.banners.map((banner) => (
@@ -170,6 +200,11 @@ export default function UnifiedInboxScreen() {
         ) : (
           filteredSessions.map((session) => {
             const badges = deriveCapabilityBadges(session);
+            const sessionSpend =
+              spendBySession.get(session.session_key) ??
+              (session.provider_session_id
+                ? spendBySession.get(session.provider_session_id)
+                : undefined);
             return (
               <Pressable
                 key={session.session_key}
@@ -193,6 +228,19 @@ export default function UnifiedInboxScreen() {
                   {session.branch ?? "detached"} • {session.worktree_path}
                 </Text>
 
+                {sessionSpend && (
+                  <Text
+                    style={[
+                      styles.spendLine,
+                      sessionSpend.tripped ? styles.spendLineTripped : undefined,
+                    ]}
+                  >
+                    Spend: {formatNanoUsd(sessionSpend.cost_nano_usd)} •{" "}
+                    {formatNanoUsd(sessionSpend.burn_rate_nano_usd_per_hour)}/hr
+                    {sessionSpend.tripped ? " • BREAKER TRIPPED" : ""}
+                  </Text>
+                )}
+
                 <View style={styles.badgesWrap}>
                   {badges.map((badge) => (
                     <CapabilityBadge key={badge.label} badge={badge} />
@@ -212,6 +260,16 @@ export default function UnifiedInboxScreen() {
           })
         )}
       </View>
+
+      <SpendBreakersSheet
+        visible={breakersSheetOpen}
+        breakerConfig={state.breakerConfig ?? state.spendSummary?.breakers ?? null}
+        breakerStatus={state.spendSummary?.breaker_status ?? null}
+        onClose={() => setBreakersSheetOpen(false)}
+        onSubmitPolicy={async (params) => {
+          await launchNativeBreakerPolicySheet(params);
+        }}
+      />
     </ScrollView>
   );
 }
@@ -298,6 +356,16 @@ const styles = StyleSheet.create({
   harnessTag: { color: colors.accent, fontSize: 11, fontWeight: "700" },
   sessionTitle: { color: colors.text, fontSize: 13, marginTop: 4 },
   branchText: { color: colors.textDim, fontFamily: "Courier", fontSize: 11, marginTop: 2 },
+  spendLine: {
+    color: colors.accent,
+    fontFamily: "Courier",
+    fontSize: 11,
+    marginTop: 4,
+    fontWeight: "700",
+  },
+  spendLineTripped: {
+    color: colors.danger,
+  },
   badgesWrap: { flexDirection: "row", flexWrap: "wrap", gap: spacing.xs, marginTop: spacing.sm },
   attentionLine: { color: colors.warning, fontSize: 12, marginTop: spacing.sm, fontWeight: "600" },
   emptyCard: {

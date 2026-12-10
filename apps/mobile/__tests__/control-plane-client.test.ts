@@ -575,4 +575,212 @@ describe("C1: Fail-closed Noise IK E2EE + Ed25519 signing + HTTPS/WSS enforcemen
     expect(rawSocketOpened).toBe(false);
     expect(closeReasons[0]).toBe("relay_auth_sign_failed");
   });
+
+  it("handles decoupled spend_telemetry_update without enlarging SessionSnapshot and alerts on trip", () => {
+    const { client, sent, getSocket } = createHarness();
+    client.connect();
+    getSocket().onopen?.();
+    sent.length = 0;
+
+    client.applyEvent({
+      type: "inbox_snapshot",
+      host_epoch: 1,
+      seq: 10,
+      sessions: [makeAntigravityIdleSession()],
+      open_tickets: [],
+      probe_gaps: [],
+    });
+
+    // Apply untripped spend telemetry update
+    client.applyEvent({
+      type: "spend_telemetry_update",
+      host_epoch: 1,
+      seq: 11,
+      telemetry: {
+        host_id: "host-1",
+        period_ym: "2026-12",
+        pricing_source: "embedded",
+        today_cost_nano_usd: 12_500_000_000,
+        month_cost_nano_usd: 45_000_000_000,
+        host_burn_rate_nano_usd_per_hour: 4_200_000_000,
+        total_input_tokens: 150_000,
+        total_output_tokens: 45_000,
+        total_cache_read_tokens: 10_000,
+        total_cache_creation_tokens: 2_000,
+        sessions: [
+          {
+            session_id: "agy:repo:1",
+            agent_kind: "antigravity",
+            model: "claude-sonnet-4-6",
+            input_tokens: 150_000,
+            output_tokens: 45_000,
+            cache_read_tokens: 10_000,
+            cache_creation_tokens: 2_000,
+            cost_nano_usd: 12_500_000_000,
+            burn_rate_nano_usd_per_hour: 4_200_000_000,
+            tripped: false,
+          },
+        ],
+        breakers: {
+          enabled: true,
+          daily_cap_nano_usd: 25_000_000_000,
+          session_cap_nano_usd: 15_000_000_000,
+        },
+        breaker_status: {
+          armed: true,
+          tripped: false,
+          daily_tripped: false,
+        },
+        generated_at_ms: 1_700_000_100_000,
+      },
+    });
+
+    expect(client.getState().spendSummary?.today_cost_nano_usd).toBe(12_500_000_000);
+    expect(client.getState().breakerConfig?.daily_cap_nano_usd).toBe(25_000_000_000);
+    expect(client.getState().sessions).toHaveLength(1);
+    expect("cost_nano_usd" in (client.getState().sessions[0] as unknown as Record<string, unknown>)).toBe(false);
+    expect(client.getState().banners.filter((b) => b.kind === "spend_alert")).toHaveLength(0);
+
+    // Transition into tripped breaker emits spend_alert banner
+    client.applyEvent({
+      type: "spend_telemetry_update",
+      host_epoch: 1,
+      seq: 12,
+      telemetry: {
+        ...client.getState().spendSummary!,
+        today_cost_nano_usd: 26_000_000_000,
+        breaker_status: {
+          armed: true,
+          tripped: true,
+          daily_tripped: true,
+          reason: "Daily spend $26.00 exceeded cap $25.00",
+        },
+      },
+    });
+    expect(client.getState().banners[0]?.kind).toBe("spend_alert");
+    expect(client.getState().banners[0]?.severity).toBe("error");
+  });
+
+  it("sends signed stopSession, emergencyStopAll, and updateBreakerPolicy and processes acks", () => {
+    const { client, sent, getSocket } = createHarness();
+    client.connect();
+    getSocket().onopen?.();
+    sent.length = 0;
+
+    client.stopSession({
+      host_id: "host-1",
+      request_id: "stop-1",
+      session_key: "mavi-1",
+      reason: "Looping agent",
+      nonce: "nonce-stop-1",
+      issued_at: 1_700_000_000,
+      expires_at: 1_700_000_300,
+      device_id: "ios-device-1",
+      sig_p256_der_b64: "MEUCIQDstop==",
+    });
+    expect(sent).toContainEqual(
+      expect.objectContaining({
+        type: "session_stop_req",
+        req: expect.objectContaining({ session_key: "mavi-1", request_id: "stop-1" }),
+      }),
+    );
+
+    client.applyEvent({
+      type: "session_stop_ack",
+      ack: {
+        request_id: "stop-1",
+        host_id: "host-1",
+        result: {
+          session_key: "mavi-1",
+          harness: "mavi",
+          outcome: "stopped",
+          detail: "Halted Mavi session",
+        },
+        resolved_at: 1_700_000_005,
+      },
+    });
+    expect(client.getState().lastSessionStopAck?.result.outcome).toBe("stopped");
+
+    client.emergencyStopAll({
+      host_id: "host-1",
+      request_id: "killall-1",
+      reason: "Runaway spend",
+      nonce: "nonce-killall-1",
+      issued_at: 1_700_000_000,
+      expires_at: 1_700_000_300,
+      device_id: "ios-device-1",
+      sig_p256_der_b64: "MEUCIQDkillall==",
+    });
+    expect(sent).toContainEqual(
+      expect.objectContaining({
+        type: "emergency_stop_all_req",
+        req: expect.objectContaining({ request_id: "killall-1" }),
+      }),
+    );
+
+    client.applyEvent({
+      type: "emergency_stop_all_ack",
+      ack: {
+        request_id: "killall-1",
+        host_id: "host-1",
+        accepted: true,
+        results: [
+          { session_key: "mavi-1", harness: "mavi", outcome: "stopped" },
+          { session_key: "thread-2", harness: "codex", outcome: "stopped" },
+        ],
+        resolved_at: 1_700_000_006,
+      },
+    });
+    expect(client.getState().lastEmergencyStopAck?.results).toHaveLength(2);
+    expect(client.getState().banners[0]?.title).toContain("2/2 halted");
+
+    client.updateBreakerPolicy({
+      host_id: "host-1",
+      request_id: "breaker-1",
+      enabled: true,
+      daily_cap_nano_usd: 50_000_000_000,
+      session_cap_nano_usd: 10_000_000_000,
+      nonce: "nonce-breaker-1",
+      issued_at: 1_700_000_000,
+      expires_at: 1_700_000_300,
+      device_id: "ios-device-1",
+      sig_p256_der_b64: "MEUCIQDbreaker==",
+    });
+    expect(sent).toContainEqual(
+      expect.objectContaining({
+        type: "breaker_policy_update_req",
+        req: expect.objectContaining({
+          request_id: "breaker-1",
+          daily_cap_nano_usd: 50_000_000_000,
+        }),
+      }),
+    );
+
+    client.applyEvent({
+      type: "breaker_policy_update_ack",
+      ack: {
+        request_id: "breaker-1",
+        host_id: "host-1",
+        accepted: true,
+        breakers: {
+          enabled: true,
+          daily_cap_nano_usd: 50_000_000_000,
+          session_cap_nano_usd: 10_000_000_000,
+        },
+        breaker_status: {
+          armed: true,
+          tripped: false,
+          daily_tripped: false,
+        },
+        resolved_at: 1_700_000_007,
+      },
+    });
+    expect(client.getState().breakerConfig?.daily_cap_nano_usd).toBe(50_000_000_000);
+    expect(client.getState().lastBreakerUpdateAck?.accepted).toBe(true);
+
+    // PTY input RCE boundary remains strictly locked after stop / breaker actions
+    expect(() => client.sendPtyInput("mavi-1", "aGVsbG8=", Date.now())).toThrow(
+      /SECURITY VIOLATION/i,
+    );
+  });
 });

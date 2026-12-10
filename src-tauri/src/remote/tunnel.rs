@@ -8,6 +8,13 @@
 use crate::remote::config::{KeychainStatus, REMOTE_APPROVAL_STATE_FILE};
 use crate::remote::pty_gate::{BoundedNonceSet, MAX_USED_NONCES};
 use crate::remote::revocations::{RevocationCache, TrustAnchorError, TrustAnchorProvider};
+pub use crate::remote::spend_control::{
+    breaker_config_from_wire, breaker_config_to_wire, breaker_status_to_wire,
+    build_spend_alert_wake_push, handle_breaker_policy_update_req, handle_emergency_stop_all_req,
+    handle_session_stop_req, CodexActiveTurn, HostSessionStopController, SessionStopController,
+    SpendControlAuditAction, SpendControlAuditEntry, SpendControlGate, SpendTelemetryWatcher,
+    SpendWatchEmission, SPEND_TELEMETRY_MIN_INTERVAL,
+};
 use base64::Engine as _;
 use futures_util::{SinkExt, StreamExt};
 use serde::{Deserialize, Serialize};
@@ -21,15 +28,19 @@ use tokio_tungstenite::tungstenite::protocol::frame::coding::CloseCode;
 use tokio_tungstenite::tungstenite::Message;
 pub use waylode_protocol::canonical::steering_text_sha256_hex;
 pub use waylode_protocol::crypto::{
-    sign_relay_request, verify_approval_decision, verify_steering_confirm,
+    sign_relay_request, verify_approval_decision, verify_breaker_policy_update_req,
+    verify_emergency_stop_all_req, verify_session_stop_req, verify_steering_confirm,
     EpochHandshakeReplayGuard, NoiseHandshake, RelayAuthHeaders, RevocationPolicy, TunnelSession,
     DEVICE_HEADER, NOISE_PARAMS, REPLAY_WINDOW_SIZE, SIGNATURE_HEADER, TIMESTAMP_HEADER,
 };
 pub use waylode_protocol::wire::{
     ApprovalChannel, ApprovalDecisionKind, ApprovalOutcome, ApprovalResolvedEvent, ApprovalTicket,
-    CapabilitySet, ControlPlaneEvent, DeviceCertificate, FrameClass, OuterFrame, SessionSnapshot,
-    SignedApprovalDecision, SignedSteeringConfirm, SubagentSummary, WakePushFrame, GPTF_VERSION,
-    MAX_CONTROL_FRAME_BYTES, MAX_PTY_FRAME_BYTES,
+    BreakerPolicyUpdateAckPayload, CapabilitySet, ControlPlaneEvent, DeviceCertificate,
+    EmergencyStopAllAckPayload, FrameClass, OuterFrame, SessionSnapshot, SessionSpendTelemetry,
+    SessionStopAckPayload, SessionStopResult, SignedApprovalDecision, SignedBreakerPolicyUpdateReq,
+    SignedEmergencyStopAllReq, SignedSessionStopReq, SignedSteeringConfirm, SpendBreakerConfigWire,
+    SpendBreakerStatusWire, SpendTelemetrySnapshot, StopOutcome, SubagentSummary, WakePushFrame,
+    WakePushKind, GPTF_VERSION, MAX_CONTROL_FRAME_BYTES, MAX_PTY_FRAME_BYTES,
 };
 use waylode_protocol::ProtocolError;
 

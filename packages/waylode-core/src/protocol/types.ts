@@ -9,6 +9,7 @@ export const MAX_CERT_TTL_SECS = 30 * 24 * 60 * 60;
 export const MAX_CONTROL_FRAME_BYTES = 64 * 1024;
 export const MAX_PTY_FRAME_BYTES = 16 * 1024;
 export const MAX_PREVIEW_CT_BYTES = 2048;
+export const MAX_SPEND_CAP_NANO_USD = 100_000 * 1_000_000_000;
 
 export type FrameClass = "control" | "approval" | "pty";
 
@@ -24,7 +25,7 @@ export interface OuterFrame {
   ciphertext_b64: string;
 }
 
-export type WakePushKind = "approval" | "attention";
+export type WakePushKind = "approval" | "attention" | "spend_alert";
 
 export interface WakePushFrame {
   v: 1;
@@ -308,6 +309,224 @@ export interface SignedRevocationList {
   identity_sig_b64: string;
 }
 
+export interface SpendBreakerConfigWire {
+  enabled: boolean;
+  daily_cap_nano_usd?: number;
+  session_cap_nano_usd?: number;
+}
+
+export interface SpendBreakerStatusWire {
+  armed: boolean;
+  tripped: boolean;
+  daily_tripped: boolean;
+  tripped_sessions?: string[];
+  reason?: string;
+}
+
+export interface SessionSpendTelemetry {
+  session_id: string;
+  agent_kind: string;
+  model: string;
+  input_tokens: number;
+  output_tokens: number;
+  cache_read_tokens: number;
+  cache_creation_tokens: number;
+  cost_nano_usd: number;
+  burn_rate_nano_usd_per_hour: number;
+  tripped: boolean;
+}
+
+export interface SpendTelemetrySnapshot {
+  host_id: string;
+  period_ym: string;
+  pricing_source: string;
+  today_cost_nano_usd: number;
+  month_cost_nano_usd: number;
+  host_burn_rate_nano_usd_per_hour: number;
+  total_input_tokens: number;
+  total_output_tokens: number;
+  total_cache_read_tokens: number;
+  total_cache_creation_tokens: number;
+  sessions: SessionSpendTelemetry[];
+  breakers: SpendBreakerConfigWire;
+  breaker_status: SpendBreakerStatusWire;
+  generated_at_ms: number;
+}
+
+export type StopOutcome =
+  | "stopped"
+  | "already_exited"
+  | "not_found"
+  | "unsupported"
+  | "rejected"
+  | "failed";
+
+export interface SessionStopResult {
+  session_key: string;
+  harness: string;
+  outcome: StopOutcome;
+  detail?: string;
+}
+
+export interface SignedSessionStopReq {
+  host_id: string;
+  request_id: string;
+  session_key: string;
+  reason?: string;
+  nonce: string;
+  issued_at: number;
+  expires_at: number;
+  device_id: string;
+  sig_p256_der_b64: string;
+}
+
+export interface SessionStopAckPayload {
+  request_id: string;
+  host_id: string;
+  result: SessionStopResult;
+  resolved_at: number;
+}
+
+export interface SignedEmergencyStopAllReq {
+  host_id: string;
+  request_id: string;
+  reason?: string;
+  nonce: string;
+  issued_at: number;
+  expires_at: number;
+  device_id: string;
+  sig_p256_der_b64: string;
+}
+
+export interface EmergencyStopAllAckPayload {
+  request_id: string;
+  host_id: string;
+  accepted: boolean;
+  results: SessionStopResult[];
+  reason?: string;
+  resolved_at: number;
+}
+
+export interface SignedBreakerPolicyUpdateReq {
+  host_id: string;
+  request_id: string;
+  enabled: boolean;
+  daily_cap_nano_usd?: number;
+  session_cap_nano_usd?: number;
+  nonce: string;
+  issued_at: number;
+  expires_at: number;
+  device_id: string;
+  sig_p256_der_b64: string;
+}
+
+export interface BreakerPolicyUpdateAckPayload {
+  request_id: string;
+  host_id: string;
+  accepted: boolean;
+  breakers?: SpendBreakerConfigWire;
+  breaker_status?: SpendBreakerStatusWire;
+  reason?: string;
+  resolved_at: number;
+}
+
+const ALLOWED_SESSION_STOP_KEYS = new Set<string>([
+  "host_id",
+  "request_id",
+  "session_key",
+  "reason",
+  "nonce",
+  "issued_at",
+  "expires_at",
+  "device_id",
+  "sig_p256_der_b64",
+]);
+
+const ALLOWED_EMERGENCY_STOP_ALL_KEYS = new Set<string>([
+  "host_id",
+  "request_id",
+  "reason",
+  "nonce",
+  "issued_at",
+  "expires_at",
+  "device_id",
+  "sig_p256_der_b64",
+]);
+
+const ALLOWED_BREAKER_POLICY_KEYS = new Set<string>([
+  "host_id",
+  "request_id",
+  "enabled",
+  "daily_cap_nano_usd",
+  "session_cap_nano_usd",
+  "nonce",
+  "issued_at",
+  "expires_at",
+  "device_id",
+  "sig_p256_der_b64",
+]);
+
+export function assertCleanSignedSessionStopReq(
+  candidate: unknown,
+): asserts candidate is SignedSessionStopReq {
+  if (!candidate || typeof candidate !== "object" || Array.isArray(candidate)) {
+    throw new Error("SignedSessionStopReq must be a plain object");
+  }
+  const obj = candidate as Record<string, unknown>;
+  for (const key of Object.keys(obj)) {
+    if (!ALLOWED_SESSION_STOP_KEYS.has(key)) {
+      throw new Error(`Forbidden field on SignedSessionStopReq: ${key}`);
+    }
+  }
+  if (typeof obj.session_key !== "string" || obj.session_key.trim().length === 0) {
+    throw new Error("SignedSessionStopReq.session_key must be non-empty");
+  }
+}
+
+export function assertCleanSignedEmergencyStopAllReq(
+  candidate: unknown,
+): asserts candidate is SignedEmergencyStopAllReq {
+  if (!candidate || typeof candidate !== "object" || Array.isArray(candidate)) {
+    throw new Error("SignedEmergencyStopAllReq must be a plain object");
+  }
+  const obj = candidate as Record<string, unknown>;
+  for (const key of Object.keys(obj)) {
+    if (!ALLOWED_EMERGENCY_STOP_ALL_KEYS.has(key)) {
+      throw new Error(`Forbidden field on SignedEmergencyStopAllReq: ${key}`);
+    }
+  }
+}
+
+export function assertCleanSignedBreakerPolicyUpdateReq(
+  candidate: unknown,
+): asserts candidate is SignedBreakerPolicyUpdateReq {
+  if (!candidate || typeof candidate !== "object" || Array.isArray(candidate)) {
+    throw new Error("SignedBreakerPolicyUpdateReq must be a plain object");
+  }
+  const obj = candidate as Record<string, unknown>;
+  for (const key of Object.keys(obj)) {
+    if (!ALLOWED_BREAKER_POLICY_KEYS.has(key)) {
+      throw new Error(`Forbidden field on SignedBreakerPolicyUpdateReq: ${key}`);
+    }
+  }
+  if (typeof obj.enabled !== "boolean") {
+    throw new Error("SignedBreakerPolicyUpdateReq.enabled must be boolean");
+  }
+  for (const capField of ["daily_cap_nano_usd", "session_cap_nano_usd"] as const) {
+    const val = obj[capField];
+    if (val !== undefined && val !== null) {
+      if (
+        typeof val !== "number" ||
+        !Number.isSafeInteger(val) ||
+        val <= 0 ||
+        val > MAX_SPEND_CAP_NANO_USD
+      ) {
+        throw new Error(`SignedBreakerPolicyUpdateReq.${capField} out of bounds`);
+      }
+    }
+  }
+}
+
 export type ControlPlaneEvent =
   | {
       type: "inbox_snapshot";
@@ -382,6 +601,36 @@ export type ControlPlaneEvent =
   | {
       type: "revocation_list_update";
       list: SignedRevocationList;
+    }
+  | {
+      type: "spend_telemetry_update";
+      host_epoch: number;
+      seq: number;
+      telemetry: SpendTelemetrySnapshot;
+    }
+  | {
+      type: "session_stop_req";
+      req: SignedSessionStopReq;
+    }
+  | {
+      type: "session_stop_ack";
+      ack: SessionStopAckPayload;
+    }
+  | {
+      type: "emergency_stop_all_req";
+      req: SignedEmergencyStopAllReq;
+    }
+  | {
+      type: "emergency_stop_all_ack";
+      ack: EmergencyStopAllAckPayload;
+    }
+  | {
+      type: "breaker_policy_update_req";
+      req: SignedBreakerPolicyUpdateReq;
+    }
+  | {
+      type: "breaker_policy_update_ack";
+      ack: BreakerPolicyUpdateAckPayload;
     }
   | {
       type: "ping";

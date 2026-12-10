@@ -1,18 +1,32 @@
 import {
   assertValidSignedApprovalDecision,
+  assertValidSignedBreakerPolicyUpdateReq,
+  assertValidSignedEmergencyStopAllReq,
+  assertValidSignedSessionStopReq,
   assertValidSignedSteeringConfirm,
+  MAX_SPEND_CAP_NANO_USD,
   type ApprovalDecisionKind,
   type DevicePublicKeys,
   type SignedApprovalDecision,
+  type SignedBreakerPolicyUpdateReq,
+  type SignedEmergencyStopAllReq,
+  type SignedSessionStopReq,
   type SignedSteeringConfirm,
 } from "@waylode/crypto";
 
 export {
   assertValidSignedApprovalDecision,
+  assertValidSignedBreakerPolicyUpdateReq,
+  assertValidSignedEmergencyStopAllReq,
+  assertValidSignedSessionStopReq,
   assertValidSignedSteeringConfirm,
+  MAX_SPEND_CAP_NANO_USD,
   type ApprovalDecisionKind,
   type DevicePublicKeys,
   type SignedApprovalDecision,
+  type SignedBreakerPolicyUpdateReq,
+  type SignedEmergencyStopAllReq,
+  type SignedSessionStopReq,
   type SignedSteeringConfirm,
 };
 
@@ -273,11 +287,103 @@ export interface OuterFrame {
 /** Matches `WakePushFrame` (board #18). */
 export interface WakePushFrame {
   readonly v: 1;
-  readonly kind: "approval" | "attention";
+  readonly kind: "approval" | "attention" | "spend_alert";
   readonly host_device: string;
   readonly stream_seq: number;
   readonly expires_at: number;
   readonly preview_ct_b64?: string;
+}
+
+export interface SpendBreakerConfigWire {
+  readonly enabled: boolean;
+  readonly daily_cap_nano_usd?: number;
+  readonly session_cap_nano_usd?: number;
+}
+
+export interface SpendBreakerStatusWire {
+  readonly armed: boolean;
+  readonly tripped: boolean;
+  readonly daily_tripped: boolean;
+  readonly tripped_sessions?: readonly string[];
+  readonly reason?: string;
+}
+
+export interface SessionSpendTelemetry {
+  readonly session_id: string;
+  readonly agent_kind: string;
+  readonly model: string;
+  readonly input_tokens: number;
+  readonly output_tokens: number;
+  readonly cache_read_tokens: number;
+  readonly cache_creation_tokens: number;
+  readonly cost_nano_usd: number;
+  readonly burn_rate_nano_usd_per_hour: number;
+  readonly tripped: boolean;
+}
+
+export interface SpendTelemetrySnapshot {
+  readonly host_id: string;
+  readonly period_ym: string;
+  readonly pricing_source: string;
+  readonly today_cost_nano_usd: number;
+  readonly month_cost_nano_usd: number;
+  readonly host_burn_rate_nano_usd_per_hour: number;
+  readonly total_input_tokens: number;
+  readonly total_output_tokens: number;
+  readonly total_cache_read_tokens: number;
+  readonly total_cache_creation_tokens: number;
+  readonly sessions: readonly SessionSpendTelemetry[];
+  readonly breakers: SpendBreakerConfigWire;
+  readonly breaker_status: SpendBreakerStatusWire;
+  readonly generated_at_ms: number;
+}
+
+export type StopOutcome =
+  | "stopped"
+  | "already_exited"
+  | "not_found"
+  | "unsupported"
+  | "rejected"
+  | "failed";
+
+export interface SessionStopResult {
+  readonly session_key: string;
+  readonly harness: string;
+  readonly outcome: StopOutcome;
+  readonly detail?: string;
+}
+
+export interface SessionStopAckPayload {
+  readonly request_id: string;
+  readonly host_id: string;
+  readonly result: SessionStopResult;
+  readonly resolved_at: number;
+}
+
+export interface EmergencyStopAllAckPayload {
+  readonly request_id: string;
+  readonly host_id: string;
+  readonly accepted: boolean;
+  readonly results: readonly SessionStopResult[];
+  readonly reason?: string;
+  readonly resolved_at: number;
+}
+
+export interface BreakerPolicyUpdateAckPayload {
+  readonly request_id: string;
+  readonly host_id: string;
+  readonly accepted: boolean;
+  readonly breakers?: SpendBreakerConfigWire;
+  readonly breaker_status?: SpendBreakerStatusWire;
+  readonly reason?: string;
+  readonly resolved_at: number;
+}
+
+export function formatNanoUsd(nanoUsd: number): string {
+  const usd = nanoUsd / 1_000_000_000;
+  if (!Number.isFinite(usd) || usd <= 0) return "$0.00";
+  if (usd < 0.01) return `$${usd.toFixed(4)}`;
+  return `$${usd.toFixed(2)}`;
 }
 
 /**
@@ -367,6 +473,36 @@ export type ControlPlaneEvent =
       readonly type: "revocation_list_update";
       readonly revocation_list: SignedRevocationList;
     }
+  | {
+      readonly type: "spend_telemetry_update";
+      readonly host_epoch: number;
+      readonly seq: number;
+      readonly telemetry: SpendTelemetrySnapshot;
+    }
+  | {
+      readonly type: "session_stop_req";
+      readonly req: SignedSessionStopReq;
+    }
+  | {
+      readonly type: "session_stop_ack";
+      readonly ack: SessionStopAckPayload;
+    }
+  | {
+      readonly type: "emergency_stop_all_req";
+      readonly req: SignedEmergencyStopAllReq;
+    }
+  | {
+      readonly type: "emergency_stop_all_ack";
+      readonly ack: EmergencyStopAllAckPayload;
+    }
+  | {
+      readonly type: "breaker_policy_update_req";
+      readonly req: SignedBreakerPolicyUpdateReq;
+    }
+  | {
+      readonly type: "breaker_policy_update_ack";
+      readonly ack: BreakerPolicyUpdateAckPayload;
+    }
   | { readonly type: "ping"; readonly ts_ms: number }
   | { readonly type: "pong"; readonly ts_ms: number };
 
@@ -378,7 +514,10 @@ export interface BannerAlert {
     | "steering_expired"
     | "cursor_gap"
     | "revoked"
-    | "pty_locked";
+    | "pty_locked"
+    | "spend_alert"
+    | "stop_outcome"
+    | "breaker_policy";
   readonly title: string;
   readonly message: string;
   readonly created_at_ms: number;

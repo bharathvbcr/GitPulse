@@ -27,6 +27,18 @@ pub const APPROVAL_SIGNING_DOMAIN: &[u8] = b"gitpulse-approval/v1\n";
 /// every `SignedSteeringConfirm` (Opus review #23).
 pub const STEERING_SIGNING_DOMAIN: &[u8] = b"gitpulse-steering/v1\n";
 
+/// Domain prefix prepended to canonical JSON before P-256 signing/verification of
+/// every `SignedSessionStopReq`.
+pub const SESSION_STOP_SIGNING_DOMAIN: &[u8] = b"gitpulse-session-stop/v1\n";
+
+/// Domain prefix prepended to canonical JSON before P-256 signing/verification of
+/// every `SignedEmergencyStopAllReq`.
+pub const EMERGENCY_STOP_ALL_SIGNING_DOMAIN: &[u8] = b"gitpulse-emergency-stop-all/v1\n";
+
+/// Domain prefix prepended to canonical JSON before P-256 signing/verification of
+/// every `SignedBreakerPolicyUpdateReq`.
+pub const BREAKER_POLICY_SIGNING_DOMAIN: &[u8] = b"gitpulse-breaker-policy/v1\n";
+
 /// Maximum nesting depth accepted during canonicalization to prevent stack abuse.
 const MAX_JSON_DEPTH: usize = 64;
 
@@ -425,6 +437,179 @@ pub fn steering_signing_bytes(
     let canonical = canonical_json_bytes(&Value::Object(map))?;
     let mut out = Vec::with_capacity(STEERING_SIGNING_DOMAIN.len() + canonical.len());
     out.extend_from_slice(STEERING_SIGNING_DOMAIN);
+    out.extend_from_slice(&canonical);
+    Ok(out)
+}
+
+/// Builds the exact domain-separated bytes signed by the mobile hardware P-256 key
+/// for a [`crate::wire::SignedSessionStopReq`]:
+///
+/// ```text
+/// gitpulse-session-stop/v1\n{"expires_at":...,"host_id":...,"issued_at":...,"nonce":...,"reason":...,"request_id":...,"session_key":...}
+/// ```
+#[allow(clippy::too_many_arguments)]
+pub fn session_stop_signing_bytes(
+    host_id: &str,
+    request_id: &str,
+    session_key: &str,
+    reason: Option<&str>,
+    nonce: &str,
+    issued_at: i64,
+    expires_at: i64,
+) -> Result<Vec<u8>> {
+    validate_non_empty_id(host_id, "host_id", 128)?;
+    validate_non_empty_id(request_id, "request_id", 128)?;
+    validate_non_empty_id(session_key, "session_key", 128)?;
+    validate_non_empty_id(nonce, "nonce", 128)?;
+    if let Some(r) = reason {
+        if r.len() > 256 {
+            return Err(ProtocolError::InvalidInput(
+                "reason exceeds 256 bytes".to_string(),
+            ));
+        }
+    }
+    if expires_at <= issued_at {
+        return Err(ProtocolError::InvalidInput(
+            "expires_at must be strictly greater than issued_at".to_string(),
+        ));
+    }
+
+    let mut map = serde_json::Map::with_capacity(7);
+    map.insert("expires_at".to_string(), Value::from(expires_at));
+    map.insert("host_id".to_string(), Value::String(host_id.to_string()));
+    map.insert("issued_at".to_string(), Value::from(issued_at));
+    map.insert("nonce".to_string(), Value::String(nonce.to_string()));
+    map.insert(
+        "reason".to_string(),
+        match reason {
+            Some(r) => Value::String(r.to_string()),
+            None => Value::Null,
+        },
+    );
+    map.insert(
+        "request_id".to_string(),
+        Value::String(request_id.to_string()),
+    );
+    map.insert(
+        "session_key".to_string(),
+        Value::String(session_key.to_string()),
+    );
+
+    let canonical = canonical_json_bytes(&Value::Object(map))?;
+    let mut out = Vec::with_capacity(SESSION_STOP_SIGNING_DOMAIN.len() + canonical.len());
+    out.extend_from_slice(SESSION_STOP_SIGNING_DOMAIN);
+    out.extend_from_slice(&canonical);
+    Ok(out)
+}
+
+/// Builds the exact domain-separated bytes signed by the mobile hardware P-256 key
+/// for a [`crate::wire::SignedEmergencyStopAllReq`]:
+///
+/// ```text
+/// gitpulse-emergency-stop-all/v1\n{"expires_at":...,"host_id":...,"issued_at":...,"nonce":...,"reason":...,"request_id":...}
+/// ```
+pub fn emergency_stop_all_signing_bytes(
+    host_id: &str,
+    request_id: &str,
+    reason: Option<&str>,
+    nonce: &str,
+    issued_at: i64,
+    expires_at: i64,
+) -> Result<Vec<u8>> {
+    validate_non_empty_id(host_id, "host_id", 128)?;
+    validate_non_empty_id(request_id, "request_id", 128)?;
+    validate_non_empty_id(nonce, "nonce", 128)?;
+    if let Some(r) = reason {
+        if r.len() > 256 {
+            return Err(ProtocolError::InvalidInput(
+                "reason exceeds 256 bytes".to_string(),
+            ));
+        }
+    }
+    if expires_at <= issued_at {
+        return Err(ProtocolError::InvalidInput(
+            "expires_at must be strictly greater than issued_at".to_string(),
+        ));
+    }
+
+    let mut map = serde_json::Map::with_capacity(6);
+    map.insert("expires_at".to_string(), Value::from(expires_at));
+    map.insert("host_id".to_string(), Value::String(host_id.to_string()));
+    map.insert("issued_at".to_string(), Value::from(issued_at));
+    map.insert("nonce".to_string(), Value::String(nonce.to_string()));
+    map.insert(
+        "reason".to_string(),
+        match reason {
+            Some(r) => Value::String(r.to_string()),
+            None => Value::Null,
+        },
+    );
+    map.insert(
+        "request_id".to_string(),
+        Value::String(request_id.to_string()),
+    );
+
+    let canonical = canonical_json_bytes(&Value::Object(map))?;
+    let mut out = Vec::with_capacity(EMERGENCY_STOP_ALL_SIGNING_DOMAIN.len() + canonical.len());
+    out.extend_from_slice(EMERGENCY_STOP_ALL_SIGNING_DOMAIN);
+    out.extend_from_slice(&canonical);
+    Ok(out)
+}
+
+/// Builds the exact domain-separated bytes signed by the mobile hardware P-256 key
+/// for a [`crate::wire::SignedBreakerPolicyUpdateReq`]:
+///
+/// ```text
+/// gitpulse-breaker-policy/v1\n{"daily_cap_nano_usd":...,"enabled":...,"expires_at":...,"host_id":...,"issued_at":...,"nonce":...,"request_id":...,"session_cap_nano_usd":...}
+/// ```
+#[allow(clippy::too_many_arguments)]
+pub fn breaker_policy_signing_bytes(
+    host_id: &str,
+    request_id: &str,
+    enabled: bool,
+    daily_cap_nano_usd: Option<i64>,
+    session_cap_nano_usd: Option<i64>,
+    nonce: &str,
+    issued_at: i64,
+    expires_at: i64,
+) -> Result<Vec<u8>> {
+    validate_non_empty_id(host_id, "host_id", 128)?;
+    validate_non_empty_id(request_id, "request_id", 128)?;
+    validate_non_empty_id(nonce, "nonce", 128)?;
+    if expires_at <= issued_at {
+        return Err(ProtocolError::InvalidInput(
+            "expires_at must be strictly greater than issued_at".to_string(),
+        ));
+    }
+
+    let mut map = serde_json::Map::with_capacity(8);
+    map.insert(
+        "daily_cap_nano_usd".to_string(),
+        match daily_cap_nano_usd {
+            Some(v) => Value::from(v),
+            None => Value::Null,
+        },
+    );
+    map.insert("enabled".to_string(), Value::Bool(enabled));
+    map.insert("expires_at".to_string(), Value::from(expires_at));
+    map.insert("host_id".to_string(), Value::String(host_id.to_string()));
+    map.insert("issued_at".to_string(), Value::from(issued_at));
+    map.insert("nonce".to_string(), Value::String(nonce.to_string()));
+    map.insert(
+        "request_id".to_string(),
+        Value::String(request_id.to_string()),
+    );
+    map.insert(
+        "session_cap_nano_usd".to_string(),
+        match session_cap_nano_usd {
+            Some(v) => Value::from(v),
+            None => Value::Null,
+        },
+    );
+
+    let canonical = canonical_json_bytes(&Value::Object(map))?;
+    let mut out = Vec::with_capacity(BREAKER_POLICY_SIGNING_DOMAIN.len() + canonical.len());
+    out.extend_from_slice(BREAKER_POLICY_SIGNING_DOMAIN);
     out.extend_from_slice(&canonical);
     Ok(out)
 }

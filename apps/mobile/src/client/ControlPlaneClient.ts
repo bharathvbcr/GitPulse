@@ -6,15 +6,26 @@ import {
 } from "@waylode/core/client";
 import {
   assertValidSignedApprovalDecision,
+  assertValidSignedBreakerPolicyUpdateReq,
+  assertValidSignedEmergencyStopAllReq,
+  assertValidSignedSessionStopReq,
   assertValidSignedSteeringConfirm,
   type ApprovalTicket,
   type BannerAlert,
+  type BreakerPolicyUpdateAckPayload,
   type ControlPlaneEvent,
+  type EmergencyStopAllAckPayload,
   type PairedDeviceInfo,
   type ProbeGap,
   type PtyConsentGrant,
   type SessionSnapshot,
+  type SessionStopAckPayload,
   type SignedApprovalDecision,
+  type SignedBreakerPolicyUpdateReq,
+  type SignedEmergencyStopAllReq,
+  type SignedSessionStopReq,
+  type SpendBreakerConfigWire,
+  type SpendTelemetrySnapshot,
   type SteeringConfirmReq,
   type SteeringConfirmResp,
   type SteeringPreviewReq,
@@ -43,6 +54,11 @@ export interface ControlPlaneState {
   readonly ptyGrants: Readonly<Record<string, PtyConsentGrant>>;
   readonly pairedDevices: readonly PairedDeviceInfo[];
   readonly banners: readonly BannerAlert[];
+  readonly spendSummary: SpendTelemetrySnapshot | null;
+  readonly breakerConfig: SpendBreakerConfigWire | null;
+  readonly lastSessionStopAck: SessionStopAckPayload | null;
+  readonly lastEmergencyStopAck: EmergencyStopAllAckPayload | null;
+  readonly lastBreakerUpdateAck: BreakerPolicyUpdateAckPayload | null;
 }
 
 export interface EncryptedTunnelSocket {
@@ -138,6 +154,11 @@ export class ControlPlaneClient {
     ptyGrants: {},
     pairedDevices: [],
     banners: [],
+    spendSummary: null,
+    breakerConfig: null,
+    lastSessionStopAck: null,
+    lastEmergencyStopAck: null,
+    lastBreakerUpdateAck: null,
   };
 
   private tunnel: EncryptedTunnelSocket | null = null;
@@ -264,6 +285,39 @@ export class ControlPlaneClient {
     this.sendControlFrame({
       type: "approval_decide",
       decision: signedDecision,
+    });
+  }
+
+  /**
+   * Sends a hardware-signed P-256 `session_stop_req` event over the tunnel without granting PTY access.
+   */
+  stopSession(signedReq: SignedSessionStopReq): void {
+    assertValidSignedSessionStopReq(signedReq);
+    this.sendControlFrame({
+      type: "session_stop_req",
+      req: signedReq,
+    });
+  }
+
+  /**
+   * Sends a hardware-signed P-256 `emergency_stop_all_req` event to halt all controllable host sessions.
+   */
+  emergencyStopAll(signedReq: SignedEmergencyStopAllReq): void {
+    assertValidSignedEmergencyStopAllReq(signedReq);
+    this.sendControlFrame({
+      type: "emergency_stop_all_req",
+      req: signedReq,
+    });
+  }
+
+  /**
+   * Sends a hardware-signed P-256 `breaker_policy_update_req` event to update desktop spend caps.
+   */
+  updateBreakerPolicy(signedReq: SignedBreakerPolicyUpdateReq): void {
+    assertValidSignedBreakerPolicyUpdateReq(signedReq);
+    this.sendControlFrame({
+      type: "breaker_policy_update_req",
+      req: signedReq,
     });
   }
 
@@ -570,7 +624,104 @@ export class ControlPlaneClient {
         break;
       }
 
+      case "spend_telemetry_update": {
+        const wasTripped = this.state.spendSummary?.breaker_status.tripped ?? false;
+        const isTripped = event.telemetry.breaker_status.tripped;
+        this.setState({
+          hostEpoch: event.host_epoch,
+          lastSeq: Math.max(this.state.lastSeq, event.seq),
+          spendSummary: event.telemetry,
+          breakerConfig: event.telemetry.breakers,
+        });
+        if (!wasTripped && isTripped) {
+          this.pushBanner({
+            severity: "error",
+            kind: "spend_alert",
+            title: "Spend Circuit Breaker Tripped",
+            message:
+              event.telemetry.breaker_status.reason ??
+              "Host spend limit reached. Review running sessions or trigger Emergency Stop All.",
+          });
+        }
+        break;
+      }
+
+      case "session_stop_ack": {
+        this.setState({
+          lastSessionStopAck: event.ack,
+        });
+        const outcome = event.ack.result.outcome;
+        this.pushBanner({
+          severity: outcome === "stopped" || outcome === "already_exited" ? "info" : "warning",
+          kind: "stop_outcome",
+          title: `Session Stop: ${outcome.replace(/_/g, " ")}`,
+          message:
+            event.ack.result.detail ??
+            `${event.ack.result.session_key} (${event.ack.result.harness}) -> ${outcome}`,
+          session_key: event.ack.result.session_key,
+        });
+        break;
+      }
+
+      case "emergency_stop_all_ack": {
+        this.setState({
+          lastEmergencyStopAck: event.ack,
+        });
+        const stoppedCount = event.ack.results.filter(
+          (r) => r.outcome === "stopped" || r.outcome === "already_exited",
+        ).length;
+        const failedCount = event.ack.results.length - stoppedCount;
+        this.pushBanner({
+          severity: event.ack.accepted && failedCount === 0 ? "info" : "warning",
+          kind: "stop_outcome",
+          title: event.ack.accepted
+            ? `Emergency Stop All: ${stoppedCount}/${event.ack.results.length} halted`
+            : "Emergency Stop All Rejected",
+          message:
+            event.ack.reason ??
+            (event.ack.results.length === 0
+              ? "No active controllable sessions were running on the host."
+              : `${stoppedCount} halted, ${failedCount} failed/unsupported.`),
+        });
+        break;
+      }
+
+      case "breaker_policy_update_ack": {
+        const nextSpendSummary =
+          event.ack.accepted && this.state.spendSummary && event.ack.breakers && event.ack.breaker_status
+            ? {
+                ...this.state.spendSummary,
+                breakers: event.ack.breakers,
+                breaker_status: event.ack.breaker_status,
+              }
+            : this.state.spendSummary;
+        this.setState({
+          lastBreakerUpdateAck: event.ack,
+          breakerConfig:
+            event.ack.accepted && event.ack.breakers
+              ? event.ack.breakers
+              : this.state.breakerConfig,
+          spendSummary: nextSpendSummary,
+        });
+        this.pushBanner({
+          severity: event.ack.accepted ? "info" : "warning",
+          kind: "breaker_policy",
+          title: event.ack.accepted
+            ? "Spend Breaker Policy Updated"
+            : "Breaker Policy Update Rejected",
+          message:
+            event.ack.reason ??
+            (event.ack.accepted
+              ? "Updated spend caps persisted on desktop."
+              : "Desktop rejected breaker policy update."),
+        });
+        break;
+      }
+
       case "approval_decide":
+      case "session_stop_req":
+      case "emergency_stop_all_req":
+      case "breaker_policy_update_req":
       case "steering_preview_resp":
       case "steering_confirm_resp":
       case "snapshot_resync_req":
