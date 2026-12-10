@@ -1446,3 +1446,41 @@ fn restore_turn_checkpoint_works_for_linked_worktree_without_detaching_head() {
         "refs/heads/other"
     );
 }
+
+#[test]
+fn turn_checkpoint_refs_fingerprint_tracks_empty_captures_and_branch_switches() {
+    let dir = init();
+    let repo = path_of(&dir);
+
+    let fp_empty_1 = turn_checkpoint_refs_fingerprint(&repo, 50).unwrap();
+    let fp_empty_2 = turn_checkpoint_refs_fingerprint(&repo, 50).unwrap();
+    assert_eq!(fp_empty_1.len(), 64);
+    assert_eq!(fp_empty_1, fp_empty_2);
+
+    let r1 = rig(5_000_000);
+    std::fs::write(dir.path().join("tracked.txt"), "change-1\n").unwrap();
+    let c1 = take(&dir, &r1.cfg);
+    assert_eq!(c1.outcome, CaptureOutcome::Captured, "{c1:?}");
+
+    let fp_after_1 = turn_checkpoint_refs_fingerprint(&repo, 50).unwrap();
+    assert_ne!(fp_after_1, fp_empty_1);
+    assert_eq!(
+        fp_after_1,
+        turn_checkpoint_refs_fingerprint(&repo, 50).unwrap()
+    );
+
+    let r2 = rig(5_001_000);
+    std::fs::write(dir.path().join("tracked.txt"), "change-2\n").unwrap();
+    let c2 = take(&dir, &r2.cfg);
+    assert_eq!(c2.outcome, CaptureOutcome::Captured, "{c2:?}");
+
+    let fp_after_2 = turn_checkpoint_refs_fingerprint(&repo, 50).unwrap();
+    assert_ne!(fp_after_2, fp_after_1);
+
+    // Switching branches changes line.key, so the fingerprint changes even when
+    // the new branch has zero checkpoints.
+    git_ok(dir.path(), &["checkout", "-q", "-b", "feature-branch"]);
+    let fp_other_branch = turn_checkpoint_refs_fingerprint(&repo, 50).unwrap();
+    assert_ne!(fp_other_branch, fp_after_2);
+    assert_ne!(fp_other_branch, fp_empty_1);
+}

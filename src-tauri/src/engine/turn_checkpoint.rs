@@ -1331,6 +1331,37 @@ fn numstat(repo: &Path, base: &str, to: &str) -> Result<(usize, u64, u64, bool),
     Ok((files, additions, deletions, incomplete.is_none()))
 }
 
+/// Computes a deterministic SHA-256 hex fingerprint of the newest `limit`
+/// turn-checkpoint refs for this worktree using a single `git for-each-ref`
+/// pass (no `cat-file` or `diff --numstat` subprocesses).
+///
+/// Always includes the worktree/branch `line.key`, so repositories with zero
+/// turn checkpoints still produce a stable fingerprint and switching branches
+/// or worktrees invalidates any cached watermark.
+pub fn turn_checkpoint_refs_fingerprint(repo_path: &str, limit: usize) -> Result<String, String> {
+    let repo = validate_repo_git_safe(repo_path).map_err(|e| e.message().to_string())?;
+    let line = resolve_line(&repo)?;
+    let prefix = format!("{TURN_REF_PREFIX}{}/", line.key);
+    let tips = list_tips(&repo, &prefix)?;
+    let limit = limit.clamp(1, MAX_LIST_LIMIT);
+    let mut hasher = Sha256::new();
+    hasher.update(line.key.as_bytes());
+    hasher.update(b"\0");
+    for tip in tips.iter().rev().take(limit) {
+        hasher.update(tip.ref_name.as_bytes());
+        hasher.update(b"\0");
+        hasher.update(tip.oid.as_bytes());
+        hasher.update(b"\0");
+    }
+    let digest = hasher.finalize();
+    let mut hex = String::with_capacity(digest.len() * 2);
+    for byte in digest {
+        use std::fmt::Write;
+        let _ = write!(hex, "{byte:02x}");
+    }
+    Ok(hex)
+}
+
 /// Lists up to `limit` of this worktree's checkpoints, newest first.
 pub fn list_turn_checkpoints(repo_path: &str, limit: usize) -> Result<TurnCheckpointList, String> {
     let repo = validate_repo_git_safe(repo_path).map_err(|e| e.message().to_string())?;
