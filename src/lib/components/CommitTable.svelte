@@ -171,6 +171,8 @@
   // identical reloads (signature check), which is what keeps the strip cache
   // alive between watcher refreshes.
   let filteredRows = $derived($graphStore.rows);
+  const graphRefs = $derived($graphStore.refs);
+  const repoTags = $derived($repoStore.tags);
   // Commits Graph's Suspects list ranked, chipped on their rows here.
   let suspectByCommit = $derived(suspectMarks($suspectsQuery, $currentRepoPath));
 
@@ -330,7 +332,7 @@
     schedulePaint();
   }
 
-  let refsByCommit = $derived(buildRefsByCommit($graphStore.refs, $repoStore.tags));
+  let refsByCommit = $derived(buildRefsByCommit(graphRefs, repoTags));
 
   let totalCommits = $derived(filteredRows.length);
 

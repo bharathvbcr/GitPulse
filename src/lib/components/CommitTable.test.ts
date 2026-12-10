@@ -128,11 +128,15 @@ describe("CommitTable graph horizontal overflow", () => {
 });
 
 describe("tag standing on graph chips", () => {
-  it("reuses the loaded tag listing instead of asking git again", () => {
+  it("reuses the loaded tag listing through isolated $derived selectors instead of asking git again", () => {
     // The graph reloads on every repo switch; a second command here would be a
     // per-load cost for a chip. repoStore.tags already carries the comparison.
     // How the standing attaches is graph/graphDecorations' (tested there).
-    expect(source).toContain("buildRefsByCommit($graphStore.refs, $repoStore.tags)");
+    expect(source).toContain("const graphRefs = $derived($graphStore.refs);");
+    expect(source).toContain("const repoTags = $derived($repoStore.tags);");
+    expect(source).toContain("let refsByCommit = $derived(buildRefsByCommit(graphRefs, repoTags));");
+    expect(source).not.toContain("buildRefsByCommit($graphStore.refs");
+    expect(source).not.toContain("buildRefsByCommit(graphRefs, $repoStore.tags)");
     expect(source).not.toContain("cmd_tag_cleanup_plan");
     expect(source).not.toContain("cmd_list_tags");
   });

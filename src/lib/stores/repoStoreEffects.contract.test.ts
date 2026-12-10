@@ -185,7 +185,7 @@ describe("array operations on $repoStore", () => {
   const KNOWN: Record<string, number> = {
     "App.svelte": 1,
     "lib/components/BlameViewer.svelte": 2,
-    "lib/components/BranchList.svelte": 6,
+    "lib/components/BranchList.svelte": 1,
     "lib/components/CommandPalette.svelte": 1,
     "lib/components/CommitComposer.svelte": 1,
     "lib/components/ConflictEditor.svelte": 2,

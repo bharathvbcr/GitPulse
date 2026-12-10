@@ -705,3 +705,38 @@ describe("BranchList keyboard reveal", () => {
     expect(body).not.toContain("viewportHeight");
   });
 });
+
+describe("BranchList store selector isolation", () => {
+  it("isolates branches, tags, and statuses into intermediate $derived selectors before multi-step derivations", () => {
+    const branchSelectorIdx = source.indexOf("const branchInfos = $derived($repoStore.branches);");
+    const tagSelectorIdx = source.indexOf("const tagInfos = $derived($repoStore.tags);");
+    const statusSelectorIdx = source.indexOf("const fileStatuses = $derived($repoStore.statuses);");
+    const workAddIdx = source.indexOf("let workAdd = $derived(");
+    const activeCountEnd = source.indexOf("\n\n  function isCollapsed(", workAddIdx);
+
+    expect(branchSelectorIdx).toBeGreaterThan(-1);
+    expect(tagSelectorIdx).toBeGreaterThan(-1);
+    expect(statusSelectorIdx).toBeGreaterThan(-1);
+    expect(workAddIdx).toBeGreaterThan(-1);
+    expect(activeCountEnd).toBeGreaterThan(workAddIdx);
+
+    // Selectors must be declared above the derived pipeline.
+    expect(branchSelectorIdx).toBeLessThan(workAddIdx);
+    expect(tagSelectorIdx).toBeLessThan(workAddIdx);
+    expect(statusSelectorIdx).toBeLessThan(workAddIdx);
+
+    const pipeline = source.slice(workAddIdx, activeCountEnd);
+    expect(pipeline).toContain("let workAdd = $derived(fileStatuses.reduce(");
+    expect(pipeline).toContain("let workDel = $derived(fileStatuses.reduce(");
+    expect(pipeline).toContain("let groupedSections = $derived(groupBranches(branchInfos, tagInfos, pinnedNames));");
+    expect(pipeline).toContain("let localCount = $derived(branchInfos.filter(");
+    expect(pipeline).toContain("let remoteCount = $derived(branchInfos.filter(");
+    expect(pipeline).toContain("branchInfos.filter((b) => isStaleBranch(b.last_commit_timestamp)).length");
+    expect(pipeline).toContain("let activeCount = $derived(branchInfos.length - staleCount);");
+
+    // No direct store collection reads inside the multi-step derived pipeline.
+    expect(pipeline).not.toContain("$repoStore.branches");
+    expect(pipeline).not.toContain("$repoStore.tags");
+    expect(pipeline).not.toContain("$repoStore.statuses");
+  });
+});

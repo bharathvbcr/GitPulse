@@ -54,7 +54,9 @@
 
   // Nothing here costs IPC: the graph store already holds every row it drew.
   const rows = $derived($graphStore.rows);
-  const refsByCommit = $derived(buildRefsByCommit($graphStore.refs, $repoStore.tags));
+  const graphRefs = $derived($graphStore.refs);
+  const repoTags = $derived($repoStore.tags);
+  const refsByCommit = $derived(buildRefsByCommit(graphRefs, repoTags));
   const closeTargets = $derived(buildCloseTargets(rows));
   const authorCounts = $derived(countCommitsByAuthor(rows));
   const hasMore = $derived($graphStore.hasMore && nextLoadLimit($graphStore.maxCommits) !== null);

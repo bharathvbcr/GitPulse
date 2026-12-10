@@ -193,13 +193,21 @@
   let scrollTop = $state(0);
   let viewportHeight = $state(450);
 
-  let workAdd = $derived($repoStore.statuses.reduce((n, s) => n + (s.additions || 0), 0));
-  let workDel = $derived($repoStore.statuses.reduce((n, s) => n + (s.deletions || 0), 0));
+  // Isolate store collection references into intermediate $derived selectors so
+  // unrelated repoStore publishes (selection, diff loading, status polls where
+  // arrays keep identity) skip downstream grouping, filtering, flattening,
+  // virtual-window offset math, and filter counts.
+  const branchInfos = $derived($repoStore.branches);
+  const tagInfos = $derived($repoStore.tags);
+  const fileStatuses = $derived($repoStore.statuses);
+
+  let workAdd = $derived(fileStatuses.reduce((n, s) => n + (s.additions || 0), 0));
+  let workDel = $derived(fileStatuses.reduce((n, s) => n + (s.deletions || 0), 0));
   let statsPending = $derived($repoStore.statsPending ?? false);
   let statsFailed = $derived($repoStore.statsFailed ?? false);
 
   // Grouping, filtering, and flattening pipeline
-  let groupedSections = $derived(groupBranches($repoStore.branches, $repoStore.tags, pinnedNames));
+  let groupedSections = $derived(groupBranches(branchInfos, tagInfos, pinnedNames));
   let filteredSections = $derived(filterBranchSections(groupedSections, debouncedQuery, activeTab));
   let allRows = $derived(flattenRows(filteredSections, isCollapsed));
 
@@ -238,15 +246,15 @@
   // Counts for quick filter tabs. The pinned chip mirrors the Pinned SECTION,
   // which only lists names that still resolve to live branches — counting the
   // stored set would advertise pins whose branches were deleted elsewhere.
-  let localCount = $derived($repoStore.branches.filter((b) => !b.is_remote).length);
-  let remoteCount = $derived($repoStore.branches.filter((b) => b.is_remote).length);
+  let localCount = $derived(branchInfos.filter((b) => !b.is_remote).length);
+  let remoteCount = $derived(branchInfos.filter((b) => b.is_remote).length);
   let pinnedCount = $derived(
     groupedSections.find((s) => s.kind === "pinned")?.branchCount ?? 0
   );
   let staleCount = $derived(
-    $repoStore.branches.filter((b) => isStaleBranch(b.last_commit_timestamp)).length
+    branchInfos.filter((b) => isStaleBranch(b.last_commit_timestamp)).length
   );
-  let activeCount = $derived($repoStore.branches.length - staleCount);
+  let activeCount = $derived(branchInfos.length - staleCount);
 
   function isCollapsed(id: string, kind: BranchSection["kind"]): boolean {
     if (id in collapsed) return collapsed[id];
@@ -403,7 +411,6 @@
    * otherwise. The reset depends on the repository alone.
    */
   const freshness = freshnessStore.consumer("branches");
-  const branchInfos = $derived($repoStore.branches);
   const branchTips = $derived([...new Set(branchInfos.map((b) => b.tip_commit_id))]);
   const defaultBranchName = $derived(
     branchInfos.find((b) => b.is_default && !b.is_remote)?.name ?? null,
