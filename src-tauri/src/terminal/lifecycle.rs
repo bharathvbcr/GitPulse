@@ -52,6 +52,8 @@ pub enum KillOrigin {
     AgentExecCleanup,
     /// The host load governor (parking an idle session).
     LoadGovernor,
+    /// Automated idle-shell sweep (app quit pre-disconnect or startup adoption).
+    IdleReaper,
     /// The app quit with "stop everything".
     QuitStopAll,
     /// The caller did not say.
@@ -70,6 +72,7 @@ impl KillOrigin {
             Self::AgentClose => "agent_close",
             Self::AgentExecCleanup => "agent_exec_cleanup",
             Self::LoadGovernor => "load_governor",
+            Self::IdleReaper => "idle_reaper",
             Self::QuitStopAll => "quit_stop_all",
             Self::Unspecified => "unspecified",
         }
@@ -82,7 +85,11 @@ impl KillOrigin {
     pub fn respects_protection(self) -> bool {
         matches!(
             self,
-            Self::BatchClose | Self::StopChildren | Self::AgentClose | Self::LoadGovernor
+            Self::BatchClose
+                | Self::StopChildren
+                | Self::AgentClose
+                | Self::LoadGovernor
+                | Self::IdleReaper
         )
     }
 }
@@ -273,6 +280,7 @@ mod tests {
             KillOrigin::AgentClose,
             KillOrigin::AgentExecCleanup,
             KillOrigin::LoadGovernor,
+            KillOrigin::IdleReaper,
             KillOrigin::QuitStopAll,
             KillOrigin::Unspecified,
         ] {
@@ -285,5 +293,6 @@ mod tests {
         assert!(!KillOrigin::QuitStopAll.respects_protection());
         assert!(KillOrigin::BatchClose.respects_protection());
         assert!(KillOrigin::LoadGovernor.respects_protection());
+        assert!(KillOrigin::IdleReaper.respects_protection());
     }
 }

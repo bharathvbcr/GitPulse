@@ -417,17 +417,24 @@ fn sessions_outlive_a_sigkilled_app_and_the_next_app_takes_them_over() {
     assert!(list_sessions(&app.state).unwrap().is_empty());
 }
 
-/// AC: "leave running" on quit lets the host go without stopping anything,
-/// and the next launch finds the session.
+/// AC: "leave running" on quit sweeps provably idle plain shells before
+/// disconnecting, while leaving busy shells running for the next launch.
 #[test]
 fn a_quit_that_leaves_sessions_running_disconnects_and_the_next_app_finds_them() {
     let dir = host_dir();
     let repo = repo();
     let first = App::new(dir.path());
-    let id = first.shell(repo.path(), "printf 'still-here\\n'; read x");
+    // `cat` is an external foreground process so `busy == Some(true)`: it must
+    // survive "Quit and Leave Running".
+    let id = first.shell(repo.path(), "printf 'still-here\\n'; cat");
     assert!(wait_for(Duration::from_secs(10), || first
         .text(&id)
         .contains("still-here")));
+    assert!(wait_for(Duration::from_secs(5), || {
+        waylode_lib::terminal::session_context(&first.state, &id)
+            .ok()
+            .is_some_and(|ctx| ctx.busy == Some(true))
+    }));
     assert!(
         first.state.leaves_sessions_running(),
         "the default for a host"
@@ -444,6 +451,68 @@ fn a_quit_that_leaves_sessions_running_disconnects_and_the_next_app_finds_them()
     );
     attach_session(&next.state, &id, 24, 80, next.sink()).unwrap();
     assert!(next.text(&id).contains("still-here"));
+}
+
+/// AC: "Quit and Leave Running" closes provably idle unprotected plain shells
+/// before disconnecting while keeping busy shells and protected shells running.
+#[test]
+fn a_quit_that_leaves_sessions_running_sweeps_idle_plain_shells_only() {
+    let dir = host_dir();
+    let repo = repo();
+    let first = App::new(dir.path());
+    let idle_id = first.shell(repo.path(), "printf 'idle-shell\\n'; read x");
+    let busy_id = first.shell(repo.path(), "printf 'busy-shell\\n'; cat");
+    let protected_id = first.shell(repo.path(), "printf 'protected-shell\\n'; read x");
+    assert!(wait_for(Duration::from_secs(10), || {
+        first.text(&idle_id).contains("idle-shell")
+            && first.text(&busy_id).contains("busy-shell")
+            && first.text(&protected_id).contains("protected-shell")
+    }));
+    // Wait until the busy shell has spawned `cat` as a foreground child.
+    assert!(wait_for(Duration::from_secs(5), || {
+        waylode_lib::terminal::session_context(&first.state, &busy_id)
+            .ok()
+            .is_some_and(|ctx| ctx.busy == Some(true))
+    }));
+    // Protect `protected_id` via the session ledger so the idle reaper skips it.
+    first.state.session_ledger().record_spawn(
+        waylode_lib::terminal::session_ledger::NewSessionRow {
+            terminal_id: protected_id.clone(),
+            launcher: "shell".into(),
+            native_id: None,
+            repo_path: repo.path().to_str().unwrap().into(),
+            start_dir: None,
+            cwd: repo.path().to_str().unwrap().into(),
+            mode: None,
+            reopen_row_id: None,
+            parent_row_id: None,
+        },
+    );
+    assert!(first
+        .state
+        .session_ledger()
+        .set_protected(&protected_id, true));
+
+    assert!(first.state.leaves_sessions_running());
+    waylode_lib::teardown::close_terminals(&first.state);
+    drop(first);
+
+    let next = App::new(dir.path());
+    let _stop = Stop(next.state.clone());
+    let listed = list_sessions(&next.state).unwrap();
+    let remaining: Vec<&str> = listed.iter().map(|l| l.id.as_str()).collect();
+    assert!(
+        !remaining.contains(&idle_id.as_str()),
+        "idle unprotected plain shell should have been swept: {remaining:?}"
+    );
+    assert!(
+        remaining.contains(&busy_id.as_str()),
+        "busy shell must survive Quit and Leave Running: {remaining:?}"
+    );
+    assert!(
+        remaining.contains(&protected_id.as_str()),
+        "protected shell must survive Quit and Leave Running: {remaining:?}"
+    );
 }
 
 /// AC: "stop sessions" on quit stops them, and their exits are recorded.

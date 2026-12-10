@@ -404,3 +404,101 @@ describe("the adoption latches tell a failed listing from an empty one", () => {
     expect(get(detachedAdoptionFailed)).toBe(false);
   });
 });
+
+describe("stale idle detached plain shell sweeper on reconnect", () => {
+  const plainShell = (patch: Partial<TerminalListing> = {}) =>
+    row({ launcher: null, run_id: null, shell: "/bin/zsh", ...patch });
+
+  it("parses valid quiet_ms and rejects invalid values", () => {
+    expect(parseListing(plainShell({ quiet_ms: 0 }))?.quiet_ms).toBe(0);
+    expect(parseListing(plainShell({ quiet_ms: 900_001 }))?.quiet_ms).toBe(900_001);
+    expect(parseListing(plainShell({ quiet_ms: null }))?.quiet_ms).toBeUndefined();
+    for (const bad of [-1, Number.NaN, Number.POSITIVE_INFINITY, "900000"]) {
+      expect(parseListing({ ...plainShell(), quiet_ms: bad })).toBeNull();
+    }
+  });
+
+  it("closes stale provably idle unprotected plain shells instead of adopting them", async () => {
+    const { DEFAULT_STALE_IDLE_SHELL_MS } = await import("./detachedSessions");
+    const registry = createSessionRegistry();
+    const { bus } = fakeBus();
+    const calls: { command: string; args?: Record<string, unknown> }[] = [];
+    const listings: TerminalListing[] = [
+      plainShell({ id: "term-stale-idle", quiet_ms: DEFAULT_STALE_IDLE_SHELL_MS + 1 }),
+      plainShell({ id: "term-fresh-idle", quiet_ms: DEFAULT_STALE_IDLE_SHELL_MS }),
+      plainShell({ id: "term-stale-busy", quiet_ms: DEFAULT_STALE_IDLE_SHELL_MS + 60_000 }),
+      plainShell({ id: "term-stale-bg-job", quiet_ms: DEFAULT_STALE_IDLE_SHELL_MS + 60_000 }),
+      plainShell({ id: "term-stale-protected", protected: true, quiet_ms: DEFAULT_STALE_IDLE_SHELL_MS + 60_000 }),
+      row({ id: "term-stale-agent", launcher: "claude", quiet_ms: DEFAULT_STALE_IDLE_SHELL_MS + 60_000 }),
+      plainShell({ id: "term-stale-task", run_id: "run-9", quiet_ms: DEFAULT_STALE_IDLE_SHELL_MS + 60_000 }),
+      plainShell({ id: "term-no-quiet" }),
+    ];
+    const invoke = async <T,>(command: string, args?: Record<string, unknown>): Promise<T> => {
+      calls.push({ command, args });
+      if (command === "cmd_terminal_sessions") return listings as T;
+      if (command === "cmd_terminal_context") {
+        const id = args?.sessionId;
+        if (id === "term-stale-idle") return { process: "zsh", busy: false, jobs: false, cwd: "/repos/app", repo_dir: "" } as T;
+        if (id === "term-stale-busy") return { process: "cargo", busy: true, jobs: false, cwd: "/repos/app", repo_dir: "" } as T;
+        if (id === "term-stale-bg-job") return { process: "zsh", busy: false, jobs: true, cwd: "/repos/app", repo_dir: "" } as T;
+        throw new Error(`unexpected context read for ${String(id)}`);
+      }
+      if (command === "cmd_terminal_kill") return "killed" as T;
+      return null as T;
+    };
+
+    const adopted = await adoptDetachedSessions({ invoke, bus, registry, confirm: async () => true });
+    expect(adopted).toBe(7);
+    expect(get(registry).map((r) => r.sessionId)).toEqual([
+      "term-fresh-idle",
+      "term-stale-busy",
+      "term-stale-bg-job",
+      "term-stale-protected",
+      "term-stale-agent",
+      "term-stale-task",
+      "term-no-quiet",
+    ]);
+    expect(calls.filter((c) => c.command === "cmd_terminal_kill")).toEqual([
+      { command: "cmd_terminal_kill", args: { sessionId: "term-stale-idle", origin: "idle_reaper" } },
+    ]);
+  });
+
+  it("fails closed and adopts the session when context fails, is unreadable, or kill is skipped/fails", async () => {
+    const registry = createSessionRegistry();
+    const { bus } = fakeBus();
+    const listings: TerminalListing[] = [
+      plainShell({ id: "term-ctx-err", quiet_ms: 5_000 }),
+      plainShell({ id: "term-ctx-unknown", quiet_ms: 5_000 }),
+      plainShell({ id: "term-kill-skipped", quiet_ms: 5_000 }),
+      plainShell({ id: "term-kill-err", quiet_ms: 5_000 }),
+    ];
+    const invoke = async <T,>(command: string, args?: Record<string, unknown>): Promise<T> => {
+      if (command === "cmd_terminal_sessions") return listings as T;
+      if (command === "cmd_terminal_context") {
+        if (args?.sessionId === "term-ctx-err") throw new Error("context failed");
+        if (args?.sessionId === "term-ctx-unknown") return { process: "zsh", busy: false, jobs: null, cwd: "/repos/app", repo_dir: "" } as T;
+        return { process: "zsh", busy: false, jobs: false, cwd: "/repos/app", repo_dir: "" } as T;
+      }
+      if (command === "cmd_terminal_kill") {
+        if (args?.sessionId === "term-kill-skipped") return "skipped_protected" as T;
+        throw new Error("kill failed");
+      }
+      return null as T;
+    };
+
+    const adopted = await adoptDetachedSessions({
+      invoke,
+      bus,
+      registry,
+      confirm: async () => true,
+      staleIdleMs: 1_000,
+    });
+    expect(adopted).toBe(4);
+    expect(get(registry).map((r) => r.sessionId)).toEqual([
+      "term-ctx-err",
+      "term-ctx-unknown",
+      "term-kill-skipped",
+      "term-kill-err",
+    ]);
+  });
+});

@@ -14678,6 +14678,7 @@ mod tests {
             KillOrigin::StopChildren,
             KillOrigin::AgentClose,
             KillOrigin::LoadGovernor,
+            KillOrigin::IdleReaper,
         ] {
             assert_eq!(
                 kill_session(&state, &id, origin).unwrap(),
@@ -14694,7 +14695,7 @@ mod tests {
             .iter()
             .filter(|l| l.contains("kill_skipped_protected"))
             .count();
-        assert_eq!(skipped, 4, "every skip is recorded");
+        assert_eq!(skipped, 5, "every skip is recorded");
         assert!(
             !std::fs::read_to_string(ledger.path().unwrap())
                 .unwrap()
