@@ -11,8 +11,11 @@ import {
   filterTurnCheckpoints,
   formatOmissionSummary,
   formatRelativeTurnTime,
+  getTurnCheckpointSettings,
   listTurnCheckpoints,
+  previewTurnCheckpointRestore,
   restoreTurnCheckpoint,
+  saveTurnCheckpointSettings,
   totalOmittedFiles,
   type Omissions,
   type TurnCheckpointSummary,
@@ -77,6 +80,49 @@ describe("turnCheckpoints IPC wrappers", () => {
           worktreePath: "/tmp/wt",
           checkpointRef: "refs/gitpulse/turns/key/001",
           force: true,
+        },
+      ],
+    ]);
+  });
+
+  it("calls settings and restore preview commands with exact parameter names", async () => {
+    invoke.mockClear();
+    await getTurnCheckpointSettings("/tmp/repo");
+    await saveTurnCheckpointSettings({ repoPath: "/tmp/repo", enabled: true });
+    await saveTurnCheckpointSettings({
+      repoPath: "/tmp/repo",
+      enabled: false,
+      updateHostDefault: true,
+    });
+    await previewTurnCheckpointRestore("/tmp/repo", "refs/gitpulse/turns/key/001", {
+      worktreePath: "/tmp/wt",
+    });
+    expect(invoke.mock.calls).toEqual([
+      ["cmd_turn_checkpoint_settings", { repoPath: "/tmp/repo" }],
+      [
+        "cmd_turn_checkpoint_settings_save",
+        {
+          repoPath: "/tmp/repo",
+          commonDir: null,
+          enabled: true,
+          updateHostDefault: false,
+        },
+      ],
+      [
+        "cmd_turn_checkpoint_settings_save",
+        {
+          repoPath: "/tmp/repo",
+          commonDir: null,
+          enabled: false,
+          updateHostDefault: true,
+        },
+      ],
+      [
+        "cmd_preview_turn_checkpoint_restore",
+        {
+          repoPath: "/tmp/repo",
+          worktreePath: "/tmp/wt",
+          checkpointRef: "refs/gitpulse/turns/key/001",
         },
       ],
     ]);

@@ -67,6 +67,49 @@ export interface TurnCheckpointRestore {
   forced: boolean;
 }
 
+export interface TurnCheckpointRestorePreview {
+  checkpoint_ref: string;
+  commit: string;
+  tree: string;
+  branch: string | null;
+  head: string | null;
+  dirty: boolean;
+  dirty_file_count: number;
+  dirty_files: string[];
+  parked_operation: string | null;
+  can_restore: boolean;
+}
+
+export interface TurnCheckpointSettingsView {
+  enabled: boolean;
+  repositories: Record<string, boolean>;
+  current_repo_key: string | null;
+  current_repo_override: boolean | null;
+  effective_enabled: boolean;
+}
+
+export async function getTurnCheckpointSettings(
+  repoPath: string | null = null,
+): Promise<TurnCheckpointSettingsView> {
+  return invoke<TurnCheckpointSettingsView>("cmd_turn_checkpoint_settings", {
+    repoPath,
+  });
+}
+
+export async function saveTurnCheckpointSettings(options: {
+  repoPath?: string | null;
+  commonDir?: string | null;
+  enabled: boolean | null;
+  updateHostDefault?: boolean;
+}): Promise<TurnCheckpointSettingsView> {
+  return invoke<TurnCheckpointSettingsView>("cmd_turn_checkpoint_settings_save", {
+    repoPath: options.repoPath ?? null,
+    commonDir: options.commonDir ?? null,
+    enabled: options.enabled,
+    updateHostDefault: options.updateHostDefault ?? false,
+  });
+}
+
 export async function listTurnCheckpoints(
   repoPath: string,
   limit = 50,
@@ -80,6 +123,18 @@ export async function diffTurnCheckpoint(
   against: string | null = null,
 ): Promise<TurnCheckpointDiff> {
   return invoke<TurnCheckpointDiff>("cmd_diff_turn_checkpoint", { repoPath, id, against });
+}
+
+export async function previewTurnCheckpointRestore(
+  repoPath: string,
+  checkpointRef: string,
+  options: { worktreePath?: string | null } = {},
+): Promise<TurnCheckpointRestorePreview> {
+  return invoke<TurnCheckpointRestorePreview>("cmd_preview_turn_checkpoint_restore", {
+    repoPath,
+    worktreePath: options.worktreePath ?? null,
+    checkpointRef,
+  });
 }
 
 export async function restoreTurnCheckpoint(
