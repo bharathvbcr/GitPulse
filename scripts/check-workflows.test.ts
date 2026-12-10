@@ -8,6 +8,7 @@ import { GATES } from "./ci-local.mjs";
 import {
   INSTALL_HINT,
   checkoutsPersistingCredentials,
+  concurrencyPolicyFindings,
   installActionsWithoutTool,
   hasWorkflowLevelPermissions,
   interpret,
@@ -1276,5 +1277,155 @@ describe("check:workflows release-gate rule: a trusted check must not be able to
     const changed = text.replace("if: github.event_name == 'workflow_dispatch'", "if: github.event_name == 'workflow_dispatch'\n    continue-on-error: true");
     const findings = gateFindings({ "ci.yml": changed }, RELEASE_GATE_ALLOWLIST);
     expect(findings.some((f) => f.includes('job "arm-bundle"') && f.includes("continue-on-error"))).toBe(true);
+  });
+});
+
+describe("check:workflows concurrency policy: per-run push isolation with PR ref grouping", () => {
+  const workflow = (...lines: string[]) => [
+    "name: Sample",
+    ...lines,
+    "permissions:",
+    "  contents: read",
+    "jobs:",
+    "  test:",
+    "    runs-on: ubuntu-latest",
+    "    steps:",
+    "      - run: echo ok",
+  ].join("\n");
+
+  it("accepts PR ref grouping with per-run github.run_id isolation on branch push + PR workflows", () => {
+    const yaml = workflow(
+      "on:",
+      "  push:",
+      "    branches: [main]",
+      "  pull_request:",
+      "    branches: [main]",
+      "concurrency:",
+      "  group: ${{ github.workflow }}-${{ github.event_name == 'pull_request' && github.ref || github.run_id }}",
+      "  cancel-in-progress: ${{ github.event_name == 'pull_request' }}",
+    );
+    expect(concurrencyPolicyFindings(yaml)).toEqual([]);
+  });
+
+  it("accepts unconditional github.run_id isolation with cancel-in-progress: false on push + schedule workflows", () => {
+    const yaml = workflow(
+      "on:",
+      "  push:",
+      "    branches: [main]",
+      "  schedule:",
+      '    - cron: "17 3 * * *"',
+      "concurrency:",
+      "  group: ${{ github.workflow }}-${{ github.run_id }}",
+      "  cancel-in-progress: false",
+    );
+    expect(concurrencyPolicyFindings(yaml)).toEqual([]);
+  });
+
+  it("accepts ref-scoped cancel-in-progress: true on pull_request-only workflows", () => {
+    const yaml = workflow(
+      "on:",
+      "  pull_request:",
+      "    branches: [main]",
+      "concurrency:",
+      "  group: ${{ github.workflow }}-${{ github.ref }}",
+      "  cancel-in-progress: true",
+    );
+    expect(concurrencyPolicyFindings(yaml)).toEqual([]);
+  });
+
+  it("allows tag-only release serialization and branch-push workflows without a concurrency block", () => {
+    const release = workflow(
+      "on:",
+      "  push:",
+      "    tags:",
+      "      - 'v*'",
+      "concurrency:",
+      "  group: ${{ github.workflow }}-${{ inputs.tag || github.ref_name }}",
+      "  cancel-in-progress: false",
+    );
+    expect(concurrencyPolicyFindings(release)).toEqual([]);
+
+    const noConcurrencyPush = workflow(
+      "on:",
+      "  push:",
+      "    branches: [main]",
+    );
+    expect(concurrencyPolicyFindings(noConcurrencyPush)).toEqual([]);
+  });
+
+  it("rejects any pull_request workflow without a top-level concurrency block", () => {
+    for (const trigger of [
+      ["on:", "  pull_request:", "    branches: [main]"],
+      ["on: [push, pull_request]"],
+      ["on: pull_request"],
+    ]) {
+      const findings = concurrencyPolicyFindings(workflow(...trigger));
+      expect(findings, trigger.join("\n")).toHaveLength(1);
+      expect(findings[0]).toMatch(/pull_request.*concurrency/i);
+    }
+  });
+
+  it("rejects branch push workflows that cancel in-progress pushes or share a ref queue", () => {
+    const cancelsAndSharesRef = workflow(
+      "on:",
+      "  push:",
+      "    branches: [main]",
+      "  pull_request:",
+      "    branches: [main]",
+      "concurrency:",
+      "  group: ${{ github.workflow }}-${{ github.ref }}",
+      "  cancel-in-progress: true",
+    );
+    const bothFindings = concurrencyPolicyFindings(cancelsAndSharesRef);
+    expect(bothFindings).toHaveLength(2);
+    expect(bothFindings[0]).toContain("github.run_id");
+    expect(bothFindings[1]).toContain("cancel-in-progress");
+
+    const queuesOnRef = workflow(
+      "on:",
+      "  push:",
+      "    paths:",
+      '      - "package.json"',
+      "concurrency:",
+      "  group: ${{ github.workflow }}-${{ github.ref }}",
+      "  cancel-in-progress: false",
+    );
+    const queueFindings = concurrencyPolicyFindings(queuesOnRef);
+    expect(queueFindings).toHaveLength(1);
+    expect(queueFindings[0]).toContain("github.run_id");
+
+    const usesSha = workflow(
+      "on:",
+      "  push:",
+      "    branches: [main]",
+      "concurrency:",
+      "  group: ${{ github.workflow }}-${{ github.sha }}",
+      "  cancel-in-progress: false",
+    );
+    expect(concurrencyPolicyFindings(usesSha)).toHaveLength(1);
+
+    const reversedTernary = workflow(
+      "on:",
+      "  push:",
+      "    branches: [main]",
+      "  pull_request:",
+      "    branches: [main]",
+      "concurrency:",
+      "  group: ${{ github.workflow }}-${{ github.event_name == 'pull_request' && github.run_id || github.ref }}",
+      "  cancel-in-progress: ${{ github.event_name == 'pull_request' }}",
+    );
+    expect(concurrencyPolicyFindings(reversedTernary)).toHaveLength(1);
+
+    const shorthandScalarRef = workflow(
+      "on: push",
+      "concurrency: ${{ github.workflow }}-${{ github.ref }}",
+    );
+    expect(concurrencyPolicyFindings(shorthandScalarRef)).toHaveLength(1);
+  });
+
+  it("fails closed when the workflow YAML cannot be parsed", () => {
+    const findings = concurrencyPolicyFindings("on: push\nconcurrency:\n\tgroup: bad-tab\n");
+    expect(findings).toHaveLength(1);
+    expect(findings[0]).toMatch(/cannot be parsed/);
   });
 });
