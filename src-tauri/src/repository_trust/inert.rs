@@ -45,8 +45,14 @@
 //! already write the trust store, so this is not a boundary against it.
 
 #[cfg(unix)]
+use std::collections::HashMap;
+#[cfg(unix)]
 use std::fs;
 use std::path::Path;
+#[cfg(unix)]
+use std::path::PathBuf;
+#[cfg(unix)]
+use std::sync::{Mutex, OnceLock};
 
 #[cfg(unix)]
 /// Largest config file this reads. A larger one is not inert: it is either
@@ -59,6 +65,159 @@ const MAX_WORKTREE_ENTRIES: usize = 4096;
 #[cfg(unix)]
 /// How many `<common>/hooks` entries are examined.
 const MAX_HOOK_ENTRIES: usize = 512;
+#[cfg(unix)]
+const CONFIG_CACHE_CAPACITY: usize = 128;
+#[cfg(unix)]
+const HOOKS_CACHE_CAPACITY: usize = 128;
+#[cfg(unix)]
+const YOUNG_FILE_WINDOW_NS: u128 = 3_000_000_000;
+
+#[cfg(unix)]
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct ConfigStamp {
+    uid: u32,
+    mode: u32,
+    inode: u64,
+    len: u64,
+    mtime_ns: u128,
+    ctime_ns: u128,
+}
+
+#[cfg(unix)]
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct HooksDirStamp {
+    uid: u32,
+    mode: u32,
+    inode: u64,
+    mtime_ns: u128,
+    ctime_ns: u128,
+}
+
+#[cfg(unix)]
+type ConfigCache = Mutex<HashMap<PathBuf, (ConfigStamp, Result<(), NotInert>)>>;
+#[cfg(unix)]
+type HooksCache = Mutex<HashMap<PathBuf, (HooksDirStamp, Result<(), NotInert>)>>;
+
+#[cfg(unix)]
+fn config_cache() -> &'static ConfigCache {
+    static CACHE: OnceLock<ConfigCache> = OnceLock::new();
+    CACHE.get_or_init(Default::default)
+}
+
+#[cfg(unix)]
+fn hooks_cache() -> &'static HooksCache {
+    static CACHE: OnceLock<HooksCache> = OnceLock::new();
+    CACHE.get_or_init(Default::default)
+}
+
+#[cfg(test)]
+static ASSESS_COUNT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+#[cfg(all(test, unix))]
+static CONFIG_EVAL_COUNT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+#[cfg(all(test, unix))]
+static HOOKS_SCAN_COUNT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+#[cfg(test)]
+pub(crate) fn assess_count() -> usize {
+    ASSESS_COUNT.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+#[cfg(all(test, unix))]
+pub(crate) fn config_eval_count() -> usize {
+    CONFIG_EVAL_COUNT.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+#[cfg(all(test, unix))]
+pub(crate) fn hooks_scan_count() -> usize {
+    HOOKS_SCAN_COUNT.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+#[cfg(unix)]
+fn mtime_ns_of(meta: &fs::Metadata) -> u128 {
+    meta.modified()
+        .ok()
+        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+        .map_or(0, |d| d.as_nanos())
+}
+
+#[cfg(unix)]
+fn ctime_ns_of(meta: &fs::Metadata) -> u128 {
+    use std::os::unix::fs::MetadataExt;
+    let Ok(secs) = u128::try_from(meta.ctime()) else {
+        return 0;
+    };
+    let Ok(nanos) = u128::try_from(meta.ctime_nsec()) else {
+        return 0;
+    };
+    secs.saturating_mul(1_000_000_000).saturating_add(nanos)
+}
+
+#[cfg(unix)]
+fn config_stamp_of(meta: &fs::Metadata) -> ConfigStamp {
+    use std::os::unix::fs::MetadataExt;
+    ConfigStamp {
+        uid: meta.uid(),
+        mode: meta.mode(),
+        inode: meta.ino(),
+        len: meta.len(),
+        mtime_ns: mtime_ns_of(meta),
+        ctime_ns: ctime_ns_of(meta),
+    }
+}
+
+#[cfg(unix)]
+fn hooks_dir_stamp_of(meta: &fs::Metadata) -> HooksDirStamp {
+    use std::os::unix::fs::MetadataExt;
+    HooksDirStamp {
+        uid: meta.uid(),
+        mode: meta.mode(),
+        inode: meta.ino(),
+        mtime_ns: mtime_ns_of(meta),
+        ctime_ns: ctime_ns_of(meta),
+    }
+}
+
+#[cfg(unix)]
+fn is_young(mtime_ns: u128, ctime_ns: u128) -> bool {
+    if mtime_ns == 0 || ctime_ns == 0 {
+        return true;
+    }
+    let newest = mtime_ns.max(ctime_ns);
+    crate::engine::ref_cache::wall_now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(true, |now| {
+            let now_ns = now.as_nanos();
+            newest > now_ns || now_ns.saturating_sub(newest) < YOUNG_FILE_WINDOW_NS
+        })
+}
+
+#[cfg(unix)]
+fn read_config_with_meta(path: &Path) -> Result<(String, fs::Metadata), NotInert> {
+    use std::io::Read;
+    use std::os::unix::fs::OpenOptionsExt;
+    let file = fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(path)
+        .map_err(|e| NotInert(format!("cannot read config: {e}")))?;
+    let meta = file
+        .metadata()
+        .map_err(|e| NotInert(format!("cannot inspect config: {e}")))?;
+    if !meta.is_file() {
+        return no("config is not a regular file");
+    }
+    if meta.len() > MAX_CONFIG_BYTES {
+        return no(format!("config is larger than {MAX_CONFIG_BYTES} bytes"));
+    }
+    let mut text = String::new();
+    file.take(MAX_CONFIG_BYTES + 1)
+        .read_to_string(&mut text)
+        .map_err(|e| NotInert(format!("cannot read config: {e}")))?;
+    if text.len() as u64 > MAX_CONFIG_BYTES {
+        return no(format!("config is larger than {MAX_CONFIG_BYTES} bytes"));
+    }
+    Ok((text, meta))
+}
 
 /// Why a repository is not inert. Only ever shown to a person, never matched on.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -78,6 +237,8 @@ fn no<T>(reason: impl Into<String>) -> Result<T, NotInert> {
 /// of its own, and if not, why not.
 #[cfg(unix)]
 pub(crate) fn assess(common: &Path) -> Result<(), NotInert> {
+    #[cfg(test)]
+    ASSESS_COUNT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     assess_with(
         common,
         unsafe_effective_uid(),
@@ -115,7 +276,7 @@ pub(crate) fn assess_repository(
 }
 
 #[cfg(unix)]
-fn embedded(common: &Path, git_dir: &Path, checkout: &Path) -> Result<(), NotInert> {
+pub(super) fn embedded(common: &Path, git_dir: &Path, checkout: &Path) -> Result<(), NotInert> {
     // No early return for `checkout == common`: a real bare repository has no
     // index (which `index_shape_supported` answers true for) and no
     // `.gitmodules`, while a directory laid out like one but holding an index
@@ -129,6 +290,11 @@ fn embedded(common: &Path, git_dir: &Path, checkout: &Path) -> Result<(), NotIne
              this cannot read",
         );
     }
+    Ok(())
+}
+
+#[cfg(not(unix))]
+pub(super) fn embedded(_common: &Path, _git_dir: &Path, _checkout: &Path) -> Result<(), NotInert> {
     Ok(())
 }
 
@@ -205,7 +371,7 @@ pub(crate) fn assess_with(
 
     // The config last: it is the one that needs reading.
     let path = common.join("config");
-    match fs::symlink_metadata(&path) {
+    let meta = match fs::symlink_metadata(&path) {
         Ok(meta) if meta.file_type().is_symlink() => return no("config is a symlink"),
         Ok(meta) if !meta.is_file() => return no("config is not a regular file"),
         Ok(meta) => {
@@ -213,18 +379,46 @@ pub(crate) fn assess_with(
             if meta.len() > MAX_CONFIG_BYTES {
                 return no(format!("config is larger than {MAX_CONFIG_BYTES} bytes"));
             }
+            meta
         }
         // No config file configures nothing.
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
         Err(error) => return no(format!("cannot inspect config: {error}")),
+    };
+    let stamp = config_stamp_of(&meta);
+    if !is_young(stamp.mtime_ns, stamp.ctime_ns) {
+        if let Some((seen, verdict)) = config_cache()
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(&path)
+        {
+            if *seen == stamp {
+                return verdict.clone();
+            }
+        }
     }
-    let text = super::bounded_text(&path, MAX_CONFIG_BYTES)
-        .map_err(|e| NotInert(format!("cannot read config: {}", e.message())))?;
-    assess_config(&text)
+    let (text, opened_meta) = read_config_with_meta(&path)?;
+    owned_and_private(&opened_meta, "config")?;
+    let opened_stamp = config_stamp_of(&opened_meta);
+    #[cfg(test)]
+    CONFIG_EVAL_COUNT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let verdict = assess_config(&text);
+    if !is_young(opened_stamp.mtime_ns, opened_stamp.ctime_ns) {
+        let mut guard = config_cache()
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if guard.len() >= CONFIG_CACHE_CAPACITY {
+            guard.clear();
+        }
+        guard.insert(path, (opened_stamp, verdict.clone()));
+    }
+    verdict
 }
 
 #[cfg(not(unix))]
 pub(crate) fn assess(_common: &Path) -> Result<(), NotInert> {
+    #[cfg(test)]
+    ASSESS_COUNT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     // Ownership and mode are what make a config this user's own, and this build
     // has no way to read them, so nothing here is inert.
     no("inert admission is not available on this platform")
@@ -252,27 +446,64 @@ fn hooks(
     owned_and_private: &dyn Fn(&fs::Metadata, &str) -> Result<(), NotInert>,
 ) -> Result<(), NotInert> {
     let dir = common.join("hooks");
-    match fs::symlink_metadata(&dir) {
-        Ok(meta) if meta.is_dir() => owned_and_private(&meta, "the hooks directory")?,
+    let meta = match fs::symlink_metadata(&dir) {
+        Ok(meta) if meta.is_dir() => {
+            owned_and_private(&meta, "the hooks directory")?;
+            meta
+        }
         Ok(_) => return no("hooks is not a plain directory"),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
         Err(error) => return no(format!("cannot inspect hooks: {error}")),
-    }
-    let entries = fs::read_dir(&dir).map_err(|e| NotInert(format!("cannot list hooks: {e}")))?;
-    for (seen, entry) in entries.enumerate() {
-        if seen >= MAX_HOOK_ENTRIES {
-            return no("the hooks directory has too many entries to examine");
-        }
-        let entry = entry.map_err(|e| NotInert(format!("cannot list hooks: {e}")))?;
-        let name = entry.file_name();
-        let name = name.to_string_lossy();
-        let meta = fs::symlink_metadata(entry.path())
-            .map_err(|e| NotInert(format!("cannot inspect hook {name}: {e}")))?;
-        if !meta.is_file() || meta.file_type().is_symlink() || !name.ends_with(".sample") {
-            return no(format!("hooks/{name} is a hook, not a .sample file"));
+    };
+    let stamp = hooks_dir_stamp_of(&meta);
+    if !is_young(stamp.mtime_ns, stamp.ctime_ns) {
+        if let Some((seen, verdict)) = hooks_cache()
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(&dir)
+        {
+            if *seen == stamp {
+                return verdict.clone();
+            }
         }
     }
-    Ok(())
+    #[cfg(test)]
+    HOOKS_SCAN_COUNT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let verdict = (|| -> Result<(), NotInert> {
+        let entries =
+            fs::read_dir(&dir).map_err(|e| NotInert(format!("cannot list hooks: {e}")))?;
+        for (seen, entry) in entries.enumerate() {
+            if seen >= MAX_HOOK_ENTRIES {
+                return no("the hooks directory has too many entries to examine");
+            }
+            let entry = entry.map_err(|e| NotInert(format!("cannot list hooks: {e}")))?;
+            let name = entry.file_name();
+            let name = name.to_string_lossy();
+            let entry_meta = fs::symlink_metadata(entry.path())
+                .map_err(|e| NotInert(format!("cannot inspect hook {name}: {e}")))?;
+            if !entry_meta.is_file()
+                || entry_meta.file_type().is_symlink()
+                || !name.ends_with(".sample")
+            {
+                return no(format!("hooks/{name} is a hook, not a .sample file"));
+            }
+        }
+        Ok(())
+    })();
+    if !is_young(stamp.mtime_ns, stamp.ctime_ns) {
+        if let Ok(post_meta) = fs::symlink_metadata(&dir) {
+            if post_meta.is_dir() && hooks_dir_stamp_of(&post_meta) == stamp {
+                let mut guard = hooks_cache()
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                if guard.len() >= HOOKS_CACHE_CAPACITY {
+                    guard.clear();
+                }
+                guard.insert(dir, (stamp, verdict.clone()));
+            }
+        }
+    }
+    verdict
 }
 
 #[cfg(unix)]
