@@ -18,7 +18,7 @@ use crate::isolation::backend::{
     ManagedContainerInfo, CONTAINER_OP_TIMEOUT, PROBE_COMMAND_TIMEOUT,
 };
 use crate::isolation::git_boundary::validate_container_mounts;
-use crate::isolation::policy::{ContainerRuntimeKind, EgressMode};
+use crate::isolation::policy::{ContainerRuntimeKind, EgressMode, ResourceLimits};
 use std::path::Path;
 use std::time::Duration;
 
@@ -164,6 +164,29 @@ impl OciCliBackend {
         let env_file = EphemeralEnvFile::create(&cfg.lane_id, &env_entries)?;
         let args = self.build_run_args_with_env_file(cfg, Some(&env_file.path))?;
         Ok((args, env_file))
+    }
+
+    /// Builds `docker update` / `podman update` args for live cgroup memory and CPU rebalancing.
+    pub fn build_update_args(
+        &self,
+        lane_id: &str,
+        limits: &ResourceLimits,
+    ) -> Result<Vec<String>, String> {
+        let limits = limits.sanitized();
+        let name = container_name_for_lane(lane_id);
+        let mem_flag = format!("{}m", limits.memory_mib);
+        let args = vec![
+            "update".to_owned(),
+            "--memory".to_owned(),
+            mem_flag.clone(),
+            "--memory-swap".to_owned(),
+            mem_flag,
+            "--cpus".to_owned(),
+            limits.cpus.to_string(),
+            name,
+        ];
+        validate_container_args(&args)?;
+        Ok(args)
     }
 
     fn run_cli(&self, args: &[String], timeout: Duration) -> Result<String, String> {
@@ -323,6 +346,25 @@ impl ContainerBackend for OciCliBackend {
         Ok(())
     }
 
+    fn supports_live_limit_updates(&self) -> bool {
+        !matches!(
+            self.kind,
+            ContainerRuntimeKind::AppleContainer | ContainerRuntimeKind::RemoteSsh
+        )
+    }
+
+    fn update_lane_limits(&self, lane_id: &str, limits: &ResourceLimits) -> Result<(), String> {
+        if !self.supports_live_limit_updates() {
+            return Err(format!(
+                "runtime '{}' does not support live resource limit updates",
+                self.kind.as_str()
+            ));
+        }
+        let args = self.build_update_args(lane_id, limits)?;
+        let _ = self.run_cli(&args, CONTAINER_OP_TIMEOUT)?;
+        Ok(())
+    }
+
     fn lane_stats(&self, lane_id: &str) -> Result<ContainerLaneStats, String> {
         let name = container_name_for_lane(lane_id);
         let out = self.run_cli(
@@ -335,18 +377,7 @@ impl ContainerBackend for OciCliBackend {
             ],
             PROBE_COMMAND_TIMEOUT,
         )?;
-        let parts: Vec<&str> = out.split('|').collect();
-        let pids_current = parts.get(2).and_then(|s| s.trim().parse::<u64>().ok());
-        let cpu_percent = parts
-            .get(1)
-            .and_then(|s| s.trim().trim_end_matches('%').parse::<f64>().ok());
-        Ok(ContainerLaneStats {
-            lane_id: lane_id.to_owned(),
-            memory_used_bytes: None,
-            memory_limit_bytes: None,
-            cpu_percent,
-            pids_current,
-        })
+        Ok(parse_lane_stats_output(lane_id, &out))
     }
 
     fn list_managed(&self) -> Result<Vec<ManagedContainerInfo>, String> {
@@ -388,6 +419,75 @@ impl ContainerBackend for OciCliBackend {
             CONTAINER_OP_TIMEOUT,
         )?;
         Ok(())
+    }
+}
+
+/// Parses a single human-readable byte quantity emitted by `docker stats` / `podman stats`
+/// (e.g. `512KiB`, `128.5MiB`, `4GiB`, `1.25TiB`, `256MB`, `0B`) into bytes.
+pub fn parse_byte_size(raw: &str) -> Option<u64> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let split_idx = trimmed
+        .find(|c: char| !c.is_ascii_digit() && c != '.')
+        .unwrap_or(trimmed.len());
+    let num_str = trimmed[..split_idx].trim();
+    let unit_str = trimmed[split_idx..].trim();
+    if num_str.is_empty() {
+        return None;
+    }
+    let value: f64 = num_str.parse().ok()?;
+    if !value.is_finite() || value < 0.0 {
+        return None;
+    }
+    let multiplier: f64 = match unit_str {
+        "" | "B" | "b" => 1.0,
+        "KiB" | "kib" => 1024.0,
+        "MiB" | "mib" => 1024.0 * 1024.0,
+        "GiB" | "gib" => 1024.0 * 1024.0 * 1024.0,
+        "TiB" | "tib" => 1024.0 * 1024.0 * 1024.0 * 1024.0,
+        "kB" | "KB" | "kb" => 1_000.0,
+        "MB" | "mb" => 1_000_000.0,
+        "GB" | "gb" => 1_000_000_000.0,
+        "TB" | "tb" => 1_000_000_000_000.0,
+        _ => return None,
+    };
+    let bytes = (value * multiplier).round();
+    if !bytes.is_finite() || bytes < 0.0 || bytes > u64::MAX as f64 {
+        return None;
+    }
+    Some(bytes as u64)
+}
+
+/// Parses a `docker stats` `MemUsage` field (e.g. `"128.5MiB / 4GiB"`) into
+/// `(memory_used_bytes, memory_limit_bytes)`.
+pub fn parse_mem_usage(raw: &str) -> (Option<u64>, Option<u64>) {
+    let Some((used_raw, limit_raw)) = raw.split_once('/') else {
+        return (None, None);
+    };
+    (parse_byte_size(used_raw), parse_byte_size(limit_raw))
+}
+
+/// Parses the formatted `{{.MemUsage}}|{{.CPUPerc}}|{{.PIDs}}` line from `docker stats`.
+pub fn parse_lane_stats_output(lane_id: &str, out: &str) -> ContainerLaneStats {
+    let line = out.lines().next().unwrap_or("").trim();
+    let parts: Vec<&str> = line.split('|').collect();
+    let (memory_used_bytes, memory_limit_bytes) = parts
+        .first()
+        .map(|raw| parse_mem_usage(raw))
+        .unwrap_or((None, None));
+    let cpu_percent = parts
+        .get(1)
+        .and_then(|s| s.trim().trim_end_matches('%').parse::<f64>().ok())
+        .filter(|v| v.is_finite());
+    let pids_current = parts.get(2).and_then(|s| s.trim().parse::<u64>().ok());
+    ContainerLaneStats {
+        lane_id: lane_id.to_owned(),
+        memory_used_bytes,
+        memory_limit_bytes,
+        cpu_percent,
+        pids_current,
     }
 }
 
@@ -527,5 +627,77 @@ mod tests {
         cfg.workspace_host_path = PathBuf::from("/tmp/host-repo/.git");
         let err = backend.build_run_args(&cfg).unwrap_err();
         assert!(err.contains("git-common-dir") || err.contains("git admin"));
+    }
+
+    #[test]
+    fn parses_mem_usage_across_kib_mib_gib_and_si_units() {
+        let stats_kib = parse_lane_stats_output("lane-kib", "512KiB / 2048MiB|1.25%|12");
+        assert_eq!(stats_kib.memory_used_bytes, Some(512 * 1024));
+        assert_eq!(stats_kib.memory_limit_bytes, Some(2048 * 1024 * 1024));
+        assert_eq!(stats_kib.cpu_percent, Some(1.25));
+        assert_eq!(stats_kib.pids_current, Some(12));
+
+        let stats_mib_gib = parse_lane_stats_output("lane-mib", "128.5MiB / 4GiB|45.5%|64");
+        assert_eq!(
+            stats_mib_gib.memory_used_bytes,
+            Some((128.5 * 1024.0 * 1024.0) as u64)
+        );
+        assert_eq!(
+            stats_mib_gib.memory_limit_bytes,
+            Some(4 * 1024 * 1024 * 1024)
+        );
+
+        let stats_gib_gib = parse_lane_stats_output("lane-gib", "1.5GiB / 8GiB|100.0%|99");
+        assert_eq!(
+            stats_gib_gib.memory_used_bytes,
+            Some((1.5 * 1024.0 * 1024.0 * 1024.0) as u64)
+        );
+        assert_eq!(
+            stats_gib_gib.memory_limit_bytes,
+            Some(8 * 1024 * 1024 * 1024)
+        );
+
+        let stats_si = parse_lane_stats_output("lane-si", "256MB / 4GB|0.0%|1");
+        assert_eq!(stats_si.memory_used_bytes, Some(256_000_000));
+        assert_eq!(stats_si.memory_limit_bytes, Some(4_000_000_000));
+
+        let stats_zero = parse_lane_stats_output("lane-zero", "0B / 0B|0%|0");
+        assert_eq!(stats_zero.memory_used_bytes, Some(0));
+        assert_eq!(stats_zero.memory_limit_bytes, Some(0));
+
+        let stats_bad = parse_lane_stats_output("lane-bad", "-- / --|N/A|N/A");
+        assert_eq!(stats_bad.memory_used_bytes, None);
+        assert_eq!(stats_bad.memory_limit_bytes, None);
+    }
+
+    #[test]
+    fn oci_backend_supports_live_updates_and_builds_safe_update_args() {
+        for kind in [ContainerRuntimeKind::Docker, ContainerRuntimeKind::Podman] {
+            let backend = OciCliBackend::new(kind);
+            assert!(backend.supports_live_limit_updates());
+            let args = backend
+                .build_update_args(
+                    "lane-7",
+                    &ResourceLimits {
+                        memory_mib: 3072,
+                        cpus: 2,
+                        pids_limit: 512,
+                    },
+                )
+                .unwrap();
+            assert_eq!(
+                args,
+                vec![
+                    "update",
+                    "--memory",
+                    "3072m",
+                    "--memory-swap",
+                    "3072m",
+                    "--cpus",
+                    "2",
+                    "waylode-lane-lane-7",
+                ]
+            );
+        }
     }
 }

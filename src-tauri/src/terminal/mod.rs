@@ -703,6 +703,9 @@ struct ContainerLaneState {
     lane_root: std::path::PathBuf,
     proxy_shutdown: Option<std::sync::mpsc::Sender<()>>,
     preserve_on_drop: bool,
+    requested_limits: crate::isolation::policy::ResourceLimits,
+    committed_limits: crate::isolation::policy::ResourceLimits,
+    supports_live_limit_updates: bool,
 }
 
 impl Drop for ContainerLaneState {
@@ -773,6 +776,39 @@ impl ContainerLaneGuard {
         }
     }
 
+    fn snapshot_for_rebalance(
+        &self,
+        session_id: &str,
+    ) -> Option<crate::isolation::rebalancer::RebalanceLaneEntry> {
+        let guard = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard
+            .as_ref()
+            .map(|state| crate::isolation::rebalancer::RebalanceLaneEntry {
+                session_id: session_id.to_owned(),
+                lane_id: state.lane_id.clone(),
+                runtime: state.runtime,
+                supports_live_limit_updates: state.supports_live_limit_updates,
+                requested_limits: state.requested_limits.clone(),
+                committed_limits: state.committed_limits.clone(),
+            })
+    }
+
+    fn update_committed_limits(&self, limits: crate::isolation::policy::ResourceLimits) -> bool {
+        let mut guard = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(state) = guard.as_mut() {
+            state.committed_limits = limits;
+            true
+        } else {
+            false
+        }
+    }
+
     fn stop(&self) {
         let Some(mut state) = self
             .state
@@ -801,6 +837,163 @@ impl ContainerLaneGuard {
 impl Drop for ContainerLaneGuard {
     fn drop(&mut self) {
         self.stop();
+    }
+}
+
+#[derive(Default)]
+struct RebalanceSignal {
+    pending: bool,
+    worker_started: bool,
+}
+
+/// Asynchronous background cgroup rebalancer owned by [`Engine`].
+///
+/// Never runs `docker stats` or `docker update` on the UI thread or blocks session spawn:
+/// `trigger` only sets a coalesced flag and wakes a single dedicated worker thread.
+#[derive(Clone)]
+struct ContainerRebalancer {
+    inner: Arc<ContainerRebalancerInner>,
+}
+
+struct ContainerRebalancerInner {
+    sessions: std::sync::Weak<Mutex<HashMap<String, SessionEntry>>>,
+    signal: Mutex<RebalanceSignal>,
+    cvar: std::sync::Condvar,
+}
+
+impl ContainerRebalancer {
+    fn new(sessions: &Arc<Mutex<HashMap<String, SessionEntry>>>) -> Self {
+        Self {
+            inner: Arc::new(ContainerRebalancerInner {
+                sessions: Arc::downgrade(sessions),
+                signal: Mutex::new(RebalanceSignal::default()),
+                cvar: std::sync::Condvar::new(),
+            }),
+        }
+    }
+
+    fn trigger(&self, _trigger: crate::isolation::rebalancer::RebalanceTrigger) {
+        let mut sig = self
+            .inner
+            .signal
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        sig.pending = true;
+        let should_spawn = !sig.worker_started;
+        if should_spawn {
+            sig.worker_started = true;
+        }
+        self.inner.cvar.notify_one();
+        drop(sig);
+
+        if should_spawn {
+            let weak_for_tier = Arc::downgrade(&self.inner);
+            crate::sysload::register_tier_change_listener(move |_prev, _next| {
+                let Some(inner) = weak_for_tier.upgrade() else {
+                    return false;
+                };
+                let mut sig = inner
+                    .signal
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                sig.pending = true;
+                inner.cvar.notify_one();
+                true
+            });
+
+            let worker_inner = self.inner.clone();
+            let _ = std::thread::Builder::new()
+                .name("waylode-cgroup-rebalancer".to_owned())
+                .spawn(move || run_container_rebalancer_worker(worker_inner));
+        }
+    }
+}
+
+fn collect_active_container_lanes(
+    sessions: &HashMap<String, SessionEntry>,
+) -> Vec<crate::isolation::rebalancer::RebalanceLaneEntry> {
+    sessions
+        .iter()
+        .filter_map(|(sid, entry)| {
+            entry
+                .container_lane
+                .as_ref()
+                .and_then(|lane| lane.snapshot_for_rebalance(sid))
+        })
+        .collect()
+}
+
+fn run_container_rebalancer_worker(inner: Arc<ContainerRebalancerInner>) {
+    const TIER_POLL_INTERVAL: Duration = Duration::from_secs(5);
+    let mut last_observed_tier: Option<crate::sysload::Tier> = None;
+    let mut had_active_oci_lanes = false;
+
+    loop {
+        let woken_by_signal = {
+            let mut sig = inner
+                .signal
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if !sig.pending {
+                if had_active_oci_lanes {
+                    let (next_sig, _) = inner
+                        .cvar
+                        .wait_timeout(sig, TIER_POLL_INTERVAL)
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    sig = next_sig;
+                } else {
+                    sig = inner
+                        .cvar
+                        .wait(sig)
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                }
+            }
+            let was_pending = sig.pending;
+            sig.pending = false;
+            was_pending
+        };
+
+        let Some(sessions_arc) = inner.sessions.upgrade() else {
+            return;
+        };
+
+        let active_lanes = {
+            let guard = sessions_arc
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            collect_active_container_lanes(&guard)
+        };
+
+        had_active_oci_lanes = active_lanes.iter().any(|l| l.is_rebalanceable_oci());
+        if !had_active_oci_lanes {
+            continue;
+        }
+
+        let host = crate::sysload::live_host_resource_snapshot();
+        let tier_changed = last_observed_tier.replace(host.tier) != Some(host.tier);
+        if !woken_by_signal && !tier_changed {
+            continue;
+        }
+
+        let _report = crate::isolation::rebalancer::rebalance_oci_lanes(
+            &host,
+            &active_lanes,
+            crate::isolation::rebalancer::DEFAULT_SAFETY_HEADROOM_MIB,
+            crate::isolation::backend::select_backend,
+            |session_id, new_limits| {
+                let mut guard = sessions_arc
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                if let Some(entry) = guard.get_mut(session_id) {
+                    if let Some(ref lane) = entry.container_lane {
+                        let _ = lane.update_committed_limits(new_limits.clone());
+                    }
+                    if let Some(ref mut iso) = entry.spawned.isolation {
+                        iso.limits = new_limits.clone();
+                    }
+                }
+            },
+        );
     }
 }
 
@@ -1098,12 +1291,16 @@ pub(in crate::terminal) struct Engine {
     agent_meta: Arc<Mutex<HashMap<String, AgentSessionMeta>>>,
     /// Orchestration registry observing output and child lifecycle inside this engine.
     pub(in crate::terminal) orchestration: Arc<orchestrate::OrchestrationRegistry>,
+    /// Asynchronous background cgroup rebalancer for local OCI container lanes.
+    rebalancer: ContainerRebalancer,
 }
 
 impl Default for Engine {
     fn default() -> Self {
+        let sessions = Arc::default();
+        let rebalancer = ContainerRebalancer::new(&sessions);
         Self {
-            sessions: Arc::default(),
+            sessions,
             active_sessions: Arc::default(),
             limit: Arc::new(AtomicUsize::new(DEFAULT_PTY_SESSIONS)),
             output_stall_ms: Arc::new(AtomicU64::new(DEFAULT_OUTPUT_STALL.as_millis() as u64)),
@@ -1116,6 +1313,7 @@ impl Default for Engine {
             ring_taps: Arc::default(),
             agent_meta: Arc::default(),
             orchestration: Arc::default(),
+            rebalancer,
         }
     }
 }
@@ -5232,13 +5430,24 @@ fn start_session_with<O: SessionObserver + ?Sized + 'static>(
             let backend = crate::isolation::backend::select_backend(spec.runtime)
                 .map_err(CommandError::plain)?;
             let lane_id = spec.lane_id.clone().unwrap_or_else(|| session_id.clone());
-            let active_containers = engine
-                .lock_sessions()
-                .values()
-                .filter(|entry| entry.container_lane.is_some())
-                .count();
-            let limits =
-                crate::sysload::container_lane_memory_budget(&spec.limits, active_containers + 1);
+            let supports_live_limit_updates = backend.supports_live_limit_updates();
+            let requested_limits = spec.limits.sanitized();
+            let active_lanes = {
+                let guard = engine.lock_sessions();
+                collect_active_container_lanes(&guard)
+            };
+            let host_snapshot = crate::sysload::live_host_resource_snapshot();
+            let limits = crate::isolation::rebalancer::plan_lane_admission(
+                &host_snapshot,
+                &active_lanes,
+                &requested_limits,
+                supports_live_limit_updates,
+            )
+            .map_err(CommandError::plain)?;
+            if let Some(ref mut iso) = effective_isolation {
+                iso.runtime = backend.kind();
+                iso.limits = limits.clone();
+            }
             let repo_hash = crate::isolation::backend::short_repo_hash(&repo.to_string_lossy());
 
             // Option A container git boundary (#27): validate lane branch BEFORE touching
@@ -5322,7 +5531,7 @@ fn start_session_with<O: SessionObserver + ?Sized + 'static>(
                     image,
                     workspace_host_path: isolated_git.clone_dir.clone(),
                     git_common_dir,
-                    limits,
+                    limits: limits.clone(),
                     egress: spec.egress.clone(),
                     egress_proxy_addr,
                     env: container_env,
@@ -5344,6 +5553,9 @@ fn start_session_with<O: SessionObserver + ?Sized + 'static>(
                 lane_root,
                 proxy_shutdown,
                 preserve_on_drop: false,
+                requested_limits,
+                committed_limits: limits,
+                supports_live_limit_updates,
             })));
             let cli = backend.kind().cli_binary().unwrap_or("docker");
             let cname = crate::isolation::backend::container_name_for_lane(&lane_id);
@@ -5640,6 +5852,16 @@ fn start_session_with<O: SessionObserver + ?Sized + 'static>(
         }
         guard.insert(session_id.clone(), entry);
     }
+    if let Some(ref lane) = container_lane {
+        if lane
+            .snapshot_for_rebalance(&session_id)
+            .is_some_and(|s| s.is_rebalanceable_oci())
+        {
+            engine
+                .rebalancer
+                .trigger(crate::isolation::rebalancer::RebalanceTrigger::LaneStarted);
+        }
+    }
 
     // Reader thread: streams output to the session's view through its output sink.
     let thread_events = events.clone();
@@ -5650,6 +5872,7 @@ fn start_session_with<O: SessionObserver + ?Sized + 'static>(
     let sid_for_exit = session_id.clone();
     let dead_flag = dead.clone();
     let sessions_map = engine.sessions.clone();
+    let rebalancer_for_exit = engine.rebalancer.clone();
     let output_stall_ms = engine.output_stall_ms.clone();
     // The program's name, not its path or the session's id (see
     // `log_sites_do_not_interpolate_session_identifiers`).
@@ -6232,6 +6455,9 @@ fn start_session_with<O: SessionObserver + ?Sized + 'static>(
                     if let Some(entry) = removed_entry {
                         if let Some(lane) = entry.container_lane {
                             lane.stop();
+                            rebalancer_for_exit.trigger(
+                                crate::isolation::rebalancer::RebalanceTrigger::LaneExited,
+                            );
                         }
                         if let Some(proxy) = entry.os_sandbox_proxy {
                             proxy.stop();
@@ -15073,6 +15299,9 @@ mod tests {
             lane_root: dirty_lane_root.clone(),
             proxy_shutdown: None,
             preserve_on_drop: false,
+            requested_limits: crate::isolation::policy::ResourceLimits::default(),
+            committed_limits: crate::isolation::policy::ResourceLimits::default(),
+            supports_live_limit_updates: true,
         };
         super::finalize_container_lane_git(&mut dirty_state);
         assert!(dirty_state.preserve_on_drop);
@@ -15096,6 +15325,9 @@ mod tests {
             lane_root: clean_lane_root.clone(),
             proxy_shutdown: None,
             preserve_on_drop: false,
+            requested_limits: crate::isolation::policy::ResourceLimits::default(),
+            committed_limits: crate::isolation::policy::ResourceLimits::default(),
+            supports_live_limit_updates: true,
         };
         super::finalize_container_lane_git(&mut clean_state);
         assert!(!clean_state.preserve_on_drop);

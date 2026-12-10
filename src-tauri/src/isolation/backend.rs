@@ -336,6 +336,19 @@ pub trait ContainerBackend: Send + Sync {
     fn stop_lane(&self, lane_id: &str) -> Result<(), String>;
     fn pause_lane(&self, lane_id: &str) -> Result<(), String>;
     fn unpause_lane(&self, lane_id: &str) -> Result<(), String>;
+    /// Whether this backend supports live cgroup limit updates (`docker update` / `podman update`)
+    /// on already-running containers. MicroVM backends (e.g. `apple/container`) return `false`.
+    fn supports_live_limit_updates(&self) -> bool {
+        false
+    }
+    /// Updates memory and CPU limits on an already-running container lane.
+    /// Backends that do not support live resizing return an explicit unsupported error.
+    fn update_lane_limits(&self, _lane_id: &str, _limits: &ResourceLimits) -> Result<(), String> {
+        Err(format!(
+            "runtime '{}' does not support live resource limit updates",
+            self.kind().as_str()
+        ))
+    }
     fn lane_stats(&self, lane_id: &str) -> Result<ContainerLaneStats, String>;
     fn list_managed(&self) -> Result<Vec<ManagedContainerInfo>, String>;
     fn remove_container(&self, id_or_name: &str) -> Result<(), String>;

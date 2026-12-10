@@ -253,6 +253,7 @@ const fn default_true() -> bool {
 pub const DEFAULT_MEMORY_MIB: u64 = 4096;
 pub const DEFAULT_CPUS: u32 = 4;
 pub const DEFAULT_PIDS_LIMIT: u32 = 512;
+pub const MIN_LANE_MEMORY_MIB: u64 = 256;
 
 const fn default_memory_mib() -> u64 {
     DEFAULT_MEMORY_MIB
@@ -310,8 +311,33 @@ pub fn recommend_container_limits(
     let lanes = (active_container_lanes.max(1)) as u64;
     let budget_per_lane = (available_ram_mib.saturating_mul(3) / 4 / lanes).max(512);
     ResourceLimits {
-        memory_mib: base.memory_mib.min(budget_per_lane).max(256),
+        memory_mib: base
+            .memory_mib
+            .min(budget_per_lane)
+            .max(MIN_LANE_MEMORY_MIB),
         cpus: base.cpus,
+        pids_limit: base.pids_limit,
+    }
+}
+
+/// Recommends container lane resource limits given explicit host pool RAM/CPU caps and active lanes.
+///
+/// Unlike [`recommend_container_limits`], this scales both memory and vCPU limits fairly
+/// across active lanes while preserving safe floors (`MIN_LANE_MEMORY_MIB`, `1` vCPU).
+pub fn recommend_container_limits_for_pool(
+    pool_ram_mib: u64,
+    pool_cpus: u32,
+    active_container_lanes: usize,
+    requested: &ResourceLimits,
+) -> ResourceLimits {
+    let base = requested.sanitized();
+    let lanes_u64 = active_container_lanes.max(1) as u64;
+    let lanes_u32 = u32::try_from(active_container_lanes.max(1)).unwrap_or(u32::MAX);
+    let ram_per_lane = (pool_ram_mib / lanes_u64).max(MIN_LANE_MEMORY_MIB);
+    let cpus_per_lane = (pool_cpus / lanes_u32).max(1);
+    ResourceLimits {
+        memory_mib: base.memory_mib.min(ram_per_lane).max(MIN_LANE_MEMORY_MIB),
+        cpus: base.cpus.min(cpus_per_lane).max(1),
         pids_limit: base.pids_limit,
     }
 }

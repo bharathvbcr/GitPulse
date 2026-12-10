@@ -15,7 +15,7 @@ use crate::isolation::backend::{
     CONTAINER_OP_TIMEOUT, PROBE_COMMAND_TIMEOUT,
 };
 use crate::isolation::git_boundary::validate_container_mounts;
-use crate::isolation::policy::{ContainerRuntimeKind, EgressMode};
+use crate::isolation::policy::{ContainerRuntimeKind, EgressMode, ResourceLimits};
 use std::path::Path;
 use std::time::Duration;
 
@@ -206,6 +206,14 @@ impl ContainerBackend for AppleContainerBackend {
         Err("apple/container does not support pause/unpause".into())
     }
 
+    fn supports_live_limit_updates(&self) -> bool {
+        false
+    }
+
+    fn update_lane_limits(&self, _lane_id: &str, _limits: &ResourceLimits) -> Result<(), String> {
+        Err("apple/container does not support live resource limit updates".into())
+    }
+
     fn lane_stats(&self, lane_id: &str) -> Result<ContainerLaneStats, String> {
         Ok(ContainerLaneStats {
             lane_id: lane_id.to_owned(),
@@ -326,5 +334,11 @@ mod tests {
             .pause_lane("apple-1")
             .unwrap_err()
             .contains("does not support pause/unpause"));
+
+        assert!(!backend.supports_live_limit_updates());
+        assert!(backend
+            .update_lane_limits("apple-1", &ResourceLimits::default())
+            .unwrap_err()
+            .contains("does not support live resource limit updates"));
     }
 }
