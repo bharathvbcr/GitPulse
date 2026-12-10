@@ -24,6 +24,12 @@ export function createSessionBook(
    */
   const familyUnknown = new Set<string>();
   /**
+   * Tab ids seeded from persisted workspace state as parked shells that have
+   * not yet been resolved through `cmd_resolve_repo`. Activating one resolves
+   * its canonical path, deduplicates aliases, learns its family, and hydrates.
+   */
+  const unresolved = new Set<string>();
+  /**
    * Ordering token for snapshot fetches. `activateTab` starts a hydrate at
    * generation N; `refresh()` and watcher events start more at the SAME N
    * (refresh never bumps). Generation alone cannot order those, so the older
@@ -64,6 +70,7 @@ export function createSessionBook(
 
   return {
     familyUnknown,
+    unresolved,
     snapshotRuns,
     pollRuns,
     statusPollApplied,
@@ -75,6 +82,7 @@ export function createSessionBook(
     /** Drop every record of a closed tab. An in-flight read that finds its run gone discards its result. */
     forget(id: string, path: string | null): void {
       familyUnknown.delete(id);
+      unresolved.delete(id);
       snapshotRuns.delete(id);
       pollRuns.delete(id);
       statusPollApplied.delete(id);
@@ -89,6 +97,7 @@ export function createSessionBook(
     size(): number {
       return (
         familyUnknown.size +
+        unresolved.size +
         snapshotRuns.size +
         pollRuns.size +
         statusPollApplied.size +

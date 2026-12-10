@@ -16,10 +16,12 @@ function backend() {
   const log: string[] = [];
   let peak = 0;
   const reads: string[] = [];
+  const resolves: string[] = [];
   const invoke: InvokeFn = async (cmd, args) => {
     const path = String(args?.repoPath ?? "");
     switch (cmd) {
       case "cmd_resolve_repo":
+        resolves.push(path);
         return { path, name: path.split("/").pop(), is_bare: false, common_dir: `${path}/.git` } as never;
       case "cmd_watch_repo":
         log.push(`watch ${path}`);
@@ -47,7 +49,7 @@ function backend() {
         return undefined as never;
     }
   };
-  return { invoke, watched, log, reads, peak: () => peak };
+  return { invoke, watched, log, reads, resolves, peak: () => peak };
 }
 
 function makeStore(invoke: InvokeFn, storage: StorageLike = memoryStorage()) {
@@ -193,7 +195,7 @@ describe("more repositories than the watch pool", () => {
 });
 
 describe("restoring more repositories than the watch pool", () => {
-  it("watches and reads only what the pool holds, active first", async () => {
+  it("resolves, watches, and reads only the active tab on restore, parking background tabs until activated", async () => {
     const storage = memoryStorage();
     const seed = makeStore(backend().invoke, storage);
     const total = 100;
@@ -206,15 +208,13 @@ describe("restoring more repositories than the watch pool", () => {
     await store.restoreWorkspace();
     expect(get(store).openTabs).toHaveLength(total);
     expect(get(store).currentPath).toBe(repo(60));
-    expect(native.watched.size).toBe(WATCH_POOL_SIZE);
-    expect(native.log.filter((line) => line.startsWith("watch "))).toHaveLength(WATCH_POOL_SIZE);
-    // The active repository is the first one watched and the first one read.
-    expect(native.log[0]).toBe(`watch ${repo(60)}`);
-    expect(native.reads[0]).toBe(repo(60));
-    expect(new Set(native.reads).size).toBe(WATCH_POOL_SIZE);
+    expect(native.resolves).toEqual([repo(60)]);
+    expect(native.watched.size).toBe(1);
+    expect(native.log.filter((line) => line.startsWith("watch "))).toEqual([`watch ${repo(60)}`]);
+    expect(native.reads).toEqual([repo(60)]);
     const tabs = get(store).openTabs;
     const parked = tabs.filter((tab) => tab.watch === "parked");
-    expect(parked).toHaveLength(total - WATCH_POOL_SIZE);
+    expect(parked).toHaveLength(total - 1);
     // A parked tab that was never read does not spin forever, and does not
     // claim to be clean.
     for (const tab of parked) {
@@ -236,6 +236,13 @@ describe("a restore that replaces live sessions", () => {
     const store = makeStore(native.invoke, storage);
     for (let i = 0; i < WATCH_POOL_SIZE; i += 1) await store.openRepo(repo(i));
     await store.restoreWorkspace();
+    expect(get(store).openTabs.filter((tab) => tab.watch === "watching")).toHaveLength(1);
+    // Activating up to WATCH_POOL_SIZE restored tabs fills the entire pool
+    // without being constrained by the old replaced sessions.
+    const tabs = get(store).openTabs;
+    for (let i = 1; i < WATCH_POOL_SIZE; i += 1) {
+      await store.activateTab(tabs[i].id);
+    }
     const live = get(store).openTabs.filter((tab) => tab.watch === "watching");
     expect(live).toHaveLength(WATCH_POOL_SIZE);
   });
@@ -270,8 +277,9 @@ describe("restore cost does not grow with the workspace", () => {
     const full = await restore(MAX_OPEN_TABS);
     expect(get(full.store).openTabs).toHaveLength(MAX_OPEN_TABS);
     expect(full.publishes).toBe(small.publishes);
-    expect(full.native.watched.size).toBe(WATCH_POOL_SIZE);
-    expect(new Set(full.native.reads).size).toBe(WATCH_POOL_SIZE);
+    expect(full.native.resolves).toHaveLength(1);
+    expect(full.native.watched.size).toBe(1);
+    expect(new Set(full.native.reads).size).toBe(1);
   }, 30_000);
 
   it("refuses the tab after the last one, and names the bound", async () => {

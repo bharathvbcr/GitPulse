@@ -4749,7 +4749,7 @@ describe("repoStore tab grouping", () => {
     const invoke = makeInvoke({
       cmd_resolve_repo: async (_cmd, args) => {
         resolves += 1;
-        if (resolves === 3) await gate.promise;
+        if (resolves === 1) await gate.promise;
         const path = String(args?.repoPath ?? "");
         return { path, name: path.split("/").pop(), is_bare: false } as never;
       },
@@ -4762,7 +4762,7 @@ describe("repoStore tab grouping", () => {
       filter: makeFilter(),
     });
     const restoring = store.restoreWorkspace();
-    await vi.waitFor(() => expect(resolves).toBe(3));
+    await vi.waitFor(() => expect(resolves).toBe(1));
     store.flushPersistedWorkspace();
     const during = JSON.parse(storage.getItem(STORAGE_KEY_WORKSPACE) ?? "{}") as {
       tabs?: Array<{ path: string; group?: string; color?: string }>;
@@ -4826,12 +4826,267 @@ describe("repoStore tab grouping", () => {
     await store.restoreWorkspace();
     expect(get(promptState)).toBeNull();
     const gitCalls = calls.filter((command) => command !== "cmd_set_recent_menu");
-    expect(gitCalls).toEqual(["cmd_resolve_repo", "cmd_resolve_repo"]);
+    expect(gitCalls).toEqual(["cmd_resolve_repo"]);
     expect(get(store).openTabs.map((tab) => [tab.path, tab.group])).toEqual([
       ["/r/one", "devtools"],
       ["/r/two", "web"],
     ]);
     expect(get(store).collapsedGroups).toEqual(["web"]);
+  });
+
+  it("restores 50 persisted tabs with a single resolve, watch, and snapshot hydration", async () => {
+    const count = 50;
+    const tabs = Array.from({ length: count }, (_, i) => ({
+      path: `/repos/r${i}`,
+      pinned: i === 0,
+      viewTab: "work" as const,
+      searchQuery: "",
+      selectedBranch: null,
+    }));
+    const storage = memoryStorage({
+      [STORAGE_KEY_WORKSPACE]: JSON.stringify({
+        version: 1,
+        tabs,
+        activePath: "/repos/r25",
+        recents: ["/repos/r25"],
+        lastClosed: [],
+      }),
+    });
+    const resolves: string[] = [];
+    const watches: string[] = [];
+    const statusReads: string[] = [];
+    const base = makeInvoke();
+    const invoke = makeInvoke({
+      cmd_resolve_repo: async (cmd, args) => {
+        resolves.push(String(args?.repoPath ?? ""));
+        return base(cmd, args);
+      },
+      cmd_watch_repo: async (cmd, args) => {
+        watches.push(String(args?.repoPath ?? ""));
+        return base(cmd, args);
+      },
+      cmd_get_status: async (cmd, args) => {
+        statusReads.push(String(args?.repoPath ?? ""));
+        return base(cmd, args);
+      },
+    });
+    const store = createRepoStore({
+      invoke,
+      storage,
+      caseInsensitive: true,
+      graph: makeGraph().api,
+      filter: makeFilter(),
+    });
+
+    await store.restoreWorkspace();
+    expect(get(store).openTabs).toHaveLength(count);
+    expect(get(store).currentPath).toBe("/repos/r25");
+    expect(resolves).toEqual(["/repos/r25"]);
+    expect(watches).toEqual(["/repos/r25"]);
+    expect(statusReads).toEqual(["/repos/r25"]);
+
+    const background = get(store).openTabs.filter((tab) => tab.path !== "/repos/r25");
+    expect(background).toHaveLength(count - 1);
+    for (const tab of background) {
+      expect(tab.watch).toBe("parked");
+      expect(tab.isLoading).toBe(false);
+      expect(tab.countsKnown).toBe(false);
+    }
+  });
+
+  it("skips active tab hydration when skipActiveHydrate is set for a pending external open", async () => {
+    const storage = memoryStorage({
+      [STORAGE_KEY_WORKSPACE]: JSON.stringify({
+        version: 1,
+        tabs: [
+          { path: "/repos/saved-a", pinned: false, viewTab: "work", searchQuery: "", selectedBranch: null },
+          { path: "/repos/saved-b", pinned: false, viewTab: "work", searchQuery: "", selectedBranch: null },
+        ],
+        activePath: "/repos/saved-a",
+        recents: [],
+        lastClosed: [],
+      }),
+    });
+    const resolves: string[] = [];
+    const watches: string[] = [];
+    const statusReads: string[] = [];
+    const base = makeInvoke();
+    const invoke = makeInvoke({
+      cmd_resolve_repo: async (cmd, args) => {
+        resolves.push(String(args?.repoPath ?? ""));
+        return base(cmd, args);
+      },
+      cmd_watch_repo: async (cmd, args) => {
+        watches.push(String(args?.repoPath ?? ""));
+        return base(cmd, args);
+      },
+      cmd_get_status: async (cmd, args) => {
+        statusReads.push(String(args?.repoPath ?? ""));
+        return base(cmd, args);
+      },
+    });
+    const store = createRepoStore({
+      invoke,
+      storage,
+      caseInsensitive: true,
+      graph: makeGraph().api,
+      filter: makeFilter(),
+    });
+
+    await store.restoreWorkspace({ skipActiveHydrate: true });
+    expect(get(store).openTabs.map((tab) => tab.path)).toEqual(["/repos/saved-a", "/repos/saved-b"]);
+    expect(resolves).toEqual([]);
+    expect(watches).toEqual([]);
+    expect(statusReads).toEqual([]);
+    for (const tab of get(store).openTabs) {
+      expect(tab.watch).toBe("parked");
+      expect(tab.countsKnown).toBe(false);
+    }
+
+    await store.openRepo("/repos/external");
+    expect(get(store).currentPath).toBe("/repos/external");
+    expect(resolves).toEqual(["/repos/external"]);
+    expect(watches).toEqual(["/repos/external"]);
+    expect(statusReads).toEqual(["/repos/external"]);
+  });
+
+  it("resolves canonical path, deduplicates aliases, updates commonDir, watches, and hydrates when activating a parked tab", async () => {
+    const storage = memoryStorage({
+      [STORAGE_KEY_WORKSPACE]: JSON.stringify({
+        version: 1,
+        tabs: [
+          { path: "/repos/active", pinned: false, viewTab: "work", searchQuery: "", selectedBranch: null },
+          { path: "/links/alias-only", pinned: false, viewTab: "work", searchQuery: "", selectedBranch: null },
+          { path: "/repos/canonical", pinned: false, viewTab: "work", searchQuery: "", selectedBranch: null },
+          { path: "/links/dup-canonical", pinned: false, viewTab: "work", searchQuery: "", selectedBranch: null },
+        ],
+        activePath: "/repos/active",
+        recents: [],
+        lastClosed: [],
+      }),
+    });
+    const watches: string[] = [];
+    const statusReads: string[] = [];
+    const base = makeInvoke();
+    const invoke = makeInvoke({
+      cmd_resolve_repo: async (_cmd, args) => {
+        const p = String(args?.repoPath ?? "");
+        if (p === "/links/alias-only") {
+          return { path: "/repos/resolved-target", name: "resolved-target", is_bare: false, common_dir: "/repos/resolved-target/.git" } as never;
+        }
+        if (p === "/links/dup-canonical") {
+          return { path: "/repos/canonical", name: "canonical", is_bare: false, common_dir: "/repos/canonical/.git" } as never;
+        }
+        return { path: p, name: p.split("/").pop(), is_bare: false, common_dir: `${p}/.git` } as never;
+      },
+      cmd_watch_repo: async (cmd, args) => {
+        watches.push(String(args?.repoPath ?? ""));
+        return base(cmd, args);
+      },
+      cmd_get_status: async (cmd, args) => {
+        statusReads.push(String(args?.repoPath ?? ""));
+        return base(cmd, args);
+      },
+    });
+    const store = createRepoStore({
+      invoke,
+      storage,
+      caseInsensitive: true,
+      graph: makeGraph().api,
+      filter: makeFilter(),
+    });
+
+    await store.restoreWorkspace();
+    expect(watches).toEqual(["/repos/active"]);
+
+    // 1. Parked tab whose path resolves to a new canonical path (in-place rename).
+    const aliasOnlyId = get(store).openTabs.find((tab) => tab.path === "/links/alias-only")!.id;
+    await store.activateTab(aliasOnlyId);
+    expect(get(store).currentPath).toBe("/repos/resolved-target");
+    const renamedTab = get(store).openTabs.find((tab) => tab.path === "/repos/resolved-target")!;
+    expect(renamedTab.family).toBeTruthy();
+    expect(renamedTab.watch).toBe("watching");
+    expect(renamedTab.countsKnown).toBe(true);
+    expect(watches).toContain("/repos/resolved-target");
+    expect(statusReads).toContain("/repos/resolved-target");
+
+    // 2. Parked tab whose path resolves to an already-open canonical tab (alias deduplication).
+    const dupId = get(store).openTabs.find((tab) => tab.path === "/links/dup-canonical")!.id;
+    await store.activateTab(dupId);
+    expect(get(store).currentPath).toBe("/repos/canonical");
+    expect(get(store).openTabs.map((tab) => tab.path)).toEqual([
+      "/repos/active",
+      "/repos/resolved-target",
+      "/repos/canonical",
+    ]);
+    expect(get(store).openTabs.find((tab) => tab.path === "/repos/canonical")?.countsKnown).toBe(true);
+  });
+
+  it("surfaces missing-checkout error or trust prompt when activating a parked tab that is deleted or untrusted", async () => {
+    let trusted = false;
+    const storage = memoryStorage({
+      [STORAGE_KEY_WORKSPACE]: JSON.stringify({
+        version: 1,
+        tabs: [
+          { path: "/repos/active", pinned: false, viewTab: "work", searchQuery: "", selectedBranch: null },
+          { path: "/repos/deleted", pinned: false, viewTab: "work", searchQuery: "", selectedBranch: null },
+          { path: "/repos/untrusted", pinned: false, viewTab: "work", searchQuery: "", selectedBranch: null },
+        ],
+        activePath: "/repos/active",
+        recents: [],
+        lastClosed: [],
+      }),
+    });
+    const base = makeInvoke();
+    const invoke = makeInvoke({
+      cmd_resolve_repo: async (cmd, args) => {
+        const p = String(args?.repoPath ?? "");
+        if (p === "/repos/deleted") throw new Error("Cannot access path: No such file or directory");
+        if (p === "/repos/untrusted" && !trusted) {
+          throw new IpcError("repository_trust_required", "REPOSITORY_TRUST_REQUIRED: /repos/untrusted");
+        }
+        return base(cmd, args);
+      },
+      cmd_repository_trust: async (_cmd, args) => ({
+        path: String(args?.repoPath ?? ""),
+        scope: "none",
+        worktrees: 1,
+        identity: "id-untrusted",
+      }) as never,
+      cmd_grant_repository_trust: async () => {
+        trusted = true;
+        return undefined as never;
+      },
+    });
+    const store = createRepoStore({
+      invoke,
+      storage,
+      caseInsensitive: true,
+      graph: makeGraph().api,
+      filter: makeFilter(),
+    });
+
+    await store.restoreWorkspace();
+    expect(get(promptState)).toBeNull();
+
+    // Deleted parked tab surfaces error cleanly without crashing.
+    const deletedId = get(store).openTabs.find((tab) => tab.path === "/repos/deleted")!.id;
+    await store.activateTab(deletedId);
+    expect(get(store).currentPath).toBe("/repos/deleted");
+    expect(get(store).error).toBeTruthy();
+    expect(get(store).isLoading).toBe(false);
+    expect(get(store).trustRequired).toBe(false);
+
+    // Untrusted parked tab surfaces trust prompt; granting trust hydrates it.
+    const untrustedId = get(store).openTabs.find((tab) => tab.path === "/repos/untrusted")!.id;
+    const activating = store.activateTab(untrustedId);
+    await vi.waitFor(() => expect(get(promptState)?.options.confirmLabel).toBe("Trust and Open"));
+    completePrompt(true);
+    await activating;
+    expect(get(store).currentPath).toBe("/repos/untrusted");
+    expect(get(store).trustRequired).toBe(false);
+    expect(get(store).error).toBeNull();
+    expect(get(store).openTabs.find((tab) => tab.path === "/repos/untrusted")?.countsKnown).toBe(true);
   });
 });
 

@@ -19,8 +19,10 @@ function createHarness(overrides: Partial<BootStepDeps> = {}) {
       log.push("take-pending-open");
       return null;
     },
-    restoreWorkspace: async () => {
-      log.push("restore-workspace");
+    restoreWorkspace: async (options) => {
+      log.push(
+        options?.skipActiveHydrate ? "restore-workspace:skip-active" : "restore-workspace",
+      );
     },
     safeMode: async () => false,
     openRepo: async (path) => {
@@ -60,7 +62,7 @@ function createHarness(overrides: Partial<BootStepDeps> = {}) {
 const RECENTS = ["/repos/alpha", "/repos/beta"];
 
 describe("runBootSequence", () => {
-  it("happy path: exact ordering, pending applied after restore, menu fed the passed recents", async () => {
+  it("happy path: exact ordering, listener before restore, pending applied after restore, menu fed the passed recents", async () => {
     const h = createHarness({
       takePendingOpen: async () => {
         h.log.push("take-pending-open");
@@ -72,20 +74,22 @@ describe("runBootSequence", () => {
       "subscribe-native-shell",
       "track",
       "take-pending-open",
-      "restore-workspace",
-      "open-repo:/repos/external",
-      "sync-recent-menu:[/repos/alpha|/repos/beta]",
       "listen-repo-changed",
       "track",
+      "restore-workspace:skip-active",
+      "open-repo:/repos/external",
+      "sync-recent-menu:[/repos/alpha|/repos/beta]",
     ]);
     expect(h.errors).toEqual([]);
     expect(h.tracked).toHaveLength(2);
   });
 
-  it("skips open-pending when no external intent is queued", async () => {
+  it("skips open-pending and hydrates the restored active tab when no external intent is queued", async () => {
     const h = createHarness();
     await runBootSequence(h.deps, [], {} as never);
-    expect(h.log).not.toContain("open-repo:/repos/external");
+    expect(h.log).toContain("restore-workspace");
+    expect(h.log).not.toContain("restore-workspace:skip-active");
+    expect(h.log.indexOf("listen-repo-changed")).toBeLessThan(h.log.indexOf("restore-workspace"));
     expect(h.log.filter((entry) => entry.startsWith("open-repo:"))).toEqual([]);
   });
 

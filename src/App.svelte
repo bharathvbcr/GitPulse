@@ -1382,7 +1382,7 @@
       {
         subscribeNativeShell,
         takePendingOpen,
-        restoreWorkspace: () => repoStore.restoreWorkspace(),
+        restoreWorkspace: (options) => repoStore.restoreWorkspace(options),
         safeMode: async () => (await crashDeps.safeMode()).active,
         openRepo: openFromExternal,
         syncRecentMenu: () => syncRecentMenu([...get(repoStore).recentRepos]),

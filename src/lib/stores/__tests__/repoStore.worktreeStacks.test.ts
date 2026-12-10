@@ -210,7 +210,7 @@ describe("a family learned after the first open", () => {
     expect(get(store).openTabs.find((t) => t.path === wt("a"))?.group).toBe("devtools");
   });
 
-  it("restores the whole strip, families included, before the first git read — and reads the active tab first", async () => {
+  it("restores the whole strip before the first git read, reads only the active tab, and learns background families on activation", async () => {
     const storage = memoryStorage();
     const deps = (invoke: InvokeFn) => ({
       invoke,
@@ -249,11 +249,15 @@ describe("a family learned after the first open", () => {
     await store.restoreWorkspace();
     expect(atFirstRead).not.toBeNull();
     expect(atFirstRead!.paths).toEqual([wt("a"), OTHER, MAIN]);
-    expect(atFirstRead!.families[0]).toBeTruthy();
-    expect(atFirstRead!.families[0]).toBe(atFirstRead!.families[2]);
-    expect(reads[0]).toBe(MAIN);
-    expect(new Set(reads)).toEqual(new Set([MAIN, wt("a"), OTHER]));
+    // Active tab is resolved; background tabs stay parked until activated.
+    expect(atFirstRead!.families[2]).toBeTruthy();
+    expect(atFirstRead!.families[0]).toBeNull();
+    expect(reads).toEqual([MAIN]);
     expect(get(store).openTabs.find((t) => t.isActive)?.path).toBe(MAIN);
+
+    // Activating the parked worktree resolves its commonDir family on demand.
+    await store.activateTab(get(store).openTabs.find((t) => t.path === wt("a"))!.id);
+    expect(familyOf(store, wt("a"))).toBe(familyOf(store, MAIN));
   });
 
   it("asks once per hydrate and never loops when the backend reports no family at all", async () => {
