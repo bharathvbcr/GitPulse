@@ -181,16 +181,16 @@
   title={forcedTip}
   data-waylode-moddable="true"
   data-waylode-region="statusbar"
-  class="gp-glass gp-status-bar h-6 shrink-0 bg-background gp-section-edge px-3 flex items-center justify-between text-meta font-sans text-textMuted select-none"
+  class="@container gp-glass gp-status-bar h-6 shrink-0 bg-background gp-section-edge px-3 flex items-center justify-between gap-3 overflow-hidden text-meta font-sans text-textMuted select-none"
   style:z-index={LAYERS.SCROLL_CUE}
   role="contentinfo"
   aria-label="Repository status bar"
 >
   <!-- Left Segment: Branch, Ahead/Behind, Dirty & Conflicts -->
-  <div class="flex items-center gap-3 min-w-0">
+  <div class="flex items-center gap-3 min-w-0 overflow-hidden">
     <!-- Branch Pill -->
     <div
-      class="inline-flex items-center gap-1.5 font-medium text-textPrimary truncate"
+      class="inline-flex items-center gap-1.5 min-w-0 font-medium text-textPrimary truncate"
       title="Current Branch: {currentBranch}"
     >
       <GitBranch size={12} class="text-accent shrink-0" />
@@ -232,7 +232,7 @@
       <button
         type="button"
         onclick={openConflicts}
-        class="inline-flex items-center gap-1 px-1.5 py-0.2 rounded border font-medium transition-colors {operationState.probeFailed
+        class="inline-flex shrink-0 items-center gap-1 whitespace-nowrap px-1.5 py-0.2 rounded border font-medium transition-colors {operationState.probeFailed
           ? 'border-warn/65 bg-warn/10 text-warn hover:bg-warn/20'
           : 'border-accent/35 bg-accent/10 text-accent hover:bg-accent/20'}"
         title={operationTip}
@@ -249,7 +249,7 @@
     <!-- Sync status (Ahead / Behind) -->
     {#if aheadCount > 0 || behindCount > 0}
       <div
-        class="inline-flex items-center gap-1 font-mono text-micro text-textMuted px-1.5 py-0.2 rounded bg-surfaceHover border border-edge"
+        class="inline-flex shrink-0 items-center gap-1 whitespace-nowrap font-mono text-micro text-textMuted px-1.5 py-0.2 rounded bg-surfaceHover border border-edge"
         title="{aheadCount} commits ahead, {behindCount} commits behind upstream"
       >
         {#if aheadCount > 0}
@@ -268,7 +268,7 @@
     <!-- Ambient readouts below are what "Compact" drops: they say nothing is
          wrong, which is exactly the noise a decluttered bar should lose. -->
     {#if detail === "full"}
-      <span class="inline-block h-2.5 w-0.5 rounded-full bg-border/50 align-middle" aria-hidden="true"></span>
+      <span class="inline-block shrink-0 whitespace-nowrap h-2.5 w-0.5 rounded-full bg-border/50 align-middle" aria-hidden="true"></span>
     {/if}
 
     <!-- Working Tree Changes / Dirty Files -->
@@ -276,7 +276,7 @@
       <button
         type="button"
         onclick={() => void repoStore.previewUncommitted()}
-        class="inline-flex items-center gap-1 text-textMuted hover:text-textPrimary transition-colors"
+        class="inline-flex shrink-0 items-center gap-1 whitespace-nowrap text-textMuted hover:text-textPrimary transition-colors"
         title="View {dirtyCount} changed file{dirtyCount === 1 ? '' : 's'} ({stagedCount} staged)"
       >
         <FileDiff size={12} class="text-warn shrink-0" />
@@ -288,8 +288,8 @@
         {/if}
       </button>
     {:else if detail === "full"}
-      <span class="inline-flex items-center gap-1 text-faint">
-        <CheckCircle2 size={11} class="text-ok/80" />
+      <span class="inline-flex shrink-0 items-center gap-1 whitespace-nowrap text-faint">
+        <CheckCircle2 size={11} class="text-ok/80 shrink-0" />
         <span>Clean</span>
       </span>
     {/if}
@@ -299,7 +299,7 @@
       <button
         type="button"
         onclick={openConflicts}
-        class="inline-flex items-center gap-1 font-semibold text-danger hover:brightness-110 transition-colors animate-pulse"
+        class="inline-flex shrink-0 items-center gap-1 whitespace-nowrap font-semibold text-danger hover:brightness-110 transition-colors animate-pulse"
         title="{conflictedCount} unresolved conflict{conflictedCount === 1 ? '' : 's'}"
       >
         <AlertTriangle size={12} class="shrink-0" />
@@ -309,7 +309,7 @@
   </div>
 
   <!-- Center Segment: Language mix and background activity -->
-  <div class="hidden sm:flex items-center gap-3 text-micro min-w-0" data-waylode-slot="statusbar:center">
+  <div class="hidden @min-[960px]:flex items-center gap-3 text-micro min-w-0 overflow-hidden" data-waylode-slot="statusbar:center">
     <!-- The language breakdown used to be its own 32px strip. It is reference
          material, not a control, so it rides here and expands on demand. -->
     {#if detail === "full" && $interfaceStore.showLanguageBar && $interfaceStore.statusBarWidgets.language}
@@ -323,7 +323,7 @@
     {/if}
     {@render modSlot("statusbar:center")}
     {#if $isLoadingStore}
-      <div class="flex items-center gap-1.5 text-accent font-medium" role="status">
+      <div class="flex shrink-0 items-center gap-1.5 whitespace-nowrap text-accent font-medium" role="status">
         <RefreshCw size={10} class="animate-spin shrink-0" />
         <span>Syncing…</span>
       </div>
@@ -333,18 +333,18 @@
   <!-- Right Segment: Manvi, then the quick shortcuts. The Manvi pill stays in
        the minimal bar too: a failing policy gate is not an ambient readout.
        Its menu opens upward, since below is off the bottom of the window. -->
-  <div class="flex items-center gap-3" data-waylode-slot="statusbar:right">
+  <div class="flex shrink-0 items-center gap-3 whitespace-nowrap" data-waylode-slot="statusbar:right">
     <button
       type="button"
       onclick={() => notificationRoutingStore.toggleFocusDnd()}
       aria-pressed={$notificationRoutingStore.focusDnd}
       data-testid="statusbar-dnd-toggle"
-      class="inline-flex items-center gap-1 transition-colors text-micro {$notificationRoutingStore.focusDnd ? 'text-warn font-semibold' : 'text-textMuted hover:text-textPrimary'}"
+      class="inline-flex shrink-0 items-center gap-1 whitespace-nowrap transition-colors text-micro {$notificationRoutingStore.focusDnd ? 'text-warn font-semibold' : 'text-textMuted hover:text-textPrimary'}"
       title={$notificationRoutingStore.focusDnd ? "Focus / DND active — click to resume notifications" : "Enable Focus / Do Not Disturb mode"}
     >
       {#if $notificationRoutingStore.focusDnd}
         <BellOff size={11} class="shrink-0" />
-        <span class="hidden md:inline">DND</span>
+        <span class="hidden @min-[1080px]:inline">DND</span>
       {:else}
         <Bell size={11} class="shrink-0" />
       {/if}
@@ -362,11 +362,11 @@
       data-tour="palette"
       data-waylode-protected="true"
       onclick={openCommandPalette}
-      class="gp-chip group cursor-pointer gap-1.5 text-micro"
+      class="gp-chip group shrink-0 cursor-pointer gap-1.5 whitespace-nowrap text-micro"
       title="Open command palette"
     >
       <span class="font-mono text-textMuted">{shortcutTextLabel("⌘K", $hostPlatform.os)}</span>
-      <span class="hidden md:inline text-textMuted group-hover:text-textPrimary transition-colors">Palette</span>
+      <span class="hidden @min-[1080px]:inline text-textMuted group-hover:text-textPrimary transition-colors">Palette</span>
     </button>
     {/if}
 
@@ -375,11 +375,11 @@
       type="button"
       data-waylode-protected="true"
       onclick={openShortcuts}
-      class="gp-chip group cursor-pointer gap-1.5 text-micro"
+      class="gp-chip group shrink-0 cursor-pointer gap-1.5 whitespace-nowrap text-micro"
       title="Open keyboard shortcuts"
     >
       <span class="font-mono text-textMuted">?</span>
-      <span class="hidden md:inline text-textMuted group-hover:text-textPrimary transition-colors">Shortcuts</span>
+      <span class="hidden @min-[1080px]:inline text-textMuted group-hover:text-textPrimary transition-colors">Shortcuts</span>
     </button>
     {/if}
     <!-- Only on the repository surface: under Fleet, Agents and Tasks this bar
