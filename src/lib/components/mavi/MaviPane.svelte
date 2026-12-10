@@ -185,7 +185,7 @@
     initialBranchName = request.branchName;
     initialAgent = undefined;
     initialModel = undefined;
-    handoffAttachments = undefined;
+    handoffAttachments = request.attachments?.length ? [...request.attachments] : undefined;
     pendingHandoff = null;
     composing = true;
   }

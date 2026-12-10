@@ -21,6 +21,61 @@ export { computeSmartCropPadding, cropSnapshotToElementBlob };
 
 export type PickerCaptureMode = "crop" | "annotated" | "none";
 
+export type PickerSendTarget =
+  | { kind: "mavi_thread"; key: string }
+  | { kind: "mavi_new" }
+  | { kind: "terminal" };
+
+export interface PickerMaviThreadOption {
+  readonly key: string;
+  readonly title: string;
+}
+
+export function serializePickerTarget(target: PickerSendTarget): string {
+  if (target.kind === "mavi_thread") return `mavi:${target.key}`;
+  return target.kind;
+}
+
+export function parsePickerTarget(raw: string): PickerSendTarget {
+  if (raw === "terminal") return { kind: "terminal" };
+  if (raw === "mavi_new") return { kind: "mavi_new" };
+  if (raw.startsWith("mavi:")) {
+    const key = raw.slice("mavi:".length);
+    if (key) return { kind: "mavi_thread", key };
+  }
+  return { kind: "mavi_new" };
+}
+
+/**
+ * Picks the effective send target for the element picker:
+ * 1. Keep the remembered target when it is still valid.
+ * 2. Otherwise prefer the first eligible live Mavi thread (Mavi-first).
+ * 3. Else use the terminal agent when one is live and allowed.
+ * 4. Otherwise fall back to "New Mavi thread".
+ */
+export function resolvePickerTarget(params: {
+  remembered: PickerSendTarget | null | undefined;
+  maviThreads: readonly PickerMaviThreadOption[];
+  allowTerminal: boolean;
+  hasLiveTerminalAgent: boolean;
+}): PickerSendTarget {
+  const { remembered, maviThreads, allowTerminal, hasLiveTerminalAgent } = params;
+  if (remembered) {
+    if (remembered.kind === "mavi_new") return remembered;
+    if (remembered.kind === "terminal" && allowTerminal) return remembered;
+    if (remembered.kind === "mavi_thread" && maviThreads.some((t) => t.key === remembered.key)) {
+      return remembered;
+    }
+  }
+  if (maviThreads.length > 0) {
+    return { kind: "mavi_thread", key: maviThreads[0]!.key };
+  }
+  if (allowTerminal && hasLiveTerminalAgent) {
+    return { kind: "terminal" };
+  }
+  return { kind: "mavi_new" };
+}
+
 export interface OverlayBoxPercent {
   left: number;
   top: number;
@@ -953,6 +1008,11 @@ export interface ElementHandoffPayload {
   readonly editManifestPath?: string | null;
   /** Staged live-preview DOM edits to summarise alongside the picks. */
   readonly stagedEdits?: readonly BrowserDomEdit[];
+  /**
+   * Where the person chose to send the picks in the picker's target selector.
+   * Absent (viewport snapshots) means the default recipient rule.
+   */
+  readonly target?: PickerSendTarget;
 }
 
 /**

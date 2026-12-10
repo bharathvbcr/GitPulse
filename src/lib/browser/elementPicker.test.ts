@@ -20,11 +20,14 @@ import {
   isSafeStyleValue,
   isSameElementNode,
   isSensitivePickInput,
+  parsePickerTarget,
   pickDisplayLabel,
   rectToOverlayPercent,
   removeStagedEdit,
   stagedEditKey,
   upsertStagedEdit,
+  resolvePickerTarget,
+  serializePickerTarget,
 } from "./elementPicker";
 
 const baseStyles: BrowserComputedStyles = {
@@ -378,6 +381,66 @@ describe("formatRichElementPrompt", () => {
     const noteIdx = out.indexOf("Note: Check padding here");
     expect(closeIdx).toBeGreaterThan(0);
     expect(noteIdx).toBeGreaterThan(closeIdx);
+  });
+});
+
+describe("picker target selector", () => {
+  it("resolves remembered targets, prefers Mavi threads first, and falls back cleanly", () => {
+    const threads = [
+      { key: "t-1", title: "Fix header layout" },
+      { key: "t-2", title: "Auth bug" },
+    ];
+    expect(
+      resolvePickerTarget({
+        remembered: undefined,
+        maviThreads: threads,
+        allowTerminal: true,
+        hasLiveTerminalAgent: true,
+      }),
+    ).toEqual({ kind: "mavi_thread", key: "t-1" });
+
+    expect(
+      resolvePickerTarget({
+        remembered: { kind: "terminal" },
+        maviThreads: threads,
+        allowTerminal: true,
+        hasLiveTerminalAgent: true,
+      }),
+    ).toEqual({ kind: "terminal" });
+
+    expect(
+      resolvePickerTarget({
+        remembered: { kind: "mavi_thread", key: "t-2" },
+        maviThreads: threads,
+        allowTerminal: true,
+        hasLiveTerminalAgent: false,
+      }),
+    ).toEqual({ kind: "mavi_thread", key: "t-2" });
+
+    expect(
+      resolvePickerTarget({
+        remembered: { kind: "mavi_thread", key: "deleted-thread" },
+        maviThreads: [],
+        allowTerminal: true,
+        hasLiveTerminalAgent: true,
+      }),
+    ).toEqual({ kind: "terminal" });
+
+    expect(
+      resolvePickerTarget({
+        remembered: undefined,
+        maviThreads: [],
+        allowTerminal: true,
+        hasLiveTerminalAgent: false,
+      }),
+    ).toEqual({ kind: "mavi_new" });
+
+    expect(parsePickerTarget(serializePickerTarget({ kind: "mavi_thread", key: "abc" }))).toEqual({
+      kind: "mavi_thread",
+      key: "abc",
+    });
+    expect(parsePickerTarget(serializePickerTarget({ kind: "mavi_new" }))).toEqual({ kind: "mavi_new" });
+    expect(parsePickerTarget(serializePickerTarget({ kind: "terminal" }))).toEqual({ kind: "terminal" });
   });
 });
 

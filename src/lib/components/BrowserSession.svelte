@@ -67,7 +67,9 @@
     buildEditManifest,
     type ElementHandoffPayload,
     type PickerCaptureMode,
+    type PickerSendTarget,
   } from "../browser/elementPicker";
+  import { pickRecipient, recipientChoice, recipientDirectory, recipientLabel } from "../terminal/recipient";
   import BrowserElementPicker from "./BrowserElementPicker.svelte";
 
   let {
@@ -93,8 +95,11 @@
     onUrl?: (url: string) => void;
     /** Emits page loading and error transitions for tab/pane header status. */
     onPageState?: (state: { loading: boolean; error: string | null }) => void;
-    /** Routes inspected DOM elements or a viewport snapshot to the active Mavi thread or coding agent. */
-    onSendToAgent?: (payload: ElementHandoffPayload) => void;
+    /**
+     * Routes inspected DOM elements or a viewport snapshot to the active Mavi thread or coding agent.
+     * Returns why nothing was sent (or a staging warning), or undefined on success.
+     */
+    onSendToAgent?: (payload: ElementHandoffPayload) => string | void | undefined;
   } = $props();
 
   const activeRepoPath = $derived(repoPath ?? $currentRepoPath ?? null);
@@ -117,6 +122,7 @@
   let pickSnapshotVersion = $state(0);
   let pickSyncPending = $state(false);
   let pickSnapshotBaseline: PickSnapshotBaseline | null = null;
+  let lastPickTarget = $state<PickerSendTarget | undefined>(undefined);
   let error = $state<string | null>(null);
   /** Nothing answered at the last address (`unreachable`): Reload loads it again. */
   let unreachable = $state(false);
@@ -130,6 +136,16 @@
   let opening = false;
 
   const shown = $derived(paneShown({ opened, onscreen, occluded, picking, bounds }));
+  const liveTerminalAgent = $derived.by(() => {
+    const repo = $currentRepoPath;
+    const candidates = repo
+      ? ($recipientDirectory[repo] ?? [])
+      : Object.values($recipientDirectory).flat();
+    const stickyId = repo ? ($recipientChoice[repo] ?? null) : null;
+    // Same rule TerminalPanel.sendElementHandoff applies: never a raw shell tab.
+    return pickRecipient(candidates, { checkout: repo ?? null, stickyId, allowShell: false });
+  });
+  const terminalAgentLabel = $derived(liveTerminalAgent ? recipientLabel(liveTerminalAgent) : null);
 
   /**
    * Every command to this session's pane, in order. They are separate async
@@ -674,9 +690,11 @@
     note: string;
     includeStyles: boolean;
     stagedEdits?: BrowserDomEdit[];
-  }) {
-    const { picks, captureMode, note, includeStyles, stagedEdits = [] } = payload;
+    target?: PickerSendTarget;
+  }): Promise<string | void> {
+    const { picks, captureMode, note, includeStyles, stagedEdits = [], target } = payload;
     if (!onSendToAgent || picks.length === 0 || !pickPreview) return;
+    if (target) lastPickTarget = target;
     const snapshot = pickPreview;
     inspecting = true;
     error = null;
@@ -736,6 +754,7 @@
         previewDataUrl,
         editManifestPath,
         stagedEdits,
+        ...(target ? { target } : {}),
       };
       if (!disposed) {
         cancelPickElement();
@@ -744,7 +763,7 @@
         } else if (cropSaveError) {
           error = `Attached the full snapshot; couldn't save the element screenshot: ${cropSaveError}`;
         }
-        onSendToAgent(handoff);
+        return onSendToAgent(handoff) ?? undefined;
       }
     } catch (cause) {
       if (!disposed) {
@@ -957,6 +976,10 @@
         busy={capturing || inspecting}
         snapshotVersion={pickSnapshotVersion}
         syncPending={pickSyncPending}
+        sendTarget={lastPickTarget}
+        onSelectTarget={(next) => (lastPickTarget = next)}
+        allowTerminalTarget={Boolean(onSendToAgent)}
+        {terminalAgentLabel}
         onInspectPoint={inspectPickPoint}
         onApplyEdits={applyPickEdits}
         onResetEdits={resetPickEdits}

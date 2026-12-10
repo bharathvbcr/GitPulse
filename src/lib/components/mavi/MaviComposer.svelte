@@ -134,9 +134,23 @@
   } = $props();
 
   // Justified: the draft is read once; this composer is keyed by thread, so a
-  // new thread mounts a new composer with its own draft.
+  // new thread mounts a new composer with its own draft. External updates
+  // (e.g. staging from the browser element picker) sync via the effect below.
   // svelte-ignore state_referenced_locally
   let text = $state(draft);
+  // svelte-ignore state_referenced_locally
+  let lastSyncedDraft = draft;
+  $effect(() => {
+    const incoming = draft;
+    if (incoming !== lastSyncedDraft) {
+      lastSyncedDraft = incoming;
+      if (incoming !== text) {
+        text = incoming;
+        caret = incoming.length;
+        void tick().then(fit);
+      }
+    }
+  });
   let caret = $state(0);
   let dismissedKey = $state<string | null>(null);
   let selectedIndex = $state(0);

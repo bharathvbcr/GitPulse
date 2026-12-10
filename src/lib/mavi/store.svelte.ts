@@ -243,6 +243,8 @@ export interface MaviComposeOptions {
   repoPath?: string;
   baseBranch?: string;
   branchName?: string;
+  /** Composer attachments (e.g. a browser element screenshot) to stage in the new-thread form. */
+  attachments?: readonly MaviAttachmentDraft[];
 }
 
 export interface MaviComposeRequest {
@@ -252,6 +254,7 @@ export interface MaviComposeRequest {
   repoPath?: string;
   baseBranch?: string;
   branchName?: string;
+  attachments?: readonly MaviAttachmentDraft[];
 }
 
 export interface NewThreadOptions {
@@ -1747,6 +1750,7 @@ class MaviStore {
       ...(repoPath ? { repoPath } : {}),
       ...(baseBranch ? { baseBranch } : {}),
       ...(branchName ? { branchName } : {}),
+      ...(options.attachments?.length ? { attachments: [...options.attachments] } : {}),
     };
   }
 

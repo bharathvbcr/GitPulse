@@ -5027,21 +5027,66 @@
   }
 
   /**
+   * Opens the new-thread form with the picked elements staged as attachments
+   * (screenshot plus element_context), for the picker's "New Mavi thread"
+   * target. Like a staged thread draft, nothing is submitted until the person
+   * sends it.
+   */
+  function composeElementHandoffThread(payload: ElementHandoffPayload): string | undefined {
+    const { drafts, warning } = buildElementHandoffDrafts(payload, { isSsh: false, root: repoPath ?? null });
+    if (drafts.length === 0) {
+      sessionError = warning ?? "There is nothing to attach to a new Mavi thread.";
+      return sessionError;
+    }
+    const kept = drafts.slice(0, MAX_MAVI_ATTACHMENTS);
+    const dropped = drafts.length - kept.length;
+    const manifestPath = payload.editManifestPath?.replace(/[\r\n\x00-\x1f\x7f-\x9f]+/g, "").trim();
+    const message = manifestPath
+      ? [payload.note.trim(), `Staged edit manifest: ${manifestPath}`].filter(Boolean).join("\n")
+      : payload.note.trim();
+    composeMaviThread(message, { attachments: kept, ...(repoPath ? { repoPath } : {}) });
+    const warnings: string[] = [];
+    if (warning) warnings.push(warning);
+    if (dropped > 0) warnings.push(`Attached up to ${MAX_MAVI_ATTACHMENTS} items (${dropped} skipped).`);
+    if (warnings.length > 0) sessionError = warnings.join(" ");
+    return warnings.length > 0 ? warnings.join(" ") : undefined;
+  }
+
+  /**
    * Routes a typed browser element handoff (or viewport snapshot) to the best
    * live Mavi thread or terminal agent tab. Never auto-submits a Mavi turn,
    * never writes a newline to a terminal PTY, and never falls back silently to
    * a raw shell tab.
    */
   function sendElementHandoff(payload: ElementHandoffPayload): string | undefined {
-    const candidates = [...maviRecipientCandidates(), ...recipientCandidates()];
-    const chosen = pickRecipient(candidates, {
-      checkout: repoPath ?? null,
-      stickyId: (repoPath ? $recipientChoice[repoPath] : null) ?? null,
-      allowShell: false,
-    });
-    if (!chosen) {
-      sessionError = "Open a Mavi thread or terminal agent tab first to send inspected elements.";
-      return sessionError;
+    const target = payload.target;
+    if (target?.kind === "mavi_new") return composeElementHandoffThread(payload);
+
+    let chosen: RecipientCandidate | null;
+    if (target?.kind === "mavi_thread") {
+      // The person picked this thread in the picker's target selector.
+      chosen = maviRecipientCandidates().find((c) => c.id === target.key) ?? null;
+      if (!chosen) {
+        sessionError = "That Mavi thread is no longer available. Choose another target.";
+        return sessionError;
+      }
+    } else {
+      const candidates =
+        target?.kind === "terminal"
+          ? recipientCandidates()
+          : [...maviRecipientCandidates(), ...recipientCandidates()];
+      chosen = pickRecipient(candidates, {
+        checkout: repoPath ?? null,
+        stickyId: (repoPath ? $recipientChoice[repoPath] : null) ?? null,
+        allowShell: false,
+      });
+      if (!chosen) {
+        sessionError =
+          target?.kind === "terminal"
+            ? "No live terminal agent tab is open. Start Claude, Codex, Grok, or Antigravity, or choose a Mavi thread."
+            : "Open a Mavi thread or terminal agent tab first to send inspected elements.";
+        return sessionError;
+      }
     }
 
     if (chosen.kind === "mavi" || chosen.launcher === "mavi") {
