@@ -8,6 +8,7 @@ import { GATES } from "./ci-local.mjs";
 import {
   INSTALL_HINT,
   checkoutsPersistingCredentials,
+  concurrencyPolicyFindings,
   installActionsWithoutTool,
   hasWorkflowLevelPermissions,
   interpret,
@@ -143,6 +144,75 @@ describe("check:workflows", () => {
   it("holds every workflow in this repository to every rule", () => {
     const dir = fileURLToPath(new URL("../.github/workflows", import.meta.url));
     expect(workflowPolicyFindings(dir)).toEqual([]);
+  });
+
+  it("requires top-level concurrency on push, pull_request, and pull_request_target workflows", () => {
+    // Missing top-level concurrency on each guarded trigger shape fails.
+    for (const yaml of [
+      "on: push\njobs:\n  a:\n    runs-on: ubuntu-latest\n",
+      "on: [pull_request, workflow_dispatch]\njobs:\n  a:\n    runs-on: ubuntu-latest\n",
+      "on:\n  - pull_request\njobs:\n  a:\n    runs-on: ubuntu-latest\n",
+      "on:\n  push:\n    branches: [main]\njobs:\n  a:\n    concurrency:\n      group: job-only\n    runs-on: ubuntu-latest\n",
+      "on:\n  pull_request:\n    branches: [main]\nconcurrency:\n  cancel-in-progress: true\njobs:\n  a:\n    runs-on: ubuntu-latest\n",
+    ]) {
+      const findings = concurrencyPolicyFindings(yaml);
+      expect(findings, yaml).toHaveLength(1);
+      expect(findings[0], yaml).toMatch(/without a top-level concurrency group/);
+    }
+
+    // Valid workflow headers with top-level concurrency (canceling or serialized) pass,
+    // and schedule/workflow_dispatch-only workflows (such as stale.yml) are exempt.
+    for (const yaml of [
+      "on:\n  push:\n    branches: [main]\nconcurrency:\n  group: ${{ github.workflow }}-${{ github.ref }}\n  cancel-in-progress: true\njobs:\n  a:\n    runs-on: ubuntu-latest\n",
+      "on:\n  push:\n    branches: [main]\n  schedule:\n    - cron: '30 6 * * 2'\nconcurrency:\n  group: ${{ github.workflow }}-${{ github.ref }}\n  cancel-in-progress: false\njobs:\n  a:\n    runs-on: ubuntu-latest\n",
+      "on:\n  pull_request:\n    branches: [main]\nconcurrency: ${{ github.workflow }}-${{ github.ref }}\njobs:\n  a:\n    runs-on: ubuntu-latest\n",
+      "on:\n  schedule:\n    - cron: '17 3 * * *'\n  workflow_dispatch:\njobs:\n  a:\n    runs-on: ubuntu-latest\n",
+    ]) {
+      expect(concurrencyPolicyFindings(yaml), yaml).toEqual([]);
+    }
+  });
+
+  it("requires pull_request_target workflows to key concurrency on github.event.pull_request.number", () => {
+    const missing = [
+      "on:",
+      "  pull_request_target:",
+      "    types: [opened, synchronize, reopened]",
+      "jobs:",
+      "  label:",
+      "    runs-on: ubuntu-latest",
+    ].join("\n");
+    expect(concurrencyPolicyFindings(missing)).toHaveLength(1);
+    expect(concurrencyPolicyFindings(missing)[0]).toMatch(/without a top-level concurrency group/);
+
+    // On pull_request_target, github.ref resolves to the base branch, so keying
+    // on github.ref alone would cancel unrelated PRs.
+    const refOnly = [
+      "on:",
+      "  pull_request_target:",
+      "    types: [opened, synchronize, reopened]",
+      "concurrency:",
+      "  group: ${{ github.workflow }}-${{ github.ref }}",
+      "  cancel-in-progress: true",
+      "jobs:",
+      "  label:",
+      "    runs-on: ubuntu-latest",
+    ].join("\n");
+    const findings = concurrencyPolicyFindings(refOnly);
+    expect(findings).toHaveLength(1);
+    expect(findings[0]).toContain("github.event.pull_request.number");
+
+    const perPr = [
+      "on:",
+      "  pull_request_target:",
+      "    types: [opened, synchronize, reopened]",
+      "concurrency:",
+      "  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}",
+      "  cancel-in-progress: true",
+      "jobs:",
+      "  label:",
+      "    runs-on: ubuntu-latest",
+    ].join("\n");
+    expect(concurrencyPolicyFindings(perPr)).toEqual([]);
   });
 
   it("finds a download piped or process-substituted into a shell, and ignores comments", () => {

@@ -12,6 +12,12 @@ on:
   branch_protection_rule:
   workflow_dispatch:
 
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  # Never cancel in flight: OIDC Scorecard publication and SARIF uploads must
+  # finish cleanly while GitHub collapses extra queued runs to one pending run.
+  cancel-in-progress: false
+
 # Fail closed: read-only by default; the one job below adds what it needs.
 permissions: read-all
 

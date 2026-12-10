@@ -371,6 +371,89 @@ export function pipedDownloads(yaml) {
     .map((body) => body.trim());
 }
 
+const CONCURRENCY_REQUIRED_EVENTS = new Set(["push", "pull_request", "pull_request_target"]);
+
+/**
+ * Trigger event names declared under a workflow's top-level `on:` key.
+ * Handles scalar (`on: push`), flow list (`on: [push, pull_request]`),
+ * block sequence (`- push`), and block mapping (`push:`) forms.
+ *
+ * @param {YamlNode | undefined} onNode
+ * @returns {Set<string>}
+ */
+function triggerEvents(onNode) {
+  /** @type {Set<string>} */
+  const events = new Set();
+  if (onNode === undefined) return events;
+  if (onNode instanceof Map) {
+    for (const key of onNode.keys()) events.add(key);
+  } else if (Array.isArray(onNode)) {
+    for (const item of onNode) {
+      if (!Array.isArray(item) && !(item instanceof Map) && item.kind === "scalar" && item.value.trim() !== "") {
+        events.add(item.value.trim());
+      }
+    }
+  } else if (onNode.kind === "scalar" && onNode.value.trim() !== "") {
+    events.add(onNode.value.trim());
+  } else if (onNode.kind === "flow" && onNode.items) {
+    for (const item of onNode.items) {
+      if (item.trim() !== "") events.add(item.trim());
+    }
+  }
+  return events;
+}
+
+/**
+ * Static concurrency findings for a single workflow YAML document.
+ * Every workflow triggered on `push`, `pull_request`, or `pull_request_target`
+ * must declare a top-level `concurrency` block with a non-empty `group`.
+ * Workflows triggered on `pull_request_target` must key `concurrency.group` on
+ * `github.event.pull_request.number` because `github.ref` resolves to the base
+ * branch on `pull_request_target`, which would otherwise cause unrelated PRs
+ * to cancel each other.
+ *
+ * @param {string} yaml
+ * @returns {string[]}
+ */
+export function concurrencyPolicyFindings(yaml) {
+  /** @type {YamlNode} */
+  let root;
+  try {
+    root = parseWorkflowYaml(yaml);
+  } catch (error) {
+    if (!(error instanceof YamlError)) throw error;
+    return [`cannot be parsed for concurrency policy (${error.message})`];
+  }
+  if (!(root instanceof Map)) return [];
+  const events = triggerEvents(root.get("on"));
+  const matched = [...CONCURRENCY_REQUIRED_EVENTS].filter((event) => events.has(event));
+  if (matched.length === 0) return [];
+
+  const concurrency = root.get("concurrency");
+  /** @type {string | null} */
+  let group = null;
+  if (concurrency instanceof Map) {
+    const groupNode = concurrency.get("group");
+    if (groupNode !== undefined && !Array.isArray(groupNode) && !(groupNode instanceof Map) && groupNode.kind === "scalar") {
+      const value = groupNode.value.trim();
+      if (value !== "") group = value;
+    }
+  } else if (concurrency !== undefined && !Array.isArray(concurrency) && concurrency.kind === "scalar") {
+    const value = concurrency.value.trim();
+    if (value !== "") group = value;
+  }
+
+  if (group === null) {
+    return [`triggers on ${matched.join(", ")} without a top-level concurrency group`];
+  }
+  if (events.has("pull_request_target") && !/\bgithub\.event\.pull_request\.number\b/.test(group)) {
+    return [
+      `triggers on pull_request_target with concurrency group "${group}" that does not key on github.event.pull_request.number (github.ref resolves to the base branch)`,
+    ];
+  }
+  return [];
+}
+
 /**
  * Every rule over every workflow in `dir`, one line per finding.
  *
@@ -389,6 +472,7 @@ export function workflowPolicyFindings(dir) {
       ...installActionsWithoutTool(text).map(
         (index) => `${name}: taiki-e/install-action #${index + 1} names no tool, so it installs nothing`,
       ),
+      ...concurrencyPolicyFindings(text).map((reason) => `${name}: ${reason}`),
     ];
   });
 }

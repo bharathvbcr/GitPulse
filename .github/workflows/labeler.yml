@@ -8,6 +8,12 @@ on:
   pull_request_target:
     types: [opened, synchronize, reopened]
 
+# Keyed on the PR number: on pull_request_target, github.ref resolves to the
+# base branch, so keying on github.ref alone would cancel unrelated PR runs.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
 # Fail closed: the job gets only what it writes below.
 permissions:
   contents: read
