@@ -1,7 +1,7 @@
 /**
  * IPC helpers and pure formatters for `refs/gitpulse/turns/` checkpoint browsing.
  */
-import { invoke } from "../ipc/invoke";
+import { invoke, ipcErrorKind } from "../ipc/invoke";
 
 /** Mirrors `Omissions` in src-tauri/src/engine/turn_checkpoint.rs: what a checkpoint left out. */
 export interface Omissions {
@@ -110,18 +110,14 @@ export async function restoreTurnCheckpoint(
 }
 
 /**
- * Returns true when a restore failure indicates uncommitted working-tree
- * changes that can be overridden only with an explicit `force: true` retry.
- * Parked multi-step operations (rebase/merge) return different errors and must
- * not trigger the force-restore retry prompt.
+ * Returns true when a restore failure is a typed `dirty_worktree` IPC error
+ * indicating uncommitted working-tree changes that can be overridden only with
+ * an explicit `force: true` retry. Parked multi-step operations (rebase/merge)
+ * and unclassified errors return false and must not trigger the force-restore
+ * retry prompt.
  */
-export function isDirtyWorktreeRestoreError(message: string): boolean {
-  const lower = message.toLowerCase();
-  return (
-    lower.includes("force=true") ||
-    lower.includes("uncommitted changes") ||
-    lower.includes("working tree became dirty")
-  );
+export function isDirtyWorktreeRestoreError(error: unknown): boolean {
+  return ipcErrorKind(error) === "dirty_worktree";
 }
 
 export function totalOmittedFiles(omissions: Omissions): number {

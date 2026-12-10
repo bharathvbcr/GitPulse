@@ -1595,33 +1595,56 @@ pub fn restore_turn_checkpoint(
     checkpoint_ref: &str,
     force: bool,
 ) -> Result<TurnCheckpointRestore, String> {
-    validate_turn_checkpoint_ref(checkpoint_ref)?;
+    restore_turn_checkpoint_cmd(repo, worktree_path, checkpoint_ref, force)
+        .map_err(crate::ipc_error::CommandError::into_message)
+}
+
+/// Typed IPC counterpart to [`restore_turn_checkpoint`] that attaches
+/// [`crate::ipc_error::IpcErrorKind::DirtyWorktree`] to dirty-worktree
+/// refusals so the frontend can offer an explicit force-restore retry without
+/// matching error text.
+pub(crate) fn restore_turn_checkpoint_cmd(
+    repo: &Path,
+    worktree_path: &Path,
+    checkpoint_ref: &str,
+    force: bool,
+) -> Result<TurnCheckpointRestore, crate::ipc_error::CommandError> {
+    use crate::ipc_error::{CommandError, IpcErrorKind};
+
+    validate_turn_checkpoint_ref(checkpoint_ref).map_err(CommandError::plain)?;
 
     let repo_str = repo
         .to_str()
-        .ok_or_else(|| "repository path is not valid UTF-8".to_string())?;
+        .ok_or_else(|| CommandError::plain("repository path is not valid UTF-8"))?;
     let wt_str = worktree_path
         .to_str()
-        .ok_or_else(|| "worktree path is not valid UTF-8".to_string())?;
-    let repo_canon = validate_repo(repo_str).map_err(|e| e.message().to_string())?;
-    let wt_canon = validate_repo(wt_str).map_err(|e| e.message().to_string())?;
+        .ok_or_else(|| CommandError::plain("worktree path is not valid UTF-8"))?;
+    let repo_canon = validate_repo(repo_str).map_err(|e| CommandError::plain(e.message()))?;
+    let wt_canon = validate_repo(wt_str).map_err(|e| CommandError::plain(e.message()))?;
     if !wt_canon.join(".git").exists() {
-        return Err("cannot restore checkpoint into a bare repository".into());
+        return Err(CommandError::plain(
+            "cannot restore checkpoint into a bare repository",
+        ));
     }
-    let repo_common = resolve_git_common_dir(&repo_canon).map_err(|e| e.message().to_string())?;
-    let wt_common = resolve_git_common_dir(&wt_canon).map_err(|e| e.message().to_string())?;
+    let repo_common =
+        resolve_git_common_dir(&repo_canon).map_err(|e| CommandError::plain(e.message()))?;
+    let wt_common =
+        resolve_git_common_dir(&wt_canon).map_err(|e| CommandError::plain(e.message()))?;
     if repo_common != wt_common {
-        return Err("worktree does not belong to the specified repository".into());
+        return Err(CommandError::plain(
+            "worktree does not belong to the specified repository",
+        ));
     }
 
     // Preflight checks before recording an op snapshot so refused calls do not
     // pollute `refs/gitpulse/ops/*`.
-    let _ = resolve_exact_turn_ref(&repo_canon, checkpoint_ref)?;
-    ensure_no_parked_op(&wt_canon)?;
-    if !force && working_tree_has_user_changes(&wt_canon)? {
-        return Err(
-            "working tree has uncommitted changes; pass force=true to overwrite them".into(),
-        );
+    let _ = resolve_exact_turn_ref(&repo_canon, checkpoint_ref).map_err(CommandError::plain)?;
+    ensure_no_parked_op(&wt_canon).map_err(CommandError::plain)?;
+    if !force && working_tree_has_user_changes(&wt_canon).map_err(CommandError::plain)? {
+        return Err(CommandError::typed(
+            IpcErrorKind::DirtyWorktree,
+            "working tree has uncommitted changes; pass force=true to overwrite them",
+        ));
     }
 
     // `record_op_snapshot_with_limits` acquires `repo_mutation_lock` itself, so
@@ -1629,7 +1652,7 @@ pub fn restore_turn_checkpoint(
     // invariants under the guard.
     let wt_canon_str = wt_canon
         .to_str()
-        .ok_or_else(|| "worktree path is not valid UTF-8".to_string())?;
+        .ok_or_else(|| CommandError::plain("worktree path is not valid UTF-8"))?;
     let op_snapshot = GitWriter::record_op_snapshot_with_limits(
         wt_canon_str,
         "turn_checkpoint.restore",
@@ -1639,34 +1662,36 @@ pub fn restore_turn_checkpoint(
         MAX_OPS,
         OP_EXPIRY_SECS,
     )
-    .map_err(|e| e.message().to_string())?;
+    .map_err(|e| CommandError::plain(e.message()))?;
 
     let lock = repo_mutation_lock(&repo_canon);
     let _guard = lock
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
 
-    ensure_no_parked_op(&wt_canon)?;
-    if !force && working_tree_has_user_changes(&wt_canon)? {
-        return Err(
-            "working tree became dirty before restore; pass force=true to overwrite".into(),
-        );
-    }
-    let commit = resolve_exact_turn_ref(&repo_canon, checkpoint_ref)?;
-    let (tree, _) = commit_tree_and_parent(&repo_canon, &commit)?;
-    validate_oid(&tree).map_err(|e| e.message().to_string())?;
-
-    let branch_before = resolve_branch(&wt_canon)?;
-    let head_before = resolve_head(&wt_canon)?;
-
-    run_ok(&wt_canon, &["read-tree", "--reset", "-u", &tree])?;
-
-    let branch_after = resolve_branch(&wt_canon)?;
-    let head_after = resolve_head(&wt_canon)?;
-    if branch_after != branch_before {
-        return Err(format!(
-            "HEAD branch attachment changed unexpectedly during restore ({branch_before:?} -> {branch_after:?})"
+    ensure_no_parked_op(&wt_canon).map_err(CommandError::plain)?;
+    if !force && working_tree_has_user_changes(&wt_canon).map_err(CommandError::plain)? {
+        return Err(CommandError::typed(
+            IpcErrorKind::DirtyWorktree,
+            "working tree became dirty before restore; pass force=true to overwrite",
         ));
+    }
+    let commit =
+        resolve_exact_turn_ref(&repo_canon, checkpoint_ref).map_err(CommandError::plain)?;
+    let (tree, _) = commit_tree_and_parent(&repo_canon, &commit).map_err(CommandError::plain)?;
+    validate_oid(&tree).map_err(|e| CommandError::plain(e.message()))?;
+
+    let branch_before = resolve_branch(&wt_canon).map_err(CommandError::plain)?;
+    let head_before = resolve_head(&wt_canon).map_err(CommandError::plain)?;
+
+    run_ok(&wt_canon, &["read-tree", "--reset", "-u", &tree]).map_err(CommandError::plain)?;
+
+    let branch_after = resolve_branch(&wt_canon).map_err(CommandError::plain)?;
+    let head_after = resolve_head(&wt_canon).map_err(CommandError::plain)?;
+    if branch_after != branch_before {
+        return Err(CommandError::plain(format!(
+            "HEAD branch attachment changed unexpectedly during restore ({branch_before:?} -> {branch_after:?})"
+        )));
     }
 
     Ok(TurnCheckpointRestore {

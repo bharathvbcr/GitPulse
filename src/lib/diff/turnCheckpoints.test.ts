@@ -4,7 +4,12 @@ const { invoke } = vi.hoisted(() => ({
   invoke: vi.fn().mockResolvedValue({}),
 }));
 
-vi.mock("../ipc/invoke", () => ({ invoke }));
+vi.mock("../ipc/invoke", async () => {
+  const actual = await vi.importActual<typeof import("../ipc/invoke")>("../ipc/invoke");
+  return { ...actual, invoke };
+});
+
+import { IpcError } from "../ipc/invoke";
 
 import {
   diffTurnCheckpoint,
@@ -120,27 +125,43 @@ describe("turnCheckpoints IPC wrappers", () => {
 });
 
 describe("isDirtyWorktreeRestoreError", () => {
-  it("recognizes dirty-worktree refusals that allow explicit force retry", () => {
+  it("recognizes typed dirty_worktree IPC errors that allow explicit force retry", () => {
+    expect(
+      isDirtyWorktreeRestoreError(
+        new IpcError(
+          "dirty_worktree",
+          "working tree has uncommitted changes; pass force=true to overwrite them",
+        ),
+      ),
+    ).toBe(true);
+    expect(
+      isDirtyWorktreeRestoreError({
+        kind: "dirty_worktree",
+        message: "working tree became dirty before restore; pass force=true to overwrite",
+      }),
+    ).toBe(true);
+  });
+
+  it("does not flag unclassified errors, plain strings, or parked rebase/merge errors as force-retryable", () => {
+    expect(
+      isDirtyWorktreeRestoreError(
+        new IpcError(
+          "unclassified",
+          "working tree has uncommitted changes; pass force=true to overwrite them",
+        ),
+      ),
+    ).toBe(false);
     expect(
       isDirtyWorktreeRestoreError(
         "working tree has uncommitted changes; pass force=true to overwrite them",
       ),
-    ).toBe(true);
+    ).toBe(false);
     expect(
       isDirtyWorktreeRestoreError(
-        "working tree became dirty before restore; pass force=true to overwrite",
+        new IpcError("unclassified", "cannot restore checkpoint while a rebase is in progress"),
       ),
-    ).toBe(true);
-  });
-
-  it("does not flag parked rebase/merge or other backend errors as force-retryable", () => {
-    expect(
-      isDirtyWorktreeRestoreError("cannot restore checkpoint while a rebase is in progress"),
     ).toBe(false);
-    expect(
-      isDirtyWorktreeRestoreError("cannot restore checkpoint while a merge is in progress"),
-    ).toBe(false);
-    expect(isDirtyWorktreeRestoreError("checkpoint ref not found")).toBe(false);
+    expect(isDirtyWorktreeRestoreError(new Error("checkpoint ref not found"))).toBe(false);
   });
 });
 

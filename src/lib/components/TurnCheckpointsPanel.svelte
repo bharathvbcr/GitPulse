@@ -157,7 +157,7 @@
       if (guard.isLive()) {
         const message = describeError(err, "restore");
         confirmRestoreOpen = false;
-        if (!force && isDirtyWorktreeRestoreError(message)) {
+        if (!force && isDirtyWorktreeRestoreError(err)) {
           dirtyRestoreError = message;
           restoreError = null;
         } else {
