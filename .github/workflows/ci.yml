@@ -260,6 +260,7 @@ jobs:
             crates/waylode-worktree
             crates/waylode-gate-proxy
             src-tauri/crates/waylode-vt
+            src-tauri/crates/waylode-protocol
           prefix-key: ${{ env.RUST_CACHE_PREFIX }}
           cache-on-failure: true
 
@@ -341,6 +342,17 @@ jobs:
         if: ${{ !cancelled() && runner.os != 'Windows' }}
         run: cargo clippy --manifest-path src-tauri/crates/waylode-vt/Cargo.toml --locked --all-targets -- -D warnings
 
+      # src-tauri/crates/waylode-protocol is a path crate with its own Cargo.lock
+      # and target dir (not a src-tauri workspace member). It is pure Rust with
+      # no OS-specific test constraints, so it runs across Linux, macOS, and Windows.
+      - name: Protocol Crate Format Check
+        if: ${{ !cancelled() }}
+        run: cargo fmt --manifest-path src-tauri/crates/waylode-protocol/Cargo.toml -- --check
+
+      - name: Protocol Crate Clippy
+        if: ${{ !cancelled() }}
+        run: cargo clippy --manifest-path src-tauri/crates/waylode-protocol/Cargo.toml --locked --all-targets -- -D warnings
+
   # All three OSes run the Rust suite as serial `cargo nextest` shards
   # (`--partition hash:M/N`, `--profile ci` in src-tauri/.config/nextest.toml):
   # macOS timed out at 120 minutes unsharded (run 43351016929), Windows hit the
@@ -396,6 +408,7 @@ jobs:
             crates/waylode-worktree
             crates/waylode-gate-proxy
             src-tauri/crates/waylode-vt
+            src-tauri/crates/waylode-protocol
           prefix-key: ${{ env.RUST_CACHE_PREFIX }}
           shared-key: rust-test-${{ runner.os }}
           cache-on-failure: true
@@ -546,6 +559,7 @@ jobs:
             crates/waylode-worktree
             crates/waylode-gate-proxy
             src-tauri/crates/waylode-vt
+            src-tauri/crates/waylode-protocol
           prefix-key: ${{ env.RUST_CACHE_PREFIX }}
           shared-key: rust-test-${{ runner.os }}
           cache-on-failure: true
@@ -611,6 +625,10 @@ jobs:
       - name: Terminal State Crate Tests
         if: ${{ !cancelled() }}
         run: cargo test --manifest-path src-tauri/crates/waylode-vt/Cargo.toml --locked --no-fail-fast -- --test-threads=1
+
+      - name: Protocol Crate Tests
+        if: ${{ !cancelled() }}
+        run: cargo test --manifest-path src-tauri/crates/waylode-protocol/Cargo.toml --locked --no-fail-fast -- --test-threads=1
 
       - name: Descriptor inheritance under concurrent spawns
         # The test is #[ignore]d out of the suite above: it is a 12,003-spawn,
@@ -825,7 +843,9 @@ jobs:
       - name: Rust Cache
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
-          workspaces: src-tauri
+          workspaces: |
+            src-tauri
+            src-tauri/crates/waylode-protocol
           prefix-key: ${{ env.RUST_CACHE_PREFIX }}
           shared-key: rust-test-${{ runner.os }}
           cache-on-failure: true
@@ -853,6 +873,10 @@ jobs:
 
       - name: Rust Doctests
         run: cargo test --manifest-path src-tauri/Cargo.toml --locked --doc -- --test-threads=1
+
+      - name: Protocol Crate Tests
+        if: ${{ !cancelled() }}
+        run: cargo test --manifest-path src-tauri/crates/waylode-protocol/Cargo.toml --locked --no-fail-fast -- --test-threads=1
 
       # shell: bash guarantees plain UTF-8 output (PowerShell redirection adds a UTF-16LE BOM).
       - name: List the whole Rust suite
@@ -908,6 +932,7 @@ jobs:
             crates/waylode-worktree
             crates/waylode-gate-proxy
             src-tauri/crates/waylode-vt
+            src-tauri/crates/waylode-protocol
           prefix-key: ${{ env.RUST_CACHE_PREFIX }}
           shared-key: rust-test-${{ runner.os }}
           cache-on-failure: true
@@ -1177,6 +1202,7 @@ jobs:
             crates/waylode-worktree
             crates/waylode-gate-proxy
             src-tauri/crates/waylode-vt
+            src-tauri/crates/waylode-protocol
           prefix-key: ${{ env.RUST_CACHE_PREFIX }}
           shared-key: rust-test-${{ runner.os }}
           cache-on-failure: true
@@ -1245,6 +1271,10 @@ jobs:
       - name: Terminal State Crate Tests
         if: ${{ !cancelled() }}
         run: cargo test --manifest-path src-tauri/crates/waylode-vt/Cargo.toml --locked --no-fail-fast -- --test-threads=1
+
+      - name: Protocol Crate Tests
+        if: ${{ !cancelled() }}
+        run: cargo test --manifest-path src-tauri/crates/waylode-protocol/Cargo.toml --locked --no-fail-fast -- --test-threads=1
 
       - name: Descriptor inheritance under concurrent spawns
         # As in rust-test-linux-extras: the #[ignore]d burst, run by name,
