@@ -161,6 +161,38 @@ export function formatParsedChord(parsed: ParsedChord, os: HostOS): string {
   return parts.join("+");
 }
 
+/** Splits a resolved app keybinding chord into individual keycap tokens for `os`. */
+export function chordToDisplayTokens(chord: string, os: HostOS): string[] {
+  const parsed = parseChord(chord, os);
+  if (!parsed) return chord ? [chord] : [];
+  const tokens: string[] = [];
+  if (os === "macos") {
+    if (parsed.ctrl) tokens.push("⌃");
+    if (parsed.alt) tokens.push("⌥");
+    if (parsed.shift) tokens.push("⇧");
+    if (parsed.meta) tokens.push("⌘");
+  } else {
+    if (parsed.ctrl) tokens.push("Ctrl");
+    if (parsed.alt) tokens.push("Alt");
+    if (parsed.shift) tokens.push("Shift");
+    if (parsed.meta) tokens.push("Meta");
+  }
+  const keyLabel =
+    parsed.key === "esc"
+      ? "Esc"
+      : parsed.key === "enter"
+        ? "Enter"
+        : parsed.key === "backspace"
+          ? "⌫"
+          : parsed.key === "tab"
+            ? "Tab"
+            : parsed.key === "space"
+              ? "Space"
+              : parsed.key.toUpperCase();
+  tokens.push(keyLabel);
+  return tokens;
+}
+
 export function eventMatchesChord(
   event: Pick<KeyboardEvent, "metaKey" | "ctrlKey" | "altKey" | "shiftKey" | "key" | "code">,
   chord: string,

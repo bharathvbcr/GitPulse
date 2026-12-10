@@ -78,17 +78,40 @@ export const UNBIND_VALUE = "unbind";
 
 const STORAGE_KEY = "waylode.keymap.v1";
 
+/**
+ * Actions whose direct global chords are owned exclusively by
+ * `interfaceStore.keymapOverrides` (`KEYBINDING_SPECS`). They may still be
+ * bound under `leader`, but must never appear in `keymapStore.keys.global`.
+ */
+export const APP_OWNED_GLOBAL_ACTIONS: ReadonlySet<string> = new Set([
+  "palette.open",
+  "shortcuts.open",
+  "settings.open",
+  "terminal.dock",
+  "agents.open",
+  "fleet.open",
+  "zoom.in",
+  "zoom.out",
+  "zoom.reset",
+]);
+
+const LEGACY_APP_GLOBAL_CHORDS: ReadonlySet<string> = new Set([
+  "CmdOrCtrl+K",
+  "CmdOrCtrl+/",
+  "CmdOrCtrl+,",
+  "Ctrl+`",
+  "CmdOrCtrl+Shift+A",
+  "CmdOrCtrl+Shift+F",
+  "CmdOrCtrl+=",
+  "CmdOrCtrl+-",
+  "CmdOrCtrl+0",
+]);
+
 /** Canonical action catalog shown in Settings Keybindings Editor & LeaderHud. */
 export const KEY_ACTION_CATALOG: readonly KeyActionDescriptor[] = [
-  { id: "palette.open", label: "Command palette", scope: "global", description: "Open command palette" },
-  { id: "shortcuts.open", label: "Keyboard shortcuts", scope: "global", description: "Open shortcuts sheet" },
-  { id: "settings.open", label: "Settings", scope: "global", description: "Open Settings modal" },
-  { id: "terminal.dock", label: "Toggle Terminal dock", scope: "global", description: "Show or hide terminal dock" },
   { id: "agent.next", label: "Next agent", scope: "global", description: "Cycle to next agent session" },
   { id: "agent.prev", label: "Previous agent", scope: "global", description: "Cycle to previous agent session" },
   { id: "agent.next_urgent", label: "Next urgent agent", scope: "global", description: "Jump to next agent needing input" },
-  { id: "agents.open", label: "Open Agents", scope: "global", description: "Open Agents surface" },
-  { id: "fleet.open", label: "Open Fleet", scope: "global", description: "Open Fleet surface" },
   { id: "focus.toggle", label: "Toggle Agent Focus", scope: "global", description: "Hide secondary views and focus Work + Mavi + Dock" },
   { id: "mavi.approve", label: "Approve Mavi request", scope: "global", description: "Approve active Mavi permission prompt (⌘Enter)" },
   { id: "mavi.deny", label: "Deny Mavi request", scope: "global", description: "Deny active Mavi permission prompt (⌘⌫)" },
@@ -101,23 +124,14 @@ export const KEY_ACTION_CATALOG: readonly KeyActionDescriptor[] = [
   { id: "diff.stage_line", label: "Stage diff line", scope: "diff", description: "Stage selected line or hunk (s)" },
   { id: "diff.unstage_line", label: "Unstage diff line", scope: "diff", description: "Unstage selected line or hunk (u)" },
   { id: "code.goto_definition", label: "Go to definition", scope: "global", description: "Jump to DevMap symbol definition (F12 / gd)" },
-  { id: "zoom.in", label: "Zoom in", scope: "global", description: "Increase interface zoom" },
-  { id: "zoom.out", label: "Zoom out", scope: "global", description: "Decrease interface zoom" },
-  { id: "zoom.reset", label: "Actual size", scope: "global", description: "Reset interface zoom" },
 ];
 
 export const DEFAULT_KEYS: UserKeysConfig = {
   version: 2,
   global: {
-    "CmdOrCtrl+K": "palette.open",
-    "CmdOrCtrl+/": "shortcuts.open",
-    "CmdOrCtrl+,": "settings.open",
-    "Ctrl+`": "terminal.dock",
     "CmdOrCtrl+]": "agent.next",
     "CmdOrCtrl+[": "agent.prev",
     "CmdOrCtrl+Shift+U": "agent.next_urgent",
-    "CmdOrCtrl+Shift+A": "agents.open",
-    "CmdOrCtrl+Shift+F": "fleet.open",
     "CmdOrCtrl+Shift+Z": "focus.toggle",
     "CmdOrCtrl+Enter": "mavi.approve",
     "CmdOrCtrl+Backspace": "mavi.deny",
@@ -126,9 +140,6 @@ export const DEFAULT_KEYS: UserKeysConfig = {
     "]l": "worktree.next_review",
     "[l": "worktree.prev_review",
     F12: "code.goto_definition",
-    "CmdOrCtrl+=": "zoom.in",
-    "CmdOrCtrl+-": "zoom.out",
-    "CmdOrCtrl+0": "zoom.reset",
   },
   terminal: {},
   tasks: {},
@@ -479,6 +490,37 @@ function sanitizeRecord(value: unknown): Record<string, string> {
   return out;
 }
 
+/**
+ * Strips legacy app-owned actions from `keys.global` so stale persisted
+ * `waylode.keymap.v1` entries never shadow `interfaceStore.keymapOverrides`.
+ */
+export function stripAppOwnedGlobalKeys(keys: UserKeysConfig): {
+  keys: UserKeysConfig;
+  changed: boolean;
+} {
+  let changed = false;
+  const global: Record<string, string> = {};
+  for (const [chord, rawAction] of Object.entries(keys.global ?? {})) {
+    const action = canonicalAction(rawAction);
+    if (
+      APP_OWNED_GLOBAL_ACTIONS.has(action) ||
+      (action === UNBIND_VALUE && LEGACY_APP_GLOBAL_CHORDS.has(chord))
+    ) {
+      changed = true;
+      continue;
+    }
+    global[chord] = rawAction;
+  }
+  if (!changed) return { keys, changed: false };
+  return {
+    keys: {
+      ...keys,
+      global,
+    },
+    changed: true,
+  };
+}
+
 export function sanitizeUserKeysConfig(raw: unknown): UserKeysConfig {
   if (!raw || typeof raw !== "object" || Array.isArray(raw)) {
     return cloneDefaultKeys();
@@ -491,7 +533,7 @@ export function sanitizeUserKeysConfig(raw: unknown): UserKeysConfig {
   for (const [k, v] of Object.entries(viewsRaw)) {
     views[k] = sanitizeRecord(v);
   }
-  return {
+  const sanitized: UserKeysConfig = {
     version: typeof obj.version === "number" && Number.isFinite(obj.version) ? obj.version : 2,
     global: sanitizeRecord(obj.global),
     terminal: sanitizeRecord(obj.terminal),
@@ -500,6 +542,7 @@ export function sanitizeUserKeysConfig(raw: unknown): UserKeysConfig {
     views,
     leader: sanitizeRecord(obj.leader),
   };
+  return stripAppOwnedGlobalKeys(sanitized).keys;
 }
 
 function loadPersistedState(): { keys: UserKeysConfig; preset: KeymapPresetId; leaderKey: string } {
@@ -509,7 +552,30 @@ function loadPersistedState(): { keys: UserKeysConfig; preset: KeymapPresetId; l
     const parsed = JSON.parse(raw) as Record<string, unknown>;
     const preset: KeymapPresetId = parsed.preset === "vim-triage" ? "vim-triage" : "default";
     const leaderKey = typeof parsed.leaderKey === "string" ? parsed.leaderKey.trim() : "Ctrl+Space";
-    const keys = parsed.keys ? sanitizeUserKeysConfig(parsed.keys) : cloneDefaultKeys(preset);
+    if (!parsed.keys) {
+      return { keys: cloneDefaultKeys(preset), preset, leaderKey };
+    }
+    const keys = sanitizeUserKeysConfig(parsed.keys);
+    // If legacy overlapping global entries were stripped, persist the cleaned map.
+    const rawGlobal =
+      typeof parsed.keys === "object" && parsed.keys !== null && !Array.isArray(parsed.keys)
+        ? (parsed.keys as Record<string, unknown>).global
+        : null;
+    if (
+      rawGlobal &&
+      typeof rawGlobal === "object" &&
+      !Array.isArray(rawGlobal) &&
+      Object.keys(rawGlobal).length !== Object.keys(keys.global).length
+    ) {
+      try {
+        globalThis.localStorage?.setItem(
+          STORAGE_KEY,
+          JSON.stringify({ keys, preset, leaderKey }),
+        );
+      } catch {
+        // Ignore storage quota / restricted context errors.
+      }
+    }
     return { keys, preset, leaderKey };
   } catch {
     return { keys: cloneDefaultKeys(), preset: "default", leaderKey: "Ctrl+Space" };

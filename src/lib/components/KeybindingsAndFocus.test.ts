@@ -1,16 +1,22 @@
 import { readFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
-import { describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it } from "vitest";
 import { render } from "svelte/server";
 import LeaderHud from "./LeaderHud.svelte";
 import KeybindingsSettings from "./KeybindingsSettings.svelte";
 import ViewBar from "./ViewBar.svelte";
 import { keymapStore } from "../stores/keymapStore";
+import { interfaceStore } from "../stores/interfaceStore";
 import { focusModeStore } from "../stores/focusModeStore";
 
 const here = dirname(fileURLToPath(import.meta.url));
 const appSource = readFileSync(join(here, "..", "..", "App.svelte"), "utf8");
+
+afterEach(() => {
+  keymapStore.resetToDefaults();
+  interfaceStore.resetKeymapOverrides();
+});
 
 describe("LeaderHud, KeybindingsSettings, and Focus Mode", () => {
   it("renders LeaderHud when leader mode is active", () => {
@@ -23,15 +29,37 @@ describe("LeaderHud, KeybindingsSettings, and Focus Mode", () => {
     keymapStore.exitLeader();
   });
 
-  it("renders KeybindingsSettings editor and config export/import controls", () => {
+  it("renders KeybindingsSettings editor with App & Navigation tab and config export/import controls", () => {
     const { body } = render(KeybindingsSettings, {
       props: { mode: "all" },
     });
     expect(body).toContain("Keybindings &amp; Leader HUD");
+    expect(body).toContain("App &amp; Navigation");
+    expect(body).toContain('data-testid="keybindings-scope-app"');
+    expect(body).toContain('data-testid="keybindings-rebind-surface.fleet"');
+    expect(body).toContain('data-testid="keybindings-rebind-view.code"');
     expect(body).toContain("Vim Triage");
     expect(body).toContain("Dotfiles Config Export / Import");
     expect(body).toContain('data-testid="config-export-copy"');
     expect(body).toContain('data-testid="config-import-apply"');
+  });
+
+  it("flags cross-store conflicts between app-level bindings and keymapStore in Settings", () => {
+    keymapStore.rebindAction("global", "focus.toggle", "Alt+Shift+Z");
+    const { body } = render(KeybindingsSettings, {
+      props: { mode: "editor" },
+    });
+    expect(body).toContain('data-testid="keybindings-conflicts"');
+    expect(body).toContain("zen.toggle");
+    expect(body).toContain("focus.toggle");
+  });
+
+  it("removes APP_KEYMAP_ACTIONS skip list from App.svelte while keeping leader dispatch", () => {
+    expect(appSource).not.toContain("APP_KEYMAP_ACTIONS");
+    expect(appSource).toContain('case "fleet.open":');
+    expect(appSource).toContain('case "agents.open":');
+    expect(appSource).toContain('case "palette.open":');
+    expect(appSource).toContain('case "terminal.dock":');
   });
 
   it("renders Agent Focus toggle in ViewBar and wires LeaderHud + focusModeStore in App", () => {

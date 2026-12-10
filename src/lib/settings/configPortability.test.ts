@@ -25,6 +25,8 @@ describe("configPortability", () => {
     keymapStore.applyPreset("vim-triage");
     keymapStore.setLeaderKey("Space");
     keymapStore.rebindAction("global", "focus.toggle", "Alt+Shift+Z");
+    interfaceStore.setKeymapOverride("surface.fleet", "⌥⇧F");
+    interfaceStore.setKeymapOverride("view.code", "⌥⌘9");
     interfaceStore.setPreferredEditor({ custom: "zed --add {file}:{line}" });
     notificationRoutingStore.setFocusDnd(true);
     notificationRoutingStore.toggleMuteRepo("/repo/noisy");
@@ -63,10 +65,27 @@ describe("configPortability", () => {
     });
     expect(keymapStore.getState().preset).toBe("vim-triage");
     expect(keymapStore.getState().leaderKey).toBe("Space");
+    expect(get(interfaceStore).keymapOverrides).toEqual({
+      "surface.fleet": "⌥⇧F",
+      "view.code": "⌥⌘9",
+    });
     expect(get(interfaceStore).preferredEditor).toEqual({ custom: "zed --add {file}:{line}" });
     expect(get(notificationRoutingStore).focusDnd).toBe(true);
     expect(get(notificationRoutingStore).mutedRepos).toContain("/repo/noisy");
     expect(splitRecipesStore.getAll()).toHaveLength(1);
+  });
+
+  it("preserves existing keymapOverrides when importing an older config without keymapOverrides", () => {
+    interfaceStore.setKeymapOverride("surface.fleet", "⌥⇧F");
+    importWaylodeConfig({
+      version: 1,
+      keybindings: {
+        preset: "default",
+        leaderKey: "Ctrl+Space",
+        keys: keymapStore.getState().keys,
+      },
+    });
+    expect(get(interfaceStore).keymapOverrides).toEqual({ "surface.fleet": "⌥⇧F" });
   });
 
   it("rejects malformed JSON cleanly in both parseWaylodeConfig and importWaylodeConfig", () => {

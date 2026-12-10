@@ -1,9 +1,16 @@
 import { readFileSync } from "node:fs";
-import { describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it } from "vitest";
 import { COMMIT_FILTER_VIEW } from "../views/commitFilter";
 import { VIEW_REGISTRY } from "../views/viewRegistry";
+import { interfaceStore } from "../stores/interfaceStore";
+import { keymapStore } from "../stores/keymapStore";
 import { render } from "svelte/server";
 import ShortcutsModal from "./ShortcutsModal.svelte";
+
+afterEach(() => {
+  interfaceStore.resetKeymapOverrides();
+  keymapStore.resetToDefaults();
+});
 
 describe("ShortcutsModal", () => {
   it("renders nothing when closed", () => {
@@ -101,5 +108,24 @@ describe("ShortcutsModal", () => {
     expect(body).toContain("Repositories — Switch tabs or open a recent repository");
     expect(body).toContain("Symbols — Search");
     expect(body).toContain("Files — Search");
+  });
+
+  it("renders a Customize in Settings link without the duplicate inline keybinding editor", () => {
+    const { body } = render(ShortcutsModal, { props: { isOpen: true } });
+    expect(body).toContain('data-testid="shortcuts-customize-in-settings"');
+    expect(body).toContain("Customize in Settings…");
+    expect(body).not.toContain("Click a chord to record a new shortcut");
+  });
+
+  it("reflects live custom chords from both interfaceStore.keymapOverrides and keymapStore", () => {
+    interfaceStore.setKeymapOverride("surface.fleet", "⌥⇧L");
+    interfaceStore.setKeymapOverride("view.code", "⌥⌘9");
+    keymapStore.rebindAction("diff", "diff.stage_line", "Alt+S");
+
+    const { body } = render(ShortcutsModal, { props: { isOpen: true } });
+    expect(body).toContain("Open the Fleet dashboard");
+    expect(body).toContain(">L</kbd>");
+    expect(body).toContain(">9</kbd>");
+    expect(body).toContain("Stage selected line or hunk");
   });
 });

@@ -10,6 +10,19 @@
   } from "@lucide/svelte";
   import { hostPlatform } from "../stores/platformStore";
   import { isMacOS } from "../platform";
+  import { interfaceStore } from "../stores/interfaceStore";
+  import { featureStore } from "../features/featureStore";
+  import { featureReason } from "../features/clamp";
+  import {
+    chordToDisplayTokens,
+    resolveKeymap,
+    type KeybindingActionId,
+  } from "../keyboard/keymap";
+  import {
+    detectCombinedKeybindingConflicts,
+    formatKeyboardEventAsChord,
+    validateKeybinding,
+  } from "../keyboard/keymapEditing";
   import {
     KEY_ACTION_CATALOG,
     canonicalAction,
@@ -33,9 +46,11 @@
     mode?: "all" | "editor" | "portability";
   } = $props();
 
-  type EditableScope = "global" | "diff" | "terminal" | "tasks" | "leader";
-  let activeScope = $state<EditableScope>("global");
+  type KeymapStoreScope = "global" | "diff" | "terminal" | "tasks" | "leader";
+  type EditableScope = "app" | KeymapStoreScope;
+  let activeScope = $state<EditableScope>("app");
   let recordingAction = $state<string | null>(null);
+  let recordError = $state<string | null>(null);
 
   let exportCopied = $state(false);
   let importJsonText = $state("");
@@ -48,6 +63,7 @@
   ];
 
   const SCOPE_OPTIONS: readonly { value: EditableScope; label: string }[] = [
+    { value: "app", label: "App & Navigation" },
     { value: "global", label: "Global" },
     { value: "diff", label: "Diff" },
     { value: "terminal", label: "Terminal" },
@@ -55,21 +71,54 @@
     { value: "leader", label: "Leader" },
   ];
 
-  const conflicts = $derived(keymapStore.conflicts(isMacOS()));
+  const LEADER_ACTION_LABELS: Readonly<Record<string, string>> = {
+    "palette.open": "Command palette",
+    "shortcuts.open": "Keyboard shortcuts",
+    "settings.open": "Open Settings",
+    "terminal.dock": "Toggle Terminal Dock",
+    "agents.open": "Open Agents",
+    "fleet.open": "Open Fleet",
+    "zoom.in": "Zoom In",
+    "zoom.out": "Zoom Out",
+    "zoom.reset": "Actual Size",
+  };
+
+  const conflicts = $derived(
+    detectCombinedKeybindingConflicts(
+      $interfaceStore.keymapOverrides,
+      $keymapStore.keys,
+      $hostPlatform.os,
+    ),
+  );
+
+  const conflictedActionIds = $derived(
+    new Set(conflicts.flatMap((c) => c.actions)),
+  );
+
+  const appBindings = $derived(
+    resolveKeymap($interfaceStore.keymapOverrides, $hostPlatform.os).filter(
+      (b) => !b.feature || featureReason(b.feature, $featureStore.disabled) === undefined,
+    ),
+  );
 
   const scopedActions = $derived.by(() => {
+    if (activeScope === "app") return [];
     const scopeMap = $keymapStore.keys[activeScope] ?? {};
     const catalogForScope = KEY_ACTION_CATALOG.filter((a) => a.scope === activeScope);
+    const catalogById = new Map(KEY_ACTION_CATALOG.map((a) => [a.id, a]));
     const seen = new Set(catalogForScope.map((a) => a.id));
     const extras = Object.values(scopeMap)
       .map((raw) => canonicalAction(raw))
       .filter((id) => id !== "unbind" && id !== "terminal" && !seen.has(id))
-      .map((id) => ({
-        id,
-        label: id,
-        scope: activeScope,
-        description: "Custom binding",
-      }));
+      .map((id) => {
+        const known = catalogById.get(id);
+        return {
+          id,
+          label: known?.label ?? LEADER_ACTION_LABELS[id] ?? id,
+          scope: activeScope,
+          description: known?.description ?? (activeScope === "leader" ? "Leader shortcut" : "Custom binding"),
+        };
+      });
 
     return [...catalogForScope, ...extras].map((entry) => {
       const boundChord =
@@ -78,7 +127,27 @@
     });
   });
 
-  function handleRecordKeydown(event: KeyboardEvent, scope: EditableScope, actionId: string) {
+  function handleRecordAppKeydown(event: KeyboardEvent, actionId: KeybindingActionId) {
+    event.preventDefault();
+    event.stopPropagation();
+    if (event.key === "Escape" && !event.metaKey && !event.ctrlKey && !event.altKey && !event.shiftKey) {
+      recordingAction = null;
+      recordError = null;
+      return;
+    }
+    const chord = formatKeyboardEventAsChord(event, $hostPlatform.os);
+    if (!chord) return;
+    const verdict = validateKeybinding(actionId, chord, $interfaceStore.keymapOverrides, $hostPlatform.os);
+    if (!verdict.ok) {
+      recordError = `${chord} was not applied: ${verdict.reason}.`;
+      return;
+    }
+    recordError = null;
+    interfaceStore.setKeymapOverride(actionId, chord);
+    recordingAction = null;
+  }
+
+  function handleRecordKeydown(event: KeyboardEvent, scope: KeymapStoreScope, actionId: string) {
     event.preventDefault();
     event.stopPropagation();
     if (event.key === "Escape" && !event.metaKey && !event.ctrlKey && !event.altKey && !event.shiftKey) {
@@ -96,6 +165,13 @@
     if (!chord) return;
     keymapStore.rebindAction(scope, actionId, chord);
     recordingAction = null;
+  }
+
+  function handleResetAll() {
+    recordError = null;
+    recordingAction = null;
+    keymapStore.resetToDefaults();
+    interfaceStore.resetKeymapOverrides();
   }
 
   async function handleCopyConfig() {
@@ -157,7 +233,7 @@
           class="gp-btn"
           data-size="sm"
           data-testid="keybindings-reset-all"
-          onclick={() => keymapStore.resetToDefaults()}
+          onclick={handleResetAll}
         >
           <RotateCcw size={11} />
           <span>Reset keymap</span>
@@ -187,6 +263,13 @@
         </label>
       </div>
 
+      {#if recordError}
+        <div class="gp-notice" data-tone="warn" role="alert" data-testid="keybindings-record-error">
+          <AlertTriangle size={13} class="shrink-0" />
+          <div class="text-micro">{recordError}</div>
+        </div>
+      {/if}
+
       {#if conflicts.length > 0}
         <div class="gp-notice" data-tone="warn" role="alert" data-testid="keybindings-conflicts">
           <AlertTriangle size={13} class="shrink-0" />
@@ -205,11 +288,13 @@
             type="button"
             role="tab"
             aria-selected={activeScope === sc.value}
+            data-testid="keybindings-scope-{sc.value}"
             class="gp-btn {activeScope === sc.value ? 'text-accent bg-accent/15 border-accent/35 font-semibold' : 'text-textMuted'}"
             data-size="sm"
             onclick={() => {
               activeScope = sc.value;
               recordingAction = null;
+              recordError = null;
             }}
           >
             {sc.label}
@@ -218,58 +303,121 @@
       </div>
 
       <div class="rounded-xl bg-background p-1.5 space-y-1 max-h-64 overflow-y-auto" data-testid="keybindings-list">
-        {#each scopedActions as entry (entry.id)}
-          {@const tokens = entry.boundChord ? chordToKeyTokens(entry.boundChord, $hostPlatform.os) : []}
-          {@const isRecording = recordingAction === entry.id}
-          <div class="flex items-center justify-between gap-2 px-2 py-1.5 rounded-lg hover:bg-surfaceHover text-meta">
-            <div class="min-w-0 flex-1">
-              <div class="font-medium text-textPrimary truncate">{entry.label}</div>
-              <div class="text-micro text-textMuted truncate">{entry.description}</div>
-            </div>
-            <div class="flex items-center gap-1.5 shrink-0">
-              {#if isRecording}
-                <input
-                  type="text"
-                  readonly
-                  value="Press keys… (Esc cancels)"
-                  class="gp-field w-44 text-center font-mono text-micro text-accent"
-                  data-testid="keybindings-record-input"
-                  onkeydown={(e) => handleRecordKeydown(e, activeScope, entry.id)}
-                  onblur={() => (recordingAction = null)}
-                />
-              {:else}
-                <button
-                  type="button"
-                  class="gp-btn font-mono"
-                  data-size="sm"
-                  data-testid="keybindings-rebind-{entry.id}"
-                  onclick={() => (recordingAction = entry.id)}
-                >
-                  {#if tokens.length > 0}
+        {#if activeScope === "app"}
+          {#each appBindings as binding (binding.id)}
+            {@const tokens = chordToDisplayTokens(binding.chord, $hostPlatform.os)}
+            {@const isRecording = recordingAction === binding.id}
+            {@const hasConflict = conflictedActionIds.has(binding.id)}
+            <div class="flex items-center justify-between gap-2 px-2 py-1.5 rounded-lg hover:bg-surfaceHover text-meta {hasConflict ? 'border border-warn/65 bg-warn/10' : ''}">
+              <div class="min-w-0 flex-1">
+                <div class="font-medium text-textPrimary truncate">{binding.label}</div>
+                <div class="text-micro text-textMuted truncate">
+                  {binding.category}{#if binding.overridden} · Customized{/if}
+                </div>
+              </div>
+              <div class="flex items-center gap-1.5 shrink-0">
+                {#if isRecording}
+                  <input
+                    type="text"
+                    readonly
+                    value="Press keys… (Esc cancels)"
+                    class="gp-field w-44 text-center font-mono text-micro text-accent"
+                    data-testid="keybindings-record-input"
+                    onkeydown={(e) => handleRecordAppKeydown(e, binding.id)}
+                    onblur={() => (recordingAction = null)}
+                  />
+                {:else}
+                  <button
+                    type="button"
+                    class="gp-btn font-mono"
+                    data-size="sm"
+                    data-testid="keybindings-rebind-{binding.id}"
+                    onclick={() => {
+                      recordError = null;
+                      recordingAction = binding.id;
+                    }}
+                  >
                     <span class="inline-flex items-center gap-0.5">
                       {#each tokens as tok}<span class="gp-keycap text-micro!">{tok}</span>{/each}
                     </span>
-                  {:else if entry.boundChord}
-                    <span>{entry.boundChord}</span>
-                  {:else}
-                    <span class="text-textMuted">Unbound</span>
-                  {/if}
-                </button>
-              {/if}
-              {#if entry.boundChord}
-                <button
-                  type="button"
-                  class="gp-btn text-textMuted"
-                  data-variant="ghost"
-                  data-size="sm"
-                  onclick={() => keymapStore.unbindAction(activeScope, entry.id)}
-                >
-                  Unbind
-                </button>
-              {/if}
+                  </button>
+                {/if}
+                {#if binding.overridden}
+                  <button
+                    type="button"
+                    class="gp-btn text-textMuted"
+                    data-variant="ghost"
+                    data-size="sm"
+                    data-testid="keybindings-reset-{binding.id}"
+                    onclick={() => {
+                      recordError = null;
+                      interfaceStore.setKeymapOverride(binding.id, null);
+                    }}
+                  >
+                    Reset
+                  </button>
+                {/if}
+              </div>
             </div>
-          </div>
-        {/each}
+          {/each}
+        {:else}
+          {#each scopedActions as entry (entry.id)}
+            {@const tokens = entry.boundChord ? chordToKeyTokens(entry.boundChord, $hostPlatform.os) : []}
+            {@const isRecording = recordingAction === entry.id}
+            {@const hasConflict = conflictedActionIds.has(entry.id)}
+            <div class="flex items-center justify-between gap-2 px-2 py-1.5 rounded-lg hover:bg-surfaceHover text-meta {hasConflict ? 'border border-warn/65 bg-warn/10' : ''}">
+              <div class="min-w-0 flex-1">
+                <div class="font-medium text-textPrimary truncate">{entry.label}</div>
+                <div class="text-micro text-textMuted truncate">{entry.description}</div>
+              </div>
+              <div class="flex items-center gap-1.5 shrink-0">
+                {#if isRecording}
+                  <input
+                    type="text"
+                    readonly
+                    value="Press keys… (Esc cancels)"
+                    class="gp-field w-44 text-center font-mono text-micro text-accent"
+                    data-testid="keybindings-record-input"
+                    onkeydown={(e) => handleRecordKeydown(e, activeScope as KeymapStoreScope, entry.id)}
+                    onblur={() => (recordingAction = null)}
+                  />
+                {:else}
+                  <button
+                    type="button"
+                    class="gp-btn font-mono"
+                    data-size="sm"
+                    data-testid="keybindings-rebind-{entry.id}"
+                    onclick={() => {
+                      recordError = null;
+                      recordingAction = entry.id;
+                    }}
+                  >
+                    {#if tokens.length > 0}
+                      <span class="inline-flex items-center gap-0.5">
+                        {#each tokens as tok}<span class="gp-keycap text-micro!">{tok}</span>{/each}
+                      </span>
+                    {:else if entry.boundChord}
+                      <span>{entry.boundChord}</span>
+                    {:else}
+                      <span class="text-textMuted">Unbound</span>
+                    {/if}
+                  </button>
+                {/if}
+                {#if entry.boundChord}
+                  <button
+                    type="button"
+                    class="gp-btn text-textMuted"
+                    data-variant="ghost"
+                    data-size="sm"
+                    onclick={() => keymapStore.unbindAction(activeScope as KeymapStoreScope, entry.id)}
+                  >
+                    Unbind
+                  </button>
+                {/if}
+              </div>
+            </div>
+          {/each}
+        {/if}
       </div>
   </div>
 {/if}

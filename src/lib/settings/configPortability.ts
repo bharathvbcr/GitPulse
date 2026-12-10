@@ -27,6 +27,7 @@ export interface PortableWaylodeConfig {
     preset: KeymapPresetId;
     leaderKey: string;
     keys: UserKeysConfig;
+    keymapOverrides?: Record<string, string>;
   };
   editor: {
     preferredEditor: EditorChoice;
@@ -40,6 +41,17 @@ export interface ConfigImportSummary {
   appliedEditor: boolean;
   appliedNotifications: boolean;
   appliedRecipesCount: number;
+}
+
+function sanitizeKeymapOverridesRecord(raw: unknown): Record<string, string> {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return {};
+  const out: Record<string, string> = {};
+  for (const [k, v] of Object.entries(raw as Record<string, unknown>)) {
+    if (typeof v === "string" && k.trim().length > 0 && v.trim().length > 0 && k.length <= 80 && v.length <= 64) {
+      out[k] = v;
+    }
+  }
+  return out;
 }
 
 /** Captures portable dotfiles config JSON from current stores. */
@@ -56,6 +68,7 @@ export function exportWaylodeConfig(): PortableWaylodeConfig {
       preset: keymap.preset,
       leaderKey: keymap.leaderKey,
       keys: keymap.keys,
+      keymapOverrides: { ...iface.keymapOverrides },
     },
     editor: {
       preferredEditor: iface.preferredEditor,
@@ -107,6 +120,10 @@ export function parseWaylodeConfig(input: string | unknown): PortableWaylodeConf
   const leaderKey =
     typeof kbRaw.leaderKey === "string" ? kbRaw.leaderKey.trim() : keymapStore.getState().leaderKey;
   const keys = kbRaw.keys ? sanitizeUserKeysConfig(kbRaw.keys) : keymapStore.getState().keys;
+  const keymapOverrides =
+    "keymapOverrides" in kbRaw
+      ? sanitizeKeymapOverridesRecord(kbRaw.keymapOverrides)
+      : undefined;
 
   const editorRaw =
     obj.editor && typeof obj.editor === "object" && !Array.isArray(obj.editor)
@@ -144,7 +161,12 @@ export function parseWaylodeConfig(input: string | unknown): PortableWaylodeConf
   return {
     version: typeof obj.version === "number" ? obj.version : WAYLODE_CONFIG_VERSION,
     exportedAt: typeof obj.exportedAt === "string" ? obj.exportedAt : new Date().toISOString(),
-    keybindings: { preset, leaderKey, keys },
+    keybindings: {
+      preset,
+      leaderKey,
+      keys,
+      ...(keymapOverrides !== undefined ? { keymapOverrides } : {}),
+    },
     editor: { preferredEditor },
     notifications: { routing },
     terminalRecipes,
@@ -165,6 +187,12 @@ export function importWaylodeConfig(input: string | unknown): ConfigImportSummar
     keymapStore.applyPreset(parsed.keybindings.preset);
     keymapStore.setLeaderKey(parsed.keybindings.leaderKey);
     keymapStore.applyKeys(parsed.keybindings.keys);
+    if (parsed.keybindings.keymapOverrides !== undefined) {
+      interfaceStore.resetKeymapOverrides();
+      for (const [actionId, chord] of Object.entries(parsed.keybindings.keymapOverrides)) {
+        interfaceStore.setKeymapOverride(actionId, chord);
+      }
+    }
   }
   if (hasEditor) {
     interfaceStore.setPreferredEditor(parsed.editor.preferredEditor);

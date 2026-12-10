@@ -1,7 +1,10 @@
 import { afterEach, describe, expect, it } from "vitest";
 import {
+  APP_OWNED_GLOBAL_ACTIONS,
   DEFAULT_KEYS,
+  KEY_ACTION_CATALOG,
   KEYMAP_ACTION_EVENT,
+  VIM_TRIAGE_KEYS,
   chordToKeyTokens,
   detectKeybindingConflicts,
   dispatchKeymapSurfaceAction,
@@ -9,7 +12,9 @@ import {
   isEscapeHatchEvent,
   keymapStore,
   normalizeChord,
+  sanitizeUserKeysConfig,
   stepMaviThreadKey,
+  stripAppOwnedGlobalKeys,
   type KeyEventLike,
 } from "./keymapStore";
 
@@ -165,14 +170,60 @@ describe("keymapStore (Primary, decoupled)", () => {
     });
 
     // Unbinding returns explicit { kind: "unbound" } so callers skip fallbacks
-    keymapStore.unbindAction("global", "palette.open");
-    expect(keymapStore.resolve(ev({ key: "k", metaKey: true }), "global", true)).toEqual({
+    keymapStore.unbindAction("global", "focus.toggle");
+    expect(keymapStore.resolve(ev({ key: "z", metaKey: true, shiftKey: true }), "global", true)).toEqual({
       kind: "unbound",
     });
     keymapStore.unbindAction("diff", "diff.stage_line");
     expect(keymapStore.resolve(ev({ key: "s" }), "diff", true)).toEqual({
       kind: "unbound",
     });
+  });
+
+  it("keeps app-owned direct global actions out of DEFAULT_KEYS, VIM_TRIAGE_KEYS, and KEY_ACTION_CATALOG while preserving leader bindings", () => {
+    for (const action of Object.values(DEFAULT_KEYS.global)) {
+      expect(APP_OWNED_GLOBAL_ACTIONS.has(action)).toBe(false);
+    }
+    for (const action of Object.values(VIM_TRIAGE_KEYS.global)) {
+      expect(APP_OWNED_GLOBAL_ACTIONS.has(action)).toBe(false);
+    }
+    for (const entry of KEY_ACTION_CATALOG) {
+      if (entry.scope === "global") {
+        expect(APP_OWNED_GLOBAL_ACTIONS.has(entry.id)).toBe(false);
+      }
+    }
+    // Leader bindings for those actions remain intact.
+    expect(DEFAULT_KEYS.leader.k).toBe("palette.open");
+    expect(DEFAULT_KEYS.leader["?"]).toBe("shortcuts.open");
+    expect(DEFAULT_KEYS.leader.t).toBe("terminal.dock");
+    expect(DEFAULT_KEYS.leader.a).toBe("agents.open");
+    expect(DEFAULT_KEYS.leader.f).toBe("fleet.open");
+    expect(VIM_TRIAGE_KEYS.leader.f).toBe("fleet.open");
+  });
+
+  it("strips legacy app-owned global entries and stale unbinds when sanitizing persisted keys", () => {
+    const legacy = {
+      ...DEFAULT_KEYS,
+      global: {
+        ...DEFAULT_KEYS.global,
+        "CmdOrCtrl+K": "palette.open",
+        "CmdOrCtrl+Shift+F": "fleet.open",
+        "CmdOrCtrl+,": "unbind",
+        "CmdOrCtrl+=": "zoom.in",
+      },
+    };
+    const stripped = stripAppOwnedGlobalKeys(legacy);
+    expect(stripped.changed).toBe(true);
+    expect(stripped.keys.global["CmdOrCtrl+K"]).toBeUndefined();
+    expect(stripped.keys.global["CmdOrCtrl+Shift+F"]).toBeUndefined();
+    expect(stripped.keys.global["CmdOrCtrl+,"]).toBeUndefined();
+    expect(stripped.keys.global["CmdOrCtrl+="]).toBeUndefined();
+    expect(stripped.keys.global["CmdOrCtrl+]"]).toBe("agent.next");
+
+    const sanitized = sanitizeUserKeysConfig(legacy);
+    expect(sanitized.global["CmdOrCtrl+K"]).toBeUndefined();
+    expect(sanitized.global["CmdOrCtrl+]"]).toBe("agent.next");
+    expect(sanitized.leader.k).toBe("palette.open");
   });
 
   it("cycles agent threads via stepMaviThreadKey and dispatches cancelable surface actions", () => {
