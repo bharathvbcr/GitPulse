@@ -5,9 +5,13 @@ import { describe, expect, it } from "vitest";
 import { render } from "svelte/server";
 import GithubAlertsSection from "./GithubAlertsSection.svelte";
 import HealthSection from "./HealthSection.svelte";
+import HealthSummaryCard from "./HealthSummaryCard.svelte";
 import HealthTable from "./HealthTable.svelte";
+import HostReliefPanel from "./HostReliefPanel.svelte";
 import * as sections from "../../health/sections";
 import { HEALTH_SECTIONS } from "../../health/sections";
+import type { HealthSummary } from "../../health/summary";
+import type { RuntimeHealthSummary } from "../../health/runtimeSummary";
 
 const here = dirname(fileURLToPath(import.meta.url));
 const source = (file: string) => readFileSync(join(here, file), "utf8");
@@ -315,5 +319,138 @@ describe("HealthPanel — verdict first, identifiers truncated", () => {
       expect(panel, cell).toContain(cell);
     }
     expect(panel).toMatch(/font-mono text-textPrimary truncate" title=\{pkg\.name\}/);
+  });
+});
+
+describe("HealthSummaryCard — split Repository and Agent & host tracks", () => {
+  const clearRepo: HealthSummary = {
+    tone: "clear",
+    headline: "Every scan completed with no findings.",
+    facets: [
+      { id: "vulnerabilities", label: "Vulnerabilities", value: "none found", tone: "clear" },
+      { id: "dependabot", label: "Dependabot", value: "0 open", tone: "clear" },
+      { id: "code-scanning", label: "Code scanning", value: "0 open", tone: "clear" },
+      { id: "secrets", label: "Secrets", value: "none", tone: "clear" },
+      { id: "issues", label: "Issues", value: "none", tone: "clear" },
+      { id: "outdated", label: "Outdated", value: "none", tone: "clear" },
+      { id: "dead-code", label: "Dead code", value: "none", tone: "clear" },
+    ],
+    caveats: [],
+    clearClaimable: true,
+  };
+
+  const rendered = new Set([
+    "vulnerabilities",
+    "dependabot",
+    "code-scanning",
+    "secrets",
+    "issues",
+    "outdated",
+    "dead-code",
+    "terminal-incidents",
+    "host-load",
+    "host-relief",
+  ]);
+
+  it("blocks the green all-clear when repository is clear but runtime has a critical failure", () => {
+    const runtime: RuntimeHealthSummary = {
+      tone: "critical",
+      headline: "Action needed: Host load critical · Memory protection 1 paused",
+      facets: [
+        { id: "terminal-incidents", label: "Terminal incidents", value: "none", tone: "clear" },
+        { id: "host-load", label: "Host load", value: "critical", tone: "critical", caveat: "Kernel memory pressure is critical." },
+        { id: "host-relief", label: "Memory protection", value: "1 paused", tone: "critical", caveat: "1 build or test paused by memory protection." },
+      ],
+      caveats: [
+        "Kernel memory pressure is critical.",
+        "1 build or test paused by memory protection.",
+      ],
+      clearClaimable: false,
+    };
+
+    const { body } = render(HealthSummaryCard, {
+      props: {
+        summary: clearRepo,
+        runtimeSummary: runtime,
+        overallTone: "critical",
+        overallClearClaimable: false,
+        rendered,
+      },
+    });
+
+    expect(body).toContain('data-testid="health-summary-card"');
+    expect(body).toContain('data-tone="danger"');
+    expect(body).toContain('data-testid="health-track-repository"');
+    expect(body).toContain('data-testid="health-track-runtime"');
+    expect(body).toContain("Repository");
+    expect(body).toContain("Agent &amp; host");
+    expect(body).toContain("Action needed: Host load critical · Memory protection 1 paused");
+    expect(body).toContain("Kernel memory pressure is critical.");
+    expect(body).not.toContain("Every scanner this repository supports ran to completion.");
+  });
+
+  it("renders dashed unknown tone and exact sensor caveat when runtime sensors are unverified", () => {
+    const runtime: RuntimeHealthSummary = {
+      tone: "unknown",
+      headline: "Not established: Memory protection stale",
+      facets: [
+        { id: "terminal-incidents", label: "Terminal incidents", value: "none", tone: "clear" },
+        { id: "host-load", label: "Host load", value: "normal", tone: "clear" },
+        { id: "host-relief", label: "Memory protection", value: "stale", tone: "unknown", caveat: "Supervisor writer is no longer running." },
+      ],
+      caveats: ["Supervisor writer is no longer running."],
+      clearClaimable: false,
+    };
+
+    const { body } = render(HealthSummaryCard, {
+      props: {
+        summary: clearRepo,
+        runtimeSummary: runtime,
+        overallTone: "unknown",
+        overallClearClaimable: false,
+        rendered,
+      },
+    });
+
+    expect(body).toContain('data-tone="unknown"');
+    expect(body).toContain("Not established: Memory protection stale");
+    expect(body).toContain("Supervisor writer is no longer running.");
+    expect(body).not.toContain("Every scanner this repository supports ran to completion.");
+  });
+
+  it("renders green all-clear only when both repository and runtime tracks are clear", () => {
+    const clearRuntime: RuntimeHealthSummary = {
+      tone: "clear",
+      headline: "Agent and host checks are clear.",
+      facets: [
+        { id: "terminal-incidents", label: "Terminal incidents", value: "none", tone: "clear" },
+        { id: "host-load", label: "Host load", value: "normal", tone: "clear" },
+        { id: "host-relief", label: "Memory protection", value: "idle", tone: "clear" },
+      ],
+      caveats: [],
+      clearClaimable: true,
+    };
+
+    const { body } = render(HealthSummaryCard, {
+      props: {
+        summary: clearRepo,
+        runtimeSummary: clearRuntime,
+        overallTone: "clear",
+        overallClearClaimable: true,
+        rendered,
+      },
+    });
+
+    expect(body).toContain('data-tone="ok"');
+    expect(body).toContain("Every scanner this repository supports ran to completion.");
+    expect(body).not.toContain("data-health-caveats");
+  });
+
+  it("gives HostReliefPanel a stable focusable anchor ID for the Memory protection jump chip", () => {
+    const { body } = render(HostReliefPanel, {
+      props: { outcome: { state: "absent" } },
+    });
+    expect(body).toContain('id="health-section-host-relief"');
+    expect(body).toContain('tabindex="-1"');
   });
 });

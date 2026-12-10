@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { healthSectionDomId } from "../../health/sections";
   import {
     endedRows,
     endingRows,
@@ -70,7 +71,13 @@
   const canResume = $derived(rows.length > 0 || outcome?.state === "unreadable");
 </script>
 
-<div class="mt-4 space-y-2 text-meta" data-testid="host-relief" data-state={outcome?.state ?? "loading"}>
+<div
+  id={healthSectionDomId("host-relief")}
+  tabindex="-1"
+  class="mt-4 scroll-mt-2 space-y-2 text-meta focus:outline-hidden"
+  data-testid="host-relief"
+  data-state={outcome?.state ?? "loading"}
+>
   <h4 class="gp-label">Memory protection</h4>
   <div
     class="gp-notice"
