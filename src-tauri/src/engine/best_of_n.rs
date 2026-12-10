@@ -2,12 +2,12 @@
 //!
 //! Spawns `N` isolated candidate worktree lanes for a single prompt/task across
 //! heterogeneous providers and models (`claude`, `codex`, `grok`, `agy`, or BYO
-//! custom ACP/terminal launchers), tracks per-candidate verification signals
-//! (`ci_local` verdict, diff size, duration, USD spend), computes a deterministic
-//! comparison matrix, and promotes the selected winner while cleanly retiring
-//! every losing candidate worktree and branch.
+//! custom ACP/terminal launchers), tracks per-candidate execution and scoring
+//! signals (`ci_local` verdict, diff size, duration, USD spend), and promotes
+//! the selected winner while cleanly retiring every losing candidate worktree
+//! and branch.
 
-use crate::ci_local::{run_ci_local_for, CiLocalReport};
+use crate::ci_local::CiLocalReport;
 use crate::engine::git_cli::{git_captured, git_text, validate_repo};
 use crate::engine::git_writer::validate_ref_name;
 use crate::engine::worktree::{
@@ -231,38 +231,6 @@ pub struct CandidateLane {
     pub metrics: CandidateMetrics,
     pub score: CandidateScore,
     pub error: Option<String>,
-}
-
-/// One ranked row in a [`ComparisonMatrix`].
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
-pub struct ComparisonRow {
-    pub rank: usize,
-    pub candidate_id: String,
-    pub label: String,
-    pub provider: String,
-    pub model: Option<String>,
-    pub branch: String,
-    pub status: CandidateStatus,
-    pub ci_passed: Option<bool>,
-    pub ci_summary: String,
-    pub files_changed: usize,
-    pub insertions: usize,
-    pub deletions: usize,
-    pub duration_ms: u64,
-    pub cost_usd: f64,
-    pub score: f64,
-    pub rationale: String,
-}
-
-/// Structured comparison matrix across all candidate lanes of a race.
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
-pub struct ComparisonMatrix {
-    pub race_id: String,
-    pub title: String,
-    pub prompt: String,
-    pub recommended_winner_id: Option<String>,
-    pub tie_break_rule: String,
-    pub rows: Vec<ComparisonRow>,
 }
 
 /// Full state of a Best-of-N race.
@@ -633,95 +601,6 @@ impl BestOfNCoordinator {
         Ok(race.clone())
     }
 
-    /// Runs `ci_local::run_ci_local_for` inside a candidate worktree and records
-    /// its verification score and updated diff metrics.
-    pub fn verify_candidate_with_ci(
-        &self,
-        race_id: &str,
-        candidate_id: &str,
-    ) -> Result<ComparisonMatrix, CommandError> {
-        let (wt_path, prompt, base_oid) = {
-            let mut guard = self
-                .races
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            let race = guard.get_mut(race_id).ok_or_else(|| {
-                CommandError::plain(format!("Unknown Best-of-N race '{race_id}'."))
-            })?;
-            let prompt = race.prompt.clone();
-            let cand = race
-                .candidates
-                .iter_mut()
-                .find(|c| c.id == candidate_id)
-                .ok_or_else(|| {
-                    CommandError::plain(format!("Unknown candidate '{candidate_id}'."))
-                })?;
-            cand.status = CandidateStatus::Verifying;
-            (cand.worktree_path.clone(), prompt, cand.base_oid.clone())
-        };
-
-        let report = run_ci_local_for(&wt_path, Some(&prompt))?;
-        let diff =
-            compute_worktree_diff_metrics(Path::new(&wt_path), &base_oid).unwrap_or_default();
-        self.record_candidate_verification(race_id, candidate_id, &report, Some(diff))
-    }
-
-    /// Records a `CiLocalReport` (and optional diff override) for a candidate
-    /// and returns the refreshed [`ComparisonMatrix`].
-    pub fn record_candidate_verification(
-        &self,
-        race_id: &str,
-        candidate_id: &str,
-        report: &CiLocalReport,
-        diff_override: Option<DiffMetrics>,
-    ) -> Result<ComparisonMatrix, CommandError> {
-        let mut guard = self
-            .races
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let race = guard
-            .get_mut(race_id)
-            .ok_or_else(|| CommandError::plain(format!("Unknown Best-of-N race '{race_id}'.")))?;
-        let cand = race
-            .candidates
-            .iter_mut()
-            .find(|c| c.id == candidate_id)
-            .ok_or_else(|| CommandError::plain(format!("Unknown candidate '{candidate_id}'.")))?;
-
-        let ci = CiVerdictSummary::from_report(report);
-        if let Some(diff) = diff_override {
-            cand.metrics.diff = diff;
-        }
-        cand.metrics.ci = Some(ci.clone());
-        if cand.metrics.duration_ms == 0 {
-            cand.metrics.duration_ms = report.total_duration_ms;
-        }
-        cand.status = if ci.all_passed {
-            CandidateStatus::Completed
-        } else {
-            CandidateStatus::Failed
-        };
-        cand.score = score_candidate(&cand.metrics);
-
-        if race.candidates.iter().all(|c| {
-            matches!(
-                c.status,
-                CandidateStatus::Completed | CandidateStatus::Failed
-            )
-        }) && race.status == RaceStatus::Running
-        {
-            race.status = RaceStatus::ReadyForSelection;
-        }
-
-        Ok(build_comparison_matrix(race))
-    }
-
-    /// Produces a deterministic comparison matrix ranking every candidate lane.
-    pub fn comparison_matrix(&self, race_id: &str) -> Result<ComparisonMatrix, CommandError> {
-        let race = self.get_race(race_id)?;
-        Ok(build_comparison_matrix(&race))
-    }
-
     /// Promotes `winner_id` into `target_branch` (defaulting to the race's
     /// `base_branch`), tears down the winner's worktree, and cleanly retires
     /// every losing candidate worktree and branch.
@@ -816,33 +695,6 @@ impl BestOfNCoordinator {
             retired,
         })
     }
-
-    /// Cancels a race and retires all candidate worktrees and branches.
-    pub fn cancel_race(&self, race_id: &str) -> Result<Vec<RetiredCandidateOutcome>, CommandError> {
-        let race = self.get_race(race_id)?;
-        if race.status == RaceStatus::Promoted {
-            return Err(CommandError::plain(format!(
-                "Best-of-N race '{race_id}' is already promoted."
-            )));
-        }
-        let mut retired = Vec::with_capacity(race.candidates.len());
-        for cand in &race.candidates {
-            if cand.status != CandidateStatus::Retired && cand.status != CandidateStatus::Promoted {
-                retired.push(retire_candidate_lane(&race.repo_path, cand));
-            }
-        }
-        let mut guard = self
-            .races
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if let Some(stored) = guard.get_mut(race_id) {
-            stored.status = RaceStatus::Cancelled;
-            for cand in &mut stored.candidates {
-                cand.status = CandidateStatus::Retired;
-            }
-        }
-        Ok(retired)
-    }
 }
 
 fn retire_candidate_lane(repo_path: &str, cand: &CandidateLane) -> RetiredCandidateOutcome {
@@ -886,59 +738,6 @@ fn retire_candidate_lane(repo_path: &str, cand: &CandidateLane) -> RetiredCandid
         worktree_removed,
         branch_deleted,
         error: (!errors.is_empty()).then(|| errors.join("; ")),
-    }
-}
-
-fn build_comparison_matrix(race: &BestOfNRace) -> ComparisonMatrix {
-    let mut rows: Vec<ComparisonRow> = race
-        .candidates
-        .iter()
-        .map(|c| ComparisonRow {
-            rank: 0,
-            candidate_id: c.id.clone(),
-            label: c.label.clone(),
-            provider: c.provider.clone(),
-            model: c.model.clone(),
-            branch: c.branch.clone(),
-            status: c.status,
-            ci_passed: c.score.ci_passed,
-            ci_summary: c
-                .metrics
-                .ci
-                .as_ref()
-                .map(|ci| ci.summary.clone())
-                .unwrap_or_else(|| "not verified".to_string()),
-            files_changed: c.metrics.diff.files_changed,
-            insertions: c.metrics.diff.insertions,
-            deletions: c.metrics.diff.deletions,
-            duration_ms: c.metrics.duration_ms,
-            cost_usd: c.metrics.cost_usd,
-            score: c.score.composite_score,
-            rationale: c.score.rationale.clone(),
-        })
-        .collect();
-
-    rows.sort_by(|a, b| {
-        b.score
-            .total_cmp(&a.score)
-            .then_with(|| a.candidate_id.cmp(&b.candidate_id))
-    });
-    for (idx, row) in rows.iter_mut().enumerate() {
-        row.rank = idx + 1;
-    }
-
-    let recommended_winner_id = rows
-        .iter()
-        .find(|r| r.status != CandidateStatus::Failed && r.status != CandidateStatus::Retired)
-        .map(|r| r.candidate_id.clone());
-
-    ComparisonMatrix {
-        race_id: race.id.clone(),
-        title: race.title.clone(),
-        prompt: race.prompt.clone(),
-        recommended_winner_id,
-        tie_break_rule: "ci_passed > unverified > ci_failed; then lower diff churn, lower USD cost, faster duration".to_string(),
-        rows,
     }
 }
 
@@ -1045,27 +844,6 @@ pub async fn cmd_best_of_n_promote(
         Ok(updated.to_view())
     })
     .await
-}
-
-/// Wave-3 Rust/IPC helper: runs `ci_local` verification inside a candidate lane
-/// and returns the updated comparison matrix.
-#[cfg(feature = "gui")]
-#[allow(dead_code)]
-pub async fn cmd_best_of_n_verify(
-    race_id: String,
-    candidate_id: String,
-) -> Result<ComparisonMatrix, IpcError> {
-    crate::commands::off_thread(move || {
-        shared_coordinator().verify_candidate_with_ci(&race_id, &candidate_id)
-    })
-    .await
-}
-
-/// Wave-3 Rust/IPC helper: returns the current comparison matrix for `race_id`.
-#[cfg(feature = "gui")]
-#[allow(dead_code)]
-pub async fn cmd_best_of_n_compare(race_id: String) -> Result<ComparisonMatrix, IpcError> {
-    crate::commands::off_thread(move || shared_coordinator().comparison_matrix(&race_id)).await
 }
 
 #[cfg(test)]
@@ -1204,19 +982,16 @@ mod tests {
             assert!(Path::new(&cand.worktree_path).is_dir());
         }
 
-        // Candidate 1: fails CI
+        // Candidate 1: fails run
         let c1_wt = PathBuf::from(&race.candidates[0].worktree_path);
         std::fs::write(c1_wt.join("lib.rs"), "pub fn v() -> i32 { 0 }\n").unwrap();
         git(&c1_wt, &["add", "."]);
         git(&c1_wt, &["commit", "-qm", "c1 attempt"]);
         coordinator
-            .record_candidate_run(&race.id, "cand-1", 4_000, 0.02, None)
-            .unwrap();
-        coordinator
-            .record_candidate_verification(&race.id, "cand-1", &ci_report(2, 1, 1_500), None)
+            .record_candidate_run(&race.id, "cand-1", 4_000, 0.02, Some("run failed".into()))
             .unwrap();
 
-        // Candidate 2: passes CI cleanly with minimal diff -> should rank #1
+        // Candidate 2: clean fix with minimal diff and low cost
         let c2_wt = PathBuf::from(&race.candidates[1].worktree_path);
         std::fs::write(c2_wt.join("lib.rs"), "pub fn v() -> i32 { 42 }\n").unwrap();
         git(&c2_wt, &["add", "."]);
@@ -1224,11 +999,8 @@ mod tests {
         coordinator
             .record_candidate_run(&race.id, "cand-2", 6_000, 0.04, None)
             .unwrap();
-        coordinator
-            .record_candidate_verification(&race.id, "cand-2", &ci_report(5, 0, 2_000), None)
-            .unwrap();
 
-        // Candidate 3: passes CI but with extra noisy file + higher cost -> #2
+        // Candidate 3: fix with extra noisy file and higher cost
         let c3_wt = PathBuf::from(&race.candidates[2].worktree_path);
         std::fs::write(c3_wt.join("lib.rs"), "pub fn v() -> i32 { 42 }\n").unwrap();
         std::fs::write(
@@ -1238,30 +1010,33 @@ mod tests {
         .unwrap();
         git(&c3_wt, &["add", "."]);
         git(&c3_wt, &["commit", "-qm", "c3 noisy fix"]);
-        coordinator
+        let updated_race = coordinator
             .record_candidate_run(&race.id, "cand-3", 25_000, 0.50, None)
             .unwrap();
-        let matrix = coordinator
-            .record_candidate_verification(&race.id, "cand-3", &ci_report(5, 0, 2_500), None)
-            .unwrap();
 
-        assert_eq!(matrix.recommended_winner_id.as_deref(), Some("cand-2"));
-        assert_eq!(matrix.rows[0].candidate_id, "cand-2");
-        assert_eq!(matrix.rows[0].rank, 1);
-        assert_eq!(matrix.rows[0].ci_passed, Some(true));
-        assert_eq!(matrix.rows[1].candidate_id, "cand-3");
-        assert_eq!(matrix.rows[2].candidate_id, "cand-1");
-        assert_eq!(matrix.rows[2].ci_passed, Some(false));
+        assert_eq!(updated_race.status, RaceStatus::ReadyForSelection);
+        let cand_1 = &updated_race.candidates[0];
+        let cand_2 = &updated_race.candidates[1];
+        let cand_3 = &updated_race.candidates[2];
+        assert_eq!(cand_1.status, CandidateStatus::Failed);
+        assert_eq!(cand_2.status, CandidateStatus::Completed);
+        assert_eq!(cand_3.status, CandidateStatus::Completed);
+        assert_eq!(cand_2.metrics.diff.files_changed, 1);
+        assert_eq!(cand_3.metrics.diff.files_changed, 2);
+        assert!(cand_2.score.composite_score > cand_3.score.composite_score);
 
-        // Fail-closed: cannot promote CI-failed cand-1 when require_ci_pass == true.
+        // Fail-closed: cannot promote failed or unverified candidate when require_ci_pass == true.
         let mut gate = |_argv: &[&str]| Ok(());
         assert!(coordinator
             .promote_winner(&race.id, "cand-1", None, false, true, &mut gate)
             .is_err());
+        assert!(coordinator
+            .promote_winner(&race.id, "cand-2", None, false, true, &mut gate)
+            .is_err());
 
         // Promote cand-2!
         let report = coordinator
-            .promote_winner(&race.id, "cand-2", None, false, true, &mut gate)
+            .promote_winner(&race.id, "cand-2", None, false, false, &mut gate)
             .expect("promote cand-2");
         assert_eq!(report.winner_id, "cand-2");
         assert!(report.merge.merged);
