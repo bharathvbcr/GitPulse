@@ -28,14 +28,15 @@ describe("ProductTour scroll edge", () => {
     expect(source).toContain(">Open Privacy &amp; Permissions</button>");
   });
 
-  it("covers all 9 steps with interactive chapter pills", () => {
+  it("covers all 9 steps with interactive chapter pills and embeds the workspace mode picker", () => {
     expect(TOUR_STEPS).toHaveLength(9);
     for (const step of TOUR_STEPS) {
       expect(TOUR_CHAPTERS[step].title.length).toBeGreaterThan(0);
     }
     expect(source).toContain("tour.goTo(index)");
-    expect(source).toContain('aria-label={`Step ${index + 1} of ${TOUR_STEPS.length}: ${meta.title}`}');
+    expect(source).toContain('aria-label={`Step ${index + 1} of ${activeSteps.length}: ${meta.title}`}');
     expect(source).toContain('aria-current={index === $tour.step ? "step" : undefined}');
+    expect(source).toContain("loadWorkspacePresetPicker");
     expect(source).toContain("readSystemPermissions");
     expect(source).toContain("Open System Settings");
   });

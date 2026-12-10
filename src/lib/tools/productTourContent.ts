@@ -1,6 +1,6 @@
 import type { HostOS } from "../platform";
 import { platformChord, shortcutTextLabel } from "../ui/platformCopy";
-import { TOUR_STEPS, type TourStepId } from "./productTour";
+import { stepsForMode, TOUR_STEPS, type TourMode, type TourStepId } from "./productTour";
 
 export interface TourChapterMeta {
   readonly id: TourStepId;
@@ -10,53 +10,53 @@ export interface TourChapterMeta {
 }
 
 export const TOUR_CHAPTERS: Readonly<Record<TourStepId, TourChapterMeta>> = {
-  welcome: {
-    id: "welcome",
-    shortLabel: "Welcome",
-    title: "Your work, in one place",
-    eyebrow: "Welcome to Waylode",
+  mode: {
+    id: "mode",
+    shortLabel: "Choose mode",
+    title: "Choose how you work",
+    eyebrow: "Quickstart · Choose mode",
   },
   repository: {
     id: "repository",
-    shortLabel: "Repo",
+    shortLabel: "Open repository",
     title: "Start with a repository",
     eyebrow: "Step 2 · Repositories",
+  },
+  palette: {
+    id: "palette",
+    shortLabel: "Command palette",
+    title: "Command palette",
+    eyebrow: "Step 3 · Speed & Craft",
   },
   views: {
     id: "views",
     shortLabel: "Views",
     title: "Find your way around",
-    eyebrow: "Step 3 · Views & Lenses",
+    eyebrow: "Step 4 · Views & Lenses",
   },
   workspace: {
     id: "workspace",
     shortLabel: "Workspace",
     title: "Fleet, Agents, and the Dock",
-    eyebrow: "Step 4 · Workspace Surfaces",
+    eyebrow: "Step 5 · Workspace Surfaces",
   },
   tasks: {
     id: "tasks",
     shortLabel: "Tasks",
     title: "Turn an idea into a task",
-    eyebrow: "Step 5 · Shared Task Board",
+    eyebrow: "Step 6 · Shared Task Board",
   },
   "agents-setup": {
     id: "agents-setup",
     shortLabel: "Tools",
     title: "Connect agents and tools",
-    eyebrow: "Step 6 · Agents & Optional CLIs",
+    eyebrow: "Step 7 · Agents & Optional CLIs",
   },
   permissions: {
     id: "permissions",
     shortLabel: "Privacy",
     title: "Access, on your terms",
-    eyebrow: "Step 7 · Privacy & Permissions",
-  },
-  tips: {
-    id: "tips",
-    shortLabel: "Tips",
-    title: "Shortcuts and power tips",
-    eyebrow: "Step 8 · Speed & Craft",
+    eyebrow: "Step 8 · Privacy & Permissions",
   },
   ready: {
     id: "ready",
@@ -66,8 +66,9 @@ export const TOUR_CHAPTERS: Readonly<Record<TourStepId, TourChapterMeta>> = {
   },
 };
 
-export function getTourChapters(): readonly TourChapterMeta[] {
-  return TOUR_STEPS.map((id) => TOUR_CHAPTERS[id]);
+export function getTourChapters(mode: TourMode = "full"): readonly TourChapterMeta[] {
+  const steps = mode === "full" ? TOUR_STEPS : stepsForMode(mode);
+  return steps.map((id) => TOUR_CHAPTERS[id]);
 }
 
 export interface WelcomePillar {

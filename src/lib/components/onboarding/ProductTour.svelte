@@ -18,7 +18,8 @@
     Search,
   } from "@lucide/svelte";
   import { isTauri } from "../../platform";
-  import { productTour, TOUR_STEPS, type ProductTourStore } from "../../tools/productTour";
+  import { productTour, QUICKSTART_STEPS, stepsForMode, type ProductTourStore } from "../../tools/productTour";
+  import { PALETTE_COACH_MARK_ID } from "../../tools/onboardingCoordinator";
   import {
     cancelInstall,
     onboardingStore,
@@ -35,11 +36,11 @@
     TASKS_BOARD_COLUMNS,
     TASKS_QUICK_ADD_SAMPLE,
     TOUR_CHAPTERS,
-    WELCOME_PILLARS,
     workspaceSurfaces,
   } from "../../tools/productTourContent";
   import { observeTourTarget, type TourRect } from "../../tools/productTourTarget";
   import { hostPlatform } from "../../stores/platformStore";
+  import { interfaceStore } from "../../stores/interfaceStore";
   import { repositoryAccessGuidance, shortcutTextLabel } from "../../ui/platformCopy";
   import { fade } from "svelte/transition";
   import { backdropFadeOut } from "../../ui/transitions";
@@ -57,6 +58,8 @@
     SystemPermissionsSnapshot,
     SystemSettingsPane,
   } from "../../desktop/permissions";
+  import LazyMount from "../LazyMount.svelte";
+  import { loadWorkspacePresetPicker } from "../lazyLoaders";
   import Logo from "../Logo.svelte";
   import BrandMark from "../BrandMark.svelte";
 
@@ -125,6 +128,7 @@
   let notificationBadge = $state<PermissionBadge | null>(null);
   let wasSettingsOpen = false;
   let wasWizardOpen = false;
+  let prevRepositoryPath = untrack(() => repositoryPath);
   let toolsLoaded = $state(false);
 
   const toolStatus = onboardingStore.status;
@@ -150,40 +154,41 @@
       (!manviReady && ($toolStatus?.manvi?.install_ready ?? true)),
   );
 
-  const step = $derived(TOUR_STEPS[$tour.step] ?? "welcome");
+  const activeSteps = $derived(stepsForMode($tour.mode));
+  const isQuickstart = $derived($tour.mode === "quickstart");
+  const step = $derived(activeSteps[$tour.step] ?? activeSteps[0]);
   const chapter = $derived(TOUR_CHAPTERS[step]);
-  const live = $derived(step !== "welcome" && step !== "ready");
+  const isLastStep = $derived($tour.step === activeSteps.length - 1);
+  const live = $derived(step !== "mode" && step !== "ready");
+  const isFullAgentic = $derived($interfaceStore.activeProfileId === "full-agentic");
   const selector = $derived.by(() => {
     if (step === "views" && !repositoryVisible) return "[data-tour='unavailable']";
     if (step === "workspace") return agentsOpen && !fleetOpen ? "[data-tour='agents']" : "[data-tour='fleet']";
     if (step === "agents-setup") return "[data-tour='agents']";
     if (step === "permissions") return "[data-tour='settings']";
-    if (step === "tips") return "[data-tour='palette']";
+    if (step === "palette") return "[data-tour='palette']";
     return `[data-tour='${step}']`;
   });
   const achieved = $derived(
     step === "repository"
       ? !!repositoryPath
-      : step === "views"
-        ? !!repositoryPath && repositoryVisible
-        : step === "workspace"
-          ? fleetOpen || agentsOpen || terminalOpen
-          : step === "tasks"
-            ? tasksOpen
-            : step === "agents-setup"
-              ? agentsOpen || stackReady
-              : step === "permissions"
-                ? settingsVisited
-                : step === "tips" && tipsVisited,
+      : step === "palette"
+        ? tipsVisited
+        : step === "views"
+          ? !!repositoryPath && repositoryVisible
+          : step === "workspace"
+            ? fleetOpen || agentsOpen || terminalOpen
+            : step === "tasks"
+              ? tasksOpen
+              : step === "agents-setup"
+                ? agentsOpen || stackReady
+                : step === "permissions" && settingsVisited,
   );
   const activeViewMeta = $derived(VIEW_REGISTRY[activeView]);
   // Only what is turned on: the tour must not walk the reader into a view
   // that Settings → Features closed.
   const tourViews = $derived(
     enabledViews($featureStore.disabled).map((id) => VIEW_REGISTRY[id]),
-  );
-  const tourViewCount = $derived(
-    ["no", "one", "two", "three", "four", "five"][tourViews.length] ?? String(tourViews.length),
   );
   const activeViewSections = $derived.by(() => {
     const on = new Set(enabledSectionIds(activeView, $featureStore.disabled));
@@ -218,10 +223,22 @@
 
   onMount(() => tour.initialize());
   $effect(() => {
+    const repoJustOpened = !prevRepositoryPath && Boolean(repositoryPath);
+    prevRepositoryPath = repositoryPath;
+
     if (!$tour.open) {
       wasSettingsOpen = settingsOpen;
       return;
     }
+
+    if (isQuickstart && repoJustOpened && step !== "palette") {
+      const paletteIndex = QUICKSTART_STEPS.indexOf("palette");
+      if (paletteIndex >= 0) {
+        untrack(() => tour.goTo(paletteIndex));
+      }
+      return;
+    }
+
     if (step === "views" && repositoryPath && repositoryVisible) viewsVisited = true;
     if (fleetOpen || agentsOpen || terminalOpen) workspaceVisited = true;
     if (tasksOpen) tasksVisited = true;
@@ -325,10 +342,19 @@
 
   async function move(forward: boolean) {
     actionError = null;
+    if (forward && step === "palette") {
+      interfaceStore.dismissCoachMark(PALETTE_COACH_MARK_ID);
+    }
     if (forward) tour.next();
     else tour.back();
     await tick();
     heading?.focus();
+  }
+
+  function finishTour(): boolean {
+    if (!tour.finish()) return false;
+    interfaceStore.dismissCoachMark(PALETTE_COACH_MARK_ID);
+    return true;
   }
 
   async function jumpTo(index: number) {
@@ -339,7 +365,7 @@
   }
 
   async function openRepository(complete = false) {
-    if (busy || (complete && !tour.finish())) return;
+    if (busy || (complete && !finishTour())) return;
     busy = true;
     actionError = null;
     try {
@@ -433,7 +459,7 @@
       <header class="flex items-center justify-between gap-3 shrink-0">
         <span class="text-xs text-textMuted flex items-center gap-2">
           <Compass size={16} class="text-accent shrink-0" />
-          <span>Walkthrough · {$tour.step + 1} of {TOUR_STEPS.length}</span>
+          <span>{isQuickstart ? "Quickstart" : "Walkthrough"} · {$tour.step + 1} of {activeSteps.length}</span>
           <span class="text-faint hidden sm:inline">· {chapter.shortLabel}</span>
         </span>
         <button
@@ -446,8 +472,8 @@
         </button>
       </header>
 
-      <nav class="flex items-center gap-1.5 shrink-0" aria-label="Walkthrough steps">
-        {#each TOUR_STEPS as stepId, index (stepId)}
+      <nav class="flex items-center gap-1.5 shrink-0" aria-label={isQuickstart ? "Quickstart steps" : "Walkthrough steps"}>
+        {#each activeSteps as stepId, index (stepId)}
           {@const meta = TOUR_CHAPTERS[stepId]}
           <button
             type="button"
@@ -456,7 +482,7 @@
               : index < $tour.step
                 ? 'bg-accent/60 hover:bg-accent/80'
                 : 'bg-border hover:bg-textMuted/40'}"
-            aria-label={`Step ${index + 1} of ${TOUR_STEPS.length}: ${meta.title}`}
+            aria-label={`Step ${index + 1} of ${activeSteps.length}: ${meta.title}`}
             aria-current={index === $tour.step ? "step" : undefined}
             title={`${index + 1}. ${meta.shortLabel}`}
             onclick={() => void jumpTo(index)}
@@ -466,7 +492,7 @@
 
       <div class="space-y-3 text-sm text-textMuted leading-relaxed min-h-0 overflow-y-auto scroll-py-8" data-dialog-body use:scrollEdgeFade>
         <div class="flex items-center gap-2.5">
-          {#if step === "welcome"}
+          {#if step === "mode"}
             <Logo size={28} variant="badge" />
           {/if}
           <h1 id="product-tour-title" bind:this={heading} tabindex="-1" class="text-lg font-semibold text-textPrimary outline-none">
@@ -474,21 +500,13 @@
           </h1>
         </div>
 
-        {#if step === "welcome"}
+        {#if step === "mode"}
           <p>
-            Take a guided tour of Waylode. Open a repository, switch across its {tourViewCount} views, explore
-            Fleet and Agents, and review local-first permissions.
+            Pick a starting workspace mode. You can switch anytime in Settings.
           </p>
-          <div class="grid grid-cols-1 sm:grid-cols-2 gap-2">
-            {#each WELCOME_PILLARS as pillar (pillar.id)}
-              <div class="tour-tile">
-                <div class="text-xs font-semibold text-textPrimary">{pillar.title}</div>
-                <p class="text-xs text-textMuted mt-0.5 leading-snug">{pillar.detail}</p>
-              </div>
-            {/each}
-          </div>
+          <LazyMount load={loadWorkspacePresetPicker} name="the workspace preset picker" />
           <p class="text-xs">
-            Every step is optional. Replay anytime from {READY_REPLAY_PATH}.
+            One step at a time. Replay the full walkthrough anytime from Help.
           </p>
         {:else if step === "repository"}
           <p>
@@ -805,33 +823,71 @@
               Explore Settings, then close it to return to this step. The tour does not change permissions or credentials.
             </p>
           {/if}
-        {:else if step === "tips"}
-          <p>
-            Speed through repositories, code lenses, recovery points, and visual presets with a few core shortcuts.
-          </p>
-          <div class="space-y-2">
-            {#each tipCards as tip (tip.id)}
-              <div class="tour-tile">
-                <div class="flex items-center justify-between gap-2">
-                  <span class="text-xs font-semibold text-textPrimary">{tip.title}</span>
-                  <kbd class="gp-keycap">{tip.keys}</kbd>
-                </div>
-                <p class="text-xs text-textMuted mt-0.5 leading-snug">{tip.detail}</p>
+        {:else if step === "palette"}
+          {#if isQuickstart}
+            <p>
+              Press <kbd class="gp-keycap">{shortcutTextLabel("⌘K", $hostPlatform.os)}</kbd> anytime to search files,
+              switch branches, run Git commands, or jump to commits.
+            </p>
+            <div class="tour-tile">
+              <div class="flex items-center justify-between gap-2">
+                <span class="text-xs font-semibold text-textPrimary">Command Palette (8 modes)</span>
+                <kbd class="gp-keycap">{shortcutTextLabel("⌘K", $hostPlatform.os)}</kbd>
               </div>
-            {/each}
-          </div>
-          <div class="flex flex-wrap gap-2">
-            {#if onPalette}
-              <button type="button" class="gp-btn" onclick={openPaletteAction}>
-                <Search size={14} /> Open Command Palette
-              </button>
+              <p class="text-xs text-textMuted mt-0.5 leading-snug">
+                Switch prefixes: &gt; commands, / files, % repositories, # commits, @ branches, : symbols, :: workspace, ? help.
+              </p>
+            </div>
+            <div class="flex flex-wrap gap-2">
+              {#if onPalette}
+                <button type="button" class="gp-btn" onclick={openPaletteAction}>
+                  <Search size={14} /> Open Command Palette
+                </button>
+              {/if}
+              {#if onShortcuts}
+                <button type="button" class="gp-btn" onclick={openShortcutsAction}>
+                  <Keyboard size={14} /> Keyboard Shortcuts
+                </button>
+              {/if}
+            </div>
+            {#if isFullAgentic}
+              <div class="tour-tile flex items-center justify-between gap-3" data-testid="quickstart-optional-tools">
+                <div class="text-xs text-textMuted leading-snug">
+                  <span class="font-semibold text-textPrimary">Optional code map &amp; agent checks</span> — Set up optional tools when you’re ready.
+                </div>
+                <button type="button" class="gp-btn shrink-0" onclick={() => void leaveForTools()}>
+                  Set up tools
+                </button>
+              </div>
             {/if}
-            {#if onShortcuts}
-              <button type="button" class="gp-btn" onclick={openShortcutsAction}>
-                <Keyboard size={14} /> Keyboard Shortcuts
-              </button>
-            {/if}
-          </div>
+          {:else}
+            <p>
+              Speed through repositories, code lenses, recovery points, and visual presets with a few core shortcuts.
+            </p>
+            <div class="space-y-2">
+              {#each tipCards as tip (tip.id)}
+                <div class="tour-tile">
+                  <div class="flex items-center justify-between gap-2">
+                    <span class="text-xs font-semibold text-textPrimary">{tip.title}</span>
+                    <kbd class="gp-keycap">{tip.keys}</kbd>
+                  </div>
+                  <p class="text-xs text-textMuted mt-0.5 leading-snug">{tip.detail}</p>
+                </div>
+              {/each}
+            </div>
+            <div class="flex flex-wrap gap-2">
+              {#if onPalette}
+                <button type="button" class="gp-btn" onclick={openPaletteAction}>
+                  <Search size={14} /> Open Command Palette
+                </button>
+              {/if}
+              {#if onShortcuts}
+                <button type="button" class="gp-btn" onclick={openShortcutsAction}>
+                  <Keyboard size={14} /> Keyboard Shortcuts
+                </button>
+              {/if}
+            </div>
+          {/if}
         {:else}
           <p>
             You’ve reached the end of the walkthrough. Keep exploring, or replay it any time from {READY_REPLAY_PATH}.
@@ -885,12 +941,14 @@
       <footer class="flex items-center justify-between gap-3 pt-3 shrink-0">
         <button type="button" class="gp-btn" onclick={() => tour.dismiss()}>Later</button>
         <div class="flex gap-2">
-          <button type="button" class="gp-btn" disabled={$tour.step === 0} onclick={() => move(false)}>Back</button>
-          {#if step === "ready"}
-            <button type="button" class="gp-btn-primary" onclick={() => tour.finish()}>Finish</button>
+          {#if !(isQuickstart && $tour.step === 0)}
+            <button type="button" class="gp-btn" disabled={$tour.step === 0} onclick={() => move(false)}>Back</button>
+          {/if}
+          {#if isLastStep}
+            <button type="button" class="gp-btn-primary" onclick={() => finishTour()}>Finish</button>
           {:else}
             <button type="button" class="gp-btn-primary" onclick={() => move(true)}>
-              {step === "welcome" ? "Start tour" : achieved ? "Continue" : "Skip step"} <ArrowRight size={14} />
+              {step === "mode" || achieved ? "Continue" : "Skip step"} <ArrowRight size={14} />
             </button>
           {/if}
         </div>

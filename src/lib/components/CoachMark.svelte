@@ -5,6 +5,7 @@
   import { backdropFadeOut, cardScale } from "../ui/transitions";
   import { hostPlatform } from "../stores/platformStore";
   import { shortcutTextLabel } from "../ui/platformCopy";
+  import { canShowCoachMark, onboardingCoordinator } from "../tools/onboardingCoordinator";
   // Floats over the shell: it is mounted after the status bar in the shell
   // column, so in flow it would push that bar up while it shows.
   import { LAYERS } from "../ui/layers";
@@ -30,14 +31,16 @@
   const shownShortcut = $derived(shortcut ? shortcutTextLabel(shortcut, $hostPlatform.os) : shortcut);
   const shownDescription = $derived(shortcutTextLabel(description, $hostPlatform.os));
 
-  let isSeen = $derived(Boolean($interfaceStore.seenCoachMarks?.[id]));
+  let visible = $derived(
+    canShowCoachMark($onboardingCoordinator.activeSlot, $interfaceStore.seenCoachMarks, id),
+  );
 
   function dismiss() {
     interfaceStore.dismissCoachMark(id);
   }
 </script>
 
-{#if !isSeen}
+{#if visible}
   <div
     class="gp-pop gp-card fixed rounded-2xl p-3 border border-accent/35 bg-surface shadow-float max-w-xs select-none {extraClass}"
     style="z-index: {LAYERS.TOUR}"
