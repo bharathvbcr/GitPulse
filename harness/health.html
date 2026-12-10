@@ -702,8 +702,18 @@
             ipcLog, aiCalls, runs, knobs, tick, healthReport, secretsReport, remount, detach, attach, setAutoScanSettleMsForTest, AUTO_SCAN_SETTLE_MS,
             setMode: next => { mode = next; }, setGithub: next => { githubMode = next; },
           });
+          const HostPanel = (await import("../src/lib/components/HostPanel.svelte")).default;
+          await detach();
+          panel = mount(HostPanel, { target: root });
+          await tick();
+          const hostSection = id => root.querySelector(`[data-host-section="${id}"]`);
+          const remountHost = async () => {
+            await detach();
+            panel = mount(HostPanel, { target: root });
+            await tick();
+          };
           const { runHostLoadChecks } = await import("./healthChecks.js");
-          await runHostLoadChecks({ check, root, section, has, flat, wait, until, tick, knobs, remount });
+          await runHostLoadChecks({ check, root, section: hostSection, has, flat, wait, until, tick, knobs, remount: remountHost });
           check("no unhandled runtime errors", () => errors.length === 0);
           checksButton.textContent = `${results.length}/${results.length} health checks passed`;
         } catch (error) {

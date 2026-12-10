@@ -131,6 +131,7 @@ pub const SECTION_MENUS: &[SectionMenu] = &[
             ("section:insights:coverage", "Coverage"),
             ("section:insights:health", "Health"),
             ("section:insights:storage", "Storage"),
+            ("section:insights:host", "Host"),
         ],
     },
 ];
