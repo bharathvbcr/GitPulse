@@ -33,5 +33,5 @@
     "defaultPrompt": "Inspect this repository with Waylode before making changes."
   },
   "mcpServers": "./.mcp.json",
-  "hooks": "./hooks/hooks.json"
+  "hooks": "./hooks/codex-hooks.json"
 }

@@ -1196,6 +1196,12 @@ mod tests {
             hooks_json["waylode"]["PostToolUse"][0]["hooks"][0]["command"]
                 .as_str()
                 .unwrap()
+                .contains(&format!("{hook_in_cmd}{quote_end} --host=agy record-claim"))
+        );
+        assert!(
+            hooks_json["waylode"]["PostToolUse"][0]["hooks"][1]["command"]
+                .as_str()
+                .unwrap()
                 .contains(&format!(
                     "{hook_in_cmd}{quote_end} --host=agy notify tool_finished"
                 ))
@@ -1428,6 +1434,10 @@ mod tests {
                 (
                     "PostToolUse".into(),
                     "waylode-hook --host=agy notify tool_finished".into()
+                ),
+                (
+                    "PostToolUse".into(),
+                    "waylode-hook --host=agy record-claim".into()
                 ),
                 (
                     "PreInvocation".into(),

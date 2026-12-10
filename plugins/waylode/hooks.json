@@ -18,6 +18,11 @@
         "hooks": [
           {
             "type": "command",
+            "command": "waylode-hook --host=agy record-claim",
+            "timeout": 5
+          },
+          {
+            "type": "command",
             "command": "waylode-hook --host=agy notify tool_finished",
             "timeout": 5
           }
