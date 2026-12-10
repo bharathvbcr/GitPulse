@@ -1,5 +1,6 @@
 import { describe, expect, it } from "vitest";
 import {
+  buildDockAgentTree,
   collectDockAttentionAndDone,
   dockRowSecondary,
   filterDockAgents,
@@ -9,12 +10,15 @@ import {
   isDockAgentRunning,
   isolationReducedBadge,
   ISOLATION_REDUCED_LABEL,
+  ledgerEventToCommandEntry,
+  mergeCommandEntries,
   NOT_LOCAL_AGENT_SUFFIX,
   oscAttentionLabel,
   NO_GATE_LABEL,
   oscStatusBadge,
   sessionGatePosture,
   sortDockTriageRows,
+  supervisionEventToCommandEntry,
   type DockAgentRow,
 } from "./dockAgents";
 import { SESSION_TYPES } from "./tabs";
@@ -320,5 +324,123 @@ describe("isolation reduced badge (O1)", () => {
     expect(isolationReducedBadge(undefined)).toBeNull();
     expect(isolationReducedBadge(null)).toBeNull();
     expect(isolationReducedBadge({ ...asked, degraded_reason: "  " })).toBeNull();
+  });
+});
+
+describe("hierarchical agent tree and command history", () => {
+  it("nests child shells under their parentSessionId, preserves orphans at root, and guards cycles", () => {
+    const parent: DockAgentRow = { ...baseHere, id: "tab-p", backendSessionId: "sess-parent", title: "Parent Claude" };
+    const child: DockAgentRow = {
+      ...baseHere,
+      id: "tab-c",
+      launcher: "shell",
+      backendSessionId: "sess-child",
+      parentSessionId: "sess-parent",
+      childAlias: "worker",
+      title: "Build shell",
+    };
+    const grandchild: DockAgentRow = {
+      ...baseHere,
+      id: "tab-gc",
+      launcher: "shell",
+      backendSessionId: "sess-gc",
+      parentSessionId: "sess-child",
+      title: "Nested shell",
+    };
+    const orphan: DockAgentRow = {
+      ...baseHere,
+      id: "tab-o",
+      launcher: "shell",
+      backendSessionId: "sess-orphan",
+      parentSessionId: "sess-missing",
+      title: "Headless completed shell",
+    };
+
+    const tree = buildDockAgentTree([
+      { row: parent, isHere: true },
+      { row: child, isHere: true },
+      { row: grandchild, isHere: true },
+      { row: orphan, isHere: true },
+    ]);
+    expect(tree.map((n) => n.item.row.id)).toEqual(["tab-p", "tab-o"]);
+    expect(tree[0]?.depth).toBe(0);
+    expect(tree[0]?.children.map((c) => [c.item.row.id, c.depth])).toEqual([["tab-c", 1]]);
+    expect(tree[0]?.children[0]?.children.map((c) => [c.item.row.id, c.depth])).toEqual([["tab-gc", 2]]);
+
+    // Cycle guard: two nodes referencing each other must not loop.
+    const a: DockAgentRow = { ...baseHere, id: "a", backendSessionId: "a", parentSessionId: "b" };
+    const b: DockAgentRow = { ...baseHere, id: "b", backendSessionId: "b", parentSessionId: "a" };
+    const cyclic = buildDockAgentTree([{ row: a, isHere: true }, { row: b, isHere: true }]);
+    expect(cyclic).toHaveLength(1);
+    expect(cyclic[0]?.children).toHaveLength(1);
+  });
+
+  it("converts supervision and ledger events into command entries and merges in-flight results", () => {
+    const started = supervisionEventToCommandEntry({
+      seq: 1,
+      ts_ms: 1000,
+      kind: "command",
+      repo_path: "/repo",
+      parent_session_id: "p1",
+      child_session_id: "c1",
+      launcher: "shell",
+      command: "npm test",
+      gate_verdict: { decision: "allow", checked: true },
+      outcome: "ok",
+    });
+    expect(started?.running).toBe(true);
+
+    const finished = supervisionEventToCommandEntry({
+      seq: 2,
+      ts_ms: 1500,
+      kind: "command_result",
+      repo_path: "/repo",
+      parent_session_id: "p1",
+      child_session_id: "c1",
+      launcher: "shell",
+      command: "npm test",
+      gate_verdict: { decision: "allow", checked: true },
+      duration_ms: 500,
+      exit_code: 0,
+      outcome: "ok",
+    });
+    const merged = mergeCommandEntries(started ? [started] : [], finished ? [finished] : []);
+    expect(merged).toHaveLength(1);
+    expect(merged[0]).toMatchObject({ command: "npm test", running: false, exitCode: 0, durationMs: 500 });
+
+    const fromLedger = ledgerEventToCommandEntry({
+      id: 42,
+      ulid: "01ABC",
+      ts_ms: 1500,
+      repo_path: "/repo",
+      actor_kind: "agent",
+      actor_id: "c1",
+      session_id: "c1",
+      run_id: null,
+      task_id: null,
+      action: "session.command",
+      target: "c1",
+      summary: "npm test",
+      outcome: "ok",
+      duration_ms: 500,
+      detail_json: JSON.stringify({
+        command: "npm test",
+        exit_code: 0,
+        gate_verdict: { decision: "allow", checked: true },
+      }),
+    });
+    expect(fromLedger).not.toBeNull();
+    // Deduplicates ledger row against already-merged broker entry.
+    const deduped = mergeCommandEntries(merged, fromLedger ? [fromLedger] : []);
+    expect(deduped).toHaveLength(1);
+
+    // Search matches currentCommand and recentCommands text.
+    const rowWithCmd: DockAgentRow = {
+      ...baseHere,
+      currentCommand: "cargo clippy --all",
+      recentCommands: deduped,
+    };
+    expect(filterDockAgents([rowWithCmd], "clippy")).toHaveLength(1);
+    expect(filterDockAgents([rowWithCmd], "npm test")).toHaveLength(1);
   });
 });

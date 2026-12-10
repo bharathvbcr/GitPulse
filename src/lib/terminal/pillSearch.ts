@@ -17,7 +17,7 @@ import {
 } from "./tabSearch";
 import {
   cleanTabName,
-  isHandoffCapableLauncher,
+  isSupervisedAgentSession,
   offeredSessionKind,
   sessionTypesFor,
   type SessionKind,
@@ -112,7 +112,7 @@ export function pillFilterCounts(sessions: readonly PillSessionView[]): PillFilt
   let attention = 0;
   let current = 0;
   for (const session of safe) {
-    if (isHandoffCapableLauncher(session.launcherKind)) agents += 1;
+    if (isSupervisedAgentSession(session.launcherKind, session.parentSessionId)) agents += 1;
     if (session.attention) attention += 1;
     if (session.isCurrentRepo) current += 1;
   }
@@ -130,7 +130,9 @@ export function filterPillSessions(
   const safe = Array.isArray(sessions) ? sessions : [];
   switch (filter) {
     case "agents":
-      return safe.filter((session) => isHandoffCapableLauncher(session.launcherKind));
+      return safe.filter((session) =>
+        isSupervisedAgentSession(session.launcherKind, session.parentSessionId),
+      );
     case "attention":
       return safe.filter((session) => Boolean(session.attention));
     case "current":

@@ -392,6 +392,8 @@ struct Host {
     /// Set by the signal hook before it stops every session, so their exits
     /// say the system stopped them ([`HOST_SIGNALLED`]).
     signalled: Arc<AtomicBool>,
+    /// Bounded per-session replay buffer for headless and recent supervision events.
+    supervision_replay: Arc<crate::terminal::supervision::SupervisionReplayBuffer>,
 }
 
 impl Host {
@@ -522,6 +524,12 @@ impl Host {
                 json(())
             }
             Request::OrchestrationSnapshot => json(engine::hosted_session_snapshot(&self.engine)),
+            Request::RecordSupervisionEvent { event } => {
+                json(self.supervision_replay.push(event))
+            }
+            Request::SupervisionReplay { after_seq } => {
+                json(self.supervision_replay.snapshot_after(after_seq))
+            }
             Request::Wakeups { session } => json(engine::reader_wakeups(&self.engine, &session)),
             Request::Size { session } => json(engine::pty_size(&self.engine, &session)?),
             Request::Hold { session } => {
@@ -697,6 +705,8 @@ fn operation_label(request: &Request) -> &'static str {
         Request::Telemetry { .. } => "host_telemetry",
         Request::SetAgentMeta { .. } => "host_agent_meta",
         Request::OrchestrationSnapshot => "host_orchestration_snapshot",
+        Request::RecordSupervisionEvent { .. } => "host_record_supervision_event",
+        Request::SupervisionReplay { .. } => "host_supervision_replay",
         Request::List => "host_list",
         _ => "host_control",
     }
@@ -929,6 +939,7 @@ fn serve_with(config: ServeConfig, engine: Engine, install_shutdown_hook: bool) 
         retire: AtomicBool::new(false),
         wake,
         signalled: Arc::new(AtomicBool::new(false)),
+        supervision_replay: Arc::default(),
     });
     if install_shutdown_hook {
         let host = host.clone();

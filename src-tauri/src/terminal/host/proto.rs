@@ -11,8 +11,8 @@
 //! find out that a host speaks another version, and to ask an idle one to go.
 
 use super::super::{
-    AgentSessionMeta, SpawnRequest, TerminalContext, TerminalExitPayload, TerminalListing,
-    TerminalLossPayload, TerminalSpawned,
+    supervision::SupervisionEvent, AgentSessionMeta, SpawnRequest, TerminalContext,
+    TerminalExitPayload, TerminalListing, TerminalLossPayload, TerminalSpawned,
 };
 use serde::{Deserialize, Serialize};
 use std::io::{self, Read, Write};
@@ -25,7 +25,9 @@ use std::io::{self, Read, Write};
 /// so its sessions cannot say "waiting on you": it is another protocol's host.
 /// 6 added `SpawnRequest.isolation` (`Option<IsolationSpawnSpec>`) for runtime
 /// isolation postures (`Native` / `Contained` / `Container`).
-pub const PROTOCOL: u32 = 6;
+/// 7 added `Request::RecordSupervisionEvent` and `Request::SupervisionReplay`
+/// for the host-side bounded supervision replay buffer.
+pub const PROTOCOL: u32 = 7;
 
 /// Longest JSON header accepted. A spawn request (argv and environment are
 /// bounded at 128 KiB each by `validate_pty_options`) is the largest a caller
@@ -157,6 +159,16 @@ pub enum Request {
     /// Returns orchestration lineage, session token hashes (RAM-only), telemetry,
     /// and `AgentSessionMeta` for live sessions held by `gitpulse-ptyd`.
     OrchestrationSnapshot,
+    /// Stores a redacted [`SupervisionEvent`] in the host's bounded per-session
+    /// replay buffer so a desktop window connecting after headless MCP runs can
+    /// hydrate active and recently completed child sessions.
+    RecordSupervisionEvent {
+        event: SupervisionEvent,
+    },
+    /// Returns buffered [`SupervisionEvent`]s with `seq > after_seq`, ordered by `seq`.
+    SupervisionReplay {
+        after_seq: u64,
+    },
 }
 
 /// A request with the id its reply will carry.

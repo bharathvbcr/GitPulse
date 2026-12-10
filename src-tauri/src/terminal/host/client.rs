@@ -544,6 +544,8 @@ struct Inner {
     /// Shared `SessionStart` metadata map so adopted sessions keep their
     /// `conversation_id` and `artifact_dir` across GUI restarts.
     agent_meta: Arc<Mutex<HashMap<String, crate::terminal::AgentSessionMeta>>>,
+    /// Shared bounded supervision replay buffer hydrated from the host on connect.
+    supervision_replay: Arc<crate::terminal::supervision::SupervisionReplayBuffer>,
     /// Run once by `adopt`, between its scan of `proxies` and its read of
     /// `vouched.late`, so a test can confirm a spawn exactly there.
     #[cfg(test)]
@@ -575,13 +577,14 @@ impl HostClient {
     }
 
     pub fn new(config: HostConfig) -> Self {
-        Self::with_shared_state(config, Arc::default(), Arc::default())
+        Self::with_shared_state(config, Arc::default(), Arc::default(), Arc::default())
     }
 
     pub(crate) fn with_shared_state(
         config: HostConfig,
         orchestration: Arc<crate::terminal::orchestrate::OrchestrationRegistry>,
         agent_meta: Arc<Mutex<HashMap<String, crate::terminal::AgentSessionMeta>>>,
+        supervision_replay: Arc<crate::terminal::supervision::SupervisionReplayBuffer>,
     ) -> Self {
         Self {
             inner: Arc::new(Inner {
@@ -606,6 +609,7 @@ impl HostClient {
                 starter: None,
                 orchestration,
                 agent_meta,
+                supervision_replay,
                 #[cfg(test)]
                 adopt_seam: Mutex::default(),
             }),
@@ -618,6 +622,7 @@ impl HostClient {
         reason: String,
         orchestration: Arc<crate::terminal::orchestrate::OrchestrationRegistry>,
         agent_meta: Arc<Mutex<HashMap<String, crate::terminal::AgentSessionMeta>>>,
+        supervision_replay: Arc<crate::terminal::supervision::SupervisionReplayBuffer>,
     ) -> Self {
         Self {
             inner: Arc::new(Inner {
@@ -647,6 +652,7 @@ impl HostClient {
                 starter: None,
                 orchestration,
                 agent_meta,
+                supervision_replay,
                 #[cfg(test)]
                 adopt_seam: Mutex::default(),
             }),
@@ -660,6 +666,7 @@ impl HostClient {
         config: HostConfig,
         orchestration: Arc<crate::terminal::orchestrate::OrchestrationRegistry>,
         agent_meta: Arc<Mutex<HashMap<String, crate::terminal::AgentSessionMeta>>>,
+        supervision_replay: Arc<crate::terminal::supervision::SupervisionReplayBuffer>,
         starter: impl Fn(&HostConfig) -> Result<(), String> + Send + Sync + 'static,
     ) -> Self {
         Self {
@@ -684,6 +691,7 @@ impl HostClient {
                 starter: Some(Arc::new(starter)),
                 orchestration,
                 agent_meta,
+                supervision_replay,
                 adopt_seam: Mutex::default(),
             }),
         }
@@ -1161,6 +1169,38 @@ impl HostClient {
                 None,
             );
         }
+    }
+
+    /// Best-effort mirror of a redacted supervision event into the terminal
+    /// host's bounded replay buffer so a desktop window connecting after
+    /// headless MCP orchestration can hydrate missed child activity.
+    pub fn record_supervision_event(
+        &self,
+        event: crate::terminal::supervision::SupervisionEvent,
+    ) {
+        if let Some(conn) = self.inner.current() {
+            let _ = conn.send(Request::RecordSupervisionEvent { event }, &[], None);
+        }
+    }
+
+    /// Fetches buffered supervision events with `seq > after_seq` from the
+    /// terminal host and merges them into the local replay buffer.
+    pub fn fetch_supervision_replay(
+        &self,
+        after_seq: u64,
+    ) -> Result<Vec<crate::terminal::supervision::SupervisionEvent>, String> {
+        let Some(conn) = self.inner.current() else {
+            return Ok(self.inner.supervision_replay.snapshot_after(after_seq));
+        };
+        let value = conn.call(
+            Request::SupervisionReplay { after_seq },
+            &[],
+            CALL_DEADLINE,
+        )?;
+        let remote: Vec<crate::terminal::supervision::SupervisionEvent> =
+            serde_json::from_value(value).map_err(|e| e.to_string())?;
+        self.inner.supervision_replay.merge_remote(remote);
+        Ok(self.inner.supervision_replay.snapshot_after(after_seq))
     }
 
     pub fn detach(&self, session: &str) -> Result<bool, String> {
@@ -1798,6 +1838,17 @@ impl Inner {
                         self.orchestration.adopt_hosted_sessions(&snapshots);
                     }
                 }
+            }
+        }
+        if let Ok(value) = conn.call(
+            Request::SupervisionReplay { after_seq: 0 },
+            &[],
+            CALL_DEADLINE,
+        ) {
+            if let Ok(replayed) =
+                serde_json::from_value::<Vec<crate::terminal::supervision::SupervisionEvent>>(value)
+            {
+                self.supervision_replay.merge_remote(replayed);
             }
         }
         let receipts: Result<Vec<WireEnded>, String> = conn

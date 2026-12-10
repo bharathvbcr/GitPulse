@@ -19,10 +19,13 @@
 
 use crate::engine::git_cli::{sandbox_join_canonical, validate_repo};
 use crate::terminal::screen_feed::{Batch, Lag, ScreenFeed};
+use crate::terminal::supervision::{
+    CommandAuditContext, SupervisionEvent, SupervisionGateVerdict, SUPERVISION_EVENT,
+};
 use crate::terminal::{
     bounded_pty_size, clock_ms, detach_session, foreground_fast, is_interactive_shell_or_editor,
-    is_session_id, spawn_at_with_isolation, write_input, write_input_with_origin, InputOrigin,
-    OutputSink, Place, SessionEvents, SharedSessionTelemetry, TerminalSessions,
+    is_session_id, spawn_at_with_isolation, InputOrigin, OutputSink, Place, SessionEvents,
+    SharedSessionTelemetry, TerminalSessions,
 };
 use crate::terminal::{KillOrigin, KillOutcome};
 #[cfg(unix)]
@@ -372,6 +375,7 @@ pub trait OrchestrateUiSink: Send + Sync {
     fn child_closed(&self, payload: TerminalChildClosedPayload);
     fn open_file_requested(&self, payload: TerminalOpenFileRequestPayload);
     fn session_events(&self, state: &TerminalSessions) -> std::sync::Arc<dyn SessionEvents>;
+    fn supervision_event(&self, _event: SupervisionEvent) {}
 }
 
 /// Production UI sink backed by a Tauri `AppHandle`.
@@ -419,33 +423,74 @@ impl<R: tauri::Runtime> OrchestrateUiSink for AppOrchestrateUiSink<R> {
             state.session_ledger.clone(),
         ))
     }
+
+    fn supervision_event(&self, event: SupervisionEvent) {
+        if let Err(error) =
+            crate::desktop::deliver_to_main(&self.app, SUPERVISION_EVENT, event, false)
+        {
+            log::warn!(target: "terminal", "could not announce terminal supervision event: {error}");
+        }
+    }
 }
 
 /// Headless [`OrchestrateUiSink`] used when MCP calls `orchestrate` without a
 /// running desktop GUI (backed directly by `waylode-ptyd`).
-#[cfg(all(target_os = "macos", not(test)))]
-pub(crate) struct HeadlessOrchestrateUiSink;
-
-#[cfg(all(target_os = "macos", not(test)))]
-struct HeadlessSessionEvents {
-    orchestration: Arc<OrchestrationRegistry>,
-    session_ledger: Arc<crate::terminal::session_ledger::SessionLedger>,
+///
+/// Instead of dropping child lifecycle notifications, records structured
+/// supervision events into the terminal host's bounded replay buffer so a
+/// desktop window connecting later hydrates active and recently completed
+/// child shells without gaps.
+#[cfg(unix)]
+pub(crate) struct HeadlessOrchestrateUiSink {
+    state: TerminalSessions,
 }
 
-#[cfg(all(target_os = "macos", not(test)))]
+#[cfg(unix)]
+impl HeadlessOrchestrateUiSink {
+    pub(crate) fn new(state: TerminalSessions) -> Self {
+        Self { state }
+    }
+}
+
+#[cfg(unix)]
+struct HeadlessSessionEvents {
+    state: TerminalSessions,
+}
+
+#[cfg(unix)]
 impl SessionEvents for HeadlessSessionEvents {
     fn loss(&self, _payload: crate::terminal::TerminalLossPayload) {}
 
     fn notice(&self, notice: crate::alerts::Notice) {
-        self.orchestration.note_hook_lifecycle(&notice);
+        self.state.orchestration.note_hook_lifecycle(&notice);
     }
 
     fn scan_drops(&self, _dropped: u64) {}
 
     fn exit(&self, ended: crate::terminal::SessionEnded) {
-        self.orchestration
+        let audit_info = self
+            .state
+            .orchestration
+            .take_child_exit_audit(&ended.payload.id);
+        self.state
+            .orchestration
             .mark_ended(&ended.payload.id, ended.payload.exit_code);
-        let _ = self.session_ledger.record_exit(
+        if let Some(info) = audit_info {
+            self.state.audit_broker.record_exit(
+                &self.state,
+                None,
+                info.repo_path,
+                info.parent_session_id,
+                ended.payload.id.clone(),
+                info.launcher,
+                info.title,
+                info.child_alias,
+                Some(info.cwd),
+                ended.payload.exit_code,
+                Some(info.duration_ms),
+            );
+        }
+        let _ = self.state.session_ledger.record_exit(
             &ended.payload.id,
             crate::terminal::session_ledger::ExitFacts {
                 ended_by_gitpulse: ended.ended_by_gitpulse,
@@ -458,19 +503,31 @@ impl SessionEvents for HeadlessSessionEvents {
     }
 }
 
-#[cfg(all(target_os = "macos", not(test)))]
+#[cfg(unix)]
 impl OrchestrateUiSink for HeadlessOrchestrateUiSink {
-    fn child_spawned(&self, _payload: TerminalChildSpawnedPayload) {}
+    fn child_spawned(&self, _payload: TerminalChildSpawnedPayload) {
+        // Structured `SupervisionEventKind::Spawn` is already recorded into the
+        // terminal host replay buffer via `OrchestrationAuditBroker::record_spawn`.
+    }
 
-    fn child_closed(&self, _payload: TerminalChildClosedPayload) {}
+    fn child_closed(&self, _payload: TerminalChildClosedPayload) {
+        // Structured `SupervisionEventKind::Close` is already recorded into the
+        // terminal host replay buffer via `OrchestrationAuditBroker::record_close`.
+    }
 
     fn open_file_requested(&self, _payload: TerminalOpenFileRequestPayload) {}
 
     fn session_events(&self, state: &TerminalSessions) -> std::sync::Arc<dyn SessionEvents> {
         Arc::new(HeadlessSessionEvents {
-            orchestration: state.orchestration.clone(),
-            session_ledger: state.session_ledger.clone(),
+            state: state.clone(),
         })
+    }
+
+    fn supervision_event(&self, event: SupervisionEvent) {
+        // Ensure events emitted directly to the headless sink are mirrored to
+        // the terminal host replay buffer even if a caller constructed one
+        // outside the broker.
+        let _ = self.state.record_supervision_event(event);
     }
 }
 
@@ -925,6 +982,8 @@ struct OrchestratedRecord {
     split_grid_unseen: Vec<SplitGridUnseen>,
     ended: bool,
     exit_code: Option<i32>,
+    started_at_ms: u64,
+    exit_audited: bool,
     observed_bytes: u64,
     baseline_event_seq: u64,
     parser: Option<vt100::Parser>,
@@ -969,6 +1028,19 @@ fn apply_scanner_telemetry(
     if notify {
         cvar.notify_all();
     }
+}
+
+/// One-shot metadata claimed when an orchestrated child session exits so
+/// `OrchestrationAuditBroker::record_exit` logs `session.exit` exactly once.
+#[derive(Debug, Clone)]
+pub(crate) struct ChildExitAuditInfo {
+    pub repo_path: String,
+    pub parent_session_id: String,
+    pub launcher: String,
+    pub title: Option<String>,
+    pub child_alias: Option<String>,
+    pub cwd: String,
+    pub duration_ms: i64,
 }
 
 #[derive(Default)]
@@ -1266,6 +1338,8 @@ impl OrchestrationRegistry {
                 split_grid_unseen: Vec::new(),
                 ended: false,
                 exit_code: None,
+                started_at_ms: clock_ms(),
+                exit_audited: false,
                 observed_bytes: 0,
                 baseline_event_seq: 0,
                 parser,
@@ -1447,6 +1521,8 @@ impl OrchestrationRegistry {
                     split_grid_unseen: Vec::new(),
                     ended: snap.telemetry.ended,
                     exit_code: snap.telemetry.last_exit_code,
+                    started_at_ms: clock_ms(),
+                    exit_audited: snap.telemetry.ended,
                     observed_bytes: 0,
                     baseline_event_seq: snap.telemetry.event_seq,
                     parser: track_screen.then(|| {
@@ -1621,6 +1697,28 @@ impl OrchestrationRegistry {
         if let Some(record) = self.lock().sessions.get_mut(session_id) {
             record.split_grid_unseen.retain(|unseen| unseen.seq != seq);
         }
+    }
+
+    /// Claims one-shot exit audit metadata for an orchestrated child session so
+    /// `session.exit` is recorded at most once with an accurate `duration_ms`.
+    pub(crate) fn take_child_exit_audit(&self, session_id: &str) -> Option<ChildExitAuditInfo> {
+        let mut inner = self.lock();
+        let rec = inner.sessions.get_mut(session_id)?;
+        let parent_session_id = rec.parent_session_id.clone()?;
+        if rec.exit_audited {
+            return None;
+        }
+        rec.exit_audited = true;
+        let duration_ms = i64::try_from(clock_ms().saturating_sub(rec.started_at_ms)).unwrap_or(i64::MAX);
+        Some(ChildExitAuditInfo {
+            repo_path: rec.repo_path.clone(),
+            parent_session_id,
+            launcher: rec.launcher.clone(),
+            title: rec.title.clone(),
+            child_alias: rec.name.clone(),
+            cwd: rec.cwd.clone(),
+            duration_ms,
+        })
     }
 
     /// Revokes `session_id`'s caller token immediately on exit. Non-child
@@ -4111,7 +4209,29 @@ fn spawn_child_internal(
         }
         if let Some(cmd) = params.command {
             validate_child_input_bytes(&cmd)?;
-            let (checked, notice) = gate_lines(&resolved_cwd_str, &cmd)?;
+            let (checked, notice) = match gate_lines(&resolved_cwd_str, &cmd) {
+                Ok(gated) => gated,
+                Err(reason) => {
+                    let denied_ctx = CommandAuditContext {
+                        repo_path: canonical_repo.to_owned(),
+                        parent_session_id: caller.parent_key().to_owned(),
+                        child_session_id: "pending-spawn".to_owned(),
+                        launcher: launcher.clone(),
+                        title: params.title.clone(),
+                        child_alias: clean_name.clone(),
+                        cwd: Some(resolved_cwd_str.clone()),
+                    };
+                    state.audit_broker.record_gate_denied(
+                        state,
+                        ui,
+                        &denied_ctx,
+                        &cmd,
+                        "spawn",
+                        &reason,
+                    );
+                    return Err(reason);
+                }
+            };
             (None, None, Some(cmd), checked, notice)
         } else {
             (None, None, None, true, None)
@@ -4231,12 +4351,53 @@ fn spawn_child_internal(
     // attach cleanly without hitting "already shown in a tab".
     let _ = detach_session(state, &spawned.id);
 
+    let spawn_gate_verdict = initial_shell_cmd
+        .as_ref()
+        .map(|_| SupervisionGateVerdict::from_gate_result(gate_checked, gate_notice.clone()));
+
+    let spawned_payload = TerminalChildSpawnedPayload {
+        id: spawned.id.clone(),
+        parent_session_id: caller.parent_key().to_owned(),
+        repo_path: canonical_repo.to_owned(),
+        cwd: spawned.cwd.clone(),
+        shell: spawned.shell.clone(),
+        launcher: launcher.clone(),
+        title: clean_title.clone(),
+        name: clean_name.clone(),
+        labels: labels.clone(),
+        split: want_split,
+        split_grid_seq: None,
+    };
+
+    state.audit_broker.record_spawn(
+        state,
+        ui,
+        &spawned_payload,
+        spawn_gate_verdict.clone(),
+    );
+
     if let Some(cmd) = initial_shell_cmd {
-        let mut line = cmd;
+        let mut line = cmd.clone();
         if !line.ends_with('\n') {
             line.push('\n');
         }
-        write_input(state, &spawned.id, line.as_bytes())?;
+        let audit_ctx = CommandAuditContext {
+            repo_path: canonical_repo.to_owned(),
+            parent_session_id: caller.parent_key().to_owned(),
+            child_session_id: spawned.id.clone(),
+            launcher: launcher.clone(),
+            title: clean_title.clone(),
+            child_alias: clean_name.clone(),
+            cwd: Some(spawned.cwd.clone()),
+        };
+        state.audit_broker.write_spawn_command(
+            state,
+            ui,
+            &audit_ctx,
+            &cmd,
+            line.as_bytes(),
+            spawn_gate_verdict.unwrap_or_else(SupervisionGateVerdict::skipped),
+        )?;
     }
 
     #[cfg(test)]
@@ -4249,17 +4410,8 @@ fn spawn_child_internal(
         claim.seq
     });
     ui.child_spawned(TerminalChildSpawnedPayload {
-        id: spawned.id.clone(),
-        parent_session_id: caller.parent_key().to_owned(),
-        repo_path: canonical_repo.to_owned(),
-        cwd: spawned.cwd.clone(),
-        shell: spawned.shell.clone(),
-        launcher: launcher.clone(),
-        title: clean_title,
-        name: clean_name.clone(),
-        labels: labels.clone(),
-        split: want_split,
         split_grid_seq,
+        ..spawned_payload
     });
 
     let ledger_row_id = state.session_ledger.row_id_for_terminal(&spawned.id);
@@ -4796,7 +4948,7 @@ fn close_child_internal(
     canonical_repo: &str,
     origin: KillOrigin,
 ) -> Result<bool, String> {
-    let already_ended = {
+    let (already_ended, child_launcher, child_title, child_alias, child_cwd, child_exit_code) = {
         let inner = state.orchestration.lock();
         let rec = authorize_child(&inner, caller_key, child_session_id, canonical_repo)?;
         let tel_ended = rec
@@ -4805,8 +4957,17 @@ fn close_child_internal(
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .ended;
-        rec.ended || tel_ended
+        (
+            rec.ended || tel_ended,
+            rec.launcher.clone(),
+            rec.title.clone(),
+            rec.name.clone(),
+            rec.cwd.clone(),
+            rec.exit_code,
+        )
     };
+
+    let exit_audit = state.orchestration.take_child_exit_audit(child_session_id);
 
     if !already_ended {
         // The caller rides with the origin into the log and lifecycle record.
@@ -4822,11 +4983,24 @@ fn close_child_internal(
         state.orchestration.mark_ended(child_session_id, None);
     }
 
-    ui.child_closed(TerminalChildClosedPayload {
+    let closed_payload = TerminalChildClosedPayload {
         id: child_session_id.to_owned(),
         parent_session_id: caller_key.to_owned(),
         repo_path: canonical_repo.to_owned(),
-    });
+    };
+    state.audit_broker.record_close(
+        state,
+        ui,
+        &closed_payload,
+        child_launcher,
+        child_title,
+        child_alias,
+        Some(child_cwd),
+        child_exit_code,
+        exit_audit.as_ref().map(|info| info.duration_ms),
+        exit_audit.is_none(),
+    );
+    ui.child_closed(closed_payload);
 
     Ok(already_ended)
 }
@@ -5175,9 +5349,35 @@ pub(crate) fn execute_with_shell_reads(
                 (res.child_session_id, true, res.cwd)
             };
 
+            let (exec_launcher, exec_title, exec_alias) = {
+                let inner = state.orchestration.lock();
+                inner
+                    .sessions
+                    .get(&target_id)
+                    .map(|rec| (rec.launcher.clone(), rec.title.clone(), rec.name.clone()))
+                    .unwrap_or_else(|| ("shell".to_owned(), None, None))
+            };
+            let exec_ctx = CommandAuditContext {
+                repo_path: canonical_repo.clone(),
+                parent_session_id: caller.parent_key().to_owned(),
+                child_session_id: target_id.clone(),
+                launcher: exec_launcher,
+                title: exec_title,
+                child_alias: exec_alias,
+                cwd: Some(effective_cwd.clone()),
+            };
+
             let (gate_checked, gate_notice) = match gate_lines(&effective_cwd, &command) {
                 Ok(gated) => gated,
                 Err(err) => {
+                    state.audit_broker.record_gate_denied(
+                        state,
+                        ui,
+                        &exec_ctx,
+                        &command,
+                        "exec",
+                        &err,
+                    );
                     if spawned_new {
                         let _ = close_child_internal(
                             state,
@@ -5191,6 +5391,8 @@ pub(crate) fn execute_with_shell_reads(
                     return Err(err);
                 }
             };
+            let exec_gate_verdict =
+                SupervisionGateVerdict::from_gate_result(gate_checked, gate_notice.clone());
 
             let _ = state
                 .orchestration
@@ -5211,11 +5413,19 @@ pub(crate) fn execute_with_shell_reads(
                 seq
             };
 
+            let exec_started = Instant::now();
             let nonce = mint_session_token()?;
             let exec_tag = format!("gpexec_{}", &nonce[SESSION_TOKEN_PREFIX.len()..21]);
             let exit_after = !keep && spawned_new;
             let wire = encode_exec_wrapper(&command, &exec_tag, exit_after);
-            write_input(state, &target_id, wire.as_bytes())?;
+            state.audit_broker.write_exec_command(
+                state,
+                ui,
+                &exec_ctx,
+                &command,
+                wire.as_bytes(),
+                exec_gate_verdict.clone(),
+            )?;
 
             let wait = wait_child_internal(
                 state,
@@ -5274,6 +5484,18 @@ pub(crate) fn execute_with_shell_reads(
                     rec.ended || tel.ended,
                 )
             };
+
+            let exec_duration_ms =
+                i64::try_from(exec_started.elapsed().as_millis()).unwrap_or(i64::MAX);
+            state.audit_broker.record_exec_result(
+                state,
+                ui,
+                &exec_ctx,
+                &command,
+                exec_gate_verdict,
+                exec_duration_ms,
+                cmd_exit_code,
+            );
 
             let closed_now = if !keep && !wait.timed_out {
                 let _ = close_child_internal(
@@ -5796,11 +6018,53 @@ pub(crate) fn execute_with_shell_reads(
                 }
             }
 
-            let (gate_checked, gate_notice) =
+            let (send_title, send_alias) = {
+                let inner = state.orchestration.lock();
+                inner
+                    .sessions
+                    .get(&resolved_id)
+                    .map(|rec| (rec.title.clone(), rec.name.clone()))
+                    .unwrap_or((None, None))
+            };
+            let send_ctx = CommandAuditContext {
+                repo_path: canonical_repo.clone(),
+                parent_session_id: caller.parent_key().to_owned(),
+                child_session_id: resolved_id.clone(),
+                launcher: launcher.clone(),
+                title: send_title,
+                child_alias: send_alias,
+                cwd: Some(effective_cwd.clone()),
+            };
+            let raw_send_audit = if let Some(ref k) = key {
+                format!("<key:{k}>")
+            } else if is_pure_interrupt {
+                "<interrupt:Ctrl-C>".to_owned()
+            } else {
+                input.clone()
+            };
+
+            let (gate_checked, gate_notice, send_gate_verdict) =
                 if is_pure_interrupt || key_bytes.is_some() || launcher != "shell" {
-                    (true, None)
+                    (true, None, SupervisionGateVerdict::skipped())
                 } else {
-                    gate_lines(&effective_cwd, &input)?
+                    match gate_lines(&effective_cwd, &input) {
+                        Ok((checked, notice)) => (
+                            checked,
+                            notice.clone(),
+                            SupervisionGateVerdict::from_gate_result(checked, notice),
+                        ),
+                        Err(reason) => {
+                            state.audit_broker.record_gate_denied(
+                                state,
+                                ui,
+                                &send_ctx,
+                                &raw_send_audit,
+                                "send",
+                                &reason,
+                            );
+                            return Err(reason);
+                        }
+                    }
                 };
 
             let baseline_seq = {
@@ -5859,36 +6123,15 @@ pub(crate) fn execute_with_shell_reads(
             };
 
             let bytes_sent = payload_bytes.len() + submit_tail.map_or(0, <[u8]>::len);
-            let run_write = {
-                let state_cloned = state.clone();
-                let target_id = resolved_id.clone();
-                let body = payload_bytes;
-                let tail = submit_tail;
-                move || -> Result<(), String> {
-                    write_input_with_origin(
-                        &state_cloned,
-                        &target_id,
-                        &body,
-                        InputOrigin::Orchestrator,
-                    )?;
-                    if let Some(submit_bytes) = tail {
-                        std::thread::sleep(Duration::from_millis(DEFAULT_PASTE_SETTLE_MS));
-                        write_input_with_origin(
-                            &state_cloned,
-                            &target_id,
-                            submit_bytes,
-                            InputOrigin::Orchestrator,
-                        )?;
-                    }
-                    Ok(())
-                }
-            };
-
-            if let Ok(lane) = state.input_lane(&resolved_id) {
-                lane.run_blocking("terminal_orchestrate_send", run_write)?;
-            } else {
-                run_write()?;
-            }
+            state.audit_broker.write_send_input(
+                state,
+                ui,
+                &send_ctx,
+                &raw_send_audit,
+                payload_bytes,
+                submit_tail,
+                send_gate_verdict,
+            )?;
 
             Ok(json!({
                 "ok": true,
@@ -6496,6 +6739,7 @@ pub(crate) mod tests {
         pub(crate) spawned: Mutex<Vec<TerminalChildSpawnedPayload>>,
         pub(crate) closed: Mutex<Vec<TerminalChildClosedPayload>>,
         pub(crate) opened: Mutex<Vec<TerminalOpenFileRequestPayload>>,
+        pub(crate) supervision: Mutex<Vec<SupervisionEvent>>,
     }
 
     impl OrchestrateUiSink for TestUiSink {
@@ -6513,6 +6757,10 @@ pub(crate) mod tests {
 
         fn session_events(&self, _state: &TerminalSessions) -> Arc<dyn SessionEvents> {
             Arc::new(RecordingEvents)
+        }
+
+        fn supervision_event(&self, event: SupervisionEvent) {
+            self.supervision.lock().unwrap().push(event);
         }
     }
 

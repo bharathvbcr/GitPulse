@@ -502,4 +502,31 @@ describe("terminal pill search & quick launch", () => {
     expect(highlightSearchText("İstanbul", "is")).toEqual([{ text: "İstanbul", matched: false }]);
     expect(highlightSearchText("", "claude")).toEqual([]);
   });
+
+  it("includes orchestrated child shells in the Agents filter while keeping human-opened standalone shells excluded", () => {
+    const sessions = terminalPillView(
+      [
+        shell({ key: "parent-claude", repoPath: "/repo/GitPulse", label: "Claude", launcher: "claude", sessionId: "sess-parent" }),
+        shell({
+          key: "child-shell",
+          repoPath: "/repo/GitPulse",
+          label: "Shell",
+          launcher: "shell",
+          sessionId: "sess-child",
+          parentSessionId: "sess-parent",
+          childAlias: "test-runner",
+        }),
+        shell({ key: "human-shell", repoPath: "/repo/GitPulse", label: "Shell", launcher: "shell", sessionId: "sess-human" }),
+      ],
+      { open: true, repoPath: "/repo/GitPulse", identity, checkouts: openTabs },
+    ).sessions;
+
+    const counts = pillFilterCounts(sessions);
+    expect(counts.total).toBe(3);
+    expect(counts.agents).toBe(2);
+    expect(filterPillSessions(sessions, "agents").map((s) => s.key)).toEqual([
+      "parent-claude",
+      "child-shell",
+    ]);
+  });
 });
