@@ -30,6 +30,7 @@
   import MaviSessionSummary from "./MaviSessionSummary.svelte";
   import MaviQuestion from "./MaviQuestion.svelte";
   import { ASK_TOOL, encodeAnswers, parseQuestions } from "../../mavi/questions";
+  import { openApprovals } from "../../mavi/reduce";
   import { toRows } from "../../mavi/rows";
   import { sharedContextLabel, splitSharedContext } from "../../mavi/sharedContext";
   import { allTurnTotals } from "../../mavi/changes";
@@ -56,6 +57,7 @@
     thread,
     root,
     working,
+    paneFocused = true,
     autoScroll = true,
     showThinking = true,
     expandTools = false,
@@ -75,6 +77,7 @@
     thread: ThreadState;
     root: string | null;
     working: boolean;
+    paneFocused?: boolean;
     autoScroll?: boolean;
     showThinking?: boolean;
     expandTools?: boolean;
@@ -98,6 +101,7 @@
   let openThinking = $state<Record<string, boolean>>({});
 
   let rows = $derived(toRows(thread.items, root));
+  let openRequests = $derived(openApprovals(thread));
   /** Every turn's footer totals, in one pass. */
   let totals = $derived(allTurnTotals(thread, root));
   let showLatestPill = $derived(shouldShowLatestPill(pin));
@@ -328,10 +332,16 @@
             />
           </div>
         {:else if row.kind === "approval"}
+          {@const queueIndex = openRequests.findIndex((item) => item.approval?.requestId === row.tool.approval?.requestId)}
+          {@const queuePosition = queueIndex >= 0 ? queueIndex + 1 : 1}
+          {@const queueTotal = Math.max(openRequests.length, 1)}
           <div class="mavi-row">
             {#if row.tool.name === ASK_TOOL && parseQuestions(row.tool.input)}
               <MaviQuestion
                 tool={row.tool}
+                {paneFocused}
+                {queuePosition}
+                {queueTotal}
                 onSubmit={(answers) => onAnswer(row.tool.approval!.requestId, "allow", encodeAnswers(answers))}
                 onDecline={() => onAnswer(row.tool.approval!.requestId, "deny")}
               />
@@ -339,6 +349,9 @@
               <MaviApproval
                 tool={row.tool}
                 {root}
+                {paneFocused}
+                {queuePosition}
+                {queueTotal}
                 bypass={thread.permissionMode === "bypassPermissions" || thread.permissionMode === "bypass"}
                 onAnswer={(decision, message) => onAnswer(row.tool.approval!.requestId, decision, message)}
               />

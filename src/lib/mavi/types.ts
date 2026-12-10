@@ -196,6 +196,12 @@ export interface ToolItem {
     reason: string | null;
     /** Set when the host withheld the request's input (its size in bytes). */
     hiddenBytes?: number;
+    /** Optional policy rule identifier (e.g. `shell.rm_rf`). */
+    ruleId?: string | null;
+    /** Optional severity label (e.g. `low`, `medium`, `high`, `critical`). */
+    severity?: string | null;
+    /** When the approval was requested (Unix ms); omitted when unknown. */
+    requestedAtMs?: number | null;
   } | null;
   /** Running in the background after its call returned. */
   background: boolean;
