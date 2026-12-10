@@ -15,7 +15,7 @@
   import { onMount, untrack } from "svelte";
   import { Bot, X } from "@lucide/svelte";
   import { portal } from "../dom/portal";
-  import { trapFocus } from "../ui/focusTrap";
+  import { modalShell } from "../ui/modalShell";
   import { LAYERS } from "../ui/layers";
   import { scrollEdgeFade } from "../ui/scrollEdgeFade";
   import { fade, scale } from "svelte/transition";
@@ -92,12 +92,11 @@
 
   function onKey(event: KeyboardEvent) {
     event.stopPropagation();
-    if (event.key === "Escape" && closable) { event.preventDefault(); onClose(); }
     if ((event.metaKey || event.ctrlKey) && event.key === "Enter") { event.preventDefault(); launch(); }
   }
 </script>
 
-<div use:portal class="backdrop gp-scrim bg-black/50" role="presentation" style="z-index:{LAYERS.PROMPT}" in:fade={backdropFade()} out:fade={backdropFadeOut()}>
+<div use:portal class="backdrop gp-scrim gp-scrim-modal" role="presentation" style="z-index:{LAYERS.PROMPT}" in:fade={backdropFade()} out:fade={backdropFadeOut()}>
   <div
     class="sheet gp-card gp-glass shadow-float"
     in:scale={cardScale()}
@@ -107,7 +106,7 @@
     aria-label="Send task to an agent"
     tabindex="-1"
     onkeydown={onKey}
-    use:trapFocus={{ initial: () => closeButton }}
+    use:modalShell={{ onClose, dismissable: closable, initial: () => closeButton }}
     data-testid="task-handoff"
   >
     <header>

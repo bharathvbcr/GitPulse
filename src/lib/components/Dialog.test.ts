@@ -48,8 +48,10 @@ describe("Dialog markup", () => {
   it("lays the card on a scrim at the modal layer, from LAYERS and not a literal", () => {
     const html = dialog();
     expect(html).toContain("gp-scrim");
+    expect(html).toContain("gp-scrim-modal");
     expect(html).toContain("gp-card");
     expect(html).toContain(`z-index: ${LAYERS.MODAL};`);
+    expect(dialog({ layer: LAYERS.PROMPT })).toContain(`z-index: ${LAYERS.PROMPT};`);
     expect(source).toContain("LAYERS.MODAL");
     expect(source).not.toMatch(/z-\[|\bz-\d+\b|z-index:\s*\d/);
   });
@@ -128,9 +130,10 @@ describe("Dialog markup", () => {
       expect(source).toMatch(/function close\(\) \{\s*if \(!dismissable\) return;/);
     });
 
-    it("closes on a scrim click only when the press began on the scrim", () => {
-      expect(source).toContain("pressedOnScrim = event.target === event.currentTarget;");
-      expect(source).toContain("const hit = pressedOnScrim && event.target === event.currentTarget;");
+    it("delegates Escape and scrim drag-out protection to modalShell", () => {
+      expect(source).toContain('import { modalShell } from "../ui/modalShell";');
+      expect(source).toContain("use:shellAction={dismissable}");
+      expect(source).toContain("modalShell(card, {");
     });
   });
 });
@@ -265,9 +268,10 @@ describe("Dialog focus", () => {
     expect(preferredFocus(empty)).toBe(empty);
   });
 
-  it("is wired into the focus trap, with initialFocus taking precedence", () => {
-    expect(source).toContain("use:trapped");
-    expect(source).toMatch(/return trapFocus\(card, \{\s*initial: \(\) => \{\s*const requested = initialFocus \? initialFocus\(\) : null;\s*if \(requested\) return requested;/);
+  it("is wired into modalShell's focus trap, with initialFocus taking precedence", () => {
+    expect(source).toContain("use:shellAction={dismissable}");
+    expect(source).toContain("const requested = initialFocus ? initialFocus() : null;");
+    expect(source).toContain("if (requested) return requested;");
     expect(source).toContain("preferredFocus(card)");
   });
 });

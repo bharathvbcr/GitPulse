@@ -5,7 +5,7 @@
   import { reportFailure } from "../stores/mutationOutcome";
   import type { MutationTarget } from "../repos/storeTypes";
   import { displayName } from "../repos/paths";
-  import { trapFocus } from "../ui/focusTrap";
+  import { modalShell } from "../ui/modalShell";
   import { reportPanelError } from "../diagnostics/report";
   import { LAYERS } from "../ui/layers";
   import { describeFailure } from "../ui/copy/describeFailure";
@@ -305,25 +305,19 @@
 
 {#if isOpen}
   <!-- Backdrop -->
-  <!-- Justified: the scrim is a pointer dismiss for the dialog. Escape and the close button are the keyboard path; the scrim itself is presentation, not a focus stop. -->
-  <!-- svelte-ignore a11y_click_events_have_key_events -->
   <div
-    class="gp-scrim bg-black/40 flex items-center justify-center p-4 select-none gp-gpu"
+    class="gp-scrim gp-scrim-modal flex items-center justify-center p-4 select-none gp-gpu"
     style="z-index: {LAYERS.MODAL};"
     in:fade={backdropFade()}
     out:fade={backdropFadeOut()}
-    onclick={onClose}
     role="presentation"
   >
     <!-- Card Container -->
-    <!-- Justified: the click stops the scrim dismiss from firing when the pointer lands on the dialog. The dialog is focused by trapFocus; this handler activates nothing. -->
-    <!-- svelte-ignore a11y_click_events_have_key_events a11y_no_noninteractive_element_interactions -->
     <div
       class="w-full max-w-4xl gp-card shadow-float rounded-2xl flex flex-col max-h-[85vh] overflow-hidden focus:outline-hidden gp-gpu"
       in:scale={cardScale()}
       out:scale={cardScaleOut()}
-      onclick={(e) => e.stopPropagation()}
-      use:trapFocus
+      use:modalShell={{ onClose, dismissable: !actionInProgress }}
       role="dialog"
       tabindex="-1"
       aria-modal="true"

@@ -381,6 +381,12 @@
   backdrop-filter: blur(4px);
 }
 
+@utility gp-scrim-modal {
+  /* Canonical modal scrim dimming paired with .gp-scrim so custom modals
+     using use:modalShell share the exact same 50% backdrop veil as Dialog. */
+  @apply bg-black/50;
+}
+
 @utility gp-scroll-cue {
   /* The chevron overlay at the edge of a scroller. It paints nothing itself:
      it used to carry the fade as a gradient band, and a band needs a colour.

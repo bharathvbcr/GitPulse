@@ -2,7 +2,7 @@
   import { onMount } from "svelte";
   import { Sparkles, X } from "@lucide/svelte";
   import { portal } from "../dom/portal";
-  import { trapFocus } from "../ui/focusTrap";
+  import { modalShell } from "../ui/modalShell";
   import { LAYERS } from "../ui/layers";
   import { cardScale, cardScaleOut, backdropFade, backdropFadeOut } from "../ui/transitions";
   import Skeleton from "./Skeleton.svelte";
@@ -89,12 +89,6 @@
     const current = task;
     if (current && await canLeave()) onOpenEditor(current);
   }
-  function onKey(event: KeyboardEvent) {
-    if (event.key === "Escape" && (!busy || editing)) {
-      event.preventDefault();
-      void requestClose();
-    }
-  }
 </script>
 
 <!--
@@ -104,11 +98,9 @@
 -->
 <div
   use:portal={"body"}
-  class="gp-scrim bg-black/40 flex justify-end gp-gpu"
+  class="gp-scrim gp-scrim-modal flex justify-end gp-gpu"
   style="z-index: {LAYERS.MODAL}"
   role="presentation"
-  onclick={(e) => { if (e.target === e.currentTarget && (!busy || editing)) void requestClose(); }}
-  onkeydown={onKey}
   in:fade={backdropFade()}
   out:fade={backdropFadeOut()}
 >
@@ -117,7 +109,12 @@
        that looks like a different application is the tell that they were
        styled by two people. -->
   <div
-    use:trapFocus={{ autofocus: true }}
+    use:modalShell={{
+      autofocus: true,
+      dismissable: !busy || editing,
+      beforeClose: canLeave,
+      onClose,
+    }}
     in:scale={cardScale()}
     out:scale={cardScaleOut()}
     class="gp-card gp-glass shadow-float h-full flex flex-col overflow-hidden text-xs text-textPrimary gp-gpu"
@@ -125,6 +122,7 @@
     role="dialog"
     aria-modal="true"
     aria-labelledby="quick-enhance-title"
+    tabindex="-1"
   >
     <header class="px-[18px] pt-4 pb-2.5 flex items-start justify-between gap-3">
       <div class="min-w-0">

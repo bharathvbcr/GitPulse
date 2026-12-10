@@ -83,7 +83,7 @@
     cardScale,
     cardScaleOut,
   } from "../ui/transitions";
-  import { trapFocus } from "../ui/focusTrap";
+  import { modalShell } from "../ui/modalShell";
   import { scrollEdgeFade } from "../ui/scrollEdgeFade";
   import { LAYERS } from "../ui/layers";
   import { copyText } from "../desktop/clipboard";
@@ -558,19 +558,18 @@
 
 {#if isOpen}
   <div
-    role="dialog"
-    aria-modal="true"
-    aria-label="Diagnostics"
-    tabindex="-1"
-    onclick={(e) => e.target === e.currentTarget && onClose?.()}
-    onkeydown={(e) => e.key === "Escape" && onClose?.()}
+    role="presentation"
     in:fade={backdropFade()}
     out:fade={backdropFadeOut()}
-    class="gp-scrim bg-black/40 flex items-center justify-center p-4 select-none gp-gpu"
+    class="gp-scrim gp-scrim-modal flex items-center justify-center p-4 select-none gp-gpu"
     style="z-index: {LAYERS.MODAL}"
   >
     <div
-      use:trapFocus
+      role="dialog"
+      aria-modal="true"
+      aria-label="Diagnostics"
+      tabindex="-1"
+      use:modalShell={{ onClose }}
       in:scale={cardScale()}
       out:scale={cardScaleOut()}
       class="w-full max-w-4xl max-h-[calc(100vh-2rem)] min-h-0 gp-card shadow-float rounded-2xl overflow-hidden flex flex-col font-sans text-xs gp-gpu"

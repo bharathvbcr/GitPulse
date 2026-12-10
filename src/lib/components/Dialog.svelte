@@ -74,8 +74,9 @@
   import type { Snippet } from "svelte";
   import { fade, scale } from "svelte/transition";
   import { X } from "@lucide/svelte";
+  import { portal as portalAction, type PortalTarget } from "../dom/portal";
   import { backdropFade, backdropFadeOut } from "../ui/transitions";
-  import { trapFocus } from "../ui/focusTrap";
+  import { modalShell } from "../ui/modalShell";
   import { LAYERS } from "../ui/layers";
 
   /**
@@ -106,6 +107,8 @@
     dismissable = true,
     onclose,
     initialFocus,
+    layer = LAYERS.MODAL,
+    portal = false,
   }: {
     open?: boolean;
     /** Plain text, or a snippet for a title with an icon. */
@@ -121,6 +124,10 @@
     onclose?: () => void;
     /** Preferred element to focus on open; the first focusable otherwise. */
     initialFocus?: () => HTMLElement | null;
+    /** Canonical z-index tier from `LAYERS` (defaults to `LAYERS.MODAL`). */
+    layer?: number;
+    /** Relocate the scrim into a portal target (`true` portals to `"body"`). */
+    portal?: boolean | PortalTarget;
   } = $props();
 
   const uid = $props.id();
@@ -133,34 +140,52 @@
     onclose?.();
   }
 
-  function onKeydown(event: KeyboardEvent) {
-    if (!closesOnKey(event, dismissable)) return;
-    event.preventDefault();
-    event.stopPropagation();
-    close();
-  }
-
-  // A press that starts inside the card and ends on the scrim (a text
-  // selection dragged past the edge) is not a click on the scrim.
-  let pressedOnScrim = false;
-  function onScrimPointerDown(event: PointerEvent) {
-    pressedOnScrim = event.target === event.currentTarget;
-  }
-  function onScrimClick(event: MouseEvent) {
-    const hit = pressedOnScrim && event.target === event.currentTarget;
-    pressedOnScrim = false;
-    if (hit) close();
-  }
-
-  function trapped(card: HTMLElement) {
-    return trapFocus(card, {
-      initial: () => {
-        const requested = initialFocus ? initialFocus() : null;
-        if (requested) return requested;
-        const preferred = preferredFocus(card);
-        return preferred instanceof HTMLElement ? preferred : card;
+  function maybePortal(node: HTMLElement, target: boolean | PortalTarget) {
+    let active = target
+      ? portalAction(node, target === true ? "body" : target)
+      : null;
+    return {
+      update(next: boolean | PortalTarget) {
+        if (next) {
+          const resolved = next === true ? "body" : next;
+          if (active) active.update(resolved);
+          else active = portalAction(node, resolved);
+        } else if (active) {
+          active.destroy();
+          active = null;
+        }
       },
+      destroy() {
+        active?.destroy();
+        active = null;
+      },
+    };
+  }
+
+  function shellAction(card: HTMLElement, isDismissable: boolean) {
+    const resolveInitial = () => {
+      const requested = initialFocus ? initialFocus() : null;
+      if (requested) return requested;
+      const preferred = preferredFocus(card);
+      return preferred instanceof HTMLElement ? preferred : card;
+    };
+    const instance = modalShell(card, {
+      onClose: close,
+      dismissable: isDismissable,
+      initial: resolveInitial,
     });
+    return {
+      update(nextDismissable: boolean) {
+        instance.update({
+          onClose: close,
+          dismissable: nextDismissable,
+          initial: resolveInitial,
+        });
+      },
+      destroy() {
+        instance.destroy();
+      },
+    };
   }
 
   const sheetRadius = $derived(
@@ -175,33 +200,28 @@
        default, and the card sits in a nested `{#if sheet}` block, so a local
        outro would be skipped when `open` (the outer block) goes false and the
        card would vanish with the scrim's fade as its only exit. -->
-  <!-- Justified: the scrim is a pointer-only dismiss target. Keyboard users
-       close the dialog with Escape on the card (role="dialog", which owns the
-       key handler), so a key handler here would be a second, unreachable path. -->
-  <!-- svelte-ignore a11y_click_events_have_key_events, a11y_no_static_element_interactions -->
   <div
     role="presentation"
     data-dialog-scrim
-    onpointerdown={onScrimPointerDown}
-    onclick={onScrimClick}
+    use:maybePortal={portal}
     in:fade={backdropFade()}
     out:fade={backdropFadeOut()}
-    class="gp-scrim gp-gpu flex select-none bg-black/50 {sheet
+    class="gp-scrim gp-scrim-modal gp-gpu flex select-none {sheet
       ? edge === 'left'
         ? 'justify-start'
         : 'justify-end'
       : 'items-center justify-center p-4'}"
-    style="z-index: {LAYERS.MODAL};"
+    style="z-index: {layer};"
   >
     {#if sheet}
       <div
         role="dialog"
         aria-modal="true"
         aria-labelledby={titleId}
+        aria-label={typeof title === "string" ? title : undefined}
         tabindex="-1"
         data-dialog-size={size}
-        use:trapped
-        onkeydown={onKeydown}
+        use:shellAction={dismissable}
         in:sheetSlide|global={{ edge }}
         out:sheetSlide|global={{ edge, outro: true }}
         class="gp-card gp-gpu flex h-full w-full max-w-120 select-text flex-col overflow-hidden shadow-float"
@@ -214,10 +234,10 @@
         role="dialog"
         aria-modal="true"
         aria-labelledby={titleId}
+        aria-label={typeof title === "string" ? title : undefined}
         tabindex="-1"
         data-dialog-size={size}
-        use:trapped
-        onkeydown={onKeydown}
+        use:shellAction={dismissable}
         in:scale|global={cardScale()}
         out:scale|global={cardScaleOut()}
         class="gp-card gp-gpu flex max-h-[85vh] w-full select-text flex-col overflow-hidden shadow-float {size === 'lg'

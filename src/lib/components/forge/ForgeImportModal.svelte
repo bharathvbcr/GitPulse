@@ -19,7 +19,7 @@
   import { newID, putTask, type Task } from "../../workbench/client";
   import { currentRepoPath } from "../../stores/repoStore";
   import { LAYERS } from "../../ui/layers";
-  import { trapFocus } from "../../ui/focusTrap";
+  import { modalShell } from "../../ui/modalShell";
   import { backdropFade, backdropFadeOut, cardScale, cardScaleOut } from "../../ui/transitions";
   import { formatError } from "../../ui/formatError";
   import { openExternal } from "../../desktop/openExternal";
@@ -214,16 +214,18 @@
 
 {#if isOpen}
   <div
-    class="gp-scrim bg-black/50 flex items-center justify-center p-4 gp-gpu"
+    class="gp-scrim gp-scrim-modal flex items-center justify-center p-4 gp-gpu"
     style:z-index={LAYERS.MODAL}
+    role="presentation"
     in:fade={backdropFade()}
     out:fade={backdropFadeOut()}
   >
     <div
-      use:trapFocus
+      use:modalShell={{ onClose, dismissable: !busy }}
       role="dialog"
       aria-modal="true"
       aria-labelledby="forge-import-modal-title"
+      tabindex="-1"
       class="gp-card w-full max-w-3xl max-h-[85vh] flex flex-col bg-surface shadow-float overflow-hidden"
       in:scale={cardScale()}
       out:scale={cardScaleOut()}

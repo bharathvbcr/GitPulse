@@ -1,15 +1,26 @@
-import { readFileSync } from "node:fs";
-import { dirname, join } from "node:path";
+import { readdirSync, readFileSync } from "node:fs";
+import { dirname, join, relative } from "node:path";
 import { fileURLToPath } from "node:url";
 import { describe, expect, it } from "vitest";
 
 const here = dirname(fileURLToPath(import.meta.url));
 const source = (path: string) => readFileSync(join(here, path), "utf8");
 
+function collectSvelteFiles(dir: string): string[] {
+  const results: string[] = [];
+  for (const entry of readdirSync(dir, { withFileTypes: true })) {
+    const full = join(dir, entry.name);
+    if (entry.isDirectory()) {
+      results.push(...collectSvelteFiles(full));
+    } else if (entry.name.endsWith(".svelte")) {
+      results.push(relative(here, full).replaceAll("\\", "/"));
+    }
+  }
+  return results.sort();
+}
+
 describe("modal accessible-name contract", () => {
   it.each([
-    ["CloneModal.svelte", "clone-modal-title"],
-    ["RebaseModal.svelte", "rebase-modal-title"],
     ["CommandPalette.svelte", "command-palette-title"],
     ["SettingsModal.svelte", "settings-modal-title"],
     ["QuickEnhanceSheet.svelte", "quick-enhance-title"],
@@ -18,6 +29,42 @@ describe("modal accessible-name contract", () => {
     const text = source(file);
     expect(text).toContain(`aria-labelledby="${titleId}"`);
     expect(text).toContain(`id="${titleId}"`);
+  });
+
+  it.each([
+    "PolicyActivity.svelte",
+    "PromptModal.svelte",
+    "CloneModal.svelte",
+    "MergeBranchDialog.svelte",
+    "RebaseModal.svelte",
+    "TaskActionDialog.svelte",
+    "TaskMergeDialog.svelte",
+    "settings/WorkspaceImportModal.svelte",
+    "CrashReportDialog.svelte",
+    "NativeNotificationBridgeView.svelte",
+  ])("renders standard modal %s through Dialog.svelte", (file) => {
+    const text = source(file);
+    expect(text).toMatch(/import Dialog from ["']\.\.?\/Dialog\.svelte["'];/);
+    expect(text).toContain("<Dialog");
+    expect(text).not.toContain('aria-modal="true"');
+  });
+
+  it("requires every aria-modal=\"true\" component to use Dialog.svelte or use:modalShell with gp-scrim-modal", () => {
+    const modalFiles = collectSvelteFiles(here).filter((file) =>
+      source(file).includes('aria-modal="true"'),
+    );
+    expect(modalFiles.length).toBeGreaterThan(0);
+
+    for (const file of modalFiles) {
+      const text = source(file);
+      expect(text, `${file} must use gp-scrim`).toContain("gp-scrim");
+      expect(text, `${file} must use the canonical gp-scrim-modal class`).toContain("gp-scrim-modal");
+      if (file === "Dialog.svelte") {
+        expect(text, "Dialog.svelte must delegate to modalShell").toContain("modalShell(");
+      } else {
+        expect(text, `${file} must attach use:modalShell`).toContain("use:modalShell");
+      }
+    }
   });
 });
 

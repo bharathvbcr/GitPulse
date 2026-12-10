@@ -56,8 +56,7 @@
   import { t } from "../../i18n/translate";
   import { fade, scale } from "svelte/transition";
   import { backdropFade, backdropFadeOut, cardScale, cardScaleOut } from "../../ui/transitions";
-  import { trapFocus } from "../../ui/focusTrap";
-  import { isImeComposition } from "../../keyboard/imeGuard";
+  import { modalShell } from "../../ui/modalShell";
   import BrandMark from "../BrandMark.svelte";
 
   const wizard = onboardingStore.wizard;
@@ -187,13 +186,6 @@
     if (stepIndex > 0) setWizardStep(steps[stepIndex - 1].id);
   }
 
-  function onDialogKeydown(event: KeyboardEvent) {
-    if (event.key !== "Escape" || isImeComposition(event)) return;
-    event.preventDefault();
-    event.stopPropagation();
-    closeSetupWizard();
-  }
-
   const outcome = $derived(setupOutcome($verify, $wizard.tool));
 </script>
 
@@ -211,7 +203,7 @@
 
 {#if $wizard.open}
   <div
-    class="gp-scrim fixed inset-0 flex items-center justify-center bg-black/45 p-4"
+    class="gp-scrim gp-scrim-modal flex items-center justify-center p-4"
     style="z-index: {LAYERS.PROMPT}"
     role="presentation"
     in:fade={backdropFade()}
@@ -223,8 +215,7 @@
       aria-modal="true"
       aria-label={t("setup.dialogLabel")}
       tabindex="-1"
-      onkeydown={onDialogKeydown}
-      use:trapFocus
+      use:modalShell={{ onClose: closeSetupWizard }}
       in:scale={cardScale()}
       out:scale={cardScaleOut()}
     >
@@ -245,14 +236,17 @@
             <span><span class="font-mono text-textSecondary">{$wizard.tool}</span> — {t("setup.subtitle")}</span>
           </p>
         </div>
-        <button
-          type="button"
-          class="rounded-md p-1.5 text-textMuted hover:bg-surfaceHover hover:text-textPrimary"
-          onclick={closeSetupWizard}
-          aria-label={t("setup.close")}
-        >
-          <X size={14} />
-        </button>
+        <div class="flex items-center gap-2 shrink-0">
+          <kbd class="gp-keycap" aria-hidden="true">Esc</kbd>
+          <button
+            type="button"
+            class="rounded-md p-1.5 text-textMuted hover:bg-surfaceHover hover:text-textPrimary"
+            onclick={closeSetupWizard}
+            aria-label={t("setup.close")}
+          >
+            <X size={14} />
+          </button>
+        </div>
       </div>
 
       <!-- Stepper & Tool Switcher -->
