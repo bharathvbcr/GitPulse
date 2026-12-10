@@ -62,14 +62,30 @@
   let parking = $state<string | null>(null);
   let outcome = $state("");
   let stopRefresh: (() => void) | null = null;
+  let destroyed = false;
+  let seq = 0;
+  let activeRefresh: Promise<void> | null = null;
 
-  async function refresh() {
-    try {
-      [leases, idle] = await Promise.all([loadLeaseStatus(), loadIdleReport()]);
-      error = null;
-    } catch (cause) {
-      error = describeFailure({ verb: "read", object: "build slots" }, cause);
-    }
+  function refresh(): Promise<void> {
+    if (destroyed) return Promise.resolve();
+    if (activeRefresh) return activeRefresh;
+    const token = ++seq;
+    const flight = (async () => {
+      try {
+        const [nextLeases, nextIdle] = await Promise.all([loadLeaseStatus(), loadIdleReport()]);
+        if (destroyed || token !== seq) return;
+        leases = nextLeases;
+        idle = nextIdle;
+        error = null;
+      } catch (cause) {
+        if (destroyed || token !== seq) return;
+        error = describeFailure({ verb: "read", object: "build slots" }, cause);
+      }
+    })().finally(() => {
+      if (activeRefresh === flight) activeRefresh = null;
+    });
+    activeRefresh = flight;
+    return flight;
   }
 
   onMount(() => {
@@ -77,6 +93,8 @@
     stopRefresh = createAdaptiveTimer(() => void refresh(), REFRESH_MS);
   });
   onDestroy(() => {
+    destroyed = true;
+    seq += 1;
     stopRefresh?.();
   });
 
@@ -89,7 +107,12 @@
       outcome = cause instanceof Error ? cause.message : String(cause);
     } finally {
       parking = null;
-      void refresh();
+      seq += 1;
+      const pending = activeRefresh;
+      if (pending) {
+        await pending.catch(() => undefined);
+      }
+      if (!destroyed) void refresh();
     }
   }
 </script>

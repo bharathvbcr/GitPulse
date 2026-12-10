@@ -478,6 +478,70 @@ describe("hostLoadStore", () => {
     expect(vi.mocked(invoke)).toHaveBeenCalledWith("cmd_host_load_leases", { queueOnly: false });
   });
 
+  it("deduplicates concurrent loadLeaseStatus(false) calls and isolates queueOnly: true from queueOnly: false", async () => {
+    const fullResolvers: Array<(value: unknown) => void> = [];
+    const queueResolvers: Array<(value: unknown) => void> = [];
+    vi.mocked(invoke).mockImplementation((cmd: string, args?: unknown) => {
+      if (cmd !== "cmd_host_load_leases") return Promise.resolve(undefined);
+      const { queueOnly } = args as { queueOnly: boolean };
+      return new Promise((resolve) => {
+        if (queueOnly) queueResolvers.push(resolve);
+        else fullResolvers.push(resolve);
+      });
+    });
+
+    const fullA = loadLeaseStatus(false);
+    const fullB = loadLeaseStatus();
+    const queueA = loadLeaseStatus(true);
+    const queueB = loadLeaseStatus(true);
+
+    expect(fullA).toBe(fullB);
+    expect(queueA).toBe(queueB);
+    expect(fullA).not.toBe(queueA);
+    expect(fullResolvers).toHaveLength(1);
+    expect(queueResolvers).toHaveLength(1);
+    expect(vi.mocked(invoke)).toHaveBeenCalledTimes(2);
+
+    const fullPayload = { on: true, configured: 2, holders: [{ slot: 0, pid: 10, record: null }] };
+    const queuePayload = { on: true, configured: 2, holders: [], queue: [{ name: "q1" }] };
+    queueResolvers[0](queuePayload);
+    fullResolvers[0](fullPayload);
+
+    await expect(queueA).resolves.toBe(queuePayload);
+    await expect(queueB).resolves.toBe(queuePayload);
+    await expect(fullA).resolves.toBe(fullPayload);
+    await expect(fullB).resolves.toBe(fullPayload);
+
+    // After settlement, a new call starts a fresh IPC request.
+    const fullC = loadLeaseStatus(false);
+    expect(fullResolvers).toHaveLength(2);
+    fullResolvers[1](fullPayload);
+    await expect(fullC).resolves.toBe(fullPayload);
+  });
+
+  it("deduplicates concurrent loadIdleReport calls and clears the slot on error", async () => {
+    const resolvers: Array<{ resolve: (value: unknown) => void; reject: (err: unknown) => void }> = [];
+    vi.mocked(invoke).mockImplementation(
+      () => new Promise((resolve, reject) => { resolvers.push({ resolve, reject }); }),
+    );
+
+    const first = loadIdleReport();
+    const second = loadIdleReport();
+    expect(first).toBe(second);
+    expect(resolvers).toHaveLength(1);
+
+    resolvers[0].reject(new Error("scan failed"));
+    await expect(first).rejects.toThrow("scan failed");
+    await expect(second).rejects.toThrow("scan failed");
+
+    // Cleared after failure: next call issues a fresh request.
+    const retry = loadIdleReport();
+    expect(resolvers).toHaveLength(2);
+    const report = { sessions: [], idle: 1, unknown: 0, idle_after_s: 60, park_after_s: 300, error: null };
+    resolvers[1].resolve(report);
+    await expect(retry).resolves.toBe(report);
+  });
+
   it("does not swallow a refused park: a No or a changed session rejects", async () => {
     vi.mocked(invoke).mockImplementation(async (cmd: string) => {
       if (cmd === "cmd_host_load_park") throw new Error("not confirmed");

@@ -498,4 +498,72 @@ describe("reading and resuming", () => {
     stopAgain();
     expect(seen.at(-1)).toMatchObject({ state: "unreadable", reason: "ipc down" });
   });
+
+  it("keeps at most one cmd_host_relief_status request in flight under slow responses and rapid focus churn", async () => {
+    vi.useFakeTimers();
+    const listeners = new Map<string, Set<() => void>>();
+    let hidden = false;
+    const add = (type: string, fn: () => void) => {
+      if (!listeners.has(type)) listeners.set(type, new Set());
+      listeners.get(type)!.add(fn);
+    };
+    const remove = (type: string, fn: () => void) => {
+      listeners.get(type)?.delete(fn);
+    };
+    const emit = (type: string) => {
+      for (const fn of [...(listeners.get(type) ?? [])]) fn();
+    };
+    vi.stubGlobal("document", {
+      get visibilityState() { return hidden ? "hidden" : "visible"; },
+      get hidden() { return hidden; },
+      hasFocus: () => !hidden,
+      addEventListener: add,
+      removeEventListener: remove,
+    });
+    vi.stubGlobal("window", {
+      setTimeout: globalThis.setTimeout,
+      clearTimeout: globalThis.clearTimeout,
+      addEventListener: add,
+      removeEventListener: remove,
+    });
+
+    const resolvers: Array<(value: ReliefOutcome) => void> = [];
+    vi.mocked(invoke).mockImplementation(
+      () => new Promise<ReliefOutcome>((resolve) => { resolvers.push(resolve); }),
+    );
+
+    const seen: Array<ReliefOutcome | null> = [];
+    const stop = hostRelief.subscribe((value) => seen.push(value));
+    try {
+      expect(resolvers).toHaveLength(1);
+      // Repeated timer ticks and rapid blur/focus churn while first request is pending.
+      await vi.advanceTimersByTimeAsync(15_000);
+      hidden = true;
+      emit("visibilitychange");
+      hidden = false;
+      emit("visibilitychange");
+      emit("focus");
+      expect(resolvers).toHaveLength(1);
+
+      // Resolving frees the single-flight guard; the next tick starts a fresh read.
+      const firstOutcome = fresh(status({ slowed: 1 }));
+      resolvers[0](firstOutcome);
+      await vi.advanceTimersByTimeAsync(0);
+      expect(seen.at(-1)).toBe(firstOutcome);
+
+      await vi.advanceTimersByTimeAsync(5_000);
+      expect(resolvers).toHaveLength(2);
+
+      // Unsubscribing while the second read is pending ignores its late settlement.
+      stop();
+      const afterUnsubscribe = seen.length;
+      resolvers[1](fresh(status({ slowed: 9 })));
+      await vi.advanceTimersByTimeAsync(0);
+      expect(seen.length).toBe(afterUnsubscribe);
+    } finally {
+      stop();
+      vi.unstubAllGlobals();
+      vi.useRealTimers();
+    }
+  });
 });

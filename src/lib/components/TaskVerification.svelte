@@ -31,18 +31,25 @@
   let error = $state("");
   let activeTask = "";
   let activeRepo = "";
+  let inFlight = false;
+  let seq = 0;
 
   /** "Couldn't <verb> <object>. <Reason>." for the error line. */
   function failure(verb: string, object: string, cause: unknown): string {
     const copy = describeFailure({ verb, object }, cause);
     return copy.detail ? `${copy.headline} ${copy.detail}` : copy.headline;
   }
-  async function refresh(targetTask = taskId) {
+  async function refresh(targetTask = taskId, force = false) {
+    if (!force && inFlight) return;
+    inFlight = true;
+    const token = ++seq;
     try {
       const next = await getVerification(targetTask);
-      if (targetTask === taskId) { verification = next; error = ""; }
+      if (token === seq && targetTask === taskId) { verification = next; error = ""; }
     } catch (e) {
-      if (targetTask === taskId) error = failure("read", "the verification", e);
+      if (token === seq && targetTask === taskId) error = failure("read", "the verification", e);
+    } finally {
+      if (token === seq) inFlight = false;
     }
   }
   async function verify() {
@@ -51,7 +58,7 @@
     try { await runVerification(taskId); }
     catch (e) { error = failure("start", "the verification", e); }
     finally { busy = false; }
-    await refresh();
+    await refresh(taskId, true);
   }
   async function readOptIn(path: string) {
     optedIn = null; optInError = "";
@@ -98,7 +105,7 @@
       posted = "";
       error = "";
     }
-    void refresh(id);
+    void refresh(id, true);
   });
   $effect(() => {
     const path = repositoryPath;
@@ -110,10 +117,14 @@
     }
     void readOptIn(path);
   });
-  onMount(() =>
+  onMount(() => {
     // Stops while the window is hidden and polls once when it returns.
-    createAdaptiveTimer(() => { if (verification?.state === "running") void refresh(); }, 4000),
-  );
+    const stopTimer = createAdaptiveTimer(() => { if (verification?.state === "running") void refresh(); }, 4000);
+    return () => {
+      seq += 1;
+      stopTimer();
+    };
+  });
 </script>
 
 <section class="verification" data-testid="task-verification">
