@@ -46,6 +46,23 @@ export const TAB_COLOR_INK: Record<TabColor, string> = {
   pink: "#db2777",
 };
 
+/**
+ * Accessible foreground ink paired with each `TAB_COLOR_INK` fill.
+ * Bright swatches (`orange`, `amber`, `green`, `teal`) use near-black `#030306`
+ * (5.47:1 to 6.47:1); darker swatches (`red`, `blue`, `violet`, `pink`) keep
+ * `#ffffff` (4.60:1 to 5.70:1) so every monogram badge clears WCAG 2.2 AA.
+ */
+export const TAB_COLOR_ON_INK: Record<TabColor, string> = {
+  red: "#ffffff",
+  orange: "#030306",
+  amber: "#030306",
+  green: "#030306",
+  teal: "#030306",
+  blue: "#ffffff",
+  violet: "#ffffff",
+  pink: "#ffffff",
+};
+
 export interface GroupColor {
   readonly group: string;
   readonly color: TabColor;

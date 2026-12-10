@@ -112,6 +112,15 @@ describe("planAppearance: material intensity", () => {
     expect(plan.notes.map((note) => note.id)).toContain("material-floor");
   });
 
+  it("draws a near-black custom theme at exactly its measured floor, and says so", () => {
+    const black = exportTheme({ name: "Black", appearance: "dark", colors: { base: "#000000", accent: "#d4d4d8" } });
+    if (!black.ok) throw new Error("fixture invalid");
+    const plan = planAppearance(prefs({ customTheme: black.theme, materialIntensity: both(0) }), mac);
+    expect(plan.materialFloor).toBeGreaterThan(0);
+    expect(Number(plan.vars["--gp-material"])).toBeCloseTo(plan.materialFloor, 5);
+    expect(plan.notes.map((note) => note.id)).toContain("material-floor");
+  });
+
   it("lets the shipped dark and light themes sit at the shipped alphas with no note", () => {
     const darkPlan = planAppearance(prefs({ materialIntensity: both(0) }), mac);
     expect(darkPlan.vars["--gp-material"]).toBeUndefined();
