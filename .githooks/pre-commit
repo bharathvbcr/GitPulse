@@ -38,3 +38,13 @@ author=$(git var GIT_AUTHOR_IDENT)
 committer=$(git var GIT_COMMITTER_IDENT)
 refuse_if_fixture author "$author"
 refuse_if_fixture committer "$committer"
+
+repo_root=$(git rev-parse --show-toplevel 2>/dev/null || true)
+if [ -n "$repo_root" ] && [ -f "$repo_root/scripts/pre-commit-checks.mjs" ]; then
+  if ! command -v node >/dev/null 2>&1; then
+    echo "pre-commit: node is required to run scripts/pre-commit-checks.mjs." >&2
+    echo "Install Node.js 22+ or bypass for a deliberate exception: git commit --no-verify" >&2
+    exit 1
+  fi
+  node "$repo_root/scripts/pre-commit-checks.mjs"
+fi
