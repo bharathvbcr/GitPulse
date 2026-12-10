@@ -1101,3 +1101,45 @@ it("does not describe an unmeasured target file as measured zero coverage", () =
   expect(prompt).toContain("Coverage unmeasured (no line records)");
   expect(prompt).not.toContain("Measured snapshot: 0.0%");
 });
+
+describe("formatCoverageAgentPrompt failure handoff", () => {
+  it("includes failed and no_data scripts with coverageFailureHint and scanError", () => {
+    const prompt = formatCoverageAgentPrompt(null, "/repo", [], true, undefined, {
+      scanError: "permission denied reading lcov.info",
+      unsuccessfulScripts: [
+        {
+          label: "npx --no-install vitest run --coverage",
+          status: "failed",
+          detail: "MISSING DEPENDENCY Cannot find dependency '@vitest/coverage-v8'",
+        },
+        {
+          label: "go test ./... -coverprofile=coverage.out",
+          status: "no_data",
+          detail: "?   \tgithub.com/org/pkg\t[no test files]",
+        },
+      ],
+    });
+    expect(prompt).toContain("Scan error: permission denied reading lcov.info");
+    expect(prompt).toContain("UNSUCCESSFUL COVERAGE COMMANDS");
+    expect(prompt).toContain("Command: npx --no-install vitest run --coverage");
+    expect(prompt).toContain("Status: failed");
+    expect(prompt).toContain("Add @vitest/coverage-v8");
+    expect(prompt).toContain("Command: go test ./... -coverprofile=coverage.out");
+    expect(prompt).toContain("Status: exited 0 but produced no coverage data");
+    expect(prompt).toContain("[no test files]");
+  });
+
+  it("bounds large runner outputs so the full prompt stays within AGENT_PROMPT_MAX_BYTES", () => {
+    const hugeDetail = "FAIL src/app.test.ts\n" + "x".repeat(40_000);
+    const prompt = formatCoverageAgentPrompt(null, "/repo", [], false, undefined, {
+      unsuccessfulScripts: [
+        { label: "npm run test:coverage", status: "failed", detail: hugeDetail },
+        { label: "pytest --cov", status: "no_data", detail: "y".repeat(40_000) },
+      ],
+    });
+    expect(new TextEncoder().encode(prompt).byteLength).toBeLessThanOrEqual(16_000);
+    expect(prompt).toContain("Command: npm run test:coverage");
+    expect(prompt).toContain("Command: pytest --cov");
+    expect(prompt).toContain("…[output truncated]");
+  });
+});

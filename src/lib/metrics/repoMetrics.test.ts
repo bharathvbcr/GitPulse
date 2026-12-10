@@ -164,6 +164,54 @@ describe("a change only costs a refresh when the metric is derived from it", () 
     storageMetric.invalidate(REPO, { ...gitStateOnly, kinds: [...gitStateOnly.kinds] });
     expect(storageMetric.snapshot(REPO).stale).toBe("repository-changed");
   });
+
+  it("routes a coverage artifact write only to coverageMetric, leaving locMetric and storageMetric current", async () => {
+    const coverageWrite = { kinds: ["coverage" as const], paths: ["coverage/lcov.info"], paths_truncated: false };
+    invokeMock.mockResolvedValue({ stats: [], truncated: false, scan: { truncated: false } });
+    await locMetric.refresh(REPO, { force: true });
+    await coverageMetric.refresh(REPO, { force: true });
+    await storageMetric.refresh(REPO, { force: true });
+
+    repoMetrics.invalidate(REPO, coverageWrite);
+
+    expect(coverageMetric.snapshot(REPO).stale).toBe("repository-changed");
+    expect(locMetric.snapshot(REPO).stale).toBeNull();
+    expect(storageMetric.snapshot(REPO).stale).toBeNull();
+  });
+
+  it("refreshes coverageMetric on a short debounce for coverage changes without waiting for COST_FLOOR", async () => {
+    vi.useFakeTimers();
+    try {
+      invokeMock.mockResolvedValue({ truncated: false });
+      await coverageMetric.refresh(REPO, { force: true });
+      expect(invokeMock).toHaveBeenCalledTimes(1);
+
+      const unsubscribe = coverageMetric.subscribe(REPO, () => {});
+      try {
+        // A direct coverage artifact write refreshes within 1s, bypassing the 30s/10m floor.
+        coverageMetric.invalidate(REPO, {
+          kinds: ["coverage"],
+          paths: ["coverage/lcov.info"],
+          paths_truncated: false,
+        });
+        await vi.advanceTimersByTimeAsync(500);
+        expect(invokeMock).toHaveBeenCalledTimes(2);
+
+        // A general worktree edit right after still respects the 30s minIntervalMs / COST_FLOOR.
+        coverageMetric.invalidate(REPO, {
+          kinds: ["worktree"],
+          paths: ["src/main.rs"],
+          paths_truncated: false,
+        });
+        await vi.advanceTimersByTimeAsync(5_000);
+        expect(invokeMock).toHaveBeenCalledTimes(2);
+      } finally {
+        unsubscribe();
+      }
+    } finally {
+      vi.useRealTimers();
+    }
+  });
 });
 
 describe("only as many repositories are tracked as the panel cache holds", () => {
