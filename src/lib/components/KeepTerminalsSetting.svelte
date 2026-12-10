@@ -102,10 +102,10 @@
     {#if $hostPlatform.os === "windows" && !runningInHost}
       On Windows, terminal sessions run inside Waylode and end when Waylode quits.
     {:else if backend && !runningInHost}
-      The terminal host (<code>waylode-ptyd</code>) is not active for this session, so terminal sessions run inside
+      The background terminal host is not active for this session, so terminal sessions run inside
       Waylode and end when Waylode quits.
     {:else}
-      Terminal sessions run in a separate host process (<code>waylode-ptyd</code>), so quitting Waylode — or Waylode
+      Terminal sessions run in a separate background host process, so quitting Waylode — or Waylode
       crashing — does not end them. The next launch lists them, replays buffered output, and reconciles any that
       finished; quitting asks whether to stop them or leave them running.
     {/if}
@@ -113,6 +113,12 @@
       Terminals now: {runningInHost ? "held by the terminal host (survive quit and crash)" : "held in-process (end when Waylode quits)"}.
     {/if}
   </p>
+  <details class="mt-1.5 text-micro text-textMuted" data-testid="keep-terminals-technical-details">
+    <summary class="cursor-pointer select-none hover:text-textPrimary">Technical details</summary>
+    <p class="mt-1 leading-snug">
+      Background terminal hosting is managed by the local <code>waylode-ptyd</code> daemon process on macOS and Linux.
+    </p>
+  </details>
   {#if backend?.managed}
     <p
       class="text-micro leading-snug mt-1 {backend.managed.requested && !backend.managed.hosted ? 'text-warn' : 'text-textMuted'}"

@@ -61,23 +61,26 @@
 </script>
 
 <div class="space-y-1 text-meta" data-testid="lappi-settings">
-  <h3 class="gp-label mb-1.5">Lappi</h3>
+  <h3 class="gp-label mb-0.5">Lappi — Local commit-type helper</h3>
+  <p class="text-micro text-textMuted mb-1.5 leading-snug">
+    Classifies ambiguous commit types locally when your staged changes do not match an obvious category.
+  </p>
   <SettingToggle
     label="Ask Lappi on ambiguous commit types"
-    description="Off by default. When the staged change has no clear type, the staged diff is sent to the local Lappi process on this computer, over a local socket. This is separate from AI commit-message generation, which has its own consent. Its answer can only pre-select the type in the draft you edit."
+    description="Off by default. When the staged change has no clear type, the staged diff is sent to the local Lappi process on this computer. This is separate from AI commit-message generation, which has its own consent. Its answer can only pre-select the type in the draft you edit."
     checked={view.settings.ask_on_ambiguous_commit_type}
     disabled={busy || !view.transport_supported}
     onchange={(next) => void save({ ...view.settings, ask_on_ambiguous_commit_type: next })}
   />
   <SettingToggle
     label="Record Lappi caller data (local only)"
-    description="Off by default. Keeps counts about ambiguous drafts and the type you committed — never the patch or the message — in Lappi's held-out folder on this computer. Nothing is uploaded."
+    description="Off by default. Keeps counts about ambiguous drafts and the type you committed — never the patch or the message — locally on this computer. Nothing is uploaded."
     checked={view.settings.record_caller_data}
     disabled={busy || !view.transport_supported}
     onchange={(next) => void save({ ...view.settings, record_caller_data: next })}
   />
   {#if view.collect_forced_off}
-    <p class="text-textMuted" data-testid="lappi-collect-off">LAPPI_COLLECT=0 is set, so nothing is recorded.</p>
+    <p class="text-textMuted" data-testid="lappi-collect-off">Recording is disabled by an environment variable, so nothing is recorded.</p>
   {/if}
   {#if view.store}
     <p class="text-textMuted" data-testid="lappi-store-status">
@@ -86,6 +89,13 @@
         : ""}{view.store.last_error ? ` · ${view.store.last_error}` : ""}
     </p>
   {/if}
+  <details class="pt-1 text-micro text-textMuted" data-testid="lappi-technical-details">
+    <summary class="cursor-pointer select-none hover:text-textPrimary">Technical details</summary>
+    <p class="mt-1 leading-snug">
+      Staged diffs travel over a local socket to the Lappi process on this computer, and optional caller counts are
+      saved in Lappi's held-out folder. Set <code>LAPPI_COLLECT=0</code> in the environment to force recording off{#if view.collect_forced_off} (currently active){/if}.
+    </p>
+  </details>
   {#if error}
     <p class="text-warn" role="alert">{error}</p>
     <button type="button" class="gp-btn text-meta px-2 py-0.5" disabled={busy} onclick={() => loader.retry()}>Try again</button>

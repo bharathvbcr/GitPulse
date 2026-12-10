@@ -205,7 +205,7 @@
         data-testid="work-blocked-verdict"
         role="status"
       >
-        <span>Manvi blocked the last action.</span>
+        <span>Manvi policy blocked the last action.</span>
         <button type="button" class="gp-btn ml-auto" title={manviFocusHint("activity")} onclick={() => openManviFocus("activity")}>
           Show activity
         </button>

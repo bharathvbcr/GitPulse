@@ -80,7 +80,7 @@ export const WELCOME_PILLARS: readonly WelcomePillar[] = [
   {
     id: "git-views",
     title: "Git + 5 Views",
-    detail: "Work, Mavi, Code, History, and Insights across 11 focused lenses.",
+    detail: "Work, Mavi (agent threads), Code, History, and Insights across 11 focused lenses.",
   },
   {
     id: "agents-worktrees",
@@ -95,7 +95,7 @@ export const WELCOME_PILLARS: readonly WelcomePillar[] = [
   {
     id: "local-privacy",
     title: "Local-First Privacy",
-    detail: "Explicit repository trust, on-demand OS prompts, zero hardware spying.",
+    detail: "Explicit repository trust, Manvi (policy checks), and Lappi (local commit helper).",
   },
 ];
 
@@ -124,7 +124,7 @@ export function workspaceSurfaces(os: HostOS): readonly WorkspaceSurfaceCard[] {
       id: "dock",
       name: "Terminal Dock",
       shortcut: shortcutTextLabel("⌃`", os),
-      summary: "Nested splits, Browser pane, and persistent waylode-ptyd shells across view switches.",
+      summary: "Nested splits, Browser pane, and persistent background shells across view switches.",
     },
   ];
 }
@@ -148,13 +148,13 @@ export const AGENT_TOOL_HIGHLIGHTS: readonly OptionalToolHighlight[] = [
   },
   {
     id: "devmap",
-    name: "DevCouncil (DevMap + Analysis)",
+    name: "DevCouncil (code map & analysis)",
     badge: "Optional CLI",
-    summary: "Structural code map (DevMap) for Code → Map plus dcstore, dcverify, and dcgrep for Manvi.",
+    summary: "Structural code map for Code → Map plus dcstore, dcverify, and dcgrep for Manvi (policy checks).",
   },
   {
     id: "manvi",
-    name: "Manvi",
+    name: "Manvi (policy checks)",
     badge: "Optional CLI",
     summary: "Local command policy gate, build leases, and optional local AI model routing.",
   },

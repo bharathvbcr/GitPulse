@@ -598,7 +598,7 @@
   </header>
   {#if storageNotice}<div class="source-notice" role="status">{storageNotice}</div>{/if}
   <details class="recovery-panel" data-testid="odb-proposal-panel">
-    <summary>Pure-ODB conflict proposals{#if proposalRefs.length > 0} · {proposalRefs.length}{/if}</summary>
+    <summary>Saved conflict proposals (Pure-ODB){#if proposalRefs.length > 0} · {proposalRefs.length}{/if}</summary>
     <div class="mt-2 flex flex-col gap-2">
       <div class="flex flex-wrap items-center gap-1.5">
         {#if proposalRefs.length > 0}
@@ -617,7 +617,7 @@
           class="gp-field min-w-56 flex-1 font-mono text-meta"
           data-testid="proposal-ref-input"
           bind:value={selectedProposalRef}
-          placeholder="refs/gitpulse/proposals/…"
+          placeholder="refs/waylode/proposals/…"
         />
         <button
           type="button"
@@ -692,13 +692,19 @@
               data-testid="proposal-build-tree-btn"
               disabled={proposalBuilding || proposalSnapshot.files.length === 0}
               onclick={() => void buildProposalTree()}
-            >{proposalBuilding ? "Building ODB tree…" : "Build resolved ODB tree"}</button>
+            >{proposalBuilding ? "Building resolved tree…" : "Build resolved tree"}</button>
           </div>
         </div>
       {/if}
       {#if resolvedProposalTree}
         <div class="source-notice" role="status" data-testid="proposal-resolved-tree">
-          Resolved ODB tree <code>{resolvedProposalTree.tree_oid}</code> ({resolvedProposalTree.resolved_files.length} file{resolvedProposalTree.resolved_files.length === 1 ? "" : "s"}).
+          <div>
+            Resolved tree built ({resolvedProposalTree.resolved_files.length} file{resolvedProposalTree.resolved_files.length === 1 ? "" : "s"}).
+          </div>
+          <details class="mt-1 text-micro text-textMuted" data-testid="proposal-tree-technical-details">
+            <summary class="cursor-pointer select-none hover:text-textPrimary">Technical details</summary>
+            <div class="mt-0.5">ODB tree <code>{resolvedProposalTree.tree_oid}</code></div>
+          </details>
         </div>
       {/if}
     </div>

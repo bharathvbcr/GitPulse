@@ -31,10 +31,10 @@ describe("the Ask Lappi switch", () => {
     expect(description).toContain("staged diff is sent to the local Lappi process");
   });
 
-  it("says where it goes, and that AI commit-message generation is separate", () => {
-    expect(description).toContain("local socket");
+  it("says AI commit-message generation is separate and has its own consent", () => {
     expect(description).toContain("separate from AI commit-message generation");
     expect(description).toContain("has its own consent");
+    expect(description).not.toContain("local socket");
   });
 
   // The first version of this file pinned "GitPulse sends it nowhere else".
@@ -58,5 +58,22 @@ describe("the record switch", () => {
     const description = descriptionOf("Record Lappi caller data (local only)");
     expect(description).toContain("never the patch or the message");
     expect(description).toContain("Nothing is uploaded");
+    expect(description).not.toContain("held-out folder");
+  });
+});
+
+describe("Lappi subtitle and technical details disclosure", () => {
+  it("explains Lappi's role in plain language and moves low-level details into a collapsed disclosure", () => {
+    expect(source).toContain("Lappi — Local commit-type helper");
+    const detailsStart = source.indexOf('data-testid="lappi-technical-details"');
+    expect(detailsStart).toBeGreaterThan(-1);
+    const detailsTag = source.slice(source.lastIndexOf("<details", detailsStart), source.indexOf(">", detailsStart) + 1);
+    expect(detailsTag).not.toContain(" open");
+    const detailsBlock = source.slice(detailsStart, source.indexOf("</details>", detailsStart));
+    expect(detailsBlock).toContain("Technical details");
+    expect(detailsBlock).toContain("local socket");
+    expect(detailsBlock).toContain("held-out folder");
+    expect(detailsBlock).toContain("LAPPI_COLLECT=0");
+    expect(source.slice(0, detailsStart)).not.toContain("LAPPI_COLLECT=0");
   });
 });

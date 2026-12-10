@@ -25,8 +25,8 @@ const EXAMPLES: Record<string, { hit: string[]; miss: string[] }> = {
   "repo map": { hit: ["Rebuild the repo map"], miss: ["Rebuild the code map", "repository map"] },
   codeintel: { hit: ["codeintel is stale", "Codeintel"], miss: ["codeintelStore", "code_intel"] },
   devmap: {
-    hit: ["Run devmap build", "devmap is stale", "(devmap)", "Install devmap."],
-    miss: ["DevMap", "devmap/status.json", "path/devmap", ".devmap", "devmapper", "devmap-cli", "mydevmap"],
+    hit: ["Run devmap build", "devmap is stale", "(devmap)", "Install devmap.", "DevMap", "No DevMap definition"],
+    miss: ["devmap/status.json", "path/devmap", ".devmap", "devmapper", "devmap-cli", "mydevmap"],
   },
   MANVI: { hit: ["MANVI blocked this", "Ask MANVI."], miss: ["Manvi blocked this", "manvi", "MANVIA"] },
   harness: {
@@ -186,9 +186,9 @@ describe("case sensitivity where case is the point", () => {
     expect(findBannedTerms("Manvi policy blocked this.")).toEqual([]);
   });
 
-  it("bans lowercase devmap and leaves DevMap, the CLI's product name", () => {
-    expect(findBannedTerms("DevMap").map((b) => b.term)).toEqual([]);
-    expect(findBannedTerms("Install DevMap in Settings").map((b) => b.term)).toEqual([]);
+  it("bans both lowercase devmap and capitalized DevMap outside allow-listed files", () => {
+    expect(findBannedTerms("DevMap").map((b) => b.term)).toEqual(["devmap"]);
+    expect(findBannedTerms("No DevMap definition found").map((b) => b.term)).toEqual(["devmap"]);
     expect(findBannedTerms("devmap").map((b) => b.term)).toEqual(["devmap"]);
   });
 
