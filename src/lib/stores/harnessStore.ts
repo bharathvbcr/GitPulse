@@ -80,11 +80,26 @@ export interface Guarded<T> {
   output: T;
 }
 
+/**
+ * Authoritative cross-surface governance summary emitted by `manvi serve`
+ * (matching `tui.Status.StrictSummary` in Manvi).
+ */
+export interface GovernanceSummary {
+  posture_tier: "strict" | "dev" | "yolo" | string;
+  serve_posture: string;
+  strict_run: boolean;
+  non_strict_reasons: string[];
+  weakened_flags: string[];
+  degraded_checks: string[];
+  active_grant_count: number;
+}
+
 export interface HarnessStatus {
   available: boolean;
   binary: string;
   protocol: number;
   posture: string;
+  governance?: GovernanceSummary | null;
   ops: string[];
   error: string;
   error_code: string;
@@ -283,6 +298,8 @@ export function describeAiTarget(readiness: AiReadiness): string {
 
 export interface HarnessState {
   harness: HarnessStatus | null;
+  /** Authoritative governance summary from the sidecar (`governance.status` / `hello`). */
+  governance: GovernanceSummary | null;
   ai: AiStatus | null;
   /**
    * The local model the user pinned, or null to let discovery choose. Manvi's
@@ -397,6 +414,7 @@ function retainHarnessError(
     return {
       ...incoming,
       available: false,
+      governance: null,
       ops: [],
       error: current.error,
       error_code: current.error_code,
@@ -423,6 +441,7 @@ function unavailableHarness(
     binary: current?.binary ?? "",
     protocol: current?.protocol ?? 0,
     posture: current?.posture ?? "",
+    governance: null,
     ops: [],
     error: statusFailure(detail),
     error_code: "status_unavailable",
@@ -539,6 +558,7 @@ export function createHarnessStore(deps: HarnessStoreDeps = {}) {
   let nextVerdictGeneration = 0;
   const { subscribe, update } = writable<HarnessState>({
     harness: null,
+    governance: null,
     ai: null,
     preferred: loadPreferred(),
     claudeCredential: { status: null, error: null },
@@ -754,6 +774,37 @@ export function createHarnessStore(deps: HarnessStoreDeps = {}) {
     return true;
   }
 
+  let governanceToken = 0;
+
+  /**
+   * Fetches the authoritative governance summary from the Rust sidecar bridge
+   * (`cmd_governance_status`), which queries `manvi serve`'s `governance.status`
+   * op or falls back cleanly to protocol v1 `posture` + `grants::view`.
+   */
+  async function refreshGovernance(repoPath?: string | null): Promise<GovernanceSummary | null> {
+    const token = ++governanceToken;
+    const activePath =
+      repoPath !== undefined
+        ? repoPath
+        : ledgerBuckets.get(activeRepositoryKey)?.repoPath || null;
+    try {
+      const summary = await invokeFn<GovernanceSummary | null>("cmd_governance_status", {
+        repoPath: activePath || null,
+      });
+      if (token !== governanceToken) return null;
+      if (summary) {
+        update((s) => ({ ...s, governance: summary }));
+        return summary;
+      }
+      return get({ subscribe }).governance;
+    } catch {
+      if (token !== governanceToken) return null;
+      const fallback = get({ subscribe }).harness?.governance ?? null;
+      if (fallback) update((s) => ({ ...s, governance: fallback }));
+      return fallback;
+    }
+  }
+
   function activateRepository(repoPath: string | null): void {
     if (!repoPath) {
       if (activeRepositoryKey === UNSCOPED_REPOSITORY) return;
@@ -762,6 +813,7 @@ export function createHarnessStore(deps: HarnessStoreDeps = {}) {
         UNSCOPED_REPOSITORY,
         ledgerBuckets.get(UNSCOPED_REPOSITORY)!,
       );
+      if (get({ subscribe }).harness?.available) void refreshGovernance(null);
       return;
     }
     const { key, bucket } = bucketFor(repoPath);
@@ -774,6 +826,7 @@ export function createHarnessStore(deps: HarnessStoreDeps = {}) {
     if (key === activeRepositoryKey) return;
     activeRepositoryKey = key;
     publishBucket(key, bucket);
+    if (get({ subscribe }).harness?.available) void refreshGovernance(bucket.repoPath);
   }
 
   function currentPreferred(): AiSelection | null {
@@ -875,13 +928,19 @@ export function createHarnessStore(deps: HarnessStoreDeps = {}) {
         model: preferred?.model ?? null,
       });
       if (token !== probeToken) return null;
-      update((s) => ({
-        ...s,
-        ai,
-        harness: retainHarnessError(s.harness, ai.harness),
-        isProbing: false,
-        error: null,
-      }));
+      update((s) => {
+        const harness = retainHarnessError(s.harness, ai.harness);
+        return {
+          ...s,
+          ai,
+          harness,
+          governance: harness.available
+            ? (harness.governance ?? s.governance)
+            : null,
+          isProbing: false,
+          error: null,
+        };
+      });
       // Cloud bills a credential GitPulse checks itself. Every refresh path
       // (startup, Refresh, Reconnect, a change of mode) ends here, so a stale
       // or stuck answer clears.
@@ -1045,7 +1104,13 @@ export function createHarnessStore(deps: HarnessStoreDeps = {}) {
       try {
         const harness = await invokeFn<HarnessStatus>("cmd_harness_status");
         if (token !== probeToken) return null;
-        update((s) => ({ ...s, harness, error: null }));
+        update((s) => ({
+          ...s,
+          harness,
+          governance: harness.available ? (harness.governance ?? s.governance) : null,
+          error: null,
+        }));
+        if (harness.available) void refreshGovernance();
       } catch (err: unknown) {
         if (token !== probeToken) return null;
         update((s) => ({
@@ -1066,7 +1131,12 @@ export function createHarnessStore(deps: HarnessStoreDeps = {}) {
       try {
         const harness = await invokeFn<HarnessStatus>("cmd_harness_reconnect");
         if (token !== probeToken) return null;
-        update((s) => ({ ...s, harness, error: null }));
+        update((s) => ({
+          ...s,
+          harness,
+          governance: harness.available ? (harness.governance ?? null) : null,
+          error: null,
+        }));
       } catch (err: unknown) {
         if (token !== probeToken) return null;
         update((s) => ({
@@ -1110,6 +1180,9 @@ export function createHarnessStore(deps: HarnessStoreDeps = {}) {
 
     /** Re-asks which Claude credential applies (after a fix in Settings). */
     refreshClaudeCredential,
+
+    /** Refreshes the authoritative governance summary from the sidecar. */
+    refreshGovernance,
 
     recordVerdict: (verdict: PolicyVerdict | null, repoPath?: string) => {
       const target = repoPath
@@ -1340,6 +1413,12 @@ export const harnessStore = createHarnessStore();
 
 /** The one readiness every AI control reads (see [`deriveAiReadiness`]). */
 export const aiReadiness = derived(harnessStore, deriveAiReadiness);
+
+/** The authoritative governance summary shared by all GUI surfaces. */
+export const activeGovernance = derived(
+  harnessStore,
+  (state) => state.governance ?? state.harness?.governance ?? null,
+);
 
 /** How a verdict is labelled in the UI. */
 export function verdictLabel(verdict: PolicyVerdict): string {

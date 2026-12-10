@@ -14,6 +14,7 @@ pub const PROTOCOL_VERSION: i64 = 1;
 pub const OP_HELLO: &str = "hello";
 pub const OP_POLICY_CHECK_FILE: &str = "policy.check.file";
 pub const OP_POLICY_CHECK_COMMAND: &str = "policy.check.command";
+pub const OP_GOVERNANCE_STATUS: &str = "governance.status";
 pub const OP_CAPABILITY_PROBE: &str = "capability.probe";
 pub const OP_LOCAL_SCAN: &str = "local.scan";
 pub const OP_CHAT_PREPARE: &str = "chat.prepare";
@@ -65,6 +66,10 @@ pub struct HelloResult {
     pub ops: Vec<String>,
     #[serde(default)]
     pub posture: String,
+    /// Authoritative cross-surface governance summary from `manvi serve`.
+    /// `None` when talking to an older protocol v1 binary that predates it.
+    #[serde(default)]
+    pub governance: Option<GovernanceSummary>,
     /// Coding agents the running harness has a *managed* adapter for.
     ///
     /// `None` means this build did not say — every Manvi that predates the
@@ -95,6 +100,84 @@ pub struct OpLimit {
     /// Zero for an op Manvi answers inline and never holds.
     #[serde(default)]
     pub deadline_ms: u64,
+}
+
+/// Authoritative cross-surface governance summary emitted by `manvi serve`
+/// (in `hello` and `governance.status`) matching `tui.Status.StrictSummary`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GovernanceSummary {
+    /// Canonical posture tier: `"strict"`, `"dev"`, or `"yolo"`.
+    #[serde(default)]
+    pub posture_tier: String,
+    /// Serve-plane posture: `"host"` or `"devcouncil"`.
+    #[serde(default)]
+    pub serve_posture: String,
+    /// True only when no posture relaxation, weakened flag, degraded check, or
+    /// active override grant applies.
+    #[serde(default)]
+    pub strict_run: bool,
+    /// Human-readable clauses explaining why `strict_run` is false, matching
+    /// Manvi TUI's `Status.StrictSummary` verbatim.
+    #[serde(default)]
+    pub non_strict_reasons: Vec<String>,
+    /// Safety flags sitting off their safest defaults.
+    #[serde(default)]
+    pub weakened_flags: Vec<String>,
+    /// Checks that could not run in this session.
+    #[serde(default)]
+    pub degraded_checks: Vec<String>,
+    /// Number of active override grants.
+    #[serde(default)]
+    pub active_grant_count: usize,
+}
+
+impl GovernanceSummary {
+    /// Builds a governance summary from legacy protocol v1 `hello.posture` plus
+    /// active repository grants when talking to an older `manvi` binary that
+    /// omits `governance` and `governance.status`.
+    pub fn from_legacy(posture: &str, active_grant_count: usize) -> Self {
+        let serve_posture = posture.trim().to_ascii_lowercase();
+        let posture_tier = match serve_posture.as_str() {
+            "devcouncil" | "strict" => "strict".to_string(),
+            "yolo" => "yolo".to_string(),
+            "host" | "dev" | "" => "dev".to_string(),
+            other => other.to_string(),
+        };
+        let mut non_strict_reasons = Vec::new();
+        match posture_tier.as_str() {
+            "dev" => non_strict_reasons.push("dev posture demotes scope rules".to_string()),
+            "yolo" => non_strict_reasons
+                .push("yolo posture: all gates off, nothing contained".to_string()),
+            _ => {}
+        }
+        if active_grant_count > 0 {
+            non_strict_reasons.push(format!("{active_grant_count} override(s) applied"));
+        }
+        Self {
+            posture_tier,
+            serve_posture,
+            strict_run: non_strict_reasons.is_empty(),
+            non_strict_reasons,
+            weakened_flags: Vec::new(),
+            degraded_checks: Vec::new(),
+            active_grant_count,
+        }
+    }
+
+    /// Folds repository-observed active grants into a summary when `manvi serve`
+    /// had no grant ledger loaded (`active_grant_count == 0`).
+    pub fn with_active_grants(mut self, active_grant_count: usize) -> Self {
+        if active_grant_count == 0 || self.active_grant_count >= active_grant_count {
+            return self;
+        }
+        self.active_grant_count = active_grant_count;
+        self.non_strict_reasons
+            .retain(|r| !r.ends_with("override(s) applied"));
+        self.non_strict_reasons
+            .push(format!("{active_grant_count} override(s) applied"));
+        self.strict_run = false;
+        self
+    }
 }
 
 /// What the installed harness says about its adapter for one provider.

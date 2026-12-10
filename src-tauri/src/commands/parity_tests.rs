@@ -572,3 +572,103 @@ fn the_commit_graph_write_runs_the_previewed_and_judged_line() {
     let again = tauri::async_runtime::block_on(cmd_commit_graph_write(repo, preview.argv));
     assert!(again.is_err(), "a fresh graph offers no second write");
 }
+
+#[cfg(unix)]
+#[test]
+fn governance_status_deserializes_structured_summary_from_new_protocol() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let serial = sidecar::test_serial();
+    let gate = tempfile::tempdir().expect("gate dir");
+    let script = gate.path().join("fake-governance");
+    let body = r#"#!/bin/sh
+reply() {
+  id=$(printf '%s' "$1" | sed -n 's/^{"id":"\([0-9]*\)".*/\1/p')
+  printf '{"id":"%s","ok":true,"result":%s}\n' "$id" "$2"
+}
+IFS= read -r line || exit 1
+reply "$line" '{"protocol":1,"ops":["hello","governance.status","policy.check.command","policy.check.file"],"posture":"host","governance":{"posture_tier":"yolo","serve_posture":"host","strict_run":false,"non_strict_reasons":["yolo posture: all gates off, nothing contained","1 check(s) could not run"],"weakened_flags":["harness.posture=yolo (cli)"],"degraded_checks":["repomap"],"active_grant_count":0}}'
+while IFS= read -r line; do
+  reply "$line" '{"posture_tier":"yolo","serve_posture":"host","strict_run":false,"non_strict_reasons":["yolo posture: all gates off, nothing contained","1 check(s) could not run","2 override(s) applied"],"weakened_flags":["harness.posture=yolo (cli)"],"degraded_checks":["repomap"],"active_grant_count":2}'
+done
+"#;
+    std::fs::write(&script, body).expect("write fake gate");
+    std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let _binding = sidecar::bind_test_binary(&serial, script.to_string_lossy());
+
+    let status = crate::harness::HarnessStatus::probe();
+    assert!(status.available);
+    let hello_gov = status.governance.expect("hello governance summary");
+    assert_eq!(hello_gov.posture_tier, "yolo");
+    assert_eq!(hello_gov.serve_posture, "host");
+    assert!(!hello_gov.strict_run);
+    assert_eq!(hello_gov.degraded_checks, vec!["repomap"]);
+
+    let live = tauri::async_runtime::block_on(cmd_governance_status(None))
+        .expect("governance.status result");
+    assert_eq!(live.posture_tier, "yolo");
+    assert!(!live.strict_run);
+    assert_eq!(live.active_grant_count, 2);
+    assert_eq!(
+        live.non_strict_reasons,
+        vec![
+            "yolo posture: all gates off, nothing contained",
+            "1 check(s) could not run",
+            "2 override(s) applied",
+        ]
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn governance_status_falls_back_cleanly_for_protocol_v1_binaries() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let serial = sidecar::test_serial();
+    let gate = tempfile::tempdir().expect("gate dir");
+    let script = gate.path().join("fake-legacy-v1");
+    // Older protocol v1 binary: omits `governance` in hello and does not serve `governance.status`.
+    let body = r#"#!/bin/sh
+reply() {
+  id=$(printf '%s' "$1" | sed -n 's/^{"id":"\([0-9]*\)".*/\1/p')
+  printf '{"id":"%s","ok":true,"result":%s}\n' "$id" "$2"
+}
+IFS= read -r line || exit 1
+reply "$line" '{"protocol":1,"ops":["hello","policy.check.command","policy.check.file"],"posture":"devcouncil"}'
+while IFS= read -r line; do
+  reply "$line" '{}'
+done
+"#;
+    std::fs::write(&script, body).expect("write legacy fake gate");
+    std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let _binding = sidecar::bind_test_binary(&serial, script.to_string_lossy());
+
+    // Create a repo with one active grant in .devcouncil/harness-grants.json
+    let repo = tempfile::tempdir().expect("repo dir");
+    let dc_dir = repo.path().join(".devcouncil");
+    std::fs::create_dir_all(&dc_dir).unwrap();
+    std::fs::write(
+        dc_dir.join("harness-grants.json"),
+        r#"[{"id":"g-1","grantor":{"authority":"human","id":"op"},"reason":"release","scope":{"task_id":"T-1","rules":["scope.unplanned"],"paths":["src/a.ts"],"once":false},"issued_at":"2026-01-01T00:00:00Z","expires_at":"2099-01-01T00:00:00Z","consumed":false}]"#,
+    )
+    .unwrap();
+
+    // Without repo path: devcouncil legacy posture maps cleanly to strict.
+    let status = crate::harness::HarnessStatus::probe();
+    assert!(status.available);
+    let hello_gov = status.governance.expect("fallback governance summary");
+    assert_eq!(hello_gov.posture_tier, "strict");
+    assert_eq!(hello_gov.serve_posture, "devcouncil");
+    assert!(hello_gov.strict_run);
+    assert!(hello_gov.non_strict_reasons.is_empty());
+
+    // With repo path: active grant from harness-grants.json flips strict_run to false.
+    let with_repo = tauri::async_runtime::block_on(cmd_governance_status(Some(
+        repo.path().to_string_lossy().into_owned(),
+    )))
+    .expect("fallback governance with repo grants");
+    assert_eq!(with_repo.posture_tier, "strict");
+    assert!(!with_repo.strict_run);
+    assert_eq!(with_repo.active_grant_count, 1);
+    assert_eq!(with_repo.non_strict_reasons, vec!["1 override(s) applied"]);
+}

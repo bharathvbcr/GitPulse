@@ -882,6 +882,7 @@ pub fn run() {
             cmd_undo_op_snapshot,
             cmd_harness_status,
             cmd_harness_reconnect,
+            cmd_governance_status,
             cmd_claude_key_status,
             cmd_claude_key_save,
             cmd_claude_key_delete,

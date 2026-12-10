@@ -160,10 +160,138 @@ pub(super) fn harness_join_failure(error: String) -> crate::harness::HarnessStat
         binary: String::new(),
         protocol: 0,
         posture: String::new(),
+        governance: None,
         ops: Vec::new(),
         error,
         error_code: "unavailable".into(),
     }
+}
+
+/// Minimal RFC3339 UTC/offset timestamp parser returning Unix epoch seconds.
+/// Returns `None` if the timestamp cannot be parsed.
+fn parse_rfc3339_unix_secs(s: &str) -> Option<i64> {
+    let s = s.trim();
+    if s.len() < 20 {
+        return None;
+    }
+    let bytes = s.as_bytes();
+    if bytes[4] != b'-'
+        || bytes[7] != b'-'
+        || (bytes[10] != b'T' && bytes[10] != b't' && bytes[10] != b' ')
+        || bytes[13] != b':'
+        || bytes[16] != b':'
+    {
+        return None;
+    }
+    let year: i64 = s[0..4].parse().ok()?;
+    let month: i64 = s[5..7].parse().ok()?;
+    let day: i64 = s[8..10].parse().ok()?;
+    let hour: i64 = s[11..13].parse().ok()?;
+    let min: i64 = s[14..16].parse().ok()?;
+    let sec: i64 = s[17..19].parse().ok()?;
+    if !(1..=12).contains(&month) || !(1..=31).contains(&day) || hour > 23 || min > 59 || sec > 60 {
+        return None;
+    }
+    let mut rest = &s[19..];
+    if let Some(after_dot) = rest.strip_prefix('.') {
+        let frac_len = after_dot.bytes().take_while(|b| b.is_ascii_digit()).count();
+        rest = &after_dot[frac_len..];
+    }
+    let tz_offset_secs: i64 = if rest.eq_ignore_ascii_case("Z") {
+        0
+    } else if rest.len() == 6
+        && (rest.starts_with('+') || rest.starts_with('-'))
+        && rest.as_bytes()[3] == b':'
+    {
+        let sign = if rest.starts_with('+') { 1 } else { -1 };
+        let tz_h: i64 = rest[1..3].parse().ok()?;
+        let tz_m: i64 = rest[4..6].parse().ok()?;
+        sign * (tz_h * 3600 + tz_m * 60)
+    } else {
+        return None;
+    };
+    // Howard Hinnant's days_from_civil algorithm (Gregorian calendar -> days since 1970-01-01).
+    let y = year - if month <= 2 { 1 } else { 0 };
+    let era = if y >= 0 { y } else { y - 399 } / 400;
+    let yoe = y - era * 400;
+    let doy = (153 * (month + if month > 2 { -3 } else { 9 }) + 2) / 5 + day - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    let days = era * 146097 + doe - 719468;
+    Some(days * 86400 + hour * 3600 + min * 60 + sec - tz_offset_secs)
+}
+
+/// Counts active (non-consumed, non-expired) grants in `<repo>/.devcouncil/harness-grants.json`.
+fn active_repo_grant_count(repo_path: Option<&str>) -> usize {
+    let Some(repo) = repo_path.map(str::trim).filter(|s| !s.is_empty()) else {
+        return 0;
+    };
+    let view = crate::grants::view(repo);
+    if !view.available {
+        return 0;
+    }
+    let now_secs = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0);
+    view.grants
+        .iter()
+        .filter(|g| {
+            if g.consumed {
+                return false;
+            }
+            if g.expires_at.trim().is_empty() {
+                return true;
+            }
+            parse_rfc3339_unix_secs(&g.expires_at)
+                .map(|exp| exp > now_secs)
+                .unwrap_or(true)
+        })
+        .count()
+}
+
+/// Queries the sidecar's authoritative `GovernanceSummary`, falling back cleanly
+/// to legacy protocol v1 `hello.posture` + `grants::view` when talking to an
+/// older `manvi` binary that omits `governance` and `governance.status`.
+pub(crate) fn governance_status_for(
+    repo_path: Option<&str>,
+) -> Option<crate::harness::GovernanceSummary> {
+    let (_, hello) = crate::harness::sidecar::handshake().ok()?;
+    let repo_grants = active_repo_grant_count(repo_path);
+
+    if hello
+        .ops
+        .iter()
+        .any(|op| op == crate::harness::protocol::OP_GOVERNANCE_STATUS)
+    {
+        let params = repo_path
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(|root| serde_json::json!({ "root": root }));
+        if let Ok(summary) = crate::harness::sidecar::call_typed::<crate::harness::GovernanceSummary>(
+            crate::harness::protocol::OP_GOVERNANCE_STATUS,
+            params,
+            crate::harness::DEFAULT_CALL_TIMEOUT,
+        ) {
+            return Some(summary.with_active_grants(repo_grants));
+        }
+    }
+
+    let base = hello.governance.unwrap_or_else(|| {
+        crate::harness::GovernanceSummary::from_legacy(&hello.posture, repo_grants)
+    });
+    Some(base.with_active_grants(repo_grants))
+}
+
+#[tauri::command(async)]
+pub async fn cmd_governance_status(
+    repo_path: Option<String>,
+) -> Option<crate::harness::GovernanceSummary> {
+    off_thread(move || {
+        Ok::<_, String>(governance_status_for(repo_path.as_deref())).map_err(CommandError::from)
+    })
+    .await
+    .ok()
+    .flatten()
 }
 
 #[tauri::command(async)]

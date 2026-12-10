@@ -19,6 +19,12 @@
     Sparkles,
   } from "@lucide/svelte";
   import { MAVI_MODES, MAVI_SSH_MODE_NOTE, maviModesFor, type MaviModeId } from "../../mavi/client";
+  import { activeGovernance, harnessStore } from "../../stores/harnessStore";
+  import {
+    formatNonStrictBanner,
+    governancePostureTier,
+    harnessPostureLabel,
+  } from "../../harness/availability";
   import { portal } from "../../dom/portal";
   import { LAYERS } from "../../ui/layers";
   import { popupEnter } from "../../ui/headerMotion";
@@ -68,6 +74,10 @@
   let modes = $derived(maviModesFor(remote));
   let ModeIcon = $derived(MODE_ICONS[modeInfo.id]);
   let isBusy = $derived(busy || submitting);
+  let governance = $derived($activeGovernance);
+  let postureTier = $derived(governancePostureTier(governance, $harnessStore.harness?.posture));
+  let postureLabel = $derived(harnessPostureLabel(postureTier ?? $harnessStore.harness?.posture));
+  let nonStrictBanner = $derived(formatNonStrictBanner(governance));
 
   let popoverOptions: PopoverOptions = $derived({
     anchor: { kind: "element", element: triggerEl, gap: 6, place, align: "start" },
@@ -257,6 +267,41 @@
           {/each}
           {#if remote}
             <p class="px-2 pt-1 pb-0.5 text-micro text-textMuted leading-snug" data-testid="mavi-mode-remote-note">{MAVI_SSH_MODE_NOTE}</p>
+          {/if}
+          {#if governance || postureTier}
+            <div
+              class="mt-1 border-t border-edge px-2 pt-2 pb-1 space-y-1 text-micro"
+              data-testid="mavi-mode-manvi-governance"
+            >
+              <div class="flex items-center justify-between gap-2">
+                <span class="text-textMuted font-medium">Manvi policy boundary</span>
+                <span
+                  class="gp-chip font-mono"
+                  data-kind="label"
+                  data-tone={postureTier === "yolo" ? "danger" : governance && !governance.strict_run ? "warn" : "ok"}
+                >
+                  {postureTier ?? "unknown"}
+                </span>
+              </div>
+              {#if postureLabel}
+                <p class="text-textMuted leading-snug">{postureLabel}</p>
+              {/if}
+              {#if nonStrictBanner}
+                <p
+                  class="rounded-md px-1.5 py-1 leading-snug {postureTier === 'yolo' ? 'bg-danger/10 text-danger' : 'bg-warning/10 text-warning'}"
+                  data-testid="mavi-mode-governance-warning"
+                >
+                  {nonStrictBanner}
+                </p>
+              {/if}
+              {#if governance && (governance.degraded_checks.length > 0 || governance.active_grant_count > 0)}
+                <p class="text-textMuted font-mono">
+                  {#if governance.degraded_checks.length > 0}{governance.degraded_checks.length} degraded{/if}
+                  {#if governance.degraded_checks.length > 0 && governance.active_grant_count > 0} · {/if}
+                  {#if governance.active_grant_count > 0}{governance.active_grant_count} granted{/if}
+                </p>
+              {/if}
+            </div>
           {/if}
         </div>
       {/if}

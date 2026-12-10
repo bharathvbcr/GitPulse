@@ -49,6 +49,7 @@
   import { repoWindowTitle, syncWindowChrome } from "./lib/desktop/windowChrome";
   import Logo from "./lib/components/Logo.svelte";
   import HarnessBadge from "./lib/components/HarnessBadge.svelte";
+  import GovernanceStrictBanner from "./lib/components/GovernanceStrictBanner.svelte";
   import Sidebar from "./lib/components/Sidebar.svelte";
   import RepoPaneRecovery from "./lib/components/RepoPaneRecovery.svelte";
   import {
@@ -1864,6 +1865,7 @@
   </svelte:boundary>
 
   <!-- Global Toast Notification Queue -->
+  <GovernanceStrictBanner />
   <ToastContainer />
   <LazyMount load={loadInterruptedAgentsNotice} name="The interrupted-agents notice" />
   {#if !isPopoutMode}
