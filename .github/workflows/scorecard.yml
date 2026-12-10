@@ -12,8 +12,8 @@ on:
   branch_protection_rule:
   workflow_dispatch:
 
-# Fail closed: read-only by default; the one job below adds what it needs.
-permissions: read-all
+# Fail closed: jobs declare their own scopes below.
+permissions: {}
 
 jobs:
   analysis:
