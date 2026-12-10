@@ -393,6 +393,9 @@ export function workflowPolicyFindings(dir) {
         (index) => `${name}: taiki-e/install-action #${index + 1} names no tool, so it installs nothing`,
       ),
       ...concurrencyFindings(text).map((issue) => `${name}: ${issue}`),
+      ...actionsWritePermissions(text).map(
+        (grant) => `${name}: ${grant} grants unnecessary Actions write access`,
+      ),
     ];
   });
 }
@@ -781,6 +784,128 @@ export function topLevelPermissionFindings(yaml) {
               ? "empty value"
               : JSON.stringify(level.value);
       findings.push(`top-level permissions.${scope} must be "read" or "none" (got ${got})`);
+    }
+  }
+  return findings;
+}
+
+/**
+ * Entries of a flat `{ k: v, ... }` flow mapping; null when it nests or is not
+ * a `{...}` mapping.
+ *
+ * @param {string} text
+ * @returns {Map<string, string> | null}
+ */
+function flatFlowMapping(text) {
+  if (!text.startsWith("{") || !text.endsWith("}")) return null;
+  const inner = text.slice(1, -1).trim();
+  /** @type {Map<string, string>} */
+  const entries = new Map();
+  if (inner === "") return entries;
+  /** @type {string[]} */
+  const parts = [];
+  let start = 0;
+  for (let i = 0; i < inner.length; i += 1) {
+    const ch = inner[i];
+    if (ch === "'" || ch === '"') {
+      const quoted = readQuoted(inner, i);
+      if (!quoted) return null;
+      i = quoted.end - 1;
+    } else if (ch === "[" || ch === "]" || ch === "{" || ch === "}") {
+      return null;
+    } else if (ch === ",") {
+      parts.push(inner.slice(start, i));
+      start = i + 1;
+    }
+  }
+  parts.push(inner.slice(start));
+  for (const part of parts) {
+    const trimmed = part.trim();
+    if (trimmed === "") continue;
+    const entry = splitKey(trimmed);
+    if (!entry) return null;
+    let value = entry.rest;
+    if (value.startsWith("'") || value.startsWith('"')) {
+      const quoted = readQuoted(value, 0);
+      if (!quoted || value.slice(quoted.end).trim() !== "") return null;
+      value = quoted.value;
+    }
+    entries.set(entry.key, value);
+  }
+  return entries;
+}
+
+/**
+ * Inspects a single `permissions` node (workflow-level or job-level) and
+ * returns findings if it grants `actions: write` or `permissions: write-all`.
+ *
+ * @param {YamlNode | undefined} node
+ * @param {string} scope
+ * @returns {string[]}
+ */
+function actionsWriteInPermissionsNode(node, scope) {
+  if (node === undefined) return [];
+  if (node instanceof Map) {
+    for (const [key, value] of node) {
+      if (
+        key.toLowerCase() === "actions" &&
+        !Array.isArray(value) &&
+        !(value instanceof Map) &&
+        value.kind === "scalar" &&
+        value.value.trim().toLowerCase() === "write"
+      ) {
+        return [`${scope} \`actions: write\``];
+      }
+    }
+    return [];
+  }
+  if (!Array.isArray(node) && node.kind === "scalar") {
+    if (node.value.trim().toLowerCase() === "write-all") {
+      return [`${scope} \`permissions: write-all\``];
+    }
+    return [];
+  }
+  if (!Array.isArray(node) && node.kind === "flow") {
+    const entries = flatFlowMapping(node.text);
+    if (entries === null) {
+      return [`${scope} \`permissions\` could not be parsed (${node.text})`];
+    }
+    for (const [key, value] of entries) {
+      if (key.toLowerCase() === "actions" && value.trim().toLowerCase() === "write") {
+        return [`${scope} \`actions: write\``];
+      }
+    }
+    return [];
+  }
+  return [];
+}
+
+/**
+ * Workflow-level and job-level `permissions` grants that enable `actions: write`
+ * or `permissions: write-all`. `actions: read`, `permissions: read-all`, and
+ * `permissions: {}` are permitted.
+ *
+ * @param {string} yaml
+ * @returns {string[]}
+ */
+export function actionsWritePermissions(yaml) {
+  /** @type {YamlNode} */
+  let root;
+  try {
+    root = parseWorkflowYaml(yaml);
+  } catch (error) {
+    if (!(error instanceof YamlError)) throw error;
+    return [`workflow YAML could not be parsed (${error.message})`];
+  }
+  if (!(root instanceof Map)) return [];
+  /** @type {string[]} */
+  const findings = [...actionsWriteInPermissionsNode(root.get("permissions"), "workflow-level")];
+  const jobs = root.get("jobs");
+  if (jobs instanceof Map) {
+    for (const [jobId, job] of jobs) {
+      if (job instanceof Map) {
+        findings.push(...actionsWriteInPermissionsNode(job.get("permissions"), `job "${jobId}"`));
+      }
     }
   }
   return findings;
