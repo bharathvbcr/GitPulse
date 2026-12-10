@@ -19,6 +19,7 @@
   import { eventMatchesBinding, resolveKeymap } from "./lib/keyboard/keymap";
   import { hostPlatform } from "./lib/stores/platformStore";
   import { toastStore } from "./lib/stores/toastStore";
+  import { symbolNavigationStore } from "./lib/stores/symbolNavigationStore";
   import { watchIncidents } from "./lib/terminal/incidentWatch";
   import { preflightProblem } from "./lib/repos/gitPreflight";
   import { harnessStore } from "./lib/stores/harnessStore";
@@ -104,6 +105,30 @@
 
   const showFirstRunCard = onboardingStore.showFirstRunCard;
   const setupWizard = onboardingStore.wizard;
+
+  // Keep visited `work` and `history` panes mounted behind `hidden` and `inert`
+  // so diff review scroll/selection state survives symbol jumps to `code`.
+  // Switching repositories resets these flags and clears the navigation stack
+  // so cached inactive panes do not accumulate across workspaces.
+  let visitedWorkPane = $state(false);
+  let visitedHistoryPane = $state(false);
+  let persistentPaneRepo: string | null = null;
+
+  $effect(() => {
+    const repo = $currentRepoPath;
+    const tab = $repoStore.activeTab;
+    untrack(() => {
+      if (repo !== persistentPaneRepo) {
+        persistentPaneRepo = repo;
+        visitedWorkPane = tab === "work";
+        visitedHistoryPane = tab === "history";
+        symbolNavigationStore.clearForRepoChange(repo);
+        return;
+      }
+      if (tab === "work" && !visitedWorkPane) visitedWorkPane = true;
+      if (tab === "history" && !visitedHistoryPane) visitedHistoryPane = true;
+    });
+  });
   import WorkspaceView from "./lib/components/WorkspaceView.svelte";
   import LazyView from "./lib/components/LazyView.svelte";
   import LazyMount from "./lib/components/LazyMount.svelte";
@@ -1954,25 +1979,43 @@
                  stores. The per-repository leaves are keyed where they live,
                  inside ViewSectionPanel. -->
             <div class="gp-view flex-1 flex flex-col min-w-0 min-h-0" style:visibility={viewCoveredByTerminal ? "hidden" : null} inert={viewCoveredByTerminal}>
-              {#if $repoStore.activeTab === "work"}
-                <WorkspaceView
-                  loadConflict={loadConflictEditor}
-                  loadGitHub={loadGitHubPanel}
-                  loadStack={loadCodeStackViewer}
-                />
-              {:else if $repoStore.activeTab === "mavi"}
+              {#if visitedWorkPane || $repoStore.activeTab === "work"}
+                {@const workActive = $repoStore.activeTab === "work"}
+                <div
+                  class={workActive ? "flex-1 flex flex-col min-w-0 min-h-0" : "hidden"}
+                  hidden={!workActive}
+                  inert={viewCoveredByTerminal || !workActive}
+                  data-persistent-pane="work"
+                >
+                  <WorkspaceView
+                    loadConflict={loadConflictEditor}
+                    loadGitHub={loadGitHubPanel}
+                    loadStack={loadCodeStackViewer}
+                  />
+                </div>
+              {/if}
+              {#if visitedHistoryPane || $repoStore.activeTab === "history"}
+                {@const historyActive = $repoStore.activeTab === "history"}
+                <div
+                  class={historyActive ? "flex-1 flex flex-col min-w-0 min-h-0" : "hidden"}
+                  hidden={!historyActive}
+                  inert={viewCoveredByTerminal || !historyActive}
+                  data-persistent-pane="history"
+                >
+                  <LazyView
+                    load={loadHistoryView}
+                    name="History"
+                    props={{ loadReflog: loadReflogViewer, loadSuspects: loadSuspectsList }}
+                  />
+                </div>
+              {/if}
+              {#if $repoStore.activeTab === "mavi"}
                 <LazyView load={loadMaviView} name="Mavi" />
               {:else if $repoStore.activeTab === "code"}
                 <LazyView
                   load={loadCodeView}
                   name="Code"
                   props={{ loadMap: loadRepoMapPanel }}
-                />
-              {:else if $repoStore.activeTab === "history"}
-                <LazyView
-                  load={loadHistoryView}
-                  name="History"
-                  props={{ loadReflog: loadReflogViewer, loadSuspects: loadSuspectsList }}
                 />
               {:else if $repoStore.activeTab === "insights"}
                 <LazyView
