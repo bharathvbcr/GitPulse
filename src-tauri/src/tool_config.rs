@@ -2194,6 +2194,11 @@ pub struct McpFamilySettings {
     /// `tools.json` written before this family existed leaves it off too.
     #[serde(default)]
     pub awake: bool,
+    /// Explicit opt-in allowing unauthenticated desktop IPC requests
+    /// (`Request::AgentDeliver` kickoff spawns and `Request::Browse`) without a
+    /// `gpst_` session capability token. Off by default.
+    #[serde(default)]
+    pub allow_unauthenticated_ipc: bool,
 }
 
 impl Default for McpFamilySettings {
@@ -2206,6 +2211,7 @@ impl Default for McpFamilySettings {
             insights: true,
             browser: true,
             awake: false,
+            allow_unauthenticated_ipc: false,
         }
     }
 }
@@ -4295,6 +4301,16 @@ pub fn save_idle_memory_mode(mode: IdleMemoryMode) -> Result<IdleMemoryMode, Str
 /// Stored lid-closed Keep Awake settings, or safe defaults.
 pub fn awake_settings() -> crate::desktop::awake::model::AwakeConfig {
     load().map(|cfg| cfg.awake).unwrap_or_default()
+}
+
+/// Whether the user has explicitly opted in to allowing unauthenticated
+/// desktop IPC requests (`Request::AgentDeliver` kickoff spawns and
+/// `Request::Browse`) without a `gpst_` session capability token. Defaults to
+/// `false`.
+pub fn allow_unauthenticated_ipc() -> bool {
+    load()
+        .map(|cfg| cfg.mcp.allow_unauthenticated_ipc)
+        .unwrap_or(false)
 }
 
 /// [`awake_settings`] read from `tools.json` in `dir`, for tests and hooks.

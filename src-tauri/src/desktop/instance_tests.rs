@@ -124,6 +124,7 @@ fn requests_are_bounded_before_anything_acts_on_them() {
         Request::Browse {
             repo: "/r".into(),
             url: "http://localhost:5173/".into(),
+            session_token: None,
         },
         Request::AgentSessionMeta {
             terminal_id: "term-123-1".into(),
@@ -179,18 +180,22 @@ fn requests_are_bounded_before_anything_acts_on_them() {
         Request::Browse {
             repo: "relative/repo".into(),
             url: "http://localhost:5173/".into(),
+            session_token: None,
         },
         Request::Browse {
             repo: "/a\0b".into(),
             url: "http://localhost:5173/".into(),
+            session_token: None,
         },
         Request::Browse {
             repo: "/r".into(),
             url: "https://example.com/".into(),
+            session_token: None,
         },
         Request::Browse {
             repo: "/r".into(),
             url: "file:///etc/passwd".into(),
+            session_token: None,
         },
         Request::Browse {
             repo: "/r".into(),
@@ -198,6 +203,7 @@ fn requests_are_bounded_before_anything_acts_on_them() {
                 "http://localhost/{}",
                 "x".repeat(crate::browser::MAX_URL_CHARS)
             ),
+            session_token: None,
         },
         Request::AgentSessionMeta {
             terminal_id: String::new(),
@@ -266,6 +272,7 @@ fn requests_are_bounded_before_anything_acts_on_them() {
 fn a_browse_request_reaches_the_owner_and_an_older_owner_refuses_it() {
     let dir = profile();
     let owner = primary(dir.path());
+    owner.set_allow_unauthenticated_ipc(true);
     let requests = recorder(&owner);
     crate::browser::ask_app_to_browse(dir.path(), "/repo", "http://localhost:5173/")
         .expect("the owner takes a browse request");
@@ -276,6 +283,7 @@ fn a_browse_request_reaches_the_owner_and_an_older_owner_refuses_it() {
         Request::Browse {
             repo: "/repo".into(),
             url: "http://localhost:5173/".into(),
+            session_token: None,
         }
     );
     let refused = crate::browser::ask_app_to_browse(dir.path(), "/repo", "https://example.com/")
@@ -2703,6 +2711,7 @@ fn agent_deliver_echoes_request_id_and_caps_concurrent_handlers_at_four() {
         branch: None,
         prompt: None,
         task_id: None,
+        session_token: None,
     };
 
     // Unattached owner refuses cleanly.
@@ -3048,4 +3057,109 @@ fn an_op_record_that_goes_unanswered_after_the_send_is_sent_unanswered() {
     assert!(sent.load(Ordering::Acquire));
     release_tx.send(()).unwrap();
     drop(owner);
+}
+
+#[test]
+fn unauthenticated_agent_deliver_kickoff_and_browse_are_rejected_by_default() {
+    let dir = profile();
+    let owner = primary(dir.path());
+    let socket = Paths::in_dir(&dir.path().canonicalize().unwrap()).socket;
+    let valid_token = crate::terminal::orchestrate::mint_session_token().unwrap();
+    let expected = valid_token.clone();
+
+    owner.attach_agent_deliver(Arc::new(move |_| {
+        Ok(serde_json::json!({ "ok": true, "spawn_outcome": "spawned" }))
+    }));
+    let requests = recorder(&owner);
+
+    let kickoff_req = |token: Option<String>| Request::AgentDeliver {
+        id: "ko-1".into(),
+        repo: "/repo/wt".into(),
+        peer_id: "kickoff".into(),
+        msg_id: "msg-ko-1".into(),
+        spawn: Some("terminal".into()),
+        provider: Some("claude".into()),
+        branch: Some("main".into()),
+        prompt: Some("run tests".into()),
+        task_id: Some("task-1".into()),
+        session_token: token,
+    };
+
+    // 1. Unauthenticated kickoff spawn is rejected by default.
+    let unauth_kickoff = Secondary::connect(&socket)
+        .ok()
+        .expect("reach owner")
+        .agent_deliver(&kickoff_req(None), Duration::from_secs(5));
+    assert!(
+        matches!(unauth_kickoff, Err(ref e) if e.contains("unauthenticated")),
+        "expected unauthenticated kickoff rejection, got {unauth_kickoff:?}"
+    );
+
+    // 2. Unauthenticated Browse is rejected by default.
+    let unauth_browse = Secondary::connect(&socket)
+        .ok()
+        .expect("reach owner")
+        .forward(&Request::Browse {
+            repo: "/repo/wt".into(),
+            url: "http://localhost:5173/".into(),
+            session_token: None,
+        });
+    assert!(
+        matches!(unauth_browse, Err(ref e) if e.contains("unauthenticated")),
+        "expected unauthenticated browse rejection, got {unauth_browse:?}"
+    );
+
+    // 3. Valid gpst_ session token passes once verifier is attached; wrong token is rejected.
+    owner.attach_session_token_verifier(Arc::new(move |tok| tok == expected));
+    let wrong_token = crate::terminal::orchestrate::mint_session_token().unwrap();
+    let bad_kickoff = Secondary::connect(&socket)
+        .ok()
+        .expect("reach owner")
+        .agent_deliver(&kickoff_req(Some(wrong_token)), Duration::from_secs(5));
+    assert!(
+        bad_kickoff.is_err(),
+        "forged token must be rejected: {bad_kickoff:?}"
+    );
+
+    let ok_kickoff = Secondary::connect(&socket)
+        .ok()
+        .expect("reach owner")
+        .agent_deliver(
+            &kickoff_req(Some(valid_token.clone())),
+            Duration::from_secs(5),
+        );
+    assert!(
+        ok_kickoff.is_ok(),
+        "valid token must succeed: {ok_kickoff:?}"
+    );
+
+    let ok_browse = Secondary::connect(&socket)
+        .ok()
+        .expect("reach owner")
+        .forward(&Request::Browse {
+            repo: "/repo/wt".into(),
+            url: "http://localhost:5173/".into(),
+            session_token: Some(valid_token.clone()),
+        });
+    assert!(
+        ok_browse.is_ok(),
+        "valid token browse must succeed: {ok_browse:?}"
+    );
+    let received = requests
+        .recv_timeout(Duration::from_secs(5))
+        .expect("browse delivered");
+    assert!(
+        matches!(received, Request::Browse { session_token: Some(ref t), .. } if t == &valid_token)
+    );
+
+    // 4. Explicit desktop opt-in allows unauthenticated kickoff when enabled.
+    owner.set_allow_unauthenticated_ipc(true);
+    let opted_in_kickoff = Secondary::connect(&socket)
+        .ok()
+        .expect("reach owner")
+        .agent_deliver(&kickoff_req(None), Duration::from_secs(5));
+    assert!(
+        opted_in_kickoff.is_ok(),
+        "explicit opt-in must permit unauthenticated kickoff: {opted_in_kickoff:?}"
+    );
 }

@@ -184,6 +184,12 @@ pub fn attach(app: &tauri::AppHandle) {
         primary.attach_agent_deliver(std::sync::Arc::new(move |request| {
             super::serve_agent_deliver(&deliver_app, request)
         }));
+        let auth_app = app.clone();
+        primary.attach_session_token_verifier(std::sync::Arc::new(move |token| {
+            use tauri::Manager as _;
+            let terminals = auth_app.state::<crate::terminal::TerminalSessions>();
+            crate::terminal::orchestrate::verify_active_session_token(&terminals, token)
+        }));
         primary.attach_awake_status(std::sync::Arc::new(super::awake::mailbox_status_json));
         primary.attach_awake_session(std::sync::Arc::new(|request| match request {
             super::instance::Request::AwakeSession {

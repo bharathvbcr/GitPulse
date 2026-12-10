@@ -391,6 +391,10 @@ pub(crate) fn reach_desktop_agent_deliver(
     {
         let profile = crate::browser::profile_dir()?;
         let owner = crate::desktop::instance::reach_owner(&profile, Duration::from_millis(800))?;
+        let session_token = crate::env_compat::var_compat(
+            crate::terminal::orchestrate::SESSION_TOKEN_ENV,
+            crate::terminal::orchestrate::LEGACY_SESSION_TOKEN_ENV,
+        );
         let req = crate::desktop::instance::Request::AgentDeliver {
             id: next_rpc_id("agtdlv"),
             repo: repo_root.to_string(),
@@ -401,6 +405,7 @@ pub(crate) fn reach_desktop_agent_deliver(
             branch,
             prompt,
             task_id,
+            session_token,
         };
         Some(owner.agent_deliver(&req, Duration::from_millis(3_200)))
     }

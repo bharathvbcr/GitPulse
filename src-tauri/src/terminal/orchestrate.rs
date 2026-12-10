@@ -555,7 +555,7 @@ pub(crate) fn mint_session_token() -> Result<String, String> {
     Ok(out)
 }
 
-fn is_well_formed_token(token: &str) -> bool {
+pub(crate) fn is_well_formed_token(token: &str) -> bool {
     let Some(hex) = token.strip_prefix(SESSION_TOKEN_PREFIX) else {
         return false;
     };
@@ -1111,6 +1111,25 @@ impl OrchestrationRegistry {
         self.inner
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// Verifies in constant time whether `token` matches any live session's
+    /// `Sha256` capability token digest held in memory.
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+    pub(crate) fn verify_any_active_token(&self, token: &str) -> bool {
+        let Ok(candidate) = hash_token(token) else {
+            return false;
+        };
+        let inner = self.lock();
+        let mut matched = false;
+        for record in inner.sessions.values() {
+            if let Some(stored) = record.token_hash.as_ref() {
+                if ct_eq_32(&candidate, stored) {
+                    matched = true;
+                }
+            }
+        }
+        matched
     }
 
     /// Starts the screen worker the first time a session has a screen. A
@@ -4998,6 +5017,13 @@ pub(crate) fn teardown_idle_repo_sessions(
         "closed_terminals": closed,
         "skipped_terminals": skipped,
     }))
+}
+
+/// Verifies whether `token` matches any live session's capability token held by
+/// `state` using constant-time `Sha256` digest comparison.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+pub(crate) fn verify_active_session_token(state: &TerminalSessions, token: &str) -> bool {
+    state.orchestration().verify_any_active_token(token)
 }
 
 /// Executes one [`OrchestrateCall`] against `state` under Option A lineage

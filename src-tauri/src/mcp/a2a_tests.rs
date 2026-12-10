@@ -487,6 +487,7 @@ fn kickoff_agent_spawn_routes_to_desktop_owner_over_instance_socket() {
         Claim::Primary(owner) => owner,
         _ => panic!("test must claim primary socket"),
     };
+    owner.set_allow_unauthenticated_ipc(true);
     let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
     let seen_sink = std::sync::Arc::clone(&seen);
     owner.attach_agent_deliver(std::sync::Arc::new(move |req| {
@@ -3156,6 +3157,7 @@ fn a_desktop_reply_with_no_outcome_is_not_reported_as_a_wake() {
         Claim::Primary(owner) => owner,
         _ => panic!("test must claim primary socket"),
     };
+    owner.set_allow_unauthenticated_ipc(true);
     owner.attach_agent_deliver(std::sync::Arc::new(move |_req| Ok(json!({ "ok": true }))));
 
     let res = handle_tool_call(

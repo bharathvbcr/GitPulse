@@ -53,6 +53,8 @@ mod git_argv_injection_tests;
 mod handoff_tests;
 pub(crate) mod handoff_tools;
 pub mod inspector;
+pub mod profiles;
+pub use profiles::{Profile, ProfileSet, ServerConfig};
 #[cfg(test)]
 mod kickoff_placement_tests;
 #[cfg(test)]
@@ -8905,9 +8907,17 @@ pub fn accept(req: JsonRpcRequest, era: &mut Era) -> Accepted {
     })
 }
 
-/// Execute an accepted request. This is the half that reads git and SQLite, so
-/// the transport runs it under a deadline and a panic guard.
+/// Execute an accepted request under the legacy full-catalog configuration.
+/// Prefer [`run_with_config`] when enforcing `WAYLODE_MCP_PROFILE` and
+/// `WAYLODE_MCP_ALLOWED_REPOS`.
 pub fn run(ready: Ready) -> JsonRpcResponse {
+    run_with_config(ready, &ServerConfig::legacy_full_compat())
+}
+
+/// Execute an accepted request under `config`, enforcing server-side
+/// `config.profiles` and `config.repo_allowlist` on `tools/call` before
+/// `handle_tool_call` runs.
+pub fn run_with_config(ready: Ready, config: &ServerConfig) -> JsonRpcResponse {
     let Ready {
         id,
         modern,
@@ -8927,10 +8937,24 @@ pub fn run(ready: Ready) -> JsonRpcResponse {
         // legacy clients use it as a liveness check. Answering it in the legacy
         // era only keeps those working without inventing a modern method.
         "ping" if !modern => ok(id, json!({})),
-        "tools/list" => match paged("tools", tools(), "tools", TOOLS_TTL_MS) {
-            Ok(result) => ok(id, result),
-            Err(error) => invalid_params(id, error.message()),
-        },
+        "tools/list" => {
+            let catalog = if config.profiles.is_full() {
+                tools()
+            } else {
+                tools()
+                    .into_iter()
+                    .filter(|tool| {
+                        tool.get("name")
+                            .and_then(Value::as_str)
+                            .is_some_and(|n| config.profiles.contains_tool(n))
+                    })
+                    .collect()
+            };
+            match paged("tools", catalog, "tools", TOOLS_TTL_MS) {
+                Ok(result) => ok(id, result),
+                Err(error) => invalid_params(id, error.message()),
+            }
+        }
         "resources/list" => match paged("resources", resources::list(), "resources", LIST_TTL_MS) {
             Ok(result) => ok(id, result),
             Err(error) => invalid_params(id, error.message()),
@@ -9007,6 +9031,23 @@ pub fn run(ready: Ready) -> JsonRpcResponse {
                 .get("repo_path")
                 .and_then(Value::as_str)
                 .map(str::to_string);
+            let canonical_name = canonical_tool_name(name);
+            if !config.profiles.contains_tool(canonical_name.as_ref())
+                && !config.profiles.contains_tool(name)
+            {
+                let profile_label = config.profiles.names().join(",");
+                let message = format!(
+                    "Tool '{name}' is not enabled in the active MCP profile ({profile_label})"
+                );
+                inspector::record_failed_call(name, repo_path_arg, started.elapsed(), &message);
+                return err(id, -32602, message, None);
+            }
+            if let Some(ref repo_path) = repo_path_arg {
+                if let Err(message) = config.check_repo_allowed(repo_path) {
+                    inspector::record_failed_call(name, repo_path_arg, started.elapsed(), &message);
+                    return err(id, -32001, message, None);
+                }
+            }
             match handle_tool_call(name, &arguments) {
                 Ok(payload) => {
                     let flags = inspector::extract_payload_flags(&payload);
@@ -11113,6 +11154,7 @@ mod tests {
                 _ => panic!("the test owns its profile's mailbox"),
             };
             assert_eq!(owner.mailbox_error(), None, "the mailbox is bound");
+            owner.set_allow_unauthenticated_ipc(true);
             let (sent, received) = std::sync::mpsc::channel();
             let sent = std::sync::Mutex::new(sent);
             owner.attach(move |request| {
@@ -11131,7 +11173,7 @@ mod tests {
                 "{receipt:?}"
             );
             match received.recv_timeout(std::time::Duration::from_secs(5)) {
-                Ok(Request::Browse { repo, url }) => {
+                Ok(Request::Browse { repo, url, .. }) => {
                     assert_eq!(url, "http://localhost:5173/app");
                     assert_eq!(
                         Some(repo.as_str()),
@@ -18403,6 +18445,73 @@ mod deferral_retry_tests {
         )
         .expect("decide held");
         assert_eq!(held["decision"]["allowed"], false, "{held}");
+    }
+
+    #[test]
+    fn tools_call_rejects_tools_outside_active_profile_before_execution() {
+        let config = ServerConfig {
+            profiles: ProfileSet::core(),
+            repo_allowlist: Vec::new(),
+        };
+        let req = JsonRpcRequest {
+            jsonrpc: "2.0".into(),
+            id: Some(json!(41)),
+            method: "tools/call".into(),
+            params: json!({
+                "name": "waylode_terminal_spawn",
+                "arguments": {}
+            }),
+        };
+        let mut era = Era::Legacy;
+        let ready = match accept(req, &mut era) {
+            Accepted::Ready(r) => r,
+            Accepted::Answered(resp) => panic!("unexpected immediate answer: {resp:?}"),
+            Accepted::Silent => panic!("unexpected silent notification"),
+        };
+        let resp = run_with_config(ready, &config);
+        let error = resp
+            .error
+            .expect("disallowed tool must return a JSON-RPC error");
+        assert_eq!(error["code"], -32602);
+        let message = error["message"].as_str().unwrap_or("");
+        assert!(
+            message.contains("not enabled in the active MCP profile"),
+            "{message}"
+        );
+    }
+
+    #[test]
+    fn tools_call_rejects_repo_path_outside_workspace_allowlist() {
+        let allowed_root = tempfile::tempdir().unwrap();
+        let outside_root = tempfile::tempdir().unwrap();
+        let config = ServerConfig {
+            profiles: ProfileSet::full(),
+            repo_allowlist: vec![allowed_root.path().to_path_buf()],
+        };
+        let req = JsonRpcRequest {
+            jsonrpc: "2.0".into(),
+            id: Some(json!(42)),
+            method: "tools/call".into(),
+            params: json!({
+                "name": "waylode_insights",
+                "arguments": {
+                    "repo_path": outside_root.path().to_string_lossy()
+                }
+            }),
+        };
+        let mut era = Era::Legacy;
+        let ready = match accept(req, &mut era) {
+            Accepted::Ready(r) => r,
+            Accepted::Answered(resp) => panic!("unexpected immediate answer: {resp:?}"),
+            Accepted::Silent => panic!("unexpected silent notification"),
+        };
+        let resp = run_with_config(ready, &config);
+        let error = resp
+            .error
+            .expect("out-of-allowlist repo_path must return a JSON-RPC permission error");
+        assert_eq!(error["code"], -32001);
+        let message = error["message"].as_str().unwrap_or("");
+        assert!(message.contains("Permission denied"), "{message}");
     }
 }
 

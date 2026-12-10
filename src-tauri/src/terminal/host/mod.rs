@@ -43,10 +43,22 @@ pub fn legacy_dir() -> Option<PathBuf> {
     crate::tool_config::legacy_config_dir().map(|dir| dir.join("pty-host"))
 }
 
-/// The socket a host of `protocol` listens on. Versioned, so an app never
-/// speaks to a host of another protocol by accident.
+/// The controller socket a host of `protocol` listens on. Versioned, so an app
+/// never speaks to a host of another protocol by accident.
+///
+/// Known limitation: while this path lives on disk rather than being passed via
+/// an inherited file descriptor, another same-UID process could still connect
+/// directly to it. Full token-based controller authentication is tracked as a
+/// follow-up.
 pub fn socket_name(protocol: u32) -> String {
     format!("ptyd-v{protocol}.sock")
+}
+
+/// The dedicated read-only observer socket a host of `protocol` listens on.
+/// Every connection accepted here is pinned to read-only observer mode by the
+/// server and cannot run mutating PTY commands.
+pub fn observer_socket_name(protocol: u32) -> String {
+    format!("ptyd-v{protocol}-observer.sock")
 }
 
 /// The one-owner lock a host of `protocol` holds.
@@ -69,7 +81,9 @@ mod tests {
     #[test]
     fn socket_names_carry_their_protocol_and_nothing_else_parses_as_one() {
         assert_eq!(socket_name(1), "ptyd-v1.sock");
+        assert_eq!(observer_socket_name(5), "ptyd-v5-observer.sock");
         assert_eq!(socket_protocol(&socket_name(7)), Some(7));
+        assert_eq!(socket_protocol(&observer_socket_name(7)), None);
         for other in [
             "ptyd-v.sock",
             "ptyd-vx.sock",

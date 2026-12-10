@@ -162,6 +162,9 @@ pub enum Request {
         repo: String,
         /// A loopback `http`/`https` URL (`browser::policy`).
         url: String,
+        /// Caller's `gpst_` session capability token (`WAYLODE_SESSION_TOKEN`).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        session_token: Option<String>,
     },
     /// A `gitpulse-mcp` process asking for the git facets of
     /// `gitpulse_insights` (`worktrees`, `changes`, `collisions`) of `repo`,
@@ -224,6 +227,9 @@ pub enum Request {
         prompt: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         task_id: Option<String>,
+        /// Caller's `gpst_` session capability token (`WAYLODE_SESSION_TOKEN`).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        session_token: Option<String>,
     },
     /// Asks the app owner to snapshot `refs/heads`, `refs/tags`, and
     /// `git stash create` under `refs/gitpulse/ops/<n>` before a gated agent
@@ -358,7 +364,11 @@ impl Request {
                 }
                 Ok(())
             }
-            Request::Browse { repo, url } => {
+            Request::Browse {
+                repo,
+                url,
+                session_token,
+            } => {
                 if repo.is_empty()
                     || repo.len() > MAX_PATH_BYTES
                     || repo.contains('\0')
@@ -368,6 +378,11 @@ impl Request {
                 }
                 if url.len() > crate::browser::MAX_URL_CHARS {
                     return Err("browse URL is too long".into());
+                }
+                if let Some(tok) = session_token.as_deref() {
+                    if !crate::terminal::orchestrate::is_well_formed_token(tok) {
+                        return Err("browse session_token is malformed".into());
+                    }
                 }
                 crate::browser::policy::check_loopback(url)
                     .map(|_| ())
@@ -460,7 +475,13 @@ impl Request {
                 branch,
                 prompt,
                 task_id,
+                session_token,
             } => {
+                if let Some(tok) = session_token.as_deref() {
+                    if !crate::terminal::orchestrate::is_well_formed_token(tok) {
+                        return Err("deliver session_token is malformed".into());
+                    }
+                }
                 if id.is_empty() || id.len() > MAX_NATIVE_ID || id.chars().any(char::is_control) {
                     return Err("deliver request id is empty, too long or not printable".into());
                 }
@@ -1255,6 +1276,10 @@ pub type AwakeStatusSink = Arc<dyn Fn() -> Result<serde_json::Value, String> + S
 pub type AwakeSessionSink =
     Arc<dyn Fn(&Request) -> Result<serde_json::Value, String> + Send + Sync>;
 
+/// Verifies a caller's `gpst_` session capability token (`WAYLODE_SESSION_TOKEN`)
+/// against live desktop terminal sessions.
+pub type SessionTokenVerifier = Arc<dyn Fn(&str) -> bool + Send + Sync>;
+
 type Sink = Arc<dyn Fn(Request) + Send + Sync>;
 
 #[derive(Default)]
@@ -1276,6 +1301,8 @@ struct Shared {
     turn_checkpoint: Mutex<Option<TurnCheckpointSink>>,
     awake_status: Mutex<Option<AwakeStatusSink>>,
     awake_session: Mutex<Option<AwakeSessionSink>>,
+    session_token_verifier: Mutex<Option<SessionTokenVerifier>>,
+    allow_unauthenticated_ipc: AtomicBool,
     /// Insights reads in flight, a share of `gating` of their own.
     reading: AtomicUsize,
     orchestrate: Mutex<Option<OrchestrateSink>>,
@@ -1308,6 +1335,8 @@ impl Shared {
             turn_checkpoint: Mutex::new(None),
             awake_status: Mutex::new(None),
             awake_session: Mutex::new(None),
+            session_token_verifier: Mutex::new(None),
+            allow_unauthenticated_ipc: AtomicBool::new(false),
             reading: AtomicUsize::new(0),
             orchestrate: Mutex::new(None),
             delivering: AtomicUsize::new(0),
@@ -1464,6 +1493,26 @@ impl Primary {
             .deliver
             .lock()
             .unwrap_or_else(PoisonError::into_inner) = Some(sink);
+    }
+
+    /// Attaches the verifier used to authenticate `gpst_` session capability
+    /// tokens on [`Request::AgentDeliver`] kickoff spawns and [`Request::Browse`].
+    pub fn attach_session_token_verifier(&self, verifier: SessionTokenVerifier) {
+        *self
+            .shared
+            .session_token_verifier
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = Some(verifier);
+    }
+
+    /// Explicitly overrides whether unauthenticated [`Request::AgentDeliver`]
+    /// kickoff spawns and [`Request::Browse`] requests are permitted without a
+    /// `gpst_` session token (defaults to `false`; user policy in `tools.json`
+    /// is also consulted).
+    pub fn set_allow_unauthenticated_ipc(&self, allow: bool) {
+        self.shared
+            .allow_unauthenticated_ipc
+            .store(allow, Ordering::Release);
     }
 
     /// Where pre-op agent git write snapshot requests ([`Request::RecordGitOp`])
@@ -1941,6 +1990,14 @@ fn answer(stream: &mut UnixStream, shared: &Shared) -> Result<(), Ended> {
             Ended::after_ask(stream, "the awake session request", false, started, reason)
         });
     }
+    if let Request::Browse { session_token, .. } = &request {
+        if let Err(reason) =
+            authorize_privileged_ipc(shared, session_token.as_deref(), "browser open")
+        {
+            write_frame(stream, &Ack::refused(reason.clone()))?;
+            return Err(Ended::Refused(reason));
+        }
+    }
     let verdict = admit(shared, request);
     let ack = match &verdict {
         Ok(_) => Ack::accepted(),
@@ -2008,6 +2065,44 @@ fn answer_insights(
     })
 }
 
+/// Enforces `gpst_` session capability token verification (or explicit desktop
+/// user opt-in) for privileged desktop IPC requests (`Request::AgentDeliver`
+/// kickoff spawns and `Request::Browse`).
+fn authorize_privileged_ipc(
+    shared: &Shared,
+    session_token: Option<&str>,
+    operation: &str,
+) -> Result<(), String> {
+    if let Some(token) = session_token {
+        if !crate::terminal::orchestrate::is_well_formed_token(token) {
+            return Err(format!(
+                "{operation} rejected: invalid WAYLODE_SESSION_TOKEN"
+            ));
+        }
+        let verifier = shared
+            .session_token_verifier
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone();
+        if let Some(verify) = verifier {
+            if verify(token) {
+                return Ok(());
+            }
+        }
+        return Err(format!(
+            "{operation} rejected: WAYLODE_SESSION_TOKEN did not match any active terminal session"
+        ));
+    }
+    if shared.allow_unauthenticated_ipc.load(Ordering::Acquire)
+        || crate::tool_config::allow_unauthenticated_ipc()
+    {
+        return Ok(());
+    }
+    Err(format!(
+        "unauthenticated {operation} rejected: valid WAYLODE_SESSION_TOKEN or explicit desktop opt-in required"
+    ))
+}
+
 fn answer_agent_deliver(
     stream: &mut UnixStream,
     shared: &Shared,
@@ -2018,6 +2113,18 @@ fn answer_agent_deliver(
     answer_asked(stream, shared, id, "the agent delivery", false, || {
         if delivering.is_none() {
             return Err("the agent delivery is busy".to_string());
+        }
+        if let Request::AgentDeliver {
+            spawn,
+            session_token,
+            ..
+        } = request
+        {
+            if spawn.is_some() {
+                authorize_privileged_ipc(shared, session_token.as_deref(), "agent kickoff spawn")?;
+            } else if let Some(tok) = session_token.as_deref() {
+                authorize_privileged_ipc(shared, Some(tok), "agent delivery")?;
+            }
         }
         attached(&shared.deliver, "the agent delivery")?(request)
     })

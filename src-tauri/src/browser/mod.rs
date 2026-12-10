@@ -123,10 +123,15 @@ pub fn ask_app_to_browse(dir: &std::path::Path, repo: &str, url: &str) -> Result
         use crate::desktop::instance::{reach_owner, Request};
         let owner = reach_owner(dir, BROWSE_HELLO)
             .ok_or("Waylode is not running, so there is no window to open a browser session in")?;
+        let session_token = crate::env_compat::var_compat(
+            crate::terminal::orchestrate::SESSION_TOKEN_ENV,
+            crate::terminal::orchestrate::LEGACY_SESSION_TOKEN_ENV,
+        );
         owner
             .forward(&Request::Browse {
                 repo: repo.to_owned(),
                 url: url.to_owned(),
+                session_token,
             })
             .map_err(|why| {
                 format!(
