@@ -22,12 +22,88 @@ const INTEGER = /^\d+$/;
 /** @typedef {{ startLine: number, sourceFile: string | null, dataLines: Map<number, { line: number, count: number }>, branches: Array<{ taken: number }>, lineFound: number | null, lineHit: number | null, branchFound: number | null, branchHit: number | null, functionFound: number | null, functionHit: number | null }} RawRecord */
 /** @typedef {{ sourceFile: string, lines: CoverageMetric, branches: CoverageMetric | null }} CoverageRecord */
 /** @typedef {{ records: CoverageRecord[], totals: { lines: CoverageMetric, branches: CoverageMetric | null }, branchRecords: number }} ParsedLcov */
-/** @typedef {{ root: string, frontendPath: string | null, rustPath: string | null, frontendLines: number, frontendBranches: number, rustLines: number, rustBranches: number | null, help: boolean, json: boolean }} CliOptions */
+/** @typedef {{ root: string, frontendPath: string | null, rustPath: string | null, crate: string | null, rustOnly: boolean, allowZeroFloor: boolean, frontendLines: number, frontendBranches: number, rustLines: number | null, rustBranches: number | null, help: boolean, json: boolean }} CliOptions */
 /** @typedef {{ ok: true, invalid: false, parsed: ParsedLcov } | { ok: false, invalid: true, error: string }} CheckedReport */
+/** @typedef {{ key: "rust" | "worktree" | "gateProxy" | "vt", label: string, defaultPath: string, lines: number, companion: boolean }} CrateProfile */
 
+// Companion crate line floors are set below their measured `cargo llvm-cov --branch`
+// baselines (nightly-2026-10-05, cargo-llvm-cov@0.9.2):
+//   - waylode-worktree:   75.49%+ lines -> 70% floor
+//   - waylode-gate-proxy: 94.58% lines  -> 90% floor
+//   - waylode-vt:         98.06% lines  -> 95% floor
 export const DEFAULT_THRESHOLDS = Object.freeze({
   frontend: Object.freeze({ lines: 90, branches: 85 }),
   rust: Object.freeze({ lines: 80 }),
+  worktree: Object.freeze({ lines: 70 }),
+  gateProxy: Object.freeze({ lines: 90 }),
+  vt: Object.freeze({ lines: 95 }),
+});
+
+/** @type {Readonly<Record<string, CrateProfile>>} */
+const CRATE_PROFILES = Object.freeze({
+  rust: Object.freeze({
+    key: "rust",
+    label: "Rust",
+    defaultPath: "lcov.info",
+    lines: DEFAULT_THRESHOLDS.rust.lines,
+    companion: false,
+  }),
+  "src-tauri": Object.freeze({
+    key: "rust",
+    label: "Rust",
+    defaultPath: "lcov.info",
+    lines: DEFAULT_THRESHOLDS.rust.lines,
+    companion: false,
+  }),
+  worktree: Object.freeze({
+    key: "worktree",
+    label: "Rust (waylode-worktree)",
+    defaultPath: "worktree-lcov.info",
+    lines: DEFAULT_THRESHOLDS.worktree.lines,
+    companion: true,
+  }),
+  "waylode-worktree": Object.freeze({
+    key: "worktree",
+    label: "Rust (waylode-worktree)",
+    defaultPath: "worktree-lcov.info",
+    lines: DEFAULT_THRESHOLDS.worktree.lines,
+    companion: true,
+  }),
+  gateProxy: Object.freeze({
+    key: "gateProxy",
+    label: "Rust (waylode-gate-proxy)",
+    defaultPath: "waylode-gate-proxy-lcov.info",
+    lines: DEFAULT_THRESHOLDS.gateProxy.lines,
+    companion: true,
+  }),
+  "gate-proxy": Object.freeze({
+    key: "gateProxy",
+    label: "Rust (waylode-gate-proxy)",
+    defaultPath: "waylode-gate-proxy-lcov.info",
+    lines: DEFAULT_THRESHOLDS.gateProxy.lines,
+    companion: true,
+  }),
+  "waylode-gate-proxy": Object.freeze({
+    key: "gateProxy",
+    label: "Rust (waylode-gate-proxy)",
+    defaultPath: "waylode-gate-proxy-lcov.info",
+    lines: DEFAULT_THRESHOLDS.gateProxy.lines,
+    companion: true,
+  }),
+  vt: Object.freeze({
+    key: "vt",
+    label: "Rust (waylode-vt)",
+    defaultPath: "waylode-vt-lcov.info",
+    lines: DEFAULT_THRESHOLDS.vt.lines,
+    companion: true,
+  }),
+  "waylode-vt": Object.freeze({
+    key: "vt",
+    label: "Rust (waylode-vt)",
+    defaultPath: "waylode-vt-lcov.info",
+    lines: DEFAULT_THRESHOLDS.vt.lines,
+    companion: true,
+  }),
 });
 
 /** @param {unknown} error */
@@ -395,10 +471,13 @@ function parseArgs(argv) {
     root: REPO_ROOT,
     frontendPath: null,
     rustPath: null,
+    crate: null,
+    rustOnly: false,
+    allowZeroFloor: false,
     json: false,
     frontendLines: DEFAULT_THRESHOLDS.frontend.lines,
     frontendBranches: DEFAULT_THRESHOLDS.frontend.branches,
-    rustLines: DEFAULT_THRESHOLDS.rust.lines,
+    rustLines: null,
     // No default: Rust branch coverage needs a nightly `--branch` run, and a
     // floor nobody measured is not a floor. Reported always, enforced on request.
     rustBranches: null,
@@ -414,6 +493,14 @@ function parseArgs(argv) {
       options.json = true;
       continue;
     }
+    if (flag === "--rust-only") {
+      options.rustOnly = true;
+      continue;
+    }
+    if (flag === "--allow-zero-floor") {
+      options.allowZeroFloor = true;
+      continue;
+    }
     const value = argv[index + 1];
     if (value === undefined || value.startsWith("--")) {
       throw new Error(`${flag} requires a value`);
@@ -427,6 +514,14 @@ function parseArgs(argv) {
         break;
       case "--rust":
         options.rustPath = path.resolve(value);
+        break;
+      case "--crate":
+        if (!Object.hasOwn(CRATE_PROFILES, value)) {
+          throw new Error(
+            `unknown crate ${JSON.stringify(value)} (expected one of: rust, worktree, gate-proxy, vt, waylode-worktree, waylode-gate-proxy, waylode-vt)`,
+          );
+        }
+        options.crate = value;
         break;
       case "--frontend-lines":
         options.frontendLines = parseThreshold(value, flag);
@@ -445,6 +540,9 @@ function parseArgs(argv) {
     }
     index += 1;
   }
+  if (options.rustLines === 0 && !options.allowZeroFloor) {
+    throw new Error("--rust-lines 0 disables the Rust line coverage floor; pass --allow-zero-floor to opt out explicitly");
+  }
   return options;
 }
 
@@ -453,10 +551,13 @@ function printHelp() {
   console.log("  --root <dir>                 scratch/report root (default: repository root)");
   console.log("  --frontend <path>            frontend LCOV path");
   console.log("  --rust <path>                Rust LCOV path");
-  console.log("  --frontend-lines <percent>   frontend line floor (default: 90)");
-  console.log("  --frontend-branches <percent> frontend branch floor (default: 85)");
-  console.log("  --rust-lines <percent>       Rust line floor (default: 80)");
+  console.log("  --rust-only                  validate only the Rust LCOV report (skip frontend)");
+  console.log("  --crate <name>               named Rust crate floor (rust, waylode-worktree, waylode-gate-proxy, waylode-vt)");
+  console.log(`  --frontend-lines <percent>   frontend line floor (default: ${DEFAULT_THRESHOLDS.frontend.lines})`);
+  console.log(`  --frontend-branches <percent> frontend branch floor (default: ${DEFAULT_THRESHOLDS.frontend.branches})`);
+  console.log(`  --rust-lines <percent>       Rust line floor (default: ${DEFAULT_THRESHOLDS.rust.lines}, or crate default with --crate)`);
   console.log("  --rust-branches <percent>    Rust branch floor (default: none; branch coverage is reported when the LCOV has it)");
+  console.log("  --allow-zero-floor           explicit opt-out required when passing --rust-lines 0");
   console.log("  --json                       emit the result as JSON instead of the text report");
 }
 
@@ -480,20 +581,29 @@ export function main(argv = process.argv.slice(2)) {
     return 0;
   }
   const config = options;
+  const profile = CRATE_PROFILES[config.crate ?? "rust"];
+  const rustLines = config.rustLines ?? profile.lines;
+  const includeFrontend = !config.rustOnly && (!profile.companion || config.frontendPath !== null);
 
-  /** @type {Array<{ label: string, path: string, thresholds: { lines?: number, branches?: number } }>} */
+  /** @type {Array<{ label: string, isRust: boolean, path: string, thresholds: { lines?: number, branches?: number } }>} */
   const reports = [
+    ...(includeFrontend
+      ? [
+          {
+            label: "Frontend",
+            isRust: false,
+            path: config.frontendPath ?? path.join(config.root, "coverage", "lcov.info"),
+            thresholds: { lines: config.frontendLines, branches: config.frontendBranches },
+          },
+        ]
+      : []),
     {
-      label: "Frontend",
-      path: config.frontendPath ?? path.join(config.root, "coverage", "lcov.info"),
-      thresholds: { lines: config.frontendLines, branches: config.frontendBranches },
-    },
-    {
-      label: "Rust",
-      path: config.rustPath ?? path.join(config.root, "lcov.info"),
+      label: profile.label,
+      isRust: true,
+      path: config.rustPath ?? path.join(config.root, profile.defaultPath),
       thresholds: config.rustBranches === null
-        ? { lines: config.rustLines }
-        : { lines: config.rustLines, branches: config.rustBranches },
+        ? { lines: rustLines }
+        : { lines: rustLines, branches: config.rustBranches },
     },
   ];
   let invalid = false;
@@ -539,7 +649,7 @@ export function main(argv = process.argv.slice(2)) {
       checked.parsed.totals.branches && checked.parsed.totals.branches.found > 0
         ? checked.parsed.totals.branches
         : null;
-    if (report.thresholds.branches === undefined && report.label === "Rust") {
+    if (report.thresholds.branches === undefined && report.isRust) {
       metrics.branches = {
         found: reportedBranches ? reportedBranches.found : null,
         hit: reportedBranches ? reportedBranches.hit : null,

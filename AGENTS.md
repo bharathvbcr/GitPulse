@@ -100,6 +100,24 @@ Use these unified Waylode plugin skills (`plugins/waylode/skills/`, installed as
 Cursor loads the unified plugin from `plugins/waylode/.cursor-plugin/plugin.json` and DevMap rules from `.cursor/rules/devmap.mdc` (generated locally by `devmap integrate cursor`).
 Do not add DevMap's whole-file ownership marker to this mixed, maintained guide.
 
+## Local coverage checks (companion crates)
+
+`bun run check:coverage` validates the default frontend (`coverage/lcov.info`) and `src-tauri` (`lcov.info`) reports used by `scripts/ci-local.mjs`. To measure and validate an individual standalone Rust crate locally against its named floor in `scripts/check-coverage-floor.mjs`, run `cargo llvm-cov --branch` with the pinned nightly toolchain (`nightly-2026-10-05`) and pass `--rust-only --crate <name>`:
+
+```bash
+# crates/waylode-gate-proxy (pure Rust)
+RUSTUP_TOOLCHAIN=nightly-2026-10-05 cargo llvm-cov --branch --manifest-path crates/waylode-gate-proxy/Cargo.toml --workspace --locked --lcov --output-path waylode-gate-proxy-lcov.info -- --test-threads=1
+node scripts/check-coverage-floor.mjs --rust-only --crate waylode-gate-proxy --rust waylode-gate-proxy-lcov.info
+
+# src-tauri/crates/waylode-vt (pure Rust)
+RUSTUP_TOOLCHAIN=nightly-2026-10-05 cargo llvm-cov --branch --manifest-path src-tauri/crates/waylode-vt/Cargo.toml --workspace --locked --lcov --output-path waylode-vt-lcov.info -- --test-threads=1
+node scripts/check-coverage-floor.mjs --rust-only --crate waylode-vt --rust waylode-vt-lcov.info
+
+# crates/waylode-worktree (depends on src-tauri)
+RUSTUP_TOOLCHAIN=nightly-2026-10-05 cargo llvm-cov --branch --manifest-path crates/waylode-worktree/Cargo.toml --workspace --locked --lcov --output-path worktree-lcov.info -- --test-threads=1
+node scripts/check-coverage-floor.mjs --rust-only --crate waylode-worktree --rust worktree-lcov.info
+```
+
 ## Pull request review (Sourcery)
 
 Sourcery reviews pull requests in this repository. After opening or pushing to a pull request, wait for the `Sourcery review` check to finish, read its summary, and follow the `<agent_instructions>` in it. If no `Sourcery review` check appears within 5 minutes, or it appears but has not finished within 15 minutes, carry on without it and say so.

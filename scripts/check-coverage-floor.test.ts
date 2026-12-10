@@ -6,7 +6,7 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
 import { afterAll, describe, expect, it } from "vitest";
-import { evaluateCoverage, parseLcov } from "./check-coverage-floor.mjs";
+import { DEFAULT_THRESHOLDS, evaluateCoverage, parseLcov } from "./check-coverage-floor.mjs";
 
 const execFileAsync = promisify(execFile);
 const scriptPath = fileURLToPath(new URL("./check-coverage-floor.mjs", import.meta.url));
@@ -291,5 +291,105 @@ describe("coverage floor contract", () => {
     );
     const unmeasurable = await runScript(["--root", root, "--rust-branches", "10"]);
     expect(unmeasurable.code).not.toBe(0);
+  });
+
+  it("defines non-zero default line floors for worktree, gateProxy, and vt alongside rust", () => {
+    expect(DEFAULT_THRESHOLDS.rust.lines).toBe(80);
+    expect(DEFAULT_THRESHOLDS.worktree.lines).toBe(70);
+    expect(DEFAULT_THRESHOLDS.gateProxy.lines).toBe(90);
+    expect(DEFAULT_THRESHOLDS.vt.lines).toBe(95);
+  });
+
+  it("validates a single Rust LCOV report in --rust-only mode without reading coverage/lcov.info", async () => {
+    const root = await mkdtemp(path.join(tmpdir(), "gitpulse-coverage-rust-only-"));
+    tempDirs.push(root);
+    const lcovPath = path.join(root, "lcov.info");
+    await writeFile(
+      lcovPath,
+      report({ source: "src-tauri/src/lib.rs", lineCounts: [1, 1, 1, 1, 0], branchHits: [1, 0, 1, 1] }),
+    );
+
+    const passing = await runScript(["--rust-only", "--rust", lcovPath]);
+    expect(passing.code).toBe(0);
+    expect(passing.output).toContain("OK: coverage floors hold");
+    expect(passing.output).toMatch(/Rust branches 75\.00% \(3\/4\) \(not gated\)/);
+    expect(passing.output).not.toContain("Frontend");
+  });
+
+  it("enforces named crate floors via --crate without requiring frontend LCOV", async () => {
+    const root = await mkdtemp(path.join(tmpdir(), "gitpulse-coverage-crate-"));
+    tempDirs.push(root);
+
+    const cases: Array<{ crateName: string; floor: number; file: string }> = [
+      { crateName: "waylode-worktree", floor: 70, file: "worktree-lcov.info" },
+      { crateName: "waylode-gate-proxy", floor: 90, file: "waylode-gate-proxy-lcov.info" },
+      { crateName: "waylode-vt", floor: 95, file: "waylode-vt-lcov.info" },
+    ];
+
+    for (const { crateName, floor, file } of cases) {
+      const lcovPath = path.join(root, file);
+      await writeFile(
+        lcovPath,
+        report({
+          source: `crates/${crateName}/src/lib.rs`,
+          lineCounts: Array.from({ length: 100 }, () => 1),
+          branchHits: [1, 1],
+        }),
+      );
+      const passing = await runScript(["--rust-only", "--crate", crateName, "--rust", lcovPath]);
+      expect(passing.code, crateName).toBe(0);
+      expect(passing.output, crateName).toContain(`Rust (${crateName}) lines 100.00% (100/100) (required >= ${floor.toFixed(2)}%)`);
+      expect(passing.output, crateName).toMatch(/branches 100\.00% \(2\/2\) \(not gated\)/);
+
+      const jsonRes = await runScript(["--rust-only", "--crate", crateName, "--rust", lcovPath, "--json"]);
+      expect(jsonRes.code, `${crateName} --json`).toBe(0);
+      const parsed = JSON.parse(jsonRes.output);
+      expect(parsed.ok).toBe(true);
+      expect(parsed.reports).toHaveLength(1);
+      expect(parsed.reports[0].report).toBe(`Rust (${crateName})`);
+
+      const belowCount = Math.max(0, Math.floor(floor) - 5);
+      await writeFile(
+        lcovPath,
+        report({
+          source: `crates/${crateName}/src/lib.rs`,
+          lineCounts: Array.from({ length: 100 }, (_, i) => (i < belowCount ? 1 : 0)),
+          branchHits: [1, 0],
+        }),
+      );
+      const failing = await runScript(["--rust-only", "--crate", crateName, "--rust", lcovPath]);
+      expect(failing.code, `${crateName} below floor`).toBe(1);
+      expect(failing.output, `${crateName} below floor`).toContain(`is below required ${floor.toFixed(2)}%`);
+    }
+
+    const unknown = await runScript(["--rust-only", "--crate", "nonexistent-crate"]);
+    expect(unknown.code).toBe(2);
+    expect(unknown.output).toMatch(/unknown crate "nonexistent-crate"/);
+
+    const inherited = await runScript(["--rust-only", "--crate", "constructor"]);
+    expect(inherited.code).toBe(2);
+    expect(inherited.output).toMatch(/unknown crate "constructor"/);
+  });
+
+  it("rejects --rust-lines 0 unless --allow-zero-floor is explicitly passed", async () => {
+    const root = await mkdtemp(path.join(tmpdir(), "gitpulse-coverage-zero-"));
+    tempDirs.push(root);
+    const lcovPath = path.join(root, "worktree-lcov.info");
+    await writeFile(
+      lcovPath,
+      report({ source: "crates/waylode-worktree/src/lib.rs", lineCounts: [0, 0], branchHits: [] }),
+    );
+
+    const rejected = await runScript(["--rust-only", "--rust", lcovPath, "--rust-lines", "0"]);
+    expect(rejected.code).toBe(2);
+    expect(rejected.output).toContain("--allow-zero-floor");
+
+    const rejectedFloat = await runScript(["--rust-only", "--rust", lcovPath, "--rust-lines", "0.0"]);
+    expect(rejectedFloat.code).toBe(2);
+    expect(rejectedFloat.output).toContain("--allow-zero-floor");
+
+    const optedOut = await runScript(["--rust-only", "--rust", lcovPath, "--rust-lines", "0", "--allow-zero-floor"]);
+    expect(optedOut.code).toBe(0);
+    expect(optedOut.output).toContain("OK: coverage floors hold");
   });
 });
