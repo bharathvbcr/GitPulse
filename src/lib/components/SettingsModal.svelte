@@ -975,7 +975,8 @@
   open={isOpen}
   onclose={onClose}
   size="2xl"
-  scrimClass="{peekPreview ? 'bg-black/5' : 'bg-black/40'} transition-colors"
+  scrimDim={peekPreview ? "peek" : "soft"}
+  scrimClass="transition-colors"
   cardClass="h-184 max-h-[calc(100vh-2rem)] font-sans text-xs select-none transition-opacity {peekPreview ? 'opacity-25 hover:opacity-95' : ''}"
   bodyClass="flex flex-col overflow-hidden p-0!"
   footerClass="justify-between! px-6! py-3.5! bg-surfaceHover/30"
@@ -1084,7 +1085,7 @@
               <Icon size={14} class="shrink-0" />
               <span class="truncate flex-1">{entry.label}</span>
               {#if railBadge}
-                <span class="text-[10px] font-normal tracking-tight text-textMuted shrink-0" data-testid="settings-rail-badge-{entry.id}">
+                <span class="text-micro font-normal tracking-tight text-textMuted shrink-0" data-testid="settings-rail-badge-{entry.id}">
                   {railBadge}
                 </span>
               {/if}

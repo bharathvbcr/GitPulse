@@ -124,6 +124,7 @@
     testid,
     busy = false,
     scrimClass = "",
+    scrimDim = "default",
     cardClass = "",
     bodyClass = "",
     footerClass = "",
@@ -158,8 +159,14 @@
     testid?: string;
     /** Sets `aria-busy` on the dialog element while work is in flight. */
     busy?: boolean;
-    /** Optional extra classes on the scrim (replaces default `bg-black/50` when provided). */
+    /** Optional extra classes on the scrim, added after the `scrimDim` fill. */
     scrimClass?: string;
+    /**
+     * How far the scrim dims the app: `default` is the usual modal dim,
+     * `soft` a lighter one, and `peek` nearly clear, for a dialog that lets
+     * the reader see the app change underneath it (Settings live preview).
+     */
+    scrimDim?: "default" | "soft" | "peek";
     /** Optional extra classes on the dialog card. */
     cardClass?: string;
     /** Optional classes replacing the default body padding and scroll behavior. */
@@ -266,7 +273,11 @@
     onclick={onScrimClick}
     in:fade={backdropFade()}
     out:fade={backdropFadeOut()}
-    class="gp-scrim gp-gpu flex select-none {scrimClass || 'bg-black/50'} {sheet
+    class="gp-scrim gp-gpu flex select-none {scrimDim === 'peek'
+      ? 'bg-black/5'
+      : scrimDim === 'soft'
+        ? 'bg-black/40'
+        : 'bg-black/50'} {scrimClass} {sheet
       ? edge === 'left'
         ? 'justify-start'
         : 'justify-end'
