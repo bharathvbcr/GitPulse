@@ -19,13 +19,17 @@ use std::io::{self, Read, Write};
 use std::ops::Range;
 use std::path::{Component, Path, PathBuf};
 
-use pulldown_cmark::{html, CodeBlockKind, CowStr, Event, LinkType, Parser, Tag, TagEnd};
+use pulldown_cmark::{
+    html, BlockQuoteKind, CodeBlockKind, CowStr, Event, LinkType, Parser, Tag, TagEnd,
+};
 
 use markdev_md::model::{BlockKind, CalloutKind, SpanKind, Utf16Mapper, CALLOUT_FOLD_COLLAPSED};
 use markdev_md::obsidian;
 use markdev_md::parse::{
-    display_math_is_valid, inline_math_is_valid, options, parse_checked, scan_tags,
+    display_math_is_valid, inline_math_is_valid, options_for, parse_checked_with_extensions,
+    scan_tags,
 };
+pub use markdev_md::SyntaxExtensions;
 
 pub mod site;
 
@@ -106,6 +110,30 @@ pub struct ExportOptions<'a> {
     /// Pictures past the budget keep their relative destination. Never more
     /// than [`MAX_EMBEDDED_TOTAL_BYTES`], whatever is asked.
     pub max_embedded_bytes: Option<usize>,
+    /// Which non-GFM Markdown syntax extensions are enabled for this render.
+    /// Defaults to [`DialectPolicy::Explicit`] with
+    /// [`SyntaxExtensions::obsidian_vault()`].
+    pub dialect_policy: DialectPolicy,
+}
+
+/// How Markdown syntax extensions are selected for a render.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DialectPolicy {
+    /// Always use the given [`SyntaxExtensions`] bitflags.
+    Explicit(SyntaxExtensions),
+    /// Enable [`SyntaxExtensions::obsidian_vault()`] when the configured
+    /// [`ExportOptions::vault_root`] directly contains a `.obsidian` directory;
+    /// otherwise fall back to [`SyntaxExtensions::strict_gfm()`].
+    ///
+    /// Never walks parent directories above `vault_root`, preserving
+    /// [`FileAccess::Vault`] confinement.
+    AutoDetectVault,
+}
+
+impl Default for DialectPolicy {
+    fn default() -> Self {
+        Self::Explicit(SyntaxExtensions::obsidian_vault())
+    }
 }
 
 /// Which files a render may read.
@@ -300,7 +328,7 @@ fn write_body(
     export: &ExportOptions<'_>,
 ) -> Result<Body, HTMLExportError> {
     let mut context = ExportContext::new(export);
-    let prepared = prepare_source(source);
+    let prepared = prepare_source(source, context.extensions);
     let mut events = ExportEvents::new(
         prepared.text.as_ref(),
         prepared.math,
@@ -345,11 +373,12 @@ struct Prepared<'s> {
 /// footnote references whose definitions are appended (so the browser gets
 /// numbered notes at the foot of the page exactly as Obsidian shows them),
 /// and the editor's `\(…\)` / `\[…\]` math becomes placeholders.
-fn prepare_source(source: &str) -> Prepared<'_> {
-    let has_comment = source.contains("%%");
-    let has_inline_note = source.contains("^[");
+fn prepare_source(source: &str, extensions: SyntaxExtensions) -> Prepared<'_> {
+    let has_comment = extensions.contains(SyntaxExtensions::COMMENTS) && source.contains("%%");
+    let has_inline_note =
+        extensions.contains(SyntaxExtensions::INLINE_FOOTNOTES) && source.contains("^[");
     let has_delimited_math = source.contains("\\(") || source.contains("\\[");
-    let has_highlight = source.contains("==");
+    let has_highlight = extensions.contains(SyntaxExtensions::HIGHLIGHTS) && source.contains("==");
     let has_placeholder_chars = source.contains(PLACEHOLDERS);
     if !has_comment
         && !has_inline_note
@@ -369,7 +398,7 @@ fn prepare_source(source: &str) -> Prepared<'_> {
         Cow::Borrowed(source)
     };
     if has_comment {
-        let literal = obsidian::verbatim_ranges(&text);
+        let literal = obsidian::verbatim_ranges_for(&text, extensions);
         let comments = obsidian::comment_ranges(&text, &literal);
         if !comments.is_empty() {
             let mut stripped = String::with_capacity(text.len());
@@ -384,7 +413,7 @@ fn prepare_source(source: &str) -> Prepared<'_> {
     }
 
     if has_inline_note {
-        let literal = obsidian::verbatim_ranges(&text);
+        let literal = obsidian::verbatim_ranges_for(&text, extensions);
         let notes = obsidian::inline_footnotes(&text, &literal);
         if !notes.is_empty() {
             let mut rewritten = String::with_capacity(text.len() + notes.len() * 32);
@@ -416,7 +445,7 @@ fn prepare_source(source: &str) -> Prepared<'_> {
 
     let mut math = Vec::new();
     if has_delimited_math || has_highlight {
-        if let Ok(parsed) = parse_checked(&text) {
+        if let Ok(parsed) = parse_checked_with_extensions(&text, extensions) {
             // (range to replace, replacement): math placeholders and the
             // delimiters of every highlight the editor draws.
             let mut edits: Vec<(Range<usize>, String)> = Vec::new();
@@ -845,6 +874,31 @@ struct ExportContext {
     /// then nothing is read.
     vault_canonical: Option<PathBuf>,
     remote_media: bool,
+    extensions: SyntaxExtensions,
+}
+
+/// Checks whether the explicitly configured `vault_root` directly contains a
+/// `.obsidian` directory without climbing parent directories.
+fn detect_obsidian_vault(
+    configured_root: Option<&Path>,
+    access: FileAccess,
+    vault_canonical: Option<&Path>,
+) -> bool {
+    match access {
+        FileAccess::None => false,
+        FileAccess::Vault => {
+            let Some(canon_root) = vault_canonical else {
+                return false;
+            };
+            let obsidian_dir = canon_root.join(".obsidian");
+            fs::canonicalize(&obsidian_dir)
+                .ok()
+                .is_some_and(|canon| canon.starts_with(canon_root) && canon.is_dir())
+        }
+        FileAccess::Unrestricted => {
+            configured_root.is_some_and(|root| root.join(".obsidian").is_dir())
+        }
+    }
 }
 
 impl ExportContext {
@@ -867,6 +921,20 @@ impl ExportContext {
         let vault_canonical = match export.file_access {
             FileAccess::Vault => vault_root.as_deref().and_then(|r| fs::canonicalize(r).ok()),
             _ => None,
+        };
+        let extensions = match export.dialect_policy {
+            DialectPolicy::Explicit(ext) => ext,
+            DialectPolicy::AutoDetectVault => {
+                if detect_obsidian_vault(
+                    export.vault_root,
+                    export.file_access,
+                    vault_canonical.as_deref(),
+                ) {
+                    SyntaxExtensions::obsidian_vault()
+                } else {
+                    SyntaxExtensions::strict_gfm()
+                }
+            }
         };
         Self {
             images: ImageEmbedder::new(
@@ -891,6 +959,7 @@ impl ExportContext {
             access: export.file_access,
             vault_canonical,
             remote_media: export.remote_media,
+            extensions,
         }
     }
 
@@ -1289,8 +1358,9 @@ impl<'a, 'c> ExportEvents<'a, 'c> {
         base: Option<PathBuf>,
         context: &'c mut ExportContext,
     ) -> Self {
+        let opts = options_for(context.extensions);
         Self {
-            inner: Parser::new_ext(source, options()).into_offset_iter(),
+            inner: Parser::new_ext(source, opts).into_offset_iter(),
             source,
             math,
             base,
@@ -1397,7 +1467,15 @@ impl<'a, 'c> ExportEvents<'a, 'c> {
                 }
                 // A trailing `^block-id` is not part of the heading's name.
                 let text = self.plain_text(&text);
-                let name = strip_block_id(&text);
+                let name = if self
+                    .context
+                    .extensions
+                    .contains(SyntaxExtensions::BLOCK_IDS)
+                {
+                    strip_block_id(&text)
+                } else {
+                    text.trim_end()
+                };
                 // Heading attributes are not enabled, so the parser never
                 // supplies an id; derive one so in-page links resolve.
                 let slug = self.unique_slug(name);
@@ -1428,48 +1506,69 @@ impl<'a, 'c> ExportEvents<'a, 'c> {
                 self.pending.push_back(Event::End(TagEnd::Heading(level)));
             }
             Event::Start(Tag::BlockQuote(kind)) => {
-                match obsidian::callout_line(self.source, &range) {
-                    Some(line) => {
-                        let newline = match self.source.as_bytes().get(line.line_end) {
-                            Some(b'\r')
-                                if self.source.as_bytes().get(line.line_end + 1)
-                                    == Some(&b'\n') =>
-                            {
-                                2
-                            }
-                            Some(b'\n' | b'\r') => 1,
-                            _ => 0,
-                        };
-                        self.skip = Some(line.tag.start..line.line_end + newline);
-                        let foldable = line.fold != 0;
-                        let title = match line.title {
-                            Some((title, _)) => self.render_inline(title),
-                            None => escape_html(&obsidian::default_callout_title(line.type_name)),
-                        };
-                        let kind_name = callout_name(line.kind);
-                        let type_name = escape_html(&line.type_name.to_ascii_lowercase());
-                        let icon = callout_icon(line.kind);
-                        let markup = if foldable {
-                            let open = if line.fold == CALLOUT_FOLD_COLLAPSED {
-                                ""
-                            } else {
-                                " open"
+                if self
+                    .context
+                    .extensions
+                    .contains(SyntaxExtensions::OBSIDIAN_CALLOUTS)
+                {
+                    match obsidian::callout_line(self.source, &range) {
+                        Some(line) => {
+                            let newline = match self.source.as_bytes().get(line.line_end) {
+                                Some(b'\r')
+                                    if self.source.as_bytes().get(line.line_end + 1)
+                                        == Some(&b'\n') =>
+                                {
+                                    2
+                                }
+                                Some(b'\n' | b'\r') => 1,
+                                _ => 0,
                             };
-                            format!(
-                                "<details class=\"callout\" data-callout=\"{kind_name}\" data-callout-type=\"{type_name}\"{open}>\n<summary class=\"callout-title\">{icon}<span class=\"callout-title-inner\">{title}</span></summary>\n<div class=\"callout-content\">\n"
-                            )
-                        } else {
-                            format!(
-                                "<div class=\"callout\" data-callout=\"{kind_name}\" data-callout-type=\"{type_name}\">\n<div class=\"callout-title\">{icon}<span class=\"callout-title-inner\">{title}</span></div>\n<div class=\"callout-content\">\n"
-                            )
-                        };
-                        self.quotes.push(Quote::Callout { foldable });
-                        self.html(markup);
+                            self.skip = Some(line.tag.start..line.line_end + newline);
+                            let foldable = line.fold != 0;
+                            let title = match line.title {
+                                Some((title, _)) => self.render_inline(title),
+                                None => {
+                                    escape_html(&obsidian::default_callout_title(line.type_name))
+                                }
+                            };
+                            let kind_name = callout_name(line.kind);
+                            let type_name = escape_html(&line.type_name.to_ascii_lowercase());
+                            let icon = callout_icon(line.kind);
+                            let markup = if foldable {
+                                let open = if line.fold == CALLOUT_FOLD_COLLAPSED {
+                                    ""
+                                } else {
+                                    " open"
+                                };
+                                format!(
+                                    "<details class=\"callout\" data-callout=\"{kind_name}\" data-callout-type=\"{type_name}\"{open}>\n<summary class=\"callout-title\">{icon}<span class=\"callout-title-inner\">{title}</span></summary>\n<div class=\"callout-content\">\n"
+                                )
+                            } else {
+                                format!(
+                                    "<div class=\"callout\" data-callout=\"{kind_name}\" data-callout-type=\"{type_name}\">\n<div class=\"callout-title\">{icon}<span class=\"callout-title-inner\">{title}</span></div>\n<div class=\"callout-content\">\n"
+                                )
+                            };
+                            self.quotes.push(Quote::Callout { foldable });
+                            self.html(markup);
+                        }
+                        None => {
+                            self.quotes.push(Quote::Plain);
+                            self.pending.push_back(Event::Start(Tag::BlockQuote(kind)));
+                        }
                     }
-                    None => {
-                        self.quotes.push(Quote::Plain);
-                        self.pending.push_back(Event::Start(Tag::BlockQuote(kind)));
-                    }
+                } else if let Some(gfm_kind) = kind {
+                    let callout_kind = gfm_callout_kind(gfm_kind);
+                    let kind_name = callout_name(callout_kind);
+                    let title = escape_html(&obsidian::default_callout_title(kind_name));
+                    let icon = callout_icon(callout_kind);
+                    let markup = format!(
+                        "<div class=\"callout\" data-callout=\"{kind_name}\" data-callout-type=\"{kind_name}\">\n<div class=\"callout-title\">{icon}<span class=\"callout-title-inner\">{title}</span></div>\n<div class=\"callout-content\">\n"
+                    );
+                    self.quotes.push(Quote::Callout { foldable: false });
+                    self.html(markup);
+                } else {
+                    self.quotes.push(Quote::Plain);
+                    self.pending.push_back(Event::Start(Tag::BlockQuote(kind)));
                 }
             }
             Event::End(TagEnd::BlockQuote(kind)) => match self.quotes.pop() {
@@ -1483,17 +1582,23 @@ impl<'a, 'c> ExportEvents<'a, 'c> {
             },
             Event::Start(Tag::Item) => {
                 self.pending.push_back(Event::Start(Tag::Item));
-                if let Some(task) = obsidian::custom_task_at(self.source, range.start) {
-                    let bytes = self.source.as_bytes();
-                    let mut end = task.marker.end;
-                    while end < bytes.len() && matches!(bytes[end], b' ' | b'\t') {
-                        end += 1;
+                if self
+                    .context
+                    .extensions
+                    .contains(SyntaxExtensions::CUSTOM_TASKS)
+                {
+                    if let Some(task) = obsidian::custom_task_at(self.source, range.start) {
+                        let bytes = self.source.as_bytes();
+                        let mut end = task.marker.end;
+                        while end < bytes.len() && matches!(bytes[end], b' ' | b'\t') {
+                            end += 1;
+                        }
+                        self.skip = Some(task.marker.start..end);
+                        let status = escape_html(&task.status.to_string());
+                        self.html(format!(
+                            "<input disabled=\"\" type=\"checkbox\" checked=\"\" data-task=\"{status}\"/>\n"
+                        ));
                     }
-                    self.skip = Some(task.marker.start..end);
-                    let status = escape_html(&task.status.to_string());
-                    self.html(format!(
-                        "<input disabled=\"\" type=\"checkbox\" checked=\"\" data-task=\"{status}\"/>\n"
-                    ));
                 }
             }
             Event::Start(Tag::Image {
@@ -1620,19 +1725,26 @@ impl<'a, 'c> ExportEvents<'a, 'c> {
     /// Plain text, with `==highlights==`, `#tags`, and a trailing
     /// `^block-id` turned into markup.
     fn push_text(&mut self, value: CowStr<'a>, range: Range<usize>) {
+        let extensions = self.context.extensions;
         let text: &str = value.as_ref();
         let at_line_end = matches!(
             self.source.as_bytes().get(range.end),
             None | Some(b'\n' | b'\r')
         );
-        let (body, block_id) = if at_line_end && text.contains('^') {
+        let (body, block_id) = if extensions.contains(SyntaxExtensions::BLOCK_IDS)
+            && at_line_end
+            && text.contains('^')
+        {
             split_block_id(text)
         } else {
             (text, None)
         };
         let has_math = body.contains(MATH_OPEN);
-        let has_highlight = body.contains([MARK_OPEN, MARK_CLOSE]);
-        let has_tag = body.contains('#') && !scan_tags(body).is_empty();
+        let has_highlight = extensions.contains(SyntaxExtensions::HIGHLIGHTS)
+            && body.contains([MARK_OPEN, MARK_CLOSE]);
+        let has_tag = extensions.contains(SyntaxExtensions::TAGS)
+            && body.contains('#')
+            && !scan_tags(body).is_empty();
         if !has_math && !has_highlight && !has_tag && block_id.is_none() {
             self.pending.push_back(Event::Text(value));
             return;
@@ -1649,7 +1761,7 @@ impl<'a, 'c> ExportEvents<'a, 'c> {
                 .parse::<usize>()
                 .ok()
                 .and_then(|index| self.math.get(index));
-            push_rich(&rest[..open], &mut pieces);
+            push_rich(&rest[..open], &mut pieces, extensions);
             match token {
                 Some(token) => pieces.push(Event::Html(CowStr::Boxed(
                     math_html(&token.latex, token.display).into_boxed_str(),
@@ -1660,7 +1772,7 @@ impl<'a, 'c> ExportEvents<'a, 'c> {
             }
             rest = &after[close + MATH_CLOSE.len_utf8()..];
         }
-        push_rich(rest, &mut pieces);
+        push_rich(rest, &mut pieces, extensions);
         if let Some(id) = block_id {
             // Ids are `[A-Za-z0-9-]`, safe inside the attribute as written.
             pieces.push(Event::Html(CowStr::Boxed(
@@ -1836,7 +1948,15 @@ impl<'a, 'c> ExportEvents<'a, 'c> {
 
         // Obsidian writes a display size where the alt text goes:
         // `![caption|300](pic.png)`, `![[pic.png|300x200]]`.
-        let (alt_text, size) = obsidian::split_alt_size(alt);
+        let (alt_text, size) = if self
+            .context
+            .extensions
+            .contains(SyntaxExtensions::IMAGE_SIZE_SYNTAX)
+        {
+            obsidian::split_alt_size(alt)
+        } else {
+            (alt, None)
+        };
         let alt_text = if wiki && alt_text == destination {
             ""
         } else {
@@ -1977,8 +2097,8 @@ impl<'a, 'c> ExportEvents<'a, 'c> {
         let limit = MAX_TRANSCLUDED_NOTE_BYTES.min(self.context.transclusion_remaining);
         let text = read_bounded_utf8(&path, limit)?;
         self.context.transclusion_remaining -= text.len();
-        let section = select_section(&text, anchor)?;
-        let prepared = prepare_source(section);
+        let section = select_section(&text, anchor, self.context.extensions)?;
+        let prepared = prepare_source(section, self.context.extensions);
         let math = prepared.math;
         let prepared = prepared.text.into_owned();
 
@@ -2204,7 +2324,13 @@ fn is_block_markup(markup: &str) -> bool {
 }
 
 /// Text with highlight placeholders and `#tags` turned into markup.
-fn push_rich<'a>(body: &str, pieces: &mut Vec<Event<'a>>) {
+fn push_rich<'a>(body: &str, pieces: &mut Vec<Event<'a>>, extensions: SyntaxExtensions) {
+    let highlights = extensions.contains(SyntaxExtensions::HIGHLIGHTS);
+    let tags = extensions.contains(SyntaxExtensions::TAGS);
+    if !highlights {
+        push_maybe_tagged(body, pieces, tags);
+        return;
+    }
     let mut at = 0;
     for (index, character) in body.char_indices() {
         let markup = match character {
@@ -2212,11 +2338,22 @@ fn push_rich<'a>(body: &str, pieces: &mut Vec<Event<'a>>) {
             MARK_CLOSE => MARK_END_TAG,
             _ => continue,
         };
-        push_tagged(&body[at..index], pieces);
+        push_maybe_tagged(&body[at..index], pieces, tags);
         pieces.push(Event::Html(CowStr::Borrowed(markup)));
         at = index + character.len_utf8();
     }
-    push_tagged(&body[at..], pieces);
+    push_maybe_tagged(&body[at..], pieces, tags);
+}
+
+fn push_maybe_tagged<'a>(text: &str, pieces: &mut Vec<Event<'a>>, tags: bool) {
+    if text.is_empty() {
+        return;
+    }
+    if tags {
+        push_tagged(text, pieces);
+    } else {
+        pieces.push(Event::Text(CowStr::Boxed(text.into())));
+    }
 }
 
 /// Text with any `#tags` wrapped, appended to `pieces`.
@@ -2276,12 +2413,16 @@ fn read_bounded_utf8(path: &Path, limit: usize) -> Option<String> {
 
 /// The part of a note an embed shows: everything but its frontmatter, the
 /// section under a heading, or the block carrying a `^block-id`.
-fn select_section<'t>(text: &'t str, anchor: Option<&str>) -> Option<&'t str> {
+fn select_section<'t>(
+    text: &'t str,
+    anchor: Option<&str>,
+    extensions: SyntaxExtensions,
+) -> Option<&'t str> {
     let mut body_start = 0;
     let mut headings: Vec<(u8, String, usize)> = Vec::new();
     let mut open: Option<(u8, usize)> = None;
     let mut heading_text = String::new();
-    for (event, range) in Parser::new_ext(text, options()).into_offset_iter() {
+    for (event, range) in Parser::new_ext(text, options_for(extensions)).into_offset_iter() {
         match event {
             Event::End(TagEnd::MetadataBlock(_)) if range.start == 0 => body_start = range.end,
             Event::Start(Tag::Heading { level, .. }) => {
@@ -2293,7 +2434,12 @@ fn select_section<'t>(text: &'t str, anchor: Option<&str>) -> Option<&'t str> {
             }
             Event::End(TagEnd::Heading(_)) => {
                 if let Some((level, start)) = open.take() {
-                    headings.push((level, strip_block_id(&heading_text).to_owned(), start));
+                    let name = if extensions.contains(SyntaxExtensions::BLOCK_IDS) {
+                        strip_block_id(&heading_text)
+                    } else {
+                        heading_text.trim_end()
+                    };
+                    headings.push((level, name.to_owned(), start));
                 }
             }
             _ => {}
@@ -2304,7 +2450,10 @@ fn select_section<'t>(text: &'t str, anchor: Option<&str>) -> Option<&'t str> {
         return Some(&text[body_start..]);
     };
     if let Some(id) = anchor.strip_prefix('^') {
-        let literal = obsidian::verbatim_ranges(text);
+        if !extensions.contains(SyntaxExtensions::BLOCK_IDS) {
+            return None;
+        }
+        let literal = obsidian::verbatim_ranges_for(text, extensions);
         let block = obsidian::block_ids(text, &literal)
             .into_iter()
             .find(|block| text[block.id.clone()].eq_ignore_ascii_case(id))?;
@@ -2339,6 +2488,16 @@ fn select_section<'t>(text: &'t str, anchor: Option<&str>) -> Option<&'t str> {
         .find(|(other, _, _)| *other <= level)
         .map_or(text.len(), |(_, _, at)| *at);
     Some(&text[start..end])
+}
+
+fn gfm_callout_kind(kind: BlockQuoteKind) -> CalloutKind {
+    match kind {
+        BlockQuoteKind::Note => CalloutKind::Note,
+        BlockQuoteKind::Tip => CalloutKind::Tip,
+        BlockQuoteKind::Important => CalloutKind::Important,
+        BlockQuoteKind::Warning => CalloutKind::Warning,
+        BlockQuoteKind::Caution => CalloutKind::Caution,
+    }
 }
 
 /// The canonical name of a callout flavour, used for its colour and icon.
