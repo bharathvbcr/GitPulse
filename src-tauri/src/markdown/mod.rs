@@ -262,6 +262,49 @@ mod tests {
     }
 
     #[test]
+    fn task_list_checkboxes_carry_programmatic_names() {
+        let tight = html("- [ ] review `mod.rs`\n- [x] ship <script>alert(1)</script>");
+        assert!(
+            tight.contains(
+                "aria-labelledby=\"task-item-1\"/>\n<span class=\"task-list-label\" id=\"task-item-1\">review <code>mod.rs</code></span>"
+            ),
+            "{tight}"
+        );
+        assert!(
+            tight.contains(
+                "checked=\"\" aria-labelledby=\"task-item-2\"/>\n<span class=\"task-list-label\" id=\"task-item-2\">ship &lt;script&gt;alert(1)&lt;/script&gt;</span>"
+            ),
+            "{tight}"
+        );
+        assert!(!tight.contains("<script>"), "{tight}");
+
+        let loose = html("- [ ] first\n\n- [x] second");
+        assert!(
+            loose.contains(
+                "<p><input disabled=\"\" type=\"checkbox\" aria-labelledby=\"task-item-1\"/>\n<span class=\"task-list-label\" id=\"task-item-1\">first</span></p>"
+            ),
+            "{loose}"
+        );
+        assert!(
+            loose.contains(
+                "<p><input disabled=\"\" type=\"checkbox\" checked=\"\" aria-labelledby=\"task-item-2\"/>\n<span class=\"task-list-label\" id=\"task-item-2\">second</span></p>"
+            ),
+            "{loose}"
+        );
+
+        let nested = html("- [ ] parent\n  - [x] child");
+        assert!(
+            nested
+                .contains("<span class=\"task-list-label\" id=\"task-item-1\">parent</span>\n<ul>"),
+            "{nested}"
+        );
+        assert!(
+            nested.contains("<span class=\"task-list-label\" id=\"task-item-2\">child</span></li>"),
+            "{nested}"
+        );
+    }
+
+    #[test]
     fn the_outline_names_the_ids_the_page_carries() {
         let rendered = render(
             "# Intro\n\n## Intro\n\nSetext\n===\n\n```\n# not a heading\n```",

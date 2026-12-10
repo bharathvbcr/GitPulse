@@ -292,6 +292,22 @@ export function prepareRenderedMarkdown(html: string, note: MarkdownNote | null,
   for (const element of root.querySelectorAll("[id]")) {
     if (!element.id.startsWith(MARKDOWN_ID_PREFIX)) element.id = `${MARKDOWN_ID_PREFIX}${element.id}`;
   }
+  for (const element of root.querySelectorAll("[aria-labelledby]")) {
+    const raw = element.getAttribute("aria-labelledby");
+    if (!raw) continue;
+    const prefixed = raw
+      .trim()
+      .split(/\s+/)
+      .map((token) => (token.startsWith(MARKDOWN_ID_PREFIX) ? token : `${MARKDOWN_ID_PREFIX}${token}`))
+      .join(" ");
+    if (prefixed) element.setAttribute("aria-labelledby", prefixed);
+  }
+  for (const element of root.querySelectorAll("[for]")) {
+    const targetId = element.getAttribute("for");
+    if (targetId && !targetId.startsWith(MARKDOWN_ID_PREFIX)) {
+      element.setAttribute("for", `${MARKDOWN_ID_PREFIX}${targetId}`);
+    }
+  }
   for (const block of root.querySelectorAll("pre")) {
     const parent = block.parentNode;
     if (!parent || block.parentElement?.classList.contains(CODE_FRAME_CLASS)) continue;

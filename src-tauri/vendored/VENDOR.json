@@ -750,7 +750,7 @@
       ],
       "files": {
         "Cargo.toml": "3327365dc2865967ec6737983ab055766dcdde6cc10d7c8c83dc6bbbae960882",
-        "src/lib.rs": "9602d00c3bb2fe939be53bdbd9ffacc7fe4e5de2bc2aea9ef3a400296766ccfa",
+        "src/lib.rs": "74644dcb84d4a1bbfcf9e297d1e804e52f20a23b3778b8828f3741e0cd30c5f0",
         "src/site.rs": "b4f43c11e5d7b48d1750616b5bee727efa22bb6fd38518ab0a6d713f240a14eb"
       }
     },
