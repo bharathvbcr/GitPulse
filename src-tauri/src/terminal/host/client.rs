@@ -75,6 +75,12 @@ const RECONNECT_DELAYS: [Duration; 7] = [
     Duration::from_secs(8),
     Duration::from_secs(15),
 ];
+/// Capped slow polling interval used after the initial `RECONNECT_DELAYS`
+/// backoff window is exhausted.
+const RECONNECT_SLOW_INTERVAL: Duration = Duration::from_secs(30);
+/// Trouble message recorded when the initial fast reconnect backoff is
+/// exhausted and background slow polling begins.
+const RECONNECT_TROUBLE: &str = "Lost connection to the terminal host; retrying in the background.";
 
 /// Bounded +/-20% jitter applied to non-zero reconnect delays.
 fn jittered_reconnect_delay(base: Duration, attempt: usize) -> Duration {
@@ -1242,13 +1248,14 @@ impl HostClient {
         output: OutputSink,
     ) -> Option<TerminalSpawned> {
         let conn = self.conn().ok()?;
-        let (session, slot) = {
+        let (session, slot, was_viewed) = {
             let mut proxies = lock(&self.inner.proxies);
             let (id, proxy) = proxies
                 .iter_mut()
                 .find(|(_, p)| p.run_id.as_deref() == Some(run_id) && !p.starting)?;
+            let was_viewed = proxy.viewed;
             proxy.viewed = true;
-            (id.clone(), proxy.output.clone())
+            (id.clone(), proxy.output.clone(), was_viewed)
         };
         let previous = slot.current();
         slot.replace(output);
@@ -1272,10 +1279,22 @@ impl HostClient {
             Ok(Some(spawned)) if spawned.id == session => Some(spawned),
             Ok(other) => {
                 slot.replace(previous);
+                if let Some(proxy) = lock(&self.inner.proxies).get_mut(&session) {
+                    proxy.viewed = was_viewed;
+                }
+                self.inner
+                    .orchestration
+                    .mark_needs_transcript_refresh(&session);
                 other
             }
             Err(error) => {
                 slot.replace(previous);
+                if let Some(proxy) = lock(&self.inner.proxies).get_mut(&session) {
+                    proxy.viewed = was_viewed;
+                }
+                self.inner
+                    .orchestration
+                    .mark_needs_transcript_refresh(&session);
                 log::warn!(target: "terminal", "a task terminal could not be taken over: {error}");
                 None
             }
@@ -1476,6 +1495,11 @@ impl Inner {
         }
     }
 
+    fn clear_trouble(&self, trouble: &str) {
+        let mut list = lock(&self.trouble);
+        list.retain(|entry| entry != trouble);
+    }
+
     /// Waits until `done` holds of the proxies, or `within` passes.
     fn wait_until(&self, within: Duration, done: impl Fn(&HashMap<String, Proxy>) -> bool) -> bool {
         let deadline = Instant::now() + within;
@@ -1635,6 +1659,7 @@ impl Inner {
             }
             return Err(trouble);
         }
+        self.clear_trouble(RECONNECT_TROUBLE);
         self.probe_other_protocols();
         if let Some(events) = self.events() {
             events.host_adopted();
@@ -2267,9 +2292,27 @@ impl Inner {
     }
 
     /// One attempt after each of `delays`, until one connects and adopts.
-    /// `retry`: an attempt whose listing fails starts the adoption retry.
+    /// `retry`: an attempt whose listing fails starts the adoption retry, and
+    /// exhausting `delays` records trouble and continues slow-interval polling
+    /// until reconnected or the app is leaving.
     fn reconnect(self: &Arc<Self>, delays: &[Duration], retry: bool) {
+        self.reconnect_with_slow_interval(delays, retry, RECONNECT_SLOW_INTERVAL);
+    }
+
+    fn is_vouched_live(&self) -> bool {
+        self.current().is_some() && lock(&self.vouched).live
+    }
+
+    fn reconnect_with_slow_interval(
+        self: &Arc<Self>,
+        delays: &[Duration],
+        retry: bool,
+        slow_interval: Duration,
+    ) {
         for (attempt, delay) in delays.iter().enumerate() {
+            if self.is_vouched_live() {
+                return;
+            }
             let wait = if retry {
                 jittered_reconnect_delay(*delay, attempt)
             } else {
@@ -2278,12 +2321,47 @@ impl Inner {
             if !self.sleep_unless_leaving(wait) {
                 return;
             }
+            if self.is_vouched_live() {
+                return;
+            }
             match self.connect(retry) {
                 Ok(_) => return,
                 Err(error) => {
                     log::warn!(target: "terminal", "terminal host reconnect failed: {error}")
                 }
             }
+        }
+        if !retry || self.leaving.load(Ordering::Acquire) || self.is_vouched_live() {
+            return;
+        }
+        self.note_trouble(RECONNECT_TROUBLE.to_owned());
+        let mut attempt = delays.len();
+        loop {
+            if self.leaving.load(Ordering::Acquire) {
+                return;
+            }
+            if self.is_vouched_live() {
+                self.clear_trouble(RECONNECT_TROUBLE);
+                return;
+            }
+            let wait = jittered_reconnect_delay(slow_interval, attempt);
+            if !self.sleep_unless_leaving(wait) {
+                return;
+            }
+            if self.is_vouched_live() {
+                self.clear_trouble(RECONNECT_TROUBLE);
+                return;
+            }
+            match self.connect(true) {
+                Ok(_) => {
+                    self.clear_trouble(RECONNECT_TROUBLE);
+                    return;
+                }
+                Err(error) => {
+                    log::warn!(target: "terminal", "terminal host reconnect failed: {error}");
+                }
+            }
+            attempt = attempt.wrapping_add(1);
         }
     }
 
