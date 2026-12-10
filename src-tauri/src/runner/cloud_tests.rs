@@ -62,6 +62,7 @@ impl Fx {
             provider: "aws".into(),
             profile: Some("byok-test".into()),
             region: "us-east-1".into(),
+            helper_path: None,
             identity_file: Some(
                 self.dir
                     .path()
@@ -255,6 +256,132 @@ fn helper_resolution_prefers_the_explicit_path_and_never_falls_back_from_it() {
         None
     );
     assert_eq!(resolve_helper(None, None), None);
+}
+
+#[cfg(unix)]
+#[test]
+fn helper_path_rejects_symlinks_metacharacters_and_non_executables_and_respects_env_precedence() {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let fx = Fx::new();
+    let alt_dir = TempDir::new().unwrap();
+    let configured_helper = alt_dir.path().join("custom-gitpulse-cloud");
+    std::fs::write(&configured_helper, FAKE).unwrap();
+    std::fs::set_permissions(&configured_helper, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    // 1. Valid configured helper_path works as fallback when env and beside-exe are absent.
+    assert_eq!(
+        resolve_helper_with_config(None, None, configured_helper.to_str()),
+        Some(configured_helper.clone())
+    );
+
+    // 2. Environment override takes precedence over configured helper_path.
+    assert_eq!(
+        resolve_helper_with_config(
+            Some(fx.helper.clone().into()),
+            None,
+            configured_helper.to_str(),
+        ),
+        Some(fx.helper.clone())
+    );
+
+    // 3. Invalid env override fails closed and does NOT fall back to configured helper_path.
+    let plain_file = alt_dir.path().join("not-exec");
+    std::fs::write(&plain_file, "x").unwrap();
+    assert_eq!(
+        resolve_helper_with_config(
+            Some(plain_file.clone().into()),
+            None,
+            configured_helper.to_str(),
+        ),
+        None
+    );
+
+    // 4. Symlinked helper_path is rejected.
+    let symlink_helper = alt_dir.path().join("symlink-cloud");
+    std::os::unix::fs::symlink(&configured_helper, &symlink_helper).unwrap();
+    assert!(validate_helper_executable(symlink_helper.to_str().unwrap())
+        .unwrap_err()
+        .contains("symlink"));
+    assert_eq!(
+        resolve_helper_with_config(None, None, symlink_helper.to_str()),
+        None
+    );
+
+    // 5. Non-executable, relative, traversal, and shell-metacharacter helper_paths are rejected.
+    assert!(validate_helper_executable(plain_file.to_str().unwrap())
+        .unwrap_err()
+        .contains("executable"));
+    for bad in [
+        "relative/gitpulse-cloud",
+        "/tmp/../bin/gitpulse-cloud",
+        "/tmp/gitpulse-cloud;rm -rf /",
+        "/tmp/gitpulse-cloud$(id)",
+    ] {
+        assert!(
+            validate_helper_executable(bad).is_err(),
+            "expected {bad:?} to be rejected"
+        );
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn preflight_reports_each_check_and_becomes_ready_only_when_all_three_pass() {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    // Empty dir: all three checks fail.
+    let empty_dir = TempDir::new().unwrap();
+    let initial = evaluate_preflight_with(Some(empty_dir.path()), false, None, None);
+    assert!(!initial.ready);
+    assert!(initial.helper_path.is_none());
+    assert_eq!(initial.checks.len(), 3);
+    assert!(initial.checks.iter().all(|c| !c.passed && c.hint.is_some()));
+
+    // Valid helper + valid config + valid identity_file & .pub: all three pass.
+    let fx = Fx::new();
+    let alt_dir = TempDir::new().unwrap();
+    let custom_helper = alt_dir.path().join("gitpulse-cloud-custom");
+    std::fs::write(&custom_helper, FAKE).unwrap();
+    std::fs::set_permissions(&custom_helper, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    let mut cfg = fx.config();
+    cfg.monthly_budget_cap_cents = 5000;
+    cfg.helper_path = Some(custom_helper.to_str().unwrap().to_string());
+    save_config(&config_path(&fx.state), &cfg).unwrap();
+
+    let ready = evaluate_preflight_with(Some(fx.dir.path()), true, None, None);
+    assert!(ready.ready, "{ready:?}");
+    assert_eq!(
+        ready.helper_path.as_deref(),
+        Some(custom_helper.to_str().unwrap())
+    );
+    assert!(ready.checks.iter().all(|c| c.passed && c.hint.is_none()));
+
+    // Removing the .pub key fails only the identity_key check.
+    let pub_key = format!("{}.pub", cfg.identity_file.as_deref().unwrap());
+    std::fs::remove_file(&pub_key).unwrap();
+    let missing_pub = evaluate_preflight_with(Some(fx.dir.path()), true, None, None);
+    assert!(!missing_pub.ready);
+    let helper_c = missing_pub
+        .checks
+        .iter()
+        .find(|c| c.id == "helper")
+        .unwrap();
+    let config_c = missing_pub
+        .checks
+        .iter()
+        .find(|c| c.id == "config")
+        .unwrap();
+    let key_c = missing_pub
+        .checks
+        .iter()
+        .find(|c| c.id == "identity_key")
+        .unwrap();
+    assert!(helper_c.passed);
+    assert!(config_c.passed);
+    assert!(!key_c.passed);
+    assert!(key_c.hint.is_some());
 }
 
 #[cfg(unix)]

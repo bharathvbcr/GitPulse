@@ -148,6 +148,24 @@ pub struct CloudVmView {
     pub ungated: bool,
 }
 
+/// One check in the optional Cloud VMs preflight readiness report.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct CloudPreflightCheck {
+    pub id: String,
+    pub label: String,
+    pub passed: bool,
+    pub detail: String,
+    pub hint: Option<String>,
+}
+
+/// Structured preflight readiness report for optional BYOK AWS Cloud VMs.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct CloudPreflight {
+    pub ready: bool,
+    pub helper_path: Option<String>,
+    pub checks: Vec<CloudPreflightCheck>,
+}
+
 /// Explicit monthly budget status and provisioned Cloud VMs (`cmd_provision_status` / `cmd_provision_budget_set`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct ProvisionBudgetView {
@@ -156,6 +174,7 @@ pub struct ProvisionBudgetView {
     pub current_spend_cents: u64,
     pub remaining_cents: u64,
     pub vms: Vec<CloudVmView>,
+    pub preflight: CloudPreflight,
 }
 
 /// Outcome of `cmd_provision_teardown`.

@@ -577,9 +577,14 @@ impl RunnerService {
             .provisioner
             .clone()
             .or_else(|| {
+                let configured_helper = self
+                    .cloud_vms_config_dir()
+                    .ok()
+                    .and_then(|dir| provision::load_cloud_vms_config_in_dir(&dir).ok().flatten())
+                    .and_then(|cfg| cfg.helper_path);
                 super::cloud::configured(
                     self.deps().state_path.as_deref(),
-                    super::cloud::resolve_helper_here(),
+                    super::cloud::resolve_helper_here(configured_helper.as_deref()),
                 )
             })
             .unwrap_or_else(|| Arc::new(provision::UnconfiguredProvisioner))
@@ -1274,12 +1279,14 @@ impl RunnerService {
         format!("${:.2}/hr", (cents as f64) / 100.0)
     }
 
-    fn budget_view(file: &RunnersFile) -> ProvisionBudgetView {
+    fn budget_view(&self, file: &RunnersFile) -> ProvisionBudgetView {
         let cap = file.provision_budget.as_ref();
         let monthly_cap_cents = cap.map_or(0, |c| c.monthly_cap_cents);
         let current_spend_cents = cap.map_or(0, |c| c.current_spend_cents);
         let remaining_cents = monthly_cap_cents.saturating_sub(current_spend_cents);
         let cap_set = monthly_cap_cents > 0;
+        let preflight =
+            super::cloud::evaluate_preflight(self.cloud_vms_config_dir().ok().as_deref(), cap_set);
         let vms = file
             .runners
             .iter()
@@ -1311,6 +1318,7 @@ impl RunnerService {
             current_spend_cents,
             remaining_cents,
             vms,
+            preflight,
         }
     }
 
@@ -1318,7 +1326,7 @@ impl RunnerService {
     pub fn provision_budget_status(&self) -> Result<ProvisionBudgetView, RunnerError> {
         self.gate_cloud_vms()?;
         let file = self.load()?;
-        Ok(Self::budget_view(&file))
+        Ok(self.budget_view(&file))
     }
 
     fn cloud_vms_config_dir(&self) -> Result<PathBuf, RunnerError> {
@@ -1397,7 +1405,7 @@ impl RunnerService {
                 current_spend_cents,
                 hard_stop: Some(true),
             });
-            Ok(Self::budget_view(file))
+            Ok(self.budget_view(file))
         })?;
         Ok(view)
     }
