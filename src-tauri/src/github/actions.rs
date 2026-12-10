@@ -383,7 +383,9 @@ fn strip_ansi_escapes(input: &str) -> String {
 /// [`MAX_RUN_LOG_BYTES`], keeping the tail on a UTF-8 line boundary so the
 /// failure summary at the end of the log stays intact.
 pub fn parse_run_failed_log(run_id: u64, raw: &str) -> WorkflowRunLog {
-    let clean = super::sanitize_gh_body(&strip_ansi_escapes(raw));
+    // CI logs are untrusted and routinely echo tokens; scrub secrets before the
+    // text reaches the UI or an agent handoff prompt.
+    let clean = dc_redact::redact_secrets(&super::sanitize_gh_body(&strip_ansi_escapes(raw)));
     let total_bytes = clean.len();
     if total_bytes <= MAX_RUN_LOG_BYTES {
         return WorkflowRunLog {
@@ -606,7 +608,7 @@ pub fn parse_run_jobs(run_id: u64, stdout: &[u8]) -> Result<WorkflowRunJobs, Str
 /// because CI failure stack traces and exit summaries appear at the end of a
 /// failing step log.
 pub fn parse_job_log(job_id: u64, raw: &str) -> WorkflowJobLog {
-    let cleaned = strip_ansi_escapes(raw);
+    let cleaned = dc_redact::redact_secrets(&strip_ansi_escapes(raw));
     let trimmed = cleaned.trim();
     if trimmed.is_empty() {
         return WorkflowJobLog {
@@ -1127,5 +1129,20 @@ mod tests {
         assert!(classify_non_failure_job_log_stderr("job was cancelled").is_some());
         assert!(classify_non_failure_job_log_stderr("job was skipped").is_some());
         assert!(classify_non_failure_job_log_stderr("HTTP 500 internal server error").is_none());
+    }
+
+    #[test]
+    fn failed_and_job_logs_redact_secrets() {
+        let synthetic_token = format!("ghp_{}", "b".repeat(36));
+        let raw = format!(
+            "step 1 ok\n\x1b[31merror: assertion failed with token={synthetic_token}\x1b[0m\n"
+        );
+        let run_log = parse_run_failed_log(99, &raw);
+        assert!(!run_log.log.contains(&synthetic_token));
+        assert!(!run_log.log.contains("\x1b["));
+        assert!(run_log.log.contains("assertion failed"));
+        let job_log = parse_job_log(7, &raw);
+        assert!(!job_log.content.contains(&synthetic_token));
+        assert!(job_log.content.contains("assertion failed"));
     }
 }

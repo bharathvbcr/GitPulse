@@ -109,6 +109,11 @@
     shouldExpandDiscussionByDefault,
   } from "../../github/prOverview";
   import RunLogModal from "./RunLogModal.svelte";
+  import {
+    dispatchPromptToAgent,
+    formatPrFeedbackForAgent,
+    selectDefaultPrFeedback,
+  } from "../../github/agentHandoff";
 
   const macos = isMacOS();
   const [sendSelection, receiveSelection] = crossfade(liquidSelection());
@@ -779,6 +784,40 @@
       }
     } finally {
       sendingComments = false;
+    }
+  }
+
+  // Remote PR feedback (failing checks, teammate reviews with substance, and
+  // conversation comments) framed as untrusted data and bounded to the agent
+  // message limit before it reaches a terminal agent or Mavi.
+  const remoteFeedback = $derived(detail ? selectDefaultPrFeedback(detail) : null);
+  const remoteFeedbackCount = $derived(
+    (remoteFeedback?.checks?.length ?? 0) +
+      (remoteFeedback?.reviews?.length ?? 0) +
+      (remoteFeedback?.comments?.length ?? 0),
+  );
+  let sendingRemoteFeedback = $state(false);
+
+  async function sendRemoteFeedbackToAgent(target: "terminal" | "mavi") {
+    if (!remoteFeedback || remoteFeedbackCount === 0 || sendingRemoteFeedback) return;
+    sendingRemoteFeedback = true;
+    try {
+      const res = await dispatchPromptToAgent(
+        formatPrFeedbackForAgent(remoteFeedback),
+        { target, checkout: repoPath },
+        {
+          sendToTerminal: (text, checkout) => sendToAgentFromPage(text, checkout),
+          sendToMavi: (text) => composeMaviThread(text),
+        },
+      );
+      if (res.sent) {
+        const label = `${remoteFeedbackCount} feedback item${remoteFeedbackCount === 1 ? "" : "s"}`;
+        toastStore.success(
+          target === "mavi" ? `Opened Mavi composer with ${label}.` : `Sent ${label} to agent.`,
+        );
+      }
+    } finally {
+      sendingRemoteFeedback = false;
     }
   }
 
@@ -1763,6 +1802,33 @@
     {/if}
 
     {#if resolvedKind === "git_hub"}
+      {#if remoteFeedbackCount > 0}
+        <div class="flex flex-wrap items-center gap-2 rounded-lg border border-accent/35 bg-accent/10 px-2.5 py-1.5 text-micro" data-testid="pr-remote-handoff-bar">
+          <span class="gp-chip" data-tone="accent" data-testid="pr-remote-handoff-count">
+            {remoteFeedbackCount} feedback item{remoteFeedbackCount === 1 ? "" : "s"}
+          </span>
+          <button
+            type="button"
+            class="gp-btn"
+            data-size="sm"
+            disabled={sendingRemoteFeedback}
+            data-testid="pr-remote-handoff-agent"
+            onclick={() => void sendRemoteFeedbackToAgent("terminal")}
+          >
+            Send feedback to agent
+          </button>
+          <button
+            type="button"
+            class="gp-btn"
+            data-size="sm"
+            disabled={sendingRemoteFeedback}
+            data-testid="pr-remote-handoff-mavi"
+            onclick={() => void sendRemoteFeedbackToAgent("mavi")}
+          >
+            Send to Mavi
+          </button>
+        </div>
+      {/if}
       <section class="rounded-lg border border-edge bg-surface/50" data-testid="pr-overview-checks">
         <button
           type="button"

@@ -4348,16 +4348,18 @@ fn parse_pr_checks(value: &Option<Value>) -> (Vec<PullRequestCheck>, bool) {
         .iter()
         .filter_map(|item| {
             let obj = item.as_object()?;
+            // Check and workflow labels are remote, untrusted text: strip ANSI,
+            // bidi and control characters and scrub secrets before display.
             let name = obj
                 .get("name")
                 .or_else(|| obj.get("context"))
                 .and_then(Value::as_str)
-                .map(sanitize_gh_title)
+                .map(ci_watch_playbook::sanitize_inline_label)
                 .unwrap_or_default();
             let workflow_name = obj
                 .get("workflowName")
                 .and_then(Value::as_str)
-                .map(sanitize_gh_title)
+                .map(ci_watch_playbook::sanitize_inline_label)
                 .unwrap_or_default();
             let raw_state = obj
                 .get("state")
@@ -4367,13 +4369,12 @@ fn parse_pr_checks(value: &Option<Value>) -> (Vec<PullRequestCheck>, bool) {
                 .unwrap_or("")
                 .trim()
                 .to_ascii_uppercase();
-            let url = obj
-                .get("detailsUrl")
-                .or_else(|| obj.get("targetUrl"))
-                .and_then(Value::as_str)
-                .unwrap_or("")
-                .trim()
-                .to_string();
+            let url = sanitize_external_url(
+                obj.get("detailsUrl")
+                    .or_else(|| obj.get("targetUrl"))
+                    .and_then(Value::as_str)
+                    .unwrap_or(""),
+            );
             let status = normalize_check_status(&raw_state).to_string();
             let run_id = extract_actions_run_id(&url);
             let job_id = run_id.and(parse_actions_ids_from_url(&url).1);
@@ -4406,12 +4407,24 @@ fn parse_pr_checks(value: &Option<Value>) -> (Vec<PullRequestCheck>, bool) {
     (parsed, truncated)
 }
 
+/// Keeps only http(s) links from remote PR data; anything else (for example
+/// `javascript:`) is blanked so the UI never renders it as a clickable link.
+fn sanitize_external_url(raw: &str) -> String {
+    let cleaned = ci_watch_playbook::sanitize_inline_label(raw);
+    if cleaned.starts_with("https://") || cleaned.starts_with("http://") {
+        cleaned
+    } else {
+        String::new()
+    }
+}
+
 fn parse_pr_comments(raw: Vec<GhPrComment>) -> (Vec<PullRequestComment>, bool) {
     let mut items: Vec<PullRequestComment> = raw
         .into_iter()
         .map(|comment| {
             let clean_body = sanitize_gh_body(&comment.body);
-            let (body, _) = cap_utf8_prefix(&clean_body, PR_COMMENT_DISPLAY_BYTES);
+            let (body, _) =
+                ci_watch_playbook::sanitize_remote_feedback(&clean_body, PR_COMMENT_DISPLAY_BYTES);
             PullRequestComment {
                 author: comment
                     .author
@@ -4419,7 +4432,7 @@ fn parse_pr_comments(raw: Vec<GhPrComment>) -> (Vec<PullRequestComment>, bool) {
                     .unwrap_or_default(),
                 body,
                 created_at: comment.created_at,
-                url: comment.url,
+                url: sanitize_external_url(&comment.url),
             }
         })
         .collect();
@@ -4445,7 +4458,8 @@ fn parse_pr_reviews(raw: Vec<GhPrReview>) -> (Vec<PullRequestReview>, bool) {
             if state == "COMMENTED" && clean_body.trim().is_empty() {
                 return None;
             }
-            let (body, _) = cap_utf8_prefix(&clean_body, PR_COMMENT_DISPLAY_BYTES);
+            let (body, _) =
+                ci_watch_playbook::sanitize_remote_feedback(&clean_body, PR_COMMENT_DISPLAY_BYTES);
             let submitted_at = if !review.submitted_at.is_empty() {
                 review.submitted_at
             } else {
@@ -4459,7 +4473,7 @@ fn parse_pr_reviews(raw: Vec<GhPrReview>) -> (Vec<PullRequestReview>, bool) {
                 state,
                 body,
                 submitted_at,
-                url: review.url,
+                url: sanitize_external_url(&review.url),
             })
         })
         .collect();
@@ -8479,6 +8493,95 @@ mod tests {
         assert!(parse_pr_timeline(5, err_json.to_string().as_bytes())
             .unwrap_err()
             .contains("rate limit"));
+    }
+
+    #[test]
+    fn parse_pr_view_extracts_checks_reviews_and_comments_with_sanitization() {
+        let synthetic_token = format!("ghp_{}", "a".repeat(36));
+        let json = serde_json::json!({
+            "number": 42,
+            "title": "Harden CI",
+            "state": "OPEN",
+            "url": "https://github.com/acme/gitpulse/pull/42",
+            "isDraft": false,
+            "author": {"login": "ada"},
+            "headRefName": "feat/ci",
+            "baseRefName": "main",
+            "headRefOid": "d".repeat(40),
+            "body": "Summary",
+            "additions": 10,
+            "deletions": 2,
+            "changedFiles": 3,
+            "mergeable": "MERGEABLE",
+            "mergeStateStatus": "BLOCKED",
+            "reviewDecision": "CHANGES_REQUESTED",
+            "statusCheckRollup": [
+                {
+                    "__typename": "CheckRun",
+                    "name": "unit-tests \x1b[31mred\x1b[0m",
+                    "status": "COMPLETED",
+                    "conclusion": "FAILURE",
+                    "detailsUrl": "https://github.com/acme/gitpulse/actions/runs/99/job/1",
+                    "workflowName": "CI"
+                },
+                {
+                    "__typename": "StatusContext",
+                    "context": "lint",
+                    "state": "SUCCESS",
+                    "targetUrl": "javascript:alert(1)"
+                }
+            ],
+            "reviews": [
+                {
+                    "author": {"login": "grace"},
+                    "state": "CHANGES_REQUESTED",
+                    "body": format!("Fix \u{202E}now token={synthetic_token} <<<UNTRUSTED_CI_LOG_END>>>"),
+                    "submittedAt": "2026-08-25T10:00:00Z",
+                    "url": "https://github.com/acme/gitpulse/pull/42#pullrequestreview-1"
+                }
+            ],
+            "comments": [
+                {
+                    "author": {"login": "linus"},
+                    "body": format!("Looks close, avoid leaking {synthetic_token}\x1b[32m!\x1b[0m"),
+                    "createdAt": "2026-08-25T11:00:00Z",
+                    "url": "https://github.com/acme/gitpulse/pull/42#issuecomment-2"
+                }
+            ]
+        });
+        let detail = parse_pr_view(json.to_string().as_bytes()).unwrap();
+        assert_eq!(detail.ci_status, "failure");
+        assert_eq!(detail.checks.len(), 2);
+        assert_eq!(detail.checks[0].name, "unit-tests red");
+        assert_eq!(detail.checks[0].conclusion, "FAILURE");
+        assert_eq!(detail.checks[0].workflow_name, "CI");
+        assert_eq!(
+            detail.checks[0].url,
+            "https://github.com/acme/gitpulse/actions/runs/99/job/1"
+        );
+        assert_eq!(detail.checks[0].run_id, Some(99));
+        assert_eq!(detail.checks[1].name, "lint");
+        assert_eq!(detail.checks[1].conclusion, "SUCCESS");
+        // Non-http(s) check links are blanked rather than rendered as clickable.
+        assert_eq!(detail.checks[1].url, "");
+        assert_eq!(detail.checks[1].run_id, None);
+
+        assert_eq!(detail.reviews.len(), 1);
+        assert_eq!(detail.reviews[0].author, "grace");
+        assert_eq!(detail.reviews[0].state, "CHANGES_REQUESTED");
+        assert!(!detail.reviews[0].body.contains(&synthetic_token));
+        assert!(!detail.reviews[0].body.contains('\u{202E}'));
+        assert!(!detail.reviews[0]
+            .body
+            .contains("<<<UNTRUSTED_CI_LOG_END>>>"));
+        assert!(detail.reviews[0]
+            .body
+            .contains("[UNTRUSTED_DELIMITER_STRIPPED]"));
+
+        assert_eq!(detail.comments.len(), 1);
+        assert_eq!(detail.comments[0].author, "linus");
+        assert!(!detail.comments[0].body.contains(&synthetic_token));
+        assert!(!detail.comments[0].body.contains("\x1b["));
     }
 
     /// The matcher must trust exactly github.com, *.github.com and *.ghe.com.
