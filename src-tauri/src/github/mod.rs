@@ -1753,6 +1753,139 @@ fn capture_gh_args(args: &[String], timeout: Duration) -> Result<CapturedOutput,
     capture_command("gh", &refs, None, timeout, &[])
 }
 
+/// One repository returned by `gh repo list` for the clone picker.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GitHubRepoItem {
+    pub name_with_owner: String,
+    pub description: String,
+    pub url: String,
+    pub ssh_url: String,
+    pub is_private: bool,
+    pub updated_at: String,
+}
+
+/// Result of listing the authenticated user's GitHub repositories via `gh`.
+///
+/// Carries its own `cli_present` and `error` state rather than rejecting IPC so
+/// the clone modal can distinguish a missing CLI, an unauthenticated CLI, and
+/// an account with no repositories.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GitHubRepoListReport {
+    pub cli_present: bool,
+    pub repos: Vec<GitHubRepoItem>,
+    pub error: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+struct GhRepoEntry {
+    #[serde(rename = "nameWithOwner", default)]
+    name_with_owner: String,
+    #[serde(default)]
+    description: Option<String>,
+    #[serde(default)]
+    url: String,
+    #[serde(rename = "sshUrl", default)]
+    ssh_url: String,
+    #[serde(rename = "isPrivate", default)]
+    is_private: bool,
+    #[serde(rename = "updatedAt", default)]
+    updated_at: String,
+}
+
+/// Parses the JSON output of `gh repo list --limit 100 --json ...`.
+pub fn parse_github_repo_list(stdout: &[u8]) -> Result<Vec<GitHubRepoItem>, String> {
+    let entries: Vec<GhRepoEntry> = serde_json::from_slice(stdout)
+        .map_err(|error| format!("GitHub returned invalid repository data: {error}"))?;
+    Ok(entries
+        .into_iter()
+        .map(|entry| GitHubRepoItem {
+            name_with_owner: entry.name_with_owner,
+            description: entry.description.unwrap_or_default(),
+            url: entry.url,
+            ssh_url: entry.ssh_url,
+            is_private: entry.is_private,
+            updated_at: entry.updated_at,
+        })
+        .collect())
+}
+
+fn github_repo_list_args() -> Vec<String> {
+    [
+        "repo",
+        "list",
+        "--limit",
+        "100",
+        "--json",
+        "nameWithOwner,description,url,sshUrl,isPrivate,updatedAt",
+    ]
+    .iter()
+    .map(|arg| (*arg).to_string())
+    .collect()
+}
+
+fn list_github_repos_with<F>(probe: &ToolProbe, run: F) -> GitHubRepoListReport
+where
+    F: FnOnce(&[String], Duration) -> Result<CapturedOutput, CommandError>,
+{
+    if let Some(reason) = gh_unavailable_reason(probe) {
+        return GitHubRepoListReport {
+            cli_present: gh_cli_reported_present(probe),
+            repos: Vec::new(),
+            error: Some(reason),
+        };
+    }
+
+    let args = github_repo_list_args();
+    let captured = match run(&args, Duration::from_secs(30)) {
+        Ok(output) => output,
+        Err(err) => {
+            return GitHubRepoListReport {
+                cli_present: true,
+                repos: Vec::new(),
+                error: Some(bounded_error(err.into_message())),
+            };
+        }
+    };
+
+    if !captured.success {
+        let stderr = String::from_utf8_lossy(&captured.stderr).trim().to_string();
+        let detail = if !stderr.is_empty() {
+            stderr
+        } else {
+            let stdout = String::from_utf8_lossy(&captured.stdout).trim().to_string();
+            if !stdout.is_empty() {
+                stdout
+            } else {
+                format!("gh repo list exited with status {}", captured.status_code)
+            }
+        };
+        return GitHubRepoListReport {
+            cli_present: true,
+            repos: Vec::new(),
+            error: Some(bounded_error(detail)),
+        };
+    }
+
+    match parse_github_repo_list(&captured.stdout) {
+        Ok(repos) => GitHubRepoListReport {
+            cli_present: true,
+            repos,
+            error: None,
+        },
+        Err(err) => GitHubRepoListReport {
+            cli_present: true,
+            repos: Vec::new(),
+            error: Some(err),
+        },
+    }
+}
+
+/// Lists up to 100 repositories accessible to the authenticated `gh` user.
+pub fn list_github_repos() -> GitHubRepoListReport {
+    let probe = probe_gh_cli();
+    list_github_repos_with(&probe, capture_gh_args)
+}
+
 /// HTTP status printed by `gh` (`gh: HTTP 404`), never the process exit code.
 ///
 /// `CapturedOutput.status_code` is `gh`'s exit status. A missing CodeQL setup
@@ -6430,5 +6563,100 @@ mod non_ascii_tail_tests {
         assert_eq!(capped.total_bytes, huge.len());
         assert!(capped.patch.len() <= MAX_PR_DIFF_BYTES);
         assert!(capped.patch.ends_with('é'));
+    }
+
+    #[test]
+    fn parse_github_repo_list_handles_valid_json_and_null_description() {
+        let payload = br#"[
+            {
+                "nameWithOwner": "acme/widget",
+                "description": "Core widget library",
+                "url": "https://github.com/acme/widget",
+                "sshUrl": "git@github.com:acme/widget.git",
+                "isPrivate": false,
+                "updatedAt": "2026-11-14T12:00:00Z"
+            },
+            {
+                "nameWithOwner": "acme/secret",
+                "description": null,
+                "url": "https://github.com/acme/secret",
+                "sshUrl": "git@github.com:acme/secret.git",
+                "isPrivate": true,
+                "updatedAt": "2026-11-15T08:30:00Z"
+            }
+        ]"#;
+        let repos = parse_github_repo_list(payload).expect("valid repo list JSON");
+        assert_eq!(repos.len(), 2);
+        assert_eq!(repos[0].name_with_owner, "acme/widget");
+        assert_eq!(repos[0].description, "Core widget library");
+        assert_eq!(repos[0].url, "https://github.com/acme/widget");
+        assert_eq!(repos[0].ssh_url, "git@github.com:acme/widget.git");
+        assert!(!repos[0].is_private);
+        assert_eq!(repos[0].updated_at, "2026-11-14T12:00:00Z");
+
+        assert_eq!(repos[1].name_with_owner, "acme/secret");
+        assert_eq!(repos[1].description, "");
+        assert!(repos[1].is_private);
+
+        assert!(parse_github_repo_list(b"{not-json").is_err());
+    }
+
+    #[test]
+    fn list_github_repos_with_reports_cli_fallback_and_command_errors() {
+        let not_found = list_github_repos_with(&ToolProbe::NotFound("gh".into()), |_, _| {
+            panic!("should not spawn gh when missing");
+        });
+        assert!(!not_found.cli_present);
+        assert!(not_found.repos.is_empty());
+        assert_eq!(not_found.error.as_deref(), Some(GH_NOT_INSTALLED));
+
+        let failed_probe = list_github_repos_with(
+            &ToolProbe::FoundButFailed("permission denied".into()),
+            |_, _| panic!("should not spawn gh when probe failed"),
+        );
+        assert!(failed_probe.cli_present);
+        assert!(failed_probe.repos.is_empty());
+        assert!(failed_probe
+            .error
+            .as_deref()
+            .unwrap_or("")
+            .contains("permission denied"));
+
+        let unauth = list_github_repos_with(
+            &ToolProbe::Present("gh version 2.60.0".into()),
+            |args, _| {
+                assert_eq!(args[0], "repo");
+                assert_eq!(args[1], "list");
+                assert_eq!(args[2], "--limit");
+                assert_eq!(args[3], "100");
+                Ok(CapturedOutput {
+                    success: false,
+                    status_code: 4,
+                    stdout: Vec::new(),
+                    stderr: b"To get started with GitHub CLI, please run:  gh auth login\n"
+                        .to_vec(),
+                })
+            },
+        );
+        assert!(unauth.cli_present);
+        assert!(unauth.repos.is_empty());
+        assert!(unauth
+            .error
+            .as_deref()
+            .unwrap_or("")
+            .contains("gh auth login"));
+
+        let ok = list_github_repos_with(&ToolProbe::Present("gh version 2.60.0".into()), |_, _| {
+            Ok(CapturedOutput {
+                success: true,
+                status_code: 0,
+                stdout: br#"[{"nameWithOwner":"acme/app","description":"App","url":"https://github.com/acme/app","sshUrl":"git@github.com:acme/app.git","isPrivate":false,"updatedAt":"2026-12-01T00:00:00Z"}]"#.to_vec(),
+                stderr: Vec::new(),
+            })
+        });
+        assert!(ok.cli_present);
+        assert!(ok.error.is_none());
+        assert_eq!(ok.repos.len(), 1);
+        assert_eq!(ok.repos[0].name_with_owner, "acme/app");
     }
 }

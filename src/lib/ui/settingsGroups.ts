@@ -134,6 +134,7 @@ export const SETTINGS_GROUPS: readonly SettingsGroup[] = [
   { section: "permissions", label: "Trusted repositories", settings: ["permissions-repo-trust"] },
   { section: "permissions", label: "Never requested", settings: ["permissions-privacy-label"] },
 
+  { section: "hygiene", label: "Default clone directory", settings: ["default-clone-dir"] },
   { section: "hygiene", label: "Hygiene defaults", settings: ["hygiene-defaults"] },
   { section: "hygiene", label: "Global build cleaner", settings: ["global-cleaner"] },
 

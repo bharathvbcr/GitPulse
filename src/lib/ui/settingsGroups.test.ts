@@ -87,7 +87,7 @@ describe("tooltips", () => {
     const [density] = visibleGroups("appearance", (id) => id === "density");
     expect(groupTooltip(density)).toBe("Density");
     expect(sectionTooltip("Repository hygiene", visibleGroups("hygiene", () => true))).toBe(
-      "Repository hygiene\nHygiene defaults\nGlobal build cleaner",
+      "Repository hygiene\nDefault clone directory\nHygiene defaults\nGlobal build cleaner",
     );
     // A label the pill shortens still shows the setting's full name on hover.
     const [hide] = visibleGroups("features", (id) => id === "features-hide");

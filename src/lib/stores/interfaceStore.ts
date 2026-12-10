@@ -456,6 +456,11 @@ export interface InterfacePrefs extends AppearancePrefs {
    */
   autoScanGithubAlerts: boolean;
   /**
+   * Default parent directory prefilled in the Clone modal. Empty string means
+   * no default is saved and the user picks a folder on each clone.
+   */
+  defaultCloneDir: string;
+  /**
    * Whether a terminal bell or OSC notice counts as an agent waiting on the
    * reader, on the board, the task pane, the Agents view and the menu-bar
    * count. Off by default (opt-in): turning this on counts terminal bells from
@@ -738,6 +743,7 @@ const DEFAULTS: InterfacePrefs = {
   includeBetaUpdates: false,
   autoRunCoverage: false,
   autoScanGithubAlerts: true,
+  defaultCloneDir: "",
   bellAsksForReader: false,
   bellAsksForReaderRev: BELL_ASKS_FOR_READER_REV,
   watchScope: "narrow",
@@ -1028,6 +1034,10 @@ function readPrefs(): InterfacePrefs {
         parsed.autoScanGithubAlerts,
         DEFAULTS.autoScanGithubAlerts,
       ),
+      defaultCloneDir:
+        typeof parsed.defaultCloneDir === "string"
+          ? parsed.defaultCloneDir.trim()
+          : DEFAULTS.defaultCloneDir,
       bellAsksForReader: migrateBellAsksForReader(
         parsed.bellAsksForReader,
         parsed.bellAsksForReaderRev,
@@ -1270,6 +1280,7 @@ function createInterfaceStore() {
     setAutoRunCoverage: (enabled: boolean) => patch({ autoRunCoverage: enabled }),
     setAutoScanGithubAlerts: (enabled: boolean) =>
       patch({ autoScanGithubAlerts: enabled }),
+    setDefaultCloneDir: (dir: string) => patch({ defaultCloneDir: dir.trim() }),
     setGlobalSurface: (globalSurface: GlobalSurface) => patch({ globalSurface }),
     setFleetOpen: (open: boolean) => patch({ globalSurface: open ? "fleet" : "repository" }),
     toggleFleet: () => patch((prefs) => ({ globalSurface: prefs.globalSurface === "fleet" ? "repository" : "fleet" })),
