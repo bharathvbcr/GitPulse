@@ -54,6 +54,20 @@ describe("TerminalPanel lifecycle hygiene", () => {
       expect(guard, handler).toBeLessThan(firstKey);
     }
   });
+
+  it("guards the 15-second getCollisionRisk poll against overlapping in-flight requests", () => {
+    const pollIdx = source.indexOf("getCollisionRisk(here)");
+    expect(pollIdx).toBeGreaterThan(-1);
+    const effectStart = source.lastIndexOf("$effect(() => {", pollIdx);
+    const effectEnd = source.indexOf("});", pollIdx);
+    const block = source.slice(effectStart, effectEnd);
+    expect(block).toContain("let inFlight = false;");
+    expect(block).toContain("if (inFlight) return;");
+    expect(block).toContain("inFlight = true;");
+    expect(block).toContain(".finally(() => {");
+    expect(block).toContain("inFlight = false;");
+    expect(block.indexOf("if (inFlight) return;")).toBeLessThan(block.indexOf("getCollisionRisk(here)"));
+  });
 });
 
 const read = (name: string) => readFileSync(join(here, name), "utf8");

@@ -1971,13 +1971,19 @@
       return;
     }
     let cancelled = false;
+    let inFlight = false;
     const poll = () => {
+      if (inFlight) return;
+      inFlight = true;
       void getCollisionRisk(here)
         .then((risk) => {
           if (!cancelled) collisionSummary = risk;
         })
         .catch(() => {
           if (!cancelled) collisionSummary = null;
+        })
+        .finally(() => {
+          inFlight = false;
         });
     };
     poll();

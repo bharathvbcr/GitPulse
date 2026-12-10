@@ -112,6 +112,11 @@ pub fn serve(repo: &str) -> Result<AppFacets, String> {
         .map_err(CommandError::into_message)?
         .to_string_lossy()
         .into_owned();
+    #[cfg(test)]
+    LAST_SERVE_SPAWNED_WORKER.with(|flag| flag.set(false));
+    if let Some(cached) = cached_clean_facets(&canonical, APP_TTL) {
+        return Ok(cached);
+    }
     let reading = canonical.clone();
     let budget = scaled(APP_BUDGET);
     // The reading runs on a thread of its own, which the request's cancel flag
@@ -123,9 +128,11 @@ pub fn serve(repo: &str) -> Result<AppFacets, String> {
         // Background), so memory-pressure background shedding and the 48-token
         // background reserve do not starve MCP callers into fallback git scans.
         with_admission(Admission::Reactive, || {
-            serve_with(
+            let (observation, obs_age) = live_sessions::observe_cached(APP_TTL);
+            serve_with_observation_age(
                 &reading,
-                &live_sessions::observe(),
+                &observation,
+                obs_age,
                 shared(),
                 APP_TTL,
                 budget,
@@ -269,11 +276,23 @@ fn cached_clean_facets(repo: &str, ttl: Duration) -> Option<AppFacets> {
     Some(out)
 }
 
+#[cfg(test)]
+thread_local! {
+    static LAST_SERVE_SPAWNED_WORKER: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+#[cfg(test)]
+fn last_serve_spawned_worker() -> bool {
+    LAST_SERVE_SPAWNED_WORKER.with(std::cell::Cell::get)
+}
+
 fn serve_bounded_tracked(
     repo: String,
     wait: Duration,
     work: impl FnOnce() -> AppFacets + Send + 'static,
 ) -> Result<AppFacets, String> {
+    #[cfg(test)]
+    LAST_SERVE_SPAWNED_WORKER.with(|flag| flag.set(true));
     serve_bounded_with_tracker(&APP_TRACKER, ABANDONED_STALE_AFTER, repo, wait, work)
 }
 
@@ -443,9 +462,30 @@ fn unscanned(repo: String, reason: &str) -> AppFacets {
     }
 }
 
+#[cfg(test)]
 fn serve_with(
     repo: &str,
     observation: &live_sessions::Observation,
+    memo: &CollisionMemo,
+    ttl: Duration,
+    budget: Duration,
+    refresh_budget: Duration,
+) -> AppFacets {
+    serve_with_observation_age(
+        repo,
+        observation,
+        Duration::ZERO,
+        memo,
+        ttl,
+        budget,
+        refresh_budget,
+    )
+}
+
+fn serve_with_observation_age(
+    repo: &str,
+    observation: &live_sessions::Observation,
+    obs_age: Duration,
     memo: &CollisionMemo,
     ttl: Duration,
     budget: Duration,
@@ -455,6 +495,7 @@ fn serve_with(
     // A clock that began `ttl` ago: the status cell then hands over reads that
     // began within `ttl`, and nothing older. It ends `budget` after the ask.
     let floor = asked.checked_sub(ttl).unwrap_or(asked);
+    let obs_began = asked.checked_sub(obs_age).unwrap_or(floor);
     let clock = ScanDeadline::after(floor, ttl + budget);
     let key = memo_key(repo);
     let (mut listing, mut list_age) = memo.listing(&key, repo);
@@ -556,7 +597,10 @@ fn serve_with(
     // Taken here, with the facets just derived, from the stamps of the reads
     // they stand on: nothing a concurrent asker does to the cache afterwards
     // can lower it.
-    let age = stamps.oldest(Instant::now(), list_began, &read.listed);
+    let now = Instant::now();
+    let age = stamps
+        .oldest(now, list_began, &read.listed)
+        .max(now.saturating_duration_since(obs_began));
 
     let mut not_scanned = Vec::new();
     let mut gap = |facet: &str, reason: &str| {
