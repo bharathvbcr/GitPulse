@@ -1,6 +1,7 @@
 import { afterEach, describe, expect, it } from "vitest";
 import {
   DEFAULT_KEYS,
+  KEY_ACTION_CATALOG,
   KEYMAP_ACTION_EVENT,
   chordToKeyTokens,
   detectKeybindingConflicts,
@@ -12,6 +13,7 @@ import {
   stepMaviThreadKey,
   type KeyEventLike,
 } from "./keymapStore";
+import { canDispatchGitUndo } from "../ui/shortcutGuards";
 
 function ev(overrides: Partial<KeyEventLike> = {}): KeyEventLike {
   return {
@@ -193,5 +195,111 @@ describe("keymapStore (Primary, decoupled)", () => {
       },
     });
     expect(consumed).toBe(true);
+  });
+
+  it("binds CmdOrCtrl+Z to git.undo while preserving CmdOrCtrl+Shift+Z for focus.toggle", () => {
+    expect(KEY_ACTION_CATALOG.some((item) => item.id === "git.undo" && item.scope === "global")).toBe(true);
+    expect(DEFAULT_KEYS.global["CmdOrCtrl+Z"]).toBe("git.undo");
+    expect(DEFAULT_KEYS.global["CmdOrCtrl+Shift+Z"]).toBe("focus.toggle");
+
+    expect(keymapStore.resolve(ev({ key: "z", code: "KeyZ", metaKey: true }), "global", true)).toEqual({
+      kind: "action",
+      action: "git.undo",
+    });
+    expect(keymapStore.resolve(ev({ key: "z", code: "KeyZ", ctrlKey: true }), "global", false)).toEqual({
+      kind: "action",
+      action: "git.undo",
+    });
+    expect(
+      keymapStore.resolve(ev({ key: "Z", code: "KeyZ", metaKey: true, shiftKey: true }), "global", true),
+    ).toEqual({
+      kind: "action",
+      action: "focus.toggle",
+    });
+  });
+
+  it("guards git.undo against non-repository surfaces, defaultPrevented, inputs, dialogs, terminals, and ConflictEditor", () => {
+    const cleanDoc = { querySelector: () => null };
+    const modalDoc = { querySelector: () => ({}) };
+    const plainTarget = { tagName: "DIV", closest: () => null };
+
+    expect(
+      canDispatchGitUndo({
+        globalSurface: "repository",
+        hasRepo: true,
+        defaultPrevented: false,
+        target: plainTarget,
+        doc: cleanDoc,
+      }),
+    ).toBe(true);
+
+    // Non-repository surfaces (e.g. Tasks with TaskBoard local Cmd+Z) are blocked.
+    expect(
+      canDispatchGitUndo({
+        globalSurface: "tasks",
+        hasRepo: true,
+        defaultPrevented: false,
+        target: plainTarget,
+        doc: cleanDoc,
+      }),
+    ).toBe(false);
+
+    // Already handled events (e.g. local undo) are blocked.
+    expect(
+      canDispatchGitUndo({
+        globalSurface: "repository",
+        hasRepo: true,
+        defaultPrevented: true,
+        target: plainTarget,
+        doc: cleanDoc,
+      }),
+    ).toBe(false);
+
+    // Text inputs, contentEditable, modal dialogs, terminals, and ConflictEditor are blocked.
+    expect(
+      canDispatchGitUndo({
+        globalSurface: "repository",
+        hasRepo: true,
+        defaultPrevented: false,
+        target: { tagName: "TEXTAREA", closest: () => null },
+        doc: cleanDoc,
+      }),
+    ).toBe(false);
+    expect(
+      canDispatchGitUndo({
+        globalSurface: "repository",
+        hasRepo: true,
+        defaultPrevented: false,
+        target: { tagName: "DIV", isContentEditable: true, closest: () => null },
+        doc: cleanDoc,
+      }),
+    ).toBe(false);
+    expect(
+      canDispatchGitUndo({
+        globalSurface: "repository",
+        hasRepo: true,
+        defaultPrevented: false,
+        target: plainTarget,
+        doc: modalDoc,
+      }),
+    ).toBe(false);
+    expect(
+      canDispatchGitUndo({
+        globalSurface: "repository",
+        hasRepo: true,
+        defaultPrevented: false,
+        target: { tagName: "DIV", closest: (s: string) => (s.includes("[data-terminal-dock]") ? {} : null) },
+        doc: cleanDoc,
+      }),
+    ).toBe(false);
+    expect(
+      canDispatchGitUndo({
+        globalSurface: "repository",
+        hasRepo: true,
+        defaultPrevented: false,
+        target: { tagName: "DIV", closest: (s: string) => (s.includes(".resolve-page") ? {} : null) },
+        doc: cleanDoc,
+      }),
+    ).toBe(false);
   });
 });

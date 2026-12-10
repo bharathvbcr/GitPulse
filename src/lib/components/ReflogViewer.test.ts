@@ -67,12 +67,15 @@ describe("ReflogViewer interaction contract", () => {
   });
 
   it("offers Agent ops snapshot listing and CAS undo review without auto-overwriting dirty worktrees", () => {
+    const undoStoreSource = readFileSync(new URL("../ops/opUndoStore.ts", import.meta.url), "utf8");
     expect(source).toContain('label: "Agent ops"');
-    expect(source).toContain('invoke<OpSnapshotList>("cmd_list_op_snapshots"');
-    expect(source).toContain('invoke<Guarded<OpUndoOutcome>>("cmd_undo_op_snapshot"');
-    expect(source).toContain("expected_refs: snap.refs.map((r) => ({");
-    expect(source).toContain("expected_oid: r.current_oid");
-    expect(source).toContain("confirm_dirty: confirmDirty");
+    expect(source).toContain("opUndoStore.load(");
+    expect(source).toContain("opUndoStore.undo(");
+    expect(undoStoreSource).toContain('invokeFn<OpSnapshotList>("cmd_list_op_snapshots"');
+    expect(undoStoreSource).toContain('invokeFn<Guarded<OpUndoOutcome>>("cmd_undo_op_snapshot"');
+    expect(undoStoreSource).toContain("expected_refs: snap.refs.map((r) => ({");
+    expect(undoStoreSource).toContain("expected_oid: r.current_oid");
+    expect(undoStoreSource).toContain("confirm_dirty: confirmDirty");
     expect(source).toContain("<Checkbox");
     expect(source).toContain("checked={confirmDirty}");
     expect(source).toContain('onclick={confirmUndo}');

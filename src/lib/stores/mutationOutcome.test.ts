@@ -25,4 +25,25 @@ describe("reportFailure", () => {
     reportFailure({ ok: false }, "Couldn't delete the tag");
     expect(get(toastStore).map((t) => t.message)).toEqual(["Couldn't delete the tag. It did not complete."]);
   });
+
+  it("attaches an optional inline recovery action and keeps the error toast sticky (duration 0)", () => {
+    let clicked = false;
+    reportFailure(
+      { ok: false, error: "branch moved", surfaced: false },
+      "Couldn't merge the worktree",
+      {
+        label: "Review undo",
+        onClick: () => {
+          clicked = true;
+        },
+      },
+    );
+    const toasts = get(toastStore);
+    expect(toasts).toHaveLength(1);
+    expect(toasts[0].kind).toBe("error");
+    expect(toasts[0].duration).toBe(0);
+    expect(toasts[0].action?.label).toBe("Review undo");
+    toasts[0].action?.onClick();
+    expect(clicked).toBe(true);
+  });
 });
