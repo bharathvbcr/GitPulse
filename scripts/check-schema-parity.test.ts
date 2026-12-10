@@ -9,9 +9,13 @@ import { readCliSchema } from "./check-vendor-schema.mjs";
 import {
   SCHEMAS,
   SERVE_CONTRACT,
+  citedDevmapTools,
   contractRow,
   devmapReading,
   gitpulseToolNames,
+  guidedToolsRow,
+  guidedToolsRowInRepo,
+  impactHasLayers,
   jarvisPin,
   judge,
   manviPin,
@@ -511,6 +515,58 @@ pub const TOOL_NAMES: &[&str] = &[
   });
   it("is unverifiable when the file at the rev has no TOOLS table", () => {
     expect(toolNamesRowAt("/nowhere", REV, shown("fn x() {}")).verdict).toBe("unverifiable");
+  });
+});
+
+describe("guided devmap_* tools and impact layers parity", () => {
+  const SAMPLE_PARITY = `
+    pub const TOOL_NAMES: &[&str] = &[
+      "devmap_status",
+      "devmap_impact",
+      "devmap_blast",
+      "devmap_doc_drift",
+    ];
+    tool_args! {
+      pub(super) struct ImpactArgs {
+        repo_path: String = repo_spec(),
+        target: String = path_spec("target"),
+        layers: Option<bool> = Spec::Bool { desc: "layers" },
+      }
+    }
+  `;
+
+  it("passes against the real repository SKILL.md, AGENTS.md, and devmap_parity.rs", () => {
+    const row = guidedToolsRowInRepo();
+    expect(row.verdict, row.detail).toBe("match");
+    expect(row.detail).toContain("devmap_impact exposes layers");
+  });
+
+  it("extracts cited devmap_* tools and skips standalone-only lines", () => {
+    const cited = citedDevmapTools([
+      "Use `devmap_impact` and `devmap_blast` for blast radius.",
+      "Use `devmap_routes` (standalone-only) on standalone devmap mcp.",
+      "Wildcards like `devmap_*` are ignored.",
+    ].join("\n"));
+    expect(cited).toEqual(["devmap_blast", "devmap_impact"]);
+  });
+
+  it("flags a guided tool missing from waylode-mcp TOOL_NAMES as stale", () => {
+    const row = guidedToolsRow(SAMPLE_PARITY, [
+      { label: "SKILL.md", text: "Run `devmap_impact` and `devmap_routes`." },
+    ]);
+    expect(row.verdict).toBe("stale");
+    expect(row.detail).toContain("devmap_routes");
+    expect(summarize([row]).ok).toBe(false);
+  });
+
+  it("flags missing layers on ImpactArgs as stale", () => {
+    const withoutLayers = SAMPLE_PARITY.replace(/layers:.*\n/, "");
+    expect(impactHasLayers(withoutLayers)).toBe(false);
+    const row = guidedToolsRow(withoutLayers, [
+      { label: "SKILL.md", text: "Run `devmap_impact`." },
+    ]);
+    expect(row.verdict).toBe("stale");
+    expect(row.detail).toContain("layers");
   });
 });
 
