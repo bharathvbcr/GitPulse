@@ -13,6 +13,7 @@
   import { maviStore } from "../../mavi/store.svelte";
   import { stepRailThreadKey } from "../../mavi/triageJump";
   import { STATUS_LABEL, STATUS_PRIORITY, statusTone, targetLabel, type ThreadRecord } from "../../mavi/threads";
+  import { formatCountdown } from "../../terminal/rateLimitResume.svelte";
   import { formatAge } from "../../storage/format";
   import { createAdaptiveTimer } from "../../runtime/adaptiveTimer";
 
@@ -22,9 +23,11 @@
     onOpenSplit,
   }: { onNew: () => void; onOpen: (key: string) => void; onOpenSplit?: (key: string) => void } = $props();
 
-  // Relative ages only need re-rendering while the rail is on screen.
+  // Relative ages only need re-rendering while the rail is on screen;
+  // tick every second while any thread has an active rate-limit countdown.
   let now = $state(Date.now());
-  $effect(() => createAdaptiveTimer(() => (now = Date.now()), 30_000));
+  let anyRateLimited = $derived(maviStore.records.some((r) => maviStore.status(r) === "rate_limited"));
+  $effect(() => createAdaptiveTimer(() => (now = Date.now()), anyRateLimited ? 1_000 : 30_000));
 
   let query = $state("");
 
@@ -206,6 +209,7 @@
         {#each group.records as record (record.key)}
           {@const status = maviStore.status(record)}
           {@const tone = statusTone(status)}
+          {@const rateLimit = maviStore.summaryOf(record)?.rate_limit ?? maviStore.timelines[record.key]?.rateLimit ?? null}
           <li
             class="mavi-thread"
             class:mavi-thread-open={maviStore.openKey === record.key}
@@ -250,7 +254,11 @@
                 <span class="min-w-0 flex-1">
                   <span class="block truncate text-xs text-textPrimary">{record.title}</span>
                   <span class="block text-micro" class:text-warn={tone === "warn"} class:text-danger={tone === "danger"} class:text-textMuted={tone !== "warn" && tone !== "danger"}>
-                    {STATUS_LABEL[status]}{record.lastActivityAt ? ` · ${age(record.lastActivityAt)}` : ""}
+                    {#if status === "rate_limited" && rateLimit}
+                      {STATUS_LABEL[status]} · <span class="font-mono tabular-nums">{formatCountdown(rateLimit.resume_at_ms, now)}</span>
+                    {:else}
+                      {STATUS_LABEL[status]}{record.lastActivityAt ? ` · ${age(record.lastActivityAt)}` : ""}
+                    {/if}
                   </span>
                 </span>
               </button>

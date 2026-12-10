@@ -77,6 +77,8 @@ export const maviClient = {
     invoke<MaviSummary>("cmd_mavi_set_mode", { id, mode, acknowledged }),
   interrupt: (id: string) => invoke<void>("cmd_mavi_interrupt", { id }),
   stop: (id: string) => invoke<void>("cmd_mavi_stop", { id }),
+  cancelRateLimitResume: (id: string) => invoke<MaviSummary>("cmd_mavi_rate_limit_cancel", { id }),
+  resumeRateLimitNow: (id: string) => invoke<MaviSummary>("cmd_mavi_rate_limit_resume_now", { id }),
   list: () => invoke<MaviSummary[]>("cmd_mavi_list"),
   events: (id: string, after: number) => invoke<MaviReplay>("cmd_mavi_events", { id, after }),
   fileDiff: (id: string, path: string) => invoke<MaviFileDiff>("cmd_mavi_file_diff", { id, path }),

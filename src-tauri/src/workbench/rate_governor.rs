@@ -17,6 +17,10 @@ pub const DEFAULT_PROVIDER_MAX_CONCURRENT: usize = 4;
 pub const DEFAULT_BASE_BACKOFF: Duration = Duration::from_millis(500);
 /// Default maximum backoff ceiling for exponential 429 decay.
 pub const DEFAULT_MAX_BACKOFF: Duration = Duration::from_secs(60);
+/// Ceiling for provider usage-limit reset windows (separate from short 429 burst backoff).
+pub const MAX_USAGE_LIMIT_WINDOW: Duration = Duration::from_secs(24 * 60 * 60);
+/// Default fallback cooldown when a provider reports a usage limit without a reset timestamp.
+pub const DEFAULT_USAGE_LIMIT_COOLDOWN: Duration = Duration::from_secs(60);
 /// Default +/- jitter ratio (25%) to desynchronize parallel lane retries.
 pub const DEFAULT_JITTER_RATIO: f64 = 0.25;
 /// Maximum exponent applied to `base_backoff * 2^exp`.
@@ -69,6 +73,10 @@ pub enum RateWaitReason {
         retry_after_ms: u64,
         consecutive_429s: u32,
     },
+    UsageLimitWindow {
+        retry_after_ms: u64,
+        reset_at_ms: u64,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -94,6 +102,14 @@ impl std::fmt::Display for RateLimitWait {
                 "provider '{}' in 429 rate-limit backoff ({consecutive_429s}x; retry in {retry_after_ms}ms)",
                 self.provider
             ),
+            RateWaitReason::UsageLimitWindow {
+                retry_after_ms,
+                ..
+            } => write!(
+                f,
+                "provider '{}' usage limit active (resets in {retry_after_ms}ms)",
+                self.provider
+            ),
         }
     }
 }
@@ -108,6 +124,7 @@ pub struct ProviderRateSnapshot {
     pub max_concurrent: usize,
     pub consecutive_429s: u32,
     pub backoff_remaining_ms: u64,
+    pub usage_limit_remaining_ms: u64,
 }
 
 #[derive(Debug, Default)]
@@ -116,6 +133,8 @@ struct ProviderState {
     cap_override: Option<usize>,
     consecutive_429s: u32,
     blocked_until: Option<Instant>,
+    usage_limit_until: Option<Instant>,
+    usage_limit_reset_at_ms: Option<u64>,
 }
 
 #[derive(Debug)]
@@ -276,7 +295,8 @@ impl RateGovernor {
                     }
                     let remaining = deadline.saturating_duration_since(now);
                     let slice = match wait.reason {
-                        RateWaitReason::RateLimitBackoff { .. } => wait
+                        RateWaitReason::RateLimitBackoff { .. }
+                        | RateWaitReason::UsageLimitWindow { .. } => wait
                             .retry_after
                             .min(remaining)
                             .max(Duration::from_millis(1)),
@@ -303,6 +323,21 @@ impl RateGovernor {
     ) -> Result<RatePermit, RateLimitWait> {
         let cap = Self::cap_for(guard, key);
         let entry = guard.providers.entry(key.to_owned()).or_default();
+        if let Some(until) = entry.usage_limit_until {
+            if until > now {
+                let retry_after = until.saturating_duration_since(now);
+                return Err(RateLimitWait {
+                    provider: key.to_owned(),
+                    reason: RateWaitReason::UsageLimitWindow {
+                        retry_after_ms: u64::try_from(retry_after.as_millis()).unwrap_or(u64::MAX),
+                        reset_at_ms: entry.usage_limit_reset_at_ms.unwrap_or(0),
+                    },
+                    retry_after,
+                });
+            }
+            entry.usage_limit_until = None;
+            entry.usage_limit_reset_at_ms = None;
+        }
         if let Some(until) = entry.blocked_until {
             if until > now {
                 let retry_after = until.saturating_duration_since(now);
@@ -399,6 +434,98 @@ impl RateGovernor {
         delay
     }
 
+    /// Records a provider usage-limit reset window (separate from short HTTP
+    /// 429 burst backoffs, so windows longer than [`DEFAULT_MAX_BACKOFF`] are
+    /// preserved intact). Returns the clamped window duration and Unix epoch ms
+    /// when the window expires.
+    pub fn record_usage_limit_window(
+        &self,
+        provider: &str,
+        reset_after: Duration,
+    ) -> (Duration, u64) {
+        let key = Self::canonical_provider(provider);
+        let clamped = reset_after
+            .max(Duration::from_millis(1))
+            .min(MAX_USAGE_LIMIT_WINDOW);
+        let now = Instant::now();
+        let new_until = now + clamped;
+        let now_ms = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX));
+        let new_reset_at_ms =
+            now_ms.saturating_add(u64::try_from(clamped.as_millis()).unwrap_or(u64::MAX));
+        let mut guard = self
+            .inner
+            .state
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let entry = guard.providers.entry(key).or_default();
+        let (effective_until, effective_reset_ms) = match entry.usage_limit_until {
+            Some(existing) if existing > new_until => (
+                existing,
+                entry.usage_limit_reset_at_ms.unwrap_or(new_reset_at_ms),
+            ),
+            _ => {
+                entry.usage_limit_until = Some(new_until);
+                entry.usage_limit_reset_at_ms = Some(new_reset_at_ms);
+                (new_until, new_reset_at_ms)
+            }
+        };
+        drop(guard);
+        self.inner.changed.notify_all();
+        (
+            effective_until.saturating_duration_since(now),
+            effective_reset_ms,
+        )
+    }
+
+    /// Remaining duration of an active provider usage-limit window, if any.
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub fn usage_limit_remaining(&self, provider: &str) -> Option<Duration> {
+        let key = Self::canonical_provider(provider);
+        let now = Instant::now();
+        let guard = self
+            .inner
+            .state
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        guard
+            .providers
+            .get(&key)
+            .and_then(|entry| entry.usage_limit_until)
+            .and_then(|until| (until > now).then(|| until.saturating_duration_since(now)))
+    }
+
+    /// Clears an active usage-limit window and short 429 backoff for `provider`
+    /// (for example when a developer triggers an immediate resume after
+    /// switching accounts) and wakes any waiting callers.
+    pub fn clear_usage_limit(&self, provider: &str) {
+        let key = Self::canonical_provider(provider);
+        let mut guard = self
+            .inner
+            .state
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if let Some(entry) = guard.providers.get_mut(&key) {
+            entry.usage_limit_until = None;
+            entry.usage_limit_reset_at_ms = None;
+            entry.blocked_until = None;
+        }
+        drop(guard);
+        self.inner.changed.notify_all();
+    }
+
+    /// Current active in-flight permit count for `provider`.
+    pub fn in_flight(&self, provider: &str) -> usize {
+        let key = Self::canonical_provider(provider);
+        let guard = self
+            .inner
+            .state
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        guard.providers.get(&key).map_or(0, |entry| entry.in_flight)
+    }
+
     /// Records a clean provider completion, decaying any accumulated `429`
     /// penalty exponentially back toward `0`.
     pub fn record_success(&self, provider: &str) {
@@ -413,6 +540,10 @@ impl RateGovernor {
             entry.consecutive_429s /= 2;
             if entry.blocked_until.is_some_and(|until| until <= now) {
                 entry.blocked_until = None;
+            }
+            if entry.usage_limit_until.is_some_and(|until| until <= now) {
+                entry.usage_limit_until = None;
+                entry.usage_limit_reset_at_ms = None;
             }
         }
         drop(guard);
@@ -444,7 +575,7 @@ impl RateGovernor {
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
         let cap = Self::cap_for(&guard, &key);
-        let (in_flight, consecutive_429s, backoff_remaining_ms) = guard
+        let (in_flight, consecutive_429s, backoff_remaining_ms, usage_limit_remaining_ms) = guard
             .providers
             .get(&key)
             .map(|entry| {
@@ -452,15 +583,20 @@ impl RateGovernor {
                     .blocked_until
                     .and_then(|until| (until > now).then(|| until.saturating_duration_since(now)))
                     .map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX));
-                (entry.in_flight, entry.consecutive_429s, rem)
+                let usage_rem = entry
+                    .usage_limit_until
+                    .and_then(|until| (until > now).then(|| until.saturating_duration_since(now)))
+                    .map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX));
+                (entry.in_flight, entry.consecutive_429s, rem, usage_rem)
             })
-            .unwrap_or((0, 0, 0));
+            .unwrap_or((0, 0, 0, 0));
         ProviderRateSnapshot {
             provider: key,
             in_flight,
             max_concurrent: cap,
             consecutive_429s,
             backoff_remaining_ms,
+            usage_limit_remaining_ms,
         }
     }
 
@@ -487,6 +623,75 @@ impl RateGovernor {
             })
             .unwrap_or(0);
         Some(Duration::from_secs(hint_secs))
+    }
+
+    /// Detects broader provider usage-limit / rate-limit failure strings (such
+    /// as Codex `turn/completed` errors or Claude Code `StopFailure` payloads)
+    /// and extracts any explicit retry/reset delay hint.
+    pub fn detect_usage_limit_reset(text: &str) -> Option<Duration> {
+        if let Some(d) = Self::detect_rate_limit_signal(text) {
+            return Some(d);
+        }
+        let lower = text.to_ascii_lowercase();
+        let is_limit = lower.contains("rate_limit")
+            || lower.contains("rate limit")
+            || lower.contains("usage limit")
+            || lower.contains("quota exceeded")
+            || lower.contains("too many requests");
+        if !is_limit {
+            return None;
+        }
+        if let Some(secs) = Self::parse_retry_delay_secs(&lower) {
+            return Some(Duration::from_secs(secs));
+        }
+        Some(Duration::ZERO)
+    }
+
+    /// Parses common human-readable retry hints like `retry after 30s`,
+    /// `try again in 4m 12s`, `resets in 5 minutes`, or `retry-after: 45`.
+    pub fn parse_retry_delay_secs(lower: &str) -> Option<u64> {
+        for marker in [
+            "retry-after",
+            "retry after",
+            "try again in",
+            "resets in",
+            "wait ",
+        ] {
+            if let Some(tail) = lower.split(marker).nth(1) {
+                let cleaned = tail.trim_start_matches([':', '=', ' ']);
+                let mut total_secs: u64 = 0;
+                let mut matched = false;
+                let mut rest = cleaned;
+                for _ in 0..3 {
+                    let digits: String = rest.chars().take_while(|c| c.is_ascii_digit()).collect();
+                    if digits.is_empty() {
+                        break;
+                    }
+                    let val: u64 = digits.parse().ok()?;
+                    rest = rest[digits.len()..].trim_start();
+                    let unit: String = rest
+                        .chars()
+                        .take_while(|c| c.is_ascii_alphabetic())
+                        .collect();
+                    rest = rest[unit.len()..].trim_start_matches([' ', ',', '.']);
+                    let mult = match unit.as_str() {
+                        "h" | "hr" | "hrs" | "hour" | "hours" => 3600,
+                        "m" | "min" | "mins" | "minute" | "minutes" => 60,
+                        "s" | "sec" | "secs" | "second" | "seconds" | "" => 1,
+                        _ => break,
+                    };
+                    total_secs = total_secs.saturating_add(val.saturating_mul(mult));
+                    matched = true;
+                    if unit.is_empty() {
+                        break;
+                    }
+                }
+                if matched {
+                    return Some(total_secs);
+                }
+            }
+        }
+        None
     }
 }
 
@@ -645,6 +850,57 @@ mod tests {
         assert_eq!(
             RateGovernor::detect_rate_limit_signal("error: rate_limit_error"),
             Some(Duration::ZERO)
+        );
+    }
+
+    #[test]
+    fn usage_limit_window_tracks_long_resets_separately_from_429_backoff() {
+        let gov = RateGovernor::new(RateGovernorConfig {
+            base_backoff: Duration::from_millis(50),
+            max_backoff: Duration::from_secs(60),
+            jitter_ratio: 0.0,
+            ..Default::default()
+        });
+        // Short 429 burst backoff stays capped at max_backoff (60s).
+        let burst = gov.record_rate_limit("claude", Some(Duration::from_secs(300)));
+        assert_eq!(burst, Duration::from_secs(60));
+
+        // Usage-limit window preserves multi-minute resets beyond DEFAULT_MAX_BACKOFF.
+        let (window, reset_at_ms) =
+            gov.record_usage_limit_window("claude", Duration::from_secs(252));
+        assert!(window >= Duration::from_secs(250), "window={window:?}");
+        assert!(reset_at_ms > 0);
+        assert!(gov.usage_limit_remaining("claude").unwrap() >= Duration::from_secs(250));
+
+        let err = gov.try_acquire("claude").unwrap_err();
+        assert!(matches!(
+            err.reason,
+            RateWaitReason::UsageLimitWindow { .. }
+        ));
+
+        // Clearing the usage-limit window unblocks acquisition immediately.
+        gov.clear_usage_limit("claude");
+        assert!(gov.usage_limit_remaining("claude").is_none());
+        assert!(gov.try_acquire("claude").is_ok());
+    }
+
+    #[test]
+    fn detects_usage_limit_reset_hints() {
+        assert_eq!(
+            RateGovernor::detect_usage_limit_reset("rate_limit: 429 retry after 30s"),
+            Some(Duration::from_secs(30))
+        );
+        assert_eq!(
+            RateGovernor::detect_usage_limit_reset("Usage limit reached. Try again in 4m 12s."),
+            Some(Duration::from_secs(252))
+        );
+        assert_eq!(
+            RateGovernor::detect_usage_limit_reset("Quota exceeded, resets in 2 minutes"),
+            Some(Duration::from_secs(120))
+        );
+        assert_eq!(
+            RateGovernor::detect_usage_limit_reset("Everything succeeded normally"),
+            None
         );
     }
 }

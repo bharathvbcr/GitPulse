@@ -22,6 +22,7 @@ import type {
   MaviAttachmentInfo,
   MaviAttachmentKind,
   MaviHunk,
+  MaviRateLimit,
   ThinkingItem,
   ThreadState,
   TimelineItem,
@@ -49,6 +50,7 @@ export function emptyThread(): ThreadState {
     lineAt: null,
     turnFiles: {},
     stderr: [],
+    rateLimit: null,
     ended: null,
     lastSeq: 0,
   };
@@ -145,6 +147,7 @@ export function continueInNewSession(state: ThreadState): void {
   s.streams.clear();
   s.summary = null;
   state.lastSeq = 0;
+  state.rateLimit = null;
   state.ended = null;
   // The old process's background tasks went with it.
   state.backgroundTasks = [];
@@ -448,6 +451,9 @@ function onResult(state: ThreadState, line: Json, s: Scratch): void {
   };
   s.summary = null;
   state.activity = null;
+  if (end.ok || line.rate_limited !== true) {
+    state.rateLimit = null;
+  }
   push(state, end);
 }
 
@@ -529,6 +535,7 @@ function parseUserAttachments(raw: unknown): MaviAttachmentInfo[] {
 function onMavi(state: ThreadState, line: Json): void {
   switch (line.type) {
     case "mavi_user": {
+      state.rateLimit = null;
       const sent = num(line.turn);
       const turn = sent === null ? state.turn + 1 : sent + scratchOf(state).turnBase;
       state.turn = Math.max(state.turn, turn);
@@ -576,10 +583,43 @@ function onMavi(state: ThreadState, line: Json): void {
       break;
     }
     case "mavi_interrupt":
+      state.rateLimit = null;
       for (const item of state.items) {
         if (item.kind === "tool" && item.approval?.state === "open") item.approval.state = "void";
       }
       break;
+    case "mavi_rate_limit": {
+      const resumeAt = num(line.resume_at_ms);
+      if (resumeAt !== null) {
+        const rl: MaviRateLimit = {
+          provider: str(line.provider) ?? "claude",
+          resume_at_ms: resumeAt,
+          attempt: num(line.attempt) ?? 1,
+          max_attempts: num(line.max_attempts) ?? 3,
+          active_permits: num(line.active_permits) ?? 0,
+          reason: str(line.reason),
+        };
+        state.rateLimit = rl;
+      }
+      break;
+    }
+    case "mavi_rate_limit_cleared":
+      state.rateLimit = null;
+      break;
+    case "mavi_rate_limit_exhausted": {
+      state.rateLimit = null;
+      const provider = str(line.provider) ?? "Provider";
+      const label = provider.charAt(0).toUpperCase() + provider.slice(1);
+      const maxAttempts = num(line.max_attempts) ?? 3;
+      push(state, {
+        kind: "notice",
+        id: `n${uid(state)}`,
+        turn: state.turn,
+        tone: "warn",
+        text: `${label} usage limit reached — auto-resume stopped after ${maxAttempts} attempts.`,
+      });
+      break;
+    }
     case "mavi_turn_files":
       state.turnFiles[num(line.turn) === null ? state.turn : num(line.turn)! + scratchOf(state).turnBase] = {
         available: line.available === true,
@@ -602,6 +642,7 @@ function onMavi(state: ThreadState, line: Json): void {
     case "mavi_exit": {
       state.ended = str(line.exit) ?? "ended";
       state.activity = null;
+      state.rateLimit = null;
       // A background task is a child of the agent's process group, which the
       // exit took down with it: none of them is still running.
       state.backgroundTasks = [];
@@ -701,9 +742,31 @@ export function applyLine(state: ThreadState, line: string, seq = 0, at: number 
     case "system":
       return onSystem(state, json, s);
     case "rate_limit_event": {
-      const status = str(obj(json.rate_limit_info)?.status);
+      const info = obj(json.rate_limit_info);
+      const status = str(info?.status);
       if (status && status !== "allowed" && status !== "allowed_warning") {
-        push(state, { kind: "notice", id: `n${uid(state)}`, turn: state.turn, tone: "warn", text: "The agent hit a usage limit." });
+        // Populate a provisional countdown if the host's `mavi_rate_limit`
+        // marker has not arrived yet; the host marker replaces it with exact
+        // staggered timing and attempt counts.
+        if (!state.rateLimit) {
+          const resetsAt = num(info?.resetsAt) ?? num(info?.resets_at);
+          const retryAfter = num(info?.retryAfter) ?? num(info?.retry_after);
+          const nowMs = state.lineAt ?? Date.now();
+          const resumeAtMs =
+            resetsAt !== null
+              ? resetsAt > 1_000_000_000_000
+                ? resetsAt
+                : resetsAt * 1000
+              : nowMs + (retryAfter !== null ? Math.max(1, retryAfter) : 60) * 1000;
+          state.rateLimit = {
+            provider: str(info?.provider) ?? "claude",
+            resume_at_ms: resumeAtMs,
+            attempt: 1,
+            max_attempts: 3,
+            active_permits: 0,
+            reason: str(info?.message) ?? str(info?.reason),
+          };
+        }
       }
       return;
     }

@@ -531,6 +531,38 @@ pub fn run() {
             // centre that failed to install is a fault the status readout has
             // to be able to report rather than a reason to have no worker.
             alerts::start(workbench::notifications::session_host(app.handle()));
+            {
+                use tauri::{Emitter as _, Manager as _};
+                let emit_app = app.handle().clone();
+                workbench::resume_scheduler::ResumeScheduler::shared().set_emitter(
+                    std::sync::Arc::new(move |event, payload| {
+                        let _ = emit_app.emit(event, payload);
+                    }),
+                );
+                let term_state = app.state::<terminal::TerminalSessions>().inner().clone();
+                workbench::resume_scheduler::ResumeScheduler::shared().set_terminal_handler(
+                    std::sync::Arc::new(move |info, _permit| {
+                        let cmd = match (info.provider.as_str(), info.provider_session_id.as_deref()) {
+                            ("claude", Some(sid)) if !sid.is_empty() => {
+                                format!("claude --resume {sid}\r")
+                            }
+                            ("codex", Some(sid)) if !sid.is_empty() => {
+                                format!("codex resume {sid}\r")
+                            }
+                            _ => "Continue from where you left off.\r".to_owned(),
+                        };
+                        if let Err(err) =
+                            terminal::write_to_session(&term_state, &info.session_id, &cmd)
+                        {
+                            log::warn!(
+                                target: "terminal",
+                                "rate-limit auto-resume write failed for {}: {err}",
+                                info.session_id
+                            );
+                        }
+                    }),
+                );
+            }
             // The host-load sampler: here and nowhere else, so only the app
             // process ever samples (`tests/host_load_sampler_scope.rs` pins
             // that). A second GitPulse beside this one loses the snapshot's
@@ -677,6 +709,8 @@ pub fn run() {
             mavi::cmd_mavi_inspect_attachments,
             mavi::cmd_mavi_answer,
             mavi::cmd_mavi_interrupt,
+            mavi::cmd_mavi_rate_limit_cancel,
+            mavi::cmd_mavi_rate_limit_resume_now,
             mavi::cmd_mavi_set_mode,
             mavi::cmd_mavi_stop,
             mavi::cmd_mavi_list,
@@ -932,6 +966,9 @@ pub fn run() {
             cmd_terminal_context,
             cmd_terminal_listening_ports,
             cmd_terminal_local_hostnames,
+            cmd_rate_limit_resumes_list,
+            cmd_rate_limit_resume_cancel,
+            cmd_rate_limit_resume_now,
             cmd_terminal_sessions,
             cmd_terminal_transcript,
             cmd_terminal_attach,

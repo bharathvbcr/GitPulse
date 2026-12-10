@@ -1527,6 +1527,41 @@ fn admit_at(
     let event = notice.event;
     let subagent = notice.subagent;
     let urgency = notice.urgency();
+    if notice.origin == Origin::Hook && !subagent {
+        if event == Some("error") {
+            if let Some(detail) = notice.detail.as_deref() {
+                if let Some(hint) =
+                    crate::workbench::rate_governor::RateGovernor::detect_usage_limit_reset(detail)
+                {
+                    let provider = match notice.label.to_ascii_lowercase().as_str() {
+                        s if s.contains("codex") => "codex",
+                        s if s.contains("claude") => "claude",
+                        s if s.contains("cursor") => "cursor",
+                        s if s.contains("antigravity") || s.contains("agy") => "agy",
+                        _ => "claude",
+                    };
+                    let reset_after = if hint.is_zero() {
+                        crate::workbench::rate_governor::DEFAULT_USAGE_LIMIT_COOLDOWN
+                    } else {
+                        hint
+                    };
+                    let _ = crate::workbench::resume_scheduler::ResumeScheduler::shared().schedule(
+                        crate::workbench::resume_scheduler::ScheduleRequest {
+                            session_id: notice.key.clone(),
+                            kind: crate::workbench::resume_scheduler::ResumeKind::Terminal,
+                            provider: provider.to_owned(),
+                            provider_session_id: entry.provider_session_id.clone(),
+                            reset_after,
+                            reason: Some(detail.to_owned()),
+                        },
+                        None,
+                    );
+                }
+            }
+        } else if matches!(event, Some("prompt_submitted") | Some("session_ended")) {
+            crate::workbench::resume_scheduler::ResumeScheduler::shared().cancel(&notice.key);
+        }
+    }
     let is_agent = admit_body(entry, notice, known, now, now_ms, counters);
     if !(subagent && urgency != bridge::Urgency::Blocking && event != Some("tool_finished")) {
         update_hub_state(entry, event, is_agent, now_ms);
