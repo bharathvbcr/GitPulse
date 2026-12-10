@@ -304,6 +304,51 @@ struct Core {
     /// An atomic `cmd_mavi_steer` operation is currently interrupting and
     /// waiting to dispatch a priority prompt.
     steering: bool,
+    /// Set when `core.cost_usd` meets or exceeds the armed per-session spend cap.
+    spend_cap_tripped: Option<String>,
+}
+
+/// Per-session spend cap check for a live Mavi thread. Honors the same
+/// session-scoped waivers the hook gate does (snoozes and temporary cap
+/// raises granted from the Live Spend HUD), keyed by the thread's
+/// conversation id when one is known.
+fn session_spend_cap_refusal(
+    cost_usd: f64,
+    conversation_id: Option<&str>,
+    breakers: &crate::insights::spend::SpendBreakerConfig,
+) -> Option<String> {
+    if !breakers.enabled {
+        return None;
+    }
+    let cap = breakers.session_cap_usd?;
+    if !(cap > 0.0 && cost_usd >= cap) {
+        return None;
+    }
+    let sid = conversation_id
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("mavi-session");
+    let row = crate::insights::spend::SessionSpendRow {
+        session_id: sid.to_string(),
+        agent_kind: "mavi".to_string(),
+        model: String::new(),
+        input_tokens: 0,
+        output_tokens: 0,
+        cache_read_tokens: 0,
+        cache_creation_tokens: 0,
+        cost_usd,
+        cost_nano_usd: 0,
+        tripped: false,
+        last_activity_ts: String::new(),
+        last_turn_context_tokens: 0,
+    };
+    let status = crate::insights::spend::evaluate_breakers(breakers, 0.0, &[row], Some(sid));
+    if status.tripped_sessions.is_empty() {
+        return None;
+    }
+    Some(format!(
+        "spend_breaker_tripped: Session spend (${cost_usd:.2}) reached the ${cap:.2} per-session AI spend circuit breaker cap. Waive this session from the Live Spend HUD or adjust caps in Settings to resume."
+    ))
 }
 
 /// Builds a fresh `Command` to re-establish a dropped SSH session, passing the
@@ -500,6 +545,7 @@ impl Session {
                 rate_limit_gen: 0,
                 context_telemetry: None,
                 steering: false,
+                spend_cap_tripped: None,
             }),
             phase_cv: Condvar::new(),
             alert: Mutex::new(super::alerts::Tracker::default()),
@@ -680,6 +726,7 @@ impl Session {
                 rate_limit_gen: 0,
                 context_telemetry: None,
                 steering: false,
+                spend_cap_tripped: None,
             }),
             phase_cv: Condvar::new(),
             alert: Mutex::new(super::alerts::Tracker::default()),
@@ -1208,6 +1255,14 @@ impl Session {
                     if core.reconnecting {
                         return Err("Reconnecting SSH session; try again in a moment.".into());
                     }
+                    let breakers = crate::insights::spend::load_breaker_config();
+                    if let Some(reason) = session_spend_cap_refusal(
+                        core.cost_usd,
+                        core.conversation_id.as_deref(),
+                        &breakers,
+                    ) {
+                        return Err(reason);
+                    }
                 }
             }
             // The last turn's closing fingerprint first, so this turn's edits
@@ -1234,6 +1289,14 @@ impl Session {
             ) {
                 return Err("The thread changed state; try again.".into());
             }
+            let breakers = crate::insights::spend::load_breaker_config();
+            if let Some(reason) =
+                session_spend_cap_refusal(core.cost_usd, core.conversation_id.as_deref(), &breakers)
+            {
+                core.spend_cap_tripped = Some(reason.clone());
+                return Err(reason);
+            }
+            core.spend_cap_tripped = None;
             core.turns += 1;
             core.phase = MaviPhase::Working;
             core.rate_limit = None;
@@ -2339,6 +2402,15 @@ impl Session {
                         message_ids,
                         usage: result_usage,
                     });
+                }
+                let breakers = crate::insights::spend::load_breaker_config();
+                core.spend_cap_tripped = session_spend_cap_refusal(
+                    core.cost_usd,
+                    core.conversation_id.as_deref(),
+                    &breakers,
+                );
+                if let Some(ref reason) = core.spend_cap_tripped {
+                    log::warn!(target: "mavi", "session {}: {reason}", self.id);
                 }
                 dirty = true;
             }
@@ -5738,6 +5810,92 @@ sleep 5
             crate::insights::spend::hook_refusal_in_dir(&repo_str, conv_id, Some(cfg_dir.path()))
                 .expect("Mavi session reaching per-session cap must trip hook_refusal_in_dir");
         assert!(refusal.contains("spend_breaker_tripped"), "{refusal}");
+
+        session.stop();
+        assert!(crate::test_support::wait_until(
+            Duration::from_secs(5),
+            || { session.summary().phase == MaviPhase::Ended }
+        ));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn blocks_follow_up_turns_when_session_cost_reaches_cap() {
+        use crate::insights::spend::{save_breaker_config_in_dir, SpendBreakerConfig};
+        use std::os::unix::fs::PermissionsExt;
+
+        let serial = crate::harness::sidecar::test_serial();
+        let cfg_dir = tempfile::tempdir().unwrap();
+        let cfg_file = cfg_dir.path().join("tools.json");
+        let _env = crate::test_support::env::bind_env(&serial)
+            .set(crate::tool_config::TOOL_CONFIG_ENV, &cfg_file);
+
+        save_breaker_config_in_dir(
+            cfg_dir.path(),
+            &SpendBreakerConfig {
+                enabled: true,
+                daily_cap_usd: Some(25.0),
+                session_cap_usd: Some(0.50),
+                active_waivers: Vec::new(),
+            },
+        )
+        .unwrap();
+
+        let dir = tempfile::tempdir().unwrap();
+        let script = dir.path().join("mock-claude.sh");
+        std::fs::write(
+            &script,
+            r#"#!/bin/sh
+while IFS= read -r _line; do
+  printf '{"type":"result","subtype":"success","is_error":false,"total_cost_usd":0.75}\n'
+done
+"#,
+        )
+        .unwrap();
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let (emit, _seen) = collector();
+        let session = Session::spawn(
+            "mavi-spend-cap-test".into(),
+            MaviTarget::Local {
+                root: dir.path().to_string_lossy().into_owned(),
+            },
+            "ask".into(),
+            None,
+            Command::new(&script),
+            emit,
+            super::super::history::History::default(),
+        )
+        .unwrap();
+
+        // Turn 1 succeeds and reports $0.75 >= $0.50 cap.
+        session.send("first turn").unwrap();
+        assert!(crate::test_support::wait_until(
+            Duration::from_secs(5),
+            || {
+                let s = session.summary();
+                s.phase == MaviPhase::Idle && s.cost_usd >= 0.75
+            }
+        ));
+
+        // Follow-up turn must be blocked by spend_breaker_tripped.
+        let err = session
+            .send("second turn")
+            .expect_err("follow-up turn must be blocked once core.cost_usd >= session_cap_usd");
+        assert!(err.contains("spend_breaker_tripped"), "{err}");
+
+        // Raising the session cap in Settings allows follow-up turns again.
+        save_breaker_config_in_dir(
+            cfg_dir.path(),
+            &SpendBreakerConfig {
+                enabled: true,
+                daily_cap_usd: Some(25.0),
+                session_cap_usd: Some(2.0),
+                active_waivers: Vec::new(),
+            },
+        )
+        .unwrap();
+        session.send("third turn after cap raise").unwrap();
 
         session.stop();
         assert!(crate::test_support::wait_until(

@@ -225,6 +225,19 @@ fn launch_with(
     // A refusal here, before Manvi is asked, hands the repository back like
     // any other: left at `prepared`, the row would hold it until expiry.
     terminal_launch::revalidate(&row).map_err(|error| release_unclaimed(state, &id, error))?;
+    let spend_cwd = row["item"]["cwd"].as_str().unwrap_or_default();
+    let spend_sid = row["item"]["provider_thread_id"]
+        .as_str()
+        .filter(|s| !s.is_empty())
+        .or_else(|| row["item"]["session_id"].as_str().filter(|s| !s.is_empty()))
+        .unwrap_or(&id);
+    if let Some(reason) = crate::insights::spend::hook_refusal(spend_cwd, spend_sid) {
+        return Err(release_unclaimed(
+            state,
+            &id,
+            WorkbenchError::new("spend_breaker_tripped", reason),
+        ));
+    }
     let isolation_policy =
         crate::isolation::effective::effective_isolation_policy().map_err(|msg| {
             release_unclaimed(state, &id, WorkbenchError::new("isolation_error", msg))
@@ -641,6 +654,17 @@ pub(super) fn follow_up_with(
             "This managed attempt has no running process to send a follow-up to.",
         ));
     }
+    if message.is_some() {
+        let spend_cwd = row["item"]["cwd"].as_str().unwrap_or_default();
+        let spend_sid = row["item"]["provider_thread_id"]
+            .as_str()
+            .filter(|s| !s.is_empty())
+            .or_else(|| row["item"]["session_id"].as_str().filter(|s| !s.is_empty()))
+            .unwrap_or(id);
+        if let Some(reason) = crate::insights::spend::hook_refusal(spend_cwd, spend_sid) {
+            return Err(WorkbenchError::new("spend_breaker_tripped", reason));
+        }
+    }
     let outcome = call(OP_CONTINUE, continue_params(id, request_id, message));
     follow_up_answer(outcome, state.worker_canonical_errors())
 }
@@ -684,6 +708,15 @@ pub(crate) fn deliver_peer_follow_up(
             "invalid_state",
             "This managed attempt has no running process to send a follow-up to.",
         ));
+    }
+    let spend_cwd = row["item"]["cwd"].as_str().unwrap_or_default();
+    let spend_sid = row["item"]["provider_thread_id"]
+        .as_str()
+        .filter(|s| !s.is_empty())
+        .or_else(|| row["item"]["session_id"].as_str().filter(|s| !s.is_empty()))
+        .unwrap_or(id);
+    if let Some(reason) = crate::insights::spend::hook_refusal(spend_cwd, spend_sid) {
+        return Err(WorkbenchError::new("spend_breaker_tripped", reason));
     }
     let outcome =
         state.worker_call_current(OP_CONTINUE, continue_params_queued(id, request_id, message));
@@ -2170,5 +2203,106 @@ rl.on("line", (line) => {
         .expect("Prepared must still accept responses without optional harness fields");
         assert_eq!(minimal.harness_digest, None);
         assert_eq!(minimal.harness_recovery, None);
+    }
+
+    #[test]
+    fn managed_launch_and_follow_up_fail_with_spend_breaker_tripped_when_daily_cap_exceeded() {
+        let serial = crate::harness::sidecar::test_serial();
+        let cfg_dir = tempfile::tempdir().unwrap();
+        let _cfg = crate::test_support::env::bind_env(&serial).set(
+            "WAYLODE_TOOL_CONFIG",
+            cfg_dir.path().join("tool-config.json"),
+        );
+        crate::insights::spend::save_breaker_config_in_dir(
+            cfg_dir.path(),
+            &crate::insights::spend::SpendBreakerConfig {
+                enabled: true,
+                daily_cap_usd: Some(0.5),
+                session_cap_usd: None,
+                active_waivers: Vec::new(),
+            },
+        )
+        .unwrap();
+
+        let dir = tempfile::tempdir().unwrap();
+        let (state, root) = prepared_attempt(dir.path(), "claude");
+        let repo_str = root.canonicalize().unwrap().to_string_lossy().into_owned();
+        crate::ledger::append(crate::ledger::Draft {
+            repo_path: repo_str,
+            action: "session.usage".into(),
+            actor_kind: Some(crate::ledger::ActorKind::Agent),
+            actor_id: Some("claude".into()),
+            session_id: Some("prior-sess".into()),
+            outcome: Some(crate::ledger::Outcome::Ok),
+            detail_json: Some(
+                json!({
+                    "model": "claude-sonnet-4-6",
+                    "usage": { "input": 200_000, "output": 50_000, "cache_read": 0, "cache_creation": 0 }
+                })
+                .to_string(),
+            ),
+            ..Default::default()
+        })
+        .unwrap();
+
+        let launch_err = launch_with(
+            &state,
+            r#"{"id":"run"}"#,
+            |_, _| panic!("spend breaker must block managed launch before calling Manvi"),
+            |_| panic!("spend breaker must block managed launch before observing a process"),
+        )
+        .unwrap_err();
+        assert_eq!(launch_err.code, "spend_breaker_tripped");
+        // Refusal releases the unclaimed run so the repository slot is not held.
+        assert_eq!(
+            state.request("runs.get", r#"{"id":"run"}"#).unwrap()["item"]["state"],
+            "cancelled"
+        );
+
+        // Prepare and claim a live managed run, then verify follow_up_with is also blocked.
+        state
+            .request(
+                "runs.prepare_managed",
+                &json!({
+                    "id": "run2",
+                    "request_id": "prepare2",
+                    "task_id": "task",
+                    "source_revision": 1,
+                    "repository_id": "repo",
+                    "repository_revision": 1,
+                    "provider": "claude",
+                    "permission_mode": "inspect",
+                    "repo_path": root
+                })
+                .to_string(),
+            )
+            .unwrap();
+        state
+            .with_store(|store| {
+                query(
+                    store,
+                    "runs.claim",
+                    &json!({
+                        "id": "run2",
+                        "request_id": "claim2",
+                        "expected_revision": 1,
+                        "kind": "managed",
+                        "owner_id": "owner",
+                        "session_id": "session-2"
+                    })
+                    .to_string(),
+                )
+            })
+            .unwrap();
+
+        let follow_err = follow_up_with(
+            &state,
+            "run2",
+            Some("r-spend"),
+            Some("Continue the refactor."),
+            |_, _| panic!("spend breaker must block managed follow-up before calling Manvi"),
+        )
+        .unwrap_err();
+        assert_eq!(follow_err.code, "spend_breaker_tripped");
     }
 }

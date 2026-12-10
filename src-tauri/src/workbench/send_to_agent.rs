@@ -515,11 +515,24 @@ pub(super) fn send_with_homes(
     mut call: impl FnMut(&str, Value) -> Result<Value, WorkbenchError>,
 ) -> Result<Value, WorkbenchError> {
     let request = parse(input)?;
-    let (id, route) = if let (Some(ref peer_target), Some(ref repo_path)) =
-        (&request.peer_id, &request.repo_path)
+    let (id, route, target_cwd, target_session) = if let (
+        Some(ref peer_target),
+        Some(ref repo_path),
+    ) = (&request.peer_id, &request.repo_path)
     {
         match crate::engine::agent_bus::resolve_target_peer(repo_path, peer_target) {
             Ok(peer) => {
+                let peer_cwd = if peer.record.worktree_path.trim().is_empty() {
+                    repo_path.clone()
+                } else {
+                    peer.record.worktree_path.clone()
+                };
+                let peer_sid = peer
+                    .record
+                    .provider_session_id
+                    .clone()
+                    .or_else(|| peer.record.run_id.clone())
+                    .unwrap_or_default();
                 if peer.record.surface == "managed" && peer.liveness == "live" {
                     if let Some(run_id) = peer.record.run_id.clone() {
                         let managed = match managed_run::follow_up_with(
@@ -551,11 +564,13 @@ pub(super) fn send_with_homes(
                                 error.message
                             )),
                         };
-                        (run_id, managed)
+                        (run_id, managed, peer_cwd, peer_sid)
                     } else {
                         (
                             String::new(),
                             unavailable("This managed peer has no associated run id."),
+                            peer_cwd,
+                            peer_sid,
                         )
                     }
                 } else if peer.liveness == "live" {
@@ -575,7 +590,12 @@ pub(super) fn send_with_homes(
                             "This peer has no active Claude Code or Antigravity session id to leave a message for.",
                         ),
                     };
-                    (peer.record.run_id.unwrap_or_default(), route)
+                    (
+                        peer.record.run_id.unwrap_or_default(),
+                        route,
+                        peer_cwd,
+                        peer_sid,
+                    )
                 } else {
                     (
                         peer.record.run_id.unwrap_or_default(),
@@ -583,12 +603,16 @@ pub(super) fn send_with_homes(
                             "This peer is not currently live (state: {}).",
                             peer.liveness
                         )),
+                        peer_cwd,
+                        peer_sid,
                     )
                 }
             }
             Err(err) => (
                 String::new(),
                 unavailable(err.into_command_error().message().to_owned()),
+                repo_path.clone(),
+                String::new(),
             ),
         }
     } else {
@@ -596,6 +620,8 @@ pub(super) fn send_with_homes(
             .with_store(|store| query(store, "runs.get", &json!({"id": request.id}).to_string()))?;
         let run = &row["item"];
         let id = request.id.clone();
+        let run_cwd = run["cwd"].as_str().unwrap_or_default().to_owned();
+        let run_sid = session_of(run).unwrap_or_else(|| id.clone());
         let route = decide_with_liveness(
             run,
             |session| mailbox.listening(session, SystemTime::now()),
@@ -615,7 +641,7 @@ pub(super) fn send_with_homes(
             },
             || managed_run::follow_up_with(state, &id, None, None, &mut call),
         );
-        (id, route)
+        (id, route, run_cwd, run_sid)
     };
     let mut answer = route.preview();
     answer["ok"] = json!(true);
@@ -632,6 +658,11 @@ pub(super) fn send_with_homes(
                 route.name()
             ),
         ));
+    }
+    if !matches!(route, Route::Unavailable { .. }) {
+        if let Some(reason) = crate::insights::spend::hook_refusal(&target_cwd, &target_session) {
+            return Err(WorkbenchError::new("spend_breaker_tripped", reason));
+        }
     }
     match route {
         Route::Unavailable { reason } => Err(WorkbenchError::new("unavailable", reason)),

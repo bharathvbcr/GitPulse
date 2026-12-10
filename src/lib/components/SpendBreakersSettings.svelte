@@ -212,6 +212,15 @@
     }}
   />
 
+  <p class="text-textMuted text-micro leading-snug" data-testid="spend-breaker-scope-note">
+    Enforced by agent tool-call hooks, workbench run launches and follow-ups, and new Mavi turns,
+    and fails closed if the local ledger cannot be read while enabled. Daily caps are scoped per
+    repository using that repository's local ledger (<code>.devcouncil/ledger.sqlite</code>).
+    Session caps apply only to the matching active session, so a historical tripped session
+    never locks out new sessions. CLI transcript usage updates asynchronously during transcript
+    ingestion, so external CLI spend may lag behind real time.
+  </p>
+
   <div class="grid grid-cols-1 sm:grid-cols-2 gap-3">
     <label class="flex flex-col gap-1 text-micro">
       <span class="font-medium text-textPrimary">Daily cap (USD)</span>

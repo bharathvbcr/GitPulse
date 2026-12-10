@@ -698,7 +698,7 @@ export const SETTINGS_CATALOG: readonly SettingEntry[] = [
     id: "spend-breakers",
     section: "agents",
     label: "Spend breakers",
-    keywords: "spend breaker circuit cap budget usd daily session waiver override runaway audit ledger",
+    keywords: "spend breaker circuit cap budget usd daily session waiver override runaway audit ledger cost limit transcript async repository fail closed",
   },
   {
     id: "manvi-policy",

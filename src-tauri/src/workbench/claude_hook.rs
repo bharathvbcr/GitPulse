@@ -701,7 +701,10 @@ mod tests {
             subcommands.push(subcommand.to_owned());
         }
         subcommands.sort();
-        assert_eq!(subcommands, ["collision-guard", "command-gate"]);
+        assert_eq!(
+            subcommands,
+            ["collision-guard", "command-gate", "spend-gate"]
+        );
     }
 
     #[test]
@@ -787,8 +790,11 @@ mod tests {
         let binary = r"C:\Program Files\GitPulse\gitpulse-hook.exe";
         let hooks = settings_hooks_for(Path::new(binary), true).unwrap();
         let pre = hooks["PreToolUse"].as_array().unwrap();
-        assert_eq!(pre.len(), 2);
-        for (group, sub) in pre.iter().zip(["collision-guard", "command-gate"]) {
+        assert_eq!(pre.len(), 3);
+        for (group, sub) in pre
+            .iter()
+            .zip(["collision-guard", "command-gate", "spend-gate"])
+        {
             assert_eq!(
                 group["hooks"][0],
                 json!({
@@ -809,7 +815,7 @@ mod tests {
                     assert!(handler.get("shell").is_none(), "{event}");
                     assert_eq!(
                         handler.get("onFailure").is_some(),
-                        matches!(sub, "collision-guard" | "command-gate"),
+                        matches!(sub, "collision-guard" | "command-gate" | "spend-gate"),
                         "{event} {sub}"
                     );
                 }
@@ -852,7 +858,7 @@ mod tests {
         let theirs = json!({"PreToolUse": [{"matcher": "Bash", "hooks": [{"type": "command", "command": "mine"}]}],
                             "Stop": [{"hooks": []}]});
         let merged = merge_hooks(Some(&theirs), ours.clone());
-        assert_eq!(merged["PreToolUse"].as_array().unwrap().len(), 3);
+        assert_eq!(merged["PreToolUse"].as_array().unwrap().len(), 4);
         assert_eq!(merged["PreToolUse"][0]["hooks"][0]["command"], "mine");
         assert!(merged.get("Stop").is_some());
         assert_eq!(merge_hooks(Some(&merged), ours.clone()), merged);
@@ -1168,7 +1174,8 @@ mod tests {
                         assert_eq!(gh["command"], binary);
                         let words: Vec<&str> = rest.split_whitespace().collect();
                         assert_eq!(gh["args"], json!(words));
-                        let deciding = matches!(words[0], "collision-guard" | "command-gate");
+                        let deciding =
+                            matches!(words[0], "collision-guard" | "command-gate" | "spend-gate");
                         assert_eq!(
                             gh["onFailure"] == json!("block"),
                             deciding,

@@ -81,6 +81,17 @@ describe("SpendBreakersSettings", () => {
     expect(body).toContain("Waiver granted");
   });
 
+  it("documents per-repository daily cap scoping and asynchronous CLI transcript ingestion", () => {
+    const { body } = render(SpendBreakersSettings, {
+      props: { active: false, repoPath: null },
+    });
+    expect(body).toContain('data-testid="spend-breaker-scope-note"');
+    expect(body).toMatch(/scoped per\s+repository/i);
+    expect(body).toContain(".devcouncil/ledger.sqlite");
+    expect(body).toMatch(/asynchronously/i);
+    expect(body).toMatch(/transcript/i);
+  });
+
   it("is indexed in SETTINGS_CATALOG under agents for spend and waiver search queries", () => {
     for (const q of ["spend breakers", "waiver", "runaway"]) {
       const hit = matchSettings(q);
