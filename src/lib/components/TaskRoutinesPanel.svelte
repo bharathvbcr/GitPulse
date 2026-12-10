@@ -32,7 +32,6 @@
     runRoutineNow,
     SCHEDULE_PRESETS,
     subscribeWorkbenchChanges,
-    type ManagedProvider,
     type PermissionMode,
     type Repository,
     type Routine,
@@ -41,6 +40,7 @@
     type RoutineTriggerKind,
     type SchedulePreset,
   } from "../workbench/client";
+  import { MANAGED_PROVIDERS, type ManagedProvider } from "../workbench/vocabulary";
 
   type SafePermissionMode = Exclude<PermissionMode, "bypass">;
 
@@ -78,11 +78,11 @@
     github_ci_failure: "GitHub CI Failure",
   };
 
-  const ROUTINE_PROVIDERS: readonly ManagedProvider[] = ["codex", "claude", "antigravity"];
+  const ROUTINE_PROVIDERS: readonly ManagedProvider[] = MANAGED_PROVIDERS;
   const PROVIDER_LABELS: Record<ManagedProvider, string> = {
     codex: "Codex",
     claude: "Claude",
-    antigravity: "Antigravity",
+    agy: "Antigravity",
   };
 
   const PERMISSION_LABELS: Record<SafePermissionMode, string> = {
@@ -139,7 +139,7 @@
 
   function inferRepoPath(repositoryId: string): string {
     const repo = repoById.get(repositoryId);
-    const tabs = $repoStore.tabs ?? [];
+    const tabs = $repoStore.openTabs;
     if (repo) {
       const normalizedIdentity = repo.identity_key.startsWith("local:")
         ? repo.identity_key.slice("local:".length).replace(/[\\/]\.git\/?$/, "")
@@ -306,9 +306,10 @@
         catch_up: fTriggerKind === "schedule" ? fCatchUp : false,
         enabled: fEnabled,
       });
+      const wasEditing = editing !== null;
       formOpen = false;
       editing = null;
-      toastStore.show(editing ? `Updated routine "${saved.name}".` : `Saved routine "${saved.name}".`, "success");
+      toastStore.success(wasEditing ? `Updated routine "${saved.name}".` : `Saved routine "${saved.name}".`);
       await refresh();
     } catch (cause) {
       formError = explainError(cause);
@@ -339,10 +340,10 @@
         catch_up: routine.catch_up,
         enabled: !routine.enabled,
       });
-      toastStore.show(routine.enabled ? `Paused "${routine.name}".` : `Resumed "${routine.name}".`, "info");
+      toastStore.info(routine.enabled ? `Paused "${routine.name}".` : `Resumed "${routine.name}".`);
       await refresh();
     } catch (cause) {
-      toastStore.show(`Couldn't update routine: ${explainError(cause)}`, "error");
+      toastStore.error(`Couldn't update routine: ${explainError(cause)}`);
     } finally {
       busyId = null;
     }
@@ -352,7 +353,7 @@
     busyId = routine.id;
     try {
       const run = await runRoutineNow(routine.id);
-      toastStore.show(`Started "${routine.name}" in an isolated worktree.`, "success");
+      toastStore.success(`Started "${routine.name}" in an isolated worktree.`);
       expandedId = routine.id;
       await refresh();
       if (run.task_id) {
@@ -362,7 +363,7 @@
         };
       }
     } catch (cause) {
-      toastStore.show(`Couldn't run "${routine.name}": ${explainError(cause)}`, "error");
+      toastStore.error(`Couldn't run "${routine.name}": ${explainError(cause)}`);
       await refresh();
     } finally {
       busyId = null;
@@ -374,17 +375,17 @@
       title: `Delete routine "${routine.name}"?`,
       message: "Future scheduled and GitHub triggers will stop. Previously created tasks and run history remain on the board.",
       confirmLabel: "Delete routine",
-      danger: true,
+      destructive: true,
     });
     if (!ok) return;
     busyId = routine.id;
     try {
       await deleteRoutine(routine.id, routine.revision);
       if (expandedId === routine.id) expandedId = null;
-      toastStore.show(`Deleted routine "${routine.name}".`, "info");
+      toastStore.info(`Deleted routine "${routine.name}".`);
       await refresh();
     } catch (cause) {
-      toastStore.show(`Couldn't delete routine: ${explainError(cause)}`, "error");
+      toastStore.error(`Couldn't delete routine: ${explainError(cause)}`);
     } finally {
       busyId = null;
     }
@@ -438,19 +439,20 @@
 
   onMount(() => {
     void refresh();
-    let unsub: (() => void) | null = null;
     let disposed = false;
-    void subscribeWorkbenchChanges(() => {
-      if (!disposed && active) {
-        void refresh();
-      }
-    }).then((stop) => {
-      if (disposed) stop();
-      else unsub = stop;
+    const unsub = subscribeWorkbenchChanges({
+      changed: () => {
+        if (!disposed && active) {
+          void refresh();
+        }
+      },
+      unavailable: (message) => {
+        if (!disposed) error = `Couldn't watch for live updates. ${message} Use Refresh.`;
+      },
     });
     return () => {
       disposed = true;
-      unsub?.();
+      unsub();
     };
   });
 </script>
@@ -624,7 +626,8 @@
         </div>
         <div class="check-row">
           <Checkbox
-            bind:checked={fCatchUp}
+            checked={fCatchUp}
+            onchange={(next) => (fCatchUp = next)}
             label="Catch up missed runs after sleep (collapses multiple missed intervals into one run)"
           />
         </div>
@@ -674,7 +677,7 @@
       </label>
 
       <div class="editor-foot">
-        <Checkbox bind:checked={fEnabled} label="Enabled" />
+        <Checkbox checked={fEnabled} onchange={(next) => (fEnabled = next)} label="Enabled" />
         <div class="foot-btns">
           <button
             type="button"
