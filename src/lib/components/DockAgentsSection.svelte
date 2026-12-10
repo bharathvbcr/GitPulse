@@ -35,7 +35,6 @@
     isDockAgentRunning,
     isolationReducedBadge,
     sortDockTriageRows,
-    type DockAgentCommandEntry,
     type DockAgentFilter,
     type DockAgentRow,
     type DockAgentTreeNode,
@@ -529,7 +528,7 @@
 
   {#if commandsOpen}
     <div
-      class="mt-1 mb-1.5 ml-6 rounded-md border border-border/60 bg-surface/70 px-2.5 py-2"
+      class="mt-1 mb-1.5 ml-6 rounded-md border border-edge bg-surface/70 px-2.5 py-2"
       data-testid="dock-agent-commands-drawer"
       data-agent-id={row.id}
     >
@@ -613,7 +612,7 @@
     {#if hasChildren && !isCollapsed}
       <ul
         role="list"
-        class="mt-0.5 ml-3 flex flex-col gap-0.5 border-l border-border/60 pl-2.5"
+        class="mt-0.5 ml-3 flex flex-col gap-0.5 pl-2.5"
         data-testid="dock-agent-children-list"
         data-parent-id={row.id}
       >

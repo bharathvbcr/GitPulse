@@ -4,6 +4,7 @@ import type { EffectiveIsolation } from "../isolation/types";
 import type { AgentOscStatus } from "./commandBlocks";
 import type { TerminalSupervisionEventPayload } from "./agentEvents";
 import type { LedgerEvent } from "../ledger/types";
+import { eventTimeMs } from "../ledger/projection";
 
 export interface DockAgentStatus {
   label: string;
@@ -412,7 +413,7 @@ export function ledgerEventToCommandEntry(event: LedgerEvent): DockAgentCommandE
   }
   const command =
     (typeof detail.command === "string" && detail.command.trim()) ||
-    (typeof event.summary === "string" && event.summary.trim()) ||
+    (typeof event.object === "string" && event.object.trim()) ||
     "";
   if (!command) return null;
   const gv =
@@ -429,10 +430,11 @@ export function ledgerEventToCommandEntry(event: LedgerEvent): DockAgentCommandE
       : typeof detail.duration_ms === "number" && Number.isFinite(detail.duration_ms)
         ? Math.floor(detail.duration_ms)
         : null;
+  const tsMs = eventTimeMs(event);
   return {
     id: `ledger-${event.id}`,
     command,
-    tsMs: event.ts_ms,
+    tsMs: Number.isFinite(tsMs) ? tsMs : 0,
     gateDecision: gv && typeof gv.decision === "string" ? gv.decision : null,
     gateChecked: gv && typeof gv.checked === "boolean" ? gv.checked : null,
     gateNotice: gv && typeof gv.notice === "string" ? gv.notice : null,
