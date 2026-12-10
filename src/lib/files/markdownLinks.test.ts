@@ -260,4 +260,9 @@ describe("footnote ids", () => {
       source.indexOf("element.id = `${MARKDOWN_ID_PREFIX}${element.id}`"),
     );
   });
+
+  it("avoids wrapping pre blocks inside rendered mermaid-diagram figures as plain code frames", () => {
+    const source = readFileSync(join(dirname(fileURLToPath(import.meta.url)), "markdownLinks.ts"), "utf8");
+    expect(source).toContain('block.closest("figure.mermaid-diagram")');
+  });
 });
