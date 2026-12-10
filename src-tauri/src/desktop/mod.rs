@@ -58,6 +58,8 @@ pub struct DesktopState {
     pending_open: Mutex<Option<String>>,
     exit: exit::ExitGate,
     tray_glyph: Mutex<Option<GlyphVariant>>,
+    #[cfg(target_os = "linux")]
+    tray_menu_plan: Mutex<Option<Vec<tray::TrayMenuEntry>>>,
     popover: popover::Presence,
     pub hibernation: hibernate::HibernationState,
     pub peer_wakes: peer_wake::PeerWakeQueue,

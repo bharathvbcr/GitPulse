@@ -8,6 +8,22 @@ use tauri::{
 
 pub const TRAY_ID: &str = "gitpulse-status";
 
+/// Whether `target_os` keeps the native tray menu persistently attached at rest.
+///
+/// Vendored Tauri uses `libappindicator` on Linux, where `show_menu_on_left_click`,
+/// `show_menu()`, and `rect()` are unsupported; keeping the menu attached ensures
+/// Linux users can always reopen, configure, or quit Waylode from the status icon.
+#[cfg(any(test, debug_assertions))]
+const fn persistent_tray_menu_for_os(target_os: &str) -> bool {
+    matches!(target_os.as_bytes(), b"linux")
+}
+
+/// Whether the current build target keeps the native tray menu attached at rest.
+#[cfg(any(test, debug_assertions))]
+const fn persistent_tray_menu() -> bool {
+    persistent_tray_menu_for_os(std::env::consts::OS)
+}
+
 /// Which template glyph the status item currently shows.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum GlyphVariant {
@@ -194,6 +210,7 @@ pub fn needs_apply(previous: &MenuState, next: &MenuState) -> bool {
         || previous.pressure != next.pressure
         || previous.awake != next.awake
         || glyph_variant(previous) != glyph_variant(next)
+        || tray_menu_plan(previous) != tray_menu_plan(next)
 }
 
 /// Maps a tray-icon event onto the single click dispatcher. Only mouse-up clicks route.
@@ -350,7 +367,7 @@ fn tray_item<R: Runtime>(app: &AppHandle<R>, id: &str, label: &str) -> tauri::Re
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
-enum TrayMenuEntry {
+pub(super) enum TrayMenuEntry {
     Item { id: String, label: String },
     Separator,
 }
@@ -444,16 +461,15 @@ fn tray_menu_plan(state: &MenuState) -> Vec<TrayMenuEntry> {
     entries
 }
 
-/// Right-click escape hatch plus waiting agent requests and current primary/refresh actions.
-pub fn build_tray_menu<R: Runtime>(
+fn build_tray_menu_from_plan<R: Runtime>(
     app: &AppHandle<R>,
-    state: &MenuState,
+    plan: &[TrayMenuEntry],
 ) -> tauri::Result<Menu<R>> {
     let menu = Menu::new(app)?;
-    for entry in tray_menu_plan(state) {
+    for entry in plan {
         match entry {
             TrayMenuEntry::Item { id, label } => {
-                menu.append(&tray_item(app, &id, &label)?)?;
+                menu.append(&tray_item(app, id, label)?)?;
             }
             TrayMenuEntry::Separator => {
                 menu.append(&PredefinedMenuItem::separator(app)?)?;
@@ -463,19 +479,61 @@ pub fn build_tray_menu<R: Runtime>(
     Ok(menu)
 }
 
+/// Right-click escape hatch plus waiting agent requests and current primary/refresh actions.
+pub fn build_tray_menu<R: Runtime>(
+    app: &AppHandle<R>,
+    state: &MenuState,
+) -> tauri::Result<Menu<R>> {
+    build_tray_menu_from_plan(app, &tray_menu_plan(state))
+}
+
+/// On Linux (`libappindicator`), keep the native tray menu attached at rest and
+/// only rebuild the D-Bus menu when `tray_menu_plan(state)` actually changes.
+#[cfg(target_os = "linux")]
+fn sync_linux_tray_menu<R: Runtime>(
+    app: &AppHandle<R>,
+    tray: &tauri::tray::TrayIcon<R>,
+    state: &MenuState,
+) -> Result<(), String> {
+    debug_assert!(persistent_tray_menu());
+    let plan = tray_menu_plan(state);
+    let desktop = app.state::<super::DesktopState>();
+    let mut cached = desktop
+        .tray_menu_plan
+        .lock()
+        .map_err(|error| error.to_string())?;
+    if cached.as_ref() != Some(&plan) {
+        let menu = build_tray_menu_from_plan(app, &plan).map_err(|error| error.to_string())?;
+        tray.set_menu(Some(menu))
+            .map_err(|error| error.to_string())?;
+        *cached = Some(plan);
+    }
+    Ok(())
+}
+
 /// Attach the menu only for the synchronous tracking click, then detach so left-clicks cannot pop it.
+/// On Linux, refresh the persistently attached menu without detaching it.
 fn show_context_menu<R: Runtime>(app: &AppHandle<R>, state: &MenuState) -> Result<(), String> {
     let Some(tray) = app.tray_by_id(TRAY_ID) else {
         return Ok(());
     };
-    let menu = build_tray_menu(app, state).map_err(|error| error.to_string())?;
-    tray.set_menu(Some(menu))
-        .map_err(|error| error.to_string())?;
-    tray.with_inner_tray_icon(|inner| inner.show_menu())
-        .map_err(|error| error.to_string())?;
-    tray.set_menu(None::<Menu<R>>)
-        .map_err(|error| error.to_string())?;
-    Ok(())
+    #[cfg(target_os = "linux")]
+    {
+        sync_linux_tray_menu(app, &tray, state)?;
+        Ok(())
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        debug_assert!(!persistent_tray_menu());
+        let menu = build_tray_menu(app, state).map_err(|error| error.to_string())?;
+        tray.set_menu(Some(menu))
+            .map_err(|error| error.to_string())?;
+        tray.with_inner_tray_icon(|inner| inner.show_menu())
+            .map_err(|error| error.to_string())?;
+        tray.set_menu(None::<Menu<R>>)
+            .map_err(|error| error.to_string())?;
+        Ok(())
+    }
 }
 
 #[cfg(all(debug_assertions, target_os = "macos"))]
@@ -587,6 +645,10 @@ pub fn apply<R: Runtime>(app: &AppHandle<R>, state: &MenuState) -> Result<(), St
             if let Ok(mut glyph) = app.state::<super::DesktopState>().tray_glyph.lock() {
                 *glyph = None;
             }
+            #[cfg(target_os = "linux")]
+            if let Ok(mut plan) = app.state::<super::DesktopState>().tray_menu_plan.lock() {
+                *plan = None;
+            }
         }
         return Ok(());
     }
@@ -603,9 +665,17 @@ pub fn apply<R: Runtime>(app: &AppHandle<R>, state: &MenuState) -> Result<(), St
     let title = effective_tray_title(state);
     let title = title.as_str();
     if let Some(tray) = app.tray_by_id(TRAY_ID) {
-        // Never leave a menu attached at rest — that is what steals left clicks on macOS.
-        tray.set_menu(None::<Menu<R>>)
-            .map_err(|error| error.to_string())?;
+        #[cfg(not(target_os = "linux"))]
+        {
+            debug_assert!(!persistent_tray_menu());
+            // Never leave a menu attached at rest — that is what steals left clicks on macOS.
+            tray.set_menu(None::<Menu<R>>)
+                .map_err(|error| error.to_string())?;
+        }
+        #[cfg(target_os = "linux")]
+        {
+            sync_linux_tray_menu(app, &tray, state)?;
+        }
         tray.set_tooltip(Some(tooltip))
             .map_err(|error| error.to_string())?;
         let desktop = app.state::<super::DesktopState>();
@@ -622,10 +692,22 @@ pub fn apply<R: Runtime>(app: &AppHandle<R>, state: &MenuState) -> Result<(), St
         tray.set_title(Some(title))
             .map_err(|error| error.to_string())?;
     } else {
-        tauri::tray::TrayIconBuilder::with_id(TRAY_ID)
+        let builder = tauri::tray::TrayIconBuilder::with_id(TRAY_ID)
             .icon_templated(pulse_icon(variant))
-            .tooltip(tooltip)
-            .show_menu_on_left_click(false)
+            .tooltip(tooltip);
+        #[cfg(target_os = "linux")]
+        let (builder, initial_plan) = {
+            debug_assert!(persistent_tray_menu());
+            let plan = tray_menu_plan(state);
+            let menu = build_tray_menu_from_plan(app, &plan).map_err(|error| error.to_string())?;
+            (builder.menu(&menu), plan)
+        };
+        #[cfg(not(target_os = "linux"))]
+        let builder = {
+            debug_assert!(!persistent_tray_menu());
+            builder.show_menu_on_left_click(false)
+        };
+        builder
             .on_tray_icon_event(|tray, event| {
                 log::debug!(target: "desktop", "TrayIconEvent: {event:?}");
                 if let Some(click) = map_tray_event(&event) {
@@ -636,6 +718,10 @@ pub fn apply<R: Runtime>(app: &AppHandle<R>, state: &MenuState) -> Result<(), St
             .map_err(|error| error.to_string())?;
         if let Ok(mut glyph) = app.state::<super::DesktopState>().tray_glyph.lock() {
             *glyph = Some(variant);
+        }
+        #[cfg(target_os = "linux")]
+        if let Ok(mut cached) = app.state::<super::DesktopState>().tray_menu_plan.lock() {
+            *cached = Some(initial_plan);
         }
         if let Some(tray) = app.tray_by_id(TRAY_ID) {
             tray.set_title(Some(title))
@@ -1154,6 +1240,85 @@ mod tests {
         assert!(
             !(tip.contains("2 agents need you") && tip.contains("+3 more waiting")),
             "tooltip must not simultaneously claim 2 agents need you and +3 more waiting:\n{tip}"
+        );
+    }
+
+    #[test]
+    fn tray_menu_plan_includes_show_settings_and_quit_on_background_boot() {
+        let state = MenuState {
+            show_status_icon: true,
+            ..Default::default()
+        };
+        assert_eq!(
+            tray_menu_plan(&state),
+            vec![
+                TrayMenuEntry::Item {
+                    id: "show".into(),
+                    label: "Open Waylode".into(),
+                },
+                TrayMenuEntry::Item {
+                    id: "settings".into(),
+                    label: "Settings…".into(),
+                },
+                TrayMenuEntry::Item {
+                    id: "quit".into(),
+                    label: "Quit Waylode".into(),
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn needs_apply_detects_primary_action_enablement_changes() {
+        let mut previous = MenuState {
+            show_status_icon: true,
+            ..Default::default()
+        };
+        previous.tray_summary.id = "push".into();
+        previous.status.primary_label = "Push 2 commits".into();
+
+        let mut next = previous.clone();
+        assert!(!needs_apply(&previous, &next));
+
+        // Enabling the primary action adds it to the persistent tray menu plan
+        // even though tray_summary and primary_label did not change.
+        next.enabled.push("push".into());
+        assert_ne!(tray_menu_plan(&previous), tray_menu_plan(&next));
+        assert!(needs_apply(&previous, &next));
+
+        // Disabling it again must also trigger an apply to remove it.
+        assert!(needs_apply(&next, &previous));
+    }
+
+    #[test]
+    fn persistent_tray_menu_is_enabled_only_on_linux() {
+        assert!(persistent_tray_menu_for_os("linux"));
+        assert!(!persistent_tray_menu_for_os("macos"));
+        assert!(!persistent_tray_menu_for_os("windows"));
+        assert_eq!(persistent_tray_menu(), cfg!(target_os = "linux"));
+    }
+
+    #[test]
+    fn tooltip_and_awake_countdown_updates_keep_tray_menu_plan_unchanged() {
+        use crate::desktop::awake::model::AwakeSummary;
+
+        let base = MenuState {
+            show_status_icon: true,
+            tray_detail: "Waylode · main".into(),
+            ..Default::default()
+        };
+        let mut updated = base.clone();
+        updated.tray_detail = "Waylode · feature".into();
+        updated.awake = Some(AwakeSummary {
+            active: true,
+            tray_countdown: Some("14m".into()),
+            ..Default::default()
+        });
+        assert!(needs_apply(&base, &updated));
+        assert_eq!(
+            tray_menu_plan(&base),
+            tray_menu_plan(&updated),
+            "frequent tooltip or awake countdown ticks must not rebuild the Linux D-Bus menu"
         );
     }
 }
