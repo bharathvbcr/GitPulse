@@ -1,3 +1,4 @@
+import { readFileSync } from "node:fs";
 import { describe, expect, it } from "vitest";
 import { render } from "svelte/server";
 import type { AgentInboxThread } from "../agents/inboxTypes";
@@ -560,6 +561,19 @@ describe("AgentInbox", () => {
     }).body;
     expect(replyHtml).toContain('data-testid="timeline-mobile-origin-badge"');
     expect(replyHtml).toContain("Selected option: Option A");
+  });
+
+  it("guards the thread list with loadingInbox and renders Skeleton instead of No threads found while cmd_inbox_read is in flight", () => {
+    const source = readFileSync(new URL("./AgentInbox.svelte", import.meta.url), "utf8");
+    expect(source).toContain("let loadingInbox = $state<boolean>(false);");
+    expect(source).toContain("loadingInbox = true;");
+    expect(source).toContain("loadingInbox = false;");
+    const loadingIdx = source.indexOf("{#if loadingInbox && threads.length === 0}");
+    const skeletonIdx = source.indexOf("<Skeleton", loadingIdx);
+    const emptyIdx = source.indexOf("{:else if filteredThreads.length === 0}", loadingIdx);
+    expect(loadingIdx).toBeGreaterThan(-1);
+    expect(skeletonIdx).toBeGreaterThan(loadingIdx);
+    expect(emptyIdx).toBeGreaterThan(skeletonIdx);
   });
 });
 

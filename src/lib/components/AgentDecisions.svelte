@@ -4,11 +4,13 @@
   import EmptyState from "./EmptyState.svelte";
   import Skeleton from "./Skeleton.svelte";
   import { MessageSquare } from "@lucide/svelte";
+  import { createAdaptiveTimer } from "../runtime/adaptiveTimer";
   import { mergeLoadedPage } from "../workbench/pageMerge";
   import { decisionWrite, decisionQuestions, structuredDecisionAnswer, listAgentDecisions, listPendingDecisions, saveAgentDecision, WorkbenchError, type AgentDecision, type DecisionQuestion, type DecisionWrite, type TaskRun } from "../workbench/client";
   let { run, refreshToken = 0, active = true }: { run: TaskRun; refreshToken?: number; active?: boolean } = $props();
   let rows = $state<AgentDecision[]>([]), total = $state(0), cursor = $state<string | null>(null);
   let loading = $state(false), busy = $state(false), error = $state("");
+  let nowMs = $state(Date.now());
   let answers = $state<Record<string, string>>({});
   let questions = $state<Record<string, DecisionQuestion[]>>({});
   let structured = $state<Record<string, Record<string, string>>>({});
@@ -52,6 +54,11 @@
     finally { if (!disposed) loading = false; }
   }
   $effect(() => { void refreshToken; if (active) untrack(() => { void refresh(); }); });
+  $effect(() => {
+    if (!active || !rows.some((item) => item.state === "pending" && item.actionable)) return;
+    nowMs = Date.now();
+    return createAdaptiveTimer(() => { nowMs = Date.now(); }, 1_000);
+  });
   onDestroy(() => { disposed = true; });
   async function decide(source: AgentDecision, choice: DecisionWrite["decision"]) {
     if (busy || !active) return;
@@ -85,15 +92,12 @@
   {#each rows as item (item.id)}
     <article>
       <strong>{item.kind === "permission" ? "Permission request" : "Question"} · {labels[item.state]}</strong>
-      <p>Repository {item.repository_id} · saved task revision {item.source_revision} · policy revision {item.policy_revision}</p>
       <p>{item.cwd}</p>
-      <textarea class="payload gp-field gp-field-multi" readonly rows="8" aria-label="Complete agent request" value={item.payload}></textarea>
-      <details><summary>Request identity</summary><p>Run {item.run_id} · session {item.session_id}</p><p>Provider task {item.provider_thread_id} · turn {item.provider_turn_id} · request {item.protocol_request_id}</p><p>SHA-256 {item.payload_digest}</p></details>
       <p>Expires {new Date(item.expires_at * 1000).toLocaleString()}</p>
       {#if item.reason}<p>{item.reason}</p>{/if}
       {#if item.decision}<p>Saved response: {item.decision === "allow_once" ? "Allow once" : item.decision === "deny" ? "Deny" : item.answer}</p>{/if}
       {#if item.state === "pending" && item.actionable}
-        <fieldset disabled={busy || !!pending || !active || Date.now() >= item.expires_at * 1000}>
+        <fieldset disabled={busy || !!pending || !active || nowMs >= item.expires_at * 1000}>
           {#if item.kind === "question"}
             {#if questions[item.id]?.length}
               {#each questions[item.id] as question (question.id)}
@@ -110,6 +114,8 @@
           <button class="gp-btn" type="button" onclick={() => decide(item, "deny")}>Deny request</button>
         </fieldset>
       {:else if item.state === "pending"}<p>This request expired or its target changed. Return to the provider for a current request.</p>{/if}
+      <details><summary>Raw request payload</summary><textarea class="payload gp-field gp-field-multi" readonly rows="8" aria-label="Complete agent request" value={item.payload}></textarea></details>
+      <details><summary>Request identity</summary><p>Repository {item.repository_id} · saved task revision {item.source_revision} · policy revision {item.policy_revision}</p><p>Run {item.run_id} · session {item.session_id}</p><p>Provider task {item.provider_thread_id} · turn {item.provider_turn_id} · request {item.protocol_request_id}</p><p>SHA-256 {item.payload_digest}</p></details>
     </article>
   {/each}
   {#if cursor && rows.length >= 180}<p>Showing {rows.length} of {total} requests. The rest are not loaded here.</p>
@@ -122,7 +128,7 @@
   h4{margin:0}
   p{margin:0;color:rgb(var(--c-text-muted));line-height:1.5;overflow-wrap:anywhere}
   article{display:flex;flex-direction:column;gap:6px;padding:12px;border-radius:var(--gp-r-md);background:var(--mac-fill-bg,rgb(var(--c-bg)))}
-  .payload{font-family:monospace;max-height:280px;overflow:auto;white-space:pre-wrap;overflow-wrap:anywhere;font-size:var(--text-meta)}
+  .payload{font-family:monospace;max-height:280px;overflow:auto;white-space:pre-wrap;overflow-wrap:anywhere;font-size:var(--text-meta);margin-top:6px}
   fieldset{padding:0;border:0}
   fieldset button{margin:4px 6px 4px 0}
   label{display:grid;gap:6px}
