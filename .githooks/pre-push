@@ -31,6 +31,7 @@
 #
 # Installed with:  git config core.hooksPath .githooks
 # Bypassed with:   git push --no-verify   (re-releasing an older commit)
+# Collision gate:  WAYLODE_PRE_PUSH_COLLISIONS=1 git push   (opt-in; requires waylode-mcp on PATH)
 
 set -euo pipefail
 
@@ -173,5 +174,46 @@ while read -r local_ref local_sha _remote_ref remote_sha; do
 
   echo "pre-push: $tag → $(git rev-parse --short "$tag_commit") (HEAD), manifests and changelog agree, CI green."
 done
+
+# Opt-in collision gate: block pushes when active worktree, claim, or merge
+# collisions exist across the repository. Enabled with
+# WAYLODE_PRE_PUSH_COLLISIONS=1 and guarded by `command -v waylode-mcp`.
+check_collisions() {
+  case "${WAYLODE_PRE_PUSH_COLLISIONS:-0}" in
+    1|true|TRUE|yes|YES) ;;
+    *) return 0 ;;
+  esac
+  if ! command -v waylode-mcp >/dev/null 2>&1; then
+    echo "pre-push: WAYLODE_PRE_PUSH_COLLISIONS is enabled, but waylode-mcp is not on PATH; skipping collision gate." >&2
+    return 0
+  fi
+  local summary code=0
+  summary=$(waylode-mcp collisions --repo "$repo_root") || code=$?
+  case $code in
+    0) return 0 ;;
+    5)
+      echo "pre-push: active collisions detected; aborting push (bypass with git push --no-verify):" >&2
+      if [ -n "$summary" ]; then
+        printf '%s\n' "$summary" | sed 's/^/        /' >&2
+      fi
+      return 5
+      ;;
+    *)
+      echo "pre-push: waylode-mcp collisions exited $code; refusing to treat an incomplete or failed scan as clean." >&2
+      if [ -n "$summary" ]; then
+        printf '%s\n' "$summary" | sed 's/^/        /' >&2
+      fi
+      return "$code"
+      ;;
+  esac
+}
+
+if [ "$status" -eq 0 ]; then
+  collision_code=0
+  check_collisions || collision_code=$?
+  if [ "$collision_code" -ne 0 ]; then
+    status=$collision_code
+  fi
+fi
 
 exit $status
