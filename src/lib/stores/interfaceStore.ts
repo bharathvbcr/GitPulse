@@ -58,7 +58,7 @@ import {
 } from "../ui/appearance/apply";
 import type { Appearance } from "../ui/color/derive";
 import { densityFromLegacy, type Density } from "../ui/appearance/density";
-import type { GitPulseTheme } from "../ui/appearance/themeSchema";
+import type { WaylodeTheme } from "../ui/appearance/themeSchema";
 import type { BackdropId } from "../ui/appearance/backdrops";
 import { clearThemePatch, presetPatch, themeSelectionPatch, type ThemePreset } from "../ui/appearance/presets";
 import type { BrandLogoPalette, BrandLogoStyle } from "../ui/appearance/brandLogo";
@@ -1245,12 +1245,12 @@ function createInterfaceStore() {
       themeStore.setTheme(preset.theme.appearance);
     },
     /** Applies a theme from the reader's shelf, in its own appearance. The wallpaper is left as it is. */
-    applyTheme: (theme: GitPulseTheme) => {
+    applyTheme: (theme: WaylodeTheme) => {
       patch(themeSelectionPatch(theme));
       themeStore.setTheme(theme.appearance);
     },
     /** Puts `theme` on the shelf. A full shelf refuses rather than dropping someone's theme. */
-    saveTheme: (theme: GitPulseTheme): SaveOutcome => {
+    saveTheme: (theme: WaylodeTheme): SaveOutcome => {
       let outcome: SaveOutcome = "full";
       patch((prefs) => {
         const next = withSavedTheme(prefs.savedThemes, theme);
@@ -1259,7 +1259,7 @@ function createInterfaceStore() {
       });
       return outcome;
     },
-    removeSavedTheme: (theme: Pick<GitPulseTheme, "name" | "appearance">) =>
+    removeSavedTheme: (theme: Pick<WaylodeTheme, "name" | "appearance">) =>
       patch((prefs) => ({ savedThemes: withoutSavedTheme(prefs.savedThemes, theme) })),
     setReduceMotion: (reduce: boolean) => patch({ reduceMotion: reduce }),
     setNativeGlass: (on: boolean) => patch({ nativeGlass: on }),

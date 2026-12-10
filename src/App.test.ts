@@ -600,3 +600,30 @@ describe("App accessibility landmarks and skip link", () => {
     expect(mainMatch![0]).toContain('tabindex="-1"');
   });
 });
+
+describe("window overlay event wiring (Phase 1 compatibility shims)", () => {
+  it("listens for waylode:* events alongside temporary gitpulse:* shims", () => {
+    for (const [primary, legacy] of [
+      ["waylode:diagnostics", "gitpulse:diagnostics"],
+      ["waylode:shortcuts", "gitpulse:shortcuts"],
+      ["waylode:open-settings", "gitpulse:settings"],
+      ["waylode:branch-cleanup", "gitpulse:branch-cleanup"],
+    ] as const) {
+      expect(source).toContain(`window.addEventListener("${primary}"`);
+      expect(source).toContain(`window.removeEventListener("${primary}"`);
+      expect(source).toContain(`window.addEventListener("${legacy}"`);
+      expect(source).toContain(`window.removeEventListener("${legacy}"`);
+    }
+  });
+
+  it("opens Settings without overriding requestedSettingsSection when detail.section is omitted", () => {
+    const start = source.indexOf("const openSettings = (event: Event) => {");
+    const end = source.indexOf('window.addEventListener("waylode:open-settings"', start);
+    expect(start).toBeGreaterThan(-1);
+    expect(end).toBeGreaterThan(start);
+    const body = source.slice(start, end);
+    expect(body).toContain('if (typeof section !== "string" || section.length === 0)');
+    expect(body).toContain("isSettingsModalOpen = true;\n        return;");
+    expect(body).toContain("requestedSettingsSection = typed;");
+  });
+});

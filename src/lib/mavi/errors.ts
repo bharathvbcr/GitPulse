@@ -64,6 +64,6 @@ export function formatMaviError(
 /** Dispatches the app-wide event that opens the Diagnostics modal. */
 export function openMaviDiagnostics(): void {
   if (typeof window !== "undefined") {
-    window.dispatchEvent(new CustomEvent("gitpulse:diagnostics"));
+    window.dispatchEvent(new CustomEvent("waylode:diagnostics"));
   }
 }

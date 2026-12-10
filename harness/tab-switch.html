@@ -561,7 +561,7 @@
             // `icons` sets Header button labels to Icons only first.
             if (words.includes("icons")) interfaceStore.setHeaderLabels("icons");
             if (words.some((w) => w.startsWith("settings"))) {
-              window.dispatchEvent(new CustomEvent("gitpulse:settings"));
+              window.dispatchEvent(new CustomEvent("waylode:open-settings"));
               await sleepUntil(() => !!$('[role="dialog"][aria-labelledby="settings-modal-title"]'), 8000);
               // `settings-<panel>` (layout, views, agents, ...) opens that panel.
               const panelWord = words.find((w) => w.startsWith("settings-"))?.slice(9);
@@ -911,7 +911,7 @@
 
           // Settings is a lazy chunk with its own scroller. Its panels differ in
           // length, so the check runs on the longest one it can reach here.
-          window.dispatchEvent(new CustomEvent("gitpulse:settings"));
+          window.dispatchEvent(new CustomEvent("waylode:open-settings"));
           await sleepUntil(() => !!$('[role="dialog"][aria-labelledby="settings-modal-title"]'), 8000);
           await wait(300);
           const settingsEnds = [];

@@ -159,7 +159,7 @@
     if (onOpenShortcuts) {
       onOpenShortcuts();
     } else {
-      window.dispatchEvent(new CustomEvent("gitpulse:shortcuts"));
+      window.dispatchEvent(new CustomEvent("waylode:shortcuts"));
     }
   }
 

@@ -14,7 +14,7 @@
 import { DEFAULT_ACCENT } from "../accents";
 import { SHIPPED_CONTRAST, deriveTokens, type Appearance } from "../color/derive";
 import type { BackdropId } from "./backdrops";
-import { THEME_SCHEMA_ID, validateTheme, type GitPulseTheme } from "./themeSchema";
+import { THEME_SCHEMA_ID, validateTheme, type WaylodeTheme } from "./themeSchema";
 import { APPEARANCE_DEFAULTS, type AppearancePrefs } from "./apply";
 import { themeToPatch } from "./themeFile";
 
@@ -23,7 +23,7 @@ export interface ThemePreset {
   readonly label: string;
   readonly description: string;
   /** Validated at module load; the validator's output, never the literal. */
-  readonly theme: GitPulseTheme;
+  readonly theme: WaylodeTheme;
   readonly backdrop: BackdropId;
   /**
    * Material intensity for the preset's appearance, 0..1. A wallpaper preset
@@ -33,7 +33,7 @@ export interface ThemePreset {
   readonly material: number;
 }
 
-type PresetSource = Omit<ThemePreset, "theme"> & { readonly theme: Omit<GitPulseTheme, "schema"> };
+type PresetSource = Omit<ThemePreset, "theme"> & { readonly theme: Omit<WaylodeTheme, "schema"> };
 
 const SOURCES: readonly PresetSource[] = [
   {
@@ -714,7 +714,7 @@ export function presetById(id: string): ThemePreset | undefined {
  * custom accent would override it in `planAppearance`).
  */
 export function themeSelectionPatch(
-  theme: GitPulseTheme,
+  theme: WaylodeTheme,
   current?: Pick<AppearancePrefs, "customThemeByAppearance">,
 ): Partial<AppearancePrefs> {
   return {
@@ -791,7 +791,7 @@ export interface ThemePreview {
   readonly accent: string;
 }
 
-const previews = new WeakMap<GitPulseTheme, ThemePreview>();
+const previews = new WeakMap<WaylodeTheme, ThemePreview>();
 
 /**
  * The colours a gallery tile draws, as CSS `rgb()` values: the theme's derived
@@ -799,7 +799,7 @@ const previews = new WeakMap<GitPulseTheme, ThemePreview>();
  * not the raw hex the file asked for. Falls back to the requested base and
  * accent when the derivation refuses (the tile still says what the file is).
  */
-export function themePreview(theme: GitPulseTheme): ThemePreview {
+export function themePreview(theme: WaylodeTheme): ThemePreview {
   const known = previews.get(theme);
   if (known) return known;
   const result = deriveTokens(
@@ -829,7 +829,7 @@ export function themePreview(theme: GitPulseTheme): ThemePreview {
 }
 
 /** Same theme, by value: the validator's output is key-ordered, so its JSON is canonical. */
-export function sameTheme(a: GitPulseTheme | null, b: GitPulseTheme | null): boolean {
+export function sameTheme(a: WaylodeTheme | null, b: WaylodeTheme | null): boolean {
   if (a === null || b === null) return a === b;
   return JSON.stringify(a) === JSON.stringify(b);
 }

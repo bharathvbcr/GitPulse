@@ -32,7 +32,7 @@ export function reportEditorFailure(error: unknown): void {
     toastStore.error(message, {
       label: "Choose editor",
       onClick: () => {
-        window.dispatchEvent(new CustomEvent("gitpulse:settings"));
+        window.dispatchEvent(new CustomEvent("waylode:open-settings"));
       },
     });
     return;

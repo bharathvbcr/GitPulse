@@ -181,7 +181,7 @@
       type="button"
       class="gp-btn shrink-0"
       data-size="sm"
-      onclick={() => window.dispatchEvent(new CustomEvent("gitpulse:branch-cleanup"))}
+      onclick={() => window.dispatchEvent(new CustomEvent("waylode:branch-cleanup"))}
     >
       <Trash size={12} />
       <span>Clean branches…</span>

@@ -853,6 +853,14 @@ describe("SettingsModal Privacy & Permissions panel", () => {
     }
     expect(source).toContain('window.addEventListener("waylode:open-settings"');
     expect(source).toContain("requestedSection = null");
+    const listenerStart = source.indexOf("const onOpenSettings = (event: Event) => {");
+    const listenerEnd = source.indexOf('window.addEventListener("waylode:open-settings"', listenerStart);
+    expect(listenerStart).toBeGreaterThan(-1);
+    const listenerBody = source.slice(listenerStart, listenerEnd);
+    expect(listenerBody).toContain("if (!isSettingsSectionId(section)) return;");
+    expect(listenerBody.indexOf("if (!isSettingsSectionId(section)) return;")).toBeLessThan(
+      listenerBody.indexOf('query = ""'),
+    );
   });
 });
 
