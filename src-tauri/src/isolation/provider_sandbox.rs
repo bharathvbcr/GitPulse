@@ -495,6 +495,7 @@ pub fn resolve_contained_strategy(
                     provider: Some(norm),
                     egress_proxy_addr: None,
                     degraded_reason: degraded,
+                    reject_degraded_isolation: false,
                 },
             })
         }
@@ -536,6 +537,7 @@ pub fn resolve_contained_strategy(
                     provider: Some(norm),
                     egress_proxy_addr: None,
                     degraded_reason: degraded,
+                    reject_degraded_isolation: false,
                 },
             })
         }
@@ -577,6 +579,7 @@ pub fn resolve_contained_strategy(
                     provider: Some(norm),
                     egress_proxy_addr: None,
                     degraded_reason: None,
+                    reject_degraded_isolation: false,
                 },
             })
         }
@@ -611,6 +614,7 @@ pub fn resolve_contained_strategy(
                     provider: Some(norm),
                     egress_proxy_addr: None,
                     degraded_reason: None,
+                    reject_degraded_isolation: false,
                 },
             })
         }

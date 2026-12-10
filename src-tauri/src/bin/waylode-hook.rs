@@ -111,16 +111,25 @@ where
     env_is_agy || args.into_iter().any(|arg| arg.as_ref() == "--host=agy")
 }
 
-fn strip_host_agy_flag(raw_args: &[String]) -> (bool, Vec<String>) {
+fn strip_host_flags(raw_args: &[String]) -> (bool, bool, Vec<String>) {
     let mut flag_is_agy = false;
+    let mut flag_strict = false;
     let mut args = Vec::with_capacity(raw_args.len());
     for arg in raw_args {
         if arg == "--host=agy" {
             flag_is_agy = true;
+        } else if arg == "--strict" {
+            flag_strict = true;
         } else {
             args.push(arg.clone());
         }
     }
+    (flag_is_agy, flag_strict, args)
+}
+
+#[cfg(test)]
+fn strip_host_agy_flag(raw_args: &[String]) -> (bool, Vec<String>) {
+    let (flag_is_agy, _flag_strict, args) = strip_host_flags(raw_args);
     (flag_is_agy, args)
 }
 
@@ -138,7 +147,7 @@ fn decide() -> i32 {
     let _ = waylode_lib::procguard::install_signal_handlers();
 
     let raw_args: Vec<String> = std::env::args().skip(1).collect();
-    let (flag_is_agy, args) = strip_host_agy_flag(&raw_args);
+    let (flag_is_agy, flag_strict, args) = strip_host_flags(&raw_args);
 
     let antigravity_env = flag_is_agy || hooks::is_antigravity_env();
 
@@ -199,6 +208,15 @@ fn decide() -> i32 {
     let argument = args.get(1).cloned();
     let worktree_hook =
         [hooks::worktree::CREATE, hooks::worktree::REMOVE].contains(&subcommand.as_str());
+    let is_pre_tool_gate = matches!(subcommand.as_str(), "collision-guard" | "command-gate");
+    let mut strict_policy = if is_pre_tool_gate {
+        hooks::StrictHookPolicy::from_verified_floor()
+    } else {
+        hooks::StrictHookPolicy::default()
+    };
+    if flag_strict {
+        strict_policy.strict = true;
+    }
     if worktree_hook {
         hooks::worktree::begin();
     }
@@ -206,6 +224,20 @@ fn decide() -> i32 {
         Ok(input) => input,
         Err(error) => {
             log::warn!(target: "hook", "waylode-hook {subcommand}: {error}");
+            if is_pre_tool_gate && strict_policy.strict {
+                let deny = hooks::strict_deny(format!(
+                    "waylode-hook {subcommand} could not read hook payload ({error}). \
+                     Denied under enterprise strict hook policy."
+                ));
+                let fallback_input = hooks::HookInput {
+                    is_agy: antigravity_env,
+                    ..Default::default()
+                };
+                if let Some(json) = deny.render_for_invocation(&subcommand, &fallback_input) {
+                    emit(format!("{json}\n"));
+                }
+                return 0;
+            }
             if antigravity_env && !worktree_hook {
                 emit("{}\n".to_string());
             }
@@ -244,7 +276,7 @@ fn decide() -> i32 {
         return 0;
     }
 
-    match hooks::dispatch(&subcommand, argument.as_deref(), &input) {
+    match hooks::dispatch_with_policy(&subcommand, argument.as_deref(), &input, &strict_policy) {
         Ok(output) => {
             // GitPulse injects the PreToolUse gates into every session it
             // launches, so a session that also enables the plugin runs them
@@ -1681,6 +1713,14 @@ mod tests {
         assert_eq!(
             strip_host_agy_flag(&vec_args(&["peer-inbox"])),
             (false, vec_args(&["peer-inbox"]))
+        );
+        assert_eq!(
+            strip_host_flags(&vec_args(&["command-gate", "--strict"])),
+            (false, true, vec_args(&["command-gate"]))
+        );
+        assert_eq!(
+            strip_host_flags(&vec_args(&["--host=agy", "collision-guard", "--strict"])),
+            (true, true, vec_args(&["collision-guard"]))
         );
     }
 }

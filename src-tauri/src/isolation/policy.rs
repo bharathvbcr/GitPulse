@@ -390,6 +390,10 @@ pub struct IsolationSpawnSpec {
     pub egress_proxy_addr: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub degraded_reason: Option<String>,
+    /// When true (from an enterprise posture floor), downstream spawn/container
+    /// backends must refuse degraded isolation instead of falling back.
+    #[serde(default)]
+    pub reject_degraded_isolation: bool,
 }
 
 /// Why an `Allowlist` session's egress is not restricted to its allowed
@@ -477,6 +481,10 @@ impl IsolationSpawnSpec {
 /// Matches `#/$defs/enterprisePostureFloor` in `protocols/isolation/v1.schema.json`.
 /// Local/free users have NO bundle (`Option<EnterprisePostureFloor>::None`) and
 /// require zero sign-in or entitlement to choose Native, Contained, or Container.
+/// Default non-Bash tools intercepted by `PreToolUse` when `require_strict_hooks`
+/// is enabled on an [`EnterprisePostureFloor`].
+pub const DEFAULT_STRICT_GATED_TOOL_PATTERNS: &[&str] = &["WebFetch", "WebSearch", "mcp__.*"];
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
 pub struct EnterprisePostureFloor {
     pub min_posture: IsolationPosture,
@@ -486,6 +494,21 @@ pub struct EnterprisePostureFloor {
     pub allowed_domains_cap: Vec<String>,
     #[serde(default)]
     pub allow_break_glass_devcontainer: bool,
+    /// When true, Claude Code launches fail closed on missing `waylode-hook` or
+    /// unreadable caller `--settings`, and `waylode-hook` denies on timeouts,
+    /// harness failures, unreadable constructs, `PolicyStatus::Unchecked`, and
+    /// `bypassPermissions` refusals.
+    #[serde(default)]
+    pub require_strict_hooks: bool,
+    /// When true, launches and container starts fail closed whenever effective
+    /// isolation degrades (non-empty `degraded_reason` or `EgressMode::Allowlist`
+    /// downgraded to `EgressMode::Open`).
+    #[serde(default)]
+    pub reject_degraded_isolation: bool,
+    /// Additional tool name regex patterns intercepted by `PreToolUse` in
+    /// addition to `Bash` (and `WebFetch`, `WebSearch`, `mcp__.*` in strict mode).
+    #[serde(default)]
+    pub gated_tool_patterns: Vec<String>,
 }
 
 /// Audit record describing one policy adjustment applied by [`enforce_posture_floor`].
@@ -1101,6 +1124,7 @@ mod tests {
             mandatory_deny_read: vec!["~/.corporate-secrets".into()],
             allowed_domains_cap: vec!["api.anthropic.com".into(), "github.com".into()],
             allow_break_glass_devcontainer: false,
+            ..Default::default()
         };
 
         let (effective, violations) = enforce_posture_floor(&requested, &floor);
@@ -1338,6 +1362,7 @@ mod tests {
             provider: Some("shell".into()),
             egress_proxy_addr: Some("127.0.0.1:49999".into()),
             degraded_reason: None,
+            reject_degraded_isolation: false,
         };
         let eff = spec.effective();
         assert_eq!(eff.egress_mode, EgressMode::Open);
@@ -1375,6 +1400,7 @@ mod tests {
             provider: None,
             egress_proxy_addr: proxy.map(str::to_owned),
             degraded_reason: None,
+            reject_degraded_isolation: false,
         }
     }
 
@@ -1609,6 +1635,7 @@ mod tests {
             mandatory_deny_read: vec!["~/.ssh".into()],
             allowed_domains_cap: vec!["api.anthropic.com".into()],
             allow_break_glass_devcontainer: false,
+            ..Default::default()
         };
         let mut bundle = SignedEnterpriseFloorBundle {
             org_id: "acme".into(),
@@ -1624,5 +1651,59 @@ mod tests {
 
         bundle.floor.min_posture = IsolationPosture::Native;
         assert!(bundle.verify(&vk, 1_500).is_err());
+    }
+
+    #[test]
+    fn legacy_v1_enterprise_floor_deserializes_with_safe_defaults() {
+        let raw = serde_json::json!({
+            "min_posture": "contained",
+            "mandatory_deny_read": ["~/.ssh"],
+            "allowed_domains_cap": ["api.anthropic.com"],
+            "allow_break_glass_devcontainer": false
+        });
+        let floor: EnterprisePostureFloor = serde_json::from_value(raw).unwrap();
+        assert_eq!(floor.min_posture, IsolationPosture::Contained);
+        assert!(!floor.require_strict_hooks);
+        assert!(!floor.reject_degraded_isolation);
+        assert!(floor.gated_tool_patterns.is_empty());
+    }
+
+    #[test]
+    fn signed_enterprise_bundle_covers_fail_closed_floor_fields() {
+        let sk = SigningKey::from_bytes(&[9u8; 32]);
+        let vk = sk.verifying_key();
+        let floor = EnterprisePostureFloor {
+            min_posture: IsolationPosture::Contained,
+            mandatory_deny_read: vec!["~/.ssh".into()],
+            allowed_domains_cap: vec!["api.anthropic.com".into()],
+            allow_break_glass_devcontainer: false,
+            require_strict_hooks: true,
+            reject_degraded_isolation: true,
+            gated_tool_patterns: vec!["WebFetch".into(), "mcp__.*".into()],
+        };
+        let mut bundle = SignedEnterpriseFloorBundle {
+            org_id: "acme".into(),
+            floor,
+            issued_at: 1_000,
+            expires_at: 2_000,
+            key_id: "k2".into(),
+            sig_ed25519_b64: String::new(),
+        };
+        let sig = sk.sign(&bundle.signing_bytes());
+        bundle.sig_ed25519_b64 = base64::engine::general_purpose::STANDARD.encode(sig.to_bytes());
+        assert!(bundle.verify(&vk, 1_500).is_ok());
+
+        // Tampering with any of the three fail-closed fields invalidates the signature.
+        let mut t1 = bundle.clone();
+        t1.floor.require_strict_hooks = false;
+        assert!(t1.verify(&vk, 1_500).is_err());
+
+        let mut t2 = bundle.clone();
+        t2.floor.reject_degraded_isolation = false;
+        assert!(t2.verify(&vk, 1_500).is_err());
+
+        let mut t3 = bundle.clone();
+        t3.floor.gated_tool_patterns.clear();
+        assert!(t3.verify(&vk, 1_500).is_err());
     }
 }

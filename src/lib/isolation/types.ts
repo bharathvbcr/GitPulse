@@ -93,6 +93,9 @@ export interface EnterprisePostureFloor {
   mandatory_deny_read: string[];
   allowed_domains_cap: string[];
   allow_break_glass_devcontainer: boolean;
+  require_strict_hooks?: boolean;
+  reject_degraded_isolation?: boolean;
+  gated_tool_patterns?: string[];
 }
 
 export interface FloorViolation {

@@ -334,13 +334,27 @@ pub(super) fn spawn<R: tauri::Runtime>(
             .map_err(|message| WorkbenchError::new("protocol_error", message))?,
         None => defaults.model_for(&source.provider).cloned(),
     };
+    let enforced_isolation = crate::isolation::effective::effective_isolation_policy_with_floor()
+        .map_err(|message| WorkbenchError::new("isolation_error", message))?;
+    let strict_hooks = enforced_isolation
+        .floor
+        .as_ref()
+        .is_some_and(|f| f.require_strict_hooks);
+    let gated_tool_patterns: &[String] = enforced_isolation
+        .floor
+        .as_ref()
+        .map(|f| f.gated_tool_patterns.as_slice())
+        .unwrap_or(&[]);
     // Decided once, here, so the build is checked for the flags it is given.
-    let hook = claude_hook::for_launch(&source.provider);
+    let hook = claude_hook::for_launch_strict(&source.provider, strict_hooks)
+        .map_err(|message| WorkbenchError::new("isolation_error", message))?;
     let options = terminal_command::LaunchOptions {
         notify: crate::tool_config::session_alerts().configure_agents,
         setting_sources: sources.as_deref(),
         model: recorded.as_ref(),
         hook: hook.binary(),
+        strict_hooks,
+        gated_tool_patterns,
     };
     terminal_command::check(
         &program,
@@ -391,13 +405,14 @@ fn start<R: tauri::Runtime>(
             launch: options,
         },
     )?;
-    let isolation_policy = crate::isolation::effective::effective_isolation_policy()
+    let enforced_isolation = crate::isolation::effective::effective_isolation_policy_with_floor()
         .map_err(|message| WorkbenchError::new("isolation_error", message))?;
-    let (args, isolation) = terminal_command::apply_isolation_posture(
+    let (args, isolation) = terminal_command::apply_isolation_posture_with_floor(
         Some(&source.provider),
         Some(&source.permission_mode),
         std::path::Path::new(&source.cwd),
-        &isolation_policy,
+        &enforced_isolation.policy,
+        enforced_isolation.floor.as_ref(),
         Some(args),
     )
     .map_err(|message| WorkbenchError::new("isolation_error", message))?;

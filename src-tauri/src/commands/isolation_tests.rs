@@ -421,6 +421,7 @@ fn enforce_floor_verifies_ed25519_key_id_and_trust_levels() {
         mandatory_deny_read: vec!["~/.ssh".into()],
         allowed_domains_cap: vec!["api.anthropic.com".into()],
         allow_break_glass_devcontainer: false,
+        ..Default::default()
     };
     let mut bundle = SignedEnterpriseFloorBundle {
         org_id: "acme-corp".into(),
