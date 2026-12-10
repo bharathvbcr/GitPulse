@@ -9,10 +9,13 @@ vi.mock("../ipc/invoke", () => ({ invoke }));
 import {
   diffTurnCheckpoint,
   filterTurnCheckpoints,
+  forkTurnCheckpoint,
   formatOmissionSummary,
   formatRelativeTurnTime,
+  getTurnCheckpointSettings,
   listTurnCheckpoints,
   restoreTurnCheckpoint,
+  setTurnCheckpointSettings,
   totalOmittedFiles,
   type Omissions,
   type TurnCheckpointSummary,
@@ -77,6 +80,38 @@ describe("turnCheckpoints IPC wrappers", () => {
           worktreePath: "/tmp/wt",
           checkpointRef: "refs/gitpulse/turns/key/001",
           force: true,
+        },
+      ],
+    ]);
+  });
+
+  it("calls settings and fork commands with exact parameter names", async () => {
+    invoke.mockClear();
+    await getTurnCheckpointSettings();
+    await setTurnCheckpointSettings({ enabled: true });
+    await forkTurnCheckpoint("/tmp/repo", "refs/gitpulse/turns/key/001", "turn/exp");
+    await forkTurnCheckpoint("/tmp/repo", "refs/gitpulse/turns/key/001", "turn/exp-wt", {
+      worktreePath: "/tmp/repo-exp",
+    });
+    expect(invoke.mock.calls).toEqual([
+      ["cmd_turn_checkpoint_settings"],
+      ["cmd_set_turn_checkpoint_settings", { settings: { enabled: true } }],
+      [
+        "cmd_fork_turn_checkpoint",
+        {
+          repoPath: "/tmp/repo",
+          checkpointRef: "refs/gitpulse/turns/key/001",
+          branchName: "turn/exp",
+          worktreePath: null,
+        },
+      ],
+      [
+        "cmd_fork_turn_checkpoint",
+        {
+          repoPath: "/tmp/repo",
+          checkpointRef: "refs/gitpulse/turns/key/001",
+          branchName: "turn/exp-wt",
+          worktreePath: "/tmp/repo-exp",
         },
       ],
     ]);

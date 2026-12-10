@@ -353,6 +353,87 @@ pub async fn cmd_restore_turn_checkpoint(
     .await
 }
 
+/// Reads the persisted `turn_checkpoints` settings from `tools.json` (defaults
+/// to `enabled: false` so capture remains opt-in).
+#[tauri::command(async)]
+pub async fn cmd_turn_checkpoint_settings(
+) -> Result<crate::tool_config::TurnCheckpointSettings, IpcError> {
+    off_thread(|| Ok(crate::tool_config::turn_checkpoint_settings())).await
+}
+
+/// Persists `turn_checkpoints` settings to `tools.json` and returns the stored
+/// value.
+#[tauri::command(async)]
+pub async fn cmd_set_turn_checkpoint_settings(
+    settings: crate::tool_config::TurnCheckpointSettings,
+) -> Result<crate::tool_config::TurnCheckpointSettings, IpcError> {
+    off_thread(move || {
+        crate::tool_config::set_turn_checkpoint_settings(settings)?;
+        Ok(crate::tool_config::turn_checkpoint_settings())
+    })
+    .await
+}
+
+/// Forks a turn checkpoint commit into a new local branch or a linked worktree
+/// without mutating the active working tree.
+#[tauri::command(async)]
+pub async fn cmd_fork_turn_checkpoint(
+    repo_path: String,
+    checkpoint_ref: String,
+    branch_name: String,
+    worktree_path: Option<String>,
+) -> Result<crate::engine::turn_checkpoint::TurnCheckpointFork, IpcError> {
+    off_thread(move || {
+        let trimmed_branch = branch_name.trim().to_string();
+        let commit = crate::engine::turn_checkpoint::resolve_turn_checkpoint_for_fork(
+            std::path::Path::new(&repo_path),
+            &checkpoint_ref,
+            &trimmed_branch,
+        )
+        .map_err(CommandError::from)?;
+
+        let target_worktree = worktree_path
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+
+        if let Some(target_path) = target_worktree {
+            let argv = crate::engine::worktree::add_worktree_argv(
+                &target_path,
+                Some(&trimmed_branch),
+                Some(&commit),
+                false,
+            );
+            let _ = guard(&repo_path, &GitWriter::argv_refs(&argv))?;
+            let created_path = crate::engine::worktree::add_worktree(
+                &repo_path,
+                &target_path,
+                Some(&trimmed_branch),
+                Some(&commit),
+                false,
+            )?;
+            Ok(crate::engine::turn_checkpoint::TurnCheckpointFork {
+                checkpoint_ref,
+                commit,
+                branch_name: trimmed_branch,
+                worktree_path: Some(created_path),
+            })
+        } else {
+            let argv = GitWriter::create_branch_argv(&trimmed_branch, Some(&commit))?;
+            let _ = guard(&repo_path, &GitWriter::argv_refs(&argv))?;
+            GitWriter::create_branch(&repo_path, &trimmed_branch, Some(&commit))?;
+            Ok(crate::engine::turn_checkpoint::TurnCheckpointFork {
+                checkpoint_ref,
+                commit,
+                branch_name: trimmed_branch,
+                worktree_path: None,
+            })
+        }
+    })
+    .await
+}
+
 #[tauri::command(async)]
 pub async fn cmd_non_standard_ref_inventory(
     repo_path: String,
