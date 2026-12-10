@@ -523,6 +523,10 @@ class MaviStore {
         record.lastActivityAt = summary.last_activity_ms;
         changed = true;
       }
+      if (summary.backend && record.backend !== summary.backend) {
+        record.backend = summary.backend;
+        changed = true;
+      }
       if (summary.conversation_id && record.conversationId !== summary.conversation_id) {
         record.conversationId = summary.conversation_id;
         changed = true;

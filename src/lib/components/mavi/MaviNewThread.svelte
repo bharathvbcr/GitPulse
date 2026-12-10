@@ -267,15 +267,22 @@
     if (requestedCatalogs) return;
     requestedCatalogs = true;
     void loadAgentModels("claude").catch(() => {});
+    void loadAgentModels("codex").catch(() => {});
     void loadAgentModels("agy").catch(() => {});
   }
 
   let claudeCatalogState = $derived($agentModelCatalogs.claude);
+  let codexCatalogState = $derived($agentModelCatalogs.codex);
   let agyCatalogState = $derived($agentModelCatalogs.agy);
   let claudeCatalogModels = $derived(
     claudeCatalogState?.status === "ready"
       ? claudeCatalogState.catalog.models
       : claudeCatalogState?.previous?.models ?? [],
+  );
+  let codexCatalogModels = $derived(
+    codexCatalogState?.status === "ready"
+      ? codexCatalogState.catalog.models
+      : codexCatalogState?.previous?.models ?? [],
   );
   let agyCatalogModels = $derived(
     agyCatalogState?.status === "ready"
@@ -283,7 +290,9 @@
       : agyCatalogState?.previous?.models ?? [],
   );
   let modelsLoading = $derived(
-    claudeCatalogState?.status === "loading" || agyCatalogState?.status === "loading",
+    claudeCatalogState?.status === "loading" ||
+      codexCatalogState?.status === "loading" ||
+      agyCatalogState?.status === "loading",
   );
   let activeCatalogState = $derived(
     agent === "claude" ? claudeCatalogState : agent === "agy" ? agyCatalogState : undefined,
@@ -317,7 +326,12 @@
     activeTrigger?.kind === "@" ? filterRepoFiles(repoFiles, activeTrigger.query) : [],
   );
   let allAgentModels = $derived(
-    buildAgentModelOptions({ claude: claudeCatalogModels, agy: agyCatalogModels, backends: maviStore.backends }),
+    buildAgentModelOptions({
+      claude: claudeCatalogModels,
+      codex: codexCatalogModels,
+      agy: agyCatalogModels,
+      backends: maviStore.backends,
+    }),
   );
   let matchedAgentModels = $derived(
     activeTrigger?.kind === "&" ? filterAgentModels(allAgentModels, activeTrigger.query) : [],

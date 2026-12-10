@@ -23,11 +23,21 @@ export interface SlashCommandItem {
   readonly requiresStartPage?: boolean;
 }
 
+/** Agent kinds the composer can hand off to; ACP launchers are `acp:<launcherId>`. */
+export type ComposerAgentKind = MaviDefaultAgent;
+
+export interface AcpLauncherOption {
+  readonly id: string;
+  readonly label: string;
+  readonly binary?: string;
+}
+
 export interface AgentModelOption {
   readonly id: string;
   readonly agent: MaviDefaultAgent;
   readonly agentLabel: string;
   readonly model: string | null;
+  readonly launcherId?: string | null;
   readonly label: string;
   readonly detail: string;
   readonly isAgentDefault?: boolean;
@@ -375,11 +385,12 @@ export function filterRepoFiles(
 
 /**
  * Builds the combined agent and model list for `&` completion from Claude Code,
- * Codex, configured ACP backends, and Antigravity's loaded catalog.
+ * Codex, configured ACP backends and launchers, and Antigravity's loaded catalog.
  */
 export function buildAgentModelOptions(catalogs: {
   claude?: readonly { id: string; label: string | null }[];
   codex?: readonly { id: string; label: string | null }[];
+  acpLaunchers?: readonly AcpLauncherOption[];
   agy?: readonly { id: string; label: string | null }[];
   backends?: readonly MaviBackendCapabilities[];
 }): AgentModelOption[] {
@@ -404,8 +415,10 @@ export function buildAgentModelOptions(catalogs: {
     },
   ];
 
+  const seenAcp = new Set<string>();
   for (const backend of catalogs.backends ?? []) {
     if (backend.backend !== "acp" || !backend.launcher_id) continue;
+    seenAcp.add(backend.launcher_id);
     const agent = `acp:${backend.launcher_id}` as MaviDefaultAgent;
     options.push({
       id: agent,
@@ -414,6 +427,25 @@ export function buildAgentModelOptions(catalogs: {
       model: null,
       label: backend.label,
       detail: `Use ${backend.label} (ACP)`,
+      isAgentDefault: true,
+    });
+  }
+
+  for (const launcher of catalogs.acpLaunchers ?? []) {
+    const id = launcher.id.trim();
+    if (!id || seenAcp.has(id)) continue;
+    seenAcp.add(id);
+    const label = launcher.label.trim() || id;
+    const binary = launcher.binary?.trim();
+    const agent = `acp:${id}` as MaviDefaultAgent;
+    options.push({
+      id: agent,
+      agent,
+      agentLabel: label,
+      launcherId: id,
+      model: null,
+      label,
+      detail: binary ? `ACP · ${binary}` : "ACP launcher",
       isAgentDefault: true,
     });
   }

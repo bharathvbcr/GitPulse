@@ -15,6 +15,7 @@
  * - `result.total_cost_usd` is cumulative; a turn's cost is the difference.
  * - Unknown line types are skipped, never an error.
  */
+import { parsePatch } from "./changes";
 import { MAVI_MODES } from "./client";
 import type {
   AssistantItem,
@@ -313,16 +314,42 @@ function onStreamEvent(state: ThreadState, line: Json, s: Scratch): void {
       break;
     }
     case "content_block_delta": {
-      const id = stream.blocks.get(num(event.index) ?? -1);
+      const index = num(event.index) ?? 0;
       const delta = obj(event.delta);
-      if (!id || !delta) break;
+      if (!delta) break;
+      const id = stream.blocks.get(index);
       if (delta.type === "text_delta") {
-        const item = find(state, "assistant", id);
-        if (item && !item.final) item.text += str(delta.text) ?? "";
+        if (parent) break;
+        let item = id ? find(state, "assistant", id) : undefined;
+        if (!item || item.final) {
+          if (id) {
+            const prevThinking = find(state, "thinking", id);
+            if (prevThinking) prevThinking.streaming = false;
+          }
+          const messageId = stream.messageId ?? (stream.messageId = `m${uid(state)}`);
+          const newId = `${messageId}:${index}:${uid(state)}`;
+          item = { kind: "assistant", id: newId, turn: state.turn, messageId, text: "", streaming: true, final: false };
+          push(state, item);
+          stream.blocks.set(index, newId);
+        }
+        item.text += str(delta.text) ?? "";
       } else if (delta.type === "thinking_delta") {
-        const item = find(state, "thinking", id);
-        if (item && !item.final) item.text += str(delta.thinking) ?? "";
+        if (parent) break;
+        let item = id ? find(state, "thinking", id) : undefined;
+        if (!item || item.final) {
+          if (id) {
+            const prevAssistant = find(state, "assistant", id);
+            if (prevAssistant) prevAssistant.streaming = false;
+          }
+          const messageId = stream.messageId ?? (stream.messageId = `m${uid(state)}`);
+          const newId = `${messageId}:${index}:${uid(state)}`;
+          item = { kind: "thinking", id: newId, turn: state.turn, messageId, text: "", streaming: true, final: false };
+          push(state, item);
+          stream.blocks.set(index, newId);
+        }
+        item.text += str(delta.thinking) ?? "";
       } else if (delta.type === "input_json_delta") {
+        if (!id) break;
         const tool = toolById(state, id);
         if (tool && Object.keys(tool.input).length === 0) tool.partialInput += str(delta.partial_json) ?? "";
       }
@@ -343,11 +370,13 @@ function onStreamEvent(state: ThreadState, line: Json, s: Scratch): void {
   }
 }
 
-function onAssistant(state: ThreadState, line: Json): void {
+function onAssistant(state: ThreadState, line: Json, s: Scratch): void {
   const message = obj(line.message);
   if (!message) return;
-  const messageId = str(message.id) ?? `m${uid(state)}`;
   const parent = str(line.parent_tool_use_id);
+  const explicitId = str(message.id);
+  const stream = streamOf(s, parent);
+  const messageId = explicitId ?? stream.messageId ?? `m${uid(state)}`;
   for (const raw of arr(message.content)) {
     const block = obj(raw);
     if (!block) continue;
@@ -469,8 +498,10 @@ function onResult(state: ThreadState, line: Json, s: Scratch): void {
       if (item.approval?.state === "open") item.approval.state = "void";
     } else if (item.kind === "assistant" || item.kind === "thinking") {
       item.streaming = false;
+      item.final = true;
     }
   }
+  s.streams.clear();
   const end: TurnEndItem = {
     kind: "turn_end",
     id: `end:${state.turn}:${uid(state)}`,
@@ -620,6 +651,34 @@ function onMavi(state: ThreadState, line: Json): void {
         if (item.kind === "tool" && item.approval?.state === "open") item.approval.state = "void";
       }
       break;
+    case "mavi_codex_diff": {
+      const diff = str(line.diff) ?? "";
+      const files = arr(line.files).filter((f): f is string => typeof f === "string" && f.length > 0);
+      const parsed = diff ? parsePatch(diff) : { hunks: [], binary: false };
+      const matchEdit = (predicate: (tool: ToolItem) => boolean): ToolItem | undefined => {
+        for (let i = state.items.length - 1; i >= 0; i--) {
+          const item = state.items[i]!;
+          if (item.turn < state.turn) break;
+          if (item.kind === "tool" && item.name === "Edit" && predicate(item)) return item;
+        }
+        return undefined;
+      };
+      const fileSet = new Set(files);
+      const hasMatchingPath = (tool: ToolItem) => {
+        const fp = str(tool.input.file_path);
+        return !!fp && (fileSet.size === 0 || fileSet.has(fp));
+      };
+      const tool =
+        matchEdit((t) => t.status === "running" && hasMatchingPath(t)) ??
+        matchEdit((t) => !t.patch && hasMatchingPath(t)) ??
+        matchEdit((t) => t.status === "running");
+      if (tool) {
+        if (parsed.hunks.length > 0) tool.patch = parsed.hunks;
+        if (tool.status === "running") tool.status = "ok";
+        if (tool.approval?.state === "open") tool.approval.state = "void";
+      }
+      break;
+    }
     case "mavi_turn_files":
       state.turnFiles[num(line.turn) === null ? state.turn : num(line.turn)! + scratchOf(state).turnBase] = {
         available: line.available === true,
@@ -767,7 +826,7 @@ export function applyLine(state: ThreadState, line: string, seq = 0, at: number 
     case "stream_event":
       return onStreamEvent(state, json, s);
     case "assistant":
-      return onAssistant(state, json);
+      return onAssistant(state, json, s);
     case "user":
       return onUser(state, json);
     case "control_request":

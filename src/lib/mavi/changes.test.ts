@@ -26,6 +26,28 @@ describe("parsePatch", () => {
     ]);
     expect(parsePatch("Binary files a/x.png and b/x.png differ")).toEqual({ hunks: [], binary: true });
   });
+
+  it("resets hunk collection across diff --git file boundaries", () => {
+    const patch = [
+      "diff --git a/a.ts b/a.ts",
+      "--- a/a.ts",
+      "+++ b/a.ts",
+      "@@ -1,1 +1,1 @@",
+      "-oldA",
+      "+newA",
+      "diff --git a/b.ts b/b.ts",
+      "--- a/b.ts",
+      "+++ b/b.ts",
+      "@@ -5,1 +5,1 @@",
+      "-oldB",
+      "+newB",
+    ].join("\n");
+    const { hunks } = parsePatch(patch);
+    expect(hunks).toEqual([
+      { oldStart: 1, oldLines: 1, newStart: 1, newLines: 1, lines: ["-oldA", "+newA"] },
+      { oldStart: 5, oldLines: 1, newStart: 5, newLines: 1, lines: ["-oldB", "+newB"] },
+    ]);
+  });
 });
 
 describe("describeCode", () => {

@@ -160,20 +160,27 @@
   );
 
   let claudeCatalogState = $derived($agentModelCatalogs.claude);
+  let codexCatalogState = $derived($agentModelCatalogs.codex);
   let agyCatalogState = $derived($agentModelCatalogs.agy);
   let modelsLoading = $derived(
-    claudeCatalogState?.status === "loading" || agyCatalogState?.status === "loading",
+    claudeCatalogState?.status === "loading" ||
+      codexCatalogState?.status === "loading" ||
+      agyCatalogState?.status === "loading",
   );
   let agentModelOptions = $derived.by(() => {
     const claudeModels =
       claudeCatalogState?.status === "ready"
         ? claudeCatalogState.catalog.models
         : claudeCatalogState?.previous?.models;
+    const codexModels =
+      codexCatalogState?.status === "ready"
+        ? codexCatalogState.catalog.models
+        : codexCatalogState?.previous?.models;
     const agyModels =
       agyCatalogState?.status === "ready"
         ? agyCatalogState.catalog.models
         : agyCatalogState?.previous?.models;
-    return buildAgentModelOptions({ claude: claudeModels, agy: agyModels, backends: maviStore.backends });
+    return buildAgentModelOptions({ claude: claudeModels, codex: codexModels, agy: agyModels, backends: maviStore.backends });
   });
 
   let slashCommands = $derived(
@@ -237,6 +244,7 @@
     if (activeTrigger?.kind === "&" && !modelsRequested) {
       modelsRequested = true;
       void loadAgentModels("claude");
+      void loadAgentModels("codex");
       void loadAgentModels("agy");
     }
   });

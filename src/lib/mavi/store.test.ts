@@ -24,6 +24,7 @@ const host = vi.hoisted(() => {
     sent: [] as { id: string; text: string; attachments?: readonly MaviAttachmentInput[] }[],
     sendError: null as Error | null,
     modes: new Map<string, string>(),
+    backends: new Map<string, string>(),
     setModes: [] as { id: string; mode: string; acknowledged: boolean }[],
     setModeError: null as Error | null,
   };
@@ -42,17 +43,23 @@ vi.mock("./client", () => ({
   },
   maviClient: {
     list: vi.fn(async () => host.live),
-    start: vi.fn(async (request: { repoPath?: string; host?: string; dir?: string; mode: string; resume?: string }) => {
+    start: vi.fn(async (request: { repoPath?: string; host?: string; dir?: string; mode: string; resume?: string; backend?: string }) => {
       host.started.push(request);
       host.nextId += 1;
       const id = `s${host.nextId}`;
       host.modes.set(id, request.mode);
+      if (request.backend) host.backends.set(id, request.backend);
       const target = request.repoPath ? { kind: "local", root: request.repoPath } : { kind: "ssh", host: request.host, dir: request.dir };
-      return summary(id, { target, mode: request.mode, conversation_id: request.resume ?? null });
+      return summary(id, {
+        backend: request.backend ?? "claude",
+        target,
+        mode: request.mode,
+        conversation_id: request.resume ?? null,
+      });
     }),
     events: vi.fn(async (id: string) => ({
       entries: host.replays.get(id)?.entries ?? [],
-      summary: summary(id, { mode: host.modes.get(id) ?? "ask" }),
+      summary: summary(id, { mode: host.modes.get(id) ?? "ask", backend: host.backends.get(id) ?? "claude" }),
     })),
     send: vi.fn(async (id: string, text: string, attachments?: readonly MaviAttachmentInput[]) => {
       if (host.sendError) throw host.sendError;
@@ -1101,5 +1108,56 @@ describe("maviStore rAF batching, LRU eviction, and summary cleanup", () => {
     const restarted = await freshStore();
     expect(restarted.record("k-dead")?.sessionId).toBeNull();
     expect(restarted.summaries["dead-session"]).toBeUndefined();
+  });
+
+  it("forwards backend and launcherId on create and resume, and preserves them across reloads", async () => {
+    const store = await freshStore();
+    const codexKey = await store.create({
+      target: local,
+      backend: "codex",
+      mode: "ask",
+      firstMessage: "run codex",
+    });
+    expect(host.started.at(-1)).toMatchObject({
+      repoPath: "/repo",
+      backend: "codex",
+      mode: "ask",
+    });
+    expect(store.record(codexKey)?.backend).toBe("codex");
+    // Host reports an opaque non-UUID Codex thread id
+    host.status!(summary("s1", { backend: "codex", conversation_id: "thr_codex_42", phase: "ended", exit_ok: true }));
+
+    const acpKey = await store.create({
+      target: local,
+      backend: "acp",
+      launcherId: "opencode",
+      mode: "edit",
+      firstMessage: "run acp",
+    });
+    expect(host.started.at(-1)).toMatchObject({
+      repoPath: "/repo",
+      backend: "acp",
+      launcherId: "opencode",
+      mode: "edit",
+    });
+    expect(store.record(acpKey)).toMatchObject({ backend: "acp", launcherId: "opencode" });
+    host.status!(summary("s2", { backend: "acp", conversation_id: "acp-sess-7", phase: "ended", exit_ok: true }));
+
+    // Reload store from storage and resume both threads
+    const reloaded = await freshStore();
+    expect(reloaded.record(codexKey)).toMatchObject({ backend: "codex", conversationId: "thr_codex_42" });
+    expect(reloaded.record(acpKey)).toMatchObject({
+      backend: "acp",
+      launcherId: "opencode",
+      conversationId: "acp-sess-7",
+    });
+
+    await reloaded.resume(acpKey);
+    expect(host.started.at(-1)).toMatchObject({
+      repoPath: "/repo",
+      backend: "acp",
+      launcherId: "opencode",
+      resume: "acp-sess-7",
+    });
   });
 });

@@ -587,3 +587,150 @@ describe("rate_limit_event and recovery lifecycle", () => {
     });
   });
 });
+
+describe("Codex and ACP bare streaming deltas", () => {
+  it("auto-opens implicit thinking and assistant blocks on bare deltas and finalizes them on result", () => {
+    const state = emptyThread();
+    applyLine(state, JSON.stringify({ type: "mavi_user", text: "explain", turn: 1 }));
+    // Bare thinking_delta without message_start, content_block_start, or event.index
+    applyLine(
+      state,
+      JSON.stringify({
+        type: "stream_event",
+        event: { type: "content_block_delta", delta: { type: "thinking_delta", thinking: "Step 1. " } },
+      }),
+    );
+    applyLine(
+      state,
+      JSON.stringify({
+        type: "stream_event",
+        event: { type: "content_block_delta", delta: { type: "thinking_delta", thinking: "Step 2." } },
+      }),
+    );
+    // Transition to bare text_delta at default index 0
+    applyLine(
+      state,
+      JSON.stringify({
+        type: "stream_event",
+        event: { type: "content_block_delta", delta: { type: "text_delta", text: "Hello " } },
+      }),
+    );
+    applyLine(
+      state,
+      JSON.stringify({
+        type: "stream_event",
+        event: { type: "content_block_delta", delta: { type: "text_delta", text: "world!" } },
+      }),
+    );
+
+    const thinking = state.items.filter((i) => i.kind === "thinking");
+    const assistants = state.items.filter((i) => i.kind === "assistant");
+    expect(thinking).toHaveLength(1);
+    expect(thinking[0]).toMatchObject({ text: "Step 1. Step 2.", streaming: false, final: false });
+    expect(assistants).toHaveLength(1);
+    expect(assistants[0]).toMatchObject({ text: "Hello world!", streaming: true, final: false });
+
+    // ACP ends turn with result (without a separate assistant message)
+    applyLine(state, JSON.stringify({ type: "result", subtype: "success", is_error: false }));
+    expect(thinking[0]).toMatchObject({ text: "Step 1. Step 2.", streaming: false, final: true });
+    expect(assistants[0]).toMatchObject({ text: "Hello world!", streaming: false, final: true });
+
+    // Next turn bare deltas open a fresh assistant item instead of appending to turn 1
+    applyLine(state, JSON.stringify({ type: "mavi_user", text: "next", turn: 2 }));
+    applyLine(
+      state,
+      JSON.stringify({
+        type: "stream_event",
+        event: { type: "content_block_delta", delta: { type: "text_delta", text: "Turn two." } },
+      }),
+    );
+    const allAssistants = state.items.filter((i) => i.kind === "assistant");
+    expect(allAssistants).toHaveLength(2);
+    expect(allAssistants[1]).toMatchObject({ turn: 2, text: "Turn two.", streaming: true, final: false });
+  });
+
+  it("finalizes an implicit streaming block in-place when Codex emits assistant without message.id", () => {
+    const state = emptyThread();
+    applyLine(state, JSON.stringify({ type: "mavi_user", text: "hi", turn: 1 }));
+    applyLine(
+      state,
+      JSON.stringify({
+        type: "stream_event",
+        event: { type: "content_block_delta", delta: { type: "text_delta", text: "Hi there" } },
+      }),
+    );
+    applyLine(
+      state,
+      JSON.stringify({
+        type: "assistant",
+        message: { role: "assistant", content: [{ type: "text", text: "Hi there!" }] },
+      }),
+    );
+    const assistants = state.items.filter((i) => i.kind === "assistant");
+    expect(assistants).toHaveLength(1);
+    expect(assistants[0]).toMatchObject({ text: "Hi there!", streaming: false, final: true });
+  });
+});
+
+describe("mavi_codex_diff synthetic lines", () => {
+  it("parses unified diff hunks onto the matching Edit tool and marks it ok before result", () => {
+    const state = emptyThread();
+    applyLine(state, JSON.stringify({ type: "mavi_user", text: "fix it", turn: 1 }));
+    applyLine(
+      state,
+      JSON.stringify({
+        type: "assistant",
+        message: {
+          role: "assistant",
+          content: [
+            {
+              type: "tool_use",
+              id: "fc_1",
+              name: "Edit",
+              input: { file_path: "/repo/src/app.ts", files: ["/repo/src/app.ts"] },
+            },
+          ],
+        },
+      }),
+    );
+    const diff = [
+      "diff --git a/src/app.ts b/src/app.ts",
+      "--- a/src/app.ts",
+      "+++ b/src/app.ts",
+      "@@ -10,2 +10,3 @@ export function run() {",
+      " const a = 1;",
+      "-const b = 2;",
+      "+const b = 3;",
+      "+const c = 4;",
+    ].join("\n");
+    applyLine(
+      state,
+      JSON.stringify({ type: "mavi_codex_diff", files: ["/repo/src/app.ts"], diff }),
+    );
+    applyLine(state, JSON.stringify({ type: "result", subtype: "success", is_error: false }));
+
+    const edit = tools(state).find((t) => t.id === "fc_1")!;
+    expect(edit.status).toBe("ok");
+    expect(edit.patch).toEqual([
+      {
+        oldStart: 10,
+        oldLines: 2,
+        newStart: 10,
+        newLines: 3,
+        lines: [" const a = 1;", "-const b = 2;", "+const b = 3;", "+const c = 4;"],
+      },
+    ]);
+
+    const changes = collectChanges(state, "/repo", { kind: "turn", turn: 1 });
+    expect(changes).toHaveLength(1);
+    expect(changes[0]).toMatchObject({
+      path: "src/app.ts",
+      attributed: true,
+      latestState: "applied",
+      added: 2,
+      removed: 1,
+    });
+    expect(changes[0]!.edits[0]!.fromInput).toBe(false);
+    expect(allTurnTotals(state, "/repo").get(1)).toEqual({ files: 1, added: 2, removed: 1 });
+  });
+});
