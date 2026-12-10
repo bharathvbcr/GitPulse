@@ -279,18 +279,9 @@ describe("Health components fill the pane and share one link affordance", () => 
 describe("HealthPanel — verdict first, identifiers truncated", () => {
   const panel = readFileSync(join(here, "..", "HealthPanel.svelte"), "utf8");
 
-  it("puts the verdict ahead of the GitHub freshness line once a report is loaded", () => {
-    // The freshness disclosure used to open the scroll in every state. With a
-    // report it now follows the verdict card; before one exists it still leads.
-    // The branches are gated on `shownReport` (the report of the repository
-    // open now), not on `report`; see its comment in HealthPanel.svelte.
-    const lead = panel.indexOf("{#if !shownReport}\n      {@render githubFreshness()}");
-    const verdict = panel.indexOf("<HealthSummaryCard");
-    const after = panel.indexOf("{@render githubFreshness()}", verdict);
-    expect(lead).toBeGreaterThan(-1);
-    expect(verdict).toBeGreaterThan(lead);
-    expect(after).toBeGreaterThan(verdict);
-    expect(panel.match(/\{@render githubFreshness\(\)\}/g)).toHaveLength(2);
+  it("passes the GitHub freshness disclosure into Dependabot's GithubAlertsSection instead of a standalone bar", () => {
+    expect(panel).toContain("freshness={githubFreshness}");
+    expect(panel).not.toContain("{@render githubFreshness()}");
   });
 
   it("prints every severity chip through one case helper", () => {

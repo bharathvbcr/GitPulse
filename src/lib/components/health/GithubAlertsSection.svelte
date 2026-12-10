@@ -67,6 +67,7 @@
     expanded = $bindable(false),
     columns,
     row,
+    freshness,
   }: {
     id: string;
     report: AlertsReport | null;
@@ -78,6 +79,7 @@
     expanded?: boolean;
     columns: readonly { label: string; width?: string; hideLabel?: boolean }[];
     row: import("svelte").Snippet;
+    freshness?: import("svelte").Snippet;
   } = $props();
 
   const spec = $derived(healthSection(id));
@@ -102,6 +104,7 @@
 {/snippet}
 
 <HealthSection {id} count={empty ? null : count} {tone}>
+  {@render freshness?.()}
   {#if !report}
     <!-- Not checked is not "none": the notice is the unknown tone, drawn
          dashed, so it cannot be mistaken for a clean result. -->

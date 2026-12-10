@@ -369,6 +369,8 @@
 
           // ---- The permission wall became a disclosure ----------------------
           const disclosure = root.querySelector("[data-health-github-freshness]");
+          check("the freshness disclosure lives inside the Dependabot section", () =>
+            !!disclosure && section("dependabot").contains(disclosure));
           check("the permission note is collapsed by default", () => !disclosure.open);
           // The defect was column height, so height is what is measured — not
           // whether a node exists. Four lines of prose at this type size is
@@ -399,10 +401,14 @@
           // ---- Coding-agent prompt bar --------------------------------------
           // Controls only. Run is not clicked: this page mounts HealthPanel
           // without the terminal dock, so a launch would wait out its timeout.
-          check("the agent prompt bar renders below the header, not inside it", () => {
+          check("the agent prompt bar renders inside the header toolbar", () => {
             const bar = agentBar();
-            return !!bar && !header().contains(bar)
-              && bar.getBoundingClientRect().top >= header().getBoundingClientRect().bottom - 1;
+            const toolbar = header()?.querySelector("[data-page-header-toolbar]");
+            return !!bar && !!toolbar && toolbar.contains(bar) && header().contains(bar);
+          });
+          check("Fix with Manvi is the only primary button in the top chrome", () => {
+            const primaries = [...header().querySelectorAll('button[data-variant="primary"]')];
+            return primaries.length === 1 && has(primaries[0], "Fix with Manvi");
           });
           check("the agent select offers every coding agent", () =>
             [...agentBar().querySelector('select[aria-label="Health coding agent"]').options]
