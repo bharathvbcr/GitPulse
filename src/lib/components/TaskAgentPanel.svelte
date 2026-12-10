@@ -71,6 +71,7 @@
   import { mergeLoadedPage } from "../workbench/pageMerge";
   import { canAct, slotHeldNote } from "../workbench/attemptActions";
   import { readEventLoopDelay } from "../runtime/loadCadence";
+  import { createAdaptiveTimer } from "../runtime/adaptiveTimer";
   import { bindForegroundChanges, readBackgroundDocument } from "../runtime/foreground";
   import type { OpenTabRef } from "../workbench/openMembership";
 
@@ -272,16 +273,12 @@
   $effect(() => {
     // Ticks only while there is a working attempt to describe and the page
     // is in front; a hidden sheet or a background window costs nothing.
-    // Reads `anyLive`, never `live`: `start()` writes `now`, `now` rebuilds `live`, and an effect
+    // Reads `anyLive`, never `live`: setting `now` rebuilds `live`, and an effect
     // that depended on `live` would run again for every tick it wrote, for as long as the clock
     // moved between two runs (always, on a slow host) until Svelte gave up with effect_update_depth_exceeded.
     if (!active || !anyLive) return;
-    let interval: ReturnType<typeof setInterval> | null = null;
-    const start = () => { if (!interval && !readBackgroundDocument()) { now = Date.now(); interval = setInterval(() => { now = Date.now(); }, 1000); } };
-    const stop = () => { if (interval) clearInterval(interval); interval = null; };
-    start();
-    const unbind = bindForegroundChanges(document, typeof window === "undefined" ? null : window, () => { if (readBackgroundDocument()) stop(); else start(); });
-    return () => { unbind(); stop(); };
+    now = Date.now();
+    return createAdaptiveTimer(() => { now = Date.now(); }, 1_000);
   });
 
   function schedule() {

@@ -14,9 +14,7 @@ import { describe, expect, it } from "vitest";
  * The only bare callers allowed are ones that guard themselves with
  * `readBackgroundDocument`, listed here with the reason.
  */
-const SELF_GUARDED: ReadonlyMap<string, string> = new Map([
-  ["lib/components/TaskAgentPanel.svelte", "starts and stops its own interval from bindForegroundChanges"],
-]);
+const SELF_GUARDED: ReadonlyMap<string, string> = new Map([]);
 
 const SRC = fileURLToPath(new URL("../../", import.meta.url));
 

@@ -1,4 +1,6 @@
+import { listen } from "@tauri-apps/api/event";
 import { invoke } from "../ipc/invoke";
+import { isTauri } from "../platform";
 import { clean } from "./sessionActivity";
 
 /** A peer message waiting to wake one hosted `agy` tab (`desktop::peer_wake::PeerWake`). */
@@ -83,4 +85,67 @@ export async function fetchPeerInboxPending(
 /** Stores the pill's Auto-wake choice on the tab's peer record. Resolves the stored value. */
 export async function persistPeerAutoWake(repoPath: string, sessionId: string, enabled: boolean): Promise<boolean> {
   return invoke<boolean>("cmd_peer_set_auto_wake", { repoPath, sessionId, enabled });
+}
+
+interface PeerInboxSubscriber {
+  fn: (wake: PeerWake) => void;
+}
+
+const peerInboxSubscribers = new Set<PeerInboxSubscriber>();
+let peerInboxUnlisten: (() => void) | null = null;
+let peerInboxGeneration = 0;
+
+/**
+ * Subscribes to `gitpulse-peer-inbox` Tauri events through a single ref-counted
+ * listener. Parses each event payload once and fans out to active subscribers.
+ *
+ * Returns an idempotent disposer. If all subscribers leave before `listen()`
+ * resolves, the late-resolving unlisten handle is invoked immediately.
+ */
+export function subscribePeerInbox(listener: (wake: PeerWake) => void): () => void {
+  if (!isTauri()) return () => {};
+
+  const entry: PeerInboxSubscriber = { fn: listener };
+  const wasEmpty = peerInboxSubscribers.size === 0;
+  peerInboxSubscribers.add(entry);
+
+  if (wasEmpty) {
+    const gen = ++peerInboxGeneration;
+    void listen("gitpulse-peer-inbox", (event) => {
+      if (gen !== peerInboxGeneration) return;
+      const wake = parsePeerWake(event.payload);
+      if (!wake) return;
+      for (const sub of [...peerInboxSubscribers]) {
+        if (!peerInboxSubscribers.has(sub)) continue;
+        try {
+          sub.fn(wake);
+        } catch {
+          // Isolate per-subscriber failures so sibling tabs still receive wakes.
+        }
+      }
+    })
+      .then((stop) => {
+        if (gen !== peerInboxGeneration || peerInboxSubscribers.size === 0) {
+          stop();
+        } else {
+          peerInboxUnlisten = stop;
+        }
+      })
+      .catch(() => {});
+  }
+
+  let active = true;
+  return () => {
+    if (!active) return;
+    active = false;
+    peerInboxSubscribers.delete(entry);
+    if (peerInboxSubscribers.size === 0) {
+      peerInboxGeneration += 1;
+      if (peerInboxUnlisten) {
+        const stop = peerInboxUnlisten;
+        peerInboxUnlisten = null;
+        stop();
+      }
+    }
+  };
 }
