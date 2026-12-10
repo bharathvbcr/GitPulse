@@ -6,7 +6,7 @@
  * arbitrarily large multi-file patches in linear time.
  */
 
-import type { UnifiedDiffLine, UnifiedPatchFile } from "./unifiedPatch";
+import type { ExpandedUnifiedDiffHunk, UnifiedDiffLine, UnifiedPatchFile } from "./unifiedPatch";
 import type { ReviewComment, ReviewCommentSide } from "./reviewComments";
 import type { PullRequestReviewThread } from "../github/types";
 
@@ -80,6 +80,14 @@ export type PatchDisplayRow =
       key: string;
       fileKey: string;
       header: string;
+      filePath: string;
+      hunkIdx: number;
+      /** Whether this hunk's header offers context-expansion controls. */
+      expandable: boolean;
+      /** Lines still available above (0 = none); see `expandUnifiedPatchFile`. */
+      canExpandAbove: number;
+      canExpandBelow: boolean;
+      canExpandBelowCount: number | null;
     }
   | {
       kind: "diff-line";
@@ -142,6 +150,8 @@ export interface FlattenPatchRowsOptions {
   threadsForLine?: (filePath: string, line: UnifiedDiffLine) => readonly PullRequestReviewThread[];
   /** Anchored GitHub review thread count per file, added to the header badge. */
   threadCountForFile?: (filePath: string) => number;
+  /** Render hunk-header context-expansion controls (needs a `loadFileLines` source). */
+  contextExpansion?: boolean;
 }
 
 /**
@@ -163,6 +173,7 @@ export function flattenPatchDisplayRows(options: FlattenPatchRowsOptions): Patch
     lineChunkSize = LINE_CHUNK_SIZE,
     threadsForLine,
     threadCountForFile,
+    contextExpansion = false,
   } = options;
 
   const rows: PatchDisplayRow[] = [];
@@ -266,11 +277,18 @@ export function flattenPatchDisplayRows(options: FlattenPatchRowsOptions): Patch
       const priorLines = hunk.startLineOffset;
       if (priorLines >= limit) break;
 
+      const bounds = hunk as Partial<ExpandedUnifiedDiffHunk>;
       rows.push({
         kind: "hunk-header",
         key: `hh:${key}:${hunkIdx}`,
         fileKey: key,
         header: hunk.header,
+        filePath: file.path,
+        hunkIdx,
+        expandable: contextExpansion && file.status !== "deleted" && !file.binary,
+        canExpandAbove: bounds.canExpandAbove ?? 0,
+        canExpandBelow: bounds.canExpandBelow ?? false,
+        canExpandBelowCount: bounds.canExpandBelowCount ?? null,
       });
 
       const maxInHunk = Math.min(hunk.lines.length, limit - priorLines);

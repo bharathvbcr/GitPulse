@@ -115,4 +115,34 @@ describe("UnifiedPatchView", () => {
     expect(body).toContain("Load more files");
     expect(body).toContain("3,000 files");
   });
+
+  it("renders hunk expand controls when loadFileLines is provided and hides them when truncated", () => {
+    const patch = [
+      "diff --git a/src/demo.ts b/src/demo.ts",
+      "--- a/src/demo.ts",
+      "+++ b/src/demo.ts",
+      "@@ -10,2 +10,2 @@ function demo()",
+      " line10",
+      "+line11",
+    ].join("\n");
+    const loader = async () => null;
+
+    const withoutLoader = render(UnifiedPatchView, { props: { patch } });
+    expect(withoutLoader.body).not.toContain('data-testid="unified-expand-above"');
+    expect(withoutLoader.body).not.toContain('data-testid="unified-expand-below"');
+
+    const enabled = render(UnifiedPatchView, {
+      props: { patch, loadFileLines: loader },
+    });
+    expect(enabled.body).toContain('data-testid="unified-expand-above"');
+    expect(enabled.body).toContain("↑ +9");
+    expect(enabled.body).toContain('data-testid="unified-expand-below"');
+    expect(enabled.body).toContain("↓ +20");
+
+    const truncatedView = render(UnifiedPatchView, {
+      props: { patch, truncated: true, loadFileLines: loader },
+    });
+    expect(truncatedView.body).not.toContain('data-testid="unified-expand-above"');
+    expect(truncatedView.body).not.toContain('data-testid="unified-expand-below"');
+  });
 });

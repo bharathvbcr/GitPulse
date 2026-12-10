@@ -147,13 +147,47 @@
         const actualAbove = fileLines ? Math.min(reqAbove, gapAbove, gapOld) : 0;
         const remainingAbove = isDeletedFile || !activePath || firstOld <= 1 ? 0 : Math.max(0, gapAbove - actualAbove);
 
-        const reqBelow = !hasNextHunkInFile ? (expandedBelow.get(key) ?? 0) : 0;
-        const maxBelow = fileLines && lastNew > 0 ? Math.max(0, fileLines.length - lastNew) : 0;
-        const actualBelow = !hasNextHunkInFile && fileLines ? Math.min(reqBelow, maxBelow) : 0;
-        const canExpandBelowCount =
-          !hasNextHunkInFile && fileLines ? Math.max(0, maxBelow - actualBelow) : null;
+        let gapToNext = 0;
+        let nextFirstOld = 0;
+        if (hasNextHunkInFile) {
+          const nextNums = parseHunkHeaderNumbers(baseLines[hunkEnd].content);
+          let nextFirstBody: AnnotatedDiffLine | undefined;
+          for (let j = hunkEnd + 1; j < baseLines.length; j += 1) {
+            const candidate = baseLines[j];
+            if (
+              (candidate.type === "meta" && candidate.content.startsWith("diff --git ")) ||
+              (candidate.type === "hdr" && candidate.content.startsWith("@@"))
+            ) {
+              break;
+            }
+            if (candidate.type !== "meta") {
+              nextFirstBody = candidate;
+              break;
+            }
+          }
+          const nextFirstNew = nextFirstBody?.newNo ?? nextNums.new_start;
+          nextFirstOld = nextFirstBody?.oldNo ?? nextNums.old_start;
+          gapToNext = lastNew > 0 && nextFirstNew > 0 ? Math.max(0, nextFirstNew - lastNew - 1) : 0;
+        }
+
+        const reqBelow = expandedBelow.get(key) ?? 0;
+        const maxBelow = hasNextHunkInFile
+          ? (fileLines && lastNew > 0
+              ? Math.min(gapToNext, Math.max(0, fileLines.length - lastNew))
+              : gapToNext)
+          : (fileLines && lastNew > 0 ? Math.max(0, fileLines.length - lastNew) : 0);
+        const actualBelow = fileLines && lastNew > 0 ? Math.min(reqBelow, maxBelow) : 0;
+        const nextKey = `${activePath}\u0000${hunkIdxInFile + 1}`;
+        const nextReqAbove = hasNextHunkInFile ? (expandedAbove.get(nextKey) ?? 0) : 0;
+        const nextGapOld = nextFirstOld > 0 ? nextFirstOld - 1 : 0;
+        const nextActualAbove =
+          hasNextHunkInFile && fileLines
+            ? Math.min(nextReqAbove, Math.max(0, gapToNext - actualBelow), nextGapOld)
+            : 0;
+        const canExpandBelowCount = hasNextHunkInFile
+          ? (lastNew > 0 ? Math.max(0, maxBelow - actualBelow - nextActualAbove) : 0)
+          : (fileLines ? Math.max(0, maxBelow - actualBelow) : null);
         const canExpandBelow =
-          !hasNextHunkInFile &&
           !isDeletedFile &&
           activePath.length > 0 &&
           lastNew > 0 &&
@@ -686,6 +720,10 @@
 
   $effect(() => {
     void allLines;
+    void isStaged;
+    void currentCommitId;
+    void $repoStore.selectionKind;
+    void $repoStore.selectedFilePath;
     untrack(() => {
       if (fileContextCache.size > 0) fileContextCache = new Map();
       if (expandedAbove.size > 0) expandedAbove = new Map();
@@ -1273,7 +1311,7 @@
   }
 
   let canExpandContext = $derived(
-    Boolean($currentRepoPath && !truncatedSource && !(isWorkingTreeFile && isStaged)),
+    Boolean($currentRepoPath && !truncatedSource),
   );
 
   async function expandHunkContext(meta: HunkExpansionMeta, direction: "above" | "below"): Promise<void> {
@@ -1283,10 +1321,16 @@
     expandingHunkKey = meta.key;
     try {
       if (!fileContextCache.has(meta.filePath)) {
+        const rangeTarget =
+          $repoStore.selectionKind === "range" && $repoStore.selectedFilePath
+            ? ($repoStore.selectedFilePath.split("...")[1] || null)
+            : null;
+        const targetCommitId = rangeTarget ?? (currentCommitId || null);
         const raw = await invoke<string>("cmd_get_file_content", {
           repoPath,
           filePath: meta.filePath,
-          commitId: currentCommitId || null,
+          commitId: targetCommitId,
+          fromIndex: !targetCommitId && isWorkingTreeFile && isStaged,
         });
         const split = raw.split(/\r?\n/);
         if (split.length > 0 && split[split.length - 1] === "") split.pop();

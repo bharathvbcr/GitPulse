@@ -1,7 +1,9 @@
 <script lang="ts">
   import { ChevronDown, ChevronRight, FileDiff, Filter, MessageSquarePlus, Trash2 } from "@lucide/svelte";
   import {
+    expandUnifiedPatchFile,
     splitUnifiedPatch,
+    UNIFIED_CONTEXT_EXPAND_STEP,
     type UnifiedFileStatus,
     type UnifiedPatchFile,
   } from "../diff/unifiedPatch";
@@ -43,6 +45,7 @@
     loadingMoreFiles?: boolean;
     onLoadMoreFiles?: () => void;
     maxFilesNotice?: string | null;
+    loadFileLines?: (filePath: string) => Promise<readonly string[] | null>;
   }
 
   let {
@@ -69,6 +72,7 @@
     loadingMoreFiles = false,
     onLoadMoreFiles,
     maxFilesNotice = null,
+    loadFileLines,
   }: Props = $props();
 
   let draftAnchor = $state<DraftCommentAnchor | null>(null);
@@ -215,12 +219,72 @@
       expandedMap = initial;
       lineLimits = {};
       fileFilter = "";
+      resetContextExpansion();
+      draftAnchor = null;
     } else if (structuredFiles.length === 0) {
       expandedMap = {};
       lineLimits = {};
       fileFilter = "";
+      resetContextExpansion();
     }
   });
+
+  let fileLinesCache = $state<Map<string, readonly string[]>>(new Map());
+  let expandedAboveByFile = $state<Map<string, Map<number, number>>>(new Map());
+  let expandedBelowByFile = $state<Map<string, Map<number, number>>>(new Map());
+  let expandingKey = $state<string | null>(null);
+  /** Bumped whenever the diff resets, so an in-flight context load is discarded. */
+  let expandGeneration = 0;
+
+  const EMPTY_EXPAND_MAP: ReadonlyMap<number, number> = new Map();
+  const canExpandContext = $derived(Boolean(loadFileLines && !truncated));
+
+  function resetContextExpansion() {
+    fileLinesCache = new Map();
+    expandedAboveByFile = new Map();
+    expandedBelowByFile = new Map();
+    expandingKey = null;
+    expandGeneration += 1;
+  }
+
+  async function expandHunk(
+    fileKey: string,
+    filePath: string,
+    hunkIdx: number,
+    direction: "above" | "below",
+  ): Promise<void> {
+    if (!canExpandContext || !loadFileLines || !filePath) return;
+    const opKey = `${fileKey}:${hunkIdx}`;
+    if (expandingKey === opKey) return;
+    const generation = expandGeneration;
+    expandingKey = opKey;
+    try {
+      if (!fileLinesCache.has(filePath)) {
+        const loaded = await loadFileLines(filePath);
+        if (generation !== expandGeneration || !loaded) return;
+        const nextCache = new Map(fileLinesCache);
+        nextCache.set(filePath, loaded);
+        fileLinesCache = nextCache;
+      }
+      if (generation !== expandGeneration) return;
+      if (direction === "above") {
+        const nextOuter = new Map(expandedAboveByFile);
+        const nextInner = new Map(nextOuter.get(fileKey) ?? []);
+        nextInner.set(hunkIdx, (nextInner.get(hunkIdx) ?? 0) + UNIFIED_CONTEXT_EXPAND_STEP);
+        nextOuter.set(fileKey, nextInner);
+        expandedAboveByFile = nextOuter;
+      } else {
+        const nextOuter = new Map(expandedBelowByFile);
+        const nextInner = new Map(nextOuter.get(fileKey) ?? []);
+        nextInner.set(hunkIdx, (nextInner.get(hunkIdx) ?? 0) + UNIFIED_CONTEXT_EXPAND_STEP);
+        nextOuter.set(fileKey, nextInner);
+        expandedBelowByFile = nextOuter;
+      }
+      draftAnchor = null;
+    } finally {
+      if (expandingKey === opKey) expandingKey = null;
+    }
+  }
 
   function isExpanded(key: string): boolean {
     if (key in expandedMap) return expandedMap[key];
@@ -263,9 +327,23 @@
     }
   }
 
+  /** Visible files with any requested hunk context spliced in. */
+  const contextFiles = $derived.by(() => {
+    if (!canExpandContext) return indexedFiles;
+    return indexedFiles.map(({ file, key }) => ({
+      key,
+      file: expandUnifiedPatchFile(
+        file,
+        fileLinesCache.get(file.path),
+        expandedAboveByFile.get(key) ?? EMPTY_EXPAND_MAP,
+        expandedBelowByFile.get(key) ?? EMPTY_EXPAND_MAP,
+      ),
+    }));
+  });
+
   const displayRows = $derived(
     flattenPatchDisplayRows({
-      indexedFiles,
+      indexedFiles: contextFiles,
       isExpanded,
       lineLimits,
       commentIndexes,
@@ -278,6 +356,7 @@
       lineChunkSize: LINE_CHUNK_SIZE,
       threadsForLine: threadsForDiffLine,
       threadCountForFile,
+      contextExpansion: canExpandContext,
     }),
   );
 
@@ -525,8 +604,40 @@
               {/if}
             </div>
           {:else if item.kind === "hunk-header"}
-            <div class="bg-accent/5 text-textMuted px-2.5 py-0.5 font-mono text-micro leading-[18px] select-none">
-              {item.header}
+            <div class="flex items-center gap-2 bg-accent/5 text-textMuted px-2.5 py-0.5 font-mono text-micro leading-[18px] select-none">
+              <span class="truncate">{item.header}</span>
+              {#if item.expandable}
+                {#if item.canExpandAbove > 0}
+                  <button
+                    type="button"
+                    class="gp-btn shrink-0 px-1.5! font-sans text-micro"
+                    data-size="sm"
+                    data-variant="ghost"
+                    data-testid="unified-expand-above"
+                    disabled={expandingKey === `${item.fileKey}:${item.hunkIdx}`}
+                    aria-label="Expand context above hunk"
+                    title={`Expand ${Math.min(UNIFIED_CONTEXT_EXPAND_STEP, item.canExpandAbove)} context lines above`}
+                    onclick={() => void expandHunk(item.fileKey, item.filePath, item.hunkIdx, "above")}
+                  >
+                    ↑ +{Math.min(UNIFIED_CONTEXT_EXPAND_STEP, item.canExpandAbove)}
+                  </button>
+                {/if}
+                {#if item.canExpandBelow}
+                  <button
+                    type="button"
+                    class="gp-btn shrink-0 px-1.5! font-sans text-micro"
+                    data-size="sm"
+                    data-variant="ghost"
+                    data-testid="unified-expand-below"
+                    disabled={expandingKey === `${item.fileKey}:${item.hunkIdx}`}
+                    aria-label="Expand context below hunk"
+                    title="Expand context lines below"
+                    onclick={() => void expandHunk(item.fileKey, item.filePath, item.hunkIdx, "below")}
+                  >
+                    ↓ +{item.canExpandBelowCount !== null ? Math.min(UNIFIED_CONTEXT_EXPAND_STEP, item.canExpandBelowCount) : UNIFIED_CONTEXT_EXPAND_STEP}
+                  </button>
+                {/if}
+              {/if}
             </div>
           {:else if item.kind === "diff-line"}
             {@const line = item.line}

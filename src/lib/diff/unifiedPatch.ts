@@ -467,5 +467,217 @@ export function unifiedPatchFileFromPrEntry(entry: PrFileEntryLike): UnifiedPatc
   return {
     ...base,
     patchLoaded: !hasLineChanges,
+
+export const UNIFIED_CONTEXT_EXPAND_STEP = 20;
+
+export interface ExpandedUnifiedDiffHunk extends UnifiedDiffHunk {
+  canExpandAbove: number;
+  canExpandBelow: boolean;
+  canExpandBelowCount: number | null;
+}
+
+export interface ExpandedUnifiedPatchFile extends UnifiedPatchFile {
+  hunks: ExpandedUnifiedDiffHunk[];
+}
+
+const HUNK_FULL_RE = /^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@(.*)$/;
+
+function parseHunkHeaderCounts(hunk: UnifiedDiffHunk): {
+  oldStart: number;
+  oldLines: number;
+  newStart: number;
+  newLines: number;
+  suffix: string;
+} {
+  const match = HUNK_FULL_RE.exec(hunk.header);
+  if (!match) {
+    let oldLines = 0;
+    let newLines = 0;
+    for (const line of hunk.lines) {
+      if (line.kind === "ctx") {
+        oldLines += 1;
+        newLines += 1;
+      } else if (line.kind === "del") {
+        oldLines += 1;
+      } else if (line.kind === "add") {
+        newLines += 1;
+      }
+    }
+    return {
+      oldStart: hunk.oldStart,
+      oldLines,
+      newStart: hunk.newStart,
+      newLines,
+      suffix: "",
+    };
+  }
+  return {
+    oldStart: Number.parseInt(match[1], 10),
+    oldLines: match[2] === undefined ? 1 : Number.parseInt(match[2], 10),
+    newStart: Number.parseInt(match[3], 10),
+    newLines: match[4] === undefined ? 1 : Number.parseInt(match[4], 10),
+    suffix: match[5],
+  };
+}
+
+function hunkBounds(hunk: UnifiedDiffHunk): {
+  firstOld: number;
+  firstNew: number;
+  lastOld: number;
+  lastNew: number;
+  counts: ReturnType<typeof parseHunkHeaderCounts>;
+} {
+  const counts = parseHunkHeaderCounts(hunk);
+  const firstBody = hunk.lines.find((line) => line.kind !== "meta");
+  let lastOldLine: number | null = null;
+  let lastNewLine: number | null = null;
+  for (let i = hunk.lines.length - 1; i >= 0; i -= 1) {
+    const line = hunk.lines[i];
+    if (line.kind === "meta") continue;
+    if (lastOldLine === null && line.oldLine !== null) lastOldLine = line.oldLine;
+    if (lastNewLine === null && line.newLine !== null) lastNewLine = line.newLine;
+    if (lastOldLine !== null && lastNewLine !== null) break;
+  }
+  const firstOld = firstBody?.oldLine ?? counts.oldStart;
+  const firstNew = firstBody?.newLine ?? counts.newStart;
+  const lastOld = lastOldLine ?? (counts.oldStart + Math.max(0, counts.oldLines - 1));
+  const lastNew = lastNewLine ?? (counts.newStart + Math.max(0, counts.newLines - 1));
+  return { firstOld, firstNew, lastOld, lastNew, counts };
+}
+
+/**
+ * Splices requested extra context lines from `fileLines` above and below each
+ * hunk of a parsed `UnifiedPatchFile`, clamping expansions between adjacent
+ * hunks so no line duplicates, and returns rewritten `@@` headers with
+ * remaining per-hunk expansion bounds.
+ */
+export function expandUnifiedPatchFile(
+  file: UnifiedPatchFile,
+  fileLines: readonly string[] | undefined,
+  expandedAbove: ReadonlyMap<number, number>,
+  expandedBelow: ReadonlyMap<number, number>,
+): ExpandedUnifiedPatchFile {
+  const disabled = file.binary || file.status === "deleted" || !file.path;
+  if (disabled || file.hunks.length === 0) {
+    return {
+      ...file,
+      hunks: file.hunks.map((hunk) => ({
+        ...hunk,
+        canExpandAbove: 0,
+        canExpandBelow: false,
+        canExpandBelowCount: 0,
+      })),
+    };
+  }
+
+  const bounds = file.hunks.map((hunk) => hunkBounds(hunk));
+  const expandedHunks: ExpandedUnifiedDiffHunk[] = [];
+  let prevHunkEndNew = 0;
+  // Spliced context lines shift every later hunk, so the cumulative offsets and
+  // the file total the virtualized row flattener reads are recomputed here.
+  let lineOffset = 0;
+
+  for (let idx = 0; idx < file.hunks.length; idx += 1) {
+    const hunk = file.hunks[idx];
+    const { firstOld, firstNew, lastOld, lastNew, counts } = bounds[idx];
+    const hasNext = idx + 1 < file.hunks.length;
+    const nextBounds = hasNext ? bounds[idx + 1] : null;
+
+    const minNewAbove = Math.max(1, prevHunkEndNew + 1);
+    const gapAbove = firstNew > 0 ? Math.max(0, firstNew - minNewAbove) : 0;
+    const gapOld = firstOld > 0 ? firstOld - 1 : 0;
+    const reqAbove = expandedAbove.get(idx) ?? 0;
+    const actualAbove = fileLines ? Math.min(reqAbove, gapAbove, gapOld) : 0;
+    const canExpandAbove = firstOld <= 1 ? 0 : Math.max(0, Math.min(gapAbove, gapOld) - actualAbove);
+
+    const gapToNext =
+      nextBounds && lastNew > 0 && nextBounds.firstNew > 0
+        ? Math.max(0, nextBounds.firstNew - lastNew - 1)
+        : 0;
+    const reqBelow = expandedBelow.get(idx) ?? 0;
+    const maxBelow = hasNext
+      ? (fileLines && lastNew > 0
+          ? Math.min(gapToNext, Math.max(0, fileLines.length - lastNew))
+          : gapToNext)
+      : (fileLines && lastNew > 0 ? Math.max(0, fileLines.length - lastNew) : 0);
+    const actualBelow = fileLines && lastNew > 0 ? Math.min(reqBelow, maxBelow) : 0;
+    const nextReqAbove = hasNext ? (expandedAbove.get(idx + 1) ?? 0) : 0;
+    const nextGapOld = nextBounds && nextBounds.firstOld > 0 ? nextBounds.firstOld - 1 : 0;
+    const nextActualAbove =
+      hasNext && fileLines
+        ? Math.min(nextReqAbove, Math.max(0, gapToNext - actualBelow), nextGapOld)
+        : 0;
+    const canExpandBelowCount = hasNext
+      ? (lastNew > 0 ? Math.max(0, maxBelow - actualBelow - nextActualAbove) : 0)
+      : (fileLines ? Math.max(0, maxBelow - actualBelow) : null);
+    const canExpandBelow =
+      lastNew > 0 && (canExpandBelowCount === null || canExpandBelowCount > 0);
+
+    const aboveRows: UnifiedDiffLine[] = [];
+    if (fileLines && actualAbove > 0) {
+      for (let offset = actualAbove; offset >= 1; offset -= 1) {
+        const newLine = firstNew - offset;
+        const oldLine = firstOld - offset;
+        if (newLine >= 1 && newLine - 1 < fileLines.length) {
+          aboveRows.push({
+            kind: "ctx",
+            oldLine: oldLine >= 1 ? oldLine : null,
+            newLine,
+            text: fileLines[newLine - 1],
+          });
+        }
+      }
+    }
+
+    const belowRows: UnifiedDiffLine[] = [];
+    if (fileLines && actualBelow > 0) {
+      for (let offset = 1; offset <= actualBelow; offset += 1) {
+        const newLine = lastNew + offset;
+        const oldLine = lastOld + offset;
+        if (newLine >= 1 && newLine - 1 < fileLines.length) {
+          belowRows.push({
+            kind: "ctx",
+            oldLine: oldLine >= 1 ? oldLine : null,
+            newLine,
+            text: fileLines[newLine - 1],
+          });
+        }
+      }
+    }
+
+    const addedAbove = aboveRows.length;
+    const addedBelow = belowRows.length;
+    let header = hunk.header;
+    let oldStart = hunk.oldStart;
+    let newStart = hunk.newStart;
+    if (addedAbove > 0 || addedBelow > 0) {
+      oldStart = Math.max(1, counts.oldStart - addedAbove);
+      const nextOldLines = counts.oldLines + addedAbove + addedBelow;
+      newStart = Math.max(1, counts.newStart - addedAbove);
+      const nextNewLines = counts.newLines + addedAbove + addedBelow;
+      header = `@@ -${oldStart},${nextOldLines} +${newStart},${nextNewLines} @@${counts.suffix}`;
+    }
+
+    const lines =
+      addedAbove > 0 || addedBelow > 0 ? [...aboveRows, ...hunk.lines, ...belowRows] : hunk.lines;
+    expandedHunks.push({
+      header,
+      oldStart,
+      newStart,
+      startLineOffset: lineOffset,
+      lines,
+      canExpandAbove,
+      canExpandBelow,
+      canExpandBelowCount,
+    });
+
+    prevHunkEndNew = Math.max(prevHunkEndNew, lastNew + addedBelow);
+    lineOffset += lines.length;
+  }
+
+  return {
+    ...file,
+    totalLines: lineOffset,
+    hunks: expandedHunks,
   };
 }
