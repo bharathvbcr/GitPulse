@@ -23,26 +23,25 @@ describe("ProductTour scroll edge", () => {
   it("keeps the heading on the type scale and names surfaces as proper nouns", () => {
     expect(source).toMatch(/<h1 id="product-tour-title"[^>]*class="text-lg /);
     expect(source).not.toMatch(/\btext-xl\b/);
-    expect(source).toContain(">Open Tasks</button>");
-    expect(source).toContain(">Open Settings</button>");
-    expect(source).toContain(">Open Privacy &amp; Permissions</button>");
+    expect(source).toContain("Privacy &amp; Permissions");
+    expect(source).toContain("Set up optional tools");
   });
 
-  it("covers all 9 steps with interactive chapter pills", () => {
-    expect(TOUR_STEPS).toHaveLength(9);
+  it("covers all 4 core steps with interactive chapter pills", () => {
+    expect(TOUR_STEPS).toHaveLength(4);
+    expect(TOUR_STEPS).toEqual(["welcome", "repository", "views", "ready"]);
     for (const step of TOUR_STEPS) {
       expect(TOUR_CHAPTERS[step].title.length).toBeGreaterThan(0);
     }
     expect(source).toContain("tour.goTo(index)");
     expect(source).toContain('aria-label={`Step ${index + 1} of ${TOUR_STEPS.length}: ${meta.title}`}');
     expect(source).toContain('aria-current={index === $tour.step ? "step" : undefined}');
-    expect(source).toContain("readSystemPermissions");
-    expect(source).toContain("Open System Settings");
   });
 
-  it("offers direct DevCouncil & Manvi quick install in the Agents & Tools walkthrough step", () => {
-    expect(source).toContain('data-testid="tour-tools-install"');
-    expect(source).toContain("runInstallStack");
-    expect(source).toContain("Install DevCouncil &amp; Manvi");
+  it("routes optional tool setup to SetupWizard without duplicating installer controls", () => {
+    expect(source).not.toContain('data-testid="tour-tools-install"');
+    expect(source).not.toContain("runInstallStack");
+    expect(source).not.toContain("runInstall(");
+    expect(source).toContain("onclick={leaveForTools}>Set up optional tools</button>");
   });
 });

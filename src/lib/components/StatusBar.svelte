@@ -7,6 +7,7 @@
   import { graphStore } from "../stores/graphStore";
   import CommitCadence from "./CommitCadence.svelte";
   import HarnessBadge from "./HarnessBadge.svelte";
+  import GettingStartedDrawer from "./onboarding/GettingStartedDrawer.svelte";
   import {
     GitBranch,
     RefreshCw,
@@ -186,8 +187,11 @@
   role="contentinfo"
   aria-label="Repository status bar"
 >
-  <!-- Left Segment: Branch, Ahead/Behind, Dirty & Conflicts -->
+  <!-- Left Segment: Getting started pill, Branch, Ahead/Behind, Dirty & Conflicts -->
   <div class="flex items-center gap-3 min-w-0">
+    {#if $interfaceStore.globalSurface === "repository"}
+      <GettingStartedDrawer />
+    {/if}
     <!-- Branch Pill -->
     <div
       class="inline-flex items-center gap-1.5 font-medium text-textPrimary truncate"

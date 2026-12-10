@@ -28,36 +28,6 @@ export const TOUR_CHAPTERS: Readonly<Record<TourStepId, TourChapterMeta>> = {
     title: "Find your way around",
     eyebrow: "Step 3 · Views & Lenses",
   },
-  workspace: {
-    id: "workspace",
-    shortLabel: "Workspace",
-    title: "Fleet, Agents, and the Dock",
-    eyebrow: "Step 4 · Workspace Surfaces",
-  },
-  tasks: {
-    id: "tasks",
-    shortLabel: "Tasks",
-    title: "Turn an idea into a task",
-    eyebrow: "Step 5 · Shared Task Board",
-  },
-  "agents-setup": {
-    id: "agents-setup",
-    shortLabel: "Tools",
-    title: "Connect agents and tools",
-    eyebrow: "Step 6 · Agents & Optional CLIs",
-  },
-  permissions: {
-    id: "permissions",
-    shortLabel: "Privacy",
-    title: "Access, on your terms",
-    eyebrow: "Step 7 · Privacy & Permissions",
-  },
-  tips: {
-    id: "tips",
-    shortLabel: "Tips",
-    title: "Shortcuts and power tips",
-    eyebrow: "Step 8 · Speed & Craft",
-  },
   ready: {
     id: "ready",
     shortLabel: "Ready",

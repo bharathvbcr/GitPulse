@@ -9,33 +9,33 @@ function fixture(raw: string | null = null) {
 }
 
 describe("product walkthrough lifecycle", () => {
-  it("defines the 9 walkthrough steps in chapter order", () => {
+  it("defines the 4 core walkthrough steps in chapter order", () => {
     expect(TOUR_STEPS).toEqual([
       "welcome",
       "repository",
       "views",
-      "workspace",
-      "tasks",
-      "agents-setup",
-      "permissions",
-      "tips",
       "ready",
     ]);
   });
 
-  it("opens on first launch and resumes the saved step", () => {
+  it("stays closed on first launch and resumes the saved step when opened", () => {
     const { tour, storage } = fixture();
     tour.initialize();
+    expect(get(tour).open).toBe(false);
+    expect(get(tour).status).toBe("deferred");
+    tour.open();
     expect(get(tour).open).toBe(true);
+    expect(get(tour).status).toBe("active");
     tour.next();
     const resumed = createProductTour(() => storage);
     resumed.initialize();
+    expect(get(resumed).open).toBe(true);
     expect(get(resumed).step).toBe(1);
   });
 
   it("persists Later without claiming completion and reopens at that step", () => {
     const { tour, storage } = fixture();
-    tour.initialize(); tour.next(); tour.dismiss();
+    tour.initialize(); tour.open(); tour.next(); tour.dismiss();
     const resumed = createProductTour(() => storage);
     resumed.initialize();
     expect(get(resumed).open).toBe(false);
@@ -46,7 +46,7 @@ describe("product walkthrough lifecycle", () => {
 
   it("persists manual resume so a reload keeps the active tour open", () => {
     const { tour, storage } = fixture();
-    tour.initialize(); tour.next(); tour.dismiss(); tour.open();
+    tour.initialize(); tour.open(); tour.next(); tour.dismiss(); tour.open();
     const resumed = createProductTour(() => storage);
     resumed.initialize();
     expect(get(resumed).open).toBe(true);
@@ -55,7 +55,7 @@ describe("product walkthrough lifecycle", () => {
 
   it("bounds navigation, completes only at the end, and replays from the start", () => {
     const { tour, storage } = fixture();
-    tour.initialize(); tour.back();
+    tour.initialize(); tour.open(); tour.back();
     expect(get(tour).step).toBe(0);
     expect(tour.finish()).toBe(false);
     for (let i = 0; i < 50; i++) tour.next();
@@ -71,9 +71,10 @@ describe("product walkthrough lifecycle", () => {
   it("jumps via goTo with clamping and persists the active step", () => {
     const { tour, storage, readSaved } = fixture();
     tour.initialize();
-    tour.goTo(4);
-    expect(get(tour).step).toBe(4);
-    expect(JSON.parse(readSaved() ?? "{}")).toEqual({ version: 1, step: 4, status: "active" });
+    tour.open();
+    tour.goTo(2);
+    expect(get(tour).step).toBe(2);
+    expect(JSON.parse(readSaved() ?? "{}")).toEqual({ version: 1, step: 2, status: "active" });
 
     tour.goTo(-3);
     expect(get(tour).step).toBe(0);
@@ -92,23 +93,26 @@ describe("product walkthrough lifecycle", () => {
   it("ignores goTo while the tour is closed", () => {
     const { tour } = fixture();
     tour.initialize();
-    tour.dismiss();
-    tour.goTo(3);
+    tour.goTo(2);
     expect(get(tour).open).toBe(false);
     expect(get(tour).step).toBe(0);
   });
 
-  it.each(['null', '{}', '{', '{"version":2}', '{"version":1,"step":-1,"status":"active"}', '{"version":1,"step":99,"status":"active"}', '{"version":1,"step":0.5,"status":"active"}', '{"version":1,"step":0,"status":"granted"}'])("recovers invalid data: %s", raw => {
+  it.each(['null', '{}', '{', '{"version":2}', '{"version":1,"step":-1,"status":"active"}', '{"version":1,"step":99,"status":"active"}', '{"version":1,"step":0.5,"status":"active"}', '{"version":1,"step":0,"status":"granted"}'])("recovers invalid data to deferred closed state: %s", raw => {
     const { tour } = fixture(raw);
     tour.initialize();
-    expect(get(tour).open).toBe(true);
+    expect(get(tour).open).toBe(false);
+    expect(get(tour).status).toBe("deferred");
     expect(get(tour).step).toBe(0);
   });
 
   it("reports unavailable storage and allows an explicit session-only exit", () => {
     const tour = createProductTour(() => { throw new Error("denied"); });
     tour.initialize();
+    expect(get(tour).open).toBe(false);
     expect(get(tour).error).toContain("couldn't be loaded");
+    tour.open();
+    expect(get(tour).open).toBe(true);
     expect(tour.dismiss()).toBe(false);
     expect(get(tour).open).toBe(true);
     expect(get(tour).error).toContain("couldn't be saved");
@@ -120,6 +124,7 @@ describe("product walkthrough lifecycle", () => {
     let fail = true;
     const tour = createProductTour(() => ({ getItem: () => null, setItem: () => { if (fail) throw new Error("quota"); } }));
     tour.initialize();
+    tour.open();
     for (let i = 1; i < TOUR_STEPS.length; i++) tour.next();
     expect(tour.finish()).toBe(false);
     expect(get(tour).status).toBe("active");
