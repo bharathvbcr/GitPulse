@@ -91,10 +91,10 @@ pub fn global() -> Arc<AwakeManager> {
         .clone()
 }
 
-/// Attaches the Tauri app handle, reconciles leftover `session.json` state,
-/// refreshes a stale LaunchAgent backstop if present, and starts the monitor loop.
+/// Registers lightweight in-process `AwakeManager` state (bundle ID and summary
+/// sink) during `PreWindowCritical` without touching disk, locks, or `pmset`.
 #[cfg(feature = "gui")]
-pub fn init_and_start<R: tauri::Runtime>(app: &tauri::AppHandle<R>) -> Arc<AwakeManager> {
+pub fn register_state<R: tauri::Runtime>(app: &tauri::AppHandle<R>) -> Arc<AwakeManager> {
     let manager = global();
     manager.set_own_bundle_id(app.config().identifier.clone());
 
@@ -106,6 +106,13 @@ pub fn init_and_start<R: tauri::Runtime>(app: &tauri::AppHandle<R>) -> Arc<Awake
         });
     }));
 
+    manager
+}
+
+/// Runs the blocking Keep Awake startup work (`backstop` LaunchAgent check,
+/// `session.json` reconciliation, monitor startup, and initial summary publish)
+/// during `PostWindowBackground`.
+pub fn start_background(manager: &Arc<AwakeManager>) {
     if let Err(err) = backstop::refresh_if_stale() {
         log::warn!(target: "awake", "backstop LaunchAgent refresh warning: {}", err.message());
         manager.push_warning(err.message().to_string());
@@ -114,13 +121,23 @@ pub fn init_and_start<R: tauri::Runtime>(app: &tauri::AppHandle<R>) -> Arc<Awake
     manager.reconcile_on_startup();
     manager.ensure_monitor_started();
     manager.publish_summary();
+}
+
+/// Attaches the Tauri app handle, reconciles leftover `session.json` state,
+/// refreshes a stale LaunchAgent backstop if present, and starts the monitor loop.
+#[cfg(feature = "gui")]
+pub fn init_and_start<R: tauri::Runtime>(app: &tauri::AppHandle<R>) -> Arc<AwakeManager> {
+    let manager = register_state(app);
+    start_background(&manager);
     manager
 }
 
 /// Whether an active Keep Awake session or persisted dirty journal requires
 /// cleanup before the app may quit.
 pub fn needs_quit_cleanup() -> bool {
-    is_session_active() || global().has_persisted_dirty_state()
+    let manager = global();
+    manager.wait_for_startup_ready();
+    is_session_active() || manager.has_persisted_dirty_state()
 }
 
 /// Ends any active Keep Awake session before app quit proceeds.
@@ -227,6 +244,7 @@ pub struct AwakeManager {
     wake_cvar: Condvar,
     shutdown_flag: AtomicBool,
     audio_reconnect_pending: AtomicBool,
+    startup_barrier: Mutex<Option<crate::desktop::startup::ReadinessBarrier>>,
 }
 
 impl AwakeManager {
@@ -237,6 +255,34 @@ impl AwakeManager {
             wake_cvar: Condvar::new(),
             shutdown_flag: AtomicBool::new(false),
             audio_reconnect_pending: AtomicBool::new(false),
+            startup_barrier: Mutex::new(None),
+        }
+    }
+
+    /// Attaches the `PostWindowBackground` startup readiness barrier so early
+    /// commands and quit handlers wait for startup reconciliation before acting.
+    pub fn set_startup_barrier(&self, barrier: crate::desktop::startup::ReadinessBarrier) {
+        *self
+            .startup_barrier
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = Some(barrier);
+    }
+
+    /// Waits (bounded) for the background startup task to complete if one was
+    /// registered. Once completed, this returns immediately via an atomic load.
+    pub fn wait_for_startup_ready(&self) {
+        let barrier = self
+            .startup_barrier
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone();
+        if let Some(barrier) = barrier {
+            if !barrier.wait_timeout(Duration::from_secs(5)) {
+                log::warn!(
+                    target: "awake",
+                    "timed out waiting for Keep Awake background startup barrier"
+                );
+            }
         }
     }
 
@@ -309,10 +355,22 @@ impl AwakeManager {
         }
     }
 
-    /// Reconciles leftover `session.json` state from a crash/reboot and probes foreign sleep overrides.
+    /// Reconciles leftover `session.json` state from a crash/reboot.
+    ///
+    /// Fast path: when no `session.json` exists on disk, skips the blocking
+    /// recovery `flock` and avoids spawning `/usr/bin/pmset` subprocess probes.
     pub fn reconcile_on_startup(&self) {
         let config_dir = { self.lock_inner().config_dir.clone() };
         let dir = awake_dir(&config_dir);
+        let session_path = dir.join("session.json");
+        if matches!(
+            std::fs::symlink_metadata(&session_path),
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound
+        ) {
+            SESSION_ACTIVE.store(false, Ordering::Release);
+            return;
+        }
+
         let lock = match RecoveryLockHandle::acquire_blocking(&config_dir) {
             Ok(lock) => lock,
             Err(err) => {
@@ -327,18 +385,8 @@ impl AwakeManager {
 
         match load_state(&dir) {
             Ok(None) => {
-                let foreign = sleep_guard
-                    .probe_status()
-                    .ok()
-                    .is_some_and(|live| is_foreign_sleep_disabled(live, None));
                 drop(lock);
                 SESSION_ACTIVE.store(false, Ordering::Release);
-                if foreign {
-                    self.push_warning(
-                        "SleepDisabled is already set to 1 outside Waylode; Waylode will not overwrite foreign sleep configuration."
-                            .to_string(),
-                    );
-                }
             }
             Ok(Some(mut sess)) => {
                 let mut warnings = Vec::new();
@@ -443,6 +491,7 @@ impl AwakeManager {
     }
 
     pub fn status(&self) -> Result<AwakeSnapshot, String> {
+        self.wait_for_startup_ready();
         let config_dir = { self.lock_inner().config_dir.clone() };
         let sample = sample_host(&config_dir);
         let lid_reading = read_current_lid();
@@ -488,6 +537,7 @@ impl AwakeManager {
         auto_agents: Option<bool>,
         screen_awake: Option<bool>,
     ) -> Result<AwakeSnapshot, String> {
+        self.wait_for_startup_ready();
         if !cfg!(target_os = "macos") {
             return Err("Lid-closed Keep Awake is only supported on macOS.".into());
         }
@@ -826,6 +876,7 @@ impl AwakeManager {
     }
 
     pub fn end(&self, reason: EndReason) -> EndOutcome {
+        self.wait_for_startup_ready();
         let (config_dir, sess_opt, was_dimmed) = {
             let mut inner = self.lock_inner();
             let sess = inner.session.take();
@@ -2659,5 +2710,40 @@ mod tests {
                 Some(EndOutcome::Restored)
             );
         }
+    }
+
+    #[test]
+    fn reconcile_on_startup_idle_fast_path_skips_lock_and_probes() {
+        let dir = tempfile::tempdir().unwrap();
+        let mgr = AwakeManager::new(dir.path().to_path_buf());
+        mgr.reconcile_on_startup();
+        assert!(!is_session_active());
+        assert!(mgr.lock_inner().last_error.is_none());
+        // No session.json existed, so the awake directory / lock file should not be created.
+        assert!(!awake_dir(dir.path()).exists());
+    }
+
+    #[test]
+    fn startup_barrier_blocks_early_calls_until_released() {
+        let dir = tempfile::tempdir().unwrap();
+        let mgr = Arc::new(AwakeManager::new(dir.path().to_path_buf()));
+        let barrier = crate::desktop::startup::ReadinessBarrier::new_pending();
+        mgr.set_startup_barrier(barrier.clone());
+
+        let released = Arc::new(AtomicBool::new(false));
+        let released_bg = Arc::clone(&released);
+        let barrier_bg = barrier.clone();
+        let releaser = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(25));
+            released_bg.store(true, Ordering::SeqCst);
+            barrier_bg.mark_ready();
+        });
+
+        mgr.wait_for_startup_ready();
+        assert!(
+            released.load(Ordering::SeqCst),
+            "wait_for_startup_ready returned before barrier was marked ready"
+        );
+        releaser.join().unwrap();
     }
 }
