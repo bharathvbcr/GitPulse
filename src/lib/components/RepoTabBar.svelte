@@ -646,6 +646,7 @@
   // near the window's right edge, so a start-aligned 320px menu would spill
   // off it.
   const recentsPlacement = $derived({
+    active: recentsOpen,
     anchor: { kind: "element" as const, element: recentsTriggerEl, gap: 6, align: "end" as const },
     estimate: { width: 320, height: 320 },
     inset: 8,
@@ -1180,6 +1181,7 @@
   });
 
   const overflowPlacement = $derived({
+    active: overflowOpen && overflowUnits.length > 0,
     anchor: { kind: "element" as const, element: overflowTriggerEl, gap: 6, align: "end" as const },
     estimate: { width: 256, height: 200 },
     inset: 8,
@@ -1918,20 +1920,21 @@
       >
         <ChevronDown size={13} />
       </button>
-      {#if recentsOpen}
-        <div
-          bind:this={recentsEl}
-          use:portal={"body"}
-          use:popover={recentsPlacement} out:popoverExit
-          data-recents-menu
-          id="recent-repositories-menu"
-          role="menu"
-          aria-label="Clone or open a recent repository"
-          tabindex="-1"
-          onkeydown={handlePopupKeydown}
-          class="fixed w-80 max-w-[calc(100vw-1rem)] gp-menu gp-pop flex flex-col max-h-[min(28rem,calc(100vh-7.5rem))] shadow-float"
-          style="z-index: {LAYERS.MENU}"
-        >
+      <div
+        bind:this={recentsEl}
+        use:portal={"body"}
+        use:popover={recentsPlacement} out:popoverExit
+        data-recents-menu
+        id="recent-repositories-menu"
+        role="menu"
+        aria-label="Clone or open a recent repository"
+        tabindex="-1"
+        hidden={!recentsOpen}
+        onkeydown={handlePopupKeydown}
+        class="fixed w-80 max-w-[calc(100vw-1rem)] gp-menu gp-pop flex flex-col max-h-[min(28rem,calc(100vh-7.5rem))] shadow-float"
+        style="z-index: {LAYERS.MENU}"
+      >
+        {#if recentsOpen}
           {#if onClone}
             <button
               type="button"
@@ -1989,8 +1992,8 @@
           {#if unusedRecents.length === 0 && $repoStore.recentRepos.length > 0}
             <div class="px-3 py-1.5 text-micro text-textMuted shrink-0">All recents are already open</div>
           {/if}
-        </div>
-      {/if}
+        {/if}
+      </div>
     </div>
 
     <!-- Workspace-wide actions live here rather than in a view: they act on
@@ -2078,7 +2081,7 @@
   </div>
 {/if}
 
-{#if overflowOpen && overflowUnits.length > 0}
+{#if overflowUnits.length > 0}
   <div
     bind:this={overflowEl}
     use:portal={"body"}
@@ -2088,13 +2091,15 @@
     role="menu"
     aria-label="Repositories scrolled out of view"
     tabindex="-1"
+    hidden={!overflowOpen}
     onkeydown={handlePopupKeydown}
     in:popupEnter
     out:popoverExit
     class="fixed w-64 max-w-[calc(100vw-1rem)] gp-menu flex flex-col max-h-[min(24rem,calc(100vh-7.5rem))] shadow-float text-meta text-textPrimary"
     style="z-index: {LAYERS.MENU}"
   >
-    <div class="overflow-y-auto min-h-0 flex-1 overscroll-contain">
+    {#if overflowOpen}
+      <div class="overflow-y-auto min-h-0 flex-1 overscroll-contain">
       {#each overflowUnits as unit (unit.key)}
         <button
           type="button"
@@ -2131,7 +2136,8 @@
           {/if}
         </button>
       {/each}
-    </div>
+      </div>
+    {/if}
   </div>
 {/if}
 

@@ -229,8 +229,9 @@
       {/if}
     </button>
   </div>
-  {#if menuOpen && Menu}
+  {#if Menu}
     <Menu
+      open={menuOpen}
       {pillEl}
       {terminalPill}
       focusSearchOnMount={focusSearchOnOpen}
@@ -245,5 +246,7 @@
       onBuildQueue={(queue) => { buildQueue = queue; }}
       onLaunchingChange={(busy) => { menuLaunching = busy; }}
     />
+  {:else}
+    <div id="terminal-pill-menu" hidden></div>
   {/if}
 {/if}

@@ -348,8 +348,8 @@
     Policy activity
   </button>
 
-  {#if open}
-    <div id="policy-activity-body" class="mt-2 space-y-4 text-xs text-textPrimary">
+  <div id="policy-activity-body" class="mt-2 space-y-4 text-xs text-textPrimary" hidden={!open}>
+    {#if open}
       <!-- Policy dry-run simulator & 1-click scoped capability grant -->
       <section class="gp-card p-4 space-y-3" data-testid="policy-simulator-card">
         <div class="flex items-center justify-between gap-2 flex-wrap">
@@ -658,8 +658,8 @@
           </div>
         {/if}
       </section>
-    </div>
-  {/if}
+    {/if}
+  </div>
 </section>
 
 {#if grantModalOpen}

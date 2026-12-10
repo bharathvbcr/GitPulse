@@ -566,6 +566,42 @@ describe("restoreFocusTo", () => {
   });
 });
 
+describe("popover active gating for hidden mounted panels", () => {
+  it("attaches zero window listeners and skips placement while active is false", () => {
+    const win = fakeWindow();
+    const node = fakeNode();
+    const handle = popover(node, {
+      active: false,
+      anchor: { kind: "point", x: 100, y: 120 },
+      dismiss: { pointer: "pointerdown", contextmenu: true, scroll: true, resize: true, escape: "capture" },
+    });
+    expect(win.listeners).toEqual([]);
+    expect(node.style).toEqual({});
+    handle.destroy();
+  });
+
+  it("attaches listeners and places when active flips true, and tears them down when active flips false", () => {
+    const win = fakeWindow();
+    const node = fakeNode();
+    const opts = (active: boolean): PopoverOptions => ({
+      active,
+      anchor: { kind: "point", x: 100, y: 120 },
+      dismiss: { pointer: "pointerdown", scroll: true, resize: true, escape: "bubble" },
+    });
+    const handle = popover(node, opts(false));
+    expect(win.listeners).toEqual([]);
+
+    handle.update(opts(true));
+    expect(win.shape()).toEqual(["keydown", "pointerdown:capture", "resize", "scroll:capture"]);
+    expect(node.style.left).toBe("100px");
+    expect(node.style.top).toBe("120px");
+
+    handle.update(opts(false));
+    expect(win.listeners).toEqual([]);
+    handle.destroy();
+  });
+});
+
 describe("popover outside a browser", () => {
   it("is inert under SSR instead of throwing", () => {
     vi.stubGlobal("window", undefined);

@@ -627,7 +627,7 @@ const assistBody = () => editor()?.querySelector('[data-testid="task-assist-body
 const assistToggle = () => editor()?.querySelector('[data-testid="task-assist-toggle"]');
 const onScreen = el => Boolean(el) && el.getClientRects().length > 0;
 const repoPopup = () => document.querySelector("[data-task-repo-popup]");
-const addRepoMenu = () => document.querySelector("[data-add-repo-popup]");
+const addRepoMenu = () => document.querySelector("[data-add-repo-popup]:not([hidden])");
 const addRepoTrigger = () => root.querySelector("[data-add-repo] button");
 const workspaceTab = name => [...root.querySelectorAll('nav[aria-label="Task scopes"] button')].find(el => el.textContent.trim().startsWith(name));
 const fitsViewport = (el, pad = 1) => {
@@ -1577,7 +1577,7 @@ if (params.has("check")) {
     await change(search, "ready task"); await settle(400);
     check("a worded search offers Relevance and Board order", button("Relevance")?.getAttribute("aria-pressed") === "true" && Boolean(button("Board order")));
     search.focus(); await change(search, "label:us"); await settle(100);
-    const completions = () => document.querySelector('[role="listbox"][aria-label="Search completions"]');
+    const completions = () => document.querySelector('[role="listbox"][aria-label="Search completions"]:not([hidden])');
     check("the search box completes filter values from the loaded tasks", (completions()?.textContent ?? "").includes("label:usability"));
     search.dispatchEvent(new KeyboardEvent("keydown", { key: "ArrowDown", bubbles: true })); await settle();
     search.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", bubbles: true })); await settle(400);
@@ -4438,7 +4438,7 @@ if (params.has("check")) {
     // ---- Suggest next, the severity filter, key e, scope labels, the sheet's controls
     {
       let step = "start";
-      const scopesNav = () => root.querySelector('nav[aria-label="Task scopes"]');
+      const scopesNav = () => { const el = root.querySelector('nav[aria-label="Task scopes"]'); return el && !el.closest("[hidden]") ? el : null; };
       const toAll = async () => { button("All", scopesNav()).click(); await settle(300); };
       const same = (a, b) => JSON.stringify(a) === JSON.stringify(b);
       const toRepo = async id => { root.querySelector(`[data-repository-row="${id}"] button`).click(); await settle(300); };
@@ -4685,7 +4685,7 @@ if (params.has("check")) {
         step = "repository sort";
         {
           const sortTrigger = () => scopesNav()?.querySelector('[data-testid="task-repo-sort-trigger"]');
-          const sortMenu = () => document.querySelector('[data-testid="task-repo-sort-menu"]');
+          const sortMenu = () => document.querySelector('[data-testid="task-repo-sort-menu"]:not([hidden])');
           const sortOption = key => document.querySelector(`[data-testid="task-repo-sort-${key}"]`);
           const rowIds = () => [...(scopesNav()?.querySelectorAll("[data-repository-row]") ?? [])].map(el => el.dataset.repositoryRow);
           const openSortMenu = async () => {

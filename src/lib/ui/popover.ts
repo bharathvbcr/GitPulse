@@ -150,6 +150,13 @@ export interface PopoverOptions {
    * conditional items changed under a background refresh.
    */
   revision?: unknown;
+  /**
+   * Whether the popover is currently open. Defaults to `true` for panels
+   * mounted inside `{#if open}`. Permanently mounted panels that hide with
+   * `hidden={!open}` pass `active: open` so zero window listeners, rAF
+   * placements, or ResizeObserver callbacks run while hidden.
+   */
+  active?: boolean;
 }
 
 type ListenerKind = "pointer" | "contextmenu" | "scroll" | "resize" | "escape";
@@ -260,7 +267,10 @@ export function popover(node: HTMLElement, options: PopoverOptions = {}) {
     fire("escape");
   };
 
+  const isActive = () => config.active !== false;
+
   const place = () => {
+    if (!isActive()) return;
     const anchor = config.anchor;
     if (!anchor) return;
     const inset = config.inset ?? 0;
@@ -310,6 +320,7 @@ export function popover(node: HTMLElement, options: PopoverOptions = {}) {
   };
 
   const wanted = (): Partial<Record<ListenerKind, Registration>> => {
+    if (!isActive()) return {};
     const dismiss = config.dismiss ?? {};
     const pointer = dismiss.pointer ?? "pointerdown";
     const escape = dismiss.escape ?? "none";
@@ -361,8 +372,14 @@ export function popover(node: HTMLElement, options: PopoverOptions = {}) {
   // and live-updating popovers can also change box size between ticks. Observe
   // the panel's layout box so upward/clamped placement re-anchors after layout.
   let rafId = 0;
+  const cancelScheduledPlace = () => {
+    if (rafId && typeof window.cancelAnimationFrame === "function") {
+      window.cancelAnimationFrame(rafId);
+      rafId = 0;
+    }
+  };
   const schedulePlace = () => {
-    if (rafId || typeof window.requestAnimationFrame !== "function") return;
+    if (!isActive() || rafId || typeof window.requestAnimationFrame !== "function") return;
     rafId = window.requestAnimationFrame(() => {
       rafId = 0;
       place();
@@ -371,9 +388,22 @@ export function popover(node: HTMLElement, options: PopoverOptions = {}) {
   let prevW = node.offsetWidth;
   let prevH = node.offsetHeight;
   let resizeObserver: ResizeObserver | null = null;
+  let observing = false;
+  const syncObserver = () => {
+    if (!resizeObserver) return;
+    if (isActive() && !observing) {
+      prevW = node.offsetWidth;
+      prevH = node.offsetHeight;
+      resizeObserver.observe(node);
+      observing = true;
+    } else if (!isActive() && observing) {
+      resizeObserver.unobserve(node);
+      observing = false;
+    }
+  };
   if (typeof ResizeObserver !== "undefined") {
     resizeObserver = new ResizeObserver(() => {
-      if (!config.anchor) return;
+      if (!isActive() || !config.anchor) return;
       const nextW = node.offsetWidth;
       const nextH = node.offsetHeight;
       if (nextW === prevW && nextH === prevH) return;
@@ -381,23 +411,26 @@ export function popover(node: HTMLElement, options: PopoverOptions = {}) {
       prevH = nextH;
       place();
     });
-    resizeObserver.observe(node);
+    syncObserver();
   }
 
   return {
     update(next: PopoverOptions) {
       config = next;
       syncListeners();
+      syncObserver();
+      if (!isActive()) {
+        cancelScheduledPlace();
+        return;
+      }
       place();
       schedulePlace();
     },
     destroy() {
-      if (rafId && typeof window.cancelAnimationFrame === "function") {
-        window.cancelAnimationFrame(rafId);
-        rafId = 0;
-      }
+      cancelScheduledPlace();
       resizeObserver?.disconnect();
       resizeObserver = null;
+      observing = false;
       for (const remove of active.values()) remove();
       active.clear();
     },
