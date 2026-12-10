@@ -3,6 +3,9 @@
  * entry, each with its own thread, header controls that only make sense with
  * more than one pane, and the pending shared context beside its composer.
  */
+import { readFileSync } from "node:fs";
+import { dirname, join } from "node:path";
+import { fileURLToPath } from "node:url";
 import { describe, expect, it, beforeEach } from "vitest";
 import { render } from "svelte/server";
 import MaviView from "./MaviView.svelte";
@@ -11,6 +14,8 @@ import { maviStore } from "../../mavi/store.svelte";
 import { emptyThread } from "../../mavi/reduce";
 import type { ThreadRecord } from "../../mavi/threads";
 import type { MaviSummary } from "../../mavi/types";
+
+const here = dirname(fileURLToPath(import.meta.url));
 
 function record(key: string, title: string): ThreadRecord {
   return {
@@ -59,6 +64,7 @@ beforeEach(() => {
   maviStore.summaries = { "mavi-a": live("mavi-a"), "mavi-b": live("mavi-b") };
   maviStore.timelines = { a: emptyThread(), b: emptyThread() };
   maviStore.sharedContext = {};
+  maviStore.errors = {};
 });
 
 describe("MaviView split panes", () => {
@@ -108,5 +114,31 @@ describe("MaviView split panes", () => {
     expect(html).toContain("work summary from “Map the parser”");
     expect(html).toContain("Tokenizer is the hot spot.");
     expect(render(MaviSharedContextBar, { props: { threadKey: "a" } }).body).not.toContain("Goes with your next message");
+  });
+
+  it("renders a Dismiss button on thread error banners and removes it after clearError", () => {
+    maviStore.panes = [{ id: "p1", key: "a" }];
+    maviStore.focusedPaneId = "p1";
+    maviStore.errors = { a: "host pipe closed" };
+
+    let html = render(MaviView).body;
+    expect(html).toContain("host pipe closed");
+    expect(html).toContain(">Dismiss</button>");
+
+    maviStore.clearError("a");
+    html = render(MaviView).body;
+    expect(html).not.toContain("host pipe closed");
+  });
+
+  it("wires Try again retry controls for host startup errors and unattributed diff load errors", () => {
+    const viewSource = readFileSync(join(here, "MaviView.svelte"), "utf8");
+    expect(viewSource).toContain("async function retryInit()");
+    expect(viewSource).toContain("onclick={() => void retryInit()}");
+    expect(viewSource).toContain(">Try again</button>");
+
+    const changesSource = readFileSync(join(here, "MaviChanges.svelte"), "utf8");
+    expect(changesSource).toContain("async function loadPatch(change: FileChange, force = false)");
+    expect(changesSource).toContain("onclick={() => void loadPatch(change, true)}");
+    expect(changesSource).toContain(">Try again</button>");
   });
 });

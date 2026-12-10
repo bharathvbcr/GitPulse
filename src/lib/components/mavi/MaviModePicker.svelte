@@ -23,6 +23,7 @@
   import { LAYERS } from "../../ui/layers";
   import { popupEnter } from "../../ui/headerMotion";
   import { popover, popoverExit, restoreFocusTo, type PopoverOptions } from "../../ui/popover";
+  import { formatError } from "../../ui/formatError";
   import Checkbox from "../Checkbox.svelte";
 
   const MODE_ICONS: Record<MaviModeId, typeof Eye> = {
@@ -142,7 +143,7 @@
       close();
       restoreFocusTo(triggerEl);
     } catch (e) {
-      localError = e instanceof Error ? e.message : String(e);
+      localError = formatError(e, "mavi");
     } finally {
       submitting = false;
     }

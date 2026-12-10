@@ -58,6 +58,7 @@
   import { STATUS_LABEL, statusTone, targetLabel } from "../../mavi/threads";
   import { maviPrefs } from "../../mavi/prefs.svelte";
   import { LAYERS } from "../../ui/layers";
+  import { formatError } from "../../ui/formatError";
   import MaviTimeline from "./MaviTimeline.svelte";
   import MaviComposer from "./MaviComposer.svelte";
   import MaviChildTabs from "./MaviChildTabs.svelte";
@@ -333,7 +334,7 @@
         picked.map((info) => attachmentDraftFromInfo(info, targetRoot)),
       );
     } catch (e) {
-      toastStore.warning(`Couldn't pick files: ${e instanceof Error ? e.message : String(e)}`);
+      toastStore.warning(`Couldn't pick files: ${formatError(e, "mavi")}`);
     }
   }
 
@@ -356,7 +357,7 @@
         skipped,
       );
     } catch (e) {
-      toastStore.warning(`Couldn't attach files: ${e instanceof Error ? e.message : String(e)}`);
+      toastStore.warning(`Couldn't attach files: ${formatError(e, "mavi")}`);
     }
   }
 
@@ -365,7 +366,7 @@
       const drafts = await readBrowserFiles(files);
       mergeDraftAttachments(key, drafts);
     } catch (e) {
-      toastStore.warning(`Couldn't attach files: ${e instanceof Error ? e.message : String(e)}`);
+      toastStore.warning(`Couldn't attach files: ${formatError(e, "mavi")}`);
     }
   }
 
@@ -552,7 +553,7 @@
         resumeAck = false;
       }
     } catch (e) {
-      resumeError = e instanceof Error ? e.message : String(e);
+      resumeError = formatError(e, "mavi");
     } finally {
       resuming = false;
     }
@@ -767,7 +768,16 @@
         />
       {/key}
       {#if maviStore.errors[record.key]}
-        <p class="gp-notice gp-notice-error text-meta" role="alert">{maviStore.errors[record.key]}</p>
+        <div class="gp-notice gp-notice-error text-meta flex items-center gap-2" role="alert">
+          <span class="min-w-0 flex-1">{maviStore.errors[record.key]}</span>
+          <button
+            type="button"
+            class="gp-btn shrink-0"
+            data-variant="ghost"
+            data-size="sm"
+            onclick={() => maviStore.clearError(record.key)}
+          >Dismiss</button>
+        </div>
       {/if}
       {#if thread}
         <MaviProgress {thread} />
@@ -825,7 +835,7 @@
                     resumeAck = false;
                     resumeError = null;
                     return maviStore.setMode(record.key, next, false).catch((e) => {
-                      resumeError = e instanceof Error ? e.message : String(e);
+                      resumeError = formatError(e, "mavi");
                     });
                   }}
                 />
@@ -858,7 +868,7 @@
                     resumeAck = false;
                     resumeError = null;
                     return maviStore.setMode(record.key, next, false).catch((e) => {
-                      resumeError = e instanceof Error ? e.message : String(e);
+                      resumeError = formatError(e, "mavi");
                     });
                   }}
                 />

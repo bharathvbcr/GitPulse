@@ -8,6 +8,7 @@
  * showing.
  */
 import { applyLine, continueInNewSession, emptyThread } from "./reduce";
+import { formatError } from "../ui/formatError";
 import { fallbackTitleForAttachments, mergeAttachments, toAttachmentInputs } from "./attachments";
 import { changedPaths } from "./files";
 import {
@@ -561,7 +562,7 @@ class MaviStore {
     } catch (error) {
       if (!this.record(record.key)) return;
       this.timelines[record.key] = timeline;
-      this.errors[record.key] = error instanceof Error ? error.message : String(error);
+      this.errors[record.key] = formatError(error, "mavi");
     } finally {
       this.#loading.delete(record.key);
       const buffered = this.#buffer.get(record.key) ?? [];
@@ -615,7 +616,7 @@ class MaviStore {
       if (options.firstMessage) this.drafts[record.key] = options.firstMessage;
       if (options.attachments?.length) this.draftAttachments[record.key] = [...options.attachments];
       this.#saveUnsent();
-      this.errors[record.key] = error instanceof Error ? error.message : String(error);
+      this.errors[record.key] = formatError(error, "mavi");
     }
     return record.key;
   }
@@ -862,7 +863,7 @@ class MaviStore {
       const restoredAtts = queue.map((_, i) => queuedAtts[i] ?? []);
       this.queuedAttachments[key] = [...restoredAtts, ...(this.queuedAttachments[key] ?? [])];
       this.#saveUnsent();
-      this.errors[key] = error instanceof Error ? error.message : String(error);
+      this.errors[key] = formatError(error, "mavi");
     } finally {
       this.#flushing.delete(key);
     }
@@ -953,12 +954,17 @@ class MaviStore {
       return workSummary;
     } catch (error) {
       if (this.record(key)) {
-        this.summaryErrors[key] = error instanceof Error ? error.message : String(error);
+        this.summaryErrors[key] = formatError(error, "mavi");
       }
       return null;
     } finally {
       delete this.summarizing[key];
     }
+  }
+
+  /** Clears a displayed thread error banner for `key`. */
+  clearError(key: string): void {
+    delete this.errors[key];
   }
 
   clearSummary(key: string): void {
