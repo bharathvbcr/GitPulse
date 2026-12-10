@@ -22,7 +22,7 @@ import {
   type TokenType,
 } from "../files/syntaxHighlight";
 import { syntaxHighlight, type TreeSitterSpan } from "../syntax/client";
-import type { DiffChunkKind, DiffSegment } from "./wordDiff";
+import type { DiffChunkKind, DiffSegment } from "@waylode/core/diff";
 
 export type { TreeSitterSpan };
 

@@ -9,6 +9,7 @@
         "@tauri-apps/api": "^2.13.0",
         "@tauri-apps/plugin-autostart": "^2.7.0",
         "@tauri-apps/plugin-opener": "^2.7.3",
+        "@waylode/core": "file:./packages/waylode-core",
         "@xterm/addon-search": "0.17.0-beta.334",
         "@xterm/addon-serialize": "0.15.0-beta.334",
         "@xterm/addon-unicode11": "0.10.0-beta.334",
@@ -217,6 +218,8 @@
     "@vitest/mocker": ["@vitest/mocker@5.1.2", "", { "dependencies": { "@jridgewell/trace-mapping": "0.3.31", "@vitest/spy": "5.1.2", "estree-walker": "^3.0.3", "magic-string": "^1.4.5" }, "peerDependencies": { "msw": "^2.4.9 || ^3.0.0", "vite": "^6.0.0 || ^7.0.0 || ^8.0.0" }, "optionalPeers": ["msw", "vite"] }, "sha512-UGc97wUIy0Ji2+9GxzHEJiOhiwkaukgE7VYcUNnjpX3sWnwQ8XogmNXX4WyOukxYgKb8Nh2XFa7KId0ZjpmVhQ=="],
 
     "@vitest/spy": ["@vitest/spy@5.1.2", "", {}, "sha512-PQl0/3+p9GaY71+MHywN6oyHfLhVDD5kcbm7oNRldA2F0ExMU3S8RQdnpteJ9gFAdK5P6KCgE6LqCpUgy57KzA=="],
+
+    "@waylode/core": ["@waylode/core@file:./packages/waylode-core", { "devDependencies": { "typescript": "~6.0.3", "vitest": "^5.1.1" } }],
 
     "@xterm/addon-search": ["@xterm/addon-search@0.17.0-beta.334", "", { "peerDependencies": { "@xterm/xterm": "^6.1.0-beta.340" } }, "sha512-EWfEkYY5Dx7/NxPkjsd/11s81TXgdnPa2fSpDmI9dEzqrk3OTdNqFArmDlunmKs6WSsawwjGpacxfkihDfRvTA=="],
 

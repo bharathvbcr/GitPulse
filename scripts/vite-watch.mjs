@@ -1,5 +1,8 @@
 import path from "node:path";
-import { agentLayout } from "../src/lib/work/agentWorktree.ts";
+// Loaded directly by Node when Vite/Vitest evaluates vite.config.ts /
+// vitest.config.ts; importing the workspace source path avoids Node's
+// ERR_UNSUPPORTED_NODE_MODULES_TYPE_STRIPPING on `node_modules/@waylode/core/*.ts`.
+import { agentLayout } from "../packages/waylode-core/src/agents/vocabulary.ts";
 
 /**
  * True when `file` sits in an agent worktree nested under `root`:

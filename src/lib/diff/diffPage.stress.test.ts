@@ -3,7 +3,7 @@ import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { describe, expect, it } from "vitest";
 import { expectWithinBudget, STRESS_TIMEOUT_MS } from "../__tests__/perfBudget";
-import { annotateRange, parseUnifiedDiff, type AnnotatedDiffLine } from "./wordDiff";
+import { annotateRange, parseUnifiedDiff, type AnnotatedDiffLine } from "@waylode/core/diff";
 import {
   buildSplitRows,
   isChangeTone,

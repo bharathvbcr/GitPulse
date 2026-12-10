@@ -10,6 +10,15 @@
  * constants is cheaper than a second hand-written copy of them.
  */
 
+import {
+  AGENT_PROVIDERS,
+  PROVIDER_LABELS,
+  asAgentProvider,
+  type AgentProvider,
+} from "@waylode/core/vocabulary";
+
+export { AGENT_PROVIDERS, PROVIDER_LABELS, asAgentProvider, type AgentProvider };
+
 export const STATUSES = ["backlog", "ready", "in_progress", "review", "done"] as const;
 
 export type TaskStatus = (typeof STATUSES)[number];
@@ -52,29 +61,6 @@ export const PERMISSION_MODES = ["inspect", "ask", "edit", "auto_review", "preap
 export type PermissionMode = (typeof PERMISSION_MODES)[number];
 
 /**
- * Interactive CLIs GitPulse can hand a saved task to.
- *
- * A managed run is a narrower thing than a handoff — see `MANAGED_PROVIDERS`.
- */
-export const AGENT_PROVIDERS = ["claude", "codex", "grok", "agy"] as const;
-export type AgentProvider = (typeof AGENT_PROVIDERS)[number];
-
-/**
- * What each provider is called on screen.
- *
- * Here rather than in `taskHandoff.ts` (which re-exports it) because this
- * module imports nothing: the path parser in `work/agentWorktree.ts` names
- * agent worktrees with these labels, and reaching them through the handoff
- * module would pull the workbench client into every path check.
- */
-export const PROVIDER_LABELS: Record<AgentProvider, string> = {
-  claude: "Claude Code",
-  codex: "Codex",
-  grok: "Grok",
-  agy: "Antigravity",
-};
-
-/**
  * The providers a *managed* run may use.
  *
  * The limit is mechanical, not editorial: a managed run needs an adapter in
@@ -99,11 +85,6 @@ export type ManagedProvider = (typeof MANAGED_PROVIDERS)[number];
 
 export function supportsManaged(provider: AgentProvider): provider is ManagedProvider {
   return (MANAGED_PROVIDERS as readonly AgentProvider[]).includes(provider);
-}
-
-/** A provider from untrusted input (stored preference, wire payload), or null. */
-export function asAgentProvider(value: unknown): AgentProvider | null {
-  return AGENT_PROVIDERS.find((provider) => provider === value) ?? null;
 }
 
 /** A provider terminal GitPulse opens, or a connection GitPulse supervises. */

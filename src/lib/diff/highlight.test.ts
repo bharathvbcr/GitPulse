@@ -21,7 +21,7 @@ import {
   usesTreeSitter,
   type TreeSitterSpan,
 } from "./highlight";
-import { computeWordDiff, type DiffSegment } from "./wordDiff";
+import { computeWordDiff, type DiffSegment } from "@waylode/core/diff";
 
 vi.mock("../syntax/client", () => ({
   syntaxHighlight: vi.fn(),
