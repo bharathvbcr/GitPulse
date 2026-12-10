@@ -1,0 +1,168 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://devcouncil.local/contracts/completeness.schema.json",
+  "title": "Completeness envelope v1",
+  "description": "Unified graph-query completeness envelope carried by devmap-query, dc-regress, Go devmap.Client, devcouncil search, prgate, and Manvi. Canonical Rust owner: rust/devmap-extract/src/completeness.rs; canonical Go owner: backend/go_orchestrator/dc/devmap/completeness.go. Every query surface carries this object so staleness, cap truncation, coverage gaps, call-blind files, unmatched targets, unresolved namesakes, and resolution availability cannot be silently dropped across boundaries.",
+  "type": "object",
+  "required": [
+    "staleness",
+    "cap_truncation",
+    "graph_coverage_gaps",
+    "call_blind_files",
+    "unmatched_targets",
+    "unresolved_namesakes",
+    "resolution"
+  ],
+  "additionalProperties": false,
+  "properties": {
+    "staleness": {
+      "$ref": "#/$defs/staleness",
+      "description": "Index freshness and queue state for the generation behind this answer."
+    },
+    "cap_truncation": {
+      "$ref": "#/$defs/capTruncation",
+      "description": "Benign budget, depth, or node caps that make the answer a lower bound without indicating a broken or blind graph."
+    },
+    "graph_coverage_gaps": {
+      "type": "array",
+      "items": { "type": "string" },
+      "description": "Analysis, attribution, or store coverage gaps affecting the answer. Non-empty means the graph itself is incomplete and PR gates must fail closed as Degraded."
+    },
+    "call_blind_files": {
+      "type": "array",
+      "items": { "$ref": "#/$defs/callBlindFile" },
+      "description": "Files touched by the query whose language/parser has no call extractor, so missing edges cannot be read as absent callers or callees."
+    },
+    "unmatched_targets": {
+      "type": "array",
+      "items": { "type": "string" },
+      "description": "Query targets or seeds that matched no indexed node."
+    },
+    "unresolved_namesakes": {
+      "$ref": "#/$defs/unresolvedNamesakes",
+      "description": "Summary of unresolved call sites sharing the target's bare name that an edge walk cannot show."
+    },
+    "resolution": {
+      "$ref": "#/$defs/resolution",
+      "description": "Whether symbol/edge resolution was available for this query."
+    }
+  },
+  "$defs": {
+    "staleness": {
+      "type": "object",
+      "required": ["fresh"],
+      "additionalProperties": false,
+      "properties": {
+        "fresh": {
+          "type": ["boolean", "null"],
+          "description": "True when verified current against the working tree, false when stale, null when freshness was not verified."
+        },
+        "generation_id": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "reason": {
+          "type": "string"
+        },
+        "verified_age_ms": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "pending_count": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "quarantined_count": {
+          "type": "integer",
+          "minimum": 0
+        }
+      }
+    },
+    "capTruncation": {
+      "type": "object",
+      "required": ["truncated"],
+      "additionalProperties": false,
+      "properties": {
+        "truncated": {
+          "type": "boolean",
+          "description": "True whenever any token budget, depth cap, node cap, or per-layer sample cap trimmed the answer."
+        },
+        "budget_truncated": {
+          "type": "boolean"
+        },
+        "depth_capped": {
+          "type": "boolean"
+        },
+        "node_capped": {
+          "type": "boolean"
+        },
+        "hidden": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "nodes_omitted": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "reason": {
+          "type": "string"
+        }
+      }
+    },
+    "callBlindFile": {
+      "type": "object",
+      "required": ["path", "language"],
+      "additionalProperties": false,
+      "properties": {
+        "path": {
+          "type": "string",
+          "minLength": 1
+        },
+        "language": {
+          "type": "string",
+          "minLength": 1
+        }
+      }
+    },
+    "unresolvedNamesakes": {
+      "type": "object",
+      "required": ["present", "count"],
+      "additionalProperties": false,
+      "properties": {
+        "present": {
+          "type": "boolean",
+          "description": "True when unresolved namesake call sites exist or the lookup itself was capped."
+        },
+        "count": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "truncated": {
+          "type": "boolean"
+        },
+        "names_not_checked": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "sites_omitted": {
+          "type": "integer",
+          "minimum": 0
+        }
+      }
+    },
+    "resolution": {
+      "type": "object",
+      "required": ["status"],
+      "additionalProperties": false,
+      "properties": {
+        "status": {
+          "type": "string",
+          "enum": ["available", "unavailable"]
+        },
+        "reason": {
+          "type": "string"
+        }
+      }
+    }
+  }
+}

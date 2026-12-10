@@ -29,7 +29,23 @@ describe("vendored contracts are unmodified", () => {
   const recorded = readFileSync(contractsUrl("CHECKSUMS"), "utf8").trim().split("\n");
 
   it("records a checksum for every tracked contract file", () => {
-    expect(recorded.length).toBe(5);
+    expect(recorded.length).toBe(6);
+  });
+
+  it("completeness.schema.json defines all required CompletenessEnvelope fields", () => {
+    const completenessSchema = JSON.parse(
+      readFileSync(contractsUrl("completeness.schema.json"), "utf8"),
+    );
+    expect(completenessSchema.additionalProperties).toBe(false);
+    expect([...completenessSchema.required].sort()).toEqual([
+      "call_blind_files",
+      "cap_truncation",
+      "graph_coverage_gaps",
+      "resolution",
+      "staleness",
+      "unmatched_targets",
+      "unresolved_namesakes",
+    ]);
   });
 
   for (const line of recorded) {
