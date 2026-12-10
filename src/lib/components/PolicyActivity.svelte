@@ -335,7 +335,7 @@
     class="flex w-full items-center gap-1.5 rounded-xl border border-edge px-3 py-2 text-meta font-medium text-textMuted hover:bg-surfaceHover"
     onclick={() => (open = !open)}
     aria-expanded={open}
-    aria-controls="policy-activity-body"
+    aria-controls={open ? "policy-activity-body" : undefined}
   >
     <ChevronRight size={13} class="shrink-0 transition-transform {open ? 'rotate-90' : ''}" />
     Policy activity

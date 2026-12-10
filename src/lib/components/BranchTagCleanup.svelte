@@ -275,7 +275,7 @@
     class="flex w-full items-center gap-1.5 rounded-xl border border-edge px-3 py-2 text-meta font-medium text-textMuted hover:bg-surfaceHover"
     onclick={() => (open = !open)}
     aria-expanded={open}
-    aria-controls="branch-tag-cleanup-body"
+    aria-controls={open ? "branch-tag-cleanup-body" : undefined}
   >
     <ChevronRight size={13} class="shrink-0 transition-transform {open ? 'rotate-90' : ''}" />
     Branch and tag cleanup

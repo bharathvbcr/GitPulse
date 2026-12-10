@@ -752,7 +752,7 @@
                   type="button"
                   class="flex flex-1 min-w-0 items-center gap-2 text-left cursor-pointer"
                   aria-expanded={open}
-                  aria-controls={`diagnostic-occurrences-${groupDomId(group.key)}`}
+                  aria-controls={open ? `diagnostic-occurrences-${groupDomId(group.key)}` : undefined}
                   title={open ? "Hide each occurrence" : "Show each occurrence"}
                   onclick={() => (expanded = { ...expanded, [group.key]: !open })}
                 >

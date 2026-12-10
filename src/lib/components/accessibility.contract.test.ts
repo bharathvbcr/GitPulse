@@ -1,5 +1,5 @@
 import { readdirSync, readFileSync, statSync } from "node:fs";
-import { dirname, join } from "node:path";
+import { dirname, join, relative } from "node:path";
 import { fileURLToPath } from "node:url";
 import { render } from "svelte/server";
 import { get, writable } from "svelte/store";
@@ -405,5 +405,115 @@ describe("WCAG 2.2 SC 2.5.3 label-in-name guardrail", () => {
       'TerminalSession.svelte: aria-label="Match case" omits visible "Aa"',
     ];
     expect(violations.sort()).toEqual(grandfathered.sort());
+  });
+});
+
+function walkSvelteFiles(dir: string): string[] {
+  const files: string[] = [];
+  for (const entry of readdirSync(dir, { withFileTypes: true })) {
+    const full = join(dir, entry.name);
+    if (entry.isDirectory()) {
+      files.push(...walkSvelteFiles(full));
+    } else if (entry.isFile() && entry.name.endsWith(".svelte")) {
+      files.push(full);
+    }
+  }
+  return files.sort();
+}
+
+interface AriaControlsOccurrence {
+  file: string;
+  line: number;
+  value: string;
+}
+
+function extractAriaControls(file: string, content: string): AriaControlsOccurrence[] {
+  // Strip HTML comments while preserving newlines so line numbers remain accurate.
+  const stripped = content.replace(/<!--[\s\S]*?-->/g, (m) => m.replace(/[^\n]/g, " "));
+  const results: AriaControlsOccurrence[] = [];
+  const token = "aria-controls=";
+  let index = 0;
+
+  while ((index = stripped.indexOf(token, index)) !== -1) {
+    const start = index + token.length;
+    const line = stripped.slice(0, index).split("\n").length;
+    const opener = stripped[start];
+    let end = start;
+
+    if (opener === '"' || opener === "'") {
+      end = stripped.indexOf(opener, start + 1);
+      end = end === -1 ? stripped.length : end + 1;
+    } else if (opener === "{") {
+      let depth = 0;
+      for (let i = start; i < stripped.length; i++) {
+        const ch = stripped[i];
+        if (ch === "{") depth++;
+        else if (ch === "}") {
+          depth--;
+          if (depth === 0) {
+            end = i + 1;
+            break;
+          }
+        }
+      }
+      if (end === start) end = stripped.length;
+    }
+
+    results.push({ file, line, value: stripped.slice(start, end) });
+    index = end;
+  }
+
+  return results;
+}
+
+/**
+ * Unconditional `aria-controls` bindings whose controlled target is permanently
+ * mounted in the DOM (e.g. toggled via `hidden` rather than `{#if}`), or is a
+ * tab/combobox/prop-forwarding helper whose target panel is always present.
+ *
+ * Every other `aria-controls` binding in `src/lib/components/` must include a
+ * conditional `undefined` branch (`open ? id : undefined`) so Svelte removes
+ * the attribute while the controlled element is unmounted (WCAG 2.2 SC 4.1.2).
+ */
+const PERMANENTLY_MOUNTED_ARIA_CONTROLS = new Set<string>([
+  // Permanently mounted `hidden` containers:
+  'TaskAgentPanel.svelte::"task-agent-launch"',
+  'TaskEditor.svelte::"task-assist-body-{id}"',
+  'TaskEditor.svelte::"task-logs-body-{id}"',
+  // Always-mounted tab panels & open-only modal combobox listbox:
+  "CommandPalette.svelte::{listboxId}",
+  "FileViewer.svelte::{EDITOR_PANE_ID}",
+  'SettingsModal.svelte::"settings-panel-{entry.id}"',
+  "TaskBoard.svelte::{TASK_EDITOR_PANE_ID}",
+  "TerminalPanel.svelte::{`terminal-pane-${tab.id}`}",
+  // Tablist helpers forwarding `aria-controls` from tab prop builders:
+  'SidebarViewSwitch.svelte::{props["aria-controls"]}',
+  'TaskEditor.svelte::{props["aria-controls"]}',
+  'ViewSectionTabs.svelte::{props["aria-controls"]}',
+]);
+
+describe("aria-controls target-existence contract", () => {
+  it("guards every conditionally mounted aria-controls binding with an undefined branch", () => {
+    const violations: string[] = [];
+    const seenAllowlisted = new Set<string>();
+
+    for (const fullPath of walkSvelteFiles(here)) {
+      const relPath = relative(here, fullPath).replaceAll("\\", "/");
+      const text = readFileSync(fullPath, "utf8");
+      for (const hit of extractAriaControls(relPath, text)) {
+        const key = `${hit.file}::${hit.value}`;
+        if (PERMANENTLY_MOUNTED_ARIA_CONTROLS.has(key)) {
+          seenAllowlisted.add(key);
+          continue;
+        }
+        const hasUndefinedBranch = hit.value.startsWith("{") && /:\s*undefined\b/.test(hit.value);
+        if (!hasUndefinedBranch) {
+          violations.push(`${hit.file}:${hit.line} aria-controls=${hit.value}`);
+        }
+      }
+    }
+
+    expect(violations).toEqual([]);
+    expect([...PERMANENTLY_MOUNTED_ARIA_CONTROLS].filter((k) => !seenAllowlisted.has(k))).toEqual([]);
   });
 });

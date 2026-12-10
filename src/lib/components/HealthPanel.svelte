@@ -1419,7 +1419,7 @@
         class="gp-btn ml-auto shrink-0"
         data-size="sm"
         aria-expanded={agentPreviewOpen}
-        aria-controls="health-agent-prompt-preview"
+        aria-controls={agentPreviewOpen ? "health-agent-prompt-preview" : undefined}
         onclick={() => (agentPreviewOpen = !agentPreviewOpen)}
       >
         Preview prompt

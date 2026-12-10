@@ -6341,7 +6341,7 @@
             aria-label={accessibleName(nextLauncher === "file" ? "Files" : launcherLabel(nextLauncher), "new session type")}
             aria-haspopup="listbox"
             aria-expanded={launcherMenuOpen}
-            aria-controls="terminal-launcher-menu"
+            aria-controls={launcherMenuOpen && mode === "shell" ? "terminal-launcher-menu" : undefined}
             title="Choose what the next session or tab opens"
             onclick={() => launcherMenuOpen ? closeChrome() : openLauncherMenu()}
           >

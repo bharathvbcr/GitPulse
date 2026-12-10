@@ -1855,7 +1855,7 @@
           data-testid="repo-overflow"
           aria-haspopup="menu"
           aria-expanded={overflowOpen}
-          aria-controls="repo-overflow-menu"
+          aria-controls={overflowOpen ? "repo-overflow-menu" : undefined}
           aria-label="{overflowUnits.length} more {overflowUnits.length === 1 ? 'repository' : 'repositories'}"
           title="Repositories scrolled out of view"
           onclick={() => {
@@ -1908,7 +1908,7 @@
         aria-label="Clone or open a recent repository"
         aria-haspopup="menu"
         aria-expanded={recentsOpen}
-        aria-controls="recent-repositories-menu"
+        aria-controls={recentsOpen ? "recent-repositories-menu" : undefined}
         onclick={() => {
           menu = null;
           recentsOpen = !recentsOpen;
