@@ -419,23 +419,36 @@ export function validateProfileImport(
         if (val === "bottom" || val === "right") patch.terminalDockPosition = val;
         else skippedFields.push(key);
         break;
-      case "panelModes":
-        if (val && typeof val === "object" && !Array.isArray(val)) {
-          const rec = val as Record<string, unknown>;
-          if (rec.sidebar !== undefined && !isPanelMode(rec.sidebar)) {
-            skippedFields.push("panelModes.sidebar");
-          }
-          if (rec.dock !== undefined && !isPanelMode(rec.dock)) {
-            skippedFields.push("panelModes.dock");
-          }
-          patch.panelModes = {
-            sidebar: isPanelMode(rec.sidebar) ? rec.sidebar : DEFAULT_PANEL_MODES.sidebar,
-            dock: isPanelMode(rec.dock) ? rec.dock : DEFAULT_PANEL_MODES.dock,
-          };
-        } else {
+      case "panelModes": {
+        // One case for both readers of panelModes: the interface-prefs patch
+        // (#732: a full pair, an invalid or missing side falling back to its
+        // default) and the cross-store snapshot (#728: only the sides that
+        // validated, applied through the panel-mode store).
+        if (!val || typeof val !== "object" || Array.isArray(val)) {
+          skippedFields.push(key);
+          break;
+        }
+        const rec = val as Record<string, unknown>;
+        const next: Partial<PanelModes> = {};
+        if ("sidebar" in rec) {
+          if (isPanelMode(rec.sidebar)) next.sidebar = rec.sidebar;
+          else skippedFields.push("panelModes.sidebar");
+        }
+        if ("dock" in rec) {
+          if (isPanelMode(rec.dock)) next.dock = rec.dock;
+          else skippedFields.push("panelModes.dock");
+        }
+        patch.panelModes = {
+          sidebar: next.sidebar ?? DEFAULT_PANEL_MODES.sidebar,
+          dock: next.dock ?? DEFAULT_PANEL_MODES.dock,
+        };
+        if (next.sidebar !== undefined || next.dock !== undefined) {
+          panelModes = next;
+        } else if (!("sidebar" in rec) && !("dock" in rec)) {
           skippedFields.push(key);
         }
         break;
+      }
       case "zenMode":
       case "reduceMotion":
       case "reduceTransparency":
@@ -612,28 +625,6 @@ export function validateProfileImport(
         if (next.width !== undefined || next.collapsed !== undefined) {
           sidebarLayout = next;
         } else if (!("width" in rec) && !("collapsed" in rec)) {
-          skippedFields.push(key);
-        }
-        break;
-      }
-      case "panelModes": {
-        if (!val || typeof val !== "object" || Array.isArray(val)) {
-          skippedFields.push(key);
-          break;
-        }
-        const rec = val as Record<string, unknown>;
-        const next: Partial<PanelModes> = {};
-        if ("sidebar" in rec) {
-          if (isPanelMode(rec.sidebar)) next.sidebar = rec.sidebar;
-          else skippedFields.push("panelModes.sidebar");
-        }
-        if ("dock" in rec) {
-          if (isPanelMode(rec.dock)) next.dock = rec.dock;
-          else skippedFields.push("panelModes.dock");
-        }
-        if (next.sidebar !== undefined || next.dock !== undefined) {
-          panelModes = next;
-        } else if (!("sidebar" in rec) && !("dock" in rec)) {
           skippedFields.push(key);
         }
         break;
