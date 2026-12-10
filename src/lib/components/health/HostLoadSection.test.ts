@@ -4,7 +4,11 @@ import { render } from "svelte/server";
 import { get } from "svelte/store";
 import { invoke } from "@tauri-apps/api/core";
 import HostLoadSection from "./HostLoadSection.svelte";
-import { hostLoadStatusFixture } from "../../../../harness/hostLoadFixture";
+import {
+  hostLoadStatusFixture,
+  previousBootFixture,
+  procViewFixture,
+} from "../../../../harness/hostLoadFixture";
 import { bytes, execLatencyLine } from "../../health/hostLoad";
 import { hostLoadStatus, refreshHostLoad, resetHostLoadForTests } from "../../stores/hostLoadStore";
 import {
@@ -313,6 +317,98 @@ describe("HostLoadSection", () => {
     );
     expect(saved.settings.interval_secs).toBe(300);
     expect(get(manviSteward).settings.interval_secs).toBe(300);
+  });
+
+  it("renders only the 6 primary readings above the fold and folds secondary diagnostics into a closed Advanced telemetry details block", async () => {
+    const status = hostLoadStatusFixture();
+    status.sensor.reason = "sensor warning: elevated swap latency";
+    status.previous_boot = previousBootFixture(2);
+    status.problems = ["trace: 2 reading(s) dropped while the trace write was blocked"];
+    status.procs = procViewFixture([
+      { status: "value", value: 0 },
+      { status: "value", value: 0 },
+      { status: "value", value: 0 },
+    ]);
+    status.procs.memguard.warn = true;
+    status.procs.memguard.warnings = ["memguard: build tree exceeded soft cap"];
+    vi.mocked(invoke).mockResolvedValueOnce(status);
+    await refreshHostLoad();
+
+    const body = render(HostLoadSection).body;
+    const detailsStart = body.indexOf("<details");
+    const detailsEnd = body.indexOf("</details>") + "</details>".length;
+    expect(detailsStart).toBeGreaterThan(-1);
+    expect(detailsEnd).toBeGreaterThan(detailsStart);
+
+    const detailsHtml = body.slice(detailsStart, detailsEnd);
+    const outsideHtml = body.slice(0, detailsStart) + body.slice(detailsEnd);
+
+    // Closed by default and titled "Advanced telemetry".
+    const openTag = detailsHtml.slice(0, detailsHtml.indexOf(">") + 1);
+    expect(openTag).not.toMatch(/\bopen\b/);
+    expect(detailsHtml).toContain(">Advanced telemetry</summary>");
+
+    // Exactly the 6 primary readings render in host-load-readings outside <details>.
+    const primaryDlMatch = outsideHtml.match(/<dl[^>]*data-testid="host-load-readings"[^>]*>([\s\S]*?)<\/dl>/);
+    expect(primaryDlMatch).not.toBeNull();
+    const primaryLabels = [...primaryDlMatch![1].matchAll(/<dt[^>]*>([^<]+)<\/dt>/g)].map((m) => m[1]);
+    expect(primaryLabels).toEqual([
+      "Memory used",
+      "Swap used",
+      "Free disk",
+      "CPU usage",
+      "Claude sessions",
+      "Codex sessions",
+    ]);
+
+    // The remaining 10 readings reside inside <details>.
+    const advancedDlMatch = detailsHtml.match(/<dl[^>]*data-testid="host-load-advanced-readings"[^>]*>([\s\S]*?)<\/dl>/);
+    expect(advancedDlMatch).not.toBeNull();
+    const advancedLabels = [...advancedDlMatch![1].matchAll(/<dt[^>]*>([^<]+)<\/dt>/g)].map((m) => m[1]);
+    expect(advancedLabels).toEqual([
+      "GPU",
+      "Compressor",
+      "Compressor segments",
+      "Load (1 / 5 / 15 min)",
+      "CPUs",
+      "Open files",
+      "Thermal · power",
+      "Processes",
+      "Started by Waylode",
+      "Other agent sessions",
+    ]);
+    expect(detailsHtml).toContain('data-testid="host-load-segments"');
+
+    // Writer metadata, snapshot_path, replay disclaimer, previous boot, and sampler live inside <details>.
+    expect(detailsHtml).toContain('data-testid="host-load-writer"');
+    expect(detailsHtml).toContain(status.snapshot_path!);
+    expect(detailsHtml).toContain("Replay-verified; no real memory-pressure event has been observed by this sensor yet.");
+    expect(detailsHtml).toContain('data-testid="host-load-previous-boot"');
+    expect(detailsHtml).toContain('data-testid="host-load-sampler"');
+    expect(outsideHtml).not.toContain('data-testid="host-load-writer"');
+    expect(outsideHtml).not.toContain(status.snapshot_path!);
+    expect(outsideHtml).not.toContain("Replay-verified; no real memory-pressure event has been observed by this sensor yet.");
+    expect(outsideHtml).not.toContain('data-testid="host-load-previous-boot"');
+    expect(outsideHtml).not.toContain('data-testid="host-load-sampler"');
+
+    // All warning lines remain visible outside <details>.
+    expect(outsideHtml).toContain(status.sensor.reason);
+    expect(outsideHtml).toContain("memguard: build tree exceeded soft cap");
+    expect(outsideHtml).toContain("trace: 2 reading(s) dropped while the trace write was blocked");
+  });
+
+  it("mounts HostReliefSection before HostLoadSection inside HealthSection id='host-load'", () => {
+    const healthPanelSource = readFileSync(new URL("../HealthPanel.svelte", import.meta.url), "utf8");
+    const hostLoadSectionMatch = healthPanelSource.match(
+      /<HealthSection id="host-load">([\s\S]*?)<\/HealthSection>/,
+    );
+    expect(hostLoadSectionMatch).not.toBeNull();
+    const sectionBody = hostLoadSectionMatch![1];
+    const reliefIndex = sectionBody.indexOf("<HostReliefSection");
+    const loadIndex = sectionBody.indexOf("<HostLoadSection");
+    expect(reliefIndex).toBeGreaterThan(-1);
+    expect(loadIndex).toBeGreaterThan(-1);
+    expect(reliefIndex).toBeLessThan(loadIndex);
   });
 });
 

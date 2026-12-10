@@ -2043,8 +2043,8 @@
            repository's Health. Last, because it is context for the findings
            above rather than one of them. -->
       <HealthSection id="host-load">
-        <HostLoadSection />
         <HostReliefSection />
+        <HostLoadSection />
       </HealthSection>
     {:else}
       <EmptyState icon={FolderOpen} title="Open a repository to scan dependency health" />
