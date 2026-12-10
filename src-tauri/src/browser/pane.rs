@@ -412,17 +412,13 @@ pub fn snapshot_png(
     }
 }
 
-/// Evaluates [`super::inspect_point_script`] at normalized coordinates `(norm_x, norm_y)`
-/// inside `WKContentWorld.defaultClientWorld` (an isolated client JS world that neither
-/// installs a `WKUserScript` nor exposes `window.ipc` / page globals), falling back to
-/// `wry::WebView::evaluate_script_with_callback` if `WKContentWorld` is unavailable.
+/// Evaluates `script` inside `WKContentWorld.defaultClientWorld` (falling back to
+/// `wry::WebView::evaluate_script_with_callback` if `WKContentWorld` is unavailable).
 ///
 /// Main thread only.
-pub fn inspect_point(
+fn eval_client_world_script(
     id: &str,
-    norm_x: f64,
-    norm_y: f64,
-    options: &super::InspectPointOptions,
+    script: String,
     done: Box<dyn FnOnce(Result<String, String>) + Send>,
 ) -> Result<(), BrowserError> {
     use block2::RcBlock;
@@ -434,8 +430,6 @@ pub fn inspect_point(
     use std::panic::AssertUnwindSafe;
     use std::sync::Mutex;
     use wry::WebViewExtMacOS as _;
-
-    let script = super::inspect_point_script(norm_x, norm_y, options);
 
     if let Some(world_cls) = AnyClass::get(c"WKContentWorld") {
         let raw_webview = with_webview(id, |webview| {
@@ -525,4 +519,34 @@ pub fn inspect_point(
         })
     })?
     .map_err(|e| BrowserError::Native(format!("could not inspect element: {e}")))
+}
+
+/// Evaluates [`super::inspect_point_script`] at normalized coordinates `(norm_x, norm_y)`
+/// inside `WKContentWorld.defaultClientWorld` (an isolated client JS world that neither
+/// installs a `WKUserScript` nor exposes `window.ipc` / page globals), falling back to
+/// `wry::WebView::evaluate_script_with_callback` if `WKContentWorld` is unavailable.
+///
+/// Main thread only.
+pub fn inspect_point(
+    id: &str,
+    norm_x: f64,
+    norm_y: f64,
+    options: &super::InspectPointOptions,
+    done: Box<dyn FnOnce(Result<String, String>) + Send>,
+) -> Result<(), BrowserError> {
+    eval_client_world_script(
+        id,
+        super::inspect_point_script(norm_x, norm_y, options),
+        done,
+    )
+}
+
+/// Ensures the isolated DOM revision counter is installed and reads its current value.
+///
+/// Main thread only.
+pub fn read_dom_revision(
+    id: &str,
+    done: Box<dyn FnOnce(Result<String, String>) + Send>,
+) -> Result<(), BrowserError> {
+    eval_client_world_script(id, super::dom_revision_script(), done)
 }

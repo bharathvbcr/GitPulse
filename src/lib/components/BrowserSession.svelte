@@ -37,7 +37,9 @@
   import { CONTEXT_UNKNOWN, type ContextRead } from "../terminal/sessionContext";
   import {
     browserIpc,
+    createSnapshotDriftRefresher,
     cropSnapshotToElementBase64,
+    hasPickSnapshotDrifted,
     isOccluded,
     lastAddress,
     normalizeAddress,
@@ -56,6 +58,7 @@
     type LocalServerDiscovery,
     type PageEvent,
     type PaneBounds,
+    type PickSnapshotBaseline,
   } from "../browser/browserSession";
   import {
     annotateSnapshotWithPicksBase64,
@@ -96,6 +99,8 @@
   let inspecting = $state(false);
   let pickPreview = $state.raw<BrowserSnapshotPreview | null>(null);
   let pickSnapshotVersion = $state(0);
+  let pickSyncPending = $state(false);
+  let pickSnapshotBaseline: PickSnapshotBaseline | null = null;
   let error = $state<string | null>(null);
   /** Nothing answered at the last address (`unreachable`): Reload loads it again. */
   let unreachable = $state(false);
@@ -375,6 +380,9 @@
   }
 
   function cancelPickElement() {
+    pickDriftRefresher.cancel();
+    pickSnapshotBaseline = null;
+    pickSyncPending = false;
     picking = false;
     pickPreview = null;
   }
@@ -406,6 +414,7 @@
 
   onDestroy(() => {
     disposed = true;
+    pickDriftRefresher.dispose();
     if (frame) cancelAnimationFrame(frame);
     // Behind anything still queued, so an open in flight is closed after it
     // lands; a page already closed (the tab's ×) is not closed twice.
@@ -470,6 +479,7 @@
       const preview = await browserIpc.snapshotPreview(tabId);
       if (!disposed) {
         pickPreview = preview;
+        pickSnapshotBaseline = { domRevision: preview.dom_revision };
         picking = true;
       }
     } catch (cause) {
@@ -493,7 +503,33 @@
       shadowHost?: string;
     },
   ): Promise<BrowserElementPick> {
-    return browserIpc.inspectPoint(tabId, x, y, viewportWidth, viewportHeight, options);
+    const pick = await browserIpc.inspectPoint(tabId, x, y, viewportWidth, viewportHeight, options);
+    if (!disposed && picking && pickSnapshotBaseline) {
+      if (hasPickSnapshotDrifted(pickSnapshotBaseline, pick)) {
+        pickDriftRefresher.notifyDrift();
+      } else {
+        if (
+          (pickSnapshotBaseline.domRevision === undefined || pickSnapshotBaseline.domRevision === 0) &&
+          pick.dom_revision &&
+          pick.dom_revision > 0
+        ) {
+          pickSnapshotBaseline.domRevision = pick.dom_revision;
+        }
+        if (pickSnapshotBaseline.scrollX === undefined && Number.isFinite(pick.scroll_x)) {
+          pickSnapshotBaseline.scrollX = pick.scroll_x;
+        }
+        if (pickSnapshotBaseline.scrollY === undefined && Number.isFinite(pick.scroll_y)) {
+          pickSnapshotBaseline.scrollY = pick.scroll_y;
+        }
+        if (pickSnapshotBaseline.viewportWidth === undefined && Number.isFinite(pick.viewport_width)) {
+          pickSnapshotBaseline.viewportWidth = pick.viewport_width;
+        }
+        if (pickSnapshotBaseline.viewportHeight === undefined && Number.isFinite(pick.viewport_height)) {
+          pickSnapshotBaseline.viewportHeight = pick.viewport_height;
+        }
+      }
+    }
+    return pick;
   }
 
   async function refreshPickSnapshot() {
@@ -510,6 +546,7 @@
           const fresh = await browserIpc.snapshotPreview(tabId);
           if (!disposed && picking) {
             pickPreview = fresh;
+            pickSnapshotBaseline = { domRevision: fresh.dom_revision };
             pickSnapshotVersion++;
           }
         } finally {
@@ -523,6 +560,15 @@
       if (!disposed) capturing = false;
     }
   }
+
+  const pickDriftRefresher = createSnapshotDriftRefresher({
+    debounceMs: 250,
+    cooldownMs: 1000,
+    onRefresh: refreshPickSnapshot,
+    onPendingChange: (pending) => {
+      if (!disposed) pickSyncPending = pending;
+    },
+  });
 
   async function confirmPickSend(payload: {
     picks: BrowserElementPick[];
@@ -778,9 +824,10 @@
         preview={pickPreview}
         busy={capturing || inspecting}
         snapshotVersion={pickSnapshotVersion}
+        syncPending={pickSyncPending}
         onInspectPoint={inspectPickPoint}
         onConfirmSend={onSendToAgent ? confirmPickSend : undefined}
-        onRefreshSnapshot={refreshPickSnapshot}
+        onRefreshSnapshot={() => pickDriftRefresher.runManual()}
         onCancel={cancelPickElement}
       />
     {:else if onscreen && occluded}

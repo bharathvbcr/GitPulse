@@ -334,8 +334,15 @@ mod imp {
         id: String,
     ) -> Result<browser::BrowserSnapshotPreview, String> {
         let (sender, receiver) = std::sync::mpsc::sync_channel::<Result<Vec<u8>, String>>(1);
+        let (rev_sender, rev_receiver) = std::sync::mpsc::sync_channel::<Result<String, String>>(1);
         let pane_id = id.clone();
         on_main_thread(app, move |_| {
+            let _ = browser::read_dom_revision(
+                &pane_id,
+                Box::new(move |outcome| {
+                    let _ = rev_sender.send(outcome);
+                }),
+            );
             browser::snapshot_png(
                 &pane_id,
                 Box::new(move |outcome| {
@@ -351,11 +358,18 @@ mod imp {
             let bytes = receiver
                 .recv_timeout(std::time::Duration::from_secs(10))
                 .map_err(|e| format!("browser snapshot timed out: {e}"))??;
+            let dom_revision = rev_receiver
+                .recv_timeout(std::time::Duration::from_secs(1))
+                .ok()
+                .and_then(Result::ok)
+                .map(|raw| browser::parse_dom_revision(&raw))
+                .unwrap_or(0);
             let path = crate::terminal::scratch_media::write_scratch_png("browser", &id, &bytes)?;
             let encoded = base64::engine::general_purpose::STANDARD.encode(&bytes);
             Ok(browser::BrowserSnapshotPreview {
                 path: path.to_string_lossy().into_owned(),
                 data_url: format!("data:image/png;base64,{encoded}"),
+                dom_revision,
             })
         })
         .await

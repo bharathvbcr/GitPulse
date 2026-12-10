@@ -15,7 +15,9 @@ const {
   DEFAULT_ADDRESS,
   browserIpc,
   computeElementCropBox,
+  createSnapshotDriftRefresher,
   formatPickedElementReference,
+  hasPickSnapshotDrifted,
   isOccluded,
   lastAddress,
   normalizeAddress,
@@ -373,5 +375,117 @@ describe("termination event and local server discovery", () => {
       ["cmd_browser_discover_local_servers", { repoPath: "/tmp/repo" }],
       ["cmd_browser_discover_local_servers", { repoPath: null }],
     ]);
+  });
+});
+
+describe("snapshot drift detection and debounced auto-refresh", () => {
+  afterEach(() => {
+    vi.useRealTimers();
+  });
+
+  it("detects drift from dom_revision, scroll offset, and viewport dimensions", () => {
+    const baseline = {
+      domRevision: 5,
+      scrollX: 0,
+      scrollY: 100,
+      viewportWidth: 1280,
+      viewportHeight: 800,
+    };
+    const samePick = {
+      dom_revision: 5,
+      scroll_x: 0.4,
+      scroll_y: 100.3,
+      viewport_width: 1280,
+      viewport_height: 800,
+    };
+    expect(hasPickSnapshotDrifted(null, samePick)).toBe(false);
+    expect(hasPickSnapshotDrifted(baseline, samePick)).toBe(false);
+    expect(hasPickSnapshotDrifted(baseline, { ...samePick, dom_revision: 6 })).toBe(true);
+    expect(hasPickSnapshotDrifted(baseline, { ...samePick, scroll_x: 12 })).toBe(true);
+    expect(hasPickSnapshotDrifted(baseline, { ...samePick, scroll_y: 145 })).toBe(true);
+    expect(hasPickSnapshotDrifted(baseline, { ...samePick, viewport_width: 1024 })).toBe(true);
+    expect(hasPickSnapshotDrifted(baseline, { ...samePick, viewport_height: 700 })).toBe(true);
+    // Missing or zero dom_revision does not spuriously trigger drift on its own.
+    expect(hasPickSnapshotDrifted({ domRevision: 0 }, { ...samePick, dom_revision: 4 })).toBe(false);
+    expect(hasPickSnapshotDrifted({ domRevision: 5 }, { ...samePick, dom_revision: 0 })).toBe(false);
+  });
+
+  it("debounces drift refreshes by 250ms, enforces an in-flight lock, and respects 1s cooldown", async () => {
+    vi.useFakeTimers();
+    let nowMs = 10_000;
+    const pendingChanges: boolean[] = [];
+    let resolveRefresh: (() => void) | null = null;
+    const onRefresh = vi.fn(
+      () =>
+        new Promise<void>((resolve) => {
+          resolveRefresh = resolve;
+        }),
+    );
+
+    const refresher = createSnapshotDriftRefresher({
+      debounceMs: 250,
+      cooldownMs: 1000,
+      now: () => nowMs,
+      onRefresh,
+      onPendingChange: (pending) => pendingChanges.push(pending),
+    });
+
+    // Rapid drift signals coalesce into one 250ms debounced refresh.
+    refresher.notifyDrift();
+    expect(refresher.isPending()).toBe(true);
+    vi.advanceTimersByTime(150);
+    nowMs += 150;
+    refresher.notifyDrift();
+    vi.advanceTimersByTime(249);
+    nowMs += 249;
+    expect(onRefresh).not.toHaveBeenCalled();
+
+    vi.advanceTimersByTime(1);
+    nowMs += 1;
+    expect(onRefresh).toHaveBeenCalledTimes(1);
+    expect(refresher.isPending()).toBe(false);
+
+    // Drift while a refresh is in flight is ignored by the in-flight lock.
+    refresher.notifyDrift();
+    expect(refresher.isPending()).toBe(false);
+    vi.advanceTimersByTime(500);
+    nowMs += 500;
+    expect(onRefresh).toHaveBeenCalledTimes(1);
+
+    // Finish the first auto-refresh; the next auto-refresh must wait for the 1s cooldown.
+    resolveRefresh?.();
+    await Promise.resolve();
+    await Promise.resolve();
+
+    refresher.notifyDrift();
+    expect(refresher.isPending()).toBe(true);
+    vi.advanceTimersByTime(999);
+    nowMs += 999;
+    expect(onRefresh).toHaveBeenCalledTimes(1);
+
+    vi.advanceTimersByTime(1);
+    nowMs += 1;
+    expect(onRefresh).toHaveBeenCalledTimes(2);
+
+    resolveRefresh?.();
+    await Promise.resolve();
+    await Promise.resolve();
+
+    // Manual refresh cancels pending auto-refresh and runs immediately.
+    refresher.notifyDrift();
+    expect(refresher.isPending()).toBe(true);
+    const manualPromise = refresher.runManual();
+    expect(refresher.isPending()).toBe(false);
+    expect(onRefresh).toHaveBeenCalledTimes(3);
+    resolveRefresh?.();
+    await manualPromise;
+
+    // Dispose cancels pending timers without firing refresh.
+    refresher.notifyDrift();
+    refresher.dispose();
+    expect(refresher.isPending()).toBe(false);
+    vi.advanceTimersByTime(2000);
+    expect(onRefresh).toHaveBeenCalledTimes(3);
+    expect(pendingChanges[0]).toBe(true);
   });
 });

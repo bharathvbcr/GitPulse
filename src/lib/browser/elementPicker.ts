@@ -609,17 +609,48 @@ function isDefaultStyleValue(prop: string, val: string): boolean {
 }
 
 /**
- * Formats non-default computed styles as multi-line CSS declarations for clipboard copy.
+ * Formats non-default computed styles (plus inline style, CSS custom properties,
+ * and matched CSS rules when present) as multi-line CSS for clipboard copy.
  */
 export function formatComputedStylesCss(pick: BrowserElementPick): string {
-  if (!pick.styles) return "";
-  const lines: string[] = [];
-  for (const [key, cssProp] of STYLE_DECLARATIONS) {
-    const val = (pick.styles[key] ?? "").trim();
-    if (!val || isDefaultStyleValue(cssProp, val)) continue;
-    lines.push(`${cssProp}: ${val};`);
+  const sections: string[] = [];
+  if (pick.styles) {
+    const lines: string[] = [];
+    for (const [key, cssProp] of STYLE_DECLARATIONS) {
+      const val = (pick.styles[key] ?? "").trim();
+      if (!val || isDefaultStyleValue(cssProp, val)) continue;
+      lines.push(`${cssProp}: ${val};`);
+    }
+    if (lines.length > 0) sections.push(lines.join("\n"));
   }
-  return lines.join("\n");
+  const inlineStyle = (pick.inline_style ?? "").trim();
+  if (inlineStyle) {
+    sections.push(`/* Inline style */\n${inlineStyle}`);
+  }
+  if (pick.custom_properties && pick.custom_properties.length > 0) {
+    const varLines = pick.custom_properties
+      .filter((p) => p.name.trim() && p.value.trim())
+      .map((p) => `${p.name.trim()}: ${p.value.trim()};`);
+    if (varLines.length > 0) {
+      sections.push(`/* CSS variables */\n${varLines.join("\n")}`);
+    }
+  }
+  if (pick.matched_rules && pick.matched_rules.length > 0) {
+    const ruleBlocks = pick.matched_rules
+      .map((rule) => {
+        const decls = rule.declarations
+          .filter((d) => d.name.trim() && d.value.trim())
+          .map((d) => `  ${d.name.trim()}: ${d.value.trim()};`);
+        if (!rule.selector.trim() || decls.length === 0) return "";
+        const src = rule.source.trim() ? ` /* ${rule.source.trim()} */` : "";
+        return `${rule.selector.trim()}${src} {\n${decls.join("\n")}\n}`;
+      })
+      .filter(Boolean);
+    if (ruleBlocks.length > 0) {
+      sections.push(`/* Matched rules */\n${ruleBlocks.join("\n")}`);
+    }
+  }
+  return sections.join("\n\n");
 }
 
 /**
@@ -646,28 +677,88 @@ export function formatElementDetailsText(pick: BrowserElementPick): string {
     const attrs = pick.attributes.map((a) => `${a.name}="${a.value}"`).join(" ");
     lines.push(`Attributes: ${attrs}`);
   }
+  if (pick.inline_style?.trim()) {
+    lines.push(`Inline style: ${sanitizeInline(pick.inline_style, 320)}`);
+  }
+  if (pick.custom_properties && pick.custom_properties.length > 0) {
+    const vars = pick.custom_properties
+      .slice(0, 12)
+      .map((p) => `${p.name}=${p.value}`)
+      .join("; ");
+    if (vars) lines.push(`CSS variables: ${vars}`);
+  }
+  if (pick.matched_rules && pick.matched_rules.length > 0) {
+    const rules = pick.matched_rules
+      .slice(0, 6)
+      .map((r) => {
+        const decls = r.declarations.slice(0, 4).map((d) => `${d.name}:${d.value}`).join("; ");
+        return `${r.selector} (${r.source}) { ${decls} }`;
+      })
+      .join(" | ");
+    if (rules) lines.push(`Matched rules: ${rules}`);
+  }
   if (pick.html_snippet) lines.push(`HTML: ${pick.html_snippet}`);
   return lines.join("\n");
 }
 
-function summarizeInlineStyles(styles: BrowserComputedStyles | undefined): string {
-  if (!styles) return "";
-  const keys: readonly (readonly [keyof BrowserComputedStyles, string])[] = [
-    ["display", "display"],
-    ["position", "position"],
-    ["font_size", "font"],
-    ["color", "color"],
-    ["background_color", "bg"],
-    ["gap", "gap"],
-    ["border_radius", "radius"],
-  ];
-  const parts: string[] = [];
-  for (const [key, label] of keys) {
-    const val = sanitizeInline(styles[key] ?? "", 64);
-    if (!val || DEFAULT_STYLE_VALUES.has(val)) continue;
-    parts.push(`${label}:${val}`);
+function summarizeInlineStyles(pick: BrowserElementPick): string {
+  const segments: string[] = [];
+  const styles = pick.styles;
+  if (styles) {
+    const keys: readonly (readonly [keyof BrowserComputedStyles, string])[] = [
+      ["display", "display"],
+      ["position", "position"],
+      ["font_size", "font"],
+      ["color", "color"],
+      ["background_color", "bg"],
+      ["gap", "gap"],
+      ["border_radius", "radius"],
+    ];
+    const parts: string[] = [];
+    for (const [key, label] of keys) {
+      const val = sanitizeInline(styles[key] ?? "", 64);
+      if (!val || DEFAULT_STYLE_VALUES.has(val)) continue;
+      parts.push(`${label}:${val}`);
+    }
+    if (parts.length > 0) {
+      segments.push(`styles={${parts.join("; ").replace(/[\[\]]/g, "")}}`);
+    }
   }
-  return parts.length > 0 ? ` styles={${parts.join("; ").replace(/[\[\]]/g, "")}}` : "";
+  const inlineStyle = sanitizeInline(pick.inline_style ?? "", 180).replace(/[\[\]]/g, "");
+  if (inlineStyle) {
+    segments.push(`inline={${inlineStyle}}`);
+  }
+  if (pick.custom_properties && pick.custom_properties.length > 0) {
+    const vars = pick.custom_properties
+      .slice(0, 6)
+      .map((p) => {
+        const name = sanitizeInline(p.name, 48).replace(/[\[\]]/g, "");
+        const val = sanitizeInline(p.value, 48).replace(/[\[\]]/g, "");
+        return name && val ? `${name}:${val}` : "";
+      })
+      .filter(Boolean);
+    if (vars.length > 0) {
+      segments.push(`vars={${vars.join("; ")}}`);
+    }
+  }
+  if (pick.matched_rules && pick.matched_rules.length > 0) {
+    const rules = pick.matched_rules
+      .slice(0, 4)
+      .map((r) => {
+        const sel = sanitizeInline(r.selector, 64).replace(/[\[\]]/g, "");
+        const decls = r.declarations
+          .slice(0, 4)
+          .map((d) => `${sanitizeInline(d.name, 32)}:${sanitizeInline(d.value, 48)}`)
+          .join("; ")
+          .replace(/[\[\]]/g, "");
+        return sel && decls ? `${sel}{${decls}}` : "";
+      })
+      .filter(Boolean);
+    if (rules.length > 0) {
+      segments.push(`rules={${rules.join(" | ")}}`);
+    }
+  }
+  return segments.length > 0 ? ` ${segments.join(" ")}` : "";
 }
 
 function summarizeInlineAncestors(pick: BrowserElementPick): string {
@@ -739,7 +830,7 @@ export function formatRichElementPrompt(
     const iframePart = pick.in_iframe ? ` iframe=${frameUrl || "(unknown)"}` : "";
     const textPart = text ? ` "${text}"` : "";
     const ancestorsPart = includeAncestors ? summarizeInlineAncestors(pick) : "";
-    const stylesPart = includeStyles ? summarizeInlineStyles(pick.styles) : "";
+    const stylesPart = includeStyles ? summarizeInlineStyles(pick) : "";
     return `${prefix}<${cleanSelector}> ${w}x${h}${testIdPart}${rolePart}${shadowPart}${iframePart}${textPart}${ancestorsPart}${stylesPart}`;
   });
 
