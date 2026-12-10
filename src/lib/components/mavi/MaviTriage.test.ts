@@ -59,6 +59,94 @@ describe("MaviApproval keyboard triage", () => {
     expect(source).toContain("if (!mod || event.altKey || event.shiftKey) return;");
     expect(source).toContain('void answer(denying ? "deny" : "allow");');
     expect(source).toContain('event.key === "Backspace" || event.key === "Delete"');
+    expect(source).toContain("if (!denying && allowBlocked) return;");
+    expect(source).toContain('if (decision === "allow" && allowBlocked) return;');
+  });
+
+  it("disables Allow when hiddenBytes is defined", () => {
+    const hiddenTool: ToolItem = {
+      ...sampleTool,
+      input: {},
+      approval: {
+        requestId: "req-hidden",
+        state: "open",
+        reason: null,
+        hiddenBytes: 1_500_000,
+      },
+    };
+    const { body } = render(MaviApproval, {
+      props: {
+        tool: hiddenTool,
+        root: "/repo",
+        onAnswer: async () => {},
+      },
+    });
+    expect(body).toContain("data-hidden-payload-note");
+    expect(body).toMatch(/<button[^>]*data-variant="primary"[^>]*disabled/);
+  });
+
+  it("disables Allow and renders a truncation notice when fallback JSON exceeds 2,000 characters", () => {
+    const largeTool: ToolItem = {
+      ...sampleTool,
+      name: "CustomTool",
+      input: { payload: "x".repeat(2500) },
+      approval: {
+        requestId: "req-large",
+        state: "open",
+        reason: null,
+      },
+    };
+    const { body } = render(MaviApproval, {
+      props: {
+        tool: largeTool,
+        root: "/repo",
+        onAnswer: async () => {},
+      },
+    });
+    expect(body).toContain("data-truncated-payload-note");
+    expect(body).toMatch(/<button[^>]*data-variant="primary"[^>]*disabled/);
+
+    const smallTool: ToolItem = {
+      ...largeTool,
+      input: { payload: "short" },
+    };
+    const { body: smallBody } = render(MaviApproval, {
+      props: {
+        tool: smallTool,
+        root: "/repo",
+        onAnswer: async () => {},
+      },
+    });
+    expect(smallBody).not.toContain("data-truncated-payload-note");
+    expect(smallBody).not.toMatch(/<button[^>]*data-variant="primary"[^>]*disabled/);
+  });
+
+  it("renders translated ACP execute commands in the Bash preview block with Allow enabled", () => {
+    const acpExecuteTool: ToolItem = {
+      ...sampleTool,
+      name: "Bash",
+      input: {
+        title: "Run tests",
+        command: "cargo test --lib",
+        raw_input: { cmd: "cargo test --lib" },
+        options: [],
+      },
+      approval: {
+        requestId: "req-acp-exec",
+        state: "open",
+        reason: null,
+      },
+    };
+    const { body } = render(MaviApproval, {
+      props: {
+        tool: acpExecuteTool,
+        root: "/repo",
+        onAnswer: async () => {},
+      },
+    });
+    expect(body).toContain("cargo test --lib");
+    expect(body).not.toContain("data-truncated-payload-note");
+    expect(body).not.toMatch(/<button[^>]*data-variant="primary"[^>]*disabled/);
   });
 });
 

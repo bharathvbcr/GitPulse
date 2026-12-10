@@ -44,9 +44,13 @@ export const MAVI_SSH_MODES: readonly MaviModeId[] = ["inspect", "ask", "edit"];
 export const MAVI_SSH_MODE_NOTE =
   "Waylode's command gate does not run on this host, so a remote thread offers Plan only, Ask first and Edit files.";
 
-/** The modes a thread may choose from: all of them on this Mac, three over ssh. */
-export function maviModesFor(remote: boolean): readonly (typeof MAVI_MODES)[number][] {
-  return remote ? MAVI_MODES.filter((m) => MAVI_SSH_MODES.includes(m.id)) : MAVI_MODES;
+/** Shown under an ungated local thread's mode list (Codex, ACP, or Claude without waylode-hook). */
+export const MAVI_UNGATED_MODE_NOTE =
+  "Waylode's command gate is not active for this thread, so it offers Plan only, Ask first and Edit files.";
+
+/** The modes a thread may choose from: all of them when command-gated locally, three when remote or ungated. */
+export function maviModesFor(remote: boolean, ungated = false): readonly (typeof MAVI_MODES)[number][] {
+  return remote || ungated ? MAVI_MODES.filter((m) => MAVI_SSH_MODES.includes(m.id)) : MAVI_MODES;
 }
 
 export interface StartRequest {

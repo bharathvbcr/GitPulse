@@ -490,6 +490,18 @@ pub fn translate_acp_event(event: &AcpEvent) -> TranslatedAcpEvent {
                 Some("execute") => "Bash",
                 _ => req.params.tool_call.title.as_deref().unwrap_or("Tool"),
             };
+            let mut input = json!({
+                "title": req.params.tool_call.title,
+                "raw_input": req.params.tool_call.raw_input,
+                "options": req.params.options,
+            });
+            if req.params.tool_call.kind.as_deref() == Some("execute") {
+                if let Some(command) =
+                    extract_acp_execute_command(req.params.tool_call.raw_input.as_ref())
+                {
+                    input["command"] = Value::String(command);
+                }
+            }
             out.lines.push(
                 json!({
                     "type": "control_request",
@@ -497,11 +509,7 @@ pub fn translate_acp_event(event: &AcpEvent) -> TranslatedAcpEvent {
                     "request": {
                         "subtype": "can_use_tool",
                         "tool_name": tool_name,
-                        "input": {
-                            "title": req.params.tool_call.title,
-                            "raw_input": req.params.tool_call.raw_input,
-                            "options": req.params.options,
-                        },
+                        "input": input,
                         "tool_use_id": req.request_id,
                     }
                 })
@@ -931,6 +939,35 @@ fn extract_file_change_paths(value: &Value) -> Vec<String> {
     paths
 }
 
+fn extract_acp_execute_command(raw_input: Option<&Value>) -> Option<String> {
+    let raw = raw_input?;
+    if let Some(s) = raw.as_str() {
+        return (!s.trim().is_empty()).then(|| s.to_owned());
+    }
+    let obj = raw.as_object()?;
+    for key in ["command", "cmd", "shell_command", "script"] {
+        let Some(val) = obj.get(key) else { continue };
+        if let Some(s) = val.as_str() {
+            if !s.trim().is_empty() {
+                if let Some(args) = obj.get("args").and_then(Value::as_array) {
+                    let arg_strs: Vec<&str> = args.iter().filter_map(Value::as_str).collect();
+                    if !arg_strs.is_empty() && arg_strs.len() == args.len() {
+                        return Some(format!("{s} {}", arg_strs.join(" ")));
+                    }
+                }
+                return Some(s.to_owned());
+            }
+        }
+        if let Some(arr) = val.as_array() {
+            let parts: Vec<&str> = arr.iter().filter_map(Value::as_str).collect();
+            if !parts.is_empty() && parts.len() == arr.len() {
+                return Some(parts.join(" "));
+            }
+        }
+    }
+    None
+}
+
 fn extract_cost_usd(value: &Value) -> Option<f64> {
     value
         .get("totalCostUsd")
@@ -1099,6 +1136,24 @@ mod tests {
             Signal::PermissionRequest {
                 request_id: "tc-9".into()
             }
+        );
+        let perm_val = prep.value.expect("permission line parses");
+        assert_eq!(perm_val["request"]["tool_name"], "Bash");
+        assert_eq!(perm_val["request"]["input"]["command"], "cargo test");
+
+        // Also verify `command`, argv array, and plain string shapes.
+        assert_eq!(
+            extract_acp_execute_command(Some(&json!({ "command": "git status" }))).as_deref(),
+            Some("git status")
+        );
+        assert_eq!(
+            extract_acp_execute_command(Some(&json!({ "command": ["cargo", "test", "--lib"] })))
+                .as_deref(),
+            Some("cargo test --lib")
+        );
+        assert_eq!(
+            extract_acp_execute_command(Some(&json!("echo hi"))).as_deref(),
+            Some("echo hi")
         );
     }
 }
