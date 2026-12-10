@@ -86,6 +86,8 @@ export interface NativeApprovalSheetOutcome {
   readonly signed_decision?: SignedApprovalDecision;
   readonly computed_input_sha256?: string;
   readonly error_message?: string;
+  /** True when Android Keystore regenerated a biometric-invalidated P-256 key; Desktop must re-pair/rotate. */
+  readonly key_regenerated?: boolean;
 }
 
 export interface DenyOnlySignRequest {
@@ -135,6 +137,8 @@ export interface NativeSteeringSheetOutcome {
   readonly signed_confirm?: SignedSteeringConfirm;
   readonly computed_text_sha256?: string;
   readonly error_message?: string;
+  /** True when Android Keystore regenerated a biometric-invalidated P-256 key; Desktop must re-pair/rotate. */
+  readonly key_regenerated?: boolean;
 }
 
 export interface VerifyApprovalDecisionParams {

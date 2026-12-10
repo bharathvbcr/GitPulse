@@ -1,4 +1,6 @@
 import Foundation
+import LocalAuthentication
+import Security
 import UIKit
 
 /// Native iOS Steering Confirmation Sheet (Opus #23 P1 steering authenticity).
@@ -109,6 +111,8 @@ private final class NativeSteeringViewController: UIViewController {
     private let deviceIdProvider: () throws -> String
     private let completion: ([String: Any]) -> Void
     private var completed = false
+    private var isSigning = false
+    private var actionButtons: [UIButton] = []
 
     init(
         hostId: String,
@@ -153,7 +157,7 @@ private final class NativeSteeringViewController: UIViewController {
 
     override func viewDidDisappear(_ animated: Bool) {
         super.viewDidDisappear(animated)
-        if !completed {
+        if (isBeingDismissed || isMovingFromParent) && !completed {
             completed = true
             completion(["status": "cancelled"])
         }
@@ -199,8 +203,10 @@ private final class NativeSteeringViewController: UIViewController {
             self?.signAndFinish()
         }
         let cancelBtn = makeButton(title: "Cancel", color: UIColor(white: 0.22, alpha: 1.0)) { [weak self] in
-            self?.finish(["status": "cancelled"])
+            guard let self = self, !self.isSigning else { return }
+            self.finish(["status": "cancelled"])
         }
+        actionButtons = [signBtn, cancelBtn]
 
         let stack = UIStackView(arrangedSubviews: [
             titleLabel,
@@ -235,46 +241,93 @@ private final class NativeSteeringViewController: UIViewController {
         return button
     }
 
-    private func signAndFinish() {
-        do {
-            let deviceId = try deviceIdProvider()
-            let nonce = UUID().uuidString.lowercased()
-            let issuedAt = Int64(Date().timeIntervalSince1970)
-            let expiresAt = issuedAt + ttlSec
+    private func setButtonsEnabled(_ enabled: Bool) {
+        for button in actionButtons {
+            button.isEnabled = enabled
+            button.alpha = enabled ? 1.0 : 0.5
+        }
+    }
 
-            let signingBytes = try WaylodeRustBridge.shared.buildSteeringSigningBytes(
-                hostId: hostId,
-                sessionKey: sessionKey,
-                requestId: requestId,
-                expectRoute: expectRoute,
-                textSha256: textSha256,
-                nonce: nonce,
-                issuedAt: issuedAt,
-                expiresAt: expiresAt
-            )
-            // Triggers Face ID / Touch ID via Secure Enclave `.biometryCurrentSet`.
-            let signatureDer = try signer(signingBytes)
-            finish([
-                "status": "signed",
-                "computed_text_sha256": textSha256,
-                "signed_confirm": [
-                    "host_id": hostId,
-                    "session_key": sessionKey,
-                    "request_id": requestId,
-                    "expect_route": expectRoute,
-                    "text_sha256": textSha256,
-                    "issued_at": issuedAt,
-                    "expires_at": expiresAt,
-                    "nonce": nonce,
-                    "device_id": deviceId,
-                    "sig_p256_der_b64": signatureDer.base64EncodedString(),
-                ],
-            ])
-        } catch {
-            finish([
-                "status": "biometric_failed",
-                "error_message": error.localizedDescription,
-            ])
+    private static func isUserCancellation(_ error: Error) -> Bool {
+        var current: NSError? = error as NSError
+        while let nsError = current {
+            if nsError.domain == NSOSStatusErrorDomain && nsError.code == Int(errSecUserCancel) {
+                return true
+            }
+            if nsError.domain == LAError.errorDomain {
+                let code = LAError.Code(rawValue: nsError.code)
+                if code == .userCancel || code == .systemCancel || code == .appCancel {
+                    return true
+                }
+            }
+            if nsError.code == Int(errSecUserCancel) {
+                return true
+            }
+            current = nsError.userInfo[NSUnderlyingErrorKey] as? NSError
+        }
+        return false
+    }
+
+    private func signAndFinish() {
+        guard !isSigning, !completed else { return }
+        isSigning = true
+        setButtonsEnabled(false)
+
+        let hostId = self.hostId
+        let sessionKey = self.sessionKey
+        let requestId = self.requestId
+        let expectRoute = self.expectRoute
+        let textSha256 = self.textSha256
+        let ttlSec = self.ttlSec
+        let signer = self.signer
+        let deviceIdProvider = self.deviceIdProvider
+
+        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+            let outcome: [String: Any]
+            do {
+                let deviceId = try deviceIdProvider()
+                let nonce = UUID().uuidString.lowercased()
+                let issuedAt = Int64(Date().timeIntervalSince1970)
+                let expiresAt = issuedAt + ttlSec
+
+                let signingBytes = try WaylodeRustBridge.shared.buildSteeringSigningBytes(
+                    hostId: hostId,
+                    sessionKey: sessionKey,
+                    requestId: requestId,
+                    expectRoute: expectRoute,
+                    textSha256: textSha256,
+                    nonce: nonce,
+                    issuedAt: issuedAt,
+                    expiresAt: expiresAt
+                )
+                // Triggers Face ID / Touch ID via Secure Enclave `.biometryCurrentSet`.
+                let signatureDer = try signer(signingBytes)
+                outcome = [
+                    "status": "signed",
+                    "computed_text_sha256": textSha256,
+                    "signed_confirm": [
+                        "host_id": hostId,
+                        "session_key": sessionKey,
+                        "request_id": requestId,
+                        "expect_route": expectRoute,
+                        "text_sha256": textSha256,
+                        "issued_at": issuedAt,
+                        "expires_at": expiresAt,
+                        "nonce": nonce,
+                        "device_id": deviceId,
+                        "sig_p256_der_b64": signatureDer.base64EncodedString(),
+                    ],
+                ]
+            } catch {
+                let status = Self.isUserCancellation(error) ? "cancelled" : "biometric_failed"
+                outcome = [
+                    "status": status,
+                    "error_message": error.localizedDescription,
+                ]
+            }
+            DispatchQueue.main.async {
+                self?.finish(outcome)
+            }
         }
     }
 
