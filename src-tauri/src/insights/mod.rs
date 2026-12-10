@@ -20,6 +20,7 @@ mod merge_adv_tests;
 pub mod merge_conflicts;
 #[cfg(test)]
 mod merge_conflicts_bench_tests;
+pub mod ref_collision;
 pub mod spend;
 
 pub use crate::engine::worktree::ScanDeadline;

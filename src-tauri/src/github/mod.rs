@@ -7,11 +7,19 @@ use crate::engine::process::{
 use crate::ipc_error::CommandError;
 pub mod actions;
 pub mod avatars;
+pub mod check_runs;
 pub mod ci_watch_playbook;
 pub mod forge;
 pub mod outcome;
 pub mod pr_worktree;
+pub mod presence_join;
 pub mod snapshot;
+pub mod webhook_service;
+pub use check_runs::{
+    CheckAnnotationLevel, CheckRunAction, CheckRunAnnotation, CheckRunConclusion, CheckRunOutput,
+    CheckRunPublisher, CheckRunResponse, CheckRunStatus, CreateCheckRunRequest,
+    GitHubCheckRunsClient, InstallationTokenPermissions, UpdateCheckRunRequest,
+};
 /// Used by the crash report's commands, which only the app registers.
 #[cfg_attr(not(feature = "gui"), allow(dead_code))]
 pub(crate) mod upstream;
