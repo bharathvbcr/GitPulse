@@ -1168,8 +1168,10 @@ uploaded by `.github/workflows/benches.yml` (nightly 05:37 UTC and
 * a run from another runner class is refused (exit 2), never compared; times are
   only comparable within one class;
 * **no baseline for the class is exit 2, never 0**: a check that could not run is
-  not a check that passed. Seed a class by running `benches.yml` by hand,
-  downloading the `bench-<runner>` artifact and
+  not a check that passed. Seed or refresh a class by triggering `benches.yml`
+  via `workflow_dispatch` with `capture_baseline: true` and downloading the
+  `bench-baseline-<runner>` artifact into `src-tauri/benches/baselines/<runner>.json`
+  for PR review, or locally with
   `node scripts/bench-compare.mjs --results <dir> --write-baseline src-tauri/benches/baselines/<runner>.json`.
 
 Exit codes: 0 no regression, 1 a regression, 2 the comparison could not run. The
@@ -1177,12 +1179,18 @@ report prints the host-load ratio next to every bench; **a time failure on a hos
 the JSON shows loaded (ratio above 1) is a reason to re-run, not a finding**.
 Counter failures are not load-dependent.
 
-Committed baselines: `local-macos-aarch64` (below, re-seeded after the lag-audit Waves 1 and 2). `ubuntu-latest` and
-`macos-latest` have **no committed baseline yet**; until the first
-`workflow_dispatch` seeds them, the scheduled job runs every bench in smoke mode
-(which has to pass), prints a notice that no baseline is committed, and compares
-nothing (`benches.yml`, `4797eb40`). The `bench-<runner>` artifact is that run's
-measurement.
+Committed baselines: `local-macos-aarch64` (below, re-seeded after the lag-audit
+Waves 1 and 2), `ubuntu-latest`, and `macos-latest`. Nightly scheduled runs and
+normal `workflow_dispatch` runs execute all 21 shared-harness benchmarks in smoke
+mode on both `ubuntu-latest` and `macos-latest` and invoke
+`scripts/bench-compare.mjs --results bench-results --baseline src-tauri/benches/baselines/<runner>.json`
+unconditionally — a missing baseline fails closed with exit code 2, and a
+work-counter change or gated timing regression fails with exit code 1. To seed or
+refresh runner baselines intentionally, trigger `.github/workflows/benches.yml`
+via `workflow_dispatch` with `capture_baseline: true`; the job generates a
+schema-1 baseline file with `--write-baseline` and uploads it as the
+`bench-baseline-<runner>` artifact for manual review in a pull request (CI never
+auto-commits).
 
 ### What each bench measures, and the audit card it is the baseline for
 
@@ -2220,12 +2228,12 @@ counter was changed in that bench. Its min-of-N (349.1 ms) was left as it is;
 the fresh run measured 321.2 ms with the extra four processes, so the time gate
 is not weakened by the counter change.
 
-`.github/workflows/benches.yml` runs a fixed `BENCHES` list that does not name
-`graph_spawns` or `churn_spawns`. A class with a committed baseline that carries
-them would fail the compare with "baselined but produced no report". Only
-`local-macos-aarch64` carries a baseline today, and it is compared by hand; add
-both benches to that list in the same change that seeds `ubuntu-latest` or
-`macos-latest`.
+`.github/workflows/benches.yml` now runs all 21 shared-harness benchmarks
+(including `graph_spawns`, `churn_spawns`, and the other previously omitted
+benches) in smoke mode and compares against the committed `ubuntu-latest.json`
+and `macos-latest.json` baselines. Refresh runner baselines via
+`workflow_dispatch` with `capture_baseline: true` and commit the uploaded
+`bench-baseline-<runner>` artifact in a pull request.
 
 
 ## 2026-10-19: merge-tree per pair on a 2,000-file repository (ft-9cfd4d7403d5703225e3d7db97145421)
@@ -2540,7 +2548,7 @@ Shared reads (`src/lib/ipc/sharedReads.ts`, the map in `invoke.ts`) join an in-f
 
 ## 2026-10-24: notification worker msgs/sec (ft-9cfd547403d57c1725e3ccdb97144170, S1-08; row in ft-c0d9313f)
 
-`alerts_worker_throughput` (N = 9, release, 18 cpus): 50,000 notices per sample over 64 sessions through `alerts::try_offer`, the 64-slot queue and the real worker, a full queue retried. Measured as an ignored test (`cargo test --release --manifest-path src-tauri/Cargo.toml --test alerts_worker_throughput -- --ignored --nocapture`), because `Cargo.toml` was held. It is now a `[[bench]]` on the shared harness (`cargo bench --manifest-path src-tauri/Cargo.toml --bench alerts_worker_throughput`) and is in `benches.yml`'s `BENCHES`; `ubuntu-latest` and `macos-latest` have no committed baseline at all (so the scheduled compare step notices that and compares nothing, per `4797eb40`), and `local-macos-aarch64` does not carry this bench (a by-hand compare against it notes "ran but has no baseline" and does not fail). Its first baseline is the `bench-<runner>` artifact of a scheduled or manual `benches.yml` run, committed with `scripts/bench-compare.mjs --write-baseline`.
+`alerts_worker_throughput` (N = 9, release, 18 cpus): 50,000 notices per sample over 64 sessions through `alerts::try_offer`, the 64-slot queue and the real worker, a full queue retried. Measured as an ignored test (`cargo test --release --manifest-path src-tauri/Cargo.toml --test alerts_worker_throughput -- --ignored --nocapture`), because `Cargo.toml` was held. It is now a `[[bench]]` on the shared harness (`cargo bench --manifest-path src-tauri/Cargo.toml --bench alerts_worker_throughput`) and is in `benches.yml`'s `BENCHES`, covered by the committed `ubuntu-latest` and `macos-latest` baselines (and refreshed via `workflow_dispatch` with `capture_baseline: true`, or locally with `scripts/bench-compare.mjs --write-baseline`); `local-macos-aarch64` does not carry this bench (a by-hand compare against it notes "ran but has no baseline" and does not fail).
 
 | row | min | p50 | notices/s at min |
 | --- | --- | --- | --- |
