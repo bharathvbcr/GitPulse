@@ -22,7 +22,8 @@ import { formatError } from "../ui/formatError";
 import { plural, shortHash } from "../format";
 import { describeResetPreview } from "./resetPreview";
 import { historySelectionLabel } from "../views/historyList";
-import type { ResetMode, ResetPreview } from "./types";
+import type { ResetPreview } from "./types";
+import type { ResetMode } from "../repos/storeTypes";
 
 export const RESET_MODE_OPTIONS: readonly SelectPromptOption[] = [
   {

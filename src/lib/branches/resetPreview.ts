@@ -1,4 +1,5 @@
-import type { ResetMode, ResetPreview } from "./types";
+import type { ResetPreview } from "./types";
+import type { ResetMode } from "../repos/storeTypes";
 import { plural, shortHash } from "../format";
 
 const MODE_NOTES: Record<ResetMode, string> = {
