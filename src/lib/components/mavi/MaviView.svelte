@@ -362,7 +362,6 @@
           message={`Mavi couldn't reach its host: ${initError}`}
           retrying={retryingInit}
           onRetry={() => void retryInit()}
-          onDismiss={() => (initError = null)}
           testId="mavi-init-error"
         />
       </div>

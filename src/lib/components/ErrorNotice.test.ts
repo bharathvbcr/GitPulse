@@ -75,10 +75,16 @@ describe("ErrorNotice", () => {
     expect(normal).toContain("<svg");
     expect(compact).not.toContain("<svg");
   });
+
+  it("wires Retry and Dismiss button onclick handlers to onRetry and onDismiss", () => {
+    const src = read("ErrorNotice.svelte");
+    expect(src).toMatch(/onclick=\{onRetry\}/);
+    expect(src).toMatch(/onclick=\{onDismiss\}/);
+  });
 });
 
 describe("ErrorNotice and formatError wiring across Mavi, Settings, and Worktrees", () => {
-  it("wires MaviView init error to ErrorNotice with retryInit and dismiss", () => {
+  it("wires MaviView init error to ErrorNotice with retryInit and keeps retry available", () => {
     const src = read("mavi/MaviView.svelte");
     expect(src).toContain("async function retryInit()");
     expect(src).toContain("await maviStore.init();");
@@ -86,7 +92,7 @@ describe("ErrorNotice and formatError wiring across Mavi, Settings, and Worktree
     expect(src).toContain('formatError(e, "mavi")');
     expect(src).toContain("<ErrorNotice");
     expect(src).toContain("onRetry={() => void retryInit()}");
-    expect(src).toContain("onDismiss={() => (initError = null)}");
+    expect(src).not.toContain("onDismiss={() => (initError = null)}");
     expect(src).toContain("retrying={retryingInit}");
   });
 

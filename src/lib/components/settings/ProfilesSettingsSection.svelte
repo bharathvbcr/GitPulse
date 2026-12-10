@@ -51,12 +51,27 @@
     errorMsg = null;
   }
 
+  function parseImportJson(): { ok: true; value: unknown } | { ok: false; error: string } {
+    try {
+      return { ok: true, value: JSON.parse(importJson) };
+    } catch (e) {
+      return {
+        ok: false,
+        error: e instanceof SyntaxError ? `Invalid JSON: ${e.message}` : formatError(e, "settings:profiles"),
+      };
+    }
+  }
+
   async function importProfile() {
     errorMsg = null;
     statusMsg = null;
+    const parsed = parseImportJson();
+    if (!parsed.ok) {
+      errorMsg = parsed.error;
+      return;
+    }
     try {
-      const parsed = JSON.parse(importJson);
-      const res = validateProfileImport(parsed);
+      const res = validateProfileImport(parsed.value);
       if (!res.ok) {
         errorMsg = res.errors.join("; ");
         return;
@@ -92,9 +107,13 @@
 
   async function handleImportTools() {
     errorMsg = null;
+    const parsed = parseImportJson();
+    if (!parsed.ok) {
+      errorMsg = parsed.error;
+      return;
+    }
     try {
-      const parsed = JSON.parse(importJson) as Record<string, unknown>;
-      await importToolsConfig(parsed);
+      await importToolsConfig(parsed.value as Record<string, unknown>);
       statusMsg = "Imported portable tools.json settings. Protection modes are never imported.";
     } catch (e) {
       errorMsg = formatError(e, "settings:profiles");
