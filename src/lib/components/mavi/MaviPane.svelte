@@ -58,6 +58,7 @@
   import { STATUS_LABEL, statusTone, targetLabel } from "../../mavi/threads";
   import { maviPrefs } from "../../mavi/prefs.svelte";
   import { LAYERS } from "../../ui/layers";
+  import { describeError } from "../../ui/copy/describeFailure";
   import MaviTimeline from "./MaviTimeline.svelte";
   import MaviComposer from "./MaviComposer.svelte";
   import MaviChildTabs from "./MaviChildTabs.svelte";
@@ -333,7 +334,7 @@
         picked.map((info) => attachmentDraftFromInfo(info, targetRoot)),
       );
     } catch (e) {
-      toastStore.warning(`Couldn't pick files: ${e instanceof Error ? e.message : String(e)}`);
+      toastStore.warning(`Couldn't pick files: ${describeError(e, "mavi:pick-files")}`);
     }
   }
 
@@ -356,7 +357,7 @@
         skipped,
       );
     } catch (e) {
-      toastStore.warning(`Couldn't attach files: ${e instanceof Error ? e.message : String(e)}`);
+      toastStore.warning(`Couldn't attach files: ${describeError(e, "mavi:attach-files")}`);
     }
   }
 
@@ -365,7 +366,7 @@
       const drafts = await readBrowserFiles(files);
       mergeDraftAttachments(key, drafts);
     } catch (e) {
-      toastStore.warning(`Couldn't attach files: ${e instanceof Error ? e.message : String(e)}`);
+      toastStore.warning(`Couldn't attach files: ${describeError(e, "mavi:attach-files")}`);
     }
   }
 
@@ -552,7 +553,7 @@
         resumeAck = false;
       }
     } catch (e) {
-      resumeError = e instanceof Error ? e.message : String(e);
+      resumeError = describeError(e, "mavi:resume");
     } finally {
       resuming = false;
     }
@@ -825,7 +826,7 @@
                     resumeAck = false;
                     resumeError = null;
                     return maviStore.setMode(record.key, next, false).catch((e) => {
-                      resumeError = e instanceof Error ? e.message : String(e);
+                      resumeError = describeError(e, "mavi:mode");
                     });
                   }}
                 />
@@ -858,7 +859,7 @@
                     resumeAck = false;
                     resumeError = null;
                     return maviStore.setMode(record.key, next, false).catch((e) => {
-                      resumeError = e instanceof Error ? e.message : String(e);
+                      resumeError = describeError(e, "mavi:mode");
                     });
                   }}
                 />

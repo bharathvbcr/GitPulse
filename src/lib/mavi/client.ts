@@ -68,7 +68,7 @@ export const maviClient = {
   send: (id: string, text: string, attachments?: readonly MaviAttachmentInput[]) =>
     invoke<number>("cmd_mavi_send", attachments?.length ? { id, text, attachments } : { id, text }),
   pickFiles: (defaultDir?: string | null) =>
-    invoke<MaviAttachmentInfo[]>("cmd_mavi_pick_files", { defaultDir: defaultDir ?? null }),
+    invoke<MaviAttachmentInfo[]>("cmd_mavi_pick_files", { defaultDir: defaultDir ?? null }, { deadlineMs: Infinity }),
   inspectAttachments: (paths: readonly string[]) =>
     invoke<MaviAttachmentInfo[]>("cmd_mavi_inspect_attachments", { paths }),
   answer: (id: string, requestId: string, decision: "allow" | "deny", message?: string) =>

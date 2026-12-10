@@ -29,7 +29,7 @@
     unleasedLine,
     waiterCells,
   } from "../../health/leases";
-  import { describeFailure, type FailureCopy } from "../../ui/copy/describeFailure";
+  import { describeError, describeFailure, type FailureCopy } from "../../ui/copy/describeFailure";
   import { createAdaptiveTimer } from "../../runtime/adaptiveTimer";
 
   // Slower than the card above it: this reads the process table and the lease
@@ -86,7 +86,7 @@
     try {
       outcome = await parkSession(terminalSession);
     } catch (cause) {
-      outcome = cause instanceof Error ? cause.message : String(cause);
+      outcome = describeError(cause, "host-load:park");
     } finally {
       parking = null;
       void refresh();

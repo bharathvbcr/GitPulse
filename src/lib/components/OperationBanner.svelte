@@ -18,7 +18,7 @@
 <script lang="ts">
   import { get } from "svelte/store";
   import { keyedList } from "../ui/eachKeys";
-  import { describeFailure } from "../ui/copy/describeFailure";
+  import { describeError, describeFailure } from "../ui/copy/describeFailure";
   import { invoke } from "../ipc/invoke";
   import { repoStore } from "../stores/repoStore";
   import { toastStore } from "../stores/toastStore";
@@ -49,7 +49,7 @@
       await repoStore.refresh(repoPath);
       return { ok: true, output: (res.stdout_tail || res.stderr_tail || "").trim() };
     } catch (err) {
-      return { ok: false, error: err instanceof Error ? err.message : String(err) };
+      return { ok: false, error: describeError(err, "operation-banner:bisect") };
     }
   }
 

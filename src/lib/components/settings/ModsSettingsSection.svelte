@@ -5,6 +5,7 @@
   import Checkbox from "../Checkbox.svelte";
   import { MOD_CHANGED_MESSAGE, describeSlotNode, unchangedSinceShown } from "../../mods/consent";
   import type { InstalledModView } from "../../mods/types";
+  import { describeError } from "../../ui/copy/describeFailure";
 
   let installSource = $state("");
   let busy = $state(false);
@@ -26,7 +27,7 @@
       installSource = "";
       feedback = "Mod installed and verified.";
     } catch (e) {
-      errorMsg = e instanceof Error ? e.message : String(e);
+      errorMsg = describeError(e, "mods:install");
     } finally {
       busy = false;
     }
@@ -47,7 +48,7 @@
       }
       await modStore.setEnabled(mod.manifest.id, true, mod.contentSha256);
     } catch (e) {
-      errorMsg = e instanceof Error ? e.message : String(e);
+      errorMsg = describeError(e, "mods:enable");
     }
   }
 
@@ -57,7 +58,7 @@
     try {
       await modStore.setSafeMode(enable, enable ? "Toggled from Settings → Mods" : undefined);
     } catch (e) {
-      errorMsg = e instanceof Error ? e.message : String(e);
+      errorMsg = describeError(e, "mods:safe-mode");
     } finally {
       busy = false;
     }
@@ -186,7 +187,7 @@
                     void enableShown(mod);
                   } else {
                     void modStore.setEnabled(mod.manifest.id, false).catch((e) => {
-                      errorMsg = e instanceof Error ? e.message : String(e);
+                      errorMsg = describeError(e, "mods:disable");
                     });
                   }
                 }}

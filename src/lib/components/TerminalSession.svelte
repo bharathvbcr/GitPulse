@@ -6,6 +6,7 @@
   import { displayName, sameRepo, type PathIdentityOptions } from "../repos/paths";
   import type { LinkAction } from "../terminal/links";
   import type { ResolvedPathTarget } from "../files/explorerFolder";
+  import { describeError } from "../ui/copy/describeFailure";
 
   interface TermDims {
     cols: number;
@@ -206,7 +207,7 @@
         }
       } catch (err) {
         if (!firstError) {
-          firstError = err instanceof Error ? err.message : String(err);
+          firstError = describeError(err, "terminal:link-probe");
         }
       }
       return null;
@@ -325,7 +326,6 @@
   import { interfaceStore } from "../stores/interfaceStore";
   import { harnessStore } from "../stores/harnessStore";
   import { themeStore } from "../stores/themeStore";
-  import { describeError } from "../ui/copy/describeFailure";
   import { createSessionLifecycle } from "../terminal/sessionLifecycle";
   import { settleKill, type KillOutcome } from "../terminal/killOrigin";
   import { CONTEXT_READ_MS, terminalDeadline } from "../terminal/inputQueue";

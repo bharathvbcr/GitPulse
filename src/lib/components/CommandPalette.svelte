@@ -15,6 +15,7 @@
   import { shellOwnsKey } from "../keyboard/terminalFocus";
   import { hostPlatform } from "../stores/platformStore";
   import { platformChord, shortcutTextLabel } from "../ui/platformCopy";
+  import { describeError } from "../ui/copy/describeFailure";
   import { checkoutNameFor, highlightMatches } from "../branches/groupBranches";
   import LanguageLogo from "./LanguageLogo.svelte";
   import { scrollEdgeFade } from "../ui/scrollEdgeFade";
@@ -219,7 +220,7 @@
       if (!command.keepOpen) history = recordFrecency(history, command.id, storage());
       if (!command.keepOpen && openEpoch === epoch) close();
     } catch (error) {
-      const message = error instanceof Error ? error.message : String(error);
+      const message = describeError(error, "command-palette");
       if (isOpen && openEpoch === epoch) actionError = message;
       else repoStore.setError(message);
     } finally { pendingAction = null; }

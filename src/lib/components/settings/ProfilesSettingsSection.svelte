@@ -9,6 +9,7 @@
     validateProfileImport,
   } from "../../settings/profiles";
   import { exportToolsConfig, importToolsConfig } from "../../mods/modStore";
+  import { describeError } from "../../ui/copy/describeFailure";
 
   /**
    * Which card to draw. Settings stamps each card as its own catalog row (one
@@ -72,7 +73,7 @@
           ? `Imported "${res.name}" (skipped ${res.skippedFields.join(", ")}).`
           : `Imported "${res.name}".`;
     } catch (e) {
-      errorMsg = e instanceof Error ? e.message : String(e);
+      errorMsg = describeError(e, "profiles:import");
     }
   }
 
@@ -84,7 +85,7 @@
       statusMsg =
         "Exported portable tools.json settings. Secrets and protection modes are not included.";
     } catch (e) {
-      errorMsg = e instanceof Error ? e.message : String(e);
+      errorMsg = describeError(e, "profiles:export-tools");
     }
   }
 
@@ -95,7 +96,7 @@
       await importToolsConfig(parsed);
       statusMsg = "Imported portable tools.json settings. Protection modes are never imported.";
     } catch (e) {
-      errorMsg = e instanceof Error ? e.message : String(e);
+      errorMsg = describeError(e, "profiles:import-tools");
     }
   }
 </script>

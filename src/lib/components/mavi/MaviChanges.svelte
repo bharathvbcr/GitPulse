@@ -20,6 +20,7 @@
   import { currentRepoPath, repoStore } from "../../stores/repoStore";
   import { requestReveal } from "../../files/revealRequests";
   import { openInPreferredEditor, reportEditorFailure } from "../../desktop/openInEditor";
+  import { describeError } from "../../ui/copy/describeFailure";
 
   let {
     thread,
@@ -71,16 +72,19 @@
     return `${sessionId ?? ""}:${change.path}:${change.turns[change.turns.length - 1] ?? 0}`;
   }
 
-  async function loadPatch(change: FileChange) {
+  async function loadPatch(change: FileChange, force = false) {
     const key = patchKey(change);
-    if (!sessionId || fetched[key] !== undefined) return;
+    if (!sessionId) return;
+    const existing = fetched[key];
+    if (existing === "loading") return;
+    if (!force && existing !== undefined) return;
     fetched[key] = "loading";
     try {
       const diff = await maviClient.fileDiff(sessionId, change.path);
       const parsed = parsePatch(diff.patch);
       fetched[key] = { ...parsed, truncated: diff.truncated };
     } catch (e) {
-      fetched[key] = { error: e instanceof Error ? e.message : String(e) };
+      fetched[key] = { error: describeError(e, "mavi:file-diff") };
     }
   }
 
@@ -260,7 +264,19 @@
                 {#if patch === "loading" || patch === undefined}
                   <p class="text-meta text-textMuted">Reading the change…</p>
                 {:else if "error" in patch}
-                  <p class="text-meta text-danger" role="alert">{patch.error}</p>
+                  <div class="flex flex-col items-start gap-1.5">
+                    <p class="text-meta text-danger" role="alert">{patch.error}</p>
+                    <button
+                      type="button"
+                      class="gp-btn"
+                      data-variant="ghost"
+                      data-size="sm"
+                      data-testid="mavi-change-retry"
+                      onclick={() => void loadPatch(change, true)}
+                    >
+                      Try again
+                    </button>
+                  </div>
                 {:else if patch.binary}
                   <p class="text-meta text-textMuted">A binary file changed.</p>
                 {:else if patch.hunks.length === 0}

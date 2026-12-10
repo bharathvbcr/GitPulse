@@ -292,7 +292,8 @@ describe("workbench request deadlines and cancellation (ft-3b404cb4)", () => {
       expect(settled).toBe("rejected");
       expect(error).toBeInstanceOf(WorkbenchError);
       expect((error as WorkbenchError).code).toBe("transport_error");
-      expect((error as WorkbenchError).message).toMatch(/cmd_workbench_request timed out after 30 s/);
+      expect((error as WorkbenchError).message).toMatch(/The request timed out after 30 s/);
+      expect((error as WorkbenchError).message).not.toContain("cmd_workbench_request");
     } finally {
       native.mockReset();
       vi.useRealTimers();
@@ -318,7 +319,8 @@ describe("workbench request deadlines and cancellation (ft-3b404cb4)", () => {
       expect(settled).toBe("rejected");
       expect(error).toBeInstanceOf(WorkbenchError);
       expect((error as WorkbenchError).code).toBe("transport_error");
-      expect((error as WorkbenchError).message).toMatch(/cmd_workbench_request timed out after 30 s/);
+      expect((error as WorkbenchError).message).toMatch(/The request timed out after 30 s/);
+      expect((error as WorkbenchError).message).not.toContain("cmd_workbench_request");
     } finally {
       native.mockReset();
       vi.useRealTimers();
