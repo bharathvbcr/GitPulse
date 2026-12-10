@@ -48,10 +48,24 @@ describe("bun audit ignores", () => {
     expect(ignoreProblems(workflow, new Date())).toEqual([]);
   });
 
-  it("still audits: the job runs bun audit and the ignore is the only relaxation", () => {
+  it("still audits: every matrix invocation runs bun audit and ignores stay scoped to root", () => {
     const audits = workflow.split("\n").filter((l) => /^\s+run: bun audit\b/.test(l));
-    expect(audits).toHaveLength(1);
-    expect(audits[0]).toMatch(/^\s+run: bun audit(?: --ignore=GHSA-[0-9a-z-]+)+$/);
+    expect(audits.length).toBeGreaterThanOrEqual(2);
+    for (const line of audits) {
+      expect(line).toMatch(/^\s+run: bun audit(?: --ignore=GHSA-[0-9a-z-]+)*$/);
+    }
+    expect(
+      audits.some((line) => /^\s+run: bun audit\s*$/.test(line)),
+      "clean packages run bun audit with zero ignores",
+    ).toBe(true);
+    const lines = workflow.split("\n");
+    for (const [index, line] of lines.entries()) {
+      if (!/^\s+run: bun audit\b/.test(line) || !line.includes("--ignore=")) continue;
+      const stepHead = lines.slice(Math.max(0, index - 4), index).join("\n");
+      expect(stepHead, `line ${index + 1}: --ignore flags must be scoped to the root target`).toMatch(
+        /^\s+if:\s*matrix\.working-directory\s*==\s*'\.'\s*$/m,
+      );
+    }
   });
 
   describe("the rule fails on the shapes it is for", () => {
@@ -59,6 +73,9 @@ describe("bun audit ignores", () => {
       `    steps:\n${comment}\n      - name: bun audit\n        run: ${run}\n`;
     const today = new Date("2026-11-16T00:00:00Z");
 
+    it("accepts a zero-ignore bun audit command for clean packages", () => {
+      expect(ignoreProblems(withLine("bun audit", ""), today)).toEqual([]);
+    });
     it("accepts a named, dated ignore", () => {
       expect(ignoreProblems(withLine("bun audit --ignore=GHSA-gcqx-w48m-w2h4"), today)).toEqual([]);
     });
