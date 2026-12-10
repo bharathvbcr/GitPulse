@@ -416,4 +416,35 @@ describe("FileViewer", () => {
     const persist = source.slice(source.indexOf("function persistTabs"), source.indexOf("function previewFile"));
     expect(persist).toContain("if (isExplorerBrowseFolder(repo)) return;");
   });
+
+  it("reloads the active file when HEAD moves for a clean repository tab, skipping browse folders", () => {
+    expect(source).toContain('import { currentHeadTip } from "../stores/headTip";');
+    const reloadEffectStart = source.indexOf("const activeStatusCode = $derived(");
+    const reloadEffectEnd = source.indexOf("viewerLease?.release();", reloadEffectStart);
+    const reloadEffect = source.slice(reloadEffectStart, reloadEffectEnd);
+    expect(reloadEffect).toContain('const head = isBrowseFolder ? "" : $currentHeadTip;');
+    expect(reloadEffect).toContain("${code}\\u0000${head}");
+    expect(reloadEffect).toContain("void loadDocument(repo, path, { force: true });");
+  });
+
+  it("renders a manual refresh button in the file toolbar wired to reloadFromDisk with loading spin", () => {
+    expect(source).toContain("RotateCw");
+    const toolbarStart = source.indexOf('aria-label="Copy relative path"');
+    const toolbarEnd = source.indexOf("{#if !isBrowseFolder}", toolbarStart);
+    const toolbar = source.slice(toolbarStart, toolbarEnd);
+    expect(toolbar).toContain('aria-label="Refresh file from disk"');
+    expect(toolbar).toContain('title="Refresh file from disk"');
+    expect(toolbar).toContain("onclick={() => void reloadFromDisk()}");
+    expect(toolbar).toContain('<RotateCw size={12} class={isLoadingFile ? "animate-spin" : ""} />');
+  });
+
+  it("routes App repo-changed and polled updates to refreshHeldDocuments", () => {
+    const appSource = readFileSync(join(here, "../../../App.svelte"), "utf8");
+    expect(appSource).toContain('import { refreshHeldDocuments } from "./lib/files/openDocuments";');
+    const targetsStart = appSource.indexOf("const fileDerivedTargets = {");
+    const targetsEnd = appSource.indexOf("};", targetsStart);
+    const targets = appSource.slice(targetsStart, targetsEnd);
+    expect(targets).toContain("openDocuments: (repo: string, touched: RepoChange | null) =>");
+    expect(targets).toContain("refreshHeldDocuments(repo, touched)");
+  });
 });

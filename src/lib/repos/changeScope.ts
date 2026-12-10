@@ -82,6 +82,8 @@ export interface RepoChangeTargets {
   metrics(path: string, change: RepoChange | null): void;
   codeIndex(path: string): void;
   docs(path: string): void;
+  /** Held open documents whose on-disk content may have changed. */
+  openDocuments(path: string, change: RepoChange | null): void;
 }
 
 /**
@@ -97,6 +99,9 @@ export function routeRepoChange(
   targets.repoState(path);
   if (!path || blocked) return;
   targets.metrics(path, change);
-  if (!change || dependsOnWorktreeContent(change)) targets.codeIndex(path);
+  if (!change || dependsOnWorktreeContent(change)) {
+    targets.codeIndex(path);
+    targets.openDocuments(path, change);
+  }
   if (!change || dependsOnDocuments(change)) targets.docs(path);
 }
