@@ -36,6 +36,13 @@ Closes #
 - [ ] `bun run check:release` passes (`package.json`,
       `tauri.conf.json`, `Cargo.toml`, and `Cargo.lock` all name one version).
 
+**If this PR claims a Waylode Labs bounty (optional):**
+
+- [ ] Linked bounty issue (`Closes #` above) carries `bounty:eligible` and an active `bounty:claimed` lock under my GitHub account on [waylode.vbcr.dev/bounties](https://waylode.vbcr.dev/bounties).
+- [ ] Claim ID (from the Labs Bounty Portal): `claim_`
+- [ ] Every commit in this PR is signed off under DCO 1.1 (`git commit -s` / `Signed-off-by:`) and authored by my GitHub account.
+- [ ] I understand awarded credits are non-transferable and locked exclusively to the Manvi harness AWS Bedrock pool and sandboxed agent VMs.
+
 **Documentation:**
 
 - [ ] User-visible behaviour is reflected in the README or `docs/`.

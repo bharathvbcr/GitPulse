@@ -697,10 +697,52 @@ see [TRADEMARKS.md](TRADEMARKS.md).
 
 ### Looking for something to work on?
 
+- **[Waylode Labs Bounty Portal](https://waylode.vbcr.dev/bounties)** — browse open
+  `bounty:eligible` issues, view remaining 50-user cohort slots, reserve a 7-day
+  claim lock, and track scoped compute credit payouts.
 - **[docs/GOOD_FIRST_ISSUES.md](docs/GOOD_FIRST_ISSUES.md)** — a curated backlog of
   scoped, self-contained tasks with the files to touch and how to verify each one.
-- Issues labelled [`good first issue`](https://github.com/bharathvbcr/GitPulse/labels/good%20first%20issue)
-  and [`help wanted`](https://github.com/bharathvbcr/GitPulse/labels/help%20wanted).
+- Issues labelled [`good first issue`](https://github.com/bharathvbcr/GitPulse/labels/good%20first%20issue),
+  [`help wanted`](https://github.com/bharathvbcr/GitPulse/labels/help%20wanted), and
+  [`bounty:eligible`](https://github.com/bharathvbcr/GitPulse/labels/bounty%3Aeligible).
+
+### Waylode Labs Bounty Program
+
+Early testers in the **50-user Waylode Labs cohort** can earn non-transferable compute
+credits for scoped contributions. Awarded credits are locked exclusively to the
+**Manvi harness AWS Bedrock pool** and **sandboxed agent VMs** under hard monthly spend
+caps (cash payouts are not offered).
+
+#### Claim flow and 7-day TTL rules
+
+1. **Sign in on the portal:** Open [waylode.vbcr.dev/bounties](https://waylode.vbcr.dev/bounties)
+   (or **Settings → Account & Cloud → Bounties** in Waylode Labs) and sign in with
+   GitHub OAuth linked to your `gh:<digits>` relay account.
+2. **Reserve an open bounty:** Click **Claim** on any `bounty:eligible` issue.
+   - Each tester may hold **at most one active claim** at a time.
+   - The Labs relay creates a **7-day escrow lock**, applies the `bounty:claimed` label
+     on GitHub, and posts a bot confirmation comment.
+   - If another tester tries to claim the same issue, the relay rejects it with the
+     lock's `locked_until` timestamp.
+3. **Open a DCO-signed PR before TTL expiry:** Reference the issue (`Closes #<n>`) and
+   paste your `claim_<id>` in the pull request template. Every commit must carry a
+   DCO 1.1 `Signed-off-by:` trailer (checked automatically by
+   [`.github/workflows/bounty-check.yml`](.github/workflows/bounty-check.yml)).
+4. **Automatic expiry:** If the 7-day TTL expires with no open PR linked to the claim,
+   the relay automatically releases the lock, removes `bounty:claimed`, and returns the
+   issue to the open board.
+5. **Verification and maintainer approval:** Once CI is green and a maintainer merges
+   the PR (self-merges are rejected), the relay webhook verifies account age, commit
+   author match, and monthly credit caps, then stages the award for one-click maintainer
+   approval. Approved grants credit your Bedrock and sandboxed VM pools once.
+
+#### Bounty tiers
+
+| Label | Tier | Scope | Scoped Credit Award |
+|---|---|---|---|
+| `bounty:t1-bug` | **T1 · Bug** | Reproducible bug report with diagnostics or small self-contained fix | $15 ($10 Bedrock + $5 VM) |
+| `bounty:t2-fix` | **T2 · Fix** | Scoped bug fix or contract check with regression tests | $35 ($25 Bedrock + $10 VM) |
+| `bounty:t3-feature` | **T3 · Feature** | Scoped feature or cross-layer enhancement with full tests | $75 ($50 Bedrock + $25 VM) |
 
 ### Recognition
 

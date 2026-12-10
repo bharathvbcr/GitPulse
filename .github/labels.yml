@@ -105,3 +105,28 @@
 - name: "wontfix"
   color: "ffffff"
   description: "Deliberately out of scope"
+
+# --- Labs Bounties --------------------------------------------------------
+- name: "bounty:eligible"
+  color: "0ea5e9"
+  description: "Open for Waylode Labs bounty claims on waylode.vbcr.dev/bounties"
+
+- name: "bounty:claimed"
+  color: "f59e0b"
+  description: "Reserved under an active 7-day Labs bounty claim lock"
+
+- name: "bounty:t1-bug"
+  color: "22c55e"
+  description: "Tier 1 bounty — verified bug report or minimal scoped fix"
+
+- name: "bounty:t2-fix"
+  color: "3b82f6"
+  description: "Tier 2 bounty — scoped fix with regression tests"
+
+- name: "bounty:t3-feature"
+  color: "8b5cf6"
+  description: "Tier 3 bounty — scoped feature or cross-layer enhancement"
+
+- name: "bounty:awarded"
+  color: "10b981"
+  description: "Bounty verified, approved, and credited to contributor Bedrock/VM pools"
