@@ -143,11 +143,20 @@ struct PendingModeSwitch {
     tx: SummaryReply,
 }
 
+struct TurnUsageRecord {
+    session_id: String,
+    model: Option<String>,
+    cost_nano_usd: u64,
+    message_ids: Vec<String>,
+    usage: crate::insights::spend::TokenUsage,
+}
+
 struct LineOutcome {
     entry: MaviEntry,
     mode_entry: Option<MaviEntry>,
     dirty: bool,
     turn_ended: Option<(Option<Fingerprint>, u32)>,
+    turn_usage: Option<TurnUsageRecord>,
     mode_reply: Option<(SummaryReply, Result<MaviSummary, String>)>,
 }
 
@@ -185,6 +194,11 @@ struct Core {
     /// Transient SSH transport reconnect is in progress (phase stays non-Ended).
     reconnecting: bool,
     last_turn: Option<String>,
+    /// Last model name observed on an assistant/init line during this session.
+    last_model: Option<String>,
+    /// Assistant `message.id`s observed during the current turn, drained on `TurnEnded`
+    /// so persisted Mavi spend rows deduplicate cleanly against transcript rows.
+    turn_message_ids: Vec<String>,
     /// Every `result` this process has sent, including turns Claude Code
     /// started itself (a background task reporting back), which never pass
     /// through `Working`. The notifier counts them (`super::alerts::step`).
@@ -355,6 +369,8 @@ impl Session {
                 finishing: false,
                 reconnecting: false,
                 last_turn: None,
+                last_model: None,
+                turn_message_ids: Vec::new(),
                 turn_ends: 0,
             }),
             alert: Mutex::new(super::alerts::Tracker::default()),
@@ -496,6 +512,8 @@ impl Session {
                 finishing: false,
                 reconnecting: false,
                 last_turn: None,
+                last_model: None,
+                turn_message_ids: Vec::new(),
                 turn_ends: 0,
             }),
             alert: Mutex::new(super::alerts::Tracker::default()),
@@ -1200,6 +1218,9 @@ impl Session {
                         batch.push(mode_entry);
                     }
                     status_dirty |= outcome.dirty;
+                    if let Some(usage_rec) = outcome.turn_usage {
+                        self.persist_turn_usage(&usage_rec);
+                    }
                     if let Some((baseline, turn)) = outcome.turn_ended {
                         self.flush(&mut batch, &mut status_dirty);
                         self.finish_turn(baseline, turn);
@@ -1416,6 +1437,7 @@ impl Session {
         core.reconnecting = false;
         let mut dirty = false;
         let mut turn_ended = None;
+        let mut turn_usage = None;
         let mut confirmed_mode: Option<String> = None;
         let mut pending_reply: Option<(SummaryReply, Result<(), String>)> = None;
         let mut mode_reply = None;
@@ -1461,13 +1483,63 @@ impl Session {
                 let baseline = core.baseline.take();
                 core.finishing = baseline.is_some();
                 turn_ended = Some((baseline, core.turns));
-                if let Some(cost) = prepared
-                    .value
-                    .as_ref()
+                let prev_cost = core.cost_usd;
+                let mut delta_usd = 0.0;
+                if let Some(cost) = value
                     .and_then(|v| v.get("total_cost_usd"))
                     .and_then(Value::as_f64)
+                    .filter(|c| c.is_finite() && *c >= 0.0)
                 {
+                    delta_usd = (cost - prev_cost).max(0.0);
                     core.cost_usd = cost;
+                }
+                let mut message_ids = std::mem::take(&mut core.turn_message_ids);
+                if let Some(begun) = value
+                    .and_then(|v| v.get("begun_message_ids"))
+                    .and_then(Value::as_array)
+                {
+                    for id in begun
+                        .iter()
+                        .filter_map(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                    {
+                        if !message_ids.iter().any(|existing| existing == id) {
+                            message_ids.push(id.to_string());
+                        }
+                    }
+                }
+                let (result_model, result_usage, result_delta_usd) = extract_result_usage(value);
+                if delta_usd <= 0.0 && result_delta_usd > 0.0 {
+                    delta_usd = result_delta_usd;
+                }
+                let cost_nano_usd = if delta_usd.is_finite() && delta_usd > 0.0 {
+                    (delta_usd * 1_000_000_000.0)
+                        .round()
+                        .clamp(0.0, u64::MAX as f64) as u64
+                } else {
+                    0
+                };
+                let has_tokens = result_usage.input > 0
+                    || result_usage.output > 0
+                    || result_usage.cache_read > 0
+                    || result_usage.cache_creation > 0
+                    || result_usage.web_search_requests > 0;
+                if cost_nano_usd > 0 || has_tokens {
+                    let model = result_model
+                        .or_else(|| core.last_model.clone())
+                        .or_else(|| self.model.clone());
+                    let session_id = core
+                        .conversation_id
+                        .clone()
+                        .unwrap_or_else(|| self.id.clone());
+                    turn_usage = Some(TurnUsageRecord {
+                        session_id,
+                        model,
+                        cost_nano_usd,
+                        message_ids,
+                        usage: result_usage,
+                    });
                 }
                 dirty = true;
             }
@@ -1475,6 +1547,16 @@ impl Session {
                 if core.conversation_id.as_deref() != Some(session_id) {
                     core.conversation_id = Some(session_id.clone());
                     dirty = true;
+                }
+                if let Some(model) = prepared
+                    .value
+                    .as_ref()
+                    .and_then(|v| v.get("model"))
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    core.last_model = Some(model.to_string());
                 }
             }
             Signal::ControlResponse {
@@ -1566,8 +1648,66 @@ impl Session {
             mode_entry,
             dirty,
             turn_ended,
+            turn_usage,
             mode_reply,
         }
+    }
+
+    /// Persists one completed Mavi turn's cost delta and model attribution into
+    /// the local repository ledger as a `session.usage` event.
+    fn persist_turn_usage(&self, rec: &TurnUsageRecord) {
+        let MaviTarget::Local { root } = &self.target else {
+            return;
+        };
+        let Some(repo_root) = resolve_local_git_root(root) else {
+            return;
+        };
+        let mut usage_obj = json!({
+            "input": rec.usage.input,
+            "output": rec.usage.output,
+            "cache_read": rec.usage.cache_read,
+            "cache_creation": rec.usage.cache_creation,
+        });
+        if rec.usage.cache_creation_1h > 0 {
+            usage_obj["cache_creation_1h"] = json!(rec.usage.cache_creation_1h);
+        }
+        if rec.usage.cache_creation_5m > 0 {
+            usage_obj["cache_creation_5m"] = json!(rec.usage.cache_creation_5m);
+        }
+        if rec.usage.web_search_requests > 0 {
+            usage_obj["web_search_requests"] = json!(rec.usage.web_search_requests);
+        }
+        let mut detail = json!({
+            "source": "mavi",
+            "usage": usage_obj,
+        });
+        if rec.cost_nano_usd > 0 {
+            detail["cost_nano_usd"] = json!(rec.cost_nano_usd);
+        }
+        if let Some(model) = rec
+            .model
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            detail["model"] = json!(model);
+        }
+        if let Some(first_id) = rec.message_ids.last() {
+            detail["message_id"] = json!(first_id);
+        }
+        if !rec.message_ids.is_empty() {
+            detail["message_ids"] = json!(rec.message_ids);
+        }
+        let _ = crate::ledger::append(crate::ledger::Draft {
+            repo_path: repo_root,
+            action: crate::ingest::transcript::USAGE.into(),
+            actor_kind: Some(crate::ledger::ActorKind::Agent),
+            actor_id: Some("mavi".into()),
+            session_id: Some(rec.session_id.clone()),
+            outcome: Some(crate::ledger::Outcome::Ok),
+            detail_json: Some(detail.to_string()),
+            ..Default::default()
+        });
     }
 
     /// Updates touched files and background tasks from one line.
@@ -1575,6 +1715,28 @@ impl Session {
         let mut dirty = false;
         match value.get("type").and_then(Value::as_str) {
             Some("assistant") => {
+                if let Some(model) = value
+                    .pointer("/message/model")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    core.last_model = Some(model.to_string());
+                }
+                if let Some(msg_id) = value
+                    .pointer("/message/id")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    if !core
+                        .turn_message_ids
+                        .iter()
+                        .any(|existing| existing == msg_id)
+                    {
+                        core.turn_message_ids.push(msg_id.to_string());
+                    }
+                }
                 let blocks = value.pointer("/message/content").and_then(Value::as_array);
                 for block in blocks.into_iter().flatten() {
                     if block.get("type").and_then(Value::as_str) != Some("tool_use") {
@@ -1727,6 +1889,136 @@ fn take_fingerprint(target: &MaviTarget) -> Result<Option<Fingerprint>, String> 
         MaviTarget::Local { root } => worktree::fingerprint(&PathBuf::from(root)).map(Some),
         MaviTarget::Ssh { host, dir } => super::ssh::remote_fingerprint(host, dir),
     }
+}
+
+fn resolve_local_git_root(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    for ancestor in std::path::Path::new(trimmed).ancestors() {
+        if ancestor.is_dir() && ancestor.join(".git").exists() {
+            return Some(ancestor.to_string_lossy().into_owned());
+        }
+    }
+    None
+}
+
+fn extract_result_usage(
+    value: Option<&Value>,
+) -> (Option<String>, crate::insights::spend::TokenUsage, f64) {
+    let mut usage = crate::insights::spend::TokenUsage::default();
+    let Some(val) = value else {
+        return (None, usage, 0.0);
+    };
+    let mut model: Option<String> = None;
+    let mut delta_usd = 0.0;
+
+    if let Some(map) = val
+        .get("model_usage_since_last_result")
+        .and_then(Value::as_object)
+    {
+        for (key, entry) in map {
+            if model.is_none() {
+                let name = entry
+                    .get("canonicalModel")
+                    .and_then(Value::as_str)
+                    .unwrap_or(key)
+                    .trim();
+                if !name.is_empty() {
+                    model = Some(name.to_string());
+                }
+            }
+            usage.input = usage.input.saturating_add(
+                entry
+                    .get("inputTokens")
+                    .and_then(Value::as_u64)
+                    .unwrap_or(0),
+            );
+            usage.output = usage.output.saturating_add(
+                entry
+                    .get("outputTokens")
+                    .and_then(Value::as_u64)
+                    .unwrap_or(0),
+            );
+            usage.cache_read = usage.cache_read.saturating_add(
+                entry
+                    .get("cacheReadInputTokens")
+                    .and_then(Value::as_u64)
+                    .unwrap_or(0),
+            );
+            usage.cache_creation = usage.cache_creation.saturating_add(
+                entry
+                    .get("cacheCreationInputTokens")
+                    .and_then(Value::as_u64)
+                    .unwrap_or(0),
+            );
+            usage.cache_creation_1h = usage.cache_creation_1h.saturating_add(
+                entry
+                    .get("cacheCreationEphemeral1hInputTokens")
+                    .and_then(Value::as_u64)
+                    .unwrap_or(0),
+            );
+            usage.cache_creation_5m = usage.cache_creation_5m.saturating_add(
+                entry
+                    .get("cacheCreationEphemeral5mInputTokens")
+                    .and_then(Value::as_u64)
+                    .unwrap_or(0),
+            );
+            usage.web_search_requests = usage.web_search_requests.saturating_add(
+                entry
+                    .get("webSearchRequests")
+                    .and_then(Value::as_u64)
+                    .unwrap_or(0),
+            );
+            if let Some(c) = entry
+                .get("costUSD")
+                .and_then(Value::as_f64)
+                .filter(|c| c.is_finite() && *c > 0.0)
+            {
+                delta_usd += c;
+            }
+        }
+        return (model, usage, delta_usd);
+    }
+
+    if let Some(map) = val.get("modelUsage").and_then(Value::as_object) {
+        if let Some((key, entry)) = map.iter().next() {
+            let name = entry
+                .get("canonicalModel")
+                .and_then(Value::as_str)
+                .unwrap_or(key)
+                .trim();
+            if !name.is_empty() {
+                model = Some(name.to_string());
+            }
+        }
+    }
+    if let Some(u) = val.get("usage") {
+        usage.input = u.get("input_tokens").and_then(Value::as_u64).unwrap_or(0);
+        usage.output = u.get("output_tokens").and_then(Value::as_u64).unwrap_or(0);
+        usage.cache_read = u
+            .get("cache_read_input_tokens")
+            .and_then(Value::as_u64)
+            .unwrap_or(0);
+        usage.cache_creation = u
+            .get("cache_creation_input_tokens")
+            .and_then(Value::as_u64)
+            .unwrap_or(0);
+        usage.cache_creation_1h = u
+            .pointer("/cache_creation/ephemeral_1h_input_tokens")
+            .and_then(Value::as_u64)
+            .unwrap_or(0);
+        usage.cache_creation_5m = u
+            .pointer("/cache_creation/ephemeral_5m_input_tokens")
+            .and_then(Value::as_u64)
+            .unwrap_or(0);
+        usage.web_search_requests = u
+            .pointer("/server_tool_use/web_search_requests")
+            .and_then(Value::as_u64)
+            .unwrap_or(0);
+    }
+    (model, usage, delta_usd)
 }
 
 /// Calls `each` with every line of `reader`, without the newline. A line
@@ -3320,6 +3612,144 @@ done
                 })
         });
         assert!(has_turn_files);
+
+        session.stop();
+        assert!(crate::test_support::wait_until(
+            Duration::from_secs(5),
+            || { session.summary().phase == MaviPhase::Ended }
+        ));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn turn_completions_persist_usage_update_spend_summary_and_trip_breaker_without_double_count() {
+        let cfg_dir = tempfile::tempdir().unwrap();
+        let repo = tempfile::tempdir().unwrap();
+        crate::test_support::git_in(repo.path(), &["init", "-q"]);
+        crate::test_support::trust_repo(repo.path());
+        let repo_str = repo
+            .path()
+            .canonicalize()
+            .unwrap()
+            .to_string_lossy()
+            .into_owned();
+
+        crate::insights::spend::save_breaker_config_in_dir(
+            cfg_dir.path(),
+            &crate::insights::spend::SpendBreakerConfig {
+                enabled: true,
+                daily_cap_usd: Some(0.50),
+                session_cap_usd: Some(0.40),
+            },
+        )
+        .unwrap();
+
+        let conv_id = "bb920b48-79eb-4fbf-8f10-3b4f654abf6f";
+        let script = r#"
+echo '{"type":"system","subtype":"init","session_id":"bb920b48-79eb-4fbf-8f10-3b4f654abf6f","model":"claude-opus-5-5"}'
+read -r _
+echo '{"type":"assistant","message":{"id":"msg_mavi_1","model":"claude-opus-5-5","content":[{"type":"text","text":"turn 1"}]}}'
+echo '{"type":"result","subtype":"success","total_cost_usd":0.25,"begun_message_ids":["msg_mavi_1"],"model_usage_since_last_result":{"claude-opus-5-5":{"inputTokens":8,"outputTokens":706,"cacheReadInputTokens":134014,"cacheCreationInputTokens":24259,"cacheCreationEphemeral1hInputTokens":24259,"cacheCreationEphemeral5mInputTokens":0,"webSearchRequests":0,"costUSD":0.25,"canonicalModel":"claude-opus-5-5"}}}'
+read -r _
+echo '{"type":"assistant","message":{"id":"msg_mavi_2","model":"claude-opus-5-5","content":[{"type":"text","text":"turn 2"}]}}'
+echo '{"type":"result","subtype":"success","total_cost_usd":0.45,"begun_message_ids":["msg_mavi_2"]}'
+sleep 5
+"#;
+        let mut cmd = Command::new("sh");
+        cmd.arg("-c").arg(script).current_dir(&repo_str);
+        let emit: Emit = Arc::new(|_, _| {});
+        let session = Session::spawn(
+            "mavi-session-test".into(),
+            MaviTarget::Local {
+                root: repo_str.clone(),
+            },
+            "default".into(),
+            Some("claude-opus-5-5".into()),
+            cmd,
+            emit,
+            crate::mavi::history::History::default(),
+        )
+        .unwrap();
+
+        session.send("first turn").unwrap();
+        assert!(crate::test_support::wait_until(
+            Duration::from_secs(5),
+            || {
+                let s = session.summary();
+                s.phase == MaviPhase::Idle && s.turns == 1 && (s.cost_usd - 0.25).abs() < 1e-6
+            }
+        ));
+
+        // Simulate a duplicate transcript row for the same (session_id, message_id).
+        crate::ledger::append(crate::ledger::Draft {
+            repo_path: repo_str.clone(),
+            action: "session.usage".into(),
+            actor_kind: Some(crate::ledger::ActorKind::Agent),
+            actor_id: Some("claude".into()),
+            session_id: Some(conv_id.into()),
+            outcome: Some(crate::ledger::Outcome::Ok),
+            detail_json: Some(
+                json!({
+                    "source": "transcript",
+                    "model": "claude-opus-5-5",
+                    "message_id": "msg_mavi_1",
+                    "usage": {
+                        "input": 8,
+                        "output": 706,
+                        "cache_read": 134_014,
+                        "cache_creation": 24_259,
+                        "cache_creation_1h": 24_259
+                    }
+                })
+                .to_string(),
+            ),
+            ..Default::default()
+        })
+        .unwrap();
+
+        // After turn 1 ($0.25): must not double-count transcript row, and must not trip $0.40 session cap.
+        let summary1 = crate::insights::spend::spend_summary_in_dir(
+            &repo_str,
+            Some(cfg_dir.path()),
+            None,
+            None,
+        )
+        .unwrap();
+        assert_eq!(summary1.today_cost_nano_usd, 250_000_000);
+        assert!(crate::insights::spend::hook_refusal_in_dir(
+            &repo_str,
+            conv_id,
+            Some(cfg_dir.path())
+        )
+        .is_none());
+
+        // Turn 2 adds $0.20 delta ($0.45 cumulative) -> trips the $0.40 per-session cap!
+        session.send("second turn").unwrap();
+        assert!(crate::test_support::wait_until(
+            Duration::from_secs(5),
+            || {
+                let s = session.summary();
+                s.phase == MaviPhase::Idle && s.turns == 2 && (s.cost_usd - 0.45).abs() < 1e-6
+            }
+        ));
+
+        let summary2 = crate::insights::spend::spend_summary_in_dir(
+            &repo_str,
+            Some(cfg_dir.path()),
+            None,
+            None,
+        )
+        .unwrap();
+        assert_eq!(summary2.today_cost_nano_usd, 450_000_000);
+        assert_eq!(summary2.sessions.len(), 1);
+        assert_eq!(summary2.sessions[0].session_id, conv_id);
+        assert_eq!(summary2.sessions[0].model, "claude-opus-5-5");
+        assert!(summary2.sessions[0].tripped);
+
+        let refusal =
+            crate::insights::spend::hook_refusal_in_dir(&repo_str, conv_id, Some(cfg_dir.path()))
+                .expect("Mavi session reaching per-session cap must trip hook_refusal_in_dir");
+        assert!(refusal.contains("spend_breaker_tripped"), "{refusal}");
 
         session.stop();
         assert!(crate::test_support::wait_until(

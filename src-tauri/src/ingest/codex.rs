@@ -160,6 +160,7 @@ struct CodexParser {
     thread: String,
     cwd: String,
     version: String,
+    model: Option<String>,
     /// A resume could not recover the context it needs (the rollout's start was
     /// not read in full), so no call after it can be placed.
     lost: bool,
@@ -309,6 +310,13 @@ impl CodexParser {
         if let Some(cwd) = payload["cwd"].as_str() {
             self.cwd = cwd.to_string();
         }
+        if let Some(model) = payload["model"]
+            .as_str()
+            .map(str::trim)
+            .filter(|m| !m.is_empty())
+        {
+            self.model = Some(model.to_string());
+        }
     }
 
     /// One model response's token counts, from a `token_usage_record` envelope.
@@ -337,6 +345,12 @@ impl CodexParser {
             return Parsed::skipped();
         }
         let cached = count("cached_input_tokens").unwrap_or(0);
+        let model = payload["model"]
+            .as_str()
+            .map(str::trim)
+            .filter(|m| !m.is_empty())
+            .map(str::to_string)
+            .or_else(|| self.model.clone());
         Parsed {
             calls: vec![ToolCall {
                 session_id: self.thread.clone(),
@@ -345,11 +359,13 @@ impl CodexParser {
                 cwd: self.cwd.clone(),
                 tool: super::transcript::USAGE_TOOL.to_string(),
                 message_id: Some(response.to_string()),
+                model,
                 usage: Some(super::transcript::TokenUsage {
                     input: input.saturating_sub(cached),
                     output,
                     cache_read: cached,
                     cache_creation: count("cache_write_input_tokens").unwrap_or(0),
+                    ..super::transcript::TokenUsage::default()
                 }),
                 ..ToolCall::default()
             }],
@@ -644,6 +660,7 @@ mod tests {
                 output: 1259,
                 cache_read: 5888,
                 cache_creation: 3,
+                ..super::super::transcript::TokenUsage::default()
             })
         );
     }
@@ -672,5 +689,23 @@ mod tests {
             assert!(parsed.calls.is_empty(), "{bad}");
             assert_eq!(parsed.skipped, 1, "{bad}");
         }
+    }
+
+    #[test]
+    fn model_from_session_meta_and_turn_context_propagates_to_usage_row() {
+        let mut parser = CodexParser::default();
+        let meta = r#"{"timestamp":"2026-09-01T12:00:00.000Z","type":"session_meta","payload":{"id":"T1","cwd":"/repo","cli_version":"0.149.1","model":"gpt-5"}}"#;
+        assert!(parser.parse(meta).calls.is_empty());
+
+        let first = parser.parse(&token_record("resp_1", USAGE));
+        assert_eq!(first.calls.len(), 1);
+        assert_eq!(first.calls[0].model.as_deref(), Some("gpt-5"));
+
+        let turn = r#"{"timestamp":"2026-09-01T12:01:00.000Z","type":"turn_context","payload":{"cwd":"/repo","model":"o4-mini"}}"#;
+        assert!(parser.parse(turn).calls.is_empty());
+
+        let second = parser.parse(&token_record("resp_2", USAGE));
+        assert_eq!(second.calls.len(), 1);
+        assert_eq!(second.calls[0].model.as_deref(), Some("o4-mini"));
     }
 }
