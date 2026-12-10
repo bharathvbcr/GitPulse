@@ -128,15 +128,22 @@ export function inspectBundles({ platform, version, paths }) {
 /**
  * Files the attest stage of release.yml adds once every installer is on the
  * draft: the SHA-256 manifest of every other asset, an SPDX SBOM of the whole
- * build tree (Cargo, npm, Go, Actions) and a CycloneDX SBOM of the Rust graph.
+ * build tree (Cargo, npm, Go, Actions), a CycloneDX SBOM of the Rust graph,
+ * and a keyless Sigstore Cosign bundle for each of those three files.
  *
  * @param {string} version
  */
 export function supplementNames(version) {
+  const checksums = `Waylode_${version}_SHA256SUMS.txt`;
+  const spdx = `Waylode_${version}_sbom.spdx.json`;
+  const cargo = `Waylode_${version}_sbom.cargo.cdx.json`;
   return {
-    checksums: `Waylode_${version}_SHA256SUMS.txt`,
-    spdx: `Waylode_${version}_sbom.spdx.json`,
-    cargo: `Waylode_${version}_sbom.cargo.cdx.json`,
+    checksums,
+    checksumsBundle: `${checksums}.sigstore.json`,
+    spdx,
+    spdxBundle: `${spdx}.sigstore.json`,
+    cargo,
+    cargoBundle: `${cargo}.sigstore.json`,
   };
 }
 

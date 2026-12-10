@@ -126,7 +126,50 @@ export const BUNDLE_CHECK_BUDGET_MS = 10 * 60 * 1000;
 /**
  * @typedef {{id: number, name: string, size: number, digest: string}} DraftAsset
  * @typedef {(request: {repo: string, asset: DraftAsset, dest: string, timeoutMs?: number}) => void} AssetFetcher
+ * @typedef {(request: {filePath: string, bundlePath: string}) => void} BlobSigner
  */
+
+/**
+ * Signs one release supplement file with keyless Cosign OIDC, writing a
+ * Sigstore bundle JSON file to `bundlePath`.
+ *
+ * @type {BlobSigner}
+ */
+export function signReleaseBlob({filePath, bundlePath}) {
+  const result = spawnSync("cosign", ["sign-blob", "--yes", "--bundle", bundlePath, filePath], {
+    encoding: "utf8",
+    timeout: COMMAND_TIMEOUT_MS,
+    maxBuffer: 4 * 1024 * 1024,
+    env: { ...process.env, COSIGN_YES: "true" },
+  });
+  if (result.error || result.signal || result.status !== 0) {
+    const detail = result.error?.message ?? result.signal ?? (result.stderr ?? "").trim().slice(0, 200);
+    throw new Error(`cosign sign-blob failed for ${path.basename(filePath)}: ${detail || `exit ${String(result.status)}`}`);
+  }
+}
+
+/**
+ * Validate a Sigstore bundle JSON payload before uploading it to a release draft.
+ *
+ * @param {string} text
+ * @param {string} label
+ */
+export function validateSigstoreBundle(text, label) {
+  if (typeof text !== "string" || text.length === 0 || Buffer.byteLength(text, "utf8") > 32 * 1024 * 1024) {
+    throw new Error(`Missing, empty or oversized Sigstore bundle for ${label}`);
+  }
+  let doc;
+  try {
+    doc = record(JSON.parse(text));
+  } catch {
+    throw new Error(`Invalid Sigstore bundle for ${label}: expected a JSON object`);
+  }
+  const hasMediaType = typeof doc.mediaType === "string" && doc.mediaType.trim() !== "";
+  const hasLegacySig = typeof doc.base64Signature === "string" && doc.base64Signature.trim() !== "";
+  if (!hasMediaType && !hasLegacySig) {
+    throw new Error(`Invalid Sigstore bundle for ${label}: missing mediaType or signature material`);
+  }
+}
 
 /**
  * Streams one draft asset's bytes to `dest` through `gh api`, by asset ID:
@@ -355,11 +398,12 @@ function record(value) {
  *
  * @param {{stage: string, repo: string, tag: string, commit: string, releaseId?: string, notes?: string, sboms?: {spdx: string, cargo: string},
  *   downloadDir?: string, binaries?: string[], fetchAsset?: AssetFetcher, inspect?: typeof inspectBundleContents,
+ *   signBlob?: BlobSigner, attestSubjectsPath?: string,
  *   now?: () => number, bundleBudgetMs?: number}} options
  * @param {Runner} [run]
  */
 export function runReleaseStage(options, run = runCommand) {
-  const { stage, repo, tag, commit, releaseId, notes, sboms, downloadDir, binaries, fetchAsset = fetchReleaseAsset, inspect = inspectBundleContents, now = Date.now, bundleBudgetMs = BUNDLE_CHECK_BUDGET_MS } = options;
+  const { stage, repo, tag, commit, releaseId, notes, sboms, downloadDir, binaries, fetchAsset = fetchReleaseAsset, inspect = inspectBundleContents, signBlob = signReleaseBlob, attestSubjectsPath, now = Date.now, bundleBudgetMs = BUNDLE_CHECK_BUDGET_MS } = options;
   if (!["prepare", "check", "attest", "finalize", "ready"].includes(stage)) throw new Error("Expected prepare, check, attest, finalize, or ready");
   if (!/^[A-Za-z0-9][A-Za-z0-9-]*\/[A-Za-z0-9_][A-Za-z0-9_.-]*$/.test(repo)) throw new Error("Invalid repository");
   const parsed = parseTag(tag);
@@ -654,7 +698,8 @@ export function runReleaseStage(options, run = runCommand) {
     const allAssets = assetDigests(release);
     const sumsAsset = allAssets.find(asset => asset.name === names.checksums);
     if (!sumsAsset) throw new Error(`Checksums manifest ${names.checksums} is not on the draft`);
-    const covered = allAssets.filter(asset => asset.name !== names.checksums);
+    const excluded = new Set([names.checksums, names.checksumsBundle, names.spdxBundle, names.cargoBundle]);
+    const covered = allAssets.filter(asset => !excluded.has(asset.name));
     const expectedSums = formatChecksumsManifest(covered.map(asset => ({ name: asset.name, digest: asset.digest })));
     const expectedBytes = Buffer.byteLength(expectedSums, "utf8");
     const expectedDigest = `sha256:${createHash("sha256").update(expectedSums, "utf8").digest("hex")}`;
@@ -907,17 +952,45 @@ export function runReleaseStage(options, run = runCommand) {
     }
     /** @param {string} text */
     const sha256 = text => createHash("sha256").update(text, "utf8").digest("hex");
-    const local = new Map([[names.spdx, sha256(sboms?.spdx ?? "")], [names.cargo, sha256(sboms?.cargo ?? "")]]);
+    const spdxText = sboms?.spdx ?? "";
+    const cargoText = sboms?.cargo ?? "";
+    const local = new Map([[names.spdx, sha256(spdxText)], [names.cargo, sha256(cargoText)]]);
     // GitHub's digest is computed over the stored bytes, which are exactly
     // what a user downloads; the SBOM digests are checked against it below.
     const sums = formatChecksumsManifest([
       ...installers.map(asset => ({ name: asset.name, digest: asset.digest })),
       ...[...local].map(([name, hash]) => ({ name, digest: `sha256:${hash}` })),
     ]);
-    local.set(names.checksums, sha256(sums));
-    upload(release, names.spdx, sboms?.spdx ?? "", "application/spdx+json");
-    upload(release, names.cargo, sboms?.cargo ?? "", "application/vnd.cyclonedx+json");
+    const sumsHash = sha256(sums);
+    local.set(names.checksums, sumsHash);
+    const signDir = mkdtempSync(path.join(tmpdir(), "waylode-release-sign-"));
+    /** @type {Record<string, string>} */
+    const bundles = {};
+    try {
+      const toSign = [
+        { name: names.spdx, bundleName: names.spdxBundle, content: spdxText },
+        { name: names.cargo, bundleName: names.cargoBundle, content: cargoText },
+        { name: names.checksums, bundleName: names.checksumsBundle, content: sums },
+      ];
+      for (const entry of toSign) {
+        const filePath = path.join(signDir, entry.name);
+        const bundlePath = path.join(signDir, entry.bundleName);
+        writeFileSync(filePath, entry.content, { encoding: "utf8", mode: 0o600 });
+        signBlob({ filePath, bundlePath });
+        const bundleText = readFileSync(bundlePath, "utf8");
+        validateSigstoreBundle(bundleText, entry.name);
+        bundles[entry.bundleName] = bundleText;
+        local.set(entry.bundleName, sha256(bundleText));
+      }
+    } finally {
+      rmSync(signDir, { recursive: true, force: true });
+    }
+    upload(release, names.spdx, spdxText, "application/spdx+json");
+    upload(release, names.cargo, cargoText, "application/vnd.cyclonedx+json");
     upload(release, names.checksums, sums, "text/plain");
+    upload(release, names.spdxBundle, bundles[names.spdxBundle], "application/json");
+    upload(release, names.cargoBundle, bundles[names.cargoBundle], "application/json");
+    upload(release, names.checksumsBundle, bundles[names.checksumsBundle], "application/json");
     const confirmed = checkDraft(record(api(`releases/${releaseId}`)));
     // The full set, installers and supplements, must now be exact.
     assetSnapshot(confirmed);
@@ -927,6 +1000,16 @@ export function runReleaseStage(options, run = runCommand) {
     }
     for (const [name, hash] of local) {
       if (uploaded.get(name) !== `sha256:${hash}`) throw new Error(`Uploaded ${name} does not match its local SHA-256`);
+    }
+    if (attestSubjectsPath) {
+      const subjects = formatChecksumsManifest([
+        ...installers.map(asset => ({ name: asset.name, digest: asset.digest })),
+        { name: names.spdx, digest: `sha256:${local.get(names.spdx)}` },
+        { name: names.cargo, digest: `sha256:${local.get(names.cargo)}` },
+        { name: names.checksums, digest: `sha256:${sumsHash}` },
+      ]);
+      mkdirSync(path.dirname(attestSubjectsPath), { recursive: true });
+      writeFileSync(attestSubjectsPath, subjects, { encoding: "utf8", mode: 0o600 });
     }
     checkTag();
   }
@@ -1033,7 +1116,8 @@ export function main(argv = process.argv.slice(2)) {
       sboms = {spdx: readFileSync(spdx, "utf8"), cargo: readFileSync(cargo, "utf8")};
     }
     const result = runReleaseStage({stage: argv[0], repo, tag,
-      commit, releaseId: process.env.RELEASE_ID, notes, sboms, binaries, downloadDir: process.env.RELEASE_DOWNLOAD_DIR});
+      commit, releaseId: process.env.RELEASE_ID, notes, sboms, binaries, downloadDir: process.env.RELEASE_DOWNLOAD_DIR,
+      attestSubjectsPath: process.env.RELEASE_ATTEST_SUBJECTS_PATH});
     if (process.env.GITHUB_OUTPUT && result.release_id) appendFileSync(process.env.GITHUB_OUTPUT, `release_id=${result.release_id}\n`);
     console.log(JSON.stringify(result));
     return 0;

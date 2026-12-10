@@ -4,18 +4,20 @@ import { tmpdir } from "node:os";
 import path from "node:path";
 import { afterAll, describe, expect, it } from "vitest";
 import { bundleSpecs, expectedAssetNames, expectedInstallerNames, supplementNames } from "./check-release-assets.mjs";
-import { compareCodePoints, fetchReleaseAsset, formatChecksumsManifest, isPermanentDownloadFailure, isTransientUploadError, MAX_API_PAGES, parseChecksumsManifest, REQUIRED_WORKFLOW_JOBS, runReleaseStage, runCommand, main, resolveReleaseContext, validateSbomDocuments, verifyChecksumsManifest, type Runner } from "./release-state.mjs";
+import { compareCodePoints, fetchReleaseAsset, formatChecksumsManifest, isPermanentDownloadFailure, isTransientUploadError, MAX_API_PAGES, parseChecksumsManifest, REQUIRED_WORKFLOW_JOBS, runReleaseStage, runCommand, main, resolveReleaseContext, validateSbomDocuments, validateSigstoreBundle, verifyChecksumsManifest, type BlobSigner, type Runner } from "./release-state.mjs";
 
 const commit = "a".repeat(40);
 const tag = "v1.2.3";
 const options = { stage: "prepare", repo: "owner/repo", tag, commit };
-const checksumsAssetName = supplementNames("1.2.3").checksums;
+const defaultSupplements = supplementNames("1.2.3");
+const checksumsAssetName = defaultSupplements.checksums;
+const excludedFromSums = new Set([defaultSupplements.checksums, defaultSupplements.checksumsBundle, defaultSupplements.spdxBundle, defaultSupplements.cargoBundle]);
 const rawStubBytes = (name: string) => Buffer.from(`bytes:${name}`);
 const rawStubDigest = (name: string) => `sha256:${createHash("sha256").update(rawStubBytes(name)).digest("hex")}`;
 const canonicalSumsBytes = Buffer.from(
   formatChecksumsManifest(
     expectedAssetNames("1.2.3")
-      .filter((name) => name !== checksumsAssetName)
+      .filter((name) => !excludedFromSums.has(name))
       .map((name) => ({ name, digest: rawStubDigest(name) })),
   ),
   "utf8",
@@ -812,7 +814,15 @@ describe("remote release lifecycle", () => {
 
 describe("attest stage", () => {
   const sboms = {spdx: '{"spdxVersion":"SPDX-2.3"}', cargo: '{"bomFormat":"CycloneDX"}'};
-  const attest = {stage: "attest", repo: "owner/repo", tag, commit, releaseId: "42", sboms};
+  const stubSignBlob: BlobSigner = ({filePath, bundlePath}) => {
+    const digest = createHash("sha256").update(readFileSync(filePath)).digest("hex");
+    writeFileSync(bundlePath, JSON.stringify({
+      mediaType: "application/vnd.dev.sigstore.bundle.v0.3+json",
+      verificationMaterial: {},
+      messageSignature: { messageDigest: { algorithm: "SHA2_256", digest } },
+    }), "utf8");
+  };
+  const attest = {stage: "attest", repo: "owner/repo", tag, commit, releaseId: "42", sboms, signBlob: stubSignBlob};
   const names = supplementNames("1.2.3");
   const sha = (text: string) => createHash("sha256").update(text, "utf8").digest("hex");
   function installersOnly(extra: {id: number, name: string}[] = []) {
@@ -823,14 +833,44 @@ describe("attest stage", () => {
   }
   const uploads = (calls: string[][]) => calls.filter(call => String(call[5] ?? "").startsWith("https://uploads.github.com/"));
 
-  it("uploads both SBOMs and a SHA-256 manifest covering every installer and SBOM", () => {
+  it("uploads both SBOMs, SHA-256 manifest, and their keyless Sigstore bundles", () => {
     const {run, calls} = fixture({release: installersOnly()});
     expect(runReleaseStage(attest, run).release_id).toBe("42");
     const posted = uploads(calls).map(call => decodeURIComponent(call[5].split("?name=")[1]));
-    expect(posted).toEqual([names.spdx, names.cargo, names.checksums]);
+    expect(posted).toEqual([names.spdx, names.cargo, names.checksums, names.spdxBundle, names.cargoBundle, names.checksumsBundle]);
 
     const sumsCall = calls.find(call => String(call[5] ?? "").endsWith(encodeURIComponent(names.checksums)));
     expect(sumsCall).toContain("Content-Type: text/plain");
+    const bundleCall = calls.find(call => String(call[5] ?? "").endsWith(encodeURIComponent(names.checksumsBundle)));
+    expect(bundleCall).toContain("Content-Type: application/json");
+  });
+
+  it("writes attestation subjects covering every installer, both SBOMs, and SHA256SUMS.txt when requested", () => {
+    const dir = mkdtempSync(path.join(tmpdir(), "waylode-attest-subjects-"));
+    try {
+      const subjectsPath = path.join(dir, "attest-subjects.sha256");
+      const {run} = fixture({release: installersOnly()});
+      runReleaseStage({...attest, attestSubjectsPath: subjectsPath}, run);
+      const subjects = parseChecksumsManifest(readFileSync(subjectsPath, "utf8"));
+      expect(subjects.size).toBe(expectedInstallerNames("1.2.3").length + 3);
+      expect(subjects.has(names.checksums)).toBe(true);
+      expect(subjects.get(names.spdx)).toBe(`sha256:${sha(sboms.spdx)}`);
+      expect(subjects.get(names.cargo)).toBe(`sha256:${sha(sboms.cargo)}`);
+      expect(subjects.has(names.checksumsBundle)).toBe(false);
+    } finally {
+      rmSync(dir, {recursive: true, force: true});
+    }
+  });
+
+  it("refuses invalid Sigstore bundles before uploading any supplement", () => {
+    expect(() => validateSigstoreBundle("", "x")).toThrow(/Missing, empty or oversized/);
+    expect(() => validateSigstoreBundle("not-json", "x")).toThrow(/expected a JSON object/);
+    expect(() => validateSigstoreBundle("{}", "x")).toThrow(/missing mediaType/);
+
+    const {run, calls} = fixture({release: installersOnly()});
+    const badSigner: BlobSigner = ({bundlePath}) => writeFileSync(bundlePath, "{}", "utf8");
+    expect(() => runReleaseStage({...attest, signBlob: badSigner}, run)).toThrow(/Invalid Sigstore bundle/);
+    expect(uploads(calls)).toHaveLength(0);
   });
 
   it("hands each supplement to gh as a file holding the exact bytes, never over stdin, and removes it", () => {
@@ -847,7 +887,7 @@ describe("attest stage", () => {
       return run(program, args, input);
     };
     runReleaseStage(attest, spy);
-    expect(seen.map(upload => upload.name)).toEqual([names.spdx, names.cargo, names.checksums]);
+    expect(seen.map(upload => upload.name)).toEqual([names.spdx, names.cargo, names.checksums, names.spdxBundle, names.cargoBundle, names.checksumsBundle]);
     for (const upload of seen) {
       expect(upload.source).not.toBe("-");
       expect(path.isAbsolute(upload.source)).toBe(true);
@@ -857,6 +897,7 @@ describe("attest stage", () => {
     expect(seen[0].bytes).toBe(sboms.spdx);
     expect(seen[1].bytes).toBe(sboms.cargo);
     expect(seen[2].bytes).toContain(`${sha(sboms.spdx)}  ${names.spdx}`);
+    expect(JSON.parse(seen[5].bytes).mediaType).toContain("sigstore.bundle");
   });
 
   it("removes the upload body file when GitHub refuses the upload", () => {
@@ -984,11 +1025,21 @@ describe("attest stage", () => {
   });
 
   it("replaces its own earlier uploads on a rerun and never deletes an installer", () => {
-    const {run, calls} = fixture({release: installersOnly([{id: 900, name: names.checksums}, {id: 901, name: names.spdx}])});
+    const {run, calls} = fixture({release: installersOnly([
+      {id: 900, name: names.checksums},
+      {id: 901, name: names.spdx},
+      {id: 902, name: names.checksumsBundle},
+      {id: 903, name: names.spdxBundle},
+    ])});
     runReleaseStage(attest, run);
     const deleted = calls.filter(call => call.includes("DELETE")).map(call => call[5]);
-    expect(deleted.sort()).toEqual(["repos/owner/repo/releases/assets/900", "repos/owner/repo/releases/assets/901"]);
-    expect(uploads(calls)).toHaveLength(3);
+    expect(deleted.sort()).toEqual([
+      "repos/owner/repo/releases/assets/900",
+      "repos/owner/repo/releases/assets/901",
+      "repos/owner/repo/releases/assets/902",
+      "repos/owner/repo/releases/assets/903",
+    ]);
+    expect(uploads(calls)).toHaveLength(6);
   });
 
   it("recovers on rerun when an interrupted upload left a starter supplement with null digest", () => {
@@ -996,12 +1047,13 @@ describe("attest stage", () => {
     release.assets = [
       ...release.assets,
       {id: 902, name: names.spdx, size: 0, state: "starter", digest: null as unknown as string},
+      {id: 903, name: names.checksumsBundle, size: 0, state: "starter", digest: null as unknown as string},
     ];
     const {run, calls} = fixture({release});
     expect(runReleaseStage(attest, run).release_id).toBe("42");
     const deleted = calls.filter(call => call.includes("DELETE")).map(call => call[5]);
-    expect(deleted).toEqual(["repos/owner/repo/releases/assets/902"]);
-    expect(uploads(calls)).toHaveLength(3);
+    expect(deleted.sort()).toEqual(["repos/owner/repo/releases/assets/902", "repos/owner/repo/releases/assets/903"]);
+    expect(uploads(calls)).toHaveLength(6);
   });
 
   it("retries transient 5xx supplement uploads after wiping partial starter leftovers and fails fast on 4xx", () => {
@@ -1013,7 +1065,7 @@ describe("attest stage", () => {
 
     const flaky = fixture({release: installersOnly(), flakyUploads: 2});
     expect(runReleaseStage(attest, flaky.run).release_id).toBe("42");
-    expect(uploads(flaky.calls)).toHaveLength(5);
+    expect(uploads(flaky.calls)).toHaveLength(8);
     const deletedIds = flaky.calls.filter(call => call.includes("DELETE")).map(call => call[5]);
     expect(deletedIds).toHaveLength(2);
     // Never deleted any installer ID (1..12).

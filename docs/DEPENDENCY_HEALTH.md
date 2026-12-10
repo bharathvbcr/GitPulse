@@ -227,11 +227,12 @@ check` → `advisories ok, bans ok, licenses ok, sources ok`, exit 0. Removing
 MPL-2.0 from the allow-list made `check licenses` fail with exit 4 and 10
 rejections, so the licence gate is live.
 
-### Release SBOMs and checksums
+### Release SBOMs, checksums, and SLSA provenance
 
-A new `attest` job in `release.yml` runs after every platform has uploaded and
-before `verify`. It adds three assets, which the exact-asset manifest
-(`scripts/check-release-assets.mjs`) now requires:
+The `attest` job in `release.yml` runs after every platform has uploaded and
+before `verify`. It adds six supplement assets, which the exact-asset manifest
+(`scripts/check-release-assets.mjs`) requires, and publishes SLSA Build Level 2
+provenance via GitHub Artifact Attestations (`actions/attest-build-provenance`):
 
 - `Waylode_<v>_sbom.spdx.json`: Syft (`anchore/sbom-action`) over the checked-out
   tree with installed `node_modules`. Syft's `bun.lock` reader alone produced
@@ -244,9 +245,46 @@ before `verify`. It adds three assets, which the exact-asset manifest
 - `Waylode_<v>_SHA256SUMS.txt`: `sha256sum -c` format, one line per installer
   and SBOM. Installer lines are GitHub's own `digest` for the stored bytes; SBOM
   lines are hashed locally and must equal GitHub's digest after upload, or the
-  stage fails. A rerun replaces only these three files.
+  stage fails.
+- `Waylode_<v>_SHA256SUMS.txt.sigstore.json`,
+  `Waylode_<v>_sbom.spdx.json.sigstore.json`, and
+  `Waylode_<v>_sbom.cargo.cdx.json.sigstore.json`: keyless Sigstore Cosign
+  bundles signed with GitHub Actions OIDC (`cosign sign-blob --yes --bundle`).
+  No long-lived signing key or repository secret is used. A rerun replaces only
+  these six files and never touches installers.
+- **GitHub Artifact Attestations (SLSA Build Level 2)**: generated with
+  `actions/attest-build-provenance` for every release installer,
+  `Waylode_<v>_SHA256SUMS.txt`, and both SBOMs.
 
-Check a download with `sha256sum -c --ignore-missing Waylode_<v>_SHA256SUMS.txt`.
+#### Verifying a release
+
+1. Verify SLSA Build Level 2 provenance for any downloaded installer, SBOM, or
+   `Waylode_<v>_SHA256SUMS.txt` using GitHub CLI:
+
+   ```sh
+   gh attestation verify <file> \
+     --repo bharathvbcr/GitPulse \
+     --signer-workflow bharathvbcr/GitPulse/.github/workflows/release.yml \
+     --cert-oidc-issuer https://token.actions.githubusercontent.com
+   ```
+
+2. Verify the keyless Sigstore Cosign bundle for `Waylode_<v>_SHA256SUMS.txt`
+   (or either SBOM) pinned to the exact release tag workflow identity:
+
+   ```sh
+   cosign verify-blob \
+     --bundle Waylode_<v>_SHA256SUMS.txt.sigstore.json \
+     --certificate-identity "https://github.com/bharathvbcr/GitPulse/.github/workflows/release.yml@refs/tags/v<v>" \
+     --certificate-oidc-issuer https://token.actions.githubusercontent.com \
+     Waylode_<v>_SHA256SUMS.txt
+   ```
+
+3. Once the checksum manifest is cryptographically verified, verify downloaded
+   files against it:
+
+   ```sh
+   sha256sum -c --ignore-missing Waylode_<v>_SHA256SUMS.txt
+   ```
 
 ### ARM release targets — decided yes
 
