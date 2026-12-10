@@ -314,7 +314,7 @@ const HOST_CA_KEY_TYPES = new Set([
   "ssh-rsa",
 ]);
 
-function isPlainHostKeyType(token: string | undefined): token is string {
+function isPlainHostKeyType(token: string | undefined): boolean {
   return Boolean(
     token && (token.startsWith("ssh-") || token.startsWith("ecdsa-")) && !token.includes("-cert-"),
   );
