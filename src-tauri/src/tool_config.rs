@@ -1021,26 +1021,70 @@ where
     leases.to_stored().serialize(serializer)
 }
 
+/// Policy for the adaptive agent slot cap (`host_load_sessions.mode`).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AgentSlotMode {
+    /// Launches beyond the active slot cap (or under severe pressure) wait in a FIFO waitlist.
+    #[default]
+    Queue,
+    /// Launches beyond the active slot cap are refused immediately.
+    Refuse,
+    /// Agent slot capping is switched off (the legacy high-water ceiling still applies).
+    Off,
+}
+
+/// The most agent slots a user may configure explicitly.
+pub const MAX_AGENT_SLOTS: u32 = 16;
+
+fn default_sessions_warn_at() -> u32 {
+    36
+}
+
+fn default_sessions_refuse_at() -> u32 {
+    48
+}
+
+fn default_sessions_elevated_refuse_above() -> u32 {
+    24
+}
+
 /// How many live agent sessions the launch gate tolerates (stored at the top
 /// level as `host_load_sessions`, only where it differs from the default). A
 /// session count is a load signal of its own, read from the process scan.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct HostLoadSessions {
     /// A launch is admitted with a warning from this many live sessions.
+    #[serde(default = "default_sessions_warn_at")]
     pub warn_at: u32,
     /// A new launch is refused from this many live sessions.
+    #[serde(default = "default_sessions_refuse_at")]
     pub refuse_at: u32,
     /// A new launch is also refused above this many live sessions while memory
     /// pressure is elevated or worse.
+    #[serde(default = "default_sessions_elevated_refuse_above")]
     pub elevated_refuse_above: u32,
+    /// Adaptive agent slots policy: queue (default), refuse, or off.
+    #[serde(default)]
+    pub mode: AgentSlotMode,
+    /// Explicit agent slot cap (1..=16), or `None` to derive from the memory profile.
+    #[serde(default)]
+    pub slots: Option<u32>,
+    /// Opt-in (off by default): automatically park an idle Waylode-launched
+    /// session when a launch is waiting in the slot waitlist.
+    #[serde(default)]
+    pub auto_park_idle: bool,
 }
 
 impl Default for HostLoadSessions {
     fn default() -> Self {
         Self {
-            warn_at: 36,
-            refuse_at: 48,
-            elevated_refuse_above: 24,
+            warn_at: default_sessions_warn_at(),
+            refuse_at: default_sessions_refuse_at(),
+            elevated_refuse_above: default_sessions_elevated_refuse_above(),
+            mode: AgentSlotMode::Queue,
+            slots: None,
+            auto_park_idle: false,
         }
     }
 }
@@ -1048,6 +1092,26 @@ impl Default for HostLoadSessions {
 impl HostLoadSessions {
     pub fn is_default(&self) -> bool {
         *self == Self::default()
+    }
+
+    /// The configured slot count before governor tier scaling: explicit choice
+    /// or the machine's memory-profile default.
+    pub fn configured_slots(&self, profile_default: u32) -> u32 {
+        self.slots
+            .unwrap_or(profile_default)
+            .clamp(1, MAX_AGENT_SLOTS)
+    }
+
+    /// Why these values cannot be saved, or `None`.
+    pub fn problem(&self) -> Option<String> {
+        if let Some(slots) = self.slots {
+            if !(1..=MAX_AGENT_SLOTS).contains(&slots) {
+                return Some(format!(
+                    "Agent slots must be between 1 and {MAX_AGENT_SLOTS}."
+                ));
+            }
+        }
+        None
     }
 
     /// Reads the stored object leniently: a missing or unusable field keeps
@@ -1073,6 +1137,37 @@ impl HostLoadSessions {
         read("refuse_at", &mut caps.refuse_at);
         read("elevated_refuse_above", &mut caps.elevated_refuse_above);
         caps.warn_at = caps.warn_at.min(caps.refuse_at);
+        if let Some(mode_val) = object.get("mode") {
+            match serde_json::from_value::<AgentSlotMode>(mode_val.clone()) {
+                Ok(mode) => caps.mode = mode,
+                Err(_) => log::warn!(
+                    target: "tool_config",
+                    "ignoring unusable host_load_sessions.mode, keeping its default"
+                ),
+            }
+        }
+        if let Some(slots_val) = object.get("slots") {
+            if slots_val.is_null() {
+                caps.slots = None;
+            } else {
+                match slots_val.as_u64().and_then(|v| u32::try_from(v).ok()) {
+                    Some(v) if (1..=MAX_AGENT_SLOTS).contains(&v) => caps.slots = Some(v),
+                    _ => log::warn!(
+                        target: "tool_config",
+                        "ignoring unusable host_load_sessions.slots, keeping its default"
+                    ),
+                }
+            }
+        }
+        if let Some(auto_val) = object.get("auto_park_idle") {
+            match auto_val.as_bool() {
+                Some(b) => caps.auto_park_idle = b,
+                None => log::warn!(
+                    target: "tool_config",
+                    "ignoring unusable host_load_sessions.auto_park_idle, keeping its default"
+                ),
+            }
+        }
         caps
     }
 }
@@ -1265,6 +1360,10 @@ pub struct HostLoadSettings {
     /// `host_load_supervisor_terminate`, like `supervisor`.
     #[serde(default)]
     pub supervisor_terminate: bool,
+    /// Adaptive agent slots policy, slot cap, and opt-in idle auto-parking.
+    /// Stored at the top level as `host_load_sessions`.
+    #[serde(default)]
+    pub sessions: HostLoadSessions,
 }
 
 fn is_default_hook_mode(mode: &HostLoadHookMode) -> bool {
@@ -1287,6 +1386,7 @@ impl Default for HostLoadSettings {
             idle: HostLoadIdle::default(),
             supervisor: SupervisorMode::default(),
             supervisor_terminate: false,
+            sessions: HostLoadSessions::default(),
         }
     }
 }
@@ -4122,6 +4222,7 @@ pub fn host_load_settings() -> HostLoadSettings {
                 idle: cfg.host_load_idle,
                 supervisor: cfg.host_load_supervisor,
                 supervisor_terminate: cfg.host_load_supervisor_terminate,
+                sessions: cfg.host_load_sessions,
                 ..cfg.host_load
             }
         })
@@ -4242,7 +4343,12 @@ pub fn set_host_load_settings(next: HostLoadSettings) -> Result<(), String> {
     if let Some(problem) = next.thresholds.problem() {
         return Err(problem);
     }
-    if let Some(problem) = next.leases.problem().or_else(|| next.idle.problem()) {
+    if let Some(problem) = next
+        .leases
+        .problem()
+        .or_else(|| next.idle.problem())
+        .or_else(|| next.sessions.problem())
+    {
         return Err(problem);
     }
     update(|cfg| {
@@ -4252,6 +4358,7 @@ pub fn set_host_load_settings(next: HostLoadSettings) -> Result<(), String> {
         cfg.host_load_profile = next.profile;
         cfg.host_load_leases = next.leases.clone();
         cfg.host_load_idle = next.idle.clone();
+        cfg.host_load_sessions = next.sessions.clone();
         cfg.host_load_supervisor = next.supervisor;
         cfg.host_load_supervisor_terminate = next.supervisor_terminate;
         cfg.host_load = next;

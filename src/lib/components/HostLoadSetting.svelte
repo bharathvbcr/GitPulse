@@ -13,12 +13,15 @@
   import SettingSegment from "./SettingSegment.svelte";
   import {
     DEFAULT_HOST_LOAD_SETTINGS,
+    DEFAULT_SESSIONS,
     DEFAULT_THRESHOLDS,
+    defaultAgentSlotsForTier,
     hostLoadSettings,
     thresholdsAreDefault as defaultThresholds,
     loadHostLoadSettings,
     resourceProfile,
     updateHostLoadSettings,
+    type AgentSlotMode,
     type HostLoadHookMode,
     type LeaseMode,
     type HostLoadSettings,
@@ -48,6 +51,17 @@
     { value: "on", label: "Queue", title: "A cargo or go build waits for a free slot" },
     { value: "off", label: "Off", title: "Builds run at once and the wrapper says nothing" },
   ];
+  const AGENT_SLOT_MODES: readonly { value: AgentSlotMode; label: string; title: string }[] = [
+    { value: "queue", label: "Queue", title: "Launches beyond the slot cap wait in a FIFO queue until a slot opens" },
+    { value: "refuse", label: "Refuse", title: "Refuse launches beyond the slot cap until a session finishes or you Admit anyway" },
+    { value: "off", label: "Off", title: "Do not cap concurrent agent slots (only the high-water ceiling applies)" },
+  ];
+  const profileDefaultAgentSlots = $derived(defaultAgentSlotsForTier($resourceProfile?.tier));
+  const agentSlotCounts = $derived<readonly { value: string; label: string }[]>([
+    { value: "auto", label: `Auto (${profileDefaultAgentSlots})` },
+    ...["1", "2", "3", "4", "6", "8"].map((n) => ({ value: n, label: n })),
+  ]);
+  const agentSessions = $derived(settings.sessions ?? DEFAULT_SESSIONS);
   const SLOT_COUNTS: readonly { value: string; label: string }[] = ["1", "2", "3", "4", "6", "8"].map((n) => ({
     value: n,
     label: n,
@@ -135,6 +149,40 @@
       It never changes your session limits or scrollback. Automatic picks from this computer's memory.
       {#if $resourceProfile}{profileNote($resourceProfile)}{/if}
     </p>
+  </div>
+  <div class="space-y-1 pt-1" data-testid="host-load-agent-slots">
+    <p class="text-text">Agent slots: concurrent agent sessions</p>
+    <p class="text-textMuted text-micro leading-snug">
+      Queue (the default): limits concurrent agent sessions to the memory-profile default ({profileDefaultAgentSlots}) or
+      your chosen count, halving available slots under elevated load and pausing new grants under severe load. Extra
+      launches wait in a FIFO queue (up to 16 pending, 30-minute expiry) and start automatically as soon as a slot opens
+      or an idle session is parked. Refuse: blocks launches at the cap instead of queuing. Off: disables the slot cap.
+    </p>
+    <SettingSegment
+      ariaLabel="What Waylode does when agent slots are full"
+      options={AGENT_SLOT_MODES}
+      value={agentSessions.mode}
+      onselect={(next) => {
+        if (readOk && !busy) void save({ sessions: { ...agentSessions, mode: next } });
+      }}
+    />
+    <SettingSegment
+      ariaLabel="Maximum concurrent agent slots"
+      options={agentSlotCounts}
+      value={agentSessions.slots === null ? "auto" : String(agentSessions.slots)}
+      onselect={(next) => {
+        if (readOk && !busy) {
+          void save({ sessions: { ...agentSessions, slots: next === "auto" ? null : Number(next) } });
+        }
+      }}
+    />
+    <SettingToggle
+      label="Auto-park idle Waylode sessions when launches wait"
+      description="Off by default. When a new launch is waiting for a slot, automatically parks the longest-idle session that Waylode itself launched (never foreign sessions, and never a session with an active build, file write, or recent terminal output) so the queued launch can start immediately."
+      checked={agentSessions.auto_park_idle}
+      disabled={busy || !readOk || agentSessions.mode === "off"}
+      onchange={(next) => void save({ sessions: { ...agentSessions, auto_park_idle: next } })}
+    />
   </div>
   <div class="space-y-1 pt-1" data-testid="host-load-hook-mode">
     <p class="text-text">Command gate: heavy commands in agent sessions</p>

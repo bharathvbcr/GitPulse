@@ -42,6 +42,10 @@ use crate::alerts::bridge::{self, Need};
 /// one is not working.
 pub const CPU_IDLE_MAX: u64 = 50_000_000;
 
+/// Bytes per second of disk writes above which a session is treated as actively
+/// writing files and never classified as idle or parked.
+pub const WRITE_IDLE_MAX: u64 = 4_096;
+
 /// Whether the agent says it is waiting on the person.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Waiting {
@@ -308,12 +312,19 @@ pub fn build(
                 },
                 idle_after_s.saturating_mul(1000),
             );
-            // A session that may be building cannot be called idle when the
-            // slot state is unreadable.
+            // A session that may be building or actively writing files cannot
+            // be called idle or parked.
             let activity = match activity {
                 SessionActivity::Idle { .. } if facts.lease_unreadable => {
                     SessionActivity::Unknown {
                         why: "whether it holds a build slot could not be read".into(),
+                    }
+                }
+                SessionActivity::Idle { .. }
+                    if matches!(s.write_rate, Reading::Value(rate) if rate > WRITE_IDLE_MAX) =>
+                {
+                    SessionActivity::Busy {
+                        why: "its processes are writing files".into(),
                     }
                 }
                 other => other,
@@ -626,6 +637,113 @@ pub fn park_session(
         },
         min_idle_ms,
     )
+}
+
+/// Whether one [`IdleSession`] is eligible to be auto-parked when the user has
+/// explicitly opted in to `host_load_sessions.auto_park_idle`.
+///
+/// Strictly requires:
+/// - Launched by Waylode (`terminal_session.is_some()`, never foreign sessions).
+/// - Resumable and single-agent tab (`park_blocked.is_none()`).
+/// - Classified as [`SessionActivity::Idle`] for at least `min_idle_ms` (which
+///   already guarantees no active build slot, no active file writes, CPU < 5%,
+///   and quiet terminal output).
+pub fn is_auto_park_eligible(session: &IdleSession, min_idle_ms: u64) -> bool {
+    session.terminal_session.is_some()
+        && session.park_blocked.is_none()
+        && matches!(
+            session.activity,
+            SessionActivity::Idle { since_ms, .. } if since_ms >= min_idle_ms
+        )
+}
+
+/// Opt-in automatic parking of the first eligible idle Waylode-launched
+/// session to free a slot for a waiting launch.
+///
+/// Only called when `host_load_sessions.auto_park_idle` is explicitly enabled
+/// and at least one launch is waiting in the slot waitlist. Never touches
+/// foreign sessions, protected sessions, or sessions with active builds, active
+/// file writes, or recent terminal output.
+pub fn auto_park_idle_session(
+    state: &crate::terminal::TerminalSessions,
+) -> Option<Result<String, String>> {
+    let idle_cfg = crate::tool_config::host_load_idle();
+    let min_idle_ms = idle_cfg.idle_after_s.saturating_mul(1000);
+    let current = report(state);
+    if current.error.is_some() {
+        return None;
+    }
+    let candidate = current.sessions.iter().find(|s| {
+        is_auto_park_eligible(s, min_idle_ms)
+            && s.terminal_session
+                .as_deref()
+                .is_some_and(|id| !state.session_ledger().is_protected(id))
+    })?;
+    let session_id = candidate.terminal_session.clone()?;
+    // Re-check live right before closing; skip native dialog because the user
+    // explicitly opted into auto-parking in Settings.
+    Some(park_when_idle_for(
+        || {
+            if state.session_ledger().is_protected(&session_id) {
+                return Err("session is protected".to_string());
+            }
+            report(state)
+                .sessions
+                .into_iter()
+                .find(|s| s.terminal_session.as_deref() == Some(session_id.as_str()))
+                .ok_or_else(|| "that session is not running any more".to_string())
+        },
+        &|_, _| true,
+        |seen| {
+            let repo = crate::terminal::list_sessions(state)
+                .ok()
+                .and_then(|l| l.into_iter().find(|s| s.id == session_id))
+                .map(|s| s.repo);
+            let ledger = state.session_ledger();
+            let (marked, close_error) = close_parked(
+                || match crate::terminal::kill_session(
+                    state,
+                    &session_id,
+                    crate::terminal::KillOrigin::LoadGovernor,
+                )? {
+                    crate::terminal::KillOutcome::Killed => Ok(()),
+                    crate::terminal::KillOutcome::SkippedProtected => {
+                        Err(crate::terminal::lifecycle::skipped_protected_message(
+                            &session_id,
+                            crate::terminal::KillOrigin::LoadGovernor,
+                        ))
+                    }
+                },
+                || ledger.mark_parked(&session_id),
+            );
+            if let Some(repo) = repo {
+                let _ = crate::ledger::record(crate::ledger::Draft {
+                    repo_path: repo,
+                    worktree_path: seen.cwd.clone(),
+                    actor_kind: Some(crate::ledger::ActorKind::System),
+                    session_id: Some(session_id.clone()),
+                    action: "host_load.auto_park".to_string(),
+                    object: Some(session_id.clone()),
+                    outcome: Some(crate::ledger::Outcome::Ok),
+                    ..Default::default()
+                });
+            }
+            log::info!(
+                target: "host_load",
+                "auto-parked idle {} session {} (marked={}, close_error={:?})",
+                seen.kind.name(),
+                session_id,
+                marked,
+                close_error
+            );
+            Ok(format!(
+                "Auto-parked idle {} session in {} to open a slot.",
+                seen.kind.name(),
+                seen.cwd.as_deref().unwrap_or("an unknown folder")
+            ))
+        },
+        min_idle_ms,
+    ))
 }
 
 #[cfg(test)]

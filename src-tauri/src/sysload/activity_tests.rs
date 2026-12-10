@@ -504,3 +504,22 @@ fn a_park_whose_close_failed_keeps_its_mark_and_says_what_the_close_reported() {
     );
     assert_eq!(steps, ["mark", "kill"]);
 }
+
+#[test]
+fn active_file_writes_prevent_idle_classification_and_auto_park() {
+    let mut writing = session(AgentKind::Claude, Some("term-1"));
+    writing.write_rate = Reading::Value(WRITE_IDLE_MAX);
+    let report = build(&[writing], |_| waiting_facts(), 900, 3_600);
+    assert_eq!(report.idle, 0);
+    assert_eq!(report.busy, 1);
+    assert!(matches!(
+        &report.sessions[0].activity,
+        SessionActivity::Busy { why } if why.contains("writing")
+    ));
+    assert!(!is_auto_park_eligible(&report.sessions[0], 900_000));
+
+    // Foreign session (terminal_session: None) is never auto-park eligible even if idle.
+    let foreign = session(AgentKind::Claude, None);
+    let foreign_report = build(&[foreign], |_| waiting_facts(), 900, 3_600);
+    assert!(!is_auto_park_eligible(&foreign_report.sessions[0], 900_000));
+}

@@ -260,6 +260,9 @@ pub enum Reason {
     /// Too many live agent sessions for a new launch
     /// (`host_load_sessions`), whatever the memory pressure reads.
     SessionCap,
+    /// Agent slots are full or severe pressure paused new grants while
+    /// `host_load_sessions.mode` is `queue`: the launch enters the slot waitlist.
+    SlotQueued,
 }
 
 impl Reason {
@@ -1434,6 +1437,11 @@ pub struct Refused {
 /// The error code a refused launch carries across IPC.
 pub const REFUSAL_CODE: &str = "host_pressure";
 
+/// The error code a queued launch carries across IPC when `AgentSlotMode::Queue`
+/// is active and all available agent slots are occupied (or `Tier::Severe` pauses
+/// new grants).
+pub const SLOT_QUEUED_CODE: &str = "slot_queued";
+
 impl Refused {
     pub fn message(&self) -> String {
         format!(
@@ -1886,6 +1894,13 @@ pub fn admit_anyway(confirm: &dyn Fn(&str, &str) -> bool) -> Result<String, Stri
 /// pressure binds and a person has not said otherwise. Every decision that
 /// is not "ungoverned" is recorded in the ledger.
 pub fn admit(site: Site, repo_path: &str) -> Result<Admitted, Refused> {
+    if let Some(overridden) = super::waitlist::has_live_reservation(repo_path) {
+        return Ok(Admitted {
+            warning: overridden
+                .then(|| "admitted from the slot waitlist by a person's override".to_string()),
+            overridden,
+        });
+    }
     let report = report();
     // A process the governor does not govern, or a switched-off governor, does
     // not count sessions either.
@@ -1894,12 +1909,14 @@ pub fn admit(site: Site, repo_path: &str) -> Result<Admitted, Refused> {
     } else {
         SessionReading::Count(0)
     };
-    let decision = admit_with_sessions(
+    let profile_default_slots = super::profile().tier.default_agent_slots();
+    let decision = admit_with_sessions_for_profile(
         site,
         repo_path,
         &report,
         &reading,
         &crate::tool_config::host_load_sessions(),
+        profile_default_slots,
         &mut take_session_override,
     );
     record(site, repo_path, &report, &decision, &reading);
@@ -1948,10 +1965,101 @@ pub fn admit_with_sessions(
     caps: &crate::tool_config::HostLoadSessions,
     take_override: &mut dyn FnMut(Site, &str) -> bool,
 ) -> Result<Admitted, Refused> {
-    let admitted = admit_on(site, report)?;
+    admit_with_sessions_for_profile(
+        site,
+        repo_path,
+        report,
+        reading,
+        caps,
+        super::profile::ProfileTier::Standard.default_agent_slots(),
+        take_override,
+    )
+}
+
+/// [`admit_with_sessions`] with an explicit profile-derived default slot budget.
+///
+/// When `caps.mode` is [`crate::tool_config::AgentSlotMode::Queue`], launches
+/// exceeding the tier-scaled slot cap or hitting `Tier::Severe` (without a
+/// human override) return [`Reason::SlotQueued`] so the caller places them into
+/// the backend FIFO slot waitlist instead of failing with `host_pressure`.
+pub fn admit_with_sessions_for_profile(
+    site: Site,
+    repo_path: &str,
+    report: &GovernorReport,
+    reading: &SessionReading,
+    caps: &crate::tool_config::HostLoadSessions,
+    profile_default_slots: u32,
+    take_override: &mut dyn FnMut(Site, &str) -> bool,
+) -> Result<Admitted, Refused> {
+    let pressure_decision = admit_on(site, report);
+    let admitted = match pressure_decision {
+        Ok(admitted) => admitted,
+        Err(mut refused) => {
+            if caps.mode == crate::tool_config::AgentSlotMode::Queue
+                && report.verdict.tier == Tier::Severe
+            {
+                refused.verdict.reason = Reason::SlotQueued;
+                refused.verdict.message = format!(
+                    "{}: queued in the agent slot waitlist until pressure clears",
+                    refused.verdict.message
+                );
+            }
+            return Err(refused);
+        }
+    };
     if !report.verdict.reason.recorded() {
         return Ok(admitted);
     }
+
+    // Adaptive agent slot cap (tier-scaled: Clear=full, Elevated=halved, Severe=paused).
+    if caps.mode != crate::tool_config::AgentSlotMode::Off {
+        if let SessionReading::Count(count) = reading {
+            let configured = caps.configured_slots(profile_default_slots);
+            let capacity = super::waitlist::effective_agent_slots(
+                configured,
+                report.verdict.tier,
+                report.verdict.admit,
+                report.override_remaining_s.is_some(),
+            );
+            if capacity.severe_paused || *count >= capacity.available {
+                if take_override(site, repo_path) {
+                    return Ok(Admitted {
+                        warning: join_warning(
+                            admitted.warning,
+                            format!(
+                                "admitted over the agent slot cap ({count} of {} active) by a person's one-launch override",
+                                capacity.available
+                            ),
+                        ),
+                        overridden: true,
+                    });
+                }
+                let mut verdict = report.verdict.clone();
+                verdict.admit = false;
+                if caps.mode == crate::tool_config::AgentSlotMode::Queue {
+                    verdict.reason = Reason::SlotQueued;
+                    verdict.message = if capacity.severe_paused {
+                        "Severe host pressure paused new agent slots; queued in the slot waitlist"
+                            .to_string()
+                    } else {
+                        format!(
+                            "All {} agent slot{} are in use ({count} active); queued in the slot waitlist",
+                            capacity.available,
+                            if capacity.available == 1 { "" } else { "s" }
+                        )
+                    };
+                } else {
+                    verdict.reason = Reason::SessionCap;
+                    verdict.message = format!(
+                        "{count} live agent sessions, at the agent slot limit of {} (configured {configured}); a person can admit one launch with Admit anyway in Health, Host load",
+                        capacity.available
+                    );
+                }
+                return Err(Refused { site, verdict });
+            }
+        }
+    }
+
     match session_stance(reading, caps, &report.verdict) {
         SessionStance::Fine => Ok(admitted),
         SessionStance::Warn(note) | SessionStance::Unknown(note) => Ok(Admitted {

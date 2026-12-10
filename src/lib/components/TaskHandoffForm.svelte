@@ -15,13 +15,26 @@
    * reads the gate through `onGate` — so a modal can put the button in a
    * footer and a panel can put it inline without this file knowing.
    */
-  import { onDestroy, untrack } from "svelte";
+  import { onDestroy, onMount, untrack } from "svelte";
   import { invoke } from "../ipc/invoke";
   import { FolderOpen } from "@lucide/svelte";
   import Checkbox from "./Checkbox.svelte";
   import { isCaseInsensitiveFs } from "../repos/paths";
   import { PERMISSION_LABELS } from "../terminal/agentDefaults";
-  import { admitAnyway, HOST_PRESSURE_REFUSAL } from "../stores/hostLoadStore";
+  import {
+    admitAnyway,
+    admitWaitlistAnyway,
+    cancelAgentSlotWaitlist,
+    enqueueAgentSlotWaitlist,
+    HOST_PRESSURE_REFUSAL,
+    listenAgentSlotPromoted,
+    loadAgentSlotStatus,
+    parkSession,
+    SLOT_QUEUED_CODE,
+    type AgentSlotStatus,
+    type WaitlistTicket,
+  } from "../stores/hostLoadStore";
+  import type { UnlistenFn } from "@tauri-apps/api/event";
   import { startPreparedAttempt } from "../workbench/taskTerminal";
   import { bounded, WORKTREE_PREPARE_TIMEOUT_MS } from "../workbench/taskActions";
   import {
@@ -125,6 +138,12 @@
   let error = $state("");
   /** The last launch was refused by the load governor: offer Retry and Admit anyway. */
   let refusedByPressure = $state(false);
+  /** Live agent slot capacity & parkable idle sessions for this handoff form. */
+  let slotStatus = $state<AgentSlotStatus | null>(null);
+  /** Waitlist ticket when this launch was queued by the adaptive slot cap. */
+  let waitlistTicket = $state<WaitlistTicket | null>(null);
+  let waitlistBusy = $state(false);
+  let unlistenPromoted: UnlistenFn | null = null;
   let note = $state("");
   /** Restored for this task when an earlier form's preparation is still unanswered: closing a sheet must not forget it. */
   let pending = $state<RunPreparation | null>(untrack(() => pendingPreparationFor(taskId)));
@@ -212,9 +231,40 @@
   }
   $effect(() => { const repository = selected; untrack(() => { void loadHolding(repository); }); });
 
+  const firstParkableIdle = $derived(slotStatus?.parkable_idle[0] ?? null);
+
+  async function refreshAgentSlots() {
+    try {
+      const next = await loadAgentSlotStatus();
+      if (!disposed && next) slotStatus = next;
+    } catch {
+      // Slot status is advisory in the handoff form; launch admission still enforces the cap.
+    }
+  }
+
+  onMount(() => {
+    void refreshAgentSlots();
+    void listenAgentSlotPromoted((promoted) => {
+      if (disposed || !waitlistTicket || promoted.id !== waitlistTicket.id) return;
+      waitlistTicket = null;
+      error = "";
+      note = "A slot opened — starting this launch now.";
+      void launch();
+    }).then((fn) => {
+      if (disposed) {
+        fn?.();
+      } else {
+        unlistenPromoted = fn;
+      }
+    });
+  });
+
   export function launchState(): HandoffGate { return gate; }
 
-  onDestroy(() => { disposed = true; });
+  onDestroy(() => {
+    disposed = true;
+    unlistenPromoted?.();
+  });
 
   // A model typed for one agent names nothing for another, and a managed
   // attempt takes none, so a change of either clears it — however `settings`
@@ -299,6 +349,58 @@
     await launch();
   }
 
+  async function parkIdleFromForm() {
+    const candidate = firstParkableIdle;
+    if (!candidate?.terminal_session || waitlistBusy) return;
+    waitlistBusy = true;
+    error = "";
+    try {
+      const msg = await parkSession(candidate.terminal_session);
+      if (!disposed) note = msg;
+      await refreshAgentSlots();
+    } catch (cause) {
+      if (!disposed) error = explainError(cause);
+    } finally {
+      if (!disposed) waitlistBusy = false;
+    }
+  }
+
+  async function cancelQueuedLaunch() {
+    if (!waitlistTicket || waitlistBusy) return;
+    waitlistBusy = true;
+    error = "";
+    try {
+      const next = await cancelAgentSlotWaitlist(waitlistTicket.id);
+      if (!disposed) {
+        slotStatus = next;
+        waitlistTicket = null;
+        note = "Removed from the agent slot waitlist.";
+      }
+    } catch (cause) {
+      if (!disposed) error = explainError(cause);
+    } finally {
+      if (!disposed) waitlistBusy = false;
+    }
+  }
+
+  async function admitQueuedAnyway() {
+    if (!waitlistTicket || waitlistBusy) return;
+    waitlistBusy = true;
+    error = "";
+    try {
+      await admitWaitlistAnyway(waitlistTicket.id);
+      if (!disposed) {
+        waitlistTicket = null;
+      }
+    } catch (cause) {
+      if (!disposed) error = explainError(cause);
+      waitlistBusy = false;
+      return;
+    }
+    if (!disposed) waitlistBusy = false;
+    await launch();
+  }
+
   /**
    * Prepare, then hand the accepted attempt to its owner.
    *
@@ -328,12 +430,14 @@
     /** The request actually sent, once it is: what a settled answer releases. */
     let sent: RunPreparation | null = null;
     busy = true; error = ""; note = ""; refusedByPressure = false;
+    let latestTaskTitle = taskId;
     try {
       if (!pending) {
         const path = normalizeCheckout(checkout);
         if (!path) throw new Error("Choose the working checkout this agent should run in.");
         const latest = await bounded(getTask(taskId));
         if (disposed) return;
+        latestTaskTitle = latest.title || latest.id;
         if (latest.revision !== revision) {
           throw new Error("This task changed since it was loaded. Refresh the saved task and run its latest revision.");
         }
@@ -397,9 +501,37 @@
       const settled = cause instanceof WorkbenchError && !["transport_error", "worker_error", "store_error"].includes(cause.code);
       if (settled && sent) releasePendingPreparation(sent.task_id, sent.id);
       if (disposed) return;
-      error = explainError(cause);
-      refusedByPressure = cause instanceof WorkbenchError && cause.code === HOST_PRESSURE_REFUSAL;
-      if (settled) pending = null;
+      if (cause instanceof WorkbenchError && cause.code === SLOT_QUEUED_CODE) {
+        if (settled) pending = null;
+        refusedByPressure = false;
+        try {
+          const enqueued = await enqueueAgentSlotWaitlist({
+            task_id: taskId,
+            task_title: latestTaskTitle,
+            repo_path: normalizeCheckout(checkout),
+            repo_name: repositoryName,
+            provider: settings.provider,
+            reason: cause.message,
+          });
+          if (disposed) return;
+          slotStatus = enqueued.status;
+          if (enqueued.promoted_immediately) {
+            waitlistTicket = null;
+            note = "Parked an idle session — starting this launch now.";
+            busy = false;
+            await launch();
+            return;
+          }
+          waitlistTicket = enqueued.ticket;
+          error = "";
+        } catch (enqueueErr) {
+          if (!disposed) error = explainError(enqueueErr);
+        }
+      } else {
+        error = explainError(cause);
+        refusedByPressure = cause instanceof WorkbenchError && cause.code === HOST_PRESSURE_REFUSAL;
+        if (settled) pending = null;
+      }
       // The store answered and the reply could not be read: it committed or
       // refused, and replaying gets the same unreadable answer, so the retry
       // is dropped — but the attempt may well exist.
@@ -576,6 +708,64 @@
   {/if}
   {#if note}<p role="status" class="meta">{note}</p>{/if}
   {#if error}<p role="alert" class="error">{error}</p>{/if}
+  {#if slotStatus && slotStatus.mode !== "off"}
+    <p class="meta" data-testid="handoff-slot-usage">
+      Agent slots: {slotStatus.active_sessions} of {slotStatus.available_slots} active
+      {#if slotStatus.severe_paused}
+        · paused under severe host load
+      {:else if slotStatus.tier === "elevated" && slotStatus.available_slots < slotStatus.configured_slots}
+        · halved from {slotStatus.configured_slots} under elevated load
+      {/if}
+    </p>
+  {/if}
+  {#if waitlistTicket}
+    <div role="status" class="waitlist-notice" data-testid="handoff-waitlist-notice">
+      <p class="warn font-medium">
+        Launch queued · position #{waitlistTicket.position}
+        ({waitlistTicket.active_sessions} of {waitlistTicket.available_slots} agent slots active)
+      </p>
+      <p class="meta">
+        {waitlistTicket.reason}
+        {#if firstParkableIdle}
+          {firstParkableIdle.directory_name} is idle and can be parked to start immediately.
+        {/if}
+      </p>
+      <div class="pair">
+        {#if firstParkableIdle?.terminal_session}
+          <button
+            type="button"
+            class="gp-btn"
+            data-size="sm"
+            disabled={waitlistBusy || locked}
+            onclick={() => void parkIdleFromForm()}
+            data-testid="handoff-park-idle"
+          >
+            Park idle session
+          </button>
+        {/if}
+        <button
+          type="button"
+          class="gp-btn"
+          data-size="sm"
+          disabled={waitlistBusy || locked}
+          onclick={() => void cancelQueuedLaunch()}
+          data-testid="handoff-waitlist-cancel"
+        >
+          Cancel
+        </button>
+        <button
+          type="button"
+          class="gp-btn"
+          data-size="sm"
+          disabled={waitlistBusy || locked}
+          onclick={() => void admitQueuedAnyway()}
+          data-testid="handoff-waitlist-admit"
+        >
+          Admit anyway
+        </button>
+      </div>
+    </div>
+  {/if}
   {#if refusedByPressure}
     <!-- The load governor refused the launch (docs/LOAD_GOVERNOR.md). Retry
          asks again; Admit anyway asks in a system dialog, then asks again. -->
@@ -600,5 +790,6 @@
   .ack{flex-direction:row;align-items:flex-start;gap:7px;font-size:var(--text-meta);color:rgb(var(--c-text-muted))}
   .error{margin:0;font-size:var(--text-meta);color:rgb(var(--c-danger))}
   .warn{margin:0;font-size:var(--text-meta);color:rgb(var(--c-warn))}
+  .waitlist-notice{display:flex;flex-direction:column;gap:8px;padding:10px 12px;border-radius:var(--gp-r-md);border:1px solid rgb(var(--c-warn) / 0.35);background:rgb(var(--c-warn) / 0.08)}
   .discard{margin-left:6px}
 </style>

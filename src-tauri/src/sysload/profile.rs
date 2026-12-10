@@ -114,6 +114,16 @@ impl ProfileTier {
         }
     }
 
+    /// The default agent slot budget derived from the machine's memory profile:
+    /// Compact (<= 8 GiB) => 2, Standard (<= 16 GiB) => 4, Roomy (> 16 GiB) => 6.
+    pub const fn default_agent_slots(self) -> u32 {
+        match self {
+            Self::Compact => 2,
+            Self::Standard => 4,
+            Self::Roomy => 6,
+        }
+    }
+
     /// The tier physical memory of `bytes` earns.
     pub const fn of_memory(bytes: u64) -> Self {
         if bytes <= COMPACT_MAX_BYTES {

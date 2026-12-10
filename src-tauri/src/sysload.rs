@@ -54,6 +54,7 @@ mod sensor;
 mod snapshot;
 mod thresholds;
 mod trace;
+pub mod waitlist;
 pub(crate) mod webcontent;
 pub(crate) mod winproc;
 
@@ -77,7 +78,7 @@ pub use governor::{
     note_launch_advisory, report as governor_report, shed, shed_cause, shed_is_disk_only, Admitted,
     Advisory, Binding, Governor, GovernorPulse, GovernorReport, GovernorVerdict,
     Input as GovernorInput, Observation, Reason, Refused, Shed, Site, Tier, ENTER_SAMPLES,
-    EXIT_SAMPLES, OVERRIDE_WINDOW, REFUSAL_CODE, REFUSAL_NOTICE_AFTER,
+    EXIT_SAMPLES, OVERRIDE_WINDOW, REFUSAL_CODE, REFUSAL_NOTICE_AFTER, SLOT_QUEUED_CODE,
 };
 #[cfg(test)]
 pub(crate) use governor::{

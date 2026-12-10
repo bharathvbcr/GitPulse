@@ -351,6 +351,7 @@ pub async fn cmd_host_load_park(
     state: tauri::State<'_, crate::terminal::TerminalSessions>,
     session_id: String,
 ) -> Result<String, IpcError> {
+    use tauri::Emitter as _;
     let sessions = state.inner().clone();
     let ledger = sessions.session_ledger().clone();
     let message = off_thread(move || {
@@ -363,6 +364,163 @@ pub async fn cmd_host_load_park(
     })
     .await?;
     ledger.emit_view(&app);
+    // Immediately promote the next waiting launch now that a slot opened
+    // (unless Tier::Severe pauses new grants).
+    for promoted in crate::sysload::waitlist::promote_after_park() {
+        let _ = app.emit(
+            crate::sysload::waitlist::AGENT_SLOT_PROMOTED_EVENT,
+            promoted,
+        );
+    }
+    Ok(message)
+}
+
+/// Unified Agent slots status: active/idle sessions, tier-scaled slot capacity,
+/// parkable idle sessions, and the FIFO slot waitlist. Read-only.
+#[tauri::command(async)]
+pub async fn cmd_host_load_agent_slots(
+    state: tauri::State<'_, crate::terminal::TerminalSessions>,
+) -> Result<crate::sysload::waitlist::AgentSlotStatus, IpcError> {
+    let sessions = state.inner().clone();
+    off_thread(move || {
+        let settings = crate::tool_config::host_load_sessions();
+        let profile = crate::sysload::profile();
+        let report = crate::sysload::governor_report();
+        let idle = crate::sysload::activity::report(&sessions);
+        let mut wl = crate::sysload::waitlist::global()
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        Ok(crate::sysload::waitlist::build_status(
+            std::time::Instant::now(),
+            &settings,
+            &profile,
+            &report,
+            &idle,
+            &mut wl,
+        ))
+    })
+    .await
+}
+
+/// Places a launch into the backend FIFO slot waitlist (capped at 16 pending
+/// launches, 30-minute expiry). If opt-in `auto_park_idle` is enabled and an
+/// idle Waylode-launched session is eligible (and the host is not in
+/// `Tier::Severe`), auto-parks it and promotes immediately.
+#[tauri::command(async)]
+pub async fn cmd_host_load_waitlist_enqueue(
+    app: tauri::AppHandle,
+    state: tauri::State<'_, crate::terminal::TerminalSessions>,
+    request: crate::sysload::waitlist::WaitlistEnqueueRequest,
+) -> Result<crate::sysload::waitlist::WaitlistEnqueueResult, IpcError> {
+    use tauri::Emitter as _;
+    let sessions = state.inner().clone();
+    let (result, promoted) = off_thread(move || {
+        let settings = crate::tool_config::host_load_sessions();
+        let profile = crate::sysload::profile();
+        let report = crate::sysload::governor_report();
+        let configured = settings.configured_slots(profile.tier.default_agent_slots());
+        let capacity = crate::sysload::waitlist::effective_agent_slots(
+            configured,
+            report.verdict.tier,
+            report.verdict.admit,
+            report.override_remaining_s.is_some(),
+        );
+        let idle = crate::sysload::activity::report(&sessions);
+        let active_sessions = u32::try_from(idle.sessions.len()).unwrap_or(u32::MAX);
+        let now = std::time::Instant::now();
+        let ticket = {
+            let mut wl = crate::sysload::waitlist::global()
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            wl.enqueue(now, request, active_sessions, capacity)
+                .map_err(CommandError::from)?
+        };
+        let promoted = crate::sysload::waitlist::tick_and_promote(Some(&sessions));
+        let promoted_immediately = promoted.iter().any(|p| p.id == ticket.id);
+        let refreshed_idle = if promoted_immediately {
+            crate::sysload::activity::report(&sessions)
+        } else {
+            idle
+        };
+        let status = {
+            let mut wl = crate::sysload::waitlist::global()
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            crate::sysload::waitlist::build_status(
+                std::time::Instant::now(),
+                &settings,
+                &profile,
+                &report,
+                &refreshed_idle,
+                &mut wl,
+            )
+        };
+        Ok((
+            crate::sysload::waitlist::WaitlistEnqueueResult {
+                ticket,
+                promoted_immediately,
+                status,
+            },
+            promoted,
+        ))
+    })
+    .await?;
+    for item in promoted {
+        let _ = app.emit(crate::sysload::waitlist::AGENT_SLOT_PROMOTED_EVENT, item);
+    }
+    Ok(result)
+}
+
+/// Removes a pending launch from the slot waitlist.
+#[tauri::command(async)]
+pub async fn cmd_host_load_waitlist_cancel(
+    state: tauri::State<'_, crate::terminal::TerminalSessions>,
+    id: String,
+) -> Result<crate::sysload::waitlist::AgentSlotStatus, IpcError> {
+    let sessions = state.inner().clone();
+    off_thread(move || {
+        {
+            let mut wl = crate::sysload::waitlist::global()
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            wl.cancel(&id);
+        }
+        let settings = crate::tool_config::host_load_sessions();
+        let profile = crate::sysload::profile();
+        let report = crate::sysload::governor_report();
+        let idle = crate::sysload::activity::report(&sessions);
+        let mut wl = crate::sysload::waitlist::global()
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        Ok(crate::sysload::waitlist::build_status(
+            std::time::Instant::now(),
+            &settings,
+            &profile,
+            &report,
+            &idle,
+            &mut wl,
+        ))
+    })
+    .await
+}
+
+/// Human-confirmed "Admit anyway" for one waitlisted launch: opens a native
+/// dialog that webview script cannot click, grants an override, and promotes
+/// that entry immediately.
+#[tauri::command(async)]
+pub async fn cmd_host_load_waitlist_admit_anyway(
+    app: tauri::AppHandle,
+    id: String,
+) -> Result<String, IpcError> {
+    use tauri::Emitter as _;
+    let (message, promoted) = off_thread(move || {
+        crate::sysload::waitlist::admit_anyway_entry(&id, &crate::desktop::confirm::native)
+            .map_err(CommandError::from)
+    })
+    .await?;
+    if let Some(item) = promoted {
+        let _ = app.emit(crate::sysload::waitlist::AGENT_SLOT_PROMOTED_EVENT, item);
+    }
     Ok(message)
 }
 

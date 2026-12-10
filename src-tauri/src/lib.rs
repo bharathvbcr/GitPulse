@@ -168,9 +168,17 @@ fn start_host_load_sampler<R: tauri::Runtime>(app: &tauri::AppHandle<R>) {
     options.thresholds = Box::new(|| tool_config::host_load_settings().thresholds);
     let emitter = app.clone();
     options.on_tick = Some(Box::new(move |pulse| {
+        use tauri::Manager as _;
         harness::steward::notify_pulse(&pulse);
         if let Err(error) = emitter.emit("host-load-pulse", pulse) {
             log::debug!(target: "host_load", "pulse not delivered: {error}");
+        }
+        let terminals = emitter.try_state::<terminal::TerminalSessions>();
+        for promoted in sysload::waitlist::tick_and_promote(terminals.as_deref()) {
+            if let Err(error) = emitter.emit(sysload::waitlist::AGENT_SLOT_PROMOTED_EVENT, promoted)
+            {
+                log::debug!(target: "host_load", "agent-slot-promoted not delivered: {error}");
+            }
         }
     }));
     match sysload::start_app(options) {
@@ -1057,6 +1065,10 @@ pub fn run() {
             cmd_host_load_leases,
             cmd_host_load_idle,
             cmd_host_load_park,
+            cmd_host_load_agent_slots,
+            cmd_host_load_waitlist_enqueue,
+            cmd_host_load_waitlist_cancel,
+            cmd_host_load_waitlist_admit_anyway,
             cmd_host_load_terminate_orphan,
             cmd_host_load_admit_anyway,
             cmd_host_load_settings,

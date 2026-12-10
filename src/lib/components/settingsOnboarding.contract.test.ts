@@ -29,12 +29,13 @@ describe("Settings panels load once (SO-1)", () => {
     const source = read("HostLoadSetting.svelte");
     expect(source).toContain("readOk = true");
     // The two original switches, the incremental-compilation switch, the
-    // memory profile select and the end-at-the-cap (terminate) switch.
-    expect(source.match(/disabled=\{busy \|\| !readOk/g)).toHaveLength(5);
+    // memory profile select, the agent-slot auto-park switch, and the
+    // end-at-the-cap (terminate) switch.
+    expect(source.match(/disabled=\{busy \|\| !readOk/g)).toHaveLength(6);
     expect(source).toContain("disabled={busy || !readOk || supervisor !== \"act\"}");
-    // The segments (command gate, memory supervisor, lease mode, slot count)
-    // save only after a read.
-    expect(source.match(/if \(readOk && !busy\)/g)).toHaveLength(4);
+    // The segments (agent-slot mode, agent-slot count, command gate, memory
+    // supervisor, lease mode, slot count) save only after a read.
+    expect(source.match(/if \(readOk && !busy\)/g)).toHaveLength(6);
   });
 
   it("the command-gate mode is not saved before a read has succeeded either", () => {

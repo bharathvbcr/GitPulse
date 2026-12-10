@@ -656,7 +656,14 @@ pub(super) fn admit_launch(
 ) -> Result<(), WorkbenchError> {
     crate::sysload::admit(site, repo_path)
         .map(|_| ())
-        .map_err(|refused| WorkbenchError::new(crate::sysload::REFUSAL_CODE, refused.message()))
+        .map_err(|refused| {
+            let code = if refused.verdict.reason == crate::sysload::Reason::SlotQueued {
+                crate::sysload::SLOT_QUEUED_CODE
+            } else {
+                crate::sysload::REFUSAL_CODE
+            };
+            WorkbenchError::new(code, refused.message())
+        })
 }
 
 fn prepare_in(
