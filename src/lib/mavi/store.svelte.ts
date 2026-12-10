@@ -31,7 +31,6 @@ import { maviPrefs } from "./prefs.svelte";
 import { terminalHolding } from "./terminalGuard";
 import { formatMaviError, type MaviError } from "./errors";
 import { describeError } from "../ui/copy/describeFailure";
-import { isEffortLevel, type EffortLevel } from "../terminal/agentDefaults";
 import {
   ownedMaviWorktreeOf,
   readThreadRecords,
