@@ -29,14 +29,18 @@ pub async fn cmd_markdown_render(
     .await
 }
 
-/// Refreshes tracked documents; watcher work yields subprocess capacity to user actions.
+/// Refreshes tracked documents; watcher work yields subprocess capacity to user
+/// actions and skips uncached or idle-evicted repositories instead of cold-building.
 #[tauri::command(async)]
 pub async fn cmd_docs_refresh(
     repo_path: String,
     background: Option<bool>,
 ) -> Result<crate::docs::DocsStatus, IpcError> {
     if background.unwrap_or(false) {
-        off_thread_background(move || crate::docs::refresh(&repo_path)).await
+        off_thread_background(move || {
+            Ok(crate::docs::refresh_if_cached(&repo_path)?.unwrap_or_default())
+        })
+        .await
     } else {
         off_thread(move || crate::docs::refresh(&repo_path)).await
     }
@@ -585,5 +589,38 @@ done
         assert!(result.is_err(), "{result:?}");
         assert!(dir.path().join("docs/Roadmap.md").exists());
         assert!(!dir.path().join("plans").exists());
+    }
+}
+
+#[cfg(test)]
+mod refresh_tests {
+    use super::*;
+    use crate::test_support::{git_in, git_repo, write};
+
+    #[test]
+    fn background_cmd_docs_refresh_skips_uncached_and_refreshes_cached_vaults() {
+        let _resident = crate::docs::test_residency_guard();
+        let dir = git_repo();
+        write(dir.path(), "docs/Guide.md", "# Guide\ninitial-body\n");
+        git_in(dir.path(), &["add", "docs/Guide.md"]);
+        git_in(dir.path(), &["commit", "-qm", "initial doc"]);
+        let repo = dir.path().to_str().unwrap().to_string();
+
+        // Background refresh on an uncached repo returns a zeroed status without building.
+        let skipped = tauri::async_runtime::block_on(cmd_docs_refresh(repo.clone(), Some(true)))
+            .expect("background refresh on uncached repo");
+        assert_eq!(skipped, crate::docs::DocsStatus::default());
+
+        // Foreground refresh populates the cache.
+        let built = tauri::async_runtime::block_on(cmd_docs_refresh(repo.clone(), None))
+            .expect("foreground refresh");
+        assert_eq!(built.note_count, 1);
+
+        // Background refresh on a cached repo picks up subsequent Markdown edits.
+        write(dir.path(), "docs/Extra.md", "# Extra\nsecond-doc\n");
+        git_in(dir.path(), &["add", "docs/Extra.md"]);
+        let refreshed = tauri::async_runtime::block_on(cmd_docs_refresh(repo.clone(), Some(true)))
+            .expect("background refresh on cached repo");
+        assert_eq!(refreshed.note_count, 2);
     }
 }
