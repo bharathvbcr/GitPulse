@@ -895,6 +895,9 @@ html[data-transparency~="reduced"] .gp-scroll-diffuse {
     @apply outline-hidden;
     border-color: var(--field-focus-edge);
   }
+  &:focus-within {
+    border-color: var(--field-focus-edge);
+  }
   &::placeholder {
     -webkit-text-fill-color: rgb(var(--c-text-faint));
   }
@@ -906,7 +909,8 @@ html[data-transparency~="reduced"] .gp-scroll-diffuse {
   &[data-invalid]:not([data-invalid="false"]),
   &[aria-invalid="true"] {
     border-color: rgb(var(--c-danger));
-    &:focus {
+    &:focus,
+    &:focus-within {
       border-color: rgb(var(--c-danger));
     }
   }
@@ -1431,8 +1435,11 @@ html[data-transparency~="reduced"] .gp-scroll-diffuse {
     box-shadow: var(--ring-focus);
   }
 
-  input:not([type="checkbox"], [type="radio"], [type="range"], [type="color"], [type="file"]):focus-visible,
-  textarea:focus-visible {
+  input.gp-field:not([type="checkbox"], [type="radio"], [type="range"], [type="color"], [type="file"]):focus-visible,
+  textarea.gp-field:focus-visible,
+  textarea.gp-field-multi:focus-visible,
+  .gp-field input:not([type="checkbox"], [type="radio"], [type="range"], [type="color"], [type="file"]):focus-visible,
+  .gp-field textarea:focus-visible {
     outline: none;
   }
 }
