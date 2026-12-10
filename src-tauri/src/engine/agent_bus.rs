@@ -2150,6 +2150,9 @@ fn resolve_live_sessions_for_lanes(
 
 type LiveSessionResolver = dyn Fn(&[String]) -> (HashSet<String>, HashSet<String>);
 
+/// Backward wall-clock skew tolerance for lane claim TTL checks (30 seconds).
+const LANE_CLOCK_SKEW_TOLERANCE_MS: u64 = 30_000;
+
 fn filter_live_lanes_with_peers(
     lanes: Vec<AgentLaneClaim>,
     peers: &[PeerRecord],
@@ -2166,7 +2169,9 @@ fn filter_live_lanes_with_peers(
         let effective_expires = lane
             .expires_at_ms
             .unwrap_or_else(|| lane.updated_at_ms.saturating_add(LANE_CLAIM_TTL_MS));
-        if now_ms <= effective_expires {
+        let not_future_skewed =
+            lane.updated_at_ms <= now_ms.saturating_add(LANE_CLOCK_SKEW_TOLERANCE_MS);
+        if not_future_skewed && now_ms <= effective_expires {
             live.push(lane);
         } else {
             if let Some(wt) = lane
@@ -12518,5 +12523,59 @@ mod tests {
             !written.contains("closed_by") && !written.contains("verified"),
             "absent fields stay absent: {written}"
         );
+    }
+
+    #[test]
+    fn filter_live_lanes_routes_backward_skewed_lanes_through_resolve_sessions() {
+        let now_ms = 1_000_000u64;
+        let make_lane =
+            |agent_id: &str, updated_at_ms: u64, session_id: Option<&str>| AgentLaneClaim {
+                agent_id: agent_id.into(),
+                branch: format!("feat/{agent_id}"),
+                worktree_path: None,
+                sparse_cone: Vec::new(),
+                claimed_files: Vec::new(),
+                claimed_symbols: Vec::new(),
+                updated_at_ms,
+                expires_at_ms: Some(updated_at_ms.saturating_add(LANE_CLAIM_TTL_MS)),
+                owner_pid: None,
+                owner_proc_start_ns: None,
+                owner_proc_identity: None,
+                session_id: session_id.map(str::to_string),
+            };
+
+        let lanes = vec![
+            // Within 30s skew tolerance: stays live directly without needing session verification.
+            make_lane("within-skew", now_ms + LANE_CLOCK_SKEW_TOLERANCE_MS, None),
+            // Beyond 30s skew tolerance with no live session: routed to resolve_sessions and dropped.
+            make_lane(
+                "skewed-dead",
+                now_ms + LANE_CLOCK_SKEW_TOLERANCE_MS + 1,
+                Some("dead-session"),
+            ),
+            // Beyond 30s skew tolerance with a live session: routed to resolve_sessions and kept.
+            make_lane(
+                "skewed-live",
+                now_ms + LANE_CLOCK_SKEW_TOLERANCE_MS + 60_000,
+                Some("live-session"),
+            ),
+        ];
+
+        let resolved_count = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let counter = std::sync::Arc::clone(&resolved_count);
+        let live = filter_live_lanes_with_peers(lanes, &[], now_ms, &move |_| {
+            counter.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            let mut sids = HashSet::new();
+            sids.insert("live-session".to_string());
+            (sids, HashSet::new())
+        });
+
+        assert_eq!(
+            resolved_count.load(std::sync::atomic::Ordering::SeqCst),
+            1,
+            "skewed lanes must invoke resolve_sessions"
+        );
+        let ids: Vec<&str> = live.iter().map(|l| l.agent_id.as_str()).collect();
+        assert_eq!(ids, vec!["within-skew", "skewed-live"]);
     }
 }

@@ -1127,11 +1127,22 @@ fn path_identity(path: &Path) -> Option<(u64, u64)> {
         .and_then(|meta| handle_identity(&meta))
 }
 
+/// Backward wall-clock skew tolerance for file-claim TTL checks (30 seconds).
+const CLOCK_SKEW_TOLERANCE_MS: u64 = 30_000;
+
+/// Returns `true` when `ts_ms` is within `[now_ms - ttl_ms, now_ms + CLOCK_SKEW_TOLERANCE_MS]`.
+/// Rejects timestamps ahead of `now_ms` beyond the skew tolerance so backward
+/// clock jumps expire claims and markers instead of keeping them live forever.
+fn is_within_ttl(ts_ms: u64, now_ms: u64, ttl_ms: u64) -> bool {
+    ts_ms <= now_ms.saturating_add(CLOCK_SKEW_TOLERANCE_MS)
+        && now_ms.saturating_sub(ts_ms) <= ttl_ms
+}
+
 /// The newest time and the total count of evictions still inside the TTL.
 fn live_evictions(markers: &[(u64, usize)], now_ms: u64, ttl_ms: u64) -> (u64, usize) {
     markers
         .iter()
-        .filter(|(ts, _)| now_ms.saturating_sub(*ts) <= ttl_ms)
+        .filter(|(ts, _)| is_within_ttl(*ts, now_ms, ttl_ms))
         .fold((0, 0), |(latest, total), (ts, count)| {
             (latest.max(*ts), total + count)
         })
@@ -1155,7 +1166,7 @@ fn dedupe_live_releases(
     let mut by_key: std::collections::HashMap<(String, String), ReleasedMarker> =
         std::collections::HashMap::new();
     for rel in releases {
-        if !rel.released || now_ms.saturating_sub(rel.ts_ms) > ttl_ms {
+        if !rel.released || !is_within_ttl(rel.ts_ms, now_ms, ttl_ms) {
             continue;
         }
         let key = (rel.holder.clone(), rel.path.clone());
@@ -1186,13 +1197,13 @@ fn trim_with_releases(
 ) -> (Vec<FileClaim>, usize) {
     let live_releases: Vec<&ReleasedMarker> = releases
         .iter()
-        .filter(|rel| rel.released && now_ms.saturating_sub(rel.ts_ms) <= ttl_ms)
+        .filter(|rel| rel.released && is_within_ttl(rel.ts_ms, now_ms, ttl_ms))
         .collect();
     let mut indexed: Vec<(usize, FileClaim)> = rows
         .into_iter()
         .enumerate()
         .filter(|(_, claim)| {
-            if now_ms.saturating_sub(claim.ts_ms) > ttl_ms {
+            if !is_within_ttl(claim.ts_ms, now_ms, ttl_ms) {
                 return false;
             }
             !live_releases.iter().any(|rel| {
@@ -2421,5 +2432,45 @@ mod tests {
             after_evict.dropped >= 1,
             "evicted future rows must increment dropped via EvictedMarker: {after_evict:?}"
         );
+    }
+
+    #[test]
+    fn backward_clock_skew_beyond_tolerance_expires_claims_releases_and_evictions() {
+        let now_ms = 1_000_000u64;
+        let ttl_ms = 60_000u64;
+        let within_skew = now_ms + CLOCK_SKEW_TOLERANCE_MS;
+        let beyond_skew = now_ms + CLOCK_SKEW_TOLERANCE_MS + 1;
+
+        assert_eq!(
+            live_evictions(&[(within_skew, 2), (beyond_skew, 5)], now_ms, ttl_ms),
+            (within_skew, 2)
+        );
+
+        let releases = vec![
+            ReleasedMarker {
+                released: true,
+                holder: "sess-a".into(),
+                path: "within.rs".into(),
+                ts_ms: within_skew,
+            },
+            ReleasedMarker {
+                released: true,
+                holder: "sess-a".into(),
+                path: "beyond.rs".into(),
+                ts_ms: beyond_skew,
+            },
+        ];
+        let deduped = dedupe_live_releases(&releases, now_ms, ttl_ms, 16);
+        assert_eq!(deduped.len(), 1);
+        assert_eq!(deduped[0].path, "within.rs");
+
+        let rows = vec![
+            claim("within.rs", within_skew),
+            claim("beyond.rs", beyond_skew),
+        ];
+        let (kept, dropped) = trim_with_releases(rows, &[], now_ms, ttl_ms, 16);
+        assert_eq!(dropped, 0);
+        assert_eq!(kept.len(), 1);
+        assert_eq!(kept[0].path, "within.rs");
     }
 }
