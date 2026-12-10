@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { readThreadRecords, statusTone, targetLabel, THREADS_STORAGE_KEY, titleFrom, writeThreadRecords, type ThreadRecord } from "./threads";
+import { backendLabel, readThreadRecords, statusTone, targetLabel, THREADS_STORAGE_KEY, titleFrom, writeThreadRecords, type ThreadRecord } from "./threads";
 
 class MemoryStorage {
   map = new Map<string, string>();
@@ -57,6 +57,7 @@ describe("thread records in storage", () => {
         target: { kind: "ssh", host: "gpu", dir: "~/x" },
         mode: "ask",
         model: null,
+        backend: "claude",
         conversationId: null,
         createdAt: 0,
         lastActivityAt: 0,
@@ -64,6 +65,82 @@ describe("thread records in storage", () => {
         movedToTerminalAt: null,
       },
     ]);
+  });
+
+  it("defaults missing backend to claude and round-trips codex and acp records", () => {
+    const storage = new MemoryStorage();
+    storage.setItem(
+      THREADS_STORAGE_KEY,
+      JSON.stringify([
+        {
+          key: "legacy",
+          sessionId: null,
+          title: "Old thread",
+          target: { kind: "local", root: "/r" },
+          mode: "ask",
+          model: null,
+          conversationId: UUID,
+          createdAt: 1,
+          lastActivityAt: 1,
+          seenAt: 1,
+          movedToTerminalAt: null,
+        },
+        {
+          key: "codex-1",
+          sessionId: null,
+          title: "Codex run",
+          target: { kind: "local", root: "/r" },
+          mode: "edit",
+          model: "o3",
+          backend: "codex",
+          conversationId: "thr-codex-99",
+          createdAt: 2,
+          lastActivityAt: 2,
+          seenAt: 2,
+          movedToTerminalAt: null,
+        },
+        {
+          key: "acp-1",
+          sessionId: null,
+          title: "ACP run",
+          target: { kind: "local", root: "/r" },
+          mode: "inspect",
+          model: null,
+          backend: "acp",
+          launcherId: "opencode",
+          conversationId: "acp_session:42",
+          createdAt: 3,
+          lastActivityAt: 3,
+          seenAt: 3,
+          movedToTerminalAt: null,
+        },
+        {
+          key: "acp-bad-id",
+          sessionId: null,
+          title: "Bad launcher id",
+          target: { kind: "local", root: "/r" },
+          mode: "ask",
+          model: null,
+          backend: "acp",
+          launcherId: "bad id!",
+          conversationId: "has spaces",
+          createdAt: 4,
+          lastActivityAt: 4,
+          seenAt: 4,
+          movedToTerminalAt: null,
+        },
+      ]),
+    );
+    const records = readThreadRecords(storage);
+    const byKey = Object.fromEntries(records.map((r) => [r.key, r]));
+    expect(byKey.legacy?.backend).toBe("claude");
+    expect(byKey.legacy?.launcherId).toBeUndefined();
+    expect(byKey["codex-1"]).toMatchObject({ backend: "codex", conversationId: "thr-codex-99" });
+    expect(byKey["codex-1"]?.launcherId).toBeUndefined();
+    expect(byKey["acp-1"]).toMatchObject({ backend: "acp", launcherId: "opencode", conversationId: "acp_session:42" });
+    expect(byKey["acp-bad-id"]?.backend).toBe("acp");
+    expect(byKey["acp-bad-id"]?.launcherId).toBeUndefined();
+    expect(byKey["acp-bad-id"]?.conversationId).toBeNull();
   });
 
   it("reads nothing from no storage, an empty key, or text that is not a list", () => {
@@ -91,6 +168,15 @@ describe("labels", () => {
     expect(targetLabel({ kind: "local", root: "/code/payments/" })).toBe("payments");
     expect(targetLabel({ kind: "local", root: "C:\\code\\app" })).toBe("app");
     expect(targetLabel({ kind: "ssh", host: "gpu", dir: "~/ingest" })).toBe("gpu:~/ingest");
+  });
+
+  it("labels backends concisely or verbosely", () => {
+    expect(backendLabel(undefined)).toBe("Claude");
+    expect(backendLabel("claude", undefined, true)).toBe("Claude Code");
+    expect(backendLabel("codex")).toBe("Codex");
+    expect(backendLabel("acp")).toBe("ACP");
+    expect(backendLabel("acp", "opencode")).toBe("ACP");
+    expect(backendLabel("acp", "opencode", true)).toBe("ACP · opencode");
   });
 
   it("gives every status a tone", () => {

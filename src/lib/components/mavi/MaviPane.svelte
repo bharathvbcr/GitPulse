@@ -55,8 +55,8 @@
   import type { MaviAttachmentDraft } from "../../mavi/types";
   import { openApprovals } from "../../mavi/reduce";
   import { collectChanges, hasAnyChange } from "../../mavi/changes";
-  import { STATUS_LABEL, statusTone, targetLabel } from "../../mavi/threads";
-  import { maviPrefs } from "../../mavi/prefs.svelte";
+  import { backendLabel, STATUS_LABEL, statusTone, targetLabel } from "../../mavi/threads";
+  import { maviPrefs, type MaviDefaultAgent } from "../../mavi/prefs.svelte";
   import { LAYERS } from "../../ui/layers";
   import MaviTimeline from "./MaviTimeline.svelte";
   import MaviComposer from "./MaviComposer.svelte";
@@ -116,7 +116,7 @@
   let resumeAck = $state(false);
   let resumeError = $state<string | null>(null);
   let resuming = $state(false);
-  let pendingHandoff = $state<{ agent: "claude" | "agy"; model: string | null } | null>(null);
+  let pendingHandoff = $state<{ agent: MaviDefaultAgent; label?: string; model: string | null } | null>(null);
 
   let paneEl: HTMLElement | undefined = $state();
   let newThreadRef: ReturnType<typeof MaviNewThread> | undefined = $state();
@@ -144,7 +144,7 @@
   // thread from the rail, or a hand-off to another agent.
   let prefill = $state("");
   let preferWorktree = $state(false);
-  let initialAgent = $state<"claude" | "agy" | undefined>(undefined);
+  let initialAgent = $state<MaviDefaultAgent | undefined>(undefined);
   let initialModel = $state<string | undefined>(undefined);
   let handoffAttachments = $state<readonly MaviAttachmentDraft[] | undefined>(undefined);
   let composeId = $state(0);
@@ -281,8 +281,8 @@
     }
   }
 
-  function handlePickAgentModel(nextAgent: "claude" | "agy", nextModel: string | null) {
-    pendingHandoff = { agent: nextAgent, model: nextModel };
+  function handlePickAgentModel(nextAgent: MaviDefaultAgent, nextModel: string | null, label?: string) {
+    pendingHandoff = { agent: nextAgent, label, model: nextModel };
   }
 
   function confirmHandoff() {
@@ -451,6 +451,10 @@
   let movable = $derived(record ? canContinueInTerminal(record) : { ok: false as const, reason: "" });
   let working = $derived(summary?.phase === "working" || summary?.phase === "approval");
   let running = $derived(!!summary && summary.phase !== "ended");
+  let activeBackend = $derived(summary?.backend ?? record?.backend ?? "claude");
+  let liveModeLocked = $derived(!!summary && summary.backend !== "claude");
+  const LIVE_MODE_LOCKED_REASON =
+    "This thread's agent cannot change mode while running. Stop it and resume in the new mode.";
   let approvals = $derived(thread ? openApprovals(thread) : []);
   let status = $derived(record ? maviStore.status(record) : null);
   let hasChanges = $derived(thread ? hasAnyChange(thread) : false);
@@ -542,7 +546,7 @@
     resumeError = null;
     try {
       const ack = record.mode === "bypass" ? resumeAck : false;
-      if (record.conversationId) {
+      if (record.conversationId && (record.backend ?? "claude") === "claude") {
         // Refuses while a terminal tab still runs this conversation.
         const result = await bringBackToMavi(record.key, ack);
         if (!result.ok) resumeError = result.reason;
@@ -607,6 +611,14 @@
         <div class="min-w-0 flex-1">
           <div class="flex items-center gap-2 min-w-0">
             <span class="text-xs font-medium text-textPrimary truncate">{record.title}</span>
+            <span
+              class="gp-chip font-mono shrink-0"
+              data-tone={activeBackend === "claude" ? "neutral" : "accent"}
+              data-testid="mavi-header-backend"
+              title={backendLabel(activeBackend, record.launcherId, true)}
+            >
+              {backendLabel(activeBackend, record.launcherId, true)}
+            </span>
             {#if status}
               {@const tone = statusTone(status)}
               <span class="gp-chip shrink-0" data-tone={tone === "muted" ? "neutral" : tone}>
@@ -715,7 +727,7 @@
               </div>
               <h1 class="text-base font-semibold text-textPrimary">Work with an agent in a conversation</h1>
               <p class="text-xs text-textMuted mt-1.5 leading-relaxed">
-                Start with Claude Code or Antigravity as a live timeline — file reads, commands, edits, and inline permission requests alongside every changed file.
+                Start with Claude Code, Codex, ACP agents, or Antigravity as a live timeline — file reads, commands, edits, and inline permission requests alongside every changed file.
               </p>
             </div>
           {:else}
@@ -792,6 +804,8 @@
             onDropFiles={(files) => attachBrowserFilesToThread(record.key, files)}
             mode={record.mode as MaviModeId}
             remote={record.target.kind === "ssh"}
+            modeDisabled={liveModeLocked}
+            modeDisabledReason={LIVE_MODE_LOCKED_REASON}
             onChangeMode={(next, ack) => maviStore.setMode(record.key, next, ack)}
             sendKey={maviPrefs.sendKey}
             textSize={maviPrefs.textSize}

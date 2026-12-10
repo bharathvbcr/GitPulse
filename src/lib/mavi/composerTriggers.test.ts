@@ -232,11 +232,15 @@ describe("filterRepoFiles", () => {
 });
 
 describe("buildAgentModelOptions & filterAgentModels", () => {
-  it("builds default entries for both agents, deduplicates Claude aliases, and appends Antigravity models", () => {
+  it("builds default entries for structured agents, ACP launchers, and Antigravity, deduplicates Claude aliases, and appends Antigravity models", () => {
     const options = buildAgentModelOptions({
       claude: [
         { id: "opus", label: "Claude Opus" },
         { id: "claude-sonnet-4-5", label: "Sonnet 4.5" },
+      ],
+      acp: [
+        { id: "opencode", label: "OpenCode" },
+        { id: "opencode", label: "Duplicate" },
       ],
       agy: [
         { id: "gemini-2.5-pro", label: "Gemini 2.5 Pro" },
@@ -246,9 +250,11 @@ describe("buildAgentModelOptions & filterAgentModels", () => {
     });
 
     const defaults = options.filter((o) => o.isAgentDefault);
-    expect(defaults.map((d) => ({ agent: d.agent, label: d.label, model: d.model }))).toEqual([
-      { agent: "claude", label: "Claude Code", model: null },
-      { agent: "agy", label: "Antigravity", model: null },
+    expect(defaults.map((d) => ({ agent: d.agent, label: d.label, model: d.model, backend: d.backend, launcherId: d.launcherId }))).toEqual([
+      { agent: "claude", label: "Claude Code", model: null, backend: "claude", launcherId: undefined },
+      { agent: "codex", label: "Codex", model: null, backend: "codex", launcherId: undefined },
+      { agent: "acp:opencode", label: "OpenCode", model: null, backend: "acp", launcherId: "opencode" },
+      { agent: "agy", label: "Antigravity", model: null, backend: undefined, launcherId: undefined },
     ]);
 
     const claudeIds = options.filter((o) => o.agent === "claude" && !o.isAgentDefault).map((o) => o.model);
@@ -260,8 +266,9 @@ describe("buildAgentModelOptions & filterAgentModels", () => {
     expect(agyModels[1]?.label).toBe("claude-sonnet-4-thinking");
   });
 
-  it("still provides Claude fallback aliases and Antigravity default when catalogs are empty", () => {
+  it("still provides Claude fallback aliases, Codex default, and Antigravity default when catalogs are empty", () => {
     const options = buildAgentModelOptions({});
+    expect(options.some((o) => o.agent === "codex" && o.isAgentDefault)).toBe(true);
     expect(options.some((o) => o.agent === "agy" && o.isAgentDefault)).toBe(true);
     expect(options.filter((o) => o.agent === "claude" && !o.isAgentDefault).map((o) => o.model)).toEqual([
       "fable",
@@ -273,10 +280,14 @@ describe("buildAgentModelOptions & filterAgentModels", () => {
 
   it("filters across agent, agentLabel, model, label, and detail with default limit 14", () => {
     const options = buildAgentModelOptions({
+      acp: [{ id: "opencode", label: "OpenCode" }],
       agy: Array.from({ length: 16 }, (_, i) => ({ id: `agy-model-${i}`, label: `Model ${i}` })),
     });
 
     expect(filterAgentModels(options, "")).toHaveLength(14);
+    expect(filterAgentModels(options, "codex").map((o) => o.agent)).toEqual(["codex"]);
+    expect(filterAgentModels(options, "opencode").map((o) => o.agent)).toEqual(["acp:opencode"]);
+    expect(filterAgentModels(options, "acp").map((o) => o.agent)).toEqual(["acp:opencode"]);
     expect(filterAgentModels(options, "antigravity").every((o) => o.agent === "agy")).toBe(true);
     expect(filterAgentModels(options, "opus").map((o) => o.id)).toEqual(["claude:opus"]);
     expect(filterAgentModels(options, "agy-model-12").map((o) => o.model)).toEqual(["agy-model-12"]);

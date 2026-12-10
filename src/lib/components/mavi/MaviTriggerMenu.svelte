@@ -204,12 +204,16 @@
               onmouseenter={() => onHoverIndex(i)}
               onclick={() => onSelectAgentModel(opt)}
             >
-              <LauncherIcon kind={opt.agent} size={13} />
+              {#if opt.agent === "claude" || opt.agent === "codex" || opt.agent === "agy"}
+                <LauncherIcon kind={opt.agent} size={13} />
+              {:else}
+                <Terminal size={13} class="text-textMuted shrink-0" aria-hidden="true" />
+              {/if}
               <span class="text-xs font-medium text-textPrimary shrink-0">{opt.label}</span>
               <span
                 class="gp-chip shrink-0"
                 data-kind="label"
-                data-tone={opt.agent === "agy" ? "info" : "neutral"}
+                data-tone={opt.agent === "agy" ? "info" : opt.backend === "acp" ? "accent" : "neutral"}
               >
                 {opt.agentLabel}
               </span>
