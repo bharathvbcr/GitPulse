@@ -334,7 +334,7 @@ describe("formatRichElementPrompt", () => {
       includeAncestors: true,
     });
 
-    expect(out).not.toMatch(/[\r\n\x00-\x1f\x7f]/);
+    expect(out).not.toMatch(/[\r\n\x00-\x1f\x7f-\x9f]/);
     expect(out.endsWith(" ")).toBe(true);
     expect(out).toContain("#1 <button#save .btn> 120x36");
     expect(out).toContain("#2 <a.cancel> 80x36");

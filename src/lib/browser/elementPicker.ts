@@ -16,6 +16,7 @@ import {
   type BrowserElementPick,
   type BrowserElementRect,
 } from "./browserSession";
+import { sanitizeDomInline, sanitizePathInline } from "./domSanitize";
 
 export { computeSmartCropPadding, cropSnapshotToElementBlob };
 
@@ -578,27 +579,19 @@ export async function annotateSnapshotWithPicksBase64(
   }
 }
 
-function sanitizeInline(raw: string, maxChars: number): string {
-  return raw
-    .replace(/[\r\n\x00-\x1f\x7f-\x9f]+/g, " ")
-    .replace(/\s+/g, " ")
-    .trim()
-    .slice(0, maxChars);
-}
-
 /**
  * Returns a compact display label for an element pick or ancestor/stack node.
  */
 export function pickDisplayLabel(
   pick: Pick<BrowserElementPick, "short_selector" | "selector" | "tag" | "id" | "classes">,
 ): string {
-  const shortSel = sanitizeInline(pick.short_selector ?? "", 128);
+  const shortSel = sanitizeDomInline(pick.short_selector ?? "", 128);
   if (shortSel) return shortSel;
 
-  const tag = sanitizeInline(pick.tag ?? "", 48).toLowerCase();
-  const id = sanitizeInline(pick.id ?? "", 64);
+  const tag = sanitizeDomInline(pick.tag ?? "", 48).toLowerCase();
+  const id = sanitizeDomInline(pick.id ?? "", 64);
   const classes = (pick.classes ?? [])
-    .map((c) => sanitizeInline(c, 48))
+    .map((c) => sanitizeDomInline(c, 48))
     .filter(Boolean)
     .slice(0, 2);
 
@@ -609,7 +602,7 @@ export function pickDisplayLabel(
     return label;
   }
 
-  return sanitizeInline(pick.selector ?? "", 128) || "element";
+  return sanitizeDomInline(pick.selector ?? "", 128) || "element";
 }
 
 /**
@@ -729,13 +722,13 @@ export function formatElementDetailsText(pick: BrowserElementPick): string {
   if (pick.test_id) lines.push(`Test ID: ${pick.test_id}`);
   if (pick.role) lines.push(`Role: ${pick.role}`);
   if (pick.accessible_name) lines.push(`Accessible name: ${pick.accessible_name}`);
-  if (pick.text) lines.push(`Text: ${sanitizeInline(pick.text, 200)}`);
+  if (pick.text) lines.push(`Text: ${sanitizeDomInline(pick.text, 200)}`);
   if (pick.attributes && pick.attributes.length > 0) {
     const attrs = pick.attributes.map((a) => `${a.name}="${a.value}"`).join(" ");
     lines.push(`Attributes: ${attrs}`);
   }
   if (pick.inline_style?.trim()) {
-    lines.push(`Inline style: ${sanitizeInline(pick.inline_style, 320)}`);
+    lines.push(`Inline style: ${sanitizeDomInline(pick.inline_style, 320)}`);
   }
   if (pick.custom_properties && pick.custom_properties.length > 0) {
     const vars = pick.custom_properties
@@ -773,7 +766,7 @@ function summarizeInlineStyles(pick: BrowserElementPick): string {
     ];
     const parts: string[] = [];
     for (const [key, label] of keys) {
-      const val = sanitizeInline(styles[key] ?? "", 64);
+      const val = sanitizeDomInline(styles[key] ?? "", 64);
       if (!val || DEFAULT_STYLE_VALUES.has(val)) continue;
       parts.push(`${label}:${val}`);
     }
@@ -781,7 +774,7 @@ function summarizeInlineStyles(pick: BrowserElementPick): string {
       segments.push(`styles={${parts.join("; ").replace(/[\[\]]/g, "")}}`);
     }
   }
-  const inlineStyle = sanitizeInline(pick.inline_style ?? "", 180).replace(/[\[\]]/g, "");
+  const inlineStyle = sanitizeDomInline(pick.inline_style ?? "", 180).replace(/[\[\]]/g, "");
   if (inlineStyle) {
     segments.push(`inline={${inlineStyle}}`);
   }
@@ -789,8 +782,8 @@ function summarizeInlineStyles(pick: BrowserElementPick): string {
     const vars = pick.custom_properties
       .slice(0, 6)
       .map((p) => {
-        const name = sanitizeInline(p.name, 48).replace(/[\[\]]/g, "");
-        const val = sanitizeInline(p.value, 48).replace(/[\[\]]/g, "");
+        const name = sanitizeDomInline(p.name, 48).replace(/[\[\]]/g, "");
+        const val = sanitizeDomInline(p.value, 48).replace(/[\[\]]/g, "");
         return name && val ? `${name}:${val}` : "";
       })
       .filter(Boolean);
@@ -802,10 +795,10 @@ function summarizeInlineStyles(pick: BrowserElementPick): string {
     const rules = pick.matched_rules
       .slice(0, 4)
       .map((r) => {
-        const sel = sanitizeInline(r.selector, 64).replace(/[\[\]]/g, "");
+        const sel = sanitizeDomInline(r.selector, 64).replace(/[\[\]]/g, "");
         const decls = r.declarations
           .slice(0, 4)
-          .map((d) => `${sanitizeInline(d.name, 32)}:${sanitizeInline(d.value, 48)}`)
+          .map((d) => `${sanitizeDomInline(d.name, 32)}:${sanitizeDomInline(d.value, 48)}`)
           .join("; ")
           .replace(/[\[\]]/g, "");
         return sel && decls ? `${sel}{${decls}}` : "";
@@ -946,8 +939,8 @@ export function removeStagedEdit(edits: readonly BrowserDomEdit[], id: string): 
 
 /** Returns a compact human-readable pill label for a staged edit. */
 export function formatStagedEditLabel(edit: BrowserDomEdit): string {
-  const target = sanitizeInline(edit.selector, 28);
-  const val = sanitizeInline(edit.value, 28) || "(cleared)";
+  const target = sanitizeDomInline(edit.selector, 28);
+  const val = sanitizeDomInline(edit.value, 28) || "(cleared)";
   switch (edit.kind) {
     case "text":
       return `${target} text="${val}"`;
@@ -1035,12 +1028,12 @@ export function formatRichElementPrompt(
 ): string {
   if (picks.length === 0) return "";
 
-  const cleanPath = pngPath ? pngPath.replace(/[\r\n\x00-\x1f\x7f-\x9f]+/g, "").trim() : "";
+  const cleanPath = pngPath ? sanitizePathInline(pngPath) : "";
   const cleanManifestPath = options?.editManifestPath
-    ? options.editManifestPath.replace(/[\r\n\x00-\x1f\x7f-\x9f]+/g, "").trim()
+    ? sanitizePathInline(options.editManifestPath)
     : "";
   const stagedEdits = options?.stagedEdits ?? [];
-  const cleanNote = sanitizeInline(options?.note ?? "", 500).replace(/[\[\]]/g, "");
+  const cleanNote = sanitizeDomInline(options?.note ?? "", 500).replace(/[\[\]]/g, "");
   const includeStyles = Boolean(options?.includeStyles);
   const includeAncestors = Boolean(options?.includeAncestors);
 
@@ -1064,21 +1057,21 @@ export function formatRichElementPrompt(
   const formattedManifest = cleanManifestPath
     ? `@${/\s/.test(cleanManifestPath) ? `"${cleanManifestPath}"` : cleanManifestPath} `
     : "";
-  const cleanUrl = sanitizeInline(picks[0].url, 512).replace(/[\[\]]/g, "");
+  const cleanUrl = sanitizeDomInline(picks[0].url, 512).replace(/[\[\]]/g, "");
   const urlPart = cleanUrl ? `${cleanUrl} ` : "";
 
   const items = picks.map((pick, idx) => {
-    const cleanSelector = (sanitizeInline(pick.selector || pick.tag || "element", 160) || "element").replace(
+    const cleanSelector = (sanitizeDomInline(pick.selector || pick.tag || "element", 160) || "element").replace(
       /[<>[\]]/g,
       "",
     );
     const w = Math.round(Number.isFinite(pick.rect.width) ? pick.rect.width : 0);
     const h = Math.round(Number.isFinite(pick.rect.height) ? pick.rect.height : 0);
-    const testId = sanitizeInline(pick.test_id ?? "", 64).replace(/[\[\]]/g, "");
-    const role = sanitizeInline(pick.role ?? "", 32).replace(/[\[\]]/g, "");
-    const shadowHost = sanitizeInline(pick.shadow_host ?? "", 128).replace(/[\[\]]/g, "");
-    const frameUrl = sanitizeInline(pick.frame_url ?? "", 256).replace(/[\[\]]/g, "");
-    const text = sanitizeInline(pick.text ?? "", 120)
+    const testId = sanitizeDomInline(pick.test_id ?? "", 64).replace(/[\[\]]/g, "");
+    const role = sanitizeDomInline(pick.role ?? "", 32).replace(/[\[\]]/g, "");
+    const shadowHost = sanitizeDomInline(pick.shadow_host ?? "", 128).replace(/[\[\]]/g, "");
+    const frameUrl = sanitizeDomInline(pick.frame_url ?? "", 256).replace(/[\[\]]/g, "");
+    const text = sanitizeDomInline(pick.text ?? "", 120)
       .replace(/"/g, "'")
       .replace(/[\[\]]/g, "");
 

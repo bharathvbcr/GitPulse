@@ -49,4 +49,10 @@ describe("pastes that run before they are read", () => {
     const big = "世界🚀é".repeat(25000);
     expect(planPaste(big, false)).toEqual({ text: big, question: null });
   });
+
+  it("asks about C1 control characters (0x80-0x9f) in planPaste", () => {
+    const plan = planPaste("echo \x9b31mred\x9d0;title", true);
+    expect(plan.question?.message).toContain("2 control characters");
+  });
 });
+
