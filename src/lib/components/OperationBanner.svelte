@@ -58,12 +58,18 @@
   // declaration below into a store subscription.
   let {
     operationState,
+    compact = false,
+    inConflictEditor = false,
     /** Injected in tests; defaults to the real store action. */
     run = (action: OperationAction) => repoStore.operationAction(action),
     /** Injected in tests; defaults to running `git bisect <verdict>` via `cmd_terminal_run`. */
     runBisect = defaultRunBisect,
   }: {
     operationState: OperationState;
+    /** Single-row inline status strip for tight toolbars like ConflictEditor. */
+    compact?: boolean;
+    /** Use local resolution copy instead of pointing back to Work → Overview. */
+    inConflictEditor?: boolean;
     run?: (action: OperationAction) => Promise<{ ok: boolean; error?: string }>;
     runBisect?: (verdict: BisectVerdict) => Promise<{ ok: boolean; output?: string; error?: string }>;
   } = $props();
@@ -143,147 +149,207 @@
     clean repository, so the unknown state is stated outright.
   -->
   <div
-    class="gp-notice px-3.5 py-2.5"
+    class="gp-notice {compact ? 'flex items-center gap-2 px-3 py-1.5' : 'px-3.5 py-2.5'}"
     data-tone="unknown"
+    data-compact={compact ? "true" : undefined}
     role="status"
   >
-    <HelpCircle size={15} class="mt-0.5 shrink-0 text-unknown" />
-    <div class="min-w-0">
-      <p class="text-xs font-semibold text-textPrimary">
-        Repository state unknown
+    <HelpCircle size={compact ? 14 : 15} class="{compact ? '' : 'mt-0.5 '}shrink-0 text-unknown" />
+    {#if compact}
+      <p class="min-w-0 flex-1 truncate text-meta text-textMuted">
+        <strong class="font-semibold text-textPrimary">Repository state unknown.</strong>
+        Run <code class="rounded bg-surfaceHover px-1">git status</code> in Terminal before making changes.
       </p>
-      <p class="mt-0.5 text-meta leading-relaxed text-textMuted">
-        Waylode couldn't check whether a merge, rebase or cherry-pick is in
-        progress here. Run <code class="rounded bg-surfaceHover px-1">git status</code>
-        in the Terminal view before making changes.
-      </p>
-    </div>
-  </div>
-{:else if operation}
-  <div
-    class="gp-card gp-pop rounded-xl bg-accent/6 px-3.5 py-3"
-    role="status"
-    aria-live="polite"
-  >
-    <div class="flex items-start gap-2.5">
-      <GitMerge size={15} class="mt-0.5 shrink-0 text-accent" />
-      <div class="min-w-0 flex-1">
+    {:else}
+      <div class="min-w-0">
         <p class="text-xs font-semibold text-textPrimary">
-          {headline(operation)}
+          Repository state unknown
         </p>
         <p class="mt-0.5 text-meta leading-relaxed text-textMuted">
-          {nextStep(operation)}
+          Waylode couldn't check whether a merge, rebase or cherry-pick is in
+          progress here. Run <code class="rounded bg-surfaceHover px-1">git status</code>
+          in the Terminal view before making changes.
         </p>
+      </div>
+    {/if}
+  </div>
+{:else if operation}
+  {@const guidance = nextStep(operation, { inConflictEditor })}
+  {#snippet warningsList(marginClass: string)}
+    {#if operation?.warnings && operation.warnings.length > 0}
+      <!--
+        A degraded read is shown, not swallowed: the difference between
+        "no conflicts" and "the conflict list could not be read" decides
+        whether continuing is safe.
+      -->
+      <ul class="{marginClass} space-y-0.5">
+        {#each keyedList(operation.warnings, (warning) => warning) as { item: warning, key: renderKey } (renderKey)}
+          <li class="flex items-start gap-1.5 text-meta text-warn">
+            <AlertTriangle size={11} class="mt-0.5 shrink-0" />
+            <span class="min-w-0 wrap-break-word">{warning}</span>
+          </li>
+        {/each}
+      </ul>
+    {/if}
+  {/snippet}
 
+  {#snippet actionButtons(op: NonNullable<typeof operation>)}
+    {#if op.kind === "Bisect"}
+      <button
+        type="button"
+        onclick={() => void markBisect("good")}
+        disabled={busy !== null || bisectBusy !== null}
+        data-testid="bisect-good"
+        title="Mark current commit as good (git bisect good)"
+        class="gp-btn"
+        data-size="sm"
+        data-variant="primary"
+      >
+        {#if bisectBusy === "good"}<Loader2 size={11} class="animate-spin" />{/if}
+        <span>Good</span>
+      </button>
+      <button
+        type="button"
+        onclick={() => void markBisect("bad")}
+        disabled={busy !== null || bisectBusy !== null}
+        data-testid="bisect-bad"
+        title="Mark current commit as bad (git bisect bad)"
+        class="gp-btn"
+        data-size="sm"
+        data-variant="danger"
+      >
+        {#if bisectBusy === "bad"}<Loader2 size={11} class="animate-spin" />{/if}
+        <span>Bad</span>
+      </button>
+      <button
+        type="button"
+        onclick={() => void markBisect("skip")}
+        disabled={busy !== null || bisectBusy !== null}
+        data-testid="bisect-skip"
+        title="Skip untestable commit (git bisect skip)"
+        class="gp-btn"
+        data-size="sm"
+      >
+        {#if bisectBusy === "skip"}<Loader2 size={11} class="animate-spin" />{/if}
+        <span>Skip</span>
+      </button>
+    {/if}
+    {#each actions as action (action)}
+      {@const label = actionLabel(op.kind, action)}
+      {@const isArmed = armed === action}
+      <button
+        type="button"
+        onclick={() => activate(action)}
+        disabled={busy !== null || bisectBusy !== null}
+        title={actionConsequence(op.kind, action)}
+        aria-label={armedLabel(label, isArmed)}
+        class="gp-btn"
+        data-size="sm"
+        data-variant={action === 'continue' ? 'primary' : isArmed ? 'danger' : undefined}
+      >
+        {#if busy === action}
+          <Loader2 size={11} class="animate-spin" />
+        {/if}
+        <span>{armedLabel(label, isArmed)}</span>
+      </button>
+    {/each}
+
+    {#if armed}
+      <button
+        type="button"
+        onclick={() => (armed = null)}
+        class="gp-btn"
+        data-size="sm"
+      >
+        Cancel
+      </button>
+    {/if}
+  {/snippet}
+
+  {#if compact}
+    <div
+      class="gp-card gp-pop rounded-lg bg-accent/6 px-3 py-1.5"
+      data-compact="true"
+      role="status"
+      aria-live="polite"
+    >
+      <div class="flex flex-wrap items-center gap-x-2.5 gap-y-1">
+        <GitMerge size={14} class="shrink-0 text-accent" />
+        <span class="shrink-0 text-xs font-semibold text-textPrimary">
+          {headline(operation)}
+        </span>
         {#if operation.incoming_ref}
-          <p class="mt-1 truncate text-meta text-textMuted">
-            Applying <span class="font-mono text-textPrimary">{operation.incoming_ref}</span>
+          <span class="max-w-44 truncate text-meta text-textMuted" title="Applying {operation.incoming_ref}">
+            · <span class="font-mono text-textPrimary">{operation.incoming_ref}</span>
+          </span>
+        {/if}
+        <span class="min-w-0 flex-1 truncate text-meta text-textMuted" title={guidance}>
+          {guidance}
+        </span>
+        <div class="ml-auto flex shrink-0 flex-wrap items-center gap-1.5">
+          {@render actionButtons(operation)}
+        </div>
+      </div>
+
+      {@render warningsList("mt-1")}
+
+      {#if bisectMessage}
+        <pre class="mt-1 max-h-24 overflow-auto rounded border border-edge bg-background/70 px-2 py-1 font-mono text-micro text-textPrimary whitespace-pre-wrap" data-testid="bisect-output">{bisectMessage}</pre>
+      {/if}
+
+      {#if failure}
+        <p class="mt-1 text-meta leading-relaxed text-danger">{failure}</p>
+      {/if}
+
+      {#if armed}
+        <p class="mt-1 text-meta leading-relaxed text-danger">
+          {actionConsequence(operation.kind, armed)}
+        </p>
+      {/if}
+    </div>
+  {:else}
+    <div
+      class="gp-card gp-pop rounded-xl bg-accent/6 px-3.5 py-3"
+      role="status"
+      aria-live="polite"
+    >
+      <div class="flex items-start gap-2.5">
+        <GitMerge size={15} class="mt-0.5 shrink-0 text-accent" />
+        <div class="min-w-0 flex-1">
+          <p class="text-xs font-semibold text-textPrimary">
+            {headline(operation)}
           </p>
-        {/if}
+          <p class="mt-0.5 text-meta leading-relaxed text-textMuted">
+            {guidance}
+          </p>
 
-        {#if operation.warnings && operation.warnings.length > 0}
-          <!--
-            A degraded read is shown, not swallowed: the difference between
-            "no conflicts" and "the conflict list could not be read" decides
-            whether continuing is safe.
-          -->
-          <ul class="mt-1.5 space-y-0.5">
-            {#each keyedList(operation.warnings, (warning) => warning) as { item: warning, key: renderKey } (renderKey)}
-              <li class="flex items-start gap-1.5 text-meta text-warn">
-                <AlertTriangle size={11} class="mt-0.5 shrink-0" />
-                <span class="min-w-0 wrap-break-word">{warning}</span>
-              </li>
-            {/each}
-          </ul>
-        {/if}
-
-        {#if bisectMessage}
-          <pre class="mt-1.5 max-h-24 overflow-auto rounded border border-edge bg-background/70 px-2 py-1 font-mono text-micro text-textPrimary whitespace-pre-wrap" data-testid="bisect-output">{bisectMessage}</pre>
-        {/if}
-
-        {#if failure}
-          <p class="mt-1.5 text-meta leading-relaxed text-danger">{failure}</p>
-        {/if}
-
-        <div class="mt-2.5 flex flex-wrap items-center gap-1.5">
-          {#if operation.kind === "Bisect"}
-            <button
-              type="button"
-              onclick={() => void markBisect("good")}
-              disabled={busy !== null || bisectBusy !== null}
-              data-testid="bisect-good"
-              title="Mark current commit as good (git bisect good)"
-              class="gp-btn"
-              data-size="sm"
-              data-variant="primary"
-            >
-              {#if bisectBusy === "good"}<Loader2 size={11} class="animate-spin" />{/if}
-              <span>Good</span>
-            </button>
-            <button
-              type="button"
-              onclick={() => void markBisect("bad")}
-              disabled={busy !== null || bisectBusy !== null}
-              data-testid="bisect-bad"
-              title="Mark current commit as bad (git bisect bad)"
-              class="gp-btn"
-              data-size="sm"
-              data-variant="danger"
-            >
-              {#if bisectBusy === "bad"}<Loader2 size={11} class="animate-spin" />{/if}
-              <span>Bad</span>
-            </button>
-            <button
-              type="button"
-              onclick={() => void markBisect("skip")}
-              disabled={busy !== null || bisectBusy !== null}
-              data-testid="bisect-skip"
-              title="Skip untestable commit (git bisect skip)"
-              class="gp-btn"
-              data-size="sm"
-            >
-              {#if bisectBusy === "skip"}<Loader2 size={11} class="animate-spin" />{/if}
-              <span>Skip</span>
-            </button>
+          {#if operation.incoming_ref}
+            <p class="mt-1 truncate text-meta text-textMuted">
+              Applying <span class="font-mono text-textPrimary">{operation.incoming_ref}</span>
+            </p>
           {/if}
-          {#each actions as action (action)}
-            {@const label = actionLabel(operation.kind, action)}
-            {@const isArmed = armed === action}
-            <button
-              type="button"
-              onclick={() => activate(action)}
-              disabled={busy !== null || bisectBusy !== null}
-              title={actionConsequence(operation.kind, action)}
-              aria-label={armedLabel(label, isArmed)}
-              class="gp-btn"
-              data-size="sm"
-              data-variant={action === 'continue' ? 'primary' : isArmed ? 'danger' : undefined}
-            >
-              {#if busy === action}
-                <Loader2 size={11} class="animate-spin" />
-              {/if}
-              <span>{armedLabel(label, isArmed)}</span>
-            </button>
-          {/each}
+
+          {@render warningsList("mt-1.5")}
+
+          {#if bisectMessage}
+            <pre class="mt-1.5 max-h-24 overflow-auto rounded border border-edge bg-background/70 px-2 py-1 font-mono text-micro text-textPrimary whitespace-pre-wrap" data-testid="bisect-output">{bisectMessage}</pre>
+          {/if}
+
+          {#if failure}
+            <p class="mt-1.5 text-meta leading-relaxed text-danger">{failure}</p>
+          {/if}
+
+          <div class="mt-2.5 flex flex-wrap items-center gap-1.5">
+            {@render actionButtons(operation)}
+          </div>
 
           {#if armed}
-            <button
-              type="button"
-              onclick={() => (armed = null)}
-              class="gp-btn"
-              data-size="sm"
-            >
-              Cancel
-            </button>
+            <p class="mt-1.5 text-meta leading-relaxed text-danger">
+              {actionConsequence(operation.kind, armed)}
+            </p>
           {/if}
         </div>
-
-        {#if armed}
-          <p class="mt-1.5 text-meta leading-relaxed text-danger">
-            {actionConsequence(operation.kind, armed)}
-          </p>
-        {/if}
       </div>
     </div>
-  </div>
+  {/if}
 {/if}

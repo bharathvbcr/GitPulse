@@ -132,19 +132,27 @@ function branchPreposition(kind: OperationKind): string {
   return kind === "Rebase" || kind === "RebaseApply" ? "rebasing" : "on";
 }
 
+export interface NextStepOptions {
+  /** True when rendered inside the conflict editor itself, so copy guides local resolution. */
+  inConflictEditor?: boolean;
+}
+
 /**
  * What the user has to do next, in the imperative.
  *
  * This is the sentence a first-time user acts on, so it never names a control
  * file or a git flag — it names files and buttons.
  */
-export function nextStep(op: RepoOperation): string {
+export function nextStep(op: RepoOperation, options: NextStepOptions = {}): string {
   if (op.kind === "Bisect") {
     return "Mark commits good or bad in a terminal, or end the bisect to return to where you started.";
   }
   const n = op.conflicted_total;
   if (n > 0) {
     const files = n === 1 ? "1 file" : `${n} files`;
+    if (options.inConflictEditor) {
+      return `Resolve ${files} below and stage each file, then continue.`;
+    }
     return `Resolve ${files} in ${describeDestination("work", "overview")}, stage the result, then continue.`;
   }
   if (op.available.includes("continue")) {

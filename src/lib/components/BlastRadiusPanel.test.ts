@@ -166,19 +166,34 @@ describe("RungFilterControl", () => {
 });
 
 describe("BlastRadiusPanel missing-code-map notice", () => {
-  it("mounts the shared notice only for an unavailable answer", () => {
+  it("mounts the shared notice only for an unavailable answer inside the expanded disclosure", () => {
     expect(blastSource).toContain("{#if !blast.available}");
     expect(blastSource).toContain("<MissingToolNotice");
+    const openIdx = blastSource.indexOf("{#if open}");
+    const noticeIdx = blastSource.indexOf("<MissingToolNotice");
+    expect(openIdx).toBeGreaterThan(-1);
+    expect(noticeIdx).toBeGreaterThan(openIdx);
   });
 
-  it("an available answer renders no notice markup", () => {
-    expect(html({ available: true })).not.toContain("missing-tool");
+  it("an available answer renders no notice markup and no setup trigger", () => {
+    const body = html({ available: true });
+    expect(body).not.toContain("missing-tool");
+    expect(body).not.toContain('data-testid="blast-setup-trigger"');
   });
 
-  it("an unavailable answer keeps its headline and no install prompt before the cause is known", () => {
+  it("an unavailable answer stays a single collapsed row with inline setup trigger and honest headline", () => {
     const body = html({ available: false, reason: "no graph", layers: [] });
     expect(body).toContain("Impact couldn't be measured");
+    expect(body).toContain("not the same as no impact");
+    expect(body).toContain('data-testid="blast-setup-trigger"');
     expect(body).not.toContain("Set up code map");
     expect(body).not.toContain("Build index");
+    expect(body).not.toContain('data-testid="missing-tool-notice"');
+  });
+
+  it("hides the inline setup trigger once expanded", () => {
+    const body = html({ available: false, reason: "no graph", layers: [] }, true);
+    expect(body).not.toContain('data-testid="blast-setup-trigger"');
+    expect(body).toContain("Impact couldn't be measured");
   });
 });

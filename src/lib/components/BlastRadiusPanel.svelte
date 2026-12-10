@@ -73,54 +73,65 @@
       : 'border-edge'}"
   >
     <!-- The summary row is the whole panel for most readers. -->
-    <button
-      type="button"
-      class="flex w-full items-center gap-2 px-2.5 py-1.5 text-left transition-colors hover:bg-surfaceHover/60"
-      aria-expanded={open}
-      onclick={() => (open = !open)}
-      title={summaryTitle}
-    >
-      <span
-        class="size-1.5 shrink-0 rounded-full {degraded
-          ? 'bg-warn'
-          : glance.confidence === 'exact'
-            ? 'bg-ok'
-            : 'bg-accent/70'}"
-        aria-hidden="true"
-      ></span>
-      <span class="min-w-0 flex-1 truncate text-meta text-textPrimary">
-        {glance.headline}
-      </span>
-      {#if glance.qualified}
+    <div class="flex items-center gap-1 pr-2">
+      <button
+        type="button"
+        class="flex min-w-0 flex-1 items-center gap-2 px-2.5 py-1.5 text-left transition-colors hover:bg-surfaceHover/60"
+        aria-expanded={open}
+        onclick={() => (open = !open)}
+        title={summaryTitle}
+      >
         <span
-          class="shrink-0 rounded-full border px-1.5 text-micro {degraded
-            ? 'border-warn text-warn'
-            : 'border-edge text-textMuted'}"
-        >
-          {confidenceLabel(glance.confidence)}
+          class="size-1.5 shrink-0 rounded-full {degraded
+            ? 'bg-warn'
+            : glance.confidence === 'exact'
+              ? 'bg-ok'
+              : 'bg-accent/70'}"
+          aria-hidden="true"
+        ></span>
+        <span class="min-w-0 flex-1 truncate text-meta text-textPrimary">
+          {glance.headline}
         </span>
+        {#if glance.qualified}
+          <span
+            class="shrink-0 rounded-full border px-1.5 text-micro {degraded
+              ? 'border-warn text-warn'
+              : 'border-edge text-textMuted'}"
+          >
+            {confidenceLabel(glance.confidence)}
+          </span>
+        {/if}
+        {#if open}
+          <ChevronDown size={13} class="shrink-0 text-textMuted" />
+        {:else}
+          <ChevronRight size={13} class="shrink-0 text-textMuted" />
+        {/if}
+      </button>
+      {#if !blast.available && !open}
+        <button
+          type="button"
+          class="gp-btn shrink-0 px-1.5! py-0.5! text-micro"
+          data-size="sm"
+          data-testid="blast-setup-trigger"
+          onclick={() => (open = true)}
+        >
+          Setup
+        </button>
       {/if}
-      {#if open}
-        <ChevronDown size={13} class="shrink-0 text-textMuted" />
-      {:else}
-        <ChevronRight size={13} class="shrink-0 text-textMuted" />
-      {/if}
-    </button>
-
-    <!-- A missing code map is the one cause of "couldn't be measured" the
-         reader can fix from here, so it gets the fix and not only the
-         headline. Any other cause adds nothing: the headline already says it. -->
-    {#if !blast.available}
-      <MissingToolNotice
-        inset
-        repoPath={$currentRepoPath}
-        reason={blast.reason}
-        feature="impact for this change"
-      />
-    {/if}
+    </div>
 
     {#if open}
       <div class="flex flex-col gap-2 px-2.5 py-2">
+        <!-- A missing code map is the one cause of "couldn't be measured" the
+             reader can fix from here, so it gets the fix inside the disclosure
+             without expanding the collapsed summary row above the diff. -->
+        {#if !blast.available}
+          <MissingToolNotice
+            repoPath={$currentRepoPath}
+            reason={blast.reason}
+            feature="impact for this change"
+          />
+        {/if}
         <div class="flex items-baseline justify-between gap-2">
           <span class="gp-label">{title}</span>
           {#if blast.available}

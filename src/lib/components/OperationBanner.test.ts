@@ -134,6 +134,41 @@ describe("OperationBanner", () => {
     expect(body).not.toContain("<script>alert(1)</script>");
     expect(body).toContain("&lt;script>alert(1)&lt;/script>");
   });
+
+  it("renders a compact single-row status strip with local guidance inside ConflictEditor", () => {
+    const { body } = render(OperationBanner, {
+      props: {
+        operationState: state({
+          operation: op({
+            conflicted_total: 2,
+            incoming_ref: "feature/workspace",
+            available: ["abort"],
+          }),
+        }),
+        compact: true,
+        inConflictEditor: true,
+      },
+    });
+    expect(body).toContain('data-compact="true"');
+    expect(body).toContain("Merge in progress");
+    expect(body).toContain("2 files below");
+    expect(body).toContain("Abort merge");
+    expect(body).not.toContain("Work → Overview");
+    expect(body).not.toContain("Work Overview");
+  });
+
+  it("renders a compact unknown-state notice when probeFailed in compact mode", () => {
+    const { body } = render(OperationBanner, {
+      props: {
+        operationState: state({ probeFailed: true }),
+        compact: true,
+        inConflictEditor: true,
+      },
+    });
+    expect(body).toContain('data-compact="true"');
+    expect(body).toContain("Repository state unknown");
+    expect(body).not.toContain("Abort");
+  });
 });
 
 describe("armedLabel", () => {

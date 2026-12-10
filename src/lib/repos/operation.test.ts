@@ -186,6 +186,23 @@ describe("nextStep", () => {
     expect(text).not.toContain("1 files");
   });
 
+  it("guides local resolution inside ConflictEditor without mentioning Work Overview", () => {
+    const plural = nextStep(op({ conflicted_total: 3, available: ["abort"] }), {
+      inConflictEditor: true,
+    });
+    expect(plural).toContain("3 files below");
+    expect(plural).toContain("stage each file");
+    expect(plural).not.toContain("Work → Overview");
+    expect(plural).not.toContain("Work Overview");
+
+    const singular = nextStep(op({ conflicted_total: 1, available: ["abort"] }), {
+      inConflictEditor: true,
+    });
+    expect(singular).toContain("1 file below");
+    expect(singular).not.toContain("1 files");
+    expect(singular).not.toContain("Work → Overview");
+  });
+
   it("switches to the forward instruction once conflicts clear", () => {
     const text = nextStep(op({ conflicted_total: 0, available: ["abort", "continue"] }));
     expect(text).toContain("continue");

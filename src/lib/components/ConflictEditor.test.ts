@@ -361,9 +361,24 @@ describe("ConflictEditor materials", () => {
 });
 
 describe("ConflictEditor rendering", () => {
-  it("renders the empty state when no conflicts exist", () => {
+  it("renders the empty state when no conflicts exist and hides empty proposals", () => {
     const { body } = render(ConflictEditor);
     expect(body).toContain("No merge conflicts");
     expect(body).not.toContain("working tree is clean");
+    expect(body).not.toContain('data-testid="odb-proposal-panel"');
+    expect(body).not.toContain("Pure-ODB");
+    expect(body).not.toContain("ODB tree");
+  });
+
+  it("uses compact local operation banner, plain proposal labels, and folded whole-file menu", () => {
+    expect(source).toContain("<OperationBanner {operationState} compact inConflictEditor />");
+    expect(source).toContain("{#if proposalRefs.length > 0");
+    expect(source).toContain("Conflict proposals");
+    expect(source).toContain("Apply proposal resolution");
+    expect(source).not.toContain("Pure-ODB");
+    expect(source).not.toContain("ODB tree");
+    expect(source).not.toContain('placeholder="refs/gitpulse/proposals/…"');
+    expect(source).toContain('data-testid="whole-file-menu"');
+    expect(source).toContain("{#if !parsedDoc || Boolean(wholeChoice)}");
   });
 });
