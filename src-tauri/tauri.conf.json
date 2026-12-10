@@ -78,6 +78,7 @@
       "dmg",
       "deb",
       "appimage",
+      "rpm",
       "nsis",
       "msi"
     ],

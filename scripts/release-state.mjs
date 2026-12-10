@@ -112,26 +112,26 @@ export function isPermanentDownloadFailure(detail, errorCode) {
 }
 
 /**
- * One deadline for the whole bundle check (seven downloads plus every 7z
- * call). Each call gets min(its own cap, what is left), so the check refuses by
- * name instead of the job being killed. release.yml's verify job has
- * `timeout-minutes: 35` (2100 s), and around this check the job spends, at
- * worst:
+ * One deadline for the whole bundle check (eleven downloads on stable — nine on
+ * beta — plus every 7z, rpm2cpio/cpio and unsquashfs call). Each call gets
+ * min(its own cap, what is left), so the check refuses by name instead of the
+ * job being killed. release.yml's verify job has `timeout-minutes: 44`
+ * (2640 s), and around this check the job spends, at worst:
  *   3 min  checkout, setup-node and the tool check;
- *   18 min the eighteen bounded `gh`/`git` calls finalize makes outside the
+ *   22 min the twenty-two bounded `gh`/`git` calls finalize makes outside the
  *          download/7z budget, each capped at COMMAND_TIMEOUT_MS (60 s) by
  *          `runCommand`: three tag checks (each a `git rev-parse` and a
  *          `git ls-remote`), four GitHub API calls (the draft read, the read
- *          before the PATCH, the PATCH and the confirming read), and eight
- *          `gh attestation verify` calls (seven downloaded bundles plus
- *          `SHA256SUMS.txt`).
- * 10 min + 3 min + 18 min = 31 min, which leaves 4 min of margin inside 35.
+ *          before the PATCH, the PATCH and the confirming read), and twelve
+ *          `gh attestation verify` calls (eleven downloaded bundles on stable
+ *          plus `SHA256SUMS.txt`).
+ * 15 min + 3 min + 22 min = 40 min, which leaves 4 min of margin inside 44.
  * Hashing and gunzip are CPU work of a few seconds and are not drawn from it.
  * release-workflow.test.ts counts those calls by running finalize against a
  * fake runner and re-derives this sum from the workflow file, so adding a
  * call fails it until the budget or this comment is revisited.
  */
-export const BUNDLE_CHECK_BUDGET_MS = 10 * 60 * 1000;
+export const BUNDLE_CHECK_BUDGET_MS = 15 * 60 * 1000;
 
 /** GitHub Actions OIDC issuer required for keyless Cosign verification. */
 export const COSIGN_OIDC_ISSUER = "https://token.actions.githubusercontent.com";

@@ -451,7 +451,7 @@ describe("release version gate", () => {
     expect(stdout).toMatch(/stable 0\.4\.2 must not set bundle\.macOS\.bundleVersion/);
   });
 
-  it("fails a beta whose bundle.targets is 'all' or includes 'rpm', and a stable left on beta targets", async () => {
+  it("fails a beta whose bundle.targets is 'all', allows explicit targets including 'rpm' on beta, and fails a stable left on beta targets", async () => {
     const beta = "0.2.0-beta.3";
     const betaBase = {
       pkg: beta,
@@ -467,8 +467,7 @@ describe("release version gate", () => {
     expect(allTargets.code).toBe(1);
     expect(allTargets.stdout).toMatch(/beta 0\.2\.0-beta\.3 needs bundle\.targets.*RPM/);
     const withRpm = await runScript(["--root", await scratchTree("beta-rpm-targets", { ...betaBase, targets: [...BETA_BUNDLE_TARGETS, "rpm"] })]);
-    expect(withRpm.code).toBe(1);
-    expect(withRpm.stdout).toMatch(/RPM/);
+    expect(withRpm.code).toBe(0);
     const stableBetaTargets = await runScript(["--root", await scratchTree("stable-beta-targets", { targets: BETA_BUNDLE_TARGETS })]);
     expect(stableBetaTargets.code).toBe(1);
     expect(stableBetaTargets.stdout).toMatch(/stable 0\.4\.2 must set bundle\.targets = "all"/);

@@ -76,9 +76,10 @@ export const PLATFORM_INSTALLERS = Object.freeze({
 /**
  * Extra `tauri build` arguments for one release runner at `version`: on a
  * Linux leg building a beta, `--bundles deb,appimage`, so the bundler skips
- * the rpm it cannot build (see {@link rpmFor}); otherwise none, and
- * `bundle > targets: "all"` applies. release.yml and ci.yml's arm-bundle job
- * read this through `--bundle-args`, so the targets bundled and the names
+ * the rpm it cannot build (see {@link rpmFor}); on a stable Linux leg,
+ * `--bundles deb,appimage,rpm`, so RPMs are always built explicitly; on macOS
+ * and Windows, none. release.yml and ci.yml's arm-bundle job read this through
+ * `--bundle-args`, so the targets bundled and the names
  * {@link PLATFORM_INSTALLERS} expects come from one rule.
  *
  * @param {string} platform
@@ -87,7 +88,10 @@ export const PLATFORM_INSTALLERS = Object.freeze({
  */
 export function bundleArgs(platform, version) {
   if (!Object.hasOwn(PLATFORM_INSTALLERS, platform)) throw new Error(`unknown release platform ${JSON.stringify(platform)}`);
-  return platform.startsWith("ubuntu-") && isPrerelease(version) ? ["--bundles", "deb,appimage"] : [];
+  if (platform.startsWith("ubuntu-")) {
+    return ["--bundles", isPrerelease(version) ? "deb,appimage" : "deb,appimage,rpm"];
+  }
+  return [];
 }
 
 /**
@@ -831,6 +835,84 @@ function judgeElf(arch) {
 }
 
 /**
+ * Checks a 64-bit little-endian ELF executable on disk without loading it into memory.
+ *
+ * @param {string} filePath
+ * @param {"x64" | "arm64"} arch
+ * @returns {string | null}
+ */
+function judgeElfFile(filePath, arch) {
+  const fd = openSync(filePath, "r");
+  try {
+    const head = Buffer.alloc(20);
+    if (readSync(fd, head, 0, 20, 0) < 20) return "wrong-arch";
+    const ok = head.readUInt32BE(0) === 0x7f454c46 && head[4] === 2 && head[5] === 1 &&
+      head.readUInt16LE(18) === ELF_MACHINE[arch];
+    return ok ? null : "wrong-arch";
+  } finally {
+    closeSync(fd);
+  }
+}
+
+/**
+ * Finds the byte offset of the embedded SquashFS payload in a Type 2 AppImage
+ * by parsing its 64-bit ELF header (`e_shoff + e_shentsize * e_shnum`) without
+ * ever executing the AppImage binary.
+ *
+ * @param {string} filePath
+ * @returns {number}
+ */
+export function findAppImageSquashfsOffset(filePath) {
+  const fileSize = statSync(filePath).size;
+  if (fileSize < 64) throw new UnreadableBundle("AppImage is too small to contain an ELF header");
+  const fd = openSync(filePath, "r");
+  try {
+    const head = Buffer.alloc(64);
+    if (readSync(fd, head, 0, 64, 0) < 64) throw new UnreadableBundle("AppImage ELF header is truncated");
+    if (head.readUInt32BE(0) !== 0x7f454c46 || head[4] !== 2 || head[5] !== 1) {
+      throw new UnreadableBundle("AppImage is not a 64-bit little-endian ELF binary");
+    }
+    const eShoff = Number(head.readBigUInt64LE(40));
+    const eShentsize = head.readUInt16LE(58);
+    const eShnum = head.readUInt16LE(60);
+    if (!Number.isSafeInteger(eShoff) || eShoff < 0) {
+      throw new UnreadableBundle("AppImage ELF section header offset is invalid");
+    }
+    const elfEnd = eShoff + eShentsize * eShnum;
+    if (!Number.isSafeInteger(elfEnd) || elfEnd < 64 || elfEnd >= fileSize) {
+      throw new UnreadableBundle("AppImage ELF section table runs past end of file");
+    }
+    const probe = Buffer.alloc(32);
+    if (elfEnd + 4 <= fileSize && readSync(fd, probe, 0, Math.min(32, fileSize - elfEnd), elfEnd) >= 4) {
+      if (probe.subarray(0, 4).toString("ascii") === "hsqs") return elfEnd;
+    }
+    const scanLimit = Math.min(fileSize, elfEnd + 4 * 1024 * 1024);
+    const chunkSize = 64 * 1024;
+    const overlap = 32;
+    const buf = Buffer.alloc(chunkSize + overlap);
+    let pos = elfEnd;
+    while (pos < scanLimit) {
+      const toRead = Math.min(buf.length, scanLimit - pos);
+      const got = readSync(fd, buf, 0, toRead, pos);
+      if (got < 32) break;
+      const slice = buf.subarray(0, got);
+      let idx = slice.indexOf("hsqs", 0, "ascii");
+      while (idx !== -1 && idx + 32 <= got) {
+        const major = slice.readUInt16LE(idx + 28);
+        const minor = slice.readUInt16LE(idx + 30);
+        if (major === 4 && minor === 0) return pos + idx;
+        idx = slice.indexOf("hsqs", idx + 1, "ascii");
+      }
+      if (got <= overlap) break;
+      pos += got - overlap;
+    }
+    throw new UnreadableBundle("AppImage has no SquashFS payload");
+  } finally {
+    closeSync(fd);
+  }
+}
+
+/**
  * Reads the PE machine of a file on disk without loading it.
  *
  * @param {string} file
@@ -905,6 +987,150 @@ export function extractWithSevenZip(archive, outDir, { format, maxBytes = MAX_UN
     stdio: ["ignore", "ignore", "pipe"], encoding: "utf8", maxBuffer: 1024 * 1024,
   });
   if (result.status !== 0) throw new UnreadableBundle(`7z exited ${result.status}: ${(result.stderr ?? "").trim().slice(0, 300)}`);
+}
+
+/**
+ * Unpacks an `.rpm` payload using `rpm2cpio` and `cpio`, verifying the cpio
+ * listing for unsafe paths and entry limits before extracting into `outDir`.
+ *
+ * @param {string} archive
+ * @param {string} outDir
+ * @param {{ maxBytes?: number, budget?: Budget }} [options]
+ */
+export function extractWithRpm2Cpio(archive, outDir, { maxBytes = MAX_UNPACKED_BYTES, budget } = {}) {
+  const env = credentialFreeEnv(process.env);
+  const cpioDir = mkdtempSync(path.join(path.dirname(outDir), "rpm-cpio-"));
+  const cpioPath = path.join(cpioDir, "payload.cpio");
+  /** @param {string} program @param {string[]} args @param {import("node:child_process").SpawnSyncOptionsWithStringEncoding} spawnOptions */
+  const runTool = (program, args, spawnOptions) => {
+    const timeout = budget ? budget.callTimeout(EXTRACT_TIMEOUT_MS) : EXTRACT_TIMEOUT_MS;
+    const result = spawnSync(program, args, { ...spawnOptions, env, timeout });
+    if (result.error) {
+      if (timeout < EXTRACT_TIMEOUT_MS && /** @type {NodeJS.ErrnoException} */ (result.error).code === "ETIMEDOUT") throw new BudgetExhausted();
+      throw new UnreadableBundle(`${program} could not run: ${result.error.message}`);
+    }
+    return result;
+  };
+  try {
+    const outFd = openSync(cpioPath, "wx", 0o600);
+    let rpmRes;
+    try {
+      rpmRes = runTool("rpm2cpio", [archive], {
+        stdio: ["ignore", outFd, "pipe"],
+        encoding: "utf8",
+        maxBuffer: 1024 * 1024,
+      });
+    } finally {
+      closeSync(outFd);
+    }
+    if (rpmRes.status !== 0) {
+      throw new UnreadableBundle(`rpm2cpio exited ${rpmRes.status}: ${(rpmRes.stderr ?? "").trim().slice(0, 300)}`);
+    }
+    const cpioSize = statSync(cpioPath).size;
+    if (cpioSize === 0 || cpioSize > maxBytes) {
+      throw new UnreadableBundle(`rpm cpio payload size ${cpioSize} is outside 1..${maxBytes}`);
+    }
+    const listFd = openSync(cpioPath, "r");
+    let listRes;
+    try {
+      listRes = runTool("cpio", ["-t", "--quiet"], {
+        stdio: [listFd, "pipe", "pipe"],
+        encoding: "utf8",
+        maxBuffer: 16 * 1024 * 1024,
+      });
+    } finally {
+      closeSync(listFd);
+    }
+    if (listRes.status !== 0) {
+      throw new UnreadableBundle(`cpio could not list the rpm payload (exit ${listRes.status}): ${(listRes.stderr ?? "").trim().slice(0, 300)}`);
+    }
+    const listed = listRes.stdout.split(/\r?\n/).filter((line) => line.length > 0);
+    if (listed.length === 0) throw new UnreadableBundle("rpm cpio payload has no entries");
+    if (listed.length > MAX_ARCHIVE_ENTRIES) throw new UnreadableBundle("rpm payload lists too many files");
+    for (const rawPath of listed) {
+      const normalized = rawPath.replace(/^(?:\.\/)+/, "");
+      if (normalized.startsWith("/") || normalized.split("/").includes("..")) {
+        throw new UnreadableBundle(`rpm payload holds an unsafe path: ${rawPath}`);
+      }
+    }
+    const extractFd = openSync(cpioPath, "r");
+    let extractRes;
+    try {
+      extractRes = runTool("cpio", ["-id", "--no-absolute-filenames", "--quiet"], {
+        cwd: outDir,
+        stdio: [extractFd, "ignore", "pipe"],
+        encoding: "utf8",
+        maxBuffer: 1024 * 1024,
+      });
+    } finally {
+      closeSync(extractFd);
+    }
+    if (extractRes.status !== 0) {
+      throw new UnreadableBundle(`cpio exited ${extractRes.status}: ${(extractRes.stderr ?? "").trim().slice(0, 300)}`);
+    }
+  } finally {
+    rmSync(cpioDir, { recursive: true, force: true });
+  }
+}
+
+/**
+ * Unpacks a Type 2 `.AppImage` via offset-based `unsquashfs` without ever
+ * executing the AppImage binary. Lists entries first to enforce path and count
+ * limits before extracting into `outDir`.
+ *
+ * @param {string} archive
+ * @param {string} outDir
+ * @param {{ budget?: Budget }} [options]
+ */
+export function extractWithUnsquashfs(archive, outDir, { budget } = {}) {
+  const offset = findAppImageSquashfsOffset(archive);
+  const env = credentialFreeEnv(process.env);
+  /** @param {string[]} args @param {import("node:child_process").SpawnSyncOptionsWithStringEncoding} spawnOptions */
+  const runUnsquashfs = (args, spawnOptions) => {
+    const timeout = budget ? budget.callTimeout(EXTRACT_TIMEOUT_MS) : EXTRACT_TIMEOUT_MS;
+    const result = spawnSync("unsquashfs", args, { ...spawnOptions, env, timeout });
+    if (result.error) {
+      if (timeout < EXTRACT_TIMEOUT_MS && /** @type {NodeJS.ErrnoException} */ (result.error).code === "ETIMEDOUT") throw new BudgetExhausted();
+      throw new UnreadableBundle(`unsquashfs could not run: ${result.error.message}`);
+    }
+    return result;
+  };
+  const listing = runUnsquashfs(["-o", String(offset), "-l", archive], {
+    encoding: "utf8",
+    maxBuffer: 16 * 1024 * 1024,
+  });
+  if (listing.status !== 0) {
+    throw new UnreadableBundle(`unsquashfs could not list the AppImage (exit ${listing.status}): ${(listing.stderr || listing.stdout).trim().slice(-300)}`);
+  }
+  const listed = listing.stdout.split(/\r?\n/).filter((line) => line.startsWith("squashfs-root"));
+  if (listed.length === 0) throw new UnreadableBundle("AppImage SquashFS listing has no entries");
+  if (listed.length > MAX_ARCHIVE_ENTRIES) throw new UnreadableBundle("AppImage lists too many files");
+  for (const entryPath of listed) {
+    if (entryPath.split("/").includes("..")) {
+      throw new UnreadableBundle(`AppImage holds an unsafe path: ${entryPath}`);
+    }
+  }
+  const result = runUnsquashfs(["-o", String(offset), "-no-progress", "-f", "-d", outDir, archive], {
+    stdio: ["ignore", "ignore", "pipe"],
+    encoding: "utf8",
+    maxBuffer: 1024 * 1024,
+  });
+  if (result.status !== 0) {
+    throw new UnreadableBundle(`unsquashfs exited ${result.status}: ${(result.stderr ?? "").trim().slice(0, 300)}`);
+  }
+}
+
+/**
+ * Default extractor dispatcher for formats unpacked to a scratch directory.
+ *
+ * @param {string} archive
+ * @param {string} outDir
+ * @param {{ format: "msi" | "nsis" | "rpm" | "appimage", maxBytes: number, budget?: Budget }} options
+ */
+function extractInstaller(archive, outDir, options) {
+  if (options.format === "rpm") return extractWithRpm2Cpio(archive, outDir, options);
+  if (options.format === "appimage") return extractWithUnsquashfs(archive, outDir, options);
+  return extractWithSevenZip(archive, outDir, { format: options.format, maxBytes: options.maxBytes, budget: options.budget });
 }
 
 /** What `7z l -slt` prints as `Type =` for each installer kind: an MSI is a Compound file holding a Cab. */
@@ -1120,16 +1346,70 @@ function inspectWindowsInstaller(archive, format, arch, binaries, workDir, extra
 }
 
 /**
- * @typedef {(archive: string, outDir: string, options: { format: "msi" | "nsis", maxBytes: number, budget?: Budget }) => void} Extractor
+ * Unpacks and verifies a Linux `.rpm` or `.AppImage` installer: requires `usr`
+ * and `usr/bin` to be real directories, every declared `[[bin]]` to be a
+ * regular non-empty executable ELF64 binary for `arch`, no escaping symlinks,
+ * and no shipped source maps.
+ *
+ * @param {string} archive
+ * @param {"rpm" | "appimage"} format
+ * @param {"x64" | "arm64"} arch
+ * @param {string[]} binaries
+ * @param {string} workDir
+ * @param {Extractor} extract
+ * @param {number} maxBytes
+ * @param {Budget | undefined} budget
+ * @returns {string[]}
+ */
+function inspectLinuxExtractedInstaller(archive, format, arch, binaries, workDir, extract, maxBytes, budget) {
+  const outDir = mkdtempSync(path.join(workDir, "unpack-"));
+  try {
+    extract(archive, outDir, { format, maxBytes, budget });
+    const entries = walkExtracted(outDir);
+    const root = path.resolve(outDir);
+    checkExtractedBoundsAndLinks(entries, root, maxBytes, `${format} extraction`);
+    const byRel = new Map(entries.map((entry) => [path.relative(root, entry.full).split(path.sep).join("/"), entry]));
+    /** @type {string[]} */
+    const violations = [];
+    for (const parentRel of ["usr", "usr/bin"]) {
+      const parent = byRel.get(parentRel);
+      if (parent && !parent.dir) {
+        const kind = parent.symlink ? "symlink" : parent.hardlink ? "hardlink" : parent.regular ? "file" : "other";
+        violations.push(`${kind}-parent: ${parentRel} is not a directory`);
+      }
+    }
+    for (const binary of binaries) {
+      const entry = byRel.get(`usr/bin/${binary}`);
+      if (!entry) violations.push(`missing: ${binary}`);
+      else if (entry.symlink) violations.push(`symlink: ${binary}`);
+      else if (entry.hardlink) violations.push(`hardlink: ${binary}`);
+      else if (!entry.regular) violations.push(`not-regular: ${binary}`);
+      else if (entry.size === 0) violations.push(`empty: ${binary}`);
+      else if ((entry.mode & 0o111) === 0) violations.push(`not-executable: ${binary}`);
+      else {
+        const problem = judgeElfFile(entry.full, arch);
+        if (problem) violations.push(`${problem}: ${binary}`);
+      }
+    }
+    violations.push(...judgeExtractedSourceMaps(entries, root));
+    return violations;
+  } finally {
+    rmSync(outDir, { recursive: true, force: true });
+  }
+}
+
+/**
+ * @typedef {(archive: string, outDir: string, options: { format: "msi" | "nsis" | "rpm" | "appimage", maxBytes: number, budget?: Budget }) => void} Extractor
  */
 
 /**
- * @typedef {{ asset: string, format: "app-tar" | "deb" | "msi" | "nsis", arch: "universal" | "x64" | "arm64" }} BundleSpec
+ * @typedef {{ asset: string, format: "app-tar" | "deb" | "rpm" | "appimage" | "msi" | "nsis", arch: "universal" | "x64" | "arm64" }} BundleSpec
  */
 
 /**
- * The installers whose contents are opened, derived from the release matrix
- * rather than listed again. The dmg, rpm and AppImage are not opened.
+ * The installers whose contents are opened on Ubuntu, derived from the release
+ * matrix rather than listed again. Only the macOS `.dmg` is not opened here
+ * (it is mounted and verified on macOS in `verify-macos`).
  *
  * @param {string} version
  * @returns {BundleSpec[]}
@@ -1142,6 +1422,8 @@ export function bundleSpecs(version) {
     for (const asset of names(version)) {
       if (asset.endsWith(".app.tar.gz")) specs.push({ asset, format: "app-tar", arch });
       else if (asset.endsWith(".deb")) specs.push({ asset, format: "deb", arch });
+      else if (asset.endsWith(".rpm")) specs.push({ asset, format: "rpm", arch });
+      else if (asset.endsWith(".AppImage")) specs.push({ asset, format: "appimage", arch });
       else if (asset.endsWith(".msi")) specs.push({ asset, format: "msi", arch });
       else if (asset.endsWith("-setup.exe")) specs.push({ asset, format: "nsis", arch });
     }
@@ -1157,8 +1439,10 @@ function coverageSummary(version, opened) {
   const all = expectedInstallerNames(version);
   const openedNames = new Set(bundleSpecs(version).map((spec) => spec.asset));
   const unique = [...new Set(all.filter((name) => !openedNames.has(name)).map((name) => name.slice(name.lastIndexOf(".") + 1)))].sort();
+  if (unique.length === 0) return `opened ${opened} of ${all.length} installers`;
   const list = unique.length > 1 ? `${unique.slice(0, -1).join(", ")} and ${unique[unique.length - 1]}` : unique.join("");
-  return `opened ${opened} of ${all.length} installers; ${list} are not opened`;
+  const verb = unique.length === 1 ? "is" : "are";
+  return `opened ${opened} of ${all.length} installers; ${list} ${verb} not opened`;
 }
 
 /**
@@ -1171,14 +1455,14 @@ function coverageSummary(version, opened) {
  * the expected assets, so an installer that was not provided is a violation,
  * not a skipped row. A bundle that cannot be read at all sets `invalid`.
  *
- * `budget` is the overall deadline shared with the downloads: every 7z call
- * draws its timeout from it, and when it runs out the check stops, reports
+ * `budget` is the overall deadline shared with the downloads: every extraction
+ * call draws its timeout from it, and when it runs out the check stops, reports
  * `bundle check budget exhausted after N of M bundles` and is `invalid`.
  *
  * @param {{ version: string, binaries: string[], files: Record<string, string | undefined>, workDir?: string, extract?: Extractor, maxUnpackedBytes?: number, budget?: Budget }} input
  * @returns {ContentCheck}
  */
-export function inspectBundleContents({ version, binaries, files, workDir, extract = extractWithSevenZip, maxUnpackedBytes = MAX_UNPACKED_BYTES, budget }) {
+export function inspectBundleContents({ version, binaries, files, workDir, extract = extractInstaller, maxUnpackedBytes = MAX_UNPACKED_BYTES, budget }) {
   validateBinaries(binaries);
   if (new Set(binaries.map(msiFileId)).size !== binaries.length) throw new Error("two binaries share one MSI file id");
   const root = workDir ?? mkdtempSync(path.join(tmpdir(), "bundle-check-"));
@@ -1227,6 +1511,8 @@ export function inspectBundleContents({ version, binaries, files, workDir, extra
               found.push(...judgeTarBinary(entries, wanted[index], binary, judgeUniversalMachO));
             }
           }
+        } else if (spec.format === "rpm" || spec.format === "appimage") {
+          found = inspectLinuxExtractedInstaller(file, spec.format, /** @type {"x64" | "arm64"} */ (spec.arch), binaries, root, extract, maxUnpackedBytes, budget);
         } else {
           found = inspectWindowsInstaller(file, spec.format, /** @type {"x64" | "arm64"} */ (spec.arch), binaries, root, extract, maxUnpackedBytes, budget);
         }
@@ -1248,12 +1534,31 @@ export function inspectBundleContents({ version, binaries, files, workDir, extra
 }
 
 /**
+ * @typedef {(appDir: string) => { status: number | null, stdout?: string, stderr?: string, error?: Error, signal?: NodeJS.Signals | null }} CodesignVerifier
+ */
+
+/**
+ * Runs `codesign --verify --deep --strict` against an `.app` bundle on macOS.
+ *
+ * @type {CodesignVerifier}
+ */
+function runCodesignVerify(appDir) {
+  return spawnSync("codesign", ["--verify", "--deep", "--strict", appDir], {
+    encoding: "utf8",
+    env: credentialFreeEnv(process.env),
+    timeout: EXTRACT_TIMEOUT_MS,
+    maxBuffer: 4 * 1024 * 1024,
+  });
+}
+
+/**
  * Inspects a built macOS `.app` directory on disk: requires `Contents/Info.plist`
  * (and verifies `CFBundleShortVersionString` / `CFBundleIdentifier` when provided),
- * every declared `[[bin]]` as an executable Mach-O under `Contents/MacOS/`, and no
- * `.map` files or `sourceMappingURL` references anywhere inside the bundle.
+ * every declared `[[bin]]` as an executable Mach-O under `Contents/MacOS/`, no
+ * `.map` files or `sourceMappingURL` references anywhere inside the bundle, and
+ * (when `verifySignature` is true on macOS) `codesign --verify --deep --strict`.
  *
- * @param {{ appPath: string, binaries: string[], universal?: boolean, maxUnpackedBytes?: number, expectedVersion?: string, expectedIdentifier?: string }} input
+ * @param {{ appPath: string, binaries: string[], universal?: boolean, maxUnpackedBytes?: number, expectedVersion?: string, expectedIdentifier?: string, verifySignature?: boolean, platform?: NodeJS.Platform, codesignVerify?: CodesignVerifier }} input
  * @returns {{ ok: boolean, invalid: boolean, violations: string[] }}
  */
 export function inspectAppBundle({
@@ -1263,6 +1568,9 @@ export function inspectAppBundle({
   maxUnpackedBytes = MAX_UNPACKED_BYTES,
   expectedVersion,
   expectedIdentifier,
+  verifySignature = false,
+  platform = process.platform,
+  codesignVerify = runCodesignVerify,
 }) {
   validateBinaries(binaries);
   if (typeof appPath !== "string" || appPath.trim() === "") throw new Error("appPath must be a non-empty string");
@@ -1309,6 +1617,18 @@ export function inspectAppBundle({
       }
     }
     violations.push(...judgeExtractedSourceMaps(entries, root));
+    if (verifySignature) {
+      if (platform !== "darwin") {
+        throw new UnreadableBundle("codesign signature verification requires macOS");
+      }
+      const result = codesignVerify(root);
+      if (result.error) throw new UnreadableBundle(`codesign could not run: ${result.error.message}`);
+      if (result.signal) throw new UnreadableBundle(`codesign terminated by signal ${result.signal}`);
+      if (result.status !== 0) {
+        const detail = (result.stderr || result.stdout || `exit ${String(result.status)}`).trim().slice(0, 300);
+        violations.push(`codesign: ${detail}`);
+      }
+    }
     return { ok: violations.length === 0, invalid: false, violations };
   } catch (error) {
     return { ok: false, invalid: true, violations: [`cannot be opened: ${errorMessage(error)}`] };
@@ -1317,12 +1637,16 @@ export function inspectAppBundle({
 
 /** @param {string[]} argv */
 function parseArgs(argv) {
-  /** @type {{ tag: string | null, jsonPath: string | null, bundles: string | null, platform: string | null, contents: string | null, app: string | null, universal: boolean, bundleArgs: string | null }} */
-  const options = { tag: null, jsonPath: null, bundles: null, platform: null, contents: null, app: null, universal: false, bundleArgs: null };
+  /** @type {{ tag: string | null, jsonPath: string | null, bundles: string | null, platform: string | null, contents: string | null, app: string | null, universal: boolean, verifySignature: boolean, bundleArgs: string | null }} */
+  const options = { tag: null, jsonPath: null, bundles: null, platform: null, contents: null, app: null, universal: false, verifySignature: false, bundleArgs: null };
   for (let index = 0; index < argv.length; index += 1) {
     const flag = argv[index];
     if (flag === "--universal") {
       options.universal = true;
+      continue;
+    }
+    if (flag === "--verify-signature") {
+      options.verifySignature = true;
       continue;
     }
     const value = argv[index + 1];
@@ -1338,7 +1662,7 @@ function parseArgs(argv) {
     index += 1;
   }
   if (options.bundleArgs !== null) {
-    if (options.tag || options.jsonPath || options.bundles || options.platform || options.contents || options.app || options.universal) {
+    if (options.tag || options.jsonPath || options.bundles || options.platform || options.contents || options.app || options.universal || options.verifySignature) {
       throw new Error("--bundle-args cannot be combined with another option");
     }
     return options;
@@ -1350,6 +1674,7 @@ function parseArgs(argv) {
     return options;
   }
   if (options.universal) throw new Error("--universal requires --app");
+  if (options.verifySignature) throw new Error("--verify-signature requires --app");
   if (options.contents !== null) {
     if (!options.tag) throw new Error("--contents needs --tag");
     if (options.jsonPath || options.bundles || options.platform) throw new Error("--contents cannot be combined with --json, --bundles or --platform");
@@ -1388,9 +1713,9 @@ export function usage() {
       { flag: "--tag <tag>".replace(/^"|"$/g, ""), description: "release tag being verified" },
       { flag: "--json <path>".replace(/^"|"$/g, ""), description: "path to the release JSON from the GitHub API" },
       { flag: "--bundles <json> --platform <label>", description: "instead: check one runner's tauri-action artifactPaths against the installers it must upload, at the src-tauri/tauri.conf.json version" },
-      { flag: "--contents <dir> --tag <tag>", description: "instead: open the macOS archive, debs, MSIs and NSIS installers in <dir> and require every src-tauri/Cargo.toml [[bin]] inside with no source maps (needs 7z; the dmg, rpm and AppImage are not opened)" },
-      { flag: "--app <path> [--universal]", description: "instead: inspect a built macOS .app bundle directory on disk for every src-tauri/Cargo.toml [[bin]] and no source maps" },
-      { flag: "--bundle-args <label>", description: "instead: print the extra `tauri build` arguments that release runner needs at the src-tauri/tauri.conf.json version (`--bundles deb,appimage` on a Linux leg building a beta, which ships no rpm; otherwise nothing)" },
+      { flag: "--contents <dir> --tag <tag>", description: "instead: open the macOS archive, debs, rpms, AppImages, MSIs and NSIS installers in <dir> and require every src-tauri/Cargo.toml [[bin]] inside with no source maps (needs 7z, rpm2cpio, cpio and unsquashfs; only the dmg is verified on macOS)" },
+      { flag: "--app <path> [--universal] [--verify-signature]", description: "instead: inspect a built macOS .app bundle directory on disk for every src-tauri/Cargo.toml [[bin]], no source maps, and optionally codesign --verify --deep --strict" },
+      { flag: "--bundle-args <label>", description: "instead: print the extra `tauri build` arguments that release runner needs at the src-tauri/tauri.conf.json version (`--bundles deb,appimage` on a beta Linux leg, `--bundles deb,appimage,rpm` on a stable Linux leg; otherwise nothing)" },
       { flag: "--help, -h".replace(/^"|"$/g, ""), description: "print this message and exit 0" }
     ],
     exits: "0 every expected asset is present · 1 one is missing, lacks a binary or ships source maps · 2 the check could not run",
@@ -1417,6 +1742,7 @@ export function main(argv = process.argv.slice(2)) {
         universal: options.universal,
         expectedVersion,
         expectedIdentifier,
+        verifySignature: options.verifySignature,
       });
       for (const violation of result.violations) console.error(`FAIL: app bundle ${violation}`);
       if (result.invalid) return 2;
