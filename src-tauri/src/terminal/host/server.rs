@@ -21,7 +21,7 @@ use crate::terminal::{
     TranscriptRead,
 };
 use serde::Serialize;
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::io::BufReader;
 use std::os::unix::io::AsRawFd;
 use std::os::unix::net::UnixStream;
@@ -50,6 +50,13 @@ pub const DEFAULT_IDLE_EXIT: Duration = Duration::from_secs(30);
 /// Socket send buffer asked for: a few output messages, so a burst does not
 /// make the reader wait on the app's read loop for each one.
 const SEND_BUFFER_BYTES: libc::c_int = 1024 * 1024;
+/// Fair-share slice size for per-session output frames written onto the shared
+/// socket, so one noisy session cannot monopolize the writer ahead of others.
+const OUTPUT_SLICE_BYTES: usize = 16 * 1024;
+/// Global aggregate cap on queued output bytes across all sessions, kept below
+/// [`SEND_BUFFER_BYTES`] so bursting sessions do not fill the 1 MiB kernel
+/// socket buffer.
+const MAX_QUEUED_OUTPUT_BYTES: usize = 512 * 1024;
 
 /// How `serve` was started.
 #[derive(Debug, Clone)]
@@ -114,9 +121,304 @@ pub mod exit_code {
     pub const OCCUPIED: i32 = 3;
 }
 
+/// Slices `payload` into chunks of at most `limit` bytes without splitting a
+/// cursor-position request (`ESC [ 6 n`), preserving `cursor_query::RequestCut`
+/// boundaries and FIFO order.
+fn slice_output(payload: &[u8], limit: usize) -> Vec<Vec<u8>> {
+    let request = crate::terminal::cursor_query::REQUEST;
+    debug_assert!(limit >= request.len());
+    if payload.len() <= limit {
+        return vec![payload.to_vec()];
+    }
+    let mut out = Vec::with_capacity(payload.len().div_ceil(limit));
+    let mut rest = payload;
+    while rest.len() > limit {
+        let straddling = (1..request.len())
+            .find(|&back| rest[limit - back..].starts_with(request))
+            .unwrap_or(0);
+        let (head, tail) = rest.split_at(limit - straddling);
+        out.push(head.to_vec());
+        rest = tail;
+    }
+    if !rest.is_empty() {
+        out.push(rest.to_vec());
+    }
+    out
+}
+
+#[derive(Default)]
+struct SessionOutputQueue {
+    /// Pending `<= OUTPUT_SLICE_BYTES` slices for this session, strictly FIFO.
+    chunks: VecDeque<(u64, Vec<u8>)>,
+    /// Monotonic sequence number of the most recently enqueued slice.
+    enqueued_seq: u64,
+    /// Monotonic sequence number of the most recently written slice.
+    written_seq: u64,
+}
+
+#[derive(Default)]
+struct WriterQueueState {
+    /// High-priority frames (`Reply`, `End`, `Exit`, `Loss`, `Notice`,
+    /// `ScanDrops`) that always drain ahead of normal `Output` frames.
+    high: VecDeque<(HostFrame, Vec<u8>)>,
+    /// Per-session FIFO output queues.
+    outputs: HashMap<String, SessionOutputQueue>,
+    /// Round-robin schedule of session ids with pending slices in `outputs`.
+    rr_order: VecDeque<String>,
+    /// Total queued bytes across all per-session `outputs` queues.
+    queued_output_bytes: usize,
+    /// True once a connection is draining high-priority replies before closing
+    /// (e.g. after a refused `Hello` or `Retire` in `introduce`).
+    draining: bool,
+    /// True once the connection has been closed immediately.
+    closed: bool,
+    /// True once the writer thread has exited.
+    writer_exited: bool,
+}
+
+enum NextFrame {
+    High(HostFrame, Vec<u8>),
+    Output {
+        session: String,
+        payload: Vec<u8>,
+        seq: u64,
+    },
+}
+
+/// Two-priority outbound frame queue feeding a connection's dedicated writer
+/// thread.
+///
+/// Control replies and lifecycle events live in `high` and always preempt
+/// queued `HostFrame::Output` chunks. Output chunks are sliced to
+/// [`OUTPUT_SLICE_BYTES`] and drained in round-robin order across sessions,
+/// bounded globally by [`MAX_QUEUED_OUTPUT_BYTES`].
+struct WriterQueue {
+    state: Mutex<WriterQueueState>,
+    not_empty: Condvar,
+    space_available: Condvar,
+    flushed: Condvar,
+    max_output_bytes: usize,
+    slice_bytes: usize,
+}
+
+impl WriterQueue {
+    fn new(max_output_bytes: usize, slice_bytes: usize) -> Self {
+        Self {
+            state: Mutex::default(),
+            not_empty: Condvar::new(),
+            space_available: Condvar::new(),
+            flushed: Condvar::new(),
+            max_output_bytes,
+            slice_bytes,
+        }
+    }
+
+    fn enqueue_high(&self, frame: HostFrame, payload: Vec<u8>) -> Result<(), String> {
+        let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        if state.closed || state.draining {
+            return Err("the app's connection is closed".into());
+        }
+        state.high.push_back((frame, payload));
+        self.not_empty.notify_one();
+        Ok(())
+    }
+
+    fn enqueue_output(&self, session: &str, payload: &[u8]) -> Result<(), String> {
+        let slices = slice_output(payload, self.slice_bytes);
+        for slice in slices {
+            let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+            while !state.closed
+                && !state.draining
+                && state.queued_output_bytes > 0
+                && state.queued_output_bytes + slice.len() > self.max_output_bytes
+            {
+                state = self
+                    .space_available
+                    .wait(state)
+                    .unwrap_or_else(PoisonError::into_inner);
+            }
+            if state.closed || state.draining {
+                return Err("the app's connection is closed".into());
+            }
+            let entry = state.outputs.entry(session.to_owned()).or_default();
+            let was_empty = entry.chunks.is_empty();
+            entry.enqueued_seq += 1;
+            let seq = entry.enqueued_seq;
+            let len = slice.len();
+            entry.chunks.push_back((seq, slice));
+            state.queued_output_bytes += len;
+            if was_empty {
+                state.rr_order.push_back(session.to_owned());
+            }
+            self.not_empty.notify_one();
+        }
+        Ok(())
+    }
+
+    /// Session id whose pending output must precede a high-priority frame
+    /// (`End` or `Exit`) so a session's final output is never overtaken by its
+    /// own end/exit marker.
+    fn ordered_after_session(frame: &HostFrame) -> Option<&str> {
+        match frame {
+            HostFrame::End { session } => Some(session.as_str()),
+            HostFrame::Exit { ended } => Some(ended.payload.id.as_str()),
+            _ => None,
+        }
+    }
+
+    fn next_frame(&self) -> Option<NextFrame> {
+        let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        loop {
+            if state.closed {
+                return None;
+            }
+            // High-priority frames always drain ahead of queued output.
+            if let Some(idx) = state.high.iter().position(|(frame, _)| {
+                Self::ordered_after_session(frame).is_none_or(|session| {
+                    state
+                        .outputs
+                        .get(session)
+                        .is_none_or(|q| q.chunks.is_empty())
+                })
+            }) {
+                let (frame, payload) = state.high.remove(idx)?;
+                return Some(NextFrame::High(frame, payload));
+            }
+            // If `high` only holds `End`/`Exit` frames waiting for their own
+            // session's remaining output slices, drain that session's output
+            // ahead of other sessions' output.
+            if let Some(session) = state
+                .high
+                .front()
+                .and_then(|(frame, _)| Self::ordered_after_session(frame))
+                .map(str::to_owned)
+            {
+                if let Some((seq, payload)) = state
+                    .outputs
+                    .get_mut(&session)
+                    .and_then(|q| q.chunks.pop_front())
+                {
+                    state.queued_output_bytes -= payload.len();
+                    self.space_available.notify_all();
+                    return Some(NextFrame::Output {
+                        session,
+                        payload,
+                        seq,
+                    });
+                }
+            }
+            if state.draining {
+                return None;
+            }
+            // Round-robin across per-session output queues.
+            while let Some(session) = state.rr_order.pop_front() {
+                if let Some(q) = state.outputs.get_mut(&session) {
+                    if let Some((seq, payload)) = q.chunks.pop_front() {
+                        let has_more = !q.chunks.is_empty();
+                        state.queued_output_bytes -= payload.len();
+                        self.space_available.notify_all();
+                        if has_more {
+                            state.rr_order.push_back(session.clone());
+                        }
+                        return Some(NextFrame::Output {
+                            session,
+                            payload,
+                            seq,
+                        });
+                    }
+                }
+            }
+            state = self
+                .not_empty
+                .wait(state)
+                .unwrap_or_else(PoisonError::into_inner);
+        }
+    }
+
+    fn mark_output_written(&self, session: &str, seq: u64) {
+        let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(q) = state.outputs.get_mut(session) {
+            q.written_seq = q.written_seq.max(seq);
+        }
+        self.flushed.notify_all();
+    }
+
+    fn cleanup_session_if_empty(&self, session: &str) {
+        let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        if state
+            .outputs
+            .get(session)
+            .is_some_and(|q| q.chunks.is_empty())
+        {
+            state.outputs.remove(session);
+        }
+    }
+
+    /// Waits until every output slice already queued for `session` has been
+    /// written to the socket (or the connection closes). Used by `Attach` /
+    /// `AttachTracked` on the control pool so replay frames precede the reply.
+    fn flush_session_output(&self, session: &str) {
+        let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        let Some(target) = state.outputs.get(session).map(|q| q.enqueued_seq) else {
+            return;
+        };
+        while !state.closed && !state.writer_exited {
+            let written = state.outputs.get(session).map_or(target, |q| q.written_seq);
+            if written >= target {
+                break;
+            }
+            state = self
+                .flushed
+                .wait(state)
+                .unwrap_or_else(PoisonError::into_inner);
+        }
+    }
+
+    fn begin_drain(&self) {
+        let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        state.draining = true;
+        self.not_empty.notify_all();
+        self.space_available.notify_all();
+    }
+
+    fn wait_writer_exit(&self, timeout: Duration) {
+        let deadline = Instant::now() + timeout;
+        let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        while !state.writer_exited && !state.closed {
+            let left = deadline.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                break;
+            }
+            state = self
+                .flushed
+                .wait_timeout(state, left)
+                .unwrap_or_else(PoisonError::into_inner)
+                .0;
+        }
+    }
+
+    fn mark_writer_exited(&self) {
+        let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        state.writer_exited = true;
+        self.flushed.notify_all();
+    }
+
+    fn close(&self) {
+        let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        state.closed = true;
+        state.high.clear();
+        state.outputs.clear();
+        state.rr_order.clear();
+        state.queued_output_bytes = 0;
+        self.not_empty.notify_all();
+        self.space_available.notify_all();
+        self.flushed.notify_all();
+    }
+}
+
 /// The one app connection.
 struct Conn {
-    writer: Mutex<UnixStream>,
+    queue: Arc<WriterQueue>,
     /// Kept to shut the connection down from any thread, which ends its read
     /// loop as well.
     control: UnixStream,
@@ -124,24 +426,41 @@ struct Conn {
 }
 
 impl Conn {
-    fn new(stream: &UnixStream) -> std::io::Result<Self> {
-        Ok(Self {
-            writer: Mutex::new(stream.try_clone()?),
+    fn new(stream: &UnixStream) -> std::io::Result<Arc<Self>> {
+        let writer_stream = stream.try_clone()?;
+        let conn = Arc::new(Self {
+            queue: Arc::new(WriterQueue::new(
+                MAX_QUEUED_OUTPUT_BYTES,
+                OUTPUT_SLICE_BYTES,
+            )),
             control: stream.try_clone()?,
             closed: AtomicBool::new(false),
-        })
+        });
+        let writer_conn = conn.clone();
+        crate::supervisor::spawn_one_of_many(
+            "terminal-host-writer",
+            "terminal host writer",
+            move || writer_loop(writer_conn, writer_stream),
+        )
+        .map_err(std::io::Error::other)?;
+        Ok(conn)
     }
 
     fn send(&self, header: &HostFrame, payload: &[u8]) -> Result<(), String> {
         if self.closed.load(Ordering::Acquire) {
             return Err("the app's connection is closed".into());
         }
-        let mut writer = self.writer.lock().unwrap_or_else(PoisonError::into_inner);
-        proto::write_frame(&mut *writer, header, payload).map_err(|error| {
-            drop(writer);
-            self.close();
-            format!("the app's connection failed: {error}")
-        })
+        match header {
+            HostFrame::Output { session } => self.queue.enqueue_output(session, payload),
+            HostFrame::Reply { .. }
+            | HostFrame::End { .. }
+            | HostFrame::Exit { .. }
+            | HostFrame::Loss { .. }
+            | HostFrame::Notice { .. }
+            | HostFrame::ScanDrops { .. } => {
+                self.queue.enqueue_high(header.clone(), payload.to_vec())
+            }
+        }
     }
 
     fn reply(&self, id: u64, result: Result<serde_json::Value, String>) {
@@ -162,8 +481,21 @@ impl Conn {
         }
     }
 
+    fn flush_session_output(&self, session: &str) {
+        self.queue.flush_session_output(session);
+    }
+
+    /// Drains any queued high-priority replies (e.g. a refused `Hello` or
+    /// `Retire` answer from `introduce`) before closing the socket.
+    fn drain_and_close(&self) {
+        self.queue.begin_drain();
+        self.queue.wait_writer_exit(WRITE_DEADLINE);
+        self.close();
+    }
+
     fn close(&self) {
         if !self.closed.swap(true, Ordering::AcqRel) {
+            self.queue.close();
             let _ = self.control.shutdown(std::net::Shutdown::Both);
         }
     }
@@ -171,6 +503,41 @@ impl Conn {
     fn is_closed(&self) -> bool {
         self.closed.load(Ordering::Acquire)
     }
+}
+
+fn writer_loop(conn: Arc<Conn>, mut stream: UnixStream) {
+    while let Some(next) = conn.queue.next_frame() {
+        let write_res = match &next {
+            NextFrame::High(frame, payload) => proto::write_frame(&mut stream, frame, payload),
+            NextFrame::Output {
+                session, payload, ..
+            } => proto::write_frame(
+                &mut stream,
+                &HostFrame::Output {
+                    session: session.clone(),
+                },
+                payload,
+            ),
+        };
+        if let Err(error) = write_res {
+            log::debug!(target: "terminal_host", "the app's connection writer failed: {error}");
+            conn.close();
+            break;
+        }
+        match next {
+            NextFrame::Output { session, seq, .. } => {
+                conn.queue.mark_output_written(&session, seq);
+            }
+            NextFrame::High(HostFrame::End { session }, _) => {
+                conn.queue.cleanup_session_if_empty(&session);
+            }
+            NextFrame::High(HostFrame::Exit { ended }, _) => {
+                conn.queue.cleanup_session_if_empty(&ended.payload.id);
+            }
+            NextFrame::High(_, _) => {}
+        }
+    }
+    conn.queue.mark_writer_exited();
 }
 
 #[derive(Default)]
@@ -626,9 +993,24 @@ impl Host {
             }
             request => {
                 let operation = operation_label(&request);
+                let is_attach = matches!(
+                    request,
+                    Request::Attach { .. } | Request::AttachTracked { .. }
+                );
                 let (host, reply_to) = (self.clone(), conn.clone());
                 let queued = self.engine.control.spawn(operation, move || {
                     let result = host.control(request);
+                    // Attach replays the session's ring via `self.sink()` before
+                    // returning; flush that session's queued output slices onto
+                    // the socket before enqueuing the high-priority reply so
+                    // replay frames always precede the attach reply on the wire.
+                    if is_attach {
+                        if let Ok(value) = &result {
+                            if let Some(session_id) = value.get("id").and_then(|v| v.as_str()) {
+                                reply_to.flush_session_output(session_id);
+                            }
+                        }
+                    }
                     let outcome = result.as_ref().map(|_| ()).map_err(Clone::clone);
                     reply_to.reply(id, result);
                     outcome
@@ -713,7 +1095,7 @@ fn serve_connection(host: Arc<Host>, stream: UnixStream, introducing: Introducin
         return;
     }
     let conn = match Conn::new(&stream) {
-        Ok(conn) => Arc::new(conn),
+        Ok(conn) => conn,
         Err(error) => {
             log::warn!(target: "terminal_host", "a connection could not be set up: {error}");
             return;
@@ -723,7 +1105,7 @@ fn serve_connection(host: Arc<Host>, stream: UnixStream, introducing: Introducin
     let introduced = introduce(&host, &conn, &mut reader);
     drop(introducing);
     if !introduced {
-        conn.close();
+        conn.drain_and_close();
         return;
     }
     struct ActiveConn<'a>(&'a Host, &'a Arc<Conn>);
@@ -1496,5 +1878,275 @@ mod tests {
         payload.error = Some("PTY reader failed: x".into());
         mark_signalled(&mut payload, true);
         assert_eq!(payload.error.as_deref(), Some("PTY reader failed: x"));
+    }
+
+    /// Queued `HostFrame::Reply` frames must preempt pending `HostFrame::Output`
+    /// frames before they are written to the socket.
+    #[test]
+    fn queued_reply_frames_are_written_ahead_of_pending_output_frames() {
+        use crate::terminal::host::proto::HostFrame;
+        let queue =
+            super::WriterQueue::new(super::MAX_QUEUED_OUTPUT_BYTES, super::OUTPUT_SLICE_BYTES);
+        queue
+            .enqueue_output("noisy-1", &vec![b'A'; 48 * 1024])
+            .unwrap();
+        queue
+            .enqueue_output("noisy-2", &vec![b'B'; 48 * 1024])
+            .unwrap();
+        queue
+            .enqueue_high(
+                HostFrame::Reply {
+                    id: 77,
+                    ok: Some(serde_json::Value::Null),
+                    error: None,
+                },
+                Vec::new(),
+            )
+            .unwrap();
+
+        match queue.next_frame().unwrap() {
+            super::NextFrame::High(HostFrame::Reply { id, ok, error }, _) => {
+                assert_eq!(id, 77);
+                assert_eq!(ok, Some(serde_json::Value::Null));
+                assert_eq!(error, None);
+            }
+            super::NextFrame::High(other, _) => {
+                panic!("expected Reply first, got {other:?}");
+            }
+            super::NextFrame::Output { session, .. } => {
+                panic!("expected Reply to preempt Output from {session}");
+            }
+        }
+    }
+
+    /// Round-robin scheduling slices large bursts into `OUTPUT_SLICE_BYTES`
+    /// (16 KiB) without splitting `cursor_query::REQUEST` and delivers output
+    /// from an interactive session while a noisy session floods continuous chunks.
+    #[test]
+    fn round_robin_delivers_interactive_output_during_noisy_flood() {
+        let queue =
+            super::WriterQueue::new(super::MAX_QUEUED_OUTPUT_BYTES, super::OUTPUT_SLICE_BYTES);
+        // Place a cursor-position request (`\x1b[6n`) right across the 16 KiB
+        // boundary to verify slicing preserves `cursor_query::RequestCut`.
+        let mut noisy_payload = vec![b'N'; 64 * 1024];
+        let boundary = super::OUTPUT_SLICE_BYTES - 2;
+        noisy_payload[boundary..boundary + 4]
+            .copy_from_slice(crate::terminal::cursor_query::REQUEST);
+        queue.enqueue_output("noisy", &noisy_payload).unwrap();
+        queue.enqueue_output("interactive", b"echo-ok-1").unwrap();
+        queue.enqueue_output("interactive", b"echo-ok-2").unwrap();
+
+        let mut order = Vec::new();
+        let mut noisy_reassembled = Vec::new();
+        let mut interactive_reassembled = Vec::new();
+        let mut total_slices = 0usize;
+        // 64 KiB -> 5 slices (because of the 2-byte backoff at 16 KiB) + 2 interactive = 7 slices.
+        while total_slices < 7 {
+            match queue.next_frame().unwrap() {
+                super::NextFrame::Output {
+                    session, payload, ..
+                } => {
+                    assert!(
+                        payload.len() <= super::OUTPUT_SLICE_BYTES,
+                        "slice exceeded 16 KiB: {}",
+                        payload.len()
+                    );
+                    order.push(session.clone());
+                    if session == "noisy" {
+                        noisy_reassembled.extend_from_slice(&payload);
+                    } else {
+                        interactive_reassembled.extend_from_slice(&payload);
+                    }
+                    total_slices += 1;
+                }
+                super::NextFrame::High(other, _) => panic!("unexpected high frame {other:?}"),
+            }
+        }
+
+        // Interactive output must interleave immediately after noisy's first 16 KiB slice.
+        assert_eq!(order[0], "noisy");
+        assert_eq!(order[1], "interactive");
+        assert_eq!(order[2], "noisy");
+        assert_eq!(order[3], "interactive");
+        assert_eq!(noisy_reassembled, noisy_payload);
+        assert_eq!(interactive_reassembled, b"echo-ok-1echo-ok-2");
+        assert_eq!(
+            crate::terminal::cursor_query::count(&noisy_reassembled),
+            1,
+            "cursor-position request must remain intact"
+        );
+    }
+
+    /// Stress test: three flooding sessions must not stall `serve_connection`
+    /// from reading `Request::Write` frames or replying to `Request::Ack`.
+    #[test]
+    fn three_flooding_sessions_do_not_block_serve_connection_writes() {
+        use crate::terminal::host::proto::{
+            decode, read_frame, write_frame, Envelope, HostFrame, Request,
+        };
+        use crate::terminal::{Place, SpawnRequest};
+        use std::collections::HashMap;
+        use std::os::unix::net::UnixStream;
+        use std::sync::{mpsc, Arc, Mutex};
+        use std::time::{Duration, Instant};
+
+        let host = start_host(Duration::from_secs(30), None);
+        let work_dir = tempfile::tempdir().unwrap();
+        let mut git = std::process::Command::new("git");
+        crate::test_support::pin_git(&mut git);
+        let init = git
+            .args(["init", "-b", "main"])
+            .current_dir(work_dir.path())
+            .output()
+            .expect("git init");
+        assert!(init.status.success(), "git init failed");
+        crate::test_support::trust_repo(work_dir.path());
+        let cwd = work_dir.path().to_string_lossy().into_owned();
+
+        let stream = UnixStream::connect(&host.socket).unwrap();
+        let mut reader = stream.try_clone().unwrap();
+        let writer = Arc::new(Mutex::new(stream));
+
+        let send_req = |id: u64, request: Request, payload: &[u8]| {
+            let mut w = writer.lock().unwrap();
+            write_frame(&mut *w, &Envelope { id, request }, payload).unwrap();
+        };
+
+        // Introduce as protocol 6.
+        send_req(
+            1,
+            Request::Hello {
+                protocol: super::PROTOCOL,
+                build: crate::updates::CURRENT_VERSION.to_owned(),
+            },
+            &[],
+        );
+        let (hello_raw, _) = read_frame(&mut reader).unwrap().unwrap();
+        let hello: HostFrame = decode(&hello_raw).unwrap();
+        assert!(matches!(
+            hello,
+            HostFrame::Reply {
+                id: 1,
+                ok: Some(_),
+                ..
+            }
+        ));
+
+        // Reader thread continuously drains frames from the host socket,
+        // forwards replies to a channel, and immediately acknowledges output.
+        let (reply_tx, reply_rx) = mpsc::channel::<(u64, Option<String>)>();
+        let ack_writer = writer.clone();
+        let next_ack_id = Arc::new(std::sync::atomic::AtomicU64::new(10_000));
+        let reader_handle = std::thread::spawn(move || {
+            while let Ok(Some((hdr, payload))) = read_frame(&mut reader) {
+                match decode::<HostFrame>(&hdr) {
+                    Ok(HostFrame::Reply { id, error, .. }) => {
+                        let _ = reply_tx.send((id, error));
+                    }
+                    Ok(HostFrame::Output { session }) => {
+                        let ack_id = next_ack_id.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        if let Ok(mut w) = ack_writer.lock() {
+                            let _ = write_frame(
+                                &mut *w,
+                                &Envelope {
+                                    id: ack_id,
+                                    request: Request::Ack {
+                                        session,
+                                        bytes: payload.len(),
+                                    },
+                                },
+                                &[],
+                            );
+                        }
+                    }
+                    Ok(_) => {}
+                    Err(_) => break,
+                }
+            }
+        });
+
+        let wait_reply = |target_id: u64, timeout: Duration| -> Option<String> {
+            let deadline = Instant::now() + timeout;
+            loop {
+                let left = deadline.saturating_duration_since(Instant::now());
+                let (id, err) = reply_rx
+                    .recv_timeout(left)
+                    .unwrap_or_else(|_| panic!("timed out waiting for reply {target_id}"));
+                if id == target_id {
+                    return err;
+                }
+            }
+        };
+
+        let make_spawn = |session_id: &str, args: Vec<String>| SpawnRequest {
+            session_id: session_id.to_owned(),
+            place: Place::Task { cwd: cwd.clone() },
+            rows: 24,
+            cols: 80,
+            program: Some("/bin/sh".into()),
+            args: Some(args),
+            env: Some(HashMap::new()),
+            run_id: None,
+            parent_session_id: None,
+            child_launcher: None,
+            child_title: None,
+            token_hash_hex: None,
+            isolation: None,
+        };
+
+        // Spawn 3 flooding sessions and 1 interactive session.
+        for i in 0..3 {
+            let id = 10 + i as u64;
+            send_req(
+                id,
+                Request::Spawn {
+                    request: make_spawn(
+                        &format!("term-1-{}", i + 1),
+                        vec![
+                            "-c".into(),
+                            "i=0; while [ $i -lt 400 ]; do printf '%0200d\\n' $i; i=$((i+1)); done"
+                                .into(),
+                        ],
+                    ),
+                },
+                &[],
+            );
+            assert_eq!(wait_reply(id, Duration::from_secs(10)), None);
+        }
+        send_req(
+            20,
+            Request::Spawn {
+                request: make_spawn("term-1-4", vec!["-c".into(), "cat".into()]),
+            },
+            &[],
+        );
+        assert_eq!(wait_reply(20, Duration::from_secs(10)), None);
+
+        // Interleave interactive `Request::Write` calls while the 3 sessions flood.
+        let started = Instant::now();
+        for seq in 0..20u64 {
+            let req_id = 100 + seq;
+            send_req(
+                req_id,
+                Request::Write {
+                    session: "term-1-4".into(),
+                },
+                b"x",
+            );
+            let err = wait_reply(req_id, Duration::from_secs(3));
+            assert_eq!(err, None, "write {req_id} failed under 3-session flood");
+        }
+        assert!(
+            started.elapsed() < super::WRITE_DEADLINE,
+            "20 writes under 3-session flood took {:?}",
+            started.elapsed()
+        );
+
+        // Stop all sessions cleanly so no children linger.
+        send_req(999, Request::StopAll, &[]);
+        let _ = wait_reply(999, Duration::from_secs(15));
+        let _ = writer.lock().unwrap().shutdown(std::net::Shutdown::Both);
+        drop(writer);
+        let _ = reader_handle.join();
     }
 }

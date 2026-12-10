@@ -1011,3 +1011,95 @@ fn a_hello_answered_as_retiring_waits_for_the_host_to_go_and_starts_another() {
         client.trouble()
     );
 }
+
+/// A slow `OutputSink` on one session must not delay output delivery or
+/// `input_lane` acquisition on another session.
+#[test]
+fn slow_output_sink_does_not_delay_other_session_delivery_or_input_lane() {
+    let fake = FakeHost::start();
+    *fake.listed.lock().unwrap() = vec!["term-slow".into(), "term-fast".into()];
+    let client = HostClient::new(fake.config());
+    client.connect().unwrap();
+
+    // Block `term-slow`'s sink on a channel until the test releases it.
+    let (slow_entered_tx, slow_entered_rx) = mpsc::channel::<()>();
+    let (slow_release_tx, slow_release_rx) = mpsc::channel::<()>();
+    let slow_entered = Arc::new(Mutex::new(Some(slow_entered_tx)));
+    let slow_release = Arc::new(Mutex::new(Some(slow_release_rx)));
+    let slow_sink = OutputSink::from_fn(move |_, data| {
+        if data.is_some() {
+            if let Some(tx) = slow_entered.lock().unwrap().take() {
+                let _ = tx.send(());
+            }
+            if let Some(rx) = slow_release.lock().unwrap().take() {
+                let _ = rx.recv_timeout(Duration::from_secs(5));
+            }
+        }
+        Ok(())
+    });
+
+    // Record output delivered to `term-fast`.
+    let (fast_tx, fast_rx) = mpsc::channel::<Vec<u8>>();
+    let fast_sink = OutputSink::from_fn(move |_, data| {
+        if let Some(bytes) = data {
+            let _ = fast_tx.send(bytes.to_vec());
+        }
+        Ok(())
+    });
+
+    {
+        let proxies = lock(&client.inner.proxies);
+        proxies.get("term-slow").unwrap().output.replace(slow_sink);
+        proxies.get("term-fast").unwrap().output.replace(fast_sink);
+    }
+
+    // Push an output frame for `term-slow` first, then wait until its sink is
+    // actively blocked inside `bytes()`.
+    let writer = fake.writers.lock().unwrap().last().unwrap().clone();
+    {
+        let mut w = writer.lock().unwrap();
+        write_frame(
+            &mut *w,
+            &HostFrame::Output {
+                session: "term-slow".into(),
+            },
+            b"slow-chunk",
+        )
+        .unwrap();
+    }
+    slow_entered_rx
+        .recv_timeout(PROMPT)
+        .expect("term-slow sink never started");
+
+    // While `term-slow` is blocked, send output for `term-fast` and acquire
+    // `input_lane("term-fast")`. Both must complete immediately.
+    let started = Instant::now();
+    {
+        let mut w = writer.lock().unwrap();
+        write_frame(
+            &mut *w,
+            &HostFrame::Output {
+                session: "term-fast".into(),
+            },
+            b"fast-chunk",
+        )
+        .unwrap();
+    }
+    let received = fast_rx
+        .recv_timeout(Duration::from_millis(500))
+        .expect("term-fast delivery was delayed by term-slow's OutputSink");
+    assert_eq!(received, b"fast-chunk");
+
+    let lane_started = Instant::now();
+    assert!(client.input_lane("term-fast").is_ok());
+    assert!(
+        lane_started.elapsed() < Duration::from_millis(100),
+        "input_lane acquisition took {:?}",
+        lane_started.elapsed()
+    );
+    assert!(started.elapsed() < Duration::from_secs(1));
+
+    // Unblock `term-slow` so cleanup finishes cleanly.
+    let _ = slow_release_tx.send(());
+    client.disconnect();
+}
