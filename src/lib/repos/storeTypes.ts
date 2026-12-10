@@ -62,6 +62,29 @@ export interface CheckoutOutcome {
 export type ResetMode = "soft" | "mixed" | "keep" | "hard";
 export type IndexAction = "stage" | "unstage";
 
+/**
+ * Mirrors the Rust `CommitSigningConfig` (engine/git_writer.rs): wire shape of
+ * `cmd_get_commit_signing_config`.
+ */
+export interface CommitSigningConfig {
+  gpg_sign: boolean;
+  format: string;
+  signing_key: string | null;
+}
+
+/** Mirrors the Rust `CommitSigningMode` under `rename_all = "snake_case"`. */
+export type CommitSigningMode = "default" | "sign" | "no_sign";
+
+/**
+ * Mirrors the Rust `CommitOptions` (engine/git_writer.rs): optional per-commit
+ * signing and signoff overrides forwarded to `cmd_commit` and `cmd_quick_commit`.
+ */
+export interface CommitOptions {
+  signing_mode?: CommitSigningMode;
+  signing_key?: string | null;
+  signoff?: boolean;
+}
+
 /** How the current selection was created; decides what a preference flip may refetch. */
 export type SelectionKind = "file" | "commit" | "range" | "compare";
 

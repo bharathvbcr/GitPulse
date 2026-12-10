@@ -470,6 +470,210 @@ fn quick_commit_gates_add_all_then_commit_minus_m() {
 }
 
 #[test]
+fn commit_argv_handles_signing_modes_key_override_and_signoff() {
+    use crate::engine::CommitSigningMode;
+
+    assert_eq!(
+        GitWriter::commit_argv(
+            "feat: signed",
+            false,
+            &CommitOptions {
+                signing_mode: CommitSigningMode::Sign,
+                signing_key: None,
+                signoff: false,
+            },
+        )
+        .unwrap(),
+        vec!["git", "commit", "-m", "feat: signed", "-S"]
+    );
+
+    // Blank signing key trims back to `-S` so Git uses the configured key.
+    assert_eq!(
+        GitWriter::commit_argv(
+            "feat: blank key",
+            false,
+            &CommitOptions {
+                signing_mode: CommitSigningMode::Sign,
+                signing_key: Some("   \t ".into()),
+                signoff: false,
+            },
+        )
+        .unwrap(),
+        vec!["git", "commit", "-m", "feat: blank key", "-S"]
+    );
+
+    assert_eq!(
+        GitWriter::commit_argv(
+            "feat: custom key",
+            false,
+            &CommitOptions {
+                signing_mode: CommitSigningMode::Sign,
+                signing_key: Some("  0xDEADBEEF  ".into()),
+                signoff: true,
+            },
+        )
+        .unwrap(),
+        vec![
+            "git",
+            "commit",
+            "-m",
+            "feat: custom key",
+            "--gpg-sign=0xDEADBEEF",
+            "-s"
+        ]
+    );
+
+    assert_eq!(
+        GitWriter::commit_argv(
+            "feat: unsigned",
+            true,
+            &CommitOptions {
+                signing_mode: CommitSigningMode::NoSign,
+                signing_key: None,
+                signoff: true,
+            },
+        )
+        .unwrap(),
+        vec![
+            "git",
+            "commit",
+            "-m",
+            "feat: unsigned",
+            "--amend",
+            "--no-gpg-sign",
+            "-s"
+        ]
+    );
+
+    assert_eq!(
+        GitWriter::commit_argv(
+            "",
+            true,
+            &CommitOptions {
+                signing_mode: CommitSigningMode::Default,
+                signing_key: None,
+                signoff: true,
+            },
+        )
+        .unwrap(),
+        vec!["git", "commit", "--amend", "--no-edit", "-s"]
+    );
+}
+
+#[test]
+fn commit_argv_rejects_flag_injection_and_control_chars_in_signing_key() {
+    use crate::engine::CommitSigningMode;
+
+    for bad in [
+        "-oProxyCommand=evil",
+        "--no-verify",
+        "key\nnext",
+        "key\r",
+        "k\0v",
+    ] {
+        let err = GitWriter::commit_argv(
+            "feat: test",
+            false,
+            &CommitOptions {
+                signing_mode: CommitSigningMode::Sign,
+                signing_key: Some(bad.into()),
+                signoff: false,
+            },
+        )
+        .expect_err(&format!("must reject signing key {bad:?}"));
+        assert!(
+            err.to_string().contains("Signing key"),
+            "unexpected error for {bad:?}: {err}"
+        );
+    }
+}
+
+#[test]
+fn commit_signing_config_reads_values_and_falls_back_when_unset() {
+    let dir = repo_with_tracked_and_untracked();
+    let root = dir.path().to_string_lossy().to_string();
+
+    // Unset keys (git config --get exit 1) fall back cleanly without error.
+    let unset = tauri::async_runtime::block_on(cmd_get_commit_signing_config(root.clone()))
+        .expect("unset signing config must not fail");
+    assert!(!unset.gpg_sign);
+    assert_eq!(unset.format, "openpgp");
+    assert_eq!(unset.signing_key, None);
+
+    let set_cfg = |key: &str, value: &str| {
+        let mut command = std::process::Command::new("git");
+        crate::test_support::pin_git(&mut command);
+        let status = command
+            .args(["config", "--local", key, value])
+            .current_dir(dir.path())
+            .output_locked()
+            .expect("git config runs")
+            .status;
+        assert!(status.success(), "git config {key} failed");
+    };
+    set_cfg("commit.gpgsign", "true");
+    set_cfg("gpg.format", "ssh");
+    set_cfg(
+        "user.signingkey",
+        "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAITest",
+    );
+
+    let configured = tauri::async_runtime::block_on(cmd_get_commit_signing_config(root))
+        .expect("configured signing config");
+    assert!(configured.gpg_sign);
+    assert_eq!(configured.format, "ssh");
+    assert_eq!(
+        configured.signing_key.as_deref(),
+        Some("ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAITest")
+    );
+}
+
+#[test]
+fn commit_with_options_applies_signoff_trailer() {
+    use crate::engine::git_writer::SecretPolicy;
+
+    let dir = repo_with_tracked_and_untracked();
+    let root = dir.path().to_string_lossy().to_string();
+    let run = |args: &[&str]| {
+        let mut command = std::process::Command::new("git");
+        crate::test_support::pin_git(&mut command);
+        let out = command
+            .args(args)
+            .current_dir(dir.path())
+            .output_locked()
+            .expect("git runs");
+        assert!(
+            out.status.success(),
+            "git {:?} failed: {}",
+            args,
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8_lossy(&out.stdout).to_string()
+    };
+    run(&["config", "--local", "user.name", "Ada Lovelace"]);
+    run(&["config", "--local", "user.email", "ada@example.org"]);
+    run(&["add", "fresh.txt"]);
+
+    GitWriter::commit_with_options(
+        &root,
+        "feat: signed off",
+        false,
+        SecretPolicy::Enforce,
+        &CommitOptions {
+            signoff: true,
+            ..CommitOptions::default()
+        },
+    )
+    .expect("commit with signoff succeeds");
+
+    let body = run(&["log", "-1", "--format=%B"]);
+    assert!(
+        body.contains("Signed-off-by: Ada Lovelace <ada@example.org>"),
+        "expected Signed-off-by trailer, got: {body:?}"
+    );
+}
+
+#[test]
 fn reworded_message_keeps_body_rewrites_subject() {
     assert_eq!(reworded_message("old\n\nbody", "new"), "new\n\nbody");
     assert_eq!(reworded_message("subject only", "new"), "new");
