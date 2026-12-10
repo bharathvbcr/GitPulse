@@ -2210,3 +2210,46 @@ fn teammate_peer_agent_never_promotes_to_human_and_respects_peer_overflow_and_ma
         .iter()
         .any(|c| c.claim.text.contains("waylode_agent_inbox")));
 }
+
+#[test]
+fn deposit_with_provenance_persists_only_redacted_text_and_keeps_idempotency() {
+    let (_dir, mailbox) = mailbox();
+    let now = SystemTime::UNIX_EPOCH + Duration::from_secs(1_700_000_000);
+    let pat = format!("ghp_{}", "0123456789abcdefghijklmnopqrstuvwxyz");
+    let gpst = format!("gpst_{}", "0123456789abcdef0123456789abcdef");
+    let raw = format!("deploy with {pat} and Authorization: Bearer supersecret and {gpst}");
+
+    let first = mailbox
+        .deposit_with_provenance(
+            SESSION,
+            "req-redact-1",
+            &raw,
+            EnvelopeProvenance::HumanConfirmed,
+            now,
+        )
+        .unwrap();
+    assert!(!first.duplicate);
+
+    // Idempotent retry with the same raw text and request_id succeeds.
+    let second = mailbox
+        .deposit_with_provenance(
+            SESSION,
+            "req-redact-1",
+            &raw,
+            EnvelopeProvenance::HumanConfirmed,
+            now,
+        )
+        .unwrap();
+    assert!(second.duplicate);
+
+    let claimed = mailbox.try_claim_batch(SESSION, MAX_PENDING, now).unwrap();
+    assert_eq!(claimed.len(), 1);
+    let persisted = &claimed[0].claim.text;
+    assert!(!persisted.contains(&pat), "PAT leaked: {persisted}");
+    assert!(!persisted.contains(&gpst), "gpst_ leaked: {persisted}");
+    assert!(
+        !persisted.contains("supersecret"),
+        "Bearer secret leaked: {persisted}"
+    );
+    assert!(persisted.contains("deploy with"), "{persisted}");
+}

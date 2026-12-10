@@ -765,6 +765,41 @@ pub struct AgentInboxThread {
     pub updated_at_ms: u64,
 }
 
+/// Redacts credential shapes in one bus message's free-text body.
+pub(crate) fn redact_bus_message(msg: &mut AgentBusMessage) {
+    msg.body = crate::ledger::redact::scrub_text(&msg.body);
+}
+
+/// Redacts credential shapes in one inbox thread's title and message bodies.
+pub(crate) fn redact_inbox_thread(thread: &mut AgentInboxThread) {
+    thread.title = crate::ledger::redact::scrub_text(&thread.title);
+    redact_bus_message(&mut thread.latest_msg);
+    for msg in &mut thread.messages {
+        redact_bus_message(msg);
+    }
+}
+
+/// Redacts credential shapes in one work handoff's free-text fields.
+pub(crate) fn redact_work_handoff(handoff: &mut AgentWorkHandoff) {
+    handoff.title = crate::ledger::redact::scrub_text(&handoff.title);
+    handoff.summary = crate::ledger::redact::scrub_text(&handoff.summary);
+    for item in &mut handoff.acceptance {
+        *item = crate::ledger::redact::scrub_text(item);
+    }
+    for cmd in &mut handoff.verification_commands {
+        *cmd = crate::ledger::redact::scrub_text(cmd);
+    }
+    for step in &mut handoff.steps {
+        *step = crate::ledger::redact::scrub_text(step);
+    }
+    if let Some(notes) = handoff.notes.as_mut() {
+        *notes = crate::ledger::redact::scrub_text(notes);
+    }
+    if let Some(result_summary) = handoff.result_summary.as_mut() {
+        *result_summary = crate::ledger::redact::scrub_text(result_summary);
+    }
+}
+
 /// Pre-edit file or symbol claim collision between two parallel agent lanes.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct ClaimConflict {
@@ -3123,7 +3158,7 @@ fn append_bus_message_in_lock(
         from_agent: prepared.from,
         to_agent: prepared.to,
         kind: prepared.msg_kind,
-        body: prepared.trimmed_body,
+        body: crate::ledger::redact::scrub_text(&prepared.trimmed_body),
         branch: prepared.msg_branch,
         created_at_ms,
         thread_key: prepared.t_key,
@@ -3134,7 +3169,7 @@ fn append_bus_message_in_lock(
     };
     state.messages.push(msg.clone());
     let bytes = compact_messages_for_write(&mut state, &messages_path, Some(seq))?;
-    devmap_query::write_atomic(&messages_path, &bytes).map_err(|e| {
+    write_durable_atomic_0600(&messages_path, &bytes).map_err(|e| {
         CommandError::from(format!("cannot write {}: {e}", messages_path.display()))
     })?;
 
@@ -3841,7 +3876,7 @@ pub fn ack_messages(
         // A file over the byte cap is unreadable even when it re-serializes under it (padding,
         // fields serde drops), so it is rewritten whatever else changed.
         if updated > 0 || state.messages.len() != rows_before || file_len > MESSAGES_FILE_CAP {
-            devmap_query::write_atomic(&messages_path, &bytes).map_err(|e| {
+            write_durable_atomic_0600(&messages_path, &bytes).map_err(|e| {
                 CommandError::from(format!("cannot write {}: {e}", messages_path.display()))
             })?;
         }
@@ -6041,29 +6076,39 @@ pub fn create_work_handoff(
             "from_peer and to_peer must be distinct for a work handoff",
         ));
     }
-    let title = sanitize_token("title", &offer.title, 256)?;
-    let summary = sanitize_token("summary", &offer.summary, 4096)?;
+    let title = crate::ledger::redact::scrub_text(&sanitize_token("title", &offer.title, 256)?);
+    let summary =
+        crate::ledger::redact::scrub_text(&sanitize_token("summary", &offer.summary, 4096)?);
     let files = sanitize_claim_paths(&offer.files, "files")?;
     let symbols = sanitize_claim_symbols(&offer.symbols, "symbols")?;
-    let acceptance = sanitize_optional_list(&offer.acceptance, "acceptance", 32, 512)?;
-    let steps = sanitize_optional_list(
+    let acceptance: Vec<String> = sanitize_optional_list(&offer.acceptance, "acceptance", 32, 512)?
+        .into_iter()
+        .map(|s| crate::ledger::redact::scrub_text(&s))
+        .collect();
+    let steps: Vec<String> = sanitize_optional_list(
         &offer.steps,
         "steps",
         crate::engine::handoff::MAX_STEPS,
         crate::engine::handoff::MAX_STEP_BYTES,
-    )?;
+    )?
+    .into_iter()
+    .map(|s| crate::ledger::redact::scrub_text(&s))
+    .collect();
     let notes = offer
         .notes
         .as_deref()
         .map(str::trim)
         .filter(|s| !s.is_empty())
-        .map(str::to_string);
-    let verification_commands = sanitize_optional_list(
+        .map(crate::ledger::redact::scrub_text);
+    let verification_commands: Vec<String> = sanitize_optional_list(
         &offer.verification_commands,
         "verification_commands",
         16,
         512,
-    )?;
+    )?
+    .into_iter()
+    .map(|s| crate::ledger::redact::scrub_text(&s))
+    .collect();
     let worktree_path = offer
         .worktree_path
         .as_deref()
@@ -6284,7 +6329,8 @@ pub fn transition_work_handoff(
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(|s| sanitize_token("result_summary", s, 4096))
-        .transpose()?;
+        .transpose()?
+        .map(|s| crate::ledger::redact::scrub_text(&s));
     let clean_head = head_commit
         .map(str::trim)
         .filter(|s| !s.is_empty())
@@ -12518,5 +12564,92 @@ mod tests {
             !written.contains("closed_by") && !written.contains("verified"),
             "absent fields stay absent: {written}"
         );
+    }
+
+    #[test]
+    fn bus_messages_and_handoffs_persist_redacted_text_with_0600_mode() {
+        let repo_dir = crate::test_support::git_repo();
+        let repo = repo_dir.path().to_str().unwrap();
+        let pat = format!("ghp_{}", "0123456789abcdefghijklmnopqrstuvwxyz");
+        let gpst = format!("gpst_{}", "0123456789abcdef0123456789abcdef");
+
+        let msg = post_thread_message(
+            repo,
+            MessageOrigin::Person,
+            "claude:lead",
+            Some("agy:worker"),
+            Some("thr-redact"),
+            "note",
+            &format!("token={pat} bearer Authorization: Bearer topsecret99 {gpst}"),
+            None,
+        )
+        .unwrap();
+        assert!(!msg.body.contains(&pat), "{}", msg.body);
+        assert!(!msg.body.contains(&gpst), "{}", msg.body);
+        assert!(!msg.body.contains("topsecret99"), "{}", msg.body);
+
+        let (_, lanes_dir) = lanes_dir_for_repo(repo).unwrap();
+        let messages_path = lanes_dir.join(MESSAGES_FILE);
+        let messages_disk = std::fs::read_to_string(&messages_path).unwrap();
+        assert!(!messages_disk.contains(&pat), "{messages_disk}");
+        assert!(!messages_disk.contains(&gpst), "{messages_disk}");
+        assert!(!messages_disk.contains("topsecret99"), "{messages_disk}");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&messages_path)
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777;
+            assert_eq!(mode, 0o600, "messages.json mode was {mode:o}");
+        }
+
+        let (handoff, handoff_msg) = create_work_handoff(
+            repo,
+            MessageOrigin::Person,
+            WorkHandoffOffer {
+                handoff_id: Some("ho-redact-1".into()),
+                title: format!("Fix auth with {pat}"),
+                summary: format!("Using {gpst}"),
+                from_peer: "claude:lead".into(),
+                to_peer: "agy:worker".into(),
+                worktree_path: None,
+                branch: None,
+                base_commit: None,
+                head_commit: None,
+                files: vec!["src/auth.rs".into()],
+                symbols: vec![],
+                acceptance: vec![format!("Verify Authorization: Bearer accsecret77")],
+                verification_commands: vec!["cargo test --token supersecretflag".into()],
+                steps: vec!["Use https://user:urlpass99@example.com/repo".into()],
+                notes: Some(format!("note with {pat}")),
+                base_oid: None,
+                work_ref: None,
+                work_oid: None,
+                repo_root: None,
+                task_id: None,
+                transfer_claims: false,
+                expires_at_ms: None,
+            },
+        )
+        .unwrap();
+        assert!(!handoff.title.contains(&pat));
+        assert!(!handoff.summary.contains(&gpst));
+        assert!(!handoff_msg.body.contains(&pat));
+
+        let handoffs_disk = std::fs::read_to_string(lanes_dir.join(HANDOFFS_FILE)).unwrap();
+        for leaked in [
+            pat.as_str(),
+            gpst.as_str(),
+            "accsecret77",
+            "supersecretflag",
+            "urlpass99",
+        ] {
+            assert!(
+                !handoffs_disk.contains(leaked),
+                "{leaked} leaked into handoffs.json: {handoffs_disk}"
+            );
+        }
     }
 }

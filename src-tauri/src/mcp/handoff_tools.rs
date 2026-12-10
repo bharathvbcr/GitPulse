@@ -225,9 +225,24 @@ pub(crate) fn record_offer(p: &OfferParams) -> Result<Offered, String> {
     })
 }
 
+fn redact_handoff_envelope(envelope: &mut HandoffEnvelope) {
+    envelope.title = crate::ledger::redact::scrub_text(&envelope.title);
+    for item in &mut envelope.acceptance {
+        *item = crate::ledger::redact::scrub_text(item);
+    }
+    for step in &mut envelope.steps {
+        *step = crate::ledger::redact::scrub_text(step);
+    }
+    if let Some(notes) = envelope.notes.as_mut() {
+        *notes = crate::ledger::redact::scrub_text(notes);
+    }
+}
+
 /// [`record_offer`], then the offer is delivered and woken like a send.
 pub(crate) fn offer_handoff(p: OfferParams) -> Result<Value, String> {
-    let offered = record_offer(&p)?;
+    let mut offered = record_offer(&p)?;
+    agent_bus::redact_work_handoff(&mut offered.record);
+    redact_handoff_envelope(&mut offered.envelope);
     let mut out = a2a::deliver_existing_bus_message_to_target(
         &p.repo_path,
         &repo_root_of(&p.repo_path),

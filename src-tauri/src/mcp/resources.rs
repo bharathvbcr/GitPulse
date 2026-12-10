@@ -748,8 +748,11 @@ pub(super) fn repo_facet(facet: &str, repo: &str) -> Result<Value, ReadError> {
             }))
         }
         "threads" => {
-            let threads = crate::engine::agent_bus::list_inbox_threads(repo, None, None)
+            let mut threads = crate::engine::agent_bus::list_inbox_threads(repo, None, None)
                 .map_err(|error| ReadError::Internal(error.into_message()))?;
+            for thread in &mut threads {
+                crate::engine::agent_bus::redact_inbox_thread(thread);
+            }
             let lanes = crate::engine::agent_bus::list_lanes(repo)
                 .map_err(|error| ReadError::Internal(error.into_message()))?;
             Ok(json!({
@@ -760,8 +763,11 @@ pub(super) fn repo_facet(facet: &str, repo: &str) -> Result<Value, ReadError> {
             }))
         }
         "handoffs" => {
-            let handoffs = crate::engine::agent_bus::list_work_handoffs(repo, None, None)
+            let mut handoffs = crate::engine::agent_bus::list_work_handoffs(repo, None, None)
                 .map_err(|error| ReadError::Internal(error.into_message()))?;
+            for handoff in &mut handoffs {
+                crate::engine::agent_bus::redact_work_handoff(handoff);
+            }
             Ok(json!({
                 "repo_path": repo,
                 "total": handoffs.len(),
@@ -1315,5 +1321,89 @@ mod tests {
             "{fallback}"
         );
         assert_eq!(fallback["worktrees"]["ok"], true, "{fallback}");
+    }
+
+    #[test]
+    fn threads_and_handoffs_resources_redact_preexisting_unredacted_files() {
+        let (dir, repo) = trusted_repo();
+        let pat = format!("ghp_{}", "0123456789abcdefghijklmnopqrstuvwxyz");
+        let gpst = format!("gpst_{}", "0123456789abcdef0123456789abcdef");
+        let lanes_dir = dir.path().join(".git").join("gitpulse").join("lanes");
+        std::fs::create_dir_all(&lanes_dir).unwrap();
+
+        let legacy_messages = json!({
+            "version": 1,
+            "next_seq": 1,
+            "dropped_before_seq": 0,
+            "messages": [{
+                "seq": 1,
+                "from_agent": "claude:lead",
+                "to_agent": "agy:worker",
+                "kind": "note",
+                "body": format!("thread secret {pat} and {gpst}"),
+                "branch": "main",
+                "created_at_ms": 1_700_000_000_000u64,
+                "thread_key": "thr-res-1",
+                "msg_id": "res-1",
+                "read_by": [],
+                "hop": 1,
+                "max_hops": 6
+            }]
+        });
+        std::fs::write(
+            lanes_dir.join("messages.json"),
+            serde_json::to_vec(&legacy_messages).unwrap(),
+        )
+        .unwrap();
+
+        let legacy_handoffs = json!({
+            "version": 1,
+            "handoffs": [{
+                "handoff_id": "ho-res-1",
+                "title": format!("Title {pat}"),
+                "summary": format!("Summary {gpst}"),
+                "from_peer": "claude:lead",
+                "to_peer": "agy:worker",
+                "status": "offered",
+                "files": [],
+                "symbols": [],
+                "acceptance": ["Authorization: Bearer ressecret55"],
+                "verification_commands": ["cargo test --token cmdsecret55"],
+                "steps": ["https://u:pass55@example.com/repo"],
+                "notes": format!("notes {pat}"),
+                "result_summary": format!("result {gpst}"),
+                "created_at_ms": 1_700_000_000_000u64,
+                "updated_at_ms": 1_700_000_000_000u64,
+                "thread_key": "handoff-ho-res-1",
+                "seq": 1
+            }]
+        });
+        std::fs::write(
+            lanes_dir.join("handoffs.json"),
+            serde_json::to_vec(&legacy_handoffs).unwrap(),
+        )
+        .unwrap();
+
+        let threads_uri = format!("waylode://threads{repo}");
+        let threads_out = read(&threads_uri).unwrap();
+        let threads_text = serde_json::to_string(&threads_out).unwrap();
+        assert!(!threads_text.contains(&pat), "{threads_text}");
+        assert!(!threads_text.contains(&gpst), "{threads_text}");
+
+        let handoffs_uri = format!("waylode://handoffs{repo}");
+        let handoffs_out = read(&handoffs_uri).unwrap();
+        let handoffs_text = serde_json::to_string(&handoffs_out).unwrap();
+        for leaked in [
+            pat.as_str(),
+            gpst.as_str(),
+            "ressecret55",
+            "cmdsecret55",
+            "pass55",
+        ] {
+            assert!(
+                !handoffs_text.contains(leaked),
+                "{leaked} leaked in waylode://handoffs: {handoffs_text}"
+            );
+        }
     }
 }
