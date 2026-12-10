@@ -3848,19 +3848,6 @@ fn acquire_agent_launch_permit(
         .map_err(|wait| format!("swarm rate governor throttled {launcher} spawn: {wait}"))
 }
 
-#[cfg_attr(not(test), allow(dead_code))]
-fn record_agent_output_rate_limit(
-    launcher: &str,
-    text: &str,
-    governor: &crate::workbench::rate_governor::RateGovernor,
-) -> Option<Duration> {
-    if launcher == "shell" {
-        return None;
-    }
-    let hint = crate::workbench::rate_governor::RateGovernor::detect_rate_limit_signal(text)?;
-    Some(governor.record_rate_limit(launcher, (!hint.is_zero()).then_some(hint)))
-}
-
 fn spawn_child_internal(
     state: &TerminalSessions,
     ui: &dyn OrchestrateUiSink,
@@ -9419,9 +9406,8 @@ pub(crate) mod tests {
         state.orchestration.mark_ended("agent-2", Some(0));
         assert_eq!(gov.snapshot("codex").in_flight, 0);
 
-        // 429 output signal triggers backoff on that provider only.
-        let cooldown =
-            record_agent_output_rate_limit("codex", "HTTP 429 Too Many Requests", &gov).unwrap();
+        // 429 rate-limit backoff triggers on that provider only.
+        let cooldown = gov.record_rate_limit("codex", None);
         assert!(cooldown >= Duration::from_secs(54), "{cooldown:?}");
         assert!(acquire_agent_launch_permit("codex", &gov, Duration::from_millis(10)).is_err());
         assert!(acquire_agent_launch_permit("claude", &gov, Duration::from_millis(10)).is_ok());
