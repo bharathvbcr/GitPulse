@@ -1,4 +1,13 @@
-import { get, writable } from "svelte/store";
+import {
+  applyTextEdits,
+  findTagEnd,
+  getAttr,
+  getExactAttr,
+  isAsciiSpace,
+  parseTagAttributes,
+  type ParsedAttr,
+  type TextEdit,
+} from "./markupScanner";
 import {
   EXTERNAL_RESOURCE_URL_RE,
   isLocalAssetRef,
@@ -8,6 +17,11 @@ import {
   utf8ByteLength,
   type TerminalFileTarget,
 } from "./previewPath";
+import {
+  createPreviewViewModeStore,
+  resolvePreviewLayout,
+  resolveSplitDirection,
+} from "./previewState";
 import type { FileBlob } from "./types";
 
 export type SvgViewMode = "preview" | "split" | "code";
@@ -56,22 +70,7 @@ export interface SvgPreviewLayout {
 
 /** Resolves toolbar placement and split orientation from measured viewer width. */
 export function resolveSvgPreviewLayout(width: number): SvgPreviewLayout {
-  if (!Number.isFinite(width) || width <= 0) {
-    return {
-      mode: "unmeasured",
-      splitDirection: "horizontal",
-      toolbar: "inline",
-    };
-  }
-  const splitDirection: SvgSplitDirection =
-    width >= SVG_SPLIT_HORIZONTAL_MIN_WIDTH ? "horizontal" : "vertical";
-  const toolbar: SvgToolbarLayout =
-    width >= SVG_TOOLBAR_INLINE_MIN_WIDTH ? "inline" : "stacked";
-  return {
-    mode: splitDirection === "horizontal" && toolbar === "inline" ? "wide" : "compact",
-    splitDirection,
-    toolbar,
-  };
+  return resolvePreviewLayout(width, SVG_SPLIT_HORIZONTAL_MIN_WIDTH, SVG_TOOLBAR_INLINE_MIN_WIDTH);
 }
 
 export interface SvgSplitLayoutChoice {
@@ -89,11 +88,7 @@ export function resolveSvgSplitDirection(
   width: number,
   preferred: SvgSplitDirection = "horizontal",
 ): SvgSplitLayoutChoice {
-  const canToggle = resolveSvgPreviewLayout(width).splitDirection === "horizontal";
-  return {
-    direction: canToggle ? preferred : "vertical",
-    canToggle,
-  };
+  return resolveSplitDirection(width, preferred, SVG_SPLIT_HORIZONTAL_MIN_WIDTH);
 }
 
 /** True when `path` names an uncompressed SVG document (`.svg`). */
@@ -321,21 +316,14 @@ export interface SvgViewModeRequest {
   readonly nonce: number;
 }
 
-const pendingMode = writable<SvgViewModeRequest | null>(null);
-let nextModeNonce = 1;
+const svgViewModeStore = createPreviewViewModeStore<SvgViewMode>({
+  isValidFile: isSvgFile,
+  maxPathLength: MAX_SVG_MODE_PATH,
+  ttlMs: SVG_MODE_TTL_MS,
+});
 
 /** Subscribe-only view so mounted viewers react to right-click open requests. */
-export const svgViewModeRequest = { subscribe: pendingMode.subscribe };
-
-function normalizeRepoKey(repo: string | null | undefined): string | null {
-  if (!repo) return null;
-  const normalized = repo.trim().replace(/[\\/]+$/, "");
-  return normalized || null;
-}
-
-function normalizeRelativePath(path: string): string {
-  return path.trim().replace(/\\/g, "/").replace(/^\.\//, "");
-}
+export const svgViewModeRequest = svgViewModeStore.request;
 
 /**
  * Records a one-shot request to open `path` in `mode` (`preview`, `split`, or `code`).
@@ -348,20 +336,7 @@ export function requestSvgViewMode(
   now: number = Date.now(),
   fallbackPath?: string,
 ): boolean {
-  const cleanPath = normalizeRelativePath(path);
-  if (!cleanPath || cleanPath.length > MAX_SVG_MODE_PATH || !isSvgFile(cleanPath)) return false;
-  const cleanFallback = fallbackPath ? normalizeRelativePath(fallbackPath) : undefined;
-  pendingMode.set({
-    repo: normalizeRepoKey(repo),
-    path: cleanPath,
-    ...(cleanFallback && cleanFallback !== cleanPath && isSvgFile(cleanFallback)
-      ? { fallbackPath: cleanFallback }
-      : {}),
-    mode,
-    at: now,
-    nonce: nextModeNonce++,
-  });
-  return true;
+  return svgViewModeStore.requestViewMode(repo, path, mode, now, fallbackPath);
 }
 
 /** True when `request` is unexpired and names `(repo, path)`. */
@@ -371,13 +346,7 @@ export function peekSvgViewModeMatch(
   path: string | null | undefined,
   now: number = Date.now(),
 ): boolean {
-  if (!request || !path) return false;
-  if (now - request.at > SVG_MODE_TTL_MS) return false;
-  const cleanPath = normalizeRelativePath(path);
-  if (request.path !== cleanPath && request.fallbackPath !== cleanPath) return false;
-  const cleanRepo = normalizeRepoKey(repo);
-  if (request.repo && cleanRepo && request.repo !== cleanRepo) return false;
-  return true;
+  return svgViewModeStore.peekViewModeMatch(request, repo, path, now);
 }
 
 /**
@@ -392,10 +361,7 @@ export function matchSvgViewMode(
   path: string | null | undefined,
   now: number = Date.now(),
 ): { readonly mode: SvgViewMode; readonly nonce: number } | null {
-  if (!request) return null;
-  if (now - request.at > SVG_MODE_TTL_MS) return null;
-  if (!peekSvgViewModeMatch(request, repo, path, now)) return null;
-  return { mode: request.mode, nonce: request.nonce };
+  return svgViewModeStore.matchViewMode(request, repo, path, now);
 }
 
 /** Clears the pending mode request when it matches `(repo, path)` or has expired. */
@@ -404,23 +370,12 @@ export function clearSvgViewModeIfMatches(
   path: string | null | undefined,
   now: number = Date.now(),
 ): void {
-  const current = get(pendingMode);
-  if (!current) return;
-  if (now - current.at > SVG_MODE_TTL_MS || peekSvgViewModeMatch(current, repo, path, now)) {
-    pendingMode.set(null);
-  }
+  svgViewModeStore.clearViewModeIfMatches(repo, path, now);
 }
 
 /** Clears any pending SVG mode request. For teardown and tests. */
 export function clearSvgViewMode(): void {
-  pendingMode.set(null);
-}
-
-const MAX_REMEMBERED_MODES = 64;
-const rememberedModes = new Map<string, SvgViewMode>();
-
-function rememberedModeKey(repo: string | null | undefined, path: string): string {
-  return `${normalizeRepoKey(repo) ?? ""}\0${normalizeRelativePath(path)}`;
+  svgViewModeStore.clearViewMode();
 }
 
 /** Remembers the user's chosen view mode for `(repo, path)` within this session. */
@@ -429,14 +384,7 @@ export function rememberSvgViewMode(
   path: string,
   mode: SvgViewMode,
 ): void {
-  if (!path) return;
-  const key = rememberedModeKey(repo, path);
-  if (rememberedModes.has(key)) rememberedModes.delete(key);
-  rememberedModes.set(key, mode);
-  if (rememberedModes.size > MAX_REMEMBERED_MODES) {
-    const oldest = rememberedModes.keys().next().value;
-    if (oldest !== undefined) rememberedModes.delete(oldest);
-  }
+  svgViewModeStore.rememberViewMode(repo, path, mode);
 }
 
 /** Returns the last remembered view mode for `(repo, path)`, if any. */
@@ -444,13 +392,12 @@ export function recalledSvgViewMode(
   repo: string | null | undefined,
   path: string,
 ): SvgViewMode | null {
-  if (!path) return null;
-  return rememberedModes.get(rememberedModeKey(repo, path)) ?? null;
+  return svgViewModeStore.recalledViewMode(repo, path);
 }
 
 /** Clears remembered SVG view modes. For tests. */
 export function clearRememberedSvgViewModes(): void {
-  rememberedModes.clear();
+  svgViewModeStore.clearRememberedViewModes();
 }
 
 // ---------------------------------------------------------------------------
@@ -511,20 +458,6 @@ export function encodeSvgDataUrl(svgXml: string): string {
 // ---------------------------------------------------------------------------
 // Linear, comment- and CDATA-aware XML/SVG scanner (zero regex backtracking)
 // ---------------------------------------------------------------------------
-
-interface ParsedAttr {
-  readonly name: string;
-  readonly rawName: string;
-  readonly value: string;
-  /** XML-entity-decoded value without whitespace trimming (for XML-strict namespace URI checks). */
-  readonly rawValue: string;
-  /** Start of attribute name inside the XML string. */
-  readonly nameStart: number;
-  /** Start of attribute value token (including quotes, if any), or -1 if boolean attr. */
-  readonly valueStart: number;
-  /** Exclusive end of attribute value token (including closing quote), or name end. */
-  readonly valueEnd: number;
-}
 
 type XmlToken =
   | { readonly kind: "comment"; readonly start: number; readonly end: number }
@@ -605,10 +538,6 @@ type XmlToken =
 
 const EXTERNAL_URL_RE = EXTERNAL_RESOURCE_URL_RE;
 
-function isAsciiSpace(code: number): boolean {
-  return code === 0x20 || code === 0x09 || code === 0x0a || code === 0x0d || code === 0x0c;
-}
-
 function isTagNameStart(code: number): boolean {
   return (
     (code >= 65 && code <= 90) ||
@@ -624,17 +553,6 @@ function isTagNameChar(code: number): boolean {
     code === 45 || // -
     code === 46 || // .
     code === 58 // :
-  );
-}
-
-function isAttrNameStop(code: number): boolean {
-  return (
-    isAsciiSpace(code) ||
-    code === 61 || // =
-    code === 62 || // >
-    code === 47 || // /
-    code === 34 || // "
-    code === 39 // '
   );
 }
 
@@ -695,10 +613,6 @@ function escapeXmlAttrValue(value: string): string {
     .replace(/"/g, "&quot;")
     .replace(/</g, "&lt;")
     .replace(/>/g, "&gt;");
-}
-
-function isLocalRef(raw: string): boolean {
-  return isLocalAssetRef(raw);
 }
 
 function isHrefLikeAttr(lowerName: string): boolean {
@@ -1010,23 +924,6 @@ function countExternalCssRefs(css: string): number {
   return count;
 }
 
-function findTagEnd(xml: string, from: number): number {
-  let quote = 0;
-  for (let i = from; i < xml.length; i++) {
-    const code = xml.charCodeAt(i);
-    if (quote !== 0) {
-      if (code === quote) quote = 0;
-      continue;
-    }
-    if (code === 34 || code === 39) {
-      quote = code;
-    } else if (code === 62) {
-      return i;
-    }
-  }
-  return -1;
-}
-
 function findDoctypeEnd(
   xml: string,
   from: number,
@@ -1055,87 +952,6 @@ function findDoctypeEnd(
     }
   }
   return { end: xml.length, hasInternalSubset };
-}
-
-function parseTagAttributes(xml: string, start: number, end: number): ParsedAttr[] {
-  const attrs: ParsedAttr[] = [];
-  let i = start;
-  while (i < end) {
-    while (i < end && (isAsciiSpace(xml.charCodeAt(i)) || xml.charCodeAt(i) === 47)) i++;
-    if (i >= end) break;
-    const nameStart = i;
-    while (i < end && !isAttrNameStop(xml.charCodeAt(i))) i++;
-    if (i === nameStart) {
-      i++;
-      continue;
-    }
-    const rawName = xml.slice(nameStart, i);
-    const name = rawName.toLowerCase();
-    let j = i;
-    while (j < end && isAsciiSpace(xml.charCodeAt(j))) j++;
-    if (j < end && xml.charCodeAt(j) === 61) {
-      j++;
-      while (j < end && isAsciiSpace(xml.charCodeAt(j))) j++;
-      if (j < end && (xml.charCodeAt(j) === 34 || xml.charCodeAt(j) === 39)) {
-        const quote = xml.charCodeAt(j);
-        const valueStart = j;
-        j++;
-        const innerStart = j;
-        while (j < end && xml.charCodeAt(j) !== quote) j++;
-        const innerEnd = j;
-        if (j < end && xml.charCodeAt(j) === quote) j++;
-        const rawValue = decodeXmlEntities(xml.slice(innerStart, innerEnd));
-        attrs.push({
-          name,
-          rawName,
-          value: rawValue.trim(),
-          rawValue,
-          nameStart,
-          valueStart,
-          valueEnd: j,
-        });
-        i = j;
-      } else {
-        const valueStart = j;
-        while (j < end && !isAsciiSpace(xml.charCodeAt(j))) j++;
-        let valueEnd = j;
-        if (valueEnd === end && valueEnd > valueStart && xml.charCodeAt(valueEnd - 1) === 47) {
-          valueEnd -= 1;
-        }
-        const rawValue = decodeXmlEntities(xml.slice(valueStart, valueEnd));
-        attrs.push({
-          name,
-          rawName,
-          value: rawValue.trim(),
-          rawValue,
-          nameStart,
-          valueStart,
-          valueEnd,
-        });
-        i = j;
-      }
-    } else {
-      attrs.push({
-        name,
-        rawName,
-        value: "",
-        rawValue: "",
-        nameStart,
-        valueStart: -1,
-        valueEnd: i,
-      });
-      i = j;
-    }
-  }
-  return attrs;
-}
-
-function getAttr(attrs: readonly ParsedAttr[], name: string): ParsedAttr | undefined {
-  return attrs.find((attr) => attr.name === name);
-}
-
-function getExactAttr(attrs: readonly ParsedAttr[], rawName: string): ParsedAttr | undefined {
-  return attrs.find((attr) => attr.rawName === rawName);
 }
 
 /**
@@ -1219,7 +1035,9 @@ function scanXmlTokens(xml: string): XmlToken[] {
       while (targetEnd < bodyEnd && !isAsciiSpace(xml.charCodeAt(targetEnd))) targetEnd++;
       const piTarget = lower.slice(targetStart, targetEnd);
       const isXmlStylesheet = piTarget === "xml-stylesheet";
-      const attrs = isXmlStylesheet ? parseTagAttributes(xml, targetEnd, bodyEnd) : [];
+      const attrs = isXmlStylesheet
+        ? parseTagAttributes(xml, targetEnd, bodyEnd, decodeXmlEntities)
+        : [];
       tokens.push({ kind: "pi", start: lt, end, isXmlStylesheet, attrs });
       i = end;
       continue;
@@ -1324,7 +1142,7 @@ function scanXmlTokens(xml: string): XmlToken[] {
       }
       const selfClosing = prevNonSpace >= nameEnd && xml.charCodeAt(prevNonSpace) === 47;
       const attrEnd = selfClosing ? prevNonSpace : gt;
-      const attrs = parseTagAttributes(xml, nameEnd, attrEnd);
+      const attrs = parseTagAttributes(xml, nameEnd, attrEnd, decodeXmlEntities);
 
       if (localName === "script") {
         if (selfClosing) {
@@ -1798,7 +1616,7 @@ function inspectSvgTokens(
           } else if (
             !unsafe &&
             (tagLocal === "image" || tagLocal === "feimage") &&
-            isLocalRef(val)
+            isLocalAssetRef(val)
           ) {
             localImages.add(val);
           }
@@ -2003,27 +1821,6 @@ export function analyzeSvgDocument(rawSvg: string): SvgDocumentStats {
   const lineCount = rawSvg.split(/\r?\n/).length;
   const tokens = scanXmlTokens(rawSvg);
   return inspectSvgTokens(rawSvg, tokens, byteCount, lineCount).stats;
-}
-
-interface TextEdit {
-  readonly start: number;
-  readonly end: number;
-  readonly replacement: string;
-}
-
-function applyTextEdits(source: string, edits: readonly TextEdit[]): string {
-  if (edits.length === 0) return source;
-  const sorted = [...edits].sort((a, b) => a.start - b.start || a.end - b.end);
-  let out = "";
-  let cursor = 0;
-  for (const edit of sorted) {
-    if (edit.start < cursor) continue;
-    out += source.slice(cursor, edit.start);
-    out += edit.replacement;
-    cursor = edit.end;
-  }
-  out += source.slice(cursor);
-  return out;
 }
 
 function attrRemovalRange(source: string, attr: ParsedAttr): { readonly start: number; readonly end: number } {
