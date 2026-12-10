@@ -25,10 +25,13 @@
   import type { PrMergeMethod, PrReviewVerdict, PullRequestDetail, PullRequestDiff } from "../../github/types";
   import { shortHash } from "../../format";
   import UnifiedPatchView from "../UnifiedPatchView.svelte";
+  import ReviewInspectorPanel from "../ReviewInspectorPanel.svelte";
+  import { MessageSquare } from "@lucide/svelte";
   import {
     dispatchReviewCommentsToAgent,
     reviewCommentsStore,
     type AddReviewCommentInput,
+    type ReviewComment,
   } from "../../diff/reviewComments";
   import { sendToAgentFromPage } from "../../terminal/sendFromPage";
   import { composeMaviThread } from "../../mavi/navigate";
@@ -178,16 +181,36 @@
   let diffGuard: AsyncGuard | null = null;
   let loadedDiffKey = "";
   let sendingComments = $state(false);
+  let inspectorOpen = $state(false);
+  let activeCommentId = $state<string | null>(null);
+  let patchView = $state<UnifiedPatchView | null>(null);
 
   const reviewScopeKey = $derived(`pr:${repoPath}:${number}:${detail?.head_oid ?? ""}`);
   const prComments = $derived($reviewCommentsStore[reviewScopeKey] ?? []);
 
+  $effect(() => {
+    if (repoPath) {
+      reviewCommentsStore.bindScopeRepo(reviewScopeKey, repoPath);
+      void reviewCommentsStore.hydrateRepo(repoPath);
+    }
+  });
+
   function addPrComment(input: Omit<AddReviewCommentInput, "scopeKey">) {
+    reviewCommentsStore.bindScopeRepo(reviewScopeKey, repoPath);
     reviewCommentsStore.add({ ...input, scopeKey: reviewScopeKey });
+  }
+
+  function updatePrComment(id: string, note: string) {
+    reviewCommentsStore.update(reviewScopeKey, id, note);
   }
 
   function removePrComment(id: string) {
     reviewCommentsStore.remove(reviewScopeKey, id);
+  }
+
+  function jumpToPrComment(comment: ReviewComment) {
+    activeCommentId = comment.id;
+    void patchView?.jumpToAnchor(comment);
   }
 
   async function sendPrCommentsToAgent(target: "terminal" | "mavi") {
@@ -202,12 +225,23 @@
           sendToMavi: (text) => composeMaviThread(text),
         },
       );
-      if (res.sent) {
-        toastStore.success(
-          target === "mavi"
-            ? `Opened Mavi composer with ${prComments.length} review comment${prComments.length === 1 ? "" : "s"}.`
-            : `Sent ${prComments.length} review comment${prComments.length === 1 ? "" : "s"} to agent.`,
-        );
+      if (res.error) {
+        toastStore.error(res.error);
+      } else if (res.sent) {
+        const countLabel = `${res.includedCount} review comment${res.includedCount === 1 ? "" : "s"}`;
+        if (res.mode === "file-bundle" && res.bundlePath) {
+          toastStore.success(
+            target === "mavi"
+              ? `Opened Mavi composer with ${countLabel} in one bundle (${res.bundlePath}).`
+              : `Sent ${countLabel} to agent in one bundle (${res.bundlePath}).`,
+          );
+        } else {
+          toastStore.success(
+            target === "mavi"
+              ? `Opened Mavi composer with ${countLabel}.`
+              : `Sent ${countLabel} to agent.`,
+          );
+        }
       }
     } finally {
       sendingComments = false;
@@ -334,6 +368,17 @@
             <button
               type="button"
               class="gp-btn"
+              data-size="sm"
+              aria-pressed={inspectorOpen}
+              data-testid="pr-toggle-review-inspector"
+              onclick={() => (inspectorOpen = !inspectorOpen)}
+            >
+              <MessageSquare size={12} />
+              <span>Review Inspector ({prComments.length})</span>
+            </button>
+            <button
+              type="button"
+              class="gp-btn"
               data-variant="primary"
               data-size="sm"
               disabled={sendingComments}
@@ -357,21 +402,49 @@
               class="gp-btn ml-auto"
               data-variant="ghost"
               data-size="sm"
-              onclick={() => reviewCommentsStore.clearScope(reviewScopeKey)}
+              onclick={() => {
+                reviewCommentsStore.clearScope(reviewScopeKey);
+                inspectorOpen = false;
+              }}
             >
               Clear
             </button>
           </div>
         {/if}
-        <UnifiedPatchView
-          patch={diff.patch}
-          truncated={diff.truncated}
-          totalBytes={diff.total_bytes}
-          emptyMessage="No textual file changes in this pull request."
-          comments={prComments}
-          onAddComment={addPrComment}
-          onRemoveComment={removePrComment}
-        />
+        <div class="flex items-start gap-3 min-w-0">
+          <div class="min-w-0 flex-1">
+            <UnifiedPatchView
+              bind:this={patchView}
+              patch={diff.patch}
+              truncated={diff.truncated}
+              totalBytes={diff.total_bytes}
+              emptyMessage="No textual file changes in this pull request."
+              comments={prComments}
+              onAddComment={addPrComment}
+              onUpdateComment={updatePrComment}
+              onRemoveComment={removePrComment}
+            />
+          </div>
+          {#if inspectorOpen && prComments.length > 0}
+            <div class="sticky top-2 max-h-[70vh] shrink-0 overflow-hidden rounded-lg">
+              <ReviewInspectorPanel
+                comments={prComments}
+                prNumber={number}
+                {activeCommentId}
+                sending={sendingComments}
+                onJump={jumpToPrComment}
+                onUpdate={updatePrComment}
+                onRemove={removePrComment}
+                onClear={() => {
+                  reviewCommentsStore.clearScope(reviewScopeKey);
+                  inspectorOpen = false;
+                }}
+                onSend={(target) => void sendPrCommentsToAgent(target)}
+                onClose={() => (inspectorOpen = false)}
+              />
+            </div>
+          {/if}
+        </div>
       {/if}
     {:else}
       {#if detail.body.trim()}
