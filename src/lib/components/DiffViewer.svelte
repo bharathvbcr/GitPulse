@@ -7,8 +7,16 @@
   import { parseHunkHeaderNumbers } from "../diff/patchBuilder";
   import { hostPlatform } from "../stores/platformStore";
   import { shortcutTextLabel } from "../ui/platformCopy";
-  import { composeLineSpans, shiftMatches, type DiffSpan, type Range } from "../diff/highlight";
-  import type { SupportedLanguage } from "../files/syntaxHighlight";
+  import {
+    composeLineSpans,
+    highlightDiffSides,
+    shiftMatches,
+    usesBackendHighlight,
+    type DiffHighlightLine,
+    type DiffSpan,
+    type Range,
+  } from "../diff/highlight";
+  import type { SupportedLanguage, SyntaxToken } from "../files/syntaxHighlight";
   import { get } from "svelte/store";
   import { densityStore } from "../stores/densityStore";
   import { interfaceStore } from "../stores/interfaceStore";
@@ -34,8 +42,10 @@
     language: SupportedLanguage,
     syntax: boolean,
     matches: Range[],
+    documentTokens?: readonly SyntaxToken[],
+    tokenRev = 0,
   ): DiffSpan[] {
-    const sig = `${language}|${syntax ? 1 : 0}|${line.segments ? 1 : 0}|${matches
+    const sig = `${language}|${syntax ? 1 : 0}|${tokenRev}|${line.segments ? 1 : 0}|${matches
       .map((r) => `${r.start}:${r.end}`)
       .join(",")}`;
     const hit = spanCache.get(line);
@@ -46,7 +56,7 @@
       line.segments,
       line.type === "del" ? "Removed" : "Added",
       matches,
-      { syntax },
+      { syntax, documentTokens },
     );
     spanCache.set(line, { sig, spans });
     return spans;
@@ -352,7 +362,11 @@
     stepMatch,
     type LineMatch,
   } from "../text/lineSearch";
-  import { detectLanguageFromPath, tokenClass } from "../files/syntaxHighlight";
+  import {
+    detectBackendLanguageFromPath,
+    detectLanguageFromPath,
+    tokenClass,
+  } from "../files/syntaxHighlight";
   import {
     getImpactAtRung,
     getImpactLayeredMany,
@@ -779,6 +793,66 @@
 
   const syntaxAvailable = $derived(lines.length <= SYNTAX_MAX_LINES);
   const syntaxActive = $derived(syntaxOn && syntaxAvailable);
+
+  let backendTokensByLine = new WeakMap<AnnotatedDiffLine, SyntaxToken[]>();
+  let backendTokenRev = $state(0);
+  let backendHighlightGuard: AsyncGuard | null = null;
+
+  $effect(() => {
+    const active = syntaxActive;
+    const currentLines = lines;
+    const currentOutline = outline;
+    const fallbackPath = currentFilePath ?? "";
+
+    backendHighlightGuard?.cancel();
+    backendHighlightGuard = null;
+    backendTokensByLine = new WeakMap();
+    untrack(() => {
+      backendTokenRev += 1;
+    });
+    if (!active || currentLines.length === 0 || currentOutline.files.length === 0) return;
+
+    const guard = createAsyncGuard();
+    backendHighlightGuard = guard;
+
+    for (const section of currentOutline.files) {
+      if (section.binary) continue;
+      const sectionPath = currentOutline.headerless
+        ? fallbackPath || section.path
+        : section.path || fallbackPath;
+      const backendLang = detectBackendLanguageFromPath(sectionPath);
+      if (!usesBackendHighlight(backendLang)) continue;
+
+      const sectionLines: AnnotatedDiffLine[] = [];
+      const inputLines: DiffHighlightLine[] = [];
+      for (let i = section.index; i < section.end; i += 1) {
+        const line = currentLines[i];
+        if (!line) continue;
+        if (line.type === "add" || line.type === "del" || line.type === "ctx") {
+          sectionLines.push(line);
+          inputLines.push({ kind: line.type, text: renderedText(line) });
+        }
+      }
+      if (inputLines.length === 0) continue;
+
+      void highlightDiffSides(backendLang, inputLines).then((tokens) => {
+        if (!guard.isLive() || !tokens) return;
+        let updated = false;
+        for (let i = 0; i < sectionLines.length; i += 1) {
+          const lineTokens = tokens[i];
+          if (lineTokens) {
+            backendTokensByLine.set(sectionLines[i], lineTokens);
+            updated = true;
+          }
+        }
+        if (updated) backendTokenRev += 1;
+      });
+    }
+
+    return () => {
+      guard.cancel();
+    };
+  });
 
   // --- search --------------------------------------------------------------
 
@@ -2167,7 +2241,9 @@
     const text = renderedText(line);
     const hits = matchesByLine.get(index);
     const ranges = hits ? shiftMatches(hits, markerOffset(line), text.length) : [];
-    return spansFor(line, text, languageForLine(index), syntaxActive, ranges);
+    const tokenRev = backendTokenRev;
+    const documentTokens = syntaxActive ? backendTokensByLine.get(line) : undefined;
+    return spansFor(line, text, languageForLine(index), syntaxActive, ranges, documentTokens, tokenRev);
   }
 
   /**

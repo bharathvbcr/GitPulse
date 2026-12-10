@@ -1,6 +1,11 @@
 import { describe, expect, it } from "vitest";
 import { expectWithinBudget, STRESS_TIMEOUT_MS } from "../__tests__/perfBudget";
-import { detectLanguageFromPath, tokenizeLine, tokenClass } from "./syntaxHighlight";
+import {
+  detectBackendLanguageFromPath,
+  detectLanguageFromPath,
+  tokenizeLine,
+  tokenClass,
+} from "./syntaxHighlight";
 
 describe("syntaxHighlight", () => {
   it("detects languages accurately from file extensions", () => {
@@ -16,6 +21,33 @@ describe("syntaxHighlight", () => {
     expect(detectLanguageFromPath("query.sql")).toBe("sql");
     expect(detectLanguageFromPath("Dockerfile")).toBe("shell");
     expect(detectLanguageFromPath("unknown.xyz")).toBe("plaintext");
+  });
+
+  it("extracts backend language hints for extensions and special basenames while skipping plain formats", () => {
+    expect(detectBackendLanguageFromPath("Sources/App.swift")).toBe("swift");
+    expect(detectBackendLanguageFromPath("app/models/user.rb")).toBe("rb");
+    expect(detectBackendLanguageFromPath("src/Main.KT")).toBe("kt");
+    expect(detectBackendLanguageFromPath("src/App.svelte")).toBe("svelte");
+    expect(detectBackendLanguageFromPath("Dockerfile")).toBe("dockerfile");
+    expect(detectBackendLanguageFromPath("deploy/Containerfile")).toBe("containerfile");
+    expect(detectBackendLanguageFromPath("Containerfile.linux-test")).toBe("containerfile");
+    expect(detectBackendLanguageFromPath("path\\to\\Makefile")).toBe("makefile");
+    expect(detectBackendLanguageFromPath("justfile")).toBe("justfile");
+
+    // Plain formats and extensionless files skip backend IPC.
+    expect(detectBackendLanguageFromPath("notes.txt")).toBeNull();
+    expect(detectBackendLanguageFromPath("readme.text")).toBeNull();
+    expect(detectBackendLanguageFromPath("raw.plaintext")).toBeNull();
+    expect(detectBackendLanguageFromPath("changes.diff")).toBeNull();
+    expect(detectBackendLanguageFromPath("fix.patch")).toBeNull();
+    expect(detectBackendLanguageFromPath("server.log")).toBeNull();
+    expect(detectBackendLanguageFromPath("README")).toBeNull();
+    expect(detectBackendLanguageFromPath("")).toBeNull();
+
+    // detectLanguageFromPath remains unchanged for the local regex tokenizer.
+    expect(detectLanguageFromPath("Sources/App.swift")).toBe("plaintext");
+    expect(detectLanguageFromPath("app/models/user.rb")).toBe("plaintext");
+    expect(detectLanguageFromPath("src/Main.kt")).toBe("plaintext");
   });
 
   it("tokenizes typescript / javascript keywords and types", () => {

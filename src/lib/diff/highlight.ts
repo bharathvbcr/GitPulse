@@ -65,10 +65,21 @@ export const TREE_SITTER_LANGUAGES: ReadonlySet<SupportedLanguage> = new Set([
   "shell",
 ]);
 
+const PLAIN_BACKEND_LANGUAGES = new Set([
+  "",
+  "plaintext",
+  "text",
+  "txt",
+  "diff",
+  "patch",
+  "log",
+]);
+
 /** Whether `language` should be highlighted in Rust via `cmd_syntax_highlight` (Tree-sitter + syntect). */
-export function usesBackendHighlight(language: SupportedLanguage): boolean {
-  const name = language as string;
-  return name !== "plaintext" && name !== "diff";
+export function usesBackendHighlight(language: string | null): language is string {
+  if (!language) return false;
+  const normalized = language.trim().replace(/^\./, "").toLowerCase();
+  return normalized.length > 0 && !PLAIN_BACKEND_LANGUAGES.has(normalized);
 }
 
 /**
@@ -109,7 +120,7 @@ export function exceedsUtf8Bytes(text: string, limit: number): boolean {
 }
 
 /** Whether `language` should be highlighted in Rust when a whole file is available. */
-export function usesTreeSitter(language: SupportedLanguage): boolean {
+export function usesTreeSitter(language: string | null): language is string {
   return usesBackendHighlight(language);
 }
 
@@ -289,13 +300,14 @@ export function resolveLineTokens(
   options: { syntax?: boolean; documentTokens?: readonly SyntaxToken[] } = {},
 ): SyntaxToken[] {
   if (text.length === 0) return [];
-  const wantSyntax =
-    options.syntax !== false && language !== "plaintext" && text.length <= MAX_HIGHLIGHT_CHARS;
-  if (!wantSyntax) return [{ text, type: "text" }];
+  if (options.syntax === false || text.length > MAX_HIGHLIGHT_CHARS) {
+    return [{ text, type: "text" }];
+  }
   if (options.documentTokens) {
     const joined = options.documentTokens.map((t) => t.text).join("");
-    return joined === text ? [...options.documentTokens] : tokenizeLine(text, language);
+    if (joined === text) return [...options.documentTokens];
   }
+  if (language === "plaintext") return [{ text, type: "text" }];
   return tokenizeLine(text, language);
 }
 
@@ -405,7 +417,7 @@ export function composeLineSpans(
  * an empty success: failure is `null`.
  */
 export async function highlightDocument(
-  language: SupportedLanguage,
+  language: string | null,
   code: string,
 ): Promise<SyntaxToken[][] | null> {
   if (!usesBackendHighlight(language) || code.length === 0) return null;
@@ -417,6 +429,87 @@ export async function highlightDocument(
   } catch {
     return null;
   }
+}
+
+export type DiffHighlightLineKind = "add" | "del" | "ctx" | "meta";
+
+export interface DiffHighlightLine {
+  kind: DiffHighlightLineKind;
+  text: string;
+}
+
+/**
+ * Highlights a sequence of diff lines by reconstructing the old-side (`del` + `ctx`)
+ * and new-side (`add` + `ctx`) source streams, sending them to `highlightDocument`
+ * in parallel, and mapping the resulting per-line token arrays back to each input row.
+ *
+ * Returns `null` when `language` is unsupported/plain, there are no code lines, or
+ * neither side produced backend tokens so callers keep their fallback tokenizer.
+ */
+export async function highlightDiffSides(
+  language: string | null,
+  lines: readonly DiffHighlightLine[],
+): Promise<Array<SyntaxToken[] | null> | null> {
+  if (!usesBackendHighlight(language) || lines.length === 0) return null;
+
+  const oldTexts: string[] = [];
+  const oldIndices: number[] = [];
+  const newTexts: string[] = [];
+  const newIndices: number[] = [];
+  let hasDel = false;
+  let hasAdd = false;
+
+  for (let i = 0; i < lines.length; i += 1) {
+    const line = lines[i];
+    if (line.kind === "del") {
+      hasDel = true;
+      oldTexts.push(line.text);
+      oldIndices.push(i);
+    } else if (line.kind === "add") {
+      hasAdd = true;
+      newTexts.push(line.text);
+      newIndices.push(i);
+    } else if (line.kind === "ctx") {
+      oldTexts.push(line.text);
+      oldIndices.push(i);
+      newTexts.push(line.text);
+      newIndices.push(i);
+    }
+  }
+
+  if (oldTexts.length === 0 && newTexts.length === 0) return null;
+
+  const needOld = hasDel;
+  const needNew = hasAdd || !hasDel;
+
+  const [oldTokens, newTokens] = await Promise.all([
+    needOld && oldTexts.length > 0
+      ? highlightDocument(language, oldTexts.join("\n"))
+      : Promise.resolve(null),
+    needNew && newTexts.length > 0
+      ? highlightDocument(language, newTexts.join("\n"))
+      : Promise.resolve(null),
+  ]);
+
+  if (!oldTokens && !newTokens) return null;
+
+  const result: Array<SyntaxToken[] | null> = new Array(lines.length).fill(null);
+
+  if (oldTokens) {
+    for (let sideIdx = 0; sideIdx < oldIndices.length; sideIdx += 1) {
+      const row = oldTokens[sideIdx];
+      if (row) result[oldIndices[sideIdx]] = row;
+    }
+  }
+
+  if (newTokens) {
+    for (let sideIdx = 0; sideIdx < newIndices.length; sideIdx += 1) {
+      const row = newTokens[sideIdx];
+      if (row) result[newIndices[sideIdx]] = row;
+    }
+  }
+
+  return result;
 }
 
 /**

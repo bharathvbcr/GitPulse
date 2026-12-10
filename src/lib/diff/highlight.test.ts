@@ -5,6 +5,7 @@ import { describe, expect, it, vi } from "vitest";
 import {
   composeLineSpans,
   composeSpans,
+  highlightDiffSides,
   highlightDocument,
   exceedsUtf8Bytes,
   MAX_HIGHLIGHT_DOCUMENT_BYTES,
@@ -167,6 +168,21 @@ describe("composeSpans / composeLineSpans", () => {
     ];
     const tokens = resolveLineTokens("let x", "go", { documentTokens });
     expect(tokens).toEqual(documentTokens);
+  });
+
+  it("renders documentTokens when language is plaintext unless syntax is explicitly disabled", () => {
+    const documentTokens = [
+      { text: "func", type: "keyword" as const },
+      { text: " greet()", type: "text" as const },
+    ];
+    expect(resolveLineTokens("func greet()", "plaintext", { documentTokens })).toEqual(documentTokens);
+    expect(resolveLineTokens("func greet()", "plaintext", { syntax: false, documentTokens })).toEqual([
+      { text: "func greet()", type: "text" },
+    ]);
+    // Falls back to plain text when documentTokens do not match the line text.
+    expect(
+      resolveLineTokens("func other()", "plaintext", { documentTokens }),
+    ).toEqual([{ text: "func other()", type: "text" }]);
   });
 
   it("reproduces the line for every language it claims to support", () => {
@@ -356,6 +372,101 @@ describe("tree-sitter and syntect backend highlight owner", () => {
   it("highlightDocument returns null when IPC fails rather than inventing tokens", async () => {
     vi.mocked(syntaxHighlight).mockRejectedValueOnce(new Error("backend down"));
     await expect(highlightDocument("rust", "fn main() {}")).resolves.toBeNull();
+  });
+
+  it("accepts non-whitelist extensions and rejects null/plain formats in usesBackendHighlight and highlightDocument", async () => {
+    vi.mocked(syntaxHighlight).mockClear();
+    expect(usesBackendHighlight("swift")).toBe(true);
+    expect(usesBackendHighlight("rb")).toBe(true);
+    expect(usesBackendHighlight("kt")).toBe(true);
+    expect(usesBackendHighlight(null)).toBe(false);
+    expect(usesBackendHighlight("")).toBe(false);
+    expect(usesBackendHighlight("log")).toBe(false);
+    expect(usesBackendHighlight("txt")).toBe(false);
+    expect(usesBackendHighlight("patch")).toBe(false);
+
+    await expect(highlightDocument(null, "let x = 1")).resolves.toBeNull();
+    await expect(highlightDocument("log", "INFO started")).resolves.toBeNull();
+    expect(syntaxHighlight).not.toHaveBeenCalled();
+
+    vi.mocked(syntaxHighlight).mockResolvedValueOnce([
+      { start: 0, end: 4, kind: "keyword" },
+    ] satisfies TreeSitterSpan[]);
+    const swiftLines = await highlightDocument("swift", "func main() {}");
+    expect(syntaxHighlight).toHaveBeenCalledWith("swift", "func main() {}");
+    expect(swiftLines?.[0]?.[0]).toEqual({ text: "func", type: "keyword" });
+  });
+});
+
+describe("highlightDiffSides", () => {
+  it("splits old (del+ctx) and new (add+ctx) streams in parallel and maps tokens back to each row", async () => {
+    vi.mocked(syntaxHighlight).mockReset();
+    vi.mocked(syntaxHighlight).mockImplementation(async (lang, code) => {
+      expect(lang).toBe("swift");
+      if (code.includes("oldVal")) {
+        // old side: "struct A {\n  let oldVal = 1\n}"
+        return [
+          { start: 0, end: 6, kind: "keyword" },
+          { start: 13, end: 16, kind: "keyword" },
+          { start: 26, end: 27, kind: "number" },
+        ];
+      }
+      // new side: "struct A {\n  let newVal = 2\n}"
+      return [
+        { start: 0, end: 6, kind: "keyword" },
+        { start: 13, end: 16, kind: "keyword" },
+        { start: 26, end: 27, kind: "number" },
+      ];
+    });
+
+    const tokens = await highlightDiffSides("swift", [
+      { kind: "ctx", text: "struct A {" },
+      { kind: "del", text: "  let oldVal = 1" },
+      { kind: "add", text: "  let newVal = 2" },
+      { kind: "meta", text: "No newline at end of file" },
+      { kind: "ctx", text: "}" },
+    ]);
+
+    expect(syntaxHighlight).toHaveBeenCalledTimes(2);
+    expect(tokens).not.toBeNull();
+    expect(tokens![0]?.[0]).toEqual({ text: "struct", type: "keyword" });
+    expect(tokens![1]?.some((t) => t.text === "let" && t.type === "keyword")).toBe(true);
+    expect(tokens![1]?.some((t) => t.text === "1" && t.type === "number")).toBe(true);
+    expect(tokens![2]?.some((t) => t.text === "let" && t.type === "keyword")).toBe(true);
+    expect(tokens![2]?.some((t) => t.text === "2" && t.type === "number")).toBe(true);
+    expect(tokens![3]).toBeNull();
+    expect(tokens![4]?.map((t) => t.text).join("")).toBe("}");
+  });
+
+  it("skips IPC for plain/null languages, empty inputs, and meta-only diffs", async () => {
+    vi.mocked(syntaxHighlight).mockReset();
+    await expect(highlightDiffSides(null, [{ kind: "add", text: "x" }])).resolves.toBeNull();
+    await expect(highlightDiffSides("log", [{ kind: "add", text: "x" }])).resolves.toBeNull();
+    await expect(highlightDiffSides("swift", [])).resolves.toBeNull();
+    await expect(
+      highlightDiffSides("swift", [{ kind: "meta", text: "No newline at end of file" }]),
+    ).resolves.toBeNull();
+    expect(syntaxHighlight).not.toHaveBeenCalled();
+  });
+
+  it("issues a single IPC call for add-only diffs and returns null when backend returns empty spans", async () => {
+    vi.mocked(syntaxHighlight).mockReset();
+    vi.mocked(syntaxHighlight).mockResolvedValueOnce([
+      { start: 0, end: 3, kind: "keyword" },
+    ] satisfies TreeSitterSpan[]);
+
+    const added = await highlightDiffSides("rb", [
+      { kind: "add", text: "def hello" },
+      { kind: "add", text: "end" },
+    ]);
+    expect(syntaxHighlight).toHaveBeenCalledTimes(1);
+    expect(syntaxHighlight).toHaveBeenCalledWith("rb", "def hello\nend");
+    expect(added?.[0]?.[0]).toEqual({ text: "def", type: "keyword" });
+
+    vi.mocked(syntaxHighlight).mockResolvedValueOnce([]);
+    await expect(
+      highlightDiffSides("unknownext", [{ kind: "add", text: "something" }]),
+    ).resolves.toBeNull();
   });
 });
 
