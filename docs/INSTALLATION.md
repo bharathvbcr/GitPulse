@@ -366,9 +366,10 @@ bundler has no separate RPM version override; `.rpm` installers ship on stable
 ## Verifying downloads
 
 Every release attaches `Waylode_<version>_SHA256SUMS.txt` listing the SHA-256
-digest of every installer and SBOM, and issues GitHub SLSA v1.0 build provenance
-attestations for every installer, both SBOMs, and `Waylode_<version>_SHA256SUMS.txt`
-from `.github/workflows/release.yml`.
+digest of every installer and SBOM, along with a keyless Sigstore Cosign
+signature bundle `Waylode_<version>_SHA256SUMS.txt.sigstore.json`, and issues
+GitHub SLSA v1.0 build provenance attestations for every installer, both SBOMs,
+and `Waylode_<version>_SHA256SUMS.txt` from `.github/workflows/release.yml`.
 
 ### Cryptographic build provenance (recommended)
 
@@ -385,10 +386,24 @@ gh attestation verify Waylode_<version>_universal.dmg \
 Replace `Waylode_<version>_universal.dmg` with the installer filename you
 downloaded (or `Waylode_<version>_SHA256SUMS.txt`).
 
+### Cosign signature of the checksums manifest
+
+Verify that `Waylode_<version>_SHA256SUMS.txt` was produced by this
+repository's release workflow using
+[Cosign](https://docs.sigstore.dev/cosign/system_config/installation/):
+
+```sh
+cosign verify-blob \
+  --bundle Waylode_<version>_SHA256SUMS.txt.sigstore.json \
+  --certificate-identity "https://github.com/bharathvbcr/GitPulse/.github/workflows/release.yml@refs/tags/v<version>" \
+  --certificate-oidc-issuer "https://token.actions.githubusercontent.com" \
+  Waylode_<version>_SHA256SUMS.txt
+```
+
 ### SHA-256 checksums
 
-Download `Waylode_<version>_SHA256SUMS.txt` beside your installer and verify
-before opening:
+Then download `Waylode_<version>_SHA256SUMS.txt` beside your installer and
+verify its SHA-256 digest before opening:
 
 - **macOS:**
   ```sh

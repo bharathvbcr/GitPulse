@@ -189,7 +189,7 @@ describe("release workflow contracts", () => {
   it("runs the tests beside the builds and lets no job write to the release before they pass", () => {
     // Release run 47635513607: 86 minutes of pre-flight, then a 189-minute macOS
     // build that had waited for it. Nothing the tests check is an input to a build.
-    expect(jobNames).toEqual(["preflight", "tests", "prepare", "release", "macos-frontend", "macos-arch", "macos-bundle", "publish", "attest", "provenance", "verify"]);
+    expect(jobNames).toEqual(["preflight", "tests", "prepare", "release", "macos-frontend", "macos-arch", "macos-bundle", "publish", "attest", "provenance", "sign", "verify"]);
     expect(needs("preflight")).toEqual([]);
     expect(needs("tests")).toEqual(["preflight"]);
     expect(needs("release")).toEqual(["preflight"]);
@@ -225,6 +225,11 @@ describe("release workflow contracts", () => {
     const attestJob = job("attest");
     expect(attestJob).not.toContain("id-token: write");
     expect(attestJob).not.toContain("attestations: write");
+    expect(writeGrants(job("sign")), "sign").toEqual(["contents: write", "id-token: write"]);
+    expect(needs("sign"), "sign").toEqual(["preflight", "tests", "prepare", "release", "publish", "attest"]);
+    expect(job("sign")).not.toContain("bun install");
+    expect(job("sign")).not.toContain("anchore/sbom-action");
+    expect(job("sign")).not.toContain("cargo cyclonedx");
     // The tests run on the commit preflight identified (checked out by tag, then
     // compared), and a failure is named in the verdict, which is written whatever
     // happened.
@@ -244,7 +249,7 @@ describe("release workflow contracts", () => {
     expect(job("macos-bundle")).toContain("retention-days: 7");
     // publish and verify wait for the macOS installer as they wait for the matrix.
     expect(needs("publish")).toEqual(["preflight", "tests", "prepare", "release", "macos-bundle"]);
-    for (const name of ["release", "macos-frontend", "macos-arch", "macos-bundle", "publish", "attest", "provenance"]) {
+    for (const name of ["release", "macos-frontend", "macos-arch", "macos-bundle", "publish", "attest", "provenance", "sign"]) {
       expect(needs("verify"), name).toContain(name);
       expect(verify, name).toContain(`needs.${name}.result }}" != "success"`);
     }
@@ -353,6 +358,7 @@ it("pins third-party actions to the commit their tag resolved to", () => {
     "taiki-e/install-action@073e1fd0bc889c9aee68dbaaa927cde1b5653a83 # v2",
     "anchore/sbom-action@dfcb83b97731532d72be422cbc51ee64adb6fd56 # v0.24.4",
     "actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2",
+    "sigstore/cosign-installer@881c63bd87e38389154debd8331404ce7ca8a3ab # v4.1.4",
   ]) {
     expect(workflow).toContain(`uses: ${pin}`);
   }
@@ -361,7 +367,7 @@ it("pins third-party actions to the commit their tag resolved to", () => {
 it("does not persist credentials from any checkout", () => {
   const steps = workflow.split(/\n(?= {6}- )/);
   const checkouts = steps.filter((step) => step.includes("uses: actions/checkout@"));
-  expect(checkouts).toHaveLength(10);
+  expect(checkouts).toHaveLength(11);
   for (const step of checkouts) {
     expect(step).toContain("persist-credentials: false");
   }
@@ -412,7 +418,7 @@ it("opens the bundled installers in verify, with the tools the runner image alre
   // 7zip), so nothing is installed and a missing tool fails by name.
   expect(verify).not.toMatch(/apt-get|apt install|msitools/);
   // One `command -v` per tool: `command -v a b` exits 0 when only one is found.
-  expect(verify.slice(0, finalize)).toMatch(/command -v 7z\n\s+command -v gh\n/);
+  expect(verify.slice(0, finalize)).toMatch(/command -v 7z\n\s+command -v gh\n\s+command -v cosign\n/);
   expect(verify).toContain("The dmg, both rpms and both AppImages are not opened.");
   // A beta ships no rpm (scripts/check-release-assets.mjs bundleArgs), and the
   // summary says so rather than claiming twelve installers and two rpms.
@@ -433,13 +439,17 @@ it("opens the bundled installers in verify, with the tools the runner image alre
  */
 function boundedCallsInFinalize(): number {
   const commit = "a".repeat(40);
-  const checksumsName = supplementNames("1.2.3").checksums;
-  const rawBytes = (name: string) => Buffer.from(`bytes:${name}`);
+  const supplements = supplementNames("1.2.3");
+  const checksumsName = supplements.checksums;
+  const checksumsBundleName = supplements.checksumsBundle;
+  const rawBytes = (name: string) => Buffer.from(
+    name === checksumsBundleName ? '{"mediaType":"application/vnd.dev.sigstore.bundle.v0.3+json"}' : `bytes:${name}`,
+  );
   const rawDigest = (name: string) => `sha256:${createHash("sha256").update(rawBytes(name)).digest("hex")}`;
   const sumsBytes = Buffer.from(
     formatChecksumsManifest(
       expectedAssetNames("1.2.3")
-        .filter((name) => name !== checksumsName)
+        .filter((name) => name !== checksumsName && name !== checksumsBundleName)
         .map((name) => ({ name, digest: rawDigest(name) })),
     ),
     "utf8",
@@ -464,6 +474,7 @@ function boundedCallsInFinalize(): number {
       stage: "finalize", repo: "owner/repo", tag: "v1.2.3", commit, releaseId: "42", notes: "notes", downloadDir,
       binaries: ["waylode", "waylode-hook", "waylode-mcp", "waylode-ptyd", "wayloded"],
       fetchAsset: ({asset, dest}) => writeFileSync(dest, stubBytes(asset.name)),
+      verifySignature: () => {},
       inspect: ({files}) => ({ok: true, invalid: false, violations: [], opened: Object.keys(files), coverage: "opened 7 of 12 installers"}),
     }, run);
     expect(result.stage).toBe("finalize");
@@ -511,7 +522,7 @@ it("tells whoever rolls a release back how to delete its tag, and what the pre-p
   expect(hook).not.toMatch(/ls-remote|fetch|refs\/tags\/[^\n]*\$remote_sha/);
 });
 
-it("attaches checksums and SBOMs, mints SLSA provenance in an isolated job, and verifies both in finalize", () => {
+it("attaches checksums and SBOMs, mints SLSA provenance in an isolated job, signs SHA256SUMS.txt with keyless Cosign, and verifies both in finalize", () => {
   const attest = job("attest");
   expect(attest).toContain("needs: [preflight, tests, prepare, release, publish]");
   expect(attest).toContain("ref: ${{ needs.preflight.outputs.commit }}");
@@ -532,11 +543,24 @@ it("attaches checksums and SBOMs, mints SLSA provenance in an isolated job, and 
   expect(provenance).toContain("subject-checksums: ${{ steps.manifest.outputs.path }}");
   expect(provenance).toContain("subject-path: ${{ steps.manifest.outputs.path }}");
 
+  expect(attest).toContain("name: release-checksums");
+
+  const sign = job("sign");
+  expect(sign).toContain("needs: [preflight, tests, prepare, release, publish, attest]");
+  expect(sign).toContain("ref: ${{ needs.preflight.outputs.commit }}");
+  expect(sign).toContain("uses: sigstore/cosign-installer@881c63bd87e38389154debd8331404ce7ca8a3ab # v4.1.4");
+  expect(sign).toContain("name: release-checksums");
+  expect(sign).toContain('cosign sign-blob --yes --bundle "$RUNNER_TEMP/checksums/$CHECKSUMS_NAME.sigstore.json" "$file"');
+  expect(sign).toContain("run: node scripts/release-state.mjs sign");
+
   const verify = workflow.slice(workflow.indexOf("\n  verify:"));
-  expect(verify).toContain("needs: [preflight, tests, prepare, release, macos-frontend, macos-arch, macos-bundle, publish, attest, provenance]");
+  expect(verify).toContain("needs: [preflight, tests, prepare, release, macos-frontend, macos-arch, macos-bundle, publish, attest, provenance, sign]");
   expect(verify).toContain('if [ "${{ needs.attest.result }}" != "success" ]; then');
   expect(verify).toContain('if [ "${{ needs.provenance.result }}" != "success" ]; then');
   expect(verify).toContain("gh attestation verify");
+  expect(verify).toContain('if [ "${{ needs.sign.result }}" != "success" ]; then');
+  expect(verify).toContain("uses: sigstore/cosign-installer@881c63bd87e38389154debd8331404ce7ca8a3ab # v4.1.4");
+  expect(verify).toContain("RELEASE_WORKFLOW_REF: ${{ github.workflow_ref }}");
 });
 
 it("gives the tests job headroom for the serial Rust suite and installs pinned devmap and manvi", () => {
