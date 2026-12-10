@@ -52,6 +52,7 @@ use super::verification_gate::{
 };
 use super::{query, WorkbenchError, WorkbenchState};
 use crate::ipc_error::CommandError;
+use crate::mcp::TOOL_COMPLETE_TASK;
 use dc_store::Store;
 use serde_json::{json, Value};
 use std::collections::{HashMap, HashSet};
@@ -552,14 +553,14 @@ fn start(
     let base = backend.base_of(&target.worktree, &target.head)?;
     if !gate::is_full_commit_id(&base) || !gate::is_full_commit_id(&target.head) {
         return Err(format!(
-            "the verification base {base:?} or the claimed head {:?} is not a full commit id, so the range cannot be shown to be non-empty. The claim target is the repo_path passed to gitpulse_complete_task ({})",
+            "the verification base {base:?} or the claimed head {:?} is not a full commit id, so the range cannot be shown to be non-empty. The claim target is the repo_path passed to {TOOL_COMPLETE_TASK} ({})",
             target.head, target.worktree
         )
         .into());
     }
     if base == target.head {
         return Err(format!(
-            "the claim's range is empty (base and head are both {}), so there is nothing to verify. The claim target is the repo_path passed to gitpulse_complete_task ({}); claim from the lane's own worktree",
+            "the claim's range is empty (base and head are both {}), so there is nothing to verify. The claim target is the repo_path passed to {TOOL_COMPLETE_TASK} ({}); claim from the lane's own worktree",
             target.head.get(..12).unwrap_or(&target.head),
             target.worktree
         )

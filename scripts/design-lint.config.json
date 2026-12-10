@@ -21,7 +21,7 @@
       "rule": 14,
       "file": "src/lib/workbench/taskCompose.ts",
       "term": "snake_case identifier",
-      "reason": "Agent prompt, not interface copy: the text is read by a model, which must be given the exact MCP tool and argument names (gitpulse_complete_task, repo_path). A person never reads it."
+      "reason": "Agent prompt, not interface copy: the text is read by a model, which must be given the exact MCP tool and argument names (waylode_complete_task, repo_path). A person never reads it."
     },
     {
       "rule": 14,

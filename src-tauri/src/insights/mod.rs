@@ -2399,7 +2399,12 @@ pub struct DirtyElsewhere {
     pub establishes: String,
 }
 
-const DIRTY_ELSEWHERE_ESTABLISHES: &str = "Lists the uncommitted files of every other worktree, so you can see whether a file you mean to edit is held. It cannot know which file you will edit: a clean worktree has no overlap with anyone yet. Before editing a file, ask gitpulse_collision_risk with its path; a worktree with scanned false was not read and says nothing.";
+fn dirty_elsewhere_establishes() -> String {
+    format!(
+        "Lists the uncommitted files of every other worktree, so you can see whether a file you mean to edit is held. It cannot know which file you will edit: a clean worktree has no overlap with anyone yet. Before editing a file, ask {} with its path; a worktree with scanned false was not read and says nothing.",
+        crate::mcp::TOOL_COLLISION_RISK
+    )
+}
 
 /// The dirty files of every worktree of `repo_path` except `repo_path`'s own.
 ///
@@ -2415,7 +2420,7 @@ pub fn dirty_elsewhere(repo_path: &str) -> DirtyElsewhere {
         worktrees: Vec::new(),
         unscanned_worktrees: 0,
         missing_worktrees: Vec::new(),
-        establishes: DIRTY_ELSEWHERE_ESTABLISHES.to_string(),
+        establishes: dirty_elsewhere_establishes(),
     };
     let list = match worktree::list_worktrees_lite(repo_path) {
         Ok(list) => list,
@@ -2461,7 +2466,7 @@ pub fn dirty_elsewhere(repo_path: &str) -> DirtyElsewhere {
         worktrees,
         unscanned_worktrees: unscanned as u32,
         missing_worktrees,
-        establishes: DIRTY_ELSEWHERE_ESTABLISHES.to_string(),
+        establishes: dirty_elsewhere_establishes(),
     }
 }
 

@@ -24,6 +24,7 @@
 use super::verification_driver;
 use super::verification_gate;
 use super::{query, WorkbenchError};
+use crate::mcp::{TOOL_ADD_TASK, TOOL_GET_TASK, TOOL_LIST_TASKS};
 use crate::tasks::file_tasks::{self, TaskBrief};
 use dc_store::Store;
 use serde::Serialize;
@@ -800,7 +801,7 @@ fn place_once(
         if revision != expected {
             return Err(WorkbenchError::new(
                 "revision_conflict",
-                format!("The task is at revision {revision}, not {expected}; someone changed it. Re-read it with gitpulse_get_task before overwriting it. Nothing was written."),
+                format!("The task is at revision {revision}, not {expected}; someone changed it. Re-read it with {TOOL_GET_TASK} before overwriting it. Nothing was written."),
             ));
         }
     }
@@ -1479,7 +1480,7 @@ fn add_task_once(
                 return Err(WorkbenchError::new(
                     "related_tasks_exist",
                     format!(
-                        "Not filed: this repository already has {} open task{} that may be the same work. Read {} with gitpulse_get_task first.\n{}{}\nIf this belongs in one of them, fold it in instead: call gitpulse_add_task with that task's item_id as task_id and overwrite: true, carrying its existing content plus yours. If it is genuinely separate, call again with reviewed_related listing every item_id above.",
+                        "Not filed: this repository already has {} open task{} that may be the same work. Read {} with {TOOL_GET_TASK} first.\n{}{}\nIf this belongs in one of them, fold it in instead: call {TOOL_ADD_TASK} with that task's item_id as task_id and overwrite: true, carrying its existing content plus yours. If it is genuinely separate, call again with reviewed_related listing every item_id above.",
                         unreviewed.len(),
                         if unreviewed.len() == 1 { "" } else { "s" },
                         if unreviewed.len() == 1 { "it" } else { "them" },
@@ -1779,7 +1780,7 @@ fn find_task(
     }
     Err(WorkbenchError::new(
         "not_found",
-        format!("No task {task:?} on the board for this repository. Pass the task_id you added it with, or an item_id from gitpulse_list_tasks."),
+        format!("No task {task:?} on the board for this repository. Pass the task_id you added it with, or an item_id from {TOOL_LIST_TASKS}."),
     ))
 }
 
@@ -2016,7 +2017,7 @@ pub(crate) fn complete_task(
         if expected_revision.is_some_and(|expected| expected != revision) {
             return Err(WorkbenchError::new(
                 "revision_conflict",
-                format!("The task is at revision {revision}, not {}; someone changed it. Re-read it with gitpulse_get_task before moving it.", expected_revision.unwrap_or_default()),
+                format!("The task is at revision {revision}, not {}; someone changed it. Re-read it with {TOOL_GET_TASK} before moving it.", expected_revision.unwrap_or_default()),
             ));
         }
         if previous == "done" && status != "done" {
@@ -2230,7 +2231,7 @@ fn find_live_task(
             Err(match why_gone(&body) {
                 Gone::Merged { into, reason } => WorkbenchError::new(
                     "task_merged",
-                    format!("Task {id} ({title:?}) was merged into {into}: {reason}\nIts work continues there; read it with gitpulse_get_task and task_id {into}."),
+                    format!("Task {id} ({title:?}) was merged into {into}: {reason}\nIts work continues there; read it with {TOOL_GET_TASK} and task_id {into}."),
                 ),
                 Gone::Deleted { reason } => WorkbenchError::new(
                     "task_deleted",
@@ -2526,7 +2527,7 @@ pub(crate) fn delete_task(
         if expected_revision.is_some_and(|expected| expected != revision) && !finishing_own_delete {
             return Err(WorkbenchError::new(
                 "revision_conflict",
-                format!("The task is at revision {revision}, not {}; someone changed it. Re-read it with gitpulse_get_task before deleting it.", expected_revision.unwrap_or_default()),
+                format!("The task is at revision {revision}, not {}; someone changed it. Re-read it with {TOOL_GET_TASK} before deleting it.", expected_revision.unwrap_or_default()),
             ));
         }
         refuse_shared(&item, &repository_id)?;
@@ -2552,13 +2553,13 @@ pub(crate) fn delete_task(
             Removal::Changed { recorded: false } => {
                 return Err(WorkbenchError::new(
                     "revision_conflict",
-                    format!("The task changed after revision {revision} was read, so nothing was recorded or deleted. Re-read it with gitpulse_get_task and try again."),
+                    format!("The task changed after revision {revision} was read, so nothing was recorded or deleted. Re-read it with {TOOL_GET_TASK} and try again."),
                 ));
             }
             Removal::Changed { recorded: true } => {
                 return Err(WorkbenchError::new(
                     "revision_conflict",
-                    "The reason was recorded, but the task changed before it could be deleted, so nothing was deleted. Re-read it with gitpulse_get_task and try again.",
+                    format!("The reason was recorded, but the task changed before it could be deleted, so nothing was deleted. Re-read it with {TOOL_GET_TASK} and try again."),
                 ));
             }
             Removal::Interrupted { error, .. } => {
