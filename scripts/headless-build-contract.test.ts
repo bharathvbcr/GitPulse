@@ -26,6 +26,7 @@ const GUI_CRATES = [
   "tauri-plugin-single-instance",
   "rfd",
   "wry",
+  "webkit2gtk",
 ];
 
 /** The text of one `[table]`, comments dropped, up to the next table header. */

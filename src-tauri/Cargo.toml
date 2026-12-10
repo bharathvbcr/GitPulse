@@ -26,6 +26,7 @@ gui = [
     "dep:tauri-plugin-single-instance",
     "dep:rfd",
     "dep:wry",
+    "dep:webkit2gtk",
 ]
 
 [lib]
@@ -282,6 +283,12 @@ windows-sys = { version = "0.61.2", features = [
 # launches and cannot carry a banner response or an Apple-event open.
 [target.'cfg(not(target_os = "macos"))'.dependencies]
 tauri-plugin-single-instance = { version = "2", optional = true }
+
+# Direct WebKitGTK signal attachment (`web-process-terminated` recovery in
+# `desktop::webcrash::attach_linux_termination_handler`). Already in Cargo.lock
+# through Tauri/WRY on Linux, so this adds an optional GUI-only direct edge.
+[target.'cfg(target_os = "linux")'.dependencies]
+webkit2gtk = { version = "3", features = ["v2_40"], optional = true }
 
 # Native activity notifications. Keep platform bindings macOS-only and enable
 # only the APIs needed for delivery, settings, actions and delegate activation.

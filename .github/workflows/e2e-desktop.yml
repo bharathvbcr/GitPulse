@@ -304,6 +304,21 @@ jobs:
           xvfb-run -a -s "-screen 0 1440x960x24" dbus-run-session -- \
             node scripts/e2e-driver-smoke.mjs --artifacts .gitpulse/scratch/e2e-linux-x11
 
+      - name: Real-Binary tauri-driver E2E Smoke (--safe-mode, X11)
+        if: ${{ !cancelled() }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          unset WAYLAND_DISPLAY
+          unset WEBKIT_DISABLE_DMABUF_RENDERER
+          unset WEBKIT_DMABUF_RENDERER_FORCE_SHM
+          unset WEBKIT_SKIA_ENABLE_CPU_RENDERING
+          unset LIBGL_ALWAYS_SOFTWARE
+          export NO_AT_BRIDGE=1
+          export GDK_BACKEND=x11
+          xvfb-run -a -s "-screen 0 1440x960x24" dbus-run-session -- \
+            node scripts/e2e-driver-smoke.mjs --safe-mode --no-webkit-env-defaults --artifacts .gitpulse/scratch/e2e-linux-x11-safe-mode
+
       - name: Real-Binary tauri-driver E2E Smoke (Headless Wayland)
         if: ${{ !cancelled() }}
         shell: bash
@@ -363,6 +378,7 @@ jobs:
           const out = ["### Linux Desktop E2E Summary", ""];
           for (const [label, file] of [
             ["Linux X11", ".gitpulse/scratch/e2e-linux-x11/summary.json"],
+            ["Linux X11 (--safe-mode)", ".gitpulse/scratch/e2e-linux-x11-safe-mode/summary.json"],
             ["Linux Wayland (headless Weston)", ".gitpulse/scratch/e2e-linux-wayland/summary.json"],
           ]) {
             out.push(`#### ${label}`);
@@ -395,6 +411,7 @@ jobs:
           name: e2e-desktop-linux
           path: |
             .gitpulse/scratch/e2e-linux-x11
+            .gitpulse/scratch/e2e-linux-x11-safe-mode
             .gitpulse/scratch/e2e-linux-wayland
           retention-days: 14
           if-no-files-found: warn

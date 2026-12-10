@@ -17,6 +17,7 @@ fn main() {
     // The constructor removed the display CI started for this test (Xvfb or a
     // headless Weston); put it back before GTK, and before any thread exists.
     hermetic_env::hermetic::restore_desktop_session();
+    use gtk::glib::object::ObjectExt;
     use gtk::glib::variant::ToVariant;
     use gtk::prelude::GtkWindowExt;
     use std::sync::{
@@ -25,7 +26,7 @@ fn main() {
     };
     use std::time::Duration;
     use tauri::{webview::PageLoadEvent, RunEvent, WebviewUrl, WindowEvent};
-    use waylode_lib::desktop::{install_menu, set_recent_menu, DesktopState};
+    use waylode_lib::desktop::{install_menu, set_recent_menu, webcrash, DesktopState};
 
     // Exercise both directions, empty input, UTF-8, exhaustion and oversized
     // skips in the iterator affected by RUSTSEC-2024-0429. Run in release mode
@@ -94,6 +95,25 @@ fn main() {
             set_recent_menu(app.handle(), vec!["/tmp/GTK λ repository".into()])?;
             set_recent_menu(app.handle(), vec![])?;
             assert!(main.is_menu_visible()?);
+
+            // Attach the Linux WebKitGTK `web-process-terminated` handler and
+            // emit a synthetic crash signal on the real `webkit2gtk::WebView`
+            // to verify it routes through `desktop::webcrash::on_terminated`
+            // and increments `desktop::webcrash::Breaker`.
+            assert_eq!(webcrash::recent_crash_count("gtk-migration"), 0);
+            webcrash::attach_linux_termination_handler(&main);
+            main.with_webview(|platform_webview| {
+                let wk_webview = platform_webview.inner();
+                wk_webview.emit_by_name::<()>(
+                    "web-process-terminated",
+                    &[&webkit2gtk::WebProcessTerminationReason::Crashed],
+                );
+            })?;
+            assert_eq!(
+                webcrash::recent_crash_count("gtk-migration"),
+                1,
+                "WebKitGTK web-process-terminated signal must route through desktop::webcrash::Breaker"
+            );
 
             let parent = main.gtk_window()?;
             let child = tauri::WebviewWindowBuilder::new(
