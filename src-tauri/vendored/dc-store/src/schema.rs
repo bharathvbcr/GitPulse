@@ -199,6 +199,23 @@ CREATE TABLE IF NOT EXISTS reviews (
     recorded_at VARCHAR NOT NULL
 );
 CREATE INDEX IF NOT EXISTS ix_reviews_task_criterion ON reviews (task_id, acceptance_criterion_id);
+
+-- Persistent retry budgets, cooldown timestamps, and head-SHA deduplication
+-- state for the unified CI supervisor's auto-fix playbook engine so guards
+-- survive application restarts without runaway remediation loops.
+CREATE TABLE IF NOT EXISTS ci_playbook_retries (
+    history_key TEXT NOT NULL PRIMARY KEY,
+    repo_key TEXT NOT NULL,
+    branch TEXT NOT NULL,
+    playbook_id TEXT NOT NULL,
+    check_name TEXT NOT NULL,
+    attempts INTEGER NOT NULL DEFAULT 0,
+    last_triggered_at_secs INTEGER,
+    last_head_sha TEXT,
+    last_run_id INTEGER,
+    updated_at INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS ix_ci_playbook_retries_repo ON ci_playbook_retries (repo_key);
 "#;
 
 /// Indexes over columns added after their table first shipped, applied by

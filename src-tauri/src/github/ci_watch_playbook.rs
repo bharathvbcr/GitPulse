@@ -150,6 +150,65 @@ impl CiPlaybookEngine {
         }
     }
 
+    /// Reloads persisted retry records from `dc_store` so retry budgets,
+    /// cooldowns, and head-SHA deduplication guards survive restarts.
+    pub fn load_from_store(&mut self, store: &dc_store::Store) -> Result<usize, String> {
+        let rows = store
+            .load_ci_playbook_retries()
+            .map_err(|e| format!("failed to load ci_playbook_retries: {e}"))?;
+        let count = rows.len();
+        for row in rows {
+            self.history.insert(
+                row.history_key,
+                PlaybookRetryRecord {
+                    attempts: row.attempts,
+                    last_triggered_at_secs: row.last_triggered_at_secs,
+                    last_head_sha: row.last_head_sha,
+                    last_run_id: row.last_run_id,
+                },
+            );
+        }
+        Ok(count)
+    }
+
+    /// Evaluates `event` and, when triggered, persists the updated
+    /// [`PlaybookRetryRecord`] to `dc_store` atomically.
+    pub fn evaluate_and_persist(
+        &mut self,
+        store: &dc_store::Store,
+        event: &CiFailureEvent,
+    ) -> PlaybookEvaluation {
+        let evaluation = self.evaluate(event);
+        if let PlaybookEvaluation::Trigger(ref spec) = evaluation {
+            let key = format!(
+                "{}\0{}\0{}\0{}",
+                event.repo_path, event.branch, spec.playbook_id, event.check_name
+            );
+            if let Some(record) = self.history.get(&key) {
+                let row = dc_store::CiPlaybookRetryRow {
+                    history_key: key,
+                    repo_key: event.repo_path.clone(),
+                    branch: event.branch.clone(),
+                    playbook_id: spec.playbook_id.clone(),
+                    check_name: event.check_name.clone(),
+                    attempts: record.attempts,
+                    last_triggered_at_secs: record.last_triggered_at_secs,
+                    last_head_sha: record.last_head_sha.clone(),
+                    last_run_id: record.last_run_id,
+                    updated_at: i64::try_from(event.observed_at_secs).unwrap_or(i64::MAX),
+                };
+                if let Err(err) = store.upsert_ci_playbook_retry(&row) {
+                    log::warn!(
+                        target: "ci_supervisor",
+                        "failed to persist playbook retry record for {}: {err}",
+                        spec.playbook_id
+                    );
+                }
+            }
+        }
+        evaluation
+    }
+
     fn history_key(event: &CiFailureEvent, playbook: &CiAutoFixPlaybook) -> String {
         format!(
             "{}\0{}\0{}\0{}",
@@ -603,6 +662,63 @@ mod tests {
         assert!(matches!(
             engine.evaluate(&wrong_branch),
             PlaybookEvaluation::Skip(PlaybookSkipReason::NoMatchingPlaybook)
+        ));
+    }
+
+    #[test]
+    fn persisted_retry_records_survive_store_restart() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("workbench.sqlite");
+        let log = "test auth ... FAILED".to_string();
+
+        // First process: trigger attempt 1 and persist to SQLite.
+        {
+            let store = dc_store::Store::open(&db_path).unwrap();
+            let mut engine = CiPlaybookEngine::new(vec![sample_playbook()]);
+            let eval = engine
+                .evaluate_and_persist(&store, &sample_event("sha-restart-1", 1_000, log.clone()));
+            assert!(matches!(eval, PlaybookEvaluation::Trigger(_)));
+        }
+
+        // Simulated restart: fresh engine reloads from SQLite.
+        let store = dc_store::Store::open(&db_path).unwrap();
+        let mut reloaded = CiPlaybookEngine::new(vec![sample_playbook()]);
+        assert_eq!(reloaded.load_from_store(&store).unwrap(), 1);
+
+        // Duplicate head SHA is still blocked after restart.
+        assert!(matches!(
+            reloaded
+                .evaluate_and_persist(&store, &sample_event("sha-restart-1", 5_000, log.clone())),
+            PlaybookEvaluation::Skip(PlaybookSkipReason::DuplicateHeadSha { .. })
+        ));
+
+        // Cooldown is still enforced after restart.
+        assert!(matches!(
+            reloaded
+                .evaluate_and_persist(&store, &sample_event("sha-restart-2", 1_100, log.clone())),
+            PlaybookEvaluation::Skip(PlaybookSkipReason::CooldownActive { .. })
+        ));
+
+        // After cooldown with new SHA, attempt 2 succeeds and exhausts budget (max_retries=2).
+        match reloaded
+            .evaluate_and_persist(&store, &sample_event("sha-restart-2", 1_400, log.clone()))
+        {
+            PlaybookEvaluation::Trigger(spec) => {
+                assert_eq!(spec.attempt_number, 2);
+                assert_eq!(spec.remaining_retries, 0);
+            }
+            other => panic!("expected attempt 2 trigger, got {other:?}"),
+        }
+
+        // Third restart: budget exhaustion persists across another restart.
+        let mut third = CiPlaybookEngine::new(vec![sample_playbook()]);
+        assert_eq!(third.load_from_store(&store).unwrap(), 1);
+        assert!(matches!(
+            third.evaluate_and_persist(&store, &sample_event("sha-restart-3", 9_000, log)),
+            PlaybookEvaluation::Skip(PlaybookSkipReason::RetryBudgetExhausted {
+                attempts: 2,
+                max_retries: 2
+            })
         ));
     }
 }

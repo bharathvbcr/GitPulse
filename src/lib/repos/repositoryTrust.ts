@@ -17,7 +17,9 @@ import { announceTrustGranted } from "./trustExtension";
 //
 // "folder" reaches what "repository" does, by way of a trusted folder the
 // repository's Git directory sits in.
-export type TrustScope = "none" | "inert" | "checkout" | "repository" | "folder";
+//
+// "auto_fix" adds explicit autonomous CI auto-fix lane dispatch authority.
+export type TrustScope = "none" | "inert" | "checkout" | "repository" | "folder" | "auto_fix";
 
 export interface TrustPreview {
   path: string;
@@ -61,7 +63,17 @@ export function isAdmitted(preview: TrustPreview): boolean {
  * an agent or a terminal started in it needs. Never true of "inert".
  */
 export function isFullyTrusted(preview: TrustPreview): boolean {
-  return preview.scope === "checkout" || preview.scope === "repository" || preview.scope === "folder";
+  return (
+    preview.scope === "checkout" ||
+    preview.scope === "repository" ||
+    preview.scope === "folder" ||
+    preview.scope === "auto_fix"
+  );
+}
+
+/** Whether autonomous CI auto-fix lanes are explicitly authorized on this repository. */
+export function allowsAutoFix(preview: TrustPreview): boolean {
+  return preview.scope === "auto_fix";
 }
 
 /**

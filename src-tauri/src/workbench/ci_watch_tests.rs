@@ -45,6 +45,8 @@ fn listing(runs: Vec<WorkflowRunInfo>) -> GitHubRunsReport {
         available: true,
         checked: true,
         cli_present: true,
+        host: "github.com".into(),
+        forge: Some(ForgeKind::GitHub),
         owner: "acme".into(),
         repo: "app".into(),
         runs,
@@ -59,6 +61,8 @@ fn unreadable(why: &str) -> GitHubRunsReport {
         available: false,
         checked: false,
         cli_present: false,
+        host: "github.com".into(),
+        forge: Some(ForgeKind::GitHub),
         owner: "acme".into(),
         repo: "app".into(),
         runs: Vec::new(),
@@ -68,13 +72,16 @@ fn unreadable(why: &str) -> GitHubRunsReport {
     }
 }
 
-/// GitHub as the watcher sees it: a script of listings, the shared baseline
+/// GitHub/forge as the supervisor sees it: a script of listings, the shared baseline
 /// the real loader would fold each into, and a clock the test moves.
 struct Fake {
     trusted: RefCell<Result<bool, String>>,
+    auto_fix_trusted: RefCell<Result<bool, String>>,
     /// What git says the checkout's remote is, and how often it was asked.
     remote: RefCell<Result<Option<String>, String>>,
     remote_asked: Cell<usize>,
+    policy: RefCell<RepoCiPolicy>,
+    failure_log: RefCell<Result<String, String>>,
     script: RefCell<VecDeque<GitHubRunsReport>>,
     last: RefCell<Option<GitHubRunsReport>>,
     observer: RefCell<Observer>,
@@ -84,6 +91,7 @@ struct Fake {
     wakes: Cell<usize>,
     clock: Cell<Duration>,
     epoch: Instant,
+    unix_offset_secs: Cell<i64>,
     cancelled: Cell<bool>,
 }
 
@@ -91,8 +99,11 @@ impl Fake {
     fn new() -> Self {
         Self {
             trusted: RefCell::new(Ok(true)),
-            remote: RefCell::new(Ok(Some(outcome::repository_key("acme", "app")))),
+            auto_fix_trusted: RefCell::new(Ok(false)),
+            remote: RefCell::new(Ok(Some(outcome::repository_key("github.com", "acme/app")))),
             remote_asked: Cell::new(0),
+            policy: RefCell::new(RepoCiPolicy::default()),
+            failure_log: RefCell::new(Ok(String::new())),
             script: RefCell::new(VecDeque::new()),
             last: RefCell::new(None),
             observer: RefCell::new(Observer::default()),
@@ -101,6 +112,7 @@ impl Fake {
             wakes: Cell::new(0),
             clock: Cell::new(Duration::ZERO),
             epoch: Instant::now(),
+            unix_offset_secs: Cell::new(0),
             cancelled: Cell::new(false),
         }
     }
@@ -110,11 +122,18 @@ impl Fake {
     fn advance(&self, by: Duration) {
         self.clock.set(self.clock.get() + by);
     }
+    fn advance_unix(&self, secs: i64) {
+        self.unix_offset_secs
+            .set(self.unix_offset_secs.get() + secs);
+    }
 }
 
 impl Backend for Fake {
     fn trusted(&self, _: &str) -> Result<bool, String> {
         self.trusted.borrow().clone()
+    }
+    fn auto_fix_trusted(&self, _: &str) -> Result<bool, String> {
+        self.auto_fix_trusted.borrow().clone()
     }
     fn remote(&self, _: &str) -> Result<Option<String>, String> {
         self.remote_asked.set(self.remote_asked.get() + 1);
@@ -127,15 +146,19 @@ impl Backend for Fake {
             None => self.last.borrow().clone().expect("a listing was scripted"),
         };
         if report.checked {
-            self.observer.borrow_mut().observe(
-                &outcome::repository_key(&report.owner, &report.repo),
-                &report.runs,
-                report.truncated,
-                self.now(),
-            );
+            let key = outcome::report_repository_key(&report);
+            self.observer
+                .borrow_mut()
+                .observe(&key, &report.runs, report.truncated, self.now());
         }
         *self.last.borrow_mut() = Some(report.clone());
         report
+    }
+    fn failure_log(&self, _: &ForgeRepoRef, _: u64) -> Result<String, String> {
+        self.failure_log.borrow().clone()
+    }
+    fn policy(&self, _: &str, _: Option<&str>) -> RepoCiPolicy {
+        self.policy.borrow().clone()
     }
     fn take_finished(&self, max: usize) -> Vec<Finished> {
         let mut all = self.observer.borrow_mut().take_pending(max);
@@ -152,7 +175,7 @@ impl Backend for Fake {
         self.epoch + self.clock.get()
     }
     fn unix_now(&self) -> i64 {
-        intake::now_millis() / 1000
+        intake::now_millis() / 1000 + self.unix_offset_secs.get()
     }
     fn cancelled(&self) -> bool {
         self.cancelled.get()
@@ -513,7 +536,7 @@ fn a_repoll_that_hands_the_same_finish_again_records_and_logs_nothing_more() {
     // The panel's poll and this one both saw the finish; the second delivery
     // reaches the store with a new request id and is a repeat.
     fake.replay.borrow_mut().push(Finished {
-        repository: "acme/app".into(),
+        repository: outcome::repository_key("github.com", "acme/app"),
         run: ended(77, "failure"),
     });
     let repeat = sweep(&mut watcher, &world, &fake);
@@ -589,7 +612,7 @@ fn the_panel_still_hears_of_a_red_finish_the_watcher_saw_first() {
     let _repo = world.attempt("a", Some(BRANCH));
     let fake = Fake::new();
     let mut watcher = Watcher::default();
-    let key = outcome::repository_key("acme", "app");
+    let key = outcome::repository_key("github.com", "acme/app");
     let panel = |runs: Vec<WorkflowRunInfo>, fake: &Fake| {
         fake.observer
             .borrow_mut()
@@ -653,7 +676,7 @@ fn a_repository_with_no_github_remote_is_its_own_state_and_is_looked_up_rarely()
     );
 
     // The remote appears: it is found at the next look and the repository is asked.
-    *fake.remote.borrow_mut() = Ok(Some(outcome::repository_key("acme", "app")));
+    *fake.remote.borrow_mut() = Ok(Some(outcome::repository_key("github.com", "acme/app")));
     fake.say(listing(vec![moving(1)]));
     fake.advance(IDLE_POLL + Duration::from_secs(1));
     assert_eq!(watcher.sweep(&world.store, &fake).polled, 1);
@@ -1128,4 +1151,275 @@ fn an_enabled_watcher_still_sweeps() {
     assert!(watcher
         .sweep_if_enabled(true, &world.store, &fake)
         .is_some());
+}
+
+// --- unified multi-forge, policies, events, and autonomous dispatch ---------
+
+fn sample_playbook(max_retries: u32, cooldown_secs: u64) -> CiAutoFixPlaybook {
+    CiAutoFixPlaybook {
+        id: "rust-ci-fix".into(),
+        name: "Rust CI Fix".into(),
+        enabled: true,
+        workflow_pattern: "CI".into(),
+        check_pattern: "*".into(),
+        branch_prefix: String::new(),
+        launcher: "claude".into(),
+        instruction_template: "Inspect the failing CI log and fix the root cause.".into(),
+        max_retries,
+        cooldown_secs,
+        labels: vec!["ci-autofix".into()],
+    }
+}
+
+#[test]
+fn gitlab_and_bitbucket_pipelines_record_host_qualified_keys_and_forge_sources() {
+    for (host, forge, expected_source, run_url) in [
+        (
+            "gitlab.com",
+            ForgeKind::GitLab,
+            "gitlab",
+            "https://gitlab.com/acme/app/-/pipelines/88",
+        ),
+        (
+            "bitbucket.org",
+            ForgeKind::Bitbucket,
+            "bitbucket",
+            "https://bitbucket.org/acme/app/pipelines/results/88",
+        ),
+    ] {
+        let world = world();
+        let _repo = world.attempt("a", Some(BRANCH));
+        let fake = Fake::new();
+        *fake.remote.borrow_mut() = Ok(Some(outcome::repository_key(host, "acme/app")));
+
+        let mut in_flight = moving(88);
+        in_flight.url = run_url.into();
+        let mut failed = ended(88, "failure");
+        failed.url = run_url.into();
+
+        let make_report = |runs| GitHubRunsReport {
+            available: true,
+            checked: true,
+            cli_present: true,
+            host: host.into(),
+            forge: Some(forge),
+            owner: "acme".into(),
+            repo: "app".into(),
+            runs,
+            truncated: false,
+            error: None,
+            went_red: Vec::new(),
+        };
+
+        let mut supervisor = CiSupervisor::default();
+        fake.say(make_report(vec![in_flight]));
+        sweep(&mut supervisor, &world, &fake);
+        fake.say(make_report(vec![failed]));
+        let report = sweep(&mut supervisor, &world, &fake);
+        assert_eq!(report.recorded, 1, "{host}: {report:?}");
+
+        let inbox = world.inbox();
+        assert_eq!(inbox.len(), 1);
+        assert_eq!(inbox[0]["kind"], "run_ci_failed");
+        assert_eq!(inbox[0]["signal"]["source"], expected_source);
+        assert!(world.logs("a").contains(forge.label()));
+    }
+}
+
+#[test]
+fn per_repo_policy_watches_configured_branches_and_excludes_excluded_globs() {
+    let world = world();
+    let _release = world.attempt("rel", Some("release/v2"));
+    let _legacy = world.attempt("old", Some("release/legacy-1"));
+    let fake = Fake::new();
+    *fake.policy.borrow_mut() = RepoCiPolicy {
+        enabled: true,
+        watched_branches: vec!["gitpulse/*".into(), "release/*".into()],
+        excluded_branches: vec!["release/legacy-*".into()],
+        branch_rules: Vec::new(),
+        polling_priority: CiPollingPriority::High,
+        playbook_mode: CiPlaybookMode::Passive,
+        playbooks: Vec::new(),
+    };
+
+    let mut supervisor = CiSupervisor::default();
+    fake.say(listing(vec![ci_run(50, "in_progress", "", "release/v2")]));
+    let first = sweep(&mut supervisor, &world, &fake);
+    assert_eq!(first.polled, 1, "only release/v2 repo should be watched");
+    assert_eq!(supervisor.repos.len(), 1);
+
+    fake.say(listing(vec![ci_run(
+        50,
+        "completed",
+        "failure",
+        "release/v2",
+    )]));
+    let second = sweep(&mut supervisor, &world, &fake);
+    assert_eq!(second.recorded, 1);
+    assert_eq!(world.inbox()[0]["task_id"], "task-rel");
+    assert_eq!(world.inbox()[0]["signal"]["branch"], "release/v2");
+}
+
+#[test]
+fn push_event_wakes_and_accelerates_polling_to_sub_minute_interval() {
+    let world = world();
+    let repo = world.attempt("a", Some(BRANCH));
+    let fake = Fake::new();
+    let mut supervisor = CiSupervisor::default();
+
+    fake.say(listing(vec![ended(1, "success")]));
+    assert_eq!(supervisor.sweep(&world.store, &fake).polled, 1);
+    // Idle repo is not due after 15 seconds.
+    fake.advance(Duration::from_secs(15));
+    assert_eq!(supervisor.sweep(&world.store, &fake).polled, 0);
+
+    // Push event makes the repo immediately due and activates PUSH_BURST_POLL (10s).
+    let push_event = CiEvent::Push {
+        repo_path: repo.path().to_str().unwrap().to_owned(),
+        branch: Some(BRANCH.into()),
+        remote: Some("origin".into()),
+    };
+    supervisor.ingest_events(&[push_event], Some(&world.store), &fake);
+    fake.say(listing(vec![moving(2)]));
+    assert_eq!(supervisor.sweep(&world.store, &fake).polled, 1);
+
+    // Under push-burst, it is due again after PUSH_BURST_POLL (10s), well below ACTIVE_POLL (30s).
+    fake.advance(PUSH_BURST_POLL);
+    fake.say(listing(vec![ended(2, "success")]));
+    let burst_poll = supervisor.sweep(&world.store, &fake);
+    assert_eq!(burst_poll.polled, 1);
+    assert_eq!(burst_poll.recorded, 1);
+}
+
+#[test]
+fn autonomous_dispatch_requires_trust_scope_autofix_and_falls_back_when_untrusted() {
+    let world = world();
+    let _repo = world.attempt("a", Some(BRANCH));
+    let fake = Fake::new();
+    // Autonomous mode enabled in policy, but TrustScope::AutoFix is NOT granted.
+    *fake.auto_fix_trusted.borrow_mut() = Ok(false);
+    *fake.policy.borrow_mut() = RepoCiPolicy {
+        enabled: true,
+        watched_branches: vec!["gitpulse/*".into()],
+        excluded_branches: Vec::new(),
+        branch_rules: Vec::new(),
+        polling_priority: CiPollingPriority::Normal,
+        playbook_mode: CiPlaybookMode::Autonomous,
+        playbooks: vec![sample_playbook(2, 60)],
+    };
+
+    let mut supervisor = CiSupervisor::default();
+    fake.say(listing(vec![moving(101)]));
+    sweep(&mut supervisor, &world, &fake);
+    fake.say(listing(vec![ended(101, "failure")]));
+    let report = sweep(&mut supervisor, &world, &fake);
+    assert_eq!(report.recorded, 1);
+    assert_eq!(report.autofix_dispatched, 0);
+    assert_eq!(report.autofix_skipped, 1);
+
+    // Verify no retry budget was persisted in SQLite and no fix task was created.
+    assert!(world.store.load_ci_playbook_retries().unwrap().is_empty());
+    let inbox = world.inbox();
+    assert!(
+        inbox.iter().any(|n| n["kind"] == "run_ci_autofix_skipped"
+            && n["signal"]["conclusion"] == "untrusted_autofix"),
+        "expected untrusted_autofix skip notice in {inbox:?}"
+    );
+    assert!(world.logs("a").contains("TrustScope::AutoFix"));
+}
+
+#[test]
+fn autonomous_dispatch_creates_fix_lane_persists_retries_across_restarts_and_halts_on_budget() {
+    let world = world();
+    let _repo = world.attempt("a", Some(BRANCH));
+    let fake = Fake::new();
+    *fake.auto_fix_trusted.borrow_mut() = Ok(true);
+    *fake.failure_log.borrow_mut() = Ok("error[E0425]: cannot find value `x`\n".into());
+    *fake.policy.borrow_mut() = RepoCiPolicy {
+        enabled: true,
+        watched_branches: vec!["gitpulse/*".into()],
+        excluded_branches: Vec::new(),
+        branch_rules: Vec::new(),
+        polling_priority: CiPollingPriority::Normal,
+        playbook_mode: CiPlaybookMode::Autonomous,
+        playbooks: vec![sample_playbook(2, 10)],
+    };
+
+    // 1. First failure triggers autonomous fix lane dispatch & persists retry count = 1.
+    let mut supervisor = CiSupervisor::default();
+    fake.say(listing(vec![moving(201)]));
+    sweep(&mut supervisor, &world, &fake);
+    let mut fail_1 = ended(201, "failure");
+    fail_1.head_sha = sha('1');
+    fake.say(listing(vec![fail_1]));
+    let r1 = sweep(&mut supervisor, &world, &fake);
+    assert_eq!(r1.recorded, 1);
+    assert_eq!(r1.autofix_dispatched, 1);
+
+    let persisted = world.store.load_ci_playbook_retries().unwrap();
+    assert_eq!(persisted.len(), 1);
+    assert_eq!(persisted[0].attempts, 1);
+    assert_eq!(
+        persisted[0].last_head_sha.as_deref(),
+        Some(sha('1').as_str())
+    );
+
+    let inbox = world.inbox();
+    assert!(
+        inbox
+            .iter()
+            .any(|n| n["kind"] == "run_ci_autofix_dispatched"),
+        "expected dispatched notice in {inbox:?}"
+    );
+    assert!(world.logs("a").contains("CI auto-fix dispatched"));
+
+    // 2. Simulate restart: fresh CiSupervisor against the SAME SQLite store.
+    //    Duplicate head_sha must be skipped without consuming budget.
+    let mut restarted = CiSupervisor::default();
+    fake.advance_unix(15);
+    fake.say(listing(vec![moving(202)]));
+    sweep(&mut restarted, &world, &fake);
+    let mut fail_dup = ended(202, "failure");
+    fail_dup.head_sha = sha('1');
+    fake.say(listing(vec![fail_dup]));
+    let r2 = sweep(&mut restarted, &world, &fake);
+    assert_eq!(r2.autofix_dispatched, 0);
+    assert_eq!(r2.autofix_skipped, 1);
+    assert_eq!(
+        world.store.load_ci_playbook_retries().unwrap()[0].attempts,
+        1
+    );
+
+    // 3. New head_sha after cooldown dispatches attempt 2 (max_retries = 2).
+    fake.advance_unix(15);
+    fake.say(listing(vec![moving(203)]));
+    sweep(&mut restarted, &world, &fake);
+    let mut fail_2 = ended(203, "failure");
+    fail_2.head_sha = sha('2');
+    fake.say(listing(vec![fail_2]));
+    let r3 = sweep(&mut restarted, &world, &fake);
+    assert_eq!(r3.autofix_dispatched, 1);
+    assert_eq!(
+        world.store.load_ci_playbook_retries().unwrap()[0].attempts,
+        2
+    );
+
+    // 4. Third failure with new head_sha halts with RetryBudgetExhausted.
+    fake.advance_unix(15);
+    fake.say(listing(vec![moving(204)]));
+    sweep(&mut restarted, &world, &fake);
+    let mut fail_3 = ended(204, "failure");
+    fail_3.head_sha = sha('3');
+    fake.say(listing(vec![fail_3]));
+    let r4 = sweep(&mut restarted, &world, &fake);
+    assert_eq!(r4.autofix_dispatched, 0);
+    assert_eq!(r4.autofix_exhausted, 1);
+
+    let final_inbox = world.inbox();
+    assert!(
+        final_inbox
+            .iter()
+            .any(|n| n["kind"] == "run_ci_autofix_exhausted"),
+        "expected exhausted notice in {final_inbox:?}"
+    );
 }

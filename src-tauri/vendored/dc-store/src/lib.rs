@@ -1367,6 +1367,100 @@ impl Store {
     pub fn connection(&self) -> &Connection {
         &self.conn
     }
+
+    /// Loads all persisted CI playbook retry records for crash/restart recovery.
+    pub fn load_ci_playbook_retries(&self) -> Result<Vec<CiPlaybookRetryRow>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT history_key, repo_key, branch, playbook_id, check_name,
+                    attempts, last_triggered_at_secs, last_head_sha, last_run_id, updated_at
+             FROM ci_playbook_retries
+             ORDER BY history_key ASC",
+        )?;
+        let rows = stmt
+            .query_map([], |row| {
+                let attempts: i64 = row.get(5)?;
+                let last_triggered_at_secs: Option<i64> = row.get(6)?;
+                let last_run_id: Option<i64> = row.get(8)?;
+                Ok(CiPlaybookRetryRow {
+                    history_key: row.get(0)?,
+                    repo_key: row.get(1)?,
+                    branch: row.get(2)?,
+                    playbook_id: row.get(3)?,
+                    check_name: row.get(4)?,
+                    attempts: u32::try_from(attempts.max(0)).unwrap_or(u32::MAX),
+                    last_triggered_at_secs: last_triggered_at_secs
+                        .and_then(|v| u64::try_from(v).ok()),
+                    last_head_sha: row.get(7)?,
+                    last_run_id: last_run_id.and_then(|v| u64::try_from(v).ok()),
+                    updated_at: row.get(9)?,
+                })
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        Ok(rows)
+    }
+
+    /// Persists or updates one CI playbook retry record atomically.
+    pub fn upsert_ci_playbook_retry(&self, row: &CiPlaybookRetryRow) -> Result<()> {
+        let last_triggered = row
+            .last_triggered_at_secs
+            .map(|v| i64::try_from(v).unwrap_or(i64::MAX));
+        let last_run = row
+            .last_run_id
+            .map(|v| i64::try_from(v).unwrap_or(i64::MAX));
+        self.conn.execute(
+            "INSERT INTO ci_playbook_retries (
+                 history_key, repo_key, branch, playbook_id, check_name,
+                 attempts, last_triggered_at_secs, last_head_sha, last_run_id, updated_at
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)
+             ON CONFLICT(history_key) DO UPDATE SET
+                 repo_key = excluded.repo_key,
+                 branch = excluded.branch,
+                 playbook_id = excluded.playbook_id,
+                 check_name = excluded.check_name,
+                 attempts = excluded.attempts,
+                 last_triggered_at_secs = excluded.last_triggered_at_secs,
+                 last_head_sha = excluded.last_head_sha,
+                 last_run_id = excluded.last_run_id,
+                 updated_at = excluded.updated_at",
+            params![
+                row.history_key,
+                row.repo_key,
+                row.branch,
+                row.playbook_id,
+                row.check_name,
+                i64::from(row.attempts),
+                last_triggered,
+                row.last_head_sha,
+                last_run,
+                row.updated_at,
+            ],
+        )?;
+        Ok(())
+    }
+
+    /// Deletes a persisted CI playbook retry record by `history_key`.
+    pub fn delete_ci_playbook_retry(&self, history_key: &str) -> Result<bool> {
+        let affected = self.conn.execute(
+            "DELETE FROM ci_playbook_retries WHERE history_key = ?1",
+            [history_key],
+        )?;
+        Ok(affected > 0)
+    }
+}
+
+/// Persistent SQLite row for a CI auto-fix playbook retry budget entry.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CiPlaybookRetryRow {
+    pub history_key: String,
+    pub repo_key: String,
+    pub branch: String,
+    pub playbook_id: String,
+    pub check_name: String,
+    pub attempts: u32,
+    pub last_triggered_at_secs: Option<u64>,
+    pub last_head_sha: Option<String>,
+    pub last_run_id: Option<u64>,
+    pub updated_at: i64,
 }
 
 fn row_to_lease(row: &rusqlite::Row<'_>) -> rusqlite::Result<Lease> {

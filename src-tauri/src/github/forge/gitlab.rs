@@ -127,6 +127,19 @@ impl ForgeProvider for GitLabProvider {
         }
         parse_gitlab_note(&resp.body)
     }
+
+    fn fetch_failure_log(&self, repo: &ForgeRepoRef, run_id: u64) -> Result<String, CommandError> {
+        let jobs_body = self.get_json(
+            repo,
+            &format!("pipelines/{run_id}/jobs?scope[]=failed&per_page=10"),
+        )?;
+        let jobs = parse_gitlab_failed_jobs(&jobs_body)?;
+        let Some(job) = jobs.first() else {
+            return Ok(String::new());
+        };
+        let trace_body = self.get_json(repo, &format!("jobs/{}/trace", job.id))?;
+        Ok(super::clamp_failure_log_bytes(&trace_body))
+    }
 }
 
 #[derive(Debug, Deserialize)]
@@ -201,6 +214,16 @@ struct GitLabNoteRaw {
     id: u64,
     #[serde(default)]
     body: String,
+}
+
+#[derive(Debug, Deserialize)]
+struct GitLabJobRaw {
+    id: u64,
+}
+
+fn parse_gitlab_failed_jobs(bytes: &[u8]) -> Result<Vec<GitLabJobRaw>, CommandError> {
+    serde_json::from_slice(bytes)
+        .map_err(|e| CommandError::from(format!("Invalid GitLab failed jobs JSON: {e}")))
 }
 
 pub fn parse_gitlab_mrs(bytes: &[u8]) -> Result<Vec<ForgePullRequest>, CommandError> {

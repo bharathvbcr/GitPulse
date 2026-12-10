@@ -343,6 +343,8 @@ fn went_red_reports_only_failures_and_nothing_for_an_unchecked_report() {
         available: checked,
         checked,
         cli_present: true,
+        host: "github.com".into(),
+        forge: Some(crate::github::forge::ForgeKind::GitHub),
         owner: "acme".into(),
         repo: "went-red-fixture".into(),
         runs,
@@ -375,6 +377,8 @@ fn repo_report(repo: &str, runs: Vec<WorkflowRunInfo>) -> GitHubRunsReport {
         available: true,
         checked: true,
         cli_present: true,
+        host: "github.com".into(),
+        forge: Some(crate::github::forge::ForgeKind::GitHub),
         owner: "acme".into(),
         repo: repo.into(),
         runs,
@@ -384,17 +388,30 @@ fn repo_report(repo: &str, runs: Vec<WorkflowRunInfo>) -> GitHubRunsReport {
     }
 }
 
+#[test]
+fn host_qualified_repository_keys_distinguish_same_slug_across_forges() {
+    let gh = repository_key("github.com", "acme/app");
+    let gl = repository_key("gitlab.com", "acme/app");
+    let bb = repository_key("bitbucket.org", "acme/app");
+    assert_eq!(gh, "github.com/acme/app");
+    assert_eq!(gl, "gitlab.com/acme/app");
+    assert_eq!(bb, "bitbucket.org/acme/app");
+    assert_ne!(gh, gl);
+    assert_ne!(gl, bb);
+    assert_eq!(repository_key("", "acme/app"), "github.com/acme/app");
+}
+
 /// The watcher's 30 s poll and the panel's live poll race. Whoever crosses
 /// in-flight to failed first used to consume the finish, so the panel never
 /// raised the banner for a failure the watcher saw first.
 #[test]
 fn a_red_finish_the_watcher_saw_first_is_still_the_panels_news_exactly_once() {
     let t0 = Instant::now();
-    let key = "acme/panel-after-watcher";
+    let key = repository_key("github.com", "acme/panel-after-watcher");
     assert!(went_red(&repo_report("panel-after-watcher", vec![moving(1)]), t0).is_empty());
     with_observer(|observer| {
-        observer.observe(key, &[moving(1)], false, later(t0, 1));
-        observer.observe(key, &[ended(1, "failure")], false, later(t0, 2));
+        observer.observe(&key, &[moving(1)], false, later(t0, 1));
+        observer.observe(&key, &[ended(1, "failure")], false, later(t0, 2));
     });
     let red = went_red(
         &repo_report("panel-after-watcher", vec![ended(1, "failure")]),

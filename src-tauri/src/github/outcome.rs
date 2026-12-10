@@ -374,9 +374,28 @@ pub fn with_observer<T>(body: impl FnOnce(&mut Observer) -> T) -> T {
     body(&mut guard)
 }
 
-/// The key a repository's baseline is held under.
-pub fn repository_key(owner: &str, repo: &str) -> String {
-    format!("{owner}/{repo}")
+/// The host-qualified key a repository's baseline is held under (`{host}/{full_path}`).
+pub fn repository_key(host: &str, full_path: &str) -> String {
+    let normalized_host = host.trim().to_ascii_lowercase();
+    let host = if normalized_host.is_empty() {
+        "github.com"
+    } else {
+        normalized_host.as_str()
+    };
+    let path = full_path.trim().trim_matches('/');
+    format!("{host}/{path}")
+}
+
+/// Computes the host-qualified repository key for a [`GitHubRunsReport`].
+pub fn report_repository_key(report: &GitHubRunsReport) -> String {
+    let full_path = if report.owner.is_empty() {
+        report.repo.clone()
+    } else if report.repo.is_empty() {
+        report.owner.clone()
+    } else {
+        format!("{}/{}", report.owner, report.repo)
+    };
+    repository_key(&report.host, &full_path)
 }
 
 /// The panel's look at a successful report: fold it into the process-wide
@@ -391,7 +410,7 @@ pub fn went_red(report: &GitHubRunsReport, requested_at: Instant) -> Vec<Workflo
     if !report.checked {
         return Vec::new();
     }
-    let key = repository_key(&report.owner, &report.repo);
+    let key = report_repository_key(report);
     with_observer(|observer| {
         observer.panel_look(&key, &report.runs, report.truncated, requested_at)
     })
@@ -404,7 +423,7 @@ pub fn observe_report(report: &GitHubRunsReport, requested_at: Instant) {
     if !report.checked {
         return;
     }
-    let key = repository_key(&report.owner, &report.repo);
+    let key = report_repository_key(report);
     with_observer(|observer| {
         observer.observe(&key, &report.runs, report.truncated, requested_at);
     });

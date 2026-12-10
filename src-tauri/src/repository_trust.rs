@@ -74,6 +74,7 @@ pub(crate) use inert::{url_shape, UrlShape};
 mod admission_tests;
 
 pub const REQUIRED: &str = "REPOSITORY_TRUST_REQUIRED";
+pub const AUTO_FIX_REQUIRED: &str = "REPOSITORY_AUTO_FIX_TRUST_REQUIRED";
 /// The Worktrees-panel control this refusal points at, spelled exactly as the
 /// button is labelled.
 ///
@@ -201,6 +202,10 @@ impl Identity {
 /// by every working tree. `approved` is not a second condition — it records
 /// which checkout the human was looking at, and keeps that exact checkout
 /// covered even in a layout the repository cannot vouch for.
+fn is_false(v: &bool) -> bool {
+    !*v
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 struct Grant {
     version: u32,
@@ -219,6 +224,11 @@ struct Grant {
     /// for a person reading `--list`, never an input to whether a grant admits.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     granted_at: Option<u64>,
+    /// Whether the user explicitly opted into autonomous CI auto-fix lane
+    /// dispatch on this repository. Defaults to `false` so standard trust
+    /// grants and trusted folders never silently launch autonomous fix lanes.
+    #[serde(default, skip_serializing_if = "is_false")]
+    auto_fix: bool,
 }
 
 const GRANT_VERSION: u32 = 2;
@@ -301,15 +311,28 @@ pub enum TrustScope {
     /// The same reach as `Repository`, by way of a trusted folder the
     /// repository's Git directory sits in (`folder`).
     Folder,
+    /// Explicit elevated approval covering the repository, every working tree
+    /// it vouches for, and autonomous CI auto-fix lane dispatch.
+    AutoFix,
 }
 
 impl TrustScope {
     /// Whether this reaches code the repository names: its scripts, its tools,
     /// its hooks, an agent or a terminal started inside it. Only a person's
     /// approval does ([`Checkout`](Self::Checkout), [`Repository`](Self::Repository),
-    /// [`Folder`](Self::Folder)); [`Inert`](Self::Inert) never does.
+    /// [`Folder`](Self::Folder), [`AutoFix`](Self::AutoFix));
+    /// [`Inert`](Self::Inert) never does.
     pub fn runs_code(self) -> bool {
-        matches!(self, Self::Checkout | Self::Repository | Self::Folder)
+        matches!(
+            self,
+            Self::Checkout | Self::Repository | Self::Folder | Self::AutoFix
+        )
+    }
+
+    /// Whether the user explicitly granted autonomous CI auto-fix lane dispatch
+    /// on this repository. Standard repository and folder trust never imply this.
+    pub fn allows_auto_fix(self) -> bool {
+        matches!(self, Self::AutoFix)
     }
 
     /// Whether Git and the read tools may run here: anything but
@@ -831,7 +854,11 @@ fn read_grant(root: &Path, current: &Identity) -> Result<TrustScope, CommandErro
     if let Some(grant) = stored_first::<Grant>(&repository_records(root, &current.common_dir.path))?
     {
         if covers(&grant, current) {
-            return Ok(TrustScope::Repository);
+            return Ok(if grant.auto_fix {
+                TrustScope::AutoFix
+            } else {
+                TrustScope::Repository
+            });
         }
         warn_grant_mismatch(&grant, current);
     }
@@ -882,8 +909,12 @@ fn resolve(current: &Identity) -> Result<Resolution, CommandError> {
         always_ask: false,
         not_inert: None,
     };
-    if session.is_some_and(|grant| covers(&grant, current)) {
-        return Ok(done(TrustScope::Repository));
+    if let Some(grant) = session.filter(|grant| covers(grant, current)) {
+        return Ok(done(if grant.auto_fix {
+            TrustScope::AutoFix
+        } else {
+            TrustScope::Repository
+        }));
     }
     resolve_in(
         &persistent_root()?,
@@ -1918,7 +1949,70 @@ fn publish_locked<T: Serialize>(root: &Path, path: &Path, current: &T) -> Result
 /// session grant is useful to callers with an in-process approval UI and tests;
 /// it uses the same identity checks and never grants another process authority.
 pub fn grant(repo_path: &str, expected_identity: &str, remember: bool) -> Result<(), CommandError> {
-    grant_as(repo_path, expected_identity, remember, GrantSource::Desktop)
+    grant_with_options(
+        repo_path,
+        expected_identity,
+        remember,
+        GrantSource::Desktop,
+        false,
+    )
+}
+
+/// Grants elevated autonomous CI auto-fix trust for a repository after explicit user opt-in.
+pub fn grant_auto_fix(
+    repo_path: &str,
+    expected_identity: &str,
+    remember: bool,
+) -> Result<(), CommandError> {
+    grant_with_options(
+        repo_path,
+        expected_identity,
+        remember,
+        GrantSource::Desktop,
+        true,
+    )
+}
+
+/// Grants elevated autonomous CI auto-fix trust after an explicit OS confirmation dialog.
+pub fn grant_auto_fix_confirmed(
+    repo_path: &str,
+    expected_identity: &str,
+    confirm: &dyn Fn(&str, &str) -> bool,
+) -> Result<(), CommandError> {
+    let preview = inspect(repo_path)?;
+    let message = format!(
+        "Enable autonomous CI auto-fix lanes for the repository at:\n\n{}\n\n\
+         When CI fails on a matching branch, Waylode will automatically launch coding agent \
+         fix lanes within configured retry and cooldown limits. Only continue if you trust \
+         this repository and its CI workflows.",
+        preview.path
+    );
+    if !confirm("Enable autonomous CI auto-fix?", &message) {
+        return Err("Autonomous CI auto-fix was not enabled: confirmation declined".into());
+    }
+    grant_with_options(
+        repo_path,
+        expected_identity,
+        true,
+        GrantSource::Desktop,
+        true,
+    )
+}
+
+/// Requires explicit autonomous CI auto-fix trust (`TrustScope::AutoFix`) on `repo`.
+pub fn require_auto_fix(repo: &Path) -> Result<(), CommandError> {
+    let path = repo
+        .to_str()
+        .ok_or_else(|| CommandError::from("Repository path is not valid UTF-8"))?;
+    let preview = inspect(path)?;
+    if preview.scope.allows_auto_fix() {
+        Ok(())
+    } else {
+        Err(CommandError::from(format!(
+            "{AUTO_FIX_REQUIRED}: Repository at '{}' does not have autonomous CI auto-fix trust (current scope: {:?})",
+            preview.path, preview.scope
+        )))
+    }
 }
 
 /// [`grant`], recording which surface took the decision. `grant` is the
@@ -1928,6 +2022,16 @@ fn grant_as(
     expected_identity: &str,
     remember: bool,
     source: GrantSource,
+) -> Result<(), CommandError> {
+    grant_with_options(repo_path, expected_identity, remember, source, false)
+}
+
+fn grant_with_options(
+    repo_path: &str,
+    expected_identity: &str,
+    remember: bool,
+    source: GrantSource,
+    auto_fix: bool,
 ) -> Result<(), CommandError> {
     if expected_identity.len() as u64 > MAX_RECORD {
         return Err("Repository identity is too large".into());
@@ -1945,6 +2049,7 @@ fn grant_as(
         approved: current.checkout,
         granted_by: Some(source),
         granted_at: Some(now_secs()),
+        auto_fix,
     };
     let (source_label, repository_path) = (source.as_str(), granted.repository.path.clone());
     let result = if remember {
@@ -2925,6 +3030,7 @@ mod tests {
             approved: repository,
             granted_by: None,
             granted_at: None,
+            auto_fix: false,
         }
     }
 
@@ -3548,6 +3654,7 @@ mod tests {
             approved: current.checkout.clone(),
             granted_by: None,
             granted_at: None,
+            auto_fix: false,
         }
     }
 
@@ -5336,6 +5443,7 @@ mod tests {
             approved: id_a.checkout.clone(),
             granted_by: None,
             granted_at: None,
+            auto_fix: false,
         };
         fs::write(
             repository_record(&store, &id_a.common_dir.path),
@@ -5357,6 +5465,7 @@ mod tests {
             approved: id_replaced.checkout.clone(),
             granted_by: None,
             granted_at: None,
+            auto_fix: false,
         };
         fs::write(
             repository_record(&store, &id_replaced.common_dir.path),
@@ -5374,6 +5483,7 @@ mod tests {
             approved: id_bare.checkout.clone(),
             granted_by: None,
             granted_at: None,
+            auto_fix: false,
         };
         fs::write(
             repository_record(&store, &id_bare.common_dir.path),
@@ -5412,6 +5522,7 @@ mod tests {
             approved: current.checkout.clone(),
             granted_by: None,
             granted_at: None,
+            auto_fix: false,
         };
         fs::write(
             repository_record(&legacy, &current.common_dir.path),
@@ -5482,6 +5593,7 @@ mod tests {
             approved: id_desktop.checkout.clone(),
             granted_by: None,
             granted_at: None,
+            auto_fix: false,
         };
         fs::write(
             repository_record(&store, &id_desktop.common_dir.path),
@@ -5510,6 +5622,7 @@ mod tests {
             approved: id_downloads.checkout.clone(),
             granted_by: None,
             granted_at: None,
+            auto_fix: false,
         };
         fs::write(
             repository_record(&store, &id_downloads.common_dir.path),
@@ -5527,6 +5640,7 @@ mod tests {
             approved: id_code.checkout.clone(),
             granted_by: None,
             granted_at: None,
+            auto_fix: false,
         };
         fs::write(
             repository_record(&store, &id_code.common_dir.path),
@@ -5542,6 +5656,7 @@ mod tests {
             approved: id_missing.checkout.clone(),
             granted_by: None,
             granted_at: None,
+            auto_fix: false,
         };
         fs::write(
             repository_record(&store, &id_missing.common_dir.path),
@@ -5601,6 +5716,7 @@ mod tests {
                 approved: id_a.checkout.clone(),
                 granted_by: None,
                 granted_at: None,
+                auto_fix: false,
             },
         )
         .unwrap();
@@ -5612,6 +5728,7 @@ mod tests {
                 approved: id_b.checkout.clone(),
                 granted_by: None,
                 granted_at: None,
+                auto_fix: false,
             },
         )
         .unwrap();
@@ -5671,6 +5788,7 @@ mod tests {
                 approved: id_a.checkout.clone(),
                 granted_by: None,
                 granted_at: None,
+                auto_fix: false,
             },
         )
         .unwrap();
@@ -5687,6 +5805,7 @@ mod tests {
                 approved: id_b.checkout.clone(),
                 granted_by: None,
                 granted_at: None,
+                auto_fix: false,
             },
         )
         .unwrap();
@@ -5733,6 +5852,7 @@ mod tests {
                     approved: id.checkout.clone(),
                     granted_by: None,
                     granted_at: None,
+                    auto_fix: false,
                 },
             )
             .unwrap();
