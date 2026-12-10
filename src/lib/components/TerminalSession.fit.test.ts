@@ -113,6 +113,25 @@ describe("TerminalSession theme", () => {
     expect(theme.background).toBe("#141a29");
     expect(theme.foreground).toBe("#e9edf8");
     expect(theme.cursor).toBe("#809eff");
+    expect(theme.brightRed).not.toBe(theme.red);
+    expect(theme.brightGreen).not.toBe(theme.green);
+    expect(theme.brightYellow).not.toBe(theme.yellow);
+    expect(theme.brightBlue).not.toBe(theme.blue);
+    expect(theme.brightMagenta).not.toBe(theme.magenta);
+    expect(theme.brightCyan).not.toBe(theme.cyan);
+    expect(theme.brightWhite).not.toBe(theme.white);
+  });
+
+  it("wires live xterm display preference options without restarting sessions", () => {
+    expect(source).toContain("lineHeight: clampTerminalLineHeight(get(interfaceStore).terminalLineHeight)");
+    expect(source).toContain("minimumContrastRatio: clampTerminalMinimumContrastRatio(get(interfaceStore).terminalMinimumContrastRatio)");
+    expect(source).toContain("cursorStyle: get(interfaceStore).terminalCursorStyle");
+    expect(source).toContain("cursorBlink: get(interfaceStore).terminalCursorBlink");
+    expect(source).toContain("term.options.lineHeight = height");
+    expect(source).toContain("term.options.minimumContrastRatio = ratio");
+    expect(source).toContain("term.options.cursorStyle = style");
+    expect(source).toContain("term.options.cursorBlink = blink");
+    expect(source).toContain("void $interfaceStore.terminalAnsiPreset");
   });
 
   it("treats a theme with the same colours as unchanged", () => {

@@ -2,9 +2,13 @@ import { describe, expect, it } from "vitest";
 import {
   agentPromptKeymap,
   clampTerminalFontSize,
+  clampTerminalLineHeight,
+  clampTerminalMinimumContrastRatio,
   clampTerminalScrollback,
   commandJumpChord,
   hasRenderedBox,
+  isTerminalAnsiPreset,
+  isTerminalCursorStyle,
   macLineEditing,
   macOptionOptions,
   spawnGridSize,
@@ -12,6 +16,8 @@ import {
   terminalSearchSummary,
   terminalViewChord,
   TERMINAL_AGENT_SCROLLBACK_DEFAULT,
+  TERMINAL_CONTRAST_DEFAULT,
+  TERMINAL_LINE_HEIGHT_DEFAULT,
   TERMINAL_SCROLLBACK_DEFAULT,
 } from "./viewControls";
 import { initialState, openTab, terminalTabDestination } from "./tabs";
@@ -100,6 +106,32 @@ describe("terminal view controls", () => {
   it("bounds text size, including malformed and fractional requests", () => {
     expect([NaN, Infinity, -Infinity].map(clampTerminalFontSize)).toEqual([12, 12, 12]);
     expect([-10, 10, 12.6, 24, 1000].map(clampTerminalFontSize)).toEqual([10, 10, 13, 24, 24]);
+  });
+
+  it("clamps line height to 1.0..2.0 and minimum contrast ratio to 1..21", () => {
+    expect(clampTerminalLineHeight(0.5)).toBe(1);
+    expect(clampTerminalLineHeight(1.346)).toBe(1.35);
+    expect(clampTerminalLineHeight(3.5)).toBe(2);
+    for (const bad of [Number.NaN, Number.POSITIVE_INFINITY, "1.5", null, undefined]) {
+      expect(clampTerminalLineHeight(bad)).toBe(TERMINAL_LINE_HEIGHT_DEFAULT);
+    }
+
+    expect(clampTerminalMinimumContrastRatio(0)).toBe(1);
+    expect(clampTerminalMinimumContrastRatio(4.54)).toBe(4.5);
+    expect(clampTerminalMinimumContrastRatio(99)).toBe(21);
+    for (const bad of [Number.NaN, Number.NEGATIVE_INFINITY, "4.5", null, undefined]) {
+      expect(clampTerminalMinimumContrastRatio(bad)).toBe(TERMINAL_CONTRAST_DEFAULT);
+    }
+
+    expect(isTerminalCursorStyle("block")).toBe(true);
+    expect(isTerminalCursorStyle("bar")).toBe(true);
+    expect(isTerminalCursorStyle("underline")).toBe(true);
+    expect(isTerminalCursorStyle("beam")).toBe(false);
+
+    expect(isTerminalAnsiPreset("theme")).toBe(true);
+    expect(isTerminalAnsiPreset("high-contrast")).toBe(true);
+    expect(isTerminalAnsiPreset("classic")).toBe(true);
+    expect(isTerminalAnsiPreset("solarized")).toBe(false);
   });
 
   it("keeps scrollback within bounds and falls back for anything unreadable", () => {

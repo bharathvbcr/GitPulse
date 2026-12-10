@@ -81,6 +81,7 @@ export const SETTINGS_GROUPS: readonly SettingsGroup[] = [
 
   { section: "mods", label: "Installed mods & Safe Mode", settings: ["mods-manager"] },
   { section: "terminal", label: "Dock & new tab", settings: ["terminal-dock"] },
+  { section: "terminal", label: "Display & palette", settings: ["terminal-display"] },
   { section: "terminal", label: "Font & scrollback", settings: ["terminal-type"] },
   { section: "terminal", label: "Input & rendering", settings: ["terminal-input"] },
   { section: "profiles", label: "Workspace presets", settings: ["profiles-presets"] },

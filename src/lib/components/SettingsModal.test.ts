@@ -894,6 +894,7 @@ describe("SettingsModal group pills and rail tooltips", () => {
   it("splits Terminal and Profiles into a row per card, each still lazily loaded", () => {
     for (const [id, part] of [
       ["terminal-dock", "dock"],
+      ["terminal-display", "display"],
       ["terminal-type", "type"],
       ["terminal-input", "input"],
       ["profiles-presets", "presets"],
@@ -902,7 +903,7 @@ describe("SettingsModal group pills and rail tooltips", () => {
       const row = source.slice(source.indexOf(`data-setting="${id}"`));
       expect(row.slice(0, row.indexOf("</div>")), id).toContain(`props={{ part: "${part}" }}`);
     }
-    expect(SETTINGS_GROUPS.filter((group) => group.section === "terminal")).toHaveLength(3);
+    expect(SETTINGS_GROUPS.filter((group) => group.section === "terminal")).toHaveLength(4);
     expect(SETTINGS_GROUPS.filter((group) => group.section === "profiles")).toHaveLength(2);
   });
 

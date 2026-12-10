@@ -764,6 +764,12 @@ export const SETTINGS_CATALOG: readonly SettingEntry[] = [
     keywords: "terminal dock bottom right placement position launcher default new tab session type shell agent",
   },
   {
+    id: "terminal-display",
+    section: "terminal",
+    label: "Display & palette",
+    keywords: "terminal display palette ansi color colors contrast minimum ratio cursor style block bar underline blink line height font family preview match theme high contrast classic",
+  },
+  {
     id: "terminal-type",
     section: "terminal",
     label: "Terminal font size & scrollback",
@@ -843,6 +849,12 @@ export const SECTION_RESET_FIELDS: Partial<
   terminal: [
     "terminalDockPosition",
     "terminalFontSize",
+    "terminalFontFamily",
+    "terminalLineHeight",
+    "terminalMinimumContrastRatio",
+    "terminalCursorStyle",
+    "terminalCursorBlink",
+    "terminalAnsiPreset",
     "terminalScrollback",
     "terminalAgentScrollback",
     "terminalLauncher",
@@ -882,7 +894,16 @@ export function isSectionModified(
         !prefs.statusBarWidgets.manvi
       );
     case "terminal":
-      return prefs.terminalDockPosition !== "bottom" || !prefs.terminalGpu;
+      return (
+        prefs.terminalDockPosition !== "bottom" ||
+        !prefs.terminalGpu ||
+        prefs.terminalFontFamily !== "" ||
+        prefs.terminalLineHeight !== 1.15 ||
+        prefs.terminalMinimumContrastRatio !== 1 ||
+        prefs.terminalCursorStyle !== "block" ||
+        !prefs.terminalCursorBlink ||
+        prefs.terminalAnsiPreset !== "theme"
+      );
     case "appearance":
       return (
         prefs.accent !== "blue" ||
