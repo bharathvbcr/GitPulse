@@ -3,7 +3,7 @@ import { render } from "svelte/server";
 import { DURATION_MS, EXIT_MS } from "../motion/tokens";
 import { isMacOS } from "../platform";
 import { cardScale, cardScaleOut, liquidSelection } from "./transitions";
-import ViewTabBar from "../components/ViewTabBar.svelte";
+import NavRail from "../components/NavRail.svelte";
 
 afterEach(() => vi.unstubAllGlobals());
 
@@ -55,17 +55,13 @@ describe("Mac appearance boundary", () => {
     expect(cardScale().duration).toBe(320);
   });
 
-  it("renders one decorative liquid selection per selected control, without duplicating its semantics", () => {
+  it("renders one active view and one active section in NavRail without duplicating semantics", () => {
     vi.stubGlobal("navigator", { platform: "MacIntel", maxTouchPoints: 0 });
-    const body = render(ViewTabBar).body;
-    // The switcher has two selections: the current view (aria-current) and,
-    // beside it, its current section (a real tab, aria-selected). Each gets
-    // exactly one pill, and the pill itself is decoration only.
+    const body = render(NavRail).body;
     const current = body.match(/aria-current="page"/g) ?? [];
     const selected = body.match(/aria-selected="true"/g) ?? [];
     expect(current).toHaveLength(1);
     expect(selected).toHaveLength(1);
-    expect(body.match(/class="gp-liquid-selection gp-gpu"/g)).toHaveLength(current.length + selected.length);
     expect(body).toContain('aria-hidden="true"');
   });
 
@@ -85,7 +81,7 @@ describe("Mac appearance boundary", () => {
 
   it("keeps the standard selection on other platforms", () => {
     vi.stubGlobal("navigator", { platform: "Win32" });
-    const body = render(ViewTabBar).body;
+    const body = render(NavRail).body;
     expect(body).not.toContain("gp-liquid-selection");
     expect(body.match(/aria-selected="true"/g)).toHaveLength(1);
   });

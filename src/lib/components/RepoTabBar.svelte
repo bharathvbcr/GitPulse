@@ -313,12 +313,6 @@
       (path) => !isPathAmong(path, $repoStore.openTabs.map((tab) => tab.path), pathOpts),
     ),
   );
-  const tasksOpen = $derived($interfaceStore.globalSurface === "tasks");
-  const agentsOpen = $derived($interfaceStore.globalSurface === "agents");
-  const fleetOpen = $derived($interfaceStore.globalSurface === "fleet");
-  // The Agents plane's own definition, over the directories it last read, so
-  // the chip and the plane's "live terminals" are one number.
-  const liveAgents = $derived(liveAgentCount($terminalSessions, $agentDirectories));
   const viewingRepo = $derived($interfaceStore.globalSurface === "repository");
 
   /**
@@ -348,11 +342,6 @@
 
   /** The tab that is the one roving stop: the selected one, never two. */
   const rovingTabId = $derived(viewingRepo ? $repoStore.activeTabId : null);
-  const surfaceStop = $derived<"fleet" | "agents" | "tasks" | null>(
-    fleetOpen ? "fleet" : agentsOpen ? "agents" : tasksOpen ? "tasks" : null,
-  );
-  /** With nothing selected (no repository, none active), Fleet is the way in. */
-  const fallbackStop = $derived(surfaceStop === null && rovingTabId === null ? "fleet" : null);
 
   function closeStripMenu(options?: { restoreFocus?: boolean }) {
     const opener = stripMenuOpener;
@@ -1290,82 +1279,6 @@
   });
 </script>
 
-{#snippet surfaceTab(spec: {
-  id: "fleet" | "agents" | "tasks";
-  open: boolean;
-  label: string;
-  title: string;
-  icon: typeof LayoutGrid;
-  onselect: () => void;
-  onclose: () => void;
-  count?: number;
-  countTitle?: string;
-  countNoun?: string;
-  tour?: string;
-})}
-  {@const Icon = spec.icon}
-  {@const surfaceCount = spec.count ?? 0}
-  <!-- The tab and its close control are siblings, as a repository tab's are:
-       a second target inside a tab is how a close gets mis-hit. -->
-  <div class="{surfaceChipClass(spec.open)} pr-1!" data-testid="{spec.id}-tab-chip" data-surface={spec.id}>
-    <button
-      type="button"
-      role="tab"
-      class="flex items-center gap-1.5 flex-1 bg-transparent border-0 p-0 text-inherit font-medium"
-      aria-selected={spec.open}
-      aria-label={surfaceCount > 0 ? `${spec.label}, ${surfaceCount} ${spec.countNoun ?? ""}`.trim() : spec.label}
-      tabindex={spec.open || fallbackStop === spec.id ? 0 : -1}
-      data-surface-tab={spec.id}
-      data-tour={spec.tour}
-      onclick={spec.onselect}
-      onkeydown={(event) => {
-        if (event.key === "Delete" && spec.open) {
-          event.preventDefault();
-          spec.onclose();
-        }
-      }}
-      title={spec.title}
-    >
-      <span class="relative inline-flex">
-        <Icon size={12} aria-hidden="true" />
-        {#if surfaceCount > 0}
-          <!-- Below 1100px the label and pill give way to this badge on the
-               icon: a count is never a bare number. -->
-          <span
-            class="gp-attention-badge bg-accent text-onAccent! @min-[1100px]:hidden"
-            aria-hidden="true"
-            title={spec.countTitle}
-          >{surfaceCount}</span>
-        {/if}
-      </span>
-      <span class="hidden @min-[1100px]:inline">{spec.label}</span>
-      {#if surfaceCount > 0}
-        <span class="hidden @min-[1100px]:inline-flex" aria-hidden="true" title={spec.countTitle}>
-          <span class="gp-chip" data-kind="count" data-tone="accent">{surfaceCount}</span>
-        </span>
-      {/if}
-    </button>
-    {#if spec.open}
-      <button
-        type="button"
-        class="gp-icon-btn"
-        data-size="sm"
-        data-tone="danger"
-        tabindex="-1"
-        data-testid="{spec.id}-tab-close"
-        aria-label="Close {spec.label}"
-        title="Close {spec.label}"
-        onclick={(event) => {
-          event.stopPropagation();
-          spec.onclose();
-        }}
-      >
-        <X size={11} aria-hidden="true" />
-      </button>
-    {/if}
-  </div>
-{/snippet}
-
 {#snippet groupHead(info?: GroupHeaderItem)}
   {#if info}
     <div
@@ -1765,52 +1678,7 @@
       class="flex min-w-0 shrink items-center gap-1.5 self-stretch"
       onkeydown={onTablistKeydown}
     >
-      <!-- Fleet, Agents and Tasks are peers of a repository tab, not of a
-           view: one surface for the whole workspace, not another repository. -->
-      {#if !surfaceDisabled("fleet", $featureStore.disabled) && (fleetOpen || !$interfaceStore.hiddenSurfaces.includes("fleet"))}
-      {@render surfaceTab({
-        id: "fleet",
-        open: fleetOpen,
-        label: "Fleet",
-        title: "Fleet — every open repository at a glance: changes, sync, worktrees, agents and, on demand, size and health.",
-        icon: LayoutGrid,
-        onselect: () => interfaceStore.toggleFleet(),
-        onclose: () => interfaceStore.setFleetOpen(false),
-        tour: "fleet",
-      })}
-      {/if}
-      {#if !surfaceDisabled("agents", $featureStore.disabled) && (agentsOpen || !$interfaceStore.hiddenSurfaces.includes("agents"))}
-      {@render surfaceTab({
-        id: "agents",
-        open: agentsOpen,
-        label: "Agents",
-        title: "Agents — checkouts on disk, processes this window started, and runs that need you. A checkout is not a running process.",
-        icon: Bot,
-        onselect: () => interfaceStore.setAgentsOpen(true),
-        onclose: () => interfaceStore.setAgentsOpen(false),
-        count: liveAgents,
-        countTitle: `${plural(liveAgents, "live agent terminal", "live agent terminals")} this window started`,
-        countNoun: "running",
-        tour: "agents",
-      })}
-      {/if}
-      {#if !surfaceDisabled("tasks", $featureStore.disabled) && (tasksOpen || !$interfaceStore.hiddenSurfaces.includes("tasks"))}
-      {@render surfaceTab({
-        id: "tasks",
-        open: tasksOpen,
-        label: "Tasks",
-        title: "Tasks — global, workspace and repository Kanban boards",
-        icon: ListChecks,
-        onselect: () => interfaceStore.setTasksOpen(true),
-        onclose: () => interfaceStore.setTasksOpen(false),
-        count: $taskChrome.openTabs,
-        countTitle: `${$taskChrome.openTabs} open ${$taskChrome.openTabs === 1 ? "task" : "tasks"}`,
-        countNoun: "open",
-        tour: "tasks",
-      })}
-      {/if}
     {#if !hideTabStrip}
-      <div class="gp-separator m-0! h-3.5! w-0.5! shrink-0 bg-textMuted/35!" aria-hidden="true"></div>
       <div class="relative min-w-0 max-w-full shrink self-stretch">
       <div
         bind:this={scroller}

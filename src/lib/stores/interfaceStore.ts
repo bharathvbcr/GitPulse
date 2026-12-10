@@ -111,7 +111,7 @@ import {
   type EditorChoice,
 } from "../desktop/editorChoice";
 
-export type GlobalSurface = "repository" | "fleet" | "tasks" | "agents";
+export type GlobalSurface = "repository" | "fleet" | "tasks" | "agents" | "diagnostics";
 
 /**
  * How much of a worktree the macOS FSEvents stream covers. "narrow" leaves out
@@ -511,6 +511,8 @@ export interface InterfacePrefs extends AppearancePrefs {
   terminalDockPosition: TerminalDockPosition;
   /** Focus / Zen mode: hides non-essential window chrome while keeping shortcuts & palette live. */
   zenMode: boolean;
+  /** Whether the left navigation rail is collapsed to 56px compact icon mode. */
+  navRailCollapsed: boolean;
   /** Per-widget visibility toggles on the bottom StatusBar. */
   statusBarWidgets: Record<StatusBarWidgetId, boolean>;
   /** User keybinding overrides keyed by action id (`action -> chord`). */
@@ -539,7 +541,7 @@ export interface SavedInterfaceProfile {
   readonly payload: Record<string, unknown>;
 }
 
-const GLOBAL_SURFACES_SET: ReadonlySet<string> = new Set(["fleet", "tasks", "agents"]);
+const GLOBAL_SURFACES_SET: ReadonlySet<string> = new Set(["fleet", "tasks", "agents", "diagnostics"]);
 const DEFAULT_STATUS_BAR_WIDGETS: Record<StatusBarWidgetId, boolean> = {
   language: true,
   cadence: true,
@@ -749,6 +751,7 @@ const DEFAULTS: InterfacePrefs = {
   sidebarSide: "left",
   terminalDockPosition: "bottom",
   zenMode: false,
+  navRailCollapsed: false,
   statusBarWidgets: { ...DEFAULT_STATUS_BAR_WIDGETS },
   keymapOverrides: {},
   activeProfileId: null,
@@ -953,7 +956,7 @@ function readPrefs(): InterfacePrefs {
         ? parsed.diagnosticsButton
         : DEFAULTS.diagnosticsButton,
       headerLabels: readHeaderLabelMode(parsed, DEFAULTS.headerLabels),
-      globalSurface: parsed.globalSurface === "tasks" || parsed.globalSurface === "fleet" || parsed.globalSurface === "agents" || parsed.globalSurface === "repository"
+      globalSurface: parsed.globalSurface === "tasks" || parsed.globalSurface === "fleet" || parsed.globalSurface === "agents" || parsed.globalSurface === "diagnostics" || parsed.globalSurface === "repository"
         ? parsed.globalSurface
         : parsed.fleetOpen === true ? "fleet" : "repository",
       fleetPulseOpen: bool(parsed.fleetPulseOpen, DEFAULTS.fleetPulseOpen),
@@ -1052,6 +1055,7 @@ function readPrefs(): InterfacePrefs {
       sidebarSide: parsed.sidebarSide === "right" ? "right" : "left",
       terminalDockPosition: parsed.terminalDockPosition === "right" ? "right" : "bottom",
       zenMode: parsed.zenMode === true,
+      navRailCollapsed: parsed.navRailCollapsed === true,
       statusBarWidgets: sanitizeStatusBarWidgets(parsed.statusBarWidgets),
       keymapOverrides: sanitizeKeymapOverrides(parsed.keymapOverrides),
       activeProfileId:
@@ -1274,6 +1278,10 @@ function createInterfaceStore() {
     setFleetOpen: (open: boolean) => patch({ globalSurface: open ? "fleet" : "repository" }),
     toggleFleet: () => patch((prefs) => ({ globalSurface: prefs.globalSurface === "fleet" ? "repository" : "fleet" })),
     setTasksOpen: (open: boolean) => patch({ globalSurface: open ? "tasks" : "repository" }),
+    setDiagnosticsOpen: (open: boolean) => patch({ globalSurface: open ? "diagnostics" : "repository" }),
+    toggleDiagnostics: () => patch((prefs) => ({ globalSurface: prefs.globalSurface === "diagnostics" ? "repository" : "diagnostics" })),
+    setNavRailCollapsed: (navRailCollapsed: boolean) => patch({ navRailCollapsed }),
+    toggleNavRail: () => patch((prefs) => ({ navRailCollapsed: !prefs.navRailCollapsed })),
     toggleFleetPulse: () => patch((prefs) => ({ fleetPulseOpen: !prefs.fleetPulseOpen })),
     toggleFleetColumn: (key: string) =>
       patch((prefs) => ({

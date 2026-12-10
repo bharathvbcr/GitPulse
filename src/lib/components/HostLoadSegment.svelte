@@ -28,7 +28,7 @@
     hostLoadStatus,
   } from "../stores/hostLoadStore";
   import { hostPlatform } from "../stores/platformStore";
-  import { repoStore } from "../stores/repoStore";
+  import { interfaceStore } from "../stores/interfaceStore";
   import { LAYERS } from "../ui/layers";
   import { fileManagerName } from "../ui/platformCopy";
   import { popover, popoverExit, restoreFocusTo } from "../ui/popover";
@@ -68,8 +68,8 @@
     else openPanel();
   }
 
-  function openHealthView(): void {
-    repoStore.setActiveTab("insights", "health");
+  function openHostDiagnostics(): void {
+    interfaceStore.setGlobalSurface("diagnostics");
     closePanel(false);
   }
 
@@ -306,12 +306,12 @@
         <button
           bind:this={openHealthBtnEl}
           type="button"
-          onclick={openHealthView}
+          onclick={openHostDiagnostics}
           class="gp-btn shrink-0"
           data-size="sm"
           data-testid="host-load-open-health"
         >
-          Open Health
+          Host Diagnostics
         </button>
       </div>
 

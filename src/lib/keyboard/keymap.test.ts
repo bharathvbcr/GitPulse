@@ -95,8 +95,9 @@ describe("rebinding is judged in one place", () => {
     expect(first.ok).toBe(true);
     const second = judge("zen.toggle", "⌃J", { "dock.toggle": "⌃J" });
     expect(second).toEqual({ ok: false, reason: "already used by dock.toggle" });
-    // A default chord counts too: Fleet's default is taken until Fleet moves.
-    expect(judge("zen.toggle", "⌘⇧F").ok).toBe(false);
+    // A default chord counts too: Fleet's default (⌘⇧G) is taken until Fleet moves, while ⌘⇧F is free.
+    expect(judge("zen.toggle", "⌘⇧G").ok).toBe(false);
+    expect(judge("zen.toggle", "⌘⇧F").ok).toBe(true);
   });
 
   it("an action that fires while typing needs Cmd or Ctrl", () => {

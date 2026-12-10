@@ -113,7 +113,7 @@ describe("migrated pages carry no fixed content cap", () => {
   });
 
   it("the full-pane pages sit in PageBody or gp-page", () => {
-    for (const name of ["StoragePanel", "GitHubPanel", "HealthPanel", "CodeStackViewer"]) {
+    for (const name of ["StoragePanel", "GitHubPanel", "HealthPanel", "HostDiagnosticsView", "CodeStackViewer"]) {
       expect(read(`src/lib/components/${name}.svelte`), name).toMatch(/<PageBody\b/);
     }
     expect(read("src/lib/components/AgentsView.svelte")).toMatch(/class="gp-page"/);

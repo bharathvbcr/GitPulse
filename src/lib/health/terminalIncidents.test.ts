@@ -55,7 +55,7 @@ describe("terminal incidents", () => {
     expect(read("terminalIncidents.ts")).toMatch(/listen<unknown>\(INCIDENT_EVENT,/);
     expect(read("../terminal/incident.ts")).toContain('INCIDENT_EVENT = "terminal-incident"');
     expect(rustEmits(read("../../../src-tauri/src/terminal/incident.rs"))).toBe(true);
-    expect(read("../components/HealthPanel.svelte")).toContain("<TerminalIncidentsSection />");
+    expect(read("../components/HostDiagnosticsView.svelte")).toContain("<TerminalIncidentsSection />");
     const rust = read("../../../src-tauri/src/terminal/incident.rs");
     for (const field of ["id", "signal", "at_ms", "session_ids", "sender", "sender_note"]) {
       expect(rust, field).toMatch(new RegExp(`pub ${field}:`));

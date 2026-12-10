@@ -832,6 +832,7 @@
     { id: "fleet", label: "Fleet" },
     { id: "agents", label: "Agents" },
     { id: "tasks", label: "Tasks" },
+    { id: "diagnostics", label: "Host Diagnostics" },
   ];
 
   function moveViewOrder(index: number, delta: -1 | 1) {

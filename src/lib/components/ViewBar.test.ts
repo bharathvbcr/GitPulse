@@ -11,7 +11,7 @@ import { repoStore } from "../stores/repoStore";
 // content moving into the slot) is checked in harness/tab-switch.html.
 const source = readFileSync(new URL("./ViewBar.svelte", import.meta.url), "utf8");
 
-const bar = () => render(ViewBar, { props: { conflictedCount: 0 } }).body;
+const bar = () => render(ViewBar).body;
 
 beforeEach(async () => {
   interfaceStore.setGlobalSurface("repository");
@@ -24,16 +24,18 @@ afterEach(async () => {
 });
 
 describe("ViewBar", () => {
-  it("is the Views landmark: the switcher, the Terminal pill and Refresh, in that order", () => {
+  it("is the Views landmark: PageSearch, the Terminal pill and Refresh, in that order", () => {
     const body = bar();
     expect(body).toContain('<nav');
     expect(body).toContain('aria-label="Views"');
-    const switcher = body.indexOf("data-view-group=");
+    const search = body.indexOf('id="gitpulse-page-search"');
     const terminal = body.indexOf('data-testid="terminal-pill"');
     const refresh = body.indexOf('data-testid="viewbar-refresh"');
-    expect(switcher).toBeGreaterThan(-1);
-    expect(terminal).toBeGreaterThan(switcher);
+    expect(search).toBeGreaterThan(-1);
+    expect(terminal).toBeGreaterThan(search);
     expect(refresh).toBeGreaterThan(terminal);
+    // Primary view/section switching now lives in NavRail, not ViewBar.
+    expect(body).not.toContain("data-view-group=");
   });
 
   it("puts the Agents pill nearest the content, before the Terminal pill", () => {
@@ -63,7 +65,7 @@ describe("ViewBar", () => {
     const body = bar();
     expect(body).not.toContain("data-viewbar-surface");
     const groups = repoOnlyTags(body);
-    expect(groups).toHaveLength(3);
+    expect(groups).toHaveLength(2);
     for (const tag of groups) {
       expect(tag).not.toMatch(/\binert\b/);
       expect(tag).not.toMatch(/\shidden(=|\s|>)/);
@@ -72,11 +74,16 @@ describe("ViewBar", () => {
     expect(body).toContain("Search this repository");
   });
 
-  // Rewritten: this pinned that under Fleet, Agents and Tasks the WHOLE row
-  // was inert and invisible. Now only the repository-only groups are; the
-  // search field stays live as the repository palette.
+  // Rewritten: under Fleet, Agents, Tasks and Host Diagnostics only the
+  // repository-only groups are inert and hidden; the search field stays live
+  // as the repository palette.
   it("under a global surface stays mounted, its repository-only controls inert and hidden, the surface named, the search field live", () => {
-    for (const [surface, label] of [["fleet", "Fleet"], ["agents", "Agents"], ["tasks", "Tasks"]] as const) {
+    for (const [surface, label] of [
+      ["fleet", "Fleet"],
+      ["agents", "Agents"],
+      ["tasks", "Tasks"],
+      ["diagnostics", "Host Diagnostics"],
+    ] as const) {
       interfaceStore.setGlobalSurface(surface);
       const body = bar();
       // Mounted at the same height: the nav and its controls are still there.
@@ -87,7 +94,7 @@ describe("ViewBar", () => {
       expect(row).not.toMatch(/\binert\b/);
       expect(row).not.toContain("invisible");
       const groups = repoOnlyTags(body);
-      expect(groups).toHaveLength(3);
+      expect(groups).toHaveLength(2);
       for (const tag of groups) {
         expect(tag).toMatch(/\binert\b/);
         expect(tag).toMatch(/\shidden(=|\s|>)/);
@@ -96,7 +103,6 @@ describe("ViewBar", () => {
       // whatever page the last active tab was on.
       expect(body).toContain('id="gitpulse-page-search"');
       expect(body).toContain('data-page-search="palette"');
-      expect(body.indexOf("data-viewbar-repo-only")).toBeLessThan(body.indexOf('id="gitpulse-page-search"'));
       // It names the repository it searches.
       expect(body).toContain("Search view-bar: commands, / files, @ branches, # commits");
       expect(body).toContain('aria-label="Search view-bar"');
@@ -111,15 +117,15 @@ describe("ViewBar", () => {
 
   it("is not rendered by App on the welcome screen", () => {
     const app = readFileSync(new URL("../../App.svelte", import.meta.url), "utf8");
-    expect(app).toMatch(/\{#if \$repoStore\.currentPath\}\s*<ViewBar \{conflictedCount\} \/>\s*\{\/if\}/);
+    expect(app).toMatch(/\{#if \$repoStore\.currentPath\}\s*<ViewBar \/>\s*\{\/if\}/);
   });
 
-  it("moves the uncommitted chip out of the switcher and into the trailing cluster", () => {
+  it("moves the uncommitted chip out of the rail and into the trailing cluster", () => {
     expect(source).toContain('data-testid="viewbar-uncommitted"');
     expect(source).toContain('aria-label="Preview {dirty} uncommitted changes"');
     expect(source).toContain("void repoStore.previewUncommitted()");
-    const switcher = readFileSync(new URL("./ViewTabBar.svelte", import.meta.url), "utf8");
-    expect(switcher).not.toContain("previewUncommitted");
+    const rail = readFileSync(new URL("./NavRail.svelte", import.meta.url), "utf8");
+    expect(rail).not.toContain("previewUncommitted");
   });
 
   it("collapses its labels by container width, not window width", () => {
@@ -135,13 +141,10 @@ describe("ViewBar", () => {
     expect(source).toContain("observer?.disconnect();");
   });
 
-  it("gives its scroller the diffuse edge and keeps the drag spacer outside the scroller", () => {
-    expect(source).toContain('<ScrollCue target={scroller} axis="x" diffuse />');
-    const scroll = source.indexOf("bind:this={scroller}");
+  it("keeps the drag spacer beside the folded context slot", () => {
     // The spacer keeps a 48px floor (min-w-12) beside the folded context slot.
     const spacer = source.indexOf('class="h-full min-w-12 flex-1"');
-    expect(spacer).toBeGreaterThan(source.indexOf("<ScrollCue"));
-    expect(scroll).toBeGreaterThan(-1);
+    expect(spacer).toBeGreaterThan(-1);
   });
 
   it("loads the glance as its own chunk on mount, after the drag spacer and before the Agents pill", () => {

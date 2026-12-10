@@ -111,7 +111,7 @@ export function workspaceSurfaces(os: HostOS): readonly WorkspaceSurfaceCard[] {
     {
       id: "fleet",
       name: "Fleet",
-      shortcut: shortcutTextLabel("⌘⇧F", os),
+      shortcut: shortcutTextLabel("⌘⇧G", os),
       summary: "Multi-repository command center for dirty trees, sync counts, worktrees, and health.",
     },
     {

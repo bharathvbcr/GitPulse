@@ -12,7 +12,6 @@ import {
   HeartPulse,
   LayoutDashboard,
   MessagesSquare,
-  ListChecks,
   Network,
   Search,
   TestTube,
@@ -43,7 +42,6 @@ export const SECTION_ICONS: Readonly<Record<ViewTab, Readonly<Record<string, Vie
   work: {
     overview: LayoutDashboard,
     remote: Cloud,
-    tasks: ListChecks,
   },
   mavi: {},
   code: {

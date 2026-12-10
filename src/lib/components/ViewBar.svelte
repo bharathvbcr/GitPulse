@@ -37,19 +37,19 @@
   import { backdropFade, backdropFadeOut } from "../ui/transitions";
   import { swapRow } from "../ui/headerMotion";
   import { registerContextSlot, reportViewBarWidth } from "../ui/headerSlots";
-  import ScrollCue from "./ScrollCue.svelte";
   import PageSearch from "./PageSearch.svelte";
   import TerminalPill from "./TerminalPill.svelte";
-  import ViewTabBar from "./ViewTabBar.svelte";
   import { diagnostics } from "../diagnostics/diagnostics";
 
-  let { conflictedCount = 0 }: { conflictedCount?: number } = $props();
-
-  const SURFACE_LABEL = { fleet: "Fleet", agents: "Agents", tasks: "Tasks" } as const;
+  const SURFACE_LABEL = {
+    fleet: "Fleet",
+    agents: "Agents",
+    tasks: "Tasks",
+    diagnostics: "Host Diagnostics",
+  } as const;
   const pathOpts = { caseInsensitive: isCaseInsensitiveFs() };
 
   let bar: HTMLElement | undefined = $state();
-  let scroller: HTMLDivElement | undefined = $state();
   let slot: HTMLDivElement | undefined = $state();
 
   const surface = $derived($interfaceStore.globalSurface);
@@ -88,19 +88,18 @@
       : `Agents${live}`;
   });
 
-  // The repository-only controls (switcher, context slot, glance, pills,
-  // Refresh) fade (opacity only) when a global surface takes over and when the
-  // repository comes back; `concealed` is the final `hidden`, set after the
-  // fade out and before the fade in, so they are never half-hidden. The search
-  // field is not one of them: it stays, as the repository palette.
-  let switcher: HTMLDivElement | undefined = $state();
+  // The repository-only controls (context slot, glance, pills, Refresh) fade
+  // (opacity only) when a global surface takes over and when the repository
+  // comes back; `concealed` is the final `hidden`, set after the fade out and
+  // before the fade in, so they are never half-hidden. The search field is not
+  // one of them: it stays, as the repository palette.
   let trailing: HTMLDivElement | undefined = $state();
   let concealed = $state(!untrack(() => onRepository));
   let swapped: boolean | null = null;
   let swapping: Animation[] = [];
   $effect(() => {
     const show = onRepository;
-    const ready = switcher;
+    const ready = trailing;
     if (!ready || swapped === show) return;
     const first = swapped === null;
     swapped = show;
@@ -109,7 +108,7 @@
     for (const animation of swapping) animation.cancel();
     if (show) concealed = false;
     // The trailing cluster is `display: contents`, so its children fade, not it.
-    const targets = [ready, slot, ...(trailing ? Array.from(trailing.children) : [])];
+    const targets = [slot, ...(trailing ? Array.from(trailing.children) : [])];
     swapping = targets.flatMap((el) => {
       if (!(el instanceof HTMLElement)) return [];
       const animation = swapRow(el, show, () => {
@@ -187,21 +186,9 @@
        the search field takes their room; the row's height never changes. -->
   <div
     class="flex h-full min-w-0 flex-1 items-center gap-2 px-2"
-    style:padding-left={concealed ? "6rem" : undefined}
+    style:padding-left={concealed ? "9.5rem" : undefined}
     data-viewbar-controls
   >
-    <div bind:this={switcher} class="relative h-full min-w-0 shrink" hidden={concealed} inert={!onRepository} data-viewbar-repo-only>
-      <div bind:this={scroller} class="gp-header-scroll h-full min-w-0">
-        <!-- Everything in this row is measured as overflow, so nothing may sit
-             after the last control: the drag spacer is outside the scroller,
-             or the overflow cue would land over empty space. -->
-        <div class="flex h-full w-max min-w-full items-center gap-1.5" data-tauri-drag-region>
-          <ViewTabBar {conflictedCount} />
-        </div>
-      </div>
-      <ScrollCue target={scroller} axis="x" diffuse />
-    </div>
-
     <!-- The view's own toolbar lands here from 1600px (ViewContextBar):
          History's list segment, Work's conflict count. -->
     <div

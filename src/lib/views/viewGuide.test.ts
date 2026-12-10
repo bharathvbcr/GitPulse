@@ -54,12 +54,12 @@ describe("destination guides", () => {
     expect(tipGuideDescId("work:remote")).toBe("gitpulse-view-guide-work-remote");
   });
 
-  it("keeps Work's F10 and Code's digit chord on the view cards", () => {
-    expect(destinationGuide("work")?.shortcut).toBe("F10");
-    expect(destinationGuide("code")?.shortcut).toBe("⌥⌘1");
+  it("keeps Work and Code digit chords aligned with the navigation rail", () => {
+    expect(destinationGuide("work")?.shortcut).toBe("⌥⌘1");
+    expect(destinationGuide("code")?.shortcut).toBe("⌥⌘3");
     // Windows and Linux bind Ctrl+Shift, not a translation of the macOS chord.
-    expect(destinationGuide("code", "windows")?.shortcut).toBe("Ctrl+Shift+1");
-    expect(destinationGuide("work", "linux")?.shortcut).toBe("F10");
+    expect(destinationGuide("code", "windows")?.shortcut).toBe("Ctrl+Shift+3");
+    expect(destinationGuide("work", "linux")?.shortcut).toBe("Ctrl+Shift+1");
     expect(destinationGuide("work:overview", "macos", { activeView: "work" })?.shortcut).toBe("⌥1");
     expect(destinationGuide("work:remote", "macos", { activeView: "work" })?.shortcut).toBe("⌥2");
     // Resolve folded into Policy, so it has no card and no chord of its own.
@@ -67,15 +67,13 @@ describe("destination guides", () => {
   });
 
   it("advertises a section's ⌥ digit only while its view is the open one", () => {
-    // ⌥N selects the Nth section of whichever view is open. The header flyout
-    // shows the cards of a view that is not open, where ⌥2 would select the
-    // open view's second section instead of the one on the card.
+    // ⌥N selects the Nth section of whichever view is open.
     expect(destinationGuide("work:remote", "macos", { activeView: "history" })?.shortcut).toBeNull();
     // An unknown open view is not a licence to print it.
     expect(destinationGuide("work:remote")?.shortcut).toBeNull();
     expect(destinationGuide("work:remote", "macos", { activeView: "work" })?.shortcut).toBe("⌥2");
     // A view's own chord is global, so it stays whatever is open.
-    expect(destinationGuide("code", "macos", { activeView: "history" })?.shortcut).toBe("⌥⌘1");
+    expect(destinationGuide("code", "macos", { activeView: "history" })?.shortcut).toBe("⌥⌘3");
   });
 
   it("prints only a chord that selects the card's own section, whatever is turned off", () => {

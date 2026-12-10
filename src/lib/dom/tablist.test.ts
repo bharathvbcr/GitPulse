@@ -47,21 +47,21 @@ describe("handleTablistKeydown", () => {
 
 describe("every tablist in the app implements the pattern it announces", () => {
   const TABLISTS: Array<[string, string]> = [
-    ["ViewSectionTabs.svelte", "section switcher"],
+    ["NavRail.svelte", "section switcher"],
     ["FileViewer.svelte", "open-file strip"],
     ["TaskBoard.svelte", "open-task strip"],
   ];
 
   it.each(TABLISTS)("%s handles arrow keys", (file) => {
     const source = read(file);
-    expect(source).toContain('role="tablist"');
+    expect(source).toMatch(/role=(?:"tablist"|\{viewActive \? "tablist" : "group"\})/);
     expect(source).toContain("handleTablistKeydown");
     expect(source).toContain("onkeydown={");
   });
 
   it.each(TABLISTS)("%s uses a roving tabindex", (file) => {
     const source = read(file);
-    expect(source).toMatch(/tabindex=\{(props\.tabindex|isActive \? 0 : -1|active \? 0 : -1)\}/);
+    expect(source).toMatch(/tabindex=\{(props\?\.tabindex|props\.tabindex|isActive \? 0 : -1|active \? 0 : -1)\}/);
   });
 
   it.each(TABLISTS)("%s points its tabs at a panel", (file) => {
@@ -77,26 +77,15 @@ describe("every tablist in the app implements the pattern it announces", () => {
   });
 
   it("names the section tablist by its display label, not its raw id", () => {
-    // The old accessible name announced "work sections".
-    const source = read("ViewSectionTabs.svelte");
-    expect(source).toContain('aria-label="{groupLabel} sections"');
-    expect(source).toContain("VIEW_REGISTRY[view].label");
+    const source = read("NavRail.svelte");
+    expect(source).toContain('aria-label="{item.label} sections"');
   });
 
-  it("announces the view switcher as navigation, and implements its keys", () => {
-    // The views are destinations, each with sections of its own, so the
-    // switcher is a nav whose current view carries aria-current. Only the
-    // active view's sections are tabs: theirs are the only panels that exist.
-    // A nested tablist inside a tablist would announce neither correctly.
-    const source = read("ViewTabBar.svelte");
-    // The nav landmark is row 2 of the header (ViewBar); the switcher inside
-    // it is the group that carries aria-current.
-    expect(read("ViewBar.svelte")).toContain('aria-label="Views"');
-    expect(read("ViewBar.svelte")).toMatch(/<nav\b[^>]*\n?[^>]*aria-label="Views"/);
-    expect(source).toContain('aria-current={active ? "page" : undefined}');
-    expect(source).not.toContain('role="tablist"');
+  it("announces the left navigation rail as navigation with aria-current", () => {
+    const source = read("NavRail.svelte");
+    expect(source).toContain('<nav aria-label="Workspace and repository navigation"');
+    expect(source).toContain('aria-current={viewActive ? "page" : undefined}');
     expect(source).toContain("handleTablistKeydown");
-    expect(source).toContain("onkeydown={onKeydown}");
     expect(source).toContain('event.key === "ArrowDown"');
   });
 });

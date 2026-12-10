@@ -124,6 +124,13 @@ export const HEALTH_SECTIONS: readonly HealthSectionSpec[] = Object.freeze([
     heading: "Dead-code candidates",
     summary: "Symbols the code map found no reference to.",
   },
+]);
+
+/**
+ * Machine-wide host diagnostics sections, rendered on the standalone
+ * Host Diagnostics global surface independently of any repository scan.
+ */
+export const HOST_DIAGNOSTICS_SECTIONS: readonly HealthSectionSpec[] = Object.freeze([
   {
     id: "terminal-incidents",
     label: "Terminal incidents",
@@ -136,9 +143,10 @@ export const HEALTH_SECTIONS: readonly HealthSectionSpec[] = Object.freeze([
     heading: "Host load",
     summary:
       "This machine's memory pressure, the agent sessions running on it, and what is using memory — for every repository, not just this one.",
-  },]);
+  },
+]);
 
-/** Section ids in rendered order. */
+/** Section ids in rendered order (per-repository HealthPanel scans only). */
 export const HEALTH_SECTION_IDS: readonly string[] = Object.freeze(
   HEALTH_SECTIONS.map((section) => section.id),
 );
@@ -153,7 +161,12 @@ export function healthSectionHeadingId(id: string): string {
   return `health-heading-${id}`;
 }
 
-/** Catalog lookup. Returns null for an id the catalog does not carry. */
+/** Catalog lookup for per-repository Health sections. Returns null for unknown ids. */
 export function healthSection(id: string): HealthSectionSpec | null {
   return HEALTH_SECTIONS.find((section) => section.id === id) ?? null;
+}
+
+/** Catalog lookup for machine-wide Host Diagnostics sections. Returns null for unknown ids. */
+export function hostDiagnosticsSection(id: string): HealthSectionSpec | null {
+  return HOST_DIAGNOSTICS_SECTIONS.find((section) => section.id === id) ?? null;
 }

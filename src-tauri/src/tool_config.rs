@@ -1484,7 +1484,12 @@ pub const KNOWN_BACKGROUND_FEATURES: &[&str] = &["bg:ci-watch", "bg:devmap-live-
 /// Whole surfaces the person can turn off (`surface:<name>`): the planes
 /// beside the repository views. Mirrored by the frontend's catalog (a parity
 /// test pins both).
-pub const KNOWN_SURFACE_FEATURES: &[&str] = &["surface:fleet", "surface:tasks", "surface:agents"];
+pub const KNOWN_SURFACE_FEATURES: &[&str] = &[
+    "surface:fleet",
+    "surface:tasks",
+    "surface:agents",
+    "surface:diagnostics",
+];
 
 /// Interface elements the person can hide (`hide:<name>`). These only change
 /// what is drawn: no protection, policy or background work is switched off by

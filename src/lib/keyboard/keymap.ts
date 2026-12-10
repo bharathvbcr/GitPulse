@@ -12,11 +12,13 @@ export type KeybindingActionId =
   | "zen.toggle"
   | "surface.fleet"
   | "surface.agents"
+  | "surface.tasks"
+  | "surface.diagnostics"
   | "view.work"
+  | "view.mavi"
   | "view.code"
   | "view.history"
-  | "view.insights"
-  | "view.mavi";
+  | "view.insights";
 
 export interface KeybindingSpec {
   readonly id: KeybindingActionId;
@@ -44,13 +46,15 @@ export const KEYBINDING_SPECS: readonly KeybindingSpec[] = [
   { id: "zoom.out", label: "Zoom Out", category: "Appearance", defaultMac: "⌘-", defaultOther: "Ctrl+-", allowInInput: true },
   { id: "zoom.reset", label: "Actual Size (Reset Zoom)", category: "Appearance", defaultMac: "⌘0", defaultOther: "Ctrl+0", allowInInput: true },
   { id: "zen.toggle", label: "Toggle Zen Mode", category: "Appearance", defaultMac: "⌥⇧Z", defaultOther: "Alt+Shift+Z" },
-  { id: "surface.fleet", label: "Open Fleet", category: "Views", defaultMac: "⌘⇧F", defaultOther: "Ctrl+Shift+F", feature: "surface:fleet" },
+  { id: "surface.fleet", label: "Open Fleet", category: "Views", defaultMac: "⌘⇧G", defaultOther: "Ctrl+Shift+G", feature: "surface:fleet" },
   { id: "surface.agents", label: "Open Agents", category: "Views", defaultMac: "⌘⇧A", defaultOther: "Ctrl+Shift+A", feature: "surface:agents" },
-  { id: "view.work", label: "Open Work", category: "Views", defaultMac: "F10", defaultOther: "F10", feature: "view:work", nativeMenuId: "tab-work" },
-  { id: "view.code", label: "Open Code", category: "Views", defaultMac: "⌥⌘1", defaultOther: "Ctrl+Shift+1", feature: "view:code", nativeMenuId: "tab-code" },
-  { id: "view.history", label: "Open History", category: "Views", defaultMac: "⌥⌘2", defaultOther: "Ctrl+Shift+2", feature: "view:history", nativeMenuId: "tab-history" },
-  { id: "view.insights", label: "Open Insights", category: "Views", defaultMac: "⌥⌘3", defaultOther: "Ctrl+Shift+3", feature: "view:insights", nativeMenuId: "tab-insights" },
-  { id: "view.mavi", label: "Open Mavi", category: "Views", defaultMac: "⌥⌘4", defaultOther: "Ctrl+Shift+4", feature: "view:mavi", nativeMenuId: "tab-mavi" },
+  { id: "surface.tasks", label: "Open Tasks", category: "Views", defaultMac: "⌘⇧B", defaultOther: "Ctrl+Shift+B", feature: "surface:tasks" },
+  { id: "surface.diagnostics", label: "Open Host Diagnostics", category: "Views", defaultMac: "⌘⇧H", defaultOther: "Ctrl+Shift+H", feature: "surface:diagnostics" },
+  { id: "view.work", label: "Open Work", category: "Views", defaultMac: "⌥⌘1", defaultOther: "Ctrl+Shift+1", feature: "view:work", nativeMenuId: "tab-work" },
+  { id: "view.mavi", label: "Open Mavi", category: "Views", defaultMac: "⌥⌘2", defaultOther: "Ctrl+Shift+2", feature: "view:mavi", nativeMenuId: "tab-mavi" },
+  { id: "view.code", label: "Open Code", category: "Views", defaultMac: "⌥⌘3", defaultOther: "Ctrl+Shift+3", feature: "view:code", nativeMenuId: "tab-code" },
+  { id: "view.history", label: "Open History", category: "Views", defaultMac: "⌥⌘4", defaultOther: "Ctrl+Shift+4", feature: "view:history", nativeMenuId: "tab-history" },
+  { id: "view.insights", label: "Open Insights", category: "Views", defaultMac: "⌥⌘5", defaultOther: "Ctrl+Shift+5", feature: "view:insights", nativeMenuId: "tab-insights" },
 ];
 
 export interface ParsedChord {

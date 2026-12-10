@@ -32,7 +32,7 @@ import { REGISTERED_VIEWS, sectionsFor, type ViewSection } from "./viewRegistry"
 // Mavi takes the next digit rather than the slot its header position would
 // suggest, so the chords people already know for Code, History and Insights
 // keep their digits.
-export const VIEW_DIGIT_ORDER: readonly ViewTab[] = ["code", "history", "insights", "mavi"];
+export const VIEW_DIGIT_ORDER: readonly ViewTab[] = ["work", "mavi", "code", "history", "insights"];
 
 export type ChordModifier = "ctrl" | "alt" | "shift" | "meta";
 
@@ -52,7 +52,6 @@ export function repoTabChordModifiers(os: HostOS): readonly ChordModifier[] {
  * Linux chord is not a mechanical translation of the macOS one.
  */
 export function viewAccelerator(view: ViewTab, os: HostOS = "macos"): string | null {
-  if (view === "work") return "F10";
   const index = VIEW_DIGIT_ORDER.indexOf(view);
   if (index === -1) return null;
   return os === "macos" ? `⌥⌘${index + 1}` : `Ctrl+Shift+${index + 1}`;

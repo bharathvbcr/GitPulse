@@ -99,29 +99,25 @@ describe("the digit table matches the native menu", () => {
     }
   });
 
-  it("gives Work the accelerator the menu actually assigns it", () => {
-    // menu.rs owns the chord as WORK_ACCEL; the item is built from, and a
-    // cleared override falls back to, default_accelerator (not a literal).
-    expect(menuRs).toContain('const WORK_ACCEL: &str = "F10";');
-    expect(menuRs).toMatch(
-      /if id == actions::TAB_WORK \{\s*return Some\(WORK_ACCEL\);/,
-    );
-    expect(menuRs).toMatch(
-      /actions::TAB_WORK,\s*"Work",\s*default_accelerator\(actions::TAB_WORK\),/,
-    );
-    expect(viewAccelerator("work")).toBe("F10");
+  it("gives Work digit 1 in the native view tables, matching the rail order", () => {
+    expect(viewAccelerator("work", "macos")).toBe("⌥⌘1");
+    expect(viewAccelerator("work", "windows")).toBe("Ctrl+Shift+1");
+    expect(viewAccelerator("work", "linux")).toBe("Ctrl+Shift+1");
   });
 
   it("prints the chord each host actually binds, never a mechanical translation", () => {
-    expect(viewAccelerator("code", "macos")).toBe("⌥⌘1");
-    expect(viewAccelerator("history", "macos")).toBe("⌥⌘2");
-    expect(viewAccelerator("insights", "macos")).toBe("⌥⌘3");
+    expect(viewAccelerator("work", "macos")).toBe("⌥⌘1");
+    expect(viewAccelerator("mavi", "macos")).toBe("⌥⌘2");
+    expect(viewAccelerator("code", "macos")).toBe("⌥⌘3");
+    expect(viewAccelerator("history", "macos")).toBe("⌥⌘4");
+    expect(viewAccelerator("insights", "macos")).toBe("⌥⌘5");
     for (const os of ["windows", "linux"] as const) {
-      expect(viewAccelerator("code", os)).toBe("Ctrl+Shift+1");
-      expect(viewAccelerator("insights", os)).toBe("Ctrl+Shift+3");
+      expect(viewAccelerator("work", os)).toBe("Ctrl+Shift+1");
+      expect(viewAccelerator("code", os)).toBe("Ctrl+Shift+3");
+      expect(viewAccelerator("insights", os)).toBe("Ctrl+Shift+5");
     }
     // The cheat-sheet chips follow the same table: modifiers, then the digit.
-    expect(viewShortcutRows("macos").find((row) => row.description === "Open Code")?.keys).toEqual([
+    expect(viewShortcutRows("macos").find((row) => row.description === "Open Work")?.keys).toEqual([
       "⌥",
       "⌘",
       "1",
@@ -129,7 +125,7 @@ describe("the digit table matches the native menu", () => {
     expect(viewShortcutRows("windows").find((row) => row.description === "Open Code")?.keys).toEqual([
       "⌃",
       "⇧",
-      "1",
+      "3",
     ]);
   });
 
@@ -272,11 +268,11 @@ describe("sectionForChord", () => {
 });
 
 describe("Fleet is off the platform context-menu key", () => {
-  it("does not bind Shift+F10 in the native menu", () => {
+  it("does not bind Shift+F10 or CmdOrCtrl+Shift+F in the native menu", () => {
     // CommitRow and FileTreePanel implement Shift+F10 as "open the context
-    // menu"; a native accelerator is consumed before the webview sees it.
+    // menu"; CmdOrCtrl+Shift+F is freed for find-in-files.
     expect(menuRs).not.toContain('Some("Shift+F10")');
-    expect(menuRs).toContain('const FLEET_ACCEL: &str = "CmdOrCtrl+Shift+F"');
+    expect(menuRs).toContain('const FLEET_ACCEL: &str = "CmdOrCtrl+Shift+G"');
   });
 
   it("says so in the cheat sheet", () => {

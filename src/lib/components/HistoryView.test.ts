@@ -3,7 +3,8 @@ import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { describe, expect, it } from "vitest";
 import { render } from "svelte/server";
-import ViewSectionTabs from "./ViewSectionTabs.svelte";
+import NavRail from "./NavRail.svelte";
+import { repoStore } from "../stores/repoStore";
 import { destinationGuide, tipGuideKey } from "../views/viewGuide";
 import { sectionsFor } from "../views/viewRegistry";
 import { panelId } from "../dom/tablist";
@@ -11,7 +12,7 @@ import { panelId } from "../dom/tablist";
 const here = dirname(fileURLToPath(import.meta.url));
 const read = (name: string) => readFileSync(join(here, name), "utf8");
 const history = read("HistoryView.svelte");
-const sectionBar = read("ViewSectionTabs.svelte");
+const navRail = read("NavRail.svelte");
 const viewBar = read("ViewBar.svelte");
 const app = readFileSync(join(here, "..", "..", "App.svelte"), "utf8");
 const historyList = readFileSync(join(here, "..", "views", "historyList.ts"), "utf8");
@@ -129,53 +130,40 @@ describe("HistoryView", () => {
   });
 });
 
-describe("ViewSectionTabs", () => {
+describe("NavRail section switcher", () => {
   it("reads the catalog rather than taking a list of its own", () => {
-    // One control for every sectioned view, so the lens switcher cannot drift
-    // into looking different per view.
-    expect(sectionBar).toContain("sectionsFor(view)");
-    expect(sectionBar).toContain("activeSectionFor(view");
-    expect(sectionBar).toContain("repoStore.setViewSection(view, section.id)");
+    expect(navRail).toContain("visibleSectionsFor(");
+    expect(navRail).toContain("activeSectionFor(item.id");
+    expect(navRail).toContain("repoStore.setActiveTab(tab, section)");
   });
 
-  it("draws nothing for a view with a single pane", () => {
-    expect(sectionBar).toContain("{#if sections.length > 1}");
+  it("draws nested sections only for views with multiple panes", () => {
+    expect(navRail).toContain("{#if !collapsed && sections.length > 1}");
   });
 
-  it("marks the active section for assistive tech, not just visually", () => {
-    // The attribute comes from the shared `tabProps` owner rather than being
-    // hand-written per call site. What must hold is that the active section
-    // is announced AND that the tab points at a panel that exists — the bar
-    // used to declare role="tab" with no tabpanel anywhere in the app.
-    expect(sectionBar).toContain('aria-selected={props["aria-selected"]}');
-    expect(sectionBar).toContain('aria-controls={props["aria-controls"]}');
-    const body = render(ViewSectionTabs, {
-      props: { view: "history", attention: { conflictedCount: 0, verdictStatus: null } },
-    }).body;
-    expect(body.match(/role="tab"/g)).toHaveLength(sectionsFor("history").length);
-    expect(body.match(/aria-selected="true"/g)).toHaveLength(1);
-    expect(body).toContain(`aria-controls="${panelId("history", "graph")}"`);
+  it("marks the active section for assistive tech, not just visually", async () => {
+    expect(navRail).toContain('aria-selected={props?.["aria-selected"]}');
+    expect(navRail).toContain('aria-controls={props?.["aria-controls"]}');
+    await repoStore.openRepo("/repo/history-nav", { allowBroken: true, activate: true });
+    try {
+      repoStore.setActiveTab("history", "graph");
+      const body = render(NavRail, { props: { conflictedCount: 0 } }).body;
+      expect(body.match(/role="tab"/g)).toHaveLength(sectionsFor("history").length);
+      expect(body.match(/aria-selected="true"/g)).toHaveLength(1);
+      expect(body).toContain(`aria-controls="${panelId("history", "graph")}"`);
+    } finally {
+      await repoStore.closeActiveTab();
+    }
   });
 
-  it("uses liquid tabs so the section strip matches the header", () => {
-    // The sections sit inside the header group's own liquid track, so they
-    // take its styling from there; a second track of their own drew a box
-    // inside the box.
-    const viewTabBar = read("ViewTabBar.svelte");
-    expect(viewTabBar).toContain("class:gp-liquid-tabs={macos}");
-    expect(viewTabBar).toContain("<ViewSectionTabs");
-    expect(sectionBar).not.toContain("class:gp-liquid-tabs");
-    expect(sectionBar).toContain("gp-liquid-selection");
-    // The label is always rendered; below 1100px an inactive tab hides it
-    // (the icon and the destination guide stand in) and the active one keeps it.
-    expect(sectionBar).toContain("data-section-label>{section.label}</span>");
+  it("always renders inline section labels in the expanded rail", () => {
+    expect(navRail).toContain("data-section-label>{section.label}</span>");
   });
 
-  it("ships a destination guide instead of a label-only title", () => {
-    expect(sectionBar).toContain("data-tip-guide={guideKey}");
-    expect(sectionBar).not.toContain('title="{section.label}');
+  it("ships a destination guide for every view section", () => {
+    expect(navRail).toContain("data-tip-guide={sectionGuideKey}");
+    const body = render(NavRail, { props: { conflictedCount: 0 } }).body;
     for (const view of ["work", "code", "history", "insights"] as const) {
-      const body = render(ViewSectionTabs, { props: { view, attention: { conflictedCount: 0, verdictStatus: null } } }).body;
       for (const section of sectionsFor(view)) {
         const key = tipGuideKey(view, section.id);
         const guide = destinationGuide(key);
