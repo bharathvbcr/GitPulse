@@ -121,10 +121,23 @@ describe("readSavedTranscript", () => {
       deadlineMs: 1000,
     };
     const read = await readSavedTranscript("term-1-a", { runId: "run-7" }, spy);
-    expect(asked).toEqual([{ sessionId: "term-1-a", maxBytes: 128 * 1024, redact: false, runId: "run-7" }]);
+    expect(asked).toEqual([{ sessionId: "term-1-a", maxBytes: 128 * 1024, redact: true, runId: "run-7" }]);
     expect(read).toEqual({ kind: "reused", reason: "a later session reused this terminal id" });
     const found = parseSavedTranscript(foundWire("mine\r\n", { run_id: "run-7" }));
     expect(found.kind === "found" && found.runId).toBe("run-7");
+  });
+
+  it("forwards explicit redact: false when the caller opts out", async () => {
+    const asked: Array<{ sessionId: string; maxBytes: number; redact: boolean; runId: string | null }> = [];
+    const spy: TranscriptDeps = {
+      read: async (args) => {
+        asked.push(args);
+        return { state: "missing" };
+      },
+      deadlineMs: 1000,
+    };
+    await readSavedTranscript("term-1-a", { redact: false }, spy);
+    expect(asked).toEqual([{ sessionId: "term-1-a", maxBytes: 128 * 1024, redact: false, runId: null }]);
   });
 
   it("reports a rejected call as failed with its reason, not as missing", async () => {

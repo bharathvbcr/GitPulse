@@ -239,6 +239,12 @@ struct Log {
     file: File,
     len: u64,
     dirty: bool,
+    /// Unfinished line bytes held until a line break (`\r` or `\n`), the
+    /// [`REDACT_LOOKBACK`] cap, a gap marker, or session close/shutdown.
+    pending: Vec<u8>,
+    /// Whether the writer is currently inside a PEM private key block
+    /// (`-----BEGIN ... PRIVATE KEY-----` seen without a matching `-----END`).
+    in_private_key: bool,
 }
 
 struct Inner {
@@ -630,13 +636,19 @@ impl Inner {
                     session: &session,
                     dropped,
                 };
-                self.append(&session, gap_marker(dropped).as_bytes());
+                self.flush_pending(&session);
+                self.write_raw(&session, gap_marker(dropped).as_bytes());
             }
             Op::Close(session) => {
                 let log = lock(&self.files).remove(&session);
                 if let Some(mut log) = log {
                     // A recording that failed already says why, in its note;
                     // an end marker would claim a close it did not have.
+                    if !self.failed(&session) {
+                        if let Err(error) = self.flush_log_pending(&session, &mut log) {
+                            self.fail(&session, error);
+                        }
+                    }
                     if !self.failed(&session) {
                         if let Err(error) = self.write_ended(&session, &mut log) {
                             self.fail(&session, error);
@@ -878,6 +890,8 @@ impl Inner {
             file,
             len,
             dirty: false,
+            pending: Vec::new(),
+            in_private_key: false,
         })
     }
 
@@ -894,7 +908,10 @@ impl Inner {
         }
     }
 
-    fn append(&self, session: &str, mut bytes: &[u8]) {
+    /// Buffers PTY output in `log.pending` until a line break (`\r` or `\n`) or
+    /// the [`REDACT_LOOKBACK`] cap arrives, then redacts and writes ready bytes
+    /// to disk so plaintext secrets are never persisted.
+    fn append(&self, session: &str, bytes: &[u8]) {
         if self.failed(session) {
             return;
         }
@@ -917,49 +934,182 @@ impl Inner {
             let Some(log) = files.get_mut(session) else {
                 return;
             };
-            while !bytes.is_empty() {
-                let room = self.limits.segment_bytes.saturating_sub(log.len);
-                if room == 0 {
-                    match self.rotate(session, log) {
-                        Ok(()) => rotated = true,
-                        Err(error) => {
-                            drop(files);
-                            if appended > 0 {
-                                let mut w = lock(&self.written);
-                                let entry = w.entry(session.to_owned()).or_insert(0);
-                                *entry = entry.saturating_add(appended);
-                            }
-                            self.fail(session, error);
-                            return;
-                        }
-                    }
-                    continue;
-                }
-                let take = usize::try_from(room).map_or(bytes.len(), |r| r.min(bytes.len()));
-                if let Err(error) = log.file.write_all(&bytes[..take]) {
-                    let path = self.path(session);
+            log.pending.extend_from_slice(bytes);
+            if let Some(last_break) = log.pending.iter().rposition(|&b| b == b'\n' || b == b'\r') {
+                let ready: Vec<u8> = log.pending.drain(..=last_break).collect();
+                let lossy = String::from_utf8_lossy(&ready);
+                let scrubbed = redact_stream_chunk(&lossy, &mut log.in_private_key);
+                if let Err(error) = self.write_to_log(
+                    session,
+                    log,
+                    scrubbed.as_bytes(),
+                    &mut appended,
+                    &mut rotated,
+                ) {
                     drop(files);
-                    if appended > 0 {
-                        let mut w = lock(&self.written);
-                        let entry = w.entry(session.to_owned()).or_insert(0);
-                        *entry = entry.saturating_add(appended);
-                    }
-                    self.fail(session, format!("{}: {error}", path.display()));
+                    self.record_written(session, appended);
+                    self.fail(session, error);
                     return;
                 }
-                log.len += take as u64;
-                log.dirty = true;
-                appended = appended.saturating_add(take as u64);
-                bytes = &bytes[take..];
+            }
+            if log.pending.len() >= REDACT_LOOKBACK {
+                let cut = utf8_complete_prefix_len(&log.pending);
+                if cut > 0 {
+                    let ready: Vec<u8> = log.pending.drain(..cut).collect();
+                    let lossy = String::from_utf8_lossy(&ready);
+                    let scrubbed = redact_stream_chunk(&lossy, &mut log.in_private_key);
+                    if let Err(error) = self.write_to_log(
+                        session,
+                        log,
+                        scrubbed.as_bytes(),
+                        &mut appended,
+                        &mut rotated,
+                    ) {
+                        drop(files);
+                        self.record_written(session, appended);
+                        self.fail(session, error);
+                        return;
+                    }
+                }
             }
         }
+        self.record_written(session, appended);
+        if rotated {
+            self.enforce();
+        }
+    }
+
+    /// Flushes any buffered partial line for `session` through the redactor
+    /// before writing a gap marker.
+    fn flush_pending(&self, session: &str) {
+        if self.failed(session) {
+            return;
+        }
+        let mut rotated = false;
+        let mut appended = 0u64;
+        {
+            let mut files = lock(&self.files);
+            let Some(log) = files.get_mut(session) else {
+                return;
+            };
+            if log.pending.is_empty() {
+                return;
+            }
+            let ready = std::mem::take(&mut log.pending);
+            let lossy = String::from_utf8_lossy(&ready);
+            let scrubbed = redact_stream_chunk(&lossy, &mut log.in_private_key);
+            if let Err(error) = self.write_to_log(
+                session,
+                log,
+                scrubbed.as_bytes(),
+                &mut appended,
+                &mut rotated,
+            ) {
+                drop(files);
+                self.record_written(session, appended);
+                self.fail(session, error);
+                return;
+            }
+        }
+        self.record_written(session, appended);
+        if rotated {
+            self.enforce();
+        }
+    }
+
+    /// Flushes `log.pending` through the redactor for an owned `Log` being
+    /// closed or shut down.
+    fn flush_log_pending(&self, session: &str, log: &mut Log) -> Result<(), String> {
+        if log.pending.is_empty() {
+            return Ok(());
+        }
+        let ready = std::mem::take(&mut log.pending);
+        let lossy = String::from_utf8_lossy(&ready);
+        let scrubbed = redact_stream_chunk(&lossy, &mut log.in_private_key);
+        let mut appended = 0u64;
+        let mut rotated = false;
+        let result = self.write_to_log(
+            session,
+            log,
+            scrubbed.as_bytes(),
+            &mut appended,
+            &mut rotated,
+        );
+        self.record_written(session, appended);
+        result
+    }
+
+    /// Writes already-prepared bytes (such as gap markers) directly to `session`'s
+    /// log without buffering or redaction.
+    fn write_raw(&self, session: &str, bytes: &[u8]) {
+        if self.failed(session) {
+            return;
+        }
+        let mut rotated = false;
+        let mut appended = 0u64;
+        {
+            let mut files = lock(&self.files);
+            if !files.contains_key(session) {
+                match self.create(session) {
+                    Ok(log) => {
+                        files.insert(session.to_owned(), log);
+                    }
+                    Err(error) => {
+                        drop(files);
+                        self.fail(session, error);
+                        return;
+                    }
+                }
+            }
+            let Some(log) = files.get_mut(session) else {
+                return;
+            };
+            if let Err(error) = self.write_to_log(session, log, bytes, &mut appended, &mut rotated)
+            {
+                drop(files);
+                self.record_written(session, appended);
+                self.fail(session, error);
+                return;
+            }
+        }
+        self.record_written(session, appended);
+        if rotated {
+            self.enforce();
+        }
+    }
+
+    fn write_to_log(
+        &self,
+        session: &str,
+        log: &mut Log,
+        mut bytes: &[u8],
+        appended: &mut u64,
+        rotated: &mut bool,
+    ) -> Result<(), String> {
+        while !bytes.is_empty() {
+            let room = self.limits.segment_bytes.saturating_sub(log.len);
+            if room == 0 {
+                self.rotate(session, log)?;
+                *rotated = true;
+                continue;
+            }
+            let take = usize::try_from(room).map_or(bytes.len(), |r| r.min(bytes.len()));
+            log.file
+                .write_all(&bytes[..take])
+                .map_err(|error| format!("{}: {error}", self.path(session).display()))?;
+            log.len += take as u64;
+            log.dirty = true;
+            *appended = appended.saturating_add(take as u64);
+            bytes = &bytes[take..];
+        }
+        Ok(())
+    }
+
+    fn record_written(&self, session: &str, appended: u64) {
         if appended > 0 {
             let mut w = lock(&self.written);
             let entry = w.entry(session.to_owned()).or_insert(0);
             *entry = entry.saturating_add(appended);
-        }
-        if rotated {
-            self.enforce();
         }
     }
 
@@ -974,11 +1124,9 @@ impl Inner {
         let mut file = Self::create_file(&current)?;
         file.write_all(CONTINUED)
             .map_err(|e| format!("{}: {e}", current.display()))?;
-        *log = Log {
-            file,
-            len: CONTINUED.len() as u64,
-            dirty: true,
-        };
+        log.file = file;
+        log.len = CONTINUED.len() as u64;
+        log.dirty = true;
         Ok(())
     }
 
@@ -994,8 +1142,13 @@ impl Inner {
     }
 
     fn close_all(&self) {
-        let logs: Vec<Log> = lock(&self.files).drain().map(|(_, log)| log).collect();
-        for log in logs {
+        let logs: Vec<(String, Log)> = lock(&self.files).drain().collect();
+        for (session, mut log) in logs {
+            if !self.failed(&session) {
+                if let Err(error) = self.flush_log_pending(&session, &mut log) {
+                    self.fail(&session, error);
+                }
+            }
             if let Err(error) = log.file.sync_data() {
                 log::warn!(target: "terminal_host", "a transcript could not be synced as the host stopped: {error}");
             }
@@ -1576,6 +1729,86 @@ fn key_marker(lower: &str, tag: &str) -> Option<(usize, usize)> {
         at = start + tag.len();
     }
     None
+}
+
+/// Returns the length of `bytes` excluding any trailing incomplete UTF-8
+/// sequence (at most 3 bytes), so multi-byte characters split across chunks
+/// are not turned into U+FFFD replacement characters.
+fn utf8_complete_prefix_len(bytes: &[u8]) -> usize {
+    let check_from = bytes.len().saturating_sub(3);
+    for start in (check_from..bytes.len()).rev() {
+        let b = bytes[start];
+        if (b & 0xC0) == 0x80 {
+            continue;
+        }
+        if b < 0x80 {
+            return bytes.len();
+        }
+        return match std::str::from_utf8(&bytes[start..]) {
+            Ok(_) => bytes.len(),
+            Err(e) if e.error_len().is_none() => start,
+            Err(_) => bytes.len(),
+        };
+    }
+    bytes.len()
+}
+
+/// Redacts each line body in `text` via [`crate::ledger::redact::text`] while
+/// preserving original `\r` / `\n` terminators verbatim. Stripping `\r` before
+/// calling `ledger::redact::text` ensures end-of-line contextual patterns
+/// (such as `Authorization:` and `Cookie:` headers) still match on PTY `\r\n`
+/// output and across chunks split between `\r` and `\n`.
+fn redact_lines(text: &str, out: &mut String) {
+    let mut rest = text;
+    while !rest.is_empty() {
+        if let Some(pos) = rest.find(['\r', '\n']) {
+            if pos > 0 {
+                out.push_str(&crate::ledger::redact::text(&rest[..pos]));
+            }
+            let after = &rest[pos..];
+            let term_len = after
+                .find(|c| c != '\r' && c != '\n')
+                .unwrap_or(after.len());
+            out.push_str(&after[..term_len]);
+            rest = &after[term_len..];
+        } else {
+            out.push_str(&crate::ledger::redact::text(rest));
+            break;
+        }
+    }
+}
+
+/// Scrubs a chunk of streaming transcript text, tracking multi-line PEM private
+/// key blocks across chunk boundaries via `in_private_key` and delegating
+/// non-key segments to [`crate::ledger::redact::text`].
+fn redact_stream_chunk(text: &str, in_private_key: &mut bool) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    while !rest.is_empty() {
+        if *in_private_key {
+            let lower = rest.to_ascii_lowercase();
+            if let Some((_, end_to)) = key_marker(&lower, "-----end") {
+                *in_private_key = false;
+                rest = &rest[end_to..];
+            } else {
+                break;
+            }
+        } else {
+            let lower = rest.to_ascii_lowercase();
+            if let Some((begin_start, begin_to)) = key_marker(&lower, "-----begin") {
+                if begin_start > 0 {
+                    redact_lines(&rest[..begin_start], &mut out);
+                }
+                out.push_str("<private key redacted>");
+                *in_private_key = true;
+                rest = &rest[begin_to..];
+            } else {
+                redact_lines(rest, &mut out);
+                break;
+            }
+        }
+    }
+    out
 }
 
 /// `text` with a private key's body masked when the text starts inside it: the

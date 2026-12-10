@@ -63,7 +63,8 @@ fn names(dir: &Path) -> Vec<String> {
 fn output_is_appended_in_order_and_the_files_are_the_users_alone() {
     let dir = private_tempdir();
     let store = store(&dir, small());
-    let expected = stream(200);
+    let mut expected = stream(199);
+    expected.push(b'\n');
     let running = store.arm("term-1-1", None).unwrap();
     for piece in expected.chunks(37) {
         running.chunk(piece);
@@ -437,7 +438,9 @@ fn a_directory_over_its_total_drops_the_oldest_finished_session_and_never_a_runn
         },
     );
     let running = store.arm("term-1-9", None).unwrap();
-    running.chunk(&stream(200));
+    let mut live_line = stream(199);
+    live_line.push(b'\n');
+    running.chunk(&live_line);
     for session in ["term-1-1", "term-1-2"] {
         record(&store, session, &stream(200), 200);
     }
@@ -528,9 +531,9 @@ fn a_session_that_never_started_leaves_nothing_but_a_running_one_is_never_discar
     let dir = private_tempdir();
     let store = store(&dir, small());
     let tap = store.arm("term-1-1", None).unwrap();
-    tap.chunk(b"live");
+    tap.chunk(b"live\n");
     store.discard("term-1-1");
-    assert_eq!(tail(store.read("term-1-1", 100, false, None)).0, b"live");
+    assert_eq!(tail(store.read("term-1-1", 100, false, None)).0, b"live\n");
     drop(tap);
     store.discard("term-1-1");
     assert_eq!(
@@ -577,13 +580,194 @@ fn a_read_can_mask_secrets_before_they_leave_the_host() {
         format!("pushing with {secret} now\r\n").as_bytes(),
         64,
     );
+    assert!(store.flush(Duration::from_secs(5)));
+    // Write-time redaction ensures the plaintext secret never reaches disk.
+    let on_disk = std::fs::read_to_string(files(&dir).join("term-1-1.log")).unwrap();
+    assert!(!on_disk.contains(secret), "{on_disk}");
+    assert!(on_disk.contains("pushing with"), "{on_disk}");
+
     let (raw, plain) = tail(store.read("term-1-1", 4096, false, None));
-    assert!(String::from_utf8(raw).unwrap().contains(secret));
+    let raw_text = String::from_utf8(raw).unwrap();
+    assert!(!raw_text.contains(secret), "{raw_text}");
+    assert!(raw_text.contains("pushing with"), "{raw_text}");
     assert!(!plain.redacted);
+
     let (masked, tail) = tail(store.read("term-1-1", 4096, true, None));
     let masked = String::from_utf8(masked).unwrap();
     assert!(!masked.contains(secret), "{masked}");
     assert!(masked.contains("pushing with"));
+    assert!(tail.redacted);
+}
+
+#[test]
+fn chunk_split_vendor_token_is_redacted_before_reaching_disk() {
+    let dir = private_tempdir();
+    let store = store(&dir, small());
+    let secret = "ghp_0123456789abcdefghijklmnopqrstuvwxyzA";
+    let tap = store.arm("term-1-1", None).unwrap();
+    tap.chunk(b"token=ghp_01234");
+    assert!(store.flush(Duration::from_secs(5)));
+    // Unfinished line stays in `pending` so split prefix cannot leak to disk.
+    let partial = std::fs::read_to_string(files(&dir).join("term-1-1.log")).unwrap();
+    assert!(!partial.contains("ghp_01234"), "{partial}");
+    tap.chunk(b"56789abcdefghij");
+    tap.chunk(b"klmnopqrstuvwxyzA\r\n");
+    drop(tap);
+    assert!(store.flush(Duration::from_secs(5)));
+    let on_disk = std::fs::read_to_string(files(&dir).join("term-1-1.log")).unwrap();
+    assert!(!on_disk.contains(secret), "{on_disk}");
+    assert!(on_disk.contains("token="), "{on_disk}");
+}
+
+#[test]
+fn contextual_secrets_are_redacted_at_write_time() {
+    let dir = private_tempdir();
+    let store = store(
+        &dir,
+        Limits {
+            segment_bytes: 1024 * 1024,
+            ..small()
+        },
+    );
+    let pass = "Zq7Lw9Xv2Rk8Tn5Jm3Hs6Bd1Fg0CaPe4Yu";
+    let bearer = "eyJhbGciOiJIUzI1NiJ9.opaqueBearerSecretPayload12345";
+    record(
+        &store,
+        "term-1-1",
+        format!("password={pass}\r\nAuthorization: Bearer {bearer}\r\n").as_bytes(),
+        17,
+    );
+    assert!(store.flush(Duration::from_secs(5)));
+    let on_disk = std::fs::read_to_string(files(&dir).join("term-1-1.log")).unwrap();
+    assert!(!on_disk.contains(pass), "{on_disk}");
+    assert!(!on_disk.contains(bearer), "{on_disk}");
+    assert!(on_disk.contains("password="), "{on_disk}");
+}
+
+#[test]
+fn multiline_private_key_split_across_chunks_is_redacted_at_write_time() {
+    let dir = private_tempdir();
+    let store = store(&dir, small());
+    let body_line = "MIIEowIBAAKCAQEA0123456789abcdef0123456789abcdef";
+    let tap = store.arm("term-1-1", None).unwrap();
+    tap.chunk(b"before\r\n-----BEGIN RSA ");
+    tap.chunk(b"PRIVATE KEY-----\r\n");
+    for _ in 0..8 {
+        tap.chunk(format!("{body_line}\r\n").as_bytes());
+    }
+    tap.chunk(b"-----END RSA ");
+    tap.chunk(b"PRIVATE KEY-----\r\nafter\r\n");
+    drop(tap);
+    assert!(store.flush(Duration::from_secs(5)));
+
+    let mut all_disk = String::new();
+    for path in [
+        files(&dir).join("term-1-1.log.1"),
+        files(&dir).join("term-1-1.log"),
+    ] {
+        if path.exists() {
+            all_disk.push_str(&std::fs::read_to_string(path).unwrap());
+        }
+    }
+    assert!(!all_disk.contains(body_line), "{all_disk}");
+    assert!(all_disk.contains("<private key redacted>"), "{all_disk}");
+    assert!(all_disk.contains("before"), "{all_disk}");
+    assert!(all_disk.contains("after"), "{all_disk}");
+}
+
+#[test]
+fn missing_trailing_newline_is_redacted_on_close_and_before_gap() {
+    let dir = private_tempdir();
+    let store = store(
+        &dir,
+        Limits {
+            segment_bytes: 1024 * 1024,
+            ..small()
+        },
+    );
+    let secret = "ghp_0123456789abcdefghijklmnopqrstuvwxyzA";
+    // On close: no trailing newline at all.
+    record(
+        &store,
+        "term-1-1",
+        format!("prefix {secret}").as_bytes(),
+        10,
+    );
+    assert!(store.flush(Duration::from_secs(5)));
+    let on_disk = std::fs::read_to_string(files(&dir).join("term-1-1.log")).unwrap();
+    assert!(!on_disk.contains(secret), "{on_disk}");
+    assert!(on_disk.contains("prefix "), "{on_disk}");
+
+    // Before gap: partial line flushed through redactor ahead of gap marker.
+    let tap = store.arm("term-1-2", None).unwrap();
+    assert!(store.flush(Duration::from_secs(5)));
+    {
+        let mut queue = lock(&store.inner.queue);
+        queue.push(
+            Op::Data(
+                "term-1-2".into(),
+                format!("before-gap {secret}").into_bytes(),
+            ),
+            0,
+        );
+        queue.gaps.insert("term-1-2".into(), 42);
+        queue.mark_gap("term-1-2", 0);
+    }
+    store.inner.work.notify_one();
+    drop(tap);
+    assert!(store.flush(Duration::from_secs(5)));
+    let on_disk = std::fs::read_to_string(files(&dir).join("term-1-2.log")).unwrap();
+    assert!(!on_disk.contains(secret), "{on_disk}");
+    assert!(on_disk.contains("before-gap "), "{on_disk}");
+    assert!(
+        on_disk.contains("42 bytes of output were not recorded]"),
+        "{on_disk}"
+    );
+}
+
+#[test]
+fn incomplete_utf8_sequence_across_cap_boundary_is_preserved() {
+    let dir = private_tempdir();
+    let store = store(
+        &dir,
+        Limits {
+            segment_bytes: 1024 * 1024,
+            ..small()
+        },
+    );
+    let rocket = "🚀".as_bytes();
+    assert_eq!(rocket.len(), 4);
+    let mut chunk1 = vec![b'a'; REDACT_LOOKBACK - 1];
+    chunk1.extend_from_slice(&rocket[..2]);
+    let mut chunk2 = rocket[2..].to_vec();
+    chunk2.push(b'\n');
+
+    let tap = store.arm("term-1-1", None).unwrap();
+    tap.chunk(&chunk1);
+    assert!(store.flush(Duration::from_secs(5)));
+    tap.chunk(&chunk2);
+    drop(tap);
+    assert!(store.flush(Duration::from_secs(5)));
+
+    let (got, _) = tail(store.read("term-1-1", MAX_TRANSCRIPT_TAIL_BYTES, false, None));
+    let text = String::from_utf8(got).unwrap();
+    assert!(!text.contains('\u{FFFD}'), "UTF-8 sequence was split");
+    assert!(text.ends_with("🚀\n"));
+}
+
+#[test]
+fn preexisting_raw_legacy_log_is_masked_on_read_when_redact_is_true() {
+    let dir = private_tempdir();
+    let store = store(&dir, small());
+    let secret = "ghp_0123456789abcdefghijklmnopqrstuvwxyzA";
+    let legacy_path = files(&dir).join("term-1-1.log");
+    std::fs::write(&legacy_path, format!("legacy {secret}\r\n")).unwrap();
+    std::fs::set_permissions(&legacy_path, std::fs::Permissions::from_mode(0o600)).unwrap();
+
+    let (masked, tail) = tail(store.read("term-1-1", 4096, true, None));
+    let masked = String::from_utf8(masked).unwrap();
+    assert!(!masked.contains(secret), "{masked}");
+    assert!(masked.contains("legacy "), "{masked}");
     assert!(tail.redacted);
 }
 
@@ -628,12 +812,16 @@ fn a_recording_failure_is_remembered_by_the_host_that_reads_it_later() {
     {
         let store = store(&dir, small());
         let tap = store.arm("term-1-1", None).unwrap();
-        tap.chunk(&stream(100));
+        let mut first = stream(99);
+        first.push(b'\n');
+        tap.chunk(&first);
         assert!(store.flush(Duration::from_secs(5)));
         // The next rotation cannot happen: its target is a directory.
         let previous = files(&dir).join("term-1-1.log.1");
         std::fs::create_dir(&previous).unwrap();
-        tap.chunk(&stream(300));
+        let mut second = stream(299);
+        second.push(b'\n');
+        tap.chunk(&second);
         assert!(store.flush(Duration::from_secs(5)));
         std::fs::remove_dir(&previous).unwrap();
         let (_, now) = tail(store.read("term-1-1", 4096, false, None));
