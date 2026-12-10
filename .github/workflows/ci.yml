@@ -23,7 +23,7 @@ env:
   # re-vendor moves this with it: `bun run check:vendor-schema` below fails the
   # job when the schema numbers disagree, and scripts/devmap-pin-contract.test.ts
   # fails when this is not the commit VENDOR.json records for the devmap crates.
-  DEVMAP_REV: 50c59247868fa3ffa0a9958ffefe97ce8e29e918
+  DEVMAP_REV: c2a294b07ef9269236d23ad3ab8f0d1d08c2cb90
   # The Manvi commit the MANVI gate tests run against (see the manvi steps).
   # Its own scripts/module-pins.txt pins the DevCouncil and gusset it builds with.
   MANVI_REV: 1b32e25ad3fdc3a9ceb7100a345b0fa885d6526f
@@ -729,6 +729,14 @@ jobs:
       - name: Protocol Crate Tests
         if: ${{ !cancelled() }}
         run: cargo test --manifest-path src-tauri/crates/waylode-protocol/Cargo.toml --locked --no-fail-fast -- --test-threads=1
+
+      - name: DevMap Accuracy Smoke Tests
+        if: ${{ !cancelled() }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          CARGO_RESOLVER_INCOMPATIBLE_PUBLISH_AGE=allow cargo test --manifest-path src-tauri/vendored/devmap-accuracy-smoke/Cargo.toml -p devmap-accuracy-smoke --target-dir "${RUNNER_TEMP:-/tmp}/devmap-accuracy-smoke-target" -- --test-threads=1
+          rm -f src-tauri/vendored/devmap-accuracy-smoke/Cargo.lock
 
       - name: Descriptor inheritance under concurrent spawns
         # The test is #[ignore]d out of the suite above: it is a 12,003-spawn,
