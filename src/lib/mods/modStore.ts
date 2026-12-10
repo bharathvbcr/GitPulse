@@ -1,7 +1,8 @@
-import { get, writable } from "svelte/store";
+import { derived, get, writable, type Readable } from "svelte/store";
 import { invoke } from "../ipc/invoke";
 import { featureStore } from "../features/featureStore";
 import { slotRegistry, isSlotId, type SlotContribution, type SlotContributionNode } from "../ui/slotRegistry";
+import { validateTheme, type GitPulseTheme } from "../ui/appearance/themeSchema";
 import type { ModsSnapshot, ModsState } from "./types";
 import type { ModPaletteCommandInput } from "../palette/actionRegistry";
 
@@ -187,6 +188,38 @@ function createModStore() {
 }
 
 export const modStore = createModStore();
+
+/**
+ * Extracts and validates `waylode-theme/1` payloads from active mods, ordered
+ * from lowest to highest priority (ascending `manifest.tier`, preserving
+ * registry order within the same tier) for `planAppearance`. Returns `[]` when
+ * safe mode is active.
+ */
+export function extractActiveModThemes(snapshot: ModsSnapshot): GitPulseTheme[] {
+  if (snapshot.safeMode) return [];
+  const activeMods = snapshot.mods
+    .filter((mod) => mod.active && Array.isArray(mod.themes) && mod.themes.length > 0)
+    .sort((a, b) => a.manifest.tier - b.manifest.tier);
+  const themes: GitPulseTheme[] = [];
+  for (const mod of activeMods) {
+    for (const raw of mod.themes ?? []) {
+      const checked = validateTheme(raw);
+      if (checked.ok) {
+        themes.push(checked.theme);
+      }
+    }
+  }
+  return themes;
+}
+
+/**
+ * Validated themes contributed by active mods, ordered lowest to highest
+ * priority. Emits `[]` whenever mods are disabled or safe mode is active.
+ */
+export const activeModThemes: Readable<readonly GitPulseTheme[]> = derived(
+  modStore,
+  ($snapshot) => extractActiveModThemes($snapshot),
+);
 
 export function activeModPaletteCommands(snapshot: ModsSnapshot): ModPaletteCommandInput[] {
   if (snapshot.safeMode) return [];

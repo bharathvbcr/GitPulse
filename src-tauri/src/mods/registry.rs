@@ -1,6 +1,7 @@
 use super::css_sanitizer::{sanitize_mod_css, MAX_MOD_CSS_BYTES};
-use super::schema::{is_valid_mod_id, validate_manifest_json, ModManifest};
+use super::schema::{is_valid_mod_id, validate_manifest_json, ModManifest, MAX_MOD_THEME_BYTES};
 use serde::{Deserialize, Serialize};
+use serde_json::Value;
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, HashSet};
 use std::fs;
@@ -30,6 +31,9 @@ pub struct InstalledModView {
     /// is `sanitized_css` in full (the file is capped at 64 KiB).
     pub css_bytes: Option<usize>,
     pub css_warnings: Vec<String>,
+    /// Parsed JSON payloads for `manifest.themes`, validated on the frontend by
+    /// `themeSchema.ts` before reaching `planAppearance`.
+    pub themes: Vec<Value>,
     pub blocked_by_features: Vec<String>,
     pub error: Option<String>,
     pub install_dir: String,
@@ -59,15 +63,26 @@ pub fn sha256_hex_bytes(bytes: &[u8]) -> String {
     out
 }
 
-/// The hash a person's consent is bound to: the manifest text and the CSS
-/// bytes, exactly as read. The same buffers are then sanitised, so what was
-/// hashed is what is applied.
-pub fn compute_mod_content_hash(raw_manifest: &str, css: Option<&[u8]>) -> String {
+/// The hash a person's consent is bound to: the manifest text, CSS bytes, and
+/// bundled theme JSON bytes, exactly as read. The same buffers are then
+/// sanitised and parsed, so what was hashed is what is applied.
+pub fn compute_mod_content_hash(
+    raw_manifest: &str,
+    css: Option<&[u8]>,
+    themes: &[(&str, &[u8])],
+) -> String {
     let mut hasher = Sha256::new();
     hasher.update(raw_manifest.as_bytes());
     hasher.update(b"\0css:");
     if let Some(css_bytes) = css {
         hasher.update(css_bytes);
+    }
+    for (rel, bytes) in themes {
+        hasher.update(b"\0theme:");
+        hasher.update(rel.as_bytes());
+        hasher.update(b"\0");
+        hasher.update((bytes.len() as u64).to_le_bytes());
+        hasher.update(bytes);
     }
     let digest = hasher.finalize();
     let mut out = String::with_capacity(digest.len() * 2);
@@ -78,13 +93,13 @@ pub fn compute_mod_content_hash(raw_manifest: &str, css: Option<&[u8]>) -> Strin
     out
 }
 
-/// Reads a mod's CSS once, at most one byte past the cap so an oversized file
-/// is seen as oversized without being read whole.
-fn read_css_capped(path: &Path) -> std::io::Result<Vec<u8>> {
+/// Reads a mod file once, at most one byte past `max_bytes` so an oversized
+/// file is seen as oversized without being read whole.
+fn read_file_capped(path: &Path, max_bytes: usize) -> std::io::Result<Vec<u8>> {
     use std::io::Read;
     let mut bytes = Vec::new();
     fs::File::open(path)?
-        .take(MAX_MOD_CSS_BYTES as u64 + 1)
+        .take(max_bytes as u64 + 1)
         .read_to_end(&mut bytes)?;
     Ok(bytes)
 }
@@ -93,23 +108,40 @@ fn read_css_capped(path: &Path) -> std::io::Result<Vec<u8>> {
 struct ModFiles {
     manifest: ModManifest,
     css: Option<Result<Vec<u8>, String>>,
+    themes: Vec<(String, Result<Vec<u8>, String>)>,
     hash: String,
 }
 
 fn read_mod_files(dir: &Path, raw: &str) -> Result<ModFiles, Vec<String>> {
     let manifest = validate_manifest_json(raw)?;
     let css = manifest.css_file.as_ref().map(|rel| {
-        read_css_capped(&dir.join(rel)).map_err(|e| format!("Missing mod CSS file '{rel}': {e}"))
+        read_file_capped(&dir.join(rel), MAX_MOD_CSS_BYTES)
+            .map_err(|e| format!("Missing mod CSS file '{rel}': {e}"))
     });
+    let themes: Vec<(String, Result<Vec<u8>, String>)> = manifest
+        .themes
+        .iter()
+        .map(|rel| {
+            let res = read_file_capped(&dir.join(rel), MAX_MOD_THEME_BYTES)
+                .map_err(|e| format!("Missing mod theme file '{rel}': {e}"));
+            (rel.clone(), res)
+        })
+        .collect();
+    let theme_slices: Vec<(&str, &[u8])> = themes
+        .iter()
+        .filter_map(|(rel, res)| res.as_ref().ok().map(|b| (rel.as_str(), b.as_slice())))
+        .collect();
     let hash = compute_mod_content_hash(
         raw,
         css.as_ref()
             .and_then(|r| r.as_ref().ok())
             .map(Vec::as_slice),
+        &theme_slices,
     );
     Ok(ModFiles {
         manifest,
         css,
+        themes,
         hash,
     })
 }
@@ -264,6 +296,7 @@ impl ModRegistry {
                     Ok(ModFiles {
                         manifest,
                         css,
+                        themes,
                         hash: content_sha256,
                     }) => {
                         let approved = self
@@ -317,6 +350,35 @@ impl ModRegistry {
                             }
                         }
 
+                        let mut parsed_themes = Vec::new();
+                        for (rel, theme_res) in themes {
+                            match theme_res {
+                                Err(e) => {
+                                    if error.is_none() {
+                                        error = Some(e);
+                                    }
+                                }
+                                Ok(bytes) if bytes.len() > MAX_MOD_THEME_BYTES => {
+                                    if error.is_none() {
+                                        error = Some(format!(
+                                            "Mod theme file '{rel}' exceeds {} KiB limit",
+                                            MAX_MOD_THEME_BYTES / 1024
+                                        ));
+                                    }
+                                }
+                                Ok(bytes) => match serde_json::from_slice::<Value>(&bytes) {
+                                    Ok(val) => parsed_themes.push(val),
+                                    Err(e) => {
+                                        if error.is_none() {
+                                            error = Some(format!(
+                                                "Invalid mod theme JSON '{rel}': {e}"
+                                            ));
+                                        }
+                                    }
+                                },
+                            }
+                        }
+
                         let blocked_by_features: Vec<String> = manifest
                             .requires_features
                             .iter()
@@ -341,6 +403,7 @@ impl ModRegistry {
                             sanitized_css,
                             css_bytes,
                             css_warnings,
+                            themes: parsed_themes,
                             blocked_by_features,
                             error,
                             install_dir: dir.to_string_lossy().into_owned(),
@@ -363,6 +426,7 @@ impl ModRegistry {
                                 tier: 1,
                                 requires_features: Vec::new(),
                                 css_file: None,
+                                themes: Vec::new(),
                                 palette_commands: Vec::new(),
                                 slots: Vec::new(),
                             },
@@ -374,6 +438,7 @@ impl ModRegistry {
                             sanitized_css: None,
                             css_bytes: None,
                             css_warnings: Vec::new(),
+                            themes: Vec::new(),
                             blocked_by_features: Vec::new(),
                             error: Some(errs.join("; ")),
                             install_dir: dir.to_string_lossy().into_owned(),
@@ -621,9 +686,92 @@ mod tests {
         let css = fs::read(dir.join("theme.css")).unwrap();
         assert_eq!(
             view.content_sha256,
-            compute_mod_content_hash(&raw, Some(&css))
+            compute_mod_content_hash(&raw, Some(&css), &[])
         );
-        assert_ne!(view.content_sha256, compute_mod_content_hash(&raw, None));
+        assert_ne!(
+            view.content_sha256,
+            compute_mod_content_hash(&raw, None, &[])
+        );
+    }
+
+    #[test]
+    fn bundled_theme_json_files_are_parsed_and_covered_by_content_hash() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().join("theme-pack");
+        fs::create_dir_all(dir.join("themes")).unwrap();
+        let manifest = serde_json::json!({
+            "schema": MOD_SCHEMA_ID,
+            "id": "theme-pack",
+            "name": "Theme Pack",
+            "version": "1.0.0",
+            "themes": ["themes/dark.json"]
+        });
+        let dark_v1 = serde_json::json!({
+            "schema": "waylode-theme/1",
+            "name": "Midnight",
+            "appearance": "dark",
+            "colors": { "base": "#0d1117", "accent": "#58a6ff" }
+        });
+        fs::write(dir.join("manifest.json"), manifest.to_string()).unwrap();
+        fs::write(dir.join("themes/dark.json"), dark_v1.to_string()).unwrap();
+
+        let mut reg = ModRegistry::load(tmp.path());
+        enable(&mut reg, "theme-pack");
+        let snap1 = reg.snapshot(&[]);
+        assert!(snap1.mods[0].active);
+        assert_eq!(snap1.mods[0].themes.len(), 1);
+        assert_eq!(snap1.mods[0].themes[0]["name"], "Midnight");
+        let hash1 = snap1.mods[0].content_sha256.clone();
+
+        // Changing a single byte in a bundled theme invalidates content_sha256 and consent.
+        let dark_v2 = serde_json::json!({
+            "schema": "waylode-theme/1",
+            "name": "Midnigh7",
+            "appearance": "dark",
+            "colors": { "base": "#0d1117", "accent": "#58a6ff" }
+        });
+        fs::write(dir.join("themes/dark.json"), dark_v2.to_string()).unwrap();
+        let snap2 = reg.snapshot(&[]);
+        assert_ne!(snap2.mods[0].content_sha256, hash1);
+        assert!(snap2.mods[0].needs_consent);
+        assert!(!snap2.mods[0].active);
+    }
+
+    #[test]
+    fn oversized_or_invalid_theme_json_sets_error_and_disables_mod() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().join("bad-theme");
+        fs::create_dir_all(dir.join("themes")).unwrap();
+        let manifest = serde_json::json!({
+            "schema": MOD_SCHEMA_ID,
+            "id": "bad-theme",
+            "name": "Bad Theme",
+            "version": "1.0.0",
+            "themes": ["themes/dark.json"]
+        });
+        fs::write(dir.join("manifest.json"), manifest.to_string()).unwrap();
+
+        // Malformed JSON
+        fs::write(dir.join("themes/dark.json"), "{ not valid json").unwrap();
+        let snap = ModRegistry::load(tmp.path()).snapshot(&[]);
+        assert!(!snap.mods[0].active);
+        assert!(snap.mods[0]
+            .error
+            .as_deref()
+            .is_some_and(|e| e.contains("Invalid mod theme JSON")));
+
+        // Oversized JSON (> MAX_MOD_THEME_BYTES)
+        fs::write(
+            dir.join("themes/dark.json"),
+            " ".repeat(MAX_MOD_THEME_BYTES + 10),
+        )
+        .unwrap();
+        let snap = ModRegistry::load(tmp.path()).snapshot(&[]);
+        assert!(!snap.mods[0].active);
+        assert!(snap.mods[0]
+            .error
+            .as_deref()
+            .is_some_and(|e| e.contains("exceeds")));
     }
 
     #[test]

@@ -24,6 +24,7 @@ export interface ModManifest {
   readonly tier: number;
   readonly requires_features: readonly string[];
   readonly css_file?: string | null;
+  readonly themes?: readonly string[];
   readonly palette_commands: readonly ModPaletteCommand[];
   readonly slots: readonly ModSlotContributionManifest[];
 }
@@ -39,6 +40,7 @@ export interface InstalledModView {
   /** Size of the CSS file as read; `sanitizedCss` is all of what would apply. */
   readonly cssBytes?: number | null;
   readonly cssWarnings: string[];
+  readonly themes?: unknown[];
   readonly blockedByFeatures: string[];
   readonly error: string | null;
   readonly installDir: string;

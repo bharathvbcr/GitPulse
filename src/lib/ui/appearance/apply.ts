@@ -713,6 +713,7 @@ const floorStore = writable<number>(0);
 export const appearanceMaterialFloor: Readable<number> = { subscribe: floorStore.subscribe };
 
 const NO_CUSTOM_BACKDROP: Readable<CustomBackdrop> = { subscribe: (run) => (run({ status: "none" }), () => {}) };
+const NO_MOD_THEMES: Readable<readonly GitPulseTheme[]> = { subscribe: (run) => (run([]), () => {}) };
 
 export interface AppearanceSources {
   readonly prefs: Readable<AppearancePrefs>;
@@ -720,6 +721,8 @@ export interface AppearanceSources {
   readonly platform: Readable<{ readonly native_material: boolean }>;
   /** The reader's own wallpaper image; omitted where there is none to read. */
   readonly customBackdrop?: Readable<CustomBackdrop>;
+  /** Validated theme layers contributed by active mods (lowest to highest priority). */
+  readonly modThemes?: Readable<readonly GitPulseTheme[]>;
   readonly target?: AppearanceTarget | null;
 }
 
@@ -732,16 +735,23 @@ export function installAppearance(sources: AppearanceSources): () => void {
   const target = sources.target ?? (typeof document === "undefined" ? null : document.documentElement);
   if (!target) return () => {};
   const combined = derived(
-    [sources.prefs, sources.theme, sources.platform, sources.customBackdrop ?? NO_CUSTOM_BACKDROP],
-    ([prefs, theme, platform, customBackdrop]) => ({
+    [
+      sources.prefs,
+      sources.theme,
+      sources.platform,
+      sources.customBackdrop ?? NO_CUSTOM_BACKDROP,
+      sources.modThemes ?? NO_MOD_THEMES,
+    ],
+    ([prefs, theme, platform, customBackdrop, modThemes]) => ({
       prefs,
       theme,
       nativeMaterial: platform.native_material,
       customBackdrop,
+      modThemes,
     }),
   );
-  return combined.subscribe(({ prefs, theme, nativeMaterial, customBackdrop }) => {
-    const plan = planAppearance(prefs, { theme, nativeMaterial, customBackdrop });
+  return combined.subscribe(({ prefs, theme, nativeMaterial, customBackdrop, modThemes }) => {
+    const plan = planAppearance(prefs, { theme, nativeMaterial, customBackdrop, modThemes });
     floorStore.set(plan.materialFloor);
     // Order matters: the override first, so the `applyAccent` below (and the one
     // App.svelte runs on every accent change) writes the same value.
