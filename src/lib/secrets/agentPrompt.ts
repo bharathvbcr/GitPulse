@@ -36,8 +36,9 @@ export function formatSecretsScanSnapshot(report: SecretsReport): string {
         ? `${safeText(finding.rule_name)} (${safeText(finding.rule_id)})`
         : safeText(finding.rule_id);
       const same = sizes.get(finding.secret_group) ?? 0;
+      const commit = finding.commit_oid ? ` (commit ${safeText(finding.commit_oid.slice(0, 8))})` : "";
       lines.push(
-        `- [${LOCATION_COPY[finding.location].label}] ${where} — ${rule}` +
+        `- [${LOCATION_COPY[finding.location].label}] ${where}${commit} — ${rule}` +
           `${finding.confidence ? `, ${safeText(finding.confidence)} confidence` : ""}` +
           `${same > 1 ? `, same value in ${same} locations` : ""}`,
       );

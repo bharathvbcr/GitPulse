@@ -46,8 +46,33 @@ fn scan_jobs() -> usize {
         .max(1)
 }
 
+/// Whether Kingfisher scans only the working tree or full Git commit history.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum GitHistoryMode {
+    /// Working tree only (`--git-history none`). Default for automatic and
+    /// standard Rescan invocations.
+    #[default]
+    None,
+    /// Full Git commit history (`--git-history full`). Opt-in deep scan only.
+    Full,
+}
+
+impl GitHistoryMode {
+    /// CLI argument value passed after `--git-history`.
+    pub fn as_arg(self) -> &'static str {
+        match self {
+            Self::None => "none",
+            Self::Full => "full",
+        }
+    }
+}
+
 /// Fixed argv after the binary path. Nothing else — no repo config, no
-/// self-update, no validation, no git history.
+/// self-update, no validation.
+///
+/// `--git-history` is parameterized via [`GitHistoryMode`]: automatic and
+/// standard Rescan runs pass [`GitHistoryMode::None`], and only an explicit
+/// history deep-scan request passes [`GitHistoryMode::Full`].
 ///
 /// `--no-dedup` because Kingfisher's default reports one location per secret
 /// value: the same token in two files rendered as one row, and rotating it
@@ -58,7 +83,11 @@ fn scan_jobs() -> usize {
 /// `excluded` are absolute directories left out with `--exclude`
 /// ([`super::report::scan_exclusions`] chooses them and keeps out any path
 /// that would read as a glob).
-pub fn build_scan_argv(repo: impl AsRef<Path>, excluded: &[PathBuf]) -> Vec<String> {
+pub fn build_scan_argv(
+    repo: impl AsRef<Path>,
+    excluded: &[PathBuf],
+    history: GitHistoryMode,
+) -> Vec<String> {
     let mut argv: Vec<String> = vec![
         "--no-update-check".into(),
         "scan".into(),
@@ -67,7 +96,7 @@ pub fn build_scan_argv(repo: impl AsRef<Path>, excluded: &[PathBuf]) -> Vec<Stri
         "json".into(),
         "--no-validate".into(),
         "--git-history".into(),
-        "none".into(),
+        history.as_arg().into(),
         "--redact".into(),
         "--no-dedup".into(),
         "--confidence".into(),
@@ -290,6 +319,7 @@ pub fn report_from_exit(status: i32, stdout: &[u8], version: Option<String>) -> 
             nested_repos_scanned: nested_repos_scanning_enabled(),
             max_file_size_mb: MAX_FILE_SIZE_MB,
             excluded_paths: Vec::new(),
+            history_scanned: false,
         },
     )
 }
@@ -472,6 +502,7 @@ pub fn scan_with_binary(
     binary: &Path,
     mut ticket: ScanTicket,
     deadline: Duration,
+    history: GitHistoryMode,
 ) -> SecretsReport {
     let _running = RUNNING.lock().unwrap_or_else(PoisonError::into_inner);
     if ticket.superseded() {
@@ -490,7 +521,7 @@ pub fn scan_with_binary(
         .iter()
         .map(|rel| repo.join(rel.trim_end_matches('/')))
         .collect();
-    let argv = build_scan_argv(repo, &excluded);
+    let argv = build_scan_argv(repo, &excluded, history);
     let jobs = argv_value(&argv, "--jobs");
     let mut cmd = scrubbed_command(binary);
     cmd.args(&argv);
@@ -570,6 +601,7 @@ pub fn scan_with_binary(
             nested_repos_scanned: nested_repos_scanning_enabled(),
             max_file_size_mb: MAX_FILE_SIZE_MB,
             excluded_paths,
+            history_scanned: history == GitHistoryMode::Full,
         },
     );
     if !report.ok {

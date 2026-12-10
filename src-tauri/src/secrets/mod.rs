@@ -25,8 +25,8 @@ pub use primary::scan_working_tree;
 pub use report::MAX_FINDINGS;
 pub use run::{
     build_scan_argv, build_scrubbed_env, build_version_argv, nested_repos_scanning_enabled,
-    report_from_exit, resolve_kingfisher, scan_with_binary, ScanTicket, MAX_FILE_SIZE_MB,
-    SCAN_DEADLINE, STDOUT_CAP, SUCCESS_EXITS,
+    report_from_exit, resolve_kingfisher, scan_with_binary, GitHistoryMode, ScanTicket,
+    MAX_FILE_SIZE_MB, SCAN_DEADLINE, STDOUT_CAP, SUCCESS_EXITS,
 };
 
 // Its Kingfisher stand-ins are `/bin/sh` scripts made executable with Unix
@@ -58,6 +58,7 @@ mod tests {
             nested_repos_scanned: true,
             max_file_size_mb: MAX_FILE_SIZE_MB,
             excluded_paths: Vec::new(),
+            history_scanned: false,
         }
     }
 
@@ -132,6 +133,7 @@ mod tests {
                 Path::new("/tmp/repo/target").to_path_buf(),
                 Path::new("/tmp/repo/tmp").to_path_buf(),
             ],
+            GitHistoryMode::None,
         );
         let excludes: Vec<&str> = argv
             .windows(2)
@@ -216,36 +218,136 @@ mod tests {
 
     #[test]
     fn argv_forces_safe_scan_contract() {
-        let argv = build_scan_argv("/tmp/repo", &[]);
-        assert_eq!(argv[0], "--no-update-check");
-        assert_eq!(argv[1], "scan");
-        assert_eq!(argv[2], "/tmp/repo");
-        let pair = |flag: &str| {
-            let at = argv.iter().position(|a| a == flag)?;
-            argv.get(at + 1).cloned()
-        };
-        assert_eq!(pair("--format").as_deref(), Some("json"));
-        assert_eq!(pair("--git-history").as_deref(), Some("none"));
-        assert_eq!(pair("--confidence").as_deref(), Some("medium"));
-        assert_eq!(pair("--max-file-size"), Some(MAX_FILE_SIZE_MB.to_string()));
-        let jobs: usize = pair("--jobs").expect("--jobs").parse().expect("number");
-        assert!(jobs >= 1);
-        for flag in ["--no-validate", "--redact", "--no-dedup", "--quiet"] {
-            assert!(argv.iter().any(|a| a == flag), "missing {flag}");
-        }
-        // Inline ignore directives stay honoured on purpose (see
-        // build_scan_argv); a later --no-ignore must be a decision, not drift.
-        for flag in [
-            "--config",
-            "--self-update",
-            "--manage-baseline",
-            "--audit-log",
-            "--no-ignore",
-            "--alert-webhook",
-            "--view-report",
-            "--output",
+        for (mode, expected_history) in [
+            (GitHistoryMode::None, "none"),
+            (GitHistoryMode::Full, "full"),
         ] {
-            assert!(!argv.iter().any(|a| a == flag), "must not pass {flag}");
+            let argv = build_scan_argv("/tmp/repo", &[], mode);
+            assert_eq!(argv[0], "--no-update-check");
+            assert_eq!(argv[1], "scan");
+            assert_eq!(argv[2], "/tmp/repo");
+            let pair = |flag: &str| {
+                let at = argv.iter().position(|a| a == flag)?;
+                argv.get(at + 1).cloned()
+            };
+            assert_eq!(pair("--format").as_deref(), Some("json"));
+            assert_eq!(pair("--git-history").as_deref(), Some(expected_history));
+            assert_eq!(pair("--confidence").as_deref(), Some("medium"));
+            assert_eq!(pair("--max-file-size"), Some(MAX_FILE_SIZE_MB.to_string()));
+            let jobs: usize = pair("--jobs").expect("--jobs").parse().expect("number");
+            assert!(jobs >= 1);
+            for flag in ["--no-validate", "--redact", "--no-dedup", "--quiet"] {
+                assert!(
+                    argv.iter().any(|a| a == flag),
+                    "missing {flag} for {mode:?}"
+                );
+            }
+            // Inline ignore directives stay honoured on purpose (see
+            // build_scan_argv); a later --no-ignore must be a decision, not drift.
+            for flag in [
+                "--config",
+                "--self-update",
+                "--manage-baseline",
+                "--audit-log",
+                "--no-ignore",
+                "--alert-webhook",
+                "--view-report",
+                "--output",
+            ] {
+                assert!(
+                    !argv.iter().any(|a| a == flag),
+                    "must not pass {flag} for {mode:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn history_findings_parse_with_history_location_and_drop_planted_secrets() {
+        let commit_oid = "a1b2c3d4e5f60718293a4b5c6d7e8f9012345678";
+        let fixture = json!({
+            "findings": [
+                {
+                    "rule": {
+                        "id": "betterleaks.github-pat",
+                        "name": "github-pat"
+                    },
+                    "finding": {
+                        "path": "config/legacy.env",
+                        "line": 7,
+                        "confidence": "high",
+                        "snippet": "[REDACTED:01234567]",
+                        "fingerprint": "98765432109876543210",
+                        "secret": PLANTED,
+                        "git_metadata": {
+                            "commit": {
+                                "id": commit_oid,
+                                "message": format!("leak {PLANTED}")
+                            },
+                            "file": {
+                                "path": "config/legacy.env"
+                            }
+                        }
+                    }
+                },
+                {
+                    "rule": {
+                        "id": "betterleaks.github-pat",
+                        "name": "github-pat"
+                    },
+                    "finding": {
+                        "path": "/repo/src/app.rs",
+                        "line": 3,
+                        "confidence": "medium",
+                        "snippet": "[REDACTED:89abcdef]",
+                        "fingerprint": "11111111111111111111",
+                        "secret": PLANTED
+                    }
+                }
+            ],
+            "metadata": { "kingfisher_version": "2.7.0" },
+            "audit": {
+                "summary": { "scan_partial": 0, "scan_failed": 0, "pending": 0 },
+                "repositories": [{ "scan": { "status": "completed" } }]
+            }
+        });
+        let report = run::report_from_run(
+            200,
+            None,
+            fixture.to_string().as_bytes(),
+            Some("kingfisher 2.7.0".into()),
+            Path::new("/repo"),
+            || Ok(view(&["src/app.rs"], &[])),
+            RunFacts {
+                history_scanned: true,
+                ..facts()
+            },
+        );
+        assert!(report.ok);
+        assert!(report.history_scanned);
+        assert!(report.history_requested);
+        assert_eq!(report.findings.len(), 2);
+        let hist = report
+            .findings
+            .iter()
+            .find(|f| f.path == "config/legacy.env")
+            .expect("history finding");
+        assert_eq!(hist.location, SecretLocation::History);
+        assert_eq!(hist.commit_oid.as_deref(), Some(commit_oid));
+        assert_eq!(hist.line, Some(7));
+        let wt = report
+            .findings
+            .iter()
+            .find(|f| f.path == "src/app.rs")
+            .expect("working-tree finding");
+        assert_eq!(wt.location, SecretLocation::Tracked);
+        assert_eq!(wt.commit_oid, None);
+        let serialized = serde_json::to_string(&report).expect("serialize");
+        for needle in [PLANTED, "98765432109876543210", "11111111111111111111"] {
+            assert!(
+                !serialized.contains(needle),
+                "{needle} leaked into serialized report: {serialized}"
+            );
         }
     }
 

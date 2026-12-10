@@ -58,12 +58,19 @@ const READ_CHUNK: usize = 256 * 1024;
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ScanFailure(pub String);
 
+/// Wholly ignored directory names whose contents are build output, installed
+/// dependencies, or scratch space: skipped without descending when enumerating
+/// gitignored `.env` / `.env.*` files, and excluded from Kingfisher scans.
+pub(crate) const BULK_IGNORED_DIRS: [&str; 3] = ["node_modules", "target", "tmp"];
+
 /// A completed scan of the working tree.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct WorktreeScan {
     pub tally: Tally,
     /// Paths git lists as not tracked; every other scanned path is tracked.
     pub untracked: HashSet<String>,
+    /// Gitignored `.env` / `.env.*` paths scanned when `include_env_files` is enabled.
+    pub ignored: HashSet<String>,
     /// Nested repositories and submodules, repo-relative and ending in `/`.
     /// Their contents belong to another repository's index and are not read.
     pub nested_repos: Vec<String>,
@@ -112,8 +119,125 @@ fn is_inside(rel: &str) -> bool {
         .all(|c| matches!(c, std::path::Component::Normal(_)))
 }
 
+/// Whether a filename matches `.env` or `.env.*`.
+fn is_env_filename(name: &str) -> bool {
+    name == ".env" || name.starts_with(".env.")
+}
+
+/// Whether a directory name is a bulk ignored tree or Git metadata directory
+/// that must never be walked during the targeted `.env*` pass.
+fn is_skipped_dir_name(name: &str) -> bool {
+    name == ".git" || BULK_IGNORED_DIRS.contains(&name)
+}
+
+/// Enumerate gitignored `.env` and `.env.*` files outside bulk ignored
+/// directories without following symlinks.
+fn list_ignored_env_files(repo: &Path, deadline: Instant) -> Result<Vec<String>, ScanFailure> {
+    let raw = git(
+        repo,
+        &[
+            "ls-files",
+            "-z",
+            "--others",
+            "--ignored",
+            "--exclude-standard",
+            "--directory",
+        ],
+    )
+    .map_err(|_| ScanFailure("git could not list ignored files".into()))?;
+
+    let mut out = Vec::new();
+    for entry in raw.split(|b| *b == 0).filter(|e| !e.is_empty()) {
+        if Instant::now() >= deadline {
+            break;
+        }
+        let rel = String::from_utf8_lossy(entry);
+        let trimmed = rel.trim_end_matches('/');
+        if trimmed.is_empty() || !is_inside(trimmed) {
+            continue;
+        }
+        if rel.ends_with('/') {
+            // Wholly ignored directory: skip bulk trees and `.git` without descending.
+            if trimmed.split('/').any(is_skipped_dir_name) {
+                continue;
+            }
+            walk_ignored_dir_for_env(repo, trimmed, deadline, &mut out);
+        } else {
+            if trimmed
+                .rsplit_once('/')
+                .is_some_and(|(parent, _)| parent.split('/').any(is_skipped_dir_name))
+            {
+                continue;
+            }
+            let name = trimmed.rsplit('/').next().unwrap_or(trimmed);
+            if is_env_filename(name) {
+                out.push(trimmed.to_string());
+            }
+        }
+    }
+    out.sort();
+    out.dedup();
+    Ok(out)
+}
+
+/// Walk a non-bulk wholly-ignored directory for `.env` / `.env.*` files.
+/// Never follows symlinks, never enters `.git`, nested repositories, or
+/// [`BULK_IGNORED_DIRS`], and stops if `deadline` expires.
+fn walk_ignored_dir_for_env(repo: &Path, dir_rel: &str, deadline: Instant, out: &mut Vec<String>) {
+    let mut stack = vec![dir_rel.to_string()];
+    while let Some(rel) = stack.pop() {
+        if Instant::now() >= deadline {
+            break;
+        }
+        let full = repo.join(&rel);
+        let Ok(meta) = std::fs::symlink_metadata(&full) else {
+            continue;
+        };
+        if meta.file_type().is_symlink() || !meta.is_dir() {
+            continue;
+        }
+        // Do not descend into nested repositories.
+        if std::fs::symlink_metadata(full.join(".git")).is_ok() {
+            continue;
+        }
+        let Ok(entries) = std::fs::read_dir(&full) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            if Instant::now() >= deadline {
+                break;
+            }
+            let Ok(ft) = entry.file_type() else {
+                continue;
+            };
+            if ft.is_symlink() {
+                continue;
+            }
+            let name = entry.file_name();
+            let Some(name_str) = name.to_str() else {
+                continue;
+            };
+            let child_rel = format!("{rel}/{name_str}");
+            if ft.is_dir() {
+                if !is_skipped_dir_name(name_str) {
+                    stack.push(child_rel);
+                }
+            } else if ft.is_file() && is_env_filename(name_str) {
+                out.push(child_rel);
+            }
+        }
+    }
+}
+
 /// Scan every tracked and untracked-but-not-ignored file of `repo`.
-pub fn scan_worktree(repo: &Path, limits: WorktreeLimits) -> Result<WorktreeScan, ScanFailure> {
+/// When `include_env_files` is `true`, also enumerates gitignored `.env` and
+/// `.env.*` files (outside bulk ignored directories, never following symlinks)
+/// under the same `limits`.
+pub fn scan_worktree(
+    repo: &Path,
+    limits: WorktreeLimits,
+    include_env_files: bool,
+) -> Result<WorktreeScan, ScanFailure> {
     let started = Instant::now();
     let raw = git(
         repo,
@@ -134,11 +258,25 @@ pub fn scan_worktree(repo: &Path, limits: WorktreeLimits) -> Result<WorktreeScan
     // what is already in history before what is only on disk.
     listed.sort_by_key(|l| !l.tracked);
 
+    let deadline = started + limits.time;
+    let mut ignored = HashSet::new();
+    if include_env_files {
+        let already_listed: HashSet<String> = listed.iter().map(|l| l.path.clone()).collect();
+        for env_path in list_ignored_env_files(repo, deadline)? {
+            if !already_listed.contains(&env_path) {
+                ignored.insert(env_path.clone());
+                listed.push(Listed {
+                    path: env_path,
+                    tracked: false,
+                });
+            }
+        }
+    }
+
     let mut tally = Tally::default();
     let mut untracked = HashSet::new();
     let mut nested_repos = Vec::new();
     let mut budget_left = limits.total_bytes;
-    let deadline = started + limits.time;
     let total = listed.len();
     for (index, file) in listed.iter().enumerate() {
         if Instant::now() >= deadline {
@@ -146,7 +284,7 @@ pub fn scan_worktree(repo: &Path, limits: WorktreeLimits) -> Result<WorktreeScan
             tally.skip_many(&file.path, SkipReason::TimeLimit, None, left);
             break;
         }
-        if !file.tracked {
+        if !file.tracked && !ignored.contains(&file.path) {
             untracked.insert(file.path.clone());
         }
         if !is_inside(file.path.trim_end_matches('/')) {
@@ -195,6 +333,7 @@ pub fn scan_worktree(repo: &Path, limits: WorktreeLimits) -> Result<WorktreeScan
     Ok(WorktreeScan {
         tally,
         untracked,
+        ignored,
         nested_repos,
         duration_ms: u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX),
     })

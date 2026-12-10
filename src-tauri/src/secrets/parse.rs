@@ -22,6 +22,8 @@ pub enum SecretLocation {
     GitMetadata,
     /// In the index. Committed already, or will be with the next commit.
     Tracked,
+    /// Found in Git commit history (not necessarily present in the working tree).
+    History,
     /// Not in the index and not ignored: the next `git add -A` commits it.
     Untracked,
     /// Under a nested repository or submodule, which the outer repository's
@@ -71,6 +73,10 @@ pub struct SecretFinding {
     /// 1-based ordinal shared by findings of the same value (scoped to this
     /// scan and rule); 0 when Kingfisher gave no redaction hash.
     pub secret_group: u32,
+    /// Commit OID when `location` is [`SecretLocation::History`]; `None` for
+    /// working-tree findings.
+    #[serde(default)]
+    pub commit_oid: Option<String>,
 }
 
 /// The `engine` of a report produced by Kingfisher's deep scan. The in-process
@@ -194,6 +200,12 @@ pub struct SecretsReport {
     pub skipped: Vec<SecretSkip>,
     /// Kingfisher beside the in-process scan; see [`SecondOpinion`].
     pub second_opinion: SecondOpinion,
+    /// True when the caller explicitly requested a Kingfisher Git history scan.
+    pub history_requested: bool,
+    /// True only when a Kingfisher Git history scan ran and completed (`ok`).
+    pub history_scanned: bool,
+    /// True when the in-process scan also enumerated gitignored `.env` / `.env.*` files.
+    pub env_files_scanned: bool,
 }
 
 impl SecretsReport {
@@ -220,6 +232,9 @@ impl SecretsReport {
             skipped_total: 0,
             skipped: Vec::new(),
             second_opinion: SecondOpinion::NotRun,
+            history_requested: false,
+            history_scanned: false,
+            env_files_scanned: false,
         }
     }
 
@@ -244,6 +259,9 @@ pub(crate) struct RawFinding {
     /// it keys on the match context, so one token on `T="…"` and on
     /// `token = "…"` fingerprints differently — and is not read at all.
     pub value_key: Option<String>,
+    /// Allowlisted Git commit OID (7..=64 hex chars) when Kingfisher reported
+    /// this finding from commit history.
+    pub commit_oid: Option<String>,
 }
 
 /// Kingfisher's envelope after the allowlist, before any Git context.
@@ -410,6 +428,10 @@ fn extract_finding(item: &serde_json::Value) -> Option<RawFinding> {
     let path = finding
         .get("path")
         .and_then(|v| v.as_str())
+        .or_else(|| {
+            item.pointer("/finding/git_metadata/file/path")
+                .and_then(|v| v.as_str())
+        })
         .filter(|s| !s.is_empty())?
         .to_string();
     let rule_name = item
@@ -434,6 +456,7 @@ fn extract_finding(item: &serde_json::Value) -> Option<RawFinding> {
         .get("snippet")
         .and_then(|v| v.as_str())
         .and_then(redaction_key);
+    let commit_oid = extract_commit_oid(item, finding);
 
     Some(RawFinding {
         rule_id,
@@ -442,7 +465,34 @@ fn extract_finding(item: &serde_json::Value) -> Option<RawFinding> {
         line,
         confidence,
         value_key,
+        commit_oid,
     })
+}
+
+/// Allowlist a Git commit OID from Kingfisher's historical finding metadata.
+/// Only 7..=64 ASCII hex digits are accepted so arbitrary text or secret values
+/// can never cross the boundary.
+fn extract_commit_oid(
+    item: &serde_json::Value,
+    finding: &serde_json::Map<String, serde_json::Value>,
+) -> Option<String> {
+    let raw = item
+        .pointer("/finding/git_metadata/commit/id")
+        .or_else(|| item.pointer("/finding/git_metadata/commit_id"))
+        .or_else(|| finding.get("commit_id"))
+        .or_else(|| finding.get("commit").filter(|v| v.is_string()))
+        .or_else(|| item.pointer("/finding/commit/id"))
+        .and_then(|v| v.as_str())?;
+    clean_commit_oid(raw)
+}
+
+fn clean_commit_oid(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if (7..=64).contains(&trimmed.len()) && trimmed.bytes().all(|b| b.is_ascii_hexdigit()) {
+        Some(trimmed.to_ascii_lowercase())
+    } else {
+        None
+    }
 }
 
 /// The hash out of a `--redact` snippet, `[REDACTED:4f82a9ad]`, and nothing

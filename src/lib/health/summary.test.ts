@@ -39,6 +39,9 @@ function cleanSecrets(overrides: Partial<SecretsReport> = {}): SecretsReport {
     second_opinion: { state: "ran", completeness: "complete", version: "2.7.0", findings_total: 0, confirmed: 0, added: 0 },
     skipped_total: 0,
     skipped: [],
+    history_requested: false,
+    history_scanned: false,
+    env_files_scanned: false,
     ...overrides,
   };
 }

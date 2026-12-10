@@ -113,9 +113,16 @@ pub async fn cmd_scan_deps_health(repo_path: String) -> Result<DepsHealthReport,
 pub async fn cmd_scan_secrets(
     repo_path: String,
     second_opinion: Option<bool>,
+    include_history: Option<bool>,
+    include_env_files: Option<bool>,
 ) -> Result<crate::secrets::SecretsReport, IpcError> {
     off_thread(move || {
-        crate::secrets::scan_working_tree(&repo_path, second_opinion.unwrap_or(false))
+        crate::secrets::scan_working_tree(
+            &repo_path,
+            second_opinion.unwrap_or(false),
+            include_history.unwrap_or(false),
+            include_env_files.unwrap_or(false),
+        )
     })
     .await
 }
