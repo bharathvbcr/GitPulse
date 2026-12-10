@@ -156,4 +156,11 @@ describe("TerminalSession fit: one show is one resize", () => {
   it("holds the grid through a transient renderer instead of re-fitting it", () => {
     expect(source).toContain("onChange: (state, previous, transient) =>");
   });
+
+  it("guards WebGL2 attachment and initial fit on non-zero container dimensions", () => {
+    expect(source).toContain("let hasVisibleSize = $state(false);");
+    expect(source).toContain("canAttach: () => hasRenderedBox(container),");
+    expect(source).toContain("const want = opened && (onscreen || warming) && hasVisibleSize && enabled;");
+    expect(source).toContain("if (hasVisibleSize) refitIfResized(\"spawn\");");
+  });
 });
