@@ -130,7 +130,7 @@
 
   let agentChosen = false;
   let agent = $state<MaviDefaultAgent>(untrack(() => initialAgent ?? maviPrefs.defaultAgent));
-  let selectedAcpLauncherId = $state("");
+  let pickedAcpLauncherId = $state("");
   $effect(() => {
     const pref = maviPrefs.defaultAgent;
     if (!initialAgent && !agentChosen) {
@@ -257,17 +257,13 @@
   let acpProfiles = $derived(acpProfilesState.profiles);
   let acpProfilesLoading = $derived(acpProfilesState.status === "loading");
   let acpProfilesError = $derived(acpProfilesState.status === "failed" ? acpProfilesState.error : null);
-  let selectedAcpProfile = $derived(acpProfiles.find((p) => p.id === selectedAcpLauncherId) ?? null);
+  let selectedAcpProfile = $derived(
+    acpProfiles.find((p) => p.id === pickedAcpLauncherId) ?? acpProfiles[0] ?? null,
+  );
+  let selectedAcpLauncherId = $derived(selectedAcpProfile?.id ?? "");
   $effect(() => {
     if (agent === "acp" && acpProfilesState.status === "idle") {
       void loadAcpLauncherProfiles().catch(() => {});
-    }
-  });
-  $effect(() => {
-    if (acpProfiles.length === 0) {
-      if (selectedAcpLauncherId) selectedAcpLauncherId = "";
-    } else if (!acpProfiles.some((p) => p.id === selectedAcpLauncherId)) {
-      selectedAcpLauncherId = acpProfiles[0]!.id;
     }
   });
   let modelsLoading = $derived(
@@ -1037,7 +1033,7 @@
                           data-testid={`mavi-acp-profile-${profile.id}`}
                           onclick={() => {
                             agentChosen = true;
-                            selectedAcpLauncherId = profile.id;
+                            pickedAcpLauncherId = profile.id;
                             openPopover = null;
                           }}
                         >
