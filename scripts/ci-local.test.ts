@@ -24,6 +24,7 @@ import {
   cargoMetadata,
   cleanupProblem,
   commandLine,
+  evaluateGateResult,
   execute,
   main,
   productionScratchContext,
@@ -47,6 +48,11 @@ import {
 const workflow = (name: string) =>
   readFileSync(new URL(`../.github/workflows/${name}`, import.meta.url), "utf8");
 
+/** Collapse shell backslash line continuations so multi-line workflow commands match as one line. */
+function collapseContinuations(text: string): string {
+  return text.replace(/[ \t]*\\\r?\n[ \t]*/g, " ");
+}
+
 /**
  * package.json script names a workflow (or a command line) invokes: `bun run x`.
  * Bare `bun test` is Bun's own test runner, not the `test` script, so it is
@@ -60,6 +66,51 @@ function npmScripts(text: string): Set<string> {
   return found;
 }
 
+/** `bun --cwd <dir> <script>` invocations (excluding `bun install`). */
+function bunCwdCommands(text: string): Set<string> {
+  const found = new Set<string>();
+  for (const match of collapseContinuations(text).matchAll(/\bbun --cwd (\S+) ([\w:.-]+)/g)) {
+    found.add(`bun --cwd ${match[1]} ${match[2]}`);
+  }
+  return found;
+}
+
+/** `bun x ...` invocations after collapsing line continuations. */
+function bunXCommands(text: string): Set<string> {
+  const found = new Set<string>();
+  for (const match of collapseContinuations(text).matchAll(/\bbun x ([^\n;|&]+)/g)) {
+    found.add(`bun x ${match[1].trim()}`);
+  }
+  return found;
+}
+
+/** Rust doctest commands (`cargo test ... --doc ...`). */
+function rustDoctestCommands(text: string): Set<string> {
+  const found = new Set<string>();
+  for (const match of collapseContinuations(text).matchAll(/\bcargo test\b[^\n;|&]*--doc\b[^\n;|&]*/g)) {
+    found.add(match[0].trim());
+  }
+  return found;
+}
+
+/** Ignored Rust test commands (`cargo test ... --ignored ...`). */
+function rustIgnoredCommands(text: string): Set<string> {
+  const found = new Set<string>();
+  for (const match of collapseContinuations(text).matchAll(/\bcargo test\b[^\n;|&]*--ignored\b[^\n;|&]*/g)) {
+    found.add(match[0].trim().replace(/\s+2>(?:&1)?$/, ""));
+  }
+  return found;
+}
+
+/** Go vet and test commands (`go vet ...`, `go test ...`). */
+function goCheckCommands(text: string): Set<string> {
+  const found = new Set<string>();
+  for (const match of collapseContinuations(text).matchAll(/^[ \t]*(go (?:vet|test)\b[^\n;|&]*)/gm)) {
+    found.add(match[1].trim());
+  }
+  return found;
+}
+
 const PUSH_WORKFLOWS = ["ci.yml", "coverage.yml"];
 const ALL_WORKFLOWS = ["ci.yml", "coverage.yml", "release.yml", "e2e-desktop.yml"];
 
@@ -67,11 +118,23 @@ const ALL_WORKFLOWS = ["ci.yml", "coverage.yml", "release.yml", "e2e-desktop.yml
 function gateScripts(): Set<string> {
   const found = new Set<string>();
   for (const gate of GATES) {
-    if (gate.program === "bun") {
-      found.add(gate.args[0] === "run" ? gate.args[1] : gate.args[0]);
+    if (gate.program === "bun" && gate.args[0] === "run") {
+      found.add(gate.args[1]);
     }
     for (const covered of gate.covers ?? []) {
       for (const script of npmScripts(covered)) found.add(script);
+    }
+  }
+  return found;
+}
+
+/** Every command string declared on GATES, either as the executed command or in `covers`. */
+function gateCoveredCommands(): Set<string> {
+  const found = new Set<string>();
+  for (const gate of GATES) {
+    found.add(commandLine(gate));
+    for (const covered of gate.covers ?? []) {
+      found.add(covered);
     }
   }
   return found;
@@ -110,7 +173,7 @@ describe("ci:local mirrors the workflows it stands in for", () => {
     // Every verbatim command declared in gate.covers (including non-npm commands
     // such as actionlint, cargo fmt/clippy/nextest/test) must still appear in at
     // least one tracked workflow so non-npm covers entries cannot silently rot.
-    const allTexts = ALL_WORKFLOWS.map((file) => workflow(file));
+    const allTexts = ALL_WORKFLOWS.map((file) => collapseContinuations(workflow(file)));
     for (const gate of GATES) {
       for (const covered of gate.covers ?? []) {
         expect(
@@ -119,6 +182,55 @@ describe("ci:local mirrors the workflows it stands in for", () => {
         ).toBe(true);
       }
     }
+  });
+
+  it("covers every bun --cwd and bun x gate the push workflows run", () => {
+    const remote = new Set<string>();
+    for (const file of PUSH_WORKFLOWS) {
+      const text = workflow(file);
+      for (const cmd of bunCwdCommands(text)) remote.add(cmd);
+      for (const cmd of bunXCommands(text)) remote.add(cmd);
+    }
+    expect(remote.size).toBeGreaterThanOrEqual(5);
+    const local = gateCoveredCommands();
+    const missing = [...remote].filter((cmd) => !local.has(cmd)).sort();
+    expect(missing).toEqual([]);
+  });
+
+  it("covers Rust doctests and the Unix-only ignored descriptor-inheritance test from ci.yml", () => {
+    const ci = workflow("ci.yml");
+    const doctests = rustDoctestCommands(ci);
+    const ignored = rustIgnoredCommands(ci);
+    expect(doctests.size).toBeGreaterThan(0);
+    expect(ignored.size).toBeGreaterThan(0);
+
+    const local = gateCoveredCommands();
+    const missing = [...doctests, ...ignored].filter((cmd) => !local.has(cmd)).sort();
+    expect(missing).toEqual([]);
+
+    const descGate = GATES.find((g) => g.id === "cargo-descriptor-inheritance");
+    expect(descGate).toBeDefined();
+    expect(descGate?.expectStdout).toBe("test result: ok. 1 passed");
+    // A renamed test that exits 0 with 0 passed must fail, matching ci.yml's grep check.
+    expect(
+      evaluateGateResult(descGate!, { status: 0, stdout: "test result: ok. 0 passed; 0 failed\n" }, 10).ok,
+    ).toBe(false);
+    expect(
+      evaluateGateResult(descGate!, { status: 0, stdout: "test result: ok. 1 passed; 0 failed\n" }, 10).ok,
+    ).toBe(true);
+  });
+
+  it("covers every go vet and go test command ci.yml runs", () => {
+    const goCommands = goCheckCommands(workflow("ci.yml"));
+    expect([...goCommands].sort()).toEqual([
+      "go test -count=1 ./...",
+      "go test -race -tags gusset -count=1 ./...",
+      "go vet -tags gusset ./...",
+      "go vet ./...",
+    ]);
+    const local = gateCoveredCommands();
+    const missing = [...goCommands].filter((cmd) => !local.has(cmd)).sort();
+    expect(missing).toEqual([]);
   });
 
   it("carries the Rust gates ci.yml runs, over the same manifest", () => {
@@ -281,6 +393,33 @@ describe("a gate that could not run never reads like one that passed", () => {
     const report = summarize(outcomes);
     expect(report).toContain(`${GATES.length - 1} passed`);
     expect(report).not.toContain(`${GATES.length} passed`);
+  });
+
+  it("skips the Unix-only descriptor-inheritance gate on Windows while Linux still skips only WKWebView", () => {
+    const descGate = GATES.find((g) => g.id === "cargo-descriptor-inheritance");
+    expect(descGate).toBeDefined();
+    expect(skipReason(descGate!, "win32")).toMatch(/win32/);
+    expect(skipReason(descGate!, "linux")).toBeNull();
+    expect(skipReason(descGate!, "darwin")).toBeNull();
+
+    const winOutcomes = runGates(GATES, {
+      platform: "win32",
+      log: () => {},
+      run: () => ({ ok: true, detail: "exit 0", ms: 1 }),
+    });
+    const winSkipped = winOutcomes.filter((o) => o.status === "skipped").map((o) => o.gate.id).sort();
+    expect(winSkipped).toEqual(["cargo-descriptor-inheritance", "webkit-regressions"]);
+    const winReport = summarize(winOutcomes);
+    expect(winReport).toContain(`${GATES.length - 2} passed`);
+    expect(winReport).toContain("2 skipped");
+
+    const linuxOutcomes = runGates(GATES, {
+      platform: "linux",
+      log: () => {},
+      run: () => ({ ok: true, detail: "exit 0", ms: 1 }),
+    });
+    const linuxSkipped = linuxOutcomes.filter((o) => o.status === "skipped").map((o) => o.gate.id);
+    expect(linuxSkipped).toEqual(["webkit-regressions"]);
   });
 });
 
