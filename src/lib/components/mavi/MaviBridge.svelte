@@ -34,7 +34,7 @@
   // The whole store publishes on every poll; a derived of the one field read
   // here compares by value, so the attendance effect below re-runs on a tab
   // switch, not on every status refresh.
-  const maviTabActive = $derived($repoStore.activeTab === "mavi");
+  const agentsSurfaceActive = $derived($interfaceStore.globalSurface === "agents");
   const seen = new Map<string, ThreadStatus>();
   const announced = new Map<string, number>();
   let profileMutedRepos = $state<string[]>([]);
@@ -116,8 +116,7 @@
       typeof document !== "undefined" &&
       document.visibilityState === "visible" &&
       document.hasFocus() &&
-      $interfaceStore.globalSurface === "repository" &&
-      maviTabActive &&
+      agentsSurfaceActive &&
       // False while an expanded terminal dock covers the view.
       maviStore.isShown(key)
     );
@@ -130,8 +129,7 @@
   // attendance list terminals use, since the host keeps one.
   let attended: string[] = [];
   $effect(() => {
-    const shown =
-      $interfaceStore.globalSurface === "repository" && maviTabActive && maviStore.viewing;
+    const shown = agentsSurfaceActive && maviStore.viewing;
     const ids = shown
       ? maviStore.panes.flatMap((pane) => {
           const sessionId = pane.key ? maviStore.record(pane.key)?.sessionId : undefined;

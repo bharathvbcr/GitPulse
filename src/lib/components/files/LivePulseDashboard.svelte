@@ -21,6 +21,7 @@
     MessagesSquare,
   } from "@lucide/svelte";
   import { maviStore } from "../../mavi/store.svelte";
+  import { showMaviThread } from "../../mavi/navigate";
   import { formatAge } from "../../storage/format";
   import { askConfirm } from "../../stores/modalStore";
   import { reportFailure } from "../../stores/mutationOutcome";
@@ -101,8 +102,7 @@
   let agentByPath = $derived(new Map(agentEdits.map((e) => [e.path, e])));
 
   function openThread(key: string) {
-    repoStore.setActiveTab("mavi");
-    void maviStore.open(key);
+    void showMaviThread(key);
   }
 
   let rawStatuses = $derived($repoStore.statuses);

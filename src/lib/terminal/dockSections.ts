@@ -18,7 +18,7 @@ import { writable, type Readable } from "svelte/store";
 import type { HostOS } from "../platform";
 import { platformChord } from "../ui/platformCopy";
 
-export type DockSection = "shell" | "agents" | "files" | "console";
+export type DockSection = "shell" | "files" | "console";
 
 export interface DockSectionInfo {
   readonly id: DockSection;
@@ -28,8 +28,7 @@ export interface DockSectionInfo {
 }
 
 export const DOCK_SECTIONS: readonly DockSectionInfo[] = [
-  { id: "shell", label: "Shell", hint: "The workspace: every session in this repository — shells, agents, files and splits" },
-  { id: "agents", label: "Agents", hint: "Every agent session, here and in other repositories; pick one to return to it in Shell" },
+  { id: "shell", label: "Shell", hint: "The local shell terminal strip: shells, files and splits in this repository" },
   { id: "files", label: "Explorer", hint: "Show or hide the file tree beside your sessions (goes to the sidebar's tree when it is open there)" },
   { id: "console", label: "Console", hint: "Policy-checked single commands with capped output — not a terminal; use Shell for an interactive one" },
 ];
@@ -37,7 +36,7 @@ export const DOCK_SECTIONS: readonly DockSectionInfo[] = [
 export const DOCK_SECTION_STORAGE_KEY = "gitpulse.dock.section";
 
 export function normalizeDockSection(raw: unknown): DockSection {
-  return raw === "agents" || raw === "files" || raw === "console" || raw === "shell" ? raw : "shell";
+  return raw === "files" || raw === "console" || raw === "shell" ? raw : "shell";
 }
 
 /**

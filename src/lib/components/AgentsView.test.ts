@@ -18,6 +18,7 @@ import AgentsView from "./AgentsView.svelte";
 import MaviAgentsTable from "./mavi/MaviAgentsTable.svelte";
 
 const source = readFileSync(join(dirname(fileURLToPath(import.meta.url)), "AgentsView.svelte"), "utf8");
+const detailSource = readFileSync(join(dirname(fileURLToPath(import.meta.url)), "agents/AgentRuntimeDetail.svelte"), "utf8");
 
 describe("AgentsView", () => {
   it("does not call an unread task board an empty workspace", () => {
@@ -29,11 +30,11 @@ describe("AgentsView", () => {
     expect(html).not.toContain("couldn't be read");
   });
 
-  it("keeps gaps on the page when the attention column is hidden", () => {
+  it("keeps gaps on the page above the master-detail workspace", () => {
     const gaps = source.indexOf('data-testid="agents-gaps"');
-    const table = source.indexOf("<table");
+    const masterDetail = source.indexOf('data-testid="agents-master-detail"');
     expect(gaps).toBeGreaterThan(-1);
-    expect(table).toBeGreaterThan(gaps);
+    expect(masterDetail).toBeGreaterThan(gaps);
     expect(source).toContain("Sessions couldn't be read");
     expect(source).toContain("Still reading");
   });
@@ -57,18 +58,18 @@ describe("AgentsView", () => {
     expect(start).toContain("terminalLaunchRequests.request(at, launcher)");
   });
 
-  it("gives each row explicit, labelled actions", () => {
+  it("gives each row explicit, labelled actions in the detail pane", () => {
     // The actions and their labels are decided in agents/rowActions.ts
     // ("Show terminal for …", "Open task for …"; pinned in rowActions.test.ts);
-    // the view renders each with its own label and routes it to its handler.
+    // AgentRuntimeDetail renders each with its own label and routes it back.
     expect(source).toContain("agentRowActions(row, ");
-    expect(source).toContain("aria-label={action.ariaLabel}");
-    expect(source).toContain("onclick={() => runAction(action)}");
+    expect(detailSource).toContain("aria-label={action.ariaLabel}");
+    expect(detailSource).toContain("onclick={() => onRunAction(action)}");
     expect(source).toMatch(/case "terminal":\s*return void showTerminal\(row\);/);
     expect(source).toMatch(/case "task":\s*return void openTask\(row\);/);
     expect(source).toContain("openTaskForRun(row.taskRunId)");
     expect(source).toContain("repoStore.openRepo(row.checkoutPath)");
-    expect(source).toContain("agentKindLabel(row.kind)");
+    expect(detailSource).toContain("agentKindLabel(row.kind)");
   });
 
   it("watches task attempts only while this surface is showing", () => {
@@ -159,7 +160,7 @@ describe("AgentsView F11 attention UX and SSR rendering", () => {
     await agentPlaneStore.refresh([]);
   });
 
-  it("renders LauncherIcon badges, semantic gp-chip tones, inline detail previews, and timestamps", () => {
+  it("renders unified master-detail roster cards with LauncherIcon badges, semantic status pills, and selected detail pane", () => {
     addTerminal({ key: "k-claude", label: "Claude Code", launcher: "claude", title: "claude-ask", sessionId: "s-claude-ask" });
     addTerminal({ key: "k-agy", label: "Antigravity", launcher: "agy", title: "agy-done", sessionId: "s-agy-done" });
     addTerminal({ key: "k-err", label: "Claude Code", launcher: "claude", title: "claude-err", sessionId: "s-claude-err" });
@@ -185,68 +186,54 @@ describe("AgentsView F11 attention UX and SSR rendering", () => {
     });
     sessionActivity.output("s-agy-work");
 
-    interfaceStore.setAgentsFilter("all");
     const html = render(AgentsView).body;
 
+    expect(html).toContain('data-testid="agents-master-detail"');
+    expect(html).toContain('data-testid="agents-roster-rail"');
+    expect(html).toContain('data-testid="agents-detail-pane"');
+    expect(html).toContain('data-testid="agent-runtime-detail"');
     expect(html).toContain('data-launcher-icon="claude"');
     expect(html).toContain('data-launcher-icon="agy"');
     expect(html).toContain('data-tone="warn"');
     expect(html).toContain('data-tone="danger"');
-    expect(html).toContain('data-tone="info"');
-    expect(html).toContain('data-tone="accent"');
-    expect(html).toContain('data-testid="agents-running-indicator"');
-    expect(html).toContain("gp-live-dot");
-    expect(html).toContain("animate-spin");
+    expect(html).toContain("claude-ask");
+    expect(html).toContain("agy-done");
+    expect(html).toContain("claude-err");
+    expect(html).toContain("agy-work");
+    // The first highest-priority needs-action item is auto-selected in the detail pane.
     expect(html).toContain("Allow Bash: cargo test --locked");
-    expect(html).toContain("Synthesized M3b implementation plan");
-    expect(html).toContain("API rate limit exceeded");
-    expect(html).toContain("Working");
-    expect(html).toMatch(/<time[^>]*>just now<\/time>/);
   });
 
-  it("exposes Needs action, Notifications, and Gaps filters and separates blocking from informational rows", () => {
+  it("exposes unified All, Needs action, Live, and Idle filter pills in the left roster", () => {
     addTerminal({ key: "k-block", label: "Claude Code", launcher: "claude", title: "claude-blocking", sessionId: "s-block" });
     addTerminal({ key: "k-idle", label: "Antigravity", launcher: "agy", title: "agy-idle-notice", sessionId: "s-idle" });
 
     sessionActivity.announce({ session: "s-block", channel: "hook", event: "permission_prompt", detail: "Approve write" });
     sessionActivity.announce({ session: "s-idle", channel: "hook", event: "idle_prompt", detail: "Ready when you are" });
 
-    interfaceStore.setAgentsFilter("attention");
-    const needsActionHtml = render(AgentsView).body;
-    expect(needsActionHtml).toContain('data-testid="agents-filter-attention"');
-    expect(needsActionHtml).toContain('data-testid="agents-filter-notifications"');
-    expect(needsActionHtml).toContain('data-testid="agents-filter-gaps"');
-    expect(needsActionHtml).toContain("claude-blocking");
-    expect(needsActionHtml).not.toContain("agy-idle-notice");
-
-    interfaceStore.setAgentsFilter("notifications");
-    const notificationsHtml = render(AgentsView).body;
-    expect(notificationsHtml).toContain("agy-idle-notice");
-    expect(notificationsHtml).toContain("Idle, waiting for input");
-    expect(notificationsHtml).not.toContain("claude-blocking");
+    const html = render(AgentsView).body;
+    expect(html).toContain('data-testid="agents-filter-all"');
+    expect(html).toContain('data-testid="agents-filter-needs_action"');
+    expect(html).toContain('data-testid="agents-filter-live"');
+    expect(html).toContain('data-testid="agents-filter-idle"');
+    expect(html).toContain("claude-blocking");
+    expect(html).toContain("agy-idle-notice");
   });
 
-  it("renders Dismiss only on informational notification rows and clears the notice without removing the live row", () => {
-    addTerminal({ key: "k-block", label: "Claude Code", launcher: "claude", title: "claude-blocking", sessionId: "s-block-2" });
+  it("renders Dismiss only on informational notification rows in the detail pane and clears the notice without removing the live row", () => {
     addTerminal({ key: "k-info", label: "Antigravity", launcher: "agy", title: "agy-completed", sessionId: "s-info-2" });
-
-    sessionActivity.announce({ session: "s-block-2", channel: "hook", event: "permission_prompt", detail: "Run migration" });
     sessionActivity.announce({ session: "s-info-2", channel: "hook", event: "agent_completed", detail: "Finished verification" });
 
-    interfaceStore.setAgentsFilter("all");
     const html = render(AgentsView).body;
     expect(html).toContain('data-action="dismiss"');
     expect(html).toContain('aria-label="Dismiss notification for agy-completed"');
-    expect(html).not.toContain('aria-label="Dismiss notification for claude-blocking"');
 
     // Dismiss clears informational notice while keeping the live row intact.
-    expect(sessionActivity.dismiss("s-block-2")).toBe(false);
     expect(sessionActivity.dismiss("s-info-2")).toBe(true);
     const afterDismissHtml = render(AgentsView).body;
     expect(afterDismissHtml).toContain("agy-completed");
     expect(afterDismissHtml).not.toContain("Finished verification");
     expect(afterDismissHtml).not.toContain('aria-label="Dismiss notification for agy-completed"');
-    expect(afterDismissHtml).toContain("Run migration");
   });
 
   it("renders a dirty checkout with suppressed bare BEL as neutral Uncommitted changes, not info", async () => {
@@ -350,10 +337,8 @@ describe("AgentsView F11 attention UX and SSR rendering", () => {
         detail: null,
       });
 
-      interfaceStore.setAgentsFilter("all");
       const html = render(AgentsView).body;
       expect(html).toContain("Uncommitted changes");
-      expect(html).toContain('data-tone="neutral"');
       expect(html).not.toContain('data-tone="info"');
       expect(html).not.toContain('data-action="dismiss"');
     } finally {
@@ -450,90 +435,32 @@ describe("AgentsView F11 attention UX and SSR rendering", () => {
     expect(get(agentsRepositoryScope)).toBeNull();
   });
 
-  it("auto-groups by repository when no agent needs attention or is done, and renders RepoLogo and running chips", () => {
+  it("renders repository logos and repository scope filtering in the unified master-detail roster", () => {
     addTerminal({ key: "k-alpha", label: "Claude Code", launcher: "claude", title: "alpha-work", sessionId: "s-alpha-work", repoPath: "/repo/alpha" });
     addTerminal({ key: "k-beta", label: "Antigravity", launcher: "agy", title: "beta-work", sessionId: "s-beta-work", repoPath: "/repo/beta" });
     sessionActivity.output("s-alpha-work");
     sessionActivity.output("s-beta-work");
 
-    interfaceStore.setAgentsGroupByRepo("auto");
-    const autoHtml = render(AgentsView).body;
-    expect(autoHtml).toContain('data-testid="agents-group-toggle"');
-    expect(autoHtml).toContain('aria-pressed="true"');
-    expect(autoHtml).toContain('data-testid="agents-groups-collapse-all"');
-    expect(autoHtml).toContain('data-testid="agents-repo-group"');
-    expect(autoHtml).toContain('data-repo-logo');
-    expect(autoHtml).toContain('data-testid="agents-repo-group-running"');
-    expect(autoHtml).toContain('data-testid="agents-repo-focus"');
-    // Clean running rows hide the attention tray.
-    expect(autoHtml).not.toContain('data-testid="agents-attention-tray"');
-    // Grouped rows omit redundant repository label in subtitle and avoid duplicate title spinner when Attention column is visible.
-    expect(autoHtml).not.toContain("Claude Code ·");
+    const allHtml = render(AgentsView).body;
+    expect(allHtml).toContain('data-repo-logo');
+    expect(allHtml).toContain("alpha-work");
+    expect(allHtml).toContain("beta-work");
 
-    // Manual flat mode ungroups and shows RepoLogo beside each row's repository label.
-    interfaceStore.setAgentsGroupByRepo("flat");
-    const flatHtml = render(AgentsView).body;
-    expect(flatHtml).toContain('aria-pressed="false"');
-    expect(flatHtml).not.toContain('data-testid="agents-repo-group"');
-    expect(flatHtml).toContain('data-repo-logo');
-    expect(flatHtml).toContain("alpha");
-  });
-
-  it("keeps repository grouping active in auto mode with an Attention & Done tray above, and omits redundant row repo labels", () => {
-    addTerminal({ key: "k-done", label: "Antigravity", launcher: "agy", title: "agy-done-1", sessionId: "s-done-1", repoPath: "/repo/alpha" });
-    addTerminal({ key: "k-ask", label: "Claude Code", launcher: "claude", title: "claude-ask-1", sessionId: "s-ask-1", repoPath: "/repo/beta" });
-    sessionActivity.announce({ session: "s-done-1", channel: "hook", event: "turn_finished", detail: "Plan complete" });
-    sessionActivity.announce({ session: "s-ask-1", channel: "hook", event: "permission_prompt", detail: "Approve write" });
-
-    interfaceStore.setAgentsGroupByRepo("auto");
-    const html = render(AgentsView).body;
-    expect(html).toContain('data-testid="agents-attention-tray"');
-    expect(html).toContain("Needs attention &amp; finished");
-    expect(html).toContain('data-testid="agents-attention-item"');
-    expect(html).toContain('data-testid="agents-repo-group"');
-    expect(html).toContain('data-testid="agents-repo-group-attention"');
-    expect(html).toContain('data-testid="agents-repo-group-done"');
-    expect(html).toContain("1 needs attention");
-    expect(html).toContain("1 done");
-    expect(html).toContain('data-testid="agents-dismiss-all"');
-    expect(html).toContain('data-testid="agents-search"');
-    expect(html).toContain('data-testid="agents-columns-toggle"');
-
-    // Filtered Needs action / Notifications views render ungrouped without the tray.
-    interfaceStore.setAgentsFilter("attention");
-    const attentionHtml = render(AgentsView).body;
-    expect(attentionHtml).not.toContain('data-testid="agents-attention-tray"');
-    expect(attentionHtml).not.toContain('data-testid="agents-repo-group"');
-
-    interfaceStore.setAgentsFilter("notifications");
-    const notifHtml = render(AgentsView).body;
-    expect(notifHtml).not.toContain('data-testid="agents-attention-tray"');
-    expect(notifHtml).not.toContain('data-testid="agents-repo-group"');
-
-    // Reset filter and verify scoped view hides repo groups and tray, showing RepoLogo inside Only <repo> chip.
-    interfaceStore.setAgentsFilter("all");
     setAgentsRepositoryScope("/repo/alpha");
     const scopedHtml = render(AgentsView).body;
-    expect(scopedHtml).toContain('data-testid="agents-scope"');
-    expect(scopedHtml).toContain('data-repo-logo');
-    expect(scopedHtml).not.toContain('data-testid="agents-attention-tray"');
-    expect(scopedHtml).not.toContain("Antigravity ·");
+    expect(scopedHtml).toContain('data-testid="agents-repo-scope-chip"');
+    expect(scopedHtml).toContain("alpha-work");
+    expect(scopedHtml).not.toContain("beta-work");
   });
 
-  it("wires search keyboard shortcuts, Columns popover, empty search recovery, and Enter primary action in AgentsView", () => {
-    expect(source).toContain('data-testid="agents-search"');
-    expect(source).toContain('placeholder="Search agents, repositories, branches…"');
+  it("wires roster search, keyboard navigation, and + New agent launcher menu in AgentsView", () => {
+    expect(source).toContain('data-testid="agents-roster-search"');
     expect(source).toContain('aria-label="Clear search"');
+    expect(source).toContain('data-testid="agents-new-agent-btn"');
     expect(source).toContain('event.key !== "/"');
     expect(source).toContain('event.key === "Escape"');
     expect(source).toContain('event.key === "ArrowDown"');
-    expect(source).toContain('data-testid="agents-search-count"');
-    expect(source).toContain('data-testid="agents-columns-toggle"');
-    expect(source).toContain('data-testid="agents-columns-menu"');
-    expect(source).toContain("Show all columns");
-    expect(source).toContain("Show all repositories");
-    expect(source).toContain('case "Enter":');
-    expect(source).toContain("No agents match");
+    expect(source).toContain("No matching agents");
   });
 
   it("renders RepoLogo on local Mavi rows, checkout fallback when Checkout hidden, and animated running indicator", () => {

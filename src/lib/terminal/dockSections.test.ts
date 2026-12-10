@@ -13,8 +13,8 @@ import { get } from "svelte/store";
 const key = { code: "", key: "", altKey: false, ctrlKey: false, metaKey: false, shiftKey: false };
 
 describe("dock sections", () => {
-  it("lists the four sections in switcher order", () => {
-    expect(DOCK_SECTIONS.map((entry) => entry.id)).toEqual(["shell", "agents", "files", "console"]);
+  it("lists the three sections in switcher order (no duplicate agents lens)", () => {
+    expect(DOCK_SECTIONS.map((entry) => entry.id)).toEqual(["shell", "files", "console"]);
     for (const entry of DOCK_SECTIONS) {
       expect(entry.label.length).toBeGreaterThan(0);
       expect(entry.hint.length).toBeGreaterThan(0);
@@ -23,8 +23,8 @@ describe("dock sections", () => {
 
   it("falls back to Shell for anything that is not a section", () => {
     expect(normalizeDockSection("files")).toBe("files");
-    expect(normalizeDockSection("agents")).toBe("agents");
     expect(normalizeDockSection("console")).toBe("console");
+    expect(normalizeDockSection("agents")).toBe("shell");
     expect(normalizeDockSection("bogus")).toBe("shell");
     expect(normalizeDockSection(null)).toBe("shell");
     expect(normalizeDockSection(undefined)).toBe("shell");
@@ -32,20 +32,19 @@ describe("dock sections", () => {
 });
 
 describe("dockSectionForChord", () => {
-  it("answers Option+Shift+Command+1-4 on macOS, by physical key", () => {
+  it("answers Option+Shift+Command+1-3 on macOS, by physical key", () => {
     // Option and Shift rewrite `key` (Option+Shift+1 types "⁄"), so `code` decides.
     const mac = { ...key, altKey: true, metaKey: true, shiftKey: true };
     expect(dockSectionForChord({ ...mac, code: "Digit1", key: "⁄" }, "macos")).toBe("shell");
-    expect(dockSectionForChord({ ...mac, code: "Digit2" }, "macos")).toBe("agents");
-    expect(dockSectionForChord({ ...mac, code: "Digit3" }, "macos")).toBe("files");
-    expect(dockSectionForChord({ ...mac, code: "Digit4" }, "macos")).toBe("console");
+    expect(dockSectionForChord({ ...mac, code: "Digit2" }, "macos")).toBe("files");
+    expect(dockSectionForChord({ ...mac, code: "Digit3" }, "macos")).toBe("console");
   });
 
-  it("answers Ctrl+Alt+Shift+1-4 on other hosts", () => {
+  it("answers Ctrl+Alt+Shift+1-3 on other hosts", () => {
     const pc = { ...key, altKey: true, ctrlKey: true, shiftKey: true };
     for (const os of ["windows", "linux"]) {
       expect(dockSectionForChord({ ...pc, code: "Digit1", key: "!" }, os)).toBe("shell");
-      expect(dockSectionForChord({ ...pc, code: "Digit4" }, os)).toBe("console");
+      expect(dockSectionForChord({ ...pc, code: "Digit3" }, os)).toBe("console");
     }
   });
 
@@ -75,9 +74,8 @@ describe("dockSectionForChord", () => {
 describe("dockSectionChordLabel", () => {
   it("spells the chord for the host", () => {
     expect(dockSectionChordLabel("shell", "macos")).toBe("⌥⇧⌘1");
-    expect(dockSectionChordLabel("console", "macos")).toBe("⌥⇧⌘4");
-    expect(dockSectionChordLabel("agents", "linux")).toBe("Ctrl+Alt+Shift+2");
-    expect(dockSectionChordLabel("files", "windows")).toBe("Ctrl+Alt+Shift+3");
+    expect(dockSectionChordLabel("console", "macos")).toBe("⌥⇧⌘3");
+    expect(dockSectionChordLabel("files", "windows")).toBe("Ctrl+Alt+Shift+2");
   });
 });
 
@@ -108,8 +106,8 @@ describe("dock section store", () => {
 
   it("works without storage", () => {
     const store = createDockSectionStore(null);
-    store.set("agents");
-    expect(get(store)).toBe("agents");
+    store.set("console");
+    expect(get(store)).toBe("console");
     const throwing = {
       getItem: () => {
         throw new Error("denied");

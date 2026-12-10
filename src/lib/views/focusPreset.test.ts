@@ -28,10 +28,10 @@ describe("focusPreset (Agent Focus over viewVisibility)", () => {
     expect(visibleIds).toEqual(AGENT_FOCUS_VISIBLE_VIEWS);
   });
 
-  it("keeps Mavi active when entering Agent Focus from Mavi", () => {
-    const initial = createFocusPresetState({ activeTab: "mavi", dockExpanded: true });
+  it("keeps Work active when entering Agent Focus from Work", () => {
+    const initial = createFocusPresetState({ activeTab: "work", dockExpanded: true });
     const focused = enterAgentFocus(initial);
-    expect(focused.activeTab).toBe("mavi");
+    expect(focused.activeTab).toBe("work");
   });
 
   it("restores the exact pre-focus layout in one click", () => {
@@ -54,7 +54,7 @@ describe("focusPreset (Agent Focus over viewVisibility)", () => {
   it("preserves viewVisibility active-tab pin if user jumps to a hidden tab via palette", () => {
     const focused = enterAgentFocus(createFocusPresetState({ activeTab: "work" }));
     const visibleIds = getFocusVisibleNav(focused, { activeTab: "code" }).map((item) => item.id);
-    expect(visibleIds).toEqual(["work", "mavi", "code"]);
+    expect(visibleIds).toEqual(["work", "code"]);
 
     const idle = createFocusPresetState({ activeTab: "work" });
     expect(exitAgentFocus(idle)).toBe(idle);
