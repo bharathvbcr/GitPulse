@@ -67,6 +67,9 @@ pub struct TokenUsage {
     pub output: u64,
     pub cache_read: u64,
     pub cache_creation: u64,
+    pub cache_creation_1h: u64,
+    pub cache_creation_5m: u64,
+    pub web_search_requests: u64,
 }
 
 /// Which transcript line a call came from, for the row's identity.
@@ -123,6 +126,9 @@ pub struct ToolCall {
     /// The model response a [`USAGE_TOOL`] row counts.
     #[serde(skip)]
     pub message_id: Option<String>,
+    /// The model name reported by the transcript for a [`USAGE_TOOL`] row.
+    #[serde(skip)]
+    pub model: Option<String>,
     /// What a [`USAGE_TOOL`] row counted.
     #[serde(skip)]
     pub usage: Option<TokenUsage>,
@@ -640,7 +646,20 @@ struct UsageRecord<'a> {
 struct UsageMessage<'a> {
     #[serde(borrow)]
     id: Option<Cow<'a, str>>,
+    #[serde(borrow)]
+    model: Option<Cow<'a, str>>,
     usage: Option<UsageWire>,
+}
+
+#[derive(Deserialize, Default)]
+struct CacheCreationWire {
+    ephemeral_1h_input_tokens: Option<u64>,
+    ephemeral_5m_input_tokens: Option<u64>,
+}
+
+#[derive(Deserialize, Default)]
+struct ServerToolUseWire {
+    web_search_requests: Option<u64>,
 }
 
 #[derive(Deserialize)]
@@ -649,16 +668,35 @@ struct UsageWire {
     output_tokens: Option<u64>,
     cache_read_input_tokens: Option<u64>,
     cache_creation_input_tokens: Option<u64>,
+    #[serde(default)]
+    cache_creation: Option<CacheCreationWire>,
+    #[serde(default)]
+    server_tool_use: Option<ServerToolUseWire>,
 }
 
 impl UsageWire {
     /// `None` when the record counted nothing at all, which is not a response
     /// that used zero tokens.
     fn counts(&self) -> Option<TokenUsage> {
+        let cache_1h = self
+            .cache_creation
+            .as_ref()
+            .and_then(|c| c.ephemeral_1h_input_tokens);
+        let cache_5m = self
+            .cache_creation
+            .as_ref()
+            .and_then(|c| c.ephemeral_5m_input_tokens);
+        let web_searches = self
+            .server_tool_use
+            .as_ref()
+            .and_then(|s| s.web_search_requests);
         if self.input_tokens.is_none()
             && self.output_tokens.is_none()
             && self.cache_read_input_tokens.is_none()
             && self.cache_creation_input_tokens.is_none()
+            && cache_1h.is_none()
+            && cache_5m.is_none()
+            && web_searches.is_none()
         {
             return None;
         }
@@ -667,6 +705,9 @@ impl UsageWire {
             output: self.output_tokens.unwrap_or(0),
             cache_read: self.cache_read_input_tokens.unwrap_or(0),
             cache_creation: self.cache_creation_input_tokens.unwrap_or(0),
+            cache_creation_1h: cache_1h.unwrap_or(0),
+            cache_creation_5m: cache_5m.unwrap_or(0),
+            web_search_requests: web_searches.unwrap_or(0),
         })
     }
 }
@@ -816,15 +857,31 @@ impl Reader {
             }
             self.note_block(message_id, block);
             let message = &record["message"];
+            let model = message["model"]
+                .as_str()
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            let cache_1h = message["usage"]["cache_creation"]["ephemeral_1h_input_tokens"].as_u64();
+            let cache_5m = message["usage"]["cache_creation"]["ephemeral_5m_input_tokens"].as_u64();
+            let web_searches = message["usage"]["server_tool_use"]["web_search_requests"].as_u64();
             let counts = UsageWire {
                 input_tokens: message["usage"]["input_tokens"].as_u64(),
                 output_tokens: message["usage"]["output_tokens"].as_u64(),
                 cache_read_input_tokens: message["usage"]["cache_read_input_tokens"].as_u64(),
                 cache_creation_input_tokens: message["usage"]["cache_creation_input_tokens"]
                     .as_u64(),
+                cache_creation: (cache_1h.is_some() || cache_5m.is_some()).then_some(
+                    CacheCreationWire {
+                        ephemeral_1h_input_tokens: cache_1h,
+                        ephemeral_5m_input_tokens: cache_5m,
+                    },
+                ),
+                server_tool_use: web_searches.map(|w| ServerToolUseWire {
+                    web_search_requests: Some(w),
+                }),
             }
             .counts();
-            out.extend(self.note_usage(base, message["id"].as_str(), counts));
+            out.extend(self.note_usage(base, message["id"].as_str(), model, counts));
         } else {
             let Ok(record) = serde_json::from_str::<UsageRecord<'_>>(line) else {
                 return LineOutcome::Unreadable;
@@ -848,10 +905,15 @@ impl Reader {
                     message.and_then(|m| m.id.as_deref()),
                     record.api_block_index,
                 );
+                let model = message
+                    .and_then(|m| m.model.as_deref())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty());
                 out.extend(
                     self.note_usage(
                         base,
                         message.and_then(|m| m.id.as_deref()),
+                        model,
                         message
                             .and_then(|m| m.usage.as_ref())
                             .and_then(UsageWire::counts),
@@ -1049,6 +1111,7 @@ impl Reader {
         &mut self,
         base: ToolCall,
         message_id: Option<&str>,
+        model: Option<&str>,
         counts: Option<TokenUsage>,
     ) -> Vec<ToolCall> {
         let (Some(id), Some(counts)) = (message_id.filter(|id| !id.is_empty()), counts) else {
@@ -1057,6 +1120,9 @@ impl Reader {
         if let Some(open) = &mut self.open_usage {
             if open.call.message_id.as_deref() == Some(id) {
                 open.call.usage = Some(counts);
+                if let Some(model) = model {
+                    open.call.model = Some(model.to_string());
+                }
                 return Vec::new();
             }
         }
@@ -1067,6 +1133,7 @@ impl Reader {
         let mut call = ToolCall {
             tool: USAGE_TOOL.to_string(),
             message_id: Some(id.to_string()),
+            model: model.map(str::to_string),
             usage: Some(counts),
             subagent_id: self.subagent_id.clone(),
             ..base
@@ -2831,7 +2898,8 @@ mod reader_tests {
                 input: 3,
                 output: 42,
                 cache_read: 100,
-                cache_creation: 7
+                cache_creation: 7,
+                ..TokenUsage::default()
             }
         );
         assert_eq!(closed[0].message_id.as_deref(), Some("m1"));
@@ -2919,5 +2987,50 @@ mod reader_tests {
         let shown = format!("{done:?}");
         assert!(!shown.contains("SYNTHETIC-OUTPUT"));
         assert!(!shown.contains("SYNTHETIC-REASONING"));
+    }
+
+    #[test]
+    fn model_and_cache_ttl_and_web_searches_propagate_into_usage_tool_call() {
+        let mut reader = Reader::new(None);
+        // Non-tool_use assistant record (typed UsageRecord path)
+        let text_line = r#"{"type":"assistant","sessionId":"S1","timestamp":"2026-09-01T12:00:00.000Z","cwd":"/repo","message":{"id":"m_text","model":"claude-opus-5-5","content":[{"type":"text","text":"hi"}],"usage":{"input_tokens":8,"output_tokens":706,"cache_read_input_tokens":134014,"cache_creation_input_tokens":24259,"cache_creation":{"ephemeral_1h_input_tokens":24259,"ephemeral_5m_input_tokens":0},"server_tool_use":{"web_search_requests":2}}}}"#;
+        feed(&mut reader, 0, text_line);
+        // Tool_use assistant record (Value holds_call path)
+        let tool_line = r#"{"type":"assistant","sessionId":"S1","timestamp":"2026-09-01T12:00:05.000Z","cwd":"/repo","message":{"id":"m_tool","model":"claude-haiku-5-5","content":[{"type":"tool_use","id":"tu1","name":"Bash","input":{"command":"ls"}}],"usage":{"input_tokens":12,"output_tokens":34,"cache_read_input_tokens":56,"cache_creation_input_tokens":78,"cache_creation":{"ephemeral_1h_input_tokens":50,"ephemeral_5m_input_tokens":28},"server_tool_use":{"web_search_requests":1}}}}"#;
+        let mut rows = feed(&mut reader, 100, tool_line);
+        rows.extend(reader.finish(true));
+
+        let usage_rows: Vec<&ToolCall> = rows.iter().filter(|c| c.tool == USAGE_TOOL).collect();
+        assert_eq!(usage_rows.len(), 2);
+
+        assert_eq!(usage_rows[0].message_id.as_deref(), Some("m_text"));
+        assert_eq!(usage_rows[0].model.as_deref(), Some("claude-opus-5-5"));
+        assert_eq!(
+            usage_rows[0].usage,
+            Some(TokenUsage {
+                input: 8,
+                output: 706,
+                cache_read: 134_014,
+                cache_creation: 24_259,
+                cache_creation_1h: 24_259,
+                cache_creation_5m: 0,
+                web_search_requests: 2,
+            })
+        );
+
+        assert_eq!(usage_rows[1].message_id.as_deref(), Some("m_tool"));
+        assert_eq!(usage_rows[1].model.as_deref(), Some("claude-haiku-5-5"));
+        assert_eq!(
+            usage_rows[1].usage,
+            Some(TokenUsage {
+                input: 12,
+                output: 34,
+                cache_read: 56,
+                cache_creation: 78,
+                cache_creation_1h: 50,
+                cache_creation_5m: 28,
+                web_search_requests: 1,
+            })
+        );
     }
 }

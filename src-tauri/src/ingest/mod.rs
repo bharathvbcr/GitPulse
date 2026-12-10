@@ -562,12 +562,30 @@ fn transcript_draft(
     }
     if let Some(usage) = call.usage {
         detail["message_id"] = call.message_id.clone().into();
-        detail["usage"] = serde_json::json!({
+        if let Some(model) = call
+            .model
+            .as_deref()
+            .map(str::trim)
+            .filter(|m| !m.is_empty())
+        {
+            detail["model"] = model.into();
+        }
+        let mut usage_obj = serde_json::json!({
             "input": usage.input,
             "output": usage.output,
             "cache_read": usage.cache_read,
             "cache_creation": usage.cache_creation,
         });
+        if usage.cache_creation_1h > 0 {
+            usage_obj["cache_creation_1h"] = usage.cache_creation_1h.into();
+        }
+        if usage.cache_creation_5m > 0 {
+            usage_obj["cache_creation_5m"] = usage.cache_creation_5m.into();
+        }
+        if usage.web_search_requests > 0 {
+            usage_obj["web_search_requests"] = usage.web_search_requests.into();
+        }
+        detail["usage"] = usage_obj;
     } else if let Some(word) = call.result.word() {
         // What the result said, in words the column cannot say: the column has
         // no "unknown", so a call whose result was never read is `ok` there
@@ -3470,5 +3488,55 @@ mod serialize_tests {
             "re-acquisition after timeout threads succeeds"
         );
         drop(post);
+    }
+
+    #[test]
+    fn transcript_draft_writes_model_cache_ttls_and_web_searches_to_detail_json() {
+        let repo_dir = tempfile::tempdir().unwrap();
+        let repo = repo_dir.path().to_str().unwrap();
+        let call = transcript::ToolCall {
+            session_id: "S-model".into(),
+            ts_utc: "2026-09-01T12:00:00.000Z".into(),
+            version: "2.1.0".into(),
+            cwd: repo.into(),
+            tool: transcript::USAGE_TOOL.into(),
+            message_id: Some("msg_1h".into()),
+            model: Some("claude-opus-5-5".into()),
+            usage: Some(transcript::TokenUsage {
+                input: 8,
+                output: 706,
+                cache_read: 134_014,
+                cache_creation: 24_259,
+                cache_creation_1h: 24_259,
+                cache_creation_5m: 0,
+                web_search_requests: 2,
+            }),
+            ..transcript::ToolCall::default()
+        };
+        let history = ledger::bindings::BindingHistory::default();
+        let draft = transcript_draft(
+            &call,
+            "claude",
+            repo,
+            repo,
+            &history,
+            ledger::TranscriptRow {
+                file_key: "claude:1".into(),
+                offset: 0,
+                ordinal: 0,
+                digest: 42,
+            },
+        );
+        let detail: serde_json::Value =
+            serde_json::from_str(draft.detail_json.as_deref().unwrap()).unwrap();
+        assert_eq!(detail["model"], "claude-opus-5-5");
+        assert_eq!(detail["message_id"], "msg_1h");
+        assert_eq!(detail["usage"]["input"], 8);
+        assert_eq!(detail["usage"]["output"], 706);
+        assert_eq!(detail["usage"]["cache_read"], 134_014);
+        assert_eq!(detail["usage"]["cache_creation"], 24_259);
+        assert_eq!(detail["usage"]["cache_creation_1h"], 24_259);
+        assert!(detail["usage"].get("cache_creation_5m").is_none());
+        assert_eq!(detail["usage"]["web_search_requests"], 2);
     }
 }
