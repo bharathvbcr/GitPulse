@@ -13,6 +13,7 @@
   import { untrack } from "svelte";
   import { describeError } from "../ui/copy/describeFailure";
   import Checkbox from "./Checkbox.svelte";
+  import FormField from "./FormField.svelte";
   import Skeleton from "./Skeleton.svelte";
   import { worktreeSetupNotices, type WorktreeHooksPreview, type WorktreeInfo, type WorktreeRouteInfo } from "../branches/types";
   import { toastStore } from "../stores/toastStore";
@@ -1023,35 +1024,55 @@
         void create();
       }}
     >
-      <input
-        bind:value={newPath}
-        placeholder="/absolute/path for the worktree"
-        required
-        class="gp-field w-full font-mono"
-      />
-      <div class="flex gap-1.5">
-        <input
-          bind:value={newBranch}
-          placeholder="new branch (optional)"
-          class="gp-field flex-1 min-w-0 font-mono"
-        />
-        <input
-          bind:value={startPoint}
-          placeholder="start point"
-          class="gp-field flex-1 min-w-0 font-mono"
-        />
+      <FormField label="Worktree path">
+        {#snippet children({ id })}
+          <input
+            {id}
+            bind:value={newPath}
+            placeholder="/absolute/path for the worktree"
+            required
+            class="gp-field w-full font-mono"
+          />
+        {/snippet}
+      </FormField>
+      <div class="grid grid-cols-2 gap-1.5">
+        <FormField label="New branch" class="min-w-0">
+          {#snippet children({ id })}
+            <input
+              {id}
+              bind:value={newBranch}
+              placeholder="new branch (optional)"
+              class="gp-field w-full min-w-0 font-mono"
+            />
+          {/snippet}
+        </FormField>
+        <FormField label="Start point" class="min-w-0">
+          {#snippet children({ id })}
+            <input
+              {id}
+              bind:value={startPoint}
+              placeholder="start point"
+              class="gp-field w-full min-w-0 font-mono"
+            />
+          {/snippet}
+        </FormField>
       </div>
       <LazyView
         load={loadBranchNameSuggestion}
         name="branch name suggestions"
         props={{ onUse: (name: string) => (newBranch = name) }}
       />
-      <input
-        bind:value={sparsePathsInput}
-        placeholder="sparse paths, comma-separated (optional, e.g. src/auth)"
-        aria-label="Sparse checkout paths"
-        class="gp-field w-full font-mono"
-      />
+      <FormField label="Sparse checkout paths">
+        {#snippet children({ id })}
+          <input
+            {id}
+            bind:value={sparsePathsInput}
+            placeholder="Optional, comma-separated (e.g. src/auth)"
+            aria-label="Sparse checkout paths"
+            class="gp-field w-full font-mono"
+          />
+        {/snippet}
+      </FormField>
       <Checkbox label="Share build caches (reflink / clonefile)" checked={cowCaches} onchange={(next) => (cowCaches = next)} />
       <Checkbox label="Seed the code map index (copy-on-write clone, then built here)" checked={seedDevmap} onchange={(next) => (seedDevmap = next)} />
       <Checkbox

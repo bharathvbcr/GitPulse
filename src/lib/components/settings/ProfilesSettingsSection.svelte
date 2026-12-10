@@ -9,6 +9,7 @@
     validateProfileImport,
   } from "../../settings/profiles";
   import { exportToolsConfig, importToolsConfig } from "../../mods/modStore";
+  import FormField from "../FormField.svelte";
 
   /**
    * Which card to draw. Settings stamps each card as its own catalog row (one
@@ -131,14 +132,19 @@
 {:else}
   <section class="gp-card p-4 flex flex-col gap-3">
     <h3 class="gp-label">Portable Profile Export &amp; Import</h3>
-    <div class="flex flex-wrap items-center gap-2">
-      <input
-        type="text"
-        bind:value={profileName}
-        placeholder="Profile name"
-        class="gp-field text-xs w-44"
-        data-size="sm"
-      />
+    <div class="flex flex-wrap items-end gap-2">
+      <FormField label="Profile name">
+        {#snippet children({ id })}
+          <input
+            {id}
+            type="text"
+            bind:value={profileName}
+            placeholder="Profile name"
+            class="gp-field text-xs w-44"
+            data-size="sm"
+          />
+        {/snippet}
+      </FormField>
       <button type="button" class="gp-btn" data-size="sm" onclick={exportProfile}>
         <Download size={12} />
         <span>Export UI Profile</span>
@@ -150,20 +156,30 @@
     </div>
 
     {#if exportedJson}
-      <textarea
-        readonly
-        value={exportedJson}
-        rows={6}
-        class="w-full rounded-lg border border-edge bg-background/60 p-2 font-mono text-micro text-textPrimary"
-      ></textarea>
+      <FormField label="Exported profile JSON">
+        {#snippet children({ id })}
+          <textarea
+            {id}
+            readonly
+            value={exportedJson}
+            rows={6}
+            class="w-full rounded-lg border border-edge bg-background/60 p-2 font-mono text-micro text-textPrimary"
+          ></textarea>
+        {/snippet}
+      </FormField>
     {/if}
 
-    <textarea
-      bind:value={importJson}
-      rows={4}
-      placeholder="Paste waylode-profile/1 or waylode-tools-export/1 JSON to import…"
-      class="w-full rounded-lg border border-edge bg-background/60 p-2 font-mono text-micro text-textPrimary"
-    ></textarea>
+    <FormField label="Import profile JSON">
+      {#snippet children({ id })}
+        <textarea
+          {id}
+          bind:value={importJson}
+          rows={4}
+          placeholder="Paste waylode-profile/1 or waylode-tools-export/1 JSON to import…"
+          class="w-full rounded-lg border border-edge bg-background/60 p-2 font-mono text-micro text-textPrimary"
+        ></textarea>
+      {/snippet}
+    </FormField>
     <div class="flex items-center gap-2">
       <button
         type="button"

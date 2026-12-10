@@ -3,6 +3,7 @@
   import { ShieldAlert, ShieldCheck, RefreshCw, Plus, Trash2, CheckCircle2 } from "@lucide/svelte";
   import { modStore } from "../../mods/modStore";
   import Checkbox from "../Checkbox.svelte";
+  import FormField from "../FormField.svelte";
   import { MOD_CHANGED_MESSAGE, describeSlotNode, unchangedSinceShown } from "../../mods/consent";
   import type { InstalledModView } from "../../mods/types";
 
@@ -110,14 +111,19 @@
       </div>
     </div>
 
-    <div class="flex items-center gap-2">
-      <input
-        type="text"
-        bind:value={installSource}
-        placeholder="Local mod directory, .waylode-mod.json / .wmod path, or https:// repository URL"
-        class="gp-field flex-1 text-xs"
-        data-size="sm"
-      />
+    <div class="flex items-end gap-2">
+      <FormField label="Mod source" class="flex-1 min-w-0">
+        {#snippet children({ id })}
+          <input
+            {id}
+            type="text"
+            bind:value={installSource}
+            placeholder="Local mod directory, .waylode-mod.json / .wmod path, or https:// repository URL"
+            class="gp-field w-full text-xs"
+            data-size="sm"
+          />
+        {/snippet}
+      </FormField>
       <button
         type="button"
         class="gp-btn-primary"

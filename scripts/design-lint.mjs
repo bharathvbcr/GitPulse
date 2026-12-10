@@ -2,7 +2,7 @@
 /**
  * design-lint: the mechanical half of docs/design/UI_RULES.md section 1.
  *
- * It implements rules 1-19. Rule 14 (banned copy terms) reads the list owned
+ * It implements rules 1-20. Rule 14 (banned copy terms) reads the list owned
  * by the vocabulary (`BANNED_UI_TERMS` in src/lib/ui/copy/vocabulary.ts); it is
  * one entry in the flat `RULES` registry below. That list is a .ts file, which
  * node loads by type stripping (node 22.18+ / 24+; the repo runs node 26).
@@ -219,6 +219,10 @@
  *      `max-w-[N%]` and `max-w-[var(...)]`. A control that must stay narrow (one select, a
  *      truncating cell) opts out with `data-width-cap="<reason>"` on the same element.
  *      Running text takes `gp-prose`. Misses a cap in `style=` or a `<style>` block.
+ *   20 form control label: every non-hidden `<input>`, `<select>`, and `<textarea>` must
+ *      have a programmatic accessible name (WCAG 2.2 SC 4.1.2 / Failure F68): a non-empty
+ *      `aria-label` or `aria-labelledby`, a wrapping `<label>`, a `<label for>` matching its
+ *      `id` in the same file, or an `id` wired inside `<FormField>` or `<SettingRow>`.
  *
  * GATE. `--strict` (the `design:gate` script, a step of `bun run ci:local`) adds
  * what the ratchet alone does not say: every violation must be either fixed or
@@ -1958,6 +1962,87 @@ export const RULES = [
         if (cs.tag >= 0 && (m.attrs ?? []).some((a) => a.tag === cs.tag && a.name === "data-width-cap" && a.segs.some((s) => s.end > s.start))) return;
         report(t.start, `${t.util}: page content fills its pane; use gp-page-grid for a list of cards, gp-prose for running text, or data-width-cap="<reason>" on a single control (DESIGN_LANGUAGE 7a)`);
       });
+    },
+  },
+  {
+    id: 20,
+    name: "form-control-label",
+    summary: "a non-hidden <input>, <select>, or <textarea> without a programmatic label (WCAG F68)",
+    svelte: true,
+    ts: false,
+    css: false,
+    run(m, report) {
+      const tagNames = m.tagNames ?? [];
+      const tagParents = m.tagParents ?? [];
+      const tagStarts = m.tagStarts ?? [];
+      const attrs = m.attrs ?? [];
+      /** @type {Map<number, Attr[]>} */
+      const attrsByTag = new Map();
+      for (const a of attrs) {
+        const list = attrsByTag.get(a.tag);
+        if (list) list.push(a);
+        else attrsByTag.set(a.tag, [a]);
+      }
+      /** @param {Attr} a */
+      const attrValueKey = (a) => {
+        if (a.name === "{}") {
+          const expr = a.segs[0] ? m.clean.slice(a.segs[0].start, a.segs[0].end).trim() : "";
+          return expr ? `{${expr}}` : "";
+        }
+        return a.segs
+          .map((s) => (s.type === "text" ? m.clean.slice(s.start, s.end) : `{${m.clean.slice(s.start, s.end).trim()}}`))
+          .join("")
+          .trim();
+      };
+      /** @param {Attr} a */
+      const hasNonEmptyValue = (a) =>
+        a.segs.some((s) => m.clean.slice(s.start, s.end).trim().length > 0);
+
+      /** @type {Set<string>} */
+      const labelFors = new Set();
+      for (let t = 0; t < tagNames.length; t++) {
+        if (tagNames[t].toLowerCase() !== "label") continue;
+        const forAttr = (attrsByTag.get(t) ?? []).find((a) => a.name === "for");
+        if (!forAttr) continue;
+        const key = attrValueKey(forAttr);
+        if (key) labelFors.add(key);
+      }
+
+      const FORM_WRAPPERS = new Set(["FormField", "SettingRow"]);
+      for (let t = 0; t < tagNames.length; t++) {
+        const name = tagNames[t].toLowerCase();
+        if (name !== "input" && name !== "select" && name !== "textarea") continue;
+        const tagAttrs = attrsByTag.get(t) ?? [];
+        if (name === "input") {
+          const typeAttr = tagAttrs.find((a) => a.name === "type");
+          if (typeAttr && attrValueKey(typeAttr).toLowerCase() === "hidden") continue;
+        }
+        const hasAria = tagAttrs.some((a) => (a.name === "aria-label" || a.name === "aria-labelledby") && hasNonEmptyValue(a));
+        if (hasAria) continue;
+
+        let wrappedInLabel = false;
+        let insideFormWrapper = false;
+        let parent = tagParents[t] ?? -1;
+        while (parent >= 0) {
+          const pName = tagNames[parent];
+          if (pName.toLowerCase() === "label") {
+            wrappedInLabel = true;
+            break;
+          }
+          if (FORM_WRAPPERS.has(pName)) insideFormWrapper = true;
+          parent = tagParents[parent] ?? -1;
+        }
+        if (wrappedInLabel) continue;
+
+        const idAttr = tagAttrs.find((a) => a.name === "id" || (a.name === "{}" && attrValueKey(a) === "{id}"));
+        const idKey = idAttr ? attrValueKey(idAttr) : "";
+        if (idKey && (labelFors.has(idKey) || insideFormWrapper)) continue;
+
+        report(
+          tagStarts[t] ?? 0,
+          `<${name}> has no programmatic label; associate a <label for>, wrap in <label>, use FormField/SettingRow with an id, or set aria-label / aria-labelledby (WCAG F68)`,
+        );
+      }
     },
   },
 ];

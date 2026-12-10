@@ -614,6 +614,7 @@
           type="file"
           multiple
           class="hidden"
+          aria-label="Attach files"
           aria-hidden="true"
           tabindex="-1"
           onchange={handleFileInputChange}

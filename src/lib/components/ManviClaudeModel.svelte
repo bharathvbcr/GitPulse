@@ -13,6 +13,7 @@
   import { claudeKey, claudeKeyProblem, type ClaudeCredentialStatus } from "../workbench/claudeKey";
   import { formatDisplayFailure } from "../diagnostics/report";
   import BrandMark from "./BrandMark.svelte";
+  import FormField from "./FormField.svelte";
 
   /** What Manvi itself is set to run on (`manvi use`); the controls below write it back. */
   let manvi = $derived($harnessStore.ai?.manvi ?? null);
@@ -205,21 +206,26 @@
     {/if}
     {#if status && !registryInUse}
     <form
-      class="flex items-center gap-2"
+      class="flex items-end gap-2"
       onsubmit={(event) => {
         event.preventDefault();
         saveKey();
       }}
     >
-      <input
-        type="password"
-        autocomplete="off"
-        spellcheck="false"
-        placeholder={keySaved ? "Replace with a new key (sk-ant-…)" : "Anthropic API key (sk-ant-…)"}
-        class="flex-1 min-w-0 bg-background border border-border rounded px-1.5 py-0.5"
-        bind:value={draft}
-        disabled={working}
-      />
+      <FormField label={keySaved ? "Replace Anthropic API key" : "Anthropic API key"} class="flex-1 min-w-0">
+        {#snippet children({ id })}
+          <input
+            {id}
+            type="password"
+            autocomplete="off"
+            spellcheck="false"
+            placeholder={keySaved ? "Replace with a new key (sk-ant-…)" : "Anthropic API key (sk-ant-…)"}
+            class="w-full min-w-0 bg-background border border-border rounded px-1.5 py-0.5"
+            bind:value={draft}
+            disabled={working}
+          />
+        {/snippet}
+      </FormField>
       <button
         type="submit"
         class="px-2 py-0.5 rounded border border-border hover:border-accent disabled:opacity-50"

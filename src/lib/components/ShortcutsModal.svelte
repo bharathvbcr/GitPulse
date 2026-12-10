@@ -313,6 +313,7 @@
               type="text"
               bind:value={filterQuery}
               placeholder="Search shortcuts…"
+              aria-label="Search keyboard shortcuts"
               class="gp-field pl-7! text-xs! w-44!" data-size="sm"
             />
           </div>
