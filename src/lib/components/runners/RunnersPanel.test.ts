@@ -46,4 +46,10 @@ describe("RunnersPanel", () => {
     expect(source).toContain("parseHourlyEstimateCents(vmHourlyCents)");
     expect(source).not.toContain("vmHourlyCents.trim()");
   });
+
+  it("attaches started and reconnected runner PTYs via onOpenTerminalTab", () => {
+    expect(source).toContain("onOpenTerminalTab");
+    expect(source).toContain("terminal: started.terminal");
+    expect(source).toContain("terminal: term");
+  });
 });

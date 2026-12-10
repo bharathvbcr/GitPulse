@@ -1026,3 +1026,25 @@ describe("createTitleCoalescer's default clock", () => {
     coalescer.dispose();
   });
 });
+
+describe("openAttachedChildTab with pre-bound spawned PTY", () => {
+  it("stores attachSpawned alongside attachSessionId and sets launcher and title", async () => {
+    const { openAttachedChildTab } = await import("./tabs");
+    const spawned = { id: "pty-remote-7", shell: "ssh", cwd: "/repo" };
+    const opened = openAttachedChildTab({ tabs: [], activeId: null }, {
+      sessionId: spawned.id,
+      spawned,
+      launcher: "codex",
+      title: "codex · Mac mini",
+      focus: true,
+    });
+    expect(opened.opened).toBe(true);
+    expect(opened.id).toBeTruthy();
+    const tab = opened.state.tabs.find((t) => t.id === opened.id);
+    expect(tab?.attachSessionId).toBe("pty-remote-7");
+    expect(tab?.attachSpawned).toEqual(spawned);
+    expect(tab?.launcher).toBe("codex");
+    expect(tab?.name).toBe("codex · Mac mini");
+    expect(opened.state.activeId).toBe(opened.id);
+  });
+});

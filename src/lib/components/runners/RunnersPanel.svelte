@@ -67,10 +67,25 @@
     type RunnerView,
     type SnapshotReview,
   } from "../../runners/client";
+  import type { TerminalSpawned } from "../../terminal/runResult";
   import { currentRepoPath } from "../../stores/repoStore";
   import { formatError } from "../../ui/formatError";
 
-  let { active = true }: { active?: boolean } = $props();
+  interface OpenRunnerTerminalTab {
+    repoPath: string;
+    terminal: TerminalSpawned;
+    launcher: RunnerLauncher;
+    runnerLabel: string;
+    title?: string;
+  }
+
+  let {
+    active = true,
+    onOpenTerminalTab,
+  }: {
+    active?: boolean;
+    onOpenTerminalTab?: (req: OpenRunnerTerminalTab) => void | Promise<void>;
+  } = $props();
 
   let status = $state<RunnerStatus | null>(null);
   let runners = $state<RunnerView[]>([]);
@@ -249,9 +264,20 @@
         // launcher or switch changed, or since removed, is not sent.
         signinAccount: startChoices.includes(startAccount) ? startAccount : null,
       });
+      const runnerLabel =
+        started.session.runner_label ||
+        runners.find((r) => r.id === startRunnerId)?.label ||
+        startRunnerId;
       sessions = [started.session, ...sessions];
       startPrompt = "";
       notice = `Started remote ${started.session.launcher} session ${started.session.id} (tab ${started.terminal.id}).`;
+      await onOpenTerminalTab?.({
+        repoPath: started.session.repo_path || repo,
+        terminal: started.terminal,
+        launcher: startLauncher,
+        runnerLabel,
+        title: `${started.session.launcher} · ${runnerLabel}`,
+      });
     } catch (err) {
       error = formatError(err);
     } finally {
@@ -263,8 +289,18 @@
     busyId = `reconnect:${sessionId}`;
     error = null;
     try {
+      const session = sessions.find((s) => s.id === sessionId);
       const term = await reconnectRunnerSession({ sessionId });
+      const runnerLabel = session?.runner_label || "";
+      const launcher: RunnerLauncher = session?.launcher === "codex" ? "codex" : "claude";
       notice = `Reconnected session ${sessionId} in terminal tab ${term.id}.`;
+      await onOpenTerminalTab?.({
+        repoPath: session?.repo_path || $currentRepoPath || "",
+        terminal: term,
+        launcher,
+        runnerLabel,
+        title: runnerLabel ? `${launcher} · ${runnerLabel}` : `${launcher} · ${sessionId.slice(0, 8)}`,
+      });
     } catch (err) {
       error = formatError(err);
     } finally {

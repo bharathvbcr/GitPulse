@@ -104,6 +104,8 @@ interface LaunchRequest {
   purpose?: LaunchPurpose;
   /** Explicit permission mode from unattended kickoff requests (`waylode_kickoff_agent`). */
   permissionMode?: PermissionMode;
+  /** An already-spawned PTY whose output channel is already bound on `ptyBus` (`requestAttach`). */
+  attachTerminal?: import("./runResult").TerminalSpawned;
   complete(error?: string): void;
 }
 
@@ -243,6 +245,29 @@ export function createTerminalLaunchRequests(deps: LaunchRequestDeps = {}) {
           ...(options?.resume ? { resume: { ...options.resume } } : {}),
           ...(trimmedName ? { name: trimmedName } : {}),
           ...(options?.purpose ? { purpose: options.purpose } : {}),
+        },
+        signal,
+      );
+    },
+    /**
+     * Attaches a tab in `repoPath`'s dock to an already-spawned PTY whose output
+     * channel is already bound on `ptyBus` (such as a session started or
+     * reconnected from `RunnersPanel`).
+     */
+    async requestAttach(
+      repoPath: string,
+      options: { terminal: import("./runResult").TerminalSpawned; launcher?: LauncherKind; title?: string },
+      signal?: AbortSignal,
+    ): Promise<void> {
+      const id = options.terminal?.id?.trim();
+      if (!id) throw new Error("An attached terminal tab requires a non-empty PTY session id.");
+      const trimmedTitle = options.title?.trim();
+      return enqueue(
+        {
+          repoPath,
+          launcher: options.launcher ?? "shell",
+          attachTerminal: options.terminal,
+          ...(trimmedTitle ? { name: trimmedTitle } : {}),
         },
         signal,
       );

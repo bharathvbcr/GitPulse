@@ -460,4 +460,22 @@ describe("a session start in a repository that is not trusted", () => {
     await expect(requests.request("/inert", "shell", undefined, controller.signal)).rejects.toThrow(TERMINAL_SESSION_CANCELED);
     expect(ensureTrusted).not.toHaveBeenCalled();
   });
+
+  it("enqueues an already-spawned PTY via requestAttach without prompting for local repo trust", async () => {
+    const ensureTrusted = vi.fn(async (path: string) => path);
+    const requests = createTerminalLaunchRequests({ ensureTrusted });
+    const spawned = { id: "pty-runner-1", shell: "ssh", cwd: "/repo" };
+    const pending = requests.requestAttach("/repo", {
+      terminal: spawned,
+      launcher: "claude",
+      title: "claude · Mac mini",
+    });
+    const claimed = requests.take("/repo");
+    expect(claimed?.attachTerminal).toEqual(spawned);
+    expect(claimed?.launcher).toBe("claude");
+    expect(claimed?.name).toBe("claude · Mac mini");
+    claimed?.complete();
+    await pending;
+    expect(ensureTrusted).not.toHaveBeenCalled();
+  });
 });
