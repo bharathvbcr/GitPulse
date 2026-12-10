@@ -59,9 +59,39 @@ pub async fn cmd_get_pulse_snapshots(
     .await
 }
 
+type CoverageFlights =
+    crate::singleflight::SingleFlight<String, Result<CoverageReport, CommandError>>;
+
+/// Overlapping coverage scans from background fleet polling and interactive
+/// panels for the same repository join one in-flight scan instead of
+/// duplicating `git ls-files` and artifact parsing.
+fn coverage_flights() -> &'static CoverageFlights {
+    static FLIGHTS: std::sync::OnceLock<CoverageFlights> = std::sync::OnceLock::new();
+    FLIGHTS.get_or_init(CoverageFlights::default)
+}
+
+fn scan_coverage_once<F>(
+    flights: &CoverageFlights,
+    repo_path: &str,
+    scan: F,
+) -> Result<CoverageReport, CommandError>
+where
+    F: FnOnce() -> Result<CoverageReport, CommandError>,
+{
+    let key = std::fs::canonicalize(repo_path)
+        .map(|p| p.to_string_lossy().into_owned())
+        .unwrap_or_else(|_| repo_path.to_string());
+    flights.run(key, scan)
+}
+
 #[tauri::command(async)]
 pub async fn cmd_scan_coverage(repo_path: String) -> Result<CoverageReport, IpcError> {
-    off_thread(move || CoverageScanner::scan(&repo_path)).await
+    off_thread(move || {
+        scan_coverage_once(coverage_flights(), &repo_path, || {
+            CoverageScanner::scan(&repo_path)
+        })
+    })
+    .await
 }
 
 #[tauri::command(async)]

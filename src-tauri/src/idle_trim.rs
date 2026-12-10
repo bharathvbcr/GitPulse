@@ -50,6 +50,7 @@ pub(crate) fn trim_sqlite_connection(conn: &rusqlite::Connection) -> bool {
 pub struct IdleTrimReport {
     pub ref_cache_evicted: usize,
     pub docs_vault_evicted: usize,
+    pub coverage_cache_evicted: usize,
     pub sqlite_trimmed: usize,
     pub os_allocator_trimmed: bool,
 }
@@ -60,11 +61,13 @@ pub struct IdleTrimReport {
 pub fn run_idle_trim<R: tauri::Runtime>(app: &tauri::AppHandle<R>) -> IdleTrimReport {
     let ref_cache_evicted = crate::engine::ref_cache::trim_idle();
     let docs_vault_evicted = crate::docs::trim_idle_cache();
+    let coverage_cache_evicted = crate::analyzer::coverage::trim_idle_cache();
     let sqlite_trimmed = trim_idle_sqlite_stores(app);
     let os_allocator_trimmed = trim_os_allocator();
     IdleTrimReport {
         ref_cache_evicted,
         docs_vault_evicted,
+        coverage_cache_evicted,
         sqlite_trimmed,
         os_allocator_trimmed,
     }
@@ -127,12 +130,14 @@ mod tests {
         let report = IdleTrimReport {
             ref_cache_evicted: 3,
             docs_vault_evicted: 2,
+            coverage_cache_evicted: 4,
             sqlite_trimmed: 1,
             os_allocator_trimmed: true,
         };
         let json = serde_json::to_value(&report).unwrap();
         assert_eq!(json["ref_cache_evicted"], 3);
         assert_eq!(json["docs_vault_evicted"], 2);
+        assert_eq!(json["coverage_cache_evicted"], 4);
         assert_eq!(json["sqlite_trimmed"], 1);
         assert_eq!(json["os_allocator_trimmed"], true);
     }
