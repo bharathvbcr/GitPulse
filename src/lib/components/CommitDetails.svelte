@@ -40,7 +40,7 @@
   import { formatPathParts } from "../files/formatPath";
   import { formatDate, shortHash, signatureLabel } from "../format";
   import { summarizeCommitFiles } from "../diff/commitFilesNotice";
-  import { describeFailure, type FailureCopy } from "../ui/copy/describeFailure";
+  import { describeFailure, formatFailureCopy as failureLine, type FailureCopy } from "../ui/copy/describeFailure";
   import { copyText } from "../desktop/clipboard";
   import { toastStore } from "../stores/toastStore";
   import { filterStore } from "../stores/filterStore";
@@ -188,10 +188,6 @@
       ($repoStore.selectedDiff === null && !$repoStore.selectedDiffError),
   );
   let diffError = $derived($repoStore.selectedDiffError);
-  /** Headline, then the reason, as one line. A space written between block tags is trimmed, so it is joined here. */
-  function failureLine(copy: FailureCopy): string {
-    return copy.detail ? `${copy.headline} ${copy.detail}` : copy.headline;
-  }
   let detailsFailure = $derived(
     detailsStatus === "error" ? describeFailure({ verb: "load", object: "commit details" }, detailsError) : null,
   );

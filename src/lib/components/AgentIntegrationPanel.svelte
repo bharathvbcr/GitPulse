@@ -17,7 +17,7 @@
    * that.
    */
   import { AlertTriangle, Check, ChevronRight, RefreshCw } from "@lucide/svelte";
-  import { describeFailure } from "../ui/copy/describeFailure";
+  import { describeFailureText } from "../ui/copy/describeFailure";
   import Skeleton from "./Skeleton.svelte";
   import { askConfirm } from "../stores/modalStore";
   import { displayName } from "../repos/paths";
@@ -55,12 +55,6 @@
   /** Checking and previewing that could not run are "unknown"; a write that failed is "danger". */
   let loadErrorTone = $state<"unknown" | "danger">("unknown");
 
-  /** "Couldn't <verb> <object>. <Reason>." for an error line. */
-  function failure(verb: string, object: string, cause: unknown): string {
-    const copy = describeFailure({ verb, object }, cause);
-    return copy.detail ? `${copy.headline} ${copy.detail}` : copy.headline;
-  }
-
   const rows = $derived(
     INTEGRATION_HOSTS.map((host) => ({ host, plan: plans.get(host) })).filter(
       (row): row is { host: IntegrationHost; plan: IntegrationPlan } => row.plan !== undefined,
@@ -78,7 +72,7 @@
     } catch (error) {
       plans = new Map();
       loadErrorTone = "unknown";
-      loadError = failure("check", "the agent integration", error);
+      loadError = describeFailureText({ verb: "check", object: "the agent integration" }, error);
     } finally {
       loading = false;
     }
@@ -103,7 +97,7 @@
       loadError = null;
     } catch (error) {
       loadErrorTone = "unknown";
-      loadError = failure("preview", "the integration changes", error);
+      loadError = describeFailureText({ verb: "preview", object: "the integration changes" }, error);
     }
   }
 
@@ -131,7 +125,7 @@
       expanded = host;
     } catch (error) {
       loadErrorTone = "danger";
-      loadError = failure("apply", "the integration", error);
+      loadError = describeFailureText({ verb: "apply", object: "the integration" }, error);
     } finally {
       applying = null;
     }

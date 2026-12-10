@@ -11,7 +11,7 @@
    * looked makes gh refuse instead of merging what was never shown.
    */
   import { invoke } from "../../ipc/invoke";
-  import { describeFailure } from "../../ui/copy/describeFailure";
+  import { describeFailureText } from "../../ui/copy/describeFailure";
   import Skeleton from "../Skeleton.svelte";
   import { createAsyncGuard, type AsyncGuard } from "../../async/guard";
   import { verdictLabel } from "../../stores/harnessStore";
@@ -79,12 +79,6 @@
   let deleteBranch = $state(false);
   let inflight: AsyncGuard | null = null;
 
-  /** "Couldn't <verb> <object>. <Reason>" for an error line. */
-  function failure(verb: string, object: string, cause: unknown): string {
-    const copy = describeFailure({ verb, object }, cause);
-    return copy.detail ? `${copy.headline} ${copy.detail}` : copy.headline;
-  }
-
   $effect(() => {
     onBusyChange?.(busy);
     return () => onBusyChange?.(false);
@@ -99,7 +93,7 @@
       const next = await invoke<PullRequestDetail>("cmd_github_pr_view", { repoPath, number });
       if (guard.isLive()) detail = next;
     } catch (error) {
-      if (guard.isLive()) loadError = failure("load", `#${number}`, error);
+      if (guard.isLive()) loadError = describeFailureText({ verb: "load", object: `#${number}` }, error);
     }
   }
 
@@ -125,8 +119,8 @@
       await load();
     } catch (error) {
       actionError = action.kind === "merge"
-        ? failure("merge", `#${number}`, error)
-        : failure("submit", "the review", error);
+        ? describeFailureText({ verb: "merge", object: `#${number}` }, error)
+        : describeFailureText({ verb: "submit", object: "the review" }, error);
     } finally {
       busy = false;
     }
@@ -140,7 +134,7 @@
       const result = await checkoutPullRequestInPlace(repoPath, number);
       onCheckedOut(withVerdict(result.output || `Checked out pull request #${number} in place.`, result.policy));
     } catch (error) {
-      actionError = failure("check out", `#${number}`, error);
+      actionError = describeFailureText({ verb: "check out", object: `#${number}` }, error);
     } finally {
       busy = false;
     }
@@ -154,7 +148,7 @@
       const result = await openPullRequestWorktree(repoPath, number);
       (onWorktreeOpened ?? onChanged)(withVerdict(describePrWorktree(result.output), result.policy));
     } catch (error) {
-      actionError = failure("open", `#${number} in a worktree`, error);
+      actionError = describeFailureText({ verb: "open", object: `#${number} in a worktree` }, error);
     } finally {
       busy = false;
     }
@@ -229,7 +223,7 @@
         loadedDiffKey = `${repoPath}:${number}:${detail?.head_oid ?? ""}`;
       }
     } catch (error) {
-      if (guard.isLive()) diffError = failure("load", `#${number} files`, error);
+      if (guard.isLive()) diffError = describeFailureText({ verb: "load", object: `#${number} files` }, error);
     } finally {
       if (guard.isLive()) diffLoading = false;
     }

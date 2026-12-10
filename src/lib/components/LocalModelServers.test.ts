@@ -22,7 +22,7 @@ describe("LocalModelServers", () => {
 
   it("reports a failed sweep instead of presenting it as an empty machine", () => {
     const scan = functionBody(source, "runScan");
-    expect(scan).toContain('scanError = failure("scan", "local model servers", e);');
+    expect(scan).toContain('scanError = describeFailureText({ verb: "scan", object: "local model servers" }, e);');
     expect(scan).toContain("scan = null;");
     expect(source).toContain("This is not a list of what is running.");
   });

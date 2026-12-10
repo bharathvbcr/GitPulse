@@ -39,7 +39,7 @@ describe("IssueTaskActions keeps an unread catalog distinct from an empty one", 
   const source = readFileSync(join(dirname(fileURLToPath(import.meta.url)), "..", "components", "IssueTaskActions.svelte"), "utf8");
   it("types the catalog as nullable and clears it on a failed read", () => {
     expect(source).toContain("let repoTasks = $state<TaskCard[] | null>(null);");
-    expect(source).toMatch(/catch \(err\) \{[^}]*repoTasks = null;\s*repoTasksError = failure\("read", "the task list", err\);/s);
+    expect(source).toMatch(/catch \(err\) \{[^}]*repoTasks = null;\s*repoTasksError = describeFailureText\(\{ verb: "read", object: "the task list" \}, err\);/s);
     expect(source).not.toMatch(/repoTasks = \[\];/);
   });
   it("gates single and batch import on a known catalog and offers a retry", () => {

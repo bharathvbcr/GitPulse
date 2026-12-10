@@ -57,6 +57,7 @@ const FORMATTER_SEAM = [
   // User-facing failure copy: the reason is `formatError(err)`, flattened
   // and capped (ui/copy/describeFailure.ts), so it is the same seam.
   { marker: "describeFailure(", importNeedle: "ui/copy/describeFailure" },
+  { marker: "describeFailureText(", importNeedle: "ui/copy/describeFailure" },
   // The same file's `describeError(err)`: `formatError` for what the backend
   // said, plain copy plus a Diagnostics entry for a runtime fault.
   { marker: "describeError(", importNeedle: "ui/copy/describeFailure" },

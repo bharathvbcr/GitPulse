@@ -31,7 +31,7 @@ describe("BranchNameSuggestion", () => {
   });
 
   it("shows a failed suggestion and the model's warnings", () => {
-    expect(functionBody(source, "suggestBranch")).toContain('branchError = failure("suggest", "a branch name", err);');
+    expect(functionBody(source, "suggestBranch")).toContain('branchError = describeFailureText({ verb: "suggest", object: "a branch name" }, err);');
     expect(source).toContain("branchWarnings = result.warnings;");
     expect(source).toContain("{#each branchWarnings as warning}");
     expect(source).toContain('<div class="gp-notice" data-tone="danger" role="alert">{branchError}</div>');

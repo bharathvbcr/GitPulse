@@ -9,7 +9,7 @@
   import { trapFocus } from "../ui/focusTrap";
   import { portal } from "../dom/portal";
   import { LAYERS } from "../ui/layers";
-  import { describeFailure } from "../ui/copy/describeFailure";
+  import { describeFailure, describeFailureText } from "../ui/copy/describeFailure";
   import { fade, scale } from "svelte/transition";
   import { backdropFade, backdropFadeOut, cardScale, cardScaleOut } from "../ui/transitions";
 
@@ -101,8 +101,7 @@
         await repoStore.refresh(request.repoPath);
       }
     } catch (err) {
-      const failure = describeFailure({ verb: "merge", object: chosen.name }, err);
-      error = failure.detail ? `${failure.headline} ${failure.detail}` : failure.headline;
+      error = describeFailureText({ verb: "merge", object: chosen.name }, err);
     } finally {
       busy = false;
     }

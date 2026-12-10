@@ -70,7 +70,7 @@
     type MobileTaskBreakdown,
   } from "../agents/collaboration";
   import { formatRelativeTime } from "../format";
-  import { describeFailure } from "../ui/copy/describeFailure";
+  import { describeFailureText } from "../ui/copy/describeFailure";
   import { shortcutTextLabel } from "../ui/platformCopy";
   import { hostPlatform } from "../stores/platformStore";
   import EmptyState from "./EmptyState.svelte";
@@ -286,12 +286,6 @@
     }
   });
 
-  /** "Couldn't <verb> <object>. <Reason>." for an error line. */
-  function failure(verb: string, object: string, cause: unknown): string {
-    const copy = describeFailure({ verb, object }, cause);
-    return copy.detail ? `${copy.headline} ${copy.detail}` : copy.headline;
-  }
-
   export async function refreshInbox(): Promise<void> {
     const requestedRepo = repoPath;
     if (!requestedRepo) return;
@@ -325,7 +319,7 @@
       if (epoch !== refreshEpoch || requestedRepo !== repoPath) {
         return;
       }
-      error = failure("load", "inbox threads", err);
+      error = describeFailureText({ verb: "load", object: "inbox threads" }, err);
     } finally {
       if (epoch === refreshEpoch) {
         inFlightRefreshRepo = null;
@@ -462,7 +456,7 @@
       notice = "Response sent to agent";
     } catch (err: unknown) {
       if (targetRepo === repoPath && startEpoch === refreshEpoch) {
-        error = failure("send", "the response", err);
+        error = describeFailureText({ verb: "send", object: "the response" }, err);
       }
     } finally {
       if (startEpoch === refreshEpoch) {
@@ -551,7 +545,7 @@
       notice = "Ask withdrawn";
     } catch (err: unknown) {
       if (targetRepo === repoPath && startEpoch === refreshEpoch) {
-        error = failure("withdraw", "the ask", err);
+        error = describeFailureText({ verb: "withdraw", object: "the ask" }, err);
       }
     } finally {
       if (startEpoch === refreshEpoch) {
@@ -673,7 +667,7 @@
       notice = "Structured ask posted to coordination bus";
     } catch (err: unknown) {
       if (targetRepo === repoPath && startEpoch === refreshEpoch) {
-        error = failure("post", "the structured ask", err);
+        error = describeFailureText({ verb: "post", object: "the structured ask" }, err);
       }
     } finally {
       if (startEpoch === refreshEpoch) {
@@ -725,7 +719,7 @@
       notice = `Filed parent task with ${previewPlan.subtasks.length} subtasks and posted agent handoff`;
     } catch (err: unknown) {
       if (targetRepo === repoPath && startEpoch === refreshEpoch) {
-        error = failure("break down", "the task", err);
+        error = describeFailureText({ verb: "break down", object: "the task" }, err);
       }
     } finally {
       if (startEpoch === refreshEpoch) {
@@ -799,7 +793,7 @@
       }
     } catch (err: unknown) {
       if (targetRepo === repoPath && startEpoch === refreshEpoch) {
-        error = failure("withdraw", "the selected asks", err);
+        error = describeFailureText({ verb: "withdraw", object: "the selected asks" }, err);
       }
     } finally {
       if (startEpoch === refreshEpoch) {
@@ -838,7 +832,7 @@
       }
     } catch (err: unknown) {
       if (targetRepo === repoPath && startEpoch === refreshEpoch) {
-        error = failure("resolve", "the selected threads", err);
+        error = describeFailureText({ verb: "resolve", object: "the selected threads" }, err);
       }
     } finally {
       if (startEpoch === refreshEpoch) {
@@ -887,7 +881,7 @@
           : `Opened interactive ${provider} terminal with thread handoff`;
     } catch (err: unknown) {
       if (targetRepo === repoPath && startEpoch === refreshEpoch) {
-        error = failure("kick off", "the agent session", err);
+        error = describeFailureText({ verb: "kick off", object: "the agent session" }, err);
       }
     } finally {
       if (startEpoch === refreshEpoch) {
@@ -933,7 +927,7 @@
         await onkickoff(directive, targetThread);
       } catch (err: unknown) {
         if (targetRepo === repoPath && startEpoch === refreshEpoch) {
-          error = failure("kick off", "the agent session", err);
+          error = describeFailureText({ verb: "kick off", object: "the agent session" }, err);
         }
         return;
       } finally {
@@ -994,7 +988,7 @@
       notice = `Applied ${breakdown.steps.length} subtasks from mobile companion`;
     } catch (err: unknown) {
       if (targetRepo === repoPath && startEpoch === refreshEpoch) {
-        error = failure("apply", "the subtasks from mobile companion", err);
+        error = describeFailureText({ verb: "apply", object: "the subtasks from mobile companion" }, err);
       }
     } finally {
       if (startEpoch === refreshEpoch) {
@@ -1013,7 +1007,7 @@
       peersHidden = snap.peers_hidden;
       handoffs = snap.handoffs;
     } catch (err: unknown) {
-      error = failure("load", "live peers", err);
+      error = describeFailureText({ verb: "load", object: "live peers" }, err);
     }
   }
 
@@ -1053,7 +1047,7 @@
       notice = "Work handoff offered";
       await refreshInbox();
     } catch (err: unknown) {
-      error = failure("offer", "work handoff", err);
+      error = describeFailureText({ verb: "offer", object: "work handoff" }, err);
     } finally {
       busy = false;
     }
@@ -1078,7 +1072,7 @@
       notice = `Handoff ${action} updated`;
       await refreshInbox();
     } catch (err: unknown) {
-      error = failure("update", "work handoff", err);
+      error = describeFailureText({ verb: "update", object: "work handoff" }, err);
     } finally {
       busy = false;
     }
@@ -1104,7 +1098,7 @@
       transferFilesText = "";
       await refreshInbox();
     } catch (err: unknown) {
-      error = failure("transfer", "peer claims", err);
+      error = describeFailureText({ verb: "transfer", object: "peer claims" }, err);
     } finally {
       busy = false;
     }

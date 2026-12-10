@@ -18,7 +18,7 @@
     type ScanModel,
     type ScanResult,
   } from "../ai/scan";
-  import { describeFailure } from "../ui/copy/describeFailure";
+  import { describeFailureText } from "../ui/copy/describeFailure";
   import { manviSectionId } from "../ui/manviFocus";
   import Skeleton from "./Skeleton.svelte";
   import ManviClaudeModel from "./ManviClaudeModel.svelte";
@@ -26,12 +26,6 @@
 
   let ai = $derived($harnessStore.ai);
   let preferred = $derived($harnessStore.preferred);
-
-  /** "Couldn't <verb> <object>. <Reason>." for an error line. */
-  function failure(verb: string, object: string, cause: unknown): string {
-    const copy = describeFailure({ verb, object }, cause);
-    return copy.detail ? `${copy.headline} ${copy.detail}` : copy.headline;
-  }
 
   function isSelected(endpointUrl: string, model: string): boolean {
     if (preferred) return preferred.base_url === endpointUrl && preferred.model === model;
@@ -57,7 +51,7 @@
     } catch (e) {
       // Reported, not swallowed: a sweep that failed is not a machine with no
       // models on it.
-      scanError = failure("scan", "local model servers", e);
+      scanError = describeFailureText({ verb: "scan", object: "local model servers" }, e);
       scan = null;
     } finally {
       scanning = false;

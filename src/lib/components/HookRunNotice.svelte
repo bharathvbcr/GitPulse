@@ -8,7 +8,7 @@
    */
   import { Square } from "@lucide/svelte";
   import { repoStore } from "../stores/repoStore";
-  import { describeFailure } from "../ui/copy/describeFailure";
+  import { describeFailureText } from "../ui/copy/describeFailure";
 
   let { afterMs = 4000 }: { afterMs?: number } = $props();
 
@@ -27,8 +27,7 @@
       const stopped = await repoStore.cancelHooks();
       note = stopped > 0 ? "Stopping…" : "Nothing is running a hook right now.";
     } catch (error) {
-      const failure = describeFailure({ verb: "stop", object: "the hook" }, error);
-      note = failure.detail ? `${failure.headline} ${failure.detail}` : failure.headline;
+      note = describeFailureText({ verb: "stop", object: "the hook" }, error);
     } finally {
       stopping = false;
     }

@@ -76,7 +76,7 @@ describe("PolicyActivity grant ledger", () => {
 
   it("renders grant IPC failures instead of hiding the authority section", () => {
     expect(source).toContain("let grantsLoadError = $state<string | null>(null);");
-    expect(source).toContain('grantsLoadError = failure("refresh", "grant history", redactDiagnosticText(formatError(error)));');
+    expect(source).toContain('grantsLoadError = describeFailureText({ verb: "refresh", object: "grant history" }, redactDiagnosticText(formatError(error)));');
     expect(source).toContain("{#if grantsLoadError}");
     expect(source).toContain("The last verified snapshot remains below.");
   });

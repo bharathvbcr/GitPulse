@@ -5,7 +5,7 @@
   import { isTauri } from "../platform";
   import { createListenerTracker } from "../dom/listenerTracker";
   import { openExternal as openExternalUrl } from "../desktop/openExternal";
-  import { describeFailure } from "../ui/copy/describeFailure";
+  import { describeFailureText } from "../ui/copy/describeFailure";
   import { reportPanelError } from "../diagnostics/report";
   import { currentRepoPath, repoStore } from "../stores/repoStore";
   import { askConfirm } from "../stores/modalStore";
@@ -44,12 +44,6 @@
     /** The issue block, given the per-issue control to draw in each row. */
     children?: Snippet<[Snippet<[IssueInfo]>]>;
   } = $props();
-
-  /** "Couldn't <verb> <object>. <Reason>." for a notice. */
-  function failure(verb: string, object: string, cause: unknown): string {
-    const copy = describeFailure({ verb, object }, cause);
-    return copy.detail ? `${copy.headline} ${copy.detail}` : copy.headline;
-  }
 
   /** Feedback for the last action. `tasks` offers a way to the board it landed on. */
   let notice = $state<{ text: string; tone: "info" | "danger"; tasks: boolean } | null>(null);
@@ -111,7 +105,7 @@
       }
       if ($repoStore.currentPath === repo) onReported();
     } catch (error) {
-      say(failure("report", "the issue", error), { tone: "danger" });
+      say(describeFailureText({ verb: "report", object: "the issue" }, error), { tone: "danger" });
     } finally {
       reporting = false;
     }
@@ -130,7 +124,7 @@
       const repo = $repoStore.currentPath;
       if (repo) await loadRepoTasks(repo);
     },
-    onError: (cause) => { repoTasksError = failure("read", "the task list", cause); },
+    onError: (cause) => { repoTasksError = describeFailureText({ verb: "read", object: "the task list" }, cause); },
   });
   function scheduleRefreshRepoTasks() { repoTaskLoader.schedule(); }
 
@@ -154,7 +148,7 @@
       // would re-create every task that already exists.
       if ($repoStore.currentPath === repoPath && currentGen === repoTasksGeneration) {
         repoTasks = null;
-        repoTasksError = failure("read", "the task list", err);
+        repoTasksError = describeFailureText({ verb: "read", object: "the task list" }, err);
       }
     }
   }
@@ -180,7 +174,7 @@
         say(`Task [#${issue.number}] created. Available on the Tasks board for agent handoff.`, { tasks: true });
       }
     } catch (err) {
-      if ($repoStore.currentPath === repoPath) say(failure("create", "the task", err), { tone: "danger" });
+      if ($repoStore.currentPath === repoPath) say(describeFailureText({ verb: "create", object: "the task" }, err), { tone: "danger" });
     } finally {
       taskAddingNumber = null;
     }
@@ -223,7 +217,7 @@
         }
       }
     } catch (err) {
-      if ($repoStore.currentPath === repoPath) say(failure("add", "issues to tasks", err), { tone: "danger" });
+      if ($repoStore.currentPath === repoPath) say(describeFailureText({ verb: "add", object: "issues to tasks" }, err), { tone: "danger" });
     } finally {
       batchAdding = false;
     }

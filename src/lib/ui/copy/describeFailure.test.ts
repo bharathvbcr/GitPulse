@@ -10,7 +10,9 @@ import {
   confirmDestructive,
   describeError,
   describeFailure,
+  describeFailureText,
   failureLine,
+  formatFailureCopy,
   mirrorUserFacingError,
   toOneLine,
   unknownState,
@@ -270,6 +272,43 @@ describe("toOneLine", () => {
 
   it("handles a cap of one", () => {
     expect(toOneLine("abc", 1)).toBe("…");
+  });
+});
+
+describe("formatFailureCopy", () => {
+  it("joins headline and detail with a single space when detail is present", () => {
+    expect(
+      formatFailureCopy({ headline: "Couldn't fetch branches.", detail: "network down", retryLabel: "Try again" }),
+    ).toBe("Couldn't fetch branches. network down");
+  });
+
+  it("returns headline alone without a trailing space or fallback sentence when detail is omitted", () => {
+    expect(formatFailureCopy({ headline: "Couldn't fetch branches.", retryLabel: "Try again" })).toBe(
+      "Couldn't fetch branches.",
+    );
+    expect(formatFailureCopy({ headline: "Couldn't fetch branches.", detail: "", retryLabel: "Try again" })).toBe(
+      "Couldn't fetch branches.",
+    );
+  });
+});
+
+describe("describeFailureText", () => {
+  it("formats action and error as a single line matching formatFailureCopy(describeFailure(...))", () => {
+    expect(describeFailureText(fetchBranches, new Error("network down"))).toBe(
+      "Couldn't fetch branches. network down",
+    );
+  });
+
+  it("forwards custom FailureOptions such as maxDetailChars", () => {
+    expect(describeFailureText(fetchBranches, "abcdefghij", { maxDetailChars: 5 })).toBe(
+      "Couldn't fetch branches. abcd…",
+    );
+  });
+
+  it("preserves exact omission of trailing punctuation changes compared to failureLine", () => {
+    expect(describeFailureText({ verb: "open", object: "the worktree" }, "permission denied")).toBe(
+      "Couldn't open the worktree. permission denied",
+    );
   });
 });
 

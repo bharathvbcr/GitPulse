@@ -1,6 +1,6 @@
 <script lang="ts">
   import { onDestroy, untrack } from "svelte";
-  import { describeFailure } from "../ui/copy/describeFailure";
+  import { describeFailureText } from "../ui/copy/describeFailure";
   import EmptyState from "./EmptyState.svelte";
   import Skeleton from "./Skeleton.svelte";
   import { MessageSquare } from "@lucide/svelte";
@@ -16,11 +16,6 @@
   // Set once a "Load more" page has landed, so a head refresh keeps that cursor.
   let pagedBeyond = false;
   let disposed = false;
-  /** "Couldn't <verb> <object>. <Reason>." for an error line. */
-  function failure(verb: string, object: string, cause: unknown): string {
-    const copy = describeFailure({ verb, object }, cause);
-    return copy.detail ? `${copy.headline} ${copy.detail}` : copy.headline;
-  }
   const labels = { pending: "Needs review", decided: "Decision saved · delivery pending", dispatching: "Delivery attempted · awaiting provider confirmation", resolved: "Provider confirmed resolution", cancelled: "Request canceled" };
   async function refresh(more = false) {
     if (loading || busy || pending || disposed || !active) return;
@@ -48,7 +43,7 @@
       if (more) pagedBeyond = true;
       total = page.total; error = "";
       if (more || !pagedBeyond) cursor = page.next_cursor;
-    } catch (cause) { if (!disposed) error = failure("load", "agent requests", cause); }
+    } catch (cause) { if (!disposed) error = describeFailureText({ verb: "load", object: "agent requests" }, cause); }
     finally { if (!disposed) loading = false; }
   }
   $effect(() => { void refreshToken; if (active) untrack(() => { void refresh(); }); });
@@ -67,7 +62,7 @@
       rows = rows.map((row) => row.id === result.id ? result : row); pending = null;
     } catch (cause) {
       if (!disposed) {
-        error = failure("save", "the decision", cause);
+        error = describeFailureText({ verb: "save", object: "the decision" }, cause);
         if (cause instanceof WorkbenchError && !["transport_error", "worker_error", "store_error", "protocol_error", "timeout"].includes(cause.code)) pending = null;
       }
     } finally { if (!disposed) busy = false; }

@@ -1,7 +1,7 @@
 <script lang="ts">
   import { untrack } from "svelte";
   import { invoke } from "../ipc/invoke";
-  import { describeFailure } from "../ui/copy/describeFailure";
+  import { describeFailureText } from "../ui/copy/describeFailure";
   import Checkbox from "./Checkbox.svelte";
   import Skeleton from "./Skeleton.svelte";
   import {
@@ -45,12 +45,6 @@
   let busy = $state<Busy | null>(null);
   let notice = $state<string | null>(null);
 
-  /** "Couldn't <verb> <object>. <Reason>." for a notice. */
-  function failure(verb: string, object: string, cause: unknown): string {
-    const copy = describeFailure({ verb, object }, cause);
-    return copy.detail ? `${copy.headline} ${copy.detail}` : copy.headline;
-  }
-
   // Same shape as cleanupInvariant: every tag must land in exactly one bucket,
   // or the split is not describing the repository and deletion is unsafe.
   let tagInvariant = $derived(
@@ -88,7 +82,7 @@
       cleanup = next;
       selectedBranches = next.candidates.map((candidate) => candidate.name);
     } catch (error) {
-      if ($currentRepoPath === repo) notice = failure("scan", "branches", error);
+      if ($currentRepoPath === repo) notice = describeFailureText({ verb: "scan", object: "branches" }, error);
     } finally {
       busy = null;
     }
@@ -107,7 +101,7 @@
       // purpose, so deleting one is a choice the user makes per row.
       selectedTags = [];
     } catch (error) {
-      if ($currentRepoPath === repo) notice = failure("scan", "tags", error);
+      if ($currentRepoPath === repo) notice = describeFailureText({ verb: "scan", object: "tags" }, error);
     } finally {
       busy = null;
     }

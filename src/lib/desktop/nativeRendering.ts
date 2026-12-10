@@ -3,7 +3,7 @@ import { diagnostics } from "../diagnostics/diagnostics";
 import { invoke } from "../ipc/invoke";
 import { hostPlatform } from "../stores/platformStore";
 import { interfaceStore } from "../stores/interfaceStore";
-import { describeFailure } from "../ui/copy/describeFailure";
+import { describeFailureText } from "../ui/copy/describeFailure";
 import type { HostProfile } from "../platform";
 
 /**
@@ -97,8 +97,7 @@ export function refusals(status: NativeRenderingStatus): readonly string[] {
 
 /** What a failed call stands in for: every requested switch refused, with the failure as the reason. */
 export function failureStatus(request: NativeRenderingRequest, error: unknown): NativeRenderingStatus {
-  const copy = describeFailure({ verb: "apply", object: "the native rendering settings" }, error);
-  const reason = copy.detail ? `${copy.headline} ${copy.detail}` : copy.headline;
+  const reason = describeFailureText({ verb: "apply", object: "the native rendering settings" }, error);
   const one = (requested: boolean): FlagStatus => (requested ? { requested, active: false, reason } : NOT_ASKED);
   return { liquid_glass: one(request.liquidGlass), high_refresh: one(request.highRefresh) };
 }

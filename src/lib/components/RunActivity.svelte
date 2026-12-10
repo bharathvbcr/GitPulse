@@ -25,7 +25,7 @@
   } from "../ledger/runTimeline";
   import type { TaskRun } from "../workbench/client";
   import { currentRepoPath } from "../stores/repoStore";
-  import { describeFailure } from "../ui/copy/describeFailure";
+  import { describeFailureText } from "../ui/copy/describeFailure";
   import Skeleton from "./Skeleton.svelte";
   import LiveSpendHud from "./LiveSpendHud.svelte";
 
@@ -55,8 +55,7 @@
       error = "";
     } catch (cause) {
       if (mine !== ticket) return;
-      const copy = describeFailure({ verb: "read", object: "this run's activity" }, cause);
-      error = copy.detail ? `${copy.headline} ${copy.detail}` : copy.headline;
+      error = describeFailureText({ verb: "read", object: "this run's activity" }, cause);
     } finally {
       if (mine === ticket) loading = false;
     }

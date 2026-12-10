@@ -8,7 +8,7 @@
   import { trapFocus } from "../ui/focusTrap";
   import { reportPanelError } from "../diagnostics/report";
   import { LAYERS } from "../ui/layers";
-  import { describeFailure } from "../ui/copy/describeFailure";
+  import { describeFailureText } from "../ui/copy/describeFailure";
   import { plural } from "../format";
   import Checkbox from "./Checkbox.svelte";
   import EmptyState from "./EmptyState.svelte";
@@ -90,12 +90,6 @@
   let scanSeq = 0;
   let backupsSeq = 0;
 
-  /** "Couldn't <verb> <object>. <Reason>." for the banner. */
-  function failure(verb: string, object: string, cause: unknown): string {
-    const copy = describeFailure({ verb, object }, cause);
-    return copy.detail ? `${copy.headline} ${copy.detail}` : copy.headline;
-  }
-
   /** `owner` when it is still the repository in front; otherwise says so and returns null. */
   function liveTarget(owner: MutationTarget | null, what: string): MutationTarget | null {
     if (owner && repoStore.targetIsActive(owner)) return owner;
@@ -159,7 +153,7 @@
     } catch (err: unknown) {
       if (seq !== scanSeq) return;
       actionBanner = {
-        text: failure("scan", "branches", err),
+        text: describeFailureText({ verb: "scan", object: "branches" }, err),
         kind: "err",
       };
     } finally {
@@ -265,7 +259,7 @@
       }
     } catch (err: unknown) {
       actionBanner = {
-        text: failure("clean", "branches", err),
+        text: describeFailureText({ verb: "clean", object: "branches" }, err),
         kind: "err",
       };
     } finally {
@@ -294,7 +288,7 @@
       }
     } catch (err: unknown) {
       actionBanner = {
-        text: failure("restore", "branches", err),
+        text: describeFailureText({ verb: "restore", object: "branches" }, err),
         kind: "err",
       };
     } finally {
