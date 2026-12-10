@@ -34,7 +34,7 @@ vi.mock("../ipc/invoke", async (importOriginal) => ({ ...(await importOriginal<t
 const focusTerminalSession = vi.fn();
 vi.mock("../terminal/sessionFocus", () => ({ focusTerminalSession: (...args: unknown[]) => focusTerminalSession(...args) }));
 
-const { ATTEMPT_HOST_STEP_MS, openAttemptCheckout, queuedTerminalNote, resumeTaskConversation, showAttemptTerminal, showTaskTerminal, startTaskTerminal, trustAttemptCheckout } = await import("./taskTerminal");
+const { ATTEMPT_HOST_STEP_MS, openAttemptCheckout, queuedTerminalNote, resumeTaskConversation, showAttemptTerminal, showTaskTerminal, startPreparedAttempt, startTaskTerminal, trustAttemptCheckout } = await import("./taskTerminal");
 const { consumeTaskTerminalRequest, taskTerminalRequests } = await import("../terminal/taskLaunches");
 const { terminalSessions } = await import("../terminal/sessionRegistry");
 
@@ -678,5 +678,132 @@ describe("an agent in a worktree of a repository that is already open", () => {
     openRepo.mockResolvedValue(true);
     await startTaskTerminal(run("a", wt("w")));
     expect(familyOf).not.toHaveBeenCalled();
+  });
+});
+
+describe("startPreparedAttempt with remoteRunner", () => {
+  it("invokes startRemote with the prepared attempt and opens the resulting terminal tab", async () => {
+    const started = {
+      session: {
+        id: "rs-1",
+        runner_id: "r-dev",
+        runner_label: "Dev Box",
+        repo_path: "/work/a",
+        launcher: "claude",
+        mode: "ask",
+        created_at: "2026-01-01T00:00:00Z",
+        head: "abc123",
+        state: "active" as const,
+        liveness: "live",
+        brought_back: false,
+        ungated: false,
+        run_id: "run-remote-1",
+      },
+      terminal: { id: "pty-remote-1", shell: "ssh", cwd: "/work/a" },
+    };
+    const startRemote = vi.fn().mockResolvedValue(started);
+    const openRemoteTab = vi.fn().mockResolvedValue(undefined);
+    const toast = {
+      info: vi.fn(() => "t-1"),
+      success: vi.fn(() => "t-2"),
+      error: vi.fn(() => "t-3"),
+      dismiss: vi.fn(),
+    };
+    const taskRun = {
+      id: "run-remote-1",
+      kind: "external_terminal" as const,
+      revision: 1,
+      updated_at: 1,
+      task_id: "task-1",
+      source_revision: 2,
+      task_title: "Ship remote runner",
+      repository_id: "repo-1",
+      provider: "claude" as const,
+      permission_mode: "ask" as const,
+      state: "prepared" as const,
+      cwd: "/work/a",
+      created_at: 1,
+      expires_at: 9_999_999_999,
+      session_id: null,
+      exit_code: null,
+      reason: "",
+      outcome_uncertain: false,
+    };
+
+    const result = await startPreparedAttempt(
+      taskRun,
+      { remoteRunner: { runnerId: "r-dev", label: "Dev Box" } },
+      {
+        startTerminal: vi.fn(),
+        startRemote,
+        openRemoteTab,
+        launchManaged: vi.fn(),
+        remember: vi.fn(),
+        show: vi.fn(),
+        toast,
+        now: () => 1000,
+        setTimer: vi.fn() as never,
+        clearTimer: vi.fn() as never,
+      },
+    );
+
+    expect(result).toEqual({ ok: true, run: taskRun });
+    expect(startRemote).toHaveBeenCalledWith(taskRun, { runnerId: "r-dev", label: "Dev Box" });
+    expect(openRemoteTab).toHaveBeenCalledWith(started, taskRun);
+    expect(toast.dismiss).toHaveBeenCalledWith("t-1");
+    expect(toast.success).toHaveBeenCalledWith("Remote Claude Code started on Dev Box.");
+  });
+
+  it("records a failed attempt notice and error toast when remote start fails", async () => {
+    const startRemote = vi.fn().mockRejectedValue(new Error("[runner_unreachable] Host unreachable"));
+    const openRemoteTab = vi.fn();
+    const toast = {
+      info: vi.fn(() => "t-1"),
+      success: vi.fn(() => "t-2"),
+      error: vi.fn(() => "t-3"),
+      dismiss: vi.fn(),
+    };
+    const taskRun = {
+      id: "run-remote-fail",
+      kind: "external_terminal" as const,
+      revision: 1,
+      updated_at: 1,
+      task_id: "task-1",
+      source_revision: 2,
+      task_title: "Ship remote runner",
+      repository_id: "repo-1",
+      provider: "claude" as const,
+      permission_mode: "ask" as const,
+      state: "prepared" as const,
+      cwd: "/work/a",
+      created_at: 1,
+      expires_at: 9_999_999_999,
+      session_id: null,
+      exit_code: null,
+      reason: "",
+      outcome_uncertain: false,
+    };
+
+    const result = await startPreparedAttempt(
+      taskRun,
+      { remoteRunner: { runnerId: "r-dev", label: "Dev Box" } },
+      {
+        startTerminal: vi.fn(),
+        startRemote,
+        openRemoteTab,
+        launchManaged: vi.fn(),
+        remember: vi.fn(),
+        show: vi.fn(),
+        toast,
+        now: () => 1000,
+        setTimer: vi.fn() as never,
+        clearTimer: vi.fn() as never,
+      },
+    );
+
+    expect(result.ok).toBe(false);
+    expect(openRemoteTab).not.toHaveBeenCalled();
+    expect(toast.dismiss).toHaveBeenCalledWith("t-1");
+    expect(toast.error).toHaveBeenCalledWith(expect.stringContaining("Host unreachable"));
   });
 });

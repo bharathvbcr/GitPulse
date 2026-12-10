@@ -67,6 +67,7 @@
     type RunnerView,
     type SnapshotReview,
   } from "../../runners/client";
+  import { openRunnerTerminalTab } from "../../runners/terminalTab";
   import { currentRepoPath } from "../../stores/repoStore";
   import { formatError } from "../../ui/formatError";
 
@@ -251,6 +252,13 @@
       });
       sessions = [started.session, ...sessions];
       startPrompt = "";
+      await openRunnerTerminalTab({
+        sessionId: started.terminal.id,
+        repoPath: started.session.repo_path || repo,
+        launcher: started.session.launcher,
+        title: `${started.session.runner_label} · ${started.session.launcher}`,
+        runId: started.session.run_id ?? started.session.id,
+      });
       notice = `Started remote ${started.session.launcher} session ${started.session.id} (tab ${started.terminal.id}).`;
     } catch (err) {
       error = formatError(err);
@@ -263,7 +271,17 @@
     busyId = `reconnect:${sessionId}`;
     error = null;
     try {
+      const existing = sessions.find((s) => s.id === sessionId);
       const term = await reconnectRunnerSession({ sessionId });
+      await openRunnerTerminalTab({
+        sessionId: term.id,
+        repoPath: existing?.repo_path || term.cwd || $currentRepoPath || "",
+        launcher: existing?.launcher || "claude",
+        title: existing
+          ? `${existing.runner_label} · ${existing.launcher}`
+          : `Remote session ${sessionId}`,
+        runId: existing?.run_id ?? sessionId,
+      });
       notice = `Reconnected session ${sessionId} in terminal tab ${term.id}.`;
     } catch (err) {
       error = formatError(err);

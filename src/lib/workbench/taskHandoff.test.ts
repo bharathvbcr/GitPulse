@@ -600,3 +600,28 @@ describe("checkoutHolder (ft-038e6ba5): unknown is held, never free", () => {
     expect(checkoutHolder([], null, { path: "/work/repo" }, opts)).toEqual({ kind: "free" });
   });
 });
+
+describe("handoffGate remote runner checks", () => {
+  const base = {
+    checkout: "/work/repo",
+    settings: defaultHandoff(),
+    acknowledgedBypass: false,
+    dirty: false,
+    busy: false,
+  };
+
+  it("blocks launch while checking remote runner readiness or when check_target refuses", () => {
+    expect(handoffGate({ ...base, remoteChecking: true })).toEqual({
+      ok: false,
+      reason: "Checking remote runner readiness…",
+    });
+    expect(handoffGate({ ...base, remoteError: "Runner is not probed yet." })).toEqual({
+      ok: false,
+      reason: "Runner is not probed yet.",
+    });
+    expect(handoffGate({ ...base, remoteChecking: false, remoteError: null })).toEqual({
+      ok: true,
+      reason: "",
+    });
+  });
+});

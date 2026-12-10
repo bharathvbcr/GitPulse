@@ -15,11 +15,12 @@
    * reads the gate through `onGate` — so a modal can put the button in a
    * footer and a panel can put it inline without this file knowing.
    */
-  import { onDestroy, untrack } from "svelte";
+  import { onDestroy, onMount, untrack } from "svelte";
   import { invoke } from "../ipc/invoke";
   import { FolderOpen } from "@lucide/svelte";
   import Checkbox from "./Checkbox.svelte";
   import { isCaseInsensitiveFs } from "../repos/paths";
+  import { checkRunnerTarget, listRunners, type RunnerView } from "../runners/client";
   import { PERMISSION_LABELS } from "../terminal/agentDefaults";
   import { admitAnyway, HOST_PRESSURE_REFUSAL } from "../stores/hostLoadStore";
   import { startPreparedAttempt } from "../workbench/taskTerminal";
@@ -142,7 +143,68 @@
   });
   /** This launch's model, over the saved default. Not remembered: the next launch starts from the default again. */
   let modelOverride = $state<ModelOverride>({ ...NO_MODEL_OVERRIDE });
+  /** Registered remote SSH runners available for terminal handoffs. */
+  let runners = $state<RunnerView[]>([]);
+  /** Empty string targets the local machine; otherwise a registered runner ID. */
+  let selectedRunnerId = $state("");
+  let remoteChecking = $state(false);
+  let remoteError = $state<string | null>(null);
+  let remoteTargetLabel = $state<string | null>(null);
+  let remoteCheckTicket = 0;
   let disposed = false;
+
+  onMount(() => {
+    void listRunners()
+      .then((list) => {
+        if (!disposed) runners = list;
+      })
+      .catch(() => {
+        if (!disposed) runners = [];
+      });
+  });
+
+  // Managed runs execute locally via Manvi, so clear any remote runner choice.
+  $effect(() => {
+    if (settings.kind === "managed" && selectedRunnerId) {
+      untrack(() => {
+        selectedRunnerId = "";
+        remoteChecking = false;
+        remoteError = null;
+        remoteTargetLabel = null;
+      });
+    }
+  });
+
+  // Validate the selected remote runner against the current launcher and permission mode.
+  $effect(() => {
+    const runnerId = settings.kind === "external_terminal" ? selectedRunnerId : "";
+    const provider = settings.provider;
+    const permission = settings.permission;
+    const ticket = ++remoteCheckTicket;
+    if (!runnerId) {
+      remoteChecking = false;
+      remoteError = null;
+      remoteTargetLabel = null;
+      return;
+    }
+    remoteChecking = true;
+    remoteError = null;
+    remoteTargetLabel = null;
+    void bounded(checkRunnerTarget(runnerId, provider, permission)).then(
+      (label) => {
+        if (disposed || ticket !== remoteCheckTicket) return;
+        remoteChecking = false;
+        remoteError = null;
+        remoteTargetLabel = label;
+      },
+      (cause) => {
+        if (disposed || ticket !== remoteCheckTicket) return;
+        remoteChecking = false;
+        remoteTargetLabel = null;
+        remoteError = explainError(cause);
+      },
+    );
+  });
 
   const pathOpts = { caseInsensitive: isCaseInsensitiveFs() };
   const selected = $derived(repositoryIds.includes(repositoryId) ? repositoryId : primaryRepositoryId);
@@ -156,7 +218,16 @@
    * changing the request would risk a second run for the same attempt.
    */
   const locked = $derived(busy || disabled || pending !== null);
-  const gate = $derived(handoffGate({ checkout, settings, acknowledgedBypass: acknowledged, dirty, busy: busy || disabled, model: modelOverride }));
+  const gate = $derived(handoffGate({
+    checkout,
+    settings,
+    acknowledgedBypass: acknowledged,
+    dirty,
+    busy: busy || disabled,
+    model: modelOverride,
+    remoteChecking,
+    remoteError,
+  }));
   const overrideFields = $derived(settings.kind === "managed" ? [] : modelOverrideFields(settings.provider));
   const repositoryName = $derived(repositories.find((repo) => repo.id === selected)?.name ?? selected);
   /**
@@ -324,11 +395,17 @@
     // The settings this launch is made with, for the owner to remember after
     // acceptance — never a read of the bound prop after an await.
     const chosen: HandoffSettings = { ...settings };
+    const chosenRunnerId = settings.kind === "external_terminal" ? selectedRunnerId : "";
+    let chosenRunnerLabel = remoteTargetLabel ?? runners.find((r) => r.id === chosenRunnerId)?.label ?? chosenRunnerId;
     const preparing = onPreparing;
     /** The request actually sent, once it is: what a settled answer releases. */
     let sent: RunPreparation | null = null;
     busy = true; error = ""; note = ""; refusedByPressure = false;
     try {
+      if (chosenRunnerId) {
+        chosenRunnerLabel = await bounded(checkRunnerTarget(chosenRunnerId, chosen.provider, chosen.permission));
+        if (disposed) return;
+      }
       if (!pending) {
         const path = normalizeCheckout(checkout);
         if (!path) throw new Error("Choose the working checkout this agent should run in.");
@@ -375,7 +452,10 @@
       // Accepted: from here on the attempt exists, and its start belongs to
       // the module owner — begun before any check of whether this form still
       // exists, so a closed sheet cannot abandon it.
-      const starting = startPreparedAttempt(run, { remember: chosen });
+      const starting = startPreparedAttempt(run, {
+        remember: chosen,
+        ...(chosenRunnerId ? { remoteRunner: { runnerId: chosenRunnerId, label: chosenRunnerLabel } } : {}),
+      });
       if (!disposed) {
         // Mirrors what the owner remembers: `bypass` is never carried over.
         if (settings.permission === "bypass") settings = { ...settings, permission: defaultHandoff().permission };
@@ -442,6 +522,26 @@
       >Managed</button>
     </div>
   </div>
+
+  {#if settings.kind === "external_terminal" && runners.length > 0}
+    <label>Host
+      <select class="gp-select" bind:value={selectedRunnerId} disabled={locked} data-testid="handoff-runner-select">
+        <option value="">Local machine</option>
+        {#each runners as runner (runner.id)}
+          <option value={runner.id}>{runner.label} ({runner.alias})</option>
+        {/each}
+      </select>
+    </label>
+    {#if selectedRunnerId}
+      {#if remoteChecking}
+        <p class="meta" role="status" data-testid="handoff-runner-status">Checking remote runner readiness…</p>
+      {:else if remoteError}
+        <p class="error" role="alert" data-testid="handoff-runner-error">{remoteError}</p>
+      {:else if remoteTargetLabel}
+        <p class="meta" data-testid="handoff-runner-status">Ready to run on {remoteTargetLabel}. Waylode checks host pins and transfers a clean snapshot before claiming the run.</p>
+      {/if}
+    {/if}
+  {/if}
 
   {#if repositoryIds.length > 1}
     <label>Repository
