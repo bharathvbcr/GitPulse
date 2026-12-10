@@ -50,10 +50,24 @@ pub async fn cmd_remote_context(
 /// here it carries its own failure rather than rejecting, and `checked:
 /// false` is what stops a failed poll from rendering as "no runs".
 #[tauri::command(async)]
-pub async fn cmd_github_runs(repo_path: String) -> crate::github::GitHubRunsReport {
-    let persist_repo = repo_path.clone();
+pub async fn cmd_github_runs(
+    repo_path: String,
+    remote_name: Option<String>,
+) -> crate::github::GitHubRunsReport {
+    // Only the default remote's runs feed the offline snapshot; a listing for
+    // a remote the person switched to must not replace it.
+    let persist_repo = remote_name
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .is_none()
+        .then(|| repo_path.clone());
     let report = off_thread(move || {
-        Ok::<_, String>(load_workflow_runs_report(&repo_path)).map_err(CommandError::from)
+        Ok::<_, String>(crate::github::load_workflow_runs_report_for_remote(
+            &repo_path,
+            remote_name.as_deref(),
+        ))
+        .map_err(CommandError::from)
     })
     .await
     .map_err(|e| e.message)
@@ -71,8 +85,10 @@ pub async fn cmd_github_runs(repo_path: String) -> crate::github::GitHubRunsRepo
         error: Some(e),
         went_red: Vec::new(),
     });
-    if let Err(err) = crate::github::snapshot::persist_github_runs(&persist_repo, &report) {
-        log::debug!(target: "github", "forge runs snapshot persist skipped: {err}");
+    if let Some(persist_repo) = persist_repo {
+        if let Err(err) = crate::github::snapshot::persist_github_runs(&persist_repo, &report) {
+            log::debug!(target: "github", "forge runs snapshot persist skipped: {err}");
+        }
     }
     report
 }
@@ -83,8 +99,17 @@ pub async fn cmd_github_prs_page(
     repo_path: String,
     cursor: Option<String>,
     page_size: Option<usize>,
+    remote_name: Option<String>,
 ) -> Result<crate::github::PullRequestsPage, IpcError> {
-    off_thread(move || crate::github::load_prs_page(&repo_path, cursor.as_deref(), page_size)).await
+    off_thread(move || {
+        crate::github::load_prs_page(
+            &repo_path,
+            remote_name.as_deref(),
+            cursor.as_deref(),
+            page_size,
+        )
+    })
+    .await
 }
 
 /// Fetch one page of open GitHub issues via GraphQL cursor pagination.
@@ -93,9 +118,17 @@ pub async fn cmd_github_issues_page(
     repo_path: String,
     cursor: Option<String>,
     page_size: Option<usize>,
+    remote_name: Option<String>,
 ) -> Result<crate::github::IssuesPage, IpcError> {
-    off_thread(move || crate::github::load_issues_page(&repo_path, cursor.as_deref(), page_size))
-        .await
+    off_thread(move || {
+        crate::github::load_issues_page(
+            &repo_path,
+            remote_name.as_deref(),
+            cursor.as_deref(),
+            page_size,
+        )
+    })
+    .await
 }
 
 /// Fetch one page of GitHub releases via GraphQL cursor pagination.
@@ -104,9 +137,17 @@ pub async fn cmd_github_releases_page(
     repo_path: String,
     cursor: Option<String>,
     page_size: Option<usize>,
+    remote_name: Option<String>,
 ) -> Result<crate::github::ReleasesPage, IpcError> {
-    off_thread(move || crate::github::load_releases_page(&repo_path, cursor.as_deref(), page_size))
-        .await
+    off_thread(move || {
+        crate::github::load_releases_page(
+            &repo_path,
+            remote_name.as_deref(),
+            cursor.as_deref(),
+            page_size,
+        )
+    })
+    .await
 }
 
 /// Fetch one page of GitHub Actions workflows via REST pagination.
@@ -115,9 +156,15 @@ pub async fn cmd_github_workflows_page(
     repo_path: String,
     cursor: Option<String>,
     page_size: Option<usize>,
+    remote_name: Option<String>,
 ) -> Result<crate::github::actions::WorkflowsPage, IpcError> {
     off_thread(move || {
-        crate::github::actions::load_workflows_page(&repo_path, cursor.as_deref(), page_size)
+        crate::github::actions::load_workflows_page(
+            &repo_path,
+            remote_name.as_deref(),
+            cursor.as_deref(),
+            page_size,
+        )
     })
     .await
 }
@@ -128,9 +175,17 @@ pub async fn cmd_github_runs_page(
     repo_path: String,
     cursor: Option<String>,
     page_size: Option<usize>,
+    remote_name: Option<String>,
 ) -> Result<crate::github::WorkflowRunsPage, IpcError> {
-    off_thread(move || crate::github::load_runs_page(&repo_path, cursor.as_deref(), page_size))
-        .await
+    off_thread(move || {
+        crate::github::load_runs_page(
+            &repo_path,
+            remote_name.as_deref(),
+            cursor.as_deref(),
+            page_size,
+        )
+    })
+    .await
 }
 
 /// Fetch one page of open Dependabot alerts via REST cursor pagination.
@@ -141,7 +196,7 @@ pub async fn cmd_github_dependabot_alerts_page(
     page_size: Option<usize>,
 ) -> Result<crate::github::DependabotAlertsPage, IpcError> {
     off_thread(move || {
-        crate::github::load_dependabot_alerts_page(&repo_path, cursor.as_deref(), page_size)
+        crate::github::load_dependabot_alerts_page(&repo_path, None, cursor.as_deref(), page_size)
     })
     .await
 }
@@ -154,7 +209,12 @@ pub async fn cmd_github_code_scanning_alerts_page(
     page_size: Option<usize>,
 ) -> Result<crate::github::CodeScanningAlertsPage, IpcError> {
     off_thread(move || {
-        crate::github::load_code_scanning_alerts_page(&repo_path, cursor.as_deref(), page_size)
+        crate::github::load_code_scanning_alerts_page(
+            &repo_path,
+            None,
+            cursor.as_deref(),
+            page_size,
+        )
     })
     .await
 }
@@ -207,6 +267,7 @@ pub async fn cmd_github_create_issue(
     title: String,
     body: String,
     labels: Vec<String>,
+    remote_name: Option<String>,
 ) -> Result<Guarded<String>, IpcError> {
     off_thread(move || {
         // Validate before anything external runs, then judge the exact argv
@@ -214,7 +275,9 @@ pub async fn cmd_github_create_issue(
         // builder (program name included) and consumed by both the gate and
         // the executor, so the judged line can never drift from the run one.
         validate_issue_payload(&title, &body, &labels)?;
-        if let Ok(named) = crate::github::forge::resolve_forge_remote(&repo_path, None) {
+        if let Ok(named) =
+            crate::github::forge::resolve_forge_remote(&repo_path, remote_name.as_deref())
+        {
             if named.repo.kind != crate::github::forge::ForgeKind::GitHub {
                 let forge_repo = named.repo;
                 // Same synthetic `forge <kind> ...` shape the PR-action gate
@@ -237,8 +300,9 @@ pub async fn cmd_github_create_issue(
                 return Ok(Guarded { policy, output });
             }
         }
-        let remote = discover_github_remote(&repo_path)?
-            .ok_or_else(|| "No GitHub remote configured".to_string())?;
+        let remote = crate::github::resolve_github_remote(&repo_path, remote_name.as_deref())?
+            .ok_or_else(|| "No GitHub remote configured".to_string())?
+            .github;
         let argv_owned = issue_create_argv(&remote, &title, IssueBody::Inline(&body), &labels);
         let refs: Vec<&str> = argv_owned.iter().map(String::as_str).collect();
         let policy = guard(&repo_path, &refs)?;
@@ -281,8 +345,11 @@ pub async fn cmd_github_checkout_pr(
         }
         // GitHub path: pr_checkout_argv refuses a fabricated number before discovery, so
         // an invalid request never produces a judged-but-unexecutable line.
-        let remote = discover_github_remote(&repo_path)?
-            .ok_or_else(|| "No GitHub remote configured".to_string())?;
+        // One remote discovery feeds both the gate and the executor: the
+        // `--repo` the gate approved is exactly the one gh is pinned to.
+        let remote = crate::github::resolve_github_remote(&repo_path, remote_name.as_deref())?
+            .ok_or_else(|| "No GitHub remote configured".to_string())?
+            .github;
         let argv_owned = pr_checkout_argv(&remote, number)?;
         let refs: Vec<&str> = argv_owned.iter().map(String::as_str).collect();
         let policy = guard(&repo_path, &refs)?;
@@ -302,6 +369,7 @@ pub async fn cmd_github_open_pr_worktree(
     number: u64,
     cow_caches: bool,
     run_hooks: bool,
+    remote_name: Option<String>,
 ) -> Result<Guarded<crate::github::pr_worktree::PrWorktreeOpened>, IpcError> {
     off_thread(move || {
         let fold = VerdictFold::default();
@@ -310,8 +378,13 @@ pub async fn cmd_github_open_pr_worktree(
             fold.record(verdict);
             Ok(())
         };
-        let opened = crate::github::pr_worktree::open_pull_request_worktree(
-            &repo_path, number, cow_caches, run_hooks, &gate,
+        let opened = crate::github::pr_worktree::open_pull_request_worktree_for_remote(
+            &repo_path,
+            number,
+            cow_caches,
+            run_hooks,
+            remote_name.as_deref(),
+            &gate,
         )?;
         let policy = fold
             .finish()
@@ -360,6 +433,7 @@ pub async fn cmd_github_pr_diff(
                 &repo_path,
                 number,
                 head_oid.as_deref(),
+                Some(named.remote_name.as_str()),
                 &cache,
             );
         }
@@ -485,8 +559,9 @@ pub async fn cmd_github_pr_action(
                 return Ok(Guarded { policy, output });
             }
         }
-        let remote = discover_github_remote(&repo_path)?
-            .ok_or_else(|| "No GitHub remote configured".to_string())?;
+        let remote = crate::github::resolve_github_remote(&repo_path, remote_name.as_deref())?
+            .ok_or_else(|| "No GitHub remote configured".to_string())?
+            .github;
         let head = match action {
             crate::github::PrAction::Create { .. } => GitReader::current_branch(&repo_path)?,
             _ => None,
@@ -662,10 +737,16 @@ pub async fn cmd_forge_pr_body(
 /// [`cmd_github_context`]: that call already serializes four gh round trips,
 /// and the workflows list is only needed on its own panel.
 #[tauri::command(async)]
-pub async fn cmd_github_workflows(repo_path: String) -> crate::github::actions::WorkflowsReport {
+pub async fn cmd_github_workflows(
+    repo_path: String,
+    remote_name: Option<String>,
+) -> crate::github::actions::WorkflowsReport {
     off_thread(move || {
-        Ok::<_, String>(crate::github::actions::load_workflows_report(&repo_path))
-            .map_err(CommandError::from)
+        Ok::<_, String>(crate::github::actions::load_workflows_report_for_remote(
+            &repo_path,
+            remote_name.as_deref(),
+        ))
+        .map_err(CommandError::from)
     })
     .await
     .map_err(|e| e.message)
@@ -680,10 +761,12 @@ pub async fn cmd_github_trigger_workflow(
     repo_path: String,
     workflow: String,
     git_ref: String,
+    remote_name: Option<String>,
 ) -> Result<Guarded<String>, IpcError> {
     off_thread(move || {
-        let remote = discover_github_remote(&repo_path)?
-            .ok_or_else(|| "No GitHub remote configured".to_string())?;
+        let remote = crate::github::resolve_github_remote(&repo_path, remote_name.as_deref())?
+            .ok_or_else(|| "No GitHub remote configured".to_string())?
+            .github;
         let argv_owned =
             crate::github::actions::trigger_workflow_argv(&remote, &workflow, &git_ref)?;
         let refs: Vec<&str> = argv_owned.iter().map(String::as_str).collect();
@@ -700,9 +783,12 @@ pub async fn cmd_github_trigger_workflow(
 pub async fn cmd_github_rerun_run(
     repo_path: String,
     run_id: u64,
+    remote_name: Option<String>,
 ) -> Result<Guarded<String>, IpcError> {
     off_thread(move || {
-        if let Ok(named) = crate::github::forge::resolve_forge_remote(&repo_path, None) {
+        if let Ok(named) =
+            crate::github::forge::resolve_forge_remote(&repo_path, remote_name.as_deref())
+        {
             if named.repo.kind != crate::github::forge::ForgeKind::GitHub {
                 let forge_repo = named.repo;
                 if run_id == 0 {
@@ -725,8 +811,9 @@ pub async fn cmd_github_rerun_run(
                 return Ok(Guarded { policy, output });
             }
         }
-        let remote = discover_github_remote(&repo_path)?
-            .ok_or_else(|| "No GitHub remote configured".to_string())?;
+        let remote = crate::github::resolve_github_remote(&repo_path, remote_name.as_deref())?
+            .ok_or_else(|| "No GitHub remote configured".to_string())?
+            .github;
         let argv_owned = crate::github::actions::rerun_run_argv(&remote, run_id)?;
         let refs: Vec<&str> = argv_owned.iter().map(String::as_str).collect();
         let policy = guard(&repo_path, &refs)?;
@@ -741,9 +828,12 @@ pub async fn cmd_github_rerun_run(
 pub async fn cmd_github_cancel_run(
     repo_path: String,
     run_id: u64,
+    remote_name: Option<String>,
 ) -> Result<Guarded<String>, IpcError> {
     off_thread(move || {
-        if let Ok(named) = crate::github::forge::resolve_forge_remote(&repo_path, None) {
+        if let Ok(named) =
+            crate::github::forge::resolve_forge_remote(&repo_path, remote_name.as_deref())
+        {
             if named.repo.kind != crate::github::forge::ForgeKind::GitHub {
                 let forge_repo = named.repo;
                 if run_id == 0 {
@@ -766,13 +856,39 @@ pub async fn cmd_github_cancel_run(
                 return Ok(Guarded { policy, output });
             }
         }
-        let remote = discover_github_remote(&repo_path)?
-            .ok_or_else(|| "No GitHub remote configured".to_string())?;
+        let remote = crate::github::resolve_github_remote(&repo_path, remote_name.as_deref())?
+            .ok_or_else(|| "No GitHub remote configured".to_string())?
+            .github;
         let argv_owned = crate::github::actions::cancel_run_argv(&remote, run_id)?;
         let refs: Vec<&str> = argv_owned.iter().map(String::as_str).collect();
         let policy = guard(&repo_path, &refs)?;
         let output = crate::github::actions::cancel_workflow_run(&repo_path, &remote, run_id)?;
         Ok(Guarded { policy, output })
+    })
+    .await
+}
+
+/// Marks a trusted GitHub remote as the repository default by writing
+/// `remote.<name>.gh-resolved = base` in local git config, keeping `gh` CLI
+/// and GitPulse defaults aligned.
+#[tauri::command(async)]
+pub async fn cmd_github_set_default_remote(
+    repo_path: String,
+    remote_name: String,
+) -> Result<Guarded<String>, IpcError> {
+    off_thread(move || {
+        let (name, commands) =
+            crate::github::set_default_github_remote_plan(&repo_path, &remote_name)?;
+        let fold = VerdictFold::default();
+        for argv in &commands {
+            let refs: Vec<&str> = argv.iter().map(String::as_str).collect();
+            fold.record(guard(&repo_path, &refs)?);
+        }
+        crate::github::apply_default_github_remote_plan(&repo_path, &commands)?;
+        Ok(Guarded {
+            policy: fold.finish().unwrap_or_else(no_git_verdict),
+            output: name,
+        })
     })
     .await
 }

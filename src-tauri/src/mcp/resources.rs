@@ -1572,6 +1572,8 @@ mod tests {
             owner: "acme".into(),
             repo: "waylode".into(),
             html_url: "https://github.com/acme/waylode".into(),
+            remote_name: String::new(),
+            remotes: Vec::new(),
             pull_requests: vec![crate::github::PullRequestInfo {
                 number: 17,
                 title: "Expose local forge snapshot".into(),

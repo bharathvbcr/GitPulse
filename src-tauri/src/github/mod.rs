@@ -151,6 +151,17 @@ pub struct ReleaseInfo {
     pub url: String,
 }
 
+/// One discovered trusted GitHub fetch remote for a repository.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GitHubRemoteOption {
+    pub name: String,
+    pub host: String,
+    pub owner: String,
+    pub repo: String,
+    pub html_url: String,
+    pub is_default: bool,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct GitHubContext {
     pub available: bool,
@@ -159,6 +170,12 @@ pub struct GitHubContext {
     pub owner: String,
     pub repo: String,
     pub html_url: String,
+    /// Git remote name that produced this context (e.g. `upstream`, `origin`).
+    #[serde(default)]
+    pub remote_name: String,
+    /// All trusted GitHub fetch remotes discovered for this repository.
+    #[serde(default)]
+    pub remotes: Vec<GitHubRemoteOption>,
     pub pull_requests: Vec<PullRequestInfo>,
     /// True when more open pull requests exist than the display cap kept.
     #[serde(default)]
@@ -353,7 +370,14 @@ impl GitHubRunsReport {
 /// Every failure path returns `checked: false` with a reason. A poll that
 /// cannot reach `gh` must never look like a poll that found nothing.
 pub fn load_workflow_runs_report(repo_path: &str) -> GitHubRunsReport {
-    let (mut report, requested_at) = fetch_workflow_runs_report(repo_path);
+    load_workflow_runs_report_for_remote(repo_path, None)
+}
+
+pub fn load_workflow_runs_report_for_remote(
+    repo_path: &str,
+    remote_name: Option<&str>,
+) -> GitHubRunsReport {
+    let (mut report, requested_at) = fetch_workflow_runs_report(repo_path, remote_name);
     report.went_red = outcome::went_red(&report, requested_at);
     report
 }
@@ -362,25 +386,28 @@ pub fn load_workflow_runs_report(repo_path: &str) -> GitHubRunsReport {
 /// shared baseline too, but leaves the panel's baseline alone and returns an
 /// empty `went_red`: the watcher takes its news from the observer's queue.
 pub fn watch_workflow_runs_report(repo_path: &str) -> GitHubRunsReport {
-    let (report, requested_at) = fetch_workflow_runs_report(repo_path);
+    let (report, requested_at) = fetch_workflow_runs_report(repo_path, None);
     outcome::observe_report(&report, requested_at);
     report
 }
 
 /// One listing, not yet folded into any baseline, and when it was asked for.
-fn fetch_workflow_runs_report(repo_path: &str) -> (GitHubRunsReport, Instant) {
+fn fetch_workflow_runs_report(
+    repo_path: &str,
+    remote_name: Option<&str>,
+) -> (GitHubRunsReport, Instant) {
     // Stamped before the request, so a slow call that lands after a newer one
     // cannot move the baseline backwards (see `outcome::Observer::observe`).
     let requested_at = Instant::now();
-    let report = request_workflow_runs_report(repo_path);
+    let report = request_workflow_runs_report(repo_path, remote_name);
     (report, requested_at)
 }
 
-fn request_workflow_runs_report(repo_path: &str) -> GitHubRunsReport {
+fn request_workflow_runs_report(repo_path: &str, remote_name: Option<&str>) -> GitHubRunsReport {
     let gh = probe_gh_cli();
     let cli_present = gh_cli_reported_present(&gh);
-    let remote = match discover_github_remote(repo_path) {
-        Ok(Some(remote)) => remote,
+    let remote = match resolve_github_remote(repo_path, remote_name) {
+        Ok(Some(named)) => named.github,
         Ok(None) => {
             return GitHubRunsReport::unavailable(
                 cli_present,
@@ -743,17 +770,191 @@ pub(crate) fn gh_cli_reported_present(probe: &ToolProbe) -> bool {
     !matches!(probe, ToolProbe::NotFound(_))
 }
 
-/// True for hosts GitHub actually serves: `github.com`, any subdomain of it,
-/// and GitHub Enterprise Cloud's `*.ghe.com` — case-insensitively.
+/// Maximum bytes read from `gh`'s `hosts.yml` configuration file.
+const MAX_GH_HOSTS_FILE_BYTES: u64 = 256 * 1024;
+
+/// Validates a domain name supplied via `WAYLODE_GITHUB_HOSTS` or `gh`'s `hosts.yml`.
 ///
-/// This is deliberately suffix-based rather than substring-based: a remote on
-/// `notgithub.com` or `github.com.evil.io` must not pass as GitHub, or
-/// attacker-chosen remotes would be trusted downstream (`gh` flags, URL
-/// building). Self-hosted GHES installs on arbitrary domains are therefore no
-/// longer recognized; that trade keeps lookalikes out.
-pub fn is_github_host(host: &str) -> bool {
+/// Rejects empty strings, flag-shaped values, credentials, paths, ports, and
+/// malformed labels so untrusted or junk entries never enter host matching.
+pub(crate) fn is_valid_extra_github_host(host: &str) -> bool {
+    let h = host.trim();
+    if !is_valid_remote_host(h)
+        || !h.contains('.')
+        || h.starts_with('.')
+        || h.ends_with('.')
+        || h.contains("..")
+        || h.contains('/')
+        || h.contains('@')
+    {
+        return false;
+    }
+    h.split('.').all(|label| {
+        !label.is_empty()
+            && !label.starts_with('-')
+            && !label.ends_with('-')
+            && label
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'-')
+    })
+}
+
+/// Reads explicitly configured self-hosted GitHub Enterprise domains from
+/// `WAYLODE_GITHUB_HOSTS` (comma-separated).
+pub fn configured_github_hosts() -> Vec<String> {
+    parse_configured_github_hosts(&std::env::var("WAYLODE_GITHUB_HOSTS").unwrap_or_default())
+}
+
+/// Pure parser for `WAYLODE_GITHUB_HOSTS` (comma-separated valid domains).
+pub fn parse_configured_github_hosts(raw: &str) -> Vec<String> {
+    let mut hosts = Vec::new();
+    for entry in raw.split(',') {
+        let normalized = entry.trim().to_ascii_lowercase();
+        if is_valid_extra_github_host(&normalized) && !hosts.contains(&normalized) {
+            hosts.push(normalized);
+        }
+    }
+    hosts
+}
+
+/// Parses top-level host keys from `gh` CLI's `hosts.yml` file.
+///
+/// `gh auth login` writes each authenticated host as a top-level YAML mapping
+/// key (column 0, ending with `:`). Reading the file directly avoids spawning
+/// a subprocess on every panel load while staying in sync with `gh auth`.
+pub fn parse_gh_hosts_yml(contents: &str) -> Vec<String> {
+    let mut hosts = Vec::new();
+    for raw_line in contents.lines() {
+        // Only top-level YAML keys (no leading whitespace, not comments/list items).
+        if raw_line.is_empty()
+            || raw_line.starts_with(|c: char| c.is_whitespace() || c == '#' || c == '-')
+        {
+            continue;
+        }
+        let Some((key_part, _rest)) = raw_line.split_once(':') else {
+            continue;
+        };
+        let key = key_part
+            .trim()
+            .trim_matches('"')
+            .trim_matches('\'')
+            .trim()
+            .to_ascii_lowercase();
+        if is_valid_extra_github_host(&key) && !hosts.contains(&key) {
+            hosts.push(key);
+        }
+    }
+    hosts
+}
+
+/// Locates `gh`'s `hosts.yml` following `gh` CLI's own config directory rules:
+/// `GH_CONFIG_DIR`, then `XDG_CONFIG_HOME/gh`, then platform default.
+fn gh_hosts_yml_path() -> Option<std::path::PathBuf> {
+    if let Ok(dir) = std::env::var("GH_CONFIG_DIR") {
+        let trimmed = dir.trim();
+        if !trimmed.is_empty() {
+            return Some(std::path::PathBuf::from(trimmed).join("hosts.yml"));
+        }
+    }
+    if let Ok(xdg) = std::env::var("XDG_CONFIG_HOME") {
+        let trimmed = xdg.trim();
+        if !trimmed.is_empty() {
+            return Some(
+                std::path::PathBuf::from(trimmed)
+                    .join("gh")
+                    .join("hosts.yml"),
+            );
+        }
+    }
+    #[cfg(windows)]
+    if let Ok(appdata) = std::env::var("APPDATA") {
+        let trimmed = appdata.trim();
+        if !trimmed.is_empty() {
+            let candidate = std::path::PathBuf::from(trimmed)
+                .join("GitHub CLI")
+                .join("hosts.yml");
+            if candidate.exists() {
+                return Some(candidate);
+            }
+        }
+    }
+    let home = std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE"))?;
+    if home.is_empty() {
+        return None;
+    }
+    Some(
+        std::path::PathBuf::from(home)
+            .join(".config")
+            .join("gh")
+            .join("hosts.yml"),
+    )
+}
+
+/// Reads authenticated GitHub hosts from the local `gh` `hosts.yml` file.
+pub fn gh_authenticated_hosts() -> Vec<String> {
+    let Some(path) = gh_hosts_yml_path() else {
+        return Vec::new();
+    };
+    let Ok(meta) = std::fs::metadata(&path) else {
+        return Vec::new();
+    };
+    if !meta.is_file() || meta.len() > MAX_GH_HOSTS_FILE_BYTES {
+        return Vec::new();
+    }
+    let Ok(contents) = std::fs::read_to_string(&path) else {
+        return Vec::new();
+    };
+    parse_gh_hosts_yml(&contents)
+}
+
+/// All extra trusted GitHub Enterprise hosts from `gh` authentication state
+/// and `WAYLODE_GITHUB_HOSTS`.
+pub fn trusted_github_hosts() -> Vec<String> {
+    let mut hosts = gh_authenticated_hosts();
+    for host in configured_github_hosts() {
+        if !hosts.contains(&host) {
+            hosts.push(host);
+        }
+    }
+    hosts
+}
+
+/// True for built-in GitHub-served hosts: `github.com`, `*.github.com`, and `*.ghe.com`.
+pub fn is_builtin_github_host(host: &str) -> bool {
     let h = host.trim().to_ascii_lowercase();
     h == "github.com" || h.ends_with(".github.com") || h.ends_with(".ghe.com")
+}
+
+/// True for built-in GitHub hosts or an exact case-insensitive match against
+/// `extra_hosts` (authenticated `gh` hosts or `WAYLODE_GITHUB_HOSTS`).
+///
+/// Lookalike domains such as `notgithub.com` or `github.com.evil.io` never
+/// match unless explicitly present in `extra_hosts`.
+pub fn is_github_host_with_extra(host: &str, extra_hosts: &[String]) -> bool {
+    if is_builtin_github_host(host) {
+        return true;
+    }
+    let h = host.trim().to_ascii_lowercase();
+    if h.is_empty() || !is_valid_extra_github_host(&h) {
+        return false;
+    }
+    extra_hosts
+        .iter()
+        .any(|extra| is_valid_extra_github_host(extra) && extra.trim().eq_ignore_ascii_case(&h))
+}
+
+/// True for hosts GitHub serves (`github.com`, `*.github.com`, `*.ghe.com`) as
+/// well as hosts authenticated in `gh`'s `hosts.yml` or configured in
+/// `WAYLODE_GITHUB_HOSTS`.
+///
+/// Suffix-based for built-in hosts and exact-match for configured hosts so
+/// lookalikes such as `notgithub.com` and `github.com.evil.io` stay rejected.
+pub fn is_github_host(host: &str) -> bool {
+    if is_builtin_github_host(host) {
+        return true;
+    }
+    let extra = trusted_github_hosts();
+    is_github_host_with_extra(host, &extra)
 }
 
 /// The value of gh's `-R, --repo [HOST/]OWNER/REPO` flag for this remote.
@@ -792,19 +993,67 @@ pub struct NamedGitHubRemote {
     pub github: GitHubRepoRef,
 }
 
-/// Selects the trusted GitHub remote from `git remote -v` output, keeping
-/// the git remote name beside the parsed repository.
+/// All discovered trusted GitHub remotes for a repository alongside the
+/// resolved default remote name.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DiscoveredGitHubRemotes {
+    pub remotes: Vec<NamedGitHubRemote>,
+    pub default_remote: Option<String>,
+}
+
+impl DiscoveredGitHubRemotes {
+    pub fn remote_options(&self) -> Vec<GitHubRemoteOption> {
+        self.remotes
+            .iter()
+            .map(|r| GitHubRemoteOption {
+                name: r.name.clone(),
+                host: r.github.host.clone(),
+                owner: r.github.owner.clone(),
+                repo: r.github.name.clone(),
+                html_url: r.github.html_url(),
+                is_default: self.default_remote.as_deref() == Some(r.name.as_str()),
+            })
+            .collect()
+    }
+
+    pub fn select(
+        &self,
+        requested: Option<&str>,
+    ) -> Result<Option<NamedGitHubRemote>, CommandError> {
+        if let Some(raw) = requested {
+            let trimmed = raw.trim();
+            if !trimmed.is_empty() {
+                return self
+                    .remotes
+                    .iter()
+                    .find(|r| r.name == trimmed)
+                    .cloned()
+                    .map(Some)
+                    .ok_or_else(|| {
+                        CommandError::plain(format!(
+                            "Remote '{trimmed}' is not a configured GitHub remote"
+                        ))
+                    });
+            }
+        }
+        Ok(self
+            .default_remote
+            .as_deref()
+            .and_then(|name| self.remotes.iter().find(|r| r.name == name).cloned())
+            .or_else(|| self.remotes.first().cloned()))
+    }
+}
+
+/// Enumerates every trusted GitHub `(fetch)` remote from `git remote -v` output.
 ///
 /// Only **fetch** URLs are eligible. `remote -v` lists every remote twice —
 /// a fetch line and a push line, told apart by the trailing `(fetch)` /
-/// `(push)` marker — and the push URL is whatever the user (or a crafted
-/// `.git/config`) pointed it at: trusting it would aim every gh call
-/// (`--repo`, Dependabot endpoints, checkout, issue creation) at a
-/// repository the user never pulls from. Origin wins over other remotes;
-/// among the rest, the first listed fetch URL is used.
-pub fn pick_named_github_remote(remote_v_output: &str) -> Option<NamedGitHubRemote> {
-    let mut origin: Option<NamedGitHubRemote> = None;
-    let mut first: Option<NamedGitHubRemote> = None;
+/// `(push)` marker — and `(push)` URLs are always ignored.
+pub fn list_named_github_remotes_with_extra(
+    remote_v_output: &str,
+    extra_hosts: &[String],
+) -> Vec<NamedGitHubRemote> {
+    let mut remotes: Vec<NamedGitHubRemote> = Vec::new();
     for line in remote_v_output.lines() {
         let mut parts = line.split_whitespace();
         let Some(name) = parts.next() else {
@@ -818,23 +1067,109 @@ pub fn pick_named_github_remote(remote_v_output: &str) -> Option<NamedGitHubRemo
         if matches!(parts.next(), Some("(push)")) {
             continue;
         }
+        if remotes.iter().any(|existing| existing.name == name) {
+            continue;
+        }
         if let Some(parsed) = parse_github_remote_url(url) {
-            if is_github_host(&parsed.host) {
-                let named = NamedGitHubRemote {
+            if is_github_host_with_extra(&parsed.host, extra_hosts) {
+                remotes.push(NamedGitHubRemote {
                     name: name.to_string(),
                     github: parsed,
-                };
-                if name == "origin" {
-                    origin = Some(named);
-                    break;
-                }
-                if first.is_none() {
-                    first = Some(named);
-                }
+                });
             }
         }
     }
-    origin.or(first)
+    remotes
+}
+
+/// Enumerates every trusted GitHub `(fetch)` remote using the environment's
+/// trusted GitHub hosts (`github.com`, `*.github.com`, `*.ghe.com`, `gh`
+/// `hosts.yml`, and `WAYLODE_GITHUB_HOSTS`).
+pub fn list_named_github_remotes(remote_v_output: &str) -> Vec<NamedGitHubRemote> {
+    let extra = trusted_github_hosts();
+    list_named_github_remotes_with_extra(remote_v_output, &extra)
+}
+
+/// Selects the default remote from a list of trusted remotes using
+/// deterministic precedence:
+/// 1. First remote marked `remote.<name>.gh-resolved = base` in git config
+/// 2. `upstream`
+/// 3. `origin`
+/// 4. First listed trusted fetch remote
+pub fn select_named_github_remote(
+    remotes: &[NamedGitHubRemote],
+    gh_resolved_bases: &[String],
+) -> Option<NamedGitHubRemote> {
+    for base_name in gh_resolved_bases {
+        if let Some(found) = remotes.iter().find(|r| r.name == *base_name) {
+            return Some(found.clone());
+        }
+    }
+    if let Some(upstream) = remotes.iter().find(|r| r.name == "upstream") {
+        return Some(upstream.clone());
+    }
+    if let Some(origin) = remotes.iter().find(|r| r.name == "origin") {
+        return Some(origin.clone());
+    }
+    remotes.first().cloned()
+}
+
+/// Parses `git config --local --get-regexp '^remote\..*\.gh-resolved$'` output
+/// and returns every remote name whose `gh-resolved` value is `base`.
+pub fn parse_gh_resolved_bases(config_output: &str) -> Vec<String> {
+    let mut bases = Vec::new();
+    for line in config_output.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let mut parts = trimmed.splitn(2, |c: char| c.is_whitespace());
+        let Some(key) = parts.next() else {
+            continue;
+        };
+        let Some(value) = parts.next() else {
+            continue;
+        };
+        if !value.trim().eq_ignore_ascii_case("base") {
+            continue;
+        }
+        if let Some(name) = key
+            .strip_prefix("remote.")
+            .and_then(|rest| rest.strip_suffix(".gh-resolved"))
+        {
+            if !name.is_empty() && !bases.iter().any(|existing| existing == name) {
+                bases.push(name.to_string());
+            }
+        }
+    }
+    bases
+}
+
+/// Reads every remote name in `repo` that has `remote.<name>.gh-resolved = base`
+/// in local git config. Missing keys return an empty list.
+pub(crate) fn read_gh_resolved_bases(repo: &Path) -> Vec<String> {
+    match git_text(
+        repo,
+        &[
+            "config",
+            "--local",
+            "--get-regexp",
+            r"^remote\..*\.gh-resolved$",
+        ],
+    ) {
+        Ok(stdout) => parse_gh_resolved_bases(&stdout),
+        Err(_) => Vec::new(),
+    }
+}
+
+/// Selects the default trusted GitHub remote from `git remote -v` output,
+/// keeping the git remote name beside the parsed repository.
+///
+/// Only **fetch** URLs are eligible. Precedence without git config context is:
+/// `upstream`, then `origin`, then the first listed trusted fetch remote.
+pub fn pick_named_github_remote(remote_v_output: &str) -> Option<NamedGitHubRemote> {
+    let remotes = list_named_github_remotes(remote_v_output);
+    select_named_github_remote(&remotes, &[])
 }
 
 /// Selects the trusted GitHub remote from `git remote -v` output.
@@ -846,10 +1181,89 @@ pub fn pick_github_remote(remote_v_output: &str) -> Option<GitHubRepoRef> {
     pick_named_github_remote(remote_v_output).map(|named| named.github)
 }
 
-pub fn discover_github_remote(repo_path: &str) -> Result<Option<GitHubRepoRef>, CommandError> {
+/// Discovers all trusted GitHub fetch remotes and the default remote for `repo_path`.
+pub fn discover_github_remotes(repo_path: &str) -> Result<DiscoveredGitHubRemotes, CommandError> {
     let repo = validate_repo(repo_path)?;
     let stdout = git_text(&repo, &["remote", "-v"])?;
-    Ok(pick_github_remote(&stdout))
+    let remotes = list_named_github_remotes(&stdout);
+    let gh_resolved_bases = read_gh_resolved_bases(&repo);
+    let default_remote =
+        select_named_github_remote(&remotes, &gh_resolved_bases).map(|named| named.name);
+    Ok(DiscoveredGitHubRemotes {
+        remotes,
+        default_remote,
+    })
+}
+
+/// Resolves either the requested `remote_name` (validated against the trusted
+/// fetch list) or the default trusted GitHub remote for `repo_path`.
+pub fn resolve_github_remote(
+    repo_path: &str,
+    remote_name: Option<&str>,
+) -> Result<Option<NamedGitHubRemote>, CommandError> {
+    let discovered = discover_github_remotes(repo_path)?;
+    discovered.select(remote_name)
+}
+
+pub fn discover_github_remote(repo_path: &str) -> Result<Option<GitHubRepoRef>, CommandError> {
+    Ok(resolve_github_remote(repo_path, None)?.map(|named| named.github))
+}
+
+/// Validates a remote name and builds the exact `git config --local` argv lines
+/// needed to mark it as the repository's `gh-resolved = base` default remote.
+pub fn set_default_github_remote_plan(
+    repo_path: &str,
+    remote_name: &str,
+) -> Result<(String, Vec<Vec<String>>), CommandError> {
+    let trimmed = remote_name.trim();
+    if trimmed.is_empty()
+        || trimmed.starts_with('-')
+        || trimmed.chars().any(|c| c.is_whitespace() || c.is_control())
+    {
+        return Err(CommandError::plain("Invalid remote name"));
+    }
+    let repo = validate_repo(repo_path)?;
+    let stdout = git_text(&repo, &["remote", "-v"])?;
+    let remotes = list_named_github_remotes(&stdout);
+    if !remotes.iter().any(|r| r.name == trimmed) {
+        return Err(CommandError::plain(format!(
+            "Remote '{trimmed}' is not a configured GitHub remote"
+        )));
+    }
+    let existing_bases = read_gh_resolved_bases(&repo);
+    let mut commands: Vec<Vec<String>> = Vec::new();
+    for other in existing_bases {
+        if other != trimmed {
+            commands.push(vec![
+                "git".to_string(),
+                "config".to_string(),
+                "--local".to_string(),
+                "--unset".to_string(),
+                format!("remote.{other}.gh-resolved"),
+            ]);
+        }
+    }
+    commands.push(vec![
+        "git".to_string(),
+        "config".to_string(),
+        "--local".to_string(),
+        format!("remote.{trimmed}.gh-resolved"),
+        "base".to_string(),
+    ]);
+    Ok((trimmed.to_string(), commands))
+}
+
+/// Applies the `git config --local` lines produced by [`set_default_github_remote_plan`].
+pub fn apply_default_github_remote_plan(
+    repo_path: &str,
+    commands: &[Vec<String>],
+) -> Result<(), CommandError> {
+    let repo = validate_repo(repo_path)?;
+    for argv in commands {
+        let args: Vec<&str> = argv.iter().skip(1).map(String::as_str).collect();
+        git_text(&repo, &args)?;
+    }
+    Ok(())
 }
 
 #[derive(Debug, Deserialize)]
@@ -4124,6 +4538,15 @@ fn parse_pr_view(stdout: &[u8]) -> Result<PullRequestDetail, String> {
 
 /// Reads one pull request with `gh pr view`. Read-only, like the listings.
 pub fn view_pull_request(repo_path: &str, number: u64) -> Result<PullRequestDetail, CommandError> {
+    view_pull_request_for_remote(repo_path, number, None)
+}
+
+/// Reads one pull request with `gh pr view` targeting `remote_name` (or default).
+pub fn view_pull_request_for_remote(
+    repo_path: &str,
+    number: u64,
+    remote_name: Option<&str>,
+) -> Result<PullRequestDetail, CommandError> {
     if number == 0 {
         return Err("Invalid pull request number".into());
     }
@@ -4131,8 +4554,9 @@ pub fn view_pull_request(repo_path: &str, number: u64) -> Result<PullRequestDeta
     if let Some(reason) = gh_unavailable_reason(&probe_gh_cli()) {
         return Err(reason.into());
     }
-    let remote = discover_github_remote(repo_path)?
-        .ok_or_else(|| "No GitHub remote configured".to_string())?;
+    let remote = resolve_github_remote(repo_path, remote_name)?
+        .ok_or_else(|| "No GitHub remote configured".to_string())?
+        .github;
     let number = number.to_string();
     let stdout = run_gh(
         &remote,
@@ -4191,6 +4615,7 @@ pub fn get_or_index_pr_diff(
     repo_path: &str,
     number: u64,
     head_oid: &str,
+    remote_name: Option<&str>,
     cache: &diff_cache::PrDiffIndexCache,
 ) -> Result<std::sync::Arc<diff_cache::IndexedPrDiff>, CommandError> {
     if number == 0 {
@@ -4211,8 +4636,9 @@ pub fn get_or_index_pr_diff(
     if let Some(reason) = gh_unavailable_reason(&probe_gh_cli()) {
         return Err(reason.into());
     }
-    let remote = discover_github_remote(repo_path)?
-        .ok_or_else(|| "No GitHub remote configured".to_string())?;
+    let remote = resolve_github_remote(repo_path, remote_name)?
+        .ok_or_else(|| "No GitHub remote configured".to_string())?
+        .github;
     let num_str = number.to_string();
     let args = gh_argv(&remote, &pr_diff_leading_args(&num_str));
     let arg_refs: Vec<&str> = args.iter().map(String::as_str).collect();
@@ -4276,9 +4702,16 @@ pub fn fetch_pull_request_diff_cached(
     repo_path: &str,
     number: u64,
     head_oid: Option<&str>,
+    remote_name: Option<&str>,
     cache: &diff_cache::PrDiffIndexCache,
 ) -> Result<PullRequestDiff, CommandError> {
-    let indexed = get_or_index_pr_diff(repo_path, number, head_oid.unwrap_or(""), cache)?;
+    let indexed = get_or_index_pr_diff(
+        repo_path,
+        number,
+        head_oid.unwrap_or(""),
+        remote_name,
+        cache,
+    )?;
     indexed.read_legacy_diff().map_err(CommandError::from)
 }
 
@@ -4287,6 +4720,16 @@ pub fn fetch_pull_request_diff(
     repo_path: &str,
     number: u64,
 ) -> Result<PullRequestDiff, CommandError> {
+    fetch_pull_request_diff_for_remote(repo_path, number, None)
+}
+
+/// Fetches the unified diff for one pull request via `gh pr diff` targeting
+/// `remote_name` (or default).
+pub fn fetch_pull_request_diff_for_remote(
+    repo_path: &str,
+    number: u64,
+    remote_name: Option<&str>,
+) -> Result<PullRequestDiff, CommandError> {
     if number == 0 {
         return Err("Invalid pull request number".into());
     }
@@ -4294,8 +4737,9 @@ pub fn fetch_pull_request_diff(
     if let Some(reason) = gh_unavailable_reason(&probe_gh_cli()) {
         return Err(reason.into());
     }
-    let remote = discover_github_remote(repo_path)?
-        .ok_or_else(|| "No GitHub remote configured".to_string())?;
+    let remote = resolve_github_remote(repo_path, remote_name)?
+        .ok_or_else(|| "No GitHub remote configured".to_string())?
+        .github;
     let num_str = number.to_string();
     let stdout = run_gh(
         &remote,
@@ -5460,6 +5904,8 @@ fn empty_github_context(
         owner: remote.map(|r| r.owner.clone()).unwrap_or_default(),
         repo: remote.map(|r| r.name.clone()).unwrap_or_default(),
         html_url: remote.map(GitHubRepoRef::html_url).unwrap_or_default(),
+        remote_name: String::new(),
+        remotes: Vec::new(),
         pull_requests: Vec::new(),
         prs_truncated: false,
         prs_total_count: None,
@@ -5694,24 +6140,42 @@ pub fn parse_pr_url_and_number(output: &str) -> (Option<u64>, Option<String>) {
 }
 
 pub fn load_github_context(repo_path: &str) -> GitHubContext {
+    load_github_context_for_remote(repo_path, None)
+}
+
+pub fn load_github_context_for_remote(repo_path: &str, remote_name: Option<&str>) -> GitHubContext {
     let gh = probe_gh_cli();
     let cli_present = gh_cli_reported_present(&gh);
-    let remote = match discover_github_remote(repo_path) {
+    let discovered = match discover_github_remotes(repo_path) {
+        Ok(d) => d,
+        Err(e) => return empty_github_context(cli_present, None, Some(e.into_message())),
+    };
+    let remote_options = discovered.remote_options();
+    let named = match discovered.select(remote_name) {
         Ok(Some(r)) => r,
         Ok(None) => {
-            return empty_github_context(
+            let mut ctx = empty_github_context(
                 cli_present,
                 None,
                 Some("No GitHub remote configured".into()),
             );
+            ctx.remotes = remote_options;
+            return ctx;
         }
         Err(e) => {
-            return empty_github_context(cli_present, None, Some(e.into_message()));
+            let mut ctx = empty_github_context(cli_present, None, Some(e.into_message()));
+            ctx.remotes = remote_options;
+            return ctx;
         }
     };
+    let active_remote_name = named.name;
+    let remote = named.github;
 
     if let Some(reason) = gh_unavailable_reason(&gh) {
-        return empty_github_context(cli_present, Some(&remote), Some(reason));
+        let mut ctx = empty_github_context(cli_present, Some(&remote), Some(reason));
+        ctx.remote_name = active_remote_name;
+        ctx.remotes = remote_options;
+        return ctx;
     }
 
     // One combined GraphQL call for PRs, issues, and releases in parallel with
@@ -5731,19 +6195,26 @@ pub fn load_github_context(repo_path: &str) -> GitHubContext {
         (bundle, run_outcome)
     });
 
-    assemble_github_context_paginated(
+    let mut ctx = assemble_github_context_paginated(
         remote,
         bundle.issues,
         bundle.releases,
         bundle.prs,
         run_outcome,
-    )
+    );
+    ctx.remote_name = active_remote_name;
+    ctx.remotes = remote_options;
+    ctx
 }
 
-fn resolve_remote_for_page(repo_path: &str) -> Result<GitHubRepoRef, CommandError> {
+fn resolve_remote_for_page(
+    repo_path: &str,
+    remote_name: Option<&str>,
+) -> Result<GitHubRepoRef, CommandError> {
     let gh = probe_gh_cli();
-    let remote = discover_github_remote(repo_path)?
-        .ok_or_else(|| CommandError::from("No GitHub remote configured"))?;
+    let remote = resolve_github_remote(repo_path, remote_name)?
+        .ok_or_else(|| CommandError::from("No GitHub remote configured"))?
+        .github;
     if let Some(reason) = gh_unavailable_reason(&gh) {
         return Err(CommandError::from(reason));
     }
@@ -5752,10 +6223,11 @@ fn resolve_remote_for_page(repo_path: &str) -> Result<GitHubRepoRef, CommandErro
 
 pub fn load_prs_page(
     repo_path: &str,
+    remote_name: Option<&str>,
     cursor: Option<&str>,
     page_size: Option<usize>,
 ) -> Result<PullRequestsPage, CommandError> {
-    let remote = resolve_remote_for_page(repo_path)?;
+    let remote = resolve_remote_for_page(repo_path, remote_name)?;
     let size = bound_page_size(page_size, PR_DISPLAY_LIMIT);
     let slice = list_pull_requests_page(&remote, cursor, size)?;
     Ok(PullRequestsPage {
@@ -5769,10 +6241,11 @@ pub fn load_prs_page(
 
 pub fn load_issues_page(
     repo_path: &str,
+    remote_name: Option<&str>,
     cursor: Option<&str>,
     page_size: Option<usize>,
 ) -> Result<IssuesPage, CommandError> {
-    let remote = resolve_remote_for_page(repo_path)?;
+    let remote = resolve_remote_for_page(repo_path, remote_name)?;
     let size = bound_page_size(page_size, ISSUE_DISPLAY_LIMIT);
     let slice = list_issues_page(&remote, cursor, size)?;
     Ok(IssuesPage {
@@ -5786,10 +6259,11 @@ pub fn load_issues_page(
 
 pub fn load_releases_page(
     repo_path: &str,
+    remote_name: Option<&str>,
     cursor: Option<&str>,
     page_size: Option<usize>,
 ) -> Result<ReleasesPage, CommandError> {
-    let remote = resolve_remote_for_page(repo_path)?;
+    let remote = resolve_remote_for_page(repo_path, remote_name)?;
     let size = bound_page_size(page_size, RELEASE_DISPLAY_LIMIT);
     let slice = list_releases_page(&remote, cursor, size)?;
     Ok(ReleasesPage {
@@ -5803,10 +6277,11 @@ pub fn load_releases_page(
 
 pub fn load_runs_page(
     repo_path: &str,
+    remote_name: Option<&str>,
     cursor: Option<&str>,
     page_size: Option<usize>,
 ) -> Result<WorkflowRunsPage, CommandError> {
-    let remote = resolve_remote_for_page(repo_path)?;
+    let remote = resolve_remote_for_page(repo_path, remote_name)?;
     let size = bound_page_size(page_size, RUN_DISPLAY_LIMIT);
     let slice = list_workflow_runs_page(&remote, cursor, size)?;
     Ok(WorkflowRunsPage {
@@ -5820,10 +6295,11 @@ pub fn load_runs_page(
 
 pub fn load_dependabot_alerts_page(
     repo_path: &str,
+    remote_name: Option<&str>,
     cursor: Option<&str>,
     page_size: Option<usize>,
 ) -> Result<DependabotAlertsPage, CommandError> {
-    let remote = resolve_remote_for_page(repo_path)?;
+    let remote = resolve_remote_for_page(repo_path, remote_name)?;
     let size = bound_page_size(page_size, ALERT_DISPLAY_LIMIT);
     let slice = list_dependabot_alerts_page(&remote, cursor, size)?;
     Ok(DependabotAlertsPage {
@@ -5837,10 +6313,11 @@ pub fn load_dependabot_alerts_page(
 
 pub fn load_code_scanning_alerts_page(
     repo_path: &str,
+    remote_name: Option<&str>,
     cursor: Option<&str>,
     page_size: Option<usize>,
 ) -> Result<CodeScanningAlertsPage, CommandError> {
-    let remote = resolve_remote_for_page(repo_path)?;
+    let remote = resolve_remote_for_page(repo_path, remote_name)?;
     let size = bound_page_size(page_size, ALERT_DISPLAY_LIMIT);
     let slice = list_code_scanning_alerts_page(&remote, cursor, size)?;
     Ok(CodeScanningAlertsPage {
@@ -5993,6 +6470,8 @@ fn assemble_github_context_paginated(
         owner: remote.owner,
         repo: remote.name,
         html_url,
+        remote_name: String::new(),
+        remotes: Vec::new(),
         pull_requests: prs.items,
         prs_truncated: prs.has_more,
         prs_total_count: prs.total_count,
@@ -6632,17 +7111,187 @@ mod tests {
                          origin\thttps://gitlab.com/x/y.git (push)\n";
         assert!(pick_github_remote(push_only).is_none());
 
-        // Origin preference among multiple GitHub remotes still holds.
+        // Upstream takes precedence over origin when gh-resolved is not set.
         let two = "upstream\thttps://github.com/a/up.git (fetch)\n\
                    upstream\thttps://github.com/a/up.git (push)\n\
                    origin\thttps://github.com/b/origin-repo.git (fetch)\n\
                    origin\thttps://github.com/b/origin-repo.git (push)\n";
-        assert_eq!(pick_github_remote(two).unwrap().slug(), "b/origin-repo");
+        assert_eq!(pick_github_remote(two).unwrap().slug(), "a/up");
+
+        // Origin still takes precedence over arbitrary non-upstream remotes.
+        let fork_and_origin = "fork\thttps://github.com/a/fork-repo.git (fetch)\n\
+                               origin\thttps://github.com/b/origin-repo.git (fetch)\n";
+        assert_eq!(
+            pick_github_remote(fork_and_origin).unwrap().slug(),
+            "b/origin-repo"
+        );
 
         // Degenerate lines are skipped, not fatal.
         let messy = "\nnot-a-remote-line\n\n\
                      origin\tgit@github.com:o/r.git (fetch)\n";
         assert_eq!(pick_github_remote(messy).unwrap().slug(), "o/r");
+    }
+
+    #[test]
+    fn remote_precedence_honors_gh_resolved_then_upstream_then_origin_then_first() {
+        let remote_v = "\
+fork\thttps://github.com/alice/app.git (fetch)
+fork\thttps://github.com/alice/app.git (push)
+origin\thttps://github.com/bob/app.git (fetch)
+origin\thttps://github.com/bob/app.git (push)
+upstream\thttps://github.com/org/app.git (fetch)
+upstream\thttps://github.com/org/app.git (push)
+";
+        let remotes = list_named_github_remotes_with_extra(remote_v, &[]);
+        assert_eq!(remotes.len(), 3);
+
+        // 1. gh-resolved = base wins over upstream and origin.
+        let resolved_origin = select_named_github_remote(&remotes, &["origin".to_string()])
+            .expect("origin selected via gh-resolved");
+        assert_eq!(resolved_origin.name, "origin");
+        assert_eq!(resolved_origin.github.slug(), "bob/app");
+
+        let resolved_fork = select_named_github_remote(&remotes, &["fork".to_string()])
+            .expect("fork selected via gh-resolved");
+        assert_eq!(resolved_fork.name, "fork");
+
+        // Stale gh-resolved falls through to upstream.
+        let stale_resolved = select_named_github_remote(&remotes, &["deleted".to_string()])
+            .expect("falls back to upstream");
+        assert_eq!(stale_resolved.name, "upstream");
+
+        // 2. Without gh-resolved, upstream wins over origin.
+        let upstream_win = select_named_github_remote(&remotes, &[]).expect("upstream wins");
+        assert_eq!(upstream_win.name, "upstream");
+
+        // 3. Without upstream, origin wins over first listed.
+        let no_upstream = &remotes[..2];
+        let origin_win = select_named_github_remote(no_upstream, &[]).expect("origin wins");
+        assert_eq!(origin_win.name, "origin");
+
+        // 4. Without upstream or origin, first listed wins.
+        let only_fork = &remotes[..1];
+        let first_win = select_named_github_remote(only_fork, &[]).expect("first wins");
+        assert_eq!(first_win.name, "fork");
+    }
+
+    #[test]
+    fn parse_gh_resolved_bases_handles_dots_case_and_non_base_values() {
+        let output = "\
+remote.origin.gh-resolved base
+remote.upstream.gh-resolved other
+remote.my.team.fork.gh-resolved BASE
+remote.ignored.gh-resolved owner/repo
+";
+        assert_eq!(
+            parse_gh_resolved_bases(output),
+            vec!["origin".to_string(), "my.team.fork".to_string()]
+        );
+    }
+
+    #[test]
+    fn parse_configured_github_hosts_and_gh_hosts_yml_accept_valid_and_reject_lookalikes() {
+        let env_hosts = parse_configured_github_hosts(
+            " github.acme.internal, GITHUB.CORP.LOCAL , -bad.host , not_a_domain , user@evil.com , github.acme.internal ",
+        );
+        assert_eq!(
+            env_hosts,
+            vec![
+                "github.acme.internal".to_string(),
+                "github.corp.local".to_string()
+            ]
+        );
+
+        let yml = "\
+# gh hosts config
+github.com:
+    git_protocol: https
+    user: octocat
+github.enterprise.internal:
+    user: alice
+    git_protocol: ssh
+\"ghe.acme.corp\":
+    user: bob
+";
+        let yml_hosts = parse_gh_hosts_yml(yml);
+        assert_eq!(
+            yml_hosts,
+            vec![
+                "github.com".to_string(),
+                "github.enterprise.internal".to_string(),
+                "ghe.acme.corp".to_string(),
+            ]
+        );
+
+        // Configured/authenticated enterprise hosts match case-insensitively.
+        assert!(is_github_host_with_extra(
+            "GITHUB.ENTERPRISE.INTERNAL",
+            &yml_hosts
+        ));
+        assert!(is_github_host_with_extra("ghe.acme.corp", &yml_hosts));
+        // Lookalikes and unconfigured domains remain rejected.
+        assert!(!is_github_host_with_extra("notgithub.com", &yml_hosts));
+        assert!(!is_github_host_with_extra("github.com.evil.io", &yml_hosts));
+        assert!(!is_github_host_with_extra(
+            "github.enterprise.internal.evil.io",
+            &yml_hosts
+        ));
+        assert!(!is_github_host_with_extra("gitlab.com", &yml_hosts));
+    }
+
+    #[test]
+    fn set_default_github_remote_writes_gh_resolved_and_unsets_previous() {
+        let dir = crate::test_support::git_repo();
+        let path = dir.path();
+        crate::test_support::git_in(
+            path,
+            &["remote", "add", "origin", "https://github.com/me/app.git"],
+        );
+        crate::test_support::git_in(
+            path,
+            &[
+                "remote",
+                "add",
+                "upstream",
+                "https://github.com/org/app.git",
+            ],
+        );
+
+        let repo_str = path.to_str().expect("utf8 path");
+        // Initially upstream wins over origin.
+        let initial = discover_github_remotes(repo_str).expect("discover initial");
+        assert_eq!(initial.default_remote.as_deref(), Some("upstream"));
+
+        // Mark origin as default via gh-resolved.
+        let (name, cmds) = set_default_github_remote_plan(repo_str, "origin").expect("plan origin");
+        assert_eq!(name, "origin");
+        apply_default_github_remote_plan(repo_str, &cmds).expect("apply origin");
+
+        let after_origin = discover_github_remotes(repo_str).expect("discover after origin");
+        assert_eq!(after_origin.default_remote.as_deref(), Some("origin"));
+
+        // Switching default to upstream unsets origin's gh-resolved and sets upstream's.
+        let (name2, cmds2) =
+            set_default_github_remote_plan(repo_str, "upstream").expect("plan upstream");
+        assert_eq!(name2, "upstream");
+        assert!(cmds2.iter().any(|c| c.iter().any(|a| a == "--unset")
+            && c.iter().any(|a| a == "remote.origin.gh-resolved")));
+        apply_default_github_remote_plan(repo_str, &cmds2).expect("apply upstream");
+
+        let after_upstream = discover_github_remotes(repo_str).expect("discover after upstream");
+        assert_eq!(after_upstream.default_remote.as_deref(), Some("upstream"));
+
+        // Unknown/untrusted remote name is refused.
+        assert!(set_default_github_remote_plan(repo_str, "nonexistent").is_err());
+        assert!(resolve_github_remote(repo_str, Some("nonexistent")).is_err());
+        assert_eq!(
+            resolve_github_remote(repo_str, Some("origin"))
+                .expect("resolve origin")
+                .expect("origin present")
+                .github
+                .slug(),
+            "me/app"
+        );
     }
 
     #[test]

@@ -518,9 +518,9 @@ pub struct FirebasercProjects {
 /// UI order does not depend on JSON key order.
 ///
 /// Returns every alias up to the cap. Picking one is deliberately not done
-/// here: `pick_github_remote` may default to `origin` because that convention
-/// is near-universal, but `.firebaserc` has no equivalent and `default` is very
-/// often production. Auto-selecting it would aim a deploy at prod without the
+/// here: `pick_github_remote` may pick a default remote because git and `gh`
+/// carry conventions for it (`gh-resolved`, `upstream`, `origin`), but
+/// `.firebaserc` has no equivalent and `default` is very often production. Auto-selecting it would aim a deploy at prod without the
 /// user ever naming the target.
 pub fn parse_firebaserc(source: &str) -> Result<FirebasercProjects, String> {
     let root: serde_json::Value = serde_json::from_str(source)

@@ -15,6 +15,7 @@
   let {
     repoPath,
     slug,
+    remoteName = null,
     headBranch,
     defaultBase,
     forgeKind = "git_hub",
@@ -23,6 +24,7 @@
   }: {
     repoPath: string;
     slug: string;
+    remoteName?: string | null;
     /** Null when HEAD is detached: there is nothing to open a PR from. */
     headBranch: string | null;
     defaultBase: string;
@@ -53,7 +55,7 @@
         repoPath,
         { kind: "create", title, body, base: base.trim(), draft },
         slug,
-        { headBranch, forgeKind },
+        { headBranch, forgeKind, remoteName },
       );
       if (!result) return;
       onCreated(`${result.output || `${noun} opened.`}${result.policy ? ` — ${verdictLabel(result.policy)}` : ""}`);

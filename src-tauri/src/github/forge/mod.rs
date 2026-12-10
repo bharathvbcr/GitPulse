@@ -15,8 +15,8 @@ pub mod trackers;
 
 use crate::engine::git_cli::{git_text, validate_repo};
 use crate::github::{
-    is_github_host, load_github_context, outcome, GitHubContext, IssueInfo, PrAction,
-    PrMergeMethod, PrReviewVerdict, PullRequestDetail, PullRequestDiff, PullRequestInfo,
+    is_github_host, load_github_context, outcome, read_gh_resolved_bases, GitHubContext, IssueInfo,
+    PrAction, PrMergeMethod, PrReviewVerdict, PullRequestDetail, PullRequestDiff, PullRequestInfo,
     ReleaseInfo, WorkflowRunInfo,
 };
 use crate::ipc_error::CommandError;
@@ -149,6 +149,11 @@ pub struct RemoteContext {
     pub forge: Option<ForgeRepoRef>,
     pub remote_name: Option<String>,
     pub available_remotes: Vec<NamedForgeRemote>,
+    /// The remote chosen when none is requested (`gh-resolved = base`, then
+    /// `upstream`, then `origin`, then the first listed), so the panel can
+    /// mark it and offer to change it.
+    #[serde(default)]
+    pub default_remote: Option<String>,
     pub capabilities: ForgeCapabilities,
     pub host: String,
     pub owner: String,
@@ -205,6 +210,7 @@ impl RemoteContext {
             forge: None,
             remote_name: None,
             available_remotes,
+            default_remote: None,
             capabilities: ForgeCapabilities::default(),
             host: String::new(),
             owner: String::new(),
@@ -287,6 +293,7 @@ impl RemoteContext {
             forge,
             remote_name,
             available_remotes,
+            default_remote: None,
             capabilities,
             host: ctx.host,
             owner: ctx.owner,
@@ -747,10 +754,31 @@ impl ForgeRegistry {
     }
 
     /// Loads the unified [`RemoteContext`] for `repo_path`, optionally targeting a specific
-    /// Git remote name (otherwise selecting `origin` or the first recognized forge remote).
+    /// Git remote name (otherwise the default chosen by [`select_forge_remote`]).
     pub fn load_remote_context(&self, repo_path: &str, remote_name: Option<&str>) -> RemoteContext {
         let available_remotes = list_forge_remotes(repo_path).unwrap_or_default();
-        let selected = match select_named_remote(&available_remotes, remote_name) {
+        let gh_resolved_bases = gh_resolved_bases_for(repo_path);
+        let default_remote = select_forge_remote(&available_remotes, &gh_resolved_bases)
+            .map(|named| named.remote_name);
+        let mut ctx = self.load_selected_context(
+            repo_path,
+            remote_name,
+            available_remotes,
+            &gh_resolved_bases,
+        );
+        ctx.default_remote = default_remote;
+        ctx
+    }
+
+    fn load_selected_context(
+        &self,
+        repo_path: &str,
+        remote_name: Option<&str>,
+        available_remotes: Vec<NamedForgeRemote>,
+        gh_resolved_bases: &[String],
+    ) -> RemoteContext {
+        let selected = match select_named_remote(&available_remotes, remote_name, gh_resolved_bases)
+        {
             Some(found) => found,
             None => {
                 if let Some(requested) = remote_name {
@@ -775,7 +803,12 @@ impl ForgeRegistry {
 
         let caps = self.capabilities(selected.repo.kind);
         if selected.repo.kind == ForgeKind::GitHub {
-            let gh = load_github_context(repo_path);
+            // Load the GitHub context for the selected remote itself, not the
+            // repository default, so switching remotes switches the listings.
+            let gh = crate::github::load_github_context_for_remote(
+                repo_path,
+                Some(selected.remote_name.as_str()),
+            );
             return RemoteContext::from_github_context(gh, Some(selected), available_remotes, caps);
         }
 
@@ -859,6 +892,7 @@ impl ForgeRegistry {
             forge: Some(repo.clone()),
             remote_name: Some(selected.remote_name.clone()),
             available_remotes,
+            default_remote: None,
             capabilities: caps,
             host: repo.host.clone(),
             owner: repo.owner.clone(),
@@ -904,7 +938,11 @@ impl ForgeRegistry {
     ) -> Result<PullRequestDetail, CommandError> {
         let named = resolve_forge_remote(repo_path, remote_name)?;
         if named.repo.kind == ForgeKind::GitHub {
-            return crate::github::view_pull_request(repo_path, number);
+            return crate::github::view_pull_request_for_remote(
+                repo_path,
+                number,
+                Some(named.remote_name.as_str()),
+            );
         }
         self.provider(named.repo.kind)
             .get_pull_request_detail(&named.repo, number)
@@ -918,7 +956,11 @@ impl ForgeRegistry {
     ) -> Result<PullRequestDiff, CommandError> {
         let named = resolve_forge_remote(repo_path, remote_name)?;
         if named.repo.kind == ForgeKind::GitHub {
-            return crate::github::fetch_pull_request_diff(repo_path, number);
+            return crate::github::fetch_pull_request_diff_for_remote(
+                repo_path,
+                number,
+                Some(named.remote_name.as_str()),
+            );
         }
         self.provider(named.repo.kind)
             .get_pull_request_diff(&named.repo, number)
@@ -1284,19 +1326,45 @@ pub fn pick_forge_remote(
     remote_v_output: &str,
     self_hosted_gitlab_hosts: &[String],
 ) -> Option<NamedForgeRemote> {
-    parse_forge_remotes(remote_v_output, self_hosted_gitlab_hosts)
-        .into_iter()
-        .next()
+    let remotes = parse_forge_remotes(remote_v_output, self_hosted_gitlab_hosts);
+    select_forge_remote(&remotes, &[])
 }
 
+/// Selects the primary trusted forge remote using deterministic precedence,
+/// the same one `gh` and [`crate::github::select_named_github_remote`] use:
+/// 1. First remote marked `remote.<name>.gh-resolved = base` in git config
+/// 2. `upstream`
+/// 3. `origin`
+/// 4. First listed trusted fetch remote
+pub fn select_forge_remote(
+    remotes: &[NamedForgeRemote],
+    gh_resolved_bases: &[String],
+) -> Option<NamedForgeRemote> {
+    for base_name in gh_resolved_bases {
+        if let Some(found) = remotes.iter().find(|r| r.remote_name == *base_name) {
+            return Some(found.clone());
+        }
+    }
+    if let Some(upstream) = remotes.iter().find(|r| r.remote_name == "upstream") {
+        return Some(upstream.clone());
+    }
+    if let Some(origin) = remotes.iter().find(|r| r.remote_name == "origin") {
+        return Some(origin.clone());
+    }
+    remotes.first().cloned()
+}
+
+/// The requested remote when one is named, otherwise the default chosen by
+/// [`select_forge_remote`].
 fn select_named_remote(
     remotes: &[NamedForgeRemote],
     remote_name: Option<&str>,
+    gh_resolved_bases: &[String],
 ) -> Option<NamedForgeRemote> {
     if let Some(requested) = remote_name.map(str::trim).filter(|s| !s.is_empty()) {
         return remotes.iter().find(|r| r.remote_name == requested).cloned();
     }
-    remotes.first().cloned()
+    select_forge_remote(remotes, gh_resolved_bases)
 }
 
 /// Reads configured self-hosted GitLab hosts from `WAYLODE_GITLAB_HOSTS` (comma-separated).
@@ -1335,16 +1403,28 @@ pub fn resolve_forge_remote(
     remote_name: Option<&str>,
 ) -> Result<NamedForgeRemote, CommandError> {
     let remotes = list_forge_remotes(repo_path)?;
-    select_named_remote(&remotes, remote_name).ok_or_else(|| match remote_name {
-        Some(name) => CommandError::from(format!("Remote '{name}' is not a recognized forge")),
-        None => CommandError::from("No recognized Git forge remote configured"),
-    })
+    let gh_resolved_bases = gh_resolved_bases_for(repo_path);
+    select_named_remote(&remotes, remote_name, &gh_resolved_bases).ok_or_else(
+        || match remote_name {
+            Some(name) => CommandError::from(format!("Remote '{name}' is not a recognized forge")),
+            None => CommandError::from("No recognized Git forge remote configured"),
+        },
+    )
 }
 
 /// Discovers the repository's primary configured Git forge remote.
 pub fn discover_forge_remote(repo_path: &str) -> Result<Option<ForgeRepoRef>, CommandError> {
     let remotes = list_forge_remotes(repo_path)?;
-    Ok(remotes.into_iter().next().map(|named| named.repo))
+    let gh_resolved_bases = gh_resolved_bases_for(repo_path);
+    Ok(select_forge_remote(&remotes, &gh_resolved_bases).map(|named| named.repo))
+}
+
+/// Remote names marked `remote.<name>.gh-resolved = base` in `repo_path`'s
+/// local git config; empty when the repository cannot be read.
+fn gh_resolved_bases_for(repo_path: &str) -> Vec<String> {
+    validate_repo(repo_path)
+        .map(|repo| read_gh_resolved_bases(&repo))
+        .unwrap_or_default()
 }
 
 /// Loads unified context for a non-GitHub forge using [`ForgeProvider`].
@@ -1360,6 +1440,8 @@ pub fn load_non_github_forge_context(repo: &ForgeRepoRef) -> GitHubContext {
             owner: repo.owner.clone(),
             repo: repo.name.clone(),
             html_url: repo.html_url(),
+            remote_name: String::new(),
+            remotes: Vec::new(),
             pull_requests: Vec::new(),
             prs_truncated: false,
             prs_total_count: None,
@@ -1429,6 +1511,8 @@ pub fn load_non_github_forge_context(repo: &ForgeRepoRef) -> GitHubContext {
         owner: repo.owner.clone(),
         repo: repo.name.clone(),
         html_url: repo.html_url(),
+        remote_name: String::new(),
+        remotes: Vec::new(),
         pull_requests: prs_page
             .items
             .into_iter()
@@ -1996,17 +2080,37 @@ mod tests {
     }
 
     #[test]
-    fn pick_forge_remote_ignores_push_urls_and_prefers_origin() {
+    fn pick_forge_remote_ignores_push_urls_and_follows_precedence() {
         let output = "\
 upstream\thttps://github.com/up/repo.git (fetch)
 upstream\thttps://github.com/up/repo.git (push)
 origin\thttps://gitlab.com/acme/service.git (fetch)
 origin\thttps://github.com/attacker/fake.git (push)
 ";
+        // Upstream wins over origin when gh-resolved is not set.
         let picked = pick_forge_remote(output, &[]).unwrap();
-        assert_eq!(picked.remote_name, "origin");
-        assert_eq!(picked.repo.kind, ForgeKind::GitLab);
-        assert_eq!(picked.repo.slug(), "acme/service");
+        assert_eq!(picked.remote_name, "upstream");
+        assert_eq!(picked.repo.kind, ForgeKind::GitHub);
+        assert_eq!(picked.repo.slug(), "up/repo");
+
+        // gh-resolved = base overrides upstream.
+        let remotes = parse_forge_remotes(output, &[]);
+        assert_eq!(remotes.len(), 2);
+        let resolved = select_forge_remote(&remotes, &["origin".to_string()]).unwrap();
+        assert_eq!(resolved.remote_name, "origin");
+        assert_eq!(resolved.repo.kind, ForgeKind::GitLab);
+        assert_eq!(resolved.repo.slug(), "acme/service");
+
+        // Without upstream, origin wins over arbitrary remotes and ignores push URLs.
+        let origin_vs_fork = "\
+fork\thttps://github.com/me/repo.git (fetch)
+origin\thttps://gitlab.com/acme/service.git (fetch)
+origin\thttps://github.com/attacker/fake.git (push)
+";
+        let picked_origin = pick_forge_remote(origin_vs_fork, &[]).unwrap();
+        assert_eq!(picked_origin.remote_name, "origin");
+        assert_eq!(picked_origin.repo.kind, ForgeKind::GitLab);
+        assert_eq!(picked_origin.repo.slug(), "acme/service");
     }
 
     #[test]
