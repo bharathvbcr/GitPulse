@@ -197,7 +197,9 @@ describe("acknowledgement coalescing", () => {
     const queued: Array<() => void> = [];
     let cancelled = 0;
     const acks = createAckCoalescer(
-      (sessionId, bytes) => sent.push([sessionId, bytes]),
+      (sessionId, bytes) => {
+        sent.push([sessionId, bytes]);
+      },
       (flush) => {
         queued.push(flush);
         return () => {

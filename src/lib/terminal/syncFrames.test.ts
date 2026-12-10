@@ -414,7 +414,9 @@ describe("sync frame writer: credit", () => {
     const clock = fakeClock();
     const term = fakeTerm(autoComplete);
     const sent: number[] = [];
-    const acks = createAckCoalescer((_, bytes) => sent.push(bytes), (flush) => {
+    const acks = createAckCoalescer((_, bytes) => {
+      sent.push(bytes);
+    }, (flush) => {
       void flush;
       return () => {};
     });

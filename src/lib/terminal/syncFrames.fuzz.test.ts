@@ -163,7 +163,9 @@ function run(chunks: Uint8Array[], opts: { deferCompletion: boolean; rng: () => 
     scheduler: idle,
   });
   let sent = 0;
-  const acks = createAckCoalescer((_, n) => (sent += n), () => () => {});
+  const acks = createAckCoalescer((_, n) => {
+    sent += n;
+  }, () => () => {});
   const credit = createOutputCredit();
   let received = 0;
   for (const chunk of chunks) {
