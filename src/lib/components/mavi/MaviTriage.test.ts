@@ -152,4 +152,104 @@ describe("MaviChanges cross-worktree actions", () => {
     expect(source).not.toContain("root === $currentRepoPath");
     expect(source).toContain("openInPreferredEditor(root, change.path, { line })");
   });
+
+  it("renders per-turn Restore turn, file-level Stage/Discard, and Commit footer for local turns", () => {
+    const thread: ThreadState = {
+      items: [
+        {
+          kind: "tool",
+          id: "t-edit",
+          turn: 1,
+          name: "Edit",
+          input: {
+            file_path: "/repo/src/app.ts",
+            old_string: "const a = 1;",
+            new_string: "const a = 2;",
+          },
+          partialInput: "",
+          status: "ok",
+          result: "",
+          patch: [
+            {
+              oldStart: 12,
+              oldLines: 1,
+              newStart: 12,
+              newLines: 1,
+              lines: ["-const a = 1;", "+const a = 2;"],
+            },
+          ],
+          parentId: null,
+          approval: null,
+          background: false,
+          startedAt: null,
+        },
+        {
+          kind: "turn_end",
+          id: "end-1",
+          turn: 1,
+          subtype: "success",
+          ok: true,
+          interrupted: false,
+          durationMs: 1200,
+          costUsd: 0.01,
+          summary: null,
+          history: false,
+        },
+      ],
+      turn: 1,
+      conversationId: null,
+      model: null,
+      permissionMode: null,
+      cwd: "/repo",
+      agentVersion: null,
+      activity: null,
+      costUsd: 0.01,
+      backgroundTasks: [],
+      lineAt: null,
+      turnFiles: {},
+      turnCheckpoints: {
+        1: {
+          startRef: "refs/gitpulse/turns/repo/001-start",
+          endRef: "refs/gitpulse/turns/repo/002-end",
+        },
+      },
+      stderr: [],
+      ended: null,
+      lastSeq: 2,
+    };
+
+    const { body } = render(MaviChanges, {
+      props: {
+        thread,
+        root: "/repo",
+        threadKey: "thread-1",
+        sessionId: "sess-1",
+        focus: "src/app.ts",
+        onHide: () => {},
+      },
+    });
+
+    expect(body).toContain('data-testid="mavi-restore-turn"');
+    expect(body).toContain("Restore turn");
+    expect(body).toContain('data-testid="mavi-change-stage"');
+    expect(body).toContain('data-testid="mavi-change-discard"');
+    expect(body).toContain('data-testid="mavi-changes-commit-footer"');
+    expect(body).toContain('data-testid="mavi-commit-input"');
+    expect(body).toContain('data-testid="mavi-commit-submit"');
+
+    const changesSource = readFileSync(new URL("./MaviChanges.svelte", import.meta.url), "utf8");
+    expect(changesSource).toContain("setDiffMaviOrigin(threadKey, root)");
+    expect(changesSource).toContain("restoreTurnCheckpoint(root, refName");
+    expect(changesSource).toContain('"cmd_undo_op_snapshot"');
+    expect(changesSource).toContain('"cmd_stage_file"');
+    expect(changesSource).toContain('"cmd_unstage_file"');
+    expect(changesSource).toContain('"cmd_discard_changes"');
+    expect(changesSource).toContain('"cmd_commit"');
+
+    const diffSource = readFileSync(new URL("../DiffViewer.svelte", import.meta.url), "utf8");
+    expect(diffSource).toContain('data-testid="diff-mavi-origin-banner"');
+    expect(diffSource).toContain('data-testid="diff-return-to-mavi-thread"');
+    expect(diffSource).toContain("sendToMaviThread(activeThread.key, text)");
+    expect(diffSource).toContain("composeMaviThread(text)");
+  });
 });

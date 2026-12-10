@@ -48,6 +48,7 @@ export function emptyThread(): ThreadState {
     backgroundTasks: [],
     lineAt: null,
     turnFiles: {},
+    turnCheckpoints: {},
     stderr: [],
     ended: null,
     lastSeq: 0,
@@ -591,6 +592,20 @@ function onMavi(state: ThreadState, line: Json): void {
         reason: str(line.reason),
       };
       break;
+    case "mavi_turn_checkpoint": {
+      const refName = str(line.ref_name);
+      const event = str(line.event);
+      if (refName && (event === "turn_start" || event === "turn_end")) {
+        const turnKey = num(line.turn) === null ? state.turn : num(line.turn)! + scratchOf(state).turnBase;
+        state.turnCheckpoints ??= {};
+        const prev = state.turnCheckpoints[turnKey] ?? { startRef: null, endRef: null };
+        state.turnCheckpoints[turnKey] = {
+          startRef: event === "turn_start" ? refName : prev.startRef,
+          endRef: event === "turn_end" ? refName : prev.endRef,
+        };
+      }
+      break;
+    }
     case "mavi_stderr": {
       const text = str(line.text);
       if (text) {

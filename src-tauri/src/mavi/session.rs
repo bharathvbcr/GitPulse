@@ -916,6 +916,12 @@ impl Session {
             core.last_activity_ms = now_ms();
             core.turns
         };
+        if baseline_note != Some("no_repo") {
+            self.capture_local_turn_checkpoint(
+                crate::engine::turn_checkpoint::TurnEvent::TurnStart,
+                turn,
+            );
+        }
         let mut note = json!({
             "text": text.trim_end(),
             "turn": turn,
@@ -1656,6 +1662,49 @@ impl Session {
         }
     }
 
+    /// Captures a local turn checkpoint under `refs/gitpulse/turns/` and emits a
+    /// `mavi_turn_checkpoint` marker when a checkpoint ref was recorded or reused.
+    /// Remote SSH sessions are intentionally skipped.
+    fn capture_local_turn_checkpoint(
+        &self,
+        event: crate::engine::turn_checkpoint::TurnEvent,
+        turn: u32,
+    ) {
+        let MaviTarget::Local { root } = &self.target else {
+            return;
+        };
+        let label = format!(
+            "mavi turn {} {}",
+            turn,
+            match event {
+                crate::engine::turn_checkpoint::TurnEvent::TurnStart => "start",
+                crate::engine::turn_checkpoint::TurnEvent::TurnEnd => "end",
+            }
+        );
+        let cfg = crate::engine::turn_checkpoint::CaptureConfig::production();
+        let result = crate::engine::turn_checkpoint::capture_turn_checkpoint(
+            root,
+            &crate::engine::turn_checkpoint::CaptureRequest {
+                event,
+                session_id: Some(&self.id),
+                label: Some(&label),
+            },
+            &cfg,
+        );
+        if let Some(ref_name) = result.ref_name.as_deref() {
+            self.note(
+                "mavi_turn_checkpoint",
+                json!({
+                    "turn": turn,
+                    "event": result.event.as_str(),
+                    "outcome": result.outcome.as_str(),
+                    "ref_name": ref_name,
+                    "commit": result.commit,
+                }),
+            );
+        }
+    }
+
     /// Fingerprints the worktree again and records what moved during the turn,
     /// off the processor thread (git status can take seconds).
     fn finish_turn(self: &Arc<Self>, baseline: Option<Fingerprint>, turn: u32) {
@@ -1663,6 +1712,15 @@ impl Session {
             let no_repo = self.core.lock().unwrap_or_else(|p| p.into_inner()).no_repo;
             if let Some(files) = unbaselined_turn_files(no_repo, turn) {
                 self.note("mavi_turn_files", files);
+            }
+            if !no_repo && matches!(self.target, MaviTarget::Local { .. }) {
+                let me = Arc::clone(self);
+                let _ = crate::supervisor::spawn_one_of_many("mavi-turn", SUBSYSTEM, move || {
+                    me.capture_local_turn_checkpoint(
+                        crate::engine::turn_checkpoint::TurnEvent::TurnEnd,
+                        turn,
+                    );
+                });
             }
             return;
         };
@@ -1686,6 +1744,10 @@ impl Session {
                     );
                 }
             }
+            me.capture_local_turn_checkpoint(
+                crate::engine::turn_checkpoint::TurnEvent::TurnEnd,
+                turn,
+            );
             me.core.lock().unwrap_or_else(|p| p.into_inner()).finishing = false;
         });
     }
@@ -3320,6 +3382,32 @@ done
                 })
         });
         assert!(has_turn_files);
+
+        let has_turn_checkpoints = crate::test_support::wait_until(Duration::from_secs(5), || {
+            let lines: Vec<String> = seen
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|(n, _)| *n == EVENT)
+                .flat_map(|(_, v)| v["entries"].as_array().cloned().unwrap_or_default())
+                .filter_map(|e| e["line"].as_str().map(str::to_owned))
+                .collect();
+            let has_start = lines
+                .iter()
+                .any(|l| l.contains("mavi_turn_checkpoint") && l.contains("turn_start"));
+            let has_end = lines
+                .iter()
+                .any(|l| l.contains("mavi_turn_checkpoint") && l.contains("turn_end"));
+            has_start && has_end
+        });
+        assert!(has_turn_checkpoints);
+        let listed =
+            crate::engine::turn_checkpoint::list_turn_checkpoints(&root.to_string_lossy(), 10)
+                .unwrap();
+        assert!(
+            !listed.entries.is_empty(),
+            "expected at least one refs/gitpulse/turns/ checkpoint for local turn"
+        );
 
         session.stop();
         assert!(crate::test_support::wait_until(
