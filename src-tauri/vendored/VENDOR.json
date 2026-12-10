@@ -644,7 +644,7 @@
         "repo": "devcouncil",
         "root_env": "GITPULSE_DEVCOUNCIL_ROOT",
         "path": "rust/devmap-store",
-        "commit": "50c59247868fa3ffa0a9958ffefe97ce8e29e918"
+        "commit": "f9f1e200c9262f520dc18c87eb53a14585d5a5ab"
       },
       "omitted": [
         "tests/",
@@ -673,11 +673,11 @@
         "src/csr/handle.rs": "df58b4680b35126006ba4923e3e7965b25a7836240a6fca22911fe483b8c288c",
         "src/csr/mod.rs": "ea163cdba30105060c768b1f36abaacdb6e9fe8dd7992ab2ceb3d9840e07a3d1",
         "src/csr/sqlite_v30.rs": "cdbff7cc19fdab9c20df0d4e5d1922e07d9f7c3a0f12fb4dc3888968a23e69a2",
-        "src/db/generation.rs": "fb3dd6b82fbf6ee2a6806cf9ee4afbcd5cb90dcf53ff492ebffc6c3605899c51",
+        "src/db/generation.rs": "4c691d7fed1ac0a9a92040abd5614fd91468aba94c982eec7325db698a481fe6",
         "src/db/integrity.rs": "d67907fcfd6eb3dd180e8beb9fa6bd7a50df1fb287580b4333e642b7a2a73d31",
         "src/db/maintenance.rs": "dcafd7ea494dc975e8650f99123cb66c63a87462e32bf2ea164f3dc27f9ff114",
         "src/db/migrate.rs": "34e3581918be9e5ec75cfd3b19cf699d24e8b9a59d97836c26d0fa89fa3c8e42",
-        "src/db/open.rs": "a128c9f4787ef68f9681ce520b0026fb46874be46d2b06f167eb34c676e76f56",
+        "src/db/open.rs": "fbec961191ed615ec967ea9917c4534ca3d3e064d724f4720712e6dd67accf70",
         "src/db/pending.rs": "ee6abdc78d58d25cd8c649538ffc4ea40a02fe1e5104109a413b8d123332eb08",
         "src/db/query.rs": "7fd0f2bd5d21c4a2153a7c62a269653ecf72571a3478789627708efd15ddbdbb",
         "src/db/tests/agentic_queue_regressions.rs": "285efe484891a5b18b095b48691f797063d74acaa26bd5a3bb4fadbe42f38af9",
@@ -693,11 +693,11 @@
         "src/db/tests/sidecar_link_tests.rs": "fd0014892605e15b4baafe36c1991861dbbfc8c3237a0c3c7fa584788be800a5",
         "src/db/tests/symbol_identity_tests.rs": "7618b3d5255ae4321aa1e42d38de0cda0cba22da2f01c9828d94cbbe3afd9c4b",
         "src/db/write.rs": "1e94b13426d25425a8e2d864f7a42ffe4cdaabdf86af6dda4b316cd7199fae2b",
-        "src/db.rs": "ab827ec2c4971afc7d839f36ecab866a6d1ba737b2fc1ab31b674b08fc48adca",
+        "src/db.rs": "62fd930ace9c644fa0ca42c90bc9e6f6abeba36f1c2312ea4e088ac99c2b9913",
         "src/delta.rs": "7efc7508ab4124e45b6aac38c63d7e88b01d62ab2baddbef8049a78d7d1c99f6",
         "src/edge_index.rs": "cdf1fb54ca7a87b68f085f92abbc14bf87dada6077578355d4518a320f0a532c",
         "src/extract_cache.rs": "b8cdf05c24b49477bf898da23290bef4b5347da3190e704679baf668c4bc1b18",
-        "src/lib.rs": "25f2b74fd29658e3f4161df789c5324a37b55feeeb21f670398e69edc0edeaab",
+        "src/lib.rs": "e01b6cd9e448d574cd93793479bc8b1c425f236ea0b19975bddd8cdc09738d68",
         "src/payload_codec.rs": "862de96c2c1b7d918831ad54898b3b2c05084b915896d11d65139bfefc7f0876",
         "src/schema.rs": "136ae65f37eeaa9b28dbc611337208a85e87ae2785734feaa704c482f3625b1a",
         "src/seed.rs": "c9a1ed22470d869f1026dac02ab2b9bd36636954e597ea53b1c329d9637bad46"

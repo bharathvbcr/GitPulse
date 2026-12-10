@@ -113,6 +113,74 @@ fn fire_generation_read_pause() {
 #[inline(always)]
 fn fire_generation_read_pause() {}
 
+#[cfg(any(test, feature = "test-hooks"))]
+thread_local! {
+    static SQL_STMT_COUNTING: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static SQL_STMT_COUNT: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(any(test, feature = "test-hooks"))]
+unsafe extern "C" fn trace_sql_stmt_callback(
+    trace_event: std::os::raw::c_uint,
+    _ctx: *mut std::os::raw::c_void,
+    _p: *mut std::os::raw::c_void,
+    _x: *mut std::os::raw::c_void,
+) -> std::os::raw::c_int {
+    if trace_event == rusqlite::ffi::SQLITE_TRACE_STMT {
+        SQL_STMT_COUNTING.with(|active| {
+            if active.get() {
+                SQL_STMT_COUNT.with(|count| count.set(count.get().saturating_add(1)));
+            }
+        });
+    }
+    0
+}
+
+#[cfg(any(test, feature = "test-hooks"))]
+pub(super) fn install_sql_statement_tracer(conn: &Connection) {
+    // SAFETY: `conn.handle()` is a valid sqlite3* for the lifetime of `conn`,
+    // and `trace_sql_stmt_callback` is a stateless extern "C" function pointer
+    // that only touches thread-local cells.
+    unsafe {
+        rusqlite::ffi::sqlite3_trace_v2(
+            conn.handle(),
+            rusqlite::ffi::SQLITE_TRACE_STMT,
+            Some(trace_sql_stmt_callback),
+            std::ptr::null_mut(),
+        );
+    }
+}
+
+#[cfg(not(any(test, feature = "test-hooks")))]
+#[inline(always)]
+pub(super) fn install_sql_statement_tracer(_conn: &Connection) {}
+
+/// Runs `f` and returns `(output, sql_statement_count)` for every SQLite
+/// statement executed by any [`Store`] connection on the current thread.
+#[cfg(any(test, feature = "test-hooks"))]
+#[doc(hidden)]
+pub fn count_sql_statements<T>(f: impl FnOnce() -> T) -> (T, usize) {
+    struct ResetGuard {
+        prev_active: bool,
+        prev_count: usize,
+    }
+    impl Drop for ResetGuard {
+        fn drop(&mut self) {
+            SQL_STMT_COUNTING.with(|active| active.set(self.prev_active));
+            SQL_STMT_COUNT.with(|count| count.set(self.prev_count));
+        }
+    }
+    let prev_active = SQL_STMT_COUNTING.with(|active| active.replace(true));
+    let prev_count = SQL_STMT_COUNT.with(|count| count.replace(0));
+    let _guard = ResetGuard {
+        prev_active,
+        prev_count,
+    };
+    let output = f();
+    let executed = SQL_STMT_COUNT.with(|count| count.get());
+    (output, executed)
+}
+
 /// What a reader is told about a damaged full-text index, and what to do.
 ///
 /// Two causes produce the same symptom, and the remedy differs, so both are
@@ -1536,6 +1604,20 @@ pub struct FileSymbolsPage {
     pub generation: u32,
     pub head_sha: String,
     pub rows: Vec<StoredSymbol>,
+}
+
+/// Symbols declared across a batch of files in the latest generation, with
+/// that generation's identity so a caller can compare `head_sha` to the one
+/// they asked for.
+///
+/// Travels as one page for the same reason [`FileSymbolsPage`] does: every
+/// chunked query runs inside one `DEFERRED` snapshot, so every file's rows and
+/// the generation `head_sha` come from the same snapshot.
+#[derive(Debug, Clone)]
+pub struct MultiFileSymbolsPage {
+    pub generation: u32,
+    pub head_sha: String,
+    pub rows_by_path: BTreeMap<String, Vec<StoredSymbol>>,
 }
 
 #[derive(Debug, Clone, PartialEq)]

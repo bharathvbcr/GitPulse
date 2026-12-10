@@ -327,6 +327,7 @@ tauri-build = { git = "https://github.com/tauri-apps/tauri", rev = "9379ff12ec0d
 
 [dev-dependencies]
 tempfile = "3.27"
+devmap-store = { path = "vendored/devmap-store", default-features = false, features = ["test-hooks"] }
 # Property tests for the git output parsers (engine/git_reader.rs). Default
 # features are off: `fork` and `timeout` add rusty-fork and a second tempfile
 # path that these pure, in-process parser properties never need.
@@ -594,6 +595,11 @@ tauri-runtime-wry = { path = "framework/tauri-runtime-wry" }
 
 [[bench]]
 name = "worktree_create"
+harness = false
+test = false
+
+[[bench]]
+name = "worktree_dirty_nodes"
 harness = false
 test = false
 

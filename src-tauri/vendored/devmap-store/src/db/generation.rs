@@ -1,8 +1,9 @@
 use super::{
     checked_span, fts_damage_reason, fts_match_query, lock_conn, refusal, sqlite_limit,
     validate_head_sha, BuildHistoryRow, CachedSourceFreshness, ConnectionStamp, FileSymbolsPage,
-    Keyed, LedgerKey, QuerySourceFreshness, SourceTreeDelta, Store, StoreStatus, StoredSymbol,
-    UnresolvedSiteRow, UnresolvedSitesByName, FTS_PAYLOAD_SQL, MAX_PENDING_ATTEMPTS,
+    Keyed, LedgerKey, MultiFileSymbolsPage, QuerySourceFreshness, SourceTreeDelta, Store,
+    StoreStatus, StoredSymbol, UnresolvedSiteRow, UnresolvedSitesByName, FTS_PAYLOAD_SQL,
+    MAX_PENDING_ATTEMPTS,
 };
 use crate::coverage::{CoverageGapRow, CoverageGapSample, CoverageGaps, DiscoveryRefusal};
 use crate::edge_index::ResolutionSource;
@@ -1002,6 +1003,89 @@ impl Store {
             generation,
             head_sha,
             rows,
+        }))
+    }
+
+    /// Symbols declared across a batch of `paths` in the latest generation.
+    ///
+    /// `None` when the store holds no generation. An empty `rows_by_path` with
+    /// `Some` means the generation exists and none of the requested paths have
+    /// indexed symbols (or the input slice was empty) — a completed read, not a
+    /// missing map.
+    ///
+    /// Acquires the connection lock once, opens one `DEFERRED` snapshot, reads
+    /// `head_sha` once, deduplicates input paths, and queries chunks of up to
+    /// [`Self::MAX_CALLER_BATCH`] (512) paths so large dirty-file sets stay
+    /// well below `SQLITE_MAX_VARIABLE_NUMBER` while reducing SQLite query
+    /// count from `3 * D` to `2 + ceil(D / 512)`.
+    pub fn latest_symbols_for_files<S: AsRef<str>>(
+        &self,
+        paths: &[S],
+    ) -> Result<Option<MultiFileSymbolsPage>> {
+        let conn = lock_conn(&self.conn)?;
+        let Some((snapshot, generation)) = Self::latest_snapshot(&conn)? else {
+            return Ok(None);
+        };
+        let head_sha: String = snapshot.query_row(
+            "SELECT head_sha FROM generations WHERE id = ?1",
+            params![generation],
+            |row| row.get(0),
+        )?;
+        let unique: Vec<&str> = {
+            let mut seen = BTreeSet::new();
+            paths
+                .iter()
+                .map(AsRef::as_ref)
+                .filter(|path| seen.insert(*path))
+                .collect()
+        };
+        let mut rows_by_path: BTreeMap<String, Vec<StoredSymbol>> = BTreeMap::new();
+        for chunk in unique.chunks(Self::MAX_CALLER_BATCH) {
+            let placeholders = std::iter::repeat_n("?", chunk.len())
+                .collect::<Vec<_>>()
+                .join(",");
+            let sql = format!(
+                "SELECT n.name, n.qualified_name, n.kind, p.path,
+                        n.span_start, n.span_end, n.is_exported, f.content_hash
+                 FROM generations g
+                 JOIN file_rows r
+                   ON g.id >= r.valid_from AND (r.valid_to IS NULL OR g.id < r.valid_to)
+                 JOIN payload_nodes n ON n.payload_id = r.payload_id
+                 JOIN file_payloads f ON f.payload_id = r.payload_id
+                 JOIN paths p ON p.id = r.file_id
+                 WHERE g.id = ?1 AND p.path IN ({placeholders})
+                 ORDER BY p.path, n.span_start, n.ord_in_file"
+            );
+            let mut stmt = snapshot.prepare(&sql)?;
+            let mut bound: Vec<&dyn rusqlite::ToSql> = Vec::with_capacity(chunk.len() + 1);
+            bound.push(&generation);
+            for path in chunk {
+                bound.push(path);
+            }
+            let rows = stmt.query_map(bound.as_slice(), |row| {
+                let name: String = row.get(0)?;
+                let path: String = row.get(3)?;
+                let (span_start, span_end) = checked_span(&path, &name, row.get(4)?, row.get(5)?)?;
+                Ok(StoredSymbol {
+                    name,
+                    qualified_name: row.get(1)?,
+                    kind: row.get(2)?,
+                    path,
+                    span_start,
+                    span_end,
+                    is_exported: row.get::<_, i64>(6)? != 0,
+                    content_hash: row.get::<_, i64>(7)? as u64,
+                })
+            })?;
+            for row in rows {
+                let sym = row?;
+                rows_by_path.entry(sym.path.clone()).or_default().push(sym);
+            }
+        }
+        Ok(Some(MultiFileSymbolsPage {
+            generation,
+            head_sha,
+            rows_by_path,
         }))
     }
 
