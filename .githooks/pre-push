@@ -114,7 +114,7 @@ while read -r local_ref local_sha _remote_ref remote_sha; do
 
   # Same shape scripts/check-release-version.mjs accepts: a stable vX.Y.Z or a
   # beta vX.Y.Z-beta.N (no leading zeros); that script still owns the exact limits.
-  if ! printf '%s' "$tag" | grep -Eq '^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(-beta\.[1-9][0-9]{0,4})?$'; then
+  if ! grep -Eq '^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(-beta\.[1-9][0-9]{0,4})?$' <<< "$tag"; then
     fail "tag '$tag' matches the release workflow's 'v*' trigger but is not vMAJOR.MINOR.PATCH or vMAJOR.MINOR.PATCH-beta.N.
         It would start a release run and fail at the version gate. Rename or delete it."
     continue

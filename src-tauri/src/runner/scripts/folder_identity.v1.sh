@@ -14,8 +14,9 @@ main() {
   fi
   cd -- "$target" || exit 3
   printf 'path=%s\n' "$(pwd -P)"
-  set -- $(ls -di .)
-  printf 'inode=%s\n' "$1"
+  ls_out=$(ls -di .)
+  ls_out=${ls_out#"${ls_out%%[! ]*}"}
+  printf 'inode=%s\n' "${ls_out%% *}"
   birth=$(stat -c %W . 2>/dev/null || stat -f %B . 2>/dev/null || true)
   printf 'birth=%s\n' "$birth"
 }

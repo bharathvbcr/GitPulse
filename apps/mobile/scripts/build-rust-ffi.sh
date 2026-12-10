@@ -84,7 +84,7 @@ fi
 
 has_rust_target() {
   local target="$1"
-  rustup target list --installed | grep -qx "${target}"
+  grep -qx "${target}" < <(rustup target list --installed)
 }
 
 ensure_rust_targets() {
@@ -228,7 +228,7 @@ build_android() {
 
   if [[ -z "${ANDROID_NDK_HOME:-}" && -n "${ANDROID_HOME:-}" && -d "${ANDROID_HOME}/ndk" ]]; then
     local latest_ndk
-    latest_ndk="$(ls -1 "${ANDROID_HOME}/ndk" | sort -V | tail -n 1 || true)"
+    latest_ndk="$(find "${ANDROID_HOME}/ndk" -mindepth 1 -maxdepth 1 -exec basename {} \; | sort -V | tail -n 1 || true)"
     if [[ -n "${latest_ndk}" ]]; then
       export ANDROID_NDK_HOME="${ANDROID_HOME}/ndk/${latest_ndk}"
     fi
