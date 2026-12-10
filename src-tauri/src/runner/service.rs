@@ -69,7 +69,7 @@ const SCRIPT_TIMEOUT: Duration = Duration::from_secs(180);
 const TRANSFER_TIMEOUT: Duration = Duration::from_secs(10 * 60);
 const KILL_TIMEOUT: Duration = Duration::from_secs(30);
 /// How long the Mac waits for the agent's pane to open the token pipe.
-const MAC_SIGNIN_TIMEOUT: Duration = Duration::from_secs(20);
+const MAC_SIGNIN_TIMEOUT: Duration = Duration::from_secs(90);
 /// The most a prompt may be.
 pub const MAX_PROMPT_BYTES: usize = 64 * 1024;
 /// A bundle bigger than this is not sent (256 MiB, matching `bundle::MAX_BUNDLE_BYTES`).
@@ -3220,7 +3220,7 @@ impl RunnerService {
         let requested = Self::signin_account_name(requested)?;
         let not_opted_in = || -> RunnerError {
             refuse(
-                Code::RunnerNotReady,
+                Code::MacSigninUnavailable,
                 format!(
                     "{} was picked for this start, but this host does not use your Mac's \
                      sign-in right now. Turn 'Use my Mac's Claude sign-in' on for it first.",
@@ -3308,7 +3308,7 @@ impl RunnerService {
                     .any(|record| record.mac_signin_account.as_deref() != account)
                 {
                     return Err(refuse(
-                        Code::RunnerNotReady,
+                        Code::MacSigninUnavailable,
                         format!(
                             "This host's approvals hand over different sign-in accounts ({}). \
                              Pick one for this start, or set them to the same account.",
@@ -3323,7 +3323,7 @@ impl RunnerService {
         match self.deps().tokens.load(account) {
             Ok(Some(token)) => Ok(Some((token, holder.id()))),
             Ok(None) => Err(refuse(
-                Code::RunnerNotReady,
+                Code::MacSigninUnavailable,
                 format!(
                     "This host is set to use your Mac's sign-in, but no Claude sign-in token is \
                      saved on this Mac for {}. Save one under '{}' in the Runners panel, pick \
@@ -3334,7 +3334,7 @@ impl RunnerService {
             )
             .into()),
             Err(error) => Err(refuse(
-                Code::RunnerNotReady,
+                Code::MacSigninUnavailable,
                 format!(
                     "This host is set to use your Mac's sign-in, but the token could not be read \
                      from the Keychain: {}",
@@ -4931,24 +4931,13 @@ fn no_tmux_server(stderr: &str) -> bool {
 
 /// A failed git transfer over ssh, mapped to the code that names why.
 fn classify_git_transport(message: &str) -> RunnerRefusal {
-    let lower = message.to_ascii_lowercase();
-    if lower.contains("host key verification failed")
-        || lower.contains("remote host identification has changed")
-        || lower.contains("permission denied")
-        || lower.contains("could not resolve hostname")
-        || lower.contains("connection timed out")
-        || lower.contains("connection refused")
-        || lower.contains("no route to host")
-    {
-        let cleaned = ssh::stderr_tail(message.as_bytes());
-        return ssh::classify_failure(&cleaned);
+    let cleaned = ssh::stderr_tail(message.as_bytes());
+    if let Some(refusal) = ssh::classify_ssh_stderr(&cleaned) {
+        return refusal;
     }
     refuse(
         Code::RemoteFailed,
-        format!(
-            "The transfer failed: {}",
-            ssh::stderr_tail(message.as_bytes())
-        ),
+        format!("The transfer failed: {cleaned}"),
     )
 }
 
@@ -5050,4 +5039,80 @@ fn stream_file_sha256(path: &Path, max_bytes: u64) -> Result<(u64, String), Runn
         let _ = write!(&mut hex, "{b:02x}");
     }
     Ok((total, hex))
+}
+
+#[cfg(test)]
+mod unit_tests {
+    use super::*;
+
+    #[test]
+    fn classify_git_transport_maps_openssh_patterns_to_typed_codes() {
+        let cases = [
+            (
+                "Unable to negotiate with 10.0.0.2 port 22: no matching host key type found.",
+                Code::HostKeyAlgorithm,
+            ),
+            (
+                "Unable to negotiate: no matching host key",
+                Code::HostKeyAlgorithm,
+            ),
+            (
+                "Received disconnect from 10.0.0.2: Too many authentication failures",
+                Code::SshAuthFailed,
+            ),
+            ("git@host: Authentication failed.", Code::SshAuthFailed),
+            (
+                "git@host: Permission denied (publickey).",
+                Code::SshAuthFailed,
+            ),
+            (
+                "No ED25519 host key is known and you have requested strict checking.",
+                Code::HostKeyUnknown,
+            ),
+            ("Host key for devbox is not known.", Code::HostKeyUnknown),
+            (
+                "Offending ED25519 key in /Users/dev/.ssh/known_hosts:4",
+                Code::HostKeyChanged,
+            ),
+            (
+                "ssh: connect to host devbox port 22: Connection refused",
+                Code::RunnerUnreachable,
+            ),
+        ];
+        for (stderr, expected) in cases {
+            let refusal = classify_git_transport(stderr);
+            assert_eq!(
+                refusal.code, expected,
+                "stderr={stderr:?} got {:?}: {}",
+                refusal.code, refusal.message
+            );
+            assert!(
+                refusal.message.contains(stderr),
+                "expected stderr in message: {}",
+                refusal.message
+            );
+        }
+
+        let non_ssh = classify_git_transport("fatal: repository '/tmp/missing' does not exist");
+        assert_eq!(non_ssh.code, Code::RemoteFailed);
+    }
+
+    #[test]
+    fn mac_signin_timeout_is_strictly_less_than_remote_watchdog_wait() {
+        assert_eq!(MAC_SIGNIN_TIMEOUT, Duration::from_secs(90));
+        assert!(
+            MAC_SIGNIN_TIMEOUT.as_secs() < u64::from(launch::MAC_SIGNIN_WAIT_SECS),
+            "MAC_SIGNIN_TIMEOUT ({:?}) must fire before MAC_SIGNIN_WAIT_SECS ({}s)",
+            MAC_SIGNIN_TIMEOUT,
+            launch::MAC_SIGNIN_WAIT_SECS
+        );
+    }
+
+    #[test]
+    fn abort_command_marks_abort_and_unblocks_pipe() {
+        let cmd = RunnerService::abort_command("0123456789abcdef").unwrap();
+        assert!(cmd.contains(wire::TOKEN_PIPE), "{cmd}");
+        assert!(cmd.contains(wire::TOKEN_ABORT_MARK), "{cmd}");
+        assert!(cmd.contains("echo >"), "{cmd}");
+    }
 }

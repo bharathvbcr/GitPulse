@@ -340,6 +340,25 @@ export function isValidHostCaLineFormat(raw: string): boolean {
 }
 
 /**
+ * Splits the Runners panel host-key field into the `hostPublicKey` and
+ * `hostCaLine` arguments expected by `addRunner`: blank input passes `null`
+ * for both (triggering `ssh-keyscan` + native SHA-256 fingerprint confirmation),
+ * `@cert-authority ...` routes to `hostCaLine`, and plain or host-prefixed keys
+ * route to `hostPublicKey`.
+ */
+export function routeAddRunnerHostKey(raw: string): {
+  hostPublicKey: string | null;
+  hostCaLine: string | null;
+} {
+  const trimmed = raw.trim();
+  if (!trimmed) return { hostPublicKey: null, hostCaLine: null };
+  if (trimmed.split(/\s+/)[0] === "@cert-authority") {
+    return { hostPublicKey: null, hostCaLine: trimmed };
+  }
+  return { hostPublicKey: trimmed, hostCaLine: null };
+}
+
+/**
  * Detects a backend `hostkey::scan_refusal` error for `ProxyJump` or
  * `ProxyCommand` hosts so the Add Runner form can offer a one-click switch to
  * Paste host key mode.

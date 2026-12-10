@@ -128,4 +128,14 @@ describe("RunnersPanel", () => {
     expect(source).toContain("prepared.hostPublicKey");
     expect(source).toContain("prepared.hostCaLine");
   });
+
+  it("allows blank host-key submission (auto-verify) and routes @cert-authority lines to hostCaLine", () => {
+    const { body } = render(RunnersPanel, { props: { active: false } });
+    // Blank pin = Auto-verify: the backend scans and asks for native SHA256 confirmation (no TOFU).
+    expect(body).toContain('data-testid="runner-mode-auto"');
+    expect(source).toContain("native SHA256 confirmation");
+    // @cert-authority lines travel only as hostCaLine, never as hostPublicKey.
+    expect(source).toContain("@cert-authority");
+    expect(source).toContain("prepared.hostCaLine");
+  });
 });

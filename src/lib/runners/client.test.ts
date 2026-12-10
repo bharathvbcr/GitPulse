@@ -41,6 +41,7 @@ import {
   removeRunner,
   removeRunnerMacSigninToken,
   revokeRunnerApproval,
+  routeAddRunnerHostKey,
   saveCloudVmsConfig,
   saveRunnerMacSigninToken,
   setRunnerMacSignin,
@@ -69,6 +70,9 @@ describe("runners/client — all 17 Wave-2 runner & cloud_vms IPCs", () => {
     expect(isValidHostPublicKeyFormat("  devbox ssh-rsa AAAAB3NzaC1yc2E=\n")).toBe(true);
     expect(isValidHostPublicKeyFormat("10.0.0.1 ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIMockKey")).toBe(true);
     expect(isValidHostPublicKeyFormat("[dev.example]:2222 ecdsa-sha2-nistp256 AAAAE2VjZHNh comment")).toBe(true);
+    expect(isValidHostPublicKeyFormat("devbox ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIMockKey")).toBe(true);
+    expect(isValidHostPublicKeyFormat("[devbox.example.com]:2222 ecdsa-sha2-nistp256 AAAAE2VjZHNh comment")).toBe(true);
+    expect(isValidHostCaLineFormat("@cert-authority devbox ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIMockKey")).toBe(true);
     // Rejections: empty, missing base64, control chars, too long, -cert- types, non-base64, @cert-authority lines
     expect(isValidHostPublicKeyFormat("")).toBe(false);
     expect(isValidHostPublicKeyFormat("ssh-ed25519")).toBe(false);
@@ -96,6 +100,19 @@ describe("runners/client — all 17 Wave-2 runner & cloud_vms IPCs", () => {
     expect(isValidHostCaLineFormat("cert-authority devbox ssh-ed25519 AAAAC3Nza")).toBe(false);
     expect(isValidHostCaLineFormat("@cert-authority devbox ssh-ed25519")).toBe(false);
 
+    expect(routeAddRunnerHostKey("   ")).toEqual({ hostPublicKey: null, hostCaLine: null });
+    expect(routeAddRunnerHostKey("ssh-ed25519 AAAAC3Nza")).toEqual({
+      hostPublicKey: "ssh-ed25519 AAAAC3Nza",
+      hostCaLine: null,
+    });
+    expect(routeAddRunnerHostKey("devbox ssh-ed25519 AAAAC3Nza")).toEqual({
+      hostPublicKey: "devbox ssh-ed25519 AAAAC3Nza",
+      hostCaLine: null,
+    });
+    expect(routeAddRunnerHostKey("  @cert-authority devbox ssh-ed25519 AAAAC3Nza  ")).toEqual({
+      hostPublicKey: null,
+      hostCaLine: "@cert-authority devbox ssh-ed25519 AAAAC3Nza",
+    });
     expect(formatCentsUsd(0)).toBe("$0.00");
     expect(formatCentsUsd(2550)).toBe("$25.50");
     expect(formatRunnerBytes(null)).toBe("unknown");
