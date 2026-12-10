@@ -176,7 +176,8 @@ describe("agent copy", () => {
   it("tells the agent how to mark a saved task done, conditionally and never for unfinished work", () => {
     // A copied prompt reaches agents GitPulse did not launch. They learn the
     // task id from the brief's Task: line, which only a saved brief carries.
-    expect(AGENT_COPY_COMPLETION).toContain("gitpulse_complete_task");
+    expect(AGENT_COPY_COMPLETION).toContain("waylode_complete_task");
+    expect(AGENT_COPY_COMPLETION).not.toContain("gitpulse_complete_task");
     expect(AGENT_COPY_COMPLETION).toContain("Task: line");
     expect(AGENT_COPY_COMPLETION).toContain("status review");
     expect(AGENT_COPY_COMPLETION).toContain("Never mark done work you did not finish");

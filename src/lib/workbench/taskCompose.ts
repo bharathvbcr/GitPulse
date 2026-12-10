@@ -485,7 +485,7 @@ export const AGENT_GUIDANCE_SECTION = `## Agent guidance\n${AGENT_GUIDANCE.trim(
  * a clipboard copy has no mode, so it says when finishing is allowed here.
  */
 export const AGENT_COPY_COMPLETION =
-  "When the brief names a saved task on its Task: line and every acceptance criterion is met with your verification passing, mark it done with gitpulse_complete_task: that id, the repo_path, and a short summary of what changed and how you verified it. If anything is unfinished or needs a person's judgement, use status review and say what remains. Never mark done work you did not finish.";
+  "When the brief names a saved task on its Task: line and every acceptance criterion is met with your verification passing, mark it done with waylode_complete_task: that id, the repo_path, and a short summary of what changed and how you verified it. If anything is unfinished or needs a person's judgement, use status review and say what remains. Never mark done work you did not finish.";
 
 const TITLE_CAP = 300;
 const NOTES_CAP = 65_536;

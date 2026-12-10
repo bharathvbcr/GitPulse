@@ -5665,6 +5665,17 @@ fn ask_app_to_orchestrate(
 /// The prefix this server lists its own tools under.
 pub const TOOL_PREFIX: &str = "waylode_";
 
+/// Canonical MCP tool names referenced from live error messages, resources,
+/// and prompts across the crate. Defining them here keeps agent-facing text
+/// aligned with `tools/list` rather than drifting back to legacy `gitpulse_*`
+/// aliases.
+pub const TOOL_GET_TASK: &str = "waylode_get_task";
+pub const TOOL_ADD_TASK: &str = "waylode_add_task";
+pub const TOOL_LIST_TASKS: &str = "waylode_list_tasks";
+pub const TOOL_COMPLETE_TASK: &str = "waylode_complete_task";
+pub const TOOL_COLLISION_RISK: &str = "waylode_collision_risk";
+pub const TOOL_WORKTREE_RELEASE: &str = "waylode_worktree_release";
+
 /// Legacy tool prefix accepted as an alias of [`TOOL_PREFIX`] during the
 /// GitPulse -> Waylode transition. By default nothing is listed under it
 /// (set `WAYLODE_MCP_EXPOSE_LEGACY=1` to include deprecated aliases in
@@ -5683,7 +5694,7 @@ pub fn canonical_tool_name(name: &str) -> std::borrow::Cow<'_, str> {
 
 /// The tools whose `status` argument names a board column. An agent written
 /// before `inbox` was merged into `backlog` may still send the old name.
-const BOARD_STATUS_TOOLS: [&str; 2] = ["waylode_add_task", "waylode_list_tasks"];
+const BOARD_STATUS_TOOLS: [&str; 2] = [TOOL_ADD_TASK, TOOL_LIST_TASKS];
 
 /// `arguments` with a retired board status read as the column it became.
 ///
