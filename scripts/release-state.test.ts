@@ -63,6 +63,7 @@ function fixture(change: {
   corruptUpload?: boolean;
   flakyUploads?: number;
   uploadStatus?: number;
+  failAttestation?: string | boolean;
 } = {}) {
   let release = change.release === undefined ? draft() : change.release;
   const calls: string[][] = [];
@@ -75,6 +76,13 @@ function fixture(change: {
   const run: Runner = (program, args, input) => {
     calls.push([program, ...args]);
     if (program === "git") return {status: 0, failed: false, stdout: args[0] === "rev-parse" ? change.local ?? commit : change.remote ?? `${commit}\trefs/tags/${tag}\n`};
+    if (program === "gh" && args[0] === "attestation") {
+      const target = String(args[2] ?? "");
+      if (change.failAttestation === true || (typeof change.failAttestation === "string" && target.endsWith(change.failAttestation))) {
+        return {status: 1, failed: false, stdout: ""};
+      }
+      return {status: 0, failed: false, stdout: "Verification succeeded!\n"};
+    }
     const endpoint = args[4];
     if (change.fail && endpoint.includes(change.fail)) return {status: null, failed: true, stdout: ""};
     const respond = (value: unknown, status = 200) => ({status: status >= 400 ? 1 : 0, failed: false, stdout: `HTTP/2.0 ${status} Status\nContent-Type: application/json\r\n\r\n${JSON.stringify(value)}`});
@@ -564,7 +572,7 @@ describe("remote release lifecycle", () => {
   });
   it("downloads and opens every bundled installer plus SHA256SUMS.txt before the notes are written, and reports what was not opened", () => {
     const order: string[] = [];
-    const {run} = fixture();
+    const {run, calls} = fixture();
     const spy: Runner = (program, args, input) => { if (args[3] === "PATCH") order.push("patch"); return run(program, args, input); };
     const deps = bundleDeps({order});
     const result = runReleaseStage({...finalize, ...deps}, spy);
@@ -573,6 +581,25 @@ describe("remote release lifecycle", () => {
     expect(deps.inspected[0].binaries).toEqual(binaries);
     expect(result.bundles).toBe("opened 7 of 12 installers; AppImage, dmg and rpm are not opened");
     expect(existsSync(deps.downloadDir) && readdirSync(deps.downloadDir)).toEqual([]);
+    const attestationCalls = calls.filter(call => call[0] === "gh" && call[1] === "attestation" && call[2] === "verify");
+    expect(attestationCalls).toHaveLength(bundleSpecs("1.2.3").length + 1);
+    for (const call of attestationCalls) {
+      expect(call).toContain("--repo");
+      expect(call).toContain("owner/repo");
+      expect(call).toContain("--signer-workflow");
+      expect(call).toContain("owner/repo/.github/workflows/release.yml");
+    }
+    const attestedNames = attestationCalls.map(call => path.basename(call[3])).sort();
+    expect(attestedNames).toEqual([...bundleSpecs("1.2.3").map(spec => spec.asset), checksumsAssetName].sort());
+  });
+  it("refuses the release and writes no notes when SLSA provenance verification fails for an installer or SHA256SUMS.txt", () => {
+    for (const target of ["Waylode_1.2.3_amd64.deb", checksumsAssetName]) {
+      const {run, patches} = fixture({failAttestation: target});
+      const deps = bundleDeps();
+      expect(() => runReleaseStage({...finalize, ...deps}, run)).toThrow(new RegExp(`SLSA provenance verification failed for ${target.replace(/\./g, "\\.")}`));
+      expect(deps.inspected).toHaveLength(0);
+      expect(patches).toHaveLength(0);
+    }
   });
   it("refuses stale or tampered SHA256SUMS.txt metadata before downloading any installer, and refuses corrupted SHA256SUMS.txt bytes on download", () => {
     // 1. Metadata mismatch (stale SHA256SUMS.txt on draft) fails fast with 0 downloads and 0 patches.
@@ -831,6 +858,22 @@ describe("attest stage", () => {
 
     const sumsCall = calls.find(call => String(call[5] ?? "").endsWith(encodeURIComponent(names.checksums)));
     expect(sumsCall).toContain("Content-Type: text/plain");
+  });
+
+  it("writes the verified SHA256SUMS.txt to checksumsOut only after GitHub upload confirmation", () => {
+    const dir = mkdtempSync(path.join(tmpdir(), "waylode-checksums-out-"));
+    scratch.push(dir);
+    const outFile = path.join(dir, "nested", names.checksums);
+    const {run, uploadedBytes} = fixture({release: installersOnly()});
+    expect(runReleaseStage({...attest, checksumsOut: outFile}, run).release_id).toBe("42");
+    expect(existsSync(outFile)).toBe(true);
+    expect(readFileSync(outFile, "utf8")).toBe(uploadedBytes.get(names.checksums)?.toString("utf8"));
+
+    // Must not write the file when GitHub upload confirmation fails.
+    const failedFile = path.join(dir, "failed", names.checksums);
+    const corrupt = fixture({release: installersOnly(), corruptUpload: true});
+    expect(() => runReleaseStage({...attest, checksumsOut: failedFile}, corrupt.run)).toThrow(/does not match its local SHA-256/);
+    expect(existsSync(failedFile)).toBe(false);
   });
 
   it("hands each supplement to gh as a file holding the exact bytes, never over stdin, and removes it", () => {

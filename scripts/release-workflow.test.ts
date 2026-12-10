@@ -175,7 +175,7 @@ describe("release workflow contracts", () => {
   it("runs the tests beside the builds and lets no job write to the release before they pass", () => {
     // Release run 47635513607: 86 minutes of pre-flight, then a 189-minute macOS
     // build that had waited for it. Nothing the tests check is an input to a build.
-    expect(jobNames).toEqual(["preflight", "tests", "prepare", "release", "macos-frontend", "macos-arch", "macos-bundle", "publish", "attest", "verify"]);
+    expect(jobNames).toEqual(["preflight", "tests", "prepare", "release", "macos-frontend", "macos-arch", "macos-bundle", "publish", "attest", "provenance", "verify"]);
     expect(needs("preflight")).toEqual([]);
     expect(needs("tests")).toEqual(["preflight"]);
     expect(needs("release")).toEqual(["preflight"]);
@@ -197,6 +197,20 @@ describe("release workflow contracts", () => {
       expect(needs(name), name).toContain("preflight");
       expect(needs(name), name).toContain("tests");
     }
+    // `provenance` is isolated: it holds OIDC + attestations write grants and
+    // never holds `contents: write`, `bun install`, or third-party SBOM tools.
+    const provenance = job("provenance");
+    expect(needs("provenance")).toEqual(["preflight", "tests", "prepare", "release", "macos-bundle", "publish", "attest"]);
+    expect(writeGrants(provenance)).toEqual(["id-token: write", "attestations: write"]);
+    expect(provenance).toContain("contents: read");
+    expect(provenance).not.toContain("contents: write");
+    expect(provenance).not.toContain("bun install");
+    expect(provenance).not.toContain("anchore/sbom-action");
+    expect(provenance).not.toContain("cargo cyclonedx");
+    // `attest` never holds OIDC or attestations write grants.
+    const attestJob = job("attest");
+    expect(attestJob).not.toContain("id-token: write");
+    expect(attestJob).not.toContain("attestations: write");
     // The tests run on the commit preflight identified (checked out by tag, then
     // compared), and a failure is named in the verdict, which is written whatever
     // happened.
@@ -216,7 +230,7 @@ describe("release workflow contracts", () => {
     expect(job("macos-bundle")).toContain("retention-days: 7");
     // publish and verify wait for the macOS installer as they wait for the matrix.
     expect(needs("publish")).toEqual(["preflight", "tests", "prepare", "release", "macos-bundle"]);
-    for (const name of ["release", "macos-frontend", "macos-arch", "macos-bundle", "publish", "attest"]) {
+    for (const name of ["release", "macos-frontend", "macos-arch", "macos-bundle", "publish", "attest", "provenance"]) {
       expect(needs("verify"), name).toContain(name);
       expect(verify, name).toContain(`needs.${name}.result }}" != "success"`);
     }
@@ -324,6 +338,7 @@ it("pins third-party actions to the commit their tag resolved to", () => {
     "tauri-apps/tauri-action@1deb371b0cd8bd54025b384f1cd735e725c4060f # v1",
     "taiki-e/install-action@073e1fd0bc889c9aee68dbaaa927cde1b5653a83 # v2",
     "anchore/sbom-action@dfcb83b97731532d72be422cbc51ee64adb6fd56 # v0.24.4",
+    "actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2",
   ]) {
     expect(workflow).toContain(`uses: ${pin}`);
   }
@@ -377,7 +392,7 @@ it("opens the bundled installers in verify, with the tools the runner image alre
   // in the same step; and ten minutes was sized before seven downloads.
   const step = verify.slice(verify.lastIndexOf("      - name:", finalize), finalize);
   expect(step).toContain("RELEASE_DOWNLOAD_DIR: ${{ runner.temp }}/bundles");
-  expect(verify).toContain("timeout-minutes: 25");
+  expect(verify).toContain("timeout-minutes: 35");
   expect(verify).not.toContain("timeout-minutes: 10");
   // 7-Zip opens MSI and NSIS; it ships on the image (p7zip-full pulls in
   // 7zip), so nothing is installed and a missing tool fails by name.
@@ -482,8 +497,8 @@ it("tells whoever rolls a release back how to delete its tag, and what the pre-p
   expect(hook).not.toMatch(/ls-remote|fetch|refs\/tags\/[^\n]*\$remote_sha/);
 });
 
-it("attaches checksums and SBOMs after every installer is published and before finalize", () => {
-  const attest = workflow.slice(workflow.indexOf("\n  attest:"), workflow.indexOf("\n  verify:"));
+it("attaches checksums and SBOMs, mints SLSA provenance in an isolated job, and verifies both in finalize", () => {
+  const attest = job("attest");
   expect(attest).toContain("needs: [preflight, tests, prepare, release, publish]");
   expect(attest).toContain("ref: ${{ needs.preflight.outputs.commit }}");
   expect(attest).toContain(
@@ -491,10 +506,23 @@ it("attaches checksums and SBOMs after every installer is published and before f
   );
   expect(attest).toContain("upload-release-assets: false");
   expect(attest).toContain("cargo cyclonedx --manifest-path src-tauri/Cargo.toml");
+  expect(attest).toContain("RELEASE_CHECKSUMS_OUT:");
   expect(attest).toContain("run: node scripts/release-state.mjs attest");
+  expect(attest).toContain("name: release-checksums-manifest");
+  expect(attest).toContain("retention-days: 1");
+
+  const provenance = job("provenance");
+  expect(provenance).toContain("needs: [preflight, tests, prepare, release, macos-bundle, publish, attest]");
+  expect(provenance).toContain("name: release-checksums-manifest");
+  expect(provenance).toContain("uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2");
+  expect(provenance).toContain("subject-checksums: ${{ steps.manifest.outputs.path }}");
+  expect(provenance).toContain("subject-path: ${{ steps.manifest.outputs.path }}");
+
   const verify = workflow.slice(workflow.indexOf("\n  verify:"));
-  expect(verify).toContain("needs: [preflight, tests, prepare, release, macos-frontend, macos-arch, macos-bundle, publish, attest]");
+  expect(verify).toContain("needs: [preflight, tests, prepare, release, macos-frontend, macos-arch, macos-bundle, publish, attest, provenance]");
   expect(verify).toContain('if [ "${{ needs.attest.result }}" != "success" ]; then');
+  expect(verify).toContain('if [ "${{ needs.provenance.result }}" != "success" ]; then');
+  expect(verify).toContain("gh attestation verify");
 });
 
 it("gives the tests job headroom for the serial Rust suite and installs pinned devmap and manvi", () => {
