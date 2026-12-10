@@ -348,9 +348,14 @@ pub fn build_common_options(
 
 /// Builds the hardened non-interactive OpenSSH argument vector used by Mavi
 /// remote sessions (`-T`, `BatchMode=yes`, `HARD_SSH_OPTIONS`, keepalives,
-/// `--`, destination, remote command).
-pub fn build_mavi_ssh_args(host: &str, remote: &str) -> Vec<String> {
-    let mut args: Vec<String> = Vec::with_capacity(24);
+/// optional connection sharing, `--`, destination, remote command).
+pub fn build_mavi_ssh_args(
+    host: &str,
+    remote: &str,
+    control_dir: Option<&Path>,
+    control_persist_secs: u32,
+) -> Vec<String> {
+    let mut args: Vec<String> = Vec::with_capacity(30);
     args.push("-T".into());
     for option in HARD_SSH_OPTIONS {
         args.push("-o".into());
@@ -361,6 +366,16 @@ pub fn build_mavi_ssh_args(host: &str, remote: &str) -> Vec<String> {
     for option in KEEPALIVE_SSH_OPTIONS {
         args.push("-o".into());
         args.push(option.into());
+    }
+    if let Some(dir) = control_dir {
+        for option in [
+            "ControlMaster=auto".to_string(),
+            format!("ControlPath={}/%C", dir.display()),
+            format!("ControlPersist={control_persist_secs}"),
+        ] {
+            args.push("-o".into());
+            args.push(option);
+        }
     }
     args.push("--".into());
     args.push(host.to_owned());
@@ -901,6 +916,37 @@ mod tests {
         ] {
             assert!(!is_recorded_path(bad), "{bad:?}");
             assert!(!crate::runner::ssh::is_recorded_path(bad), "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn build_mavi_ssh_args_mirrors_optional_control_dir_multiplexing() {
+        let shared = build_mavi_ssh_args(
+            "devbox",
+            "true",
+            Some(Path::new("/tmp/wl-1000")),
+            DEFAULT_CONTROL_PERSIST_SECS,
+        );
+        let dashes = shared.iter().position(|a| a == "--").unwrap();
+        for expected in [
+            "ControlMaster=auto",
+            "ControlPath=/tmp/wl-1000/%C",
+            "ControlPersist=10",
+        ] {
+            let at = shared
+                .iter()
+                .position(|a| a == expected)
+                .unwrap_or_else(|| panic!("{expected} missing in {shared:?}"));
+            assert_eq!(shared[at - 1], "-o", "{expected}");
+            assert!(at < dashes, "{expected} must precede --");
+        }
+
+        let unshared = build_mavi_ssh_args("devbox", "true", None, DEFAULT_CONTROL_PERSIST_SECS);
+        for forbidden in ["ControlMaster", "ControlPath", "ControlPersist"] {
+            assert!(
+                !unshared.iter().any(|a| a.contains(forbidden)),
+                "{forbidden} must not appear in unshared args: {unshared:?}"
+            );
         }
     }
 }

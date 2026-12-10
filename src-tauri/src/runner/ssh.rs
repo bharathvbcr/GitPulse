@@ -139,14 +139,43 @@ fn control_base(home: Option<PathBuf>, runtime: Option<PathBuf>) -> Option<PathB
     }
 }
 
-fn system_control_dir() -> Result<PathBuf, String> {
-    let base = control_base(
+#[cfg(unix)]
+fn tmp_control_dir() -> Option<PathBuf> {
+    // SAFETY: `geteuid` has no preconditions and cannot fail.
+    let me = unsafe { libc::geteuid() };
+    Some(PathBuf::from(format!("/tmp/wl-{me}")))
+}
+
+#[cfg(not(unix))]
+fn tmp_control_dir() -> Option<PathBuf> {
+    None
+}
+
+fn resolve_control_dir(
+    home: Option<PathBuf>,
+    runtime: Option<PathBuf>,
+    tmp_fallback: Option<PathBuf>,
+) -> Result<PathBuf, String> {
+    let base = control_base(home, runtime)
+        .filter(|base| base.is_absolute())
+        .ok_or_else(|| {
+            "there is no per-user directory to keep the shared connection in".to_string()
+        })?;
+    let primary = base.join(CONTROL_DIR_NAME);
+    if socket_path_error(&primary).is_some() {
+        if let Some(fallback) = tmp_fallback {
+            return verify_or_create_control_dir(fallback);
+        }
+    }
+    verify_or_create_control_dir(primary)
+}
+
+pub(crate) fn system_control_dir() -> Result<PathBuf, String> {
+    resolve_control_dir(
         std::env::var_os("HOME").map(PathBuf::from),
         std::env::var_os("XDG_RUNTIME_DIR").map(PathBuf::from),
+        tmp_control_dir(),
     )
-    .filter(|base| base.is_absolute())
-    .ok_or_else(|| "there is no per-user directory to keep the shared connection in".to_string())?;
-    control_dir_in(&base)
 }
 
 /// Why a socket named `<dir>/<40-character hash>` cannot be bound, when it
@@ -161,12 +190,9 @@ fn socket_path_error(dir: &Path) -> Option<String> {
     })
 }
 
-/// The sharing-socket directory under `base`: made 0700 if absent, and refused
-/// unless it is a real directory (not a link) owned by this user with no group
-/// or other access, and short enough for a unix socket path. The `Err` is the
-/// sentence `cmd_runner_status` shows for why sharing is off.
-pub fn control_dir_in(base: &Path) -> Result<PathBuf, String> {
-    let dir = base.join(CONTROL_DIR_NAME);
+/// Ensures `dir` exists as a private `0o700` plain directory owned by the
+/// current effective user and short enough for a Unix domain socket path.
+fn verify_or_create_control_dir(dir: PathBuf) -> Result<PathBuf, String> {
     if let Some(too_long) = socket_path_error(&dir) {
         return Err(too_long);
     }
@@ -199,6 +225,14 @@ pub fn control_dir_in(base: &Path) -> Result<PathBuf, String> {
         let _ = dir;
         Err("connection sharing is not available on this platform".to_string())
     }
+}
+
+/// The sharing-socket directory under `base`: made 0700 if absent, and refused
+/// unless it is a real directory (not a link) owned by this user with no group
+/// or other access, and short enough for a unix socket path. The `Err` is the
+/// sentence `cmd_runner_status` shows for why sharing is off.
+pub fn control_dir_in(base: &Path) -> Result<PathBuf, String> {
+    verify_or_create_control_dir(base.join(CONTROL_DIR_NAME))
 }
 
 /// The options every invocation carries. One list, so none can lose one.
@@ -818,6 +852,52 @@ mod tests {
         std::os::unix::fs::symlink(base.path(), &dir).unwrap();
         let refusal = control_dir_in(base.path()).unwrap_err();
         assert!(refusal.contains("not a plain directory"), "{refusal}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn long_home_falls_back_to_verified_tmp_dir_and_refuses_unsafe_tmp_dir() {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        let tmp_parent = tempfile::Builder::new()
+            .prefix("wl")
+            .tempdir_in("/tmp")
+            .unwrap();
+        let long_home = PathBuf::from("/Users/a-corporate-username-over-31-bytes");
+        assert!(long_home.as_os_str().len() > 31);
+        assert!(socket_path_error(&long_home.join(CONTROL_DIR_NAME)).is_some());
+
+        // Fallback creates and verifies a private 0o700 per-user directory under /tmp.
+        let fallback = tmp_parent.path().join("wl-fallback");
+        let resolved =
+            resolve_control_dir(Some(long_home.clone()), None, Some(fallback.clone())).unwrap();
+        assert_eq!(resolved, fallback);
+        let meta = std::fs::symlink_metadata(&resolved).unwrap();
+        assert!(meta.is_dir() && !meta.file_type().is_symlink());
+        assert_eq!(meta.mode() & 0o077, 0);
+
+        // An unsafe /tmp fallback with group/other permissions is refused.
+        std::fs::set_permissions(&fallback, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let refusal =
+            resolve_control_dir(Some(long_home.clone()), None, Some(fallback.clone())).unwrap_err();
+        assert!(refusal.contains("accessible to other users"), "{refusal}");
+
+        // A symlink at the /tmp fallback path is refused.
+        std::fs::remove_dir(&fallback).unwrap();
+        std::os::unix::fs::symlink(tmp_parent.path(), &fallback).unwrap();
+        let refusal = resolve_control_dir(Some(long_home), None, Some(fallback)).unwrap_err();
+        assert!(refusal.contains("not a plain directory"), "{refusal}");
+    }
+
+    #[test]
+    fn tab_argv_never_carries_control_master_options() {
+        let shared_env = env(Some("/tmp/wl-1000"), None);
+        let tab = tab_argv(&shared_env, "mini", "'true'").unwrap();
+        for forbidden in ["ControlMaster", "ControlPath", "ControlPersist"] {
+            assert!(
+                !tab.iter().any(|arg| arg.contains(forbidden)),
+                "{forbidden} must not appear in tab_argv: {tab:?}"
+            );
+        }
     }
 
     #[test]
