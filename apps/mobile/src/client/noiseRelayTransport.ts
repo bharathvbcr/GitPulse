@@ -10,6 +10,13 @@ import type {
 
 const LOOPBACK_HOSTS = new Set(["127.0.0.1", "localhost", "[::1]", "::1"]);
 
+/**
+ * Default upper bound for the Noise IK handshake phase, covering the signed
+ * `/v1/identity/revocations` fetch through `noise_ik_init` -> `noise_ik_resp`
+ * completion before failing closed.
+ */
+export const DEFAULT_HANDSHAKE_TIMEOUT_MS = 10_000;
+
 export interface RawCarrierSocketLike {
   send(data: string): void;
   close(code?: number, reason?: string): void;
@@ -54,6 +61,9 @@ export interface NoiseRelayTransportOptions {
   readonly fetchImpl?: RelayFetchImpl;
   readonly crypto?: NoiseRelayCryptoFacade;
   readonly now?: () => number;
+  readonly handshakeTimeoutMs?: number;
+  readonly scheduleTimer?: (fn: () => void, ms: number) => ReturnType<typeof setTimeout>;
+  readonly clearTimer?: (id: ReturnType<typeof setTimeout>) => void;
 }
 
 export class RelayHttpError extends Error {
@@ -268,6 +278,9 @@ export function createNoiseRelayTransport(
   const crypto = (options.crypto ?? WaylodeCrypto) as NoiseRelayCryptoFacade;
   const createRawSocket = options.createRawSocket ?? defaultCreateRawSocket;
   const now = options.now ?? (() => Date.now());
+  const handshakeTimeoutMs = Math.max(1, options.handshakeTimeoutMs ?? DEFAULT_HANDSHAKE_TIMEOUT_MS);
+  const scheduleTimer = options.scheduleTimer ?? ((fn, ms) => setTimeout(fn, ms));
+  const clearTimer = options.clearTimer ?? ((id) => clearTimeout(id));
   const httpBase = toHttpBaseUrl(options.relayBaseUrl);
   const wsOrigin = toWsOrigin(options.relayBaseUrl);
 
@@ -341,9 +354,34 @@ export function createNoiseRelayTransport(
       let tunnelReady = false;
       let flushing = false;
       let outSeq = 0;
+      let handshakeTimer: ReturnType<typeof setTimeout> | null = null;
       const pendingOutbound: string[] = [];
 
+      const clearHandshakeTimer = () => {
+        if (handshakeTimer !== null) {
+          clearTimer(handshakeTimer);
+          handshakeTimer = null;
+        }
+      };
+
+      const armHandshakeTimer = () => {
+        clearHandshakeTimer();
+        handshakeTimer = scheduleTimer(() => {
+          handshakeTimer = null;
+          if (!closed && !tunnelReady) {
+            failClosedClose(
+              1008,
+              "noise_ik_handshake_timeout",
+              new Error(
+                `Fail-closed: Noise IK handshake timed out after ${handshakeTimeoutMs}ms.`,
+              ),
+            );
+          }
+        }, handshakeTimeoutMs);
+      };
+
       const failClosedClose = (code: number, reason: string, err?: unknown) => {
+        clearHandshakeTimer();
         if (err !== undefined) {
           errorHandler?.(err);
         }
@@ -453,7 +491,8 @@ export function createNoiseRelayTransport(
         rawWs = socket;
 
         socket.onopen = () => {
-          if (closed) return;
+          if (closed || rawWs !== socket) return;
+          armHandshakeTimer();
           const activeHost = options.getPairedHost();
           const setupTunnel = async () => {
             if (!activeHost?.remoteCertJson) {
@@ -466,6 +505,7 @@ export function createNoiseRelayTransport(
               "GET",
               "/v1/identity/revocations",
             );
+            if (closed || rawWs !== socket) return;
             if (!isValidSignedRevocationList(revocations)) {
               throw new Error(
                 "Fail-closed: Relay returned invalid or unsigned SignedRevocationList.",
@@ -483,6 +523,10 @@ export function createNoiseRelayTransport(
               host_epoch: hostEpoch,
             });
             assertNoRawKeyMaterial(init, "tunnelInitiatorNew");
+            if (closed || rawWs !== socket) {
+              void crypto.tunnelClose(init.session_id).catch(() => {});
+              return;
+            }
 
             tunnelSessionId = init.session_id;
             activeStreamId = streamId;
@@ -546,7 +590,8 @@ export function createNoiseRelayTransport(
               .tunnelHandshakeComplete(tunnelSessionId, msg2B64)
               .then(async (res) => {
                 assertNoRawKeyMaterial(res, "tunnelHandshakeComplete");
-                if (closed) return;
+                if (closed || rawWs !== socket) return;
+                clearHandshakeTimer();
                 tunnelReady = true;
                 openHandler?.();
                 await flushOutbound();
@@ -613,6 +658,7 @@ export function createNoiseRelayTransport(
         };
 
         socket.onclose = (ev) => {
+          clearHandshakeTimer();
           const activeTunnel = tunnelSessionId;
           tunnelSessionId = null;
           tunnelReady = false;
@@ -642,6 +688,7 @@ export function createNoiseRelayTransport(
         },
         close(code?: number, reason?: string) {
           closed = true;
+          clearHandshakeTimer();
           const activeTunnel = tunnelSessionId;
           tunnelSessionId = null;
           tunnelReady = false;
