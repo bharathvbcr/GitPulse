@@ -145,6 +145,7 @@
   const loadGitHubPanel = () => import("./lib/components/GitHubPanel.svelte");
   const loadReflogViewer = () => import("./lib/components/ReflogViewer.svelte");
   const loadSuspectsList = () => import("./lib/components/SuspectsList.svelte");
+  const loadInvestigationWorkbench = () => import("./lib/components/InvestigationWorkbench.svelte");
   const loadRepoMapPanel = () => import("./lib/components/RepoMapPanel.svelte");
   const loadConflictEditor = () => import("./lib/components/ConflictEditor.svelte");
   const loadPulseView = () => import("./lib/components/pulse/PulseView.svelte");
@@ -1972,7 +1973,11 @@
                 <LazyView
                   load={loadHistoryView}
                   name="History"
-                  props={{ loadReflog: loadReflogViewer, loadSuspects: loadSuspectsList }}
+                  props={{
+                    loadReflog: loadReflogViewer,
+                    loadSuspects: loadSuspectsList,
+                    loadInvestigation: loadInvestigationWorkbench,
+                  }}
                 />
               {:else if $repoStore.activeTab === "insights"}
                 <LazyView

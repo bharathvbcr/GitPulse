@@ -32,10 +32,11 @@
    * comes back states what it covers — a capped, cut, timed-out or cancelled
    * answer says "partial" and why, never just a count.
    */
-  import { Search, X } from "@lucide/svelte";
+  import { ScanSearch, Search, X } from "@lucide/svelte";
   import { untrack } from "svelte";
   import { currentRepoPath, repoStore } from "../stores/repoStore";
   import { invoke } from "../ipc/invoke";
+  import { openInvestigation } from "../investigation/openInvestigation";
   import { formatError } from "../ui/formatError";
   import { createAsyncGuard, type AsyncGuard } from "../async/guard";
   import { cancelCodeintelQuery, newCodeintelCancelToken } from "../codeintel/client";
@@ -252,6 +253,26 @@
     <div class="flex flex-wrap items-center gap-x-3 gap-y-1 px-0.5">
       <label class="flex items-center gap-1 text-meta text-textMuted"><Checkbox ariaLabel="Regex" checked={!fixedStrings} onchange={(next) => (fixedStrings = !next)} /> regex</label>
       <label class="flex items-center gap-1 text-meta text-textMuted"><Checkbox ariaLabel="Match case" checked={!ignoreCase} onchange={(next) => (ignoreCase = !next)} /> match case</label>
+      <button
+        type="button"
+        data-content-search-investigate
+        class="ml-auto flex items-center gap-1 text-micro text-accent hover:underline"
+        title="Search commit history with git log pickaxe (-S / -G) in the Investigation workbench"
+        onclick={() =>
+          openInvestigation(
+            {
+              mode: fixedStrings ? "pickaxe_s" : "pickaxe_g",
+              query: pattern,
+              revision: revision.trim() || null,
+              ignoreCase,
+              inspectorTab: "diff",
+              autoRun: Boolean(pattern.trim()),
+            },
+            effectiveRepoPath,
+          )}
+      >
+        <ScanSearch size={11} /> Investigate
+      </button>
     </div>
   </form>
 

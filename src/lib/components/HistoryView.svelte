@@ -48,9 +48,12 @@
     loadReflog,
     /** The Suspects list's loader, same contract: stable identity or LazyView remounts. */
     loadSuspects,
+    /** The Investigation workbench loader, same stable-identity contract. */
+    loadInvestigation,
   }: {
     loadReflog: ViewLoader;
     loadSuspects: ViewLoader;
+    loadInvestigation?: ViewLoader;
   } = $props();
 
   const section = $derived(activeSectionFor("history", $repoStore.viewSections));
@@ -119,6 +122,8 @@
          re-hydrate its virtual window from scratch. -->
     {#if section === "diff"}
       <DiffViewer />
+    {:else if section === "investigate" && loadInvestigation}
+      <LazyView load={loadInvestigation} name="investigation workbench" />
     {:else}
       <div class="flex-1 flex flex-col min-h-0">
         <!-- What this graph is NOT drawing, above the graph it is about.
