@@ -366,8 +366,29 @@ bundler has no separate RPM version override; `.rpm` installers ship on stable
 ## Verifying downloads
 
 Every release attaches `Waylode_<version>_SHA256SUMS.txt` listing the SHA-256
-digest of every installer and SBOM. Download the checksums file beside your
-installer and verify before opening:
+digest of every installer and SBOM, and issues GitHub SLSA v1.0 build provenance
+attestations for every installer, both SBOMs, and `Waylode_<version>_SHA256SUMS.txt`
+from `.github/workflows/release.yml`.
+
+### Cryptographic build provenance (recommended)
+
+With the [GitHub CLI](https://cli.github.com/) (`gh`), verify that a downloaded
+installer (or `Waylode_<version>_SHA256SUMS.txt`) was built by the official
+Waylode release workflow:
+
+```sh
+gh attestation verify Waylode_<version>_universal.dmg \
+  --repo bharathvbcr/GitPulse \
+  --signer-workflow bharathvbcr/GitPulse/.github/workflows/release.yml
+```
+
+Replace `Waylode_<version>_universal.dmg` with the installer filename you
+downloaded (or `Waylode_<version>_SHA256SUMS.txt`).
+
+### SHA-256 checksums
+
+Download `Waylode_<version>_SHA256SUMS.txt` beside your installer and verify
+before opening:
 
 - **macOS:**
   ```sh
