@@ -11,6 +11,7 @@
    * looked makes gh refuse instead of merging what was never shown.
    */
   import { invoke } from "../../ipc/invoke";
+  import { openExternal } from "../../desktop/openExternal";
   import { describeFailure } from "../../ui/copy/describeFailure";
   import Skeleton from "../Skeleton.svelte";
   import { createAsyncGuard, type AsyncGuard } from "../../async/guard";
@@ -22,9 +23,21 @@
     openPullRequestWorktree,
     withVerdict,
   } from "../../github/prActions";
+  import {
+    buildActivityTimeline,
+    canFetchCheckLog,
+    checkStatusLabel,
+    checkStatusTone,
+    reviewStateLabel,
+    reviewStateTone,
+  } from "../../github/prDetailView";
+  import { relativeAge } from "../../github/remoteFilter";
   import type { PrMergeMethod, PrReviewVerdict, PullRequestDetail, PullRequestDiff } from "../../github/types";
   import { shortHash } from "../../format";
   import UnifiedPatchView from "../UnifiedPatchView.svelte";
+  import RunFailedLogPanel from "./RunFailedLogPanel.svelte";
+  import { ExternalLink, FileText, ChevronDown, ChevronRight } from "@lucide/svelte";
+  import { SvelteSet } from "svelte/reactivity";
   import {
     dispatchReviewCommentsToAgent,
     reviewCommentsStore,
@@ -171,13 +184,42 @@
       `Merged #${number}.`,
     );
   }
-  let activeTab = $state<"overview" | "files">("overview");
+  let activeTab = $state<"overview" | "checks" | "activity" | "files">("overview");
   let diff = $state<PullRequestDiff | null>(null);
   let diffLoading = $state(false);
   let diffError = $state<string | null>(null);
   let diffGuard: AsyncGuard | null = null;
   let loadedDiffKey = "";
   let sendingComments = $state(false);
+  const expandedCheckLogs = new SvelteSet<string>();
+
+  const checks = $derived(detail?.checks ?? []);
+  const comments = $derived(detail?.comments ?? []);
+  const reviews = $derived(detail?.reviews ?? []);
+  const requestedReviewers = $derived(detail?.requested_reviewers ?? []);
+  const activityItems = $derived(buildActivityTimeline(comments, reviews));
+  const activityCount = $derived(activityItems.length);
+
+  function checkRowKey(name: string, runId: number | null, index: number): string {
+    return `${index}:${runId ?? "ext"}:${name}`;
+  }
+
+  function toggleCheckLog(key: string) {
+    if (expandedCheckLogs.has(key)) {
+      expandedCheckLogs.delete(key);
+    } else {
+      expandedCheckLogs.add(key);
+    }
+  }
+
+  async function openExternalUrl(url: string) {
+    if (!url) return;
+    try {
+      await openExternal(url);
+    } catch {
+      // Ignore opener failures in headless/test environments.
+    }
+  }
 
   const reviewScopeKey = $derived(`pr:${repoPath}:${number}:${detail?.head_oid ?? ""}`);
   const prComments = $derived($reviewCommentsStore[reviewScopeKey] ?? []);
@@ -235,7 +277,7 @@
     }
   }
 
-  function selectTab(tab: "overview" | "files") {
+  function selectTab(tab: "overview" | "checks" | "activity" | "files") {
     activeTab = tab;
     if (tab === "files") void loadDiff();
   }
@@ -244,6 +286,7 @@
     void `${repoPath}:${number}`;
     diffGuard?.cancel();
     activeTab = "overview";
+    expandedCheckLogs.clear();
     diff = null;
     diffLoading = false;
     diffError = null;
@@ -302,6 +345,44 @@
         type="button"
         role="tab"
         class="gp-seg-btn px-2! text-micro"
+        aria-selected={activeTab === "checks"}
+        data-active={activeTab === "checks" ? "true" : "false"}
+        data-testid="pr-tab-checks"
+        onclick={() => selectTab("checks")}
+      >
+        {#if macos && activeTab === "checks"}
+          <span
+            class="gp-liquid-selection gp-gpu"
+            aria-hidden="true"
+            in:receiveSelection={{ key: "pr-detail-view" }}
+            out:sendSelection={{ key: "pr-detail-view" }}
+          ></span>
+        {/if}
+        <span>Checks ({checks.length})</span>
+      </button>
+      <button
+        type="button"
+        role="tab"
+        class="gp-seg-btn px-2! text-micro"
+        aria-selected={activeTab === "activity"}
+        data-active={activeTab === "activity" ? "true" : "false"}
+        data-testid="pr-tab-activity"
+        onclick={() => selectTab("activity")}
+      >
+        {#if macos && activeTab === "activity"}
+          <span
+            class="gp-liquid-selection gp-gpu"
+            aria-hidden="true"
+            in:receiveSelection={{ key: "pr-detail-view" }}
+            out:sendSelection={{ key: "pr-detail-view" }}
+          ></span>
+        {/if}
+        <span>Activity ({activityCount})</span>
+      </button>
+      <button
+        type="button"
+        role="tab"
+        class="gp-seg-btn px-2! text-micro"
         aria-selected={activeTab === "files"}
         data-active={activeTab === "files" ? "true" : "false"}
         onclick={() => selectTab("files")}
@@ -317,7 +398,136 @@
         <span>Files ({detail.changed_files})</span>
       </button>
     </div>
-    {#if activeTab === "files"}
+    {#if activeTab === "checks"}
+      <div class="space-y-2" data-testid="pr-checks-panel">
+        {#if checks.length === 0}
+          <div class="text-textMuted italic">No status checks reported for this pull request.</div>
+        {:else}
+          <div class="space-y-1.5">
+            {#each checks as check, idx (checkRowKey(check.name, check.run_id, idx))}
+              {@const rowKey = checkRowKey(check.name, check.run_id, idx)}
+              {@const logAvailable = canFetchCheckLog(check)}
+              {@const logOpen = expandedCheckLogs.has(rowKey)}
+              <div class="rounded-lg border border-edge bg-surface/60 px-2.5 py-2">
+                <div class="flex items-center justify-between gap-2">
+                  <div class="min-w-0 flex-1">
+                    <div class="flex flex-wrap items-center gap-1.5">
+                      <span class="font-medium text-textPrimary truncate">{check.name}</span>
+                      {#if check.workflow_name}
+                        <span class="text-meta text-textMuted font-mono">· {check.workflow_name}</span>
+                      {/if}
+                      <span class="gp-chip" data-tone={checkStatusTone(check)}>{checkStatusLabel(check)}</span>
+                    </div>
+                  </div>
+                  <div class="flex items-center gap-1 shrink-0">
+                    {#if logAvailable && check.run_id !== null}
+                      <button
+                        type="button"
+                        class="gp-btn inline-flex items-center gap-1"
+                        data-size="sm"
+                        aria-expanded={logOpen}
+                        data-testid="pr-check-log-toggle"
+                        onclick={() => toggleCheckLog(rowKey)}
+                      >
+                        {#if logOpen}
+                          <ChevronDown size={12} />
+                          <span>Hide log</span>
+                        {:else}
+                          <ChevronRight size={12} />
+                          <FileText size={12} />
+                          <span>Failed log</span>
+                        {/if}
+                      </button>
+                    {/if}
+                    {#if check.details_url}
+                      <button
+                        type="button"
+                        class="gp-icon-btn"
+                        title={`Open ${check.name} on GitHub`}
+                        aria-label={`Open ${check.name} on GitHub`}
+                        onclick={() => void openExternalUrl(check.details_url)}
+                      >
+                        <ExternalLink size={13} />
+                      </button>
+                    {/if}
+                  </div>
+                </div>
+                {#if logOpen && logAvailable && check.run_id !== null}
+                  <RunFailedLogPanel
+                    {repoPath}
+                    runId={check.run_id}
+                    externalUrl={check.details_url || detail.url}
+                    compact
+                  />
+                {/if}
+              </div>
+            {/each}
+          </div>
+        {/if}
+      </div>
+    {:else if activeTab === "activity"}
+      <div class="space-y-2.5" data-testid="pr-activity-panel">
+        {#if requestedReviewers.length > 0}
+          <div class="flex flex-wrap items-center gap-1.5 rounded-lg border border-edge bg-surface/50 px-2.5 py-1.5 text-meta">
+            <span class="text-textMuted font-medium">Awaiting review:</span>
+            {#each requestedReviewers as reviewer (reviewer)}
+              <span class="gp-chip font-mono" data-tone="neutral">@{reviewer}</span>
+            {/each}
+          </div>
+        {/if}
+        {#if detail.discussion_truncated}
+          <div class="gp-notice flex flex-wrap items-center justify-between gap-2" data-tone="warn" role="status">
+            <span class="min-w-0 flex-1">Some comments or reviews were truncated to keep memory bounded.</span>
+            <button
+              type="button"
+              class="gp-btn shrink-0 inline-flex items-center gap-1"
+              data-size="sm"
+              onclick={() => void openExternalUrl(detail.url)}
+            >
+              <span>Open on GitHub</span>
+              <ExternalLink size={12} />
+            </button>
+          </div>
+        {/if}
+        {#if activityItems.length === 0}
+          <div class="text-textMuted italic">No comments or reviews yet.</div>
+        {:else}
+          <div class="space-y-2">
+            {#each activityItems as item (item.id)}
+              <div class="rounded-lg border border-edge bg-surface/60 px-2.5 py-2 space-y-1">
+                <div class="flex items-center justify-between gap-2 text-meta text-textMuted">
+                  <div class="flex flex-wrap items-center gap-1.5 min-w-0">
+                    <span class="font-mono font-medium text-textPrimary">@{item.author}</span>
+                    {#if item.kind === "review"}
+                      <span class="gp-chip" data-tone={reviewStateTone(item.state)}>{reviewStateLabel(item.state)}</span>
+                    {:else}
+                      <span>commented</span>
+                    {/if}
+                    {#if item.timestamp}
+                      <span class="font-mono">· {relativeAge(item.timestamp, 0) || item.timestamp}</span>
+                    {/if}
+                  </div>
+                  {#if item.url}
+                    <button
+                      type="button"
+                      class="gp-icon-btn shrink-0"
+                      title="Open on GitHub"
+                      aria-label="Open on GitHub"
+                      onclick={() => void openExternalUrl(item.url)}
+                    >
+                      <ExternalLink size={12} />
+                    </button>
+                  {/if}
+                </div>
+                {#if item.body.trim()}
+                  <div class="max-h-40 overflow-auto whitespace-pre-wrap text-textPrimary/90 font-sans leading-relaxed">{item.body}</div>
+                {/if}
+              </div>
+            {/each}
+          </div>
+        {/if}
+      </div>
+    {:else if activeTab === "files"}
       {#if diffLoading && !diff}
         <Skeleton variant="text" count={4} />
       {:else if diffError}

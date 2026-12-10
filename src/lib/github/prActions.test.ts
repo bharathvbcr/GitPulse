@@ -30,6 +30,11 @@ const pr: PullRequestDetail = {
   merge_state: "CLEAN",
   review_decision: "",
   ci_status: "success",
+  checks: [],
+  comments: [],
+  reviews: [],
+  requested_reviewers: [],
+  discussion_truncated: false,
 };
 
 describe("describePrAction", () => {

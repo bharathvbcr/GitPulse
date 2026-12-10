@@ -46,10 +46,12 @@
     Search,
     X,
     ChevronDown,
+    FileText,
   } from "@lucide/svelte";
   import { openExternal as openExternalUrl } from "../desktop/openExternal";
   import PullRequestDetail from "./github/PullRequestDetail.svelte";
   import PullRequestCreate from "./github/PullRequestCreate.svelte";
+  import RunFailedLogPanel from "./github/RunFailedLogPanel.svelte";
   import FreshnessBadge from "./FreshnessBadge.svelte";
   import FirebasePanel from "./FirebasePanel.svelte";
   import OutgoingCommitReview from "./OutgoingCommitReview.svelte";
@@ -118,6 +120,20 @@
   const loadForgeImportModal = () => import("./forge/ForgeImportModal.svelte");
   let forgeModalOpen = $state(false);
   let forgeModalMounted = $state(false);
+  const expandedRunLogs = new SvelteSet<number>();
+
+  function toggleRunFailedLog(runId: number) {
+    if (expandedRunLogs.has(runId)) {
+      expandedRunLogs.delete(runId);
+    } else {
+      expandedRunLogs.add(runId);
+    }
+  }
+
+  $effect(() => {
+    void $currentRepoPath;
+    expandedRunLogs.clear();
+  });
   let discoveredForge = $state<ForgeRepoRef | null>(null);
   $effect(() => {
     if (forgeModalOpen) forgeModalMounted = true;
@@ -1616,57 +1632,83 @@
           {:else}
             <div class={compactRunRows ? "space-y-1" : "space-y-2"}>
               {#each previewedRuns as run (run.id)}
-                <div class="{compactRunRows ? 'px-2.5 py-1.5 rounded-xl' : 'p-3 rounded-2xl'} bg-surface border border-edge shadow-card flex items-start justify-between gap-3 transition-colors hover:border-accent/35">
-                  <div class="min-w-0">
-                    <div class="flex items-center gap-2 text-textPrimary font-medium {compactRunRows ? 'text-sm leading-tight' : ''}">
-                      <Play size={14} class="text-accent shrink-0" />
-                      <span class="truncate">{run.title || run.name}</span>
+                {@const canViewFailedLog = run.outcome === "failed" && run.id > 0}
+                {@const failedLogOpen = expandedRunLogs.has(run.id)}
+                <div class="{compactRunRows ? 'px-2.5 py-1.5 rounded-xl' : 'p-3 rounded-2xl'} bg-surface border border-edge shadow-card transition-colors hover:border-accent/35">
+                  <div class="flex items-start justify-between gap-3">
+                    <div class="min-w-0">
+                      <div class="flex items-center gap-2 text-textPrimary font-medium {compactRunRows ? 'text-sm leading-tight' : ''}">
+                        <Play size={14} class="text-accent shrink-0" />
+                        <span class="truncate">{run.title || run.name}</span>
+                      </div>
+                      <div class="{compactRunRows ? 'mt-0 leading-tight' : 'mt-1'} text-meta text-textMuted font-mono">
+                        {run.name}
+                        {#if run.head_branch}
+                          · {run.head_branch}
+                        {/if}
+                        {#if relativeAge(run.created_at, clockTick)}
+                          · {relativeAge(run.created_at, clockTick)}
+                        {/if}
+                        <span class="{ciClass(runLabel(run))} ml-2">{runLabel(run)}</span>
+                      </div>
                     </div>
-                    <div class="{compactRunRows ? 'mt-0 leading-tight' : 'mt-1'} text-meta text-textMuted font-mono">
-                      {run.name}
-                      {#if run.head_branch}
-                        · {run.head_branch}
+                    <div class="flex items-center gap-1 shrink-0">
+                      {#if canViewFailedLog}
+                        <button
+                          type="button"
+                          onclick={() => toggleRunFailedLog(run.id)}
+                          aria-expanded={failedLogOpen}
+                          class="gp-icon-btn"
+                          data-tone={failedLogOpen ? "accent" : undefined}
+                          data-testid="run-failed-log-toggle"
+                          title={failedLogOpen ? "Hide failed log" : "View failed log"}
+                          aria-label={failedLogOpen ? `Hide failed log for ${run.title || run.name}` : `View failed log for ${run.title || run.name}`}
+                        >
+                          <FileText size={13} />
+                        </button>
                       {/if}
-                      {#if relativeAge(run.created_at, clockTick)}
-                        · {relativeAge(run.created_at, clockTick)}
+                      {#if canCancelRun(run)}
+                        <button
+                          type="button"
+                          onclick={() => void cancelRun(run)}
+                          disabled={busyRunAction !== null || triggering}
+                          class="gp-icon-btn" data-tone="danger"
+                          title={busyRunAction === `cancel:${run.id}` ? "Canceling…" : "Cancel run"}
+                          aria-label={busyRunAction === `cancel:${run.id}` ? `Canceling run ${run.title || run.name}` : `Cancel run ${run.title || run.name}`}
+                        >
+                          <Square size={13} />
+                        </button>
+                      {:else if canRerunRun(run)}
+                        <button
+                          type="button"
+                          onclick={() => void rerunRun(run)}
+                          disabled={busyRunAction !== null || triggering}
+                          class="gp-icon-btn hover:text-accent disabled:opacity-40 disabled:cursor-not-allowed"
+                          title={busyRunAction === `rerun:${run.id}` ? "Re-running…" : "Re-run workflow"}
+                          aria-label={busyRunAction === `rerun:${run.id}` ? `Re-running run ${run.title || run.name}` : `Re-run workflow ${run.title || run.name}`}
+                        >
+                          <RotateCcw size={13} />
+                        </button>
                       {/if}
-                      <span class="{ciClass(runLabel(run))} ml-2">{runLabel(run)}</span>
-                    </div>
-                  </div>
-                  <div class="flex items-center gap-1 shrink-0">
-                    {#if canCancelRun(run)}
                       <button
                         type="button"
-                        onclick={() => void cancelRun(run)}
-                        disabled={busyRunAction !== null || triggering}
-                        class="gp-icon-btn" data-tone="danger"
-                        title={busyRunAction === `cancel:${run.id}` ? "Canceling…" : "Cancel run"}
-                        aria-label={busyRunAction === `cancel:${run.id}` ? `Canceling run ${run.title || run.name}` : `Cancel run ${run.title || run.name}`}
+                        onclick={() => openExternal(run.url)}
+                        class="gp-icon-btn"
+                        title="Open workflow run"
+                        aria-label={`Open workflow run ${run.title || run.name}`}
                       >
-                        <Square size={13} />
+                        <ExternalLink size={14} />
                       </button>
-                    {:else if canRerunRun(run)}
-                      <button
-                        type="button"
-                        onclick={() => void rerunRun(run)}
-                        disabled={busyRunAction !== null || triggering}
-                        class="gp-icon-btn hover:text-accent disabled:opacity-40 disabled:cursor-not-allowed"
-                        title={busyRunAction === `rerun:${run.id}` ? "Re-running…" : "Re-run workflow"}
-                        aria-label={busyRunAction === `rerun:${run.id}` ? `Re-running run ${run.title || run.name}` : `Re-run workflow ${run.title || run.name}`}
-                      >
-                        <RotateCcw size={13} />
-                      </button>
-                    {/if}
-                    <button
-                      type="button"
-                      onclick={() => openExternal(run.url)}
-                      class="gp-icon-btn"
-                      title="Open workflow run"
-                      aria-label={`Open workflow run ${run.title || run.name}`}
-                    >
-                      <ExternalLink size={14} />
-                    </button>
+                    </div>
                   </div>
+                  {#if failedLogOpen && canViewFailedLog && $currentRepoPath}
+                    <RunFailedLogPanel
+                      repoPath={$currentRepoPath}
+                      runId={run.id}
+                      externalUrl={run.url}
+                      compact={compactRunRows}
+                    />
+                  {/if}
                 </div>
               {/each}
             </div>

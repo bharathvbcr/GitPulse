@@ -30,10 +30,56 @@
         head_ref: "feat/search", base_ref: "main", head_oid: HEAD,
         body: number === 8 ? LONG_BODY : number === 9 ? "" : "Adds repository search.", body_truncated: number === 8,
         additions: 12, deletions: 3, changed_files: 2, mergeable: "MERGEABLE", merge_state: "CLEAN",
-        review_decision: number === 7 ? "" : "APPROVED", ci_status: "success",
+        review_decision: number === 7 ? "" : "APPROVED", ci_status: number === 7 ? "failure" : "success",
+        checks: number === 7 ? [
+          {
+            name: "Rust Lint (ubuntu-latest)",
+            status: "COMPLETED",
+            conclusion: "FAILURE",
+            workflow_name: "CI",
+            details_url: "https://github.com/acme/gitpulse/actions/runs/77001/job/12",
+            run_id: 77001,
+          },
+          {
+            name: "Frontend Unit Tests",
+            status: "COMPLETED",
+            conclusion: "SUCCESS",
+            workflow_name: "CI",
+            details_url: "https://github.com/acme/gitpulse/actions/runs/77002/job/13",
+            run_id: 77002,
+          },
+          {
+            name: "codecov/patch",
+            status: "COMPLETED",
+            conclusion: "FAILURE",
+            workflow_name: "",
+            details_url: "https://app.codecov.io/gh/acme/gitpulse/pull/7",
+            run_id: null,
+          },
+        ] : [],
+        comments: number === 7 ? [
+          {
+            author: "grace",
+            body: "Can we also cover third-party checks without an Actions run ID?",
+            created_at: "2026-12-09T10:00:00Z",
+            url: "https://github.com/acme/gitpulse/pull/7#issuecomment-1",
+          },
+        ] : [],
+        reviews: number === 7 ? [
+          {
+            author: "linus",
+            state: "CHANGES_REQUESTED",
+            body: "Please strip ANSI sequences from failed logs.",
+            submitted_at: "2026-12-09T11:30:00Z",
+            url: "https://github.com/acme/gitpulse/pull/7#pullrequestreview-1",
+          },
+        ] : [],
+        requested_reviewers: number === 7 ? ["carol", "core-team"] : [],
+        discussion_truncated: number === 8,
       });
       const sent = [];
       let views = 0;
+      const logFetches = [];
       /** The next action gh refuses, with gh's own words. */
       let refuseNext = null;
       /** #10's first read fails, with gh's words; the read after Try again succeeds. */
@@ -44,6 +90,14 @@
             views += 1;
             if (args.number === 10 && failView10) { failView10 = false; throw new Error("gh: HTTP 502 from api.github.com"); }
             return detail(args.number);
+          case "cmd_github_run_failed_log":
+            logFetches.push(args.runId);
+            return {
+              run_id: args.runId,
+              log: "error[E0425]: cannot find value `missing_ident` in this scope\n  --> src-tauri/src/github/mod.rs:42:5",
+              truncated: true,
+              total_bytes: 512 * 1024,
+            };
           case "cmd_github_pr_action":
             if (refuseNext) { const message = refuseNext; refuseNext = null; throw new Error(message); }
             sent.push(args.action);
@@ -220,6 +274,48 @@
             sent.at(-1).kind === "worktree" && sent.at(-1).number === 9 &&
             sent.at(-1).cowCaches === true && sent.at(-1).runHooks === false &&
             sent.filter(action => action.kind === "checkout").length === 1);
+
+          // --- Checks & Activity tabs and on-demand failure logs -------------
+          check("opening a PR fetches no failure logs until requested", () => logFetches.length === 0);
+          check("tab bar shows Checks and Activity with accurate counts", () =>
+            open.querySelector('[data-testid="pr-tab-checks"]').textContent.includes("Checks (3)") &&
+            open.querySelector('[data-testid="pr-tab-activity"]').textContent.includes("Activity (2)"));
+          open.querySelector('[data-testid="pr-tab-checks"]').click();
+          await tick();
+          check("Checks tab lists individual checks and only offers log toggle for failing Actions runs", () => {
+            const panel = open.querySelector('[data-testid="pr-checks-panel"]');
+            const toggles = panel.querySelectorAll('[data-testid="pr-check-log-toggle"]');
+            return panel.textContent.includes("Rust Lint (ubuntu-latest)") &&
+              panel.textContent.includes("codecov/patch") &&
+              toggles.length === 1;
+          });
+          open.querySelector('[data-testid="pr-check-log-toggle"]').click();
+          await until(() => open.querySelector('[data-run-failed-log="77001"]')?.textContent.includes("E0425"));
+          check("expanding a failing Actions check fetches bounded log and shows truncation notice", () => {
+            const logBox = open.querySelector('[data-run-failed-log="77001"]');
+            return logFetches.length === 1 && logFetches[0] === 77001 &&
+              logBox.textContent.includes("error[E0425]") &&
+              logBox.textContent.includes("Open full log on GitHub");
+          });
+          open.querySelector('[data-testid="pr-tab-activity"]').click();
+          await tick();
+          check("Activity tab shows pending reviewers, comments, and prior review verdicts", () => {
+            const panel = open.querySelector('[data-testid="pr-activity-panel"]');
+            return panel.textContent.includes("@carol") &&
+              panel.textContent.includes("@core-team") &&
+              panel.textContent.includes("@grace") &&
+              panel.textContent.includes("@linus") &&
+              panel.textContent.includes("changes requested");
+          });
+          pane(8).querySelector('[data-testid="pr-tab-activity"]').click();
+          await tick();
+          check("oversized discussion payload shows truncation notice with GitHub link", () => {
+            const panel = pane(8).querySelector('[data-testid="pr-activity-panel"]');
+            return panel.textContent.includes("truncated") && panel.textContent.includes("Open on GitHub");
+          });
+          // Return #7 to Overview so subsequent review/merge checks find the Overview controls.
+          button(open, "Overview").click();
+          await tick();
 
           check("no unhandled runtime errors", () => errors.length === 0);
           report();
