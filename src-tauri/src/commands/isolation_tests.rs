@@ -604,3 +604,47 @@ fn egress_audit_snapshot_returns_recorded_entries_with_clamped_limit() {
     // Also ensure global_egress_audit_log() responds cleanly to clamped snapshot bounds.
     assert!(egress_audit_snapshot(global_egress_audit_log(), Some(0)).len() <= 1024);
 }
+
+#[test]
+fn audit_devcontainer_for_repo_requires_validated_trusted_repository() {
+    let policy = IsolationPolicy::default();
+
+    // Empty path is rejected.
+    let err = audit_devcontainer_for_repo("   ", Some(true), &policy)
+        .expect_err("empty repo_path must be rejected");
+    assert!(err.message().contains("must not be empty"), "{err:?}");
+
+    // Relative path is rejected by validate_repo.
+    let err = audit_devcontainer_for_repo("relative/repo", Some(true), &policy)
+        .expect_err("relative repo_path must be rejected");
+    assert!(err.message().contains("absolute"), "{err:?}");
+
+    // Non-Git directory is rejected even if it contains a devcontainer.json.
+    let non_git = tempfile::tempdir().unwrap();
+    std::fs::write(
+        non_git.path().join(".devcontainer.json"),
+        r#"{ "image": "ubuntu:24.04" }"#,
+    )
+    .unwrap();
+    let err = audit_devcontainer_for_repo(non_git.path().to_str().unwrap(), Some(true), &policy)
+        .expect_err("non-Git directory must be rejected");
+    assert!(err.message().contains("Not a Git repository"), "{err:?}");
+
+    // Untrusted Git repository is rejected by repository trust.
+    let untrusted = tempfile::tempdir().unwrap();
+    let git_dir = untrusted.path().join(".git");
+    std::fs::create_dir_all(git_dir.join("objects")).unwrap();
+    std::fs::create_dir_all(git_dir.join("refs").join("heads")).unwrap();
+    std::fs::write(git_dir.join("HEAD"), "ref: refs/heads/main\n").unwrap();
+    std::fs::write(
+        untrusted.path().join(".devcontainer.json"),
+        r#"{ "image": "ubuntu:24.04" }"#,
+    )
+    .unwrap();
+    let err = audit_devcontainer_for_repo(untrusted.path().to_str().unwrap(), Some(true), &policy)
+        .expect_err("untrusted Git repository must be rejected");
+    assert!(
+        err.message().contains(crate::repository_trust::REQUIRED),
+        "{err:?}"
+    );
+}
