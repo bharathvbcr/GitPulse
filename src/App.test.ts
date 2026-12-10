@@ -573,3 +573,30 @@ describe("title-bar overflow", () => {
     expect(gate.indexOf("blockedWhilePrompting")).toBeLessThan(gate.indexOf("canDispatchMenuEvent("));
   });
 });
+
+describe("App accessibility landmarks and skip link", () => {
+  it("renders a guarded skip link targeting VIEW_PANE_ID before the header", () => {
+    const shellStart = source.indexOf('class="gp-shell');
+    const headerStart = source.indexOf("<header", shellStart);
+    expect(shellStart).toBeGreaterThan(-1);
+    expect(headerStart).toBeGreaterThan(shellStart);
+
+    const beforeHeader = source.slice(shellStart, headerStart);
+    expect(beforeHeader).toContain('href="#{VIEW_PANE_ID}"');
+    expect(beforeHeader).toContain("Skip to main content");
+    expect(beforeHeader).toContain(
+      '{#if !isPopoutMode && $interfaceStore.globalSurface === "repository" && $repoStore.currentPath}',
+    );
+    expect(beforeHeader).toContain("sr-only");
+    expect(beforeHeader).toContain("focus:not-sr-only");
+    expect(beforeHeader).toContain("LAYERS.TOOLTIP");
+    expect(beforeHeader).toContain("document.getElementById(VIEW_PANE_ID)?.focus()");
+  });
+
+  it("makes the workspace <main> landmark programmatically focusable", () => {
+    const mainMatch = source.match(/<main\b[^>]*>/);
+    expect(mainMatch).not.toBeNull();
+    expect(mainMatch![0]).toContain("id={VIEW_PANE_ID}");
+    expect(mainMatch![0]).toContain('tabindex="-1"');
+  });
+});

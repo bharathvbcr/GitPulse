@@ -87,4 +87,10 @@ describe("TaskBoard source contracts", () => {
     expect(source).toContain('data-testid="task-repo-sort-trigger"');
     expect(source).toContain('data-testid="task-repo-sort-menu"');
   });
+
+  it("uses a named section rather than a nested <main> landmark", () => {
+    expect(source).not.toMatch(/<main\b/);
+    expect(source).not.toContain("</main>");
+    expect(source).toContain('<section class="board-main" aria-label="Task board">');
+  });
 });

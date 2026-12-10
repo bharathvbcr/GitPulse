@@ -1774,6 +1774,19 @@
 <div
   class="gp-shell h-screen w-screen flex flex-col bg-background text-textPrimary overflow-hidden font-sans relative"
 >
+  {#if !isPopoutMode && $interfaceStore.globalSurface === "repository" && $repoStore.currentPath}
+    <a
+      href="#{VIEW_PANE_ID}"
+      class="sr-only focus:not-sr-only focus:fixed focus:top-2 focus:left-2 rounded-full bg-accent px-3 py-1.5 text-xs font-semibold text-white shadow-float focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-accent"
+      style:z-index={LAYERS.TOOLTIP}
+      onclick={(event) => {
+        event.preventDefault();
+        document.getElementById(VIEW_PANE_ID)?.focus();
+      }}
+    >
+      Skip to main content
+    </a>
+  {/if}
   {#if !isPopoutMode}
   <!-- Top App Navigation Bar -->
   <svelte:boundary failed={paneFailed} onerror={(error) => paneCrashes.report("header", error)}>
@@ -1940,6 +1953,7 @@
         <svelte:boundary failed={paneFailed} onerror={(error) => paneCrashes.report("workspace", error)}>
           <main
             id={VIEW_PANE_ID}
+            tabindex="-1"
             data-waylode-moddable="true"
             data-waylode-region="workspace"
             data-waylode-view={$repoStore.activeTab}

@@ -366,4 +366,10 @@ describe("ConflictEditor rendering", () => {
     expect(body).toContain("No merge conflicts");
     expect(body).not.toContain("working tree is clean");
   });
+
+  it("uses a named section rather than a nested <main> landmark", () => {
+    expect(source).not.toMatch(/<main\b/);
+    expect(source).not.toContain("</main>");
+    expect(source).toContain('<section class="editor-main" aria-label="Conflict editor">');
+  });
 });
