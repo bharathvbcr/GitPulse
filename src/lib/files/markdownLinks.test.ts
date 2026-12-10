@@ -7,6 +7,7 @@ import {
   handleMarkdownClick,
   handleMarkdownKeydown,
   MARKDOWN_ID_PREFIX,
+  prepareRenderedMarkdown,
   resolveMarkdownLink,
   type MarkdownClickContext,
   type MarkdownNote,
@@ -189,6 +190,139 @@ describe("handleMarkdownClick", () => {
     expect(attrs.src).toBe("#");
   });
 
+  it("loads a withheld remote audio or video card on click, and refuses unsafe URLs or kinds", () => {
+    const WITHHELD_MEDIA = "button.gp-md-withheld-media[data-withheld-media-src]";
+    const makeCard = (attrs: Record<string, string>) => {
+      let replacedWith: { tagName: string; className: string; attrs: Record<string, string> } | null = null;
+      const card = {
+        ...element(attrs, [WITHHELD_MEDIA]),
+        ownerDocument: {
+          createElement(tag: string) {
+            const createdAttrs: Record<string, string> = {};
+            return {
+              tagName: tag.toUpperCase(),
+              className: "",
+              attrs: createdAttrs,
+              setAttribute(name: string, value: string) {
+                createdAttrs[name] = value;
+              },
+            };
+          },
+        },
+        replaceWith(node: { tagName: string; className: string; attrs: Record<string, string> }) {
+          replacedWith = node;
+        },
+      };
+      return { card, getReplacement: () => replacedWith };
+    };
+
+    const audio = makeCard({
+      "data-withheld-media-src": "https://cdn.example/clip.mp3?t=1",
+      "data-withheld-media-kind": "audio",
+    });
+    const audioClick = event(audio.card);
+    handleMarkdownClick(audioClick, context());
+    expect(audioClick.preventDefault).toHaveBeenCalled();
+    expect(audio.getReplacement()).toMatchObject({
+      tagName: "AUDIO",
+      className: "media-embed",
+      attrs: {
+        controls: "",
+        referrerpolicy: "no-referrer",
+        src: "https://cdn.example/clip.mp3?t=1",
+      },
+    });
+    expect("playsinline" in (audio.getReplacement()?.attrs ?? {})).toBe(false);
+
+    const video = makeCard({
+      "data-withheld-media-src": "//cdn.example/my clip.mp4",
+      "data-withheld-media-kind": "video",
+    });
+    handleMarkdownClick(event(video.card), context());
+    expect(video.getReplacement()).toMatchObject({
+      tagName: "VIDEO",
+      className: "media-embed",
+      attrs: {
+        controls: "",
+        playsinline: "",
+        referrerpolicy: "no-referrer",
+        src: "https://cdn.example/my%20clip.mp4",
+      },
+    });
+
+    for (const bad of [
+      "javascript:alert(1)",
+      "data:video/mp4,x",
+      "file:///etc/passwd",
+      "http://plain.example/clip.mp4",
+      "./local.mp4",
+      "",
+      "https://",
+      "https://exa mple.com/clip.mp4",
+    ]) {
+      const held = makeCard({ "data-withheld-media-src": bad, "data-withheld-media-kind": "video" });
+      handleMarkdownClick(event(held.card), context());
+      expect(held.getReplacement(), bad).toBeNull();
+    }
+
+    for (const badKind of ["script", "iframe", "img", ""]) {
+      const held = makeCard({
+        "data-withheld-media-src": "https://cdn.example/clip.mp4",
+        "data-withheld-media-kind": badKind,
+      });
+      handleMarkdownClick(event(held.card), context());
+      expect(held.getReplacement(), badKind).toBeNull();
+    }
+  });
+
+  it("loads a withheld media card from the keyboard with Enter or Space, and ignores other keys", () => {
+    const WITHHELD_MEDIA = "button.gp-md-withheld-media[data-withheld-media-src]";
+    const makeCard = (kind: "audio" | "video") => {
+      let replacedWith: { tagName: string; className: string; attrs: Record<string, string> } | null = null;
+      const card = {
+        ...element(
+          { "data-withheld-media-src": `https://cdn.example/demo.${kind === "video" ? "mp4" : "mp3"}`, "data-withheld-media-kind": kind },
+          [WITHHELD_MEDIA],
+        ),
+        ownerDocument: {
+          createElement(tag: string) {
+            const createdAttrs: Record<string, string> = {};
+            return {
+              tagName: tag.toUpperCase(),
+              className: "",
+              attrs: createdAttrs,
+              setAttribute(name: string, value: string) {
+                createdAttrs[name] = value;
+              },
+            };
+          },
+        },
+        replaceWith(node: { tagName: string; className: string; attrs: Record<string, string> }) {
+          replacedWith = node;
+        },
+      };
+      return { card, getReplacement: () => replacedWith };
+    };
+
+    for (const [key, kind] of [
+      ["Enter", "audio"],
+      [" ", "video"],
+    ] as const) {
+      const { card, getReplacement } = makeCard(kind);
+      const press = { key, target: card, preventDefault: vi.fn() };
+      handleMarkdownKeydown(press as unknown as KeyboardEvent);
+      expect(press.preventDefault, key).toHaveBeenCalled();
+      expect(getReplacement()?.tagName, key).toBe(kind.toUpperCase());
+      expect(getReplacement()?.attrs.referrerpolicy, key).toBe("no-referrer");
+    }
+
+    const { card, getReplacement } = makeCard("video");
+    const press = { key: "a", target: card, preventDefault: vi.fn() };
+    handleMarkdownKeydown(press as unknown as KeyboardEvent);
+    expect(press.preventDefault).not.toHaveBeenCalled();
+    expect(getReplacement()).toBeNull();
+  });
+
   it("never lets the webview follow a link, whatever the link is", () => {
     for (const href of ["https://example.com", "#x", "a.md", "javascript:x", "#", "../../../x"]) {
       const click = event(element({ href }, ["a[href]"]));
@@ -259,5 +393,238 @@ describe("footnote ids", () => {
     expect(source.indexOf("namespaceFootnotes(root);")).toBeLessThan(
       source.indexOf("element.id = `${MARKDOWN_ID_PREFIX}${element.id}`"),
     );
+  });
+});
+
+/** Minimal inert DOM tree for exercising `prepareRenderedMarkdown` in Node. */
+function createFakeDocument(): Document {
+  class FakeElement {
+    readonly tagName: string;
+    readonly attrs = new Map<string, string>();
+    readonly children: FakeElement[] = [];
+    parentNode: FakeElement | null = null;
+    textContent = "";
+    readonly ownerDocument: Document;
+
+    constructor(tag: string, ownerDocument: Document) {
+      this.tagName = tag.toUpperCase();
+      this.ownerDocument = ownerDocument;
+    }
+
+    get id(): string {
+      return this.attrs.get("id") ?? "";
+    }
+    set id(value: string) {
+      this.attrs.set("id", value);
+    }
+
+    get className(): string {
+      return this.attrs.get("class") ?? "";
+    }
+    set className(value: string) {
+      this.attrs.set("class", value);
+    }
+
+    get parentElement(): FakeElement | null {
+      return this.parentNode;
+    }
+
+    get classList() {
+      return {
+        contains: (name: string) => this.className.split(/\s+/).includes(name),
+        add: (name: string) => {
+          const parts = new Set(this.className.split(/\s+/).filter(Boolean));
+          parts.add(name);
+          this.className = [...parts].join(" ");
+        },
+      };
+    }
+
+    getAttribute(name: string): string | null {
+      return this.attrs.get(name) ?? null;
+    }
+    setAttribute(name: string, value: string): void {
+      this.attrs.set(name, value);
+    }
+    removeAttribute(name: string): void {
+      this.attrs.delete(name);
+    }
+    hasAttribute(name: string): boolean {
+      return this.attrs.has(name);
+    }
+
+    append(...nodes: FakeElement[]): void {
+      for (const node of nodes) {
+        node.remove();
+        node.parentNode = this;
+        this.children.push(node);
+      }
+    }
+
+    insertBefore(node: FakeElement, ref: FakeElement | null): void {
+      node.remove();
+      node.parentNode = this;
+      const idx = ref ? this.children.indexOf(ref) : -1;
+      if (idx < 0) this.children.push(node);
+      else this.children.splice(idx, 0, node);
+    }
+
+    remove(): void {
+      if (!this.parentNode) return;
+      const idx = this.parentNode.children.indexOf(this);
+      if (idx >= 0) this.parentNode.children.splice(idx, 1);
+      this.parentNode = null;
+    }
+
+    replaceWith(node: FakeElement): void {
+      if (!this.parentNode) return;
+      const parent = this.parentNode;
+      const idx = parent.children.indexOf(this);
+      if (idx < 0) return;
+      node.remove();
+      node.parentNode = parent;
+      parent.children[idx] = node;
+      this.parentNode = null;
+    }
+
+    private matchesSimple(sel: string): boolean {
+      const s = sel.trim();
+      if (s === "[id]") return this.attrs.has("id");
+      if (s === ".footnote-definition[id]") return this.classList.contains("footnote-definition") && this.attrs.has("id");
+      if (s === 'a[href^="#"]') return this.tagName === "A" && (this.getAttribute("href") ?? "").startsWith("#");
+      if (s === "a[href]") return this.tagName === "A" && this.attrs.has("href");
+      if (s === "source[src]") return this.tagName === "SOURCE" && this.attrs.has("src");
+      return this.tagName === s.toUpperCase();
+    }
+
+    querySelectorAll(selector: string): FakeElement[] {
+      const parts = selector.split(",");
+      const found: FakeElement[] = [];
+      const walk = (node: FakeElement) => {
+        for (const child of node.children) {
+          if (parts.some((p) => child.matchesSimple(p))) found.push(child);
+          walk(child);
+        }
+      };
+      walk(this);
+      return found;
+    }
+
+    querySelector(selector: string): FakeElement | null {
+      return this.querySelectorAll(selector)[0] ?? null;
+    }
+
+    serialize(): string {
+      const tag = this.tagName.toLowerCase();
+      const attrStr = [...this.attrs.entries()]
+        .map(([k, v]) => ` ${k}="${v.replace(/&/g, "&amp;").replace(/"/g, "&quot;")}"`)
+        .join("");
+      const inner = this.children.length > 0 ? this.children.map((c) => c.serialize()).join("") : this.textContent;
+      if (tag === "img" || tag === "source" || tag === "track") return `<${tag}${attrStr}>`;
+      return `<${tag}${attrStr}>${inner}</${tag}>`;
+    }
+  }
+
+  function parseHtml(html: string, owner: Document): FakeElement {
+    const root = new FakeElement("#fragment", owner);
+    const stack: FakeElement[] = [root];
+    const voidTags = new Set(["img", "source", "track", "br", "hr"]);
+    const tokenRe = /<\/([a-zA-Z0-9-]+)>|<([a-zA-Z0-9-]+)([^>]*)>|([^<]+)/g;
+    let match: RegExpExecArray | null;
+    while ((match = tokenRe.exec(html)) !== null) {
+      if (match[1]) {
+        const closing = match[1].toUpperCase();
+        while (stack.length > 1 && stack[stack.length - 1].tagName !== closing) stack.pop();
+        if (stack.length > 1) stack.pop();
+      } else if (match[2]) {
+        const tag = match[2].toLowerCase();
+        const el = new FakeElement(tag, owner);
+        const attrRe = /([a-zA-Z0-9_-]+)(?:="([^"]*)")?/g;
+        let attr: RegExpExecArray | null;
+        while ((attr = attrRe.exec(match[3] ?? "")) !== null) {
+          el.setAttribute(attr[1], (attr[2] ?? "").replace(/&quot;/g, '"').replace(/&amp;/g, "&"));
+        }
+        stack[stack.length - 1].append(el);
+        if (!voidTags.has(tag)) stack.push(el);
+      } else if (match[4]) {
+        stack[stack.length - 1].textContent += match[4];
+      }
+    }
+    return root;
+  }
+
+  const doc = {
+    createElement(tag: string) {
+      if (tag.toLowerCase() === "template") {
+        let content = new FakeElement("#fragment", doc as unknown as Document);
+        return {
+          get content() {
+            return content;
+          },
+          set innerHTML(html: string) {
+            content = parseHtml(html, doc as unknown as Document);
+          },
+          get innerHTML(): string {
+            return content.children.map((c) => c.serialize()).join("");
+          },
+        };
+      }
+      return new FakeElement(tag, doc as unknown as Document);
+    },
+  };
+  return doc as unknown as Document;
+}
+
+describe("prepareRenderedMarkdown media sanitization", () => {
+  it("replaces withheld remote audio and video with click-to-load buttons and strips source/track children", () => {
+    const doc = createFakeDocument();
+    const html = [
+      '<p><audio class="media-embed" controls src="#" data-withheld-src="https://audio.example.com/my clip.mp3"><source src="https://evil.example/a.mp3"><track src="cap.vtt"></audio></p>',
+      '<p><video class="media-embed" controls src="#" data-withheld-src="//video.example.com/demo.mp4"><source src="./local.mp4"><track src="sub.vtt"></video></p>',
+    ].join("");
+    const out = prepareRenderedMarkdown(html, note, doc);
+
+    expect(out).not.toContain("<audio");
+    expect(out).not.toContain("<video");
+    expect(out).not.toContain("<source");
+    expect(out).not.toContain("<track");
+    expect(out).toContain('class="gp-md-withheld-media"');
+    expect(out).toContain('type="button"');
+    expect(out).toContain('data-withheld-media-src="https://audio.example.com/my%20clip.mp3"');
+    expect(out).toContain('data-withheld-media-kind="audio"');
+    expect(out).toContain("Remote audio · audio.example.com");
+    expect(out).toContain('data-withheld-media-src="https://video.example.com/demo.mp4"');
+    expect(out).toContain('data-withheld-media-kind="video"');
+    expect(out).toContain("Remote video · video.example.com");
+    expect(out).toContain(">Load<");
+
+    // Idempotent: preparing already-prepared HTML changes nothing.
+    expect(prepareRenderedMarkdown(out, note, doc)).toBe(out);
+  });
+
+  it("replaces local, plain HTTP, file:, disallowed-scheme, and unwithheld media with non-requesting pills", () => {
+    const doc = createFakeDocument();
+    const cases: Array<[string, MarkdownNote | null, RegExp, RegExp]> = [
+      ['<audio controls src="./clip.mp3"></audio>', note, /Audio not shown \(local file\)/, /local audio file inside this repository/],
+      ['<video controls src="demo.mp4"></video>', null, /Video not shown \(local file\)/, /not a file in the repository/],
+      ['<video controls src="http://plain.example/demo.mp4"></video>', note, /Video not loaded \(plain HTTP\)/, /plain http/],
+      ['<audio controls src="#" data-withheld-src="http://plain.example/a.mp3"></audio>', note, /Audio not loaded \(plain HTTP\)/, /plain http/],
+      ['<video controls src="file:///etc/passwd"></video>', note, /Video not shown \(local file\)/, /file:\/\/\/etc\/passwd/],
+      ['<audio controls src="data:audio/mp3;base64,AA=="></audio>', note, /Audio not loaded \(unsupported source\)/, /only withheld https audio/],
+      ['<video controls src="javascript:alert(1)"></video>', note, /Video not loaded \(unsupported source\)/, /only withheld https video/],
+      ['<video controls src="https://direct.example/auto.mp4"></video>', note, /Video not loaded \(unsupported source\)/, /only withheld https video/],
+      ['<audio controls src="#"></audio>', note, /Audio not available/, /no playable https source/],
+      ['<video controls><source src="./nested.mp4"></video>', note, /Video not shown \(local file\)/, /nested\.mp4/],
+    ];
+
+    for (const [input, ctxNote, textRe, titleRe] of cases) {
+      const out = prepareRenderedMarkdown(input, ctxNote, doc);
+      expect(out, input).not.toContain("<audio");
+      expect(out, input).not.toContain("<video");
+      expect(out, input).not.toContain("<source");
+      expect(out, input).toContain('class="gp-md-missing-media"');
+      expect(out, input).toMatch(textRe);
+      expect(out, input).toMatch(titleRe);
+    }
   });
 });
