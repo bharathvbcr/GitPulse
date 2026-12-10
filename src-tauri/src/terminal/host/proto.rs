@@ -36,6 +36,15 @@ pub const MAX_HEADER_BYTES: usize = 512 * 1024;
 /// worth of keystrokes (`MAX_PTY_INPUT_BYTES`), whichever is larger.
 pub const MAX_PAYLOAD_BYTES: usize = 64 * 1024;
 
+/// Connection role in `waylode-ptyd`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ClientRole {
+    #[default]
+    Controller,
+    Observer,
+}
+
 /// App → host. Every request gets exactly one reply.
 ///
 /// `Spawn` is large (its request carries the isolation spec), but a request is
@@ -50,6 +59,29 @@ pub enum Request {
     Hello {
         protocol: u32,
         build: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        grant: Option<waylode_protocol::wire::LocalCapabilityGrant>,
+    },
+    /// Peer handshake with an explicit [`ClientRole`] and optional signed capability grant.
+    HelloPeer {
+        protocol: u32,
+        build: String,
+        #[serde(default)]
+        role: ClientRole,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        grant: Option<waylode_protocol::wire::LocalCapabilityGrant>,
+    },
+    /// Switches the current connection's role (`Controller` <-> `Observer`).
+    SetRole {
+        role: ClientRole,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        grant: Option<waylode_protocol::wire::LocalCapabilityGrant>,
+    },
+    /// Immediately revokes an active local capability grant ID (Controller only).
+    RevokeGrant {
+        grant_id: String,
+        #[serde(default)]
+        expires_at: i64,
     },
     /// Frozen. A host with no sessions exits; one with sessions stays and
     /// says how many. Answered with [`Retired`].
@@ -475,6 +507,7 @@ mod tests {
             request: Request::Hello {
                 protocol: 1,
                 build: "1.2.3".into(),
+                grant: None,
             },
         })
         .unwrap();

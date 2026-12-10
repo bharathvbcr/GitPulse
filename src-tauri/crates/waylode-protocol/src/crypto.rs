@@ -1525,3 +1525,217 @@ pub(crate) fn decode_fixed_b64<const N: usize>(b64: &str, field: &str) -> Result
     raw.try_into()
         .map_err(|_| ProtocolError::Malformed(format!("{field}: expected {N} bytes")))
 }
+
+// ---------------------------------------------------------------------------
+// Unified Local Ed25519 Capability Grants
+// ---------------------------------------------------------------------------
+
+/// In-memory revocation set for active [`crate::wire::LocalCapabilityGrant`] IDs.
+///
+/// Tracks `grant_id -> expires_at` so revoked IDs are immediately rejected on the
+/// next request cycle and can be pruned once their bounded TTL has passed.
+#[derive(Debug, Default, Clone)]
+pub struct LocalGrantRevocationSet {
+    revoked: std::collections::HashMap<String, i64>,
+}
+
+impl LocalGrantRevocationSet {
+    /// Creates an empty revocation set.
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Immediately revokes `grant_id`. `expires_at` is used for later memory pruning
+    /// (`0` retains the entry until explicitly cleared).
+    pub fn revoke(&mut self, grant_id: impl Into<String>, expires_at: i64) {
+        self.revoked.insert(grant_id.into(), expires_at);
+    }
+
+    /// Returns `true` if `grant_id` has been revoked.
+    pub fn is_revoked(&self, grant_id: &str) -> bool {
+        self.revoked.contains_key(grant_id)
+    }
+
+    /// Prunes entries whose `expires_at` is strictly in the past (`expires_at > 0 && expires_at < now_secs`).
+    pub fn prune_expired(&mut self, now_secs: i64) {
+        self.revoked.retain(|_, exp| *exp <= 0 || *exp >= now_secs);
+    }
+
+    /// Number of currently tracked revoked grant IDs.
+    pub fn len(&self) -> usize {
+        self.revoked.len()
+    }
+
+    /// Returns `true` if no grant IDs are currently revoked.
+    pub fn is_empty(&self) -> bool {
+        self.revoked.is_empty()
+    }
+}
+
+fn validate_local_grant_claims(grant: &crate::wire::LocalCapabilityGrant) -> Result<()> {
+    validate_non_empty_id(&grant.grant_id, "grant_id", 128)?;
+    validate_non_empty_id(&grant.caller_id, "caller_id", 128)?;
+    if grant.issued_at <= 0 || grant.expires_at <= grant.issued_at {
+        return Err(ProtocolError::InvalidInput(
+            "local capability grant expires_at must be > issued_at > 0".to_string(),
+        ));
+    }
+    if grant.expires_at.saturating_sub(grant.issued_at) > crate::wire::MAX_LOCAL_GRANT_TTL_SECS {
+        return Err(ProtocolError::InvalidInput(format!(
+            "local capability grant TTL exceeds maximum of {}s",
+            crate::wire::MAX_LOCAL_GRANT_TTL_SECS
+        )));
+    }
+    if grant.allowed_mcp_profiles.len() > 32
+        || grant.allowed_repos.len() > 128
+        || grant.allowed_ipc_ops.len() > 64
+    {
+        return Err(ProtocolError::TooLarge(
+            "local capability grant claim list exceeds limit".to_string(),
+        ));
+    }
+    Ok(())
+}
+
+/// Signs a [`crate::wire::LocalCapabilityGrant`] using a 32-byte Ed25519 signing seed
+/// and deterministic canonical JSON serialization.
+pub fn sign_local_capability_grant(
+    signing_seed: &[u8; 32],
+    grant: &crate::wire::LocalCapabilityGrant,
+) -> Result<crate::wire::LocalCapabilityGrant> {
+    validate_local_grant_claims(grant)?;
+    let msg = crate::canonical::local_grant_signing_bytes(grant)?;
+    let signing = EdSigningKey::from_bytes(signing_seed);
+    let sig = signing.sign(&msg);
+    let mut signed = grant.clone();
+    signed.signature_b64 = STANDARD.encode(sig.to_bytes());
+    Ok(signed)
+}
+
+/// Verifies a [`crate::wire::LocalCapabilityGrant`] against an Ed25519 verifying public key,
+/// current Unix epoch time (`now_secs`), and an in-memory [`LocalGrantRevocationSet`].
+pub fn verify_local_capability_grant(
+    verifying_key: &[u8; 32],
+    grant: &crate::wire::LocalCapabilityGrant,
+    now_secs: i64,
+    revoked: &LocalGrantRevocationSet,
+) -> Result<()> {
+    validate_local_grant_claims(grant)?;
+    if grant.signature_b64.is_empty() {
+        return Err(ProtocolError::BadSignature(
+            "local capability grant is unsigned".to_string(),
+        ));
+    }
+    if revoked.is_revoked(&grant.grant_id) {
+        return Err(ProtocolError::Revoked(format!(
+            "local capability grant {} is revoked",
+            grant.grant_id
+        )));
+    }
+    if grant.issued_at > now_secs.saturating_add(CLOCK_SKEW_SECS) {
+        return Err(ProtocolError::NotYetValid(format!(
+            "local capability grant {} issued_at {} is in the future (now={now_secs})",
+            grant.grant_id, grant.issued_at
+        )));
+    }
+    if now_secs >= grant.expires_at {
+        return Err(ProtocolError::Expired(format!(
+            "local capability grant {} expired at {} (now={now_secs})",
+            grant.grant_id, grant.expires_at
+        )));
+    }
+
+    let sig_bytes = decode_fixed_b64::<64>(&grant.signature_b64, "signature_b64")?;
+    let vk = EdVerifyingKey::from_bytes(verifying_key)
+        .map_err(|_| ProtocolError::InvalidInput("invalid Ed25519 verifying key".to_string()))?;
+    let msg = crate::canonical::local_grant_signing_bytes(grant)?;
+    vk.verify_strict(&msg, &EdSignature::from_bytes(&sig_bytes))
+        .map_err(|_| {
+            ProtocolError::BadSignature(format!("local capability grant {}", grant.grant_id))
+        })
+}
+
+#[cfg(test)]
+mod local_grant_tests {
+    use super::*;
+    use crate::wire::{LocalCapabilityGrant, LocalGrantRole, MAX_LOCAL_GRANT_TTL_SECS};
+
+    fn sample_grant(issued_at: i64, expires_at: i64) -> LocalCapabilityGrant {
+        LocalCapabilityGrant {
+            grant_id: "grant-test-001".to_string(),
+            caller_id: "agent:claude:session-1".to_string(),
+            role: LocalGrantRole::Agent,
+            allowed_mcp_profiles: vec!["core".to_string()],
+            allowed_repos: vec!["/tmp/repo-a".to_string()],
+            allowed_ipc_ops: vec!["agent_deliver".to_string()],
+            issued_at,
+            expires_at,
+            signature_b64: String::new(),
+        }
+    }
+
+    #[test]
+    fn sign_and_verify_local_grant_round_trip() {
+        let seed = [0x42u8; 32];
+        let pubkey = ed25519_public_from_secret(&seed);
+        let now = 1_750_000_000;
+        let signed = sign_local_capability_grant(&seed, &sample_grant(now, now + 600)).unwrap();
+        let revoked = LocalGrantRevocationSet::new();
+        verify_local_capability_grant(&pubkey, &signed, now + 10, &revoked).unwrap();
+    }
+
+    #[test]
+    fn tampered_expired_unsigned_and_revoked_grants_are_rejected() {
+        let seed = [0x19u8; 32];
+        let pubkey = ed25519_public_from_secret(&seed);
+        let now = 1_750_000_000;
+        let unsigned = sample_grant(now, now + 600);
+        let mut revoked = LocalGrantRevocationSet::new();
+
+        // Unsigned
+        assert!(matches!(
+            verify_local_capability_grant(&pubkey, &unsigned, now + 5, &revoked),
+            Err(ProtocolError::BadSignature(_))
+        ));
+
+        let signed = sign_local_capability_grant(&seed, &unsigned).unwrap();
+
+        // Tampered role
+        let mut tampered = signed.clone();
+        tampered.role = LocalGrantRole::Controller;
+        assert!(matches!(
+            verify_local_capability_grant(&pubkey, &tampered, now + 5, &revoked),
+            Err(ProtocolError::BadSignature(_))
+        ));
+
+        // Expired
+        assert!(matches!(
+            verify_local_capability_grant(&pubkey, &signed, now + 600, &revoked),
+            Err(ProtocolError::Expired(_))
+        ));
+
+        // Excessive TTL rejected at signing
+        let too_long = sample_grant(now, now + MAX_LOCAL_GRANT_TTL_SECS + 1);
+        assert!(matches!(
+            sign_local_capability_grant(&seed, &too_long),
+            Err(ProtocolError::InvalidInput(_))
+        ));
+
+        // Immediate revocation
+        revoked.revoke(&signed.grant_id, signed.expires_at);
+        assert!(matches!(
+            verify_local_capability_grant(&pubkey, &signed, now + 5, &revoked),
+            Err(ProtocolError::Revoked(_))
+        ));
+    }
+
+    #[test]
+    fn repo_containment_blocks_prefix_collision_and_traversal() {
+        let grant = sample_grant(1000, 1600);
+        assert!(grant.allows_repo("/tmp/repo-a"));
+        assert!(grant.allows_repo("/tmp/repo-a/src/main.rs"));
+        assert!(!grant.allows_repo("/tmp/repo-ab"));
+        assert!(!grant.allows_repo("/tmp/repo-a/../repo-b"));
+        assert!(!grant.allows_repo("relative/path"));
+    }
+}

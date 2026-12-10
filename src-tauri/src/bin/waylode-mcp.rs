@@ -567,8 +567,9 @@ fn dispatch(
     watchlist: Arc<Watchlist>,
     in_flight: Arc<AtomicUsize>,
     budget: Duration,
+    grant_ctx: Option<Arc<waylode_lib::local_grant::McpGrantContext>>,
 ) {
-    dispatch_with(
+    dispatch_with_grant(
         |work| {
             waylode_lib::supervisor::spawn_once("mcp-request", "mcp request worker", work).map(drop)
         },
@@ -577,11 +578,13 @@ fn dispatch(
         watchlist,
         in_flight,
         budget,
+        grant_ctx,
     );
 }
 
 /// [`dispatch`], with the thread start passed in so a failed start — the
 /// process is out of threads — can be exercised.
+#[cfg_attr(not(test), allow(dead_code))]
 fn dispatch_with(
     spawn: impl FnOnce(Box<dyn FnOnce() + Send>) -> io::Result<()>,
     ready: Ready,
@@ -589,6 +592,18 @@ fn dispatch_with(
     watchlist: Arc<Watchlist>,
     in_flight: Arc<AtomicUsize>,
     budget: Duration,
+) {
+    dispatch_with_grant(spawn, ready, wire, watchlist, in_flight, budget, None);
+}
+
+fn dispatch_with_grant(
+    spawn: impl FnOnce(Box<dyn FnOnce() + Send>) -> io::Result<()>,
+    ready: Ready,
+    wire: Arc<Wire>,
+    watchlist: Arc<Watchlist>,
+    in_flight: Arc<AtomicUsize>,
+    budget: Duration,
+    grant_ctx: Option<Arc<waylode_lib::local_grant::McpGrantContext>>,
 ) {
     let answered = Arc::new(AtomicBool::new(false));
     let timeout_response = ready.timed_out(budget);
@@ -611,7 +626,9 @@ fn dispatch_with(
         // Without this a panic anywhere under a tool call takes the whole
         // process with it, and the client sees a dead server rather than a
         // failed call. `install_panic_hook` only logs; it does not unwind.
-        let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| mcp::run(ready)));
+        let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            mcp::run_with_grant(ready, grant_ctx.as_deref())
+        }));
         let response = match outcome {
             Ok(response) => response,
             Err(_) => panicked,
@@ -882,7 +899,10 @@ impl Read for HostInput {
     }
 }
 
-fn serve(wire: Arc<Wire>) -> Stop {
+fn serve(
+    wire: Arc<Wire>,
+    grant_ctx: Option<Arc<waylode_lib::local_grant::McpGrantContext>>,
+) -> Stop {
     let mut era = Era::Unknown;
     let budget = call_budget();
     let watchlist = Arc::new(Watchlist::default());
@@ -896,7 +916,7 @@ fn serve(wire: Arc<Wire>) -> Stop {
     };
     let mut reader = BufReader::new(input);
 
-    let stop = read_loop(
+    let stop = read_loop_with_grant(
         &mut reader,
         &wire,
         &mut era,
@@ -904,6 +924,7 @@ fn serve(wire: Arc<Wire>) -> Stop {
         &in_flight,
         budget,
         &lifecycle,
+        grant_ctx,
     );
     if wire.broken.load(Ordering::Relaxed) {
         return Stop::ClientGone;
@@ -948,6 +969,7 @@ fn drain_in_flight(in_flight: &AtomicUsize, budget: Duration) {
     }
 }
 
+#[cfg_attr(not(test), allow(dead_code))]
 fn read_loop<R: std::io::BufRead>(
     reader: &mut R,
     wire: &Arc<Wire>,
@@ -956,6 +978,22 @@ fn read_loop<R: std::io::BufRead>(
     in_flight: &Arc<AtomicUsize>,
     budget: Duration,
     lifecycle: &LifecycleGuard,
+) -> Stop {
+    read_loop_with_grant(
+        reader, wire, era, watchlist, in_flight, budget, lifecycle, None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn read_loop_with_grant<R: std::io::BufRead>(
+    reader: &mut R,
+    wire: &Arc<Wire>,
+    era: &mut Era,
+    watchlist: &Arc<Watchlist>,
+    in_flight: &Arc<AtomicUsize>,
+    budget: Duration,
+    lifecycle: &LifecycleGuard,
+    grant_ctx: Option<Arc<waylode_lib::local_grant::McpGrantContext>>,
 ) -> Stop {
     loop {
         if let Some(stop) = lifecycle.check_now() {
@@ -1037,6 +1075,7 @@ fn read_loop<R: std::io::BufRead>(
                     Arc::clone(watchlist),
                     Arc::clone(in_flight),
                     budget,
+                    grant_ctx.clone(),
                 );
                 // Workers write their own answers, so the main loop would never
                 // see a broken pipe on its own. Without this check a server
@@ -1311,8 +1350,16 @@ fn main() {
         exit_reaping(run_one_shot(&args));
     }
 
+    let grant_ctx = match waylode_lib::local_grant::McpGrantContext::from_env() {
+        Ok(ctx) => ctx,
+        Err(error) => {
+            eprintln!("waylode-mcp: invalid local capability grant configuration: {error}");
+            exit_reaping(1);
+        }
+    };
+
     let wire = Arc::new(Wire::new());
-    let code = match serve(Arc::clone(&wire)) {
+    let code = match serve(Arc::clone(&wire), grant_ctx) {
         Stop::EndOfInput => {
             log::info!(target: "mcp", "stdin closed; exiting");
             0

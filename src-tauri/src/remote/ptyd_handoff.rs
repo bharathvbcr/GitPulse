@@ -301,6 +301,7 @@ pub fn connect_and_hello_once(
         request: Request::Hello {
             protocol: PROTOCOL,
             build: build_version.to_string(),
+            grant: crate::local_grant::grant_from_env().ok().flatten(),
         },
     };
     proto::write_frame(&mut stream, &envelope, &[])

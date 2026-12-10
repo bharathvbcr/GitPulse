@@ -12,10 +12,11 @@
 //! stopped reading for [`WRITE_DEADLINE`] — the next is welcome.
 
 use super::proto::{
-    self, Envelope, Hello, HostFrame, Request, Retired, WireEnded, WireNotice, PROTOCOL,
+    self, ClientRole, Envelope, Hello, HostFrame, Request, Retired, WireEnded, WireNotice, PROTOCOL,
 };
 use super::receipts::Receipts;
 use super::transcripts::{ArmError, Limits, Transcripts};
+use crate::local_grant::{self, GrantAuthError, LocalGrantVerifier};
 use crate::terminal::{
     engine, Engine, OutputSink, Place, SessionEnded, SessionEvents, TerminalLossPayload,
     TranscriptRead,
@@ -29,6 +30,7 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, PoisonError};
 use std::time::{Duration, Instant};
+use waylode_protocol::wire::LocalCapabilityGrant;
 
 /// How long a write to the app may block before the app is taken to be gone.
 /// A live app reads on a thread of its own, so only a stopped or wedged one
@@ -121,6 +123,8 @@ struct Conn {
     /// loop as well.
     control: UnixStream,
     closed: AtomicBool,
+    role: Mutex<ClientRole>,
+    grant: Mutex<Option<LocalCapabilityGrant>>,
 }
 
 impl Conn {
@@ -129,7 +133,28 @@ impl Conn {
             writer: Mutex::new(stream.try_clone()?),
             control: stream.try_clone()?,
             closed: AtomicBool::new(false),
+            role: Mutex::new(ClientRole::Controller),
+            grant: Mutex::new(None),
         })
+    }
+
+    fn role(&self) -> ClientRole {
+        *self.role.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn set_role(&self, role: ClientRole) {
+        *self.role.lock().unwrap_or_else(PoisonError::into_inner) = role;
+    }
+
+    fn grant(&self) -> Option<LocalCapabilityGrant> {
+        self.grant
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
+    }
+
+    fn set_grant(&self, grant: Option<LocalCapabilityGrant>) {
+        *self.grant.lock().unwrap_or_else(PoisonError::into_inner) = grant;
     }
 
     fn send(&self, header: &HostFrame, payload: &[u8]) -> Result<(), String> {
@@ -392,6 +417,8 @@ struct Host {
     /// Set by the signal hook before it stops every session, so their exits
     /// say the system stopped them ([`HOST_SIGNALLED`]).
     signalled: Arc<AtomicBool>,
+    /// Optional Ed25519 capability grant verifier (`WAYLODE_LOCAL_GRANT_PUBKEY`).
+    grant_verifier: Option<Arc<LocalGrantVerifier>>,
 }
 
 impl Host {
@@ -403,9 +430,99 @@ impl Host {
         link_sink(self.link.clone())
     }
 
-    fn control(&self, request: Request) -> Result<serde_json::Value, String> {
+    fn verify_incoming_grant(
+        &self,
+        grant: Option<&LocalCapabilityGrant>,
+    ) -> Result<Option<LocalCapabilityGrant>, String> {
+        if let Some(verifier) = &self.grant_verifier {
+            let verified = verifier
+                .verify_for("waylode-ptyd", grant)
+                .map_err(|e| e.to_wire_message())?;
+            Ok(Some(verified))
+        } else if local_grant::strict_migration_enabled() {
+            let err = GrantAuthError::denied(
+                "waylode-ptyd",
+                "verifier_unconfigured",
+                grant.map(|g| g.grant_id.as_str()),
+                grant.map(|g| g.caller_id.as_str()),
+                "WAYLODE_LOCAL_GRANT_STRICT is enabled, but WAYLODE_LOCAL_GRANT_PUBKEY is not configured; upgrade/restart Waylode desktop to distribute the Ed25519 verifying key",
+            );
+            Err(err.to_wire_message())
+        } else {
+            Ok(grant.cloned())
+        }
+    }
+
+    fn require_active_grant(&self, conn: &Conn) -> Result<Option<LocalCapabilityGrant>, String> {
+        let current = conn.grant();
+        if let Some(verifier) = &self.grant_verifier {
+            let verified = verifier
+                .verify_for("waylode-ptyd", current.as_ref())
+                .map_err(|e| e.to_wire_message())?;
+            Ok(Some(verified))
+        } else if local_grant::strict_migration_enabled() {
+            let err = GrantAuthError::denied(
+                "waylode-ptyd",
+                "verifier_unconfigured",
+                current.as_ref().map(|g| g.grant_id.as_str()),
+                current.as_ref().map(|g| g.caller_id.as_str()),
+                "WAYLODE_LOCAL_GRANT_STRICT is enabled, but WAYLODE_LOCAL_GRANT_PUBKEY is not configured",
+            );
+            Err(err.to_wire_message())
+        } else {
+            Ok(current)
+        }
+    }
+
+    fn require_controller_grant(&self, conn: &Conn, op: &str) -> Result<(), String> {
+        let Some(grant) = self.require_active_grant(conn)? else {
+            return Ok(());
+        };
+        if !grant.allows_ptyd_controller() {
+            let err = GrantAuthError::denied(
+                "waylode-ptyd",
+                "grant_role_denied",
+                Some(&grant.grant_id),
+                Some(&grant.caller_id),
+                format!(
+                    "capability grant role {:?} does not permit controller operation '{op}'",
+                    grant.role
+                ),
+            );
+            return Err(err.to_wire_message());
+        }
+        Ok(())
+    }
+
+    fn require_resize_grant(&self, conn: &Conn) -> Result<(), String> {
+        let Some(grant) = self.require_active_grant(conn)? else {
+            return Ok(());
+        };
+        if !grant.allows_ptyd_resize() {
+            let err = GrantAuthError::denied(
+                "waylode-ptyd",
+                "grant_role_denied",
+                Some(&grant.grant_id),
+                Some(&grant.caller_id),
+                format!(
+                    "capability grant role {:?} does not permit PTY resize",
+                    grant.role
+                ),
+            );
+            return Err(err.to_wire_message());
+        }
+        Ok(())
+    }
+
+    fn control(&self, conn: &Conn, request: Request) -> Result<serde_json::Value, String> {
+        let role = conn.role();
+        self.require_active_grant(conn)?;
         match request {
             Request::Spawn { request } => {
+                if role == ClientRole::Observer {
+                    return Err("observer connections may not spawn terminal sessions".into());
+                }
+                self.require_controller_grant(conn, "spawn")?;
                 let session = request.session_id.clone();
                 // Refused before a receipt is written: a duplicate must not
                 // touch the live session's file.
@@ -490,8 +607,20 @@ impl Host {
                 cols,
                 self.sink(),
             )),
-            Request::Kill { session } => json(engine::kill_session(&self.engine, &session)?),
-            Request::StopAll => json(engine::shutdown_sessions(&self.engine)?),
+            Request::Kill { session } => {
+                if role == ClientRole::Observer {
+                    return Err("observer connections may not kill terminal sessions".into());
+                }
+                self.require_controller_grant(conn, "kill")?;
+                json(engine::kill_session(&self.engine, &session)?)
+            }
+            Request::StopAll => {
+                if role == ClientRole::Observer {
+                    return Err("observer connections may not stop terminal sessions".into());
+                }
+                self.require_controller_grant(conn, "stop_all")?;
+                json(engine::shutdown_sessions(&self.engine)?)
+            }
             Request::List => json(engine::list_sessions(&self.engine)?),
             Request::Context { session } => json(engine::session_context(&self.engine, &session)?),
             Request::Foreground { session } => json(crate::terminal::engine_foreground_fast(
@@ -518,6 +647,10 @@ impl Host {
                 json(engine::session_telemetry(&self.engine, &session))
             }
             Request::SetAgentMeta { session, meta } => {
+                if role == ClientRole::Observer {
+                    return Err("observer connections may not mutate agent metadata".into());
+                }
+                self.require_controller_grant(conn, "set_agent_meta")?;
                 self.engine.record_agent_meta_local(&session, meta);
                 json(())
             }
@@ -525,6 +658,10 @@ impl Host {
             Request::Wakeups { session } => json(engine::reader_wakeups(&self.engine, &session)),
             Request::Size { session } => json(engine::pty_size(&self.engine, &session)?),
             Request::Hold { session } => {
+                if role == ClientRole::Observer {
+                    return Err("observer connections may not hold a PTY master".into());
+                }
+                self.require_controller_grant(conn, "hold")?;
                 let hold = engine::hold_master(&self.engine, &session)?;
                 if let Some(earlier) = self
                     .holds
@@ -548,6 +685,9 @@ impl Host {
                 json(())
             }
             Request::Hello { .. }
+            | Request::HelloPeer { .. }
+            | Request::SetRole { .. }
+            | Request::RevokeGrant { .. }
             | Request::Retire
             | Request::Write { .. }
             | Request::Resize { .. }
@@ -563,14 +703,60 @@ impl Host {
     /// close waiting out its hangup grace never holds up typing.
     fn dispatch(self: &Arc<Self>, conn: &Arc<Conn>, id: u64, request: Request, payload: Vec<u8>) {
         match request {
-            Request::Hello { .. } | Request::Retire => conn.reply(
+            Request::Hello { .. } | Request::HelloPeer { .. } | Request::Retire => conn.reply(
                 id,
                 Err("this connection has already introduced itself".into()),
             ),
+            Request::RevokeGrant {
+                grant_id,
+                expires_at,
+            } => {
+                if let Err(err) = self.require_controller_grant(conn, "revoke_grant") {
+                    return conn.reply(id, Err(err));
+                }
+                if let Some(verifier) = &self.grant_verifier {
+                    verifier.revoke(&grant_id, expires_at);
+                }
+                conn.reply(id, json(true));
+            }
+            Request::SetRole { role, grant } => {
+                let effective = match grant.as_ref() {
+                    Some(g) => Some(g.clone()),
+                    None => conn.grant(),
+                };
+                if let Some(verified) = match self.verify_incoming_grant(effective.as_ref()) {
+                    Ok(v) => v,
+                    Err(err) => return conn.reply(id, Err(err)),
+                } {
+                    if role == ClientRole::Controller && !verified.allows_ptyd_resize() {
+                        let err = GrantAuthError::denied(
+                            "waylode-ptyd",
+                            "grant_role_denied",
+                            Some(&verified.grant_id),
+                            Some(&verified.caller_id),
+                            format!(
+                                "capability grant role {:?} cannot elevate to controller",
+                                verified.role
+                            ),
+                        );
+                        return conn.reply(id, Err(err.to_wire_message()));
+                    }
+                    conn.set_grant(Some(verified));
+                }
+                conn.set_role(role);
+                conn.reply(id, json(role));
+            }
             // Inline: a counter update under a short lock. Answered, so an
             // acknowledgement the window refuses is refused to the view, as
             // in-process.
             Request::Ack { session, bytes } => {
+                if let Err(err) = self.require_active_grant(conn) {
+                    return conn.reply(id, Err(err));
+                }
+                if conn.role() == ClientRole::Observer {
+                    conn.reply(id, Ok(serde_json::Value::Null));
+                    return;
+                }
                 conn.reply(
                     id,
                     engine::acknowledge_output(&self.engine, &session, bytes)
@@ -578,19 +764,51 @@ impl Host {
                 );
             }
             Request::Background { sessions } => {
-                engine::set_background_sessions(&self.engine, &sessions);
+                if let Err(err) = self.require_active_grant(conn) {
+                    return conn.reply(id, Err(err));
+                }
+                if conn.role() == ClientRole::Controller {
+                    engine::set_background_sessions(&self.engine, &sessions);
+                }
                 conn.reply(id, json(()));
             }
             Request::Limit { limit } => {
+                if conn.role() == ClientRole::Observer {
+                    return conn.reply(
+                        id,
+                        Err("observer connections may not change session limits".into()),
+                    );
+                }
+                if let Err(err) = self.require_controller_grant(conn, "limit") {
+                    return conn.reply(id, Err(err));
+                }
                 self.engine.set_session_limit(limit);
                 conn.reply(id, json(self.engine.session_limit()));
             }
             Request::Stall { ms } => {
+                if conn.role() == ClientRole::Observer {
+                    return conn.reply(
+                        id,
+                        Err("observer connections may not change stall timeouts".into()),
+                    );
+                }
+                if let Err(err) = self.require_controller_grant(conn, "stall") {
+                    return conn.reply(id, Err(err));
+                }
                 self.engine
                     .set_output_stall_timeout(Duration::from_millis(ms));
                 conn.reply(id, json(()));
             }
             Request::Write { session } => {
+                if conn.role() == ClientRole::Observer {
+                    return conn.reply(
+                        id,
+                        Err("observer connections are read-only and may not write to a PTY".into()),
+                    );
+                }
+                if let Err(err) = self.require_controller_grant(conn, "write") {
+                    return conn.reply(id, Err(err));
+                }
                 let lane = match self.engine.input_lane(&session) {
                     Ok(lane) => lane,
                     Err(error) => return conn.reply(id, Err(error)),
@@ -610,6 +828,15 @@ impl Host {
                 rows,
                 cols,
             } => {
+                if conn.role() == ClientRole::Observer {
+                    return conn.reply(
+                        id,
+                        Err("observer connections may not resize PTY dimensions".into()),
+                    );
+                }
+                if let Err(err) = self.require_resize_grant(conn) {
+                    return conn.reply(id, Err(err));
+                }
                 let lane = match self.engine.geometry_lane(&session) {
                     Ok(lane) => lane,
                     Err(error) => return conn.reply(id, Err(error)),
@@ -628,7 +855,7 @@ impl Host {
                 let operation = operation_label(&request);
                 let (host, reply_to) = (self.clone(), conn.clone());
                 let queued = self.engine.control.spawn(operation, move || {
-                    let result = host.control(request);
+                    let result = host.control(&reply_to, request);
                     let outcome = result.as_ref().map(|_| ()).map_err(Clone::clone);
                     reply_to.reply(id, result);
                     outcome
@@ -770,7 +997,36 @@ fn introduce(host: &Arc<Host>, conn: &Arc<Conn>, reader: &mut BufReader<UnixStre
         return false;
     };
     match request {
-        Request::Hello { protocol, build } => {
+        Request::Hello {
+            protocol,
+            build,
+            grant,
+        } => {
+            let verified_grant = match host.verify_incoming_grant(grant.as_ref()) {
+                Ok(g) => g,
+                Err(err) => {
+                    conn.reply(id, Err(err));
+                    return false;
+                }
+            };
+            if let Some(ref g) = verified_grant {
+                if !g.allows_ptyd_controller() {
+                    let err = GrantAuthError::denied(
+                        "waylode-ptyd",
+                        "grant_role_denied",
+                        Some(&g.grant_id),
+                        Some(&g.caller_id),
+                        format!(
+                            "capability grant role {:?} cannot connect as controller via Hello",
+                            g.role
+                        ),
+                    );
+                    conn.reply(id, Err(err.to_wire_message()));
+                    return false;
+                }
+            }
+            conn.set_role(ClientRole::Controller);
+            conn.set_grant(verified_grant);
             let mut state = host.link.wait_for_departing();
             if host.retire.load(Ordering::Acquire) {
                 drop(state);
@@ -800,6 +1056,70 @@ fn introduce(host: &Arc<Host>, conn: &Arc<Conn>, reader: &mut BufReader<UnixStre
             }
             if build != crate::updates::CURRENT_VERSION {
                 log::info!(target: "terminal_host", "app build {build} connected to host build {}", crate::updates::CURRENT_VERSION);
+            }
+            state.current = Some(conn.clone());
+            host.link.visits.fetch_add(1, Ordering::Release);
+            host.link.changed.notify_all();
+            drop(state);
+            true
+        }
+        Request::HelloPeer {
+            protocol,
+            build,
+            role,
+            grant,
+        } => {
+            let verified_grant = match host.verify_incoming_grant(grant.as_ref()) {
+                Ok(g) => g,
+                Err(err) => {
+                    conn.reply(id, Err(err));
+                    return false;
+                }
+            };
+            if let Some(ref g) = verified_grant {
+                if role == ClientRole::Controller && !g.allows_ptyd_controller() {
+                    let err = GrantAuthError::denied(
+                        "waylode-ptyd",
+                        "grant_role_denied",
+                        Some(&g.grant_id),
+                        Some(&g.caller_id),
+                        format!(
+                            "capability grant role {:?} cannot connect as controller via HelloPeer",
+                            g.role
+                        ),
+                    );
+                    conn.reply(id, Err(err.to_wire_message()));
+                    return false;
+                }
+            }
+            conn.set_role(role);
+            conn.set_grant(verified_grant);
+            let mut state = host.link.wait_for_departing();
+            if host.retire.load(Ordering::Acquire) {
+                drop(state);
+                conn.reply(id, Err(RETIRING.into()));
+                return false;
+            }
+            if state.disconnecting || state.current.is_some() {
+                drop(state);
+                conn.reply(
+                    id,
+                    Err("Another Waylode window is connected to this terminal host.".into()),
+                );
+                return false;
+            }
+            conn.reply(
+                id,
+                json(Hello {
+                    protocol: PROTOCOL,
+                    build: crate::updates::CURRENT_VERSION.to_owned(),
+                    pid: std::process::id(),
+                    sessions: host.session_count(),
+                }),
+            );
+            if protocol != PROTOCOL {
+                log::warn!(target: "terminal_host", "a peer speaking protocol {protocol} (build {build}) was turned away; this host speaks {PROTOCOL}");
+                return false;
             }
             state.current = Some(conn.clone());
             host.link.visits.fetch_add(1, Ordering::Release);
@@ -854,15 +1174,36 @@ fn prepare(stream: &UnixStream) -> std::io::Result<()> {
 /// Runs the host until it is idle long enough, retired, or signalled. Returns
 /// the process exit code.
 pub fn serve(config: ServeConfig) -> i32 {
-    serve_with(config, Engine::default(), true)
+    serve_with(config, Engine::default(), true, None)
+}
+
+/// Runs the host with an optional Ed25519 local capability grant verifier.
+pub fn serve_with_verifier(
+    config: ServeConfig,
+    grant_verifier: Option<Arc<LocalGrantVerifier>>,
+) -> i32 {
+    serve_with(config, Engine::default(), true, grant_verifier)
+}
+
+/// Runs the host in-process for integration tests without installing global signal hooks.
+pub fn serve_for_integration_test(
+    config: ServeConfig,
+    grant_verifier: Option<Arc<LocalGrantVerifier>>,
+) -> i32 {
+    serve_with(config, Engine::default(), false, grant_verifier)
 }
 
 #[cfg(test)]
 pub(in crate::terminal) fn serve_for_unit_test(config: ServeConfig, engine: Engine) -> i32 {
-    serve_with(config, engine, false)
+    serve_with(config, engine, false, None)
 }
 
-fn serve_with(config: ServeConfig, engine: Engine, install_shutdown_hook: bool) -> i32 {
+fn serve_with(
+    config: ServeConfig,
+    engine: Engine,
+    install_shutdown_hook: bool,
+    grant_verifier: Option<Arc<LocalGrantVerifier>>,
+) -> i32 {
     if let Err(error) = crate::local_socket::private_dir(&config.dir) {
         eprintln!("waylode-ptyd: {error}");
         return exit_code::FAILED;
@@ -929,6 +1270,7 @@ fn serve_with(config: ServeConfig, engine: Engine, install_shutdown_hook: bool) 
         retire: AtomicBool::new(false),
         wake,
         signalled: Arc::new(AtomicBool::new(false)),
+        grant_verifier,
     });
     if install_shutdown_hook {
         let host = host.clone();
@@ -1184,6 +1526,7 @@ mod tests {
                 request: Request::Hello {
                     protocol: super::PROTOCOL,
                     build: crate::updates::CURRENT_VERSION.to_owned(),
+                    grant: None,
                 },
             };
             write_frame(&mut stream, &hello, &[]).unwrap();
@@ -1399,6 +1742,7 @@ mod tests {
             request: Request::Hello {
                 protocol: super::PROTOCOL,
                 build: crate::updates::CURRENT_VERSION.to_owned(),
+                grant: None,
             },
         };
         // A host that has already gone is the failure the callers assert on.
