@@ -198,7 +198,7 @@ describe("SettingsModal layout options", () => {
   const body = open();
 
   it("offers the chrome the main window can drop", () => {
-    const layout = panel(body, "layout");
+    const layout = panel(body, "workspace");
     expect(layout).toContain('aria-label="Status bar detail"');
     expect(layout).toContain('aria-label="Diagnostics button visibility"');
     // Header button labels: Automatic follows the header's width, Icons only
@@ -218,14 +218,14 @@ describe("SettingsModal layout options", () => {
   it("says a hidden status bar still comes back for anything that needs attention", () => {
     // The setting would otherwise read as "never show me this again", which
     // is not what it does — and must not be what a user believes it does.
-    const layout = panel(body, "layout");
+    const layout = panel(body, "workspace");
     expect(layout).toContain("parked merge or rebase");
     expect(layout).toContain("unresolved");
     expect(layout).toContain("watcher");
   });
 
   it("offers every status-bar and diagnostics choice, with the defaults selected", () => {
-    const layout = panel(body, "layout");
+    const layout = panel(body, "workspace");
     for (const label of ["Full", "Compact", "Hidden", "Always", "When recorded", "Automatic", "Icons only"]) {
       expect(layout, `missing option ${label}`).toContain(`>${label}`);
     }
@@ -246,7 +246,7 @@ describe("SettingsModal view visibility", () => {
   const body = open();
 
   it("offers a checkbox for every registered view", () => {
-    const views = panel(body, "views");
+    const views = panel(body, "workspace");
     for (const tab of VIEW_TABS) {
       const label = viewNavItemFor(tab)?.label;
       expect(label, `no nav item for ${tab}`).toBeTruthy();
@@ -259,7 +259,7 @@ describe("SettingsModal view visibility", () => {
   });
 
   it("states that hiding a view is cosmetic, not a loss of access", () => {
-    const views = panel(body, "views");
+    const views = panel(body, "workspace");
     expect(views).toContain("command palette");
     expect(views).toContain("View menu");
     expect(views).toContain("Work reappears");
@@ -922,5 +922,54 @@ describe("SettingsModal group pills and rail tooltips", () => {
     expect(fn).toContain("panelEl.contains(card)");
     const manvi = source.slice(source.indexOf("async function revealManviFocus"), source.indexOf("function groupTarget"));
     expect(manvi).toContain("revealCard(card)");
+  });
+});
+
+describe("SettingsModal domain rail groups, re-homed utilities, and Essential filter", () => {
+  it("renders 4 non-interactive domain headers in the left rail", () => {
+    const body = open();
+    for (const [id, label] of [
+      ["interface", "Interface"],
+      ["workspace_tools", "Git & Terminal"],
+      ["agents", "Agents & AI"],
+      ["system", "System"],
+    ] as const) {
+      expect(body, id).toContain(`data-rail-group="${id}"`);
+      expect(body, label).toContain(asRendered(label));
+    }
+  });
+
+  it("renders config-portability under Profiles & Sync and migration/support rows under System & Updates", () => {
+    const body = open();
+    const profiles = panel(body, "profiles");
+    expect(profiles).toContain('data-setting="config-portability"');
+    const updates = panel(body, "updates");
+    expect(updates).toContain('data-setting="workspace-importer"');
+    expect(updates).toContain('data-setting="diagnostics-bundle"');
+    expect(updates).toContain('data-setting="crash-reports"');
+  });
+
+  it("renders an Essential | All scope toggle defaulting to Essential and hiding advanced rows", () => {
+    resetHostPlatformForTests({
+      os: "macos",
+      dock_hiding: true,
+      browser_sessions: true,
+      native_material: true,
+      liquid_glass: false,
+      high_refresh: false,
+    });
+    const body = open();
+    expect(body).toContain('aria-label="Settings scope"');
+    expect(body).toContain(">Essential");
+    expect(body).toContain(">All");
+    const advancedIds = SETTINGS_CATALOG.filter((entry) => entry.tier === "advanced").map((e) => e.id);
+    expect(advancedIds).toHaveLength(26);
+    for (const id of advancedIds) {
+      const start = body.indexOf(`data-setting="${id}"`);
+      expect(start, `no row for ${id}`).toBeGreaterThan(-1);
+      const tag = body.slice(body.lastIndexOf("<", start), body.indexOf(">", start) + 1);
+      expect(/\shidden(\s|=|>|$)/.test(tag), `advanced row ${id} should be hidden in Essential mode`).toBe(true);
+    }
+    resetHostPlatformForTests();
   });
 });

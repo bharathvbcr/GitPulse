@@ -238,12 +238,12 @@ describe("search on a host missing a capability", () => {
       }),
     );
     expect(result.settings).toContain("hide-dock");
-    expect(result.sections).toContain("layout");
+    expect(result.sections).toContain("workspace");
   });
 
   it("keeps a whole-section match free of unsupported controls", () => {
-    // "layout" matches the section by name, which keeps all of its controls —
-    // that shortcut must still not resurrect a gated one.
+    // "layout" matches the Workspace section summary, which keeps all of its
+    // controls — that shortcut must still not resurrect a gated one.
     const result = matchSettings("layout", WITHOUT_DOCK);
     expect(result.settings).not.toContain("hide-dock");
   });
@@ -252,5 +252,27 @@ describe("search on a host missing a capability", () => {
     expect(matchSettings("dock accessory").settings).toContain("hide-dock");
     expect(matchSettings("logo mark").settings).toContain("appearance.logoStyle");
     expect(matchSettings("cobalt lodestar oxblood gilded").settings).toContain("appearance.logoPalette");
+  });
+});
+
+describe("re-homed utilities and advanced tiers", () => {
+  it("places config-portability under profiles and migration/diagnostics/crash controls under updates", () => {
+    const sectionOf = new Map(SETTINGS_CATALOG.map((entry) => [entry.id, entry.section]));
+    expect(sectionOf.get("config-portability")).toBe("profiles");
+    expect(sectionOf.get("workspace-importer")).toBe("updates");
+    expect(sectionOf.get("diagnostics-bundle")).toBe("updates");
+    expect(sectionOf.get("crash-reports")).toBe("updates");
+  });
+
+  it("marks the 11 host-load governor rows and 15 granular Keep Awake rows as advanced while keeping them searchable", () => {
+    const advanced = SETTINGS_CATALOG.filter((entry) => entry.tier === "advanced");
+    const advancedHostLoad = advanced.filter((entry) => entry.section === "agents");
+    const advancedAwake = advanced.filter((entry) => entry.section === "awake");
+    expect(advancedHostLoad).toHaveLength(11);
+    expect(advancedAwake).toHaveLength(15);
+    expect(advanced).toHaveLength(26);
+    // Search still finds advanced rows immediately.
+    expect(matchSettings("swap used").settings).toContain("host-load-swap");
+    expect(matchSettings("iphone hotspot").settings).toContain("awake-hotspot");
   });
 });

@@ -57,37 +57,42 @@ export const SETTINGS_GROUPS: readonly SettingsGroup[] = [
   { section: "appearance", label: "Interface", settings: ["timestamps", "branch-rows", "coach-marks", "walkthrough-replay"] },
 
   {
-    section: "layout",
-    label: "Background and startup",
-    settings: ["status-icon", "hide-dock", "status-icon-counts", "launch-at-login"],
+    section: "workspace",
+    label: "Frame",
+    settings: [
+      "status-icon",
+      "hide-dock",
+      "status-icon-counts",
+      "launch-at-login",
+      "header-labels",
+      "diagnostics-button",
+      "status-bar",
+      "language-bar",
+      "harness-badges",
+      "repo-tabs",
+      "stack-worktree-tabs",
+      "collapse-inactive-group-tabs",
+      "collapse-inactive-include-shells",
+      "workspace-chrome",
+    ],
   },
-  { section: "layout", label: "Header", settings: ["header-labels", "diagnostics-button"] },
-  { section: "layout", label: "Status bar", settings: ["status-bar", "language-bar", "harness-badges"] },
+  { section: "workspace", label: "Views", settings: ["view-visibility", "view-sections"] },
   {
-    section: "layout",
-    label: "Repository tabs",
-    settings: ["repo-tabs", "stack-worktree-tabs", "collapse-inactive-group-tabs", "collapse-inactive-include-shells"],
+    section: "workspace",
+    label: "Features",
+    settings: [
+      "features-views",
+      "features-sections",
+      "features-surfaces",
+      "features-hide",
+      "features-background",
+    ],
   },
-  { section: "layout", label: "Workspace frame & widgets", settings: ["workspace-chrome"] },
-
-  { section: "views", label: "Views in the header", settings: ["view-visibility"] },
-  { section: "views", label: "Order, sections & surfaces", settings: ["view-sections"] },
-
-  { section: "features", label: "Views", settings: ["features-views"] },
-  { section: "features", label: "Sections", settings: ["features-sections"] },
-  { section: "features", label: "Surfaces", settings: ["features-surfaces"] },
-  { section: "features", label: "Interface elements", settings: ["features-hide"] },
-  { section: "features", label: "Background work", settings: ["features-background"] },
 
   { section: "mods", label: "Installed mods & Safe Mode", settings: ["mods-manager"] },
   { section: "terminal", label: "Dock & new tab", settings: ["terminal-dock"] },
   { section: "terminal", label: "Font & scrollback", settings: ["terminal-type"] },
   { section: "terminal", label: "Input & rendering", settings: ["terminal-input"] },
-  { section: "profiles", label: "Workspace presets", settings: ["profiles-presets"] },
-  { section: "profiles", label: "Export & import", settings: ["profiles-portable"] },
-
-  { section: "keybindings", label: "Keybindings", settings: ["keybindings-editor"] },
-  { section: "keybindings", label: "Export & import", settings: ["config-portability"] },
 
   { section: "graph", label: "Graph", settings: ["graph-width", "ref-scope"] },
   { section: "graph", label: "Authors", settings: ["graph-avatars", "github-avatars"] },
@@ -96,6 +101,11 @@ export const SETTINGS_GROUPS: readonly SettingsGroup[] = [
   { section: "diff", label: "Code display", settings: ["tab-width", "preferred-editor"] },
 
   { section: "analysis", label: "When a repository opens", settings: ["auto-github-alerts", "auto-coverage"] },
+
+  { section: "hygiene", label: "Hygiene defaults", settings: ["hygiene-defaults"] },
+  { section: "hygiene", label: "Global build cleaner", settings: ["global-cleaner"] },
+
+  { section: "keybindings", label: "Keybindings", settings: ["keybindings-editor"] },
 
   { section: "agents", label: "Agent defaults", settings: ["agent-defaults", "agent-isolation"] },
   {
@@ -106,7 +116,6 @@ export const SETTINGS_GROUPS: readonly SettingsGroup[] = [
   { section: "agents", label: "Notifications", settings: ["session-alerts", "bell-asks"] },
   { section: "agents", label: "Settings files and models", settings: ["agent-setting-sources", "agent-models"] },
   { section: "agents", label: "Custom launchers", settings: ["custom-launchers"] },
-  { section: "agents", label: "Import and support", settings: ["workspace-importer", "diagnostics-bundle", "crash-reports"] },
   { section: "agents", label: "Manvi", settings: ["manvi-policy", "local-model-servers", "manvi-steward"] },
   { section: "agents", label: "On-device models", settings: ["apple-intelligence", "lappi"] },
   {
@@ -129,13 +138,13 @@ export const SETTINGS_GROUPS: readonly SettingsGroup[] = [
   { section: "agents", label: "Trust and plugins", settings: ["trusted-folders", "mcp-plugin"] },
   { section: "agents", label: "DevMap and Manvi", settings: ["external-tools"] },
 
+  { section: "profiles", label: "Workspace presets", settings: ["profiles-presets"] },
+  { section: "profiles", label: "Export & import", settings: ["profiles-portable", "config-portability"] },
+
   { section: "permissions", label: "Install & signing", settings: ["permissions-environment"] },
   { section: "permissions", label: "System permissions", settings: ["permissions-macos"] },
   { section: "permissions", label: "Trusted repositories", settings: ["permissions-repo-trust"] },
   { section: "permissions", label: "Never requested", settings: ["permissions-privacy-label"] },
-
-  { section: "hygiene", label: "Hygiene defaults", settings: ["hygiene-defaults"] },
-  { section: "hygiene", label: "Global build cleaner", settings: ["global-cleaner"] },
 
   { section: "awake", label: "Session status", settings: ["awake-session-control"] },
   { section: "awake", label: "Lid-closed setup", settings: ["awake-setup"] },
@@ -162,6 +171,8 @@ export const SETTINGS_GROUPS: readonly SettingsGroup[] = [
   { section: "awake", label: "iPhone Hotspot", settings: ["awake-hotspot"] },
 
   { section: "updates", label: "Releases", settings: ["update-check", "update-betas", "update-now"] },
+  { section: "updates", label: "Import & migration", settings: ["workspace-importer"] },
+  { section: "updates", label: "Diagnostics & support", settings: ["diagnostics-bundle", "crash-reports"] },
 ];
 
 /** One group as the reader can see it right now: only the settings still on screen. */

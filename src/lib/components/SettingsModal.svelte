@@ -22,7 +22,6 @@
     Palette,
     PanelsTopLeft,
     Eye,
-    ToggleRight,
     GitBranch,
     FileCode,
     FlaskConical,
@@ -70,11 +69,13 @@
   import { repoStore } from "../stores/repoStore";
   import { productTour } from "../tools/productTour";
   import {
+    SETTINGS_RAIL_GROUPS,
     SETTINGS_SECTIONS,
-    isSettingsSectionId,
+    resolveSettingsSectionId,
     type SettingsSectionId,
   } from "../ui/settingsSections";
   import {
+    ADVANCED_SETTING_IDS,
     matchSettings,
     unsupportedSettingIds,
     SECTION_RESET_FIELDS,
@@ -200,19 +201,21 @@
   $effect(() => {
     const onOpenSettings = (event: Event) => {
       const section = (event as CustomEvent<{ section?: unknown }>).detail?.section;
-      if (!isSettingsSectionId(section)) return;
+      const resolved = resolveSettingsSectionId(section);
+      if (!resolved) return;
       query = "";
-      activeSection = section;
+      activeSection = resolved;
     };
     window.addEventListener("waylode:open-settings", onOpenSettings);
     return () => window.removeEventListener("waylode:open-settings", onOpenSettings);
   });
 
   $effect(() => {
-    if (isOpen && requestedSection && isSettingsSectionId(requestedSection)) {
+    const resolved = resolveSettingsSectionId(requestedSection);
+    if (isOpen && resolved) {
       untrack(() => {
         query = "";
-        activeSection = requestedSection;
+        activeSection = resolved;
       });
     }
   });
@@ -273,7 +276,26 @@
   // Thirty-odd controls across eight categories is past the point where
   // grouping alone finds one: knowing that "wrap" lives under Diff & code
   // means already knowing the taxonomy. The catalog answers that instead.
+  type SettingsTierFilter = "essential" | "all";
+  const TIER_FILTER_OPTIONS: readonly {
+    value: SettingsTierFilter;
+    label: string;
+    title: string;
+  }[] = [
+    {
+      value: "essential",
+      label: "Essential",
+      title: "Show core settings (search still finds advanced controls)",
+    },
+    {
+      value: "all",
+      label: "All",
+      title: "Show all settings including advanced host-load and Keep Awake rules",
+    },
+  ];
+
   let query = $state("");
+  let tierFilter = $state<SettingsTierFilter>("essential");
   let modifiedOnly = $state(false);
   let peekPreview = $state(false);
   let railEl = $state<HTMLElement>();
@@ -365,15 +387,24 @@
         (!modifiedOnly || isSectionModified(entry.id, $interfaceStore)),
     ),
   );
+  const railGroups = $derived(
+    SETTINGS_RAIL_GROUPS.map((group) => ({
+      ...group,
+      sections: railSections.filter((entry) => entry.railGroup === group.id),
+    })).filter((group) => group.sections.length > 0),
+  );
   const noMatches = $derived(!filter.all && railSections.length === 0);
 
   /** Whether one control survives the filter; `data-setting` ids match the catalog. */
-  // One gate for both reasons a control is not on screen: the reader filtered it
-  // out, or this host cannot support it. Unsupported rows stay in the DOM as
-  // `hidden`, exactly as filtered rows do, so the row and its catalog entry
-  // remain paired.
-  const shown = (id: string): boolean =>
-    !unsupported.has(id) && (filter.all || matchedSettings.has(id));
+  // One gate for all reasons a control is not on screen: the reader filtered it
+  // out, Essential mode hides an advanced control while no search is active, or
+  // this host cannot support it. Hidden rows stay in the DOM as `hidden` so
+  // every row and its catalog entry remain paired.
+  const shown = (id: string): boolean => {
+    if (unsupported.has(id)) return false;
+    if (!filter.all) return matchedSettings.has(id);
+    return tierFilter === "all" || !ADVANCED_SETTING_IDS.has(id);
+  };
 
   /**
    * Whether a group card has any row left to show. A card is a wrapper, not a
@@ -797,9 +828,7 @@
 
   const SECTION_ICONS: Record<SettingsSectionId, typeof Settings> = {
     appearance: Palette,
-    layout: PanelsTopLeft,
-    views: Eye,
-    features: ToggleRight,
+    workspace: PanelsTopLeft,
     mods: Puzzle,
     terminal: SquareTerminal,
     profiles: Sliders,
@@ -1003,6 +1032,13 @@
               </button>
             {/if}
           </div>
+          <SettingSegment
+            ariaLabel="Settings scope"
+            options={TIER_FILTER_OPTIONS}
+            value={tierFilter}
+            onselect={(next) => (tierFilter = next)}
+            size="sm"
+          />
           <button
             type="button"
             class="gp-btn {modifiedOnly ? 'border-accent text-accent' : ''}"
@@ -1045,30 +1081,39 @@
           aria-orientation="vertical"
           class="w-52 shrink-0 overflow-y-auto bg-surfaceHover/30 px-3 py-3 flex flex-col gap-0.5"
         >
-          {#each railSections as entry (entry.id)}
-            {@const Icon = SECTION_ICONS[entry.id]}
-            {@const active = activeSection === entry.id}
-            {@const modified = isSectionModified(entry.id, $interfaceStore)}
-            <button
-              type="button"
-              role="tab"
-              id="settings-tab-{entry.id}"
-              aria-selected={active}
-              aria-controls="settings-panel-{entry.id}"
-              tabindex={active ? 0 : -1}
-              onclick={() => (activeSection = entry.id)}
-              onkeydown={onRailKeydown}
-              title={sectionTooltip(entry.label, groupsBySection.get(entry.id) ?? [])}
-              class="w-full flex items-center gap-2.5 rounded-lg px-3 py-2 text-left text-xs transition-colors {active
-                ? 'bg-surface text-accent font-semibold shadow-xs'
-                : 'text-textMuted hover:text-textPrimary hover:bg-surface/60'}"
+          {#each railGroups as group, groupIndex (group.id)}
+            <div
+              role="presentation"
+              data-rail-group={group.id}
+              class="gp-label px-2.5 select-none {groupIndex === 0 ? 'pt-0.5 pb-1' : 'pt-3 pb-1'}"
             >
-              <Icon size={14} class="shrink-0" />
-              <span class="truncate flex-1">{entry.label}</span>
-              {#if modified}
-                <span class="w-1.5 h-1.5 rounded-full bg-accent shrink-0" title="Modified from default"></span>
-              {/if}
-            </button>
+              {group.label}
+            </div>
+            {#each group.sections as entry (entry.id)}
+              {@const Icon = SECTION_ICONS[entry.id]}
+              {@const active = activeSection === entry.id}
+              {@const modified = isSectionModified(entry.id, $interfaceStore)}
+              <button
+                type="button"
+                role="tab"
+                id="settings-tab-{entry.id}"
+                aria-selected={active}
+                aria-controls="settings-panel-{entry.id}"
+                tabindex={active ? 0 : -1}
+                onclick={() => (activeSection = entry.id)}
+                onkeydown={onRailKeydown}
+                title={sectionTooltip(entry.label, groupsBySection.get(entry.id) ?? [])}
+                class="w-full flex items-center gap-2.5 rounded-lg px-3 py-2 text-left text-xs transition-colors {active
+                  ? 'bg-surface text-accent font-semibold shadow-xs'
+                  : 'text-textMuted hover:text-textPrimary hover:bg-surface/60'}"
+              >
+                <Icon size={14} class="shrink-0" />
+                <span class="truncate flex-1">{entry.label}</span>
+                {#if modified}
+                  <span class="w-1.5 h-1.5 rounded-full bg-accent shrink-0" title="Modified from default"></span>
+                {/if}
+              </button>
+            {/each}
           {/each}
           {#if noMatches}
             <p class="px-3 py-2 text-micro text-textMuted">
@@ -1146,7 +1191,7 @@
                   onResetTips={resetTips}
                   onReplayTour={replayWalkthrough}
                 />
-              {:else if entry.id === "layout"}
+              {:else if entry.id === "workspace"}
                 <div class="flex flex-col gap-4">
                   <section
                     class="gp-card p-4 flex flex-col gap-1"
@@ -1374,9 +1419,6 @@
                       </div>
                     </div>
                   </section>
-                </div>
-              {:else if entry.id === "views"}
-                <div class="flex flex-col gap-4">
                 <div class="gp-card p-4 flex flex-col gap-4" data-setting="view-visibility" hidden={!shown("view-visibility")}>
                   <p class="text-textMuted text-micro leading-relaxed">
                     Unchecking a view removes it from the header only. It stays reachable from
@@ -1471,9 +1513,6 @@
                     </div>
                   </div>
                 </div>
-                </div>
-              {:else if entry.id === "features"}
-                <div class="flex flex-col gap-4">
                   <div class="gp-card p-4 flex flex-col gap-4" data-setting="features-views" hidden={!shown("features-views")}>
                     <FeatureSettings group="views" />
                   </div>
@@ -1528,6 +1567,11 @@
                       <LazyMount load={loadProfilesSection} name="Profiles & sync" props={{ part: "portable" }} />
                     {/if}
                   </div>
+                  <section class="gp-card p-4 flex flex-col gap-3" hidden={!any(["config-portability"])}>
+                    <div data-setting="config-portability" hidden={!shown("config-portability")}>
+                      <KeybindingsSettings mode="portability" />
+                    </div>
+                  </section>
                 </div>
               {:else if entry.id === "graph"}
                 <div class="flex flex-col gap-4">
@@ -1723,11 +1767,6 @@
                       <KeybindingsSettings mode="editor" />
                     </div>
                   </section>
-                  <section class="gp-card p-4 flex flex-col gap-3" hidden={!any(["config-portability"])}>
-                    <div data-setting="config-portability" hidden={!shown("config-portability")}>
-                      <KeybindingsSettings mode="portability" />
-                    </div>
-                  </section>
                 </div>
               {:else if entry.id === "agents"}
                 <div class="flex flex-col gap-4">
@@ -1809,37 +1848,6 @@
                 <section class="gp-card p-4 flex flex-col gap-3" hidden={!any(["custom-launchers"])}>
                   <div data-setting="custom-launchers" hidden={!shown("custom-launchers")}>
                     <CustomLaunchersEditor active={isOpen && activeSection === "agents"} />
-                  </div>
-                </section>
-                <section class="gp-card p-4 flex flex-col gap-3" hidden={!any(["workspace-importer", "diagnostics-bundle", "crash-reports"])}>
-                  <div data-setting="workspace-importer" hidden={!shown("workspace-importer")} class="flex items-center justify-between gap-3 flex-wrap">
-                    <div>
-                      <h4 class="gp-label">Workspace &amp; MCP Importer</h4>
-                      <p class="text-micro text-textMuted">
-                        Preview and import repositories and MCP servers from Cursor, VS Code, GitKraken, Claude Code, or Codex.
-                      </p>
-                    </div>
-                    <button
-                      type="button"
-                      class="gp-btn"
-                      data-size="sm"
-                      onclick={() => (workspaceImporterOpen = true)}
-                      data-testid="open-workspace-importer-btn"
-                    >
-                      Import from Cursor / VS Code / GitKraken…
-                    </button>
-                  </div>
-                  <div data-setting="diagnostics-bundle" hidden={!shown("diagnostics-bundle")}>
-                    <DiagnosticsBundleCard />
-                  </div>
-                  <div data-setting="crash-reports" hidden={!shown("crash-reports")}>
-                    <SettingToggle
-                      label="Offer to report crashes"
-                      description="On by default. After a crash, the next launch shows what Waylode recorded, for you to edit. Nothing is sent unless you press a send button."
-                      ariaLabel="Offer to report crashes after Waylode quits unexpectedly"
-                      checked={$interfaceStore.offerCrashReports}
-                      onchange={(next) => interfaceStore.setOfferCrashReports(next)}
-                    />
                   </div>
                 </section>
                 <div data-setting="manvi-policy" hidden={!shown("manvi-policy")}>
@@ -2144,6 +2152,7 @@
                   active={isOpen && activeSection === "awake"}
                 />
               {:else if entry.id === "updates"}
+                <div class="flex flex-col gap-4">
                 <section
                   class="gp-card p-4 flex flex-col gap-2"
                   hidden={!any(["update-check", "update-betas", "update-now"])}
@@ -2284,6 +2293,39 @@
                     </div>
                   {/if}
                 </section>
+                <section class="gp-card p-4 flex flex-col gap-3" hidden={!any(["workspace-importer", "diagnostics-bundle", "crash-reports"])}>
+                  <h3 class="gp-label">Import &amp; support</h3>
+                  <div data-setting="workspace-importer" hidden={!shown("workspace-importer")} class="flex items-center justify-between gap-3 flex-wrap">
+                    <div>
+                      <h4 class="gp-label">Workspace &amp; MCP Importer</h4>
+                      <p class="text-micro text-textMuted">
+                        Preview and import repositories and MCP servers from Cursor, VS Code, GitKraken, Claude Code, or Codex.
+                      </p>
+                    </div>
+                    <button
+                      type="button"
+                      class="gp-btn"
+                      data-size="sm"
+                      onclick={() => (workspaceImporterOpen = true)}
+                      data-testid="open-workspace-importer-btn"
+                    >
+                      Import from Cursor / VS Code / GitKraken…
+                    </button>
+                  </div>
+                  <div data-setting="diagnostics-bundle" hidden={!shown("diagnostics-bundle")}>
+                    <DiagnosticsBundleCard />
+                  </div>
+                  <div data-setting="crash-reports" hidden={!shown("crash-reports")}>
+                    <SettingToggle
+                      label="Offer to report crashes"
+                      description="On by default. After a crash, the next launch shows what Waylode recorded, for you to edit. Nothing is sent unless you press a send button."
+                      ariaLabel="Offer to report crashes after Waylode quits unexpectedly"
+                      checked={$interfaceStore.offerCrashReports}
+                      onchange={(next) => interfaceStore.setOfferCrashReports(next)}
+                    />
+                  </div>
+                </section>
+                </div>
               {/if}
             </div>
           {/each}
