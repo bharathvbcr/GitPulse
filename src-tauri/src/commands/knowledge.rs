@@ -227,7 +227,7 @@ reply() {
   printf '{"id":"%s","ok":true,"result":%s}\n' "$id" "$2"
 }
 IFS= read -r line || exit 1
-reply "$line" '{"protocol":1,"ops":["hello","policy.check.command","policy.check.file"],"posture":"host"}'
+reply "$line" '{"protocol":2,"ops":["hello","policy.check.command","policy.check.file"],"posture":"host"}'
 while IFS= read -r line; do
   printf '%s\n' "$line" >> "@REQUESTS@"
   case "$line" in
@@ -488,7 +488,7 @@ reply() {
   printf '{"id":"%s","ok":true,"result":%s}\n' "$id" "$2"
 }
 IFS= read -r line || exit 1
-reply "$line" '{"protocol":1,"ops":["hello","policy.check.command","policy.check.file"],"posture":"host"}'
+reply "$line" '{"protocol":2,"ops":["hello","policy.check.command","policy.check.file"],"posture":"host"}'
 while IFS= read -r line; do
   printf '%s\n' "$line" >> "@REQUESTS@"
   case "$line" in

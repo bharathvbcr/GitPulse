@@ -1,6 +1,6 @@
 {
   "$comment": "Generated from the Go types in manvi/serve by TestServeContractMatchesGoTypes; regenerate with MANVI_UPDATE_CONTRACT=1. Hosts mirror it and fail when they send a field or name an op this file does not declare. Additive-only within a protocol version.",
-  "protocol": 1,
+  "protocol": 2,
   "ops": {
     "always": [
       "capability.probe",
@@ -190,10 +190,6 @@
         "command": {
           "type": "string",
           "required": true
-        },
-        "enforce_allowlist": {
-          "type": "boolean",
-          "required": false
         },
         "root": {
           "type": "string",
@@ -613,6 +609,32 @@
           "items": {
             "type": "string",
             "required": false
+          }
+        },
+        "policy": {
+          "type": "object",
+          "required": true,
+          "fields": {
+            "allow_neighbors": {
+              "type": "boolean",
+              "required": true
+            },
+            "allow_same_dir": {
+              "type": "boolean",
+              "required": true
+            },
+            "hard_rules": {
+              "type": "boolean",
+              "required": true
+            },
+            "hard_rules_origin": {
+              "type": "string",
+              "required": true
+            },
+            "posture": {
+              "type": "string",
+              "required": true
+            }
           }
         },
         "posture": {
@@ -1477,6 +1499,32 @@
         }
       }
     },
+    "ServePolicy": {
+      "type": "object",
+      "required": false,
+      "fields": {
+        "allow_neighbors": {
+          "type": "boolean",
+          "required": true
+        },
+        "allow_same_dir": {
+          "type": "boolean",
+          "required": true
+        },
+        "hard_rules": {
+          "type": "boolean",
+          "required": true
+        },
+        "hard_rules_origin": {
+          "type": "string",
+          "required": true
+        },
+        "posture": {
+          "type": "string",
+          "required": true
+        }
+      }
+    },
     "ServeStatusResult": {
       "type": "object",
       "required": false,
@@ -1557,6 +1605,32 @@
         "owner_id": {
           "type": "string",
           "required": true
+        },
+        "policy": {
+          "type": "object",
+          "required": true,
+          "fields": {
+            "allow_neighbors": {
+              "type": "boolean",
+              "required": true
+            },
+            "allow_same_dir": {
+              "type": "boolean",
+              "required": true
+            },
+            "hard_rules": {
+              "type": "boolean",
+              "required": true
+            },
+            "hard_rules_origin": {
+              "type": "string",
+              "required": true
+            },
+            "posture": {
+              "type": "string",
+              "required": true
+            }
+          }
         },
         "process_id": {
           "type": "integer",

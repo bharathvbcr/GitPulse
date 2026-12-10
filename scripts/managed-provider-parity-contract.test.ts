@@ -100,7 +100,7 @@ function installedManagedProviders(): { providers: string[] } | { skipped: strin
   let line: string;
   try {
     line = execFileSync(binary, ["serve", "--workbench-db", profile], {
-      input: `${JSON.stringify({ id: "1", op: "hello", params: { protocol: 1, host: "gitpulse" } })}\n`,
+      input: `${JSON.stringify({ id: "1", op: "hello", params: { protocol: 2, host: "gitpulse" } })}\n`,
       encoding: "utf8",
       timeout: HANDSHAKE_TIMEOUT_MS,
       env: { ...process.env, MANVI_HARNESS_INIT_ENABLED: "false" },

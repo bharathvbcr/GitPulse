@@ -9,7 +9,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 /// Protocol major version this client was written against.
-pub const PROTOCOL_VERSION: i64 = 1;
+pub const PROTOCOL_VERSION: i64 = 2;
 
 pub const OP_HELLO: &str = "hello";
 pub const OP_POLICY_CHECK_FILE: &str = "policy.check.file";
@@ -57,6 +57,20 @@ impl std::fmt::Display for WireError {
     }
 }
 
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ServePolicy {
+    #[serde(default)]
+    pub posture: String,
+    #[serde(default)]
+    pub hard_rules: bool,
+    #[serde(default)]
+    pub hard_rules_origin: String,
+    #[serde(default)]
+    pub allow_neighbors: bool,
+    #[serde(default)]
+    pub allow_same_dir: bool,
+}
+
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct HelloResult {
     #[serde(default)]
@@ -65,6 +79,9 @@ pub struct HelloResult {
     pub ops: Vec<String>,
     #[serde(default)]
     pub posture: String,
+    /// Structured policy summary reported by protocol v2 servers.
+    #[serde(default)]
+    pub policy: Option<ServePolicy>,
     /// Coding agents the running harness has a *managed* adapter for.
     ///
     /// `None` means this build did not say — every Manvi that predates the
@@ -138,7 +155,7 @@ mod managed_adapter_tests {
 
     fn hello(managed: Option<&[&str]>) -> HelloResult {
         HelloResult {
-            protocol: 1,
+            protocol: PROTOCOL_VERSION,
             ops: vec!["work.runs.managed.prepare".into()],
             posture: "host".into(),
             managed_providers: managed
@@ -201,7 +218,7 @@ mod managed_adapter_tests {
         // `null` is silence, not "no adapters". A harness that sends it has
         // told us nothing, and Unknown is the only honest reading.
         let null: HelloResult = serde_json::from_str(
-            r#"{"protocol":1,"ops":[],"posture":"host","managed_providers":null}"#,
+            r#"{"protocol":2,"ops":[],"posture":"host","managed_providers":null}"#,
         )
         .unwrap();
         assert!(matches!(
@@ -214,10 +231,10 @@ mod managed_adapter_tests {
         // gate comes to pass on a payload nobody understood. Loud beats quiet:
         // the caller already treats a failed handshake as "not verified".
         for hostile in [
-            r#"{"protocol":1,"ops":[],"posture":"host","managed_providers":"codex"}"#,
-            r#"{"protocol":1,"ops":[],"posture":"host","managed_providers":[1,2]}"#,
-            r#"{"protocol":1,"ops":[],"posture":"host","managed_providers":{"codex":true}}"#,
-            r#"{"protocol":1,"ops":[],"posture":"host","managed_providers":[null]}"#,
+            r#"{"protocol":2,"ops":[],"posture":"host","managed_providers":"codex"}"#,
+            r#"{"protocol":2,"ops":[],"posture":"host","managed_providers":[1,2]}"#,
+            r#"{"protocol":2,"ops":[],"posture":"host","managed_providers":{"codex":true}}"#,
+            r#"{"protocol":2,"ops":[],"posture":"host","managed_providers":[null]}"#,
         ] {
             assert!(
                 serde_json::from_str::<HelloResult>(hostile).is_err(),
@@ -229,10 +246,26 @@ mod managed_adapter_tests {
         // does not break an older host. Only a *type* change on a field we do
         // read is a break, which is the case above.
         let newer: HelloResult = serde_json::from_str(
-            r#"{"protocol":1,"ops":[],"posture":"host","managed_providers":["codex"],"future":{"x":1}}"#,
+            r#"{"protocol":2,"ops":[],"posture":"host","managed_providers":["codex"],"future":{"x":1}}"#,
         )
         .unwrap();
         assert_eq!(newer.managed_adapter("codex"), ManagedAdapter::Present);
+
+        // Structured policy object deserializes cleanly on protocol v2.
+        let with_policy: HelloResult = serde_json::from_str(
+            r#"{"protocol":2,"ops":[],"posture":"host","policy":{"posture":"host","hard_rules":true,"hard_rules_origin":"default","allow_neighbors":true,"allow_same_dir":false}}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            with_policy.policy,
+            Some(ServePolicy {
+                posture: "host".into(),
+                hard_rules: true,
+                hard_rules_origin: "default".into(),
+                allow_neighbors: true,
+                allow_same_dir: false,
+            })
+        );
 
         // Adversarial-but-well-typed content stays data: no provider matches
         // by prefix, case, whitespace or substring, because a launch routed by
@@ -263,7 +296,7 @@ mod managed_adapter_tests {
         many.push("claude".into());
         many.extend(std::iter::repeat_n("codex".to_string(), 100));
         let hello = HelloResult {
-            protocol: 1,
+            protocol: PROTOCOL_VERSION,
             ops: vec![],
             posture: "host".into(),
             managed_providers: Some(many),
@@ -284,13 +317,13 @@ mod managed_adapter_tests {
     #[test]
     fn an_older_harnesss_handshake_decodes_as_unknown() {
         let old: HelloResult =
-            serde_json::from_str(r#"{"protocol":1,"ops":["hello"],"posture":"host"}"#).unwrap();
+            serde_json::from_str(r#"{"protocol":2,"ops":["hello"],"posture":"host"}"#).unwrap();
         assert!(matches!(
             old.managed_adapter("codex"),
             ManagedAdapter::Unknown { .. }
         ));
         let new: HelloResult = serde_json::from_str(
-            r#"{"protocol":1,"ops":["hello"],"posture":"host","managed_providers":["codex"]}"#,
+            r#"{"protocol":2,"ops":["hello"],"posture":"host","managed_providers":["codex"]}"#,
         )
         .unwrap();
         assert_eq!(new.managed_adapter("codex"), ManagedAdapter::Present);
