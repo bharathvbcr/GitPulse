@@ -482,6 +482,7 @@
     "allow-cmd-terminal-spawn",
     "allow-cmd-terminal-transcript",
     "allow-cmd-terminal-write",
+    "allow-cmd-terminal-write-reference",
     "allow-cmd-tool-capability-refresh",
     "allow-cmd-tool-config-get",
     "allow-cmd-tool-config-save",

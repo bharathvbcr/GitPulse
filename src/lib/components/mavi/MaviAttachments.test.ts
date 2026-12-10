@@ -127,6 +127,71 @@ describe("MaviAttachmentBar", () => {
     expect(html).not.toContain("Remove spec.md");
     expect(attachmentBarSource).toContain("onOpenFile?.(rel)");
   });
+
+  it("renders compact removable chip for element_context in composer and collapsible read-only details card in timeline", () => {
+    const elementContext = {
+      url: "http://localhost:5173/dashboard",
+      picks: [
+        {
+          url: "http://localhost:5173/dashboard",
+          selector: "button#deploy.cta",
+          tag: "button",
+          text: "Deploy now",
+          width: 120,
+          height: 36,
+        },
+      ],
+      note: "Align with header",
+    };
+
+    const composerHtml = render(MaviAttachmentBar, {
+      props: {
+        root: "/repo",
+        attachments: [
+          makeDraft({
+            id: "el-1",
+            path: null,
+            relativePath: null,
+            name: "button#deploy.cta",
+            kind: "element_context",
+            mimeType: "application/json",
+            sizeBytes: null,
+            elementContext,
+          }),
+        ],
+        onRemove: vi.fn(),
+      },
+    }).body;
+
+    expect(composerHtml).toContain("button#deploy.cta");
+    expect(composerHtml).toContain('aria-label="Remove button#deploy.cta"');
+    expect(composerHtml).not.toContain("<details");
+
+    const timelineHtml = render(MaviAttachmentBar, {
+      props: {
+        readonly: true,
+        root: "/repo",
+        attachments: [
+          makeInfo({
+            path: null,
+            name: "button#deploy.cta",
+            kind: "element_context",
+            mimeType: "application/json",
+            sizeBytes: null,
+            elementContext,
+          }),
+        ],
+      },
+    }).body;
+
+    expect(timelineHtml).toContain("<details");
+    expect(timelineHtml).toContain("mavi-el-card");
+    expect(timelineHtml).toContain("http://localhost:5173/dashboard");
+    expect(timelineHtml).toContain("button#deploy.cta");
+    expect(timelineHtml).toContain("Deploy now");
+    expect(timelineHtml).toContain("120×36");
+    expect(timelineHtml).not.toContain('aria-label="Remove button#deploy.cta"');
+  });
 });
 
 describe("MaviComposer attachments", () => {

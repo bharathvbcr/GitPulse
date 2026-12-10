@@ -65,7 +65,7 @@
   import {
     annotateSnapshotWithPicksBase64,
     buildEditManifest,
-    formatRichElementPrompt,
+    type ElementHandoffPayload,
     type PickerCaptureMode,
   } from "../browser/elementPicker";
   import BrowserElementPicker from "./BrowserElementPicker.svelte";
@@ -93,8 +93,8 @@
     onUrl?: (url: string) => void;
     /** Emits page loading and error transitions for tab/pane header status. */
     onPageState?: (state: { loading: boolean; error: string | null }) => void;
-    /** Attaches a captured viewport PNG (`@path`) to the active coding agent. */
-    onSendToAgent?: (reference: string) => void;
+    /** Routes inspected DOM elements or a viewport snapshot to the active Mavi thread or coding agent. */
+    onSendToAgent?: (payload: ElementHandoffPayload) => void;
   } = $props();
 
   const activeRepoPath = $derived(repoPath ?? $currentRepoPath ?? null);
@@ -473,7 +473,7 @@
     }
   }
 
-  /** Captures a native WKWebView PNG screenshot and attaches `@path` to the active agent. */
+  /** Captures a native WKWebView PNG screenshot and sends it as a typed handoff payload. */
   async function snapshotToAgent() {
     if (!opened || capturing || inspecting || !onSendToAgent) return;
     capturing = true;
@@ -481,8 +481,18 @@
     try {
       const targetRepo = requireRepoPath();
       const pngPath = await browserIpc.snapshot(tabId, targetRepo);
-      const formattedPath = /\s/.test(pngPath) ? `"${pngPath}"` : pngPath;
-      onSendToAgent(`@${formattedPath} `);
+      onSendToAgent({
+        picks: [],
+        captureMode: "annotated",
+        note: "",
+        includeStyles: false,
+        includeAncestors: false,
+        imagePath: pngPath,
+        imageBase64: null,
+        imageMimeType: "image/png",
+        imageSizeBytes: null,
+        previewDataUrl: null,
+      });
     } catch (cause) {
       if (!disposed) error = `Couldn't capture the snapshot: ${describeError(cause, "browser")}`;
     } finally {
@@ -645,6 +655,19 @@
     return fresh;
   }
 
+  function extractBase64FromDataUrl(dataUrl: string): string | null {
+    const comma = dataUrl.indexOf(",");
+    if (comma < 0) return null;
+    const raw = dataUrl.slice(comma + 1).trim();
+    return raw.length > 0 ? raw : null;
+  }
+
+  function decodedBase64Bytes(b64: string): number {
+    const trimmed = b64.trim();
+    const padding = trimmed.endsWith("==") ? 2 : trimmed.endsWith("=") ? 1 : 0;
+    return Math.max(0, Math.floor((trimmed.length * 3) / 4) - padding);
+  }
+
   async function confirmPickSend(payload: {
     picks: BrowserElementPick[];
     captureMode: PickerCaptureMode;
@@ -659,6 +682,8 @@
     error = null;
     try {
       let imagePath: string | null = null;
+      let imageBase64: string | null = null;
+      let previewDataUrl: string | null = null;
       let cropSaveError: string | null = null;
       if (captureMode !== "none") {
         imagePath = snapshot.path;
@@ -667,6 +692,8 @@
             ? await annotateSnapshotWithPicksBase64(snapshot.data_url, picks)
             : await cropSnapshotToElementBase64(snapshot.data_url, picks[0]);
         if (encoded) {
+          imageBase64 = encoded;
+          previewDataUrl = `data:image/png;base64,${encoded}`;
           try {
             const targetRepo = requireRepoPath();
             imagePath = await invoke<string>("cmd_terminal_save_clipboard_image", {
@@ -678,6 +705,9 @@
             imagePath = snapshot.path;
             cropSaveError = describeError(cause, "browser");
           }
+        } else {
+          imageBase64 = extractBase64FromDataUrl(snapshot.data_url);
+          previewDataUrl = snapshot.data_url;
         }
       }
       let editManifestPath: string | null = null;
@@ -693,13 +723,20 @@
           manifestSaveError = describeError(cause, "browser");
         }
       }
-      const prompt = formatRichElementPrompt(imagePath, picks, {
+      const handoff: ElementHandoffPayload = {
+        picks,
+        captureMode,
         note,
         includeStyles,
         includeAncestors: includeStyles,
+        imagePath,
+        imageBase64,
+        imageMimeType: captureMode !== "none" ? "image/png" : null,
+        imageSizeBytes: imageBase64 ? decodedBase64Bytes(imageBase64) : null,
+        previewDataUrl,
         editManifestPath,
         stagedEdits,
-      });
+      };
       if (!disposed) {
         cancelPickElement();
         if (manifestSaveError) {
@@ -707,7 +744,7 @@
         } else if (cropSaveError) {
           error = `Attached the full snapshot; couldn't save the element screenshot: ${cropSaveError}`;
         }
-        if (prompt) onSendToAgent(prompt);
+        onSendToAgent(handoff);
       }
     } catch (cause) {
       if (!disposed) {

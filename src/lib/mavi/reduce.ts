@@ -23,6 +23,8 @@ import type {
   MaviAttachmentInfo,
   MaviAttachmentKind,
   MaviContextTelemetry,
+  MaviElementContext,
+  MaviElementPickContext,
   MaviHunk,
   ThinkingItem,
   ThreadState,
@@ -655,6 +657,44 @@ function onSystem(state: ThreadState, line: Json, s: Scratch): void {
   }
 }
 
+function parseElementContext(raw: unknown): MaviElementContext | null {
+  const root = obj(raw);
+  if (!root) return null;
+  const picks: MaviElementPickContext[] = [];
+  for (const entry of arr(root.picks)) {
+    const p = obj(entry);
+    if (!p) continue;
+    const selector = str(p.selector)?.trim();
+    if (!selector) continue;
+    const width = num(p.width);
+    const height = num(p.height);
+    const ancestors = arr(p.ancestors).filter((a): a is string => typeof a === "string" && a.trim().length > 0);
+    const styles = arr(p.styles).filter((s): s is string => typeof s === "string" && s.trim().length > 0);
+    picks.push({
+      selector,
+      shortSelector: str(p.shortSelector) ?? null,
+      tag: str(p.tag) ?? "",
+      url: str(p.url) ?? null,
+      text: str(p.text) ?? null,
+      testId: str(p.testId) ?? null,
+      role: str(p.role) ?? null,
+      accessibleName: str(p.accessibleName) ?? null,
+      width: width !== null && width >= 0 ? Math.trunc(width) : null,
+      height: height !== null && height >= 0 ? Math.trunc(height) : null,
+      ...(p.inShadowDom === true ? { inShadowDom: true, shadowHost: str(p.shadowHost) ?? null } : {}),
+      ...(p.inIframe === true ? { inIframe: true, frameUrl: str(p.frameUrl) ?? null } : {}),
+      ...(ancestors.length > 0 ? { ancestors } : {}),
+      ...(styles.length > 0 ? { styles } : {}),
+    });
+  }
+  if (picks.length === 0) return null;
+  return {
+    url: str(root.url) ?? null,
+    note: str(root.note) ?? null,
+    picks,
+  };
+}
+
 function parseUserAttachments(raw: unknown): MaviAttachmentInfo[] {
   const out: MaviAttachmentInfo[] = [];
   for (const entry of arr(raw)) {
@@ -664,7 +704,12 @@ function parseUserAttachments(raw: unknown): MaviAttachmentInfo[] {
     if (!name) continue;
     const kindRaw = str(item.kind);
     const kind: MaviAttachmentKind =
-      kindRaw === "image" || kindRaw === "file" || kindRaw === "directory" ? kindRaw : "file";
+      kindRaw === "image" ||
+      kindRaw === "file" ||
+      kindRaw === "directory" ||
+      kindRaw === "element_context"
+        ? kindRaw
+        : "file";
     const rawPath = str(item.path);
     const path = rawPath && rawPath.length > 0 ? rawPath : null;
     const rawMime = str(item.mimeType);
@@ -672,6 +717,7 @@ function parseUserAttachments(raw: unknown): MaviAttachmentInfo[] {
     const rawSize = num(item.sizeBytes);
     const sizeBytes = rawSize !== null && rawSize >= 0 ? Math.trunc(rawSize) : null;
     const rawWarning = str(item.warning)?.trim();
+    const elementContext = kind === "element_context" ? parseElementContext(item.elementContext) : null;
     out.push({
       path,
       name,
@@ -679,6 +725,7 @@ function parseUserAttachments(raw: unknown): MaviAttachmentInfo[] {
       mimeType,
       sizeBytes,
       ...(rawWarning ? { warning: rawWarning } : {}),
+      ...(elementContext ? { elementContext } : {}),
     });
   }
   return out;

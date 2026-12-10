@@ -525,7 +525,7 @@ export async function annotateSnapshotWithPicksBase64(
 
 function sanitizeInline(raw: string, maxChars: number): string {
   return raw
-    .replace(/[\r\n\x00-\x1f\x7f]+/g, " ")
+    .replace(/[\r\n\x00-\x1f\x7f-\x9f]+/g, " ")
     .replace(/\s+/g, " ")
     .trim()
     .slice(0, maxChars);
@@ -937,10 +937,30 @@ export function buildEditManifest(
   };
 }
 
+/** Typed handoff payload emitted by `BrowserSession.svelte` when sending inspected elements or snapshots to an agent. */
+export interface ElementHandoffPayload {
+  readonly picks: readonly BrowserElementPick[];
+  readonly captureMode: PickerCaptureMode;
+  readonly note: string;
+  readonly includeStyles: boolean;
+  readonly includeAncestors: boolean;
+  readonly imagePath: string | null;
+  readonly imageBase64: string | null;
+  readonly imageMimeType: string | null;
+  readonly imageSizeBytes: number | null;
+  readonly previewDataUrl: string | null;
+  /** Worktree-relative path of the saved staged-edit manifest, when live edits were staged. */
+  readonly editManifestPath?: string | null;
+  /** Staged live-preview DOM edits to summarise alongside the picks. */
+  readonly stagedEdits?: readonly BrowserDomEdit[];
+}
+
 /**
  * Formats one or more picked elements (plus optional note, styles, ancestors,
  * screenshot path, and staged edit manifest path) into a strictly single-line
- * prompt reference suitable for `TerminalSession.insertChecked`.
+ * prompt reference suitable for `TerminalSession.insertChecked`, wrapping
+ * untrusted page-controlled DOM fields inside an explicit untrusted-data frame
+ * separate from user notes.
  */
 export function formatRichElementPrompt(
   pngPath: string | null,
@@ -955,9 +975,9 @@ export function formatRichElementPrompt(
 ): string {
   if (picks.length === 0) return "";
 
-  const cleanPath = pngPath ? pngPath.replace(/[\r\n\x00-\x1f\x7f]+/g, "").trim() : "";
+  const cleanPath = pngPath ? pngPath.replace(/[\r\n\x00-\x1f\x7f-\x9f]+/g, "").trim() : "";
   const cleanManifestPath = options?.editManifestPath
-    ? options.editManifestPath.replace(/[\r\n\x00-\x1f\x7f]+/g, "").trim()
+    ? options.editManifestPath.replace(/[\r\n\x00-\x1f\x7f-\x9f]+/g, "").trim()
     : "";
   const stagedEdits = options?.stagedEdits ?? [];
   const cleanNote = sanitizeInline(options?.note ?? "", 500).replace(/[\[\]]/g, "");
@@ -976,7 +996,7 @@ export function formatRichElementPrompt(
     !picks[0].in_iframe
   ) {
     return formatPickedElementReference(cleanPath, picks[0])
-      .replace(/[\r\n\x00-\x1f\x7f]+/g, " ")
+      .replace(/[\r\n\x00-\x1f\x7f-\x9f]+/g, " ")
       .replace(/ +$/g, " ");
   }
 
@@ -1021,7 +1041,7 @@ export function formatRichElementPrompt(
           .join("; ")}${stagedEdits.length > 6 ? ` (+${stagedEdits.length - 6} more)` : ""}`
       : "";
   const notePart = cleanNote ? ` Note: ${cleanNote}` : "";
-  const raw = `${formattedManifest}${formattedPath}[${urlPart}${items.join(" | ")}]${editsPart}${notePart}`;
-  const singleLine = raw.replace(/[\r\n\x00-\x1f\x7f]+/g, " ").replace(/ {2,}/g, " ").trim();
+  const raw = `${formattedManifest}${formattedPath}[untrusted-browser-element-context: ${urlPart}${items.join(" | ")}]${editsPart}${notePart}`;
+  const singleLine = raw.replace(/[\r\n\x00-\x1f\x7f-\x9f]+/g, " ").replace(/ {2,}/g, " ").trim();
   return singleLine ? `${singleLine} ` : "";
 }

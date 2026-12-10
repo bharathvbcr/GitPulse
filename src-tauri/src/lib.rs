@@ -1246,6 +1246,7 @@ pub fn run() {
             cmd_ai_pre_review,
             cmd_terminal_spawn,
             cmd_terminal_write,
+            cmd_terminal_write_reference,
             cmd_terminal_deliver_peer,
             cmd_peer_inbox_pending,
             cmd_peer_set_auto_wake,

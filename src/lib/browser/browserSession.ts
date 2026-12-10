@@ -539,7 +539,7 @@ export function paneShown(state: {
 
 function sanitizeInlineToken(raw: string, maxChars: number): string {
   return raw
-    .replace(/[\x00-\x1f\x7f]+/g, " ")
+    .replace(/[\x00-\x1f\x7f-\x9f]+/g, " ")
     .replace(/\s+/g, " ")
     .trim()
     .slice(0, maxChars);
@@ -547,18 +547,22 @@ function sanitizeInlineToken(raw: string, maxChars: number): string {
 
 /**
  * Formats an inspected DOM element and its cropped screenshot path into a
- * single-line multimodal `@path` prompt reference for `claude` / `agy`.
+ * single-line multimodal `@path` prompt reference for `claude` / `agy`,
+ * wrapping untrusted page-controlled fields inside an explicit untrusted-data
+ * frame.
  */
 export function formatPickedElementReference(pngPath: string, pick: BrowserElementPick): string {
-  const cleanPath = pngPath.replace(/[\x00-\x1f\x7f]+/g, "").trim();
+  const cleanPath = pngPath.replace(/[\x00-\x1f\x7f-\x9f]+/g, "").trim();
   const formattedPath = /\s/.test(cleanPath) ? `"${cleanPath}"` : cleanPath;
   const cleanUrl = sanitizeInlineToken(pick.url, 512).replace(/[\[\]]/g, "");
   const cleanSelector = (sanitizeInlineToken(pick.selector || pick.tag || "element", 128) || "element")
     .replace(/[<>[\]]/g, "");
-  const cleanText = sanitizeInlineToken(pick.text, 140).replace(/"/g, "'");
+  const cleanText = sanitizeInlineToken(pick.text, 140)
+    .replace(/"/g, "'")
+    .replace(/[\[\]]/g, "");
   const textPart = cleanText ? ` "${cleanText}"` : "";
   const urlPart = cleanUrl ? `${cleanUrl} ` : "";
-  return `@${formattedPath} [${urlPart}<${cleanSelector}>${textPart}] `;
+  return `@${formattedPath} [untrusted-browser-element-context: ${urlPart}<${cleanSelector}>${textPart}] `;
 }
 
 export interface ElementCropBox {

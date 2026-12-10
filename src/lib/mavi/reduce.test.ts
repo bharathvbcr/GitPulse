@@ -532,6 +532,64 @@ describe("mavi_user attachments", () => {
       },
     ]);
   });
+
+  it("parses element_context attachments on mavi_user while keeping legacy attachments backwards compatible", () => {
+    const state = emptyThread();
+    applyLine(
+      state,
+      JSON.stringify({
+        type: "mavi_user",
+        turn: 1,
+        text: "Fix button",
+        attachments: [
+          {
+            path: null,
+            name: "button#deploy",
+            kind: "element_context",
+            mimeType: "application/vnd.gitpulse.element-context+json",
+            sizeBytes: null,
+            elementContext: {
+              url: "http://localhost:5173/dashboard",
+              picks: [
+                {
+                  url: "http://localhost:5173/dashboard",
+                  selector: "button#deploy",
+                  tag: "button",
+                  text: "Deploy",
+                  width: 100,
+                  height: 32,
+                },
+              ],
+              note: "Center text",
+            },
+          },
+        ],
+      }),
+    );
+
+    const user = state.items[0];
+    expect(user?.kind).toBe("user");
+    if (user?.kind !== "user") return;
+    expect(user.attachments).toHaveLength(1);
+    expect(user.attachments?.[0]).toMatchObject({
+      kind: "element_context",
+      name: "button#deploy",
+      elementContext: {
+        url: "http://localhost:5173/dashboard",
+        picks: [
+          {
+            url: "http://localhost:5173/dashboard",
+            selector: "button#deploy",
+            tag: "button",
+            text: "Deploy",
+            width: 100,
+            height: 32,
+          },
+        ],
+        note: "Center text",
+      },
+    });
+  });
 });
 
 describe("mavi_mode", () => {

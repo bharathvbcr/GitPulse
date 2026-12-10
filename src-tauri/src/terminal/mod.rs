@@ -64,7 +64,10 @@ use executor::Executor;
 use flow::{OutputFlow, Route};
 #[cfg(unix)]
 pub use host::legacy::LegacyHostReport;
-pub use ipc::{ack_async, control_async, deliver_peer_wake_async, resize_async, write_async};
+pub use ipc::{
+    ack_async, control_async, deliver_peer_wake_async, resize_async, write_async,
+    write_reference_async,
+};
 pub use lifecycle::{KillOrigin, KillOutcome};
 pub use ring::RING_BYTES;
 use serde::{Deserialize, Serialize};

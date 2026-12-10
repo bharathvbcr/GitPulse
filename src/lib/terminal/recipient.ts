@@ -23,48 +23,75 @@ import { displayName, isCaseInsensitiveFs, sameRepo } from "../repos/paths";
 import { isPromptLauncher } from "./launchRequests";
 import type { TabKind } from "./tabs";
 
+export type RecipientKind = "terminal" | "mavi";
+
 export interface RecipientCandidate {
-  /** The terminal tab id. */
+  /** The terminal tab id or Mavi thread key. */
   id: string;
-  launcher: TabKind;
+  launcher: TabKind | "mavi";
+  /** Delivery channel; defaults to `"terminal"` for backwards compatibility. */
+  kind?: RecipientKind;
   /** The checkout (worktree path) the session runs in. */
   checkout: string;
   /** The session is running: not exited, not errored. */
   live: boolean;
   /** The session's pane is on screen. */
   visible: boolean;
-  /** The tab's own title, to tell two sessions of one kind in one checkout apart. */
+  /** The tab's own title or Mavi thread title, to tell two sessions of one kind in one checkout apart. */
   name?: string;
 }
 
-/** Sessions text can be typed into: not a browser, not a file pane. */
-export function eligibleRecipients(candidates: readonly RecipientCandidate[]): RecipientCandidate[] {
-  return candidates.filter((c) => c.live && c.launcher !== "browser" && c.launcher !== "file");
+/** Sessions text or structured payloads can be sent to: not a browser, not a file pane. */
+export function eligibleRecipients(
+  candidates: readonly RecipientCandidate[],
+  options?: { allowShell?: boolean },
+): RecipientCandidate[] {
+  const allowShell = options?.allowShell !== false;
+  return candidates.filter(
+    (c) =>
+      c.live &&
+      c.launcher !== "browser" &&
+      c.launcher !== "file" &&
+      (allowShell || c.launcher !== "shell"),
+  );
+}
+
+function recipientTier(candidate: RecipientCandidate): number {
+  if (candidate.kind === "mavi" || candidate.launcher === "mavi") return 0;
+  if (isPromptLauncher(candidate.launcher)) return 1;
+  return 2;
 }
 
 /**
  * The session to send to, or null when none is eligible. `stickyId` is the
  * person's earlier pick; it is honoured only while that session is still
  * eligible, so a session that ended hands the choice back to the rule.
+ *
+ * Within a checkout, Mavi threads rank ahead of terminal agent tabs, and both
+ * rank ahead of shell tabs. Pass `allowShell: false` for browser element
+ * handoffs so they never fall back silently to a raw shell tab.
  */
 export function pickRecipient(
   candidates: readonly RecipientCandidate[],
-  options: { checkout: string | null; stickyId?: string | null },
+  options: { checkout: string | null; stickyId?: string | null; allowShell?: boolean },
 ): RecipientCandidate | null {
-  const eligible = eligibleRecipients(candidates);
+  const eligible = eligibleRecipients(candidates, { allowShell: options.allowShell });
   const sticky = options.stickyId ? eligible.find((c) => c.id === options.stickyId) : undefined;
   if (sticky) return sticky;
   const here = (c: RecipientCandidate) =>
-    options.checkout !== null && sameRepo(c.checkout, options.checkout, { caseInsensitive: isCaseInsensitiveFs() });
+    options.checkout !== null &&
+    c.checkout.length > 0 &&
+    sameRepo(c.checkout, options.checkout, { caseInsensitive: isCaseInsensitiveFs() });
   const rank = (c: RecipientCandidate) =>
-    (here(c) ? 0 : 4) + (isPromptLauncher(c.launcher) ? 0 : 2) + (c.visible ? 0 : 1);
+    (here(c) ? 0 : 8) + recipientTier(c) * 2 + (c.visible ? 0 : 1);
   // Array.prototype.sort is stable: equal ranks keep tab order.
   return [...eligible].sort((a, b) => rank(a) - rank(b))[0] ?? null;
 }
 
-/** "claude · feature-x": the session and the checkout it works in. */
+/** "claude · feature-x" or "mavi · feature-x": the session and the checkout it works in. */
 export function recipientLabel(candidate: RecipientCandidate): string {
-  return `${candidate.launcher} · ${displayName(candidate.checkout)}`;
+  const scope = candidate.checkout ? displayName(candidate.checkout) : candidate.name || "remote";
+  return `${candidate.launcher} · ${scope}`;
 }
 
 /** A picker row: the label, and the tab's title where that tells apart two sessions that would read alike. */

@@ -2241,6 +2241,8 @@
           }));
         },
         write: (sessionId, data, binary) => invoke("cmd_terminal_write", { sessionId, data, binary }),
+        writeReference: (sessionId, data, bracketed) =>
+          invoke("cmd_terminal_write_reference", { sessionId, data, bracketed }),
         resize: (sessionId, rows, cols) => invoke("cmd_terminal_resize", { sessionId, rows, cols }),
         kill: async (sessionId, origin) => {
           deletePersistedSnapshot(sessionId);
@@ -2896,17 +2898,22 @@
   export function insertChecked(text: string, options?: { focus?: boolean }): string | null {
     if (!text) return "There is nothing to insert.";
     if (disposed || exited) return "That session has ended.";
+    const bracketed = Boolean(term?.modes.bracketedPasteMode);
+    const plan = planInsert(text, { bracketed, shell: launcher === "shell" });
+    if (plan.kind === "refuse") return plan.reason;
+    if (lifecycle?.writeReference(plan.text, plan.kind === "paste")) {
+      if (term && options?.focus !== false) term.focus();
+      return null;
+    }
     if (term) {
-      const plan = planInsert(text, { bracketed: term.modes.bracketedPasteMode, shell: launcher === "shell" });
-      if (plan.kind === "refuse") return plan.reason;
       if (plan.kind === "paste") term.paste(plan.text);
       else term.input(plan.text, true);
       if (options?.focus !== false) term.focus();
       return null;
     }
     if (lifecycle) {
-      if (/[\r\n]/.test(text)) return "That session has no terminal to paste a block of lines into yet.";
-      lifecycle.write(text);
+      if (/[\r\n]/.test(plan.text)) return "That session has no terminal to paste a block of lines into yet.";
+      lifecycle.write(plan.text);
       return null;
     }
     return "That session is not ready for input yet.";

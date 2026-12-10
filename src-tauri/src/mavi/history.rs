@@ -335,6 +335,7 @@ fn extract_prompt(entry: &Value) -> Option<ExtractedPrompt> {
                             size_bytes: None,
                             preview_data_url: None,
                             warning: None,
+                            element_context: None,
                         });
                     }
                     _ => {}

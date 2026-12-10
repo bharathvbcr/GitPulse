@@ -2,6 +2,9 @@
   import { composeMaviThread, showMaviThread } from "../mavi/navigate";
   import { continueInMavi } from "../mavi/handoff";
   import { MAVI_MODES } from "../mavi/client";
+  import { buildElementHandoffDrafts, MAX_MAVI_ATTACHMENTS } from "../mavi/attachments";
+  import { maviStore } from "../mavi/store.svelte";
+  import { formatRichElementPrompt, type ElementHandoffPayload } from "../browser/elementPicker";
   import { onDestroy, onMount, tick, untrack, type Snippet } from "svelte";
   import { hostPlatform } from "../stores/platformStore";
   import { platformChord, shortcutTextLabel } from "../ui/platformCopy";
@@ -4776,6 +4779,99 @@
     return picked ? tabState.tabs.find((tab) => tab.id === picked.id) : undefined;
   }
 
+  /** Live Claude Mavi threads eligible to receive structured element_context + PNG attachments. */
+  function maviRecipientCandidates(): RecipientCandidate[] {
+    const out: RecipientCandidate[] = [];
+    for (const record of maviStore.records) {
+      const summary = maviStore.summaryOf(record);
+      if (!summary || summary.phase === "ended" || summary.backend !== "claude") continue;
+      out.push({
+        id: record.key,
+        kind: "mavi",
+        launcher: "mavi",
+        checkout: record.target.kind === "local" ? record.target.root : "",
+        live: true,
+        visible: maviStore.viewing && maviStore.panes.some((pane) => pane.key === record.key),
+        name: record.title,
+      });
+    }
+    return out;
+  }
+
+  /**
+   * Routes a typed browser element handoff (or viewport snapshot) to the best
+   * live Mavi thread or terminal agent tab. Never auto-submits a Mavi turn,
+   * never writes a newline to a terminal PTY, and never falls back silently to
+   * a raw shell tab.
+   */
+  function sendElementHandoff(payload: ElementHandoffPayload): string | undefined {
+    const candidates = [...maviRecipientCandidates(), ...recipientCandidates()];
+    const chosen = pickRecipient(candidates, {
+      checkout: repoPath ?? null,
+      stickyId: (repoPath ? $recipientChoice[repoPath] : null) ?? null,
+      allowShell: false,
+    });
+    if (!chosen) {
+      sessionError = "Open a Mavi thread or terminal agent tab first to send inspected elements.";
+      return sessionError;
+    }
+
+    if (chosen.kind === "mavi" || chosen.launcher === "mavi") {
+      const record = maviStore.record(chosen.id);
+      if (!record) {
+        sessionError = "That Mavi thread is no longer available.";
+        return sessionError;
+      }
+      const isSsh = record.target.kind === "ssh";
+      const targetRoot = record.target.kind === "local" ? record.target.root : null;
+      const { drafts, warning } = buildElementHandoffDrafts(payload, { isSsh, root: targetRoot });
+      if (drafts.length === 0) {
+        sessionError = warning ?? "There is nothing to attach to that Mavi thread.";
+        return sessionError;
+      }
+      // Mavi element context carries picks only; point the thread at the
+      // staged-edit manifest so live-preview edits are not silently dropped.
+      const manifestPath = payload.editManifestPath?.replace(/[\r\n\x00-\x1f\x7f-\x9f]+/g, "").trim();
+      const maviNote = manifestPath
+        ? [payload.note.trim(), `Staged edit manifest: ${manifestPath}`].filter(Boolean).join("\n")
+        : payload.note;
+      const { dropped } = maviStore.stageElementContext(record.key, drafts, maviNote);
+      const warnings: string[] = [];
+      if (warning) warnings.push(warning);
+      if (dropped > 0) warnings.push(`Attached up to ${MAX_MAVI_ATTACHMENTS} items (${dropped} skipped).`);
+      if (warnings.length > 0) sessionError = warnings.join(" ");
+      showMaviThread(record.key);
+      return warnings.length > 0 ? warnings.join(" ") : undefined;
+    }
+
+    const tab = tabState.tabs.find((t) => t.id === chosen.id);
+    if (!tab) {
+      sessionError = "That agent tab is no longer available.";
+      return sessionError;
+    }
+    const prompt =
+      payload.picks.length > 0
+        ? formatRichElementPrompt(payload.imagePath, payload.picks, {
+            note: payload.note,
+            includeStyles: payload.includeStyles,
+            includeAncestors: payload.includeAncestors,
+            editManifestPath: payload.editManifestPath ?? null,
+            stagedEdits: payload.stagedEdits ?? [],
+          })
+        : payload.imagePath
+          ? `@${/\s/.test(payload.imagePath) ? `"${payload.imagePath}"` : payload.imagePath} `
+          : "";
+    if (!prompt) {
+      sessionError = "There is nothing to send to the agent.";
+      return sessionError;
+    }
+    selectTab(tab.id);
+    const outcome = sessions[tab.id]?.insertChecked(prompt, { focus: true });
+    const refusal = outcome === undefined ? "That session is not ready for input yet." : outcome;
+    if (refusal !== null) sessionError = refusal;
+    return refusal ?? undefined;
+  }
+
   /**
    * Routes `@file#Lstart-Lend`, a composed code block or `@snapshot.png` to the
    * best live agent/shell session, unsubmitted. `checkout` is the checkout of
@@ -9076,7 +9172,7 @@
                 if (prev?.loading === pageState.loading && prev?.error === pageState.error) return;
                 tabBrowserStates = { ...tabBrowserStates, [tab.id]: pageState };
               }}
-              onSendToAgent={sendReferenceToAgent}
+              onSendToAgent={sendElementHandoff}
             />
             {:else if tab.launcher === "file"}
             <TerminalFilePane
