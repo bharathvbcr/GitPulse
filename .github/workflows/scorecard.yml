@@ -16,8 +16,8 @@ concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: false
 
-# Fail closed: read-only by default; the one job below adds what it needs.
-permissions: read-all
+# Fail closed: jobs declare their own scopes below.
+permissions: {}
 
 jobs:
   analysis:
