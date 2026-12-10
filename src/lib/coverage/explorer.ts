@@ -1,7 +1,8 @@
-import type { CoverageReport, FileCoverageSummary } from "./types";
+import type { CoverageReport, DiffFileCoverage, DiffLineRange, FileCoverageSummary } from "./types";
 
 export type CoverageFilter = "all" | "missed" | "below80";
 export type CoverageSort = "path" | "missed" | "coverage";
+export type CoverageScope = "all" | "working_tree" | "branch";
 export interface MissedBlock { start: number; end: number }
 
 export function filterCoverageFiles(files: readonly FileCoverageSummary[], query: string, language: string, filter: CoverageFilter, sort: CoverageSort): FileCoverageSummary[] {
@@ -17,6 +18,62 @@ export function filterCoverageFiles(files: readonly FileCoverageSummary[], query
       }
       return a.path.localeCompare(b.path);
     });
+}
+
+/** Filters and sorts diff-changed files, preserving uninstrumented rows when reviewing coverage gaps. */
+export function filterDiffCoverageFiles(
+  files: readonly DiffFileCoverage[],
+  query: string,
+  language: string,
+  filter: CoverageFilter,
+  sort: CoverageSort,
+): DiffFileCoverage[] {
+  const needle = query.trim().toLowerCase();
+  return files
+    .filter((file) => {
+      if (needle && !file.path.toLowerCase().includes(needle)) return false;
+      if (language && file.language !== language) return false;
+      if (filter === "all") return true;
+      if (!file.instrumented) return true;
+      if (file.changed_lines_found <= 0) return false;
+      return filter === "missed"
+        ? file.changed_lines_hit < file.changed_lines_found
+        : file.percentage < 80;
+    })
+    .sort((a, b) => {
+      if (sort === "missed") {
+        const aMissed = Math.max(0, a.changed_lines_found - a.changed_lines_hit);
+        const bMissed = Math.max(0, b.changed_lines_found - b.changed_lines_hit);
+        if (bMissed !== aMissed) return bMissed - aMissed;
+        const uninst = Number(a.instrumented) - Number(b.instrumented);
+        if (uninst !== 0) return uninst;
+        if (b.changed_lines_total !== a.changed_lines_total) {
+          return b.changed_lines_total - a.changed_lines_total;
+        }
+      } else if (sort === "coverage") {
+        const uninst = Number(a.instrumented) - Number(b.instrumented);
+        if (uninst !== 0) return uninst;
+        const unmeasured = Number(a.changed_lines_found <= 0) - Number(b.changed_lines_found <= 0);
+        if (unmeasured !== 0) return unmeasured;
+        if (a.percentage !== b.percentage) return a.percentage - b.percentage;
+      }
+      return a.path.localeCompare(b.path);
+    });
+}
+
+/** True when 1-based `lineNo` falls inside any sorted inclusive `DiffLineRange`. */
+export function isLineInRanges(lineNo: number, ranges: readonly DiffLineRange[] | undefined): boolean {
+  if (!ranges || ranges.length === 0) return false;
+  let lo = 0;
+  let hi = ranges.length - 1;
+  while (lo <= hi) {
+    const mid = (lo + hi) >> 1;
+    const r = ranges[mid];
+    if (lineNo < r.start) hi = mid - 1;
+    else if (lineNo > r.end) lo = mid + 1;
+    else return true;
+  }
+  return false;
 }
 
 /** Unknown/uninstrumented lines never become misses; navigation stays inside loaded source. */

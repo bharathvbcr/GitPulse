@@ -85,6 +85,73 @@ import { adoptOutput, pushOutput, emitExit } from "./tauriMocks";
             // Measured files beside families that still owe a report: the
             // state in which the strip, not the wide pane, carries them.
             const measured = report(true);
+            if (mode === "diff") {
+              const isBranch = Boolean(args.diffBase);
+              return {
+                ...measured,
+                diff_coverage: {
+                  mode: isBranch ? "branch" : "working_tree",
+                  base_ref: isBranch ? args.diffBase : null,
+                  base_oid: isBranch ? "abc1234" : null,
+                  totals: isBranch ? { lines_found: 8, lines_hit: 5, percentage: 62.5 } : { lines_found: 6, lines_hit: 4, percentage: 66.7 },
+                  total_changed_lines: isBranch ? 22 : 16,
+                  files: [
+                    {
+                      path: "src/example.ts",
+                      status: "M",
+                      language: "TypeScript",
+                      color_hex: "#3178c6",
+                      instrumented: true,
+                      changed_lines_total: 6,
+                      changed_lines_found: 4,
+                      changed_lines_hit: 2,
+                      percentage: 50,
+                      changed_ranges: [{ start: 1, end: 4 }],
+                      changed_lines: [
+                        { line_no: 1, hits: 1 },
+                        { line_no: 2, hits: 0 },
+                        { line_no: 3, hits: 0 },
+                        { line_no: 4, hits: 1 },
+                      ],
+                      uncovered_blocks: [{ start: 2, end: 3 }],
+                    },
+                    {
+                      path: "src/full.ts",
+                      status: "M",
+                      language: "TypeScript",
+                      color_hex: "#3178c6",
+                      instrumented: true,
+                      changed_lines_total: 2,
+                      changed_lines_found: 2,
+                      changed_lines_hit: 2,
+                      percentage: 100,
+                      changed_ranges: [{ start: 1, end: 2 }],
+                      changed_lines: [
+                        { line_no: 1, hits: 3 },
+                        { line_no: 2, hits: 3 },
+                      ],
+                      uncovered_blocks: [],
+                    },
+                    {
+                      path: "src/new_feature.ts",
+                      status: "A",
+                      language: "TypeScript",
+                      color_hex: "#3178c6",
+                      instrumented: false,
+                      changed_lines_total: 8,
+                      changed_lines_found: 0,
+                      changed_lines_hit: 0,
+                      percentage: 0,
+                      changed_ranges: [{ start: 1, end: 8 }],
+                      changed_lines: [],
+                      uncovered_blocks: [],
+                    },
+                  ],
+                  uninstrumented_files: ["src/new_feature.ts"],
+                  truncated: false,
+                },
+              };
+            }
             if (mode === "ojas-mixed") return { ...measured, families: [...measured.families, ...ojasReport().families] };
             if (mode === "mixed") return { ...measured, families: [...measured.families, ojasReport().families[0]] };
             return report(mode === "measured" || mode === "redistributed");
