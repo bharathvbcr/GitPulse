@@ -454,7 +454,7 @@ export function buildElementHandoffDrafts(
       } else if (imageSize !== null && imageSize > MAX_MAVI_IMAGE_BYTES) {
         warning = `Element screenshot (${formatBytes(imageSize)}) exceeds the 5.0 MiB inline limit for SSH Mavi threads and was not attached.`;
       } else {
-        warning = "Element screenshot could not be encoded inline for the SSH Mavi thread and was not attached.";
+        warning = "Element screenshot couldn't be encoded inline for the SSH Mavi thread and was not attached.";
       }
     } else if (payload.imageBase64 && (imageSize === null || imageSize <= MAX_MAVI_IMAGE_BYTES)) {
       drafts.push({

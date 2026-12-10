@@ -79,7 +79,7 @@ export function classifyGitHubDegraded(input: {
   const detail = messages[0] ?? "";
 
   if (detail && /untrusted|not trusted|trust this repository|trust gate/i.test(detail)) {
-    return { kind: "untrusted", label: "Untrusted repo", detail };
+    return { kind: "untrusted", label: "Untrusted repository", detail };
   }
   if (
     input.cli_present === false ||
@@ -101,7 +101,7 @@ export function classifyGitHubDegraded(input: {
     return {
       kind: "error",
       label: "GitHub unavailable",
-      detail: "GitHub status could not be checked.",
+      detail: "Couldn't check GitHub status.",
     };
   }
   return null;

@@ -728,7 +728,7 @@ function waitFromStatus(line: Json, now: number | null): TurnWaitState | null {
   if (lower === "retrying" || lower.startsWith("retry")) {
     return {
       kind: "retrying",
-      label: "Retrying",
+      label: "Trying again",
       detail,
       since: now,
       until,

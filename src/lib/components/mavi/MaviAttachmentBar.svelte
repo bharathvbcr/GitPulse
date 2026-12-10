@@ -311,10 +311,10 @@
   .mavi-el-card-body {
     margin-top: 6px;
     padding-top: 6px;
-    border-top: 1px solid rgb(var(--c-border) / 0.6);
+    border-top: 1px solid var(--gp-edge);
   }
   .mavi-el-pick + .mavi-el-pick {
     padding-top: 6px;
-    border-top: 1px dashed rgb(var(--c-border) / 0.5);
+    border-top: 1px dashed var(--gp-edge-soft);
   }
 </style>

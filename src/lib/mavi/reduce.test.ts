@@ -1242,7 +1242,7 @@ describe("system/status and rate_limit_event wait phases", () => {
     );
     expect(state.wait).toMatchObject({
       kind: "retrying",
-      label: "Retrying",
+      label: "Trying again",
       attempt: 2,
       maxAttempts: 4,
       until: T0 + 14_000,

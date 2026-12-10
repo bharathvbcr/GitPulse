@@ -83,7 +83,7 @@ describe("classifyGitHubDegraded", () => {
   it("surfaces untrusted, missing gh, rate-limited, and generic errors honestly", () => {
     expect(
       classifyGitHubDegraded({ available: false, error: "Repository is not trusted; trust gate refused gh" }),
-    ).toMatchObject({ kind: "untrusted", label: "Untrusted repo" });
+    ).toMatchObject({ kind: "untrusted", label: "Untrusted repository" });
 
     expect(classifyGitHubDegraded({ available: false, cli_present: false, error: "gh not found" })).toMatchObject({
       kind: "gh_missing",
