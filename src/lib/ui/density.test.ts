@@ -56,6 +56,16 @@ describe("rowHeight", () => {
       expect(rowHeight(surface as DensitySurface, "spacious")).toBe(height);
     }
   });
+  it.each(["fileTree", "coverageFile"] as const)(
+    "keeps interactive list surface %s at or above the 24px WCAG 2.2 target floor",
+    (surface) => {
+      expect(rowHeight(surface, "compact")).toBeGreaterThanOrEqual(24);
+      expect(rowHeight(surface, "spacious")).toBeGreaterThanOrEqual(24);
+      expect(rowHeightFor(surface, "compact")).toBeGreaterThanOrEqual(24);
+      expect(rowHeightFor(surface, "comfortable")).toBeGreaterThanOrEqual(24);
+      expect(rowHeightFor(surface, "spacious")).toBeGreaterThanOrEqual(24);
+    },
+  );
 });
 
 describe("the density setting reaches every fixed-row surface", () => {
