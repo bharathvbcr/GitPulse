@@ -137,37 +137,69 @@ impl Plan {
 }
 
 /// The plan for `rules`: runs the (c) screen, then (a) and (b) on what passed.
+#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn plan(
     root: &Path,
     git_dir: &Path,
     common: Option<&Path>,
     rules: &IgnoreRules,
 ) -> Plan {
-    finish(root, git_dir, common, excluded_set(root, rules))
+    plan_with_git_dir(root, git_dir, common, rules, true)
+}
+
+/// [`plan`] with explicit control over whether `git_dir` is included in the
+/// per-worktree path list (false when `CommonDirHub` already owns `git_dir`
+/// because `git_dir == common_dir`).
+pub(crate) fn plan_with_git_dir(
+    root: &Path,
+    git_dir: &Path,
+    common: Option<&Path>,
+    rules: &IgnoreRules,
+    watch_git_dir: bool,
+) -> Plan {
+    finish(
+        root,
+        git_dir,
+        common,
+        watch_git_dir,
+        excluded_set(root, rules),
+    )
 }
 
 /// The plan for the exclusions `current` once (a) and (b) are asked again: what
 /// a write to the index (`git add -f target/x`) may have changed.
+#[allow(dead_code)]
 pub(crate) fn replan(
     root: &Path,
     git_dir: &Path,
     common: Option<&Path>,
     current: &[String],
 ) -> Plan {
+    replan_with_git_dir(root, git_dir, common, current, true)
+}
+
+pub(crate) fn replan_with_git_dir(
+    root: &Path,
+    git_dir: &Path,
+    common: Option<&Path>,
+    current: &[String],
+    watch_git_dir: bool,
+) -> Plan {
     let survivors = confirm(root, current).map(drop_nested);
-    finish(root, git_dir, common, survivors)
+    finish(root, git_dir, common, watch_git_dir, survivors)
 }
 
 fn finish(
     root: &Path,
     git_dir: &Path,
     common: Option<&Path>,
+    watch_git_dir: bool,
     excluded: Result<Vec<String>, String>,
 ) -> Plan {
     match excluded {
         Err(reason) => Plan::Whole(Some(reason)),
         Ok(excluded) if excluded.is_empty() => Plan::Whole(None),
-        Ok(excluded) => match layout(root, git_dir, common, excluded) {
+        Ok(excluded) => match layout(root, git_dir, common, watch_git_dir, excluded) {
             Ok(layout) => Plan::Narrow(layout),
             Err(reason) => Plan::Whole(Some(reason)),
         },
@@ -361,6 +393,7 @@ fn layout(
     root: &Path,
     git_dir: &Path,
     common: Option<&Path>,
+    watch_git_dir: bool,
     excluded: Vec<String>,
 ) -> Result<Layout, String> {
     let mut ancestors = BTreeSet::new();
@@ -374,11 +407,11 @@ fn layout(
             }
         }
     }
-    let mut paths = vec![(git_dir.to_path_buf(), RecursiveMode::Recursive)];
-    if let Some(common) = common {
-        if common != git_dir && common.exists() {
-            paths.push((common.to_path_buf(), RecursiveMode::Recursive));
-        }
+    // `common_dir` is owned by `CommonDirHub` (one recursive watch per repo
+    // family) and is never duplicated in per-worktree narrowed path sets.
+    let mut paths = Vec::new();
+    if watch_git_dir {
+        paths.push((git_dir.to_path_buf(), RecursiveMode::Recursive));
     }
     let mut entries = BTreeMap::new();
     for ancestor in &ancestors {

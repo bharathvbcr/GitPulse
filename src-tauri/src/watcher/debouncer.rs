@@ -23,32 +23,59 @@ const MAX_ANNOUNCED_ENTRIES: usize = 32;
 
 pub struct RepoFileWatcher {
     registration: Arc<Registration>,
+    /// Standalone common-dir watcher used only when `RepoFileWatcher::watch_repo`
+    /// is invoked directly outside [`super::daemon::WatcherDaemon`] with a
+    /// separate `common_dir`. Daemon-managed sessions share one watcher per
+    /// family in [`super::common_hub::CommonDirHub`].
+    _standalone_common: Option<RecommendedWatcher>,
     retired: Receiver<()>,
     pub receiver: Receiver<Result<Event, notify::Error>>,
+    #[cfg_attr(not(test), allow(dead_code))]
     overflow: Arc<AtomicBool>,
     /// A second sender on `receiver`, kept so that something other than the
     /// native callback can wake whoever is blocked on it (see
     /// [`Self::waker`]). It also means the receiver no longer disconnects when
     /// the backend dies; [`Self::backend_alive`] is how that is noticed.
+    #[cfg_attr(not(test), allow(dead_code))]
     wake: SyncSender<Result<Event, notify::Error>>,
     /// Shared with the native callback, which filters with it; the debounce
     /// loop publishes the ignore rules it classifies with (see [`super::filter`]).
     filter: Arc<EventFilter>,
 }
 
+/// Destination for admitted native events: either a standalone bounded channel
+/// (for [`RepoFileWatcher`]) or a multiplexed daemon callback (for
+/// [`super::daemon::WatcherDaemon`]).
+#[derive(Clone)]
+pub(crate) enum EventSink {
+    Channel {
+        tx: SyncSender<Result<Event, notify::Error>>,
+        overflow: Arc<AtomicBool>,
+    },
+    Mux(Arc<dyn Fn(Result<Event, notify::Error>) + Send + Sync>),
+}
+
+impl EventSink {
+    pub(crate) fn send(&self, res: Result<Event, notify::Error>) {
+        match self {
+            EventSink::Channel { tx, overflow } => forward_event(tx, overflow, res),
+            EventSink::Mux(cb) => cb(res),
+        }
+    }
+}
+
 /// What the native callback does with an event, and what a re-registration
 /// does with the synthetic ones it injects: the SAME path, so the poll-skip
 /// epoch moves and the loop refreshes exactly as for a native event.
 pub(crate) struct Forwarder {
-    tx: SyncSender<Result<Event, notify::Error>>,
-    overflow: Arc<AtomicBool>,
+    sink: EventSink,
     filter: Arc<EventFilter>,
 }
 
 impl Forwarder {
     fn deliver(&self, res: Result<Event, notify::Error>) {
         if self.filter.admit(&res) {
-            forward_event(&self.tx, &self.overflow, res);
+            self.sink.send(res);
         }
     }
 }
@@ -96,12 +123,21 @@ pub(crate) fn degrade_paths_non_recursive(
 /// Where a registration watches, fixed for its life.
 struct Target {
     git_dir: PathBuf,
+    /// Shared `common_dir` path, kept only for layout exclusion checks (so
+    /// `scope::layout` does not register `.git` as a worktree child). The
+    /// `common_dir` stream itself is owned by [`super::common_hub::CommonDirHub`].
     common: Option<PathBuf>,
     /// The worktree root, when there is one separate from the git directory.
     root: Option<PathBuf>,
     root_mode: RecursiveMode,
+    /// Whether this per-worktree registration should watch `git_dir` itself.
+    /// False when `git_dir == common_dir` and [`super::common_hub::CommonDirHub`]
+    /// already owns the single recursive watch on `common_dir`.
+    watch_git_dir: bool,
     /// A narrowed registration is possible at all: macOS, a recursive root.
     narrowable: bool,
+    #[cfg(target_os = "macos")]
+    ancestor_mux: Option<Arc<super::ancestors::AncestorMux>>,
 }
 
 struct State {
@@ -174,11 +210,11 @@ struct BuiltWatcher {
 impl Registration {
     fn whole_paths(&self) -> Vec<(PathBuf, RecursiveMode)> {
         let target = &self.target;
-        let mut paths = vec![(target.git_dir.clone(), RecursiveMode::Recursive)];
-        if let Some(common) = &target.common {
-            if *common != target.git_dir && common.exists() {
-                paths.push((common.clone(), RecursiveMode::Recursive));
-            }
+        let mut paths = Vec::new();
+        // `common_dir` is owned by `CommonDirHub` (one recursive watch per repo
+        // family) and is never duplicated in per-worktree path sets.
+        if target.watch_git_dir {
+            paths.push((target.git_dir.clone(), RecursiveMode::Recursive));
         }
         if let Some(root) = &target.root {
             paths.push((root.clone(), target.root_mode));
@@ -311,7 +347,13 @@ impl Registration {
             if let Some(root) = &target.root {
                 let loaded = Arc::new(IgnoreRules::load(root));
                 filter.publish_rules(Arc::clone(&loaded));
-                plan = scope::plan(root, &target.git_dir, target.common.as_deref(), &loaded);
+                plan = scope::plan_with_git_dir(
+                    root,
+                    &target.git_dir,
+                    target.common.as_deref(),
+                    &loaded,
+                    target.watch_git_dir,
+                );
                 initial_rules = Some(Arc::clone(&loaded));
                 rules = loaded;
             }
@@ -424,6 +466,7 @@ impl Registration {
                         state.ancestors = Some(super::ancestors::AncestorWatch::start(
                             self.me.clone(),
                             dirs,
+                            self.target.ancestor_mux.clone(),
                         )?);
                     }
                 }
@@ -512,8 +555,20 @@ impl Registration {
         };
         let common = self.target.common.as_deref();
         let desired = match mode {
-            Mode::Recompute => scope::plan(root, &self.target.git_dir, common, &rules),
-            Mode::Revalidate => scope::replan(root, &self.target.git_dir, common, &current),
+            Mode::Recompute => scope::plan_with_git_dir(
+                root,
+                &self.target.git_dir,
+                common,
+                &rules,
+                self.target.watch_git_dir,
+            ),
+            Mode::Revalidate => scope::replan_with_git_dir(
+                root,
+                &self.target.git_dir,
+                common,
+                &current,
+                self.target.watch_git_dir,
+            ),
         };
         let mut state = lock_or_recover(&self.state);
         if state.shut || state.requested == WatchScope::Whole || state.permanent {
@@ -802,17 +857,20 @@ impl Registration {
 }
 
 impl RepoFileWatcher {
+    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn filter(&self) -> Arc<EventFilter> {
         Arc::clone(&self.filter)
     }
 
     /// The registration, shared with the session so a command can change the
     /// scope of a live watch.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn registration(&self) -> Arc<Registration> {
         Arc::clone(&self.registration)
     }
 
     /// A sender onto this watcher's event channel, for waking its reader.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn waker(&self) -> SyncSender<Result<Event, notify::Error>> {
         self.wake.clone()
     }
@@ -820,6 +878,7 @@ impl RepoFileWatcher {
     /// False once the native backend has released its callback, which is what
     /// the channel's disconnecting used to say before it had a second sender.
     /// A watcher whose backend was shut down on purpose is not alive either.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn backend_alive(&self) -> bool {
         !matches!(
             self.retired.try_recv(),
@@ -835,6 +894,7 @@ impl RepoFileWatcher {
     /// True once if events were dropped because the queue was full since the
     /// last call. Dropped events are unknowable, so the caller refreshes
     /// everything — the same answer a `Rescan` event gets.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn take_overflow(&self) -> bool {
         self.overflow.swap(false, Ordering::AcqRel)
     }
@@ -954,6 +1014,55 @@ impl RepoFileWatcher {
         )
     }
 
+    /// Registers a per-worktree native watcher managed by
+    /// [`super::daemon::WatcherDaemon`]. Events route through `sink` into the
+    /// session's bounded inbox, and `common_dir` is owned separately by
+    /// [`super::common_hub::CommonDirHub`].
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn register_for_daemon(
+        git_dir: &Path,
+        worktree_root: Option<&Path>,
+        common_dir: Option<&Path>,
+        root_mode: RecursiveMode,
+        scope: WatchScope,
+        watch_git_dir: bool,
+        filter: Arc<EventFilter>,
+        sink: EventSink,
+        #[cfg(target_os = "macos")] ancestor_mux: Option<Arc<super::ancestors::AncestorMux>>,
+    ) -> Result<(Arc<Registration>, Receiver<()>), String> {
+        if !git_dir.exists() {
+            return Err(format!(
+                "Git directory does not exist: {}",
+                git_dir.display()
+            ));
+        }
+        if let Some(root) = worktree_root {
+            if !root.exists() {
+                return Err(format!(
+                    "Repository work tree does not exist: {}",
+                    root.display()
+                ));
+            }
+        }
+        let (lifetime, retired) = channel::<()>();
+        let root = worktree_root.filter(|root| *root != git_dir);
+        let forwarder = Arc::new(Forwarder { sink, filter });
+        let target = Target {
+            git_dir: git_dir.to_path_buf(),
+            common: common_dir.map(Path::to_path_buf),
+            root: root.map(Path::to_path_buf),
+            root_mode,
+            watch_git_dir,
+            narrowable: cfg!(target_os = "macos")
+                && root_mode == RecursiveMode::Recursive
+                && root.is_some(),
+            #[cfg(target_os = "macos")]
+            ancestor_mux,
+        };
+        let registration = Registration::start(target, forwarder, lifetime, scope)?;
+        Ok((registration, retired))
+    }
+
     fn watch_repo_inner(
         git_dir: &Path,
         worktree_root: Option<&Path>,
@@ -993,9 +1102,12 @@ impl RepoFileWatcher {
         }
         let root = worktree_root.filter(|root| *root != git_dir);
         let filter = EventFilter::new(root, internal_roots, root_mode);
-        let forwarder = Arc::new(Forwarder {
+        let sink = EventSink::Channel {
             tx,
             overflow: Arc::clone(&overflow),
+        };
+        let forwarder = Arc::new(Forwarder {
+            sink,
             filter: Arc::clone(&filter),
         });
         let target = Target {
@@ -1003,14 +1115,40 @@ impl RepoFileWatcher {
             common: common_dir.map(Path::to_path_buf),
             root: root.map(Path::to_path_buf),
             root_mode,
+            watch_git_dir: true,
             narrowable: cfg!(target_os = "macos")
                 && root_mode == RecursiveMode::Recursive
                 && root.is_some(),
+            #[cfg(target_os = "macos")]
+            ancestor_mux: None,
         };
-        let registration = Registration::start(target, forwarder, lifetime, scope)?;
+        let registration = Registration::start(target, Arc::clone(&forwarder), lifetime, scope)?;
+
+        // Standalone callers (outside WatcherDaemon) that pass a distinct
+        // `common_dir` still receive its events via a dedicated fallback watch.
+        let standalone_common = match common_dir {
+            Some(common) if common != git_dir && common.exists() => {
+                let fwd = Arc::clone(&forwarder);
+                let mut cw = RecommendedWatcher::new(
+                    move |res| {
+                        fwd.deliver(res);
+                    },
+                    Config::default().with_poll_interval(Duration::from_millis(150)),
+                )
+                .map_err(|e| format!("Failed to create standalone common_dir watcher: {e}"))?;
+                let mut reg = cw.paths_mut();
+                reg.add(common, RecursiveMode::Recursive)
+                    .map_err(|e| format!("Failed to watch common git directory: {e}"))?;
+                reg.commit()
+                    .map_err(|e| format!("Failed to install common git directory watch: {e}"))?;
+                Some(cw)
+            }
+            _ => None,
+        };
 
         Ok(Self {
             registration,
+            _standalone_common: standalone_common,
             retired,
             receiver: rx,
             overflow,

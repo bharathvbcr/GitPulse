@@ -32,10 +32,7 @@ fn installed() -> &'static Mutex<Vec<WatcherState>> {
 /// the same state twice is a no-op.
 pub(crate) fn install(state: &WatcherState) {
     let mut installed = installed().lock().unwrap_or_else(PoisonError::into_inner);
-    if !installed
-        .iter()
-        .any(|known| Arc::ptr_eq(&known.sessions, &state.sessions))
-    {
+    if !installed.iter().any(|known| known.same_daemon(state)) {
         installed.push(state.clone());
     }
 }

@@ -264,6 +264,9 @@ impl EventFilter {
 
     /// Whether `res` is handed to the debounce loop. Runs on the backend's
     /// thread: it spawns nothing and takes only the rule set's read lock.
+    ///
+    /// Used for worktree-local and private `git_dir` events: unconditionally
+    /// advances `PollSkip::event()` before any filtering.
     pub(crate) fn admit(&self, res: &Result<Event, notify::Error>) -> bool {
         if !self.recursive {
             return true;
@@ -271,6 +274,22 @@ impl EventFilter {
         // Whatever this is, the poll may not skip on the strength of a read
         // that began before it. Nothing below may influence that.
         self.skip.event();
+        self.classify_admit(res)
+    }
+
+    /// Same delivery classification as [`Self::admit`], without advancing
+    /// [`PollSkip::event`]. Used exclusively by [`super::common_hub::CommonDirHub`],
+    /// which applies path-aware `PollSkip` routing before calling this so quiet
+    /// sibling worktrees preserve their `PollSkip` epochs while active tabs
+    /// still receive shared branch/ref updates.
+    pub(crate) fn admit_common(&self, res: &Result<Event, notify::Error>) -> bool {
+        if !self.recursive {
+            return true;
+        }
+        self.classify_admit(res)
+    }
+
+    fn classify_admit(&self, res: &Result<Event, notify::Error>) -> bool {
         let Ok(event) = res else {
             return true;
         };

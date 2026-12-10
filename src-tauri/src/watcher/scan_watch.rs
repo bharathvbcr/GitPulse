@@ -28,7 +28,7 @@
 //! family moves its epoch), its loop thread, and the git reads its ignore
 //! rules and narrowing take on start and after index writes.
 
-use super::{start_watch_observed, unwatch, WatcherState};
+use super::WatcherState;
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
 use std::sync::mpsc::{sync_channel, RecvTimeoutError, SyncSender};
@@ -46,10 +46,9 @@ const REAP_TICK: Duration = Duration::from_secs(60);
 const QUEUE: usize = 64;
 
 struct ScanWatches {
-    /// The scan watches' own sessions.
-    state: WatcherState,
-    /// The tab watches, consulted so a tab's worktree is never watched twice.
-    tabs: WatcherState,
+    /// Unified daemon registry shared with tab watches: a scan watch promotes
+    /// in-place to a tab watch without tearing down its native stream.
+    daemon: WatcherState,
     /// When each worktree (canonical path) was last asked for.
     wanted: Mutex<HashMap<String, Instant>>,
     requests: SyncSender<String>,
@@ -60,21 +59,19 @@ fn installed() -> &'static OnceLock<ScanWatches> {
     &SCAN
 }
 
-/// Starts the scan watches beside the app's tab watches (`tabs`), and lets
-/// both vouch to the status cell. Called once, from the app's setup.
-pub fn install(tabs: &WatcherState) {
-    super::vouch::install(tabs);
+/// Starts the scan watches on the unified `WatcherState` daemon, and lets the
+/// daemon vouch to the status cell. Called once, from the app's setup.
+pub fn install(daemon: &WatcherState) {
+    super::vouch::install(daemon);
     if !cfg!(target_os = "macos") {
         return;
     }
     let (tx, rx) = sync_channel::<String>(QUEUE);
     let scan = ScanWatches {
-        state: WatcherState::default(),
-        tabs: tabs.clone(),
+        daemon: daemon.clone(),
         wanted: Mutex::new(HashMap::new()),
         requests: tx,
     };
-    super::vouch::install(&scan.state);
     if installed().set(scan).is_err() {
         return;
     }
@@ -114,7 +111,7 @@ pub(crate) fn want(dir: &Path) {
 
 impl ScanWatches {
     fn step(&self, asked: Option<String>, now: Instant) {
-        let watched: HashSet<String> = self.state.watched_roots().into_iter().collect();
+        let watched: HashSet<String> = self.daemon.scan_watched_roots().into_iter().collect();
         let wanted = self
             .wanted
             .lock()
@@ -124,11 +121,11 @@ impl ScanWatches {
             asked.as_deref(),
             &wanted,
             &watched,
-            |key| self.tabs.filter_for(key).is_some(),
+            |key| self.daemon.has_tab_watch(key),
             now,
         );
         for key in &decision.stop {
-            if let Err(error) = unwatch(&self.state, key.clone()) {
+            if let Err(error) = self.daemon.stop_scan_watch(key) {
                 log::debug!(target: "watcher", "scan watch on {key} not retired: {error}");
             }
         }
@@ -139,7 +136,7 @@ impl ScanWatches {
             }
         }
         if let Some(key) = decision.start {
-            if let Err(error) = start_watch_observed(&self.state, key.clone(), |_| {}, |_| {}) {
+            if let Err(error) = self.daemon.start_scan_watch(key.clone()) {
                 log::debug!(
                     target: "watcher",
                     "scan watch on {key} not started: {}",

@@ -3,8 +3,11 @@ mod ancestors;
 /// The door `benches/watcher.rs` measures the event classifier through.
 #[doc(hidden)]
 pub mod bench_seam;
+pub(crate) mod common_hub;
+pub(crate) mod daemon;
 pub mod debouncer;
 pub(crate) mod filter;
+pub(crate) mod parent_mux;
 #[cfg(test)]
 mod registration_timing;
 pub(crate) mod scan_watch;
@@ -19,18 +22,23 @@ pub(crate) mod vouch;
 pub use debouncer::{RepoFileWatcher, WatchDegradation, WatchDegradationKind};
 pub use scope::WatchScope;
 
-use crate::engine::git_cli::{
-    git_text_with_timeout, resolve_git_common_dir, resolve_git_dir, validate_repo_git_safe,
-};
+#[cfg(test)]
+use crate::engine::git_cli::resolve_git_dir;
+use crate::engine::git_cli::validate_repo_git_safe;
 use crate::engine::git_reader::FileStatus;
 use crate::ipc_error::CommandError;
 use notify::{Event, EventKind};
 use serde::Serialize;
-use std::collections::{HashMap, HashSet};
+#[cfg(test)]
+use std::collections::HashMap;
+use std::collections::HashSet;
 use std::ffi::{OsStr, OsString};
 use std::path::{Component, Path, PathBuf};
+#[cfg(test)]
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::Arc;
+#[cfg(test)]
+use std::sync::Mutex;
 use std::time::{Duration, Instant};
 #[cfg(feature = "gui")]
 use tauri::{AppHandle, Emitter};
@@ -43,21 +51,20 @@ use tauri::{AppHandle, Emitter};
 pub const MAX_WATCHES: usize = 32;
 
 /// What a watch loop is woken with: a path-less event.
+#[cfg(test)]
 type WakeSender = std::sync::mpsc::SyncSender<Result<Event, notify::Error>>;
 
 /// Ends a watch loop, and wakes it to notice.
 ///
-/// The loop blocks on its event channel for as long as nothing happens, which
-/// is most of the time, so a flag alone would be seen at the next event or the
-/// next heartbeat. Setting it therefore also queues a path-less event on that
-/// channel through a clone of its sender; the loop checks the flag as soon as
-/// anything arrives. Every way of stopping a loop goes through [`Self::stop`]
-/// so there is no way to set the flag and forget the wake.
+/// Kept for unit tests that drive [`run_watch_loop`] directly. Production
+/// watches run inside [`daemon::WatcherDaemon`].
+#[cfg(test)]
 pub(crate) struct StopSignal {
     stopped: AtomicBool,
     wake: Mutex<Option<WakeSender>>,
 }
 
+#[cfg(test)]
 impl StopSignal {
     pub(crate) fn new() -> Arc<Self> {
         Arc::new(Self {
@@ -94,24 +101,17 @@ impl StopSignal {
     }
 }
 
+#[cfg(test)]
+#[allow(dead_code)]
 pub struct WatchSession {
     stop: Arc<StopSignal>,
     retired: Option<std::sync::mpsc::Receiver<Result<(), String>>>,
-    /// Path spellings that identified this session when it was created:
-    /// the canonical map key plus whatever raw path the caller supplied.
-    /// Kept so `unwatch` can still resolve the slot after the watched
-    /// directory disappears and canonicalization starts failing (which
-    /// would otherwise leak one of MAX_WATCHES slots forever).
     aliases: Vec<String>,
-    /// The callback filter and the poll-skip state it feeds; see [`skip`].
-    /// `None` only for a slot reserved without a backend.
     filter: Option<Arc<filter::EventFilter>>,
-    /// The native registration, so a later `start_watch` with another scope
-    /// can re-register this live watch. `None` only for a slot reserved
-    /// without a backend.
     registration: Option<Arc<debouncer::Registration>>,
 }
 
+#[cfg(test)]
 impl Drop for WatchSession {
     fn drop(&mut self) {
         self.stop.stop();
@@ -120,10 +120,9 @@ impl Drop for WatchSession {
 
 #[derive(Clone, Default)]
 pub struct WatcherState {
-    /// Shared with each watch thread so it can reap its own session when the
-    /// repository vanishes under it (audit D1). An Arc keeps that handoff
-    /// cheap while every other caller keeps using `&WatcherState`.
-    sessions: std::sync::Arc<Mutex<HashMap<String, WatchSession>>>,
+    /// Unified watcher daemon owning tab watches, background scan watches,
+    /// `CommonDirHub`, the multiplexed debounce scheduler, and the worker pool.
+    daemon: Arc<daemon::WatcherDaemon>,
 }
 
 /// Diagnostic snapshot for one active repository watch session.
@@ -137,19 +136,27 @@ impl WatcherState {
     /// Reports explicit diagnostic state (including Linux `inotify` `ENOSPC`
     /// watch-limit degradations) for all active watch sessions.
     pub fn diagnostics(&self) -> Vec<RepoWatchDiagnostic> {
-        let guard = crate::supervisor::lock_or_recover(&self.sessions);
-        let mut out: Vec<RepoWatchDiagnostic> = guard
-            .iter()
-            .map(|(path, session)| RepoWatchDiagnostic {
-                path: path.clone(),
-                degraded: session
-                    .registration
-                    .as_ref()
-                    .and_then(|reg| reg.degradation()),
-            })
-            .collect();
-        out.sort_by(|a, b| a.path.cmp(&b.path));
-        out
+        self.daemon.diagnostics()
+    }
+
+    pub(crate) fn same_daemon(&self, other: &WatcherState) -> bool {
+        Arc::ptr_eq(&self.daemon, &other.daemon)
+    }
+
+    pub(crate) fn start_scan_watch(&self, repo_path: String) -> Result<String, CommandError> {
+        self.daemon.start_scan_watch(repo_path)
+    }
+
+    pub(crate) fn stop_scan_watch(&self, repo_path: &str) -> Result<(), String> {
+        self.daemon.stop_scan_watch(repo_path)
+    }
+
+    pub(crate) fn scan_watched_roots(&self) -> Vec<String> {
+        self.daemon.scan_watched_roots()
+    }
+
+    pub(crate) fn has_tab_watch(&self, key: &str) -> bool {
+        self.daemon.has_tab_watch(key)
     }
 }
 
@@ -305,43 +312,21 @@ fn git_path_kind(path: &Path, internal_roots: &[PathBuf]) -> ChangeKind {
 }
 
 impl WatcherState {
-    fn lock_sessions(&self) -> Result<MutexGuard<'_, HashMap<String, WatchSession>>, String> {
-        Ok(crate::supervisor::lock_or_recover(&self.sessions))
-    }
-
     /// The filter of the watch on `key` (a canonical repository path). A path
     /// with no session (never watched, failed to register, parked, evicted,
     /// unwatched, or reaped by its own loop) has none, which is the same answer
     /// as a watch that cannot vouch: the caller reads.
-    fn filter_for(&self, key: &str) -> Option<Arc<filter::EventFilter>> {
-        let guard = self.lock_sessions().ok()?;
-        guard.get(key)?.filter.clone()
+    pub(crate) fn filter_for(&self, key: &str) -> Option<Arc<filter::EventFilter>> {
+        self.daemon.filter_for(key)
     }
 
     /// Canonical paths of repositories currently watched in this app instance.
     pub(crate) fn watched_roots(&self) -> Vec<String> {
-        let Ok(guard) = self.lock_sessions() else {
-            return Vec::new();
-        };
-        let mut keys: Vec<String> = guard.keys().cloned().collect();
-        keys.sort();
-        keys
-    }
-
-    /// Drops a reserved slot only if it is still the session we inserted.
-    /// Used when thread spawn fails after the sessions lock has been released.
-    fn abandon_watch_slot(&self, key: &str, stop: &Arc<StopSignal>) -> Result<(), String> {
-        let mut guard = self.lock_sessions()?;
-        let same = guard
-            .get(key)
-            .is_some_and(|session| Arc::ptr_eq(&session.stop, stop));
-        if same {
-            guard.remove(key);
-        }
-        Ok(())
+        self.daemon.watched_roots()
     }
 }
 
+#[cfg(test)]
 fn insert_watch_session(
     sessions: &mut HashMap<String, WatchSession>,
     key: &str,
@@ -470,7 +455,7 @@ impl IgnoreRules {
     /// A failed or truncated query keeps the built-in build-dir names and
     /// records why: it does not pretend the tree was scanned and found clean.
     fn load(repo: &Path) -> Self {
-        match git_text_with_timeout(
+        match crate::engine::git_cli::git_text_with_timeout(
             repo,
             &[
                 "ls-files",
@@ -1214,6 +1199,7 @@ fn next_wait(plan: &WaitPlan) -> Duration {
 /// `git_dir` is the liveness probe target, `internal_roots` scopes the
 /// noise filter (always contains `git_dir`, plus the common dir for linked
 /// worktrees), and `emit_path` is the payload handed to `on_change`.
+#[cfg(test)]
 struct WatchLoopContext {
     git_dir: std::path::PathBuf,
     internal_roots: Vec<std::path::PathBuf>,
@@ -1226,6 +1212,7 @@ struct WatchLoopContext {
 /// Why the debounce loop ended. The spawn-site supervisor logs every
 /// variant: a watch thread that dies silently leaves a stale UI and a leaked
 /// session slot — the failure mode nobody can diagnose after the fact.
+#[cfg(test)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum WatchLoopExit {
     /// `stop` flag set: deliberate teardown (unwatch).
@@ -1242,6 +1229,7 @@ enum WatchLoopExit {
 /// monotonic clock and the notify channel ([`RealLoopEnv`]); a test supplies a
 /// clock it advances itself and events it schedules, so the debounce rules run
 /// with no sleeping. Monomorphised, so production pays nothing for the seam.
+#[cfg(test)]
 trait LoopEnv {
     fn now(&self) -> Instant;
     /// The next event, waiting at most `wait`.
@@ -1254,8 +1242,10 @@ trait LoopEnv {
     fn try_next(&self, watcher: &RepoFileWatcher) -> Option<Result<Event, notify::Error>>;
 }
 
+#[cfg(test)]
 struct RealLoopEnv;
 
+#[cfg(test)]
 impl LoopEnv for RealLoopEnv {
     fn now(&self) -> Instant {
         Instant::now()
@@ -1272,6 +1262,7 @@ impl LoopEnv for RealLoopEnv {
     }
 }
 
+#[cfg(test)]
 fn run_watch_loop<F>(
     watcher: &RepoFileWatcher,
     ctx: WatchLoopContext,
@@ -1294,6 +1285,7 @@ where
     )
 }
 
+#[cfg(test)]
 fn run_watch_loop_with<E, F>(
     env: &E,
     watcher: &RepoFileWatcher,
@@ -1654,183 +1646,9 @@ where
     F: Fn(RepoChangedPayload) + Send + 'static,
     G: FnOnce(RepoGonePayload) + Send + 'static,
 {
-    #[cfg(test)]
-    eprintln!("watch setup {repo_path}: validate repository");
-    // A watch only reads: it registers OS watches on the work tree and the Git
-    // directory and runs `ls-files` through the bounded git runner. So it takes
-    // the same admission as a Git read, which an inert repository (its Git files
-    // name no program to run) passes without an approval. Staging, stashing and
-    // everything that runs the repository's own code stay on `validate_repo`.
-    let canonical = validate_repo_git_safe(&repo_path)?;
-    let key = canonical.to_string_lossy().into_owned();
-    #[cfg(test)]
-    eprintln!("watch setup {repo_path}: resolve git directory");
-    let git_dir = resolve_git_dir(&canonical)?;
-    // Bare repos have no separate worktree root (git dir == repo); a normal
-    // checkout and a linked worktree both do. The worktree watch is what makes
-    // unstaged edits fire `repo-changed` (recursive on macOS, top-level
-    // entries elsewhere; see `RepoFileWatcher::watch_repo`).
-    let worktree_root = if git_dir == canonical {
-        None
-    } else {
-        Some(canonical.clone())
-    };
-
-    let existing = {
-        let guard = state.lock_sessions()?;
-        match guard.get(&key) {
-            Some(session) => Some(session.registration.clone()),
-            None => {
-                if guard.len() >= MAX_WATCHES {
-                    return Err(format!("Too many watched repositories (max {MAX_WATCHES})").into());
-                }
-                None
-            }
-        }
-    };
-    if let Some(registration) = existing {
-        // A live watch: apply the scope now asked for, outside the sessions
-        // lock (it re-registers, which is an RPC to the file-event daemon).
-        if let (Some(registration), Some(scope)) = (registration, scope) {
-            registration.set_scope(scope);
-        }
-        return Ok(key);
-    }
-
-    // Linked worktrees keep refs/heads in the COMMON dir; watch it too so
-    // checkouts made in any worktree refresh every view of the repo.
-    #[cfg(test)]
-    eprintln!("watch setup {repo_path}: resolve common directory");
-    let common_dir = match resolve_git_common_dir(&canonical) {
-        Ok(dir) => Some(dir),
-        Err(e) => {
-            log::debug!(
-                target: "watcher",
-                "linked-worktree ref watching degraded for {key}: {e}", e = e.message()
-            );
-            None
-        }
-    };
-    #[cfg(test)]
-    eprintln!("watch setup {repo_path}: register native backend");
-    let mut watcher = RepoFileWatcher::watch_repo_scoped(
-        &git_dir,
-        worktree_root.as_deref(),
-        common_dir.as_deref(),
-        scope.unwrap_or_default(),
-    )?;
-
-    #[cfg(test)]
-    eprintln!("watch setup {repo_path}: reserve and launch session");
-    let (retired_tx, retired_rx) = std::sync::mpsc::channel();
-    let stop = {
-        let mut guard = state.lock_sessions()?;
-        match insert_watch_session(
-            &mut guard,
-            &key,
-            std::slice::from_ref(&repo_path),
-            Some(retired_rx),
-        )? {
-            None => return Ok(key),
-            Some(stop) => {
-                if let Some(session) = guard.get_mut(&key) {
-                    session.filter = Some(watcher.filter());
-                    session.registration = Some(watcher.registration());
-                }
-                stop
-            }
-        }
-    };
-    // Before the loop exists: a stop that lands in between is replayed here.
-    stop.arm(watcher.waker());
-
-    // Release the sessions mutex before spawn. Holding it across spawn can
-    // deadlock if the watch thread (or `on_change`) needs the same lock.
-    // The noise filter needs every watched git-internal root (private git dir
-    // plus the shared common dir) to scope its rules; the worktree root is
-    // deliberately NOT in this set — worktree-top-level files are content.
-    let mut internal_roots = vec![git_dir.clone()];
-    if let Some(common) = &common_dir {
-        if common != &git_dir && !internal_roots.contains(common) {
-            internal_roots.push(common.clone());
-        }
-    }
-    let emit_path = key.clone();
-    let thread_stop = stop.clone();
-    let session_stop = stop.clone();
-    let loop_sessions = state.sessions.clone();
-    if let Err(e) = crate::supervisor::spawn_one_of_many(
-        "gitpulse-fs-watch",
-        "file watcher",
-        move || {
-            // The loop runs under catch_unwind so a panic inside it can
-            // neither kill its thread silently nor leak the session slot:
-            // the supervisor logs the outcome and, on panic, performs the
-            // same ptr_eq-guarded reap the DeadRepo path uses.
-            let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                run_watch_loop(
-                    &watcher,
-                    WatchLoopContext {
-                        git_dir,
-                        internal_roots,
-                        emit_path: emit_path.clone(),
-                        timer_wakes: Default::default(),
-                    },
-                    thread_stop,
-                    Some(loop_sessions.clone()),
-                    session_stop.clone(),
-                    on_change,
-                )
-            }));
-            match result {
-                Ok(WatchLoopExit::Stopped) => {
-                    log::debug!(target: "watcher", "watch on {emit_path} stopped by request");
-                }
-                Ok(WatchLoopExit::DeadRepo) => {
-                    log::info!(target: "watcher", "watch on {emit_path} ended: repository disappeared");
-                    // One announcement, not a change: nothing may refresh a
-                    // path that no longer exists.
-                    on_gone(RepoGonePayload {
-                        path: emit_path.clone(),
-                    });
-                }
-                Ok(WatchLoopExit::EventStreamClosed) => {
-                    log::warn!(
-                        target: "watcher",
-                        "watch event stream closed unexpectedly for {emit_path}; \
-                         UI refresh for this repo is dead until it is re-watched"
-                    );
-                }
-                Err(panic) => {
-                    crate::supervisor::note_stopped("file watcher", &*panic);
-                    log::error!(
-                        target: "watcher",
-                        "fs-watch thread PANICKED for {emit_path}: {}; reaping session slot",
-                        panic_payload_text(&*panic)
-                    );
-                    if let Ok(mut guard) = loop_sessions.lock() {
-                        if guard
-                            .get(&emit_path)
-                            .is_some_and(|session| Arc::ptr_eq(&session.stop, &session_stop))
-                        {
-                            guard.remove(&emit_path);
-                        }
-                    }
-                }
-            }
-            // Release the callback and native handles before acknowledging
-            // retirement. No sessions mutex is held while waiting here.
-            let retired = watcher.shutdown();
-            if let Err(error) = &retired {
-                log::warn!(target: "watcher", "{emit_path}: {error}");
-            }
-            let _ = retired_tx.send(retired);
-        },
-    ) {
-        let _ = state.abandon_watch_slot(&key, &stop);
-        return Err(format!("Failed to start watcher: {}", e).into());
-    }
-    Ok(key)
+    state
+        .daemon
+        .start_tab_watch(repo_path, scope, on_change, on_gone)
 }
 
 /// Purely lexical normalizations of `repo_path` that stay valid even when
@@ -1858,37 +1676,7 @@ fn lexical_normalizations(repo_path: &str) -> Vec<String> {
 }
 
 pub fn unwatch(state: &WatcherState, repo_path: String) -> Result<(), String> {
-    let keys = watch_lookup_keys(&repo_path);
-    let mut guard = state.lock_sessions()?;
-    let mut retired = Vec::new();
-    // Pass 1: exact matches against map keys. Covers the healthy case where
-    // canonicalization still works.
-    for key in keys {
-        if let Some(session) = guard.remove(&key) {
-            retired.push(session);
-        }
-    }
-    // Pass 2: post-deletion recovery. The directory is gone, so the
-    // canonicalize()/validate_repo() lookups above failed; fall back to
-    // lexical variants matched against both the map keys and every spelling
-    // recorded when each session was created.
-    let lexical = lexical_normalizations(&repo_path);
-    let stale: Vec<String> = guard
-        .iter()
-        .filter(|(key, session)| {
-            lexical.iter().any(|candidate| {
-                key == &candidate || session.aliases.iter().any(|alias| alias == candidate)
-            })
-        })
-        .map(|(key, _)| key.clone())
-        .collect();
-    for key in stale {
-        if let Some(session) = guard.remove(&key) {
-            retired.push(session);
-        }
-    }
-    drop(guard);
-    retire_sessions(retired)
+    state.daemon.unwatch_tab(repo_path)
 }
 
 /// The status of `repo_path`: `read`'s answer, or, when `may_reuse` and the
@@ -1939,17 +1727,12 @@ where
 }
 
 pub fn unwatch_all(state: &WatcherState) -> Result<(), String> {
-    let retired = state
-        .lock_sessions()?
-        .drain()
-        .map(|(_, session)| session)
-        .collect();
-    retire_sessions(retired)
+    state.daemon.unwatch_all()
 }
 
 /// Signal every session first, then share one deadline across all receipts.
-/// Reaping and callbacks may use the sessions mutex, so callers release it
-/// before entering this function. A timeout is a failed shutdown, never success.
+/// Kept for legacy retirement unit tests.
+#[cfg(test)]
 fn retire_sessions(mut sessions: Vec<WatchSession>) -> Result<(), String> {
     let deadline = Instant::now() + Duration::from_secs(3);
     for session in &sessions {
@@ -2088,16 +1871,15 @@ mod tests {
 
     impl WatcherState {
         fn begin_watch_slot(&self, key: &str) -> Result<bool, String> {
-            let mut guard = self.lock_sessions()?;
-            Ok(insert_watch_session(&mut guard, key, &[], None)?.is_some())
+            self.daemon.begin_watch_slot(key)
         }
 
         fn watch_count(&self) -> Result<usize, String> {
-            Ok(self.lock_sessions()?.len())
+            Ok(self.daemon.watch_count())
         }
 
         fn is_watching(&self, key: &str) -> Result<bool, String> {
-            Ok(self.lock_sessions()?.contains_key(key))
+            Ok(self.daemon.is_watching(key))
         }
     }
 
@@ -2599,7 +2381,8 @@ mod tests {
         let git_dir = root.join(".git");
         let key = root.to_string_lossy().into_owned();
         let state = WatcherState::default();
-        let stop = insert_watch_session(&mut state.lock_sessions().unwrap(), &key, &[], None)
+        let sessions: Arc<Mutex<HashMap<String, WatchSession>>> = Default::default();
+        let stop = insert_watch_session(&mut sessions.lock().unwrap(), &key, &[], None)
             .unwrap()
             .unwrap();
         let mut watcher = RepoFileWatcher::watch(&git_dir).unwrap();
@@ -2615,13 +2398,13 @@ mod tests {
                 timer_wakes: Default::default(),
             },
             stop.clone(),
-            Some(state.sessions.clone()),
+            Some(sessions.clone()),
             stop,
             |_| panic!("a closed backend must not invent a change"),
         );
         assert_eq!(exit, WatchLoopExit::EventStreamClosed);
         assert_eq!(
-            state.watch_count().unwrap(),
+            sessions.lock().unwrap().len(),
             0,
             "a dead backend must release its slot so rewatch actually starts a backend"
         );
@@ -2637,16 +2420,15 @@ mod tests {
         let root = dir.path().canonicalize().unwrap();
         let git_dir = root.join(".git");
         let key = root.to_string_lossy().into_owned();
-        let state = WatcherState::default();
-        let stop = insert_watch_session(&mut state.lock_sessions().unwrap(), &key, &[], None)
+        let sessions: Arc<Mutex<HashMap<String, WatchSession>>> = Default::default();
+        let stop = insert_watch_session(&mut sessions.lock().unwrap(), &key, &[], None)
             .unwrap()
             .unwrap();
         // Keep the old generation alive while its replacement owns the slot.
-        let old_session = state.lock_sessions().unwrap().remove(&key).unwrap();
-        let replacement =
-            insert_watch_session(&mut state.lock_sessions().unwrap(), &key, &[], None)
-                .unwrap()
-                .unwrap();
+        let old_session = sessions.lock().unwrap().remove(&key).unwrap();
+        let replacement = insert_watch_session(&mut sessions.lock().unwrap(), &key, &[], None)
+            .unwrap()
+            .unwrap();
         let mut watcher = RepoFileWatcher::watch(&git_dir).unwrap();
         let (sender, receiver) = std::sync::mpsc::channel();
         drop(sender);
@@ -2660,19 +2442,21 @@ mod tests {
                 timer_wakes: Default::default(),
             },
             stop.clone(),
-            Some(state.sessions.clone()),
+            Some(sessions.clone()),
             stop,
             |_| panic!("a closed backend must not invent a change"),
         );
         assert_eq!(exit, WatchLoopExit::EventStreamClosed);
-        assert_eq!(state.watch_count().unwrap(), 1);
+        assert_eq!(sessions.lock().unwrap().len(), 1);
         assert!(Arc::ptr_eq(
-            &state.lock_sessions().unwrap().get(&key).unwrap().stop,
+            &sessions.lock().unwrap().get(&key).unwrap().stop,
             &replacement
         ));
         assert!(!replacement.is_stopped());
         drop(old_session);
-        unwatch_all(&state).unwrap();
+        let remaining: Vec<WatchSession> =
+            sessions.lock().unwrap().drain().map(|(_, s)| s).collect();
+        retire_sessions(remaining).unwrap();
     }
 
     #[test]
@@ -2701,16 +2485,16 @@ mod tests {
 
     #[test]
     fn retirement_signals_every_session_before_waiting_and_reports_lost_receipts() {
-        let state = WatcherState::default();
+        let sessions: Arc<Mutex<HashMap<String, WatchSession>>> = Default::default();
         let (tx1, rx1) = std::sync::mpsc::channel();
         let (tx2, rx2) = std::sync::mpsc::channel();
-        let one = insert_watch_session(&mut state.lock_sessions().unwrap(), "one", &[], Some(rx1))
+        let one = insert_watch_session(&mut sessions.lock().unwrap(), "one", &[], Some(rx1))
             .unwrap()
             .unwrap();
-        let two = insert_watch_session(&mut state.lock_sessions().unwrap(), "two", &[], Some(rx2))
+        let two = insert_watch_session(&mut sessions.lock().unwrap(), "two", &[], Some(rx2))
             .unwrap()
             .unwrap();
-        let state_for_worker = state.clone();
+        let sessions_for_worker = sessions.clone();
         let worker = thread::spawn(move || {
             let deadline = Instant::now() + Duration::from_secs(2);
             while !(one.is_stopped() && two.is_stopped()) {
@@ -2721,25 +2505,22 @@ mod tests {
                 thread::yield_now();
             }
             assert_eq!(
-                state_for_worker.watch_count().unwrap(),
+                sessions_for_worker.lock().unwrap().len(),
                 0,
                 "retirement cannot hold the sessions mutex"
             );
             tx1.send(Ok(())).unwrap();
             tx2.send(Ok(())).unwrap();
         });
-        unwatch_all(&state).unwrap();
+        let retired: Vec<WatchSession> = sessions.lock().unwrap().drain().map(|(_, s)| s).collect();
+        retire_sessions(retired).unwrap();
         worker.join().unwrap();
         let (lost, receipt) = std::sync::mpsc::channel();
-        insert_watch_session(
-            &mut state.lock_sessions().unwrap(),
-            "lost",
-            &[],
-            Some(receipt),
-        )
-        .unwrap();
+        insert_watch_session(&mut sessions.lock().unwrap(), "lost", &[], Some(receipt)).unwrap();
         drop(lost);
-        assert!(unwatch_all(&state)
+        let lost_retired: Vec<WatchSession> =
+            sessions.lock().unwrap().drain().map(|(_, s)| s).collect();
+        assert!(retire_sessions(lost_retired)
             .unwrap_err()
             .contains("not acknowledged"));
     }
@@ -6895,11 +6676,9 @@ mod tests {
                 vec![root.join(".git")],
                 notify::RecursiveMode::Recursive,
             );
-            {
-                let mut guard = state.lock_sessions().unwrap();
-                insert_watch_session(&mut guard, path, &[], None).unwrap();
-                guard.get_mut(path).unwrap().filter = Some(Arc::clone(&filter));
-            }
+            state
+                .daemon
+                .insert_test_filter_slot(path, Arc::clone(&filter));
             filter
                 .skip()
                 .set_timings(Duration::from_millis(400), Duration::from_millis(200));
