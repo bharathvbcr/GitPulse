@@ -104,12 +104,17 @@ export function ControlPlaneProvider({
   const [state, setState] = useState<ControlPlaneState>(() => client.getState());
 
   useEffect(() => {
-    hostEpochRef.current = client.getState().hostEpoch;
+    const initial = client.getState();
+    hostEpochRef.current = initial.hostEpoch;
+    setState(initial);
     const unsub = client.subscribe((next) => {
       hostEpochRef.current = next.hostEpoch;
       setState(next);
     });
-    return unsub;
+    return () => {
+      unsub();
+      client.disconnect();
+    };
   }, [client]);
 
   // Initialize hardware P-256 + Keychain/Keystore identity public keys (NEVER private bytes)

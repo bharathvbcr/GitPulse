@@ -3,6 +3,11 @@ import { useLocalSearchParams, useRouter } from "expo-router";
 import { BlastRadiusCard } from "@/components/BlastRadiusCard";
 import { CapabilityBadge } from "@/components/CapabilityBadge";
 import { DiffSummaryCard } from "@/components/DiffSummaryCard";
+import {
+  FreshnessBanner,
+  RelativeUpdateStamp,
+  TicketExpiryBadge,
+} from "@/components/FreshnessBanner";
 import { SteeringBar } from "@/components/SteeringBar";
 import { SubagentTree } from "@/components/SubagentTree";
 import { deriveCapabilityBadges } from "@/protocol/types";
@@ -17,19 +22,23 @@ export default function SessionDetailScreen() {
 
   const decodedKey = key ? decodeURIComponent(key) : "";
   const session = state.sessions.find((s) => s.session_key === decodedKey);
+  const isReadOnly = state.connectionState !== "connected";
 
   if (!session) {
     return (
-      <ScreenLayout scroll={false} keyboardAvoiding={false} style={styles.emptyWrap}>
-        <Text style={styles.emptyTitle}>Session Not Found</Text>
-        <Text style={styles.emptyBody}>Session `{decodedKey}` is no longer active.</Text>
-        <Button
-          variant="secondary"
-          fullWidth
-          label="Return to Inbox"
-          onPress={() => router.back()}
-          style={styles.backBtn}
-        />
+      <ScreenLayout scroll={false} keyboardAvoiding={false}>
+        <FreshnessBanner padded />
+        <View style={styles.emptyWrap}>
+          <Text style={styles.emptyTitle}>Session Not Found</Text>
+          <Text style={styles.emptyBody}>Session `{decodedKey}` is no longer active.</Text>
+          <Button
+            variant="secondary"
+            fullWidth
+            label="Return to Inbox"
+            onPress={() => router.back()}
+            style={styles.backBtn}
+          />
+        </View>
       </ScreenLayout>
     );
   }
@@ -41,7 +50,9 @@ export default function SessionDetailScreen() {
 
   return (
     <ScreenLayout>
-      <View style={styles.headerCard}>
+      <FreshnessBanner />
+
+      <View style={[styles.headerCard, isReadOnly && styles.cachedCard]}>
         <View style={styles.rowBetween}>
           <Text style={styles.repoLabel} numberOfLines={1}>
             {session.repo_label}
@@ -65,6 +76,8 @@ export default function SessionDetailScreen() {
 
         <SubagentTree subagents={session.active_subagents} />
 
+        <RelativeUpdateStamp timestampMs={session.updated_at_ms} cached={isReadOnly} />
+
         <Button
           variant="secondary"
           fullWidth
@@ -83,12 +96,22 @@ export default function SessionDetailScreen() {
         <View style={styles.section}>
           <Text style={styles.sectionTitle}>Pending Approvals</Text>
           {sessionTickets.map((ticket) => (
-            <View key={ticket.ticket_id} style={styles.approvalPill}>
-              <Text style={styles.approvalTitle} numberOfLines={1}>
-                {ticket.tool_name} • {ticket.input_sha256.slice(0, 12)}…
-              </Text>
+            <View
+              key={ticket.ticket_id}
+              style={[styles.approvalPill, isReadOnly && styles.cachedCard]}
+            >
+              <View style={styles.rowBetween}>
+                <Text style={styles.approvalTitle} numberOfLines={1}>
+                  {ticket.tool_name} • {ticket.input_sha256.slice(0, 12)}…
+                </Text>
+                <TicketExpiryBadge expiresAtSec={ticket.expires_at} />
+              </View>
               <Text style={styles.approvalSub}>
-                Hardware-signed confirmation required on native sheet
+                {isReadOnly
+                  ? state.connectionState === "revoked"
+                    ? "Revoked · Signing disabled"
+                    : "Offline · Signing disabled"
+                  : "Hardware-signed confirmation required on native sheet"}
               </Text>
               <Button
                 size="sm"
@@ -108,17 +131,23 @@ export default function SessionDetailScreen() {
         </View>
       )}
 
-      {session.blast_radius && <BlastRadiusCard summary={session.blast_radius} />}
+      {session.blast_radius && (
+        <View style={isReadOnly ? styles.cachedCard : undefined}>
+          <BlastRadiusCard summary={session.blast_radius} />
+        </View>
+      )}
 
-      <DiffSummaryCard
-        files={session.diff_files ?? []}
-        onOpenFullScreen={() =>
-          router.push({
-            pathname: "/sessions/[key]/diff",
-            params: { key: encodeURIComponent(session.session_key) },
-          })
-        }
-      />
+      <View style={isReadOnly ? styles.cachedCard : undefined}>
+        <DiffSummaryCard
+          files={session.diff_files ?? []}
+          onOpenFullScreen={() =>
+            router.push({
+              pathname: "/sessions/[key]/diff",
+              params: { key: encodeURIComponent(session.session_key) },
+            })
+          }
+        />
+      </View>
 
       <SteeringBar session={session} />
     </ScreenLayout>
@@ -126,7 +155,8 @@ export default function SessionDetailScreen() {
 }
 
 const styles = StyleSheet.create({
-  emptyWrap: { justifyContent: "center", padding: spacing.xl },
+  cachedCard: { opacity: 0.72 },
+  emptyWrap: { flex: 1, justifyContent: "center", padding: spacing.xl },
   emptyTitle: { color: colors.text, fontSize: 18, fontWeight: "800" },
   emptyBody: { color: colors.textMuted, fontSize: 13, marginTop: 6 },
   backBtn: { marginTop: spacing.lg },
@@ -184,7 +214,7 @@ const styles = StyleSheet.create({
     padding: spacing.md,
     marginBottom: spacing.sm,
   },
-  approvalTitle: { color: colors.warning, fontWeight: "800", fontSize: 14 },
+  approvalTitle: { color: colors.warning, fontWeight: "800", fontSize: 14, flexShrink: 1 },
   approvalSub: { color: colors.text, fontSize: 12, marginTop: 2 },
   approvalAction: { marginTop: spacing.sm },
 });

@@ -3,9 +3,11 @@ import { StyleSheet, Text, View } from "react-native";
 import { useLocalSearchParams } from "expo-router";
 import { WebView } from "react-native-webview";
 import { WaylodeCrypto } from "@waylode/crypto";
-import { isPtyInputUnlocked } from "@/client/ControlPlaneClient";
+import { FreshnessBanner } from "@/components/FreshnessBanner";
 import { PtyAccessoryBar } from "@/components/PtyAccessoryBar";
 import { useControlPlane } from "@/state/ControlPlaneContext";
+import { getPtyActionGate } from "@/state/freshness";
+import { useNowTick } from "@/state/useNowTick";
 import { colors, spacing } from "@/theme/tokens";
 import { Button, ScreenLayout } from "@/ui";
 
@@ -71,28 +73,38 @@ export default function PtyDrawerScreen() {
   // `WebViewProps & P`, which collapses to `never` for the default; `unknown` is the identity.
   const webViewRef = useRef<WebView<unknown>>(null);
   const [biometricAttestedAtMs, setBiometricAttestedAtMs] = useState<number | null>(null);
-  const [nowMs, setNowMs] = useState(() => Date.now());
+  const nowMs = useNowTick(true, 1000);
   const [stepUpError, setStepUpError] = useState<string | null>(null);
 
   const grant = state.ptyGrants[decodedKey];
   const deviceId = deviceKeys?.device_id ?? "mobile-pending";
+  const isConnected = state.connectionState === "connected";
+  const sessionActive = state.sessions.some((s) => s.session_key === decodedKey);
 
-  const inputUnlocked = isPtyInputUnlocked({
+  const ptyGate = getPtyActionGate({
+    connectionState: state.connectionState,
+    sessionActive,
     grant,
     sessionKey: decodedKey,
     deviceId,
     biometricAttestedAtMs,
     nowMs,
   });
+  const inputUnlocked = ptyGate.inputUnlocked;
 
-  // Periodic tick to auto-relock immediately when time-boxed Desktop consent expires
+  // Auto-relock immediately on unmount
   useEffect(() => {
-    const id = setInterval(() => setNowMs(Date.now()), 1000);
     return () => {
-      clearInterval(id);
       setBiometricAttestedAtMs(null);
     };
   }, []);
+
+  // Auto-relock immediately on disconnect or when the session disappears from host state
+  useEffect(() => {
+    if (!isConnected || !sessionActive) {
+      setBiometricAttestedAtMs(null);
+    }
+  }, [isConnected, sessionActive]);
 
   // Stream read-only PTY output into quarantined WebView
   useEffect(() => {
@@ -106,6 +118,9 @@ export default function PtyDrawerScreen() {
   }, [client, decodedKey]);
 
   const handleBiometricUnlock = async () => {
+    if (!ptyGate.canStepUp) {
+      return;
+    }
     setStepUpError(null);
     const result = await WaylodeCrypto.authenticateBiometricStepUp(
       `Unlock time-boxed PTY input for ${decodedKey}`,
@@ -124,6 +139,8 @@ export default function PtyDrawerScreen() {
 
   return (
     <ScreenLayout scroll={false} keyboardAvoiding={false} edges={["left", "right"]}>
+      <FreshnessBanner padded />
+
       {/* Opus P0-7 Read-Only / Consent Status Banner */}
       <View style={[styles.banner, inputUnlocked ? styles.bannerUnlocked : styles.bannerLocked]}>
         <Text style={styles.bannerTitle}>
@@ -132,14 +149,14 @@ export default function PtyDrawerScreen() {
             : "READ-ONLY PTY STREAM (Opus P0-7)"}
         </Text>
         <Text style={styles.bannerBody}>
-          {!grant || remainingSec <= 0
-            ? "Desktop has not granted active time-boxed `pty.input` consent for this session. Grant consent from Waylode Desktop first."
-            : inputUnlocked
-              ? `Audit ID: ${grant.audit_id}. Input auto-relocks on expiry or drawer close.`
+          {ptyGate.reason
+            ? ptyGate.reason
+            : inputUnlocked && grant
+              ? `Audit ID: ${grant.audit_id}. Input auto-relocks on expiry, disconnect, or drawer close.`
               : `Desktop consent granted (${remainingSec}s remaining). Complete biometric step-up to unlock input.`}
         </Text>
 
-        {grant && remainingSec > 0 && !inputUnlocked && (
+        {ptyGate.canStepUp && (
           <Button
             variant="warning"
             fullWidth
@@ -171,10 +188,11 @@ export default function PtyDrawerScreen() {
         allowUniversalAccessFromFileURLs={false}
       />
 
-      {/* Native Accessory Bar — strictly disabled when read-only */}
+      {/* Native Accessory Bar — strictly disabled when read-only, disconnected, or session inactive */}
       <PtyAccessoryBar
         enabled={inputUnlocked}
         onSendSequence={(seq) => {
+          if (!inputUnlocked) return;
           sendPtyInput(decodedKey, encodeUtf8ToBase64(seq), biometricAttestedAtMs);
         }}
       />

@@ -1,8 +1,9 @@
-import { useMemo, useState } from "react";
+import { useEffect, useMemo, useState } from "react";
 import { StyleSheet, Text, View } from "react-native";
 import { useLocalSearchParams, useRouter } from "expo-router";
 import type { NativeApprovalSheetOutcome } from "@waylode/crypto";
 import { DiffHunkList } from "@/components/DiffHunkList";
+import { FreshnessBanner } from "@/components/FreshnessBanner";
 import { extractApprovalDiffFiles } from "@/diff/mobileDiff";
 import {
   deriveWorktreeLabel,
@@ -10,6 +11,8 @@ import {
   resolveTicketSession,
 } from "@/state/approvalSheetHelpers";
 import { useControlPlane } from "@/state/ControlPlaneContext";
+import { getApprovalActionGate, getTicketExpiryState } from "@/state/freshness";
+import { useNowTick } from "@/state/useNowTick";
 import { colors, radii, spacing } from "@/theme/tokens";
 import { Button, MonoText, ScreenLayout } from "@/ui";
 
@@ -32,6 +35,10 @@ export default function ApprovalTicketScreen() {
   const [outcome, setOutcome] = useState<NativeApprovalSheetOutcome | null>(null);
   const [busy, setBusy] = useState(false);
 
+  useEffect(() => {
+    setOutcome(null);
+  }, [ticketId]);
+
   const ticket = state.openTickets.find((t) => t.ticket_id === ticketId);
   const matchingSession = useMemo(
     () => (ticket ? resolveTicketSession(state.sessions, ticket) : undefined),
@@ -42,26 +49,49 @@ export default function ApprovalTicketScreen() {
     () => (ticket ? extractApprovalDiffFiles(ticket, matchingSession) : []),
     [ticket, matchingSession],
   );
+  const nowMs = useNowTick(Boolean(ticket), 1000);
 
   if (!ticket) {
     return (
-      <ScreenLayout scroll={false} keyboardAvoiding={false} style={styles.emptyWrap}>
-        <Text style={styles.emptyTitle}>Ticket No Longer Pending</Text>
-        <Text style={styles.emptyBody}>
-          This approval request was already resolved locally on desktop, cancelled (user returned
-          or pressed Esc/Ctrl-C), or expired.
-        </Text>
-        <Button
-          variant="secondary"
-          fullWidth
-          label="Return to Inbox"
-          onPress={() => router.back()}
-        />
+      <ScreenLayout scroll={false} keyboardAvoiding={false}>
+        <FreshnessBanner padded />
+        <View style={styles.emptyWrap}>
+          <Text style={styles.emptyTitle}>Ticket No Longer Pending</Text>
+          <Text style={styles.emptyBody}>
+            This approval request was already resolved locally on desktop, cancelled (user returned
+            or pressed Esc/Ctrl-C), or expired.
+          </Text>
+          <Button
+            variant="secondary"
+            fullWidth
+            label="Return to Inbox"
+            onPress={() => router.back()}
+          />
+        </View>
       </ScreenLayout>
     );
   }
 
+  const expiry = getTicketExpiryState(ticket.expires_at, nowMs);
+  const gate = getApprovalActionGate({
+    connectionState: state.connectionState,
+    resyncing: state.resyncing,
+    expiresAtSec: ticket.expires_at,
+    nowMs,
+    busy,
+  });
+
   const handleOpenNativeSheet = async () => {
+    const liveGate = getApprovalActionGate({
+      connectionState: state.connectionState,
+      resyncing: state.resyncing,
+      expiresAtSec: ticket.expires_at,
+      nowMs: Date.now(),
+      busy,
+    });
+    if (!liveGate.allowed) {
+      return;
+    }
     setBusy(true);
     try {
       const result = await executeNativeApprovalSheet(launchNativeApprovalSheet, ticket);
@@ -71,11 +101,11 @@ export default function ApprovalTicketScreen() {
     }
   };
 
-  const expiresInSec = Math.max(0, ticket.expires_at - Math.floor(Date.now() / 1000));
-
   return (
     <ScreenLayout keyboardAvoiding={false}>
-      <View style={styles.card}>
+      <FreshnessBanner />
+
+      <View style={[styles.card, state.connectionState !== "connected" && styles.cachedCard]}>
         <Text style={styles.kicker}>
           {ticket.harness.toUpperCase()} • {ticket.channel}
         </Text>
@@ -117,8 +147,10 @@ export default function ApprovalTicketScreen() {
             </MonoText>
           </View>
           <View style={styles.metaLine}>
-            <MonoText style={styles.metaKey}>Expires in:</MonoText>
-            <MonoText style={styles.metaAccent}>{expiresInSec}s</MonoText>
+            <MonoText style={styles.metaKey}>{expiry.expired ? "Status:" : "Expires in:"}</MonoText>
+            <MonoText style={[styles.metaAccent, expiry.expired && styles.expiredRow]}>
+              {expiry.expired ? "Expired (0s)" : `${expiry.remainingSec}s`}
+            </MonoText>
           </View>
         </View>
 
@@ -143,13 +175,9 @@ export default function ApprovalTicketScreen() {
           variant="success"
           fullWidth
           style={styles.launchBtn}
-          disabled={busy}
+          disabled={!gate.allowed}
           loading={busy}
-          label={
-            busy
-              ? "Waiting for Biometric Signature..."
-              : "Inspect Full Payload & Decide (Native Sheet)"
-          }
+          label={gate.reason ?? "Inspect Full Payload & Decide (Native Sheet)"}
           onPress={handleOpenNativeSheet}
         />
 
@@ -186,7 +214,9 @@ export default function ApprovalTicketScreen() {
 }
 
 const styles = StyleSheet.create({
+  cachedCard: { opacity: 0.78 },
   emptyWrap: {
+    flex: 1,
     justifyContent: "center",
     padding: spacing.xl,
   },
@@ -238,6 +268,7 @@ const styles = StyleSheet.create({
     fontSize: 15,
     fontWeight: "700",
   },
+  expiredRow: { color: colors.danger, fontWeight: "700" },
   securityNotice: {
     marginTop: spacing.md,
     backgroundColor: colors.infoBg,
