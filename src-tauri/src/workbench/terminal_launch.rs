@@ -43,6 +43,14 @@ struct Preparation {
     queue_id: Option<String>,
     #[serde(default)]
     member_id: Option<String>,
+    #[serde(default)]
+    start_point: Option<String>,
+    #[serde(default)]
+    branch_name: Option<String>,
+    #[serde(default)]
+    worktree_path: Option<String>,
+    #[serde(default)]
+    mavi_thread_key: Option<String>,
 }
 
 fn parse(input: &str) -> Result<Preparation, WorkbenchError> {
@@ -250,6 +258,10 @@ pub(super) fn prepare_managed(
     input: &str,
 ) -> Result<Value, WorkbenchError> {
     prepare_kind(state, input, "managed")
+}
+
+pub(super) fn prepare_mavi(state: &WorkbenchState, input: &str) -> Result<Value, WorkbenchError> {
+    prepare_kind(state, input, "mavi")
 }
 
 /// Refuses a managed provider the *installed* harness has no adapter for,
@@ -670,7 +682,7 @@ fn prepare_in(
     // a machine at its limit is the thing the governor exists to stop.
     admit_launch(crate::sysload::Site::CheckoutProbe, repo_path)?;
     let checkout = checkout(repo_path)?;
-    let body = json!({
+    let mut body = json!({
         "model_choice": model_choice,
         "id":input.id, "request_id":input.request_id, "expected_revision":0,
         "kind":kind,
@@ -687,6 +699,20 @@ fn prepare_in(
         // applies to the next one. The store owns the bound and the count.
         "max_active_runs": state.live_runs(),
     });
+    if let Some(obj) = body.as_object_mut() {
+        if let Some(ref start_point) = input.start_point {
+            obj.insert("start_point".into(), json!(start_point));
+        }
+        if let Some(ref branch_name) = input.branch_name {
+            obj.insert("branch_name".into(), json!(branch_name));
+        }
+        if let Some(ref worktree_path) = input.worktree_path {
+            obj.insert("worktree_path".into(), json!(worktree_path));
+        }
+        if let Some(ref mavi_thread_key) = input.mavi_thread_key {
+            obj.insert("mavi_thread_key".into(), json!(mavi_thread_key));
+        }
+    }
     let prepare = || state.with_store(|store| query(store, "runs.prepare", &body.to_string()));
     capacity_hint(match prepare() {
         // The slot may be held by an attempt whose owner died. Release what
@@ -934,6 +960,64 @@ pub(super) fn bind_terminal_thread(
         "owner_id": owner_id,
         "session_id": ask.session_id,
         "provider_thread_id": canonical_thread,
+    });
+    state.with_store(|store| query(store, "runs.bind_thread", &payload.to_string()))
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct BindMaviThread {
+    id: String,
+    mavi_thread_key: String,
+}
+
+/// Binds a prepared or active `mavi` workbench attempt to the local Mavi
+/// thread key created for it, delegating to `runs.bind_thread`.
+pub(super) fn bind_mavi_thread(
+    state: &WorkbenchState,
+    input: &str,
+) -> Result<Value, WorkbenchError> {
+    if input.len() > 4096 || !input.trim_start().starts_with('{') {
+        return Err(WorkbenchError::new(
+            "invalid_input",
+            "Mavi thread binding must be a JSON object of at most 4 KiB.",
+        ));
+    }
+    let ask: BindMaviThread = serde_json::from_str(input)
+        .map_err(|e| WorkbenchError::new("invalid_input", e.to_string()))?;
+    if !super::is_record_id(&ask.id) {
+        return Err(WorkbenchError::new(
+            "invalid_input",
+            "Mavi thread binding requires a valid attempt identity.",
+        ));
+    }
+    let key = ask.mavi_thread_key.trim();
+    if key.is_empty() || key.len() > 256 || key.chars().any(char::is_control) {
+        return Err(WorkbenchError::new(
+            "invalid_input",
+            "Mavi thread binding requires a non-empty thread key.",
+        ));
+    }
+    let saved =
+        state.with_store(|store| query(store, "runs.get", &json!({"id": ask.id}).to_string()))?;
+    let item = &saved["item"];
+    if item["kind"] != "mavi" {
+        return Err(WorkbenchError::new(
+            "run_kind_mismatch",
+            "Mavi thread binding applies only to mavi attempts.",
+        ));
+    }
+    if item["mavi_thread_key"].as_str() == Some(key) {
+        return Ok(saved);
+    }
+    let revision = item["revision"].as_u64().ok_or_else(|| {
+        WorkbenchError::new("protocol_error", "The attempt has no valid revision.")
+    })?;
+    let payload = json!({
+        "id": ask.id,
+        "request_id": format!("bind-mavi-{}", ask.id),
+        "expected_revision": revision,
+        "mavi_thread_key": key,
     });
     state.with_store(|store| query(store, "runs.bind_thread", &payload.to_string()))
 }
@@ -2825,5 +2909,54 @@ mod tests {
             .request("queue.get", &json!({"id": "q-1"}).to_string())
             .unwrap();
         assert_eq!(queue["item"]["members"][0]["run_id"], "run-leased");
+    }
+
+    #[test]
+    fn mavi_preparation_persists_worktree_metadata_and_binds_thread_key() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = git_repo(dir.path());
+        let state = host(&dir.path().join("profile.db"));
+        seed(&state, &root);
+
+        let mut req = prepare(&root);
+        req["id"] = json!("run-mavi-1");
+        req["request_id"] = json!("prepare-mavi-1");
+        req["start_point"] = json!("release/2.4");
+        req["branch_name"] = json!("mavi/custom-branch");
+        req["worktree_path"] = json!(root.to_str().unwrap());
+
+        let prepared = state
+            .request("runs.prepare_mavi", &req.to_string())
+            .unwrap();
+        assert_eq!(prepared["item"]["kind"], "mavi");
+        assert_eq!(prepared["item"]["state"], "prepared");
+        assert_eq!(prepared["item"]["start_point"], "release/2.4");
+        assert_eq!(prepared["item"]["branch_name"], "mavi/custom-branch");
+
+        let bound = state
+            .request(
+                "runs.bind_mavi_thread",
+                &json!({
+                    "id": "run-mavi-1",
+                    "mavi_thread_key": "local:thread-xyz"
+                })
+                .to_string(),
+            )
+            .unwrap();
+        assert_eq!(bound["item"]["state"], "running");
+        assert_eq!(bound["item"]["mavi_thread_key"], "local:thread-xyz");
+
+        // Idempotent bind with same key succeeds
+        let again = state
+            .request(
+                "runs.bind_mavi_thread",
+                &json!({
+                    "id": "run-mavi-1",
+                    "mavi_thread_key": "local:thread-xyz"
+                })
+                .to_string(),
+            )
+            .unwrap();
+        assert_eq!(again["item"]["mavi_thread_key"], "local:thread-xyz");
     }
 }

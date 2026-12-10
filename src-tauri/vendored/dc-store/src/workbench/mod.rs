@@ -28,7 +28,7 @@ pub use backups::{
 pub use briefs::{AGENT_GUIDANCE, AGENT_GUIDANCE_HEADING};
 pub use legacy::Retired;
 pub(crate) use legacy::{require_retired as require_legacy_retired, retire as retire_legacy_tasks};
-pub use runs::{DEFAULT_ACTIVE_RUNS, MAX_ACTIVE_RUNS_CEILING};
+pub use runs::{DEFAULT_ACTIVE_RUNS, MAX_ACTIVE_RUNS_CEILING, RUN_KINDS};
 
 use crate::Store;
 use input::Input;
