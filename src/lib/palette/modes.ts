@@ -8,8 +8,48 @@
  */
 
 export type PaletteMode = "commands" | "files" | "repositories" | "commits" | "branches" | "symbols" | "workspace" | "help";
+export type PaletteScope = "all" | "code" | "git" | "commands";
 
 export const MAX_QUERY_LENGTH = 256;
+
+/**
+ * Plain-language top-level scopes shown as the command palette's four tabs.
+ * Legacy punctuation prefixes (`>`, `/`, `%`, `#`, `@`, `:`, `::`, `?`) stay
+ * supported as power-user shortcuts that auto-select the matching scope.
+ */
+export const PALETTE_SCOPES: ReadonlyArray<{ scope: PaletteScope; label: string; hint: string }> = [
+  { scope: "all", label: "All", hint: "Search commands, files, symbols, branches and commits" },
+  { scope: "code", label: "Code", hint: "Search repository files, code symbols and workspace symbols" },
+  { scope: "git", label: "Git", hint: "Search branches, commits and Git actions" },
+  { scope: "commands", label: "Commands", hint: "Search actions, views, settings and repositories" },
+];
+
+export function scopeForMode(mode: PaletteMode): PaletteScope {
+  if (mode === "files" || mode === "symbols" || mode === "workspace") return "code";
+  if (mode === "branches" || mode === "commits") return "git";
+  return "commands";
+}
+
+/** Returns the leading legacy mode prefix if present, otherwise an empty string. */
+export function detectPalettePrefix(query: string): string {
+  const trimmed = query.trim().slice(0, MAX_QUERY_LENGTH);
+  if (trimmed.startsWith("::")) return "::";
+  if (trimmed.startsWith("#")) return "#";
+  if (trimmed.startsWith("@")) return "@";
+  if (trimmed.startsWith(":")) return ":";
+  if (trimmed.startsWith("?")) return "?";
+  if (trimmed.startsWith("/")) return "/";
+  if (trimmed.startsWith("%")) return "%";
+  if (trimmed.startsWith(">")) return ">";
+  return "";
+}
+
+/** Strips any leading legacy mode prefix so switching scope tabs keeps the user's query text. */
+export function stripPalettePrefix(query: string): string {
+  const trimmed = query.trim().slice(0, MAX_QUERY_LENGTH);
+  const prefix = detectPalettePrefix(trimmed);
+  return prefix ? trimmed.slice(prefix.length).trimStart() : query;
+}
 
 /**
  * Modes whose results are things on the repository page: a file opens in

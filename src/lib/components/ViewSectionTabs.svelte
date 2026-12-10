@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { ChevronDown } from "@lucide/svelte";
   import { repoStore } from "../stores/repoStore";
   import type { ViewTab } from "../repos/persist";
   import { activeSectionFor, sectionsFor, VIEW_REGISTRY } from "../views/viewRegistry";
@@ -11,6 +12,9 @@
   import { crossfade } from "svelte/transition";
   import { isMacOS } from "../platform";
   import { liquidSelection } from "../ui/transitions";
+  import { portal } from "../dom/portal";
+  import { popover, popoverExit } from "../ui/popover";
+  import { LAYERS } from "../ui/layers";
   import { featureStore } from "../features/featureStore";
 
   const macos = isMacOS();
@@ -70,8 +74,57 @@
   const active = $derived(activeSectionFor(view, $repoStore.viewSections));
   const activeIndex = $derived(Math.max(0, sections.findIndex((s) => s.id === active)));
   const groupLabel = $derived(VIEW_REGISTRY[view].label);
+  const overflowSections = $derived(sections.filter((s) => s.id !== active));
+  const overflowFlag = $derived.by(() => {
+    for (const s of overflowSections) {
+      const f = sectionAttention(view, s.id, attention);
+      if (f) return f;
+    }
+    return null;
+  });
 
   let list: HTMLDivElement | undefined = $state();
+  let moreTrigger: HTMLButtonElement | undefined = $state();
+  let moreOpen = $state(false);
+
+  const morePlacement = $derived({
+    anchor: { kind: "element" as const, element: moreTrigger, gap: 6 },
+    estimate: { width: 200, height: 180 },
+    dismiss: {
+      inside: "[data-section-more-trigger], [data-section-more-menu]",
+      pointer: "pointerdown" as const,
+      scroll: true,
+      resize: true,
+      escape: "none" as const,
+    },
+    onDismiss: () => {
+      moreOpen = false;
+    },
+    revision: moreOpen,
+  });
+
+  function onMoreKeydown(event: KeyboardEvent) {
+    if (event.key === "Escape") {
+      event.preventDefault();
+      event.stopPropagation();
+      moreOpen = false;
+      moreTrigger?.focus();
+      return;
+    }
+    if (event.key !== "ArrowDown" && event.key !== "ArrowUp") return;
+    const items = [...(event.currentTarget as HTMLElement).querySelectorAll<HTMLElement>("[role='menuitem']")];
+    if (!items.length) return;
+    const at = items.indexOf(document.activeElement as HTMLElement);
+    const next = event.key === "ArrowDown" ? (at + 1) % items.length : (at - 1 + items.length) % items.length;
+    event.preventDefault();
+    items[next]?.focus();
+  }
+
+  $effect(() => {
+    void view;
+    void active;
+    moreOpen = false;
+  });
 
   /** Focus the selected section; the header's ArrowDown lands here. */
   export function focusActive() {
@@ -141,7 +194,7 @@
         data-section={section.id}
         data-tip-guide={guideKey}
         onclick={() => repoStore.setViewSection(view, section.id)}
-        class="gp-seg-btn relative inline-flex h-[26px] items-center gap-1 text-meta! {isActive ? 'px-2!' : 'px-1.5! @min-[1100px]:px-2!'}"
+        class="gp-seg-btn relative h-[26px] items-center gap-1 px-2! text-meta! {isActive ? 'inline-flex' : 'hidden @min-[900px]:inline-flex'}"
       >
         {#if macos && isActive}
           <span
@@ -154,10 +207,9 @@
         <!-- `relative`: on the Mac the selection pill is absolutely placed and
              would otherwise paint over a static icon. -->
         <Icon size={13} aria-hidden="true" class="relative shrink-0" />
-        <!-- The active label always shows. The others show from 1100px (the
-             view bar's container width, HEADER_SPEC section 4) and are icons
-             below it, where the aria-label keeps their names. -->
-        <span class={isActive ? "" : "hidden @min-[1100px]:inline"} data-section-label>{section.label}</span>
+        <!-- Keep every section label readable down to 900px; below 900px,
+             inactive sections collapse into the labeled More menu below. -->
+        <span data-section-label>{section.label}</span>
         {#if flag}
           <!-- A <b>, not a <span>: the Mac liquid tabs make every span in a
                tab position:relative, which would pull the badge into the row. -->
@@ -168,5 +220,65 @@
         {/if}
       </button>
     {/each}
+    {#if overflowSections.length > 0}
+      <button
+        bind:this={moreTrigger}
+        type="button"
+        data-section-more-trigger
+        data-testid="section-more-trigger"
+        aria-haspopup="menu"
+        aria-expanded={moreOpen}
+        aria-label="More {groupLabel} sections"
+        onclick={() => (moreOpen = !moreOpen)}
+        class="gp-seg-btn relative inline-flex @min-[900px]:hidden h-[26px] items-center gap-1 px-2! text-meta!"
+      >
+        <span>More</span>
+        <ChevronDown size={11} aria-hidden="true" class="relative shrink-0" />
+        {#if overflowFlag}
+          <b
+            class="gp-attention-badge {overflowFlag.tone === 'rose' ? 'bg-danger' : 'bg-warn'} {overflowFlag.count === null ? 'gp-attention-dot' : ''}"
+            aria-hidden="true">{overflowFlag.count ?? ""}</b
+          >
+        {/if}
+      </button>
+    {/if}
   </div>
+  {#if moreOpen && moreTrigger && overflowSections.length > 0}
+    <div
+      use:portal={"body"}
+      use:popover={morePlacement}
+      out:popoverExit
+      data-section-more-menu
+      data-testid="section-more-menu"
+      role="menu"
+      aria-label="More {groupLabel} sections"
+      tabindex="-1"
+      onkeydown={onMoreKeydown}
+      class="fixed min-w-44 gp-menu gp-pop p-1.5 text-xs text-textPrimary"
+      style="z-index: {LAYERS.MENU}"
+    >
+      {#each overflowSections as section (section.id)}
+        {@const SectionIcon = sectionIcon(view, section.id)}
+        {@const flag = sectionAttention(view, section.id, attention)}
+        <button
+          type="button"
+          role="menuitem"
+          data-section={section.id}
+          class="gp-view-flyout-item w-full"
+          onclick={() => {
+            repoStore.setViewSection(view, section.id);
+            moreOpen = false;
+          }}
+        >
+          <SectionIcon size={13} class="shrink-0 text-textMuted" aria-hidden="true" />
+          <span class="flex-1 min-w-0 truncate">{section.label}</span>
+          {#if flag}
+            <span class="shrink-0 rounded-full px-1.5 text-micro font-semibold text-white {flag.tone === 'rose' ? 'bg-danger' : 'bg-warn'}" title={flag.reason}
+              >{flag.count ?? "!"}</span
+            >
+          {/if}
+        </button>
+      {/each}
+    </div>
+  {/if}
 {/if}

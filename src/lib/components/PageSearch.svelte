@@ -169,7 +169,7 @@
   bind:this={pill}
   role="search"
   aria-label={label}
-  class="flex h-7 min-w-24 @min-[1400px]:min-w-40 max-w-4xl flex-[3] items-center gap-0.5 rounded-full border border-edgeStrong bg-background/90 pl-2.5 pr-0.5 text-xs"
+  class="flex h-7 min-w-[120px] @min-[1400px]:min-w-40 max-w-4xl flex-[3] items-center gap-0.5 rounded-full border border-edgeStrong bg-background/90 pl-2.5 pr-0.5 text-xs"
   data-page-search={inPalette ? "palette" : provider?.kind}
 >
   <Search size={13} class="shrink-0 text-textMuted" aria-hidden="true" />

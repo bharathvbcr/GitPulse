@@ -3,7 +3,18 @@ import { fuzzyMatch } from "../branches/groupBranches";
 import { isRecord } from "../record";
 import { MAX_QUERY_LENGTH } from "./modes";
 
-export { MAX_QUERY_LENGTH, PALETTE_MODES, modeLandsOnRepositoryPage, parsePaletteQuery, type PaletteMode } from "./modes";
+export {
+  MAX_QUERY_LENGTH,
+  PALETTE_MODES,
+  PALETTE_SCOPES,
+  detectPalettePrefix,
+  modeLandsOnRepositoryPage,
+  parsePaletteQuery,
+  scopeForMode,
+  stripPalettePrefix,
+  type PaletteMode,
+  type PaletteScope,
+} from "./modes";
 
 export interface PaletteItem {
   id: string;

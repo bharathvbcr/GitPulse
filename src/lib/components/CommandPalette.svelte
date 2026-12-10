@@ -2,7 +2,7 @@
   import { onMount, tick, untrack } from "svelte";
   import { get } from "svelte/store";
   import { fade, scale } from "svelte/transition";
-  import { FileCode, FolderGit2, GitBranch, GitCommit, Search, X, ArrowRight, LoaderCircle, Info } from "@lucide/svelte";
+  import { FileCode, FolderGit2, GitBranch, GitCommit, Search, Sparkles, X, ArrowRight, LoaderCircle, Info } from "@lucide/svelte";
   import { currentRepoPath, repoStore } from "../stores/repoStore";
   import { graphStore } from "../stores/graphStore";
   import { interfaceStore } from "../stores/interfaceStore";
@@ -23,8 +23,8 @@
   import { featureStore } from "../features/featureStore";
   import { buildModPaletteItems } from "../palette/actionRegistry";
   import { activeModPaletteCommands, modStore } from "../mods/modStore";
-  import { PALETTE_MODES, PAGE_SIZE, MAX_QUERY_LENGTH, modeLandsOnRepositoryPage, parsePaletteQuery, rankItems, readFrecency, recordFrecency, actionFailure, type PaletteItem, type PaletteMode, type Frecency, type PaletteStorage } from "../palette/model";
-  import { emptySearch, scheduleSearch, workspaceRoot } from "../palette/search";
+  import { PALETTE_MODES, PALETTE_SCOPES, PAGE_SIZE, MAX_QUERY_LENGTH, detectPalettePrefix, modeLandsOnRepositoryPage, parsePaletteQuery, rankItems, readFrecency, recordFrecency, actionFailure, scopeForMode, stripPalettePrefix, type PaletteItem, type PaletteMode, type PaletteScope, type Frecency, type PaletteStorage } from "../palette/model";
+  import { emptySearch, scheduleSearch, workspaceRoot, type SearchMode } from "../palette/search";
 
   /**
    * The view bar's search field shows this same palette inline, as a results
@@ -60,6 +60,8 @@
   }
   let highlighted = $state(0);
   let page = $state(0);
+  let selectedScope = $state<PaletteScope>("all");
+  let semanticRanking = $state(false);
   let pendingAction = $state<string | null>(null);
   let actionError = $state<string | null>(null);
   let actionNotice = $state<string | null>(null);
@@ -74,9 +76,15 @@
   }
 
   let parsed = $derived(parsePaletteQuery(query));
-  let mode = $derived.by(() => parsed.mode);
+  let explicitPrefix = $derived(detectPalettePrefix(query));
+  let activeScope = $derived<PaletteScope>(explicitPrefix ? scopeForMode(parsed.mode) : selectedScope);
+  let mode = $derived.by<PaletteMode>(() => parsed.mode);
   let effectiveSearchText = $derived(parsed.text);
+  let effectiveSemantic = $derived(parsed.semantic || (activeScope === "code" && semanticRanking));
+  let currentScope = $derived(PALETTE_SCOPES.find(entry => entry.scope === activeScope) ?? PALETTE_SCOPES[0]);
   let currentMode = $derived(PALETTE_MODES.find(entry => entry.mode === mode) ?? PALETTE_MODES[0]);
+  let activePlaceholder = $derived(explicitPrefix ? currentMode.hint : currentScope.hint);
+  let activeLabel = $derived(explicitPrefix ? currentMode.label : currentScope.label);
   let repoPath = $derived($currentRepoPath);
   let commands = $derived([
     ...buildCommands($repoStore, changeMode, { onClone, onRebase }),
@@ -85,29 +93,57 @@
       $featureStore.disabled,
     ),
   ]);
-  let isRemoteSearch = $derived(mode === "files" || mode === "symbols" || mode === "workspace");
-  let symbolSearchNote = $derived(mode === "symbols" ? searchResult.note : null);
-  let workspaceSearchNote = $derived(mode === "workspace" ? searchResult.note : null);
+  let effectiveSearchMode = $derived.by<SearchMode | null>(() => {
+    if (explicitPrefix) {
+      return mode === "files" || mode === "symbols" || mode === "workspace" ? mode : null;
+    }
+    if (activeScope === "code") return "code";
+    if (activeScope === "all" && effectiveSearchText.length > 0) return "all";
+    return null;
+  });
+  let isRemoteSearch = $derived(effectiveSearchMode !== null);
+  let symbolSearchNote = $derived((explicitPrefix && mode === "symbols") || (!explicitPrefix && activeScope === "code" && !effectiveSemantic) ? searchResult.note : null);
+  let workspaceSearchNote = $derived((explicitPrefix && mode === "workspace") || (!explicitPrefix && activeScope === "code" && effectiveSemantic) ? searchResult.note : null);
 
   // Query text does not reload the file list; filtering operates on the current
   // snapshot. The opening epoch, repository generation and Retry refresh it.
   const repoGeneration = $derived($repoStore.generation);
   $effect(() => {
     const open = isOpen;
-    const searchMode = mode;
+    const searchMode = effectiveSearchMode;
     const path = repoPath;
     const generation = repoGeneration;
     const searchText = searchMode === "files" ? "" : effectiveSearchText;
-    const semantic = searchMode === "workspace" ? parsed.semantic : false;
+    const semantic = searchMode === "workspace" || searchMode === "code" ? effectiveSemantic : false;
     void generation; void retrySignal;
-    if (!open || !path || !(searchMode === "files" || searchMode === "symbols" || searchMode === "workspace") || (searchMode !== "files" && !searchText)) {
+    if (!open || !path || !searchMode || ((searchMode === "symbols" || searchMode === "workspace") && !searchText)) {
       searchResult = emptySearch();
       return;
     }
     return scheduleSearch({ mode: searchMode, repoPath: path, text: searchText, semantic }, result => { searchResult = result; });
   });
 
+  function changeScope(next: PaletteScope) {
+    selectedScope = next;
+    const stripped = stripPalettePrefix(query);
+    if (stripped !== query) setQuery(stripped);
+    actionError = null;
+    actionNotice = null;
+    focusInput();
+  }
+
+  function toggleSemanticRanking() {
+    const next = !effectiveSemantic;
+    semanticRanking = next;
+    if (!next && parsed.semantic) {
+      const trimmed = query.trimEnd();
+      if (trimmed.endsWith("~")) setQuery(trimmed.slice(0, -1).trimEnd());
+    }
+    focusInput();
+  }
+
   function changeMode(next: PaletteMode) {
+    selectedScope = scopeForMode(next);
     setQuery(PALETTE_MODES.find(entry => entry.mode === next)?.prefix ?? ">");
     actionError = null;
     actionNotice = null;
@@ -128,35 +164,82 @@
     selectFile(filePath);
   }
 
-  let allAvailableItems = $derived.by<PaletteItem[]>(() => {
-    if (mode === "help") return helpCommands(changeMode);
-    if (mode === "repositories") return commands.filter(command => ["Repositories", "Open repositories", "Recent repositories"].includes(command.category));
-    if (mode === "files") return searchResult.files.map(path => ({ id: `file:${repoPath}:${path}`, label: path.split("/").pop() ?? path, description: path, filePath: path, category: "Repository files", icon: FileCode, action: () => selectFile(path) }));
-    if (mode === "symbols") return searchResult.symbols.map(hit => ({ id: `symbol:${repoPath}:${hit.file_path}:${hit.symbol_name}:${hit.span_start_line}`, label: hit.symbol_name, description: `${hit.kind} · ${hit.file_path}:${hit.span_start_line}`, filePath: hit.file_path, category: "Code Intelligence", icon: FileCode, action: () => selectFile(hit.file_path) }));
-    if (mode === "workspace") return searchResult.workspace.map(hit => {
+  let fileItems = $derived<PaletteItem[]>(
+    searchResult.files.map(path => ({ id: `file:${repoPath}:${path}`, label: path.split("/").pop() ?? path, description: path, filePath: path, category: "Repository files", icon: FileCode, action: () => selectFile(path) })),
+  );
+  let symbolItems = $derived<PaletteItem[]>(
+    searchResult.symbols.map(hit => ({ id: `symbol:${repoPath}:${hit.file_path}:${hit.symbol_name}:${hit.span_start_line}`, label: hit.symbol_name, description: `${hit.kind} · ${hit.file_path}:${hit.span_start_line}`, filePath: hit.file_path, category: "Code Intelligence", icon: FileCode, action: () => selectFile(hit.file_path) })),
+  );
+  let workspaceItems = $derived<PaletteItem[]>(
+    searchResult.workspace.map(hit => {
       const root = workspaceRoot(hit.repo, searchResult.repos);
       return { id: `ws:${hit.repo}:${hit.file_path}:${hit.symbol_name}:${hit.span_start_line}`, label: hit.symbol_name, description: `${hit.repo} · ${hit.kind} · ${hit.file_path}:${hit.span_start_line}`, filePath: hit.file_path, category: "Cross-repo symbols", icon: FileCode, disabledReason: root ? undefined : `The workspace registry cannot uniquely resolve ${hit.repo}. Open Map to repair its registration.`, action: () => { if (root) return openWorkspaceHit(root, hit.file_path); } };
-    });
-    if (mode === "branches") return $repoStore.branches.map(branch => ({ id: `branch:${repoPath}:${branch.name}`, label: branch.name, description: branch.is_current ? "Current branch" : `${branch.last_author} · ${branch.last_summary}`, category: branch.is_remote ? "Remote branches" : "Local branches", icon: GitBranch, disabledReason: branch.is_current ? "This branch is already checked out." : worktreeUnavailable($repoStore), action: () => repoStore.checkoutBranch(checkoutNameFor(branch)) }));
-    if (mode === "commits") {
-      if ($graphStore.visiblePath !== repoPath) return [];
-      return $graphStore.commits.map(commit => ({ id: `commit:${repoPath}:${commit.id}`, label: commit.summary, description: `${commit.id.slice(0, 8)} · ${commit.author_name}`, keywords: `${commit.id} ${commit.author_email}`, category: "Loaded commits", icon: GitCommit, action: async () => { await repoStore.selectCommitDiff(commit.id); repoStore.setActiveTab("history", "diff"); } }));
+    }),
+  );
+  let branchItems = $derived<PaletteItem[]>(
+    $repoStore.branches.map(branch => ({ id: `branch:${repoPath}:${branch.name}`, label: branch.name, description: branch.is_current ? "Current branch" : `${branch.last_author} · ${branch.last_summary}`, category: branch.is_remote ? "Remote branches" : "Local branches", icon: GitBranch, disabledReason: branch.is_current ? "This branch is already checked out." : worktreeUnavailable($repoStore), action: () => repoStore.checkoutBranch(checkoutNameFor(branch)) })),
+  );
+  let commitItems = $derived<PaletteItem[]>(
+    $graphStore.visiblePath !== repoPath
+      ? []
+      : $graphStore.commits.map(commit => ({ id: `commit:${repoPath}:${commit.id}`, label: commit.summary, description: `${commit.id.slice(0, 8)} · ${commit.author_name}`, keywords: `${commit.id} ${commit.author_email}`, category: "Loaded commits", icon: GitCommit, action: async () => { await repoStore.selectCommitDiff(commit.id); repoStore.setActiveTab("history", "diff"); } })),
+  );
+
+  function dedupeItems(items: readonly PaletteItem[]): PaletteItem[] {
+    const seen = new Set<string>();
+    const out: PaletteItem[] = [];
+    for (const item of items) {
+      if (seen.has(item.id)) continue;
+      seen.add(item.id);
+      out.push(item);
     }
-    return commands;
+    return out;
+  }
+
+  let allAvailableItems = $derived.by<PaletteItem[]>(() => {
+    if (explicitPrefix) {
+      if (mode === "help") return helpCommands(changeMode);
+      if (mode === "repositories") return commands.filter(command => ["Repositories", "Open repositories", "Recent repositories"].includes(command.category));
+      if (mode === "files") return fileItems;
+      if (mode === "symbols") return symbolItems;
+      if (mode === "workspace") return workspaceItems;
+      if (mode === "branches") return branchItems;
+      if (mode === "commits") return commitItems;
+      return commands;
+    }
+    if (activeScope === "code") return [...workspaceItems, ...symbolItems, ...fileItems];
+    if (activeScope === "git") return [...branchItems, ...commitItems, ...commands.filter(command => command.category === "Git actions")];
+    if (activeScope === "commands") return commands;
+    return effectiveSearchText ? [...commands, ...fileItems, ...branchItems, ...commitItems, ...symbolItems] : commands;
   });
 
   // Remote providers own relevance (including TF-IDF); do not refilter their
   // results by the literal query or reorder them by local usage counts.
-  let matchedItems = $derived(mode === "symbols" || mode === "workspace"
-    ? allAvailableItems.filter((item, index, items) => items.findIndex(other => other.id === item.id) === index)
-    : rankItems(allAvailableItems, effectiveSearchText, history));
+  let matchedItems = $derived.by<PaletteItem[]>(() => {
+    if (explicitPrefix && (mode === "symbols" || mode === "workspace")) {
+      return dedupeItems(allAvailableItems);
+    }
+    if (!explicitPrefix && activeScope === "code") {
+      const rankedFiles = rankItems(fileItems, effectiveSearchText, history);
+      return dedupeItems(
+        effectiveSemantic
+          ? [...workspaceItems, ...rankedFiles, ...symbolItems]
+          : [...symbolItems, ...rankedFiles, ...workspaceItems],
+      );
+    }
+    if (!explicitPrefix && activeScope === "all" && effectiveSearchText) {
+      const localRanked = rankItems([...commands, ...fileItems, ...branchItems, ...commitItems], effectiveSearchText, history);
+      return dedupeItems([...localRanked, ...symbolItems]);
+    }
+    return rankItems(allAvailableItems, effectiveSearchText, history);
+  });
   let pageCount = $derived(Math.max(1, Math.ceil(matchedItems.length / PAGE_SIZE)));
   let filteredCommands = $derived(matchedItems.slice(page * PAGE_SIZE, (page + 1) * PAGE_SIZE));
   let activeCommand = $derived(filteredCommands[highlighted]);
-  let requiresRepo = $derived(!["commands", "help", "repositories"].includes(mode));
+  let requiresRepo = $derived(explicitPrefix ? !["commands", "help", "repositories"].includes(mode) : activeScope === "code" || activeScope === "git");
   let unavailable = $derived(requiresRepo ? repoUnavailable($repoStore) : undefined);
-  let searchNote = $derived(symbolSearchNote ?? workspaceSearchNote ?? (mode === "files" ? searchResult.note : null));
-  let historyNote = $derived(mode === "commits" ?
+  let searchNote = $derived(symbolSearchNote ?? workspaceSearchNote ?? ((explicitPrefix && mode === "files") ? searchResult.note : null));
+  let historyNote = $derived((explicitPrefix && mode === "commits") ?
     ($graphStore.visiblePath !== repoPath ? "History has not loaded for this repository. Open History to load commits." :
       $graphStore.error ? `History unavailable: ${$graphStore.error}` :
       `${$graphStore.commits.length} loaded commits${$graphStore.hasMore ? "; older commits are available in History" : ""}. ${$graphStore.notices.join(" ")}`) : null);
@@ -203,6 +286,7 @@
     }
     // The mode the result was listed under; typing during the action may change it.
     const lands = modeLandsOnRepositoryPage(mode);
+    const itemLands = /^(?:file|symbol|ws|branch|commit):/.test(command.id);
     const epoch = openEpoch;
     pendingAction = command.id;
     actionError = null;
@@ -216,6 +300,7 @@
         return;
       }
       if (lands) showRepositoryPage();
+      else if (itemLands) showRepositoryPage();
       if (!command.keepOpen) history = recordFrecency(history, command.id, storage());
       if (!command.keepOpen && openEpoch === epoch) close();
     } catch (error) {
@@ -233,7 +318,7 @@
     if (modalOccupied()) return;
     openEpoch += 1;
     history = readFrecency(storage());
-    dialogQuery = ""; page = 0; highlighted = 0; actionError = null; actionNotice = null;
+    dialogQuery = ""; selectedScope = "all"; semanticRanking = false; page = 0; highlighted = 0; actionError = null; actionNotice = null;
     dialogOpen = true;
     inputEl?.focus();
   }
@@ -296,7 +381,7 @@
     untrack(() => {
       openEpoch += 1;
       history = readFrecency(storage());
-      page = 0; highlighted = 0; actionError = null; actionNotice = null;
+      page = 0; highlighted = 0; selectedScope = "all"; semanticRanking = false; actionError = null; actionNotice = null;
     });
   });
   // The field carries the combobox; it names the highlighted option.
@@ -330,14 +415,40 @@
 </script>
 
 {#snippet modesNav()}
-  <nav class="palette-modes" aria-label="Search mode">
-    {#each PALETTE_MODES as entry}<button type="button" aria-pressed={mode === entry.mode} title={entry.hint} onclick={() => changeMode(entry.mode)}><span>{entry.label}</span><kbd>{entry.prefix}</kbd></button>{/each}
+  <nav class="palette-modes" aria-label="Search scope">
+    <div class="palette-scopes" role="tablist" aria-label="Search scopes">
+      {#each PALETTE_SCOPES as entry (entry.scope)}
+        <button
+          type="button"
+          role="tab"
+          aria-selected={activeScope === entry.scope}
+          data-palette-scope={entry.scope}
+          title={entry.hint}
+          onclick={() => changeScope(entry.scope)}
+        ><span>{entry.label}</span></button>
+      {/each}
+    </div>
+    {#if activeScope === "code"}
+      <button
+        type="button"
+        role="switch"
+        aria-checked={effectiveSemantic}
+        data-testid="palette-semantic-toggle"
+        data-tone={effectiveSemantic ? "accent" : "neutral"}
+        class="gp-chip shrink-0 cursor-pointer"
+        title="Use TF-IDF semantic name ranking across workspace symbols (or append ~ to a :: query)"
+        onclick={toggleSemanticRanking}
+      >
+        <Sparkles size={12} aria-hidden="true" />
+        <span>Semantic ranking</span>
+      </button>
+    {/if}
   </nav>
 {/snippet}
 
 <!-- Everything under the header, shared by the dialog and the inline card. -->
 {#snippet cardBody()}
-  <div class="palette-meta"><span>{mode === "commands" && !effectiveSearchText && history.size ? "Suggested & recent" : currentMode.label}</span><span id="{idp}-status" role="status" aria-live="polite">{resultSummary}</span></div>
+  <div class="palette-meta"><span>{(activeScope === "all" || activeScope === "commands") && !explicitPrefix && !effectiveSearchText && history.size ? "Suggested & recent" : activeLabel}</span><span id="{idp}-status" role="status" aria-live="polite">{resultSummary}</span></div>
   {#if unavailable}<div class="palette-notice" role="status">{unavailable}<button type="button" class="gp-btn" onclick={() => changeMode("repositories")}>Choose a repository</button></div>{/if}
   {#if mode === "symbols" && searchResult.failed}
     <!-- Only a missing CLI or index earns the Set up / Build button; a timeout
@@ -357,9 +468,9 @@
       {#if mode === "workspace" || mode === "commits"}<button type="button" class="gp-btn" disabled={!repoPath} onclick={() => { showRepositoryPage(); repoStore.setActiveTab(mode === "workspace" ? "code" : "history", mode === "workspace" ? "map" : "graph"); close(); }}>Open {mode === "workspace" ? "Map" : "History"}</button>{/if}
     </div>
   {/if}
-  <div bind:this={listEl} id={listboxId} class="palette-results scroll-py-8" use:scrollEdgeFade role="listbox" aria-label={currentMode.label} aria-busy={searchResult.loading || Boolean(pendingAction)}>
-    {#if searchResult.loading && isRemoteSearch}
-      <div class="palette-empty" role="status"><LoaderCircle size={22} class="palette-spinner" /><strong>Searching {currentMode.label.toLowerCase()}…</strong><span>Results will appear here.</span></div>
+  <div bind:this={listEl} id={listboxId} class="palette-results scroll-py-8" use:scrollEdgeFade role="listbox" aria-label={activeLabel} aria-busy={searchResult.loading || Boolean(pendingAction)}>
+    {#if searchResult.loading && isRemoteSearch && filteredCommands.length === 0}
+      <div class="palette-empty" role="status"><LoaderCircle size={22} class="palette-spinner" /><strong>Searching {activeLabel.toLowerCase()}…</strong><span>Results will appear here.</span></div>
     {:else}
       {#each filteredCommands as cmd, i (cmd.id)}
         <button id={`${idp}-option-${i}`} type="button" role="option" aria-selected={i === highlighted} aria-disabled={Boolean(cmd.disabledReason) || Boolean(pendingAction)} aria-label={cmd.label} aria-describedby={`${idp}-description-${i}`}
@@ -384,7 +495,7 @@
       </div>
     </div>
   {/if}
-  <div id="{idp}-detail" class="palette-detail" title={activeCommand?.description ?? ""}>{pendingAction ? "Action in progress…" : activeCommand?.disabledReason ?? activeCommand?.description ?? currentMode.hint}</div>
+  <div id="{idp}-detail" class="palette-detail" title={activeCommand?.description ?? ""}>{pendingAction ? "Action in progress…" : activeCommand?.disabledReason ?? activeCommand?.description ?? activePlaceholder}</div>
   <footer class="palette-footer"><span><kbd>↑↓</kbd> Navigate <kbd>↵</kbd> {activeCommand?.keepOpen ? "Explore" : "Run"} <kbd>Esc</kbd> Close</span>
     {#if pageCount > 1}<span class="palette-pages"><button type="button" aria-label="Previous results" disabled={page === 0} onclick={() => changePage(page - 1)}>←</button><span>{page + 1} / {pageCount}</span><button type="button" aria-label="Next results" disabled={page + 1 >= pageCount} onclick={() => changePage(page + 1)}>→</button></span>{:else}<kbd>{platformChord("⌘K", "Ctrl+K", $hostPlatform.os)}</kbd>{/if}
   </footer>
@@ -419,7 +530,7 @@
         </div>
         <div class="palette-search"><Search size={20} class="text-accent shrink-0" />
           <input bind:this={inputEl} bind:value={dialogQuery} type="text" maxlength={MAX_QUERY_LENGTH} autocomplete="off" spellcheck="false"
-            placeholder={currentMode.hint} aria-label="Search commands and repositories" role="combobox" aria-expanded="true" aria-autocomplete="list"
+            placeholder={activePlaceholder} aria-label="Search commands and repositories" role="combobox" aria-expanded="true" aria-autocomplete="list"
             aria-controls={listboxId} aria-describedby="{idp}-status {idp}-detail"
             aria-activedescendant={activeCommand ? `${idp}-option-${highlighted}` : undefined} />
           {#if query}<button type="button" class="palette-clear" onclick={() => { dialogQuery = ""; inputEl?.focus(); }} aria-label="Clear search"><X size={14} /></button>{/if}
@@ -446,10 +557,10 @@
   .palette-search { gap:12px; padding:19px 0 17px; }
   input { min-width:0; width:100%; background:transparent; border:0; border-radius: var(--gp-r-xs); font-size: var(--text-lg); color:var(--color-textPrimary); }
   input::placeholder { color:var(--color-textMuted); font-size: var(--text-sm); }
-  .palette-modes { display:flex; gap:3px; overflow-x:auto; padding-bottom:12px; }
-  .palette-modes button { display:flex; align-items:center; gap:5px; padding:5px 7px; font-size:var(--text-micro); white-space:nowrap; border-radius: var(--gp-r-full); color:var(--color-textMuted); }
-  .palette-modes button[aria-pressed="true"] { background:var(--mac-fill-surface-hover, rgb(var(--c-surface-hover))); color:var(--color-accent); }
-  .palette-modes kbd { opacity:.65; font-size:var(--text-micro); }
+  .palette-modes { display:flex; align-items:center; justify-content:space-between; gap:8px; padding-bottom:12px; }
+  .palette-scopes { display:flex; align-items:center; gap:4px; }
+  .palette-scopes button { display:flex; align-items:center; gap:5px; padding:5px 10px; font-size:var(--text-micro); font-weight:500; white-space:nowrap; border-radius: var(--gp-r-full); color:var(--color-textMuted); }
+  .palette-scopes button[aria-selected="true"] { background:var(--mac-fill-surface-hover, rgb(var(--c-surface-hover))); color:var(--color-accent); }
   .palette-meta { justify-content:space-between; padding:10px 18px 7px; border-top:1px solid var(--color-border); font-size:var(--text-micro); color:var(--color-textMuted); }
   .palette-results { min-height:130px; max-height:390px; overflow-y:auto; overscroll-behavior:contain; padding:0 8px 8px; }
   .palette-option { display:flex; align-items:center; gap:11px; text-align:left; width:100%; padding:10px; border-radius: var(--gp-r-sm); color:var(--color-textPrimary); }

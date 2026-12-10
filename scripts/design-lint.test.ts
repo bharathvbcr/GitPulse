@@ -934,6 +934,7 @@ describe("the committed gate config", () => {
       "14:src/lib/secrets/agentPrompt.ts:project",
       "14:src/lib/components/BrowserSession.svelte:Reload",
       "12:src/lib/components/HarnessBadge.svelte:<select>",
+      "14:src/lib/views/viewRegistry.ts:repo",
     ]);
   });
 

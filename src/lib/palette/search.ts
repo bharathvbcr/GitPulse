@@ -16,7 +16,8 @@ export interface SearchResult {
   loading: boolean;
 }
 export const emptySearch = (): SearchResult => ({ files: [], symbols: [], workspace: [], repos: [], note: null, failed: false, loading: false });
-export interface SearchRequest { mode: PaletteMode; repoPath: string; text: string; semantic: boolean }
+export type SearchMode = PaletteMode | "code" | "all";
+export interface SearchRequest { mode: SearchMode; repoPath: string; text: string; semantic: boolean }
 export const SEARCH_DELAY_MS = 180;
 export const SEARCH_TIMEOUT_MS = 12_000;
 export const searchDependencies = {
@@ -45,7 +46,45 @@ export function scheduleSearch(request: SearchRequest, publish: (result: SearchR
     try {
       const result = emptySearch();
       if (request.mode === "files") result.files = await deps.files(request.repoPath);
-      else if (request.mode === "symbols") {
+      else if (request.mode === "code" || request.mode === "all") {
+        const filesPromise = deps.files(request.repoPath).catch(() => [] as readonly string[]);
+        const trimmedText = request.text.trim();
+        if (!trimmedText) {
+          result.files = await filesPromise;
+        } else if (request.mode === "code" && request.semantic) {
+          const [files, workspaceRes, registry] = await Promise.all([
+            filesPromise,
+            deps.workspace(request.repoPath, trimmedText, 8000, true).catch(() => null),
+            deps.repos(request.repoPath).catch(() => null),
+          ]);
+          result.files = files;
+          if (workspaceRes) {
+            result.workspace = workspaceRes.items;
+            result.repos = registry?.repos ?? [];
+            const notes: string[] = ["TF-IDF name ranking"];
+            if (workspaceRes.unavailable.length) {
+              notes.push(boundedJoin(workspaceRes.unavailable.map((repo) => `${repo.repo}: ${repo.reason}`), 8));
+            }
+            if (workspaceRes.truncated) notes.push(`${workspaceRes.shown} of ${workspaceRes.total} matches returned. Refine your search for more.`);
+            result.note = boundText(notes.join(" · ")) || null;
+          }
+        } else {
+          const [files, symbolRes] = await Promise.all([
+            filesPromise,
+            deps.symbols(request.repoPath, trimmedText, 6000).catch(() => null),
+          ]);
+          result.files = files;
+          if (symbolRes?.available) {
+            result.symbols = symbolRes.items;
+            const notes: string[] = [];
+            if (symbolRes.truncated) notes.push(`${symbolRes.shown} of ${symbolRes.total} symbol matches returned. Refine your search for more.`);
+            if (symbolRes.walk_incomplete) {
+              notes.push(tooltipWalkIncomplete([symbolRes.walk_incomplete]) ?? symbolRes.walk_incomplete);
+            }
+            result.note = boundText(notes.join(" · ")) || null;
+          }
+        }
+      } else if (request.mode === "symbols") {
         const response = await deps.symbols(request.repoPath, request.text, 6000);
         if (!response.available) {
           result.failed = true;

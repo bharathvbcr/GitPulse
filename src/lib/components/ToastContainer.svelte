@@ -1,7 +1,7 @@
 <script lang="ts">
   import { toastStore, type ToastItem, type ToastKind } from "../stores/toastStore";
-  import { notificationRoutingStore, SEVERITY_LABELS } from "../notifications/routing";
-  import { BellOff, CheckCircle2, Info, AlertTriangle, AlertCircle, X } from "@lucide/svelte";
+  import { SEVERITY_LABELS } from "../notifications/routing";
+  import { CheckCircle2, Info, AlertTriangle, AlertCircle, X } from "@lucide/svelte";
   import { fly, fade } from "svelte/transition";
   import { LAYERS } from "../ui/layers";
   import { motionExitMs, motionMs } from "../motion/tokens";
@@ -53,12 +53,6 @@
     } finally {
       if (!keep) toastStore.dismiss(toast.id);
     }
-  }
-
-  function dndButtonClass(active: boolean): string {
-    return active
-      ? "gp-btn px-2! text-micro flex items-center gap-1 border-accent bg-accent/15 text-accent"
-      : "gp-btn px-2! text-micro flex items-center gap-1 text-textMuted";
   }
 
   function severityBadgeClass(severity: ToastItem["severity"]): string {
@@ -124,20 +118,6 @@
   </div>
 
   {#if toasts.length > 0}
-    <div class="pointer-events-auto flex items-center justify-end">
-      <button
-        type="button"
-        class={dndButtonClass($notificationRoutingStore.focusDnd)}
-        data-size="sm"
-        aria-pressed={$notificationRoutingStore.focusDnd}
-        data-testid="toast-dnd-toggle"
-        title="Toggle Focus / Do Not Disturb mode for agent notifications"
-        onclick={() => notificationRoutingStore.toggleFocusDnd()}
-      >
-        <BellOff size={11} />
-        <span>{$notificationRoutingStore.focusDnd ? "Focus DND on" : "Focus / DND"}</span>
-      </button>
-    </div>
     <!-- Newest toast in front. Lips above it are only edges. Hover or focus
          opens every toast so dismiss and actions stay reachable, and freezes
          the countdown while the pointer or focus is here. The container is
