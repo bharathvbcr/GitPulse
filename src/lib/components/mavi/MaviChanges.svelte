@@ -170,8 +170,8 @@
     {/if}
     <span class="ml-auto"></span>
     <div class="gp-segmented" role="group" aria-label="Scope">
-      <button class="gp-seg-btn" data-active={!wholeThread} onclick={() => (wholeThread = false)}>Turn</button>
-      <button class="gp-seg-btn" data-active={wholeThread} onclick={() => (wholeThread = true)}>Thread</button>
+      <button type="button" class="gp-seg-btn" data-active={!wholeThread} aria-pressed={!wholeThread} onclick={() => (wholeThread = false)}>Turn</button>
+      <button type="button" class="gp-seg-btn" data-active={wholeThread} aria-pressed={wholeThread} onclick={() => (wholeThread = true)}>Thread</button>
     </div>
     <button class="gp-icon-btn" aria-label="Hide changes" title="Hide changes" onclick={onHide}>
       <PanelRightClose size={14} aria-hidden="true" />
@@ -181,7 +181,7 @@
   {#if !wholeThread && turns.length > 1}
     <div class="mavi-turns flex gap-1.5 overflow-x-auto" role="group" aria-label="Turn">
       {#each [...turns].reverse() as t (t)}
-        <button class="gp-chip shrink-0" data-tone={t === shownTurn ? "accent" : "neutral"} onclick={() => (turn = t)}>Turn {t}</button>
+        <button type="button" class="gp-chip shrink-0" data-tone={t === shownTurn ? "accent" : "neutral"} aria-pressed={t === shownTurn} onclick={() => (turn = t)}>Turn {t}</button>
       {/each}
     </div>
   {/if}
