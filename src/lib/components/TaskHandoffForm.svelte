@@ -21,7 +21,13 @@
   import Checkbox from "./Checkbox.svelte";
   import { isCaseInsensitiveFs } from "../repos/paths";
   import { PERMISSION_LABELS } from "../terminal/agentDefaults";
-  import { admitAnyway, HOST_PRESSURE_REFUSAL } from "../stores/hostLoadStore";
+  import {
+    admitAnyway,
+    autoQueueLaunches,
+    enqueueLaunch,
+    HOST_PRESSURE_REFUSAL,
+    setAutoQueueLaunches,
+  } from "../stores/hostLoadStore";
   import { startPreparedAttempt } from "../workbench/taskTerminal";
   import { bounded, WORKTREE_PREPARE_TIMEOUT_MS } from "../workbench/taskActions";
   import {
@@ -68,6 +74,7 @@
 
   let {
     taskId,
+    taskTitle = "",
     revision,
     repositoryIds,
     primaryRepositoryId,
@@ -84,6 +91,7 @@
     onPreparing,
   }: {
     taskId: string;
+    taskTitle?: string;
     revision: number;
     repositoryIds: string[];
     primaryRepositoryId: string;
@@ -123,8 +131,12 @@
   let provisionWorktree = $state(false);
   let busy = $state(false);
   let error = $state("");
-  /** The last launch was refused by the load governor: offer Retry and Admit anyway. */
+  /** The last launch was refused by the load governor: offer Queue until clear, Try again and Admit anyway. */
   let refusedByPressure = $state(false);
+  /** The exact preparation refused by `host_pressure`, reused if queued so retries never create duplicate runs. */
+  let refusedPreparation = $state.raw<RunPreparation | null>(null);
+  let refusedRemember = $state.raw<HandoffSettings | null>(null);
+  let resolvedTaskTitle = $state("");
   let note = $state("");
   /** Restored for this task when an earlier form's preparation is still unanswered: closing a sheet must not forget it. */
   let pending = $state<RunPreparation | null>(untrack(() => pendingPreparationFor(taskId)));
@@ -260,6 +272,9 @@
     // this cannot discard the warning for an in-flight retry.
     error = "";
     note = "";
+    refusedByPressure = false;
+    refusedPreparation = null;
+    refusedRemember = null;
   }
 
   /**
@@ -283,6 +298,24 @@
       const path = await invoke<string | null>("cmd_pick_folder");
       if (path && !disposed) { checkout = path; touchedCheckout = true; }
     } catch (cause) { error = explainError(cause); }
+  }
+
+  function queueRefusedLaunch() {
+    if (!refusedPreparation || !refusedRemember || busy) return;
+    const result = enqueueLaunch({
+      taskTitle: taskTitle || resolvedTaskTitle || refusedPreparation.task_id,
+      repositoryLabel: repositoryName,
+      preparation: refusedPreparation,
+      remember: refusedRemember,
+      onPrepared: (run) => { if (!disposed) onPrepared?.(run); },
+      onLaunched: (run) => { if (!disposed) onLaunched(run); },
+    });
+    if (!result.ok) return;
+    refusedByPressure = false;
+    refusedPreparation = null;
+    refusedRemember = null;
+    error = "";
+    note = `Queued until host load clears (#${result.position} in queue). You can close this sheet while it waits.`;
   }
 
   /**
@@ -327,13 +360,14 @@
     const preparing = onPreparing;
     /** The request actually sent, once it is: what a settled answer releases. */
     let sent: RunPreparation | null = null;
-    busy = true; error = ""; note = ""; refusedByPressure = false;
+    busy = true; error = ""; note = ""; refusedByPressure = false; refusedPreparation = null; refusedRemember = null;
     try {
       if (!pending) {
         const path = normalizeCheckout(checkout);
         if (!path) throw new Error("Choose the working checkout this agent should run in.");
         const latest = await bounded(getTask(taskId));
         if (disposed) return;
+        resolvedTaskTitle = latest.title;
         if (latest.revision !== revision) {
           throw new Error("This task changed since it was loaded. Refresh the saved task and run its latest revision.");
         }
@@ -400,6 +434,13 @@
       error = explainError(cause);
       refusedByPressure = cause instanceof WorkbenchError && cause.code === HOST_PRESSURE_REFUSAL;
       if (settled) pending = null;
+      if (refusedByPressure && sent) {
+        refusedPreparation = structuredClone($state.snapshot(sent));
+        refusedRemember = chosen;
+        if ($autoQueueLaunches) {
+          queueRefusedLaunch();
+        }
+      }
       // The store answered and the reply could not be read: it committed or
       // refused, and replaying gets the same unreadable answer, so the retry
       // is dropped — but the attempt may well exist.
@@ -577,12 +618,23 @@
   {#if note}<p role="status" class="meta">{note}</p>{/if}
   {#if error}<p role="alert" class="error">{error}</p>{/if}
   {#if refusedByPressure}
-    <!-- The load governor refused the launch (docs/LOAD_GOVERNOR.md). Retry
+    <!-- The load governor refused the launch (docs/LOAD_GOVERNOR.md). Queue
+         until clear buffers the handoff for the host-load pulse; Try again
          asks again; Admit anyway asks in a system dialog, then asks again. -->
-    <p class="meta" data-testid="handoff-pressure-actions">
+    <div class="pressure-actions" data-testid="handoff-pressure-actions">
+      <button type="button" class="gp-btn" data-variant="primary" disabled={locked || !refusedPreparation} onclick={queueRefusedLaunch}>Queue until clear</button>
       <button type="button" class="gp-btn" disabled={locked} onclick={() => void launch()}>Try again</button>
       <button type="button" class="gp-btn" disabled={locked} onclick={() => void admitAndRetry()}>Admit anyway</button>
-    </p>
+    </div>
+    <label class="ack" data-testid="handoff-auto-queue">
+      <Checkbox
+        ariaLabel="Automatically queue launches when host load is severe"
+        checked={$autoQueueLaunches}
+        disabled={locked}
+        onchange={(next) => setAutoQueueLaunches(next)}
+      />
+      Automatically queue launches when host load is severe
+    </label>
   {/if}
 </div>
 
@@ -601,4 +653,5 @@
   .error{margin:0;font-size:var(--text-meta);color:rgb(var(--c-danger))}
   .warn{margin:0;font-size:var(--text-meta);color:rgb(var(--c-warn))}
   .discard{margin-left:6px}
+  .pressure-actions{display:flex;align-items:center;gap:8px;flex-wrap:wrap}
 </style>

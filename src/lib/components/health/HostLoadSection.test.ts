@@ -6,7 +6,7 @@ import { invoke } from "@tauri-apps/api/core";
 import HostLoadSection from "./HostLoadSection.svelte";
 import { hostLoadStatusFixture } from "../../../../harness/hostLoadFixture";
 import { bytes, execLatencyLine } from "../../health/hostLoad";
-import { hostLoadStatus, refreshHostLoad, resetHostLoadForTests } from "../../stores/hostLoadStore";
+import { enqueueLaunch, hostLoadStatus, refreshHostLoad, resetHostLoadForTests } from "../../stores/hostLoadStore";
 import {
   DEFAULT_MANVI_STEWARD_SETTINGS,
   isMasterStewardEnabled,
@@ -423,5 +423,55 @@ describe("HostLoadSection refresh while a read is slow", () => {
     } finally {
       stop();
     }
+  });
+
+  it("renders a compact Queued launches list below the governor card with Cancel and Admit anyway controls", async () => {
+    vi.mocked(invoke).mockResolvedValue(hostLoadStatusFixture());
+    await refreshHostLoad();
+
+    // Hidden when queue is empty.
+    const emptyBody = render(HostLoadSection).body;
+    expect(emptyBody).not.toContain('data-testid="host-load-queued-launches"');
+
+    enqueueLaunch({
+      taskTitle: "Fix OAuth refresh race",
+      repositoryLabel: "gitpulse-core",
+      preparation: {
+        kind: "managed",
+        id: "prep-ui-1",
+        request_id: "req-ui-1",
+        task_id: "task-ui-1",
+        source_revision: 1,
+        repository_id: "repo-1",
+        repository_revision: 1,
+        repo_path: "/work/gitpulse-core",
+        provider: "claude",
+        permission_mode: "ask",
+        acknowledge_bypass: false,
+      },
+      remember: { provider: "claude", kind: "managed", permission: "ask" },
+    });
+
+    const body = render(HostLoadSection).body;
+    expect(body).toContain('data-testid="host-load-queued-launches"');
+    expect(body).toContain("Queued launches (1)");
+    expect(body).toContain("Watching host-load pulse · starts 5s apart when clear");
+    expect(body).toContain("Fix OAuth refresh race");
+    expect(body).toContain("gitpulse-core");
+    expect(body).toContain('data-testid="host-load-queue-cancel"');
+    expect(body).toContain('data-testid="host-load-queue-admit"');
+
+    const start = body.indexOf('data-testid="host-load-queued-launches"');
+    const end = body.indexOf('data-testid="host-load-readings"');
+    const queuedHtml = body.slice(start, end > start ? end : undefined);
+    const visibleText = queuedHtml
+      .replace(/<!--[\s\S]*?-->/g, " ")
+      .replace(/<[^>]+>/g, " ")
+      .replace(/\s+/g, " ")
+      .trim();
+    expect(findBannedTerms(visibleText, BANNED_UI_TERMS)).toEqual([]);
+    // "Queued launches" uses the noun form; ensure no other retired verbs appear.
+    expect(findBannedTerms(visibleText, RETIRED_VERB_TERMS).filter((m) => m.term !== "Launch")).toEqual([]);
+    expect(findBannedTerms(visibleText, VOICE_TERMS)).toEqual([]);
   });
 });

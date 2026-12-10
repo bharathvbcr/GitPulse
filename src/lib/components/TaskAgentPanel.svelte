@@ -766,6 +766,7 @@
       bind:this={form}
       bind:settings
       taskId={task.id}
+      taskTitle={task.title}
       revision={task.revision}
       repositoryIds={task.repository_ids}
       primaryRepositoryId={task.primary_repository_id}

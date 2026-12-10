@@ -4,11 +4,23 @@ import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import { toastStore } from "./toastStore";
 import { diagnostics } from "../diagnostics/diagnostics";
+import { WorkbenchError, type RunPreparation, type TaskRun } from "../workbench/client";
 import {
+  admitAndLaunchQueued,
   admitAnyway,
+  autoQueueLaunches,
+  cancelQueuedLaunch,
   DEFAULT_IDLE,
   DEFAULT_LEASES,
   DEFAULT_THRESHOLDS,
+  enqueueLaunch,
+  HOST_PRESSURE_REFUSAL,
+  LAUNCH_QUEUE_EXPIRY_MS,
+  LAUNCH_QUEUE_STAGGER_MS,
+  launchQueue,
+  MAX_LAUNCH_QUEUE,
+  setAutoQueueLaunches,
+  setLaunchQueueExecutorForTests,
   thresholdsAreDefault,
   ensureHostLoadSettings,
   hostLoadSettings,
@@ -909,6 +921,284 @@ describe("hostLoadStore", () => {
       // The waits start again from the first one: several reads in twelve seconds,
       // where the leveled-off cadence would allow at most one in a minute.
       expect(reads.length - leveled, "retries resumed after the change").toBeGreaterThanOrEqual(3);
+    });
+  });
+
+  describe("launchQueue driven by HOST_LOAD_PULSE_EVENT", () => {
+    function makePreparation(n: number): RunPreparation {
+      return {
+        kind: "managed",
+        id: `prep-${n}`,
+        request_id: `req-${n}`,
+        task_id: `task-${n}`,
+        source_revision: 1,
+        repository_id: `repo-${n}`,
+        repository_revision: 1,
+        repo_path: `/work/repo-${n}`,
+        provider: "claude",
+        permission_mode: "ask",
+        acknowledge_bypass: false,
+      };
+    }
+
+    function makeRun(prep: RunPreparation): TaskRun {
+      return {
+        id: prep.id,
+        task_id: prep.task_id,
+        task_title: `Task ${prep.task_id}`,
+        repository_id: prep.repository_id,
+        cwd: prep.repo_path,
+        provider: prep.provider,
+        kind: prep.kind ?? "managed",
+        state: "running",
+        permission_mode: prep.permission_mode,
+        created_at: 1,
+        updated_at: 1,
+        expires_at: 9_999_999_999,
+        outcome_uncertain: false,
+      } as TaskRun;
+    }
+
+    function makePulse(admit: boolean): HostLoadPulse {
+      return {
+        ...pulseOf(status()),
+        governor: { ...calmPulse, admit },
+      };
+    }
+
+    beforeEach(() => {
+      toastStore.clear();
+    });
+
+    afterEach(() => {
+      vi.useRealTimers();
+      toastStore.clear();
+    });
+
+    it("queues refused handoffs FIFO, deduplicates by preparation id, caps at 10, and emits toasts", () => {
+      vi.mocked(invoke).mockResolvedValue(status());
+      const first = enqueueLaunch({
+        taskTitle: "Fix OAuth refresh race",
+        repositoryLabel: "gitpulse-core",
+        preparation: makePreparation(1),
+        remember: { provider: "claude", kind: "managed", permission: "ask" },
+      });
+      expect(first).toEqual({ ok: true, position: 1, deduplicated: false });
+
+      // Duplicate preparation id does not add a second entry.
+      const dup = enqueueLaunch({
+        taskTitle: "Fix OAuth refresh race",
+        repositoryLabel: "gitpulse-core",
+        preparation: makePreparation(1),
+        remember: { provider: "claude", kind: "managed", permission: "ask" },
+      });
+      expect(dup).toEqual({ ok: true, position: 1, deduplicated: true });
+      expect(get(launchQueue)).toHaveLength(1);
+
+      for (let i = 2; i <= MAX_LAUNCH_QUEUE; i += 1) {
+        const res = enqueueLaunch({
+          taskTitle: `Task ${i}`,
+          repositoryLabel: "gitpulse-core",
+          preparation: makePreparation(i),
+          remember: { provider: "claude", kind: "managed", permission: "ask" },
+        });
+        expect(res).toEqual({ ok: true, position: i, deduplicated: false });
+      }
+      expect(get(launchQueue)).toHaveLength(MAX_LAUNCH_QUEUE);
+
+      // 11th item is refused with a warning toast.
+      const overflow = enqueueLaunch({
+        taskTitle: "Overflow task",
+        repositoryLabel: "gitpulse-core",
+        preparation: makePreparation(11),
+        remember: { provider: "claude", kind: "managed", permission: "ask" },
+      });
+      expect(overflow).toEqual({ ok: false, reason: "full" });
+      expect(get(launchQueue)).toHaveLength(MAX_LAUNCH_QUEUE);
+      expect(get(toastStore).some((t) => t.kind === "warning" && t.message.includes("Launch queue is full"))).toBe(true);
+    });
+
+    it("launches oldest queued item when pulse reports admit=true and staggers subsequent items by 5 seconds", async () => {
+      vi.useFakeTimers({ toFake: ["Date"] });
+      vi.setSystemTime(1_700_000_000_000);
+      vi.mocked(invoke).mockResolvedValue(status());
+
+      const launchedIds: string[] = [];
+      setLaunchQueueExecutorForTests(async (item) => {
+        launchedIds.push(item.preparation.id);
+        return { ok: true, run: makeRun(item.preparation) };
+      });
+
+      startHostLoad();
+      await vi.waitFor(() => expect(listen).toHaveBeenCalledTimes(1));
+      const handler = vi.mocked(listen).mock.calls[0][1] as (e: { payload: HostLoadPulse }) => void;
+
+      enqueueLaunch({
+        taskTitle: "First task",
+        repositoryLabel: "gitpulse-core",
+        preparation: makePreparation(1),
+        remember: { provider: "claude", kind: "managed", permission: "ask" },
+      });
+      enqueueLaunch({
+        taskTitle: "Second task",
+        repositoryLabel: "dc-store",
+        preparation: makePreparation(2),
+        remember: { provider: "claude", kind: "managed", permission: "ask" },
+      });
+
+      // While admit=false, nothing launches and admitAnyway is never called.
+      handler({ payload: makePulse(false) } as never);
+      expect(launchedIds).toEqual([]);
+      expect(vi.mocked(invoke).mock.calls.some(([cmd]) => cmd === "cmd_host_load_admit_anyway")).toBe(false);
+
+      // Pulse reports admit=true -> oldest item launches immediately.
+      handler({ payload: makePulse(true) } as never);
+      await vi.waitFor(() => expect(launchedIds).toEqual(["prep-1"]));
+      await vi.waitFor(() => expect(get(launchQueue).map((i) => i.id)).toEqual(["prep-2"]));
+
+      // 2 seconds later (< 5s stagger) -> second item must wait.
+      vi.setSystemTime(Date.now() + 2_000);
+      handler({ payload: makePulse(true) } as never);
+      expect(launchedIds).toEqual(["prep-1"]);
+
+      // 5 seconds after first launch -> second item launches.
+      vi.setSystemTime(Date.now() + LAUNCH_QUEUE_STAGGER_MS);
+      handler({ payload: makePulse(true) } as never);
+      await vi.waitFor(() => expect(launchedIds).toEqual(["prep-1", "prep-2"]));
+      await vi.waitFor(() => expect(get(launchQueue)).toHaveLength(0));
+      expect(vi.mocked(invoke).mock.calls.some(([cmd]) => cmd === "cmd_host_load_admit_anyway")).toBe(false);
+    });
+
+    it("returns a retried launch to the front of the queue if it hits host_pressure again", async () => {
+      vi.useFakeTimers({ toFake: ["Date"] });
+      vi.setSystemTime(1_700_000_000_000);
+      vi.mocked(invoke).mockResolvedValue(status());
+
+      let attempts = 0;
+      setLaunchQueueExecutorForTests(async (item) => {
+        attempts += 1;
+        if (attempts === 1) {
+          throw new WorkbenchError(HOST_PRESSURE_REFUSAL, "Host overloaded again");
+        }
+        return { ok: true, run: makeRun(item.preparation) };
+      });
+
+      enqueueLaunch({
+        taskTitle: "First task",
+        repositoryLabel: "gitpulse-core",
+        preparation: makePreparation(1),
+        remember: { provider: "claude", kind: "managed", permission: "ask" },
+      });
+      enqueueLaunch({
+        taskTitle: "Second task",
+        repositoryLabel: "dc-store",
+        preparation: makePreparation(2),
+        remember: { provider: "claude", kind: "managed", permission: "ask" },
+      });
+
+      publishHostLoadPulseForTests(makePulse(true));
+      await vi.waitFor(() => expect(attempts).toBe(1));
+      await vi.waitFor(() => expect(get(launchQueue).map((i) => `${i.id}:${i.status}`)).toEqual(["prep-1:waiting", "prep-2:waiting"]));
+
+      // Next eligible pulse retries prep-1 first and succeeds.
+      vi.setSystemTime(Date.now() + LAUNCH_QUEUE_STAGGER_MS);
+      publishHostLoadPulseForTests(makePulse(true));
+      await vi.waitFor(() => expect(attempts).toBe(2));
+      await vi.waitFor(() => expect(get(launchQueue).map((i) => i.id)).toEqual(["prep-2"]));
+    });
+
+    it("removes an item and emits an error toast on non-pressure failure", async () => {
+      vi.mocked(invoke).mockResolvedValue(status());
+      setLaunchQueueExecutorForTests(async () => {
+        throw new WorkbenchError("revision_conflict", "Task changed since it was queued.");
+      });
+
+      enqueueLaunch({
+        taskTitle: "Stale task",
+        repositoryLabel: "gitpulse-core",
+        preparation: makePreparation(1),
+        remember: { provider: "claude", kind: "managed", permission: "ask" },
+      });
+
+      publishHostLoadPulseForTests(makePulse(true));
+      await vi.waitFor(() => expect(get(launchQueue)).toHaveLength(0));
+      expect(get(toastStore).some((t) => t.kind === "error" && t.message.includes("Stale task"))).toBe(true);
+    });
+
+    it("auto-expires queued items after 30 minutes with a warning toast", () => {
+      vi.useFakeTimers({ toFake: ["Date"] });
+      vi.setSystemTime(1_700_000_000_000);
+      vi.mocked(invoke).mockResolvedValue(status());
+
+      enqueueLaunch({
+        taskTitle: "Old task",
+        repositoryLabel: "gitpulse-core",
+        preparation: makePreparation(1),
+        remember: { provider: "claude", kind: "managed", permission: "ask" },
+      });
+
+      vi.setSystemTime(Date.now() + LAUNCH_QUEUE_EXPIRY_MS + 1_000);
+      publishHostLoadPulseForTests(makePulse(false));
+      expect(get(launchQueue)).toHaveLength(0);
+      expect(get(toastStore).some((t) => t.kind === "warning" && t.message.includes("expired after 30 minutes"))).toBe(true);
+    });
+
+    it("cancels a queued item immediately, emits a toast, and stops any future retry", () => {
+      vi.mocked(invoke).mockResolvedValue(status());
+      const executor = vi.fn();
+      setLaunchQueueExecutorForTests(executor);
+
+      enqueueLaunch({
+        taskTitle: "Cancelable task",
+        repositoryLabel: "gitpulse-core",
+        preparation: makePreparation(1),
+        remember: { provider: "claude", kind: "managed", permission: "ask" },
+      });
+
+      expect(cancelQueuedLaunch("prep-1")).toBe(true);
+      expect(get(launchQueue)).toHaveLength(0);
+      expect(get(toastStore).some((t) => t.kind === "info" && t.message.includes("Canceled queued launch"))).toBe(true);
+
+      publishHostLoadPulseForTests(makePulse(true));
+      expect(executor).not.toHaveBeenCalled();
+    });
+
+    it("requires human admitAnyway confirmation for admitAndLaunchQueued", async () => {
+      const launched: string[] = [];
+      setLaunchQueueExecutorForTests(async (item) => {
+        launched.push(item.id);
+        return { ok: true, run: makeRun(item.preparation) };
+      });
+
+      enqueueLaunch({
+        taskTitle: "Override task",
+        repositoryLabel: "gitpulse-core",
+        preparation: makePreparation(1),
+        remember: { provider: "claude", kind: "managed", permission: "ask" },
+      });
+
+      // Declining the native dialog rejects and keeps the item queued.
+      vi.mocked(invoke).mockRejectedValueOnce(new Error("User declined override"));
+      await expect(admitAndLaunchQueued("prep-1")).rejects.toThrow("User declined override");
+      expect(launched).toEqual([]);
+      expect(get(launchQueue)).toHaveLength(1);
+
+      // Confirming invokes cmd_host_load_admit_anyway and launches immediately.
+      vi.mocked(invoke).mockImplementation(async (cmd: string) =>
+        cmd === "cmd_host_load_admit_anyway" ? "Admitting launches for two minutes" : status(),
+      );
+      await expect(admitAndLaunchQueued("prep-1")).resolves.toBe("Admitting launches for two minutes");
+      expect(invoke).toHaveBeenCalledWith("cmd_host_load_admit_anyway");
+      await vi.waitFor(() => expect(launched).toEqual(["prep-1"]));
+      await vi.waitFor(() => expect(get(launchQueue)).toHaveLength(0));
+    });
+
+    it("updates autoQueueLaunches preference cleanly", () => {
+      expect(get(autoQueueLaunches)).toBe(false);
+      setAutoQueueLaunches(true);
+      expect(get(autoQueueLaunches)).toBe(true);
+      setAutoQueueLaunches(false);
+      expect(get(autoQueueLaunches)).toBe(false);
     });
   });
 });

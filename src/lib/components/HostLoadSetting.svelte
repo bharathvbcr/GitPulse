@@ -12,12 +12,14 @@
   import SettingToggle from "./SettingToggle.svelte";
   import SettingSegment from "./SettingSegment.svelte";
   import {
+    autoQueueLaunches,
     DEFAULT_HOST_LOAD_SETTINGS,
     DEFAULT_THRESHOLDS,
     hostLoadSettings,
     thresholdsAreDefault as defaultThresholds,
     loadHostLoadSettings,
     resourceProfile,
+    setAutoQueueLaunches,
     updateHostLoadSettings,
     type HostLoadHookMode,
     type LeaseMode,
@@ -107,6 +109,13 @@
     checked={settings.govern_launches}
     disabled={busy || !readOk || !settings.enabled}
     onchange={(next) => void save({ govern_launches: next })}
+  />
+  <SettingToggle
+    label="Automatically queue launches when host load is severe"
+    description="Off by default. When a task handoff is refused under severe load, Waylode queues it automatically and starts queued launches 5 seconds apart once host load clears (up to 10 queued, expiring after 30 minutes). Never overrides the governor without your confirmation."
+    checked={$autoQueueLaunches}
+    disabled={busy || !readOk || !settings.enabled || !settings.govern_launches}
+    onchange={(next) => setAutoQueueLaunches(next)}
   />
   <div class="space-y-1 pt-1">
     <label class="text-textPrimary" for="gp-host-load-profile">Memory profile</label>
