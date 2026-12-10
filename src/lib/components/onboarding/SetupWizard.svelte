@@ -12,6 +12,7 @@
     Terminal,
     TriangleAlert,
     FolderOpen,
+    RefreshCw,
   } from "@lucide/svelte";
   import { invoke } from "../../ipc/invoke";
   import { describeError } from "../../ui/copy/describeFailure";
@@ -55,6 +56,7 @@
   import { t } from "../../i18n/translate";
   import BrandMark from "../BrandMark.svelte";
   import Dialog from "../Dialog.svelte";
+  import InstallProgressBar from "./InstallProgressBar.svelte";
 
   const wizard = onboardingStore.wizard;
   const status = onboardingStore.status;
@@ -64,6 +66,7 @@
   const preflight = onboardingStore.preflight;
   const installing = onboardingStore.installing;
   const progressLine = onboardingStore.progressLine;
+  const progress = onboardingStore.progress;
   const lastOutcome = onboardingStore.lastOutcome;
   const verify = onboardingStore.verify;
   const verifying = onboardingStore.verifying;
@@ -172,6 +175,19 @@
   async function pickCloneParent() {
     const picked = await invoke<string | null>("cmd_pick_folder");
     if (picked) cloneParent = picked;
+  }
+
+  async function openRepositoryFromWizard() {
+    try {
+      const picked = await invoke<string | null>("cmd_pick_folder");
+      if (!picked) return;
+      const opened = await repoStore.openRepo(picked);
+      copyNote = opened
+        ? "Repository opened — Run in terminal is now available."
+        : "Selected folder could not be opened as a Git repository.";
+    } catch (e) {
+      copyNote = describeError(e, "setup-wizard");
+    }
   }
 
   async function doClone() {
@@ -340,19 +356,13 @@
             </div>
 
             {#if $installing !== null}
-              <div class="space-y-1.5">
-                <div class="flex items-center justify-between gap-2">
-                  <span class="text-meta text-textPrimary font-medium">
-                    {$stackInstall.currentLabel ?? `Installing ${$installing}…`}
-                  </span>
-                  <button type="button" class="gp-btn" data-size="sm" onclick={() => void cancelInstall()}>
-                    Cancel
-                  </button>
-                </div>
-                {#if $progressLine}
-                  <p class="font-mono text-micro text-textMuted truncate">{$progressLine}</p>
-                {/if}
-              </div>
+              <InstallProgressBar
+                tool={$installing}
+                label={$stackInstall.currentLabel}
+                progress={$progress}
+                fallbackLine={$progressLine}
+                onCancel={() => void cancelInstall()}
+              />
             {:else if recommendedReady}
               <div class="flex flex-wrap items-center justify-between gap-2 pt-2">
                 <span class="text-ok text-meta inline-flex items-center gap-1.5">
@@ -403,12 +413,23 @@
             {/if}
 
             {#if $stackInstall.failed}
-              <div class="gp-notice" data-tone="warn" role="status">
-                <div class="space-y-1 text-micro">
+              <div class="gp-notice" data-tone="warn" role="status" data-testid="setup-retry-banner">
+                <div class="space-y-1.5 text-micro">
                   <p>{$stackInstall.failed.reason}</p>
-                  <button type="button" class="gp-btn" data-size="sm" onclick={() => setWizardStep("preflight")}>
-                    Review prerequisites
-                  </button>
+                  <div class="flex flex-wrap items-center gap-2">
+                    <button
+                      type="button"
+                      class="gp-btn gp-btn-primary inline-flex items-center gap-1"
+                      data-size="sm"
+                      onclick={() => void runInstallStack({ devcouncilPreset: "analysis" })}
+                    >
+                      <RefreshCw size={11} />
+                      Try download again
+                    </button>
+                    <button type="button" class="gp-btn" data-size="sm" onclick={() => setWizardStep("preflight")}>
+                      Review prerequisites
+                    </button>
+                  </div>
                 </div>
               </div>
             {/if}
@@ -424,12 +445,20 @@
               <div class="flex items-center justify-between gap-2">
                 <div class="font-medium text-textPrimary">DevCouncil &amp; DevMap</div>
                 <div class="flex items-center gap-1.5">
-                  <span class="gp-chip text-micro" data-tone={$status?.devmap?.installed ? "ok" : "neutral"} data-kind="label">
-                    {devmapBundled
-                      ? "Bundled · Ready"
-                      : $status?.devmap?.installed
-                        ? "Installed"
-                        : "Code map"}
+                  <span
+                    class="gp-chip text-micro"
+                    data-tone={$status?.devmap?.installed ? "ok" : $installing === "devmap" ? "accent" : "neutral"}
+                    data-kind="label"
+                  >
+                    {#if $installing === "devmap"}
+                      {$progress?.percent != null ? `Downloading ${Math.round($progress.percent)}%` : "Installing…"}
+                    {:else}
+                      {devmapBundled
+                        ? "Bundled · Ready"
+                        : $status?.devmap?.installed
+                          ? "Installed"
+                          : "Code map"}
+                    {/if}
                   </span>
                   {#if !analysisComplete}
                     <button
@@ -463,12 +492,22 @@
                   <span>Manvi (<span class="font-mono">manvi</span>)</span>
                 </div>
                 <div class="flex items-center gap-1.5">
-                  <span class="gp-chip text-micro" data-tone={$status?.manvi?.installed ? "ok" : "neutral"} data-kind="label">
-                    {manviBundled
-                      ? "Bundled · Ready"
-                      : $status?.manvi?.installed
-                        ? "Installed"
-                        : "Policy & AI"}
+                  <span
+                    class="gp-chip text-micro"
+                    data-tone={$status?.manvi?.installed ? "ok" : $installing === "manvi" ? "accent" : "neutral"}
+                    data-kind="label"
+                  >
+                    {#if $installing === "manvi"}
+                      {$progress?.percent != null ? `Downloading ${Math.round($progress.percent)}%` : "Installing…"}
+                    {:else if $stackInstall.active && !$status?.manvi?.installed}
+                      Queued
+                    {:else}
+                      {manviBundled
+                        ? "Bundled · Ready"
+                        : $status?.manvi?.installed
+                          ? "Installed"
+                          : "Policy & AI"}
+                    {/if}
                   </span>
                   {#if !$status?.manvi?.installed}
                     <button
@@ -524,6 +563,7 @@
                 <p>
                   Override bundled paths with <span class="font-mono">WAYLODE_DEVMAP_BIN</span> / <span class="font-mono">WAYLODE_MANVI_BIN</span>, saved paths in Settings, or local source builds in the Source and Install steps.
                 </p>
+                <p>Prebuilt releases install directly into Waylode's app bin folder.</p>
                 <p>Resolution order: explicit env → saved config → bundled binary → PATH. Source build fallback: Cargo / Go toolchain → local checkout.</p>
                 {#if bundleInstallTip($hostPlatform.os)}
                   <p>{bundleInstallTip($hostPlatform.os)}</p>
@@ -539,6 +579,48 @@
               </div>
             {/if}
           </div>
+          <div class="pt-2 flex flex-wrap items-center justify-between gap-2" data-testid="setup-recovery-footer">
+            <span class="text-micro text-textMuted">
+              Prefer a manual shell install?
+            </span>
+            <div class="flex flex-wrap items-center gap-2">
+              <button
+                type="button"
+                class="gp-btn text-micro inline-flex items-center gap-1"
+                data-size="sm"
+                disabled={!installSpec?.runnable}
+                onclick={() => void copyInstallCommand()}
+              >
+                <Clipboard size={11} />
+                Copy shell command
+              </button>
+              {#if repoPath}
+                <button
+                  type="button"
+                  class="gp-btn text-micro inline-flex items-center gap-1"
+                  data-size="sm"
+                  disabled={!installSpec?.runnable}
+                  onclick={() => runInstallInTerminal()}
+                >
+                  <Terminal size={11} />
+                  Open in terminal
+                </button>
+              {:else}
+                <button
+                  type="button"
+                  class="gp-btn text-micro inline-flex items-center gap-1"
+                  data-size="sm"
+                  onclick={() => void openRepositoryFromWizard()}
+                >
+                  <FolderOpen size={11} />
+                  Open a repository
+                </button>
+              {/if}
+            </div>
+          </div>
+          {#if copyNote}
+            <p class="text-micro text-textMuted" role="status">{copyNote}</p>
+          {/if}
 
         {:else if $wizard.step === "source"}
           <div class="rounded-xl border border-edge bg-background/50 px-3.5 py-3 space-y-2">
@@ -656,12 +738,32 @@
             {#if toolStatus}
               <p class="font-mono text-micro text-textMuted break-all">{toolStatusSummary(toolStatus)}</p>
             {/if}
-            {#if $progressLine}
+            {#if $installing === $wizard.tool}
+              <InstallProgressBar
+                tool={$wizard.tool}
+                progress={$progress}
+                fallbackLine={$progressLine}
+                onCancel={() => void cancelInstall()}
+              />
+            {:else if $progressLine}
               <p class="font-mono text-micro text-textMuted truncate">{$progressLine}</p>
             {/if}
             {#if $lastOutcome && !$lastOutcome.ok}
               <div class="gp-notice" data-tone="warn" role="status">
-                {$lastOutcome.reason ?? $lastOutcome.stderr}
+                <div class="space-y-1.5 text-micro">
+                  <p>{$lastOutcome.reason ?? $lastOutcome.stderr}</p>
+                  {#if !$lastOutcome.cancelled && bestRung}
+                    <button
+                      type="button"
+                      class="gp-btn gp-btn-primary inline-flex items-center gap-1"
+                      data-size="sm"
+                      onclick={() => void installSelected()}
+                    >
+                      <RefreshCw size={11} />
+                      Try download again
+                    </button>
+                  {/if}
+                </div>
               </div>
             {/if}
             <div class="flex flex-wrap gap-2">
@@ -793,10 +895,21 @@
                     Run in terminal
                   </button>
                 {/if}
+                {#if !repoPath}
+                  <button
+                    type="button"
+                    class="gp-btn text-meta inline-flex items-center gap-1"
+                    data-testid="open-repo-recovery-btn"
+                    onclick={() => void openRepositoryFromWizard()}
+                  >
+                    <FolderOpen size={12} />
+                    Open a repository
+                  </button>
+                {/if}
               </div>
               {#if !repoPath}
                 <p class="text-meta text-textMuted" data-testid="no-repo-terminal-note">
-                  The Console runs in a repository, so Run in terminal appears once one is open. Copy the command and paste it into any terminal now.
+                  The Console runs in a repository, so Run in terminal appears once one is open. Copy the command above or open a repository now.
                 </p>
               {/if}
               {#if copyNote}

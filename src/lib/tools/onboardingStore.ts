@@ -65,6 +65,7 @@ const loadError = writable<string | null>(null);
 const installing = writable<ExternalTool | null>(null);
 const lastOutcome = writable<InstallOutcome | null>(null);
 const progressLine = writable<string | null>(null);
+const progress = writable<ToolInstallProgress | null>(null);
 const preflight = writable<PreflightReport | null>(null);
 const ladder = writable<LadderAssessment | null>(null);
 const verify = writable<VerifyReport | null>(null);
@@ -102,6 +103,7 @@ export const onboardingStore = {
   installing,
   lastOutcome,
   progressLine,
+  progress,
   preflight,
   ladder,
   verify,
@@ -239,6 +241,7 @@ function ensureProgressListener(): Promise<UnlistenFn> {
   if (!progressListener) {
     progressListener = listen<ToolInstallProgress>("tool-install-progress", (event) => {
       progressLine.set(event.payload.line);
+      progress.set(event.payload);
     }).catch((e) => {
       // A failed registration must be retryable, not cached forever.
       progressListener = null;
@@ -257,6 +260,7 @@ export async function runInstall(
   installing.set(tool);
   lastOutcome.set(null);
   progressLine.set(null);
+  progress.set(null);
   await ensureProgressListener().catch(() => {});
   try {
     const outcome = await installExternalTool(tool, rung, preset);
@@ -291,6 +295,7 @@ export async function runInstall(
     return failedOutcome;
   } finally {
     installing.set(null);
+    progress.set(null);
   }
 }
 

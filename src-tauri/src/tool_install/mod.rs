@@ -392,6 +392,16 @@ pub struct ToolInstallProgress {
     pub tool: String,
     pub line: String,
     pub rung: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub phase: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bytes_downloaded: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bytes_total: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub percent: Option<u8>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub retry_attempt: Option<u32>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -474,8 +484,8 @@ pub fn set_app_handle(handle: tauri::AppHandle) {
 }
 
 #[cfg(feature = "gui")]
-fn emit_progress(tool: ExternalTool, line: &str, rung: Option<InstallRung>) {
-    let trimmed = line.trim();
+fn emit_structured_progress(progress: ToolInstallProgress, force: bool) {
+    let trimmed = progress.line.trim();
     if trimmed.is_empty() {
         return;
     }
@@ -483,9 +493,11 @@ fn emit_progress(tool: ExternalTool, line: &str, rung: Option<InstallRung>) {
         let mut last = PROGRESS_LAST
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if let Some(prev) = *last {
-            if prev.elapsed() < PROGRESS_MIN_INTERVAL {
-                return;
+        if !force {
+            if let Some(prev) = *last {
+                if prev.elapsed() < PROGRESS_MIN_INTERVAL {
+                    return;
+                }
             }
         }
         *last = Some(Instant::now());
@@ -495,17 +507,50 @@ fn emit_progress(tool: ExternalTool, line: &str, rung: Option<InstallRung>) {
         let _ = app.emit(
             "tool-install-progress",
             ToolInstallProgress {
-                tool: tool.as_str().into(),
                 line: trimmed.chars().take(400).collect(),
-                rung: rung.map(|r| format!("{r:?}").to_ascii_lowercase()),
+                ..progress
             },
         );
     }
 }
 
-/// No window to tell without the desktop shell.
 #[cfg(not(feature = "gui"))]
-fn emit_progress(_tool: ExternalTool, _line: &str, _rung: Option<InstallRung>) {}
+fn emit_structured_progress(_progress: ToolInstallProgress, _force: bool) {}
+
+fn emit_progress(tool: ExternalTool, line: &str, rung: Option<InstallRung>) {
+    emit_structured_progress(
+        ToolInstallProgress {
+            tool: tool.as_str().into(),
+            line: line.to_string(),
+            rung: rung.map(|r| format!("{r:?}").to_ascii_lowercase()),
+            phase: None,
+            bytes_downloaded: None,
+            bytes_total: None,
+            percent: None,
+            retry_attempt: None,
+        },
+        false,
+    );
+}
+
+fn emit_download_progress(tool: ExternalTool, progress: release::DownloadProgress) {
+    let force = progress.phase != "downloading"
+        || progress.percent == Some(100)
+        || progress.retry_attempt.is_some();
+    emit_structured_progress(
+        ToolInstallProgress {
+            tool: tool.as_str().into(),
+            line: progress.line,
+            rung: Some("prebuilt_release".into()),
+            phase: Some(progress.phase.into()),
+            bytes_downloaded: progress.bytes_downloaded,
+            bytes_total: progress.bytes_total,
+            percent: progress.percent,
+            retry_attempt: progress.retry_attempt,
+        },
+        force,
+    );
+}
 
 pub fn request_cancel() {
     cancel_flag().store(true, Ordering::SeqCst);
@@ -1565,38 +1610,20 @@ fn install_analysis_suite(preferred: Option<InstallRung>) -> InstallOutcome {
         }
     }
 
-    let mut commands = Vec::new();
-    let mut all_stdout = String::new();
-    let mut all_stderr = String::new();
-    let mut skip_devmap = false;
-    let mut build_rung = rung;
-    let mut source_used: Option<String> = None;
-
     if rung == InstallRung::PrebuiltRelease {
         emit_progress(
             ExternalTool::Devmap,
-            "installing 1/4: devmap (prebuilt release)…",
+            "installing DevCouncil Analysis suite (devmap, dcstore, dcverify, dcgrep) from prebuilt release…",
             Some(InstallRung::PrebuiltRelease),
         );
-        let prebuilt = install_prebuilt_rung(ExternalTool::Devmap);
-        if !prebuilt.ok {
-            return prebuilt;
-        }
-        commands.push(prebuilt.command);
-        skip_devmap = true;
-        build_rung = assessment
-            .rungs
-            .iter()
-            .find(|r| {
-                r.available
-                    && matches!(
-                        r.rung,
-                        InstallRung::ToolchainRemote | InstallRung::LocalCheckout
-                    )
-            })
-            .map(|r| r.rung)
-            .unwrap_or(InstallRung::ToolchainRemote);
+        return install_prebuilt_analysis_suite_rung();
     }
+
+    let mut commands = Vec::new();
+    let mut all_stdout = String::new();
+    let mut all_stderr = String::new();
+    let build_rung = rung;
+    let mut source_used: Option<String> = None;
 
     let cargo = match process::find_external_tool("cargo") {
         Some(c) => c,
@@ -1611,11 +1638,7 @@ fn install_analysis_suite(preferred: Option<InstallRung>) -> InstallOutcome {
                 false,
                 false,
                 None,
-                Some(if skip_devmap {
-                    "devmap prebuilt installed, but cargo is required to build dcstore, dcverify, and dcgrep".into()
-                } else {
-                    "cargo is not installed".into()
-                }),
+                Some("cargo is not installed".into()),
             );
         }
     };
@@ -1684,9 +1707,6 @@ fn install_analysis_suite(preferred: Option<InstallRung>) -> InstallOutcome {
 
     let total = DEVCOUNCIL_ANALYSIS_CRATES.len();
     for (idx, spec) in DEVCOUNCIL_ANALYSIS_CRATES.iter().enumerate() {
-        if skip_devmap && spec.id == "devmap" {
-            continue;
-        }
         if cancelled() {
             return analysis_outcome_error(
                 Some(build_rung),
@@ -1819,11 +1839,7 @@ fn install_analysis_suite(preferred: Option<InstallRung>) -> InstallOutcome {
     tool_capability::invalidate_all();
     let mut outcome = finish_ok(
         ExternalTool::Devmap,
-        if skip_devmap {
-            InstallRung::PrebuiltRelease
-        } else {
-            build_rung
-        },
+        build_rung,
         commands.join(" && "),
         source_used,
         all_stdout,
@@ -1910,28 +1926,59 @@ fn finish_ok(
 }
 
 fn install_prebuilt_rung(tool: ExternalTool) -> InstallOutcome {
-    emit_progress(
-        tool,
-        "downloading prebuilt release…",
-        Some(InstallRung::PrebuiltRelease),
+    install_prebuilt_binaries_rung(tool, &[tool.as_str()])
+}
+
+fn install_prebuilt_analysis_suite_rung() -> InstallOutcome {
+    let ids: Vec<&str> = DEVCOUNCIL_ANALYSIS_CRATES.iter().map(|s| s.id).collect();
+    install_prebuilt_binaries_rung(ExternalTool::Devmap, &ids)
+}
+
+fn install_prebuilt_binaries_rung(tool: ExternalTool, binary_ids: &[&str]) -> InstallOutcome {
+    emit_structured_progress(
+        ToolInstallProgress {
+            tool: tool.as_str().into(),
+            line: format!("downloading {} (prebuilt release)…", tool.as_str()),
+            rung: Some("prebuilt_release".into()),
+            phase: Some("downloading".into()),
+            bytes_downloaded: Some(0),
+            bytes_total: None,
+            percent: None,
+            retry_attempt: None,
+        },
+        true,
     );
-    let installed = release::install_prebuilt(tool).and_then(|path| {
-        tool_config::set_binary(tool, &path.display().to_string())
-            .map(|()| path)
-            .map_err(|e| {
-                CommandError::from(format!(
-                    "{} installed but its path could not be saved: {e}",
-                    tool.as_str()
-                ))
-            })
-    });
+    let mut on_progress = |progress: release::DownloadProgress| {
+        emit_download_progress(tool, progress);
+    };
+    let installed =
+        release::install_prebuilt_binaries(tool, binary_ids, &cancelled, &mut on_progress)
+            .and_then(|paths| {
+                let primary = paths
+                    .first()
+                    .cloned()
+                    .ok_or_else(|| CommandError::from("prebuilt install produced no binary"))?;
+                tool_config::set_binary(tool, &primary.display().to_string())
+                    .map(|()| paths)
+                    .map_err(|e| {
+                        CommandError::from(format!(
+                            "{} installed but its path could not be saved: {e}",
+                            tool.as_str()
+                        ))
+                    })
+            });
     match installed {
-        Ok(path) => {
+        Ok(paths) => {
             tool_capability::invalidate(tool);
+            let summary = paths
+                .iter()
+                .map(|p| p.display().to_string())
+                .collect::<Vec<_>>()
+                .join(", ");
             finish_ok(
                 tool,
                 InstallRung::PrebuiltRelease,
-                format!("prebuilt → {}", path.display()),
+                format!("prebuilt → {summary}"),
                 None,
                 String::new(),
                 String::new(),
