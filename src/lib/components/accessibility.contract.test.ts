@@ -71,3 +71,35 @@ describe("segmented-control semantics", () => {
     expect(text).toContain('alt={`After version of ${filePath}`}');
   });
 });
+
+describe("label-in-name and badged icon-button contracts (WCAG 2.5.3)", () => {
+  it("uses extendVisibleLabel for contextual action buttons across audited surfaces", () => {
+    expect(source("CoverageAgentPrompt.svelte")).toContain('extendVisibleLabel(actionLabel, `in ${PROVIDER_LABELS[launcher]}`)');
+    expect(source("CoverageAgentPrompt.svelte")).toContain('extendVisibleLabel("Copy prompt", "for coverage agent")');
+    expect(source("HealthPanel.svelte")).toContain('extendVisibleLabel("Copy prompt", "for health agent")');
+    expect(source("DiffViewer.svelte")).toContain('extendVisibleLabel("Turns",');
+    expect(source("AgentsView.svelte")).toContain('extendVisibleLabel("Starting…", action.target.session)');
+    expect(source("TaskEditor.svelte")).toContain('extendVisibleLabel(copyAgentLabel, "task packet")');
+    expect(source("TaskEditor.svelte")).toContain('extendVisibleLabel("Copy logs",');
+  });
+
+  it("uses badgedIconLabel and hides count badge spans with aria-hidden in App and TaskBoard", () => {
+    const app = readFileSync(join(here, "../../App.svelte"), "utf8");
+    expect(app).toContain('badgedIconLabel("Open Diagnostics", diagnosticErrorCount, "error")');
+    expect(app).toMatch(/diagnosticErrorCount > 99 \? "99\+" : diagnosticErrorCount/);
+    const diagBtn = app.slice(app.indexOf('badgedIconLabel("Open Diagnostics"'), app.indexOf("</button>", app.indexOf('badgedIconLabel("Open Diagnostics"')));
+    expect(diagBtn).toContain('aria-hidden="true"');
+
+    const board = source("TaskBoard.svelte");
+    expect(board).toContain('badgedIconLabel("Inbox", unreadError ? 0 : unread, "unread notification")');
+    expect(board).toContain('badgedIconLabel("Archive", archivedCount, "archived task")');
+    expect(board).toContain('<span class="gp-attention-badge bg-accent text-onAccent!" aria-hidden="true">{unread}</span>');
+    expect(board).toContain('<span class="tally" aria-hidden="true">{archivedCount}</span>');
+  });
+
+  it("lets CommandPalette options derive their accessible name from natural text content", () => {
+    const palette = source("CommandPalette.svelte");
+    expect(palette).not.toContain("aria-label={cmd.label}");
+    expect(palette).not.toContain('aria-describedby={`${idp}-description-${i}`}');
+  });
+});

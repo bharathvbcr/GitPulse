@@ -17,6 +17,7 @@
    * and an attempt's task by `openTaskForRun`.
    */
   import { get } from "svelte/store";
+  import { extendVisibleLabel } from "../ui/accessibleLabel";
   import {
     AlertCircle,
     Bell,
@@ -1463,11 +1464,12 @@
                 </span>
                 <span class="mt-1 flex flex-wrap gap-1" data-testid="agents-row-actions">
                   {#each agentRowActions(row, row.parentId ? rowsById.get(row.parentId) ?? null : null, $interfaceStore.terminalLauncher) as action (action.kind)}
+                    {@const isStarting = action.kind === "start" && starting === action.target.id}
                     <button
                       type="button"
                       class="gp-btn" data-size="sm"
                       data-action={action.kind}
-                      aria-label={action.ariaLabel}
+                      aria-label={isStarting ? extendVisibleLabel("Starting…", action.target.session) : action.ariaLabel}
                       title={action.title}
                       disabled={action.kind === "start" && starting !== null}
                       onclick={() => runAction(action)}
@@ -1477,7 +1479,7 @@
                       {:else if action.kind === "start"}<Play size={11} />
                       {:else if action.kind === "review"}<FileDiff size={11} />
                       {:else}<FolderOpen size={11} />{/if}
-                      <span>{action.kind === "start" && starting === action.target.id ? "Starting…" : action.label}</span>
+                      <span>{isStarting ? "Starting…" : action.label}</span>
                     </button>
                   {/each}
                 </span>

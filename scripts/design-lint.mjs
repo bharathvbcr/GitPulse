@@ -2,7 +2,7 @@
 /**
  * design-lint: the mechanical half of docs/design/UI_RULES.md section 1.
  *
- * It implements rules 1-19. Rule 14 (banned copy terms) reads the list owned
+ * It implements rules 1-20. Rule 14 (banned copy terms) reads the list owned
  * by the vocabulary (`BANNED_UI_TERMS` in src/lib/ui/copy/vocabulary.ts); it is
  * one entry in the flat `RULES` registry below. That list is a .ts file, which
  * node loads by type stripping (node 22.18+ / 24+; the repo runs node 26).
@@ -219,6 +219,17 @@
  *      `max-w-[N%]` and `max-w-[var(...)]`. A control that must stay narrow (one select, a
  *      truncating cell) opts out with `data-width-cap="<reason>"` on the same element.
  *      Running text takes `gp-prose`. Misses a cap in `style=` or a `<style>` block.
+ *   20 label-in-name (WCAG 2.2 SC 2.5.3): in `.svelte` markup, (a) a `<button>`,
+ *      `role="button"`, `role="option"`, or element wearing `gp-btn`/`gp-icon-btn`
+ *      that sets a literal `aria-label` while its visible inner text nodes (alphanumeric
+ *      text outside `aria-hidden="true"`, `sr-only`, `hidden`, and `<svg>`) are not
+ *      contained case-insensitively in `aria-label`; and (b) a `<button>` wearing
+ *      `gp-icon-btn` with an `aria-label` (literal or expression) that contains a
+ *      descendant `<span>` or `<b>` badge lacking `aria-hidden="true"`. Pure symbol
+ *      glyphs (`✕`, `←`, `→`) are icon glyphs, not text labels, and pass. Blind spots:
+ *      dynamic `aria-label={expr}` values, visible text rendered only via `{expr}`
+ *      mustaches, and imported strings are not evaluated statically; use
+ *      `extendVisibleLabel` / `badgedIconLabel` from `src/lib/ui/accessibleLabel.ts`.
  *
  * GATE. `--strict` (the `design:gate` script, a step of `bun run ci:local`) adds
  * what the ratchet alone does not say: every violation must be either fixed or
@@ -253,7 +264,7 @@ export const APP_CSS = "src/app.css";
  * @typedef {{ type: "text" | "expr", start: number, end: number }} Seg
  * @typedef {{ tag: number, tagName: string, name: string, nameStart: number, segs: Seg[] }} Attr
  * @typedef {{ text: string, start: number, css: boolean }} ColorRegion
- * @typedef {{ file: string, kind: "svelte" | "ts" | "css", src: string, clean: string, classSources: ClassSource[], decls: Decl[], cssRules: CssRule[], userStrings: Lit[], copyStrings: Lit[], labels: Lit[], colorRegions: ColorRegion[], codeRegions: [number, number][], styleRanges: [number, number][], tagNames?: string[], tagParents?: number[], tagStarts?: number[], attrs?: Attr[] }} Model
+ * @typedef {{ file: string, kind: "svelte" | "ts" | "css", src: string, clean: string, classSources: ClassSource[], decls: Decl[], cssRules: CssRule[], userStrings: Lit[], copyStrings: Lit[], labels: Lit[], colorRegions: ColorRegion[], codeRegions: [number, number][], styleRanges: [number, number][], tagNames?: string[], tagParents?: number[], tagStarts?: number[], attrs?: Attr[], texts?: { start: number, end: number, parent: number }[] }} Model
  * @typedef {{ rule: number, file: string, line: number, col: number, message: string, term?: string }} Violation
  * @typedef {(offset: number, message: string, term?: string) => void} Report
  * @typedef {(file: string, offset: number, message: string, term?: string) => void} RepoReport
@@ -812,6 +823,7 @@ export function buildModel(file, src) {
   m.tagParents = p.parents;
   m.tagStarts = p.tagStarts;
   m.attrs = p.attrs;
+  m.texts = p.texts;
   const scriptJs = newJsOut();
   /** @type {[number, number][]} */
   const comments = [...p.htmlComments, ...p.markupJs.comments];
@@ -1960,6 +1972,198 @@ export const RULES = [
       });
     },
   },
+  {
+    id: 20,
+    name: "label-in-name",
+    summary: "literal aria-label that omits visible button/option text, or unhidden badge span inside gp-icon-btn (WCAG 2.5.3)",
+    svelte: true,
+    ts: false,
+    css: false,
+    run(m, report) {
+      // Static enforcement of WCAG 2.2 SC 2.5.3 (Label in Name) and ARIA14 on
+      // Svelte templates. Reuses the tag/attribute/text-node tree built by
+      // parseSvelte:
+      //   1. <button>, role="button", role="option", or gp-btn/gp-icon-btn with a
+      //      literal aria-label whose visible inner text nodes are not contained
+      //      case-insensitively in aria-label. Pure symbol glyphs (✕, ←, →) are
+      //      exempt as graphical icons.
+      //   2. <button class="... gp-icon-btn ..."> combining aria-label (literal
+      //      or dynamic) with a descendant <span> or <b> lacking aria-hidden="true"
+      //      (and not sr-only or inside an aria-hidden="true" ancestor).
+      // Blind spots: dynamic aria-label={expr} values, visible text rendered
+      // purely through {expr}, and imported strings are not evaluated here.
+      const tagNames = m.tagNames ?? [];
+      const tagParents = m.tagParents ?? [];
+      const tagStarts = m.tagStarts ?? [];
+      const attrs = m.attrs ?? [];
+      const texts = m.texts ?? [];
+      if (tagNames.length === 0) return;
+
+      /** @type {Map<number, Attr[]>} */
+      const attrsByTag = new Map();
+      for (const a of attrs) {
+        const list = attrsByTag.get(a.tag);
+        if (list) list.push(a);
+        else attrsByTag.set(a.tag, [a]);
+      }
+
+      /** @type {Map<number, Set<string>>} */
+      const classByTag = new Map();
+      /** @type {Map<number, Set<string>>} */
+      const fixedClassByTag = new Map();
+      for (const cs of m.classSources) {
+        if (cs.tag < 0) continue;
+        let set = classByTag.get(cs.tag);
+        if (!set) {
+          set = new Set();
+          classByTag.set(cs.tag, set);
+        }
+        for (const tok of cs.tokens) set.add(tok.util);
+        let fixed = fixedClassByTag.get(cs.tag);
+        if (!fixed) {
+          fixed = new Set();
+          fixedClassByTag.set(cs.tag, fixed);
+        }
+        for (const tok of cs.views[0] ?? []) fixed.add(tok.util);
+      }
+
+      /** @type {Map<number, number[]>} */
+      const childrenByTag = new Map();
+      for (let t = 0; t < tagParents.length; t++) {
+        const parent = tagParents[t];
+        if (parent < 0) continue;
+        const list = childrenByTag.get(parent);
+        if (list) list.push(t);
+        else childrenByTag.set(parent, [t]);
+      }
+
+      /** @type {Map<number, { start: number, end: number, parent: number }[]>} */
+      const textsByTag = new Map();
+      for (const tx of texts) {
+        if (tx.parent < 0) continue;
+        const list = textsByTag.get(tx.parent);
+        if (list) list.push(tx);
+        else textsByTag.set(tx.parent, [tx]);
+      }
+
+      /** @param {Attr} a @returns {string | null} */
+      const literalAttr = (a) => {
+        if (a.segs.length === 0) return "";
+        if (a.segs.some((sg) => sg.type !== "text")) return null;
+        return a.segs.map((sg) => m.clean.slice(sg.start, sg.end)).join("");
+      };
+
+      /** @param {number} tag @returns {boolean} */
+      const isAriaHidden = (tag) => {
+        const list = attrsByTag.get(tag) ?? [];
+        const ah = list.find((a) => a.name === "aria-hidden");
+        if (!ah) return false;
+        const lit = literalAttr(ah);
+        if (lit !== null) return lit.trim().toLowerCase() === "true";
+        return ah.segs.length === 1 && ah.segs[0].type === "expr" && m.clean.slice(ah.segs[0].start, ah.segs[0].end).trim() === "true";
+      };
+
+      /** @param {number} tag @returns {boolean} */
+      const isHiddenSubtree = (tag) => {
+        const nm = tagNames[tag].toLowerCase();
+        if (nm === "svg" || nm === "title" || nm === "style" || nm === "script") return true;
+        if (isAriaHidden(tag)) return true;
+        if (classByTag.get(tag)?.has("sr-only")) return true;
+        const list = attrsByTag.get(tag) ?? [];
+        if (list.some((a) => a.name === "hidden" && a.segs.length === 0)) return true;
+        return false;
+      };
+
+      /** @param {string} s @returns {string} */
+      const decodeEntities = (s) =>
+        s
+          .replace(/&amp;/gi, "&")
+          .replace(/&lt;/gi, "<")
+          .replace(/&gt;/gi, ">")
+          .replace(/&quot;/gi, '"')
+          .replace(/&apos;|&#39;/gi, "'")
+          .replace(/&(?:times|larr|rarr|uarr|darr|nbsp|middot|hellip|mdash|ndash|bull);/gi, " ");
+
+      /** @param {number} tag @returns {string} */
+      const visibleInnerText = (tag) => {
+        /** @type {string[]} */
+        const parts = [];
+        for (const tx of textsByTag.get(tag) ?? []) {
+          const raw = m.clean.slice(tx.start, tx.end);
+          // Skip a static fragment glued directly to a dynamic mustache (e.g. `{fontSize}px`),
+          // because the rendered label is dynamic rather than the bare unit suffix.
+          if ((tx.start > 0 && m.clean[tx.start - 1] === "}" && !/^\s/.test(raw)) || (tx.end < m.clean.length && m.clean[tx.end] === "{" && !/\s$/.test(raw))) {
+            continue;
+          }
+          const piece = decodeEntities(raw).replace(/\s+/g, " ").trim();
+          if (piece) parts.push(piece);
+        }
+        for (const child of childrenByTag.get(tag) ?? []) {
+          if (isHiddenSubtree(child)) continue;
+          const piece = visibleInnerText(child);
+          if (piece) parts.push(piece);
+        }
+        return parts.join(" ").replace(/\s+/g, " ").trim();
+      };
+
+      /** @param {number} tag */
+      const flagUnhiddenBadges = (tag) => {
+        for (const child of childrenByTag.get(tag) ?? []) {
+          if (isHiddenSubtree(child)) continue;
+          const nm = tagNames[child].toLowerCase();
+          if (nm === "span" || nm === "b") {
+            report(
+              tagStarts[child],
+              `<${nm}> inside badged gp-icon-btn lacks aria-hidden="true": hide the visual badge and include the count via badgedIconLabel() (WCAG 2.5.3)`,
+            );
+          } else {
+            flagUnhiddenBadges(child);
+          }
+        }
+      };
+
+      for (let t = 0; t < tagNames.length; t++) {
+        const nm = tagNames[t].toLowerCase();
+        const tagAttrs = attrsByTag.get(t) ?? [];
+        const ariaAttr = tagAttrs.find((a) => a.name === "aria-label");
+        if (!ariaAttr) continue;
+
+        const classes = classByTag.get(t);
+        const fixedClasses = fixedClassByTag.get(t);
+        const isFixedIconBtn = nm === "button" && Boolean(fixedClasses?.has("gp-icon-btn"));
+        const isBtnPrimitive = Boolean(classes?.has("gp-btn") || classes?.has("gp-icon-btn"));
+        const roleAttr = tagAttrs.find((a) => a.name === "role");
+        const roleVal = roleAttr ? literalAttr(roleAttr)?.trim().toLowerCase() : null;
+        const isInteractiveControl = nm === "button" || roleVal === "button" || roleVal === "option" || isBtnPrimitive;
+
+        if (isInteractiveControl) {
+          const ariaVal = literalAttr(ariaAttr);
+          if (ariaVal !== null && ariaVal.trim() !== "") {
+            const visible = visibleInnerText(t);
+            // Strip leading/trailing decorative symbols and punctuation (arrows, ellipsis)
+            // per WCAG 2.5.3 Understanding before checking containment.
+            const coreVisible = visible.replace(/^[^\p{L}\p{N}]+|[^\p{L}\p{N}]+$/gu, "").trim();
+            // Icon buttons using a 1-2 character typographic glyph (`Aa`, `1×`) act as icons.
+            const isTypographicIconGlyph = isFixedIconBtn && [...coreVisible].length <= 2;
+            if (coreVisible && /[\p{L}\p{N}]/u.test(coreVisible) && !isTypographicIconGlyph) {
+              const normAria = decodeEntities(ariaVal).replace(/\s+/g, " ").trim().toLowerCase();
+              const normVisible = coreVisible.toLowerCase();
+              if (!normAria.includes(normVisible)) {
+                report(
+                  ariaAttr.nameStart,
+                  `aria-label="${ariaVal.trim()}" does not contain visible label "${visible}": use extendVisibleLabel() or match the visible text (WCAG 2.5.3)`,
+                );
+              }
+            }
+          }
+        }
+
+        if (isFixedIconBtn) {
+          flagUnhiddenBadges(t);
+        }
+      }
+    },
+  },
 ];
 
 // ---------------------------------------------------------------------------
@@ -2427,7 +2631,7 @@ function git(root, args) {
 export function usage() {
   return formatUsage({
     name: "design-lint",
-    summary: "Check UI_RULES section 1 (rules 1-19) against a per-rule, per-file baseline that may only go down.",
+    summary: "Check UI_RULES section 1 (rules 1-20) against a per-rule, per-file baseline that may only go down.",
     flags: [
       { flag: "--baseline", description: "write scripts/design-lint.baseline.json from the current tree and HEAD" },
       { flag: "--allow-dirty", description: "with --baseline: accept uncommitted changes under src/" },

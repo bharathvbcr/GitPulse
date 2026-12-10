@@ -23,6 +23,7 @@ import { isPromptLauncher } from "../terminal/launchRequests";
 import type { SessionKind } from "../terminal/tabs";
 import { agentKindLabel } from "../work/agentWorktree";
 import { plural } from "../format";
+import { extendVisibleLabel } from "../ui/accessibleLabel";
 import type { AgentRow } from "./plane";
 
 export type AgentRowActionKind = "terminal" | "task" | "start" | "review" | "checkout";
@@ -61,7 +62,7 @@ function startAction(row: AgentRow, defaultLauncher: SessionKind): AgentRowActio
   return {
     kind: "start",
     label,
-    ariaLabel: `${label} in ${row.checkout} for ${row.session}`,
+    ariaLabel: extendVisibleLabel(label, `in ${row.checkout} for ${row.session}`),
     title: `Opens ${row.checkoutPath} and starts ${launcher === "shell" ? "a shell" : name} in its terminal dock.${already}`,
     target: row,
     launcher,
@@ -84,38 +85,42 @@ export function agentRowActions(
     // A child process: nothing here attaches to it, so the moves are its
     // parent's, said as the parent's.
     if (parent && (parent.liveKey || parent.taskRunId)) {
+      const label = "Show parent terminal";
       actions.push({
         kind: "terminal",
-        label: "Show parent terminal",
-        ariaLabel: `Show the terminal of ${parent.session}, which ${row.session} runs under`,
+        label,
+        ariaLabel: extendVisibleLabel(label, `for ${parent.session}, which ${row.session} runs under`),
         title: `Shows ${parent.session}. This child process has no terminal of its own here.`,
         target: parent,
       });
     }
     if (parent?.taskRunId) {
+      const label = "Open parent task";
       actions.push({
         kind: "task",
-        label: "Open parent task",
-        ariaLabel: `Open the task of ${parent.session}, which ${row.session} runs under`,
+        label,
+        ariaLabel: extendVisibleLabel(label, `for ${parent.session}, which ${row.session} runs under`),
         title: `Opens the task ${parent.session} runs for.`,
         target: parent,
       });
     }
   } else {
     if (row.liveKey || row.taskRunId) {
+      const label = "Show terminal";
       actions.push({
         kind: "terminal",
-        label: "Show terminal",
-        ariaLabel: `Show terminal for ${row.session}`,
+        label,
+        ariaLabel: extendVisibleLabel(label, `for ${row.session}`),
         title: row.liveKey ? "Brings this terminal on screen." : "Shows this run's terminal, starting it if it is not open here.",
         target: row,
       });
     }
     if (row.taskRunId) {
+      const label = "Open task";
       actions.push({
         kind: "task",
-        label: "Open task",
-        ariaLabel: `Open task for ${row.session}`,
+        label,
+        ariaLabel: extendVisibleLabel(label, `for ${row.session}`),
         title: "Opens the task this run belongs to.",
         target: row,
       });
@@ -129,20 +134,22 @@ export function agentRowActions(
 
   if (row.origin !== "session" && row.checkoutPath && row.dirtyKnown && (row.dirtyFiles ?? 0) > 0) {
     const files = plural(row.dirtyFiles ?? 0, "change", "changes");
+    const label = `Review ${files}`;
     actions.push({
       kind: "review",
-      label: `Review ${files}`,
-      ariaLabel: `Review ${files} in ${row.checkout} for ${row.session}`,
+      label,
+      ariaLabel: extendVisibleLabel(label, `in ${row.checkout} for ${row.session}`),
       title: `Opens ${row.checkoutPath} on its uncommitted changes.`,
       target: row,
     });
   }
 
   if (row.checkoutPath) {
+    const label = "Open checkout";
     actions.push({
       kind: "checkout",
-      label: "Open checkout",
-      ariaLabel: `Open checkout ${row.checkout} for ${row.session}`,
+      label,
+      ariaLabel: extendVisibleLabel(label, `${row.checkout} for ${row.session}`),
       title: `Opens ${row.checkoutPath} as a repository tab. Starts nothing.`,
       target: row,
     });

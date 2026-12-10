@@ -13,6 +13,7 @@
   import { densityStore } from "../stores/densityStore";
   import { interfaceStore } from "../stores/interfaceStore";
   import { rowHeight, scaledRowHeight } from "../ui/density";
+  import { extendVisibleLabel } from "../ui/accessibleLabel";
   import { isSurfaceShortcutEligible, isSurfaceShortcutVisible } from "../ui/shortcutGuards";
 
   const parseCache = createParseCache();
@@ -2548,7 +2549,7 @@
         data-size="sm"
         aria-pressed={turnsShowing}
         onclick={toggleTurns}
-        aria-label="Turn checkpoints"
+        aria-label={extendVisibleLabel("Turns", "— agent checkpoints")}
         title="{turnsShowing ? 'Back to the file list' : 'Agent turn checkpoints'} ({shortcutTextLabel('⌥T', $hostPlatform.os)})"
         data-diff-turns-toggle
       >

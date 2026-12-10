@@ -1120,7 +1120,7 @@
           onmousedown={(e) => e.preventDefault()}
           onclick={() => void insertTrigger("&")}
         >
-          <span class="text-xs font-mono leading-none">&amp;</span>
+          <span class="text-xs font-mono leading-none" aria-hidden="true">&amp;</span>
         </button>
 
         {#if onCancel}

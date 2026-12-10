@@ -36,6 +36,7 @@
   import { requestConflictsFocus } from "./lib/ui/workConflicts";
   import { requestInboxFocus } from "./lib/agents/inboxFocus";
   import { showsDiagnosticsButton } from "./lib/ui/diagnosticsButton";
+  import { badgedIconLabel } from "./lib/ui/accessibleLabel";
   import {
     subscribeNativeShell,
     syncRecentMenu,
@@ -1823,7 +1824,7 @@
       <button
         onclick={() => (isDiagnosticsOpen = true)}
         title="Diagnostics — errors, warnings and crash logs"
-        aria-label="Open Diagnostics"
+        aria-label={badgedIconLabel("Open Diagnostics", diagnosticErrorCount, "error")}
         data-waylode-protected="true"
         class="gp-icon-btn relative"
       >
@@ -1832,6 +1833,7 @@
           <span
             class="absolute -top-1 -right-1 min-w-[15px] h-[15px] px-1 rounded-full bg-danger text-white text-micro leading-[15px] font-semibold text-center"
             title="{diagnosticErrorCount} error{diagnosticErrorCount === 1 ? '' : 's'} recorded"
+            aria-hidden="true"
           >
             {diagnosticErrorCount > 99 ? "99+" : diagnosticErrorCount}
           </span>

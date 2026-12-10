@@ -107,6 +107,11 @@
       "name": "page-width-cap",
       "total": 0,
       "files": {}
+    },
+    "20": {
+      "name": "label-in-name",
+      "total": 0,
+      "files": {}
     }
   }
 }

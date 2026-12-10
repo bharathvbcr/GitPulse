@@ -62,7 +62,7 @@ describe("AgentsView", () => {
     // ("Show terminal for …", "Open task for …"; pinned in rowActions.test.ts);
     // the view renders each with its own label and routes it to its handler.
     expect(source).toContain("agentRowActions(row, ");
-    expect(source).toContain("aria-label={action.ariaLabel}");
+    expect(source).toContain('aria-label={isStarting ? extendVisibleLabel("Starting…", action.target.session) : action.ariaLabel}');
     expect(source).toContain("onclick={() => runAction(action)}");
     expect(source).toMatch(/case "terminal":\s*return void showTerminal\(row\);/);
     expect(source).toMatch(/case "task":\s*return void openTask\(row\);/);

@@ -16,6 +16,7 @@
   import { scrollEdgeFade } from "../ui/scrollEdgeFade";
   import Checkbox from "./Checkbox.svelte";
   import { LAYERS } from "../ui/layers";
+  import { extendVisibleLabel } from "../ui/accessibleLabel";
   import {
     Settings,
     ShieldCheck,
@@ -2263,7 +2264,7 @@
                             onclick={() => copyMcp("update-checksum", checksumsCommand)}
                             class="gp-btn shrink-0 flex items-center gap-1"
                             data-size="sm"
-                            aria-label="Copy SHA-256 verification command"
+                            aria-label={mcpCopied === "update-checksum" ? extendVisibleLabel("Copied", "SHA-256 verification command") : extendVisibleLabel("Copy", "SHA-256 verification command")}
                           >
                             {#if mcpCopied === "update-checksum"}
                               <Check size={11} />

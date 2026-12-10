@@ -1,5 +1,6 @@
 <script lang="ts">
   import { tick, untrack } from "svelte";
+  import { extendVisibleLabel } from "../../ui/accessibleLabel";
   import { get } from "svelte/store";
   import {
     Eye,
@@ -880,7 +881,7 @@
       type="button"
       onclick={() => setMode("split")}
       aria-pressed={viewMode === "split"}
-      aria-label="Code and Preview"
+      aria-label={extendVisibleLabel("Split", "— code and preview")}
       class={modeButtonClass}
       data-active={viewMode === "split"}
       data-testid="svg-mode-split"
@@ -1332,7 +1333,7 @@
           <button
             type="button"
             onclick={handleCopySource}
-            aria-label="Copy SVG source"
+            aria-label={copiedKind === "source" ? extendVisibleLabel("Copied", "SVG source") : extendVisibleLabel("Copy", "SVG source")}
             title="Copy raw SVG XML source"
             data-testid="svg-copy-btn"
             class="gp-btn text-meta"
@@ -1351,7 +1352,7 @@
             type="button"
             onclick={handleCopyDataUri}
             disabled={!canRenderStageImage}
-            aria-label="Copy SVG data URI"
+            aria-label={copiedKind === "data-uri" ? extendVisibleLabel("Copied URI", "— SVG data URI") : extendVisibleLabel("Data URI", "— copy SVG data URI")}
             title="Copy sanitized base64 SVG data URI"
             data-testid="svg-copy-data-uri"
             class="gp-btn text-meta"
@@ -1370,7 +1371,7 @@
             type="button"
             onclick={handleCopyPng}
             disabled={!canRenderStageImage}
-            aria-label="Copy SVG as PNG"
+            aria-label={copiedKind === "png" ? extendVisibleLabel("Copied PNG", "— SVG as PNG") : extendVisibleLabel("PNG", "— copy SVG as PNG")}
             title="Rasterize SVG and copy PNG image to clipboard"
             data-testid="svg-copy-png"
             class="gp-btn text-meta"
@@ -1389,7 +1390,7 @@
           <button
             type="button"
             onclick={openExternally}
-            aria-label="Open in external app"
+            aria-label={extendVisibleLabel("Open in app", "(external)")}
             title="Open SVG file in default application"
             data-testid="svg-open-external"
             class="gp-btn text-meta"
