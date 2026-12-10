@@ -570,3 +570,38 @@ describe("FleetView agent sessions", () => {
     expect(agentKindsTitle([])).toBe("Show this repository in Agents.");
   });
 });
+
+describe("FleetView semantic table virtualization, collapsed-band search, and menu dismissal", () => {
+  it("uses native spacer-row tbody virtualization with colgroup instead of nested VirtualList tables", () => {
+    expect(source).not.toMatch(/import\s+VirtualList\s+from\s+["']\.\/VirtualList\.svelte["']/);
+    expect(source).toContain("<colgroup>");
+    expect(source).toContain("table-fixed");
+    expect(source).toContain("clampScrollTop");
+    expect(source).toContain("computeWindow");
+    expect(source).toContain("ensureNonEmptyWindow");
+    expect(source).toContain("observeResize");
+    expect(source).toContain("{#each visibleSlice as row, offset (row.path)}");
+  });
+
+  it("checks collapsed-band matches before reporting Nothing matches that", () => {
+    const collapsedBranch = source.indexOf("visibleRows.length === 0 && matched.length > 0");
+    const emptyQueryBranch = source.indexOf('visibleRows.length === 0 && query.trim() !== ""');
+    expect(collapsedBranch).toBeGreaterThan(-1);
+    expect(emptyQueryBranch).toBeGreaterThan(-1);
+    expect(collapsedBranch).toBeLessThan(emptyQueryBranch);
+  });
+
+  it("expands collapsed bands and scrolls before focusing a row in focusRow", () => {
+    const focusFn = source.slice(source.indexOf("async function focusRow("));
+    expect(focusFn).toContain("ordered.find(");
+    expect(focusFn).toContain("next.delete(targetRow.severity)");
+    expect(focusFn).toContain("await tick()");
+    expect(focusFn).toContain("focusRowAtIndex");
+  });
+
+  it("wires use:popover, out:popoverExit, and restoreFocusTo onto the Columns menu", () => {
+    expect(source).toContain("use:popover={columnMenuDismissal}");
+    expect(source).toContain("out:popoverExit");
+    expect(source).toContain("restoreFocusTo(columnMenuTrigger)");
+  });
+});
