@@ -6,7 +6,7 @@ import { compile } from "svelte/compiler";
 
 const here = dirname(fileURLToPath(import.meta.url));
 const suite = readFileSync(join(here, "DevcouncilSuitePanel.svelte"), "utf8");
-const integration = readFileSync(join(here, "AgentIntegrationPanel.svelte"), "utf8");
+const hub = readFileSync(join(here, "AgentSetupHub.svelte"), "utf8");
 const settings = readFileSync(join(here, "SettingsModal.svelte"), "utf8");
 const externalTools = readFileSync(join(here, "ExternalToolsPanel.svelte"), "utf8");
 
@@ -50,61 +50,35 @@ describe("DevcouncilSuitePanel", () => {
   });
 });
 
-describe("AgentIntegrationPanel", () => {
+describe("AgentSetupHub", () => {
   it("compiles", () => {
-    const result = compile(integration, {
-      filename: "AgentIntegrationPanel.svelte",
+    const result = compile(hub, {
+      filename: "AgentSetupHub.svelte",
       generate: "server",
     });
     expect(result.js.code.length).toBeGreaterThan(0);
   });
 
-  it("previews before it applies", () => {
-    expect(integration).toContain("surveyDevmapIntegration");
-    expect(integration).toContain("previewDevmapIntegration");
-    expect(integration).toContain("applyDevmapIntegration");
-    // Applying is gated on a confirmation built by the tested owner.
-    expect(integration).toContain("applyConfirmText");
-    // ... asked in the app's own dialog: window.confirm answers null under
-    // WKWebView, which this gate read as a refusal (SO-12).
-    expect(integration).toContain("askConfirm(");
-    expect(integration).not.toContain("window.confirm");
+  it("previews before it applies via askConfirm", () => {
+    expect(hub).toContain("scanAgentHub");
+    expect(hub).toContain("reconcileAgentHub");
+    expect(hub).toContain("buildGroupedConfirmText");
+    expect(hub).toContain("askConfirm(");
+    expect(hub).not.toContain("window.confirm");
   });
 
-  it("never assembles its own change-count sentence", () => {
-    expect(integration).toContain("planSummary");
-    expect(integration).toContain("canApply");
-    expect(integration).not.toMatch(/in your home directory\{/);
-  });
-
-  it("keys rows on the requested host, never on the payload's own", () => {
-    // Measured in the real UI: a backend that answered every host with the
-    // same payload put two plans under one key and Svelte threw
-    // `each_key_duplicate`, tearing the panel down mid-render.
-    expect(integration).toContain("indexPlansByHost");
-    expect(integration).toContain("acceptPreview");
-    expect(integration).toContain("{#each rows as row (row.host)}");
-    expect(integration).not.toContain("(plan.host)");
-    expect(integration).not.toMatch(/plans\.map\(/);
-  });
-
-  it("re-previews when a host row is expanded", () => {
-    // A stale preview is what an apply would otherwise be consented against.
-    const toggle = integration.slice(
-      integration.indexOf("async function toggle"),
-      integration.indexOf("async function apply"),
-    );
-    expect(toggle).toContain("previewDevmapIntegration");
+  it("keys rows on the canonical agent id", () => {
+    expect(hub).toContain("{#each scan.agents as row (row.id)}");
   });
 });
 
 describe("Settings → Agents", () => {
-  it("mounts both panels beside the managed-tool installer", () => {
+  it("mounts AgentSetupHub beside the managed-tool installer", () => {
     // The installer reconnects Manvi after a Manvi install, as the retired
     // Policy pane's compact copy of it did.
     expect(settings).toMatch(/<ExternalToolsPanel onInstalled=\{\(tool\) => \{ if \(tool === "manvi"\) void harnessStore\.reconnect\(\); \}\} \/>/);
     expect(settings).toContain("<DevcouncilSuitePanel");
-    expect(settings).toContain("<AgentIntegrationPanel");
+    expect(settings).toContain("<AgentSetupHub");
   });
 
   it("scopes both panels to the agents section so they do not probe on every open", () => {

@@ -41,6 +41,10 @@
 //!    own approval settings, so Antigravity runs ungated; Waylode still records
 //!    its edits through `PostToolUse`.
 
+// `crate::agent_orchestrator` now owns Antigravity plugin sync via
+// `sync_under_home_with`; legacy capability/settings helpers remain tested here.
+#![allow(dead_code)]
+
 use serde_json::{json, Value};
 use std::path::{Path, PathBuf};
 
@@ -327,24 +331,6 @@ fn resolve_helper_binary_with(
             "current executable path could not be determined and {bin_name} is not on PATH"
         )),
     }
-}
-
-fn resolve_helper_binary(
-    primary_env: &str,
-    legacy_env: &str,
-    name: &str,
-    legacy_name: &str,
-    exe: Option<&Path>,
-) -> Result<PathBuf, String> {
-    let path_env = std::env::var_os("PATH");
-    resolve_helper_binary_with(
-        primary_env,
-        legacy_env,
-        name,
-        legacy_name,
-        exe,
-        path_env.as_deref(),
-    )
 }
 
 fn ensure_non_symlink_dir(path: &Path) -> Result<(), String> {
@@ -944,76 +930,6 @@ pub(crate) fn should_sync_from_settings(
     settings: &crate::tool_config::SessionAlertSettings,
 ) -> bool {
     settings.configure_agents
-}
-
-/// Applies the user's `session_alerts.configure_agents` preference to
-/// `<gemini_config>/plugins/waylode` (honoring `ANTIGRAVITY_HOME`, falling back
-/// to `HOME` / `USERPROFILE`).
-pub(crate) fn apply_from_settings() {
-    let home = std::env::var_os("HOME")
-        .or_else(|| std::env::var_os("USERPROFILE"))
-        .filter(|h| !h.is_empty())
-        .map(PathBuf::from);
-    let agy_home = std::env::var_os("ANTIGRAVITY_HOME")
-        .filter(|h| !h.is_empty())
-        .map(PathBuf::from);
-    if home.is_none() && agy_home.is_none() {
-        return;
-    }
-    let settings = crate::tool_config::session_alerts();
-    let enabled = should_sync_from_settings(&settings);
-    if !enabled {
-        if let Err(error) =
-            sync_under_home_with(home.as_deref(), agy_home.as_deref(), false, None, None)
-        {
-            log::debug!(target: "workbench", "Antigravity plugin cleanup skipped: {error}");
-        }
-        return;
-    }
-    let exe = std::env::current_exe().ok();
-    let mcp = match resolve_helper_binary(
-        "WAYLODE_MCP_PATH",
-        "GITPULSE_MCP_PATH",
-        "waylode-mcp",
-        "gitpulse-mcp",
-        exe.as_deref(),
-    ) {
-        Ok(p) => p,
-        Err(reason) => {
-            log::debug!(target: "workbench", "Antigravity plugin sync skipped ({reason})");
-            return;
-        }
-    };
-    let hook = match resolve_helper_binary(
-        "WAYLODE_HOOK_PATH",
-        "GITPULSE_HOOK_PATH",
-        "waylode-hook",
-        "gitpulse-hook",
-        exe.as_deref(),
-    ) {
-        Ok(p) => p,
-        Err(reason) => {
-            log::debug!(target: "workbench", "Antigravity plugin sync skipped ({reason})");
-            return;
-        }
-    };
-    let caps = runtime_capabilities(None, false);
-    log::debug!(
-        target: "workbench",
-        "Antigravity plugin sync active (gating={}, idle_wake={}, pre_tool_use_canary={})",
-        caps.gating_label,
-        caps.idle_wake_label,
-        caps.pre_tool_use_canary.enabled
-    );
-    if let Err(error) = sync_under_home_with(
-        home.as_deref(),
-        agy_home.as_deref(),
-        true,
-        Some(&mcp),
-        Some(&hook),
-    ) {
-        log::warn!(target: "workbench", "Antigravity plugin sync did not complete: {error}");
-    }
 }
 
 #[cfg(test)]

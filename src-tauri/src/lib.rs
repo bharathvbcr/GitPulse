@@ -16,6 +16,7 @@ mod adv_w4b_tests;
 mod agent_connect;
 pub mod agent_env;
 mod agent_mailbox;
+mod agent_orchestrator;
 pub mod ai;
 pub mod alerts;
 pub mod analyzer;
@@ -570,7 +571,6 @@ pub fn run() {
                 log::warn!(target: "leases", "build lease links not installed: could not start: {error}");
             }
             alerts::bridge::apply(tool_config::session_alerts().hook_bridge);
-            workbench::agy_plugin::apply_from_settings();
             if !mods::is_safe_mode() {
                 if let Ok(root) = mods::mods_root_dir() {
                     if let Ok(w) = mods::watcher::ModWatcher::start(app.handle().clone(), &root) {
@@ -1030,8 +1030,8 @@ pub fn run() {
             cmd_move_path,
             cmd_delete_path,
             cmd_mcp_info,
-            cmd_agent_connect_plan,
-            cmd_agent_connect_apply,
+            cmd_agent_hub_scan,
+            cmd_agent_hub_reconcile,
             cmd_external_tools_status,
             cmd_external_tool_install,
             cmd_external_tool_install_cancel,

@@ -97,7 +97,7 @@ describe("Setup wizard surfaces failures (SO-2)", () => {
 describe("No native window.confirm in Settings panels (SO-12)", () => {
   // window.confirm answers null under WKWebView, so `!window.confirm(...)`
   // read as a refusal and the button silently did nothing.
-  for (const name of ["ExternalToolsPanel.svelte", "AgentIntegrationPanel.svelte"]) {
+  for (const name of ["ExternalToolsPanel.svelte", "AgentSetupHub.svelte"]) {
     it(`${name} asks through the in-app dialog`, () => {
       expect(read(name)).not.toContain("window.confirm");
     });
@@ -105,22 +105,17 @@ describe("No native window.confirm in Settings panels (SO-12)", () => {
 
   it("uninstall goes through confirmAndUninstall and apply through askConfirm", () => {
     expect(read("ExternalToolsPanel.svelte")).toContain("confirmAndUninstall(tool)");
-    expect(read("AgentIntegrationPanel.svelte")).toContain("await askConfirm(");
+    expect(read("AgentSetupHub.svelte")).toContain("await askConfirm(");
   });
 
   it("the Agents plugin copy names the integrations, uses <code> not backticks, and has a pending state", () => {
-    const settings = read("SettingsModal.svelte");
-    expect(settings).not.toContain("native Codex plugin package");
-    // The host list is hard-coded in SettingsModal.svelte, not derived from the
-    // plugin's manifests, so a host added or dropped in plugins/waylode has to be
-    // added or dropped there by hand; this pin makes that edit visible.
-    expect(settings).toMatch(/Claude Code, Codex, Cursor, Antigravity, and OpenCode/);
-    // Binary names are shown in <code>, never in markdown backticks (they render
-    // literally in Svelte markup). Both the current and the retired names count.
-    expect(settings).not.toMatch(/`(gitpulse|waylode)-(mcp|hook)`/);
-    expect(settings).toContain('<code class="font-mono">waylode-mcp</code>');
-    expect(settings).toContain('<code class="font-mono">waylode-hook</code>');
-    expect(settings).toContain("Reading plugin info…");
+    const hub = read("AgentSetupHub.svelte");
+    expect(hub).not.toContain("native Codex plugin package");
+    expect(hub).toMatch(/Claude Code, Codex, Cursor, Antigravity, and OpenCode/);
+    expect(hub).not.toMatch(/`(gitpulse|waylode)-(mcp|hook)`/);
+    expect(hub).toContain('<code class="font-mono">waylode-mcp</code>');
+    expect(hub).toContain('<code class="font-mono">waylode-hook</code>');
+    expect(hub).toContain("Reading plugin info…");
   });
 
   it("Reset Tips says it worked and forgets when Settings closes", () => {
