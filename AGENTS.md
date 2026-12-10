@@ -100,6 +100,24 @@ Use these unified Waylode plugin skills (`plugins/waylode/skills/`, installed as
 Cursor loads the unified plugin from `plugins/waylode/.cursor-plugin/plugin.json` and DevMap rules from `.cursor/rules/devmap.mdc` (generated locally by `devmap integrate cursor`).
 Do not add DevMap's whole-file ownership marker to this mixed, maintained guide.
 
+## Dependency audits
+
+Run the same dependency audits locally that `.github/workflows/bun-audit.yml` runs in CI:
+
+```sh
+# JavaScript / Bun lockfiles
+bun audit --ignore=GHSA-gcqx-w48m-w2h4 --ignore=GHSA-fc5q-39xc-vjpf
+(cd packages/waylode-core && bun audit)
+(cd apps/mobile && bun audit)
+
+# Rust / Cargo lockfiles (shared policy in src-tauri/deny.toml)
+cargo deny --all-features --manifest-path src-tauri/Cargo.toml check --config src-tauri/deny.toml
+cargo deny --all-features --manifest-path crates/waylode-worktree/Cargo.toml check --config src-tauri/deny.toml
+cargo deny --all-features --manifest-path crates/waylode-gate-proxy/Cargo.toml check --config src-tauri/deny.toml
+cargo deny --all-features --manifest-path src-tauri/crates/waylode-vt/Cargo.toml check --config src-tauri/deny.toml
+cargo deny --all-features --manifest-path src-tauri/crates/waylode-protocol/Cargo.toml check --config src-tauri/deny.toml
+```
+
 ## Pull request review (Sourcery)
 
 Sourcery reviews pull requests in this repository. After opening or pushing to a pull request, wait for the `Sourcery review` check to finish, read its summary, and follow the `<agent_instructions>` in it. If no `Sourcery review` check appears within 5 minutes, or it appears but has not finished within 15 minutes, carry on without it and say so.
