@@ -30,7 +30,6 @@
     popover,
     popoverExit,
     restoreFocusTo,
-    type DismissReason,
     type PopoverOptions,
   } from "../../ui/popover";
 

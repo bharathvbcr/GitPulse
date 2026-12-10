@@ -17,7 +17,7 @@
  */
 import { get } from "svelte/store";
 import { checkTranscripts } from "../terminal/transcripts";
-import { terminalSessions, runningAgents, type TerminalSessionRecord } from "../terminal/sessionRegistry";
+import { terminalSessions, type TerminalSessionRecord } from "../terminal/sessionRegistry";
 import { hostedClaude } from "../terminal/hostedAgent";
 import { terminalLaunchRequests } from "../terminal/launchRequests";
 import { terminalSessionLimit } from "../terminal/sessionLimit";

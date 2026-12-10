@@ -12,7 +12,7 @@ import { repoStore, type MutationTarget } from "../stores/repoStore";
 import { runningAgents, terminalSessions, type TerminalSessionRecord } from "../terminal/sessionRegistry";
 import { listAllLiveRuns, type TaskRun } from "../workbench/client";
 import { maviStore } from "./store.svelte";
-import type { ThreadRecord } from "./types";
+import type { ThreadRecord } from "./threads";
 import { planWorktree, sanitizeBranchName, slugFromMessage, type WorktreePlan } from "./worktreeStart";
 
 export type DispatchMode = "current" | "existing" | "new";

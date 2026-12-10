@@ -21,7 +21,7 @@ import {
   type SharedContextKind,
 } from "./sharedContext";
 import { childTabs, closeThreadChildren } from "./childTabs.svelte";
-import { maviClient, MAVI_MODES, MAVI_SSH_MODES, onMaviEvents, onMaviStatus, type MaviModeId, type StartRequest } from "./client";
+import { maviClient, MAVI_SSH_MODES, onMaviEvents, onMaviStatus, type MaviModeId, type StartRequest } from "./client";
 import { FALLBACK_HARNESSES, harnessForRecord, resolveThreadHarnessMeta } from "./harnesses";
 import { maviPrefs } from "./prefs.svelte";
 import { terminalHolding } from "./terminalGuard";

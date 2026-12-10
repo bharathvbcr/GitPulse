@@ -5,7 +5,7 @@
  * across a quit, resume and adopt, forget, and what counts as seen.
  */
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import type { MaviAttachmentDraft, MaviAttachmentInput, MaviEntry, MaviSummary } from "./types";
+import type { MaviAttachmentDraft, MaviAttachmentInput, MaviEntry, MaviReplay, MaviSummary } from "./types";
 import { MAX_SHARED_CONTEXTS as MAX_SHARES } from "./sharedContext";
 
 /** Mirrors `MAX_MAVI_PANES`; the store module is imported fresh per test, so the constant is restated. */
@@ -1083,7 +1083,7 @@ describe("maviStore panes and shared context", () => {
     expect(store.timelines[keys[0]!]).toBeUndefined();
 
     // Start replaying keys[0] via a deferred maviClient.events call, then switch away before it resolves.
-    let resolveEvents!: (val: { entries: MaviEntry[]; summary: MaviSummary }) => void;
+    let resolveEvents!: (val: MaviReplay) => void;
     vi.mocked(maviClient.events).mockImplementationOnce(
       () =>
         new Promise((resolve) => {
@@ -1097,6 +1097,7 @@ describe("maviStore panes and shared context", () => {
     // Resolve the deferred replay: it must still finish cleanly without throwing.
     resolveEvents({
       entries: [{ seq: 1, line: line({ type: "mavi_user", text: "slow replay", turn: 1 }) }],
+      next_seq: 2,
       summary: summary(store.record(keys[0]!)!.sessionId!),
     });
     await loadingPromise;

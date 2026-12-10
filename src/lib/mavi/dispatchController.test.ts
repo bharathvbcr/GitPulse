@@ -2,7 +2,7 @@ import { describe, expect, it, vi } from "vitest";
 import { computeCheckoutOccupancy, createDispatchController } from "./dispatchController.svelte";
 import type { BranchInfo, WorktreeInfo } from "../branches/types";
 import type { TaskRun } from "../workbench/client";
-import type { ThreadRecord } from "./types";
+import type { ThreadRecord } from "./threads";
 import type { TerminalSessionRecord } from "../terminal/sessionRegistry";
 
 function branch(name: string, extra: Partial<BranchInfo> = {}): BranchInfo {
@@ -94,7 +94,7 @@ describe("computeCheckoutOccupancy", () => {
     const occ = computeCheckoutOccupancy("/repos/app", {
       maviRecords: [maviRecord("/repos/app", "t-live"), maviRecord("/repos/app", "t-ended")],
       getMaviPhase: (r) => (r.key === "t-live" ? "streaming" : "ended"),
-      terminalSessions: [terminalSession("/repos/app", "running"), terminalSession("/repos/other", "running")],
+      terminalSessions: [terminalSession("/repos/app"), terminalSession("/repos/other")],
       workbenchRuns: [
         workbenchRun({ id: "r1", cwd: "/repos/app", state: "running" }),
         workbenchRun({ id: "r2", cwd: "/repos/app", state: "prepared", expires_at: 500 }),

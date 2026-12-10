@@ -254,7 +254,7 @@
   let repoFileQuerySeq = 0;
 
   /** The repository the @-file suggestions come from: the dispatch target, else the active tab. */
-  function fileSuggestionRepo(): string {
+  function fileSuggestionRepo(): string | null {
     return dispatch.selectedRepoPath || $currentRepoPath;
   }
 

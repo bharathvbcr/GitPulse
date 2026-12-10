@@ -421,7 +421,7 @@
         repoPath: root,
         limit: 50,
       });
-      const snap = list.snapshots.find((s) => s.seq === seq);
+      const snap = list.entries.find((s) => s.seq === seq);
       if (!snap) {
         throw new Error(`Pre-restore snapshot #${seq} is no longer available.`);
       }
