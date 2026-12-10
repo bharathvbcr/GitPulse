@@ -1,4 +1,6 @@
 import { createContext, useContext, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
+import { Platform } from "react-native";
+import { useRouter } from "expo-router";
 import {
   WaylodeCrypto,
   type DevicePublicKeys,
@@ -22,10 +24,13 @@ import {
   type SteeringPreviewReq,
   type SteeringPreviewResp,
 } from "../protocol/types";
-import { registerApprovalNotificationPresentation, type ApprovalNotificationsModule } from "../notifications/approvalPresentation";
 import {
-  ACTION_DENY_AND_INTERRUPT_ID,
-  ACTION_DENY_ID,
+  registerApprovalNotificationPresentation,
+  registerExpoPushToken,
+  subscribeApprovalNotificationTaps,
+  type ApprovalNotificationsModule,
+} from "../notifications/approvalPresentation";
+import {
   assertNoLockScreenApproveActions,
   NOTIFICATION_CATEGORIES,
 } from "../../plugins/with-nse";
@@ -70,6 +75,7 @@ export function ControlPlaneProvider({
 }) {
   assertSecureRelayUrl(relayWsBaseUrl);
 
+  const router = useRouter();
   const [deviceKeys, setDeviceKeys] = useState<DevicePublicKeys | null>(null);
   const deviceIdRef = useRef("mobile-pending");
   const pairedHostRef = useRef<PairedRelayHost | null>(pairedHost);
@@ -128,55 +134,28 @@ export function ControlPlaneProvider({
     };
   }, []);
 
-  // Register lock-screen notification categories (Opus M1: Deny & Deny+Stop ONLY — NEVER Approve)
-  // expo-notifications 58 presents a foreground notification (banner, list, sound) with no
-  // handler at all, so an approval is not dropped on iOS. The handler installed below
-  // exists for ordering only: it holds that presentation until the categories are
-  // registered, so the alert never shows before its Deny actions exist.
+  // Register notification presentation (Opus M1: zero Approve actions; lock-screen quick actions
+  // disabled in Expo Push wake mode), route default taps to `/approvals/[ticketId]`, and recover
+  // cold-start taps via `getLastNotificationResponseAsync`.
   useEffect(() => {
     assertNoLockScreenApproveActions(NOTIFICATION_CATEGORIES);
     let subRemove: (() => void) | undefined;
 
     try {
       // eslint-disable-next-line @typescript-eslint/no-require-imports
-      const Notifications = require("expo-notifications") as ApprovalNotificationsModule & {
-        addNotificationResponseReceivedListener?: (
-          cb: (response: {
-            actionIdentifier: string;
-            notification: { request: { content: { data?: Record<string, unknown> } } };
-          }) => void,
-        ) => { remove: () => void };
-      };
+      const Notifications = require("expo-notifications") as ApprovalNotificationsModule;
 
       void registerApprovalNotificationPresentation(Notifications, NOTIFICATION_CATEGORIES);
 
-      const subscription = Notifications.addNotificationResponseReceivedListener?.((response) => {
-        const actionId = response.actionIdentifier;
-        if (actionId !== ACTION_DENY_ID && actionId !== ACTION_DENY_AND_INTERRUPT_ID) {
-          return;
-        }
-        const data = response.notification.request.content.data ?? {};
-        const ticketId = typeof data.ticket_id === "string" ? data.ticket_id : "";
-        const hostId = typeof data.host_id === "string" ? data.host_id : "";
-        const inputSha256 = typeof data.input_sha256 === "string" ? data.input_sha256 : "";
-        const expiresAt =
-          typeof data.expires_at === "number"
-            ? data.expires_at
-            : Math.floor(Date.now() / 1000) + 300;
-        if (!ticketId || !hostId || !inputSha256) return;
-
-        const decision = actionId === ACTION_DENY_AND_INTERRUPT_ID ? "deny_and_interrupt" : "deny";
-        void WaylodeCrypto.signDenyWithoutApprove({
-          host_id: hostId,
-          ticket_id: ticketId,
-          input_sha256: inputSha256,
-          decision,
-          expires_at: expiresAt,
-        }).then((signed) => {
-          client.submitApprovalDecision(signed);
-        });
+      subRemove = subscribeApprovalNotificationTaps({
+        notifications: Notifications,
+        onOpenTicket: (ticketId) => {
+          router.push({
+            pathname: "/approvals/[ticketId]",
+            params: { ticketId },
+          });
+        },
       });
-      subRemove = () => subscription?.remove();
     } catch {
       // expo-notifications unavailable outside native mobile runtime
     }
@@ -184,7 +163,52 @@ export function ControlPlaneProvider({
     return () => {
       subRemove?.();
     };
-  }, [client]);
+  }, [router]);
+
+  // Request notification permissions, obtain Expo push token, listen for refreshes, and upload
+  // the token to the relay via signed `fetchJson` once hardware device keys are ready.
+  useEffect(() => {
+    if (!deviceKeys || !relayTransport.fetchJson) {
+      return;
+    }
+    let cleanup: (() => void) | undefined;
+
+    try {
+      // eslint-disable-next-line @typescript-eslint/no-require-imports
+      const Notifications = require("expo-notifications") as ApprovalNotificationsModule;
+      let projectId: string | undefined;
+      try {
+        // eslint-disable-next-line @typescript-eslint/no-require-imports
+        const Constants = require("expo-constants") as {
+          default?: {
+            expoConfig?: { extra?: { eas?: { projectId?: string } } };
+            easConfig?: { projectId?: string };
+          };
+          expoConfig?: { extra?: { eas?: { projectId?: string } } };
+          easConfig?: { projectId?: string };
+        };
+        const resolved = Constants.default ?? Constants;
+        projectId =
+          resolved.easConfig?.projectId ?? resolved.expoConfig?.extra?.eas?.projectId;
+      } catch {
+        // expo-constants optional outside Expo runtime
+      }
+
+      const registration = registerExpoPushToken({
+        notifications: Notifications,
+        fetchJson: (method, path, body) => relayTransport.fetchJson!(method, path, body),
+        platform: Platform.OS,
+        projectId,
+      });
+      cleanup = registration.cleanup;
+    } catch {
+      // expo-notifications unavailable outside native mobile runtime
+    }
+
+    return () => {
+      cleanup?.();
+    };
+  }, [deviceKeys, relayTransport]);
 
   const value = useMemo<ControlPlaneContextValue>(
     () => ({

@@ -1,12 +1,12 @@
-import fs from "node:fs";
-import path from "node:path";
 import type { ExpoConfig } from "expo/config";
 
 /**
  * Opus M1 Binding Security Invariant:
- * Lock-screen and notification quick-actions MUST expose ONLY Deny and Deny & Stop.
- * NEVER register an Approve action on lock screen or notification categories.
- * Tapping the notification opens the app to the native full-bytes approval sheet.
+ * Zero lock-screen Approve actions exist anywhere in notification categories.
+ * In Expo Push Service wake-alert mode, lock-screen quick actions are disabled:
+ * tapping a generic wake alert opens the foreground app to the native full-bytes
+ * `WaylodeApprovalSheet`, where `allow_once`, `deny`, and `deny_and_interrupt`
+ * are signed with hardware P-256 biometrics.
  */
 export const APPROVAL_NOTIFICATION_CATEGORY_ID = "WAYLODE_APPROVAL";
 export const ACTION_DENY_ID = "WAYLODE_ACTION_DENY";
@@ -29,26 +29,11 @@ export interface NotificationCategorySpec {
   readonly allowApproveOnLockScreen: false;
 }
 
-export const APPROVAL_NOTIFICATION_ACTIONS: readonly NotificationActionSpec[] = Object.freeze([
-  Object.freeze({
-    identifier: ACTION_DENY_ID,
-    buttonTitle: "Deny",
-    options: Object.freeze({
-      opensAppToForeground: false,
-      isDestructive: true,
-      isAuthenticationRequired: true,
-    }),
-  }),
-  Object.freeze({
-    identifier: ACTION_DENY_AND_INTERRUPT_ID,
-    buttonTitle: "Deny & Stop",
-    options: Object.freeze({
-      opensAppToForeground: false,
-      isDestructive: true,
-      isAuthenticationRequired: true,
-    }),
-  }),
-]);
+/**
+ * Lock-screen quick actions are disabled in Expo Push wake-alert mode so no broken
+ * background Deny buttons remain. All decisions occur in the foreground native sheet.
+ */
+export const APPROVAL_NOTIFICATION_ACTIONS: readonly NotificationActionSpec[] = Object.freeze([]);
 
 export const NOTIFICATION_CATEGORIES: readonly NotificationCategorySpec[] = Object.freeze([
   Object.freeze({
@@ -89,14 +74,9 @@ export interface WithNsePluginOptions {
 }
 
 export interface ConfigPluginManifestResult {
-  iosExtensionName: string;
-  iosBundleIdentifier: string;
+  pushMode: "expo_wake_only";
   iosAppGroup: string;
   iosUsesHermes: false;
-  iosMemoryBudgetMb: 24;
-  androidMessagingServiceClass: string;
-  androidActionReceiverClass: string;
-  androidBudgetSeconds: 10;
   androidAlwaysPostsVisibleNotification: true;
   notificationCategories: readonly NotificationCategorySpec[];
 }
@@ -106,25 +86,20 @@ export function describePushExtensionsPlan(
 ): ConfigPluginManifestResult {
   assertNoLockScreenApproveActions(NOTIFICATION_CATEGORIES);
   return {
-    iosExtensionName: "WaylodeNotificationService",
-    iosBundleIdentifier:
-      options.nseBundleIdentifier ?? "com.gitpulse.mobile.NotificationService",
+    pushMode: "expo_wake_only",
     iosAppGroup: options.appGroup ?? "group.com.gitpulse.mobile",
     iosUsesHermes: false,
-    iosMemoryBudgetMb: 24,
-    androidMessagingServiceClass: "com.gitpulse.mobile.push.WaylodeMessagingService",
-    androidActionReceiverClass: "com.gitpulse.mobile.push.WaylodeNotificationActionReceiver",
-    androidBudgetSeconds: 10,
     androidAlwaysPostsVisibleNotification: true,
     notificationCategories: NOTIFICATION_CATEGORIES,
   };
 }
 
 /**
- * Expo Config Plugin wiring:
- * 1. iOS Notification Service Extension (Swift -> Rust WaylodeProtocol.xcframework, NEVER Hermes).
- * 2. Android FirebaseMessagingService (Kotlin -> libwaylode_protocol.so, 10s budget, always visible).
- * 3. Lock-screen Deny / Deny & Stop ONLY categories (Opus M1).
+ * Expo Config Plugin wiring for Waylode push notifications:
+ * - Preserves iOS App Group and Keychain Access Group entitlements (Opus M2).
+ * - Enforces Opus M1 (zero lock-screen Approve actions; lock-screen quick actions disabled).
+ * - Relies on `expo-notifications` for Expo Push Service delivery on iOS and Android
+ *   without copying uncompiled iOS NSE targets or custom Android FCM receivers.
  */
 export function withWaylodePushExtensions<T extends ExpoConfig>(
   config: T,
@@ -139,8 +114,7 @@ export function withWaylodePushExtensions<T extends ExpoConfig>(
     "keychain-access-groups": [`$(AppIdentifierPrefix)${plan.iosAppGroup}`],
   };
 
-  // Wire @expo/config-plugins dangerous/manifest mods lazily if installed during `expo prebuild`
-  let nextConfig: ExpoConfig = {
+  const nextConfig: ExpoConfig = {
     ...config,
     ios: {
       ...config.ios,
@@ -151,123 +125,6 @@ export function withWaylodePushExtensions<T extends ExpoConfig>(
       pushExtensions: plan,
     },
   };
-
-  try {
-    // eslint-disable-next-line @typescript-eslint/no-require-imports
-    const configPlugins = require("expo/config-plugins") as {
-      withDangerousMod?: (
-        cfg: ExpoConfig,
-        params: [string, (c: { modRequest: { projectRoot: string; platformProjectRoot: string } }) => Promise<unknown> | unknown],
-      ) => ExpoConfig;
-      withAndroidManifest?: (
-        cfg: ExpoConfig,
-        mod: (c: { modResults: { manifest: { application?: Array<Record<string, unknown>> } } }) => unknown,
-      ) => ExpoConfig;
-    };
-
-    if (configPlugins.withDangerousMod) {
-      // Copy Swift NSE sources + entitlements + Info.plist into ios/WaylodeNotificationService/
-      nextConfig = configPlugins.withDangerousMod(nextConfig, [
-        "ios",
-        async (modConfig) => {
-          const templateDir = path.resolve(__dirname, "templates/ios");
-          const targetDir = path.join(
-            modConfig.modRequest.platformProjectRoot,
-            plan.iosExtensionName,
-          );
-          fs.mkdirSync(targetDir, { recursive: true });
-          for (const filename of [
-            "NotificationService.swift",
-            "Info.plist",
-            "WaylodeNotificationService.entitlements",
-          ]) {
-            const src = path.join(templateDir, filename);
-            if (fs.existsSync(src)) {
-              const content = fs
-                .readFileSync(src, "utf8")
-                .replaceAll("__APP_GROUP__", plan.iosAppGroup)
-                .replaceAll("__NSE_BUNDLE_ID__", plan.iosBundleIdentifier);
-              fs.writeFileSync(path.join(targetDir, filename), content, "utf8");
-            }
-          }
-          return modConfig;
-        },
-      ]);
-
-      // Copy Kotlin FirebaseMessagingService + BroadcastReceiver into android/app/src/main/java/...
-      nextConfig = configPlugins.withDangerousMod(nextConfig, [
-        "android",
-        async (modConfig) => {
-          const templateDir = path.resolve(__dirname, "templates/android");
-          const pkgPath = (options.androidPackage ?? "com.gitpulse.mobile").replaceAll(".", "/");
-          const targetDir = path.join(
-            modConfig.modRequest.platformProjectRoot,
-            "app/src/main/java",
-            pkgPath,
-            "push",
-          );
-          fs.mkdirSync(targetDir, { recursive: true });
-          for (const filename of [
-            "WaylodeMessagingService.kt",
-            "WaylodeNotificationActionReceiver.kt",
-          ]) {
-            const src = path.join(templateDir, filename);
-            if (fs.existsSync(src)) {
-              fs.copyFileSync(src, path.join(targetDir, filename));
-            }
-          }
-          return modConfig;
-        },
-      ]);
-    }
-
-    if (configPlugins.withAndroidManifest) {
-      nextConfig = configPlugins.withAndroidManifest(nextConfig, (modConfig) => {
-        const app = modConfig.modResults.manifest.application?.[0];
-        if (app) {
-          const services = (app.service as Array<Record<string, unknown>> | undefined) ?? [];
-          const hasService = services.some(
-            (s) =>
-              (s.$ as Record<string, string> | undefined)?.["android:name"] ===
-              ".push.WaylodeMessagingService",
-          );
-          if (!hasService) {
-            services.push({
-              $: {
-                "android:name": ".push.WaylodeMessagingService",
-                "android:exported": "false",
-              },
-              "intent-filter": [
-                {
-                  action: [{ $: { "android:name": "com.google.firebase.MESSAGING_EVENT" } }],
-                },
-              ],
-            });
-            app.service = services;
-          }
-
-          const receivers = (app.receiver as Array<Record<string, unknown>> | undefined) ?? [];
-          const hasReceiver = receivers.some(
-            (r) =>
-              (r.$ as Record<string, string> | undefined)?.["android:name"] ===
-              ".push.WaylodeNotificationActionReceiver",
-          );
-          if (!hasReceiver) {
-            receivers.push({
-              $: {
-                "android:name": ".push.WaylodeNotificationActionReceiver",
-                "android:exported": "false",
-              },
-            });
-            app.receiver = receivers;
-          }
-        }
-        return modConfig;
-      });
-    }
-  } catch {
-    // @expo/config-plugins is only required during `expo prebuild`; pure config inspection works without it.
-  }
 
   return nextConfig as T;
 }

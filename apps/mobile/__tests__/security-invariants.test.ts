@@ -1,5 +1,4 @@
 import fs from "node:fs";
-import os from "node:os";
 import path from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 import {
@@ -8,8 +7,6 @@ import {
   validateMobileAppConfig,
 } from "../app.config";
 import {
-  ACTION_DENY_AND_INTERRUPT_ID,
-  ACTION_DENY_ID,
   APPROVAL_NOTIFICATION_ACTIONS,
   assertNoLockScreenApproveActions,
   describePushExtensionsPlan,
@@ -154,25 +151,17 @@ afterEach(() => {
 });
 
 describe("Opus M1: No lock-screen Approve action exists anywhere", () => {
-  it("notification categories expose ONLY Deny and Deny & Stop", () => {
+  it("notification categories expose zero lock-screen actions in Expo Push wake mode", () => {
     expect(NOTIFICATION_CATEGORIES).toHaveLength(1);
     const approvalCat = NOTIFICATION_CATEGORIES[0]!;
     expect(approvalCat.allowApproveOnLockScreen).toBe(false);
-    expect(APPROVAL_NOTIFICATION_ACTIONS.map((a) => a.identifier)).toEqual([
-      ACTION_DENY_ID,
-      ACTION_DENY_AND_INTERRUPT_ID,
-    ]);
-    expect(APPROVAL_NOTIFICATION_ACTIONS.map((a) => a.buttonTitle)).toEqual([
-      "Deny",
-      "Deny & Stop",
-    ]);
+    expect(APPROVAL_NOTIFICATION_ACTIONS).toEqual([]);
     expect(() => assertNoLockScreenApproveActions(NOTIFICATION_CATEGORIES)).not.toThrow();
 
     const plan = describePushExtensionsPlan();
+    expect(plan.pushMode).toBe("expo_wake_only");
     expect(plan.iosUsesHermes).toBe(false);
-    expect(plan.iosMemoryBudgetMb).toBe(24);
     expect(plan.androidAlwaysPostsVisibleNotification).toBe(true);
-    expect(plan.androidBudgetSeconds).toBe(10);
   });
 
   it("assertNoLockScreenApproveActions fails closed if any Approve/Allow action is injected", () => {
@@ -195,113 +184,34 @@ describe("Opus M1: No lock-screen Approve action exists anywhere", () => {
     ).toThrow(/Opus M1/i);
   });
 
-  it("iOS NotificationService.swift never loads Hermes and never registers Approve actions", () => {
-    const swiftSrc = fs.readFileSync(
-      path.join(MOBILE_ROOT, "plugins/templates/ios/NotificationService.swift"),
-      "utf8",
-    );
-    expect(swiftSrc).toContain("UNNotificationServiceExtension");
-    expect(swiftSrc).toContain("maxPreviewCiphertextBytes = 2048");
-    expect(swiftSrc).toContain("WAYLODE_APPROVAL");
-    expect(swiftSrc).not.toMatch(/import\s+React|import\s+Hermes|RCTBridge/i);
-    expect(swiftSrc).not.toMatch(/WAYLODE_ACTION_APPROVE|UNNotificationAction\(identifier:.*allow/i);
-  });
-
-  it("Android WaylodeMessagingService.kt always posts visible notification, omits full-screen intent, and exposes Deny-only actions", () => {
-    const ktService = fs.readFileSync(
-      path.join(MOBILE_ROOT, "plugins/templates/android/WaylodeMessagingService.kt"),
-      "utf8",
-    );
-    const ktReceiver = fs.readFileSync(
-      path.join(MOBILE_ROOT, "plugins/templates/android/WaylodeNotificationActionReceiver.kt"),
-      "utf8",
-    );
-
-    expect(ktService).toContain("postVisibleApprovalNotification");
-    expect(ktService).toContain('addAction(0, "Deny", denyPendingIntent)');
-    expect(ktService).toContain('addAction(0, "Deny & Stop", denyStopPendingIntent)');
-    expect(ktService).not.toMatch(/addAction\([^)]*Approve|addAction\([^)]*Allow/i);
-    expect(ktService).not.toMatch(/\.setFullScreenIntent\s*\(/);
-
-    expect(ktReceiver).toContain("ACTION_DENY");
-    expect(ktReceiver).toContain("ACTION_DENY_AND_INTERRUPT");
-    expect(ktReceiver).not.toMatch(/allow_once/i);
-  });
-
-  it("withWaylodePushExtensions executes iOS NSE + Android FCM mods and enforces AndroidManifest hygiene", async () => {
-    const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), "gitpulse-nse-test-"));
-    const iosRoot = path.join(tmpRoot, "ios");
-    const androidRoot = path.join(tmpRoot, "android");
-    fs.mkdirSync(iosRoot, { recursive: true });
-    fs.mkdirSync(androidRoot, { recursive: true });
-
-    try {
-      const base = buildMobileAppConfig({});
-      const modded = withWaylodePushExtensions(base, {
-        appGroup: WAYLODE_IOS_APP_GROUP,
-        nseBundleIdentifier: "com.gitpulse.mobile.NotificationService",
-        androidPackage: "com.gitpulse.mobile",
-      }) as unknown as {
-        mods?: {
-          ios?: {
-            dangerous?: (cfg: {
-              modRequest: { projectRoot: string; platformProjectRoot: string };
-            }) => Promise<unknown>;
-          };
-          android?: {
-            dangerous?: (cfg: {
-              modRequest: { projectRoot: string; platformProjectRoot: string };
-            }) => Promise<unknown>;
-            manifest?: (cfg: {
-              modResults: { manifest: { application: Array<Record<string, unknown>> } };
-            }) => Promise<{
-              modResults: { manifest: { application: Array<Record<string, unknown>> } };
-            }>;
-          };
-        };
-      };
-
-      expect(typeof modded.mods?.ios?.dangerous).toBe("function");
-      expect(typeof modded.mods?.android?.dangerous).toBe("function");
-      expect(typeof modded.mods?.android?.manifest).toBe("function");
-
-      await modded.mods!.ios!.dangerous!({
-        modRequest: { projectRoot: tmpRoot, platformProjectRoot: iosRoot },
-      });
-      const nseDir = path.join(iosRoot, "WaylodeNotificationService");
-      const renderedSwift = fs.readFileSync(path.join(nseDir, "NotificationService.swift"), "utf8");
-      const renderedPlist = fs.readFileSync(path.join(nseDir, "Info.plist"), "utf8");
-      const renderedEntitlements = fs.readFileSync(
-        path.join(nseDir, "WaylodeNotificationService.entitlements"),
-        "utf8",
-      );
-      expect(renderedSwift).toContain(`appGroup = "${WAYLODE_IOS_APP_GROUP}"`);
-      expect(renderedSwift).not.toContain("__APP_GROUP__");
-      expect(renderedPlist).toContain("com.gitpulse.mobile.NotificationService");
-      expect(renderedEntitlements).toContain(WAYLODE_IOS_APP_GROUP);
-
-      await modded.mods!.android!.dangerous!({
-        modRequest: { projectRoot: tmpRoot, platformProjectRoot: androidRoot },
-      });
-      const pushDir = path.join(androidRoot, "app/src/main/java/com/gitpulse/mobile/push");
-      expect(fs.existsSync(path.join(pushDir, "WaylodeMessagingService.kt"))).toBe(true);
-      expect(fs.existsSync(path.join(pushDir, "WaylodeNotificationActionReceiver.kt"))).toBe(true);
-
-      const manifestRes = await modded.mods!.android!.manifest!({
-        modResults: { manifest: { application: [{}] } },
-      });
-      const appNode = manifestRes.modResults.manifest.application[0]!;
-      const services = appNode.service as Array<{ $: Record<string, string> }>;
-      const receivers = appNode.receiver as Array<{ $: Record<string, string> }>;
-      expect(services).toHaveLength(1);
-      expect(services[0]!.$["android:name"]).toBe(".push.WaylodeMessagingService");
-      expect(services[0]!.$["android:exported"]).toBe("false");
-      expect(receivers).toHaveLength(1);
-      expect(receivers[0]!.$["android:name"]).toBe(".push.WaylodeNotificationActionReceiver");
-      expect(receivers[0]!.$["android:exported"]).toBe("false");
-    } finally {
-      fs.rmSync(tmpRoot, { recursive: true, force: true });
+  it("removes incomplete iOS NSE and broken Android FCM/action-receiver template files", () => {
+    const removedTemplates = [
+      "plugins/templates/ios/NotificationService.swift",
+      "plugins/templates/ios/Info.plist",
+      "plugins/templates/ios/WaylodeNotificationService.entitlements",
+      "plugins/templates/android/WaylodeMessagingService.kt",
+      "plugins/templates/android/WaylodeNotificationActionReceiver.kt",
+    ];
+    for (const relPath of removedTemplates) {
+      expect(fs.existsSync(path.join(MOBILE_ROOT, relPath))).toBe(false);
     }
+  });
+
+  it("withWaylodePushExtensions preserves iOS App Group entitlements without copying dead NSE/FCM templates", () => {
+    const base = buildMobileAppConfig({});
+    const modded = withWaylodePushExtensions(base, {
+      appGroup: WAYLODE_IOS_APP_GROUP,
+    }) as unknown as {
+      ios?: { entitlements?: Record<string, unknown> };
+      mods?: unknown;
+      extra?: { pushExtensions?: { pushMode?: string } };
+    };
+
+    expect(modded.ios?.entitlements?.["com.apple.security.application-groups"]).toEqual([
+      WAYLODE_IOS_APP_GROUP,
+    ]);
+    expect(modded.extra?.pushExtensions?.pushMode).toBe("expo_wake_only");
+    expect(modded.mods).toBeUndefined();
   });
 });
 
