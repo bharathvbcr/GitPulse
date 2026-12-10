@@ -6,9 +6,11 @@
 //!   and sign-in-free (`requires_sign_in: false`, `paywalled: false`, zero network).
 
 use crate::ipc_error::CommandError;
-use crate::ledger::{query_readonly_page, EventQuery};
+use crate::ledger::visit_readonly_usage_events;
+use serde::de::{self, Deserializer, IgnoredAny, MapAccess, SeqAccess, Visitor};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
+use std::fmt;
 use std::io::{Read as _, Write as _};
 use std::path::{Path, PathBuf};
 
@@ -16,9 +18,7 @@ pub const SPEND_BREAKERS_FILE: &str = "spend-breakers.json";
 pub const MODELS_PRICING_CACHE_FILE: &str = "models-pricing-cache.json";
 const MAX_CONFIG_BYTES: u64 = 64 * 1024;
 const MAX_PRICING_CACHE_BYTES: u64 = 256 * 1024;
-const MAX_LEDGER_READ_BYTES: usize = 4 * 1024 * 1024;
-const LEDGER_PAGE_SIZE: u32 = 1000;
-const MAX_LEDGER_PAGES: usize = 500;
+const MAX_USAGE_EVENTS_PER_PERIOD: usize = 500_000;
 const MAX_CAP_USD: f64 = 100_000.0;
 const NANO_PER_USD: f64 = 1_000_000_000.0;
 
@@ -569,34 +569,192 @@ fn sanitize_agent_kind(raw: &str) -> String {
     }
 }
 
-fn json_token_u64(v: &serde_json::Value) -> u64 {
-    if let Some(u) = v.as_u64() {
-        return u;
-    }
-    if let Some(f) = v.as_f64() {
-        if f.is_finite() && f > 0.0 {
-            return f.ceil().clamp(0.0, u64::MAX as f64) as u64;
+/// Computes the half-open `[since_ts, until_ts)` timestamp bounds for a
+/// validated `YYYY-MM` period, rolling December (`YYYY-12`) over to
+/// `(YYYY+1)-01-01T00:00:00`.
+fn period_timestamp_bounds(period_ym: &str) -> (String, String) {
+    let since_ts = format!("{period_ym}-01T00:00:00");
+    let year: u32 = period_ym
+        .get(0..4)
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(1970);
+    let month: u32 = period_ym
+        .get(5..7)
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(1);
+    let until_ts = if month >= 12 {
+        if year >= 9999 {
+            "9999-13-01T00:00:00".to_string()
+        } else {
+            format!("{:04}-01-01T00:00:00", year + 1)
+        }
+    } else {
+        format!("{year:04}-{:02}-01T00:00:00", month + 1)
+    };
+    (since_ts, until_ts)
+}
+
+fn deserialize_token_u64<'de, D>(deserializer: D) -> Result<u64, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    struct TokenU64Visitor;
+
+    impl<'de> Visitor<'de> for TokenU64Visitor {
+        type Value = u64;
+
+        fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            f.write_str("a token counter value")
+        }
+
+        fn visit_u64<E: de::Error>(self, v: u64) -> Result<u64, E> {
+            Ok(v)
+        }
+
+        fn visit_i64<E: de::Error>(self, v: i64) -> Result<u64, E> {
+            Ok(u64::try_from(v).unwrap_or(0))
+        }
+
+        fn visit_f64<E: de::Error>(self, v: f64) -> Result<u64, E> {
+            if v.is_finite() && v > 0.0 {
+                Ok(v.ceil().clamp(0.0, u64::MAX as f64) as u64)
+            } else {
+                Ok(0)
+            }
+        }
+
+        fn visit_bool<E: de::Error>(self, _: bool) -> Result<u64, E> {
+            Ok(0)
+        }
+
+        fn visit_str<E: de::Error>(self, _: &str) -> Result<u64, E> {
+            Ok(0)
+        }
+
+        fn visit_unit<E: de::Error>(self) -> Result<u64, E> {
+            Ok(0)
+        }
+
+        fn visit_none<E: de::Error>(self) -> Result<u64, E> {
+            Ok(0)
+        }
+
+        fn visit_some<D2: Deserializer<'de>>(self, d: D2) -> Result<u64, D2::Error> {
+            d.deserialize_any(self)
+        }
+
+        fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<u64, A::Error> {
+            while seq.next_element::<IgnoredAny>()?.is_some() {}
+            Ok(0)
+        }
+
+        fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<u64, A::Error> {
+            while map.next_entry::<IgnoredAny, IgnoredAny>()?.is_some() {}
+            Ok(0)
         }
     }
-    0
+
+    deserializer.deserialize_any(TokenU64Visitor)
+}
+
+fn deserialize_optional_model<'de, D>(deserializer: D) -> Result<Option<String>, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    struct OptionalModelVisitor;
+
+    impl<'de> Visitor<'de> for OptionalModelVisitor {
+        type Value = Option<String>;
+
+        fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            f.write_str("an optional model name string")
+        }
+
+        fn visit_str<E: de::Error>(self, v: &str) -> Result<Self::Value, E> {
+            Ok(Some(v.to_string()))
+        }
+
+        fn visit_string<E: de::Error>(self, v: String) -> Result<Self::Value, E> {
+            Ok(Some(v))
+        }
+
+        fn visit_bool<E: de::Error>(self, _: bool) -> Result<Self::Value, E> {
+            Ok(None)
+        }
+
+        fn visit_i64<E: de::Error>(self, _: i64) -> Result<Self::Value, E> {
+            Ok(None)
+        }
+
+        fn visit_u64<E: de::Error>(self, _: u64) -> Result<Self::Value, E> {
+            Ok(None)
+        }
+
+        fn visit_f64<E: de::Error>(self, _: f64) -> Result<Self::Value, E> {
+            Ok(None)
+        }
+
+        fn visit_unit<E: de::Error>(self) -> Result<Self::Value, E> {
+            Ok(None)
+        }
+
+        fn visit_none<E: de::Error>(self) -> Result<Self::Value, E> {
+            Ok(None)
+        }
+
+        fn visit_some<D2: Deserializer<'de>>(self, d: D2) -> Result<Self::Value, D2::Error> {
+            d.deserialize_any(self)
+        }
+
+        fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
+            while seq.next_element::<IgnoredAny>()?.is_some() {}
+            Ok(None)
+        }
+
+        fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+            while map.next_entry::<IgnoredAny, IgnoredAny>()?.is_some() {}
+            Ok(None)
+        }
+    }
+
+    deserializer.deserialize_any(OptionalModelVisitor)
+}
+
+#[derive(Deserialize, Default)]
+struct RawTokenUsage {
+    #[serde(default, deserialize_with = "deserialize_token_u64")]
+    input: u64,
+    #[serde(default, deserialize_with = "deserialize_token_u64")]
+    output: u64,
+    #[serde(default, deserialize_with = "deserialize_token_u64")]
+    cache_read: u64,
+    #[serde(default, deserialize_with = "deserialize_token_u64")]
+    cache_creation: u64,
+}
+
+#[derive(Deserialize)]
+struct UsageDetail {
+    #[serde(default, deserialize_with = "deserialize_optional_model")]
+    model: Option<String>,
+    usage: Option<RawTokenUsage>,
 }
 
 fn parse_usage_detail(detail_json: Option<&str>) -> Option<(TokenUsage, Option<String>)> {
     let raw = detail_json?;
-    let val: serde_json::Value = serde_json::from_str(raw).ok()?;
-    let u = val.get("usage")?;
+    let detail: UsageDetail = serde_json::from_str(raw).ok()?;
+    let u = detail.usage?;
     let usage = TokenUsage {
-        input: u.get("input").map(json_token_u64).unwrap_or(0),
-        output: u.get("output").map(json_token_u64).unwrap_or(0),
-        cache_read: u.get("cache_read").map(json_token_u64).unwrap_or(0),
-        cache_creation: u.get("cache_creation").map(json_token_u64).unwrap_or(0),
+        input: u.input,
+        output: u.output,
+        cache_read: u.cache_read,
+        cache_creation: u.cache_creation,
     };
     if usage.input == 0 && usage.output == 0 && usage.cache_read == 0 && usage.cache_creation == 0 {
         return None;
     }
-    let model = val
-        .get("model")
-        .and_then(|v| v.as_str())
+    let model = detail
+        .model
+        .as_deref()
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(str::to_string);
@@ -692,37 +850,18 @@ pub fn spend_summary_in_dir(
     }
     let mut by_session: BTreeMap<String, SessionAccum> = BTreeMap::new();
 
-    let period_since_ts = format!("{period_ym}-01T00:00:00");
-    let mut after_id: i64 = 0;
-    for _ in 0..MAX_LEDGER_PAGES {
-        let query = EventQuery {
-            after: after_id,
-            limit: LEDGER_PAGE_SIZE,
-            descending: false,
-            since_ts: Some(period_since_ts.clone()),
-            action: Some("session.usage".to_string()),
-            ..Default::default()
-        };
-        let Some(page) =
-            query_readonly_page(&repo_str, &query, MAX_LEDGER_READ_BYTES).map_err(|e| {
-                CommandError::plain(format!("Could not read ledger for spend summary: {e}"))
-            })?
-        else {
-            break;
-        };
-        if page.events.is_empty() {
-            break;
-        }
-        let mut last_id = after_id;
-        for ev in &page.events {
-            if ev.id > last_id {
-                last_id = ev.id;
-            }
+    let (period_since_ts, period_until_ts) = period_timestamp_bounds(&period_ym);
+    visit_readonly_usage_events(
+        &repo_str,
+        &period_since_ts,
+        &period_until_ts,
+        MAX_USAGE_EVENTS_PER_PERIOD,
+        |ev| {
             if !ev.ts_utc.starts_with(&period_ym) {
-                continue;
+                return;
             }
             let Some((usage, model_opt)) = parse_usage_detail(ev.detail_json.as_deref()) else {
-                continue;
+                return;
             };
             let agent_kind = sanitize_agent_kind(ev.actor_id.as_deref().unwrap_or(&ev.actor_kind));
             let pricing = resolve_model_pricing(&catalog, model_opt.as_deref(), &agent_kind);
@@ -759,12 +898,9 @@ pub fn spend_summary_in_dir(
                 .cache_creation
                 .saturating_add(usage.cache_creation);
             entry.cost_nano = entry.cost_nano.saturating_add(nano);
-        }
-        if last_id <= after_id || (!page.more && !page.byte_capped) {
-            break;
-        }
-        after_id = last_id;
-    }
+        },
+    )
+    .map_err(|e| CommandError::plain(format!("Could not read ledger for spend summary: {e}")))?;
 
     let session_cap = if breakers.enabled {
         breakers.session_cap_usd
@@ -1168,5 +1304,301 @@ mod tests {
         ] {
             assert!(validate_breaker_config(&bad).is_err());
         }
+    }
+
+    #[test]
+    fn period_timestamp_bounds_handles_regular_and_december_rollover() {
+        assert_eq!(
+            period_timestamp_bounds("2026-03"),
+            (
+                "2026-03-01T00:00:00".to_string(),
+                "2026-04-01T00:00:00".to_string()
+            )
+        );
+        assert_eq!(
+            period_timestamp_bounds("2026-12"),
+            (
+                "2026-12-01T00:00:00".to_string(),
+                "2027-01-01T00:00:00".to_string()
+            )
+        );
+        assert_eq!(
+            period_timestamp_bounds("9999-12"),
+            (
+                "9999-12-01T00:00:00".to_string(),
+                "9999-13-01T00:00:00".to_string()
+            )
+        );
+    }
+
+    #[test]
+    fn parse_usage_detail_handles_floats_malformed_fields_and_non_string_model() {
+        // Unsigned ints and positive floats (ceiled)
+        let (usage, model) = parse_usage_detail(Some(
+            r#"{"model":"  claude-sonnet-4-6  ","usage":{"input":100,"output":12.1,"cache_read":0.0,"cache_creation":3.9},"extra":{"nested":[1,2,3]}}"#,
+        ))
+        .expect("valid usage");
+        assert_eq!(
+            usage,
+            TokenUsage {
+                input: 100,
+                output: 13,
+                cache_read: 0,
+                cache_creation: 4,
+            }
+        );
+        assert_eq!(model.as_deref(), Some("claude-sonnet-4-6"));
+
+        // Negative numbers, strings, booleans, nulls, objects, arrays in token fields fall back to 0;
+        // non-string model falls back to None without failing the row.
+        let (usage, model) = parse_usage_detail(Some(
+            r#"{"model":123,"usage":{"input":-50,"output":-1.5,"cache_read":"42","cache_creation":[1,2]}}"#,
+        ))
+        .map_or((TokenUsage::default(), None), |v| v);
+        assert_eq!(usage, TokenUsage::default());
+        assert_eq!(model, None);
+
+        let (usage, model) = parse_usage_detail(Some(
+            r#"{"model":{"id":"x"},"usage":{"input":500,"output":null,"cache_read":true,"cache_creation":{"k":"v"}}}"#,
+        ))
+        .expect("row with valid input and malformed siblings must still parse");
+        assert_eq!(
+            usage,
+            TokenUsage {
+                input: 500,
+                output: 0,
+                cache_read: 0,
+                cache_creation: 0,
+            }
+        );
+        assert_eq!(model, None);
+
+        // Blank model string becomes None
+        let (_, model) =
+            parse_usage_detail(Some(r#"{"model":"   ","usage":{"input":1}}"#)).expect("valid");
+        assert_eq!(model, None);
+
+        // Missing usage, null usage, non-object usage, all-zero usage, and invalid JSON return None
+        for bad in [
+            None,
+            Some(""),
+            Some("not json"),
+            Some("[]"),
+            Some(r#"{"model":"claude-sonnet-4-6"}"#),
+            Some(r#"{"usage":null}"#),
+            Some(r#"{"usage":123}"#),
+            Some(r#"{"usage":[]}"#),
+            Some(r#"{"usage":{"input":0,"output":0,"cache_read":0,"cache_creation":0}}"#),
+        ] {
+            assert_eq!(parse_usage_detail(bad), None, "expected None for {bad:?}");
+        }
+    }
+
+    fn insert_usage_rows_raw(repo_str: &str, rows: &[(&str, &str, &str, &str)]) {
+        // Ensure schema exists first via a dummy read/open, then bulk insert directly.
+        let _ = crate::ledger::status(repo_str);
+        let db_path = crate::ledger::ledger_path(repo_str);
+        let conn = rusqlite::Connection::open(&db_path).unwrap();
+        let tx = conn.unchecked_transaction().unwrap();
+        {
+            let mut stmt = tx
+                .prepare(
+                    "INSERT INTO events (ulid, ts_utc, repo_path, actor_kind, actor_id, session_id, action, outcome, detail_json)
+                     VALUES (?1, ?2, ?3, 'agent', ?4, ?5, 'session.usage', 'ok', ?6)",
+                )
+                .unwrap();
+            for (idx, (ts_utc, actor_id, session_id, detail_json)) in rows.iter().enumerate() {
+                stmt.execute(rusqlite::params![
+                    format!("01U{idx:023}"),
+                    ts_utc,
+                    repo_str,
+                    actor_id,
+                    session_id,
+                    detail_json,
+                ])
+                .unwrap();
+            }
+        }
+        tx.commit().unwrap();
+    }
+
+    #[test]
+    fn spend_summary_aggregates_over_single_connection_across_more_than_one_page() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = tempfile::tempdir().unwrap();
+        crate::test_support::git_in(repo.path(), &["init", "-q"]);
+        crate::test_support::trust_repo(repo.path());
+        let repo_str = repo
+            .path()
+            .canonicalize()
+            .unwrap()
+            .to_string_lossy()
+            .into_owned();
+
+        let detail = r#"{"model":"claude-sonnet-4-6","usage":{"input":1000,"output":100,"cache_read":0,"cache_creation":0}}"#;
+        let mut batch = Vec::with_capacity(2_502);
+        // Out-of-period rows before and after December 2026 must be excluded.
+        batch.push(("2026-11-30T23:59:59.000Z", "claude", "sess-prev", detail));
+        for i in 0..2_500usize {
+            let sid = if i % 2 == 0 { "sess-a" } else { "sess-b" };
+            let ts = if i < 500 {
+                "2026-12-31T10:00:00.000Z"
+            } else {
+                "2026-12-15T10:00:00.000Z"
+            };
+            batch.push((ts, "claude", sid, detail));
+        }
+        batch.push(("2027-01-01T00:00:00.000Z", "claude", "sess-next", detail));
+        insert_usage_rows_raw(&repo_str, &batch);
+
+        let before_reads = crate::ledger::ledger_reads_count();
+        let summary = spend_summary_in_dir(
+            &repo_str,
+            Some(dir.path()),
+            Some("2026-12-31"),
+            Some("2026-12"),
+        )
+        .unwrap();
+        let after_reads = crate::ledger::ledger_reads_count();
+
+        assert_eq!(
+            after_reads - before_reads,
+            1,
+            "spend summary over 2500 rows must open the ledger exactly once"
+        );
+        assert_eq!(summary.total_input_tokens, 2_500_000);
+        assert_eq!(summary.total_output_tokens, 250_000);
+        assert_eq!(summary.sessions.len(), 2);
+        // Each row: 1000 input ($3/M = 3000 nano) + 100 output ($15/M = 1500 nano) = 4500 nano?
+        // Wait: 1000 * 3e9 / 1e6 = 3_000_000 nano, 100 * 15e9 / 1e6 = 1_500_000 nano -> 4_500_000 nano/row.
+        assert_eq!(summary.month_cost_nano_usd, 2_500 * 4_500_000);
+        assert_eq!(summary.today_cost_nano_usd, 500 * 4_500_000);
+    }
+
+    /// Before-and-after latency benchmark on 10,000 usage rows.
+    /// Run with:
+    /// `cargo test --manifest-path src-tauri/Cargo.toml --release --lib -- --ignored --nocapture insights::spend::tests::bench_spend_summary_10k_usage_rows`
+    #[test]
+    #[ignore = "benchmark: compares paged Value parsing vs single-connection typed streaming on 10k rows"]
+    fn bench_spend_summary_10k_usage_rows() {
+        use crate::ledger::{query_readonly_page, EventQuery};
+        use std::time::Instant;
+
+        let dir = tempfile::tempdir().unwrap();
+        let repo = tempfile::tempdir().unwrap();
+        crate::test_support::git_in(repo.path(), &["init", "-q"]);
+        crate::test_support::trust_repo(repo.path());
+        let repo_str = repo
+            .path()
+            .canonicalize()
+            .unwrap()
+            .to_string_lossy()
+            .into_owned();
+
+        let detail = r#"{"model":"claude-sonnet-4-6","usage":{"input":1200,"output":300,"cache_read":500,"cache_creation":100},"turn":7,"provider":"anthropic"}"#;
+        let mut batch = Vec::with_capacity(10_000);
+        for i in 0..10_000usize {
+            let sid = match i % 4 {
+                0 => "sess-0",
+                1 => "sess-1",
+                2 => "sess-2",
+                _ => "sess-3",
+            };
+            let ts = if i < 2_000 {
+                "2026-12-31T10:00:00.000Z"
+            } else {
+                "2026-12-10T10:00:00.000Z"
+            };
+            batch.push((ts, "claude", sid, detail));
+        }
+        insert_usage_rows_raw(&repo_str, &batch);
+
+        let (catalog, _) = load_pricing_catalog(Some(dir.path()));
+        let period_ym = "2026-12";
+        let today_prefix = "2026-12-31";
+
+        let legacy_paged_value = || -> u64 {
+            let mut month_nano: u64 = 0;
+            let period_since_ts = format!("{period_ym}-01T00:00:00");
+            let mut after_id: i64 = 0;
+            for _ in 0..500 {
+                let query = EventQuery {
+                    after: after_id,
+                    limit: 1000,
+                    descending: false,
+                    since_ts: Some(period_since_ts.clone()),
+                    action: Some("session.usage".to_string()),
+                    ..Default::default()
+                };
+                let Some(page) = query_readonly_page(&repo_str, &query, 4 * 1024 * 1024).unwrap()
+                else {
+                    break;
+                };
+                if page.events.is_empty() {
+                    break;
+                }
+                let mut last_id = after_id;
+                for ev in &page.events {
+                    if ev.id > last_id {
+                        last_id = ev.id;
+                    }
+                    if !ev.ts_utc.starts_with(period_ym) {
+                        continue;
+                    }
+                    let Some(raw) = ev.detail_json.as_deref() else {
+                        continue;
+                    };
+                    let Ok(val) = serde_json::from_str::<serde_json::Value>(raw) else {
+                        continue;
+                    };
+                    let Some(u) = val.get("usage") else {
+                        continue;
+                    };
+                    let usage = TokenUsage {
+                        input: u.get("input").and_then(|v| v.as_u64()).unwrap_or(0),
+                        output: u.get("output").and_then(|v| v.as_u64()).unwrap_or(0),
+                        cache_read: u.get("cache_read").and_then(|v| v.as_u64()).unwrap_or(0),
+                        cache_creation: u
+                            .get("cache_creation")
+                            .and_then(|v| v.as_u64())
+                            .unwrap_or(0),
+                    };
+                    let model = val.get("model").and_then(|v| v.as_str());
+                    let agent_kind =
+                        sanitize_agent_kind(ev.actor_id.as_deref().unwrap_or(&ev.actor_kind));
+                    let pricing = resolve_model_pricing(&catalog, model, &agent_kind);
+                    month_nano = month_nano.saturating_add(compute_cost_nano_usd(usage, pricing));
+                }
+                if last_id <= after_id || (!page.more && !page.byte_capped) {
+                    break;
+                }
+                after_id = last_id;
+            }
+            month_nano
+        };
+
+        let mut best_legacy = u128::MAX;
+        let mut best_new = u128::MAX;
+        for _ in 0..5 {
+            let t0 = Instant::now();
+            let old_nano = legacy_paged_value();
+            best_legacy = best_legacy.min(t0.elapsed().as_micros());
+
+            let t1 = Instant::now();
+            let summary = spend_summary_in_dir(
+                &repo_str,
+                Some(dir.path()),
+                Some(today_prefix),
+                Some(period_ym),
+            )
+            .unwrap();
+            best_new = best_new.min(t1.elapsed().as_micros());
+            assert_eq!(old_nano, summary.month_cost_nano_usd);
+        }
+        println!(
+            "SPEND_BENCH 10,000 usage rows (min of 5): legacy paged+Value = {best_legacy} us, single-conn+typed = {best_new} us (speedup {:.2}x)",
+            best_legacy as f64 / best_new.max(1) as f64
+        );
+        assert!(best_new <= best_legacy);
     }
 }
