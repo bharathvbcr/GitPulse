@@ -54,6 +54,12 @@ describe("Dialog markup", () => {
     expect(source).not.toMatch(/z-\[|\bz-\d+\b|z-index:\s*\d/);
   });
 
+  it("supports an explicit layer and data-testid when requested", () => {
+    const html = dialog({ layer: LAYERS.PROMPT, testId: "custom-dialog" });
+    expect(html).toContain(`z-index: ${LAYERS.PROMPT};`);
+    expect(html).toContain('data-testid="custom-dialog"');
+  });
+
   it("accepts a snippet as the title", () => {
     const html = dialog({ title: createRawSnippet(() => ({ render: () => "<span>Rebase <b>main</b></span>" })) });
     expect(html).toContain("<span>Rebase <b>main</b></span>");

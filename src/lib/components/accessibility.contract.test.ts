@@ -8,8 +8,6 @@ const source = (path: string) => readFileSync(join(here, path), "utf8");
 
 describe("modal accessible-name contract", () => {
   it.each([
-    ["CloneModal.svelte", "clone-modal-title"],
-    ["RebaseModal.svelte", "rebase-modal-title"],
     ["CommandPalette.svelte", "command-palette-title"],
     ["SettingsModal.svelte", "settings-modal-title"],
     ["QuickEnhanceSheet.svelte", "quick-enhance-title"],
@@ -19,6 +17,15 @@ describe("modal accessible-name contract", () => {
     expect(text).toContain(`aria-labelledby="${titleId}"`);
     expect(text).toContain(`id="${titleId}"`);
   });
+
+  it.each(["CloneModal.svelte", "RebaseModal.svelte"])(
+    "delegates %s accessible title to shared Dialog.svelte",
+    (file) => {
+      const text = source(file);
+      expect(text).toContain('import Dialog from "./Dialog.svelte"');
+      expect(text).toMatch(/<Dialog[\s\S]*?title=/);
+    },
+  );
 });
 
 describe("segmented-control semantics", () => {

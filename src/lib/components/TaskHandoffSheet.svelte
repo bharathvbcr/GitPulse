@@ -16,6 +16,7 @@
   import { Bot, X } from "@lucide/svelte";
   import { portal } from "../dom/portal";
   import { trapFocus } from "../ui/focusTrap";
+  import { modalDialog } from "../ui/modalDialog";
   import { LAYERS } from "../ui/layers";
   import { scrollEdgeFade } from "../ui/scrollEdgeFade";
   import { fade, scale } from "svelte/transition";
@@ -90,14 +91,21 @@
     void form?.launch();
   }
 
-  function onKey(event: KeyboardEvent) {
-    event.stopPropagation();
-    if (event.key === "Escape" && closable) { event.preventDefault(); onClose(); }
+  function beforeKeydown(event: KeyboardEvent) {
     if ((event.metaKey || event.ctrlKey) && event.key === "Enter") { event.preventDefault(); launch(); }
+    return event.defaultPrevented;
   }
 </script>
 
-<div use:portal class="backdrop gp-scrim bg-black/50" role="presentation" style="z-index:{LAYERS.PROMPT}" in:fade={backdropFade()} out:fade={backdropFadeOut()}>
+<div
+  use:portal
+  use:modalDialog={{ onClose, busy: !closable, stopPropagation: true, beforeKeydown }}
+  class="backdrop gp-scrim bg-black/50"
+  role="presentation"
+  style="z-index:{LAYERS.PROMPT}"
+  in:fade={backdropFade()}
+  out:fade={backdropFadeOut()}
+>
   <div
     class="sheet gp-card gp-glass shadow-float"
     in:scale={cardScale()}
@@ -106,7 +114,6 @@
     aria-modal="true"
     aria-label="Send task to an agent"
     tabindex="-1"
-    onkeydown={onKey}
     use:trapFocus={{ initial: () => closeButton }}
     data-testid="task-handoff"
   >

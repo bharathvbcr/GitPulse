@@ -6,12 +6,8 @@
   import { toastStore } from "../stores/toastStore";
   import { MERGE_MODES, mergeBlockedReason, mergeCandidates, mergeRef, type MergeRequest } from "../branches/mergeSelection";
   import HookRunNotice from "./HookRunNotice.svelte";
-  import { trapFocus } from "../ui/focusTrap";
-  import { portal } from "../dom/portal";
-  import { LAYERS } from "../ui/layers";
+  import Dialog from "./Dialog.svelte";
   import { describeFailure } from "../ui/copy/describeFailure";
-  import { fade, scale } from "svelte/transition";
-  import { backdropFade, backdropFadeOut, cardScale, cardScaleOut } from "../ui/transitions";
 
   let { request, onClose }: { request: MergeRequest; onClose: () => void } = $props();
   let selectedRef = $state(untrack(() => request.sourceRef));
@@ -109,36 +105,21 @@
   }
 </script>
 
-<div
-  use:portal={"body"}
-  role="dialog"
-  aria-modal="true"
-  aria-labelledby="merge-branch-title"
-  aria-describedby="merge-branch-description"
-  aria-busy={busy}
-  tabindex="-1"
-  in:fade|global={backdropFade()}
-  out:fade|global={backdropFadeOut()}
-  class="gp-scrim bg-black/40 flex items-center justify-center p-4 gp-gpu"
-  style="z-index: {LAYERS.MODAL}"
-  onclick={(event) => event.target === event.currentTarget && close()}
-  onkeydown={(event) => { if (event.key === "Escape") { event.preventDefault(); event.stopPropagation(); close(); } }}
+<Dialog
+  open={true}
+  portal="body"
+  dismissable={!busy}
+  onclose={close}
+  initialFocus={() => searchInput ?? null}
 >
-  <div
-    use:trapFocus={{ autofocus: false }}
-    in:scale|global={cardScale()}
-    out:scale|global={cardScaleOut()}
-    class="gp-card gp-gpu w-full max-w-lg max-h-[90vh] rounded-2xl shadow-float flex flex-col overflow-hidden text-textPrimary text-xs"
-  >
-    <div class="p-5 pb-3 flex items-start justify-between gap-3">
-      <div>
-        <h2 id="merge-branch-title" class="flex items-center gap-2 text-base font-semibold"><GitMerge size={18} class="text-accent" /> Merge branches</h2>
-        <p id="merge-branch-description" class="mt-1.5 text-textMuted">Choose a source branch to merge into your checked-out branch.</p>
-      </div>
-      <button type="button" class="gp-icon-btn shrink-0" data-size="md" aria-label="Close merge dialog" disabled={busy} onclick={close}><X size={16} /></button>
-    </div>
+  {#snippet title()}
+    <span class="flex items-center gap-2"><GitMerge size={18} class="text-accent shrink-0" /> Merge branches</span>
+  {/snippet}
 
-    <div class="mx-5 mb-4 p-3 rounded-xl bg-background grid grid-cols-[1fr_auto_1fr] items-center gap-3 max-h-36 overflow-y-auto shrink-0">
+  <div class="space-y-3" aria-busy={busy}>
+    <p id="merge-branch-description" class="text-textMuted">Choose a source branch to merge into your checked-out branch.</p>
+
+    <div class="p-3 rounded-xl bg-background grid grid-cols-[1fr_auto_1fr] items-center gap-3 max-h-36 overflow-y-auto">
       <div class="min-w-0">
         <div class="flex items-center justify-between gap-1 mb-1">
           <p class="gp-label">From</p>
@@ -151,7 +132,7 @@
       <div class="min-w-0"><p class="gp-label mb-1">Into current</p><p class="font-mono text-accent break-all">{request.targetBranch ?? "No branch checked out"}</p></div>
     </div>
 
-    <div class="px-5 pb-3">
+    <div>
       <label for="merge-branch-search" class="sr-only">Search branches to merge</label>
       <div class="flex items-center gap-2 gp-field">
         <Search size={14} class="text-textMuted shrink-0" />
@@ -176,7 +157,7 @@
       {/if}
     </div>
 
-    <div bind:this={choicesEl} class="min-h-20 max-h-60 overflow-y-auto px-3 pb-2" role="radiogroup" aria-label="Source branches" aria-describedby="merge-choice-help">
+    <div bind:this={choicesEl} class="min-h-20 max-h-60 overflow-y-auto" role="radiogroup" aria-label="Source branches" aria-describedby="merge-choice-help">
       {#each visible as branch (mergeRef(branch))}
         {@const selected = selectedRef === mergeRef(branch)}
         <button type="button" role="radio" data-merge-choice data-merge-ref={mergeRef(branch)} aria-label="Select {branch.is_remote ? 'remote' : 'local'} branch {branch.name}" aria-checked={selected} tabindex={mergeRef(branch) === tabStop ? 0 : -1} disabled={busy}
@@ -194,24 +175,23 @@
       {/each}
     </div>
 
-    <div class="p-5 pt-3 space-y-3 overflow-y-auto">
-      <p id="merge-choice-help" class="text-micro text-textMuted">Use arrow keys to choose a branch. Tab moves to merge options.</p>
-      {#if selectionMissing}<p role="alert" class="gp-notice" data-tone="warn">The selected branch is no longer available. Choose another branch.</p>{/if}
-      {#if blocked}<p role="status" class="gp-notice" data-tone="warn"><AlertTriangle size={14} class="shrink-0 mt-0.5" style="color: var(--gp-notice-ink)" />{blocked}</p>{/if}
-      {#if error}<p role="alert" class="gp-notice break-words whitespace-pre-wrap" data-tone="danger">{error}</p>{/if}
-      {#if $repoStore.statuses.length > 0 && !blocked && !error}<p class="text-textMuted">You have uncommitted changes. Git may require you to commit or stash them first.</p>{/if}
-      <fieldset class="space-y-1.5" disabled={busy}>
-        <legend class="gp-label mb-1">Merge strategy</legend>
-        {#each MERGE_MODES as option (option.mode)}
-          <label class="flex items-start gap-2.5 cursor-pointer"><input type="radio" name="merge-mode" value={option.mode} bind:group={mode} class="accent-accent mt-0.5" /><span>{option.label}<span class="block text-micro text-textMuted mt-0.5">{option.detail}</span></span></label>
-        {/each}
-      </fieldset>
-      {#if busy}<HookRunNotice />{/if}
-      <div class="flex items-center justify-end gap-2 pt-1">
-        {#if conflicted && $repoStore.currentPath === request.repoPath}<button type="button" class="gp-btn" disabled={busy} onclick={() => { openConflicts(); close(); }}>Resolve conflicts</button>{/if}
-        <button type="button" class="gp-btn" disabled={busy} onclick={close}>Cancel</button>
-        <button type="button" class="gp-btn" data-variant="primary" disabled={busy || !!blocked || !source} onclick={() => void submit()}>{busy ? "Merging…" : "Merge branch"}</button>
-      </div>
-    </div>
+    <p id="merge-choice-help" class="text-micro text-textMuted">Use arrow keys to choose a branch. Tab moves to merge options.</p>
+    {#if selectionMissing}<p role="alert" class="gp-notice" data-tone="warn">The selected branch is no longer available. Choose another branch.</p>{/if}
+    {#if blocked}<p role="status" class="gp-notice" data-tone="warn"><AlertTriangle size={14} class="shrink-0 mt-0.5" style="color: var(--gp-notice-ink)" />{blocked}</p>{/if}
+    {#if error}<p role="alert" class="gp-notice break-words whitespace-pre-wrap" data-tone="danger">{error}</p>{/if}
+    {#if $repoStore.statuses.length > 0 && !blocked && !error}<p class="text-textMuted">You have uncommitted changes. Git may require you to commit or stash them first.</p>{/if}
+    <fieldset class="space-y-1.5" disabled={busy}>
+      <legend class="gp-label mb-1">Merge strategy</legend>
+      {#each MERGE_MODES as option (option.mode)}
+        <label class="flex items-start gap-2.5 cursor-pointer"><input type="radio" name="merge-mode" value={option.mode} bind:group={mode} class="accent-accent mt-0.5" /><span>{option.label}<span class="block text-micro text-textMuted mt-0.5">{option.detail}</span></span></label>
+      {/each}
+    </fieldset>
+    {#if busy}<HookRunNotice />{/if}
   </div>
-</div>
+
+  {#snippet footer()}
+    {#if conflicted && $repoStore.currentPath === request.repoPath}<button type="button" class="gp-btn" disabled={busy} onclick={() => { openConflicts(); close(); }}>Resolve conflicts</button>{/if}
+    <button type="button" class="gp-btn" disabled={busy} onclick={close}>Cancel</button>
+    <button type="button" class="gp-btn" data-variant="primary" disabled={busy || !!blocked || !source} onclick={() => void submit()}>{busy ? "Merging…" : "Merge branch"}</button>
+  {/snippet}
+</Dialog>

@@ -3,6 +3,7 @@
   import { Sparkles, X } from "@lucide/svelte";
   import { portal } from "../dom/portal";
   import { trapFocus } from "../ui/focusTrap";
+  import { modalDialog } from "../ui/modalDialog";
   import { LAYERS } from "../ui/layers";
   import { cardScale, cardScaleOut, backdropFade, backdropFadeOut } from "../ui/transitions";
   import Skeleton from "./Skeleton.svelte";
@@ -89,12 +90,6 @@
     const current = task;
     if (current && await canLeave()) onOpenEditor(current);
   }
-  function onKey(event: KeyboardEvent) {
-    if (event.key === "Escape" && (!busy || editing)) {
-      event.preventDefault();
-      void requestClose();
-    }
-  }
 </script>
 
 <!--
@@ -104,11 +99,10 @@
 -->
 <div
   use:portal={"body"}
+  use:modalDialog={{ onClose, canClose: canLeave, busy: busy && !editing }}
   class="gp-scrim bg-black/40 flex justify-end gp-gpu"
   style="z-index: {LAYERS.MODAL}"
   role="presentation"
-  onclick={(e) => { if (e.target === e.currentTarget && (!busy || editing)) void requestClose(); }}
-  onkeydown={onKey}
   in:fade={backdropFade()}
   out:fade={backdropFadeOut()}
 >

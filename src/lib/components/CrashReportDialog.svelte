@@ -17,6 +17,7 @@
   import { crashDeps as deps } from "../diagnostics/crashIpc";
   import { describeError } from "../ui/copy/describeFailure";
   import { trapFocus } from "../ui/focusTrap";
+  import { modalDialog } from "../ui/modalDialog";
   import { portal } from "../dom/portal";
   import { LAYERS } from "../ui/layers";
   import Checkbox from "./Checkbox.svelte";
@@ -263,10 +264,12 @@
 {#if view && open}
   <div
     use:portal={"body"}
+    use:modalDialog={{ onClose: () => void resolve(false), busy }}
     role="dialog"
     aria-modal="true"
     aria-labelledby="crash-report-title"
     aria-describedby="crash-report-description"
+    tabindex="-1"
     class="gp-scrim bg-black/40 flex items-center justify-center p-4"
     style="z-index: {LAYERS.MODAL}"
     data-testid="crash-report-dialog"

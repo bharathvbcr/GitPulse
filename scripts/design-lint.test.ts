@@ -50,7 +50,7 @@ function hits(rule: number, name: string, as?: string): Violation[] {
 const pad = (n: number) => String(n).padStart(2, "0");
 
 /** rule -> [positive count, svelte negative file exists] */
-const SVELTE_RULES: Record<number, number> = { 1: 6, 2: 5, 3: 7, 4: 6, 5: 3, 6: 4, 7: 5, 8: 4, 9: 6, 10: 6, 11: 4, 12: 5, 13: 5, 14: 12, 16: 3, 19: 5 };
+const SVELTE_RULES: Record<number, number> = { 1: 6, 2: 5, 3: 7, 4: 6, 5: 3, 6: 4, 7: 5, 8: 4, 9: 6, 10: 6, 11: 4, 12: 5, 13: 5, 14: 12, 16: 3, 19: 5, 20: 3 };
 
 describe("design-lint rules: one positive and one negative fixture each", () => {
   for (const [rule, expected] of Object.entries(SVELTE_RULES)) {
@@ -139,6 +139,24 @@ describe("design-lint rules: one positive and one negative fixture each", () => 
   it("TypeScript files run no rule but 1, 3, 9, 10 and 14 (strings only)", () => {
     const ts = lintSource("src/lib/x.ts", 'export const c = "text-[10px] border-t z-50 rounded-3xl text-amber-400 uppercase tracking-wide";\n');
     expect([...new Set(ts.map((v) => v.rule))]).toEqual([1, 3]);
+  });
+
+  it("rule 20 flags an aria-modal dialog with no Escape handler, accepts isDialogEscape, and ignores non-modal components", () => {
+    const missing = lintSource("src/lib/NoEscape.svelte", '<div role="dialog" aria-modal="true"><p>Hi</p></div>\n').filter((v) => v.rule === 20);
+    expect(missing).toHaveLength(1);
+    expect(missing[0].message).toContain("lacks isDialogEscape or use:modalDialog");
+
+    const safe = lintSource(
+      "src/lib/SafeEscape.svelte",
+      '<script lang="ts">import { isDialogEscape } from "./dialogEscape";</script>\n<div role="dialog" aria-modal="true" onkeydown={(e) => isDialogEscape(e) && close()}></div>\n',
+    ).filter((v) => v.rule === 20);
+    expect(safe).toEqual([]);
+
+    const nonModal = lintSource(
+      "src/lib/Popover.svelte",
+      '<div role="menu" onkeydown={(e) => e.key === "Escape" && close()}></div>\n',
+    ).filter((v) => v.rule === 20);
+    expect(nonModal).toEqual([]);
   });
 });
 
@@ -421,8 +439,8 @@ describe("design-lint precision: the tricky negatives, one by one", () => {
 });
 
 describe("design-lint registry", () => {
-  it("has one entry per rule 1-19, rule 14 being the single banned-terms entry", () => {
-    expect(RULES.map((r) => r.id)).toEqual([1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19]);
+  it("has one entry per rule 1-20, rule 14 being the single banned-terms entry", () => {
+    expect(RULES.map((r) => r.id)).toEqual([1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20]);
     for (const r of RULES) expect(Boolean(r.run) !== Boolean(r.runRepo), `rule ${r.id} has exactly one of run and runRepo`).toBe(true);
     expect(new Set(RULES.map((r) => r.name)).size).toBe(RULES.length);
     for (const r of RULES) expect(r.summary).not.toBe("");

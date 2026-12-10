@@ -13,6 +13,7 @@
   import { fade, scale } from "svelte/transition";
   import { backdropFade, backdropFadeOut, cardScale, cardScaleOut } from "../ui/transitions";
   import { trapFocus } from "../ui/focusTrap";
+  import { modalDialog } from "../ui/modalDialog";
   import { scrollEdgeFade } from "../ui/scrollEdgeFade";
   import { LAYERS } from "../ui/layers";
   import { Keyboard, X, Search, Layers, GitBranch, LayoutGrid, FileDiff, SquareTerminal } from "@lucide/svelte";
@@ -52,7 +53,7 @@
   function captureChord(event: KeyboardEvent, actionId: KeybindingActionId) {
     event.preventDefault();
     event.stopPropagation();
-    if (event.key === "Escape") {
+    if (isDialogEscape(event)) {
       recordingAction = null;
       return;
     }
@@ -254,7 +255,7 @@
     if ((e.key === "?" || ((e.metaKey || e.ctrlKey) && e.key === "/")) && !isInput && !isOpen && !isModalOccupied()) {
       e.preventDefault();
       isOpen = true;
-    } else if (e.key === "Escape" && isOpen) {
+    } else if (isDialogEscape(e) && isOpen) {
       e.preventDefault();
       close();
     }
@@ -280,8 +281,7 @@
     aria-modal="true"
     aria-label="Keyboard shortcuts"
     tabindex="-1"
-    onclick={(e) => e.target === e.currentTarget && close()}
-    onkeydown={(e) => isDialogEscape(e) && close()}
+    use:modalDialog={{ onClose: close }}
     in:fade={backdropFade()}
     out:fade={backdropFadeOut()}
     class="gp-scrim bg-black/50 flex items-center justify-center p-4 select-none gp-gpu"

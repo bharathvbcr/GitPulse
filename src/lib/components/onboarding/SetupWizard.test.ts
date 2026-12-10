@@ -55,10 +55,9 @@ describe("SetupWizard with no repository open", () => {
 describe("SetupWizard dialog accessibility", () => {
   it("traps focus, closes on Escape, and restores focus through the shared action", () => {
     expect(source).toContain('import { trapFocus } from "../../ui/focusTrap"');
+    expect(source).toContain('import { modalDialog } from "../../ui/modalDialog"');
     expect(source).toMatch(/aria-modal="true"[\s\S]*?use:trapFocus/);
-    expect(source).toContain('event.key !== "Escape"');
-    expect(source).toContain("isImeComposition(event)");
-    expect(source).toContain("onkeydown={onDialogKeydown}");
+    expect(source).toContain("use:modalDialog={{ onClose: closeSetupWizard }}");
   });
 
   it("keeps the dialog role on the card, not the scrim", () => {

@@ -20,6 +20,7 @@
   import { currentRepoPath } from "../../stores/repoStore";
   import { LAYERS } from "../../ui/layers";
   import { trapFocus } from "../../ui/focusTrap";
+  import { modalDialog } from "../../ui/modalDialog";
   import { backdropFade, backdropFadeOut, cardScale, cardScaleOut } from "../../ui/transitions";
   import { formatError } from "../../ui/formatError";
   import { openExternal } from "../../desktop/openExternal";
@@ -216,6 +217,7 @@
   <div
     class="gp-scrim bg-black/50 flex items-center justify-center p-4 gp-gpu"
     style:z-index={LAYERS.MODAL}
+    use:modalDialog={{ onClose }}
     in:fade={backdropFade()}
     out:fade={backdropFadeOut()}
   >

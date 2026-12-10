@@ -2,7 +2,7 @@
 /**
  * design-lint: the mechanical half of docs/design/UI_RULES.md section 1.
  *
- * It implements rules 1-19. Rule 14 (banned copy terms) reads the list owned
+ * It implements rules 1-20. Rule 14 (banned copy terms) reads the list owned
  * by the vocabulary (`BANNED_UI_TERMS` in src/lib/ui/copy/vocabulary.ts); it is
  * one entry in the flat `RULES` registry below. That list is a .ts file, which
  * node loads by type stripping (node 22.18+ / 24+; the repo runs node 26).
@@ -219,6 +219,10 @@
  *      `max-w-[N%]` and `max-w-[var(...)]`. A control that must stay narrow (one select, a
  *      truncating cell) opts out with `data-width-cap="<reason>"` on the same element.
  *      Running text takes `gp-prose`. Misses a cap in `style=` or a `<style>` block.
+ *   20 modal Escape safety: any `.svelte` file declaring `aria-modal="true"` must handle
+ *      Escape through `use:modalDialog` or `isDialogEscape(...)` (IME-safe) and must not
+ *      contain raw `key === "Escape"` / `key !== "Escape"` checks in its scripts or markup
+ *      expressions.
  *
  * GATE. `--strict` (the `design:gate` script, a step of `bun run ci:local`) adds
  * what the ratchet alone does not say: every violation must be either fixed or
@@ -1960,6 +1964,38 @@ export const RULES = [
       });
     },
   },
+  {
+    id: 20,
+    name: "modal-escape",
+    summary: "aria-modal=\"true\" dialog with raw Escape check or missing isDialogEscape / modalDialog",
+    svelte: true,
+    ts: false,
+    css: false,
+    run(m, report) {
+      const modalAttr = (m.attrs ?? []).find(
+        (a) =>
+          a.name === "aria-modal" &&
+          a.segs.some((s) => {
+            const val = m.clean.slice(s.start, s.end).trim();
+            return s.type === "text" ? val === "true" : val === "true" || val === '"true"' || val === "'true'";
+          }),
+      );
+      if (!modalAttr) return;
+      const usesModalDialogAction = (m.attrs ?? []).some((a) => a.name === "use:modalDialog");
+      let callsIsDialogEscape = false;
+      const rawEscapeRe = /\.\s*key\s*[!=]==?\s*["']Escape["']|["']Escape["']\s*[!=]==?\s*[\w$.]+\.key\b/g;
+      for (const [start, end] of m.codeRegions) {
+        const chunk = m.clean.slice(start, end);
+        if (/\bisDialogEscape\s*\(/.test(chunk)) callsIsDialogEscape = true;
+        for (const hit of chunk.matchAll(rawEscapeRe)) {
+          report(start + (hit.index ?? 0), 'raw Escape key check in an aria-modal="true" dialog: use use:modalDialog or isDialogEscape(event) so IME composition Escape does not dismiss the dialog');
+        }
+      }
+      if (!usesModalDialogAction && !callsIsDialogEscape) {
+        report(modalAttr.nameStart, 'aria-modal="true" dialog lacks isDialogEscape or use:modalDialog: render through Dialog.svelte or attach use:modalDialog for IME-safe Escape dismissal');
+      }
+    },
+  },
 ];
 
 // ---------------------------------------------------------------------------
@@ -2427,7 +2463,7 @@ function git(root, args) {
 export function usage() {
   return formatUsage({
     name: "design-lint",
-    summary: "Check UI_RULES section 1 (rules 1-19) against a per-rule, per-file baseline that may only go down.",
+    summary: "Check UI_RULES section 1 (rules 1-20) against a per-rule, per-file baseline that may only go down.",
     flags: [
       { flag: "--baseline", description: "write scripts/design-lint.baseline.json from the current tree and HEAD" },
       { flag: "--allow-dirty", description: "with --baseline: accept uncommitted changes under src/" },

@@ -57,7 +57,7 @@
   import { fade, scale } from "svelte/transition";
   import { backdropFade, backdropFadeOut, cardScale, cardScaleOut } from "../../ui/transitions";
   import { trapFocus } from "../../ui/focusTrap";
-  import { isImeComposition } from "../../keyboard/imeGuard";
+  import { modalDialog } from "../../ui/modalDialog";
   import BrandMark from "../BrandMark.svelte";
 
   const wizard = onboardingStore.wizard;
@@ -187,13 +187,6 @@
     if (stepIndex > 0) setWizardStep(steps[stepIndex - 1].id);
   }
 
-  function onDialogKeydown(event: KeyboardEvent) {
-    if (event.key !== "Escape" || isImeComposition(event)) return;
-    event.preventDefault();
-    event.stopPropagation();
-    closeSetupWizard();
-  }
-
   const outcome = $derived(setupOutcome($verify, $wizard.tool));
 </script>
 
@@ -214,6 +207,7 @@
     class="gp-scrim fixed inset-0 flex items-center justify-center bg-black/45 p-4"
     style="z-index: {LAYERS.PROMPT}"
     role="presentation"
+    use:modalDialog={{ onClose: closeSetupWizard }}
     in:fade={backdropFade()}
     out:fade={backdropFadeOut()}
   >
@@ -223,7 +217,6 @@
       aria-modal="true"
       aria-label={t("setup.dialogLabel")}
       tabindex="-1"
-      onkeydown={onDialogKeydown}
       use:trapFocus
       in:scale={cardScale()}
       out:scale={cardScaleOut()}
