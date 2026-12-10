@@ -362,7 +362,7 @@ const NO_TS_MIRROR = new Map<string, string>([
   ],
   [
     "RateWaitReason",
-    "rides in workbench RateLimitWait, used only by rate_governor.rs and queue_driver.rs helpers (dead code outside tests); no command or event returns it",
+    "rides in workbench RateLimitWait, used only by rate_governor.rs helpers; no command or event returns it",
   ],
 ]);
 

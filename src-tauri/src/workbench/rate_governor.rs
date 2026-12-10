@@ -1,9 +1,9 @@
 //! Shared Swarm Rate-Limit & Concurrency Governor (`RateGovernor`).
 //!
 //! Coordinates per-provider concurrent lane/agent execution caps and
-//! exponential jittered `429` rate-limit backoff across parallel workbench
-//! queues (`queue_driver`) and child terminal orchestration (`orchestrate`),
-//! preventing synchronized 429 retry storms when launching 10+ parallel lanes.
+//! exponential jittered `429` rate-limit backoff across child terminal
+//! orchestration (`orchestrate`), preventing synchronized 429 retry storms
+//! when launching 10+ parallel lanes.
 
 use serde::Serialize;
 use std::collections::HashMap;
@@ -216,6 +216,7 @@ impl RateGovernor {
         state.config.default_max_concurrent.max(1)
     }
 
+    #[allow(dead_code)]
     pub fn effective_cap(&self, provider: &str) -> usize {
         let key = Self::canonical_provider(provider);
         let guard = self
@@ -419,6 +420,7 @@ impl RateGovernor {
         self.inner.changed.notify_all();
     }
 
+    #[allow(dead_code)]
     pub fn backoff_remaining(&self, provider: &str) -> Option<Duration> {
         let key = Self::canonical_provider(provider);
         let now = Instant::now();

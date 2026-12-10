@@ -27,7 +27,6 @@ pub mod external_changes;
 #[cfg(not(feature = "gui"))]
 #[path = "workbench/external_changes_headless.rs"]
 pub mod external_changes;
-mod github_sync;
 mod in_flight;
 pub(crate) mod intake;
 mod lineage;
@@ -39,7 +38,6 @@ pub(crate) mod notifications;
 pub(crate) mod notifications;
 mod organize;
 pub(crate) mod process_birth;
-mod queue_driver;
 pub(crate) mod rate_governor;
 mod receipts;
 mod reconcile;
@@ -307,8 +305,6 @@ impl WorkbenchState {
         // Startup only, not every capacity sweep: each candidate costs an
         // open-file scan, and a launch must not wait on that.
         reconcile::reclaim_expired(self);
-        github_sync::sweep_delivering_on_startup(self);
-        queue_driver::sweep_expired_queues(self);
         released
     }
 
@@ -720,18 +716,6 @@ impl WorkbenchState {
         }
         if method == "runs.prepare_terminal" {
             return terminal_launch::prepare(self, input);
-        }
-        if method == "queue.enqueue_host" {
-            return queue_driver::enqueue_host(self, input);
-        }
-        if method == "queue.verify_combined" {
-            return queue_driver::verify_combined(self, input);
-        }
-        if method == "github_sync.poll" {
-            return github_sync::poll(self, input);
-        }
-        if method == "outbox.deliver" {
-            return github_sync::deliver(self, input);
         }
         if method == "runs.prepare_managed" {
             return terminal_launch::prepare_managed(self, input);

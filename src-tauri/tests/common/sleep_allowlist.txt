@@ -431,9 +431,6 @@ site | src/workbench/notifications/graft/tests/adv_w3b_graft_differential_tests.
 # src/workbench/process_birth.rs
 site | src/workbench/process_birth.rs | an_exited_but_unreaped_child_is_gone | 0 | bounded-poll
 
-# src/workbench/queue_driver.rs
-site | src/workbench/queue_driver.rs | queue_driver_enforces_rate_governor_concurrency_cap_and_429_backoff | 0 | mtime-gap   # waits out the recorded 429 cooldown; a longer wait only leaves it further expired
-
 # src/workbench/rate_governor.rs
 site | src/workbench/rate_governor.rs | cap_enforcement_across_many_parallel_lanes_and_independent_providers | 0 | hold   # each lane holds its permit briefly; a longer hold only widens the overlap the cap is checked against
 site | src/workbench/rate_governor.rs | exponential_jittered_429_backoff_and_decay_behavior | 0 | mtime-gap   # waits out the d3 cooldown; a longer wait only leaves it further expired
