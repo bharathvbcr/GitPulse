@@ -235,7 +235,18 @@ impl GitHubRunsReport {
 /// Every failure path returns `checked: false` with a reason. A poll that
 /// cannot reach `gh` must never look like a poll that found nothing.
 pub fn load_workflow_runs_report(repo_path: &str) -> GitHubRunsReport {
-    let (mut report, requested_at) = fetch_workflow_runs_report(repo_path);
+    load_workflow_runs_report_with(
+        crate::remote_sync::RemoteSyncCoordinator::global(),
+        repo_path,
+    )
+}
+
+/// Coordinator-backed workflow-run listing for the Remote panel's live poll.
+pub fn load_workflow_runs_report_with(
+    sync: &crate::remote_sync::RemoteSyncCoordinator,
+    repo_path: &str,
+) -> GitHubRunsReport {
+    let (mut report, requested_at) = fetch_workflow_runs_report_with(sync, repo_path);
     report.went_red = outcome::went_red(&report, requested_at);
     report
 }
@@ -244,21 +255,41 @@ pub fn load_workflow_runs_report(repo_path: &str) -> GitHubRunsReport {
 /// shared baseline too, but leaves the panel's baseline alone and returns an
 /// empty `went_red`: the watcher takes its news from the observer's queue.
 pub fn watch_workflow_runs_report(repo_path: &str) -> GitHubRunsReport {
-    let (report, requested_at) = fetch_workflow_runs_report(repo_path);
+    watch_workflow_runs_report_with(
+        crate::remote_sync::RemoteSyncCoordinator::global(),
+        repo_path,
+    )
+}
+
+/// Coordinator-backed workflow-run listing for the CI watcher, sharing in-flight
+/// work, ETag cache, and rate-limit backoff with the Remote panel.
+pub fn watch_workflow_runs_report_with(
+    sync: &crate::remote_sync::RemoteSyncCoordinator,
+    repo_path: &str,
+) -> GitHubRunsReport {
+    let (report, requested_at) = fetch_workflow_runs_report_with(sync, repo_path);
     outcome::observe_report(&report, requested_at);
     report
 }
 
 /// One listing, not yet folded into any baseline, and when it was asked for.
-fn fetch_workflow_runs_report(repo_path: &str) -> (GitHubRunsReport, Instant) {
+fn fetch_workflow_runs_report_with(
+    sync: &crate::remote_sync::RemoteSyncCoordinator,
+    repo_path: &str,
+) -> (GitHubRunsReport, Instant) {
     // Stamped before the request, so a slow call that lands after a newer one
     // cannot move the baseline backwards (see `outcome::Observer::observe`).
     let requested_at = Instant::now();
-    let report = request_workflow_runs_report(repo_path);
+    let report = sync.get_or_load_runs(repo_path, || {
+        request_workflow_runs_report_with(sync, repo_path)
+    });
     (report, requested_at)
 }
 
-fn request_workflow_runs_report(repo_path: &str) -> GitHubRunsReport {
+fn request_workflow_runs_report_with(
+    sync: &crate::remote_sync::RemoteSyncCoordinator,
+    repo_path: &str,
+) -> GitHubRunsReport {
     let gh = probe_gh_cli();
     let cli_present = gh_cli_reported_present(&gh);
     let remote = match discover_github_remote(repo_path) {
@@ -277,7 +308,14 @@ fn request_workflow_runs_report(repo_path: &str) -> GitHubRunsReport {
     if let Some(reason) = gh_unavailable_reason(&gh) {
         return GitHubRunsReport::unavailable(cli_present, Some(&remote), reason);
     }
-    match list_workflow_runs(&remote) {
+    if let Some(backoff) = sync.rate_limit_remaining(&remote.host) {
+        return GitHubRunsReport::unavailable(
+            true,
+            Some(&remote),
+            crate::remote_sync::format_rate_limit_backoff(&remote.host, &backoff),
+        );
+    }
+    match list_workflow_runs_cached(sync, repo_path, &remote) {
         Ok((runs, truncated)) => GitHubRunsReport {
             available: true,
             checked: true,
@@ -909,6 +947,7 @@ struct GhIssue {
     author: Option<GhAuthor>,
 }
 
+#[allow(dead_code)]
 fn list_issues(remote: &GitHubRepoRef) -> Result<(Vec<IssueInfo>, bool), CommandError> {
     const DISPLAY_LIMIT: usize = 50;
     let fetch_limit = (DISPLAY_LIMIT + 1).to_string();
@@ -928,6 +967,62 @@ fn list_issues(remote: &GitHubRepoRef) -> Result<(Vec<IssueInfo>, bool), Command
         None,
     )?;
     parse_issue_list(&stdout, DISPLAY_LIMIT).map_err(CommandError::from)
+}
+
+#[derive(Debug, Deserialize)]
+struct RestIssue {
+    number: u64,
+    #[serde(default)]
+    title: String,
+    #[serde(default)]
+    state: String,
+    #[serde(default)]
+    html_url: String,
+    #[serde(default)]
+    labels: Vec<GhLabel>,
+    #[serde(default)]
+    updated_at: String,
+    user: Option<GhAuthor>,
+    /// GitHub's REST `/issues` endpoint includes pull requests with a non-null `pull_request` object.
+    pull_request: Option<serde_json::Value>,
+}
+
+fn list_issues_cached(
+    sync: &crate::remote_sync::RemoteSyncCoordinator,
+    repo_path: &str,
+    remote: &GitHubRepoRef,
+) -> Result<(Vec<IssueInfo>, bool), CommandError> {
+    const DISPLAY_LIMIT: usize = 50;
+    let endpoint = format!(
+        "repos/{}/{}/issues?state=open&per_page=100",
+        remote.owner, remote.name
+    );
+    let body = fetch_gh_api_cached(sync, repo_path, remote, &endpoint, Duration::from_secs(45))?;
+    parse_rest_issue_list(&body, DISPLAY_LIMIT).map_err(CommandError::from)
+}
+
+pub(crate) fn parse_rest_issue_list(
+    stdout: &[u8],
+    display_limit: usize,
+) -> Result<(Vec<IssueInfo>, bool), String> {
+    let raw: Vec<RestIssue> = serde_json::from_slice(stdout)
+        .map_err(|error| format!("GitHub returned invalid issue data: {error}"))?;
+    let mut issues: Vec<IssueInfo> = raw
+        .into_iter()
+        .filter(|item| item.pull_request.is_none())
+        .map(|issue| IssueInfo {
+            number: issue.number,
+            title: sanitize_gh_title(&issue.title),
+            state: issue.state.to_ascii_uppercase(),
+            url: issue.html_url,
+            labels: issue.labels.into_iter().map(|label| label.name).collect(),
+            updated_at: issue.updated_at,
+            author: issue.user.map(|author| author.login).unwrap_or_default(),
+        })
+        .collect();
+    let truncated = issues.len() > display_limit;
+    issues.truncate(display_limit);
+    Ok((issues, truncated))
 }
 
 fn parse_issue_list(stdout: &[u8], display_limit: usize) -> Result<(Vec<IssueInfo>, bool), String> {
@@ -1129,6 +1224,24 @@ fn validate_outbox_idempotency_key(key: &str) -> Result<(), String> {
 /// result is flagged instead of silently looking complete.
 const PR_DISPLAY_LIMIT: usize = 50;
 
+fn list_pull_requests_cached(
+    sync: &crate::remote_sync::RemoteSyncCoordinator,
+    remote: &GitHubRepoRef,
+) -> Result<(Vec<PullRequestInfo>, bool), CommandError> {
+    if let Some(backoff) = sync.rate_limit_remaining(&remote.host) {
+        return Err(crate::remote_sync::format_rate_limit_backoff(&remote.host, &backoff).into());
+    }
+    match list_pull_requests(remote) {
+        Ok(result) => Ok(result),
+        Err(err) => {
+            if is_rate_limit_message(err.message()) {
+                sync.record_rate_limit(&remote.host, None, err.message().to_string());
+            }
+            Err(err)
+        }
+    }
+}
+
 fn list_pull_requests(
     remote: &GitHubRepoRef,
 ) -> Result<(Vec<PullRequestInfo>, bool), CommandError> {
@@ -1152,6 +1265,79 @@ fn list_pull_requests(
         None,
     )?;
     parse_pr_list(&stdout, PR_DISPLAY_LIMIT).map_err(CommandError::from)
+}
+
+#[derive(Debug, Deserialize)]
+struct RestWorkflowRunsEnvelope {
+    #[serde(default)]
+    workflow_runs: Vec<RestWorkflowRun>,
+}
+
+#[derive(Debug, Deserialize)]
+struct RestWorkflowRun {
+    id: u64,
+    #[serde(default)]
+    name: String,
+    #[serde(default)]
+    display_title: Option<String>,
+    #[serde(default)]
+    status: String,
+    conclusion: Option<String>,
+    head_branch: Option<String>,
+    #[serde(default)]
+    html_url: String,
+    created_at: Option<String>,
+    run_started_at: Option<String>,
+    updated_at: Option<String>,
+    head_sha: Option<String>,
+    event: Option<String>,
+}
+
+fn list_workflow_runs_cached(
+    sync: &crate::remote_sync::RemoteSyncCoordinator,
+    repo_path: &str,
+    remote: &GitHubRepoRef,
+) -> Result<(Vec<WorkflowRunInfo>, bool), CommandError> {
+    let fetch_limit = RUN_DISPLAY_LIMIT + 1;
+    let endpoint = format!(
+        "repos/{}/{}/actions/runs?per_page={fetch_limit}",
+        remote.owner, remote.name
+    );
+    let body = fetch_gh_api_cached(sync, repo_path, remote, &endpoint, Duration::from_secs(45))?;
+    parse_rest_workflow_runs(&body, RUN_DISPLAY_LIMIT).map_err(CommandError::from)
+}
+
+pub(crate) fn parse_rest_workflow_runs(
+    stdout: &[u8],
+    display_limit: usize,
+) -> Result<(Vec<WorkflowRunInfo>, bool), String> {
+    let mut envelope: RestWorkflowRunsEnvelope = serde_json::from_slice(stdout)
+        .map_err(|e| format!("could not parse gh workflow-run output: {e}"))?;
+    let truncated = envelope.workflow_runs.len() > display_limit;
+    envelope.workflow_runs.truncate(display_limit);
+    let runs = envelope
+        .workflow_runs
+        .into_iter()
+        .map(|run| {
+            let conclusion = run.conclusion.unwrap_or_default();
+            WorkflowRunInfo {
+                id: run.id,
+                name: run.name,
+                title: run.display_title.unwrap_or_default(),
+                outcome: outcome::classify(&run.status, &conclusion),
+                status: run.status,
+                conclusion,
+                head_branch: run.head_branch.unwrap_or_default(),
+                url: run.html_url,
+                created_at: run.created_at.unwrap_or_default(),
+                started_at: run.run_started_at.unwrap_or_default(),
+                updated_at: run.updated_at.unwrap_or_default(),
+                head_sha: run.head_sha.unwrap_or_default(),
+                event: run.event.unwrap_or_default(),
+            }
+        })
+        .collect();
+    Ok((runs, truncated))
 }
 
 #[derive(Debug, Deserialize)]
@@ -1185,6 +1371,7 @@ struct GhWorkflowRun {
 /// capping is reported, matching every other section's convention.
 const RUN_DISPLAY_LIMIT: usize = 20;
 
+#[allow(dead_code)]
 fn list_workflow_runs(
     remote: &GitHubRepoRef,
 ) -> Result<(Vec<WorkflowRunInfo>, bool), CommandError> {
@@ -1312,6 +1499,7 @@ fn release_list_leading_args(fetch_limit: &str) -> Vec<String> {
     .collect()
 }
 
+#[allow(dead_code)]
 fn list_releases(remote: &GitHubRepoRef) -> Result<(Vec<ReleaseInfo>, bool), CommandError> {
     let fetch_limit = (RELEASE_DISPLAY_LIMIT + 1).to_string();
     let leading = release_list_leading_args(&fetch_limit);
@@ -1319,6 +1507,81 @@ fn list_releases(remote: &GitHubRepoRef) -> Result<(Vec<ReleaseInfo>, bool), Com
     let stdout = run_gh(remote, &refs, Duration::from_secs(45), None)?;
     parse_release_list(&stdout, &remote.html_url(), RELEASE_DISPLAY_LIMIT)
         .map_err(CommandError::from)
+}
+
+#[derive(Debug, Deserialize)]
+struct RestRelease {
+    #[serde(default)]
+    tag_name: String,
+    #[serde(default)]
+    name: Option<String>,
+    #[serde(default)]
+    draft: bool,
+    #[serde(default)]
+    prerelease: bool,
+    published_at: Option<String>,
+    created_at: Option<String>,
+    html_url: Option<String>,
+}
+
+fn list_releases_cached(
+    sync: &crate::remote_sync::RemoteSyncCoordinator,
+    repo_path: &str,
+    remote: &GitHubRepoRef,
+) -> Result<(Vec<ReleaseInfo>, bool), CommandError> {
+    let fetch_limit = RELEASE_DISPLAY_LIMIT + 1;
+    let endpoint = format!(
+        "repos/{}/{}/releases?per_page={fetch_limit}",
+        remote.owner, remote.name
+    );
+    let body = fetch_gh_api_cached(sync, repo_path, remote, &endpoint, Duration::from_secs(45))?;
+    parse_rest_release_list(&body, &remote.html_url(), RELEASE_DISPLAY_LIMIT)
+        .map_err(CommandError::from)
+}
+
+pub(crate) fn parse_rest_release_list(
+    stdout: &[u8],
+    base_html_url: &str,
+    display_limit: usize,
+) -> Result<(Vec<ReleaseInfo>, bool), String> {
+    let mut releases: Vec<RestRelease> = serde_json::from_slice(stdout)
+        .map_err(|error| format!("GitHub returned invalid release data: {error}"))?;
+    let truncated = releases.len() > display_limit;
+    releases.truncate(display_limit);
+    let mut marked_latest = false;
+    let releases = releases
+        .into_iter()
+        .map(|rel| {
+            let is_latest = if !marked_latest && !rel.draft && !rel.prerelease {
+                marked_latest = true;
+                true
+            } else {
+                false
+            };
+            let url = if let Some(u) = rel.html_url.filter(|s| !s.trim().is_empty()) {
+                u
+            } else if !rel.tag_name.trim().is_empty() {
+                format!(
+                    "{}/releases/tag/{}",
+                    base_html_url,
+                    percent_encode_tag(rel.tag_name.trim())
+                )
+            } else {
+                format!("{}/releases", base_html_url)
+            };
+            ReleaseInfo {
+                tag_name: rel.tag_name,
+                name: rel.name.unwrap_or_default(),
+                is_draft: rel.draft,
+                is_prerelease: rel.prerelease,
+                is_latest,
+                published_at: rel.published_at.unwrap_or_default(),
+                created_at: rel.created_at.unwrap_or_default(),
+                url,
+            }
+        })
+        .collect();
+    Ok((releases, truncated))
 }
 
 /// Percent-encodes every byte outside a URL-safe tag vocabulary so a
@@ -1723,6 +1986,239 @@ fn capture_gh_api(
     capture_gh_args(&args, timeout)
 }
 
+/// Parsed HTTP response from `gh api -i`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct GhApiHttpResponse {
+    pub status: u16,
+    pub etag: Option<String>,
+    pub retry_after: Option<Duration>,
+    pub rate_limit_remaining: Option<u64>,
+    pub rate_limit_reset: Option<u64>,
+    pub body: Vec<u8>,
+}
+
+/// Builds the argv for a conditional `gh api -i` call with optional `If-None-Match`.
+pub(crate) fn gh_api_conditional_args(
+    remote: &GitHubRepoRef,
+    endpoint: &str,
+    if_none_match: Option<&str>,
+) -> Vec<String> {
+    let mut args: Vec<String> = vec!["api".to_string(), "-i".to_string(), endpoint.to_string()];
+    if let Some(etag) = if_none_match.map(str::trim).filter(|s| !s.is_empty()) {
+        args.push("-H".to_string());
+        args.push(format!("If-None-Match: {etag}"));
+    }
+    args.extend(api_host_flags(remote));
+    args
+}
+
+fn find_header_body_split(raw: &[u8]) -> Option<(usize, usize)> {
+    for i in 0..raw.len() {
+        if raw[i..].starts_with(b"\r\n\r\n") {
+            return Some((i, i + 4));
+        }
+        if raw[i..].starts_with(b"\n\n") {
+            return Some((i, i + 2));
+        }
+    }
+    None
+}
+
+/// Parses HTTP status, ETag, rate-limit headers, and body from `gh api -i` stdout.
+pub(crate) fn parse_gh_api_http_response(raw: &[u8]) -> Option<GhApiHttpResponse> {
+    let mut slice = raw;
+    loop {
+        if !slice.starts_with(b"HTTP/") {
+            return None;
+        }
+        let (header_end, body_start) = match find_header_body_split(slice) {
+            Some(pair) => pair,
+            None => (slice.len(), slice.len()),
+        };
+        let header_text = std::str::from_utf8(&slice[..header_end]).ok()?;
+        let mut lines = header_text.lines();
+        let status_line = lines.next()?;
+        let status = status_line
+            .split_whitespace()
+            .nth(1)
+            .and_then(|code| code.parse::<u16>().ok())?;
+        // Skip interim 1xx responses (e.g. `100 Continue`) to reach the final response.
+        if (100..200).contains(&status) && body_start < slice.len() {
+            slice = &slice[body_start..];
+            continue;
+        }
+        let mut etag = None;
+        let mut retry_after = None;
+        let mut rate_limit_remaining = None;
+        let mut rate_limit_reset = None;
+        for line in lines {
+            let Some((name, value)) = line.split_once(':') else {
+                continue;
+            };
+            let name = name.trim();
+            let value = value.trim();
+            if name.eq_ignore_ascii_case("etag") && !value.is_empty() {
+                etag = Some(value.to_string());
+            } else if name.eq_ignore_ascii_case("retry-after") {
+                if let Ok(secs) = value.parse::<u64>() {
+                    retry_after = Some(Duration::from_secs(secs));
+                }
+            } else if name.eq_ignore_ascii_case("x-ratelimit-remaining") {
+                rate_limit_remaining = value.parse::<u64>().ok();
+            } else if name.eq_ignore_ascii_case("x-ratelimit-reset") {
+                rate_limit_reset = value.parse::<u64>().ok();
+            }
+        }
+        let body = slice.get(body_start..).unwrap_or_default().to_vec();
+        return Some(GhApiHttpResponse {
+            status,
+            etag,
+            retry_after,
+            rate_limit_remaining,
+            rate_limit_reset,
+            body,
+        });
+    }
+}
+
+fn compute_rate_limit_wait(resp: &GhApiHttpResponse) -> Option<Duration> {
+    if let Some(wait) = resp.retry_after {
+        return Some(wait);
+    }
+    if let Some(reset_epoch) = resp.rate_limit_reset {
+        let now_epoch = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .ok()?
+            .as_secs();
+        if reset_epoch > now_epoch {
+            return Some(Duration::from_secs(reset_epoch - now_epoch));
+        }
+    }
+    None
+}
+
+/// Executes a conditional `gh api -i` GET against `endpoint` with ETag caching and shared
+/// per-host rate-limit backoff in `sync`. Injectable `run` enables deterministic unit tests.
+pub(crate) fn fetch_gh_api_cached_with<F>(
+    sync: &crate::remote_sync::RemoteSyncCoordinator,
+    repo_path: &str,
+    remote: &GitHubRepoRef,
+    endpoint: &str,
+    mut run: F,
+) -> Result<Vec<u8>, CommandError>
+where
+    F: FnMut(Option<&str>) -> Result<CapturedOutput, CommandError>,
+{
+    if let Some(backoff) = sync.rate_limit_remaining(&remote.host) {
+        return Err(crate::remote_sync::format_rate_limit_backoff(&remote.host, &backoff).into());
+    }
+    let gen_before = sync.repo_generation(repo_path);
+    let cached = sync.cached_endpoint(repo_path, endpoint);
+    let if_none_match = cached.as_ref().and_then(|entry| entry.etag.as_deref());
+    let output = run(if_none_match)?;
+
+    if let Some(resp) = parse_gh_api_http_response(&output.stdout) {
+        if resp.status == 304 {
+            if let Some(entry) = cached {
+                if resp.etag.is_some() {
+                    sync.store_endpoint(
+                        repo_path,
+                        endpoint,
+                        resp.etag,
+                        entry.body.clone(),
+                        gen_before,
+                    );
+                }
+                return Ok(entry.body);
+            }
+            // Defensive fallback: 304 without a cached body -> re-fetch unconditionally.
+            let fresh_output = run(None)?;
+            if let Some(fresh) = parse_gh_api_http_response(&fresh_output.stdout) {
+                if (200..300).contains(&fresh.status) {
+                    sync.store_endpoint(
+                        repo_path,
+                        endpoint,
+                        fresh.etag,
+                        fresh.body.clone(),
+                        gen_before,
+                    );
+                    return Ok(fresh.body);
+                }
+            }
+            return Err("GitHub returned HTTP 304 with no cached payload".into());
+        }
+
+        let stderr_tail = crate::engine::process::byte_tail(&output.stderr, MAX_GH_ERROR_BYTES);
+        let body_text = String::from_utf8_lossy(&resp.body);
+        let is_rate_limited = resp.status == 429
+            || (resp.status == 403
+                && (resp.rate_limit_remaining == Some(0)
+                    || is_rate_limit_message(&body_text)
+                    || is_rate_limit_message(&stderr_tail)));
+        if is_rate_limited {
+            let reason = if !stderr_tail.trim().is_empty() {
+                bounded_error(stderr_tail.trim().to_string())
+            } else {
+                format!(
+                    "GitHub API rate limit exceeded on {} (HTTP {})",
+                    remote.host, resp.status
+                )
+            };
+            sync.record_rate_limit(&remote.host, compute_rate_limit_wait(&resp), reason.clone());
+            return Err(reason.into());
+        }
+
+        if (200..300).contains(&resp.status) {
+            sync.store_endpoint(
+                repo_path,
+                endpoint,
+                resp.etag,
+                resp.body.clone(),
+                gen_before,
+            );
+            return Ok(resp.body);
+        }
+
+        let err_msg = if !stderr_tail.trim().is_empty() {
+            bounded_error(stderr_tail.trim().to_string())
+        } else {
+            format!("GitHub API returned HTTP {}", resp.status)
+        };
+        return Err(err_msg.into());
+    }
+
+    if output.success {
+        // Fallback if a test or custom gh wrapper returned raw JSON without HTTP headers.
+        return Ok(output.stdout);
+    }
+
+    let stderr_tail = crate::engine::process::byte_tail(&output.stderr, MAX_GH_ERROR_BYTES);
+    let reason = if stderr_tail.trim().is_empty() {
+        format!("gh api exited {}", output.status_code)
+    } else {
+        bounded_error(stderr_tail.trim().to_string())
+    };
+    if is_rate_limit_message(&reason) {
+        sync.record_rate_limit(&remote.host, None, reason.clone());
+    }
+    Err(reason.into())
+}
+
+/// Runs a conditional `gh api -i` GET against `endpoint` with ETag caching and shared
+/// per-host rate-limit backoff.
+pub(crate) fn fetch_gh_api_cached(
+    sync: &crate::remote_sync::RemoteSyncCoordinator,
+    repo_path: &str,
+    remote: &GitHubRepoRef,
+    endpoint: &str,
+    timeout: Duration,
+) -> Result<Vec<u8>, CommandError> {
+    fetch_gh_api_cached_with(sync, repo_path, remote, endpoint, |etag| {
+        let args = gh_api_conditional_args(remote, endpoint, etag);
+        capture_gh_args(&args, timeout)
+    })
+}
+
 /// Argv of a read-only `gh api graphql` call for this remote. Variables go in
 /// as `-f` (raw strings), never `-F`, which reads `@file` and guesses types.
 pub(crate) fn gh_graphql_args(remote: &GitHubRepoRef, query: &str) -> Vec<String> {
@@ -1850,11 +2346,12 @@ fn is_product_disabled_message(message: &str) -> bool {
 /// True when GitHub's own prose says a 403 is a rate limit (primary
 /// "API rate limit exceeded" or the secondary / abuse limits), not a missing
 /// scope: GitHub answers both with 403, and only 429 is unambiguous.
-fn is_rate_limit_message(message: &str) -> bool {
+pub(crate) fn is_rate_limit_message(message: &str) -> bool {
     let text = message.to_ascii_lowercase();
     text.contains("rate limit exceeded")
         || text.contains("secondary rate limit")
         || text.contains("abuse detection")
+        || text.contains("http 429")
 }
 
 /// Seconds to wait before retrying, when the failure text carries one:
@@ -3167,6 +3664,23 @@ pub fn run_pr_action(repo_path: &str, argv: &[String]) -> Result<String, Command
 }
 
 pub fn load_github_context(repo_path: &str) -> GitHubContext {
+    load_github_context_with(
+        crate::remote_sync::RemoteSyncCoordinator::global(),
+        repo_path,
+    )
+}
+
+pub fn load_github_context_with(
+    sync: &crate::remote_sync::RemoteSyncCoordinator,
+    repo_path: &str,
+) -> GitHubContext {
+    sync.get_or_load_context(repo_path, || load_github_context_uncached(sync, repo_path))
+}
+
+fn load_github_context_uncached(
+    sync: &crate::remote_sync::RemoteSyncCoordinator,
+    repo_path: &str,
+) -> GitHubContext {
     let gh = probe_gh_cli();
     let cli_present = gh_cli_reported_present(&gh);
     let remote = match discover_github_remote(repo_path) {
@@ -3246,22 +3760,50 @@ pub fn load_github_context(repo_path: &str) -> GitHubContext {
         };
     }
 
+    if let Some(backoff) = sync.rate_limit_remaining(&remote.host) {
+        return GitHubContext {
+            available: false,
+            cli_present: true,
+            host: remote.host.clone(),
+            owner: remote.owner.clone(),
+            repo: remote.name.clone(),
+            html_url: remote.html_url(),
+            pull_requests: Vec::new(),
+            prs_truncated: false,
+            prs_error: None,
+            issues: Vec::new(),
+            issues_truncated: false,
+            runs_error: None,
+            issues_error: None,
+            workflow_runs: Vec::new(),
+            runs_truncated: false,
+            releases: Vec::new(),
+            releases_truncated: false,
+            releases_error: None,
+            error: Some(crate::remote_sync::format_rate_limit_backoff(
+                &remote.host,
+                &backoff,
+            )),
+            warnings: Vec::new(),
+        };
+    }
+
     let (
         (issues, issues_truncated, issues_error),
         (releases, releases_truncated, releases_error),
         pr_outcome,
         run_outcome,
     ) = std::thread::scope(|s| {
-        let issues_handle = s.spawn(|| match list_issues(&remote) {
+        let issues_handle = s.spawn(|| match list_issues_cached(sync, repo_path, &remote) {
             Ok((issues, truncated)) => (issues, truncated, None),
             Err(error) => (Vec::new(), false, Some(error)),
         });
-        let releases_handle = s.spawn(|| match list_releases(&remote) {
+        let releases_handle = s.spawn(|| match list_releases_cached(sync, repo_path, &remote) {
             Ok((releases, truncated)) => (releases, truncated, None),
             Err(error) => (Vec::new(), false, Some(error)),
         });
-        let pr_handle = s.spawn(|| list_pull_requests(&remote));
-        let runs_handle = s.spawn(|| list_workflow_runs(&remote));
+        let pr_handle = s.spawn(|| list_pull_requests_cached(sync, &remote));
+        let runs_handle = s.spawn(|| list_workflow_runs_cached(sync, repo_path, &remote));
 
         (
             issues_handle
@@ -5552,6 +6094,11 @@ mod tests {
             "#!/bin/sh\n\
              echo \"$*\" >> {log}\n\
              case \"$1\" in --version) echo 'gh version 2.102.0'; exit 0;; esac\n\
+             if [ \"$1\" = api ]; then\n\
+               printf 'HTTP/2 200\\r\\nETag: \"test-etag\"\\r\\nContent-Type: application/json\\r\\n\\r\\n'\n\
+               case \"$*\" in *actions/runs*) echo '{{\"workflow_runs\":[]}}';; *) echo '[]';; esac\n\
+               exit 0\n\
+             fi\n\
              for a in \"$@\"; do [ \"$a\" = --hostname ] && {{ echo 'unknown flag: --hostname' >&2; exit 1; }}; done\n\
              echo '[]'\n",
             log = crate::test_support::sh_quote(&unix_log)
@@ -5573,7 +6120,7 @@ mod tests {
              set \"RAW=%1\"\r\n\
              if not defined RAW goto done\r\n\
              set \"ARG=%~1\"\r\n\
-             if \"!ARG!\"==\"--hostname\" set \"BAD=1\"\r\n\
+             if not \"!FIRST!\"==\"api\" if \"!ARG!\"==\"--hostname\" set \"BAD=1\"\r\n\
              if defined LINE (\r\n\
                set \"LINE=!LINE! !ARG!\"\r\n\
              ) else (\r\n\
@@ -5586,6 +6133,13 @@ mod tests {
              if \"!BAD!\"==\"1\" (\r\n\
                echo unknown flag: --hostname 1>&2\r\n\
                exit /b 1\r\n\
+             )\r\n\
+             if \"!FIRST!\"==\"api\" (\r\n\
+               echo HTTP/2 200\r\n\
+               echo ETag: \"test-etag\"\r\n\
+               echo.\r\n\
+               echo !LINE! | findstr /C:\"actions/runs\" >nul && (echo {{\"workflow_runs\":[]}}) || (echo [])\r\n\
+               exit /b 0\r\n\
              )\r\n\
              echo []\r\n",
             log_dir = crate::test_support::plain_git_path(&log_dir).display()
@@ -5642,21 +6196,28 @@ mod tests {
         .expect("checkout must not be rejected for --hostname");
 
         let calls = read_fake_gh_logs(&log_dir);
-        for sub in [
-            "pr list",
-            "issue list",
-            "run list",
-            "release list",
-            "pr checkout",
-        ] {
+        for sub in ["pr list", "pr checkout"] {
             assert!(
-                calls
-                    .lines()
-                    .any(|l| l.starts_with(sub) && l.contains("--repo acme.ghe.com/o/r")),
+                calls.lines().any(|l| l.starts_with(sub)
+                    && l.contains("--repo acme.ghe.com/o/r")
+                    && !l.contains("--hostname")),
                 "`gh {sub}` was not pinned with --repo acme.ghe.com/o/r:\n{calls}"
             );
         }
-        assert!(!calls.contains("--hostname"), "{calls}");
+        for endpoint in [
+            "repos/o/r/issues",
+            "repos/o/r/actions/runs",
+            "repos/o/r/releases",
+        ] {
+            assert!(
+                calls.lines().any(|l| {
+                    l.starts_with("api -i ")
+                        && l.contains(endpoint)
+                        && l.contains("--hostname acme.ghe.com")
+                }),
+                "`gh api -i {endpoint}` was not pinned with --hostname acme.ghe.com:\n{calls}"
+            );
+        }
     }
 
     #[test]
@@ -6430,5 +6991,117 @@ mod non_ascii_tail_tests {
         assert_eq!(capped.total_bytes, huge.len());
         assert!(capped.patch.len() <= MAX_PR_DIFF_BYTES);
         assert!(capped.patch.ends_with('é'));
+    }
+
+    #[test]
+    fn conditional_gh_api_sends_if_none_match_and_reuses_cached_payload_on_304() {
+        let sync = crate::remote_sync::RemoteSyncCoordinator::new();
+        let remote = GitHubRepoRef {
+            host: "github.com".to_string(),
+            owner: "acme".to_string(),
+            name: "app".to_string(),
+        };
+        let endpoint = "repos/acme/app/actions/runs?per_page=21";
+
+        let args_no_etag = gh_api_conditional_args(&remote, endpoint, None);
+        assert_eq!(args_no_etag, vec!["api", "-i", endpoint]);
+        let args_with_etag = gh_api_conditional_args(&remote, endpoint, Some("\"v1\""));
+        assert_eq!(
+            args_with_etag,
+            vec!["api", "-i", endpoint, "-H", "If-None-Match: \"v1\""]
+        );
+
+        let mut seen_etags: Vec<Option<String>> = Vec::new();
+        let first = fetch_gh_api_cached_with(&sync, "/tmp/etag-repo", &remote, endpoint, |etag| {
+            seen_etags.push(etag.map(str::to_string));
+            Ok(CapturedOutput {
+                stdout: b"HTTP/2 200\r\nETag: W/\"runs-1\"\r\nContent-Type: application/json\r\n\r\n{\"workflow_runs\":[{\"id\":7,\"name\":\"CI\",\"status\":\"completed\",\"conclusion\":\"success\",\"head_branch\":\"main\",\"html_url\":\"https://github.com/acme/app/actions/runs/7\"}]}".to_vec(),
+                stderr: Vec::new(),
+                success: true,
+                status_code: 0,
+            })
+        })
+        .expect("initial 200 succeeds");
+        let (runs1, truncated1) = parse_rest_workflow_runs(&first, 20).expect("rest runs parse");
+        assert_eq!(runs1.len(), 1);
+        assert_eq!(runs1[0].id, 7);
+        assert!(!truncated1);
+
+        let second = fetch_gh_api_cached_with(&sync, "/tmp/etag-repo", &remote, endpoint, |etag| {
+            seen_etags.push(etag.map(str::to_string));
+            Ok(CapturedOutput {
+                stdout: b"HTTP/2 304\r\nETag: W/\"runs-1\"\r\n\r\n".to_vec(),
+                stderr: Vec::new(),
+                success: true,
+                status_code: 0,
+            })
+        })
+        .expect("304 reuses cached payload");
+        assert_eq!(second, first);
+        assert_eq!(seen_etags, vec![None, Some("W/\"runs-1\"".to_string())]);
+    }
+
+    #[test]
+    fn shared_rate_limit_backoff_pauses_both_ui_and_ci_watch_polls() {
+        let sync = crate::remote_sync::RemoteSyncCoordinator::new();
+        let remote = GitHubRepoRef {
+            host: "github.com".to_string(),
+            owner: "acme".to_string(),
+            name: "rate-limited".to_string(),
+        };
+        let endpoint = "repos/acme/rate-limited/actions/runs?per_page=21";
+
+        let err = fetch_gh_api_cached_with(&sync, "/tmp/rl-repo", &remote, endpoint, |_| {
+            Ok(CapturedOutput {
+                stdout: b"HTTP/2 429\r\nRetry-After: 45\r\n\r\n{\"message\":\"API rate limit exceeded\"}".to_vec(),
+                stderr: b"gh: API rate limit exceeded (HTTP 429)".to_vec(),
+                success: false,
+                status_code: 1,
+            })
+        })
+        .expect_err("429 must return an error and record backoff");
+        assert!(err.message().contains("rate limit"));
+
+        // Subsequent calls from either UI or ci_watch must short-circuit without invoking `gh`.
+        let mut invoked = 0usize;
+        let ui_err = fetch_gh_api_cached_with(&sync, "/tmp/rl-repo", &remote, endpoint, |_| {
+            invoked += 1;
+            unreachable!("gh must not run while shared backoff is active")
+        })
+        .expect_err("UI poll must pause during shared backoff");
+        assert!(ui_err.message().contains("retrying in"));
+
+        let watch_err = fetch_gh_api_cached_with(&sync, "/tmp/rl-repo", &remote, endpoint, |_| {
+            invoked += 1;
+            unreachable!("ci_watch must not run while shared backoff is active")
+        })
+        .expect_err("ci_watch poll must pause during shared backoff");
+        assert!(watch_err.message().contains("retrying in"));
+        assert_eq!(invoked, 0);
+    }
+
+    #[test]
+    fn rest_issue_parser_filters_pull_requests_and_rest_release_parser_marks_latest() {
+        let issues_json = br#"[
+            {"number":1,"title":"Real bug","state":"open","html_url":"https://github.com/a/b/issues/1","labels":[{"name":"bug"}],"updated_at":"2026-01-01T00:00:00Z","user":{"login":"alice"}},
+            {"number":2,"title":"A PR","state":"open","html_url":"https://github.com/a/b/pull/2","labels":[],"updated_at":"2026-01-02T00:00:00Z","user":{"login":"bob"},"pull_request":{"url":"https://api.github.com/repos/a/b/pulls/2"}}
+        ]"#;
+        let (issues, truncated) = parse_rest_issue_list(issues_json, 50).expect("issues parse");
+        assert!(!truncated);
+        assert_eq!(issues.len(), 1);
+        assert_eq!(issues[0].number, 1);
+        assert_eq!(issues[0].state, "OPEN");
+
+        let releases_json = br#"[
+            {"tag_name":"v2.0.0-rc1","name":"RC1","draft":false,"prerelease":true,"html_url":"https://github.com/a/b/releases/tag/v2.0.0-rc1"},
+            {"tag_name":"v1.9.0","name":"v1.9.0","draft":false,"prerelease":false,"html_url":"https://github.com/a/b/releases/tag/v1.9.0"}
+        ]"#;
+        let (releases, rel_truncated) =
+            parse_rest_release_list(releases_json, "https://github.com/a/b", 50)
+                .expect("releases parse");
+        assert!(!rel_truncated);
+        assert_eq!(releases.len(), 2);
+        assert!(!releases[0].is_latest);
+        assert!(releases[1].is_latest);
     }
 }

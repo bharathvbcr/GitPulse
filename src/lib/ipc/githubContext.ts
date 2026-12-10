@@ -86,7 +86,65 @@ export function invalidateOnReturn(target: Pick<EventTarget, "addEventListener" 
   return () => target.removeEventListener("focus", clear);
 }
 
-if (typeof window !== "undefined") invalidateOnReturn(window);
+export const REMOTE_SYNC_INVALIDATED_EVENT = "remote-sync-invalidated";
+
+export interface RemoteSyncInvalidatedPayload {
+  repo_path: string;
+  mutation: string;
+}
+
+type InvalidationListener = (payload: RemoteSyncInvalidatedPayload) => void;
+
+const invalidationListeners = new Set<InvalidationListener>();
+let tauriListenerAttached = false;
+
+/**
+ * Handles a backend `remote-sync-invalidated` event by immediately evicting the
+ * cached context for that repository and notifying all subscribed panels.
+ */
+export function handleRemoteSyncInvalidated(payload: RemoteSyncInvalidatedPayload): void {
+  if (!payload || typeof payload.repo_path !== "string" || payload.repo_path.length === 0) return;
+  invalidateGitHubContext(payload.repo_path);
+  for (const listener of invalidationListeners) {
+    try {
+      listener(payload);
+    } catch {
+      // One subscriber failing must not prevent other mounted panels from refreshing.
+    }
+  }
+}
+
+function ensureRemoteSyncListener(): void {
+  if (tauriListenerAttached || typeof window === "undefined") return;
+  tauriListenerAttached = true;
+  void import("@tauri-apps/api/event")
+    .then(({ listen }) =>
+      listen<RemoteSyncInvalidatedPayload>(REMOTE_SYNC_INVALIDATED_EVENT, (event) => {
+        if (event?.payload) handleRemoteSyncInvalidated(event.payload);
+      }),
+    )
+    .catch(() => {
+      // Non-Tauri environments (tests, browser harness) have no native event bus.
+      tauriListenerAttached = false;
+    });
+}
+
+/**
+ * Subscribes a panel or store to backend `remote-sync-invalidated` events so it can
+ * clear stale state and refresh immediately after `cmd_fetch`, `cmd_pull`, or `cmd_push`.
+ */
+export function subscribeRemoteSyncInvalidated(listener: InvalidationListener): () => void {
+  invalidationListeners.add(listener);
+  ensureRemoteSyncListener();
+  return () => {
+    invalidationListeners.delete(listener);
+  };
+}
+
+if (typeof window !== "undefined") {
+  invalidateOnReturn(window);
+  ensureRemoteSyncListener();
+}
 
 /** The GitHub context for a repository, through the shared read. Read-only. */
 export function readGitHubContext<T>(repoPath: string, options: { force?: boolean } = {}): Promise<T> {

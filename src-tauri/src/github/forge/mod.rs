@@ -410,9 +410,34 @@ pub fn load_non_github_forge_context(repo: &ForgeRepoRef) -> GitHubContext {
             };
         }
     };
+    load_non_github_forge_context_with(provider.as_ref(), repo)
+}
+
+/// Runs `list_pull_requests`, `list_issues`, and `list_pipelines` concurrently for a non-GitHub
+/// forge provider and folds their results into one [`GitHubContext`].
+pub(crate) fn load_non_github_forge_context_with(
+    provider: &dyn ForgeProvider,
+    repo: &ForgeRepoRef,
+) -> GitHubContext {
+    let (pr_res, issue_res, pipe_res) = std::thread::scope(|s| {
+        let pr_handle = s.spawn(|| provider.list_pull_requests(repo));
+        let issue_handle = s.spawn(|| provider.list_issues(repo));
+        let pipe_handle = s.spawn(|| provider.list_pipelines(repo));
+        (
+            pr_handle
+                .join()
+                .unwrap_or_else(|_| Err(CommandError::from("thread panic"))),
+            issue_handle
+                .join()
+                .unwrap_or_else(|_| Err(CommandError::from("thread panic"))),
+            pipe_handle
+                .join()
+                .unwrap_or_else(|_| Err(CommandError::from("thread panic"))),
+        )
+    });
 
     let mut warnings = Vec::new();
-    let (pull_requests, prs_error) = match provider.list_pull_requests(repo) {
+    let (pull_requests, prs_error) = match pr_res {
         Ok(prs) => (prs.into_iter().map(PullRequestInfo::from).collect(), None),
         Err(err) => {
             let msg = err.into_message();
@@ -420,7 +445,7 @@ pub fn load_non_github_forge_context(repo: &ForgeRepoRef) -> GitHubContext {
             (Vec::new(), Some(msg))
         }
     };
-    let (issues, issues_error) = match provider.list_issues(repo) {
+    let (issues, issues_error) = match issue_res {
         Ok(list) => (list.into_iter().map(IssueInfo::from).collect(), None),
         Err(err) => {
             let msg = err.into_message();
@@ -428,7 +453,7 @@ pub fn load_non_github_forge_context(repo: &ForgeRepoRef) -> GitHubContext {
             (Vec::new(), Some(msg))
         }
     };
-    let (workflow_runs, runs_error) = match provider.list_pipelines(repo) {
+    let (workflow_runs, runs_error) = match pipe_res {
         Ok(runs) => (runs.into_iter().map(WorkflowRunInfo::from).collect(), None),
         Err(err) => {
             let msg = err.into_message();
@@ -599,10 +624,14 @@ pub(crate) fn lookup_forge_token(
 /// Bounded HTTP request helper reusing `reqwest` with no redirects, no proxy, strict timeouts,
 /// and a hard response-body cap. TLS is the relay's rustls config (ring provider, OS roots,
 /// verification never disabled), so the forge client and the relay share one TLS stack.
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct ForgeHttpResponse {
     pub status: u16,
     pub body: Vec<u8>,
+    pub etag: Option<String>,
 }
+
+static FORGE_HTTP_CLIENT: std::sync::OnceLock<reqwest::Client> = std::sync::OnceLock::new();
 
 pub(crate) fn forge_http_request(
     method: Method,
@@ -610,11 +639,36 @@ pub(crate) fn forge_http_request(
     headers: &[(&str, &str, bool)],
     json_body: Option<&serde_json::Value>,
 ) -> Result<ForgeHttpResponse, CommandError> {
-    let client = forge_http_client()?;
+    forge_http_request_with_etag(method, url, headers, json_body, None)
+}
 
+pub(crate) fn forge_http_request_with_etag(
+    method: Method,
+    url: Url,
+    headers: &[(&str, &str, bool)],
+    json_body: Option<&serde_json::Value>,
+    if_none_match: Option<&str>,
+) -> Result<ForgeHttpResponse, CommandError> {
+    let client = forge_http_client()?;
+    forge_http_request_on_client(client, method, url, headers, json_body, if_none_match)
+}
+
+fn forge_http_request_on_client(
+    client: &reqwest::Client,
+    method: Method,
+    url: Url,
+    headers: &[(&str, &str, bool)],
+    json_body: Option<&serde_json::Value>,
+    if_none_match: Option<&str>,
+) -> Result<ForgeHttpResponse, CommandError> {
     let mut req = client
         .request(method, url)
         .header(header::ACCEPT, "application/json");
+    if let Some(etag) = if_none_match.map(str::trim).filter(|s| !s.is_empty()) {
+        let hv = HeaderValue::from_str(etag)
+            .map_err(|_| CommandError::from("Invalid If-None-Match header value"))?;
+        req = req.header(header::IF_NONE_MATCH, hv);
+    }
     for &(name, value, sensitive) in headers {
         let mut hv = HeaderValue::from_str(value)
             .map_err(|_| CommandError::from(format!("Invalid HTTP header '{name}'")))?;
@@ -637,6 +691,12 @@ pub(crate) fn forge_http_request(
             .await
             .map_err(|_| CommandError::from("Forge network request failed or timed out"))?;
         let status = resp.status().as_u16();
+        let etag = resp
+            .headers()
+            .get(header::ETAG)
+            .and_then(|v| v.to_str().ok())
+            .map(|v| v.trim().to_string())
+            .filter(|v| !v.is_empty());
         let mut buf = Vec::new();
         while let Some(chunk) = resp
             .chunk()
@@ -650,7 +710,11 @@ pub(crate) fn forge_http_request(
             }
             buf.extend_from_slice(&chunk);
         }
-        Ok(ForgeHttpResponse { status, body: buf })
+        Ok(ForgeHttpResponse {
+            status,
+            body: buf,
+            etag,
+        })
     };
 
     if let Ok(handle) = tokio::runtime::Handle::try_current() {
@@ -664,12 +728,62 @@ pub(crate) fn forge_http_request(
     }
 }
 
-/// The forge HTTP client: no redirects, no proxy, bounded timeouts, and the relay's rustls
-/// config. A TLS config reqwest cannot use is an error here, not a silent fallback.
-fn forge_http_client() -> Result<reqwest::Client, CommandError> {
+/// Conditional GET helper backed by [`crate::remote_sync::RemoteSyncCoordinator`] for ETag
+/// round-tripping and shared per-host rate-limit backoff on non-GitHub forges.
+pub(crate) fn forge_get_cached_json(
+    repo_key: &str,
+    host: &str,
+    url: Url,
+    headers: &[(&str, &str, bool)],
+) -> Result<ForgeHttpResponse, CommandError> {
+    let sync = crate::remote_sync::RemoteSyncCoordinator::global();
+    if let Some(backoff) = sync.rate_limit_remaining(host) {
+        return Err(CommandError::from(
+            crate::remote_sync::format_rate_limit_backoff(host, &backoff),
+        ));
+    }
+    let endpoint_key = url.as_str().to_string();
+    let gen_before = sync.repo_generation(repo_key);
+    let cached = sync.cached_endpoint(repo_key, &endpoint_key);
+    let if_none_match = cached.as_ref().and_then(|entry| entry.etag.as_deref());
+    let resp = forge_http_request_with_etag(Method::GET, url, headers, None, if_none_match)?;
+    if resp.status == 304 {
+        if let Some(entry) = cached {
+            return Ok(ForgeHttpResponse {
+                status: 200,
+                body: entry.body,
+                etag: resp.etag.or(entry.etag),
+            });
+        }
+    }
+    if resp.status == 429 {
+        sync.record_rate_limit(
+            host,
+            None,
+            format!("Forge API rate limit exceeded on {host} (HTTP 429)"),
+        );
+    } else if (200..300).contains(&resp.status) && resp.etag.is_some() {
+        sync.store_endpoint(
+            repo_key,
+            &endpoint_key,
+            resp.etag.clone(),
+            resp.body.clone(),
+            gen_before,
+        );
+    }
+    Ok(resp)
+}
+
+/// The forge HTTP client: pooled process-wide via [`OnceLock`], no redirects, no proxy, bounded
+/// timeouts, and the relay's rustls config. A TLS config reqwest cannot use is an error here,
+/// not a silent fallback.
+fn forge_http_client() -> Result<&'static reqwest::Client, CommandError> {
+    if let Some(existing) = FORGE_HTTP_CLIENT.get() {
+        return Ok(existing);
+    }
     let tls = crate::remote::tunnel::relay_tls_client_config()
         .map_err(|e| CommandError::from(format!("Cannot set up TLS for forge requests: {e}")))?;
-    reqwest::Client::builder()
+    let built = reqwest::Client::builder()
         .use_preconfigured_tls(rustls::ClientConfig::clone(&tls))
         .https_only(true)
         .redirect(reqwest::redirect::Policy::none())
@@ -678,7 +792,11 @@ fn forge_http_client() -> Result<reqwest::Client, CommandError> {
         .connect_timeout(FORGE_CONNECT_TIMEOUT)
         .user_agent(concat!("Waylode/", env!("CARGO_PKG_VERSION")))
         .build()
-        .map_err(|_| CommandError::from("Failed to build forge HTTP client"))
+        .map_err(|_| CommandError::from("Failed to build forge HTTP client"))?;
+    let _ = FORGE_HTTP_CLIENT.set(built);
+    Ok(FORGE_HTTP_CLIENT
+        .get()
+        .expect("FORGE_HTTP_CLIENT was just initialized"))
 }
 
 #[cfg(test)]
@@ -764,5 +882,165 @@ origin\thttps://github.com/attacker/fake.git (push)
         assert!(validate_https_api_base("https://localhost/api/v4").is_err());
         assert!(validate_https_api_base("https://[::1]/api/v4").is_err());
         assert!(validate_https_api_base("https://user:pass@gitlab.com/api/v4").is_err());
+    }
+
+    #[test]
+    fn forge_http_client_reuses_one_pooled_client_instance() {
+        let first = forge_http_client().expect("pooled client initializes");
+        let second = forge_http_client().expect("pooled client reuses existing instance");
+        assert!(
+            std::ptr::eq(first, second),
+            "forge_http_client must return the same OnceLock-pooled reqwest::Client"
+        );
+    }
+
+    #[test]
+    fn load_non_github_forge_context_runs_provider_calls_concurrently() {
+        use std::sync::{Arc, Barrier};
+
+        struct BarrierProvider {
+            barrier: Arc<Barrier>,
+        }
+
+        impl ForgeProvider for BarrierProvider {
+            fn kind(&self) -> ForgeKind {
+                ForgeKind::GitLab
+            }
+            fn list_pull_requests(
+                &self,
+                _repo: &ForgeRepoRef,
+            ) -> Result<Vec<ForgePullRequest>, CommandError> {
+                self.barrier.wait();
+                Ok(vec![ForgePullRequest {
+                    number: 11,
+                    title: "Concurrent MR".into(),
+                    state: "OPEN".into(),
+                    head_ref: "feat".into(),
+                    base_ref: "main".into(),
+                    url: "https://gitlab.com/acme/app/-/merge_requests/11".into(),
+                    is_draft: false,
+                    ci_status: "success".into(),
+                    created_at: String::new(),
+                    updated_at: String::new(),
+                    author: "dev".into(),
+                }])
+            }
+            fn list_issues(&self, _repo: &ForgeRepoRef) -> Result<Vec<ForgeIssue>, CommandError> {
+                self.barrier.wait();
+                Ok(vec![ForgeIssue {
+                    number: 22,
+                    title: "Concurrent Issue".into(),
+                    state: "OPEN".into(),
+                    url: "https://gitlab.com/acme/app/-/issues/22".into(),
+                    labels: vec!["perf".into()],
+                    updated_at: String::new(),
+                    author: "dev".into(),
+                }])
+            }
+            fn list_pipelines(
+                &self,
+                _repo: &ForgeRepoRef,
+            ) -> Result<Vec<ForgePipelineRun>, CommandError> {
+                self.barrier.wait();
+                Ok(vec![ForgePipelineRun {
+                    id: 33,
+                    name: "Pipeline #33".into(),
+                    status: "completed".into(),
+                    conclusion: "success".into(),
+                    branch: "main".into(),
+                    sha: "abc123".into(),
+                    url: "https://gitlab.com/acme/app/-/pipelines/33".into(),
+                    created_at: String::new(),
+                    updated_at: String::new(),
+                }])
+            }
+            fn post_note(
+                &self,
+                _repo: &ForgeRepoRef,
+                _pr_number: u64,
+                _body: &str,
+            ) -> Result<ForgeNoteReceipt, CommandError> {
+                unreachable!()
+            }
+        }
+
+        let repo = ForgeRepoRef {
+            kind: ForgeKind::GitLab,
+            host: "gitlab.com".into(),
+            owner: "acme".into(),
+            name: "app".into(),
+            full_path: "acme/app".into(),
+        };
+        // A 3-party barrier only releases if all 3 calls execute concurrently.
+        let provider = BarrierProvider {
+            barrier: Arc::new(Barrier::new(3)),
+        };
+        let ctx = load_non_github_forge_context_with(&provider, &repo);
+        assert!(ctx.available);
+        assert_eq!(ctx.pull_requests.len(), 1);
+        assert_eq!(ctx.issues.len(), 1);
+        assert_eq!(ctx.workflow_runs.len(), 1);
+    }
+
+    #[test]
+    fn forge_http_request_round_trips_if_none_match_and_etag_headers() {
+        use std::io::{Read, Write};
+
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind local test server");
+        let addr = listener.local_addr().unwrap();
+
+        let server = std::thread::spawn(move || {
+            for request_idx in 0..2 {
+                let (mut stream, _) = listener.accept().expect("accept");
+                let mut buf = [0u8; 2048];
+                let n = stream.read(&mut buf).expect("read request");
+                let req_text = String::from_utf8_lossy(&buf[..n]);
+                if request_idx == 0 {
+                    assert!(!req_text.to_ascii_lowercase().contains("if-none-match:"));
+                    let response = "HTTP/1.1 200 OK\r\nETag: \"forge-v1\"\r\nContent-Type: application/json\r\nContent-Length: 11\r\nConnection: close\r\n\r\n{\"ok\":true}";
+                    stream.write_all(response.as_bytes()).unwrap();
+                } else {
+                    assert!(
+                        req_text
+                            .to_ascii_lowercase()
+                            .contains("if-none-match: \"forge-v1\""),
+                        "second request must carry If-None-Match header: {req_text}"
+                    );
+                    let response = "HTTP/1.1 304 Not Modified\r\nETag: \"forge-v1\"\r\nConnection: close\r\n\r\n";
+                    stream.write_all(response.as_bytes()).unwrap();
+                }
+            }
+        });
+
+        let tls = crate::remote::tunnel::relay_tls_client_config().expect("tls config");
+        let test_client = reqwest::Client::builder()
+            .use_preconfigured_tls(rustls::ClientConfig::clone(&tls))
+            .redirect(reqwest::redirect::Policy::none())
+            .no_proxy()
+            .build()
+            .expect("build loopback test client");
+        let url = Url::parse(&format!("http://{addr}/api/v4/projects/1/issues")).unwrap();
+
+        let first =
+            forge_http_request_on_client(&test_client, Method::GET, url.clone(), &[], None, None)
+                .expect("first GET succeeds");
+        assert_eq!(first.status, 200);
+        assert_eq!(first.etag.as_deref(), Some("\"forge-v1\""));
+        assert_eq!(first.body, br#"{"ok":true}"#);
+
+        let second = forge_http_request_on_client(
+            &test_client,
+            Method::GET,
+            url,
+            &[],
+            None,
+            first.etag.as_deref(),
+        )
+        .expect("conditional GET succeeds");
+        assert_eq!(second.status, 304);
+        assert_eq!(second.etag.as_deref(), Some("\"forge-v1\""));
+        assert!(second.body.is_empty());
+
+        server.join().unwrap();
     }
 }

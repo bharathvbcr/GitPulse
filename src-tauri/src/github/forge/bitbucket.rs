@@ -4,8 +4,9 @@
 //! (`com.gitpulse.desktop.forge.bitbucket`) with `BITBUCKET_TOKEN` / `BITBUCKET_APP_PASSWORD` fallback.
 
 use super::{
-    forge_http_request, lookup_forge_token, validate_https_api_base, ForgeIssue, ForgeKind,
-    ForgeNoteReceipt, ForgePipelineRun, ForgeProvider, ForgePullRequest, ForgeRepoRef,
+    forge_get_cached_json, forge_http_request, lookup_forge_token, validate_https_api_base,
+    ForgeIssue, ForgeKind, ForgeNoteReceipt, ForgePipelineRun, ForgeProvider, ForgePullRequest,
+    ForgeRepoRef,
 };
 use crate::ipc_error::CommandError;
 use base64::Engine;
@@ -61,7 +62,8 @@ impl BitbucketProvider {
         if let Some(ref value) = auth {
             headers.push(("Authorization", value.as_str(), true));
         }
-        let resp = forge_http_request(Method::GET, url, &headers, None)?;
+        let cache_key = format!("bitbucket:{}/{}", repo.host, repo.slug());
+        let resp = forge_get_cached_json(&cache_key, &repo.host, url, &headers)?;
         if resp.status == 401 || resp.status == 403 {
             return Err(CommandError::from(format!(
                 "Bitbucket authentication required for {} (HTTP {}). Store a token in Keychain or set BITBUCKET_TOKEN.",

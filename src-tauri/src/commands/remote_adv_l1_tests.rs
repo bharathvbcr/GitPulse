@@ -85,3 +85,77 @@ fn the_gate_judges_the_argv_that_runs_including_the_force_pair() {
     let plain = GitWriter::plan_push(&path, Some("origin"), Some("main"), false).unwrap();
     assert_eq!(judged_push_argv(&plain), ["git", "push", "origin", "main"]);
 }
+
+#[test]
+fn completing_push_and_fetch_invalidates_coordinator_cache_and_emits_event() {
+    let bare = tempfile::tempdir().unwrap();
+    git_in(bare.path(), &["init", "--bare", "-q"]);
+
+    let repo = git_repo();
+    git_in(
+        repo.path(),
+        &["commit", "--allow-empty", "-q", "-m", "init"],
+    );
+    let bare_url = bare.path().to_string_lossy().into_owned();
+    git_in(repo.path(), &["remote", "add", "origin", &bare_url]);
+    let path = repo.path().to_string_lossy().into_owned();
+
+    let sync = crate::remote_sync::RemoteSyncCoordinator::new();
+    let endpoint = "repos/acme/app/actions/runs?per_page=21";
+
+    // Seed coordinator cache before push.
+    let gen_before_push = sync.repo_generation(&path);
+    sync.store_endpoint(
+        &path,
+        endpoint,
+        Some("\"etag-before-push\"".to_string()),
+        b"{}".to_vec(),
+        gen_before_push,
+    );
+    assert!(sync.cached_endpoint(&path, endpoint).is_some());
+
+    // Execute push against local bare remote and notify coordinator as cmd_push does.
+    let args = GitWriter::plan_push(&path, Some("origin"), Some("HEAD"), false).unwrap();
+    GitWriter::push_planned_with_policy(&path, &args, super::staging::secret_policy(Some(true)))
+        .expect("push to local bare remote succeeds");
+    let mut events = Vec::new();
+    sync.invalidate_and_notify(&path, "push", |ev| events.push(ev));
+
+    assert!(
+        sync.cached_endpoint(&path, endpoint).is_none(),
+        "push must evict cached remote entries for the repository"
+    );
+    assert_eq!(
+        events,
+        vec![crate::remote_sync::RemoteSyncInvalidatedEvent {
+            repo_path: path.clone(),
+            mutation: "push".to_string(),
+        }]
+    );
+
+    // Seed coordinator cache before fetch, then execute fetch and notify as cmd_fetch does.
+    let gen_before_fetch = sync.repo_generation(&path);
+    sync.store_endpoint(
+        &path,
+        endpoint,
+        Some("\"etag-before-fetch\"".to_string()),
+        b"{}".to_vec(),
+        gen_before_fetch,
+    );
+    assert!(sync.cached_endpoint(&path, endpoint).is_some());
+
+    GitWriter::fetch(&path, Some("origin")).expect("fetch from local bare remote succeeds");
+    sync.invalidate_and_notify(&path, "fetch", |ev| events.push(ev));
+
+    assert!(
+        sync.cached_endpoint(&path, endpoint).is_none(),
+        "fetch must evict cached remote entries for the repository"
+    );
+    assert_eq!(
+        events.last(),
+        Some(&crate::remote_sync::RemoteSyncInvalidatedEvent {
+            repo_path: path,
+            mutation: "fetch".to_string(),
+        })
+    );
+}

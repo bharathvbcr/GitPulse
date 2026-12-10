@@ -16,10 +16,14 @@ import { loadWork } from "../work/load";
 import { createWorkRefresh } from "../work/refresh";
 import {
   GITHUB_CONTEXT_FRESH_MS,
+  REMOTE_SYNC_INVALIDATED_EVENT,
   githubContextDegraded,
+  handleRemoteSyncInvalidated,
   invalidateGitHubContext,
   readGitHubContext,
   sharedGitHubContext,
+  subscribeRemoteSyncInvalidated,
+  type RemoteSyncInvalidatedPayload,
 } from "./githubContext";
 
 const clean = { available: true, owner: "o", repo: "r", workflow_runs: [], releases: [] };
@@ -255,3 +259,34 @@ describe("Work's GitHub read goes through the shared owner", () => {
     expect(calls.filter((c) => c === "cmd_github_context")).toHaveLength(2);
   });
 });
+
+describe("remote-sync-invalidated event handling", () => {
+  it("uses the backend remote-sync-invalidated event name", () => {
+    expect(REMOTE_SYNC_INVALIDATED_EVENT).toBe("remote-sync-invalidated");
+  });
+
+  it("evicts only the invalidated repository and notifies active subscribers", async () => {
+    await readGitHubContext("/repo-a", { force: false });
+    await readGitHubContext("/repo-b", { force: false });
+    expect(calls.filter((c) => c === "cmd_github_context")).toHaveLength(2);
+
+    const seen: RemoteSyncInvalidatedPayload[] = [];
+    const unsubscribe = subscribeRemoteSyncInvalidated((payload) => {
+      seen.push(payload);
+    });
+
+    handleRemoteSyncInvalidated({ repo_path: "/repo-a", mutation: "push" });
+    expect(seen).toEqual([{ repo_path: "/repo-a", mutation: "push" }]);
+
+    // /repo-b remains cached; /repo-a must hit the backend again.
+    await readGitHubContext("/repo-b", { force: false });
+    expect(calls.filter((c) => c === "cmd_github_context")).toHaveLength(2);
+    await readGitHubContext("/repo-a", { force: false });
+    expect(calls.filter((c) => c === "cmd_github_context")).toHaveLength(3);
+
+    unsubscribe();
+    handleRemoteSyncInvalidated({ repo_path: "/repo-b", mutation: "fetch" });
+    expect(seen).toHaveLength(1);
+  });
+});
+

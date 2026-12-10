@@ -118,6 +118,53 @@ fn workflow_file_label(path: &str) -> String {
     path.rsplit('/').next().unwrap_or(path).to_string()
 }
 
+#[derive(Debug, Deserialize)]
+struct RestWorkflowsEnvelope {
+    #[serde(default)]
+    workflows: Vec<GhWorkflow>,
+}
+
+pub fn parse_rest_workflow_list(
+    stdout: &[u8],
+    display_limit: usize,
+) -> Result<(Vec<WorkflowInfo>, bool), String> {
+    let mut envelope: RestWorkflowsEnvelope = serde_json::from_slice(stdout)
+        .map_err(|error| format!("could not parse gh workflow output: {error}"))?;
+    let truncated = envelope.workflows.len() > display_limit;
+    envelope.workflows.truncate(display_limit);
+    Ok((
+        envelope
+            .workflows
+            .into_iter()
+            .map(|wf| WorkflowInfo {
+                id: wf.id,
+                name: if wf.name.trim().is_empty() {
+                    workflow_file_label(&wf.path)
+                } else {
+                    wf.name
+                },
+                path: wf.path,
+                state: wf.state,
+            })
+            .collect(),
+        truncated,
+    ))
+}
+
+pub fn list_workflows_cached(
+    sync: &crate::remote_sync::RemoteSyncCoordinator,
+    repo_path: &str,
+    remote: &GitHubRepoRef,
+) -> Result<(Vec<WorkflowInfo>, bool), CommandError> {
+    let fetch_limit = WORKFLOW_DISPLAY_LIMIT + 1;
+    let endpoint = format!(
+        "repos/{}/{}/actions/workflows?per_page={fetch_limit}",
+        remote.owner, remote.name
+    );
+    let body = super::fetch_gh_api_cached(sync, repo_path, remote, &endpoint, GH_CALL_TIMEOUT)?;
+    parse_rest_workflow_list(&body, WORKFLOW_DISPLAY_LIMIT).map_err(CommandError::from)
+}
+
 pub fn list_workflows(remote: &GitHubRepoRef) -> Result<(Vec<WorkflowInfo>, bool), CommandError> {
     let fetch_limit = (WORKFLOW_DISPLAY_LIMIT + 1).to_string();
     let mut args = workflow_list_leading_args(&fetch_limit);
@@ -277,31 +324,53 @@ pub(crate) fn run_gh_in(repo_path: &str, args: &[String]) -> Result<String, Comm
 /// [`super::load_github_context`] does: every preventing condition comes back
 /// as an unavailable report with an explicit reason, never as "no workflows".
 pub fn load_workflows_report(repo_path: &str) -> WorkflowsReport {
-    let gh = probe_gh_cli();
-    let cli_present = gh_cli_reported_present(&gh);
-    let remote = match discover_github_remote(repo_path) {
-        Ok(Some(r)) => r,
-        Ok(None) => {
-            return WorkflowsReport::unavailable(
-                cli_present,
-                Some("No GitHub remote configured".into()),
-            )
+    load_workflows_report_with(
+        crate::remote_sync::RemoteSyncCoordinator::global(),
+        repo_path,
+    )
+}
+
+/// Coordinator-backed workflow listing sharing ETag cache, singleflight, and rate-limit backoff.
+pub fn load_workflows_report_with(
+    sync: &crate::remote_sync::RemoteSyncCoordinator,
+    repo_path: &str,
+) -> WorkflowsReport {
+    sync.get_or_load_workflows(repo_path, || {
+        let gh = probe_gh_cli();
+        let cli_present = gh_cli_reported_present(&gh);
+        let remote = match discover_github_remote(repo_path) {
+            Ok(Some(r)) => r,
+            Ok(None) => {
+                return WorkflowsReport::unavailable(
+                    cli_present,
+                    Some("No GitHub remote configured".into()),
+                )
+            }
+            Err(e) => return WorkflowsReport::unavailable(cli_present, Some(e.into_message())),
+        };
+        if let Some(reason) = gh_unavailable_reason(&gh) {
+            return WorkflowsReport::unavailable(cli_present, Some(reason));
         }
-        Err(e) => return WorkflowsReport::unavailable(cli_present, Some(e.into_message())),
-    };
-    if let Some(reason) = gh_unavailable_reason(&gh) {
-        return WorkflowsReport::unavailable(cli_present, Some(reason));
-    }
-    match list_workflows(&remote) {
-        Ok((workflows, truncated)) => WorkflowsReport {
-            available: true,
-            cli_present: true,
-            workflows,
-            truncated,
-            error: None,
-        },
-        Err(e) => WorkflowsReport::unavailable(true, Some(e.into_message())),
-    }
+        if let Some(backoff) = sync.rate_limit_remaining(&remote.host) {
+            return WorkflowsReport::unavailable(
+                true,
+                Some(crate::remote_sync::format_rate_limit_backoff(
+                    &remote.host,
+                    &backoff,
+                )),
+            );
+        }
+        match list_workflows_cached(sync, repo_path, &remote) {
+            Ok((workflows, truncated)) => WorkflowsReport {
+                available: true,
+                cli_present: true,
+                workflows,
+                truncated,
+                error: None,
+            },
+            Err(e) => WorkflowsReport::unavailable(true, Some(e.into_message())),
+        }
+    })
 }
 
 #[cfg(test)]

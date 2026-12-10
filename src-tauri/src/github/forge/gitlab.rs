@@ -4,8 +4,9 @@
 //! with `GITLAB_TOKEN` / `GL_TOKEN` environment fallback. Zero proxy/relay coupling.
 
 use super::{
-    forge_http_request, lookup_forge_token, validate_https_api_base, ForgeIssue, ForgeKind,
-    ForgeNoteReceipt, ForgePipelineRun, ForgeProvider, ForgePullRequest, ForgeRepoRef,
+    forge_get_cached_json, forge_http_request, lookup_forge_token, validate_https_api_base,
+    ForgeIssue, ForgeKind, ForgeNoteReceipt, ForgePipelineRun, ForgeProvider, ForgePullRequest,
+    ForgeRepoRef,
 };
 use crate::ipc_error::CommandError;
 use http::Method;
@@ -59,7 +60,8 @@ impl GitLabProvider {
         if let Some(ref tok) = token {
             headers.push(("PRIVATE-TOKEN", tok.as_str(), true));
         }
-        let resp = forge_http_request(Method::GET, url, &headers, None)?;
+        let cache_key = format!("gitlab:{}/{}", repo.host, repo.full_path);
+        let resp = forge_get_cached_json(&cache_key, &repo.host, url, &headers)?;
         if resp.status == 401 || resp.status == 403 {
             return Err(CommandError::from(format!(
                 "GitLab authentication required for {} (HTTP {}). Store a token in Keychain or set GITLAB_TOKEN.",

@@ -152,3 +152,17 @@ describe("GitHubPanel live-poll lifecycle contracts", () => {
     expect(source).toContain("driver.dispose()");
   });
 });
+
+describe("GitHubPanel remote-sync-invalidated refresh", () => {
+  it("subscribes to remote-sync-invalidated, clears stale caches, and starts live CI polling immediately", () => {
+    expect(source).toContain("subscribeRemoteSyncInvalidated((event) => {");
+    expect(source).toContain("if (event.repo_path !== repo) return;");
+    expect(source).toContain("ctxCache.delete(repo);");
+    expect(source).toContain("workflowsCache.delete(repo);");
+    expect(source).toContain("liveRuns = null;");
+    expect(source).toContain("livePoll?.reset();");
+    expect(source).toContain("void loadFor(repo, true);");
+    expect(source).toContain("void pollRunsOnce(repo);");
+  });
+});
+

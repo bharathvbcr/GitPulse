@@ -92,9 +92,12 @@ pub async fn cmd_set_git_identity(
 
 #[tauri::command(async)]
 pub async fn cmd_fetch(
+    app: AppHandle,
+    sync: State<'_, crate::remote_sync::RemoteSyncCoordinator>,
     repo_path: String,
     remote: Option<String>,
 ) -> Result<Guarded<String>, IpcError> {
+    let sync = sync.inner().clone();
     off_thread(move || {
         let argv: Vec<String> = match remote.as_deref() {
             Some(remote) => vec!["git".into(), "fetch".into(), remote.into()],
@@ -108,6 +111,7 @@ pub async fn cmd_fetch(
         let refs: Vec<&str> = argv.iter().map(String::as_str).collect();
         let policy = guard(&repo_path, &refs)?;
         let output = GitWriter::fetch(&repo_path, remote.as_deref())?;
+        sync.invalidate_and_emit(&app, &repo_path, "fetch");
         Ok(Guarded { policy, output })
     })
     .await
@@ -134,11 +138,14 @@ pub async fn cmd_pull_rebase_config(repo_path: String) -> Result<Option<String>,
 
 #[tauri::command(async)]
 pub async fn cmd_pull(
+    app: AppHandle,
+    sync: State<'_, crate::remote_sync::RemoteSyncCoordinator>,
     repo_path: String,
     remote: Option<String>,
     branch: Option<String>,
     rebase: Option<bool>,
 ) -> Result<Guarded<String>, IpcError> {
+    let sync = sync.inner().clone();
     off_thread(move || {
         // A pull merges or rebases into the working tree, which is what the
         // write gate exists to protect. The judged argv is the one
@@ -152,6 +159,7 @@ pub async fn cmd_pull(
             .collect();
         let policy = guard(&repo_path, &argv)?;
         let output = GitWriter::pull(&repo_path, remote.as_deref(), branch.as_deref(), rebase)?;
+        sync.invalidate_and_emit(&app, &repo_path, "pull");
         Ok(Guarded { policy, output })
     })
     .await
@@ -173,12 +181,15 @@ pub async fn cmd_pull(
 /// anyway" after that scan refused (see `secret_policy`).
 #[tauri::command(async)]
 pub async fn cmd_push(
+    app: AppHandle,
+    sync: State<'_, crate::remote_sync::RemoteSyncCoordinator>,
     repo_path: String,
     remote: Option<String>,
     branch: Option<String>,
     force: Option<bool>,
     allow_secrets: Option<bool>,
 ) -> Result<Guarded<String>, IpcError> {
+    let sync = sync.inner().clone();
     off_thread(move || {
         let force = force.unwrap_or(false);
         // A user action from here on, so the version probe a force push makes
@@ -195,6 +206,7 @@ pub async fn cmd_push(
             &args,
             super::staging::secret_policy(allow_secrets),
         )?;
+        sync.invalidate_and_emit(&app, &repo_path, "push");
         Ok(Guarded { policy, output })
     })
     .await

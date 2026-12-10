@@ -12,6 +12,7 @@ export interface RepoPanelCache<T> {
   /** Most-recent value stored for `path`, refreshing its recency. */
   get(path: string): T | undefined;
   set(path: string, value: T): void;
+  delete(path: string): boolean;
   clear(): void;
   readonly size: number;
 }
@@ -49,6 +50,9 @@ export function createRepoPanelCache<T>(options?: RepoPanelCacheOptions<T>): Rep
         }
         if (!evicted) break;
       }
+    },
+    delete(path: string): boolean {
+      return entries.delete(path);
     },
     clear(): void {
       entries.clear();
