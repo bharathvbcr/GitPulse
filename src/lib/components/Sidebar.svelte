@@ -60,6 +60,9 @@
   import LanguageLogo from "./LanguageLogo.svelte";
   import VirtualList from "./VirtualList.svelte";
   import LazyView from "./LazyView.svelte";
+  import LazyMount from "./LazyMount.svelte";
+  import { loadGettingStartedChecklist } from "./lazyLoaders";
+  import { gettingStartedStore } from "../tools/gettingStartedStore";
   import SidebarViewSwitch from "./SidebarViewSwitch.svelte";
   import { panelId, tabId } from "../dom/tablist";
   import { formatPathParts } from "../files/formatPath";
@@ -966,6 +969,10 @@
           <LazyView load={loadSidebarGraph} name="the commit graph" />
         {/if}
       </div>
+
+      {#if !$gettingStartedStore.dismissed}
+        <LazyMount load={loadGettingStartedChecklist} name="the getting started checklist" />
+      {/if}
     {/if}
 {/snippet}
 

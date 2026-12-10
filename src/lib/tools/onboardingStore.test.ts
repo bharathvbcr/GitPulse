@@ -179,8 +179,8 @@ describe("onboardingStore", () => {
       estimate: "seconds",
     });
     openSetupWizard("devmap");
-    setWizardStep("preflight");
-    expect(get(onboardingStore.wizard).step).toBe("preflight");
+    setWizardStep("install");
+    expect(get(onboardingStore.wizard).step).toBe("install");
     setWizardTool("manvi");
     expect(get(onboardingStore.wizard).tool).toBe("manvi");
     await Promise.resolve();

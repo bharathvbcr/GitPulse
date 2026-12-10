@@ -77,11 +77,22 @@ describe("SetupWizard dialog accessibility", () => {
     expect(source).toMatch(/\{#if t === "manvi"\}\s*<BrandMark mark="manvi"/);
   });
 
-  it("offers one-click DevCouncil & Manvi express install and in-app analysis preset install", () => {
+  it("offers one-click code map & Manvi express install and in-app analysis preset install", () => {
     expect(source).toContain('data-testid="setup-express-install"');
     expect(source).toContain("runInstallStack");
     expect(source).toContain("bestInstallRung");
     expect(source).toContain('$wizard.preset !== "all"');
-    expect(source).toContain("Install DevCouncil & Manvi");
+    expect(source).toContain("Install code map & Manvi");
+  });
+
+  it("streamlines setup into 3 steps with an expandable advanced section", () => {
+    expect(source).toContain('t("setup.step.explain")');
+    expect(source).toContain('t("setup.step.install")');
+    expect(source).toContain('t("setup.step.connect")');
+    expect(source).not.toContain('t("setup.step.source")');
+    expect(source).not.toContain('t("setup.step.preflight")');
+    expect(source).not.toContain('t("setup.step.verify")');
+    expect(source).not.toContain('t("setup.step.done")');
+    expect(source).toContain('data-testid="setup-advanced-section"');
   });
 });
