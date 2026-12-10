@@ -43,6 +43,7 @@
   import { describeMatch, searchCards, type RankContext, type RankedCard, type SearchOrder } from "../workbench/taskRank";
   import { CANDIDATE_PAGE, MAX_CANDIDATES, bucketByStatus, canLoadMore, candidatesComplete, describeSearch, nextCandidates, planSearch, readAllCandidates, reloadCandidates, type CandidateRead, type CandidateSet, type SearchPlan } from "../workbench/taskSearchPlan";
   import PageHeader from "./PageHeader.svelte";
+  import StatusNoticeList from "./StatusNoticeList.svelte";
   import TaskSearchField from "./TaskSearchField.svelte";
   import { applyOrganizedPriority, cardChrome, cardMatchesFacet, collectFacetOptions, emptyFacet, facetActive, allLoadedCards, priorityLabel, priorityOrderNote, reorderPlan, partitionLanes, listRows, sortByPriority, type TaskFacet, type TaskLane } from "../workbench/taskOrganize";
   import { plural } from "../format";
@@ -3226,11 +3227,16 @@
             <button type="button" class="gp-seg-btn" data-active={sort === "board"} aria-pressed={sort === "board"} title="Matches in the board's own order, where cards can be moved." onclick={() => { sort = "board"; }}>Board order</button>
           </div>
         {/if}
-        {#if parsedQuery.problems.length}
-          <ul class="query-problems" role="status" aria-live="polite" data-testid="task-query-problems">
-            {#each parsedQuery.problems as problem}<li><AlertTriangle size={11} aria-hidden="true" /> {problem}</li>{/each}
-          </ul>
-        {/if}
+        <StatusNoticeList
+          items={parsedQuery.problems}
+          class="query-problems-region"
+          listClass="query-problems"
+          testId="task-query-problems"
+        >
+          {#snippet item(problem)}
+            <AlertTriangle size={11} aria-hidden="true" /> {problem}
+          {/snippet}
+        </StatusNoticeList>
         {#if showSearchHelp}
           <dl id="task-search-help" class="query-help" data-testid="task-search-help">
             <div><dt>words</dt><dd>Every word must match: titles, labels, type, owner and repository (word forms, related words, close spellings), and descriptions through the store</dd></div>
@@ -3372,15 +3378,19 @@
     <!-- One card for every board detail that could not be read, so the
          reasons line up instead of trailing off the pane edge. A cause the red
          notice above already states is pointed at, not repeated. -->
-    {#if hasReadNotes}
-      <ul class="read-notes gp-notice gp-notice-warn" aria-label="Board details not read" data-testid="board-read-notes">
-        <!-- Cards carry no agent marks while this stands: an old reading would
-             claim agents nobody checked. -->
-        {#if verdictError}<li class="agents-unread" role="status" data-testid="board-verdicts-error"><CircleAlert size={12} aria-hidden="true" /><span>{readNote("verification verdicts", verdictError, "Cards show none.")}</span></li>{/if}
-        {#if lineageError}<li class="agents-unread" role="status" data-testid="board-lineage-error"><CircleAlert size={12} aria-hidden="true" /><span>{readNote("subtask progress", lineageError, "Cards show none.")}</span></li>{/if}
-        {#if $boardAgents.error}<li class="agents-unread" role="status" data-testid="board-agents-error"><CircleAlert size={12} aria-hidden="true" /><span>{readNote("which agents are working on these tasks", $boardAgents.error, "")}</span></li>{/if}
-      </ul>
-    {/if}
+    <StatusNoticeList
+      hasItems={hasReadNotes}
+      ariaLabel="Board details not read"
+      ariaAtomic={false}
+      testId="board-read-notes"
+      listClass="read-notes gp-notice gp-notice-warn"
+    >
+      <!-- Cards carry no agent marks while this stands: an old reading would
+           claim agents nobody checked. -->
+      {#if verdictError}<li class="agents-unread" data-testid="board-verdicts-error"><CircleAlert size={12} aria-hidden="true" /><span>{readNote("verification verdicts", verdictError, "Cards show none.")}</span></li>{/if}
+      {#if lineageError}<li class="agents-unread" data-testid="board-lineage-error"><CircleAlert size={12} aria-hidden="true" /><span>{readNote("subtask progress", lineageError, "Cards show none.")}</span></li>{/if}
+      {#if $boardAgents.error}<li class="agents-unread" data-testid="board-agents-error"><CircleAlert size={12} aria-hidden="true" /><span>{readNote("which agents are working on these tasks", $boardAgents.error, "")}</span></li>{/if}
+    </StatusNoticeList>
     <!-- A check that could not run is said, not shown as a healthy checkout:
          those rows and cards carry no mark either way. -->
     {#if uncheckedCheckouts.length}
@@ -3737,7 +3747,8 @@
   .query-term{font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace}
   .query-term.negated span{text-decoration:line-through}
   .query-coverage{font-size:var(--text-meta);color:rgb(var(--c-text-muted))}
-  .query-problems{flex-basis:100%;margin:0;padding:0;list-style:none;font-size:var(--text-meta);color:rgb(var(--c-warn))}
+  .query-bar :global(.query-problems-region){flex-basis:100%}
+  .query-bar :global(.query-problems){margin:0;padding:0;list-style:none;font-size:var(--text-meta);color:rgb(var(--c-warn))}
   .query-help{flex-basis:100%;display:grid;grid-template-columns:repeat(auto-fill,minmax(260px,1fr));gap:2px 14px;margin:0;font-size:var(--text-meta)}
   .query-help div{display:flex;gap:8px}
   .query-help dt{min-width:130px;font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace}
@@ -3813,9 +3824,9 @@
   .list{padding:12px;overflow:auto;flex:1}
   /* The card skin is gp-notice (app.css); this is only the row inside it. */
   .banner{display:flex;align-items:center;justify-content:space-between;gap:10px}
-  .read-notes{list-style:none;display:flex;flex-direction:column;gap:4px;color:rgb(var(--c-text-muted))}
-  .read-notes li{display:flex;align-items:flex-start;gap:8px;font-size:var(--text-meta);line-height:1.45}
-  .read-notes li :global(svg){flex-shrink:0;margin-top:2px;color:rgb(var(--c-warn))}
+  :global(.read-notes){list-style:none;display:flex;flex-direction:column;gap:4px;color:rgb(var(--c-text-muted))}
+  .agents-unread{display:flex;align-items:flex-start;gap:8px;font-size:var(--text-meta);line-height:1.45}
+  .agents-unread :global(svg){flex-shrink:0;margin-top:2px;color:rgb(var(--c-warn))}
   .error{color:rgb(var(--c-danger))}
   .ghost{position:fixed;top:0;left:0;pointer-events:none;box-sizing:border-box;padding:8px 9px;font-size:var(--text-xs);font-weight:500;overflow:hidden;overflow-wrap:anywhere}
   .pad{padding:16px}
