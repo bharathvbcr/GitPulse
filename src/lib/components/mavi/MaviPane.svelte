@@ -526,8 +526,18 @@
     onShowTurn(turn);
   }
 
+  let timelineRef = $state<{ scrollToApproval: (requestId: string) => Promise<boolean> } | undefined>(undefined);
+
   /** Brings the first request off screen into view. Focus lands on the card, which answers nothing by itself. */
-  function reviewApproval() {
+  async function reviewApproval() {
+    const nextApproval =
+      approvals.find((a) => !onScreen.has(a.approval?.requestId ?? "")) ??
+      approvals[0];
+    const requestId = nextApproval?.approval?.requestId;
+    if (requestId && timelineRef) {
+      const scrolled = await timelineRef.scrollToApproval(requestId);
+      if (scrolled) return;
+    }
     if (!paneEl) return;
     const target =
       [...paneEl.querySelectorAll<HTMLElement>(".mavi-approval[data-request]")].find((el) => !onScreen.has(el.dataset.request ?? "")) ??
@@ -742,6 +752,7 @@
     {:else if record && thread}
       {#key record.key}
         <MaviTimeline
+          bind:this={timelineRef}
           {thread}
           {root}
           {working}

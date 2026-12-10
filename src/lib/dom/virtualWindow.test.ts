@@ -1,6 +1,16 @@
 import { readdirSync, readFileSync } from "node:fs";
 import { describe, expect, it } from "vitest";
-import { clampScrollTop, computeWindow, ensureNonEmptyWindow } from "./virtualWindow";
+import {
+  buildOffsets,
+  clampScrollTop,
+  clampVariableScrollTop,
+  computeAnchorDelta,
+  computeVariableWindow,
+  computeWindow,
+  ensureNonEmptyVariableWindow,
+  ensureNonEmptyWindow,
+  findRowAtOffset,
+} from "./virtualWindow";
 
 describe("computeWindow", () => {
   it("returns an empty window for an empty list", () => {
@@ -281,5 +291,65 @@ describe("every fixed-row list windows through this owner", () => {
       ).toBe(true);
       expect(fixed && variable, `${name} mixes both windowing owners`).toBe(false);
     }
+  });
+});
+
+describe("variable-height windowing", () => {
+  it("builds monotonically non-decreasing prefix-sum offsets and clamps bad heights to 0", () => {
+    const offsets = buildOffsets([40, -10, Number.NaN, 120, Number.POSITIVE_INFINITY, 60]);
+    expect(Array.from(offsets)).toEqual([0, 40, 40, 40, 160, 160, 220]);
+    expect(Array.from(buildOffsets([]))).toEqual([0]);
+  });
+
+  it("binary-searches the first row whose bottom exceeds offset", () => {
+    const offsets = buildOffsets([20, 30, 50]); // [0, 20, 50, 100]
+    expect(findRowAtOffset(offsets, -5)).toBe(0);
+    expect(findRowAtOffset(offsets, 0)).toBe(0);
+    expect(findRowAtOffset(offsets, 19.9)).toBe(0);
+    expect(findRowAtOffset(offsets, 20)).toBe(1);
+    expect(findRowAtOffset(offsets, 49.9)).toBe(1);
+    expect(findRowAtOffset(offsets, 50)).toBe(2);
+    expect(findRowAtOffset(offsets, 99.9)).toBe(2);
+    expect(findRowAtOffset(offsets, 100)).toBe(3);
+    expect(findRowAtOffset(offsets, 500)).toBe(3);
+  });
+
+  it("computes variable-height windows with overscan and fail-closed guards", () => {
+    // 6 rows with heights [50, 100, 30, 200, 40, 80] -> offsets [0, 50, 150, 180, 380, 420, 500]
+    const offsets = buildOffsets([50, 100, 30, 200, 40, 80]);
+    expect(computeVariableWindow(offsets, 0, 150, 0)).toEqual({ start: 0, end: 2 });
+    expect(computeVariableWindow(offsets, 0, 151, 0)).toEqual({ start: 0, end: 3 });
+    expect(computeVariableWindow(offsets, 150, 100, 1)).toEqual({ start: 1, end: 5 });
+    expect(computeVariableWindow(offsets, 0, 0, 8)).toEqual({ start: 0, end: 6 });
+    expect(computeVariableWindow(offsets, Number.NaN, 200, 4)).toEqual({ start: 0, end: 0 });
+    expect(computeVariableWindow(buildOffsets([]), 0, 200, 4)).toEqual({ start: 0, end: 0 });
+  });
+
+  it("clamps variable scrollTop and guarantees a non-empty tail window", () => {
+    expect(clampVariableScrollTop(900, 500, 200)).toBe(300);
+    expect(clampVariableScrollTop(120, 500, 200)).toBe(120);
+    expect(clampVariableScrollTop(Number.NaN, 500, 200)).toBe(0);
+    expect(clampVariableScrollTop(100, 0, 200)).toBe(0);
+    expect(ensureNonEmptyVariableWindow({ start: 6, end: 6 }, 6, 500, 200)).toEqual({ start: 5, end: 6 });
+    expect(ensureNonEmptyVariableWindow({ start: 0, end: 3 }, 6, 500, 200)).toEqual({ start: 0, end: 3 });
+  });
+
+  it("computes scroll anchor delta only for rows above scrollTop", () => {
+    // Rows at offsets [0, 50, 150, 250, 400]
+    const prevOffsets = buildOffsets([50, 100, 100, 150]);
+    // Viewport starts at scrollTop = 160 (inside row 2: 150..250).
+    // Row 0 (top 0 < 160) grows +30, Row 2 (top 150 < 160) shrinks -10, Row 3 (top 250 >= 160) grows +80 (ignored).
+    const delta = computeAnchorDelta(
+      prevOffsets,
+      [
+        { index: 0, oldHeight: 50, newHeight: 80 },
+        { index: 2, oldHeight: 100, newHeight: 90 },
+        { index: 3, oldHeight: 150, newHeight: 230 },
+      ],
+      160
+    );
+    expect(delta).toBe(20);
+    expect(computeAnchorDelta(prevOffsets, [{ index: 0, oldHeight: 50, newHeight: 80 }], 0)).toBe(0);
+    expect(computeAnchorDelta(prevOffsets, [{ index: 0, oldHeight: 50, newHeight: 80 }], Number.NaN)).toBe(0);
   });
 });
