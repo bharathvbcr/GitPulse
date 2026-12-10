@@ -11,12 +11,18 @@ name = "waylode_protocol"
 path = "src/lib.rs"
 crate-type = ["rlib", "staticlib", "cdylib"]
 
+[features]
+default = []
+# Enables compiling the JNI exports on non-Android hosts for CI/symbol verification.
+jni-bridge = ["dep:jni"]
+
 [dependencies]
 base64 = "0.23"
 chacha20poly1305 = { version = "0.11", default-features = false, features = ["alloc", "zeroize"] }
 ed25519-dalek = { version = "3", default-features = false, features = ["fast", "zeroize"] }
 getrandom = "0.4"
 hkdf = "0.13"
+jni = { version = "0.21", optional = true }
 p256 = { version = "0.14", default-features = false, features = ["ecdsa", "pkcs8", "std"] }
 serde = { version = "1", features = ["derive"] }
 # `float_roundtrip`: the default parser can round a literal one ulp off, so a float the
@@ -27,3 +33,6 @@ snow = { version = "0.10", default-features = false, features = ["default-resolv
 thiserror = "2"
 x25519-dalek = { version = "3", default-features = false, features = ["zeroize"] }
 zeroize = { version = "1", features = ["derive"] }
+
+[target.'cfg(target_os = "android")'.dependencies]
+jni = "0.21"

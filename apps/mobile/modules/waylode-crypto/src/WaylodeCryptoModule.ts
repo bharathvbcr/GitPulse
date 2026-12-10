@@ -46,6 +46,8 @@ export function __setWaylodeCryptoBindingForTests(
   injectedBindingForTests = binding;
 }
 
+const BASE64_32_BYTE_RE = /^[A-Za-z0-9+/]{42}[AEIMQUYcgkosw048]=$/;
+
 /**
  * Hardened TypeScript facade over the native `WaylodeCrypto` Expo Module (Opus M1–M4).
  *
@@ -59,6 +61,27 @@ export const WaylodeCrypto = {
     const result = await resolveNativeBinding().ensureDeviceKeys();
     assertNoRawKeyMaterial(result, "ensureDeviceKeys");
     return result;
+  },
+
+  async pinAccountIdentityKey(identityPubEd25519B64: string): Promise<void> {
+    if (!BASE64_32_BYTE_RE.test(identityPubEd25519B64)) {
+      throw new Error(
+        "pinAccountIdentityKey requires canonical base64 of a 32-byte Ed25519 public key.",
+      );
+    }
+    return resolveNativeBinding().pinAccountIdentityKey(identityPubEd25519B64);
+  },
+
+  async pinHostEd25519PubKey(hostId: string, hostEd25519PubB64: string): Promise<void> {
+    if (!hostId || hostId.trim().length === 0) {
+      throw new Error("pinHostEd25519PubKey requires a non-empty hostId.");
+    }
+    if (!BASE64_32_BYTE_RE.test(hostEd25519PubB64)) {
+      throw new Error(
+        "pinHostEd25519PubKey requires canonical base64 of a 32-byte Ed25519 public key.",
+      );
+    }
+    return resolveNativeBinding().pinHostEd25519PubKey(hostId, hostEd25519PubB64);
   },
 
   async hashCanonical(toolName: string, toolInputJson: string, cwd: string): Promise<string> {

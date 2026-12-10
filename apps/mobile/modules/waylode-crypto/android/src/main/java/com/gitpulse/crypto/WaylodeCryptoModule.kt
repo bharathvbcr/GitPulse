@@ -46,6 +46,23 @@ class WaylodeCryptoModule : Module() {
             ensureOrCreateDeviceKeys()
         }
 
+        AsyncFunction("pinAccountIdentityKey") { identityPubEd25519B64: String ->
+            val pubBytes = Base64.decode(identityPubEd25519B64, Base64.DEFAULT)
+            require(pubBytes.size == 32) {
+                "account_identity_pub_ed25519 must be valid base64 of exactly 32 bytes"
+            }
+            WaylodeRustBridge.pinAccountIdentityKey(reactContext, pubBytes)
+        }
+
+        AsyncFunction("pinHostEd25519PubKey") { hostId: String, hostEd25519PubB64: String ->
+            require(hostId.isNotBlank()) { "host_id must be non-empty" }
+            val pubBytes = Base64.decode(hostEd25519PubB64, Base64.DEFAULT)
+            require(pubBytes.size == 32) {
+                "host_ed25519_pub must be valid base64 of exactly 32 bytes"
+            }
+            WaylodeRustBridge.pinHostEd25519PubKey(reactContext, hostId, pubBytes)
+        }
+
         AsyncFunction("hashCanonical") { toolName: String, toolInputJson: String, cwd: String ->
             WaylodeRustBridge.nativeHashCanonical(toolName, toolInputJson, cwd)
         }

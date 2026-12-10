@@ -164,6 +164,8 @@ export interface BiometricStepUpResult {
 
 export interface NativeWaylodeCryptoBinding {
   ensureDeviceKeys(): Promise<DevicePublicKeys>;
+  pinAccountIdentityKey(identityPubEd25519B64: string): Promise<void>;
+  pinHostEd25519PubKey(hostId: string, hostEd25519PubB64: string): Promise<void>;
   hashCanonical(toolName: string, toolInputJson: string, cwd: string): Promise<string>;
   renderCanonicalToolInput(toolName: string, toolInputJson: string, cwd: string): Promise<string>;
   signRelayRequest(

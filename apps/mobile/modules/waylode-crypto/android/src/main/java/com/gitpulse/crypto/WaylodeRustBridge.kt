@@ -33,11 +33,7 @@ object WaylodeRustBridge {
     private val tunnelHandles = ConcurrentHashMap<String, Long>()
 
     init {
-        try {
-            System.loadLibrary("waylode_protocol")
-        } catch (_: UnsatisfiedLinkError) {
-            // Native .so is built via `cargo ndk` during Android prebuild/CI.
-        }
+        System.loadLibrary("waylode_protocol")
     }
 
     external fun nativeHashCanonical(toolName: String, toolInputJson: String, cwd: String): String
@@ -195,9 +191,30 @@ object WaylodeRustBridge {
         }
     }
 
+    fun pinAccountIdentityKey(context: Context, identityPubEd25519: ByteArray) {
+        require(identityPubEd25519.size == 32) {
+            "account_identity_pub_ed25519 must be exactly 32 bytes"
+        }
+        wrapIdentitySecret(context, "account_identity_pub_ed25519_v1", identityPubEd25519)
+    }
+
     fun loadPinnedAccountIdentityPub(context: Context): ByteArray {
         return unwrapIdentitySecret(context, "account_identity_pub_ed25519_v1")
             ?: throw IllegalStateException("Pinned account IdentityKey pubkey missing")
+    }
+
+    fun pinHostEd25519PubKey(context: Context, hostId: String, hostEd25519Pub: ByteArray) {
+        require(hostId.isNotBlank()) { "host_id must be non-empty" }
+        require(hostEd25519Pub.size == 32) {
+            "host_ed25519_pub must be exactly 32 bytes"
+        }
+        wrapIdentitySecret(context, "host_${hostId}_ed25519_pub_v1", hostEd25519Pub)
+    }
+
+    fun loadPinnedHostEd25519Pub(context: Context, hostId: String): ByteArray {
+        require(hostId.isNotBlank()) { "host_id must be non-empty" }
+        return unwrapIdentitySecret(context, "host_${hostId}_ed25519_pub_v1")
+            ?: throw IllegalStateException("Pinned host Ed25519 pubkey missing for $hostId")
     }
 
     fun tunnelEncrypt(sessionId: String, plaintext: ByteArray): String {

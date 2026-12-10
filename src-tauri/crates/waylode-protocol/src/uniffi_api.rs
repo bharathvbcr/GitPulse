@@ -326,6 +326,18 @@ pub fn tunnel_decrypt(session: &mut TunnelSession, ciphertext: &[u8]) -> Result<
     Ok(plain.to_vec())
 }
 
+/// Derives the 32-byte Ed25519 public key from a 32-byte Ed25519 private seed.
+pub fn derive_ed25519_public(ed25519_seed: &[u8]) -> Result<Vec<u8>> {
+    let seed = zeroize::Zeroizing::new(slice_to_array32(ed25519_seed, "ed25519_seed")?);
+    Ok(crypto::ed25519_public_from_secret(&seed).to_vec())
+}
+
+/// Derives the 32-byte X25519 public key from a 32-byte X25519 private scalar/seed.
+pub fn derive_x25519_public(x25519_secret: &[u8]) -> Result<Vec<u8>> {
+    let secret = zeroize::Zeroizing::new(slice_to_array32(x25519_secret, "x25519_secret")?);
+    Ok(crypto::x25519_public_from_secret(&secret).to_vec())
+}
+
 fn slice_to_array32(slice: &[u8], field: &str) -> Result<[u8; 32]> {
     slice
         .try_into()

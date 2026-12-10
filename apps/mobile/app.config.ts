@@ -1,3 +1,5 @@
+import fs from "node:fs";
+import path from "node:path";
 import type { ConfigContext, ExpoConfig } from "expo/config";
 
 export const WAYLODE_IOS_APP_GROUP = "group.com.gitpulse.mobile";
@@ -10,7 +12,7 @@ export interface WaylodeUpdatesConfig {
   url: string;
   enabled: boolean;
   fallbackToCacheTimeout: number;
-  codeSigningCertificate: string;
+  codeSigningCertificate?: string;
   codeSigningMetadata: {
     keyid: string;
     alg: "rsa-v1_5-sha256";
@@ -22,12 +24,76 @@ export interface WaylodeMobileConfig extends ExpoConfig {
   updates: WaylodeUpdatesConfig;
 }
 
+export interface ValidateMobileAppConfigOptions {
+  /** Base directory used to resolve relative `codeSigningCertificate` paths. */
+  projectRoot?: string;
+  /** When true (default for release builds), fail closed if `codeSigningCertificate` does not exist on disk. */
+  requireCertOnDisk?: boolean;
+  /** Explicit local development mode where OTA updates are disabled. Forbidden in release builds. */
+  localDevUpdatesDisabled?: boolean;
+}
+
+export function isReleaseBuildEnv(env: NodeJS.ProcessEnv = process.env): boolean {
+  const profile = (env.EAS_BUILD_PROFILE ?? "").toLowerCase();
+  const appEnv = (env.APP_ENV ?? "").toLowerCase();
+  return (
+    profile === "production" ||
+    profile === "release" ||
+    appEnv === "production" ||
+    env.WAYLODE_REQUIRE_OTA_CERT === "1" ||
+    (env.EAS_BUILD === "true" && profile !== "development")
+  );
+}
+
+export function isLocalDevUpdatesDisabledEnv(env: NodeJS.ProcessEnv = process.env): boolean {
+  return env.WAYLODE_LOCAL_DEV_UPDATES_DISABLED === "1";
+}
+
+export function resolveCodeSigningCertPath(
+  certPath: string,
+  projectRoot: string = __dirname,
+): string {
+  return path.isAbsolute(certPath) ? certPath : path.resolve(projectRoot, certPath);
+}
+
 export function buildMobileAppConfig(context: Partial<ConfigContext> = {}): WaylodeMobileConfig {
   const base = context.config ?? {};
+  const projectRoot = context.projectRoot ?? __dirname;
+  const releaseBuild = isReleaseBuildEnv();
+  const localDevDisabled = isLocalDevUpdatesDisabledEnv();
+
+  if (releaseBuild && localDevDisabled) {
+    throw new Error(
+      "SECURITY VIOLATION (Opus M3): WAYLODE_LOCAL_DEV_UPDATES_DISABLED=1 is forbidden for release builds.",
+    );
+  }
+
   const updatesUrl =
-    envCompat("WAYLODE_UPDATES_URL", "GITPULSE_UPDATES_URL") ?? "https://u.expo.dev/00000000-0000-0000-0000-000000000000";
+    envCompat("WAYLODE_UPDATES_URL", "GITPULSE_UPDATES_URL") ??
+    "https://u.expo.dev/00000000-0000-0000-0000-000000000000";
   const codeSigningCert =
-    envCompat("WAYLODE_CODE_SIGNING_CERT", "GITPULSE_CODE_SIGNING_CERT") ?? WAYLODE_CODE_SIGNING_CERT_PATH;
+    envCompat("WAYLODE_CODE_SIGNING_CERT", "GITPULSE_CODE_SIGNING_CERT") ??
+    WAYLODE_CODE_SIGNING_CERT_PATH;
+
+  const codeSigningMetadata = {
+    keyid: envCompat("WAYLODE_CODE_SIGNING_KEYID", "GITPULSE_CODE_SIGNING_KEYID") ?? "main",
+    alg: "rsa-v1_5-sha256" as const,
+  };
+
+  const updates: WaylodeUpdatesConfig = localDevDisabled
+    ? {
+        url: updatesUrl,
+        enabled: false,
+        fallbackToCacheTimeout: 0,
+        codeSigningMetadata,
+      }
+    : {
+        url: updatesUrl,
+        enabled: true,
+        fallbackToCacheTimeout: 0,
+        codeSigningCertificate: codeSigningCert,
+        codeSigningMetadata,
+      };
 
   const config: WaylodeMobileConfig = {
     ...base,
@@ -46,18 +112,9 @@ export function buildMobileAppConfig(context: Partial<ConfigContext> = {}): Wayl
     runtimeVersion: {
       policy: "appVersion",
     },
-    // Opus M3: Mandatory offline-key code-signed OTA updates.
-    // Security-critical approval sheet & P-256 hardware signing remain strictly native/Rust.
-    updates: {
-      url: updatesUrl,
-      enabled: true,
-      fallbackToCacheTimeout: 0,
-      codeSigningCertificate: codeSigningCert,
-      codeSigningMetadata: {
-        keyid: envCompat("WAYLODE_CODE_SIGNING_KEYID", "GITPULSE_CODE_SIGNING_KEYID") ?? "main",
-        alg: "rsa-v1_5-sha256",
-      },
-    },
+    // Opus M3: Mandatory offline-key code-signed OTA updates for release builds;
+    // explicit local dev opt-out (WAYLODE_LOCAL_DEV_UPDATES_DISABLED=1) disables OTA updates locally.
+    updates,
     ios: {
       supportsTablet: true,
       bundleIdentifier: WAYLODE_BUNDLE_ID,
@@ -67,6 +124,7 @@ export function buildMobileAppConfig(context: Partial<ConfigContext> = {}): Wayl
         "keychain-access-groups": [`$(AppIdentifierPrefix)${WAYLODE_IOS_APP_GROUP}`],
       },
       infoPlist: {
+        AppIdentifierPrefix: "$(AppIdentifierPrefix)",
         NSFaceIDUsageDescription:
           "Waylode uses Face ID to authorize hardware-signed P-256 tool approval decisions and step-up terminal input.",
         NSCameraUsageDescription:
@@ -123,44 +181,72 @@ export function buildMobileAppConfig(context: Partial<ConfigContext> = {}): Wayl
     },
     extra: {
       appGroup: WAYLODE_IOS_APP_GROUP,
-      otaSecurityScope: "non-security-ui-only",
+      otaSecurityScope: localDevDisabled ? "local-dev-ota-disabled" : "non-security-ui-only",
     },
   };
 
-  validateMobileAppConfig(config);
+  validateMobileAppConfig(config, {
+    projectRoot,
+    requireCertOnDisk: releaseBuild,
+    localDevUpdatesDisabled: localDevDisabled,
+  });
   return config;
 }
 
 /**
  * Fails closed if mandatory Opus M3/M5 security invariants are missing from app.config.ts.
  */
-export function validateMobileAppConfig(config: Partial<WaylodeMobileConfig>): void {
+export function validateMobileAppConfig(
+  config: Partial<WaylodeMobileConfig>,
+  options: ValidateMobileAppConfigOptions = {},
+): void {
   if (config.newArchEnabled !== true) {
-    throw new Error("SECURITY VIOLATION: React Native New Architecture (newArchEnabled: true) is mandatory.");
+    throw new Error(
+      "SECURITY VIOLATION: React Native New Architecture (newArchEnabled: true) is mandatory.",
+    );
   }
 
   const updates = config.updates;
-  if (!updates?.codeSigningCertificate || updates.codeSigningCertificate.trim().length === 0) {
-    throw new Error(
-      "SECURITY VIOLATION (Opus M3): expo-updates codeSigningCertificate is mandatory.",
-    );
-  }
+  const allowDisabledOtaForLocalDev =
+    options.localDevUpdatesDisabled === true &&
+    options.requireCertOnDisk !== true &&
+    updates?.enabled === false;
 
-  const certLower = updates.codeSigningCertificate.toLowerCase();
-  if (certLower.includes("private") || certLower.endsWith(".key")) {
-    throw new Error(
-      "SECURITY VIOLATION (Opus M3): Private signing keys MUST NEVER be referenced in app.config.ts.",
-    );
-  }
+  if (!allowDisabledOtaForLocalDev) {
+    if (!updates?.codeSigningCertificate || updates.codeSigningCertificate.trim().length === 0) {
+      throw new Error(
+        "SECURITY VIOLATION (Opus M3): expo-updates codeSigningCertificate is mandatory.",
+      );
+    }
 
-  if (
-    !updates.codeSigningMetadata ||
-    !updates.codeSigningMetadata.keyid ||
-    updates.codeSigningMetadata.alg !== "rsa-v1_5-sha256"
-  ) {
-    throw new Error(
-      "SECURITY VIOLATION (Opus M3): expo-updates codeSigningMetadata must specify keyid and alg 'rsa-v1_5-sha256'.",
-    );
+    const certLower = updates.codeSigningCertificate.toLowerCase();
+    if (certLower.includes("private") || certLower.endsWith(".key")) {
+      throw new Error(
+        "SECURITY VIOLATION (Opus M3): Private signing keys MUST NEVER be referenced in app.config.ts.",
+      );
+    }
+
+    if (
+      !updates.codeSigningMetadata ||
+      !updates.codeSigningMetadata.keyid ||
+      updates.codeSigningMetadata.alg !== "rsa-v1_5-sha256"
+    ) {
+      throw new Error(
+        "SECURITY VIOLATION (Opus M3): expo-updates codeSigningMetadata must specify keyid and alg 'rsa-v1_5-sha256'.",
+      );
+    }
+
+    if (options.requireCertOnDisk) {
+      const resolvedPath = resolveCodeSigningCertPath(
+        updates.codeSigningCertificate,
+        options.projectRoot ?? __dirname,
+      );
+      if (!fs.existsSync(resolvedPath)) {
+        throw new Error(
+          `SECURITY VIOLATION (Opus M3): OTA codeSigningCertificate does not exist on disk at "${resolvedPath}". Generate it offline per certificates/README.md or set WAYLODE_LOCAL_DEV_UPDATES_DISABLED=1 for local dev builds.`,
+        );
+      }
+    }
   }
 
   const iosGroups = (
