@@ -30,16 +30,16 @@ import { browserAdaptiveHost, createAdaptiveTimer, type AdaptiveHost } from "../
 import { readHiddenDocument } from "../../runtime/foreground";
 import type { HostLoadPulse } from "../../stores/hostLoadStore";
 import { BACKDROP_MOTION, builtinBackdropUrl, isBuiltinBackdrop, motionTextureUrl, type BackdropId, type MotionKind } from "./backdrops";
+import {
+  BUSY_LOAD,
+  PULSE_EXPIRY_MS,
+  QUIET_LOAD,
+  QUIET_PULSES,
+  evaluateHostHeadroom,
+} from "./hostHeadroom";
 import type { WallpaperState } from "./wallpaperStore";
 
-/** Load per logical core at or under which the host counts as quiet. */
-export const QUIET_LOAD = 0.5;
-/** Load per logical core above which movement stops at once. */
-export const BUSY_LOAD = 0.75;
-/** Consecutive quiet pulses (about 2 s apart) before movement starts. */
-export const QUIET_PULSES = 3;
-/** A pulse older than this is no reading at all (five missed sampler ticks). */
-export const PULSE_EXPIRY_MS = 10_000;
+export { BUSY_LOAD, PULSE_EXPIRY_MS, QUIET_LOAD, QUIET_PULSES };
 /** How often the controller re-checks for expired readings while movement is wanted. */
 export const EXPIRY_CHECK_MS = 2_500;
 /** The longest the re-check may stretch under event-loop load. */
@@ -110,25 +110,17 @@ type RoomReason = Extract<MotionReason, "unknown" | "sensing-off" | "battery" | 
 
 /** The host half of the decision, with its hysteresis. Pure. */
 function hostRoom(prev: MotionState, input: MotionInputs): { room: boolean; reason: RoomReason; quiet: number; load: number | null } {
-  const pulse = input.pulse;
-  const load = pulse?.load_per_core ?? null;
-  const stop = (reason: RoomReason) => ({ room: false, reason, quiet: 0, load });
-  if (pulse === null || input.pulseAgeMs === null || input.pulseAgeMs > PULSE_EXPIRY_MS) return stop("unknown");
-  // Switched off by the reader: a different fix from a reading that failed.
-  if (!pulse.enabled) return stop("sensing-off");
-  if (pulse.state !== "fresh" && pulse.state !== "stale_recent") return stop("unknown");
-  if (pulse.power == null) return stop("unknown");
-  if (pulse.power !== "ac") return stop("battery");
-  if (pulse.thermal == null) return stop("unknown");
-  if (pulse.thermal === "serious" || pulse.thermal === "critical") return stop("thermal");
-  if (pulse.pressure === "unavailable") return stop("unknown");
-  if (pulse.pressure !== "normal" || pulse.compressor_thrash) return stop("pressure");
-  if (load === null) return stop("unknown");
-  if (load > BUSY_LOAD) return stop("busy");
-  if (prev.room) return { room: true, reason: "playing", quiet: 0, load };
-  if (load > QUIET_LOAD) return stop("busy");
-  const quiet = input.pulseSeq !== prev.seq ? prev.quiet + 1 : prev.quiet;
-  return quiet >= QUIET_PULSES ? { room: true, reason: "playing", quiet: 0, load } : { room: false, reason: "settling", quiet, load };
+  const evaluated = evaluateHostHeadroom(prev, {
+    pulse: input.pulse,
+    pulseAgeMs: input.pulseAgeMs,
+    pulseSeq: input.pulseSeq,
+  });
+  return {
+    room: evaluated.room,
+    reason: evaluated.reason === "ok" ? "playing" : evaluated.reason,
+    quiet: evaluated.quiet,
+    load: evaluated.load,
+  };
 }
 
 /**
