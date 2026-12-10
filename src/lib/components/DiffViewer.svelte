@@ -283,8 +283,12 @@
     PictureInPicture2,
     Send,
     Trash2,
+    Undo2,
     WrapText,
   } from "@lucide/svelte";
+  import { askConfirm } from "../stores/modalStore";
+  import { discardFileConfirmOptions, discardPatchConfirmOptions } from "../files/discardConfirm";
+  import { isUntrackedStatusCode } from "../files/fileStatus";
   import { openPopoutWindow } from "../windowing/popout";
   import LazyMount from "./LazyMount.svelte";
   import FindField from "./FindField.svelte";
@@ -681,6 +685,13 @@
       ? "Turn off Ignore whitespace to stage — this view hides whitespace-only changes"
       : truncatedSource
         ? "Partial data — the diff is truncated, so staging would silently stage less than this hunk shows"
+        : undefined,
+  );
+  let discardBlockedReason = $derived(
+    whitespaceView
+      ? "Turn off Ignore whitespace to discard — this view hides whitespace-only changes"
+      : truncatedSource
+        ? "Partial data — the diff is truncated, so discarding would silently revert less than this hunk shows"
         : undefined,
   );
   let baseLines = $derived(cutByRenderer ? allLines.slice(0, MAX_RENDER_LINES) : allLines);
@@ -1097,11 +1108,22 @@
 
   // --- selection and staging ----------------------------------------------
 
+  let selectedFileStatus = $derived(
+    $repoStore.statuses.find((s) => s.path === $repoStore.selectedFilePath) ?? null,
+  );
   let isWorkingTreeFile = $derived(
-    $repoStore.selectedCommitId === null &&
-      $repoStore.statuses.some((s) => s.path === $repoStore.selectedFilePath)
+    $repoStore.selectedCommitId === null && selectedFileStatus !== null,
   );
   let isStaged = $derived($repoStore.selectedIsStaged);
+  let isUntrackedFile = $derived(
+    selectedFileStatus ? isUntrackedStatusCode(selectedFileStatus.status_code) : false,
+  );
+  let isBinaryDiff = $derived(
+    singleSection?.binary === true || showingImage || lines.some((l) => l.type === "binary"),
+  );
+  let canPartialDiscard = $derived(
+    isWorkingTreeFile && !isStaged && !isUntrackedFile && !isBinaryDiff,
+  );
 
   const viewedScopeKey = $derived(
     `${$currentRepoPath ?? ""}\u0000${currentCommitId ?? ""}\u0000${compareBase ?? ""}\u0000${isStaged ? "1" : "0"}`,
@@ -2045,12 +2067,36 @@
     reportFailure(outcome, isStaged ? "Couldn't unstage the file" : "Couldn't stage the file");
   }
 
+  async function discardFile(path: string) {
+    const target = repoStore.captureTarget();
+    const confirmed = await askConfirm(discardFileConfirmOptions(path, $currentRepoPath));
+    if (!confirmed) return;
+    const outcome = await repoStore.discardChanges(path, target);
+    reportFailure(outcome, "Couldn't discard the changes");
+  }
+
   async function stageHunk(hunkIndex: number) {
     if (stagingBlocked || !$repoStore.selectedFilePath) return;
     const patch = buildFilePatchForHunk(lines, $repoStore.selectedFilePath, hunkIndex);
     if (!patch) return;
     const outcome = await repoStore.stageSelectivePatch(patch, !isStaged);
     if (!outcome.ok) return;
+    selectedLines = new Set();
+  }
+
+  async function discardHunk(hunkIndex: number) {
+    const path = $repoStore.selectedFilePath;
+    if (!canPartialDiscard || stagingBlocked || !path) return;
+    const patch = buildFilePatchForHunk(lines, path, hunkIndex);
+    if (!patch) return;
+    const target = repoStore.captureTarget();
+    const confirmed = await askConfirm(discardPatchConfirmOptions(path, $currentRepoPath, "this hunk"));
+    if (!confirmed) return;
+    const outcome = await repoStore.discardSelectivePatch(patch, target);
+    if (!reportFailure(outcome, "Couldn't discard the hunk")) {
+      void repoStore.refresh(undefined, "worktree");
+      return;
+    }
     selectedLines = new Set();
   }
 
@@ -2084,6 +2130,29 @@
     if (!patch) return;
     const outcome = await repoStore.stageSelectivePatch(patch, isStaging);
     if (!outcome.ok) return;
+    selectedLines = new Set();
+  }
+
+  async function discardSelected() {
+    const path = $repoStore.selectedFilePath;
+    if (!canPartialDiscard || stagingBlocked || !path || selectedLines.size === 0) return;
+    const patch = buildFilePatchFromLines(lines, path, selectedLines);
+    if (!patch) return;
+    const count = selectedLines.size;
+    const target = repoStore.captureTarget();
+    const confirmed = await askConfirm(
+      discardPatchConfirmOptions(
+        path,
+        $currentRepoPath,
+        `${count} selected ${count === 1 ? "line" : "lines"}`,
+      ),
+    );
+    if (!confirmed) return;
+    const outcome = await repoStore.discardSelectivePatch(patch, target);
+    if (!reportFailure(outcome, "Couldn't discard the selected lines")) {
+      void repoStore.refresh(undefined, "worktree");
+      return;
+    }
     selectedLines = new Set();
   }
 
@@ -2485,6 +2554,20 @@
       {/if}
 
       {#if isWorkingTreeFile}
+        {#if !isStaged && $repoStore.selectedFilePath}
+          <button
+            type="button"
+            onclick={() => $repoStore.selectedFilePath && void discardFile($repoStore.selectedFilePath)}
+            class="gp-btn text-danger"
+            data-variant="ghost"
+            data-size="sm"
+            data-testid="diff-discard-file-btn"
+            title="Discard all uncommitted working-tree changes to this file"
+          >
+            <Undo2 size={13} />
+            <span>Discard file</span>
+          </button>
+        {/if}
         <button
           onclick={() => void toggleSelectedFileStaged()}
           class="gp-btn"
@@ -2882,6 +2965,7 @@
         bind:collapseViewed
         commentCounts={reviewCommentsByFile}
         onOpen={openRailEntry}
+        onDiscard={(entry) => void discardFile(entry.path)}
         onCollapse={() => (railOpen = false)}
         width={railWidth}
         onResize={(next) => (railWidth = next)}
@@ -3238,6 +3322,21 @@
               <span>Unstage selected ({selectedLines.size})</span>
             </button>
           {:else}
+            {#if canPartialDiscard}
+              <button
+                type="button"
+                onclick={() => void discardSelected()}
+                class="gp-btn text-danger"
+                data-variant="ghost"
+                data-size="sm"
+                data-testid="diff-discard-selected-btn"
+                disabled={stagingBlocked}
+                title={discardBlockedReason ?? "Discard selected lines from the working tree"}
+              >
+                <Undo2 size={12} />
+                <span>Discard selected ({selectedLines.size})</span>
+              </button>
+            {/if}
             <button onclick={() => stageSelected(true)} class="gp-btn" data-variant="primary" data-size="sm" disabled={stagingBlocked} title={stagingBlockedReason}>
               <Check size={12} />
               <span>Stage selected ({selectedLines.size})</span>
@@ -3410,15 +3509,31 @@
           {/if}
         {/if}
         {#if isWorkingTreeFile}
-          <button
-            onclick={() => stageHunk(index)}
-            disabled={stagingBlocked}
-            title={stagingBlockedReason}
-            class="gp-btn ml-auto shrink-0 px-2! font-sans text-micro" data-size="sm"
-            data-variant="ghost"
-          >
-            {isStaged ? "Unstage hunk" : "Stage hunk"}
-          </button>
+          <span class="ml-auto flex shrink-0 items-center gap-1">
+            {#if canPartialDiscard}
+              <button
+                type="button"
+                onclick={() => void discardHunk(index)}
+                disabled={stagingBlocked}
+                title={discardBlockedReason ?? "Discard this hunk from the working tree"}
+                data-testid="diff-discard-hunk-btn"
+                class="gp-btn shrink-0 px-2! font-sans text-micro text-danger"
+                data-size="sm"
+                data-variant="ghost"
+              >
+                Discard hunk
+              </button>
+            {/if}
+            <button
+              onclick={() => stageHunk(index)}
+              disabled={stagingBlocked}
+              title={stagingBlockedReason}
+              class="gp-btn shrink-0 px-2! font-sans text-micro" data-size="sm"
+              data-variant="ghost"
+            >
+              {isStaged ? "Unstage hunk" : "Stage hunk"}
+            </button>
+          </span>
         {/if}
       </span>
     {:else if line.type === "meta" && line.content.startsWith("diff --git ")}
@@ -3621,15 +3736,31 @@
           {/if}
         {/if}
         {#if isWorkingTreeFile}
-          <button
-            onclick={() => stageHunk(row.index)}
-            disabled={stagingBlocked}
-            title={stagingBlockedReason}
-            class="gp-btn ml-auto shrink-0 px-2! font-sans text-micro" data-size="sm"
-            data-variant="ghost"
-          >
-            {isStaged ? "Unstage hunk" : "Stage hunk"}
-          </button>
+          <span class="ml-auto flex shrink-0 items-center gap-1">
+            {#if canPartialDiscard}
+              <button
+                type="button"
+                onclick={() => void discardHunk(row.index)}
+                disabled={stagingBlocked}
+                title={discardBlockedReason ?? "Discard this hunk from the working tree"}
+                data-testid="diff-discard-hunk-btn"
+                class="gp-btn shrink-0 px-2! font-sans text-micro text-danger"
+                data-size="sm"
+                data-variant="ghost"
+              >
+                Discard hunk
+              </button>
+            {/if}
+            <button
+              onclick={() => stageHunk(row.index)}
+              disabled={stagingBlocked}
+              title={stagingBlockedReason}
+              class="gp-btn shrink-0 px-2! font-sans text-micro" data-size="sm"
+              data-variant="ghost"
+            >
+              {isStaged ? "Unstage hunk" : "Stage hunk"}
+            </button>
+          </span>
         {/if}
       {:else if row.line.type === "binary"}
         <span class="shrink-0 rounded-sm bg-warn/20 px-1 font-sans text-micro">Binary</span>

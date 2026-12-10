@@ -334,6 +334,10 @@ fn every_judged_writer_runs_the_line_its_command_judged() {
     let (result, seen) = fx.observe(cmd_unstage_selective_patch(repo.clone(), one_line_patch()));
     result.expect("unstage a selected line");
     seen.assert_run_as_judged("unstage selective patch", 1);
+
+    let (result, seen) = fx.observe(cmd_discard_selective_patch(repo.clone(), one_line_patch()));
+    result.expect("discard a selected line");
+    seen.assert_run_as_judged("discard selective patch", 1);
 }
 
 /// A gate that says Blocked stops each command family before anything runs.
@@ -411,6 +415,13 @@ fn a_blocked_selective_patch_starts_no_mutating_child() {
     ));
     assert_blocked(result);
     seen.assert_nothing_mutated("unstage selective patch");
+
+    let (result, seen) = fx.observe(cmd_discard_selective_patch(
+        fx.repo.clone(),
+        one_line_patch(),
+    ));
+    assert_blocked(result);
+    seen.assert_nothing_mutated("discard selective patch");
 
     assert!(
         git_out(fx.path(), &["diff", "--cached", "--name-only"])
