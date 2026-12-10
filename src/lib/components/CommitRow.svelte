@@ -1,5 +1,6 @@
 <script lang="ts">
-  import type { VisualCommitRow } from "../canvas/GraphRenderer";
+  import { GRAPH_DENSITY_CONFIGS, type VisualCommitRow } from "../canvas/GraphRenderer";
+  import type { Density } from "../ui/appearance/density";
   import { getBranchColor } from "../canvas/Palette";
   import {
     formatTimestamp,
@@ -31,7 +32,12 @@
   import { repoStore } from "../stores/repoStore";
   import { filterStore } from "../stores/filterStore";
   import { formatFilterToken } from "../filter/queryTokens";
-  import { createBranchAt, resetToCommit } from "../branches/commitActions";
+  import {
+    cherryPickCommit,
+    createBranchAt,
+    resetToCommit,
+    revertCommit,
+  } from "../branches/commitActions";
   import { openBisect } from "../bisect/bisectStore";
   import { shortRefLabel } from "../graph/refScope";
   import { portal } from "../dom/portal";
@@ -47,7 +53,8 @@
   let {
     row,
     isSelected = false,
-    density = "spacious",
+    density = "comfortable",
+    rowHeight,
     timestampStyle = "relative",
     refs = [],
     onSelect,
@@ -58,7 +65,9 @@
   }: {
     row: VisualCommitRow;
     isSelected?: boolean;
-    density?: "spacious" | "compact";
+    density?: Density;
+    /** Explicit resolved pixel height from CommitTable so DOM and canvas rows stay in lockstep. */
+    rowHeight?: number;
     /**
      * Relative ("3d ago") or absolute ("2026-09-06"). A prop rather than a
      * store read: this component renders once per visible row, and it already
@@ -119,6 +128,10 @@
   });
 
   const isCompact = $derived(density === "compact");
+  const isSpacious = $derived(density === "spacious");
+  const resolvedRowHeight = $derived(
+    rowHeight ?? (GRAPH_DENSITY_CONFIGS[density] ?? GRAPH_DENSITY_CONFIGS.comfortable).rowHeight,
+  );
   const isAbsoluteTime = $derived(timestampStyle === "absolute");
 
   type ChipTone = "neutral" | "accent" | "ok" | "warn" | "danger" | "info" | "unknown";
@@ -187,6 +200,24 @@
     closeMenu();
     const outcome = await repoStore.checkoutDetached(row.id);
     reportFailure(outcome, "Couldn't check out the commit");
+  }
+
+  async function cherryPickHere(noCommit = false) {
+    closeMenu();
+    await cherryPickCommit(row.id, {
+      parentIds: row.parent_ids,
+      summary: row.summary,
+      noCommit,
+    });
+  }
+
+  async function revertHere(noCommit = false) {
+    closeMenu();
+    await revertCommit(row.id, {
+      parentIds: row.parent_ids,
+      summary: row.summary,
+      noCommit,
+    });
   }
 
   function filterByAuthor() {
@@ -268,7 +299,8 @@
   bind:this={rowEl}
   onkeydown={handleKeydown}
   oncontextmenu={handleContextMenu}
-  class="{isCompact ? 'h-[26px] px-2.5 gap-2 text-meta' : 'h-9 px-3 gap-3 text-xs'} flex items-center select-none transition-colors rounded-lg group {isSelected ? 'bg-accent/15 text-textPrimary font-medium ring-1 ring-inset ring-accent/35' : 'hover:bg-surfaceHover text-textPrimary'}"
+  style="height: {resolvedRowHeight}px"
+  class="{isCompact ? 'px-2.5 gap-2 text-meta' : isSpacious ? 'px-3.5 gap-3.5 text-xs' : 'px-3 gap-3 text-xs'} flex items-center select-none transition-colors rounded-lg group {isSelected ? 'bg-accent/15 text-textPrimary font-medium ring-1 ring-inset ring-accent/35' : 'hover:bg-surfaceHover text-textPrimary'}"
 >
   <!-- Short SHA with interactive Copy Button -->
   <button
@@ -514,7 +546,7 @@
     <button
       role="menuitem"
       class="gp-menu-item"
-      onclick={() => { closeMenu(); void repoStore.cherryPick([row.id]); }}
+      onclick={() => void cherryPickHere(false)}
     >
       <GitCommitHorizontal size={12} class="text-textMuted" />
       <span>Cherry-pick onto current branch</span>
@@ -522,10 +554,26 @@
     <button
       role="menuitem"
       class="gp-menu-item"
-      onclick={() => { closeMenu(); void repoStore.revertCommits([row.id]); }}
+      onclick={() => void cherryPickHere(true)}
+    >
+      <GitCommitHorizontal size={12} class="text-textMuted" />
+      <span>Cherry-pick without committing</span>
+    </button>
+    <button
+      role="menuitem"
+      class="gp-menu-item"
+      onclick={() => void revertHere(false)}
     >
       <Undo2 size={12} class="text-textMuted" />
       <span>Revert this commit</span>
+    </button>
+    <button
+      role="menuitem"
+      class="gp-menu-item"
+      onclick={() => void revertHere(true)}
+    >
+      <Undo2 size={12} class="text-textMuted" />
+      <span>Revert without committing</span>
     </button>
     <button
       role="menuitem"

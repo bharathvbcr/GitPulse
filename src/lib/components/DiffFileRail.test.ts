@@ -575,7 +575,7 @@ describe("DiffFileRail row height floor", () => {
     try {
       densityStore.setDensity("spacious");
       const spaciousBody = render(DiffFileRail, { props: props() }).body;
-      expect(spaciousBody).toContain("height: 26px");
+      expect(spaciousBody).toContain("height: 30px");
       expect(spaciousBody).not.toContain("height: 22px");
 
       densityStore.setDensity("compact");
@@ -585,5 +585,44 @@ describe("DiffFileRail row height floor", () => {
     } finally {
       densityStore.setDensity("comfortable");
     }
+  });
+});
+
+describe("DiffFileRail single-file discard", () => {
+  it("renders a Discard changes button only for unstaged worktree rows when onDiscard is provided", () => {
+    const worktreeRail = buildFileRail({
+      selectionKind: "file",
+      commitFiles: null,
+      commitFilesTruncated: false,
+      commitFilesTotal: 0,
+      statuses: [
+        { path: "src/staged.ts", status_code: "M ", is_staged: true, additions: 1, deletions: 0 },
+        { path: "src/unstaged.ts", status_code: " M", is_staged: false, additions: 2, deletions: 0 },
+      ],
+    });
+    const { body } = render(DiffFileRail, {
+      props: props({ rail: worktreeRail, onDiscard: () => {} }),
+    });
+    expect(body.match(/aria-label="Discard changes"/g)).toHaveLength(1);
+    expect(body).toContain('title="Discard changes"');
+  });
+
+  it("never renders Discard changes on commit or compare rails", () => {
+    const commitBody = render(DiffFileRail, {
+      props: props({ onDiscard: () => {} }),
+    }).body;
+    expect(commitBody).not.toContain('aria-label="Discard changes"');
+
+    const compareRail = buildFileRail({
+      selectionKind: "compare",
+      commitFiles: [{ path: "src/a.ts", status_code: "M", additions: 1, deletions: 1 }],
+      commitFilesTruncated: false,
+      commitFilesTotal: 0,
+      statuses: [],
+    });
+    const compareBody = render(DiffFileRail, {
+      props: props({ rail: compareRail, onDiscard: () => {} }),
+    }).body;
+    expect(compareBody).not.toContain('aria-label="Discard changes"');
   });
 });

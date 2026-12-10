@@ -124,7 +124,7 @@
       const { repoStore } = await import("../src/lib/stores/repoStore");
       const { densityStore } = await import("../src/lib/stores/densityStore");
       const { interfaceStore } = await import("../src/lib/stores/interfaceStore");
-      const { rowHeight } = await import("../src/lib/ui/density");
+      const { resolveRowHeight } = await import("../src/lib/ui/density");
       const { createChecks } = await import("./checks.ts");
       const { diagnostics } = await import("../src/lib/diagnostics/diagnostics");
       const Host = (await import("./BlameHost.svelte")).default;
@@ -309,10 +309,10 @@
           check("and comes back when the filter goes", () =>
             new Set(ticks().map(node => node.getAttribute("data-blame-tick"))).size > 1);
 
-          // --- row geometry, at both densities ------------------------------
-          for (const density of ["spacious", "compact"]) {
+          // --- row geometry, at all three densities -------------------------
+          for (const density of ["compact", "comfortable", "spacious"]) {
             densityStore.setDensity(density); await tick(); await wait();
-            const expected = rowHeight("blame", density);
+            const expected = resolveRowHeight("blame", density, 1);
             check(`a ${density} row is exactly ${expected}px tall`, () =>
               rows().every(row => Math.abs(row.getBoundingClientRect().height - expected) < 0.5));
             check(`and ${density} rows do not overlap each other`, () => {
@@ -320,7 +320,7 @@
               return tops.length >= 3 && tops.every((top, i) => i === 0 || Math.abs(top - tops[i - 1] - expected) < 0.5);
             });
           }
-          densityStore.setDensity("spacious"); await tick();
+          densityStore.setDensity("comfortable"); await tick();
 
           // --- one commit reads as one block --------------------------------
           check("a commit states its author once, at the head of its block", () =>

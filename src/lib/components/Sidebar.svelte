@@ -99,19 +99,22 @@
     FolderTree,
     GitBranch,
     GitGraph,
+    LoaderCircle,
     Minus,
     PanelLeftClose,
     PanelLeftOpen,
     Pin,
     PinOff,
     Plus,
-    RotateCcw,
     Search,
+    Undo2,
   } from "@lucide/svelte";
   import { askConfirm } from "../stores/modalStore";
   import { reportFailure } from "../stores/mutationOutcome";
   import ScrollCue from "./ScrollCue.svelte";
   import { interfaceStore } from "../stores/interfaceStore";
+  import { resolveRowHeight } from "../ui/density";
+  import { effectiveCssScale } from "../ui/uiScale";
   import { prefersReducedMotion } from "../motion/easing";
   import { onDestroy, tick, untrack } from "svelte";
   import { motionExitMs, motionMs } from "../motion/tokens";
@@ -120,6 +123,8 @@
   import { floatingPanelDismiss } from "../ui/panelDismiss";
   import { popover, popoverExit, restoreFocusTo, type PopoverOptions } from "../ui/popover";
   import { portal } from "../dom/portal";
+  import { focusAdjacentToMenuOpener } from "../ui/focusTrap";
+  import { confirmAndDiscardFile } from "../files/discardFile";
   import { springEasing } from "../ui/transitions";
 
   /* --- Mode, collapse and the slide ------------------------------------------ */
@@ -141,18 +146,6 @@
     reportFailure(outcome, "Couldn't force push");
   }
 
-  async function handleDiscardFile(filePath: string) {
-    const target = repoStore.captureTarget();
-    const confirmed = await askConfirm({
-      title: "Discard file changes",
-      message: `Permanently discard all unstaged changes in ${filePath}? Untracked files will be removed. This cannot be undone.`,
-      confirmLabel: "Discard file",
-      destructive: true,
-    });
-    if (!confirmed) return;
-    const outcome = await repoStore.discardChanges(filePath, target);
-    reportFailure(outcome, "Couldn't discard file changes");
-  }
   /**
    * What the docked column draws. It follows `collapsed` at once on an expand
    * (the column widens first, then the panel slides in) and a beat late on a
@@ -314,7 +307,9 @@
   // however many files changed. CHANGE_ROW_HEIGHT includes the 2px gap the rows
   // used to get from space-y-0.5; windowing positions rows by this number, so a
   // row must not wrap or grow past it.
-  const CHANGE_ROW_HEIGHT = 30;
+  const CHANGE_ROW_HEIGHT = $derived(
+    resolveRowHeight("sidebarChange", $interfaceStore.density, $effectiveCssScale),
+  );
   const MAX_LIST_ROWS = 14;
   const listHeight = (count: number) => Math.min(count, MAX_LIST_ROWS) * CHANGE_ROW_HEIGHT;
 
@@ -498,10 +493,23 @@
   // publish, so the file lists below are not rebuilt by a click elsewhere.
   const statusesStore = repoStore.statuses;
   const branchesStore = repoStore.branches;
+  const activeActionGroups = repoStore.activeActionGroups;
+  let isFetching = $derived($activeActionGroups.has("fetch"));
+  let isPulling = $derived($activeActionGroups.has("pull"));
+  let isPushing = $derived($activeActionGroups.has("push"));
+  let isStashing = $derived($activeActionGroups.has("stash"));
   let statuses = $derived($statusesStore);
   // One pass over the statuses for the counts and the change bar's segments.
   let statusSummary = $derived(summarizeStatuses(statuses));
   let dirtyCount = $derived(statusSummary.dirty);
+  let stashDisabled = $derived($repoStore.isLoading || isStashing || dirtyCount === 0);
+  let stashTitle = $derived(
+    isStashing
+      ? "Stashing changes…"
+      : dirtyCount === 0
+        ? "No local changes to stash"
+        : "Stash changes",
+  );
   let totalAdditions = $derived(statusSummary.additions);
   let totalDeletions = $derived(statusSummary.deletions);
   let conflictedCount = $derived(statusSummary.conflicted);
@@ -542,6 +550,84 @@
   }
   function unstageAll() {
     void repoStore.unstageAll();
+  }
+
+  let unstagedMenuPath = $state<string | null>(null);
+  let unstagedMenuAnchor = $state<{ x: number; y: number } | null>(null);
+  let unstagedMenuEl = $state<HTMLDivElement | null>(null);
+  let unstagedMenuOpener: HTMLElement | null = null;
+
+  function openUnstagedMenu(path: string, event: MouseEvent) {
+    event.preventDefault();
+    event.stopPropagation();
+    const active = document.activeElement;
+    const anchor = event.currentTarget instanceof HTMLElement ? event.currentTarget : null;
+    unstagedMenuOpener =
+      active instanceof HTMLElement && active !== document.body ? active : anchor;
+    unstagedMenuPath = path;
+    unstagedMenuAnchor = { x: event.clientX, y: event.clientY };
+  }
+
+  function closeUnstagedMenu(options?: { restoreFocus?: boolean }) {
+    const opener = unstagedMenuOpener;
+    unstagedMenuPath = null;
+    unstagedMenuAnchor = null;
+    unstagedMenuOpener = null;
+    if (options?.restoreFocus) restoreFocusTo(opener);
+  }
+
+  const unstagedMenuDismissal = $derived({
+    anchor: { kind: "point" as const, x: unstagedMenuAnchor?.x ?? 0, y: unstagedMenuAnchor?.y ?? 0 },
+    estimate: { width: 196, height: 112 },
+    revision: unstagedMenuPath ?? undefined,
+    dismiss: { inside: "[data-sidebar-unstaged-menu]", resize: true, escape: "none" as const },
+    onDismiss: () => closeUnstagedMenu(),
+  });
+
+  $effect(() => {
+    if (!unstagedMenuPath || !unstagedMenuEl) return;
+    const timer = window.setTimeout(() => {
+      unstagedMenuEl?.querySelector<HTMLElement>('[role="menuitem"]')?.focus();
+    }, 0);
+    return () => window.clearTimeout(timer);
+  });
+
+  function handleUnstagedMenuKeydown(event: KeyboardEvent) {
+    if (event.key === "Tab") {
+      event.preventDefault();
+      if (unstagedMenuEl) focusAdjacentToMenuOpener(unstagedMenuEl, unstagedMenuOpener, event.shiftKey);
+      closeUnstagedMenu();
+      return;
+    }
+    if (event.key === "Escape") {
+      event.preventDefault();
+      event.stopPropagation();
+      closeUnstagedMenu({ restoreFocus: true });
+      return;
+    }
+    const items = unstagedMenuEl
+      ? [...unstagedMenuEl.querySelectorAll<HTMLElement>('[role="menuitem"]')]
+      : [];
+    if (items.length === 0) return;
+    const current = items.findIndex((item) => item === document.activeElement);
+    let next: number | null = null;
+    if (event.key === "ArrowDown") next = (current + 1 + items.length) % items.length;
+    else if (event.key === "ArrowUp") next = (current - 1 + items.length) % items.length;
+    else if (event.key === "Home") next = 0;
+    else if (event.key === "End") next = items.length - 1;
+    if (next === null) return;
+    event.preventDefault();
+    items[next]?.focus();
+  }
+
+  function stageFromUnstagedMenu(path: string) {
+    closeUnstagedMenu();
+    void repoStore.stageFile(path);
+  }
+
+  function discardFromUnstagedMenu(path: string) {
+    closeUnstagedMenu();
+    void confirmAndDiscardFile(path);
   }
 
   function pathClass(conflicted: boolean): string {
@@ -765,35 +851,50 @@
             type="button"
             class="gp-btn min-w-0 flex-1 justify-center gap-1 px-1.5! hover:text-accent disabled:cursor-not-allowed" data-size="sm"
             onclick={() => void repoStore.fetch()}
-            disabled={$repoStore.isLoading}
-            title="Fetch from remote"
+            disabled={$repoStore.isLoading || isFetching}
+            aria-busy={isFetching}
+            title={isFetching ? "Fetching…" : "Fetch from remote"}
             aria-label="Fetch from remote"
           >
-            <CloudDownload size={13} class="shrink-0" />
-            <span class="@max-[279px]/actions:hidden">Fetch</span>
+            {#if isFetching}
+              <LoaderCircle size={13} class="animate-spin shrink-0" aria-hidden="true" />
+            {:else}
+              <CloudDownload size={13} class="shrink-0" />
+            {/if}
+            <span class="truncate @max-[279px]/actions:hidden">{isFetching ? "Fetching…" : "Fetch"}</span>
           </button>
           <button
             type="button"
             class="gp-btn min-w-0 flex-1 justify-center gap-1 px-1.5! hover:text-accent disabled:cursor-not-allowed" data-size="sm"
             onclick={() => void repoStore.pull()}
-            disabled={$repoStore.isLoading}
-            title="Pull from upstream"
+            disabled={$repoStore.isLoading || isPulling}
+            aria-busy={isPulling}
+            title={isPulling ? "Pulling…" : "Pull from upstream"}
             aria-label="Pull from upstream"
           >
-            <ArrowDownToLine size={13} class="shrink-0" />
-            <span class="@max-[279px]/actions:hidden">Pull</span>
+            {#if isPulling}
+              <LoaderCircle size={13} class="animate-spin shrink-0" aria-hidden="true" />
+            {:else}
+              <ArrowDownToLine size={13} class="shrink-0" />
+            {/if}
+            <span class="truncate @max-[279px]/actions:hidden">{isPulling ? "Pulling…" : "Pull"}</span>
           </button>
           <span role="group" aria-label="Push actions" class="flex min-w-0 flex-[1.2] items-stretch">
             <button
               type="button"
               class="gp-btn min-w-0 flex-1 justify-center gap-1 pl-1.5! pr-1! rounded-r-none border-r-0 hover:text-accent disabled:cursor-not-allowed" data-size="sm"
               onclick={() => void repoStore.push()}
-              disabled={$repoStore.isLoading}
-              title="Push to upstream"
+              disabled={$repoStore.isLoading || isPushing}
+              aria-busy={isPushing}
+              title={isPushing ? "Pushing…" : "Push to upstream"}
               aria-label="Push to upstream"
             >
-              <ArrowUpFromLine size={13} class="shrink-0" />
-              <span class="@max-[279px]/actions:hidden">Push</span>
+              {#if isPushing}
+                <LoaderCircle size={13} class="animate-spin shrink-0" aria-hidden="true" />
+              {:else}
+                <ArrowUpFromLine size={13} class="shrink-0" />
+              {/if}
+              <span class="truncate @max-[279px]/actions:hidden">{isPushing ? "Pushing…" : "Push"}</span>
             </button>
             <button
               bind:this={expandedPushTriggerEl}
@@ -802,7 +903,7 @@
               data-testid="sidebar-push-menu-btn"
               class="gp-btn shrink-0 px-1! rounded-l-none hover:text-accent disabled:cursor-not-allowed" data-size="sm"
               onclick={toggleExpandedPushMenu}
-              disabled={$repoStore.isLoading}
+              disabled={$repoStore.isLoading || isPushing}
               title="Push options"
               aria-label="Push options"
               aria-haspopup="menu"
@@ -815,12 +916,17 @@
             type="button"
             class="gp-btn min-w-0 flex-1 justify-center gap-1 px-1.5! hover:text-accent disabled:cursor-not-allowed" data-size="sm"
             onclick={() => void repoStore.stashSave()}
-            disabled={$repoStore.isLoading}
-            title="Stash changes"
+            disabled={stashDisabled}
+            aria-busy={isStashing}
+            title={stashTitle}
             aria-label="Stash changes"
           >
-            <Archive size={13} class="shrink-0" />
-            <span class="@max-[279px]/actions:hidden">Stash</span>
+            {#if isStashing}
+              <LoaderCircle size={13} class="animate-spin shrink-0" aria-hidden="true" />
+            {:else}
+              <Archive size={13} class="shrink-0" />
+            {/if}
+            <span class="truncate @max-[279px]/actions:hidden">{isStashing ? "Stashing…" : "Stash"}</span>
           </button>
         </div>
       </div>
@@ -998,7 +1104,11 @@
                   {#if f}
                     {@const parts = formatPathParts(f.path)}
                     <div class="pb-0.5" style="height: {CHANGE_ROW_HEIGHT}px">
-                      <div class="h-full px-2 py-1.5 rounded-full flex items-center gap-1.5 hover:bg-surfaceHover group transition-colors">
+                      <!-- svelte-ignore a11y_no_static_element_interactions -->
+                      <div
+                        class="h-full px-2 py-1.5 rounded-full flex items-center gap-1.5 hover:bg-surfaceHover group transition-colors"
+                        oncontextmenu={(e) => openUnstagedMenu(f.path, e)}
+                      >
                         <LanguageLogo filePath={f.path} size={13} class="shrink-0" />
                         <button
                           type="button"
@@ -1018,14 +1128,14 @@
                           type="button"
                           onclick={(e) => {
                             e.stopPropagation();
-                            void handleDiscardFile(f.path);
+                            void confirmAndDiscardFile(f.path);
                           }}
-                          title="Discard file"
-                          aria-label="Discard file"
+                          title="Discard changes"
+                          aria-label="Discard changes"
                           data-testid="sidebar-discard-file-btn"
                           class="p-0.5 rounded-full opacity-0 group-hover:opacity-100 focus-visible:opacity-100 hover:bg-background hover:text-danger shrink-0"
                         >
-                          <RotateCcw size={12} />
+                          <Undo2 size={12} />
                         </button>
                         <button
                           type="button"
@@ -1163,23 +1273,33 @@
         {/if}
         <button
           type="button"
-          class="gp-icon-btn hover:text-accent"
+          class="gp-icon-btn hover:text-accent disabled:cursor-not-allowed"
           onclick={() => void repoStore.fetch()}
-          disabled={$repoStore.isLoading}
-          title="Fetch from remote"
+          disabled={$repoStore.isLoading || isFetching}
+          aria-busy={isFetching}
+          title={isFetching ? "Fetching…" : "Fetch from remote"}
           aria-label="Fetch from remote"
         >
-          <CloudDownload size={14} />
+          {#if isFetching}
+            <LoaderCircle size={14} class="animate-spin shrink-0" aria-hidden="true" />
+          {:else}
+            <CloudDownload size={14} />
+          {/if}
         </button>
         <button
           type="button"
-          class="gp-icon-btn hover:text-accent"
+          class="gp-icon-btn hover:text-accent disabled:cursor-not-allowed"
           onclick={() => void repoStore.pull()}
-          disabled={$repoStore.isLoading}
-          title="Pull from upstream"
+          disabled={$repoStore.isLoading || isPulling}
+          aria-busy={isPulling}
+          title={isPulling ? "Pulling…" : "Pull from upstream"}
           aria-label="Pull from upstream"
         >
-          <ArrowDownToLine size={14} />
+          {#if isPulling}
+            <LoaderCircle size={14} class="animate-spin shrink-0" aria-hidden="true" />
+          {:else}
+            <ArrowDownToLine size={14} />
+          {/if}
         </button>
         <button
           bind:this={collapsedPushTriggerEl}
@@ -1189,13 +1309,19 @@
           onclick={(e) => (e.shiftKey ? void handleForcePush() : void repoStore.push())}
           oncontextmenu={(e) => {
             e.preventDefault();
+            if (isPushing) return;
             openPushMenu(collapsedPushTriggerEl);
           }}
-          disabled={$repoStore.isLoading}
-          title="Push to upstream (Shift-click or right-click for Force Push with Lease)"
+          disabled={$repoStore.isLoading || isPushing}
+          aria-busy={isPushing}
+          title={isPushing ? "Pushing…" : "Push to upstream (Shift-click or right-click for Force Push with Lease)"}
           aria-label="Push to upstream"
         >
-          <ArrowUpFromLine size={14} />
+          {#if isPushing}
+            <LoaderCircle size={14} class="animate-spin shrink-0" aria-hidden="true" />
+          {:else}
+            <ArrowUpFromLine size={14} />
+          {/if}
         </button>
       {/if}
     </div>
@@ -1324,6 +1450,46 @@
     >
       <ArrowUpFromLine size={12} class="shrink-0" />
       <span>Force Push with Lease…</span>
+    </button>
+  </div>
+{/if}
+
+{#if unstagedMenuPath && unstagedMenuAnchor}
+  {@const menuPath = unstagedMenuPath}
+  <div
+    bind:this={unstagedMenuEl}
+    use:portal={"body"}
+    use:popover={unstagedMenuDismissal}
+    out:popoverExit
+    data-sidebar-unstaged-menu
+    role="menu"
+    aria-label={`File actions for ${menuPath}`}
+    tabindex="-1"
+    onkeydown={handleUnstagedMenuKeydown}
+    class="fixed min-w-48 max-h-[calc(100vh-1rem)] overflow-y-auto gp-menu gp-pop text-xs text-textPrimary py-1"
+    style="z-index: {LAYERS.MENU}"
+  >
+    <div class="px-2.5 py-1 text-micro text-textMuted font-mono truncate max-w-xs font-semibold">
+      {menuPath}
+    </div>
+    <div class="gp-menu-sep" role="separator"></div>
+    <button
+      type="button"
+      role="menuitem"
+      class="gp-menu-item text-ok"
+      onclick={() => stageFromUnstagedMenu(menuPath)}
+    >
+      <Plus size={13} />
+      <span>Stage file</span>
+    </button>
+    <button
+      type="button"
+      role="menuitem"
+      class="gp-menu-item text-danger"
+      onclick={() => discardFromUnstagedMenu(menuPath)}
+    >
+      <Undo2 size={13} />
+      <span>Discard changes…</span>
     </button>
   </div>
 {/if}

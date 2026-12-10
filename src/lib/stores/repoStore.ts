@@ -1,6 +1,11 @@
 import type { RebaseStep } from "../rebase/planner";
 import { derived, get, readable, writable, type Readable } from "svelte/store";
-import { invoke, ipcErrorKind } from "../ipc/invoke";
+import {
+  invoke,
+  ipcErrorKind,
+  readSecretOverrideApproval,
+  type SecretOverrideApproval,
+} from "../ipc/invoke";
 import { interfaceStore } from "./interfaceStore";
 import { applyFeatureClamp } from "../features/clamp";
 import { featureStore } from "../features/featureStore";
@@ -819,20 +824,22 @@ export function createRepoStore(deps: RepoStoreDeps = {}) {
   /**
    * A push the secret scan refused, offered once more past the scan. The
    * toast carries the refusal (shape, commit, path and line, never a value);
-   * its "Push anyway" button is the only caller of `again`, which pushes the
-   * repository that was refused, not whichever tab is active by then. No
-   * member takes the override from a caller, so no other path can send it.
+   * its "Push anyway" button is the only caller of `again`, which sends the
+   * refusal's `overrideApproval` to the repository that was refused, not
+   * whichever tab is active by then. No member takes the override from a
+   * caller, so no other path can send it.
    */
   function offerPushPastSecretScan(
     outcome: MutationOutcome,
-    again: () => Promise<MutationOutcome>,
+    again: (approval: SecretOverrideApproval) => Promise<MutationOutcome>,
   ): MutationOutcome {
     if (outcome.ok || !secretScanRefused(outcome.cause)) return outcome;
+    const approval = readSecretOverrideApproval(outcome.cause);
     // Sticky (duration 0): an action toast otherwise expires, and this one is
     // the only place the refusal's findings are shown.
     toastStore.error(
       outcome.error ?? "Push blocked by the secret scan.",
-      { label: "Push anyway", onClick: async () => (await again()).ok },
+      approval ? { label: "Push anyway", onClick: async () => (await again(approval)).ok } : undefined,
       0,
     );
     return { ...outcome, surfaced: true };
@@ -845,6 +852,9 @@ export function createRepoStore(deps: RepoStoreDeps = {}) {
   let autoFetchPrefs: AutoFetchPrefs = loadAutoFetchPrefs();
 
   async function autoFetchRepo(path: string): Promise<AutoFetchOutcome> {
+    if (mutationRunner.hasActiveGroup(path, "fetch")) {
+      return { status: "skipped", reason: "fetch already in progress" };
+    }
     const result = await invokeFn<unknown>("cmd_auto_fetch", { repoPath: path });
     recordPolicyVerdict(result, path);
     const outcome = parseAutoFetchOutcome(mutationOutput(result));
@@ -894,9 +904,25 @@ export function createRepoStore(deps: RepoStoreDeps = {}) {
     }
   }
 
+  const currentPathStore = derived({ subscribe }, (state) => state.currentPath);
+  const activeActionGroups = derived(
+    [currentPathStore, mutationRunner.mutationActivity],
+    ([$currentPath, $activity]): ReadonlySet<MutationActionGroup> => {
+      const groups = new Set<MutationActionGroup>();
+      if (!$currentPath) return groups;
+      const kinds = $activity[$currentPath];
+      if (!kinds) return groups;
+      for (const kind of kinds) {
+        const group = actionGroupForKind(kind);
+        if (group) groups.add(group);
+      }
+      return groups;
+    },
+  );
+
   const store = {
     subscribe,
-    currentPath: derived({ subscribe }, (state) => state.currentPath),
+    currentPath: currentPathStore,
     statuses: field((state) => state.statuses),
     branches: field((state) => state.branches),
     tags: field((state) => state.tags),
@@ -910,6 +936,7 @@ export function createRepoStore(deps: RepoStoreDeps = {}) {
     stagedCount: field((state) => state.stagedCount),
     commitDraft: commitDrafts,
     mutationActivity: mutationRunner.mutationActivity,
+    activeActionGroups,
     captureTarget: (): MutationTarget | null => {
       const session = activeSession();
       return session ? { tabId: session.id, path: session.path } : null;
@@ -1081,35 +1108,43 @@ export function createRepoStore(deps: RepoStoreDeps = {}) {
         return { gpg_sign: false, format: "openpgp", signing_key: null };
       }
     },
-    // `allowSecrets` is the person's "Commit anyway" after the secret scan
-    // refused this commit (`secret_scan_blocked`); nothing else passes it.
+    // `overrideApproval` is extracted from a `secret_scan_blocked` refusal and
+    // sent only by the person's "Commit anyway" button; nothing else passes it.
     commit: async (
       message: string,
       amend: boolean = false,
-      allowSecrets: boolean = false,
+      overrideApproval?: SecretOverrideApproval,
       commitOptions?: CommitOptions,
     ) =>
-      runMutating("commit", message.split("\n")[0].slice(0, 80), (path) =>
-        invokeFn("cmd_commit", {
-          repoPath: path,
-          message,
-          amend,
-          allowSecrets,
-          options: commitOptions,
-        }),
+      runMutating(
+        "commit",
+        message.split("\n")[0].slice(0, 80),
+        (path) =>
+          invokeFn("cmd_commit", {
+            repoPath: path,
+            message,
+            amend,
+            ...(overrideApproval ? { overrideApproval } : {}),
+            options: commitOptions,
+          }),
+        { singleFlightGroup: "commit" },
       ),
     quickCommit: async (
       message: string,
-      allowSecrets: boolean = false,
+      overrideApproval?: SecretOverrideApproval,
       commitOptions?: CommitOptions,
     ) =>
-      runMutating("commit", message.split("\n")[0].slice(0, 80), (path) =>
-        invokeFn("cmd_quick_commit", {
-          repoPath: path,
-          message,
-          allowSecrets,
-          options: commitOptions,
-        }),
+      runMutating(
+        "commit",
+        message.split("\n")[0].slice(0, 80),
+        (path) =>
+          invokeFn("cmd_quick_commit", {
+            repoPath: path,
+            message,
+            ...(overrideApproval ? { overrideApproval } : {}),
+            options: commitOptions,
+          }),
+        { singleFlightGroup: "commit" },
       ),
     checkoutBranch: async (branchName: string) =>
       runMutating("checkout", branchName, (path) =>
@@ -1167,13 +1202,41 @@ export function createRepoStore(deps: RepoStoreDeps = {}) {
       if (!session) throw new Error("No repository is open.");
       return invokeFn<DiffPayload>("cmd_stash_show", { repoPath: session.path, oid });
     },
-    cherryPick: async (commits: string[], noCommit = false) =>
-      runMutating("cherry-pick", commits.join(", "), (path) =>
-        invokeFn("cmd_cherry_pick", { repoPath: path, commits, noCommit }),
+    cherryPick: async (
+      commits: string[],
+      noCommit = false,
+      mainline?: number,
+      repository?: MutationTarget | null,
+    ) =>
+      runMutating(
+        "cherry-pick",
+        commits.join(", "),
+        (path) =>
+          invokeFn("cmd_cherry_pick", {
+            repoPath: path,
+            commits,
+            noCommit,
+            ...(mainline !== undefined ? { mainline } : {}),
+          }),
+        { target: repository },
       ),
-    revertCommits: async (commits: string[], noCommit = false) =>
-      runMutating("revert", commits.join(", "), (path) =>
-        invokeFn("cmd_revert", { repoPath: path, commits, noCommit }),
+    revertCommits: async (
+      commits: string[],
+      noCommit = false,
+      mainline?: number,
+      repository?: MutationTarget | null,
+    ) =>
+      runMutating(
+        "revert",
+        commits.join(", "),
+        (path) =>
+          invokeFn("cmd_revert", {
+            repoPath: path,
+            commits,
+            noCommit,
+            ...(mainline !== undefined ? { mainline } : {}),
+          }),
+        { target: repository },
       ),
     resetTo: async (
       mode: ResetMode,
@@ -1527,7 +1590,7 @@ export function createRepoStore(deps: RepoStoreDeps = {}) {
         "fetch",
         remote ?? "origin",
         (path) => invokeFn("cmd_fetch", { repoPath: path, remote }),
-        { target },
+        { target, singleFlightGroup: "fetch" },
       ),
     pull: async (
       remote?: string,
@@ -1539,7 +1602,7 @@ export function createRepoStore(deps: RepoStoreDeps = {}) {
         rebase ? "pull-rebase" : "pull",
         [remote, branch].filter(Boolean).join(" ") || "upstream",
         (path) => invokeFn("cmd_pull", { repoPath: path, remote, branch, rebase }),
-        { target },
+        { target, singleFlightGroup: "pull" },
       ),
     pullRebaseConfig: async (): Promise<string | null> => {
       const session = activeSession();
@@ -1617,7 +1680,10 @@ export function createRepoStore(deps: RepoStoreDeps = {}) {
       const session = target === undefined ? activeSession() : undefined;
       const refused: MutationTarget | null =
         target !== undefined ? target : session ? { tabId: session.id, path: session.path } : null;
-      const run = (allowSecrets: boolean, at: MutationTarget | null | undefined) =>
+      const run = (
+        overrideApproval: SecretOverrideApproval | undefined,
+        at: MutationTarget | null | undefined,
+      ) =>
         runMutating(
           force ? "push-force" : "push",
           [remote, branch].filter(Boolean).join(" ") || "upstream",
@@ -1627,40 +1693,50 @@ export function createRepoStore(deps: RepoStoreDeps = {}) {
               remote,
               branch,
               force,
-              ...(allowSecrets ? { allowSecrets } : {}),
+              ...(overrideApproval ? { overrideApproval } : {}),
             }),
           {
             target: at,
-            expected: allowSecrets
-              ? undefined
-              : (err) => secretScanRefused(err) || (!force && pushNonFastForward(err)),
+            expected: (err) => secretScanRefused(err) || (!force && pushNonFastForward(err)),
+            singleFlightGroup: "push",
           },
         );
-      const outcome = offerPushPastSecretScan(await run(false, target), () => run(true, refused));
-      if (!force && !outcome.ok && pushNonFastForward(outcome.cause)) {
-        const resolved = refused ? resolveTarget(refused) : session;
-        const branchName = branch ?? resolved?.currentBranch;
-        const remoteName = remote ?? "origin";
-        const refLabel = branchName ? `${remoteName}/${branchName}` : remote ?? "upstream";
-        // Launch non-blockingly so `await repoStore.push()` resolves immediately
-        // instead of hanging callers while the user decides how to recover.
-        void askChoice({
-          title: "Push rejected (non-fast-forward)",
-          message:
-            `Remote ${refLabel} has diverged from your local branch. Pull and rebase your commits onto upstream, or safely overwrite remote history with --force-with-lease.\n\nUses --force-with-lease --force-if-includes to protect unseen remote commits.`,
-          confirmLabel: "Pull & Rebase",
-          alternateLabel: "Force Push with Lease",
-          cancelLabel: "Cancel",
-        }).then((choice) => {
-          if (choice === "confirm") {
-            void store.pull(remote, branch, true, refused);
-          } else if (choice === "alternate") {
-            void store.push(remote, branch, true, refused);
-          }
-        });
-        return { ...outcome, surfaced: true };
-      }
-      return outcome;
+      // Every attempt, including a "Push anyway" retry with the reviewed
+      // approval, re-offers the secret-scan override on a fresh refusal and
+      // the non-fast-forward recovery on a diverged remote.
+      const attempt = async (
+        overrideApproval: SecretOverrideApproval | undefined,
+        at: MutationTarget | null | undefined,
+      ): Promise<MutationOutcome> => {
+        const outcome = offerPushPastSecretScan(await run(overrideApproval, at), (nextApproval) =>
+          attempt(nextApproval, refused),
+        );
+        if (!force && !outcome.ok && pushNonFastForward(outcome.cause)) {
+          const resolved = refused ? resolveTarget(refused) : session;
+          const branchName = branch ?? resolved?.currentBranch;
+          const remoteName = remote ?? "origin";
+          const refLabel = branchName ? `${remoteName}/${branchName}` : remote ?? "upstream";
+          // Launch non-blockingly so `await repoStore.push()` resolves immediately
+          // instead of hanging callers while the user decides how to recover.
+          void askChoice({
+            title: "Push rejected (non-fast-forward)",
+            message:
+              `Remote ${refLabel} has diverged from your local branch. Pull and rebase your commits onto upstream, or safely overwrite remote history with --force-with-lease.\n\nUses --force-with-lease --force-if-includes to protect unseen remote commits.`,
+            confirmLabel: "Pull & Rebase",
+            alternateLabel: "Force Push with Lease",
+            cancelLabel: "Cancel",
+          }).then((choice) => {
+            if (choice === "confirm") {
+              void store.pull(remote, branch, true, refused);
+            } else if (choice === "alternate") {
+              void store.push(remote, branch, true, refused);
+            }
+          });
+          return { ...outcome, surfaced: true };
+        }
+        return outcome;
+      };
+      return attempt(undefined, target);
     },
     reportIssue: async (
       title: string,
@@ -1691,15 +1767,19 @@ export function createRepoStore(deps: RepoStoreDeps = {}) {
         return { ok: false, error: describeError(err, "repo") };
       }
     },
-    // `allowSecrets` only from the release pane's "Publish anyway" button,
-    // under a `secret_scan_blocked` refusal of this tag's push.
-    publishRelease: async (tag: string, message: string, allowSecrets: boolean = false) =>
+    // `overrideApproval` only from the release pane's "Publish anyway" button,
+    // extracted from a `secret_scan_blocked` refusal of this tag's push.
+    publishRelease: async (
+      tag: string,
+      message: string,
+      overrideApproval?: SecretOverrideApproval,
+    ) =>
       runMutating<ReleasePublishResult>("release-publish", tag, (path) =>
         invokeFn("cmd_publish_release", {
           repoPath: path,
           tag,
           message,
-          ...(allowSecrets ? { allowSecrets } : {}),
+          ...(overrideApproval ? { overrideApproval } : {}),
         }),
       ),
     /**
@@ -1749,14 +1829,36 @@ export function createRepoStore(deps: RepoStoreDeps = {}) {
       message?: string,
       stashOptions?: StashSaveOptions,
       target?: MutationTarget | null,
-    ) =>
-      runMutating(
+    ): Promise<MutationOutcome> => {
+      const session =
+        target === undefined ? activeSession() : (target && resolveTarget(target)) || undefined;
+      if (!session) {
+        return target === undefined
+          ? { ok: false, error: "No repository is open." }
+          : {
+              ok: false,
+              error: REPOSITORY_CHANGED,
+              refused: true,
+              surfaced: false,
+            };
+      }
+      if (session.statuses.length === 0) {
+        return {
+          ok: false,
+          error: "No local changes to stash.",
+          surfaced: false,
+        };
+      }
+      return runMutating(
         "stash",
         message ?? "",
         (path) =>
           invokeFn("cmd_stash_save", { repoPath: path, message, options: stashOptions }),
-        { target },
-      ),
+        target === undefined
+          ? { session, singleFlightGroup: "stash" }
+          : { target, singleFlightGroup: "stash" },
+      );
+    },
     stashPop: async (target?: MutationTarget | null) => {
       const session =
         target === undefined ? activeSession() : (target && resolveTarget(target)) || undefined;
@@ -1986,6 +2088,28 @@ export function createRepoStore(deps: RepoStoreDeps = {}) {
   };
 
   return store;
+}
+
+export type MutationActionGroup = "commit" | "fetch" | "pull" | "push" | "stash";
+
+/** Maps a recorded mutation kind to its UI/single-flight action group. */
+export function actionGroupForKind(kind: string): MutationActionGroup | null {
+  switch (kind) {
+    case "commit":
+      return "commit";
+    case "fetch":
+      return "fetch";
+    case "pull":
+    case "pull-rebase":
+      return "pull";
+    case "push":
+    case "push-force":
+      return "push";
+    case "stash":
+      return "stash";
+    default:
+      return null;
+  }
 }
 
 export const repoStore = createRepoStore();

@@ -11,7 +11,7 @@ import MaviModePicker from "./MaviModePicker.svelte";
 import MaviSharedContextBar from "./MaviSharedContextBar.svelte";
 import { harnessStore, type HarnessState } from "../../stores/harnessStore";
 import { maviStore } from "../../mavi/store.svelte";
-import { emptyThread } from "../../mavi/reduce";
+import { emptyThread, applyLine } from "../../mavi/reduce";
 import type { ThreadRecord } from "../../mavi/threads";
 import type { MaviSummary } from "../../mavi/types";
 
@@ -112,6 +112,61 @@ describe("MaviView split panes", () => {
     expect(html).toContain("work summary from “Map the parser”");
     expect(html).toContain("Tokenizer is the hot spot.");
     expect(render(MaviSharedContextBar, { props: { threadKey: "a" } }).body).not.toContain("Goes with your next message");
+  });
+
+  it("renders a read-only availability notice for stopped threads without a transcript and a find button", () => {
+    maviStore.records = [
+      {
+        ...record("stopped", "Old thread"),
+        sessionId: null,
+        conversationId: "0d235a3d-03cf-44a9-ad04-effb59321456",
+      },
+    ];
+    maviStore.summaries = {};
+    maviStore.timelines = { stopped: emptyThread() };
+    maviStore.historyStatus = { stopped: { status: "absent", reason: "Claude Code saved no conversation with this id." } };
+    maviStore.panes = [{ id: "p1", key: "stopped" }];
+    maviStore.focusedPaneId = "p1";
+
+    const html = render(MaviView).body;
+    expect(html).toContain('data-testid="mavi-empty-readonly"');
+    expect(html).toContain("Claude Code saved no conversation with this id.");
+    expect(html).not.toContain("The conversation starts with your first message.");
+    expect(html).toContain('data-testid="mavi-find-btn"');
+  });
+
+  it("renders the docked status strip above the composer with wait phase and running foreground tool and no duplicate timeline working chip", () => {
+    const t0 = Date.now() - 10_000;
+    const thread = emptyThread();
+    applyLine(thread, JSON.stringify({ type: "mavi_user", text: "Run tests", turn: 1, at: t0 }), 1, t0);
+    applyLine(
+      thread,
+      JSON.stringify({
+        type: "assistant",
+        message: {
+          id: "m1",
+          role: "assistant",
+          content: [{ type: "tool_use", id: "tool-bash", name: "Bash", input: { command: "bun test" } }],
+        },
+      }),
+      2,
+      t0 + 1_000,
+    );
+    applyLine(thread, JSON.stringify({ type: "system", subtype: "status", status: "compacting" }), 3, t0 + 2_000);
+
+    maviStore.summaries["mavi-a"] = { ...live("mavi-a"), phase: "working" };
+    maviStore.timelines = { a: thread, b: emptyThread() };
+    maviStore.panes = [{ id: "p1", key: "a" }];
+    maviStore.focusedPaneId = "p1";
+
+    const html = render(MaviView).body;
+    expect(html).toContain('data-testid="mavi-progress-strip"');
+    expect(html).toContain('role="status"');
+    expect(html).toContain('aria-live="polite"');
+    expect(html).toContain("Compacting context");
+    expect(html).toContain('data-running-kind="tool"');
+    expect(html).toContain("Bash: bun test");
+    expect(html).not.toContain("Working…");
   });
 });
 

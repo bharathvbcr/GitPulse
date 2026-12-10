@@ -2466,6 +2466,18 @@ impl RunnerService {
             }
         };
 
+        // When the host was already in the user's known_hosts, ssh succeeded
+        // without an explicit pin or scan. Copy the matched key lines into
+        // Waylode's own pinned file so approvals and future calls stay bound
+        // to that host key set (fail closed if no key can be matched).
+        if pinned_path.is_none() {
+            let lines =
+                super::hostkey::lookup_user_known_hosts(&env, &config.stdout, &host, &port)?;
+            let path = self.write_pinned_known_hosts(&id, &lines)?;
+            env.known_hosts_file = Some(path.clone());
+            pinned_path = Some(path);
+        }
+
         // Reconcile the verified host-key fingerprint against an ephemeral
         // MachineIdentityIndex built from existing runners' pinned known_hosts
         // files before confirming or persisting.
@@ -3716,6 +3728,127 @@ impl RunnerService {
         }
     }
 
+    /// Human-readable explanation when no valid local approval remains for `runner`.
+    fn approval_refusal_message(
+        runner: &Runner,
+        gone: &[(approval::RemoteApproval, approval::Verdict)],
+    ) -> String {
+        let label = plain(&runner.label, 80);
+        if let Some((_, verdict)) = gone.first() {
+            let reason = match verdict {
+                approval::Verdict::Expired => "its approval expired after 90 days without use",
+                approval::Verdict::HostKeyChanged => "its pinned host key changed",
+                approval::Verdict::TargetChanged => "its SSH target changed",
+                approval::Verdict::Valid | approval::Verdict::Reask => {
+                    "its approval is no longer valid"
+                }
+            };
+            format!(
+                "Cannot launch on {label} because {reason}. Approve this host or folder again in \
+                 Runners (Approved hosts & Mac sign-in) before starting a session."
+            )
+        } else {
+            format!(
+                "Cannot launch on {label} without a valid local approval. Approve this host or \
+                 folder in Runners (Approved hosts & Mac sign-in) before starting a session."
+            )
+        }
+    }
+
+    /// Fail-closed local host-approval check: sweeps expired, host-key-changed,
+    /// and target-changed approvals immediately, then requires at least one
+    /// remaining approval whose `host_verdict` is `Verdict::Valid`.
+    fn check_host_approvals(
+        &self,
+        runner: &Runner,
+        now: i64,
+        current: &approval::Current,
+    ) -> Result<Vec<approval::RemoteApproval>, RunnerError> {
+        let store = self.approvals()?;
+        let gone = store
+            .sweep(&runner.id, now, current)
+            .map_err(Self::approval_refusal)?;
+        let listing = store
+            .for_runner(&runner.id)
+            .map_err(Self::approval_refusal)?;
+        let mut valid: Vec<approval::RemoteApproval> = listing
+            .items
+            .into_iter()
+            .filter(|record| record.host_verdict(now, current) == approval::Verdict::Valid)
+            .collect();
+        if valid.is_empty() {
+            return Err(refuse(
+                Code::ApprovalRequired,
+                Self::approval_refusal_message(runner, &gone),
+            )
+            .into());
+        }
+        // Check folder-tier approvals before host-tier approvals, preserving id order within each.
+        valid.sort_by_key(|record| {
+            let rank = match record.tier {
+                Tier::Folder => 0u8,
+                Tier::Host => 1u8,
+            };
+            (rank, record.id())
+        });
+        Ok(valid)
+    }
+
+    /// Probes the remote folder identity via `read_folder` (`folder_identity.v1.sh`),
+    /// populates `Current::remote`, and evaluates `RemoteApproval::verdict`.
+    /// Fails closed with `Code::ApprovalReask` unless a candidate returns `Verdict::Valid`.
+    fn verify_folder_approval(
+        &self,
+        runner: &Runner,
+        now: i64,
+        current: &approval::Current,
+        candidates: &[approval::RemoteApproval],
+    ) -> Result<(approval::Current, String), RunnerError> {
+        let mut cache: std::collections::BTreeMap<
+            Option<String>,
+            Result<approval::RemoteStat, String>,
+        > = std::collections::BTreeMap::new();
+        let mut last_probe_error: Option<String> = None;
+
+        for record in candidates {
+            let key = match record.tier {
+                Tier::Host => None,
+                Tier::Folder => Some(record.remote_path.clone()),
+            };
+            let probe = cache.entry(key.clone()).or_insert_with(|| {
+                self.read_folder(runner, key.as_deref())
+                    .map_err(|err| err.message)
+            });
+            let mut probed = current.clone();
+            match probe {
+                Ok(stat) => {
+                    probed.remote = Some(stat.clone());
+                }
+                Err(message) => {
+                    probed.remote = None;
+                    last_probe_error = Some(message.clone());
+                }
+            }
+            if record.verdict(now, &probed) == approval::Verdict::Valid {
+                return Ok((probed, record.id()));
+            }
+        }
+
+        let label = plain(&runner.label, 80);
+        let detail = match last_probe_error {
+            Some(reason) => format!(
+                "The approved folder on {label} could not be verified ({reason}). Re-approve \
+                 this host or folder in Runners (Approved hosts & Mac sign-in) before launching."
+            ),
+            None => format!(
+                "The approved folder on {label} changed (path, inode, or birth time no longer \
+                 matches). Re-approve this host or folder in Runners (Approved hosts & Mac \
+                 sign-in) before launching."
+            ),
+        };
+        Err(refuse(Code::ApprovalReask, detail).into())
+    }
+
     /// Whether a task attempt may be prepared to run on `runner_id`: every
     /// refusal a start would make that is knowable without moving anything.
     /// Returns the runner's label. It judges the mode itself, whatever the
@@ -3732,6 +3865,8 @@ impl RunnerService {
         let file = self.load()?;
         let runner = Self::runner_in(&file, runner_id)?;
         Self::ready_tools(runner, launcher)?;
+        let current = self.current_identity(runner)?;
+        self.check_host_approvals(runner, self.now_ms(), &current)?;
         Ok(runner.label.clone())
     }
 
@@ -3904,15 +4039,16 @@ impl RunnerService {
             .current_identity(&runner)
             .map_err(RunnerError::from)
             .and_then(|current| {
-                self.mac_signin_for_start(
+                let candidates = self.check_host_approvals(&runner, now, &current)?;
+                let mac = self.mac_signin_for_start(
                     &runner,
                     request.launcher,
                     request.signin_account,
                     &current,
-                )
-                .map(|mac| (current, mac))
+                )?;
+                Ok((current, candidates, mac))
             });
-        let (current, mac) = match settled {
+        let (current, candidates, mac) = match settled {
             Ok(settled) => settled,
             Err(error) => {
                 if let Err(cleanup) = git_out(&repo, &["update-ref", "-d", &hidden]) {
@@ -3928,6 +4064,8 @@ impl RunnerService {
         };
         // No look at the runner counts against this session while it starts.
         let _starting = InFlight::enter(&self.shared.starting, &sid);
+        let mut probed_current = current;
+        let mut matched_approval_id = String::new();
         let sent = match self.prepare_local(
             &repo,
             &tools,
@@ -3938,17 +4076,23 @@ impl RunnerService {
             prompt.is_some(),
             sign_in,
         ) {
-            // The session is recorded `Starting` and then the attempt claimed,
-            // once everything is built and checked and before anything is
-            // sent: a claim the store refuses (the task changed, the checkout
-            // moved) has opened no connection, and a claimed attempt always
-            // has a session on record that reconciliation can see.
+            // The folder verdict is checked before anything is recorded, claimed,
+            // or sent; then the session is recorded `Starting` and the attempt
+            // claimed before anything is sent: a refusal here opens no snapshot
+            // transfer and creates no remote tmux session.
             Ok(local) => match self
                 .record_starting(&runner.id, &session, now)
                 .map_err(RunnerError::from)
                 .and_then(|()| match request.attempt {
                     Some(attempt) => attempt.claim(&sid).map_err(RunnerError::from),
                     None => Ok(()),
+                })
+                .and_then(|()| {
+                    self.verify_folder_approval(&runner, now, &probed_current, &candidates)
+                        .map(|(verified_current, approval_id)| {
+                            probed_current = verified_current;
+                            matched_approval_id = approval_id;
+                        })
                 }) {
                 Err(error) => Err(SendFailure::Local(error)),
                 Ok(()) => self
@@ -3968,6 +4112,7 @@ impl RunnerService {
             },
             Err(error) => Err(SendFailure::Local(error)),
         };
+        let current = probed_current;
         // The snapshot's ref only kept its objects alive while they were built
         // and uploaded; the runner has them now (or the start failed).
         if let Err(error) = git_out(&repo, &["update-ref", "-d", &hidden]) {
@@ -4041,7 +4186,7 @@ impl RunnerService {
         // The agent's pane is now waiting on the token pipe: hand the Mac's
         // sign-in over, once, to it alone. A failure closes the pipe (the agent
         // never starts signed out) and says so; the tab it opened shows it.
-        if let Some((token, approval_id)) = &mac {
+        if let Some((token, _)) = &mac {
             if let Err(error) = self.deliver_mac_signin(&runner, &sid, token) {
                 return Err(refuse(
                     Code::RemoteFailed,
@@ -4056,9 +4201,19 @@ impl RunnerService {
                 )
                 .into());
             }
-            if let Ok(store) = self.approvals() {
-                if let Err(error) = store.touch(approval_id, self.now_ms()) {
-                    log::warn!(target: "runner", "the approval's last use was not recorded: {}", error.message());
+        }
+        // Refresh `last_used_at` on the matched approval after every successful
+        // session start (not only for Mac sign-in launches).
+        if let Ok(store) = self.approvals() {
+            let touched_at = self.now_ms();
+            if let Err(error) = store.touch(&matched_approval_id, touched_at) {
+                log::warn!(target: "runner", "the approval's last use was not recorded: {}", error.message());
+            }
+            if let Some((_, mac_approval_id)) = &mac {
+                if mac_approval_id != &matched_approval_id {
+                    if let Err(error) = store.touch(mac_approval_id, touched_at) {
+                        log::warn!(target: "runner", "the sign-in approval's last use was not recorded: {}", error.message());
+                    }
                 }
             }
         }

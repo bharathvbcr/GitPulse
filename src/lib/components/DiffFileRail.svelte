@@ -35,9 +35,13 @@
     MessageSquare,
     PanelLeftClose,
     Rows3,
+    Undo2,
     X,
   } from "@lucide/svelte";
   import { churnLabel, truncationNote, type FileRail, type RailEntry } from "../diff/fileRail";
+  import { interfaceStore } from "../stores/interfaceStore";
+  import { resolveRowHeight } from "../ui/density";
+  import { effectiveCssScale } from "../ui/uiScale";
   import {
     activeRowIndex,
     buildRailRows,
@@ -52,8 +56,6 @@
   import { isMacOS } from "../platform";
   import { liquidSelection } from "../ui/transitions";
   import { hostPlatform } from "../stores/platformStore";
-  import { densityStore } from "../stores/densityStore";
-  import { rowHeight } from "../ui/density";
   import { shortcutTextLabel } from "../ui/platformCopy";
   import { LAYERS } from "../ui/layers";
   import EmptyState from "./EmptyState.svelte";
@@ -71,6 +73,7 @@
     comparing = null,
     onExitCompare,
     onOpen,
+    onDiscard,
     onCollapse,
     width = 248,
     onResize,
@@ -93,6 +96,8 @@
     /** Leaves the comparison for its target commit. */
     onExitCompare?: () => void;
     onOpen: (entry: RailEntry) => void;
+    /** Discards uncommitted working-tree changes for an unstaged rail entry. */
+    onDiscard?: (entry: RailEntry) => void;
     onCollapse: () => void;
     width?: number;
     onResize?: (next: number) => void;
@@ -115,7 +120,9 @@
   } = $props();
 
   /** Row height for the windowed file list; kept in sync with ListRowButton. */
-  const railRowHeight = $derived(rowHeight("diffFileRail", $densityStore));
+  const railRowHeight = $derived(
+    resolveRowHeight("diffFileRail", $interfaceStore.density, $effectiveCssScale),
+  );
   /**
    * Below this the list fits on screen and windowing only costs a wrapper.
    * Above it, every row is a DOM node and a tab stop.
@@ -518,12 +525,14 @@
       {@const marker = previewMarkers?.get(row.entry.path) ?? null}
       {@const isViewed = viewedPaths?.has(row.entry.path) ?? false}
       {@const commentCount = commentCounts?.get(row.entry.path) ?? 0}
+      {@const canDiscard = rail.source === "worktree" && !row.entry.isStaged && Boolean(onDiscard)}
+      <div class="group flex w-full min-w-0 items-center">
       <ListRowButton
         height={railRowHeight}
         indentPx={8 + row.depth * 10}
         {active}
         title={marker ? `${row.title} — ${marker.title}` : row.title}
-        class="min-h-6 gap-1.5! text-meta {active
+        class="min-h-6 min-w-0 flex-1 gap-1.5! text-meta {canDiscard ? 'pr-1!' : ''} {active
           ? 'gp-surface-tint text-accent'
           : isViewed ? 'text-faint' : 'text-textMuted'}"
         onclick={() => onOpen(row.entry)}
@@ -575,6 +584,21 @@
           <span class="shrink-0 font-mono text-micro tabular-nums {active ? 'text-textPrimary' : 'text-textMuted'}">{churn}</span>
         {/if}
       </ListRowButton>
+      {#if canDiscard}
+        <button
+          type="button"
+          onclick={(e) => {
+            e.stopPropagation();
+            onDiscard?.(row.entry);
+          }}
+          title="Discard changes"
+          aria-label="Discard changes"
+          class="mr-1 p-0.5 rounded-full opacity-0 group-hover:opacity-100 focus-visible:opacity-100 hover:bg-background hover:text-danger shrink-0"
+        >
+          <Undo2 size={11} />
+        </button>
+      {/if}
+      </div>
     {/if}
   {/snippet}
 

@@ -24,7 +24,12 @@
   import { shortcutTextLabel } from "../ui/platformCopy";
   import HookRunNotice from "./HookRunNotice.svelte";
   import IdentityPrompt from "./IdentityPrompt.svelte";
-  import { ipcErrorKind, type IpcErrorKind } from "../ipc/invoke";
+  import {
+    ipcErrorKind,
+    readSecretOverrideApproval,
+    type IpcErrorKind,
+    type SecretOverrideApproval,
+  } from "../ipc/invoke";
   import MarkdownBody from "./MarkdownBody.svelte";
   import { describeError, describeFailureText } from "../ui/copy/describeFailure";
   import { repoScope } from "../repos/repoScope.svelte";
@@ -85,10 +90,16 @@
   const instanceId = $props.id();
   const keysId = `${instanceId}-commit-message-keys`;
   const signingKeyInputId = `${instanceId}-signing-key-override`;
-  let commitError = $state<{ message: string; kind: IpcErrorKind } | null>(null);
+  let commitError = $state<{
+    message: string;
+    kind: IpcErrorKind;
+    overrideApproval: SecretOverrideApproval | null;
+  } | null>(null);
   /** Whether the last commit attempt was a commit-all, so "Commit anyway" repeats that one. */
   let lastAttemptQuick = false;
   let isCommitting = $state(false);
+  const activeActionGroups = repoStore.activeActionGroups;
+  let commitBusy = $derived(isCommitting || $activeActionGroups.has("commit"));
   let lastVerdict = $state<PolicyVerdict | null>(null);
 
   let quickCommit = $derived(includeUnstaged && !isAmending);
@@ -98,18 +109,22 @@
   );
   let amendKeepMessage = $derived(isAmending && !commitMessage.trim());
   let commitDisabled = $derived(
-    (!commitMessage.trim() && !isAmending) || conflictedCount > 0 || nothingToCommit,
+    commitBusy || (!commitMessage.trim() && !isAmending) || conflictedCount > 0 || nothingToCommit,
   );
   let commitTitle = $derived(
-    nothingToCommit
-      ? AGENT_COMMIT_CLEAN
-      : amendKeepMessage
-        ? `Amend HEAD keeping its commit message (${shortcutTextLabel("⌘↵", $hostPlatform.os)})`
-        : isAmending
-          ? `Amend HEAD with this commit message (${shortcutTextLabel("⌘↵", $hostPlatform.os)})`
-          : quickCommit
-            ? `Stage all changes and commit (${shortcutTextLabel("⌘⇧↵", $hostPlatform.os)})`
-            : `Commit staged files (${shortcutTextLabel("⌘↵", $hostPlatform.os)})`,
+    commitBusy
+      ? isAmending
+        ? "Amending…"
+        : "Committing…"
+      : nothingToCommit
+        ? AGENT_COMMIT_CLEAN
+        : amendKeepMessage
+          ? `Amend HEAD keeping its commit message (${shortcutTextLabel("⌘↵", $hostPlatform.os)})`
+          : isAmending
+            ? `Amend HEAD with this commit message (${shortcutTextLabel("⌘↵", $hostPlatform.os)})`
+            : quickCommit
+              ? `Stage all changes and commit (${shortcutTextLabel("⌘⇧↵", $hostPlatform.os)})`
+              : `Commit staged files (${shortcutTextLabel("⌘↵", $hostPlatform.os)})`,
   );
 
   // A1: one preview batch for staged paths — DiffFileRail reads the same store.
@@ -337,7 +352,7 @@
   }
 
   async function finishCommit(
-    outcome: { ok: boolean; error?: string; cause?: unknown; policy?: PolicyVerdict | null },
+    outcome: { ok: boolean; error?: string; cause?: unknown; policy?: PolicyVerdict | null; refused?: boolean },
     epoch: number,
   ) {
     // The commit ran against the repository it was started in. When the person
@@ -346,9 +361,14 @@
     if (!tabScope.isCurrent(epoch)) return;
     lastVerdict = outcome.policy ?? null;
     if (!outcome.ok) {
+      if (outcome.refused && !outcome.error) return;
       // A refused commit keeps its message: the user has to change the action,
       // not retype the description of it.
-      commitError = { message: outcome.error ?? "The commit did not run.", kind: ipcErrorKind(outcome.cause) };
+      commitError = {
+        message: outcome.error ?? "The commit did not run.",
+        kind: ipcErrorKind(outcome.cause),
+        overrideApproval: readSecretOverrideApproval(outcome.cause),
+      };
       return;
     }
     commitDraft.set("");
@@ -357,11 +377,12 @@
   }
 
   /**
-   * `allowSecrets` only from the "Commit anyway" button under a
+   * `overrideApproval` only from the "Commit anyway" button under a
    * `secret_scan_blocked` refusal: the person has read what the scan found
-   * (or could not read) and commits past it.
+   * (or could not read) and commits past those exact reviewed findings.
    */
-  async function handleCommit(forceQuick = false, allowSecrets = false) {
+  async function handleCommit(forceQuick = false, overrideApproval?: SecretOverrideApproval) {
+    if (commitBusy) return;
     const message = commitMessage.trim();
     const useQuick = (forceQuick || includeUnstaged) && !isAmending;
     lastAttemptQuick = useQuick;
@@ -375,8 +396,8 @@
     try {
       await finishCommit(
         useQuick
-          ? await repoStore.quickCommit(message, allowSecrets, commitOptions)
-          : await repoStore.commit(message, isAmending, allowSecrets, commitOptions),
+          ? await repoStore.quickCommit(message, overrideApproval, commitOptions)
+          : await repoStore.commit(message, isAmending, overrideApproval, commitOptions),
         epoch,
       );
     } finally {
@@ -394,6 +415,7 @@
     if (isImeComposition(event)) return;
     if (!(event.metaKey || event.ctrlKey) || event.key !== "Enter") return;
     event.preventDefault();
+    if (commitBusy) return;
     if (event.shiftKey && !isAmending) {
       includeUnstaged = true;
       void handleCommit(true);
@@ -614,26 +636,30 @@
     </div>
   {/if}
 
-  {#if isCommitting}
+  {#if commitBusy}
     <HookRunNotice />
   {/if}
 
   <!-- The refusal's text names shape, path and line only; the toast announces
        it like any commit error. -->
   {#if commitError?.kind === "secret_scan_blocked"}
-    <div data-secret-scan-blocked class="flex flex-col gap-1.5">
+    {@const approval = commitError.overrideApproval}
+    <div role="alert" data-secret-scan-blocked class="flex flex-col gap-1.5">
       <div class="text-micro text-danger whitespace-pre-wrap font-mono leading-relaxed">{commitError.message}</div>
       <div class="flex items-center gap-1.5">
-        <button
-          type="button"
-          class="gp-btn"
-          data-size="sm"
-          data-variant="danger"
-          title="Commit without the secret scan's approval. Anything credential-shaped stays in history even after it is removed."
-          onclick={() => { commitError = null; void handleCommit(lastAttemptQuick, true); }}
-        >
-          Commit anyway
-        </button>
+        {#if approval}
+          <button
+            type="button"
+            class="gp-btn"
+            data-size="sm"
+            data-variant="danger"
+            disabled={commitBusy}
+            title="Commit without the secret scan's approval. Anything credential-shaped stays in history even after it is removed."
+            onclick={() => { commitError = null; void handleCommit(lastAttemptQuick, approval); }}
+          >
+            Commit anyway
+          </button>
+        {/if}
         <button
           type="button"
           class="gp-btn"
@@ -651,7 +677,7 @@
       onDismiss={() => { commitError = null; void focusMessage(); }}
     />
   {:else if commitError}
-    <div class="text-micro text-danger whitespace-pre-wrap font-mono leading-relaxed">{commitError.message}</div>
+    <div role="alert" class="text-micro text-danger whitespace-pre-wrap font-mono leading-relaxed">{commitError.message}</div>
   {:else if lastVerdict}
     <div
       class="text-micro flex flex-col gap-0.5 {lastVerdict.status === 'unchecked'
@@ -770,12 +796,18 @@
         type="button"
         onclick={() => void handleCommit()}
         disabled={commitDisabled}
+        aria-busy={commitBusy}
         title={commitTitle}
         class="gp-btn min-w-0 flex-1 justify-center rounded-none shadow-none whitespace-nowrap"
         data-variant="primary"
       >
-        <Send size={12} />
-        <span>{amendKeepMessage ? "Amend (keep message)" : isAmending ? `Amend (${commitCount})` : `${quickCommit ? "Commit all" : "Commit"} (${commitCount})`}</span>
+        {#if commitBusy}
+          <Loader size={12} class="animate-spin" aria-hidden="true" />
+          <span>{isAmending ? "Amending…" : quickCommit ? "Committing all…" : "Committing…"}</span>
+        {:else}
+          <Send size={12} />
+          <span>{amendKeepMessage ? "Amend (keep message)" : isAmending ? `Amend (${commitCount})` : `${quickCommit ? "Commit all" : "Commit"} (${commitCount})`}</span>
+        {/if}
       </button>
       <!-- Dims with Commit: a full-strength rule across a disabled pill read
            as a live seam. -->

@@ -10,6 +10,7 @@ import { emptyThread } from "../../mavi/reduce";
 import type { MaviAttachmentDraft, MaviAttachmentInfo, ThreadState } from "../../mavi/types";
 
 const attachmentBarSource = readFileSync(new URL("./MaviAttachmentBar.svelte", import.meta.url), "utf8");
+const composerInputSource = readFileSync(new URL("../../mavi/composerInput.svelte.ts", import.meta.url), "utf8");
 const composerSource = readFileSync(new URL("./MaviComposer.svelte", import.meta.url), "utf8");
 const newThreadSource = readFileSync(new URL("./MaviNewThread.svelte", import.meta.url), "utf8");
 const viewSource = readFileSync(new URL("./MaviView.svelte", import.meta.url), "utf8");
@@ -168,28 +169,57 @@ describe("MaviComposer attachments", () => {
     expect(html).toContain('title="2 attached"');
   });
 
+  it("compiles cleanly without warnings", () => {
+    const { warnings } = compile(composerSource, { generate: "client", filename: "MaviComposer.svelte" });
+    expect(warnings).toEqual([]);
+  });
+
   it("wires /attach, isTauri picker vs file input, window drag reset, Escape guard, paste, and clearing on send", () => {
-    expect(composerSource).toContain('cmd.id === "attach"');
+    expect(composerInputSource).toContain('cmd.id === "attach"');
+    expect(composerInputSource).toContain('input.value = ""');
+    expect(composerInputSource).toContain("#dragDepth = 0");
+    expect(composerInputSource).toContain('event.key === "Escape" && !this.text && this.#options.onEscapeEmpty');
+    expect(composerInputSource).toContain("terminalDropZones.currentInAppDrag()");
+    expect(composerInputSource).toContain('types.includes("application/x-waylode-filepath")');
+    expect(composerInputSource).toContain("terminalDropZones.endInAppDrag()");
+    expect(composerInputSource).toContain("extractClipboardImageFiles(event.clipboardData)");
+
+    expect(composerSource).toContain("createComposerInput({");
+    expect(composerSource).toContain("onAttachTrigger: () => triggerAttach()");
     expect(composerSource).toContain("isTauri() && onPickFiles");
     expect(composerSource).toContain("await onPickFiles()");
     expect(composerSource).toContain("fileInputEl?.click()");
-    expect(composerSource).toContain('input.value = ""');
-    expect(composerSource).toContain("let dragDepth = 0");
-    expect(composerSource).toContain("<svelte:window ondragend={resetDrag} ondrop={resetDrag} onblur={resetDrag} />");
-    expect(composerSource).toContain("{#if localDragOver && !dropActive}");
-    expect(composerSource).toContain("event.key === \"Escape\" && working && !text && attachments.length === 0");
-    expect(composerSource).toContain("terminalDropZones.currentInAppDrag()");
-    expect(composerSource).toContain('types.includes("application/x-waylode-filepath")');
-    expect(composerSource).toContain("terminalDropZones.endInAppDrag()");
-    expect(composerSource).toContain("extractClipboardImageFiles(event.clipboardData)");
+    expect(composerSource).toContain("onchange={input.handleFileInputChange}");
+    expect(composerSource).toContain("<svelte:window ondragend={input.resetDrag} ondrop={input.resetDrag} onblur={input.resetDrag} />");
+    expect(composerSource).toContain("{#if input.localDragOver && !dropActive}");
+    expect(composerSource).toContain("working && attachments.length === 0 ? () => stop() : undefined");
+    expect(composerSource).toContain("onpaste={input.handlePaste}");
     expect(composerSource).toContain("await onSend(value, sentAttachments)");
     expect(composerSource).toContain("onAttachmentsChange?.(attachments.filter((a) => !sentIds.has(a.id)))");
+    for (const symbol of [
+      "hasAcceptedDrag",
+      "handleDragEnter",
+      "handleDragOver",
+      "handleDragLeave",
+      "handleDrop",
+      "handlePaste",
+      "applyReplacement",
+      "insertTrigger",
+      "triggerSuppressed",
+    ]) {
+      expect(composerSource).not.toContain(`function ${symbol}`);
+    }
     // Ensure the pre-existing 1-line deletion in .mavi-composer-wrap stays preserved.
     expect(composerSource).not.toContain("linear-gradient(to bottom, transparent, rgb(var(--c-bg)) 18px)");
   });
 });
 
 describe("MaviNewThread attachments", () => {
+  it("compiles cleanly without warnings", () => {
+    const { warnings } = compile(newThreadSource, { generate: "client", filename: "MaviNewThread.svelte" });
+    expect(warnings).toEqual([]);
+  });
+
   it("renders Paperclip button, hidden file input, attachment bar, and suppresses duplicate drop cue under dropActive", () => {
     const html = render(MaviNewThread, {
       props: {
@@ -205,23 +235,39 @@ describe("MaviNewThread attachments", () => {
     expect(html).toContain("mavi-hero-drop");
     expect(html).not.toContain("Drop files to attach");
     expect(html).toContain("diagram.png");
-    expect(newThreadSource).toContain("(message.trim().length > 0 || attachments.length > 0)");
+    expect(newThreadSource).toContain("(input.text.trim().length > 0 || attachments.length > 0)");
   });
 
   it("wires attachPaths/attachFiles exports, planPathAttachments, window drag reset, agy notice, and SSH note", () => {
+    expect(newThreadSource).toContain("createComposerInput({");
     expect(newThreadSource).toContain("export async function attachPaths(");
     expect(newThreadSource).toContain("export async function attachFiles(");
     expect(newThreadSource).toContain("planPathAttachments(attachments, paths)");
-    expect(newThreadSource).toContain("<svelte:window ondragend={resetDrag} ondrop={resetDrag} onblur={resetDrag} />");
-    expect(newThreadSource).toContain("{#if localDragOver && !dropActive}");
-    expect(newThreadSource).toContain('cmd.id === "attach"');
-    expect(newThreadSource).toContain('types.includes("application/x-waylode-filepath")');
-    expect(newThreadSource).toContain("terminalDropZones.endInAppDrag()");
-    expect(newThreadSource).toContain("extractClipboardImageFiles(event.clipboardData)");
+    expect(newThreadSource).toContain("<svelte:window ondragend={input.resetDrag} ondrop={input.resetDrag} onblur={input.resetDrag} />");
+    expect(newThreadSource).toContain("{#if input.localDragOver && !dropActive}");
+    expect(newThreadSource).toContain("onAttachTrigger: () => pickFiles()");
+    expect(newThreadSource).toContain("onDropPaths: (paths) => attachPaths(paths)");
+    expect(newThreadSource).toContain("onDropFiles: (files) => attachFiles(files)");
+    expect(newThreadSource).toContain("onchange={input.handleFileInputChange}");
+    expect(newThreadSource).toContain("onpaste={input.handlePaste}");
     expect(newThreadSource).toContain("formatAttachmentsForPlainPrompt(finalMessage, attachments, repoPath)");
     expect(newThreadSource).toContain("attachments: supportsAttachments && attachments.length > 0 ? [...attachments] : undefined");
     expect(newThreadSource).toContain("Local file paths cannot be read directly on the remote SSH host; inline images still work.");
     expect(newThreadSource).toContain("Clipboard images without a file path can't be sent directly to Antigravity; save the image to a file first.");
+    for (const symbol of [
+      "hasAcceptedDrag",
+      "handleDragEnter",
+      "handleDragOver",
+      "handleDragLeave",
+      "handleDrop",
+      "handlePaste",
+      "applyReplacement",
+      "insertTrigger",
+      "triggerSuppressed",
+    ]) {
+      expect(newThreadSource).not.toContain(`function ${symbol}`);
+      expect(newThreadSource).not.toContain(`let ${symbol}`);
+    }
   });
 });
 

@@ -12,7 +12,7 @@ use crate::engine::process::{
 use crate::ipc_error::{CommandError, IpcErrorKind};
 use crate::leak_scan::range::{guard_push as guard_pushed_secrets, PushRefs};
 use crate::leak_scan::staged::guard_commit as guard_staged_secrets;
-pub use crate::leak_scan::staged::Policy as SecretPolicy;
+pub use crate::leak_scan::staged::{OverrideApproval, Policy as SecretPolicy};
 use crate::stack::{ParsedStackConfig, StackBranchMeta};
 use crate::storage::commit_graph::{CommitGraphWriteOutcome, CommitGraphWritePlan};
 use serde::{Deserialize, Serialize};
@@ -338,6 +338,16 @@ pub struct CommitOptions {
     pub signing_mode: CommitSigningMode,
     pub signing_key: Option<String>,
     pub signoff: bool,
+}
+
+/// Returns true when `git stash push` exited 0 without creating a stash entry.
+/// Matches exact trimmed lines so a user stash message containing the phrase
+/// ("Saved working directory and index state On main: No local changes to save")
+/// is never misclassified as a no-op.
+fn is_stash_noop_output(output: &str) -> bool {
+    output
+        .lines()
+        .any(|line| line.trim().eq_ignore_ascii_case("No local changes to save"))
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -2229,6 +2239,12 @@ Unset the local override with `git config --local --unset-all user.name` and \
         if !unmerged.trim().is_empty() {
             return Err("Resolve merge conflicts before committing.".into());
         }
+        // Stage working-tree changes under the mutation lock before running
+        // the secret gate. On `SecretPolicy::HumanOverride(approval)`,
+        // `guard_staged_secrets` re-scans the resulting index and verifies its
+        // live tree OID matches `approval.object_digest`; any file created or
+        // modified after the refusal produces a different tree OID and fails
+        // closed with a fresh refusal instead of committing unscanned bytes.
         git_text(repo, Self::QUICK_COMMIT_ADD_ARGV)?;
         guard_staged_secrets(repo, &[], secrets)?;
         Self::commit_inner(repo, message, false, options)
@@ -2525,20 +2541,6 @@ Unset the local override with `git config --local --unset-all user.name` and \
         ]
     }
 
-    /// Git's argv for `apply --reverse --unidiff-zero --recount -`: the line
-    /// selective working-tree discard judges and
-    /// [`Self::apply_patch_to_worktree_reverse`] runs.
-    pub fn apply_patch_to_worktree_reverse_argv() -> Vec<&'static str> {
-        vec![
-            "git",
-            "apply",
-            "--reverse",
-            "--unidiff-zero",
-            "--recount",
-            "-",
-        ]
-    }
-
     /// Git's argv for applying a patch to the working tree or index.
     /// Shared by `cmd_patch_apply_session` (for `guard`) and [`Self::apply_patch_content`].
     pub fn apply_patch_argv(index_only: bool, three_way: bool, reject: bool) -> Vec<&'static str> {
@@ -2635,6 +2637,13 @@ Unset the local override with `git config --local --unset-all user.name` and \
             }
         }
         Ok(argv)
+    }
+
+    /// Git's argv for `apply --unidiff-zero --recount -`: the line selective
+    /// worktree discard judges and [`Self::apply_patch_to_worktree`] runs. It
+    /// takes no input, so there is nothing to validate.
+    pub fn apply_patch_to_worktree_argv() -> Vec<&'static str> {
+        vec!["git", "apply", "--unidiff-zero", "--recount", "-"]
     }
 
     /// Git's argv for creating a tag (annotated when `message` is given),
@@ -3168,20 +3177,6 @@ Unset the local override with `git config --local --unset-all user.name` and \
         Ok(registered || killed > 0)
     }
 
-    pub fn apply_patch_to_worktree_reverse(
-        repo_path: &str,
-        patch_content: &str,
-    ) -> Result<(), CommandError> {
-        let repo = validate_repo(repo_path)?;
-        let _repo_lock = repo_mutation_lock(&repo);
-        let _guard = _repo_lock
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let argv = Self::apply_patch_to_worktree_reverse_argv();
-        git_with_stdin(&repo, &argv[1..], patch_content.as_bytes())?;
-        Ok(())
-    }
-
     /// Applies patch text to the working tree or index under `repo_mutation_lock`.
     pub fn apply_patch_content(
         repo_path: &str,
@@ -3366,6 +3361,22 @@ Unset the local override with `git config --local --unset-all user.name` and \
                 Ok(build_export_preview(&repo, options, combined, file_names))
             }
         }
+    }
+
+    /// Applies a selective patch directly to the working tree under the
+    /// repository mutation lock (used by selective hunk/line discard).
+    pub fn apply_patch_to_worktree(
+        repo_path: &str,
+        patch_content: &str,
+    ) -> Result<(), CommandError> {
+        let repo = validate_repo(repo_path)?;
+        let _repo_lock = repo_mutation_lock(&repo);
+        let _guard = _repo_lock
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let argv = Self::apply_patch_to_worktree_argv();
+        git_with_stdin(&repo, &argv[1..], patch_content.as_bytes())?;
+        Ok(())
     }
 
     pub fn execute_rebase_sequence(
@@ -4048,8 +4059,9 @@ Unset the local override with `git config --local --unset-all user.name` and \
 
     /// [`Self::push_planned`], with the secret scan of the commits the push
     /// would send run under the repository lock just before it.
-    /// [`SecretPolicy::HumanOverride`] skips the scan, and only the "Push
-    /// anyway" button reaches it.
+    /// [`SecretPolicy::HumanOverride`] re-scans and verifies the reviewed
+    /// [`OverrideApproval`] before proceeding, and only the "Push anyway"
+    /// action reaches it.
     pub fn push_planned_with_policy(
         repo_path: &str,
         args: &[String],
@@ -4832,7 +4844,11 @@ Unset the local override with `git config --local --unset-all user.name` and \
         Self::refuse_if_parked(&repo, "stash")?;
         let argv = options.argv(message);
         let args: Vec<&str> = argv.iter().skip(1).map(String::as_str).collect();
-        git_text(&repo, &args)
+        let output = git_text(&repo, &args)?;
+        if is_stash_noop_output(&output) {
+            return Err("No local changes to stash.".into());
+        }
+        Ok(output)
     }
 
     /// Refuses when the worktree is already parked mid-operation, naming it.
@@ -4859,22 +4875,27 @@ Unset the local override with `git config --local --unset-all user.name` and \
     /// line. `--` is not applicable (these take revisions, not paths), so the
     /// leading-dash rejection in `validate_oid_or_revision` is what keeps a
     /// commit-ish from turning into a flag.
-    pub fn replay_argv<'a>(
-        subcommand: &'a str,
-        commits: &'a [String],
+    pub fn replay_argv(
+        subcommand: &str,
+        commits: &[String],
         no_commit: bool,
-    ) -> Vec<&'a str> {
-        let mut argv = vec!["git", subcommand];
+        mainline: Option<u32>,
+    ) -> Vec<String> {
+        let mut argv = vec!["git".to_string(), subcommand.to_string()];
         if no_commit {
-            argv.push("--no-commit");
+            argv.push("--no-commit".to_string());
         } else {
             // Both verbs open an editor for the message by default. The editor
             // is pinned to `true` process-wide, but saying `--no-edit` here
             // makes the intent explicit in the line the gate judges.
-            argv.push("--no-edit");
+            argv.push("--no-edit".to_string());
+        }
+        if let Some(parent) = mainline {
+            argv.push("-m".to_string());
+            argv.push(parent.to_string());
         }
         for commit in commits {
-            argv.push(commit.as_str());
+            argv.push(commit.clone());
         }
         argv
     }
@@ -4911,8 +4932,9 @@ Unset the local override with `git config --local --unset-all user.name` and \
         repo_path: &str,
         commits: &[String],
         no_commit: bool,
+        mainline: Option<u32>,
     ) -> Result<String, CommandError> {
-        Self::replay(repo_path, "cherry-pick", commits, no_commit)
+        Self::replay(repo_path, "cherry-pick", commits, no_commit, mainline)
     }
 
     /// Records the inverse of `commits` as new commits. Same parked-on-conflict
@@ -4921,8 +4943,9 @@ Unset the local override with `git config --local --unset-all user.name` and \
         repo_path: &str,
         commits: &[String],
         no_commit: bool,
+        mainline: Option<u32>,
     ) -> Result<String, CommandError> {
-        Self::replay(repo_path, "revert", commits, no_commit)
+        Self::replay(repo_path, "revert", commits, no_commit, mainline)
     }
 
     fn replay(
@@ -4930,9 +4953,20 @@ Unset the local override with `git config --local --unset-all user.name` and \
         subcommand: &str,
         commits: &[String],
         no_commit: bool,
+        mainline: Option<u32>,
     ) -> Result<String, CommandError> {
         let repo = validate_repo(repo_path)?;
         Self::validate_replay_commits(commits)?;
+        if let Some(parent) = mainline {
+            if parent == 0 {
+                return Err("Mainline parent number must be at least 1".into());
+            }
+            if commits.len() > 1 {
+                return Err(
+                    "Mainline parent can only be specified when replaying a single commit".into(),
+                );
+            }
+        }
         let _repo_lock = repo_mutation_lock(&repo);
         let _guard = _repo_lock
             .lock()
@@ -4943,8 +4977,9 @@ Unset the local override with `git config --local --unset-all user.name` and \
         if !no_commit {
             Self::refuse_fixture_identity(&repo, false)?;
         }
-        let argv = Self::replay_argv(subcommand, commits, no_commit);
-        git_text(&repo, &argv[1..])
+        let argv = Self::replay_argv(subcommand, commits, no_commit, mainline);
+        let refs: Vec<&str> = argv.iter().map(String::as_str).collect();
+        git_text(&repo, &refs[1..])
     }
 
     /// Renders the argv for a reset. Shared by the gate and the executor.
@@ -8530,7 +8565,7 @@ mod tests {
         assert_refused(
             dir.path(),
             "cherry-pick",
-            GitWriter::cherry_pick(repo, std::slice::from_ref(&side), false),
+            GitWriter::cherry_pick(repo, std::slice::from_ref(&side), false, None),
         );
         assert_refused(
             dir.path(),
@@ -8539,6 +8574,7 @@ mod tests {
                 repo,
                 &[git_stdout(dir.path(), &["rev-parse", "HEAD"])],
                 false,
+                None,
             ),
         );
         assert_refused(
@@ -8584,7 +8620,7 @@ mod tests {
         let (dir, side) = guarded_checkout_with_a_fixture_identity();
         let repo = dir.path().to_str().unwrap();
         GitWriter::create_tag(repo, "light", None, None).expect("a lightweight tag has no tagger");
-        GitWriter::cherry_pick(repo, std::slice::from_ref(&side), true)
+        GitWriter::cherry_pick(repo, std::slice::from_ref(&side), true, None)
             .expect("--no-commit records nothing");
         git_ok(dir.path(), &["reset", "-q", "--hard"]);
         git_ok(dir.path(), &["switch", "-q", "-c", "behind", "main~1"]);
@@ -8595,6 +8631,100 @@ mod tests {
             git_stdout(dir.path(), &["rev-parse", "HEAD"]),
             git_stdout(dir.path(), &["rev-parse", "main"])
         );
+    }
+
+    #[test]
+    fn replay_argv_renders_mainline_before_commit_oids() {
+        let commits = vec!["abc1234".to_string()];
+        assert_eq!(
+            GitWriter::replay_argv("cherry-pick", &commits, false, None),
+            vec!["git", "cherry-pick", "--no-edit", "abc1234"]
+        );
+        assert_eq!(
+            GitWriter::replay_argv("cherry-pick", &commits, false, Some(1)),
+            vec!["git", "cherry-pick", "--no-edit", "-m", "1", "abc1234"]
+        );
+        assert_eq!(
+            GitWriter::replay_argv("revert", &commits, true, Some(2)),
+            vec!["git", "revert", "--no-commit", "-m", "2", "abc1234"]
+        );
+    }
+
+    #[test]
+    fn replay_rejects_zero_mainline_and_multi_commit_mainline() {
+        let dir = init_repo_with_commit();
+        let repo = dir.path().to_str().unwrap();
+        let head = git_stdout(dir.path(), &["rev-parse", "HEAD"]);
+
+        let zero_err = GitWriter::cherry_pick(repo, std::slice::from_ref(&head), false, Some(0))
+            .expect_err("parent index 0 must be rejected");
+        assert!(
+            zero_err.message().contains("at least 1"),
+            "unexpected error: {}",
+            zero_err.message()
+        );
+
+        let multi_err = GitWriter::revert(repo, &[head.clone(), head], false, Some(1))
+            .expect_err("mainline with multiple commits must be rejected");
+        assert!(
+            multi_err.message().contains("single commit"),
+            "unexpected error: {}",
+            multi_err.message()
+        );
+    }
+
+    #[test]
+    fn replay_merge_commit_with_mainline_and_no_commit() {
+        let dir = init_repo_with_commit();
+        let repo = dir.path().to_str().unwrap();
+
+        // Create a feature branch, commit a file, then create a non-ff merge on main.
+        git_ok(dir.path(), &["switch", "-q", "-c", "feature"]);
+        std::fs::write(dir.path().join("feature.txt"), "from feature\n").unwrap();
+        git_ok(dir.path(), &["add", "--", "feature.txt"]);
+        git_ok(dir.path(), &["commit", "-q", "-m", "add feature"]);
+
+        git_ok(dir.path(), &["switch", "-q", "main"]);
+        std::fs::write(dir.path().join("main.txt"), "from main\n").unwrap();
+        git_ok(dir.path(), &["add", "--", "main.txt"]);
+        git_ok(dir.path(), &["commit", "-q", "-m", "update main"]);
+        let before_merge = git_stdout(dir.path(), &["rev-parse", "HEAD"]);
+
+        git_ok(
+            dir.path(),
+            &["merge", "-q", "--no-ff", "feature", "-m", "Merge feature"],
+        );
+        let merge_oid = git_stdout(dir.path(), &["rev-parse", "HEAD"]);
+
+        // 1. Revert the merge commit with mainline=1 and --no-commit: stages removal without moving HEAD.
+        GitWriter::revert(repo, std::slice::from_ref(&merge_oid), true, Some(1))
+            .expect("revert merge with --no-commit and -m 1");
+        assert_eq!(git_stdout(dir.path(), &["rev-parse", "HEAD"]), merge_oid);
+        assert!(!dir.path().join("feature.txt").exists());
+        git_ok(dir.path(), &["reset", "-q", "--hard", "HEAD"]);
+        assert!(dir.path().join("feature.txt").exists());
+
+        // 2. Revert the merge commit with mainline=1 and commit it: moves HEAD and removes feature.txt.
+        GitWriter::revert(repo, std::slice::from_ref(&merge_oid), false, Some(1))
+            .expect("revert merge with -m 1");
+        let after_revert = git_stdout(dir.path(), &["rev-parse", "HEAD"]);
+        assert_ne!(after_revert, merge_oid);
+        assert!(!dir.path().join("feature.txt").exists());
+
+        // 3. Cherry-pick the merge commit onto a fresh branch at before_merge with --no-commit.
+        git_ok(dir.path(), &["switch", "-q", "-c", "target", &before_merge]);
+        assert!(!dir.path().join("feature.txt").exists());
+        GitWriter::cherry_pick(repo, std::slice::from_ref(&merge_oid), true, Some(1))
+            .expect("cherry-pick merge with --no-commit and -m 1");
+        assert_eq!(git_stdout(dir.path(), &["rev-parse", "HEAD"]), before_merge);
+        assert!(dir.path().join("feature.txt").exists());
+        git_ok(dir.path(), &["reset", "-q", "--hard", "HEAD"]);
+
+        // 4. Cherry-pick the merge commit with mainline=1 and commit it.
+        GitWriter::cherry_pick(repo, std::slice::from_ref(&merge_oid), false, Some(1))
+            .expect("cherry-pick merge with -m 1");
+        assert_ne!(git_stdout(dir.path(), &["rev-parse", "HEAD"]), before_merge);
+        assert!(dir.path().join("feature.txt").exists());
     }
 
     #[test]
@@ -9517,8 +9647,10 @@ mod tests {
             }],
         };
 
-        let patch = crate::diff::patch_builder::PatchBuilder::build_discard_patch(&file_patch);
-        GitWriter::apply_patch_to_worktree_reverse(path, &patch)
+        let reverse =
+            crate::diff::patch_builder::PatchBuilder::build_worktree_reverse_patch(&file_patch)
+                .expect("reverse worktree patch should build");
+        GitWriter::apply_patch_to_worktree(path, &reverse.patch)
             .expect("reverse selective discard patch should apply cleanly");
         assert_eq!(
             std::fs::read_to_string(dir.path().join("tracked.txt")).unwrap(),
@@ -12661,6 +12793,17 @@ mod tests {
     }
 
     #[test]
+    fn stash_save_rejects_clean_tree_noop_instead_of_succeeding_silently() {
+        let dir = init_test_repo();
+        let err = GitWriter::stash_save(&repo_path(&dir), None).unwrap_err();
+        assert_eq!(err.message(), "No local changes to stash.");
+        assert!(is_stash_noop_output("No local changes to save\n"));
+        assert!(!is_stash_noop_output(
+            "Saved working directory and index state On main: No local changes to save\n"
+        ));
+    }
+
+    #[test]
     fn clone_progress_reads_git_phases_and_ignores_diagnostics() {
         let parse = CloneProgress::parse;
         assert_eq!(
@@ -14825,6 +14968,67 @@ mod move_path_leftovers {
             "{err:?}"
         );
         assert_eq!(std::fs::read_to_string(&path).unwrap(), future);
+    }
+
+    #[test]
+    fn apply_patch_to_worktree_updates_worktree_only_and_is_restorable_via_op_snapshot() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let root_str = root.to_string_lossy().to_string();
+        let init = std::process::Command::new("git")
+            .args(["init", "-q", "-b", "main"])
+            .current_dir(root)
+            .status()
+            .unwrap();
+        assert!(init.success(), "git init failed");
+        crate::test_support::trust_repo(root);
+        git_text(root, &["config", "user.email", "test@example.com"]).unwrap();
+        git_text(root, &["config", "user.name", "Test User"]).unwrap();
+        git_text(root, &["config", "commit.gpgsign", "false"]).unwrap();
+        std::fs::write(root.join("note.txt"), "line1\nline2\nline3\n").unwrap();
+        git_text(root, &["add", "--", "note.txt"]).unwrap();
+        git_text(root, &["commit", "-q", "-m", "seed"]).unwrap();
+
+        // Create both staged and unstaged changes so we verify index is untouched.
+        std::fs::write(root.join("note.txt"), "line1\nstaged\nline3\n").unwrap();
+        git_text(root, &["add", "--", "note.txt"]).unwrap();
+        std::fs::write(root.join("note.txt"), "line1\nstaged\nunstaged\nline3\n").unwrap();
+
+        let snap = GitWriter::record_op_snapshot(
+            &root_str,
+            "discard selective patch: note.txt",
+            None,
+            None,
+            &OpAsk::default(),
+        )
+        .expect("record pre-discard op snapshot");
+        assert!(snap.op_ref.starts_with("refs/gitpulse/ops/"));
+
+        let reverse_patch =
+            "--- a/note.txt\n+++ b/note.txt\n@@ -1,4 +1,3 @@\n line1\n staged\n-unstaged\n line3\n";
+        GitWriter::apply_patch_to_worktree(&root_str, reverse_patch)
+            .expect("apply reverse patch to worktree");
+
+        assert_eq!(
+            std::fs::read_to_string(root.join("note.txt")).unwrap(),
+            "line1\nstaged\nline3\n"
+        );
+        // Index keeps its staged content.
+        assert_eq!(
+            git_text(root, &["show", ":note.txt"]).unwrap(),
+            "line1\nstaged\nline3\n"
+        );
+        // Snapshot ref exists under refs/gitpulse/ops/.
+        let refs = git_text(
+            root,
+            &["for-each-ref", "--format=%(refname)", "refs/gitpulse/ops/"],
+        )
+        .unwrap();
+        assert!(
+            refs.lines().any(|r| r == snap.op_ref),
+            "missing {}",
+            snap.op_ref
+        );
     }
 }
 

@@ -11,9 +11,11 @@
 //! The transcript is a superset of the stream-json wire. Kept: the person's
 //! prompts (`user` with text content, as `mavi_user`), assistant blocks
 //! (`assistant`, as is), tool results (`user` with `tool_result` blocks; the
-//! `toolUseResult` field becomes the wire's `tool_use_result`), interruption
-//! markers, and compaction boundaries. Dropped: subagent side-chains,
-//! attachments, queue and cost bookkeeping, meta and local-command entries.
+//! `toolUseResult` field becomes the wire's `tool_use_result`), subagent
+//! side-chain `tool_use` and `tool_result` blocks (with `parent_tool_use_id`),
+//! interruption markers, and compaction boundaries. Dropped: side-chain prose,
+//! thinking blocks, and subagent prompts, attachments, queue and cost
+//! bookkeeping, meta and local-command entries.
 //! Turn ends are not recorded in a transcript; a synthetic `result` closes
 //! each turn before the next prompt (marked `mavi_history`, with no cost or
 //! duration, which the transcript does not say per turn).
@@ -45,6 +47,8 @@ pub(crate) struct History {
     pub turns: u32,
     /// Cumulative USD cost recorded in transcript `cost-state` entries.
     pub cost_usd: f64,
+    /// Whether the transcript exceeded `MAX_READ_BYTES` or `MAX_LINES`.
+    pub truncated: bool,
     /// The conversation being resumed, when this is a resume.
     pub resumed: Option<String>,
 }
@@ -225,6 +229,8 @@ pub(crate) enum RemoteLoad {
     /// Claude Code saved the conversation for another directory on the host,
     /// where alone it resumes.
     Elsewhere,
+    /// Claude Code saved no transcript with this id on the host.
+    Absent,
 }
 
 /// How long each ssh read of a remote resume may take.
@@ -251,9 +257,7 @@ pub(crate) fn load_remote(host: &str, dir: &str, conversation: &str) -> Result<R
     let path = match pick_remote_transcript(&String::from_utf8_lossy(&bytes), conversation)? {
         RemoteTranscript::Found(path) => path,
         RemoteTranscript::Elsewhere => return Ok(RemoteLoad::Elsewhere),
-        RemoteTranscript::Absent => {
-            return Err("Claude Code saved no conversation with this id on the host.".into())
-        }
+        RemoteTranscript::Absent => return Ok(RemoteLoad::Absent),
     };
     let (ok, bytes, over) = ssh::run_remote(
         host,
@@ -377,6 +381,32 @@ fn timestamp_ms(entry: &Value) -> Option<u64> {
     crate::ledger::ids::parse_event_time(entry.get("timestamp")?.as_str()?)
 }
 
+fn parent_tool_use_id(entry: &Value) -> Option<&str> {
+    entry
+        .get("parent_tool_use_id")
+        .or_else(|| entry.get("parentToolUseId"))
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+}
+
+/// Returns a copy of `entry.message` whose `content` array keeps only blocks
+/// matching `block_type`, or `None` if no such blocks exist.
+fn filtered_message_blocks(entry: &Value, block_type: &str) -> Option<Value> {
+    let message = entry.get("message")?.as_object()?;
+    let blocks = message.get("content")?.as_array()?;
+    let kept: Vec<Value> = blocks
+        .iter()
+        .filter(|b| b.get("type").and_then(Value::as_str) == Some(block_type))
+        .cloned()
+        .collect();
+    if kept.is_empty() {
+        return None;
+    }
+    let mut filtered = message.clone();
+    filtered.insert("content".into(), Value::Array(kept));
+    Some(Value::Object(filtered))
+}
+
 /// Converts transcript text into timeline lines. Pure, so it is tested
 /// against real transcript shapes.
 pub(crate) fn convert(text: &str, cut: bool) -> History {
@@ -399,7 +429,33 @@ pub(crate) fn convert(text: &str, cut: bool) -> History {
         let Ok(entry) = serde_json::from_str::<Value>(raw) else {
             continue;
         };
-        if entry.get("isSidechain").and_then(Value::as_bool) == Some(true) {
+        let is_sidechain = entry.get("isSidechain").and_then(Value::as_bool) == Some(true);
+        let parent_id = parent_tool_use_id(&entry);
+        if is_sidechain {
+            match entry.get("type").and_then(Value::as_str) {
+                Some("assistant") => {
+                    if let Some(message) = filtered_message_blocks(&entry, "tool_use") {
+                        let mut line = json!({"type": "assistant", "message": message});
+                        if let Some(pid) = parent_id {
+                            line["parent_tool_use_id"] = json!(pid);
+                        }
+                        out.push(line.to_string());
+                    }
+                }
+                Some("user") => {
+                    if let Some(message) = filtered_message_blocks(&entry, "tool_result") {
+                        let mut line = json!({"type": "user", "message": message});
+                        if let Some(result) = entry.get("toolUseResult").filter(|r| r.is_object()) {
+                            line["tool_use_result"] = result.clone();
+                        }
+                        if let Some(pid) = parent_id {
+                            line["parent_tool_use_id"] = json!(pid);
+                        }
+                        out.push(line.to_string());
+                    }
+                }
+                _ => {}
+            }
             continue;
         }
         match entry.get("type").and_then(Value::as_str) {
@@ -441,12 +497,19 @@ pub(crate) fn convert(text: &str, cut: bool) -> History {
                     if let Some(result) = entry.get("toolUseResult").filter(|r| r.is_object()) {
                         line["tool_use_result"] = result.clone();
                     }
+                    if let Some(pid) = parent_id {
+                        line["parent_tool_use_id"] = json!(pid);
+                    }
                     out.push(line.to_string());
                 }
             }
             Some("assistant") => {
                 if let Some(message) = entry.get("message").filter(|m| m.is_object()) {
-                    out.push(json!({"type": "assistant", "message": message}).to_string());
+                    let mut line = json!({"type": "assistant", "message": message});
+                    if let Some(pid) = parent_id {
+                        line["parent_tool_use_id"] = json!(pid);
+                    }
+                    out.push(line.to_string());
                 }
             }
             Some("system")
@@ -488,6 +551,7 @@ pub(crate) fn convert(text: &str, cut: bool) -> History {
         lines,
         turns,
         cost_usd,
+        truncated,
         resumed: None,
     }
 }
@@ -501,6 +565,7 @@ pub(crate) fn unavailable(reason: &str) -> History {
         )],
         turns: 0,
         cost_usd: 0.0,
+        truncated: false,
         resumed: None,
     }
 }
@@ -697,6 +762,7 @@ pub(crate) fn convert_archive(text: &str, cut: bool) -> Option<History> {
         // Archived `result` lines are replayed as-is, so their spend is
         // recounted from them rather than seeded here.
         cost_usd: 0.0,
+        truncated,
         resumed: None,
     })
 }
@@ -786,7 +852,7 @@ mod tests {
         );
         assert!(
             !history.lines.iter().any(|l| l.contains("subagent")),
-            "side-chains are dropped"
+            "side-chain prose is dropped"
         );
         assert!(
             !history.lines.iter().any(|l| l.contains("/clear")),
@@ -823,6 +889,84 @@ mod tests {
             false,
         );
         assert_eq!(no_cost.cost_usd, 0.0);
+    }
+
+    #[test]
+    fn sidechain_tool_calls_keep_parent_id_while_prose_and_prompts_stay_dropped() {
+        let transcript = [
+            json!({"type":"user","isSidechain":false,"message":{"role":"user","content":"Inspect the repo"}}),
+            json!({"type":"assistant","isSidechain":false,"message":{"id":"m1","content":[{"type":"tool_use","id":"task1","name":"Task","input":{"description":"Explore files"}}]}}),
+            // Subagent prompt (must be dropped and must not increment turns).
+            json!({"type":"user","isSidechain":true,"parentToolUseId":"task1","message":{"role":"user","content":"Explore the files for me"}}),
+            // Subagent assistant with mixed thinking, text, and tool_use: only tool_use is kept.
+            json!({"type":"assistant","isSidechain":true,"parentToolUseId":"task1","message":{"id":"sm1","content":[{"type":"thinking","thinking":"secret subagent thought"},{"type":"text","text":"subagent prose"},{"type":"tool_use","id":"sub1","name":"Edit","input":{"file_path":"/r/b.txt","old_string":"a","new_string":"b"}}]}}),
+            // Subagent tool_result with snake_case parent_tool_use_id and toolUseResult.
+            json!({"type":"user","isSidechain":true,"parent_tool_use_id":"task1","message":{"role":"user","content":[{"type":"text","text":"ignored sidechain text"},{"type":"tool_result","tool_use_id":"sub1","content":"updated"}]},"toolUseResult":{"filePath":"/r/b.txt","originalFile":"a","structuredPatch":[{"oldStart":1,"oldLines":1,"newStart":1,"newLines":1,"lines":["-a","+b"]}]}}),
+            // Subagent prose-only assistant (must be dropped).
+            json!({"type":"assistant","isSidechain":true,"parent_tool_use_id":"task1","message":{"id":"sm2","content":[{"type":"text","text":"subagent final answer"}]}}),
+            // Parent Task tool_result.
+            json!({"type":"user","isSidechain":false,"message":{"role":"user","content":[{"type":"tool_result","tool_use_id":"task1","content":"found everything"}]}}),
+        ]
+        .iter()
+        .map(Value::to_string)
+        .collect::<Vec<_>>()
+        .join("\n");
+
+        let history = convert(&transcript, false);
+        assert_eq!(
+            history.turns, 1,
+            "sidechain prompts must not increment turns"
+        );
+        let lines = parsed(&history);
+        let kinds: Vec<&str> = lines.iter().map(|l| l["type"].as_str().unwrap()).collect();
+        assert_eq!(
+            kinds,
+            vec![
+                "mavi_history",
+                "mavi_user",
+                "assistant", // Task tool_use
+                "assistant", // sidechain sub1 tool_use
+                "user",      // sidechain sub1 tool_result
+                "user",      // parent task1 tool_result
+                "result",
+                "mavi_history_end",
+            ]
+        );
+        // Sidechain assistant kept only tool_use and propagated parent_tool_use_id.
+        assert_eq!(lines[3]["parent_tool_use_id"], "task1");
+        let sub_blocks = lines[3]["message"]["content"].as_array().unwrap();
+        assert_eq!(sub_blocks.len(), 1);
+        assert_eq!(sub_blocks[0]["type"], "tool_use");
+        assert_eq!(sub_blocks[0]["id"], "sub1");
+        // Sidechain user kept only tool_result, parent_tool_use_id, and slimmed tool_use_result.
+        assert_eq!(lines[4]["parent_tool_use_id"], "task1");
+        let res_blocks = lines[4]["message"]["content"].as_array().unwrap();
+        assert_eq!(res_blocks.len(), 1);
+        assert_eq!(res_blocks[0]["type"], "tool_result");
+        assert_eq!(res_blocks[0]["tool_use_id"], "sub1");
+        assert_eq!(
+            lines[4]["tool_use_result"]["structuredPatch"][0]["lines"][1],
+            "+b"
+        );
+        assert!(lines[4]["tool_use_result"].get("originalFile").is_none());
+        // Sidechain prose, thinking, and prompts were all dropped.
+        assert!(!history
+            .lines
+            .iter()
+            .any(|l| l.contains("Explore the files")));
+        assert!(!history
+            .lines
+            .iter()
+            .any(|l| l.contains("secret subagent thought")));
+        assert!(!history.lines.iter().any(|l| l.contains("subagent prose")));
+        assert!(!history
+            .lines
+            .iter()
+            .any(|l| l.contains("subagent final answer")));
+        assert!(!history
+            .lines
+            .iter()
+            .any(|l| l.contains("ignored sidechain text")));
     }
 
     #[test]

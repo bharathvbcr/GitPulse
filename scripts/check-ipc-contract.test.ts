@@ -464,8 +464,11 @@ describe("annotated but unregistered commands", { timeout: 30_000 }, () => {
     // #172's follow-up (its cmd_mavi_harnesses, which its own bump recorded as
     // 474 against 473, was already counted above); several merged PRs added
     // commands without recording a bump, so this is a recount, not a sum.
+    // 586 recounted after the b2l1 side lane: #1028's cmd_runner_check_target
+    // and #1092's read-only cmd_mavi_history (both recorded on that lane), plus
+    // cmd_mavi_revert_hunk and #1138's cmd_replace_content (no bump recorded).
     // This is the annotated-command count `bun run check:ipc` reports.
-    expect(found.size).toBe(582);
+    expect(found.size).toBe(586);
     expect(found.has("cmd_turn_checkpoint_settings")).toBe(true);
     expect(found.has("cmd_turn_checkpoint_settings_save")).toBe(true);
     for (const editCmd of [

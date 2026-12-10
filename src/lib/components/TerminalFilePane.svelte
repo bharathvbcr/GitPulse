@@ -58,6 +58,7 @@
   import LanguageLogo from "./LanguageLogo.svelte";
   import { isCommitSearchChord } from "../views/commitFilter";
   import { isImeComposition } from "../keyboard/imeGuard";
+  import { hostPlatform } from "../stores/platformStore";
   import { extractSelectionSeed, triggerFileSearch } from "../files/fileSearchTarget";
   import { htmlViewModeRequest, matchHtmlViewMode } from "../files/htmlPreview";
   import { matchSvgViewMode, svgViewModeRequest } from "../files/svgPreview";
@@ -634,6 +635,15 @@
       event.key.toLowerCase() === "g" &&
       triggerFileSearch(paneRoot, "line")
     ) {
+      event.preventDefault();
+      event.stopPropagation();
+      return true;
+    }
+    const isMac = $hostPlatform.os === "macos";
+    const isReplaceChord =
+      (isMac && event.metaKey && event.altKey && !event.ctrlKey && !event.shiftKey && event.code === "KeyF") ||
+      (!isMac && event.ctrlKey && !event.metaKey && !event.altKey && !event.shiftKey && event.key.toLowerCase() === "h");
+    if (isReplaceChord && triggerFileSearch(paneRoot, "replace", extractSelectionSeed(null, paneRoot))) {
       event.preventDefault();
       event.stopPropagation();
       return true;

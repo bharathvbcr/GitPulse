@@ -4,23 +4,25 @@ import { densityStore } from "../densityStore";
 
 describe("densityStore", () => {
   beforeEach(() => {
-    densityStore.setDensity("spacious");
+    densityStore.setDensity("comfortable");
   });
 
-  it("defaults to spacious density mode", () => {
-    expect(get(densityStore)).toBe("spacious");
-  });
-
-  it("allows switching to compact density mode", () => {
+  it("exposes three-step density values directly", () => {
+    expect(get(densityStore)).toBe("comfortable");
     densityStore.setDensity("compact");
     expect(get(densityStore)).toBe("compact");
+    densityStore.setDensity("spacious");
+    expect(get(densityStore)).toBe("spacious");
   });
 
-  it("toggles between spacious and compact", () => {
+  it("cycles cleanly through compact -> comfortable -> spacious -> compact", () => {
+    densityStore.setDensity("compact");
+    expect(get(densityStore)).toBe("compact");
+    densityStore.toggle();
+    expect(get(densityStore)).toBe("comfortable");
+    densityStore.toggle();
     expect(get(densityStore)).toBe("spacious");
     densityStore.toggle();
     expect(get(densityStore)).toBe("compact");
-    densityStore.toggle();
-    expect(get(densityStore)).toBe("spacious");
   });
 });

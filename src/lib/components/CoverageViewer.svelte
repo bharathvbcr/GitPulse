@@ -1,7 +1,7 @@
 <script module lang="ts">
   import { createRepoPanelCache } from "../panels/repoPanelCache";
-  import { densityStore } from "../stores/densityStore";
-  import { rowHeight } from "../ui/density";
+  import { resolveRowHeight } from "../ui/density";
+  import { effectiveCssScale } from "../ui/uiScale";
   import type { CoverageReport, DiffFileCoverage, FileCoverageSummary } from "../coverage/types";
 
   // Survives the per-tab remount so revisiting the coverage view renders the
@@ -397,9 +397,16 @@
     coverageFilter = "all";
   }
 
+  const coverageFileRowHeight = $derived(
+    resolveRowHeight("coverageFile", $interfaceStore.density, $effectiveCssScale),
+  );
+  const coverageSourceRowHeight = $derived(
+    resolveRowHeight("coverageSource", $interfaceStore.density, $effectiveCssScale),
+  );
+
   function jumpMissed(direction: 1 | -1) {
     activeMissed = moveMissedBlock(missedBlocks, activeMissed, direction);
-    if (activeMissed !== null) sourceScrollTop = Math.max(0, (activeMissed - 3) * rowHeight("coverageSource", $densityStore));
+    if (activeMissed !== null) sourceScrollTop = Math.max(0, (activeMissed - 3) * coverageSourceRowHeight);
   }
 
   function coverageKey(event: KeyboardEvent) {
@@ -2569,7 +2576,7 @@
         {/if}
         <!-- Virtualized: the scan cap allows 4,000 files, and a keyed each of
              that size mounts ~20k nodes and re-diffs them on every selection. -->
-        <VirtualList items={sidebarRows} bind:scrollTop={fileScrollTop} rowHeight={rowHeight("coverageFile", $densityStore)} overscan={20} class="flex-1">
+        <VirtualList items={sidebarRows} bind:scrollTop={fileScrollTop} rowHeight={coverageFileRowHeight} overscan={20} class="flex-1">
           {#snippet row(item)}
             {#if item && item.kind === "dir"}
               {@const dir = item.dir}
@@ -2580,7 +2587,7 @@
                 onclick={() => toggleDir(dir.path)}
                 aria-expanded={item.expanded}
                 aria-label={`${dir.path}, ${counts.found > 0 && counts.percentage !== null ? formatCoveragePercent(counts.percentage) : "unmeasured"}, ${counts.missed} missed ${metricNoun}, ${dir.fileCount} ${dir.fileCount === 1 ? "file" : "files"}`}
-                style:height={`${rowHeight("coverageFile", $densityStore)}px`}
+                style:height={`${coverageFileRowHeight}px`}
                 style:padding-left={`${10 + item.depth * 12}px`}
                 class="w-full pr-2.5 rounded-full text-left flex items-center gap-1.5 transition-colors hover:bg-surfaceHover"
               >
@@ -2616,7 +2623,7 @@
                   ? `${file.path}, stale, prior ${measured ? formatCoveragePercent(file.percentage) : 'unmeasured'}`
                   : counts.found > 0 && counts.percentage !== null ? `${file.path}, ${formatCoveragePercent(counts.percentage)}, ${counts.missed} missed ${metricNoun}` : `${file.path}, unmeasured`}
                 aria-current={isSelected ? "true" : undefined}
-                style:height={`${rowHeight("coverageFile", $densityStore)}px`}
+                style:height={`${coverageFileRowHeight}px`}
                 style:padding-left={viewMode === "tree" ? `${10 + item.depth * 12}px` : undefined}
                 class="w-full {viewMode === 'tree' ? 'pr-2.5' : 'px-2.5'} rounded-full text-left flex items-center gap-2 transition-colors {isSelected ? 'bg-accent/15 ring-1 ring-inset ring-accent/30' : 'hover:bg-surfaceHover'}"
               >
@@ -2673,7 +2680,7 @@
             {/if}
           </div>
         {:else}
-          <VirtualList items={visibleDiffFiles} bind:scrollTop={fileScrollTop} rowHeight={rowHeight("coverageFile", $densityStore)} overscan={20} class="flex-1">
+          <VirtualList items={visibleDiffFiles} bind:scrollTop={fileScrollTop} rowHeight={coverageFileRowHeight} overscan={20} class="flex-1">
             {#snippet row(file)}
               {#if file}
                 {@const label = pathLabel(file.path)}
@@ -2685,7 +2692,7 @@
                   data-unmeasured={!file.instrumented ? "true" : undefined}
                   aria-label={`${file.path}, ${file.status}, ${!file.instrumented ? 'unmeasured' : file.changed_lines_found > 0 ? formatCoveragePercent(file.percentage) : 'no executable changed lines'}, ${missedDiff} uncovered changed lines`}
                   aria-current={selectedPath === file.path ? "true" : undefined}
-                  style:height={`${rowHeight("coverageFile", $densityStore)}px`}
+                  style:height={`${coverageFileRowHeight}px`}
                   class="w-full px-2.5 rounded-full text-left flex items-center gap-1.5 transition-colors {selectedPath === file.path ? 'bg-accent/15 ring-1 ring-inset ring-accent/30' : 'hover:bg-surfaceHover'}"
                 >
                   <span class="w-2 h-2 rounded-full shrink-0" style="background-color: {file.color_hex}"></span>
@@ -2952,14 +2959,14 @@
           </div>
         </div>
       {:else if sourceLines.length > 0}
-        <VirtualList items={sourceLines} contentWidth bind:scrollTop={sourceScrollTop} rowHeight={rowHeight("coverageSource", $densityStore)} overscan={15} class="flex-1 min-h-0">
+        <VirtualList items={sourceLines} contentWidth bind:scrollTop={sourceScrollTop} rowHeight={coverageSourceRowHeight} overscan={15} class="flex-1 min-h-0">
           {#snippet row(line, index)}
             {#if line !== undefined}
               {@const effectiveHits = !selectedIsStale ? hitMap.get(index + 1) : showStaleOverlay ? hitMap.get(index + 1) : undefined}
               {@const renderingStale = selectedIsStale && showStaleOverlay && effectiveHits !== undefined}
               {@const isActiveMissed = !!activeBlock && index + 1 >= activeBlock.start && index + 1 <= activeBlock.end}
               {@const diffChanged = isLineInRanges(index + 1, selectedDiffFile?.changed_ranges)}
-              <div data-coverage-line={index + 1} data-diff-changed={diffChanged ? "true" : undefined} data-coverage-stale-gutter={renderingStale ? "true" : undefined} data-missed-active={isActiveMissed ? "true" : undefined} class="flex items-center hover:bg-surfaceHover/40 {coverageHitClass(effectiveHits, renderingStale)}" class:ring-1={isActiveMissed} class:ring-inset={isActiveMissed} class:ring-accent={isActiveMissed} style:height={`${rowHeight("coverageSource", $densityStore)}px`}>
+              <div data-coverage-line={index + 1} data-diff-changed={diffChanged ? "true" : undefined} data-coverage-stale-gutter={renderingStale ? "true" : undefined} data-missed-active={isActiveMissed ? "true" : undefined} class="flex items-center hover:bg-surfaceHover/40 {coverageHitClass(effectiveHits, renderingStale)}" class:ring-1={isActiveMissed} class:ring-inset={isActiveMissed} class:ring-accent={isActiveMissed} style:height={`${coverageSourceRowHeight}px`}>
                 <span
                   class="w-1 self-stretch shrink-0 {diffChanged ? (effectiveHits === 0 ? 'bg-danger' : effectiveHits !== undefined && effectiveHits > 0 ? 'bg-ok' : 'bg-accent') : 'bg-transparent'}"
                   title={diffChanged ? "Changed in diff" : undefined}

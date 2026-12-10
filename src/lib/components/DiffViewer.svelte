@@ -20,9 +20,9 @@
   } from "../diff/highlight";
   import type { SupportedLanguage, SyntaxToken } from "../files/syntaxHighlight";
   import { get } from "svelte/store";
-  import { densityStore } from "../stores/densityStore";
   import { interfaceStore } from "../stores/interfaceStore";
-  import { rowHeight, scaledRowHeight } from "../ui/density";
+  import { resolveRowHeight } from "../ui/density";
+  import { effectiveCssScale } from "../ui/uiScale";
   import { extendVisibleLabel } from "../ui/accessibleLabel";
   import { isSurfaceShortcutEligible, isSurfaceShortcutVisible } from "../ui/shortcutGuards";
 
@@ -123,6 +123,7 @@
     ShieldCheck,
     Trash,
     TextWrap,
+    Undo2,
     X,
   } from "@lucide/svelte";
   import { harnessStore } from "../stores/harnessStore";
@@ -279,17 +280,29 @@
     type ReviewComment,
     type ReviewCommentSide,
   } from "../diff/reviewComments";
+  import {
+    commentsForAnchoredLine,
+    composerTargetFromLine,
+    composerTargetFromSelection,
+    countReviewCommentsByFile,
+    type CommentComposerTarget,
+    type LineAnchor,
+  } from "../diff/reviewCommentAnchor";
+  import ReviewCommentComposer from "./diff/ReviewCommentComposer.svelte";
   import { toastStore } from "../stores/toastStore";
+  import { askConfirm } from "../stores/modalStore";
   import { KEYMAP_ACTION_EVENT, keymapStore } from "../stores/keymapStore";
   import { isMacOS } from "../platform";
   import { reportFailure } from "../stores/mutationOutcome";
   import { observeResize } from "../dom/observeResize";
+  import { confirmAndDiscardFile } from "../files/discardFile";
+  import { hasUnstagedChanges } from "../files/fileStatus";
 
   // Fixed row geometry keeps the virtualized window math trivial and lets a
   // half-million-line agent diff render exactly like a twenty-line one.
   // Row height follows both Density and UI font scale so zoomed code never clips.
   let ROW_HEIGHT = $derived(
-    scaledRowHeight(rowHeight("diff", $densityStore), Math.round(($interfaceStore.uiFontScale || 1) * 100)),
+    resolveRowHeight("diff", $interfaceStore.density, $effectiveCssScale),
   );
   const OVERSCAN = 20;
   /** Beyond this, even the light parse stops being worth its memory. */
@@ -813,6 +826,20 @@
   let whitespaceView = $derived($repoStore.selectedIgnoreWhitespace);
   /** Hunk and line staging is off. Stage File works from the path, not these rows, so it stays on. */
   let stagingBlocked = $derived(truncatedSource || whitespaceView);
+  const mutationActivity = repoStore.mutationActivity;
+  let localPatchStaging = $state<{ repo: string | null; kind: "stage" | "unstage" } | null>(null);
+  let activePatchMutations = $derived(
+    $currentRepoPath ? ($mutationActivity[$currentRepoPath] ?? []) : [],
+  );
+  let isStagingPatch = $derived(
+    (localPatchStaging?.repo === $currentRepoPath && localPatchStaging.kind === "stage") ||
+      activePatchMutations.includes("stage-patch"),
+  );
+  let isUnstagingPatch = $derived(
+    (localPatchStaging?.repo === $currentRepoPath && localPatchStaging.kind === "unstage") ||
+      activePatchMutations.includes("unstage-patch"),
+  );
+  let isPatchStaging = $derived(isStagingPatch || isUnstagingPatch);
   let stagingBlockedReason = $derived(
     whitespaceView
       ? "Turn off Ignore whitespace to stage — this view hides whitespace-only changes"
@@ -1310,6 +1337,13 @@
       $repoStore.statuses.some((s) => s.path === $repoStore.selectedFilePath)
   );
   let isStaged = $derived($repoStore.selectedIsStaged);
+  let canDiscardSelectedFile = $derived(
+    isWorkingTreeFile &&
+      !isStaged &&
+      $repoStore.statuses.some(
+        (s) => s.path === $repoStore.selectedFilePath && hasUnstagedChanges(s),
+      )
+  );
 
   const viewedScopeKey = $derived(
     `${$currentRepoPath ?? ""}\u0000${currentCommitId ?? ""}\u0000${compareBase ?? ""}\u0000${isStaged ? "1" : "0"}`,
@@ -1325,20 +1359,8 @@
     `diff:${$currentRepoPath ?? ""}\u0000${currentCommitId ?? ""}\u0000${compareBase ?? ""}`,
   );
   const reviewComments = $derived($reviewCommentsStore[reviewScopeKey] ?? []);
-  const reviewCommentsByFile = $derived.by(() => {
-    const counts = new Map<string, number>();
-    for (const c of reviewComments) {
-      counts.set(c.filePath, (counts.get(c.filePath) ?? 0) + 1);
-    }
-    return counts;
-  });
-  let commentComposer = $state<{
-    filePath: string;
-    startLine: number;
-    endLine: number;
-    side: ReviewCommentSide;
-    snippet: string;
-  } | null>(null);
+  const reviewCommentsByFile = $derived(countReviewCommentsByFile(reviewComments));
+  let commentComposer = $state<CommentComposerTarget | null>(null);
   let commentDraftNote = $state("");
   let commentsDrawerOpen = $state(false);
   let sendingReviewComments = $state(false);
@@ -1394,12 +1416,7 @@
     }
   });
 
-  function lineAnchorInfo(index: number): {
-    filePath: string;
-    lineNumber: number;
-    side: ReviewCommentSide;
-    snippet: string;
-  } | null {
+  function lineAnchorInfo(index: number): LineAnchor | null {
     const line = lines[index];
     if (!line || line.type === "hdr" || line.type === "meta" || line.type === "binary") return null;
     const filePath = languagePathForLine(outline, index, activeViewedPath) ?? activeViewedPath ?? "";
@@ -1413,32 +1430,17 @@
   function openCommentForLine(index: number): void {
     const info = lineAnchorInfo(index);
     if (!info) return;
-    commentComposer = {
-      filePath: info.filePath,
-      startLine: info.lineNumber,
-      endLine: info.lineNumber,
-      side: info.side,
-      snippet: info.snippet,
-    };
+    commentComposer = composerTargetFromLine(info);
     commentDraftNote = "";
   }
 
   function openCommentForSelection(): void {
     if (selectedLines.size === 0) return;
     const indices = [...selectedLines].sort((a, b) => a - b);
-    const infos = indices.map((idx) => lineAnchorInfo(idx)).filter((v): v is NonNullable<typeof v> => v !== null);
-    if (infos.length === 0) return;
-    const first = infos[0];
-    const sameFile = infos.filter((i) => i.filePath === first.filePath);
-    const startLine = Math.min(...sameFile.map((i) => i.lineNumber));
-    const endLine = Math.max(...sameFile.map((i) => i.lineNumber));
-    commentComposer = {
-      filePath: first.filePath,
-      startLine,
-      endLine,
-      side: first.side,
-      snippet: sameFile.map((i) => i.snippet).join("\n"),
-    };
+    const infos = indices.map((idx) => lineAnchorInfo(idx)).filter((v): v is LineAnchor => v !== null);
+    const target = composerTargetFromSelection(infos);
+    if (!target) return;
+    commentComposer = target;
     commentDraftNote = "";
   }
 
@@ -1462,13 +1464,7 @@
     if (reviewComments.length === 0) return 0;
     const info = lineAnchorInfo(index);
     if (!info) return 0;
-    return reviewComments.filter(
-      (c) =>
-        c.filePath === info.filePath &&
-        c.side === info.side &&
-        info.lineNumber >= c.startLine &&
-        info.lineNumber <= c.endLine,
-    ).length;
+    return commentsForAnchoredLine(reviewComments, info.filePath, info.lineNumber, info.side).length;
   }
 
   function normalizeRepoPath(path: string | null | undefined): string {
@@ -2309,12 +2305,12 @@
         stepChange(-1);
         return true;
       case "diff.stage_line":
-        if (!isWorkingTreeFile || isStaged || stagingBlocked) return false;
+        if (!isWorkingTreeFile || isStaged || stagingBlocked || isPatchStaging) return false;
         if (selectedLines.size > 0) void stageSelected(true);
         else if (currentHunk) void stageHunk(currentHunk.index);
         return true;
       case "diff.unstage_line":
-        if (!isWorkingTreeFile || !isStaged || stagingBlocked) return false;
+        if (!isWorkingTreeFile || !isStaged || stagingBlocked || isPatchStaging) return false;
         if (selectedLines.size > 0) void stageSelected(false);
         else if (currentHunk) void stageHunk(currentHunk.index);
         return true;
@@ -2512,13 +2508,13 @@
         void openActiveInPreferredEditor();
         return;
       }
-      if (lower === "s" && isWorkingTreeFile && !isStaged && !stagingBlocked) {
+      if (lower === "s" && isWorkingTreeFile && !isStaged && !stagingBlocked && !isPatchStaging) {
         event.preventDefault();
         if (selectedLines.size > 0) void stageSelected(true);
         else if (currentHunk) void stageHunk(currentHunk.index);
         return;
       }
-      if (lower === "u" && isWorkingTreeFile && isStaged && !stagingBlocked) {
+      if (lower === "u" && isWorkingTreeFile && isStaged && !stagingBlocked && !isPatchStaging) {
         event.preventDefault();
         if (selectedLines.size > 0) void stageSelected(false);
         else if (currentHunk) void stageHunk(currentHunk.index);
@@ -2705,13 +2701,34 @@
     reportFailure(outcome, isStaged ? "Couldn't unstage the file" : "Couldn't stage the file");
   }
 
+  async function discardSelectedFile() {
+    const path = $repoStore.selectedFilePath;
+    if (!path || !canDiscardSelectedFile) return;
+    await confirmAndDiscardFile(path);
+  }
+
   async function stageHunk(hunkIndex: number) {
     if (stagingBlocked || !$repoStore.selectedFilePath) return;
+    if (isPatchStaging) return;
     const patch = buildFilePatchForHunk(lines, $repoStore.selectedFilePath, hunkIndex);
     if (!patch) return;
-    const outcome = await repoStore.stageSelectivePatch(patch, !isStaged);
-    if (!outcome.ok) return;
-    selectedLines = new Set();
+    const repo = $currentRepoPath;
+    const unstaging = isStaged;
+    localPatchStaging = { repo, kind: unstaging ? "unstage" : "stage" };
+    try {
+      const outcome = await repoStore.stageSelectivePatch(patch, !unstaging);
+      if (
+        !reportFailure(
+          outcome,
+          unstaging ? "Couldn't unstage the hunk" : "Couldn't stage the hunk",
+        )
+      ) {
+        return;
+      }
+      if ($currentRepoPath === repo) selectedLines = new Set();
+    } finally {
+      if (localPatchStaging?.repo === repo) localPatchStaging = null;
+    }
   }
 
   async function discardHunk(hunkIndex: number) {
@@ -2719,10 +2736,11 @@
     const filePath = $repoStore.selectedFilePath;
     const patch = buildFilePatchForHunk(lines, filePath, hunkIndex);
     if (!patch) return;
+    // Capture the repository target before the confirmation dialog yields.
     const target = repoStore.captureTarget();
     const confirmed = await askConfirm({
       title: "Discard hunk",
-      message: `Permanently discard this hunk in ${filePath}? This cannot be undone.`,
+      message: `Discard this unstaged hunk in ${filePath}? A restore snapshot will be saved before modifying the working tree.`,
       confirmLabel: "Discard hunk",
       destructive: true,
     });
@@ -2757,12 +2775,25 @@
   }
 
   async function stageSelected(isStaging: boolean) {
-    if (stagingBlocked || !$repoStore.selectedFilePath || selectedLines.size === 0) return;
+    if (stagingBlocked || isPatchStaging || !$repoStore.selectedFilePath || selectedLines.size === 0) return;
     const patch = buildFilePatchFromLines(lines, $repoStore.selectedFilePath, selectedLines);
     if (!patch) return;
-    const outcome = await repoStore.stageSelectivePatch(patch, isStaging);
-    if (!outcome.ok) return;
-    selectedLines = new Set();
+    const repo = $currentRepoPath;
+    localPatchStaging = { repo, kind: isStaging ? "stage" : "unstage" };
+    try {
+      const outcome = await repoStore.stageSelectivePatch(patch, isStaging);
+      if (
+        !reportFailure(
+          outcome,
+          isStaging ? "Couldn't stage the selected lines" : "Couldn't unstage the selected lines",
+        )
+      ) {
+        return;
+      }
+      if ($currentRepoPath === repo) selectedLines = new Set();
+    } finally {
+      if (localPatchStaging?.repo === repo) localPatchStaging = null;
+    }
   }
 
   async function discardSelected() {
@@ -2771,10 +2802,11 @@
     const count = selectedLines.size;
     const patch = buildFilePatchFromLines(lines, filePath, selectedLines);
     if (!patch) return;
+    // Capture the repository target before the confirmation dialog yields.
     const target = repoStore.captureTarget();
     const confirmed = await askConfirm({
       title: "Discard selected lines",
-      message: `Permanently discard ${count} selected line${count === 1 ? "" : "s"} in ${filePath}? This cannot be undone.`,
+      message: `Discard ${count} selected line${count === 1 ? "" : "s"} in ${filePath}? A restore snapshot will be saved before modifying the working tree.`,
       confirmLabel: "Discard selected",
       destructive: true,
     });
@@ -3240,6 +3272,18 @@
       {/if}
 
       {#if isWorkingTreeFile}
+        {#if canDiscardSelectedFile}
+          <button
+            type="button"
+            onclick={() => void discardSelectedFile()}
+            class="gp-btn text-danger"
+            data-size="sm"
+            title="Discard all uncommitted changes to this file"
+          >
+            <Undo2 size={13} />
+            <span>Discard file</span>
+          </button>
+        {/if}
         <button
           onclick={() => void toggleSelectedFileStaged()}
           class="gp-btn"
@@ -3727,6 +3771,7 @@
         bind:collapseViewed
         commentCounts={reviewCommentsByFile}
         onOpen={openRailEntry}
+        onDiscard={(entry) => void confirmAndDiscardFile(entry.path)}
         onCollapse={() => (railOpen = false)}
         width={railWidth}
         onResize={(next) => (railWidth = next)}
@@ -4036,56 +4081,12 @@
 
   <!-- Anchored comment composer -->
   {#if commentComposer}
-    <div
-      class="shrink-0 bg-surface px-3 py-2.5 font-sans text-xs space-y-2"
-      data-testid="diff-comment-composer"
-    >
-      <div class="flex items-center justify-between gap-2">
-        <span class="font-mono text-meta text-accent">
-          Review comment · {commentComposer.filePath}:{commentComposer.startLine}{commentComposer.endLine > commentComposer.startLine ? `-${commentComposer.endLine}` : ""}
-        </span>
-        <button
-          type="button"
-          class="gp-btn"
-          data-variant="ghost"
-          data-size="sm"
-          onclick={() => (commentComposer = null)}
-        >
-          Cancel
-        </button>
-      </div>
-      {#if commentComposer.snippet}
-        <pre class="max-h-20 overflow-auto rounded border border-edge bg-background px-2 py-1 font-mono text-micro text-textMuted">{commentComposer.snippet}</pre>
-      {/if}
-      <textarea
-        class="gp-field-multi w-full min-h-14 font-sans text-xs"
-        placeholder="Write review feedback for the agent…"
-        aria-label={`Review comment for ${commentComposer.filePath}:${commentComposer.startLine}`}
-        bind:value={commentDraftNote}
-        onkeydown={(e) => {
-          if ((e.metaKey || e.ctrlKey) && e.key === "Enter") {
-            e.preventDefault();
-            submitReviewComment();
-          } else if (e.key === "Escape") {
-            e.preventDefault();
-            commentComposer = null;
-          }
-        }}
-      ></textarea>
-      <div class="flex items-center justify-end gap-2">
-        <button
-          type="button"
-          class="gp-btn"
-          data-variant="primary"
-          data-size="sm"
-          disabled={!commentDraftNote.trim()}
-          data-testid="diff-comment-submit"
-          onclick={submitReviewComment}
-        >
-          Add comment
-        </button>
-      </div>
-    </div>
+    <ReviewCommentComposer
+      target={commentComposer}
+      bind:note={commentDraftNote}
+      onSubmit={submitReviewComment}
+      onCancel={() => (commentComposer = null)}
+    />
   {/if}
 
   <CheckpointTimelineDrawer
@@ -4151,9 +4152,17 @@
         </button>
         {#if isWorkingTreeFile}
           {#if isStaged}
-            <button onclick={() => stageSelected(false)} class="gp-btn" data-variant="primary" data-size="sm" disabled={stagingBlocked} title={stagingBlockedReason}>
+            <button
+              onclick={() => stageSelected(false)}
+              class="gp-btn"
+              data-variant="primary"
+              data-size="sm"
+              disabled={stagingBlocked || isPatchStaging}
+              aria-busy={isPatchStaging}
+              title={isPatchStaging ? "Unstaging…" : stagingBlockedReason}
+            >
               <Check size={12} />
-              <span>Unstage selected ({selectedLines.size})</span>
+              <span>{isPatchStaging ? "Unstaging…" : `Unstage selected (${selectedLines.size})`}</span>
             </button>
           {:else}
             <button
@@ -4169,9 +4178,17 @@
               <Trash size={12} />
               <span>Discard selected ({selectedLines.size})</span>
             </button>
-            <button onclick={() => stageSelected(true)} class="gp-btn" data-variant="primary" data-size="sm" disabled={stagingBlocked} title={stagingBlockedReason}>
+            <button
+              onclick={() => stageSelected(true)}
+              class="gp-btn"
+              data-variant="primary"
+              data-size="sm"
+              disabled={stagingBlocked || isPatchStaging}
+              aria-busy={isPatchStaging}
+              title={isPatchStaging ? "Staging…" : stagingBlockedReason}
+            >
               <Check size={12} />
-              <span>Stage selected ({selectedLines.size})</span>
+              <span>{isPatchStaging ? "Staging…" : `Stage selected (${selectedLines.size})`}</span>
             </button>
           {/if}
         {/if}
@@ -4427,12 +4444,13 @@
             {/if}
             <button
               onclick={() => stageHunk(index)}
-              disabled={stagingBlocked}
-              title={stagingBlockedReason}
+              disabled={stagingBlocked || isPatchStaging}
+              aria-busy={isPatchStaging}
+              title={isPatchStaging ? (isStaged ? "Unstaging…" : "Staging…") : stagingBlockedReason}
               class="gp-btn shrink-0 px-2! font-sans text-micro" data-size="sm"
               data-variant="ghost"
             >
-              {isStaged ? "Unstage hunk" : "Stage hunk"}
+              {isPatchStaging ? (isStaged ? "Unstaging…" : "Staging…") : isStaged ? "Unstage hunk" : "Stage hunk"}
             </button>
           </span>
         {/if}
@@ -4706,12 +4724,13 @@
             {/if}
             <button
               onclick={() => stageHunk(row.index)}
-              disabled={stagingBlocked}
-              title={stagingBlockedReason}
+              disabled={stagingBlocked || isPatchStaging}
+              aria-busy={isPatchStaging}
+              title={isPatchStaging ? (isStaged ? "Unstaging…" : "Staging…") : stagingBlockedReason}
               class="gp-btn shrink-0 px-2! font-sans text-micro" data-size="sm"
               data-variant="ghost"
             >
-              {isStaged ? "Unstage hunk" : "Stage hunk"}
+              {isPatchStaging ? (isStaged ? "Unstaging…" : "Staging…") : isStaged ? "Unstage hunk" : "Stage hunk"}
             </button>
           </span>
         {/if}

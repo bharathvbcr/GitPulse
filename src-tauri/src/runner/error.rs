@@ -30,6 +30,10 @@ pub enum Code {
     ProvisionFailed,
     /// This OS does not run remote runners (`service::platform_supported`).
     PlatformUnsupported,
+    /// No valid local approval exists for this runner.
+    ApprovalRequired,
+    /// The approved remote folder changed or could not be verified; re-approve it.
+    ApprovalReask,
 }
 
 impl Code {
@@ -58,6 +62,8 @@ impl Code {
             Self::BudgetExceeded => "budget_exceeded",
             Self::ProvisionFailed => "provision_failed",
             Self::PlatformUnsupported => "platform_unsupported",
+            Self::ApprovalRequired => "approval_required",
+            Self::ApprovalReask => "approval_reask",
         }
     }
 }

@@ -39,15 +39,16 @@
   import { LAYERS } from "../ui/layers";
   import { shortHash } from "../format";
   import { timestampFormat } from "../ui/timestampFormat";
+  import { get } from "svelte/store";
   import { themeStore } from "../stores/themeStore";
   import { interfaceStore } from "../stores/interfaceStore";
+  import { effectiveCssScale } from "../ui/uiScale";
   import { authorCountFor, type RefItem } from "../graph/graphDecorations";
   import type { CommitHoverInfo } from "../diff/commitHover";
   import { freshnessBadge } from "../provenance/badge";
   import type { ProvenanceFreshness } from "../provenance/types";
   import {
-    HISTORY_ROW_HEIGHT,
-    RAIL_GRAPH_CONFIG,
+    railGraphConfig,
     commitLabel,
     compareLabel,
     gutterLayout,
@@ -147,10 +148,13 @@
     }),
   );
 
-  const ROW = HISTORY_ROW_HEIGHT;
+  const railConfig = $derived(railGraphConfig($interfaceStore.density, $effectiveCssScale));
+  const ROW = $derived(railConfig.rowHeight);
   const OVERSCAN = 8;
 
-  const renderer = new GraphRenderer(RAIL_GRAPH_CONFIG);
+  const renderer = new GraphRenderer(
+    railGraphConfig(get(interfaceStore).density, get(effectiveCssScale)),
+  );
 
   let scroller: HTMLDivElement | undefined = $state();
   let canvas: HTMLCanvasElement | null = $state(null);
@@ -415,7 +419,7 @@
       widthCss: gutter.width,
       heightCss: viewportHeight,
       dpr: window.devicePixelRatio || 1,
-      densitySignature: "rail",
+      densitySignature: `rail:${$interfaceStore.density}@${$effectiveCssScale}`,
       theme: currentTheme(),
       scrollTop: clampScrollTop(scrollTop, rows.length, ROW, viewportHeight),
       startIndex: win.start,
@@ -440,6 +444,8 @@
     selectedCommitId;
     headId;
     cardRow;
+    railConfig;
+    renderer.setConfig(railConfig);
     schedulePaint();
   });
 

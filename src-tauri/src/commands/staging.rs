@@ -1,7 +1,7 @@
 //! Index and commit commands: staging, selective patches, committing, discarding changes.
 
 use super::*;
-use crate::engine::git_writer::SecretPolicy;
+use crate::engine::git_writer::{OverrideApproval, SecretPolicy};
 use crate::ipc_error::CommandError;
 
 #[tauri::command(async)]
@@ -98,9 +98,14 @@ pub async fn cmd_unstage_selective_patch(
     .await
 }
 
-/// Reverts only the selected lines/hunk of an unstaged file in the working tree
-/// via `git apply --reverse`. Validated and gated through both the file-write
-/// gate (`guard_file`) and command gate (`guard`).
+/// Discards selected unstaged hunks or lines from the working tree.
+///
+/// Validates the patch, checks both the file write gate (with the derived
+/// create/modify/delete operation) and the command gate on
+/// [`GitWriter::apply_patch_to_worktree_argv`], records a restorable pre-discard
+/// CAS snapshot under `refs/gitpulse/ops/`, and only then applies the reverse
+/// patch to the working tree. If snapshot creation fails, the working tree is
+/// left untouched.
 #[tauri::command(async)]
 pub async fn cmd_discard_selective_patch(
     repo_path: String,
@@ -108,36 +113,33 @@ pub async fn cmd_discard_selective_patch(
 ) -> Result<Guarded<()>, IpcError> {
     off_thread(move || {
         PatchBuilder::validate_file_patch(&file_patch)?;
-        let target_path = if file_patch.new_path != "/dev/null" {
-            file_patch.new_path.as_str()
-        } else {
-            file_patch.old_path.as_str()
-        };
-        let file_policy = guard_file(&repo_path, target_path, "modify")?;
-        let cmd_policy = guard(
+        let reverse = PatchBuilder::build_worktree_reverse_patch(&file_patch)?;
+        let file_policy = guard_file(&repo_path, &reverse.target_path, reverse.file_op)?;
+        let cmd_policy = guard(&repo_path, &GitWriter::apply_patch_to_worktree_argv())?;
+        let policy = strictest_verdict(file_policy, cmd_policy);
+        let op_label = format!("discard selective patch: {}", reverse.target_path);
+        GitWriter::record_op_snapshot(
             &repo_path,
-            &GitWriter::apply_patch_to_worktree_reverse_argv(),
+            &op_label,
+            None,
+            None,
+            &crate::engine::git_writer::OpAsk::default(),
         )?;
-        let patch = PatchBuilder::build_discard_patch(&file_patch);
-        GitWriter::apply_patch_to_worktree_reverse(&repo_path, &patch)?;
-        Ok(Guarded {
-            policy: strictest_verdict(file_policy, cmd_policy),
-            output: (),
-        })
+        GitWriter::apply_patch_to_worktree(&repo_path, &reverse.patch)?;
+        Ok(Guarded { policy, output: () })
     })
     .await
 }
 
 /// The secret gate's policy for a commit or push the webview asked for.
-/// `allow_secrets` is sent only by the commit view's "Commit anyway" button
-/// and the "Push anyway" / "Publish anyway" actions on a push refusal, which
-/// a person sees after the scan refused; it is no MCP tool's argument, so an
-/// agent cannot set it.
-pub(super) fn secret_policy(allow_secrets: Option<bool>) -> SecretPolicy {
-    if allow_secrets == Some(true) {
-        SecretPolicy::HumanOverride
-    } else {
-        SecretPolicy::Enforce
+/// `override_approval` is extracted from a prior `secret_scan_blocked` refusal
+/// and sent only by the desktop UI's "Commit anyway", "Push anyway", and
+/// "Publish anyway" actions; it is no MCP tool's argument, so an agent cannot
+/// supply it.
+pub(super) fn secret_policy(override_approval: Option<OverrideApproval>) -> SecretPolicy {
+    match override_approval {
+        Some(approval) => SecretPolicy::HumanOverride(approval),
+        None => SecretPolicy::Enforce,
     }
 }
 
@@ -148,7 +150,7 @@ pub async fn cmd_commit(
     repo_path: String,
     message: String,
     amend: bool,
-    allow_secrets: Option<bool>,
+    override_approval: Option<OverrideApproval>,
     options: Option<CommitOptions>,
 ) -> Result<Guarded<String>, IpcError> {
     off_thread(move || {
@@ -160,7 +162,7 @@ pub async fn cmd_commit(
             &repo_path,
             &message,
             amend,
-            secret_policy(allow_secrets),
+            secret_policy(override_approval),
             &options,
         )?;
         // After the commit landed, and unable to fail it: a local caller
@@ -182,7 +184,7 @@ pub async fn cmd_commit(
 pub async fn cmd_quick_commit(
     repo_path: String,
     message: String,
-    allow_secrets: Option<bool>,
+    override_approval: Option<OverrideApproval>,
     options: Option<CommitOptions>,
 ) -> Result<Guarded<String>, IpcError> {
     off_thread(move || {
@@ -198,7 +200,7 @@ pub async fn cmd_quick_commit(
         let output = GitWriter::quick_commit_with_options(
             &repo_path,
             &message,
-            secret_policy(allow_secrets),
+            secret_policy(override_approval),
             &options,
         )?;
         crate::lappi::record_commit_outcome(&repo_path, &message);

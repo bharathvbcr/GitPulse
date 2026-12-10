@@ -230,13 +230,14 @@ pub async fn cmd_delete_tag(repo_path: String, tag_name: String) -> Result<Guard
 ///
 /// The commits the tag would send are scanned for credentials before the
 /// push. A refusal leaves the tag local and comes back as the secret scan's
-/// own typed error; `allow_secrets` is the person's "Publish anyway".
+/// own typed error; `override_approval` is the reviewed approval carried by
+/// the person's "Publish anyway" action.
 #[tauri::command(async)]
 pub async fn cmd_publish_release(
     repo_path: String,
     tag: String,
     message: String,
-    allow_secrets: Option<bool>,
+    override_approval: Option<crate::engine::git_writer::OverrideApproval>,
 ) -> Result<Guarded<ReleasePublishResult>, IpcError> {
     off_thread(move || {
         let plan = crate::ops::prepare_release(&repo_path, &tag, &message)?;
@@ -265,7 +266,7 @@ pub async fn cmd_publish_release(
             &repo_path,
             &plan.remote,
             &plan.tag,
-            super::staging::secret_policy(allow_secrets),
+            super::staging::secret_policy(override_approval),
         )
         .map_err(|error| {
             if error.kind() == crate::ipc_error::IpcErrorKind::SecretScanBlocked {

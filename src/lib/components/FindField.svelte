@@ -15,7 +15,7 @@
    * replaces it rather than appending.
    */
   import { tick } from "svelte";
-  import { ChevronDown, ChevronUp, Hash, Search, X } from "@lucide/svelte";
+  import { ChevronDown, ChevronUp, Hash, Replace, Search, X } from "@lucide/svelte";
   import { parseColonLineJump, parseGoToLineInput } from "../files/revealRequests";
   import { fileSearchControl } from "../files/fileSearchTarget";
 
@@ -25,6 +25,12 @@
     query = $bindable(""),
     caseSensitive = $bindable(false),
     regex = $bindable(false),
+    wholeWord = $bindable(false),
+    showWholeWord = false,
+    replaceOpen = $bindable(false),
+    replaceQuery = $bindable(""),
+    replaceDisabledReason = null,
+    replaceShortcut = "",
     input = $bindable(),
     label,
     placeholder,
@@ -36,6 +42,8 @@
     hasMatches,
     onstep,
     ongotoline,
+    onreplace,
+    onreplaceall,
     registerControl = false,
     onclose,
   }: {
@@ -45,6 +53,18 @@
     query?: string;
     caseSensitive?: boolean;
     regex?: boolean;
+    /** Whole-word match toggle. */
+    wholeWord?: boolean;
+    /** Shows the whole-word toggle inside the find pill. */
+    showWholeWord?: boolean;
+    /** Whether the inline replace bar is expanded. */
+    replaceOpen?: boolean;
+    /** Replacement text for inline replace. */
+    replaceQuery?: string;
+    /** When set, blocks replace actions and explains why (e.g. invalid UTF-8 or mixed EOL). */
+    replaceDisabledReason?: string | null;
+    /** Platform chord label for Replace, when `onreplace` is supplied. */
+    replaceShortcut?: string;
     /** The text box, for a viewer's own Cmd+F handler to focus. */
     input?: HTMLInputElement;
     /** What is searched, for assistive tech and the tooltip: "Find in this diff". */
@@ -64,16 +84,23 @@
     onstep: (delta: 1 | -1) => void;
     /** Jumps to a 1-based line (and optional column); enables inline Go to line in the same pill. */
     ongotoline?: (line: number, column?: number | null) => void;
-    /** Registers this control for scoped `triggerFileSearch` (`⌘F`/`⌘G`) dispatch. */
+    /** Replaces the active match; enables inline Replace mode. */
+    onreplace?: () => void;
+    /** Replaces all matches in the current file. */
+    onreplaceall?: () => void;
+    /** Registers this control for scoped `triggerFileSearch` (`⌘F`/`⌘G`/`⌥⌘F`) dispatch. */
     registerControl?: boolean;
     /** Runs after the field closes, for the viewer to drop its highlights. */
     onclose?: () => void;
   } = $props();
 
   let lineQuery = $state("");
+  let replaceInputEl: HTMLInputElement | undefined = $state();
 
   const supportsGoToLine = $derived(typeof ongotoline === "function");
+  const supportsReplace = $derived(typeof onreplace === "function");
   const canGoToLine = $derived(supportsGoToLine && lineCount > 0);
+  const replaceBlocked = $derived(Boolean(replaceDisabledReason));
   const activeMode = $derived<"find" | "line">(
     supportsGoToLine && mode === "line" ? "line" : "find",
   );
@@ -90,8 +117,14 @@
           openLine: () => {
             void openLine();
           },
+          openReplace: (seed?: string) => {
+            void openReplace(seed);
+          },
           get canGoToLine() {
             return canGoToLine;
+          },
+          get canReplace() {
+            return supportsReplace;
           },
         }
       : null,
@@ -108,9 +141,31 @@
     input?.select();
   }
 
+  export async function openReplace(seed?: string): Promise<void> {
+    if (!supportsReplace) {
+      await openFind(seed);
+      return;
+    }
+    if (typeof seed === "string" && seed.length > 0) {
+      query = seed;
+    }
+    mode = "find";
+    replaceOpen = true;
+    open = true;
+    await tick();
+    if (query.trim().length > 0 && !replaceBlocked && replaceInputEl) {
+      replaceInputEl.focus();
+      replaceInputEl.select();
+    } else {
+      input?.focus();
+      input?.select();
+    }
+  }
+
   export async function openLine(): Promise<void> {
     if (!canGoToLine) return;
     mode = "line";
+    replaceOpen = false;
     lineQuery = "";
     open = true;
     await tick();
@@ -124,6 +179,7 @@
 
   function collapse(): void {
     open = false;
+    replaceOpen = false;
     query = "";
     lineQuery = "";
     mode = "find";
@@ -165,6 +221,16 @@
       onstep(event.shiftKey ? -1 : 1);
       return true;
     }
+    if (
+      supportsReplace &&
+      ((event.metaKey && event.altKey && !event.ctrlKey && !event.shiftKey && event.code === "KeyF") ||
+        (event.ctrlKey && !event.metaKey && !event.altKey && !event.shiftKey && event.key.toLowerCase() === "h"))
+    ) {
+      event.preventDefault();
+      event.stopPropagation();
+      void openReplace();
+      return true;
+    }
     if (!(event.metaKey || event.ctrlKey) || event.altKey || event.shiftKey) return false;
     const key = event.key.toLowerCase();
     if (key === "g" && canGoToLine) {
@@ -188,6 +254,18 @@
     if (event.key === "Enter") {
       event.preventDefault();
       handleEnter(event.shiftKey);
+    } else if (event.key === "Escape") {
+      event.preventDefault();
+      collapse();
+    }
+  }
+
+  function onReplaceKeydown(event: KeyboardEvent): void {
+    if (event.isComposing) return;
+    if (handleModeChord(event)) return;
+    if (event.key === "Enter") {
+      event.preventDefault();
+      if (!replaceBlocked && hasMatches) onreplace?.();
     } else if (event.key === "Escape") {
       event.preventDefault();
       collapse();
@@ -284,9 +362,24 @@
           : status}</span>
       {/if}
       <button type="button" class="gp-seg-btn shrink-0 px-1.5! text-micro" data-active={caseSensitive} aria-pressed={caseSensitive} onclick={() => (caseSensitive = !caseSensitive)} title="Match case">Aa</button>
+      {#if showWholeWord}
+        <button type="button" class="gp-seg-btn shrink-0 px-1.5! font-mono text-micro" data-active={wholeWord} aria-pressed={wholeWord} onclick={() => (wholeWord = !wholeWord)} title="Whole word" data-find-whole-word>ab</button>
+      {/if}
       <button type="button" class="gp-seg-btn shrink-0 px-1.5! font-mono text-micro" data-active={regex} aria-pressed={regex} onclick={() => (regex = !regex)} title="Regular expression">.*</button>
       <button type="button" class="gp-icon-btn shrink-0" disabled={!hasMatches} onclick={() => onstep(-1)} title="Previous match (Shift+Enter)" aria-label="Previous match"><ChevronUp size={13} /></button>
       <button type="button" class="gp-icon-btn shrink-0" disabled={!hasMatches} onclick={() => onstep(1)} title="Next match (Enter)" aria-label="Next match"><ChevronDown size={13} /></button>
+      {#if supportsReplace}
+        <button
+          type="button"
+          class="gp-seg-btn shrink-0 px-1.5! text-micro"
+          data-active={replaceOpen}
+          aria-pressed={replaceOpen}
+          onclick={() => (replaceOpen = !replaceOpen)}
+          title={replaceDisabledReason ?? `Replace${replaceShortcut ? ` (${replaceShortcut})` : ""}`}
+          aria-label="Toggle replace"
+          data-find-replace-toggle
+        ><Replace size={12} aria-hidden="true" /></button>
+      {/if}
       {#if supportsGoToLine}
         <button
           type="button"
@@ -301,6 +394,44 @@
       <button type="button" class="gp-icon-btn shrink-0" onclick={collapse} title="Close find (Escape)" aria-label="Close find"><X size={13} /></button>
     {/if}
   </div>
+  {#if supportsReplace && activeMode === "find" && replaceOpen}
+    <div
+      class="flex h-7 min-w-56 max-w-80 shrink items-center gap-0.5 rounded-full border border-edgeStrong bg-background pl-2.5 pr-0.5"
+      data-replace-bar
+    >
+      <Replace size={12} class="shrink-0 text-textMuted" aria-hidden="true" />
+      <input
+        bind:this={replaceInputEl}
+        bind:value={replaceQuery}
+        onkeydown={onReplaceKeydown}
+        type="text"
+        disabled={replaceBlocked}
+        class="min-w-0 flex-1 bg-transparent px-1.5 text-xs text-textPrimary outline-hidden placeholder:text-faint disabled:opacity-50"
+        placeholder={replaceBlocked ? "Replace disabled" : "Replace…"}
+        aria-label="Replace with"
+        title={replaceDisabledReason ?? undefined}
+        data-replace-input
+      />
+      <button
+        type="button"
+        class="gp-seg-btn shrink-0 px-1.5! text-micro font-medium"
+        disabled={!hasMatches || replaceBlocked}
+        onclick={() => onreplace?.()}
+        title={replaceDisabledReason ?? "Replace current match (Enter)"}
+        data-replace-one
+      >Replace</button>
+      {#if onreplaceall}
+        <button
+          type="button"
+          class="gp-seg-btn shrink-0 px-1.5! text-micro font-medium"
+          disabled={!hasMatches || replaceBlocked}
+          onclick={() => onreplaceall?.()}
+          title={replaceDisabledReason ?? "Replace all matches"}
+          data-replace-all
+        >All</button>
+      {/if}
+    </div>
+  {/if}
 {:else}
   <button
     use:fileSearchControl={controlHandle}

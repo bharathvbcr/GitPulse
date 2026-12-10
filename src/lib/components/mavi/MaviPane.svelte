@@ -32,6 +32,7 @@
     Play,
     Puzzle,
     RotateCcw,
+    Search,
     Server,
     ShieldAlert,
     Sparkles,
@@ -143,6 +144,7 @@
 
   let paneEl: HTMLElement | undefined = $state();
   let newThreadRef: ReturnType<typeof MaviNewThread> | undefined = $state();
+  let timelineRef: ReturnType<typeof MaviTimeline> | undefined = $state();
   let composerRef: ReturnType<typeof MaviComposer> | undefined = $state();
   let osDropActive = $state(false);
   let inAppDropActive = $state(false);
@@ -491,6 +493,7 @@
   let telemetry = $derived(summary?.context_telemetry ?? thread?.contextTelemetry ?? null);
   let contextHeader = $derived(formatContextHeader(telemetry));
   let root = $derived(record?.target.kind === "local" ? record.target.root : null);
+  let isRemote = $derived(record?.target.kind === "ssh");
   let moved = $derived(!!record?.movedToTerminalAt);
   let movable = $derived(record ? canContinueInTerminal(record) : { ok: false as const, reason: "" });
   let working = $derived(summary?.phase === "working" || summary?.phase === "approval");
@@ -590,8 +593,6 @@
     onShowTurn(turn);
   }
 
-  let timelineRef = $state<{ scrollToApproval: (requestId: string) => Promise<boolean> } | undefined>(undefined);
-
   /** Brings the first request off screen into view. Focus lands on the card, which answers nothing by itself. */
   async function reviewApproval() {
     const nextApproval =
@@ -630,6 +631,18 @@
       resuming = false;
     }
   }
+
+  function handleWindowKeydown(event: KeyboardEvent) {
+    if (focused && (event.metaKey || event.ctrlKey) && !event.altKey && event.key.toLowerCase() === "f" && !showNew && record && thread) {
+      event.preventDefault();
+      timelineRef?.openFind();
+    }
+  }
+
+  onMount(() => {
+    window.addEventListener("keydown", handleWindowKeydown);
+    return () => window.removeEventListener("keydown", handleWindowKeydown);
+  });
 </script>
 
 <svelte:window ondragend={resetMainDrag} ondrop={resetMainDrag} onblur={resetMainDrag} />
@@ -807,6 +820,17 @@
           {/if}
         {/if}
         {#if record && !showNew}
+          <button
+            type="button"
+            class="gp-icon-btn"
+            aria-label="Find in conversation"
+            title="Find in conversation (⌘F)"
+            disabled={!thread}
+            data-testid="mavi-find-btn"
+            onclick={() => timelineRef?.openFind()}
+          >
+            <Search size={14} aria-hidden="true" />
+          </button>
           <MaviShareContext targetKey={record.key} disabledReason={running ? null : "Resume this thread to share context into it."} />
         {/if}
         <button
@@ -893,6 +917,10 @@
           {root}
           {working}
           paneFocused={focused}
+          mode={record.mode as MaviModeId}
+          remote={isRemote}
+          readOnly={!running}
+          historyStatus={maviStore.historyStatus[record.key] ?? null}
           autoScroll={maviPrefs.autoScroll}
           showThinking={maviPrefs.showThinking}
           expandTools={maviPrefs.expandTools}
@@ -909,6 +937,7 @@
             })}
           onDismissSummary={() => maviStore.clearSummary(record.key)}
           onAnswer={(requestId, decision, message) => maviStore.answer(record.key, requestId, decision, message)}
+          onSwitchMode={running ? (next) => maviStore.setMode(record.key, next, false) : undefined}
           onShowTurn={showTurn}
           onOpenFile={showFile}
           onOpenAttachment={openAttachmentFile}
@@ -926,7 +955,7 @@
         </div>
       {/if}
       {#if thread}
-        <MaviProgress {thread} />
+        <MaviProgress {thread} {working} {root} />
       {/if}
       <MaviChildTabs threadKey={record.key} onAsk={(text) => maviStore.send(record.key, text)} />
       {#if running}
@@ -959,6 +988,7 @@
             remote={record.target.kind === "ssh"}
             supportsAttachments={maviStore.capabilitiesFor(record.backend, record.launcherId)?.supports_attachments ?? true}
             modeSwitchDisabledReason={liveModeSwitchDisabledReason}
+            ungated={!!summary && (summary.backend !== "claude" || summary.command_gated === false)}
             onChangeMode={(next, ack) => maviStore.setMode(record.key, next, ack)}
             sendKey={maviPrefs.sendKey}
             textSize={maviPrefs.textSize}
@@ -989,6 +1019,7 @@
                   place="above"
                   requireBypassAck={false}
                   remote={record.target.kind === "ssh"}
+                  ungated={!!summary && (summary.backend !== "claude" || summary.command_gated === false)}
                   disabled={moving || resuming}
                   testId="mavi-moved-mode-pill"
                   onSelect={(next) => {
@@ -1016,12 +1047,19 @@
           <div class="mavi-resume-wrap">
             <div class="mavi-lane">
               <div class="mavi-resume gp-card flex flex-wrap items-center gap-3 justify-center text-xs text-textMuted">
-                <span>{record.conversationId ? "This thread's agent is not running." : "This thread's agent ended before it saved a conversation."}</span>
+                <span>
+                  {#if record.conversationId}
+                    {thread.items.length > 0 ? "Viewing saved transcript (read-only). Resume to continue." : "This thread's agent is not running."}
+                  {:else}
+                    This thread's agent ended before it saved a conversation.
+                  {/if}
+                </span>
                 <MaviModePicker
                   mode={record.mode as MaviModeId}
                   place="above"
                   requireBypassAck={false}
                   remote={record.target.kind === "ssh"}
+                  ungated={!!summary && (summary.backend !== "claude" || summary.command_gated === false)}
                   disabled={moving || resuming}
                   testId="mavi-resume-mode-pill"
                   onSelect={(next) => {

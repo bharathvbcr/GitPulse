@@ -14,7 +14,8 @@
    *   or diff preview has not been read to the end.
    */
   import { onDestroy, tick } from "svelte";
-  import { ShieldQuestionMark, Check, X, Copy, LoaderCircle } from "@lucide/svelte";
+  import { ShieldQuestionMark, Check, X, Copy, LoaderCircle, Pencil } from "@lucide/svelte";
+  import type { MaviModeId } from "../../mavi/client";
   import type { ToolItem } from "../../mavi/types";
   import { hunksFromInput } from "../../mavi/changes";
   import { describeTool, isEditTool, shortPath, toolPath } from "../../mavi/rows";
@@ -28,6 +29,7 @@
     severityTone,
   } from "../../mavi/approvalGuard";
   import { createAdaptiveTimer } from "../../runtime/adaptiveTimer";
+  import { buildToolPreview, modeHintForApproval } from "../../mavi/toolPreviews";
   import { createCopyFlash } from "../../desktop/clipboard";
   import { hostPlatform } from "../../stores/platformStore";
   import { KEYMAP_ACTION_EVENT } from "../../stores/keymapStore";
@@ -45,6 +47,9 @@
     paneFocused = true,
     queuePosition = 1,
     queueTotal = 1,
+    mode = null,
+    remote = false,
+    onSwitchMode,
   }: {
     tool: ToolItem;
     root: string | null;
@@ -59,12 +64,19 @@
     queuePosition?: number;
     /** Total open requests in the thread's queue. */
     queueTotal?: number;
+    /** Current thread permission mode (e.g. "ask", "edit", or wire "default"). */
+    mode?: MaviModeId | string | null;
+    /** The thread runs over ssh: target mode hints stay within `MAVI_SSH_MODES`. */
+    remote?: boolean;
+    /** Switches the thread's permission mode through `maviClient.setMode`. */
+    onSwitchMode?: (mode: MaviModeId) => Promise<void>;
   } = $props();
 
   const guard = createApprovalGuard();
   const mountedAt = Date.now();
 
   let busy = $state(false);
+  let switchingMode = $state(false);
   let pendingDecision = $state<"allow" | "deny" | null>(null);
   let denying = $state(false);
   let note = $state("");
@@ -73,12 +85,21 @@
   let now = $state(mountedAt);
   let cardEl: HTMLElement | undefined = $state();
   let previewEl: HTMLElement | undefined = $state();
+  let copiedField = $state<string | null>(null);
   let denyNoteEl: HTMLTextAreaElement | undefined = $state();
   let subjectScrollable = $state(false);
   let subjectReadToEnd = $state(false);
   const commandCopy = createCopyFlash((value) => (copied = value), 1600);
+  const fieldCopy = createCopyFlash((value) => {
+    if (!value) copiedField = null;
+  }, 1600);
 
-  onDestroy(commandCopy.dispose);
+  onDestroy(() => {
+    commandCopy.dispose();
+    fieldCopy.dispose();
+  });
+
+  const MAX_FALLBACK_PREVIEW_CHARS = 2000;
 
   let hunks = $derived(isEditTool(tool.name) ? hunksFromInput(tool) : []);
   let editPath = $derived(toolPath(tool));
@@ -87,11 +108,19 @@
   let why = $derived(
     tool.name === "Bash" && typeof tool.input.description === "string" ? tool.input.description : null,
   );
+  let isHidden = $derived(tool.approval?.hiddenBytes !== undefined);
+  let preview = $derived(!isHidden && !command && !isEditTool(tool.name) ? buildToolPreview(tool, root) : null);
+  let modeHint = $derived(onSwitchMode ? modeHintForApproval(tool, mode, remote) : null);
+  // The structured preview clips long field values, so payloads over the
+  // review limit still disarm Allow: the full input cannot be inspected inline.
+  let fallbackJson = $derived(preview ? (JSON.stringify(tool.input, null, 2) ?? "") : null);
+  let isTruncated = $derived(fallbackJson !== null && fallbackJson.length > MAX_FALLBACK_PREVIEW_CHARS);
   let requestedAt = $derived(tool.approval?.requestedAtMs ?? tool.startedAt ?? mountedAt);
   let waitLabel = $derived(formatWaitDuration(requestedAt, now));
   let allowDisarmed = $derived(
     isAllowDisarmed({
       hiddenBytes: tool.approval?.hiddenBytes,
+      previewTruncated: isTruncated,
       subjectScrollable,
       subjectReadToEnd,
     }),
@@ -165,9 +194,27 @@
     }
   }
 
+  async function switchMode() {
+    if (!modeHint || !onSwitchMode || busy || switchingMode) return;
+    switchingMode = true;
+    error = null;
+    try {
+      await onSwitchMode(modeHint.id);
+    } catch (e) {
+      error = describeError(e, "mavi");
+    } finally {
+      switchingMode = false;
+    }
+  }
+
   async function copyCommand() {
     if (!command) return;
     await commandCopy.copy(command);
+  }
+
+  async function copyFieldValue(key: string, value: string) {
+    const ok = await fieldCopy.copy(value);
+    if (ok) copiedField = key;
   }
 
   function handleKeydown(event: KeyboardEvent) {
@@ -346,12 +393,61 @@
           Open full diff
         </button>
       {/if}
-    {:else if !isEditTool(tool.name)}
-      <pre
+    {:else if preview}
+      <div
         bind:this={previewEl}
         onscroll={syncPreviewScrollState}
-        class="mavi-command font-mono text-meta select-text"
-      >{JSON.stringify(tool.input, null, 2).slice(0, 2000)}</pre>
+        class="mavi-preview"
+        data-testid="mavi-tool-preview"
+      >
+        {#if preview.fields.length > 0}
+          <dl class="mavi-preview-list">
+            {#each preview.fields as field, idx (`${field.label}:${idx}`)}
+              {@const fieldKey = `${field.label}:${idx}`}
+              {@const isCopied = copiedField === fieldKey}
+              {@const noun = field.copyLabel ?? field.label.toLowerCase()}
+              <div class="mavi-preview-row">
+                <dt class="mavi-preview-label text-micro text-textMuted">{field.label}</dt>
+                <dd class="mavi-preview-val-wrap min-w-0 flex items-start gap-1.5">
+                  <span
+                    class="mavi-preview-value text-meta text-textPrimary select-text min-w-0 flex-1"
+                    class:font-mono={field.mono}
+                    class:whitespace-pre-wrap={field.multiline}
+                  >{field.value}</span>
+                  {#if field.copyValue}
+                    <button
+                      type="button"
+                      class="gp-icon-btn shrink-0"
+                      data-size="sm"
+                      data-testid="mavi-preview-copy"
+                      aria-label={isCopied ? `Copied ${noun}` : `Copy ${noun}`}
+                      title={isCopied ? "Copied" : `Copy ${noun}`}
+                      onclick={() => void copyFieldValue(fieldKey, field.copyValue!)}
+                    >
+                      {#if isCopied}
+                        <Check size={12} class="text-ok" aria-hidden="true" />
+                      {:else}
+                        <Copy size={12} aria-hidden="true" />
+                      {/if}
+                    </button>
+                  {/if}
+                </dd>
+              </div>
+            {/each}
+          </dl>
+        {:else}
+          <p class="text-meta text-textMuted">No parameters provided.</p>
+        {/if}
+        <details class="mavi-raw-json mt-2" data-testid="mavi-raw-json">
+          <summary class="text-micro text-textMuted cursor-pointer select-none">Raw JSON</summary>
+          <pre class="mavi-command font-mono text-meta select-text mt-1.5">{preview.rawJson}</pre>
+        </details>
+      </div>
+      {#if isTruncated && fallbackJson !== null}
+        <p class="text-meta text-warn mt-2" data-truncated-payload-note>
+          Input is {fallbackJson.length.toLocaleString()} characters, over the {MAX_FALLBACK_PREVIEW_CHARS.toLocaleString()}-character review limit. Allow is disarmed because the full payload cannot be inspected; deny this request.
+        </p>
+      {/if}
     {/if}
 
     {#if tool.approval?.hiddenBytes === undefined && subjectScrollable && !subjectReadToEnd}
@@ -373,7 +469,7 @@
       </label>
     {/if}
 
-    <footer class="flex items-center gap-2 mt-3.5">
+    <footer class="flex flex-wrap items-center gap-2 mt-3.5">
       {#if denying}
         <button class="gp-btn" data-variant="danger" disabled={busy} onclick={() => answer("deny")} title="Confirm deny ({shortcutTextLabel('⌘⌫', $hostPlatform.os)})">
           {#if busy && pendingDecision === "deny"}
@@ -410,7 +506,9 @@
           title={allowDisarmed
             ? tool.approval?.hiddenBytes !== undefined
               ? "Allow is disarmed because input was withheld"
-              : "Scroll to the end of the preview to enable Allow"
+              : isTruncated
+                ? "Allow is disarmed because the preview is truncated"
+                : "Scroll to the end of the preview to enable Allow"
             : `Allow (${shortcutTextLabel("⌘↵", $hostPlatform.os)})`}
         >
           {#if busy && pendingDecision === "allow"}
@@ -421,6 +519,25 @@
           Allow
           <span class="gp-keycap ml-0.5 text-micro">{shortcutTextLabel("⌘↵", $hostPlatform.os)}</span>
         </button>
+        {#if modeHint}
+          <button
+            type="button"
+            class="gp-btn ml-auto"
+            data-variant="ghost"
+            data-size="sm"
+            disabled={busy || switchingMode}
+            data-testid="mavi-switch-mode-btn"
+            title="Switch thread mode to {modeHint.label} so future edits run without asking"
+            onclick={() => void switchMode()}
+          >
+            {#if switchingMode}
+              <LoaderCircle size={12} class="animate-spin" aria-hidden="true" />
+            {:else}
+              <Pencil size={12} aria-hidden="true" />
+            {/if}
+            Switch to {modeHint.label}
+          </button>
+        {/if}
       {/if}
       {#if error}<span class="text-meta text-danger" role="alert">{error}</span>{/if}
     </footer>
@@ -466,5 +583,35 @@
   }
   .mavi-proposed-compact {
     max-height: 9rem;
+  }
+  .mavi-preview-list {
+    margin: 0;
+    padding: 8px 10px;
+    border-radius: var(--gp-r-sm);
+    background: rgb(var(--c-bg) / 0.65);
+    border: 1px solid var(--gp-edge);
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+  }
+  .mavi-preview-row {
+    display: grid;
+    grid-template-columns: minmax(5.5rem, auto) minmax(0, 1fr);
+    gap: 4px 10px;
+    align-items: start;
+  }
+  .mavi-preview-label {
+    padding-top: 2px;
+    white-space: nowrap;
+  }
+  .mavi-preview-val-wrap {
+    margin: 0;
+  }
+  .mavi-preview-value {
+    word-break: break-word;
+    overflow-wrap: anywhere;
+  }
+  .mavi-raw-json summary {
+    list-style-position: inside;
   }
 </style>

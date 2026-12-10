@@ -57,6 +57,13 @@ import { defaultHandoff, type HandoffSettings } from "./taskHandoff";
 import { bounded, TASK_ACTION_TIMEOUT_MS } from "./taskActions";
 import { fallbackOnDeadline, withDeadline } from "../async/deadline";
 import { invoke } from "../ipc/invoke";
+import {
+  startRunnerSession,
+  type RunnerLauncher,
+  type RunnerPermissionMode,
+  type RunnerStarted,
+} from "../runners/client";
+import { openRunnerTerminalTab } from "../runners/terminalTab";
 import { isFullyTrusted, type TrustPreview } from "../repos/repositoryTrust";
 import { trustGranted } from "../repos/trustExtension";
 
@@ -509,8 +516,15 @@ const MAX_WATCH_MS = 15 * 60_000;
 
 export const DEFAULT_MANAGED_CONTINUATIONS = 8;
 
+export interface RemoteRunnerTarget {
+  runnerId: string;
+  label?: string;
+}
+
 export interface PreparedAttemptDeps {
   startTerminal: (run: TaskRun) => Promise<AttemptStart>;
+  startRemote?: (run: TaskRun, target: RemoteRunnerTarget) => Promise<RunnerStarted>;
+  openRemoteTab?: (started: RunnerStarted, run: TaskRun) => Promise<void>;
   launchManaged: (runId: string, options?: { maxContinuations?: number }) => Promise<TaskRun>;
   createMaviThread?: (options: {
     repoPath: string;
@@ -537,6 +551,23 @@ export interface PreparedAttemptDeps {
 
 const DEPS: PreparedAttemptDeps = {
   startTerminal: startTaskTerminal,
+  startRemote: (run, target) =>
+    startRunnerSession({
+      repoPath: run.cwd,
+      runnerId: target.runnerId,
+      launcher: run.provider as RunnerLauncher,
+      permissionMode: run.permission_mode as RunnerPermissionMode,
+      acknowledged: false,
+      attemptId: run.id,
+    }),
+  openRemoteTab: (started, run) =>
+    openRunnerTerminalTab({
+      sessionId: started.terminal.id,
+      repoPath: started.session.repo_path || run.cwd,
+      launcher: started.session.launcher,
+      title: `${run.task_title} (${started.session.runner_label})`,
+      runId: run.id,
+    }),
   launchManaged: (runId, options) => bounded(launchManagedRun(runId, options)),
   createMaviThread: ({ repoPath, mode, acknowledged, model, firstMessage }) =>
     maviStore.create({
@@ -598,7 +629,12 @@ export function watchedAttempts(): string[] {
  */
 export async function startPreparedAttempt(
   run: TaskRun,
-  options: { remember?: HandoffSettings; maxContinuations?: number; maviPrompt?: string } = {},
+  options: {
+    remember?: HandoffSettings;
+    maxContinuations?: number;
+    maviPrompt?: string;
+    remoteRunner?: RemoteRunnerTarget;
+  } = {},
   deps: PreparedAttemptDeps = DEPS,
 ): Promise<PreparedAttemptResult> {
   if (options.remember) {
@@ -616,6 +652,9 @@ export async function startPreparedAttempt(
   }
   if (run.kind === "mavi") {
     return startMavi(run, options.maviPrompt, deps);
+  }
+  if (options.remoteRunner) {
+    return startRemoteAttempt(run, label, options.remoteRunner, deps);
   }
   return startTerminal(run, label, deps);
 }
@@ -654,6 +693,34 @@ async function startMavi(
     return { ok: true, run: bound };
   } catch (cause) {
     const error = describeFailureText({ verb: "start", object: "Mavi thread" }, explainError(cause));
+    noteAttempt(run.id, "failed", error, deps.now());
+    deps.toast.error(error);
+    return { ok: false, run, error };
+  }
+}
+
+async function startRemoteAttempt(
+  run: TaskRun,
+  label: string,
+  target: RemoteRunnerTarget,
+  deps: PreparedAttemptDeps,
+): Promise<PreparedAttemptResult> {
+  const hostLabel = target.label || target.runnerId;
+  noteAttempt(run.id, "starting", `Starting remote ${label} on ${hostLabel}…`, deps.now());
+  const toastId = deps.toast.info(`Starting remote ${label} on ${hostLabel}…`);
+  try {
+    const startRemote = deps.startRemote ?? DEPS.startRemote!;
+    const openRemoteTab = deps.openRemoteTab ?? DEPS.openRemoteTab!;
+    const started = await startRemote(run, target);
+    await openRemoteTab(started, run);
+    deps.toast.dismiss(toastId);
+    const runnerName = started.session.runner_label || hostLabel;
+    noteAttempt(run.id, "running", `Remote ${label} is running on ${runnerName}.`, deps.now());
+    deps.toast.success(`Remote ${label} started on ${runnerName}.`);
+    return { ok: true, run };
+  } catch (cause) {
+    deps.toast.dismiss(toastId);
+    const error = startFailure(`remote ${label}`, explainError(cause));
     noteAttempt(run.id, "failed", error, deps.now());
     deps.toast.error(error);
     return { ok: false, run, error };

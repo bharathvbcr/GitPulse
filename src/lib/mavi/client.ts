@@ -4,6 +4,7 @@
  */
 import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 import { invoke } from "../ipc/invoke";
+import type { FilePatch } from "../diff/patchBuilder";
 import type {
   HarnessDescriptor,
   MaviAttachmentInfo,
@@ -14,6 +15,8 @@ import type {
   MaviEntry,
   MaviEventPayload,
   MaviFileDiff,
+  MaviHistory,
+  MaviHistoryRequest,
   MaviProbe,
   MaviReplay,
   MaviSummary,
@@ -47,9 +50,13 @@ export const MAVI_SSH_MODES: readonly MaviModeId[] = ["inspect", "ask", "edit"];
 export const MAVI_SSH_MODE_NOTE =
   "Waylode's command gate does not run on this host, so a remote thread offers Plan only, Ask first and Edit files.";
 
-/** The modes a thread may choose from: all of them on this Mac, three over ssh. */
-export function maviModesFor(remote: boolean): readonly (typeof MAVI_MODES)[number][] {
-  return remote ? MAVI_MODES.filter((m) => MAVI_SSH_MODES.includes(m.id)) : MAVI_MODES;
+/** Shown under an ungated local thread's mode list (Codex, ACP, or Claude without waylode-hook). */
+export const MAVI_UNGATED_MODE_NOTE =
+  "Waylode's command gate is not active for this thread, so it offers Plan only, Ask first and Edit files.";
+
+/** The modes a thread may choose from: all of them when command-gated locally, three when remote or ungated. */
+export function maviModesFor(remote: boolean, ungated = false): readonly (typeof MAVI_MODES)[number][] {
+  return remote || ungated ? MAVI_MODES.filter((m) => MAVI_SSH_MODES.includes(m.id)) : MAVI_MODES;
 }
 
 export interface StartRequest {
@@ -95,10 +102,12 @@ export const maviClient = {
     invoke<MaviSummary>("cmd_mavi_rate_limit_set_auto_resume", { id, enabled }),
   list: () => invoke<MaviSummary[]>("cmd_mavi_list"),
   events: (id: string, after: number) => invoke<MaviReplay>("cmd_mavi_events", { id, after }),
+  history: (request: MaviHistoryRequest) => invoke<MaviHistory>("cmd_mavi_history", { request }),
   fileDiff: (id: string, path: string, turn?: number | null) =>
     invoke<MaviFileDiff>("cmd_mavi_file_diff", turn !== undefined && turn !== null ? { id, path, turn } : { id, path }),
   turnFileContent: (id: string, path: string, turn?: number | null) =>
     invoke<string | null>("cmd_mavi_turn_file_content", { id, path, turn: turn ?? null }),
+  revertHunk: (id: string, filePatch: FilePatch) => invoke<void>("cmd_mavi_revert_hunk", { id, filePatch }),
   sshHosts: () => invoke<string[]>("cmd_mavi_ssh_hosts"),
   sshProbe: (host: string, dir: string, backend?: MaviBackend, launcherId?: string | null) =>
     invoke<MaviProbe>(

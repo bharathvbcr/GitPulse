@@ -1,5 +1,6 @@
 import type { DensityMode } from "../stores/densityStore";
 import type { Density } from "./appearance/density";
+import { normalizeUiScale } from "./uiScale";
 
 /**
  * Row heights for every fixed-row surface, per density.
@@ -10,11 +11,12 @@ import type { Density } from "./appearance/density";
  * delivered on its name in exactly the panes where most of a session is spent,
  * and there was no single place to see what "compact" actually meant.
  *
- * Every value is the surface's previous constant under `spacious`, so turning
- * the setting to Spacious reproduces today's layout exactly and Compact is the
- * only new geometry. The numbers live together because they have to agree
- * about what one step of density is worth; scattered constants is how the
- * commit list ended up 10 px tighter per step than the branch list.
+ * Every value is the surface's previous constant under `comfortable`, so the
+ * default density reproduces today's layout exactly, while `compact` tightens
+ * rows and `spacious` adds breathing room. The numbers live together because
+ * they have to agree about what one step of density is worth; scattered
+ * constants is how the commit list ended up 10 px tighter per step than the
+ * branch list.
  *
  * These feed VIRTUAL LISTS, whose windowing math positions row n at
  * n * rowHeight. A row that wraps breaks that, so callers that allow wrapping
@@ -27,7 +29,10 @@ export type DensitySurface =
   | "diffFileRail"
   | "blame"
   | "coverageFile"
-  | "coverageSource";
+  | "coverageSource"
+  | "sidebarChange"
+  | "diffHistoryRail"
+  | "fleetRow";
 
 const ROW_HEIGHTS: Record<DensitySurface, Record<DensityMode, number>> = {
   // Diff and code lines are monospace text at a fixed leading; one step down
@@ -44,16 +49,19 @@ const ROW_HEIGHTS: Record<DensitySurface, Record<DensityMode, number>> = {
   blame: { spacious: 24, compact: 20 },
   coverageFile: { spacious: 26, compact: 24 },
   coverageSource: { spacious: 24, compact: 20 },
+  sidebarChange: { spacious: 30, compact: 26 },
+  diffHistoryRail: { spacious: 26, compact: 22 },
+  fleetRow: { spacious: 44, compact: 36 },
 };
 
 /**
  * Row height in CSS pixels for `surface` at `density`.
  *
- * Falls back to the spacious value for an unrecognized density rather than
+ * Falls back to the comfortable value for an unrecognized density rather than
  * returning undefined: a NaN row height silently collapses a virtual list to
  * an empty window, which reads as "this file has no content".
  */
-const ROW_HEIGHTS_3STEP: Record<DensitySurface, Record<Density, number>> = {
+export const ROW_HEIGHTS_3STEP: Record<DensitySurface, Record<Density, number>> = {
   diff: { compact: 17, comfortable: 20, spacious: 23 },
   code: { compact: 17, comfortable: 20, spacious: 23 },
   fileTree: { compact: 24, comfortable: 26, spacious: 30 },
@@ -61,16 +69,21 @@ const ROW_HEIGHTS_3STEP: Record<DensitySurface, Record<Density, number>> = {
   blame: { compact: 20, comfortable: 24, spacious: 28 },
   coverageFile: { compact: 24, comfortable: 26, spacious: 30 },
   coverageSource: { compact: 20, comfortable: 24, spacious: 28 },
+  sidebarChange: { compact: 26, comfortable: 30, spacious: 34 },
+  diffHistoryRail: { compact: 22, comfortable: 26, spacious: 30 },
+  fleetRow: { compact: 36, comfortable: 44, spacious: 52 },
 };
 
 export function rowHeight(surface: DensitySurface, density: DensityMode): number {
   const row = ROW_HEIGHTS[surface];
+  if (!row) return ROW_HEIGHTS.diff.spacious;
   return row[density] ?? row.spacious;
 }
 
 /** 3-step row height (`compact` / `comfortable` / `spacious`). */
 export function rowHeightFor(surface: DensitySurface, density: Density): number {
   const row = ROW_HEIGHTS_3STEP[surface];
+  if (!row) return ROW_HEIGHTS_3STEP.diff.comfortable;
   return row[density] ?? row.comfortable;
 }
 
@@ -96,8 +109,32 @@ export function scaledRowHeight(base: number, zoomPercent: number): number {
   return Math.max(1, Math.round(base * (clamped / 100)));
 }
 
+/**
+ * Resolves the final integer pixel row height for `surface` given the three-step
+ * `density`, the active `cssScale` (`effectiveCssScale`, which is `1` under
+ * native `webview-zoom` and normalized `uiFontScale` under `css-fallback`), and
+ * an optional local zoom percentage (e.g. `CodeViewer`'s 70%–160% zoom).
+ *
+ * Always fails closed to a finite positive integer >= 1 so `VirtualList` never
+ * collapses to an empty window on `NaN`, `Infinity`, or out-of-range inputs.
+ */
+export function resolveRowHeight(
+  surface: DensitySurface,
+  density: Density,
+  cssScale: number = 1,
+  localZoomPercent?: number,
+): number {
+  const base = rowHeightFor(surface, density);
+  const safeScale = normalizeUiScale(cssScale);
+  const zoomFactor =
+    localZoomPercent === undefined || !Number.isFinite(localZoomPercent)
+      ? 1
+      : Math.min(CODE_ZOOM_MAX, Math.max(CODE_ZOOM_MIN, localZoomPercent)) / 100;
+  return Math.max(1, Math.round(base * safeScale * zoomFactor));
+}
+
 /** Every surface this module sizes; used by the contract test. */
-export const DENSITY_SURFACES = Object.keys(ROW_HEIGHTS) as DensitySurface[];
+export const DENSITY_SURFACES = Object.keys(ROW_HEIGHTS_3STEP) as DensitySurface[];
 
 /**
  * Interactive fixed-row list surfaces whose rows are stacked pointer buttons.

@@ -271,6 +271,10 @@ export function handoffGate(input: {
   busy: boolean;
   /** What the reader typed for this launch's model; absent or blank keeps the saved default. */
   model?: ModelOverride;
+  /** True while `cmd_runner_check_target` is validating a selected remote runner. */
+  remoteChecking?: boolean;
+  /** Refusal message from `cmd_runner_check_target` when the selected remote runner is invalid. */
+  remoteError?: string | null;
 }): HandoffGate {
   if (input.busy) return { ok: false, reason: "A launch is already in progress." };
   if (input.dirty) return { ok: false, reason: "Save your task edits before running an agent." };
@@ -279,6 +283,12 @@ export function handoffGate(input: {
   }
   if (input.settings.kind === "managed" && !supportsManaged(input.settings.provider)) {
     return { ok: false, reason: `${PROVIDER_LABELS[input.settings.provider]} supports terminal handoffs only.` };
+  }
+  if (input.remoteChecking) {
+    return { ok: false, reason: "Checking remote runner readiness…" };
+  }
+  if (input.remoteError) {
+    return { ok: false, reason: input.remoteError };
   }
   if (input.settings.permission === "bypass" && !input.acknowledgedBypass) {
     return { ok: false, reason: "Bypass needs an explicit authorization for this run." };

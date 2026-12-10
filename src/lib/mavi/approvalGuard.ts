@@ -73,16 +73,20 @@ export function createApprovalGuard(clock: () => number = () => Date.now()): App
 
 export interface AllowDisarmInput {
   readonly hiddenBytes?: number;
+  /** The fallback JSON preview was cut short, so the full payload cannot be inspected. */
+  readonly previewTruncated?: boolean;
   readonly subjectScrollable: boolean;
   readonly subjectReadToEnd: boolean;
 }
 
 /**
- * Allow is disarmed whenever the host withheld payload bytes or a scrollable
- * command/diff preview has not yet been scrolled to the end.
+ * Allow is disarmed whenever the host withheld payload bytes, the fallback
+ * preview was truncated, or a scrollable command/diff preview has not yet been
+ * scrolled to the end.
  */
 export function isAllowDisarmed(input: AllowDisarmInput): boolean {
   if (input.hiddenBytes !== undefined) return true;
+  if (input.previewTruncated) return true;
   if (input.subjectScrollable && !input.subjectReadToEnd) return true;
   return false;
 }

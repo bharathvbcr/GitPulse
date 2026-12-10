@@ -168,7 +168,8 @@ describe("CodeViewer", () => {
 
   it("scrolls long lines and chrome instead of letting them overlap", () => {
     expect(source).toContain("contentWidth");
-    expect(source).toContain("scaledRowHeight");
+    expect(source).toContain("resolveRowHeight");
+    expect(source).toContain("$effectiveCssScale");
     expect(source).toContain("style:height=\"{rowPx}px\"");
     expect(source).toContain("rowHeight={rowPx}");
     expect(source).not.toContain("leading-5");
@@ -232,5 +233,23 @@ describe("CodeViewer", () => {
     expect(source).toContain('data-testid="code-symbol-pills"');
     expect(source).toContain('e.key === "F12"');
     expect(source).toContain("pendingGdPrefix");
+  });
+
+  it("supports whole-word matching and inline replace guarded by editBlockedReason", () => {
+    expect(source).toContain("isWholeWord");
+    expect(source).toContain("isReplaceOpen");
+    expect(source).toContain("replaceQuery");
+    expect(source).toContain("wholeWord: isWholeWord");
+    expect(source).toContain("handleReplaceOne");
+    expect(source).toContain("handleReplaceAll");
+    expect(source).toContain("replaceDisabledReason={replaceDisabledReason}");
+    expect(source).toContain('e.code === "KeyF"');
+    expect(source).toContain('e.key.toLowerCase() === "h"');
+    const replaceOne = source.slice(
+      source.indexOf("function handleReplaceOne()"),
+      source.indexOf("function handleReplaceAll()"),
+    );
+    expect(replaceOne).toContain("if (readOnly || editBlockedReason) return;");
+    expect(replaceOne).toContain("replaceMatchInText");
   });
 });

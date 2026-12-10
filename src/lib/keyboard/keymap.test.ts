@@ -238,6 +238,30 @@ describe("built-in defaults keep the leniency the app always had", () => {
     expect(eventMatchesBinding(ev("m", { ctrlKey: true }), toggle!, "linux")).toBe(false);
   });
 
+  it("registers palette.quick_open (Cmd+P / Ctrl+P) and palette.symbols (Cmd+Shift+S / Ctrl+Shift+S, clear of the Clone menu chord)", () => {
+    const mac = resolveKeymap({}, "macos");
+    const linux = resolveKeymap({}, "linux");
+    expect(mac.find((b) => b.id === "palette.quick_open")?.chord).toBe("⌘P");
+    expect(linux.find((b) => b.id === "palette.quick_open")?.chord).toBe("Ctrl+P");
+    expect(mac.find((b) => b.id === "palette.symbols")?.chord).toBe("⌘⇧S");
+    expect(linux.find((b) => b.id === "palette.symbols")?.chord).toBe("Ctrl+Shift+S");
+
+    expect(hits("palette.quick_open", ev("p", { metaKey: true }))).toBe(true);
+    expect(
+      eventMatchesBinding(ev("p", { ctrlKey: true }), binding("palette.quick_open", {}, "linux"), "linux"),
+    ).toBe(true);
+    expect(hits("palette.symbols", ev("S", { metaKey: true, shiftKey: true }))).toBe(true);
+    // ⌘⇧O stays the native Clone Repository accelerator.
+    expect(hits("palette.symbols", ev("O", { metaKey: true, shiftKey: true }))).toBe(false);
+    expect(
+      eventMatchesBinding(
+        ev("s", { ctrlKey: true, shiftKey: true }),
+        binding("palette.symbols", {}, "linux"),
+        "linux",
+      ),
+    ).toBe(true);
+  });
+
   it("toggles the dock with Ctrl and any Shift, but not with Alt or Cmd", () => {
     expect(hits("dock.toggle", ev("`", { ctrlKey: true, shiftKey: true }))).toBe(true);
     expect(hits("dock.toggle", ev("`", { ctrlKey: true, altKey: true }))).toBe(false);

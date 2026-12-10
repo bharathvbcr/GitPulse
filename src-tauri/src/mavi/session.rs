@@ -157,6 +157,8 @@ pub struct MaviSummary {
     pub backend: MaviBackend,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub launcher_id: Option<String>,
+    #[serde(default)]
+    pub command_gated: bool,
     pub target: MaviTarget,
     pub mode: String,
     pub model: Option<String>,
@@ -327,6 +329,7 @@ pub(crate) struct Session {
     pub id: String,
     pub backend: MaviBackend,
     pub launcher_id: Option<String>,
+    pub command_gated: bool,
     pub target: MaviTarget,
     pub model: Option<String>,
     pub started_at_ms: u64,
@@ -413,8 +416,36 @@ impl Session {
 
     /// Starts `command` with an optional bounded auto-reconnect policy for
     /// transient SSH transport disconnects.
+    #[cfg(all(test, unix))]
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn spawn_with_reconnect(
+        id: String,
+        target: MaviTarget,
+        mode: String,
+        model: Option<String>,
+        command: Command,
+        emit: Emit,
+        history: super::history::History,
+        reconnect: Option<ReconnectPolicy>,
+    ) -> Result<Arc<Session>, String> {
+        let command_gated = matches!(target, MaviTarget::Local { .. });
+        Self::spawn_with_gate(
+            id,
+            target,
+            mode,
+            model,
+            command,
+            emit,
+            history,
+            reconnect,
+            command_gated,
+        )
+    }
+
+    /// Starts `command` with an optional bounded auto-reconnect policy and
+    /// explicit command-gate status.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn spawn_with_gate(
         id: String,
         target: MaviTarget,
         mode: String,
@@ -423,6 +454,7 @@ impl Session {
         emit: Emit,
         history: super::history::History,
         reconnect: Option<ReconnectPolicy>,
+        command_gated: bool,
     ) -> Result<Arc<Session>, String> {
         let resumed = history.resumed.clone();
         command
@@ -448,6 +480,7 @@ impl Session {
             id,
             backend: MaviBackend::Claude,
             launcher_id: None,
+            command_gated,
             target,
             model,
             started_at_ms: now,
@@ -628,6 +661,7 @@ impl Session {
             id,
             backend,
             launcher_id,
+            command_gated: false,
             target,
             model,
             started_at_ms: now,
@@ -943,6 +977,7 @@ impl Session {
             id: self.id.clone(),
             backend: self.backend,
             launcher_id: self.launcher_id.clone(),
+            command_gated: self.command_gated,
             target: self.target.clone(),
             mode: core.mode.clone(),
             model: self.model.clone(),
@@ -2483,11 +2518,15 @@ impl Session {
                     mode_reply = Some((pending.tx, Err(reason)));
                 }
             }
-            Signal::StatusPermissionMode(wire_mode) => {
-                if let Some(mapped) =
-                    crate::workbench::terminal_command::mavi_mode_from_claude_wire(wire_mode)
-                {
-                    confirmed_mode = Some(mapped.to_owned());
+            Signal::Status {
+                permission_mode, ..
+            } => {
+                if let Some(wire_mode) = permission_mode {
+                    if let Some(mapped) =
+                        crate::workbench::terminal_command::mavi_mode_from_claude_wire(wire_mode)
+                    {
+                        confirmed_mode = Some(mapped.to_owned());
+                    }
                 }
             }
             Signal::None => {}
@@ -5511,6 +5550,7 @@ done
             lines: vec![],
             turns: 2,
             cost_usd: 0.20,
+            truncated: false,
             resumed: Some("conv-1".into()),
         };
         let session = Session::spawn(
@@ -5575,6 +5615,7 @@ done
             lines: vec![],
             turns: 2,
             cost_usd: 0.20,
+            truncated: false,
             resumed: Some("conv-2".into()),
         };
         let session = Session::spawn(

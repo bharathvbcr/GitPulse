@@ -58,6 +58,7 @@ const ALL_ON: GateConfig = GateConfig {
 
 const FAKE_SSH: &str = include_str!("testdata/fake-ssh");
 const FAKE_KEYSCAN: &str = include_str!("testdata/fake-ssh-keyscan");
+const FAKE_KEYGEN: &str = "#!/bin/sh\nif [ -x /usr/bin/ssh-keygen ]; then exec /usr/bin/ssh-keygen \"$@\"; fi\nhost=''; file=''\nwhile [ $# -gt 0 ]; do\n  case \"$1\" in\n    -F) host=$2; shift 2 ;;\n    -f) file=$2; shift 2 ;;\n    *) shift ;;\n  esac\ndone\n[ -n \"$host\" ] && [ -f \"$file\" ] || exit 1\nfound=$(grep -E \"(^|,)${host}(,| )\" \"$file\" || true)\nif [ -n \"$found\" ]; then printf '%s\\n' \"$found\"; exit 0; fi\nexit 1\n";
 const FAKE_TMUX: &str = include_str!("testdata/fake-tmux");
 const FAKE_CLAUDE: &str = include_str!("testdata/fake-claude");
 const FAKE_DF: &str = include_str!("testdata/fake-df");
@@ -239,6 +240,7 @@ impl World {
         if ssh_exists {
             write_exec(&ssh, FAKE_SSH);
             write_exec(&root.join("ssh-keyscan"), FAKE_KEYSCAN);
+            write_exec(&root.join("ssh-keygen"), FAKE_KEYGEN);
         }
         std::fs::create_dir_all(root.join("runners")).unwrap();
         let tools_path = root.join("tools.json");
@@ -315,6 +317,12 @@ impl World {
         write_exec(&base.join("bin/df"), df);
         write_exec(&base.join("bin/login-shell"), FAKE_LOGIN_SHELL);
         std::fs::create_dir_all(base.join("home")).unwrap();
+        let kh = self.root().join("runners/known_hosts");
+        let existing = std::fs::read_to_string(&kh).unwrap_or_default();
+        let entry = format!("{alias}.test {HOST_KEY}\n");
+        if !existing.contains(&entry) {
+            std::fs::write(&kh, format!("{existing}{entry}")).unwrap();
+        }
     }
 
     /// Makes `alias` a strict host: its key is `<type> <base64>`, ssh refuses it
@@ -325,6 +333,16 @@ impl World {
             line,
         )
         .unwrap();
+        let kh = self.root().join("runners/known_hosts");
+        if let Ok(existing) = std::fs::read_to_string(&kh) {
+            let prefix = format!("{alias}.test ");
+            let filtered: String = existing
+                .lines()
+                .filter(|l| !l.starts_with(&prefix))
+                .map(|l| format!("{l}\n"))
+                .collect();
+            std::fs::write(&kh, filtered).unwrap();
+        }
     }
 
     fn keyscans(&self) -> Vec<String> {
@@ -400,6 +418,27 @@ impl World {
         self.service
             .add("mini", Some("Mac mini"), None)
             .expect("the runner is added")
+    }
+
+    /// Pins a host key on `mini`, adds it, and grants a local host approval so
+    /// tests of session launch start from an approved runner.
+    fn add_approved(&self) -> RunnerView {
+        self.host_key("mini", HOST_KEY);
+        let runner = self.add();
+        self.approve(&runner);
+        runner
+    }
+
+    /// Grants a local host approval for an already-pinned runner and clears
+    /// the recorded confirmation prompts.
+    fn approve(&self, runner: &RunnerView) -> super::types::ApprovalView {
+        self.yes.store(true, Ordering::SeqCst);
+        let view = self
+            .service
+            .approval_grant(&runner.id, Tier::Host, None)
+            .expect("the runner is approved");
+        self.asked.lock().unwrap().clear();
+        view
     }
 
     fn start(
@@ -563,7 +602,7 @@ fn move_work_start_bring_back_lands_in_quarantine() {
     let w = World::new();
     let repo = laptop();
     let r = repo.path();
-    let runner = w.add();
+    let runner = w.add_approved();
     let branch_refs = |r: &Path| {
         lgit(
             r,
@@ -713,7 +752,7 @@ fn unpushed_commits_and_untracked_files_arrive_uncommitted_on_the_runner() {
     let w = World::new();
     let repo = laptop();
     let r = repo.path();
-    let runner = w.add();
+    let runner = w.add_approved();
     let spawner = Recorder::new();
     let sid = w.start(r, &runner, &spawner).unwrap();
 
@@ -1029,7 +1068,7 @@ fn no_runner_ref_lands_in_refs_remotes_and_no_remote_entry_is_written() {
     let w = World::new();
     let repo = laptop();
     let r = repo.path();
-    let runner = w.add();
+    let runner = w.add_approved();
     let remotes_before = lgit(
         r,
         &[
@@ -1079,7 +1118,7 @@ fn no_runner_ref_lands_in_refs_remotes_and_no_remote_entry_is_written() {
 fn bypass_preapproved_and_auto_review_are_refused_on_a_runner() {
     let w = World::new();
     let repo = laptop();
-    let runner = w.add();
+    let runner = w.add_approved();
     let before = w.log().len();
     for mode in ["bypass", "preapproved", "auto_review"] {
         for acknowledged in [false, true] {
@@ -1880,7 +1919,7 @@ fn sessions_report_liveness_and_an_unreachable_runner_is_unknown_never_ended() {
 fn reconnect_attaches_a_live_session_and_refuses_an_ended_one() {
     let mut w = World::new();
     let repo = laptop();
-    let runner = w.add();
+    let runner = w.add_approved();
     let spawner = Recorder::new();
     let sid = w.start(repo.path(), &runner, &spawner).unwrap();
     let first = spawner.last();
@@ -1923,7 +1962,7 @@ fn reconnect_attaches_a_live_session_and_refuses_an_ended_one() {
 fn a_start_whose_tab_cannot_open_keeps_the_prepared_session() {
     let w = World::new();
     let repo = laptop();
-    let runner = w.add();
+    let runner = w.add_approved();
     let spawner = Recorder::new();
     spawner.fail.store(true, Ordering::SeqCst);
     let error = w.start(repo.path(), &runner, &spawner).unwrap_err();
@@ -1999,7 +2038,7 @@ fn removing_an_unreachable_runner_with_open_sessions_says_it_could_not_check() {
 fn cleanup_refuses_while_live_asks_for_unreturned_work_and_removes_the_files() {
     let mut w = World::new();
     let repo = laptop();
-    let runner = w.add();
+    let runner = w.add_approved();
     let spawner = Recorder::new();
     let sid = w.start(repo.path(), &runner, &spawner).unwrap();
     let checkout = w.runner_dir("mini").join("worktrees").join(&sid);
@@ -2055,7 +2094,7 @@ fn bring_back_refuses_when_the_runner_changed_nothing_or_the_base_is_gone() {
     // Commit everything so the runner's checkout starts clean.
     git_in(r, &["add", "-A"]);
     git_in(r, &["commit", "-m", "all in"]);
-    let runner = w.add();
+    let runner = w.add_approved();
     let sid = w.start(r, &runner, &Recorder::new()).unwrap();
     let error = w.service.bring_back(&sid).unwrap_err();
     assert_eq!(error.code(), Some(Code::SnapshotRefused));
@@ -2124,7 +2163,7 @@ fn an_unknown_runner_or_session_is_named() {
 fn activity_reports_what_the_provisioning_seam_needs() {
     let w = World::new();
     let repo = laptop();
-    let runner = w.add();
+    let runner = w.add_approved();
     assert_eq!(w.service.activity(&runner.id).unwrap().live_sessions, 0);
     w.start(repo.path(), &runner, &Recorder::new()).unwrap();
     let activity = w.service.activity(&runner.id).unwrap();
@@ -2378,7 +2417,7 @@ fn reconnect_refuses_a_session_whose_stop_is_pending() {
 fn the_tab_a_reconnect_opens_cannot_run_the_agent_again() {
     let w = World::new();
     let repo = laptop();
-    let runner = w.add();
+    let runner = w.add_approved();
     let spawner = Recorder::new();
     let sid = w.start(repo.path(), &runner, &spawner).unwrap();
     let tools = w.registry().runners[0].tools.clone().unwrap();
@@ -2392,7 +2431,7 @@ fn the_tab_a_reconnect_opens_cannot_run_the_agent_again() {
         let env = SshEnv {
             ssh: w.root().join("ssh"),
             config_file: None,
-            known_hosts_file: None,
+            known_hosts_file: Some(pinned_file(&w)),
             control_dir: None,
         };
         let argv = super::ssh::batch_argv(&env, "mini", &remote).unwrap();
@@ -2425,13 +2464,13 @@ fn the_tab_a_reconnect_opens_cannot_run_the_agent_again() {
 fn the_first_tab_sets_the_tmux_options_on_the_runner_socket_only() {
     let w = World::new();
     let repo = laptop();
-    let runner = w.add();
+    let runner = w.add_approved();
     let sid = w.start(repo.path(), &runner, &Recorder::new()).unwrap();
     let tools = w.registry().runners[0].tools.clone().unwrap();
     let env = SshEnv {
         ssh: w.root().join("ssh"),
         config_file: None,
-        known_hosts_file: None,
+        known_hosts_file: Some(pinned_file(&w)),
         control_dir: None,
     };
     let remote = super::ssh::attach_command(&tools.tmux, &sid).unwrap();
@@ -2481,7 +2520,7 @@ fn a_signed_out_claude_runner_signs_in_first_and_every_other_state_goes_straight
         let w = World::new();
         std::fs::write(w.home("mini").join(".fake-claude-auth-exit"), exit).unwrap();
         let repo = laptop();
-        let runner = w.add();
+        let runner = w.add_approved();
         assert_eq!(
             w.registry().runners[0]
                 .tools
@@ -2511,7 +2550,7 @@ fn a_signed_out_claude_runner_signs_in_first_and_every_other_state_goes_straight
         let env = SshEnv {
             ssh: w.root().join("ssh"),
             config_file: None,
-            known_hosts_file: None,
+            known_hosts_file: Some(pinned_file(&w)),
             control_dir: None,
         };
         let argv = super::ssh::batch_argv(
@@ -2567,7 +2606,7 @@ fn a_bundle_over_the_limit_is_refused_before_any_connection_in_plain_words() {
     // A limit no bundle fits under, in place of building one over 64 MiB.
     let w = World::build_limited(ALL_ON, true, 16);
     let repo = laptop();
-    let runner = w.add();
+    let runner = w.add_approved();
     let before = w.connections();
     let error = w.start(repo.path(), &runner, &Recorder::new()).unwrap_err();
     assert_eq!(error.code(), Some(Code::SnapshotRefused));
@@ -2607,7 +2646,7 @@ fn a_pack_program_path_with_a_space_reaches_the_runner_as_one_word() {
     // gets as far as the fetch.
     git_in(r, &["add", "-A"]);
     git_in(r, &["commit", "-m", "all in"]);
-    let runner = w.add();
+    let runner = w.add_approved();
     let dir = w.root().join("runners/mini/bin sp");
     write_exec(
         &dir.join("git-receive-pack"),
@@ -2664,7 +2703,7 @@ fn a_pack_program_path_with_a_space_reaches_the_runner_as_one_word() {
 fn a_failed_final_save_removes_the_checkout_it_would_have_orphaned() {
     let w = World::new();
     let repo = laptop();
-    let runner = w.add();
+    let runner = w.add_approved();
     // The runner is removed from the registry while the work is on its way to
     // it: the work arrives on a machine that no record names, and the final
     // save finds no runner to put the session on.
@@ -2719,7 +2758,7 @@ fn a_start_sweeps_hidden_snapshot_refs_that_no_running_session_holds() {
     let w = World::new();
     let repo = laptop();
     let r = repo.path();
-    let runner = w.add();
+    let runner = w.add_approved();
     let head = lgit(r, &["rev-parse", "HEAD"]);
     let stale = "refs/gitpulse/runner/r-0123456789ab/0123456789abcdef";
     let kept_sid = "fedcba9876543210";
@@ -2757,7 +2796,7 @@ fn a_start_sweeps_hidden_snapshot_refs_that_no_running_session_holds() {
 fn no_gitpulse_name_reaches_ssh_from_the_tab_or_from_gits_transport() {
     let w = World::new();
     let repo = laptop();
-    let runner = w.add();
+    let runner = w.add_approved();
     let spawner = Recorder::new();
     // The push goes through git's own ssh transport.
     w.start(repo.path(), &runner, &spawner).unwrap();
@@ -3064,7 +3103,7 @@ impl super::service::AttemptLink for MockAttempt {
 fn attempt_link_claims_before_send_and_abandons_on_failure() {
     let w = World::new();
     let repo = laptop();
-    let runner = w.add();
+    let runner = w.add_approved();
 
     let attempt_ok = MockAttempt {
         run_id: "run-ok".into(),
@@ -3299,6 +3338,47 @@ fn a_declined_host_key_writes_nothing() {
     assert!(pinned_files(&w).is_empty(), "{:?}", pinned_files(&w));
     assert!(w.registry().runners.is_empty());
     assert_eq!(w.asked.lock().unwrap().len(), 1, "only the key was asked");
+}
+
+#[cfg(unix)]
+#[test]
+fn adding_an_already_known_host_pins_from_user_known_hosts_and_allows_approvals() {
+    let w = World::new();
+    w.yes.store(true, Ordering::SeqCst);
+    let view = w
+        .service
+        .add("mini", Some("Known mini"), None)
+        .expect("already-known host is added and pinned");
+    let stored = &w.registry().runners[0];
+    let kh = stored
+        .ssh
+        .known_hosts_file
+        .as_deref()
+        .expect("pinned known_hosts_file persisted");
+    assert_eq!(
+        std::fs::read_to_string(kh).unwrap(),
+        format!("mini.test {HOST_KEY}\n")
+    );
+    let approval = w
+        .service
+        .approval_grant(&view.id, Tier::Host, None)
+        .expect("approval succeeds against pinned already-known host");
+    assert_eq!(approval.tier, Tier::Host);
+    assert_eq!(approval.status, "valid");
+}
+
+#[cfg(unix)]
+#[test]
+fn adding_a_host_with_no_matching_user_known_hosts_key_fails_closed() {
+    let w = World::new();
+    // Empty known_hosts: probe_via succeeds on non-strict fake machine,
+    // but ssh-keygen -F finds no key to pin, so add_runner must refuse.
+    std::fs::write(w.root().join("runners/known_hosts"), "").unwrap();
+    w.yes.store(true, Ordering::SeqCst);
+    let err = w.service.add("mini", Some("Unpinned mini"), None);
+    assert_eq!(code_of(err), Code::HostKeyUnknown);
+    assert!(pinned_files(&w).is_empty(), "{:?}", pinned_files(&w));
+    assert!(w.registry().runners.is_empty());
 }
 
 #[cfg(unix)]
@@ -4053,6 +4133,7 @@ fn a_runner_tab_carries_the_host_it_runs_on_as_its_placement() {
     w.host_key("mini", HOST_KEY);
     let repo = laptop();
     let runner = w.add();
+    w.approve(&runner);
     let spawner = Recorder::new();
     let sid = w.start(repo.path(), &runner, &spawner).unwrap();
 
@@ -4094,6 +4175,7 @@ fn a_runner_tab_carries_the_host_it_runs_on_as_its_placement() {
 fn an_unreadable_host_identity_refuses_a_start_but_not_a_reconnect() {
     use crate::terminal::session_identity::Placement;
     let (mut w, runner) = pinned_world();
+    w.approve(&runner);
     let repo = laptop();
     let spawner = Recorder::new();
     let sid = w.start(repo.path(), &runner, &spawner).unwrap();
@@ -4548,20 +4630,18 @@ fn turning_the_mac_sign_in_off_or_revoking_the_approval_sends_nothing() {
     assert_eq!(token_check(&w), "unset");
     assert_eq!(w.tokens.loads.load(Ordering::SeqCst), 0);
 
-    // On, and then the approval is revoked: the switch went with it.
+    // On, and then the approval is revoked: the switch went with it, and
+    // launch itself is now refused fail-closed before anything is sent.
     w.service
         .approval_set_mac_signin(&approval, true, None)
         .unwrap();
     w.service.approval_revoke(&approval).unwrap();
     std::fs::remove_file(w.home("mini").join("claude.token_check")).unwrap();
     let tabs = RunningTabs::new();
-    w.start(repo.path(), &runner, &tabs).unwrap();
-    assert!(tabs.finish());
-    assert_eq!(
-        token_check(&w),
-        "unset",
-        "a revoked approval hands over nothing"
-    );
+    let refused = w
+        .start(repo.path(), &runner, &tabs)
+        .expect_err("revoked approval must refuse launch");
+    assert_eq!(refused.code(), Some(Code::ApprovalRequired));
     assert_eq!(w.tokens.loads.load(Ordering::SeqCst), 0);
     assert!(files_holding(&w.root(), FAKE_TOKEN).0.is_empty());
 }
@@ -5048,12 +5128,9 @@ fn an_account_picked_where_the_approval_does_not_hold_is_refused() {
             Some("work"),
         )
         .expect_err("expired");
-    assert_eq!(error.code(), Some(Code::MacSigninUnavailable));
-    assert!(
-        error.message().contains("the 'work' account"),
-        "{}",
-        error.message()
-    );
+    assert_eq!(error.code(), Some(Code::ApprovalRequired));
+    assert!(error.message().contains("expired"), "{}", error.message());
+    assert_eq!(w.tokens.loads.load(Ordering::SeqCst), 0);
 
     let (w, runner, approval) = signed_in_world();
     w.tokens
@@ -5076,7 +5153,7 @@ fn an_account_picked_where_the_approval_does_not_hold_is_refused() {
             Some("work"),
         )
         .expect_err("unreadable");
-    assert_eq!(error.code(), Some(Code::MacSigninUnavailable));
+    assert_eq!(error.code(), Some(Code::InvalidConfig));
     assert_eq!(w.tokens.loads.load(Ordering::SeqCst), 0);
 }
 
@@ -5811,7 +5888,7 @@ fn streaming_chunked_bundle_upload_verifies_sha256_and_handles_multi_chunk_paylo
     }
     std::fs::write(r.join("large.bin"), &big).unwrap();
 
-    let runner = w.add();
+    let runner = w.add_approved();
     let tabs = Recorder::new();
     let sid = w
         .start(r, &runner, &tabs)
@@ -5893,7 +5970,7 @@ fn sync_incremental_peeks_and_fetches_checkpoint_mid_session() {
     git_in(r, &["add", "-A"]);
     git_in(r, &["commit", "-m", "clean base"]);
 
-    let runner = w.add();
+    let runner = w.add_approved();
     let tabs = Recorder::new();
     let sid = w.start(r, &runner, &tabs).unwrap();
 
@@ -5973,7 +6050,7 @@ fn submodule_gitlink_round_trips_without_running_hooks() {
         &format!("#!/bin/sh\necho ran > '{}'\n", hook_marker.display()),
     );
 
-    let runner = w.add();
+    let runner = w.add_approved();
     let tabs = Recorder::new();
     let sid = w.start(r, &runner, &tabs).unwrap();
 
@@ -6024,7 +6101,7 @@ fn bring_back_succeeds_after_remote_rebase_and_marks_review_diverged() {
     let c2 = lgit(r, &["rev-parse", "HEAD"]);
     assert_ne!(c1, c2);
 
-    let runner = w.add();
+    let runner = w.add_approved();
     let tabs = Recorder::new();
     let sid = w.start(r, &runner, &tabs).unwrap();
 
@@ -6072,7 +6149,7 @@ fn review_files_page_paginates_past_500_files_with_accurate_totals() {
     git_in(r, &["add", "-A"]);
     git_in(r, &["commit", "-m", "base"]);
 
-    let runner = w.add();
+    let runner = w.add_approved();
     let tabs = Recorder::new();
     let sid = w.start(r, &runner, &tabs).unwrap();
 
@@ -6177,7 +6254,7 @@ fn bring_back_recovers_amended_remote_history_via_merge_base_and_scans_secrets()
     git_in(r, &["commit", "-m", "second commit"]);
     let parent_oid = lgit(r, &["rev-parse", "HEAD~1"]);
 
-    let runner = w.add();
+    let runner = w.add_approved();
     let sid = w.start(r, &runner, &Recorder::new()).unwrap();
 
     // On the runner, amend HEAD (rewriting history) and introduce a fake credential token.
@@ -6234,7 +6311,7 @@ fn runner_quarantine_accept_and_reject_enforce_safety_and_clean_all_three_refs()
     git_in(r, &["add", "-A"]);
     git_in(r, &["commit", "-m", "clean start"]);
     let start_head = lgit(r, &["rev-parse", "HEAD"]);
-    let runner = w.add();
+    let runner = w.add_approved();
     let sid = w.start(r, &runner, &Recorder::new()).unwrap();
 
     let checkout = w.runner_dir("mini").join("worktrees").join(&sid);
@@ -6348,4 +6425,235 @@ fn runner_quarantine_accept_and_reject_enforce_safety_and_clean_all_three_refs()
     assert_eq!(all_three(r, &review2.id), (false, false, false));
     assert_eq!(branch_refs_now(), before_branches);
     assert_eq!(status_without_ledger(r), before_status);
+}
+
+// ---------------------------------------------------------------- fail-closed launch approval gate
+
+#[cfg(unix)]
+#[test]
+fn launch_refuses_without_approval_and_after_revoke_without_transfer_or_grant() {
+    let (w, runner) = pinned_world();
+    let repo = laptop();
+    let before = w.connections();
+    let refused = w
+        .start(repo.path(), &runner, &Recorder::new())
+        .expect_err("unapproved runner must refuse launch");
+    assert_eq!(refused.code(), Some(Code::ApprovalRequired));
+    assert_eq!(
+        w.connections(),
+        before,
+        "no SSH connection or snapshot transfer on missing approval"
+    );
+    assert!(w.registry().runners[0].sessions.is_empty());
+    assert!(w.runner_dir("mini").join("mirrors").read_dir().is_err());
+    assert!(
+        w.service.approval_list(None).unwrap().approvals.is_empty(),
+        "start_session must never write an approval grant"
+    );
+
+    // Grant, then revoke: launch must refuse again with zero bypass.
+    let approval = w.approve(&runner);
+    w.service.approval_revoke(&approval.id).unwrap();
+    let before = w.connections();
+    let refused = w
+        .start(repo.path(), &runner, &Recorder::new())
+        .expect_err("revoked runner must refuse launch");
+    assert_eq!(refused.code(), Some(Code::ApprovalRequired));
+    assert_eq!(w.connections(), before);
+    assert!(w.registry().runners[0].sessions.is_empty());
+    assert!(w.service.approval_list(None).unwrap().approvals.is_empty());
+}
+
+#[cfg(unix)]
+#[test]
+fn launch_sweeps_and_refuses_on_host_key_change_target_change_or_expiry() {
+    use super::approval::APPROVAL_TTL_MS;
+    let (w, runner) = pinned_world();
+    let repo = laptop();
+    let store = super::approval::Store::at(w.root().join(super::approval::STORE_DIR));
+
+    // 1. Pinned host key changes: launch sweeps and refuses immediately.
+    w.approve(&runner);
+    let pins = pinned_file(&w);
+    let original_pins = std::fs::read_to_string(&pins).unwrap();
+    std::fs::write(&pins, format!("mini.test {OTHER_HOST_KEY}\n")).unwrap();
+    let before = w.connections();
+    let refused = w
+        .start(repo.path(), &runner, &Recorder::new())
+        .expect_err("host key change must refuse");
+    assert_eq!(refused.code(), Some(Code::ApprovalRequired));
+    assert!(
+        refused.message().contains("host key"),
+        "{}",
+        refused.message()
+    );
+    assert_eq!(w.connections(), before);
+    assert!(
+        store.list().unwrap().items.is_empty(),
+        "host-key-changed approval was swept immediately"
+    );
+    std::fs::write(&pins, original_pins).unwrap();
+
+    // 2. `ssh -G` target changes: launch sweeps and refuses immediately.
+    w.approve(&runner);
+    std::fs::write(w.root().join("runners/mini/proxy"), "jump.test").unwrap();
+    let before = w.connections();
+    let refused = w
+        .start(repo.path(), &runner, &Recorder::new())
+        .expect_err("target change must refuse");
+    assert_eq!(refused.code(), Some(Code::ApprovalRequired));
+    assert!(
+        refused.message().contains("SSH target"),
+        "{}",
+        refused.message()
+    );
+    assert_eq!(w.connections(), before);
+    assert!(
+        store.list().unwrap().items.is_empty(),
+        "target-changed approval was swept immediately"
+    );
+    std::fs::remove_file(w.root().join("runners/mini/proxy")).unwrap();
+
+    // 3. Approval older than APPROVAL_TTL_MS: launch sweeps and refuses immediately.
+    w.approve(&runner);
+    w.advance(APPROVAL_TTL_MS + 1);
+    let before = w.connections();
+    let refused = w
+        .start(repo.path(), &runner, &Recorder::new())
+        .expect_err("expired approval must refuse");
+    assert_eq!(refused.code(), Some(Code::ApprovalRequired));
+    assert!(
+        refused.message().contains("expired"),
+        "{}",
+        refused.message()
+    );
+    assert_eq!(w.connections(), before);
+    assert!(
+        store.list().unwrap().items.is_empty(),
+        "expired approval was swept immediately"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn launch_verifies_remote_folder_identity_and_refuses_with_reask_on_change_or_probe_failure() {
+    let (w, runner) = pinned_world();
+    let repo = laptop();
+    let folder = w.home("mini").join("approved-folder");
+    std::fs::create_dir_all(&folder).unwrap();
+
+    w.yes.store(true, Ordering::SeqCst);
+    w.service
+        .approval_grant(&runner.id, Tier::Folder, folder.to_str())
+        .expect("folder approved");
+
+    // Unchanged folder launches cleanly.
+    let sid = w
+        .start(repo.path(), &runner, &Recorder::new())
+        .expect("unchanged approved folder launches");
+    assert_eq!(w.registry().runners[0].sessions.len(), 1);
+    assert_eq!(w.registry().runners[0].sessions[0].id, sid);
+
+    // Replace the folder with a new directory (different inode): must refuse with ApprovalReask
+    // without creating a new session or sweeping the record.
+    let backup = w.home("mini").join("approved-folder-old");
+    std::fs::rename(&folder, &backup).unwrap();
+    std::fs::create_dir_all(&folder).unwrap();
+    let refused = w
+        .start(repo.path(), &runner, &Recorder::new())
+        .expect_err("changed folder inode must refuse with reask");
+    assert_eq!(refused.code(), Some(Code::ApprovalReask));
+    assert_eq!(
+        w.registry().runners[0].sessions.len(),
+        1,
+        "no new session recorded on folder re-ask refusal"
+    );
+    let store = super::approval::Store::at(w.root().join(super::approval::STORE_DIR));
+    assert_eq!(
+        store.list().unwrap().items.len(),
+        1,
+        "folder re-ask keeps the record rather than sweeping it"
+    );
+
+    // Missing/unreadable folder: read_folder fails -> must still fail closed with ApprovalReask.
+    std::fs::remove_dir_all(&folder).unwrap();
+    let refused = w
+        .start(repo.path(), &runner, &Recorder::new())
+        .expect_err("unreadable folder must fail closed with reask");
+    assert_eq!(refused.code(), Some(Code::ApprovalReask));
+    assert_eq!(w.registry().runners[0].sessions.len(), 1);
+}
+
+#[cfg(unix)]
+#[test]
+fn check_target_refuses_unapproved_or_swept_runners_before_task_prep() {
+    let (w, runner) = pinned_world();
+    let refused = w
+        .service
+        .check_target(&runner.id, "claude", "edit")
+        .expect_err("unapproved runner must fail check_target");
+    assert_eq!(refused.code(), Some(Code::ApprovalRequired));
+
+    let approval = w.approve(&runner);
+    assert_eq!(
+        w.service
+            .check_target(&runner.id, "claude", "edit")
+            .expect("approved runner passes check_target"),
+        "Mac mini"
+    );
+
+    // Revoking immediately stops check_target from passing.
+    w.service.approval_revoke(&approval.id).unwrap();
+    let refused = w
+        .service
+        .check_target(&runner.id, "claude", "edit")
+        .expect_err("revoked runner must fail check_target");
+    assert_eq!(refused.code(), Some(Code::ApprovalRequired));
+
+    // Host key change is swept by check_target too.
+    w.approve(&runner);
+    std::fs::write(pinned_file(&w), format!("mini.test {OTHER_HOST_KEY}\n")).unwrap();
+    let refused = w
+        .service
+        .check_target(&runner.id, "claude", "edit")
+        .expect_err("host-key-changed runner must fail check_target");
+    assert_eq!(refused.code(), Some(Code::ApprovalRequired));
+    let store = super::approval::Store::at(w.root().join(super::approval::STORE_DIR));
+    assert!(store.list().unwrap().items.is_empty());
+}
+
+#[cfg(unix)]
+#[test]
+fn successful_launch_touches_last_used_at_for_claude_and_codex() {
+    let (w, runner) = pinned_world();
+    // Install a fake codex binary alongside fake claude and re-probe so codex is ready.
+    write_exec(
+        &w.root().join("runners/mini/bin/codex"),
+        "#!/bin/sh\necho codex 1.0.0\n",
+    );
+    w.service.probe(&runner.id).expect("probe with codex");
+
+    let _approval = w.approve(&runner);
+    let repo = laptop();
+    let store = super::approval::Store::at(w.root().join(super::approval::STORE_DIR));
+    assert_eq!(store.list().unwrap().items[0].last_used_at, NOW_MS);
+
+    let day = 24 * 60 * 60 * 1000;
+    w.advance(3 * day);
+    w.start_as(repo.path(), &runner, &Recorder::new(), "claude", None)
+        .expect("claude launch succeeds");
+    assert_eq!(
+        store.list().unwrap().items[0].last_used_at,
+        NOW_MS + 3 * day,
+        "claude launch refreshes last_used_at without Mac sign-in"
+    );
+
+    w.advance(4 * day);
+    w.start_as(repo.path(), &runner, &Recorder::new(), "codex", None)
+        .expect("codex launch succeeds");
+    assert_eq!(
+        store.list().unwrap().items[0].last_used_at,
+        NOW_MS + 7 * day,
+        "codex launch refreshes last_used_at"
+    );
 }

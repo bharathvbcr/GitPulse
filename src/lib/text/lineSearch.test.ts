@@ -8,6 +8,8 @@ import {
   firstMatchFrom,
   matchLabel,
   matchesInLine,
+  replaceAllInText,
+  replaceMatchInText,
   sliceTokensWithMatches,
   stepMatch,
   type LineMatchRange,
@@ -25,6 +27,14 @@ describe("buildMatcher", () => {
   it("honours the case-sensitive flag", () => {
     expect(buildMatcher("ABC")?.test("abc")).toBe(true);
     expect(buildMatcher("ABC", { caseSensitive: true })?.test("abc")).toBe(false);
+  });
+
+  it("honours the wholeWord flag for plain and regex queries", () => {
+    expect(buildMatcher("foo", { wholeWord: true })?.test("foo bar")).toBe(true);
+    expect(buildMatcher("foo", { wholeWord: true })?.test("foobar")).toBe(false);
+    expect(buildMatcher("foo", { wholeWord: true })?.test("my_foo")).toBe(false);
+    expect(buildMatcher("foo|bar", { regex: true, wholeWord: true })?.test("bar!")).toBe(true);
+    expect(buildMatcher("foo|bar", { regex: true, wholeWord: true })?.test("barista")).toBe(false);
   });
 
   it("compiles a regex query when asked", () => {
@@ -452,5 +462,50 @@ describe("sliceTokensWithMatches", () => {
       { text: "hello ", color: "plain", match: "none" },
       { text: "world", color: "plain", match: "active" },
     ]);
+  });
+});
+
+describe("replaceMatchInText and replaceAllInText", () => {
+  it("replaces a single match on the target line while preserving CRLF and LF line endings", () => {
+    const text = "foo bar\r\nfoobar foo\r\n";
+    const result = replaceMatchInText(
+      text,
+      { lineIndex: 1, colStart: 7, length: 3 },
+      "baz",
+    );
+    expect(result).toBe("foo bar\r\nfoobar baz\r\n");
+  });
+
+  it("leaves text unchanged when a single match target is out of bounds", () => {
+    expect(replaceMatchInText("abc", { lineIndex: 2, colStart: 0, length: 1 }, "x")).toBe("abc");
+    expect(replaceMatchInText("abc", { lineIndex: 0, colStart: 2, length: 5 }, "x")).toBe("abc");
+  });
+
+  it("replaces all matches respecting wholeWord and caseSensitive while preserving line endings", () => {
+    const text = "foo foobar Foo\r\nbar foo\r\n";
+    const whole = replaceAllInText(text, "foo", "baz", {
+      caseSensitive: true,
+      wholeWord: true,
+    });
+    expect(whole).toEqual({
+      text: "baz foobar Foo\r\nbar baz\r\n",
+      count: 2,
+      invalid: false,
+    });
+
+    const insensitive = replaceAllInText(text, "foo", "baz", {
+      caseSensitive: false,
+      wholeWord: true,
+    });
+    expect(insensitive).toEqual({
+      text: "baz foobar baz\r\nbar baz\r\n",
+      count: 3,
+      invalid: false,
+    });
+  });
+
+  it("treats replacement strings literally in replaceAllInText without $-interpolation", () => {
+    const res = replaceAllInText("foo foo", "foo", "$&$1", { wholeWord: true });
+    expect(res).toEqual({ text: "$&$1 $&$1", count: 2, invalid: false });
   });
 });

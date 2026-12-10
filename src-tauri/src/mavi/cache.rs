@@ -443,6 +443,7 @@ pub(crate) fn load_history_in(
         // Cached `result` lines are replayed as-is, so their spend is
         // recounted from them rather than seeded here.
         cost_usd: 0.0,
+        truncated: false,
         resumed: expected_conversation_id.map(str::to_owned),
     })
 }

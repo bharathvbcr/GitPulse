@@ -3,6 +3,8 @@
  * format (Claude Code stream-json) stays inside `reduce.ts`.
  */
 
+import type { MaviModeId } from "./client";
+
 /** Where a thread's agent runs (`Target` in src-tauri/src/mavi/session.rs). */
 export type MaviTarget =
   | { readonly kind: "local"; readonly root: string }
@@ -63,6 +65,7 @@ export interface MaviSummary {
   readonly id: string;
   readonly backend: MaviBackend;
   readonly launcher_id?: string;
+  readonly command_gated?: boolean;
   readonly target: MaviTarget;
   readonly mode: string;
   readonly model: string | null;
@@ -159,6 +162,26 @@ export interface MaviConversationCheck {
   readonly reason: string | null;
   /** The canonical worktree root it would resume in, when found there. */
   readonly root: string | null;
+}
+
+/** `MaviHistoryStatus` in src-tauri/src/mavi/mod.rs (`cmd_mavi_history`). */
+export type MaviHistoryStatus = "found" | "elsewhere" | "absent" | "unavailable";
+
+/** `HistoryRequest` in src-tauri/src/mavi/mod.rs (`cmd_mavi_history`). */
+export interface MaviHistoryRequest {
+  readonly conversationId: string;
+  readonly repoPath?: string;
+  readonly host?: string;
+  readonly dir?: string;
+}
+
+/** `MaviHistory` in src-tauri/src/mavi/mod.rs (`cmd_mavi_history`). */
+export interface MaviHistory {
+  readonly status: MaviHistoryStatus;
+  readonly lines: string[];
+  readonly turns: number;
+  readonly truncated: boolean;
+  readonly reason: string | null;
 }
 
 /** The `mavi-event` payload: a batch of one thread's lines. */
@@ -274,6 +297,8 @@ export interface ToolItem {
     severity?: string | null;
     /** When the approval was requested (Unix ms); omitted when unknown. */
     requestedAtMs?: number | null;
+    /** Read-only mode-switch hints parsed from `permission_suggestions`. */
+    suggestedModes?: readonly MaviModeId[];
   } | null;
   /** Running in the background after its call returned. */
   background: boolean;
@@ -356,6 +381,23 @@ export interface TurnCheckpointRefs {
   endRef: string | null;
 }
 
+export type TurnWaitKind = "compacting" | "retrying" | "rate_limited" | "status";
+
+/** Active wait or live status phase reported by `system/status` or `rate_limit_event`. */
+export interface TurnWaitState {
+  readonly kind: TurnWaitKind;
+  readonly label: string;
+  readonly detail: string | null;
+  /** Host time the wait began (Unix ms), or null when unknown. */
+  readonly since: number | null;
+  /** Expected end / retry / reset time (Unix ms), or null when open-ended. */
+  readonly until: number | null;
+  readonly attempt: number | null;
+  readonly maxAttempts: number | null;
+  /** True for planned waits (compaction, retry backoff, rate limit reset) that should not trigger stall badges. */
+  readonly expected: boolean;
+}
+
 export interface ThreadState {
   items: TimelineItem[];
   /** The newest turn number seen. */
@@ -369,6 +411,12 @@ export interface ThreadState {
   activity: string | null;
   /** Structured rate-limit state from the stream; cleared on resume/cancel/exit. */
   rateLimit: ThreadRateLimit | null;
+  /** Active wait phase (compaction, retry backoff, rate limit reset, or live status). */
+  wait: TurnWaitState | null;
+  /** When the active turn started (host Unix ms), or null when idle/unknown. */
+  turnStartedAt: number | null;
+  /** When the host last received a line for this thread (Unix ms), or null. */
+  lastEventAt: number | null;
   /** Cumulative cost the agent last reported. */
   costUsd: number;
   /** Context saturation and rate-limit telemetry mirrored from stream events. */

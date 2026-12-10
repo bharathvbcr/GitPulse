@@ -32,6 +32,13 @@ import { fallbackHostPlatform, type HostOS } from "../../platform";
 import { KEYMAP_ACTION_EVENT } from "../../stores/keymapStore";
 import { resetHostPlatformForTests } from "../../stores/platformStore";
 
+/** Whether the rendered Allow button (`data-testid="mavi-approval-allow"`) carries `disabled`. */
+function allowButtonDisabled(body: string): boolean {
+  const tag = body.match(/<button[^>]*data-testid="mavi-approval-allow"[^>]*>/)?.[0];
+  if (!tag) throw new Error("Allow button not rendered");
+  return /\sdisabled(?=[\s=>])/.test(tag);
+}
+
 describe("MaviApproval keyboard triage", () => {
   const sampleTool: ToolItem = {
     kind: "tool",
@@ -83,6 +90,95 @@ describe("MaviApproval keyboard triage", () => {
     expect(source).toContain("if (!mod || event.altKey || event.shiftKey) return;");
     expect(source).toContain('void answer(denying ? "deny" : "allow");');
     expect(source).toContain('event.key === "Backspace" || event.key === "Delete"');
+    expect(source).toContain("if (!denying && allowDisarmed) return;");
+    expect(source).toContain('if (decision === "allow" && allowDisarmed) return;');
+    expect(source).toContain("previewTruncated: isTruncated,");
+  });
+
+  it("disables Allow when hiddenBytes is defined", () => {
+    const hiddenTool: ToolItem = {
+      ...sampleTool,
+      input: {},
+      approval: {
+        requestId: "req-hidden",
+        state: "open",
+        reason: null,
+        hiddenBytes: 1_500_000,
+      },
+    };
+    const { body } = render(MaviApproval, {
+      props: {
+        tool: hiddenTool,
+        root: "/repo",
+        onAnswer: async () => {},
+      },
+    });
+    expect(body).toContain("data-hidden-bytes-warning");
+    expect(allowButtonDisabled(body)).toBe(true);
+  });
+
+  it("disables Allow and renders a truncation notice when fallback JSON exceeds 2,000 characters", () => {
+    const largeTool: ToolItem = {
+      ...sampleTool,
+      name: "CustomTool",
+      input: { payload: "x".repeat(2500) },
+      approval: {
+        requestId: "req-large",
+        state: "open",
+        reason: null,
+      },
+    };
+    const { body } = render(MaviApproval, {
+      props: {
+        tool: largeTool,
+        root: "/repo",
+        onAnswer: async () => {},
+      },
+    });
+    expect(body).toContain("data-truncated-payload-note");
+    expect(allowButtonDisabled(body)).toBe(true);
+
+    const smallTool: ToolItem = {
+      ...largeTool,
+      input: { payload: "short" },
+    };
+    const { body: smallBody } = render(MaviApproval, {
+      props: {
+        tool: smallTool,
+        root: "/repo",
+        onAnswer: async () => {},
+      },
+    });
+    expect(smallBody).not.toContain("data-truncated-payload-note");
+    expect(allowButtonDisabled(smallBody)).toBe(false);
+  });
+
+  it("renders translated ACP execute commands in the Bash preview block with Allow enabled", () => {
+    const acpExecuteTool: ToolItem = {
+      ...sampleTool,
+      name: "Bash",
+      input: {
+        title: "Run tests",
+        command: "cargo test --lib",
+        raw_input: { cmd: "cargo test --lib" },
+        options: [],
+      },
+      approval: {
+        requestId: "req-acp-exec",
+        state: "open",
+        reason: null,
+      },
+    };
+    const { body } = render(MaviApproval, {
+      props: {
+        tool: acpExecuteTool,
+        root: "/repo",
+        onAnswer: async () => {},
+      },
+    });
+    expect(body).toContain("cargo test --lib");
+    expect(body).not.toContain("data-truncated-payload-note");
+    expect(allowButtonDisabled(body)).toBe(false);
   });
 });
 
@@ -208,6 +304,9 @@ describe("MaviChanges cross-worktree actions", () => {
       agentVersion: null,
       activity: null,
       rateLimit: null,
+      wait: null,
+      turnStartedAt: null,
+      lastEventAt: null,
       costUsd: 0,
       backgroundTasks: [],
       lineAt: null,
@@ -475,6 +574,8 @@ describe("approvalGuard 400 ms quiet activation gate", () => {
 describe("Allow disarm, safe deny default, and header metadata", () => {
   it("disarms Allow when hiddenBytes is set or scrollable preview is unread", () => {
     expect(isAllowDisarmed({ hiddenBytes: 64_000, subjectScrollable: false, subjectReadToEnd: true })).toBe(true);
+    expect(isAllowDisarmed({ previewTruncated: true, subjectScrollable: false, subjectReadToEnd: true })).toBe(true);
+    expect(isAllowDisarmed({ previewTruncated: false, subjectScrollable: false, subjectReadToEnd: true })).toBe(false);
     expect(isAllowDisarmed({ subjectScrollable: true, subjectReadToEnd: false })).toBe(true);
     expect(isAllowDisarmed({ subjectScrollable: true, subjectReadToEnd: true })).toBe(false);
     expect(isAllowDisarmed({ subjectScrollable: false, subjectReadToEnd: false })).toBe(false);
@@ -775,6 +876,9 @@ describe("PolicyActivity scoped capability grant reason validation", () => {
       agentVersion: null,
       activity: null,
       rateLimit: null,
+      wait: null,
+      turnStartedAt: null,
+      lastEventAt: null,
       costUsd: 0.01,
       backgroundTasks: [],
       lineAt: null,

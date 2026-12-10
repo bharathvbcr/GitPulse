@@ -588,6 +588,38 @@ export function startSigninChoices(
   return list.signin_accounts.map((a) => a.name);
 }
 
+/** Local approval status for a selected runner in the launch form. */
+export type RunnerApprovalState = "pending" | "unavailable" | "approved" | "unverified" | "unapproved";
+
+/**
+ * Summarizes whether `runnerId` has a local approval in `list`, so the launch
+ * form can show approval posture and direct unapproved runners to RunnerApprovals.
+ */
+export function runnerApprovalState(
+  list: ApprovalList | null,
+  pending: boolean,
+  runnerId: string,
+): RunnerApprovalState | null {
+  if (!runnerId) return null;
+  if (list === null) return pending ? "pending" : "unavailable";
+  const matches = list.approvals.filter((a) => a.runner_id === runnerId);
+  if (matches.some((a) => a.status === "valid")) return "approved";
+  if (matches.length > 0) return "unverified";
+  return "unapproved";
+}
+
+/**
+ * Whether a formatted runner error came from the launch approval gate (so the
+ * panel should refresh approvals to surface swept or ended records).
+ */
+export function isApprovalRefusalError(message: string): boolean {
+  return (
+    message.includes("[approval_required]") ||
+    message.includes("[approval_reask]") ||
+    message.includes("[host_key_changed]")
+  );
+}
+
 /** A blank account name means the unnamed token (null); anything else is sent trimmed. */
 function accountArg(account: string | null | undefined): string | null {
   return account?.trim() ? account.trim() : null;
@@ -650,6 +682,22 @@ export function removeRunnerMacSigninToken(account?: string | null): Promise<voi
   return invoke<void>("cmd_runner_mac_signin_token_remove", { account: accountArg(account) });
 }
 
+/**
+ * Checks whether a task attempt may be prepared to run on `runnerId` and
+ * returns the runner's label if ready.
+ */
+export function checkRunnerTarget(
+  runnerId: string,
+  launcher: string,
+  permissionMode: string,
+): Promise<string> {
+  return invoke<string>("cmd_runner_check_target", {
+    runnerId,
+    launcher,
+    permissionMode,
+  });
+}
+
 export async function startRunnerSession(params: {
   repoPath: string;
   runnerId: string;
@@ -659,6 +707,8 @@ export async function startRunnerSession(params: {
   prompt?: string | null;
   /** A named sign-in account for this start, on a host that uses the Mac's sign-in; null uses the host's own. */
   signinAccount?: string | null;
+  /** Prepared workbench attempt ID to claim and link to this remote session. */
+  attemptId?: string | null;
   rows?: number;
   cols?: number;
   bus?: Pick<PtyBus, "openOutput">;
@@ -666,7 +716,7 @@ export async function startRunnerSession(params: {
 }): Promise<RunnerStarted> {
   const output = (params.bus ?? ptyBus).openOutput();
   try {
-    const started = await invoke<RunnerStarted>("cmd_runner_start", {
+    return await invoke<RunnerStarted>("cmd_runner_start", {
       repoPath: params.repoPath,
       runnerId: params.runnerId,
       launcher: params.launcher,
@@ -674,15 +724,17 @@ export async function startRunnerSession(params: {
       acknowledged: params.acknowledged ?? null,
       prompt: params.prompt?.trim() ? params.prompt.trim() : null,
       signinAccount: accountArg(params.signinAccount),
+      attemptId: params.attemptId?.trim() ? params.attemptId.trim() : null,
       rows: params.rows ?? 32,
       cols: params.cols ?? 120,
       onOutput: output.channel,
     });
-    output.bind(started.terminal.id);
-    return started;
-  } catch (err) {
+  } finally {
+    // The backend hands off the spawned PTY detached so the terminal dock tab
+    // attaches through `cmd_terminal_attach` with its own output channel and
+    // replays buffered output; releasing this temporary channel prevents an
+    // orphaned ptyBus entry from buffering and evicting chunks.
     output.release();
-    throw err;
   }
 }
 
@@ -694,17 +746,14 @@ export async function reconnectRunnerSession(params: {
 }): Promise<TerminalSpawned> {
   const output = (params.bus ?? ptyBus).openOutput();
   try {
-    const spawned = await invoke<TerminalSpawned>("cmd_runner_reconnect", {
+    return await invoke<TerminalSpawned>("cmd_runner_reconnect", {
       sessionId: params.sessionId,
       rows: params.rows ?? 32,
       cols: params.cols ?? 120,
       onOutput: output.channel,
     });
-    output.bind(spawned.id);
-    return spawned;
-  } catch (err) {
+  } finally {
     output.release();
-    throw err;
   }
 }
 

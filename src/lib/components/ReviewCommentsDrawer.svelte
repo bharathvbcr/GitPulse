@@ -1,5 +1,5 @@
 <script lang="ts">
-  import { ExternalLink, MessageSquare, Pencil, Send, Trash } from "@lucide/svelte";
+  import { ExternalLink, Loader, MessageSquare, Pencil, Send, Trash } from "@lucide/svelte";
   import {
     partitionReviewCommentsForAgent,
     type ReviewComment,
@@ -12,6 +12,8 @@
     label?: string;
     prNumber?: number;
     sending?: boolean;
+    /** Which send is in flight, so that button shows a spinner and an active label. */
+    sendingTarget?: "terminal" | "mavi" | null;
     activeBatchIndex?: number;
     onSelectBatch?: (batchIndex: number) => void;
     onSend: (target: "terminal" | "mavi", batchIndex: number) => void;
@@ -26,6 +28,8 @@
     maviLabel?: string;
     /** Mavi button tooltip naming the thread the comments go to. */
     maviTitle?: string;
+    /** Hide the terminal send button when the host only delivers to one Mavi thread. */
+    showTerminalSend?: boolean;
   }
 
   let {
@@ -33,6 +37,7 @@
     label,
     prNumber,
     sending = false,
+    sendingTarget = null,
     activeBatchIndex = 0,
     onSelectBatch,
     onSend,
@@ -45,6 +50,7 @@
     maviTestId = "review-drawer-send-mavi",
     maviLabel = "Send to Mavi",
     maviTitle,
+    showTerminalSend = true,
   }: Props = $props();
 
   const batches = $derived(partitionReviewCommentsForAgent(comments, { label, prNumber }));
@@ -163,28 +169,42 @@
       </div>
 
       <div class="flex flex-wrap items-center gap-1.5 shrink-0">
+        {#if showTerminalSend}
+          <button
+            type="button"
+            class="gp-btn"
+            data-variant="primary"
+            data-size="sm"
+            disabled={sending}
+            aria-busy={sendingTarget === "terminal"}
+            data-testid={sendTestId}
+            onclick={() => onSend("terminal", safeBatchIndex)}
+          >
+            {#if sendingTarget === "terminal"}
+              <Loader size={12} class="animate-spin" />
+              <span>Sending…</span>
+            {:else}
+              <Send size={12} />
+              <span>{sendButtonLabel}</span>
+            {/if}
+          </button>
+        {/if}
         <button
           type="button"
           class="gp-btn"
-          data-variant="primary"
           data-size="sm"
           disabled={sending}
-          data-testid={sendTestId}
-          onclick={() => onSend("terminal", safeBatchIndex)}
-        >
-          <Send size={12} />
-          <span>{sendButtonLabel}</span>
-        </button>
-        <button
-          type="button"
-          class="gp-btn"
-          data-size="sm"
-          disabled={sending}
+          aria-busy={sendingTarget === "mavi"}
           data-testid={maviTestId}
           title={maviTitle}
           onclick={() => onSend("mavi", safeBatchIndex)}
         >
-          {maviLabel}
+          {#if sendingTarget === "mavi"}
+            <Loader size={12} class="animate-spin" />
+            <span>Opening Mavi…</span>
+          {:else}
+            {maviLabel}
+          {/if}
         </button>
         <button
           type="button"

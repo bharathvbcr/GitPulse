@@ -40,6 +40,22 @@ describe("Sidebar", () => {
     // asserted at source level like DiffViewer.test.ts does.
     expect(source).toContain('title="Unstage file"');
     expect(source).toContain('title="Stage file"');
+    expect(source).toContain('title="Discard changes"');
+    expect(source).toContain('aria-label="Discard changes"');
+  });
+
+  it("exposes single-file discard button and context menu only on unstaged rows", () => {
+    expect(source).toContain("void confirmAndDiscardFile(f.path)");
+    expect(source).toContain("oncontextmenu={(e) => openUnstagedMenu(f.path, e)}");
+    expect(source).toContain("data-sidebar-unstaged-menu");
+    expect(source).toContain("<span>Stage file</span>");
+    expect(source).toContain("<span>Discard changes…</span>");
+    const stagedSection = source.slice(
+      source.indexOf("items={filteredStaged}"),
+      source.indexOf("items={filteredUnstaged}"),
+    );
+    expect(stagedSection).not.toContain("confirmAndDiscardFile");
+    expect(stagedSection).not.toContain("openUnstagedMenu");
   });
 });
 
@@ -245,38 +261,58 @@ describe("Sidebar repo pulse strip", () => {
 });
 
 describe("Sidebar quick actions", () => {
-  it("wires fetch/pull/push/stash as fire-and-forget actions disabled while loading", () => {
+  it("wires fetch/pull/push/stash with per-action busy state, aria-busy, and clean-tree stash guard", () => {
     expect(source).toContain("void repoStore.fetch()");
     expect(source).toContain("void repoStore.pull()");
     expect(source).toContain("void repoStore.push()");
     expect(source).toContain("void repoStore.stashSave()");
-    expect((source.match(/disabled={\$repoStore\.isLoading}/g) ?? []).length).toBeGreaterThanOrEqual(4);
+    expect(source).toContain("const activeActionGroups = repoStore.activeActionGroups;");
+    expect(source).toContain('let isFetching = $derived($activeActionGroups.has("fetch"));');
+    expect(source).toContain('let isPulling = $derived($activeActionGroups.has("pull"));');
+    expect(source).toContain('let isPushing = $derived($activeActionGroups.has("push"));');
+    expect(source).toContain('let isStashing = $derived($activeActionGroups.has("stash"));');
+    expect((source.match(/disabled=\{\$repoStore\.isLoading \|\| isFetching\}/g) ?? []).length).toBe(2);
+    expect((source.match(/disabled=\{\$repoStore\.isLoading \|\| isPulling\}/g) ?? []).length).toBe(2);
+    // Expanded Push, its Force-push menu trigger, and the collapsed rail Push.
+    expect((source.match(/disabled=\{\$repoStore\.isLoading \|\| isPushing\}/g) ?? []).length).toBe(3);
+    expect(source).toContain("let stashDisabled = $derived($repoStore.isLoading || isStashing || dirtyCount === 0);");
+    expect(source).toContain("disabled={stashDisabled}");
+    expect(source).toContain("No local changes to stash");
     expect(source).toContain('aria-label="Fetch from remote"');
     expect(source).toContain('aria-label="Pull from upstream"');
     expect(source).toContain('aria-label="Push to upstream"');
     expect(source).toContain('aria-label="Stash changes"');
   });
 
-  it("shows fetch, pull, push, and stash as pills that become icons before they overflow", () => {
+  it("shows fetch, pull, push, and stash as pills with busy spinners and progressive labels", () => {
     const start = source.indexOf("<!-- Quick actions -->");
-    const stashBtnEnd = source.indexOf("</button>", source.indexOf(">Stash</span>", start));
+    const stashBtnEnd = source.indexOf("</button>", source.indexOf('"Stash"}</span>', start));
     const row = source.slice(start, stashBtnEnd + "</button>".length);
     expect(row).toContain("gp-btn");
     expect(row).toContain("flex-1");
     expect(row).toContain("min-w-0");
     expect(row).toContain("@container/actions");
     expect(row).not.toContain("gp-icon-btn");
-    // Visible words. Stash is the short label; the tooltip stays the full one.
-    expect(row).toContain(">Fetch</span>");
-    expect(row).toContain(">Pull</span>");
-    expect(row).toContain(">Push</span>");
-    expect(row).toContain(">Stash</span>");
+    // Visible words switch to progressive labels while active, and stay truncated within flex-1 pills.
+    expect(row).toContain('>{isFetching ? "Fetching…" : "Fetch"}</span>');
+    expect(row).toContain('>{isPulling ? "Pulling…" : "Pull"}</span>');
+    expect(row).toContain('>{isPushing ? "Pushing…" : "Push"}</span>');
+    expect(row).toContain('>{isStashing ? "Stashing…" : "Stash"}</span>');
     expect(row).not.toContain(">Stash changes</span>");
-    expect(row).toContain('title="Stash changes"');
+    expect(row).toContain('title={isFetching ? "Fetching…" : "Fetch from remote"}');
+    expect(row).toContain('title={isPulling ? "Pulling…" : "Pull from upstream"}');
+    expect(row).toContain('title={isPushing ? "Pushing…" : "Push to upstream"}');
+    expect(row).toContain("title={stashTitle}");
+    expect(row).toContain("aria-busy={isFetching}");
+    expect(row).toContain("aria-busy={isPulling}");
+    expect(row).toContain("aria-busy={isPushing}");
+    expect(row).toContain("aria-busy={isStashing}");
+    expect((row.match(/<LoaderCircle size=\{13\} class="animate-spin shrink-0" aria-hidden="true" \/>/g) ?? []).length).toBe(4);
     expect(row).toContain('aria-label="Fetch from remote"');
     expect(row).toContain('aria-label="Pull from upstream"');
     expect(row).toContain('aria-label="Push to upstream"');
     expect(row).toContain('aria-label="Stash changes"');
+    expect(row).toContain("animate-spin");
     // The row's own width, not the collapsed rail, hides the words together.
     expect(row).toContain("@max-[279px]/actions:hidden");
     expect(row.match(/@max-\[279px\]\/actions:hidden/g)?.length).toBe(4);
@@ -286,20 +322,36 @@ describe("Sidebar quick actions", () => {
     expect(source).toContain("Force push (with lease)");
     expect(source).toContain('data-testid="sidebar-push-menu-btn"');
     expect(source).toContain('data-testid="sidebar-force-push-item"');
-    const fn = source.slice(source.indexOf("async function handleForcePush("), source.indexOf("async function handleDiscardFile("));
+    const fn = source.slice(source.indexOf("async function handleForcePush("), source.indexOf("\"Couldn't force push\""));
     expect(fn).toContain("askConfirm(");
     expect(fn).toContain("destructive: true");
     expect(fn).toContain("repoStore.push(undefined, undefined, true, target)");
   });
 
-  it("offers hover Discard file on unstaged rows behind destructive confirmation", () => {
-    expect(source).toContain('data-testid="sidebar-discard-file-btn"');
-    expect(source).toContain('title="Discard file"');
-    const fn = source.slice(source.indexOf("async function handleDiscardFile("), source.indexOf("function triggerRefresh("));
-    expect(fn).toContain("repoStore.captureTarget()");
-    expect(fn).toContain("askConfirm(");
-    expect(fn).toContain("destructive: true");
-    expect(fn).toContain("repoStore.discardChanges(filePath, target)");
+  it("offers a single hover discard control on unstaged rows routed through the shared helper", () => {
+    // One discard control per row: the shared confirmAndDiscardFile helper
+    // (src/lib/files/discardFile.ts) owns target capture, the destructive
+    // confirmation and the Mavi-edit warning; see discardFile.test.ts.
+    expect(source.match(/data-testid="sidebar-discard-file-btn"/g)?.length).toBe(1);
+    const btn = source.slice(source.indexOf("void confirmAndDiscardFile(f.path)"), source.indexOf('data-testid="sidebar-discard-file-btn"'));
+    expect(btn).toContain('title="Discard changes"');
+    expect(source).not.toContain("handleDiscardFile");
+  });
+
+  it("shows busy spinners, aria-busy, and progressive tooltips on collapsed rail sync buttons", () => {
+    const rail = source.slice(source.indexOf("{#snippet rail()}"), source.indexOf("{#snippet resizer()}"));
+    expect(rail).toContain("disabled={$repoStore.isLoading || isFetching}");
+    expect(rail).toContain("disabled={$repoStore.isLoading || isPulling}");
+    expect(rail).toContain("disabled={$repoStore.isLoading || isPushing}");
+    expect(rail).toContain("aria-busy={isFetching}");
+    expect(rail).toContain("aria-busy={isPulling}");
+    expect(rail).toContain("aria-busy={isPushing}");
+    expect(rail).toContain('title={isFetching ? "Fetching…" : "Fetch from remote"}');
+    expect(rail).toContain('title={isPulling ? "Pulling…" : "Pull from upstream"}');
+    expect(rail).toContain('title={isPushing ? "Pushing…" : "Push to upstream (Shift-click or right-click for Force Push with Lease)"}');
+    // The right-click Force Push menu stays closed while a push is in flight.
+    expect(rail).toContain("if (isPushing) return;");
+    expect((rail.match(/<LoaderCircle size=\{14\} class="animate-spin shrink-0" aria-hidden="true" \/>/g) ?? []).length).toBe(3);
   });
 });
 

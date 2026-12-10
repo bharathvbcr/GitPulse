@@ -46,9 +46,12 @@ describe("maviClient", () => {
     await maviClient.stop("s");
     await maviClient.list();
     await maviClient.events("s", 4);
+    await maviClient.history({ conversationId: "c", repoPath: "/r" });
+    const filePatch = { old_path: "a.ts", new_path: "a.ts", hunks: [] };
     await maviClient.fileDiff("s", "a.ts");
     await maviClient.fileDiff("s", "a.ts", 2);
     await maviClient.turnFileContent("s", "a.ts", 2);
+    await maviClient.revertHunk("s", filePatch);
     await maviClient.sshHosts();
     await maviClient.sshProbe("gpu", "~/x");
     await maviClient.sshProbe("gpu", "~/x", "codex");
@@ -77,9 +80,11 @@ describe("maviClient", () => {
       ["cmd_mavi_stop", { id: "s" }],
       ["cmd_mavi_list", undefined],
       ["cmd_mavi_events", { id: "s", after: 4 }],
+      ["cmd_mavi_history", { request: { conversationId: "c", repoPath: "/r" } }],
       ["cmd_mavi_file_diff", { id: "s", path: "a.ts" }],
       ["cmd_mavi_file_diff", { id: "s", path: "a.ts", turn: 2 }],
       ["cmd_mavi_turn_file_content", { id: "s", path: "a.ts", turn: 2 }],
+      ["cmd_mavi_revert_hunk", { id: "s", filePatch }],
       ["cmd_mavi_ssh_hosts", undefined],
       ["cmd_mavi_ssh_probe", { host: "gpu", dir: "~/x" }],
       ["cmd_mavi_ssh_probe", { host: "gpu", dir: "~/x", backend: "codex", launcherId: null }],

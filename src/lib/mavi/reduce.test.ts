@@ -301,6 +301,152 @@ describe("rows", () => {
     const tool = { name: "mcp__github__create_issue", input: {} } as unknown as ToolItem;
     expect(summarize([tool])).toBe("Used create_issue");
   });
+
+  it("groups nested subagent calls under their parent and aggregates descendant failures and edits", () => {
+    const state = emptyThread();
+    const call = (id: string, name: string, input: Record<string, unknown>, parent: string | null = null, ok = true) => {
+      applyLine(
+        state,
+        JSON.stringify({
+          type: "assistant",
+          ...(parent ? { parent_tool_use_id: parent } : {}),
+          message: { id: `m${id}`, content: [{ type: "tool_use", id, name, input }] },
+        }),
+      );
+      applyLine(
+        state,
+        JSON.stringify({
+          type: "user",
+          ...(parent ? { parent_tool_use_id: parent } : {}),
+          message: { role: "user", content: [{ type: "tool_result", tool_use_id: id, content: ok ? "ok" : "boom", is_error: !ok }] },
+        }),
+      );
+    };
+    call("task1", "Task", { description: "Fix tests" });
+    call("sub1", "Read", { file_path: "/repo/src/a.ts" }, "task1");
+    call("sub2", "Edit", { file_path: "/repo/src/b.ts", old_string: "x", new_string: "y" }, "task1");
+    call("sub3", "Bash", { command: "npm test" }, "task1", false);
+
+    const rows = toRows(state.items, "/repo");
+    expect(rows).toHaveLength(1);
+    const group = rows[0]!;
+    expect(group.kind).toBe("tools");
+    if (group.kind !== "tools") return;
+    expect(group.tools.map((t) => t.id)).toEqual(["task1"]);
+    expect(group.childrenByParent["task1"]?.map((t) => t.id)).toEqual(["sub1", "sub2", "sub3"]);
+    expect(group.summary).toBe("Ran 1 subagent");
+    expect(group.failed).toBe(1);
+    expect(group.editedFiles).toEqual(["src/b.ts"]);
+  });
+
+  it("supports multi-level nested subagents and aggregates across all levels", () => {
+    const state = emptyThread();
+    const call = (id: string, name: string, input: Record<string, unknown>, parent: string | null = null, ok = true) => {
+      applyLine(
+        state,
+        JSON.stringify({
+          type: "assistant",
+          ...(parent ? { parent_tool_use_id: parent } : {}),
+          message: { id: `m${id}`, content: [{ type: "tool_use", id, name, input }] },
+        }),
+      );
+      applyLine(
+        state,
+        JSON.stringify({
+          type: "user",
+          ...(parent ? { parent_tool_use_id: parent } : {}),
+          message: { role: "user", content: [{ type: "tool_result", tool_use_id: id, content: ok ? "ok" : "err", is_error: !ok }] },
+        }),
+      );
+    };
+    call("task1", "Task", { description: "Outer" });
+    call("agent1", "Agent", { description: "Inner" }, "task1");
+    call("leaf1", "Edit", { file_path: "/repo/src/deep.ts", old_string: "1", new_string: "2" }, "agent1");
+    call("leaf2", "Bash", { command: "false" }, "agent1", false);
+
+    const rows = toRows(state.items, "/repo");
+    expect(rows).toHaveLength(1);
+    const group = rows[0]!;
+    expect(group.kind).toBe("tools");
+    if (group.kind !== "tools") return;
+    expect(group.tools.map((t) => t.id)).toEqual(["task1"]);
+    expect(group.childrenByParent["task1"]?.map((t) => t.id)).toEqual(["agent1"]);
+    expect(group.childrenByParent["agent1"]?.map((t) => t.id)).toEqual(["leaf1", "leaf2"]);
+    expect(group.failed).toBe(1);
+    expect(group.editedFiles).toEqual(["src/deep.ts"]);
+  });
+
+  it("keeps open subagent approvals in the main flow and nests them once answered", () => {
+    const state = emptyThread();
+    applyLine(state, JSON.stringify({ type: "mavi_user", text: "go", turn: 1 }));
+    applyLine(
+      state,
+      JSON.stringify({
+        type: "assistant",
+        message: { id: "m1", content: [{ type: "tool_use", id: "task1", name: "Task", input: { description: "Run check" } }] },
+      }),
+    );
+    applyLine(
+      state,
+      JSON.stringify({
+        type: "assistant",
+        parent_tool_use_id: "task1",
+        message: { id: "m2", content: [{ type: "tool_use", id: "sub1", name: "Bash", input: { command: "rm -rf /tmp/x" } }] },
+      }),
+    );
+    applyLine(
+      state,
+      JSON.stringify({
+        type: "control_request",
+        request_id: "req-sub",
+        request: { subtype: "can_use_tool", tool_name: "Bash", tool_use_id: "sub1", input: { command: "rm -rf /tmp/x" } },
+      }),
+    );
+
+    const openRows = toRows(state.items, "/repo");
+    expect(openRows.map((r) => r.kind)).toEqual(["item", "tools", "approval"]);
+    const openGroup = openRows[1]!;
+    if (openGroup.kind === "tools") {
+      expect(openGroup.childrenByParent["task1"]).toBeUndefined();
+    }
+
+    applyLine(state, JSON.stringify({ type: "mavi_answered", request_id: "req-sub", decision: "allow" }));
+    const afterRows = toRows(state.items, "/repo");
+    expect(afterRows.map((r) => r.kind)).toEqual(["item", "tools"]);
+    const afterGroup = afterRows[1]!;
+    if (afterGroup.kind === "tools") {
+      expect(afterGroup.tools.map((t) => t.id)).toEqual(["task1"]);
+      expect(afterGroup.childrenByParent["task1"]?.map((t) => t.id)).toEqual(["sub1"]);
+    }
+  });
+
+  it("falls back to placing orphaned child calls in the active tool group after truncation", () => {
+    const state = emptyThread();
+    applyLine(
+      state,
+      JSON.stringify({
+        type: "assistant",
+        parent_tool_use_id: "truncated-parent",
+        message: { id: "m1", content: [{ type: "tool_use", id: "orphan1", name: "Agent", input: { description: "Surviving subagent" } }] },
+      }),
+    );
+    applyLine(
+      state,
+      JSON.stringify({
+        type: "assistant",
+        parent_tool_use_id: "orphan1",
+        message: { id: "m2", content: [{ type: "tool_use", id: "grand1", name: "Read", input: { file_path: "/repo/a.ts" } }] },
+      }),
+    );
+
+    const rows = toRows(state.items, "/repo");
+    expect(rows).toHaveLength(1);
+    const group = rows[0]!;
+    expect(group.kind).toBe("tools");
+    if (group.kind !== "tools") return;
+    expect(group.tools.map((t) => t.id)).toEqual(["orphan1"]);
+    expect(group.childrenByParent["orphan1"]?.map((t) => t.id)).toEqual(["grand1"]);
+  });
 });
 
 describe("changes helpers", () => {
@@ -923,3 +1069,171 @@ describe("context telemetry and per-turn tokens", () => {
     expect(state.contextTelemetry?.context_window).toBe(256_000);
   });
 });
+
+describe("control_request permission_suggestions", () => {
+  it("extracts read-only setMode hints from real fixtures and ignores non-setMode or malformed entries", () => {
+    const allowed = applyAll(emptyThread(), fixture("allow-edit.jsonl"));
+    const edit = tools(allowed).find((t) => t.name === "Edit")!;
+    expect(edit.approval?.suggestedModes).toEqual(["edit"]);
+
+    const denied = applyAll(emptyThread(), fixture("deny-interrupt.jsonl"));
+    const write = tools(denied).find((t) => t.name === "Write")!;
+    expect(write.approval?.suggestedModes).toEqual(["edit"]);
+
+    const state = emptyThread();
+    applyLine(
+      state,
+      JSON.stringify({
+        type: "control_request",
+        request_id: "r-mix",
+        request: {
+          subtype: "can_use_tool",
+          tool_name: "Edit",
+          tool_use_id: "t-mix",
+          input: { file_path: "/repo/a.ts" },
+          permission_suggestions: [
+            { type: "addRules", rules: [] },
+            { type: "setMode", mode: "acceptEdits", destination: "session" },
+            { type: "setMode", mode: "edit", destination: "session" },
+            { type: "setMode", mode: "unknownMode" },
+            { type: "setMode", mode: 42 },
+            null,
+          ],
+        },
+      }),
+    );
+    const [open] = openApprovals(state);
+    expect(open!.approval?.suggestedModes).toEqual(["edit"]);
+  });
+
+  it("omits suggestedModes when no valid setMode suggestion is present", () => {
+    const state = emptyThread();
+    applyLine(
+      state,
+      JSON.stringify({
+        type: "control_request",
+        request_id: "r-none",
+        request: {
+          subtype: "can_use_tool",
+          tool_name: "WebFetch",
+          tool_use_id: "t-none",
+          input: { url: "https://example.com" },
+          permission_suggestions: [{ type: "addRules", behavior: "allow" }],
+        },
+      }),
+    );
+    const [open] = openApprovals(state);
+    expect(open!.approval?.suggestedModes).toBeUndefined();
+  });
+});
+
+describe("system/status", () => {
+  it("maps system/status requesting, compacting, and null into state.activity", () => {
+    const state = emptyThread();
+    applyLine(state, JSON.stringify({ type: "system", subtype: "status", status: "requesting" }));
+    expect(state.activity).toBe("Requesting…");
+
+    applyLine(state, JSON.stringify({ type: "system", subtype: "status", status: "compacting" }));
+    expect(state.activity).toBe("Compacting context…");
+
+    // Unknown status leaves existing activity intact.
+    applyLine(state, JSON.stringify({ type: "system", subtype: "status", status: "custom_phase" }));
+    expect(state.activity).toBe("Compacting context…");
+
+    applyLine(state, JSON.stringify({ type: "system", subtype: "status", status: null }));
+    expect(state.activity).toBeNull();
+  });
+});
+
+describe("system/status and rate_limit_event wait phases", () => {
+  const T0 = 1_795_890_000_000;
+
+  it("tracks compacting status and clears on compact_boundary or status null", () => {
+    const state = emptyThread();
+    applyLine(state, JSON.stringify({ type: "mavi_user", text: "go", turn: 1, at: T0 }), 1, T0);
+    expect(state.turnStartedAt).toBe(T0);
+
+    applyLine(state, JSON.stringify({ type: "system", subtype: "status", status: "compacting", permissionMode: "bypassPermissions" }), 2, T0 + 2_000);
+    expect(state.permissionMode).toBe("bypassPermissions");
+    expect(state.wait).toMatchObject({
+      kind: "compacting",
+      label: "Compacting context",
+      expected: true,
+      since: T0 + 2_000,
+    });
+
+    applyLine(state, JSON.stringify({ type: "system", subtype: "compact_boundary" }), 3, T0 + 5_000);
+    expect(state.wait).toBeNull();
+  });
+
+  it("tracks retrying status with attempt and countdown, and clears when streaming resumes", () => {
+    const state = emptyThread();
+    applyLine(
+      state,
+      JSON.stringify({
+        type: "system",
+        subtype: "status",
+        status: "retrying",
+        attempt: 2,
+        max_attempts: 4,
+        retry_after_ms: 14_000,
+        detail: "HTTP 503",
+      }),
+      1,
+      T0,
+    );
+    expect(state.wait).toMatchObject({
+      kind: "retrying",
+      label: "Retrying",
+      attempt: 2,
+      maxAttempts: 4,
+      until: T0 + 14_000,
+      expected: true,
+    });
+
+    applyLine(
+      state,
+      JSON.stringify({ type: "stream_event", event: { type: "message_start", message: { id: "m1" } } }),
+      2,
+      T0 + 14_500,
+    );
+    expect(state.wait).toBeNull();
+  });
+
+  it("preserves rate_limit_event reset time and limit type metadata", () => {
+    const state = emptyThread();
+    const resetsAtSec = Math.floor((T0 + 42_000) / 1000);
+    applyLine(
+      state,
+      JSON.stringify({
+        type: "rate_limit_event",
+        rate_limit_info: {
+          status: "rejected",
+          rateLimitType: "five_hour",
+          resetsAt: resetsAtSec,
+        },
+      }),
+      1,
+      T0,
+    );
+    expect(state.wait).toMatchObject({
+      kind: "rate_limited",
+      label: "Rate limited",
+      detail: "five_hour",
+      until: resetsAtSec * 1000,
+      expected: true,
+    });
+    expect(state.items.at(-1)).toMatchObject({
+      kind: "notice",
+      tone: "info",
+    });
+    const notice = state.items.at(-1);
+    expect(notice?.kind === "notice" && notice.text).toContain("five_hour");
+    // The reset countdown lives on the docked strip (wait.until), not in the notice text.
+    expect(state.rateLimit?.resetAtMs).toBe(resetsAtSec * 1000);
+
+    applyLine(state, JSON.stringify({ type: "rate_limit_event", rate_limit_info: { status: "allowed" } }), 2, T0 + 43_000);
+    expect(state.wait).toBeNull();
+  });
+});
+

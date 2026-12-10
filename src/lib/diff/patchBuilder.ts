@@ -308,6 +308,99 @@ export function serializeSelectivePatch(filePatch: FilePatch, isStaging: boolean
   return patchBuffer.join("");
 }
 
+/**
+ * Serializes a [`FilePatch`] as a reverse patch targeting the working tree —
+ * the exact wire format `git apply --unidiff-zero --recount -` consumes when
+ * discarding unstaged hunks or selected lines.
+ *
+ * Byte-level twin of `PatchBuilder::build_worktree_reverse_patch` in
+ * `src-tauri/src/diff/patch_builder.rs`.
+ */
+export function serializeWorktreeReversePatch(filePatch: FilePatch): string {
+  const isCreated = filePatch.old_path === "/dev/null";
+  const isDeleted = filePatch.new_path === "/dev/null";
+  if (isCreated && isDeleted) {
+    throw new Error("diff has no target file path");
+  }
+
+  const targetPath = isDeleted ? filePatch.old_path : filePatch.new_path;
+  const builtHunks: Array<{
+    hunk: UnifiedDiffHunk;
+    rows: Array<{ sign: string; line: UnifiedDiffLine }>;
+    oldCount: number;
+    newCount: number;
+  }> = [];
+  let totalNewCount = 0;
+
+  for (const hunk of filePatch.hunks) {
+    const rows: Array<{ sign: string; line: UnifiedDiffLine }> = [];
+    let oldCount = 0;
+    let newCount = 0;
+
+    for (const line of hunk.lines) {
+      switch (line.line_type) {
+        case "Context":
+          rows.push({ sign: " ", line });
+          oldCount += 1;
+          newCount += 1;
+          break;
+        case "Addition":
+          if (line.is_selected) {
+            rows.push({ sign: "-", line });
+            oldCount += 1;
+          } else {
+            rows.push({ sign: " ", line });
+            oldCount += 1;
+            newCount += 1;
+          }
+          break;
+        case "Deletion":
+          if (line.is_selected) {
+            rows.push({ sign: "+", line });
+            newCount += 1;
+          }
+          break;
+      }
+    }
+
+    totalNewCount += newCount;
+    if (rows.length > 0) {
+      builtHunks.push({ hunk, rows, oldCount, newCount });
+    }
+  }
+
+  const deletesCreatedFile = isCreated && totalNewCount === 0;
+  const headerOld = isDeleted ? "/dev/null" : targetPath;
+  const headerNew = deletesCreatedFile ? "/dev/null" : targetPath;
+
+  const patchBuffer: string[] = [
+    unifiedPathHeader("---", "a", headerOld),
+    unifiedPathHeader("+++", "b", headerNew),
+  ];
+
+  for (const built of builtHunks) {
+    let startOld: number;
+    let startNew: number;
+    if (isDeleted) {
+      startOld = 0;
+      startNew = 1;
+    } else if (deletesCreatedFile) {
+      startOld = Math.max(1, built.hunk.new_start);
+      startNew = 0;
+    } else if (isCreated) {
+      startOld = Math.max(1, built.hunk.new_start);
+      startNew = Math.max(1, built.hunk.new_start);
+    } else {
+      startOld = built.hunk.new_start;
+      startNew = built.hunk.old_start;
+    }
+    patchBuffer.push(`@@ -${startOld},${built.oldCount} +${startNew},${built.newCount} @@\n`);
+    patchBuffer.push(renderRows(built.rows));
+  }
+
+  return patchBuffer.join("");
+}
+
 const NO_NEWLINE_MARKER = "\\ No newline at end of file";
 
 /**

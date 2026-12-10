@@ -18,6 +18,7 @@ export type Row =
       readonly kind: "tools";
       readonly key: string;
       readonly tools: readonly ToolItem[];
+      readonly childrenByParent: Readonly<Record<string, readonly ToolItem[]>>;
       readonly summary: string;
       readonly failed: number;
       readonly running: ToolItem | null;
@@ -168,6 +169,8 @@ interface RowsCache {
   prefixRows: Row[];
   anchor: string;
   nth: number;
+  /** Ids of every tool placed in `prefixRows`, nested descendants included. */
+  prefixToolIds: Set<string>;
 }
 
 /**
@@ -177,6 +180,33 @@ interface RowsCache {
 const rowsCache = new WeakMap<readonly TimelineItem[], RowsCache>();
 
 export function toRows(items: readonly TimelineItem[], root: string | null): Row[] {
+  // Identify tools that will appear in a `tools` row (directly or as a nested
+  // descendant) so child calls can be indexed by parentId, while orphaned
+  // children whose parent was truncated from history fall back to the active
+  // tool group. This pass covers the whole array: a tail group's children can
+  // sit anywhere after it.
+  const attachableIds = new Set<string>();
+  for (const item of items) {
+    if (item.kind !== "tool") continue;
+    if (item.approval?.state === "open") continue;
+    if (!item.parentId && isQuestionTool(item)) continue;
+    attachableIds.add(item.id);
+  }
+
+  const allChildrenByParent = new Map<string, ToolItem[]>();
+  for (const item of items) {
+    if (item.kind !== "tool") continue;
+    if (item.approval?.state === "open") continue;
+    if (item.parentId && attachableIds.has(item.parentId) && item.parentId !== item.id) {
+      let list = allChildrenByParent.get(item.parentId);
+      if (!list) {
+        list = [];
+        allChildrenByParent.set(item.parentId, list);
+      }
+      list.push(item);
+    }
+  }
+
   const cached = rowsCache.get(items);
   const canReuse =
     cached !== undefined &&
@@ -187,6 +217,25 @@ export function toRows(items: readonly TimelineItem[], root: string | null): Row
 
   const start = canReuse ? cached.prefixEnd : 0;
   const rows: Row[] = canReuse ? cached.prefixRows.slice() : [];
+  // Every tool id (descendants included) placed in the reused prefix rows. A
+  // tail child whose parent sits there but which is not itself placed would
+  // land in a cached row's stale childrenByParent, so the cache is dropped.
+  const prefixToolIds: Set<string> = canReuse ? cached.prefixToolIds : new Set();
+  if (canReuse) {
+    for (let i = start; i < items.length; i++) {
+      const item = items[i]!;
+      if (
+        item.kind === "tool" &&
+        item.parentId &&
+        allChildrenByParent.has(item.parentId) &&
+        prefixToolIds.has(item.parentId) &&
+        !prefixToolIds.has(item.id)
+      ) {
+        rowsCache.delete(items);
+        return toRows(items, root);
+      }
+    }
+  }
   let group: ToolItem[] = [];
   // A group's key names the message row before it and its place after that
   // row, not its first tool: an answered request that joins the group must
@@ -197,6 +246,7 @@ export function toRows(items: readonly TimelineItem[], root: string | null): Row
   let canAdvance = true;
   let nextPrefixEnd = start;
   let nextPrefixRowCount = rows.length;
+  const prefixRowCountAtStart = rows.length;
   let nextAnchor = anchor;
   let nextNth = nth;
 
@@ -212,8 +262,31 @@ export function toRows(items: readonly TimelineItem[], root: string | null): Row
   const close = () => {
     if (!group.length) return;
     const tools = group;
+    const childrenByParent: Record<string, ToolItem[]> = {};
+    const allInGroup: ToolItem[] = [];
+    const visited = new Set<string>();
+    const queue: ToolItem[] = [...tools];
+    for (const tool of tools) visited.add(tool.id);
+    while (queue.length > 0) {
+      const current = queue.shift()!;
+      allInGroup.push(current);
+      const children = allChildrenByParent.get(current.id);
+      if (children && children.length > 0) {
+        const kept: ToolItem[] = [];
+        for (const child of children) {
+          if (!visited.has(child.id)) {
+            visited.add(child.id);
+            kept.push(child);
+            queue.push(child);
+          }
+        }
+        if (kept.length > 0) {
+          childrenByParent[current.id] = kept;
+        }
+      }
+    }
     const edited: string[] = [];
-    for (const tool of tools) {
+    for (const tool of allInGroup) {
       const path = toolPath(tool);
       if (path && isEditTool(tool.name)) {
         const short = shortPath(path, root);
@@ -224,8 +297,9 @@ export function toRows(items: readonly TimelineItem[], root: string | null): Row
       kind: "tools",
       key: `g:${anchor}:${nth++}`,
       tools,
+      childrenByParent,
       summary: summarize(tools),
-      failed: tools.filter((t) => t.status === "error" || t.status === "denied").length,
+      failed: allInGroup.filter((t) => t.status === "error" || t.status === "denied").length,
       running: lastRunning(tools),
       editedFiles: edited,
     });
@@ -244,13 +318,15 @@ export function toRows(items: readonly TimelineItem[], root: string | null): Row
         rows.push({ kind: "approval", key: `a:${item.id}`, tool: item });
         continue;
       }
-      // Other subagent calls belong to their Task row, not the main flow.
-      if (item.parentId) {
+      // Subagent calls whose parent is present attach under their parent's
+      // Task/Agent row; orphans whose parent was truncated fall through into
+      // the active group so they remain visible.
+      if (item.parentId && attachableIds.has(item.parentId) && item.parentId !== item.id) {
         checkpoint(i);
         continue;
       }
       // A question and its answer are the conversation, not tool noise.
-      if (isQuestionTool(item)) {
+      if (!item.parentId && isQuestionTool(item)) {
         close();
         rows.push({ kind: "question", key: `q:${item.id}`, tool: item });
         checkpoint(i);
@@ -282,6 +358,22 @@ export function toRows(items: readonly TimelineItem[], root: string | null): Row
   }
   close();
 
+  let nextPrefixToolIds = prefixToolIds;
+  if (nextPrefixRowCount > prefixRowCountAtStart) {
+    nextPrefixToolIds = new Set(prefixToolIds);
+    for (let r = prefixRowCountAtStart; r < nextPrefixRowCount; r++) {
+      const row = rows[r]!;
+      if (row.kind === "tools") {
+        for (const tool of row.tools) nextPrefixToolIds.add(tool.id);
+        for (const list of Object.values(row.childrenByParent)) {
+          for (const tool of list) nextPrefixToolIds.add(tool.id);
+        }
+      } else if (row.kind === "approval" || row.kind === "question") {
+        nextPrefixToolIds.add(row.tool.id);
+      }
+    }
+  }
+
   rowsCache.set(items, {
     root,
     firstItem: items[0],
@@ -290,6 +382,7 @@ export function toRows(items: readonly TimelineItem[], root: string | null): Row
     prefixRows: rows.slice(0, nextPrefixRowCount),
     anchor: nextAnchor,
     nth: nextNth,
+    prefixToolIds: nextPrefixToolIds,
   });
 
   return rows;

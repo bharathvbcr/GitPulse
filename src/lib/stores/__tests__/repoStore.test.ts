@@ -2651,6 +2651,28 @@ describe("repoStore diff selection", () => {
     expect(calls).toEqual(["stage", "unstage"]);
   });
 
+  it("discardSelectivePatch invokes cmd_discard_selective_patch with the captured target", async () => {
+    const calls: Array<{ repoPath: string; filePatch: unknown }> = [];
+    const patch = {
+      old_path: "a.ts",
+      new_path: "a.ts",
+      hunks: [],
+    };
+    const invoke = makeInvoke({
+      cmd_discard_selective_patch: async (_cmd, args) => {
+        calls.push({ repoPath: String(args?.repoPath), filePatch: args?.filePatch });
+        return undefined as never;
+      },
+    });
+    const { store } = makeStore(invoke);
+    await store.openRepo("/r/a");
+    const target = store.captureTarget()!;
+    await store.openRepo("/r/b");
+    const outcome = await store.discardSelectivePatch(patch, target);
+    expect(outcome.ok).toBe(true);
+    expect(calls).toEqual([{ repoPath: "/r/a", filePatch: patch }]);
+  });
+
   it.each([false, true])("bulk staging stays on its originating repository (staged=%s)", async (is_staged) => {
     const first = deferred<unknown>();
     const paths: string[] = [];
@@ -2871,8 +2893,8 @@ describe("repoStore diff selection", () => {
     const { store } = makeStore(invoke);
     await store.openRepo("/r/opts");
     const opts = { signing_mode: "sign" as const, signing_key: "KEY123", signoff: true };
-    await store.commit("feat: signed", false, false, opts);
-    await store.quickCommit("feat: quick signed", false, {
+    await store.commit("feat: signed", false, undefined, opts);
+    await store.quickCommit("feat: quick signed", undefined, {
       signing_mode: "no_sign",
       signoff: true,
     });
@@ -5002,6 +5024,7 @@ describe("repoStore mutation targets", () => {
       };
     const invoke = makeInvoke({
       cmd_discard_changes: track("cmd_discard_changes"),
+      cmd_discard_selective_patch: track("cmd_discard_selective_patch"),
       cmd_reset: track("cmd_reset"),
       cmd_delete_branch: track("cmd_delete_branch"),
       cmd_create_branch: track("cmd_create_branch"),
@@ -5073,6 +5096,12 @@ describe("repoStore mutation targets", () => {
   type Mutating = ReturnType<typeof makeStore>["store"];
   it.each([
     ["discardChanges", (s: Mutating, t: never) => s.discardChanges("f", t), "cmd_discard_changes"],
+    [
+      "discardSelectivePatch",
+      (s: Mutating, t: never) =>
+        s.discardSelectivePatch({ old_path: "f", new_path: "f", hunks: [] }, t),
+      "cmd_discard_selective_patch",
+    ],
     ["resetTo", (s: Mutating, t: never) => s.resetTo("keep", "abc", t), "cmd_reset"],
     ["deleteBranch", (s: Mutating, t: never) => s.deleteBranch("x", false, t), "cmd_delete_branch"],
     ["renameBranch", (s: Mutating, t: never) => s.renameBranch("x", "y", t), "cmd_rename_branch"],
@@ -5317,6 +5346,133 @@ describe("repoStore per-path mutation queue", () => {
     await running;
     expect(await queued).toMatchObject({ ok: false, refused: true });
     expect(calls).toEqual([]);
+  });
+
+  it("deduplicates concurrent same-group mutations on the same repository without queueing them", async () => {
+    const cases: Array<{
+      name: string;
+      cmd: string;
+      run: (s: ReturnType<typeof makeStore>["store"]) => Promise<unknown>;
+    }> = [
+      { name: "commit", cmd: "cmd_commit", run: (s) => s.commit("feat: x") },
+      { name: "fetch", cmd: "cmd_fetch", run: (s) => s.fetch() },
+      { name: "pull", cmd: "cmd_pull", run: (s) => s.pull() },
+      { name: "push", cmd: "cmd_push", run: (s) => s.push() },
+      { name: "stash", cmd: "cmd_stash_save", run: (s) => s.stashSave() },
+    ];
+    for (const tc of cases) {
+      const hold = deferred<unknown>();
+      let calls = 0;
+      const { store } = makeStore(
+        makeInvoke({
+          [tc.cmd]: async () => {
+            calls += 1;
+            return hold.promise as never;
+          },
+        }),
+      );
+      await store.openRepo("/r/a");
+      const first = tc.run(store);
+      const second = await tc.run(store);
+      expect(second, tc.name).toEqual({ ok: false, refused: true, surfaced: false });
+      expect(calls, tc.name).toBe(1);
+      expect(get(store.activeActionGroups).has(tc.name as never), tc.name).toBe(true);
+      hold.resolve(undefined);
+      expect(await first, tc.name).toMatchObject({ ok: true });
+      expect(get(store.activeActionGroups).has(tc.name as never), tc.name).toBe(false);
+    }
+  });
+
+  it("shares the commit single-flight group between commit and quickCommit", async () => {
+    const hold = deferred<unknown>();
+    let quickCalls = 0;
+    const { store } = makeStore(
+      makeInvoke({
+        cmd_commit: async () => hold.promise as never,
+        cmd_quick_commit: async () => {
+          quickCalls += 1;
+          return undefined as never;
+        },
+      }),
+    );
+    await store.openRepo("/r/a");
+    const first = store.commit("m1");
+    const second = await store.quickCommit("m2");
+    expect(second).toEqual({ ok: false, refused: true, surfaced: false });
+    expect(quickCalls).toBe(0);
+    hold.resolve(undefined);
+    await first;
+  });
+
+  it("reports activeActionGroups only for the currently active repository", async () => {
+    const hold = deferred<unknown>();
+    const { store } = makeStore(
+      makeInvoke({
+        cmd_fetch: async () => hold.promise as never,
+      }),
+    );
+    await store.openRepo("/r/a");
+    const pending = store.fetch();
+    expect(get(store.activeActionGroups).has("fetch")).toBe(true);
+    await store.openRepo("/r/b");
+    expect(get(store.activeActionGroups).has("fetch")).toBe(false);
+    hold.resolve(undefined);
+    await pending;
+  });
+
+  it("rejects clean-tree stashSave with a clear message without calling cmd_stash_save or refreshing", async () => {
+    let stashCalls = 0;
+    let statusCalls = 0;
+    const { store } = makeStore(
+      makeInvoke({
+        cmd_get_status: async () => {
+          statusCalls += 1;
+          return [] as never;
+        },
+        cmd_stash_save: async () => {
+          stashCalls += 1;
+          return undefined as never;
+        },
+      }),
+    );
+    await store.openRepo("/r/clean");
+    const statusesBefore = statusCalls;
+    const outcome = await store.stashSave();
+    expect(outcome).toEqual({
+      ok: false,
+      error: "No local changes to stash.",
+      surfaced: false,
+    });
+    expect(stashCalls).toBe(0);
+    expect(statusCalls).toBe(statusesBefore);
+  });
+
+  it("skips background auto-fetch while a manual fetch is already running on the same repository", async () => {
+    vi.useFakeTimers();
+    try {
+      const hold = deferred<unknown>();
+      let autoFetchCalls = 0;
+      const { store } = makeStore(
+        makeInvoke({
+          cmd_fetch: async () => hold.promise as never,
+          cmd_auto_fetch: async () => {
+            autoFetchCalls += 1;
+            return { output: { status: "fetched" } } as never;
+          },
+        }),
+      );
+      await store.openRepo("/r/a");
+      store.setAutoFetch("/r/a", { enabled: true, minutes: 5 });
+      const stop = store.startAutoFetch();
+      const manual = store.fetch();
+      await vi.advanceTimersByTimeAsync(60_000);
+      expect(autoFetchCalls).toBe(0);
+      hold.resolve(undefined);
+      await manual;
+      stop();
+    } finally {
+      vi.useRealTimers();
+    }
   });
 });
 
@@ -5824,16 +5980,26 @@ describe("a push the secret scan refused", () => {
   afterEach(() => toastStore.clear());
 
   it("offers Push anyway, which alone sends the override, to the repository that was refused", async () => {
+    const approval = {
+      gate: "push",
+      object_digest: "deadbeef",
+      target_ref: "origin:refs/heads/main",
+      commit_oids: ["0123456789abcdef0123456789abcdef01234567"],
+      hit_fingerprints: ["fp-1"],
+      skip_fingerprints: [],
+      hits_total: 1,
+      skipped_total: 0,
+    };
     const pushes: Record<string, unknown>[] = [];
     const { store } = makeStore(
       makeInvoke({
         cmd_push: async (_cmd, args) => {
           pushes.push({ ...(args ?? {}) });
-          if (!args?.allowSecrets) {
+          if (!args?.overrideApproval) {
             throw new IpcError(
               "secret_scan_blocked",
               "Push blocked by the secret scan. Nothing was pushed.\n1 added line looks like a credential:\n  aws access key id at 0123456789ab:k.env:1",
-              { gate: "push" },
+              { gate: "push", override_approval: approval },
             );
           }
           return { policy: null, output: "pushed" } as never;
@@ -5852,7 +6018,13 @@ describe("a push the secret scan refused", () => {
     // The person moves to another repository before pressing the button.
     await store.openRepo("/r/b");
     expect(await toast!.action!.onClick()).toBe(true);
-    expect(pushes[1]).toEqual({ repoPath: "/r/a", remote: undefined, branch: undefined, force: false, allowSecrets: true });
+    expect(pushes[1]).toEqual({
+      repoPath: "/r/a",
+      remote: undefined,
+      branch: undefined,
+      force: false,
+      overrideApproval: approval,
+    });
     expect(pushes).toHaveLength(2);
   });
 
@@ -5874,13 +6046,12 @@ describe("a push the secret scan refused", () => {
     const source = readFileSync(new URL("../repoStore.ts", import.meta.url), "utf8");
     const push = source.slice(source.indexOf("    push: async ("), source.indexOf("    reportIssue: async ("));
     const signature = push.slice(0, push.indexOf("=> {"));
+    expect(signature).not.toContain("overrideApproval");
     expect(signature).not.toContain("allowSecrets");
-    // `run(true, …)` is the override; it is reached only through the toast's button.
-    expect(push.match(/run\(true/g)).toHaveLength(1);
-    expect(push).toContain("offerPushPastSecretScan(await run(false, target), () => run(true, refused))");
+    expect(push).toContain("return attempt(undefined, target);");
     const offer = source.slice(source.indexOf("function offerPushPastSecretScan"), source.indexOf("function repoFacts"));
     expect(offer).toContain('label: "Push anyway"');
-    expect(offer).toContain('{ label: "Push anyway", onClick: async () => (await again()).ok }');
+    expect(offer).toContain('approval ? { label: "Push anyway", onClick: async () => (await again(approval)).ok } : undefined');
   });
 
   it("opens non-blocking recovery modal on push_rejected_non_fast_forward and runs Pull & Rebase", async () => {

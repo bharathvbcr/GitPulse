@@ -58,12 +58,12 @@ describe("appearance preferences", () => {
     expect(get((await fresh()).interfaceStore).density).toBe("spacious");
   });
 
-  it("feeds the row tables the two-valued view of the preference", async () => {
+  it("exposes the three-step density preference directly through densityStore", async () => {
     const { interfaceStore, densityStore } = await fresh();
-    expect(get(densityStore)).toBe("spacious");
+    expect(get(densityStore)).toBe("comfortable");
     interfaceStore.setDensity("compact");
     expect(get(densityStore)).toBe("compact");
-    interfaceStore.setDensity("comfortable");
+    interfaceStore.setDensity("spacious");
     expect(get(densityStore)).toBe("spacious");
     densityStore.toggle();
     expect(get(interfaceStore).density).toBe("compact");

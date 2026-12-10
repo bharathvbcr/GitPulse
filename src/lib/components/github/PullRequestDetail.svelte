@@ -15,7 +15,7 @@
   import Skeleton from "../Skeleton.svelte";
   import { createAsyncGuard, type AsyncGuard } from "../../async/guard";
   import { harnessStore, verdictLabel } from "../../stores/harnessStore";
-  import { PanelRightOpen, ShieldCheck } from "@lucide/svelte";
+  import { Loader, PanelRightOpen, ShieldCheck } from "@lucide/svelte";
   import PreReviewRail from "../PreReviewRail.svelte";
   import {
     promoteFindingToReviewComment,
@@ -140,10 +140,22 @@
     },
   );
 
+  type PrActiveAction =
+    | "worktree"
+    | "checkout"
+    | "approve"
+    | "comment"
+    | "request_changes"
+    | "merge"
+    | "pending_submit"
+    | "pending_discard"
+    | "inline_review";
+
   let detail = $state<PullRequestDetail | null>(null);
   let loadError = $state<string | null>(null);
   let actionError = $state<string | null>(null);
-  let busy = $state(false);
+  let activeAction = $state<PrActiveAction | null>(null);
+  const busy = $derived(activeAction !== null);
   let reviewBody = $state("");
   let mergeMethod = $state<PrMergeMethod>("squash");
   let deleteBranch = $state(false);
@@ -179,9 +191,13 @@
 
   const open = $derived(detail?.state === "OPEN");
 
-  async function run(action: Parameters<typeof confirmAndRunPrAction>[1], done: string) {
-    if (busy) return;
-    busy = true;
+  async function run(
+    action: Parameters<typeof confirmAndRunPrAction>[1],
+    done: string,
+    kind: Exclude<PrActiveAction, "worktree" | "checkout">,
+  ) {
+    if (busy || locked) return;
+    activeAction = kind;
     actionError = null;
     try {
       const result = await confirmAndRunPrAction(repoPath, action, slug, {
@@ -200,13 +216,13 @@
         ? describeFailureText({ verb: "merge", object: `${prPrefix}${number}` }, error)
         : describeFailureText({ verb: "submit", object: "the review" }, error);
     } finally {
-      busy = false;
+      activeAction = null;
     }
   }
 
   async function checkoutInPlace() {
     if (busy || locked) return;
-    busy = true;
+    activeAction = "checkout";
     actionError = null;
     try {
       const result = await checkoutPullRequestInPlace(repoPath, number, remoteName);
@@ -214,13 +230,13 @@
     } catch (error) {
       actionError = describeFailureText({ verb: "check out", object: `${prPrefix}${number}` }, error);
     } finally {
-      busy = false;
+      activeAction = null;
     }
   }
 
   async function openInWorktree() {
     if (busy || locked) return;
-    busy = true;
+    activeAction = "worktree";
     actionError = null;
     try {
       const result = await openPullRequestWorktree(repoPath, number);
@@ -228,12 +244,12 @@
     } catch (error) {
       actionError = describeFailureText({ verb: "open", object: `#${number} in a worktree` }, error);
     } finally {
-      busy = false;
+      activeAction = null;
     }
   }
 
   function review(verdict: PrReviewVerdict) {
-    void run({ kind: "review", number, verdict, body: reviewBody }, "Review submitted.");
+    void run({ kind: "review", number, verdict, body: reviewBody }, "Review submitted.", verdict);
   }
 
   function merge() {
@@ -241,6 +257,7 @@
     void run(
       { kind: "merge", number, method: mergeMethod, delete_branch: deleteBranch, head_oid: detail.head_oid },
       `Merged #${number}.`,
+      "merge",
     );
   }
   const PR_FILES_PER_PAGE = 100;
@@ -267,7 +284,8 @@
   let threadBusyId = $state<string | null>(null);
   let inlineReviewVerdict = $state<PrReviewVerdict>("comment");
   let inlineReviewSummary = $state("");
-  let sendingComments = $state(false);
+  let sendingTarget = $state<"terminal" | "mavi" | null>(null);
+  const sendingComments = $derived(sendingTarget !== null);
   let activePrBatchIndex = $state(0);
   let patchView = $state<UnifiedPatchView>();
   let rootEl: HTMLDivElement | undefined = $state();
@@ -543,7 +561,7 @@
 
   async function handleSubmitPendingReview(verdict: PrReviewVerdict, body: string) {
     if (busy || locked) return;
-    busy = true;
+    activeAction = "pending_submit";
     actionError = null;
     try {
       const outcome = await reviewSession.submitPendingReview(verdict, body, { pr: detail });
@@ -554,13 +572,13 @@
     } catch (error) {
       actionError = describeFailureText({ verb: "submit", object: "the pending review" }, error);
     } finally {
-      busy = false;
+      activeAction = null;
     }
   }
 
   async function handleDiscardPendingReview() {
     if (busy || locked) return;
-    busy = true;
+    activeAction = "pending_discard";
     actionError = null;
     try {
       const outcome = await reviewSession.discardPendingReview({ pr: detail });
@@ -571,7 +589,7 @@
     } catch (error) {
       actionError = describeFailureText({ verb: "discard", object: "the pending review" }, error);
     } finally {
-      busy = false;
+      activeAction = null;
     }
   }
 
@@ -580,7 +598,7 @@
     if (!detail.head_oid) return;
     // Inline review publishing goes through gh; other forges have no inline path yet.
     if (resolvedKind !== "git_hub") return;
-    busy = true;
+    activeAction = "inline_review";
     actionError = null;
     try {
       const action = {
@@ -610,7 +628,7 @@
     } catch (error) {
       actionError = describeFailureText({ verb: "publish", object: "the review" }, error);
     } finally {
-      busy = false;
+      activeAction = null;
     }
   }
 
@@ -655,7 +673,8 @@
 
   async function sendPrCommentsToAgent(target: "terminal" | "mavi", batchIndex = activePrBatchIndex) {
     if (prComments.length === 0 || sendingComments) return;
-    sendingComments = true;
+    sendingTarget = target;
+    actionError = null;
     try {
       const res = await dispatchReviewCommentsToAgent(
         prComments,
@@ -685,9 +704,25 @@
               : `Sent ${countLabel} to agent.`,
           );
         }
+      } else {
+        const message = !res.text
+          ? "Review comments could not be formatted to send."
+          : target === "mavi"
+            ? "Couldn't open Mavi composer with review comments."
+            : "Couldn't send review comments to an agent.";
+        actionError = message;
+        if (!res.text) {
+          toastStore.error(message);
+        }
       }
+    } catch (error) {
+      const message = target === "mavi"
+        ? describeFailureText({ verb: "open", object: "Mavi composer" }, error)
+        : describeFailureText({ verb: "send", object: "review comments to an agent" }, error);
+      actionError = message;
+      toastStore.error(message);
     } finally {
-      sendingComments = false;
+      sendingTarget = null;
     }
   }
 
@@ -1086,9 +1121,15 @@
                 disabled={busy || locked || !open || !detail.head_oid || resolvedKind !== "git_hub"}
                 title={resolvedKind === "git_hub" ? undefined : `Inline reviews are not yet supported on ${forgeName}`}
                 data-testid="pr-publish-review-github"
+                aria-busy={activeAction === "inline_review"}
                 onclick={() => void publishInlineReview()}
               >
-                Publish to GitHub
+                {#if activeAction === "inline_review"}
+                  <Loader size={12} class="animate-spin" />
+                  <span>Publishing…</span>
+                {:else}
+                  Publish to GitHub
+                {/if}
               </button>
             </div>
           </div>
@@ -1096,6 +1137,7 @@
             comments={prComments}
             prNumber={number}
             sending={sendingComments}
+            sendingTarget={sendingTarget}
             activeBatchIndex={activePrBatchIndex}
             onSelectBatch={(idx) => (activePrBatchIndex = idx)}
             onSend={(target, batchIndex) => void sendPrCommentsToAgent(target, batchIndex)}
@@ -1268,8 +1310,16 @@
             class="gp-btn"
             data-size="sm"
             disabled={busy || locked}
+            aria-busy={activeAction === "worktree"}
             onclick={() => void openInWorktree()}
-          >Open in new worktree</button>
+          >
+            {#if activeAction === "worktree"}
+              <Loader size={12} class="animate-spin" />
+              <span>Opening worktree…</span>
+            {:else}
+              Open in new worktree
+            {/if}
+          </button>
         {/if}
         {#if caps.checkout}
           <button
@@ -1277,8 +1327,16 @@
             class="gp-btn"
             data-size="sm"
             disabled={busy || locked}
+            aria-busy={activeAction === "checkout"}
             onclick={() => void checkoutInPlace()}
-          >Checkout in place</button>
+          >
+            {#if activeAction === "checkout"}
+              <Loader size={12} class="animate-spin" />
+              <span>Checking out…</span>
+            {:else}
+              Checkout in place
+            {/if}
+          </button>
         {/if}
       </div>
     {/if}
@@ -1295,13 +1353,19 @@
           ></textarea>
           <div class="flex flex-wrap gap-1.5">
             {#if caps.approvals}
-              <button type="button" class="gp-btn" data-size="sm" disabled={busy || locked} onclick={() => review("approve")}>Approve…</button>
+              <button type="button" class="gp-btn" data-size="sm" disabled={busy || locked} aria-busy={activeAction === "approve"} onclick={() => review("approve")}>
+                {#if activeAction === "approve"}<Loader size={12} class="animate-spin" /><span>Approving…</span>{:else}Approve…{/if}
+              </button>
             {/if}
             {#if caps.comments}
-              <button type="button" class="gp-btn" data-size="sm" disabled={busy || locked || !reviewBody.trim()} onclick={() => review("comment")}>Comment…</button>
+              <button type="button" class="gp-btn" data-size="sm" disabled={busy || locked || !reviewBody.trim()} aria-busy={activeAction === "comment"} onclick={() => review("comment")}>
+                {#if activeAction === "comment"}<Loader size={12} class="animate-spin" /><span>Commenting…</span>{:else}Comment…{/if}
+              </button>
             {/if}
             {#if caps.approvals}
-              <button type="button" class="gp-btn" data-size="sm" disabled={busy || locked || !reviewBody.trim()} onclick={() => review("request_changes")}>Request changes…</button>
+              <button type="button" class="gp-btn" data-size="sm" disabled={busy || locked || !reviewBody.trim()} aria-busy={activeAction === "request_changes"} onclick={() => review("request_changes")}>
+                {#if activeAction === "request_changes"}<Loader size={12} class="animate-spin" /><span>Requesting changes…</span>{:else}Request changes…{/if}
+              </button>
             {/if}
           </div>
         </div>
@@ -1326,9 +1390,17 @@
             data-variant="danger"
             data-size="sm"
             disabled={busy || locked || detail.is_draft}
+            aria-busy={activeAction === "merge"}
             title={detail.is_draft ? "A draft cannot be merged" : `Merge, pinned to ${shortHash(detail.head_oid)}`}
             onclick={merge}
-          >Merge…</button>
+          >
+            {#if activeAction === "merge"}
+              <Loader size={12} class="animate-spin" />
+              <span>Merging…</span>
+            {:else}
+              Merge…
+            {/if}
+          </button>
         </div>
       {/if}
     {/if}

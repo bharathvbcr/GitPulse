@@ -43,11 +43,16 @@ describe("CommitComposer", () => {
     expect(source).not.toContain('aria-describedby="commit-message-keys"');
   });
 
-  it("announces an AI-generation error but leaves the commit error to the toast", () => {
+  it("announces AI-generation and both commitError blocks with role=\"alert\"", () => {
     const ai = source.slice(source.indexOf("{#if aiError}"));
     expect(ai.slice(0, ai.indexOf("{/if}"))).toContain('<div role="alert"');
+    const secretBlock = source.slice(
+      source.indexOf('{#if commitError?.kind === "secret_scan_blocked"}'),
+      source.indexOf('{:else if commitError?.kind === "identity_missing"}'),
+    );
+    expect(secretBlock).toContain('role="alert"');
     const commit = source.slice(source.indexOf("{:else if commitError}"));
-    expect(commit.slice(0, commit.indexOf("{:else if lastVerdict}"))).not.toContain("role=");
+    expect(commit.slice(0, commit.indexOf("{:else if lastVerdict}"))).toContain('role="alert"');
   });
 
   it("returns focus to the message box when the identity prompt goes away", () => {
@@ -69,7 +74,7 @@ describe("CommitComposer", () => {
   // a conflict disables Commit and the chord sends nothing.
   it("passes the amend choice through the staged-only commit", () => {
     // The fixture never amends.
-    expect(source).toContain("repoStore.commit(message, isAmending, allowSecrets, commitOptions)");
+    expect(source).toContain("repoStore.commit(message, isAmending, overrideApproval, commitOptions)");
   });
 
   it("allows submitting an amend with an empty message and labels it 'Amend (keep message)'", () => {
@@ -84,14 +89,14 @@ describe("CommitComposer", () => {
       source.indexOf('{:else if commitError?.kind === "identity_missing"}'),
     );
     expect(branch).toContain("Commit anyway");
-    expect(branch).toContain("handleCommit(lastAttemptQuick, true)");
-    // Every other call leaves the override at its default, false.
+    expect(branch).toContain("handleCommit(lastAttemptQuick, approval)");
+    // Every other call leaves the override undefined.
     const calls = source.match(/handleCommit\([^)]*\)/g) ?? [];
-    const overriding = calls.filter((call) => /,\s*true\)$/.test(call));
-    expect(overriding).toEqual(["handleCommit(lastAttemptQuick, true)"]);
+    const overriding = calls.filter((call) => /,\s*approval\)$/.test(call));
+    expect(overriding).toEqual(["handleCommit(lastAttemptQuick, approval)"]);
     // It repeats the attempt the scan refused: commit-all stays commit-all.
     expect(source).toContain("lastAttemptQuick = useQuick;");
-    expect(source).toContain("repoStore.quickCommit(message, allowSecrets, commitOptions)");
+    expect(source).toContain("repoStore.quickCommit(message, overrideApproval, commitOptions)");
   });
   it("leaves an IME composition's Enter to the composition", () => {
     expect(source).toContain("isImeComposition");
@@ -283,7 +288,7 @@ describe("CommitComposer", () => {
 
     const aiBlock = source.slice(
       source.indexOf("{#if aiError}"),
-      source.indexOf("{#if isCommitting}"),
+      source.indexOf("{#if commitBusy}"),
     );
     expect(aiBlock).toContain('role="alert"');
     expect(aiBlock).toContain('data-testid={aiSecretBlocked ? "ai-secret-scan-blocked" : undefined}');
@@ -326,5 +331,86 @@ describe("CommitComposer", () => {
     expect(scopeSection).toContain("const epoch = tabScope.epoch;");
     expect(scopeSection).toContain("repoStore.getCommitSigningConfig(repo)");
     expect(scopeSection).toContain("if (!tabScope.isCurrent(epoch)) return;");
+  });
+
+  it("guards commit submission and disables Commit anyway while a commit is in flight", () => {
+    const disabledDecl = source.slice(
+      source.indexOf("let commitDisabled = $derived("),
+      source.indexOf("let commitTitle = $derived("),
+    );
+    expect(disabledDecl).toContain("commitBusy");
+
+    const handleCommitFn = source.slice(
+      source.indexOf("async function handleCommit("),
+      source.indexOf("async function focusMessage()"),
+    );
+    expect(handleCommitFn).toMatch(/async function handleCommit\([^)]*\)\s*\{\s*if \(commitBusy\) return;/);
+
+    const keydownFn = source.slice(
+      source.indexOf("function onMessageKeydown("),
+      source.indexOf("function duration("),
+    );
+    const guardIdx = keydownFn.indexOf("if (commitBusy) return;");
+    expect(guardIdx).toBeGreaterThan(-1);
+    expect(guardIdx).toBeLessThan(keydownFn.indexOf("includeUnstaged = true;"));
+    expect(guardIdx).toBeLessThan(keydownFn.indexOf("void handleCommit("));
+
+    const secretBranch = source.slice(
+      source.indexOf('{#if commitError?.kind === "secret_scan_blocked"}'),
+      source.indexOf('{:else if commitError?.kind === "identity_missing"}'),
+    );
+    expect(secretBranch).toContain("disabled={commitBusy}");
+  });
+
+  it("shows a spinning Loader, active label, and aria-busy on the Commit button while committing", () => {
+    const commitBtn = source.slice(
+      source.indexOf('data-commit-split'),
+      source.indexOf('data-commit-split-divider'),
+    );
+    expect(commitBtn).toContain("aria-busy={commitBusy}");
+    expect(commitBtn).toContain("{#if commitBusy}");
+    expect(commitBtn).toContain('<Loader size={12} class="animate-spin" aria-hidden="true" />');
+    expect(commitBtn).toContain('"Committing all…"');
+    expect(commitBtn).toContain('"Committing…"');
+
+    const { body } = render(CommitComposer);
+    expect(body).toContain('aria-busy="false"');
+    expect(body).toContain("Commit (0)");
+  });
+
+  it("shows HookRunNotice after 1500ms by default while keeping afterMs configurable", () => {
+    const hookNoticeSource = readFileSync(
+      join(dirname(fileURLToPath(import.meta.url)), "HookRunNotice.svelte"),
+      "utf8",
+    );
+    expect(hookNoticeSource).toContain("afterMs = 1500");
+    expect(hookNoticeSource).toContain("afterMs?: number");
+    expect(hookNoticeSource).not.toContain("afterMs = 4000");
+  });
+
+  it("guards commit triggers and renders busy feedback while committing", () => {
+    expect(source).toContain("const activeActionGroups = repoStore.activeActionGroups;");
+    expect(source).toContain('let commitBusy = $derived(isCommitting || $activeActionGroups.has("commit"));');
+    expect(source).toContain("commitBusy || (!commitMessage.trim() && !isAmending) || conflictedCount > 0 || nothingToCommit");
+
+    const handleCommitFn = source.slice(
+      source.indexOf("async function handleCommit("),
+      source.indexOf("async function focusMessage()"),
+    );
+    expect(handleCommitFn).toContain("if (commitBusy) return;");
+
+    const keydownFn = source.slice(
+      source.indexOf("function onMessageKeydown("),
+      source.indexOf("function duration("),
+    );
+    expect(keydownFn).toContain("if (commitBusy) return;");
+    expect(keydownFn.indexOf("if (commitBusy) return;")).toBeLessThan(
+      keydownFn.indexOf("includeUnstaged = true;"),
+    );
+
+    expect(source).toContain("{#if commitBusy}\n    <HookRunNotice />");
+    expect(source).toContain("aria-busy={commitBusy}");
+    expect(source).toContain('<Loader size={12} class="animate-spin" aria-hidden="true" />');
+    expect(source).toContain('"Committing…"');
   });
 });

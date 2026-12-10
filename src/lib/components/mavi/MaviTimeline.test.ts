@@ -81,10 +81,10 @@ describe("MaviTimeline variable-height virtualization", () => {
     expect(timelineSource).toContain("<VirtualList");
     expect(timelineSource).toContain("estimateRowHeight");
     expect(timelineSource).toContain("expanded={expandedToolGroups[row.key] ?? expandTools}");
-    expect(timelineSource).toContain("openCall={openToolCalls[row.key] ?? null}");
+    expect(timelineSource).toContain("openCalls={openToolCalls[row.key] ?? {}}");
     expect(timelineSource).toContain("export async function scrollToApproval(requestId: string)");
     expect(toolGroupSource).toContain("expanded?: boolean");
-    expect(toolGroupSource).toContain("openCall?: string | null");
+    expect(toolGroupSource).toContain("openCalls?: Readonly<Record<string, boolean>>");
     expect(paneSource).toContain("bind:this={timelineRef}");
     expect(paneSource).toContain("timelineRef.scrollToApproval(requestId)");
   });

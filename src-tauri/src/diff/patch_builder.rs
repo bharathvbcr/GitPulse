@@ -51,6 +51,13 @@ pub struct FilePatch {
     pub hunks: Vec<UnifiedDiffHunk>,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WorktreeReversePatch {
+    pub patch: String,
+    pub target_path: String,
+    pub file_op: &'static str,
+}
+
 pub struct PatchBuilder;
 
 impl PatchBuilder {
@@ -217,21 +224,43 @@ impl PatchBuilder {
         patch_buffer
     }
 
-    /// Builds a unified diff patch whose new side matches the current working
-    /// tree and whose old side reverts ONLY the selected lines. Passing this
-    /// patch to `git apply --reverse --unidiff-zero --recount -` discards the
-    /// selected additions and restores the selected deletions while leaving
-    /// unselected changes in the same hunk untouched.
-    pub fn build_discard_patch(file_patch: &FilePatch) -> String {
-        let mut patch_buffer = String::new();
+    /// Builds a reverse unified diff patch applying ONLY the selected lines in
+    /// the hunk directly to the working tree via `git apply --unidiff-zero --recount -`.
+    ///
+    /// Unlike [`Self::build_selective_patch`], this handles `/dev/null` headers
+    /// for created (`old_path == "/dev/null"`) and deleted (`new_path == "/dev/null"`)
+    /// files so `git apply` can remove a newly created file when all its lines are
+    /// discarded, keep it when only a subset of lines are discarded, or recreate a
+    /// deleted file with its restored lines.
+    pub fn build_worktree_reverse_patch(
+        file_patch: &FilePatch,
+    ) -> Result<WorktreeReversePatch, String> {
+        let is_created = file_patch.old_path == "/dev/null";
+        let is_deleted = file_patch.new_path == "/dev/null";
+        if is_created && is_deleted {
+            return Err("diff has no target file path".to_string());
+        }
 
-        patch_buffer.push_str(&unified_path_header("---", "a", &file_patch.old_path));
-        patch_buffer.push_str(&unified_path_header("+++", "b", &file_patch.new_path));
+        let target_path = if is_deleted {
+            file_patch.old_path.clone()
+        } else {
+            file_patch.new_path.clone()
+        };
+
+        struct BuiltHunk<'a> {
+            hunk: &'a UnifiedDiffHunk,
+            rows: Vec<(char, &'a UnifiedDiffLine)>,
+            old_count: u32,
+            new_count: u32,
+        }
+
+        let mut built_hunks: Vec<BuiltHunk<'_>> = Vec::new();
+        let mut total_new_count: u32 = 0;
 
         for hunk in &file_patch.hunks {
             let mut rows: Vec<(char, &UnifiedDiffLine)> = Vec::new();
-            let mut old_count = 0;
-            let mut new_count = 0;
+            let mut old_count: u32 = 0;
+            let mut new_count: u32 = 0;
 
             for line in &hunk.lines {
                 match line.line_type {
@@ -242,11 +271,11 @@ impl PatchBuilder {
                     }
                     DiffLineType::Addition => {
                         if line.is_selected {
-                            // Selected addition: `+` so `git apply --reverse` removes it from worktree.
-                            rows.push(('+', line));
-                            new_count += 1;
+                            // Discarding an addition removes it from the working tree.
+                            rows.push(('-', line));
+                            old_count += 1;
                         } else {
-                            // Unselected addition: already present in worktree; keep as context.
+                            // Unselected addition stays in the working tree as context.
                             rows.push((' ', line));
                             old_count += 1;
                             new_count += 1;
@@ -254,28 +283,62 @@ impl PatchBuilder {
                     }
                     DiffLineType::Deletion => {
                         if line.is_selected {
-                            // Selected deletion: `-` so `git apply --reverse` restores it to worktree.
-                            rows.push(('-', line));
-                            old_count += 1;
+                            // Discarding a deletion restores it into the working tree.
+                            rows.push(('+', line));
+                            new_count += 1;
                         } else {
-                            // Unselected deletion: absent from worktree; omit so it stays deleted.
+                            // Unselected deletion remains absent from the working tree.
                         }
                     }
                 }
             }
 
+            total_new_count += new_count;
             if !rows.is_empty() {
-                let start_old = hunk.old_start;
-                let start_new = hunk.new_start;
-                patch_buffer.push_str(&format!(
-                    "@@ -{},{} +{},{} @@\n",
-                    start_old, old_count, start_new, new_count
-                ));
-                render_rows(&rows, &mut patch_buffer);
+                built_hunks.push(BuiltHunk {
+                    hunk,
+                    rows,
+                    old_count,
+                    new_count,
+                });
             }
         }
 
-        patch_buffer
+        let deletes_created_file = is_created && total_new_count == 0;
+        let (header_old, header_new, file_op) = if is_deleted {
+            ("/dev/null", target_path.as_str(), "create")
+        } else if deletes_created_file {
+            (target_path.as_str(), "/dev/null", "delete")
+        } else {
+            (target_path.as_str(), target_path.as_str(), "modify")
+        };
+
+        let mut patch_buffer = String::new();
+        patch_buffer.push_str(&unified_path_header("---", "a", header_old));
+        patch_buffer.push_str(&unified_path_header("+++", "b", header_new));
+
+        for built in built_hunks {
+            let (start_old, start_new) = if is_deleted {
+                (0, 1)
+            } else if deletes_created_file {
+                (built.hunk.new_start.max(1), 0)
+            } else if is_created {
+                (built.hunk.new_start.max(1), built.hunk.new_start.max(1))
+            } else {
+                (built.hunk.new_start, built.hunk.old_start)
+            };
+            patch_buffer.push_str(&format!(
+                "@@ -{},{} +{},{} @@\n",
+                start_old, built.old_count, start_new, built.new_count
+            ));
+            render_rows(&built.rows, &mut patch_buffer);
+        }
+
+        Ok(WorktreeReversePatch {
+            patch: patch_buffer,
+            target_path,
+            file_op,
+        })
     }
 }
 
@@ -492,7 +555,7 @@ mod tests {
     }
 
     #[test]
-    fn build_discard_patch_reverses_only_selected_lines() {
+    fn build_worktree_reverse_patch_reverses_only_selected_lines() {
         let fp = FilePatch {
             old_path: "f.txt".to_string(),
             new_path: "f.txt".to_string(),
@@ -511,11 +574,13 @@ mod tests {
                 ],
             }],
         };
-        let patch = PatchBuilder::build_discard_patch(&fp);
+        let rev = PatchBuilder::build_worktree_reverse_patch(&fp).unwrap();
+        let patch = rev.patch;
+        assert_eq!(rev.file_op, "modify");
         assert!(patch.contains(" ctx\n"));
-        assert!(patch.contains("-del_selected\n"));
+        assert!(patch.contains("+del_selected\n"));
         assert!(!patch.contains("del_unselected"));
-        assert!(patch.contains("+add_selected\n"));
+        assert!(patch.contains("-add_selected\n"));
         assert!(patch.contains(" add_unselected\n"));
     }
 
@@ -939,5 +1004,168 @@ mod tests {
         );
         let blob = git_in(p, &["show", ":ctx.txt"], None).stdout;
         assert_eq!(blob, b"ONE\ntwo\nthree");
+    }
+
+    #[test]
+    fn worktree_reverse_patch_handles_modified_created_deleted_and_invalid_dev_null() {
+        let apply = ["apply", "--unidiff-zero", "--recount", "-"];
+
+        // 1. Both sides /dev/null is rejected.
+        let invalid = FilePatch {
+            old_path: "/dev/null".to_string(),
+            new_path: "/dev/null".to_string(),
+            hunks: vec![UnifiedDiffHunk {
+                old_start: 0,
+                old_lines: 0,
+                new_start: 0,
+                new_lines: 0,
+                header: String::new(),
+                lines: vec![line(DiffLineType::Addition, "x", true)],
+            }],
+        };
+        assert!(PatchBuilder::build_worktree_reverse_patch(&invalid).is_err());
+
+        // 2. Modified file: discard only the selected addition in the working tree.
+        let dir = tempfile::TempDir::new().unwrap();
+        let p = dir.path();
+        git_in(p, &["init", "-q", "-b", "main"], None);
+        git_in(p, &["config", "core.autocrlf", "false"], None);
+        std::fs::write(p.join("mod.txt"), "alpha\nbeta\ngamma\n").unwrap();
+        git_in(p, &["add", "--", "mod.txt"], None);
+        std::fs::write(p.join("mod.txt"), "alpha\nBETA\nextra\ngamma\n").unwrap();
+
+        let partial_mod = FilePatch {
+            old_path: "mod.txt".to_string(),
+            new_path: "mod.txt".to_string(),
+            hunks: vec![UnifiedDiffHunk {
+                old_start: 1,
+                old_lines: 3,
+                new_start: 1,
+                new_lines: 4,
+                header: String::new(),
+                lines: vec![
+                    line(DiffLineType::Context, "alpha", false),
+                    line(DiffLineType::Deletion, "beta", false),
+                    line(DiffLineType::Addition, "BETA", false),
+                    line(DiffLineType::Addition, "extra", true),
+                    line(DiffLineType::Context, "gamma", false),
+                ],
+            }],
+        };
+        let rev = PatchBuilder::build_worktree_reverse_patch(&partial_mod).unwrap();
+        assert_eq!(rev.target_path, "mod.txt");
+        assert_eq!(rev.file_op, "modify");
+        let out = git_in(p, &apply, Some(&rev.patch));
+        assert!(
+            out.status.success(),
+            "{}\n{}",
+            rev.patch,
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert_eq!(
+            std::fs::read_to_string(p.join("mod.txt")).unwrap(),
+            "alpha\nBETA\ngamma\n"
+        );
+        // Index remains untouched.
+        assert_eq!(
+            String::from_utf8(git_in(p, &["show", ":mod.txt"], None).stdout).unwrap(),
+            "alpha\nbeta\ngamma\n"
+        );
+
+        // 3. Created file (old_path == /dev/null): partial discard keeps file, full discard removes it.
+        std::fs::write(p.join("created.txt"), "first\nsecond\n").unwrap();
+        let created_partial = FilePatch {
+            old_path: "/dev/null".to_string(),
+            new_path: "created.txt".to_string(),
+            hunks: vec![UnifiedDiffHunk {
+                old_start: 0,
+                old_lines: 0,
+                new_start: 1,
+                new_lines: 2,
+                header: String::new(),
+                lines: vec![
+                    line(DiffLineType::Addition, "first", false),
+                    line(DiffLineType::Addition, "second", true),
+                ],
+            }],
+        };
+        let rev_partial = PatchBuilder::build_worktree_reverse_patch(&created_partial).unwrap();
+        assert_eq!(rev_partial.target_path, "created.txt");
+        assert_eq!(rev_partial.file_op, "modify");
+        assert!(rev_partial
+            .patch
+            .contains("--- a/created.txt\n+++ b/created.txt\n"));
+        let out = git_in(p, &apply, Some(&rev_partial.patch));
+        assert!(
+            out.status.success(),
+            "{}\n{}",
+            rev_partial.patch,
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert_eq!(
+            std::fs::read_to_string(p.join("created.txt")).unwrap(),
+            "first\n"
+        );
+
+        let created_full = FilePatch {
+            old_path: "/dev/null".to_string(),
+            new_path: "created.txt".to_string(),
+            hunks: vec![UnifiedDiffHunk {
+                old_start: 0,
+                old_lines: 0,
+                new_start: 1,
+                new_lines: 1,
+                header: String::new(),
+                lines: vec![line(DiffLineType::Addition, "first", true)],
+            }],
+        };
+        let rev_full = PatchBuilder::build_worktree_reverse_patch(&created_full).unwrap();
+        assert_eq!(rev_full.target_path, "created.txt");
+        assert_eq!(rev_full.file_op, "delete");
+        assert!(rev_full
+            .patch
+            .contains("--- a/created.txt\n+++ /dev/null\n"));
+        let out = git_in(p, &apply, Some(&rev_full.patch));
+        assert!(
+            out.status.success(),
+            "{}\n{}",
+            rev_full.patch,
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert!(!p.join("created.txt").exists());
+
+        // 4. Deleted file (new_path == /dev/null): restoring recreates the file.
+        let deleted_restore = FilePatch {
+            old_path: "gone.txt".to_string(),
+            new_path: "/dev/null".to_string(),
+            hunks: vec![UnifiedDiffHunk {
+                old_start: 1,
+                old_lines: 2,
+                new_start: 0,
+                new_lines: 0,
+                header: String::new(),
+                lines: vec![
+                    line(DiffLineType::Deletion, "keep me", true),
+                    line(DiffLineType::Deletion, "gone soon", false),
+                ],
+            }],
+        };
+        let rev_restore = PatchBuilder::build_worktree_reverse_patch(&deleted_restore).unwrap();
+        assert_eq!(rev_restore.target_path, "gone.txt");
+        assert_eq!(rev_restore.file_op, "create");
+        assert!(rev_restore
+            .patch
+            .contains("--- /dev/null\n+++ b/gone.txt\n"));
+        let out = git_in(p, &apply, Some(&rev_restore.patch));
+        assert!(
+            out.status.success(),
+            "{}\n{}",
+            rev_restore.patch,
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert_eq!(
+            std::fs::read_to_string(p.join("gone.txt")).unwrap(),
+            "keep me\n"
+        );
     }
 }

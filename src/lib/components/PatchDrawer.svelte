@@ -44,11 +44,15 @@
     isOpen = false,
     initialTab = "export" as PatchDrawerTab,
     initialCommitId = null as string | null,
+    initialSource = null as PatchExportSource | null,
+    initialApplyMode = null as PatchApplyMode | null,
     onClose,
   }: {
     isOpen?: boolean;
     initialTab?: PatchDrawerTab;
     initialCommitId?: string | null;
+    initialSource?: PatchExportSource | null;
+    initialApplyMode?: PatchApplyMode | null;
     onClose?: () => void;
   } = $props();
 
@@ -102,7 +106,7 @@
       lastOpenKey = "";
       return;
     }
-    const key = `${initialTab}:${initialCommitId ?? ""}:${repoPath ?? ""}`;
+    const key = `${initialTab}:${initialCommitId ?? ""}:${initialSource ?? ""}:${initialApplyMode ?? ""}:${repoPath ?? ""}`;
     if (key === lastOpenKey) return;
     lastOpenKey = key;
     untrack(() => {
@@ -117,6 +121,8 @@
       } else if ($repoStore.selectedCommitId && exportSource === "single_commit") {
         commitId = $repoStore.selectedCommitId;
       }
+      if (initialSource) exportSource = initialSource;
+      if (initialApplyMode) applyMode = initialApplyMode;
       if (initialTab === "export" && repoPath) {
         void runExportPreview();
       }

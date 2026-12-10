@@ -168,6 +168,12 @@ export function createMutationRunner(deps: MutationRunnerDeps) {
   }
 
   const pathQueues = new Map<string, Promise<void>>();
+  const activeGroups = new Map<string, Set<string>>();
+
+  function hasActiveGroup(path: string, group: string): boolean {
+    return activeGroups.get(path)?.has(group) === true;
+  }
+
   function enterPathQueue(path: string): Promise<() => void> {
     const previous = pathQueues.get(path) ?? Promise.resolve();
     let release!: () => void;
@@ -194,6 +200,7 @@ export function createMutationRunner(deps: MutationRunnerDeps) {
       repoPath?: string | null;
       trackActivity?: boolean;
       expected?: (err: unknown) => boolean;
+      singleFlightGroup?: string;
     } = {},
   ): Promise<MutationOutcome<T>> {
     const explicitRepoPath =
@@ -219,6 +226,24 @@ export function createMutationRunner(deps: MutationRunnerDeps) {
     }
     const path = explicitRepoPath ?? session!.path;
     const generation = session?.generation ?? 0;
+    const group = opts.singleFlightGroup;
+    if (group) {
+      let groups = activeGroups.get(path);
+      if (groups?.has(group)) {
+        return { ok: false, refused: true, surfaced: false };
+      }
+      if (!groups) {
+        groups = new Set();
+        activeGroups.set(path, groups);
+      }
+      groups.add(group);
+    }
+    const releaseGroup = () => {
+      if (!group) return;
+      const groups = activeGroups.get(path);
+      groups?.delete(group);
+      if (groups && groups.size === 0) activeGroups.delete(path);
+    };
     const finishActivity =
       opts.trackActivity === false ? () => {} : beginMutation(path, kind);
     const release = await enterPathQueue(path);
@@ -292,6 +317,7 @@ export function createMutationRunner(deps: MutationRunnerDeps) {
         ),
       };
     } finally {
+      releaseGroup();
       release();
       try {
         if (succeeded) deps.markEchoSuccess(path);
@@ -306,6 +332,7 @@ export function createMutationRunner(deps: MutationRunnerDeps) {
     mutationActivity: { subscribe: mutationActivity.subscribe },
     beginMutation,
     holdsPath,
+    hasActiveGroup,
     enterPathQueue,
     runMutating,
   };

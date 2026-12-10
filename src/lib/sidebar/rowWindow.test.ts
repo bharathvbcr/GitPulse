@@ -298,31 +298,39 @@ describe("sidebarRowHeight", () => {
     }
   });
 
-  it("answers the measured three-line heights per density", () => {
-    // 47px of content (three 13px lines and two 4px gaps) plus 15px spacious
-    // and 9px compact. Pinned as numbers: the harness measures the content,
-    // and this is the half that fails if the constants move without it.
-    expect(sidebarRowHeight("branch", "spacious", "three-line")).toBe(62);
+  it("answers the measured three-line and two-line heights per density", () => {
+    // 47px of content (three 13px lines and two 4px gaps) plus 15px comfortable
+    // and 9px compact, with spacious adding extra breathing room at 70px.
+    expect(sidebarRowHeight("branch", "spacious", "three-line")).toBe(70);
+    expect(sidebarRowHeight("branch", "comfortable", "three-line")).toBe(62);
     expect(sidebarRowHeight("branch", "compact", "three-line")).toBe(56);
-    expect(sidebarRowHeight("branch", "spacious", "two-line")).toBe(40);
+    expect(sidebarRowHeight("branch", "spacious", "two-line")).toBe(46);
+    expect(sidebarRowHeight("branch", "comfortable", "two-line")).toBe(40);
     expect(sidebarRowHeight("branch", "compact", "two-line")).toBe(34);
   });
 
-  it("keeps each extra line taller than the last in both densities", () => {
-    for (const density of ["spacious", "compact"] as const) {
+  it("scales branch and header heights proportionally under cssScale", () => {
+    expect(sidebarRowHeight("branch", "comfortable", "three-line", 1.5)).toBe(Math.round(62 * 1.5));
+    expect(sidebarRowHeight("section-header", "comfortable", "three-line", 1.5)).toBe(Math.round(30 * 1.5));
+  });
+
+  it("keeps each extra line taller than the last in all three densities", () => {
+    for (const density of ["compact", "comfortable", "spacious"] as const) {
       const one = sidebarRowHeight("branch", density, "one-line");
       const two = sidebarRowHeight("branch", density, "two-line");
       const three = sidebarRowHeight("branch", density, "three-line");
       expect(two).toBeGreaterThan(one);
       expect(three).toBeGreaterThan(two);
     }
-    // Compact must stay genuinely tighter than spacious in every layout.
-    expect(BRANCH_ROW_HEIGHT_TWO_LINE.compact).toBeLessThan(BRANCH_ROW_HEIGHT_TWO_LINE.spacious);
-    expect(BRANCH_ROW_HEIGHT_THREE_LINE.compact).toBeLessThan(BRANCH_ROW_HEIGHT_THREE_LINE.spacious);
+    // Strictly increasing across compact < comfortable < spacious in every layout.
+    expect(BRANCH_ROW_HEIGHT_TWO_LINE.compact).toBeLessThan(BRANCH_ROW_HEIGHT_TWO_LINE.comfortable);
+    expect(BRANCH_ROW_HEIGHT_TWO_LINE.comfortable).toBeLessThan(BRANCH_ROW_HEIGHT_TWO_LINE.spacious);
+    expect(BRANCH_ROW_HEIGHT_THREE_LINE.compact).toBeLessThan(BRANCH_ROW_HEIGHT_THREE_LINE.comfortable);
+    expect(BRANCH_ROW_HEIGHT_THREE_LINE.comfortable).toBeLessThan(BRANCH_ROW_HEIGHT_THREE_LINE.spacious);
   });
 
   it("gives three lines at least the per-line room of two", () => {
-    for (const density of ["spacious", "compact"] as const) {
+    for (const density of ["compact", "comfortable", "spacious"] as const) {
       expect(BRANCH_ROW_HEIGHT_THREE_LINE[density] / 3).toBeGreaterThanOrEqual(
         BRANCH_ROW_HEIGHT_TWO_LINE[density] / 2,
       );
@@ -332,7 +340,7 @@ describe("sidebarRowHeight", () => {
   it("leaves room for three lines of real text", () => {
     // Three 13px lines and two 4px gaps is the 47px the harness measures. A
     // height that cannot hold it clips the row.
-    for (const density of ["spacious", "compact"] as const) {
+    for (const density of ["compact", "comfortable", "spacious"] as const) {
       expect(BRANCH_ROW_HEIGHT_THREE_LINE[density]).toBeGreaterThanOrEqual(47);
     }
   });
@@ -341,7 +349,7 @@ describe("sidebarRowHeight", () => {
     // Line one is 13px-icon-beside-12px-text, line two is 10px text. A height
     // that cannot fit both clips the row, and clipping is invisible in a
     // screenshot test that only checks the row exists.
-    for (const density of ["spacious", "compact"] as const) {
+    for (const density of ["compact", "comfortable", "spacious"] as const) {
       expect(BRANCH_ROW_HEIGHT_TWO_LINE[density]).toBeGreaterThanOrEqual(13 + 10 + 8);
     }
   });
@@ -433,7 +441,7 @@ describe("window math over mixed three-line rows", () => {
     "section-header",
     "tag",
   ];
-  const heights = kinds.map((kind) => sidebarRowHeight(kind, "spacious", "three-line"));
+  const heights = kinds.map((kind) => sidebarRowHeight(kind, "comfortable", "three-line"));
   const offsets = buildRowOffsets(heights);
   // tops: 0 30 92 154 184 246 308 370 400, total 430
 
@@ -445,7 +453,7 @@ describe("window math over mixed three-line rows", () => {
 
   it("is not what two-line heights would say about the same list", () => {
     const twoLine = buildRowOffsets(
-      kinds.map((kind) => sidebarRowHeight(kind, "spacious", "two-line")),
+      kinds.map((kind) => sidebarRowHeight(kind, "comfortable", "two-line")),
     );
     expect(totalRowHeight(offsets)).toBeGreaterThan(totalRowHeight(twoLine));
     expect(rowTop(offsets, 5)).not.toBe(rowTop(twoLine, 5));

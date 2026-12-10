@@ -30,6 +30,7 @@
     Minus,
     Trash,
     Check,
+    MessageSquare,
   } from "@lucide/svelte";
   import { changedTurns, collectChanges, describeCode, hunksToUnifiedDiff, parsePatch, type ChangeScope, type FileChange } from "../../mavi/changes";
   import { maviClient } from "../../mavi/client";
@@ -52,6 +53,8 @@
   } from "../../diff/turnCheckpoints";
   import { requestReveal } from "../../files/revealRequests";
   import { openInPreferredEditor, reportEditorFailure } from "../../desktop/openInEditor";
+  import { reviewCommentsStore } from "../../diff/reviewComments";
+  import { countReviewCommentsByFile, maviReviewScopeKey } from "../../diff/reviewCommentAnchor";
 
   let {
     thread,
@@ -63,6 +66,7 @@
     turn = $bindable(null),
     onHide,
     headerActions,
+    onReviewAll,
   }: {
     thread: ThreadState;
     root: string | null;
@@ -76,6 +80,7 @@
     turn?: number | null;
     onHide: () => void;
     headerActions?: Snippet;
+    onReviewAll?: (opts: { wholeThread: boolean; turn: number | null; focusPath: string | null }) => void;
   } = $props();
 
   let wholeThread = $state(false);
@@ -87,6 +92,10 @@
     added: changes.reduce((n, c) => n + c.added, 0),
     removed: changes.reduce((n, c) => n + c.removed, 0),
   });
+  let reviewScopeKey = $derived(threadKey ? maviReviewScopeKey(threadKey) : null);
+  let reviewCommentsByFile = $derived(
+    reviewScopeKey ? countReviewCommentsByFile($reviewCommentsStore[reviewScopeKey] ?? []) : new Map<string, number>(),
+  );
   let turnFiles = $derived(wholeThread ? null : thread.turnFiles[shownTurn] ?? null);
   let liveTurn = $derived(!wholeThread && shownTurn === thread.turn && !thread.items.some((i) => i.kind === "turn_end" && i.turn === thread.turn));
 
@@ -363,7 +372,6 @@
         repoPath: root,
         message,
         amend: false,
-        allowSecrets: false,
       });
       commitMessage = "";
       fetched = {};
@@ -472,6 +480,17 @@
       {/if}
     {/if}
     <span class="ml-auto"></span>
+    {#if onReviewAll && changes.length > 0}
+      <button
+        type="button"
+        class="gp-btn"
+        data-size="sm"
+        data-testid="mavi-changes-review-all"
+        onclick={() => onReviewAll({ wholeThread, turn: wholeThread ? null : shownTurn, focusPath: focus })}
+      >
+        Review all
+      </button>
+    {/if}
     <div class="gp-segmented" role="group" aria-label="Scope">
       <button type="button" class="gp-seg-btn" data-active={!wholeThread} aria-pressed={!wholeThread} onclick={() => (wholeThread = false)}>Turn</button>
       <button type="button" class="gp-seg-btn" data-active={wholeThread} aria-pressed={wholeThread} onclick={() => (wholeThread = true)}>Thread</button>
@@ -595,6 +614,7 @@
         {@const showStage = canOpen && (!statusLoaded || Boolean(fileStatus?.unstaged))}
         {@const showUnstage = canOpen && Boolean(fileStatus?.staged)}
         {@const showDiscard = canOpen && (!statusLoaded || Boolean(fileStatus?.unstaged))}
+        {@const commentCount = reviewCommentsByFile.get(change.path) ?? 0}
         <li class="mavi-file" class:mavi-file-open={open}>
           <div class="mavi-file-row flex items-center gap-1.5">
             <button
@@ -622,6 +642,18 @@
               <span class="min-w-0 flex-1 truncate text-xs">
                 <span class="text-textMuted">{parts.dir}</span><span class="text-textPrimary font-medium">{parts.name}</span>
               </span>
+              {#if commentCount > 0}
+                <span
+                  class="gp-chip shrink-0 inline-flex items-center gap-1"
+                  data-kind="count"
+                  data-tone="accent"
+                  data-testid="mavi-change-comment-count"
+                  title={`${commentCount} review comment${commentCount === 1 ? "" : "s"}`}
+                >
+                  <MessageSquare size={10} aria-hidden="true" />
+                  {commentCount}
+                </span>
+              {/if}
               {#if STATE_LABEL[change.latestState]}
                 <span class="text-micro shrink-0" class:text-warn={change.latestState === "proposed"} class:text-textMuted={change.latestState !== "proposed"}>{STATE_LABEL[change.latestState]}</span>
               {/if}

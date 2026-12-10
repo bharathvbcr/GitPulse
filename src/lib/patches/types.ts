@@ -91,6 +91,10 @@ export type PatchDrawerTab = "export" | "apply";
 export interface PatchDrawerOpenDetail {
   tab?: PatchDrawerTab;
   commitId?: string | null;
+  /** Preselects the Export tab's source (native menu "Export Working Tree Diff"). */
+  source?: PatchExportSource;
+  /** Preselects the Apply tab's mode (native menu "Apply Patch File" / "Apply Mailbox Series"). */
+  applyMode?: PatchApplyMode;
 }
 
 /** Dispatches the global event that opens the slide-over Patch Drawer. */

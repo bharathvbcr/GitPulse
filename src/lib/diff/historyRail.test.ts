@@ -5,6 +5,7 @@ import {
   MAX_GUTTER_SHARE,
   MIN_GUTTER_WIDTH,
   RAIL_GRAPH_CONFIG,
+  railGraphConfig,
   commitLabel,
   compareLabel,
   gutterLayout,
@@ -46,6 +47,13 @@ describe("rail graph geometry", () => {
     // A canvas row height that differs from the DOM row's drifts every node
     // off its row by the difference times the row index.
     expect(RAIL_GRAPH_CONFIG.rowHeight).toBe(HISTORY_ROW_HEIGHT);
+    const compact = railGraphConfig("compact", 1);
+    const comfortable = railGraphConfig("comfortable", 1);
+    const spacious = railGraphConfig("spacious", 1);
+    expect(compact.rowHeight).toBeLessThan(comfortable.rowHeight);
+    expect(comfortable.rowHeight).toBeLessThan(spacious.rowHeight);
+    expect(comfortable.rowHeight).toBe(HISTORY_ROW_HEIGHT);
+    expect(railGraphConfig("comfortable", 1.5).rowHeight).toBe(Math.round(HISTORY_ROW_HEIGHT * 1.5));
   });
 });
 

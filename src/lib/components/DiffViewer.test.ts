@@ -75,7 +75,8 @@ describe("DiffViewer source contracts", () => {
     expect(source).toContain("let stagingBlocked = $derived(truncatedSource || whitespaceView);");
     // Every staging/discard control reads the one flag; none re-derives it from truncation alone.
     expect(source).not.toContain("disabled={truncatedSource}");
-    expect(source.split("disabled={stagingBlocked}").length - 1).toBe(7); // 2 stage/unstage hunk, 2 discard hunk, 2 stage/unstage selection, 1 discard selection
+    expect(source.split("disabled={stagingBlocked}").length - 1).toBe(3); // 2 discard hunk, 1 discard selection
+    expect(source.split("disabled={stagingBlocked || isPatchStaging}").length - 1).toBe(4); // two hunk buttons, two selection buttons
     // The functions refuse too, so no path but the buttons can send a -w patch.
     expect(source).toContain("if (stagingBlocked || !$repoStore.selectedFilePath) return;");
     expect(source).toContain("if (whitespaceView || !lineSelectable(index)) return;");
@@ -100,6 +101,40 @@ describe("DiffViewer source contracts", () => {
     expect(source).toContain('data-testid="diff-discard-selected-btn"');
   });
 
+  it("tracks patch staging activity, guards re-entry, and surfaces failures via reportFailure", () => {
+    expect(source).toContain("const mutationActivity = repoStore.mutationActivity;");
+    expect(source).toContain('activePatchMutations.includes("stage-patch")');
+    expect(source).toContain('activePatchMutations.includes("unstage-patch")');
+    expect(source).toContain("let isPatchStaging = $derived(isStagingPatch || isUnstagingPatch);");
+    expect(source.split("aria-busy={isPatchStaging}").length - 1).toBe(4);
+    expect(source).toContain('"Staging…"');
+    expect(source).toContain('"Unstaging…"');
+
+    const stageHunkFn = source.slice(
+      source.indexOf("async function stageHunk("),
+      source.indexOf("async function copySelectedLines("),
+    );
+    expect(stageHunkFn).toContain("if (isPatchStaging) return;");
+    expect(stageHunkFn).toContain("reportFailure(");
+    expect(stageHunkFn).toContain('"Couldn\'t unstage the hunk"');
+    expect(stageHunkFn).toContain('"Couldn\'t stage the hunk"');
+
+    const stageSelectedFn = source.slice(
+      source.indexOf("async function stageSelected("),
+      source.indexOf("async function copyPatch("),
+    );
+    expect(stageSelectedFn).toContain("if (stagingBlocked || isPatchStaging || !$repoStore.selectedFilePath || selectedLines.size === 0) return;");
+    expect(stageSelectedFn).toContain("reportFailure(");
+    expect(stageSelectedFn).toContain('"Couldn\'t stage the selected lines"');
+    expect(stageSelectedFn).toContain('"Couldn\'t unstage the selected lines"');
+
+    // Keyboard shortcuts s/u refuse while a patch is applying.
+    expect(source).toContain("if (!isWorkingTreeFile || isStaged || stagingBlocked || isPatchStaging) return false;");
+    expect(source).toContain("if (!isWorkingTreeFile || !isStaged || stagingBlocked || isPatchStaging) return false;");
+    expect(source).toContain('if (lower === "s" && isWorkingTreeFile && !isStaged && !stagingBlocked && !isPatchStaging)');
+    expect(source).toContain('if (lower === "u" && isWorkingTreeFile && isStaged && !stagingBlocked && !isPatchStaging)');
+  });
+
   it("words a failed read through describeFailure and offers Try again, not a spinner or a raw message", () => {
     // A read that failed is "couldn't determine" (the unknown tone), never a
     // blank pane or a pass. The headline is the shared template; the backend's
@@ -111,6 +146,17 @@ describe("DiffViewer source contracts", () => {
     expect(source.split(">Try again</button>").length - 1).toBe(2); // the diff read and the file list
     // The commit-history entry from d27e808e stays on the toolbar.
     expect(source).toContain("data-diff-history-toggle");
+  });
+
+  it("shows Discard file only for unstaged working-tree files and wires DiffFileRail discard", () => {
+    expect(source).toContain("let canDiscardSelectedFile = $derived(");
+    expect(source).toContain("isWorkingTreeFile &&");
+    expect(source).toContain("!isStaged &&");
+    expect(source).toContain("hasUnstagedChanges(s)");
+    expect(source).toContain("{#if canDiscardSelectedFile}");
+    expect(source).toContain("<span>Discard file</span>");
+    expect(source).toContain("await confirmAndDiscardFile(path)");
+    expect(source).toContain("onDiscard={(entry) => void confirmAndDiscardFile(entry.path)}");
   });
 
   it("compiles", () => {
@@ -315,5 +361,36 @@ describe("DiffViewer source contracts", () => {
     const patch = buildFilePatchForHunk(base, "cfg.env", hunkHdrIdx);
     expect(patch).not.toBeNull();
     expect(patch!.hunks[0].lines.some((l) => l.content === "TOKEN=placeholder")).toBe(true);
+  });
+
+  it("confirms hunk and line discard with a captured target and hides discard on staged diffs", () => {
+    const hunkHandler = source.slice(
+      source.indexOf("async function discardHunk"),
+      source.indexOf("async function copySelectedLines"),
+    );
+    const lineHandler = source.slice(
+      source.indexOf("async function discardSelected"),
+      source.indexOf("async function copyPatch"),
+    );
+    for (const [label, handler] of [
+      ["discardHunk", hunkHandler],
+      ["discardSelected", lineHandler],
+    ] as const) {
+      expect(handler, `${label} must refuse when blocked or staged`).toContain("if (stagingBlocked || isStaged ||");
+      const captureAt = handler.indexOf("repoStore.captureTarget()");
+      const confirmAt = handler.indexOf("await askConfirm(");
+      const cancelAt = handler.indexOf("if (!confirmed) return;");
+      const invokeAt = handler.indexOf("await repoStore.discardSelectivePatch(patch, target)");
+      expect(captureAt, `${label} captures target`).toBeGreaterThan(-1);
+      expect(confirmAt, `${label} awaits askConfirm`).toBeGreaterThan(captureAt);
+      expect(cancelAt, `${label} aborts on cancel`).toBeGreaterThan(confirmAt);
+      expect(invokeAt, `${label} invokes discardSelectivePatch with captured target`).toBeGreaterThan(cancelAt);
+      expect(handler, `${label} reports failures`).toContain("reportFailure(outcome,");
+    }
+
+    // Two hunk headers (unified + split) and one selection toolbar button, all gated on !isStaged.
+    expect(source.split('data-testid="diff-discard-hunk-btn"').length - 1).toBe(2);
+    expect(source.split('data-testid="diff-discard-selected-btn"').length - 1).toBe(1);
+    expect(source.split("{#if !isStaged}").length - 1).toBeGreaterThanOrEqual(2);
   });
 });

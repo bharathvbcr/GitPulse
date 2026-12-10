@@ -231,6 +231,10 @@ pub(crate) const SSH_MODES: [&str; 3] = ["inspect", "ask", "edit"];
 pub(crate) const SSH_UNGATED_REFUSAL: &str =
     "Waylode's command gate does not run on this host, so a remote thread runs only as Plan only, Ask first or Edit files.";
 
+/// Why a local thread without an active command gate refuses unattended modes.
+pub(crate) const LOCAL_UNGATED_REFUSAL: &str =
+    "Waylode's command gate is not active for this thread, so it runs only as Plan only, Ask first or Edit files.";
+
 /// Refuses every mode but [`SSH_MODES`] for a thread that runs over ssh,
 /// whatever the acknowledgement says: consent to bypass on this Mac is not
 /// consent to an unwatched agent on another machine.
@@ -241,12 +245,20 @@ fn refuse_unattended_remote(mode: &str) -> Result<(), String> {
     Err(SSH_UNGATED_REFUSAL.into())
 }
 
-/// [`refuse_unattended_remote`] for a running thread: a local thread may use
-/// any mode the policy table accepts, a remote one only [`SSH_MODES`].
-fn check_mode_for(target: &MaviTarget, mode: &str) -> Result<(), String> {
+/// Refuses every mode but [`SSH_MODES`] whenever a thread lacks an active
+/// command gate: SSH threads, local Claude threads with
+/// `HookInjection::BinaryMissing`, and all local Codex and ACP threads.
+fn check_mode_for(target: &MaviTarget, command_gated: bool, mode: &str) -> Result<(), String> {
     match target {
-        MaviTarget::Local { .. } => Ok(()),
         MaviTarget::Ssh { .. } => refuse_unattended_remote(mode),
+        MaviTarget::Local { .. } if command_gated => Ok(()),
+        MaviTarget::Local { .. } => {
+            if SSH_MODES.contains(&mode.trim()) {
+                Ok(())
+            } else {
+                Err(LOCAL_UNGATED_REFUSAL.into())
+            }
+        }
     }
 }
 
@@ -267,10 +279,10 @@ fn reconnect_args(
     }
     req.mode = current_mode.to_owned();
     refuse_unattended_remote(&req.mode)?;
-    claude_args(&req)
+    claude_args(&req, None)
 }
 
-fn claude_args(request: &StartRequest) -> Result<Vec<String>, String> {
+fn claude_args(request: &StartRequest, hook: Option<&Path>) -> Result<Vec<String>, String> {
     let mode = request.mode.trim();
     if mode.is_empty() {
         return Err("Unsupported provider permission mode.".into());
@@ -281,14 +293,17 @@ fn claude_args(request: &StartRequest) -> Result<Vec<String>, String> {
         "--append-system-prompt".to_owned(),
         wire::AGENT_GUIDANCE.to_owned(),
     ];
-    // A remote agent never gets the switch that lets a live control request
-    // move it into bypass: the mode refusal is Waylode's, this is the agent's
-    // own second wall (spec 004 [T-06]).
-    let remote = request.host.is_some();
+    // Remote launches never inject a local hook binary. Any launch without an
+    // active command gate (remote SSH or local Claude without `waylode-hook`)
+    // also omits the switch that lets a live control request move it into
+    // bypass: the mode refusal is Waylode's, this is the agent's own second
+    // wall (spec 004 [T-06]).
+    let effective_hook = if request.host.is_none() { hook } else { None };
+    let allow_bypass_switch = effective_hook.is_some();
     args.extend(
         CLAUDE_STRUCTURED
             .iter()
-            .filter(|flag| !(remote && **flag == ALLOW_BYPASS_SWITCH))
+            .filter(|flag| allow_bypass_switch || **flag != ALLOW_BYPASS_SWITCH)
             .map(|s| (*s).to_owned()),
     );
     if let Some(id) = request
@@ -314,11 +329,19 @@ fn claude_args(request: &StartRequest) -> Result<Vec<String>, String> {
         args.push("--model".into());
         args.push(model.to_owned());
     }
+    let with_launch = crate::workbench::terminal_command::with_launch_flags(
+        Some("claude"),
+        &crate::workbench::terminal_command::LaunchOptions {
+            hook: effective_hook,
+            ..Default::default()
+        },
+        Some(args),
+    )?;
     let expanded = crate::workbench::terminal_command::apply_permission_mode(
         Some("claude"),
         Some(mode),
         request.acknowledged,
-        Some(args),
+        with_launch,
     )?;
     Ok(expanded.unwrap_or_default())
 }
@@ -481,11 +504,19 @@ fn start(
     request: StartRequest,
     emit: session::Emit,
 ) -> Result<MaviSummary, CommandError> {
+    let hook = if request.backend == MaviBackend::Claude && request.host.is_none() {
+        crate::workbench::claude_hook::for_launch("claude")
+    } else {
+        crate::workbench::claude_hook::HookInjection::NotApplicable
+    };
+    let command_gated = hook.binary().is_some();
     if request.host.is_some() {
         refuse_unattended_remote(&request.mode)?;
+    } else if !command_gated && !SSH_MODES.contains(&request.mode.trim()) {
+        return Err(CommandError::plain(LOCAL_UNGATED_REFUSAL));
     }
     let claude_command_args = if request.backend == MaviBackend::Claude {
-        Some(claude_args(&request)?)
+        Some(claude_args(&request, hook.binary())?)
     } else {
         None
     };
@@ -666,7 +697,7 @@ fn start(
                     })
                 }
             };
-            Session::spawn_with_reconnect(
+            Session::spawn_with_gate(
                 id.clone(),
                 target,
                 mode,
@@ -675,6 +706,7 @@ fn start(
                 emit,
                 history,
                 reconnect,
+                command_gated,
             )?
         }
         MaviBackend::Codex => {
@@ -941,6 +973,9 @@ fn earlier_turns(
                 Ok(history::RemoteLoad::Elsewhere) => Err(CommandError::plain(
                     "Claude Code saved this conversation for another directory on the host; it can only continue there.",
                 )),
+                Ok(history::RemoteLoad::Absent) => Ok(history::unavailable(
+                    "Claude Code saved no conversation with this id on the host.",
+                )),
                 Err(reason) => Ok(history::unavailable(&reason)),
             }
         }
@@ -1092,7 +1127,7 @@ pub async fn cmd_mavi_set_mode(
         let trimmed = mode.trim().to_owned();
         let ack = acknowledged.unwrap_or(false);
         let session = state.get(&id)?;
-        check_mode_for(&session.target, &trimmed)?;
+        check_mode_for(&session.target, session.command_gated, &trimmed)?;
         match session.backend {
             MaviBackend::Claude => {
                 let wire_mode = crate::workbench::terminal_command::claude_control_permission_mode(
@@ -1322,10 +1357,263 @@ pub async fn cmd_mavi_turn_file_content(
     .await
 }
 
+/// Validates and reverse-applies one selective hunk patch against a local
+/// worktree, enforcing [`PatchBuilder::validate_file_patch`], header/line-type
+/// agreement, `guard_file` with the effective file operation, `guard_command`
+/// for `git apply`, and [`crate::engine::git_writer::GitWriter::apply_patch_to_worktree`].
+///
+/// Remote (`MaviTarget::Ssh`) sessions are explicitly refused so local
+/// worktree revert controls cannot target remote checkouts.
+fn revert_hunk_for_target(
+    target: &MaviTarget,
+    file_patch: &crate::diff::patch_builder::FilePatch,
+) -> Result<crate::commands::Guarded<()>, CommandError> {
+    use crate::diff::patch_builder::{DiffLineType, PatchBuilder};
+    use crate::engine::git_writer::GitWriter;
+
+    let root = match target {
+        MaviTarget::Local { root } => root.as_str(),
+        MaviTarget::Ssh { .. } => {
+            return Err(CommandError::plain(
+                "Reverting hunks is only supported for local worktree threads.",
+            ));
+        }
+    };
+
+    PatchBuilder::validate_file_patch(file_patch)?;
+
+    // Determine the effective file operation for the reverse patch and verify
+    // that path headers agree with the selected hunk line types so a crafted
+    // patch cannot delete or create a file under a weaker "modify" verdict.
+    let (primary_path, file_op) = match (file_patch.old_path.as_str(), file_patch.new_path.as_str())
+    {
+        ("/dev/null", "/dev/null") => {
+            return Err(CommandError::plain(
+                "Patch must reference a concrete repository file.",
+            ));
+        }
+        (old, "/dev/null") => {
+            let only_additions = file_patch.hunks.iter().all(|h| {
+                h.lines
+                    .iter()
+                    .all(|l| !l.is_selected || l.line_type == DiffLineType::Addition)
+            });
+            if !only_additions {
+                return Err(CommandError::plain(
+                    "Deletion revert patch may only select added lines.",
+                ));
+            }
+            (old, "delete")
+        }
+        ("/dev/null", new) => {
+            let only_deletions = file_patch.hunks.iter().all(|h| {
+                h.lines
+                    .iter()
+                    .all(|l| !l.is_selected || l.line_type == DiffLineType::Deletion)
+            });
+            if !only_deletions {
+                return Err(CommandError::plain(
+                    "Creation revert patch may only select deleted lines.",
+                ));
+            }
+            (new, "create")
+        }
+        (old, new) if old == new => (new, "modify"),
+        _ => {
+            return Err(CommandError::plain(
+                "Hunk revert patch must target a single file path.",
+            ));
+        }
+    };
+
+    // Enforce both the file write gate (with the exact operation) and the
+    // command gate for `git apply` before mutating the worktree.
+    crate::engine::process::mark_user_action(root);
+    let file_policy = crate::harness::guard_file(root, primary_path, file_op)?;
+    let cmd_policy =
+        crate::harness::guard_command(root, &GitWriter::apply_patch_to_worktree_argv())?;
+    let policy = crate::commands::strictest_verdict(file_policy, cmd_policy);
+
+    let reverse_patch = PatchBuilder::build_selective_patch(file_patch, false);
+    GitWriter::apply_patch_to_worktree(root, &reverse_patch)?;
+    Ok(crate::commands::Guarded { policy, output: () })
+}
+
+/// Reverts a single validated hunk in a local Mavi thread's worktree.
+#[tauri::command(async)]
+pub async fn cmd_mavi_revert_hunk(
+    state: tauri::State<'_, MaviState>,
+    id: String,
+    file_patch: crate::diff::patch_builder::FilePatch,
+) -> Result<crate::commands::Guarded<()>, IpcError> {
+    let state = state.inner().clone();
+    off_thread(move || {
+        let session = state.get(&id)?;
+        revert_hunk_for_target(&session.target, &file_patch)
+    })
+    .await
+}
+
 /// A path the page holds (absolute, from a tool call, or relative, from the
 /// turn's fingerprint) as a path relative to the worktree root.
 fn relative_to(root: &Path, path: &str) -> String {
     worktree::relative_text(&root.to_string_lossy(), path).unwrap_or_else(|| path.to_owned())
+}
+
+/// Request to read a saved Claude Code transcript without starting an agent.
+#[derive(Clone, Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+pub struct HistoryRequest {
+    pub conversation_id: String,
+    #[serde(default)]
+    pub repo_path: Option<String>,
+    #[serde(default)]
+    pub host: Option<String>,
+    #[serde(default)]
+    pub dir: Option<String>,
+}
+
+/// Availability of a thread's saved transcript for read-only viewing.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MaviHistoryStatus {
+    Found,
+    Elsewhere,
+    Absent,
+    Unavailable,
+}
+
+/// Prepared timeline lines and metadata returned by [`cmd_mavi_history`].
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MaviHistory {
+    pub status: MaviHistoryStatus,
+    pub lines: Vec<String>,
+    pub turns: u32,
+    pub truncated: bool,
+    pub reason: Option<String>,
+}
+
+fn history_lines_readonly(mut lines: Vec<String>) -> Vec<String> {
+    // `history::convert` closes with a `mavi_history_end` marker ("Continues in
+    // Mavi from here.") meant for live resumes; read-only viewing drops it.
+    if lines
+        .last()
+        .is_some_and(|l| l.contains("\"type\":\"mavi_history_end\""))
+    {
+        lines.pop();
+    }
+    lines
+}
+
+fn load_history(request: HistoryRequest) -> Result<MaviHistory, CommandError> {
+    let raw_id = request.conversation_id.trim();
+    if !ssh::is_uuid(raw_id) {
+        return Err(CommandError::plain("A conversation id is a UUID."));
+    }
+    let id = raw_id.to_ascii_lowercase();
+    match (&request.repo_path, &request.host) {
+        (Some(repo_path), None) => {
+            let root = worktree_root(repo_path)?;
+            let found = history::check(&root, &id);
+            match found.state {
+                history::MaviTranscriptState::Found => match history::load(&root, &id) {
+                    Ok(hist) => Ok(MaviHistory {
+                        status: MaviHistoryStatus::Found,
+                        lines: history_lines_readonly(hist.lines),
+                        turns: hist.turns,
+                        truncated: hist.truncated,
+                        reason: None,
+                    }),
+                    Err(reason) => Ok(MaviHistory {
+                        status: MaviHistoryStatus::Unavailable,
+                        lines: Vec::new(),
+                        turns: 0,
+                        truncated: false,
+                        reason: Some(reason),
+                    }),
+                },
+                history::MaviTranscriptState::Elsewhere => Ok(MaviHistory {
+                    status: MaviHistoryStatus::Elsewhere,
+                    lines: Vec::new(),
+                    turns: 0,
+                    truncated: false,
+                    reason: found.reason,
+                }),
+                history::MaviTranscriptState::Absent => Ok(MaviHistory {
+                    status: MaviHistoryStatus::Absent,
+                    lines: Vec::new(),
+                    turns: 0,
+                    truncated: false,
+                    reason: found.reason,
+                }),
+                history::MaviTranscriptState::Unknown => Ok(MaviHistory {
+                    status: MaviHistoryStatus::Unavailable,
+                    lines: Vec::new(),
+                    turns: 0,
+                    truncated: false,
+                    reason: found.reason,
+                }),
+            }
+        }
+        (None, Some(host)) => {
+            let dir = request.dir.as_deref().unwrap_or("~").trim().to_owned();
+            if !ssh::valid_host(host) {
+                return Err(CommandError::plain(
+                    "That is not a host name ssh accepts here.",
+                ));
+            }
+            if !ssh::valid_remote_dir(&dir) {
+                return Err(CommandError::plain(
+                    "Give the remote directory as an absolute or ~/ path.",
+                ));
+            }
+            match history::load_remote(host, &dir, &id) {
+                Ok(history::RemoteLoad::Loaded(hist)) => Ok(MaviHistory {
+                    status: MaviHistoryStatus::Found,
+                    lines: history_lines_readonly(hist.lines),
+                    turns: hist.turns,
+                    truncated: hist.truncated,
+                    reason: None,
+                }),
+                Ok(history::RemoteLoad::Elsewhere) => Ok(MaviHistory {
+                    status: MaviHistoryStatus::Elsewhere,
+                    lines: Vec::new(),
+                    turns: 0,
+                    truncated: false,
+                    reason: Some(
+                        "Claude Code saved this conversation for another directory on the host; it can only continue there."
+                            .into(),
+                    ),
+                }),
+                Ok(history::RemoteLoad::Absent) => Ok(MaviHistory {
+                    status: MaviHistoryStatus::Absent,
+                    lines: Vec::new(),
+                    turns: 0,
+                    truncated: false,
+                    reason: Some(
+                        "Claude Code saved no conversation with this id on the host.".into(),
+                    ),
+                }),
+                Err(reason) => Ok(MaviHistory {
+                    status: MaviHistoryStatus::Unavailable,
+                    lines: Vec::new(),
+                    turns: 0,
+                    truncated: false,
+                    reason: Some(reason),
+                }),
+            }
+        }
+        _ => Err(CommandError::plain(
+            "Give a local repository path or an SSH host.",
+        )),
+    }
+}
+
+/// Reads a stopped thread's saved Claude Code transcript without starting an agent.
+#[tauri::command(async)]
+pub async fn cmd_mavi_history(request: HistoryRequest) -> Result<MaviHistory, IpcError> {
+    off_thread(move || load_history(request)).await
 }
 
 /// Whether a conversation can be resumed in `repo_path`: its transcript is
@@ -1618,9 +1906,13 @@ mod tests {
         }
     }
 
+    fn fake_hook() -> &'static Path {
+        Path::new("/usr/local/bin/waylode-hook")
+    }
+
     #[test]
     fn the_agent_is_told_an_unanswered_question_is_not_consent() {
-        let args = claude_args(&request("ask", false)).unwrap();
+        let args = claude_args(&request("ask", false), Some(fake_hook())).unwrap();
         let at = args
             .iter()
             .position(|a| a == "--append-system-prompt")
@@ -1630,25 +1922,56 @@ mod tests {
 
     #[test]
     fn the_mode_comes_from_the_shared_policy_table() {
-        let args = claude_args(&request("ask", false)).unwrap();
+        let args = claude_args(&request("ask", false), Some(fake_hook())).unwrap();
         assert_eq!(&args[..2], ["--permission-mode", "manual"]);
         assert!(args
             .iter()
             .any(|a| a == "--allow-dangerously-skip-permissions"));
         assert!(args.ends_with(&["--permission-prompt-tool".to_string(), "stdio".to_string()]));
         assert!(
-            claude_args(&request("bypass", false)).is_err(),
+            claude_args(&request("bypass", false), Some(fake_hook())).is_err(),
             "bypass needs acknowledgement"
         );
         assert!(
-            claude_args(&request("ask", true)).is_err(),
+            claude_args(&request("ask", true), Some(fake_hook())).is_err(),
             "only bypass takes one"
         );
-        assert!(claude_args(&request("yolo", false)).is_err());
-        assert!(claude_args(&request("", false)).is_err());
-        assert!(claude_args(&request("   ", false)).is_err());
-        let trimmed = claude_args(&request(" ask ", false)).unwrap();
+        assert!(claude_args(&request("yolo", false), Some(fake_hook())).is_err());
+        assert!(claude_args(&request("", false), Some(fake_hook())).is_err());
+        assert!(claude_args(&request("   ", false), Some(fake_hook())).is_err());
+        let trimmed = claude_args(&request(" ask ", false), Some(fake_hook())).unwrap();
         assert_eq!(&trimmed[..2], ["--permission-mode", "manual"]);
+    }
+
+    #[test]
+    fn local_claude_with_hook_injects_pre_tool_use_settings_and_without_hook_strips_bypass_switch()
+    {
+        let with_hook = claude_args(&request("ask", false), Some(fake_hook())).unwrap();
+        let settings_at = with_hook
+            .iter()
+            .position(|a| a == "--settings")
+            .expect("local Claude with hook injects --settings");
+        let parsed: serde_json::Value =
+            serde_json::from_str(&with_hook[settings_at + 1]).expect("--settings is valid JSON");
+        assert!(
+            parsed
+                .pointer("/hooks/PreToolUse")
+                .and_then(serde_json::Value::as_array)
+                .is_some_and(|arr| !arr.is_empty()),
+            "injected --settings carries PreToolUse hooks: {parsed}"
+        );
+        assert!(with_hook.iter().any(|a| a == ALLOW_BYPASS_SWITCH));
+
+        let without_hook = claude_args(&request("ask", false), None).unwrap();
+        assert!(
+            !without_hook.iter().any(|a| a == "--settings"),
+            "missing hook injects no --settings"
+        );
+        assert!(
+            !without_hook.iter().any(|a| a == ALLOW_BYPASS_SWITCH),
+            "missing hook strips --allow-dangerously-skip-permissions"
+        );
+        assert!(without_hook.iter().any(|a| a == "--permission-prompt-tool"));
     }
 
     #[test]
@@ -1656,10 +1979,10 @@ mod tests {
         let mut start = request("edit", false);
         start.host = Some("devbox".into());
         start.dir = Some("/srv/app".into());
-        let start_args = claude_args(&start).unwrap();
+        let start_args = claude_args(&start, None).unwrap();
         let mut tightened = start.clone();
         tightened.mode = "inspect".into();
-        let inspect_args = claude_args(&tightened).unwrap();
+        let inspect_args = claude_args(&tightened, None).unwrap();
         assert_ne!(
             start_args, inspect_args,
             "the two modes must differ on the command line for this test to mean anything"
@@ -1739,7 +2062,8 @@ mod tests {
         // Refused before anything was claimed or spawned.
         assert!(state.sessions.lock().unwrap().is_empty());
         assert!(state.starting.lock().unwrap().is_empty());
-        // A running remote thread cannot switch into one either; a local one can.
+        // A running remote thread or ungated local thread cannot switch into an
+        // unattended mode; a command-gated local thread can.
         let ssh = MaviTarget::Ssh {
             host: "devbox".into(),
             dir: "~/repo".into(),
@@ -1747,44 +2071,78 @@ mod tests {
         let local = MaviTarget::Local { root: "/r".into() };
         for mode in ["auto_review", "preapproved", "bypass"] {
             assert_eq!(
-                check_mode_for(&ssh, mode),
+                check_mode_for(&ssh, false, mode),
                 Err(SSH_UNGATED_REFUSAL.to_owned())
             );
-            assert_eq!(check_mode_for(&local, mode), Ok(()));
+            assert_eq!(
+                check_mode_for(&local, false, mode),
+                Err(LOCAL_UNGATED_REFUSAL.to_owned())
+            );
+            assert_eq!(check_mode_for(&local, true, mode), Ok(()));
         }
         // Every mode the shared policy table knows is either one of the three
-        // remote modes or refused remotely: a new mode is refused until listed.
+        // interactive modes or refused when ungated: a new mode is refused until listed.
         for mode in crate::workbench::terminal_command::PERMISSION_MODES {
-            let remote = check_mode_for(&ssh, mode).is_ok();
+            let remote = check_mode_for(&ssh, false, mode).is_ok();
+            let ungated_local = check_mode_for(&local, false, mode).is_ok();
             assert_eq!(remote, ["inspect", "ask", "edit"].contains(&mode), "{mode}");
+            assert_eq!(
+                ungated_local,
+                ["inspect", "ask", "edit"].contains(&mode),
+                "{mode}"
+            );
         }
-        // This Mac keeps every mode, bypass still behind its acknowledgement.
-        assert!(claude_args(&request("bypass", true)).is_ok());
-        assert!(claude_args(&request("preapproved", false)).is_ok());
-        // A remote agent is not given the switch into bypass; a local one is.
+        // This Mac keeps every mode when gated, bypass still behind its acknowledgement.
+        assert!(claude_args(&request("bypass", true), Some(fake_hook())).is_ok());
+        assert!(claude_args(&request("preapproved", false), Some(fake_hook())).is_ok());
+        // A remote agent is not given the switch into bypass; a gated local one is.
         let mut remote = request("ask", false);
         remote.host = Some("devbox".into());
-        let remote_args = claude_args(&remote).unwrap();
+        let remote_args = claude_args(&remote, Some(fake_hook())).unwrap();
         assert!(!remote_args.iter().any(|a| a == ALLOW_BYPASS_SWITCH));
+        assert!(!remote_args.iter().any(|a| a == "--settings"));
         assert!(remote_args.iter().any(|a| a == "--permission-prompt-tool"));
-        assert!(claude_args(&request("ask", false))
+        assert!(claude_args(&request("ask", false), Some(fake_hook()))
             .unwrap()
             .iter()
             .any(|a| a == ALLOW_BYPASS_SWITCH));
     }
 
     #[test]
+    fn ungated_codex_and_acp_refuse_unattended_modes_at_start() {
+        let emit: session::Emit = Arc::new(|_, _| {});
+        let state = MaviState::default();
+        for backend in [MaviBackend::Codex, MaviBackend::Acp] {
+            for mode in ["auto_review", "preapproved", "bypass", " bypass "] {
+                for acknowledged in [false, true] {
+                    let mut req = request(mode, acknowledged);
+                    req.backend = backend;
+                    req.repo_path = Some("/tmp/nonexistent-repo".into());
+                    let err = start(&state, req, emit.clone()).expect_err(mode);
+                    assert_eq!(
+                        err.message(),
+                        LOCAL_UNGATED_REFUSAL,
+                        "{backend:?} {mode:?} ack={acknowledged}"
+                    );
+                }
+            }
+        }
+        assert!(state.sessions.lock().unwrap().is_empty());
+        assert!(state.starting.lock().unwrap().is_empty());
+    }
+
+    #[test]
     fn resume_ids_and_models_are_validated() {
         let mut r = request("edit", false);
         r.resume = Some("0D235A3D-03CF-44A9-AD04-EFFB59321456".into());
-        let args = claude_args(&r).unwrap();
+        let args = claude_args(&r, Some(fake_hook())).unwrap();
         let at = args.iter().position(|a| a == "--resume").unwrap();
         assert_eq!(args[at + 1], "0d235a3d-03cf-44a9-ad04-effb59321456");
         r.resume = Some("--dangerously-skip-permissions".into());
-        assert!(claude_args(&r).is_err());
+        assert!(claude_args(&r, Some(fake_hook())).is_err());
         let mut m = request("edit", false);
         m.model = Some("--settings".into());
-        assert!(claude_args(&m).is_err());
+        assert!(claude_args(&m, Some(fake_hook())).is_err());
     }
 
     #[test]
@@ -2052,5 +2410,253 @@ mod tests {
         );
         assert!(!map.contains_key(crate::hooks::lease_env::BIN_ENV));
         assert!(!map.contains_key(crate::hooks::lease_env::LEGACY_BIN_ENV));
+    }
+
+    #[test]
+    fn history_request_validates_uuid_and_target() {
+        let parsed: HistoryRequest = serde_json::from_value(serde_json::json!({
+            "conversationId": "0d235a3d-03cf-44a9-ad04-effb59321456",
+            "repoPath": "/repo"
+        }))
+        .expect("camelCase HistoryRequest parses");
+        assert_eq!(parsed.repo_path.as_deref(), Some("/repo"));
+
+        // Rejects non-UUID conversation ids before touching disk or SSH.
+        let bad_id = load_history(HistoryRequest {
+            conversation_id: "../etc/passwd".into(),
+            repo_path: Some("/repo".into()),
+            host: None,
+            dir: None,
+        });
+        assert!(bad_id.is_err());
+
+        // Rejects missing or ambiguous targets.
+        let no_target = load_history(HistoryRequest {
+            conversation_id: "0d235a3d-03cf-44a9-ad04-effb59321456".into(),
+            repo_path: None,
+            host: None,
+            dir: None,
+        });
+        assert!(no_target.is_err());
+
+        let both_targets = load_history(HistoryRequest {
+            conversation_id: "0d235a3d-03cf-44a9-ad04-effb59321456".into(),
+            repo_path: Some("/repo".into()),
+            host: Some("devbox".into()),
+            dir: Some("~/repo".into()),
+        });
+        assert!(both_targets.is_err());
+
+        // Rejects invalid SSH host or dir.
+        let bad_host = load_history(HistoryRequest {
+            conversation_id: "0d235a3d-03cf-44a9-ad04-effb59321456".into(),
+            repo_path: None,
+            host: Some("-oProxyCommand=evil".into()),
+            dir: Some("~/repo".into()),
+        });
+        assert!(bad_host.is_err());
+    }
+
+    #[test]
+    fn load_history_reports_absent_for_missing_local_transcript_and_drops_resume_end_marker() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir(dir.path().join(".git")).unwrap();
+        let res = load_history(HistoryRequest {
+            conversation_id: "0d235a3d-03cf-44a9-ad04-effb59321456".into(),
+            repo_path: Some(dir.path().to_string_lossy().into_owned()),
+            host: None,
+            dir: None,
+        })
+        .expect("valid git repo returns typed absent status");
+        assert_eq!(res.status, MaviHistoryStatus::Absent);
+        assert!(res.lines.is_empty());
+        assert_eq!(res.turns, 0);
+        assert!(!res.truncated);
+
+        // `history_lines_readonly` drops the trailing `mavi_history_end` marker.
+        let hist = history::convert(
+            &serde_json::json!({"type":"user","message":{"role":"user","content":"hi"}})
+                .to_string(),
+            false,
+        );
+        let readonly = history_lines_readonly(hist.lines);
+        assert!(!readonly
+            .iter()
+            .any(|l| l.contains("\"type\":\"mavi_history_end\"")));
+        assert!(readonly
+            .iter()
+            .any(|l| l.contains("\"type\":\"mavi_user\"")));
+    }
+
+    #[test]
+    fn revert_hunk_rejects_ssh_targets_and_invalid_patches() {
+        use crate::diff::patch_builder::{
+            DiffLineType, FilePatch, UnifiedDiffHunk, UnifiedDiffLine,
+        };
+
+        let valid_patch = FilePatch {
+            old_path: "src/app.ts".into(),
+            new_path: "src/app.ts".into(),
+            hunks: vec![UnifiedDiffHunk {
+                old_start: 1,
+                old_lines: 1,
+                new_start: 1,
+                new_lines: 2,
+                header: "@@ -1,1 +1,2 @@".into(),
+                lines: vec![
+                    UnifiedDiffLine {
+                        line_type: DiffLineType::Context,
+                        old_line_no: Some(1),
+                        new_line_no: Some(1),
+                        content: "line1".into(),
+                        is_selected: false,
+                        no_newline: false,
+                    },
+                    UnifiedDiffLine {
+                        line_type: DiffLineType::Addition,
+                        old_line_no: None,
+                        new_line_no: Some(2),
+                        content: "added".into(),
+                        is_selected: true,
+                        no_newline: false,
+                    },
+                ],
+            }],
+        };
+
+        let ssh_target = MaviTarget::Ssh {
+            host: "gpu".into(),
+            dir: "/repo".into(),
+        };
+        let err = revert_hunk_for_target(&ssh_target, &valid_patch).unwrap_err();
+        assert!(err.to_string().contains("local worktree"));
+
+        let dir = tempfile::tempdir().unwrap();
+        let local_target = MaviTarget::Local {
+            root: dir.path().to_string_lossy().into_owned(),
+        };
+        let traversal = FilePatch {
+            old_path: "../escape.txt".into(),
+            new_path: "../escape.txt".into(),
+            ..valid_patch.clone()
+        };
+        let err = revert_hunk_for_target(&local_target, &traversal).unwrap_err();
+        assert!(err.to_string().contains(".."));
+
+        let mismatched_delete = FilePatch {
+            old_path: "src/app.ts".into(),
+            new_path: "/dev/null".into(),
+            hunks: vec![UnifiedDiffHunk {
+                old_start: 1,
+                old_lines: 1,
+                new_start: 0,
+                new_lines: 0,
+                header: "@@ -1,1 +0,0 @@".into(),
+                lines: vec![UnifiedDiffLine {
+                    line_type: DiffLineType::Deletion,
+                    old_line_no: Some(1),
+                    new_line_no: None,
+                    content: "line1".into(),
+                    is_selected: true,
+                    no_newline: false,
+                }],
+            }],
+        };
+        let err = revert_hunk_for_target(&local_target, &mismatched_delete).unwrap_err();
+        assert!(err.to_string().contains("only select added lines"));
+    }
+
+    #[test]
+    fn revert_hunk_reverts_only_selected_hunk_in_local_worktree() {
+        use crate::diff::patch_builder::{
+            DiffLineType, FilePatch, UnifiedDiffHunk, UnifiedDiffLine,
+        };
+
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let run_git = |args: &[&str]| {
+            let out = Command::new("git")
+                .args(args)
+                .current_dir(root)
+                .output()
+                .expect("git runs");
+            assert!(
+                out.status.success(),
+                "git {:?} failed: {}",
+                args,
+                String::from_utf8_lossy(&out.stderr)
+            );
+        };
+        run_git(&["init", "-b", "main"]);
+        run_git(&["config", "user.email", "test@example.com"]);
+        run_git(&["config", "user.name", "Test User"]);
+
+        let file = root.join("sample.txt");
+        let original = (1..=12).map(|n| format!("line {n}\n")).collect::<String>();
+        std::fs::write(&file, &original).unwrap();
+        run_git(&["add", "sample.txt"]);
+        run_git(&["commit", "-m", "initial"]);
+
+        // Modify two separate regions of the file so we can revert only the second hunk.
+        let modified = "line 1\nfirst edit\nline 2\nline 3\nline 4\nline 5\nline 6\nline 7\nline 8\nline 9\nline 10\nsecond edit\nline 11\nline 12\n";
+        std::fs::write(&file, modified).unwrap();
+
+        let second_hunk_patch = FilePatch {
+            old_path: "sample.txt".into(),
+            new_path: "sample.txt".into(),
+            hunks: vec![UnifiedDiffHunk {
+                old_start: 11,
+                old_lines: 4,
+                new_start: 10,
+                new_lines: 3,
+                header: "@@ -11,4 +10,3 @@".into(),
+                lines: vec![
+                    UnifiedDiffLine {
+                        line_type: DiffLineType::Context,
+                        old_line_no: Some(10),
+                        new_line_no: Some(11),
+                        content: "line 10".into(),
+                        is_selected: false,
+                        no_newline: false,
+                    },
+                    UnifiedDiffLine {
+                        line_type: DiffLineType::Addition,
+                        old_line_no: None,
+                        new_line_no: Some(12),
+                        content: "second edit".into(),
+                        is_selected: true,
+                        no_newline: false,
+                    },
+                    UnifiedDiffLine {
+                        line_type: DiffLineType::Context,
+                        old_line_no: Some(11),
+                        new_line_no: Some(13),
+                        content: "line 11".into(),
+                        is_selected: false,
+                        no_newline: false,
+                    },
+                    UnifiedDiffLine {
+                        line_type: DiffLineType::Context,
+                        old_line_no: Some(12),
+                        new_line_no: Some(14),
+                        content: "line 12".into(),
+                        is_selected: false,
+                        no_newline: false,
+                    },
+                ],
+            }],
+        };
+
+        let target = MaviTarget::Local {
+            root: root.to_string_lossy().into_owned(),
+        };
+        revert_hunk_for_target(&target, &second_hunk_patch).expect("second hunk reverts cleanly");
+
+        let after = std::fs::read_to_string(&file).unwrap();
+        assert!(after.contains("first edit\n"), "first hunk must remain");
+        assert!(
+            !after.contains("second edit\n"),
+            "second hunk must be reverted"
+        );
     }
 }

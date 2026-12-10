@@ -8,6 +8,7 @@ import { sessionActivity, type SessionActivity } from "../terminal/sessionActivi
 import { terminalSessions, type TerminalSessionRecord } from "../terminal/sessionRegistry";
 import { featureStore } from "../features/featureStore";
 import { hostPlatform } from "../stores/platformStore";
+import { keymapStore, type UserKeysConfig } from "../stores/keymapStore";
 import { buildMenuState, projectMenuAgentState, type MenuState } from "./menuState";
 import { fallbackMenuState, sendableMenuState } from "./menuContract";
 import { expandedStacks } from "../repos/stackState";
@@ -48,6 +49,7 @@ function computeMenuState(
   inboxThreads: readonly AgentInboxThread[],
   disabledFeatures: readonly string[],
   os: HostOS,
+  keymapKeys: UserKeysConfig,
 ): MenuState {
   const agentProjection = projectMenuAgentState(
     sessions,
@@ -72,6 +74,7 @@ function computeMenuState(
     agentProjection,
     disabledFeatures,
     os,
+    keymapKeys,
   );
   const { state, problem } = sendableMenuState(built);
   if (problem !== null && !reported.has(problem)) {
@@ -138,10 +141,11 @@ export const nativeMenuState = readable<MenuState>(INITIAL_MENU_STATE, (set) => 
   let started = false;
   let disabledFeatures: readonly string[] = get(featureStore).disabled;
   let os: HostOS = get(hostPlatform).os;
+  let keymapKeys: UserKeysConfig = keymapStore.getState().keys;
 
   const publish = () => {
     if (!started || disposed) return;
-    set(computeMenuState(repo, prefs, theme, activity, pending, checking, sessions, records, board, inboxThreads, disabledFeatures, os));
+    set(computeMenuState(repo, prefs, theme, activity, pending, checking, sessions, records, board, inboxThreads, disabledFeatures, os, keymapKeys));
   };
 
   const refreshInbox = async (force: boolean) => {
@@ -230,6 +234,7 @@ export const nativeMenuState = readable<MenuState>(INITIAL_MENU_STATE, (set) => 
     terminalSessions.subscribe((value) => { records = value; publish(); }),
     featureStore.subscribe(({ disabled }) => { disabledFeatures = disabled; publish(); }),
     hostPlatform.subscribe((value) => { os = value.os; publish(); }),
+    keymapStore.subscribe((value) => { keymapKeys = value.keys; publish(); }),
     expandedStacks.subscribe(() => publish()),
     collapsedInactiveGroups.subscribe(() => publish()),
     explicitlyExpandedGroups.subscribe(() => publish()),

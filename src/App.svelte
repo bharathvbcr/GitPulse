@@ -21,7 +21,7 @@
   import { themeStore } from "./lib/stores/themeStore";
   import { filterStore } from "./lib/stores/filterStore";
   import { interfaceStore } from "./lib/stores/interfaceStore";
-  import { eventMatchesBinding, resolveKeymap } from "./lib/keyboard/keymap";
+  import { findCanonicalAction } from "./lib/keyboard/keymap";
   import { hostPlatform } from "./lib/stores/platformStore";
   import { toastStore } from "./lib/stores/toastStore";
   import { symbolNavigationStore } from "./lib/stores/symbolNavigationStore";
@@ -207,6 +207,8 @@
   const loadDiagnosticsModal = () => import("./lib/components/DiagnosticsModal.svelte");
   const loadBranchCleanupModal = () => import("./lib/components/BranchCleanupModal.svelte");
   const loadPatchDrawer = () => import("./lib/components/PatchDrawer.svelte");
+  import type { PatchApplyMode, PatchDrawerOpenDetail, PatchExportSource } from "./lib/patches/types";
+  const loadReplayCommitModal = () => import("./lib/components/ReplayCommitModal.svelte");
   // Opened from the first-run card, the tools panels and the palette, never
   // at startup; it renders nothing until `onboardingStore.wizard.open`.
   const loadSetupWizard = () => import("./lib/components/onboarding/SetupWizard.svelte");
@@ -256,7 +258,12 @@
   import { applyReduceMotion } from "./lib/motion/motionPreference";
   import { installTransparencyPreference } from "./lib/ui/transparencyPreference";
   import { installWindowStatePersistence } from "./lib/desktop/windowState";
-  import { askChoice, askConfirm, isPromptOpen } from "./lib/stores/modalStore";
+  import {
+    askChoice,
+    askConfirm,
+    isPromptOpen,
+    replayPromptState,
+  } from "./lib/stores/modalStore";
   import { sessionByNativeId, terminalSessions } from "./lib/terminal/sessionRegistry";
   import { focusTerminalSession } from "./lib/terminal/sessionFocus";
   import { terminalDockExpanded } from "./lib/terminal/dockExpansion";
@@ -324,6 +331,8 @@
   let isPatchDrawerOpen = $state(false);
   let patchDrawerTab = $state<"export" | "apply">("export");
   let patchDrawerCommitId = $state<string | null>(null);
+  let patchDrawerSource = $state<PatchExportSource | null>(null);
+  let patchDrawerApplyMode = $state<PatchApplyMode | null>(null);
 
   // One latch per overlay: false until the first open, true forever after.
   // Unmounting on close would cut the exit transition and re-fetch nothing
@@ -336,24 +345,29 @@
   let diagnosticsMounted = $state(false);
   let branchCleanupMounted = $state(false);
   let patchDrawerMounted = $state(false);
+  let replayModalMounted = $state(false);
   let setupWizardMounted = $state(false);
   // The palette owns ⌘K itself, so App has to arm it before the first press
   // can reach it; see the global keydown handler.
   let paletteMounted = $state(false);
   let paletteOpenSignal = $state(0);
+  let paletteOpenQuery = $state("");
 
   function openCloneDialog() { isCloneModalOpen = true; }
   function openRebaseDialog() { isRebaseModalOpen = true; }
   function openBranchCleanupDialog() { isBranchCleanupOpen = true; }
   function openPatchDrawerEvent(event: Event) {
-    const detail = (event as CustomEvent<{ tab?: "export" | "apply"; commitId?: string | null }>).detail;
+    const detail = (event as CustomEvent<PatchDrawerOpenDetail>).detail;
     patchDrawerTab = detail?.tab === "apply" ? "apply" : "export";
     patchDrawerCommitId = typeof detail?.commitId === "string" && detail.commitId.length > 0 ? detail.commitId : null;
+    patchDrawerSource = detail?.source ?? null;
+    patchDrawerApplyMode = detail?.applyMode ?? null;
     isPatchDrawerOpen = true;
   }
 
   /** Arms the palette chunk and asks it to open once it is there. */
-  function openCommandPalette() {
+  function openCommandPaletteWithQuery(initialQuery: string) {
+    paletteOpenQuery = initialQuery;
     paletteMounted = true;
     paletteOpenSignal += 1;
     markChecklistItem("tryPalette");
@@ -377,6 +391,11 @@
     } else {
       isSettingsModalOpen = true;
     }
+  }
+
+  /** Arms the palette chunk and asks it to open once it is there. */
+  function openCommandPalette() {
+    openCommandPaletteWithQuery("");
   }
 
   /** Opens Settings directly to a section, waiting for the lazy chunk on first open. */
@@ -405,6 +424,7 @@
     if (isDiagnosticsOpen) diagnosticsMounted = true;
     if (isBranchCleanupOpen) branchCleanupMounted = true;
     if (isPatchDrawerOpen) patchDrawerMounted = true;
+    if ($replayPromptState !== null) replayModalMounted = true;
     if ($setupWizard.open) setupWizardMounted = true;
   });
   let dropActive = $state(false);
@@ -928,7 +948,13 @@
 
     // The status bar can request the palette before its lazy chunk exists.
     // After the first mount, the palette handles this event itself.
-    const openDeferredPalette = () => {
+    const openDeferredPalette = (event: Event) => {
+      const detail = (event as CustomEvent<{ query?: unknown }>).detail;
+      const initialQuery = typeof detail?.query === "string" ? detail.query : "";
+      if (!paletteMounted && initialQuery) {
+        openCommandPaletteWithQuery(initialQuery);
+        return;
+      }
       if (!paletteMounted) openCommandPalette();
     };
     window.addEventListener("gitpulse:palette", openDeferredPalette);
@@ -1085,6 +1111,12 @@
         case "palette.open":
           openCommandPalette();
           return true;
+        case "palette.quick_open":
+          openCommandPaletteWithQuery("/");
+          return true;
+        case "palette.symbols":
+          openCommandPaletteWithQuery(":");
+          return true;
         case "shortcuts.open":
           isShortcutsOpen = true;
           return true;
@@ -1094,6 +1126,22 @@
         case "terminal.dock":
           if ($repoStore.currentPath) runGatedAction("dock.toggle");
           return true;
+        case "zen.toggle":
+          interfaceStore.toggleZenMode();
+          return true;
+        case "view.work":
+        case "view.code":
+        case "view.history":
+        case "view.insights":
+        case "view.mavi": {
+          const tab = action.slice("view.".length) as "work" | "code" | "history" | "insights" | "mavi";
+          if ($repoStore.currentPath && !viewDisabled(tab, get(featureStore).disabled)) {
+            interfaceStore.setGlobalSurface("repository");
+            repoStore.setActiveTab(tab);
+            return true;
+          }
+          return false;
+        }
         case "zoom.in":
           interfaceStore.zoomIn();
           return true;
@@ -1143,23 +1191,13 @@
       "theme.toggle",
     ]);
 
-    /**
-     * Actions the app keymap (`resolveKeymap`: Settings overrides, feature
-     * gates) answers. `keymapStore` also binds chords for them by default; the
-     * global handler leaves those to the app keymap so there is one owner per
-     * chord. A leader stroke still dispatches them through `dispatchKeyAction`.
-     */
-    const APP_KEYMAP_ACTIONS: ReadonlySet<string> = new Set([
-      "palette.open",
-      "shortcuts.open",
-      "settings.open",
-      "terminal.dock",
-      "agents.open",
-      "fleet.open",
-      "zoom.in",
-      "zoom.out",
-      "zoom.reset",
-    ]);
+    // One-time startup migration: merge any legacy interfaceStore.keymapOverrides
+    // into the unified keymapStore without overwriting newer explicit user overrides.
+    const legacyOverrides = get(interfaceStore).keymapOverrides;
+    const migration = keymapStore.migrateLegacyOverrides(legacyOverrides, get(hostPlatform).os);
+    if (migration.migrated.length > 0) {
+      interfaceStore.resetKeymapOverrides();
+    }
 
     const handleGlobalKeydown = (e: KeyboardEvent) => {
       if (e.defaultPrevented) return;
@@ -1172,18 +1210,18 @@
         (e.target as HTMLElement | null)?.isContentEditable;
       const os = get(hostPlatform).os;
       const disabledFeatures = get(featureStore).disabled;
-      const matched = resolveKeymap(get(interfaceStore).keymapOverrides, os).find((b) => {
-        if (!b.allowInInput && isInput) return false;
-        if (b.feature && featureReason(b.feature, disabledFeatures) !== undefined) return false;
-        return eventMatchesBinding(e, b, os);
-      });
 
       // Synchronous focus ownership check: Control chords typed into a focused
       // terminal belong to the shell (Ctrl+C/Z/Y/X/V/A/M/R/F/O//) unless the
       // chord is the terminal dock toggle itself.
       if (shellOwnsKey(e)) {
+        const dockHit = keymapStore.resolveGlobalEvent(e, os, {
+          isInput: true,
+          isFeatureDisabled: (feature) => featureReason(feature, disabledFeatures) !== undefined,
+        });
         if (
-          matched?.id === "dock.toggle" &&
+          dockHit?.kind === "action" &&
+          dockHit.action === "terminal.dock" &&
           $repoStore.currentPath &&
           !keymapStore.isTerminalPassthrough(e, macos)
         ) {
@@ -1198,7 +1236,12 @@
         e.stopPropagation();
         e.stopImmediatePropagation();
         const leaderAction = keymapStore.resolveLeaderStroke(e);
-        if (leaderAction) dispatchKeyAction(leaderAction, true);
+        if (leaderAction) {
+          const leaderSpec = findCanonicalAction(leaderAction);
+          if (!leaderSpec?.feature || featureReason(leaderSpec.feature, disabledFeatures) === undefined) {
+            dispatchKeyAction(leaderAction, true);
+          }
+        }
         return;
       }
 
@@ -1239,32 +1282,21 @@
         appBracketPrefix = null;
       }
 
-      // A chord the reader unbound in the Keybindings editor stays unbound
-      // even where the app keymap below has a default for it.
       // Modified primary chords (Ctrl/Cmd+...) outside a terminal still reach
-      // global menu/workspace shortcuts even when focus is in a text field,
-      // while bare keys stay owned by the input.
-      const hasPrimaryMod = e.ctrlKey || e.metaKey;
-      const keymapHit =
-        inTerminal || (isInput && !hasPrimaryMod)
-          ? null
-          : keymapStore.resolve(e, "global", macos);
+      // global menu/workspace shortcuts marked `allowInInput` even when focus
+      // is in a text field; bare keys stay owned by the input.
+      const keymapHit = keymapStore.resolveGlobalEvent(e, os, {
+        isInput: Boolean(isInput),
+        isFeatureDisabled: (feature) => featureReason(feature, disabledFeatures) !== undefined,
+      });
       if (keymapHit?.kind === "unbound") {
         e.preventDefault();
         e.stopPropagation();
         return;
       }
 
-      if (matched) {
-        switch (matched.id) {
-          case "zoom.in":
-          case "zoom.out":
-          case "zoom.reset":
-            e.preventDefault();
-            if (matched.id === "zoom.in") interfaceStore.zoomIn();
-            else if (matched.id === "zoom.out") interfaceStore.zoomOut();
-            else interfaceStore.resetZoom();
-            return;
+      if (keymapHit?.kind === "action") {
+        switch (keymapHit.action) {
           case "palette.open":
             if (!paletteMounted) {
               e.preventDefault();
@@ -1272,47 +1304,31 @@
               return;
             }
             break;
-          case "shortcuts.open":
-          case "settings.open":
-            e.preventDefault();
-            if (matched.id === "shortcuts.open") isShortcutsOpen = true;
-            else isSettingsModalOpen = true;
-            return;
-          case "dock.toggle":
+          case "palette.quick_open":
+            if (!paletteMounted) {
+              if (shellOwnsKey(e)) return;
+              e.preventDefault();
+              openCommandPaletteWithQuery("/");
+              return;
+            }
+            break;
+          case "palette.symbols":
+            if (!paletteMounted) {
+              if (shellOwnsKey(e)) return;
+              e.preventDefault();
+              openCommandPaletteWithQuery(":");
+              return;
+            }
+            break;
+          case "terminal.dock":
             if ($repoStore.currentPath) {
               e.preventDefault();
               const opening = !$repoStore.terminalOpen;
-              repoStore.toggleTerminal();
+              runGatedAction("dock.toggle");
               if (opening) requestTerminalDockFocus();
               return;
             }
             break;
-          case "zen.toggle":
-            e.preventDefault();
-            interfaceStore.toggleZenMode();
-            return;
-          case "surface.fleet":
-            e.preventDefault();
-            interfaceStore.toggleFleet();
-            return;
-          case "surface.agents":
-            e.preventDefault();
-            interfaceStore.setAgentsOpen(true);
-            return;
-          case "view.work":
-          case "view.code":
-          case "view.history":
-          case "view.insights":
-          case "view.mavi": {
-            const tab = matched.id.slice("view.".length) as "work" | "code" | "history" | "insights" | "mavi";
-            if ($repoStore.currentPath && !viewDisabled(tab, disabledFeatures)) {
-              e.preventDefault();
-              interfaceStore.setGlobalSurface("repository");
-              repoStore.setActiveTab(tab);
-              return;
-            }
-            break;
-          }
           case "search.find":
             if (
               !isImeComposition(e) &&
@@ -1326,27 +1342,25 @@
               return;
             }
             break;
-        }
-      }
-
-      if (keymapHit?.kind === "action") {
-        if (APP_KEYMAP_ACTIONS.has(keymapHit.action)) {
-          // `resolveKeymap` above owns these chords (Settings overrides and
-          // feature gates, palette toggle included); answering them here too
-          // would bypass a hidden feature or a rebinding.
-        } else if (
-          isTauri() &&
-          macos &&
-          MACOS_NATIVE_MENU_KEYMAP_ACTIONS.has(keymapHit.action)
-        ) {
-          // On macOS under Tauri, the native menu owns these chords directly.
-        } else if (dispatchKeyAction(keymapHit.action)) {
-          e.preventDefault();
-          return;
+          default:
+            if (
+              isTauri() &&
+              macos &&
+              MACOS_NATIVE_MENU_KEYMAP_ACTIONS.has(keymapHit.action)
+            ) {
+              // On macOS under Tauri, the native menu owns these chords directly.
+              break;
+            }
+            if (dispatchKeyAction(keymapHit.action)) {
+              e.preventDefault();
+              return;
+            }
+            break;
         }
       }
 
       if (
+        !keymapStore.isActionOverriddenOrUnbound("search.find", os) &&
         isCommitSearchChord(e) &&
         !isImeComposition(e) &&
         fieldOwnsFindChord({
@@ -2415,7 +2429,7 @@
       <LazyMount
         load={loadCommandPalette}
         name="The command palette"
-        props={{ openSignal: paletteOpenSignal, onClone: openCloneDialog, onRebase: openRebaseDialog }}
+        props={{ openSignal: paletteOpenSignal, openQuery: paletteOpenQuery, onClone: openCloneDialog, onRebase: openRebaseDialog }}
         onError={() => { paletteMounted = false; paletteOpenSignal = 0; }}
         onRetry={openCommandPalette}
       />
@@ -2430,7 +2444,10 @@
       />
     {/if}
     {#if patchDrawerMounted}
-      <LazyMount load={loadPatchDrawer} name="Patches" props={{ isOpen: isPatchDrawerOpen, initialTab: patchDrawerTab, initialCommitId: patchDrawerCommitId, onClose: () => (isPatchDrawerOpen = false) }} />
+      <LazyMount load={loadPatchDrawer} name="Patches" props={{ isOpen: isPatchDrawerOpen, initialTab: patchDrawerTab, initialCommitId: patchDrawerCommitId, initialSource: patchDrawerSource, initialApplyMode: patchDrawerApplyMode, onClose: () => (isPatchDrawerOpen = false) }} />
+    {/if}
+    {#if replayModalMounted}
+      <LazyMount load={loadReplayCommitModal} name="The replay options dialog" props={{}} />
     {/if}
     <LeaderHud />
     <Tooltip />

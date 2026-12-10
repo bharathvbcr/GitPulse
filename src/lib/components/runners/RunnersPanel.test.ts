@@ -95,6 +95,7 @@ describe("RunnersPanel", () => {
     expect(source).toContain("removeRunner");
     expect(source).toContain("startRunnerSession");
     expect(source).toContain("reconnectRunnerSession");
+    expect(source).toContain("openRunnerTerminalTab");
     expect(source).toContain("stopRunnerSession");
     expect(source).toContain("bringBackRunnerSession");
     expect(source).toContain("cleanupRunnerSession");
@@ -273,5 +274,14 @@ describe("RunnersPanel", () => {
     // @cert-authority lines travel only as hostCaLine, never as hostPublicKey.
     expect(source).toContain("@cert-authority");
     expect(source).toContain("prepared.hostCaLine");
+  });
+
+  it("surfaces approval status in the launch form and refreshes approvals on approval refusal", () => {
+    expect(source).toContain("runnerApprovalState");
+    expect(source).toContain('data-testid="runner-start-approval-status"');
+    expect(source).toContain("Approved hosts &amp; Mac sign-in");
+    expect(source).toContain("isApprovalRefusalError");
+    const startFn = source.slice(source.indexOf("async function handleStartSession"), source.indexOf("async function handleReconnect"));
+    expect(startFn).toContain("refreshApprovals()");
   });
 });

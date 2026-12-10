@@ -386,6 +386,120 @@ fn check_user_files(
     Ok(UserRecord::Clear)
 }
 
+/// Queries the user's `userknownhostsfile` entries via `ssh-keygen -F` for
+/// `host:port` and returns normalized `known_hosts` lines suitable for writing
+/// to Waylode's pinned `known_hosts` file.
+///
+/// Fails closed with [`Code::HostKeyUnknown`] (or [`Code::SshUnavailable`] if
+/// `ssh-keygen` is missing) when no valid host key can be matched to pin.
+pub fn lookup_user_known_hosts(
+    env: &SshEnv,
+    config_stdout: &[u8],
+    host: &str,
+    port: &str,
+) -> Result<String, RunnerRefusal> {
+    if !argument_safe(host) || !argument_safe(port) || port.parse::<u16>().is_err() {
+        return Err(RunnerRefusal::new(
+            Code::HostKeyUnknown,
+            "The address ssh resolved for this host has characters Waylode will not pass to ssh-keygen.",
+        ));
+    }
+    let files = user_known_hosts_files(env, config_stdout);
+    if files.is_empty() {
+        return Err(RunnerRefusal::new(
+            Code::HostKeyUnknown,
+            format!(
+                "No readable user known_hosts file was found for {host}:{port}, so Waylode could \
+                 not pin its host key. Supply the host public key explicitly or ensure the host is \
+                 in ~/.ssh/known_hosts."
+            ),
+        ));
+    }
+    let keygen = sibling(env, "ssh-keygen");
+    if !keygen.is_file() {
+        return Err(RunnerRefusal::new(
+            Code::SshUnavailable,
+            "ssh-keygen is not available next to ssh, so the host key in your known_hosts could not be pinned.",
+        ));
+    }
+    let mut tool_env = env.clone();
+    tool_env.ssh = keygen;
+    let entry = host_entry(host, port);
+    let mut pinned: Vec<String> = Vec::new();
+    for file in files {
+        let argv = vec![
+            "-F".to_string(),
+            entry.clone(),
+            "-f".to_string(),
+            file.to_string_lossy().into_owned(),
+        ];
+        let out = run(&tool_env, &argv, None, TOOL_TIMEOUT, MAX_SCAN_OUTPUT).map_err(|_| {
+            RunnerRefusal::new(
+                Code::HostKeyUnknown,
+                format!(
+                    "Could not read host keys for {host}:{port} from your known_hosts file with \
+                     ssh-keygen -F."
+                ),
+            )
+        })?;
+        // 0 found, 1 not found; anything else is a lookup that did not work.
+        if !matches!(out.status, 0 | 1) {
+            return Err(RunnerRefusal::new(
+                Code::HostKeyUnknown,
+                format!(
+                    "Could not read host keys for {host}:{port} from your known_hosts file with \
+                     ssh-keygen -F."
+                ),
+            ));
+        }
+        if out.status == 1 {
+            continue;
+        }
+        let text = String::from_utf8_lossy(&out.stdout);
+        for raw_line in text.lines() {
+            let line = raw_line.trim();
+            if line.is_empty() || line.starts_with('#') {
+                continue;
+            }
+            let parts: Vec<&str> = line.split_whitespace().collect();
+            let normalized = match parts.first().copied() {
+                Some("@revoked") => continue,
+                Some("@cert-authority") => {
+                    let [_, pattern, key_type, key_b64, ..] = parts[..] else {
+                        continue;
+                    };
+                    if pattern.is_empty() || key_type.is_empty() || fingerprint(key_b64).is_err() {
+                        continue;
+                    }
+                    format!("@cert-authority {pattern} {key_type} {key_b64}\n")
+                }
+                _ => {
+                    let [_, key_type, key_b64, ..] = parts[..] else {
+                        continue;
+                    };
+                    if key_type.is_empty() || fingerprint(key_b64).is_err() {
+                        continue;
+                    }
+                    host_key_line(host, port, key_type, key_b64)
+                }
+            };
+            if !pinned.contains(&normalized) {
+                pinned.push(normalized);
+            }
+        }
+    }
+    if pinned.is_empty() {
+        return Err(RunnerRefusal::new(
+            Code::HostKeyUnknown,
+            format!(
+                "No matching host key for {host}:{port} was found in your known_hosts files, so \
+                 Waylode could not pin it. Supply the host public key explicitly and try again."
+            ),
+        ));
+    }
+    Ok(pinned.concat())
+}
+
 /// Fetches the host key, checks it against every key already on record for the
 /// host, shows its fingerprint, and returns it only if the person says yes.
 ///
@@ -952,5 +1066,55 @@ mod pinned_fingerprint_tests {
         assert!(pinned_fingerprints(Path::new("/nonexistent/known_hosts")).is_err());
         let big = "# x\n".repeat(20_000);
         assert!(pins(&big).is_err(), "past the bound");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn lookup_user_known_hosts_extracts_plain_and_hashed_keys_and_rejects_missing() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let ssh_keygen = Path::new("/usr/bin/ssh-keygen");
+        if !ssh_keygen.is_file() {
+            return;
+        }
+        let fake_ssh = dir.path().join("ssh");
+        std::fs::write(&fake_ssh, "#!/bin/sh\nexit 0\n").unwrap();
+        std::os::unix::fs::symlink(ssh_keygen, dir.path().join("ssh-keygen")).unwrap();
+
+        let kh = dir.path().join("known_hosts");
+        let k1 = key(7);
+        let k2 = key(8);
+        std::fs::write(
+            &kh,
+            format!(
+                "dev.example.com ssh-ed25519 {k1}\n@revoked dev.example.com ssh-ed25519 {k2}\n"
+            ),
+        )
+        .unwrap();
+
+        let env = SshEnv {
+            ssh: fake_ssh,
+            config_file: None,
+            known_hosts_file: None,
+            control_dir: None,
+        };
+        let cfg = format!("userknownhostsfile {}\n", kh.display());
+        let pinned = lookup_user_known_hosts(&env, cfg.as_bytes(), "dev.example.com", "22")
+            .expect("plain known_hosts entry matched");
+        assert_eq!(pinned, format!("dev.example.com ssh-ed25519 {k1}\n"));
+
+        // Hash the known_hosts file with real ssh-keygen -H and verify lookup still succeeds.
+        let status = std::process::Command::new(ssh_keygen)
+            .args(["-H", "-f", kh.to_str().unwrap()])
+            .status()
+            .unwrap();
+        assert!(status.success());
+        let pinned_hashed = lookup_user_known_hosts(&env, cfg.as_bytes(), "dev.example.com", "22")
+            .expect("hashed known_hosts entry matched");
+        assert_eq!(pinned_hashed, format!("dev.example.com ssh-ed25519 {k1}\n"));
+
+        // Missing host fails closed with HostKeyUnknown.
+        let missing = lookup_user_known_hosts(&env, cfg.as_bytes(), "other.example.com", "22")
+            .expect_err("missing host must fail");
+        assert_eq!(missing.code, Code::HostKeyUnknown);
     }
 }

@@ -69,12 +69,9 @@ describe("FileTreePanel source contracts", () => {
     expect(source).toContain('typedError?.code === "already_exists"');
   });
 
-  it("discards against the repository it asked about, and keeps every index outcome", () => {
+  it("discards through the shared confirmAndDiscardFile helper, and keeps every index outcome", () => {
     const discard = functionBody(source, "discardFile");
-    expect(discard.indexOf("repoStore.captureTarget()")).toBeGreaterThan(-1);
-    expect(discard.indexOf("repoStore.captureTarget()")).toBeLessThan(discard.indexOf("await askConfirm("));
-    expect(discard).toContain("repoStore.discardChanges(path, target)");
-    expect(discard).toContain("reportFailure(");
+    expect(discard).toContain("return await confirmAndDiscardFile(path);");
     expect(functionBody(source, "stageFile")).toContain("return await repoStore.stageFile(path);");
     expect(functionBody(source, "unstageFile")).toContain("return await repoStore.unstageFile(path);");
   });

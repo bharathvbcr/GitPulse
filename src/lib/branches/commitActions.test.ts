@@ -8,9 +8,14 @@ import type { ResetPreview } from "./types";
  */
 
 const state = { currentPath: "/r/a" as string | null };
+const graphState = {
+  rows: [] as Array<{ id: string; summary: string }>,
+};
 const order: string[] = [];
 const createBranch = vi.fn(async (..._args: unknown[]) => ({ ok: true, surfaced: false }));
 const resetTo = vi.fn(async (..._args: unknown[]) => ({ ok: true, surfaced: false }));
+const cherryPick = vi.fn(async (..._args: unknown[]) => ({ ok: true, surfaced: false }));
+const revertCommits = vi.fn(async (..._args: unknown[]) => ({ ok: true, surfaced: false }));
 const captureTarget = vi.fn(() => {
   order.push("capture");
   return { tabId: "tab-a", path: "/r/a" };
@@ -18,6 +23,10 @@ const captureTarget = vi.fn(() => {
 let textAnswer: string | null = "recovered/work";
 let confirmAnswer = true;
 let selectAnswer: string | null = "keep";
+let replayAnswer: { mainline: number; noCommit: boolean } | null = {
+  mainline: 1,
+  noCommit: false,
+};
 const askText = vi.fn(async (_opts: unknown) => {
   order.push("askText");
   return textAnswer;
@@ -29,6 +38,10 @@ const askConfirm = vi.fn(async (_opts: unknown) => {
 const askSelect = vi.fn(async (_opts: unknown) => {
   order.push("askSelect");
   return selectAnswer;
+});
+const askReplayOptions = vi.fn(async (_opts: unknown) => {
+  order.push("askReplayOptions");
+  return replayAnswer;
 });
 let preview: ResetPreview;
 let previewError: Error | null = null;
@@ -48,12 +61,23 @@ vi.mock("../stores/repoStore", () => ({
     captureTarget: () => captureTarget(),
     createBranch: (...args: unknown[]) => createBranch(...args),
     resetTo: (...args: unknown[]) => resetTo(...args),
+    cherryPick: (...args: unknown[]) => cherryPick(...args),
+    revertCommits: (...args: unknown[]) => revertCommits(...args),
+  },
+}));
+vi.mock("../stores/graphStore", () => ({
+  graphStore: {
+    subscribe: (run: (value: typeof graphState) => void) => {
+      run(graphState);
+      return () => {};
+    },
   },
 }));
 vi.mock("../stores/modalStore", () => ({
   askText: (opts: unknown) => askText(opts),
   askConfirm: (opts: unknown) => askConfirm(opts),
   askSelect: (opts: unknown) => askSelect(opts),
+  askReplayOptions: (opts: unknown) => askReplayOptions(opts),
 }));
 vi.mock("../ipc/invoke", () => ({ invoke: (cmd: string, args: unknown) => invoke(cmd, args) }));
 vi.mock("../stores/toastStore", () => ({
@@ -63,18 +87,25 @@ vi.mock("../stores/toastStore", () => ({
   },
 }));
 
-const { createBranchAt, resetToCommit } = await import("./commitActions");
+const { cherryPickCommit, createBranchAt, resetToCommit, revertCommit } = await import(
+  "./commitActions"
+);
 
 const OID = "a".repeat(40);
 const TARGET = "b".repeat(40);
+const PARENT_1 = "1".repeat(40);
+const PARENT_2 = "2".repeat(40);
+const PARENT_3 = "3".repeat(40);
 
 beforeEach(() => {
   state.currentPath = "/r/a";
+  graphState.rows = [];
   order.length = 0;
   toasts.length = 0;
   textAnswer = "recovered/work";
   confirmAnswer = true;
   selectAnswer = "keep";
+  replayAnswer = { mainline: 1, noCommit: false };
   previewError = null;
   preview = {
     head: "c".repeat(40),
@@ -85,7 +116,20 @@ beforeEach(() => {
     unreachable_total: 1,
     gaining_total: 0,
   } as unknown as ResetPreview;
-  for (const fn of [createBranch, resetTo, askText, askConfirm, askSelect, invoke, captureTarget]) fn.mockClear();
+  for (const fn of [
+    createBranch,
+    resetTo,
+    cherryPick,
+    revertCommits,
+    askText,
+    askConfirm,
+    askSelect,
+    askReplayOptions,
+    invoke,
+    captureTarget,
+  ]) {
+    fn.mockClear();
+  }
 });
 
 describe("createBranchAt", () => {
@@ -213,5 +257,69 @@ describe("resetToCommit", () => {
     selectAnswer = "keep";
     await resetToCommit(OID, "HEAD@{2}");
     expect(get(historySelectionLabel)).toBeNull();
+  });
+});
+
+describe("cherryPickCommit and revertCommit", () => {
+  it("executes non-merge commits immediately without opening the mainline dialog", async () => {
+    expect(await cherryPickCommit(OID, { parentIds: [PARENT_1] })).toBe(true);
+    expect(askReplayOptions).not.toHaveBeenCalled();
+    expect(cherryPick).toHaveBeenCalledWith([OID], false, undefined, {
+      tabId: "tab-a",
+      path: "/r/a",
+    });
+
+    expect(await revertCommit(OID, { parentIds: [PARENT_1], noCommit: true })).toBe(true);
+    expect(askReplayOptions).not.toHaveBeenCalled();
+    expect(revertCommits).toHaveBeenCalledWith([OID], true, undefined, {
+      tabId: "tab-a",
+      path: "/r/a",
+    });
+  });
+
+  it("captures the target before prompting on merge commits and forwards mainline + noCommit", async () => {
+    graphState.rows = [
+      { id: PARENT_1, summary: "Mainline tip" },
+      // PARENT_2 intentionally absent from graph rows to verify fallback without summary.
+      { id: PARENT_3, summary: "Third octopus parent" },
+    ];
+    replayAnswer = { mainline: 2, noCommit: true };
+
+    expect(
+      await cherryPickCommit(OID, {
+        parentIds: [PARENT_1, PARENT_2, PARENT_3],
+        summary: "Octopus merge",
+        noCommit: false,
+      }),
+    ).toBe(true);
+
+    expect(order).toEqual(["capture", "askReplayOptions"]);
+    expect(askReplayOptions).toHaveBeenCalledWith({
+      action: "cherry-pick",
+      commitId: OID,
+      summary: "Octopus merge",
+      initialNoCommit: false,
+      parents: [
+        { index: 1, id: PARENT_1, summary: "Mainline tip" },
+        { index: 2, id: PARENT_2 },
+        { index: 3, id: PARENT_3, summary: "Third octopus parent" },
+      ],
+    });
+    expect(cherryPick).toHaveBeenCalledWith([OID], true, 2, {
+      tabId: "tab-a",
+      path: "/r/a",
+    });
+  });
+
+  it("does nothing when the merge replay dialog is cancelled", async () => {
+    replayAnswer = null;
+    expect(await revertCommit(OID, { parentIds: [PARENT_1, PARENT_2] })).toBe(false);
+    expect(revertCommits).not.toHaveBeenCalled();
+  });
+
+  it("reports a failure when the replay store call fails", async () => {
+    revertCommits.mockResolvedValueOnce({ ok: false, surfaced: false, error: "conflict" } as never);
+    expect(await revertCommit(OID, { parentIds: [PARENT_1] })).toBe(false);
+    expect(toasts.some((t) => t.startsWith("err:Couldn't revert the commit"))).toBe(true);
   });
 });

@@ -187,6 +187,7 @@ mod tests {
             id: "mavi-1795890000000-3".into(),
             backend: Default::default(),
             launcher_id: None,
+            command_gated: true,
             target: MaviTarget::Local {
                 root: "/Users/x/Code/GitPulse/.claude/worktrees/docs".into(),
             },

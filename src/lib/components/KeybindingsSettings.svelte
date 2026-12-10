@@ -18,6 +18,7 @@
     keymapStore,
     type KeymapPresetId,
   } from "../stores/keymapStore";
+  import { validateKeymapRebind } from "../keyboard/keymapEditing";
   import {
     exportWaylodeConfig,
     importWaylodeConfig,
@@ -37,6 +38,7 @@
   type EditableScope = "global" | "diff" | "terminal" | "tasks" | "leader";
   let activeScope = $state<EditableScope>("global");
   let recordingAction = $state<string | null>(null);
+  let recordError = $state<string | null>(null);
 
   let exportCopied = $state(false);
   let importJsonText = $state("");
@@ -56,7 +58,7 @@
     { value: "leader", label: "Leader" },
   ];
 
-  const conflicts = $derived(keymapStore.conflicts(isMacOS()));
+  const conflicts = $derived(keymapStore.conflicts($hostPlatform.os === "macos"));
 
   const scopedActions = $derived.by(() => {
     const scopeMap = $keymapStore.keys[activeScope] ?? {};
@@ -84,17 +86,31 @@
     event.stopPropagation();
     if (event.key === "Escape" && !event.metaKey && !event.ctrlKey && !event.altKey && !event.shiftKey) {
       recordingAction = null;
+      recordError = null;
       return;
     }
+    const os = $hostPlatform.os;
     if (scope === "leader") {
       if (event.key.length === 1 && !event.metaKey && !event.ctrlKey && !event.altKey) {
+        const verdict = validateKeymapRebind(actionId, event.key, "leader", $keymapStore.keys, os);
+        if (!verdict.ok) {
+          recordError = `${event.key} was not applied: ${verdict.reason}.`;
+          return;
+        }
+        recordError = null;
         keymapStore.rebindAction("leader", actionId, event.key);
         recordingAction = null;
       }
       return;
     }
-    const chord = eventToConfigChord(event, isMacOS());
+    const chord = eventToConfigChord(event, os === "macos");
     if (!chord) return;
+    const verdict = validateKeymapRebind(actionId, chord, scope, $keymapStore.keys, os);
+    if (!verdict.ok) {
+      recordError = `${chord} was not applied: ${verdict.reason}.`;
+      return;
+    }
+    recordError = null;
     keymapStore.rebindAction(scope, actionId, chord);
     recordingAction = null;
   }
@@ -130,7 +146,14 @@
       if (summary.appliedRecipesCount > 0) {
         parts.push(`${summary.appliedRecipesCount} terminal recipe(s)`);
       }
-      importStatus = parts.length > 0 ? `Imported ${parts.join(", ")}.` : "Config imported (no recognized sections).";
+      const rejectedNote =
+        summary.rejectedKeybindings && summary.rejectedKeybindings.length > 0
+          ? ` Skipped ${summary.rejectedKeybindings.length} unsafe/conflicting keybinding(s).`
+          : "";
+      importStatus =
+        parts.length > 0
+          ? `Imported ${parts.join(", ")}.${rejectedNote}`
+          : "Config imported (no recognized sections).";
     } catch (err) {
       importError = formatError(err);
     }
@@ -188,6 +211,13 @@
         </label>
       </div>
 
+      {#if recordError}
+        <div class="gp-notice" data-tone="warn" role="alert" data-testid="keybindings-record-error">
+          <AlertTriangle size={13} class="shrink-0" />
+          <div class="text-micro">{recordError}</div>
+        </div>
+      {/if}
+
       {#if conflicts.length > 0}
         <div class="gp-notice" data-tone="warn" role="alert" data-testid="keybindings-conflicts">
           <TriangleAlert size={13} class="shrink-0" />
@@ -211,6 +241,7 @@
             onclick={() => {
               activeScope = sc.value;
               recordingAction = null;
+              recordError = null;
             }}
           >
             {sc.label}
@@ -245,7 +276,10 @@
                   class="gp-btn font-mono"
                   data-size="sm"
                   data-testid="keybindings-rebind-{entry.id}"
-                  onclick={() => (recordingAction = entry.id)}
+                  onclick={() => {
+                    recordError = null;
+                    recordingAction = entry.id;
+                  }}
                 >
                   {#if tokens.length > 0}
                     <span class="inline-flex items-center gap-0.5">

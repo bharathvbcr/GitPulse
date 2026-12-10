@@ -4,8 +4,9 @@
     FILE_TREE_COLUMN_RESIZE_KEY,
     type FileTreeColumnResizeContext,
   } from "../../files/fileTreeColumnContext";
-  import { densityStore } from "../../stores/densityStore";
-  import { rowHeight } from "../../ui/density";
+  import { interfaceStore } from "../../stores/interfaceStore";
+  import { resolveRowHeight } from "../../ui/density";
+  import { effectiveCssScale } from "../../ui/uiScale";
   import { currentRepoPath, repoStore, type FileStatus } from "../../stores/repoStore";
   import { currentHeadTip } from "../../stores/headTip";
   import { invoke } from "../../ipc/invoke";
@@ -100,6 +101,7 @@
   import { reportFailure } from "../../stores/mutationOutcome";
   import type { MutationTarget } from "../../repos/storeTypes";
   import { describeDelete, isAtOrUnder, remapPath } from "../../files/fileOps";
+  import { confirmAndDiscardFile } from "../../files/discardFile";
   import { isHtmlFile, requestHtmlViewMode, type HtmlViewMode } from "../../files/htmlPreview";
   import { isSvgFile, requestSvgViewMode, type SvgViewMode } from "../../files/svgPreview";
   import { consumeReveal } from "../../files/revealRequests";
@@ -172,7 +174,9 @@
   const isBrowseFolder = $derived(activeBrowseFolder !== null);
   const effectiveRepoPath = $derived(activeBrowseFolder?.folderPath ?? baseRepoPath);
 
-  let ROW_HEIGHT = $derived(rowHeight("fileTree", $densityStore));
+  let ROW_HEIGHT = $derived(
+    resolveRowHeight("fileTree", $interfaceStore.density, $effectiveCssScale),
+  );
   const OVERSCAN = 12;
   /**
    * Row height tracks the app-wide density switch instead of a private
@@ -1411,16 +1415,7 @@
 
   async function discardFile(path: string) {
     closeContextMenu();
-    // The repository this file belongs to, held across the confirm.
-    const target = repoStore.captureTarget();
-    const confirmed = await askConfirm({
-      title: "Discard changes",
-      message: `Discard all uncommitted changes to ${path}? This cannot be undone.`,
-      confirmLabel: "Discard changes",
-    });
-    if (!confirmed) return;
-    const outcome = await repoStore.discardChanges(path, target);
-    reportFailure(outcome, "Couldn't discard the changes");
+    return await confirmAndDiscardFile(path);
   }
 
   async function openInSystem(filePath: string) {

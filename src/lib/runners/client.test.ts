@@ -8,6 +8,7 @@ vi.mock("../ipc/invoke", () => ({
 import {
   addRunner,
   bringBackRunnerSession,
+  checkRunnerTarget,
   cleanupRunnerSession,
   createProvisionedVm,
   discoverRunnerHosts,
@@ -17,6 +18,7 @@ import {
   getProvisionStatus,
   getRunnerStatus,
   grantRunnerApproval,
+  isApprovalRefusalError,
   isProxyScanRefusal,
   isValidHostCaLineFormat,
   isValidHostPublicKeyFormat,
@@ -28,6 +30,7 @@ import {
   preflightRunnerAlias,
   probeFindings,
   probeNotice,
+  runnerApprovalState,
   tokenSavedLabel,
   truncationNotice,
   type ApprovalList,
@@ -245,7 +248,18 @@ describe("runners/client — all 17 Wave-2 runner & cloud_vms IPCs", () => {
     expect(invokeMock).toHaveBeenLastCalledWith("cmd_runner_remove", { runnerId: "r-1" });
   });
 
-  it("binds OutputChannel on cmd_runner_start & cmd_runner_reconnect and releases on error", async () => {
+  it("checks target readiness with cmd_runner_check_target", async () => {
+    invokeMock.mockResolvedValueOnce("Dev Box");
+    const label = await checkRunnerTarget("r-1", "claude", "ask");
+    expect(label).toBe("Dev Box");
+    expect(invokeMock).toHaveBeenLastCalledWith("cmd_runner_check_target", {
+      runnerId: "r-1",
+      launcher: "claude",
+      permissionMode: "ask",
+    });
+  });
+
+  it("releases temporary OutputChannel on cmd_runner_start & cmd_runner_reconnect (both success and error) and forwards attemptId", async () => {
     const channel = { id: "chan" };
     const bind = vi.fn();
     const release = vi.fn();
@@ -262,6 +276,7 @@ describe("runners/client — all 17 Wave-2 runner & cloud_vms IPCs", () => {
       permissionMode: "ask",
       acknowledged: false,
       prompt: " fix tests ",
+      attemptId: " run-42 ",
       rows: 40,
       cols: 120,
       bus,
@@ -275,12 +290,13 @@ describe("runners/client — all 17 Wave-2 runner & cloud_vms IPCs", () => {
       acknowledged: false,
       prompt: "fix tests",
       signinAccount: null,
+      attemptId: "run-42",
       rows: 40,
       cols: 120,
       onOutput: channel,
     });
-    expect(bind).toHaveBeenCalledWith("term-9");
-    expect(release).not.toHaveBeenCalled();
+    expect(bind).not.toHaveBeenCalled();
+    expect(release).toHaveBeenCalledTimes(1);
 
     invokeMock.mockRejectedValueOnce(new Error("ssh failed"));
     await expect(
@@ -292,7 +308,8 @@ describe("runners/client — all 17 Wave-2 runner & cloud_vms IPCs", () => {
       cols: 100,
       onOutput: channel,
     });
-    expect(release).toHaveBeenCalledTimes(1);
+    expect(bind).not.toHaveBeenCalled();
+    expect(release).toHaveBeenCalledTimes(2);
   });
 
   it("invokes session lifecycle and Cloud VM provisioning commands with exact payloads", async () => {
@@ -445,6 +462,46 @@ describe("runners/client — all 17 Wave-2 runner & cloud_vms IPCs", () => {
     expect(startSigninChoices(list([], approval("vm", true)), "vm", "claude")).toEqual([]);
     expect(startSigninChoices(list(null, approval("vm", true)), "vm", "claude")).toEqual([]);
     expect(startSigninChoices(null, "vm", "claude")).toEqual([]);
+  });
+
+  it("runnerApprovalState distinguishes approved, unverified, unapproved, pending, and unavailable", () => {
+    const approval = (runner_id: string, status: "valid" | "unverified"): ApprovalView => ({
+      id: `a-${runner_id}-${status}`,
+      runner_id,
+      runner_label: runner_id,
+      tier: "host",
+      remote_path: "/",
+      granted_at: "",
+      last_used_at: "",
+      expires_at: "",
+      status,
+      use_mac_signin: false,
+      mac_signin_label: null,
+      mac_signin_account: null,
+    });
+    const list = (...approvals: ApprovalView[]): ApprovalList => ({
+      approvals,
+      ended: [],
+      refused: 0,
+      truncated: false,
+      mac_signin_token_saved: false,
+      signin_accounts: [],
+    });
+
+    expect(runnerApprovalState(null, true, "")).toBeNull();
+    expect(runnerApprovalState(null, true, "r1")).toBe("pending");
+    expect(runnerApprovalState(null, false, "r1")).toBe("unavailable");
+    expect(runnerApprovalState(list(), false, "r1")).toBe("unapproved");
+    expect(runnerApprovalState(list(approval("r2", "valid")), false, "r1")).toBe("unapproved");
+    expect(runnerApprovalState(list(approval("r1", "unverified")), false, "r1")).toBe("unverified");
+    expect(runnerApprovalState(list(approval("r1", "unverified"), approval("r1", "valid")), false, "r1")).toBe("approved");
+  });
+
+  it("isApprovalRefusalError matches backend approval refusal codes only", () => {
+    expect(isApprovalRefusalError("[approval_required] Cannot launch without approval.")).toBe(true);
+    expect(isApprovalRefusalError("[approval_reask] Folder changed.")).toBe(true);
+    expect(isApprovalRefusalError("[host_key_changed] Host key changed.")).toBe(true);
+    expect(isApprovalRefusalError("[runner_unreachable] Connection refused.")).toBe(false);
   });
 });
 

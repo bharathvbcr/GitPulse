@@ -297,6 +297,159 @@ describe("tree-sitter and syntect backend highlight owner", () => {
     expect(lines[1].some((t) => t.type === "number")).toBe(true);
   });
 
+  it("handles empty documents and consecutive empty lines", () => {
+    expect(lineTokensFromSpans("", [])).toEqual([[]]);
+    expect(lineTokensFromSpans("", [{ start: 0, end: 5, kind: "comment" }])).toEqual([[]]);
+    expect(lineTokensFromSpans("", [{ start: -2, end: 5, kind: "comment" }])).toEqual([[]]);
+
+    // Multi-line comment spanning across two consecutive empty lines:
+    // "/*\n\n\n*/" -> offsets: 0..2 "/*", 2 '\n', 3 '\n', 4 '\n', 5..7 "*/"
+    const code = "/*\n\n\n*/";
+    const lines = lineTokensFromSpans(code, [{ start: 0, end: code.length, kind: "comment" }]);
+    expect(lines).toEqual([
+      [{ text: "/*", type: "comment" }],
+      [],
+      [],
+      [{ text: "*/", type: "comment" }],
+    ]);
+  });
+
+  it("handles spans starting on newline characters", () => {
+    // "abc\ndef\nghi" -> lineEnds = [3, 7, 11]
+    const code = "abc\ndef\nghi";
+    const lines = lineTokensFromSpans(code, [
+      // Starts on the '\n' after "abc" (offset 3), covers '\n' + "de"
+      { start: 3, end: 6, kind: "string" },
+      // Covers only the '\n' after "def" (offset 7..8)
+      { start: 7, end: 8, kind: "comment" },
+      // Starts on the '\n' after "def" (offset 7), covers '\n' + "gh"
+      { start: 7, end: 10, kind: "keyword" },
+    ]);
+    expect(lines).toEqual([
+      [{ text: "abc", type: "text" }],
+      [
+        { text: "de", type: "string" },
+        { text: "f", type: "text" },
+      ],
+      [
+        { text: "gh", type: "keyword" },
+        { text: "i", type: "text" },
+      ],
+    ]);
+  });
+
+  it("handles spans at or past EOF, zero-length, inverted, negative, and NaN spans", () => {
+    // "ab\ncd" -> lineEnds = [2, 5]
+    const code = "ab\ncd";
+    const lines = lineTokensFromSpans(code, [
+      { start: 5, end: 10, kind: "comment" }, // at EOF (advances cursor to lines.length)
+      { start: 20, end: 30, kind: "comment" }, // past EOF
+      { start: 1, end: 1, kind: "keyword" }, // zero-length
+      { start: 4, end: 2, kind: "keyword" }, // inverted
+      { start: Number.NaN, end: 2, kind: "keyword" }, // NaN start
+      { start: 0, end: Number.NaN, kind: "keyword" }, // NaN end
+      { start: -3, end: 1, kind: "keyword" }, // negative start after EOF triggers binary search
+      { start: 3, end: 5, kind: "number" }, // valid span on second line
+    ]);
+    expect(lines).toEqual([
+      [
+        { text: "a", type: "keyword" },
+        { text: "b", type: "text" },
+      ],
+      [{ text: "cd", type: "number" }],
+    ]);
+  });
+
+  it("handles unsorted and overlapping multi-line spans identically", () => {
+    // "fn a()\nlet x = 1\nreturn x" -> lineEnds = [6, 16, 25]
+    const code = "fn a()\nlet x = 1\nreturn x";
+    const spans: TreeSitterSpan[] = [
+      { start: 17, end: 23, kind: "keyword" }, // "return" on line 2
+      { start: 0, end: 2, kind: "keyword" }, // "fn" on line 0 (out of order -> binary search)
+      { start: 7, end: 16, kind: "string" }, // full line 1
+      { start: 7, end: 10, kind: "keyword" }, // overlapping start on line 1
+      { start: 3, end: 16, kind: "comment" }, // multi-line overlapping lines 0..1
+      { start: 15, end: 16, kind: "number" }, // "1" on line 1
+    ];
+    const lines = lineTokensFromSpans(code, spans);
+    expect(lines.map((line) => line.map((t) => t.text).join(""))).toEqual([
+      "fn a()",
+      "let x = 1",
+      "return x",
+    ]);
+    expect(lines[0]).toEqual([
+      { text: "fn", type: "keyword" },
+      { text: " ", type: "text" },
+      { text: "a()", type: "comment" },
+    ]);
+    // On line 1, local spans are sorted by (start, end): [0..3 keyword] wins over [0..9 comment/string]
+    expect(lines[1]).toEqual([
+      { text: "let", type: "keyword" },
+      { text: " x = ", type: "text" },
+      { text: "1", type: "number" },
+    ]);
+    expect(lines[2]).toEqual([
+      { text: "return", type: "keyword" },
+      { text: " x", type: "text" },
+    ]);
+  });
+
+  it("maps 20,000 lines and 160,000 ordered spans accurately in sub-second time", () => {
+    const lineCount = 20_000;
+    const sampleLine = "const value = compute(alpha, beta) + 42;"; // 40 chars
+    const lineParts = new Array<string>(lineCount);
+    const spans: TreeSitterSpan[] = [];
+    const templateSpans: ReadonlyArray<[number, number, string]> = [
+      [0, 5, "keyword"],
+      [6, 11, "variable"],
+      [12, 13, "operator"],
+      [14, 21, "function"],
+      [22, 27, "variable"],
+      [29, 33, "variable"],
+      [35, 36, "operator"],
+      [37, 39, "number"],
+    ];
+
+    let offset = 0;
+    for (let i = 0; i < lineCount; i += 1) {
+      lineParts[i] = sampleLine;
+      for (const [s, e, kind] of templateSpans) {
+        spans.push({ start: offset + s, end: offset + e, kind });
+      }
+      offset += sampleLine.length + (i < lineCount - 1 ? 1 : 0);
+    }
+    const code = lineParts.join("\n");
+
+    const start = performance.now();
+    const result = lineTokensFromSpans(code, spans);
+    const elapsedMs = performance.now() - start;
+
+    expect(result).toHaveLength(lineCount);
+    expect(spans).toHaveLength(160_000);
+    const expectedLineTokens = [
+      { text: "const", type: "keyword" },
+      { text: " ", type: "text" },
+      { text: "value", type: "variable" },
+      { text: " ", type: "text" },
+      { text: "=", type: "operator" },
+      { text: " ", type: "text" },
+      { text: "compute", type: "function" },
+      { text: "(", type: "text" },
+      { text: "alpha", type: "variable" },
+      { text: ", ", type: "text" },
+      { text: "beta", type: "variable" },
+      { text: ") ", type: "text" },
+      { text: "+", type: "operator" },
+      { text: " ", type: "text" },
+      { text: "42", type: "number" },
+      { text: ";", type: "text" },
+    ];
+    expect(result[0]).toEqual(expectedLineTokens);
+    expect(result[10_000]).toEqual(expectedLineTokens);
+    expect(result[lineCount - 1]).toEqual(expectedLineTokens);
+    expect(elapsedMs).toBeLessThan(1_000);
+  });
+
   it("highlightDocument returns null for plaintext and routes syntect languages through cmd_syntax_highlight", async () => {
     vi.mocked(syntaxHighlight).mockClear();
     await expect(highlightDocument("plaintext", "hello")).resolves.toBeNull();
