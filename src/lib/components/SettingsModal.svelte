@@ -132,6 +132,7 @@
   import SessionAlertSettings from "./SessionAlertSettings.svelte";
   import AgentDefaultsSettings from "./AgentDefaultsSettings.svelte";
   import IsolationSettingsSection from "./IsolationSettingsSection.svelte";
+  import TurnCheckpointSettings from "./TurnCheckpointSettings.svelte";
   import LappiSettings from "./LappiSettings.svelte";
   import HostLoadSetting from "./HostLoadSetting.svelte";
   import IdleMemorySetting from "./IdleMemorySetting.svelte";
@@ -1739,6 +1740,14 @@
                 <section class="gp-card p-4 flex flex-col gap-3" hidden={!any(["agent-isolation"])}>
                   <div data-setting="agent-isolation" hidden={!shown("agent-isolation")}>
                     <IsolationSettingsSection
+                      active={isOpen && activeSection === "agents"}
+                      repoPath={$repoStore.currentPath}
+                    />
+                  </div>
+                </section>
+                <section class="gp-card p-4 flex flex-col gap-3" hidden={!any(["turn-checkpoints"])}>
+                  <div data-setting="turn-checkpoints" hidden={!shown("turn-checkpoints")}>
+                    <TurnCheckpointSettings
                       active={isOpen && activeSection === "agents"}
                       repoPath={$repoStore.currentPath}
                     />

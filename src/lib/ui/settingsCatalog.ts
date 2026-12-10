@@ -592,6 +592,12 @@ export const SETTINGS_CATALOG: readonly SettingEntry[] = [
     keywords: "isolation sandbox posture native contained container seatbelt bwrap docker podman orbstack apple microvm devcontainer enterprise floor egress",
   },
   {
+    id: "turn-checkpoints",
+    section: "agents",
+    label: "Turn checkpoints",
+    keywords: "turn checkpoints snapshot restore rollback agent boundary refs gitpulse turns capture repository override policy",
+  },
+  {
     id: "trusted-folders",
     section: "agents",
     label: "Trusted folders",

@@ -315,6 +315,28 @@ pub async fn cmd_undo_op_snapshot(
 }
 
 #[tauri::command(async)]
+pub async fn cmd_preview_turn_checkpoint_restore(
+    repo_path: String,
+    worktree_path: Option<String>,
+    checkpoint_ref: String,
+) -> Result<crate::engine::turn_checkpoint::TurnCheckpointRestorePreview, IpcError> {
+    off_thread(move || {
+        let wt_str = worktree_path
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(&repo_path);
+        crate::engine::turn_checkpoint::preview_turn_checkpoint_restore(
+            std::path::Path::new(&repo_path),
+            std::path::Path::new(wt_str),
+            &checkpoint_ref,
+        )
+        .map_err(CommandError::from)
+    })
+    .await
+}
+
+#[tauri::command(async)]
 pub async fn cmd_restore_turn_checkpoint(
     repo_path: String,
     worktree_path: Option<String>,

@@ -597,6 +597,79 @@ pub async fn cmd_review_gate_save(repo_path: String, enabled: bool) -> Result<()
     .await
 }
 
+/// Reads the host-wide turn-checkpoint default, per-repository overrides, and
+/// the resolved state for `repo_path` when provided.
+#[tauri::command(async)]
+pub async fn cmd_turn_checkpoint_settings(
+    repo_path: Option<String>,
+) -> Result<crate::tool_config::TurnCheckpointSettingsView, IpcError> {
+    off_thread(move || {
+        let current_repo_key = match repo_path
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            Some(path) => crate::harness::review::common_dir(std::path::Path::new(path)).ok(),
+            None => None,
+        };
+        Ok(crate::tool_config::turn_checkpoint_settings_view(
+            current_repo_key,
+        ))
+    })
+    .await
+}
+
+/// Updates either the host-wide turn-checkpoint default (when
+/// `update_host_default` is true, or both `repo_path` and `common_dir` are
+/// absent) or a single repository's override (`enabled: Some(true | false)`
+/// sets the override, `enabled: None` clears it).
+#[tauri::command(async)]
+pub async fn cmd_turn_checkpoint_settings_save(
+    repo_path: Option<String>,
+    common_dir: Option<String>,
+    enabled: Option<bool>,
+    update_host_default: Option<bool>,
+) -> Result<crate::tool_config::TurnCheckpointSettingsView, IpcError> {
+    off_thread(move || {
+        let trimmed_repo = repo_path
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+        let trimmed_common = common_dir
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+
+        let current_repo_key = match trimmed_repo.as_deref() {
+            Some(path) => {
+                if update_host_default.unwrap_or(false) || trimmed_common.is_some() {
+                    crate::harness::review::common_dir(std::path::Path::new(path)).ok()
+                } else {
+                    Some(crate::harness::review::common_dir(std::path::Path::new(
+                        path,
+                    ))?)
+                }
+            }
+            None => None,
+        };
+
+        let target_dir = if update_host_default.unwrap_or(false) {
+            None
+        } else {
+            trimmed_common.as_deref().or(current_repo_key.as_deref())
+        };
+        crate::tool_config::set_turn_checkpoint_override(target_dir, enabled)
+            .map_err(CommandError::from)?;
+
+        Ok(crate::tool_config::turn_checkpoint_settings_view(
+            current_repo_key,
+        ))
+    })
+    .await
+}
+
 /// The features turned off in Settings → Features (`tools.json` `features`).
 #[tauri::command(async)]
 pub async fn cmd_features() -> Result<crate::tool_config::FeaturesView, IpcError> {

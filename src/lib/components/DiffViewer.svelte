@@ -294,6 +294,16 @@
   const loadImageDiffViewer = () => import("./ImageDiffViewer.svelte");
   import type { ImageDiffCanvas } from "./ImageDiffViewer.svelte";
   const loadTurnCheckpointsPanel = () => import("./TurnCheckpointsPanel.svelte");
+  import TurnCheckpointInspectorBar, { type RestoreNotice } from "./TurnCheckpointInspectorBar.svelte";
+  import {
+    diffTurnCheckpoint,
+    previewTurnCheckpointRestore,
+    restoreTurnCheckpoint,
+    type TurnCheckpointDiff,
+    type TurnCheckpointRestorePreview,
+    type TurnCheckpointSummary,
+  } from "../diff/turnCheckpoints";
+  import { describeError } from "../ui/copy/describeFailure";
   import EmptyState from "./EmptyState.svelte";
   import Checkbox from "./Checkbox.svelte";
   import Skeleton from "./Skeleton.svelte";
@@ -653,7 +663,182 @@
 
   $effect(() => () => impactGuard?.cancel());
 
-  let allLines = $derived(parseCache.parse($repoStore.selectedDiff));
+  // --- turn checkpoint inspection mode ------------------------------------
+  let activeTurn = $state<TurnCheckpointSummary | null>(null);
+  let activeTurnPreviousId = $state<string | null>(null);
+  let turnComparePrevious = $state(true);
+  let turnDiffData = $state<TurnCheckpointDiff | null>(null);
+  let turnDiffLoading = $state(false);
+  let turnDiffError = $state<string | null>(null);
+  let turnDiffGuard: AsyncGuard | null = null;
+  let turnRefreshToken = $state(0);
+
+  let restoreReviewOpen = $state(false);
+  let restorePreview = $state<TurnCheckpointRestorePreview | null>(null);
+  let restorePreviewLoading = $state(false);
+  let restorePreviewError = $state<string | null>(null);
+  let restorePreviewGuard: AsyncGuard | null = null;
+  let restoringTurn = $state(false);
+  let restoreTurnError = $state<string | null>(null);
+  let restoreTurnNotice = $state<RestoreNotice | null>(null);
+
+  const inspectingTurn = $derived(activeTurn !== null);
+  const turnHasNoDiffBase = $derived(
+    activeTurn !== null && activeTurnPreviousId === null && activeTurn.parent === null,
+  );
+
+  function closeTurnInspection(): void {
+    turnDiffGuard?.cancel();
+    restorePreviewGuard?.cancel();
+    activeTurn = null;
+    activeTurnPreviousId = null;
+    turnDiffData = null;
+    turnDiffLoading = false;
+    turnDiffError = null;
+    restoreReviewOpen = false;
+    restorePreview = null;
+    restorePreviewLoading = false;
+    restorePreviewError = null;
+    restoreTurnError = null;
+    restoreTurnNotice = null;
+  }
+
+  async function loadTurnDiff(
+    turn: TurnCheckpointSummary,
+    previousId: string | null,
+    comparePrev: boolean,
+  ): Promise<void> {
+    const repo = $repoStore.currentPath;
+    if (!repo) return;
+    const against = comparePrev ? previousId : null;
+    if (against === null && turn.parent === null) {
+      turnDiffGuard?.cancel();
+      turnDiffLoading = false;
+      turnDiffData = null;
+      turnDiffError = null;
+      return;
+    }
+    turnDiffGuard?.cancel();
+    const guard = createAsyncGuard();
+    turnDiffGuard = guard;
+    turnDiffLoading = true;
+    turnDiffError = null;
+    try {
+      const next = await diffTurnCheckpoint(repo, turn.id, against);
+      if (guard.isLive()) turnDiffData = next;
+    } catch (err) {
+      if (guard.isLive()) turnDiffError = describeError(err, "diff");
+    } finally {
+      if (guard.isLive()) turnDiffLoading = false;
+    }
+  }
+
+  function selectTurnCheckpoint(entry: TurnCheckpointSummary, previousId: string | null): void {
+    activeTurn = entry;
+    activeTurnPreviousId = previousId;
+    const comparePrev = previousId !== null;
+    turnComparePrevious = comparePrev;
+    turnDiffData = null;
+    turnDiffError = null;
+    restoreReviewOpen = false;
+    restorePreview = null;
+    restorePreviewError = null;
+    restoreTurnError = null;
+    restoreTurnNotice = null;
+    void loadTurnDiff(entry, previousId, comparePrev);
+  }
+
+  function handleTurnsUpdated(entries: readonly TurnCheckpointSummary[]): void {
+    if (!activeTurn) return;
+    const idx = entries.findIndex((item) => item.id === activeTurn?.id);
+    if (idx === -1) {
+      closeTurnInspection();
+      return;
+    }
+    activeTurn = entries[idx];
+    activeTurnPreviousId = idx + 1 < entries.length ? entries[idx + 1].id : null;
+  }
+
+  function setTurnCompareMode(comparePrev: boolean): void {
+    if (!activeTurn) return;
+    turnComparePrevious = comparePrev;
+    void loadTurnDiff(activeTurn, activeTurnPreviousId, comparePrev);
+  }
+
+  async function loadRestorePreview(): Promise<void> {
+    const repo = $repoStore.currentPath;
+    if (!repo || !activeTurn) return;
+    restorePreviewGuard?.cancel();
+    const guard = createAsyncGuard();
+    restorePreviewGuard = guard;
+    restorePreviewLoading = true;
+    restorePreviewError = null;
+    restoreTurnError = null;
+    try {
+      const next = await previewTurnCheckpointRestore(repo, activeTurn.ref_name);
+      if (guard.isLive()) restorePreview = next;
+    } catch (err) {
+      if (guard.isLive()) restorePreviewError = describeError(err, "diff");
+    } finally {
+      if (guard.isLive()) restorePreviewLoading = false;
+    }
+  }
+
+  function openRestoreReview(): void {
+    if (!activeTurn) return;
+    restoreReviewOpen = true;
+    restoreTurnError = null;
+    void loadRestorePreview();
+  }
+
+  function cancelRestoreReview(): void {
+    restorePreviewGuard?.cancel();
+    restoreReviewOpen = false;
+    restorePreviewLoading = false;
+    restorePreviewError = null;
+    restoreTurnError = null;
+  }
+
+  async function confirmTurnRestore(): Promise<void> {
+    const repo = $repoStore.currentPath;
+    if (!repo || !activeTurn || !restorePreview || !restorePreview.can_restore || restoringTurn) {
+      return;
+    }
+    restoringTurn = true;
+    restoreTurnError = null;
+    try {
+      const result = await restoreTurnCheckpoint(repo, activeTurn.ref_name, {
+        force: restorePreview.dirty,
+      });
+      restoreReviewOpen = false;
+      restorePreview = null;
+      restoreTurnNotice = {
+        opSnapshotSeq: result.op_snapshot_seq,
+        checkpointRef: result.checkpoint_ref,
+        commit: result.commit,
+        forced: result.forced,
+      };
+      turnRefreshToken += 1;
+      await repoStore.refresh(repo);
+      toastStore.success(`Restored checkpoint · undo snapshot #${result.op_snapshot_seq} saved`);
+    } catch (err) {
+      restoreTurnError = describeError(err, "diff");
+    } finally {
+      restoringTurn = false;
+    }
+  }
+
+  $effect(() => {
+    void $repoStore.currentPath;
+    untrack(() => closeTurnInspection());
+    return () => {
+      turnDiffGuard?.cancel();
+      restorePreviewGuard?.cancel();
+    };
+  });
+
+  let rawDiffSource = $derived(inspectingTurn ? (turnDiffData?.patch ?? "") : $repoStore.selectedDiff);
+  let allLines = $derived(parseCache.parse(rawDiffSource));
   // Two independent cuts, one meaning. The backend caps what it reads at its
   // payload budget; this view caps what it renders. Either one makes the rows
   // on screen a prefix, and every consequence — the notice, the staging
@@ -1098,7 +1283,8 @@
   // --- selection and staging ----------------------------------------------
 
   let isWorkingTreeFile = $derived(
-    $repoStore.selectedCommitId === null &&
+    !inspectingTurn &&
+      $repoStore.selectedCommitId === null &&
       $repoStore.statuses.some((s) => s.path === $repoStore.selectedFilePath)
   );
   let isStaged = $derived($repoStore.selectedIsStaged);
@@ -1721,6 +1907,12 @@
       closeSearch();
       return;
     }
+    if (event.key === "Escape" && activeTurn && !typing && (nothingFocused || inPane)) {
+      event.preventDefault();
+      if (restoreReviewOpen) cancelRestoreReview();
+      else closeTurnInspection();
+      return;
+    }
     // Enter steps only from the diff body itself: on a focused button it is
     // that button's activation (Stage Hunk, Close find), and it is the find
     // box's own business inside the box (FindField owns Enter and Escape).
@@ -1949,12 +2141,14 @@
    * the next question after "which change" is "which file".
    */
   function pickHistoryCommit(commitId: string): void {
+    closeTurnInspection();
     railTab = "files";
     void pickCommitId(commitId);
   }
 
   /** Two commits picked in the History tab: their direct change, `base..target`. */
   function compareCommits(base: string, target: string): void {
+    closeTurnInspection();
     railTab = "files";
     void repoStore.selectCompareDiff(base, target);
   }
@@ -1967,6 +2161,7 @@
 
   /** Reuse the same working-tree preview as the workspace's change counts. */
   function pickWorkingTree(): void {
+    closeTurnInspection();
     railOpen = true;
     railTab = "files";
     void repoStore.previewUncommitted();
@@ -1974,6 +2169,7 @@
 
   /** Opens a rail entry through whichever command its source requires. */
   function openRailEntry(entry: RailEntry): void {
+    closeTurnInspection();
     const commitId = $repoStore.selectedCommitId;
     if (rail.source === "compare" && commitId && compareBase) {
       void repoStore.selectCompareFileDiff(compareBase, commitId, entry.path);
@@ -2088,7 +2284,7 @@
   }
 
   async function copyPatch(): Promise<void> {
-    const text = $repoStore.selectedDiff;
+    const text = rawDiffSource;
     if (!text) return;
     if (!(await copyText(text))) {
       toastStore.error("Couldn't copy the patch to the clipboard");
@@ -2219,7 +2415,7 @@
       $repoStore.selectedIgnoreWhitespace,
     ].join("\u0000"),
   );
-  const selectedDiffText = $derived($repoStore.selectedDiff);
+  const selectedDiffText = $derived(rawDiffSource);
 
   $effect(() => {
     void viewSelectionKey;
@@ -2349,14 +2545,18 @@
     if (imageRequest) void loadImageBlobs(imageRequest);
   }
 
-  const pending = $derived($repoStore.selectedDiffPending);
+  const pending = $derived(inspectingTurn ? turnDiffLoading : $repoStore.selectedDiffPending);
   /** Why the selected diff could not be read; per selection, not the repository's `error`. */
-  const diffError = $derived($repoStore.selectedDiffError);
+  const diffError = $derived(inspectingTurn ? turnDiffError : $repoStore.selectedDiffError);
   const diffFailure = $derived(diffError ? describeFailure({ verb: "read", object: "this diff" }, diffError) : null);
   const showEmpty = $derived(!pending && !diffError && lines.length === 0);
 
   /** Asks again for the selection whose read failed, through the same store call that failed. */
   function retryDiff(): void {
+    if (activeTurn) {
+      void loadTurnDiff(activeTurn, activeTurnPreviousId, turnComparePrevious);
+      return;
+    }
     const {
       selectedCommitId: commitId,
       selectedCompareBase: base,
@@ -2636,7 +2836,7 @@
           class="gp-btn text-textMuted"
           data-size="sm"
           onclick={copyPatch}
-          disabled={!$repoStore.selectedDiff}
+          disabled={!rawDiffSource}
           title={cutByBackend
             ? `Copy the first part of this patch — this diff ${backendCutReason}`
             : "Copy the whole patch as unified diff text"}
@@ -2904,13 +3104,41 @@
           <LazyMount
             load={loadTurnCheckpointsPanel}
             name="Agent turn checkpoints"
-            props={{ repoPath: $repoStore.currentPath }}
+            props={{
+              repoPath: $repoStore.currentPath,
+              selectedTurnId: activeTurn?.id ?? null,
+              refreshToken: turnRefreshToken,
+              onSelectTurn: selectTurnCheckpoint,
+              onTurnsUpdated: handleTurnsUpdated,
+            }}
           />
         {/snippet}
       </DiffFileRail>
     {/if}
 
     <div class="flex min-w-0 flex-1 flex-col">
+      {#if activeTurn}
+        <TurnCheckpointInspectorBar
+          turn={activeTurn}
+          hasPreviousTurn={activeTurnPreviousId !== null}
+          comparePrevious={turnComparePrevious}
+          diffData={turnDiffData}
+          reviewOpen={restoreReviewOpen}
+          preview={restorePreview}
+          previewLoading={restorePreviewLoading}
+          previewError={restorePreviewError}
+          restoring={restoringTurn}
+          restoreError={restoreTurnError}
+          restoreNotice={restoreTurnNotice}
+          onCompareModeChange={setTurnCompareMode}
+          onOpenRestoreReview={openRestoreReview}
+          onCancelRestoreReview={cancelRestoreReview}
+          onRetryPreview={() => void loadRestorePreview()}
+          onConfirmRestore={() => void confirmTurnRestore()}
+          onDismissNotice={() => (restoreTurnNotice = null)}
+          onClose={closeTurnInspection}
+        />
+      {/if}
       <!-- Where you are, when the file's own header has scrolled away. -->
       {#if currentSection && !showingImage && !showEmpty && !pending && !diffError && (outline.files.length > 1 || currentHunk)}
         <div
@@ -3000,7 +3228,17 @@
           />
         {:else if showEmpty}
           <div class="flex flex-1 items-center justify-center">
-            <EmptyState icon={FileCode} title={emptyCopy.title} hint={emptyCopy.hint} action={emptyAction} />
+            {#if activeTurn}
+              <EmptyState
+                icon={FileCode}
+                title={turnHasNoDiffBase ? "Initial turn checkpoint" : "No textual diff recorded for this turn"}
+                hint={turnHasNoDiffBase
+                  ? "This initial checkpoint has no parent commit or earlier turn to diff against, but you can still restore to it."
+                  : "Switch between Previous turn and Since HEAD, or select another checkpoint from the Turns rail."}
+              />
+            {:else}
+              <EmptyState icon={FileCode} title={emptyCopy.title} hint={emptyCopy.hint} action={emptyAction} />
+            {/if}
           </div>
         {:else if viewMode === "unified"}
           <VirtualList

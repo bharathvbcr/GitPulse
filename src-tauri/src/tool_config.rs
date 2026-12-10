@@ -1382,24 +1382,56 @@ where
 }
 
 /// Whether the hooks ask the app for a turn checkpoint at each agent turn
-/// boundary (`turn_checkpoints.enabled` in `tools.json`, under the platform
-/// config directory, or the file `GITPULSE_TOOL_CONFIG` names).
+/// boundary (`turn_checkpoints` in `tools.json`, under the platform config
+/// directory, or the file `GITPULSE_TOOL_CONFIG` names): a host-wide default
+/// (`enabled`) and an optional per-repository override map (`repositories`)
+/// keyed by the repository's canonical common Git directory, so every linked
+/// worktree of one repository answers alike.
 ///
 /// Off unless turned on: a checkpoint hashes the worktree's files, so it is
 /// the person's choice, never a default. A block this cannot read is read as
-/// off, and says so in the log. No UI sets it yet; write the key by hand:
-/// `{ "turn_checkpoints": { "enabled": true } }`.
+/// off, and says so in the log. Backward-compatible with existing files that
+/// contain only `{ "turn_checkpoints": { "enabled": true } }`.
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct TurnCheckpointSettings {
     #[serde(default)]
     pub enabled: bool,
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub repositories: std::collections::BTreeMap<String, bool>,
 }
 
 impl TurnCheckpointSettings {
     pub fn is_default(&self) -> bool {
         *self == Self::default()
     }
+
+    /// Resolves whether capture is enabled for the repository identified by
+    /// `common_dir` (canonical common Git directory). Per-repository overrides
+    /// take precedence over the host-wide `enabled` default.
+    pub fn is_enabled_for(&self, common_dir: Option<&str>) -> bool {
+        common_dir
+            .and_then(|dir| self.repositories.get(dir).copied())
+            .unwrap_or(self.enabled)
+    }
+
+    /// True if either the host-wide default or at least one repository
+    /// override enables capture. Used to short-circuit hook requests without
+    /// spawning Git when capture is completely off.
+    pub fn any_enabled(&self) -> bool {
+        self.enabled || self.repositories.values().any(|&on| on)
+    }
+}
+
+/// Frontend view of turn checkpoint policy, including resolved state for the
+/// currently open repository when provided.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct TurnCheckpointSettingsView {
+    pub enabled: bool,
+    pub repositories: std::collections::BTreeMap<String, bool>,
+    pub current_repo_key: Option<String>,
+    pub current_repo_override: Option<bool>,
+    pub effective_enabled: bool,
 }
 
 fn lenient_turn_checkpoints<'de, D>(deserializer: D) -> Result<TurnCheckpointSettings, D::Error>
@@ -4233,6 +4265,56 @@ pub fn set_turn_checkpoint_settings(next: TurnCheckpointSettings) -> Result<(), 
         cfg.turn_checkpoints = next;
         Ok(())
     })
+}
+
+/// Resolves whether turn checkpoint capture is enabled for the repository
+/// whose canonical common Git directory is `common_dir`.
+pub fn turn_checkpoint_enabled_for(common_dir: Option<&str>) -> bool {
+    turn_checkpoint_settings().is_enabled_for(common_dir)
+}
+
+/// Sets the host-wide default (`common_dir: None`) or a single repository's
+/// override; `enabled: None` clears that repository's override so the host
+/// default applies (or resets the host default to `false` when `common_dir` is
+/// `None`).
+pub fn set_turn_checkpoint_override(
+    common_dir: Option<&str>,
+    enabled: Option<bool>,
+) -> Result<(), String> {
+    update(|cfg| {
+        match (common_dir, enabled) {
+            (None, Some(on)) => cfg.turn_checkpoints.enabled = on,
+            (None, None) => cfg.turn_checkpoints.enabled = false,
+            (Some(dir), Some(on)) => {
+                cfg.turn_checkpoints
+                    .repositories
+                    .insert(dir.to_string(), on);
+            }
+            (Some(dir), None) => {
+                cfg.turn_checkpoints.repositories.remove(dir);
+            }
+        }
+        Ok(())
+    })
+}
+
+/// Builds a [`TurnCheckpointSettingsView`] for the UI, optionally resolving
+/// the effective setting for `current_repo_key` (canonical common Git dir).
+pub fn turn_checkpoint_settings_view(
+    current_repo_key: Option<String>,
+) -> TurnCheckpointSettingsView {
+    let settings = turn_checkpoint_settings();
+    let current_repo_override = current_repo_key
+        .as_deref()
+        .and_then(|dir| settings.repositories.get(dir).copied());
+    let effective_enabled = settings.is_enabled_for(current_repo_key.as_deref());
+    TurnCheckpointSettingsView {
+        enabled: settings.enabled,
+        repositories: settings.repositories,
+        current_repo_key,
+        current_repo_override,
+        effective_enabled,
+    }
 }
 
 /// Stores the switches and the thresholds. A threshold that fails validation

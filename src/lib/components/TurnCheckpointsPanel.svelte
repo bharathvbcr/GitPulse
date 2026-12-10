@@ -1,42 +1,51 @@
 <script lang="ts">
-  import { ArrowLeft, Filter, History, RefreshCw, ShieldAlert } from "@lucide/svelte";
+  import { Filter, History, RefreshCw, Settings } from "@lucide/svelte";
   import { createAsyncGuard, type AsyncGuard } from "../async/guard";
   import { describeError } from "../ui/copy/describeFailure";
-  import { shortHash } from "../format";
-  import UnifiedPatchView from "./UnifiedPatchView.svelte";
+  import Toggle from "./Toggle.svelte";
   import {
-    diffTurnCheckpoint,
     filterTurnCheckpoints,
-    formatOmissionSummary,
     formatRelativeTurnTime,
+    getTurnCheckpointSettings,
     listTurnCheckpoints,
+    saveTurnCheckpointSettings,
     totalOmittedFiles,
-    type TurnCheckpointDiff,
     type TurnCheckpointList,
+    type TurnCheckpointSettingsView,
     type TurnCheckpointSummary,
   } from "../diff/turnCheckpoints";
 
   interface Props {
     repoPath: string | null;
+    selectedTurnId?: string | null;
+    refreshToken?: number;
+    onSelectTurn?: (entry: TurnCheckpointSummary, previousTurnId: string | null) => void;
+    onTurnsUpdated?: (entries: readonly TurnCheckpointSummary[]) => void;
   }
 
-  let { repoPath }: Props = $props();
+  let {
+    repoPath,
+    selectedTurnId = null,
+    refreshToken = 0,
+    onSelectTurn,
+    onTurnsUpdated,
+  }: Props = $props();
 
   let listData = $state<TurnCheckpointList | null>(null);
   let loading = $state(false);
   let loadError = $state<string | null>(null);
   let query = $state("");
 
-  let selected = $state<TurnCheckpointSummary | null>(null);
-  let againstPrevious = $state(false);
-  let diffData = $state<TurnCheckpointDiff | null>(null);
-  let diffLoading = $state(false);
-  let diffError = $state<string | null>(null);
+  let settings = $state<TurnCheckpointSettingsView | null>(null);
+  let settingsLoading = $state(false);
+  let settingsSaving = $state(false);
+  let settingsError = $state<string | null>(null);
 
   let listGuard: AsyncGuard | null = null;
-  let diffGuard: AsyncGuard | null = null;
+  let settingsGuard: AsyncGuard | null = null;
 
   const filtered = $derived(filterTurnCheckpoints(listData?.entries ?? [], query));
+  const captureEnabled = $derived(settings?.effective_enabled ?? false);
 
   function previousIdFor(turnId: string): string | null {
     if (!listData) return null;
@@ -45,7 +54,45 @@
     return listData.entries[idx + 1].id;
   }
 
-  const previousTurnId = $derived(selected ? previousIdFor(selected.id) : null);
+  async function refreshSettings() {
+    if (!repoPath) {
+      settings = null;
+      return;
+    }
+    settingsGuard?.cancel();
+    const guard = createAsyncGuard();
+    settingsGuard = guard;
+    settingsLoading = true;
+    settingsError = null;
+    try {
+      const next = await getTurnCheckpointSettings(repoPath);
+      if (guard.isLive()) settings = next;
+    } catch (err) {
+      if (guard.isLive()) settingsError = describeError(err, "settings");
+    } finally {
+      if (guard.isLive()) settingsLoading = false;
+    }
+  }
+
+  async function toggleRepoCapture(next: boolean) {
+    if (!repoPath || settingsSaving) return;
+    settingsSaving = true;
+    settingsError = null;
+    try {
+      settings = await saveTurnCheckpointSettings({
+        repoPath,
+        enabled: next,
+      });
+    } catch (err) {
+      settingsError = describeError(err, "settings");
+    } finally {
+      settingsSaving = false;
+    }
+  }
+
+  function openAgentSettings() {
+    window.dispatchEvent(new CustomEvent("waylode:open-settings", { detail: { section: "agents" } }));
+  }
 
   async function refresh() {
     if (!repoPath) {
@@ -61,10 +108,7 @@
       const next = await listTurnCheckpoints(repoPath, 60);
       if (guard.isLive()) {
         listData = next;
-        if (selected && !next.entries.some((entry) => entry.id === selected?.id)) {
-          selected = null;
-          diffData = null;
-        }
+        onTurnsUpdated?.(next.entries);
       }
     } catch (err) {
       if (guard.isLive()) loadError = describeError(err, "history");
@@ -73,199 +117,76 @@
     }
   }
 
-  async function loadDiffForSelected(comparePrev: boolean) {
-    if (!repoPath || !selected) return;
-    const prevId = previousIdFor(selected.id);
-    const against = comparePrev ? prevId : null;
-    if (against === null && selected.parent === null) {
-      diffLoading = false;
-      diffData = null;
-      diffError = null;
-      return;
-    }
-    diffGuard?.cancel();
-    const guard = createAsyncGuard();
-    diffGuard = guard;
-    diffLoading = true;
-    diffError = null;
-    try {
-      const next = await diffTurnCheckpoint(repoPath, selected.id, against);
-      if (guard.isLive()) diffData = next;
-    } catch (err) {
-      if (guard.isLive()) diffError = describeError(err, "diff");
-    } finally {
-      if (guard.isLive()) diffLoading = false;
-    }
-  }
-
   function selectTurn(entry: TurnCheckpointSummary) {
-    selected = entry;
-    const hasPrev = previousIdFor(entry.id) !== null;
-    againstPrevious = hasPrev;
-    diffData = null;
-    diffError = null;
-    if (!hasPrev && entry.parent === null) {
-      diffLoading = false;
-      return;
-    }
-    void loadDiffForSelected(hasPrev);
-  }
-
-  function backToList() {
-    diffGuard?.cancel();
-    selected = null;
-    diffData = null;
-    diffError = null;
-  }
-
-  function setCompareMode(comparePrev: boolean) {
-    againstPrevious = comparePrev;
-    void loadDiffForSelected(comparePrev);
+    onSelectTurn?.(entry, previousIdFor(entry.id));
   }
 
   $effect(() => {
     void repoPath;
-    backToList();
-    listData = null;
+    void refreshToken;
     void refresh();
+    void refreshSettings();
     return () => {
       listGuard?.cancel();
-      diffGuard?.cancel();
+      settingsGuard?.cancel();
     };
-  });
-
-  $effect(() => {
-    if (!selected) return;
-    const onKeyDown = (event: KeyboardEvent) => {
-      if (event.key === "Escape") {
-        event.preventDefault();
-        event.stopPropagation();
-        backToList();
-      }
-    };
-    window.addEventListener("keydown", onKeyDown, true);
-    return () => window.removeEventListener("keydown", onKeyDown, true);
   });
 </script>
 
-<div class="flex flex-1 flex-col min-h-0 overflow-hidden text-meta">
+<div class="flex flex-1 flex-col min-h-0 overflow-hidden text-meta" data-testid="turn-checkpoints-panel">
   {#if !repoPath}
     <div class="p-3 text-textMuted text-micro">Open a repository to inspect agent turn checkpoints.</div>
-  {:else if selected}
-    <div class="shrink-0 flex items-center justify-between gap-1.5 px-2 py-1.5">
-      <button type="button" class="gp-btn text-micro!" data-size="sm" onclick={backToList}>
-        <ArrowLeft size={11} />
-        <span>Turns</span>
-      </button>
-      <span class="font-mono text-micro text-textMuted truncate">
-        {#if diffData}
-          {shortHash(diffData.base_commit)} → {shortHash(diffData.commit)}
-        {:else}
-          {shortHash(selected.commit)}
-        {/if}
-      </span>
-    </div>
-
-    <div class="flex-1 min-h-0 overflow-y-auto p-2 space-y-2">
-      <div class="space-y-1">
-        <div class="font-medium text-text break-words">{selected.label || selected.id}</div>
-        <div class="flex flex-wrap items-center gap-x-2 gap-y-0.5 text-micro font-mono text-textMuted">
-          <span>{formatRelativeTurnTime(selected.created_at)}</span>
-          {#if selected.branch}<span>{selected.branch}</span>{/if}
-          {#if selected.event}<span>{selected.event}</span>{/if}
-          {#if selected.session_id}
-            <span class="gp-chip" data-tone="neutral" title="Session {selected.session_id}">
-              {selected.session_id.slice(0, 8)}
-            </span>
-          {/if}
-          <span title={selected.stats_complete ? undefined : "Stats truncated at capture limit"}>
-            {#if !selected.stats_complete}~{/if}<span class="text-ok">+{selected.additions}</span>
-            <span class="text-danger">−{selected.deletions}</span>
-          </span>
+  {:else}
+    <!-- Compact Bar: Capture Toggle + Settings Link + Filter Turns Input -->
+    <div class="shrink-0 border-b border-edge/60 px-2.5 py-2 space-y-2" data-testid="turns-capture-bar">
+      <div class="flex items-center justify-between gap-2">
+        <div class="flex items-center gap-1.5 min-w-0">
+          <span class="text-micro font-medium text-textPrimary truncate">Capture: This repo</span>
+          <button
+            type="button"
+            class="gp-icon-btn text-textMuted hover:text-textPrimary"
+            title="Host default and repository overrides in Settings → Agents"
+            aria-label="Open Turn checkpoints in Settings"
+            onclick={openAgentSettings}
+          >
+            <Settings size={11} />
+          </button>
         </div>
+        <Toggle
+          checked={captureEnabled}
+          disabled={settingsLoading || settingsSaving}
+          ariaLabel="Capture: This repo"
+          onchange={(next) => void toggleRepoCapture(next)}
+        />
       </div>
 
-      {#if previousTurnId && selected.parent !== null}
-        <div class="gp-segmented p-0.5! inline-flex" role="group" aria-label="Diff base">
-          <button
-            type="button"
-            class="gp-seg-btn px-1.5! text-micro"
-            aria-pressed={againstPrevious}
-            data-active={againstPrevious ? "true" : "false"}
-            onclick={() => setCompareMode(true)}
-          >
-            Previous turn
-          </button>
-          <button
-            type="button"
-            class="gp-seg-btn px-1.5! text-micro"
-            aria-pressed={!againstPrevious}
-            data-active={!againstPrevious ? "true" : "false"}
-            onclick={() => setCompareMode(false)}
-          >
-            Since HEAD
-          </button>
-        </div>
+      {#if settingsError}
+        <div class="text-micro text-danger" role="alert">{settingsError}</div>
       {/if}
 
-      {#if totalOmittedFiles(selected.omissions) > 0 || selected.omissions.wholesale}
-        <div class="rounded border border-warn/35 bg-warn/10 px-2 py-1.5 text-micro space-y-0.5">
-          <div class="flex items-center gap-1 font-medium text-text">
-            <ShieldAlert size={12} class="text-warn shrink-0" />
-            <span>Checkpoint omissions</span>
-          </div>
-          {#each formatOmissionSummary(selected.omissions) as note (note)}
-            <div class="text-textMuted">{note}</div>
-          {/each}
-        </div>
-      {/if}
-
-      {#if !previousTurnId && selected.parent === null}
-        <div class="rounded border border-border px-2.5 py-2 text-micro text-textMuted">
-          Initial checkpoint has no parent commit or earlier turn to diff against.
-        </div>
-      {:else if diffLoading}
-        <div class="py-3 text-micro text-textMuted">Loading turn diff…</div>
-      {:else if diffError}
-        <div class="gp-notice space-y-1.5" data-tone="danger" role="alert">
-          <div>{diffError}</div>
-          <button type="button" class="gp-btn" data-size="sm" onclick={() => void loadDiffForSelected(againstPrevious)}>
-            Try again
-          </button>
-        </div>
-      {:else if diffData}
-        <UnifiedPatchView
-          patch={diffData.patch}
-          truncated={diffData.truncated}
-          redacted={diffData.redacted}
-          defaultExpandLimit={4}
-          emptyMessage="No textual diff recorded for this turn."
+      <div class="flex items-center gap-1.5 rounded-full border border-edge bg-background px-2.5 py-1">
+        <Filter size={11} class="shrink-0 text-textMuted" />
+        <input
+          bind:value={query}
+          type="text"
+          placeholder="Filter turns…"
+          aria-label="Filter turn checkpoints"
+          class="flex-1 min-w-0 bg-transparent text-micro text-textPrimary outline-none placeholder:text-textMuted"
         />
-      {/if}
-    </div>
-  {:else}
-    <div class="shrink-0 flex items-center gap-1 px-2 py-1.5">
-      <Filter size={11} class="shrink-0 text-textMuted" />
-      <input
-        bind:value={query}
-        type="text"
-        placeholder="Filter turns…"
-        aria-label="Filter turn checkpoints"
-        class="flex-1 min-w-0 bg-transparent text-micro text-text outline-none placeholder:text-textMuted"
-      />
-      <button
-        type="button"
-        class="gp-icon-btn"
-        aria-label="Refresh turn checkpoints"
-        title="Refresh turn checkpoints"
-        disabled={loading}
-        onclick={() => void refresh()}
-      >
-        <RefreshCw size={11} class={loading ? "animate-spin" : ""} />
-      </button>
+        <button
+          type="button"
+          class="gp-icon-btn"
+          aria-label="Refresh turn checkpoints"
+          title="Refresh turn checkpoints"
+          disabled={loading}
+          onclick={() => void refresh()}
+        >
+          <RefreshCw size={11} class={loading ? "animate-spin" : ""} />
+        </button>
+      </div>
     </div>
 
-    <div class="flex-1 min-h-0 overflow-y-auto p-1.5 space-y-1">
+    <div class="flex-1 min-h-0 overflow-y-auto p-2 space-y-1.5" data-testid="agent-turns-list">
       {#if loading && !listData}
         <div class="p-2 text-micro text-textMuted">Loading turn checkpoints…</div>
       {:else if loadError}
@@ -274,21 +195,58 @@
           <button type="button" class="gp-btn" data-size="sm" onclick={() => void refresh()}>Try again</button>
         </div>
       {:else if filtered.length === 0}
-        <div class="flex flex-col items-center justify-center gap-1.5 p-4 text-center text-micro text-textMuted">
+        <div class="flex flex-col items-center justify-center gap-2 p-4 text-center text-micro text-textMuted">
           <History size={16} />
-          <span>{listData?.entries.length ? "No turns match filter." : "No turn checkpoints recorded yet."}</span>
-          <span class="opacity-75">Agent turn snapshots appear under <code>refs/gitpulse/turns/</code>.</span>
+          {#if listData?.entries.length}
+            <span>No turns match filter.</span>
+          {:else if settings && !captureEnabled}
+            <span class="font-medium text-textPrimary">Turn checkpoints are off for this repository.</span>
+            <span class="leading-snug">
+              Enable capture to snapshot worktree state at each agent turn boundary under <code>refs/gitpulse/turns/</code>.
+            </span>
+            <button
+              type="button"
+              class="gp-btn mt-1"
+              data-variant="primary"
+              data-size="sm"
+              disabled={settingsSaving}
+              data-testid="enable-turn-checkpoints-repo"
+              onclick={() => void toggleRepoCapture(true)}
+            >
+              Enable for this repository
+            </button>
+            <button
+              type="button"
+              class="gp-btn text-micro!"
+              data-variant="ghost"
+              data-size="sm"
+              onclick={openAgentSettings}
+            >
+              Manage host default in Settings
+            </button>
+          {:else}
+            <span>No turn checkpoints recorded yet.</span>
+            <span class="opacity-75">Agent turn snapshots appear under <code>refs/gitpulse/turns/</code>.</span>
+          {/if}
         </div>
       {:else}
         {#each filtered as entry (entry.id)}
           {@const omitted = totalOmittedFiles(entry.omissions)}
+          {@const isSelected = selectedTurnId === entry.id}
           <button
             type="button"
-            class="w-full rounded border border-border/65 bg-background/60 px-2 py-1.5 text-left hover:border-accent/65 transition-colors space-y-1"
+            aria-pressed={isSelected}
+            data-selected={isSelected ? "true" : "false"}
+            data-testid="turn-checkpoint-card"
+            class="w-full rounded-lg border px-2.5 py-2 text-left transition-colors space-y-1 {isSelected
+              ? 'border-accent bg-accent/10 shadow-2xs'
+              : 'border-edge/70 bg-background/70 hover:border-accent/55 hover:bg-surfaceHover/60'}"
             onclick={() => selectTurn(entry)}
           >
-            <div class="flex items-start justify-between gap-1.5">
-              <span class="text-micro font-medium text-text line-clamp-2">{entry.label || entry.id}</span>
+            <div class="flex items-start justify-between gap-2">
+              <span class="text-micro leading-snug line-clamp-2 {isSelected ? 'font-semibold text-textPrimary' : 'font-medium text-textPrimary'}">
+                {entry.label || entry.id}
+              </span>
               <span class="shrink-0 font-mono text-micro text-textMuted">{formatRelativeTurnTime(entry.created_at)}</span>
             </div>
             <div class="flex items-center justify-between gap-1.5 text-micro font-mono text-textMuted">

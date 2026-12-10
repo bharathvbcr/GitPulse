@@ -1483,6 +1483,24 @@ pub struct TurnCheckpointRestore {
     pub forced: bool,
 }
 
+/// Strictly read-only preflight report for restoring a turn checkpoint.
+///
+/// Reports dirty-worktree state, parked-operation blocks, and target commit
+/// metadata without writing any refs or pre-restore undo snapshots.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TurnCheckpointRestorePreview {
+    pub checkpoint_ref: String,
+    pub commit: String,
+    pub tree: String,
+    pub branch: Option<String>,
+    pub head: Option<String>,
+    pub dirty: bool,
+    pub dirty_file_count: usize,
+    pub dirty_files: Vec<String>,
+    pub parked_operation: Option<String>,
+    pub can_restore: bool,
+}
+
 fn validate_turn_checkpoint_ref(checkpoint_ref: &str) -> Result<(), String> {
     if checkpoint_ref.len() > MAX_REFERENCE_NAME_LENGTH {
         return Err(format!(
@@ -1546,18 +1564,29 @@ fn resolve_exact_turn_ref(repo: &Path, checkpoint_ref: &str) -> Result<String, S
     found.ok_or_else(|| format!("checkpoint ref {checkpoint_ref} does not exist"))
 }
 
-fn working_tree_has_user_changes(worktree: &Path) -> Result<bool, String> {
+fn working_tree_user_changes(worktree: &Path) -> Result<Vec<String>, String> {
     let finished = run(worktree, &["status", "--porcelain=v1", "-z"])?;
     if !finished.success {
         return Err(format!("git status failed: {}", stderr_text(&finished)));
     }
     let raw = String::from_utf8_lossy(&finished.stdout);
-    for entry in raw.split('\0') {
+    let mut dirty = Vec::new();
+    let mut entries = raw.split('\0').peekable();
+    while let Some(entry) = entries.next() {
         if entry.len() < 4 {
             continue;
         }
         let status = &entry[..2];
         let path = &entry[3..];
+        // Rename/copy entries in `-z` porcelain emit a second NUL-terminated
+        // source path immediately after the destination path.
+        if status.as_bytes()[0] == b'R'
+            || status.as_bytes()[0] == b'C'
+            || status.as_bytes()[1] == b'R'
+            || status.as_bytes()[1] == b'C'
+        {
+            let _ = entries.next();
+        }
         if status == "??"
             && (path == ".devcouncil"
                 || path.starts_with(".devcouncil/")
@@ -1566,9 +1595,13 @@ fn working_tree_has_user_changes(worktree: &Path) -> Result<bool, String> {
         {
             continue;
         }
-        return Ok(true);
+        dirty.push(path.to_string());
     }
-    Ok(false)
+    Ok(dirty)
+}
+
+fn working_tree_has_user_changes(worktree: &Path) -> Result<bool, String> {
+    Ok(!working_tree_user_changes(worktree)?.is_empty())
 }
 
 fn ensure_no_parked_op(worktree: &Path) -> Result<(), String> {
@@ -1581,6 +1614,60 @@ fn ensure_no_parked_op(worktree: &Path) -> Result<(), String> {
         ));
     }
     Ok(())
+}
+
+/// Strictly read-only preflight check for restoring `checkpoint_ref` into
+/// `worktree_path`. Never writes refs or records op snapshots.
+pub fn preview_turn_checkpoint_restore(
+    repo: &Path,
+    worktree_path: &Path,
+    checkpoint_ref: &str,
+) -> Result<TurnCheckpointRestorePreview, String> {
+    validate_turn_checkpoint_ref(checkpoint_ref)?;
+
+    let repo_str = repo
+        .to_str()
+        .ok_or_else(|| "repository path is not valid UTF-8".to_string())?;
+    let wt_str = worktree_path
+        .to_str()
+        .ok_or_else(|| "worktree path is not valid UTF-8".to_string())?;
+    let repo_canon = validate_repo(repo_str).map_err(|e| e.message().to_string())?;
+    let wt_canon = validate_repo(wt_str).map_err(|e| e.message().to_string())?;
+    if !wt_canon.join(".git").exists() {
+        return Err("cannot restore checkpoint into a bare repository".into());
+    }
+    let repo_common = resolve_git_common_dir(&repo_canon).map_err(|e| e.message().to_string())?;
+    let wt_common = resolve_git_common_dir(&wt_canon).map_err(|e| e.message().to_string())?;
+    if repo_common != wt_common {
+        return Err("worktree does not belong to the specified repository".into());
+    }
+
+    let commit = resolve_exact_turn_ref(&repo_canon, checkpoint_ref)?;
+    let (tree, _) = commit_tree_and_parent(&repo_canon, &commit)?;
+    validate_oid(&tree).map_err(|e| e.message().to_string())?;
+
+    let branch = resolve_branch(&wt_canon)?;
+    let head = resolve_head(&wt_canon)?;
+    let parked_operation = crate::engine::repo_op::detect_kind(&wt_canon)
+        .map_err(|e| e.message().to_string())?
+        .map(|op| op.label().to_string());
+    let mut dirty_files = working_tree_user_changes(&wt_canon)?;
+    let dirty_file_count = dirty_files.len();
+    const MAX_PREVIEW_DIRTY_FILES: usize = 20;
+    dirty_files.truncate(MAX_PREVIEW_DIRTY_FILES);
+
+    Ok(TurnCheckpointRestorePreview {
+        checkpoint_ref: checkpoint_ref.to_string(),
+        commit,
+        tree,
+        branch,
+        head,
+        dirty: dirty_file_count > 0,
+        dirty_file_count,
+        dirty_files,
+        can_restore: parked_operation.is_none(),
+        parked_operation,
+    })
 }
 
 /// Restores `worktree_path`'s tracked tree and index to `checkpoint_ref` while
@@ -1686,24 +1773,37 @@ pub fn restore_turn_checkpoint(
 
 /// Handles [`crate::desktop::instance::Request::RecordTurnCheckpoint`] inside
 /// the primary desktop process. The app owns the decision, not the hook: with
-/// `turn_checkpoints.enabled` off or unreadable the answer is `skipped`, and no
-/// git process runs, no ref is written and no ledger row is appended (the row
-/// needs the repository's address, which reads Git). Otherwise every attempt
-/// writes one ledger row naming its outcome; the reply carries the same result.
+/// `turn_checkpoints` off (host default off and no repository override on) or
+/// unreadable, the answer is `skipped`, and no git process runs, no ref is
+/// written and no ledger row is appended. When the host default or any
+/// repository override is on, the request's repository root is resolved to its
+/// canonical common Git directory and checked against per-repository overrides
+/// before falling back to the host default.
 #[cfg(target_os = "macos")]
 pub fn serve_turn_checkpoint(
     request: &crate::desktop::instance::Request,
 ) -> Result<serde_json::Value, String> {
-    serve_turn_checkpoint_with(request, &|| {
-        crate::tool_config::turn_checkpoint_settings().enabled
-    })
+    serve_turn_checkpoint_with_settings(request, &crate::tool_config::turn_checkpoint_settings)
 }
 
-/// [`serve_turn_checkpoint`] with where the setting is read from passed in.
+/// [`serve_turn_checkpoint`] with a boolean toggle passed in (for unit tests
+/// that exercise the host-wide on/off path without touching `tools.json`).
 #[cfg(target_os = "macos")]
 pub(crate) fn serve_turn_checkpoint_with(
     request: &crate::desktop::instance::Request,
     enabled: &dyn Fn() -> bool,
+) -> Result<serde_json::Value, String> {
+    serve_turn_checkpoint_with_settings(request, &|| crate::tool_config::TurnCheckpointSettings {
+        enabled: enabled(),
+        repositories: std::collections::BTreeMap::new(),
+    })
+}
+
+/// [`serve_turn_checkpoint`] with where the settings are read from passed in.
+#[cfg(target_os = "macos")]
+pub(crate) fn serve_turn_checkpoint_with_settings(
+    request: &crate::desktop::instance::Request,
+    read_settings: &dyn Fn() -> crate::tool_config::TurnCheckpointSettings,
 ) -> Result<serde_json::Value, String> {
     let crate::desktop::instance::Request::RecordTurnCheckpoint {
         cwd,
@@ -1716,7 +1816,8 @@ pub(crate) fn serve_turn_checkpoint_with(
         return Err("not a turn-checkpoint request".into());
     };
     let event = TurnEvent::parse(event).ok_or("unknown turn checkpoint event")?;
-    if !enabled() {
+    let settings = read_settings();
+    if !settings.any_enabled() {
         return serde_json::to_value(CaptureResult::bare(
             CaptureOutcome::Skipped,
             event,
@@ -1724,7 +1825,22 @@ pub(crate) fn serve_turn_checkpoint_with(
         ))
         .map_err(|e| e.to_string());
     }
-    let root = find_git_root(Path::new(cwd))
+    let git_root = find_git_root(Path::new(cwd));
+    let common_dir = git_root.as_deref().and_then(|root| {
+        resolve_git_common_dir(root)
+            .ok()
+            .map(|dir| dir.canonicalize().unwrap_or(dir))
+            .map(|dir| dir.to_string_lossy().into_owned())
+    });
+    if !settings.is_enabled_for(common_dir.as_deref()) {
+        return serde_json::to_value(CaptureResult::bare(
+            CaptureOutcome::Skipped,
+            event,
+            Some("turn checkpoints are off for this repository".into()),
+        ))
+        .map_err(|e| e.to_string());
+    }
+    let root = git_root
         .map(|p| p.to_string_lossy().into_owned())
         .unwrap_or_else(|| cwd.clone());
     let cfg = CaptureConfig::production();

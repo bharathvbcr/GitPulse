@@ -54,4 +54,48 @@ fn the_default_is_not_written_and_an_enabled_value_round_trips() {
     let text = serde_json::to_string(&cfg).unwrap();
     let back: ToolConfig = serde_json::from_str(&text).unwrap();
     assert!(back.turn_checkpoints.enabled);
+    assert!(back.turn_checkpoints.repositories.is_empty());
+}
+
+#[test]
+fn per_repository_overrides_take_precedence_and_round_trip() {
+    let mut settings = TurnCheckpointSettings::default();
+    assert!(!settings.any_enabled());
+    assert!(!settings.is_enabled_for(Some("/repo-a/.git")));
+
+    // Opt in a single repository while host default remains off.
+    settings.repositories.insert("/repo-a/.git".into(), true);
+    assert!(settings.any_enabled());
+    assert!(settings.is_enabled_for(Some("/repo-a/.git")));
+    assert!(!settings.is_enabled_for(Some("/repo-b/.git")));
+    assert!(!settings.is_enabled_for(None));
+
+    // Host default on with a single repository explicitly opted out.
+    settings.enabled = true;
+    settings.repositories.insert("/repo-b/.git".into(), false);
+    assert!(settings.is_enabled_for(Some("/repo-a/.git")));
+    assert!(!settings.is_enabled_for(Some("/repo-b/.git")));
+    assert!(settings.is_enabled_for(Some("/repo-c/.git")));
+    assert!(settings.is_enabled_for(None));
+
+    // Clearing the override falls back to host default.
+    settings.repositories.remove("/repo-b/.git");
+    assert!(settings.is_enabled_for(Some("/repo-b/.git")));
+
+    // Serializes and deserializes cleanly.
+    let mut cfg = ToolConfig::default();
+    cfg.turn_checkpoints = settings.clone();
+    let json = serde_json::to_string(&cfg).unwrap();
+    assert!(json.contains("repositories"), "{json}");
+    let back: ToolConfig = serde_json::from_str(&json).unwrap();
+    assert_eq!(back.turn_checkpoints, settings);
+}
+
+#[test]
+fn legacy_tools_json_without_repositories_deserializes_cleanly() {
+    let dir = dir_with(Some(r#"{"version":1,"turn_checkpoints":{"enabled":true}}"#));
+    let loaded = turn_checkpoint_settings_in(dir.path());
+    assert!(loaded.enabled);
+    assert!(loaded.repositories.is_empty());
+    assert!(loaded.is_enabled_for(Some("/any/.git")));
 }

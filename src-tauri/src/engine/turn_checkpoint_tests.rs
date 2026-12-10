@@ -1446,3 +1446,125 @@ fn restore_turn_checkpoint_works_for_linked_worktree_without_detaching_head() {
         "refs/heads/other"
     );
 }
+
+#[test]
+fn preview_turn_checkpoint_restore_reports_clean_dirty_and_parked_without_writing_ops() {
+    let dir = init();
+    let root = dir.path();
+    std::fs::write(root.join("a.txt"), "v1\n").unwrap();
+    git_ok(root, &["add", "a.txt"]);
+    git_ok(root, &["commit", "-q", "-m", "v1"]);
+
+    let rig = rig(5_000_000);
+    let captured = capture_turn_checkpoint(
+        root.to_str().unwrap(),
+        &CaptureRequest {
+            event: TurnEvent::TurnEnd,
+            session_id: Some("sess-preview"),
+            label: Some("preview checkpoint"),
+        },
+        &rig.cfg,
+    );
+    assert_eq!(captured.outcome, CaptureOutcome::Captured, "{captured:?}");
+    let checkpoint_ref = captured.ref_name.unwrap();
+    let ops_before = refs_under(root, "refs/gitpulse/ops/");
+
+    // Clean worktree preview.
+    let clean = preview_turn_checkpoint_restore(root, root, &checkpoint_ref).unwrap();
+    assert!(!clean.dirty);
+    assert_eq!(clean.dirty_file_count, 0);
+    assert!(clean.dirty_files.is_empty());
+    assert!(clean.parked_operation.is_none());
+    assert!(clean.can_restore);
+    assert_eq!(clean.checkpoint_ref, checkpoint_ref);
+    assert_eq!(
+        refs_under(root, "refs/gitpulse/ops/"),
+        ops_before,
+        "preview must never write op snapshots"
+    );
+
+    // Dirty worktree preview.
+    std::fs::write(root.join("a.txt"), "dirty-edit\n").unwrap();
+    std::fs::write(root.join("b.txt"), "untracked\n").unwrap();
+    let dirty = preview_turn_checkpoint_restore(root, root, &checkpoint_ref).unwrap();
+    assert!(dirty.dirty);
+    assert_eq!(dirty.dirty_file_count, 2);
+    assert!(dirty.dirty_files.iter().any(|p| p == "a.txt"));
+    assert!(dirty.dirty_files.iter().any(|p| p == "b.txt"));
+    assert!(dirty.can_restore);
+    assert_eq!(
+        refs_under(root, "refs/gitpulse/ops/"),
+        ops_before,
+        "dirty preview must still be strictly read-only"
+    );
+
+    // Clean up and simulate a parked merge conflict.
+    std::fs::remove_file(root.join("b.txt")).unwrap();
+    git_ok(root, &["checkout", "--", "a.txt"]);
+    git_ok(root, &["checkout", "-q", "-b", "conflict-branch"]);
+    std::fs::write(root.join("a.txt"), "branch-side\n").unwrap();
+    git_ok(root, &["commit", "-q", "-am", "branch side"]);
+    git_ok(root, &["checkout", "-q", "-"]);
+    std::fs::write(root.join("a.txt"), "main-side\n").unwrap();
+    git_ok(root, &["commit", "-q", "-am", "main side"]);
+    assert!(
+        crate::test_support::git_merge_in(root, &["merge", "conflict-branch"]),
+        "expected merge conflict"
+    );
+    let parked = preview_turn_checkpoint_restore(root, root, &checkpoint_ref).unwrap();
+    assert!(!parked.can_restore);
+    assert!(parked.parked_operation.is_some());
+    assert_eq!(
+        refs_under(root, "refs/gitpulse/ops/"),
+        ops_before,
+        "parked preview must not write op snapshots"
+    );
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn serve_turn_checkpoint_respects_per_repository_overrides() {
+    let repo_a = init();
+    let root_a = std::fs::canonicalize(repo_a.path()).unwrap();
+    let common_a = resolve_git_common_dir(&root_a)
+        .unwrap()
+        .canonicalize()
+        .unwrap()
+        .to_string_lossy()
+        .into_owned();
+
+    let repo_b = init();
+    let root_b = std::fs::canonicalize(repo_b.path()).unwrap();
+
+    // Host default off, repo_a explicitly enabled.
+    let mut overrides = std::collections::BTreeMap::new();
+    overrides.insert(common_a.clone(), true);
+    let settings = crate::tool_config::TurnCheckpointSettings {
+        enabled: false,
+        repositories: overrides,
+    };
+
+    let reply_a =
+        serve_turn_checkpoint_with_settings(&request(&root_a, "turn_end"), &|| settings.clone())
+            .unwrap();
+    assert_eq!(reply_a["outcome"], "captured", "{reply_a}");
+
+    let reply_b =
+        serve_turn_checkpoint_with_settings(&request(&root_b, "turn_end"), &|| settings.clone())
+            .unwrap();
+    assert_eq!(reply_b["outcome"], "skipped", "{reply_b}");
+    assert!(refs_under(&root_b, TURN_REF_PREFIX).is_empty());
+
+    // Host default on, repo_a explicitly disabled.
+    let mut opt_out = std::collections::BTreeMap::new();
+    opt_out.insert(common_a, false);
+    let opt_out_settings = crate::tool_config::TurnCheckpointSettings {
+        enabled: true,
+        repositories: opt_out,
+    };
+    let reply_a_off = serve_turn_checkpoint_with_settings(&request(&root_a, "turn_end"), &|| {
+        opt_out_settings.clone()
+    })
+    .unwrap();
+    assert_eq!(reply_a_off["outcome"], "skipped", "{reply_a_off}");
+}
