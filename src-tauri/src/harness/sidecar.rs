@@ -1888,6 +1888,70 @@ fn sidecar_ambient_env(
     .collect()
 }
 
+const MANVI_ANTHROPIC_BUDGET_USD_ENV: &str = "MANVI_ANTHROPIC_BUDGET_USD";
+const MANVI_ANTHROPIC_BUDGET_LEDGER_ENV: &str = "MANVI_ANTHROPIC_BUDGET_LEDGER";
+
+/// Resolved Anthropic daily budget environment for a Claude `manvi serve` launch.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct AnthropicBudgetEnv {
+    cap_usd: String,
+    ledger_path: Option<PathBuf>,
+    utc_date: String,
+}
+
+fn resolve_anthropic_budget_in_dir(
+    config_dir: Option<&Path>,
+    utc_date: &str,
+) -> Option<AnthropicBudgetEnv> {
+    let breakers = crate::insights::spend::load_breaker_config_in_dir(config_dir);
+    if !breakers.enabled {
+        return None;
+    }
+    let cap_usd = breakers
+        .daily_cap_usd
+        .and_then(crate::insights::spend::format_manvi_usd_cap)?;
+    let ledger_path =
+        config_dir.map(|dir| crate::insights::spend::manvi_anthropic_ledger_path(dir, utc_date));
+    Some(AnthropicBudgetEnv {
+        cap_usd,
+        ledger_path,
+        utc_date: utc_date.to_string(),
+    })
+}
+
+fn resolve_anthropic_budget() -> Option<AnthropicBudgetEnv> {
+    let config_dir = crate::insights::spend::effective_config_dir();
+    let utc_date = crate::insights::spend::utc_today();
+    resolve_anthropic_budget_in_dir(config_dir.as_deref(), &utc_date)
+}
+
+fn apply_anthropic_budget_env(command: &mut Command, budget: Option<&AnthropicBudgetEnv>) {
+    match budget {
+        Some(budget) => {
+            command.env(MANVI_ANTHROPIC_BUDGET_USD_ENV, &budget.cap_usd);
+            if let Some(path) = &budget.ledger_path {
+                if let Some(parent) = path.parent() {
+                    if let Err(err) = crate::fs_entry::ensure_private_dir(parent) {
+                        log::warn!(
+                            target: "harness",
+                            "could not prepare Anthropic budget ledger directory {}: {err}",
+                            parent.display()
+                        );
+                    }
+                }
+                command.env(MANVI_ANTHROPIC_BUDGET_LEDGER_ENV, path);
+            } else {
+                command.env_remove(MANVI_ANTHROPIC_BUDGET_LEDGER_ENV);
+            }
+        }
+        None => {
+            command
+                .env_remove(MANVI_ANTHROPIC_BUDGET_USD_ENV)
+                .env_remove(MANVI_ANTHROPIC_BUDGET_LEDGER_ENV);
+        }
+    }
+}
+
 /// The `manvi serve` invocation, built separately so its environment can be
 /// asserted without starting a sidecar.
 ///
@@ -1901,6 +1965,20 @@ fn sidecar_command(
     dir: &Path,
     selection: Option<&ModelSelection>,
     claude: Option<&ClaudeCredential>,
+) -> Command {
+    let budget = match selection {
+        Some(ModelSelection::Claude { .. }) => resolve_anthropic_budget(),
+        _ => None,
+    };
+    sidecar_command_with_budget(binary, dir, selection, claude, budget.as_ref())
+}
+
+fn sidecar_command_with_budget(
+    binary: &str,
+    dir: &Path,
+    selection: Option<&ModelSelection>,
+    claude: Option<&ClaudeCredential>,
+    budget: Option<&AnthropicBudgetEnv>,
 ) -> Command {
     let mut command = match (selection, claude) {
         (
@@ -1952,6 +2030,7 @@ fn sidecar_command(
                 .env("MANVI_MODEL", model)
                 .env("MANVI_LLM_LOCAL_BASE_URL", base_url)
                 .env_remove("MANVI_LLM_LOCAL_MODEL");
+            apply_anthropic_budget_env(&mut command, None);
         }
         Some(ModelSelection::Claude { model }) => {
             // No credential is set here: a saved key is attached after, over a
@@ -1963,6 +2042,7 @@ fn sidecar_command(
                 .env("MANVI_MODEL", model)
                 .env_remove("MANVI_LLM_LOCAL_BASE_URL")
                 .env_remove("MANVI_LLM_LOCAL_MODEL");
+            apply_anthropic_budget_env(&mut command, budget);
         }
         None => {
             command
@@ -1970,6 +2050,7 @@ fn sidecar_command(
                 .env_remove("MANVI_MODEL")
                 .env_remove("MANVI_LLM_LOCAL_BASE_URL")
                 .env_remove("MANVI_LLM_LOCAL_MODEL");
+            apply_anthropic_budget_env(&mut command, None);
         }
     }
     command
@@ -1985,6 +2066,19 @@ fn serve_command(
     claude: Option<&ClaudeCredential>,
 ) -> Result<Command, HarnessError> {
     let mut command = sidecar_command(binary, dir, selection, claude);
+    attach_claude_key(&mut command, claude)?;
+    Ok(command)
+}
+
+#[cfg(unix)]
+fn serve_command_with_budget(
+    binary: &str,
+    dir: &Path,
+    selection: Option<&ModelSelection>,
+    claude: Option<&ClaudeCredential>,
+    budget: Option<&AnthropicBudgetEnv>,
+) -> Result<Command, HarnessError> {
+    let mut command = sidecar_command_with_budget(binary, dir, selection, claude, budget);
     attach_claude_key(&mut command, claude)?;
     Ok(command)
 }
@@ -2305,6 +2399,35 @@ fn socket_sidecar(
     })
 }
 
+#[cfg(unix)]
+fn hosted_wanted_selection(
+    selection: Option<&ModelSelection>,
+    budget: Option<&AnthropicBudgetEnv>,
+) -> String {
+    // A Claude server is also told apart by the credential and daily Anthropic
+    // spend cap / UTC ledger date it was started with, so one holding the old
+    // key, a stale cap, or a prior UTC day's ledger is replaced rather than
+    // reused. Keeps the `claude|` prefix `attach` reads to know the server
+    // holds a key.
+    match selection {
+        Some(ModelSelection::Claude { .. }) => {
+            let budget_token = match budget {
+                Some(b) => match &b.ledger_path {
+                    Some(path) => format!("budget={}@{}|{}", b.cap_usd, b.utc_date, path.display()),
+                    None => format!("budget={}@{}", b.cap_usd, b.utc_date),
+                },
+                None => "budget=off".to_string(),
+            };
+            format!(
+                "{}|{}|{budget_token}",
+                hosted::fingerprint(selection),
+                super::anthropic_account::credential_label(&super::anthropic_account::detect())
+            )
+        }
+        _ => hosted::fingerprint(selection),
+    }
+}
+
 /// Connects to the hosted server (starting one in [`HostMode::Start`] when none
 /// is running) and returns a handshaken connection to it.
 ///
@@ -2319,18 +2442,13 @@ fn spawn_hosted(
 ) -> Result<Sidecar, HostedFailure> {
     use hosted::Reach;
     plan.paths.prepare().map_err(HostedFailure::Fallback)?;
-    // A Claude server is also told apart by the credential it was started
-    // with, so one still holding the in-app key (or another account) is
-    // replaced rather than reused once the registry names a different one.
-    // Keeps the `claude|` prefix `attach` reads to know the server holds a key.
-    let wanted = match selection {
-        Some(ModelSelection::Claude { .. }) => format!(
-            "{}|{}",
-            hosted::fingerprint(selection),
-            super::anthropic_account::credential_label(&super::anthropic_account::detect())
-        ),
-        _ => hosted::fingerprint(selection),
+    // Resolve once for both the fingerprint and the spawned command so a UTC
+    // midnight boundary cannot split them.
+    let budget = match selection {
+        Some(ModelSelection::Claude { .. }) => resolve_anthropic_budget(),
+        _ => None,
     };
+    let wanted = hosted_wanted_selection(selection, budget.as_ref());
     let binary = resolve_binary();
     // Twice: the second pass starts the server that replaced one which held
     // nothing and was out of date.
@@ -2366,9 +2484,14 @@ fn spawn_hosted(
                     _ => None,
                 };
                 let store = crate::tool_install::components::verified_store_binary();
-                let mut command =
-                    serve_command(&binary, &plan.paths.dir, selection, claude.as_ref())
-                        .map_err(|e| HostedFailure::Fallback(e.message()))?;
+                let mut command = serve_command_with_budget(
+                    &binary,
+                    &plan.paths.dir,
+                    selection,
+                    claude.as_ref(),
+                    budget.as_ref(),
+                )
+                .map_err(|e| HostedFailure::Fallback(e.message()))?;
                 attach_workbench(&mut command, &plan.paths.dir, profile, store.as_deref());
                 command
                     .arg("--listen")
@@ -4799,6 +4922,234 @@ done
                 "the key is in the environment under {name}"
             );
         }
+    }
+
+    #[test]
+    fn sidecar_command_wires_daily_breaker_for_claude_and_creates_private_dir() {
+        let serial = test_serial();
+        let config_dir = tempfile::TempDir::new().unwrap();
+        let config_file = config_dir.path().join("tool-config.json");
+        let _env = crate::test_support::env::bind_env(&serial)
+            .set(crate::tool_config::TOOL_CONFIG_ENV, &config_file)
+            .remove(crate::tool_config::LEGACY_TOOL_CONFIG_ENV);
+
+        crate::insights::spend::save_breaker_config_in_dir(
+            config_dir.path(),
+            &crate::insights::spend::SpendBreakerConfig {
+                enabled: true,
+                daily_cap_usd: Some(42.5),
+                session_cap_usd: Some(5.0),
+            },
+        )
+        .unwrap();
+
+        let dir = tempfile::TempDir::new().unwrap();
+        let selection = ModelSelection::Claude {
+            model: "claude-sonnet-4-6".into(),
+        };
+        let command = sidecar_command("manvi", dir.path(), Some(&selection), None);
+        let envs: std::collections::HashMap<String, Option<String>> = command
+            .get_envs()
+            .map(|(k, v)| {
+                (
+                    k.to_string_lossy().into_owned(),
+                    v.map(|value| value.to_string_lossy().into_owned()),
+                )
+            })
+            .collect();
+
+        assert_eq!(
+            envs.get(MANVI_ANTHROPIC_BUDGET_USD_ENV).cloned().flatten(),
+            Some("42.5".to_string())
+        );
+        let ledger = envs
+            .get(MANVI_ANTHROPIC_BUDGET_LEDGER_ENV)
+            .cloned()
+            .flatten()
+            .expect("MANVI_ANTHROPIC_BUDGET_LEDGER must be set");
+        let ledger_path = PathBuf::from(&ledger);
+        assert!(
+            ledger_path.is_absolute(),
+            "ledger path must be absolute: {ledger}"
+        );
+        let today = crate::insights::spend::utc_today();
+        let expected = config_dir
+            .path()
+            .join(crate::insights::spend::MANVI_BUDGET_DIR)
+            .join(format!("anthropic-{today}.json"));
+        assert_eq!(ledger_path, expected);
+
+        let budget_dir = ledger_path.parent().unwrap();
+        assert!(budget_dir.is_dir(), "ledger directory must be created");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            let mode = std::fs::metadata(budget_dir).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o700, "ledger directory must be owner-only (0o700)");
+        }
+    }
+
+    #[test]
+    fn sidecar_command_strips_ambient_budget_env_when_breaker_disabled_or_unset() {
+        let serial = test_serial();
+        let config_dir = tempfile::TempDir::new().unwrap();
+        let config_file = config_dir.path().join("tool-config.json");
+        let _env = crate::test_support::env::bind_env(&serial)
+            .set(crate::tool_config::TOOL_CONFIG_ENV, &config_file)
+            .remove(crate::tool_config::LEGACY_TOOL_CONFIG_ENV)
+            .set(MANVI_ANTHROPIC_BUDGET_USD_ENV, "999")
+            .set(
+                MANVI_ANTHROPIC_BUDGET_LEDGER_ENV,
+                "/tmp/ambient-anthropic.json",
+            );
+
+        let dir = tempfile::TempDir::new().unwrap();
+        let claude_selection = ModelSelection::Claude {
+            model: "claude-sonnet-4-6".into(),
+        };
+
+        // 1. Breaker disabled -> ambient budget env must be stripped.
+        crate::insights::spend::save_breaker_config_in_dir(
+            config_dir.path(),
+            &crate::insights::spend::SpendBreakerConfig {
+                enabled: false,
+                daily_cap_usd: Some(25.0),
+                session_cap_usd: Some(5.0),
+            },
+        )
+        .unwrap();
+        let disabled_cmd = sidecar_command("manvi", dir.path(), Some(&claude_selection), None);
+        let disabled_envs: std::collections::HashMap<String, Option<String>> = disabled_cmd
+            .get_envs()
+            .map(|(k, v)| {
+                (
+                    k.to_string_lossy().into_owned(),
+                    v.map(|value| value.to_string_lossy().into_owned()),
+                )
+            })
+            .collect();
+        assert_eq!(
+            disabled_envs
+                .get(MANVI_ANTHROPIC_BUDGET_USD_ENV)
+                .cloned()
+                .flatten(),
+            None
+        );
+        assert_eq!(
+            disabled_envs
+                .get(MANVI_ANTHROPIC_BUDGET_LEDGER_ENV)
+                .cloned()
+                .flatten(),
+            None
+        );
+
+        // 2. Breaker enabled but daily_cap_usd unset -> ambient budget env must be stripped.
+        crate::insights::spend::save_breaker_config_in_dir(
+            config_dir.path(),
+            &crate::insights::spend::SpendBreakerConfig {
+                enabled: true,
+                daily_cap_usd: None,
+                session_cap_usd: Some(5.0),
+            },
+        )
+        .unwrap();
+        let unset_cmd = sidecar_command("manvi", dir.path(), Some(&claude_selection), None);
+        let unset_envs: std::collections::HashMap<String, Option<String>> = unset_cmd
+            .get_envs()
+            .map(|(k, v)| {
+                (
+                    k.to_string_lossy().into_owned(),
+                    v.map(|value| value.to_string_lossy().into_owned()),
+                )
+            })
+            .collect();
+        assert_eq!(
+            unset_envs
+                .get(MANVI_ANTHROPIC_BUDGET_USD_ENV)
+                .cloned()
+                .flatten(),
+            None
+        );
+        assert_eq!(
+            unset_envs
+                .get(MANVI_ANTHROPIC_BUDGET_LEDGER_ENV)
+                .cloned()
+                .flatten(),
+            None
+        );
+
+        // 3. Non-Claude selection (Local / None) -> ambient budget env must be stripped.
+        let local_selection = ModelSelection::Local {
+            base_url: "http://127.0.0.1:11434/v1".into(),
+            model: "qwen3".into(),
+        };
+        for sel in [Some(&local_selection), None] {
+            let cmd = sidecar_command("manvi", dir.path(), sel, None);
+            let envs: std::collections::HashMap<String, Option<String>> = cmd
+                .get_envs()
+                .map(|(k, v)| {
+                    (
+                        k.to_string_lossy().into_owned(),
+                        v.map(|value| value.to_string_lossy().into_owned()),
+                    )
+                })
+                .collect();
+            assert_eq!(
+                envs.get(MANVI_ANTHROPIC_BUDGET_USD_ENV).cloned().flatten(),
+                None
+            );
+            assert_eq!(
+                envs.get(MANVI_ANTHROPIC_BUDGET_LEDGER_ENV)
+                    .cloned()
+                    .flatten(),
+                None
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn hosted_wanted_selection_changes_on_utc_date_rollover_and_cap_change() {
+        let selection = ModelSelection::Claude {
+            model: "claude-sonnet-4-6".into(),
+        };
+        let day1 = AnthropicBudgetEnv {
+            cap_usd: "25".into(),
+            ledger_path: Some(PathBuf::from("/cfg/manvi-budget/anthropic-2026-12-09.json")),
+            utc_date: "2026-12-09".into(),
+        };
+        let day2 = AnthropicBudgetEnv {
+            cap_usd: "25".into(),
+            ledger_path: Some(PathBuf::from("/cfg/manvi-budget/anthropic-2026-12-10.json")),
+            utc_date: "2026-12-10".into(),
+        };
+        let new_cap = AnthropicBudgetEnv {
+            cap_usd: "10.5".into(),
+            ledger_path: Some(PathBuf::from("/cfg/manvi-budget/anthropic-2026-12-10.json")),
+            utc_date: "2026-12-10".into(),
+        };
+
+        let w_day1 = hosted_wanted_selection(Some(&selection), Some(&day1));
+        let w_day2 = hosted_wanted_selection(Some(&selection), Some(&day2));
+        let w_new_cap = hosted_wanted_selection(Some(&selection), Some(&new_cap));
+        let w_off = hosted_wanted_selection(Some(&selection), None);
+
+        assert!(w_day1.starts_with("claude|"));
+        assert!(w_day2.starts_with("claude|"));
+        assert!(w_new_cap.starts_with("claude|"));
+        assert!(w_off.starts_with("claude|"));
+        assert_ne!(
+            w_day1, w_day2,
+            "UTC rollover must change hosted fingerprint"
+        );
+        assert_ne!(
+            w_day2, w_new_cap,
+            "cap change must change hosted fingerprint"
+        );
+        assert_ne!(
+            w_day2, w_off,
+            "disabling cap must change hosted fingerprint"
+        );
     }
 
     /// The launch itself fails closed off Unix: `serve_command`, which both the
