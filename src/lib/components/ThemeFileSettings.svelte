@@ -105,11 +105,23 @@
     // Kept on the shelf too, so it can be switched back to after trying another.
     const shelved = interfaceStore.saveTheme(result.theme);
     name = result.theme.name;
-    const kept = shelved === "full" ? " Your themes are full, so it wasn't added to them." : "";
-    status =
-      result.ignoredKeys.length > 0
-        ? `Imported “${result.theme.name}”. Ignored ${result.ignoredKeys.length} unknown ${result.ignoredKeys.length === 1 ? "key" : "keys"}: ${result.ignoredKeys.slice(0, 3).join(", ")}.${kept}`
-        : `Imported “${result.theme.name}”.${kept}`;
+    const parts = [`Imported “${result.theme.name}”.`];
+    if (result.adjustedPaths.length > 0) {
+      const count = result.adjustedPaths.length;
+      parts.push(
+        `Adjusted ${count} ${count === 1 ? "color" : "colors"} for contrast and hue separation.`,
+      );
+    }
+    if (result.ignoredKeys.length > 0) {
+      const count = result.ignoredKeys.length;
+      parts.push(
+        `Ignored ${count} unknown ${count === 1 ? "key" : "keys"}: ${result.ignoredKeys.slice(0, 3).join(", ")}.`,
+      );
+    }
+    if (shelved === "full") {
+      parts.push("Your themes are full, so it wasn't added to them.");
+    }
+    status = parts.join(" ");
   }
 
   async function exportFile() {

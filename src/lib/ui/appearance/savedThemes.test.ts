@@ -3,7 +3,8 @@ import { MAX_SAVED_THEMES, readSavedThemes, savedThemeKey, withSavedTheme, witho
 import { THEME_SCHEMA_ID, validateTheme, type GitPulseTheme } from "./themeSchema";
 
 function theme(name: string, appearance: "dark" | "light" = "dark", accent = "#4cc9ff"): GitPulseTheme {
-  const checked = validateTheme({ schema: THEME_SCHEMA_ID, name, appearance, colors: { base: "#101010", accent } });
+  const base = appearance === "light" ? "#f3f4fa" : "#101010";
+  const checked = validateTheme({ schema: THEME_SCHEMA_ID, name, appearance, colors: { base, accent } });
   if (!checked.ok) throw new Error("fixture invalid");
   return checked.theme;
 }
@@ -17,6 +18,29 @@ describe("readSavedThemes", () => {
     const evil = { schema: THEME_SCHEMA_ID, name: "Evil", appearance: "dark", colors: { base: "url(x)", accent: "#fff" } };
     const css = { ...theme("Css"), css: "body{}" };
     expect(readSavedThemes([theme("Good"), evil, css, 7, null]).map((entry) => entry.name)).toEqual(["Good"]);
+  });
+
+  it("normalizes legacy saved themes on read and drops unfixable themes", () => {
+    const legacyUnsafe = {
+      schema: "gitpulse-theme/1",
+      name: "Legacy",
+      appearance: "dark",
+      colors: { base: "#121622", accent: "#e5484d", danger: "#e5484d" },
+      syntax: { keyword: "#141824" },
+      ansi: { red: "#1a1216" },
+    };
+    const unfixable = {
+      schema: THEME_SCHEMA_ID,
+      name: "Broken Gray",
+      appearance: "dark",
+      colors: { base: "#808080", accent: "#808080" },
+    };
+    const list = readSavedThemes([legacyUnsafe, unfixable]);
+    expect(list).toHaveLength(1);
+    expect(list[0].name).toBe("Legacy");
+    expect(list[0].colors.danger).not.toBe("#e5484d");
+    expect(list[0].syntax?.keyword).not.toBe("#141824");
+    expect(list[0].ansi?.red).not.toBe("#1a1216");
   });
 
   it("keeps one entry per name and appearance, first one wins", () => {

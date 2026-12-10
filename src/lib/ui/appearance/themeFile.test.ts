@@ -117,6 +117,51 @@ describe("importing an untrusted file", () => {
     expect(result.ok).toBe(false);
     expect("theme" in result).toBe(false);
   });
+
+  it("normalizes fixable native themes and reports adjusted token paths", () => {
+    const unsafeNative = {
+      schema: "waylode-theme/1",
+      name: "Unsafe Dusk",
+      appearance: "dark",
+      colors: {
+        base: "#121622",
+        accent: "#e5484d",
+        danger: "#e5484d",
+      },
+      syntax: { keyword: "#161a26" },
+      ansi: { red: "#1b1216" },
+    };
+    const result = importThemeText(JSON.stringify(unsafeNative));
+    expect(result.ok).toBe(true);
+    if (!result.ok) return;
+    expect(result.adjustedPaths).toEqual(
+      expect.arrayContaining(["colors.danger", "syntax.keyword", "ansi.red"]),
+    );
+    expect(result.theme.colors.danger).not.toBe("#e5484d");
+    expect(result.theme.syntax?.keyword).not.toBe("#161a26");
+    expect(result.theme.ansi?.red).not.toBe("#1b1216");
+
+    // Exporting the applied normalized theme preserves the exact normalized overrides.
+    const exported = exportCurrentTheme(prefs(themeToPatch(result.theme)), "dark", "Unsafe Dusk");
+    expect(exported.ok).toBe(true);
+    if (!exported.ok) return;
+    expect(exported.theme.syntax?.keyword).toBe(result.theme.syntax?.keyword);
+    expect(exported.theme.ansi?.red).toBe(result.theme.ansi?.red);
+  });
+
+  it("rejects unfixable native themes at import time with failing keys", () => {
+    const unfixable = {
+      schema: "waylode-theme/1",
+      name: "Impossible Gray",
+      appearance: "dark",
+      colors: { base: "#808080", accent: "#808080" },
+    };
+    const result = importThemeText(JSON.stringify(unfixable));
+    expect(result.ok).toBe(false);
+    if (result.ok) return;
+    expect(result.errors.length).toBeGreaterThan(0);
+    expect(result.reason).toContain("--c-");
+  });
 });
 
 describe("themeToPatch", () => {

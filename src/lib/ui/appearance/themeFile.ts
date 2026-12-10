@@ -28,6 +28,7 @@ import {
   type GitPulseTheme,
   type ThemeError,
 } from "./themeSchema";
+import { normalizeCustomTheme } from "./themeNormalize";
 import {
   MAX_VSCODE_JSON_BYTES,
   MAX_VSIX_BYTES,
@@ -45,7 +46,12 @@ const SYSTEM_UI = "system-ui";
 const SYSTEM_MONO = "ui-monospace";
 
 export type ThemeImport =
-  | { readonly ok: true; readonly theme: GitPulseTheme; readonly ignoredKeys: readonly string[] }
+  | {
+      readonly ok: true;
+      readonly theme: GitPulseTheme;
+      readonly ignoredKeys: readonly string[];
+      readonly adjustedPaths: readonly string[];
+    }
   | { readonly ok: false; readonly reason: string; readonly errors: readonly ThemeError[] };
 
 /** Parses and validates theme file text (`gitpulse-theme/1` or VS Code JSON/JSONC). Never throws. */
@@ -98,13 +104,30 @@ export function importThemeText(text: string): ThemeImport {
     return { ok: false, reason: "The file isn't valid JSON.", errors: [] };
   }
   const checked = validateTheme(parsed);
-  if (checked.ok) return { ok: true, theme: checked.theme, ignoredKeys: checked.ignoredKeys };
-  const first = checked.errors.slice(0, 3).map((error) => `${error.path} ${error.message}`);
-  const more = checked.errors.length - first.length;
+  if (!checked.ok) {
+    const first = checked.errors.slice(0, 3).map((error) => `${error.path} ${error.message}`);
+    const more = checked.errors.length - first.length;
+    return {
+      ok: false,
+      reason: `${first.join("; ")}${more > 0 ? `; and ${more} more` : ""}.`,
+      errors: checked.errors,
+    };
+  }
+  const normalized = normalizeCustomTheme(checked.theme);
+  if (!normalized.ok) {
+    const first = normalized.errors.slice(0, 3).map((error) => `${error.path} ${error.message}`);
+    const more = normalized.errors.length - first.length;
+    return {
+      ok: false,
+      reason: `${first.join("; ")}${more > 0 ? `; and ${more} more` : ""}.`,
+      errors: normalized.errors,
+    };
+  }
   return {
-    ok: false,
-    reason: `${first.join("; ")}${more > 0 ? `; and ${more} more` : ""}.`,
-    errors: checked.errors,
+    ok: true,
+    theme: normalized.theme,
+    ignoredKeys: checked.ignoredKeys,
+    adjustedPaths: normalized.adjustedPaths,
   };
 }
 
@@ -173,7 +196,8 @@ export function exportCurrentTheme(
   name: string,
 ): ThemeExportResult {
   const active =
-    prefs.customTheme !== null && prefs.customTheme.appearance === appearance ? prefs.customTheme : null;
+    prefs.customThemeByAppearance?.[appearance] ??
+    (prefs.customTheme !== null && prefs.customTheme.appearance === appearance ? prefs.customTheme : null);
   const base = active?.colors.base ?? SHIPPED_BASE_HEX[appearance];
   const contrast = active?.colors.contrast ?? SHIPPED_CONTRAST;
   const accentChosen = prefs.customAccent !== "" || prefs.accent !== DEFAULT_ACCENT;
@@ -194,6 +218,8 @@ export function exportCurrentTheme(
     appearance,
     colors,
     field,
+    ...(active?.ansi === undefined ? {} : { ansi: active.ansi }),
+    ...(active?.syntax === undefined ? {} : { syntax: active.syntax }),
     ...(Math.abs(prefs.radiusScale - SHIPPED_RADIUS_SCALE) > 1e-6
       ? { shape: { radiusScale: prefs.radiusScale } }
       : {}),

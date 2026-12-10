@@ -33,14 +33,17 @@ import {
   SHIPPED_BASE_HEX,
   SHIPPED_CONTRAST,
   SYNTAX_KEYS,
+  SYNTAX_MIN,
   TOKEN_KEYS,
   deriveTokens,
   type Appearance,
   type DeriveInputs,
   type GuardReportEntry,
 } from "../color/derive";
+import { TEXT_MIN } from "../color/guard";
 import {
   clampToGamut,
+  contrastRatio,
   formatHex,
   formatTriplet,
   normalizeHue,
@@ -64,6 +67,7 @@ import {
   type BrandLogoStyle,
 } from "./brandLogo";
 import { readSavedThemes } from "./savedThemes";
+import { codeBackgroundsFromTokens, normalizeCustomTheme } from "./themeNormalize";
 
 export type FieldLevel = "off" | "subtle" | "vivid";
 export function isFieldLevel(value: unknown): value is FieldLevel {
@@ -196,11 +200,13 @@ function finite(value: unknown, fallback: number): number {
   return typeof value === "number" && Number.isFinite(value) ? value : fallback;
 }
 
-/** A stored theme is untrusted input like an imported one: it goes through the validator again. */
+/** A stored theme is untrusted input like an imported one: it goes through validation and normalization again. */
 function readTheme(value: unknown): GitPulseTheme | null {
   if (value === null || value === undefined) return null;
   const checked = validateTheme(value);
-  return checked.ok ? checked.theme : null;
+  if (!checked.ok) return null;
+  const normalized = normalizeCustomTheme(checked.theme);
+  return normalized.ok ? normalized.theme : null;
 }
 
 /** A stored intensity: the per-appearance pair, or the single number older builds wrote (it seeds both). */
@@ -486,15 +492,25 @@ export function planAppearance(prefs: AppearancePrefs, context: AppearanceContex
       // The code colours follow the palette: guarded against its own code background.
       for (const key of SYNTAX_KEYS) vars[key] = result.syntax[key];
       if (customTheme.syntax) {
+        const codeBackgrounds = codeBackgroundsFromTokens(result.tokens);
         for (const key of THEME_SYNTAX_KEYS) {
           const hex = customTheme.syntax[key];
-          if (hex) vars[`--c-syntax-${key}`] = hex;
+          if (!hex) continue;
+          const rgb = parseHex(hex);
+          if (rgb && codeBackgrounds.every((bg) => contrastRatio(rgb, bg) >= SYNTAX_MIN)) {
+            vars[`--c-syntax-${key}`] = hex;
+          }
         }
       }
       if (customTheme.ansi) {
+        const bgRgb = tripletChannels(result.tokens["--c-bg"]);
         for (const key of ANSI_COLOR_KEYS) {
           const hex = customTheme.ansi[key];
-          if (hex) vars[ansiVarName(key)] = hex;
+          if (!hex) continue;
+          const rgb = parseHex(hex);
+          if (rgb && contrastRatio(rgb, bgRgb) >= TEXT_MIN) {
+            vars[ansiVarName(key)] = hex;
+          }
         }
       }
       const entry = accentEntry(result.report);
