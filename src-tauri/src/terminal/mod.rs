@@ -941,6 +941,57 @@ fn scrub_inherited_credential_env(
     }
 }
 
+/// Applies egress proxy URLs, credential placeholders (`waylode-proxy-placeholder:<VAR>`),
+/// and authenticated local reverse-proxy base URLs onto `cmd` when an egress proxy is active.
+fn apply_egress_proxy_env(
+    cmd: &mut CommandBuilder,
+    spec: &crate::isolation::policy::IsolationSpawnSpec,
+    proxy_url_override: Option<&str>,
+    proxy_auth_token: Option<&str>,
+) {
+    let needs_proxy_env = spec.egress.mode == crate::isolation::policy::EgressMode::Allowlist
+        || !spec.egress.credential_bindings.is_empty();
+    let effective_proxy_url = proxy_url_override.map(str::to_owned).or_else(|| {
+        if needs_proxy_env {
+            spec.egress_proxy_addr.as_deref().map(|addr| {
+                if addr.starts_with("http://") || addr.starts_with("https://") {
+                    addr.to_owned()
+                } else {
+                    format!("http://{addr}")
+                }
+            })
+        } else {
+            None
+        }
+    });
+    if let Some(proxy_url) = effective_proxy_url {
+        for (key, value) in crate::isolation::egress_proxy::sanitized_child_env_with_reverse_proxy(
+            &[],
+            &spec.egress,
+            &proxy_url,
+            proxy_auth_token,
+        ) {
+            cmd.env(key, value);
+        }
+    }
+}
+
+/// Scrubs inherited ambient credentials and injects egress-proxy placeholders,
+/// proxy URLs, and reverse-proxy base URLs for provider-owned `Contained` sessions
+/// (`ProviderClaude`, `ProviderCodex`, `ProviderAgy`) without wrapping the outer
+/// process in Seatbelt/bwrap (preserving macOS Keychain OAuth lookups for `claude`).
+fn prepare_provider_contained_pty_env(
+    cmd: &mut CommandBuilder,
+    caller_env: Option<&HashMap<String, String>>,
+    spec: &crate::isolation::policy::IsolationSpawnSpec,
+    proxy_url_override: Option<&str>,
+    proxy_auth_token: Option<&str>,
+) {
+    scrub_inherited_credential_env(cmd, caller_env);
+    apply_egress_proxy_env(cmd, spec, proxy_url_override, proxy_auth_token);
+}
+
+#[allow(clippy::too_many_arguments)]
 fn prepare_os_sandbox_pty_command(
     resolved_program: &str,
     is_default_shell: bool,
@@ -949,14 +1000,29 @@ fn prepare_os_sandbox_pty_command(
     cwd: &std::path::Path,
     spec: &crate::isolation::policy::IsolationSpawnSpec,
     proxy_url_override: Option<&str>,
+    proxy_auth_token: Option<&str>,
 ) -> Result<CommandBuilder, String> {
-    let mut inner_args = Vec::new();
-    if is_default_shell {
-        if let Some(flag) = login_flag(resolved_program) {
-            inner_args.push(flag.to_owned());
-        }
-    }
-    inner_args.extend(args.unwrap_or_default().iter().cloned());
+    let mut inner_cmd = build_pty_command(
+        resolved_program,
+        is_default_shell,
+        args,
+        env,
+        cwd,
+        &PtyEnv::from_process(),
+    )
+    .cmd;
+    shell_integration::apply_to_default_shell(
+        &mut inner_cmd,
+        resolved_program,
+        is_default_shell,
+        args.is_some_and(|a| !a.is_empty()),
+    );
+    let inner_args: Vec<String> = inner_cmd
+        .get_argv()
+        .iter()
+        .skip(1)
+        .map(|arg| arg.to_string_lossy().into_owned())
+        .collect();
 
     let wrapped = crate::isolation::os_sandbox::wrap_command(resolved_program, &inner_args, spec)?;
     let mut cmd = build_pty_command(
@@ -968,6 +1034,21 @@ fn prepare_os_sandbox_pty_command(
         &PtyEnv::from_process(),
     )
     .cmd;
+
+    for key in [
+        "ZDOTDIR",
+        "XDG_DATA_DIRS",
+        shell_integration::USER_ZDOTDIR_ENV,
+        shell_integration::LEGACY_USER_ZDOTDIR_ENV,
+        shell_integration::ZSH_SHIM_DIR_ENV,
+        shell_integration::LEGACY_ZSH_SHIM_DIR_ENV,
+        shell_integration::BASH_INTEGRATION_PATH_ENV,
+        shell_integration::LEGACY_BASH_INTEGRATION_PATH_ENV,
+    ] {
+        if let Some(val) = inner_cmd.get_env(key) {
+            cmd.env(key, val);
+        }
+    }
 
     for key in crate::isolation::os_sandbox::SANDBOX_STRIPPED_ENV_VARS
         .iter()
@@ -982,26 +1063,7 @@ fn prepare_os_sandbox_pty_command(
     for (key, value) in &wrapped.env {
         cmd.env(key, value);
     }
-    let effective_proxy_url = proxy_url_override.map(str::to_owned).or_else(|| {
-        if spec.egress.mode == crate::isolation::policy::EgressMode::Allowlist {
-            spec.egress_proxy_addr.as_deref().map(|addr| {
-                if addr.starts_with("http://") || addr.starts_with("https://") {
-                    addr.to_owned()
-                } else {
-                    format!("http://{addr}")
-                }
-            })
-        } else {
-            None
-        }
-    });
-    if let Some(proxy_url) = effective_proxy_url {
-        for (key, value) in
-            crate::isolation::egress_proxy::sanitized_child_env(&[], &spec.egress, &proxy_url)
-        {
-            cmd.env(key, value);
-        }
-    }
+    apply_egress_proxy_env(&mut cmd, spec, proxy_url_override, proxy_auth_token);
     Ok(cmd)
 }
 
@@ -5185,10 +5247,12 @@ fn start_session_with<O: SessionObserver + ?Sized + 'static>(
         .map(crate::isolation::policy::IsolationSpawnSpec::effective);
     let mut cmd = if let Some(ref spec) = isolation {
         if spec.owner.is_waylode_os_sandbox() {
-            // ONLY Waylode-owned OS sandbox targets (`grok` / raw shells) wrap here;
-            // provider-owned sandboxes (`codex`, `claude`, `agy`) never double-sandbox.
+            // ONLY Waylode-owned OS sandbox targets wrap here; provider-owned
+            // sandboxes (`ProviderClaude`, `ProviderCodex`, `ProviderAgy`) never
+            // double-sandbox.
             let mut effective_spec = spec.clone();
             let mut proxy_url_override: Option<String> = None;
+            let mut proxy_auth_token_opt: Option<String> = None;
             if effective_spec.starts_egress_proxy() {
                 let secrets = collect_proxy_secrets(&effective_spec.egress, env.as_ref());
                 let proxy_auth_token = crate::terminal::orchestrate::mint_session_token()?;
@@ -5201,6 +5265,7 @@ fn start_session_with<O: SessionObserver + ?Sized + 'static>(
                 proxy_url_override =
                     Some(format!("http://waylode:{proxy_auth_token}@{}", proxy.addr));
                 effective_spec.egress_proxy_addr = Some(proxy.addr);
+                proxy_auth_token_opt = Some(proxy_auth_token);
                 os_sandbox_proxy = Some(Arc::new(ProxyThreadGuard::new(proxy.shutdown)));
             }
             effective_isolation = Some(effective_spec.effective());
@@ -5212,8 +5277,44 @@ fn start_session_with<O: SessionObserver + ?Sized + 'static>(
                 &start,
                 &effective_spec,
                 proxy_url_override.as_deref(),
+                proxy_auth_token_opt.as_deref(),
             )
             .map_err(CommandError::plain)?
+        } else if spec.posture == crate::isolation::policy::IsolationPosture::Contained
+            && spec.owner.is_provider_owned()
+        {
+            // Provider-owned Contained sessions (`claude`, `codex`, `agy`) are not
+            // wrapped in an outer OS sandbox, but still scrub inherited credential
+            // env vars and start a per-session egress proxy with placeholders when
+            // allowlist filtering or credential bindings are active.
+            let mut effective_spec = spec.clone();
+            let mut proxy_url_override: Option<String> = None;
+            let mut proxy_auth_token_opt: Option<String> = None;
+            if effective_spec.starts_egress_proxy() {
+                let secrets = collect_proxy_secrets(&effective_spec.egress, env.as_ref());
+                let proxy_auth_token = crate::terminal::orchestrate::mint_session_token()?;
+                let proxy = spawn_egress_proxy_thread(
+                    effective_spec.egress.clone(),
+                    secrets,
+                    proxy_auth_token.clone(),
+                )
+                .map_err(CommandError::plain)?;
+                proxy_url_override =
+                    Some(format!("http://waylode:{proxy_auth_token}@{}", proxy.addr));
+                effective_spec.egress_proxy_addr = Some(proxy.addr);
+                proxy_auth_token_opt = Some(proxy_auth_token);
+                os_sandbox_proxy = Some(Arc::new(ProxyThreadGuard::new(proxy.shutdown)));
+            }
+            effective_isolation = Some(effective_spec.effective());
+            let mut provider_cmd = inner_pty.cmd;
+            prepare_provider_contained_pty_env(
+                &mut provider_cmd,
+                env.as_ref(),
+                &effective_spec,
+                proxy_url_override.as_deref(),
+                proxy_auth_token_opt.as_deref(),
+            );
+            provider_cmd
         } else if spec.posture == crate::isolation::policy::IsolationPosture::Container {
             let audit = crate::isolation::devcontainer::audit_devcontainer_in_repo(&repo, true)
                 .map_err(CommandError::plain)?;
@@ -5305,11 +5406,13 @@ fn start_session_with<O: SessionObserver + ?Sized + 'static>(
                     proxy_auth_token,
                     proxy.addr.replace("127.0.0.1", "host.docker.internal")
                 );
-                container_env = crate::isolation::egress_proxy::sanitized_child_env(
-                    &[],
-                    &spec.egress,
-                    &gateway_url,
-                );
+                container_env =
+                    crate::isolation::egress_proxy::sanitized_child_env_with_reverse_proxy(
+                        &[],
+                        &spec.egress,
+                        &gateway_url,
+                        Some(&proxy_auth_token),
+                    );
                 egress_proxy_addr = Some(proxy.addr);
                 proxy_shutdown = Some(proxy.shutdown);
             }
@@ -5375,7 +5478,11 @@ fn start_session_with<O: SessionObserver + ?Sized + 'static>(
     } else {
         inner_pty.cmd
     };
-    if container_lane.is_none() {
+    if container_lane.is_none()
+        && !isolation
+            .as_ref()
+            .is_some_and(|spec| spec.owner.is_waylode_os_sandbox())
+    {
         shell_integration::apply_to_default_shell(
             &mut cmd,
             &resolved,
@@ -14832,6 +14939,7 @@ mod tests {
                 dir.path(),
                 &spec,
                 proxy_override,
+                None,
             )
             .unwrap();
 
@@ -14869,6 +14977,7 @@ mod tests {
                     Some(&caller_env),
                     dir.path(),
                     &spec,
+                    None,
                     None,
                 )
                 .unwrap();
@@ -14948,6 +15057,7 @@ mod tests {
             dir.path(),
             &spec,
             None,
+            None,
         )
         .unwrap();
         let get = |key: &str| cmd.get_env(key).and_then(|v| v.to_str());
@@ -14990,6 +15100,100 @@ mod tests {
             Some("/usr/bin")
         );
         assert_eq!(cmd.get_env("TERM").and_then(|v| v.to_str()), Some("xterm"));
+    }
+
+    #[test]
+    fn provider_contained_pty_env_scrubs_ambient_credentials_and_injects_placeholders_and_proxy_urls(
+    ) {
+        use crate::isolation::policy::{
+            ContainerRuntimeKind, CredentialBinding, EgressMode, EgressPolicy, IsolationPosture,
+            IsolationSpawnSpec, ResourceLimits, SandboxOwner,
+        };
+
+        let mut cmd = CommandBuilder::new("claude");
+        cmd.env("GH_TOKEN", "ghp-ambient-leak");
+        cmd.env("AWS_SECRET_ACCESS_KEY", "aws-ambient-leak");
+        cmd.env("ANTHROPIC_API_KEY", "sk-ant-real-secret");
+        cmd.env("TERM", "xterm-256color");
+
+        let mut caller_env = HashMap::new();
+        caller_env.insert(
+            "ANTHROPIC_API_KEY".to_owned(),
+            "sk-ant-real-secret".to_owned(),
+        );
+
+        let spec = IsolationSpawnSpec {
+            posture: IsolationPosture::Contained,
+            owner: SandboxOwner::ProviderClaude,
+            runtime: ContainerRuntimeKind::Auto,
+            egress: EgressPolicy {
+                mode: EgressMode::Open,
+                allowed_domains: vec!["api.anthropic.com".into()],
+                deny_raw_ips: true,
+                inject_credential_origins: vec!["https://api.anthropic.com".into()],
+                credential_bindings: vec![CredentialBinding {
+                    env_var: "ANTHROPIC_API_KEY".into(),
+                    allowed_origins: vec!["https://api.anthropic.com".into()],
+                    header_name: "x-api-key".into(),
+                    header_prefix: None,
+                }],
+            },
+            limits: ResourceLimits::default(),
+            repo_root: Some("/tmp/repo".into()),
+            git_common_dir: None,
+            deny_read: vec![],
+            deny_write: vec![],
+            allow_write: vec![],
+            claude_settings_json: None,
+            devcontainer_path: None,
+            lane_id: None,
+            provider: Some("claude".into()),
+            egress_proxy_addr: Some("127.0.0.1:4555".into()),
+            degraded_reason: None,
+        };
+
+        prepare_provider_contained_pty_env(
+            &mut cmd,
+            Some(&caller_env),
+            &spec,
+            Some("http://waylode:tok@127.0.0.1:4555"),
+            Some("tok"),
+        );
+
+        let get = |k: &str| cmd.get_env(k).and_then(|v| v.to_str());
+        assert_eq!(get("GH_TOKEN"), None);
+        assert_eq!(get("AWS_SECRET_ACCESS_KEY"), None);
+        assert_eq!(
+            get("ANTHROPIC_API_KEY"),
+            Some("waylode-proxy-placeholder:ANTHROPIC_API_KEY")
+        );
+        assert_eq!(
+            get("ANTHROPIC_BASE_URL"),
+            Some("http://127.0.0.1:4555/_waylode_proxy/tok/anthropic")
+        );
+        for proxy_var in ["HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY"] {
+            assert_eq!(get(proxy_var), Some("http://waylode:tok@127.0.0.1:4555"));
+        }
+        assert_eq!(get("TERM"), Some("xterm-256color"));
+
+        // Without credential bindings (e.g. macOS Keychain OAuth), ANTHROPIC_API_KEY
+        // and ANTHROPIC_BASE_URL are NOT synthesized, preserving Keychain OAuth.
+        let mut oauth_cmd = CommandBuilder::new("claude");
+        oauth_cmd.env("GH_TOKEN", "ghp-ambient-leak");
+        oauth_cmd.env("TERM", "xterm-256color");
+        let oauth_spec = IsolationSpawnSpec {
+            egress: EgressPolicy::default(),
+            egress_proxy_addr: None,
+            ..spec
+        };
+        prepare_provider_contained_pty_env(&mut oauth_cmd, None, &oauth_spec, None, None);
+        assert!(oauth_cmd.get_env("GH_TOKEN").is_none());
+        assert!(oauth_cmd.get_env("ANTHROPIC_API_KEY").is_none());
+        assert!(oauth_cmd.get_env("ANTHROPIC_BASE_URL").is_none());
+        assert_eq!(
+            oauth_cmd.get_env("TERM").and_then(|v| v.to_str()),
+            Some("xterm-256color")
+        );
     }
 
     #[test]

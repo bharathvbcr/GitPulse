@@ -818,13 +818,25 @@ pub(crate) fn apply_isolation_posture(
                 for (key, value) in claude_entries {
                     merge_settings_value_into_args(&mut updated, key, value)?;
                 }
-            } else if !strategy.extra_args.is_empty() {
-                let insert_at = updated
-                    .iter()
-                    .position(|arg| arg == "--" || arg == "--prompt-interactive")
-                    .unwrap_or(0);
-                for (offset, flag) in strategy.extra_args.into_iter().enumerate() {
-                    updated.insert(insert_at + offset, flag);
+            } else {
+                // When Waylode wraps `codex` or `agy` in its own OS sandbox, strip
+                // provider-internal `--sandbox` flags before `--` so the CLI does not
+                // attempt nested Seatbelt/Landlock sandboxing inside Waylode's sandbox.
+                if strategy.needs_os_sandbox {
+                    let norm =
+                        crate::isolation::provider_sandbox::normalize_provider_name(provider);
+                    if norm == "codex" || norm == "agy" {
+                        strip_provider_sandbox_flags(&mut updated, norm == "codex");
+                    }
+                }
+                if !strategy.extra_args.is_empty() {
+                    let insert_at = updated
+                        .iter()
+                        .position(|arg| arg == "--" || arg == "--prompt-interactive")
+                        .unwrap_or(0);
+                    for (offset, flag) in strategy.extra_args.into_iter().enumerate() {
+                        updated.insert(insert_at + offset, flag);
+                    }
                 }
             }
 
@@ -836,6 +848,32 @@ pub(crate) fn apply_isolation_posture(
             Ok((out_args, Some(strategy.spawn_spec)))
         }
     }
+}
+
+/// Removes provider-internal `--sandbox` flags (and the following value when
+/// `takes_value` is true, as for `codex`) before any `--` prompt separator.
+fn strip_provider_sandbox_flags(args: &mut Vec<String>, takes_value: bool) {
+    let end = args
+        .iter()
+        .position(|arg| arg == "--")
+        .unwrap_or(args.len());
+    let mut kept = Vec::with_capacity(args.len());
+    let mut i = 0;
+    while i < end {
+        let lower = args[i].trim().to_ascii_lowercase();
+        if lower == "--sandbox" {
+            i += if takes_value && i + 1 < end { 2 } else { 1 };
+            continue;
+        }
+        if lower.starts_with("--sandbox=") {
+            i += 1;
+            continue;
+        }
+        kept.push(args[i].clone());
+        i += 1;
+    }
+    kept.extend_from_slice(&args[end..]);
+    *args = kept;
 }
 
 /// Folds the launch's `--settings` object into one the caller already passed.
@@ -4453,13 +4491,35 @@ mod hook_launch_tests {
             Some("Refusing bypass flag '--yolo' under isolated posture.")
         );
 
-        let (codex_args, codex_spec) =
-            super::apply_isolation_posture(Some("codex"), None, dir.path(), &policy, None).unwrap();
-        assert_eq!(
-            codex_args.unwrap(),
-            vec!["--sandbox".to_owned(), "workspace-write".to_owned()]
-        );
-        assert_eq!(codex_spec.unwrap().owner, SandboxOwner::ProviderCodex);
+        #[cfg(any(target_os = "macos", target_os = "linux"))]
+        {
+            let (codex_args, codex_spec) =
+                super::apply_isolation_posture(Some("codex"), None, dir.path(), &policy, None)
+                    .unwrap();
+            assert_eq!(
+                codex_args.unwrap(),
+                vec!["--sandbox".to_owned(), "danger-full-access".to_owned()]
+            );
+            assert!(codex_spec.unwrap().owner.is_waylode_os_sandbox());
+
+            let (agy_args, agy_spec) = super::apply_isolation_posture(
+                Some("agy"),
+                Some("auto_review"),
+                dir.path(),
+                &policy,
+                Some(vec![
+                    "--sandbox".to_owned(),
+                    "--mode".to_owned(),
+                    "accept-edits".to_owned(),
+                ]),
+            )
+            .unwrap();
+            assert_eq!(
+                agy_args.unwrap(),
+                vec!["--mode".to_owned(), "accept-edits".to_owned()]
+            );
+            assert!(agy_spec.unwrap().owner.is_waylode_os_sandbox());
+        }
 
         for provider in ["claude", "codex"] {
             assert_eq!(
