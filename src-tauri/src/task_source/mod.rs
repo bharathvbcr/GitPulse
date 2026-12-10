@@ -293,61 +293,11 @@ pub fn compute_dedup_key(source_kind: TaskSourceKind, scope: &str, external_id: 
 }
 
 pub(crate) fn is_private_or_loopback_v4(ip: Ipv4Addr) -> bool {
-    let octets = ip.octets();
-    ip.is_loopback()
-        || ip.is_private()
-        || ip.is_link_local()
-        || ip.is_broadcast()
-        || ip.is_unspecified()
-        || ip.is_multicast()
-        || (octets[0] == 100 && (octets[1] & 0b1100_0000) == 0b0100_0000)
-        || (octets[0] == 198 && (octets[1] & 0xfe) == 18)
-        || octets[0] >= 240
+    crate::github::forge::is_disallowed_ipv4(ip)
 }
 
 pub(crate) fn is_private_or_reserved_v6(ip: Ipv6Addr) -> bool {
-    if let Some(v4) = ip.to_ipv4_mapped() {
-        return is_private_or_loopback_v4(v4);
-    }
-    let segs = ip.segments();
-    // SIIT IPv4-translated `::ffff:0:a.b.c.d`
-    if segs[0] == 0
-        && segs[1] == 0
-        && segs[2] == 0
-        && segs[3] == 0
-        && segs[4] == 0xffff
-        && segs[5] == 0
-    {
-        let v4 = Ipv4Addr::new(
-            (segs[6] >> 8) as u8,
-            segs[6] as u8,
-            (segs[7] >> 8) as u8,
-            segs[7] as u8,
-        );
-        return is_private_or_loopback_v4(v4);
-    }
-    if segs[0] == 0x2002 {
-        let v4 = Ipv4Addr::new(
-            (segs[1] >> 8) as u8,
-            segs[1] as u8,
-            (segs[2] >> 8) as u8,
-            segs[2] as u8,
-        );
-        return is_private_or_loopback_v4(v4);
-    }
-    if segs[0] == 0x2001 && segs[1] == 0x0000 {
-        return true;
-    }
-    if (segs[0] == 0x0064 && segs[1] == 0xff9b && segs[2] == 0 && segs[3] == 0)
-        || (segs[0] == 0x0064 && segs[1] == 0xff9b && segs[2] == 1)
-    {
-        return true;
-    }
-    ip.is_loopback()
-        || ip.is_unspecified()
-        || ip.is_multicast()
-        || (segs[0] & 0xfe00) == 0xfc00
-        || (segs[0] & 0xffc0) == 0xfe80
+    crate::github::forge::is_disallowed_ipv6(ip)
 }
 
 pub fn validate_safe_https_url(raw: &str) -> Result<String, TaskSourceError> {
@@ -372,13 +322,7 @@ pub fn validate_safe_https_url(raw: &str) -> Result<String, TaskSourceError> {
     }
     match parsed.host() {
         Some(Host::Domain(domain)) => {
-            let lower = domain.trim_end_matches('.').to_ascii_lowercase();
-            if lower.is_empty()
-                || lower == "localhost"
-                || lower.ends_with(".localhost")
-                || lower.ends_with(".local")
-                || lower.ends_with(".internal")
-            {
+            if crate::github::forge::is_disallowed_ssrf_host(domain) {
                 return Err(TaskSourceError::InvalidConfig(
                     "Localhost or internal domains are not allowed for external task sources."
                         .into(),
@@ -435,6 +379,8 @@ mod tests {
         assert!(validate_safe_https_url("http://acme.atlassian.net").is_err());
         assert!(validate_safe_https_url("https://user:pass@acme.atlassian.net").is_err());
         assert!(validate_safe_https_url("https://localhost/jira").is_err());
+        assert!(validate_safe_https_url("https://localhost.:443/jira").is_err());
+        assert!(validate_safe_https_url("https://metadata.google.internal./latest").is_err());
         assert!(validate_safe_https_url("https://127.0.0.1/jira").is_err());
         assert!(validate_safe_https_url("https://169.254.169.254/latest").is_err());
         assert!(validate_safe_https_url("https://10.0.0.5/jira").is_err());
