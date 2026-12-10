@@ -7934,6 +7934,7 @@ Trailing note {done}."#;
         let failure = |code: &str| ManviError {
             code: code.into(),
             message: "invalid x-api-key".into(),
+            retryable: false,
         };
         assert!(
             model_call_error("anthropic", failure(crate::ai::MANVI_PROVIDER_AUTH))
@@ -7981,10 +7982,12 @@ Trailing note {done}."#;
         let refused: Result<serde_json::Value, ManviError> = Err(ManviError {
             code: crate::ai::MANVI_PROVIDER_AUTH.into(),
             message: "anthropic: 401".into(),
+            retryable: false,
         });
         let outage: Result<serde_json::Value, ManviError> = Err(ManviError {
             code: "E_DEPENDENCY".into(),
             message: "invalid x-api-key".into(),
+            retryable: true,
         });
         let answered: Result<serde_json::Value, ManviError> = Ok(json!({"ok": true}));
         assert_eq!(key_answer_of("anthropic", false, &refused), Some(true));
