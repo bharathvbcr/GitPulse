@@ -34,6 +34,7 @@ import {
   type PairingEnrollmentResult,
   type PairingQrPayload,
   type SessionSnapshot,
+  type SignedApprovalDecision,
   type SteeringConfirmReq,
   type SteeringConfirmResp,
   type SteeringPreviewReq,
@@ -247,11 +248,19 @@ export interface ControlPlaneContextValue {
   }>;
   readonly previewSteering: (req: SteeringPreviewReq) => Promise<SteeringPreviewResp>;
   readonly confirmSteering: (req: SteeringConfirmReq) => Promise<SteeringConfirmResp>;
+  readonly subscribePtySession: (sessionKey: string, maxSnapshotBytes?: number) => void;
+  readonly unlockPtySession: (sessionKey: string, stepUp: SignedApprovalDecision) => void;
   readonly sendPtyInput: (
     sessionKey: string,
     dataB64: string,
     biometricAttestedAtMs: number | null,
   ) => void;
+  readonly sendPtyResize: (
+    sessionKey: string,
+    cols: number,
+    rows: number,
+    biometricAttestedAtMs: number | null,
+  ) => boolean;
   readonly revokeDevice: (deviceId: string) => Promise<void>;
   readonly submitPairingEnrollment: (
     req: PairingEnrollmentRequest,
@@ -692,8 +701,13 @@ export function ControlPlaneProvider({
       },
       previewSteering: (req) => client.previewSteering(req),
       confirmSteering: (req) => client.confirmSteering(req),
+      subscribePtySession: (sessionKey, maxSnapshotBytes) =>
+        client.subscribePtySession(sessionKey, maxSnapshotBytes),
+      unlockPtySession: (sessionKey, stepUp) => client.unlockPtySession(sessionKey, stepUp),
       sendPtyInput: (sessionKey, dataB64, biometricAttestedAtMs) =>
         client.sendPtyInput(sessionKey, dataB64, biometricAttestedAtMs),
+      sendPtyResize: (sessionKey, cols, rows, biometricAttestedAtMs) =>
+        client.sendPtyResize(sessionKey, cols, rows, biometricAttestedAtMs),
       revokeDevice: (deviceId) => client.revokeDevice(deviceId),
       submitPairingEnrollment: (req) => client.submitPairingEnrollment(req),
       dismissBanner: (bannerId) => client.dismissBanner(bannerId),

@@ -214,6 +214,8 @@ export interface PtyConsentGrant {
   readonly granted_at_ms: number;
   readonly expires_at_ms: number;
   readonly audit_id: string;
+  /** Canonical Desktop consent grant token ID (defaults to `audit_id` when omitted). */
+  readonly consent_grant_id?: string;
 }
 
 /** Matches `DeviceCertificate` v2 (board #18). */
@@ -409,11 +411,44 @@ export type ControlPlaneEvent =
       readonly reason: string;
     }
   | {
-      readonly type: "pty_output";
-      readonly host_epoch: number;
-      readonly seq: number;
+      readonly type: "pty_subscribe";
       readonly session_key: string;
-      readonly chunk_b64: string;
+      readonly max_snapshot_bytes?: number;
+    }
+  | {
+      readonly type: "pty_snapshot";
+      readonly session_key: string;
+      readonly data_b64: string;
+      readonly truncated?: boolean;
+      readonly cols?: number;
+      readonly rows?: number;
+    }
+  | {
+      readonly type: "pty_output";
+      readonly session_key: string;
+      readonly chunk_seq?: number;
+      readonly host_epoch?: number;
+      readonly seq?: number;
+      readonly data_b64: string;
+    }
+  | {
+      readonly type: "pty_unlock_session";
+      readonly session_key: string;
+      readonly consent_grant_id: string;
+      readonly step_up: SignedApprovalDecision;
+    }
+  | {
+      readonly type: "pty_input";
+      readonly session_key: string;
+      readonly consent_grant_id: string;
+      readonly data_b64: string;
+    }
+  | {
+      readonly type: "pty_resize";
+      readonly session_key: string;
+      readonly consent_grant_id?: string;
+      readonly cols: number;
+      readonly rows: number;
     }
   | {
       readonly type: "revocation_list_update";
