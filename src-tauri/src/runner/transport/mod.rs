@@ -22,9 +22,6 @@
 //!   sessions carry [`RemotePosture::Ungated`] (`"Remote · Ungated"`) and
 //!   refuse unattended permission modes (`bypass`, `preapproved`, `auto_review`).
 
-pub mod auth_sock;
-pub mod config_parse;
-pub mod remote_ops;
 pub mod supervisor;
 pub mod via;
 
