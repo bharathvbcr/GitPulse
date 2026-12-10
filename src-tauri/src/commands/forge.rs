@@ -296,6 +296,44 @@ pub async fn cmd_github_cancel_run(
     .await
 }
 
+/// Persists (or clears when `remote_name` is `None`) the active Git remote for a
+/// repository and returns the newly resolved forge remote.
+#[tauri::command(async)]
+pub async fn cmd_forge_select_remote(
+    repo_path: String,
+    remote_name: Option<String>,
+) -> Result<Option<crate::github::forge::ForgeRepoRef>, IpcError> {
+    off_thread(move || {
+        crate::tool_config::set_active_remote_for_repo(&repo_path, remote_name.as_deref())
+            .map_err(CommandError::from)?;
+        crate::github::forge::discover_forge_remote(&repo_path)
+    })
+    .await
+}
+
+/// Validates (hostname + SSRF check) and persists an enterprise host-to-forge mapping.
+#[tauri::command(async)]
+pub async fn cmd_forge_save_host_mapping(
+    host: String,
+    kind: crate::github::forge::ForgeKind,
+) -> Result<std::collections::BTreeMap<String, crate::github::forge::ForgeKind>, IpcError> {
+    off_thread(move || {
+        crate::tool_config::set_enterprise_host_mapping(&host, kind).map_err(CommandError::from)
+    })
+    .await
+}
+
+/// Removes a persisted enterprise host-to-forge mapping.
+#[tauri::command(async)]
+pub async fn cmd_forge_remove_host_mapping(
+    host: String,
+) -> Result<std::collections::BTreeMap<String, crate::github::forge::ForgeKind>, IpcError> {
+    off_thread(move || {
+        crate::tool_config::remove_enterprise_host_mapping(&host).map_err(CommandError::from)
+    })
+    .await
+}
+
 /// What the working tree says about this repository's Firebase setup.
 ///
 /// Reads `.firebaserc` and `firebase.json` plus a bounded `firebase --version`

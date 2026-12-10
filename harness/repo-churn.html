@@ -106,6 +106,24 @@
         cmd_worktree_task: () => null,
         // The Remote panel asks which forge the origin remote names: github.com here.
         cmd_forge_discover: () => ({ kind: "git_hub", host: githubContext.host, owner: githubContext.owner, name: githubContext.repo, full_path: `${githubContext.owner}/${githubContext.repo}` }),
+        cmd_forge_list_remotes: () => [{
+          name: "origin",
+          fetch_url: `https://${githubContext.host}/${githubContext.owner}/${githubContext.repo}`,
+          host: githubContext.host,
+          port: null,
+          kind: "git_hub",
+          recognized: true,
+          is_active: true,
+          resolved_from_ssh_alias: false,
+          repo: { kind: "git_hub", host: githubContext.host, port: null, owner: githubContext.owner, name: githubContext.repo, full_path: `${githubContext.owner}/${githubContext.repo}` },
+          owner: githubContext.owner,
+          repo_name: githubContext.repo,
+          full_path: `${githubContext.owner}/${githubContext.repo}`,
+        }],
+        cmd_forge_select_remote: () => ({ kind: "git_hub", host: githubContext.host, owner: githubContext.owner, name: githubContext.repo, full_path: `${githubContext.owner}/${githubContext.repo}` }),
+        cmd_forge_list_host_mappings: () => ({}),
+        cmd_forge_save_host_mapping: (a) => ({ [a.host]: a.kind }),
+        cmd_forge_remove_host_mapping: () => ({}),
         cmd_github_context: () => new Promise((resolve) => { releaseContext = () => resolve(githubContext); }),
         // Remote's issue actions register the repository with the workbench and
         // read its task list once per repository, to mark issues already on the board.

@@ -1087,6 +1087,11 @@ pub fn run() {
             daemon_lock::cmd_daemon_status,
             // Wave-2 Primary endpoints activated in Wave-3 (22)
             cmd_forge_discover,
+            cmd_forge_list_remotes,
+            cmd_forge_select_remote,
+            cmd_forge_list_host_mappings,
+            cmd_forge_save_host_mapping,
+            cmd_forge_remove_host_mapping,
             cmd_forge_load_context,
             cmd_forge_post_note,
             cmd_tracker_import_linear,

@@ -22,13 +22,23 @@ use std::time::{Duration, Instant};
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct GitHubRepoRef {
     pub host: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub port: Option<u16>,
     pub owner: String,
     pub name: String,
 }
 
 impl GitHubRepoRef {
+    /// Returns `host` or `host:port` when a non-443 custom HTTPS port is set.
+    pub fn authority(&self) -> String {
+        match self.port {
+            Some(p) if p != 443 => format!("{}:{p}", self.host),
+            _ => self.host.clone(),
+        }
+    }
+
     pub fn html_url(&self) -> String {
-        format!("https://{}/{}/{}", self.host, self.owner, self.name)
+        format!("https://{}/{}/{}", self.authority(), self.owner, self.name)
     }
 
     pub fn slug(&self) -> String {
@@ -407,51 +417,31 @@ pub struct CodeScanningReport {
     pub unavailable_reason: Option<GithubUnavailableReason>,
 }
 
-/// Drops a trailing `.git` the way git itself does: case-insensitively
-/// (`Repo.GIT` and `repo.git` both clone into `repo`).
-fn trim_git_suffix(path: &str) -> &str {
-    crate::fs_entry::strip_suffix_ascii_ci(path, ".git").unwrap_or(path)
-}
-
 /// Parses GitHub / GHES clone URLs (HTTPS, SSH, git protocol).
 ///
-/// Scheme matching is case-insensitive (Windows checkouts routinely carry
-/// `HTTPS://GITHUB.COM/...`), ports are stripped only where they are legal
-/// (`ssh://`/`git://`; a port on an https remote means it is *not* plain
-/// github.com and must not be trusted as such), and every surviving
-/// component must pass the argv/endpoint-safety rules below.
+/// Delegates to the unified forge remote parser, supporting bounded `ssh -G`
+/// host alias expansion and custom HTTPS port preservation on self-hosted
+/// enterprise domains while keeping public `github.com` / `*.ghe.com` port
+/// and argv-safety guardrails intact.
 pub fn parse_github_remote_url(url: &str) -> Option<GitHubRepoRef> {
-    let trimmed = url.trim();
-    if trimmed.is_empty() {
+    let parsed = forge::parse_remote_url(url, true)?;
+    if parsed.segments.len() != 2 {
         return None;
     }
-
-    // scp-like syntax: git@host:path — no scheme, no port slot (the first
-    // ':' already separates the path).
-    if let Some(rest) = trimmed.strip_prefix("git@") {
-        let (host, path) = rest.split_once(':')?;
-        let path = trim_git_suffix(path.trim_end_matches('/'));
-        return split_owner_repo(&format!("{host}/{path}"), false);
+    let owner = &parsed.segments[0];
+    let name = &parsed.segments[1];
+    if !(is_valid_remote_host(&parsed.host)
+        && is_valid_repo_component(owner)
+        && is_valid_repo_component(name))
+    {
+        return None;
     }
-
-    // Scheme forms, matched on the lowercased prefix; ASCII lowercasing
-    // preserves byte offsets, so the original text is sliced at the same
-    // position to keep the host/path's case intact.
-    const SCHEMES: [(&str, bool); 4] = [
-        ("ssh://", true),
-        ("git://", true),
-        ("https://", false),
-        ("http://", false),
-    ];
-    let lower = trimmed.to_ascii_lowercase();
-    for (scheme, strip_port) in SCHEMES {
-        if lower.starts_with(scheme) {
-            let remainder = trim_git_suffix(trimmed[scheme.len()..].trim().trim_end_matches('/'));
-            let remainder = remainder.trim_prefix("git@");
-            return split_owner_repo(remainder, strip_port);
-        }
-    }
-    None
+    Some(GitHubRepoRef {
+        host: canonical_remote_host(&parsed.host),
+        port: parsed.port,
+        owner: owner.clone(),
+        name: name.clone(),
+    })
 }
 
 /// Hard upper bound for each parsed remote component (host, owner, name).
@@ -504,6 +494,7 @@ fn canonical_remote_host(host: &str) -> String {
 /// suffix is all digits; anything else keeps its `:` and is refused by the
 /// host rules, so trust decisions and display always agree with what the
 /// user actually configured.
+#[cfg(test)]
 fn split_owner_repo(host_and_path: &str, strip_port: bool) -> Option<GitHubRepoRef> {
     let (raw_host, path) = host_and_path.split_once('/')?;
     // Strip any userinfo, not just a literal "git@". A remote may embed a
@@ -535,6 +526,7 @@ fn split_owner_repo(host_and_path: &str, strip_port: bool) -> Option<GitHubRepoR
     }
     Some(GitHubRepoRef {
         host: canonical_remote_host(host),
+        port: None,
         owner: owner.to_string(),
         name: name.to_string(),
     })
@@ -631,10 +623,10 @@ pub fn is_github_host(host: &str) -> bool {
 /// `run` or `release`). On github.com it is omitted so the line stays exactly
 /// as documented.
 pub fn gh_repo_flag_value(remote: &GitHubRepoRef) -> String {
-    if remote.host.eq_ignore_ascii_case("github.com") {
+    if remote.host.eq_ignore_ascii_case("github.com") && remote.port.is_none() {
         remote.slug()
     } else {
-        format!("{}/{}/{}", remote.host, remote.owner, remote.name)
+        format!("{}/{}/{}", remote.authority(), remote.owner, remote.name)
     }
 }
 
@@ -659,17 +651,16 @@ pub struct NamedGitHubRemote {
     pub github: GitHubRepoRef,
 }
 
-/// Selects the trusted GitHub remote from `git remote -v` output, keeping
-/// the git remote name beside the parsed repository.
-///
-/// Only **fetch** URLs are eligible. `remote -v` lists every remote twice —
-/// a fetch line and a push line, told apart by the trailing `(fetch)` /
-/// `(push)` marker — and the push URL is whatever the user (or a crafted
-/// `.git/config`) pointed it at: trusting it would aim every gh call
-/// (`--repo`, Dependabot endpoints, checkout, issue creation) at a
-/// repository the user never pulls from. Origin wins over other remotes;
-/// among the rest, the first listed fetch URL is used.
-pub fn pick_named_github_remote(remote_v_output: &str) -> Option<NamedGitHubRemote> {
+/// Selects a trusted GitHub fetch remote from `git remote -v` output, honoring
+/// `preferred_remote` (persisted active remote) and `registry` (enterprise GHES
+/// host mappings) before falling back to `origin` or the first valid GitHub
+/// fetch remote.
+pub fn pick_named_github_remote_with_preference(
+    remote_v_output: &str,
+    preferred_remote: Option<&str>,
+    registry: &forge::ForgeHostRegistry,
+) -> Option<NamedGitHubRemote> {
+    let mut preferred: Option<NamedGitHubRemote> = None;
     let mut origin: Option<NamedGitHubRemote> = None;
     let mut first: Option<NamedGitHubRemote> = None;
     for line in remote_v_output.lines() {
@@ -686,14 +677,21 @@ pub fn pick_named_github_remote(remote_v_output: &str) -> Option<NamedGitHubRemo
             continue;
         }
         if let Some(parsed) = parse_github_remote_url(url) {
-            if is_github_host(&parsed.host) {
+            if registry.classify(&parsed.host) == Some(forge::ForgeKind::GitHub) {
                 let named = NamedGitHubRemote {
                     name: name.to_string(),
                     github: parsed,
                 };
-                if name == "origin" {
-                    origin = Some(named);
+                if preferred_remote.is_some_and(|pref| pref == name) && preferred.is_none() {
+                    preferred = Some(named);
                     break;
+                }
+                if name == "origin" && origin.is_none() {
+                    origin = Some(named);
+                    if preferred_remote.is_none() {
+                        break;
+                    }
+                    continue;
                 }
                 if first.is_none() {
                     first = Some(named);
@@ -701,7 +699,22 @@ pub fn pick_named_github_remote(remote_v_output: &str) -> Option<NamedGitHubRemo
             }
         }
     }
-    origin.or(first)
+    preferred.or(origin).or(first)
+}
+
+/// Selects the trusted GitHub remote from `git remote -v` output, keeping
+/// the git remote name beside the parsed repository.
+///
+/// Only **fetch** URLs are eligible. `remote -v` lists every remote twice —
+/// a fetch line and a push line, told apart by the trailing `(fetch)` /
+/// `(push)` marker — and the push URL is whatever the user (or a crafted
+/// `.git/config`) pointed it at: trusting it would aim every gh call
+/// (`--repo`, Dependabot endpoints, checkout, issue creation) at a
+/// repository the user never pulls from. Origin wins over other remotes;
+/// among the rest, the first listed fetch URL is used.
+pub fn pick_named_github_remote(remote_v_output: &str) -> Option<NamedGitHubRemote> {
+    let default_registry = forge::ForgeHostRegistry::default();
+    pick_named_github_remote_with_preference(remote_v_output, None, &default_registry)
 }
 
 /// Selects the trusted GitHub remote from `git remote -v` output.
@@ -716,7 +729,12 @@ pub fn pick_github_remote(remote_v_output: &str) -> Option<GitHubRepoRef> {
 pub fn discover_github_remote(repo_path: &str) -> Result<Option<GitHubRepoRef>, CommandError> {
     let repo = validate_repo(repo_path)?;
     let stdout = git_text(&repo, &["remote", "-v"])?;
-    Ok(pick_github_remote(&stdout))
+    let preferred = crate::tool_config::active_remote_for_repo(repo_path);
+    let registry = forge::configured_forge_hosts();
+    Ok(
+        pick_named_github_remote_with_preference(&stdout, preferred.as_deref(), &registry)
+            .map(|named| named.github),
+    )
 }
 
 #[derive(Debug, Deserialize)]
@@ -1705,10 +1723,10 @@ fn collect_alerts_worst_first(
 /// is needed because the REST endpoint path already names the repository;
 /// hostname pinning still matters for GitHub Enterprise remotes.
 pub(crate) fn api_host_flags(remote: &GitHubRepoRef) -> Vec<String> {
-    if remote.host.eq_ignore_ascii_case("github.com") {
+    if remote.host.eq_ignore_ascii_case("github.com") && remote.port.is_none() {
         Vec::new()
     } else {
-        vec!["--hostname".to_string(), remote.host.clone()]
+        vec!["--hostname".to_string(), remote.authority()]
     }
 }
 
@@ -3490,6 +3508,7 @@ mod tests {
     fn assembly_remote() -> GitHubRepoRef {
         GitHubRepoRef {
             host: "github.com".into(),
+            port: None,
             owner: "acme".into(),
             name: "alpha".into(),
         }
@@ -4105,6 +4124,7 @@ mod tests {
     fn test_gh_repo_flags_carry_host_inside_repo_for_ghes() {
         let remote = GitHubRepoRef {
             host: "github.example.com".into(),
+            port: None,
             owner: "acme".into(),
             name: "gitpulse".into(),
         };
@@ -4118,6 +4138,7 @@ mod tests {
         );
         let dot_com = GitHubRepoRef {
             host: "github.com".into(),
+            port: None,
             owner: "acme".into(),
             name: "gitpulse".into(),
         };
@@ -4131,6 +4152,7 @@ mod tests {
     fn test_checkout_pull_request_rejects_zero() {
         let remote = GitHubRepoRef {
             host: "github.com".into(),
+            port: None,
             owner: "acme".into(),
             name: "gitpulse".into(),
         };
@@ -4146,6 +4168,7 @@ mod tests {
     fn acme() -> GitHubRepoRef {
         GitHubRepoRef {
             host: "github.com".into(),
+            port: None,
             owner: "acme".into(),
             name: "gitpulse".into(),
         }
@@ -4476,6 +4499,7 @@ mod tests {
     fn gated_executors_render_their_line_from_the_shared_builders() {
         let remote = GitHubRepoRef {
             host: "acme.ghe.com".into(),
+            port: None,
             owner: "o".into(),
             name: "r".into(),
         };
@@ -5247,6 +5271,7 @@ mod tests {
     fn gh_api_calls_are_hostname_pinned_and_never_carry_repo_flag() {
         let dot_com = GitHubRepoRef {
             host: "github.com".into(),
+            port: None,
             owner: "acme".into(),
             name: "gitpulse".into(),
         };
@@ -5254,6 +5279,7 @@ mod tests {
 
         let ghes = GitHubRepoRef {
             host: "acme.ghe.com".into(),
+            port: None,
             owner: "acme".into(),
             name: "gitpulse".into(),
         };
@@ -6192,6 +6218,7 @@ mod non_ascii_tail_tests {
     fn issue_edit_and_state_argv_render_flags_safely() {
         let remote = GitHubRepoRef {
             host: "github.com".into(),
+            port: None,
             owner: "acme".into(),
             name: "repo".into(),
         };
@@ -6237,6 +6264,7 @@ mod non_ascii_tail_tests {
     fn outbox_issue_executors_validate_inputs_before_spawning() {
         let remote = GitHubRepoRef {
             host: "github.com".into(),
+            port: None,
             owner: "acme".into(),
             name: "repo".into(),
         };
@@ -6350,6 +6378,7 @@ mod non_ascii_tail_tests {
         let repo = crate::test_support::git_repo();
         let remote = GitHubRepoRef {
             host: "github.com".into(),
+            port: None,
             owner: "acme".into(),
             name: "repo".into(),
         };

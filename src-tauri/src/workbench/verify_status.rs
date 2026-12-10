@@ -490,6 +490,7 @@ mod tests {
     fn remote() -> GitHubRepoRef {
         GitHubRepoRef {
             host: "github.com".into(),
+            port: None,
             owner: "o".into(),
             name: "r".into(),
         }
@@ -769,6 +770,7 @@ mod tests {
     fn an_enterprise_host_is_pinned() {
         let ghe = GitHubRepoRef {
             host: "example.ghe.com".into(),
+            port: None,
             owner: "o".into(),
             name: "r".into(),
         };
