@@ -431,7 +431,9 @@ impl WorkbenchState {
 
     pub(crate) fn shutdown(&self) {
         let repeat = self.0.closed.swap(true, Ordering::AcqRel);
-        // The external-changes loop may be waiting out a hidden window.
+        // Background loops (external-changes, verification, ci-watch) may be
+        // waiting on the shared lifecycle beacon.
+        crate::lifecycle::wake_all();
         external_changes::wake();
         // Waiting requests are refused now rather than at their deadline.
         // Taking the lock orders this wake after any waiter's check of `closed`.

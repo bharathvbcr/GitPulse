@@ -46,7 +46,7 @@
 //! - A host that is shutting down stops the sweep without writing.
 
 use super::intake::{self, HELD_MARKER};
-use super::store_probe::FileId;
+use super::store_probe::{FileId, StoreWatcher};
 use super::verification_gate::{
     self as gate, Gate, Memo, Record, EVIDENCE_TYPE, STATE_COULD_NOT_RUN,
 };
@@ -65,6 +65,9 @@ pub(crate) const MAX_ACTIVE: usize = 2;
 /// as one that could not run. Manvi bounds a job at 15 minutes itself.
 const WAIT_LIMIT: Duration = Duration::from_secs(20 * 60);
 const SWEEP_PERIOD: Duration = Duration::from_secs(3);
+/// Relaxed sweep period when the main window is hidden or hibernated and no
+/// verifications are in flight.
+const IDLE_BACKGROUND_SWEEP_PERIOD: Duration = Duration::from_secs(30);
 const TARGET_PREFIX: &str = "verification-target: ";
 /// How long a landed-commit pass the gate held is left alone before the gate
 /// is asked again (the lane may be merged later).
@@ -264,6 +267,14 @@ pub(crate) struct Driver {
     attempts: HashMap<(String, String), Attempt>,
     /// Cards whose landed-commit pass the gate held, and when to ask again.
     landed_held: HashMap<(String, String), Instant>,
+    /// Whether at least one sweep has completed against the current profile.
+    swept_once: bool,
+    /// True when the last sweep deferred a git head/base check under load so
+    /// the next tick must retry even if `workbench.sqlite` did not change.
+    had_deferred: bool,
+    /// Count of `held_cards` queries executed (for unit tests).
+    #[cfg(test)]
+    held_cards_queries: u64,
 }
 
 /// What a sweep did, for the log line and for tests.
@@ -331,10 +342,73 @@ fn could_not_run_record(item_id: &str, request: &str, target: &Target, why: &str
 }
 
 impl Driver {
+    /// Clears the baseline so the next tick sweeps once (e.g. after a profile
+    /// disappears or is reopened).
+    pub(crate) fn reset_baseline(&mut self) {
+        self.swept_once = false;
+        self.had_deferred = false;
+    }
+
+    /// True when any `landed_held` retry deadline has elapsed by `now`.
+    pub(crate) fn has_due_landed_retry(&self, now: Instant) -> bool {
+        self.landed_held.values().any(|until| now >= *until)
+    }
+
+    /// Earliest pending `landed_held` retry deadline, if any.
+    pub(crate) fn next_landed_retry(&self) -> Option<Instant> {
+        self.landed_held.values().copied().min()
+    }
+
+    /// True when the driver should query `held_cards` on this tick.
+    pub(crate) fn should_sweep(&self, store_changed: bool, now: Instant) -> bool {
+        !self.swept_once
+            || store_changed
+            || !self.attempts.is_empty()
+            || self.had_deferred
+            || self.has_due_landed_retry(now)
+    }
+
+    /// Sleep duration until the next tick: relaxed while hidden/hibernated with
+    /// no active verifications, bounded by any pending `LANDED_RETRY` deadline.
+    pub(crate) fn next_wait(&self, now: Instant, background: bool) -> Duration {
+        let base = if background && self.attempts.is_empty() && !self.had_deferred {
+            IDLE_BACKGROUND_SWEEP_PERIOD
+        } else {
+            SWEEP_PERIOD
+        };
+        match self.next_landed_retry() {
+            Some(until) => base.min(
+                until
+                    .saturating_duration_since(now)
+                    .max(Duration::from_millis(100)),
+            ),
+            None => base,
+        }
+    }
+
+    /// Runs [`Self::sweep`] only when [`Self::should_sweep`] is true, skipping
+    /// `held_cards` (`items.list`) completely on unchanged idle ticks.
+    pub(crate) fn sweep_if_needed(
+        &mut self,
+        store: &Store,
+        backend: &dyn Backend,
+        store_changed: bool,
+    ) -> Option<Report> {
+        if !self.should_sweep(store_changed, backend.now()) {
+            return None;
+        }
+        Some(self.sweep(store, backend))
+    }
+
     /// One pass over the held cards. Never panics on a bad card: each card's
     /// failure is that card's only.
     pub(crate) fn sweep(&mut self, store: &Store, backend: &dyn Backend) -> Report {
         let mut report = Report::default();
+        self.had_deferred = false;
+        #[cfg(test)]
+        {
+            self.held_cards_queries += 1;
+        }
         let cards = match held_cards(store) {
             Ok(cards) => cards,
             Err(error) => {
@@ -342,6 +416,7 @@ impl Driver {
                 return report;
             }
         };
+        self.swept_once = true;
         let held: Vec<(&Value, Target, String)> = cards
             .iter()
             .filter_map(|card| {
@@ -408,6 +483,13 @@ impl Driver {
             item_id: id,
         };
         let step = decide(&facts);
+        if facts
+            .current_head
+            .as_ref()
+            .is_err_and(|e| git_question_unasked(e.message()))
+        {
+            self.had_deferred = true;
+        }
         match step {
             Step::Skip => {}
             Step::Wait => {
@@ -433,7 +515,9 @@ impl Driver {
                     }
                     // Same class as a deferred head read: the base was not
                     // read, so there is no verdict to store.
-                    Err(why) if git_question_unasked(why.message()) => {}
+                    Err(why) if git_question_unasked(why.message()) => {
+                        self.had_deferred = true;
+                    }
                     Err(why) => {
                         self.could_not_run(store, card, id, target, why.message(), report);
                     }
@@ -1150,36 +1234,156 @@ pub(crate) fn install(host: WorkbenchState) {
     if let Err(error) = crate::supervisor::spawn_service("workbench-verification", move || {
         let backend = HostBackend(host.clone());
         let mut driver = Driver::default();
+        let mut store_watcher = StoreWatcher::read_write();
+        let lifecycle = crate::lifecycle::shared();
         // Its own connection: a sweep waits on the sidecar, and the
         // board's reads must not queue behind that.
         let mut own: Option<(Store, FileId)> = None;
-        while host.check_open().is_ok() {
-            match host.ensure_existing_profile_upgraded() {
-                Ok(true) => {
-                    if let Some(open) = driver_store(host.profile_path().ok(), &mut own) {
-                        let report = driver.sweep(open, &backend);
-                        if report != Report::default() {
-                            log::info!(target: "workbench", "verification driver: {report:?}");
+        loop {
+            let seen = lifecycle.generation();
+            if host.check_open().is_err() {
+                break;
+            }
+            let now = backend.now();
+            let path = host.profile_path().ok();
+            let store_changed = match path.as_deref() {
+                Some(p) => match store_watcher.poll_status(p) {
+                    Ok(status) => status.should_refresh(),
+                    Err(_) => true,
+                },
+                None => false,
+            };
+            if own.is_none() || driver.should_sweep(store_changed, now) {
+                match host.ensure_existing_profile_upgraded() {
+                    Ok(true) => {
+                        if let Some(open) = driver_store(path, &mut own) {
+                            if let Some(report) =
+                                driver.sweep_if_needed(open, &backend, store_changed)
+                            {
+                                if report != Report::default() {
+                                    log::info!(target: "workbench", "verification driver: {report:?}");
+                                }
+                            }
                         }
                     }
-                }
-                Ok(false) => {
-                    own = None;
-                }
-                Err(error) => {
-                    own = None;
-                    log::warn!(
-                        target: "workbench",
-                        "verification driver waiting on profile gate: {}: {}",
-                        error.code,
-                        error.message
-                    );
+                    Ok(false) => {
+                        own = None;
+                        store_watcher.reset();
+                        driver.reset_baseline();
+                    }
+                    Err(error) => {
+                        own = None;
+                        store_watcher.reset();
+                        driver.reset_baseline();
+                        log::warn!(
+                            target: "workbench",
+                            "verification driver waiting on profile gate: {}: {}",
+                            error.code,
+                            error.message
+                        );
+                    }
                 }
             }
-            std::thread::sleep(SWEEP_PERIOD);
+            let wait = driver.next_wait(backend.now(), lifecycle.is_background());
+            lifecycle.wait(seen, wait);
         }
     }) {
         log::warn!(target: "workbench", "verification driver did not start: {error}");
+    }
+}
+
+#[cfg(test)]
+mod gating_tests {
+    use super::*;
+    use std::cell::Cell;
+
+    struct IdleBackend {
+        now: Cell<Instant>,
+        memo: Memo,
+    }
+
+    impl IdleBackend {
+        fn new() -> Self {
+            Self {
+                now: Cell::new(Instant::now()),
+                memo: Memo::new(),
+            }
+        }
+    }
+
+    impl Backend for IdleBackend {
+        fn start(&self, _params: Value) -> Result<Value, WorkbenchError> {
+            Ok(json!({}))
+        }
+        fn head_of(&self, _worktree: &str) -> Result<String, CommandError> {
+            Err(CommandError::from("not a repo"))
+        }
+        fn base_of(&self, _worktree: &str, _head: &str) -> Result<String, CommandError> {
+            Err(CommandError::from("not a repo"))
+        }
+        fn now(&self) -> Instant {
+            self.now.get()
+        }
+        fn cancelled(&self) -> bool {
+            false
+        }
+        fn memo(&self) -> &Memo {
+            &self.memo
+        }
+    }
+
+    #[test]
+    fn skips_held_cards_queries_on_unchanged_idle_ticks_and_refreshes_on_external_commit() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("workbench.sqlite");
+        let host = WorkbenchState::for_profile(&path);
+        // Seed the profile so workbench.sqlite exists in WAL mode.
+        host.board_request("items.list", r#"{"limit":1,"query":""}"#)
+            .unwrap();
+
+        let store = Store::open_existing(&path).unwrap();
+        let backend = IdleBackend::new();
+        let mut driver = Driver::default();
+        let mut watcher = StoreWatcher::read_write();
+
+        // First poll opens baseline -> initial sweep runs once.
+        let changed = watcher.poll_status(&path).unwrap().should_refresh();
+        assert!(changed);
+        assert!(driver.sweep_if_needed(&store, &backend, changed).is_some());
+        assert_eq!(driver.held_cards_queries, 1);
+
+        // Consecutive unchanged idle ticks must execute zero held_cards / items.list queries.
+        for _ in 0..5 {
+            let changed = watcher.poll_status(&path).unwrap().should_refresh();
+            assert!(!changed);
+            assert!(driver.sweep_if_needed(&store, &backend, changed).is_none());
+        }
+        assert_eq!(
+            driver.held_cards_queries, 1,
+            "unchanged idle ticks must not query held_cards"
+        );
+
+        // Relaxed background sleep when hidden/hibernated with no active attempts.
+        assert_eq!(
+            driver.next_wait(backend.now(), true),
+            IDLE_BACKGROUND_SWEEP_PERIOD
+        );
+        assert_eq!(driver.next_wait(backend.now(), false), SWEEP_PERIOD);
+
+        // Simulated external SQLite commit triggers an immediate sweep on the next tick.
+        let external = rusqlite::Connection::open(&path).unwrap();
+        external
+            .execute_batch("CREATE TABLE IF NOT EXISTS _ext_probe(v INTEGER); INSERT INTO _ext_probe(v) VALUES (1);")
+            .unwrap();
+        drop(external);
+
+        let changed = watcher.poll_status(&path).unwrap().should_refresh();
+        assert!(
+            changed,
+            "external SQLite commit must be detected by StoreWatcher"
+        );
+        assert!(driver.sweep_if_needed(&store, &backend, changed).is_some());
+        assert_eq!(driver.held_cards_queries, 2);
     }
 }
 

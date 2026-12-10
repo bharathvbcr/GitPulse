@@ -58,6 +58,7 @@ pub mod isolation;
 pub mod lappi;
 pub mod leak_scan;
 pub mod ledger;
+pub(crate) mod lifecycle;
 pub mod limits;
 pub mod listeners;
 #[cfg(unix)]
@@ -634,7 +635,7 @@ pub fn run() {
                     log::error!(target: "setup", "main window creation failed: {error}");
                 }
                 if is_background && !skip_main_on_bg {
-                    workbench::external_changes::note_main_window_on_screen(false);
+                    lifecycle::note_main_window_on_screen(false);
                     #[cfg(target_os = "macos")]
                     {
                         let _ = app

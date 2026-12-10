@@ -30,12 +30,13 @@
 #[doc(hidden)]
 pub mod bench_seam;
 
-use super::store_probe::{ChangeProbe, FileId};
+#[cfg(test)]
+use super::store_probe::wal_of;
+use super::store_probe::StoreWatcher;
 use super::WorkbenchState;
+use crate::lifecycle::LifecycleBeacon;
 use std::path::Path;
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Condvar, Mutex};
-use std::time::{Duration, Instant, SystemTime};
+use std::time::{Duration, Instant};
 use tauri::{Emitter, Manager};
 
 const VISIBLE_PERIOD: Duration = Duration::from_millis(1_000);
@@ -45,108 +46,52 @@ const MIN_WAIT: Duration = Duration::from_millis(1);
 /// cover every way this app shows and hides the window; the operating system
 /// minimising it is not one of them, and that only costs cheap passes.
 const VERIFY_EVERY: Duration = Duration::from_secs(30);
-/// A file written this recently when it was last looked at is read regardless
-/// of whether its size and modification time moved: a second write inside the
-/// filesystem's timestamp granularity would leave both as they were. The same
-/// "racy" rule git applies to its index.
-const RACY: Duration = Duration::from_secs(2);
 
-/// What the loop waits on: the window's state as events have said it, and a
-/// counter that moves on every such event (and on shutdown).
-///
-/// The counter is what makes a wait safe. The loop reads it *before* it looks
-/// at the window and waits for it to differ from what it read, so an event that
-/// lands anywhere after that read either shows in the look or ends the wait at
-/// once; there is no gap for it to fall through. The wait runs to a deadline
-/// around a condition variable, so a spurious wakeup is only a re-check.
-pub(crate) struct Beacon {
-    on_screen: AtomicBool,
-    /// Moves on every event. Held while `on_screen` is written, so the two
-    /// are never seen out of step by [`Beacon::correct`].
-    generation: Mutex<u64>,
-    moved: Condvar,
-}
+/// What the loop waits on: the shared lifecycle beacon's visibility state and
+/// generation counter.
+pub(crate) struct Beacon(LifecycleBeacon);
 
 impl Beacon {
     /// `on_screen` is the state before any event has said otherwise.
     pub(crate) const fn new(on_screen: bool) -> Self {
-        Self {
-            on_screen: AtomicBool::new(on_screen),
-            generation: Mutex::new(0),
-            moved: Condvar::new(),
-        }
+        Self(LifecycleBeacon::new(on_screen, false))
     }
 
-    /// An event said the window is, or is not, on screen. Every event counts,
-    /// including one that repeats the current state, because a real query that
-    /// is in flight may have read the state before it.
     pub(crate) fn set_on_screen(&self, on_screen: bool) {
-        let mut generation = crate::supervisor::lock_or_recover(&self.generation);
-        self.on_screen.store(on_screen, Ordering::Release);
-        *generation = generation.wrapping_add(1);
-        self.moved.notify_all();
+        self.0.set_on_screen(on_screen);
     }
 
-    /// Ends the wait without a window event: the host is shutting down.
     pub(crate) fn wake(&self) {
-        let mut generation = crate::supervisor::lock_or_recover(&self.generation);
-        *generation = generation.wrapping_add(1);
-        self.moved.notify_all();
+        self.0.wake();
     }
 
     fn on_screen(&self) -> bool {
-        self.on_screen.load(Ordering::Acquire)
+        self.0.on_screen()
     }
 
     fn generation(&self) -> u64 {
-        *crate::supervisor::lock_or_recover(&self.generation)
+        self.0.generation()
     }
 
-    /// Replaces the state with a real query's answer, unless an event arrived
-    /// after `seen`: that event is newer than the answer.
     fn correct(&self, seen: u64, real: bool) {
-        let generation = crate::supervisor::lock_or_recover(&self.generation);
-        if *generation == seen {
-            self.on_screen.store(real, Ordering::Release);
-        }
+        self.0.correct_on_screen(seen, real);
     }
 
-    /// Blocks until the counter differs from `seen` or `timeout` passes, and
-    /// says whether it moved.
     fn wait(&self, seen: u64, timeout: Duration) -> bool {
-        let deadline = Instant::now().checked_add(timeout);
-        let mut generation = crate::supervisor::lock_or_recover(&self.generation);
-        loop {
-            if *generation != seen {
-                return true;
-            }
-            let left = deadline.map_or(timeout, |at| at.saturating_duration_since(Instant::now()));
-            if left.is_zero() {
-                return false;
-            }
-            generation = self
-                .moved
-                .wait_timeout(generation, left)
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .0;
-        }
+        self.0.wait(seen, timeout)
     }
 }
 
-/// The window's state as events have last said it. Starts true because the
-/// window is created visible; `--background` launches say otherwise as soon as
-/// they hide it.
-static BEACON: Beacon = Beacon::new(true);
-
 /// Records that the main window was shown, focused or hidden, and wakes the
 /// loop if it is waiting out a hidden window.
+#[allow(dead_code)]
 pub(crate) fn note_main_window_on_screen(on_screen: bool) {
-    BEACON.set_on_screen(on_screen);
+    crate::lifecycle::note_main_window_on_screen(on_screen);
 }
 
 /// Wakes the loop so it sees that the host closed.
 pub(crate) fn wake() {
-    BEACON.wake();
+    crate::lifecycle::wake_all();
 }
 
 /// The window's state for the polling loop: the last event's word, replaced by
@@ -185,14 +130,14 @@ pub(crate) fn install(app: &tauri::AppHandle) {
     let host = app.state::<WorkbenchState>().inner().clone();
     let app = app.clone();
     if let Err(error) = crate::supervisor::spawn_service("workbench-external-changes", move || {
-        drive(
+        drive_lifecycle(
             &mut Live {
                 host: host.clone(),
                 app: app.clone(),
                 watcher: Watcher::default(),
                 retention: super::retention::Retention::new(),
             },
-            &BEACON,
+            crate::lifecycle::shared(),
         )
     }) {
         log::warn!(target: "workbench", "external change watcher did not start: {error}");
@@ -220,6 +165,51 @@ pub(crate) trait Env {
     /// replaces this to run on a clock of its own.
     fn wait(&mut self, beacon: &Beacon, seen: u64, timeout: Duration) {
         beacon.wait(seen, timeout);
+    }
+}
+
+/// Drives [`Live`] against the process-wide [`LifecycleBeacon`].
+fn drive_lifecycle(env: &mut Live, beacon: &LifecycleBeacon) {
+    let mut last_error: Option<String> = None;
+    let mut presence = Presence { verified: None };
+    loop {
+        let seen = beacon.generation();
+        if !env.is_open() {
+            break;
+        }
+        let now = env.now();
+        env.retention_tick(now);
+        let on_screen = {
+            if presence.next_verify_in(now).is_zero() {
+                presence.verified = Some(now);
+                beacon.correct_on_screen(seen, env.query_window());
+            }
+            beacon.on_screen()
+        };
+        if !on_screen {
+            let due = presence
+                .next_verify_in(now)
+                .min(env.retention_next_in(now))
+                .max(MIN_WAIT);
+            beacon.wait(seen, due);
+            continue;
+        }
+        match env.poll() {
+            Ok(true) => {
+                last_error = None;
+                if let Err(error) = env.announce() {
+                    log::warn!(target: "workbench", "external change notification failed: {error}");
+                }
+            }
+            Ok(false) => last_error = None,
+            Err(error) => {
+                if last_error.as_deref() != Some(error.as_str()) {
+                    log::warn!(target: "workbench", "external change watcher: {error}");
+                }
+                last_error = Some(error);
+            }
+        }
+        beacon.wait(seen, VISIBLE_PERIOD);
     }
 }
 
@@ -314,121 +304,31 @@ impl Env for Live {
     }
 }
 
-/// One read-only observer of the profile's commit counter.
+/// One read-only observer of the profile's commit counter, backed by the
+/// shared [`StoreWatcher`].
 #[derive(Default)]
-pub(crate) struct Watcher {
-    connection: Option<ChangeProbe>,
-    last: Option<i64>,
-    /// What the files looked like when `last` was read, and when that was.
-    seen: Option<(Fingerprint, SystemTime)>,
-    /// `PRAGMA data_version` reads, for a test to count.
-    reads: u64,
-}
-
-/// Size and modification time of one file.
-type Stamp = (u64, Option<SystemTime>);
-
-/// The database and its write-ahead log, as `stat` sees them.
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-struct Fingerprint {
-    database: Stamp,
-    wal: Option<Stamp>,
-}
-
-impl Fingerprint {
-    fn of(database: &std::fs::Metadata, path: &Path) -> Self {
-        let stamp = |meta: &std::fs::Metadata| (meta.len(), meta.modified().ok());
-        Self {
-            database: stamp(database),
-            wal: std::fs::metadata(wal_of(path)).ok().as_ref().map(stamp),
-        }
-    }
-
-    /// True when a file was written close enough to `looked_at` that an
-    /// unchanged fingerprint proves nothing (see [`RACY`]). A file with no
-    /// modification time, or one from the future, is always racy.
-    fn racy(&self, looked_at: SystemTime) -> bool {
-        [Some(self.database), self.wal]
-            .into_iter()
-            .flatten()
-            .any(|(_, modified)| match modified {
-                None => true,
-                Some(at) => looked_at.duration_since(at).map_or(true, |age| age < RACY),
-            })
-    }
-}
+pub(crate) struct Watcher(StoreWatcher);
 
 impl Watcher {
     /// True when another connection committed since the previous poll.
-    ///
-    /// The first successful poll only takes a baseline. A missing profile is
-    /// "nothing to report", and is never created. A profile replaced on disk
-    /// is reopened, and that replacement itself counts as a change.
-    ///
-    /// A profile whose files look exactly as they did when the counter was
-    /// last read, and were not written in the moments before, is not asked
-    /// again: nothing can have committed without touching them.
     pub(crate) fn poll(&mut self, path: &Path) -> Result<bool, String> {
-        let meta = match std::fs::metadata(path) {
-            Ok(meta) => meta,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-                self.seen = None;
-                let had = self.connection.take().is_some();
-                return Ok(had);
-            }
-            Err(error) => return Err(format!("cannot inspect {}: {error}", path.display())),
-        };
-        let identity = FileId::of_metadata(&meta);
-        let replaced = self
-            .connection
-            .as_ref()
-            .is_some_and(|probe| probe.opened_as().replaced_by(&identity));
-        if replaced {
-            self.connection = None;
-        }
-        if self.connection.is_none() {
-            self.connection = Some(open(path)?);
-            self.last = None;
-            self.seen = None;
-        }
-        let fingerprint = Fingerprint::of(&meta, path);
-        if let Some((before, looked_at)) = self.seen {
-            if before == fingerprint && !fingerprint.racy(looked_at) {
-                return Ok(false);
-            }
-        }
-        let probe = self.connection.as_ref().expect("connection just ensured");
-        self.reads += 1;
-        let version = match probe.data_version() {
-            Ok(version) => version,
-            Err(error) => {
-                self.connection = None;
-                self.seen = None;
-                return Err(error);
-            }
-        };
-        let changed = replaced || self.last.is_some_and(|last| last != version);
-        self.last = Some(version);
-        self.seen = Some((fingerprint, SystemTime::now()));
-        Ok(changed)
+        self.0.poll(path)
     }
-}
 
-/// The write-ahead log beside `path`, which is where a WAL-mode commit lands.
-fn wal_of(path: &Path) -> std::path::PathBuf {
-    let mut name = path.as_os_str().to_os_string();
-    name.push("-wal");
-    name.into()
-}
+    #[cfg(test)]
+    fn reads(&self) -> u64 {
+        self.0.reads()
+    }
 
-fn open(path: &Path) -> Result<ChangeProbe, String> {
-    use rusqlite::OpenFlags;
-    // No SQLITE_OPEN_CREATE: launching the app must not create a profile.
-    ChangeProbe::open(
-        path,
-        OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NO_MUTEX,
-        Duration::from_millis(250),
-    )
+    #[cfg(test)]
+    fn seen_fingerprint(&self) -> Option<super::store_probe::Fingerprint> {
+        self.0.seen_fingerprint()
+    }
+
+    #[cfg(test)]
+    fn clear_seen(&mut self) {
+        self.0.clear_seen();
+    }
 }
 
 #[cfg(test)]
@@ -541,15 +441,15 @@ mod tests {
         // within seconds in the running app, and take one pass over the result.
         settle(&path);
         assert!(!watcher.poll(&path).unwrap());
-        let before = watcher.reads;
+        let before = watcher.reads();
         for _ in 0..6 {
             assert!(!watcher.poll(&path).unwrap());
         }
         assert_eq!(
-            watcher.reads - before,
+            watcher.reads() - before,
             0,
             "an unchanged profile was read {} times in 6 polls",
-            watcher.reads - before
+            watcher.reads() - before
         );
     }
 
@@ -564,12 +464,12 @@ mod tests {
         watcher.poll(&path).unwrap();
         settle(&path);
         watcher.poll(&path).unwrap();
-        let settled = watcher.seen.map(|(fingerprint, _)| fingerprint);
+        let settled = watcher.seen_fingerprint();
         assert!(settled.is_some());
         for _ in 0..3 {
-            watcher.seen = None;
+            watcher.clear_seen();
             watcher.poll(&path).unwrap();
-            assert_eq!(watcher.seen.map(|(fingerprint, _)| fingerprint), settled);
+            assert_eq!(watcher.seen_fingerprint(), settled);
         }
     }
 
@@ -584,7 +484,7 @@ mod tests {
         for _ in 0..3 {
             assert!(!watcher.poll(&path).unwrap());
         }
-        assert_eq!(watcher.reads, 3);
+        assert_eq!(watcher.reads(), 3);
     }
 
     #[test]
@@ -970,7 +870,7 @@ mod tests {
     #[test]
     fn the_counter_wraps_without_losing_a_wakeup() {
         let beacon = Beacon::new(false);
-        *beacon.generation.lock().unwrap() = u64::MAX;
+        *beacon.0.generation_mutex().lock().unwrap() = u64::MAX;
         let seen = beacon.generation();
         beacon.wake();
         assert_eq!(beacon.generation(), 0);
@@ -982,11 +882,11 @@ mod tests {
         let beacon = std::sync::Arc::new(Beacon::new(false));
         let poisoner = std::sync::Arc::clone(&beacon);
         let _ = std::thread::spawn(move || {
-            let _held = poisoner.generation.lock().unwrap();
+            let _held = poisoner.0.generation_mutex().lock().unwrap();
             panic!("poison the beacon");
         })
         .join();
-        assert!(beacon.generation.is_poisoned());
+        assert!(beacon.0.generation_mutex().is_poisoned());
         let seen = beacon.generation();
         assert!(!beacon.wait(seen, Duration::from_millis(5)));
         beacon.set_on_screen(true);

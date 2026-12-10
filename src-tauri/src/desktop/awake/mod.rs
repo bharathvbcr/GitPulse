@@ -69,6 +69,8 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 const MONITOR_TICK: Duration = Duration::from_secs(2);
 const IDLE_TICK: Duration = Duration::from_secs(15);
 const IDLE_AUTO_AGENTS_TICK: Duration = Duration::from_secs(5);
+const HIBERNATED_IDLE_TICK: Duration = Duration::from_secs(60);
+const HIBERNATED_IDLE_AUTO_AGENTS_TICK: Duration = Duration::from_secs(20);
 const SUDOERS_CACHE_TTL: Duration = Duration::from_secs(60);
 const PRIMARY_WIFI_RETRY_INTERVAL: Duration = Duration::from_secs(30);
 
@@ -78,6 +80,36 @@ static GLOBAL_MANAGER: OnceLock<Arc<AwakeManager>> = OnceLock::new();
 /// Lock-free active-session flag queried every tick by `sysload::sampler`.
 pub fn is_session_active() -> bool {
     SESSION_ACTIVE.load(Ordering::Acquire)
+}
+
+/// Wakes the monitor loop immediately when the main WebView exits hibernation
+/// so relaxed idle timers do not delay auto-awake detection.
+pub(crate) fn wake_on_hibernation_exit() {
+    if let Some(manager) = GLOBAL_MANAGER.get() {
+        manager.notify_monitor();
+    }
+}
+
+/// Computes the monitor loop wait interval, relaxing idle ticks while
+/// `APP_HIBERNATED` is true and no Keep Awake session is active.
+fn monitor_wait_interval(
+    session_active: bool,
+    auto_agents_enabled: bool,
+    hibernated: bool,
+) -> Duration {
+    if session_active {
+        MONITOR_TICK
+    } else if auto_agents_enabled {
+        if hibernated {
+            HIBERNATED_IDLE_AUTO_AGENTS_TICK
+        } else {
+            IDLE_AUTO_AGENTS_TICK
+        }
+    } else if hibernated {
+        HIBERNATED_IDLE_TICK
+    } else {
+        IDLE_TICK
+    }
 }
 
 /// Returns the process-wide `AwakeManager` singleton.
@@ -1236,6 +1268,10 @@ impl AwakeManager {
         let config_dir = { self.lock_inner().config_dir.clone() };
         let mut sensor = OsSensor::new(&config_dir);
         while !self.shutdown_flag.load(Ordering::Acquire) {
+            let seen_gen = *self
+                .wake_lock
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
             if self.audio_reconnect_pending.swap(false, Ordering::AcqRel) {
                 self.restore_reconnected_audio();
             }
@@ -1247,18 +1283,18 @@ impl AwakeManager {
             }
 
             let still_active = self.lock_inner().session.is_some();
-            let timeout = if still_active {
-                MONITOR_TICK
-            } else if crate::tool_config::awake_settings().auto_agents_enabled {
-                IDLE_AUTO_AGENTS_TICK
-            } else {
-                IDLE_TICK
-            };
+            let timeout = monitor_wait_interval(
+                still_active,
+                crate::tool_config::awake_settings().auto_agents_enabled,
+                crate::lifecycle::is_hibernated(),
+            );
             let guard = self
                 .wake_lock
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner);
-            let _ = self.wake_cvar.wait_timeout(guard, timeout);
+            if *guard == seen_gen && !self.shutdown_flag.load(Ordering::Acquire) {
+                let _ = self.wake_cvar.wait_timeout(guard, timeout);
+            }
         }
     }
 
@@ -2659,5 +2695,53 @@ mod tests {
                 Some(EndOutcome::Restored)
             );
         }
+    }
+
+    #[test]
+    fn monitor_wait_interval_relaxes_while_hibernated_and_idle() {
+        // Active session always stays at MONITOR_TICK even when hibernated.
+        assert_eq!(monitor_wait_interval(true, true, true), MONITOR_TICK);
+        assert_eq!(monitor_wait_interval(true, false, true), MONITOR_TICK);
+
+        // Idle + not hibernated uses standard ticks.
+        assert_eq!(
+            monitor_wait_interval(false, true, false),
+            IDLE_AUTO_AGENTS_TICK
+        );
+        assert_eq!(monitor_wait_interval(false, false, false), IDLE_TICK);
+
+        // Idle + hibernated relaxes both auto-agents and plain idle intervals.
+        assert_eq!(
+            monitor_wait_interval(false, true, true),
+            HIBERNATED_IDLE_AUTO_AGENTS_TICK
+        );
+        assert_eq!(
+            monitor_wait_interval(false, false, true),
+            HIBERNATED_IDLE_TICK
+        );
+        assert!(HIBERNATED_IDLE_AUTO_AGENTS_TICK > IDLE_AUTO_AGENTS_TICK);
+        assert!(HIBERNATED_IDLE_TICK > IDLE_TICK);
+    }
+
+    #[test]
+    fn wake_cvar_wakes_immediately_on_hibernation_exit() {
+        let dir = tempfile::tempdir().unwrap();
+        let mgr = Arc::new(AwakeManager::new(dir.path().to_path_buf()));
+        let seen_gen = *mgr.wake_lock.lock().unwrap();
+        let waiter = Arc::clone(&mgr);
+        let start = Instant::now();
+        let handle = std::thread::spawn(move || {
+            let guard = waiter.wake_lock.lock().unwrap();
+            if *guard == seen_gen {
+                let _ = waiter.wake_cvar.wait_timeout(guard, HIBERNATED_IDLE_TICK);
+            }
+        });
+        std::thread::sleep(Duration::from_millis(20));
+        mgr.notify_monitor();
+        handle.join().unwrap();
+        assert!(
+            start.elapsed() < Duration::from_secs(2),
+            "hibernation exit must wake monitor waiter immediately via wake_cvar"
+        );
     }
 }

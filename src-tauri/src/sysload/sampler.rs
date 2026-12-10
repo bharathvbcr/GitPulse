@@ -56,8 +56,12 @@ fn notify_wake() {
 /// immediately to restore the activity token and normal cadence.
 pub fn set_app_hibernated(hibernated: bool) {
     let prev = APP_HIBERNATED.swap(hibernated, Ordering::SeqCst);
+    crate::lifecycle::set_hibernated(hibernated);
     if prev != hibernated {
         notify_wake();
+        if !hibernated {
+            crate::desktop::awake::wake_on_hibernation_exit();
+        }
     }
 }
 
@@ -101,25 +105,106 @@ pub fn active_agent_work_present(dir: &Path) -> bool {
     false
 }
 
-fn active_workbench_runs_present(db_path: &Path) -> bool {
-    if !db_path.is_file() {
-        return false;
+/// Persistent read-only `StoreWatcher` + cached result for `work_runs` checks,
+/// avoiding fresh `rusqlite::Connection` opens and table queries on idle ticks.
+struct WorkbenchRunsCache {
+    watcher: crate::workbench::store_probe::StoreWatcher,
+    cached: Option<bool>,
+    /// Earliest `expires_at` among active `prepared` runs when no live run is
+    /// present; once `now_s >= exp`, the cache is invalidated and re-queried.
+    next_prepared_expiry: Option<i64>,
+    path: Option<PathBuf>,
+    #[cfg(test)]
+    queries: u64,
+}
+
+impl WorkbenchRunsCache {
+    fn new() -> Self {
+        Self {
+            watcher: crate::workbench::store_probe::StoreWatcher::read_only(Duration::from_millis(
+                50,
+            )),
+            cached: None,
+            next_prepared_expiry: None,
+            path: None,
+            #[cfg(test)]
+            queries: 0,
+        }
     }
-    let flags =
-        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX;
-    let Ok(conn) = rusqlite::Connection::open_with_flags(db_path, flags) else {
-        return false;
-    };
-    let _ = conn.busy_timeout(Duration::from_millis(50));
+
+    fn check(&mut self, db_path: &Path, now_s: i64) -> bool {
+        if self.path.as_deref() != Some(db_path) {
+            self.watcher.reset();
+            self.cached = None;
+            self.next_prepared_expiry = None;
+            self.path = Some(db_path.to_path_buf());
+        }
+        let status = match self.watcher.poll_status(db_path) {
+            Ok(status) => status,
+            Err(_) => {
+                self.cached = None;
+                self.next_prepared_expiry = None;
+                return false;
+            }
+        };
+        if matches!(
+            status,
+            crate::workbench::store_probe::PollStatus::Missing
+                | crate::workbench::store_probe::PollStatus::Vanished
+        ) {
+            self.cached = Some(false);
+            self.next_prepared_expiry = None;
+            return false;
+        }
+        let expired = self.next_prepared_expiry.is_some_and(|exp| now_s >= exp);
+        if !status.should_refresh() && !expired {
+            if let Some(cached) = self.cached {
+                return cached;
+            }
+        }
+        let Some(conn) = self.watcher.connection() else {
+            self.cached = Some(false);
+            self.next_prepared_expiry = None;
+            return false;
+        };
+        #[cfg(test)]
+        {
+            self.queries += 1;
+        }
+        let row = conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM work_runs WHERE state IN ('starting','running','unresolved')), (SELECT MIN(expires_at) FROM work_runs WHERE state = 'prepared' AND expires_at > ?1)",
+            rusqlite::params![now_s],
+            |row| Ok((row.get::<_, bool>(0)?, row.get::<_, Option<i64>>(1)?)),
+        );
+        match row {
+            Ok((has_live, min_prepared_expiry)) => {
+                let active = has_live || min_prepared_expiry.is_some();
+                self.cached = Some(active);
+                self.next_prepared_expiry = if has_live { None } else { min_prepared_expiry };
+                active
+            }
+            Err(_) => {
+                self.cached = Some(false);
+                self.next_prepared_expiry = None;
+                false
+            }
+        }
+    }
+}
+
+fn workbench_runs_cache() -> &'static Mutex<WorkbenchRunsCache> {
+    static CACHE: OnceLock<Mutex<WorkbenchRunsCache>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(WorkbenchRunsCache::new()))
+}
+
+fn active_workbench_runs_present(db_path: &Path) -> bool {
     let now_s = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0i64, |d| d.as_secs() as i64);
-    conn.query_row(
-        "SELECT EXISTS(SELECT 1 FROM work_runs WHERE state IN ('starting','running','unresolved') OR (state='prepared' AND expires_at>?1))",
-        rusqlite::params![now_s],
-        |row| row.get::<_, bool>(0),
-    )
-    .unwrap_or(false)
+    let mut cache = workbench_runs_cache()
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner);
+    cache.check(db_path, now_s)
 }
 
 fn active_agent_terminals_present(dir: &Path) -> bool {
@@ -2698,5 +2783,71 @@ mod tests {
         );
         sampler.stop();
         assert_eq!(live.load(Ordering::SeqCst), 0);
+    }
+
+    #[test]
+    fn workbench_runs_cache_reuses_one_connection_and_updates_on_commit_and_expiry() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("workbench.sqlite");
+
+        // Missing file returns false without creating it.
+        let mut cache = WorkbenchRunsCache::new();
+        assert!(!cache.check(&db_path, 1_000));
+        assert!(!db_path.exists());
+        assert_eq!(cache.watcher.opens(), 0);
+
+        // Create WAL database with work_runs table.
+        let writer = rusqlite::Connection::open(&db_path).unwrap();
+        writer
+            .execute_batch(
+                "PRAGMA journal_mode=WAL;
+                 CREATE TABLE work_runs (id TEXT PRIMARY KEY, state TEXT NOT NULL, expires_at INTEGER);",
+            )
+            .unwrap();
+
+        // First sight opens one read-only connection and queries once.
+        assert!(!cache.check(&db_path, 1_000));
+        assert_eq!(cache.watcher.opens(), 1);
+        assert_eq!(cache.queries, 1);
+
+        // Consecutive unchanged idle ticks reuse the connection and run zero queries.
+        for _ in 0..5 {
+            assert!(!cache.check(&db_path, 1_005));
+        }
+        assert_eq!(cache.watcher.opens(), 1);
+        assert_eq!(
+            cache.queries, 1,
+            "unchanged idle ticks must reuse cached boolean without querying work_runs"
+        );
+
+        // External commit adding a running row updates immediately without opening a new connection.
+        writer
+            .execute(
+                "INSERT INTO work_runs (id, state, expires_at) VALUES ('r1', 'running', NULL)",
+                [],
+            )
+            .unwrap();
+        assert!(cache.check(&db_path, 1_010));
+        assert_eq!(cache.watcher.opens(), 1);
+        assert_eq!(cache.queries, 2);
+
+        // External commit replacing running row with a prepared row expiring at t=2000.
+        writer
+            .execute(
+                "UPDATE work_runs SET state = 'prepared', expires_at = 2000 WHERE id = 'r1'",
+                [],
+            )
+            .unwrap();
+        assert!(cache.check(&db_path, 1_500));
+        assert_eq!(cache.queries, 3);
+
+        // Before expiry, cache is reused without querying.
+        assert!(cache.check(&db_path, 1_999));
+        assert_eq!(cache.queries, 3);
+
+        // At/after prepared run expiry, cache invalidates and returns false without a DB write.
+        assert!(!cache.check(&db_path, 2_000));
+        assert_eq!(cache.queries, 4);
+        assert_eq!(cache.watcher.opens(), 1);
     }
 }

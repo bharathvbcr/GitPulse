@@ -899,7 +899,7 @@ pub fn finalize_hibernate_destroy<R: Runtime>(
         }
     }
 
-    crate::workbench::external_changes::note_main_window_on_screen(false);
+    crate::lifecycle::note_main_window_on_screen(false);
     desktop.hibernation.set_main_ready(false);
     super::exit::disarm(app, "the main window is hibernating");
 
@@ -926,7 +926,7 @@ pub fn complete_hibernated_transition<R: Runtime>(app: &AppHandle<R>) {
     if !desktop.hibernation.record_hibernate(now_ms()) {
         return;
     }
-    crate::workbench::external_changes::note_main_window_on_screen(false);
+    crate::lifecycle::note_main_window_on_screen(false);
     crate::sysload::sampler::set_app_hibernated(true);
 
     let trim_app = app.clone();
@@ -1032,7 +1032,7 @@ pub fn main_ready<R: Runtime>(app: &AppHandle<R>) -> WakePayload {
         .map(|desktop| desktop.hibernation.finish_wake(!tray_hidden))
         .unwrap_or_default();
     crate::sysload::sampler::set_app_hibernated(false);
-    crate::workbench::external_changes::note_main_window_on_screen(on_screen);
+    crate::lifecycle::note_main_window_on_screen(on_screen);
 
     if !drained.is_empty() {
         let replay_app = app.clone();

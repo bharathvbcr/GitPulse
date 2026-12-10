@@ -44,6 +44,7 @@
 //! run, and a signal carries no authority over a task, a run or a proposal.
 
 use super::intake;
+use super::store_probe::{FileId, StoreWatcher};
 use super::{query, WorkbenchError, WorkbenchState};
 use crate::github::outcome::{Finished, RunOutcome};
 use crate::github::GitHubRunsReport;
@@ -77,6 +78,8 @@ const MAX_ATTEMPTS: u8 = 3;
 /// Run pages read per sweep, 200 runs each, newest first.
 const MAX_PAGES: usize = 3;
 const SWEEP_PERIOD: Duration = Duration::from_secs(5);
+/// Relaxed sweep period when hidden or hibernated with no watched runs.
+const IDLE_BACKGROUND_SWEEP_PERIOD: Duration = Duration::from_secs(30);
 const ATTEMPT_PREFIX: &str = "refs/heads/gitpulse/";
 
 /// A run the watcher is following: where it works and what CI should say about it.
@@ -296,6 +299,9 @@ pub(crate) struct Watcher {
     /// health that has not changed is not re-recorded on every wake: each
     /// `note_degraded` logs an error and counts one more failure.
     reported: Option<Option<String>>,
+    /// Number of `watch_set` (`runs.list`) refreshes executed (for unit tests).
+    #[cfg(test)]
+    watch_set_queries: u64,
 }
 
 /// The subsystem name Diagnostics lists while CI cannot be read.
@@ -356,23 +362,57 @@ impl Watcher {
         self.reported = Some(health);
     }
 
+    /// True when no repositories, runs, or pending retries are actively watched.
+    pub(crate) fn is_idle(&self) -> bool {
+        self.repos.is_empty()
+            && self.retry.is_empty()
+            && self
+                .watch
+                .as_ref()
+                .is_none_or(|set| set.candidates.is_empty())
+    }
+
+    /// Sleep duration until the next sweep: relaxed when backgrounded and idle.
+    pub(crate) fn next_wait(&self, background: bool) -> Duration {
+        if background && self.is_idle() {
+            IDLE_BACKGROUND_SWEEP_PERIOD
+        } else {
+            SWEEP_PERIOD
+        }
+    }
+
     /// One wake of the loop, without the sleep: a sweep when the watcher is on
     /// and a profile is open, and a health report either way. Reporting only
     /// beside an open profile left "turned off" listed in Diagnostics after
     /// the watcher was turned back on while no profile could be opened.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn tick(
         &mut self,
         enabled: bool,
         store: Option<&Store>,
         backend: &dyn Backend,
     ) -> Option<Report> {
-        let report = store.and_then(|open| self.sweep_if_enabled(enabled, open, backend));
+        self.tick_with_change(enabled, store, backend, true)
+    }
+
+    /// Like [`Self::tick`], forwarding whether `StoreWatcher` observed a store
+    /// change so idle sweeps skip `runs.list` when no runs are actively watched.
+    pub(crate) fn tick_with_change(
+        &mut self,
+        enabled: bool,
+        store: Option<&Store>,
+        backend: &dyn Backend,
+        store_changed: bool,
+    ) -> Option<Report> {
+        let report = store
+            .and_then(|open| enabled.then(|| self.sweep_with_change(open, backend, store_changed)));
         self.report_health(enabled);
         report
     }
 
     /// [`Self::sweep`] unless the person turned the watcher off, in which
     /// case no repository is asked and `gh` is never run.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn sweep_if_enabled(
         &mut self,
         enabled: bool,
@@ -385,25 +425,55 @@ impl Watcher {
     /// One pass: find what to watch, ask the repositories that are due, and act
     /// on what finished. Never panics on a bad run: each result's failure is
     /// that result's only.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn sweep(&mut self, store: &Store, backend: &dyn Backend) -> Report {
+        self.sweep_with_change(store, backend, true)
+    }
+
+    /// Like [`Self::sweep`], but gates `watch_set` refreshes on `store_changed`
+    /// when no runs are actively watched.
+    pub(crate) fn sweep_with_change(
+        &mut self,
+        store: &Store,
+        backend: &dyn Backend,
+        store_changed: bool,
+    ) -> Report {
         let mut report = Report::default();
         if backend.cancelled() {
             return report;
         }
         let now = backend.now();
         let set = match self.watch.take() {
-            Some(set) if now.saturating_duration_since(set.read_at) < ACTIVE_POLL => set,
-            _ => match watch_set(store, backend.unix_now()) {
-                Ok((candidates, capped)) => WatchSet {
-                    read_at: now,
-                    candidates,
-                    capped,
-                },
-                Err(error) => {
-                    log::warn!(target: "workbench", "ci watch could not list runs: {}", error.message);
-                    return report;
+            Some(set)
+                if {
+                    let is_idle_set =
+                        set.candidates.is_empty() && self.repos.is_empty() && self.retry.is_empty();
+                    if is_idle_set {
+                        !store_changed
+                    } else {
+                        now.saturating_duration_since(set.read_at) < ACTIVE_POLL
+                    }
+                } =>
+            {
+                set
+            }
+            _ => {
+                #[cfg(test)]
+                {
+                    self.watch_set_queries += 1;
                 }
-            },
+                match watch_set(store, backend.unix_now()) {
+                    Ok((candidates, capped)) => WatchSet {
+                        read_at: now,
+                        candidates,
+                        capped,
+                    },
+                    Err(error) => {
+                        log::warn!(target: "workbench", "ci watch could not list runs: {}", error.message);
+                        return report;
+                    }
+                }
+            }
         };
         let (candidates, capped) = (&set.candidates, set.capped);
         if capped != self.watch_capped {
@@ -1051,23 +1121,81 @@ pub(crate) fn watcher_store<'a>(
     held.as_ref().map(|(store, _)| store)
 }
 
+/// One guarded loop step: checks `enabled` before touching the filesystem or
+/// opening `watcher_store()`, drops any held `Store` when disabled, and gates
+/// `watch_set` refreshes on `StoreWatcher`.
+fn run_tick<'a, F>(
+    watcher: &mut Watcher,
+    store_watcher: &mut StoreWatcher,
+    held: &'a mut Option<(Store, FileId)>,
+    enabled: bool,
+    profile_path: Option<&Path>,
+    open_store: F,
+    backend: &dyn Backend,
+) -> Option<Report>
+where
+    F: FnOnce(&'a mut Option<(Store, FileId)>) -> Option<&'a Store>,
+{
+    if !enabled {
+        *held = None;
+        store_watcher.reset();
+        return watcher.tick_with_change(false, None, backend, false);
+    }
+    let open = open_store(held);
+    let store_changed = match (open, profile_path) {
+        (Some(_), Some(path)) => match store_watcher.poll_status(path) {
+            Ok(status) => status.should_refresh(),
+            Err(_) => true,
+        },
+        (None, _) => {
+            store_watcher.reset();
+            false
+        }
+        (Some(_), None) => true,
+    };
+    watcher.tick_with_change(true, open, backend, store_changed)
+}
+
 /// Start the watcher thread. A thread that fails to start costs automatic CI
 /// news only: the Remote panel still shows runs.
 pub(crate) fn install(host: WorkbenchState) {
     if let Err(error) = crate::supervisor::spawn_service("workbench-ci-watch", move || {
         let backend = HostBackend(host.clone());
         let mut watcher = Watcher::default();
+        let mut store_watcher = StoreWatcher::read_write();
+        let lifecycle = crate::lifecycle::shared();
         // Its own connection, like the verification driver's: a sweep waits on
         // `gh`, and the board's reads must not queue behind that.
-        let mut held: Option<(Store, super::store_probe::FileId)> = None;
-        while host.check_open().is_ok() {
+        let mut held: Option<(Store, FileId)> = None;
+        loop {
+            let seen = lifecycle.generation();
+            if host.check_open().is_err() {
+                break;
+            }
             let enabled = crate::tool_config::feature_enabled(FEATURE_ID);
-            let open = watcher_store(&host, &mut held);
-            let report = watcher.tick(enabled, open, &backend);
+            let path = if enabled {
+                host.profile_path().ok()
+            } else {
+                None
+            };
+            let report = run_tick(
+                &mut watcher,
+                &mut store_watcher,
+                &mut held,
+                enabled,
+                path.as_deref(),
+                |slot| watcher_store(&host, slot),
+                &backend,
+            );
             if let Some(report) = report.filter(|report| *report != Report::default()) {
                 log::info!(target: "workbench", "ci watch: {report:?}");
             }
-            std::thread::sleep(SWEEP_PERIOD);
+            let wait = if !enabled {
+                IDLE_BACKGROUND_SWEEP_PERIOD
+            } else {
+                watcher.next_wait(lifecycle.is_background())
+            };
+            lifecycle.wait(seen, wait);
         }
     }) {
         log::warn!(target: "workbench", "ci watch did not start: {error}");
@@ -1128,5 +1256,185 @@ mod watcher_store_tests {
             assert!(watcher_store(&host, &mut held).is_none());
             assert!(held.is_none());
         }
+    }
+
+    struct StubBackend {
+        now: std::cell::Cell<Instant>,
+    }
+
+    impl StubBackend {
+        fn new() -> Self {
+            Self {
+                now: std::cell::Cell::new(Instant::now()),
+            }
+        }
+        fn advance(&self, delta: Duration) {
+            self.now.set(self.now.get() + delta);
+        }
+    }
+
+    impl Backend for StubBackend {
+        fn trusted(&self, _checkout: &str) -> Result<bool, String> {
+            Ok(false)
+        }
+        fn remote(&self, _checkout: &str) -> Result<Option<String>, String> {
+            Ok(None)
+        }
+        fn runs(&self, _checkout: &str) -> GitHubRunsReport {
+            unreachable!("stub backend should not poll GitHub")
+        }
+        fn take_finished(&self, _max: usize) -> Vec<Finished> {
+            Vec::new()
+        }
+        fn dropped(&self) -> u64 {
+            0
+        }
+        fn wake(&self) {}
+        fn now(&self) -> Instant {
+            self.now.get()
+        }
+        fn unix_now(&self) -> i64 {
+            1_700_000_000
+        }
+        fn cancelled(&self) -> bool {
+            false
+        }
+    }
+
+    #[test]
+    fn disabled_ci_watch_never_calls_watcher_store_and_drops_held_store() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("workbench.sqlite");
+        let host = WorkbenchState::for_profile(&path);
+        host.board_request("items.list", r#"{"limit":1,"query":""}"#)
+            .unwrap();
+
+        let backend = StubBackend::new();
+        let mut watcher = Watcher::default();
+        let mut store_watcher = StoreWatcher::read_write();
+        let mut held = None;
+        let mut open_calls = 0usize;
+
+        // Disabled from the start: store opener must never be called.
+        run_tick(
+            &mut watcher,
+            &mut store_watcher,
+            &mut held,
+            false,
+            Some(&path),
+            |slot| {
+                open_calls += 1;
+                watcher_store(&host, slot)
+            },
+            &backend,
+        );
+        assert_eq!(
+            open_calls, 0,
+            "disabled ci-watch must never call watcher_store"
+        );
+        assert!(held.is_none());
+
+        // Enable once: opens and holds the store.
+        run_tick(
+            &mut watcher,
+            &mut store_watcher,
+            &mut held,
+            true,
+            Some(&path),
+            |slot| {
+                open_calls += 1;
+                watcher_store(&host, slot)
+            },
+            &backend,
+        );
+        assert_eq!(open_calls, 1);
+        assert!(held.is_some());
+
+        // Disable again: held Store is dropped and opener is not called.
+        run_tick(
+            &mut watcher,
+            &mut store_watcher,
+            &mut held,
+            false,
+            Some(&path),
+            |slot| {
+                open_calls += 1;
+                watcher_store(&host, slot)
+            },
+            &backend,
+        );
+        assert_eq!(open_calls, 1);
+        assert!(
+            held.is_none(),
+            "disabling ci-watch must drop any held Store"
+        );
+    }
+
+    #[test]
+    fn unchanged_idle_ticks_skip_runs_list_and_external_commit_refreshes_immediately() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("workbench.sqlite");
+        let host = WorkbenchState::for_profile(&path);
+        host.board_request("items.list", r#"{"limit":1,"query":""}"#)
+            .unwrap();
+
+        let backend = StubBackend::new();
+        let mut watcher = Watcher::default();
+        let mut store_watcher = StoreWatcher::read_write();
+        let mut held = None;
+
+        // First enabled tick queries watch_set once.
+        run_tick(
+            &mut watcher,
+            &mut store_watcher,
+            &mut held,
+            true,
+            Some(&path),
+            |slot| watcher_store(&host, slot),
+            &backend,
+        );
+        assert_eq!(watcher.watch_set_queries, 1);
+
+        // Advance well past ACTIVE_POLL across multiple unchanged idle ticks:
+        // zero additional runs.list queries must execute.
+        for _ in 0..5 {
+            backend.advance(ACTIVE_POLL + Duration::from_secs(10));
+            run_tick(
+                &mut watcher,
+                &mut store_watcher,
+                &mut held,
+                true,
+                Some(&path),
+                |slot| watcher_store(&host, slot),
+                &backend,
+            );
+        }
+        assert_eq!(
+            watcher.watch_set_queries, 1,
+            "unchanged idle ticks with no watched runs must skip runs.list even past ACTIVE_POLL"
+        );
+
+        // External SQLite commit triggers an immediate watch_set refresh.
+        let external = rusqlite::Connection::open(&path).unwrap();
+        external
+            .execute_batch(
+                "CREATE TABLE IF NOT EXISTS _ext_ci(v INTEGER); INSERT INTO _ext_ci(v) VALUES (1);",
+            )
+            .unwrap();
+        drop(external);
+
+        run_tick(
+            &mut watcher,
+            &mut store_watcher,
+            &mut held,
+            true,
+            Some(&path),
+            |slot| watcher_store(&host, slot),
+            &backend,
+        );
+        assert_eq!(
+            watcher.watch_set_queries, 2,
+            "external SQLite commit must immediately refresh watch_set"
+        );
     }
 }

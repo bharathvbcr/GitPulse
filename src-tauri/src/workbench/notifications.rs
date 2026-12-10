@@ -1,5 +1,6 @@
 //! One bounded delivery worker for a profile, with no model or repository work.
 //! Durable claims precede OS calls; uncertain submissions are never retried.
+use super::store_probe::StoreWatcher;
 use super::{query, WorkbenchError, WorkbenchState};
 use serde::Deserialize;
 use serde_json::{json, Value};
@@ -234,11 +235,15 @@ impl Default for Status {
         }
     }
 }
-#[derive(Deserialize)]
+#[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
 struct Settings {
     enabled: bool,
     sound: bool,
     background: bool,
+    #[serde(default)]
+    quiet_start: Option<u16>,
+    #[serde(default)]
+    quiet_end: Option<u16>,
 }
 #[derive(Deserialize)]
 struct Delivery {
@@ -523,13 +528,19 @@ pub(crate) fn install(app: &tauri::AppHandle) {
     if host.0.notifications.set(coordinator).is_err() {
         return;
     }
-    let installed = platform::install(sender, status.clone());
+    let installed = platform::install(sender.clone(), status.clone());
     if let Err(error) = installed {
         if let Ok(mut current) = status.lock() {
             current.error = Some(error.message);
         }
         return;
     }
+    // Wake the worker when the main window is shown so a worker blocked on
+    // `preferences.background == false` reconciles immediately.
+    let wake_sender = sender;
+    crate::lifecycle::register_on_show(Arc::new(move || {
+        let _ = wake_sender.try_send(Event::Wake);
+    }));
     if let Ok(mut current) = status.lock() {
         current.available = true;
         current.authorization = "unknown".into();
@@ -640,96 +651,298 @@ fn deliver_notification_activation(opening: &tauri::AppHandle, session: Option<S
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum WaitMode {
+    BlockUntilEvent,
+    Timeout(Duration),
+}
+
+trait WorkerOps {
+    fn profile_path(&self) -> Option<std::path::PathBuf>;
+    fn window_on_screen(&self) -> bool;
+    fn unix_now(&self) -> Result<i64, WorkbenchError>;
+    fn settings(&self) -> Result<Settings, WorkbenchError>;
+    fn delivered(&self) -> Result<Vec<String>, WorkbenchError>;
+    fn withdraw(&self, delivered: &[String], now: i64) -> Result<usize, WorkbenchError>;
+    fn authorization(&self) -> Result<String, WorkbenchError>;
+    fn local_minute(&self) -> Result<u16, WorkbenchError>;
+    fn pending_list(&self, minute: u16) -> Result<Vec<Notice>, WorkbenchError>;
+    fn deliver_notice(
+        &self,
+        notice: &Notice,
+        minute: u16,
+        sound: bool,
+    ) -> Result<Option<String>, WorkbenchError>;
+    fn set_authorization(&self, authorization: String);
+    fn set_error(&self, message: String);
+}
+
+struct LiveWorkerOps<'a> {
+    host: &'a WorkbenchState,
+    app: &'a tauri::AppHandle,
+    status: &'a Arc<Mutex<Status>>,
+}
+
+impl WorkerOps for LiveWorkerOps<'_> {
+    fn profile_path(&self) -> Option<std::path::PathBuf> {
+        self.host.profile_path().ok()
+    }
+    fn window_on_screen(&self) -> bool {
+        self.app.get_webview_window("main").is_some_and(|window| {
+            window.is_visible().unwrap_or(false) && !window.is_minimized().unwrap_or(true)
+        })
+    }
+    fn unix_now(&self) -> Result<i64, WorkbenchError> {
+        unix_now()
+    }
+    fn settings(&self) -> Result<Settings, WorkbenchError> {
+        settings(self.host)
+    }
+    fn delivered(&self) -> Result<Vec<String>, WorkbenchError> {
+        platform::delivered()
+    }
+    fn withdraw(&self, delivered: &[String], now: i64) -> Result<usize, WorkbenchError> {
+        withdraw(self.host, delivered, now, retract)
+    }
+    fn authorization(&self) -> Result<String, WorkbenchError> {
+        platform::authorization(false)
+    }
+    fn local_minute(&self) -> Result<u16, WorkbenchError> {
+        platform::local_minute()
+    }
+    fn pending_list(&self, minute: u16) -> Result<Vec<Notice>, WorkbenchError> {
+        let page = call(
+            self.host,
+            "notifications.pending.list",
+            json!({"minute_of_day":minute,"limit":3}),
+        )?;
+        let notices: Vec<Notice> = decoded(&page["items"])?;
+        if notices.len() > 3 {
+            return Err(WorkbenchError::new(
+                "protocol_error",
+                "Native delivery batch exceeded its limit.",
+            ));
+        }
+        Ok(notices)
+    }
+    fn deliver_notice(
+        &self,
+        notice: &Notice,
+        minute: u16,
+        sound: bool,
+    ) -> Result<Option<String>, WorkbenchError> {
+        let delivered = deliver(self.host, notice, minute, sound, platform::submit);
+        let submitted_id = match &delivered {
+            Ok(Some(id)) => Some(id.clone()),
+            _ => None,
+        };
+        settle(delivered, notice, sound)?;
+        Ok(submitted_id)
+    }
+    fn set_authorization(&self, authorization: String) {
+        if let Ok(mut current) = self.status.lock() {
+            current.authorization = authorization;
+        }
+    }
+    fn set_error(&self, message: String) {
+        if let Ok(mut current) = self.status.lock() {
+            current.error = Some(message);
+        }
+    }
+}
+
+struct WorkerState {
+    store_watcher: StoreWatcher,
+    cached_settings: Option<Settings>,
+    tracked_delivered: bool,
+    was_in_quiet_hours: Option<bool>,
+    snooze_deadline: Option<i64>,
+    needs_initial_reconcile: bool,
+}
+
+impl WorkerState {
+    fn new(profile_exists: bool) -> Self {
+        Self {
+            store_watcher: StoreWatcher::read_write(),
+            cached_settings: None,
+            tracked_delivered: false,
+            was_in_quiet_hours: None,
+            snooze_deadline: None,
+            needs_initial_reconcile: profile_exists,
+        }
+    }
+
+    fn wait_mode(&self, ops: &dyn WorkerOps) -> WaitMode {
+        match &self.cached_settings {
+            None => WaitMode::BlockUntilEvent,
+            Some(prefs) if !prefs.enabled => WaitMode::BlockUntilEvent,
+            Some(prefs)
+                if !prefs.background && !ops.window_on_screen() && !self.tracked_delivered =>
+            {
+                WaitMode::BlockUntilEvent
+            }
+            Some(_) => WaitMode::Timeout(Duration::from_secs(5)),
+        }
+    }
+
+    fn step(&mut self, ops: &dyn WorkerOps, forced: bool) {
+        let store_changed = match ops.profile_path() {
+            Some(path) => match self.store_watcher.poll_status(&path) {
+                Ok(status) => {
+                    if matches!(
+                        status,
+                        super::store_probe::PollStatus::Missing
+                            | super::store_probe::PollStatus::Vanished
+                    ) {
+                        self.cached_settings = None;
+                        self.tracked_delivered = false;
+                        self.was_in_quiet_hours = None;
+                        self.snooze_deadline = None;
+                        self.needs_initial_reconcile = false;
+                        return;
+                    }
+                    status.should_refresh()
+                }
+                Err(_) => true,
+            },
+            None => false,
+        };
+
+        let quiet_hours_ended = match (&self.cached_settings, self.was_in_quiet_hours) {
+            (
+                Some(Settings {
+                    quiet_start: Some(qs),
+                    quiet_end: Some(qe),
+                    ..
+                }),
+                Some(true),
+            ) => ops
+                .local_minute()
+                .is_ok_and(|minute| !crate::alerts::policy::in_quiet_hours(minute, *qs, *qe)),
+            _ => false,
+        };
+
+        let snooze_due = self
+            .snooze_deadline
+            .is_some_and(|deadline| ops.unix_now().is_ok_and(|now| now >= deadline));
+        if snooze_due {
+            self.snooze_deadline = None;
+        }
+
+        let needs_full = forced
+            || self.needs_initial_reconcile
+            || store_changed
+            || quiet_hours_ended
+            || snooze_due
+            || self.cached_settings.is_none();
+
+        if !needs_full {
+            if !self.tracked_delivered {
+                // Unchanged idle tick with no tracked banners: skip SQLite
+                // settings/withdraw/pending.list and OS delivered/authorization.
+                return;
+            }
+            let withdraw_result = ops.delivered().and_then(|delivered| {
+                if delivered.is_empty() {
+                    self.tracked_delivered = false;
+                    return Ok(());
+                }
+                let withdrawn = ops.withdraw(&delivered, ops.unix_now()?)?;
+                self.tracked_delivered = delivered.len() > withdrawn;
+                Ok(())
+            });
+            if let Err(error) = withdraw_result {
+                ops.set_error(error.message);
+            }
+            return;
+        }
+
+        let result = (|| -> Result<(), WorkbenchError> {
+            let preferences = ops.settings()?;
+            self.cached_settings = Some(preferences.clone());
+            self.needs_initial_reconcile = false;
+            // Withdrawal runs before every gate below. It posts nothing, so
+            // neither the background setting nor a hidden window is a reason
+            // to leave a resolved banner on screen — and a notice resolved
+            // in the open window is the commonest case of all. A disabled
+            // profile still takes back what it delivered while enabled; it
+            // only reaches here on a wake, never on the periodic timer.
+            // A failed pass is reported but does not hold back delivery:
+            // the next pass retries it, and a stale banner is a smaller
+            // harm than a withheld one.
+            let withdrawn = ops.delivered().and_then(|delivered| {
+                if delivered.is_empty() {
+                    self.tracked_delivered = false;
+                    return Ok(0);
+                }
+                let count = ops.withdraw(&delivered, ops.unix_now()?)?;
+                self.tracked_delivered = delivered.len() > count;
+                Ok(count)
+            });
+            if let Err(error) = withdrawn {
+                ops.set_error(error.message);
+            }
+            if !preferences.enabled {
+                return Ok(());
+            }
+            if !preferences.background && !ops.window_on_screen() {
+                return Ok(());
+            }
+            let authorization = ops.authorization()?;
+            ops.set_authorization(authorization.clone());
+            if !matches!(authorization.as_str(), "authorized" | "provisional") {
+                return Ok(());
+            }
+            let minute = ops.local_minute()?;
+            self.was_in_quiet_hours = match (preferences.quiet_start, preferences.quiet_end) {
+                (Some(qs), Some(qe)) => Some(crate::alerts::policy::in_quiet_hours(minute, qs, qe)),
+                _ => None,
+            };
+            let notices = ops.pending_list(minute)?;
+            for notice in notices {
+                if ops
+                    .deliver_notice(&notice, minute, preferences.sound)?
+                    .is_some()
+                {
+                    self.tracked_delivered = true;
+                }
+            }
+            Ok(())
+        })();
+        if let Err(error) = result {
+            ops.set_error(error.message);
+        }
+    }
+}
+
 fn run(
     host: WorkbenchState,
     app: tauri::AppHandle,
     receiver: mpsc::Receiver<Event>,
     status: Arc<Mutex<Status>>,
 ) {
-    let mut enabled = false;
     // Do not create a database merely because the application was launched.
-    let mut reconcile = host.profile_path().is_ok_and(|path| path.exists());
+    let profile_exists = host.profile_path().is_ok_and(|path| path.exists());
+    let mut state = WorkerState::new(profile_exists);
+    let mut forced = profile_exists;
+    let ops = LiveWorkerOps {
+        host: &host,
+        app: &app,
+        status: &status,
+    };
     loop {
         if host.check_open().is_err() {
             break;
         }
-        if reconcile {
-            let result = (|| -> Result<(), WorkbenchError> {
-                let preferences = settings(&host)?;
-                enabled = preferences.enabled;
-                // Withdrawal runs before every gate below. It posts nothing, so
-                // neither the background setting nor a hidden window is a reason
-                // to leave a resolved banner on screen — and a notice resolved
-                // in the open window is the commonest case of all. A disabled
-                // profile still takes back what it delivered while enabled; it
-                // only reaches here on a wake, never on the periodic timer.
-                // A failed pass is reported but does not hold back delivery:
-                // the next pass retries it, and a stale banner is a smaller
-                // harm than a withheld one.
-                let withdrawn = platform::delivered()
-                    .and_then(|delivered| withdraw(&host, &delivered, unix_now()?, retract));
-                if let Err(error) = withdrawn {
-                    if let Ok(mut current) = status.lock() {
-                        current.error = Some(error.message);
-                    }
-                }
-                if !enabled {
-                    return Ok(());
-                }
-                if !preferences.background
-                    && !app.get_webview_window("main").is_some_and(|window| {
-                        window.is_visible().unwrap_or(false)
-                            && !window.is_minimized().unwrap_or(true)
-                    })
-                {
-                    return Ok(());
-                }
-                {
-                    let authorization = platform::authorization(false)?;
-                    if let Ok(mut current) = status.lock() {
-                        current.authorization = authorization.clone();
-                    }
-                    if !matches!(authorization.as_str(), "authorized" | "provisional") {
-                        return Ok(());
-                    }
-                    let minute = platform::local_minute()?;
-                    let page = call(
-                        &host,
-                        "notifications.pending.list",
-                        json!({"minute_of_day":minute,"limit":3}),
-                    )?;
-                    let notices: Vec<Notice> = decoded(&page["items"])?;
-                    if notices.len() > 3 {
-                        return Err(WorkbenchError::new(
-                            "protocol_error",
-                            "Native delivery batch exceeded its limit.",
-                        ));
-                    }
-                    for notice in notices {
-                        settle(
-                            deliver(&host, &notice, minute, preferences.sound, platform::submit),
-                            &notice,
-                            preferences.sound,
-                        )?;
-                    }
-                }
-                Ok(())
-            })();
-            if let Err(error) = result {
-                if let Ok(mut current) = status.lock() {
-                    current.error = Some(error.message);
-                }
-            }
+        if forced || state.cached_settings.as_ref().is_some_and(|s| s.enabled) {
+            state.step(&ops, forced);
         }
-        // Disabled means no periodic wake, no model worker and no repository scan.
-        let event = if enabled {
-            receiver.recv_timeout(Duration::from_secs(5))
-        } else {
-            receiver
+        let event = match state.wait_mode(&ops) {
+            WaitMode::Timeout(timeout) => receiver.recv_timeout(timeout),
+            WaitMode::BlockUntilEvent => receiver
                 .recv()
-                .map_err(|_| mpsc::RecvTimeoutError::Disconnected)
+                .map_err(|_| mpsc::RecvTimeoutError::Disconnected),
         };
-        reconcile = true;
         match event {
             Ok(Event::Snooze(native)) => {
                 // The next pass (this loop, straight away) withdraws the banner
@@ -739,6 +952,10 @@ fn run(
                         current.error = Some(error.message);
                     }
                 }
+                if let Ok(now) = unix_now() {
+                    state.snooze_deadline = Some(now.saturating_add(i64::from(SNOOZE_SECONDS)));
+                }
+                forced = true;
             }
             Ok(Event::Activate(native)) => {
                 // Two namespaces arrive through one delegate. A session banner
@@ -752,6 +969,7 @@ fn run(
                         if let Ok(mut current) = status.lock() {
                             current.error = Some(error.message);
                         }
+                        forced = false;
                         continue;
                     }
                 }
@@ -763,6 +981,7 @@ fn run(
                         current.error = Some(error.to_string());
                     }
                 }
+                forced = true;
             }
             Ok(Event::Relief) => {
                 let opening = app.clone();
@@ -773,8 +992,14 @@ fn run(
                         current.error = Some(error.to_string());
                     }
                 }
+                forced = false;
             }
-            Ok(Event::Wake) | Err(mpsc::RecvTimeoutError::Timeout) => {}
+            Ok(Event::Wake) => {
+                forced = true;
+            }
+            Err(mpsc::RecvTimeoutError::Timeout) => {
+                forced = false;
+            }
             Err(mpsc::RecvTimeoutError::Disconnected) => break,
         }
     }
@@ -1253,6 +1478,8 @@ mod tests {
             enabled,
             sound: true,
             background,
+            quiet_start: None,
+            quiet_end: None,
         };
         assert!(
             !relief_banner_wanted(&prefs(false, true), true),
@@ -1989,5 +2216,209 @@ mod tests {
         assert_eq!(ACTIVITY_HEADING, "Waylode activity");
         assert_eq!(platform::SESSION_CATEGORY, "gitpulse-session");
         assert_eq!(crate::alerts::NATIVE_PREFIX, "gitpulse.session.");
+    }
+
+    struct MockWorkerOps {
+        path: std::path::PathBuf,
+        on_screen: std::cell::Cell<bool>,
+        now: std::cell::Cell<i64>,
+        minute: std::cell::Cell<u16>,
+        prefs: std::cell::RefCell<Settings>,
+        delivered_ids: std::cell::RefCell<Vec<String>>,
+        settings_calls: std::cell::Cell<u64>,
+        delivered_calls: std::cell::Cell<u64>,
+        withdraw_calls: std::cell::Cell<u64>,
+        auth_calls: std::cell::Cell<u64>,
+        pending_calls: std::cell::Cell<u64>,
+    }
+
+    impl MockWorkerOps {
+        fn new(path: std::path::PathBuf, prefs: Settings) -> Self {
+            Self {
+                path,
+                on_screen: std::cell::Cell::new(true),
+                now: std::cell::Cell::new(1_700_000_000),
+                minute: std::cell::Cell::new(600),
+                prefs: std::cell::RefCell::new(prefs),
+                delivered_ids: std::cell::RefCell::new(Vec::new()),
+                settings_calls: std::cell::Cell::new(0),
+                delivered_calls: std::cell::Cell::new(0),
+                withdraw_calls: std::cell::Cell::new(0),
+                auth_calls: std::cell::Cell::new(0),
+                pending_calls: std::cell::Cell::new(0),
+            }
+        }
+    }
+
+    impl WorkerOps for MockWorkerOps {
+        fn profile_path(&self) -> Option<std::path::PathBuf> {
+            Some(self.path.clone())
+        }
+        fn window_on_screen(&self) -> bool {
+            self.on_screen.get()
+        }
+        fn unix_now(&self) -> Result<i64, WorkbenchError> {
+            Ok(self.now.get())
+        }
+        fn settings(&self) -> Result<Settings, WorkbenchError> {
+            self.settings_calls.set(self.settings_calls.get() + 1);
+            Ok(self.prefs.borrow().clone())
+        }
+        fn delivered(&self) -> Result<Vec<String>, WorkbenchError> {
+            self.delivered_calls.set(self.delivered_calls.get() + 1);
+            Ok(self.delivered_ids.borrow().clone())
+        }
+        fn withdraw(&self, _delivered: &[String], _now: i64) -> Result<usize, WorkbenchError> {
+            self.withdraw_calls.set(self.withdraw_calls.get() + 1);
+            Ok(0)
+        }
+        fn authorization(&self) -> Result<String, WorkbenchError> {
+            self.auth_calls.set(self.auth_calls.get() + 1);
+            Ok("authorized".into())
+        }
+        fn local_minute(&self) -> Result<u16, WorkbenchError> {
+            Ok(self.minute.get())
+        }
+        fn pending_list(&self, _minute: u16) -> Result<Vec<Notice>, WorkbenchError> {
+            self.pending_calls.set(self.pending_calls.get() + 1);
+            Ok(Vec::new())
+        }
+        fn deliver_notice(
+            &self,
+            _notice: &Notice,
+            _minute: u16,
+            _sound: bool,
+        ) -> Result<Option<String>, WorkbenchError> {
+            Ok(None)
+        }
+        fn set_authorization(&self, _authorization: String) {}
+        fn set_error(&self, _message: String) {}
+    }
+
+    #[test]
+    fn unchanged_idle_ticks_skip_sqlite_and_os_calls_while_events_and_commits_reconcile() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("workbench.sqlite");
+        let conn = rusqlite::Connection::open(&path).unwrap();
+        conn.execute_batch(
+            "PRAGMA journal_mode=WAL; CREATE TABLE t(v INTEGER); INSERT INTO t(v) VALUES (1);",
+        )
+        .unwrap();
+        drop(conn);
+
+        let ops = MockWorkerOps::new(
+            path.clone(),
+            Settings {
+                enabled: true,
+                sound: true,
+                background: true,
+                quiet_start: None,
+                quiet_end: None,
+            },
+        );
+        let mut state = WorkerState::new(true);
+
+        // Initial reconcile runs once.
+        state.step(&ops, true);
+        assert_eq!(ops.settings_calls.get(), 1);
+        assert_eq!(ops.delivered_calls.get(), 1);
+        assert_eq!(ops.auth_calls.get(), 1);
+        assert_eq!(ops.pending_calls.get(), 1);
+
+        // Consecutive unchanged idle ticks (Timeout -> forced=false) with no
+        // tracked delivered banners must skip all SQLite and OS calls.
+        for _ in 0..5 {
+            state.step(&ops, false);
+        }
+        assert_eq!(ops.settings_calls.get(), 1);
+        assert_eq!(ops.delivered_calls.get(), 1);
+        assert_eq!(ops.withdraw_calls.get(), 0);
+        assert_eq!(ops.auth_calls.get(), 1);
+        assert_eq!(ops.pending_calls.get(), 1);
+
+        // Event::Wake, Event::Activate, and Event::Snooze each reconcile
+        // immediately (forced=true) even when workbench.sqlite is unchanged.
+        for _event in [
+            Event::Wake,
+            Event::Activate("gitpulse.0123456789abcdef0123456789abcdef.event-1".into()),
+            Event::Snooze("gitpulse.0123456789abcdef0123456789abcdef.event-1".into()),
+        ] {
+            let before_pending = ops.pending_calls.get();
+            state.step(&ops, true);
+            assert_eq!(ops.pending_calls.get(), before_pending + 1);
+        }
+
+        // External SQLite commit triggers reconciliation on the next idle tick.
+        let external = rusqlite::Connection::open(&path).unwrap();
+        external.execute("INSERT INTO t(v) VALUES (2)", []).unwrap();
+        drop(external);
+        let before_pending = ops.pending_calls.get();
+        state.step(&ops, false);
+        assert_eq!(
+            ops.pending_calls.get(),
+            before_pending + 1,
+            "external commit must trigger reconciliation on next tick"
+        );
+    }
+
+    #[test]
+    fn background_false_blocks_when_hidden_and_deadlines_trigger_reconcile() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("workbench.sqlite");
+        let conn = rusqlite::Connection::open(&path).unwrap();
+        conn.execute_batch("PRAGMA journal_mode=WAL; CREATE TABLE t(v INTEGER);")
+            .unwrap();
+        drop(conn);
+
+        let ops = MockWorkerOps::new(
+            path,
+            Settings {
+                enabled: true,
+                sound: true,
+                background: false,
+                quiet_start: Some(22 * 60),
+                quiet_end: Some(7 * 60),
+            },
+        );
+        ops.minute.set(23 * 60); // inside quiet hours
+        ops.on_screen.set(true);
+        let mut state = WorkerState::new(true);
+
+        state.step(&ops, true);
+        assert_eq!(state.was_in_quiet_hours, Some(true));
+        assert_eq!(
+            state.wait_mode(&ops),
+            WaitMode::Timeout(Duration::from_secs(5))
+        );
+
+        // When hidden with preferences.background == false and no tracked
+        // delivered banners, wait_mode blocks until window show / Event.
+        ops.on_screen.set(false);
+        assert_eq!(state.wait_mode(&ops), WaitMode::BlockUntilEvent);
+
+        // When window shows again, wait_mode resumes Timeout and quiet-hours
+        // exit triggers reconciliation without any DB write.
+        ops.on_screen.set(true);
+        ops.minute.set(7 * 60 + 1); // outside quiet hours
+        let before = ops.pending_calls.get();
+        state.step(&ops, false);
+        assert_eq!(
+            ops.pending_calls.get(),
+            before + 1,
+            "leaving quiet hours must trigger reconciliation"
+        );
+        assert_eq!(state.was_in_quiet_hours, Some(false));
+
+        // Snooze deadline reached triggers reconciliation without any DB write.
+        state.snooze_deadline = Some(ops.now.get() + 60);
+        state.step(&ops, false);
+        assert_eq!(ops.pending_calls.get(), before + 1);
+        ops.now.set(ops.now.get() + 60);
+        state.step(&ops, false);
+        assert_eq!(
+            ops.pending_calls.get(),
+            before + 2,
+            "reaching snooze deadline must trigger reconciliation"
+        );
     }
 }
