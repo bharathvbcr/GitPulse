@@ -156,6 +156,24 @@ export function forgePrShortNoun(kind: ForgeKind): "PR" | "MR" {
   return kind === "git_lab" ? "MR" : "PR";
 }
 
+/** Heading for the forge's CI run listing ("Pipelines" on GitLab). */
+export function forgeRunsHeading(kind: ForgeKind): string {
+  return kind === "git_lab" ? "Pipelines" : "Workflow runs";
+}
+
+/** Label for the external CI link in the Remote panel header. */
+export function forgeExternalCiLabel(kind: ForgeKind): string {
+  return kind === "git_lab" ? "Pipelines" : "Actions";
+}
+
+/** The forge's own CI page for a repository web URL. */
+export function forgeExternalCiUrl(htmlUrl: string, kind: ForgeKind): string {
+  const base = htmlUrl.replace(/\/+$/, "");
+  if (kind === "git_lab") return `${base}/-/pipelines`;
+  if (kind === "bitbucket") return `${base}/pipelines`;
+  return `${base}/actions`;
+}
+
 /**
  * Resolves the repository's forge remote through the shared unified remote context
  * (`cmd_remote_context`), which replaced the standalone `cmd_forge_discover` command.

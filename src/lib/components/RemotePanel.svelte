@@ -126,11 +126,15 @@
   import { createAdaptiveTimer } from "../runtime/adaptiveTimer";
   import type { GitHubRunsReport } from "../github/types";
   import LazyMount from "./LazyMount.svelte";
+  import { askConfirm } from "../stores/modalStore";
   import {
     EMPTY_FORGE_CAPABILITIES,
+    forgeExternalCiLabel,
+    forgeExternalCiUrl,
     forgeKindLabel,
     forgePrNoun,
     forgePrPrefix,
+    forgeRunsHeading,
     type ForgeCapabilities,
     type ForgeKind,
   } from "../forge/client";
@@ -185,6 +189,7 @@
       ctx?.html_url ?? "",
       $repoStore.defaultBranch ?? "main",
       $repoStore.currentBranch ?? "",
+      activeForgeKind,
     ),
   );
   let loading = $state(false);
@@ -1156,6 +1161,14 @@
   async function cancelRun(run: WorkflowRunInfo) {
     const repo = $repoStore.currentPath;
     if (!repo || busyRunAction || triggering) return;
+    const runNoun = activeForgeKind === "git_lab" ? "pipeline" : "workflow run";
+    const confirmed = await askConfirm({
+      title: `Cancel ${runNoun}`,
+      message: `Cancel ${runNoun} “${run.title || run.name}” on ${activeForgeLabel}?`,
+      confirmLabel: "Cancel run",
+      destructive: true,
+    });
+    if (!confirmed) return;
     busyRunAction = `cancel:${run.id}`;
     actionError = null;
     actionNotice = null;
@@ -1171,7 +1184,7 @@
       );
       await loadFor(repo);
     } catch (err: unknown) {
-      actionError = describeFailureText({ verb: "cancel", object: "the workflow run" }, err);
+      actionError = describeFailureText({ verb: "cancel", object: `the ${runNoun}` }, err);
     } finally {
       busyRunAction = null;
     }
@@ -1258,7 +1271,7 @@
       {/if}
     {/snippet}
     {#snippet actions()}
-      {#if prCreateUrl && isGitHubForge}
+      {#if prCreateUrl && (isGitHubForge || activeForgeKind === "git_lab")}
         <button
           type="button"
           class="gp-btn"
@@ -1283,9 +1296,13 @@
           </span>
         </button>
       {/if}
-      {#if ctx?.html_url && isGitHubForge}
-        <button type="button" class="gp-btn" onclick={() => ctx && openExternal(`${ctx.html_url}/actions`)}>
-          Actions
+      {#if ctx?.html_url}
+        <button
+          type="button"
+          class="gp-btn"
+          onclick={() => ctx && openExternal(forgeExternalCiUrl(ctx.html_url, activeForgeKind))}
+        >
+          {forgeExternalCiLabel(activeForgeKind)}
         </button>
       {/if}
       <button type="button" class="gp-btn" onclick={runCiLocally} disabled={ciRunning}>
@@ -1523,6 +1540,7 @@
               slug="{ctx.owner}/{ctx.repo}"
               headBranch={currentBranch}
               defaultBase={$repoStore.defaultBranch ?? "main"}
+              forgeKind={activeForgeKind}
               onCreated={(message) => { creatingPr = false; void reloadThenNotice(message); }}
               onCancel={() => (creatingPr = false)}
             />
@@ -1969,7 +1987,7 @@
         <section>
           <div class="flex items-center justify-between gap-2 mb-2">
             <div class="flex items-center gap-2">
-              <h3 class="gp-label">Workflow runs</h3>
+              <h3 class="gp-label">{forgeRunsHeading(activeForgeKind)}</h3>
               {#if runs.length > 0 || (runsTotalCount ?? 0) > 0}
                 <span class="gp-chip" data-kind="count" data-tone="neutral" data-testid="github-runs-count">
                   {formatLoadedVsTotal(runs.length, runsTotalCount, Boolean(runsHasMore || runsTruncated))}
@@ -2040,10 +2058,10 @@
           {/if}
           {#if ctx.runs_error && runs.length === 0}
             <div class="gp-notice" data-tone="unknown" role="status">
-              Run listing unavailable: {ctx.runs_error}
+              {activeForgeKind === "git_lab" ? "Pipeline" : "Run"} listing unavailable: {ctx.runs_error}
             </div>
           {:else if runs.length === 0}
-            <EmptyState icon={Play} title="No recent Actions runs" compact />
+            <EmptyState icon={Play} title={activeForgeKind === "git_lab" ? "No recent pipelines" : "No recent Actions runs"} compact />
           {:else if visibleRuns.length === 0}
             <EmptyState
               icon={Play}

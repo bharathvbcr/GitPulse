@@ -7,8 +7,11 @@ vi.mock("../ipc/invoke", () => ({
 
 import {
   buildWorkbenchTaskFromImport,
+  forgeExternalCiLabel,
+  forgeExternalCiUrl,
   forgeKindLabel,
   forgePrNoun,
+  forgeRunsHeading,
   forgePrPrefix,
   forgePrShortNoun,
   importJiraIssues,
@@ -41,6 +44,16 @@ describe("forge/client — multi-forge account store & tracker IPCs", () => {
     expect(forgeKindLabel("forgejo")).toBe("Forgejo");
     expect(forgePrNoun("git_lab")).toBe("Merge Request");
     expect(forgePrNoun("bitbucket")).toBe("Pull Request");
+    expect(forgeRunsHeading("git_lab")).toBe("Pipelines");
+    expect(forgeRunsHeading("git_hub")).toBe("Workflow runs");
+    expect(forgeExternalCiLabel("git_lab")).toBe("Pipelines");
+    expect(forgeExternalCiLabel("git_hub")).toBe("Actions");
+    expect(forgeExternalCiUrl("https://gitlab.com/acme/core/app/", "git_lab")).toBe(
+      "https://gitlab.com/acme/core/app/-/pipelines",
+    );
+    expect(forgeExternalCiUrl("https://github.com/acme/app", "git_hub")).toBe(
+      "https://github.com/acme/app/actions",
+    );
     expect(forgePrNoun("gitea")).toBe("Pull Request");
     expect(forgePrNoun("forgejo")).toBe("Pull Request");
     expect(forgePrPrefix("git_lab")).toBe("!");

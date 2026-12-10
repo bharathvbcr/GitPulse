@@ -350,6 +350,13 @@ pub(crate) fn run_gh_in(repo_path: &str, args: &[String]) -> Result<String, Comm
 /// [`super::load_github_context`] does: every preventing condition comes back
 /// as an unavailable report with an explicit reason, never as "no workflows".
 pub fn load_workflows_report(repo_path: &str) -> WorkflowsReport {
+    if let Ok(Some(forge_ref)) = super::forge::discover_forge_remote(repo_path) {
+        if forge_ref.kind != super::forge::ForgeKind::GitHub {
+            // GitHub Actions workflows do not exist on other forges; their
+            // pipelines come through the Remote context instead.
+            return WorkflowsReport::unavailable(true, None);
+        }
+    }
     let gh = probe_gh_cli();
     let cli_present = gh_cli_reported_present(&gh);
     let remote = match discover_github_remote(repo_path) {

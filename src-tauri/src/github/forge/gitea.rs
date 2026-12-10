@@ -472,6 +472,8 @@ pub fn parse_gitea_prs(bytes: &[u8]) -> Result<Vec<ForgePullRequest>, CommandErr
             created_at: pr.created_at,
             updated_at: pr.updated_at,
             author: pr.user.map(|u| u.login).unwrap_or_default(),
+            review_decision: String::new(),
+            first_review_at: String::new(),
         })
         .collect())
 }

@@ -197,6 +197,29 @@ pub async fn cmd_github_create_issue(
         // builder (program name included) and consumed by both the gate and
         // the executor, so the judged line can never drift from the run one.
         validate_issue_payload(&title, &body, &labels)?;
+        if let Ok(named) = crate::github::forge::resolve_forge_remote(&repo_path, None) {
+            if named.repo.kind != crate::github::forge::ForgeKind::GitHub {
+                let forge_repo = named.repo;
+                // Same synthetic `forge <kind> ...` shape the PR-action gate
+                // uses, so non-GitHub writes are judged before any HTTP call.
+                let argv_owned = [
+                    "forge".to_string(),
+                    forge_repo.kind.as_str().to_string(),
+                    "issue".to_string(),
+                    "create".to_string(),
+                    "--repo".to_string(),
+                    format!("{}/{}", forge_repo.host, forge_repo.full_path),
+                    "--title".to_string(),
+                    title.clone(),
+                ];
+                let refs: Vec<&str> = argv_owned.iter().map(String::as_str).collect();
+                let policy = guard(&repo_path, &refs)?;
+                let output = crate::github::forge::ForgeRegistry::new()
+                    .provider(forge_repo.kind)
+                    .create_issue(&forge_repo, &title, &body, &labels)?;
+                return Ok(Guarded { policy, output });
+            }
+        }
         let remote = discover_github_remote(&repo_path)?
             .ok_or_else(|| "No GitHub remote configured".to_string())?;
         let argv_owned = issue_create_argv(&remote, &title, IssueBody::Inline(&body), &labels);
@@ -662,6 +685,29 @@ pub async fn cmd_github_rerun_run(
     run_id: u64,
 ) -> Result<Guarded<String>, IpcError> {
     off_thread(move || {
+        if let Ok(named) = crate::github::forge::resolve_forge_remote(&repo_path, None) {
+            if named.repo.kind != crate::github::forge::ForgeKind::GitHub {
+                let forge_repo = named.repo;
+                if run_id == 0 {
+                    return Err(CommandError::plain("Pipeline id must be positive"));
+                }
+                let argv_owned = [
+                    "forge".to_string(),
+                    forge_repo.kind.as_str().to_string(),
+                    "pipeline".to_string(),
+                    "retry".to_string(),
+                    run_id.to_string(),
+                    "--repo".to_string(),
+                    format!("{}/{}", forge_repo.host, forge_repo.full_path),
+                ];
+                let refs: Vec<&str> = argv_owned.iter().map(String::as_str).collect();
+                let policy = guard(&repo_path, &refs)?;
+                let output = crate::github::forge::ForgeRegistry::new()
+                    .provider(forge_repo.kind)
+                    .retry_pipeline(&forge_repo, run_id)?;
+                return Ok(Guarded { policy, output });
+            }
+        }
         let remote = discover_github_remote(&repo_path)?
             .ok_or_else(|| "No GitHub remote configured".to_string())?;
         let argv_owned = crate::github::actions::rerun_run_argv(&remote, run_id)?;
@@ -680,6 +726,29 @@ pub async fn cmd_github_cancel_run(
     run_id: u64,
 ) -> Result<Guarded<String>, IpcError> {
     off_thread(move || {
+        if let Ok(named) = crate::github::forge::resolve_forge_remote(&repo_path, None) {
+            if named.repo.kind != crate::github::forge::ForgeKind::GitHub {
+                let forge_repo = named.repo;
+                if run_id == 0 {
+                    return Err(CommandError::plain("Pipeline id must be positive"));
+                }
+                let argv_owned = [
+                    "forge".to_string(),
+                    forge_repo.kind.as_str().to_string(),
+                    "pipeline".to_string(),
+                    "cancel".to_string(),
+                    run_id.to_string(),
+                    "--repo".to_string(),
+                    format!("{}/{}", forge_repo.host, forge_repo.full_path),
+                ];
+                let refs: Vec<&str> = argv_owned.iter().map(String::as_str).collect();
+                let policy = guard(&repo_path, &refs)?;
+                let output = crate::github::forge::ForgeRegistry::new()
+                    .provider(forge_repo.kind)
+                    .cancel_pipeline(&forge_repo, run_id)?;
+                return Ok(Guarded { policy, output });
+            }
+        }
         let remote = discover_github_remote(&repo_path)?
             .ok_or_else(|| "No GitHub remote configured".to_string())?;
         let argv_owned = crate::github::actions::cancel_run_argv(&remote, run_id)?;

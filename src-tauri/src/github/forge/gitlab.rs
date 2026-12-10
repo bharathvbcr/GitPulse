@@ -99,6 +99,43 @@ impl GitLabProvider {
         }
         Ok((resp.body, resp.headers))
     }
+
+    fn require_token(host: &str, action: &str) -> Result<zeroize::Zeroizing<String>, CommandError> {
+        Self::auth_token(host).ok_or_else(|| {
+            CommandError::from(format!(
+                "{action} on {host} requires a GitLab token in Accounts & Forges or GITLAB_TOKEN."
+            ))
+        })
+    }
+
+    fn mutate_json(
+        &self,
+        method: Method,
+        repo: &ForgeRepoRef,
+        suffix: &str,
+        action: &str,
+        payload: Option<&serde_json::Value>,
+    ) -> Result<Vec<u8>, CommandError> {
+        let token = Self::require_token(&repo.host, action)?;
+        let url = Self::project_endpoint(repo, suffix)?;
+        let headers = [("PRIVATE-TOKEN", token.as_str(), true)];
+        let resp = forge_http_request(method, url, &headers, payload)?;
+        if resp.status == 401 || resp.status == 403 {
+            return Err(CommandError::from(format!(
+                "GitLab authentication required for {} (HTTP {}). Save a token with api scope in Accounts & Forges or set GITLAB_TOKEN.",
+                repo.host, resp.status
+            )));
+        }
+        if !(200..300).contains(&resp.status) {
+            let detail = extract_gitlab_error_message(&resp.body);
+            return Err(CommandError::from(if detail.is_empty() {
+                format!("{action} failed with HTTP {}", resp.status)
+            } else {
+                format!("{action} failed (HTTP {}): {detail}", resp.status)
+            }));
+        }
+        Ok(resp.body)
+    }
 }
 
 /// Parses GitLab REST pagination headers (`X-Total`, `X-Next-Page`) into
@@ -322,6 +359,77 @@ impl ForgeProvider for GitLabProvider {
         Ok(format!("Merged merge request !{mr_iid} on GitLab"))
     }
 
+    fn create_issue(
+        &self,
+        repo: &ForgeRepoRef,
+        title: &str,
+        body: &str,
+        labels: &[String],
+    ) -> Result<String, CommandError> {
+        let mut payload = serde_json::json!({
+            "title": title.trim(),
+            "description": body,
+        });
+        let joined_labels: Vec<&str> = labels
+            .iter()
+            .map(|l| l.trim())
+            .filter(|l| !l.is_empty())
+            .collect();
+        if !joined_labels.is_empty() {
+            payload["labels"] = serde_json::Value::String(joined_labels.join(","));
+        }
+        let resp_body = self.mutate_json(
+            Method::POST,
+            repo,
+            "issues",
+            "Creating a GitLab issue",
+            Some(&payload),
+        )?;
+        let created: GitLabIssueCreated = serde_json::from_slice(&resp_body)
+            .map_err(|e| CommandError::from(format!("Invalid GitLab issue response JSON: {e}")))?;
+        if !created.web_url.is_empty() {
+            Ok(created.web_url)
+        } else {
+            Ok(format!("Created issue #{}.", created.iid))
+        }
+    }
+
+    fn retry_pipeline(
+        &self,
+        repo: &ForgeRepoRef,
+        pipeline_id: u64,
+    ) -> Result<String, CommandError> {
+        if pipeline_id == 0 {
+            return Err(CommandError::from("Invalid pipeline ID"));
+        }
+        let _ = self.mutate_json(
+            Method::POST,
+            repo,
+            &format!("pipelines/{pipeline_id}/retry"),
+            "Retrying a GitLab pipeline",
+            None,
+        )?;
+        Ok(format!("Retried pipeline #{pipeline_id}."))
+    }
+
+    fn cancel_pipeline(
+        &self,
+        repo: &ForgeRepoRef,
+        pipeline_id: u64,
+    ) -> Result<String, CommandError> {
+        if pipeline_id == 0 {
+            return Err(CommandError::from("Invalid pipeline ID"));
+        }
+        let _ = self.mutate_json(
+            Method::POST,
+            repo,
+            &format!("pipelines/{pipeline_id}/cancel"),
+            "Canceling a GitLab pipeline",
+            None,
+        )?;
+        Ok(format!("Canceled pipeline #{pipeline_id}."))
+    }
+
     fn verify_auth(&self, host: &str) -> Result<Option<String>, CommandError> {
         let token = Self::auth_token(host).ok_or_else(|| {
             CommandError::from(format!(
@@ -443,6 +551,27 @@ struct GitLabMrRaw {
     author: Option<GitLabUser>,
     #[serde(default)]
     detailed_merge_status: String,
+    #[serde(default)]
+    head_pipeline: Option<GitLabHeadPipeline>,
+    #[serde(default)]
+    approved: Option<bool>,
+    #[serde(default)]
+    approvals_left: Option<u64>,
+    #[serde(default)]
+    first_review_at: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+struct GitLabHeadPipeline {
+    #[serde(default)]
+    status: String,
+}
+
+#[derive(Debug, Deserialize)]
+struct GitLabIssueCreated {
+    iid: u64,
+    #[serde(default)]
+    web_url: String,
 }
 
 #[derive(Debug, Deserialize)]
@@ -607,23 +736,105 @@ struct GitLabNoteRaw {
     body: String,
 }
 
+fn extract_gitlab_error_message(bytes: &[u8]) -> String {
+    let Ok(val) = serde_json::from_slice::<serde_json::Value>(bytes) else {
+        return String::new();
+    };
+    if let Some(msg) = val.get("message") {
+        if let Some(s) = msg.as_str() {
+            return s.chars().take(240).collect();
+        }
+        return msg.to_string().chars().take(240).collect();
+    }
+    if let Some(err) = val.get("error").and_then(|v| v.as_str()) {
+        return err.chars().take(240).collect();
+    }
+    String::new()
+}
+
+/// Normalizes GitLab `head_pipeline.status` into the shared CI status vocabulary
+/// (`success`, `failure`, `cancelled`, `in_progress`, `pending`, `skipped`, `unknown`)
+/// expected by `GitHubPanel` and `src/lib/work/projection.ts`.
+pub fn normalize_gitlab_ci_status(
+    head_pipeline_status: Option<&str>,
+    detailed_merge_status: &str,
+) -> String {
+    if let Some(raw) = head_pipeline_status {
+        let lower = raw.trim().to_ascii_lowercase();
+        if !lower.is_empty() {
+            return match lower.as_str() {
+                "success" => "success".to_string(),
+                "failed" => "failure".to_string(),
+                "canceled" | "cancelled" => "cancelled".to_string(),
+                "running" => "in_progress".to_string(),
+                "pending"
+                | "created"
+                | "waiting_for_resource"
+                | "preparing"
+                | "manual"
+                | "scheduled" => "pending".to_string(),
+                "skipped" => "skipped".to_string(),
+                _ => "unknown".to_string(),
+            };
+        }
+    }
+    match detailed_merge_status.trim().to_ascii_lowercase().as_str() {
+        "ci_still_running" => "in_progress".to_string(),
+        "ci_must_pass" => "pending".to_string(),
+        _ => "unknown".to_string(),
+    }
+}
+
+/// Normalizes GitLab approval and merge-status metadata into the shared review decision
+/// vocabulary (`APPROVED`, `CHANGES_REQUESTED`, `REVIEW_REQUIRED`, or empty).
+pub fn normalize_gitlab_review_decision(
+    approved: Option<bool>,
+    approvals_left: Option<u64>,
+    detailed_merge_status: &str,
+) -> String {
+    let status = detailed_merge_status.trim().to_ascii_lowercase();
+    if status == "requested_changes" {
+        return "CHANGES_REQUESTED".to_string();
+    }
+    if approved == Some(true) || status == "approved" {
+        return "APPROVED".to_string();
+    }
+    if status == "not_approved" || approvals_left.is_some_and(|n| n > 0) {
+        return "REVIEW_REQUIRED".to_string();
+    }
+    String::new()
+}
+
 pub fn parse_gitlab_mrs(bytes: &[u8]) -> Result<Vec<ForgePullRequest>, CommandError> {
     let raw: Vec<GitLabMrRaw> = serde_json::from_slice(bytes)
         .map_err(|e| CommandError::from(format!("Invalid GitLab MR JSON: {e}")))?;
     Ok(raw
         .into_iter()
-        .map(|mr| ForgePullRequest {
-            number: mr.iid,
-            title: mr.title,
-            state: normalize_gitlab_mr_state(&mr.state),
-            head_ref: mr.source_branch,
-            base_ref: mr.target_branch,
-            url: mr.web_url,
-            is_draft: mr.draft || mr.work_in_progress,
-            ci_status: mr.detailed_merge_status,
-            created_at: mr.created_at,
-            updated_at: mr.updated_at,
-            author: mr.author.map(|u| u.username).unwrap_or_default(),
+        .map(|mr| {
+            let ci_status = normalize_gitlab_ci_status(
+                mr.head_pipeline.as_ref().map(|p| p.status.as_str()),
+                &mr.detailed_merge_status,
+            );
+            let review_decision = normalize_gitlab_review_decision(
+                mr.approved,
+                mr.approvals_left,
+                &mr.detailed_merge_status,
+            );
+            ForgePullRequest {
+                number: mr.iid,
+                title: mr.title,
+                state: normalize_gitlab_mr_state(&mr.state),
+                head_ref: mr.source_branch,
+                base_ref: mr.target_branch,
+                url: mr.web_url,
+                is_draft: mr.draft || mr.work_in_progress,
+                ci_status,
+                created_at: mr.created_at,
+                updated_at: mr.updated_at,
+                author: mr.author.map(|u| u.username).unwrap_or_default(),
+                review_decision,
+                first_review_at: mr.first_review_at.unwrap_or_default(),
+            }
         })
         .collect())
 }
@@ -946,6 +1157,47 @@ mod tests {
             Some("glpat-canary-inert-0000")
         );
         assert!(GitLabProvider::auth_token("gitlab.untrusted.invalid").is_none());
+    }
+
+    #[test]
+    fn normalizes_gitlab_mr_ci_status_and_review_decision() {
+        let mrs_json = br#"[{
+            "iid": 42,
+            "title": "feat: stacked merge requests",
+            "state": "opened",
+            "source_branch": "feat/stack",
+            "target_branch": "main",
+            "web_url": "https://gitlab.com/acme/app/-/merge_requests/42",
+            "draft": true,
+            "created_at": "2026-01-01T00:00:00Z",
+            "updated_at": "2026-01-02T00:00:00Z",
+            "author": {"username": "ada"},
+            "detailed_merge_status": "requested_changes",
+            "head_pipeline": {"status": "failed"},
+            "first_review_at": "2026-01-01T02:00:00Z"
+        }]"#;
+        let mrs = parse_gitlab_mrs(mrs_json).unwrap();
+        assert_eq!(mrs[0].ci_status, "failure");
+        assert_eq!(mrs[0].review_decision, "CHANGES_REQUESTED");
+        assert_eq!(mrs[0].first_review_at, "2026-01-01T02:00:00Z");
+
+        let pr_info = crate::github::PullRequestInfo::from(mrs[0].clone());
+        assert_eq!(pr_info.ci_status, "failure");
+        assert_eq!(pr_info.review_decision, "CHANGES_REQUESTED");
+        assert_eq!(pr_info.first_review_at, "2026-01-01T02:00:00Z");
+
+        assert_eq!(
+            normalize_gitlab_ci_status(None, "ci_still_running"),
+            "in_progress"
+        );
+        assert_eq!(
+            normalize_gitlab_review_decision(Some(true), None, "mergeable"),
+            "APPROVED"
+        );
+        assert_eq!(
+            normalize_gitlab_review_decision(None, Some(1), "mergeable"),
+            "REVIEW_REQUIRED"
+        );
     }
 
     #[test]

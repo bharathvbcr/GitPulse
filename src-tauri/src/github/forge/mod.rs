@@ -339,6 +339,10 @@ pub struct ForgePullRequest {
     pub created_at: String,
     pub updated_at: String,
     pub author: String,
+    #[serde(default)]
+    pub review_decision: String,
+    #[serde(default)]
+    pub first_review_at: String,
 }
 
 impl From<ForgePullRequest> for PullRequestInfo {
@@ -354,8 +358,8 @@ impl From<ForgePullRequest> for PullRequestInfo {
             ci_status: pr.ci_status,
             created_at: pr.created_at,
             updated_at: pr.updated_at,
-            review_decision: String::new(),
-            first_review_at: String::new(),
+            review_decision: pr.review_decision,
+            first_review_at: pr.first_review_at,
             is_cross_repository: false,
             head_owner: pr.author,
         }
@@ -574,6 +578,44 @@ pub trait ForgeProvider: Send + Sync {
         let _ = (repo, pr_number, base, body);
         Err(CommandError::plain(format!(
             "{} does not support editing pull requests through forge PR actions yet.",
+            self.kind().label()
+        )))
+    }
+    /// Creates an issue on the forge, returning its web URL (or a receipt line).
+    fn create_issue(
+        &self,
+        repo: &ForgeRepoRef,
+        title: &str,
+        body: &str,
+        labels: &[String],
+    ) -> Result<String, CommandError> {
+        let _ = (repo, title, body, labels);
+        Err(CommandError::plain(format!(
+            "{} does not yet support creating issues here",
+            self.kind().label()
+        )))
+    }
+    /// Retries a pipeline / CI run by id.
+    fn retry_pipeline(
+        &self,
+        repo: &ForgeRepoRef,
+        pipeline_id: u64,
+    ) -> Result<String, CommandError> {
+        let _ = (repo, pipeline_id);
+        Err(CommandError::plain(format!(
+            "{} does not yet support retrying pipelines here",
+            self.kind().label()
+        )))
+    }
+    /// Cancels an in-flight pipeline / CI run by id.
+    fn cancel_pipeline(
+        &self,
+        repo: &ForgeRepoRef,
+        pipeline_id: u64,
+    ) -> Result<String, CommandError> {
+        let _ = (repo, pipeline_id);
+        Err(CommandError::plain(format!(
+            "{} does not yet support canceling pipelines here",
             self.kind().label()
         )))
     }
