@@ -530,48 +530,12 @@ pub fn refresh_windows_autostart_with(
 
 #[cfg(target_os = "macos")]
 fn bootout_legacy_plist(plist: &Path) -> Result<(), String> {
+    use crate::desktop::launch_agent_manager::{LaunchctlRunner, SystemLaunchctl};
     // SAFETY: geteuid has no pointers or side effects.
     let domain = format!("gui/{}", unsafe { libc::geteuid() });
-    let Some(path_str) = plist.to_str() else {
-        return Err(format!(
-            "legacy plist path is not valid UTF-8: {}",
-            plist.display()
-        ));
-    };
-    let output = crate::engine::process::capture_command(
-        "/bin/launchctl",
-        &["bootout", &domain, path_str],
-        None,
-        std::time::Duration::from_secs(5),
-        &[],
-    )
-    .map_err(|e| {
-        format!(
-            "launchctl bootout failed for {}: {}",
-            plist.display(),
-            e.message()
-        )
-    })?;
-    if output.success {
-        return Ok(());
-    }
-    let stderr = output.stderr_text();
-    let stdout = output.stdout_text();
-    let combined = format!("{stderr} {stdout}");
-    let lower = combined.to_ascii_lowercase();
-    // launchctl returns exit 3 (ESRCH) or 5 (EIO) / "Could not find service"
-    // when the plist exists on disk but is not currently loaded in launchd.
-    if matches!(output.status_code, 3 | 5)
-        || lower.contains("could not find service")
-        || lower.contains("no such process")
-    {
-        return Ok(());
-    }
-    Err(format!(
-        "launchctl bootout failed for {}: {}",
-        plist.display(),
-        combined.trim()
-    ))
+    SystemLaunchctl
+        .bootout_plist(&domain, plist)
+        .map_err(|e| e.message().to_string())
 }
 
 #[cfg(target_os = "windows")]

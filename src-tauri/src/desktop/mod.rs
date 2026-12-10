@@ -12,6 +12,7 @@ pub mod instance;
 #[cfg(target_os = "macos")]
 pub mod launch;
 pub mod launch_agent;
+pub mod launch_agent_manager;
 mod menu;
 pub mod peer_wake;
 pub mod permissions;
