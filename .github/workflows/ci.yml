@@ -1511,6 +1511,10 @@ jobs:
       - name: gusset-check
         run: bun run gusset:check
 
+      - name: Failset Go vet and test
+        if: ${{ !cancelled() }}
+        run: bun run check:failset
+
   # The pre-push hook refuses a commit authored or committed as a test fixture,
   # but only in a checkout whose core.hooksPath is .githooks, and only when not
   # bypassed. This runs the same check over what the push or pull request adds,
