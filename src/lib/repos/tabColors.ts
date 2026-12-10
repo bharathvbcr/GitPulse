@@ -34,16 +34,28 @@ export const TAB_COLOR_LABEL: Record<TabColor, string> = {
   pink: "Pink",
 };
 
-/** Solid ink for marks and swatches. Saturated enough to read on light and dark surfaces. */
+/** Solid ink for marks and swatches. Every entry meets >= 4.5:1 contrast against white ink. */
 export const TAB_COLOR_INK: Record<TabColor, string> = {
   red: "#e11d48",
-  orange: "#ea580c",
-  amber: "#d97706",
-  green: "#059669",
-  teal: "#0d9488",
+  orange: "#c2410c",
+  amber: "#b45309",
+  green: "#047857",
+  teal: "#0f766e",
   blue: "#2563eb",
   violet: "#7c3aed",
-  pink: "#db2777",
+  pink: "#be185d",
+};
+
+/** High-contrast ink for badges under `data-contrast="more"` / `prefers-contrast: more` (>= 7:1 vs white). */
+export const TAB_COLOR_INK_HIGH_CONTRAST: Record<TabColor, string> = {
+  red: "#9f1239",
+  orange: "#9a3412",
+  amber: "#92400e",
+  green: "#065f46",
+  teal: "#115e59",
+  blue: "#1e40af",
+  violet: "#5b21b6",
+  pink: "#9d174d",
 };
 
 export interface GroupColor {

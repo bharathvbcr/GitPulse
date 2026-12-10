@@ -15,6 +15,7 @@
     type FieldLevel,
   } from "../ui/appearance/apply";
   import type { Density } from "../ui/appearance/density";
+  import type { ContrastPreference } from "../ui/contrastPreference";
   import { isFamilyInstalled, normalizeFamily } from "../ui/appearance/fonts";
   import {
     BRAND_LOGO_PALETTES,
@@ -71,6 +72,12 @@
     { value: "system", label: "System", title: "Follow the operating system appearance" },
     { value: "light", label: "Light", title: "Always use the light theme" },
     { value: "dark", label: "Dark", title: "Always use the dark theme" },
+  ];
+
+  const CONTRAST_OPTIONS: readonly { value: ContrastPreference; label: string; title: string }[] = [
+    { value: "auto", label: "Auto", title: "Follow the operating system's Increase Contrast setting" },
+    { value: "standard", label: "Standard", title: "Use standard theme contrast" },
+    { value: "more", label: "More", title: "Increase text, border, badge, and diff contrast" },
   ];
 
   const DENSITY_OPTIONS: readonly { value: Density; label: string; title: string }[] = [
@@ -303,7 +310,7 @@
   <!-- Theme -->
   <section
     class="gp-card p-4 flex flex-col gap-4"
-    hidden={!any(["theme", "theme-gallery", "wallpaper", "theme-file"])}
+    hidden={!any(["theme", "contrast", "theme-gallery", "wallpaper", "theme-file"])}
     data-group="theme"
   >
     <h3 class="gp-label">Theme and wallpaper</h3>
@@ -313,6 +320,15 @@
         options={THEME_OPTIONS}
         value={themePreference}
         onselect={onTheme}
+      />
+    </div>
+    <div data-setting="contrast" hidden={!shown("contrast")} class="flex flex-col gap-2">
+      <div class="text-meta font-medium text-textPrimary">Contrast</div>
+      <SettingSegment
+        ariaLabel="Contrast mode"
+        options={CONTRAST_OPTIONS}
+        value={prefs.contrastPreference}
+        onselect={(choice) => interfaceStore.setContrastPreference(choice)}
       />
     </div>
     <div data-setting="theme-gallery" hidden={!shown("theme-gallery")}>

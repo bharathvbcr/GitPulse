@@ -34,6 +34,7 @@ import {
 } from "../terminal/dockMetrics";
 import { clampPaneHeight, COMMIT_PANE_BOUNDS } from "../ui/paneHeight";
 import { DEFAULT_ACCENT, isAccentId, type AccentId } from "../ui/accents";
+import type { ContrastPreference } from "../ui/contrastPreference";
 import {
   APPEARANCE_DEFAULTS,
   FLOAT_BLUR_MAX,
@@ -1163,6 +1164,7 @@ function createInterfaceStore() {
     setFieldLevel: (level: FieldLevel) => patch({ fieldLevel: level }),
     setFieldHue: (degrees: number) => patch({ fieldHue: degrees }),
     setReduceTransparency: (reduce: boolean) => patch({ reduceTransparency: reduce }),
+    setContrastPreference: (contrastPreference: ContrastPreference) => patch({ contrastPreference }),
     /**
      * Takes the theme out of force, with whatever it stamped that is still as it
      * left it: a preset's wallpaper and material, any theme's corner scale and fonts.

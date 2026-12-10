@@ -757,7 +757,7 @@
               >
                 <span class="w-2.5 h-2.5 rounded-full shrink-0" style:background-color={bandColor(share.band, "fill")}></span>
                 <span>{share.band.label}</span>
-                <span class="text-faint">{formatShare(share.percent)}</span>
+                <span class="text-textMuted">{formatShare(share.percent)}</span>
               </button>
             {/each}
           </div>
@@ -906,10 +906,10 @@
                 {/if}
                 <span class="w-24 px-2 text-micro text-textMuted truncate font-sans shrink-0">{grouped ? "" : line.author_name}</span>
                 <span
-                  class="w-[74px] px-1.5 text-micro text-faint truncate font-sans shrink-0 tabular-nums"
+                  class="w-[74px] px-1.5 text-micro text-textMuted truncate font-sans shrink-0 tabular-nums"
                   title={$timestampFormat.title(line.timestamp) || undefined}
                 >{grouped ? "" : $timestampFormat.text(line.timestamp)}</span>
-                <span class="w-8 px-2 text-right text-faint text-micro select-none shrink-0">{line.line_no}</span>
+                <span class="w-8 px-2 text-right text-textMuted text-micro select-none shrink-0">{line.line_no}</span>
                 <span class={hitBadgeClass(coverageHits.get(line.line_no))}>{coverageHits.get(line.line_no) ?? "·"}</span>
                 <span class="gp-diff-text px-3 whitespace-pre text-textPrimary {coverageHitClass(coverageHits.get(line.line_no))}">{#if contentSpans}{#each contentSpans as span}<span class={span.match === 'active' ? 'rounded-sm bg-warn text-onWarn' : span.match === 'match' ? 'rounded-sm bg-warn/30' : ''}>{span.text}</span>{/each}{:else}{line.content}{/if}</span>
               </div>

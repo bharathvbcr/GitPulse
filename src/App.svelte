@@ -181,7 +181,13 @@
     Download,
     Clock,
     Bug,
+    Contrast,
   } from "@lucide/svelte";
+  import {
+    resolveContrastMode,
+    systemPrefersMoreContrast,
+    watchSystemContrast,
+  } from "./lib/ui/contrastPreference";
   import {
     GRAPH_FETCH_DEBOUNCE_MS,
     createGraphFetchScheduler,
@@ -249,6 +255,21 @@
   let isCloneModalOpen = $state(false);
   let isSettingsModalOpen = $state(false);
   let requestedSettingsSection = $state<SettingsSectionId | null>(null);
+  let systemContrastMore = $state(systemPrefersMoreContrast());
+  const highContrastActive = $derived(
+    resolveContrastMode($interfaceStore.contrastPreference, systemContrastMore) === "more",
+  );
+
+  function toggleHighContrast() {
+    interfaceStore.setContrastPreference(highContrastActive ? "standard" : "more");
+  }
+
+  $effect(() => {
+    systemContrastMore = systemPrefersMoreContrast();
+    return watchSystemContrast((more) => {
+      systemContrastMore = more;
+    });
+  });
   let isShortcutsOpen = $state(false);
   let isDiagnosticsOpen = $state(false);
 
@@ -1817,6 +1838,24 @@
           <HarnessBadge variant="compact" />
         {/if}
       {/if}
+      <!-- Technique G174: persistent, >= 4.5:1 control to toggle high-contrast presentation. -->
+      <button
+        type="button"
+        onclick={toggleHighContrast}
+        aria-pressed={highContrastActive}
+        aria-label={highContrastActive ? "Disable high contrast" : "Enable high contrast"}
+        title={highContrastActive
+          ? "High contrast is on — click to return to standard contrast"
+          : "Enable high contrast mode"}
+        data-contrast-toggle
+        data-waylode-protected="true"
+        class="inline-flex h-6 items-center gap-1 rounded-full border px-2 text-micro font-medium transition-colors {highContrastActive
+          ? 'border-accent bg-accent text-onAccent'
+          : 'border-edge bg-surface text-textPrimary hover:bg-surfaceHover'}"
+      >
+        <Contrast size={12} aria-hidden="true" />
+        <span class="hidden @[1100px]:inline">High contrast</span>
+      </button>
       <!-- "When recorded" hides this only while the log is genuinely empty,
            errors and warnings alike; the palette opens Diagnostics either way. -->
       {#if showsDiagnosticsButton($interfaceStore.diagnosticsButton, $diagnostics.length)}

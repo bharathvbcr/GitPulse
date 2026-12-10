@@ -46,7 +46,7 @@
   .side.incoming { --side-color: var(--c-info); }
   .side-heading { display: flex; flex-wrap: wrap; justify-content: space-between; gap: 6px; padding: 11px 12px 8px; color: rgb(var(--side-color)); }
   .side-heading strong { font-size: var(--text-meta); font-weight: 600; }
-  .side-heading strong span { font-size: var(--text-micro); opacity: .8; font-weight: 400; margin-left: 4px; }
+  .side-heading strong span { font-size: var(--text-micro); font-weight: 400; margin-left: 4px; }
   .side-heading code { max-width: 100%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: var(--text-micro); color: rgb(var(--c-text-muted)); }
   .source-scroll { flex: 1; overflow: auto; min-height: 75px; max-height: 320px; background: rgb(var(--side-color) / .045); user-select: text; }
   .code-lines, .plain-code, .empty-side { min-width: max-content; margin: 0; padding: 10px 0; font: var(--text-meta)/1.8 ui-monospace, SFMono-Regular, Menlo, monospace; white-space: pre; }
