@@ -1,5 +1,6 @@
 import { describe, expect, it } from "vitest";
 import { get } from "svelte/store";
+import { INTERFACE_PREFS_STORAGE_KEY } from "../stores/interfaceStore";
 import {
   DEFAULT_PANEL_MODES,
   PANEL_MODE_STORAGE_KEY,
@@ -36,7 +37,11 @@ describe("panel modes", () => {
     const store = createPanelModeStore(storage);
     store.toggle("sidebar");
     expect(get(store)).toEqual({ sidebar: "overlay", dock: "docked" });
-    expect(JSON.parse(storage.data[PANEL_MODE_STORAGE_KEY])).toEqual({ sidebar: "overlay", dock: "docked" });
+    expect(JSON.parse(storage.data[INTERFACE_PREFS_STORAGE_KEY]).panelModes).toEqual({
+      sidebar: "overlay",
+      dock: "docked",
+    });
+    expect(storage.data[PANEL_MODE_STORAGE_KEY]).toBeUndefined();
     expect(get(createPanelModeStore(storage)).sidebar).toBe("overlay");
     store.toggle("sidebar");
     expect(get(store).sidebar).toBe("docked");
@@ -46,6 +51,7 @@ describe("panel modes", () => {
     const storage = memoryStorage();
     const store = createPanelModeStore(storage);
     store.set("dock", "docked");
+    expect(storage.data[INTERFACE_PREFS_STORAGE_KEY]).toBeUndefined();
     expect(storage.data[PANEL_MODE_STORAGE_KEY]).toBeUndefined();
   });
 

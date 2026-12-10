@@ -1,4 +1,4 @@
-import { writable } from "svelte/store";
+import { writable, type Readable } from "svelte/store";
 import { createDeferredWrite, flushOnPageHide } from "../async/deferredWrite";
 import {
   clampTerminalFontSize,
@@ -54,8 +54,34 @@ import { withSavedTheme, withoutSavedTheme, type SaveOutcome } from "../ui/appea
 import { customWallpaper } from "../ui/appearance/wallpaperStore";
 import { installWallpaperMotion } from "../ui/appearance/wallpaperMotion";
 import { hostLoadPulse, startHostLoad } from "./hostLoadStore";
-import { themeStore } from "./themeStore";
+import {
+  LEGACY_THEME_STORAGE_KEY,
+  applyResolvedTheme,
+  applyThemeWithTransition,
+  isThemePreference,
+  resolveThemePreference,
+  systemTheme,
+  type Theme,
+  type ThemePreference,
+} from "./themeRuntime";
 import { hostPlatform } from "./platformStore";
+import {
+  DEFAULT_SIDEBAR_LAYOUT,
+  SIDEBAR_LAYOUT_STORAGE_KEY,
+  loadLayout,
+  sanitizeSidebarLayout,
+  type SidebarLayout,
+} from "../sidebar/layoutPersist";
+import { clampSidebarWidth } from "../sidebar/metrics";
+import {
+  DEFAULT_PANEL_MODES,
+  PANEL_MODE_STORAGE_KEY,
+  isPanelMode,
+  parsePanelModes,
+  sanitizePanelModes,
+  type PanelMode,
+  type PanelModes,
+} from "../ui/panelModeSchema";
 import { isAgentFilter, type AgentFilter } from "../agents/plane";
 import { isAgentGroupMode, type AgentGroupMode } from "../agents/viewModel";
 import {
@@ -517,8 +543,14 @@ export interface InterfacePrefs extends AppearancePrefs {
   keymapOverrides: Record<string, string>;
   /** Active workspace preset/profile id, or null when customized freely. */
   activeProfileId: string | null;
-  /** User-saved portable workspace profiles (`waylode-profile/1`). */
+  /** User-saved portable workspace profiles (`waylode-profile/1` or `waylode-profile/2`). */
   savedProfiles: SavedInterfaceProfile[];
+  /** Explicit light/dark mode choice, or `"system"` to follow the OS. */
+  themePreference: ThemePreference;
+  /** Primary sidebar width (px) and collapsed state. */
+  sidebarLayout: SidebarLayout;
+  /** Whether the sidebar and terminal dock take docked or overlay layout room. */
+  panelModes: PanelModes;
 }
 
 export type SidebarSide = "left" | "right";
@@ -534,7 +566,7 @@ export type StatusBarWidgetId =
 export interface SavedInterfaceProfile {
   readonly id: string;
   readonly name: string;
-  readonly schema: "waylode-profile/1";
+  readonly schema: "waylode-profile/1" | "waylode-profile/2";
   readonly createdAt: number;
   readonly payload: Record<string, unknown>;
 }
@@ -604,7 +636,7 @@ function sanitizeSavedProfiles(value: unknown): SavedInterfaceProfile[] {
       result.push({
         id: obj.id.slice(0, 64),
         name: obj.name.slice(0, 80),
-        schema: "waylode-profile/1",
+        schema: obj.schema === "waylode-profile/2" ? "waylode-profile/2" : "waylode-profile/1",
         createdAt: typeof obj.createdAt === "number" && Number.isFinite(obj.createdAt) ? obj.createdAt : 0,
         payload: { ...(obj.payload as Record<string, unknown>) },
       });
@@ -614,7 +646,8 @@ function sanitizeSavedProfiles(value: unknown): SavedInterfaceProfile[] {
   return result;
 }
 
-const STORAGE_KEY = "gitpulse_interface_prefs";
+export const INTERFACE_PREFS_STORAGE_KEY = "gitpulse_interface_prefs";
+const STORAGE_KEY = INTERFACE_PREFS_STORAGE_KEY;
 
 /** Current persisted schema version for `gitpulse_interface_prefs`. */
 export const INTERFACE_PREFS_SCHEMA_VERSION = 1;
@@ -753,6 +786,9 @@ const DEFAULTS: InterfacePrefs = {
   keymapOverrides: {},
   activeProfileId: null,
   savedProfiles: [],
+  themePreference: "system",
+  sidebarLayout: { ...DEFAULT_SIDEBAR_LAYOUT },
+  panelModes: { ...DEFAULT_PANEL_MODES },
 };
 
 const KNOWN_PREF_KEYS = new Set<string>(Object.keys(DEFAULTS));
@@ -798,6 +834,8 @@ function freshDefaults(): InterfacePrefs {
     statusBarWidgets: { ...DEFAULT_STATUS_BAR_WIDGETS },
     keymapOverrides: {},
     savedProfiles: [],
+    sidebarLayout: { ...DEFAULT_SIDEBAR_LAYOUT },
+    panelModes: { ...DEFAULT_PANEL_MODES },
     fleetHiddenColumns: [...DEFAULTS.fleetHiddenColumns],
     agentsHiddenColumns: [...DEFAULTS.agentsHiddenColumns],
     taskHiddenColumns: [...DEFAULTS.taskHiddenColumns],
@@ -846,23 +884,95 @@ function columnKeys(value: unknown, fallback: string[]): string[] {
 
 const LEGACY_DENSITY_KEY = "gitpulse_density_mode";
 
-function readLegacyDensity(): Density {
+export type InterfaceStorageLike = Pick<Storage, "getItem" | "setItem"> & {
+  removeItem?: (key: string) => void;
+};
+
+function getDefaultStorage(): InterfaceStorageLike | null {
   try {
-    return densityFromLegacy(window.localStorage.getItem(LEGACY_DENSITY_KEY));
+    if (typeof window !== "undefined" && window.localStorage) return window.localStorage;
+    if (typeof localStorage !== "undefined") return localStorage;
+    return null;
+  } catch {
+    return null;
+  }
+}
+
+function readLegacyDensity(storage: InterfaceStorageLike): Density {
+  try {
+    return densityFromLegacy(storage.getItem(LEGACY_DENSITY_KEY));
   } catch {
     return densityFromLegacy(null);
   }
 }
 
-function readPrefs(): InterfacePrefs {
+interface LegacyMigrationSnapshot {
+  readonly themeRaw: string | null;
+  readonly sidebarRaw: string | null;
+  readonly panelModesRaw: string | null;
+  readonly hadLegacyKeys: boolean;
+}
+
+function readLegacyUnifiedKeys(storage: InterfaceStorageLike): LegacyMigrationSnapshot {
+  let themeRaw: string | null = null;
+  let sidebarRaw: string | null = null;
+  let panelModesRaw: string | null = null;
+  try {
+    themeRaw = storage.getItem(LEGACY_THEME_STORAGE_KEY);
+  } catch {
+    /* ignore */
+  }
+  try {
+    sidebarRaw = storage.getItem(SIDEBAR_LAYOUT_STORAGE_KEY);
+  } catch {
+    /* ignore */
+  }
+  try {
+    panelModesRaw = storage.getItem(PANEL_MODE_STORAGE_KEY);
+  } catch {
+    /* ignore */
+  }
+  return {
+    themeRaw,
+    sidebarRaw,
+    panelModesRaw,
+    hadLegacyKeys: themeRaw !== null || sidebarRaw !== null || panelModesRaw !== null,
+  };
+}
+
+function clearLegacyUnifiedKeys(storage: InterfaceStorageLike): void {
+  for (const key of [LEGACY_THEME_STORAGE_KEY, SIDEBAR_LAYOUT_STORAGE_KEY, PANEL_MODE_STORAGE_KEY]) {
+    try {
+      storage.removeItem?.(key);
+    } catch {
+      /* ignore */
+    }
+  }
+}
+
+function readPrefs(storage: InterfaceStorageLike | null): InterfacePrefs {
   preservedUnknownKeys = {};
   preservedSchemaVersion = INTERFACE_PREFS_SCHEMA_VERSION;
-  if (typeof window === "undefined" || !window.localStorage) return freshDefaults();
+  if (!storage) return freshDefaults();
   try {
-    const raw = window.localStorage.getItem(STORAGE_KEY);
-    // No stored preferences yet: a reader who only ever changed the old
-    // density setting still has it under its own key.
-    if (!raw) return { ...freshDefaults(), density: readLegacyDensity() };
+    const raw = storage.getItem(STORAGE_KEY);
+    const legacy = readLegacyUnifiedKeys(storage);
+    // No stored preferences yet: migrate legacy density, theme, sidebar layout,
+    // and panel modes if any of those legacy keys exist.
+    if (!raw) {
+      const migrated: InterfacePrefs = {
+        ...freshDefaults(),
+        density: readLegacyDensity(storage),
+        themePreference: isThemePreference(legacy.themeRaw) ? legacy.themeRaw : DEFAULTS.themePreference,
+        sidebarLayout: legacy.sidebarRaw !== null ? loadLayout(legacy.sidebarRaw) : { ...DEFAULT_SIDEBAR_LAYOUT },
+        panelModes: legacy.panelModesRaw !== null ? parsePanelModes(legacy.panelModesRaw) : { ...DEFAULT_PANEL_MODES },
+      };
+      if (legacy.hadLegacyKeys) {
+        persist(migrated, storage);
+        clearLegacyUnifiedKeys(storage);
+      }
+      return migrated;
+    }
     const rawParsed: unknown = JSON.parse(raw);
     if (!rawParsed || typeof rawParsed !== "object" || Array.isArray(rawParsed)) {
       return freshDefaults();
@@ -892,11 +1002,11 @@ function readPrefs(): InterfacePrefs {
       preservedUnknownKeys[key] = value;
       keptUnknown += 1;
     }
-    return {
+    const hydrated: InterfacePrefs = {
       ...sanitizeAppearance({
         ...parsed,
         // Before the density merge the preference lived under its own key.
-        density: parsed.density ?? readLegacyDensity(),
+        density: parsed.density ?? readLegacyDensity(storage),
       }),
       accent: isAccentId(parsed.accent) ? parsed.accent : DEFAULTS.accent,
       reduceMotion: bool(parsed.reduceMotion, DEFAULTS.reduceMotion),
@@ -1059,22 +1169,44 @@ function readPrefs(): InterfacePrefs {
           ? parsed.activeProfileId
           : null,
       savedProfiles: sanitizeSavedProfiles(parsed.savedProfiles),
+      themePreference: isThemePreference(parsed.themePreference)
+        ? parsed.themePreference
+        : isThemePreference(legacy.themeRaw)
+          ? legacy.themeRaw
+          : DEFAULTS.themePreference,
+      sidebarLayout:
+        parsed.sidebarLayout !== undefined
+          ? sanitizeSidebarLayout(parsed.sidebarLayout)
+          : legacy.sidebarRaw !== null
+            ? loadLayout(legacy.sidebarRaw)
+            : { ...DEFAULT_SIDEBAR_LAYOUT },
+      panelModes:
+        parsed.panelModes !== undefined
+          ? sanitizePanelModes(parsed.panelModes)
+          : legacy.panelModesRaw !== null
+            ? parsePanelModes(legacy.panelModesRaw)
+            : { ...DEFAULT_PANEL_MODES },
     };
+    if (legacy.hadLegacyKeys) {
+      persist(hydrated, storage);
+      clearLegacyUnifiedKeys(storage);
+    }
+    return hydrated;
   } catch {
     /* corrupt or unavailable storage falls back to defaults */
     return freshDefaults();
   }
 }
 
-function persist(prefs: InterfacePrefs) {
-  if (typeof window === "undefined" || !window.localStorage) return;
+function persist(prefs: InterfacePrefs, storage: InterfaceStorageLike | null = getDefaultStorage()) {
+  if (!storage) return;
   try {
     const payload = {
       ...preservedUnknownKeys,
       ...prefs,
       schemaVersion: Math.max(INTERFACE_PREFS_SCHEMA_VERSION, preservedSchemaVersion),
     };
-    window.localStorage.setItem(STORAGE_KEY, JSON.stringify(payload));
+    storage.setItem(STORAGE_KEY, JSON.stringify(payload));
   } catch {
     /* ignore quota / private-mode failures */
   }
@@ -1089,32 +1221,65 @@ function persist(prefs: InterfacePrefs) {
  */
 export const INTERFACE_PERSIST_DELAY_MS = 250;
 
-function createInterfaceStore() {
-  let current = readPrefs();
+export function createInterfaceStore(storageOverride?: InterfaceStorageLike | null) {
+  const resolveStorage = (): InterfaceStorageLike | null =>
+    storageOverride === undefined ? getDefaultStorage() : storageOverride;
+  let current = readPrefs(resolveStorage());
   setSignalledAsksForReader(current.bellAsksForReader);
   syncBrandLogoStore(current.logoStyle, current.logoPalette);
+  const initialTheme = resolveThemePreference(current.themePreference);
+  // First paint applies directly — there is nothing to crossfade from.
+  applyResolvedTheme(initialTheme);
+  const resolvedThemeState = writable<Theme>(initialTheme);
   const { subscribe, set } = writable<InterfacePrefs>(current);
-  const pendingSave = createDeferredWrite(() => persist(current), INTERFACE_PERSIST_DELAY_MS);
-  flushOnPageHide(() => pendingSave.flush());
+  const pendingSave = createDeferredWrite(() => persist(current, resolveStorage()), INTERFACE_PERSIST_DELAY_MS);
+  if (storageOverride === undefined) {
+    flushOnPageHide(() => pendingSave.flush());
+  }
 
-  if (typeof window !== "undefined" && typeof window.addEventListener === "function") {
+  function resolveThemeTo(resolved: Theme) {
+    applyThemeWithTransition(resolved);
+    resolvedThemeState.set(resolved);
+  }
+
+  if (typeof window !== "undefined" && typeof window.matchMedia === "function") {
+    const media = window.matchMedia("(prefers-color-scheme: dark)");
+    const onChange = () => {
+      if (current.themePreference === "system") resolveThemeTo(systemTheme());
+    };
+    if (typeof media.addEventListener === "function") {
+      media.addEventListener("change", onChange);
+    } else if (typeof media.addListener === "function") {
+      media.addListener(onChange);
+    }
+  }
+
+  if (storageOverride === undefined && typeof window !== "undefined" && typeof window.addEventListener === "function") {
     window.addEventListener("storage", (event) => {
       if (event.key !== STORAGE_KEY || !event.newValue) return;
-      const refreshed = readPrefs();
+      const prevPreference = current.themePreference;
+      const refreshed = readPrefs(resolveStorage());
       current = refreshed;
       setSignalledAsksForReader(refreshed.bellAsksForReader);
       syncBrandLogoStore(refreshed.logoStyle, refreshed.logoPalette);
+      if (refreshed.themePreference !== prevPreference) {
+        resolveThemeTo(resolveThemePreference(refreshed.themePreference));
+      }
       set(refreshed);
     });
   }
 
   function commit(next: InterfacePrefs) {
+    const prevPreference = current.themePreference;
     pendingSave.cancel();
     current = next;
-    persist(next);
+    persist(next, resolveStorage());
     setSignalledAsksForReader(next.bellAsksForReader);
     syncBrandLogoStore(next.logoStyle, next.logoPalette);
     set(next);
+    if (next.themePreference !== prevPreference) {
+      resolveThemeTo(resolveThemePreference(next.themePreference));
+    }
   }
 
   /**
@@ -1135,20 +1300,83 @@ function createInterfaceStore() {
     const partial = typeof changes === "function" ? changes(current) : changes;
     const keys = Object.keys(partial) as (keyof InterfacePrefs)[];
     if (keys.every((key) => Object.is(current[key], partial[key]))) return;
+    const prevPreference = current.themePreference;
     current = { ...current, ...partial };
     setSignalledAsksForReader(current.bellAsksForReader);
     syncBrandLogoStore(current.logoStyle, current.logoPalette);
     set(current);
+    if (current.themePreference !== prevPreference) {
+      resolveThemeTo(resolveThemePreference(current.themePreference));
+    }
     pendingSave.schedule();
   }
 
   const clampScale = (scale: number) =>
     Math.round(Math.max(0.75, Math.min(1.5, scale)) * 100) / 100;
 
+  const resolvedTheme: Readable<Theme> = {
+    subscribe: resolvedThemeState.subscribe,
+  };
+
   return {
     subscribe,
+    resolvedTheme,
     /** Saves a pending change now; the page-hide handler does the same. */
     flush: () => pendingSave.flush(),
+    /** Persists an explicit theme preference synchronously and applies the resolved class. */
+    setThemePreference: (next: ThemePreference) => {
+      const normalized: ThemePreference = isThemePreference(next) ? next : "system";
+      pendingSave.cancel();
+      current = { ...current, themePreference: normalized };
+      persist(current, resolveStorage());
+      set(current);
+      resolveThemeTo(resolveThemePreference(normalized));
+    },
+    /** Commits a clamped sidebar width synchronously (called on drag end or explicit resize). */
+    setSidebarWidth: (px: number) =>
+      commit({
+        ...current,
+        sidebarLayout: { ...current.sidebarLayout, width: clampSidebarWidth(px) },
+      }),
+    /**
+     * In-memory-only width update for high-frequency drag streams; pair with
+     * one final `setSidebarWidth(width)` on gesture end to persist. Never
+     * writes to `localStorage` or schedules a deferred save.
+     */
+    setSidebarWidthLive: (px: number) => {
+      const width = clampSidebarWidth(px);
+      if (current.sidebarLayout.width === width) return;
+      current = { ...current, sidebarLayout: { ...current.sidebarLayout, width } };
+      set(current);
+    },
+    toggleSidebarCollapsed: () =>
+      commit({
+        ...current,
+        sidebarLayout: {
+          ...current.sidebarLayout,
+          collapsed: !current.sidebarLayout.collapsed,
+        },
+      }),
+    resetSidebarLayout: () =>
+      commit({
+        ...current,
+        sidebarLayout: { ...DEFAULT_SIDEBAR_LAYOUT },
+      }),
+    setPanelMode: (panel: keyof PanelModes, mode: PanelMode) => {
+      if (!isPanelMode(mode) || current.panelModes[panel] === mode) return;
+      commit({
+        ...current,
+        panelModes: { ...current.panelModes, [panel]: mode },
+      });
+    },
+    togglePanelMode: (panel: keyof PanelModes) =>
+      commit({
+        ...current,
+        panelModes: {
+          ...current.panelModes,
+          [panel]: current.panelModes[panel] === "docked" ? "overlay" : "docked",
+        },
+      }),
     setAccent: (accent: AccentId) => patch({ accent, customAccent: "" }),
     /** A custom accent (`#rrggbb`); the contrast guard decides what it becomes. `""` returns to the preset. */
     setCustomAccent: (hex: string) => patch({ customAccent: hex }),
@@ -1199,13 +1427,17 @@ function createInterfaceStore() {
      * the window to the preset's appearance, because a theme only draws in its own.
      */
     applyPreset: (preset: ThemePreset) => {
-      patch((prefs) => presetPatch(preset, prefs));
-      themeStore.setTheme(preset.theme.appearance);
+      patch((prefs) => ({
+        ...presetPatch(preset, prefs),
+        themePreference: preset.theme.appearance,
+      }));
     },
     /** Applies a theme from the reader's shelf, in its own appearance. The wallpaper is left as it is. */
     applyTheme: (theme: GitPulseTheme) => {
-      patch(themeSelectionPatch(theme));
-      themeStore.setTheme(theme.appearance);
+      patch((prefs) => ({
+        ...themeSelectionPatch(theme, prefs),
+        themePreference: theme.appearance,
+      }));
     },
     /** Puts `theme` on the shelf. A full shelf refuses rather than dropping someone's theme. */
     saveTheme: (theme: GitPulseTheme): SaveOutcome => {
@@ -1505,6 +1737,8 @@ function createInterfaceStore() {
   };
 }
 
+export type InterfaceStore = ReturnType<typeof createInterfaceStore>;
+
 export const interfaceStore = createInterfaceStore();
 
 // The document follows the preferences from here on, whichever window or test
@@ -1512,7 +1746,7 @@ export const interfaceStore = createInterfaceStore();
 // long as the page. It is a no-op without a document.
 installAppearance({
   prefs: interfaceStore,
-  theme: themeStore,
+  theme: interfaceStore.resolvedTheme,
   platform: hostPlatform,
   customBackdrop: customWallpaper,
 });

@@ -139,16 +139,78 @@ describe("themeToPatch", () => {
     expect(patch.customTheme).toBe(parsed.theme);
   });
 
-  it("applied, the imported palette reaches the plan", () => {
-    const parsed = validateTheme({
+  it("applied, the imported palette reaches the plan even when a preset occupied customThemeByAppearance", () => {
+    const existingPreset = validateTheme({
+      schema: "waylode-theme/1",
+      name: "Old Preset",
+      appearance: "dark",
+      colors: { base: "#050505", accent: "#ff0000" },
+    });
+    const lightPreset = validateTheme({
+      schema: "waylode-theme/1",
+      name: "Light Preset",
+      appearance: "light",
+      colors: { base: "#fafbfc", accent: "#0a63c9" },
+    });
+    const imported = validateTheme({
       schema: "gitpulse-theme/1",
       name: "Soft",
       appearance: "dark",
       colors: { base: "#14101f", accent: "#c08cff" },
     });
-    if (!parsed.ok) throw new Error("fixture");
-    const plan = planAppearance(prefs(themeToPatch(parsed.theme)), { theme: "dark", nativeMaterial: true });
+    if (!existingPreset.ok || !lightPreset.ok || !imported.ok) throw new Error("fixture");
+    const basePrefs = prefs({
+      customTheme: existingPreset.theme,
+      customThemeByAppearance: { dark: existingPreset.theme, light: lightPreset.theme },
+    });
+    const patch = themeToPatch(imported.theme, basePrefs);
+    expect(patch.customThemeByAppearance?.dark).toEqual(imported.theme);
+    expect(patch.customThemeByAppearance?.light).toEqual(lightPreset.theme);
+    const merged = { ...basePrefs, ...patch };
+    const plan = planAppearance(merged, { theme: "dark", nativeMaterial: true });
     expect(plan.vars["--c-bg"]).toBeDefined();
+    // Exporting dark resolves customThemeByAppearance.dark (the newly imported theme), not Old Preset.
+    const exported = exportCurrentTheme(merged, "dark", "Exported Soft");
+    expect(exported.ok).toBe(true);
+    if (!exported.ok) return;
+    expect(exported.theme.colors.base).toBe("#14101f");
+  });
+
+  it("exportCurrentTheme reads customThemeByAppearance[appearance] before customTheme and preserves ansi and syntax maps", () => {
+    const singleDark = validateTheme({
+      schema: "waylode-theme/1",
+      name: "Single Dark",
+      appearance: "dark",
+      colors: { base: "#010203", accent: "#38bdf8" },
+    });
+    const slotDark = validateTheme({
+      schema: "waylode-theme/1",
+      name: "Slot Dark",
+      appearance: "dark",
+      colors: { base: "#121826", accent: "#7dd3fc" },
+      ansi: { black: "#10121a", red: "#f87171", brightGreen: "#4ade80" },
+      syntax: { keyword: "#c084fc", string: "#86efac", function: "#60a5fa" },
+    });
+    if (!singleDark.ok || !slotDark.ok) throw new Error("fixture");
+    const exported = exportCurrentTheme(
+      prefs({
+        customTheme: singleDark.theme,
+        customThemeByAppearance: { dark: slotDark.theme, light: null },
+      }),
+      "dark",
+      "Round Trip Tokens",
+    );
+    expect(exported.ok).toBe(true);
+    if (!exported.ok) return;
+    expect(exported.theme.colors.base).toBe("#121826");
+    expect(exported.theme.ansi).toEqual({ black: "#10121a", red: "#f87171", brightGreen: "#4ade80" });
+    expect(exported.theme.syntax).toEqual({ keyword: "#c084fc", string: "#86efac", function: "#60a5fa" });
+
+    const reimported = importThemeText(exported.json);
+    expect(reimported.ok).toBe(true);
+    if (!reimported.ok) return;
+    expect(reimported.theme.ansi).toEqual(exported.theme.ansi);
+    expect(reimported.theme.syntax).toEqual(exported.theme.syntax);
   });
 });
 

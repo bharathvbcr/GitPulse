@@ -1,84 +1,49 @@
-import { writable, type Readable } from "svelte/store";
+import { derived, type Readable } from "svelte/store";
+import {
+  createInterfaceStore,
+  interfaceStore,
+  type InterfaceStorageLike,
+  type InterfaceStore,
+} from "../stores/interfaceStore";
+import {
+  DEFAULT_PANEL_MODES,
+  PANEL_MODE_STORAGE_KEY,
+  isPanelMode,
+  parsePanelModes,
+  type PanelMode,
+  type PanelModes,
+} from "./panelModeSchema";
 
-/**
- * How the sidebar and the terminal dock take their room (DESIGN_LANGUAGE §8.5).
- *
- * `docked` is the layout the app has always had: the panel owns a column or a
- * row, the workspace reflows around it, and a toggle animates the size once.
- * `overlay` keeps the workspace at its collapsed layout and floats the open
- * panel above it, sliding on the compositor (transform and opacity only).
- * Which one is the default is the owner's decision (§14, decision 1); it is
- * `docked` until that is made, so no one's layout changes under them.
- */
-export type PanelMode = "docked" | "overlay";
-
-export interface PanelModes {
-  sidebar: PanelMode;
-  dock: PanelMode;
-}
-
-export const PANEL_MODE_STORAGE_KEY = "gitpulse_panel_modes";
-
-export const DEFAULT_PANEL_MODES: Readonly<PanelModes> = Object.freeze({
-  sidebar: "docked",
-  dock: "docked",
-});
-
-export function isPanelMode(value: unknown): value is PanelMode {
-  return value === "docked" || value === "overlay";
-}
-
-/** Field-wise defensive parse: one bad field falls back alone. */
-export function parsePanelModes(raw: string | null): PanelModes {
-  if (!raw) return { ...DEFAULT_PANEL_MODES };
-  let parsed: unknown;
-  try {
-    parsed = JSON.parse(raw) as unknown;
-  } catch {
-    return { ...DEFAULT_PANEL_MODES };
-  }
-  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
-    return { ...DEFAULT_PANEL_MODES };
-  }
-  const record = parsed as Record<string, unknown>;
-  return {
-    sidebar: isPanelMode(record.sidebar) ? record.sidebar : DEFAULT_PANEL_MODES.sidebar,
-    dock: isPanelMode(record.dock) ? record.dock : DEFAULT_PANEL_MODES.dock,
-  };
-}
-
-function readStorage(): Storage | null {
-  try {
-    if (typeof window === "undefined" || !window.localStorage) return null;
-    return window.localStorage;
-  } catch {
-    return null;
-  }
-}
+export {
+  DEFAULT_PANEL_MODES,
+  PANEL_MODE_STORAGE_KEY,
+  isPanelMode,
+  parsePanelModes,
+  type PanelMode,
+  type PanelModes,
+};
 
 export interface PanelModeStore extends Readable<PanelModes> {
   set(panel: keyof PanelModes, mode: PanelMode): void;
   toggle(panel: keyof PanelModes): void;
 }
 
-export function createPanelModeStore(storage: Pick<Storage, "getItem" | "setItem"> | null = readStorage()): PanelModeStore {
-  const { subscribe, update } = writable<PanelModes>(parsePanelModes(storage?.getItem(PANEL_MODE_STORAGE_KEY) ?? null));
-
-  function commit(next: PanelModes): PanelModes {
-    try {
-      storage?.setItem(PANEL_MODE_STORAGE_KEY, JSON.stringify(next));
-    } catch {
-      /* quota or private mode: keep the in-memory choice */
-    }
-    return next;
-  }
-
+function createPanelModeFacade(backing: InterfaceStore): PanelModeStore {
+  const modes = derived(backing, (prefs): PanelModes => prefs.panelModes);
   return {
-    subscribe,
-    set: (panel, mode) => update((current) => (current[panel] === mode ? current : commit({ ...current, [panel]: mode }))),
-    toggle: (panel) =>
-      update((current) => commit({ ...current, [panel]: current[panel] === "docked" ? "overlay" : "docked" })),
+    subscribe: modes.subscribe,
+    set: (panel, mode) => backing.setPanelMode(panel, mode),
+    toggle: (panel) => backing.togglePanelMode(panel),
   };
 }
 
-export const panelModes = createPanelModeStore();
+/**
+ * Creates a `PanelModeStore` facade backed by an isolated `interfaceStore`
+ * instance (for unit tests with injected storage). The module singleton
+ * `panelModes` forwards directly to the canonical `interfaceStore`.
+ */
+export function createPanelModeStore(storage?: InterfaceStorageLike | null): PanelModeStore {
+  return createPanelModeFacade(createInterfaceStore(storage));
+}
+
+export const panelModes = createPanelModeFacade(interfaceStore);

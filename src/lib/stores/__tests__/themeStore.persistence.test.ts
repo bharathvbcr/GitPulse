@@ -90,21 +90,23 @@ describe("themeStore persistence", () => {
     }
   });
 
-  it("persists explicit selections only", () => {
+  it("persists explicit selections only under unified interface prefs", () => {
     const backing: Record<string, string> = {};
     const env = installGlobals(backing);
     try {
       const store = createThemeStore();
       store.setTheme("light");
-      expect(backing.gitpulse_theme_preference).toBe("light");
+      expect(JSON.parse(backing.gitpulse_interface_prefs).themePreference).toBe("light");
+      expect(backing.gitpulse_theme_preference).toBeUndefined();
 
       env.flipSystem();
       // An explicit light preference ignores OS flips entirely.
       expect(get(store)).toBe("light");
-      expect(backing.gitpulse_theme_preference).toBe("light");
+      expect(JSON.parse(backing.gitpulse_interface_prefs).themePreference).toBe("light");
 
       store.setPreference("system");
-      expect(backing.gitpulse_theme_preference).toBe("system");
+      expect(JSON.parse(backing.gitpulse_interface_prefs).themePreference).toBe("system");
+      expect(backing.gitpulse_theme_preference).toBeUndefined();
     } finally {
       env.restore();
     }

@@ -45,7 +45,7 @@
   function exportProfile() {
     const doc = exportProfileDocument($interfaceStore, profileName, $featureStore.disabled);
     exportedJson = JSON.stringify(doc, null, 2);
-    statusMsg = "Exported allow-listed waylode-profile/1 JSON below.";
+    statusMsg = "Exported allow-listed waylode-profile/2 JSON below.";
     errorMsg = null;
   }
 
@@ -161,7 +161,7 @@
     <textarea
       bind:value={importJson}
       rows={4}
-      placeholder="Paste waylode-profile/1 or waylode-tools-export/1 JSON to import…"
+      placeholder="Paste waylode-profile/2, waylode-profile/1, or waylode-tools-export/1 JSON to import…"
       class="w-full rounded-lg border border-edge bg-background/60 p-2 font-mono text-micro text-textPrimary"
     ></textarea>
     <div class="flex items-center gap-2">

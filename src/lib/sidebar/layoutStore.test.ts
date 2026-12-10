@@ -2,6 +2,7 @@ import { describe, it, expect, afterEach, vi } from "vitest";
 import { SIDEBAR_VIEWS, sidebarViewForKey, dockExplorerMove, isFreshExplorerRequest, requestDockExplorer, requestSidebarExplorerFocus, setSidebarExplorerDocked, sidebarExplorerDocked, sidebarExplorerFocusRequest, sidebarExplorerRepo, EXPLORER_REQUEST_FRESH_MS, dockExplorerRepos, setDockExplorerShown } from "./layoutStore";
 import { STRESS_TIMEOUT_MS, expectWithinBudget } from "../__tests__/perfBudget";
 import { get } from "svelte/store";
+import { INTERFACE_PREFS_STORAGE_KEY } from "../stores/interfaceStore";
 import {
   SECTION_STORAGE_KEY,
   SIDEBAR_NAV_STORAGE_KEY,
@@ -145,7 +146,11 @@ describe("layoutStore", () => {
 
       store.setWidth(442);
       expect(get(store).width).toBe(442);
-      expect(JSON.parse(backing[STORAGE_KEY])).toEqual({ width: 442, collapsed: false });
+      expect(JSON.parse(backing[INTERFACE_PREFS_STORAGE_KEY]).sidebarLayout).toEqual({
+        width: 442,
+        collapsed: false,
+      });
+      expect(backing[STORAGE_KEY]).toBeUndefined();
     } finally {
       restore();
     }
@@ -160,7 +165,8 @@ describe("layoutStore", () => {
       expect(get(store).collapsed).toBe(true);
       store.toggleCollapsed();
       expect(get(store).collapsed).toBe(false);
-      expect(JSON.parse(backing[STORAGE_KEY]).collapsed).toBe(false);
+      expect(JSON.parse(backing[INTERFACE_PREFS_STORAGE_KEY]).sidebarLayout.collapsed).toBe(false);
+      expect(backing[STORAGE_KEY]).toBeUndefined();
 
       const reopened = createFreshStore();
       expect(get(reopened).collapsed).toBe(false);
@@ -178,10 +184,11 @@ describe("layoutStore", () => {
       store.toggleCollapsed();
       store.reset();
       expect(get(store)).toEqual({ width: SIDEBAR_DEFAULT_WIDTH, collapsed: false });
-      expect(JSON.parse(backing[STORAGE_KEY])).toEqual({
+      expect(JSON.parse(backing[INTERFACE_PREFS_STORAGE_KEY]).sidebarLayout).toEqual({
         width: SIDEBAR_DEFAULT_WIDTH,
         collapsed: false,
       });
+      expect(backing[STORAGE_KEY]).toBeUndefined();
     } finally {
       restore();
     }

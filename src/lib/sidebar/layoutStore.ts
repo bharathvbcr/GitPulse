@@ -1,9 +1,13 @@
-import { writable, type Readable } from "svelte/store";
+import { derived, writable, type Readable } from "svelte/store";
 import { handleTablistKeydown } from "../dom/tablist";
+import { createInterfaceStore, interfaceStore, type InterfaceStore } from "../stores/interfaceStore";
 import {
-  SIDEBAR_DEFAULT_WIDTH,
-  clampSidebarWidth,
-} from "./metrics";
+  DEFAULT_SIDEBAR_LAYOUT,
+  loadLayout,
+  type SidebarLayout,
+} from "./layoutPersist";
+
+export { loadLayout, type SidebarLayout };
 
 export const STORAGE_KEY = "gitpulse_sidebar_layout";
 export const SECTION_STORAGE_KEY = "gitpulse_sidebar_sections";
@@ -25,11 +29,6 @@ export interface SidebarNavPrefs {
   openTarget: SidebarFileOpenTarget;
 }
 
-export interface SidebarLayout {
-  width: number;
-  collapsed: boolean;
-}
-
 /**
  * Collapsed-section flags for the staged/unstaged headers. `true` means the
  * section is collapsed (chevron points right); both default to open.
@@ -38,11 +37,6 @@ export interface SidebarSections {
   staged: boolean;
   unstaged: boolean;
 }
-
-const DEFAULT_LAYOUT: SidebarLayout = {
-  width: SIDEBAR_DEFAULT_WIDTH,
-  collapsed: false,
-};
 
 const DEFAULT_SECTIONS: SidebarSections = {
   staged: false,
@@ -57,36 +51,6 @@ function readStorage(): Storage | null {
     /* private-mode / disabled storage — run in-memory only */
     return null;
   }
-}
-
-/**
- * Pure parse of a persisted layout blob. Field-wise defensive: a valid width
- * survives a garbage `collapsed` and vice versa; anything unusable falls back
- * per-field to defaults. Widths always pass through clampSidebarWidth so an
- * out-of-range or non-finite number can never poison the shell.
- */
-export function loadLayout(raw: string | null): SidebarLayout {
-  if (!raw) return { ...DEFAULT_LAYOUT };
-  let parsed: unknown;
-  try {
-    parsed = JSON.parse(raw) as unknown;
-  } catch {
-    return { ...DEFAULT_LAYOUT };
-  }
-  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
-    return { ...DEFAULT_LAYOUT };
-  }
-  const record = parsed as Record<string, unknown>;
-  return {
-    width:
-      typeof record.width === "number"
-        ? clampSidebarWidth(record.width)
-        : DEFAULT_LAYOUT.width,
-    collapsed:
-      typeof record.collapsed === "boolean"
-        ? record.collapsed
-        : DEFAULT_LAYOUT.collapsed,
-  };
 }
 
 export function saveLayout(layout: SidebarLayout): void {
@@ -149,32 +113,25 @@ export interface LayoutStore extends Readable<SidebarLayout> {
   reset(): void;
 }
 
-export function createLayoutStore(): LayoutStore {
-  const initial = loadLayout(readStorage()?.getItem(STORAGE_KEY) ?? null);
-  const { subscribe, update } = writable<SidebarLayout>(initial);
-
-  function commit(next: SidebarLayout) {
-    saveLayout(next);
-    return next;
-  }
+export function createLayoutStore(backing: InterfaceStore = createInterfaceStore()): LayoutStore {
+  const layout = derived(backing, (prefs): SidebarLayout => prefs.sidebarLayout);
 
   return {
-    subscribe,
+    subscribe: layout.subscribe,
     // Synchronous persistence IS the contract (tests pin it): every mutation
     // is user-deliberate. Drag streams bypass this via setWidthLive below —
     // the CALLER owns that policy because it owns the gesture lifecycle.
-    setWidth: (px: number) => update((current) => commit({ ...current, width: clampSidebarWidth(px) })),
+    setWidth: (px: number) => backing.setSidebarWidth(px),
     /** In-memory-only width update for high-frequency drag streams; pair
      * with one final setWidth(current width) on gesture end to persist. */
-    setWidthLive: (px: number) =>
-      update((current) => ({ ...current, width: clampSidebarWidth(px) })),
-    toggleCollapsed: () =>
-      update((current) => commit({ ...current, collapsed: !current.collapsed })),
-    reset: () => update(() => commit({ ...DEFAULT_LAYOUT })),
+    setWidthLive: (px: number) => backing.setSidebarWidthLive(px),
+    toggleCollapsed: () => backing.toggleSidebarCollapsed(),
+    reset: () => backing.resetSidebarLayout(),
   };
 }
 
-export const layoutStore = createLayoutStore();
+export const layoutStore = createLayoutStore(interfaceStore);
+export { DEFAULT_SIDEBAR_LAYOUT };
 
 const DEFAULT_SIDEBAR_NAV: SidebarNavPrefs = {
   view: "git",

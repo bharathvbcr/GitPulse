@@ -1,125 +1,33 @@
-import { writable } from "svelte/store";
-import { prefersReducedMotion } from "../motion/easing";
+import { derived, get } from "svelte/store";
+import { createInterfaceStore, interfaceStore, type InterfaceStore } from "./interfaceStore";
+import type { Theme, ThemePreference } from "./themeRuntime";
 
-export type Theme = "dark" | "light";
-export type ThemePreference = "system" | Theme;
-
-const STORAGE_KEY = "gitpulse_theme_preference";
-
-function systemTheme(): Theme {
-  if (typeof window === "undefined" || typeof window.matchMedia !== "function") {
-    return "dark";
-  }
-  return window.matchMedia("(prefers-color-scheme: dark)").matches ? "dark" : "light";
-}
-
-function readPreference(): ThemePreference {
-  if (typeof localStorage === "undefined") return "system";
-  try {
-    const raw = localStorage.getItem(STORAGE_KEY);
-    if (raw === "light" || raw === "dark" || raw === "system") return raw;
-  } catch {
-    /* ignore quota / private-mode failures */
-  }
-  return "system";
-}
-
-function persist(preference: ThemePreference) {
-  if (typeof localStorage === "undefined") return;
-  try {
-    localStorage.setItem(STORAGE_KEY, preference);
-  } catch {
-    /* ignore quota / private-mode failures */
-  }
-}
-
-function applyResolved(theme: Theme) {
-  if (typeof document === "undefined") return;
-  document.documentElement.classList.toggle("dark", theme === "dark");
-  document.documentElement.classList.toggle("light", theme === "light");
-}
-
-type ViewTransitionDocument = Document & {
-  startViewTransition?: (update: () => void) => ViewTransition;
-};
+export type { Theme, ThemePreference } from "./themeRuntime";
 
 /**
- * Crossfade the whole window when the webview supports the View Transitions
- * API (Safari/WebKit 18+); older runtimes just flip instantly. The canvas
- * repaint happens inside the transition callback, so nothing animates twice.
+ * Thin facade over `interfaceStore.themePreference` and
+ * `interfaceStore.resolvedTheme`.
+ *
+ * `interfaceStore` owns persistence (migrating legacy
+ * `gitpulse_theme_preference` once on first read), synchronous first-paint
+ * `document.documentElement` class application, `matchMedia` OS tracking, and
+ * View Transitions crossfades. This facade preserves the existing `themeStore`
+ * public API for Svelte components and callers.
  */
-function applyWithTransition(theme: Theme) {
-  if (typeof document === "undefined") return;
-  const doc = document as ViewTransitionDocument;
-  // Asked through the shared helper rather than matchMedia directly, so the
-  // in-app "reduce motion" preference silences the crossfade too. A private
-  // media check here would have honoured the system and ignored the setting.
-  const reduceMotion = prefersReducedMotion();
-  if (typeof doc.startViewTransition !== "function" || reduceMotion) {
-    applyResolved(theme);
-    return;
-  }
-  const transition = doc.startViewTransition(() => applyResolved(theme));
-  // `ready` rejects whenever the crossfade cannot begin: a flip that supersedes
-  // this one inside the 220ms window skips it, and a window that is not being
-  // rendered (minimised, occluded, hidden tab) never starts one at all. The
-  // theme still lands through the update callback either way, so a skipped
-  // crossfade is a normal outcome and not an error worth surfacing. `finished`
-  // is deliberately left alone: per spec it rejects only when the update
-  // callback itself throws, which would be a real defect and should stay loud.
-  void transition.ready.catch(() => {});
-}
-
-export function createThemeStore() {
-  let preference = readPreference();
-  const preferenceState = writable<ThemePreference>(preference);
-  const initial = preference === "system" ? systemTheme() : preference;
-  // First paint applies directly — there is nothing to crossfade from.
-  applyResolved(initial);
-  const { subscribe, set } = writable<Theme>(initial);
-
-  /** Re-renders the runtime theme without touching stored preference state. */
-  function resolveTo(resolved: Theme) {
-    applyWithTransition(resolved);
-    set(resolved);
-  }
-
-  function apply(nextPreference: ThemePreference) {
-    preference = nextPreference;
-    preferenceState.set(preference);
-    // Only an explicit user selection is durable; OS flips re-resolve at
-    // runtime through the listener below instead of rewriting "system" on
-    // every event.
-    persist(preference);
-    resolveTo(preference === "system" ? systemTheme() : preference);
-  }
-
-  // A module-singleton store lives as long as the webview, so this listener
-  // is never torn down: there is no second consumer to leak into and no
-  // lifetime that outlives the document it watches.
-  if (typeof window !== "undefined" && typeof window.matchMedia === "function") {
-    const media = window.matchMedia("(prefers-color-scheme: dark)");
-    const onChange = () => {
-      if (preference === "system") resolveTo(systemTheme());
-    };
-    if (typeof media.addEventListener === "function") {
-      media.addEventListener("change", onChange);
-    } else if (typeof media.addListener === "function") {
-      media.addListener(onChange);
-    }
-  }
+export function createThemeStore(backing: InterfaceStore = createInterfaceStore()) {
+  const preferenceState = derived(backing, (prefs): ThemePreference => prefs.themePreference);
 
   return {
-    subscribe,
+    subscribe: backing.resolvedTheme.subscribe,
     preferenceState: { subscribe: preferenceState.subscribe },
     toggle: () => {
-      const current = preference === "system" ? systemTheme() : preference;
-      apply(current === "dark" ? "light" : "dark");
+      const current = get(backing.resolvedTheme);
+      backing.setThemePreference(current === "dark" ? "light" : "dark");
     },
-    setTheme: (theme: Theme) => apply(theme),
-    setPreference: (next: ThemePreference) => apply(next),
-    preference: () => preference,
+    setTheme: (theme: Theme) => backing.setThemePreference(theme),
+    setPreference: (next: ThemePreference) => backing.setThemePreference(next),
+    preference: () => get(backing).themePreference,
   };
 }
 
-export const themeStore = createThemeStore();
+export const themeStore = createThemeStore(interfaceStore);
