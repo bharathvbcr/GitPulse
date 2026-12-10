@@ -133,6 +133,7 @@ describe("ci:local mirrors the workflows it stands in for", () => {
       "src-tauri/Cargo.toml",
       "crates/waylode-worktree/Cargo.toml",
       "crates/waylode-gate-proxy/Cargo.toml",
+      "crates/waylode-headless-tests/Cargo.toml",
       "src-tauri/crates/waylode-vt/Cargo.toml",
     ];
     for (const line of cargo) {

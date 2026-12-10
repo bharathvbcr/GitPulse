@@ -99,16 +99,18 @@ export function headlessTargetDir(env = process.env) {
 }
 
 /**
- * Explicit paths to the compiled headless binaries under `targetDir/debug`,
+ * Explicit paths to the compiled headless binaries under `targetDir[/<triple>]/debug`,
  * passed via environment variables to `crates/waylode-headless-tests`.
  *
  * @param {string} targetDir
  * @param {NodeJS.Platform} [platform]
+ * @param {NodeJS.ProcessEnv} [env]
  * @returns {Record<string, string>}
  */
-export function headlessBinaryPaths(targetDir, platform = process.platform) {
+export function headlessBinaryPaths(targetDir, platform = process.platform, env = process.env) {
   const ext = platform === "win32" ? ".exe" : "";
-  const binDir = path.join(targetDir, "debug");
+  const target = env.CARGO_BUILD_TARGET?.trim();
+  const binDir = target ? path.join(targetDir, target, "debug") : path.join(targetDir, "debug");
   return {
     WAYLODE_TEST_MCP_BIN: path.join(binDir, `waylode-mcp${ext}`),
     WAYLODE_TEST_HOOK_BIN: path.join(binDir, `waylode-hook${ext}`),
@@ -165,7 +167,7 @@ export function cargoEnv(env = process.env) {
   return {
     ...env,
     CARGO_TARGET_DIR: targetDir,
-    ...headlessBinaryPaths(targetDir),
+    ...headlessBinaryPaths(targetDir, process.platform, env),
   };
 }
 

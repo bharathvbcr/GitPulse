@@ -78,6 +78,8 @@ const CARGO_MANIFEST = "src-tauri/Cargo.toml";
 const WORKTREE_MANIFEST = "crates/waylode-worktree/Cargo.toml";
 // Likewise its own workspace, Cargo.lock and target dir.
 const GATE_PROXY_MANIFEST = "crates/waylode-gate-proxy/Cargo.toml";
+// Standalone GTK-free integration-test crate for headless binaries.
+const HEADLESS_TESTS_MANIFEST = "crates/waylode-headless-tests/Cargo.toml";
 // A path crate under src-tauri/crates with its own Cargo.lock and target dir; not a src-tauri member.
 const VT_MANIFEST = "src-tauri/crates/waylode-vt/Cargo.toml";
 
@@ -337,6 +339,20 @@ export const GATES = [
     program: "cargo",
     args: ["test", "--manifest-path", GATE_PROXY_MANIFEST, "--locked", "--no-fail-fast", "--", "--test-threads=1"],
     covers: [`cargo test --manifest-path ${GATE_PROXY_MANIFEST} --locked --no-fail-fast -- --test-threads=1`],
+  },
+  {
+    id: "headless-tests-fmt",
+    name: "Headless tests crate format check",
+    program: "cargo",
+    args: ["fmt", "--manifest-path", HEADLESS_TESTS_MANIFEST, "--", "--check"],
+    covers: [`cargo fmt --manifest-path ${HEADLESS_TESTS_MANIFEST} -- --check`],
+  },
+  {
+    id: "headless-tests-clippy",
+    name: "Headless tests crate lint (clippy)",
+    program: "cargo",
+    args: ["clippy", "--manifest-path", HEADLESS_TESTS_MANIFEST, "--locked", "--all-targets", "--", "-D", "warnings"],
+    covers: [`cargo clippy --manifest-path ${HEADLESS_TESTS_MANIFEST} --locked --all-targets -- -D warnings`],
   },
   {
     id: "vt-fmt",

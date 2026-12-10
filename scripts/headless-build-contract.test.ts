@@ -219,7 +219,7 @@ describe("the headless gates cover what the manifest and workflow claim", () => 
       const script = pkg.scripts[name] ?? "";
       commands.push(script);
       // A step may go through a wrapper that owns the cargo argv.
-      if (/node scripts\/check-headless-tests\.mjs/.test(script)) {
+      if (/^\s*node scripts\/check-headless-tests\.mjs\b/.test(script)) {
         commands.push(`cargo ${BUILD_CARGO_ARGS.join(" ")}`);
         commands.push(`cargo ${CARGO_ARGS.join(" ")}`);
       }
@@ -240,23 +240,36 @@ describe("the headless gates cover what the manifest and workflow claim", () => 
     ).toBe(true);
   });
 
-  it("the standalone headless test crate declares no GUI crates in any table", () => {
+  it("the standalone headless test crate declares and resolves no GUI crates in any table", () => {
     const headlessCargo = readFileSync(
       path.join(REPO_ROOT, "crates", "waylode-headless-tests", "Cargo.toml"),
+      "utf8",
+    );
+    const headlessLock = readFileSync(
+      path.join(REPO_ROOT, "crates", "waylode-headless-tests", "Cargo.lock"),
       "utf8",
     );
     const nonComments = headlessCargo
       .split("\n")
       .filter((line) => !line.trim().startsWith("#"))
       .join("\n");
+    const lockedPackages = new Set(
+      [...headlessLock.matchAll(/^\[\[package\]\]\r?\nname = "([^"]+)"/gm)].map((m) => m[1]),
+    );
+    expect(lockedPackages.size, "crates/waylode-headless-tests/Cargo.lock must list resolved packages").toBeGreaterThan(0);
     expect(nonComments).toMatch(
       /waylode\s*=\s*\{[^}]*path\s*=\s*"\.\.\/\.\.\/src-tauri"[^}]*default-features\s*=\s*false/,
     );
     for (const crate of [...GUI_CRATES, "tao", "gtk", "webkit2gtk", "webkit2gtk-sys", "gtk-sys"]) {
+      const escaped = crate.replace(/-/g, "[-]");
       expect(
         nonComments,
         `crates/waylode-headless-tests/Cargo.toml must not declare ${crate}`,
-      ).not.toMatch(new RegExp(`^\\s*${crate.replace(/-/g, "[-]")}\\s*=`, "m"));
+      ).not.toMatch(new RegExp(`(^\\s*${escaped}\\s*=|\\bpackage\\s*=\\s*"${escaped}")`, "m"));
+      expect(
+        lockedPackages.has(crate),
+        `crates/waylode-headless-tests/Cargo.lock must not resolve ${crate}`,
+      ).toBe(false);
     }
   });
 

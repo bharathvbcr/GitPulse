@@ -107,7 +107,13 @@ describe("check-headless-tests", () => {
     expect(env.WAYLODE_TEST_HOOK_BIN).toBe(bins.WAYLODE_TEST_HOOK_BIN);
     expect(env.WAYLODE_TEST_WAYLODED_BIN).toBe(bins.WAYLODE_TEST_WAYLODED_BIN);
     expect(env.WAYLODE_TEST_PTYD_BIN).toBe(bins.WAYLODE_TEST_PTYD_BIN);
-    expect(headlessBinaryPaths("/t", "win32").WAYLODE_TEST_MCP_BIN.endsWith("waylode-mcp.exe")).toBe(true);
+    expect(headlessBinaryPaths("/t", "win32", {}).WAYLODE_TEST_MCP_BIN.endsWith("waylode-mcp.exe")).toBe(true);
+    expect(
+      headlessBinaryPaths("/t", "linux", { CARGO_BUILD_TARGET: "x86_64-unknown-linux-gnu" }).WAYLODE_TEST_MCP_BIN,
+    ).toBe(path.join("/t", "x86_64-unknown-linux-gnu", "debug", "waylode-mcp"));
+    expect(
+      cargoEnv({ CARGO_TARGET_DIR: "/tmp/t", CARGO_BUILD_TARGET: "aarch64-unknown-linux-gnu" }).WAYLODE_TEST_HOOK_BIN,
+    ).toBe(path.join(path.resolve("/tmp/t"), "headless", "aarch64-unknown-linux-gnu", "debug", "waylode-hook"));
     // The runner itself must use this environment, or the isolation is a function nobody calls.
     const source = readFileSync(path.join(REPO_ROOT, "scripts", "check-headless-tests.mjs"), "utf8");
     expect(source).toContain("const env = cargoEnv();");
