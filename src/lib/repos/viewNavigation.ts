@@ -149,8 +149,34 @@ export function createViewNavigation(deps: ViewNavigationDeps) {
     return diffSelection.select({
       read: (invoke, repoPath) =>
         invoke<DiffPayload>("cmd_get_range_diff", { repoPath, from, to }),
-      filePath: `${from}...${to}`,
+      filePath: null,
       commitId: null,
+      rangeFrom: from,
+      rangeTo: to,
+      isStaged: false,
+      kind: "range",
+      history: "always",
+    });
+  }
+
+  function selectRangeFileDiff(
+    from: string,
+    to: string,
+    filePath: string,
+  ): Promise<void> {
+    if (doorClosed("history", "diff")) return Promise.resolve();
+    return diffSelection.select({
+      read: (invoke, repoPath) =>
+        invoke<DiffPayload>("cmd_get_range_file_diff", {
+          repoPath,
+          from,
+          to,
+          filePath,
+        }),
+      filePath,
+      commitId: null,
+      rangeFrom: from,
+      rangeTo: to,
       isStaged: false,
       kind: "range",
       history: "always",
@@ -219,6 +245,8 @@ export function createViewNavigation(deps: ViewNavigationDeps) {
       selectedFilePath: file?.path ?? null,
       selectedCommitId: null,
       selectedCompareBase: null,
+      selectedRangeFrom: null,
+      selectedRangeTo: null,
       selectedDiff: null,
       selectedDiffTruncated: false,
       selectedDiffTruncationReason: null,
@@ -247,6 +275,8 @@ export function createViewNavigation(deps: ViewNavigationDeps) {
         selectedFilePath: filePath,
         selectedCommitId: null,
         selectedCompareBase: null,
+        selectedRangeFrom: null,
+        selectedRangeTo: null,
         selectionKind: "file",
         selectedDiffPending: false,
       });
@@ -278,6 +308,7 @@ export function createViewNavigation(deps: ViewNavigationDeps) {
     selectCommitDiff,
     selectCommitFileDiff,
     selectRangeDiff,
+    selectRangeFileDiff,
     selectCompareDiff: (base: string, target: string) =>
       selectComparison(base, target, null),
     selectCompareFileDiff: (base: string, target: string, filePath: string) =>
@@ -356,6 +387,8 @@ export function createViewNavigation(deps: ViewNavigationDeps) {
         selectedDiffPending: false,
         selectedCommitId: commitId,
         selectedCompareBase: null,
+        selectedRangeFrom: null,
+        selectedRangeTo: null,
         selectedFilePath: null,
         selectedDiff: null,
         selectedDiffTruncated: false,

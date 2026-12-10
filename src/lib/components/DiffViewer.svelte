@@ -589,6 +589,13 @@
   const compareBase = $derived(
     $repoStore.selectionKind === "compare" ? $repoStore.selectedCompareBase : null,
   );
+  /** The three-dot branch range endpoints while a range diff is on screen. */
+  const rangeFrom = $derived(
+    $repoStore.selectionKind === "range" ? $repoStore.selectedRangeFrom : null,
+  );
+  const rangeTo = $derived(
+    $repoStore.selectionKind === "range" ? $repoStore.selectedRangeTo : null,
+  );
 
   /**
    * Refresh signals for the codeintel answers below, which no longer re-run
@@ -747,9 +754,11 @@
       $repoStore.selectedFilePath ||
         (compareBase && $repoStore.selectedCommitId
           ? `compare ${compareLabel(compareBase, $repoStore.selectedCommitId)}`
-          : $repoStore.selectedCommitId
-            ? `commit ${$repoStore.selectedCommitId.slice(0, 8)}`
-            : "Diff"),
+          : rangeFrom && rangeTo
+            ? `${rangeFrom}...${rangeTo}`
+            : $repoStore.selectedCommitId
+              ? `commit ${$repoStore.selectedCommitId.slice(0, 8)}`
+              : "Diff"),
     ),
   );
   const churn = $derived(churnSummary(outline.additions, outline.deletions));
@@ -1098,13 +1107,17 @@
   // --- selection and staging ----------------------------------------------
 
   let isWorkingTreeFile = $derived(
-    $repoStore.selectedCommitId === null &&
+    $repoStore.selectionKind === "file" &&
+      $repoStore.selectedCommitId === null &&
       $repoStore.statuses.some((s) => s.path === $repoStore.selectedFilePath)
   );
   let isStaged = $derived($repoStore.selectedIsStaged);
 
+  const rangeScopeSuffix = $derived(
+    rangeFrom !== null && rangeTo !== null ? `\u0000${rangeFrom}\u0000${rangeTo}` : "",
+  );
   const viewedScopeKey = $derived(
-    `${$currentRepoPath ?? ""}\u0000${currentCommitId ?? ""}\u0000${compareBase ?? ""}\u0000${isStaged ? "1" : "0"}`,
+    `${$currentRepoPath ?? ""}\u0000${currentCommitId ?? ""}\u0000${compareBase ?? ""}\u0000${isStaged ? "1" : "0"}${rangeScopeSuffix}`,
   );
   const viewedFiles = $derived(new Set($viewedFilesStore[viewedScopeKey] ?? []));
   let collapseViewed = $state(false);
@@ -1114,7 +1127,7 @@
   }
 
   const reviewScopeKey = $derived(
-    `diff:${$currentRepoPath ?? ""}\u0000${currentCommitId ?? ""}\u0000${compareBase ?? ""}`,
+    `diff:${$currentRepoPath ?? ""}\u0000${currentCommitId ?? ""}\u0000${compareBase ?? ""}${rangeScopeSuffix}`,
   );
   const reviewComments = $derived($reviewCommentsStore[reviewScopeKey] ?? []);
   const reviewCommentsByFile = $derived.by(() => {
@@ -1417,9 +1430,63 @@
     compareKey !== null && fetchedCompare?.key === compareKey ? fetchedCompare : null,
   );
 
+  /**
+   * The three-dot range's file list, while a branch range is on screen. Read
+   * once per repository and endpoint pair (and again on Retry); a failed read
+   * is recorded as one, never as "no files changed".
+   */
+  let fetchedRange = $state<
+    | { key: string; files: CompareFiles; error: null }
+    | { key: string; files: null; error: string }
+    | null
+  >(null);
+  let rangeFetchedFor: string | null = null;
+  let rangeGuard: AsyncGuard | null = null;
+  const rangeKey = $derived(
+    rangeFrom !== null && rangeTo !== null ? `${rangeFrom}\u0000${rangeTo}` : null,
+  );
+
+  $effect(() => {
+    const repo = $currentRepoPath;
+    const key = rangeKey;
+    const from = rangeFrom;
+    const to = rangeTo;
+    void filesRetry;
+    const cacheKey = repo && key ? `${repo}\u0000${key}` : null;
+    if (!repo || !cacheKey || !from || !to || rangeFetchedFor === cacheKey) return;
+    rangeFetchedFor = cacheKey;
+    rangeGuard?.cancel();
+    const guard = createAsyncGuard();
+    rangeGuard = guard;
+    void (async () => {
+      try {
+        const files = await invoke<CompareFiles>("cmd_get_range_files", {
+          repoPath: repo,
+          from,
+          to,
+        });
+        if (guard.isLive()) fetchedRange = { key: cacheKey, files, error: null };
+      } catch (error) {
+        if (guard.isLive()) fetchedRange = { key: cacheKey, files: null, error: formatError(error) };
+      }
+    })();
+  });
+
+  $effect(() => () => rangeGuard?.cancel());
+
+  /** The current range's read, when it has landed for this repository and pair. */
+  const rangeRead = $derived(
+    rangeKey !== null &&
+      $currentRepoPath !== null &&
+      fetchedRange?.key === `${$currentRepoPath}\u0000${rangeKey}`
+      ? fetchedRange
+      : null,
+  );
+
   /** The files of the change on screen, from whichever source has them. */
   const commitFiles = $derived.by<CommitFileChange[] | null>(() => {
     if (compareKey !== null) return compareRead?.files?.files ?? null;
+    if (rangeKey !== null) return rangeRead?.files?.files ?? null;
     const commitId = $repoStore.selectedCommitId;
     if (!commitId) return null;
     if (details?.id === commitId) return details.changed_files;
@@ -1431,15 +1498,25 @@
   const filesError = $derived(
     compareKey !== null
       ? (compareRead?.error ?? null)
-      : fetchedFiles?.commitId === $repoStore.selectedCommitId
-        ? (fetchedFiles?.error ?? null)
-        : null,
+      : rangeKey !== null
+        ? (rangeRead?.error ?? null)
+        : fetchedFiles?.commitId === $repoStore.selectedCommitId
+          ? (fetchedFiles?.error ?? null)
+          : null,
   );
 
   const filesFailure = $derived(
     filesError
       ? describeFailure(
-          { verb: "list", object: compareBase !== null ? "the files of the compared commits" : "the files of this commit" },
+          {
+            verb: "list",
+            object:
+              compareBase !== null
+                ? "the files of the compared commits"
+                : rangeKey !== null
+                  ? "the files of this branch range"
+                  : "the files of this commit",
+          },
           filesError,
         )
       : null,
@@ -1448,6 +1525,7 @@
   function retryCommitFiles(): void {
     fetchedFor = null;
     compareFetchedFor = null;
+    rangeFetchedFor = null;
     filesRetry += 1;
   }
 
@@ -1465,8 +1543,11 @@
       commitFilesTruncated:
         compareKey !== null
           ? compareRead?.files?.truncated === true
-          : details?.files_list_truncated === true,
-      commitFilesTotal: compareKey !== null ? 0 : (details?.files_total_count ?? 0),
+          : rangeKey !== null
+            ? rangeRead?.files?.truncated === true
+            : details?.files_list_truncated === true,
+      commitFilesTotal:
+        compareKey !== null || rangeKey !== null ? 0 : (details?.files_total_count ?? 0),
       statuses: $repoStore.statuses,
     }),
   );
@@ -1489,8 +1570,8 @@
   const changeLabel = $derived.by(() => {
     const commitId = currentCommitId;
     if (!commitId) {
-      return $repoStore.selectionKind === "range" && $repoStore.selectedFilePath
-        ? `Range ${$repoStore.selectedFilePath}`
+      return rangeFrom !== null && rangeTo !== null
+        ? `Range ${rangeFrom}...${rangeTo}`
         : "Uncommitted changes";
     }
     const row = historyRows.find((r) => r.id === commitId || r.id.startsWith(commitId));
@@ -1979,6 +2060,10 @@
       void repoStore.selectCompareFileDiff(compareBase, commitId, entry.path);
       return;
     }
+    if (rail.source === "range" && rangeFrom && rangeTo) {
+      void repoStore.selectRangeFileDiff(rangeFrom, rangeTo, entry.path);
+      return;
+    }
     if (rail.source === "commit" && commitId) {
       void repoStore.selectCommitFileDiff(commitId, entry.path);
       return;
@@ -2360,13 +2445,15 @@
     const {
       selectedCommitId: commitId,
       selectedCompareBase: base,
+      selectedRangeFrom: rFrom,
+      selectedRangeTo: rTo,
       selectedFilePath: path,
       selectedIsStaged: staged,
       selectionKind,
     } = $repoStore;
-    if (selectionKind === "range" && path) {
-      const [from, to] = path.split("...");
-      if (from && to) void repoStore.selectRangeDiff(from, to);
+    if (selectionKind === "range" && rFrom && rTo) {
+      if (path) void repoStore.selectRangeFileDiff(rFrom, rTo, path);
+      else void repoStore.selectRangeDiff(rFrom, rTo);
     } else if (selectionKind === "compare" && base && commitId) {
       if (path) void repoStore.selectCompareFileDiff(base, commitId, path);
       else void repoStore.selectCompareDiff(base, commitId);

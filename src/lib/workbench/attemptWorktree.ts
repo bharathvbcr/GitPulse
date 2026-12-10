@@ -37,7 +37,6 @@ import { listAllLiveRuns, type TaskRun } from "./client";
 import { liveRunIn } from "./liveRun";
 import { readAttemptReview, type AttemptReview } from "./attemptReview";
 import { toastStore } from "../stores/toastStore";
-import type { ProvenanceFreshness } from "../provenance/types";
 import { ATTEMPT_BRANCH_PREFIX, squashesByDefault } from "./attemptBranch";
 
 type AttemptRef = Pick<TaskRun, "id" | "cwd" | "state" | "expires_at">;
@@ -153,13 +152,13 @@ export async function attemptDirtyFiles(run: Pick<TaskRun, "cwd">): Promise<numb
 
 /** What opening an attempt's committed range left the repository view showing. */
 export interface AttemptDiffOpening {
-  /** `range`: the committed range was selected in the attempt's checkout. `none`: it was not, and a notice says why. */
-  shown: "range" | "none";
+  /** `compare`: the two-dot committed range was selected in the attempt's checkout. `none`: it was not, and a notice says why. */
+  shown: "compare" | "none";
   from: string;
   to: string;
   /** What the reader must know before relying on the diff; empty only when nothing qualifies it. */
   notices: string[];
-  /** The range diff is a prefix: the host cut it at its read budget. */
+  /** The diff is a prefix: the host cut it at its read budget. */
   truncated: boolean;
 }
 
@@ -168,53 +167,32 @@ const short = (oid: string) => oid.slice(0, 12);
 /** How long a notice about a diff stays up: long enough to read before approving. */
 const NOTICE_MS = 15_000;
 
-type Ancestry = { kind: "ancestor" } | { kind: "diverged" } | { kind: "unknown"; reason: string };
-
 /**
- * Whether `base` is an ancestor of `head`, from the host's own measurement
- * (the review gate's `merge-base --is-ancestor`), in the attempt's checkout.
- * The reply is `landed_on_base` for `base` measured against `head`: true is
- * an ancestor, false is measured not-an-ancestor, null is not measured.
- */
-async function baseAncestry(cwd: string, base: string, head: string): Promise<Ancestry> {
-  try {
-    const row = await invoke<ProvenanceFreshness>("cmd_provenance_freshness", { repoPath: cwd, commitSha: base, baseBranch: head });
-    if (row.landed_on_base === true) return { kind: "ancestor" };
-    if (row.landed_on_base === false) return { kind: "diverged" };
-    return { kind: "unknown", reason: row.base_relation_reason || "the host gave no reason" };
-  } catch (cause) {
-    return { kind: "unknown", reason: formatError(cause) };
-  }
-}
-
-/**
- * Selects `from...to` in the attempt's own checkout. The store's range
+ * Selects `from..to` in the attempt's own checkout. The store's compare
  * selection has no repository argument and diffs whichever tab is active, so
  * the checkout is brought forward and awaited first: selecting at once would
  * diff whatever is in front. False when the checkout never became ready.
  */
-async function selectRangeInCheckout(cwd: string, from: string, to: string): Promise<boolean> {
+async function selectCompareInCheckout(cwd: string, from: string, to: string): Promise<boolean> {
   const opts = options();
   const here = get(repoStore);
   if (here.currentPath && identityKey(here.currentPath, opts) === identityKey(cwd, opts) && !here.isLoading && !here.error) {
-    await repoStore.selectRangeDiff(from, to);
+    await repoStore.selectCompareDiff(from, to);
     return true;
   }
   let selecting: Promise<void> | undefined;
-  await repoStore.openRepo(cwd, { onReady: () => { selecting = repoStore.selectRangeDiff(from, to); } });
+  await repoStore.openRepo(cwd, { onReady: () => { selecting = repoStore.selectCompareDiff(from, to); } });
   if (!selecting) return false;
   await selecting;
   return true;
 }
 
 /**
- * Opens the range an attempt committed (`base_oid` to `head_oid` of its
- * review record) in its checkout, in the repository view, and says what the
- * reader cannot see for themselves. The range diff is three-dot while the
- * review gate binds the two-dot range, and the two agree only while base is
- * an ancestor of head; the diff is a prefix when it is cut at the read budget;
- * and a selection can be overtaken. Each is a notice, here and as a warning
- * toast where the reader lands, and none is dropped on the way to "shown".
+ * Opens the two-dot range an attempt committed (`base_oid..head_oid` of its
+ * review record) in its checkout, in the repository view, matching the exact
+ * range the merge review gate binds. Reports if the checkout did not finish
+ * opening, if the selection was overtaken, if the diff read failed, or if the
+ * combined diff was cut at the read budget.
  */
 export async function openAttemptDiff(
   run: Pick<TaskRun, "cwd">,
@@ -222,7 +200,7 @@ export async function openAttemptDiff(
 ): Promise<AttemptDiffOpening> {
   const { base_oid: from, head_oid: to } = review;
   const notices: string[] = [];
-  const ready = await selectRangeInCheckout(run.cwd, from, to);
+  const ready = await selectCompareInCheckout(run.cwd, from, to);
   interfaceStore.setGlobalSurface("repository");
   let truncated = false;
   let shown: AttemptDiffOpening["shown"] = "none";
@@ -231,25 +209,23 @@ export async function openAttemptDiff(
   } else {
     const opts = options();
     const view = get(repoStore);
-    const here = view.currentPath !== null && identityKey(view.currentPath, opts) === identityKey(run.cwd, opts) && view.selectionKind === "range" && view.selectedFilePath === `${from}...${to}`;
+    const here =
+      view.currentPath !== null &&
+      identityKey(view.currentPath, opts) === identityKey(run.cwd, opts) &&
+      view.selectionKind === "compare" &&
+      view.selectedCompareBase === from &&
+      view.selectedCommitId === to;
     if (!here) {
       notices.push("The repository view moved on before this run's changes were selected, so it may not be showing them. Use View diff again.");
     } else if (view.selectedDiffError) {
       notices.push(`The diff couldn't be read: ${view.selectedDiffError}`);
     } else {
-      shown = "range";
+      shown = "compare";
       if (view.selectedDiffTruncated) {
         truncated = true;
         const why = view.selectedDiffTruncationReason ? ` (${view.selectedDiffTruncationReason})` : "";
         notices.push(`Only part of this diff is shown${why}. The review covers all ${plural(review.files_changed, "file")} in ${short(from)}..${short(to)}, not just what is on screen.`);
       }
-    }
-    // Asked only once the checkout is open: the host refuses an untrusted one.
-    const ancestry = await baseAncestry(run.cwd, from, to);
-    if (ancestry.kind === "diverged") {
-      notices.push(`${short(from)} is not an ancestor of ${short(to)}, so this diff (${short(from)}...${short(to)}, from their merge base) is not the range the review covers (${short(from)}..${short(to)}). Check that range itself before approving.`);
-    } else if (ancestry.kind === "unknown") {
-      notices.push(`Whether ${short(from)} is an ancestor of ${short(to)} couldn't be told (${ancestry.reason}), so this diff may not be the range the review covers.`);
     }
   }
   for (const notice of notices) toastStore.add({ kind: "warning", message: notice, duration: NOTICE_MS });

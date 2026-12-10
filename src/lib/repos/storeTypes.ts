@@ -216,6 +216,12 @@ export interface RepoSession {
    * set only while `selectionKind` is "compare". Every other selection clears it.
    */
   selectedCompareBase: string | null;
+  /**
+   * Endpoints of a three-dot branch range (`selectedRangeFrom...selectedRangeTo`),
+   * set only while `selectionKind` is "range". Every other selection clears them.
+   */
+  selectedRangeFrom: string | null;
+  selectedRangeTo: string | null;
   selectedFilePath: string | null;
   /** Which worktree side `selectedDiff` was fetched from; false for commit diffs. */
   selectedIsStaged: boolean;
@@ -376,6 +382,9 @@ export interface RepoState {
   selectedCommitId: string | null;
   /** See the session field: the comparison's base while selectionKind is "compare". */
   selectedCompareBase: string | null;
+  /** See the session fields: the range endpoints while selectionKind is "range". */
+  selectedRangeFrom: string | null;
+  selectedRangeTo: string | null;
   selectedFilePath: string | null;
   selectedIsStaged: boolean;
   selectedIgnoreWhitespace: boolean;
