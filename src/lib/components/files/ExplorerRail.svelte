@@ -25,6 +25,8 @@
     revealRequest = null,
     onSelectFile,
     onPinFile,
+    onPathMoved,
+    onPathDeleted,
     onSelectMatch,
     onOpenRepo,
     supportsBrowseFolder = false,
@@ -36,6 +38,8 @@
     revealRequest?: { path: string; nonce: number; at?: number } | null;
     onSelectFile?: (path: string) => void;
     onPinFile?: (path: string) => void;
+    onPathMoved?: (from: string, to: string, kind: "file" | "dir") => void;
+    onPathDeleted?: (path: string, kind: "file" | "dir") => void;
     onSelectMatch?: (path: string, line: number | null, column: number | null) => void;
     onOpenRepo?: (repoRoot: string, relativePath: string | null) => Promise<void> | void;
     /** True when the host handles opening files from `$explorerBrowseFolder` (e.g. FileViewer / SidebarExplorerPane). */
@@ -82,6 +86,8 @@
     {revealRequest}
     {onSelectFile}
     {onPinFile}
+    {onPathMoved}
+    {onPathDeleted}
     {onOpenRepo}
     {supportsBrowseFolder}
     bind:contentQuery={contentPattern}

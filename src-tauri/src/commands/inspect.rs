@@ -312,10 +312,10 @@ pub async fn cmd_write_file_content(
     .map_err(|e| e.message)?
 }
 
-/// Creates an empty file that must not exist yet, for Explorer's New File and
-/// the `.gitkeep` of New Folder. Unlike [`cmd_write_file_content`] it never
-/// replaces anything: an existing file, directory or link at the path is an
-/// `already_exists` error and is left as it was.
+/// Creates an empty file that must not exist yet, for Explorer's New File.
+/// Unlike [`cmd_write_file_content`] it never replaces anything: an existing
+/// file, directory or link at the path is an `already_exists` error and is left
+/// as it was.
 #[tauri::command(async)]
 pub async fn cmd_create_file(
     repo_path: String,
@@ -325,6 +325,25 @@ pub async fn cmd_create_file(
         Ok((|| {
             let policy = guard_file(&repo_path, &file_path, "create")?;
             sandbox_create(&repo_path, &file_path)?;
+            Ok(Guarded { policy, output: () })
+        })())
+    })
+    .await
+    .map_err(|e| e.message)?
+}
+
+/// Creates a directory that must not exist yet, for Explorer's New Folder.
+/// Refuses with `already_exists` if a file, directory, or symlink already
+/// occupies the target path.
+#[tauri::command(async)]
+pub async fn cmd_create_dir(
+    repo_path: String,
+    dir_path: String,
+) -> Result<Guarded<()>, FileWriteError> {
+    off_thread(move || {
+        Ok((|| {
+            let policy = guard_file(&repo_path, &dir_path, "create")?;
+            sandbox_create_dir(&repo_path, &dir_path)?;
             Ok(Guarded { policy, output: () })
         })())
     })

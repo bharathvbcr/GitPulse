@@ -93,8 +93,19 @@ export function buildFileTree(paths: readonly string[]): FileTree {
   }
 
   for (const raw of paths) {
-    if (!isValidRelativePath(raw)) continue;
-    const segments = raw.replaceAll("\\", "/").split("/");
+    if (typeof raw !== "string") continue;
+    const normalized = raw.replaceAll("\\", "/");
+    const isDirMarker = normalized.endsWith("/") && !normalized.endsWith("//");
+    const candidate = isDirMarker ? normalized.slice(0, -1) : normalized;
+    if (!isValidRelativePath(candidate)) continue;
+    const segments = candidate.split("/");
+    if (isDirMarker) {
+      let cursor = root;
+      for (const segment of segments) {
+        cursor = ensureDir(cursor, segment);
+      }
+      continue;
+    }
     const fileName = segments[segments.length - 1];
     let cursor = root;
     for (let i = 0; i < segments.length - 1; i += 1) {

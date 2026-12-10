@@ -451,4 +451,25 @@ describe("FileViewer", () => {
     expect(treeSource).toContain("dirtyAncestorCounts(effectiveStatuses)");
     expect(treeSource).toContain("data-tone={dirtyInfo.tone}");
   });
+
+  it("synchronizes open tabs, documents, and selection when ExplorerRail reports moves or deletes", () => {
+    expect(source).toContain("onPathMoved={(from, to) => handlePathMoved(from, to)}");
+    expect(source).toContain("onPathDeleted={(path) => handlePathDeleted(path)}");
+    const movedStart = source.indexOf("function handlePathMoved(");
+    const deletedStart = source.indexOf("function handlePathDeleted(");
+    const closeStart = source.indexOf("async function closeTab(", deletedStart);
+    expect(movedStart).toBeGreaterThan(-1);
+    expect(deletedStart).toBeGreaterThan(movedStart);
+    expect(closeStart).toBeGreaterThan(deletedStart);
+    const moved = source.slice(movedStart, deletedStart);
+    expect(moved).toContain("remapDocuments(repo, from, to)");
+    expect(moved).toContain("remapEditorTabs(tabState, from, to)");
+    expect(moved).toContain("syncSelectedFilePath()");
+    expect(moved).toContain("persistTabs(repo, true)");
+    const deleted = source.slice(deletedStart, closeStart);
+    expect(deleted).toContain("evictDocuments(repo, path)");
+    expect(deleted).toContain("closeEditorTabsUnder(tabState, path)");
+    expect(deleted).toContain("syncSelectedFilePath()");
+    expect(deleted).toContain("persistTabs(repo, true)");
+  });
 });

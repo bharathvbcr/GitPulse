@@ -70,11 +70,13 @@
     documentIn,
     documentKey,
     editDocument,
+    evictDocuments,
     hasDraft,
     holdDocument,
     isHeldElsewhere,
     loadDocument,
     openDocuments,
+    remapDocuments,
     saveDocument,
   } from "../files/openDocuments";
   import EditorConflictBanner from "./files/EditorConflictBanner.svelte";
@@ -115,11 +117,13 @@
   import {
     activateEditorTab,
     closeEditorTabs,
+    closeEditorTabsUnder,
     dirtyEditorTabPaths,
     emptyEditorTabs,
     openPinned,
     openPreview,
     pinEditorTab,
+    remapEditorTabs,
     type EditorTabState as Tabs,
   } from "../files/editorTabs";
 
@@ -340,6 +344,25 @@
   function syncSelectedFilePath() {
     lastAppliedStoreFile = tabState.active ?? "";
     repoStore.selectFilePath(tabState.active);
+  }
+
+  function handlePathMoved(from: string, to: string) {
+    const repo = hydratedRepo;
+    if (!repo) return;
+    remapDocuments(repo, from, to);
+    tabState = remapEditorTabs(tabState, from, to);
+    syncSelectedFilePath();
+    persistTabs(repo, true);
+  }
+
+  function handlePathDeleted(path: string) {
+    const repo = hydratedRepo;
+    if (!repo) return;
+    evictDocuments(repo, path);
+    tabState = closeEditorTabsUnder(tabState, path);
+    syncSelectedFilePath();
+    persistTabs(repo, true);
+    if (!tabState.active) prevLoadKey = "";
   }
 
   async function closeTab(path: string, event?: MouseEvent) {
@@ -1204,6 +1227,8 @@
       revealRequest={$treeRevealRequest}
       onSelectFile={(path) => previewFile(path)}
       onPinFile={(path) => pinFile(path)}
+      onPathMoved={(from, to) => handlePathMoved(from, to)}
+      onPathDeleted={(path) => handlePathDeleted(path)}
       onOpenRepo={openOtherRepo}
       supportsBrowseFolder={true}
     />

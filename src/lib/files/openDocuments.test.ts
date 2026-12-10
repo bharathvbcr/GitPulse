@@ -19,6 +19,7 @@ import {
   documentKey,
   draftPaths,
   editDocument,
+  evictDocuments,
   getDocument,
   holdDocument,
   isDocumentReadOnly,
@@ -26,6 +27,7 @@ import {
   loadDocument,
   normalizeDocumentPath,
   openDocuments,
+  remapDocuments,
   saveDocument,
 } from "./openDocuments";
 import { editorFileSaveQueue } from "./serialSave";
@@ -597,5 +599,59 @@ describe("read-only browse folder mode", () => {
       saveDocument(REPO, "a.ts", "changed\n", { folderMode: true }),
     ).rejects.toThrow(/read-only/i);
     expect(invokeMock).toHaveBeenCalledTimes(1);
+  });
+});
+
+describe("remapDocuments and evictDocuments", () => {
+  it("remaps blobs, drafts, claims, and quit-guard paths across file and directory moves", async () => {
+    fakeHost({
+      [`${REPO}:src/old/a.ts`]: { text: "alpha\n", base: "b1" },
+      [`${REPO}:src/old/sub/b.ts`]: { text: "beta\n", base: "b2" },
+    });
+    holdDocument(REPO, "src/old/a.ts", "code");
+    claimDocuments(REPO, "tabs", ["src/old/a.ts", "src/old/sub/b.ts"]);
+    await loadDocument(REPO, "src/old/a.ts");
+    await loadDocument(REPO, "src/old/sub/b.ts");
+    editDocument(REPO, "src/old/a.ts", "alpha edited\n", "alpha\n");
+
+    remapDocuments(REPO, "src/old", "src/new");
+
+    expect(getDocument(REPO, "src/old/a.ts")).toBeUndefined();
+    expect(getDocument(REPO, "src/new/a.ts")).toMatchObject({
+      path: "src/new/a.ts",
+      blob: { path: "src/new/a.ts", text: "alpha\n" },
+      draft: { content: "alpha edited\n", sourceContent: "alpha\n", base: "b1" },
+    });
+    expect(getDocument(REPO, "src/new/sub/b.ts")?.blob?.path).toBe("src/new/sub/b.ts");
+    expect(isHeldElsewhere(REPO, "src/new/a.ts", "terminal")).toBe(true);
+    expect(isHeldElsewhere(REPO, "src/old/a.ts", "terminal")).toBe(false);
+    expect(draftPaths(REPO)).toEqual(["src/new/a.ts"]);
+    expect(unsavedEditorDrafts()).toEqual([{ repo: REPO, paths: ["src/new/a.ts"] }]);
+  });
+
+  it("evicts documents, drafts, and claims under a deleted path so the quit guard has no orphans", async () => {
+    fakeHost({
+      [`${REPO}:src/dir/a.ts`]: { text: "alpha\n", base: "b1" },
+      [`${REPO}:keep.ts`]: { text: "keep\n", base: "b2" },
+    });
+    holdDocument(REPO, "src/dir/a.ts", "code");
+    holdDocument(REPO, "keep.ts", "code");
+    claimDocuments(REPO, "tabs", ["src/dir/a.ts", "keep.ts"]);
+    await loadDocument(REPO, "src/dir/a.ts");
+    await loadDocument(REPO, "keep.ts");
+    editDocument(REPO, "src/dir/a.ts", "dirty\n", "alpha\n");
+    editDocument(REPO, "keep.ts", "kept dirty\n", "keep\n");
+
+    evictDocuments(REPO, "src/dir");
+
+    expect(getDocument(REPO, "src/dir/a.ts")).toBeUndefined();
+    expect(isHeldElsewhere(REPO, "src/dir/a.ts", "terminal")).toBe(false);
+    expect(getDocument(REPO, "keep.ts")?.draft?.content).toBe("kept dirty\n");
+    expect(draftPaths(REPO)).toEqual(["keep.ts"]);
+    expect(unsavedEditorDrafts()).toEqual([{ repo: REPO, paths: ["keep.ts"] }]);
+
+    evictDocuments(REPO, "keep.ts");
+    expect(draftPaths(REPO)).toEqual([]);
+    expect(unsavedEditorDrafts()).toEqual([]);
   });
 });

@@ -457,6 +457,7 @@
     "allow-cmd-worktree-task",
     "allow-cmd-write-file-content",
     "allow-cmd-create-file",
+    "allow-cmd-create-dir",
     "allow-cmd-spend-summary",
     "allow-cmd-spend-breakers-save",
     "allow-cmd-policy-dry-run",

@@ -38,10 +38,12 @@ describe("buildFileTree", () => {
       "/absolute/path.txt",
       "..",
       "../escape.txt",
+      "../escape-dir/",
       "a/./b.txt",
       "a/../b.txt",
       "double//slash.txt",
-      "trailing/",
+      "double//",
+      "/",
       "",
       "   ",
       "\\\\windows\\\\path",
@@ -55,6 +57,23 @@ describe("buildFileTree", () => {
     const tree = buildFileTree(hostile);
     expect(tree.dirs).toHaveLength(0);
     expect(tree.files).toHaveLength(0);
+    // File-path validation still rejects trailing slashes.
+    expect(isValidRelativePath("trailing/")).toBe(false);
+  });
+
+  it("renders empty directories represented by trailing-slash markers", () => {
+    const tree = buildFileTree(["empty/", "src/nested/empty/", "src/main.ts"]);
+    expect(tree.dirs.map((d) => d.path)).toEqual(["empty", "src"]);
+    expect(tree.dirs[0].files).toEqual([]);
+    expect(tree.dirs[0].dirs).toEqual([]);
+    const rows = rowsOf(["empty/", "src/nested/empty/", "src/main.ts"]);
+    expect(rows.map((r) => `${r.kind}:${r.path}`)).toEqual([
+      "dir:empty",
+      "dir:src",
+      "file:src/main.ts",
+      "dir:src/nested",
+      "dir:src/nested/empty",
+    ]);
   });
 
   it("never fabricates ancestors for absolute or drive-qualified paths", () => {

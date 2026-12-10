@@ -1819,11 +1819,24 @@ impl GitReader {
                 "--exclude-standard",
             ],
         )?;
-        let files = parse_ls_files_entries(&stdout);
+        let mut files = parse_ls_files_entries(&stdout);
         if files.len() > MAX_REPO_FILES {
             return Err(format!(
                 "File explorer unavailable: this repository contains more than {MAX_REPO_FILES} files"
-            ).into());
+            )
+            .into());
+        }
+        let empty_dirs = list_empty_non_ignored_dirs(&repo, &files)?;
+        if !empty_dirs.is_empty() {
+            files.extend(empty_dirs);
+            files.sort();
+            files.dedup();
+            if files.len() > MAX_REPO_FILES {
+                return Err(format!(
+                    "File explorer unavailable: this repository contains more than {MAX_REPO_FILES} files"
+                )
+                .into());
+            }
         }
         Ok(files)
     }
@@ -6812,6 +6825,107 @@ pub(crate) fn sanitize_repo_file_entries<'a>(
 
 fn parse_ls_files_entries(raw: &str) -> Vec<String> {
     sanitize_repo_file_entries(raw.split('\0'))
+}
+
+/// Discovers empty non-ignored directories in `repo` as trailing-slash markers
+/// (e.g. `"src/empty/"`) so freshly created folders appear in the Explorer tree
+/// without needing a `.gitkeep` file.
+///
+/// Directories that already contain a listed file are tracked in `non_empty_dirs`
+/// and traversed directly; directories not in `non_empty_dirs` are checked in
+/// batches via `git check-ignore -z --stdin` before descending so ignored trees
+/// (`node_modules`, `target`, etc.) are pruned at the top level.
+fn list_empty_non_ignored_dirs(
+    repo: &Path,
+    listed_files: &[String],
+) -> Result<Vec<String>, CommandError> {
+    let mut non_empty_dirs: HashSet<String> = HashSet::new();
+    for file in listed_files {
+        let mut idx = 0;
+        while let Some(slash) = file[idx..].find('/') {
+            let end = idx + slash;
+            non_empty_dirs.insert(file[..end].to_string());
+            idx = end + 1;
+        }
+    }
+
+    let mut empty_dirs: Vec<String> = Vec::new();
+    let mut current_level: Vec<(PathBuf, String)> = vec![(repo.to_path_buf(), String::new())];
+    let mut visited_dirs: usize = 0;
+
+    while !current_level.is_empty() && visited_dirs < MAX_REPO_FILES {
+        let mut next_level: Vec<(PathBuf, String)> = Vec::new();
+        let mut unknown_candidates: Vec<(PathBuf, String, String)> = Vec::new();
+        let mut dirs_with_children: HashSet<String> = HashSet::new();
+        let mut candidate_parents: Vec<String> = Vec::new();
+
+        for (abs_dir, rel_dir) in current_level {
+            visited_dirs += 1;
+            if visited_dirs > MAX_REPO_FILES {
+                break;
+            }
+            if !rel_dir.is_empty() && !non_empty_dirs.contains(&rel_dir) {
+                candidate_parents.push(rel_dir.clone());
+            }
+            let Ok(entries) = std::fs::read_dir(&abs_dir) else {
+                continue;
+            };
+            for entry in entries.flatten() {
+                let Ok(file_type) = entry.file_type() else {
+                    continue;
+                };
+                if !file_type.is_dir() || file_type.is_symlink() {
+                    continue;
+                }
+                let Some(name) = entry.file_name().to_str().map(String::from) else {
+                    continue;
+                };
+                if name == ".git" || name.is_empty() || name == "." || name == ".." {
+                    continue;
+                }
+                let child_rel = if rel_dir.is_empty() {
+                    name
+                } else {
+                    format!("{rel_dir}/{name}")
+                };
+                if non_empty_dirs.contains(&child_rel) {
+                    if !rel_dir.is_empty() {
+                        dirs_with_children.insert(rel_dir.clone());
+                    }
+                    next_level.push((entry.path(), child_rel));
+                } else {
+                    unknown_candidates.push((entry.path(), child_rel, rel_dir.clone()));
+                }
+            }
+        }
+
+        if !unknown_candidates.is_empty() {
+            let probe_paths: Vec<String> = unknown_candidates
+                .iter()
+                .map(|(_, rel, _)| rel.clone())
+                .collect();
+            let ignored = super::git_cli::git_check_ignored(repo, &probe_paths)?;
+            for (abs_path, child_rel, parent_rel) in unknown_candidates {
+                if ignored.contains(&child_rel) {
+                    continue;
+                }
+                if !parent_rel.is_empty() {
+                    dirs_with_children.insert(parent_rel);
+                }
+                next_level.push((abs_path, child_rel));
+            }
+        }
+
+        for rel_dir in candidate_parents {
+            if !dirs_with_children.contains(&rel_dir) {
+                empty_dirs.push(format!("{rel_dir}/"));
+            }
+        }
+
+        current_level = next_level;
+    }
+
+    Ok(empty_dirs)
 }
 
 /// One `git status --porcelain=v1 -z` record decoded into typed fields.

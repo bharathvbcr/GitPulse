@@ -736,6 +736,7 @@ pub fn run() {
             cmd_get_file_blob,
             cmd_write_file_content,
             cmd_create_file,
+            cmd_create_dir,
             cmd_syntax_highlight,
             cmd_stage_file,
             cmd_change_index,
