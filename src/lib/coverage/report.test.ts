@@ -1485,3 +1485,83 @@ describe("formatCoverageReport branch, function, and directory summaries", () =>
     expect(text.indexOf("src/ (2 files)")).toBeLessThan(text.indexOf("src/ui/"));
   });
 });
+describe("formatCoverageAgentPrompt — diff-coverage focus", () => {
+  it("lists exact uncovered changed-line blocks and uninstrumented files for working tree and base-branch diffs", () => {
+    const report = representativeReport();
+    const diffFocus = {
+      mode: "branch",
+      base_ref: "main",
+      base_oid: "abc1234",
+      totals: totals(3, 5, 60.0),
+      total_changed_lines: 37,
+      uninstrumented_files: ["src/new_feature.rs"],
+      truncated: false,
+      files: [
+        {
+          path: "src/worst.rs",
+          status: "M",
+          language: "Rust",
+          color_hex: "#f74c00",
+          instrumented: true,
+          changed_lines_total: 5,
+          changed_lines_found: 3,
+          changed_lines_hit: 1,
+          percentage: 33.3,
+          changed_ranges: [{ start: 10, end: 14 }],
+          changed_lines: [
+            { line_no: 10, hits: 2 },
+            { line_no: 11, hits: 0 },
+            { line_no: 12, hits: 0 },
+          ],
+          uncovered_blocks: [{ start: 11, end: 12 }],
+        },
+        {
+          path: "src/best.rs",
+          status: "M",
+          language: "Rust",
+          color_hex: "#f74c00",
+          instrumented: true,
+          changed_lines_total: 2,
+          changed_lines_found: 2,
+          changed_lines_hit: 2,
+          percentage: 100.0,
+          changed_ranges: [{ start: 20, end: 21 }],
+          changed_lines: [
+            { line_no: 20, hits: 4 },
+            { line_no: 21, hits: 4 },
+          ],
+          uncovered_blocks: [],
+        },
+        {
+          path: "src/new_feature.rs",
+          status: "A",
+          language: "Rust",
+          color_hex: "#f74c00",
+          instrumented: false,
+          changed_lines_total: 30,
+          changed_lines_found: 0,
+          changed_lines_hit: 0,
+          percentage: 0,
+          changed_ranges: [{ start: 1, end: 30 }],
+          changed_lines: [],
+          uncovered_blocks: [],
+        },
+      ],
+    };
+
+    const prompt = formatCoverageAgentPrompt(report, "/repos/acme", [], false, null, undefined, diffFocus);
+    expect(prompt).toContain("Improve test coverage for the uncovered changed lines in this Git diff");
+    expect(prompt).toContain("Diff scope: Branch diff vs main. Diff coverage: 60.0% (3/5 executable changed lines covered).");
+    expect(prompt).toContain("- src/worst.rs [M]: 33.3% (1/3 changed lines); uncovered changed blocks: 11–12");
+    expect(prompt).not.toContain("- src/best.rs [M]");
+    expect(prompt).toContain("- src/new_feature.rs [A] (Rust): uninstrumented (30 changed lines)");
+    expect(prompt).toContain("Uninstrumented changed source files (1): src/new_feature.rs");
+
+    // Existing buildCoverageIssueDraft remains anchored to report.overall.
+    const reportWithDiff: CoverageReport = { ...report, diff_coverage: diffFocus };
+    const draft = buildCoverageIssueDraft(reportWithDiff, "/repos/acme");
+    expect(draft.body).toContain("82.0%");
+    expect(draft.body).not.toContain("60.0%");
+  });
+});
+

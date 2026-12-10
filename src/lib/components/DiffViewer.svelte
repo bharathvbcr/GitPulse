@@ -83,6 +83,10 @@
   import CommitGraphRail from "./CommitGraphRail.svelte";
   import { formatError } from "../ui/formatError";
   import { invoke } from "../ipc/invoke";
+  import { coverageMetric, scanCoverageForBase } from "../metrics/repoMetrics";
+  import { buildHitMap, hitBadgeClass } from "../coverage/fileCoverage";
+  import { formatCoveragePercent } from "../coverage/format";
+  import type { CoverageReport, DiffCoverageReport, DiffFileCoverage } from "../coverage/types";
   import {
     ArrowDownWideNarrow,
     ArrowLeft,
@@ -417,6 +421,120 @@
   /** The comparison's base while one is on screen; a primitive, so effects re-run only when it moves. */
   const compareBase = $derived(
     $repoStore.selectionKind === "compare" ? $repoStore.selectedCompareBase : null,
+  );
+
+  // Backend diff-coverage state: working-tree diffs reuse the shared
+  // coverageMetric cache; branch comparisons fetch a base-scoped report.
+  let workingCoverageReport = $state<CoverageReport | null>(null);
+  let branchCoverageReport = $state<CoverageReport | null>(null);
+  let branchCoverageGuard: AsyncGuard | null = null;
+
+  $effect(() => {
+    const repoPath = $currentRepoPath;
+    const base = compareBase;
+    const commitId = currentCommitId;
+    void $currentHeadTip;
+    branchCoverageGuard?.cancel();
+    branchCoverageGuard = null;
+    if (!repoPath) {
+      workingCoverageReport = null;
+      branchCoverageReport = null;
+      return;
+    }
+    if (base) {
+      workingCoverageReport = null;
+      const guard = createAsyncGuard();
+      branchCoverageGuard = guard;
+      void scanCoverageForBase(repoPath, base)
+        .then((report) => {
+          if (!guard.isLive()) return;
+          branchCoverageReport = report;
+        })
+        .catch(() => {
+          if (!guard.isLive()) return;
+          branchCoverageReport = null;
+        });
+      return () => guard.cancel();
+    }
+    branchCoverageReport = null;
+    if (commitId === null) {
+      workingCoverageReport = coverageMetric.snapshot(repoPath).value;
+      const unsubscribe = coverageMetric.subscribe(repoPath, (snap) => {
+        workingCoverageReport = snap.value;
+      });
+      return () => unsubscribe();
+    }
+    workingCoverageReport = null;
+  });
+
+  const activeDiffCoverage = $derived<DiffCoverageReport | null>(
+    compareBase !== null
+      ? (branchCoverageReport?.diff_coverage ?? null)
+      : currentCommitId === null
+        ? (workingCoverageReport?.diff_coverage ?? null)
+        : null,
+  );
+
+  const diffCoverageIndex = $derived.by(() => {
+    const exact = new Map<string, DiffFileCoverage>();
+    const lower = new Map<string, DiffFileCoverage>();
+    const hitsByPath = new Map<string, Map<number, number>>();
+    if (!activeDiffCoverage) return { exact, lower, hitsByPath };
+    for (const file of activeDiffCoverage.files) {
+      exact.set(file.path, file);
+      lower.set(file.path.toLowerCase(), file);
+      if (file.changed_lines && file.changed_lines.length > 0) {
+        hitsByPath.set(file.path, buildHitMap(file.changed_lines));
+      }
+    }
+    return { exact, lower, hitsByPath };
+  });
+
+  function diffFileForPath(filePath: string | null | undefined): DiffFileCoverage | null {
+    if (!filePath) return null;
+    const normalized = filePath.replace(/\\/g, "/").replace(/^\.\//, "");
+    return (
+      diffCoverageIndex.exact.get(normalized) ??
+      diffCoverageIndex.lower.get(normalized.toLowerCase()) ??
+      null
+    );
+  }
+
+  function diffLineHits(
+    filePath: string | null | undefined,
+    lineNo: number | null | undefined,
+  ): number | undefined {
+    if (!filePath || lineNo == null) return undefined;
+    const file = diffFileForPath(filePath);
+    if (!file) return undefined;
+    return diffCoverageIndex.hitsByPath.get(file.path)?.get(lineNo);
+  }
+
+  function diffCoverageTone(file: DiffFileCoverage): "ok" | "warn" | "danger" | "neutral" {
+    if (!file.instrumented || file.changed_lines_found === 0) return "neutral";
+    if (file.percentage >= 80) return "ok";
+    if (file.percentage >= 50) return "warn";
+    return "danger";
+  }
+
+  function diffCoverageBadgeText(file: DiffFileCoverage): string {
+    if (!file.instrumented || file.changed_lines_found === 0) return "Unmeasured";
+    return `${formatCoveragePercent(file.percentage)} (${file.changed_lines_hit}/${file.changed_lines_found})`;
+  }
+
+  function diffCoverageBadgeTitle(file: DiffFileCoverage): string {
+    if (!file.instrumented || file.changed_lines_found === 0) {
+      return "No instrumented coverage lines matched the changed lines in this file";
+    }
+    return `Changed-line coverage: ${formatCoveragePercent(file.percentage)} (${file.changed_lines_hit}/${file.changed_lines_found} changed lines hit)`;
+  }
+
+  const showDiffCoverageColumn = $derived(
+    activeDiffCoverage !== null &&
+      activeDiffCoverage.files.some((file) => (file.changed_lines?.length ?? 0) > 0),
+  );
+  const currentFileDiffCoverage = $derived(
+    diffFileForPath(currentFilePath ?? singleSection?.path ?? null),
   );
 
   /**
@@ -2347,6 +2465,17 @@
         {isStaged ? "Staged" : "Unstaged"}
       </span>
     {/if}
+    {#if currentFileDiffCoverage}
+      <span
+        class="gp-chip shrink-0 font-mono tabular-nums"
+        data-kind="label"
+        data-tone={diffCoverageTone(currentFileDiffCoverage)}
+        data-testid="diff-file-coverage-badge"
+        title={diffCoverageBadgeTitle(currentFileDiffCoverage)}
+      >
+        Cov {diffCoverageBadgeText(currentFileDiffCoverage)}
+      </span>
+    {/if}
     {#if !impactAvailable}
       <span class="gp-chip shrink-0" data-kind="label" data-tone="unknown" title={impactUnavailableTitle}>
         Impact unavailable
@@ -3282,6 +3411,21 @@
           class="shrink-0 text-right text-micro tabular-nums text-faint"
           style="width: {gutterDigits}ch">{line.newNo ?? ""}</span
         >
+        {#if showDiffCoverageColumn}
+          {@const covPath = languagePathForLine(outline, index, currentFilePath)}
+          {@const covHits = line.type === "add" ? diffLineHits(covPath, line.newNo) : undefined}
+          <span
+            class={hitBadgeClass(covHits)}
+            data-testid={covHits !== undefined ? "diff-line-coverage-badge" : undefined}
+            title={covHits === undefined
+              ? undefined
+              : covHits > 0
+                ? `Covered changed line (${covHits} hits)`
+                : "Uncovered changed line (0 hits)"}
+          >
+            {covHits === undefined ? "" : covHits > 0 ? `${covHits}×` : "0"}
+          </span>
+        {/if}
         <span
           class="w-2 shrink-0 text-center font-semibold {line.type === 'add'
             ? 'text-ok'
@@ -3345,6 +3489,7 @@
       {@const section = sectionAt(outline, index)}
       <span class="flex min-w-0 flex-1 items-center gap-2 pr-3 font-sans text-meta">
         {#if section?.path}
+          {@const sectionDiffCov = diffFileForPath(section.path)}
           <LanguageLogo filePath={section.path} size={12} class="shrink-0" />
           <span class="truncate font-semibold text-textPrimary">{section.path}</span>
           {#if section.oldPath}
@@ -3362,6 +3507,17 @@
             <span class="font-mono text-micro tabular-nums text-textMuted">
               {churnSummary(section.additions, section.deletions)}
             </span>
+            {#if sectionDiffCov}
+              <span
+                class="gp-chip shrink-0 font-mono tabular-nums"
+                data-kind="label"
+                data-tone={diffCoverageTone(sectionDiffCov)}
+                data-testid="diff-section-coverage-badge"
+                title={diffCoverageBadgeTitle(sectionDiffCov)}
+              >
+                {diffCoverageBadgeText(sectionDiffCov)}
+              </span>
+            {/if}
           </span>
         {:else}
           <span class="truncate font-mono text-textMuted">{line.content}</span>
@@ -3452,6 +3608,21 @@
         style="width: {gutterDigits}ch"
         >{(side === "old" ? line?.oldNo : line?.newNo) ?? ""}</span
       >
+      {#if side === "new" && showDiffCoverageColumn}
+        {@const covPath = index >= 0 ? languagePathForLine(outline, index, currentFilePath) : currentFilePath}
+        {@const covHits = line?.type === "add" ? diffLineHits(covPath, line.newNo) : undefined}
+        <span
+          class={hitBadgeClass(covHits)}
+          data-testid={covHits !== undefined ? "diff-line-coverage-badge" : undefined}
+          title={covHits === undefined
+            ? undefined
+            : covHits > 0
+              ? `Covered changed line (${covHits} hits)`
+              : "Uncovered changed line (0 hits)"}
+        >
+          {covHits === undefined ? "" : covHits > 0 ? `${covHits}×` : "0"}
+        </span>
+      {/if}
       <span
         class="w-2 shrink-0 text-center font-semibold {line?.type === 'add'
           ? 'text-ok'
@@ -3487,6 +3658,7 @@
       {#if row.line.type === "meta" && row.line.content.startsWith("diff --git ")}
         {@const section = sectionAt(outline, row.index)}
         {#if section?.path}
+          {@const sectionDiffCov = diffFileForPath(section.path)}
           <LanguageLogo filePath={section.path} size={12} class="shrink-0" />
           <span class="truncate font-sans text-meta font-semibold text-textPrimary">{section.path}</span>
           <span class="ml-auto flex shrink-0 items-center gap-2">
@@ -3501,6 +3673,17 @@
             <span class="font-mono text-micro tabular-nums text-textMuted">
               {churnSummary(section.additions, section.deletions)}
             </span>
+            {#if sectionDiffCov}
+              <span
+                class="gp-chip shrink-0 font-mono tabular-nums"
+                data-kind="label"
+                data-tone={diffCoverageTone(sectionDiffCov)}
+                data-testid="diff-section-coverage-badge"
+                title={diffCoverageBadgeTitle(sectionDiffCov)}
+              >
+                {diffCoverageBadgeText(sectionDiffCov)}
+              </span>
+            {/if}
           </span>
         {:else}
           <span class="truncate text-meta text-textMuted">{row.line.content}</span>

@@ -2,7 +2,7 @@
   import { createRepoPanelCache } from "../panels/repoPanelCache";
   import { densityStore } from "../stores/densityStore";
   import { rowHeight } from "../ui/density";
-  import type { CoverageReport, FileCoverageSummary } from "../coverage/types";
+  import type { CoverageReport, DiffFileCoverage, FileCoverageSummary } from "../coverage/types";
 
   // Survives the per-tab remount so revisiting the coverage view renders the
   // last scan instantly instead of a full-pane "Scanning coverage…" flash.
@@ -66,7 +66,7 @@
   import { hostPlatform } from "../stores/platformStore";
   import { diagnostics } from "../diagnostics/diagnostics";
   import { reportPanelError } from "../diagnostics/report";
-  import { coverageMetric } from "../metrics/repoMetrics";
+  import { coverageMetric, scanCoverageForBase } from "../metrics/repoMetrics";
   import {
     coverageBarColor,
     coverageHitClass,
@@ -136,7 +136,9 @@
   import Checkbox from "./Checkbox.svelte";
   import {
     filterCoverageFiles,
+    filterDiffCoverageFiles,
     flattenCoverageTree,
+    isLineInRanges,
     metricCounts,
     missedLineBlocks,
     moveMissedBlock,
@@ -144,6 +146,7 @@
     coverageScanStatus,
     type CoverageFilter,
     type CoverageMetric,
+    type CoverageScope,
     type CoverageSort,
     type CoverageTreeRow,
     type CoverageViewMode,
@@ -180,6 +183,11 @@
   let activeMetric = $state<CoverageMetric>("lines");
   let viewMode = $state<CoverageViewMode>("flat");
   let expandedDirs = $state<Set<string>>(new Set());
+  let coverageScope = $state<CoverageScope>("all");
+  let branchReport = $state<CoverageReport | null>(null);
+  let isLoadingBranch = $state(false);
+  let branchScanInflight: AsyncGuard | null = null;
+  let diffAgentScope = $state(false);
   let fileScrollTop = $state(0);
   let sourceScrollTop = $state(0);
   let activeMissed = $state<number | null>(null);
@@ -197,6 +205,11 @@
     artifactsExpanded = false;
     diagnosticsOpen = false;
     expandedDirs = new Set();
+    coverageScope = "all";
+    branchReport = null;
+    isLoadingBranch = false;
+    branchScanInflight?.cancel();
+    diffAgentScope = false;
   });
   const effectiveGateEvaluation = $derived.by(() =>
     resolveEffectiveGateEvaluation(report, $interfaceStore.coveragePassThreshold),
@@ -216,6 +229,15 @@
   const staleFilesList = $derived.by(() => report?.stale_files ?? []);
   const stalePathSet = $derived(new Set(staleFilesList.map((file) => file.path.toLowerCase())));
   const sidebarFiles = $derived.by(() => [...(report?.files ?? []), ...staleFilesList]);
+  const defaultBaseBranch = $derived.by(() => {
+    const names = new Set($repoStore.branches.map((b) => b.name));
+    if (names.has("main")) return "main";
+    if (names.has("master")) return "master";
+    if (names.has("develop")) return "develop";
+    return "main";
+  });
+  const activeReport = $derived(coverageScope === "branch" ? (branchReport ?? report) : report);
+  const activeDiffCoverage = $derived(activeReport?.diff_coverage ?? null);
   const visibleFiles = $derived.by(() =>
     filterCoverageFiles(
       sidebarFiles,
@@ -246,16 +268,49 @@
     }));
   });
   const metricNoun = $derived(activeMetric === "branches" ? "branches" : activeMetric === "functions" ? "functions" : "lines");
+  const visibleDiffFiles = $derived.by(() =>
+    filterDiffCoverageFiles(
+      activeDiffCoverage?.files ?? [],
+      fileQuery,
+      languageFilter,
+      coverageFilter,
+      fileSort,
+      effectiveGateEvaluation,
+      $interfaceStore.coveragePassThreshold,
+    ),
+  );
   const coverageDelta = $derived<CoverageDeltaSummary | null>(computeCoverageDelta(baselineReport, report));
-  const filterLanguages = $derived.by(() => [...new Set(sidebarFiles.map(file => file.language))].sort());
+  const filterLanguages = $derived.by(() => {
+    const source = coverageScope === "all" ? sidebarFiles : (activeDiffCoverage?.files ?? []);
+    return [...new Set(source.map((file) => file.language))].sort();
+  });
+  const selectedDiffFile = $derived.by<DiffFileCoverage | null>(
+    () => activeDiffCoverage?.files.find((file) => samePath(file.path, selectedPath)) ?? null,
+  );
+  /** A changed file with no coverage records still opens in the source pane. */
+  const selectedDiffSummary = $derived.by<FileCoverageSummary | undefined>(() => {
+    if (!selectedDiffFile) return undefined;
+    return {
+      path: selectedDiffFile.path,
+      language: selectedDiffFile.language,
+      color_hex: selectedDiffFile.color_hex,
+      lines_found: selectedDiffFile.changed_lines_found,
+      lines_hit: selectedDiffFile.changed_lines_hit,
+      percentage: selectedDiffFile.percentage,
+    };
+  });
   const selectedLiveFile = $derived.by(() => report?.files.find(file => samePath(file.path, selectedPath)));
   const selectedStaleFile = $derived.by(() => staleFilesList.find(file => samePath(file.path, selectedPath)));
-  const selectedFile = $derived(selectedLiveFile ?? selectedStaleFile);
+  const selectedFile = $derived(selectedLiveFile ?? selectedStaleFile ?? selectedDiffSummary);
   const selectedIsStale = $derived(fileIsStale || (selectedLiveFile === undefined && selectedStaleFile !== undefined));
   const missedBlocks = $derived(isLoadingFile || !fileLoaded || fileError || (selectedIsStale && !showStaleOverlay) ? [] : missedLineBlocks(hitMap, sourceLines.length));
   const activeBlockIndex = $derived(missedBlocks.findIndex(block => block.start === activeMissed));
   const activeBlock = $derived(missedBlocks[activeBlockIndex]);
-  const selectedVisible = $derived(visibleFiles.some(file => file.path === selectedFile?.path));
+  const selectedVisible = $derived(
+    coverageScope === "all"
+      ? visibleFiles.some((file) => file.path === selectedFile?.path)
+      : visibleDiffFiles.some((file) => file.path === selectedFile?.path),
+  );
   const reportAge = $derived.by(() => summarizeReportAge(report?.artifacts));
 
   function colorForLanguage(language: string, percentage: number): string {
@@ -296,6 +351,31 @@
     if (next.has(dirPath)) next.delete(dirPath);
     else next.add(dirPath);
     expandedDirs = next;
+  }
+
+  async function loadBranchCoverage(repo: string, baseRef: string) {
+    branchScanInflight?.cancel();
+    const guard = createAsyncGuard();
+    branchScanInflight = guard;
+    isLoadingBranch = true;
+    try {
+      const next = await scanCoverageForBase(repo, baseRef);
+      if (!guard.isLive()) return;
+      branchReport = next;
+    } catch (err: unknown) {
+      if (!guard.isLive()) return;
+      scanError = reportPanelError("coverage", err);
+    } finally {
+      if (guard.isLive()) isLoadingBranch = false;
+    }
+  }
+
+  function setCoverageScope(next: CoverageScope) {
+    coverageScope = next;
+    const repo = $repoStore.currentPath;
+    if (next === "branch" && repo) {
+      void loadBranchCoverage(repo, defaultBaseBranch);
+    }
   }
 
   $effect(() => {
@@ -477,6 +557,9 @@
     if (!repo) return;
     const guard = beginScan();
     void scan(repo, guard);
+    if (coverageScope === "branch") {
+      void loadBranchCoverage(repo, defaultBaseBranch);
+    }
   }
 
   /** A rescan whose result the caller needs, not just its side effect. */
@@ -1820,6 +1903,38 @@
         </div>
       {/if}
 
+      {#if activeDiffCoverage}
+        {@const diffBaseline = activeDiffCoverage.mode === "branch" && activeDiffCoverage.base_ref ? `vs ${activeDiffCoverage.base_ref}` : "working tree"}
+        <div
+          class="flex items-baseline gap-1.5 shrink-0 pl-2 border-l border-border/60"
+          data-testid="coverage-diff-metric"
+          title={activeDiffCoverage.totals.lines_found > 0
+            ? `Diff coverage (${diffBaseline}): ${activeDiffCoverage.totals.lines_hit} of ${activeDiffCoverage.totals.lines_found} executable changed lines across ${activeDiffCoverage.files.length} files${activeDiffCoverage.uninstrumented_files.length > 0 ? ` · ${activeDiffCoverage.uninstrumented_files.length} uninstrumented` : ""}`
+            : activeDiffCoverage.files.length > 0
+              ? `${activeDiffCoverage.total_changed_lines} changed lines across ${activeDiffCoverage.files.length} files (unmeasured)`
+              : `No changed files (${diffBaseline})`}
+        >
+          <span class="text-micro text-textMuted shrink-0">Diff ({diffBaseline}):</span>
+          {#if isLoadingBranch && coverageScope === "branch"}
+            <span class="text-micro text-textMuted">Scanning…</span>
+          {:else if activeDiffCoverage.totals.lines_found > 0}
+            <span
+              class="text-xs font-semibold tabular-nums"
+              style="color: {coverageBarColor(activeDiffCoverage.totals.percentage)}"
+            >{formatCoveragePercent(activeDiffCoverage.totals.percentage)}</span>
+            <span class="text-micro text-textMuted tabular-nums">
+              {activeDiffCoverage.totals.lines_hit.toLocaleString()}/{activeDiffCoverage.totals.lines_found.toLocaleString()}
+            </span>
+          {:else if activeDiffCoverage.files.length > 0}
+            <span class="text-micro font-medium text-warn">
+              Unmeasured ({activeDiffCoverage.uninstrumented_files.length || activeDiffCoverage.files.length})
+            </span>
+          {:else}
+            <span class="text-micro text-textMuted">Clean</span>
+          {/if}
+        </div>
+      {/if}
+
       <!-- The status chip opens the Scan Diagnostics drawer so every artifact
            timestamp, drop count, skip reason and stale file is one click away. -->
       <button
@@ -2349,8 +2464,10 @@
       delta={coverageDelta}
       onRescan={rescan}
       onAgentLaunch={recordBaseline}
-      scanning={isScanning}
+      scanning={isScanning || isLoadingBranch}
       bind:selectedScope
+      diffCoverage={activeDiffCoverage}
+      bind:diffScope={diffAgentScope}
       focus={selectedFile ? { file: selectedFile, blocks: missedBlocks, detailAvailable: !isLoadingFile && fileLoaded && !fileError, partial: linesTruncated || scanTruncated || report?.truncated === true } : undefined}
     />
   {/key}
@@ -2359,12 +2476,36 @@
     <div class="gp-float-card w-72 max-w-[40%] min-w-40 shrink-0 flex flex-col p-1.5 min-h-0" data-coverage-file-card>
       {#if isScanning && !report}
         <div class="flex-1 flex items-center justify-center text-textMuted font-sans">Scanning coverage…</div>
-      {:else if report && sidebarFiles.length > 0}
+      {:else if report && (sidebarFiles.length > 0 || (activeDiffCoverage && activeDiffCoverage.files.length > 0))}
         <!-- The app's own field and select chrome (`gp-field` / `gp-select`),
              which ~20 other panels already wear. These four controls were the
              only square-cornered system widgets in the window, which is most
              of why this pane read as unfinished next to the rest. -->
         <div class="p-1 space-y-1.5 font-sans shrink-0">
+          <div class="gp-segmented w-full" role="group" aria-label="Coverage scope" data-testid="coverage-scope-switcher">
+            <button
+              type="button"
+              class="gp-seg-btn flex-1 justify-center"
+              aria-pressed={coverageScope === "all"}
+              data-active={coverageScope === "all" ? "true" : "false"}
+              onclick={() => setCoverageScope("all")}
+            >All files</button>
+            <button
+              type="button"
+              class="gp-seg-btn flex-1 justify-center"
+              aria-pressed={coverageScope === "working_tree"}
+              data-active={coverageScope === "working_tree" ? "true" : "false"}
+              onclick={() => setCoverageScope("working_tree")}
+            >Working tree</button>
+            <button
+              type="button"
+              class="gp-seg-btn flex-1 justify-center truncate"
+              aria-pressed={coverageScope === "branch"}
+              data-active={coverageScope === "branch" ? "true" : "false"}
+              onclick={() => setCoverageScope("branch")}
+              title={`Compare branch diff against ${defaultBaseBranch}`}
+            >vs {defaultBaseBranch}</button>
+          </div>
           <input type="search" aria-label="Search coverage files" placeholder="Search files…" bind:value={fileQuery} class="gp-field w-full" />
           <div class="flex items-center gap-1">
             <div class="inline-flex items-center gap-0.5 shrink-0" role="group" aria-label="Coverage view mode">
@@ -2411,10 +2552,15 @@
             <option value="missed">Sort: most missed {metricNoun}</option><option value="coverage">Sort: lowest coverage</option><option value="path">Sort: file path</option>
           </select>
           <div class="flex flex-wrap items-center justify-between gap-1 px-1 text-micro text-textMuted">
-            <span role="status">Showing {visibleFiles.length} of {sidebarFiles.length} scanned files{staleFilesList.length > 0 ? ` · ${staleFilesList.length} stale` : ""}{report.truncated ? " · partial scan" : ""}</span>
+            {#if coverageScope === "all"}
+              <span role="status">Showing {visibleFiles.length} of {sidebarFiles.length} scanned files{staleFilesList.length > 0 ? ` · ${staleFilesList.length} stale` : ""}{report.truncated ? " · partial scan" : ""}</span>
+            {:else}
+              <span role="status">Showing {visibleDiffFiles.length} of {activeDiffCoverage?.files.length ?? 0} changed files{activeDiffCoverage?.truncated ? " · diff capped" : ""}</span>
+            {/if}
             {#if fileQuery || languageFilter || coverageFilter !== "all"}<button type="button" class="gp-btn" data-variant="ghost" data-size="sm" onclick={clearFileFilters}>Clear filters</button>{/if}
           </div>
         </div>
+        {#if coverageScope === "all"}
         {#if visibleFiles.length === 0}
           <div class="p-3 text-textMuted font-sans">No files match these filters. <button type="button" class="gp-btn" data-variant="ghost" data-size="sm" onclick={clearFileFilters}>Show all files</button></div>
         {/if}
@@ -2510,6 +2656,54 @@
             {/if}
           {/snippet}
         </VirtualList>
+        {:else if isLoadingBranch && coverageScope === "branch"}
+          <div class="p-3 text-textMuted font-sans flex items-center gap-2">
+            <LoaderCircle size={12} class="animate-spin text-accent shrink-0" />
+            <span>Comparing against {defaultBaseBranch}…</span>
+          </div>
+        {:else if visibleDiffFiles.length === 0}
+          <div class="p-3 text-textMuted font-sans">
+            {#if (activeDiffCoverage?.files.length ?? 0) === 0}
+              No changed files in {coverageScope === "branch" ? `branch diff vs ${defaultBaseBranch}` : "working tree"}.
+            {:else}
+              No changed files match these filters. <button type="button" class="gp-btn" data-variant="ghost" data-size="sm" onclick={clearFileFilters}>Show all</button>
+            {/if}
+          </div>
+        {:else}
+          <VirtualList items={visibleDiffFiles} bind:scrollTop={fileScrollTop} rowHeight={rowHeight("coverageFile", $densityStore)} overscan={20} class="flex-1">
+            {#snippet row(file)}
+              {#if file}
+                {@const label = pathLabel(file.path)}
+                {@const missedDiff = Math.max(0, file.changed_lines_found - file.changed_lines_hit)}
+                <button
+                  type="button"
+                  onclick={() => selectFile(file.path)}
+                  data-diff-file-row={file.path}
+                  data-unmeasured={!file.instrumented ? "true" : undefined}
+                  aria-label={`${file.path}, ${file.status}, ${!file.instrumented ? 'unmeasured' : file.changed_lines_found > 0 ? formatCoveragePercent(file.percentage) : 'no executable changed lines'}, ${missedDiff} uncovered changed lines`}
+                  aria-current={selectedPath === file.path ? "true" : undefined}
+                  style:height={`${rowHeight("coverageFile", $densityStore)}px`}
+                  class="w-full px-2.5 rounded-full text-left flex items-center gap-1.5 transition-colors {selectedPath === file.path ? 'bg-accent/15 ring-1 ring-inset ring-accent/30' : 'hover:bg-surfaceHover'}"
+                >
+                  <span class="w-2 h-2 rounded-full shrink-0" style="background-color: {file.color_hex}"></span>
+                  <span class="font-mono text-micro px-1 rounded bg-surfaceHover text-textMuted shrink-0" title={`Git status: ${file.status}`}>{file.status}</span>
+                  <span class="min-w-0 flex-1 truncate font-mono text-meta text-textPrimary" title={file.path}
+                    >{label.name}{#if label.dir}<span class="ml-1.5 text-micro text-textMuted"
+                        >{label.dir}</span
+                      >{/if}</span
+                  >
+                  {#if !file.instrumented}
+                    <span class="text-micro font-sans px-1.5 py-0.5 rounded-full bg-warn/15 text-warn shrink-0" title={`Uninstrumented file (${file.changed_lines_total} changed lines)`}>Unmeasured</span>
+                  {:else if file.changed_lines_found > 0}
+                    <span class="tabular-nums shrink-0" title={`${file.changed_lines_hit}/${file.changed_lines_found} changed lines hit (${missedDiff} missed)`} style="color: {coverageBarColor(file.percentage)}">{formatCoveragePercent(file.percentage)}</span>
+                  {:else}
+                    <span class="tabular-nums shrink-0 text-textMuted" title={`${file.changed_lines_total} changed lines (none executable)`}>—</span>
+                  {/if}
+                </button>
+              {/if}
+            {/snippet}
+          </VirtualList>
+        {/if}
       {:else if report}
         <!-- The per-family guidance lives in the wide pane now; this column
              only says why it is empty. -->
@@ -2761,7 +2955,12 @@
               {@const effectiveHits = !selectedIsStale ? hitMap.get(index + 1) : showStaleOverlay ? hitMap.get(index + 1) : undefined}
               {@const renderingStale = selectedIsStale && showStaleOverlay && effectiveHits !== undefined}
               {@const isActiveMissed = !!activeBlock && index + 1 >= activeBlock.start && index + 1 <= activeBlock.end}
-              <div data-coverage-line={index + 1} data-coverage-stale-gutter={renderingStale ? "true" : undefined} data-missed-active={isActiveMissed ? "true" : undefined} class="flex items-center hover:bg-surfaceHover/40 {coverageHitClass(effectiveHits, renderingStale)}" class:ring-1={isActiveMissed} class:ring-inset={isActiveMissed} class:ring-accent={isActiveMissed} style:height={`${rowHeight("coverageSource", $densityStore)}px`}>
+              {@const diffChanged = isLineInRanges(index + 1, selectedDiffFile?.changed_ranges)}
+              <div data-coverage-line={index + 1} data-diff-changed={diffChanged ? "true" : undefined} data-coverage-stale-gutter={renderingStale ? "true" : undefined} data-missed-active={isActiveMissed ? "true" : undefined} class="flex items-center hover:bg-surfaceHover/40 {coverageHitClass(effectiveHits, renderingStale)}" class:ring-1={isActiveMissed} class:ring-inset={isActiveMissed} class:ring-accent={isActiveMissed} style:height={`${rowHeight("coverageSource", $densityStore)}px`}>
+                <span
+                  class="w-1 self-stretch shrink-0 {diffChanged ? (effectiveHits === 0 ? 'bg-danger' : effectiveHits !== undefined && effectiveHits > 0 ? 'bg-ok' : 'bg-accent') : 'bg-transparent'}"
+                  title={diffChanged ? "Changed in diff" : undefined}
+                ></span>
                 <span class="w-10 px-2 text-right text-faint text-micro select-none shrink-0">{index + 1}</span>
                 <span class={hitBadgeClass(effectiveHits, renderingStale)} title={effectiveHits === undefined ? undefined : String(effectiveHits)}>{effectiveHits === undefined ? "·" : formatHitCount(effectiveHits)}</span>
                 <span class="px-3 whitespace-pre overflow-hidden text-textPrimary">{line}</span>

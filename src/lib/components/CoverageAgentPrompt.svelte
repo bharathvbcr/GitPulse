@@ -12,7 +12,7 @@
     describeAgentVerification,
   } from "../coverage/agentVerification";
   import type { CoverageDeltaSummary } from "../coverage/delta";
-  import type { CoverageReport } from "../coverage/types";
+  import type { CoverageReport, DiffCoverageReport } from "../coverage/types";
   import { copyText } from "../desktop/clipboard";
   import { repoStore } from "../stores/repoStore";
   import { PROMPT_LAUNCHERS, terminalLaunchRequests, type PromptLauncher } from "../terminal/launchRequests";
@@ -31,6 +31,8 @@
     delta = null,
     focus,
     selectedScope = $bindable(false),
+    diffCoverage = null,
+    diffScope = $bindable(false),
     onRescan,
     onAgentLaunch,
     scanning = false,
@@ -44,11 +46,15 @@
     delta?: CoverageDeltaSummary | null;
     focus?: CoverageAgentFocus;
     selectedScope?: boolean;
+    diffCoverage?: DiffCoverageReport | null;
+    diffScope?: boolean;
     onRescan: () => void;
     onAgentLaunch?: () => void;
     scanning?: boolean;
   } = $props();
 
+  const hasDiffChanges = $derived(Boolean(diffCoverage && (diffCoverage.files.length > 0 || diffCoverage.uninstrumented_files.length > 0)));
+  const activeDiffFocus = $derived(diffScope && hasDiffChanges ? diffCoverage : null);
   const prompt = $derived(
     formatCoverageAgentPrompt(
       report,
@@ -57,6 +63,7 @@
       scanFailed,
       selectedScope ? focus : undefined,
       { unsuccessfulScripts, scanError },
+      activeDiffFocus,
     ),
   );
   const agentSessions = terminalLaunchRequests.sessions;
@@ -70,7 +77,15 @@
     recentSession ? describeAgentVerification(recentSession.status, scanning, delta) : null,
   );
   let launcher = $state<PromptLauncher>("claude");
-  const actionLabel = $derived(selectedScope && focus ? "Improve this file" : report && report.overall.lines_found > 0 ? "Improve coverage" : "Generate coverage");
+  const actionLabel = $derived(
+    selectedScope && focus
+      ? "Improve this file"
+      : activeDiffFocus
+        ? "Cover diff changes"
+        : report && report.overall.lines_found > 0
+          ? "Improve coverage"
+          : "Generate coverage",
+  );
   let copied = $state(false);
   let copying = $state(false);
   let launching = $state(false);
@@ -78,6 +93,7 @@
   let failure = $state<FailureCopy | null>(null);
   const uid = $props.id();
   const focusId = `coverage-focus-${uid}`;
+  const diffFocusId = `coverage-diff-focus-${uid}`;
   let notice = $state<string | null>(null);
   let copyTimer: ReturnType<typeof setTimeout> | undefined;
   let launchController: AbortController | undefined;
@@ -194,8 +210,15 @@
     </button>
     {#if focus}
       <span class="gp-chip min-w-0" data-tone="neutral" title="Scope the prompt to {focus.file.path}">
-        <Checkbox id={focusId} ariaLabel="Focus on {focus.file.path}" checked={selectedScope} onchange={(next) => { selectedScope = next; }} />
+        <Checkbox id={focusId} ariaLabel="Focus on {focus.file.path}" checked={selectedScope} onchange={(next) => { selectedScope = next; if (next) diffScope = false; }} />
         <label for={focusId} class="min-w-0 cursor-pointer truncate hover:text-textPrimary">Focus on {focus.file.path}</label>
+      </span>
+    {/if}
+    {#if hasDiffChanges && diffCoverage}
+      {@const diffLabel = diffCoverage.mode === "branch" && diffCoverage.base_ref ? `diff vs ${diffCoverage.base_ref}` : "working-tree diff"}
+      <span class="gp-chip min-w-0" data-tone="neutral" title="Scope the prompt to uncovered changed lines in {diffLabel}" data-testid="coverage-agent-diff-scope">
+        <Checkbox id={diffFocusId} ariaLabel="Focus on {diffLabel} changes" checked={diffScope} onchange={(next) => { diffScope = next; if (next) selectedScope = false; }} />
+        <label for={diffFocusId} class="min-w-0 cursor-pointer truncate hover:text-textPrimary">Focus on {diffLabel}</label>
       </span>
     {/if}
     <!-- Full width only while open, so the closed disclosure costs this row's

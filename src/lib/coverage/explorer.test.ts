@@ -8,8 +8,16 @@ import {
   metricCounts,
   summarizeCoverageDirectories,
   flattenCoverageTree,
+  filterDiffCoverageFiles,
+  isLineInRanges,
 } from "./explorer";
-import type { CoverageArtifact, CoverageFamilyStatus, FileCoverageSummary, CoverageReport } from "./types";
+import type {
+  CoverageArtifact,
+  CoverageFamilyStatus,
+  DiffFileCoverage,
+  FileCoverageSummary,
+  CoverageReport,
+} from "./types";
 
 const artifact = (skipped: boolean): CoverageArtifact =>
   ({ path: "coverage/lcov.info", format: "lcov", family: "javascript", skipped, totals: { lines_found: 0, lines_hit: 0, percentage: 0 } });
@@ -356,5 +364,65 @@ describe("coverage exploration", () => {
     const elapsed = performance.now() - start;
     expect(rows.length).toBeGreaterThan(20);
     expect(elapsed).toBeLessThan(250);
+  });
+
+  it("filters and sorts diff coverage files while keeping unmeasured changed files visible", () => {
+    const diffFile = (
+      path: string,
+      hit: number,
+      found: number,
+      instrumented = true,
+      language = "TypeScript",
+      status = "M",
+    ): DiffFileCoverage => ({
+      path,
+      status,
+      language,
+      color_hex: "#000",
+      instrumented,
+      changed_lines_total: Math.max(found, 5),
+      changed_lines_found: found,
+      changed_lines_hit: hit,
+      percentage: found ? (hit / found) * 100 : 0,
+      changed_ranges: [{ start: 1, end: 5 }],
+      changed_lines: [],
+      uncovered_blocks: [],
+    });
+
+    const diffFiles = [
+      diffFile("src/covered.ts", 4, 4, true),
+      diffFile("src/unmeasured.ts", 0, 0, false, "TypeScript", "A"),
+      diffFile("src/partial.ts", 1, 5, true),
+      diffFile("lib/core.rs", 2, 10, true, "Rust"),
+    ];
+
+    expect(filterDiffCoverageFiles(diffFiles, "", "", "missed", "missed").map((f) => f.path)).toEqual([
+      "lib/core.rs",
+      "src/partial.ts",
+      "src/unmeasured.ts",
+    ]);
+    expect(filterDiffCoverageFiles(diffFiles, "src/", "TypeScript", "below80", "coverage").map((f) => f.path)).toEqual([
+      "src/unmeasured.ts",
+      "src/partial.ts",
+    ]);
+    expect(filterDiffCoverageFiles(diffFiles, "", "", "all", "path").map((f) => f.path)).toEqual([
+      "lib/core.rs",
+      "src/covered.ts",
+      "src/partial.ts",
+      "src/unmeasured.ts",
+    ]);
+  });
+
+  it("checks whether a source line falls inside sorted changed diff ranges", () => {
+    const ranges = [
+      { start: 3, end: 5 },
+      { start: 12, end: 12 },
+    ];
+    expect(isLineInRanges(2, ranges)).toBe(false);
+    expect(isLineInRanges(3, ranges)).toBe(true);
+    expect(isLineInRanges(5, ranges)).toBe(true);
+    expect(isLineInRanges(6, ranges)).toBe(false);
+    expect(isLineInRanges(12, ranges)).toBe(true);
+    expect(isLineInRanges(12, [])).toBe(false);
   });
 });

@@ -151,6 +151,37 @@ export interface CoverageGateEvaluation {
   files: CoverageFileGate[];
 }
 
+export interface DiffLineRange {
+  start: number;
+  end: number;
+}
+
+export interface DiffFileCoverage {
+  path: string;
+  language: string;
+  color_hex: string;
+  status: string;
+  instrumented: boolean;
+  changed_lines_total: number;
+  changed_lines_found: number;
+  changed_lines_hit: number;
+  percentage: number;
+  changed_lines?: CoveredLine[];
+  changed_ranges?: DiffLineRange[];
+  uncovered_blocks?: DiffLineRange[];
+}
+
+export interface DiffCoverageReport {
+  mode: string;
+  base_ref: string | null;
+  base_oid: string | null;
+  totals: CoverageTotals;
+  total_changed_lines: number;
+  files: DiffFileCoverage[];
+  uninstrumented_files: string[];
+  truncated: boolean;
+}
+
 export interface CoverageReport {
   families: CoverageFamilyStatus[];
   languages: CoverageLanguageSplit[];
@@ -175,4 +206,9 @@ export interface CoverageReport {
   gate_evaluation?: CoverageGateEvaluation | null;
   /** Files excluded from totals because the source file on disk is newer than the coverage artifact. */
   stale_files?: FileCoverageSummary[];
+  /**
+   * Optional Git-aware diff-coverage rollup for working-tree edits or branch
+   * comparison. Absent on reports cached by older builds.
+   */
+  diff_coverage?: DiffCoverageReport | null;
 }

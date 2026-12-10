@@ -83,6 +83,9 @@ export const CHECKED_STRUCTS = Object.freeze([
   "CoverageFamilyGate",
   "CoverageFileGate",
   "CoverageGateEvaluation",
+  "DiffLineRange",
+  "DiffFileCoverage",
+  "DiffCoverageReport",
   "CoverageReport",
 ]);
 

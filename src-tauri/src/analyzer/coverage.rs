@@ -14,8 +14,8 @@ use crate::coverage_toolchain::{
 };
 use crate::deadline::ScanDeadline;
 use crate::engine::git_cli::{
-    git_text_partial, is_sandbox_symlink_escape, sandbox_join, sandbox_join_canonical,
-    validate_repo,
+    git_text, git_text_capped, git_text_partial, is_sandbox_symlink_escape, sandbox_join,
+    sandbox_join_canonical, validate_repo,
 };
 use crate::engine::process::capture_command;
 use crate::fs_entry::BoundedRead;
@@ -450,6 +450,66 @@ pub struct CoverageScanLimit {
     pub total: usize,
 }
 
+/// Contiguous 1-based inclusive line range in a file (e.g. a diff hunk or
+/// an uncovered changed-line block).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DiffLineRange {
+    pub start: usize,
+    pub end: usize,
+}
+
+/// Changed-line coverage summary and per-line hits for one file in a Git diff.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct DiffFileCoverage {
+    pub path: String,
+    pub language: String,
+    pub color_hex: String,
+    /// Git status code: "M", "A", "R", "C", "?" (untracked), etc.
+    pub status: String,
+    /// True when this file has at least one instrumented line in the scanned
+    /// coverage artifacts.
+    pub instrumented: bool,
+    /// Total added/modified lines in the diff for this file.
+    pub changed_lines_total: usize,
+    /// Executable/instrumented changed lines found in coverage artifacts.
+    pub changed_lines_found: usize,
+    /// Covered changed lines (`hits > 0`).
+    pub changed_lines_hit: usize,
+    /// Changed-line coverage percentage (0.0 when `changed_lines_found == 0`).
+    pub percentage: f64,
+    /// Per-line hit counts for instrumented changed lines (capped at `MAX_DETAIL_LINES`).
+    #[serde(default)]
+    pub changed_lines: Vec<CoveredLine>,
+    /// Contiguous 1-based ranges of all changed lines in the new file (for gutter markers).
+    #[serde(default)]
+    pub changed_ranges: Vec<DiffLineRange>,
+    /// Contiguous 1-based ranges of uncovered (`hits == 0`) changed lines.
+    #[serde(default)]
+    pub uncovered_blocks: Vec<DiffLineRange>,
+}
+
+/// Git-aware diff-coverage rollup computed from diff hunks and merged coverage
+/// hit maps.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct DiffCoverageReport {
+    /// Baseline mode: `"working_tree"` or `"branch"`.
+    pub mode: String,
+    /// Requested base branch/ref when `mode == "branch"`, or `None` for working tree.
+    pub base_ref: Option<String>,
+    /// Resolved comparison commit OID (merge-base or HEAD), if available.
+    pub base_oid: Option<String>,
+    /// Aggregate changed-line coverage across all changed files.
+    pub totals: CoverageTotals,
+    /// Total added/modified lines across all changed files.
+    pub total_changed_lines: usize,
+    /// Per-file changed-line coverage entries, sorted by uncovered changed lines.
+    pub files: Vec<DiffFileCoverage>,
+    /// Changed programming-language source files with no coverage instrumentation.
+    pub uninstrumented_files: Vec<String>,
+    /// True when diff scanning hit a file, line, byte, or deadline cap.
+    pub truncated: bool,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct CoveragePolicyRule {
     pub scope: String,
@@ -541,6 +601,11 @@ pub struct CoverageReport {
     /// coverage artifact.
     #[serde(default)]
     pub stale_files: Vec<FileCoverageSummary>,
+    /// Optional Git-aware diff-coverage rollup for working-tree edits or
+    /// comparison against a base branch ref. `#[serde(default)]` preserves
+    /// backward compatibility with cached reports from older builds.
+    #[serde(default)]
+    pub diff_coverage: Option<DiffCoverageReport>,
 }
 
 /// Aggregated coverage for one detected language across every artifact that
@@ -693,10 +758,45 @@ fn lookup_folded(maps: &FileHitMaps, rel: &str) -> Option<HitMap> {
 
 pub struct CoverageScanner;
 
+/// Cache key for Git-aware diff-coverage rollups. Stored separately from
+/// `COVERAGE_CACHE` so Git status or baseline changes invalidate diff rollups
+/// without forcing a full re-parse of unchanged coverage artifacts.
+#[derive(Clone, PartialEq, Eq, Hash)]
+struct DiffCacheKey {
+    repo: std::path::PathBuf,
+    limits_tag: u64,
+    base_ref: Option<String>,
+}
+
+struct DiffCoverageCacheEntry {
+    artifact_fingerprint: Vec<(String, u64, u64, u64)>,
+    git_fingerprint: u64,
+    diff_coverage: Option<DiffCoverageReport>,
+}
+
+static DIFF_COVERAGE_CACHE: std::sync::OnceLock<
+    std::sync::Mutex<std::collections::HashMap<DiffCacheKey, (DiffCoverageCacheEntry, u64)>>,
+> = std::sync::OnceLock::new();
+
+static DIFF_CACHE_TICK: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
 impl CoverageScanner {
     pub fn scan(repo_path: &str) -> Result<CoverageReport, CommandError> {
-        Self::scan_with_limits(repo_path, ScanLimits::default().with_audit_deadline())
-            .map(|(report, _)| report)
+        Self::scan_with_base(repo_path, None)
+    }
+
+    /// Scans coverage artifacts and computes Git-aware diff coverage against
+    /// either the working tree (`diff_base = None`) or a base branch/ref.
+    pub fn scan_with_base(
+        repo_path: &str,
+        diff_base: Option<&str>,
+    ) -> Result<CoverageReport, CommandError> {
+        Self::scan_with_limits_and_base(
+            repo_path,
+            ScanLimits::default().with_audit_deadline(),
+            diff_base,
+        )
+        .map(|(report, _)| report)
     }
 
     pub fn file_coverage(repo_path: &str, file_path: &str) -> Result<FileCoverage, CommandError> {
@@ -723,7 +823,11 @@ impl CoverageScanner {
             return Err("Invalid file path".into());
         }
         let (report, maps, stale_maps) =
-            Self::scan_with_limits_full(repo_path, ScanLimits::default().with_audit_deadline())?;
+            Self::scan_with_limits_full(
+                repo_path,
+                ScanLimits::default().with_audit_deadline(),
+                None,
+            )?;
         // Exact key first. On case-insensitive filesystems (APFS default,
         // NTFS) a user-facing path can differ in case from the artifact's
         // recorded path; fall back to an ASCII-case-insensitive match so the
@@ -796,14 +900,25 @@ impl CoverageScanner {
         repo_path: &str,
         limits: ScanLimits,
     ) -> Result<(CoverageReport, Arc<FileHitMaps>), CommandError> {
-        Self::scan_with_limits_full(repo_path, limits).map(|(report, maps, _)| (report, maps))
+        Self::scan_with_limits_full(repo_path, limits, None).map(|(report, maps, _)| (report, maps))
+    }
+
+    pub fn scan_with_limits_and_base(
+        repo_path: &str,
+        limits: ScanLimits,
+        diff_base: Option<&str>,
+    ) -> Result<(CoverageReport, Arc<FileHitMaps>), CommandError> {
+        Self::scan_with_limits_full(repo_path, limits, diff_base)
+            .map(|(report, maps, _)| (report, maps))
     }
 
     fn scan_with_limits_full(
         repo_path: &str,
         limits: ScanLimits,
+        diff_base: Option<&str>,
     ) -> Result<(CoverageReport, Arc<FileHitMaps>, Arc<FileHitMaps>), CommandError> {
         let repo = validate_repo(repo_path)?;
+        let normalized_base = normalize_diff_base(diff_base);
         let mut detected = detect_families(&repo)?;
         let mut families = std::mem::take(&mut detected.families);
         if families.is_empty() {
@@ -814,6 +929,14 @@ impl CoverageScanner {
                 &[],
                 &empty_overall,
             ));
+            let empty_maps = Arc::new(HashMap::new());
+            let diff_coverage = compute_diff_coverage_cached(
+                &repo,
+                &limits,
+                normalized_base.as_deref(),
+                &[],
+                &empty_maps,
+            );
             return Ok((
                 CoverageReport {
                     families: Vec::new(),
@@ -829,8 +952,9 @@ impl CoverageScanner {
                     go_modules_partial: false,
                     gate_evaluation,
                     stale_files: Vec::new(),
+                    diff_coverage,
                 },
-                Arc::new(HashMap::new()),
+                empty_maps,
                 Arc::new(HashMap::new()),
             ));
         }
@@ -938,6 +1062,13 @@ impl CoverageScanner {
                     &report.files,
                     &report.overall,
                 ));
+            report.diff_coverage = compute_diff_coverage_cached(
+                &repo,
+                &limits,
+                normalized_base.as_deref(),
+                &fingerprint,
+                &maps,
+            );
             return Ok((report, maps, stale_maps));
         }
 
@@ -1285,6 +1416,14 @@ impl CoverageScanner {
             })
             .collect();
         stale_files.sort_by(|a, b| a.path.cmp(&b.path));
+        let merged = Arc::new(merged);
+        let diff_coverage = compute_diff_coverage_cached(
+            &repo,
+            &limits,
+            normalized_base.as_deref(),
+            &fingerprint,
+            &merged,
+        );
 
         let report = CoverageReport {
             families: family_list,
@@ -1298,12 +1437,12 @@ impl CoverageScanner {
             go_modules_partial,
             gate_evaluation,
             stale_files,
+            diff_coverage,
         };
 
         // A scan the deadline cut is a sample of what the artifacts hold;
         // serving it again for the same fingerprint would make the next scan
         // as partial as this one without the time that explains it.
-        let merged = Arc::new(merged);
         let stale_merged = Arc::new(stale_merged);
         let merged_entries: usize = merged.values().map(BTreeMap::len).sum();
         let stale_entries: usize = stale_merged.values().map(BTreeMap::len).sum();
@@ -1352,6 +1491,634 @@ impl CoverageScanner {
 
         Ok((report, merged, stale_merged))
     }
+}
+
+/// Normalizes an optional diff baseline string. Empty strings, `"working_tree"`,
+/// and flag-like strings starting with `'-'` collapse to `None` (working tree).
+fn normalize_diff_base(diff_base: Option<&str>) -> Option<String> {
+    let trimmed = diff_base?.trim();
+    if trimmed.is_empty()
+        || trimmed.eq_ignore_ascii_case("working_tree")
+        || trimmed.starts_with('-')
+    {
+        return None;
+    }
+    Some(trimmed.to_string())
+}
+
+fn fnv1a_update(mut hash: u64, bytes: &[u8]) -> u64 {
+    for &b in bytes {
+        hash ^= b as u64;
+        hash = hash.wrapping_mul(0x1000_0000_01b3);
+    }
+    hash
+}
+
+fn build_contiguous_ranges(sorted_lines: &[usize]) -> Vec<DiffLineRange> {
+    let mut ranges: Vec<DiffLineRange> = Vec::new();
+    for &line in sorted_lines {
+        if let Some(last) = ranges.last_mut() {
+            if line == last.end + 1 {
+                last.end = line;
+                continue;
+            }
+            if line <= last.end {
+                continue;
+            }
+        }
+        ranges.push(DiffLineRange {
+            start: line,
+            end: line,
+        });
+    }
+    ranges
+}
+
+/// Parses `git diff --unified=0` output into per-file changed (new-side) line sets.
+fn parse_unified_zero_diff(
+    diff_text: &str,
+    max_files: usize,
+    max_total_lines: usize,
+) -> (BTreeMap<String, BTreeSet<usize>>, bool) {
+    let mut result: BTreeMap<String, BTreeSet<usize>> = BTreeMap::new();
+    let mut current_path: Option<String> = None;
+    let mut total_lines = 0usize;
+    let mut truncated = false;
+
+    for line in diff_text.lines() {
+        if line.starts_with("diff --git ") {
+            current_path = None;
+            continue;
+        }
+        if let Some(rest) = line.strip_prefix("+++ ") {
+            let trimmed = rest.trim();
+            if trimmed == "/dev/null" {
+                current_path = None;
+                continue;
+            }
+            let stripped = trimmed.strip_prefix("b/").unwrap_or(trimmed);
+            let normalized = LanguageDetector::normalize_rel_path(stripped);
+            if normalized.is_empty() {
+                current_path = None;
+            } else {
+                if !result.contains_key(&normalized) && result.len() >= max_files {
+                    truncated = true;
+                    current_path = None;
+                    continue;
+                }
+                current_path = Some(normalized);
+            }
+            continue;
+        }
+        if line.starts_with("@@ ") {
+            let Some(ref path) = current_path else {
+                continue;
+            };
+            if let Some((new_start, new_count)) = parse_hunk_new_range(line) {
+                if new_count == 0 || new_start == 0 {
+                    continue;
+                }
+                let entry = result.entry(path.clone()).or_default();
+                let end = new_start
+                    .saturating_add(new_count)
+                    .min(MAX_LINE_NO.saturating_add(1));
+                for line_no in new_start..end {
+                    if total_lines >= max_total_lines {
+                        truncated = true;
+                        break;
+                    }
+                    if entry.insert(line_no) {
+                        total_lines += 1;
+                    }
+                }
+            }
+        }
+    }
+
+    (result, truncated)
+}
+
+/// Extracts `(new_start, new_count)` from a unified diff hunk header such as
+/// `@@ -10,3 +12,5 @@ fn foo()` or `@@ -0,0 +1 @@`.
+fn parse_hunk_new_range(header: &str) -> Option<(usize, usize)> {
+    let rest = header.strip_prefix("@@ ")?;
+    let end_idx = rest.find(" @@")?;
+    let range_part = &rest[..end_idx];
+    for token in range_part.split_whitespace() {
+        if let Some(new_spec) = token.strip_prefix('+') {
+            if let Some((start_s, count_s)) = new_spec.split_once(',') {
+                let start = start_s.parse::<usize>().ok()?;
+                let count = count_s.parse::<usize>().ok()?;
+                return Some((start, count));
+            } else {
+                let start = new_spec.parse::<usize>().ok()?;
+                return Some((start, 1));
+            }
+        }
+    }
+    None
+}
+
+/// Parses `git status --porcelain=v1 -z` into `(status_by_path, untracked_paths)`.
+fn parse_porcelain_status_z(raw: &str) -> (HashMap<String, String>, Vec<String>) {
+    let mut statuses: HashMap<String, String> = HashMap::new();
+    let mut untracked: Vec<String> = Vec::new();
+    let parts: Vec<&str> = raw.split('\0').collect();
+    let mut idx = 0usize;
+    while idx < parts.len() {
+        let entry = parts[idx];
+        idx += 1;
+        if entry.len() < 3 {
+            continue;
+        }
+        let bytes = entry.as_bytes();
+        let x = bytes[0] as char;
+        let y = bytes[1] as char;
+        let path_part = &entry[3..];
+        let normalized = LanguageDetector::normalize_rel_path(path_part);
+        // For renames/copies in porcelain v1 -z, the original path follows in the next NUL token.
+        if matches!(x, 'R' | 'C') || matches!(y, 'R' | 'C') {
+            idx = idx.saturating_add(1);
+        }
+        if normalized.is_empty() {
+            continue;
+        }
+        if x == '?' && y == '?' {
+            statuses.insert(normalized.clone(), "?".to_string());
+            untracked.push(normalized);
+        } else if x == 'D' || y == 'D' {
+            statuses.insert(normalized, "D".to_string());
+        } else if x == 'R' || y == 'R' {
+            statuses.insert(normalized, "R".to_string());
+        } else if x == 'C' || y == 'C' {
+            statuses.insert(normalized, "C".to_string());
+        } else if x == 'A' || y == 'A' {
+            statuses.insert(normalized, "A".to_string());
+        } else {
+            statuses.insert(normalized, "M".to_string());
+        }
+    }
+    (statuses, untracked)
+}
+
+/// Parses `git diff --name-status -z -M` into `status_by_path`.
+fn parse_name_status_z(raw: &str) -> HashMap<String, String> {
+    let mut statuses: HashMap<String, String> = HashMap::new();
+    let parts: Vec<&str> = raw.split('\0').collect();
+    let mut idx = 0usize;
+    while idx < parts.len() {
+        let code = parts[idx];
+        idx += 1;
+        if code.is_empty() {
+            continue;
+        }
+        let lead = code.chars().next().unwrap_or('M');
+        if matches!(lead, 'R' | 'C') {
+            // Format: R100\0old_path\0new_path\0
+            if idx + 1 < parts.len() {
+                let new_path = LanguageDetector::normalize_rel_path(parts[idx + 1]);
+                if !new_path.is_empty() {
+                    statuses.insert(new_path, lead.to_string());
+                }
+            }
+            idx = idx.saturating_add(2);
+        } else {
+            if idx < parts.len() {
+                let path = LanguageDetector::normalize_rel_path(parts[idx]);
+                if !path.is_empty() {
+                    statuses.insert(path, lead.to_string());
+                }
+            }
+            idx = idx.saturating_add(1);
+        }
+    }
+    statuses
+}
+
+struct GitDiffContext {
+    head_oid: Option<String>,
+    compare_oid: Option<String>,
+    status_raw: String,
+    status_truncated: bool,
+    fingerprint: u64,
+    cacheable: bool,
+}
+
+fn collect_git_diff_context(repo: &Path, diff_base: Option<&str>) -> Option<GitDiffContext> {
+    let head_oid = git_text(repo, &["rev-parse", "--verify", "HEAD"])
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+
+    let compare_oid = match diff_base {
+        Some(base_ref) => {
+            let spec = format!("{base_ref}^{{commit}}");
+            let resolved = git_text(repo, &["rev-parse", "--verify", "--end-of-options", &spec])
+                .ok()
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())?;
+            if let Some(ref head) = head_oid {
+                git_text(repo, &["merge-base", &resolved, head])
+                    .ok()
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| !s.is_empty())
+                    .or(Some(resolved))
+            } else {
+                Some(resolved)
+            }
+        }
+        None => head_oid.clone(),
+    };
+
+    let (status_raw, status_inc) = git_text_capped(
+        repo,
+        &[
+            "-c",
+            "core.quotepath=false",
+            "status",
+            "--porcelain=v1",
+            "-z",
+        ],
+        DEFAULT_MAX_ARTIFACT_BYTES as usize,
+    )
+    .ok()?;
+    let status_truncated = status_inc.is_some();
+
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    if let Some(ref h) = head_oid {
+        hash = fnv1a_update(hash, h.as_bytes());
+    }
+    hash = fnv1a_update(hash, b"\0");
+    if let Some(ref c) = compare_oid {
+        hash = fnv1a_update(hash, c.as_bytes());
+    }
+    hash = fnv1a_update(hash, b"\0");
+    if let Some(b) = diff_base {
+        hash = fnv1a_update(hash, b.as_bytes());
+    }
+    hash = fnv1a_update(hash, b"\0");
+    hash = fnv1a_update(hash, status_raw.as_bytes());
+
+    // Mix dirty working-tree file metadata (len + mtime) into the fingerprint
+    // so editing an already-modified file invalidates the diff-coverage cache.
+    let (dirty_statuses, _) = parse_porcelain_status_z(&status_raw);
+    let mut dirty_paths: Vec<&String> = dirty_statuses.keys().collect();
+    dirty_paths.sort();
+    let cacheable = !status_truncated && dirty_paths.len() <= 256;
+    if cacheable {
+        for rel in dirty_paths {
+            if let Ok(meta) = repo.join(rel).metadata() {
+                let mtime = meta
+                    .modified()
+                    .map(|t| {
+                        t.duration_since(std::time::UNIX_EPOCH)
+                            .unwrap_or_default()
+                            .as_nanos() as u64
+                    })
+                    .unwrap_or(0);
+                hash = fnv1a_update(hash, rel.as_bytes());
+                hash = fnv1a_update(hash, &meta.len().to_le_bytes());
+                hash = fnv1a_update(hash, &mtime.to_le_bytes());
+            }
+        }
+    }
+
+    Some(GitDiffContext {
+        head_oid,
+        compare_oid,
+        status_raw,
+        status_truncated,
+        fingerprint: hash,
+        cacheable,
+    })
+}
+
+fn compute_diff_coverage_cached(
+    repo: &Path,
+    limits: &ScanLimits,
+    diff_base: Option<&str>,
+    artifact_fingerprint: &[(String, u64, u64, u64)],
+    hit_maps: &FileHitMaps,
+) -> Option<DiffCoverageReport> {
+    if limits.deadline.is_some_and(|d| d.expired()) {
+        return None;
+    }
+    let ctx = collect_git_diff_context(repo, diff_base)?;
+    let key = DiffCacheKey {
+        repo: repo.to_path_buf(),
+        limits_tag: limits_tag(limits),
+        base_ref: diff_base.map(ToString::to_string),
+    };
+    let cache = DIFF_COVERAGE_CACHE.get_or_init(|| std::sync::Mutex::new(Default::default()));
+    if ctx.cacheable {
+        let guard = cache
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some((entry, _)) = guard.get(&key) {
+            if entry.git_fingerprint == ctx.fingerprint
+                && entry.artifact_fingerprint == artifact_fingerprint
+            {
+                return entry.diff_coverage.clone();
+            }
+        }
+    }
+
+    let computed = compute_diff_coverage(repo, limits, diff_base, &ctx, hit_maps);
+
+    if ctx.cacheable && !limits.deadline.is_some_and(|d| d.expired()) {
+        let mut guard = cache
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let tick = DIFF_CACHE_TICK.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        guard.insert(
+            key,
+            (
+                DiffCoverageCacheEntry {
+                    artifact_fingerprint: artifact_fingerprint.to_vec(),
+                    git_fingerprint: ctx.fingerprint,
+                    diff_coverage: computed.clone(),
+                },
+                tick,
+            ),
+        );
+        while guard.len() > CACHE_MAX_REPOS * 3 {
+            let oldest = guard
+                .iter()
+                .min_by_key(|(_, (_, t))| *t)
+                .map(|(k, _)| k.clone());
+            match oldest {
+                Some(k) => {
+                    guard.remove(&k);
+                }
+                None => break,
+            }
+        }
+    }
+
+    computed
+}
+
+fn count_file_lines_capped(repo: &Path, rel: &str, max_bytes: u64) -> Option<usize> {
+    let joined = sandbox_join_canonical(repo, rel).ok()?;
+    let bytes = read_capped(&joined, max_bytes).ok()?;
+    if bytes.is_empty() {
+        return Some(0);
+    }
+    let newlines = bytes.iter().filter(|&&b| b == b'\n').count();
+    let count = if bytes.last() == Some(&b'\n') {
+        newlines
+    } else {
+        newlines + 1
+    };
+    Some(count.min(MAX_LINE_NO))
+}
+
+fn compute_diff_coverage(
+    repo: &Path,
+    limits: &ScanLimits,
+    diff_base: Option<&str>,
+    ctx: &GitDiffContext,
+    hit_maps: &FileHitMaps,
+) -> Option<DiffCoverageReport> {
+    let mut truncated = ctx.status_truncated;
+    let (wt_statuses, untracked_paths) = parse_porcelain_status_z(&ctx.status_raw);
+    let mut status_by_path: HashMap<String, String> = HashMap::new();
+    let mut changed_lines_by_file: BTreeMap<String, BTreeSet<usize>> = BTreeMap::new();
+
+    if let Some(ref compare_oid) = ctx.compare_oid {
+        if let Ok((name_status_raw, inc)) = git_text_capped(
+            repo,
+            &[
+                "-c",
+                "core.quotepath=false",
+                "diff",
+                "--name-status",
+                "-z",
+                "-M",
+                compare_oid.as_str(),
+                "--",
+            ],
+            DEFAULT_MAX_ARTIFACT_BYTES as usize,
+        ) {
+            if inc.is_some() {
+                truncated = true;
+            }
+            for (path, st) in parse_name_status_z(&name_status_raw) {
+                status_by_path.insert(path, st);
+            }
+        }
+
+        if !limits.deadline.is_some_and(|d| d.expired()) {
+            if let Ok((diff_raw, inc)) = git_text_capped(
+                repo,
+                &[
+                    "-c",
+                    "core.quotepath=false",
+                    "diff",
+                    "--unified=0",
+                    "--no-color",
+                    "--no-ext-diff",
+                    "-M",
+                    compare_oid.as_str(),
+                    "--",
+                ],
+                DEFAULT_MAX_ARTIFACT_BYTES as usize,
+            ) {
+                if inc.is_some() {
+                    truncated = true;
+                }
+                let (parsed, diff_trunc) =
+                    parse_unified_zero_diff(&diff_raw, limits.max_files, limits.max_total_entries);
+                if diff_trunc {
+                    truncated = true;
+                }
+                changed_lines_by_file = parsed;
+            }
+        } else {
+            truncated = true;
+        }
+    } else if ctx.head_oid.is_none() {
+        // Unborn HEAD (no commits yet): treat staged/working files as added.
+        for (path, st) in &wt_statuses {
+            status_by_path.insert(path.clone(), st.clone());
+        }
+    }
+
+    // Overlay working-tree untracked files (and any unborn-HEAD staged additions).
+    let mut source_reads = 0usize;
+    let mut total_line_budget: usize = changed_lines_by_file.values().map(BTreeSet::len).sum();
+    let extra_added: Vec<String> = if ctx.head_oid.is_none() {
+        wt_statuses
+            .iter()
+            .filter(|(_, st)| st.as_str() != "D")
+            .map(|(p, _)| p.clone())
+            .collect()
+    } else {
+        untracked_paths
+    };
+
+    for rel in extra_added {
+        if limits.deadline.is_some_and(|d| d.expired()) {
+            truncated = true;
+            break;
+        }
+        status_by_path
+            .entry(rel.clone())
+            .or_insert_with(|| "?".to_string());
+        if changed_lines_by_file.contains_key(&rel) {
+            continue;
+        }
+        if changed_lines_by_file.len() >= limits.max_files {
+            truncated = true;
+            continue;
+        }
+        let lang = LanguageDetector::detect_from_path(&rel);
+        if !lang.is_programming() || LanguageDetector::is_ignored_source_path(&rel) {
+            continue;
+        }
+        if source_reads >= limits.max_source_reads {
+            truncated = true;
+            changed_lines_by_file.entry(rel).or_default();
+            continue;
+        }
+        source_reads += 1;
+        let line_count =
+            count_file_lines_capped(repo, &rel, limits.max_artifact_bytes).unwrap_or(0);
+        let entry = changed_lines_by_file.entry(rel).or_default();
+        let capped_count = line_count.min(MAX_DETAIL_LINES);
+        if capped_count < line_count {
+            truncated = true;
+        }
+        for line_no in 1..=capped_count {
+            if total_line_budget >= limits.max_total_entries {
+                truncated = true;
+                break;
+            }
+            if entry.insert(line_no) {
+                total_line_budget += 1;
+            }
+        }
+    }
+
+    // Ensure non-deleted files reported by name-status (e.g. pure renames or
+    // empty new files) are also represented up to limits.max_files.
+    for (rel, st) in &status_by_path {
+        if st == "D" || changed_lines_by_file.contains_key(rel) {
+            continue;
+        }
+        if changed_lines_by_file.len() >= limits.max_files {
+            truncated = true;
+            break;
+        }
+        let lang = LanguageDetector::detect_from_path(rel);
+        if lang.is_programming() && !LanguageDetector::is_ignored_source_path(rel) {
+            changed_lines_by_file.entry(rel.clone()).or_default();
+        }
+    }
+
+    let mut files: Vec<DiffFileCoverage> = Vec::new();
+    let mut uninstrumented_files: Vec<String> = Vec::new();
+    let mut total_changed_lines = 0usize;
+    let mut total_found = 0usize;
+    let mut total_hit = 0usize;
+
+    for (path, changed_set) in changed_lines_by_file {
+        let status = status_by_path
+            .get(&path)
+            .cloned()
+            .or_else(|| wt_statuses.get(&path).cloned())
+            .unwrap_or_else(|| "M".to_string());
+        if status == "D" {
+            continue;
+        }
+        let lang = LanguageDetector::detect_from_path(&path);
+        let file_hits = hit_maps
+            .get(&path)
+            .cloned()
+            .or_else(|| lookup_folded(hit_maps, &path));
+        let instrumented = file_hits.as_ref().is_some_and(|m| !m.is_empty());
+
+        let changed_sorted: Vec<usize> = changed_set.into_iter().collect();
+        let changed_lines_total = changed_sorted.len();
+        total_changed_lines = total_changed_lines.saturating_add(changed_lines_total);
+
+        let mut changed_lines: Vec<CoveredLine> = Vec::new();
+        let mut uncovered_lines: Vec<usize> = Vec::new();
+        let mut changed_lines_found = 0usize;
+        let mut changed_lines_hit = 0usize;
+
+        if let Some(ref map) = file_hits {
+            for &line_no in &changed_sorted {
+                if let Some(&hits) = map.get(&line_no) {
+                    changed_lines_found += 1;
+                    if hits > 0 {
+                        changed_lines_hit += 1;
+                    } else {
+                        uncovered_lines.push(line_no);
+                    }
+                    if changed_lines.len() < MAX_DETAIL_LINES {
+                        changed_lines.push(CoveredLine { line_no, hits });
+                    }
+                }
+            }
+        }
+
+        if !instrumented
+            && lang.is_programming()
+            && !LanguageDetector::is_ignored_source_path(&path)
+        {
+            uninstrumented_files.push(path.clone());
+        }
+
+        let file_totals = CoverageTotals::from_counts(changed_lines_found, changed_lines_hit);
+        total_found = total_found.saturating_add(changed_lines_found);
+        total_hit = total_hit.saturating_add(changed_lines_hit);
+
+        files.push(DiffFileCoverage {
+            path,
+            language: lang.name.to_string(),
+            color_hex: lang.color_hex.to_string(),
+            status,
+            instrumented,
+            changed_lines_total,
+            changed_lines_found,
+            changed_lines_hit,
+            percentage: file_totals.percentage,
+            changed_lines,
+            changed_ranges: build_contiguous_ranges(&changed_sorted),
+            uncovered_blocks: build_contiguous_ranges(&uncovered_lines),
+        });
+    }
+
+    // Sort by uncovered changed lines desc, then uninstrumented changed files,
+    // then total changed lines desc, then path asc.
+    files.sort_by(|a, b| {
+        let a_missed = a.changed_lines_found.saturating_sub(a.changed_lines_hit);
+        let b_missed = b.changed_lines_found.saturating_sub(b.changed_lines_hit);
+        b_missed
+            .cmp(&a_missed)
+            .then_with(|| a.instrumented.cmp(&b.instrumented))
+            .then_with(|| b.changed_lines_total.cmp(&a.changed_lines_total))
+            .then_with(|| a.path.cmp(&b.path))
+    });
+    uninstrumented_files.sort();
+
+    let mode = if diff_base.is_some() {
+        "branch".to_string()
+    } else {
+        "working_tree".to_string()
+    };
+
+    Some(DiffCoverageReport {
+        mode,
+        base_ref: diff_base.map(ToString::to_string),
+        base_oid: ctx.compare_oid.clone(),
+        totals: CoverageTotals::from_counts(total_found, total_hit),
+        total_changed_lines,
+        files,
+        uninstrumented_files,
+        truncated,
+    })
 }
 
 #[derive(Clone)]
@@ -12642,14 +13409,14 @@ mod mapping_tests {
         };
         let root = repo.path().to_str().unwrap();
         SCAN_PARSE_COUNT.with(|c| c.set(0));
-        let (first, _, _) = CoverageScanner::scan_with_limits_full(root, limits.clone()).unwrap();
+        let (first, _, _) = CoverageScanner::scan_with_limits_full(root, limits.clone(), None).unwrap();
         assert_eq!(first.stale_files.len(), 1);
         let parses_after_first = SCAN_PARSE_COUNT.with(|c| c.get());
         assert_eq!(parses_after_first, 1);
 
         // Because stale_entries exceeded CACHE_MAX_ENTRIES_PER_REPO, the entry
         // must not have been cached and a second scan must re-parse.
-        let _ = CoverageScanner::scan_with_limits_full(root, limits).unwrap();
+        let _ = CoverageScanner::scan_with_limits_full(root, limits, None).unwrap();
         assert_eq!(SCAN_PARSE_COUNT.with(|c| c.get()), 2);
     }
 
@@ -12926,5 +13693,236 @@ end_of_record
         .expect("legacy CoverageLanguageSplit");
         assert_eq!(lang.functions_found, 0);
         assert_eq!(lang.function_percentage, None);
+    }
+
+    fn run_git_cmd(repo: &Path, args: &[&str]) {
+        let status = std::process::Command::new("git")
+            .current_dir(repo)
+            .args(args)
+            .env("GIT_AUTHOR_NAME", "Test")
+            .env("GIT_AUTHOR_EMAIL", "test@example.com")
+            .env("GIT_COMMITTER_NAME", "Test")
+            .env("GIT_COMMITTER_EMAIL", "test@example.com")
+            .status()
+            .expect("git command should spawn");
+        assert!(status.success(), "git {:?} failed", args);
+    }
+
+    #[test]
+    fn diff_coverage_working_tree_tracks_changed_lines_and_uninstrumented_files() {
+        let repo = git_repo();
+        write(repo.path(), "Cargo.toml", "[package]\nname = \"demo\"\n");
+        write(
+            repo.path(),
+            "src/lib.rs",
+            "fn a() {}\nfn b() {}\nfn c() {}\nfn d() {}\n",
+        );
+        run_git_cmd(repo.path(), &["add", "."]);
+        run_git_cmd(repo.path(), &["commit", "-m", "initial"]);
+
+        // Modify lines 2 and 4, and add an untracked uninstrumented source file.
+        write(
+            repo.path(),
+            "src/lib.rs",
+            "fn a() {}\nfn b_mod() {}\nfn c() {}\nfn d_mod() {}\nfn e_added() {}\n",
+        );
+        write(
+            repo.path(),
+            "src/uninstrumented.rs",
+            "pub fn helper() -> i32 {\n    42\n}\n",
+        );
+        // Write LCOV after edits so the artifact is fresh.
+        write(
+            repo.path(),
+            "lcov.info",
+            "SF:src/lib.rs\nDA:1,1\nDA:2,3\nDA:3,1\nDA:4,0\nDA:5,0\nend_of_record\n",
+        );
+
+        let report = CoverageScanner::scan(repo.path().to_str().unwrap()).unwrap();
+        // Overall totals remain strictly repository-wide (3 hit / 5 found = 60.0%).
+        assert_eq!(report.overall.lines_found, 5);
+        assert_eq!(report.overall.lines_hit, 3);
+        assert_eq!(report.overall.percentage, 60.0);
+
+        let diff = report
+            .diff_coverage
+            .as_ref()
+            .expect("diff_coverage should be populated");
+        assert_eq!(diff.mode, "working_tree");
+        assert_eq!(diff.base_ref, None);
+        assert!(diff.base_oid.is_some());
+        assert!(!diff.truncated);
+        // Changed lines in src/lib.rs: 2 (hit=3), 4 (hit=0), 5 (hit=0) => 1/3 = 33.3%.
+        assert_eq!(diff.totals.lines_found, 3);
+        assert_eq!(diff.totals.lines_hit, 1);
+        assert_eq!(diff.totals.percentage, 33.3);
+        assert_eq!(
+            diff.uninstrumented_files,
+            vec!["src/uninstrumented.rs".to_string()]
+        );
+
+        let lib_diff = diff
+            .files
+            .iter()
+            .find(|f| f.path == "src/lib.rs")
+            .expect("src/lib.rs in diff files");
+        assert_eq!(lib_diff.status, "M");
+        assert!(lib_diff.instrumented);
+        assert_eq!(lib_diff.changed_lines_found, 3);
+        assert_eq!(lib_diff.changed_lines_hit, 1);
+        assert_eq!(
+            lib_diff.changed_ranges,
+            vec![
+                DiffLineRange { start: 2, end: 2 },
+                DiffLineRange { start: 4, end: 5 },
+            ]
+        );
+        assert_eq!(
+            lib_diff.uncovered_blocks,
+            vec![DiffLineRange { start: 4, end: 5 }]
+        );
+        assert_eq!(
+            lib_diff.changed_lines,
+            vec![
+                CoveredLine {
+                    line_no: 2,
+                    hits: 3
+                },
+                CoveredLine {
+                    line_no: 4,
+                    hits: 0
+                },
+                CoveredLine {
+                    line_no: 5,
+                    hits: 0
+                },
+            ]
+        );
+
+        let new_diff = diff
+            .files
+            .iter()
+            .find(|f| f.path == "src/uninstrumented.rs")
+            .expect("untracked source file in diff files");
+        assert_eq!(new_diff.status, "?");
+        assert!(!new_diff.instrumented);
+        assert_eq!(new_diff.changed_lines_total, 3);
+        assert_eq!(
+            new_diff.changed_ranges,
+            vec![DiffLineRange { start: 1, end: 3 }]
+        );
+    }
+
+    #[test]
+    fn diff_coverage_branch_comparison_includes_committed_feature_lines() {
+        let repo = git_repo();
+        run_git_cmd(repo.path(), &["checkout", "-b", "main"]);
+        write(repo.path(), "Cargo.toml", "[package]\nname = \"demo\"\n");
+        write(repo.path(), "src/lib.rs", "fn base() {}\n");
+        run_git_cmd(repo.path(), &["add", "."]);
+        run_git_cmd(repo.path(), &["commit", "-m", "main base"]);
+
+        run_git_cmd(repo.path(), &["checkout", "-b", "feature/branch-cov"]);
+        write(
+            repo.path(),
+            "src/lib.rs",
+            "fn base() {}\nfn feat_a() {}\nfn feat_b() {}\n",
+        );
+        write(repo.path(), "src/new_feat.rs", "pub fn run() {}\n");
+        run_git_cmd(repo.path(), &["add", "."]);
+        run_git_cmd(repo.path(), &["commit", "-m", "feature commit"]);
+
+        write(
+            repo.path(),
+            "lcov.info",
+            "SF:src/lib.rs\nDA:1,1\nDA:2,5\nDA:3,0\nend_of_record\n",
+        );
+
+        let path = repo.path().to_str().unwrap();
+        // Working tree is clean (except untracked lcov.info which is not a programming language).
+        let wt_report = CoverageScanner::scan_with_base(path, None).unwrap();
+        let wt_diff = wt_report.diff_coverage.as_ref().unwrap();
+        assert_eq!(wt_diff.mode, "working_tree");
+        assert!(wt_diff.files.is_empty());
+
+        // Branch comparison against main includes the committed feature changes.
+        let branch_report = CoverageScanner::scan_with_base(path, Some("main")).unwrap();
+        let branch_diff = branch_report.diff_coverage.as_ref().unwrap();
+        assert_eq!(branch_diff.mode, "branch");
+        assert_eq!(branch_diff.base_ref.as_deref(), Some("main"));
+        assert!(branch_diff.base_oid.is_some());
+        assert_eq!(branch_diff.totals.lines_found, 2);
+        assert_eq!(branch_diff.totals.lines_hit, 1);
+        assert_eq!(branch_diff.totals.percentage, 50.0);
+        assert_eq!(
+            branch_diff.uninstrumented_files,
+            vec!["src/new_feat.rs".to_string()]
+        );
+    }
+
+    #[test]
+    fn diff_coverage_invalidates_cache_on_git_status_and_head_changes() {
+        let repo = git_repo();
+        write(repo.path(), "Cargo.toml", "[package]\nname = \"demo\"\n");
+        write(repo.path(), "src/lib.rs", "fn a() {}\n");
+        run_git_cmd(repo.path(), &["add", "."]);
+        run_git_cmd(repo.path(), &["commit", "-m", "init"]);
+
+        let path = repo.path().to_str().unwrap();
+        let first = CoverageScanner::scan(path).unwrap();
+        assert!(first.diff_coverage.as_ref().unwrap().files.is_empty());
+
+        // Edit working tree and write coverage.
+        write(repo.path(), "src/lib.rs", "fn a() {}\nfn b() {}\n");
+        write(
+            repo.path(),
+            "lcov.info",
+            "SF:src/lib.rs\nDA:1,1\nDA:2,0\nend_of_record\n",
+        );
+        let second = CoverageScanner::scan(path).unwrap();
+        assert_eq!(second.diff_coverage.as_ref().unwrap().totals.lines_found, 1);
+        assert_eq!(second.diff_coverage.as_ref().unwrap().totals.lines_hit, 0);
+
+        // Commit the edit: HEAD changes and working tree becomes clean again.
+        run_git_cmd(repo.path(), &["add", "src/lib.rs"]);
+        run_git_cmd(repo.path(), &["commit", "-m", "add b"]);
+        let third = CoverageScanner::scan(path).unwrap();
+        assert!(third.diff_coverage.as_ref().unwrap().files.is_empty());
+    }
+
+    #[test]
+    fn legacy_coverage_report_without_diff_coverage_deserializes_cleanly() {
+        let json = r#"{
+            "families": [],
+            "languages": [],
+            "artifacts": [],
+            "files": [],
+            "overall": { "lines_found": 10, "lines_hit": 8, "percentage": 80.0 },
+            "truncated": false
+        }"#;
+        let report: CoverageReport =
+            serde_json::from_str(json).expect("legacy CoverageReport should deserialize");
+        assert!(report.diff_coverage.is_none());
+        assert_eq!(report.overall.percentage, 80.0);
+    }
+
+    #[test]
+    fn parse_unified_zero_diff_respects_file_and_line_caps() {
+        let sample = "\
+diff --git a/a.rs b/a.rs
++++ b/a.rs
+@@ -0,0 +1,5 @@
+diff --git a/b.rs b/b.rs
++++ b/b.rs
+@@ -0,0 +1,5 @@
+";
+        let (files_capped, trunc_files) = parse_unified_zero_diff(sample, 1, 100);
+        assert!(trunc_files);
+        assert_eq!(files_capped.len(), 1);
+
+        let (lines_capped, trunc_lines) = parse_unified_zero_diff(sample, 10, 3);
+        assert!(trunc_lines);
+        let total: usize = lines_capped.values().map(BTreeSet::len).sum();
+        assert_eq!(total, 3);
     }
 }

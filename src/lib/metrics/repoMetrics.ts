@@ -146,6 +146,21 @@ export const coverageMetric: Metric<CoverageReport> = createMetric<CoverageRepor
   ...failureWiring("coverage"),
 });
 
+/**
+ * Scans coverage with an explicit Git diff baseline (e.g. `"main"` or a
+ * commit SHA for branch/PR comparison). Working-tree scans use `coverageMetric`
+ * directly so every panel shares one cached measurement.
+ */
+export function scanCoverageForBase(
+  repoPath: string,
+  diffBase: string | null,
+): Promise<CoverageReport> {
+  return invoke<CoverageReport>(
+    "cmd_scan_coverage",
+    diffBase ? { repoPath, diffBase } : { repoPath },
+  );
+}
+
 /** Disk usage, the most expensive scan in the app. */
 export const storageMetric: Metric<StorageReport> = createMetric<StorageReport>({
   name: "storage",
