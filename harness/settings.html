@@ -552,9 +552,17 @@
           check("selecting Privacy & Permissions shows its panel and all four cards", !panel("permissions").hidden
             && ["permissions-environment", "permissions-macos", "permissions-repo-trust", "permissions-privacy-label"].every((id) => Boolean(row(id))));
 
+          const scopeBtn = (label, scope = document) =>
+            [...scope.querySelectorAll('[aria-label="Settings scope"] button')].find(
+              (b) => b.textContent.trim() === label,
+            );
           tab("agents").click();
           await wait(60);
           check("selecting Agents shows its panel and hides Appearance", !panel("agents").hidden && panel("appearance").hidden);
+          check("Essential mode hides host-load rows by default", !shownRow("host-load") && !shownRow("host-load-swap"));
+          scopeBtn("All")?.click();
+          await wait(60);
+          check("switching to All reveals host-load rows", shownRow("host-load") && shownRow("host-load-swap"));
           const agents = panel("agents");
           check("Agents carries a Manvi policy card", heading(agents, "Manvi policy"));
           check("Agents carries a Manvi system steward card", heading(agents, "Manvi system steward"));
@@ -851,6 +859,7 @@
           check("the narrow frame boots the settings page", await until(() => frame.contentDocument?.title === "gp-settings ready", 15000));
           const inner = frame.contentDocument;
           inner.getElementById("settings-tab-agents").click();
+          [...inner.querySelectorAll('[aria-label="Settings scope"] button')].find((b) => b.textContent.trim() === "All")?.click();
           await until(() => inner.querySelector('[data-testid="host-load-input-disk"]'), 8000);
           await wait(300);
           const hostSection = inner.querySelector('[data-testid="host-load-settings"]').closest("section");
@@ -991,6 +1000,9 @@
           await typeSearch("");
           check("clearing the search brings the bar back", pills().length >= 5);
           tab("updates").click();
+          await wait(60);
+          check("System & Updates shows its 3 group pills including re-homed support cards", pills().length === 3);
+          tab("analysis").click();
           await wait(60);
           check("a page that is one group has no bar", !pillBar());
           tab("terminal").click();
