@@ -14,6 +14,7 @@
 //! will not come back is worse than one that comes back slowly.
 
 use std::collections::{HashMap, VecDeque};
+#[cfg(target_os = "macos")]
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
@@ -63,6 +64,52 @@ impl Breaker {
 
 static BREAKERS: Mutex<Option<HashMap<String, Breaker>>> = Mutex::new(None);
 
+/// Number of crashes currently recorded in the active [`Breaker`] window for `label`.
+pub fn recent_crash_count(label: &str) -> usize {
+    let breakers = BREAKERS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    breakers
+        .as_ref()
+        .and_then(|map| map.get(label))
+        .map_or(0, |breaker| breaker.recent.len())
+}
+
+/// Connects WebKitGTK's `web-process-terminated` signal on a Linux window via
+/// `window.with_webview` and forwards crashes to [`on_terminated`].
+#[cfg(target_os = "linux")]
+pub fn attach_linux_termination_handler<R: Runtime>(window: &tauri::WebviewWindow<R>) {
+    use webkit2gtk::WebViewExt as _;
+
+    let app = window.app_handle().clone();
+    let label = window.label().to_string();
+    if let Err(err) = window.with_webview(move |platform_webview| {
+        let wk_webview = platform_webview.inner();
+        let app_for_signal = app.clone();
+        let label_for_signal = label.clone();
+        wk_webview.connect_web_process_terminated(move |_wk, reason| {
+            log::error!(
+                target: "desktop",
+                "WebKitGTK web-process-terminated for '{label_for_signal}': {reason:?}"
+            );
+            if let Some(window) = app_for_signal.get_webview_window(&label_for_signal) {
+                on_terminated(window.as_ref());
+            } else {
+                log::warn!(
+                    target: "desktop",
+                    "WebKitGTK web-process-terminated for '{label_for_signal}', but Tauri webview handle was no longer registered"
+                );
+            }
+        });
+    }) {
+        log::debug!(
+            target: "desktop",
+            "Could not attach WebKitGTK web-process-terminated handler for '{}': {err}",
+            window.label()
+        );
+    }
+}
+
 /// Whether a web content termination for `label` is an intentional hibernation
 /// teardown rather than an unexpected crash.
 pub fn should_suppress_termination(label: &str, state: Option<&super::DesktopState>) -> bool {
@@ -92,9 +139,12 @@ pub fn on_terminated<R: Runtime>(webview: &Webview<R>) {
             .record(Instant::now())
     };
     // The evidence is taken before anything else can change it: the moment,
-    // and the footprints the sampler had read up to it.
+    // and (on macOS) the footprints the sampler had read up to it.
+    #[cfg(target_os = "macos")]
     let at = Instant::now();
+    #[cfg(target_os = "macos")]
     let at_ms = wall_ms();
+    #[cfg(target_os = "macos")]
     let ring = crate::sysload::webcontent::snapshot();
     log::error!(
         target: "desktop",
@@ -113,16 +163,23 @@ pub fn on_terminated<R: Runtime>(webview: &Webview<R>) {
         // Off this callback: listing the sessions asks the terminal host.
         let crashed = label.clone();
         let for_window = webview.clone();
+        #[cfg(target_os = "macos")]
         let ring = ring.clone();
         if let Err(error) = crate::supervisor::spawn_once(
             "webview-crash-record",
             "webview crash record",
             move || {
                 crate::terminal::record_webview_terminated(&sessions, &crashed, count);
+                #[cfg(target_os = "macos")]
                 let context = context_json(
                     &window_state(&for_window),
                     crate::terminal::session_attachment_counts(&sessions),
                     &ring.dump(at, None),
+                );
+                #[cfg(not(target_os = "macos"))]
+                let context = context_json_without_ring(
+                    &window_state(&for_window),
+                    crate::terminal::session_attachment_counts(&sessions),
                 );
                 crate::terminal::record_webview_evidence(
                     &sessions,
@@ -135,6 +192,7 @@ pub fn on_terminated<R: Runtime>(webview: &Webview<R>) {
             log::warn!(target: "desktop", "the crash was not recorded in the session lifecycle log: {error}");
         }
     }
+    #[cfg(target_os = "macos")]
     start_attribution(label.clone(), at, at_ms, ring, sessions);
     if label == "main" {
         super::exit::disarm(webview.app_handle(), "the main window's page crashed");
@@ -170,11 +228,14 @@ pub fn on_terminated<R: Runtime>(webview: &Webview<R>) {
 
 /// How far before the termination a Jetsam report may be dated and still be
 /// counted as written for it.
+#[cfg(target_os = "macos")]
 const JETSAM_SLACK_MS: u64 = 15_000;
 
 /// One attribution at a time: a crash storm queues no `log show` processes.
+#[cfg(target_os = "macos")]
 static ATTRIBUTING: AtomicBool = AtomicBool::new(false);
 
+#[cfg(target_os = "macos")]
 fn wall_ms() -> u64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -200,6 +261,7 @@ fn window_state<R: Runtime>(webview: &Webview<R>) -> WindowState {
 
 /// The context record: the window, the sessions' views, and the footprint
 /// samples. Occlusion is not something Tauri exposes, and the record says so.
+#[cfg(any(target_os = "macos", test))]
 fn context_json(
     window: &WindowState,
     sessions: Option<(usize, usize)>,
@@ -220,8 +282,32 @@ fn context_json(
     })
 }
 
+#[cfg(not(target_os = "macos"))]
+fn context_json_without_ring(
+    window: &WindowState,
+    sessions: Option<(usize, usize)>,
+) -> serde_json::Value {
+    serde_json::json!({
+        "window": {
+            "visible": window.visible,
+            "minimized": window.minimized,
+            "focused": window.focused,
+            "occluded": "not exposed by Tauri",
+        },
+        "sessions": match sessions {
+            Some((attached, detached)) => serde_json::json!({ "attached": attached, "detached": detached }),
+            None => serde_json::json!("unavailable: the terminal host could not be asked"),
+        },
+        "webcontent_samples": {
+            "note": "web content footprint sampling is macOS-only",
+            "lines": [],
+        },
+    })
+}
+
 /// The attribution record: what the unified log and the diagnostics directory
 /// said, and the footprint samples narrowed to the pid the log named.
+#[cfg(any(target_os = "macos", test))]
 fn evidence_json(
     attribution: &crate::terminal::incident::WebAttribution,
     jetsam: &crate::terminal::incident::JetsamProbe,
@@ -236,6 +322,7 @@ fn evidence_json(
 }
 
 /// The one app-log line for a termination's evidence.
+#[cfg(any(target_os = "macos", test))]
 fn evidence_line(
     label: &str,
     attribution: &crate::terminal::incident::WebAttribution,
@@ -276,8 +363,10 @@ fn evidence_line(
 }
 
 /// Clears [`ATTRIBUTING`] however the attribution thread ends.
+#[cfg(target_os = "macos")]
 struct Attributing;
 
+#[cfg(target_os = "macos")]
 impl Drop for Attributing {
     fn drop(&mut self) {
         ATTRIBUTING.store(false, Ordering::Release);
@@ -287,6 +376,7 @@ impl Drop for Attributing {
 /// Asks the unified log and the diagnostics directory what killed the content
 /// process, on a supervised thread: `log show` takes seconds and must never
 /// hold the page's reload or the main thread.
+#[cfg(target_os = "macos")]
 fn start_attribution(
     label: String,
     at: Instant,
@@ -343,6 +433,7 @@ fn start_attribution(
 
 /// An attribution that never ran is recorded as unavailable, with why, in the
 /// app log and the lifecycle log: never silence, which would read as "no cause".
+#[cfg(target_os = "macos")]
 fn record_unavailable(
     label: &str,
     sessions: Option<&crate::terminal::TerminalSessions>,
@@ -362,6 +453,7 @@ fn record_unavailable(
     }
 }
 
+#[cfg(any(target_os = "macos", test))]
 fn unavailable_json(reason: &str) -> serde_json::Value {
     serde_json::json!({
         "attribution": {

@@ -50,6 +50,20 @@ describe("e2e-driver-smoke", () => {
     expect(linux.XDG_CACHE_HOME).toBe(path.join("/tmp/e2e-p", "cache"));
     expect(linux.GIT_CONFIG_NOSYSTEM).toBe("1");
     expect(linux.WEBKIT_DISABLE_DMABUF_RENDERER).toBe("1");
+    expect(linux.LIBGL_ALWAYS_SOFTWARE).toBe("1");
+
+    const linuxNoDefaults = buildIsolatedEnv(
+      "/tmp/e2e-p",
+      { PATH: "/usr/bin" },
+      "linux",
+      { webkitEnvDefaults: false },
+    );
+    expect("WEBKIT_DISABLE_DMABUF_RENDERER" in linuxNoDefaults).toBe(false);
+    expect("LIBGL_ALWAYS_SOFTWARE" in linuxNoDefaults).toBe(false);
+
+    const parsedSafeMode = parseArgs(["--safe-mode", "--no-webkit-env-defaults"]);
+    expect(parsedSafeMode.safeMode).toBe(true);
+    expect(parsedSafeMode.noWebkitEnvDefaults).toBe(true);
 
     const win = buildIsolatedEnv("C:\\temp\\e2e-p", { PATH: "C:\\Windows", WEBVIEW2_USER_DATA_FOLDER: "C:\\runner\\wv2" }, "win32");
     expect(win.USERPROFILE).toBe(path.join("C:\\temp\\e2e-p", "home"));

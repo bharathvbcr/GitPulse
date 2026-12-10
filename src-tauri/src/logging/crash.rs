@@ -933,10 +933,10 @@ fn record_panic_for(
     record_in(&armed.dir, &marker, true)
 }
 
-/// The macOS web-content handler's call: the window's renderer died and the app
-/// lived. Not a panic, so it never replaces one. Gated like its only caller,
-/// `desktop::webcrash`, which exists on macOS alone.
-#[cfg(target_os = "macos")]
+/// The web-content termination handler's call: the window's renderer died and
+/// the app lived. Not a panic, so it never replaces one. Gated like its only
+/// caller, `desktop::webcrash`, which exists on macOS and Linux.
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 pub(crate) fn record_web_content(label: &str) {
     let Some(armed) = armed() else { return };
     let mut marker = CrashMarker::for_this_build(

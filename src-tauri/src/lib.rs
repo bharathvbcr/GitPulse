@@ -332,7 +332,10 @@ pub fn run() {
     let builder = builder.plugin(tauri_plugin_single_instance::init(|app, argv, cwd| {
         desktop::handle_second_instance(app, &argv, &cwd);
     }));
-    // Replaces Tauri's silent, unbounded reload of a crashed page.
+    // Replaces Tauri's silent, unbounded reload of a crashed page. On Linux,
+    // WebKitGTK's `web-process-terminated` signal is attached via
+    // `window.with_webview` in `desktop::hibernate::build_main_window_with_visibility`
+    // and forwarded to `desktop::webcrash::on_terminated`.
     #[cfg(target_os = "macos")]
     let builder = builder.on_web_content_process_terminate(desktop::webcrash::on_terminated);
     builder

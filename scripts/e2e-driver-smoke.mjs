@@ -49,6 +49,8 @@ const PNG_MAGIC = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
  *   port: number | null,
  *   timeoutSeconds: number,
  *   keepTemp: boolean,
+ *   safeMode: boolean,
+ *   noWebkitEnvDefaults: boolean,
  *   help: boolean,
  * }} SmokeOptions
  */
@@ -102,9 +104,15 @@ export function webviewOptionsFor(profileRoot, platform = process.platform) {
  * @param {string} profileRoot
  * @param {Record<string, string | undefined>} baseEnv
  * @param {NodeJS.Platform} [platform]
+ * @param {{ webkitEnvDefaults?: boolean }} [options]
  * @returns {Record<string, string | undefined>}
  */
-export function buildIsolatedEnv(profileRoot, baseEnv, platform = process.platform) {
+export function buildIsolatedEnv(
+  profileRoot,
+  baseEnv,
+  platform = process.platform,
+  options = { webkitEnvDefaults: true },
+) {
   const home = path.join(profileRoot, "home");
   const config = path.join(profileRoot, "config");
   const data = path.join(profileRoot, "data");
@@ -138,8 +146,10 @@ export function buildIsolatedEnv(profileRoot, baseEnv, platform = process.platfo
     env.XDG_CONFIG_HOME = config;
     env.XDG_DATA_HOME = data;
     env.XDG_CACHE_HOME = cache;
-    env.WEBKIT_DISABLE_DMABUF_RENDERER ??= "1";
-    env.LIBGL_ALWAYS_SOFTWARE ??= "1";
+    if (options?.webkitEnvDefaults !== false) {
+      env.WEBKIT_DISABLE_DMABUF_RENDERER ??= "1";
+      env.LIBGL_ALWAYS_SOFTWARE ??= "1";
+    }
   }
   return env;
 }
@@ -357,6 +367,8 @@ export function parseArgs(argv, platform = process.platform, env = process.env) 
     port: null,
     timeoutSeconds: 180,
     keepTemp: false,
+    safeMode: false,
+    noWebkitEnvDefaults: false,
     help: wantsHelp(argv),
   };
   if (opts.help) return opts;
@@ -364,6 +376,14 @@ export function parseArgs(argv, platform = process.platform, env = process.env) 
     const arg = argv[i];
     if (arg === "--keep-temp") {
       opts.keepTemp = true;
+      continue;
+    }
+    if (arg === "--safe-mode") {
+      opts.safeMode = true;
+      continue;
+    }
+    if (arg === "--no-webkit-env-defaults") {
+      opts.noWebkitEnvDefaults = true;
       continue;
     }
     const next = () => {
@@ -404,6 +424,8 @@ export function usage() {
       { flag: "--port <n>", description: "Loopback port for tauri-driver (default: ephemeral free port)" },
       { flag: "--timeout <sec>", description: "Overall smoke timeout in seconds, 30..900 (default: 180)" },
       { flag: "--keep-temp", description: "Preserve the isolated profile and fixture repos after exit" },
+      { flag: "--safe-mode", description: "Launch the Waylode binary with --safe-mode" },
+      { flag: "--no-webkit-env-defaults", description: "Do not inject Linux WEBKIT_DISABLE_DMABUF_RENDERER / LIBGL_ALWAYS_SOFTWARE defaults" },
       { flag: "--help, -h", description: "Show this message" },
     ],
     exits: "0 all E2E checks passed · 1 an E2E assertion failed · 2 missing prerequisite or unsupported OS",
@@ -731,7 +753,9 @@ async function runSmoke(opts) {
     mkdirSync(path.join(profileRoot, sub), { recursive: true });
   }
   writeFileSync(path.join(profileRoot, "gitconfig"), "[init]\n\tdefaultBranch = main\n");
-  const env = buildIsolatedEnv(profileRoot, process.env);
+  const env = buildIsolatedEnv(profileRoot, process.env, process.platform, {
+    webkitEnvDefaults: !opts.noWebkitEnvDefaults,
+  });
   for (const dir of [env.APPDATA, env.LOCALAPPDATA]) {
     if (process.platform === "win32" && dir) mkdirSync(dir, { recursive: true });
   }
@@ -844,8 +868,9 @@ async function runSmoke(opts) {
       () => [driverStderr, driverStdout].filter(Boolean).join("\n"),
     );
 
+    const launchPrefix = opts.safeMode ? ["--safe-mode"] : [];
     await step("cold-start", async () => {
-      await client.createSession(opts.binary, [repoAlpha], webviewOptionsFor(profileRoot));
+      await client.createSession(opts.binary, [...launchPrefix, repoAlpha], webviewOptionsFor(profileRoot));
       await client.waitForAppDocument();
       const boot = await client.executeAsyncScript(`
         const done = arguments[arguments.length - 1];
@@ -1107,7 +1132,7 @@ async function runSmoke(opts) {
       if (!listenerArmed?.ok) throw new Error(listenerArmed?.error ?? "Failed to subscribe to gitpulse-open-repo");
 
       // Spawn a second copy of the real gitpulse binary targeting repoBeta under the exact same isolated profile.
-      const second = spawnSync(opts.binary, [repoBeta], {
+      const second = spawnSync(opts.binary, [...launchPrefix, repoBeta], {
         env,
         encoding: "utf8",
         timeout: 15_000,
