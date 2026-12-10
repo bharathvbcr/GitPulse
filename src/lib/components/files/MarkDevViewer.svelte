@@ -113,7 +113,7 @@
   let rawContent = $derived(draftContent ?? sourceContent);
   let rendered = $state<RenderedMarkdown>(EMPTY_RENDER);
   let renderError = $state<string | null>(null);
-  let stats = $derived<DocumentStats>(calculateDocumentStats(rawContent));
+  let stats = $state<DocumentStats>(calculateDocumentStats(""));
   let outline = $derived(rendered.headings);
   let backlinks = $state<DocBacklink[]>([]);
   /**
@@ -137,6 +137,25 @@
   const RERENDER_DELAY_MS = 150;
   /** The file the page currently shows; deliberately not reactive. */
   let shownFile: string | null = null;
+  /** The file `stats` last measured; deliberately not reactive. */
+  let statsFile: string | null = null;
+
+  $effect(() => {
+    const content = rawContent;
+    const file = filePath;
+    if (statsFile !== file) {
+      stats = calculateDocumentStats(content);
+      statsFile = file;
+      return;
+    }
+    const timer = setTimeout(() => {
+      stats = calculateDocumentStats(content);
+      statsFile = file;
+    }, RERENDER_DELAY_MS);
+    return () => {
+      clearTimeout(timer);
+    };
+  });
 
   $effect(() => {
     const content = rawContent;

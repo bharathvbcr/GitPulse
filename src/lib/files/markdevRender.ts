@@ -63,6 +63,84 @@ export interface FrontmatterField {
  */
 export const MAX_RENDER_BYTES = 128 * 1024;
 
+export interface CappedMarkdown {
+  /** Prefix of the input within the UTF-8 byte budget. */
+  text: string;
+  /** UTF-8 bytes omitted past the budget; 0 when the whole string fit. */
+  omittedBytes: number;
+}
+
+/**
+ * Slices `markdown` to at most `maxBytes` UTF-8 bytes before crossing IPC,
+ * matching Rust's `markdown::cap`: cuts after the last `\n` in range so the
+ * final rendered line is whole, falling back to the exact character boundary
+ * when a single line exceeds the budget. Never splits a UTF-16 surrogate pair.
+ */
+export function capMarkdownForRender(
+  markdown: string,
+  maxBytes: number = MAX_RENDER_BYTES,
+): CappedMarkdown {
+  if (!markdown) return { text: "", omittedBytes: 0 };
+  const budget = Math.max(0, maxBytes);
+  // Every UTF-16 code unit encodes to at most 3 UTF-8 bytes (a surrogate pair
+  // is 2 code units → 4 bytes), so strings below budget/3 always fit without scanning.
+  if (markdown.length * 3 <= budget) {
+    return { text: markdown, omittedBytes: 0 };
+  }
+
+  let totalBytes = 0;
+  let cutIndex = 0;
+  let cutBytes = 0;
+  let lastNewlineEnd = 0;
+  let lastNewlineBytes = 0;
+
+  for (let i = 0; i < markdown.length; ) {
+    const code = markdown.charCodeAt(i);
+    let unitCount = 1;
+    let byteLen: number;
+
+    if (code <= 0x7f) {
+      byteLen = 1;
+    } else if (code <= 0x7ff) {
+      byteLen = 2;
+    } else if (code >= 0xd800 && code <= 0xdbff && i + 1 < markdown.length) {
+      const next = markdown.charCodeAt(i + 1);
+      if (next >= 0xdc00 && next <= 0xdfff) {
+        unitCount = 2;
+        byteLen = 4;
+      } else {
+        // Unpaired surrogate encodes as U+FFFD (3 UTF-8 bytes).
+        byteLen = 3;
+      }
+    } else {
+      byteLen = 3;
+    }
+
+    totalBytes += byteLen;
+    i += unitCount;
+
+    if (totalBytes <= budget) {
+      cutIndex = i;
+      cutBytes = totalBytes;
+      if (code === 0x0a) {
+        lastNewlineEnd = i;
+        lastNewlineBytes = totalBytes;
+      }
+    }
+  }
+
+  if (totalBytes <= budget) {
+    return { text: markdown, omittedBytes: 0 };
+  }
+
+  const sliceEnd = lastNewlineEnd > 0 ? lastNewlineEnd : cutIndex;
+  const sliceBytes = lastNewlineEnd > 0 ? lastNewlineBytes : cutBytes;
+  return {
+    text: markdown.slice(0, sliceEnd),
+    omittedBytes: totalBytes - sliceBytes,
+  };
+}
+
 /**
  * Renders markdown to sanitized HTML with MarkDev's renderer.
  *
@@ -74,11 +152,20 @@ export async function renderMarkDevMarkdown(
   location: MarkdownLocation | null = null,
 ): Promise<RenderedMarkdown> {
   if (!markdown) return EMPTY_RENDER;
-  return invoke<RenderedMarkdown>("cmd_markdown_render", {
-    text: markdown,
+  const capped = capMarkdownForRender(markdown);
+  if (!capped.text) {
+    return { ...EMPTY_RENDER, omittedBytes: capped.omittedBytes };
+  }
+  const result = await invoke<RenderedMarkdown>("cmd_markdown_render", {
+    text: capped.text,
     repoPath: location?.repoPath ?? null,
     filePath: location?.filePath ?? null,
   });
+  if (capped.omittedBytes === 0) return result;
+  return {
+    ...result,
+    omittedBytes: result.omittedBytes + capped.omittedBytes,
+  };
 }
 
 /** Calculates reading metrics and structural stats for a Markdown document. */
