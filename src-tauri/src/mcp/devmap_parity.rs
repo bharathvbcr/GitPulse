@@ -44,6 +44,49 @@ pub const TOOL_NAMES: &[&str] = &[
     "devmap_ask_evidence",
 ];
 
+/// Upstream `devmap_serve::mcp::TOOL_NAMES` entries that `waylode-mcp` omits
+/// from its 12-tool subset, paired with their `devmap` CLI fallback command
+/// and any `waylode_codeintel_*` alias already served on `waylode-mcp`.
+pub(super) const UNSERVED_UPSTREAM_TOOLS: &[(&str, &str, Option<&str>)] = &[
+    ("devmap_ask", "devmap ask", None),
+    ("devmap_skeleton", "devmap skeleton", None),
+    ("devmap_literals", "devmap literals", None),
+    ("devmap_doc_drift", "devmap doc-drift", None),
+    (
+        "devmap_suspects",
+        "devmap suspects",
+        Some("waylode_codeintel_suspects"),
+    ),
+    (
+        "devmap_blast",
+        "devmap blast",
+        Some("waylode_codeintel_blast"),
+    ),
+    ("devmap_routes", "devmap routes", None),
+    ("devmap_api_impact", "devmap api-impact", None),
+    ("devmap_cypher", "devmap cypher", None),
+    ("devmap_workspace_search", "devmap workspace search", None),
+    ("devmap_workspace_links", "devmap workspace links", None),
+    ("devmap_federate_impact", "devmap federate impact", None),
+];
+
+/// Returns an actionable in-band error message when `name` is one of the 12
+/// upstream `devmap_*` tools that `waylode-mcp` does not serve directly.
+pub(super) fn unserved_upstream_hint(name: &str) -> Option<String> {
+    let (_, cli_cmd, waylode_alias) = UNSERVED_UPSTREAM_TOOLS
+        .iter()
+        .find(|(tool_name, _, _)| *tool_name == name)?;
+    let alias_hint = match waylode_alias {
+        Some(alias) => format!(" or call `{alias}` on waylode-mcp,"),
+        None => String::new(),
+    };
+    Some(format!(
+        "Tool '{name}' is not served by waylode-mcp (which serves a 12-tool devmap_* subset). \
+Run `{cli_cmd}` via the `devmap` CLI,{alias_hint} or pair standalone `devmap mcp` with \
+WAYLODE_MCP_NO_DEVMAP=1."
+    ))
+}
+
 fn depth_spec() -> Spec {
     Spec::int(
         "Maximum traversal depth (default 3). A walk stopped by this cap sets walk_incomplete.",
@@ -758,7 +801,13 @@ pub fn handle(name: &str, arguments: &Value) -> Result<Value, CommandError> {
                 true,
             )))
         }
-        _ => Err(format!("Unknown tool: {name}").into()),
+        _ => {
+            if let Some(hint) = unserved_upstream_hint(name) {
+                Err(hint.into())
+            } else {
+                Err(format!("Unknown tool: {name}").into())
+            }
+        }
     }
 }
 
@@ -1647,5 +1696,45 @@ mod tests {
             "expected delta_caller.rs in ask_evidence files: {out}"
         );
         assert!(out["related_tests"]["available"].is_boolean(), "{out}");
+    }
+
+    #[test]
+    fn unserved_upstream_tools_return_actionable_hints_and_unknown_tools_stay_unknown() {
+        assert_eq!(UNSERVED_UPSTREAM_TOOLS.len(), 12);
+        for (tool_name, cli_cmd, waylode_alias) in UNSERVED_UPSTREAM_TOOLS {
+            assert!(
+                !TOOL_NAMES.contains(tool_name),
+                "{tool_name} must not overlap served TOOL_NAMES"
+            );
+            let err = handle(tool_name, &json!({}))
+                .expect_err("unserved upstream tool must return Err")
+                .into_message();
+            assert!(
+                !err.starts_with("Unknown tool:"),
+                "{tool_name} must route to in-band tool_exec_error, not Unknown tool: {err}"
+            );
+            assert!(
+                err.contains(cli_cmd),
+                "{tool_name} hint must name `{cli_cmd}`: {err}"
+            );
+            assert!(
+                err.contains("WAYLODE_MCP_NO_DEVMAP=1"),
+                "{tool_name} hint must mention WAYLODE_MCP_NO_DEVMAP=1: {err}"
+            );
+            if let Some(alias) = waylode_alias {
+                assert!(
+                    err.contains(alias),
+                    "{tool_name} hint must name `{alias}`: {err}"
+                );
+            }
+        }
+
+        let unknown = handle("devmap_not_a_real_tool", &json!({}))
+            .expect_err("arbitrary devmap_* name must return Err")
+            .into_message();
+        assert!(
+            unknown.starts_with("Unknown tool:"),
+            "arbitrary devmap_* name must still return Unknown tool: {unknown}"
+        );
     }
 }

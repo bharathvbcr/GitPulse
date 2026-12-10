@@ -9021,8 +9021,12 @@ pub fn run(ready: Ready) -> JsonRpcResponse {
                     );
                     ok(id, completed)
                 }
-                // Unknown tool is a protocol error: no argument the model could
-                // change would make the call succeed.
+                // Truly unknown tool names are protocol errors: no argument
+                // the model could change would make the call succeed. Known
+                // upstream `devmap_*` tools omitted from `waylode-mcp`'s
+                // 12-tool subset intentionally return a non-`Unknown tool:`
+                // hint from `devmap_parity::handle` so they fall through to
+                // `tool_exec_error` (`isError: true`) below.
                 Err(message) if message.starts_with("Unknown tool:") => {
                     inspector::record_failed_call(name, repo_path_arg, started.elapsed(), &message);
                     err(id, -32602, message, None)
@@ -9493,6 +9497,42 @@ mod tests {
         );
         assert!(resp.result.is_none());
         assert_eq!(resp.error.expect("error")["code"], -32602);
+
+        let devmap_resp = call(
+            "tools/call",
+            json!({
+                "name": "devmap_not_a_tool",
+                "arguments": {},
+                "_meta": modern_meta()
+            }),
+        );
+        assert!(devmap_resp.result.is_none());
+        assert_eq!(devmap_resp.error.expect("error")["code"], -32602);
+    }
+
+    #[test]
+    fn unserved_upstream_devmap_tools_return_in_band_tool_error_with_fallback() {
+        for (tool_name, cli_cmd, waylode_alias) in devmap_parity::UNSERVED_UPSTREAM_TOOLS {
+            let result = modern_call("tools/call", json!({ "name": tool_name, "arguments": {} }));
+            assert_eq!(result["isError"], true, "{tool_name}: {result}");
+            let text = result["content"][0]["text"]
+                .as_str()
+                .expect("in-band error text");
+            assert!(
+                text.contains(cli_cmd),
+                "{tool_name} must name `{cli_cmd}`: {text}"
+            );
+            assert!(
+                text.contains("WAYLODE_MCP_NO_DEVMAP=1"),
+                "{tool_name} must mention WAYLODE_MCP_NO_DEVMAP=1: {text}"
+            );
+            if let Some(alias) = waylode_alias {
+                assert!(
+                    text.contains(alias),
+                    "{tool_name} must name `{alias}`: {text}"
+                );
+            }
+        }
     }
 
     #[test]
