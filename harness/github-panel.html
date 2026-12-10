@@ -154,6 +154,7 @@
       let tasksMode = "ok";
       /** Tasks the fixture workbench holds, per repository id. */
       const taskStore = [];
+      const syncStore = [];
       const repoId = (path) => `repo-${path.split("/").pop()}`;
       const workbenchPage = (items) => JSON.stringify({ ok: true, items, total: items.length, shown: items.length, has_more: false, next_cursor: null });
 
@@ -225,6 +226,37 @@
             const saved = { ...input, revision: 1, updated_at: 1, due_at: input.due_at ?? null };
             taskStore.push(saved);
             return JSON.stringify({ ok: true, item: saved });
+          }
+          if (a.method === "github_sync.list") {
+            const items = syncStore.filter((item) => (!input.repo_slug || item.repo_slug === input.repo_slug) && (!input.task_id || item.task_id === input.task_id));
+            return workbenchPage(items);
+          }
+          if (a.method === "github_sync.link") {
+            const existing = syncStore.find((item) => item.task_id === input.task_id);
+            const saved = {
+              id: existing?.id ?? `sync-${syncStore.length + 1}`,
+              task_id: input.task_id,
+              repo_slug: input.repo_slug,
+              issue_number: input.issue_number,
+              issue_url: input.issue_url ?? null,
+              outbound_opt_in: Boolean(input.outbound_opt_in),
+              last_seen: input.last_seen ?? existing?.last_seen ?? null,
+              last_polled_at: existing?.last_polled_at ?? null,
+              pending_proposal: existing?.pending_proposal ?? null,
+              revision: (existing?.revision ?? 0) + 1,
+              created_at: existing?.created_at ?? 1,
+              updated_at: 1,
+            };
+            if (existing) Object.assign(existing, saved);
+            else syncStore.push(saved);
+            return JSON.stringify({ ok: true, item: saved });
+          }
+          if (a.method === "github_sync.poll") {
+            const existing = syncStore.find((item) => item.id === input.id);
+            if (!existing) throw { code: "not_found", message: "No GitHub sync link" };
+            existing.last_polled_at = Math.floor(Date.now() / 1000);
+            existing.revision += 1;
+            return JSON.stringify({ ok: true, item: existing });
           }
           unexpected.push(`cmd_workbench_request:${a.method}`);
           return null;

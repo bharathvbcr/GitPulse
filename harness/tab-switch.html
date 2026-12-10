@@ -296,7 +296,7 @@
       // `workspaces.list` were answered with nothing, so the surface showed
       // "Couldn't load tasks. Task storage returned an invalid response."
       const EMPTY_PAGE_METHODS = new Set([
-        "notifications.native.pending", "runs.list", "repositories.list", "workspaces.list", "items.list", "events.list",
+        "notifications.native.pending", "runs.list", "repositories.list", "workspaces.list", "items.list", "events.list", "github_sync.list", "outbox.list",
       ]);
       const workbenchFixture = (a) => (EMPTY_PAGE_METHODS.has(a.method) ? emptyWorkbenchPage() : null);
       // Answered with nothing, on purpose: the window's background services
