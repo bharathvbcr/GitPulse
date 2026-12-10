@@ -1476,21 +1476,60 @@ fn a_platform_without_remote_runners_keeps_the_local_reads_off_ssh() {
     assert!(w.registry().runners.is_empty());
 }
 
-// The real platform, nothing forced: the contract a Windows CI run pins.
-#[cfg(not(unix))]
+// Supported OSes (Unix and Windows) report platform_supported() == true.
+#[cfg(any(unix, windows))]
 #[test]
-fn off_unix_every_runner_entry_point_is_refused_naming_the_platform() {
+fn supported_platforms_report_remote_runners_supported() {
+    assert!(super::service::platform_supported());
+}
+
+// Unsupported OSes (neither Unix nor Windows) refuse every entry point.
+#[cfg(not(any(unix, windows)))]
+#[test]
+fn unsupported_platforms_refuse_every_runner_entry_point_naming_the_platform() {
     assert!(!super::service::platform_supported());
     let w = World::new();
     assert_entry_points_refused_off_platform(&w, &NO_TARGETS);
-    #[cfg(windows)]
-    {
-        let error = w.service.add("mini", None, None).unwrap_err();
-        assert!(error.message().contains("Windows"), "{}", error.message());
-    }
     let dir = TempDir::new().unwrap();
     let (service, cloud) = cloud_service(dir.path());
     assert_provision_refused_off_platform(&service, &cloud);
+}
+
+#[test]
+fn windows_tab_command_launches_ssh_directly_without_usr_bin_env_and_records_env_remove() {
+    let ssh = Path::new(r"C:\Windows\System32\OpenSSH\ssh.exe");
+    let ssh_args = vec![
+        "-o".into(),
+        "StrictHostKeyChecking=yes".into(),
+        "-t".into(),
+        "--".into(),
+        "mini".into(),
+        "'tmux'".into(),
+    ];
+    let scrubbed = vec![
+        "GITPULSE_SESSION_TOKEN".into(),
+        "WAYLODE_SESSION_TOKEN".into(),
+    ];
+    let (program, args, env_remove) =
+        super::service::build_tab_command(ssh, ssh_args.clone(), scrubbed.clone(), false);
+    assert_eq!(program, r"C:\Windows\System32\OpenSSH\ssh.exe");
+    assert_eq!(args, ssh_args);
+    assert!(!program.contains("/usr/bin/env"));
+    assert!(!args.iter().any(|a| a == "-u" || a == "/usr/bin/env"));
+    assert_eq!(env_remove, scrubbed);
+
+    // Unix mode still wraps with /usr/bin/env -u ... while also populating env_remove.
+    let (unix_program, unix_args, unix_env_remove) = super::service::build_tab_command(
+        Path::new("/usr/bin/ssh"),
+        ssh_args,
+        scrubbed.clone(),
+        true,
+    );
+    assert_eq!(unix_program, "/usr/bin/env");
+    assert_eq!(unix_args[0], "-u");
+    assert_eq!(unix_args[1], "GITPULSE_SESSION_TOKEN");
+    assert_eq!(unix_args[4], "/usr/bin/ssh");
+    assert_eq!(unix_env_remove, scrubbed);
 }
 
 // ---------------------------------------------------------------- adding, probing

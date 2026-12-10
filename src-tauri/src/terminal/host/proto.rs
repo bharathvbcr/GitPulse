@@ -745,6 +745,7 @@ mod tests {
             child_title: None,
             token_hash_hex: None,
             isolation: None,
+            env_remove: Vec::new(),
         };
         let wire_none = serde_json::to_value(Envelope {
             id: 1,
@@ -788,6 +789,7 @@ mod tests {
                 egress_proxy_addr: Some("127.0.0.1:4444".into()),
                 degraded_reason: None,
             }),
+            env_remove: Vec::new(),
         };
         let wire_iso = serde_json::to_string(&Envelope {
             id: 2,

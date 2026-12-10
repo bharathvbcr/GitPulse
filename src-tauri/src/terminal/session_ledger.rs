@@ -314,6 +314,9 @@ pub struct SpawnHints {
     pub launcher: Option<super::session_identity::Launcher>,
     /// Where the session runs. Absent means this Mac.
     pub placement: Option<super::session_identity::Placement>,
+    /// Environment variable names to strip from the PTY child after Waylode
+    /// injects its own session variables (e.g. remote SSH runner tabs).
+    pub env_remove: Vec<String>,
 }
 
 struct LedgerState {

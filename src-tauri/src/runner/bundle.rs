@@ -6,7 +6,8 @@
 //! anything touches the network.
 
 use crate::engine::git_cli::{
-    git_bytes_capped, git_text, git_with_index, git_with_stdin, git_with_timeout, validate_repo,
+    git_bytes_capped, git_text, git_with_index, git_with_stdin, git_with_timeout,
+    git_with_timeout_scrubbing, validate_repo,
 };
 use crate::engine::git_writer::{repo_mutation_lock, validate_ref_name};
 use crate::ipc_error::CommandError;
@@ -854,7 +855,8 @@ pub fn fetch_into_scratch(
     let sshc = format!("core.sshCommand={ssh_command}");
     let upload = format!("--upload-pack={upload_pack}");
     let spec = format!("+{src_ref}:refs/heads/{lane}");
-    git_with_timeout(
+    let scrubbed = super::ssh::scrubbed_env_names();
+    git_with_timeout_scrubbing(
         repo,
         &hardened(&[
             "--git-dir",
@@ -881,6 +883,7 @@ pub fn fetch_into_scratch(
             &spec,
         ]),
         BUNDLE_TIMEOUT,
+        &scrubbed,
     )
     .map_err(git_failed)?;
     let tip = git_out(

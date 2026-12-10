@@ -42,10 +42,11 @@ impl<R: tauri::Runtime> crate::runner::service::TabSpawner for TauriSpawner<R> {
             output,
             crate::terminal::session_ledger::SpawnHints {
                 mode: tab.mode.clone(),
-                // The tab's program is `env … ssh …`; the session is the agent
-                // the runner runs, and it runs on the host the tab names.
+                // The tab's program is `env … ssh …` (Unix) or `ssh.exe` (Windows);
+                // the session is the agent the runner runs on the host the tab names.
                 launcher: crate::terminal::session_identity::Launcher::from_name(&tab.launcher),
                 placement: Some(tab.placement.clone()),
+                env_remove: tab.env_remove.clone(),
                 ..Default::default()
             },
         )
@@ -451,17 +452,15 @@ mod runner_command_tests {
         serde_json::to_value(&status).unwrap()["platform_supported"].clone()
     }
 
-    #[cfg(unix)]
+    #[cfg(any(unix, windows))]
     #[test]
-    fn on_unix_the_runner_status_command_reports_the_platform_supported() {
+    fn on_supported_platforms_the_runner_status_command_reports_the_platform_supported() {
         assert_eq!(status_wire_platform_supported(), serde_json::json!(true));
     }
 
-    // What the panel's "SSH transport unsupported on this OS" chip reads on a
-    // Windows CI run, where the 110 `#[cfg(unix)]` runner tests do not run.
-    #[cfg(not(unix))]
+    #[cfg(not(any(unix, windows)))]
     #[test]
-    fn off_unix_the_runner_status_command_reports_the_platform_unsupported() {
+    fn on_unsupported_platforms_the_runner_status_command_reports_the_platform_unsupported() {
         assert_eq!(status_wire_platform_supported(), serde_json::json!(false));
     }
 
