@@ -186,7 +186,11 @@ pub fn rename_doc(
         .filter(|(_, written)| matches!(written, Ok(true)))
         .map(|(edit, _)| edit.path.clone())
         .collect();
-    let mut staged = GitWriter::stage_files_attributed(repo_path, &to_stage).into_iter();
+    // Every path in `to_stage` is a subset of `rewrites` already judged by
+    // `gate(&DocRenamePlan)` before the move and writes, so staging here does
+    // not re-run the policy gate.
+    let mut staged =
+        GitWriter::stage_files_attributed_with(repo_path, &to_stage, |_| Ok(())).into_iter();
 
     let mut links_rewritten = 0u32;
     let mut rewritten_paths = Vec::with_capacity(to_stage.len());
