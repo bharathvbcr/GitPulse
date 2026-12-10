@@ -364,6 +364,7 @@
     "allow-cmd-set-git-identity",
     "allow-cmd-set-menu-state",
     "allow-cmd-set-recent-menu",
+    "allow-cmd-set-window-visibility",
     "allow-cmd-stage-file",
     "allow-cmd-stage-selective-patch",
     "allow-cmd-stash-action",

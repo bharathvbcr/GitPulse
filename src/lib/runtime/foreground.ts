@@ -13,6 +13,8 @@
  * previous answer inside that event.
  */
 
+import { invoke as tauriInvoke } from "@tauri-apps/api/core";
+
 export interface ForegroundDocument {
   hidden?: boolean;
   visibilityState?: string;
@@ -21,6 +23,8 @@ export interface ForegroundDocument {
 
 /** `null` until a focus or blur event is observed. */
 let focusOverride: boolean | null = null;
+/** Last visibility state reported to the backend watcher state. */
+let lastReportedVisibility: boolean | null = null;
 
 /** Record a focus or blur event before listeners read the document. */
 export function noteForegroundFocus(focused: boolean): void {
@@ -30,6 +34,20 @@ export function noteForegroundFocus(focused: boolean): void {
 /** Test isolation. Production has one window, so the override lives for the page. */
 export function resetForegroundFocus(): void {
   focusOverride = null;
+  lastReportedVisibility = null;
+}
+
+function reportWindowVisibility(visible: boolean): void {
+  if (lastReportedVisibility === visible) return;
+  lastReportedVisibility = visible;
+  try {
+    const result = tauriInvoke("cmd_set_window_visibility", { visible });
+    if (result && typeof (result as Promise<unknown>).catch === "function") {
+      void (result as Promise<unknown>).catch(() => {});
+    }
+  } catch {
+    // Non-Tauri environment (unit tests or browser harness).
+  }
 }
 
 /**
@@ -169,10 +187,15 @@ export interface ForegroundBinding {
  */
 export function createForegroundBinding(onChange: () => void): ForegroundBinding {
   let release: (() => void) | null = null;
+  const handleChange = () => {
+    reportWindowVisibility(!readHiddenDocument());
+    onChange();
+  };
   return {
     bind() {
       if (release !== null || typeof document === "undefined") return;
-      release = bindForegroundChanges(document, typeof window === "undefined" ? null : window, onChange);
+      reportWindowVisibility(!readHiddenDocument());
+      release = bindForegroundChanges(document, typeof window === "undefined" ? null : window, handleChange);
     },
     unbind() {
       if (release === null) return;

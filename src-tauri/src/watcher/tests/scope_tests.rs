@@ -93,6 +93,7 @@ mod live {
                         internal_roots,
                         emit_path,
                         timer_wakes: Default::default(),
+                        window_visible: Arc::new(AtomicBool::new(true)),
                     },
                     thread_stop,
                     None,

@@ -104,6 +104,7 @@ fn watch(root: &Path) -> Watched {
         internal_roots: vec![root.join(".git")],
         emit_path: root.to_string_lossy().into_owned(),
         timer_wakes: Default::default(),
+        window_visible: Arc::new(AtomicBool::new(true)),
     };
     let handle = thread::spawn(move || {
         let session_stop = t_stop.clone();

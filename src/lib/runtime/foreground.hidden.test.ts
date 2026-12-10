@@ -1,5 +1,6 @@
 import { readFileSync } from "node:fs";
 import { afterEach, describe, expect, it, vi } from "vitest";
+import { invoke } from "@tauri-apps/api/core";
 import {
   createForegroundBinding,
   isBackgroundDocument,
@@ -8,6 +9,8 @@ import {
   resetForegroundFocus,
   whenDocumentShown,
 } from "./foreground";
+
+vi.mock("@tauri-apps/api/core", () => ({ invoke: vi.fn(async () => {}) }));
 
 /** A document stand-in whose visibility a test flips and announces. */
 function fakeDocument(hidden: boolean) {
@@ -34,6 +37,7 @@ function fakeDocument(hidden: boolean) {
 
 afterEach(() => {
   vi.unstubAllGlobals();
+  vi.mocked(invoke).mockClear();
   resetForegroundFocus();
 });
 
@@ -134,6 +138,36 @@ describe("createForegroundBinding", () => {
     expect(doc.listenerCount()).toBe(1);
     doc.set(true);
     expect(calls).toBe(2);
+    binding.unbind();
+  });
+
+  it("reports deduplicated window visibility updates to cmd_set_window_visibility", () => {
+    const doc = fakeDocument(false);
+    vi.stubGlobal("document", doc);
+    vi.stubGlobal("window", {
+      addEventListener: () => {},
+      removeEventListener: () => {},
+    });
+
+    const binding = createForegroundBinding(() => {});
+    binding.bind();
+    expect(invoke).toHaveBeenCalledTimes(1);
+    expect(invoke).toHaveBeenLastCalledWith("cmd_set_window_visibility", { visible: true });
+
+    // Transition to hidden reports visible: false.
+    doc.set(true);
+    expect(invoke).toHaveBeenCalledTimes(2);
+    expect(invoke).toHaveBeenLastCalledWith("cmd_set_window_visibility", { visible: false });
+
+    // Repeating hidden is deduplicated.
+    doc.set(true);
+    expect(invoke).toHaveBeenCalledTimes(2);
+
+    // Transition back to visible reports visible: true.
+    doc.set(false);
+    expect(invoke).toHaveBeenCalledTimes(3);
+    expect(invoke).toHaveBeenLastCalledWith("cmd_set_window_visibility", { visible: true });
+
     binding.unbind();
   });
 

@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest";
 import {
   STATUS_POLL_COST_FACTOR,
+  STATUS_POLL_IDLE_STEPS_MS,
   STATUS_POLL_INTERVAL_MS,
   STATUS_POLL_MAX_INTERVAL_MS,
   statusPollRequest,
@@ -14,14 +15,20 @@ describe("statusPollRequest", () => {
 });
 
 describe("statusPollRestMs", () => {
-  it("keeps the usual interval for a cheap poll, however long nothing has changed", () => {
-    // There is no input for "quiet": the worktree watch is non-recursive on
-    // Linux and Windows (watcher/debouncer.rs), so the poll is the primary
-    // detector of nested edits there and a quiet stretch must not slow it. On
-    // macOS the cadence is the same; the backend answers a poll that finds
-    // nothing moved without spawning git (statusPollRequest).
-    expect(statusPollRestMs({ lastDurationMs: 40 })).toBe(STATUS_POLL_INTERVAL_MS);
-    expect(statusPollRestMs({ lastDurationMs: null })).toBe(STATUS_POLL_INTERVAL_MS);
+  it("starts at 6 s and steps through 15 s to a 30 s cap on consecutive unchanged polls", () => {
+    expect(STATUS_POLL_IDLE_STEPS_MS).toEqual([6_000, 15_000, 30_000]);
+    expect(statusPollRestMs({ lastDurationMs: 40 })).toBe(6_000);
+    expect(statusPollRestMs({ lastDurationMs: null })).toBe(6_000);
+    expect(statusPollRestMs({ lastDurationMs: 40, unchangedCount: 0 })).toBe(6_000);
+    expect(statusPollRestMs({ lastDurationMs: 40, unchangedCount: 1 })).toBe(15_000);
+    expect(statusPollRestMs({ lastDurationMs: 40, unchangedCount: 2 })).toBe(30_000);
+    expect(statusPollRestMs({ lastDurationMs: 40, unchangedCount: 10 })).toBe(30_000);
+  });
+
+  it("ignores non-positive or non-finite unchanged counts", () => {
+    for (const bad of [-3, 0, Number.NaN, Number.POSITIVE_INFINITY]) {
+      expect(statusPollRestMs({ lastDurationMs: 40, unchangedCount: bad })).toBe(STATUS_POLL_INTERVAL_MS);
+    }
   });
 
   it("rests a multiple of what the last poll cost, so the duty cycle stays under 10%", () => {

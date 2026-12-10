@@ -118,12 +118,22 @@ impl Drop for WatchSession {
     }
 }
 
-#[derive(Clone, Default)]
+#[derive(Clone)]
 pub struct WatcherState {
     /// Shared with each watch thread so it can reap its own session when the
     /// repository vanishes under it (audit D1). An Arc keeps that handoff
     /// cheap while every other caller keeps using `&WatcherState`.
     sessions: std::sync::Arc<Mutex<HashMap<String, WatchSession>>>,
+    /// Shared with every watch loop so idle heartbeat waits stretch when the
+    /// window is hidden and resume normal cadence when visible. Defaults to
+    /// `true` (visible).
+    window_visible: Arc<AtomicBool>,
+}
+
+impl Default for WatcherState {
+    fn default() -> Self {
+        Self::with_visibility(Arc::new(AtomicBool::new(true)))
+    }
 }
 
 /// Diagnostic snapshot for one active repository watch session.
@@ -134,6 +144,30 @@ pub struct RepoWatchDiagnostic {
 }
 
 impl WatcherState {
+    /// Creates a `WatcherState` sharing an existing window-visibility flag
+    /// (used by macOS scan watches so they follow the main window's visibility).
+    pub(crate) fn with_visibility(window_visible: Arc<AtomicBool>) -> Self {
+        Self {
+            sessions: std::sync::Arc::new(Mutex::new(HashMap::new())),
+            window_visible,
+        }
+    }
+
+    /// Updates whether the main window is currently visible.
+    pub fn set_window_visible(&self, visible: bool) {
+        self.window_visible.store(visible, Ordering::Relaxed);
+    }
+
+    /// Returns whether the main window is currently considered visible.
+    pub fn is_window_visible(&self) -> bool {
+        self.window_visible.load(Ordering::Relaxed)
+    }
+
+    /// Clones the shared visibility flag for watch loops and sibling watch states.
+    pub(crate) fn visibility_flag(&self) -> Arc<AtomicBool> {
+        Arc::clone(&self.window_visible)
+    }
+
     /// Reports explicit diagnostic state (including Linux `inotify` `ENOSPC`
     /// watch-limit degradations) for all active watch sessions.
     pub fn diagnostics(&self) -> Vec<RepoWatchDiagnostic> {
@@ -1153,11 +1187,15 @@ fn scan_is_due(
         && last_scan.is_none_or(|previous| now.saturating_duration_since(previous) >= SCAN_COALESCE)
 }
 
-/// How often a loop with nothing to do looks anyway. It is the bound on the
-/// two things no event announces: a repository that vanished without a
-/// filesystem event reaching us, and a backend that died. Everything else wakes
-/// the loop by sending to it.
-const IDLE_HEARTBEAT: Duration = Duration::from_secs(30);
+/// How often a loop with nothing to do looks anyway while the window is
+/// visible. It is the bound on the two things no event announces: a repository
+/// that vanished without a filesystem event reaching us, and a backend that
+/// died. Everything else wakes the loop by sending to it.
+const IDLE_HEARTBEAT_VISIBLE: Duration = Duration::from_secs(120);
+/// How often an idle loop wakes while the window is hidden. Stretching the
+/// heartbeat to 5 minutes cuts background wakeups by 10x compared to the old
+/// 30-second interval while still reaping dead backends and vanished repos.
+const IDLE_HEARTBEAT_HIDDEN: Duration = Duration::from_secs(300);
 /// How soon a repository that has just been missed is looked for again, so
 /// that the loop's three consecutive misses take as long as they ever did
 /// rather than three heartbeats.
@@ -1178,6 +1216,7 @@ struct WaitPlan {
     last_scan: Option<Instant>,
     dead_misses: u32,
     rules_retry_at: Option<Instant>,
+    window_visible: bool,
 }
 
 /// How long the loop may sleep before something it owns is due.
@@ -1186,10 +1225,14 @@ struct WaitPlan {
 /// [`DEBOUNCE_QUIET`] or [`DEBOUNCE_MAX_WAIT`] old, but not before
 /// [`SCAN_COALESCE`] after the last scan, exactly [`scan_is_due`]'s rule), the
 /// ignore-rules retry, a repository that was just missed being looked at
-/// again, and [`IDLE_HEARTBEAT`]. An event or a stop ends the wait sooner by
-/// arriving.
+/// again, and [`IDLE_HEARTBEAT_VISIBLE`] / [`IDLE_HEARTBEAT_HIDDEN`] depending
+/// on window visibility. An event or a stop ends the wait sooner by arriving.
 fn next_wait(plan: &WaitPlan) -> Duration {
-    let mut wait = IDLE_HEARTBEAT;
+    let mut wait = if plan.window_visible {
+        IDLE_HEARTBEAT_VISIBLE
+    } else {
+        IDLE_HEARTBEAT_HIDDEN
+    };
     if plan.dead_misses > 0 {
         wait = wait.min(DEAD_RECHECK);
     }
@@ -1221,6 +1264,9 @@ struct WatchLoopContext {
     /// Times the loop's wait ran out with nothing to read. An idle watch
     /// should add none for as long as it is idle; a test reads this to say so.
     timer_wakes: Arc<std::sync::atomic::AtomicU64>,
+    /// Shared window visibility flag used to choose between
+    /// [`IDLE_HEARTBEAT_VISIBLE`] and [`IDLE_HEARTBEAT_HIDDEN`].
+    window_visible: Arc<AtomicBool>,
 }
 
 /// Why the debounce loop ended. The spawn-site supervisor logs every
@@ -1312,6 +1358,7 @@ where
         internal_roots,
         emit_path: path,
         timer_wakes,
+        window_visible,
     } = ctx;
     let mut pending = false;
     let mut last_event = env.now();
@@ -1406,6 +1453,7 @@ where
             .into_iter()
             .flatten()
             .min(),
+            window_visible: window_visible.load(Ordering::Relaxed),
         });
         match env.recv(watcher, wait) {
             // A stop wakes the loop with a path-less event; it is not a change.
@@ -1759,6 +1807,7 @@ where
     let thread_stop = stop.clone();
     let session_stop = stop.clone();
     let loop_sessions = state.sessions.clone();
+    let window_visible = state.visibility_flag();
     if let Err(e) = crate::supervisor::spawn_one_of_many(
         "gitpulse-fs-watch",
         "file watcher",
@@ -1775,6 +1824,7 @@ where
                         internal_roots,
                         emit_path: emit_path.clone(),
                         timer_wakes: Default::default(),
+                        window_visible,
                     },
                     thread_stop,
                     Some(loop_sessions.clone()),
@@ -2613,6 +2663,7 @@ mod tests {
                 internal_roots: vec![git_dir],
                 emit_path: key.clone(),
                 timer_wakes: Default::default(),
+                window_visible: Arc::new(AtomicBool::new(true)),
             },
             stop.clone(),
             Some(state.sessions.clone()),
@@ -2658,6 +2709,7 @@ mod tests {
                 internal_roots: vec![git_dir],
                 emit_path: key.clone(),
                 timer_wakes: Default::default(),
+                window_visible: Arc::new(AtomicBool::new(true)),
             },
             stop.clone(),
             Some(state.sessions.clone()),
@@ -2997,6 +3049,7 @@ mod tests {
                         internal_roots,
                         emit_path,
                         timer_wakes: Default::default(),
+                        window_visible: Arc::new(AtomicBool::new(true)),
                     },
                     thread_stop,
                     None,
@@ -5273,6 +5326,7 @@ mod tests {
                 internal_roots: vec![git_dir],
                 emit_path: root.to_string_lossy().into_owned(),
                 timer_wakes: timer_wakes.clone(),
+                window_visible: Arc::new(AtomicBool::new(true)),
             };
             let (loop_stop, session_stop) = (stop.clone(), stop.clone());
             let thread = thread::spawn(move || {
@@ -5391,6 +5445,7 @@ mod tests {
             internal_roots: vec![git_dir],
             emit_path: root.to_string_lossy().into_owned(),
             timer_wakes: Arc::default(),
+            window_visible: Arc::new(AtomicBool::new(true)),
         };
         let seen = std::cell::RefCell::new(Vec::new());
         let stop = StopSignal::new();
@@ -5624,6 +5679,7 @@ mod tests {
             internal_roots: vec![git_dir],
             emit_path: root.to_string_lossy().into_owned(),
             timer_wakes: Arc::clone(&wakes),
+            window_visible: Arc::new(AtomicBool::new(true)),
         };
         let seen = std::cell::RefCell::new(Vec::new());
         let exit = run_watch_loop_with(&env, &watcher, ctx, stop.clone(), None, stop, |_| {
@@ -6010,12 +6066,31 @@ mod tests {
             last_scan: None,
             dead_misses: 0,
             rules_retry_at: None,
+            window_visible: true,
         }
     }
 
     #[test]
     fn an_idle_loop_waits_for_its_heartbeat() {
-        assert_eq!(next_wait(&plan(Instant::now())), IDLE_HEARTBEAT);
+        let mut p = plan(Instant::now());
+        assert_eq!(next_wait(&p), Duration::from_secs(120));
+        assert_eq!(next_wait(&p), IDLE_HEARTBEAT_VISIBLE);
+        p.window_visible = false;
+        assert_eq!(next_wait(&p), Duration::from_secs(300));
+        assert_eq!(next_wait(&p), IDLE_HEARTBEAT_HIDDEN);
+    }
+
+    #[test]
+    fn watcher_state_visibility_defaults_visible_and_updates_atomically() {
+        let state = WatcherState::default();
+        assert!(state.is_window_visible());
+        let shared = WatcherState::with_visibility(state.visibility_flag());
+        state.set_window_visible(false);
+        assert!(!state.is_window_visible());
+        assert!(!shared.is_window_visible());
+        state.set_window_visible(true);
+        assert!(state.is_window_visible());
+        assert!(shared.is_window_visible());
     }
 
     #[test]
@@ -6108,8 +6183,15 @@ mod tests {
         let mut p = plan(now);
         p.rules_retry_at = Some(now + Duration::from_secs(5));
         assert_eq!(next_wait(&p), Duration::from_secs(5));
-        p.rules_retry_at = Some(now + Duration::from_secs(90));
-        assert_eq!(next_wait(&p), IDLE_HEARTBEAT);
+        p.rules_retry_at = Some(now + IDLE_HEARTBEAT_VISIBLE + Duration::from_secs(60));
+        assert_eq!(next_wait(&p), IDLE_HEARTBEAT_VISIBLE);
+        p.window_visible = false;
+        assert_eq!(
+            next_wait(&p),
+            IDLE_HEARTBEAT_VISIBLE + Duration::from_secs(60)
+        );
+        p.rules_retry_at = Some(now + IDLE_HEARTBEAT_HIDDEN + Duration::from_secs(60));
+        assert_eq!(next_wait(&p), IDLE_HEARTBEAT_HIDDEN);
         p.rules_retry_at = Some(now - Duration::from_secs(1));
         assert_eq!(next_wait(&p), Duration::ZERO);
     }
@@ -7095,6 +7177,7 @@ mod tests {
             internal_roots: vec![git_dir],
             emit_path: root.to_string_lossy().into_owned(),
             timer_wakes: Arc::default(),
+            window_visible: Arc::new(AtomicBool::new(true)),
         };
         let payloads = std::cell::RefCell::new(Vec::new());
         let stop = StopSignal::new();
